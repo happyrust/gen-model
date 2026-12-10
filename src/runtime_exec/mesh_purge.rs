@@ -486,7 +486,9 @@ fn remove_mesh_files_slice(dir: &Path, ids: &[&String], has_lod1_dir: bool) -> M
             report.shared_unit_skipped += 1;
             continue;
         }
-        match std::fs::remove_file(dir.join(format!("{mesh_id}.mesh"))) {
+        let mesh_path = dir.join(format!("{mesh_id}.mesh"));
+        crate::model::mesh_store::invalidate_verified_mesh_path(&mesh_path);
+        match std::fs::remove_file(&mesh_path) {
             Ok(()) => report.removed += 1,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => report.absent += 1,
             Err(error) => report.failed.push((mesh_id.clone(), error.to_string())),
@@ -497,6 +499,7 @@ fn remove_mesh_files_slice(dir: &Path, ids: &[&String], has_lod1_dir: bool) -> M
                 crate::model::mesh_lod1::lod1_mesh_path(dir, mesh_id),
                 crate::model::mesh_lod1::lod1_marker_path(dir, mesh_id),
             ] {
+                crate::model::mesh_store::invalidate_verified_mesh_path(&path);
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
                         if path.extension().is_some_and(|ext| ext == "mesh") {
@@ -607,7 +610,9 @@ pub async fn purge_line_files_in(
             if !crate::model::mesh_store::is_valid_mesh_key(&line_id) {
                 continue;
             }
-            match std::fs::remove_file(dir.join(format!("{line_id}.lines"))) {
+            let line_path = dir.join(format!("{line_id}.lines"));
+            crate::model::mesh_store::invalidate_verified_mesh_path(&line_path);
+            match std::fs::remove_file(&line_path) {
                 Ok(()) => count += 1,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {

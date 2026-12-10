@@ -95,6 +95,9 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
         },
     });
     health["write_behind"] = json!(crate::model::write_behind::snapshot());
+    health["canonical_mesh_cache"] =
+        json!(crate::model::mesh_store::canonical_plant_mesh_cache_stats());
+    health["verified_mesh_cache"] = json!(crate::model::mesh_store::verified_mesh_cache_stats());
     health["idle_release"] = json!(crate::model::idle_release::snapshot());
     health["realtime_history"] = realtime_history_health();
     health["store_reachable"] = json!(store_reachable);

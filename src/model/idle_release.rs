@@ -254,6 +254,8 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
     let started = Instant::now();
     let commit_before = commit_bytes();
     let inputs = crate::model::source_inputs::forget_all_generation_inputs();
+    let _canonical_cleared = crate::model::mesh_store::forget_canonical_plant_mesh_cache();
+    let _verified_cleared = crate::model::mesh_store::invalidate_verified_mesh_cache();
     let overlay_roots_evicted = if overlay_roots > 0 && crate::options::store_mode().is_durable() {
         crate::model::memory_store::ModelMemoryStore::global()
             .enforce_root_limit(overlay_roots, crate::options::room_membership())

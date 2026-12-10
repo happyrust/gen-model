@@ -1,10 +1,13 @@
 //! `e3d-model` 生产持久化使用的稳定身份和内容寻址 mesh 文件存储。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, SystemTime};
 
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::{Context, bail};
+use dashmap::DashMap;
 use e3d_io::refno::RefNo;
 use e3d_model::elmodl::{GeneratedElement, GeometryId};
 use e3d_model::primitive_instance::{PrimitiveMeshKey, canonical_primitive_mesh};
@@ -14,6 +17,175 @@ use sha2::{Digest, Sha256};
 const BAKED_MESH_DOMAIN: &[u8] = b"e3d-model/baked-mesh/v2\0";
 const TESSELLATION_POLICY_VERSION: &[u8] = b"e3d-model-tessellation/v1\0";
 static TEMP_MESH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// 环境变量名：`0` / `false` 关闭进程内已验网格文件元数据轻检短路径，退回每次全量读盘校验。
+pub const MESH_VERIFY_CACHE_ENV: &str = "AIOS_MESH_VERIFY_CACHE";
+const DEFAULT_VERIFIED_MESH_CACHE_LIMIT: usize = 32_768;
+/// 防止同一文件系统时间戳刻度内原地等长覆写漏检（racy-clean 保护窗）。
+const RACY_CLEAN_WINDOW: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedFileStamp {
+    len: u64,
+    modified: SystemTime,
+    racy: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct VerifiedMeshCacheStats {
+    pub enabled: bool,
+    pub entries: usize,
+    pub max_entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub invalidated: u64,
+    pub evicted: u64,
+}
+
+struct VerifiedMeshFileCache {
+    entries: DashMap<PathBuf, VerifiedFileStamp>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    invalidated: AtomicU64,
+    evicted: AtomicU64,
+}
+
+impl VerifiedMeshFileCache {
+    fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            invalidated: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    fn stamp_for(path: &Path, now: SystemTime) -> Option<VerifiedFileStamp> {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        let racy = now
+            .duration_since(modified)
+            .map_or(true, |age| age < RACY_CLEAN_WINDOW);
+        Some(VerifiedFileStamp {
+            len: meta.len(),
+            modified,
+            racy,
+        })
+    }
+
+    fn try_clean_hit(&self, path: &Path, enabled: bool) -> bool {
+        if !enabled {
+            return false;
+        }
+        let cached = match self.entries.get(path) {
+            Some(entry) => *entry,
+            None => return false,
+        };
+        if cached.racy {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        let matches = std::fs::metadata(path).ok().is_some_and(|meta| {
+            meta.len() == cached.len && meta.modified().ok() == Some(cached.modified)
+        });
+        if matches {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        if self.entries.remove(path).is_some() {
+            self.invalidated.fetch_add(1, Ordering::Relaxed);
+        }
+        false
+    }
+
+    fn record_verified(&self, path: &Path, enabled: bool, max_entries: usize, now: SystemTime) {
+        if !enabled || max_entries == 0 {
+            return;
+        }
+        let Some(stamp) = Self::stamp_for(path, now) else {
+            return;
+        };
+        if self.entries.len() >= max_entries && !self.entries.contains_key(path) {
+            let drop_count = (max_entries / 8).max(1);
+            let victims: Vec<PathBuf> = self
+                .entries
+                .iter()
+                .take(drop_count)
+                .map(|entry| entry.key().clone())
+                .collect();
+            let mut removed = 0u64;
+            for victim in victims {
+                if self.entries.remove(&victim).is_some() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                self.evicted.fetch_add(removed, Ordering::Relaxed);
+            }
+        }
+        self.entries.insert(path.to_path_buf(), stamp);
+    }
+
+    fn invalidate_path(&self, path: &Path) {
+        if self.entries.remove(path).is_some() {
+            self.invalidated.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn clear(&self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        if count > 0 {
+            self.invalidated.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
+    fn stats(&self, enabled: bool, max_entries: usize) -> VerifiedMeshCacheStats {
+        VerifiedMeshCacheStats {
+            enabled,
+            entries: self.entries.len(),
+            max_entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            invalidated: self.invalidated.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn mesh_verify_cache_enabled_from(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(val) if val == "0" || val.eq_ignore_ascii_case("false") || val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("no") => false,
+        _ => true,
+    }
+}
+
+fn mesh_verify_cache_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        mesh_verify_cache_enabled_from(std::env::var(MESH_VERIFY_CACHE_ENV).ok().as_deref())
+    })
+}
+
+fn verified_mesh_cache() -> &'static VerifiedMeshFileCache {
+    static CACHE: OnceLock<VerifiedMeshFileCache> = OnceLock::new();
+    CACHE.get_or_init(VerifiedMeshFileCache::new)
+}
+
+pub fn invalidate_verified_mesh_path(path: &Path) {
+    verified_mesh_cache().invalidate_path(path);
+}
+
+pub fn invalidate_verified_mesh_cache() -> usize {
+    verified_mesh_cache().clear()
+}
+
+pub fn verified_mesh_cache_stats() -> VerifiedMeshCacheStats {
+    verified_mesh_cache().stats(mesh_verify_cache_enabled(), DEFAULT_VERIFIED_MESH_CACHE_LIMIT)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshWrite {
@@ -113,11 +285,24 @@ pub fn geometry_record_id(geometry_id: &GeometryId, source_refno: RefNo) -> Stri
 }
 
 pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWrite> {
+    let cache = verified_mesh_cache();
+    let cache_enabled = mesh_verify_cache_enabled();
+    if cache.try_clean_hit(path, cache_enabled) {
+        return Ok(MeshWrite::Reused);
+    }
     if path.exists() {
         let _probe = crate::bench_probe::span("mesh.verify_existing");
         return match verify_mesh_file(path, mesh) {
-            Ok(()) => Ok(MeshWrite::Reused),
-            Err(mismatch) => repair_mesh_file(path, mesh, &mismatch),
+            Ok(()) => {
+                cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                Ok(MeshWrite::Reused)
+            }
+            Err(mismatch) => {
+                cache.invalidate_path(path);
+                let outcome = repair_mesh_file(path, mesh, &mismatch)?;
+                cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                Ok(outcome)
+            }
         };
     }
 
@@ -133,17 +318,26 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
             // POSIX 下文件 fsync 不带上它的目录项：不刷目录，掉电后可能只剩一个
             #[cfg(unix)]
             std::fs::File::open(parent)?.sync_all()?;
+            cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
             Ok(MeshWrite::Written)
         }
         Err(error) if path.exists() => {
             let _ = std::fs::remove_file(&temp);
             match verify_mesh_file(path, mesh) {
-                Ok(()) => Ok(MeshWrite::Reused),
-                Err(mismatch) => repair_mesh_file(
-                    path,
-                    mesh,
-                    &mismatch.context(format!("并发写入胜者校验失败: {error}")),
-                ),
+                Ok(()) => {
+                    cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                    Ok(MeshWrite::Reused)
+                }
+                Err(mismatch) => {
+                    cache.invalidate_path(path);
+                    let outcome = repair_mesh_file(
+                        path,
+                        mesh,
+                        &mismatch.context(format!("并发写入胜者校验失败: {error}")),
+                    )?;
+                    cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                    Ok(outcome)
+                }
             }
         }
         Err(error) => {
@@ -418,10 +612,23 @@ pub fn verify_content_addressed_lines(path: &Path, line_id: &str) -> anyhow::Res
 /// 原子写-校-修 `<meshes_dir>/<line_id>.lines`，与 [`ensure_mesh_file`] 同一条并发与损坏自愈纪律。
 pub fn ensure_lines_file(path: &Path, kind: LineKind, points: &[f32]) -> anyhow::Result<MeshWrite> {
     let expected_bytes = encode_lines_bytes(kind, points)?;
+    let cache = verified_mesh_cache();
+    let cache_enabled = mesh_verify_cache_enabled();
+    if cache.try_clean_hit(path, cache_enabled) {
+        return Ok(MeshWrite::Reused);
+    }
     if path.exists() {
         return match verify_lines_file(path, &expected_bytes) {
-            Ok(()) => Ok(MeshWrite::Reused),
-            Err(mismatch) => repair_lines_file(path, &expected_bytes, &mismatch),
+            Ok(()) => {
+                cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                Ok(MeshWrite::Reused)
+            }
+            Err(mismatch) => {
+                cache.invalidate_path(path);
+                let outcome = repair_lines_file(path, &expected_bytes, &mismatch)?;
+                cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                Ok(outcome)
+            }
         };
     }
     let parent = path.parent().context("lines 路径没有父目录")?;
@@ -434,17 +641,26 @@ pub fn ensure_lines_file(path: &Path, kind: LineKind, points: &[f32]) -> anyhow:
             }
             #[cfg(unix)]
             std::fs::File::open(parent)?.sync_all()?;
+            cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
             Ok(MeshWrite::Written)
         }
         Err(error) if path.exists() => {
             let _ = std::fs::remove_file(&temp);
             match verify_lines_file(path, &expected_bytes) {
-                Ok(()) => Ok(MeshWrite::Reused),
-                Err(mismatch) => repair_lines_file(
-                    path,
-                    &expected_bytes,
-                    &mismatch.context(format!("并发写入胜者校验失败: {error}")),
-                ),
+                Ok(()) => {
+                    cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                    Ok(MeshWrite::Reused)
+                }
+                Err(mismatch) => {
+                    cache.invalidate_path(path);
+                    let outcome = repair_lines_file(
+                        path,
+                        &expected_bytes,
+                        &mismatch.context(format!("并发写入胜者校验失败: {error}")),
+                    )?;
+                    cache.record_verified(path, cache_enabled, DEFAULT_VERIFIED_MESH_CACHE_LIMIT, SystemTime::now());
+                    Ok(outcome)
+                }
             }
         }
         Err(error) => {
@@ -511,18 +727,141 @@ fn repair_lines_file(path: &Path, expected_bytes: &[u8], mismatch: &anyhow::Erro
     Ok(MeshWrite::Repaired)
 }
 
-pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantMesh, String)> {
+pub const CANONICAL_MESH_CACHE_LIMIT_ENV: &str = "AIOS_CANONICAL_MESH_CACHE_LIMIT";
+const DEFAULT_CANONICAL_MESH_CACHE_LIMIT: usize = 4_096;
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct CanonicalMeshCacheStats {
+    pub entries: usize,
+    pub max_entries: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evicted: u64,
+}
+
+/// 规范图元的 `PlantMesh` 与 mesh_id 缓存，键只有 [`PrimitiveMeshKey`]。
+///
+/// 不变量：`canonical_primitive_mesh(key)` 只依赖 `key`，细分容差 `RES_TOL_MM` 是编译期常量，
+/// 所以同一个键在进程内总是得到同一份网格和 mesh_id。以后细分结果若受运行时选项影响，
+/// 必须把该选项并进缓存键，否则会把旧选项下的网格当作新选项的结果发布。
+struct CanonicalPlantMeshCache {
+    entries: DashMap<PrimitiveMeshKey, (Arc<PlantMesh>, String)>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evicted: AtomicU64,
+}
+
+impl CanonicalPlantMeshCache {
+    fn new() -> Self {
+        Self {
+            entries: DashMap::new(),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    fn get_or_build(
+        &self,
+        key: PrimitiveMeshKey,
+        max_entries: usize,
+    ) -> anyhow::Result<(Arc<PlantMesh>, String)> {
+        if max_entries == 0 {
+            let canonical = canonical_primitive_mesh(key)?;
+            let mesh = aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*canonical);
+            let mesh_id = canonical_mesh_id(key, &mesh);
+            return Ok((Arc::new(mesh), mesh_id));
+        }
+        if let Some(hit) = self.entries.get(&key) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            return Ok((Arc::clone(&hit.0), hit.1.clone()));
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        let canonical = canonical_primitive_mesh(key)?;
+        let mesh = Arc::new(aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(
+            &*canonical,
+        ));
+        let mesh_id = canonical_mesh_id(key, &mesh);
+        if self.entries.len() >= max_entries && !self.entries.contains_key(&key) {
+            let drop_count = (max_entries / 8).max(1);
+            let victims: Vec<PrimitiveMeshKey> = self
+                .entries
+                .iter()
+                .take(drop_count)
+                .map(|entry| *entry.key())
+                .collect();
+            let mut removed = 0u64;
+            for victim in victims {
+                if self.entries.remove(&victim).is_some() {
+                    removed += 1;
+                }
+            }
+            if removed > 0 {
+                self.evicted.fetch_add(removed, Ordering::Relaxed);
+            }
+        }
+        self.entries
+            .insert(key, (Arc::clone(&mesh), mesh_id.clone()));
+        Ok((mesh, mesh_id))
+    }
+
+    fn forget_all(&self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
+    fn stats(&self, max_entries: usize) -> CanonicalMeshCacheStats {
+        CanonicalMeshCacheStats {
+            entries: self.entries.len(),
+            max_entries,
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+        }
+    }
+}
+
+fn canonical_mesh_cache_limit_from(raw: Option<&str>) -> usize {
+    raw.map(str::trim)
+        .filter(|raw| !raw.is_empty())
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CANONICAL_MESH_CACHE_LIMIT)
+}
+
+fn canonical_mesh_cache_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        canonical_mesh_cache_limit_from(
+            std::env::var(CANONICAL_MESH_CACHE_LIMIT_ENV)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+fn canonical_plant_mesh_cache() -> &'static CanonicalPlantMeshCache {
+    static CACHE: OnceLock<CanonicalPlantMeshCache> = OnceLock::new();
+    CACHE.get_or_init(CanonicalPlantMeshCache::new)
+}
+
+pub fn canonical_plant_mesh_cache_stats() -> CanonicalMeshCacheStats {
+    canonical_plant_mesh_cache().stats(canonical_mesh_cache_limit())
+}
+
+pub fn forget_canonical_plant_mesh_cache() -> usize {
+    canonical_plant_mesh_cache().forget_all()
+}
+
+pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(Arc<PlantMesh>, String)> {
     match element.primitive_instance.as_ref() {
         Some(instance) => {
-            let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*canonical);
-            let mesh_id = canonical_mesh_id(instance.key, &mesh);
-            Ok((mesh, mesh_id))
+            canonical_plant_mesh_cache().get_or_build(instance.key, canonical_mesh_cache_limit())
         }
         None => {
             let mesh = local_generated_mesh(element);
             let mesh_id = baked_mesh_id(&mesh);
-            Ok((mesh, mesh_id))
+            Ok((Arc::new(mesh), mesh_id))
         }
     }
 }
@@ -902,5 +1241,112 @@ mod tests {
             1
         );
         verify_content_addressed_lines(&c_path, &c_id).unwrap();
+    }
+
+    #[test]
+    fn verified_mesh_cache_short_circuits_non_racy_files_and_invalidates_on_change_or_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = box_mesh();
+        let path = dir.path().join(format!("{}.mesh", baked_mesh_id(&mesh)));
+        mesh.ser_to_file(&path).unwrap();
+
+        let cache = VerifiedMeshFileCache::new();
+        let now = SystemTime::now();
+        // Recorded immediately after write: within racy window -> must NOT short-circuit.
+        cache.record_verified(&path, true, 16, now);
+        assert!(!cache.try_clean_hit(&path, true), "within racy window must still verify");
+
+        // Recorded past the racy window -> clean hit with metadata match.
+        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
+        cache.record_verified(&path, true, 16, later);
+        assert!(cache.try_clean_hit(&path, true), "non-racy matching file must short-circuit");
+        assert!(!cache.try_clean_hit(&path, false), "disabled cache must never hit");
+
+        // External truncation invalidates cache automatically.
+        std::fs::write(&path, b"short").unwrap();
+        assert!(!cache.try_clean_hit(&path, true), "size change must invalidate cache");
+        assert_eq!(cache.stats(true, 16).entries, 0);
+
+        // Explicit invalidation (mesh_purge hook) clears path entry.
+        mesh.ser_to_file(&path).unwrap();
+        cache.record_verified(&path, true, 16, later);
+        assert!(cache.try_clean_hit(&path, true));
+        cache.invalidate_path(&path);
+        assert!(!cache.try_clean_hit(&path, true));
+    }
+
+    #[test]
+    fn verified_mesh_cache_env_parser_defaults_enabled_and_respects_false_flags() {
+        assert!(mesh_verify_cache_enabled_from(None));
+        assert!(mesh_verify_cache_enabled_from(Some("")));
+        assert!(mesh_verify_cache_enabled_from(Some("1")));
+        assert!(mesh_verify_cache_enabled_from(Some("true")));
+        for off in ["0", "false", "FALSE", "off", "no", " 0 "] {
+            assert!(!mesh_verify_cache_enabled_from(Some(off)), "{off}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod canonical_cache_tests {
+    use super::*;
+
+    #[test]
+    fn canonical_cache_reuses_arc_and_matches_uncached_mesh_and_id() {
+        let cache = CanonicalPlantMeshCache::new();
+        let key = PrimitiveMeshKey::CylinderV3 { segments: 16 };
+        let (uncached_mesh, uncached_id) = cache.get_or_build(key, 0).unwrap();
+        let (first_mesh, first_id) = cache.get_or_build(key, 8).unwrap();
+        let (second_mesh, second_id) = cache.get_or_build(key, 8).unwrap();
+
+        assert_eq!(first_id, uncached_id);
+        assert_eq!(second_id, uncached_id);
+        assert!(Arc::ptr_eq(&first_mesh, &second_mesh));
+        assert_eq!(first_mesh.vertices.len(), uncached_mesh.vertices.len());
+        assert_eq!(first_mesh.indices, uncached_mesh.indices);
+        assert_eq!(first_mesh.ser_to_bytes(), uncached_mesh.ser_to_bytes());
+
+        let stats = cache.stats(8);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(stats.hits, 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.evicted, 0);
+
+        assert_eq!(cache.forget_all(), 1);
+        assert_eq!(cache.stats(8).entries, 0);
+    }
+
+    #[test]
+    fn canonical_cache_evicts_when_limit_reached() {
+        let cache = CanonicalPlantMeshCache::new();
+        let _ = cache.get_or_build(PrimitiveMeshKey::BoxV1, 2).unwrap();
+        let _ = cache
+            .get_or_build(PrimitiveMeshKey::CylinderV3 { segments: 8 }, 2)
+            .unwrap();
+        let _ = cache
+            .get_or_build(PrimitiveMeshKey::CylinderV3 { segments: 12 }, 2)
+            .unwrap();
+
+        let stats = cache.stats(2);
+        assert!(stats.entries <= 2, "{stats:?}");
+        assert!(stats.evicted >= 1, "{stats:?}");
+    }
+
+    #[test]
+    fn canonical_cache_limit_parser_handles_defaults_and_zero() {
+        assert_eq!(
+            canonical_mesh_cache_limit_from(None),
+            DEFAULT_CANONICAL_MESH_CACHE_LIMIT
+        );
+        assert_eq!(
+            canonical_mesh_cache_limit_from(Some("")),
+            DEFAULT_CANONICAL_MESH_CACHE_LIMIT
+        );
+        assert_eq!(
+            canonical_mesh_cache_limit_from(Some("bad")),
+            DEFAULT_CANONICAL_MESH_CACHE_LIMIT
+        );
+        assert_eq!(canonical_mesh_cache_limit_from(Some("0")), 0);
+        assert_eq!(canonical_mesh_cache_limit_from(Some(" 256 ")), 256);
     }
 }
