@@ -1,11 +1,7 @@
 //! Point room queries over the current projection, without stored room edges.
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::fast_model::model_coverage::target_current;
-use crate::fast_model::{
-    model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno},
-    room_model::MemoryRoomCalculator,
-    room_resident,
-};
+use crate::{room::model::MemoryRoomCalculator, room::resident, fast_model::{model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno}}};
 use aios_core::RefnoEnum;
 use anyhow::{Context, ensure};
 use e3d_io::refno::RefNo;
@@ -139,7 +135,7 @@ async fn lookup_scoped(
     let serial = crate::spatial::state::lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)
         .await
         .ok_or(RoomNotReady("room jobs hold the spatial lock; retry"))?;
-    let rooms = room_resident::current_for_calculation()
+    let rooms = resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions are not ready"))?;
     let definition = rooms.input_version();
     let mut batches = Vec::with_capacity(pinned.len());
@@ -175,7 +171,7 @@ async fn lookup_scoped(
     .context("room calculation task failed")??;
     // 下面的核对不必持锁：算的过程中输入变了就判重试；放锁之后才落下的改动，答的仍是改动前
     drop(serial);
-    let after = room_resident::current_for_calculation()
+    let after = resident::current_for_calculation()
         .map_err(|_| RoomNotReady("room definitions became unavailable"))?;
     let rooms_stable = after.input_version() == definition;
     for (root, epoch, receipt, target) in &pinned {
@@ -263,7 +259,7 @@ mod tests {
         assert_eq!(reply["memberships"], serde_json::json!([]));
         assert_eq!(reply["room_membership"], true);
         assert!(reply["model_epoch"].is_null() && reply["source_sesno"].is_null());
-        let body = include_str!("room_read_through.rs")
+        let body = include_str!("read_through.rs")
             .split_once("pub(crate) async fn lookup(")
             .expect("lookup exists")
             .1
@@ -278,7 +274,7 @@ mod tests {
 
     #[test]
     fn a_point_lookup_bounds_its_lock_wait_and_builds_one_calculator() {
-        let body = include_str!("room_read_through.rs")
+        let body = include_str!("read_through.rs")
             .split_once("async fn lookup_scoped(")
             .expect("lookup_scoped exists")
             .1

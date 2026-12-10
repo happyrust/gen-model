@@ -17,8 +17,8 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::store_ops::dbnum_state::escape_surql_str;
-use crate::fast_model::room_resident::ResidentRoomModel;
-use crate::fast_model::room_topology::RoomHierarchy;
+use crate::room::resident::ResidentRoomModel;
+use crate::room::topology::RoomHierarchy;
 
 const STATEMENTS_PER_TX: usize = 64;
 
@@ -346,9 +346,9 @@ pub(crate) async fn sync_room_anchors_best_effort(model: &ResidentRoomModel) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::room_model::room_panel_map_from_groups;
-    use crate::fast_model::room_resident::{MeshCache, ResidentForm, ResidentManifest};
-    use crate::fast_model::room_topology::RoomGroup;
+    use crate::room::model::room_panel_map_from_groups;
+    use crate::room::resident::{MeshCache, ResidentForm, ResidentManifest};
+    use crate::room::topology::RoomGroup;
     use aios_core::{GeomInstQuery, ModelHashInst};
     use bevy_transform::components::Transform;
     use parry3d::bounding_volume::Aabb;
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn refresh_before_task_self_heals_unsynced_room_anchors_on_unchanged_path() {
-        let source = include_str!("room_resident.rs").replace("\r\n", "\n");
+        let source = include_str!("resident.rs").replace("\r\n", "\n");
         let body = source
             .split_once("pub(crate) async fn refresh_before_task_with(")
             .expect("refresh_before_task")
@@ -729,7 +729,7 @@ mod tests {
         use crate::fast_model::model_db_adapter::{
             PersistMedium, PersistTarget, persist_roots_batched,
         };
-        use crate::fast_model::room_edge_recompute::{
+        use crate::room::edge_recompute::{
             RootScope, recompute_dbnum_room_edges, render_panel_delta_statements,
             render_recalc_panel_topology_statements,
         };
@@ -737,8 +737,8 @@ mod tests {
             ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
             RootReceipt, packed_refno,
         };
-        use crate::fast_model::room_model::{MemoryRoomCalculator, box_mesh_for_test};
-        use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+        use crate::room::model::{MemoryRoomCalculator, box_mesh_for_test};
+        use crate::room::resident::{PanelBounds, PanelDelta, PanelMove};
         use e3d_io::refno::RefNo;
         use e3d_model::elmodl::GeometryId;
         use glam::DMat4;

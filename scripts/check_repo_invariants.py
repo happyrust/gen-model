@@ -653,6 +653,9 @@ def check_sealed_seams() -> None:
                 "room_reinit::",
                 "room_load",
                 "fast_model::room_",
+                "room::anchor_sync",
+                "room::reinit::",
+                "room::load",
             ),
         ),
         (
@@ -669,6 +672,7 @@ def check_sealed_seams() -> None:
             REPO_ROOT / "crates/aios-server/src/handlers/health.rs",
             (
                 "room_resident::resident_health",
+                "resident::resident_health",
                 "aabb_tree::spatial_tree_status",
                 "surreal_retry::sul_db_disconnect_snapshot",
             ),
@@ -724,7 +728,7 @@ def check_domain_seams() -> None:
         "fast_model::model_record_reader",
         "fast_model::model_source",
         "fast_model::model_write_behind",
-        "fast_model::room_model",
+        "room::model",
         "fast_model::root_set_cache",
         "fast_model::source_inputs",
     ):
@@ -741,9 +745,9 @@ def check_domain_seams() -> None:
         ("fast_model::model_db_adapter", "fast_model::model_write_behind"),
         ("fast_model::e3d_mesh_store", "fast_model::mesh_lod1"),
         (service, "fast_model::window_root_plan"),
-        ("fast_model::room_read_through", "fast_model::room_reinit"),
-        ("fast_model::room_recompute", "fast_model::room_reinit"),
-        ("fast_model::room_reverse", "fast_model::room_reinit"),
+        ("room::read_through", "room::reinit"),
+        ("room::recompute", "room::reinit"),
+        ("room::reverse", "room::reinit"),
     ):
         if dep in adj.get(mod, set()):
             fail(f"{mod} must not depend on {dep}")

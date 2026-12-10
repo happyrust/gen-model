@@ -776,7 +776,7 @@ pub fn resolve_center(
                 // （常驻房间模型启动时装载）。`rooms/{refno}/tree` 与 `nearby?refno=<房间>`
                 // 在 rocksdb 档下只有这一条取盒路；面板 refno 并入 `subtree`，
                 // `include_self=false` 照旧把「房间自己的面板」剔出结果。
-                if let Ok(model) = crate::fast_model::room_resident::current_for_calculation() {
+                if let Ok(model) = crate::room::resident::current_for_calculation() {
                     if let Some(room) = model
                         .map
                         .rooms

@@ -79,7 +79,7 @@ async fn read_room_memberships(
 /// 2. **库上的整库对齐承诺**（ADR-073 D14）：`dbnum_watermark.model_room_generation` ——「这个库的
 /// 的 `.mesh` 暂时读不出（→ g2）、期间 `/model/ensure` 按 g2 生成了这根、`.mesh` 恢复（→ g1）：库上 g1 == 常驻 g1，
 /// （`model_db_adapter::align_room_acks_along_chain`），所以「ACK ≠ 常驻」在库上与常驻同代时只剩「盖章之后另一代写的」
-/// 一种含义——第 2 层替不了它，回 `not_computed`，下一个任务的空段定向（`room_recompute::scope_for_task`）点名重算它。
+/// 一种含义——第 2 层替不了它，回 `not_computed`，下一个任务的空段定向（`room::recompute::scope_for_task`）点名重算它。
 fn room_calculation_status(
     memberships: usize,
     dbnum: u32,
@@ -87,13 +87,13 @@ fn room_calculation_status(
     library_room_generation: Option<&str>,
     room_bootstrap_status: Option<&str>,
 ) -> &'static str {
-    use crate::fast_model::room_resident::ResidentLifecycle;
+    use crate::room::resident::ResidentLifecycle;
 
     if !crate::options::room_membership() {
         return "disabled";
     }
     // `Degraded` 的模型照常算房间（ADR-073 D10）：缺几何的面板在保护集里、缺文件的库不在册，
-    let generation = match crate::fast_model::room_resident::lifecycle() {
+    let generation = match crate::room::resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. }
         | ResidentLifecycle::Degraded { generation, .. } => generation,
         ResidentLifecycle::Loading { .. } => return "initializing",
@@ -168,9 +168,9 @@ fn room_edges_ready(ack: ProcessAck, chasing_here: bool, aligned_on_store: bool)
     }
 }
 
-pub use crate::fast_model::room_resident::{library_room_alignment_is_current, resident_room_generation};
+pub use crate::room::resident::{library_room_alignment_is_current, resident_room_generation};
 #[cfg(test)]
-use crate::fast_model::room_resident::room_alignment_current;
+use crate::room::resident::room_alignment_current;
 
 #[derive(Clone)]
 pub struct QueryService {
@@ -365,7 +365,7 @@ impl QueryService {
     /// 随模型水位推进的派生面发布状态三元组
     /// `(published_version, stale, publication_status)`。
     /// 读透形态（`data_face = read-through`，`store_mode = mem` 派生出的那一档）没有数据批次，
-    /// 房间任务读实时行（`room_model::consumption_view`）。这时既没有「发布版本」也谈不上
+    /// 房间任务读实时行（`room::model::consumption_view`）。这时既没有「发布版本」也谈不上
     /// 「stale」——读透不承诺文件级发布语义，所以两格回 `null`、状态回 `unsupported`（审核 F-B）。
     /// ingest 形态（ADR-072 D4，publish 阶段退役）：**`published_version` = 该库的
     /// `model_sesno`**，读水位镜像、不问派生表。**`stale` = 该库有任务在飞**
@@ -671,10 +671,10 @@ impl QueryService {
                 .get()
                 .await
                 .map_err(|error| QueryError::new("SOURCE_UNAVAILABLE", error))?;
-            return crate::fast_model::room_read_through::lookup(refno, tree)
+            return crate::room::read_through::lookup(refno, tree)
                 .await
                 .map_err(|error| {
-                    if error.is::<crate::fast_model::room_read_through::RoomNotReady>() {
+                    if error.is::<crate::room::read_through::RoomNotReady>() {
                         QueryError::new("UPDATING", error)
                     } else {
                         room_source_error(error, &refno)
@@ -716,7 +716,7 @@ impl QueryService {
         let edges = read_room_memberships(&SUL_DB, &refno.to_string())
             .await
             .map_err(|error| QueryError::new("DATABASE_ERROR", error.to_string()))?;
-        let resident = crate::fast_model::room_resident::current_for_calculation().ok();
+        let resident = crate::room::resident::current_for_calculation().ok();
         let mut memberships = Vec::new();
         for edge in edges {
             let panel = RefnoEnum::from(

@@ -333,7 +333,7 @@ pub(crate) fn render_rollback(
     // 房间面整库删（房间本来就是整库重算，边上不带 sesno）。两句谓词都发：`in.dbnum`
     // 圈本库的面板 / 房间那一端，`out.dbnum` 圈本库的构件那一端。只发 `in` 会漏掉跨库那一半——
     // 本库构件被别的库的面板算成成员时，边挂在对方库的 `in` 上，清掉本库构件之后那条边
-    // 边行上没有 `dbnum` 列（`room_model::render_room_edge_row` /
+    // 边行上没有 `dbnum` 列（`room::model::render_room_edge_row` /
     // `render_room_panel_relate_write` 只写 `in / out / room_num / …`），所以只能走两端解引用。
     // 代价：解引用谓词用不上索引，这四句都是整表扫（审核 N8：SurrealDB 2.1.4 上 EXPLAIN 为
     // `Iterate Table`，见 `docs/evidence/2026-11-25-room-edge-delete-explain.md`）。回退与清库是
@@ -542,7 +542,7 @@ pub(crate) async fn rollback_to_watermark_on(
         .check()
         .with_context(|| format!("rollback dbnum {dbnum} watermark and marker statement"))?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
 
     Ok(RollbackReport {
@@ -586,8 +586,8 @@ const ROOM_MEMBER_EDGE_TABLE: &str = "room_relate";
 /// 本 Ref0 下全部构件名下的房间归属边：`room_relate` 里构件端（`out`）落在本 Ref0 区间里的那些。与 [`range_of`]
 /// 同一种用法——接在 `DELETE` / `SELECT count() … FROM` 后面，区间两端也是同一对。
 /// **为什么不按 id 区间**：`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件
-/// （`room_model::render_room_edge_row`），id 的 Ref0 区间与 `in.dbnum` 圈到的都是**面板**在本库的边。而边归构件
-/// 所在的库管：逐根生成按构件先删后写（ADR-073 D1，`room_model::render_root_room_edges`），清完之后重新生成的
+/// （`room::model::render_room_edge_row`），id 的 Ref0 区间与 `in.dbnum` 圈到的都是**面板**在本库的边。而边归构件
+/// 所在的库管：逐根生成按构件先删后写（ADR-073 D1，`room::model::render_root_room_edges`），清完之后重新生成的
 /// 只有本库的构件。按面板端删，**别的库的构件**算在本库面板名下的边就删掉了、没有人再写回来；本库构件算在
 /// **别的库的面板**名下的边又一条没清到。2026-11-22 实测：7330、1112 初始化完有 7,365 条边（面板都在 7997），
 /// 在 7997 上按需生成过一个节点、再初始化 7997，初始化入口清残留把这 7,365 条全删了，总数 59,314（应为 66,679），
@@ -1340,7 +1340,7 @@ async fn wipe_model_face_ranges_on(
     verify_model_face_gone_on(db, dbnum, &ref0s).await?;
     crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
     Ok(ModelFaceWipeResult {
         dbnum,
@@ -1705,7 +1705,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;
     execute_transactional_phase(db, "delete dbnum metadata", &metadata).await?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
 
     let mut verify = db
@@ -3693,7 +3693,7 @@ mod tests {
             });
     }
 
-    /// 跨库的房间边，**生产的写法**（`room_model::render_room_edge_row` / `render_room_panel_relate_write`：
+    /// 跨库的房间边，**生产的写法**（`room::model::render_room_edge_row` / `render_room_panel_relate_write`：
     /// `INSERT RELATION`；`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件，`room_panel_relate` 的 id 是
     /// `{房间}_{面板}`、`in` 是房间）。房间面板在 7997（Ref0 24381），8000（Ref0 24384）也有一块：
     /// - 8000 的两个构件算在 7997 的面板名下；

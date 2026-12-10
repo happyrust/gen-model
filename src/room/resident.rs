@@ -26,12 +26,12 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::shape::TriMesh;
 use sha2::{Digest, Sha256};
 
-use crate::fast_model::room_load::{
+use crate::room::load::{
     PanelProvenance, RoomFunnel, RoomLoadPolicy, RoomLoadReport, RoomLoadSummary,
 };
-use crate::fast_model::room_model::{RoomPanelMap, RoomPanels, room_panel_map_from_groups};
-use crate::fast_model::room_predicate::aabb_is_usable;
-use crate::fast_model::room_topology::{RoomGroup, RoomHierarchy, room_panel_groups};
+use crate::room::model::{RoomPanelMap, RoomPanels, room_panel_map_from_groups};
+use crate::room::predicate::aabb_is_usable;
+use crate::room::topology::{RoomGroup, RoomHierarchy, room_panel_groups};
 use crate::options::DataFace;
 
 /// 一份模型跟着哪一路形态走。
@@ -41,7 +41,7 @@ pub enum ResidentForm {
     /// ADR-062 一起作废）。名字保留是为了 `/health` 与回执的 `form` 字面不变。
     Published,
     /// 读透：当前文件会话，键 = 各 DESI `(dbnum, sesno, token)` 的规范摘要
-    /// （与 `room_topology::load_room_groups_from_files` 的 composite 同一个字符串）。
+    /// （与 `room::topology::load_room_groups_from_files` 的 composite 同一个字符串）。
     Latest,
 }
 
@@ -201,7 +201,7 @@ impl MeshCache {
     }
 }
 
-/// 读 `{geo_hash}.mesh`，经 [`crate::fast_model::room_predicate::panel_tri_mesh`]（焊接、剔退化、乘世界矩阵）
+/// 读 `{geo_hash}.mesh`，经 [`crate::room::predicate::panel_tri_mesh`]（焊接、剔退化、乘世界矩阵）
 /// 建判定用三角网——面板三角网全仓只有那一处口径。
 pub(crate) fn build_tri_mesh(
     mesh_dir: &Path,
@@ -211,7 +211,7 @@ pub(crate) fn build_tri_mesh(
     let file_path = mesh_dir.join(format!("{geo_hash}.mesh"));
     let mesh = PlantMesh::des_mesh_file(&file_path)
         .map_err(|error| format!("{}: {error}", file_path.display()))?;
-    crate::fast_model::room_predicate::panel_tri_mesh(&mesh, matrix)
+    crate::room::predicate::panel_tri_mesh(&mesh, matrix)
         .ok_or_else(|| format!("{}: 三角网转换失败", file_path.display()))
 }
 
@@ -265,7 +265,7 @@ fn geometry_digest_of(panels: &BTreeMap<RefnoEnum, ResidentPanel>) -> String {
     hex::encode(geometry.finalize())
 }
 
-/// 关键字过滤 + 命名校验后的在册视图——与 `room_model::load_room_panel_map` 的产物同形。
+/// 关键字过滤 + 命名校验后的在册视图——与 `room::model::load_room_panel_map` 的产物同形。
 pub(crate) fn registered_map(
     groups: &[RoomGroup],
     room_key_words: &[String],
@@ -280,9 +280,9 @@ pub(crate) fn registered_map_with_funnel(
     room_key_words: &[String],
     match_room_fn: impl Fn(&str) -> bool,
 ) -> (RoomPanelMap, RoomFunnel) {
-    let extractor = crate::fast_model::room_model::RoomNumExtractor::configured();
+    let extractor = crate::room::model::RoomNumExtractor::configured();
     let (keyword_groups, keyword_hits) =
-        crate::fast_model::room_topology::room_panel_groups_with_extractor(
+        crate::room::topology::room_panel_groups_with_extractor(
             groups,
             room_key_words,
             &extractor,
@@ -309,7 +309,7 @@ pub(crate) fn registered_panels(map: &RoomPanelMap) -> Vec<RefnoEnum> {
 /// 一份合成好的模型。字段是只读快照，换代整份替换。
 pub struct ResidentRoomModel {
     pub manifest: ResidentManifest,
-    /// 未过关键字的原始分组（`room_topology::RoomGroup`）；摘要从它算。
+    /// 未过关键字的原始分组（`room::topology::RoomGroup`）；摘要从它算。
     pub groups: Vec<RoomGroup>,
     /// 过关键字 + 命名校验的在册视图；`all_panels` 是成员候选的排除集。
     pub map: RoomPanelMap,
@@ -562,7 +562,7 @@ impl ResidentRoomModel {
 
     /// 一块在册面板此刻的世界盒：有几何就是它的盒；在保护集里 / 不在册 = `None`。只给 [`PanelDelta::between`]
     /// 填 `PanelMove` 用。此前这里还带着保护集成员的「上一次可用盒」（L1 的 `protected_bounds`）——反查拿它当旧盒去问
-    /// 「离开的成员在哪」；2026-09-19 L1-P 之后离开的成员从库上按面板取（`room_reverse::durable_panel_members`），
+    /// 「离开的成员在哪」；2026-09-19 L1-P 之后离开的成员从库上按面板取（`room::reverse::durable_panel_members`），
     pub(crate) fn current_bounds(&self, panel: RefnoEnum) -> Option<PanelBounds> {
         self.panels
             .get(&panel)
@@ -993,7 +993,7 @@ impl PartialEq for PanelBounds {
 impl Eq for PanelBounds {}
 
 /// 一块要反查的面板：`new` 管「进来的」成员（新盒里现在有谁，[`PanelDelta::query_boxes`] 只问它）；「离开的」成员
-/// 不问空间——库上此刻算在它名下的成员边就是精确答案（`room_reverse::durable_panel_members`，L1-P 2026-09-19）。
+/// 不问空间——库上此刻算在它名下的成员边就是精确答案（`room::reverse::durable_panel_members`，L1-P 2026-09-19）。
 /// `old` 是旧代里它此刻的盒（[`ResidentRoomModel::current_bounds`]，旧代在保护集 / 不在册 = `None`），**只给日志 /
 /// 新那一边没几何（那一代里它在 `missing_panels` / 不在册）就是 `None`。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1089,7 +1089,7 @@ impl PanelDelta {
     }
 
     /// 反查要拿去查空间的盒：`recalc` 的**新盒**——空间这一路只答「谁进来了」；「谁离开了」由库上此刻算在
-    /// [`Self::leaving_panels`] 名下的成员边答（`room_reverse::durable_panel_members`，L1-P 2026-09-19），旧盒不再问
+    /// [`Self::leaving_panels`] 名下的成员边答（`room::reverse::durable_panel_members`，L1-P 2026-09-19），旧盒不再问
     pub(crate) fn query_boxes(&self) -> Vec<Aabb> {
         self.recalc
             .iter()
@@ -1123,7 +1123,7 @@ impl PanelDelta {
 }
 
 /// 一段换代：常驻从 `from_generation` 换到 `to_generation`，面板动了 `panels`（非空）。反查按 `panels` 的新盒问谁进来、
-/// 按库上此刻算在这些面板名下的成员边问谁离开（L1-P）；别的库的命中停放出去时这一段就是它们的 `from → to`。定向准入（`room_recompute::scope_for_task`）沿这些段
+/// 按库上此刻算在这些面板名下的成员边问谁离开（L1-P）；别的库的命中停放出去时这一段就是它们的 `from → to`。定向准入（`room::recompute::scope_for_task`）沿这些段
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PanelSwap {
     pub from_generation: String,
@@ -1328,13 +1328,13 @@ async fn load_file_backed(
     policy: RoomLoadPolicy,
 ) -> anyhow::Result<ResidentRoomModel> {
     let load_started = Instant::now();
-    let crate::fast_model::room_topology::RoomGroupsFromFiles {
+    let crate::room::topology::RoomGroupsFromFiles {
         composite,
         tokens,
         by_file,
         missing_design,
         counts: group_counts,
-    } = crate::fast_model::room_topology::load_room_groups_from_files(hierarchy.clone(), policy)
+    } = crate::room::topology::load_room_groups_from_files(hierarchy.clone(), policy)
         .await
         .map_err(|error| {
             ResidentBuildError::new(form, None, format!("读文件侧房间分组失败: {error:#}"))
@@ -1344,7 +1344,7 @@ async fn load_file_backed(
         load_started.elapsed().as_millis()
     );
     let room_files = room_files_of(&by_file);
-    let groups = crate::fast_model::room_topology::flatten_groups_by_file(by_file);
+    let groups = crate::room::topology::flatten_groups_by_file(by_file);
     let (map, funnel) = registered_map_with_funnel(&groups, room_key_words, match_room_fn);
     let preload = preload_panel_projection(&tokens, &map, &room_files, policy).await?;
     let assemble_started = Instant::now();
@@ -1371,10 +1371,10 @@ async fn load_file_backed(
         policy,
         groups: group_counts,
         funnel,
-        rule: crate::fast_model::room_model::room_rule_with_matcher(
+        rule: crate::room::model::room_rule_with_matcher(
             &hierarchy,
             room_key_words,
-            &crate::fast_model::room_model::RoomNameMatcher::configured(),
+            &crate::room::model::RoomNameMatcher::configured(),
         ),
         panels: preload.provenance,
     })
@@ -2148,7 +2148,7 @@ impl ResidentRooms {
         }
     }
 
-    /// 换代段账本里的全部段（按记入先后）——定向准入沿它接段（`room_recompute::scope_for_task`）。
+    /// 换代段账本里的全部段（按记入先后）——定向准入沿它接段（`room::recompute::scope_for_task`）。
     pub(crate) fn swap_segments(&self) -> Vec<PanelSwap> {
         self.swaps.segments()
     }
@@ -2191,7 +2191,7 @@ impl ResidentRooms {
     /// 「重新初始化房间模型」的进程内清理（Spec 036 FR-003）：两种形态的两代模型、面板网格缓存、换代段账本
     /// 一起放掉，回到进程刚起来、还没建过模型的样子。返回放掉了什么。
     /// （之后逐库重算会把那个库整库重写）；新模型从空缓存建起，一块旧网格都拿不到。账本清空与进程重启等价：
-    /// 之后接不上段的库一律整库重算（`room_recompute::scope_for_task`），只会多算、不会漏算。
+    /// 之后接不上段的库一律整库重算（`room::recompute::scope_for_task`），只会多算、不会漏算。
     pub(crate) fn forget_all(&mut self) -> ForgottenRooms {
         let Self {
             published,
@@ -2247,7 +2247,7 @@ pub(crate) fn forget_installed_models() -> ForgottenRooms {
         .forget_all()
 }
 
-/// 进程内换代段账本的全部段（[`SwapLedger`]，M1）：定向准入的取数口，`room_recompute::swaps_for_task` 经它拿。
+/// 进程内换代段账本的全部段（[`SwapLedger`]，M1）：定向准入的取数口，`room::recompute::swaps_for_task` 经它拿。
 pub(crate) fn swap_segments() -> Vec<PanelSwap> {
     resident_rooms()
         .read()
@@ -2295,14 +2295,14 @@ pub(crate) struct EnsureOutcome {
 }
 
 /// 身份探针：只算「此刻这一路是哪一组文件版本」，不读拓扑、不读几何。
-/// 两形态同一把键：各 DESI 的冻结令牌摘要（`room_topology::latest_frozen_sources`），与
+/// 两形态同一把键：各 DESI 的冻结令牌摘要（`room::topology::latest_frozen_sources`），与
 async fn probe_manifest(
     form: ResidentForm,
     hierarchy: RoomHierarchy,
 ) -> anyhow::Result<Option<ResidentManifest>> {
     let _ = hierarchy;
     // Both faces use frozen E3D sources, never a database geometry snapshot.
-    let key = crate::fast_model::room_topology::latest_frozen_sources()
+    let key = crate::room::topology::latest_frozen_sources()
         .await?
         .composite;
     Ok(Some(ResidentManifest { form, key }))
@@ -2570,7 +2570,7 @@ pub(crate) async fn initialize_at_startup(
     mesh_dir: &Path,
 ) -> anyhow::Result<StartupInitOutcome> {
     // 启动只读缓存：这个入口不接策略参数，「全部重新生成」只有重新初始化房间模型那一条链要
-    // （源码钉 `room_load::tests::regenerate_is_requested_only_by_the_reinitialize_entry`）。
+    // （源码钉 `room::load::tests::regenerate_is_requested_only_by_the_reinitialize_entry`）。
     initialize_file_backed_at_startup(
         ResidentForm::for_face(face),
         hierarchy,
@@ -3018,7 +3018,7 @@ fn start_edge_recompute_in(
     RoomRebuildFlight { slot: state }
 }
 
-/// `room_topology::load_room_groups_from_files` 报数：这一轮要处理几个 MDB 设计库文件。
+/// `room::topology::load_room_groups_from_files` 报数：这一轮要处理几个 MDB 设计库文件。
 /// 进程级快照——换代重建（`ensure_current` / `rebuild_resident_now`）经过同一段时同样报数。
 pub(crate) fn note_source_files_total(total: usize) {
     note_source_files_total_in(coordinator_state_slot(), total);
@@ -3178,7 +3178,7 @@ pub fn rebuild_in_progress() -> bool {
     REBUILD_EXCLUSIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// 启动补齐（Spec 036 FR-033，`room_reinit::complete_at_startup`）接着做上一次没做完的重新初始化时，取的是同一份
+/// 启动补齐（Spec 036 FR-033，`room::reinit::complete_at_startup`）接着做上一次没做完的重新初始化时，取的是同一份
 /// 独占：补齐期间再触发的那一趟过不了闸（[`try_begin_rebuild`] 先取独占），经接口触发的生成同样不接
 /// 取不到 = 此刻已经有一趟重新初始化在做：它会从清理重新来过，补齐让位。
 pub(crate) fn try_resume_rebuild() -> Option<RebuildExclusive> {
@@ -3404,14 +3404,14 @@ pub async fn record_startup_init(result: Result<&StartupInitOutcome, &anyhow::Er
 pub struct ResidentInputs {
     pub hierarchy: RoomHierarchy,
     pub room_key_words: Vec<String>,
-    pub name_matcher: crate::fast_model::room_model::RoomNameMatcher,
+    pub name_matcher: crate::room::model::RoomNameMatcher,
     pub mesh_dir: PathBuf,
 }
 
 impl ResidentInputs {
     pub fn configured() -> Option<Self> {
         let hierarchy = RoomHierarchy::configured()?;
-        let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
+        let name_matcher = crate::room::model::RoomNameMatcher::configured();
         let option = aios_core::get_db_option();
         Some(Self {
             hierarchy,
@@ -3617,7 +3617,7 @@ fn set_rebuild_backoff(state: Option<RebuildBackoff>) {
 }
 
 /// 任务开工前把常驻房间模型对齐到**此刻的文件版本**（ADR-073 D12）。
-/// 探针便宜（[`crate::fast_model::room_topology::latest_frozen_sources`]：成员清单 + 每个 DESI
+/// 探针便宜（[`crate::room::topology::latest_frozen_sources`]：成员清单 + 每个 DESI
 /// 零 I/O 之外零成本；变了才整份重建——两层缓存（`room-groups-v2` 磁盘工件 / GroupCache 按文件令牌、
 /// `room-input-cache` 面板几何按文件的 `initialization_target_hash`）让没变的文件只付重开校验的钱，
 /// 真正重算的只有前进了的那几个文件的拓扑与面板几何。装载在 `lock_spatial_serial` 里整份替换
@@ -3655,7 +3655,7 @@ pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomRefer
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .for_membership(face);
-    let probe = match crate::fast_model::room_topology::latest_frozen_sources().await {
+    let probe = match crate::room::topology::latest_frozen_sources().await {
         Ok(frozen) => frozen,
         Err(error) => return refresh_failed(installed.as_deref(), &error),
     };
@@ -3667,7 +3667,7 @@ pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomRefer
             // 无缺口直接命中复用；带缺口（如启动期缺 CATA / 缺 DESI，后续外部补齐而 DESI 会话未变）
             // 在建模冷却期（>= 30s）与退避门放行后允许重探自愈，避免连发任务逐笔重扫。
             if !has_problems || !degraded_self_heal_due(model.built_at, &probe.composite, now) {
-                crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(model).await;
+                crate::room::anchor_sync::sync_room_anchors_best_effort(model).await;
                 return RoomReferenceRefresh::Unchanged {
                     key: probe.composite,
                 };
@@ -3701,7 +3701,7 @@ pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomRefer
         Ok(outcome) => {
             // 建成了：退避账清掉（下一次失败从 1 数起）。
             set_rebuild_backoff(None);
-            crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model)
+            crate::room::anchor_sync::sync_room_anchors_best_effort(&outcome.model)
                 .await;
             let previous_generation = installed.as_ref().map(|model| model.input_version());
             let generation = outcome.model.input_version();
@@ -3909,7 +3909,7 @@ pub fn resident_health(is_watched: impl Fn(u32) -> bool) -> serde_json::Value {
             serde_json::to_value(snapshot.progress).unwrap_or(serde_json::Value::Null),
         );
         // 认定漏斗、现行规则、装载计数（Spec 036 FR-042）：拿不到就是 null，不填 0。
-        for (name, value) in crate::fast_model::room_load::health_fields(load.as_ref()) {
+        for (name, value) in crate::room::load::health_fields(load.as_ref()) {
             target.insert(name.to_string(), value);
         }
         let room_record = snapshot.room_update_record;

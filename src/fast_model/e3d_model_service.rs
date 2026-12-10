@@ -53,11 +53,11 @@ use crate::fast_model::model_memory_store::{
 };
 
 #[cfg(test)]
-#[path = "orientation_increment_regression_tests.rs"]
+#[path = "../room/orientation_increment_regression_tests.rs"]
 mod orientation_increment_regression_tests;
 
 #[cfg(test)]
-#[path = "orientation_source_diff_fixture.rs"]
+#[path = "../room/orientation_source_diff_fixture.rs"]
 mod orientation_source_diff_fixture;
 
 #[cfg(test)]
@@ -445,7 +445,7 @@ pub(crate) fn spawn_generation_worker(
     queue: Arc<RootQueue>,
     caches: CachePool,
     mesh_dir: PathBuf,
-    rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
     crate::store_ops::concurrency::run_gated_cpu(move || {
         let mut cache = checkout_cache(&caches);
@@ -763,7 +763,7 @@ impl E3dModelService {
                 // 此前是 `model_file_identity_digest` 路径 + 长度 + 修改时间 + 会话）：token 里全是冻结那一刻的值，同一份 token 之后重开、文件被 SAVEWORK
                 // 追加过也算得出同一个数（`initialization_target_tests::initialization_target_survives_append_…`），
                 // `room_resident` 的 room-input-cache 就靠它让没变的文件只付重开校验的钱。它与
-                // `room_read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
+                // `room::read_through::target_current` 现场重算的公式对不上没关系：初始化的回执不进投影
                 let digest = hex::encode(Sha256::digest(frozen.commit_token_json()?.as_bytes()));
                 Ok::<_, anyhow::Error>((token, frozen, digest))
             })
@@ -898,7 +898,7 @@ impl E3dModelService {
         roots: &[String],
         failure_policy: GeometryFailurePolicy,
         sink: &tokio::sync::mpsc::Sender<GeneratedMemoryBatch>,
-        rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
         consumer: RunAheadFor,
     ) -> anyhow::Result<()> {
         let pin = self.pin(dbnum)?;
@@ -1153,7 +1153,7 @@ impl E3dModelService {
         dbnum: u32,
         roots: &[String],
         failure_policy: GeometryFailurePolicy,
-        rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
     ) -> anyhow::Result<E3dPersistReport> {
         crate::native_runtime::ensure_geometry_runtime()?;
         let (sender, mut receiver) = tokio::sync::mpsc::channel::<GeneratedMemoryBatch>(1);
@@ -2363,7 +2363,7 @@ impl E3dModelService {
     }
 
     /// Build one shared `DbSet` containing every pinned DESI database for
-    /// `room_topology::load_room_groups_from_files` so cache-missed files open
+    /// `room::topology::load_room_groups_from_files` so cache-missed files open
     /// the DESI inputs once instead of reopening every MDB file per DESI.
     pub(crate) fn build_topology_set(&self) -> anyhow::Result<Arc<DbSet>> {
         let set = DbSet::with_attlib_file_and_resolver(
@@ -2408,7 +2408,7 @@ impl E3dModelService {
     }
 }
 
-/// Lightweight hash planner for `room_resident::preload_panel_projection`:
+/// Lightweight hash planner for `room::resident::preload_panel_projection`:
 /// computes the exact same SHA-256 hash as
 /// [`E3dModelService::initialization_target_hash`] from frozen tokens and
 /// unrelated MDB files when `room-input-cache` hits.

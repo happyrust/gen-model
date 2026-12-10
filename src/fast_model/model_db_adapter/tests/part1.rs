@@ -1792,7 +1792,7 @@ async fn room_edges_and_the_spatial_epoch_ride_the_publication_transaction() {
 /// 多一个构件 / 没带 → `None`（现算）。
 #[test]
 fn carried_edges_pass_only_when_generation_and_element_set_both_match() {
-    use crate::fast_model::room_model::{RoomInput, carry_root_edges};
+    use crate::room::model::{RoomInput, carry_root_edges};
     let dir = tempfile::tempdir().unwrap();
     let calculator = room_calculator(dir.path());
     let records = vec![room_record(ROOM_ROOT_A, 100., 200.), room_record(RefNo::new(24383, 11), 300., 400.),];
@@ -1816,7 +1816,7 @@ fn carried_edges_pass_only_when_generation_and_element_set_both_match() {
 /// B/T4：`room_stage` 对带边的回执只渲染（`Carried`），渲出的语句与现算（`Recomputed`）**逐字相同**；
 #[test]
 fn room_stage_renders_carried_edges_and_recomputes_when_a_gate_fails() {
-    use crate::fast_model::room_model::{RoomInput, carry_root_edges};
+    use crate::room::model::{RoomInput, carry_root_edges};
     let dir = tempfile::tempdir().unwrap();
     let calculator = room_calculator(dir.path());
     let records = vec![room_record(ROOM_ROOT_A, 100., 200.), room_record(RefNo::new(24383, 11), 600., 700.),];

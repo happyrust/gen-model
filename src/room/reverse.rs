@@ -22,7 +22,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::model_domain::generation_root::refno_to_e3d;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
-use crate::fast_model::room_resident::PanelDelta;
+use crate::room::resident::PanelDelta;
 use crate::spatial::state::ensure_spatial_ready;
 
 /// 反查的结论。
@@ -100,7 +100,7 @@ impl AffectedRoots {
 /// 此刻 `{panel}->room_relate` 名下的每一个成员都要重算归属（[`durable_panel_members`]，精确集合，不靠旧盒、不怕重启丢盒）；
 /// 答得更准；在途还没落库的根（`/model/ensure` 并发生成、边还在 write-behind 队列里）若与挪走的面板有关，随它自己那一台
 /// `room_panels` 是这次重算用的那台计算器的房间面板集（[`MemoryRoomCalculator::room_panels`]）：树上只剔它们，
-/// [`MemoryRoomCalculator::room_panels`]: crate::fast_model::room_model::MemoryRoomCalculator::room_panels
+/// [`MemoryRoomCalculator::room_panels`]: crate::room::model::MemoryRoomCalculator::room_panels
 pub(crate) async fn affected_roots(
     db: &Surreal<Any>,
     store: &ModelMemoryStore,
@@ -294,7 +294,7 @@ pub(crate) fn fold_to_roots(
 }
 
 /// 库上此刻算在这些面板名下的成员：每块面板一句 `SELECT VALUE out FROM {panel}->room_relate`（`in` 是 `unique_room_relate`
-/// 的前缀，走索引；与 `room_model::existing_members_of_panel` 同一句，只是库句柄由调用方给、多块一次收齐），`out` 端打包去重。
+/// 的前缀，走索引；与 `room::model::existing_members_of_panel` 同一句，只是库句柄由调用方给、多块一次收齐），`out` 端打包去重。
 /// 这是「离开的成员」的精确集合（L1-P，2026-09-19）：一块面板动了 / 恢复了 / 不在册了，此前算在它名下的每一个成员都要重算
 pub(crate) async fn durable_panel_members(
     db: &Surreal<Any>,
@@ -1128,7 +1128,7 @@ mod tests {
 
     #[test]
     fn the_durable_tube_query_is_not_filtered_by_library() {
-        let production = include_str!("room_reverse.rs")
+        let production = include_str!("reverse.rs")
             .split_once("\n#[cfg(test)]")
             .expect("production code precedes the test module").0;
         let query = production

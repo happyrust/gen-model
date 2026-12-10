@@ -303,7 +303,7 @@ puhua_database_password = ""
 
 
 #【新增 2026-07-29】room_key_word（列表），替代旧键 room_keyword（单字符串，已废弃）。
-# 房间名关键词列表，用于房间面板关系匹配（fast_model/room_model.rs get_room_key_word）。
+# 房间名关键词列表，用于房间面板关系匹配（room/model.rs get_room_key_word）。
 # AMS 房间名形如 /1RX-RM03-R301；末段 R301 由 project_hd 规则校验。
 room_key_word = ["-RM"]
 

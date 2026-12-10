@@ -442,10 +442,10 @@ async fn start_with_purpose(
     let publication_policy = crate::model_domain::model_read_route::publication_policy(true);
     // 准入前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12），代号在对齐**之后**冻——启动房间屏障
     if purpose.explicit_room_generation().is_none() {
-        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+        crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     }
     let current_room_generation =
-        crate::fast_model::room_edge_recompute::required_room_generation()?;
+        crate::room::edge_recompute::required_room_generation()?;
     let room_generation = match purpose.explicit_room_generation() {
         Some(expected) => {
             anyhow::ensure!(
@@ -836,7 +836,7 @@ pub async fn current_roots(dbnum: u32) -> anyhow::Result<DbnumModelRootsView> {
         None,
         EnsurePurpose::OnDemand,
         crate::model_domain::model_read_route::publication_policy(true),
-        crate::fast_model::room_edge_recompute::required_room_generation()?,
+        crate::room::edge_recompute::required_room_generation()?,
     )
     .await?;
     Ok(roots_view(&snapshot))

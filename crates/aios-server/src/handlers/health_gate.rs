@@ -245,12 +245,12 @@ pub(crate) fn check_room_init_gate_with(
     allow_degraded: bool,
     startup_rooms_pending: bool,
 ) -> Result<(), ApiError> {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     if !aios_database::options::room_membership() {
         return Ok(());
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } | ResidentLifecycle::Unsupported { .. } => Ok(()),
         ResidentLifecycle::Degraded { problems, .. } => {
             if allow_degraded {
@@ -278,7 +278,7 @@ pub(crate) fn check_room_init_gate_with(
         .with_detail(json!({
             "status": "loading",
             "phase": phase,
-            "progress": room_resident::progress(),
+            "progress": resident::progress(),
         }))),
         ResidentLifecycle::Disabled { source }
             if source == STARTUP_NOT_EVALUATED_SOURCE && startup_rooms_pending =>
@@ -295,7 +295,7 @@ pub(crate) fn check_room_init_gate_with(
         }
         ResidentLifecycle::Disabled { .. } => Ok(()),
         ResidentLifecycle::Blocked { problems } => {
-            let last_failure = room_resident::last_failure();
+            let last_failure = resident::last_failure();
             let reason = last_failure
                 .as_ref()
                 .map(|failure| failure.reason.clone())
@@ -319,7 +319,7 @@ pub(crate) fn check_room_init_gate_with(
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
 pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: bool) -> Value {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     let required = aios_database::options::room_membership();
     if mode != "normal" {
@@ -342,7 +342,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": aios_database::options::room_membership_off_reason(),
         });
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } => json!({
             "required": true,
             "status": "ready",
@@ -379,7 +379,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": format!("房间参照模型正在初始化（阶段：{phase}）"),
         }),
         ResidentLifecycle::Blocked { problems } => {
-            let reason = room_resident::last_failure()
+            let reason = resident::last_failure()
                 .map(|failure| failure.reason)
                 .or_else(|| problems.first().cloned())
                 .unwrap_or_else(|| "房间参照模型初始化失败".to_string());

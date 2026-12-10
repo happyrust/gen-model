@@ -2172,7 +2172,7 @@ impl WindowRootSources {
             |refno| owner_chain_in_set(base, refno),
             &tiers,
         );
-        let configured_room_noun = crate::fast_model::room_topology::RoomHierarchy::configured()
+        let configured_room_noun = crate::room::topology::RoomHierarchy::configured()
             .map(|hierarchy| hierarchy.room_noun().to_string());
         let type_changed_base_room_nouns: Vec<(RefNo, String)> = plan
             .ledger
@@ -3244,7 +3244,7 @@ pub(crate) async fn build_model_update_plan_from_window(
     // 面板自身的变化（d-819 / ADR-073 D13）：本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL /
     // CFLOOR）→ 给本库排一条 `RoomOnly`——任务在本批根刷盘之后用现有几何重算本库全部根的两张
     // 的填法；不解析账本 `detail` 散文，仅按元数据门全集判定的 `CacheStamp` 过滤纯戳属性修改。
-    let configured_room_noun = crate::fast_model::room_topology::RoomHierarchy::configured()
+    let configured_room_noun = crate::room::topology::RoomHierarchy::configured()
         .map(|hierarchy| hierarchy.room_noun().to_string());
     if let Some(reason) = crate::model_domain::room_trigger::room_definition_change_excluding_cache_stamps(
         sources.plan.ledger.entries(),

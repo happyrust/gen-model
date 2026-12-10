@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use aios_database::model_domain::direct_tree::DirectTreeService;
-use aios_database::fast_model::room_model::RoomPanels;
+use aios_database::room::model::RoomPanels;
 use aios_database::spatial::rooms::{self, RoomsAvailability};
 
 /// 答复里 `caliber` 的唯一取值：构件自身 ∪ 全部后代（spec 045 FR-002）。客户端只认这个值：
@@ -496,7 +496,7 @@ async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Resu
     let keys: Vec<String> = roots.iter().map(|(key, _)| key.clone()).collect();
     let (current, owed) = tokio::join!(
         aios_database::fast_model::model_coverage::generation_roots_cache_current(&keys),
-        aios_database::fast_model::room_recompute::owed_dbnums_in_scope(),
+        aios_database::room::recompute::owed_dbnums_in_scope(),
     );
     let current = current.map_err(|error| format!("{error:#}"));
     let roots = roots
@@ -567,13 +567,13 @@ fn read_through_reply_answer(self_refno: RefU64, reply: &Value) -> Result<(Vec<E
 }
 
 /// 读透形态（内存库）：库里不落 `room_relate` 边，归属由常驻房间模型现算。
-/// 走 `room_read_through::lookup_with_members`（`e3d.room.lookup` 的同一条流水线，口径放宽到全部后代，
+/// 走 `room::read_through::lookup_with_members`（`e3d.room.lookup` 的同一条流水线，口径放宽到全部后代，
 /// 子树里的生成根逐个算）。房间模型正在按新数据更新（`RoomNotReady`）不是错误，是 `settled: false`。
 async fn read_through_answer(
     refno: RefnoEnum,
     tree: Arc<DirectTreeService>,
 ) -> Result<(Vec<Edge>, Settled)> {
-    use aios_database::fast_model::room_read_through::{RoomNotReady, lookup_with_members};
+    use aios_database::room::read_through::{RoomNotReady, lookup_with_members};
     match lookup_with_members(refno, tree).await {
         Ok(reply) => read_through_reply_answer(refno.refno(), &reply),
         Err(error) if error.is::<RoomNotReady>() => Ok((

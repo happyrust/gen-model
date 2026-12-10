@@ -1,5 +1,5 @@
 //! 房间触发的纯判据：窗口规划器看变更集，判断要不要排一条整库房间归属重算（`RoomOnly`）。
-//! 自 `fast_model::room_recompute` 迁出（plan 2026-12-07 dissolve-data-interface 5.3）：规划器在模型域，不能向上引用房间域。
+//! 自 `room::recompute` 迁出（plan 2026-12-07 dissolve-data-interface 5.3）：规划器在模型域，不能向上引用房间域。
 
 use std::collections::BTreeSet;
 
@@ -8,7 +8,7 @@ use e3d_io::refno::RefNo;
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 
 /// 房间定义族：房间节点（FRMW / SBFR）、`project_hd` 的容器（CWALL / CFLOOR）、面板本体（PANE）。
-/// 与 `room_topology::RoomHierarchy` 两种口径的并集——按 noun 判，不分口径：不在本项目层级里的
+/// 与 `room::topology::RoomHierarchy` 两种口径的并集——按 noun 判，不分口径：不在本项目层级里的
 /// noun 在本项目的文件里本来就不出现。
 pub(crate) const ROOM_DEFINITION_NOUNS: [&str; 5] = ["PANE", "FRMW", "SBFR", "CWALL", "CFLOOR"];
 

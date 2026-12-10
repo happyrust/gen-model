@@ -250,7 +250,7 @@ pub fn room_feature_status(
     store_connected: bool,
     worker_alive: bool,
 ) -> Value {
-    use crate::fast_model::room_resident::ResidentLifecycle;
+    use crate::room::resident::ResidentLifecycle;
 
     if !crate::options::room_membership() {
         return json!({
@@ -262,7 +262,7 @@ pub fn room_feature_status(
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
     let initialization = increment.initialization_snapshot();
-    let (generation, problems) = match crate::fast_model::room_resident::lifecycle() {
+    let (generation, problems) = match crate::room::resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. } => (generation, Vec::new()),
         ResidentLifecycle::Degraded {
             generation,
@@ -278,7 +278,7 @@ pub fn room_feature_status(
             return json!({"status": "unavailable", "reason": reason});
         }
         ResidentLifecycle::Disabled { source } => {
-            if source == crate::fast_model::room_resident::STARTUP_NOT_EVALUATED_SOURCE
+            if source == crate::room::resident::STARTUP_NOT_EVALUATED_SOURCE
                 && initialization.startup_rooms_pending
             {
                 return json!({"status": "initializing", "reason": "startup-pending"});
@@ -669,20 +669,20 @@ where
         .map(|plan| plan.health_json())
         .unwrap_or(Value::Null);
     if matches!(
-        crate::fast_model::room_resident::lifecycle(),
-        crate::fast_model::room_resident::ResidentLifecycle::Degraded { .. }
+        crate::room::resident::lifecycle(),
+        crate::room::resident::ResidentLifecycle::Degraded { .. }
     ) {
         degraded.push("room");
     }
     let room_build = json!({
-        "resident": crate::fast_model::room_resident::resident_health(|dbnum| {
+        "resident": crate::room::resident::resident_health(|dbnum| {
             increment.watch_admits(dbnum)
         }),
         "bootstrap": increment.initialization_snapshot().room_bootstrap,
-        "parked": crate::fast_model::room_reverse::parked_health(),
-        "alignment_debt": crate::fast_model::room_recompute::alignment_debt_health().await,
-        "debt_sweep": crate::fast_model::room_recompute::debt_sweep_health(),
-        "reinit": crate::fast_model::room_reinit::health(),
+        "parked": crate::room::reverse::parked_health(),
+        "alignment_debt": crate::room::recompute::alignment_debt_health().await,
+        "debt_sweep": crate::room::recompute::debt_sweep_health(),
+        "reinit": crate::room::reinit::health(),
     });
     let read_through = match within_health_budget(read_through_health).await {
         Some(health) => health,

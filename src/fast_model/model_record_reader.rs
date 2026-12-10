@@ -609,7 +609,7 @@ fn sort_overlay_records(records: &mut [ProjectedGeometry]) {
 
 /// 只读库上的基线：一根名下全部 `inst_relate` / `tubi_relate` 行（有世界盒与世界变换的），不看投影。
 /// 整库房间重算（ADR-073 D13）对**不在投影里**的根——初始化的模型行（ADR-077 D5）、落盘形态重启前
-/// 生成的——从这里读回几何再算归属（`room_model::durable_room_inputs`）；投影里有回执的根不该走这里，
+/// 生成的——从这里读回几何再算归属（`room::model::durable_room_inputs`）；投影里有回执的根不该走这里，
 pub(crate) async fn durable_records_of_root(
     db: &Surreal<Any>,
     root: RefnoEnum,
@@ -985,7 +985,7 @@ mod tests {
     /// 库上行回读（`durable_room_inputs`，整库重算对不在投影里的根；这里用 `projection_record_to_query`
     #[test]
     fn a_canonical_implied_tube_has_the_same_mesh_to_world_on_the_projected_and_durable_paths() {
-        use crate::fast_model::room_model::{RoomInput, durable_room_inputs};
+        use crate::room::model::{RoomInput, durable_room_inputs};
         use e3d_model::primitive_instance::PrimitiveMeshKey;
         let root = RefNo::new(24384, 26606);
         let world = DMat4::from_scale_rotation_translation(
@@ -1043,8 +1043,8 @@ mod tests {
     /// 299.99927，判在房间外。两条路都取后者（库里只存得下它），这件才不会在重新生成与整库重算之间来回进出房间。
     #[test]
     fn a_component_on_the_room_floor_gets_the_same_points_on_both_paths() {
-        use crate::fast_model::room_model::{ RoomInput, box_mesh_for_test, durable_room_inputs, world_points_of, };
-        use crate::fast_model::room_predicate::{panel_tri_mesh, point_inside_panel};
+        use crate::room::model::{ RoomInput, box_mesh_for_test, durable_room_inputs, world_points_of, };
+        use crate::room::predicate::{panel_tri_mesh, point_inside_panel};
         use glam::{DQuat, DVec3, Mat4, Vec3};
         let stored_rotation = [0.992_339_43_f32, -0.123_541_47, -5.566_983e-5, 7.361_796e-5];
         let world = DMat4::from_rotation_translation(

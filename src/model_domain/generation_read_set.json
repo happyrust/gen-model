@@ -263,11 +263,11 @@
 ],
 "gen_model":{
 "files":[
-"src/fast_model/room_model.rs",
-"src/fast_model/room_topology.rs",
-"src/fast_model/room_predicate.rs",
-"src/fast_model/room_resident.rs",
-"src/fast_model/room_read_through.rs",
+"src/room/model.rs",
+"src/room/topology.rs",
+"src/room/predicate.rs",
+"src/room/resident.rs",
+"src/room/read_through.rs",
 "src/model_domain/structural_connection.rs",
 "src/model_domain/cable_endpoint.rs",
 "src/fast_model/window_root_plan.rs",

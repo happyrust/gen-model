@@ -2027,7 +2027,7 @@ fn resolve_and_attributes_at_deserialize_without_required_fields() {
 
 #[test]
 fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
-    use aios_database::fast_model::room_resident::{ ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope, };
+    use aios_database::room::resident::{ ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope, };
     let scope = TestLifecycleScope::enter();
     if !aios_database::options::room_membership() {
         return;

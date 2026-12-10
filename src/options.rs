@@ -2089,7 +2089,7 @@ pub fn room_membership() -> bool {
     room_membership_capable()
 }
 
-/// 编译时有没有房间层级特性（`project_hd` / `project_hh`，与 `room_topology::RoomHierarchy::configured`
+/// 编译时有没有房间层级特性（`project_hd` / `project_hh`，与 `room::topology::RoomHierarchy::configured`
 /// 同一对）。
 const ROOM_HIERARCHY_COMPILED: bool = cfg!(any(feature = "project_hd", feature = "project_hh"));
 

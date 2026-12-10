@@ -18,7 +18,7 @@ use crate::fast_model::model_db_adapter::{
     persist_dbnum, persist_roots_batched_unacked,
 };
 use crate::fast_model::model_types::{ModelTarget, PersistMedium};
-use crate::fast_model::room_edge_recompute::frozen_room_calculator;
+use crate::room::edge_recompute::frozen_room_calculator;
 use crate::fast_model::model_memory_store::{
     ModelMemoryStore, OverlayRejected, ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };

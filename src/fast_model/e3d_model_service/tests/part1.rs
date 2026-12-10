@@ -225,7 +225,7 @@ fn project_historical_records_stops_before_baking_once_cancelled() {
 /// 与库上 `tubi_relate` 行回读（实例变换单位阵）算出的边也对不上（2026-09-17 修）。
 #[test]
 fn bake_time_room_input_matches_the_projected_record() {
-    use crate::fast_model::room_model::RoomInput;
+    use crate::room::model::RoomInput;
     let root = RefNo::new(24383, 100);
     let branch = RefNo::new(24383, 73948);
     let equi = RefNo::new(24383, 200);
@@ -294,8 +294,8 @@ fn bake_time_room_input_matches_the_projected_record() {
 /// 把全部构件与收拢后的边装进 `room`。算不出（面板网格缺）= 这件几何 `Err`、文案带「room membership」
 #[test]
 fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_it_cannot() {
-    use crate::fast_model::room_model::{ RoomInput, RoomPanelMap, RoomPanels, box_mesh_for_test, };
-    use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
+    use crate::room::model::{ RoomInput, RoomPanelMap, RoomPanels, box_mesh_for_test, };
+    use crate::room::resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
     let dir = tempfile::tempdir().unwrap();
     let mesh_dir = dir.path().to_path_buf();
     box_mesh_for_test(glam::Vec3::ZERO, glam::Vec3::splat(1000.)).ser_to_file(&mesh_dir.join("panel.mesh")).unwrap();
@@ -327,7 +327,7 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
             &[panel_record],
             Arc::<MeshCache>::default(),
         ));
-        crate::fast_model::room_model::MemoryRoomCalculator::new(model, mesh_dir.clone())
+        crate::room::model::MemoryRoomCalculator::new(model, mesh_dir.clone())
             .expect("calculator")
     };
     let element_at = |seq: u32, center: glam::DVec3| {
@@ -397,7 +397,7 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
         let record = &commit.upserts[0];
         let from_flush = rooms.calculate_for_root(std::slice::from_ref(record)).unwrap();
         assert_eq!(
-            crate::fast_model::room_model::merge_root_edges(expected),
+            crate::room::model::merge_root_edges(expected),
             from_flush,
             "bake 时的边 == flush 回读算的边: {}",
             record.label()
@@ -556,7 +556,7 @@ fn bake_computes_room_edges_from_the_mesh_it_is_about_to_write() {
     assert!(
         recipe.contains("projected_mesh_to_world(")
             && projection.contains("world_bounds: element.world_bounds,"),
-        "「网格 → 世界」经 room_model::projected_mesh_to_world；世界盒同一份"
+        "「网格 → 世界」经 model::projected_mesh_to_world；世界盒同一份"
     );
     for (function, carries) in [
         ("async fn produce_slices(", "rooms.clone(),"),

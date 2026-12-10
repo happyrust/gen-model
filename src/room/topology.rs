@@ -1,5 +1,5 @@
 //! 房间 → 面板拓扑的**文件侧**来源（ADR-010 房间面在 ADR-056 N7 / ADR-053 direct 读模式下的替身）。
-//! legacy 的 `room_model::load_room_panel_groups`（2026-09-08 随 S4 退役）从 SurrealDB 的 noun 表
+//! legacy 的 `room::model::load_room_panel_groups`（2026-09-08 随 S4 退役）从 SurrealDB 的 noun 表
 //! （`FRMW` / `SBFR`）+ `pe_owner` 图读「哪些是房间、房间下有哪些面板」，于是不跑数据解析的部署
 //! 与从未解析过的库上是 **0 间房**——`build_room_relations` 打印「0 间房 / 0 块面板」、盖章成功，
 //! 房间子系统整体静默不工作。本模块把同一份口径搬到 e3d-io `DbSet` 上，如今是**唯一**来源：
@@ -27,7 +27,7 @@ use crate::model_domain::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
 use crate::fast_model::source_inputs::SourceIndex;
-use crate::fast_model::room_model::{RoomPanelMap, room_panel_map_from_groups};
+use crate::room::model::{RoomPanelMap, room_panel_map_from_groups};
 
 /// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -399,7 +399,7 @@ pub(crate) fn collect_room_groups(
 pub(crate) fn room_panel_groups_with_extractor(
     groups: &[RoomGroup],
     room_key_words: &[String],
-    extractor: &crate::fast_model::room_model::RoomNumExtractor,
+    extractor: &crate::room::model::RoomNumExtractor,
 ) -> (Vec<(RefnoEnum, String, Vec<RefnoEnum>)>, usize) {
     let mut keyword_hits = 0usize;
     let mut out = Vec::new();
@@ -427,7 +427,7 @@ pub(crate) fn room_panel_groups(
     room_panel_groups_with_extractor(
         groups,
         room_key_words,
-        &crate::fast_model::room_model::RoomNumExtractor::default(),
+        &crate::room::model::RoomNumExtractor::default(),
     )
     .0
 }
@@ -593,7 +593,7 @@ fn remember_groups(
 }
 
 /// 从当前 MDB 的每个设计库文件（各自的生成会话：钉住的或文件最新，ADR-054 Q1）读出房间
-/// → 面板映射。`room_model::load_room_panel_map` 在 direct 读模式下走这里。
+/// → 面板映射。`room::model::load_room_panel_map` 在 direct 读模式下走这里。
 pub(crate) async fn load_room_panel_map_from_files<F>(
     room_key_words: &[String],
     hierarchy: RoomHierarchy,
@@ -605,7 +605,7 @@ where
     // 只读映射入口照常读缓存；「全部重新生成」只有重新初始化房间模型那一条链要。
     let by_file = load_room_groups_from_files(
         hierarchy,
-        crate::fast_model::room_load::RoomLoadPolicy::Reuse,
+        crate::room::load::RoomLoadPolicy::Reuse,
     )
     .await?
     .by_file;
@@ -639,11 +639,11 @@ pub struct RoomGroupsFromFiles {
     /// 见 [`FrozenDesignSources::missing_design`]。
     pub missing_design: Vec<(u32, String)>,
     /// 这些分组各是怎么来的：读缓存 / 重扫设计文件各多少个库（Spec 036）。
-    pub counts: crate::fast_model::room_load::GroupLoadCounts,
+    pub counts: crate::room::load::GroupLoadCounts,
 }
 
 /// 摊平「按文件分好的分组」。房间从哪个文件来只有 `/health` 的点名要（见
-/// `room_resident::load_live_on` 的 `room_files`），别的读法照旧只看一整份分组。
+/// `room::resident::load_live_on` 的 `room_files`），别的读法照旧只看一整份分组。
 pub fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGroup> {
     by_file.into_iter().flat_map(|(_, groups)| groups).collect()
 }
@@ -651,7 +651,7 @@ pub fn flatten_groups_by_file(by_file: Vec<(u32, Vec<RoomGroup>)>) -> Vec<RoomGr
 /// 此刻 MDB 全部**有文件的**设计库的冻结源（按 dbnum 序）、各自的提交令牌、这一组文件版本的
 /// 规范摘要（令牌 JSON 序列化再摘要），以及声明了却没有文件的 DESI 清单。
 /// 摘要只认「有哪些文件、各停在哪个会话」，**不读一个字节的拓扑内容**——常驻房间模型的
-/// 读透侧拿它当换代键（`room_resident::ensure_current` 每轮都要算一次）。它与
+/// 读透侧拿它当换代键（`room::resident::ensure_current` 每轮都要算一次）。它与
 /// [`load_room_groups_from_files`] 算出来的必须是同一个字符串，所以两边共用本函数：
 /// 缺文件的 DESI **不是** Err（ADR-073 D8，2026-09-16）：它们进 [`FrozenDesignSources::missing_design`]，
 /// 常驻模型按有的文件建、生命周期记 `Degraded`；此前 `require_design_files()?` 让 MDB 缺一个 DESI 就
@@ -728,11 +728,11 @@ async fn load_topology_groups_with_cache<F, Fut>(
     hierarchy: RoomHierarchy,
     cache_dir: &Path,
     cache: &GroupCache,
-    policy: crate::fast_model::room_load::RoomLoadPolicy,
+    policy: crate::room::load::RoomLoadPolicy,
     mut build_misses: F,
 ) -> anyhow::Result<(
     Vec<(u32, Vec<RoomGroup>)>,
-    crate::fast_model::room_load::GroupLoadCounts,
+    crate::room::load::GroupLoadCounts,
 )>
 where
     F: FnMut(Vec<PendingTopologyMiss>) -> Fut,
@@ -752,10 +752,10 @@ where
         >,
 {
     let total = sources.len();
-    crate::fast_model::room_resident::note_source_files_total(total);
+    crate::room::resident::note_source_files_total(total);
     let mut slots: Vec<Option<(u32, Vec<RoomGroup>)>> = vec![None; total];
     let mut misses = Vec::new();
-    let mut counts = crate::fast_model::room_load::GroupLoadCounts::default();
+    let mut counts = crate::room::load::GroupLoadCounts::default();
 
     for (index, source) in sources.iter().enumerate() {
         let started = std::time::Instant::now();
@@ -788,7 +788,7 @@ where
             );
             slots[index] = Some((dbnum, cached.as_ref().clone()));
             counts.from_cache += 1;
-            crate::fast_model::room_resident::note_source_file_done();
+            crate::room::resident::note_source_file_done();
             continue;
         }
         let stored = if policy.reads_cache() {
@@ -820,7 +820,7 @@ where
             );
             slots[index] = Some((dbnum, groups.as_ref().clone()));
             counts.from_cache += 1;
-            crate::fast_model::room_resident::note_source_file_done();
+            crate::room::resident::note_source_file_done();
             continue;
         }
         misses.push(PendingTopologyMiss {
@@ -862,7 +862,7 @@ where
             );
             *slot = Some((dbnum, fresh.as_ref().clone()));
             counts.rescanned += 1;
-            crate::fast_model::room_resident::note_source_file_done();
+            crate::room::resident::note_source_file_done();
         }
     }
     let by_file = slots
@@ -882,7 +882,7 @@ where
 /// `policy`：启动与开工前对齐读分组缓存；重新初始化房间模型全部重扫设计文件（Spec 036）。
 pub async fn load_room_groups_from_files(
     hierarchy: RoomHierarchy,
-    policy: crate::fast_model::room_load::RoomLoadPolicy,
+    policy: crate::room::load::RoomLoadPolicy,
 ) -> anyhow::Result<RoomGroupsFromFiles> {
     let frozen = latest_frozen_sources().await?;
     let FrozenDesignSources {
@@ -1023,7 +1023,7 @@ pub async fn load_room_groups_from_files(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::room_model::match_room_name_hd;
+    use crate::room::model::match_room_name_hd;
     use aios_core::RefU64;
     use std::cell::Cell;
 
@@ -1034,7 +1034,7 @@ mod tests {
     /// 里按清单键选拓扑；文件侧分组仍按文件分好（`by_file` 的 dbnum 是**文件**库号）。
     #[test]
     fn room_topology_has_no_published_view_and_never_queries_the_database() {
-        let source = include_str!("room_topology.rs");
+        let source = include_str!("topology.rs");
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
         for needle in [
             "SUL_DB",
@@ -1230,7 +1230,7 @@ mod tests {
     /// 不得直接读 noun 表；legacy 的 `load_room_panel_groups` 与 `direct_read_mode` 那道门
     #[test]
     fn room_model_routes_both_topology_entries_to_file_topology() {
-        let source = include_str!("room_model.rs");
+        let source = include_str!("model.rs");
         let load = source
             .split_once("pub async fn load_room_panel_map(")
             .expect("load_room_panel_map")
@@ -1381,7 +1381,7 @@ mod tests {
 
     #[test]
     fn the_group_cache_has_an_eviction_bound() {
-        let source = include_str!("room_topology.rs")
+        let source = include_str!("topology.rs")
             .replace("\r\n", "\n")
             .split_once("#[cfg(test)]\nmod tests {")
             .expect("测试跟在生产代码后面").0.to_string();
@@ -1428,7 +1428,7 @@ mod tests {
     /// 文件的工件全部作废、整份重解析（ams7997 实测 6–7 s / 文件）。
     #[test]
     fn the_room_groups_artifact_is_addressed_by_the_file_not_the_composite() {
-        let source = include_str!("room_topology.rs")
+        let source = include_str!("topology.rs")
             .replace("\r\n", "\n")
             .split_once("#[cfg(test)]\nmod tests {")
             .expect("测试跟在生产代码后面").0.to_string();
@@ -1451,7 +1451,7 @@ mod tests {
     #[tokio::test]
     async fn parallel_topology_loader_preserves_order_handles_partial_hits_and_propagates_errors() {
         use aios_e3d_record::frozen_source::FrozenSource;
-        use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
+        use crate::room::load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         let _serial = group_cache_test_guard();
         let dir = tempfile::tempdir().unwrap();
@@ -1588,7 +1588,7 @@ mod tests {
     #[tokio::test]
     async fn regenerate_rescans_every_file_and_leaves_both_caches_holding_the_fresh_groups() {
         use aios_e3d_record::frozen_source::FrozenSource;
-        use crate::fast_model::room_load::{GroupLoadCounts, RoomLoadPolicy};
+        use crate::room::load::{GroupLoadCounts, RoomLoadPolicy};
         use std::sync::atomic::{AtomicUsize, Ordering};
         type Built = Vec<(
             usize,

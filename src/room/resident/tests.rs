@@ -1,5 +1,5 @@
 use super::*;
-use crate::fast_model::room_model::match_room_name_hd;
+use crate::room::model::match_room_name_hd;
 use aios_core::RefU64;
 use bevy_transform::components::Transform;
 use glam::Vec3;
@@ -342,7 +342,7 @@ async fn a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_
 /// 行为见 `a_refresh_waiting_for_the_lock_steps_aside_once_reinitialize_holds_the_gate`。
 #[test]
 fn the_task_start_refresh_rechecks_loading_between_the_lock_and_the_probe() {
-    let source = include_str!("../room_resident.rs").replace("\r\n", "\n");
+    let source = include_str!("../resident.rs").replace("\r\n", "\n");
     let body = source
         .split_once("pub(crate) async fn refresh_before_task_with(")
         .expect("开工前对齐")
@@ -424,7 +424,7 @@ fn install_reports_which_panels_moved_and_where_their_boxes_are() {
     assert!(delta.query_boxes().is_empty(), "removed 不带盒");
     assert!(!delta.is_empty());
 
-    // 段的两端就是两代的 `input_version`，任何任务的准入链都能沿它接（`room_recompute::scope_for_task`）。
+    // 段的两端就是两代的 `input_version`，任何任务的准入链都能沿它接（`room::recompute::scope_for_task`）。
     let segments = rooms.swap_segments();
     assert_eq!(segments.len(), 2, "{segments:?}");
     assert_eq!(
@@ -443,7 +443,7 @@ fn install_reports_which_panels_moved_and_where_their_boxes_are() {
     assert_eq!(health["segments"].as_array().map(Vec::len), Some(2));
 }
 
-/// （`room_reverse::durable_panel_members`，[`PanelDelta::leaving_panels`]），旧盒不再是反查的输入：`query_boxes` 只有新盒、
+/// （`room::reverse::durable_panel_members`，[`PanelDelta::leaving_panels`]），旧盒不再是反查的输入：`query_boxes` 只有新盒、
 #[test]
 fn a_panel_that_regains_geometry_after_protection_is_looked_up_by_its_new_box_and_its_durable_members()
  {
@@ -828,7 +828,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     let generation = ensure.find("required_room_generation()?;").expect("ensure 准入冻代号");
     assert!(refresh < generation, "代号在对齐之后冻");
     assert!(ensure[..refresh].contains("explicit_room_generation().is_none()"), "启动房间屏障那一档不换代");
-    let topology = include_str!("../room_topology.rs");
+    let topology = include_str!("../topology.rs");
     let probe = topology
         .split_once("pub(crate) async fn latest_frozen_sources(")
         .expect("探针")
@@ -846,7 +846,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
 /// 源码钉（审核 P3-7）：在册视图之差只算一遍——`ResidentRooms::install` 算的那一份随
 #[test]
 fn the_task_start_refresh_reuses_the_install_diff_instead_of_computing_it_twice() {
-    let source = include_str!("../room_resident.rs")
+    let source = include_str!("../resident.rs")
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
     fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
@@ -999,7 +999,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
     assert_eq!(
         sites,
         [
-            "fast_model/room_edge_recompute.rs::refresh_room_reference_before_task",
+            "room/edge_recompute.rs::refresh_room_reference_before_task",
             "runtime_exec/batch_worker.rs::execute_frozen_batch_body",
             "runtime_exec/batch_worker.rs::execute_model_only_body",
             "runtime_exec/dbnum_initialize.rs::model_half_inner",
@@ -1008,7 +1008,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         ],
         "开工前对齐的生产调用点变了：新调用点先确认它（与它的调用方）不在 lock_spatial_serial 之内，再进这张表"
     );
-    let own = production_part(include_str!("../room_resident.rs"));
+    let own = production_part(include_str!("../resident.rs"));
     let refresh_at = own.find("pub(crate) async fn refresh_before_task_with(").expect("开工前对齐");
     let (_, refresh) = enclosing_fn(own, refresh_at + "pub(crate) async fn ".len());
     assert!(
@@ -1082,7 +1082,7 @@ fn degraded_self_heal_respects_built_at_cooldown_and_exponential_probe_backoff()
 #[test]
 fn the_task_start_refresh_backs_off_before_rebuilding_and_settles_the_ledger_on_both_outcomes()
 {
-    let source = include_str!("../room_resident.rs")
+    let source = include_str!("../resident.rs")
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
     let refresh = source.split_once("pub(crate) async fn refresh_before_task_with(").expect("函数头").1;
@@ -1290,7 +1290,7 @@ async fn renumber_statements_change_only_the_room_num_column_of_the_intersection
 /// ——`room_model.rs` 的凭据读法就在注释里点名 `resident_blocked` 为什么会先于全量重建
 #[test]
 fn membership_paths_only_take_the_model_through_for_membership() {
-    for (name, source) in [("room_model.rs", include_str!("../room_model.rs"))] {
+    for (name, source) in [("room_model.rs", include_str!("../model.rs"))] {
         let mentions: Vec<&str> = source
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
@@ -1417,7 +1417,7 @@ fn resident_health_carries_the_last_generation_swap_and_the_guard_verdict() {
 fn missing_geometry_is_grouped_by_the_file_dbnum_not_the_refno_dbnum() {
     let by_file = vec![(7997, vec![group(5, "/1RX-RM03-R301", &[7, 8])]), (8000, vec![group(6, "/1RX-RM03-R302", &[9])]),];
     let room_files = room_files_of(&by_file);
-    let flat = crate::fast_model::room_topology::flatten_groups_by_file(by_file);
+    let flat = crate::room::topology::flatten_groups_by_file(by_file);
     let map = registered_map(&flat, &keywords(), match_room_name_hd);
     let model = ResidentRoomModel::assemble(
         manifest(ResidentForm::Published, "m1"),
@@ -1500,16 +1500,16 @@ fn startup_init_summary_names_every_file_and_groups_missing_geometry_by_dbnum() 
     assert!(line.starts_with("[房间初始化] latest 文件 [8000@12 冻结 5ms, 7997@155 冻结 7370ms] → "), "{line}");
 }
 
-/// `room_topology::latest_frozen_sources` 的 composite（发布清单键随 ADR-062 作废）。它在这里
+/// `room::topology::latest_frozen_sources` 的 composite（发布清单键随 ADR-062 作废）。它在这里
 #[test]
 fn the_manifest_probe_takes_both_keys_from_their_canonical_source() {
-    let source = include_str!("../room_resident.rs");
+    let source = include_str!("../resident.rs");
     let probe = source
         .split_once("async fn probe_manifest(")
         .expect("probe_manifest 必须存在")
         .1.split_once("pub(crate) async fn ensure_current(").expect("probe_manifest 后面就是 ensure_current").0;
     assert!(!probe.contains("published_file_inputs") && !probe.contains("manifest_key("), "两种形态均使用文件侧版本，不能读旧发布快照: {probe}");
-    assert!(probe.contains("latest_frozen_sources()"), "读透侧的键必须来自 room_topology::latest_frozen_sources: {probe}");
+    assert!(probe.contains("latest_frozen_sources()"), "读透侧的键必须来自 topology::latest_frozen_sources: {probe}");
     assert!(!probe.contains("Sha256") && !probe.contains("::digest("), "探针不得自己拼摘要，两个键各只有一个定义: {probe}");
 }
 
@@ -1517,7 +1517,7 @@ fn the_manifest_probe_takes_both_keys_from_their_canonical_source() {
 /// 每轮都是整份重建（ams7997 一次 6–7 s），却没有任何一处会报错。
 #[test]
 fn the_read_through_change_key_has_exactly_one_definition() {
-    let source = include_str!("../room_topology.rs");
+    let source = include_str!("../topology.rs");
     assert_eq!(source.matches("digest::digest(").count(), 1, "room_topology.rs 里只许 latest_frozen_sources 算这个摘要");
     let loader = source
         .split_once("pub async fn load_room_groups_from_files(")
@@ -1538,10 +1538,10 @@ fn room_files_never_consult_the_watch_scope() {
             .any(|token| token == needle.as_str())
     };
     for (name, source) in [
-        ("room_resident.rs", include_str!("../room_resident.rs")),
-        ("room_topology.rs", include_str!("../room_topology.rs")),
-        ("room_load.rs", include_str!("../room_load.rs")),
-        ("room_reinit.rs", include_str!("../room_reinit.rs")),
+        ("room_resident.rs", include_str!("../resident.rs")),
+        ("room_topology.rs", include_str!("../topology.rs")),
+        ("room_load.rs", include_str!("../load.rs")),
+        ("room_reinit.rs", include_str!("../reinit.rs")),
     ] {
         for (index, line) in source.lines().enumerate() {
             let code = line.split("//").next().unwrap_or_default();
@@ -1774,12 +1774,12 @@ fn the_funnel_counts_each_stage_of_the_same_pass_that_registers_the_rooms() {
 
 #[test]
 fn the_load_summary_is_counted_against_the_geometry_the_model_holds_now() {
-    use crate::fast_model::room_load::{GroupLoadCounts, PanelLoadCounts, health_fields};
+    use crate::room::load::{GroupLoadCounts, PanelLoadCounts, health_fields};
     let report = RoomLoadReport {
         policy: RoomLoadPolicy::Reuse,
         groups: GroupLoadCounts { from_cache: 1, rescanned: 0, },
         funnel: RoomFunnel { candidates: 4, keyword_hits: 3, compliant: 2, },
-        rule: crate::fast_model::room_model::room_rule(RoomHierarchy::Hd, &keywords()),
+        rule: crate::room::model::room_rule(RoomHierarchy::Hd, &keywords()),
         panels: PanelProvenance {
             cached: BTreeSet::from([r(7), r(8)]),
             generated: BTreeSet::from([r(9)]),
@@ -1897,7 +1897,7 @@ fn panel_generate_progress_opens_its_own_phase_only_when_there_is_something_to_g
 
 #[test]
 fn both_panel_artifact_lookups_are_gated_by_the_load_policy() {
-    let source = include_str!("../room_resident.rs")
+    let source = include_str!("../resident.rs")
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test modules").0;
     fn function_body<'a>(source: &'a str, start: &str) -> &'a str {

@@ -38,7 +38,7 @@ pub(crate) async fn generate_unit_model(
 pub(crate) async fn generate_unit_model_with_rooms(
     mgr: &impl IncrementHostRef,
     root_refno: &str,
-    rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> anyhow::Result<()> {
     crate::runtime_exec::model_refresh::ModelRefreshPolicy::generate_roots_with_rooms(
         mgr,

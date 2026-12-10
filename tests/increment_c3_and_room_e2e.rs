@@ -31,16 +31,16 @@ use aios_database::model_domain::{
     model_update_plan::ModelWorkAction,
 };
 use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
-use aios_database::{spatial::rule_check::room::RoomSemantics, fast_model::{model_db_adapter::{
-        PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
-        render_records, render_removals, render_tube_branch_resets,
-    }, room_edge_recompute::{RootScope, recompute_dbnum_room_edges}, model_memory_store::{
-        ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, ProjectionCommit,
-        ProjectionScope, RootReceipt, packed_refno,
-    }, room_model::{
+use aios_database::{spatial::rule_check::room::RoomSemantics, {room::edge_recompute::{RootScope, recompute_dbnum_room_edges}, room::model::{
         ElementRoomHistory, MemoryRoomCalculator, RoomMember, RoomPanelMap, RoomPanels,
         match_room_name_hd, render_unregistered_panel_statements,
-    }, room_predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }}};
+    }, room::predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }, fast_model::{model_db_adapter::{
+        PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
+        render_records, render_removals, render_tube_branch_resets,
+    }, model_memory_store::{
+        ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, ProjectionCommit,
+        ProjectionScope, RootReceipt, packed_refno,
+    }}}};
 use e3d_io::refno::RefNo;
 use e3d_model::elmodl::GeometryId;
 use e3d_model::primitive_instance::PrimitiveMeshKey;

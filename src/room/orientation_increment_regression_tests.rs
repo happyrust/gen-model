@@ -5,8 +5,8 @@ use super::*;
 use crate::model_domain::generation_root::{GenerationRoot, GenerationRootKind, refno_from_e3d};
 use crate::model_domain::rigid_motion::{ CandidateKind, WindowCandidate, classify_transform_roots, };
 use crate::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
-use crate::fast_model::room_model::{ MemoryRoomCalculator, RoomPanelMap, RoomPanels, box_mesh_for_test, };
-use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
+use crate::room::model::{ MemoryRoomCalculator, RoomPanelMap, RoomPanels, box_mesh_for_test, };
+use crate::room::resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
 use e3d_model::element_diff::ElementDiff;
 use glam::DVec3;
 

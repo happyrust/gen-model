@@ -1144,15 +1144,15 @@ async fn align_room_reference_before_generate(root: RefnoEnum) {
         return;
     }
     let refresh =
-        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+        crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     if matches!(
         refresh,
-        crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
+        crate::room::resident::RoomReferenceRefresh::Rebuilt {
             generation_changed: true,
             ..
         }
     ) {
-        crate::fast_model::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
 }
 
@@ -2273,7 +2273,7 @@ mod tests {
                 .context("publish"),
             anyhow::anyhow!(
                 "{}: room resident model is not ready (loading)",
-                crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING
+                crate::room::resident::RESIDENT_MODEL_UPDATING
             )
             .context("房间归属"),
             anyhow::Error::new(DirectStoreError::Session {

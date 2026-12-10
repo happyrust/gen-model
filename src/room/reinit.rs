@@ -14,9 +14,9 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::store_ops::dbnum_state::{self, escape_surql_str};
-use crate::fast_model::room_recompute::{self, LibraryRoomRecompute};
-use crate::fast_model::room_load::RoomLoadSummary;
-use crate::fast_model::room_resident::{
+use crate::room::recompute::{self, LibraryRoomRecompute};
+use crate::room::load::RoomLoadSummary;
+use crate::room::resident::{
     ForgottenRooms, ResidentBuildError, ResidentRoomModel, RoomUpdateRecord, StartupInitOutcome,
 };
 
@@ -93,7 +93,7 @@ impl ReinitStage {
 
 /// 装载此刻做到生成阶段的哪一步（按进度帧）。重新生成整体失败时用它记「停在哪一步」。
 pub fn generating_stage_now() -> ReinitStage {
-    ReinitStage::generating_step(&crate::fast_model::room_resident::progress().phase)
+    ReinitStage::generating_step(&crate::room::resident::progress().phase)
         .unwrap_or(ReinitStage::SourceSnapshot)
 }
 
@@ -155,7 +155,7 @@ pub(crate) struct GenerateSection {
     pub generation: String,
     pub duration_ms: u64,
     /// 认定漏斗、现行规则、装载计数（读缓存 / 重新生成 / 无几何 / 失败及点名）。与
-    /// `/health → room_build.resident` 的 `funnel` / `rule` / `load` 是同一份渲染（`room_load::health_fields`），
+    /// `/health → room_build.resident` 的 `funnel` / `rule` / `load` 是同一份渲染（`room::load::health_fields`），
     #[serde(flatten)]
     pub load: serde_json::Map<String, serde_json::Value>,
 }
@@ -186,7 +186,7 @@ impl GenerateSection {
         summary: Option<&RoomLoadSummary>,
     ) -> Self {
         let mut load = serde_json::Map::new();
-        for (name, value) in crate::fast_model::room_load::health_fields(summary) {
+        for (name, value) in crate::room::load::health_fields(summary) {
             match value {
                 serde_json::Value::Object(counts) if name == "load" => load.extend(counts),
                 // 没有装载报告：计数那一组整组不出（不填 0），也不留一个空的 `load`。
@@ -389,7 +389,7 @@ pub fn latest() -> Option<ReinitReceipt> {
 pub fn health() -> serde_json::Value {
     health_of(
         latest().as_ref(),
-        &crate::fast_model::room_resident::progress().phase,
+        &crate::room::resident::progress().phase,
     )
 }
 
@@ -946,14 +946,14 @@ pub(crate) struct StartupEvidence {
     /// 库里那笔房间更新记录属于哪一代模型；没有记录、记录没写完整、读不出来，都是 `None`
     /// （与「上一笔记录」那一路是同一次读）。
     pub record_generation: Option<String>,
-    /// 启动原来的整库初始化清单（`room_recompute::startup_full_init_targets`）：来源读不齐时退回它。
+    /// 启动原来的整库初始化清单（`room::recompute::startup_full_init_targets`）：来源读不齐时退回它。
     pub baseline: BTreeSet<u32>,
 }
 
 impl StartupEvidence {
     /// 把读到的东西摆成证据。读不出来的那一路带着原因进 `sources`；对齐代号、记录的代号、启动原来的清单各自只用
     /// 读到了的部分——启动原来的清单本来就是这么拼的：模型里含房的库，并上上一笔记录里的库（读到了才并），
-    /// 再并上 MDB 声明的设计库（`room_recompute::check_and_init_rooms_at_startup` 的开头）。
+    /// 再并上 MDB 声明的设计库（`room::recompute::check_and_init_rooms_at_startup` 的开头）。
     pub(crate) fn assemble(
         generation: String,
         expected_dbnums: Vec<u32>,
@@ -979,7 +979,7 @@ impl StartupEvidence {
         if let Some(record) = read_record {
             room_dbnums.extend(record.room_dbnum_sesnos.keys().copied());
         }
-        let baseline = room_recompute::startup_full_init_targets(&room_dbnums, &expected_dbnums);
+        let baseline = recompute::startup_full_init_targets(&room_dbnums, &expected_dbnums);
         let sources = SourceReads {
             registered: registered.map(|libraries| {
                 libraries
@@ -1023,7 +1023,7 @@ pub(crate) struct StartupPlan {
 
 /// 启动补齐的方案（纯函数）：
 /// - 清单在库里的来源有一路读不出来 → 退回启动原来的清单（[`StartupAction::RecomputeFallback`]）；
-/// - 读齐了 → 清单是与重新初始化相同的五路并集（`room_recompute::room_rebuild_targets`）。库里那笔房间更新记录
+/// - 读齐了 → 清单是与重新初始化相同的五路并集（`room::recompute::room_rebuild_targets`）。库里那笔房间更新记录
 ///   属于这一代模型、清单上每个库又都盖着这一代的对齐代号，逐库重算就是已经做完了，只补收尾
 pub(crate) fn plan_startup_completion(evidence: &StartupEvidence) -> StartupPlan {
     let sources = match &evidence.sources {
@@ -1035,7 +1035,7 @@ pub(crate) fn plan_startup_completion(evidence: &StartupEvidence) -> StartupPlan
             };
         }
     };
-    let targets = room_recompute::room_rebuild_targets(
+    let targets = recompute::room_rebuild_targets(
         &evidence.expected_dbnums,
         &evidence.resident_room_dbnums,
         &sources.registered,
@@ -1046,7 +1046,7 @@ pub(crate) fn plan_startup_completion(evidence: &StartupEvidence) -> StartupPlan
     let finished = !generation.trim().is_empty()
         && evidence.record_generation.as_deref() == Some(generation)
         && targets.iter().all(|dbnum| {
-            room_recompute::library_alignment_owed(
+            recompute::library_alignment_owed(
                 evidence.stamps.get(dbnum).map(String::as_str),
                 Some(generation),
             )
@@ -1077,10 +1077,10 @@ async fn read_startup_evidence(outcome: &StartupInitOutcome) -> StartupEvidence 
                 .collect::<Vec<_>>()
         })
         .map_err(|error| format!("{error:#}"));
-    let model_rows = room_recompute::dbnums_with_model_rows()
+    let model_rows = recompute::dbnums_with_model_rows()
         .await
         .map_err(|error| format!("{error:#}"));
-    let record = crate::fast_model::room_resident::read_room_update_record_on(&aios_core::SUL_DB)
+    let record = crate::room::resident::read_room_update_record_on(&aios_core::SUL_DB)
         .await
         .map_err(|error| format!("{error:#}"));
     StartupEvidence::assemble(
@@ -1093,7 +1093,7 @@ async fn read_startup_evidence(outcome: &StartupInitOutcome) -> StartupEvidence 
     )
 }
 
-/// 启动补齐（FR-033）——启动行为唯一的新增分支，`room_recompute::check_and_init_rooms_at_startup` 的第一句。
+/// 启动补齐（FR-033）——启动行为唯一的新增分支，`room::recompute::check_and_init_rooms_at_startup` 的第一句。
 /// 上一次重新初始化在库内清理提交之后没有成功收尾（进程没了，或那一次没成）：库里的房间数据是残的。这一次启动的
 /// 模型已经装好，接着把它做完：逐库重算的清单与重新初始化相同（五路并集），全部算齐、写了房间更新记录，回执才改记
 /// 「启动时补齐」并落库；在那之前回执一直是那一次的结局。做的次序与重新初始化的后半程相同：面板锚点 → 立「在飞」
@@ -1103,7 +1103,7 @@ async fn read_startup_evidence(outcome: &StartupInitOutcome) -> StartupEvidence 
 /// 没有需要补齐的回执（只看进程内那一份，不读库、不打日志），或逐库重算其实已经做完、这里只补了收尾，或此刻另有一趟
 /// 重新初始化在做。
 pub(crate) async fn complete_at_startup(outcome: &StartupInitOutcome) -> bool {
-    use crate::fast_model::room_resident as resident;
+    use crate::room::resident as resident;
     if !latest().as_ref().is_some_and(needs_completion) {
         return false;
     }
@@ -1150,7 +1150,7 @@ pub(crate) async fn complete_at_startup(outcome: &StartupInitOutcome) -> bool {
     };
     run.note_generated(&outcome.model, outcome.elapsed_ms as u64);
     // 锚点表随库内清理整表清过：照这次启动的模型回填，没回填上是一处失败（启动段先前那一遍是尽力而为，不报数）。
-    match crate::fast_model::room_anchor_sync::sync_room_anchors_reporting(&outcome.model).await {
+    match crate::room::anchor_sync::sync_room_anchors_reporting(&outcome.model).await {
         Ok(stats) => run.note_anchors(stats.rooms, stats.panels),
         Err(error) => {
             eprintln!("[房间启动补齐] 面板锚点（room_panel_anchor）没回填上: {error:#}");
@@ -1178,7 +1178,7 @@ pub(crate) async fn complete_at_startup(outcome: &StartupInitOutcome) -> bool {
     let mut all_ok = true;
     for dbnum in &targets {
         let library =
-            room_recompute::recompute_dbnum_room_edges_reporting(*dbnum, TRIGGER_STARTUP_FULL_INIT)
+            recompute::recompute_dbnum_room_edges_reporting(*dbnum, TRIGGER_STARTUP_FULL_INIT)
                 .await;
         if !library.stamped {
             all_ok = false;
@@ -1190,7 +1190,7 @@ pub(crate) async fn complete_at_startup(outcome: &StartupInitOutcome) -> bool {
     // 留白集合为空；上一笔记录不沿用。
     let record = if !all_ok {
         RecordSettle::NotAttempted
-    } else if room_recompute::refresh_room_update_record_with_model(
+    } else if recompute::refresh_room_update_record_with_model(
         &outcome.model,
         &BTreeSet::new(),
         None,
@@ -1239,7 +1239,7 @@ pub struct SourceReads {
     pub previous_record: Result<Vec<u32>, String>,
 }
 
-/// 三路都读到了：原样交给 `room_recompute::room_rebuild_targets`。
+/// 三路都读到了：原样交给 `room::recompute::room_rebuild_targets`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InDbSources {
     pub registered: Vec<(u32, String)>,
@@ -1413,11 +1413,11 @@ pub struct InProcessInvalidation {
 /// 作废进程内的房间缓存（FR-003），库内清理提交之后调。纯内存，不会失败。
 /// 那本账只许开工前对齐一处写，按文件版本键生效，重新初始化成功后装上的模型与该键一致，留着无害。
 pub fn invalidate_in_process() -> InProcessInvalidation {
-    let group_generations = crate::fast_model::room_topology::clear_group_cache();
-    let rooms = crate::fast_model::room_resident::forget_installed_models();
-    let parked_reverse = crate::fast_model::room_reverse::clear_all();
-    crate::fast_model::room_anchor_sync::invalidate_synced_generation();
-    crate::fast_model::room_resident::record_room_update_record(None);
+    let group_generations = crate::room::topology::clear_group_cache();
+    let rooms = crate::room::resident::forget_installed_models();
+    let parked_reverse = crate::room::reverse::clear_all();
+    crate::room::anchor_sync::invalidate_synced_generation();
+    crate::room::resident::record_room_update_record(None);
     InProcessInvalidation {
         group_generations,
         rooms,
@@ -1468,8 +1468,8 @@ pub(crate) async fn count_room_rows_on(db: &Surreal<Any>) -> RowsAfter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::room_recompute::LibraryRecomputeNumbers;
-    use crate::fast_model::room_load::{
+    use crate::room::recompute::LibraryRecomputeNumbers;
+    use crate::room::load::{
         FailedPanel, GroupLoadCounts, PanelLoadCounts, RoomFunnel, RoomLoadPolicy, RoomRule,
     };
 
@@ -1569,7 +1569,7 @@ mod tests {
 
         // 进度帧那边立阶段名的地方：占门（`clear`）、装载器（`mesh-warm`）、立「在飞」（`edge-recompute`）在
         // `room_resident.rs` 的生产代码里；「读取房间数据」那一步由调用方立——启动段与重新初始化入口各一处。
-        let resident = production_part(include_str!("room_resident.rs"));
+        let resident = production_part(include_str!("resident.rs"));
         for phase in ["clear", "mesh-warm", "edge-recompute"] {
             assert!(
                 resident.contains(&format!("\"{phase}\"")),
@@ -1590,7 +1590,7 @@ mod tests {
         }
         assert_eq!(
             name(ReinitStage::PanelGenerate),
-            crate::fast_model::room_resident::PANEL_GENERATE_PHASE
+            crate::room::resident::PANEL_GENERATE_PHASE
         );
         assert_eq!(
             ReinitStage::generating_step("source-snapshot"),
@@ -1945,7 +1945,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_receipt_roundtrips_byte_for_byte_and_touches_only_its_own_field() {
-        use crate::fast_model::room_resident::{
+        use crate::room::resident::{
             RoomUpdateRecord, read_resident_blocked_on, read_room_update_record_on,
             render_resident_blocked_write, write_room_update_record_on,
         };
@@ -2255,8 +2255,8 @@ mod tests {
     fn the_cleared_directory_is_the_one_both_loaders_write() {
         assert_eq!(ROOM_INPUT_CACHE_DIR, "room-input-cache");
         for (name, source) in [
-            ("room_resident.rs", include_str!("room_resident.rs")),
-            ("room_topology.rs", include_str!("room_topology.rs")),
+            ("room_resident.rs", include_str!("resident.rs")),
+            ("room_topology.rs", include_str!("topology.rs")),
         ] {
             assert!(
                 production_part(source).contains(".join(\"room-input-cache\")"),
@@ -2264,7 +2264,7 @@ mod tests {
             );
         }
         assert!(
-            production_part(include_str!("room_reinit.rs"))
+            production_part(include_str!("reinit.rs"))
                 .contains("crate::options::meshes_dir().join(ROOM_INPUT_CACHE_DIR)"),
             "清理拼目录的起点与装载器相同：meshes_dir"
         );
@@ -2525,7 +2525,7 @@ mod tests {
     /// 重新生成失败时对外的那句话不许说「存量边不动」：这条路上房间数据在生成之前就清掉了。装载器点名的形态、键、
     #[test]
     fn a_generate_failure_never_claims_the_old_edges_were_kept() {
-        use crate::fast_model::room_resident::ResidentForm;
+        use crate::room::resident::ResidentForm;
 
         let build = |key: Option<&str>| ResidentBuildError {
             form: ResidentForm::Published,
@@ -2641,7 +2641,7 @@ mod tests {
         let rebuild_rs = include_str!("../runtime_exec/room_rebuild.rs");
         let runtime_health = include_str!("../runtime_exec/runtime_status/health.rs");
         assert!(
-            runtime_health.contains(r#""reinit": crate::fast_model::room_reinit::health(),"#),
+            runtime_health.contains(r#""reinit": crate::room::reinit::health(),"#),
             "/health 的 room_build 要挂上 reinit 这一格"
         );
 
@@ -2674,7 +2674,7 @@ mod tests {
             "async fn prepare_room_resident_at_startup(",
         );
         assert!(
-            startup.contains("crate::fast_model::room_reinit::restore_at_startup().await;"),
+            startup.contains("crate::room::reinit::restore_at_startup().await;"),
             "启动的房间段要把库里的回执读回进程"
         );
     }
@@ -3213,16 +3213,16 @@ mod tests {
     /// - 全部算齐才写记录，按写库结果分叉；只补收尾、逐库重算两个出口都把回执收尾落库。
     #[test]
     fn startup_completion_is_wired_as_the_first_statement_of_the_startup_room_check() {
-        let lifecycle = production_part(include_str!("../room/lifecycle.rs"));
+        let lifecycle = production_part(include_str!("lifecycle.rs"));
         let entry = function_text(
             lifecycle,
             "pub async fn check_and_init_rooms_at_startup(",
         );
         let call = entry
-            .find("if crate::fast_model::room_reinit::complete_at_startup(outcome).await {")
+            .find("if crate::room::reinit::complete_at_startup(outcome).await {")
             .expect("启动房间检查要先问一句要不要补齐");
         let fallback_call = entry
-            .find("crate::fast_model::room_recompute::run_startup_room_check(")
+            .find("crate::room::recompute::run_startup_room_check(")
             .expect("没有需要补齐的回执时再进逐库启动检查");
         assert!(call < fallback_call, "补齐排在启动房间检查的最前面");
         assert!(
@@ -3236,7 +3236,7 @@ mod tests {
             "启动段必须经过 room::lifecycle 协调启动检查"
         );
 
-        let room_recompute = production_part(include_str!("room_recompute.rs"));
+        let room_recompute = production_part(include_str!("recompute.rs"));
         let startup = function_text(
             room_recompute,
             "pub(crate) async fn run_startup_room_check(",
@@ -3264,8 +3264,8 @@ mod tests {
             "没有需要补齐的回执时，整库初始化那一臂与原来相同: {full_init}"
         );
 
-        // 「不看限定域」不在这里重复钉：`room_resident::tests::room_files_never_consult_the_watch_scope` 逐行管着这份文件。
-        let reinit = production_part(include_str!("room_reinit.rs"));
+        // 「不看限定域」不在这里重复钉：`room::resident::tests::room_files_never_consult_the_watch_scope` 逐行管着这份文件。
+        let reinit = production_part(include_str!("reinit.rs"));
         let complete = function_text(reinit, "pub(crate) async fn complete_at_startup(");
         let gate = complete
             .find("if !latest().as_ref().is_some_and(needs_completion) {")
@@ -3304,7 +3304,7 @@ mod tests {
         let loop_start = complete.find("for dbnum in &targets {").expect("逐库循环");
         let gate_record = complete.find("if !all_ok {").expect("没算齐就不写记录");
         let record = complete
-            .find("room_recompute::refresh_room_update_record_with_model(")
+            .find("recompute::refresh_room_update_record_with_model(")
             .expect("写房间更新记录");
         assert!(
             flight < loop_start && loop_start < gate_record && gate_record < record,
@@ -3326,11 +3326,11 @@ mod tests {
 
         let plan = function_text(reinit, "pub(crate) fn plan_startup_completion(");
         assert!(
-            plan.contains("room_recompute::room_rebuild_targets("),
+            plan.contains("recompute::room_rebuild_targets("),
             "清单是与重新初始化相同的五路并集"
         );
         assert!(
-            plan.contains("room_recompute::library_alignment_owed("),
+            plan.contains("recompute::library_alignment_owed("),
             "只补收尾要逐库核对对齐代号，判据与欠账那一条相同"
         );
     }

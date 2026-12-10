@@ -50,7 +50,7 @@ pub(crate) struct RoomFunnel {
 }
 
 /// 现行房间认定规则，给人看的那一份。只描述、不判定；取数处与判定用的是同一组常量
-/// （`room_model::room_rule`）。
+/// （`room::model::room_rule`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoomRule {
     pub room_noun: String,
@@ -491,7 +491,7 @@ mod tests {
                         .to_string_lossy()
                         .replace('\\', "/")
                 };
-                if file == "fast_model/room_load.rs" {
+                if file == "room/load.rs" {
                     return;
                 }
                 // 整个文件都是测试的模块（父模块里 `#[cfg(test)] mod xxx_tests;` 声明的那种）没有内联测试段
@@ -545,7 +545,7 @@ mod tests {
             "要「全部重新生成」的生产调用点变了"
         );
 
-        let resident = production_part(include_str!("room_resident.rs")).replace("\r\n", "\n");
+        let resident = production_part(include_str!("resident.rs")).replace("\r\n", "\n");
         let startup = resident
             .split_once("pub(crate) async fn initialize_at_startup(")
             .expect("启动入口")

@@ -552,10 +552,10 @@ mod tests {
     #[tokio::test]
     async fn uninitialized_room_library_falls_back_to_panel_anchor_and_yields_to_live_pe_when_loaded()
     {
-        use crate::fast_model::room_anchor_sync::sync_room_anchors_on;
-        use crate::fast_model::room_model::room_panel_map_from_groups;
-        use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
-        use crate::fast_model::room_topology::RoomGroup;
+        use crate::room::anchor_sync::sync_room_anchors_on;
+        use crate::room::model::room_panel_map_from_groups;
+        use crate::room::resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
+        use crate::room::topology::RoomGroup;
         use aios_core::{GeomInstQuery, ModelHashInst, RefnoEnum};
         use bevy_transform::components::Transform;
         use parry3d::bounding_volume::Aabb;

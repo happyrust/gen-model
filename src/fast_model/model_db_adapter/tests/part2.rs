@@ -11,7 +11,7 @@ fn pin_slice<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
 /// `room_panel_relate` 入边、只改号的房间改列；要反查的那一类（`recalc`）不在这里。两个渲染器一个带句尾分号
 #[test]
 fn panel_level_statements_clear_unregistered_panels_and_renumber_rooms_only() {
-    use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove, RoomRenumber};
+    use crate::room::resident::{PanelBounds, PanelDelta, PanelMove, RoomRenumber};
     let delta = PanelDelta {
         removed: vec![refno_from_e3d(RefNo::new(24383, 777))],
         renumbered: vec![RoomRenumber {
@@ -44,7 +44,7 @@ fn panel_level_statements_clear_unregistered_panels_and_renumber_rooms_only() {
 #[tokio::test]
 async fn a_targeted_recompute_rewrites_only_the_named_roots_and_runs_the_panel_statements_last()
 {
-    use crate::fast_model::room_resident::PanelDelta;
+    use crate::room::resident::PanelDelta;
     let dir = tempfile::tempdir().unwrap();
     let before_move = room_calculator_with(dir.path(), 0., None);
     let db = surreal_mem().await;
@@ -159,7 +159,7 @@ fn recalc_panel_topology_statements_follow_the_calculators_registered_view() {
 /// 此前定向路一条 `room_panel_relate` 都不写：整库路 / 从零初始化都会写，「两张边 == 从零初始化」在第二张表上不成立。
 #[tokio::test]
 async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
-    use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+    use crate::room::resident::{PanelBounds, PanelDelta, PanelMove};
     let dir = tempfile::tempdir().unwrap();
     let rooms = room_calculator_with(dir.path(), 0., None);
     let db = surreal_mem().await;
@@ -235,8 +235,8 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
 #[tokio::test]
 async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through_the_durable_edges()
  {
-    use crate::fast_model::room_reverse::{self, ReverseLookup};
-    use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+    use crate::room::reverse::{self, ReverseLookup};
+    use crate::room::resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let dir = tempfile::tempdir().unwrap();
     let before = room_calculator_with(dir.path(), 0., None);
@@ -259,7 +259,7 @@ async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through
     };
     assert_eq!(delta.query_boxes().len(), 1, "只有新盒");
     assert_eq!(delta.leaving_panels(), vec![refno_from_e3d(PANEL_R1)]);
-    let ReverseLookup::Resolved(boxes_only) = room_reverse::resolve(
+    let ReverseLookup::Resolved(boxes_only) = reverse::resolve(
         &db,
         &store,
         BATCH_DBNUM,
@@ -273,9 +273,9 @@ async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through
         panic!("树就绪与否不在这一半判")
     };
     assert!(boxes_only.roots.is_empty(), "{boxes_only:?}");
-    let members = room_reverse::durable_panel_members(&db, &delta.leaving_panels()).await.expect("members of R1");
+    let members = reverse::durable_panel_members(&db, &delta.leaving_panels()).await.expect("members of R1");
     assert_eq!(members, BTreeSet::from([packed_refno(ROOM_ROOT_A)]));
-    let ReverseLookup::Resolved(affected) = room_reverse::resolve(
+    let ReverseLookup::Resolved(affected) = reverse::resolve(
         &db,
         &store,
         BATCH_DBNUM,
@@ -317,9 +317,9 @@ async fn a_panel_that_regains_geometry_elsewhere_drops_its_stale_members_through
 #[tokio::test]
 async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes_only_those_roots()
  {
-    use crate::fast_model::room_recompute::{RoomRecomputeScope, scope_for_task};
-    use crate::fast_model::room_reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
-    use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+    use crate::room::recompute::{RoomRecomputeScope, scope_for_task};
+    use crate::room::reverse::{ self, ReverseLookup, RoomRoots, fold_parked, park_foreign_hits, };
+    use crate::room::resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::{BTreeMap, BTreeSet};
     const LIB_B: u32 = RefNo::new(24382, 1).dbno();
     let b1 = RefNo::new(24382, 10);
@@ -377,9 +377,9 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
         ..PanelDelta::default()
     };
     let tree_hits = BTreeSet::from([packed_refno(ROOM_ROOT_A), packed_refno(b1)]);
-    let members = room_reverse::durable_panel_members(&db, &delta.leaving_panels()).await.expect("members of R1");
+    let members = reverse::durable_panel_members(&db, &delta.leaving_panels()).await.expect("members of R1");
     assert_eq!(members, tree_hits, "库上 R1 名下的成员 == 旧盒里的人");
-    let ReverseLookup::Resolved(affected) = room_reverse::resolve(
+    let ReverseLookup::Resolved(affected) = reverse::resolve(
         &db,
         &store,
         BATCH_DBNUM,
@@ -421,7 +421,7 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
     let lines = park_foreign_hits(BATCH_DBNUM, &g1, &g2, &affected.foreign);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains(&format!("dbnum={LIB_B} 停放 1 个元素")), "{lines:?}");
-    let parked = room_reverse::pending(LIB_B);
+    let parked = reverse::pending(LIB_B);
     assert_eq!(parked.len(), 1);
     assert_eq!(
         (parked[0].from_generation.as_str(), parked[0].to_generation.as_str(), parked[0].parked_by),
@@ -452,8 +452,8 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
     assert_eq!(ack(b1).as_deref(), Some(g2.as_str()));
     assert_eq!(ack(b2).as_deref(), Some(g1.as_str()), "没点名的根 ACK 不动");
     // 成功 → 只清消费过的那一段（执行体在 `run_room_recompute` 按结论做；快照 = 接进准入链的 `parked`，L3）。
-    assert_eq!(room_reverse::clear_consumed(LIB_B, &parked), (1, 0));
-    assert!(room_reverse::pending(LIB_B).is_empty());
+    assert_eq!(reverse::clear_consumed(LIB_B, &parked), (1, 0));
+    assert!(reverse::pending(LIB_B).is_empty());
     recompute_dbnum_room_edges(
         PersistTarget::new(&db, PersistMedium::Mem),
         &store,
@@ -465,7 +465,7 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
     .await.expect("whole-library recompute of B");
     assert_eq!(room_edges(&db).await, vec!["pe:24383_600->pe:24382_20".to_string()], "定向（停放链）== 整库");
     assert_eq!(scope_for_task(Some(&g1), Some(&g2), &[], &[], &[]), RoomRecomputeScope::WholeLibrary);
-    room_reverse::park(
+    reverse::park(
         LIB_B,
         RoomRoots {
             from_generation: "g0".into(),
@@ -476,10 +476,10 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
         },
     );
     assert_eq!(
-        scope_for_task(Some(&g1), Some(&g2), &[], &room_reverse::pending(LIB_B), &[]),
+        scope_for_task(Some(&g1), Some(&g2), &[], &reverse::pending(LIB_B), &[]),
         RoomRecomputeScope::WholeLibrary
     );
-    room_reverse::clear(LIB_B);
+    reverse::clear(LIB_B);
 }
 
 /// H1 / M1（2026-09-19，ADR-073 D13 追记）`mem://` 端到端：定向路的计算器是**本任务开工冻的那台**，scope、边、盖的代号
@@ -488,9 +488,9 @@ async fn a_panel_move_parks_the_other_librarys_hits_and_its_next_task_recomputes
 /// （Q = R1 2000–3000 → 4000–5000，也记进账本）。
 #[tokio::test]
 async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_calculator() {
-    use crate::fast_model::room_recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
-    use crate::fast_model::room_reverse::{self, ReverseLookup};
-    use crate::fast_model::room_resident::{PanelBounds, PanelDelta, PanelMove};
+    use crate::room::recompute::{ PanelSwap, RoomRecomputeScope, library_alignment_owed, scope_for_task, };
+    use crate::room::reverse::{self, ReverseLookup};
+    use crate::room::resident::{PanelBounds, PanelDelta, PanelMove};
     use std::collections::BTreeSet;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
@@ -571,9 +571,9 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
         "账本里两段接起来：库上 g1 → 冻的 g3，两段都反查、按 g3 算"
     );
     let tree_hits = BTreeSet::from([packed_refno(a1), packed_refno(a2)]);
-    let members = room_reverse::durable_panel_members(&db, &p.leaving_panels()).await.expect("members of R1");
+    let members = reverse::durable_panel_members(&db, &p.leaving_panels()).await.expect("members of R1");
     assert_eq!(members, BTreeSet::from([packed_refno(a1)]));
-    let ReverseLookup::Resolved(affected) = room_reverse::resolve(
+    let ReverseLookup::Resolved(affected) = reverse::resolve(
         &db,
         &store,
         BATCH_DBNUM,
@@ -619,9 +619,9 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
         "T2 自己没重建（Unchanged），沿 ensure 记的那一段定向"
     );
     let tree_hits = BTreeSet::from([packed_refno(a2), packed_refno(a3)]);
-    let members = room_reverse::durable_panel_members(&db, &q.leaving_panels()).await.expect("members of R1");
+    let members = reverse::durable_panel_members(&db, &q.leaving_panels()).await.expect("members of R1");
     assert_eq!(members, BTreeSet::from([packed_refno(a2)]));
-    let ReverseLookup::Resolved(affected) = room_reverse::resolve(
+    let ReverseLookup::Resolved(affected) = reverse::resolve(
         &db,
         &store,
         BATCH_DBNUM,
@@ -668,11 +668,11 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
 /// （`align_room_acks_along_chain`）：链上任一代的对齐到链尾，链外的（正是这种证据）与没算房间的不动。
 #[tokio::test]
 async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_resident_returns() {
-    use crate::fast_model::room_recompute::{
+    use crate::room::recompute::{
         AckedRoot, DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task,
         scope_for_task,
     };
-    use crate::fast_model::room_resident::RoomReferenceRefresh;
+    use crate::room::resident::RoomReferenceRefresh;
     use std::collections::BTreeSet;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
@@ -809,8 +809,8 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
 /// 现在：刷盘一组按 g2 写边、而库上盖章的是 g1 → 随那一组同一笔事务在水位行记 `model_room_stray_generations += [g2]`
 #[tokio::test]
 async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_the_recompute() {
-    use crate::fast_model::room_recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
-    use crate::fast_model::room_resident::RoomReferenceRefresh;
+    use crate::room::recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
+    use crate::room::resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
     let dir = tempfile::tempdir().unwrap();
@@ -931,10 +931,10 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
 #[tokio::test]
 async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_even_when_another_generation_is_witnessed()
  {
-    use crate::fast_model::room_recompute::{
+    use crate::room::recompute::{
         DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task, scope_for_task,
     };
-    use crate::fast_model::room_resident::RoomReferenceRefresh;
+    use crate::room::resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
     let a3 = RefNo::new(24383, 40);
@@ -1208,7 +1208,7 @@ async fn updating_one_root_rewrites_its_own_room_edges_and_leaves_the_other_root
     seed_pe(&db).await;
     async fn persist(
         db: &Surreal<Any>,
-        rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+        rooms: &crate::room::model::MemoryRoomCalculator,
         store: &ModelMemoryStore,
         roots: &[RefNo],
     ) -> BatchedPersist {

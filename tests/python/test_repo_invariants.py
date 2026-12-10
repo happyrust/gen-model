@@ -87,7 +87,7 @@ class LayerDirectionTests(unittest.TestCase):
     def test_domain_layers_share_one_rank(self):
         (self.src / "room").mkdir()
         probe = self.src / "room/probe.rs"
-        probe.write_text("use crate::fast_model::room_model;" + chr(10) + "use crate::spatial::query;" + chr(10), encoding="utf-8")
+        probe.write_text("use crate::room::model;" + chr(10) + "use crate::spatial::query;" + chr(10), encoding="utf-8")
         self.assertEqual(self.check(""), [])
         probe.write_text("use crate::runtime_exec::Worker;" + chr(10), encoding="utf-8")
         messages = self.check("")

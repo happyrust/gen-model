@@ -14,8 +14,8 @@ use std::sync::Arc;
 use aios_core::{RefU64, RefnoEnum};
 use serde::Serialize;
 
-use crate::fast_model::room_model::MemoryRoomCalculator;
-use crate::fast_model::room_resident::{self, ResidentLifecycle, ResidentRoomModel};
+use crate::room::model::MemoryRoomCalculator;
+use crate::room::resident::{self, ResidentLifecycle, ResidentRoomModel};
 use crate::spatial::query::{ElementAttributes, SpatialQueryError};
 
 /// `/spatial/rooms` 与 `room_status` 里 `status` 的字面值。
@@ -49,7 +49,7 @@ pub fn rooms_availability() -> RoomsAvailability {
             model: None,
         };
     }
-    let (status, reason) = match room_resident::lifecycle() {
+    let (status, reason) = match resident::lifecycle() {
         ResidentLifecycle::Disabled { source } => {
             (STATUS_DISABLED, Some(format!("房间模型未启用：{source}")))
         }
@@ -79,7 +79,7 @@ pub fn rooms_availability() -> RoomsAvailability {
             model: None,
         };
     }
-    match room_resident::current_for_calculation() {
+    match resident::current_for_calculation() {
         Ok(model) => RoomsAvailability {
             status,
             reason,
@@ -162,7 +162,7 @@ pub struct RoomsResponse {
 
 /// 在册房间按 `room_num`、refno 排的清单（纯函数部分，单测直接喂 `RoomPanels`）。
 pub fn room_list_items(
-    rooms: &[crate::fast_model::room_model::RoomPanels],
+    rooms: &[crate::room::model::RoomPanels],
     attrs: &dyn ElementAttributes,
 ) -> Vec<RoomListItem> {
     let mut items = rooms
@@ -531,7 +531,7 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
             Ok(Some(state)) => state.model_room_generation,
             _ => None,
         };
-        if !crate::fast_model::room_resident::library_room_alignment_is_current(generation.as_deref()) {
+        if !crate::room::resident::library_room_alignment_is_current(generation.as_deref()) {
             all_current = false;
         }
     }
@@ -719,7 +719,7 @@ pub fn room_scope_with_member_rooms(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::room_model::{RoomPanelMap, RoomPanels};
+    use crate::room::model::{RoomPanelMap, RoomPanels};
 
     fn refno(seq: u32) -> RefU64 {
         RefU64::from_two_nums(4_000_000_013, seq)
@@ -791,8 +791,8 @@ mod tests {
     #[test]
     fn selecting_rooms_unions_their_panels_and_rejects_unknown_refnos() {
         let model = ResidentRoomModel::from_projection(
-            crate::fast_model::room_resident::ResidentManifest {
-                form: crate::fast_model::room_resident::ResidentForm::Latest,
+            crate::room::resident::ResidentManifest {
+                form: crate::room::resident::ResidentForm::Latest,
                 key: "test".into(),
             },
             vec![],
@@ -801,7 +801,7 @@ mod tests {
                 all_panels: HashSet::new(),
             },
             &[],
-            Arc::<crate::fast_model::room_resident::MeshCache>::default(),
+            Arc::<crate::room::resident::MeshCache>::default(),
         );
         let (picked, panels) = select_rooms(&model, &BTreeSet::from([refno(1), refno(2)]))
             .expect("both rooms are registered");
@@ -853,8 +853,8 @@ mod tests {
     #[test]
     fn memory_path_marks_members_inside_the_room_and_counts_candidates_without_records() {
         use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape};
-        use crate::fast_model::room_model::box_mesh_for_test;
-        use crate::fast_model::room_resident::{MeshCache, ResidentForm, ResidentManifest};
+        use crate::room::model::box_mesh_for_test;
+        use crate::room::resident::{MeshCache, ResidentForm, ResidentManifest};
         use glam::Vec3;
         let dir = tempfile::tempdir().unwrap();
         box_mesh_for_test(Vec3::ZERO, Vec3::splat(1000.))

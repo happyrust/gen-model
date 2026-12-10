@@ -54,7 +54,7 @@ pub const INST_RELATE_INDEX_SQL: &str = "\
 /// `booled_id != NONE`，而空串不是 NONE，于是 `booled_id = ''` 的行被回填成
 /// 实参一律 `?? ''` 兜底：生产 8009 服务器对 NONE 实参直接报错（AND/OR 不短路，
 /// 另一臂照样求值），mem/fork 2.1.4 反而容忍——三引擎的真实分叉，2026-08-20 实测钉死。
-/// 房间判定的 Live 视图第二轮读烘焙件的点（`room_model::query_baked_geom_pts`，审核 F-D）
+/// 房间判定的 Live 视图第二轮读烘焙件的点（`room::model::query_baked_geom_pts`，审核 F-D）
 /// 也引用这一份：脏值行按「无成品」处理 = 没有点可查，而不是拿空串去读 `.mesh` 把整块面板
 pub(crate) const VALID_BOOLED: &str =
     "booled_id != NONE AND booled_id != '' AND string::lowercase(booled_id ?? '') != 'none'";

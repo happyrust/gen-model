@@ -1,6 +1,6 @@
 use crate::model_domain::room_trigger::{room_definition_change_excluding_cache_stamps, room_definition_change_excluding_cache_stamps_with_room_noun, room_definition_change_from_base_nouns_with_room_noun, room_definition_change_from_panel_descendants, room_only_work_item, room_definition_change, room_definition_change_from_base_nouns};
 use super::*;
-use crate::fast_model::room_resident::PanelDelta;
+use crate::room::resident::PanelDelta;
 use e3d_model::ledger::{ChangeKind, LedgerEntry};
 
 /// 任务表 `room_rebuild` 那行的 `result` 就是回执逐库的那一行，再加 `status` 与 `trigger`
@@ -68,7 +68,7 @@ fn room_rebuild_task_result_is_the_library_row_plus_status_and_trigger() {
 
 #[test]
 fn the_empty_root_plan_branch_already_knows_the_library_has_model_rows() {
-    let body = function_body(include_str!("../room_recompute.rs"), "async fn recompute_dbnum_room_edges_now_inner(");
+    let body = function_body(include_str!("../recompute.rs"), "async fn recompute_dbnum_room_edges_now_inner(");
     let at = |needle: &str| {
         body.find(needle)
             .unwrap_or_else(|| panic!("执行体里找不到 `{needle}`"))
@@ -449,7 +449,7 @@ fn evaluate_alignment_debt_splits_scope_and_recompute_locks_dbnum_task() {
         .collect();
     assert_eq!(in_scope, vec![7002, 7003]);
     assert_eq!(outside, vec![7999]);
-    let source = include_str!("../room_recompute.rs");
+    let source = include_str!("../recompute.rs");
     let entry_body = function_body(source, "pub(crate) async fn recompute_dbnum_room_edges_now(");
     assert!(
         entry_body.contains("lock_dbnum_task(dbnum).await"),
@@ -708,7 +708,7 @@ async fn debt_sweep_records_targeted_scope_roots_and_task_payload() {
 /// 成功盖章后只清消费过的停放段（`clear_consumed`），定不了退 `recompute_dbnum_room_edges_untracked`。
 #[test]
 fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_after_stamp() {
-    let source = include_str!("../room_recompute.rs");
+    let source = include_str!("../recompute.rs");
     let sweep = function_body(
         source,
         "async fn sweep_once(\n    increment: &dyn crate::fast_model::batch_queue::BatchQueue,\n) -> SweepOutcome {",
@@ -723,14 +723,14 @@ fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_aft
     let stamp = body
         .find("stamp_dbnum_room_generation(dbnum, &generation, \"定向\")")
         .expect("定向成功后盖章");
-    let clear = body.find("room_reverse::clear_consumed(dbnum, &used_parked)").expect("盖章后只清消费过的停放段");
+    let clear = body.find("reverse::clear_consumed(dbnum, &used_parked)").expect("盖章后只清消费过的停放段");
     let fallback = body.find("TargetedRecomputeOutcome::FallbackToWholeLibrary").expect("定不了退整库分支");
     assert!(
         plan < targeted && targeted < stamp && stamp < clear && clear < fallback,
         "准入 → 定向核心 → 盖章 → 只清消费过的停放段 → 定不了退整库，顺序不能乱: {body}"
     );
     assert!(body[fallback..].contains("recompute_dbnum_room_edges_untracked(dbnum)"), "FallbackToWholeLibrary 必须退整库兜底");
-    assert!(!body.contains("room_reverse::clear("), "定向路径不许整槽清停放物（并发新停进来的要留着）");
+    assert!(!body.contains("reverse::clear("), "定向路径不许整槽清停放物（并发新停进来的要留着）");
 }
 
 fn entry(noun: &str, kind: ChangeKind, id: u32) -> LedgerEntry {
@@ -805,7 +805,7 @@ fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
 #[test]
 fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_end() {
     let body = function_body(
-        include_str!("../window_root_plan.rs"),
+        include_str!("../../fast_model/window_root_plan.rs"),
         "pub(crate) async fn build_model_update_plan_from_window(",
     );
     assert!(
@@ -829,7 +829,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     let executor = worker
         .split_once("async fn execute_frozen_batch_body(")
         .expect("执行体").1.split_once("fn batch_regen_is_allowed(").expect("执行体边界").0;
-    assert!(executor.contains("room_recompute::request_for_task("), "执行体把「要不要整库重算」交出去: {executor}");
+    assert!(executor.contains("recompute::request_for_task("), "执行体把「要不要整库重算」交出去: {executor}");
     // 从冻好的那台取（`rooms.generation()`，H1 2026-09-19），不另读生命周期——准入链的终点与收尾定向重算用的
     for (label, body) in [
         ("批次执行体", executor),
@@ -842,23 +842,23 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
             .find("TaskRoomCalculator::freeze()")
             .unwrap_or_else(|| panic!("{label}: 一任务一台，对齐之后冻一次"));
         let owed = body
-            .find("room_recompute::durable_alignment(job.dbnum, rooms.generation())")
+            .find("recompute::durable_alignment(job.dbnum, rooms.generation())")
             .unwrap_or_else(|| {
                 panic!("{label}: 要拿本任务冻的计算器代号读库上的整库对齐代号（第三条触发 / 定向准入）: {body}")
             });
         let parked = body
-            .find("room_recompute::parked_for_task(job.dbnum, alignment.as_ref())")
+            .find("recompute::parked_for_task(job.dbnum, alignment.as_ref())")
             .unwrap_or_else(|| panic!("{label}: 停放链（U3 b 档）按库上那一格取: {body}"));
         let swaps = body
-            .find("room_recompute::swaps_for_task(alignment.as_ref())")
+            .find("recompute::swaps_for_task(alignment.as_ref())")
             .unwrap_or_else(|| panic!("{label}: 换代段账本（M1）按库上那一格取: {body}"));
         let acked = body
-            .find("room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref())")
+            .find("recompute::acked_roots_for_task(job.dbnum, alignment.as_ref())")
             .unwrap_or_else(|| {
                 panic!("{label}: 投影里 ACK 的房间代号（F3）按库上那一格取: {body}")
             });
         let request = body
-            .find("room_recompute::request_for_task(")
+            .find("recompute::request_for_task(")
             .unwrap_or_else(|| panic!("{label}: request_for_task"));
         assert!(
             refresh < frozen
@@ -882,7 +882,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     // `side_actions` 进来，这里此前硬编码 `room_recompute: None`，停机期间的 PANE 改动被静默吃掉。
     let model_only = function_body(worker, "async fn execute_model_only_body(");
     assert!(
-        model_only.contains("room_recompute::request_for_task(")
+        model_only.contains("recompute::request_for_task(")
             && model_only.contains("Some(&room_reference)"),
         "ModelOnly 执行体也要把「要不要整库重算」交出去（三条触发都带上）: {model_only}"
     );
@@ -1014,7 +1014,7 @@ fn swap(from: &str, to: &str, panels: PanelDelta) -> PanelSwap {
 }
 
 fn moved_panel() -> PanelDelta {
-    use crate::fast_model::room_resident::{PanelBounds, PanelMove};
+    use crate::room::resident::{PanelBounds, PanelMove};
     use aios_core::{RefU64, RefnoEnum};
     PanelDelta {
         recalc: vec![PanelMove {
@@ -1460,8 +1460,8 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
 }
 
 /// 源码钉（ADR-073 D13 反查，2026-09-17）：收尾段的分派——请求说定向先走 `run_targeted_room_recompute`，它回 `None`
-/// `run_room_only_recompute`；定向那一路先枚举根清单、再 `room_reverse::affected_roots`（自己那一段）、再
-/// `room_reverse::fold_parked`（停放链）、两路的根并起来以 `RootScope::Targeted` 调 `recompute_dbnum_room_edges`，
+/// `run_room_only_recompute`；定向那一路先枚举根清单、再 `room::reverse::affected_roots`（自己那一段）、再
+/// `room::reverse::fold_parked`（停放链）、两路的根并起来以 `RootScope::Targeted` 调 `recompute_dbnum_room_edges`，
 /// 面板级语句经 `render_panel_delta_statements`（只有自己那一段有）；算不出的根与整库同一处置
 /// （`settle_room_recompute_failures`）；成功的结论是 `Targeted(重算那台计算器的代号)`，与 `WholeLibrary` 同样说得了
 #[test]
@@ -1510,8 +1510,8 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
     // 定向清的是消费过的那几段（`clear_consumed(job.dbnum, parked)`，parked = 接进准入链的快照，L3 2026-09-19），
     // 整库才整槽清（`clear(job.dbnum)`）。
     let decided = dispatch.find("let verdict = match &request.scope {").expect("先定结论");
-    let consumed = dispatch.find("room_reverse::clear_consumed(job.dbnum, parked)").expect("定向成功后只清消费过的段");
-    let cleared = dispatch.find("room_reverse::clear(job.dbnum)").expect("整库成功后清本库的槽");
+    let consumed = dispatch.find("reverse::clear_consumed(job.dbnum, parked)").expect("定向成功后只清消费过的段");
+    let cleared = dispatch.find("reverse::clear(job.dbnum)").expect("整库成功后清本库的槽");
     assert!(decided < consumed && decided < cleared, "结论定了才动槽: {dispatch}");
     assert!(
         dispatch.contains(
@@ -1521,8 +1521,8 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         ),
         "定向结论按快照清消费过的段；整库结论整槽清；Failed / PartialCoverage / Disabled 留着: {dispatch}"
     );
-    assert_eq!(worker.matches("room_reverse::clear(").count(), 1, "执行体里整槽清只此一处（准入处的顺手清在 room_recompute::parked_for_task）");
-    assert_eq!(worker.matches("room_reverse::clear_consumed(").count(), 1, "执行体里按段清只此一处");
+    assert_eq!(worker.matches("reverse::clear(").count(), 1, "执行体里整槽清只此一处（准入处的顺手清在 recompute::parked_for_task）");
+    assert_eq!(worker.matches("reverse::clear_consumed(").count(), 1, "执行体里按段清只此一处");
     let targeted_wrapper = function_body(worker, "async fn run_targeted_room_recompute(");
     assert!(
         targeted_wrapper.contains("recompute_targeted_for_library(")
@@ -1531,7 +1531,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
             && targeted_wrapper.contains("settle_room_recompute_failures("),
         "任务侧薄壳必须委托共享的 recompute_targeted_for_library 并保持失败/回退语义: {targeted_wrapper}"
     );
-    let recompute_src = include_str!("../room_recompute.rs");
+    let recompute_src = include_str!("../recompute.rs");
     let targeted = function_body(recompute_src, "pub(crate) async fn recompute_targeted_for_library(");
     assert!(!targeted.contains("frozen_room_calculator()"), "定向路复用调用方冻的计算器，不在收尾新冻「此刻这一代」: {targeted}");
     let guard = targeted.find("if expected_generation != Some(rooms.resident_generation()) {").expect("入口对准入链终点与计算器代号");
@@ -1597,7 +1597,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         "链上每一块 recalc 面板自己的拓扑边随面板级语句一起写: {targeted}"
     );
     let adapter = function_body(
-        include_str!("../room_edge_recompute.rs"),
+        include_str!("../edge_recompute.rs"),
         "pub async fn recompute_dbnum_room_edges(",
     );
     assert!(
@@ -1666,7 +1666,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
     for retired in ["settle_partial_coverage(", "rearm_library("] {
         assert!(!recompute.contains(retired), "去重表已退役，收尾段不该再有 {retired}: {recompute}");
     }
-    let production = include_str!("../room_recompute.rs")
+    let production = include_str!("../recompute.rs")
         .split_once("\n#[cfg(test)]")
         .expect("production code precedes the test module").0;
     assert!(
@@ -1675,7 +1675,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
             && !production.contains("fn rearm_library("),
         "去重表已退役，本模块不该再定义它"
     );
-    let adapter = include_str!("../room_edge_recompute.rs");
+    let adapter = include_str!("../edge_recompute.rs");
     let body = adapter.split_once("pub async fn recompute_dbnum_room_edges(").expect("recompute_dbnum_room_edges").1;
     let body = &body[..body
         .find("\n}\r\n")
@@ -1684,7 +1684,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
     assert!(body.contains("library_roots: Option<&[RefNo]>"), "点名的根清单进签名: {body}");
     assert!(body.contains("!projected_set.contains(&packed_refno(*root))"), "投影里有回执的根不回读: {body}");
     let read = body.find("model_record_reader::durable_records_of_root(").expect("回读库上几何");
-    let fold = body.find("room_model::durable_room_inputs(&rows)").expect("折成房间判定的输入");
+    let fold = body.find("model::durable_room_inputs(&rows)").expect("折成房间判定的输入");
     assert!(read < fold, "先读库、再折形状: {body}");
     assert_eq!(body.matches("rooms.calculate_for_root(").count(), 1, "两种来源走同一个判定入口（共用的那一段）: {body}");
     assert_eq!(body.matches("rooms.render_root_room_edges(").count(), 1, "两种来源走同一套渲染: {body}");
@@ -1693,7 +1693,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
 #[test]
 fn startup_room_check_plans_full_init_when_room_update_record_is_absent_or_empty() {
     use crate::store_ops::dbnum_state::DbnumState;
-    use crate::fast_model::room_resident::RoomUpdateRecord;
+    use crate::room::resident::RoomUpdateRecord;
     let room_dbnums = BTreeSet::from([7001, 7002]);
     let states = vec![DbnumState {
         dbnum: 7001,
@@ -1717,7 +1717,7 @@ fn startup_room_check_plans_full_init_when_room_update_record_is_absent_or_empty
 #[test]
 fn startup_room_check_only_compares_dbnums_that_have_rooms_and_detects_newer_timestamps() {
     use crate::store_ops::dbnum_state::DbnumState;
-    use crate::fast_model::room_resident::RoomUpdateRecord;
+    use crate::room::resident::RoomUpdateRecord;
     use std::collections::BTreeMap;
 
     // 7001、7002 有房间；7999 无房间（即使 7999 时间戳更新，也不应触发房间增量检查）。
@@ -1778,7 +1778,7 @@ fn startup_room_check_only_compares_dbnums_that_have_rooms_and_detects_newer_tim
 
 #[tokio::test]
 async fn detect_room_data_in_pe_window_and_room_update_record_roundtrip_on_surreal() {
-    use crate::fast_model::room_resident::{
+    use crate::room::resident::{
         RoomUpdateRecord, clear_room_update_record_on, read_room_update_record_on,
         write_room_update_record_on,
     };
@@ -1813,9 +1813,9 @@ async fn detect_room_data_in_pe_window_and_room_update_record_roundtrip_on_surre
 
 #[test]
 fn window_hits_build_targeted_panel_delta_for_registered_and_removed_panels() {
-    use crate::fast_model::room_model::{RoomPanelMap, RoomPanels};
-    use crate::fast_model::room_resident::{ResidentForm, ResidentManifest, ResidentRoomModel};
-    use crate::fast_model::room_topology::RoomGroup;
+    use crate::room::model::{RoomPanelMap, RoomPanels};
+    use crate::room::resident::{ResidentForm, ResidentManifest, ResidentRoomModel};
+    use crate::room::topology::RoomGroup;
     use std::sync::Arc;
     let r1 = aios_core::RefnoEnum::from("24384_26248");
     let p1 = aios_core::RefnoEnum::from("24384_26250");
@@ -1858,12 +1858,12 @@ fn the_full_init_targets_are_the_union_and_never_the_watch_scope() {
 
 #[test]
 fn an_unchecked_library_keeps_its_previous_sesno_in_the_record() {
-    let mut record = crate::fast_model::room_resident::RoomUpdateRecord {
+    let mut record = crate::room::resident::RoomUpdateRecord {
         room_updated_at: "2026-10-15T22:00:00+08:00".into(),
         room_dbnum_sesnos: std::collections::BTreeMap::from([(7997, 401), (8000, 77), (8210, 12),]),
         generation: "g9".into(),
     };
-    let previous = crate::fast_model::room_resident::RoomUpdateRecord {
+    let previous = crate::room::resident::RoomUpdateRecord {
         room_updated_at: "2026-10-15T20:00:00+08:00".into(),
         room_dbnum_sesnos: std::collections::BTreeMap::from([(7997, 399), (8000, 0)]),
         generation: "g8".into(),
@@ -2035,7 +2035,7 @@ fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_water
         "gen-1"
     ));
 
-    let source = include_str!("../room_recompute.rs");
+    let source = include_str!("../recompute.rs");
     let targeted_startup = source
         .split_once("async fn apply_targeted_room_update_for_dbnum(")
         .expect("startup targeted updater")

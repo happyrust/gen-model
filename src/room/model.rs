@@ -1,7 +1,7 @@
-use crate::fast_model::room_predicate::{
+use crate::room::predicate::{
     AabbVerdict, aabb_is_usable, any_point_inside, center_distance, membership_by_aabb,
 };
-use crate::fast_model::room_resident::ResidentRoomModel;
+use crate::room::resident::ResidentRoomModel;
 use aios_core::RefnoEnum;
 use aios_core::options::DbOption;
 use aios_core::shape::pdms_shape::PlantMesh;
@@ -69,7 +69,7 @@ pub async fn load_room_panel_map(db_option: &DbOption) -> anyhow::Result<RoomPan
 /// （[`room_rule`]）读的是这同一个常量，说的和判的不会分家。
 pub(crate) const ROOM_NAME_RULE_HD: &str = r"^[A-Z]\d{3}$";
 
-/// [`ROOM_NAME_RULE_HD`] 的说明文字。房间号的取法见 `room_topology::room_panel_groups`。
+/// [`ROOM_NAME_RULE_HD`] 的说明文字。房间号的取法见 `room::topology::room_panel_groups`。
 pub(crate) const ROOM_NAME_RULE_HD_TEXT: &str =
     "房间号（名称里最后一个 - 之后的一段）须为 1 位大写字母加 3 位数字，如 R972";
 
@@ -215,10 +215,10 @@ impl RoomNumExtractor {
 /// 现行房间认定规则，给人看的那一份（`/health` 与重新初始化回执）。只描述、不判定：节点类型与
 /// 面板层数取自层级口径，命名规则取自上面的常量——与判定同源。
 pub(crate) fn room_rule(
-    hierarchy: crate::fast_model::room_topology::RoomHierarchy,
+    hierarchy: crate::room::topology::RoomHierarchy,
     room_key_words: &[String],
-) -> crate::fast_model::room_load::RoomRule {
-    use crate::fast_model::room_topology::RoomHierarchy;
+) -> crate::room::load::RoomRule {
+    use crate::room::topology::RoomHierarchy;
     let (name_rule, name_rule_text) = match &hierarchy {
         RoomHierarchy::Hd => (
             Some(ROOM_NAME_RULE_HD.to_string()),
@@ -228,7 +228,7 @@ pub(crate) fn room_rule(
             (None, ROOM_NAME_RULE_HH_TEXT.to_string())
         }
     };
-    crate::fast_model::room_load::RoomRule {
+    crate::room::load::RoomRule {
         room_noun: hierarchy.room_noun().to_string(),
         panel_depth: hierarchy.panel_depth(),
         key_words: room_key_words.to_vec(),
@@ -240,12 +240,12 @@ pub(crate) fn room_rule(
 
 /// 带显式运行期命名匹配器的房间认定规则（`PUT /api/v1/rooms/rule` 热更新后使用）。
 pub fn room_rule_with_matcher(
-    hierarchy: &crate::fast_model::room_topology::RoomHierarchy,
+    hierarchy: &crate::room::topology::RoomHierarchy,
     room_key_words: &[String],
     matcher: &RoomNameMatcher,
-) -> crate::fast_model::room_load::RoomRule {
+) -> crate::room::load::RoomRule {
     let extractor = RoomNumExtractor::configured();
-    crate::fast_model::room_load::RoomRule {
+    crate::room::load::RoomRule {
         room_noun: hierarchy.room_noun().to_string(),
         panel_depth: hierarchy.panel_depth(),
         key_words: room_key_words.to_vec(),
@@ -287,9 +287,9 @@ async fn load_room_panel_groups_by_mode<F>(
 where
     F: Fn(&str) -> bool,
 {
-    let hierarchy = crate::fast_model::room_topology::RoomHierarchy::configured()
+    let hierarchy = crate::room::topology::RoomHierarchy::configured()
         .ok_or_else(|| anyhow::anyhow!("房间子系统需要 project_hd 或 project_hh 特性"))?;
-    crate::fast_model::room_topology::load_room_panel_map_from_files(
+    crate::room::topology::load_room_panel_map_from_files(
         room_key_word,
         hierarchy,
         match_room_fn,
@@ -411,7 +411,7 @@ impl PanelMeshes {
                         continue;
                     }
                 };
-                let Some(tri_mesh) = crate::fast_model::room_predicate::panel_tri_mesh(
+                let Some(tri_mesh) = crate::room::predicate::panel_tri_mesh(
                     &mesh,
                     (inst.world_trans * geo.transform).to_matrix(),
                 ) else {
@@ -920,7 +920,7 @@ pub(crate) fn box_mesh_for_test(min: Vec3, max: Vec3) -> PlantMesh {
 mod memory_calculation_tests {
     use super::*;
     use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape};
-    use crate::fast_model::room_resident::{MeshCache, ResidentForm, ResidentManifest};
+    use crate::room::resident::{MeshCache, ResidentForm, ResidentManifest};
 
     fn record(id: u32, min: f32, max: f32) -> ProjectedGeometry {
         let source = e3d_io::refno::RefNo::new(8000, id);
@@ -953,7 +953,7 @@ mod memory_calculation_tests {
             glam::DVec3::new(100., 200., 300.),
         );
         let new = memory_model_world_points(&input, dir.path()).unwrap();
-        let old = crate::fast_model::room_resident::build_tri_mesh(
+        let old = crate::room::resident::build_tri_mesh(
             dir.path(),
             "mesh1",
             input.mesh_to_world().as_mat4(),
@@ -1372,7 +1372,7 @@ impl MemoryRoomCalculator {
             room_definition_version,
             records,
             |record| {
-                Ok(crate::fast_model::room_resident::build_tri_mesh(
+                Ok(crate::room::resident::build_tri_mesh(
                     self.panels.mesh_dir(),
                     &record.mesh_id,
                     record.mesh_to_world().as_mat4(),
@@ -1385,7 +1385,7 @@ impl MemoryRoomCalculator {
     }
 
     /// 从任务开工时冻住的常驻模型建索引。**在册却没几何的面板不阻断**（ADR-073 D9，2026-09-16）：
-    /// 事；房间体制本身没起来由 [`crate::fast_model::room_resident::ensure_ready`] 在取模型时拦。
+    /// 事；房间体制本身没起来由 [`crate::room::resident::ensure_ready`] 在取模型时拦。
     pub(crate) fn new(model: Arc<ResidentRoomModel>, mesh_dir: PathBuf) -> anyhow::Result<Self> {
         let registered: Vec<_> = model
             .map
@@ -1424,7 +1424,7 @@ impl MemoryRoomCalculator {
             if map.room_num_of(panel).is_none() {
                 continue;
             }
-            let tri_mesh = crate::fast_model::room_predicate::panel_tri_mesh(&mesh, transform)
+            let tri_mesh = crate::room::predicate::panel_tri_mesh(&mesh, transform)
                 .ok_or_else(|| anyhow::anyhow!("invalid in-memory room panel mesh: {panel}"))?;
             let piece_aabb = *tri_mesh.local_aabb();
             anyhow::ensure!(
@@ -1646,7 +1646,7 @@ impl MemoryRoomCalculator {
 
     /// 不做成员判定的面板：冻结那一刻的全部房间面板（`RoomPanelMap::all_panels`，在册与命名不合规的都算）。
     /// [`Self::edges_for_record`] 跳过的就是这个集合；不属于任何房间的 PANE（甲板、舱壁一类结构板）照常算成员。
-    /// 反查（`room_reverse::affected_roots`）剔树上候选时必须用同一个集合。
+    /// 反查（`room::reverse::affected_roots`）剔树上候选时必须用同一个集合。
     pub(crate) fn room_panels(&self) -> &HashSet<RefnoEnum> {
         &self.room_panel_map().all_panels
     }
@@ -1943,7 +1943,7 @@ mod tests {
     /// `room_startup.rs::production_source`）。
     fn production_source() -> &'static str {
         static SOURCE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-            let normalized = include_str!("room_model.rs").replace("\r\n", "\n");
+            let normalized = include_str!("model.rs").replace("\r\n", "\n");
             normalized
                 .split_once("#[cfg(test)]\nmod tests {")
                 .expect("tests follow production code")
@@ -1955,7 +1955,7 @@ mod tests {
 
     #[test]
     fn the_room_name_rule_is_stated_and_judged_from_one_constant() {
-        use crate::fast_model::room_topology::RoomHierarchy;
+        use crate::room::topology::RoomHierarchy;
 
         let source = production_source();
         let judge = source
@@ -2012,7 +2012,7 @@ mod tests {
     #[cfg(any(feature = "project_hd", feature = "project_hh"))]
     #[test]
     fn the_configured_name_judge_matches_the_configured_rule() {
-        use crate::fast_model::room_topology::RoomHierarchy;
+        use crate::room::topology::RoomHierarchy;
 
         let hierarchy = RoomHierarchy::configured().expect("开了 project 特性就有层级口径");
         let judge = configured_match_room_fn();
@@ -2147,7 +2147,7 @@ mod tests {
         validate_statement(&format!("LET $room_protected_panels = [pe:4000000001_10];\n{guarded};"))
             .unwrap_or_else(|error| panic!("边目标带 WHERE 必须可进 journal：{error:#}\n{guarded}"));
 
-        let source = include_str!("room_model.rs");
+        let source = include_str!("model.rs");
         for forbidden in [
             ["DELETE room_relate", " WHERE in"].concat(),
             ["DELETE room_relate", " WHERE out"].concat(),
@@ -2406,7 +2406,7 @@ mod tests {
     #[test]
     fn the_resident_missing_criteria_is_the_index_criteria_except_it_is_stricter_on_half_geometry()
     {
-        use crate::fast_model::room_resident::{
+        use crate::room::resident::{
             MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel,
         };
         use aios_core::ModelHashInst;

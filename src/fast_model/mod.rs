@@ -12,7 +12,6 @@ pub mod line_rows;
 pub mod mesh_lod1;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
-pub mod room_edge_recompute;
 /// 算完就释放：生成闲下来之后放掉生成输入缓存、让分配器退页（方案 2026-12-01 的 D2 / D3）。
 pub mod model_idle_release;
 /// 初始化直写的模型侧渲染（ADR-077 D4 / D5）：切片 → 逐根 SQL（Initial + 房间边 + UPSERT 回执）→ 按 8 MiB 装笔。
@@ -37,25 +36,6 @@ pub mod source_inputs;
 
 
 
-pub mod room_predicate;
-
-pub mod room_model;
-
-pub mod room_topology;
-
-pub mod room_load;
-
-pub mod room_resident;
-
-pub mod room_anchor_sync;
-
-pub mod room_reinit;
-pub mod room_read_through;
-/// 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）：变更集里的房间定义族
-/// 与开工前对齐换代两条触发，任务在本批根刷盘之后、收尾之前用现有几何重写两张边。
-pub mod room_recompute;
-/// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
-pub mod room_reverse;
 
 pub mod pdms_inst;
 

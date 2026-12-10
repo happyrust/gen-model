@@ -20,22 +20,22 @@ use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, p
 /// 计算器里没有整体性的「输入齐不齐」判定。此前一块面板缺几何 / 一个 DESI 缺文件就在这里 `Err`，
 /// 整批根「room calculator unavailable」判死（0.1.25 现场）。
 /// 这里不回读库、不建模型、不换代：[`current_for_calculation`] 只取启动段装好的那份 `Arc`，
-/// [`MemoryRoomCalculator::missing_panels`]: crate::fast_model::room_model::MemoryRoomCalculator::missing_panels
-/// [`current_for_calculation`]: crate::fast_model::room_resident::current_for_calculation
+/// [`MemoryRoomCalculator::missing_panels`]: crate::room::model::MemoryRoomCalculator::missing_panels
+/// [`current_for_calculation`]: crate::room::resident::current_for_calculation
 pub fn frozen_room_calculator()
--> anyhow::Result<Option<crate::fast_model::room_model::MemoryRoomCalculator>> {
+-> anyhow::Result<Option<crate::room::model::MemoryRoomCalculator>> {
     frozen_room_calculator_with(crate::options::room_membership())
 }
 
 pub(crate) fn frozen_room_calculator_with(
     room_membership: bool,
-) -> anyhow::Result<Option<crate::fast_model::room_model::MemoryRoomCalculator>> {
+) -> anyhow::Result<Option<crate::room::model::MemoryRoomCalculator>> {
     if !room_membership {
         return Ok(None);
     }
-    let model = crate::fast_model::room_resident::current_for_calculation()?;
+    let model = crate::room::resident::current_for_calculation()?;
     let mesh_dir = crate::options::meshes_dir();
-    crate::fast_model::room_model::MemoryRoomCalculator::new(model, mesh_dir).map(Some)
+    crate::room::model::MemoryRoomCalculator::new(model, mesh_dir).map(Some)
 }
 
 /// **一任务一台**（ADR-073 D1「任务期间不换代」的字面形态，2026-09-17 B/T1）：dbnum 任务的执行体在
@@ -46,7 +46,7 @@ pub(crate) fn frozen_room_calculator_with(
 #[derive(Clone)]
 pub enum TaskRoomCalculator {
     Disabled,
-    Frozen(std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>),
+    Frozen(std::sync::Arc<crate::room::model::MemoryRoomCalculator>),
     Unavailable(String),
 }
 
@@ -65,7 +65,7 @@ impl TaskRoomCalculator {
     /// 冻好的那台（`Disabled` / `Unavailable` 都是 `None`）。
     pub fn frozen(
         &self,
-    ) -> Option<&std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>> {
+    ) -> Option<&std::sync::Arc<crate::room::model::MemoryRoomCalculator>> {
         match self {
             Self::Frozen(calculator) => Some(calculator),
             Self::Disabled | Self::Unavailable(_) => None,
@@ -81,7 +81,7 @@ impl TaskRoomCalculator {
     }
 
     /// 本任务的房间代号 = 冻好的那台的 `resident_generation()`；`Disabled` / `Unavailable` 没有代号。
-    /// 第三条触发（D13 ③）与定向准入（`room_recompute::durable_alignment` / `scope_for_task`）的「此刻常驻代号」从
+    /// 第三条触发（D13 ③）与定向准入（`room::recompute::durable_alignment` / `scope_for_task`）的「此刻常驻代号」从
     pub fn generation(&self) -> Option<&str> {
         self.frozen().map(|rooms| rooms.resident_generation())
     }
@@ -135,12 +135,12 @@ pub struct RoomEdgeRecompute {
 pub enum RootScope<'a> {
     /// 整库：投影里本库有回执的根 + `library_roots` 里不在投影里的根（回读库上几何）。
     All,
-    /// 反向传播命中的根（`room_reverse::AffectedRoots::roots`，2026-09-17；加上停放链折出的、准入时点名的 ACK 代号不在
+    /// 反向传播命中的根（`room::reverse::AffectedRoots::roots`，2026-09-17；加上停放链折出的、准入时点名的 ACK 代号不在
     /// 链上的——F3 2026-09-19）：投影里的按集合筛、集合里不在投影里的
     /// 回读库；`library_roots` 不看（命中的根本就来自它）。`panel_statements` 是面板级的处置
     /// （[`render_panel_delta_statements`]：不在册清边 / 只改号改列；[`render_recalc_panel_topology_statements`]：
     /// 要反查的面板自己的 `room_panel_relate`），作 **epilogue 进最后一笔**事务（2026-09-19 F1）：命中的每一根都重写
-    /// 之后才删面板级的边——不在册面板名下的成员边正是下一个任务重走同一段时 `room_reverse::durable_panel_members`
+    /// 之后才删面板级的边——不在册面板名下的成员边正是下一个任务重走同一段时 `room::reverse::durable_panel_members`
     Targeted {
         roots: &'a [RefNo],
         panel_statements: &'a str,
@@ -149,10 +149,10 @@ pub enum RootScope<'a> {
 
 /// 面板级的两类处置渲成语句（ADR-073 D13 反查，2026-09-17）：不在册的面板清它全部出边（它名下的成员，
 /// `{panel}->room_relate`）与指向它的 `room_panel_relate` 入边；只改房间号的房间对交集里的面板改列
-/// （`room_resident::render_renumber_statements`）。**不查空间、不算几何**——这两类与成员的几何无关。
+/// （`room::resident::render_renumber_statements`）。**不查空间、不算几何**——这两类与成员的几何无关。
 /// 每句以 `;\n` 收尾，直接当 [`RootScope::Targeted::panel_statements`]。要反查的那一类（`recalc`）不在这里：
 pub(crate) fn render_panel_delta_statements(
-    delta: &crate::fast_model::room_resident::PanelDelta,
+    delta: &crate::room::resident::PanelDelta,
 ) -> String {
     let mut out = String::new();
     // 两个渲染器一个带句尾分号一个不带；这里统一成「一句一个 `;\n`」。
@@ -161,13 +161,13 @@ pub(crate) fn render_panel_delta_statements(
         out.push_str(";\n");
     };
     for panel in &delta.removed {
-        for statement in crate::fast_model::room_model::render_unregistered_panel_statements(*panel)
+        for statement in crate::room::model::render_unregistered_panel_statements(*panel)
         {
             push(&statement);
         }
     }
     for renumber in &delta.renumbered {
-        for statement in crate::fast_model::room_resident::render_renumber_statements(renumber) {
+        for statement in crate::room::resident::render_renumber_statements(renumber) {
             push(&statement);
         }
     }
@@ -180,9 +180,9 @@ pub(crate) fn render_panel_delta_statements(
 /// 在盒里）：FRMW / SBFR 改名进关键字（NAME 是元数据、根不重生成）→ 面板新在册 → 成员的 `room_relate` 齐了，
 /// 「房间 → 面板」那一半却一条没有；换了房同理（旧边留着、新边没有）。整库路与从零初始化都写，「两张边 == 从零初始化」
 /// 点到同一块只渲一次（面板 refno 序、去重）。每句 `;\n` 收尾，拼在 [`render_panel_delta_statements`] 之后同进最后一笔。
-/// [`MemoryRoomCalculator::render_root_room_edges`]: crate::fast_model::room_model::MemoryRoomCalculator::render_root_room_edges
+/// [`MemoryRoomCalculator::render_root_room_edges`]: crate::room::model::MemoryRoomCalculator::render_root_room_edges
 pub(crate) fn render_recalc_panel_topology_statements(
-    rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+    rooms: &crate::room::model::MemoryRoomCalculator,
     recalc_panels: impl IntoIterator<Item = aios_core::RefnoEnum>,
 ) -> String {
     let mut panels: Vec<aios_core::RefnoEnum> = recalc_panels.into_iter().collect();
@@ -204,17 +204,17 @@ pub(crate) fn render_recalc_panel_topology_statements(
 /// （只改这一格，几何身份不动），`e3d.room.lookup` 对它们重新回 `ready`。
 /// 本库全部根（`None` = 枚举不出来，只算投影）；其中投影里没有回执的，逐根经
 /// `model_record_reader::durable_records_of_root` 读回库上的 `inst_relate` / `tubi_relate` 行、折成
-/// `room_model::durable_room_inputs`，走**同一个** `calculate_for_root` / `render_root_room_edges`：
+/// `room::model::durable_room_inputs`，走**同一个** `calculate_for_root` / `render_root_room_edges`：
 /// 作答（调用方按 `WholeLibrary` 盖上）。回读一根失败（库读不出）整轮 `Err`，与写库失败同一处置。
 /// 落库；同库别的根（`/model/ensure` 按需生成的）可能仍在 write-behind 队列里，两边对同一构件都是
 /// **定向**（[`RootScope::Targeted`]，反向传播，2026-09-17）：根集换成反查命中的那几根——投影里的按集合筛、
-/// [`MemoryRoomCalculator::calculate_for_root`]: crate::fast_model::room_model::MemoryRoomCalculator::calculate_for_root
-/// [`MemoryRoomCalculator::render_root_room_edges`]: crate::fast_model::room_model::MemoryRoomCalculator::render_root_room_edges
+/// [`MemoryRoomCalculator::calculate_for_root`]: crate::room::model::MemoryRoomCalculator::calculate_for_root
+/// [`MemoryRoomCalculator::render_root_room_edges`]: crate::room::model::MemoryRoomCalculator::render_root_room_edges
 pub async fn recompute_dbnum_room_edges(
     target: PersistTarget<'_>,
     store: &ModelMemoryStore,
     dbnum: u32,
-    rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+    rooms: &crate::room::model::MemoryRoomCalculator,
     library_roots: Option<&[RefNo]>,
     root_scope: RootScope<'_>,
 ) -> anyhow::Result<RoomEdgeRecompute> {
@@ -274,8 +274,8 @@ pub async fn recompute_dbnum_room_edges(
     let mut empty_projected = Vec::new();
     // 两种来源共用一段：算得出 → 渲成这一根的语句块（装块按构件数：一构件一句 DELETE、成员边一句
     // INSERT，不按几何条数）；算不出 → 进 `failed`，边原样留。
-    fn recompute_root<G: crate::fast_model::room_model::RoomInput>(
-        rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+    fn recompute_root<G: crate::room::model::RoomInput>(
+        rooms: &crate::room::model::MemoryRoomCalculator,
         root: RefNo,
         records: &[G],
         out: &mut RoomEdgeRecompute,
@@ -321,7 +321,7 @@ pub async fn recompute_dbnum_room_edges(
             format!("reading the durable geometry of root {root} for the room recompute")
         })?;
         durable_read += read_started.elapsed();
-        let records = crate::fast_model::room_model::durable_room_inputs(&rows);
+        let records = crate::room::model::durable_room_inputs(&rows);
         out.durable_records += records.len();
         if records.is_empty() {
             continue;
@@ -396,13 +396,13 @@ pub fn align_room_acks_along_chain(
 
 /// 任务准入时冻结的 resident generation；房间开关关闭时没有这道完成要求。
 /// 一个 DESI 前进却没动房间 / 面板时代号不变，此前的根 ACK 照旧有效。
-/// [`MemoryRoomCalculator::resident_generation`]: crate::fast_model::room_model::MemoryRoomCalculator::resident_generation
+/// [`MemoryRoomCalculator::resident_generation`]: crate::room::model::MemoryRoomCalculator::resident_generation
 pub fn required_room_generation() -> anyhow::Result<Option<String>> {
     if !crate::options::room_membership() {
         return Ok(None);
     }
     Ok(Some(
-        crate::fast_model::room_resident::current_for_calculation()?.input_version(),
+        crate::room::resident::current_for_calculation()?.input_version(),
     ))
 }
 
@@ -411,8 +411,8 @@ pub fn required_room_generation() -> anyhow::Result<Option<String>> {
 /// 初始化双 lane、读透侧 ensure 准入）经这里调，不直接摸 `room_resident`。
 pub async fn refresh_room_reference_before_task(
     dbnum: u32,
-) -> crate::fast_model::room_resident::RoomReferenceRefresh {
-    let refresh = crate::fast_model::room_resident::refresh_before_task().await;
+) -> crate::room::resident::RoomReferenceRefresh {
+    let refresh = crate::room::resident::refresh_before_task().await;
     if let Some(line) = refresh.log_line() {
         println!("dbnum={dbnum} {line}");
     }

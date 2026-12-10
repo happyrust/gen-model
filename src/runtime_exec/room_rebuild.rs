@@ -6,13 +6,13 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::fast_model::model_memory_store::ModelMemoryStore;
-use crate::fast_model::room_anchor_sync;
-use crate::fast_model::room_load::RoomLoadPolicy;
-use crate::fast_model::room_reinit::{
+use crate::room::anchor_sync;
+use crate::room::load::RoomLoadPolicy;
+use crate::room::reinit::{
     self as reinit, ClearCounts, RecordSettle, ReinitRun, ReinitStage,
 };
-use crate::fast_model::room_resident::{self as resident, RebuildTicket, ResidentInputs};
-use crate::fast_model::room_recompute;
+use crate::room::resident::{self as resident, RebuildTicket, ResidentInputs};
+use crate::room::recompute;
 use crate::runtime_exec::increment_host::IncrementHost;
 use crate::store_ops::dbnum_state;
 
@@ -96,7 +96,7 @@ pub async fn clear_room_rebuild_edges_on(
         }
     };
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        room_anchor_sync::invalidate_synced_generation();
+        anchor_sync::invalidate_synced_generation();
     }
     let counted = response.num_statements().saturating_sub(1);
     let counts = response
@@ -117,7 +117,7 @@ pub async fn run_rooms_rebuild(
 ) {
     let refresh_guard = resident::hold_refresh_lock().await;
     ticket.reassert_loading();
-    room_recompute::wait_for_debt_sweep_idle().await;
+    recompute::wait_for_debt_sweep_idle().await;
 
     let reads = reinit::SourceReads {
         registered: dbnum_state::list_registered()
@@ -129,7 +129,7 @@ pub async fn run_rooms_rebuild(
                     .collect::<Vec<_>>()
             })
             .map_err(|error| format!("{error:#}")),
-        model_rows: room_recompute::dbnums_with_model_rows()
+        model_rows: recompute::dbnums_with_model_rows()
             .await
             .map_err(|error| format!("{error:#}")),
         previous_record: resident::read_room_update_record_on(&aios_core::SUL_DB)
@@ -221,7 +221,7 @@ pub async fn run_rooms_rebuild(
         generate_started.elapsed().as_millis() as u64,
     );
 
-    match room_anchor_sync::sync_room_anchors_reporting(&outcome.model).await {
+    match anchor_sync::sync_room_anchors_reporting(&outcome.model).await {
         Ok(stats) => receipt.note_anchors(stats.rooms, stats.panels),
         Err(error) => {
             eprintln!("[房间重建] 面板锚点（room_panel_anchor）没回填上: {error:#}");
@@ -230,7 +230,7 @@ pub async fn run_rooms_rebuild(
     }
 
     let resident_room_dbnums = outcome.model.room_dbnums();
-    let dbnums: Vec<u32> = room_recompute::room_rebuild_targets(
+    let dbnums: Vec<u32> = recompute::room_rebuild_targets(
         &outcome.expected_dbnums(),
         &resident_room_dbnums,
         &sources.registered,
@@ -263,7 +263,7 @@ pub async fn run_rooms_rebuild(
 
     let mut all_ok = true;
     for dbnum in &dbnums {
-        let library = room_recompute::recompute_dbnum_room_edges_reporting(
+        let library = recompute::recompute_dbnum_room_edges_reporting(
             *dbnum,
             reinit::TRIGGER_ROOMS_REBUILD,
         )
@@ -275,7 +275,7 @@ pub async fn run_rooms_rebuild(
         resident::note_recompute_dbnum_done();
     }
     if all_ok {
-        if crate::fast_model::room_recompute::refresh_room_update_record_with_model(
+        if crate::room::recompute::refresh_room_update_record_with_model(
             &outcome.model,
             &std::collections::BTreeSet::new(),
             None,

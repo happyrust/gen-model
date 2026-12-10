@@ -1401,7 +1401,7 @@ fn a_mem_ack_or_a_root_republished_after_its_ack_does_not_make_it_evictable() {
 }
 
 /// d-149 补丁（2026-09-22）：ACK 房间代号是本进程写过的 stray 代号、库上又还没盖到这一代的根，
-/// 是 F3 唯一点得到它的证据（`room_recompute::stale_acked_roots` / `query_service::room_calculation_status`
+/// 是 F3 唯一点得到它的证据（`room::recompute::stale_acked_roots` / `query_service::room_calculation_status`
 #[test]
 fn a_root_whose_ack_carries_an_unstamped_stray_room_generation_is_not_evictable() {
     use crate::fast_model::model_db_adapter::PersistMedium;
@@ -1459,7 +1459,7 @@ fn a_root_whose_ack_carries_an_unstamped_stray_room_generation_is_not_evictable(
 
 /// （[`ModelMemoryStore::clear_stamped_room_generations`]），整库重算盖章换成新代
 /// （[`ModelMemoryStore::note_room_generation_stamped`]）。镜像落后的后果在第二相里钉住：
-/// ——而它是 `room_recompute::request_for_task` 的空段定向与 `query_service::room_calculation_status`
+/// ——而它是 `room::recompute::request_for_task` 的空段定向与 `query_service::room_calculation_status`
 #[test]
 fn the_eviction_mirror_follows_the_durable_room_generation() {
     use crate::fast_model::model_db_adapter::PersistMedium;
@@ -1501,7 +1501,7 @@ fn the_eviction_mirror_follows_the_durable_room_generation() {
 }
 
 /// d-149 补丁 D7（2026-09-22）：房间开关开着时，ACK 没带房间代号的根（发布时没算房间）是
-/// `room_recompute::stale_acked_roots` 会点名补边的那一类——不进逐出候选；开关关着时它与普通根无异。
+/// `room::recompute::stale_acked_roots` 会点名补边的那一类——不进逐出候选；开关关着时它与普通根无异。
 #[test]
 fn a_root_published_without_room_membership_while_the_switch_is_on_is_not_evictable() {
     use crate::fast_model::model_db_adapter::PersistMedium;

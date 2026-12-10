@@ -13,7 +13,7 @@ use aios_core::pdms_types::*;
 use anyhow::Context;
 
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::room_model::MemoryRoomCalculator;
+use crate::room::model::MemoryRoomCalculator;
 use crate::runtime_exec::increment_host::IncrementHostRef;
 
 /// process-store 形态下这一批根用哪台房间计算器：任务传进来的那台（一任务一台，B/T1）或没有任务
@@ -290,7 +290,7 @@ impl ModelRefreshPolicy {
             Some(rooms) => Some(rooms),
             None if crate::options::store_mode().is_durable() => {
                 let _probe = crate::bench_probe::span("gen.freeze_rooms");
-                crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze()
+                crate::room::edge_recompute::TaskRoomCalculator::freeze()
                     .frozen()
                     .cloned()
             }
@@ -407,7 +407,7 @@ impl ModelRefreshPolicy {
             {
                 match task_rooms.as_ref() {
                     Some(task) => Ok(Some(TaskOrGroupRooms::Task(Arc::clone(task)))),
-                    None => crate::fast_model::room_edge_recompute::frozen_room_calculator()
+                    None => crate::room::edge_recompute::frozen_room_calculator()
                         .and_then(|rooms| {
                             if let Some(expected) = expected_room_generation {
                                 let actual = rooms

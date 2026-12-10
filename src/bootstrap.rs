@@ -398,21 +398,21 @@ async fn initialize_resident_rooms_at_startup(
     db_option: &DbOption,
     increment: &crate::runtime_exec::increment_host::IncrementHost,
 ) {
-    use crate::fast_model::room_resident;
-    use crate::fast_model::room_topology::RoomHierarchy;
+    use crate::room::resident;
+    use crate::room::topology::RoomHierarchy;
 
     let Some(hierarchy) = RoomHierarchy::configured() else {
         println!("[房间初始化] 房间子系统需要 project_hd 或 project_hh 特性：跳过");
         return;
     };
-    let name_matcher = crate::fast_model::room_model::RoomNameMatcher::configured();
+    let name_matcher = crate::room::model::RoomNameMatcher::configured();
     println!(
         "正在初始化房间（常驻房间模型 · {}）：MDB 全部设计库...",
         crate::options::data_face().as_str(),
     );
     let room_key_words = crate::options::effective_room_key_words(db_option);
     let mesh_dir = crate::options::meshes_dir_for(db_option);
-    let result = room_resident::initialize_at_startup(
+    let result = resident::initialize_at_startup(
         crate::options::data_face(),
         hierarchy,
         &room_key_words,
@@ -426,9 +426,9 @@ async fn initialize_resident_rooms_at_startup(
             "[房间初始化] 建不起来（不动归属边；之后的任务开工冻不出房间计算器，逐根按「房间算不出来」记失败）: {error:#}"
         ),
     }
-    room_resident::record_startup_init(result.as_ref()).await;
+    resident::record_startup_init(result.as_ref()).await;
     if let Ok(outcome) = &result {
-        crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
+        crate::room::anchor_sync::sync_room_anchors_best_effort(&outcome.model).await;
         crate::room::lifecycle::check_and_init_rooms_at_startup(outcome, increment)
             .await;
     }
@@ -444,13 +444,13 @@ async fn prepare_and_settle_startup_rooms(
     if !rooms_required {
         return true;
     }
-    match crate::fast_model::room_resident::current_for_calculation() {
+    match crate::room::resident::current_for_calculation() {
         Ok(_) => {
             increment.settle_startup_rooms();
             true
         }
         Err(error) => {
-            let reason = crate::fast_model::room_resident::last_failure()
+            let reason = crate::room::resident::last_failure()
                 .map(|failure| failure.reason)
                 .unwrap_or_else(|| error.to_string());
             increment.fail_startup_rooms("blocked", reason);
@@ -464,16 +464,16 @@ async fn prepare_room_resident_at_startup(
     db_option: &DbOption,
     increment: &Arc<crate::runtime_exec::increment_host::IncrementHost>,
 ) {
-    use crate::fast_model::room_resident;
+    use crate::room::resident;
 
-    if crate::fast_model::room_topology::RoomHierarchy::configured().is_none() {
-        room_resident::mark_unsupported("project_hd/project_hh feature is absent");
+    if crate::room::topology::RoomHierarchy::configured().is_none() {
+        resident::mark_unsupported("project_hd/project_hh feature is absent");
         return;
     }
 
-    crate::fast_model::room_reinit::restore_at_startup().await;
+    crate::room::reinit::restore_at_startup().await;
 
-    room_resident::mark_loading("spatial-tree");
+    resident::mark_loading("spatial-tree");
     println!("正在装载空间树（指纹一致直接复用，失配则重建）...");
     let step_started = Instant::now();
     match crate::spatial::aabb_tree::load_project_tree_verified().await {
@@ -487,11 +487,11 @@ async fn prepare_room_resident_at_startup(
     crate::spatial::state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
 
     if !crate::options::room_membership() {
-        room_resident::mark_disabled(crate::options::room_membership_off_reason());
+        resident::mark_disabled(crate::options::room_membership_off_reason());
         return;
     }
 
-    room_resident::mark_loading("source-snapshot");
+    resident::mark_loading("source-snapshot");
     let step_started = Instant::now();
     initialize_resident_rooms_at_startup(db_option, increment).await;
     let rss = crate::model_domain::model_concurrency::process_rss_bytes()
@@ -1086,7 +1086,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     let rooms_required = crate::options::room_membership();
     if rooms_required {
         increment.begin_startup_rooms();
-        crate::fast_model::room_resident::mark_loading("startup-pending");
+        crate::room::resident::mark_loading("startup-pending");
         if !crate::options::data_face().is_read_through() {
             increment.begin_room_resident_gate();
         }
@@ -1546,7 +1546,7 @@ async fn wait_for_room_dbnums_settled(
 }
 
 async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
-    let model = match crate::fast_model::room_resident::current_for_calculation() {
+    let model = match crate::room::resident::current_for_calculation() {
         Ok(model) => model,
         Err(error) => {
             let msg = format!("[room-dbnums] 常驻房间参照模型不可用，跳过含房设计库落库: {error:#}");
@@ -1610,8 +1610,8 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
         }
     }
 
-    crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
-    let _ = crate::fast_model::room_recompute::refresh_room_update_record_with_model(
+    crate::room::anchor_sync::sync_room_anchors_best_effort(&model).await;
+    let _ = crate::room::recompute::refresh_room_update_record_with_model(
         &model,
         &unchecked,
         None,
@@ -1773,9 +1773,9 @@ fn print_startup_complete_banner(
         crate::options::model_incremental(),
     );
     {
-        use crate::fast_model::room_resident::ResidentLifecycle;
+        use crate::room::resident::ResidentLifecycle;
         let short = |key: &str| key.chars().take(12).collect::<String>();
-        let state = match crate::fast_model::room_resident::lifecycle() {
+        let state = match crate::room::resident::lifecycle() {
             ResidentLifecycle::Disabled { source } => format!("关（{source}）"),
             ResidentLifecycle::Unsupported { reason } => format!("不适用（{reason}）"),
             ResidentLifecycle::Loading { phase, .. } => {
@@ -1981,7 +1981,7 @@ async fn prepare_read_through_runtime(
     increment.mark_essential_not_applicable("读透形态不入库，必备数据直接读库文件");
     if rooms_required {
         increment.begin_startup_rooms();
-        crate::fast_model::room_resident::mark_loading("startup-pending");
+        crate::room::resident::mark_loading("startup-pending");
     }
     Ok(PreparedReadThrough {
         db_option,

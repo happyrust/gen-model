@@ -13,7 +13,7 @@ use crate::fast_model::model_db_adapter::{
     publication_transaction, render_records, render_root_auxiliary_sql,
 };
 use crate::fast_model::model_memory_store::{ProjectionCommit, RootReceipt};
-use crate::fast_model::room_model::MemoryRoomCalculator;
+use crate::room::model::MemoryRoomCalculator;
 
 /// 一根渲好的份：几何行 + 房间边（`;\n` 收尾，不含事务包装）与回执（只作校验与账，不落库）。
 pub(crate) struct RenderedRoot {

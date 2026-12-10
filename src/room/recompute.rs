@@ -10,7 +10,7 @@
 //!    ADR-073 D14）与此刻常驻代号不等 = 这个库欠一次整库重算（[`library_alignment_owed`]）。前两条是
 //!    账本不再含那条 PANE 变更、再探又是 `Unchanged`，边就永久陈旧到下一次不相关的 PANE 变化。这一条
 //! （`model_db_adapter::recompute_dbnum_room_edges`），不重生几何、不动模型行、不动空间树。
-//! （`room_resident::SwapLedger`：每一次常驻重建对着被换下的那一代算出的面板变化 `from → to → PanelDelta`，谁重建谁记
+//! （`room::resident::SwapLedger`：每一次常驻重建对着被换下的那一代算出的面板变化 `from → to → PanelDelta`，谁重建谁记
 //! （不查空间），几何变了 / 换了房的拿新盒反查（`room_reverse`：全局树 + 管身范围查询）谁进来、拿库上名下的成员边查谁离开，命中的根只重算它们
 //! （`RootScope::Targeted`）；成功即盖 `Aligned`（命中根算齐 = 库上每条边都与这一代一致）。树不就绪 / 折不出根 /
 //! （`batch_worker::run_targeted_room_recompute`）。此前收尾新冻一台「此刻这一代」——scope 按 g2 定、边按 g3 算、盖 g3，
@@ -21,9 +21,9 @@
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
-use crate::fast_model::room_reverse::RoomRoots;
+use crate::room::reverse::RoomRoots;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
-use crate::fast_model::room_resident::RoomReferenceRefresh;
+use crate::room::resident::RoomReferenceRefresh;
 use e3d_io::refno::RefNo;
 use std::collections::BTreeSet;
 
@@ -241,7 +241,7 @@ async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
     if !crate::options::store_mode().is_durable() {
         return None;
     }
-    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
+    let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) | Err(_) => return None,
     };
@@ -356,9 +356,9 @@ fn recompute_attempt_for(dbnum: u32) -> Option<RecomputeAttempt> {
         .cloned()
 }
 
-/// 一段换代（`from → to → 面板动了什么`）；定义在常驻模型那边（谁重建谁记，`room_resident::SwapLedger`），这里只是
+/// 一段换代（`from → to → 面板动了什么`）；定义在常驻模型那边（谁重建谁记，`room::resident::SwapLedger`），这里只是
 /// 准入链的一种段。
-pub(crate) use crate::fast_model::room_resident::PanelSwap;
+pub(crate) use crate::room::resident::PanelSwap;
 
 /// 这个任务的房间重算要算多大范围（ADR-073 D13 反查，2026-09-17）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,7 +577,7 @@ fn walk_chain<'a>(
 /// 换代段账本（M1）的取数，两个执行体在读过库上那一格之后调：库上欠着（③）才拿账本里的段去接准入链；不欠 / 说不出
 pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelSwap> {
     match alignment.map(DurableAlignment::owed) {
-        Some(Some(_)) => crate::fast_model::room_resident::swap_segments(),
+        Some(Some(_)) => crate::room::resident::swap_segments(),
         _ => Vec::new(),
     }
 }
@@ -586,9 +586,9 @@ pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelS
 /// 水位读不出）不动槽、也不接链。
 pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<RoomRoots> {
     match alignment.map(DurableAlignment::owed) {
-        Some(Some(_)) => crate::fast_model::room_reverse::pending(dbnum),
+        Some(Some(_)) => crate::room::reverse::pending(dbnum),
         Some(None) => {
-            let cleared = crate::fast_model::room_reverse::clear(dbnum);
+            let cleared = crate::room::reverse::clear(dbnum);
             if cleared > 0 {
                 println!(
                     "dbnum={dbnum} 库上房间对齐代号已与常驻同代，槽里 {cleared} 段停放物说的都是越过的代，清掉"
@@ -761,7 +761,7 @@ pub(crate) fn is_dbnum_timestamp_newer_than_room(
     applied_sesno: i32,
     applied_sesno_time: Option<&str>,
     model_sesno_time: Option<&str>,
-    record: &crate::fast_model::room_resident::RoomUpdateRecord,
+    record: &crate::room::resident::RoomUpdateRecord,
 ) -> bool {
     if record.room_updated_at.trim().is_empty() {
         return true;
@@ -792,7 +792,7 @@ pub(crate) fn is_dbnum_timestamp_newer_than_room(
 pub fn plan_startup_room_check(
     room_dbnums: &BTreeSet<u32>,
     states: &[crate::store_ops::dbnum_state::DbnumState],
-    existing_record: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
+    existing_record: Option<&crate::room::resident::RoomUpdateRecord>,
     current_generation: &str,
 ) -> StartupRoomCheckPlan {
     let Some(record) = existing_record.filter(|r| !r.room_updated_at.trim().is_empty()) else {
@@ -846,7 +846,7 @@ pub(crate) fn build_latest_room_update_record(
     states: &[crate::store_ops::dbnum_state::DbnumState],
     generation: &str,
     now_rfc3339: &str,
-) -> crate::fast_model::room_resident::RoomUpdateRecord {
+) -> crate::room::resident::RoomUpdateRecord {
     let state_by_dbnum: std::collections::BTreeMap<
         u32,
         &crate::store_ops::dbnum_state::DbnumState,
@@ -877,7 +877,7 @@ pub(crate) fn build_latest_room_update_record(
         }
     }
 
-    crate::fast_model::room_resident::RoomUpdateRecord {
+    crate::room::resident::RoomUpdateRecord {
         room_updated_at: latest_ts,
         room_dbnum_sesnos,
         generation: generation.to_string(),
@@ -985,8 +985,8 @@ pub(crate) async fn dbnums_with_model_rows_on(
 /// 跳掉检查是限定域的本分，但记录不许替它说「已看过最新」：那一格保留上一笔记录里的会话号
 /// （上一笔没有就写 `0`），下一个启动仍把它算成「欠一次增量检查」。`room_updated_at` 照旧推进，
 pub(crate) fn hold_unchecked_room_sesnos(
-    record: &mut crate::fast_model::room_resident::RoomUpdateRecord,
-    previous: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
+    record: &mut crate::room::resident::RoomUpdateRecord,
+    previous: Option<&crate::room::resident::RoomUpdateRecord>,
     unchecked: &BTreeSet<u32>,
 ) {
     for dbnum in unchecked {
@@ -1085,11 +1085,11 @@ pub(crate) async fn detect_room_data_in_pe_window_on(
 /// - 若仅命中中间层容器（如 `CWALL` / `CFLOOR`）且未直接匹配到顶层房间号，则退回取该 `dbnum` 在常驻模型名下的全部在册面板；
 /// - 当前在册的面板归入 `recalc`（附带当前世界盒供 `room_reverse` 反查），不在册的面板归入 `removed`（清边并重算原成员）。
 pub(crate) fn build_panel_delta_from_window_hits(
-    model: &crate::fast_model::room_resident::ResidentRoomModel,
+    model: &crate::room::resident::ResidentRoomModel,
     dbnum: u32,
     hits: &[RoomWindowHit],
-) -> crate::fast_model::room_resident::PanelDelta {
-    use crate::fast_model::room_resident::{PanelDelta, PanelMove};
+) -> crate::room::resident::PanelDelta {
+    use crate::room::resident::{PanelDelta, PanelMove};
 
     let mut touched_panels = BTreeSet::new();
     for hit in hits {
@@ -1136,9 +1136,9 @@ pub(crate) fn build_panel_delta_from_window_hits(
 /// [`hold_unchecked_room_sesnos`] 把它们的会话号还原成上一笔记录的值，不推进。整库初始化与整库重建
 /// 没有「没看」的库，传空集合与 `None`。
 pub async fn refresh_room_update_record_with_model(
-    model: &crate::fast_model::room_resident::ResidentRoomModel,
+    model: &crate::room::resident::ResidentRoomModel,
     unchecked: &BTreeSet<u32>,
-    previous: Option<&crate::fast_model::room_resident::RoomUpdateRecord>,
+    previous: Option<&crate::room::resident::RoomUpdateRecord>,
 ) -> bool {
     let states = match crate::store_ops::dbnum_state::list_registered().await {
         Ok(states) => states,
@@ -1163,11 +1163,11 @@ pub async fn refresh_room_update_record_with_model(
     }
     // 留白排在回填之后：没看的库连「常驻模型知道的那一代」都不算数——那一格说的是「看过的最新」。
     hold_unchecked_room_sesnos(&mut record, previous, unchecked);
-    match crate::fast_model::room_resident::write_room_update_record_on(&aios_core::SUL_DB, &record)
+    match crate::room::resident::write_room_update_record_on(&aios_core::SUL_DB, &record)
         .await
     {
         Ok(()) => {
-            crate::fast_model::room_resident::record_room_update_record(Some(record));
+            crate::room::resident::record_room_update_record(Some(record));
             true
         }
         Err(error) => {
@@ -1290,17 +1290,17 @@ pub(crate) fn startup_targeted_dbnum_is_aligned(
 }
 
 /// 对检测到房间数据变更的 `dbnum` 执行针对性房间增量更新：
-/// - 若存在 `PanelDelta`（常驻模型换代差分或窗口命中构造的面板增量），优先通过 `room_reverse::affected_roots`
+/// - 若存在 `PanelDelta`（常驻模型换代差分或窗口命中构造的面板增量），优先通过 `room::reverse::affected_roots`
 ///   做面板包围盒 + 存量成员反向定位，仅对受影响根执行 `RootScope::Targeted` 边更新；
 /// - 反查命中的外库先整库补齐，全部成功后才允许本库面板级写入；
 async fn apply_targeted_room_update_for_dbnum(
     dbnum: u32,
-    outcome: &crate::fast_model::room_resident::StartupInitOutcome,
-    window_delta: Option<&crate::fast_model::room_resident::PanelDelta>,
+    outcome: &crate::room::resident::StartupInitOutcome,
+    window_delta: Option<&crate::room::resident::PanelDelta>,
 ) -> bool {
-    use crate::fast_model::room_reverse::ReverseLookup;
+    use crate::room::reverse::ReverseLookup;
     use crate::fast_model::model_db_adapter::PersistTarget;
-    use crate::fast_model::room_edge_recompute::{
+    use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
@@ -1336,7 +1336,7 @@ async fn apply_targeted_room_update_for_dbnum(
                     delta.recalc.iter().map(|m| m.panel),
                 ));
                 if let Ok(ReverseLookup::Resolved(affected)) =
-                    crate::fast_model::room_reverse::affected_roots(
+                    crate::room::reverse::affected_roots(
                         &aios_core::SUL_DB,
                         store,
                         dbnum,
@@ -1453,10 +1453,10 @@ async fn apply_targeted_room_update_for_dbnum(
 ///    房间相关数据（`PANE` / `FRMW` / `SBFR` / `CWALL` / `CFLOOR`），若有则按命中面板执行针对性房间增量更新；
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
 pub(crate) async fn run_startup_room_check(
-    outcome: &crate::fast_model::room_resident::StartupInitOutcome,
+    outcome: &crate::room::resident::StartupInitOutcome,
     increment: &dyn crate::fast_model::batch_queue::BatchQueue,
 ) {
-    let existing_record = match crate::fast_model::room_resident::read_room_update_record_on(
+    let existing_record = match crate::room::resident::read_room_update_record_on(
         &aios_core::SUL_DB,
     )
     .await
@@ -1517,7 +1517,7 @@ pub(crate) async fn run_startup_room_check(
         }
         StartupRoomCheckPlan::UpToDate { room_updated_at } => {
             if let Some(record) = existing_record {
-                crate::fast_model::room_resident::record_room_update_record(Some(record));
+                crate::room::resident::record_room_update_record(Some(record));
             }
             println!(
                 "[房间启动检查] 所有含房 dbnum（{} 个）时间戳均未超过房间更新时间 {}，无需增量更新",
@@ -1708,7 +1708,7 @@ pub struct LibraryRecomputeNumbers {
 }
 
 impl LibraryRecomputeNumbers {
-    fn note_report(&mut self, report: &crate::fast_model::room_edge_recompute::RoomEdgeRecompute) {
+    fn note_report(&mut self, report: &crate::room::edge_recompute::RoomEdgeRecompute) {
         self.covered = report.covered_roots.len();
         self.relations = report.room_edges;
     }
@@ -1908,7 +1908,7 @@ pub(crate) fn split_unresolved_by_existence(
 }
 
 /// 还在 `DbSet@T` 上却折不出根的元素再分一层（M2-S，2026-09-19）：`ancestors` 是反查 / 停放时随元素带来的祖先链
-/// （自身之外，近 → 远；`room_reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
+/// （自身之外，近 → 远；`room::reverse::AffectedRoots::unresolved_ancestors` / `fold_parked` 的第二个返回值），`gone_ancestors`
 pub(crate) fn split_stuck_by_ancestry(
     stuck: &[aios_core::RefnoEnum],
     ancestors: &std::collections::BTreeMap<aios_core::RefnoEnum, Vec<aios_core::RefnoEnum>>,
@@ -1964,12 +1964,12 @@ pub(crate) async fn recompute_targeted_for_library(
     parked: &[RoomRoots],
     stale_roots: &[RefNo],
     expected_generation: Option<&str>,
-    rooms: &crate::fast_model::room_model::MemoryRoomCalculator,
+    rooms: &crate::room::model::MemoryRoomCalculator,
 ) -> TargetedRecomputeOutcome {
-    use crate::fast_model::room_reverse::{
+    use crate::room::reverse::{
         AffectedRoots, ReverseLookup, affected_roots, fold_parked, park_foreign_hits,
     };
-    use crate::fast_model::room_edge_recompute::{
+    use crate::room::edge_recompute::{
         RootScope, align_room_acks_along_chain, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
     };
@@ -2340,7 +2340,7 @@ fn plan_debt_sweep_scope(
 /// 没有任何模型行的空库直接走整库 0ms 快速盖章。
 async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
     use crate::fast_model::model_db_adapter::PersistTarget;
-    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
+    let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
             let detail = format!(
@@ -2436,7 +2436,7 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
                     let stamped = stamp_dbnum_room_generation(dbnum, &generation, "定向").await;
                     if stamped {
                         let (consumed, left) =
-                            crate::fast_model::room_reverse::clear_consumed(dbnum, &used_parked);
+                            crate::room::reverse::clear_consumed(dbnum, &used_parked);
                         if consumed > 0 || left > 0 {
                             println!(
                                 "dbnum={dbnum} 欠账清扫定向重算盖章后清理消费过的停放记录 {consumed} 段（并发新停 {left} 段保留）"
@@ -2504,10 +2504,10 @@ async fn recompute_dbnum_room_edges_now_inner(
     numbers: &mut LibraryRecomputeNumbers,
 ) -> bool {
     use crate::fast_model::model_db_adapter::PersistTarget;
-    use crate::fast_model::room_edge_recompute::{
+    use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
-    let parked_before = crate::fast_model::room_reverse::pending(dbnum);
+    let parked_before = crate::room::reverse::pending(dbnum);
     let rooms = match frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -2612,7 +2612,7 @@ async fn recompute_dbnum_room_edges_now_inner(
             let stamped =
                 stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await;
             if stamped {
-                let (cleared, _) = crate::fast_model::room_reverse::clear_covered_by_stamp(
+                let (cleared, _) = crate::room::reverse::clear_covered_by_stamp(
                     dbnum,
                     &parked_before,
                     rooms.resident_generation(),
@@ -2682,7 +2682,7 @@ async fn recompute_dbnum_room_edges_now_inner(
 
 // 房间欠账清扫器（issue #153）
 //   * 电平型：A 的常驻重建让 `input_version` 变，**全 MDB** 每个库的 `model_room_generation`
-//   * 边沿型：A 的定向重算把 B 命中的元素连同祖先链停进 B 的停放槽（`room_reverse::park`）。
+//   * 边沿型：A 的定向重算把 B 命中的元素连同祖先链停进 B 的停放槽（`room::reverse::park`）。
 
 /// 清扫器每 tick 之间的间隔（秒）。缺省 60 s；`AIOS_ROOM_DEBT_SWEEP_SECS` 可覆盖。
 fn debt_sweep_interval() -> std::time::Duration {
@@ -3033,8 +3033,8 @@ async fn sweep_once(
 ) -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
         increment.is_paused(),
-        crate::fast_model::room_resident::progress().edge_recompute_in_flight,
-        crate::fast_model::room_resident::rebuild_in_progress(),
+        crate::room::resident::progress().edge_recompute_in_flight,
+        crate::room::resident::rebuild_in_progress(),
     ) {
         return SweepOutcome::skipped(reason);
     }
@@ -3053,10 +3053,10 @@ async fn sweep_once(
         &project,
         owed,
         limit,
-        |dbnum| !crate::fast_model::room_reverse::pending(dbnum).is_empty(),
+        |dbnum| !crate::room::reverse::pending(dbnum).is_empty(),
         || {
-            crate::fast_model::room_resident::rebuild_in_progress()
-                || crate::fast_model::room_resident::progress().edge_recompute_in_flight
+            crate::room::resident::rebuild_in_progress()
+                || crate::room::resident::progress().edge_recompute_in_flight
         },
         recompute_dbnum_room_edges_for_debt_sweep,
     )
@@ -3200,7 +3200,7 @@ pub fn debt_sweep_health() -> serde_json::Value {
 pub(crate) fn trigger_immediate_debt_sweep() {
     if !crate::options::room_membership()
         || !crate::options::store_mode().is_durable()
-        || crate::fast_model::room_resident::current_for_calculation().is_err()
+        || crate::room::resident::current_for_calculation().is_err()
     {
         return;
     }

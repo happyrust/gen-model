@@ -408,7 +408,7 @@ pub(crate) async fn initialize(
     crate::bench_probe::dump(&format!("initialize dbnum={dbnum}"));
 
     if request.db_type.eq_ignore_ascii_case("DESI") {
-        crate::fast_model::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
 
     Ok(InitializationOutcome {
@@ -760,9 +760,9 @@ async fn model_half_inner(
     let progress = ingest_progress::current().unwrap_or_default();
     progress.set_model_total(nouns.len() as u64);
     // 冻计算器之前先把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：初始化的库多半就是刚出现 /
-    crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+    crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     // 房间计算器任务开工冻一次（ADR-073 D1）；冻不出来 = 本批一根都不落（房间失败 = 该根失败）。
-    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
+    let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(rooms) => rooms,
         Err(error) => {
             let reason = format!("room calculator unavailable for this task: {error:#}");

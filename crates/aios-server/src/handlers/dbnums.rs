@@ -109,7 +109,7 @@ pub(crate) fn ensure_error(error: anyhow::Error) -> ApiError {
     if error.chain().any(|cause| {
         cause
             .to_string()
-            .starts_with(aios_database::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+            .starts_with(aios_database::room::resident::RESIDENT_MODEL_UPDATING)
     }) {
         return ApiError::coded(StatusCode::CONFLICT, "updating", message);
     }

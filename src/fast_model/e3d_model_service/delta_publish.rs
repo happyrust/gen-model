@@ -72,8 +72,8 @@ pub struct BakedElement {
     /// Only a canonical primitive persists a local box.
     pub local_bounds: Option<[[f32; 3]; 2]>,
     /// 这件几何对着本任务冻住的候选面板算出的房间归属边（ADR-073 D1，B/T2）：bake 时用手上的网格取判定点，
-    /// 与 flush 时从盘上回读算的逐字相同；未与同构件其它实例合并（发布前按根经 `room_model::merge_root_edges`
-    pub room_edges: Vec<crate::fast_model::room_model::ElementRoomEdge>,
+    /// 与 flush 时从盘上回读算的逐字相同；未与同构件其它实例合并（发布前按根经 `room::model::merge_root_edges`
+    pub room_edges: Vec<crate::room::model::ElementRoomEdge>,
 }
 
 /// 一条已落内容寻址 `.lines` 文件的线框元数据（不含祖先链；发布段按 `owners` 补全为 [`ProjectedLine`]）。
@@ -123,12 +123,12 @@ impl<'a> From<&'a BakedElement> for crate::fast_model::mesh_lod1::Lod1Source<'a>
 
 /// Triangulate, hash and publish one element's mesh.
 /// `rooms` 给了就顺手算这件几何的房间归属（ADR-073 D1，B/T2）：判定点取自手上这份**就要写盘的网格**
-/// 与盘上回读差几个 ulp）经 `room_model::world_points_of` 变换，与 flush 时从 `.mesh` 回读的那条路是**同一个
+/// 与盘上回读差几个 ulp）经 `room::model::world_points_of` 变换，与 flush 时从 `.mesh` 回读的那条路是**同一个
 /// 文案与 flush 时 `room_stage` 的同形）。
 pub(crate) fn bake_element(
     element: GeneratedElement,
     mesh_dir: &Path,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedElement> {
     let bounds_probe = crate::bench_probe::span("bake.world_bounds");
     let world_bounds = {
@@ -168,7 +168,7 @@ pub(crate) fn bake_element(
             // 与 flush 时 `room_stage` 的同族，账本 / 回执的消费方不用分辨是哪一处算的。
             rooms
                 .edges_for_record(&input, || {
-                    crate::fast_model::room_model::world_points_of(&mesh, input.mesh_to_world)
+                    crate::room::model::world_points_of(&mesh, input.mesh_to_world)
                 })
                 .with_context(|| {
                     format!("room membership of {} could not be computed", input.label)
@@ -194,7 +194,7 @@ pub(crate) fn bake_element(
 
 /// bake 时这件几何在房间判定眼里的形状——与它随后变成的投影记录**字段相同**（`project_geometry_delta`
 /// 的那一段）：构件 = `geometry_source_refno`（隐式管身挂容器）、标签 = 投影记录 id、世界变换 =
-/// `persisted_world_transform`（隐式管身把标准图元摆放折进去）、「网格 → 世界」= `room_model::projected_mesh_to_world`
+/// `persisted_world_transform`（隐式管身把标准图元摆放折进去）、「网格 → 世界」= `room::model::projected_mesh_to_world`
 /// （标准图元再乘本地摆放；隐式管身**不再乘**——它的本地摆放已经在存下的世界变换里，与库上管身行读回的
 /// 单位阵实例变换同义）。两边只许有这一份配方，源码钉 `bake_time_room_input_matches_the_projected_record`。
 pub(crate) fn baked_room_input(
@@ -203,15 +203,15 @@ pub(crate) fn baked_room_input(
     world: DMat4,
     world_bounds: [[f32; 3]; 2],
     mesh_id: &str,
-) -> anyhow::Result<crate::fast_model::room_model::BakedRoomInput> {
+) -> anyhow::Result<crate::room::model::BakedRoomInput> {
     let source_refno = geometry_source_refno(geometry_id)?;
     let world_transform = persisted_world_transform(geometry_id, primitive, world);
-    Ok(crate::fast_model::room_model::BakedRoomInput {
+    Ok(crate::room::model::BakedRoomInput {
         element: crate::model_domain::generation_root::refno_from_e3d(source_refno),
         label: geometry_record_id(geometry_id, source_refno),
         world_bounds,
         mesh_id: mesh_id.to_string(),
-        mesh_to_world: crate::fast_model::room_model::projected_mesh_to_world(
+        mesh_to_world: crate::room::model::projected_mesh_to_world(
             world_transform,
             primitive.map(|instance| instance.local_transform),
             matches!(geometry_id, GeometryId::ImpliedTube { .. }),
@@ -262,7 +262,7 @@ pub(crate) fn summarize_geometry_incidents(failed: &[e3d_model::pipeline::Incide
 pub(crate) fn bake_elements(
     elements: Vec<GeneratedElement>,
     mesh_dir: &Path,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<Vec<BakedElement>> {
     elements
         .into_iter()
@@ -467,7 +467,7 @@ pub(crate) fn project_baked_lines(
 pub(crate) fn bake_snapshot(
     snapshot: GeneratedSnapshot,
     mesh_dir: &Path,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BakedSnapshot> {
     let lines_probe = crate::bench_probe::span("bake.lines");
     let lines = bake_lines(&snapshot.elements, &snapshot.marks, mesh_dir)?;
@@ -483,7 +483,7 @@ pub(crate) fn bake_snapshot(
                         .map(crate::model_domain::generation_root::refno_from_e3d)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            Some(crate::fast_model::room_model::carry_root_edges(
+            Some(crate::room::model::carry_root_edges(
                 rooms.resident_generation(),
                 members,
                 elements

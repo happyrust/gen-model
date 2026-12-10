@@ -194,7 +194,7 @@ pub struct RootReceipt {
     #[serde(default = "default_published_via")]
     pub published_via: String,
     /// 随根携带的房间归属边（ADR-073 D1，B/T3）：整根重生成时在 bake 里算好（`BakedElement::room_edges`）、发布前按根
-    /// 收拢（`room_model::merge_root_edges`），flush 的 `room_stage` 过了三道闸就拿它渲染、不再回读 `.mesh` 现算。
+    /// 收拢（`room::model::merge_root_edges`），flush 的 `room_stage` 过了三道闸就拿它渲染、不再回读 `.mesh` 现算。
     /// 刚体前移 / 单元级局部发布 / 旧产物没有 → `None`，flush 照旧现算。存边不存 SQL：渲染仍是同一台
     /// `render_root_room_edges`。
     #[serde(default)]
@@ -214,7 +214,7 @@ pub struct CarriedRoomEdges {
     pub edges: Vec<CarriedRoomEdge>,
 }
 
-/// [`CarriedRoomEdges`] 里的一条：`room_model::ElementRoomEdge` 的 wire 形（`RefnoEnum` 没有 serde
+/// [`CarriedRoomEdges`] 里的一条：`room::model::ElementRoomEdge` 的 wire 形（`RefnoEnum` 没有 serde
 /// `Deserialize`，按字串存，`RefnoEnum::from(&str)` 读回）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CarriedRoomEdge {
@@ -403,12 +403,12 @@ struct ScopeState {
     room_baselines: BTreeSet<u32>,
     /// F3 落库收口（ADR-073 D13，2026-09-19 晚）：本进程**这一世**写进各库 `dbnum_watermark.model_room_stray_generations`
     /// 的代号。只有这些代号写过的根，ACK 才在这份投影里、准入点名点得到；那一格里别的代号是重启前那一世写的，
-    /// 点不到——`room_recompute::request_for_task` 见了就整库。随本库 ACK 整体作废一并清掉。
+    /// 点不到——`room::recompute::request_for_task` 见了就整库。随本库 ACK 整体作废一并清掉。
     stray_generations_written: BTreeMap<u32, BTreeSet<String>>,
     /// 收尾那一笔最近一次把 `dbnum_watermark.model_room_generation` 盖成了哪一代（`task_end::commit_task_end_on`
     /// 成功之后记；`Cleared` 记成没有）。与 `stray_generations_written` 合起来判一枚 ACK 是不是 F3 的证据
     /// （[`ScopeState::ack_is_stray_room_evidence`]）：房间代号是本进程写过的 stray 代号、库上又还没盖到这一代
-    /// ——这样的根不进按根数限额的逐出候选，它的 ACK 是 `room_recompute::stale_acked_roots` 与
+    /// ——这样的根不进按根数限额的逐出候选，它的 ACK 是 `room::recompute::stale_acked_roots` 与
     /// `query_service::room_calculation_status` 点得到它的唯一证据（d-149 补丁，2026-09-22）。
     stamped_room_generations: BTreeMap<u32, String>,
     model_digests: BTreeMap<u32, [u8; 32]>,
@@ -868,7 +868,7 @@ impl ScopeState {
 
     /// 这枚 ACK 是不是 F3 的证据（ADR-073 F3；d-149 补丁 2026-09-22）：房间代号是本进程这一世写进
     /// `model_room_stray_generations` 的代号之一（`stray_generations_written`），而库上最近一次盖章
-    /// （`stamped_room_generations`）不是这一代。`room_recompute::request_for_task` 靠「本进程写过的根 ACK 都在
+    /// （`stamped_room_generations`）不是这一代。`room::recompute::request_for_task` 靠「本进程写过的根 ACK 都在
     /// 投影里」放行这些代号、`query_service::room_calculation_status` 靠这枚 ACK 一票否决——逐出了它，
     /// 两处都会把另一代算的边当成这一代的。盖到这一代之后同代的 ACK 不再是证据；没盖过 / `Cleared` 时只看 stray 集合。
     fn ack_is_stray_room_evidence(&self, ack: &RootPublicationAck) -> bool {
@@ -888,7 +888,7 @@ impl ScopeState {
     }
 
     /// 房间开关开着、这枚 ACK 却没带房间代号（发布时没算房间，或开关关着时发布的）：
-    /// `room_recompute::stale_acked_roots` 会点名它（没算房间的 `None` 也算 stale），下一个定向任务给它补边
+    /// `room::recompute::stale_acked_roots` 会点名它（没算房间的 `None` 也算 stale），下一个定向任务给它补边
     /// （d-149 补丁 D7，2026-09-22）。开关关着时房间边没人问，不算欠。
     fn ack_owes_room_edges(ack: &RootPublicationAck, room_membership_enabled: bool) -> bool {
         room_membership_enabled && !(ack.room_membership && ack.room_generation.is_some())
@@ -1245,7 +1245,7 @@ impl ModelMemoryStore {
     /// （`web_service::handlers::clear_room_rebuild_edges_on`）**成功之后**调（2026-10-15）。
     /// 库上那一格整表清掉，这一层镜像若还留着旧代号，[`ScopeState::ack_is_stray_room_evidence`] 会把
     /// 那个旧代号的 ACK 当成「库上已经是这一代」放行逐出——而它正是「那几根的边是另一代算的」的唯一证据
-    /// （`room_recompute::request_for_task` 的空段定向准入与 `query_service::room_calculation_status` 的
+    /// （`room::recompute::request_for_task` 的空段定向准入与 `query_service::room_calculation_status` 的
     /// 走 [`Self::note_room_generation_stamped`] 传 `None`。不改任何 ACK、不动 `stray_generations_written`。
     pub fn clear_stamped_room_generations(&self) {
         let mut scopes = self.write();

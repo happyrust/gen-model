@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) use crate::fast_model::room_edge_recompute::{
+pub(super) use crate::room::edge_recompute::{
     RootScope, align_room_acks_along_chain, frozen_room_calculator, frozen_room_calculator_with,
     recompute_dbnum_room_edges,
     render_panel_delta_statements, render_recalc_panel_topology_statements,
@@ -253,7 +253,7 @@ fn room_record(root: RefNo, min: f32, max: f32) -> ProjectedGeometry {
 
 /// 两块面板盒：R1 占 x 0–1000，R2 占 x 500–1500（重叠段 500–1000 里的构件同属两间）。
 /// 面板几何来自内存投影，与生产同一条 `from_projection` 路；盒子只用 AABB 判定就够，
-fn room_calculator(dir: &std::path::Path) -> crate::fast_model::room_model::MemoryRoomCalculator {
+fn room_calculator(dir: &std::path::Path) -> crate::room::model::MemoryRoomCalculator {
     room_calculator_with(dir, 0., None)
 }
 
@@ -264,9 +264,9 @@ fn room_calculator_with(
     dir: &std::path::Path,
     r1_shift: f32,
     bare_panel: Option<RefNo>,
-) -> crate::fast_model::room_model::MemoryRoomCalculator {
-    use crate::fast_model::room_model::{RoomPanelMap, RoomPanels, box_mesh_for_test};
-    use crate::fast_model::room_resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
+) -> crate::room::model::MemoryRoomCalculator {
+    use crate::room::model::{RoomPanelMap, RoomPanels, box_mesh_for_test};
+    use crate::room::resident::{ MeshCache, ResidentForm, ResidentManifest, ResidentRoomModel, };
     let r1_mesh = format!("panel_r1_{}", r1_shift as i64);
     box_mesh_for_test(glam::Vec3::new(r1_shift, 0., 0.), glam::Vec3::new(r1_shift + 1000., 1000., 1000.))
     .ser_to_file(&dir.join(format!("{r1_mesh}.mesh"))).unwrap();
@@ -305,7 +305,7 @@ fn room_calculator_with(
         ],
         std::sync::Arc::<MeshCache>::default(),
     ));
-    crate::fast_model::room_model::MemoryRoomCalculator::new(model, dir.to_path_buf())
+    crate::room::model::MemoryRoomCalculator::new(model, dir.to_path_buf())
         .expect("room calculator")
 }
 

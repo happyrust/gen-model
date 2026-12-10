@@ -17,7 +17,7 @@ use crate::fast_model::model_record_reader::{
     self, ModelRecord, RecordWindow, ShadowedRoots,
 };
 use crate::fast_model::model_types::parse_refno;
-use crate::fast_model::room_edge_recompute::required_room_generation;
+use crate::room::edge_recompute::required_room_generation;
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::group_membership::{GroupScope, UnresolvedSlot};
 use crate::model_domain::model_read_route::{ModelReadRoute, publication_policy, route_for};

@@ -293,11 +293,11 @@ pub fn attribute_no_event(raw_name: &str) -> bool {
 /// 由它自己的 `data/attribute-read-set.json` 交付）。与 `output/gen_read_set.py::GEN_MODEL_READ_MODULES`
 /// 一字不差，守卫钉两边相等。
 pub const GEN_MODEL_READ_MODULES: [&str; 9] = [
-    "src/fast_model/room_model.rs",
-    "src/fast_model/room_topology.rs",
-    "src/fast_model/room_predicate.rs",
-    "src/fast_model/room_resident.rs",
-    "src/fast_model/room_read_through.rs",
+    "src/room/model.rs",
+    "src/room/topology.rs",
+    "src/room/predicate.rs",
+    "src/room/resident.rs",
+    "src/room/read_through.rs",
     "src/model_domain/structural_connection.rs",
     "src/model_domain/cable_endpoint.rs",
     "src/fast_model/window_root_plan.rs",

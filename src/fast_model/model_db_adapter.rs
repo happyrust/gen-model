@@ -466,11 +466,11 @@ pub(crate) enum RoomEdgeSource {
 
 /// 回执带来的边能不能直接用（B/T4 三道闸，纯函数）：`carried.generation` 与此刻计算器代号相等；
 /// 这里被挡下）；都过了 → `Some(边)`，否则 `None`，调用方现算。
-fn carried_edges_for<G: crate::fast_model::room_model::RoomInput>(
+fn carried_edges_for<G: crate::room::model::RoomInput>(
     carried: Option<&crate::fast_model::model_memory_store::CarriedRoomEdges>,
     resident_generation: &str,
     claimed: &[G],
-) -> Option<Vec<crate::fast_model::room_model::ElementRoomEdge>> {
+) -> Option<Vec<crate::room::model::ElementRoomEdge>> {
     let carried = carried?;
     if carried.generation != resident_generation {
         return None;
@@ -487,7 +487,7 @@ fn carried_edges_for<G: crate::fast_model::room_model::RoomInput>(
         carried
             .edges
             .iter()
-            .map(crate::fast_model::room_model::ElementRoomEdge::from_carried)
+            .map(crate::room::model::ElementRoomEdge::from_carried)
             .collect(),
     )
 }
@@ -497,7 +497,7 @@ fn carried_edges_for<G: crate::fast_model::room_model::RoomInput>(
 /// 一组一根或一组几百根都是同一条路。`rooms` 为 `None`（房间开关关闭，或显式的底层适配器调用）时不算
 fn room_stage<'a>(
     group: &'a [RootShare],
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> (Vec<LiveShare<'a>>, Vec<(RefNo, String)>) {
     let mut live = Vec::with_capacity(group.len());
     let mut failed = Vec::new();
@@ -644,13 +644,13 @@ fn render_slice_delete(packed_roots: &[i64]) -> String {
 ///    write-behind 调用方则在自己的 submission epoch 栅栏后接受，进程退出即丢。
 /// `rooms` 是任务开工时冻出来的房间计算器（[`frozen_room_calculator`]），`None` = 房间归属开关
 /// 算不出来（盒子不可用、面板网格不全）这一根在写库之前就剔出组、整根不落库（[`room_stage`]），
-/// [`MemoryRoomCalculator::calculate_for_root`]: crate::fast_model::room_model::MemoryRoomCalculator::calculate_for_root
+/// [`MemoryRoomCalculator::calculate_for_root`]: crate::room::model::MemoryRoomCalculator::calculate_for_root
 pub async fn persist_roots_batched(
     target: PersistTarget<'_>,
     store: &ModelMemoryStore,
     dbnum: u32,
     roots: &[RefNo],
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BatchedPersist> {
     let result = persist_roots_batched_unacked(target, store, dbnum, roots, rooms).await?;
     for candidate in &result.acknowledged {
@@ -670,7 +670,7 @@ pub(crate) async fn persist_roots_batched_unacked(
     store: &ModelMemoryStore,
     dbnum: u32,
     roots: &[RefNo],
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BatchedPersist> {
     persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await
 }
@@ -717,7 +717,7 @@ async fn room_alignment_row_on(
 /// F3 落库（ADR-073 D14 追记，2026-09-19）：本批按 `generation` 这一代写边，库上盖章的却是另一代——把这一代记进水位行的
 /// `model_room_stray_generations`，随本组的行**同一笔事务**提交（[`persist_group`] 的 epilogue）。它替**重启后丢了进程内 ACK**
 /// 的那几根说话：库上 == 常驻、③ 不欠、账本没段，而这一格非空 = 有根的边是另一代算的，下一个任务欠一次
-/// （`room_recompute::DurableAlignment::owed`）；盖章（`Aligned` / `Cleared`）时清空。
+/// （`room::recompute::DurableAlignment::owed`）；盖章（`Aligned` / `Cleared`）时清空。
 /// 不写的几种：没有水位行、库上从没盖过（`None`——③ 本来就欠着、整库一次就盖上）、与盖章同代（稳态）、这一格已含这一代
 /// （每 (库, 代) 只写一次，不靠进程内去重——那一格被盖章清掉之后再按这一代写就得再记）。读不出水位行只 warn、不写：
 async fn stray_room_generation_statement(
@@ -758,7 +758,7 @@ fn note_stray_generation_written(
     db: &Surreal<Any>,
     store: &ModelMemoryStore,
     dbnum: u32,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
     stray_epilogue: &str,
 ) {
     if stray_epilogue.is_empty() {
@@ -775,7 +775,7 @@ async fn persist_roots_batched_unacked_impl(
     store: &ModelMemoryStore,
     dbnum: u32,
     roots: &[RefNo],
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BatchedPersist> {
     let mut out = BatchedPersist::default();
     if roots.is_empty() {
@@ -977,7 +977,7 @@ async fn persist_shares_concurrently(
     store: &ModelMemoryStore,
     dbnum: u32,
     medium: PersistMedium,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
     record_ledger: bool,
     shares: &[RootShare],
     writers: usize,
@@ -1046,7 +1046,7 @@ fn accept_group_outcome(
     group: &[LiveShare<'_>],
     dbnum: u32,
     medium: PersistMedium,
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
     record_ledger: bool,
     outcome: GroupOutcome,
     total: &mut PersistedRows,

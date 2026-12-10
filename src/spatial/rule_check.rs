@@ -43,7 +43,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
     fn load_room_panel_map(&self) -> BoxFuture<'_, anyhow::Result<RoomPanelMap>> {
         Box::pin(async {
             let db_option = aios_core::get_db_option();
-            crate::fast_model::room_model::load_room_panel_map(db_option).await
+            crate::room::model::load_room_panel_map(db_option).await
         })
     }
 
@@ -54,7 +54,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
         let elements = elements.to_vec();
         Box::pin(async move {
             let refnos: Vec<RefnoEnum> = elements.iter().copied().map(RefnoEnum::from).collect();
-            let history = crate::fast_model::room_model::ElementRoomHistory::load(&refnos).await?;
+            let history = crate::room::model::ElementRoomHistory::load(&refnos).await?;
             Ok(elements
                 .iter()
                 .map(|&e| (e, history.room_nums_of(RefnoEnum::from(e))))

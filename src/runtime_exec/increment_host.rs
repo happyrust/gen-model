@@ -1263,7 +1263,7 @@ pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Erro
         || error.chain().any(|cause| {
             cause
                 .to_string()
-                .starts_with(crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+                .starts_with(crate::room::resident::RESIDENT_MODEL_UPDATING)
                 || match cause.downcast_ref::<DirectStoreError>() {
                     Some(DirectStoreError::Session { .. }) => true,
                     Some(DirectStoreError::NoFileForDbnum { dbnum }) => {

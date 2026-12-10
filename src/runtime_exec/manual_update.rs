@@ -2549,7 +2549,7 @@ impl<'a> ManualUpdateService<'a> {
     /// 仍遵守进程监听限定（`watch_scope`）、调试限定（`debug_scope`）与批次停跑账本（`batch_failure_parked`）。
     pub(crate) async fn enqueue_startup_room_dbnums(
         &self,
-        model: &crate::fast_model::room_resident::ResidentRoomModel,
+        model: &crate::room::resident::ResidentRoomModel,
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
