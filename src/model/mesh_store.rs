@@ -892,6 +892,9 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
             vertex.z = 0.0;
         }
     }
+    // mesh_id 只覆盖 vertices/normals/indices。归零改了顶点，aabb 必须按归零后的顶点重算，
+    // 否则同一 id 的文件里留下的是先落盘那个元素的本地化残差。
+    mesh.aabb = aios_mesh_tessellate::mesh_primitives::compute_aabb(&mesh.vertices);
     aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 

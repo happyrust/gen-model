@@ -661,6 +661,97 @@ fn pure_translation_keeps_baked_catalogue_mesh_id() {
 }
 
 #[test]
+fn snapped_local_vertices_keep_aabb_in_sync() {
+    fn element_at(translation: glam::DVec3, degrees: f64) -> GeneratedElement {
+        let world =
+            DMat4::from_translation(translation) * DMat4::from_rotation_z(degrees.to_radians());
+        let local = e3d_model::csg::Manifold::cube(20.0, 20.0, 20.0, false);
+        // 元件部件在世界坐标里求值。transform 是延迟的，会和逆矩阵合成后作用在原始顶点上，
+        // 留不下本地化残差；warp 逐点算出 f64 世界坐标，才和生产路径一致。
+        let parts = vec![
+            local.warp(|x, y, z| world.transform_point3(glam::DVec3::new(x, y, z)).to_array()),
+        ];
+        GeneratedElement {
+            geometry_id: GeometryId::Element {
+                refno: "1/2".into(),
+            },
+            refno: RefNo::new(1, 2),
+            noun: "VALV".into(),
+            is_invalid_tubi: false,
+            name: None,
+            solid: e3d_model::csg::Manifold::compose(&parts),
+            parts: Some(parts),
+            part_catalogue_nouns: Vec::new(),
+            degenerate_parts: Vec::new(),
+            part_record_repeats: Vec::new(),
+            world,
+            primitive_instance: None,
+            analytic_primitive: None,
+            negatives_applied: 0,
+            own_ngms_cuts: 0,
+            negatives_skipped: vec![],
+            joint_cuts_explained: vec![],
+            notes: vec![],
+            backend: e3d_model::ModelingBackend::default(),
+        }
+    }
+
+    let mut residues = 0usize;
+    for degrees in [17.0, 30.0, 45.0, 60.0, 73.0] {
+        for translation in [
+            glam::DVec3::new(-2685.11, -8478.79, 334.34),
+            glam::DVec3::new(-2685.11, -8478.79, 659.34),
+            glam::DVec3::new(12345.67, -23456.78, 3141.59),
+            glam::DVec3::new(-777.77, 9876.54, -2222.22),
+            glam::DVec3::new(23400.0, 18765.43, 12.5),
+        ] {
+            let element = element_at(translation, degrees);
+            let unsnapped = aios_mesh_tessellate::manifold_csg::manifolds_to_transformed_plant_mesh(
+                element.parts.as_deref().expect("parts"),
+                element.world.inverse(),
+            );
+            residues += unsnapped
+                .vertices
+                .iter()
+                .flat_map(|vertex| vertex.to_array())
+                .filter(|value| *value != 0.0 && value.abs() < 1e-10)
+                .count();
+
+            let mesh = local_generated_mesh(&element);
+            let aabb = mesh.aabb.expect("local baked mesh must have bounds");
+            let expected = aios_mesh_tessellate::mesh_primitives::compute_aabb(&mesh.vertices)
+                .expect("vertices");
+            let got = [
+                aabb.mins.x,
+                aabb.mins.y,
+                aabb.mins.z,
+                aabb.maxs.x,
+                aabb.maxs.y,
+                aabb.maxs.z,
+            ]
+            .map(f32::to_bits);
+            let want = [
+                expected.mins.x,
+                expected.mins.y,
+                expected.mins.z,
+                expected.maxs.x,
+                expected.maxs.y,
+                expected.maxs.z,
+            ]
+            .map(f32::to_bits);
+            assert_eq!(
+                got, want,
+                "aabb must match the stored vertices at {translation:?} rotated {degrees} deg"
+            );
+        }
+    }
+    assert!(
+        residues > 0,
+        "fixture must leave sub-1e-10 localisation residue for the snap to remove"
+    );
+}
+
+#[test]
 fn every_incomplete_increment_bucket_blocks_publication() {
     let incident = e3d_model::pipeline::Incident { refno: "1/2".into(), noun: "TEST".into(), detail: "fixture".into(), };
     let mut report = IncrementReport::default();
