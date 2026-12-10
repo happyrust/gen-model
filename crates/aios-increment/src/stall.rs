@@ -198,4 +198,54 @@ mod tests {
         assert!(!should_emit(600, 1_299, Some(1_000)));
         assert!(should_emit(600, 1_300, Some(1_000)));
     }
+
+    #[test]
+    fn expected_waits_do_not_emit_queue_stall_records() {
+        let mut watch = StallWatchState::default();
+        let init = crate::phase::PhaseCoordinator::default().snapshot();
+        let rows = vec![
+            QueueRow {
+                task_id: "db-30525".into(),
+                dbnum: 30525,
+                ..row("queued", None)
+            },
+            QueueRow {
+                task_id: "db-30511".into(),
+                dbnum: 30511,
+                ..row("queued", None)
+            },
+        ];
+        let mut contexts = HashMap::new();
+        contexts.insert(
+            "db-30525".into(),
+            StallRowContext {
+                created_at: Some("2026-12-10T12:00:00+08:00".into()),
+                queued_at_secs: Some(1_000),
+            },
+        );
+        contexts.insert(
+            "db-30511".into(),
+            StallRowContext {
+                created_at: Some("2026-12-10T12:00:00+08:00".into()),
+                queued_at_secs: Some(1_000),
+            },
+        );
+
+        let emitted = watch.inspect_rows(
+            &rows,
+            &contexts,
+            true,
+            true,
+            true,
+            true,
+            Some(5),
+            &init,
+            1_300,
+            "2026-12-10T12:05:00+08:00",
+        );
+        assert!(
+            emitted.is_empty(),
+            "paused queue with waiting non-exempt batches must not emit queue_stall, got: {emitted:?}"
+        );
+    }
 }
