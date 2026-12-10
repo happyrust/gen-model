@@ -2,7 +2,6 @@
 
 pub mod gate;
 pub mod lifecycle;
-pub mod rebuild;
 pub mod rules;
 
 pub use crate::fast_model::room_sync::{room_read_through, room_recompute, room_reverse};

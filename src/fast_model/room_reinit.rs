@@ -1579,8 +1579,8 @@ mod tests {
         for (caller, source) in [
             ("bootstrap.rs", include_str!("../bootstrap.rs")),
             (
-                "src/room/rebuild.rs",
-                include_str!("../room/rebuild.rs"),
+                "src/runtime_exec/room_rebuild.rs",
+                include_str!("../runtime_exec/room_rebuild.rs"),
             ),
         ] {
             assert!(
@@ -2638,7 +2638,7 @@ mod tests {
     /// 接线的守护：`/health` 的 `room_build` 挂着这一格；重新初始化入口的每个出口（提前返回、正常走完）都把回执
     #[test]
     fn the_receipt_is_served_by_health_settled_on_every_exit_and_restored_at_startup() {
-        let rebuild_rs = include_str!("../room/rebuild.rs");
+        let rebuild_rs = include_str!("../runtime_exec/room_rebuild.rs");
         let runtime_health = include_str!("../runtime_exec/runtime_status/health.rs");
         assert!(
             runtime_health.contains(r#""reinit": crate::fast_model::room_reinit::health(),"#),

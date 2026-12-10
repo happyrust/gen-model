@@ -387,3 +387,4 @@ pub mod storage_upgrade;
 pub mod node_model_status;
 pub mod dbnum_consistency;
 pub mod window_landing;
+pub mod room_rebuild;

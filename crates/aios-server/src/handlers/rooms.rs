@@ -71,12 +71,12 @@ pub async fn rooms_rebuild(
     State(state): State<AppState>,
     _body: axum::body::Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    aios_database::room::rebuild::start_rooms_rebuild(state.increment.clone()).map_err(|err| {
+    aios_database::runtime_exec::room_rebuild::start_rooms_rebuild(state.increment.clone()).map_err(|err| {
         match err {
-            aios_database::room::rebuild::RebuildStartError::Unsupported(msg) => {
+            aios_database::runtime_exec::room_rebuild::RebuildStartError::Unsupported(msg) => {
                 ApiError::coded(StatusCode::CONFLICT, "unsupported", msg)
             }
-            aios_database::room::rebuild::RebuildStartError::Updating(msg) => {
+            aios_database::runtime_exec::room_rebuild::RebuildStartError::Updating(msg) => {
                 ApiError::coded(StatusCode::CONFLICT, "updating", msg)
             }
         }

@@ -46,7 +46,7 @@ async fn reference_and_receipt(db: &surrealdb::Surreal<surrealdb::engine::any::A
 }
 
 fn rebuild_source() -> &'static str {
-    include_str!("../../../src/room/rebuild.rs")
+    include_str!("../../../src/runtime_exec/room_rebuild.rs")
 }
 
 fn gate_source() -> &'static str {
@@ -85,7 +85,7 @@ async fn room_rebuild_regression_same_generation_failure_keeps_alignment_owed() 
         aios_database::fast_model::room_sync::room_recompute::library_alignment_owed(before.as_deref(), Some("g1")).is_none(),
         "control: original edges are aligned"
     );
-    aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear fixture edges");
+    aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear fixture edges");
     assert_eq!(count(&db, "room_relate").await, 0);
     assert_eq!(count(&db, "room_panel_relate").await, 0);
     let after = alignment(&db).await;
@@ -615,7 +615,7 @@ async fn assert_room_clear_atomic_with_fault(fault_schema: &str) {
         (true, Some("old receipt".to_owned())),
         "control: the reference and the receipt hold their old values"
     );
-    let result = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await;
+    let result = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await;
     if fault_schema.is_empty() {
         let counts = result.expect("atomic clear succeeds without injected faults");
         assert_eq!(
@@ -696,7 +696,7 @@ async fn room_rebuild_regression_clear_wipes_room_panel_anchor_atomically() {
     )
     .await.expect("fixture transport").check().expect("fixture statements");
     assert_eq!(count(&db, "room_panel_anchor").await, 1);
-    let counts = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
+    let counts = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
     assert_eq!(counts.room_panel_anchor, Some(1), "锚点表清掉几行要数得出来");
     assert_eq!(count(&db, "room_panel_anchor").await, 0);
     assert_eq!(count(&db, "room_relate").await, 0);
@@ -722,7 +722,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
          CREATE dbnum_watermark:7001 SET applied_sesno=10, model_sesno=10;",
     )
     .await.expect("fixture transport").check().expect("fixture statements");
-    let first = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
+    let first = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
     assert_eq!(
         first,
         ClearCounts {
@@ -737,7 +737,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
     assert_eq!(count(&db, "room_panel_relate").await, 0);
     assert_eq!(count(&db, "room_panel_anchor").await, 0);
     assert_eq!(count(&db, "dbnum_watermark").await, 2, "水位行只清代号，不删行");
-    let second = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clearing empty tables succeeds");
+    let second = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clearing empty tables succeeds");
     assert_eq!(
         second,
         ClearCounts {
@@ -927,7 +927,7 @@ fn room_reinit_entry_hands_the_ticket_and_the_receipt_to_the_background_run() {
     let handlers = crate::handlers::handlers_source();
     let http_entry = function_body(handlers, "pub async fn rooms_rebuild(");
     assert!(
-        http_entry.contains("aios_database::room::rebuild::start_rooms_rebuild("),
+        http_entry.contains("aios_database::runtime_exec::room_rebuild::start_rooms_rebuild("),
         "HTTP 入口必须直接委托给领域启动函数: {http_entry}"
     );
     assert!(
@@ -1080,7 +1080,7 @@ fn room_progress_text_names_the_stage_and_its_own_pair_of_counts() {
 
 #[test]
 fn retryable_surreal_conflict_classifier_matches_occ_conflicts_only() {
-    use aios_database::room::rebuild::is_retryable_surreal_conflict_message;
+    use aios_database::runtime_exec::room_rebuild::is_retryable_surreal_conflict_message;
     assert!(is_retryable_surreal_conflict_message(
         "Failed to commit transaction due to a read or write conflict. This transaction can be retried"
     ));
