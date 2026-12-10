@@ -1,5 +1,5 @@
 //! 一个节点两版之间的**属性净差**（plant3d-web ADR 0066 第四条 `element/attribute-diff` / 词条「属性净差」）。
-//! 与 [`crate::fast_model::attribute_history`] 的分工：时间线说的是 **谁在哪一版改了什么**（逐会话一行）；
+//! 与 [`crate::history::attribute_history`] 的分工：时间线说的是 **谁在哪一版改了什么**（逐会话一行）；
 //! `REFNO_NOT_FOUND`；A 不早于 B 400 `INVALID_VERSION_PAIR`（与差异摘要同口径）。
 
 use std::path::Path;
@@ -12,13 +12,13 @@ use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::element_attributes::{AttributeValue, ElementAttributeService};
 use crate::model_domain::generation_root::configured_delivery_unit_types;
 use crate::model_domain::model_impact::OperationImpact;
-use crate::fast_model::attribute_history::{
+use crate::history::attribute_history::{
     AttributeChange, MemberChanges, changed_count, diff_attribute_tables, diff_members, read_side,
 };
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
-use crate::fast_model::historical_model::source_service;
-use crate::fast_model::unit_versions::{UnitVersionImpact, UnitVersionsError};
+use crate::history::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
+use crate::history::historical_model::source_service;
+use crate::history::unit_versions::{UnitVersionImpact, UnitVersionsError};
 
 /// A → B 之间这条记录的去向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

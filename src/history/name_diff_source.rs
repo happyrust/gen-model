@@ -1,4 +1,4 @@
-//! 名称口径接库文件的那一层：按会话钉住读库文件，喂给 [`crate::fast_model::name_diff`] 的纯逻辑。
+//! 名称口径接库文件的那一层：按会话钉住读库文件，喂给 [`crate::history::name_diff`] 的纯逻辑。
 //! - 名称表：每一侧一次 Named 档全库扫描（`ReadOnlyEngine::scan_elements`），得到每个元素的类型、属主、
 
 use std::cell::RefCell;
@@ -18,15 +18,15 @@ use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::configured_delivery_unit_types;
 use crate::model_domain::reverse_reference::reference_tables_of;
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{ SessionSets, open_pinned_session_with_retry, shared_session_schema, };
-use crate::fast_model::historical_model::{source_fingerprint, source_service};
-use crate::fast_model::name_diff::{
+use crate::history::element_versions::{ SessionSets, open_pinned_session_with_retry, shared_session_schema, };
+use crate::history::historical_model::{source_fingerprint, source_service};
+use crate::history::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, ForeignNames, Header,
     Key, NameRow, NameRules, PureMetadata, Side, SideIndex, Skipped, UnitSummary, diff_by_name,
     key_text,
 };
-pub use crate::fast_model::name_diff::ReadManifestRef;
-use crate::fast_model::unit_versions::{COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionsError};
+pub use crate::history::name_diff::ReadManifestRef;
+use crate::history::unit_versions::{COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionsError};
 
 /// 名称表缓存最多留几张；满了整体清空。
 const SIDE_CACHE_CAPACITY: usize = 16;
@@ -702,7 +702,7 @@ pub fn names_to_check_elsewhere(report: &NameDiffReport) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::name_diff::Category;
+    use crate::history::name_diff::Category;
 
     fn row(name: &str, category: Category, renumbered: bool) -> NameRow {
         NameRow {

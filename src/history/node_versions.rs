@@ -16,13 +16,13 @@ use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{
+use crate::history::element_versions::{
     SessionSets, ancestor_placement_changed, impact_of, modified_impact, resolve_unit_root,
     strict_ancestors_of,
 };
-use crate::fast_model::historical_model::{source_fingerprint, source_service};
-use crate::fast_model::node_diff_summary::{DiffScope, count_units_in_subtree};
-use crate::fast_model::unit_versions::{
+use crate::history::historical_model::{source_fingerprint, source_service};
+use crate::history::node_diff_summary::{DiffScope, count_units_in_subtree};
+use crate::history::unit_versions::{
     COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, RootChange, UnitVersionImpact, UnitVersionsError,
     fold_window_impact,
 };

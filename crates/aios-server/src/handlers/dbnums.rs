@@ -279,7 +279,7 @@ pub async fn datacenter_deletes(
     let page = aios_database::fast_model::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -323,7 +323,7 @@ pub async fn datacenter_delete_tree(
     let tree = aios_database::fast_model::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -369,7 +369,7 @@ pub(crate) struct NameDiffRequest {
     /// `Some((from, b))` = 批次窗口入口。
     pub window: Option<(u32, u32)>,
     pub scope: Vec<e3d_io::refno::RefNo>,
-    pub query: aios_database::fast_model::name_diff_source::NameDiffQuery,
+    pub query: aios_database::history::name_diff_source::NameDiffQuery,
 }
 
 /// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错
@@ -378,8 +378,8 @@ pub(crate) fn name_diff_request(
     req: &NameDiffReq,
     raw_query: Option<&str>,
 ) -> Result<NameDiffRequest, ApiError> {
-    use aios_database::fast_model::name_diff::Category;
-    use aios_database::fast_model::name_diff_source::{NameDiffQuery, UnchangedRows};
+    use aios_database::history::name_diff::Category;
+    use aios_database::history::name_diff_source::{NameDiffQuery, UnchangedRows};
     let dbnum = req
         .dbnum
         .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
@@ -462,7 +462,7 @@ pub async fn name_diff(
     State(state): State<AppState>,
     Query(req): Query<NameDiffReq>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-) -> Result<Json<aios_database::fast_model::name_diff_source::NameDiffReport>, ApiError> {
+) -> Result<Json<aios_database::history::name_diff_source::NameDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let NameDiffRequest {
         dbnum,
@@ -498,13 +498,13 @@ pub async fn name_diff(
     };
     let mut report = tokio::task::spawn_blocking(move || match (sessions, window, published) {
         (Some((a, b)), _, _) => {
-            aios_database::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
         }
         (None, Some((from, b)), _) => {
-            aios_database::fast_model::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
         }
         (None, None, Some((target, ledger))) => {
-            aios_database::fast_model::name_diff_published::name_diff_published(
+            aios_database::history::name_diff_published::name_diff_published(
                 dbnum, target, &scope, &query, &ledger,
             )
         }
@@ -523,9 +523,9 @@ pub async fn name_diff(
     Ok(Json(report))
 }
 
-pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
+pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::history::name_diff_source::NameDiffReport) {
     use aios_database::fast_model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
-    let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
+    let mut names = aios_database::history::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;
     }

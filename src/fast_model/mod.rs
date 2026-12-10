@@ -1,20 +1,11 @@
-/// 一个节点两版之间的属性净差：A / B 各钉一个会话、同一个渲染器两端各出一次字，不折时间线、不要快照。
-pub mod attribute_diff;
-/// 一个节点的属性变化时间线：谁在哪一版改了什么（会话 user / comment + 逐属性 before / after）。
-pub mod attribute_history;
-/// 实时历史计算的取消标志（`CancelToken` / `CancelOnDrop`）与 DFS 停止钩子。
-pub mod cancel;
 /// 持久库里一根的投影按需装回内存（刚体前移 / 单元增量的冷根）。不把整片作用域装进内存。
 pub(crate) mod durable_root_hydrate;
 pub mod e3d_mesh_store;
 pub mod e3d_model_service;
-/// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
-pub mod element_versions;
 /// 生成器身份（GitHub #73）：逐根回执的 `generator_fingerprint` 与水位行库级落款 `model_generator` 共用的那一串。
 pub mod generator_identity;
 /// 只给历史用的生成输入缓存：键 `(dbnum, sesno, identity)`，不挤掉当前模型那份输入。
 pub mod historical_input;
-pub mod historical_model;
 /// `model_line` 分表：3D 线框按 `(root, kind, line_id)` 聚合落库的独立持久层（绝不进入 `inst_relate` / `tubi_relate`）。
 pub mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
@@ -34,25 +25,12 @@ pub mod model_record_reader;
 #[cfg(test)]
 mod model_record_reader_bench;
 pub mod model_write_behind;
-/// 节点两版之间的差异摘要：索引差分 + 模型影响，按最小交付单元分组，不生成几何。
-pub mod name_diff;
-pub mod name_diff_published;
-pub mod name_diff_source;
-pub mod node_diff_summary;
-/// 任意节点按对比范围（自身 / 整棵子树）折叠的模型版本表：容器节点的时间线靠它，每版附动了几个单元。
-pub mod node_versions;
 /// `pe_ptset` 分表：管件目录 P 点随根发布的行形状与渲染（ptset 分表计划 W2）。
 pub(crate) mod ptset_rows;
-/// 实时历史几何查询（`GET model/history/geometry`）：同步计算、不建任务、不写投影存储。
-pub mod realtime_history;
 /// 按 `(dbnum, file, session)` 缓存全库交付单元根集（内存环形 + 盘上文件）。
 pub(crate) mod root_set_cache;
 /// 生成源：目录/MDB 文件发现、索引扫描与输入缓存（无状态生成服务之下）。
 pub mod source_inputs;
-/// 时间点解析：时间点语法与「链序上第一条时刻 ≤ t」规则，会话链与版本表共用。
-pub mod time_resolve;
-/// 最小交付单元的模型版本表：从会话链按需算、不落库（ADR-081）。
-pub mod unit_versions;
 
 
 

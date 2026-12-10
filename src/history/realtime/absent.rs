@@ -1,7 +1,7 @@
 //! 单元不存在的判定（design §1.6，Requirement 6.5）。
 //! 单元根不在请求会话的元素索引里时，取该单元「仅自身」版本表（[`UnitVersion`]，链序 = sesno 升序），
 
-use crate::fast_model::unit_versions::{UnitVersion, UnitVersionImpact};
+use crate::history::unit_versions::{UnitVersion, UnitVersionImpact};
 
 /// `UNIT_NOT_PRESENT` 的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

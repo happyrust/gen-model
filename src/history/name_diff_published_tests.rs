@@ -1,6 +1,6 @@
 use super::*;
-use crate::fast_model::name_diff::tests::{World, k, suite, unit_types};
-use crate::fast_model::name_diff::{NameRules, PureMetadata};
+use crate::history::name_diff::tests::{World, k, suite, unit_types};
+use crate::history::name_diff::{NameRules, PureMetadata};
 
 const CHAIN: [u32; 5] = [100, 101, 102, 103, 104];
 const TARGET: u32 = 104;

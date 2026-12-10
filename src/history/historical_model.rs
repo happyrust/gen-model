@@ -34,7 +34,7 @@ use crate::fast_model::source_inputs::{ChainTime, select_session_at, time_of};
 use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
 };
-use crate::fast_model::time_resolve::{SelectAt, select_latest_at};
+use crate::history::time_resolve::{SelectAt, select_latest_at};
 
 pub const MAX_HISTORY_ELEMENTS: usize = 100_000;
 
@@ -291,7 +291,7 @@ pub fn read_attributes_at(
     };
     let set = service.open_pinned(&pin).map_err(|error| {
         let text = format!("{error:#}");
-        if crate::fast_model::element_versions::is_source_changed_text(&text) {
+        if crate::history::element_versions::is_source_changed_text(&text) {
             HistoricalModelError::new(
                 "SOURCE_CHANGED",
                 format!("打开 dbnum {dbnum} 会话 {sesno} 时库文件正在写入，请稍后重试"),
@@ -802,7 +802,7 @@ mod tests {
     /// 也接到 write-behind 上，这里先红。
     #[test]
     fn historical_scope_never_reaches_the_durable_publisher() {
-        let service = include_str!("e3d_model_service/delta_publish.rs");
+        let service = include_str!("../fast_model/e3d_model_service/delta_publish.rs");
         let body = service
             .split_once("pub(crate) async fn apply_geometry_delta_on(")
             .expect("apply_geometry_delta_on must exist")

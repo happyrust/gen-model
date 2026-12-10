@@ -1,5 +1,5 @@
 //! 单个构件的模型版本表（「查看某个构件的所有历史版本，再任选两版对比」）。
-//! 与 [`crate::fast_model::unit_versions`] 的分工：那张表回答「这个**最小交付单元**有哪些版本」——
+//! 与 [`crate::history::unit_versions`] 的分工：那张表回答「这个**最小交付单元**有哪些版本」——
 //! `placement` / `noop`。结果只进进程内缓存，键 `(dbnum, refno, 文件指纹)`，重启即丢。
 
 use std::collections::HashMap;
@@ -22,8 +22,8 @@ use crate::model_domain::model_impact::{
     OperationImpact, classify_operation_impact, normalize_attribute_name, raw_dchc_code,
 };
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::historical_model::{source_fingerprint, source_service};
-use crate::fast_model::unit_versions::{
+use crate::history::historical_model::{source_fingerprint, source_service};
+use crate::history::unit_versions::{
     COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionImpact, UnitVersionsError, unit_versions,
 };
 

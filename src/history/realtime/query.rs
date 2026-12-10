@@ -10,25 +10,25 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::fast_model::cancel::{CancelToken, HistoryHooks};
-use crate::fast_model::historical_model::{
+use crate::history::cancel::{CancelToken, HistoryHooks};
+use crate::history::historical_model::{
     HistoricalModelError, MAX_HISTORY_ELEMENTS, instance_json, source_service, tube_json,
 };
-use crate::fast_model::realtime_history::absent::{AbsentKind, classify_absent};
-use crate::fast_model::realtime_history::cache::{ CachedHistoryResponse, RealtimeCacheKey, RealtimeResultCache, };
-use crate::fast_model::realtime_history::digest::{geometry_digest, source_set_fingerprint};
-use crate::fast_model::realtime_history::gate::{GateBusy, RealtimeGate};
-use crate::fast_model::realtime_history::validate::{
+use crate::history::realtime::absent::{AbsentKind, classify_absent};
+use crate::history::realtime::cache::{ CachedHistoryResponse, RealtimeCacheKey, RealtimeResultCache, };
+use crate::history::realtime::digest::{geometry_digest, source_set_fingerprint};
+use crate::history::realtime::gate::{GateBusy, RealtimeGate};
+use crate::history::realtime::validate::{
     RealtimeSelector, RequestError, ValidatedRequest, validate_request,
 };
-use crate::fast_model::time_resolve::{ResolveError, VersionInstant, resolve_parsed_at_rows};
-use crate::fast_model::unit_versions::{UnitVersionsError, ensure_delivery_unit, unit_versions};
+use crate::history::time_resolve::{ResolveError, VersionInstant, resolve_parsed_at_rows};
+use crate::history::unit_versions::{UnitVersionsError, ensure_delivery_unit, unit_versions};
 
 /// 一次实时历史几何请求（design §1.2 的 `RealtimeHistoryRequest`）。
 #[derive(Debug, Clone)]
 pub struct RealtimeHistoryRequest {
     /// handler 原样收下的查询参数，交给 [`validate_request`] 裁决。
-    pub params: crate::fast_model::realtime_history::validate::RealtimeQueryParams,
+    pub params: crate::history::realtime::validate::RealtimeQueryParams,
     /// 已去引号、去 `W/` 前缀的 `If-None-Match` 值。
     pub if_none_match: Vec<String>,
 }
@@ -273,7 +273,7 @@ fn absent_error(dbnum: u32, unit: e3d_io::refno::RefNo, sesno: u32) -> RealtimeE
 
 /// 一张单元的「仅自身」版本表（链序）与根 noun。
 struct UnitVersionRows {
-    rows: Vec<crate::fast_model::unit_versions::UnitVersion>,
+    rows: Vec<crate::history::unit_versions::UnitVersion>,
     noun: String,
 }
 
@@ -549,7 +549,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::fast_model::realtime_history::validate::RealtimeQueryParams;
+    use crate::history::realtime::validate::RealtimeQueryParams;
 
     struct FakeCalculator {
         calls: AtomicUsize,
@@ -626,7 +626,7 @@ mod tests {
 
     #[test]
     fn absent_kind_maps_to_status_and_reason_detail() {
-        use crate::fast_model::unit_versions::{UnitVersion, UnitVersionImpact};
+        use crate::history::unit_versions::{UnitVersion, UnitVersionImpact};
         let rows = vec![UnitVersion { sesno: 10, session_time: None, impact_kind: UnitVersionImpact::Tombstone, }];
         let kind = classify_absent(&rows, 20);
         assert_eq!(kind.status(), 404);
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(busy.in_flight, 1);
         assert_eq!(busy.limit, 1);
         assert!((1..=5).contains(&busy.retry_after_secs));
-        assert_eq!(busy.retry_after_secs, crate::fast_model::realtime_history::retry_after_secs(busy.in_flight, busy.limit));
+        assert_eq!(busy.retry_after_secs, crate::history::realtime::retry_after_secs(busy.in_flight, busy.limit));
     }
 
     #[test]

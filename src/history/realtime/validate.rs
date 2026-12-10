@@ -8,7 +8,7 @@ use e3d_io::refno::RefNo;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::fast_model::time_resolve::{ParsedInstant, parse_instant_text};
+use crate::history::time_resolve::{ParsedInstant, parse_instant_text};
 
 /// `sesno` 上限 2³¹−1。
 pub const MAX_SESNO: u32 = i32::MAX as u32;

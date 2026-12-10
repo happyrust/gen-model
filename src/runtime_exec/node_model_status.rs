@@ -16,7 +16,7 @@ use crate::model_domain::generation_root::{ configured_delivery_unit_types, refn
 use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
 use crate::fast_model::model_source::RootDbError;
 use crate::runtime_exec::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
-use crate::fast_model::node_diff_summary::{
+use crate::history::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
 };
@@ -597,7 +597,7 @@ pub fn forget_all() {
 pub fn node_scope(tree: &DirectTreeService, node: RefNo) -> Result<(Arc<NodeScope>, bool), NodeStatusError> {
     let version = crate::fast_model::model_source::root_source_version(node)
         .map_err(NodeStatusError::from_source)?;
-    let fingerprint = crate::fast_model::historical_model::source_fingerprint(&version.file)
+    let fingerprint = crate::history::historical_model::source_fingerprint(&version.file)
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let cache_key: ScopeKey = (key(node), fingerprint.clone());
     if let Some(scope) = cached(scope_cache(), &cache_key) {
@@ -978,8 +978,8 @@ where
 mod tests {
     use super::*;
     use crate::model_domain::model_read_route::route;
-    use crate::fast_model::node_diff_summary::{DiffGroup, DiffRow, DiffSummaryStats, UnitTally as DiffUnits};
-    use crate::fast_model::unit_versions::UnitVersionImpact;
+    use crate::history::node_diff_summary::{DiffGroup, DiffRow, DiffSummaryStats, UnitTally as DiffUnits};
+    use crate::history::unit_versions::UnitVersionImpact;
     use crate::options::DataFace;
 
     const DBNUM: u32 = 7999;

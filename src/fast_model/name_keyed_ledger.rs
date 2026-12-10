@@ -9,9 +9,9 @@ use anyhow::Context;
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::fast_model::name_diff::Key;
-use crate::fast_model::name_diff_published::{DeleteRef, PublishedLedger, VersionRecord};
-use crate::fast_model::name_diff_source::SameNameElsewhere;
+use crate::history::name_diff::Key;
+use crate::history::name_diff_published::{DeleteRef, PublishedLedger, VersionRecord};
+use crate::history::name_diff_source::SameNameElsewhere;
 
 /// 一次问几个名称。
 const NAME_LOOKUP_CHUNK: usize = 200;

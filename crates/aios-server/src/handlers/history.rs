@@ -31,7 +31,7 @@ pub struct HistoricalQueryReq {
     pub arguments: Value,
 }
 
-pub(crate) fn historical_error(error: aios_database::fast_model::historical_model::HistoricalModelError) -> ApiError {
+pub(crate) fn historical_error(error: aios_database::history::historical_model::HistoricalModelError) -> ApiError {
     let status = match error.code {
         "INVALID_SELECTOR" | "INVALID_REFNO" => StatusCode::BAD_REQUEST,
         "SESSION_NOT_FOUND" | "REFNO_NOT_FOUND_AT_SESSION" | "SNAPSHOT_NOT_FOUND" => {
@@ -57,7 +57,7 @@ pub async fn model_history_generate(
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let selector =
-        aios_database::fast_model::historical_model::parse_selector(req.sesno, req.time.as_deref())
+        aios_database::history::historical_model::parse_selector(req.sesno, req.time.as_deref())
             .map_err(historical_error)?;
     let task_id = aios_database::store_ops::task_registry::TaskRegistry::new_task_id("model-history");
     state.tasks.insert_running_model_history(
@@ -69,7 +69,7 @@ pub async fn model_history_generate(
     let registry = state.tasks;
     let worker_id = task_id.clone();
     tokio::spawn(async move {
-        let request = aios_database::fast_model::historical_model::HistoricalModelRequest {
+        let request = aios_database::history::historical_model::HistoricalModelRequest {
             dbnum: req.dbnum,
             refno,
             selector,
@@ -77,7 +77,7 @@ pub async fn model_history_generate(
         };
         let result = tokio::time::timeout(
             Duration::from_secs(300),
-            aios_database::fast_model::historical_model::generate_historical(request),
+            aios_database::history::historical_model::generate_historical(request),
         )
         .await;
         match result {
@@ -120,7 +120,7 @@ pub struct ModelVersionsReq {
 }
 
 pub(crate) fn unit_versions_error(
-    error: aios_database::fast_model::unit_versions::UnitVersionsError,
+    error: aios_database::history::unit_versions::UnitVersionsError,
 ) -> ApiError {
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" => StatusCode::BAD_REQUEST,
@@ -146,7 +146,7 @@ pub(crate) fn unit_versions_error(
 pub async fn model_versions(
     State(state): State<AppState>,
     Query(req): Query<ModelVersionsReq>,
-) -> Result<Json<aios_database::fast_model::unit_versions::UnitVersionsReport>, ApiError> {
+) -> Result<Json<aios_database::history::unit_versions::UnitVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -159,7 +159,7 @@ pub async fn model_versions(
     let since_sesno = req.since_sesno;
     let limit = req.limit;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::unit_versions::unit_versions(dbnum, refno, since_sesno, limit)
+        aios_database::history::unit_versions::unit_versions(dbnum, refno, since_sesno, limit)
     })
     .await
     .map_err(|error| {
@@ -179,7 +179,7 @@ pub async fn model_versions(
 pub async fn element_versions(
     State(state): State<AppState>,
     Query(req): Query<ModelVersionsReq>,
-) -> Result<Json<aios_database::fast_model::element_versions::ElementVersionsReport>, ApiError> {
+) -> Result<Json<aios_database::history::element_versions::ElementVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -192,7 +192,7 @@ pub async fn element_versions(
     let since_sesno = req.since_sesno;
     let limit = req.limit;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::element_versions::element_versions(dbnum, refno, since_sesno, limit)
+        aios_database::history::element_versions::element_versions(dbnum, refno, since_sesno, limit)
     })
     .await
     .map_err(|error| {
@@ -212,7 +212,7 @@ pub async fn element_versions(
 pub async fn element_attribute_history(
     State(state): State<AppState>,
     Query(req): Query<ModelVersionsReq>,
-) -> Result<Json<aios_database::fast_model::attribute_history::AttributeHistoryReport>, ApiError> {
+) -> Result<Json<aios_database::history::attribute_history::AttributeHistoryReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -230,7 +230,7 @@ pub async fn element_attribute_history(
     let since_sesno = req.since_sesno;
     let limit = req.limit;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::attribute_history::attribute_history(
+        aios_database::history::attribute_history::attribute_history(
             dbnum,
             refno,
             since_sesno,
@@ -270,7 +270,7 @@ pub struct ElementAttributeDiffReq {
 pub async fn element_attribute_diff(
     State(state): State<AppState>,
     Query(req): Query<ElementAttributeDiffReq>,
-) -> Result<Json<aios_database::fast_model::attribute_diff::AttributeDiffReport>, ApiError> {
+) -> Result<Json<aios_database::history::attribute_diff::AttributeDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -286,7 +286,7 @@ pub async fn element_attribute_diff(
         .map_err(ApiError::from_domain)?;
     let ElementAttributeDiffReq { dbnum, a, b, .. } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::attribute_diff::attribute_diff(dbnum, refno, a, b, &attributes)
+        aios_database::history::attribute_diff::attribute_diff(dbnum, refno, a, b, &attributes)
     })
     .await
     .map_err(|error| {
@@ -313,7 +313,7 @@ pub struct NodeDiffSummaryReq {
     pub b: u32,
     /// `self` / `subtree`，缺省 `subtree`
     #[serde(default)]
-    pub scope: aios_database::fast_model::node_diff_summary::DiffScope,
+    pub scope: aios_database::history::node_diff_summary::DiffScope,
 }
 
 /// GET /api/v1/node/diff-summary — 节点在 A→B 之间的差异摘要（plant3d-web ADR 0066）。
@@ -322,7 +322,7 @@ pub struct NodeDiffSummaryReq {
 pub async fn node_diff_summary(
     State(state): State<AppState>,
     Query(req): Query<NodeDiffSummaryReq>,
-) -> Result<Json<aios_database::fast_model::node_diff_summary::DiffSummaryReport>, ApiError> {
+) -> Result<Json<aios_database::history::node_diff_summary::DiffSummaryReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -335,7 +335,7 @@ pub async fn node_diff_summary(
         dbnum, a, b, scope, ..
     } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::node_diff_summary::node_diff_summary(dbnum, refno, a, b, scope)
+        aios_database::history::node_diff_summary::node_diff_summary(dbnum, refno, a, b, scope)
     })
     .await
     .map_err(|error| {
@@ -359,7 +359,7 @@ pub struct NodeVersionsReq {
     pub refno: String,
     /// `self` / `subtree`，缺省 `subtree`
     #[serde(default)]
-    pub scope: aios_database::fast_model::node_diff_summary::DiffScope,
+    pub scope: aios_database::history::node_diff_summary::DiffScope,
     /// 只给链序在它之后的版本；它必须在链上。
     #[serde(default)]
     pub since_sesno: Option<u32>,
@@ -374,7 +374,7 @@ pub struct NodeVersionsReq {
 pub async fn node_versions(
     State(state): State<AppState>,
     Query(req): Query<NodeVersionsReq>,
-) -> Result<Json<aios_database::fast_model::node_versions::NodeVersionsReport>, ApiError> {
+) -> Result<Json<aios_database::history::node_versions::NodeVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
@@ -391,7 +391,7 @@ pub async fn node_versions(
         ..
     } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::node_versions::node_versions(dbnum, refno, scope, since_sesno, limit)
+        aios_database::history::node_versions::node_versions(dbnum, refno, scope, since_sesno, limit)
     })
     .await
     .map_err(|error| {
@@ -412,7 +412,7 @@ pub struct RealtimeGeometryReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub params: aios_database::fast_model::realtime_history::RealtimeQueryParams,
+    pub params: aios_database::history::realtime::RealtimeQueryParams,
 }
 
 /// `If-None-Match` 的候选值：逗号分隔，逐项去 `W/` 前缀与引号。
@@ -445,20 +445,20 @@ pub async fn model_history_geometry(
             .get(header::IF_NONE_MATCH)
             .and_then(|value| value.to_str().ok()),
     );
-    let cancel = aios_database::fast_model::cancel::CancelToken::new();
+    let cancel = aios_database::history::cancel::CancelToken::new();
     // future 被丢弃时（连接断开）置位；正常返回时计算已结束，置位无害。
-    let _guard = aios_database::fast_model::cancel::CancelOnDrop(cancel.clone());
-    let request = aios_database::fast_model::realtime_history::RealtimeHistoryRequest {
+    let _guard = aios_database::history::cancel::CancelOnDrop(cancel.clone());
+    let request = aios_database::history::realtime::RealtimeHistoryRequest {
         params: req.params,
         if_none_match,
     };
-    let outcome = aios_database::fast_model::realtime_history::query_realtime(request, cancel)
+    let outcome = aios_database::history::realtime::query_realtime(request, cancel)
         .await
         .map_err(realtime_error)?;
     Ok(realtime_response(outcome))
 }
 
-pub(crate) fn realtime_error(error: aios_database::fast_model::realtime_history::RealtimeError) -> ApiError {
+pub(crate) fn realtime_error(error: aios_database::history::realtime::RealtimeError) -> ApiError {
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let api = ApiError::coded(status, error.code, error.message);
     match error.detail {
@@ -468,8 +468,8 @@ pub(crate) fn realtime_error(error: aios_database::fast_model::realtime_history:
 }
 
 /// 把编排结局搬成 HTTP 响应：200 / 304 都带全套头，503 带 `Retry-After`。
-pub(crate) fn realtime_response(outcome: aios_database::fast_model::realtime_history::RealtimeOutcome) -> Response {
-    use aios_database::fast_model::realtime_history::RealtimeOutcome;
+pub(crate) fn realtime_response(outcome: aios_database::history::realtime::RealtimeOutcome) -> Response {
+    use aios_database::history::realtime::RealtimeOutcome;
     match outcome {
         RealtimeOutcome::Body(cached) => {
             let mut response = Response::new(Body::from(cached.body.clone()));
@@ -538,9 +538,9 @@ pub(crate) fn apply_scrub_headers(response: &mut Response, headers: &[(&'static 
 pub(crate) fn conditional_outcome(
     if_none_match: &[String],
     geometry_key: &str,
-    cached: std::sync::Arc<aios_database::fast_model::realtime_history::CachedHistoryResponse>,
-) -> aios_database::fast_model::realtime_history::RealtimeOutcome {
-    use aios_database::fast_model::realtime_history::{RealtimeOutcome, query::matches_key};
+    cached: std::sync::Arc<aios_database::history::realtime::CachedHistoryResponse>,
+) -> aios_database::history::realtime::RealtimeOutcome {
+    use aios_database::history::realtime::{RealtimeOutcome, query::matches_key};
     if matches_key(if_none_match, geometry_key) {
         RealtimeOutcome::NotModified {
             sesno: cached.sesno,
@@ -578,9 +578,9 @@ pub async fn node_versions_resolve(
 ) -> Result<Json<Value>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let scope = match req.scope.as_deref().map(str::trim) {
-        None | Some("") => aios_database::fast_model::node_diff_summary::DiffScope::SelfOnly,
-        Some("self") => aios_database::fast_model::node_diff_summary::DiffScope::SelfOnly,
-        Some("subtree") => aios_database::fast_model::node_diff_summary::DiffScope::Subtree,
+        None | Some("") => aios_database::history::node_diff_summary::DiffScope::SelfOnly,
+        Some("self") => aios_database::history::node_diff_summary::DiffScope::SelfOnly,
+        Some("subtree") => aios_database::history::node_diff_summary::DiffScope::Subtree,
         Some(other) => {
             return Err(ApiError::coded(
                 StatusCode::BAD_REQUEST,
@@ -604,7 +604,7 @@ pub async fn node_versions_resolve(
         )
         .with_detail(json!({ "params": ["at"] })));
     };
-    if aios_database::fast_model::time_resolve::parse_instant_text(at).is_none() {
+    if aios_database::history::time_resolve::parse_instant_text(at).is_none() {
         return Err(ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_SELECTOR",
@@ -653,25 +653,25 @@ pub async fn node_versions_resolve(
 pub(crate) fn resolve_node_time(
     dbnum: u32,
     refno: e3d_io::refno::RefNo,
-    scope: aios_database::fast_model::node_diff_summary::DiffScope,
+    scope: aios_database::history::node_diff_summary::DiffScope,
     at: &str,
 ) -> Result<(u32, String), ApiError> {
     let rows = node_version_rows(dbnum, refno, scope)?;
-    let instants: Vec<aios_database::fast_model::time_resolve::VersionInstant> = rows
+    let instants: Vec<aios_database::history::time_resolve::VersionInstant> = rows
         .iter()
-        .map(|row| aios_database::fast_model::time_resolve::VersionInstant {
+        .map(|row| aios_database::history::time_resolve::VersionInstant {
             sesno: row.sesno,
             session_time: row.session_time.clone(),
         })
         .collect();
-    match aios_database::fast_model::time_resolve::resolve_at_rows(&instants, at) {
+    match aios_database::history::time_resolve::resolve_at_rows(&instants, at) {
         Ok(resolved) => Ok(resolved),
         // 与实时几何路由共用同一张映射（Property 32：两条路由的时间解析一致）。
         Err(error) => Err(resolve_error(
             error,
             if matches!(
                 error,
-                aios_database::fast_model::time_resolve::ResolveError::InvalidFormat
+                aios_database::history::time_resolve::ResolveError::InvalidFormat
             ) {
                 Some(format!("at 不合法: {at:?}"))
             } else {
@@ -683,30 +683,30 @@ pub(crate) fn resolve_node_time(
 
 /// 把时间点解析失败搬成 HTTP 错误：状态与错误码取
 pub(crate) fn resolve_error(
-    error: aios_database::fast_model::time_resolve::ResolveError,
+    error: aios_database::history::time_resolve::ResolveError,
     message: Option<String>,
 ) -> ApiError {
-    use aios_database::fast_model::realtime_history as rh;
+    use aios_database::history::realtime as rh;
     let status = StatusCode::from_u16(rh::resolve_error_status(error))
         .unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
     let api = ApiError::coded(
         status,
         rh::resolve_error_code(error),
         message.unwrap_or_else(|| match error {
-            aios_database::fast_model::time_resolve::ResolveError::InvalidFormat => {
+            aios_database::history::time_resolve::ResolveError::InvalidFormat => {
                 "at 不符合 YYYY-MM-DD[T| ]HH:mm[:ss[.fff]][Z|±HH:MM]".to_string()
             }
-            aios_database::fast_model::time_resolve::ResolveError::BeforeOldest => {
+            aios_database::history::time_resolve::ResolveError::BeforeOldest => {
                 "时间点早于该节点全部带时间的会话".to_string()
             }
-            aios_database::fast_model::time_resolve::ResolveError::NoResolvable => {
+            aios_database::history::time_resolve::ResolveError::NoResolvable => {
                 "该节点的版本表里没有任何带 Session_Time 的行".to_string()
             }
         }),
     );
     if matches!(
         error,
-        aios_database::fast_model::time_resolve::ResolveError::InvalidFormat
+        aios_database::history::time_resolve::ResolveError::InvalidFormat
     ) {
         api.with_detail(json!({ "params": ["at"] }))
     } else {
@@ -718,14 +718,14 @@ pub(crate) fn resolve_error(
 pub(crate) fn node_version_rows(
     dbnum: u32,
     refno: e3d_io::refno::RefNo,
-    scope: aios_database::fast_model::node_diff_summary::DiffScope,
-) -> Result<Vec<aios_database::fast_model::node_versions::NodeVersion>, ApiError> {
+    scope: aios_database::history::node_diff_summary::DiffScope,
+) -> Result<Vec<aios_database::history::node_versions::NodeVersion>, ApiError> {
     const PAGE: usize = 5000;
     let mut all = Vec::new();
     let mut since: Option<u32> = None;
     loop {
         let report =
-            aios_database::fast_model::node_versions::node_versions(dbnum, refno, scope, since, Some(PAGE))
+            aios_database::history::node_versions::node_versions(dbnum, refno, scope, since, Some(PAGE))
                 .map_err(node_versions_error)?;
         let last = report.versions.last().map(|row| row.sesno);
         let truncated = report.truncated;
@@ -739,7 +739,7 @@ pub(crate) fn node_version_rows(
 }
 
 /// `node/versions` 的错误映射：`REFNO_NOT_FOUND` 在这条路由上叫 `NODE_NOT_FOUND`（Requirement 8.5）。
-pub(crate) fn node_versions_error(error: aios_database::fast_model::unit_versions::UnitVersionsError) -> ApiError {
+pub(crate) fn node_versions_error(error: aios_database::history::unit_versions::UnitVersionsError) -> ApiError {
     if error.code == "REFNO_NOT_FOUND" {
         return ApiError::coded(StatusCode::NOT_FOUND, "NODE_NOT_FOUND", error.message);
     }
@@ -857,15 +857,15 @@ pub async fn element_attributes_at(
         .map_err(ApiError::from_domain)?;
     let started = std::time::Instant::now();
     let outcome = tokio::task::spawn_blocking(move || {
-        let source_file = aios_database::fast_model::historical_model::source_service()
+        let source_file = aios_database::history::historical_model::source_service()
             .and_then(|service| service.source_file(dbnum).map(std::path::Path::to_path_buf))
             .map_err(|error| {
-                aios_database::fast_model::historical_model::HistoricalModelError::new(
+                aios_database::history::historical_model::HistoricalModelError::new(
                     "SOURCE_NOT_FOUND",
                     format!("{error:#}"),
                 )
             })?;
-        aios_database::fast_model::historical_model::read_attributes_at(
+        aios_database::history::historical_model::read_attributes_at(
             &service,
             &source_file,
             dbnum,
@@ -912,7 +912,7 @@ pub async fn element_attributes_at(
 
 /// GET /api/v1/model/history/{snapshot_key}
 pub async fn model_history_get(Path(snapshot_key): Path<String>) -> Result<Json<Value>, ApiError> {
-    let store = aios_database::fast_model::historical_model::HistoricalModelStore::global()
+    let store = aios_database::history::historical_model::HistoricalModelStore::global()
         .await
         .map_err(ApiError::from_domain)?;
     let value = store
@@ -930,7 +930,7 @@ pub async fn model_history_query(
     State(state): State<AppState>,
     Json(req): Json<HistoricalQueryReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = aios_database::fast_model::historical_model::HistoricalModelStore::global()
+    let store = aios_database::history::historical_model::HistoricalModelStore::global()
         .await
         .map_err(ApiError::from_domain)?;
     if req.tool == "attributes" {
@@ -969,7 +969,7 @@ pub async fn model_history_query(
 pub async fn model_history_delete(
     Path(snapshot_key): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let store = aios_database::fast_model::historical_model::HistoricalModelStore::global()
+    let store = aios_database::history::historical_model::HistoricalModelStore::global()
         .await
         .map_err(ApiError::from_domain)?;
     store

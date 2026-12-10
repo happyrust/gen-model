@@ -696,7 +696,7 @@ async fn serve_with_ready(
             post(handlers::model_history_generate),
         )
         // 实时历史几何（spec `model-version-timeline-scrub`）：只读、不建任务、不写投影存储；
-        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `fast_model::realtime_history`。
+        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `history::realtime`。
         .route(
             "/api/v1/model/history/geometry",
             get(handlers::model_history_geometry),
@@ -1943,7 +1943,7 @@ mod tests {
     #[test]
     fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
         let changing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SOURCE_CHANGED",
                 "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
             ),
@@ -1954,7 +1954,7 @@ mod tests {
         assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(changing_resp.headers().get(axum::http::header::RETRY_AFTER), Some(&HeaderValue::from_static("2")));
         let missing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SESSION_NOT_FOUND",
                 "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
             ),

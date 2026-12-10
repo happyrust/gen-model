@@ -21,7 +21,7 @@ use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::{OperationImpact, classify_operation_impact};
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::historical_model::{source_fingerprint, source_service};
+use crate::history::historical_model::{source_fingerprint, source_service};
 
 /// `limit` 缺省值；超过这一档的会话按链序尾部截断并回 `truncated: true`。
 pub const DEFAULT_LIMIT: usize = 500;
@@ -326,7 +326,7 @@ impl PinnedSets {
             return Ok(set.clone());
         }
         let started = Instant::now();
-        let set = crate::fast_model::element_versions::open_pinned_session_with_retry(
+        let set = crate::history::element_versions::open_pinned_session_with_retry(
             self.attlib.clone(),
             &self.file,
             &self.template,
@@ -519,7 +519,7 @@ fn compute_table(
                     let strict_ancestors_t = if subtree_t.is_empty() {
                         Vec::new()
                     } else {
-                        crate::fast_model::element_versions::strict_ancestors_of(&target, unit)
+                        crate::history::element_versions::strict_ancestors_of(&target, unit)
                     };
                     let mut root = RootChange::Untouched;
                     let mut member_impacts = Vec::new();
@@ -587,7 +587,7 @@ fn compute_table(
                                     }
                                 } else if strict_ancestors_t.contains(refno) {
                                     let base_set = sets.at(base)?;
-                                    match crate::fast_model::element_versions::ancestor_placement_changed(
+                                    match crate::history::element_versions::ancestor_placement_changed(
                                         &base_set, &target, *refno,
                                     ) {
                                         Ok(true) => {

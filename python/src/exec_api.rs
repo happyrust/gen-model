@@ -1886,15 +1886,15 @@ pub fn gen_history(
 ) -> PyResult<Py<PyAny>> {
     ensure_connected()?;
     let selector =
-        aios_database::fast_model::historical_model::parse_selector(sesno, time.as_deref())
+        aios_database::history::historical_model::parse_selector(sesno, time.as_deref())
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let refno =
         aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let result = py
         .detach(|| {
-            runtime().block_on(aios_database::fast_model::historical_model::generate_historical(
-                aios_database::fast_model::historical_model::HistoricalModelRequest {
+            runtime().block_on(aios_database::history::historical_model::generate_historical(
+                aios_database::history::historical_model::HistoricalModelRequest {
                     dbnum,
                     refno,
                     selector,
@@ -1927,7 +1927,7 @@ pub fn query_history(
         .detach(|| {
             runtime().block_on(async {
                 let store =
-                    aios_database::fast_model::historical_model::HistoricalModelStore::global()
+                    aios_database::history::historical_model::HistoricalModelStore::global()
                         .await?;
                 if tool == "attributes" {
                     let args_obj = arguments
@@ -1961,7 +1961,7 @@ pub fn drop_history(py: Python<'_>, snapshot_key: String) -> PyResult<()> {
     py.detach(|| {
         runtime().block_on(async {
             let store =
-                aios_database::fast_model::historical_model::HistoricalModelStore::global().await?;
+                aios_database::history::historical_model::HistoricalModelStore::global().await?;
             store.drop_snapshot(&snapshot_key).await
         })
     })

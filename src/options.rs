@@ -42,7 +42,7 @@ pub struct DbOptionExt {
     pub append_delivery_unit_types: Option<Vec<String>>,
 
     /// 名称口径（ADR-098）的自动命名前缀：名称以其中之一开头的不算真实名字。`{n}` 匹配一个或多个数字，
-    /// [`crate::fast_model::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
+    /// [`crate::history::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
     #[serde(default)]
     pub name_keyed_auto_name_prefixes: Option<Vec<String>>,
 

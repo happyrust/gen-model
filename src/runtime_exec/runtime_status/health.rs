@@ -55,9 +55,9 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
     let generation_inputs = crate::fast_model::e3d_model_service::generation_input_cache_limits();
     let historical_scopes = store.historical_footprint();
     let historical_store =
-        crate::fast_model::historical_model::HistoricalModelStore::try_global()
+        crate::history::historical_model::HistoricalModelStore::try_global()
             .map(|store| store.stats())
-            .unwrap_or(crate::fast_model::historical_model::HistoricalStoreStats {
+            .unwrap_or(crate::history::historical_model::HistoricalStoreStats {
                 snapshots: 0,
                 max_snapshots: crate::options::model_historical_snapshots_max(),
                 evicted_total: 0,
@@ -135,7 +135,7 @@ pub fn storage_version_health() -> Value {
 
 /// `/health.model_cache.realtime_history`。
 pub fn realtime_history_health() -> Value {
-    let state = crate::fast_model::realtime_history::RealtimeHistoryState::global();
+    let state = crate::history::realtime::RealtimeHistoryState::global();
     let stats = state.cache().stats();
     let input = crate::fast_model::e3d_model_service::historical_input_stats();
     json!({

@@ -21,6 +21,7 @@ pub mod bench_probe;
 pub mod bootstrap;
 pub mod build_info;
 pub mod consts;
+pub mod history;
 pub mod runtime_exec;
 pub mod e3d_direct;
 pub mod model_domain;

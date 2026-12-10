@@ -167,8 +167,8 @@ fn datacenter_delete_tree_and_unassigned_filters() {
 /// 只给一个、类别写错、缺 `dbnum` → 400；`rows=0` 只出单元汇总。
 #[test]
 fn name_diff_request_validates_the_query_string() {
-    use aios_database::fast_model::name_diff::Category;
-    use aios_database::fast_model::name_diff_source::UnchangedRows;
+    use aios_database::history::name_diff::Category;
+    use aios_database::history::name_diff_source::UnchangedRows;
     let uri = "http://local/api/v1/name-diff?project=P&dbnum=8000&a=787&b=788\
                &refno=24384/26600&refno=24384_26601,24384/26602&category=added,Modified\
                &unchanged=all&rows=0&limit=20&cursor=40";
@@ -699,7 +699,7 @@ fn health_advertises_the_dbnum_model_capabilities() {
 fn health_declares_node_versions_ancestor_placement() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_ancestor_placement"], true);
-    assert!(aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+    assert!(aios_database::history::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
 }
 
 /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
@@ -714,7 +714,7 @@ fn health_declares_that_purging_geometry_keeps_what_other_scopes_share() {
 fn health_declares_node_versions_since_fastpath() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_since_fastpath"], true);
-    assert!(aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+    assert!(aios_database::history::node_versions::SINCE_FASTPATH_ENABLED);
 }
 
 /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
@@ -1780,7 +1780,7 @@ mod prop_conditional {
     use std::sync::Arc;
     use proptest::prelude::*;
     use super::*;
-    use aios_database::fast_model::realtime_history::{CachedHistoryResponse, RealtimeOutcome};
+    use aios_database::history::realtime::{CachedHistoryResponse, RealtimeOutcome};
     use serde_json::json;
 
     fn geometry_key() -> impl Strategy<Value = String> { "[0-9a-f]{32}".prop_map(|hex| format!("g:{hex}")) }
@@ -1907,7 +1907,7 @@ mod prop_conditional {
             let pad = " ".repeat(spaces);
             let text = format!("W/\"{key}\",{pad}\"{key}\"{pad}");
             let candidates = if_none_match_candidates(Some(&text));
-            prop_assert!(aios_database::fast_model::realtime_history::query::matches_key(&candidates, &key));
+            prop_assert!(aios_database::history::realtime::query::matches_key(&candidates, &key));
             prop_assert_eq!(candidates, vec![key.clone(), key.clone()]);
         }
     }
@@ -1915,8 +1915,8 @@ mod prop_conditional {
 
 mod prop_two_routes_agree {
     use proptest::prelude::*;
-    use aios_database::fast_model::realtime_history as rh;
-    use aios_database::fast_model::time_resolve::{
+    use aios_database::history::realtime as rh;
+    use aios_database::history::time_resolve::{
         ResolveError, VersionInstant, parse_instant_text, resolve_at_rows,
         resolve_parsed_at_rows,
     };

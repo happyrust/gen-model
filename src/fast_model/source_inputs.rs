@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 use crate::e3d_direct::direct_store::DbPin;
 use crate::e3d_direct::mdb_membership;
 use crate::fast_model::historical_input::{HistoricalInputLru, HistoricalInputStats};
-use crate::fast_model::time_resolve::{SelectAt, select_latest_at};
+use crate::history::time_resolve::{SelectAt, select_latest_at};
 use crate::model_domain::cata_closure::{CataDbLocator, InMemoryCataLocator};
 
 #[derive(Debug, Clone)]

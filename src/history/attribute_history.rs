@@ -1,5 +1,5 @@
 //! 一个节点的**属性变化时间线**（plant3d-web ADR 0066 / 词条「属性变化时间线」）。
-//! 与 [`crate::fast_model::element_versions`] 的分工：那张表只说「这一版它自己变没变、所属单元变没变」
+//! 与 [`crate::history::element_versions`] 的分工：那张表只说「这一版它自己变没变、所属单元变没变」
 //! 带会话页上的保存人 / 备注（e3d-io `SessionPage::user / comment`），展开就是这一会话前后逐属性的
 
 use std::collections::HashMap;
@@ -16,9 +16,9 @@ use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::element_attributes::{AttributeValue, ElementAttributeService};
 use crate::model_domain::generation_root::configured_delivery_unit_types;
 use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
-use crate::fast_model::historical_model::{source_fingerprint, source_service};
-use crate::fast_model::unit_versions::{
+use crate::history::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
+use crate::history::historical_model::{source_fingerprint, source_service};
+use crate::history::unit_versions::{
     COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionImpact, UnitVersionsError,
 };
 
@@ -310,7 +310,7 @@ pub fn changed_count(
 }
 
 /// 一端读出来的东西：属性表（渲染失败为 `None`，原因在 `unavailable`）+ 成员表 + owner。
-/// 与 [`crate::fast_model::attribute_diff`] 共用——两端各读一次是两条路由同一个动作。
+/// 与 [`crate::history::attribute_diff`] 共用——两端各读一次是两条路由同一个动作。
 pub(crate) struct SideRead {
     pub(crate) attributes: Option<Vec<AttributeValue>>,
     pub(crate) members: Vec<RefNo>,

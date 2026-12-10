@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
-use crate::fast_model::element_versions::{SessionSets, modified_impact, resolve_unit_root};
-use crate::fast_model::historical_model::source_service;
-use crate::fast_model::unit_versions::{COMPUTE_BUDGET, UnitVersionImpact, UnitVersionsError};
+use crate::history::element_versions::{SessionSets, modified_impact, resolve_unit_root};
+use crate::history::historical_model::source_service;
+use crate::history::unit_versions::{COMPUTE_BUDGET, UnitVersionImpact, UnitVersionsError};
 
 /// 子树枚举的元素数上限：ZONE 上一两百个单元、几万个元素是常态，再往上就只报「没数完」。
 const MAX_SUBTREE_WALK: usize = 200_000;

@@ -8,19 +8,19 @@ use e3d_io::refno::RefNo;
 
 use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
-use crate::fast_model::element_versions::SessionSets;
-use crate::fast_model::historical_model::source_service;
-use crate::fast_model::name_diff::{
+use crate::history::element_versions::SessionSets;
+use crate::history::historical_model::source_service;
+use crate::history::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Duplicate, Key, NameRow,
     NameRules, NoForeignNames, PureMetadata, Side, SideIndex, UnitSummary, diff_by_name,
     key_text, skipped_in_scope,
 };
-use crate::fast_model::name_diff_source::{
+use crate::history::name_diff_source::{
     CurrentNames, NameDiffQuery, NameDiffReport, NameDiffStats, SetContent, cap_warnings,
     compare_sessions, configured_name_rules, configured_pure_metadata, rules_echo, shape_report,
     side_index,
 };
-use crate::fast_model::unit_versions::{COMPUTE_BUDGET, UnitVersionsError};
+use crate::history::unit_versions::{COMPUTE_BUDGET, UnitVersionsError};
 
 /// 一条提资版本记录（`datacenter_version`，rs-server 写）里名称口径要的几样。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

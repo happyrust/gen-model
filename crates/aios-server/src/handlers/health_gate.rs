@@ -217,7 +217,7 @@ pub(crate) fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         "mesh_purge_keeps_shared": aios_database::runtime_exec::mesh_purge::KEEPS_SHARED,
         // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
-        "node_versions_ancestor_placement": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
+        "node_versions_ancestor_placement": aios_database::history::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if aios_database::options::data_face().is_read_through() {
             "memory"
@@ -225,7 +225,7 @@ pub(crate) fn model_capabilities() -> Value {
             "durable"
         },
         // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
-        "node_versions_since_fastpath": aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
+        "node_versions_since_fastpath": aios_database::history::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 

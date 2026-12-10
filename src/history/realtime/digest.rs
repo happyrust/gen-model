@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::e3d_direct::direct_store::DbPin;
 use crate::fast_model::source_inputs::current_mdb_sources;
-use crate::fast_model::historical_model::source_fingerprint;
+use crate::history::historical_model::source_fingerprint;
 
 /// 摘要前缀。
 pub const GEOMETRY_KEY_PREFIX: &str = "g:";
