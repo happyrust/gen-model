@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::bench_probe::Histogram;
 use crate::model::types::{
     LineKind, ModelFileTarget, ModelTarget, PersistMedium, is_negative_noun, transform_value,
 };
@@ -52,6 +53,13 @@ pub enum ProjectionScope<'a> {
 }
 
 impl ProjectionScope<'_> {
+    fn lock_lane(self) -> LockLane {
+        match self {
+            Self::Current => LockLane::Current,
+            Self::Historical(_) => LockLane::Historical,
+        }
+    }
+
     fn key(self) -> ScopeKey {
         match self {
             Self::Current => ScopeKey::Current,
@@ -1190,6 +1198,89 @@ fn approx_model_target_bytes(target: Option<&ModelTarget>) -> usize {
         + target.catalogue.iter().map(file).sum::<usize>()
 }
 
+/// 拿锁时要访问的 Scope 种类。整张表一把锁，种类只能由调用方说清；遍历或清空整张表的记作 `All`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockLane {
+    Current,
+    Historical,
+    All,
+}
+
+impl LockLane {
+    fn index(self) -> usize {
+        match self {
+            Self::Current => 0,
+            Self::Historical => 1,
+            Self::All => 2,
+        }
+    }
+}
+
+/// 等锁用时，按 [`LockLane`] 和读写分桶（探针关着时不记）。
+static LOCK_WAIT: [[Histogram; 2]; 3] = [
+    [
+        Histogram::new("memstore.lock_wait.current.read"),
+        Histogram::new("memstore.lock_wait.current.write"),
+    ],
+    [
+        Histogram::new("memstore.lock_wait.historical.read"),
+        Histogram::new("memstore.lock_wait.historical.write"),
+    ],
+    [
+        Histogram::new("memstore.lock_wait.all.read"),
+        Histogram::new("memstore.lock_wait.all.write"),
+    ],
+];
+
+/// 历史访问开始等锁时已有 Current 写锁被持有或正在排队的那部分等待：跨 Scope 争用的直接证据。
+static HISTORICAL_WAIT_BEHIND_CURRENT_WRITE: [Histogram; 2] = [
+    Histogram::new("memstore.lock_wait.historical.read.behind_current_write"),
+    Histogram::new("memstore.lock_wait.historical.write.behind_current_write"),
+];
+
+/// 持有或正在排队的 Current 写锁个数，只在探针开着时维护。
+static CURRENT_WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn record_lock_wait(
+    lane: LockLane,
+    write: bool,
+    behind_current: bool,
+    waited: std::time::Duration,
+) {
+    LOCK_WAIT[lane.index()][usize::from(write)].record(waited);
+    if behind_current {
+        HISTORICAL_WAIT_BEHIND_CURRENT_WRITE[usize::from(write)].record(waited);
+    }
+}
+
+/// 写锁守卫：放锁时把 Current 写者计数减回去。
+struct ScopesWriteGuard<'a> {
+    guard: RwLockWriteGuard<'a, HashMap<ScopeKey, ScopeState>>,
+    counted_current: bool,
+}
+
+impl std::ops::Deref for ScopesWriteGuard<'_> {
+    type Target = HashMap<ScopeKey, ScopeState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for ScopesWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for ScopesWriteGuard<'_> {
+    fn drop(&mut self) {
+        if self.counted_current {
+            CURRENT_WRITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// 进程内的模型投影存储。生成侧只写它，读侧（历史快照查询、按需删除、落库适配器）
 /// `Current` 作用域按根数——`model_overlay_max_roots` **默认 50,000**（ADR-082 D5；写 0 才无界），
 #[derive(Debug, Default)]
@@ -1204,7 +1295,7 @@ impl ModelMemoryStore {
     /// room ACK, compare against the complete local membership baseline.
     #[cfg(test)]
     pub(crate) fn room_baseline_known(&self, dbnum: u32) -> bool {
-        self.read()
+        self.read(LockLane::Current)
             .get(&ScopeKey::Current)
             .is_some_and(|state| state.room_baselines.contains(&dbnum))
     }
@@ -1212,7 +1303,7 @@ impl ModelMemoryStore {
     /// 记下「本进程这一世按 `generation` 写进了 `dbnum` 的 `model_room_stray_generations`」——
     /// `model::db_adapter::note_stray_generation_written` 在那一句随本组提交成功之后调（F3 落库收口）。
     pub(crate) fn note_stray_generation_written(&self, dbnum: u32, generation: &str) {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ScopeKey::Current).or_default();
         state
             .stray_generations_written
@@ -1227,7 +1318,7 @@ impl ModelMemoryStore {
     /// 同代的 ACK 不再是 F3 的证据、可以逐出。不改任何 ACK、不动 `stray_generations_written`
     /// ——那一格记的是「写过什么」，与库上那一列同时成立、随重启消失。
     pub(crate) fn note_room_generation_stamped(&self, dbnum: u32, generation: Option<&str>) {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ScopeKey::Current).or_default();
         match generation {
             Some(generation) => {
@@ -1248,14 +1339,14 @@ impl ModelMemoryStore {
     /// （`room::recompute::request_for_task` 的空段定向准入与 `query_service::room_calculation_status` 的
     /// 走 [`Self::note_room_generation_stamped`] 传 `None`。不改任何 ACK、不动 `stray_generations_written`。
     pub fn clear_stamped_room_generations(&self) {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ScopeKey::Current).or_default();
         state.stamped_room_generations.clear();
     }
 
     /// 本进程这一世写进 `dbnum` 那一格的代号（字典序）。重启 / 本库 ACK 整体作废之后为空。
     pub(crate) fn stray_generations_written(&self, dbnum: u32) -> Vec<String> {
-        self.read()
+        self.read(LockLane::Current)
             .get(&ScopeKey::Current)
             .and_then(|state| state.stray_generations_written.get(&dbnum))
             .map(|generations| generations.iter().cloned().collect())
@@ -1268,7 +1359,7 @@ impl ModelMemoryStore {
         &self,
         members: &BTreeSet<i64>,
     ) -> Vec<ProjectedGeometry> {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::Current);
         let Some(state) = scopes.get(&ScopeKey::Current) else {
             return Vec::new();
         };
@@ -1298,7 +1389,7 @@ impl ModelMemoryStore {
         BTreeMap<i64, GeometryChange>,
         Vec<ProjectedGeometry>,
     ) {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::Current);
         let Some(state) = scopes.get(&ScopeKey::Current) else {
             return (0, hex::encode([0u8; 32]), BTreeMap::new(), Vec::new());
         };
@@ -1333,7 +1424,7 @@ impl ModelMemoryStore {
 
     #[cfg(test)]
     pub(crate) fn ack_rooms(&self, dbnum: u32, epoch: u64) -> bool {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
             return epoch == 0;
         };
@@ -1348,16 +1439,51 @@ impl ModelMemoryStore {
         STORE.get_or_init(Self::default)
     }
 
-    fn read(&self) -> RwLockReadGuard<'_, HashMap<ScopeKey, ScopeState>> {
-        self.scopes
+    fn read(&self, lane: LockLane) -> RwLockReadGuard<'_, HashMap<ScopeKey, ScopeState>> {
+        if !crate::bench_probe::enabled() {
+            return self
+                .scopes
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let behind_current = lane == LockLane::Historical
+            && CURRENT_WRITERS.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let started = std::time::Instant::now();
+        let guard = self
+            .scopes
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record_lock_wait(lane, false, behind_current, started.elapsed());
+        guard
     }
 
-    fn write(&self) -> RwLockWriteGuard<'_, HashMap<ScopeKey, ScopeState>> {
-        self.scopes
+    fn write(&self, lane: LockLane) -> ScopesWriteGuard<'_> {
+        if !crate::bench_probe::enabled() {
+            let guard = self
+                .scopes
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return ScopesWriteGuard {
+                guard,
+                counted_current: false,
+            };
+        }
+        let behind_current = lane == LockLane::Historical
+            && CURRENT_WRITERS.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let counted_current = lane == LockLane::Current;
+        if counted_current {
+            CURRENT_WRITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let started = std::time::Instant::now();
+        let guard = self
+            .scopes
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record_lock_wait(lane, true, behind_current, started.elapsed());
+        ScopesWriteGuard {
+            guard,
+            counted_current,
+        }
     }
 
     /// 一次提交一批改动。整批在同一把写锁下落地——一个 cohort 是一个原子边界，
@@ -1369,7 +1495,7 @@ impl ModelMemoryStore {
         if commits.iter().all(ProjectionCommit::is_empty) {
             return Vec::new();
         }
-        let mut scopes = self.write();
+        let mut scopes = self.write(scope.lock_lane());
         let state = scopes.entry(scope.key()).or_default();
         // All roots describe one target snapshot. During reparenting the old
         // prior snapshot first, independent of root completion/order.
@@ -1394,7 +1520,7 @@ impl ModelMemoryStore {
         if commits.iter().all(ProjectionCommit::is_empty) {
             return Vec::new();
         }
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ScopeKey::Current).or_default();
 
         let mut touched = BTreeSet::new();
@@ -1413,7 +1539,7 @@ impl ModelMemoryStore {
     }
 
     pub fn current_counts(&self) -> (usize, usize) {
-        self.read()
+        self.read(LockLane::Current)
             .get(&ProjectionScope::Current.key())
             .map(|state| (state.geometries.len(), state.receipts.len()))
             .unwrap_or_default()
@@ -1421,7 +1547,7 @@ impl ModelMemoryStore {
 
     /// `Current` 作用域此刻的体量与**估算**字节（d-149 观测用，`/health.model_cache.overlay`）。
     pub fn overlay_footprint(&self) -> OverlayFootprint {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::Current);
         scopes
             .get(&ScopeKey::Current)
             .map(footprint_of)
@@ -1431,7 +1557,7 @@ impl ModelMemoryStore {
     /// 每一格 `Historical(<key>)` 作用域此刻的体量（内存控制计划 P4，`/health.model_cache.historical`）：
     /// 与 [`Self::overlay_footprint`] 同一把尺，按键升序。查时现算、不落库。
     pub fn historical_footprint(&self) -> Vec<HistoricalScopeFootprint> {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::All);
         let mut out: Vec<HistoricalScopeFootprint> = scopes
             .iter()
             .filter_map(|(key, state)| match key {
@@ -1448,7 +1574,7 @@ impl ModelMemoryStore {
 
     /// 当前投影里某个库的提交纪元，配合 [`Self::restore_dbnum`] 用。
     pub fn commit_epoch(&self, dbnum: u32) -> u64 {
-        self.read()
+        self.read(LockLane::Current)
             .get(&ProjectionScope::Current.key())
             .and_then(|state| state.commit_epochs.get(&dbnum).copied())
             .unwrap_or(0)
@@ -1461,7 +1587,7 @@ impl ModelMemoryStore {
     #[cfg(test)]
     pub(crate) fn evict_missing_root(&self, root: RefNo, expected_epoch: u64) -> bool {
         let dbnum = root.dbno();
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let Some(state) = scopes.get_mut(&ProjectionScope::Current.key()) else {
             return expected_epoch == 0;
         };
@@ -1500,7 +1626,7 @@ impl ModelMemoryStore {
         receipts: Vec<(RefNo, RootReceipt)>,
         expected_epoch: u64,
     ) -> bool {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ProjectionScope::Current.key()).or_default();
         if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != expected_epoch {
             return false;
@@ -1569,7 +1695,7 @@ impl ModelMemoryStore {
     ) -> Option<u64> {
         let dbnum = root.dbno();
         let packed = packed_refno(root);
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ScopeKey::Current).or_default();
         if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != expected_epoch {
             return None;
@@ -1608,7 +1734,7 @@ impl ModelMemoryStore {
 
     /// Drop one resident cache entry because the durable point lookup says it no
     pub(crate) fn drop_cached_root(&self, root: RefNo) {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
             return;
         };
@@ -1626,7 +1752,7 @@ impl ModelMemoryStore {
         limit: usize,
         room_membership_enabled: bool,
     ) -> OverlayEviction {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
             return OverlayEviction {
                 limit,
@@ -1645,7 +1771,7 @@ impl ModelMemoryStore {
 
     /// 按根数限额累计逐出了多少根（进程起来以来）。
     pub fn overlay_evictions_total(&self) -> u64 {
-        self.read()
+        self.read(LockLane::Current)
             .get(&ScopeKey::Current)
             .map(|state| state.overlay_evictions)
             .unwrap_or(0)
@@ -1655,7 +1781,7 @@ impl ModelMemoryStore {
     /// The epoch bump also prevents an in-flight database snapshot from restoring
     /// the pre-wipe image after this point.
     pub(crate) fn clear_dbnum(&self, _authority: &RemovalAuthority, dbnum: u32) {
-        let mut scopes = self.write();
+        let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ProjectionScope::Current.key()).or_default();
         state.room_baselines.remove(&dbnum);
         let old = state
@@ -1717,7 +1843,7 @@ impl ModelMemoryStore {
         dbnum: u32,
         root: RefNo,
     ) -> Vec<GeometryId> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
@@ -1737,7 +1863,7 @@ impl ModelMemoryStore {
         root: RefNo,
     ) -> Option<(RootReceipt, Vec<ProjectedGeometry>)> {
         let snapshot = {
-            let scopes = self.read();
+            let scopes = self.read(scope.lock_lane());
             let state = scopes.get(&scope.key())?;
             let receipt = state.receipts.get(&packed_refno(root))?.clone();
             let records = state
@@ -1758,7 +1884,7 @@ impl ModelMemoryStore {
     ) -> Vec<ProjectedGeometry> {
         let current = matches!(scope, ProjectionScope::Current);
         let records = {
-            let scopes = self.read();
+            let scopes = self.read(scope.lock_lane());
             let Some(state) = scopes.get(&scope.key()) else {
                 return Vec::new();
             };
@@ -1773,7 +1899,7 @@ impl ModelMemoryStore {
 
     /// 整个投影域的记录，按 record_id 排序。历史快照查询与落库适配器用它。
     pub fn records(&self, scope: ProjectionScope<'_>) -> Vec<ProjectedGeometry> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())
             .map(|state| state.geometries.values().cloned().collect())
@@ -1787,7 +1913,7 @@ impl ModelMemoryStore {
         scope: ProjectionScope<'_>,
         mut visit: impl FnMut(&ProjectedGeometry),
     ) {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         if let Some(state) = scopes.get(&scope.key()) {
             state.geometries.values().for_each(|record| visit(record));
         }
@@ -1797,7 +1923,7 @@ impl ModelMemoryStore {
     /// check this epoch again before committing their results.
     #[cfg(test)]
     pub(crate) fn snapshot_dbnum(&self, dbnum: u32) -> (u64, Vec<ProjectedGeometry>) {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::Current);
         let Some(state) = scopes.get(&ScopeKey::Current) else {
             return (0, Vec::new());
         };
@@ -1814,7 +1940,7 @@ impl ModelMemoryStore {
 
     /// 这个投影域里盖过章的生成根。落库适配器按它逐根对账。
     pub fn roots(&self, scope: ProjectionScope<'_>) -> Vec<RefNo> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())
             .map(|state| {
@@ -1833,7 +1959,7 @@ impl ModelMemoryStore {
 
     /// 这个投影域里各常驻根的整根并集盒缓存（N3），按根升序。
     pub fn root_bounds(&self, scope: ProjectionScope<'_>) -> Vec<(RefNo, ProjectedRootBounds)> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())
             .map(|state| {
@@ -1862,7 +1988,7 @@ impl ModelMemoryStore {
     /// 判据是记录的祖先链（「自身 → 顶层」；`by_ancestor` 就是旧 `anc CONTAINS` 的索引形态）：根名下任一条记录的链里，
     pub fn receipt_roots_under(&self, scope: ProjectionScope<'_>, ancestor: RefNo) -> Vec<RefNo> {
         let packed_ancestor = packed_refno(ancestor);
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
@@ -1907,7 +2033,7 @@ impl ModelMemoryStore {
     /// 就是它头上的根。节点自己就是根、节点在根之上（ZONE）、或名下一条记录都没有 → `None`
     pub fn receipt_root_above(&self, scope: ProjectionScope<'_>, node: RefNo) -> Option<RefNo> {
         let packed_node = packed_refno(node);
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let state = scopes.get(&scope.key())?;
         if state.receipts.contains_key(&packed_node) {
             return None;
@@ -1931,7 +2057,7 @@ impl ModelMemoryStore {
         scope: ProjectionScope<'_>,
         nodes: &[RefNo],
     ) -> SubtreeClosure {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return SubtreeClosure::default();
         };
@@ -1985,7 +2111,7 @@ impl ModelMemoryStore {
 
     /// Called only after source absence and output deletion have succeeded.
     pub fn forget_retired_root(&self, scope: ProjectionScope<'_>, root: RefNo) {
-        if let Some(state) = self.write().get_mut(&scope.key()) {
+        if let Some(state) = self.write(scope.lock_lane()).get_mut(&scope.key()) {
             let packed = packed_refno(root);
             state.invalidated_roots.remove(&packed);
             state.receipts.remove(&packed);
@@ -1999,7 +2125,7 @@ impl ModelMemoryStore {
     /// 删掉一根的进程内投影：记录与回执同一把写锁。记录已经没了也要摘回执。
     #[doc(hidden)]
     pub fn retire_deleted_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
-        let mut scopes = self.write();
+        let mut scopes = self.write(scope.lock_lane());
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
         };
@@ -2014,7 +2140,7 @@ impl ModelMemoryStore {
         removed: &[RefNo],
         outer: &[RefNo],
     ) -> usize {
-        let mut scopes = self.write();
+        let mut scopes = self.write(scope.lock_lane());
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
         };
@@ -2035,7 +2161,7 @@ impl ModelMemoryStore {
         scope: ProjectionScope<'_>,
         root: RefNo,
     ) -> Option<Vec<crate::model::ptset_rows::ProjectedPointSet>> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())?
             .point_sets
@@ -2045,7 +2171,7 @@ impl ModelMemoryStore {
 
     /// 祖先/根名下的全部 3D 线框（按 `lines_by_ancestor` 索引，支持 SITE/ZONE/生成根/单件查询）。
     pub fn lines_of_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> Vec<ProjectedLine> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
@@ -2062,7 +2188,7 @@ impl ModelMemoryStore {
         scope: ProjectionScope<'_>,
         root: RefNo,
     ) -> Option<Vec<ProjectedLine>> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let state = scopes.get(&scope.key())?;
         let packed = packed_refno(root);
         if !state.line_roots_committed.contains(&packed) {
@@ -2083,7 +2209,7 @@ impl ModelMemoryStore {
 
     /// 某库在进程内投影里的全部 3D 线框。
     pub fn lines_of_dbnum(&self, scope: ProjectionScope<'_>, dbnum: u32) -> Vec<ProjectedLine> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
@@ -2097,7 +2223,7 @@ impl ModelMemoryStore {
 
     /// 某祖先/根名下的 3D 线框条目数（零克隆快路径）。
     pub fn line_count_of_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())
             .and_then(|state| state.lines_by_ancestor.get(&packed_refno(root)))
@@ -2113,7 +2239,7 @@ impl ModelMemoryStore {
         if candidates.is_empty() {
             return BTreeSet::new();
         }
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return BTreeSet::new();
         };
@@ -2132,7 +2258,7 @@ impl ModelMemoryStore {
     pub fn receipt(&self, scope: ProjectionScope<'_>, root: RefNo) -> Option<RootReceipt> {
         let current = matches!(scope, ProjectionScope::Current);
         let receipt = {
-            let scopes = self.read();
+            let scopes = self.read(scope.lock_lane());
             scopes
                 .get(&scope.key())?
                 .receipts
@@ -2145,7 +2271,7 @@ impl ModelMemoryStore {
     /// 一批根各自的回执生成会话（没有回执为 `None`），与 `roots` 逐项对应。一把读锁、不复制回执：
     /// 节点模型状态（ADR-099）与 `/model/generate` 回执的逐根会话按根数调它，一个 SITE 下可以有几千根，
     pub fn receipt_sesnos(&self, scope: ProjectionScope<'_>, roots: &[RefNo]) -> Vec<Option<u32>> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return vec![None; roots.len()];
         };
@@ -2165,7 +2291,7 @@ impl ModelMemoryStore {
         scope: ProjectionScope<'_>,
         root: RefNo,
     ) -> Option<RootPublicationAck> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())?
             .publication_acks
@@ -2184,7 +2310,7 @@ impl ModelMemoryStore {
         let current = matches!(scope, ProjectionScope::Current);
         let durable = ack.medium.is_durable();
         let accepted = {
-            let mut scopes = self.write();
+            let mut scopes = self.write(scope.lock_lane());
             let state = scopes.entry(scope.key()).or_default();
             let Some(receipt) = state.receipts.get_mut(&packed_refno(root)) else {
                 return false;
@@ -2205,7 +2331,7 @@ impl ModelMemoryStore {
     /// Whether this root has a memory overlay newer or different from the exact
     /// content identity last confirmed by the durable store.
     pub fn root_needs_persist(&self, root: RefNo) -> bool {
-        let scopes = self.read();
+        let scopes = self.read(LockLane::Current);
         let Some(state) = scopes.get(&ScopeKey::Current) else {
             return false;
         };
@@ -2233,7 +2359,7 @@ impl ModelMemoryStore {
     /// (the mirror spool) fails after projection commit: later `ensure` calls
     /// must retry publication instead of treating the in-memory rows as done.
     pub fn invalidate_receipt(&self, scope: ProjectionScope<'_>, root: RefNo) {
-        if let Some(state) = self.write().get_mut(&scope.key()) {
+        if let Some(state) = self.write(scope.lock_lane()).get_mut(&scope.key()) {
             state.invalidate_receipt(root);
         }
     }
@@ -2243,7 +2369,7 @@ impl ModelMemoryStore {
     /// the projection current again.
     #[cfg(test)]
     pub(crate) fn invalidate_all_receipts(&self, scope: ProjectionScope<'_>) -> usize {
-        let mut scopes = self.write();
+        let mut scopes = self.write(scope.lock_lane());
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
         };
@@ -2261,7 +2387,7 @@ impl ModelMemoryStore {
     /// dbnum 失效，母计划不变量 7）。根归哪个库由它自己的 refno 位解码定（不变量 1）；
     /// 别的库一个回执都不碰——8000 保存了，7998 的根仍然是「已发布」。
     pub fn invalidate_receipts_of_dbnum(&self, scope: ProjectionScope<'_>, dbnum: u32) -> usize {
-        let mut scopes = self.write();
+        let mut scopes = self.write(scope.lock_lane());
         let Some(state) = scopes.get_mut(&scope.key()) else {
             return 0;
         };
@@ -2283,7 +2409,7 @@ impl ModelMemoryStore {
 
     /// 某个库已投影过的最高源会话。旧 `persisted_e3d_session` 的内存版。
     pub fn published_sesno(&self, scope: ProjectionScope<'_>, dbnum: u32) -> Option<u32> {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())?
             .published_sesno
@@ -2299,7 +2425,7 @@ impl ModelMemoryStore {
         root: RefNo,
         mesh_dir: &Path,
     ) -> bool {
-        let scopes = self.read();
+        let scopes = self.read(scope.lock_lane());
         let Some(state) = scopes.get(&scope.key()) else {
             return false;
         };
@@ -2320,12 +2446,12 @@ impl ModelMemoryStore {
 
     /// 丢掉一整个投影域（历史快照过期即丢）。共享的 mesh 文件不动——它们是内容寻址的，
     pub fn drop_scope(&self, scope: ProjectionScope<'_>) {
-        self.write().remove(&scope.key());
+        self.write(scope.lock_lane()).remove(&scope.key());
     }
 
     #[cfg(test)]
     pub(crate) fn reset(&self) {
-        self.write().clear();
+        self.write(LockLane::All).clear();
     }
 }
 

@@ -1565,7 +1565,7 @@ fn evicting_a_missing_root_leaves_no_orphan_ack_or_tick() {
     assert!(store.publication_ack(ProjectionScope::Current, gone).is_none());
     assert!(store.publication_ack(ProjectionScope::Current, kept).is_some());
     {
-        let scopes = store.read();
+        let scopes = store.read(super::LockLane::Current);
         let state = scopes.get(&ScopeKey::Current).expect("current scope");
         assert!(!state.commit_ticks.contains_key(&packed_refno(gone)), "提交序号也不留");
         assert!(state.commit_ticks.contains_key(&packed_refno(kept)));
@@ -1910,4 +1910,26 @@ fn only_the_removal_entry_issues_the_authority() {
     }
     callers.sort();
     assert_eq!(callers, ["runtime_exec/projection_removal.rs"]);
+}
+
+#[test]
+fn lock_lanes_follow_projection_scope_and_release_current_writer_count() {
+    assert_eq!(
+        super::ProjectionScope::Current.lock_lane(),
+        super::LockLane::Current
+    );
+    assert_eq!(
+        super::ProjectionScope::Historical("1/2@3").lock_lane(),
+        super::LockLane::Historical
+    );
+
+    let store = super::ModelMemoryStore::default();
+    let writers = &super::CURRENT_WRITERS;
+    let before = writers.load(std::sync::atomic::Ordering::Relaxed);
+    writers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    drop(super::ScopesWriteGuard {
+        guard: store.scopes.write().unwrap(),
+        counted_current: true,
+    });
+    assert_eq!(writers.load(std::sync::atomic::Ordering::Relaxed), before);
 }
