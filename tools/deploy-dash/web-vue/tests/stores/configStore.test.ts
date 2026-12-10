@@ -633,3 +633,145 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     }
   });
 });
+
+describe('按需热更新（applyConfig -> POST /v1/config/apply）', () => {
+  it('applyConfig("rs_server") 仅提交 rs_server 分组字段、在确认窗列出仅重启 rs-server 并等待任务完成', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf({ port_rs: '19098', rs_plat_url: 'http://10.0.0.10:8080', rs_plat_ukey: 'tok-1' }));
+    const confirmSpy = vi.spyOn(ctx.ui, 'askConfirm');
+    const bodies: Data[] = [];
+    script['GET /v1/config'] = {};
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      bodies.push(b);
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: {
+            changed_fields: [{ key: 'rs_server.port', label: 'rs-server 端口', group: 'rs_server' }],
+            restart_services: ['rs_server'],
+            unaffected_running: ['database', 'backend', 'frontend'],
+            summary: '将仅重启 rs-server'
+          }
+        };
+      }
+      return { mode: 'selective_restart', job_id: 42 };
+    };
+
+    await ctx.cfg.applyConfig('rs_server');
+    await settle();
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ rs_server: 19098, rs_plat_url: 'http://10.0.0.10:8080', rs_plat_ukey: 'tok-1', dry_run: true });
+    expect('database' in bodies[0] || 'backend' in bodies[0] || 'project' in bodies[0]).toBe(false);
+    expect(bodies[1]).toMatchObject({ dry_run: false, confirm: true, force: false });
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const confirmBody = (confirmSpy.mock.calls[0]?.[0] as { body?: string } | undefined)?.body || '';
+    expect(confirmBody).toContain('仅重启受影响服务：rs-server');
+    expect(confirmBody).toContain('保持运行不中断：数据库、后端、前端');
+    expect(calls).toContain('等任务 #42');
+    expect(ctx.cfg.msgCls).toBe('form-msg field-msg ok');
+    expect(ctx.cfg.msgText).toBe('设置已应用，仅重启：rs-server');
+  });
+
+  it('applyConfig("all") 处理 no_change、hot 以及后端忙(exit_code=6)后用户确认 force 重试', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf());
+    const rooms = useRoomsStore();
+    rooms.takeConfigRooms({ enabled: true, key_words: ['-RM'] });
+    rooms.registerPanel('cfg', () => ({ on: true, kw: '-RM', noun: '', depth: '', extract: '', rule: '' }));
+    script['GET /v1/config'] = {};
+
+    const confirmSpy = vi.spyOn(ctx.ui, 'askConfirm');
+    script['POST /v1/config/apply'] = () => ({ mode: 'no_change', message: '设置没有变化，无需保存或重启' });
+    await ctx.cfg.applyConfig('all');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(ctx.cfg.msgText).toBe('设置没有变化，无需保存或重启');
+
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'hot',
+          plan: { changed_fields: [{ key: 'rooms.key_words', label: '房间名称关键字', group: 'backend' }], restart_services: [], unaffected_running: ['database', 'backend'] }
+        };
+      }
+      return { mode: 'hot', rooms_applied_live: true, message: '房间规则已热更新到后端' };
+    };
+    await ctx.cfg.applyConfig('all');
+    await settle();
+    expect(ctx.cfg.msgText).toBe('房间规则已热更新到后端');
+
+    const sentForce: boolean[] = [];
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: { changed_fields: [{ key: 'backend.port', label: '后端端口', group: 'backend' }], restart_services: ['backend', 'rs_server'], unaffected_running: ['database'] }
+        };
+      }
+      sentForce.push(!!b.force);
+      return { mode: 'selective_restart', job_id: b.force ? 79 : 78 };
+    };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, o: RequestInit) => {
+      if (String(url).endsWith('/v1/jobs/78')) {
+        return json({ job: { id: 78, state: 'done', exit_code: 6, message: '后端正在忙', busy_reasons: ['库 7997 正在解析'] } });
+      }
+      return (origFetch as typeof fetch)(url, o);
+    });
+    await ctx.cfg.applyConfig('all');
+    await settle();
+    expect(sentForce).toEqual([false, true]);
+    expect(ctx.cfg.msgText).toBe('设置已应用，仅重启：后端、rs-server');
+  });
+
+  it('applyConfig 遇到 exit_code=6 但 busy_reasons 为空时仍提示原因并支持强制重试，且弹窗期间切站不会误写入新站', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf({ port_be: '8122' }));
+    script['GET /v1/config'] = {};
+
+    const confirmBodies: string[] = [];
+    vi.spyOn(ctx.ui, 'askConfirm').mockImplementation(async (o) => {
+      confirmBodies.push(typeof o === 'string' ? o : String(o?.body || ''));
+      return true;
+    });
+    const sentForce: boolean[] = [];
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: { changed_fields: [{ key: 'backend.port', label: '后端端口', group: 'backend' }], restart_services: ['backend'], unaffected_running: [] }
+        };
+      }
+      sentForce.push(!!b.force);
+      return { mode: 'selective_restart', job_id: b.force ? 89 : 88 };
+    };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, o: RequestInit) => {
+      if (String(url).endsWith('/v1/jobs/88')) {
+        return json({ job: { id: 88, state: 'done', exit_code: 6, message: '后端接口没应答，判断不了是否在写东西', busy_reasons: [] } });
+      }
+      return (origFetch as typeof fetch)(url, o);
+    });
+    await ctx.cfg.applyConfig('backend');
+    await settle();
+    expect(sentForce).toEqual([false, true]);
+    expect(confirmBodies[1]).toContain('后端接口没应答，判断不了是否在写东西');
+
+    calls.length = 0;
+    vi.spyOn(ctx.ui, 'askConfirm').mockImplementationOnce(async () => {
+      ctx.fleet.switchSite('PLANT-B');
+      return true;
+    });
+    await ctx.cfg.applyConfig('backend');
+    await settle();
+    const writes = calls.filter((c) => c === 'POST /v1/config/apply');
+    expect(writes).toHaveLength(1);
+  });
+});

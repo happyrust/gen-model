@@ -1949,41 +1949,120 @@ fn running_task_ids(rows: &[Json]) -> Vec<String> {
         .collect()
 }
 
+fn is_expected_wait_stall_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "queue_paused" | "held_until_real_trigger" | "auto_work_not_armed" | "data_incremental_disabled"
+    )
+}
+
+fn translate_stall_reason(code: &str) -> Cow<'_, str> {
+    match code {
+        "worker_not_alive" => Cow::Borrowed("后台工作线程已停止"),
+        "dispatcher_not_claiming_eligible_row" => Cow::Borrowed("可运行任务未被派发"),
+        "queue_paused" => Cow::Borrowed("增量同步已暂停"),
+        "held_until_real_trigger" => Cow::Borrowed("挂起等待变更触发"),
+        "auto_work_not_armed" => Cow::Borrowed("自动同步未启用"),
+        "data_incremental_disabled" => Cow::Borrowed("数据增量已关闭"),
+        other => match other.strip_prefix("blocked_by_phase:") {
+            Some("meta") => Cow::Borrowed("前置阶段（元数据库）阻塞且无任务在跑"),
+            Some("system") => Cow::Borrowed("前置阶段（系统库）阻塞且无任务在跑"),
+            Some("catalogue") => Cow::Borrowed("前置阶段（目录库）阻塞且无任务在跑"),
+            Some("design") => Cow::Borrowed("前置阶段（设计库）阻塞且无任务在跑"),
+            Some("manifest") => Cow::Borrowed("前置阶段（清单）阻塞且无任务在跑"),
+            Some(phase) => Cow::Owned(format!("前置阶段（{phase}）阻塞且无任务在跑")),
+            None => Cow::Borrowed(other),
+        },
+    }
+}
+
 /// 近 24 小时的失败。`error-log` 连 `batch_park` 和 `queue_stall` 一起给：`batch_park` 跟在某次失败后面，不另算一次；
-/// `queue_stall` 算一次，原因前标「队列停滞」。库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
+/// `queue_stall` 跳过仅含预期等待原因码的历史记录，同一库只保留最新一条真实停滞并标「队列停滞」。
+/// 库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
 /// 失败带上记录的 `id`（Hex 排查按它打开那一条）；队列停滞不是哪一次解析失败，不带。
 fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
     let day = Duration::from_secs(24 * 3600);
-    records
-        .iter()
-        .filter(|r| matches!(r.get("event").str(), None | Some("" | "batch_failure" | "queue_stall")))
-        .map(|r| {
-            let stall = r.get("event").str() == Some("queue_stall");
-            let reason = if stall {
-                [r.get("message"), r.get("reason"), r.get("detail"), r.get("summary")]
-                    .iter()
-                    .map(|v| v.text())
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_else(|| "队列停滞".into())
-            } else {
-                [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into())
-            };
-            let parked = !stall && r.get("park_cause").str().is_some_and(|c| !c.is_empty());
-            let message = if stall {
-                if reason.contains("队列停滞") { reason } else { format!("队列停滞：{reason}") }
-            } else if parked {
-                format!("已停自动重跑：{reason}")
-            } else {
-                reason
-            };
+    let mut rows: Vec<(bool, FailureRow)> = Vec::new();
+    for r in records {
+        if !matches!(r.get("event").str(), None | Some("" | "batch_failure" | "queue_stall")) {
+            continue;
+        }
+        let stall = r.get("event").str() == Some("queue_stall");
+        let reasons: Vec<&str> = if stall {
+            r.get("reasons").arr().iter().filter_map(|v| v.str()).filter(|s| !s.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
+        if stall && !reasons.is_empty() && reasons.iter().all(|code| is_expected_wait_stall_reason(code)) {
+            continue;
+        }
+        let at = parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now);
+        if now.duration_since(at).unwrap_or_default() >= day {
+            continue;
+        }
+        let reason = if stall {
+            [r.get("message"), r.get("reason"), r.get("detail"), r.get("summary")]
+                .iter()
+                .map(|v| v.text())
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let translated: Vec<Cow<'_, str>> = reasons
+                        .iter()
+                        .copied()
+                        .filter(|code| !is_expected_wait_stall_reason(code))
+                        .map(translate_stall_reason)
+                        .collect();
+                    if translated.is_empty() {
+                        "队列停滞".into()
+                    } else {
+                        translated.join("；")
+                    }
+                })
+        } else {
+            [r.get("message"), r.get("error"), r.get("reason")]
+                .iter()
+                .map(|v| v.text())
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| "后端没有给出原因".into())
+        };
+        let parked = !stall && r.get("park_cause").str().is_some_and(|c| !c.is_empty());
+        let message = if stall {
+            if reason.contains("队列停滞") { reason } else { format!("队列停滞：{reason}") }
+        } else if parked {
+            format!("已停自动重跑：{reason}")
+        } else {
+            reason
+        };
+        rows.push((
+            stall,
             FailureRow {
-                at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
+                at,
                 dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
                 message,
                 id: if stall { None } else { r.get("id").str().filter(|s| !s.is_empty()).map(str::to_string) },
-            }
-        })
-        .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
+            },
+        ));
+    }
+
+    let mut latest_stall_idx: HashMap<u32, (usize, SystemTime)> = HashMap::new();
+    for (idx, (stall, row)) in rows.iter().enumerate() {
+        if !*stall {
+            continue;
+        }
+        latest_stall_idx
+            .entry(row.dbnum)
+            .and_modify(|best| {
+                if row.at > best.1 {
+                    *best = (idx, row.at);
+                }
+            })
+            .or_insert((idx, row.at));
+    }
+
+    rows.into_iter()
+        .enumerate()
+        .filter(|(idx, (stall, row))| !*stall || latest_stall_idx.get(&row.dbnum).is_some_and(|(best_idx, _)| best_idx == idx))
+        .map(|(_, (_, row))| row)
         .collect()
 }
 
@@ -2908,6 +2987,35 @@ mod tests {
         assert_eq!(
             rows.iter().map(|r| (r.dbnum, r.id.as_deref())).collect::<Vec<_>>(),
             vec![(30999, None), (5100, Some("bf-20261120T161934.123-5100-1")), (8000, None), (7334, None)]
+        );
+    }
+
+    #[test]
+    fn failure_rows_filters_expected_wait_stalls_translates_reasons_and_dedups_per_dbnum() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"queue_stall","at":"2026-12-10T12:45:00+08:00","dbnum":30525,"reasons":["queue_paused"]},
+                {"event":"queue_stall","at":"2026-12-10T12:40:00+08:00","dbnum":30511,"reasons":["held_until_real_trigger"]},
+                {"event":"queue_stall","at":"2026-12-10T12:35:00+08:00","dbnum":30512,"reasons":["auto_work_not_armed","data_incremental_disabled"]},
+                {"event":"queue_stall","at":"2026-12-10T12:30:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:25:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:20:00+08:00","dbnum":8191,"reasons":["worker_not_alive"]},
+                {"event":"queue_stall","at":"2026-12-10T12:28:00+08:00","dbnum":8191,"reasons":["dispatcher_not_claiming_eligible_row"]},
+                {"event":"batch_failure","at":"2026-12-10T12:15:00+08:00","dbnum":8000,"reason":"解析失败 2"},
+                {"event":"batch_failure","at":"2026-12-10T12:10:00+08:00","dbnum":8000,"reason":"解析失败 1"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-12-10T13:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(
+            rows.iter().map(|r| (r.dbnum, r.message.as_str())).collect::<Vec<_>>(),
+            vec![
+                (30999, "队列停滞：前置阶段（目录库）阻塞且无任务在跑"),
+                (8191, "队列停滞：可运行任务未被派发"),
+                (8000, "解析失败 2"),
+                (8000, "解析失败 1"),
+            ]
         );
     }
 

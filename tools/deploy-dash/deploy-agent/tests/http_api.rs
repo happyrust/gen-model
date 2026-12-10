@@ -2214,3 +2214,119 @@ async fn rule_check_overview_real_site_respects_first_run_offline_and_live_backe
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_apply_dry_run_selective_restart_hot_rooms_and_no_change() {
+    let no_snap_root = temp_root("cfgapply-nosnap");
+    let no_snap_h = start_agent(test_config(&no_snap_root), Box::new(ScriptedBackend(Script::default()))).await.unwrap();
+    let no_snap_addr = no_snap_h.local_addr();
+    let no_snap_dry = post(no_snap_addr, proto::paths::CONFIG_APPLY, r#"{"rs_server":19098,"dry_run":true}"#).await;
+    assert_eq!((no_snap_dry.status, no_snap_dry.error()), (409, "services_running".to_string()), "{}", no_snap_dry.body);
+    let no_snap_apply = post(no_snap_addr, proto::paths::CONFIG_APPLY, r#"{"rs_server":19098,"confirm":true}"#).await;
+    assert_eq!((no_snap_apply.status, no_snap_apply.error()), (409, "services_running".to_string()), "{}", no_snap_apply.body);
+    no_snap_h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&no_snap_root);
+
+    let root = temp_root("cfgapply-scripted");
+    let (h, script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+
+    let info: proto::AgentInfo = get(addr, proto::paths::INFO).await.json();
+    assert!(info.caps.iter().any(|c| c == proto::CAP_CONFIG_APPLY), "{:?}", info.caps);
+
+    let method_not_allowed = get(addr, proto::paths::CONFIG_APPLY).await;
+    assert_eq!(method_not_allowed.status, 405, "{}", method_not_allowed.body);
+
+    std::fs::create_dir_all(root.join("work/backend")).unwrap();
+    std::fs::create_dir_all(root.join("work/rs-server")).unwrap();
+    std::fs::write(
+        root.join("stack.toml"),
+        "[project]\ne3d_root = \"D:/AVEVA\"\nname = \"PLANT-A\"\ncode = 9001\ne3d_version = \"e3d31\"\nmdb = \"ALL\"\n[database]\nport = 8009\n[backend]\nport = 8022\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("work/backend/DbOption.toml"), "v_port = 8009\nroom_enabled = true\nroom_key_word = [\"-RM\"]\n").unwrap();
+    std::fs::write(root.join("work/rs-server/DbOption.toml"), "server_release_ip = \"0.0.0.0:9098\"\n").unwrap();
+
+    let stopped = stack_state(false);
+    script.push(BackendEvent::Snapshot(Box::new(stopped)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let proj_no_confirm = post(addr, proto::paths::CONFIG_APPLY, r#"{"project":{"mdb":"PIPING"},"confirm":false}"#).await;
+    assert_eq!((proj_no_confirm.status, proj_no_confirm.error()), (409, "confirm_required".to_string()), "{}", proj_no_confirm.body);
+
+    let mut all_up = stack_state(true);
+    for (i, port) in [8009u16, 8022, 9098, 3100].into_iter().enumerate() {
+        all_up.services[i].state = SvcState::Ok;
+        all_up.services[i].pid = 4000 + port as u32;
+        all_up.services[i].ours = true;
+    }
+    script.push(BackendEvent::Snapshot(Box::new(all_up)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let rs_patch = r#"{"rs_server":19098,"rs_plat_url":"http://10.0.0.10:8080","dry_run":true}"#;
+    let dry_r = post(addr, proto::paths::CONFIG_APPLY, rs_patch).await;
+    assert_eq!(dry_r.status, 200, "{}", dry_r.body);
+    let dry: proto::ConfigApplyResponse = dry_r.json();
+    assert!(dry.dry_run);
+    assert_eq!(dry.mode, proto::ConfigApplyMode::SelectiveRestart);
+    assert_eq!(dry.plan.restart_services, vec![SvcName::RsServer]);
+    assert_eq!(dry.plan.unaffected_running, vec![SvcName::Database, SvcName::Backend, SvcName::Frontend]);
+    assert!(dry.job_id.is_none());
+    let jobs_before: proto::JobList = get(addr, "/v1/jobs?limit=20").await.json();
+    assert!(jobs_before.jobs.is_empty());
+
+    let no_chg = post(addr, proto::paths::CONFIG_APPLY, r#"{"rs_server":9098,"dry_run":false}"#).await;
+    assert_eq!(no_chg.status, 200, "{}", no_chg.body);
+    assert_eq!(no_chg.json::<proto::ConfigApplyResponse>().mode, proto::ConfigApplyMode::NoChange);
+
+    let no_conf = post(addr, proto::paths::CONFIG_APPLY, r#"{"rs_server":19098,"confirm":false}"#).await;
+    assert_eq!((no_conf.status, no_conf.error()), (409, "confirm_required".to_string()), "{}", no_conf.body);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let be_port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":true}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    std::fs::write(
+        root.join("stack.toml"),
+        format!("[project]\ne3d_root = \"D:/AVEVA\"\nname = \"PLANT-A\"\ncode = 9001\ne3d_version = \"e3d31\"\nmdb = \"ALL\"\n[database]\nport = 8009\n[backend]\nport = {be_port}\n[rs_server]\nport = 9098\n[frontend]\nport = 3100\n"),
+    )
+    .unwrap();
+    let mut snap = stack_state(true);
+    snap.services[1].port = be_port;
+    script.push(BackendEvent::Snapshot(Box::new(snap)));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let rooms_r = post(addr, proto::paths::CONFIG_APPLY, r#"{"rooms":{"key_words":["-R-"]},"confirm":true}"#).await;
+    assert_eq!(rooms_r.status, 200, "{}", rooms_r.body);
+    let rooms_resp: proto::ConfigApplyResponse = rooms_r.json();
+    assert_eq!(rooms_resp.mode, proto::ConfigApplyMode::Hot);
+    assert!(rooms_resp.rooms_applied_live);
+    assert!(rooms_resp.job_id.is_none());
+    assert!(std::fs::read_to_string(root.join("work/backend/DbOption.toml")).unwrap().contains("-R-"));
+    srv.abort();
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let mock_root = temp_root("cfgapply-mock");
+    let mh = start_mock(&mock_root, FixtureName::RunningHealthy).await;
+    let maddr = mh.local_addr();
+    let apply_r = post(maddr, proto::paths::CONFIG_APPLY, r#"{"rs_server":19098,"confirm":true}"#).await;
+    assert_eq!(apply_r.status, 202, "{}", apply_r.body);
+    let applied: proto::ConfigApplyResponse = apply_r.json();
+    assert_eq!(applied.mode, proto::ConfigApplyMode::SelectiveRestart);
+    assert_eq!(applied.plan.restart_services, vec![SvcName::RsServer]);
+    assert_eq!(applied.plan.unaffected_running, vec![SvcName::Database, SvcName::Backend, SvcName::Frontend]);
+    let jid = applied.job_id.expect("应返回重启任务 ID");
+    let done = wait_job(maddr, jid, 8).await;
+    assert_eq!(done.job.exit_code, Some(0));
+    assert!(done.job.label.contains("rs-server") && !done.job.label.contains("数据库") && !done.job.label.contains("后端"));
+    mh.shutdown().await;
+    let _ = std::fs::remove_dir_all(&mock_root);
+}

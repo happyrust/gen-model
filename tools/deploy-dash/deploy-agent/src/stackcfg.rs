@@ -121,7 +121,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         .collect();
     let db_sec = section("database");
     let db_host = db_sec.map(|s| text(s.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
+    let db_host = if db_host.is_empty() { "127.0.0.1".to_string() } else { db_host };
     let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
     let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let be_work_dbopt = section("backend")
@@ -817,7 +817,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
     }
     let db_host = match u.database_host.as_deref().map(str::trim) {
-        Some("") => Some(crate::server::default_local_ip()),
+        Some("") => Some("127.0.0.1".to_string()),
         Some(h) => {
             check_toml_host("database.host", h)?;
             Some(h.to_string())
@@ -1328,7 +1328,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
 
     let db_sec = sec("database");
     let db_host = db_sec.map(|d| text(d.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
+    let db_host = if db_host.is_empty() { "127.0.0.1".to_string() } else { db_host };
     check_toml_host("database.host", &db_host)?;
     let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
     if !db_user.is_empty() {

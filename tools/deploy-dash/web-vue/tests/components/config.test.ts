@@ -12,6 +12,7 @@ import { nextTick, watch } from 'vue';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SVC_ORDER } from '../../src/domain/status.js';
 import { CFG_GROUPS, useConfigStore } from '../../src/stores/configStore';
+import { useFleetStore } from '../../src/stores/fleetStore';
 import { useRoomsStore } from '../../src/stores/roomsStore';
 import { useUiStore } from '../../src/stores/uiStore';
 import ConfigView from '../../src/views/config/ConfigView.vue';
@@ -322,5 +323,20 @@ describe('工程名锁', () => {
     expect([v('cfg-port-db'), v('cfg-port-be'), v('cfg-port-rs'), v('cfg-port-fe'), v('cfg-loopback'), v('cfg-db-pass'), el(ctx.w, '#cfg-db-pass').getAttribute('placeholder'), v('cfg-version'), v('cfg-mdb'),
       ctx.w.findAll('#cfg-version option').map((o) => o.attributes('value')).join(' ')].join('|'))
       .toBe('8109|8122|9198|3200|true||已设置（留空保留原密码）|e3d33|ALL|e3d31 e3d210 e3d33');
+  });
+
+  it('热更新按钮与各组应用按钮按能力呈现，且不污染 #cfg-state-* 状态文本', async () => {
+    const fleet = useFleetStore();
+    fleet.agentInfo = { schema: 1, caps: [] };
+    await nextTick();
+    expect(ctx.w.find('#btn-save-apply').exists()).toBe(false);
+
+    fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    await nextTick();
+    expect(ctx.w.find('#btn-save-apply').exists()).toBe(true);
+    for (const g of CFG_GROUPS) {
+      expect(ctx.w.find(`#btn-cfg-apply-${g}`).exists()).toBe(true);
+    }
+    expect(ctx.w.find('#cfg-state-rs_server').text()).not.toContain('应用本组');
   });
 });
