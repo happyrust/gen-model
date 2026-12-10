@@ -9144,6 +9144,9 @@ function recentFails(js) {
 	};
 	return fails.slice().sort((a, b) => at(b) - at(a));
 }
+function canOpenFailureHex(dbnum, message) {
+	return dbnum > 0 && !String(message || "").startsWith("队列停滞");
+}
 function svcBusyWord(s, job) {
 	if (!job || s.enabled === false || s.state === "disabled") return "";
 	if (job.service) {
@@ -56503,12 +56506,17 @@ var FailListPop_default = defineComponent({
 		const hex = useHexStore();
 		const st = status.lastStatus;
 		const fails = recentFails(st && st.jobs_summary);
-		const rows = fails.map((f) => ({
-			dbnum: typeof f.dbnum === "number" && f.dbnum > 0 ? f.dbnum : Number(f.dbnum) || 0,
-			failureId: typeof f.id === "string" ? f.id : "",
-			head: `${fmtShortTime(f.at)}　库 ${f.dbnum == null ? "" : f.dbnum}`,
-			message: f.message || ""
-		}));
+		const rows = fails.map((f) => {
+			const dbnum = typeof f.dbnum === "number" && f.dbnum > 0 ? f.dbnum : Number(f.dbnum) || 0;
+			const message = f.message || "";
+			return {
+				dbnum,
+				failureId: typeof f.id === "string" ? f.id : "",
+				canHex: canOpenFailureHex(dbnum, message),
+				head: `${fmtShortTime(f.at)}　库 ${f.dbnum == null ? "" : f.dbnum}`,
+				message
+			};
+		});
 		const ops = st && st.urls && safeUrl(st.urls.ops, fleet.origin) || "";
 		const toQueue = ui.curView !== "queue";
 		function openRowHex(dbnum, msg, failureId) {
@@ -56533,7 +56541,7 @@ var FailListPop_default = defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "x",
 						cls: "sm"
-					}), createBaseVNode("span", _hoisted_2$19, [createBaseVNode("span", null, [createTextVNode(toDisplayString(r.head) + " ", 1), r.dbnum > 0 ? (openBlock(), createElementBlock("button", {
+					}), createBaseVNode("span", _hoisted_2$19, [createBaseVNode("span", null, [createTextVNode(toDisplayString(r.head) + " ", 1), r.canHex ? (openBlock(), createElementBlock("button", {
 						key: 0,
 						type: "button",
 						class: "link-btn",
@@ -57490,19 +57498,24 @@ var EssentialDetailPop_default = defineComponent({
 			return `进度：${cnt.total} 个必备库已入库 ${cnt.reached} 个` + (cnt.failed > 0 ? `，失败跳过 ${cnt.failed} 个` : "");
 		});
 		const fails = computed$2(() => recentFails(st.value && st.value.jobs_summary));
-		const failRows = computed$2(() => fails.value.slice(0, 6).map((f) => ({
-			dbnum: typeof f.dbnum === "number" && f.dbnum > 0 ? f.dbnum : Number(f.dbnum) || 0,
-			failureId: typeof f.id === "string" ? f.id : "",
-			head: `${fmtShortTime(f.at)}　库 ${f.dbnum == null ? "" : f.dbnum}`,
-			message: f.message || ""
-		})));
+		const failRows = computed$2(() => fails.value.slice(0, 6).map((f) => {
+			const dbnum = typeof f.dbnum === "number" && f.dbnum > 0 ? f.dbnum : Number(f.dbnum) || 0;
+			const message = f.message || "";
+			return {
+				dbnum,
+				failureId: typeof f.id === "string" ? f.id : "",
+				canHex: canOpenFailureHex(dbnum, message),
+				head: `${fmtShortTime(f.at)}　库 ${f.dbnum == null ? "" : f.dbnum}`,
+				message
+			};
+		}));
 		const reasonDbnum = computed$2(() => extractDbnumFromReason(reason.value) || 0);
 		const targetRow = computed$2(() => {
 			if (reasonDbnum.value > 0) {
 				const exact = failRows.value.filter((r) => r.dbnum === reasonDbnum.value);
-				return exact.find((r) => !!r.failureId) || exact[0] || null;
+				return exact.find((r) => !!r.failureId) || exact.find((r) => r.canHex) || exact[0] || null;
 			}
-			return failRows.value.find((r) => r.dbnum > 0) || null;
+			return failRows.value.find((r) => r.canHex) || failRows.value.find((r) => r.dbnum > 0) || null;
 		});
 		const targetDbnum = computed$2(() => reasonDbnum.value || targetRow.value?.dbnum || 0);
 		const targetFailReason = computed$2(() => targetRow.value?.message || reason.value);
@@ -57554,7 +57567,7 @@ var EssentialDetailPop_default = defineComponent({
 						}, [createVNode(AppIcon_default, {
 							name: "x",
 							cls: "sm"
-						}), createBaseVNode("span", _hoisted_5$12, [createBaseVNode("span", null, [createTextVNode(toDisplayString(r.head) + " ", 1), r.dbnum > 0 ? (openBlock(), createElementBlock("button", {
+						}), createBaseVNode("span", _hoisted_5$12, [createBaseVNode("span", null, [createTextVNode(toDisplayString(r.head) + " ", 1), r.canHex ? (openBlock(), createElementBlock("button", {
 							key: 0,
 							type: "button",
 							class: "link-btn",

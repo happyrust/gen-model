@@ -293,6 +293,11 @@ export function recentFails(js) {
   return fails.slice().sort((a, b) => at(b) - at(a));
 }
 
+// 队列停滞告警不是二进制文件解析失败，不显示「查看 Hex」入口；老后端批次失败记录即便没有 failureId 仍保留。
+export function canOpenFailureHex(dbnum, message) {
+  return dbnum > 0 && !String(message || '').startsWith('队列停滞');
+}
+
 // —— 服务表 ——
 export function svcBusyWord(s, job) {
   if (!job || s.enabled === false || s.state === 'disabled') return '';
