@@ -300,7 +300,7 @@ pub const GEN_MODEL_READ_MODULES: [&str; 9] = [
     "src/room/read_through.rs",
     "src/model_domain/structural_connection.rs",
     "src/model_domain/cable_endpoint.rs",
-    "src/fast_model/window_root_plan.rs",
+    "src/model/window_root_plan.rs",
     "src/model_domain/rigid_motion.rs",
 ];
 
@@ -2321,7 +2321,7 @@ mod tests {
     /// 它是在**设计元素**上读的，所以进第二票（`generation_read_set.json` 的
     #[test]
     fn a_support_whose_component_reference_alone_changed_is_not_let_through_the_metadata_gate() {
-        use crate::fast_model::window_root_plan::{
+        use crate::model::window_root_plan::{
             change_is_metadata_only, change_metadata_tier, metadata_only_change_seeds_no_root,
         };
         assert_eq!(raw_dchc_code("COMPRE"), Some(0));
@@ -2437,7 +2437,7 @@ mod tests {
         assert_eq!(mixed.effects, vec![AttributeEffect::DataOnly]);
         assert_eq!(classify_operation_impact(&modified_operation_with_attrs(&["NAME", "DIR"])), OperationImpact::Regen);
         assert_eq!(metadata_only_tier(["NAME", "DUTY"]), Some(NoModelTier::UnreadAttribute));
-        let gate = include_str!("../fast_model/window_root_plan.rs");
+        let gate = include_str!("../model/window_root_plan.rs");
         assert!(gate.contains("model_impact::metadata_only_tier"), "元数据门必须共用 metadata_only_tier");
         assert!(gate.contains("model_impact::attribute_is_metadata_only"), "元数据门文档必须指回 attribute_is_metadata_only");
     }

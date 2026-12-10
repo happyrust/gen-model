@@ -1042,7 +1042,7 @@ pub async fn nearest_clearance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::model_memory_store::ModelMemoryStore;
+    use crate::model::memory_store::ModelMemoryStore;
     use crate::spatial::centerline::CenterlineSegment;
     use crate::spatial::state::SpatialTreeState;
     use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};

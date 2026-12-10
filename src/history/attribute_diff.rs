@@ -15,7 +15,7 @@ use crate::model_domain::model_impact::OperationImpact;
 use crate::history::attribute_history::{
     AttributeChange, MemberChanges, changed_count, diff_attribute_tables, diff_members, read_side,
 };
-use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::model::service::E3dModelService;
 use crate::history::element_versions::{ SessionSets, impact_of, modified_impact, resolve_unit_root, };
 use crate::history::historical_model::source_service;
 use crate::history::unit_versions::{UnitVersionImpact, UnitVersionsError};

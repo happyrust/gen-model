@@ -173,7 +173,7 @@ impl RealtimeCalculator for ServiceCalculator {
             Err(error) => return Err(compute_error(error, dbnum, unit, sesno)),
         };
 
-        let projection = crate::fast_model::e3d_model_service::project_historical_records(
+        let projection = crate::model::service::project_historical_records(
             dbnum,
             sesno,
             snapshot.elements,
@@ -185,7 +185,7 @@ impl RealtimeCalculator for ServiceCalculator {
             Ok(projection) => projection,
             Err(error) => {
                 if error
-                    .downcast_ref::<crate::fast_model::e3d_model_service::HistoricalProjectionCancelled>()
+                    .downcast_ref::<crate::model::service::HistoricalProjectionCancelled>()
                     .is_some()
                 {
                     return Err(RealtimeError::cancelled());
@@ -228,13 +228,13 @@ impl RealtimeCalculator for ServiceCalculator {
 }
 
 fn compute_error(
-    error: crate::fast_model::e3d_model_service::RealtimeComputeError,
+    error: crate::model::service::RealtimeComputeError,
     dbnum: u32,
     unit: e3d_io::refno::RefNo,
     sesno: u32,
 ) -> RealtimeError {
-    use crate::fast_model::e3d_model_service::RealtimeComputeError;
-    use crate::fast_model::source_inputs::SnapshotSourceError;
+    use crate::model::service::RealtimeComputeError;
+    use crate::model::source_inputs::SnapshotSourceError;
     match error {
         RealtimeComputeError::Stopped { stop, .. } => match stop {
             e3d_model::pipeline::Stop::Cancelled => RealtimeError::cancelled(),

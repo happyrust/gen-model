@@ -78,7 +78,7 @@ async fn read_room_memberships(
 ///    在进程里）——rocksdb 形态下冷重启后一条 ACK 都没有，而库里的边还在。
 /// 2. **库上的整库对齐承诺**（ADR-073 D14）：`dbnum_watermark.model_room_generation` ——「这个库的
 /// 的 `.mesh` 暂时读不出（→ g2）、期间 `/model/ensure` 按 g2 生成了这根、`.mesh` 恢复（→ g1）：库上 g1 == 常驻 g1，
-/// （`model_db_adapter::align_room_acks_along_chain`），所以「ACK ≠ 常驻」在库上与常驻同代时只剩「盖章之后另一代写的」
+/// （`model::db_adapter::align_room_acks_along_chain`），所以「ACK ≠ 常驻」在库上与常驻同代时只剩「盖章之后另一代写的」
 /// 一种含义——第 2 层替不了它，回 `not_computed`，下一个任务的空段定向（`room::recompute::scope_for_task`）点名重算它。
 fn room_calculation_status(
     memberships: usize,
@@ -111,8 +111,8 @@ fn room_calculation_status(
     let Some(root) = generation_root else {
         return "not_computed";
     };
-    let ack = crate::fast_model::model_memory_store::ModelMemoryStore::global().publication_ack(
-        crate::fast_model::model_memory_store::ProjectionScope::Current,
+    let ack = crate::model::memory_store::ModelMemoryStore::global().publication_ack(
+        crate::model::memory_store::ProjectionScope::Current,
         root,
     );
     let process_ack = match ack {
@@ -832,9 +832,9 @@ impl QueryService {
     async fn spatial_bounds(&self, args: BoundsArgs) -> Result<Value, QueryError> {
         let refno = parsed_model_refno(&args.refno)?;
         let source_root = crate::model_domain::generation_root::refno_to_e3d(refno);
-        let overlay_present = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+        let overlay_present = crate::model::memory_store::ModelMemoryStore::global()
             .receipt(
-                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                crate::model::memory_store::ProjectionScope::Current,
                 source_root,
             )
             .is_some();
@@ -844,7 +844,7 @@ impl QueryService {
         {
             true
         } else if args.scope == BoundsScope::Subtree {
-            let dbnum = crate::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
+            let dbnum = crate::model::service::E3dModelService::dbnum_for_roots(
                 std::slice::from_ref(&args.refno),
             )
             .await
@@ -858,10 +858,10 @@ impl QueryService {
         };
         if memory_projection {
             let source = source_root;
-            let target = crate::fast_model::model_memory_store::packed_refno(source);
-            let records = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+            let target = crate::model::memory_store::packed_refno(source);
+            let records = crate::model::memory_store::ModelMemoryStore::global()
                 .records_of_root(
-                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    crate::model::memory_store::ProjectionScope::Current,
                     source,
                 )
                 .into_iter()
@@ -919,7 +919,7 @@ impl QueryService {
         let (published_version, stale, publication_status) =
             Self::published_derivation_status(None).await?;
         if args.scope == BoundsScope::Subtree {
-            let records = crate::fast_model::model_record_reader::records_of_root(&SUL_DB, refno)
+            let records = crate::model::record_reader::records_of_root(&SUL_DB, refno)
                 .await
                 .map_err(db_error)?;
             let bounds =

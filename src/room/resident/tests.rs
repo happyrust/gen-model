@@ -1575,8 +1575,8 @@ fn resident_room_model_exposes_room_dbnums_and_per_dbnum_map() {
 #[test]
 fn panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss() {
     use aios_e3d_record::frozen_source::FrozenSource;
-    use crate::fast_model::model_artifact;
-    use crate::fast_model::model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, };
+    use crate::model::artifact;
+    use crate::model::memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, };
     use e3d_io::refno::RefNo;
     use e3d_model::elmodl::GeometryId;
     let dir = tempfile::tempdir().unwrap();
@@ -1625,7 +1625,7 @@ fn panel_preload_plan_skips_service_on_full_cache_hit_and_falls_back_on_miss() {
         )),
         ..Default::default()
     };
-    model_artifact::store(&cache_dir, &target_hash_hit, root_hit, &commit).unwrap();
+    artifact::store(&cache_dir, &target_hash_hit, root_hit, &commit).unwrap();
     let mut by_file = BTreeMap::from([(7001, BTreeSet::from([panel_hit])), (7002, BTreeSet::from([panel_miss])),]);
     let mut hashed_dbnums = Vec::new();
     let dep_tokens = vec![token_hit.clone(), token_miss.clone(), token_unused.clone()];
@@ -1911,7 +1911,7 @@ fn both_panel_artifact_lookups_are_gated_by_the_load_policy() {
 
     let plan = function_body(source, "fn plan_panel_preload_entries<FHash>(");
     assert!(plan.contains("let reads_cache = policy.reads_cache();"), "读不读缓存只问装载策略这一句");
-    let lookup = "model_artifact::load(";
+    let lookup = "artifact::load(";
     assert_eq!(plan.matches(lookup).count(), 2, "面板工件只有两次查找（版本键、内容签名键）；多出一次就要回答它过不过装载策略");
     let version_pass = plan.split_once("let first_pass").expect("版本键查找").1.split_once(".collect();").expect("版本键查找收尾").0;
     assert!(version_pass.contains("reads_cache") && version_pass.contains(lookup), "版本键查找必须过 reads_cache");
@@ -1919,7 +1919,7 @@ fn both_panel_artifact_lookups_are_gated_by_the_load_policy() {
     assert_eq!(plan.matches(gate).count(), 1, "内容签名键二查整段由这一句守着");
     assert!(plan.find(gate).expect("二查的入口") < plan.rfind(lookup).expect("二查里的查找"), "内容签名键查找在 reads_cache 守着的那一段里");
     let preload = function_body(source, "async fn preload_panel_projection(");
-    assert_eq!(preload.matches("model_artifact::store(").count(), 2);
+    assert_eq!(preload.matches("artifact::store(").count(), 2);
     assert!(!preload.contains("reads_cache"), "全部重新生成只跳过读取，写回不看策略");
 }
 

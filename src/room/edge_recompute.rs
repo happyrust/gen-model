@@ -1,5 +1,5 @@
 //! 房间计算器冻结、跨库/定向房间边重算与房间代号 ACK 对齐（ADR-073 D12 / D13）。
-//! 从 [`crate::fast_model::model_db_adapter`] 剥离，使模型落库适配器聚焦几何记录持久化。
+//! 从 [`crate::model::db_adapter`] 剥离，使模型落库适配器聚焦几何记录持久化。
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -8,10 +8,10 @@ use anyhow::Context;
 use e3d_io::refno::RefNo;
 
 use crate::model_domain::generation_root::refno_from_e3d;
-use crate::fast_model::model_db_adapter::{
+use crate::model::db_adapter::{
     PersistTarget, commit_publication_transaction, pack_publication_transactions,
 };
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 
 /// 任务开工时冻一份房间计算器（ADR-073 D1，硬约束：预加载房间模型只能是开工时冻结的不可变引用，
 /// 任务期间不换代）。`Ok(None)` 只表示房间归属开关已关闭；开关开启但常驻模型
@@ -203,7 +203,7 @@ pub(crate) fn render_recalc_panel_topology_statements(
 /// 进 `failed`，同批其余根照常。提交全过后把这些根 ACK 的 `room_generation` 对齐到本台计算器
 /// （只改这一格，几何身份不动），`e3d.room.lookup` 对它们重新回 `ready`。
 /// 本库全部根（`None` = 枚举不出来，只算投影）；其中投影里没有回执的，逐根经
-/// `model_record_reader::durable_records_of_root` 读回库上的 `inst_relate` / `tubi_relate` 行、折成
+/// `model::record_reader::durable_records_of_root` 读回库上的 `inst_relate` / `tubi_relate` 行、折成
 /// `room::model::durable_room_inputs`，走**同一个** `calculate_for_root` / `render_root_room_edges`：
 /// 作答（调用方按 `WholeLibrary` 盖上）。回读一根失败（库读不出）整轮 `Err`，与写库失败同一处置。
 /// 落库；同库别的根（`/model/ensure` 按需生成的）可能仍在 write-behind 队列里，两边对同一构件都是
@@ -312,7 +312,7 @@ pub async fn recompute_dbnum_room_edges(
     let mut durable_read = Duration::ZERO;
     for root in &durable {
         let read_started = Instant::now();
-        let rows = crate::fast_model::model_record_reader::durable_records_of_root(
+        let rows = crate::model::record_reader::durable_records_of_root(
             target.db(),
             refno_from_e3d(*root),
         )

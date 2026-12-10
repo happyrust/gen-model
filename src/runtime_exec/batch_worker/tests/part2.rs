@@ -995,7 +995,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::runtime_exec::table_parity::{fresh_mem_db, init_schema_on};
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{commit_task_end_on};
-    use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+    use crate::model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
     use DataFailureBooking::{Clear, Record, Untouched};
     use e3d_attlib::db1_hash;
     use e3d_io::db_element::{DbFilePin, DbSet};
@@ -1417,8 +1417,8 @@ fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chas
 #[test]
 fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() {
     use crate::runtime_exec::increment_host::{BatchIntent, DataPhase, FrozenBatch, RegenRoot};
-    use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
+    use crate::model::service::{ModelFileTarget, ModelTarget};
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
     use e3d_io::refno::RefNo;
 
     let dbnum = 9808;

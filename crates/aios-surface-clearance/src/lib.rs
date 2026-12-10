@@ -1388,7 +1388,7 @@ fn row_to_leaf(row: &serde_json::Value, tube: bool) -> Option<LeafRow> {
     Some(LeafRow { key, refno, noun, world_trans, insts, model_sesno, placement_fingerprint, })
 }
 
-/// 打包成 `anc` 数组里的那个整数（与 `model_memory_store::packed_refno` 同一口径）。
+/// 打包成 `anc` 数组里的那个整数（与 `model::memory_store::packed_refno` 同一口径）。
 fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
 /// 一个构件（含全部后代）在模型面上的叶子行：`inst_relate` + `tubi_relate` 各一句 `anc CONTAINS`，

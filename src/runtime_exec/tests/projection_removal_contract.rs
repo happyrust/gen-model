@@ -16,13 +16,13 @@ use super::manual_update::generation_root_lock;
 use super::mesh_purge::ClearGeometry;
 use super::on_demand_model::ModelGenerationInProgress;
 use super::projection_removal::{RemovalReport, RemovalRequest, TombstoneSink, remove_subtree};
-use crate::fast_model::e3d_mesh_store::geometry_record_id;
-use crate::fast_model::e3d_model_service::{lock_db_generation, try_lock_db_generation};
-use crate::fast_model::model_memory_store::{
+use crate::model::mesh_store::geometry_record_id;
+use crate::model::service::{lock_db_generation, try_lock_db_generation};
+use crate::model::memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
     RootReceipt, packed_refno,
 };
-use crate::fast_model::model_record_reader::overlay_records_under_node;
+use crate::model::record_reader::overlay_records_under_node;
 
 /// 投影是进程级单例，别的用例也在用：测完把这几根从里面摘掉。
 struct RetireOnDrop(Vec<RefNo>);

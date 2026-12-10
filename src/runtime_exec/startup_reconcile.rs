@@ -17,7 +17,7 @@ use crate::runtime_exec::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
     StartupReconcile,
 };
-use crate::fast_model::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
+use crate::model::coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
 pub(crate) use aios_increment::reconcile::{
     StartupModelRecoveryPlan, startup_model_recovery_plan,
@@ -138,7 +138,7 @@ use super::generator_reconcile::current_mdb_design_dbnums;
 
 /// 启动复核为一个落后的库取右端时的三种结局（09-04 审核 #7）。
 enum StartupTargetLookup {
-    Found(crate::fast_model::model_source::SourceVersion),
+    Found(crate::model::source::SourceVersion),
     /// 这个 dbnum 不在当前 MDB：没有文件可核，只能点名——它**不是**「这次没确认」。
     NotInMdb,
     /// 成员名单读不到、stat 失败、解会话失败：这一轮没确认。
@@ -236,7 +236,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     if !catalogue_behind_out_of_scope.is_empty() {
         println!(
             "{}",
-            crate::fast_model::model_coverage::behind_out_of_scope_line(
+            crate::model::coverage::behind_out_of_scope_line(
                 &catalogue_behind_out_of_scope
             )
         );
@@ -356,11 +356,11 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         };
         // 先问「在不在当前 MDB」，再问「文件最新是哪一版」：两句失败的含义不同（#7），
         let source = match tokio::task::spawn_blocking(move || {
-            match crate::fast_model::model_source::source_file_lookup(dbnum) {
+            match crate::model::source::source_file_lookup(dbnum) {
                 Ok(None) => StartupTargetLookup::NotInMdb,
                 Err(error) => StartupTargetLookup::Unreadable(error),
                 Ok(Some(_)) => {
-                    match crate::fast_model::model_source::latest_source_version(dbnum) {
+                    match crate::model::source::latest_source_version(dbnum) {
                         Ok(target) => StartupTargetLookup::Found(target),
                         Err(error) => StartupTargetLookup::Unreadable(error),
                     }
@@ -437,7 +437,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
-    for line in crate::fast_model::cross_db_handoff::replay_pending_handoffs(
+    for line in crate::model::cross_db_handoff::replay_pending_handoffs(
         increment, "startup", false, None,
     )
     .await
@@ -626,7 +626,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
         // 文件身份与启动核对同一把尺：MDB 声明文件 + 它的最新会话。读不到这一库只跳过
         // （按「本轮未确认」），不中止整拍。
         let source = match tokio::task::spawn_blocking(move || {
-            crate::fast_model::model_source::latest_source_version(dbnum)
+            crate::model::source::latest_source_version(dbnum)
         })
         .await
         {
@@ -700,7 +700,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if enqueued > 0 {
         increment.wake();
     }
-    let _ = crate::fast_model::cross_db_handoff::replay_pending_handoffs(
+    let _ = crate::model::cross_db_handoff::replay_pending_handoffs(
         increment, "catch_up", true, only,
     )
     .await;

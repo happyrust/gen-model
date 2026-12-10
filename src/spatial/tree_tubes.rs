@@ -12,8 +12,8 @@ use parry3d::bounding_volume::Aabb;
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectedGeometry, ProjectionScope};
-use crate::fast_model::model_record_reader::{DurableTubeRow, durable_tube_rows_of_branches};
+use crate::model::memory_store::{ModelMemoryStore, ProjectedGeometry, ProjectionScope};
+use crate::model::record_reader::{DurableTubeRow, durable_tube_rows_of_branches};
 
 /// 一段直管在树里用到的全部：身份四元组 + 世界盒 + 长度 + 告警。
 #[derive(Debug, Clone, PartialEq)]
@@ -128,7 +128,7 @@ pub async fn load_tube_records(roots: &[RefU64]) -> anyhow::Result<HashMap<RefU6
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::model_memory_store::{
+    use crate::model::memory_store::{
         ProjectedShape, ProjectedTube, ProjectionCommit, RootReceipt, packed_refno,
     };
     use e3d_io::refno::RefNo;

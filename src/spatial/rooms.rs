@@ -364,7 +364,7 @@ fn resolve_members_in_memory(
         .iter()
         .map(|refno| refno.0 as i64)
         .collect::<BTreeSet<i64>>();
-    let records = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+    let records = crate::model::memory_store::ModelMemoryStore::global()
         .room_records_for_members(&packed);
     members_from_records(
         model,
@@ -381,7 +381,7 @@ pub(crate) fn members_from_records(
     mesh_dir: std::path::PathBuf,
     panels: &PanelRooms,
     candidates: &[RefU64],
-    records: &[crate::fast_model::model_memory_store::ProjectedGeometry],
+    records: &[crate::model::memory_store::ProjectedGeometry],
 ) -> anyhow::Result<Members> {
     let present = records
         .iter()
@@ -852,7 +852,7 @@ mod tests {
     /// 读透路径的合成用例：一块 1000³ 的在册面板（房间 R1），三条候选——一条整个在里面、一条整个在外面、一条没有投影记录。
     #[test]
     fn memory_path_marks_members_inside_the_room_and_counts_candidates_without_records() {
-        use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape};
+        use crate::model::memory_store::{ProjectedGeometry, ProjectedShape};
         use crate::room::model::box_mesh_for_test;
         use crate::room::resident::{MeshCache, ResidentForm, ResidentManifest};
         use glam::Vec3;

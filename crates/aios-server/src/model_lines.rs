@@ -14,8 +14,8 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use aios_database::fast_model::e3d_mesh_store::{LineKind, is_valid_mesh_key, read_lines_file};
-use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectedLine, ProjectionScope};
+use aios_database::model::mesh_store::{LineKind, is_valid_mesh_key, read_lines_file};
+use aios_database::model::memory_store::{ModelMemoryStore, ProjectedLine, ProjectionScope};
 use crate::handlers::{ProjectReq, requested_generation_roots, resolve_identity};
 use crate::{ApiError, AppState};
 
@@ -333,7 +333,7 @@ pub async fn model_lines(
     let parsed_roots = roots
         .iter()
         .map(|root| {
-            aios_database::fast_model::e3d_model_service::parse_refno(root)
+            aios_database::model::service::parse_refno(root)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -372,7 +372,7 @@ pub async fn model_lines(
             }
             per_root_summary.push((raw_root.clone(), entries, segs));
         } else {
-            let rows = aios_database::fast_model::line_rows::query_durable_batches_for_scope(
+            let rows = aios_database::model::line_rows::query_durable_batches_for_scope(
                 &*aios_core::SUL_DB,
                 parsed,
             )
@@ -536,8 +536,8 @@ pub async fn model_lines(
 mod tests {
     use super::*;
     use e3d_io::refno::RefNo;
-    use aios_database::fast_model::e3d_mesh_store::{baked_lines_id, ensure_lines_file};
-    use aios_database::fast_model::model_memory_store::{ CommitScope, ProjectionCommit, RootReceipt, packed_refno, };
+    use aios_database::model::mesh_store::{baked_lines_id, ensure_lines_file};
+    use aios_database::model::memory_store::{ CommitScope, ProjectionCommit, RootReceipt, packed_refno, };
 
     fn sample_line(
         root: RefNo,
@@ -650,11 +650,11 @@ mod tests {
         // 3. 落库仅写独立 `model_line` 表，绝不写 `inst_relate` / `tubi_relate` / `aabb` / `room_relate`
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("model_lines_guard").use_db("iso").await.unwrap();
-        let target = aios_database::fast_model::model_db_adapter::PersistTarget::new(
+        let target = aios_database::model::db_adapter::PersistTarget::new(
             &db,
-            aios_database::fast_model::model_db_adapter::PersistMedium::Mem,
+            aios_database::model::db_adapter::PersistMedium::Mem,
         );
-        aios_database::fast_model::model_db_adapter::persist_root_on(target, &store, root).await.unwrap();
+        aios_database::model::db_adapter::persist_root_on(target, &store, root).await.unwrap();
         for forbidden in ["inst_relate", "tubi_relate", "aabb", "room_relate"] {
             let mut r = db.query(format!("SELECT count() AS c FROM {forbidden} GROUP ALL;")).await.unwrap();
             let rows: Vec<serde_json::Value> = r.take(0).unwrap_or_default();
@@ -665,7 +665,7 @@ mod tests {
                 .unwrap_or(0);
             assert_eq!(c, 0, "线框绝不得写入表 {forbidden}");
         }
-        let durable = aios_database::fast_model::line_rows::query_durable_batches_for_scope(&db, root).await.unwrap();
+        let durable = aios_database::model::line_rows::query_durable_batches_for_scope(&db, root).await.unwrap();
         assert_eq!(durable.len(), 1);
         assert_eq!(durable[0].entry_count, 1);
         assert_eq!(durable[0].segment_count, 1);

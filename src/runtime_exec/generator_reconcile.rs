@@ -18,15 +18,15 @@ use crate::store_ops::dbnum_state::{self, DbnumState};
 use aios_increment::reconcile::StartupModelRecoveryPlan;
 
 pub(crate) async fn current_mdb_design_dbnums() -> anyhow::Result<BTreeSet<u32>> {
-    tokio::task::spawn_blocking(crate::fast_model::model_source::mdb_design_dbnums)
+    tokio::task::spawn_blocking(crate::model::source::mdb_design_dbnums)
         .await
         .map_err(|error| anyhow::anyhow!("读取 MDB 成员的阻塞任务异常: {error}"))?
         .map(|dbnums| dbnums.into_iter().collect())
 }
 
-/// 本进程的生成器指纹（`fast_model::generator_identity`）。
+/// 本进程的生成器指纹（`model::generator_identity`）。
 pub fn current_generator() -> &'static str {
-    crate::fast_model::generator_identity::generator_fingerprint()
+    crate::model::generator_identity::generator_fingerprint()
 }
 
 pub(crate) use aios_increment::reconcile::{generator_recovery_plan, generator_stale};
@@ -107,7 +107,7 @@ async fn enqueue_full_rebuild(
 ) -> anyhow::Result<crate::runtime_exec::increment_host::Enqueued> {
     let dbnum = state.dbnum;
     let source = tokio::task::spawn_blocking(move || {
-        crate::fast_model::model_source::latest_source_version(dbnum)
+        crate::model::source::latest_source_version(dbnum)
     })
     .await
     .map_err(|error| anyhow::anyhow!("读文件最新会话的阻塞任务异常: {error}"))??;

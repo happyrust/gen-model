@@ -726,14 +726,14 @@ mod tests {
     async fn anchor_sync_and_targeted_room_recompute_match_full_rebuild_after_panel_move_and_room_removal()
      {
         use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
-        use crate::fast_model::model_db_adapter::{
+        use crate::model::db_adapter::{
             PersistMedium, PersistTarget, persist_roots_batched,
         };
         use crate::room::edge_recompute::{
             RootScope, recompute_dbnum_room_edges, render_panel_delta_statements,
             render_recalc_panel_topology_statements,
         };
-        use crate::fast_model::model_memory_store::{
+        use crate::model::memory_store::{
             ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
             RootReceipt, packed_refno,
         };

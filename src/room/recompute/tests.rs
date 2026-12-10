@@ -711,7 +711,7 @@ fn debt_sweep_targeted_execution_shares_core_and_clears_only_consumed_parked_aft
     let source = include_str!("../recompute.rs");
     let sweep = function_body(
         source,
-        "async fn sweep_once(\n    increment: &dyn crate::fast_model::batch_queue::BatchQueue,\n) -> SweepOutcome {",
+        "async fn sweep_once(\n    increment: &dyn crate::model::batch_queue::BatchQueue,\n) -> SweepOutcome {",
     );
     assert!(sweep.contains("recompute_dbnum_room_edges_for_debt_sweep"), "sweep_once 必须接入方案 S 的定向优先执行体: {sweep}");
     let body = function_body(
@@ -805,7 +805,7 @@ fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
 #[test]
 fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_end() {
     let body = function_body(
-        include_str!("../../fast_model/window_root_plan.rs"),
+        include_str!("../../model/window_root_plan.rs"),
         "pub(crate) async fn build_model_update_plan_from_window(",
     );
     assert!(
@@ -1683,7 +1683,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
         .expect("end")];
     assert!(body.contains("library_roots: Option<&[RefNo]>"), "点名的根清单进签名: {body}");
     assert!(body.contains("!projected_set.contains(&packed_refno(*root))"), "投影里有回执的根不回读: {body}");
-    let read = body.find("model_record_reader::durable_records_of_root(").expect("回读库上几何");
+    let read = body.find("record_reader::durable_records_of_root(").expect("回读库上几何");
     let fold = body.find("model::durable_room_inputs(&rows)").expect("折成房间判定的输入");
     assert!(read < fold, "先读库、再折形状: {body}");
     assert_eq!(body.matches("rooms.calculate_for_root(").count(), 1, "两种来源走同一个判定入口（共用的那一段）: {body}");

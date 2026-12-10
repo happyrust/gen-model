@@ -54,7 +54,7 @@ pub async fn model_history_generate(
     Json(req): Json<HistoricalGenerateReq>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno)
+    let refno = aios_database::model::service::parse_refno(&req.refno)
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     let selector =
         aios_database::history::historical_model::parse_selector(req.sesno, req.time.as_deref())
@@ -148,7 +148,7 @@ pub async fn model_versions(
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::unit_versions::UnitVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -181,7 +181,7 @@ pub async fn element_versions(
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::element_versions::ElementVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -214,7 +214,7 @@ pub async fn element_attribute_history(
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::attribute_history::AttributeHistoryReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -272,7 +272,7 @@ pub async fn element_attribute_diff(
     Query(req): Query<ElementAttributeDiffReq>,
 ) -> Result<Json<aios_database::history::attribute_diff::AttributeDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -324,7 +324,7 @@ pub async fn node_diff_summary(
     Query(req): Query<NodeDiffSummaryReq>,
 ) -> Result<Json<aios_database::history::node_diff_summary::DiffSummaryReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -376,7 +376,7 @@ pub async fn node_versions(
     Query(req): Query<NodeVersionsReq>,
 ) -> Result<Json<aios_database::history::node_versions::NodeVersionsReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&req.refno).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -626,7 +626,7 @@ pub async fn node_versions_resolve(
         )
         .with_detail(json!({ "field": "refno" })));
     };
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(refno_text).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(refno_text).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",
@@ -823,7 +823,7 @@ pub async fn element_attributes_at(
         )
         .with_detail(json!({ "field": "refno" })));
     };
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(refno_text).map_err(|error| {
+    let refno = aios_database::model::service::parse_refno(refno_text).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
             "INVALID_REFNO",

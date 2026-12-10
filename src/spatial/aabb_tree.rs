@@ -6,7 +6,7 @@ use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::{RefnoEnum, SUL_DB};
 
 use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos;
-use crate::fast_model::model_memory_store::ProjectedGeometry;
+use crate::model::memory_store::ProjectedGeometry;
 
 /// 一条投影记录在空间树里的条目：世界盒 + 来源元素 + noun（ADR-072 D4）。
 /// 只读 `inst_relate` 指针的口径一致，`tubi_relate` 从来不在树上）；NaN / Inf / 反向范围按
@@ -1245,7 +1245,7 @@ mod tests {
 
     #[test]
     fn projected_tree_entry_mirrors_world_bounds_and_skips_tubes_and_invalid_boxes() {
-        use crate::fast_model::model_memory_store::{ProjectedShape, ProjectedTube};
+        use crate::model::memory_store::{ProjectedShape, ProjectedTube};
         use e3d_io::refno::RefNo;
         use e3d_model::elmodl::GeometryId;
         let record = ProjectedGeometry {

@@ -9,7 +9,7 @@
 //! - fan-out 宽度用 [`resident_workers`]（`min(额度, 件数)` 个常驻 worker 从共享
 //! - 顺序循环里的分批（SQL 写回攒批这种不并发的 chunk）只用 [`GeometryGate::chunk_size`]
 //! （[`configured_read_connections`]，环境变量 [`READ_CONNECTIONS_ENV`]），以及按连接数发放的借出额度
-//! 它自己不建信号量、不读那个环境变量（[`tests::no_hardcoded_fanout_width_survives_in_fast_model`] 与
+//! 它自己不建信号量、不读那个环境变量（[`tests::no_hardcoded_fanout_width_survives_in_the_model_domains`] 与
 //! - 罩的东西相反。几何许可只准罩同步 CPU 段，拿着它不许 `.await`；一份读连接额度罩的恰恰是「一句冷读从
 //! 一次大范围的删除（强制重新生成的先删、`DELETE /model/subtree`）要让库逐条删掉几十万行。库把同一条连接上的
 //! 请求放在一个任务里轮着跑，所以挤在共享连接上发，库那一头只用得上一个核：7997 最大的 SITE，1541 个根的墓碑
@@ -461,7 +461,7 @@ mod tests {
         );
     }
 
-    /// T09（specs/023）：`src/fast_model/` 内不得再出现写死的并发宽度，新增
+    /// T09（specs/023）：`src/{model,room,spatial,history}/` 内不得再出现写死的并发宽度，新增
     /// fan-out 必须过闸。三条禁令，按目录扫描而不是逐文件 include_str，新文件
     /// 2. 本模块之外不得自行探测核数（`available_parallelism` / `num_cpus`）——
     /// 3. 含 fan-out（有 spawn 或 [`run_gated_cpu`] 调用）的文件里不得出现
@@ -469,10 +469,13 @@ mod tests {
     ///    `indices.len() / <字面量>` 单独放行——那是「每个三角形三个索引」的网格
     ///    算术，不是 fan-out 宽度。此前它靠「那些文件不 spawn」侥幸躲开，现在
     #[test]
-    fn no_hardcoded_fanout_width_survives_in_fast_model() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fast_model");
+    fn no_hardcoded_fanout_width_survives_in_the_model_domains() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut scanned = 0usize;
-        for entry in std::fs::read_dir(&dir).expect("read src/fast_model") {
+        let entries = ["model", "room", "spatial", "history"]
+            .iter()
+            .flat_map(|domain| std::fs::read_dir(src.join(domain)).expect("read a domain dir"));
+        for entry in entries {
             let path = entry.expect("dir entry").path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
                 continue;
@@ -555,7 +558,7 @@ mod tests {
         assert!(source.contains("std::env::var(READ_CONNECTIONS_ENV)"));
         assert!(source.contains("std::env::var(WRITE_LANES_ENV)"));
 
-        let pool = production(include_str!("../fast_model/model_read_pool.rs"));
+        let pool = production(include_str!("../model/read_pool.rs"));
         assert!(
             pool.contains("ReadLeaseGate::with_width(")
                 && pool.contains("configured_read_connections"),

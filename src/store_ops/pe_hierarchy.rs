@@ -501,7 +501,7 @@ use aios_increment::write_state::WriteIntent;
     #[tokio::test]
     async fn deleted_members_are_found_through_anc_after_owner_edges_are_gone() {
         let db = mem_db().await;
-        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
             .await
             .unwrap()
             .check()
@@ -615,7 +615,7 @@ use aios_increment::write_state::WriteIntent;
     #[tokio::test]
     async fn deleted_members_under_the_generation_root_cover_sibling_subtrees() {
         let db = mem_db().await;
-        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
             .await
             .unwrap()
             .check()

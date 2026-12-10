@@ -114,7 +114,7 @@ fn the_batch_side_barrier_needs_the_frozen_end_a_clean_batch_and_every_unit() {
 fn a_window_with_no_model_work_still_stamps_the_model_watermark() {
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{render_task_end_tail};
-    use crate::fast_model::model_write_behind::RootsFlushOutcome;
+    use crate::model::write_behind::RootsFlushOutcome;
     assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &[]), "regen 为空的窗口也是一轮完整的追平");
     let flush = RootsFlushOutcome::default();
     assert!(flush.all_acked(), "空的刷盘判决就是全 ACK");
@@ -239,8 +239,8 @@ fn commit_task_end_is_called_once_per_task() {
 #[test]
 fn nothing_outside_the_task_writes_model_sesno() {
     for (name, source) in [
-        ("model_write_behind.rs", include_str!("../../../fast_model/model_write_behind.rs")),
-        ("model_db_adapter.rs", include_str!("../../../fast_model/model_db_adapter.rs")),
+        ("model_write_behind.rs", include_str!("../../../model/write_behind.rs")),
+        ("model_db_adapter.rs", include_str!("../../../model/db_adapter.rs")),
     ] {
         let production = source
             .split_once("#[cfg(test)]")
@@ -260,7 +260,7 @@ fn nothing_outside_the_task_writes_model_sesno() {
 fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished() {
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{render_task_end_tail};
-    use crate::fast_model::model_write_behind::RootsFlushOutcome;
+    use crate::model::write_behind::RootsFlushOutcome;
     use e3d_io::refno::RefNo;
     let blocked = RefNo::new(8000, 7);
     let fine = RefNo::new(8000, 8);

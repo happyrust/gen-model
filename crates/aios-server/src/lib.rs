@@ -335,7 +335,7 @@ impl ApiError {
     ) -> Self {
         let message = format!("{error:#}");
         if error
-            .downcast_ref::<aios_database::fast_model::model_memory_store::OverlayRejected>()
+            .downcast_ref::<aios_database::model::memory_store::OverlayRejected>()
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
@@ -1883,7 +1883,7 @@ mod tests {
     #[test]
     fn overlay_rejection_is_retryable_service_unavailable() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::fast_model::model_memory_store::OverlayRejected,
+            aios_database::model::memory_store::OverlayRejected,
         ));
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code, "overlay_rejected");

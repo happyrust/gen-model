@@ -1,7 +1,7 @@
 //! Point room queries over the current projection, without stored room edges.
 use crate::model_domain::direct_tree::DirectTreeService;
-use crate::fast_model::model_coverage::target_current;
-use crate::{room::model::MemoryRoomCalculator, room::resident, fast_model::{model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno}}};
+use crate::model::coverage::target_current;
+use crate::{room::model::MemoryRoomCalculator, room::resident, model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno}};
 use aios_core::RefnoEnum;
 use anyhow::{Context, ensure};
 use e3d_io::refno::RefNo;

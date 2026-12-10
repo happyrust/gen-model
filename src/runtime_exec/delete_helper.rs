@@ -445,7 +445,7 @@ pub(crate) async fn query_valid_insts_on(
 }
 
 /// 实例行 `owner` 的投影：`in.owner` 取不到时，用本行 `anc[1]` 还原成 `pe` 记录链接。
-/// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `e3d_model_service::ancestor_chain`
+/// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `model::service::ancestor_chain`
 /// 同口径：`[0]` 自身、`[1]` 属主），生成期就写进了产物行，不依赖解析进库的 `pe`。
 /// SurrealDB 的整数是 i64，裸给会照样报「RefnoEnum parse error」。
 const OWNER_PROJECTION: &str = "(in.owner ?? type::thing('pe', string::concat(\

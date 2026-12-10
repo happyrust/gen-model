@@ -1076,7 +1076,7 @@ pub fn model_element_cache_max_entries() -> usize {
     )
 }
 
-/// 生成输入缓存（`e3d_model_service::GENERATION_INPUT_CACHE`）最多同时留多少个**库**的 `GenerationInput`
+/// 生成输入缓存（`model::service::GENERATION_INPUT_CACHE`）最多同时留多少个**库**的 `GenerationInput`
 /// （`DbOption.toml` 的 `model_generation_input_max_dbnums`，环境变量 [`MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV`]
 /// 每份 `GenerationInput` = 一份 `DbSet`（MDB 全部 DESI 文件都开着 + 池级元素缓存，≤ `model_element_cache_max_entries`
 /// N 个 DESI 库就留 N 份——ADR-082 D4 管住了单份的元素数，管不住这一维。设了上限之后按**最近一次生成用到**的先后
@@ -2075,7 +2075,7 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 /// 本进程算不算房间归属（ADR-073 D1 的逐根房间归属）。
 /// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：编译进了
 /// `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
-/// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
+/// [`crate::model::db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
 /// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性，或本站点在 `DbOption.toml` 里写了
 /// `room_enabled = false`，见 [`room_enabled_configured`]）根本不建常驻房间模型（没编特性记 `Unsupported`，
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
@@ -2373,7 +2373,7 @@ pub const MODEL_REBUILD_ON_GENERATOR_CHANGE_ENV: &str = "AIOS_MODEL_REBUILD_ON_G
 /// 2026-10-27）。
 /// 开着时启动复核（`startup_reconcile`）与 `update/execute`（`generator_reconcile::reconcile_generator_now`）把水位行的
 /// 库级生成器落款（`dbnum_watermark.model_generator`，任务收尾随 `model_sesno` 同盖）与本进程的生成器指纹
-/// （`fast_model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
+/// （`model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
 /// 落款）的 DESI 库各排一条 `ModelOnly` 起点 0——与 `POST /api/v1/dbnums/{dbnum}/model/rebuild` 同一条任务，由 worker
 /// 照常跑。关着时只在 `/health` 点名（`initialization.startup.reconcile.generator_stale_dbnums`、
 /// `generator_reconcile.stale`），重算仍靠人手打 rebuild。第一次带着这条上线会把每个盖过模型水位的库都排一遍：

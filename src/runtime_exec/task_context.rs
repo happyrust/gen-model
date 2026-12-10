@@ -326,7 +326,7 @@ pub(crate) struct TaskEnv<'a> {
     pub(crate) db: &'a Surreal<Any>,
     pub(crate) store_mode: crate::options::StoreMode,
     pub(crate) data_face: crate::options::DataFace,
-    pub(crate) persist: crate::fast_model::model_db_adapter::PersistTarget<'a>,
+    pub(crate) persist: crate::model::db_adapter::PersistTarget<'a>,
     pub(crate) db_option: &'static DbOption,
 }
 
@@ -337,15 +337,15 @@ impl TaskEnv<'static> {
             db: &aios_core::SUL_DB,
             store_mode: crate::options::store_mode(),
             data_face: crate::options::data_face(),
-            persist: crate::fast_model::model_db_adapter::PersistTarget::process(),
+            persist: crate::model::db_adapter::PersistTarget::process(),
             db_option: aios_core::get_db_option(),
         }
     }
 }
 
 /// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。
-pub(crate) const DURABLE_FLUSH_BUDGET: crate::fast_model::model_write_behind::FlushBudget =
-    crate::fast_model::model_write_behind::FlushBudget {
+pub(crate) const DURABLE_FLUSH_BUDGET: crate::model::write_behind::FlushBudget =
+    crate::model::write_behind::FlushBudget {
         max_attempts_per_root: aios_increment::failure::MAX_ATTEMPTS,
         deadline: Duration::from_secs(10 * 60),
     };

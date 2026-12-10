@@ -20,7 +20,7 @@ use super::*;
 /// → 400 `bad_request`。
 #[test]
 fn datacenter_deletes_filter_validates_the_query_string() {
-    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let empty = datacenter_deletes_filter(&DatacenterDeletesReq::default()).expect("empty ok");
     assert_eq!(empty, DeleteRecordFilter::default());
     let full = datacenter_deletes_filter(&DatacenterDeletesReq {
@@ -101,7 +101,7 @@ fn datacenter_deletes_filter_validates_the_query_string() {
 /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
 #[test]
 fn datacenter_delete_tree_and_unassigned_filters() {
-    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
         unassigned: Some(true),
         dbnum: Some(7997),
@@ -455,10 +455,10 @@ fn dbnum_rows_carry_their_model_source_from_the_single_predicate() {
 fn lod_mesh_dir_maps_lod_to_a_policy_versioned_subdirectory_or_rejects() {
     let base = std::path::PathBuf::from("meshes");
     assert_eq!(lod_mesh_dir(base.clone(), 0).unwrap(), base);
-    assert_eq!(lod_mesh_dir(base.clone(), 1).unwrap(), base.join(aios_database::fast_model::mesh_lod1::LOD1_DIR));
+    assert_eq!(lod_mesh_dir(base.clone(), 1).unwrap(), base.join(aios_database::model::mesh_lod1::LOD1_DIR));
     assert_eq!(
         lod_mesh_dir(base.clone(), 1).unwrap(),
-        base.join(format!("lod1-v{}", aios_database::fast_model::mesh_lod1::LOD1_POLICY_VERSION))
+        base.join(format!("lod1-v{}", aios_database::model::mesh_lod1::LOD1_POLICY_VERSION))
     );
     for other in [2u8, 7, u8::MAX] {
         let error = lod_mesh_dir(base.clone(), other).unwrap_err();
@@ -491,7 +491,7 @@ fn generation_root_sesnos_line_up_with_the_roots() {
 
 #[test]
 fn model_records_report_read_and_total_time_in_a_server_timing_header() {
-    use aios_database::fast_model::model_read_pool::{ReadReport, ReadTally, ReadVia};
+    use aios_database::model::read_pool::{ReadReport, ReadTally, ReadVia};
     let [(name, value)] = records_timing(Duration::from_micros(123_456), Duration::from_millis(130), 1888, None);
     assert_eq!(name.as_str(), "server-timing");
     assert_eq!(value, "read;dur=123.5;desc=\"1888 rows\", total;dur=130.0");
@@ -1473,7 +1473,7 @@ fn group_generate_receipts_match_the_group_contract() {
 fn group_records_match_the_group_contract() {
     use aios_database::model_domain::group_membership::expand_group_on;
     use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
-    use aios_database::fast_model::model_record_reader::ModelRecord;
+    use aios_database::model::record_reader::ModelRecord;
     let r = RefU64::from_two_nums;
     let scope = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
     let record = |refno: RefU64, owner: RefU64, generic: &str| ModelRecord {
@@ -2245,7 +2245,7 @@ async fn mesh_glb_handler_validates_extension_and_serves_raw_mesh_with_cache_hea
     assert_eq!(missing_lod1.status, StatusCode::NOT_FOUND);
     assert!(missing_lod1.message.contains("没有粗精度副本"));
 
-    let lod1_dir = aios_database::fast_model::mesh_lod1::lod1_dir(&meshes);
+    let lod1_dir = aios_database::model::mesh_lod1::lod1_dir(&meshes);
     std::fs::create_dir_all(&lod1_dir).expect("create lod1 dir");
     std::fs::write(lod1_dir.join("abc_123.mesh"), b"LOD1_BYTES").expect("write lod1 mesh");
     let lod1_resp = mesh_glb(

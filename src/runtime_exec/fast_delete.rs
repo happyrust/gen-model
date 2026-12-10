@@ -30,7 +30,7 @@ const RANGE_TABLES: &[&str] = &[
     "ref_rev",
     "geo_relate",
     // 几何行的另外三张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
-    // （`model_db_adapter::collect_record`：`type::thing('aabb', id)` / `trans` / `inst_info`），
+    // （`model::db_adapter::collect_record`：`type::thing('aabb', id)` / `trans` / `inst_info`），
     // 此前不在清单里，清库后留成孤儿——旧发布路每根先删后插把它们顺手盖掉，看不出来。
     // 空库初始化改走 `WriteMode::Initial`（只插不删）之后，「`inst_relate` / `tubi_relate`
     // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧盒 / 旧变换赢。
@@ -38,7 +38,7 @@ const RANGE_TABLES: &[&str] = &[
     "inst_info",
     "aabb",
     "trans",
-    // 管件目录 P 点分表（ptset 分表计划 W2，`fast_model::ptset_rows`）：record id 与 `pe` 同键 `<ref0>_<ref1>`，
+    // 管件目录 P 点分表（ptset 分表计划 W2，`model::ptset_rows`）：record id 与 `pe` 同键 `<ref0>_<ref1>`，
     // 行随模型行同一笔发布写出，所以是模型面：整库清模型 / 重初始化跟 `inst_relate` 一起按 Ref0 区间删，
     "pe_ptset",
     // **不在**这份清单里的两张交付台账（plan 2026-09-22 D7）：`datacenter_version`（rs-server 的
@@ -124,7 +124,7 @@ fn owner_range_of(ref0: &str) -> String {
 }
 
 /// 本 Ref0 下全部分支的隐式管身行，按 `tubi_relate` 的复合 record id 一段区间圈住（GitHub #147）。
-/// 管身边的 id 是 `[分支 PE, 槽位]`（`model_db_adapter::RowBatch::render` 与 `cata_model::render_tubi_branch_replace`
+/// 管身边的 id 是 `[分支 PE, 槽位]`（`model::db_adapter::RowBatch::render` 与 `cata_model::render_tubi_branch_replace`
 fn tube_range_of(ref0: &str) -> String {
     format!("tubi_relate:[pe:{ref0}_0, NONE]..=[pe:{ref0}_{RANGE_END}, ..]")
 }
@@ -858,12 +858,12 @@ pub(crate) async fn wipe_dbnum_for_upgrade_on(
     if dbnum == 0 {
         bail!("dbnum must be greater than zero");
     }
-    let _generation = match crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum) {
+    let _generation = match crate::model::service::try_lock_db_generation(dbnum) {
         Ok(guard) => guard,
         Err(_) => bail!("dbnum {dbnum} 有生成在飞，升级清库拒绝、一行不删"),
     };
     // 任务在飞锁不试：升级清库只在任务自己的重建阶段里跑，那把锁就在调用方手里。
-    let queued = match crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum) {
+    let queued = match crate::model::write_behind::quiesce_dbnum_for_wipe(dbnum) {
         Ok(queued) => queued,
         Err(busy) => bail!("{busy}，升级清库拒绝、一行不删"),
     };
@@ -1089,7 +1089,7 @@ const MESH_KEY_DELETE_BATCH: usize = 500;
 
 fn render_aabb_mesh_delete(keys: &[String]) -> String {
     keys.iter()
-        .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key))
+        .filter(|key| crate::model::mesh_store::is_valid_mesh_key(key))
         .filter(|key| !mesh_purge::is_shared_unit_key(key))
         .map(|key| format!("DELETE aabb:⟨{key}⟩;"))
         .collect::<Vec<_>>()
@@ -1102,7 +1102,7 @@ async fn delete_aabb_mesh_rows(
 ) -> anyhow::Result<()> {
     let keys = ids
         .iter()
-        .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key))
+        .filter(|key| crate::model::mesh_store::is_valid_mesh_key(key))
         .filter(|key| !mesh_purge::is_shared_unit_key(key))
         .cloned()
         .collect::<Vec<_>>();
@@ -1205,11 +1205,11 @@ pub async fn wipe_dbnum_model_face(
         bail!("dbnum must be greater than zero");
     }
     let busy = |holder| ModelFaceGenerationBusy { dbnum, holder };
-    let _generation = crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum)
+    let _generation = crate::model::service::try_lock_db_generation(dbnum)
         .map_err(|_| busy("生成"))?;
     let _task = crate::store_ops::commit_locks::try_lock_dbnum_task(dbnum)
         .map_err(|_| busy("任务"))?;
-    let queued = crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum)
+    let queued = crate::model::write_behind::quiesce_dbnum_for_wipe(dbnum)
         .map_err(|_| busy("写后台批次"))?;
     if queued.purged + queued.stale > 0 {
         println!(
@@ -1332,7 +1332,7 @@ async fn wipe_model_face_ranges_on(
     statements.extend(rendered.range_deletes);
     statements.extend(rendered.room_predicates);
     execute_phase(db, "delete model face", &statements).await?;
-    db.query(crate::fast_model::line_rows::render_dbnum_clear(dbnum))
+    db.query(crate::model::line_rows::render_dbnum_clear(dbnum))
         .await?
         .check()?;
     execute_transactional_phase(db, "reset model watermark", &rendered.metadata).await?;
@@ -2528,7 +2528,7 @@ mod tests {
             "要不要连几何清由调用方的 ClearGeometry 定: {body}"
         );
         let quiesce = body
-            .find("model_write_behind::quiesce_dbnum_for_wipe(dbnum)")
+            .find("write_behind::quiesce_dbnum_for_wipe(dbnum)")
             .expect("摘写后台");
         assert!(quiesce < collect, "{body}");
     }
@@ -2789,7 +2789,7 @@ mod tests {
 
     #[tokio::test]
     async fn after_the_model_face_wipe_no_read_path_still_finds_the_tubes() {
-        use crate::fast_model::model_record_reader::durable_tube_rows_of_branches;
+        use crate::model::record_reader::durable_tube_rows_of_branches;
         use crate::spatial::tube_index;
         let db = initialized_model_face("read_paths").await;
         let branch = aios_core::RefU64::from_two_nums(24381, 20);
@@ -2832,7 +2832,7 @@ mod tests {
 
     /// 带回执的按根发布用的都是它，一律 `INSERT IGNORE`）：8000 的分支 24381/20 上从 24381/21 到 24381/22 的第 0 段，
     fn tube_publication(max_x: f32) -> String {
-        use crate::fast_model::model_memory_store::{
+        use crate::model::memory_store::{
             ProjectedGeometry, ProjectedShape, ProjectedTube,
         };
         use e3d_io::refno::RefNo;
@@ -2845,7 +2845,7 @@ mod tests {
             to_refno: "24381/22".into(),
         };
         let record = ProjectedGeometry {
-            record_id: crate::fast_model::e3d_mesh_store::geometry_record_id(&geometry_id, branch),
+            record_id: crate::model::mesh_store::geometry_record_id(&geometry_id, branch),
             geometry_id,
             source_refno: branch,
             dbnum: 8000,
@@ -2863,9 +2863,9 @@ mod tests {
                 invalid: false,
             }),
         };
-        crate::fast_model::model_db_adapter::render_records(
+        crate::model::db_adapter::render_records(
             &[record],
-            crate::fast_model::model_db_adapter::WriteMode::Initial,
+            crate::model::db_adapter::WriteMode::Initial,
         )
         .expect("render tube publication")
     }

@@ -251,7 +251,7 @@ pub fn node_diff_summary(
 }
 
 fn compute(
-    service: &crate::fast_model::e3d_model_service::E3dModelService,
+    service: &crate::model::service::E3dModelService,
     source_file: &Path,
     dbnum: u32,
     refno: RefNo,

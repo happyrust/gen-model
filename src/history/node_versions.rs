@@ -15,7 +15,7 @@ use serde::Serialize;
 use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
-use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::model::service::E3dModelService;
 use crate::history::element_versions::{
     SessionSets, ancestor_placement_changed, impact_of, modified_impact, resolve_unit_root,
     strict_ancestors_of,

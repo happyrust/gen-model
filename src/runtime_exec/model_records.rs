@@ -10,13 +10,13 @@ use anyhow::Context;
 use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
 
-use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-use crate::fast_model::model_read_pool::{self, ReadReport, ReadTally, ReadVia};
-use crate::fast_model::model_record_reader::{
+use crate::model::service::E3dModelService;
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::model::read_pool::{self, ReadReport, ReadTally, ReadVia};
+use crate::model::record_reader::{
     self, ModelRecord, RecordWindow, ShadowedRoots,
 };
-use crate::fast_model::model_types::parse_refno;
+use crate::model::types::parse_refno;
 use crate::room::edge_recompute::required_room_generation;
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::group_membership::{GroupScope, UnresolvedSlot};
@@ -159,9 +159,9 @@ pub async fn load_model_record_window(
     match piece {
         RecordRead::UnderNode { root, node } => {
             let store = ModelMemoryStore::global();
-            let records = model_record_reader::overlay_records_under_node(store, *root, *node)?;
+            let records = record_reader::overlay_records_under_node(store, *root, *node)?;
             Ok((
-                model_record_reader::slice_model_records(records, skip, limit),
+                record_reader::slice_model_records(records, skip, limit),
                 ReadReport {
                     via: ReadVia::Memory,
                     waited: Duration::ZERO,
@@ -170,12 +170,12 @@ pub async fn load_model_record_window(
         }
         RecordRead::Root(root) => {
             let refno = refno_of(root);
-            model_read_pool::model_records_window(refno, skip, limit).await
+            read_pool::model_records_window(refno, skip, limit).await
         }
         RecordRead::DurableOutside { node, shadowed } => {
             let refno = refno_of(node);
             let shadowed = ShadowedRoots::new(shadowed.iter().copied());
-            model_read_pool::model_records_outside_window(refno, &shadowed, skip, limit).await
+            read_pool::model_records_outside_window(refno, &shadowed, skip, limit).await
         }
     }
 }
@@ -251,13 +251,13 @@ pub async fn collect_model_records(
             }
             match piece {
                 RecordRead::UnderNode { root, node } => {
-                    records.extend(model_record_reader::overlay_records_under_node(
+                    records.extend(record_reader::overlay_records_under_node(
                         store, *root, *node,
                     )?);
                 }
                 RecordRead::Root(root) => {
                     let refno = RefnoEnum::from(RefU64::from_two_nums(root.word0, root.word1));
-                    let (rows, read) = model_read_pool::model_records_of_root(refno).await?;
+                    let (rows, read) = read_pool::model_records_of_root(refno).await?;
                     db_reads.add(read);
                     records.extend(rows);
                 }
@@ -265,7 +265,7 @@ pub async fn collect_model_records(
                     let refno = RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
                     let shadowed = ShadowedRoots::new(shadowed.iter().copied());
                     let (rows, read) =
-                        model_read_pool::model_records_outside(refno, &shadowed).await?;
+                        read_pool::model_records_outside(refno, &shadowed).await?;
                     db_reads.add(read);
                     records.extend(rows);
                 }

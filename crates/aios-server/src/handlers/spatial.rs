@@ -145,7 +145,7 @@ pub(crate) async fn query_branch(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()
@@ -173,7 +173,7 @@ pub(crate) async fn query_branch_for_rule_check(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()

@@ -20,7 +20,7 @@ use crate::e3d_direct::e3d_collector::read_ele_data;
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail, diff_ele_data};
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::{OperationImpact, classify_operation_impact};
-use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::model::service::E3dModelService;
 use crate::history::historical_model::{source_fingerprint, source_service};
 
 /// `limit` 缺省值；超过这一档的会话按链序尾部截断并回 `truncated: true`。

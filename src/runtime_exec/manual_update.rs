@@ -1332,7 +1332,7 @@ impl<'a> ManualUpdateService<'a> {
             return HashMap::new();
         }
         let pins = match tokio::task::spawn_blocking(
-            crate::fast_model::source_inputs::current_mdb_sources,
+            crate::model::source_inputs::current_mdb_sources,
         )
         .await
         {
@@ -1352,12 +1352,12 @@ impl<'a> ManualUpdateService<'a> {
         };
         let handles = pins
             .into_iter()
-            .filter(|pin| crate::fast_model::model_source::is_element_db(&pin.db_type))
+            .filter(|pin| crate::model::source::is_element_db(&pin.db_type))
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::runtime_exec::increment_manager::remote_io(move || {
                     let version =
-                        crate::fast_model::model_source::latest_source_version_of_file(
+                        crate::model::source::latest_source_version_of_file(
                             dbnum,
                             &pin.db_type,
                             &pin.file,
@@ -1974,7 +1974,7 @@ impl<'a> ManualUpdateService<'a> {
                             })
                             .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
-                        let model_plan = crate::fast_model::window_root_plan::
+                        let model_plan = crate::model::window_root_plan::
                             build_effective_model_update_plan(
                                 cand.db_num,
                                 &cand.db_type,
@@ -2593,11 +2593,11 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 continue;
             };
-            let path = PathBuf::from(crate::fast_model::e3d_model_service::plain_file_path(
+            let path = PathBuf::from(crate::model::service::plain_file_path(
                 source.path(),
             ));
             let live_latest = tokio::task::spawn_blocking(move || {
-                crate::fast_model::model_source::latest_source_version(dbnum)
+                crate::model::source::latest_source_version(dbnum)
                     .ok()
                     .map(|target| target.sesno as i32)
                     .unwrap_or(0)
@@ -3449,7 +3449,7 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
                 warnings.extend(
-                    crate::fast_model::cross_db_handoff::hand_off(
+                    crate::model::cross_db_handoff::hand_off(
                         self.increment,
                         dbnum,
                         &success.model_plan.cross_db_elements,

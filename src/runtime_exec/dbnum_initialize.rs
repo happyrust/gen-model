@@ -4,7 +4,7 @@
 //! initialize ──┤                                                                          ├─► drain ×2 → 核对 → task_end（一笔）
 //!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: flume(2) → 单写者] ─┘
 //!   两条 lane 的这一层做得对（ADR-077 D8）。解析那一半（`baseline_ingest::stream_frozen_into`）与生成那一半
-//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model_initial_persist::render_slice`）
+//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model::initial_persist::render_slice`）
 //!   根回执**不落库**（ADR-079：`gen_root` 退役）——两 lane 排空成功后逐根成败进进程内账本
 //! * **水位一个写者。** `applied_sesno` + `model_sesno` + 写入标记 `finished` 在收尾那**一笔**
 //! * **lane 失败**（解析器 / 闭包出错、任一写者有失败事务）→ 两条 lane 排空 → `wipe_dbnum_for_reinit` → `Err`。
@@ -717,7 +717,7 @@ struct ReleaseGenerationInput(u32);
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
         let dbnum = self.0;
-        let forgotten = crate::fast_model::source_inputs::forget_generation_input(dbnum);
+        let forgotten = crate::model::source_inputs::forget_generation_input(dbnum);
         log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
     }
 }
@@ -727,7 +727,7 @@ async fn model_half_inner(
     frozen: &FrozenSource,
     sender: flume::Sender<WriteJob>,
 ) -> anyhow::Result<ModelHalfReport> {
-    use crate::fast_model::e3d_model_service::E3dModelService;
+    use crate::model::service::E3dModelService;
 
     let service = E3dModelService::from_frozen_source(frozen).await?;
     // 根从文件枚举（ADR-077 D6）：模型面开工不等属性面。
@@ -784,7 +784,7 @@ async fn model_half_inner(
     );
     let failure_policy =
         crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
-    let cap = crate::fast_model::model_initial_persist::default_transaction_cap();
+    let cap = crate::model::initial_persist::default_transaction_cap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
         let outcome = service
@@ -794,7 +794,7 @@ async fn model_half_inner(
                 failure_policy,
                 &tx,
                 None,
-                crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,
+                crate::model::service::RunAheadFor::DirectWrite,
             )
             .await;
         drop(tx);
@@ -834,7 +834,7 @@ async fn model_half_inner(
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");
-            let rendered = crate::fast_model::model_initial_persist::render_slice(
+            let rendered = crate::model::initial_persist::render_slice(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
@@ -1132,7 +1132,7 @@ mod tests {
         for forbidden in [
             "ModelMemoryStore",
             "ModelWriteBehind",
-            "model_write_behind::",
+            "write_behind::",
             "load_baseline_nodes",
             "baseline_model_plan",
             "enqueue_model_watermark_write_behind",

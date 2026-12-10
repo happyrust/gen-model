@@ -67,7 +67,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
     fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>> {
         Box::pin(async move {
             let svc =
-                crate::fast_model::e3d_model_service::E3dModelService::from_current().await?;
+                crate::model::service::E3dModelService::from_current().await?;
             svc.build_set(dbnum, None)
         })
     }
@@ -107,7 +107,7 @@ impl RuleCheckHost for GenModelRuleCheckHost {
     }
 }
 
-struct ServiceDbSetProvider(Arc<crate::fast_model::e3d_model_service::E3dModelService>);
+struct ServiceDbSetProvider(Arc<crate::model::service::E3dModelService>);
 
 impl DbSetProvider for ServiceDbSetProvider {
     fn build_set(&self, dbnum: u32) -> anyhow::Result<Arc<DbSet>> { self.0.build_set(dbnum, None) }
@@ -127,7 +127,7 @@ pub mod orchestrator {
     pub use aios_rule_check::orchestrator::*;
 
     pub fn db_set_provider(
-        service: Arc<crate::fast_model::e3d_model_service::E3dModelService>,
+        service: Arc<crate::model::service::E3dModelService>,
     ) -> Arc<dyn DbSetProvider> {
         Arc::new(super::ServiceDbSetProvider(service))
     }

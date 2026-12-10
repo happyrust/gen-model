@@ -21,7 +21,7 @@ use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_d
 use crate::model_domain::model_impact::{
     OperationImpact, classify_operation_impact, normalize_attribute_name, raw_dchc_code,
 };
-use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::model::service::E3dModelService;
 use crate::history::historical_model::{source_fingerprint, source_service};
 use crate::history::unit_versions::{
     COMPUTE_BUDGET, DEFAULT_LIMIT, MAX_LIMIT, UnitVersionImpact, UnitVersionsError, unit_versions,

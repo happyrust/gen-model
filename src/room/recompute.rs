@@ -9,7 +9,7 @@
 //! 3. **电平型再武装**（2026-09-17）：库上 durable 侧的整库对齐代号（`dbnum_watermark.model_room_generation`，
 //!    ADR-073 D14）与此刻常驻代号不等 = 这个库欠一次整库重算（[`library_alignment_owed`]）。前两条是
 //!    账本不再含那条 PANE 变更、再探又是 `Unchanged`，边就永久陈旧到下一次不相关的 PANE 变化。这一条
-//! （`model_db_adapter::recompute_dbnum_room_edges`），不重生几何、不动模型行、不动空间树。
+//! （`model::db_adapter::recompute_dbnum_room_edges`），不重生几何、不动模型行、不动空间树。
 //! （`room::resident::SwapLedger`：每一次常驻重建对着被换下的那一代算出的面板变化 `from → to → PanelDelta`，谁重建谁记
 //! （不查空间），几何变了 / 换了房的拿新盒反查（`room_reverse`：全局树 + 管身范围查询）谁进来、拿库上名下的成员边查谁离开，命中的根只重算它们
 //! （`RootScope::Targeted`）；成功即盖 `Aligned`（命中根算齐 = 库上每条边都与这一代一致）。树不就绪 / 折不出根 /
@@ -17,12 +17,12 @@
 //! **ACK 代号不在链上的根（F3，2026-09-19）**：常驻代号是输入摘要、不单调——一块 PANE 的 `.mesh` 暂时读不出（重建 → g2，进保护集
 //! 这一段是空段、不进账本）、期间 `/model/ensure` 按 g2 生成了几根（P 不在索引，进 P 的根拿不到 P 的边）、`.mesh` 恢复（重建 → g1，
 //! （`Targeted { swaps: [], parked: [], stale_roots }`，[`scope_for_task`]）；库上欠着、链接得通时，代号不在链上任一代的根一并点名
-//! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model_db_adapter::align_room_acks_along_chain`），
+//! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model::db_adapter::align_room_acks_along_chain`），
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::room::reverse::RoomRoots;
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::room::resident::RoomReferenceRefresh;
 use e3d_io::refno::RefNo;
 use std::collections::BTreeSet;
@@ -200,7 +200,7 @@ fn evaluate_alignment_debt(
         // Meta 库（SYST/DICT/COMM/MISC/GLB/GLOB）没有模型半边、也没有房间边，判它们「欠一次整库
         // 重算」是假欠账：`owed_dbnums` / `owed_outside_scope` 会长期挂着这些库，运维看不出真正
         // 欠账的是哪几个设计库（2026-11-17 现场 17 个 Meta 库全在 outside_scope）。判据与
-        // `batch_worker::room_half_applies` / `model_coverage::meta_library_is_vacuously_current` 同一处。
+        // `batch_worker::room_half_applies` / `model::coverage::meta_library_is_vacuously_current` 同一处。
         if aios_increment::phase::DataPhase::of_db_type(&state.db_type)
             == aios_increment::phase::DataPhase::Meta
         {
@@ -1195,7 +1195,7 @@ async fn unresolved_elements_are_ignorable(
         .map(|r| crate::model_domain::generation_root::refno_to_e3d(*r))
         .collect();
     let Ok(gone) =
-        crate::fast_model::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
+        crate::model::window_root_plan::missing_at_target(dbnum, target_sesno, candidates)
             .await
     else {
         return false;
@@ -1219,7 +1219,7 @@ async fn unresolved_elements_are_ignorable(
         .filter(|level| seen.insert(**level))
         .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
         .collect();
-    let Ok(gone_ancestors) = crate::fast_model::window_root_plan::missing_at_target(
+    let Ok(gone_ancestors) = crate::model::window_root_plan::missing_at_target(
         dbnum,
         target_sesno,
         ancestor_refnos,
@@ -1299,7 +1299,7 @@ async fn apply_targeted_room_update_for_dbnum(
     window_delta: Option<&crate::room::resident::PanelDelta>,
 ) -> bool {
     use crate::room::reverse::ReverseLookup;
-    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::model::db_adapter::PersistTarget;
     use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
         render_panel_delta_statements, render_recalc_panel_topology_statements,
@@ -1322,14 +1322,14 @@ async fn apply_targeted_room_update_for_dbnum(
                 .unwrap_or_default()
                 .max(0) as u32;
             if let Ok(roots) =
-                crate::fast_model::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
+                crate::model::window_root_plan::enumerate_target_roots(dbnum, target_sesno)
                     .await
             {
                 let library_roots: Vec<RefNo> = roots
                     .iter()
                     .map(|r| crate::model_domain::generation_root::refno_to_e3d(r.root))
                     .collect();
-                let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+                let store = crate::model::memory_store::ModelMemoryStore::global();
                 let mut panel_statements = render_panel_delta_statements(delta);
                 panel_statements.push_str(&render_recalc_panel_topology_statements(
                     &rooms,
@@ -1454,7 +1454,7 @@ async fn apply_targeted_room_update_for_dbnum(
 /// 4. 所有含房 `dbnum` 检测（及按需增量更新）完成后，推进并持久化最新房间更新时间记录。
 pub(crate) async fn run_startup_room_check(
     outcome: &crate::room::resident::StartupInitOutcome,
-    increment: &dyn crate::fast_model::batch_queue::BatchQueue,
+    increment: &dyn crate::model::batch_queue::BatchQueue,
 ) {
     let existing_record = match crate::room::resident::read_room_update_record_on(
         &aios_core::SUL_DB,
@@ -1846,7 +1846,7 @@ async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: 
     {
         Ok(_) => {
             crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
-            crate::fast_model::model_memory_store::ModelMemoryStore::global()
+            crate::model::memory_store::ModelMemoryStore::global()
                 .note_room_generation_stamped(dbnum, Some(generation));
             true
         }
@@ -1956,7 +1956,7 @@ pub(crate) enum TargetedRecomputeOutcome {
 /// 停放他库命中 → `recompute_dbnum_room_edges(RootScope::Targeted)` → 覆盖面校验 → 链上 ACK 对齐」流程。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn recompute_targeted_for_library(
-    target: crate::fast_model::model_db_adapter::PersistTarget<'_>,
+    target: crate::model::db_adapter::PersistTarget<'_>,
     dbnum: u32,
     target_sesno: u32,
     reason: &str,
@@ -1987,7 +1987,7 @@ pub(crate) async fn recompute_targeted_for_library(
     }
     // 折根要靶着本库的根清单；枚举不出来这一路定不了。
     let library_roots =
-        match crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::model::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,
@@ -2074,7 +2074,7 @@ pub(crate) async fn recompute_targeted_for_library(
             .or_insert_with(|| anc.clone());
     }
     if !unresolved.is_empty() {
-        let gone = match crate::fast_model::window_root_plan::missing_at_target(
+        let gone = match crate::model::window_root_plan::missing_at_target(
             dbnum,
             target_sesno,
             unresolved
@@ -2115,7 +2115,7 @@ pub(crate) async fn recompute_targeted_for_library(
                 .filter(|level| seen.insert(**level))
                 .map(|level| crate::model_domain::generation_root::refno_to_e3d(*level))
                 .collect();
-            let gone_ancestors = match crate::fast_model::window_root_plan::missing_at_target(
+            let gone_ancestors = match crate::model::window_root_plan::missing_at_target(
                 dbnum,
                 target_sesno,
                 ancestor_refnos,
@@ -2339,7 +2339,7 @@ fn plan_debt_sweep_scope(
 /// （[`recompute_targeted_for_library`]），定不了或链断时退整库（[`recompute_dbnum_room_edges_untracked`]）；
 /// 没有任何模型行的空库直接走整库 0ms 快速盖章。
 async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
-    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::model::db_adapter::PersistTarget;
     let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -2503,7 +2503,7 @@ async fn recompute_dbnum_room_edges_now_inner(
     dbnum: u32,
     numbers: &mut LibraryRecomputeNumbers,
 ) -> bool {
-    use crate::fast_model::model_db_adapter::PersistTarget;
+    use crate::model::db_adapter::PersistTarget;
     use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
@@ -2535,9 +2535,9 @@ async fn recompute_dbnum_room_edges_now_inner(
         .map(|state| state.file_latest_sesno.max(state.applied_sesno))
         .unwrap_or_default()
         .max(0) as u32;
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let has_projected = store
-        .roots(crate::fast_model::model_memory_store::ProjectionScope::Current)
+        .roots(crate::model::memory_store::ProjectionScope::Current)
         .into_iter()
         .any(|root| root.dbno() == dbnum);
     let has_durable = match aios_core::SUL_DB
@@ -2566,7 +2566,7 @@ async fn recompute_dbnum_room_edges_now_inner(
         Vec::new()
     } else {
         // 覆盖面分母 = 文件侧 DbSet@T ∪ 持久层 pe 的同口径并集（issue #56）：部署包不带
-        match crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno)
+        match crate::model::window_root_plan::library_target_roots(dbnum, target_sesno)
             .await
         {
             Ok(roots) => roots,
@@ -3029,7 +3029,7 @@ fn sweep_guard_skip_reason(
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
 async fn sweep_once(
-    increment: &dyn crate::fast_model::batch_queue::BatchQueue,
+    increment: &dyn crate::model::batch_queue::BatchQueue,
 ) -> SweepOutcome {
     if let Some(reason) = sweep_guard_skip_reason(
         increment.is_paused(),
@@ -3210,7 +3210,7 @@ pub(crate) fn trigger_immediate_debt_sweep() {
 /// 起清扫器（只起一次）。形状照 `native_runtime` 的 `OnceLock` 那套。
 pub fn ensure_debt_sweep_started<Q>(increment: std::sync::Arc<Q>)
 where
-    Q: crate::fast_model::batch_queue::BatchQueue + 'static,
+    Q: crate::model::batch_queue::BatchQueue + 'static,
 {
     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     STARTED.get_or_init(|| {

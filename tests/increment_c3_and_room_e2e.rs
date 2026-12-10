@@ -30,14 +30,14 @@ use aios_database::model_domain::{
     model_impact::{classify_operation_effects, raw_dchc_code},
     model_update_plan::ModelWorkAction,
 };
-use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
+use aios_database::model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 use aios_database::{spatial::rule_check::room::RoomSemantics, {room::edge_recompute::{RootScope, recompute_dbnum_room_edges}, room::model::{
         ElementRoomHistory, MemoryRoomCalculator, RoomMember, RoomPanelMap, RoomPanels,
         match_room_name_hd, render_unregistered_panel_statements,
-    }, room::predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }, fast_model::{model_db_adapter::{
+    }, room::predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }, {model::db_adapter::{
         PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
         render_records, render_removals, render_tube_branch_resets,
-    }, model_memory_store::{
+    }, model::memory_store::{
         ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, ProjectionCommit,
         ProjectionScope, RootReceipt, packed_refno,
     }}}};

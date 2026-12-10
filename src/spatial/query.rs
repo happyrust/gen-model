@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
 use crate::spatial::centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_distance, segment_bbox,
 };
@@ -1156,7 +1156,7 @@ pub struct Filtered {
 }
 
 /// 负实体 noun（`TOTAL_NEG_NOUN_NAMES`），大小写不敏感。
-pub use crate::fast_model::model_types::is_negative_noun;
+pub use crate::model::types::is_negative_noun;
 
 /// `GET /spatial/negative-nouns` 的清单：`TOTAL_NEG_NOUN_NAMES` 去重、保持原序（原表里
 pub fn negative_nouns() -> Vec<&'static str> {
@@ -1761,7 +1761,7 @@ pub async fn nearby_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::model_memory_store::{
+    use crate::model::memory_store::{
         ProjectedGeometry, ProjectedShape, ProjectionCommit, packed_refno,
     };
     use e3d_model::elmodl::GeometryId;

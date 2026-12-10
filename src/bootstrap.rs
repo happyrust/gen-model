@@ -855,7 +855,7 @@ pub async fn prepare_store_for_mutations(protected: &[u32]) -> anyhow::Result<us
         crate::store_ops::dbnum_state::ensure_increment_state_storage(protected).await?;
     println!("增量状态表检查完成（兼容检查 {migrated} 个旧 DBNUM 水位）");
     retire_dbnum_event().await?;
-    if let Err(e) = crate::fast_model::pdms_inst::init_inst_relate_indices().await {
+    if let Err(e) = crate::model::inst_relate::init_inst_relate_indices().await {
         eprintln!("初始化inst_relate索引失败: {}", e);
     }
     Ok(migrated)
@@ -1139,17 +1139,17 @@ async fn run_ingest_runtime(
     crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");
 
-    if crate::fast_model::mesh_lod1::lod1_enabled() {
+    if crate::model::mesh_lod1::lod1_enabled() {
         let mesh_dir = crate::options::meshes_dir();
         tokio::task::spawn_blocking(move || {
-            for stale in crate::fast_model::mesh_lod1::stale_lod1_dirs(&mesh_dir) {
+            for stale in crate::model::mesh_lod1::stale_lod1_dirs(&mesh_dir) {
                 log::warn!(
                     "[mesh-lod1] 旧策略目录 {} 不再读写（当前 {}），可手工删除",
                     stale.display(),
-                    crate::fast_model::mesh_lod1::LOD1_DIR
+                    crate::model::mesh_lod1::LOD1_DIR
                 );
             }
-            crate::fast_model::mesh_lod1::prepare_canonical_lod1(&mesh_dir);
+            crate::model::mesh_lod1::prepare_canonical_lod1(&mesh_dir);
         });
     }
 

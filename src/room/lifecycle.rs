@@ -1,6 +1,6 @@
 //! 房间子域启动生命周期编排。
 
-use crate::fast_model::batch_queue::BatchQueue;
+use crate::model::batch_queue::BatchQueue;
 use crate::room::resident::StartupInitOutcome;
 
 /// 启动时优先补齐中断的房间重初始化，再进入逐库房间更新检查。

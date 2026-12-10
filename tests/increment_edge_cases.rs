@@ -36,14 +36,11 @@ use aios_database::model_domain::{
         pure_translation, republish_gate, translate_bounds,
     },
 };
-use aios_database::fast_model::{
-    rigid_republish::{nearest_anchor, republish_records},
-    window_root_plan::{
+use aios_database::{model::rigid_republish::{nearest_anchor, republish_records}, model::window_root_plan::{
         PersistedRoot, RemovedUnit, WindowImpact, delete_coverage_gap_warning, plan_window_roots,
         uncovered_removed_units,
-    },
-};
-use aios_database::fast_model::model_memory_store::{ ProjectedGeometry, ProjectedShape, packed_refno, };
+    }};
+use aios_database::model::memory_store::{ ProjectedGeometry, ProjectedShape, packed_refno, };
 use e3d_io::refno::RefNo;
 use e3d_model::elmodl::GeometryId;
 use glam::{DMat4, DVec3};

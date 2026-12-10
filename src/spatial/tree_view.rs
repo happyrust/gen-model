@@ -1097,7 +1097,7 @@ mod tests {
         assert_eq!(LeafSelector::Unit(refno(10)).label(), format!("unit:{}", refno(10)));
     }
 
-    use crate::fast_model::model_memory_store::ModelMemoryStore;
+    use crate::model::memory_store::ModelMemoryStore;
     use crate::spatial::query::scan_tree;
     use crate::spatial::rooms::{RoomRef, room_scope_with_member_rooms};
     use crate::spatial::state::SpatialTreeState;

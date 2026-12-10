@@ -4,7 +4,7 @@
 //! `DELETE /model/subtree`），库行「清理模型（整库）」是**整个库**（[`dbnum_mesh_ids`]，
 //! `DELETE /dbnums/{dbnum}/model`）。两条删除例程（`on_demand_model::AiosDBManager::clear_model_scope`
 //! 与 `fast_delete::wipe_dbnum_model_face`）按 [`ClearGeometry`] 决定要不要连几何一起清；HTTP 层只传
-//! 自己重新生成时写回（`pdms_inst::render_inst_geo_upsert` + `e3d_mesh_store::ensure_mesh_file`）。
+//! 自己重新生成时写回（`model::inst_relate::render_inst_geo_upsert` + `model::mesh_store::ensure_mesh_file`）。
 //! 这句话说的是**烘焙键**（一件一份的成品网格，库上没有 `inst_geo` 行、没有边）：丢的只是一个文件，
 //! 头一种是**单位几何**（[`shared_unit_keys`]）：全项目所有隐含直管段共用 `inst_geo:⟨2⟩`
 //! （`TUBI_GEO_HASH`）/ `⟨1⟩`（`BOXI_GEO_HASH`），单位球是 `3`；`1/2/3.mesh` 没有任何生成路径会写回
@@ -29,7 +29,7 @@ use aios_core::prim_geo::basic::{BOXI_GEO_HASH, TUBI_GEO_HASH};
 use serde::Deserialize;
 use surrealdb::{Surreal, engine::any::Any};
 
-use crate::fast_model::model_memory_store::{
+use crate::model::memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
 };
 
@@ -345,7 +345,7 @@ pub(crate) async fn delete_inst_geo_rows(
 ) -> anyhow::Result<InstGeoRowsPurge> {
     let keys = ids
         .iter()
-        .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key.as_str()))
+        .filter(|key| crate::model::mesh_store::is_valid_mesh_key(key.as_str()))
         .filter(|key| !is_shared_unit_key(key.as_str()))
         .collect::<Vec<_>>();
     if keys.len() > INST_GEO_DELETE_BATCH
@@ -438,7 +438,7 @@ const MESH_FILE_REMOVE_WORKERS: usize = 8;
 /// 删掉这些键对应的 `.mesh`（显式目录版：测试对一次性临时目录执行时用，与写侧的
 /// `meshes_dir_for(option)` 同一个理由）。
 pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPurgeReport {
-    let has_lod1_dir = crate::fast_model::mesh_lod1::lod1_dir(dir).is_dir();
+    let has_lod1_dir = crate::model::mesh_lod1::lod1_dir(dir).is_dir();
     if ids.len() < MESH_FILE_REMOVE_PARALLEL_AT {
         let slice: Vec<&String> = ids.iter().collect();
         return remove_mesh_files_slice(dir, &slice, has_lod1_dir);
@@ -476,7 +476,7 @@ pub(crate) fn remove_mesh_files_in(dir: &Path, ids: &BTreeSet<String>) -> MeshPu
 fn remove_mesh_files_slice(dir: &Path, ids: &[&String], has_lod1_dir: bool) -> MeshPurgeReport {
     let mut report = MeshPurgeReport::default();
     for &mesh_id in ids {
-        if !crate::fast_model::e3d_mesh_store::is_valid_mesh_key(mesh_id) {
+        if !crate::model::mesh_store::is_valid_mesh_key(mesh_id) {
             report
                 .failed
                 .push((mesh_id.clone(), "网格键字符集非法，未拼路径".to_string()));
@@ -494,8 +494,8 @@ fn remove_mesh_files_slice(dir: &Path, ids: &[&String], has_lod1_dir: bool) -> M
         // 粗网格与它的「不值得」标记随 L0 走（ADR-096）：目录不在时整批跳过额外两个 syscall。
         if has_lod1_dir {
             for path in [
-                crate::fast_model::mesh_lod1::lod1_mesh_path(dir, mesh_id),
-                crate::fast_model::mesh_lod1::lod1_marker_path(dir, mesh_id),
+                crate::model::mesh_lod1::lod1_mesh_path(dir, mesh_id),
+                crate::model::mesh_lod1::lod1_marker_path(dir, mesh_id),
             ] {
                 match std::fs::remove_file(&path) {
                     Ok(()) => {
@@ -522,11 +522,11 @@ pub(crate) async fn scope_line_ids(
         .lines_of_root(ProjectionScope::Current, root)
         .into_iter()
         .map(|line| line.line_id)
-        .filter(|id| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(id))
+        .filter(|id| crate::model::mesh_store::is_valid_mesh_key(id))
         .collect();
     if include_durable {
         ids.extend(
-            crate::fast_model::line_rows::durable_scope_line_ids(
+            crate::model::line_rows::durable_scope_line_ids(
                 &*aios_core::SUL_DB,
                 root,
             )
@@ -545,11 +545,11 @@ pub(crate) async fn dbnum_line_ids(
         .lines_of_dbnum(ProjectionScope::Current, dbnum)
         .into_iter()
         .map(|line| line.line_id)
-        .filter(|id| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(id))
+        .filter(|id| crate::model::mesh_store::is_valid_mesh_key(id))
         .collect();
     if include_durable {
         ids.extend(
-            crate::fast_model::line_rows::durable_dbnum_line_ids(
+            crate::model::line_rows::durable_dbnum_line_ids(
                 &*aios_core::SUL_DB,
                 dbnum,
             )
@@ -594,7 +594,7 @@ pub async fn purge_line_files_in(
         let remaining: BTreeSet<String> = candidates.difference(&in_use).cloned().collect();
         if !remaining.is_empty() {
             in_use.extend(
-                crate::fast_model::line_rows::durable_line_ids_in_use(db, &remaining).await?,
+                crate::model::line_rows::durable_line_ids_in_use(db, &remaining).await?,
             );
         }
     }
@@ -604,7 +604,7 @@ pub async fn purge_line_files_in(
     let removed = tokio::task::spawn_blocking(move || {
         let mut count = 0usize;
         for line_id in to_remove {
-            if !crate::fast_model::e3d_mesh_store::is_valid_mesh_key(&line_id) {
+            if !crate::model::mesh_store::is_valid_mesh_key(&line_id) {
                 continue;
             }
             match std::fs::remove_file(dir.join(format!("{line_id}.lines"))) {
@@ -736,7 +736,7 @@ mod tests {
     /// 粗网格随 L0 走（ADR-096）：`lod1-v1/{键}.mesh` 与 `.none` 标记一并删、只计 `.mesh`；别的键的
     #[test]
     fn the_purge_takes_the_lod1_copy_and_its_marker_along_with_the_l0_mesh() {
-        use crate::fast_model::mesh_lod1::{lod1_dir, lod1_marker_path, lod1_mesh_path};
+        use crate::model::mesh_lod1::{lod1_dir, lod1_marker_path, lod1_mesh_path};
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(lod1_dir(dir.path())).unwrap();
         for key in ["e3d_baked_v2_aa", "e3d_baked_v2_bb", "e3d_baked_v2_keep"] {
@@ -916,8 +916,8 @@ mod tests {
     use e3d_model::primitive_instance::PrimitiveMeshKey;
     use glam::DMat4;
 
-    use crate::fast_model::model_db_adapter::{WriteMode, render_records};
-    use crate::fast_model::model_memory_store::{ProjectedTube, packed_refno};
+    use crate::model::db_adapter::{WriteMode, render_records};
+    use crate::model::memory_store::{ProjectedTube, packed_refno};
 
     /// 标准图元 BOX 的键：全库的 BOX 共用 `BoxV1` 这一行（真库 `inst_geo:⟨12296242654610097853⟩`，
     /// 2026-11-11 时 7999 有 261 只、8000 有 46 只 BOX 挂在它上面）。
@@ -1417,7 +1417,7 @@ mod tests {
             vec!["bad/../key_1", "bad/../key_2"]
         );
         let dir_with_lod = tempfile::tempdir().unwrap();
-        let lod_sub = crate::fast_model::mesh_lod1::lod1_dir(dir_with_lod.path());
+        let lod_sub = crate::model::mesh_lod1::lod1_dir(dir_with_lod.path());
         std::fs::create_dir_all(&lod_sub).unwrap();
         let mut ids_lod = BTreeSet::new();
         for i in 0..180 {
@@ -1425,13 +1425,13 @@ mod tests {
             std::fs::write(dir_with_lod.path().join(format!("{key}.mesh")), b"m").unwrap();
             if i % 2 == 0 {
                 std::fs::write(
-                    crate::fast_model::mesh_lod1::lod1_mesh_path(dir_with_lod.path(), &key),
+                    crate::model::mesh_lod1::lod1_mesh_path(dir_with_lod.path(), &key),
                     b"l1",
                 )
                 .unwrap();
             } else {
                 std::fs::write(
-                    crate::fast_model::mesh_lod1::lod1_marker_path(dir_with_lod.path(), &key),
+                    crate::model::mesh_lod1::lod1_marker_path(dir_with_lod.path(), &key),
                     b"",
                 )
                 .unwrap();

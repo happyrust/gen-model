@@ -973,7 +973,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
         &mem,
         &fork,
         &[
-            crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL,
+            crate::model::inst_relate::INST_RELATE_INDEX_SQL,
             &renamed,
             &deleted,
             probe_rows,

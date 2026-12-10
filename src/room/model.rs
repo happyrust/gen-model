@@ -703,7 +703,7 @@ pub(crate) struct ElementRoomEdge {
 }
 
 /// 房间归属判定对一件几何的全部要求：挂在哪个构件上、世界盒、网格与「网格 → 世界」的变换。
-/// 两种来源都实现它——投影记录（本进程生成的根，[`crate::fast_model::model_memory_store::ProjectedGeometry`]）
+/// 两种来源都实现它——投影记录（本进程生成的根，[`crate::model::memory_store::ProjectedGeometry`]）
 /// （[`MemoryRoomCalculator::calculate_for_root`]）与渲染（[`MemoryRoomCalculator::render_root_room_edges`]）
 pub(crate) trait RoomInput {
     /// 归属挂在哪个构件上（隐式管身挂容器）。
@@ -716,7 +716,7 @@ pub(crate) trait RoomInput {
     fn mesh_to_world(&self) -> DMat4;
 }
 
-impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
+impl RoomInput for crate::model::memory_store::ProjectedGeometry {
     fn element(&self) -> RefnoEnum {
         crate::model_domain::generation_root::refno_from_e3d(self.source_refno)
     }
@@ -737,8 +737,8 @@ impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
         projected_mesh_to_world(
             self.world_transform,
             match &self.shape {
-                crate::fast_model::model_memory_store::ProjectedShape::Baked => None,
-                crate::fast_model::model_memory_store::ProjectedShape::Canonical {
+                crate::model::memory_store::ProjectedShape::Baked => None,
+                crate::model::memory_store::ProjectedShape::Canonical {
                     local_transform,
                     ..
                 } => Some(*local_transform),
@@ -749,16 +749,16 @@ impl RoomInput for crate::fast_model::model_memory_store::ProjectedGeometry {
 }
 
 /// 投影记录的「网格 → 世界」：烘焙实体只有世界变换；标准图元把本地摆放折进去（`world × local`）。
-/// （`e3d_model_service::persisted_transform`），再与库行回读（[`durable_room_inputs`]）同一个乘法、同一个
+/// （`model::service::persisted_transform`），再与库行回读（[`durable_room_inputs`]）同一个乘法、同一个
 /// f32，所以向它对齐：直接用 e3d-model 的 f64 矩阵会与库行合成的差几微米，正好贴着房间边界的构件（AMS SCTN
-/// `tubi_relate` 行读回的实例变换也是单位阵（`model_record_reader::projection_record_to_query` /
+/// `tubi_relate` 行读回的实例变换也是单位阵（`model::record_reader::projection_record_to_query` /
 /// [`durable_room_inputs`]）。这里若再乘一次本地摆放，标准管身的判定点就落到 Plant UI 画的网格之外，
 pub(crate) fn projected_mesh_to_world(
     world_transform: DMat4,
     canonical_local: Option<DMat4>,
     implied_tube: bool,
 ) -> DMat4 {
-    use crate::fast_model::model_types::persisted_transform;
+    use crate::model::types::persisted_transform;
     let local = match canonical_local {
         Some(local_transform) if !implied_tube => persisted_transform(local_transform),
         _ => Transform::IDENTITY,
@@ -768,7 +768,7 @@ pub(crate) fn projected_mesh_to_world(
         .as_dmat4()
 }
 
-/// bake 时手上的一件几何（`e3d_model_service::BakedElement` 折成房间判定要的形状，B/T2）：与它随后
+/// bake 时手上的一件几何（`model::service::BakedElement` 折成房间判定要的形状，B/T2）：与它随后
 /// 变成的投影记录字段相同——`element` 同 `geometry_source_refno`、`label` 同投影记录 id、世界盒同一份、
 /// `mesh_to_world` 同 [`projected_mesh_to_world`]（世界变换取发布时存下的那一个）。判定点不读盘：
 #[derive(Debug, Clone)]
@@ -802,7 +802,7 @@ impl RoomInput for BakedRoomInput {
     }
 }
 
-/// 库上读回的一件几何（`model_record_reader::durable_records_of_root` 一行里的一条实例），已折成房间
+/// 库上读回的一件几何（`model::record_reader::durable_records_of_root` 一行里的一条实例），已折成房间
 #[derive(Debug, Clone)]
 pub(crate) struct DurableRoomGeometry {
     element: RefnoEnum,
@@ -837,7 +837,7 @@ impl RoomInput for DurableRoomGeometry {
 /// 把库上的模型行折成房间判定的输入：一行一条或多条实例（`insts_flat`，旧行走 `geo_relate`），每条实例
 /// 一件几何、共用该行的世界盒；「网格 → 世界」= 行上的世界变换 × 实例的本地变换——烘焙实体（`booled_id`）
 /// 与管身（`tubi_relate`）读回来的本地变换是单位阵，落库时本地摆放已折进世界变换，与投影记录的 `Baked`
-/// 同义（`model_record_reader::projection_record_to_query` 的反向）。读回的行已由 SQL 过滤掉没有世界盒 /
+/// 同义（`model::record_reader::projection_record_to_query` 的反向）。读回的行已由 SQL 过滤掉没有世界盒 /
 /// 世界变换的（`aabb.d != NONE AND world_trans.d != NONE`）。
 pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeometry> {
     rows.iter()
@@ -859,7 +859,7 @@ pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeom
 
 /// Fixed room-definition view. Construction and calculation have no database
 /// handle, global spatial tree or historical-membership dependency.
-// `pub`：它出现在 `model_db_adapter::frozen_room_calculator` / `persist_roots_batched` 的公开签名里，
+// `pub`：它出现在 `model::db_adapter::frozen_room_calculator` / `persist_roots_batched` 的公开签名里，
 // `e3d_persist_smoke --batched` 要拿着它传；字段仍然私有。
 pub struct MemoryRoomCalculator {
     panels: PanelIndex,
@@ -919,7 +919,7 @@ pub(crate) fn box_mesh_for_test(min: Vec3, max: Vec3) -> PlantMesh {
 #[cfg(test)]
 mod memory_calculation_tests {
     use super::*;
-    use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape};
+    use crate::model::memory_store::{ProjectedGeometry, ProjectedShape};
     use crate::room::resident::{MeshCache, ResidentForm, ResidentManifest};
 
     fn record(id: u32, min: f32, max: f32) -> ProjectedGeometry {
@@ -1078,7 +1078,7 @@ mod memory_calculation_tests {
     /// （有边没边都在册、去重、升序）与收拢后的边装成一份；JSON 来回相等；旧回执没有 `room` 一格 → `None`。
     #[test]
     fn carried_room_edges_round_trip_and_list_every_element_of_the_root() {
-        use crate::fast_model::model_memory_store::{CarriedRoomEdges, RootReceipt};
+        use crate::model::memory_store::{CarriedRoomEdges, RootReceipt};
         let edge = |element: u32, panel: u32, inside: u8, dist: f32| ElementRoomEdge {
             panel: RefnoEnum::from(RefU64::from_two_nums(7000, panel)),
             room_num: format!("R{panel}"),
@@ -1364,7 +1364,7 @@ impl MemoryRoomCalculator {
         dbnum: u32,
         model_sesno: i32,
         room_definition_version: &str,
-        records: &[crate::fast_model::model_memory_store::ProjectedGeometry],
+        records: &[crate::model::memory_store::ProjectedGeometry],
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         self.calculate_with_points(
             dbnum,
@@ -1410,7 +1410,7 @@ impl MemoryRoomCalculator {
 
     /// 纯内存构造最小房间计算器：仅接收房间面板映射与面板内存三角网（`(panel, mesh, world_transform)`），
     /// 无需常驻模型、E3D 文件或磁盘 `.mesh` 目录，可直接传入
-    /// [`crate::fast_model::model_db_adapter::recompute_dbnum_room_edges`]。
+    /// [`crate::model::db_adapter::recompute_dbnum_room_edges`]。
     /// - `definition_version` 由房间映射与全部在册可用面板的包围盒/网格指纹经 SHA-256 确定性算出。
     pub fn from_memory_panels(
         map: RoomPanelMap,
@@ -1566,7 +1566,7 @@ impl MemoryRoomCalculator {
         dbnum: u32,
         model_sesno: i32,
         room_definition_version: &str,
-        records: &[crate::fast_model::model_memory_store::ProjectedGeometry],
+        records: &[crate::model::memory_store::ProjectedGeometry],
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         #[cfg(test)]
         let mut reads = HashMap::<String, usize>::new();
@@ -1598,9 +1598,9 @@ impl MemoryRoomCalculator {
         dbnum: u32,
         model_sesno: i32,
         room_definition_version: &str,
-        records: &[crate::fast_model::model_memory_store::ProjectedGeometry],
+        records: &[crate::model::memory_store::ProjectedGeometry],
         points: impl FnMut(
-            &crate::fast_model::model_memory_store::ProjectedGeometry,
+            &crate::model::memory_store::ProjectedGeometry,
         ) -> anyhow::Result<Vec<Point<Real>>>,
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         anyhow::ensure!(
@@ -1655,7 +1655,7 @@ impl MemoryRoomCalculator {
     /// 按构件先删后插：这一根投影里每个构件各一句 `DELETE {element}<-room_relate`，再把算出来的
     /// 成员边 `INSERT RELATION` 回去——新归属为空的构件只剩那句 DELETE，旧边随之清掉。构件本身是
     /// 面板（在册与否都算）时再补 `room_panel_relate` 那一半：删掉指向它的旧 `房间 → 面板` 入边，
-    /// 构件不在 `records` 里，它的边由对账删除那一半清（`model_db_adapter::room_edges_to_clear`）。
+    /// 构件不在 `records` 里，它的边由对账删除那一半清（`model::db_adapter::room_edges_to_clear`）。
     /// 语句以 `;\n` 收尾，直接 `push_str` 进发布事务的语句串。
     /// 必然算不出指向它们的边，`DELETE` 若照样清掉就是拿「没算」当「算出来是空的」。保护集非空时
     /// 这一根先 `LET $room_protected_panels = [...]` 一句，每个构件的 `DELETE` 带
@@ -1777,9 +1777,9 @@ impl MemoryRoomCalculator {
 }
 
 impl ElementRoomEdge {
-    /// 进根回执的 wire 形（[`crate::fast_model::model_memory_store::CarriedRoomEdge`]）。
-    pub(crate) fn to_carried(&self) -> crate::fast_model::model_memory_store::CarriedRoomEdge {
-        crate::fast_model::model_memory_store::CarriedRoomEdge {
+    /// 进根回执的 wire 形（[`crate::model::memory_store::CarriedRoomEdge`]）。
+    pub(crate) fn to_carried(&self) -> crate::model::memory_store::CarriedRoomEdge {
+        crate::model::memory_store::CarriedRoomEdge {
             panel: self.panel.to_string(),
             room_num: self.room_num.clone(),
             member: self.member.refno.to_string(),
@@ -1790,7 +1790,7 @@ impl ElementRoomEdge {
 
     /// 从根回执的 wire 形读回。
     pub(crate) fn from_carried(
-        carried: &crate::fast_model::model_memory_store::CarriedRoomEdge,
+        carried: &crate::model::memory_store::CarriedRoomEdge,
     ) -> Self {
         Self {
             panel: RefnoEnum::from(carried.panel.as_str()),
@@ -1809,9 +1809,9 @@ pub(crate) fn carry_root_edges(
     generation: &str,
     elements: impl IntoIterator<Item = RefnoEnum>,
     edges: impl IntoIterator<Item = ElementRoomEdge>,
-) -> crate::fast_model::model_memory_store::CarriedRoomEdges {
+) -> crate::model::memory_store::CarriedRoomEdges {
     let elements: BTreeSet<String> = elements.into_iter().map(|e| e.to_string()).collect();
-    crate::fast_model::model_memory_store::CarriedRoomEdges {
+    crate::model::memory_store::CarriedRoomEdges {
         generation: generation.to_string(),
         elements: elements.into_iter().collect(),
         edges: merge_root_edges(edges)
@@ -1847,7 +1847,7 @@ fn memory_model_world_points<G: RoomInput>(
 }
 
 /// 网格 → 这件几何的世界判定点。**全仓只有这一处定义**：盘上回读（[`memory_model_world_points`]）与
-/// bake 时手上那份就要写盘的网格（`e3d_model_service::bake_element`）都走它——增量算出的边要与从零
+/// bake 时手上那份就要写盘的网格（`model::service::bake_element`）都走它——增量算出的边要与从零
 pub(crate) fn world_points_of(
     mesh: &PlantMesh,
     mesh_to_world: DMat4,

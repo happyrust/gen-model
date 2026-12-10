@@ -7,11 +7,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aios_database::e3d_direct::direct_store::DbPin;
-use aios_database::fast_model::model_source::{RootDbError, dbnum_of_root_in};
+use aios_database::model::source::{RootDbError, dbnum_of_root_in};
 use e3d_io::{RefNo, read_stats};
 
 const DIRECT_STORE: &str = include_str!("../src/e3d_direct/direct_store.rs");
-const MODEL_SOURCE: &str = include_str!("../src/fast_model/model_source.rs");
+const MODEL_SOURCE: &str = include_str!("../src/model/source.rs");
 const INCREMENT_RECONCILE: &str = include_str!("../crates/aios-increment/src/reconcile.rs");
 const ELEMENT_ATTRIBUTES: &str = include_str!("../src/e3d_direct/element_attributes.rs");
 const DIRECT_TREE: &str = include_str!("../src/model_domain/direct_tree.rs");

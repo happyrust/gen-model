@@ -42,7 +42,7 @@ pub const PE_REPLACE_ASSIGNMENTS: &str = "name = $input.name, noun = $input.noun
      lock = $input.lock, deleted = $input.deleted, refno = $input.refno, owner = $input.owner, \
      dependency = $input.dependency";
 
-/// 写入口径：**没有逐元素的 UPSERT / UPDATE**（与 `model_db_adapter::WriteMode` 同名同义）。
+/// 写入口径：**没有逐元素的 UPSERT / UPDATE**（与 `model::db_adapter::WriteMode` 同名同义）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
     /// 库里还没有这一批：只插，撞上已有 id 就跳过（基线「已有行赢」）。

@@ -223,8 +223,8 @@ def check_workspace_hack_invariants() -> None:
                 )
 
 
-# The four fast_model domains name each other (room <-> model and friends), so they share one rank.
-DOMAIN_GROUP = ("fast_model", "model", "room", "spatial", "history")
+# The four model-side domains name each other (room <-> model and friends), so they share one rank.
+DOMAIN_GROUP = ("model", "room", "spatial", "history")
 LAYERS = ("e3d_direct", "store_ops", "model_domain", DOMAIN_GROUP, "runtime_exec")  # low to high
 
 
@@ -607,9 +607,9 @@ def check_memory_store_leaf() -> None:
     """Ensure the memory store, model types, and ptset rows stay leaf modules among the domain layers."""
     adj = _group_submodule_edges(DOMAIN_GROUP)
     for leaf, allowed in (
-        ("fast_model::model_types", set()),
-        ("fast_model::ptset_rows", set()),
-        ("fast_model::model_memory_store", {"fast_model::model_types", "fast_model::ptset_rows"}),
+        ("model::types", set()),
+        ("model::ptset_rows", set()),
+        ("model::memory_store", {"model::types", "model::ptset_rows"}),
     ):
         disallowed = sorted(adj.get(leaf, set()) - allowed)
         if disallowed:
@@ -624,7 +624,7 @@ def check_sealed_seams() -> None:
             ("impl std::ops::Deref for IncrementHost", "pub fn plane("),
         ),
         (
-            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            REPO_ROOT / "src/model/batch_queue.rs",
             ("Deref for dyn BatchQueue", "fn plane("),
         ),
         (
@@ -632,11 +632,11 @@ def check_sealed_seams() -> None:
             ("PrecomputedFingerprintsGuard",),
         ),
         (
-            REPO_ROOT / "src/fast_model/durable_root_hydrate.rs",
+            REPO_ROOT / "src/model/durable_root_hydrate.rs",
             ("HydrateGuard", "thread_local!"),
         ),
         (
-            REPO_ROOT / "src/fast_model/e3d_model_service.rs",
+            REPO_ROOT / "src/model/service.rs",
             (
                 "pub(crate) use window_plan::*",
                 "pub(crate) use input_cache::*",
@@ -700,7 +700,7 @@ def check_sealed_seams() -> None:
             (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
         ),
         (
-            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            REPO_ROOT / "src/model/batch_queue.rs",
             (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
         ),
     )
@@ -717,34 +717,34 @@ def check_sealed_seams() -> None:
 def check_domain_seams() -> None:
     """Prevent reintroducing model-service cycles or bypassed seams among the domain layers."""
     adj = _group_submodule_edges(DOMAIN_GROUP)
-    service = "fast_model::e3d_model_service"
+    service = "model::service"
     for mod in (
-        "fast_model::durable_root_hydrate",
-        "fast_model::e3d_mesh_store",
-        "fast_model::line_rows",
-        "fast_model::mesh_lod1",
-        "fast_model::model_db_adapter",
-        "fast_model::model_idle_release",
-        "fast_model::model_record_reader",
-        "fast_model::model_source",
-        "fast_model::model_write_behind",
+        "model::durable_root_hydrate",
+        "model::mesh_store",
+        "model::line_rows",
+        "model::mesh_lod1",
+        "model::db_adapter",
+        "model::idle_release",
+        "model::record_reader",
+        "model::source",
+        "model::write_behind",
         "room::model",
-        "fast_model::root_set_cache",
-        "fast_model::source_inputs",
+        "model::root_set_cache",
+        "model::source_inputs",
     ):
         if service in adj.get(mod, set()):
             fail(f"{mod} must not depend on {service}")
-    for mod in ("fast_model::source_inputs", "fast_model::root_set_cache"):
+    for mod in ("model::source_inputs", "model::root_set_cache"):
         disallowed = sorted(
             adj.get(mod, set())
-            & {service, "fast_model::model_source", "fast_model::model_idle_release", "fast_model::window_root_plan"}
+            & {service, "model::source", "model::idle_release", "model::window_root_plan"}
         )
         if disallowed:
             fail(f"{mod} must stay lower-level and avoid {', '.join(disallowed)}")
     for mod, dep in (
-        ("fast_model::model_db_adapter", "fast_model::model_write_behind"),
-        ("fast_model::e3d_mesh_store", "fast_model::mesh_lod1"),
-        (service, "fast_model::window_root_plan"),
+        ("model::db_adapter", "model::write_behind"),
+        ("model::mesh_store", "model::mesh_lod1"),
+        (service, "model::window_root_plan"),
         ("room::read_through", "room::reinit"),
         ("room::recompute", "room::reinit"),
         ("room::reverse", "room::reinit"),

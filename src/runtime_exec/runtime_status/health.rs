@@ -47,12 +47,12 @@ pub fn health_status(
 }
 
 pub fn model_cache_health(store_reachable: bool) -> Value {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let (resident_records, resident_roots) = store.current_counts();
     let overlay = store.overlay_footprint();
     let element_cache =
-        crate::fast_model::e3d_model_service::generation_input_cache_footprint();
-    let generation_inputs = crate::fast_model::e3d_model_service::generation_input_cache_limits();
+        crate::model::service::generation_input_cache_footprint();
+    let generation_inputs = crate::model::service::generation_input_cache_limits();
     let historical_scopes = store.historical_footprint();
     let historical_store =
         crate::history::historical_model::HistoricalModelStore::try_global()
@@ -94,8 +94,8 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
             "snapshots_detail": historical_scopes,
         },
     });
-    health["write_behind"] = json!(crate::fast_model::model_write_behind::snapshot());
-    health["idle_release"] = json!(crate::fast_model::model_idle_release::snapshot());
+    health["write_behind"] = json!(crate::model::write_behind::snapshot());
+    health["idle_release"] = json!(crate::model::idle_release::snapshot());
     health["realtime_history"] = realtime_history_health();
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
@@ -137,7 +137,7 @@ pub fn storage_version_health() -> Value {
 pub fn realtime_history_health() -> Value {
     let state = crate::history::realtime::RealtimeHistoryState::global();
     let stats = state.cache().stats();
-    let input = crate::fast_model::e3d_model_service::historical_input_stats();
+    let input = crate::model::service::historical_input_stats();
     json!({
         "cache_entries": stats.entries,
         "cache_capacity": stats.capacity,
@@ -717,7 +717,7 @@ where
         object.insert("geom_errors".into(), json!(geom_errors));
         object.insert(
             "catalogue_reconcile".into(),
-            json!(crate::fast_model::model_coverage::catalogue_reconcile_snapshot()),
+            json!(crate::model::coverage::catalogue_reconcile_snapshot()),
         );
         object.insert(
             "generator_reconcile".into(),

@@ -8,7 +8,7 @@ mod mbd_db;
 
 use std::sync::Arc;
 
-use aios_database::fast_model::e3d_model_service::parse_refno;
+use aios_database::model::service::parse_refno;
 use aios_server::ApiError;
 use aios_server::mbd::{ MbdBatchObjectsRequest, respond, respond_object, respond_objects, };
 use axum::Json;

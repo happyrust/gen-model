@@ -26,7 +26,7 @@ use crate::e3d_direct::e3d_collector::open_pinned_set;
 use crate::model_domain::generation_root::{
     SubtreeElement, refno_from_e3d, subtree_element_from_set,
 };
-use crate::fast_model::source_inputs::SourceIndex;
+use crate::model::source_inputs::SourceIndex;
 use crate::room::model::{RoomPanelMap, room_panel_map_from_groups};
 
 /// 房间层级口径：默认按项目在编译期选定，也可通过 `DbOption.toml` 或运行期 `PUT /api/v1/rooms/rule` 覆盖。
@@ -673,7 +673,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
                 .map(crate::e3d_direct::mdb_membership::install)
             })?;
     let missing_design = membership.missing_design_files();
-    let (pins, _) = crate::fast_model::source_inputs::current_mdb_sources()?;
+    let (pins, _) = crate::model::source_inputs::current_mdb_sources()?;
     let desi_pins: Vec<_> = pins
         .into_iter()
         .filter(|pin| pin.db_type.eq_ignore_ascii_case("DESI"))
@@ -683,7 +683,7 @@ pub(crate) async fn latest_frozen_sources() -> anyhow::Result<FrozenDesignSource
             let sesno = match pin.sesno {
                 Some(sesno) => sesno,
                 None => {
-                    crate::fast_model::model_source::latest_source_version_of_file(
+                    crate::model::source::latest_source_version_of_file(
                         pin.dbnum as u32,
                         &pin.db_type,
                         &pin.file,
@@ -792,7 +792,7 @@ where
             continue;
         }
         let stored = if policy.reads_cache() {
-            crate::fast_model::model_artifact::load_value::<Vec<RoomGroup>>(
+            crate::model::artifact::load_value::<Vec<RoomGroup>>(
                 cache_dir,
                 &artifact_key,
             )
@@ -841,7 +841,7 @@ where
                 format!("room topology slot {index} out of bounds (total {total})")
             })?;
             anyhow::ensure!(slot.is_none(), "duplicate room topology slot {index}");
-            crate::fast_model::model_artifact::store_value(cache_dir, &artifact_key, &fresh)?;
+            crate::model::artifact::store_value(cache_dir, &artifact_key, &fresh)?;
             let fresh = Arc::new(fresh);
             {
                 let mut guard = cache
@@ -905,7 +905,7 @@ pub async fn load_room_groups_from_files(
             async move {
             let missed_sources: Vec<_> = misses.iter().map(|m| m.source.clone()).collect();
             let service =
-                crate::fast_model::e3d_model_service::E3dModelService::from_frozen_sources(
+                crate::model::service::E3dModelService::from_frozen_sources(
                     &missed_sources,
                     true,
                 )
@@ -922,7 +922,7 @@ pub async fn load_room_groups_from_files(
                     let dbnum = miss.dbnum;
                     let sesno = miss.sesno;
                     let index =
-                        crate::fast_model::source_inputs::scan_index_cached(
+                        crate::model::source_inputs::scan_index_cached(
                             &file,
                             Some(sesno),
                         )
@@ -1472,7 +1472,7 @@ mod tests {
             "room-groups-v2:7001:10:{token_7001}:{:?}",
             RoomHierarchy::Hd
         );
-        crate::fast_model::model_artifact::store_value(dir.path(), &artifact_7001, &cached_7001).unwrap();
+        crate::model::artifact::store_value(dir.path(), &artifact_7001, &cached_7001).unwrap();
 
         let misses_seen = Arc::new(Mutex::new(Vec::new()));
         let build_calls = Arc::new(AtomicUsize::new(0));
@@ -1659,7 +1659,7 @@ mod tests {
             sources[0].commit_token_json().unwrap(),
             Arc::new(stale(1)),
         );
-        crate::fast_model::model_artifact::store_value(
+        crate::model::artifact::store_value(
             dir.path(),
             &artifact_key(&sources[1]),
             &stale(2),
@@ -1728,7 +1728,7 @@ mod tests {
         assert_eq!(names(&regenerated), fresh);
         for source in &sources {
             let stored: Vec<RoomGroup> =
-                crate::fast_model::model_artifact::load_value(dir.path(), &artifact_key(source)).expect("重扫结果写回了盘上工件");
+                crate::model::artifact::load_value(dir.path(), &artifact_key(source)).expect("重扫结果写回了盘上工件");
             assert!(stored[0].name.starts_with("/FRESH-"), "{stored:?}");
         }
         let counter = Arc::clone(&rescans);

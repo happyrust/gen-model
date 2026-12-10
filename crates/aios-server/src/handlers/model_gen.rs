@@ -55,7 +55,7 @@ pub async fn model_delete_subtree(
         )));
     }
     // 读路由（与 `model_generate` 同一段）：解不出所属库就不路由，交给清理路径报它该报的错。
-    let route = match aios_database::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
+    let route = match aios_database::model::service::E3dModelService::dbnum_for_roots(
         std::slice::from_ref(&query.refno),
     )
     .await
@@ -659,7 +659,7 @@ pub async fn dbnum_model_roots(
             .map(|root| root.generation_root.clone())
             .collect::<Vec<_>>();
         Some(
-            aios_database::fast_model::model_coverage::generation_roots_cache_current(&refnos)
+            aios_database::model::coverage::generation_roots_cache_current(&refnos)
                 .await
                 .map_err(ApiError::from_domain)?,
         )

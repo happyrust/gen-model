@@ -1139,7 +1139,7 @@ impl IncrementHost {
     }
 }
 
-impl crate::fast_model::batch_queue::BatchQueue for IncrementHost {
+impl crate::model::batch_queue::BatchQueue for IncrementHost {
     fn watch_admits(&self, dbnum: u32) -> bool {
         self.plane.watch_admits(dbnum)
     }
@@ -1259,7 +1259,7 @@ pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Erro
     caused_by::<ModelGenerationInProgress>(error)
         || caused_by::<ModelStaleAfterGeneration>(error)
         || caused_by::<InitializationNotReady>(error)
-        || caused_by::<crate::fast_model::model_memory_store::OverlayRejected>(error)
+        || caused_by::<crate::model::memory_store::OverlayRejected>(error)
         || error.chain().any(|cause| {
             cause
                 .to_string()

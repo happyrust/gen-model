@@ -4,7 +4,7 @@
 use crate::{spatial::query::{
         self, BoxJson, Center, CenterJson, CenterSource, ElementAttributes, NearbyItem, Scan,
         SpatialQueryError, SpatialQueryParams, Target,
-    }, spatial::tube_index::{self, TubeIndexState}, fast_model::{model_memory_store::{ModelMemoryStore, ProjectionScope}, model_record_reader}};
+    }, spatial::tube_index::{self, TubeIndexState}, {model::memory_store::{ModelMemoryStore, ProjectionScope}, model::record_reader}};
 use crate::model_domain::generation_root::refno_from_e3d;
 use aios_core::{GeomInstQuery, RefU64, RefnoEnum};
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
@@ -231,7 +231,7 @@ pub async fn nearby(
         // The projection is empty after a restart, but the source's rows are in the database.
         Err(SpatialQueryError::NotFound(_)) => {
             let records =
-                model_record_reader::records_of_root(&aios_core::SUL_DB, RefnoEnum::from(source))
+                record_reader::records_of_root(&aios_core::SUL_DB, RefnoEnum::from(source))
                     .await.map_err(SpatialQueryError::Internal)?;
             let center = durable_center(source, &records).ok_or_else(|| {
                 SpatialQueryError::NotFound(format!(
@@ -292,7 +292,7 @@ pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Cente
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::refno_to_e3d;
-    use crate::{spatial::query::RawSpatialQuery, spatial::state::SpatialTreeState, fast_model::{model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, packed_refno, }}};
+    use crate::{spatial::query::RawSpatialQuery, spatial::state::SpatialTreeState, model::memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, packed_refno, }};
     use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
     use e3d_model::elmodl::GeometryId;
     use parry3d::math::Point;

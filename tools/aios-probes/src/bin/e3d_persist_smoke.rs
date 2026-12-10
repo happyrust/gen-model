@@ -17,8 +17,8 @@ use anyhow::Context;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use aios_database::fast_model::e3d_model_service::E3dModelService;
-use aios_database::fast_model::model_db_adapter;
+use aios_database::model::service::E3dModelService;
+use aios_database::model::db_adapter;
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
@@ -70,8 +70,8 @@ async fn main() -> anyhow::Result<()> {
     // per-root（`model root generated`）。整条 Info 全开会把 7997 这种体量的运行淹掉，也会
     // 自己成为一项开销；这两条一根/一组一行，7997 上合计一百多行。
     let log_config = simplelog::ConfigBuilder::new()
-        .add_filter_allow_str("aios_database::fast_model::model_db_adapter")
-        .add_filter_allow_str("aios_database::fast_model::e3d_model_service").set_time_format_rfc3339().build();
+        .add_filter_allow_str("aios_database::model::db_adapter")
+        .add_filter_allow_str("aios_database::model::service").set_time_format_rfc3339().build();
     let _ = simplelog::TermLogger::init(
         simplelog::LevelFilter::Info,
         log_config,
@@ -104,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
     }
     // 落库路径上的谓词（整片删的 `anc CONTAINSANY`、`slice_sources_on`）全靠 `idx_*_anc`。
     // 全新库上没人替它建，量到的就是整表扫，越往后越慢——那条曲线是缺索引画出来的。
-    aios_core::SUL_DB.query(aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL).await?.check()?;
+    aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
 
     if let Some(root) = root {
         return directed(dbnum, &root).await;
@@ -186,7 +186,7 @@ async fn main() -> anyhow::Result<()> {
         return batched_persist(dbnum).await;
     }
 
-    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+    let flushed = aios_database::model::write_behind::wait_until_model_rows_are_durable(
         dbnum,
         Duration::from_secs(1800),
     )
@@ -207,11 +207,11 @@ async fn main() -> anyhow::Result<()> {
     read_back(dbnum).await
 }
 
-/// 合块那一档（`--batched`）：直接走 [`model_db_adapter::persist_roots_batched`]。
+/// 合块那一档（`--batched`）：直接走 [`crate::model::db_adapter::persist_roots_batched`]。
 /// 逐根那一路（`persist_dbnum`）碰上第一根落不下去就整个 bail，量不到后面的组；合块这一路
 /// 的那条曲线才走得完。**只供一次性测量**，生产的持久档走 write-behind。
 async fn batched_persist(dbnum: u32) -> anyhow::Result<()> {
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
 
     let store = ModelMemoryStore::global();
     let roots = store
@@ -221,8 +221,8 @@ async fn batched_persist(dbnum: u32) -> anyhow::Result<()> {
         .collect::<Vec<_>>();
     let rooms = aios_database::room::edge_recompute::frozen_room_calculator()?;
     let started = Instant::now();
-    let result = model_db_adapter::persist_roots_batched(
-        model_db_adapter::PersistTarget::process(),
+    let result = db_adapter::persist_roots_batched(
+        db_adapter::PersistTarget::process(),
         store,
         dbnum,
         &roots,
@@ -259,10 +259,10 @@ async fn bind_bench(
 ) -> anyhow::Result<()> {
     use std::collections::BTreeSet;
 
-    use aios_database::fast_model::model_db_adapter::{
+    use aios_database::model::db_adapter::{
         WriteMode, bind_records, publication_transaction, render_records,
     };
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
     use surrealdb::engine::any::connect;
     use surrealdb::opt::auth::Root;
     use surrealdb::sql::{Array as SurArray, Value as SurValue};
@@ -343,7 +343,7 @@ async fn bind_bench(
         restringified.len() as f64 / 1_048_576.0,
     );
 
-    let index_sql = aios_database::fast_model::pdms_inst::INST_RELATE_INDEX_SQL;
+    let index_sql = aios_database::model::inst_relate::INST_RELATE_INDEX_SQL;
     let mut text_samples = Vec::new();
     let mut bind_samples = Vec::new();
     for round in 1..=rounds {
@@ -457,7 +457,7 @@ async fn bind_bench(
 /// 两臂落下去的东西是不是同一批行：按表逐行比。不一致就把第一处差异原样打出来——
 async fn bind_bench_verify(
     db: &Surreal<Any>,
-    bound: &[aios_database::fast_model::model_db_adapter::BoundTable],
+    bound: &[aios_database::model::db_adapter::BoundTable],
     rounds: usize,
 ) -> anyhow::Result<()> {
     use surrealdb::sql::Value as SurValue;
@@ -509,7 +509,7 @@ async fn bind_bench_verify(
 fn analyze_grouping(service: &E3dModelService, dbnum: u32) -> anyhow::Result<()> {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
 
     const MS_PER_RECORD: f64 = 0.38;
     const GROUP_OVERHEAD_S: f64 = 0.2;
@@ -718,11 +718,11 @@ fn analyze_grouping(service: &E3dModelService, dbnum: u32) -> anyhow::Result<()>
 /// 渲成 SQL 之后的字节账：**落库时间几乎全部按字节收费**（2026-09-14 RocksDB 实测
 /// 已经写过一份：`aabb_d` / `world_trans_d` 是 `aabb` / `trans` 两行的副本（`inst_relate`
 fn render_cost(
-    records: &[aios_database::fast_model::model_memory_store::ProjectedGeometry],
+    records: &[aios_database::model::memory_store::ProjectedGeometry],
 ) -> anyhow::Result<()> {
     use std::collections::BTreeMap;
 
-    use aios_database::fast_model::model_db_adapter::{WriteMode, render_records};
+    use aios_database::model::db_adapter::{WriteMode, render_records};
 
     /// `open` 起、到 `close` 前为止的总字节与出现次数（不含 `close` 本身）。
     fn span(haystack: &str, open: &str, close: &str) -> (usize, usize) {
@@ -821,7 +821,7 @@ async fn directed(dbnum: u32, root: &str) -> anyhow::Result<()> {
         report.upserted, report.removed, report.failed, generated_at,
     );
 
-    let flushed = aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+    let flushed = aios_database::model::write_behind::wait_until_model_rows_are_durable(
         dbnum,
         Duration::from_secs(1800),
     )

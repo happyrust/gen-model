@@ -24,8 +24,8 @@ use crate::store_ops::task_registry::{
     DbnumModelEnsureAdmission, TaskEntry, TaskRegistry, TaskState,
 };
 use crate::runtime_exec::db_manager_host::AiosDBManager;
-use crate::fast_model::e3d_model_service::{E3dModelService, scan_index};
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, RootReceipt};
+use crate::model::service::{E3dModelService, scan_index};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, RootReceipt};
 
 const MAX_TASK_SNAPSHOTS: usize = 32;
 const TERMINAL_SNAPSHOT_TTL: Duration = Duration::from_secs(30 * 60);
@@ -137,7 +137,7 @@ pub struct DbnumModelRootStatus {
     pub name: String,
     /// 本进程投影里有满足 source_sesno 下限的回执（任务进度的判据）；冷重启后一律 false。
     pub ready: bool,
-    /// durable 就绪：库级凭证 ∨ 进程账本（`model_coverage::generation_roots_cache_current`，GitHub #74）。
+    /// durable 就绪：库级凭证 ∨ 进程账本（`model::coverage::generation_roots_cache_current`，GitHub #74）。
     /// 只有诊断快照（`current_roots`）的读者补得出它；任务快照里是 `None`，不序列化。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub durable_ready: Option<bool>,
@@ -291,7 +291,7 @@ async fn capture_snapshot(
 }
 
 fn projection_key(root: &ExpectedRoot) -> Option<e3d_io::refno::RefNo> {
-    crate::fast_model::e3d_model_service::parse_refno(&root.root.root.to_pdms_str()).ok()
+    crate::model::service::parse_refno(&root.root.root.to_pdms_str()).ok()
 }
 
 fn receipt_satisfies_source(receipt: Option<&RootReceipt>, min_source_sesno: u32) -> bool {

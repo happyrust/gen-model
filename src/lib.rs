@@ -22,6 +22,7 @@ pub mod bootstrap;
 pub mod build_info;
 pub mod consts;
 pub mod history;
+pub mod model;
 pub mod runtime_exec;
 pub mod e3d_direct;
 pub mod model_domain;
@@ -29,7 +30,6 @@ pub mod spatial;
 pub mod store_ops;
 pub mod defines;
 pub mod events;
-pub mod fast_model;
 mod increment_diagnostics;
 /// MBD 管道尺寸标注宿主侧：e3d-model Route → plant-mbd 成员结点视图 → V2 契约
 /// （`.planning/2026-09-06-plant-mbd-pipe-dimension`）。

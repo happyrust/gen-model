@@ -242,7 +242,7 @@ pub(crate) async fn settle(run: ScopeRun, outcome: Result<&OnDemandModelResult, 
             let roots = result
                 .generation_roots
                 .iter()
-                .filter_map(|root| crate::fast_model::e3d_model_service::parse_refno(root).ok())
+                .filter_map(|root| crate::model::service::parse_refno(root).ok())
                 .collect::<Vec<_>>();
             tokio::spawn(finish_when_durable(run, roots));
         }
@@ -285,7 +285,7 @@ async fn finish_when_durable(run: ScopeRun, roots: Vec<RefNo>) {
         by_dbnum.entry(root.dbno()).or_default().push(root);
     }
     for (dbnum, roots) in by_dbnum {
-        let flush = crate::fast_model::model_write_behind::await_roots_durable(
+        let flush = crate::model::write_behind::await_roots_durable(
             dbnum,
             &roots,
             crate::runtime_exec::task_context::DURABLE_FLUSH_BUDGET,

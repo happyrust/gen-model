@@ -5,7 +5,7 @@ use std::sync::Arc;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
-use crate::fast_model::model_memory_store::ModelMemoryStore;
+use crate::model::memory_store::ModelMemoryStore;
 use crate::room::anchor_sync;
 use crate::room::load::RoomLoadPolicy;
 use crate::room::reinit::{

@@ -92,7 +92,7 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     // 权威根清单来自文件最新会话的 `DbSet@T`（与增量窗口、启动恢复同一枚举）。名单仍随身带：并进一条
     // 「从没追平过」那一档自己枚举，两份名单按 `(dbnum, root)` 去重合一。
     let version = tokio::task::spawn_blocking(move || {
-        crate::fast_model::model_source::latest_source_version(dbnum)
+        crate::model::source::latest_source_version(dbnum)
     })
     .await
     .map_err(|error| {
@@ -100,7 +100,7 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
     })??;
     let latest = version.sesno as i32;
     let roots =
-        crate::fast_model::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
+        crate::model::window_root_plan::enumerate_target_roots(dbnum, version.sesno)
             .await?;
     let found = crate::runtime_exec::increment_host::DiscoveredBatch {
         project: mgr.db_option.project_name.clone(),

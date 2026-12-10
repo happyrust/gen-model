@@ -495,7 +495,7 @@ async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Resu
     };
     let keys: Vec<String> = roots.iter().map(|(key, _)| key.clone()).collect();
     let (current, owed) = tokio::join!(
-        aios_database::fast_model::model_coverage::generation_roots_cache_current(&keys),
+        aios_database::model::coverage::generation_roots_cache_current(&keys),
         aios_database::room::recompute::owed_dbnums_in_scope(),
     );
     let current = current.map_err(|error| format!("{error:#}"));

@@ -21,7 +21,7 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::model_domain::generation_root::refno_to_e3d;
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::room::resident::PanelDelta;
 use crate::spatial::state::ensure_spatial_ready;
 
@@ -679,7 +679,7 @@ mod tests {
     use glam::DMat4;
     use parry3d::math::Point;
 
-    use crate::fast_model::model_memory_store::{
+    use crate::model::memory_store::{
         ProjectedGeometry, ProjectedShape, ProjectedTube, ProjectionCommit, ProjectionScope,
     };
 

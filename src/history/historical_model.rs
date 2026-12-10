@@ -1,7 +1,7 @@
 //! On-demand historical model projection.
 //! Source reads are session-pinned e3d-io reads.  The resulting geometry lands in
 //! its own namespace of the in-process projection store
-//! ([`crate::fast_model::model_memory_store`]), never in the production
+//! ([`crate::model::memory_store`]), never in the production
 //! projection and never in a database.
 
 use std::collections::HashMap;
@@ -21,17 +21,17 @@ use tokio::sync::OnceCell;
 use aios_e3d_record::db_file_header::DbFileHeader;
 use crate::e3d_direct::element_attributes::{ElementAttributeService, PinnedRead};
 use crate::store_ops::geom_error::GeometryFailurePolicy;
-use crate::fast_model::e3d_model_service::{E3dModelService, apply_geometry_delta_on};
-use crate::fast_model::model_types::parse_refno;
-pub use crate::fast_model::source_inputs::{
+use crate::model::service::{E3dModelService, apply_geometry_delta_on};
+use crate::model::types::parse_refno;
+pub use crate::model::source_inputs::{
     HistoricalModelError, ResolvedSession, SessionSelector, parse_selector,
 };
-use crate::fast_model::source_inputs::{
+use crate::model::source_inputs::{
     SnapshotSourceError, current_mdb_sources, resolve_session,
 };
 #[cfg(test)]
-use crate::fast_model::source_inputs::{ChainTime, select_session_at, time_of};
-use crate::fast_model::model_memory_store::{
+use crate::model::source_inputs::{ChainTime, select_session_at, time_of};
+use crate::model::memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
 };
 use crate::history::time_resolve::{SelectAt, select_latest_at};
@@ -797,12 +797,12 @@ mod tests {
         assert_eq!(select_session_at(&chain, &before).unwrap_err().code, "TIME_BEFORE_OLDEST_SESSION");
     }
 
-    /// `ModelMemoryStore`，`Current` 才走 `model_write_behind::publish`（durable）；mesh 在两条路之前就已
+    /// `ModelMemoryStore`，`Current` 才走 `model::write_behind::publish`（durable）；mesh 在两条路之前就已
     /// `bake_elements` 落成盘上的 `.mesh` 文件（内容寻址、共享）。这条守卫钉住分派的形状，谁把历史那一臂
     /// 也接到 write-behind 上，这里先红。
     #[test]
     fn historical_scope_never_reaches_the_durable_publisher() {
-        let service = include_str!("../fast_model/e3d_model_service/delta_publish.rs");
+        let service = include_str!("../model/service/delta_publish.rs");
         let body = service
             .split_once("pub(crate) async fn apply_geometry_delta_on(")
             .expect("apply_geometry_delta_on must exist")
@@ -824,7 +824,7 @@ mod tests {
             .split_once("ProjectionScope::Current =>")
             .expect("current arm must exist").1.split_once("}").expect("arm must close").0;
         assert!(
-            current_arm.contains("model_write_behind::publish("),
+            current_arm.contains("write_behind::publish("),
             "only the current projection goes durable: {current_arm}"
         );
         // 合并后 `bake_elements` 多了房间计算器那一位（ADR-073 D1，B/T2）；历史快照不算房间归属，传 `None`。
@@ -867,7 +867,7 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_snapshot_removes_its_namespace_but_leaves_other_snapshots() {
-        use crate::fast_model::model_memory_store::{
+        use crate::model::memory_store::{
             ProjectedGeometry, ProjectedShape, ProjectionCommit,
         };
 
@@ -1025,7 +1025,7 @@ mod tests {
     #[tokio::test]
     async fn the_snapshot_cap_drops_the_oldest_generated_first_and_a_regenerated_key_takes_no_new_slot()
      {
-        use crate::fast_model::model_memory_store::ProjectionCommit;
+        use crate::model::memory_store::ProjectionCommit;
 
         let store = HistoricalModelStore::open().await.expect("report store");
         let projection = ModelMemoryStore::global();
@@ -1043,7 +1043,7 @@ mod tests {
                 mesh_id: "cap_mesh".into(),
                 world_transform: glam::DMat4::IDENTITY,
                 world_bounds: [[0.0; 3], [1.0; 3]],
-                ancestors: vec![crate::fast_model::model_memory_store::packed_refno(unit)],
+                ancestors: vec![crate::model::memory_store::packed_refno(unit)],
                 shape: ProjectedShape::Baked,
                 tube: None,
             }],

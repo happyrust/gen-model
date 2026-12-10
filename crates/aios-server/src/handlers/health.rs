@@ -422,7 +422,7 @@ pub(crate) fn lod_mesh_dir(
 ) -> Result<std::path::PathBuf, ApiError> {
     match lod {
         0 => Ok(base),
-        1 => Ok(aios_database::fast_model::mesh_lod1::lod1_dir(&base)),
+        1 => Ok(aios_database::model::mesh_lod1::lod1_dir(&base)),
         other => Err(ApiError::bad_request(format!("lod 只支持 0 或 1: {other}"))),
     }
 }
@@ -497,7 +497,7 @@ pub async fn mesh_glb(
             "public, max-age=604800",
             format!(
                 "\"{stem}-lod1v{}\"",
-                aios_database::fast_model::mesh_lod1::LOD1_POLICY_VERSION
+                aios_database::model::mesh_lod1::LOD1_POLICY_VERSION
             ),
         )
     };

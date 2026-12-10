@@ -3,7 +3,7 @@
 use super::orientation_increment_regression_tests::{close, rooms};
 use super::*;
 use crate::model_domain::generation_root::{enumerate_generation_roots, refno_from_e3d, resolve_delivery_unit_types};
-use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+use crate::model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
 use e3d_attlib::db1_hash;
 use e3d_io::record::descriptor::DescriptorValue;
 use e3d_io::record::template::TemplateProvider;
@@ -735,7 +735,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
             SOURCE_DB,
             BASE + 1,
             &units,
-            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            &mut crate::model::durable_root_hydrate::HydratedBatch::unarmed(),
             |commits| {
                 store.try_commit_current(commits);
                 Ok(())
@@ -762,7 +762,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
             SOURCE_DB,
             BASE + 1,
             &units,
-            &mut crate::fast_model::durable_root_hydrate::HydratedBatch::unarmed(),
+            &mut crate::model::durable_root_hydrate::HydratedBatch::unarmed(),
             |commits| {
                 store.try_commit_current(commits);
                 Ok(())
@@ -782,7 +782,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
 /// 武装的持久镜像装回这一根，再走刚体前移。回读失败、回执对不上基线、以及没武装（mem）
 #[test]
 fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
-    use crate::fast_model::durable_root_hydrate::{self, HydratedBatch};
+    use crate::model::durable_root_hydrate::{self, HydratedBatch};
 
     let dir = tempfile::tempdir().unwrap();
     let path = create_source(dir.path());

@@ -17,7 +17,7 @@ use serde::Serialize;
 use aios_e3d_record::db_file_header::session_chain;
 use crate::model_domain::generation_root::configured_delivery_unit_types;
 use crate::model_domain::reverse_reference::reference_tables_of;
-use crate::fast_model::e3d_model_service::E3dModelService;
+use crate::model::service::E3dModelService;
 use crate::history::element_versions::{ SessionSets, open_pinned_session_with_retry, shared_session_schema, };
 use crate::history::historical_model::{source_fingerprint, source_service};
 use crate::history::name_diff::{

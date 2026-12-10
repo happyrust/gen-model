@@ -429,7 +429,7 @@ impl ResidentRoomModel {
         manifest: ResidentManifest,
         groups: Vec<RoomGroup>,
         map: RoomPanelMap,
-        records: &[crate::fast_model::model_memory_store::ProjectedGeometry],
+        records: &[crate::model::memory_store::ProjectedGeometry],
         meshes: Arc<MeshCache>,
     ) -> Self {
         let rows = records.iter().map(|record| record.room_inst()).collect();
@@ -1391,7 +1391,7 @@ async fn load_file_backed(
 
 /// [`preload_panel_projection`] 的回执：拿到几何的面板投影行，以及没拿到的那些的缺口记录。
 struct PanelPreload {
-    records: Vec<crate::fast_model::model_memory_store::ProjectedGeometry>,
+    records: Vec<crate::model::memory_store::ProjectedGeometry>,
     /// 一块面板一条（或一个文件一条，当整个文件的 E3D 服务都起不来时）：
     /// `dbnum=… panel=… stage=panel-preload reason=…`。没拿到几何的面板在 `assemble` 里
     problems: Vec<String>,
@@ -1405,7 +1405,7 @@ struct PanelPreloadPlanEntry {
     panels: BTreeSet<RefnoEnum>,
     target_hash: String,
     deps_digest: String,
-    cached_records: Vec<crate::fast_model::model_memory_store::ProjectedGeometry>,
+    cached_records: Vec<crate::model::memory_store::ProjectedGeometry>,
     missing_roots: Vec<String>,
     cached_count: usize,
 }
@@ -1425,7 +1425,7 @@ where
         FnMut(&aios_e3d_record::frozen_source::FrozenSource, &str) -> anyhow::Result<String>,
 {
     use aios_e3d_record::frozen_source::FrozenSource;
-    use crate::fast_model::model_artifact;
+    use crate::model::artifact;
 
     let mut entries = Vec::new();
     for token in tokens {
@@ -1435,7 +1435,7 @@ where
             continue;
         };
         let target_hash = target_hash_of(&source, token)?;
-        let deps_digest = crate::fast_model::source_inputs::panel_deps_digest(
+        let deps_digest = crate::model::source_inputs::panel_deps_digest(
             dep_tokens,
             dict_identities,
             dbnum,
@@ -1448,7 +1448,7 @@ where
         use rayon::prelude::*;
         let panels_parsed: Vec<_> = panels
             .iter()
-            .map(|panel| crate::fast_model::model_types::parse_refno(&panel.to_string()))
+            .map(|panel| crate::model::types::parse_refno(&panel.to_string()))
             .collect::<anyhow::Result<Vec<_>>>()?;
         let version_pass_started = Instant::now();
         // 全部重新生成（Spec 036）：版本键与内容签名键两次查找都不做，在册面板全部待生成；生成之后
@@ -1458,7 +1458,7 @@ where
             .par_iter()
             .map(|root| {
                 reads_cache
-                    .then(|| model_artifact::load(cache_dir, mesh_dir, &target_hash, *root))
+                    .then(|| artifact::load(cache_dir, mesh_dir, &target_hash, *root))
                     .flatten()
             })
             .collect();
@@ -1482,12 +1482,12 @@ where
         // 内容签名二查：版本键全失效时（文件代数变了但面板子树可能一个位置没动）再按
         if reads_cache && !missing_parsed.is_empty() {
             let sig_started = Instant::now();
-            if let Ok(index) = crate::fast_model::source_inputs::scan_index_cached(
+            if let Ok(index) = crate::model::source_inputs::scan_index_cached(
                 source.path(),
                 Some(source.target_sesno()),
             ) {
                 let signature_index =
-                    crate::fast_model::source_inputs::PanelSignatureIndex::from_index(&index);
+                    crate::model::source_inputs::PanelSignatureIndex::from_index(&index);
                 println!(
                     "[ams-phase] phase=room_preload_sig_index dbnum={dbnum} elapsed_ms={}",
                     sig_started.elapsed().as_millis()
@@ -1499,13 +1499,13 @@ where
                         let hit = signature_index
                             .subtree_with_signature(root)
                             .map(|(_subtree, sig)| {
-                                crate::fast_model::source_inputs::panel_signature_input(
+                                crate::model::source_inputs::panel_signature_input(
                                     &deps_digest,
                                     &sig,
                                 )
                             })
                             .and_then(|input| {
-                                model_artifact::load(cache_dir, mesh_dir, &input, root)
+                                artifact::load(cache_dir, mesh_dir, &input, root)
                                     .map(|commit| (input, commit))
                             });
                         (root, hit)
@@ -1526,7 +1526,7 @@ where
                 }
                 // 同代内再查直接走版本键，自愈成一次签名 miss 的代价；写盘互不依赖，
                 healed.par_iter().for_each(|(root, commit)| {
-                    let _ = model_artifact::store(cache_dir, &target_hash, *root, commit);
+                    let _ = artifact::store(cache_dir, &target_hash, *root, commit);
                 });
                 for (_root, commit) in healed {
                     cached_records.extend(commit.upserts);
@@ -1560,10 +1560,7 @@ async fn preload_panel_projection(
     policy: RoomLoadPolicy,
 ) -> anyhow::Result<PanelPreload> {
     use aios_e3d_record::frozen_source::{FrozenSource, remember_model_file_identity};
-    use crate::fast_model::{
-        e3d_model_service::{InitializationTargetPlanner, VerifiedInitializationInventory},
-        model_artifact,
-    };
+    use crate::{model::service::{InitializationTargetPlanner, VerifiedInitializationInventory}, model::artifact};
     let mesh_dir = crate::options::meshes_dir();
     let cache_dir = mesh_dir.join("room-input-cache");
 
@@ -1588,7 +1585,7 @@ async fn preload_panel_projection(
 
     // 2. 识别依赖集合：非 DESI 的 MDB 成员（CATA/DICT/...）只需要各捕获一次，并发受控进行；
     // 只有包含在册面板的文件和共享依赖才需要校验，且同一启动轮次内只校验一次，避免 29 次重复 SMB 打开。
-    let non_desi_pins: Vec<_> = crate::fast_model::source_inputs::current_mdb_sources()?
+    let non_desi_pins: Vec<_> = crate::model::source_inputs::current_mdb_sources()?
         .0
         .into_iter()
         .filter(|pin| !pin.db_type.eq_ignore_ascii_case("DESI"))
@@ -1692,7 +1689,7 @@ async fn preload_panel_projection(
         let panel_roots = panels
             .iter()
             .map(|panel| {
-                crate::fast_model::model_types::parse_refno(&panel.to_string())
+                crate::model::types::parse_refno(&panel.to_string())
                     .map(|root| (*panel, root.to_string()))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1750,15 +1747,15 @@ async fn preload_panel_projection(
                                 && row.source_sesno == source.target_sesno()),
                         "room panel output version mismatch"
                     );
-                    model_artifact::store(&cache_dir, &input, result.root, &commit)?;
+                    artifact::store(&cache_dir, &input, result.root, &commit)?;
                     // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
                     if let Some(subtree_sig) = &commit.panel_signature {
                         let signature_input =
-                            crate::fast_model::source_inputs::panel_signature_input(
+                            crate::model::source_inputs::panel_signature_input(
                                 &deps_digest,
                                 subtree_sig,
                             );
-                        model_artifact::store(&cache_dir, &signature_input, result.root, &commit)?;
+                        artifact::store(&cache_dir, &signature_input, result.root, &commit)?;
                     }
                     records.extend(commit.upserts);
                 }
@@ -1774,7 +1771,7 @@ async fn preload_panel_projection(
             futures::future::try_join(produce, consume).await?;
             // Heavy source indexes belong to the producer; room inputs now own
             // lightweight projection rows and immutable mesh references.
-            crate::fast_model::source_inputs::forget_generation_input(dbnum);
+            crate::model::source_inputs::forget_generation_input(dbnum);
             let owned_source = source.clone();
             crate::e3d_direct::primitives::remote_io(move || {
                 owned_source.reopen_verified()

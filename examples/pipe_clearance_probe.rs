@@ -165,10 +165,10 @@ fn check_candidates() -> anyhow::Result<()> {
     use aios_database::{spatial::branches::assemble, spatial::query::{
             Candidate, Center, CenterSource, ElementAttributes, RawSpatialQuery, Scan,
             SpatialQueryParams,
-        }, spatial::state::SpatialTreeState, spatial::tube_index::TubeIndexState, fast_model::{model_memory_store::{
+        }, spatial::state::SpatialTreeState, spatial::tube_index::TubeIndexState, model::memory_store::{
             ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
             RootReceipt,
-        }}};
+        }};
     use e3d_model::elmodl::GeometryId;
     use parry3d::bounding_volume::Aabb;
     use std::collections::{HashMap, HashSet};
@@ -247,7 +247,7 @@ fn check_candidates() -> anyhow::Result<()> {
     let mut invalid = commit(6, [0.0; 3], [50.0; 3]);
     let tube_ref = invalid.upserts[0].source_refno;
     invalid.upserts[0].tube = Some(
-        aios_database::fast_model::model_memory_store::ProjectedTube {
+        aios_database::model::memory_store::ProjectedTube {
             route_ordinal: 0,
             from: tube_ref,
             to: tube_ref,
