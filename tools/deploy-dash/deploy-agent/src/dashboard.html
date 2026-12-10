@@ -16203,6 +16203,13 @@ var CFG_GROUPS = [
 ];
 var DEFAULT_VERSIONS = ["e3d31", "e3d210"];
 var NAME_LOCK_NOTE = "站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。";
+var SVC_TITLES = {
+	database: "数据库",
+	backend: "后端",
+	rs_server: "rs-server",
+	frontend: "前端"
+};
+var svcTitle = (s) => SVC_TITLES[s] || s;
 var useConfigStore = defineStore("config", () => {
 	const ui = useUiStore();
 	const fleet = useFleetStore();
@@ -16257,6 +16264,7 @@ var useConfigStore = defineStore("config", () => {
 		siteRows: fleet.siteRows,
 		curSite: fleet.curSite
 	}));
+	const canHotApply = computed$2(() => Array.isArray(fleet.agentInfo?.caps) && fleet.agentInfo.caps.includes("config.apply.v1"));
 	let readForm = null;
 	let layout = null;
 	let loading = null;
@@ -16278,8 +16286,8 @@ var useConfigStore = defineStore("config", () => {
 		const anyRun = !!(st && (st.services || []).some(isLocalServiceRunning));
 		if (generated || anyRun) {
 			const parts = [];
-			if (generated) parts.push("后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项；若需使运行中服务生效，请点「保存并重新部署」。");
-			if (anyRun) parts.push("当前有本机服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。");
+			if (generated) parts.push("后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项。");
+			if (anyRun) parts.push(canHotApply.value ? "当前有本机服务在运行：推荐使用「保存并热更新」或各组「应用本组」（仅重启受影响服务），「只保存」会被代理拒绝。" : "当前有本机服务在运行：修改服务端口、数据库或工程参数请先在概览页全部停止，或点下方「保存并重新部署」。");
 			lockBanner.value = {
 				shown: true,
 				text: parts.join(" ")
@@ -16597,6 +16605,159 @@ var useConfigStore = defineStore("config", () => {
 			saving.value = false;
 		}
 	}
+	function buildApplyPayload(scope) {
+		const rooms = useRoomsStore();
+		const proj = readConfigForm();
+		const svcs = readServicesForm();
+		const roomsForm = rooms.readRoomsForm("cfg");
+		const allSvcs = Object.assign({}, svcs, roomsForm.body);
+		let err = "";
+		if (scope === "all") err = validateProjectAndPorts(proj, allSvcs, true, guardCfg.value) || validateRsServerConfig(allSvcs) || roomsForm.err;
+		else if (scope === "backend") err = validateProjectAndPorts(proj, allSvcs, true, guardCfg.value) || roomsForm.err;
+		else if (scope === "rs_server") err = validateProjectAndPorts(proj, allSvcs, false, guardCfg.value) || validateRsServerConfig(allSvcs);
+		else if (scope === "database" || scope === "frontend") err = validateProjectAndPorts(proj, allSvcs, false, guardCfg.value);
+		if (err) return {
+			payload: {},
+			clashProbe: null,
+			err
+		};
+		const payload = {};
+		let clashProbe = null;
+		if (scope === "all" || scope === "general") payload.loopback_only = svcs.loopback_only;
+		if (scope === "all" || scope === "database") {
+			payload.database = svcs.database;
+			payload.database_host = svcs.database_host;
+			payload.database_user = svcs.database_user;
+			if (svcs.database_password) payload.database_password = svcs.database_password;
+			clashProbe = clashProbe || { database: svcs.database };
+		}
+		if (scope === "all" || scope === "backend") {
+			payload.backend = svcs.backend;
+			payload.project = proj;
+			payload.rooms = roomsForm.apiBody;
+			clashProbe = clashProbe || { backend: svcs.backend };
+		}
+		if (scope === "all" || scope === "rs_server") {
+			payload.rs_server = svcs.rs_server;
+			payload.rs_plat_url = svcs.rs_plat_url;
+			payload.rs_puhua_database_ip = svcs.rs_puhua_database_ip;
+			payload.rs_puhua_database_user = svcs.rs_puhua_database_user;
+			payload.rs_mysql_ip = svcs.rs_mysql_ip;
+			payload.rs_mysql_port = svcs.rs_mysql_port;
+			payload.rs_mysql_user = svcs.rs_mysql_user;
+			if (svcs.rs_plat_ukey) payload.rs_plat_ukey = svcs.rs_plat_ukey;
+			if (svcs.rs_puhua_database_password) payload.rs_puhua_database_password = svcs.rs_puhua_database_password;
+			if (svcs.rs_mysql_password) payload.rs_mysql_password = svcs.rs_mysql_password;
+			clashProbe = clashProbe || { rs_server: svcs.rs_server };
+		}
+		if (scope === "all" || scope === "frontend") {
+			payload.frontend = svcs.frontend;
+			clashProbe = clashProbe || { frontend: svcs.frontend };
+		}
+		if (scope === "all") clashProbe = allSvcs;
+		return {
+			payload,
+			clashProbe,
+			err: ""
+		};
+	}
+	async function runApplyAndWait(payload, force, restartTitles, note) {
+		const jobs = useJobsStore();
+		const res = await api$1("/v1/config/apply", {
+			method: "POST",
+			body: JSON.stringify(Object.assign({}, payload, {
+				dry_run: false,
+				confirm: true,
+				force,
+				note
+			}))
+		});
+		const jid = jobIdOf(res);
+		if (jid != null) {
+			jobs.myJobs.add(String(jid));
+			setMsg("form-msg", restartTitles ? `正在保存设置并重启：${restartTitles}…` : "正在应用设置…");
+			await jobs.waitJobDone(jid, 18e4);
+		}
+		return res;
+	}
+	async function applyConfig(scope = "all") {
+		if (saving.value) return;
+		const ep = fleet.epoch;
+		const built = buildApplyPayload(scope);
+		if (built.err) {
+			setMsg("form-msg field-msg err", built.err);
+			return;
+		}
+		saving.value = true;
+		try {
+			if (built.clashProbe) {
+				const clash = await sitePortsClashNow(built.clashProbe);
+				if (fleet.epoch !== ep) return;
+				if (clash) {
+					setMsg("form-msg field-msg err", clash);
+					return;
+				}
+			}
+			setMsg("form-msg", "正在分析配置变更影响范围…");
+			const preview = await api$1("/v1/config/apply", {
+				method: "POST",
+				body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true }))
+			});
+			if (fleet.epoch !== ep) return;
+			if (preview.mode === "no_change") {
+				setMsg("form-msg", preview.message || "设置没有变化，无需保存或重启");
+				return;
+			}
+			const plan = preview.plan || {};
+			const changesText = Array.isArray(plan.changed_fields) ? plan.changed_fields.map((f) => String(f.label || f.key || "")).filter(Boolean).join("、") : "";
+			const restartList = Array.isArray(plan.restart_services) ? plan.restart_services : [];
+			const keepList = Array.isArray(plan.unaffected_running) ? plan.unaffected_running : [];
+			const restartTitles = restartList.map(svcTitle).join("、");
+			const keepTitles = keepList.map(svcTitle).join("、");
+			const restartLine = restartList.length ? `仅重启受影响服务：${restartTitles}${keepList.length ? `；保持运行不中断：${keepTitles}` : ""}` : "无需重启任何服务（直接保存或热更新生效）";
+			if (!await ui.askConfirm({
+				title: restartList.length ? "应用设置并重启受影响服务？" : "应用设置？",
+				body: `变更设置：${changesText || "已选分组设置"}\n${restartLine}`,
+				okLabel: "确认应用",
+				danger: restartList.length > 0
+			}) || fleet.epoch !== ep) return;
+			const note = scope === "all" ? "web-hot-apply" : `web-hot-apply-${scope}`;
+			let applied;
+			try {
+				applied = await runApplyAndWait(built.payload, false, restartTitles, note);
+				if (fleet.epoch !== ep) return;
+			} catch (e) {
+				if (isStale(e) || fleet.epoch !== ep) return;
+				const job = e.job;
+				if (job && job.exit_code === 6) {
+					const busyDetail = Array.isArray(job.busy_reasons) && job.busy_reasons.length ? job.busy_reasons.join("；") : String(job.message || e.message || "后端接口无应答或正在忙");
+					const forceOk = await ui.askConfirm({
+						title: "后端正在忙，是否强制重启？",
+						body: `受影响服务暂未停止：${busyDetail}\n是否强制停止并重启 ${restartTitles}？`,
+						okLabel: "强制重启",
+						danger: true
+					});
+					if (fleet.epoch !== ep) return;
+					if (!forceOk) {
+						setMsg("form-msg field-msg err", "已取消强制重启：" + e.message);
+						return;
+					}
+					applied = await runApplyAndWait(built.payload, true, restartTitles, note);
+					if (fleet.epoch !== ep) return;
+				} else throw e;
+			}
+			const actualRestartList = Array.isArray(applied.plan?.restart_services) ? applied.plan.restart_services : restartList;
+			const actualRestartTitles = actualRestartList.map(svcTitle).join("、");
+			setMsg("form-msg field-msg ok", actualRestartList.length ? `设置已应用，仅重启：${actualRestartTitles}` : String(applied.message || plan.summary || "设置已应用"));
+			status.refreshNow();
+			loadConfig(true);
+		} catch (e) {
+			if (isStale(e) || fleet.epoch !== ep) return;
+			setMsg("form-msg field-msg err", "应用失败: " + e.message);
+		} finally {
+			saving.value = false;
+		}
+	}
 	function afterSwitch() {
 		loadConfig();
 	}
@@ -16618,6 +16779,7 @@ var useConfigStore = defineStore("config", () => {
 		guardItems,
 		groupStates,
 		targetText,
+		canHotApply,
 		registerForm,
 		registerLayout,
 		isLoading,
@@ -16626,6 +16788,7 @@ var useConfigStore = defineStore("config", () => {
 		readConfigForm,
 		readServicesForm,
 		sitePortsClashNow,
+		applyConfig,
 		saveConfigOnly,
 		saveAndRedeploy,
 		afterSwitch
@@ -27386,16 +27549,16 @@ var _hoisted_42$8 = {
 var _hoisted_43$8 = { class: "cell-mono" };
 var _hoisted_44$8 = { class: "up-progress-head" };
 var _hoisted_45$8 = { id: "up-progress-text" };
-var _hoisted_46$6 = {
+var _hoisted_46$7 = {
 	id: "up-progress-pct",
 	class: "num"
 };
-var _hoisted_47$6 = { class: "up-progress-bar" };
-var _hoisted_48$5 = { class: "modal-foot" };
-var _hoisted_49$5 = { class: "grow" };
-var _hoisted_50$4 = ["disabled", "data-tip"];
-var _hoisted_51$3 = { class: "check" };
-var _hoisted_52$3 = { class: "check" };
+var _hoisted_47$7 = { class: "up-progress-bar" };
+var _hoisted_48$6 = { class: "modal-foot" };
+var _hoisted_49$6 = { class: "grow" };
+var _hoisted_50$5 = ["disabled", "data-tip"];
+var _hoisted_51$4 = { class: "check" };
+var _hoisted_52$4 = { class: "check" };
 var _hoisted_53$3 = ["disabled"];
 var _hoisted_54$3 = ["disabled"];
 // src/modals/UpgradeModal.vue
@@ -27716,7 +27879,7 @@ var UpgradeModal_default = defineComponent({
 						createBaseVNode("div", {
 							id: "up-progress-wrap",
 							class: normalizeClass({ hidden: unref(v).progressHidden })
-						}, [createBaseVNode("div", _hoisted_44$8, [createBaseVNode("span", _hoisted_45$8, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$6, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$6, [createBaseVNode("div", {
+						}, [createBaseVNode("div", _hoisted_44$8, [createBaseVNode("span", _hoisted_45$8, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$7, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$7, [createBaseVNode("div", {
 							id: "up-progress-fill",
 							class: "up-progress-fill",
 							style: normalizeStyle(unref(v).progressWidth ? { width: unref(v).progressWidth } : void 0)
@@ -27730,8 +27893,8 @@ var UpgradeModal_default = defineComponent({
 							"aria-label": "升级过程"
 						}, toDisplayString(unref(v).logs), 3)
 					]),
-					createBaseVNode("div", _hoisted_48$5, [
-						createBaseVNode("div", _hoisted_49$5, [
+					createBaseVNode("div", _hoisted_48$6, [
+						createBaseVNode("div", _hoisted_49$6, [
 							createBaseVNode("button", {
 								id: "btn-up-rollback",
 								type: "button",
@@ -27742,14 +27905,14 @@ var UpgradeModal_default = defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "undo",
 								cls: "sm"
-							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$4),
-							createBaseVNode("label", _hoisted_51$3, [withDirectives(createBaseVNode("input", {
+							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$5),
+							createBaseVNode("label", _hoisted_51$4, [withDirectives(createBaseVNode("input", {
 								id: "up-auto-start",
 								ref_key: "autoStartEl",
 								ref: autoStartEl,
 								type: "checkbox"
 							}, null, 512), [[unref(vCheckedAttr), true]]), _cache[42] || (_cache[42] = createBaseVNode("span", null, "替换后启动并校验", -1))]),
-							createBaseVNode("label", _hoisted_52$3, [createBaseVNode("input", {
+							createBaseVNode("label", _hoisted_52$4, [createBaseVNode("input", {
 								id: "up-force-stop",
 								ref_key: "forceStopEl",
 								ref: forceStopEl,
@@ -27855,20 +28018,20 @@ var _hoisted_42$7 = { class: "v" };
 var _hoisted_43$7 = { class: "hex-kv" };
 var _hoisted_44$7 = { class: "v" };
 var _hoisted_45$7 = { class: "hex-kv hex-kv-wide" };
-var _hoisted_46$5 = { class: "v" };
-var _hoisted_47$5 = {
+var _hoisted_46$6 = { class: "v" };
+var _hoisted_47$6 = {
 	key: 2,
 	class: "hex-fields",
 	"data-hex-fields": ""
 };
-var _hoisted_48$4 = { class: "hex-field-rel" };
-var _hoisted_49$4 = { class: "hex-field-name" };
-var _hoisted_50$3 = { class: "hex-field-val" };
-var _hoisted_51$2 = {
+var _hoisted_48$5 = { class: "hex-field-rel" };
+var _hoisted_49$5 = { class: "hex-field-name" };
+var _hoisted_50$4 = { class: "hex-field-val" };
+var _hoisted_51$3 = {
 	key: 0,
 	class: "hex-field-note"
 };
-var _hoisted_52$2 = {
+var _hoisted_52$3 = {
 	key: 3,
 	class: "hex-marks",
 	"data-hex-marks": ""
@@ -28076,20 +28239,20 @@ var BinaryHexModal_default = defineComponent({
 								createBaseVNode("div", _hoisted_39$7, [_cache[31] || (_cache[31] = createBaseVNode("span", { class: "k" }, "偏移范围", -1)), createBaseVNode("span", _hoisted_40$7, toDisplayString(rangeLabel.value), 1)]),
 								createBaseVNode("div", _hoisted_41$7, [_cache[32] || (_cache[32] = createBaseVNode("span", { class: "k" }, "页类型(BE)", -1)), createBaseVNode("span", _hoisted_42$7, toDisplayString(pageTypeLabel.value), 1)]),
 								createBaseVNode("div", _hoisted_43$7, [_cache[33] || (_cache[33] = createBaseVNode("span", { class: "k" }, "前 4 字(BE)", -1)), createBaseVNode("span", _hoisted_44$7, toDisplayString(unref(hex).dump.first_words_be.join(" ") || "—"), 1)]),
-								createBaseVNode("div", _hoisted_45$7, [_cache[34] || (_cache[34] = createBaseVNode("span", { class: "k" }, "分片 SHA256", -1)), createBaseVNode("span", _hoisted_46$5, toDisplayString(unref(hex).dump.slice_sha256), 1)])
+								createBaseVNode("div", _hoisted_45$7, [_cache[34] || (_cache[34] = createBaseVNode("span", { class: "k" }, "分片 SHA256", -1)), createBaseVNode("span", _hoisted_46$6, toDisplayString(unref(hex).dump.slice_sha256), 1)])
 							]),
-							unref(hex).dump.header_fields?.length ? (openBlock(), createElementBlock("div", _hoisted_47$5, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.header_fields, (f) => {
+							unref(hex).dump.header_fields?.length ? (openBlock(), createElementBlock("div", _hoisted_47$6, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.header_fields, (f) => {
 								return openBlock(), createElementBlock("div", {
 									key: f.rel + f.name,
 									class: "hex-field-row"
 								}, [
-									createBaseVNode("span", _hoisted_48$4, toDisplayString(f.rel), 1),
-									createBaseVNode("span", _hoisted_49$4, toDisplayString(f.name), 1),
-									createBaseVNode("span", _hoisted_50$3, toDisplayString(f.value_hex) + " (" + toDisplayString(f.value) + ")", 1),
-									f.note ? (openBlock(), createElementBlock("span", _hoisted_51$2, toDisplayString(f.note), 1)) : createCommentVNode("", true)
+									createBaseVNode("span", _hoisted_48$5, toDisplayString(f.rel), 1),
+									createBaseVNode("span", _hoisted_49$5, toDisplayString(f.name), 1),
+									createBaseVNode("span", _hoisted_50$4, toDisplayString(f.value_hex) + " (" + toDisplayString(f.value) + ")", 1),
+									f.note ? (openBlock(), createElementBlock("span", _hoisted_51$3, toDisplayString(f.note), 1)) : createCommentVNode("", true)
 								]);
 							}), 128))])) : createCommentVNode("", true),
-							unref(hex).dump.highlights?.length ? (openBlock(), createElementBlock("div", _hoisted_52$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.highlights, (h) => {
+							unref(hex).dump.highlights?.length ? (openBlock(), createElementBlock("div", _hoisted_52$3, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.highlights, (h) => {
 								return openBlock(), createElementBlock("div", {
 									key: h.offset + ":" + h.len,
 									class: "hex-mark-row"
@@ -32322,10 +32485,10 @@ var _hoisted_42$6 = { class: "cfg-drift-table" };
 var _hoisted_43$6 = { id: "cfg-room-preview-body" };
 var _hoisted_44$6 = { class: "cell-mono" };
 var _hoisted_45$6 = { class: "cell-mono" };
-var _hoisted_46$4 = ["onClick"];
-var _hoisted_47$4 = { key: 2 };
-var _hoisted_48$3 = { class: "num" };
-var _hoisted_49$3 = { key: 0 };
+var _hoisted_46$5 = ["onClick"];
+var _hoisted_47$5 = { key: 2 };
+var _hoisted_48$4 = { class: "num" };
+var _hoisted_49$4 = { key: 0 };
 // src/views/rooms/RoomRulePanel.vue
 var RoomRulePanel_default = defineComponent({
 	__name: "RoomRulePanel",
@@ -32649,11 +32812,11 @@ var RoomRulePanel_default = defineComponent({
 							class: "link-btn cell-mono",
 							"data-tip": "在 plant-ui 房间树中打开",
 							onClick: ($event) => unref(rooms).openPlantUiRoom(r.refno)
-						}, [createBaseVNode("strong", null, toDisplayString(r.num), 1), _cache[34] || (_cache[34] = createTextVNode(" ↗", -1))], 8, _hoisted_46$4)) : (openBlock(), createElementBlock("strong", _hoisted_47$4, toDisplayString(r.num), 1))]),
-						createBaseVNode("td", _hoisted_48$3, toDisplayString(r.panels), 1),
+						}, [createBaseVNode("strong", null, toDisplayString(r.num), 1), _cache[34] || (_cache[34] = createTextVNode(" ↗", -1))], 8, _hoisted_46$5)) : (openBlock(), createElementBlock("strong", _hoisted_47$5, toDisplayString(r.num), 1))]),
+						createBaseVNode("td", _hoisted_48$4, toDisplayString(r.panels), 1),
 						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["st-pill", r.ok ? "ok" : "bad"]) }, toDisplayString(r.ok ? "匹配" : r.reason), 3)])
 					]);
-				}), 128)), !p.value.preview.rows.length ? (openBlock(), createElementBlock("tr", _hoisted_49$3, [..._cache[35] || (_cache[35] = [createBaseVNode("td", {
+				}), 128)), !p.value.preview.rows.length ? (openBlock(), createElementBlock("tr", _hoisted_49$4, [..._cache[35] || (_cache[35] = [createBaseVNode("td", {
 					colspan: "4",
 					class: "empty-cell"
 				}, "当前规则没有匹配到任何房间节点，请检查节点类型、关键字或正则表达式", -1)])])) : createCommentVNode("", true)], 64)) : createCommentVNode("", true)])])])], 2)
@@ -32683,75 +32846,82 @@ var _hoisted_9$30 = [
 	"onClick"
 ];
 var _hoisted_10$28 = { class: "cfg-groups" };
-var _hoisted_11$27 = {
+var _hoisted_11$27 = { class: "cfg-group-head" };
+var _hoisted_12$26 = ["disabled"];
+var _hoisted_13$24 = {
 	id: "cfg-guard-grid",
 	class: "cfg-guard-grid"
 };
-var _hoisted_12$26 = { class: "k" };
-var _hoisted_13$24 = { class: "v" };
-var _hoisted_14$23 = { class: "cfg-group-head" };
-var _hoisted_15$20 = {
+var _hoisted_14$23 = { class: "k" };
+var _hoisted_15$20 = { class: "v" };
+var _hoisted_16$20 = { class: "cfg-group-head" };
+var _hoisted_17$19 = {
 	class: "svc-ico",
 	"data-cfg-ico": "database",
 	"aria-hidden": "true"
 };
-var _hoisted_16$20 = {
+var _hoisted_18$17 = {
 	id: "cfg-state-database",
 	class: "cfg-group-state"
 };
-var _hoisted_17$19 = { class: "form-grid" };
-var _hoisted_18$17 = ["placeholder"];
-var _hoisted_19$16 = { class: "cfg-group-head" };
-var _hoisted_20$14 = {
+var _hoisted_19$16 = ["disabled"];
+var _hoisted_20$14 = { class: "form-grid" };
+var _hoisted_21$14 = ["placeholder"];
+var _hoisted_22$12 = { class: "cfg-group-head" };
+var _hoisted_23$12 = {
 	class: "svc-ico",
 	"data-cfg-ico": "backend",
 	"aria-hidden": "true"
 };
-var _hoisted_21$14 = {
+var _hoisted_24$12 = {
 	id: "cfg-state-backend",
 	class: "cfg-group-state"
 };
-var _hoisted_22$12 = { class: "form-grid" };
-var _hoisted_23$12 = ["readonly"];
-var _hoisted_24$12 = {
+var _hoisted_25$12 = ["disabled"];
+var _hoisted_26$12 = { class: "form-grid" };
+var _hoisted_27$10 = ["readonly"];
+var _hoisted_28$9 = {
 	id: "cfg-name-msg",
 	class: "field-msg"
 };
-var _hoisted_25$12 = { class: "select-wrap" };
-var _hoisted_26$12 = { id: "cfg-version" };
-var _hoisted_27$10 = ["value"];
-var _hoisted_28$9 = { class: "cfg-drift-table" };
-var _hoisted_29$9 = { id: "cfg-drift-body" };
-var _hoisted_30$9 = { class: "cell-mono" };
-var _hoisted_31$9 = { class: "cell-mono" };
-var _hoisted_32$8 = { class: "cell-mono" };
-var _hoisted_33$8 = { class: "cfg-group-head" };
-var _hoisted_34$7 = {
+var _hoisted_29$9 = { class: "select-wrap" };
+var _hoisted_30$9 = { id: "cfg-version" };
+var _hoisted_31$9 = ["value"];
+var _hoisted_32$8 = { class: "cfg-drift-table" };
+var _hoisted_33$8 = { id: "cfg-drift-body" };
+var _hoisted_34$7 = { class: "cell-mono" };
+var _hoisted_35$7 = { class: "cell-mono" };
+var _hoisted_36$7 = { class: "cell-mono" };
+var _hoisted_37$5 = { class: "cfg-group-head" };
+var _hoisted_38$5 = {
 	class: "svc-ico",
 	"data-cfg-ico": "rs_server",
 	"aria-hidden": "true"
 };
-var _hoisted_35$7 = {
+var _hoisted_39$5 = {
 	id: "cfg-state-rs_server",
 	class: "cfg-group-state"
 };
-var _hoisted_36$7 = { class: "form-grid" };
-var _hoisted_37$5 = ["placeholder"];
-var _hoisted_38$5 = ["placeholder"];
-var _hoisted_39$5 = { class: "form-grid" };
-var _hoisted_40$5 = ["placeholder"];
-var _hoisted_41$5 = { class: "cfg-group-head" };
-var _hoisted_42$5 = {
+var _hoisted_40$5 = ["disabled"];
+var _hoisted_41$5 = { class: "form-grid" };
+var _hoisted_42$5 = ["placeholder"];
+var _hoisted_43$5 = ["placeholder"];
+var _hoisted_44$5 = { class: "form-grid" };
+var _hoisted_45$5 = ["placeholder"];
+var _hoisted_46$4 = { class: "cfg-group-head" };
+var _hoisted_47$4 = {
 	class: "svc-ico",
 	"data-cfg-ico": "frontend",
 	"aria-hidden": "true"
 };
-var _hoisted_43$5 = {
+var _hoisted_48$3 = {
 	id: "cfg-state-frontend",
 	class: "cfg-group-state"
 };
-var _hoisted_44$5 = { class: "form-actions" };
-var _hoisted_45$5 = ["disabled"];
+var _hoisted_49$3 = ["disabled"];
+var _hoisted_50$3 = { class: "form-actions" };
+var _hoisted_51$2 = ["disabled"];
+var _hoisted_52$2 = ["disabled"];
 var WS_OPT = "\n              ";
 var WS_END = "\n            ";
 // src/views/config/ConfigView.vue
@@ -32906,7 +33076,7 @@ var ConfigView_default = defineComponent({
 				ref: viewEl,
 				class: normalizeClass(["panel-card", { hidden: unref(ui).curView !== "config" }]),
 				"aria-label": "设置"
-			}, [createBaseVNode("div", _hoisted_1$42, [createBaseVNode("div", _hoisted_2$41, [_cache[5] || (_cache[5] = createBaseVNode("h2", { class: "card-title" }, "设置", -1)), createBaseVNode("span", _hoisted_3$40, [_cache[4] || (_cache[4] = createTextVNode("目标服务器 ", -1)), createBaseVNode("b", _hoisted_4$39, toDisplayString(unref(cfg).targetText), 1)])]), createBaseVNode("div", _hoisted_5$37, [createBaseVNode("button", {
+			}, [createBaseVNode("div", _hoisted_1$42, [createBaseVNode("div", _hoisted_2$41, [_cache[11] || (_cache[11] = createBaseVNode("h2", { class: "card-title" }, "设置", -1)), createBaseVNode("span", _hoisted_3$40, [_cache[10] || (_cache[10] = createTextVNode("目标服务器 ", -1)), createBaseVNode("b", _hoisted_4$39, toDisplayString(unref(cfg).targetText), 1)])]), createBaseVNode("div", _hoisted_5$37, [createBaseVNode("button", {
 				type: "button",
 				class: "btn-sm ghost",
 				onClick: _cache[0] || (_cache[0] = ($event) => unref(fleet).promptAddServer())
@@ -32941,22 +33111,30 @@ var ConfigView_default = defineComponent({
 						"data-cfg-grp": "general",
 						"aria-labelledby": "cfg-grp-general-t"
 					}, [
-						_cache[10] || (_cache[10] = createStaticVNode("<header class=\"cfg-group-head\"><span class=\"svc-ico\" aria-hidden=\"true\"><svg class=\"ico\"><use href=\"#i-gear\"></use></svg></span><div class=\"cfg-group-ttl\"><h3 id=\"cfg-grp-general-t\">通用</h3><span class=\"cfg-group-sub\">对整套服务都生效的网络与资源护栏</span></div></header>", 1)),
-						createBaseVNode("div", { class: "form-grid" }, [_cache[8] || (_cache[8] = createBaseVNode("label", { for: "cfg-loopback" }, "访问范围", -1)), createBaseVNode("div", { class: "select-wrap" }, [createBaseVNode("select", { id: "cfg-loopback" }, [
+						createBaseVNode("header", _hoisted_11$27, [_cache[12] || (_cache[12] = createStaticVNode("<span class=\"svc-ico\" aria-hidden=\"true\"><svg class=\"ico\"><use href=\"#i-gear\"></use></svg></span><div class=\"cfg-group-ttl\"><h3 id=\"cfg-grp-general-t\">通用</h3><span class=\"cfg-group-sub\">对整套服务都生效的网络与资源护栏</span></div>", 2)), unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+							key: 0,
+							id: "btn-cfg-apply-general",
+							type: "button",
+							class: "btn-sm ghost cfg-group-apply",
+							"data-cfg-apply": "general",
+							disabled: unref(cfg).saving,
+							onClick: _cache[1] || (_cache[1] = ($event) => unref(cfg).applyConfig("general"))
+						}, "应用本组", 8, _hoisted_12$26)) : createCommentVNode("", true)]),
+						createBaseVNode("div", { class: "form-grid" }, [_cache[15] || (_cache[15] = createBaseVNode("label", { for: "cfg-loopback" }, "访问范围", -1)), createBaseVNode("div", { class: "select-wrap" }, [createBaseVNode("select", { id: "cfg-loopback" }, [
 							createTextVNode(toDisplayString(WS_OPT)),
-							_cache[6] || (_cache[6] = createBaseVNode("option", { value: "false" }, "局域网和公网都能访问", -1)),
+							_cache[13] || (_cache[13] = createBaseVNode("option", { value: "false" }, "局域网和公网都能访问", -1)),
 							createTextVNode(toDisplayString(WS_OPT)),
-							_cache[7] || (_cache[7] = createBaseVNode("option", { value: "true" }, "只有本机（127.0.0.1）", -1)),
+							_cache[14] || (_cache[14] = createBaseVNode("option", { value: "true" }, "只有本机（127.0.0.1）", -1)),
 							createTextVNode(toDisplayString(WS_END))
 						])])]),
 						createBaseVNode("div", {
 							id: "cfg-guard-box",
 							class: normalizeClass(["cfg-section-box", { hidden: !unref(cfg).guardItems }])
-						}, [_cache[9] || (_cache[9] = createBaseVNode("div", { class: "cfg-section-title" }, "护栏线与端口保护（guard）", -1)), createBaseVNode("div", _hoisted_11$27, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).guardItems || [], ([k, val]) => {
+						}, [_cache[16] || (_cache[16] = createBaseVNode("div", { class: "cfg-section-title" }, "护栏线与端口保护（guard）", -1)), createBaseVNode("div", _hoisted_13$24, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).guardItems || [], ([k, val]) => {
 							return openBlock(), createElementBlock("div", {
 								key: k,
 								class: "cfg-guard-item"
-							}, [createBaseVNode("span", _hoisted_12$26, toDisplayString(k), 1), createBaseVNode("span", _hoisted_13$24, toDisplayString(val), 1)]);
+							}, [createBaseVNode("span", _hoisted_14$23, toDisplayString(k), 1), createBaseVNode("span", _hoisted_15$20, toDisplayString(val), 1)]);
 						}), 128))])], 2)
 					], 2),
 					createBaseVNode("section", {
@@ -32964,78 +33142,96 @@ var ConfigView_default = defineComponent({
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "database" }]),
 						"data-cfg-grp": "database",
 						"aria-labelledby": "cfg-grp-database-t"
-					}, [createBaseVNode("header", _hoisted_14$23, [
-						createBaseVNode("span", _hoisted_15$20, [createVNode(SvcIcon_default, { name: "database" })]),
-						_cache[11] || (_cache[11] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-database-t" }, "数据库"), createBaseVNode("span", { class: "cfg-group-sub" }, "SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它")], -1)),
-						createBaseVNode("span", _hoisted_16$20, [unref(cfg).groupStates.database ? (openBlock(), createElementBlock("span", {
+					}, [createBaseVNode("header", _hoisted_16$20, [
+						createBaseVNode("span", _hoisted_17$19, [createVNode(SvcIcon_default, { name: "database" })]),
+						_cache[17] || (_cache[17] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-database-t" }, "数据库"), createBaseVNode("span", { class: "cfg-group-sub" }, "SurrealDB 的地址、端口与登录账号；后端和 rs-server 都连它")], -1)),
+						createBaseVNode("span", _hoisted_18$17, [unref(cfg).groupStates.database ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: normalizeClass(["st-pill", unref(cfg).groupStates.database.cls])
 						}, [unref(cfg).groupStates.database.icon ? (openBlock(), createBlock(AppIcon_default, {
 							key: 0,
 							name: unref(cfg).groupStates.database.icon
-						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.database.text), 1)], 2)) : createCommentVNode("", true)])
-					]), createBaseVNode("div", _hoisted_17$19, [_cache[12] || (_cache[12] = createStaticVNode("<label for=\"cfg-db-host\">数据库 IP</label><input id=\"cfg-db-host\" type=\"text\" placeholder=\"默认本机 IP\"><label for=\"cfg-port-db\">数据库端口</label><input id=\"cfg-port-db\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 8009\"><label for=\"cfg-db-user\">数据库用户名</label><input id=\"cfg-db-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-db-pass\">数据库密码</label>", 7)), createBaseVNode("input", {
+						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.database.text), 1)], 2)) : createCommentVNode("", true)]),
+						unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+							key: 0,
+							id: "btn-cfg-apply-database",
+							type: "button",
+							class: "btn-sm ghost cfg-group-apply",
+							"data-cfg-apply": "database",
+							disabled: unref(cfg).saving,
+							onClick: _cache[2] || (_cache[2] = ($event) => unref(cfg).applyConfig("database"))
+						}, "应用本组", 8, _hoisted_19$16)) : createCommentVNode("", true)
+					]), createBaseVNode("div", _hoisted_20$14, [_cache[18] || (_cache[18] = createStaticVNode("<label for=\"cfg-db-host\">数据库 IP</label><input id=\"cfg-db-host\" type=\"text\" placeholder=\"默认本机 IP\"><label for=\"cfg-port-db\">数据库端口</label><input id=\"cfg-port-db\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 8009\"><label for=\"cfg-db-user\">数据库用户名</label><input id=\"cfg-db-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-db-pass\">数据库密码</label>", 7)), createBaseVNode("input", {
 						id: "cfg-db-pass",
 						type: "password",
 						autocomplete: "new-password",
 						placeholder: unref(cfg).passPlaceholder
-					}, null, 8, _hoisted_18$17)])], 2),
+					}, null, 8, _hoisted_21$14)])], 2),
 					createBaseVNode("section", {
 						id: "cfg-grp-backend",
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "backend" }]),
 						"data-cfg-grp": "backend",
 						"aria-labelledby": "cfg-grp-backend-t"
 					}, [
-						createBaseVNode("header", _hoisted_19$16, [
-							createBaseVNode("span", _hoisted_20$14, [createVNode(SvcIcon_default, { name: "backend" })]),
-							_cache[13] || (_cache[13] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-backend-t" }, "后端"), createBaseVNode("span", { class: "cfg-group-sub" }, "gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml")], -1)),
-							createBaseVNode("span", _hoisted_21$14, [unref(cfg).groupStates.backend ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("header", _hoisted_22$12, [
+							createBaseVNode("span", _hoisted_23$12, [createVNode(SvcIcon_default, { name: "backend" })]),
+							_cache[19] || (_cache[19] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-backend-t" }, "后端"), createBaseVNode("span", { class: "cfg-group-sub" }, "gen-model 的端口与工程参数，会写进 work/backend/DbOption.toml")], -1)),
+							createBaseVNode("span", _hoisted_24$12, [unref(cfg).groupStates.backend ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["st-pill", unref(cfg).groupStates.backend.cls])
 							}, [unref(cfg).groupStates.backend.icon ? (openBlock(), createBlock(AppIcon_default, {
 								key: 0,
 								name: unref(cfg).groupStates.backend.icon
-							}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.backend.text), 1)], 2)) : createCommentVNode("", true)])
+							}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.backend.text), 1)], 2)) : createCommentVNode("", true)]),
+							unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+								key: 0,
+								id: "btn-cfg-apply-backend",
+								type: "button",
+								class: "btn-sm ghost cfg-group-apply",
+								"data-cfg-apply": "backend",
+								disabled: unref(cfg).saving,
+								onClick: _cache[3] || (_cache[3] = ($event) => unref(cfg).applyConfig("backend"))
+							}, "应用本组", 8, _hoisted_25$12)) : createCommentVNode("", true)
 						]),
-						_cache[24] || (_cache[24] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-be" }, "后端端口"), createBaseVNode("input", {
+						_cache[30] || (_cache[30] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-be" }, "后端端口"), createBaseVNode("input", {
 							id: "cfg-port-be",
 							type: "number",
 							min: "1",
 							max: "65535",
 							placeholder: "如 8022"
 						})], -1)),
-						_cache[25] || (_cache[25] = createBaseVNode("div", { class: "cfg-sub-title" }, "工程参数", -1)),
-						createBaseVNode("div", _hoisted_22$12, [
-							_cache[16] || (_cache[16] = createBaseVNode("label", { for: "cfg-e3d-root" }, "E3D 根目录", -1)),
-							_cache[17] || (_cache[17] = createBaseVNode("input", {
+						_cache[31] || (_cache[31] = createBaseVNode("div", { class: "cfg-sub-title" }, "工程参数", -1)),
+						createBaseVNode("div", _hoisted_26$12, [
+							_cache[22] || (_cache[22] = createBaseVNode("label", { for: "cfg-e3d-root" }, "E3D 根目录", -1)),
+							_cache[23] || (_cache[23] = createBaseVNode("input", {
 								id: "cfg-e3d-root",
 								type: "text",
 								placeholder: "如 D:\\AVEVA\\Projects\\E3D3.1 或 \\\\服务器\\共享\\E3D"
 							}, null, -1)),
-							_cache[18] || (_cache[18] = createBaseVNode("label", { for: "cfg-name" }, "工程名称", -1)),
+							_cache[24] || (_cache[24] = createBaseVNode("label", { for: "cfg-name" }, "工程名称", -1)),
 							createBaseVNode("input", {
 								id: "cfg-name",
 								type: "text",
 								placeholder: "如 AvevaPlantSample",
 								readonly: unref(cfg).nameLocked
-							}, null, 8, _hoisted_23$12),
-							createBaseVNode("div", _hoisted_24$12, toDisplayString(unref(cfg).nameNote), 1),
-							_cache[19] || (_cache[19] = createStaticVNode("<label for=\"cfg-dir\">工程子目录（可选）</label><input id=\"cfg-dir\" type=\"text\" placeholder=\"留空表示直接使用 E3D 根目录\"><label for=\"cfg-code\">工程代号</label><input id=\"cfg-code\" type=\"text\" placeholder=\"如 9002\"><label for=\"cfg-version\">E3D 版本</label>", 5)),
-							createBaseVNode("div", _hoisted_25$12, [createBaseVNode("select", _hoisted_26$12, [
+							}, null, 8, _hoisted_27$10),
+							createBaseVNode("div", _hoisted_28$9, toDisplayString(unref(cfg).nameNote), 1),
+							_cache[25] || (_cache[25] = createStaticVNode("<label for=\"cfg-dir\">工程子目录（可选）</label><input id=\"cfg-dir\" type=\"text\" placeholder=\"留空表示直接使用 E3D 根目录\"><label for=\"cfg-code\">工程代号</label><input id=\"cfg-code\" type=\"text\" placeholder=\"如 9002\"><label for=\"cfg-version\">E3D 版本</label>", 5)),
+							createBaseVNode("div", _hoisted_29$9, [createBaseVNode("select", _hoisted_30$9, [
 								createTextVNode(toDisplayString(WS_OPT)),
-								_cache[14] || (_cache[14] = createBaseVNode("option", { value: "e3d31" }, "e3d31", -1)),
+								_cache[20] || (_cache[20] = createBaseVNode("option", { value: "e3d31" }, "e3d31", -1)),
 								createTextVNode(toDisplayString(WS_OPT)),
-								_cache[15] || (_cache[15] = createBaseVNode("option", { value: "e3d210" }, "e3d210", -1)),
+								_cache[21] || (_cache[21] = createBaseVNode("option", { value: "e3d210" }, "e3d210", -1)),
 								createTextVNode(toDisplayString(WS_END)),
 								(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).versions.slice(2), (v) => {
 									return openBlock(), createElementBlock("option", {
 										key: v,
 										value: v
-									}, toDisplayString(v), 9, _hoisted_27$10);
+									}, toDisplayString(v), 9, _hoisted_31$9);
 								}), 128))
 							])]),
-							_cache[20] || (_cache[20] = createBaseVNode("label", { for: "cfg-mdb" }, "MDB 名称", -1)),
-							_cache[21] || (_cache[21] = createBaseVNode("input", {
+							_cache[26] || (_cache[26] = createBaseVNode("label", { for: "cfg-mdb" }, "MDB 名称", -1)),
+							_cache[27] || (_cache[27] = createBaseVNode("input", {
 								id: "cfg-mdb",
 								type: "text",
 								placeholder: "如 ALL"
@@ -33048,15 +33244,15 @@ var ConfigView_default = defineComponent({
 						createBaseVNode("div", {
 							id: "cfg-drift-box",
 							class: normalizeClass(["cfg-section-box", { hidden: !unref(cfg).drift.length }])
-						}, [_cache[23] || (_cache[23] = createBaseVNode("div", { class: "cfg-section-title" }, "两边配置差异（stack.toml 与后端 DbOption.toml）", -1)), createBaseVNode("table", _hoisted_28$9, [_cache[22] || (_cache[22] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+						}, [_cache[29] || (_cache[29] = createBaseVNode("div", { class: "cfg-section-title" }, "两边配置差异（stack.toml 与后端 DbOption.toml）", -1)), createBaseVNode("table", _hoisted_32$8, [_cache[28] || (_cache[28] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 							createBaseVNode("th", null, "配置项"),
 							createBaseVNode("th", null, "应当是 (stack.toml)"),
 							createBaseVNode("th", null, "现在是 (后端)")
-						])], -1)), createBaseVNode("tbody", _hoisted_29$9, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).drift, (d, i) => {
+						])], -1)), createBaseVNode("tbody", _hoisted_33$8, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).drift, (d, i) => {
 							return openBlock(), createElementBlock("tr", { key: i }, [
-								createBaseVNode("td", _hoisted_30$9, toDisplayString(d.key), 1),
-								createBaseVNode("td", _hoisted_31$9, toDisplayString(d.want), 1),
-								createBaseVNode("td", _hoisted_32$8, toDisplayString(d.have), 1)
+								createBaseVNode("td", _hoisted_34$7, toDisplayString(d.key), 1),
+								createBaseVNode("td", _hoisted_35$7, toDisplayString(d.want), 1),
+								createBaseVNode("td", _hoisted_36$7, toDisplayString(d.have), 1)
 							]);
 						}), 128))])])], 2)
 					], 2),
@@ -33066,71 +33262,89 @@ var ConfigView_default = defineComponent({
 						"data-cfg-grp": "rs_server",
 						"aria-labelledby": "cfg-grp-rs_server-t"
 					}, [
-						createBaseVNode("header", _hoisted_33$8, [
-							createBaseVNode("span", _hoisted_34$7, [createVNode(SvcIcon_default, { name: "rs_server" })]),
-							_cache[26] || (_cache[26] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
-							createBaseVNode("span", _hoisted_35$7, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("header", _hoisted_37$5, [
+							createBaseVNode("span", _hoisted_38$5, [createVNode(SvcIcon_default, { name: "rs_server" })]),
+							_cache[32] || (_cache[32] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
+							createBaseVNode("span", _hoisted_39$5, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
 							}, [unref(cfg).groupStates.rs_server.icon ? (openBlock(), createBlock(AppIcon_default, {
 								key: 0,
 								name: unref(cfg).groupStates.rs_server.icon
-							}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.rs_server.text), 1)], 2)) : createCommentVNode("", true)])
+							}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.rs_server.text), 1)], 2)) : createCommentVNode("", true)]),
+							unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+								key: 0,
+								id: "btn-cfg-apply-rs_server",
+								type: "button",
+								class: "btn-sm ghost cfg-group-apply",
+								"data-cfg-apply": "rs_server",
+								disabled: unref(cfg).saving,
+								onClick: _cache[4] || (_cache[4] = ($event) => unref(cfg).applyConfig("rs_server"))
+							}, "应用本组", 8, _hoisted_40$5)) : createCommentVNode("", true)
 						]),
-						_cache[32] || (_cache[32] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-rs" }, "rs-server 端口"), createBaseVNode("input", {
+						_cache[38] || (_cache[38] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-rs" }, "rs-server 端口"), createBaseVNode("input", {
 							id: "cfg-port-rs",
 							type: "number",
 							min: "1",
 							max: "65535",
 							placeholder: "如 9098"
 						})], -1)),
-						_cache[33] || (_cache[33] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
-						createBaseVNode("div", _hoisted_36$7, [
-							_cache[27] || (_cache[27] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
-							_cache[28] || (_cache[28] = createBaseVNode("input", {
+						_cache[39] || (_cache[39] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
+						createBaseVNode("div", _hoisted_41$5, [
+							_cache[33] || (_cache[33] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
+							_cache[34] || (_cache[34] = createBaseVNode("input", {
 								id: "cfg-rs-plat-url",
 								type: "text",
 								placeholder: "如 http://10.0.0.10:8080"
 							}, null, -1)),
-							_cache[29] || (_cache[29] = createBaseVNode("label", { for: "cfg-rs-plat-ukey" }, "平台令牌 (plat_ukey)", -1)),
+							_cache[35] || (_cache[35] = createBaseVNode("label", { for: "cfg-rs-plat-ukey" }, "平台令牌 (plat_ukey)", -1)),
 							createBaseVNode("input", {
 								id: "cfg-rs-plat-ukey",
 								type: "password",
 								autocomplete: "new-password",
 								placeholder: unref(cfg).platUkeyPlaceholder
-							}, null, 8, _hoisted_37$5),
-							_cache[30] || (_cache[30] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">普华材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"含端口，如 10.0.0.10:3306\"><label for=\"cfg-rs-puhua-user\">普华材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">普华材料库密码</label>", 5)),
+							}, null, 8, _hoisted_42$5),
+							_cache[36] || (_cache[36] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">普华材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"含端口，如 10.0.0.10:3306\"><label for=\"cfg-rs-puhua-user\">普华材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">普华材料库密码</label>", 5)),
 							createBaseVNode("input", {
 								id: "cfg-rs-puhua-pass",
 								type: "password",
 								autocomplete: "new-password",
 								placeholder: unref(cfg).puhuaPassPlaceholder
-							}, null, 8, _hoisted_38$5)
+							}, null, 8, _hoisted_43$5)
 						]),
-						_cache[34] || (_cache[34] = createBaseVNode("div", { class: "cfg-sub-title" }, "MySQL 业务库（可选）", -1)),
-						createBaseVNode("div", _hoisted_39$5, [_cache[31] || (_cache[31] = createStaticVNode("<label for=\"cfg-rs-mysql-ip\">MySQL 地址</label><input id=\"cfg-rs-mysql-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.11\"><label for=\"cfg-rs-mysql-port\">MySQL 端口</label><input id=\"cfg-rs-mysql-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-mysql-user\">MySQL 用户名</label><input id=\"cfg-rs-mysql-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-mysql-pass\">MySQL 密码</label>", 7)), createBaseVNode("input", {
+						_cache[40] || (_cache[40] = createBaseVNode("div", { class: "cfg-sub-title" }, "MySQL 业务库（可选）", -1)),
+						createBaseVNode("div", _hoisted_44$5, [_cache[37] || (_cache[37] = createStaticVNode("<label for=\"cfg-rs-mysql-ip\">MySQL 地址</label><input id=\"cfg-rs-mysql-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.11\"><label for=\"cfg-rs-mysql-port\">MySQL 端口</label><input id=\"cfg-rs-mysql-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-mysql-user\">MySQL 用户名</label><input id=\"cfg-rs-mysql-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-mysql-pass\">MySQL 密码</label>", 7)), createBaseVNode("input", {
 							id: "cfg-rs-mysql-pass",
 							type: "password",
 							autocomplete: "new-password",
 							placeholder: unref(cfg).rsMysqlPassPlaceholder
-						}, null, 8, _hoisted_40$5)])
+						}, null, 8, _hoisted_45$5)])
 					], 2),
 					createBaseVNode("section", {
 						id: "cfg-grp-frontend",
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "frontend" }]),
 						"data-cfg-grp": "frontend",
 						"aria-labelledby": "cfg-grp-frontend-t"
-					}, [createBaseVNode("header", _hoisted_41$5, [
-						createBaseVNode("span", _hoisted_42$5, [createVNode(SvcIcon_default, { name: "frontend" })]),
-						_cache[35] || (_cache[35] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-frontend-t" }, "前端"), createBaseVNode("span", { class: "cfg-group-sub" }, "plant3d-web 网页的监听端口")], -1)),
-						createBaseVNode("span", _hoisted_43$5, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
+					}, [createBaseVNode("header", _hoisted_46$4, [
+						createBaseVNode("span", _hoisted_47$4, [createVNode(SvcIcon_default, { name: "frontend" })]),
+						_cache[41] || (_cache[41] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-frontend-t" }, "前端"), createBaseVNode("span", { class: "cfg-group-sub" }, "plant3d-web 网页的监听端口")], -1)),
+						createBaseVNode("span", _hoisted_48$3, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: normalizeClass(["st-pill", unref(cfg).groupStates.frontend.cls])
 						}, [unref(cfg).groupStates.frontend.icon ? (openBlock(), createBlock(AppIcon_default, {
 							key: 0,
 							name: unref(cfg).groupStates.frontend.icon
-						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.frontend.text), 1)], 2)) : createCommentVNode("", true)])
-					]), _cache[36] || (_cache[36] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-fe" }, "前端端口"), createBaseVNode("input", {
+						}, null, 8, ["name"])) : createCommentVNode("", true), createTextVNode(toDisplayString(unref(cfg).groupStates.frontend.text), 1)], 2)) : createCommentVNode("", true)]),
+						unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+							key: 0,
+							id: "btn-cfg-apply-frontend",
+							type: "button",
+							class: "btn-sm ghost cfg-group-apply",
+							"data-cfg-apply": "frontend",
+							disabled: unref(cfg).saving,
+							onClick: _cache[5] || (_cache[5] = ($event) => unref(cfg).applyConfig("frontend"))
+						}, "应用本组", 8, _hoisted_49$3)) : createCommentVNode("", true)
+					]), _cache[42] || (_cache[42] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-fe" }, "前端端口"), createBaseVNode("input", {
 						id: "cfg-port-fe",
 						type: "number",
 						min: "1",
@@ -33138,17 +33352,24 @@ var ConfigView_default = defineComponent({
 						placeholder: "如 3100"
 					})], -1))], 2)
 				]),
-				createBaseVNode("div", _hoisted_44$5, [
-					createBaseVNode("button", {
-						id: "btn-save-redeploy",
+				createBaseVNode("div", _hoisted_50$3, [
+					unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
+						key: 0,
+						id: "btn-save-apply",
 						class: "primary",
 						disabled: unref(cfg).saving,
-						onClick: _cache[1] || (_cache[1] = ($event) => unref(cfg).saveAndRedeploy())
-					}, "保存并重新部署", 8, _hoisted_45$5),
-					createBaseVNode("button", { onClick: _cache[2] || (_cache[2] = ($event) => unref(cfg).saveConfigOnly()) }, "只保存"),
+						onClick: _cache[6] || (_cache[6] = ($event) => unref(cfg).applyConfig("all"))
+					}, "保存并热更新", 8, _hoisted_51$2)) : createCommentVNode("", true),
+					createBaseVNode("button", {
+						id: "btn-save-redeploy",
+						class: normalizeClass({ primary: !unref(cfg).canHotApply }),
+						disabled: unref(cfg).saving,
+						onClick: _cache[7] || (_cache[7] = ($event) => unref(cfg).saveAndRedeploy())
+					}, "保存并重新部署", 10, _hoisted_52$2),
+					createBaseVNode("button", { onClick: _cache[8] || (_cache[8] = ($event) => unref(cfg).saveConfigOnly()) }, "只保存"),
 					createBaseVNode("button", {
 						class: "ghost",
-						onClick: _cache[3] || (_cache[3] = ($event) => unref(cfg).loadConfig())
+						onClick: _cache[9] || (_cache[9] = ($event) => unref(cfg).loadConfig())
 					}, "重新读取"),
 					createBaseVNode("span", {
 						id: "cfg-msg",
@@ -33156,7 +33377,7 @@ var ConfigView_default = defineComponent({
 						role: "status"
 					}, toDisplayString(unref(cfg).msgText), 3)
 				]),
-				_cache[37] || (_cache[37] = createBaseVNode("p", { class: "form-note" }, "各组设置一起保存。「只保存」要求所有服务已经停止。「保存并重新部署」会先停掉在跑的服务，写入全部设置，再把全套重新启动；改了端口要确认防火墙和云安全组已经放行。", -1))
+				_cache[43] || (_cache[43] = createBaseVNode("p", { class: "form-note" }, "「保存并热更新」或各组「应用本组」仅保存变更项并重启受影响且正在运行的服务，未受影响的服务保持运行不中断。「只保存」要求所有服务已经停止。「保存并重新部署」会全停后写入并重启全套；改了端口要确认防火墙和云安全组已经放行。", -1))
 			])], 2);
 		};
 	}
@@ -61350,6 +61571,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .cfg-group-ttl h3{margin:0;font-size:14px;font-weight:500;color:var(--ink)}
 .cfg-group-sub{font-size:12px;color:var(--muted)}
 .cfg-group-state:empty{display:none}
+.cfg-group-apply{flex-shrink:0;margin-left:4px}
 .cfg-sub-title{margin:16px 0 10px;font-size:12px;font-weight:500;color:var(--ink2)}
 /* 设置页底下垫一段空白，靠后的分组（rs-server、前端）才滚得到按钮条下面。
    要垫的是 100vh 减去「滚动区以外的高度 + 落点 + 最后一组顶边到页尾」：宽屏是 48 + 26 + 52 + 258 = 384px；

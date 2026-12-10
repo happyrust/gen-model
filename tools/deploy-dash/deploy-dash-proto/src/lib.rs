@@ -96,6 +96,7 @@ pub mod paths {
     /// `GET`：只读查看当前站点规范校验规则目录、`rule_check.toml` 与就绪状态。
     pub const RULE_CHECK_OVERVIEW: &str = "/v1/rule-check/overview";
     pub const CONFIG: &str = "/v1/config";
+    pub const CONFIG_APPLY: &str = "/v1/config/apply";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
     pub const FS_PROBE: &str = "/v1/fs/probe";
