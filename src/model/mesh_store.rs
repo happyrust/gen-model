@@ -1,7 +1,7 @@
 //! `e3d-model` 生产持久化使用的稳定身份和内容寻址 mesh 文件存储。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -24,11 +24,11 @@ const DEFAULT_VERIFIED_MESH_CACHE_LIMIT: usize = 32_768;
 /// 防止同一文件系统时间戳刻度内原地等长覆写漏检（racy-clean 保护窗）。
 const RACY_CLEAN_WINDOW: Duration = Duration::from_millis(100);
 
+/// 只保存已过 [`RACY_CLEAN_WINDOW`] 的干净元数据戳，避免未过窗的 racy 写入污染缓存或挤占有效条目。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VerifiedFileStamp {
     len: u64,
     modified: SystemTime,
-    racy: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -44,6 +44,7 @@ pub struct VerifiedMeshCacheStats {
 
 struct VerifiedMeshFileCache {
     entries: DashMap<PathBuf, VerifiedFileStamp>,
+    approx_entries: AtomicIsize,
     hits: AtomicU64,
     misses: AtomicU64,
     invalidated: AtomicU64,
@@ -54,6 +55,7 @@ impl VerifiedMeshFileCache {
     fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            approx_entries: AtomicIsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             invalidated: AtomicU64::new(0),
@@ -61,16 +63,16 @@ impl VerifiedMeshFileCache {
         }
     }
 
-    fn stamp_for(path: &Path, now: SystemTime) -> Option<VerifiedFileStamp> {
+    fn clean_stamp_for(path: &Path, now: SystemTime) -> Option<VerifiedFileStamp> {
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta.modified().ok()?;
-        let racy = now
-            .duration_since(modified)
-            .map_or(true, |age| age < RACY_CLEAN_WINDOW);
+        let age = now.duration_since(modified).ok()?;
+        if age < RACY_CLEAN_WINDOW {
+            return None;
+        }
         Some(VerifiedFileStamp {
             len: meta.len(),
             modified,
-            racy,
         })
     }
 
@@ -80,12 +82,11 @@ impl VerifiedMeshFileCache {
         }
         let cached = match self.entries.get(path) {
             Some(entry) => *entry,
-            None => return false,
+            None => {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
         };
-        if cached.racy {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         let matches = std::fs::metadata(path).ok().is_some_and(|meta| {
             meta.len() == cached.len && meta.modified().ok() == Some(cached.modified)
         });
@@ -94,9 +95,7 @@ impl VerifiedMeshFileCache {
             return true;
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        if self.entries.remove(path).is_some() {
-            self.invalidated.fetch_add(1, Ordering::Relaxed);
-        }
+        self.invalidate_path(path);
         false
     }
 
@@ -104,32 +103,48 @@ impl VerifiedMeshFileCache {
         if !enabled || max_entries == 0 {
             return;
         }
-        let Some(stamp) = Self::stamp_for(path, now) else {
+        let Some(stamp) = Self::clean_stamp_for(path, now) else {
+            if self.entries.contains_key(path) {
+                self.invalidate_path(path);
+            }
             return;
         };
-        if self.entries.len() >= max_entries && !self.entries.contains_key(path) {
-            let drop_count = (max_entries / 8).max(1);
-            let victims: Vec<PathBuf> = self
-                .entries
-                .iter()
-                .take(drop_count)
-                .map(|entry| entry.key().clone())
-                .collect();
-            let mut removed = 0u64;
-            for victim in victims {
-                if self.entries.remove(&victim).is_some() {
-                    removed += 1;
+        if let Some(mut existing) = self.entries.get_mut(path) {
+            *existing = stamp;
+            return;
+        }
+        if self.approx_entries.load(Ordering::Relaxed) >= max_entries as isize {
+            let actual = self.entries.len();
+            self.approx_entries.store(actual as isize, Ordering::Relaxed);
+            if actual >= max_entries {
+                let drop_count = (max_entries / 8).max(1);
+                let victims: Vec<PathBuf> = self
+                    .entries
+                    .iter()
+                    .take(drop_count)
+                    .map(|entry| entry.key().clone())
+                    .collect();
+                let mut removed = 0usize;
+                for victim in victims {
+                    if self.entries.remove(&victim).is_some() {
+                        removed += 1;
+                    }
+                }
+                if removed > 0 {
+                    self.approx_entries
+                        .fetch_sub(removed as isize, Ordering::Relaxed);
+                    self.evicted.fetch_add(removed as u64, Ordering::Relaxed);
                 }
             }
-            if removed > 0 {
-                self.evicted.fetch_add(removed, Ordering::Relaxed);
-            }
         }
-        self.entries.insert(path.to_path_buf(), stamp);
+        if self.entries.insert(path.to_path_buf(), stamp).is_none() {
+            self.approx_entries.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn invalidate_path(&self, path: &Path) {
         if self.entries.remove(path).is_some() {
+            self.approx_entries.fetch_sub(1, Ordering::Relaxed);
             self.invalidated.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -137,6 +152,7 @@ impl VerifiedMeshFileCache {
     fn clear(&self) -> usize {
         let count = self.entries.len();
         self.entries.clear();
+        self.approx_entries.store(0, Ordering::Relaxed);
         if count > 0 {
             self.invalidated.fetch_add(count as u64, Ordering::Relaxed);
         }
@@ -746,6 +762,7 @@ pub struct CanonicalMeshCacheStats {
 /// 必须把该选项并进缓存键，否则会把旧选项下的网格当作新选项的结果发布。
 struct CanonicalPlantMeshCache {
     entries: DashMap<PrimitiveMeshKey, (Arc<PlantMesh>, String)>,
+    approx_entries: AtomicIsize,
     hits: AtomicU64,
     misses: AtomicU64,
     evicted: AtomicU64,
@@ -755,6 +772,7 @@ impl CanonicalPlantMeshCache {
     fn new() -> Self {
         Self {
             entries: DashMap::new(),
+            approx_entries: AtomicIsize::new(0),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
@@ -782,32 +800,46 @@ impl CanonicalPlantMeshCache {
             &*canonical,
         ));
         let mesh_id = canonical_mesh_id(key, &mesh);
-        if self.entries.len() >= max_entries && !self.entries.contains_key(&key) {
-            let drop_count = (max_entries / 8).max(1);
-            let victims: Vec<PrimitiveMeshKey> = self
-                .entries
-                .iter()
-                .take(drop_count)
-                .map(|entry| *entry.key())
-                .collect();
-            let mut removed = 0u64;
-            for victim in victims {
-                if self.entries.remove(&victim).is_some() {
-                    removed += 1;
+        if self.approx_entries.load(Ordering::Relaxed) >= max_entries as isize
+            && !self.entries.contains_key(&key)
+        {
+            let actual = self.entries.len();
+            self.approx_entries.store(actual as isize, Ordering::Relaxed);
+            if actual >= max_entries {
+                let drop_count = (max_entries / 8).max(1);
+                let victims: Vec<PrimitiveMeshKey> = self
+                    .entries
+                    .iter()
+                    .take(drop_count)
+                    .map(|entry| *entry.key())
+                    .collect();
+                let mut removed = 0usize;
+                for victim in victims {
+                    if self.entries.remove(&victim).is_some() {
+                        removed += 1;
+                    }
+                }
+                if removed > 0 {
+                    self.approx_entries
+                        .fetch_sub(removed as isize, Ordering::Relaxed);
+                    self.evicted.fetch_add(removed as u64, Ordering::Relaxed);
                 }
             }
-            if removed > 0 {
-                self.evicted.fetch_add(removed, Ordering::Relaxed);
-            }
         }
-        self.entries
-            .insert(key, (Arc::clone(&mesh), mesh_id.clone()));
+        if self
+            .entries
+            .insert(key, (Arc::clone(&mesh), mesh_id.clone()))
+            .is_none()
+        {
+            self.approx_entries.fetch_add(1, Ordering::Relaxed);
+        }
         Ok((mesh, mesh_id))
     }
 
     fn forget_all(&self) -> usize {
         let count = self.entries.len();
         self.entries.clear();
+        self.approx_entries.store(0, Ordering::Relaxed);
         count
     }
 
@@ -1255,13 +1287,15 @@ mod tests {
 
         let cache = VerifiedMeshFileCache::new();
         let now = SystemTime::now();
-        // Recorded immediately after write: within racy window -> must NOT short-circuit.
+        // Recorded immediately after write: within racy window -> must NOT cache or short-circuit.
         cache.record_verified(&path, true, 16, now);
+        assert_eq!(cache.stats(true, 16).entries, 0, "racy write must not pollute cache entries");
         assert!(!cache.try_clean_hit(&path, true), "within racy window must still verify");
 
         // Recorded past the racy window -> clean hit with metadata match.
         let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
         cache.record_verified(&path, true, 16, later);
+        assert_eq!(cache.stats(true, 16).entries, 1);
         assert!(cache.try_clean_hit(&path, true), "non-racy matching file must short-circuit");
         assert!(!cache.try_clean_hit(&path, false), "disabled cache must never hit");
 
@@ -1276,6 +1310,57 @@ mod tests {
         assert!(cache.try_clean_hit(&path, true));
         cache.invalidate_path(&path);
         assert!(!cache.try_clean_hit(&path, true));
+    }
+
+    #[test]
+    fn verified_mesh_cache_racy_writes_do_not_evict_clean_entries_and_invalidate_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = box_mesh();
+        let clean_a = dir.path().join("clean_a.mesh");
+        let clean_b = dir.path().join("clean_b.mesh");
+        let racy_c = dir.path().join("racy_c.mesh");
+        mesh.ser_to_file(&clean_a).unwrap();
+        mesh.ser_to_file(&clean_b).unwrap();
+
+        let cache = VerifiedMeshFileCache::new();
+        let now = SystemTime::now();
+        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
+        cache.record_verified(&clean_a, true, 2, later);
+        cache.record_verified(&clean_b, true, 2, later);
+        assert_eq!(cache.stats(true, 2).entries, 2);
+        assert_eq!(cache.stats(true, 2).evicted, 0);
+
+        // Recording a newly-written racy file when the cache is full must not evict clean entries.
+        mesh.ser_to_file(&racy_c).unwrap();
+        cache.record_verified(&racy_c, true, 2, SystemTime::now());
+        let stats = cache.stats(true, 2);
+        assert_eq!(stats.entries, 2);
+        assert_eq!(stats.evicted, 0);
+        assert!(cache.try_clean_hit(&clean_a, true));
+        assert!(cache.try_clean_hit(&clean_b, true));
+        assert!(!cache.try_clean_hit(&racy_c, true));
+
+        // Re-recording an existing clean path while racy must invalidate its stale clean entry.
+        cache.record_verified(&clean_a, true, 2, SystemTime::now());
+        assert_eq!(cache.stats(true, 2).entries, 1);
+        assert!(!cache.try_clean_hit(&clean_a, true));
+        assert!(cache.try_clean_hit(&clean_b, true));
+
+        // Clean insert over capacity evicts cleanly and clear() resets approx_entries.
+        let clean_d = dir.path().join("clean_d.mesh");
+        mesh.ser_to_file(&clean_d).unwrap();
+        let far_later = SystemTime::now() + RACY_CLEAN_WINDOW + Duration::from_secs(2);
+        cache.record_verified(&racy_c, true, 2, far_later);
+        cache.record_verified(&clean_d, true, 2, far_later);
+        let after_evict = cache.stats(true, 2);
+        assert!(after_evict.entries <= 2, "{after_evict:?}");
+        assert!(after_evict.evicted >= 1, "{after_evict:?}");
+
+        assert!(cache.clear() > 0);
+        assert_eq!(cache.stats(true, 2).entries, 0);
+        cache.record_verified(&clean_a, true, 2, far_later);
+        cache.record_verified(&clean_b, true, 2, far_later);
+        assert_eq!(cache.stats(true, 2).entries, 2);
     }
 
     #[test]
