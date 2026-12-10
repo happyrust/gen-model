@@ -772,7 +772,13 @@ service_spec() {
             SPEC_EXE="$DB_EXE"; SPEC_CWD=$(dirname "$DB_DATA_DIR")
             # 数据目录用相对写法（工作目录设成它的上一级），和 Windows 上的起法一样。
             SPEC_ARGS=(start --no-banner --bind "$DB_HOST:$DB_PORT" "rocksdb:$(basename "$DB_DATA_DIR")")
-            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0"); extra_env database.env
+            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0")
+            local db_item db_key db_val
+            for db_item in SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=2147483648 SURREAL_ROCKSDB_WRITE_BUFFER_SIZE=67108864 SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER=4 SURREAL_ROCKSDB_MAX_OPEN_FILES=256 SURREAL_ROCKSDB_BACKGROUND_FLUSH=true; do
+                db_key="${db_item%%=*}"; db_val="${db_item#*=}"
+                if ! cfg_has "database.env.$db_key"; then SPEC_ENV+=("$db_key=$db_val"); fi
+            done
+            extra_env database.env
             if [[ "$secrets" == secrets ]]; then
                 local user pass
                 user=$(toml_top_get "$BACKEND_CONFIG" v_user); pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
@@ -782,7 +788,7 @@ service_spec() {
         backend)
             SPEC_EXE="$BACKEND_EXE"; SPEC_CWD="$BACKEND_WORK"; SPEC_ARGS=()
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
-                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=134217728" "RUST_BACKTRACE=1")
+                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
             backend_auto_mem_env
             extra_env backend.env ;;

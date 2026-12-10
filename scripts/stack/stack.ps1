@@ -2237,6 +2237,12 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $envTable = New-BaseEnv $Cfg @()
         # 自家分支缺省的响应缓冲在 Windows 上给每次顺序请求加十几毫秒；现有的各个起库脚本都设成 0。
         $set['SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE'] = '0'
+        # 限制 RocksDB Block Cache（默认 2 GiB）与写缓冲，防止 32 GB 宿主机上按 15 GiB 上限持续膨胀（可由 [database.env] 覆盖）。
+        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '2147483648'
+        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = '67108864'
+        $set['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] = '4'
+        $set['SURREAL_ROCKSDB_MAX_OPEN_FILES'] = '256'
+        $set['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] = 'true'
         foreach ($key in $Cfg.Database.Env.Keys) { $set[$key] = $Cfg.Database.Env[$key] }
         $spec.SecretNames = @('SURREAL_USER', 'SURREAL_PASS')
         foreach ($key in $spec.SecretNames) { $spec.Late[$key] = '起的时候从后端配置读，不显示' }
@@ -2258,7 +2264,8 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['AIOS_E3D_SCHEMA_ROOT'] = $Cfg.Backend.SchemaRoot
         if ($Cfg.Backend.PlantUiWebRoot) { $set['PLANT_UI_WEB_ROOT'] = $Cfg.Backend.PlantUiWebRoot }
         $set['AIOS_OPEN_BROWSER'] = '0'
-        $set['RUST_MIN_STACK'] = '134217728'
+        # 几何池、Tokio 与全局 Rayon 池已在 Rust 内显式设 64 MiB 栈，此处仅给普通第三方线程留 16 MiB 兜底。
+        $set['RUST_MIN_STACK'] = '16777216'
         $set['RUST_BACKTRACE'] = '1'
         foreach ($key in $Cfg.Backend.Env.Keys) { $set[$key] = $Cfg.Backend.Env[$key] }
     } elseif ($Name -eq 'rs_server') {

@@ -101,6 +101,23 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
     health["telemetry"] = json!(crate::tracing_telemetry::snapshot());
     health["idle_release"] = json!(crate::model::idle_release::snapshot());
     health["realtime_history"] = realtime_history_health();
+    let (working_set_bytes, commit_bytes) = crate::process_diagnostics::process_memory();
+    health["process_memory"] = json!({
+        "working_set_mb": working_set_bytes >> 20,
+        "commit_mb": commit_bytes >> 20,
+    });
+    health["mdb_read_store"] = json!(crate::e3d_direct::mdb_read_store::all_cache_stats());
+    health["cata_closure_cache"] = json!(crate::model_domain::cata_closure::health_stats());
+    health["window_plan_cache"] = json!(crate::model::service::window_plan_cache_stats());
+    health["resident_rooms"] = json!(crate::room::resident::resident_memory_stats());
+    health["aabb_tree_entries"] = json!(
+        aios_core::room::room::GLOBAL_AABB_TREE
+            .try_read()
+            .ok()
+            .map(|tree| tree.size())
+    );
+    health["mdb_memory_store_elements"] =
+        json!(crate::e3d_direct::mdb_memory_store::resident_element_count());
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
         json!(crate::options::store_mode().is_durable() && !store_reachable);

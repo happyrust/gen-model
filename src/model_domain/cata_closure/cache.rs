@@ -274,6 +274,44 @@ pub(crate) fn closure_cache() -> MutexGuard<'static, ClosureCache> {
     CLOSURE_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// `/health.model_cache.cata_closure_cache` 的非阻塞快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ClosureCacheHealth {
+    pub entries: usize,
+    pub bytes: usize,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evicted: u64,
+    pub retired: u64,
+}
+
+/// 非阻塞读取目录闭包缓存体量；未初始化返回零值默认限额，持锁争用时返回 `None`。
+pub fn health_stats() -> Option<ClosureCacheHealth> {
+    let Some(lock) = Lazy::get(&CLOSURE_CACHE) else {
+        let limits = CacheLimits::default();
+        return Some(ClosureCacheHealth {
+            max_entries: limits.max_entries,
+            max_bytes: limits.max_bytes,
+            ..Default::default()
+        });
+    };
+    let guard = lock.try_lock().ok()?;
+    let stats = guard.stats();
+    let limits = guard.limits();
+    Some(ClosureCacheHealth {
+        entries: stats.entries,
+        bytes: stats.bytes,
+        max_entries: limits.max_entries,
+        max_bytes: limits.max_bytes,
+        hits: stats.hits,
+        misses: stats.misses,
+        evicted: stats.evicted,
+        retired: stats.retired,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +467,17 @@ mod tests {
             small.approx_bytes
         );
         assert!(small.approx_bytes < 2048, "三个属性的元素不该估到 2 KB 以上: {}", small.approx_bytes);
+    }
+
+    #[test]
+    fn health_stats_is_non_blocking_and_reports_none_when_contended() {
+        let _guard = closure_cache();
+        assert!(
+            health_stats().is_none(),
+            "持锁期间非阻塞健康读数应返回 None 而不是死等"
+        );
+        drop(_guard);
+        let snapshot = health_stats().expect("放锁后应立即可读");
+        assert!(snapshot.max_entries > 0 && snapshot.max_bytes > 0);
     }
 }
