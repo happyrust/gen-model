@@ -2863,6 +2863,35 @@ mod tests {
     }
 
     #[test]
+    fn failure_rows_filters_expected_wait_stalls_translates_reasons_and_dedups_per_dbnum() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"queue_stall","at":"2026-12-10T12:45:00+08:00","dbnum":30525,"reasons":["queue_paused"]},
+                {"event":"queue_stall","at":"2026-12-10T12:40:00+08:00","dbnum":30511,"reasons":["held_until_real_trigger"]},
+                {"event":"queue_stall","at":"2026-12-10T12:35:00+08:00","dbnum":30512,"reasons":["auto_work_not_armed","data_incremental_disabled"]},
+                {"event":"queue_stall","at":"2026-12-10T12:30:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:25:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:20:00+08:00","dbnum":8191,"reasons":["worker_not_alive"]},
+                {"event":"queue_stall","at":"2026-12-10T12:28:00+08:00","dbnum":8191,"reasons":["dispatcher_not_claiming_eligible_row"]},
+                {"event":"batch_failure","at":"2026-12-10T12:15:00+08:00","dbnum":8000,"reason":"解析失败 2"},
+                {"event":"batch_failure","at":"2026-12-10T12:10:00+08:00","dbnum":8000,"reason":"解析失败 1"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-12-10T13:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(
+            rows.iter().map(|r| (r.dbnum, r.message.as_str())).collect::<Vec<_>>(),
+            vec![
+                (30999, "队列停滞：前置阶段（目录库）阻塞且无任务在跑"),
+                (8191, "队列停滞：可运行任务未被派发"),
+                (8000, "解析失败 2"),
+                (8000, "解析失败 1"),
+            ]
+        );
+    }
+
+    #[test]
     fn query_values_are_percent_encoded() {
         assert_eq!(encode_query_val("2026-11-19T15:31:00+08:00"), "2026-11-19T15%3A31%3A00%2B08%3A00");
         assert_eq!(encode_query_val("AZaz09-_.~"), "AZaz09-_.~");
