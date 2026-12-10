@@ -375,7 +375,7 @@ impl QueryService {
         if crate::options::data_face().is_read_through() {
             return Ok((Value::Null, Value::Null, "unsupported"));
         }
-        crate::fast_model::spatial_state::ensure_spatial_ready()
+        crate::spatial::state::ensure_spatial_ready()
             .map_err(|error| QueryError::new("UPDATING", error))?;
         let registry = crate::store_ops::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
@@ -682,7 +682,7 @@ impl QueryService {
                 });
         }
         Self::ensure_model_db().await?;
-        let _published_view_guard = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _published_view_guard = crate::spatial::state::lock_spatial_serial().await;
         #[derive(Deserialize)]
         struct RoomEdge {
             panel: String,
@@ -915,7 +915,7 @@ impl QueryService {
             }));
         }
         Self::ensure_model_db().await?;
-        let _published_view_guard = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _published_view_guard = crate::spatial::state::lock_spatial_serial().await;
         let (published_version, stale, publication_status) =
             Self::published_derivation_status(None).await?;
         if args.scope == BoundsScope::Subtree {

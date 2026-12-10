@@ -16,7 +16,7 @@ use serde::Serialize;
 
 use crate::fast_model::room_model::MemoryRoomCalculator;
 use crate::fast_model::room_resident::{self, ResidentLifecycle, ResidentRoomModel};
-use crate::fast_model::spatial_query::{ElementAttributes, SpatialQueryError};
+use crate::spatial::query::{ElementAttributes, SpatialQueryError};
 
 /// `/spatial/rooms` 与 `room_status` 里 `status` 的字面值。
 pub const STATUS_READY: &str = "ready";
@@ -107,7 +107,7 @@ pub struct RoomListItem {
     /// 在册边界面板的 `a_b` 列表（供前端房间视图构建 RoomSolid 截断直管与绘制半透明房间体）。
     pub panel_refnos: Vec<String>,
     /// 归属构件数，只在请求带 `member_counts=1` 时出现（外层 `None` = 没要，键不出现）；要了但这次数不出来为
-    /// `null`（内层 `None`），不是 0。口径见 [`crate::fast_model::spatial_room_counts`]。
+    /// `null`（内层 `None`），不是 0。口径见 [`crate::spatial::room_counts`]。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_count: Option<Option<u64>>,
 }
@@ -137,9 +137,9 @@ pub struct MemberCounts {
 /// 不计入构件数的四类（Spec 038 D1），一个成员在一间房里只落进一类。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct MemberCountsExcluded {
-    /// 管道分支容器（`spatial_tree_view::TUBE_UNIT_NOUNS`）：在房间树上是一层分组，不是命中。
+    /// 管道分支容器（`spatial::tree_view::TUBE_UNIT_NOUNS`）：在房间树上是一层分组，不是命中。
     pub tube_units: u64,
-    /// 负实体（`spatial_query::is_negative_noun`）。
+    /// 负实体（`spatial::query::is_negative_noun`）。
     pub negative: u64,
     /// 这间房自己的边界面板。
     pub own_panels: u64,
@@ -1019,7 +1019,7 @@ mod tests {
 
     /// （`\nasync fn ` / `\nfn ` / `\npub` / `\n/// `）之前，避免被函数体内第一个 `}` 截断。
     fn top_level_fn(marker: &str) -> (String, &'static str) {
-        let source = include_str!("spatial_rooms.rs");
+        let source = include_str!("rooms.rs");
         let body = source
             .split_once(marker)
             .unwrap_or_else(|| panic!("{marker} 必须存在"))

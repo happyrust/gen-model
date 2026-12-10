@@ -12,8 +12,8 @@ pub use aios_rule_check::*;
 
 struct GenModelRuleCheckHost;
 
-fn map_spatial_tree_state(state: crate::fast_model::spatial_state::SpatialTreeState) -> RuleCheckSpatialTreeState {
-    use crate::fast_model::spatial_state::SpatialTreeState as HostState;
+fn map_spatial_tree_state(state: crate::spatial::state::SpatialTreeState) -> RuleCheckSpatialTreeState {
+    use crate::spatial::state::SpatialTreeState as HostState;
     match state {
         HostState::Uninitialized => RuleCheckSpatialTreeState::Uninitialized,
         HostState::Loading => RuleCheckSpatialTreeState::Loading,
@@ -28,16 +28,16 @@ fn map_spatial_tree_state(state: crate::fast_model::spatial_state::SpatialTreeSt
 
 impl RuleCheckHost for GenModelRuleCheckHost {
     fn spatial_tree_state(&self) -> (String, bool) {
-        let state = crate::fast_model::spatial_state::current_state();
+        let state = crate::spatial::state::current_state();
         (format!("{state:?}"), state.is_ready())
     }
 
     fn spatial_tree_status(&self) -> RuleCheckSpatialTreeState {
-        map_spatial_tree_state(crate::fast_model::spatial_state::current_state())
+        map_spatial_tree_state(crate::spatial::state::current_state())
     }
 
     fn read_tube_index(&self) -> BoxFuture<'_, anyhow::Result<HashMap<RefU64, Aabb>>> {
-        Box::pin(async { crate::fast_model::spatial_tube_index::read_from(&SUL_DB).await })
+        Box::pin(async { crate::spatial::tube_index::read_from(&SUL_DB).await })
     }
 
     fn load_room_panel_map(&self) -> BoxFuture<'_, anyhow::Result<RoomPanelMap>> {

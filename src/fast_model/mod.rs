@@ -36,10 +36,6 @@ pub mod source_inputs;
 
 
 
-pub mod shared;
-
-pub mod aabb_refresh;
-
 
 pub mod room_predicate;
 
@@ -61,44 +57,13 @@ pub mod room_recompute;
 /// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
 pub mod room_reverse;
 
-pub mod pbs_rebuild;
-
-pub mod cal_model;
-
 pub mod pdms_inst;
 
 
 
 
-pub mod utils;
 
-pub mod aabb_tree;
 
-pub mod spatial_state;
-
-pub mod spatial_branches;
-pub mod spatial_query;
-/// 每根 BRAN 的直管段并集盒（`nearby/branches` 补没加载过的邻管）。
-pub mod spatial_tube_index;
-
-pub mod spatial_discipline;
-
-pub mod spatial_rooms;
-/// `spatial/rooms?member_counts=1`：每间在册房间的归属构件数（Spec 038）。
-pub mod spatial_room_counts;
-/// 房间层级树 `tubes=1` 的直段来源（方案 B）：按 BRAN 单元从投影 / `tubi_relate` 取隐式管身记录。
-pub mod spatial_tree_tubes;
-/// 房间层级树（plant3d-web ADR 0068）：`nearby/tree` 与 `rooms/{refno}/tree` 的聚合。
-pub mod spatial_tree_view;
-
-pub mod spatial_centerline;
-
-pub mod spatial_clearance;
-
-/// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
-pub mod pipe_clearance;
-/// 三维模型规则校验引擎骨架与原语（GitHub #175/#176/#177）：表驱动规则 + BRAN 拓扑链 + 房间语义。
-pub mod rule_check;
 
 /// 稳态增量窗口 S→T 的模型面选根：`roots_S ∪ roots_T` 与 `touches_roots`（ADR-056 P2-1 / D9 / N7）。
 pub mod window_root_plan;

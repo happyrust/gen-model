@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use surrealdb::sql::Thing;
 
-use crate::fast_model::utils;
+use crate::spatial::persist;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueryAabbParam {
     pub id: Thing,
@@ -273,7 +273,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         let mut _direct_serial = None;
         let mut direct_tree = None;
         if durable_room_trigger {
-            _direct_serial = Some(crate::fast_model::spatial_state::lock_spatial_serial().await);
+            _direct_serial = Some(crate::spatial::state::lock_spatial_serial().await);
             direct_tree = Some(GLOBAL_AABB_TREE.write().await);
         }
         let mut rstar_objs = Vec::new();
@@ -312,14 +312,14 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
             for g in r.geo_aabbs {
                 let t = r.world_trans * g.trans;
                 let tmp_aabb = if let Some(sweep) = g.revolve_sweep.filter(|s| s.abs() > 1e-6) {
-                    crate::fast_model::shared::aabb_z_revolve_apply_transform(
+                    crate::spatial::aabb_transform::aabb_z_revolve_apply_transform(
                         &g.aabb,
                         &t,
                         sweep,
                         g.revolve_cw,
                     )
                 } else {
-                    crate::fast_model::shared::aabb_apply_transform(&g.aabb, &t)
+                    crate::spatial::aabb_transform::aabb_apply_transform(&g.aabb, &t)
                 };
                 computed.merge(&tmp_aabb);
             }
@@ -358,7 +358,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
             .collect::<HashSet<_>>();
         // 普通直写分支在这里补上写锁，跨度是 [变更判定 → 事务 → 树同步]。空闲轮否则
         if direct_tree.is_none() {
-            _direct_serial = Some(crate::fast_model::spatial_state::lock_spatial_serial().await);
+            _direct_serial = Some(crate::spatial::state::lock_spatial_serial().await);
             direct_tree = Some(GLOBAL_AABB_TREE.write().await);
         }
         let t_stale = std::time::Instant::now();
@@ -397,7 +397,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         }
 
         // aabb 记录先落库、指针后落库（与 trans 记录同一条 D9 教训，方向不能反）：
-        utils::save_aabb_to_surreal(&chunk_aabbs).await?;
+        persist::save_aabb_to_surreal(&chunk_aabbs).await?;
 
         if !chunk_changes.is_empty() {
             // 本块确有包围盒变化或定向几何变化 → 指针写与 epoch bump 必须同事务。
@@ -405,7 +405,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
             if !update_sql.is_empty() {
                 statements.push(update_sql.clone());
             }
-            statements.push(crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+            statements.push(crate::spatial::aabb_tree::render_spatial_epoch_bump());
             let transaction =
                 crate::e3d_direct::primitives::wrap_in_transaction(&statements)
                     .expect("直写 AABB 事务至少包含 epoch bump");
@@ -424,7 +424,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         }
 
         // 崩溃窗口 ①（一致性闭环方案 §8）：DB 事务已提交、内存树未同步。epoch 已
-        crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+        crate::spatial::state::failpoint("spatial_direct_after_db_commit");
 
         // 内存树只在本块 DB 写入全部成功后才动：失败块不留「树新库旧」的半掺状态。
         {
@@ -433,7 +433,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
                 .expect("直写分支必须持有写锁直到树同步结束");
             tree.sync_refnos(rstar_objs.clone());
             if !rstar_objs.is_empty() || !stale_by_refno.is_empty() {
-                crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+                crate::spatial::aabb_tree::mark_aabb_tree_dirty();
             }
         }
         drop(direct_tree);

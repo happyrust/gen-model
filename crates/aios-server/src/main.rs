@@ -29,7 +29,7 @@ use aios_core::ssc_setting::{
 use aios_core::tool::db_tool::{db1_dehash, db1_hash};
 use aios_core::get_db_option;
 use aios_database::runtime_exec::db_manager_host::AiosDBManager;
-use aios_database::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
+use aios_database::spatial::cal_model::{update_cal_bran_component, update_cal_equip};
 use aios_database::versioned_db::database::*;
 use chrono::{Datelike, Local, Timelike};
 use futures::StreamExt;

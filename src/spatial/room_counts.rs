@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use aios_core::{RefU64, RefnoEnum};
 
 use crate::fast_model::room_model::RoomPanels;
-use crate::fast_model::spatial_query::is_negative_noun;
-use crate::fast_model::spatial_rooms::{
+use crate::spatial::query::is_negative_noun;
+use crate::spatial::rooms::{
     panel_member_rows_sql, parse_record_id, MemberCounts, MemberCountsExcluded, RoomsResponse,
     MEMBER_COUNTS_FAILED, MEMBER_COUNTS_READY, MEMBER_COUNTS_UNKNOWN,
 };
-use crate::fast_model::spatial_tree_view::TUBE_UNIT_NOUNS;
+use crate::spatial::tree_view::TUBE_UNIT_NOUNS;
 
 /// 一条语句最多带多少块面板（样例工程 230 块面板 → 两条语句）。
 pub(crate) const PANELS_PER_STATEMENT: usize = 200;
@@ -202,7 +202,7 @@ pub(crate) fn apply_member_counts(
 }
 
 /// `member_counts=1`：数一遍，把结果写进 `response`。`rooms` 是这份清单所依据的那一代模型的在册房间
-/// （`spatial_rooms::list_rooms_with_model` 一并给的）。
+/// （`spatial::rooms::list_rooms_with_model` 一并给的）。
 pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPanels]) {
     let started = Instant::now();
     // 欠账的库与房间状态里「欠账 N 个库」是同一批（那一读自带 2 秒封顶）；评估不出来是 `None`，不当成没有欠账。
@@ -255,8 +255,8 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::spatial_query::ElementAttributes;
-    use crate::fast_model::spatial_rooms::{room_list_items, STATUS_READY};
+    use crate::spatial::query::ElementAttributes;
+    use crate::spatial::rooms::{room_list_items, STATUS_READY};
 
     fn refno(seq: u32) -> RefU64 {
         RefU64::from_two_nums(4_000_000_013, seq)
@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn production_code_reuses_the_shared_rules_instead_of_restating_them() {
-        let source = include_str!("spatial_room_counts.rs");
+        let source = include_str!("room_counts.rs");
         let production = source
             .split_once("#[cfg(test)]")
             .expect("测试段必须存在").0;

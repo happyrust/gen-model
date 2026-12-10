@@ -9,7 +9,7 @@
 //! `pe_owner` 边，同一条 SQL 在这个版本上查得出。
 //! plant-ui 只负责把答案画出来。
 //! - `status` / `reason`：房间体制此刻的状态，与 `/spatial/rooms` 同一处折出
-//!   （[`spatial_rooms::rooms_availability`]）；没就绪不是错误，照样 200；
+//!   （[`aios_database::spatial::rooms::rooms_availability`]）；没就绪不是错误，照样 200；
 //! 口径为什么是全部后代：房间边挂在有几何的叶子件上，BRAN 自己没有 `inst_relate` 行。只算直接子层时
 //! 选 PIPE 一个成员都找不到：AMS 上 4 个 PIPE（含两个复制出来的）全答空、界面写「无房间归属」，而它们
 //! 的管件在 2–9 间房里（2026-11-20）。WORL / SITE / ZONE 这类层级容器不在这里答（[`ContainerScope`]）。
@@ -32,7 +32,7 @@ use serde_json::Value;
 
 use aios_database::model_domain::direct_tree::DirectTreeService;
 use aios_database::fast_model::room_model::RoomPanels;
-use aios_database::fast_model::spatial_rooms::{self, RoomsAvailability};
+use aios_database::spatial::rooms::{self, RoomsAvailability};
 
 /// 答复里 `caliber` 的唯一取值：构件自身 ∪ 全部后代（spec 045 FR-002）。客户端只认这个值：
 /// 之前的 `self_and_direct_members` 会漏掉 PIPE 这一层的房间，客户端按「服务端要升级」处理。
@@ -83,7 +83,7 @@ pub struct ElementRoomsReply {
     pub caliber: &'static str,
     /// 归属从哪来：`durable`（库上的 `room_relate` 边）/ `memory`（常驻房间模型现算）。
     pub source: &'static str,
-    /// 房间体制此刻的状态，字面值见 `spatial_rooms::STATUS_*`。
+    /// 房间体制此刻的状态，字面值见 `spatial::rooms::STATUS_*`。
     pub status: &'static str,
     /// 只在 `status` 不是 `ready` 时出现。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -639,14 +639,14 @@ pub async fn element_rooms(
         status,
         reason,
         model,
-    } = spatial_rooms::rooms_availability();
+    } = rooms::rooms_availability();
     let mut reply = ElementRoomsReply {
         refno: refno.to_string(),
         caliber: CALIBER_SELF_AND_DESCENDANTS,
         source: if read_through {
-            spatial_rooms::SOURCE_MEMORY
+            rooms::SOURCE_MEMORY
         } else {
-            spatial_rooms::SOURCE_DURABLE
+            rooms::SOURCE_DURABLE
         },
         status,
         reason,
@@ -993,8 +993,8 @@ mod tests {
         let reply = ElementRoomsReply {
             refno: "24383_70000".into(),
             caliber: CALIBER_SELF_AND_DESCENDANTS,
-            source: spatial_rooms::SOURCE_DURABLE,
-            status: spatial_rooms::STATUS_READY,
+            source: rooms::SOURCE_DURABLE,
+            status: rooms::STATUS_READY,
             reason: None,
             settled: None,
             settled_reason: Some(NO_GENERATION_ROOT.to_string()),
@@ -1046,7 +1046,7 @@ mod tests {
 
         let this = include_str!("room_membership_api.rs");
         let production = this.split("#[cfg(test)]").next().unwrap();
-        assert!(production.contains("spatial_rooms::rooms_availability()"));
+        assert!(production.contains("rooms::rooms_availability()"));
     }
 
     #[test]

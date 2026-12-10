@@ -23,7 +23,7 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::model_domain::generation_root::refno_to_e3d;
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use crate::fast_model::room_resident::PanelDelta;
-use crate::fast_model::spatial_state::ensure_spatial_ready;
+use crate::spatial::state::ensure_spatial_ready;
 
 /// 反查的结论。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +124,7 @@ pub(crate) async fn affected_roots(
             ..AffectedRoots::default()
         }));
     }
-    // 读锁只罩住取候选，中间没有 await；候选收完即放锁（与 `spatial_query::scan_global_tree` 同一纪律）。
+    // 读锁只罩住取候选，中间没有 await；候选收完即放锁（与 `spatial::query::scan_global_tree` 同一纪律）。
     let tree_hits = if boxes.is_empty() {
         BTreeSet::new()
     } else {

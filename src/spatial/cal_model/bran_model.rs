@@ -1,4 +1,4 @@
-use crate::fast_model::cal_model::update_cal_equip_wtrans;
+use crate::spatial::cal_model::update_cal_equip_wtrans;
 use aios_core::SUL_DB;
 use aios_core::spatial::pipe::cal_valve_nearest_floor;
 

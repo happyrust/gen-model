@@ -207,7 +207,7 @@ fn seal(dbnum: u32, roots: Vec<RenderedRoot>) -> InitialTransaction {
         transaction.refreshed.extend(root.refreshed);
     }
     let mut statements = bodies;
-    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+    statements.push_str(&crate::spatial::aabb_tree::render_spatial_epoch_bump());
     statements.push('\n');
     transaction.sql = publication_transaction(&statements);
     transaction

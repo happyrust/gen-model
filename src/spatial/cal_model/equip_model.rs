@@ -1,4 +1,4 @@
-use crate::fast_model::utils::save_transforms_to_surreal;
+use crate::spatial::persist::save_transforms_to_surreal;
 use aios_core::{RefU64, RefnoEnum, SUL_DB, gen_bytes_hash, query_neareast_along_axis};
 use bevy_transform::components::Transform;
 use glam::Vec3;
@@ -170,7 +170,7 @@ pub async fn update_cal_equip_for_roots_with(
     clear_soft_deleted_equip_rows().await?;
 
     let mut scan = collect_live_targets(roots).await?;
-    let link_floors = crate::fast_model::spatial_state::current_state().is_ready();
+    let link_floors = crate::spatial::state::current_state().is_ready();
     outcome.floors_skipped =
         !link_floors && !(scan.live.is_empty() && scan.valves.is_empty() && scan.floors.is_empty());
     println!(
@@ -1498,6 +1498,6 @@ mod incremental_live_tests {
     use super::*;
     use crate::attach_store_connected;
     use crate::e3d_direct::primitives::pe_thing_to_refno;
-    use crate::fast_model::spatial_state;
+    use crate::spatial::state;
 
 }

@@ -367,7 +367,7 @@ pub(crate) fn render_rollback(
         format!("UPDATE dbnum_watermark:{dbnum} SET {};", sets.join(", ")),
         // 回退删掉了 inst_relate / room_relate 行：epoch 不递增的话，重启会按指纹相等
         // 复用一棵还留着被删构件包围盒的树（ADR-010 D4 的幽灵形态）。
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
         // 标记行最后删——它是回退的提交点：删除半途失败时 `writing` 还在，下一轮重放。
         aios_increment::write_state::render_clear(dbnum),
     ];
@@ -481,7 +481,7 @@ pub async fn rollback_to_watermark(
     // 进程内那一半（§4.3-7）：镜像格作废（下一次读回填）、空间树置脏，启动判据落到指针重建；
     crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
-    crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+    crate::spatial::aabb_tree::mark_aabb_tree_dirty();
 
     Ok(RollbackReport {
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -645,7 +645,7 @@ pub(crate) fn render_model_face_wipe(dbnum: u32, ref0s: &[String]) -> ModelFaceR
         "DELETE room_panel_relate WHERE out.dbnum = {dbnum};"
     ));
     let metadata = vec![
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
         format!(
             "UPDATE dbnum_watermark:{dbnum} SET {MODEL_WATERMARK_RESET}, \
              state_revision = (state_revision ?? 0) + 1;"
@@ -832,7 +832,7 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
 fn forget_dbnum_model_in_process(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
     crate::runtime_exec::projection_removal::clear_dbnum(dbnum, spool_tombstones)?;
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
-    crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+    crate::spatial::aabb_tree::mark_aabb_tree_dirty();
     crate::model_domain::model_read_route::announce_source_changed(
         dbnum,
         crate::model_domain::model_read_route::ModelReadSource::Memory,
@@ -2790,7 +2790,7 @@ mod tests {
     #[tokio::test]
     async fn after_the_model_face_wipe_no_read_path_still_finds_the_tubes() {
         use crate::fast_model::model_record_reader::durable_tube_rows_of_branches;
-        use crate::fast_model::spatial_tube_index;
+        use crate::spatial::tube_index;
         let db = initialized_model_face("read_paths").await;
         let branch = aios_core::RefU64::from_two_nums(24381, 20);
         let other = aios_core::RefU64::from_two_nums(31909, 1);
@@ -2798,7 +2798,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(before.len(), 3, "清之前：8000 两段、8001 一段");
-        let index = spatial_tube_index::read_from(&db).await.unwrap();
+        let index = tube_index::read_from(&db).await.unwrap();
         assert!(index.contains_key(&branch) && index.contains_key(&other));
 
         wipe_dbnum_model_face_on(&db, 8000).await.unwrap();
@@ -2823,7 +2823,7 @@ mod tests {
             ["31909_1"],
             "8000 的管身行读不到了，8001 的照旧"
         );
-        let index = spatial_tube_index::read_from(&db).await.unwrap();
+        let index = tube_index::read_from(&db).await.unwrap();
         assert!(
             !index.contains_key(&branch) && index.contains_key(&other),
             "管身空间索引里不再有 8000 的分支"

@@ -5,7 +5,7 @@ use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBo
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::{RefnoEnum, SUL_DB};
 
-use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos;
+use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos;
 use crate::fast_model::model_memory_store::ProjectedGeometry;
 
 /// 一条投影记录在空间树里的条目：世界盒 + 来源元素 + noun（ADR-072 D4）。
@@ -67,7 +67,7 @@ pub(crate) async fn converge_tree_after_persist(
     if evicted > 0 || stale > 0 || synced > 0 {
         mark_aabb_tree_dirty();
     }
-    crate::fast_model::spatial_state::refresh_ready_kind(entries);
+    crate::spatial::state::refresh_ready_kind(entries);
     synced
 }
 
@@ -114,7 +114,7 @@ fn write_file_atomic(path: &str, bytes: &[u8]) -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("同步临时文件 {tmp} 失败: {e}"))?;
     }
     // 崩溃窗口 ③（一致性闭环方案 §8）：.tmp 已写完 sync、rename 之前——正式文件
-    crate::fast_model::spatial_state::failpoint("spatial_snapshot_tmp_written");
+    crate::spatial::state::failpoint("spatial_snapshot_tmp_written");
     std::fs::rename(&tmp, path).map_err(|e| anyhow::anyhow!("覆盖 {path} 失败: {e}"))?;
     Ok(())
 }
@@ -377,7 +377,7 @@ async fn persist_project_tree_now() -> anyhow::Result<()> {
             bincode::serialize(&*tree).map_err(|e| anyhow::anyhow!("序列化空间树失败: {e}"))?;
         (bytes, tree.size() as u64)
     };
-    let stats = crate::fast_model::spatial_state::snapshot();
+    let stats = crate::spatial::state::snapshot();
     let db_option = aios_core::get_db_option();
     let snapshot = SpatialTreeSnapshot {
         format_version: SNAPSHOT_FORMAT_VERSION,
@@ -406,7 +406,7 @@ async fn persist_project_tree_now() -> anyhow::Result<()> {
 
 /// 脏则写回项目树文件（worker 空闲轮收尾调用），返回是否真的写了。
 pub async fn persist_aabb_tree_if_dirty() -> anyhow::Result<bool> {
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let _serial = crate::spatial::state::lock_spatial_serial().await;
     persist_aabb_tree_if_dirty_locked().await
 }
 
@@ -416,7 +416,7 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
     if !AABB_TREE_DIRTY.swap(false, Ordering::SeqCst) {
         return Ok(false);
     }
-    let state = crate::fast_model::spatial_state::current_state();
+    let state = crate::spatial::state::current_state();
     if !state.allows_snapshot_publish() {
         AABB_TREE_DIRTY.store(true, Ordering::SeqCst);
         println!(
@@ -436,8 +436,8 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
 /// 在入口另有 Ready 严门）。
 /// 发布门与 [`persist_aabb_tree_if_dirty_locked`] 同一套：不可信状态直接拒绝。
 pub async fn persist_aabb_tree() -> anyhow::Result<()> {
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
-    let state = crate::fast_model::spatial_state::current_state();
+    let _serial = crate::spatial::state::lock_spatial_serial().await;
+    let state = crate::spatial::state::current_state();
     anyhow::ensure!(
         state.allows_snapshot_publish(),
         "空间树状态 {} 不允许无条件发布快照（等重建/复检收敛后重试）",
@@ -503,17 +503,17 @@ fn record_startup_verdict(verdict: &'static str) {
 ///    3b. epoch 双字段一致**且**各库 `(applied_sesno, model_sesno)` 与登记表逐库相等 → Ready 复用；
 ///    3c. 任一半不等 → 指针重建（不再有 `DegradedBlocked`：文件比库旧不是故障，是重建的理由）。
 pub async fn load_project_tree_verified() -> anyhow::Result<()> {
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let _serial = crate::spatial::state::lock_spatial_serial().await;
     load_project_tree_verified_locked().await
 }
 
 async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
-    use crate::fast_model::spatial_state::{self, SpatialTreeState};
+    use crate::spatial::state::{self, SpatialTreeState};
 
     // 同进程重复装载短路（启动链 run_app 与 run_cli 各调一次装载，快照 3.5-21MB 的
-    let short_circuit_state = spatial_state::current_state();
+    let short_circuit_state = state::current_state();
     if !force_spatial_rebuild_enabled()
-        && !spatial_state::fixture_preload_requested()
+        && !state::fixture_preload_requested()
         && short_circuit_state.is_ready()
     {
         let entries = GLOBAL_AABB_TREE.read().await.size();
@@ -532,11 +532,11 @@ async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
         }
     }
 
-    spatial_state::set_state(SpatialTreeState::Loading);
-    if spatial_state::fixture_preload_requested() && !GLOBAL_AABB_TREE.read().await.is_empty() {
+    state::set_state(SpatialTreeState::Loading);
+    if state::fixture_preload_requested() && !GLOBAL_AABB_TREE.read().await.is_empty() {
         record_startup_verdict("preloaded");
         let entries = GLOBAL_AABB_TREE.read().await.size();
-        spatial_state::set_ready_by_entries(entries);
+        state::set_ready_by_entries(entries);
         return Ok(());
     }
     if force_spatial_rebuild_enabled() {
@@ -562,8 +562,8 @@ async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
             *GLOBAL_AABB_TREE.write().await = tree;
             record_snapshot_header(header);
             record_startup_verdict("degraded");
-            spatial_state::set_state(SpatialTreeState::DegradedReuse);
-            spatial_state::record_error(&format!("读取库侧空间指纹失败: {error:#}"));
+            state::set_state(SpatialTreeState::DegradedReuse);
+            state::record_error(&format!("读取库侧空间指纹失败: {error:#}"));
             eprintln!(
                 "读取库侧空间指纹失败（{error:#}），降级复用快照（{entries} 条）；\
                  空间消费者被门禁，revalidator 后台复检"
@@ -584,7 +584,7 @@ async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
             );
             record_snapshot_header(header);
             record_startup_verdict("reused");
-            spatial_state::set_ready_by_entries(entries);
+            state::set_ready_by_entries(entries);
         }
         StartupAction::Rebuild => {
             println!(
@@ -641,7 +641,7 @@ pub async fn spatial_tree_status() -> serde_json::Value {
         header.as_ref(),
         &db,
         STARTUP_VERDICT.get().copied().unwrap_or("unknown"),
-        &crate::fast_model::spatial_state::snapshot(),
+        &crate::spatial::state::snapshot(),
     )
 }
 
@@ -653,7 +653,7 @@ fn render_spatial_tree_status(
     header: Option<&SnapshotHeaderInfo>,
     db: &anyhow::Result<DbSpatialFingerprint>,
     startup_verdict: &'static str,
-    state: &crate::fast_model::spatial_state::SpatialStateSnapshot,
+    state: &crate::spatial::state::SpatialStateSnapshot,
 ) -> serde_json::Value {
     let drift = !matches!((header, db), (Some(header), Ok(db)) if header.matches(db));
     let last_error = state
@@ -708,18 +708,18 @@ pub(crate) async fn rebuild_tree_from_pointers_locked() -> anyhow::Result<()> {
 const REBUILD_MAX_ATTEMPTS: u32 = 3;
 
 async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow::Result<()> {
-    use crate::fast_model::spatial_state::{self, SpatialTreeState};
+    use crate::spatial::state::{self, SpatialTreeState};
 
-    spatial_state::set_state(SpatialTreeState::Rebuilding);
+    state::set_state(SpatialTreeState::Rebuilding);
     let outcome = async {
         for attempt in 1..=REBUILD_MAX_ATTEMPTS {
-            spatial_state::record_rebuild_attempts(attempt);
+            state::record_rebuild_attempts(attempt);
             let stamp_before = read_db_spatial_epoch_stamp().await?;
             let scan = scan_usable_pointers().await?;
             let _serial = if serial_already_held {
                 None
             } else {
-                Some(crate::fast_model::spatial_state::lock_spatial_serial().await)
+                Some(crate::spatial::state::lock_spatial_serial().await)
             };
             let stamp_after = read_db_spatial_epoch_stamp().await?;
             if stamp_after != stamp_before {
@@ -738,7 +738,7 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
                 tree_entries as u64 == usable_rows,
                 "重建自检失败：树条目 {tree_entries} ≠ usable 指针行 {usable_rows}"
             );
-            spatial_state::record_scan_stats(usable_rows, invalid_rows);
+            state::record_scan_stats(usable_rows, invalid_rows);
             // 重建产物立即落盘盖章（直接走内部发布：状态此刻是 Rebuilding，公开
             persist_project_tree_now().await?;
             AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
@@ -752,12 +752,12 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
     .await;
     match outcome {
         Ok(entries) => {
-            spatial_state::set_ready_by_entries(entries);
+            state::set_ready_by_entries(entries);
             Ok(())
         }
         Err(error) => {
-            spatial_state::set_state(SpatialTreeState::DegradedBlocked);
-            spatial_state::record_error(&format!("指针重建失败: {error:#}"));
+            state::set_state(SpatialTreeState::DegradedBlocked);
+            state::record_error(&format!("指针重建失败: {error:#}"));
             Err(error)
         }
     }
@@ -849,7 +849,7 @@ async fn scan_usable_pointers() -> anyhow::Result<PointerScan> {
         }
         cursor = last_id;
         // 崩溃窗口 ⑤（方案 §8）：重建分页中途进程死亡——旧快照原样在场，重启走
-        crate::fast_model::spatial_state::failpoint("spatial_rebuild_mid_scan");
+        crate::spatial::state::failpoint("spatial_rebuild_mid_scan");
     }
     if invalid_rows > 0 {
         println!(
@@ -1064,7 +1064,7 @@ mod tests {
     /// 降级分支键一个不少、file_* 如实为 null、`last_error` 说得出原因。
     #[test]
     fn spatial_tree_status_keeps_its_sixteen_key_shape_in_both_branches() {
-        use crate::fast_model::spatial_state::{SpatialStateSnapshot, SpatialTreeState};
+        use crate::spatial::state::{SpatialStateSnapshot, SpatialTreeState};
 
         let header = header_with(7, "d'2026-08-12T00:00:00Z'", pairs(&[(7997, 163, 163)]));
         let db = Ok(db_with(
@@ -1844,9 +1844,9 @@ mod tests {
         hits.sort();
 
         let whitelist = [
-            "fast_model/aabb_refresh.rs",
-            "fast_model/aabb_tree.rs",
             "runtime_exec/delete_helper.rs",
+            "spatial/aabb_refresh.rs",
+            "spatial/aabb_tree.rs",
         ]
         .iter()
         .map(|path| path.to_string())

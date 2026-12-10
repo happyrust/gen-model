@@ -40,7 +40,7 @@ use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
-use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
+use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;
@@ -3916,7 +3916,7 @@ pub(crate) async fn refresh_world_transform_products(
         }
 
         // trans 记录要先落库，否则 world_trans 会指向不存在的记录，`.d` 一样取不到。
-        crate::fast_model::utils::save_transforms_to_surreal(&transform_map).await?;
+        crate::spatial::persist::save_transforms_to_surreal(&transform_map).await?;
 
         // 指针批量改指：与 trans 记录、AABB 指针同一条写路由——暂存窗口内进
         if !update_sqls.is_empty() {

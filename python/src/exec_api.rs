@@ -1992,11 +1992,11 @@ pub fn update_aabbs(
                 mgr.increment.require_model_generation()?;
                 let refnos = parse_refnos(refnos);
                 let changes = if durable {
-                    aios_database::fast_model::aabb_refresh::
+                    aios_database::spatial::aabb_refresh::
                         update_inst_relate_aabbs_by_refnos_incremental(&refnos, replace)
                     .await?
                 } else {
-                    aios_database::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos(
+                    aios_database::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos(
                         &refnos, replace,
                     )
                     .await?
@@ -2810,7 +2810,7 @@ pub fn names(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
 pub fn tree_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
     ensure_connected()?;
     let value = py
-        .detach(|| runtime().block_on(aios_database::fast_model::aabb_tree::spatial_tree_status()));
+        .detach(|| runtime().block_on(aios_database::spatial::aabb_tree::spatial_tree_status()));
     pythonized(py, &value)
 }
 
@@ -2860,11 +2860,11 @@ pub fn persist(py: Python<'_>, force: bool) -> PyResult<bool> {
     py.detach(|| {
         runtime().block_on(async {
             if force {
-                aios_database::fast_model::spatial_state::ensure_spatial_ready()?;
-                aios_database::fast_model::aabb_tree::persist_aabb_tree().await?;
+                aios_database::spatial::state::ensure_spatial_ready()?;
+                aios_database::spatial::aabb_tree::persist_aabb_tree().await?;
                 anyhow::Ok(true)
             } else {
-                aios_database::fast_model::aabb_tree::persist_aabb_tree_if_dirty().await
+                aios_database::spatial::aabb_tree::persist_aabb_tree_if_dirty().await
             }
         })
     })
@@ -2876,7 +2876,7 @@ pub fn persist(py: Python<'_>, force: bool) -> PyResult<bool> {
 pub fn rebuild(py: Python<'_>) -> PyResult<()> {
     ensure_full()?;
     py.detach(|| {
-        runtime().block_on(aios_database::fast_model::aabb_tree::rebuild_tree_from_pointers())
+        runtime().block_on(aios_database::spatial::aabb_tree::rebuild_tree_from_pointers())
     })
     .map_err(anyhow_to_py)
 }

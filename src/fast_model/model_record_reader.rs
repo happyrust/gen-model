@@ -70,7 +70,7 @@ pub struct ModelRecord {
 
 /// [`records_of_root`] 的带直段元数据版（`/model/records` 用）：投影路直接来自 `ProjectedTube`；冷读路读 `tubi_relate` 的
 /// `leave` / `arrive` / `route_ordinal`，`route_ordinal` 没落盘的老行按同 `(from, to)` 内的出现序补号（行按记录 id 排，
-/// 与 `spatial_tree_tubes::from_durable_rows` 同一规则）。两端缺失的历史行 `tube` 为 `None`。
+/// 与 `spatial::tree_tubes::from_durable_rows` 同一规则）。两端缺失的历史行 `tube` 为 `None`。
 pub async fn model_records_of_root(
     db: &Surreal<Any>,
     root: RefnoEnum,

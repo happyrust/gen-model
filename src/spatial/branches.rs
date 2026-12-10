@@ -1,15 +1,10 @@
 //! Nearby BRAN roots. Implicit tubes deliberately do not enter the ordinary spatial tree (ADR-072):
 //! loaded roots contribute them from the current projection, every other BRAN from the per-BRAN
 //! tube box index (`spatial_tube_index`).
-use crate::fast_model::{
-    model_memory_store::{ModelMemoryStore, ProjectionScope},
-    model_record_reader,
-    spatial_query::{
+use crate::{spatial::query::{
         self, BoxJson, Center, CenterJson, CenterSource, ElementAttributes, NearbyItem, Scan,
         SpatialQueryError, SpatialQueryParams, Target,
-    },
-    spatial_tube_index::{self, TubeIndexState},
-};
+    }, spatial::tube_index::{self, TubeIndexState}, fast_model::{model_memory_store::{ModelMemoryStore, ProjectionScope}, model_record_reader}};
 use crate::model_domain::generation_root::refno_from_e3d;
 use aios_core::{GeomInstQuery, RefU64, RefnoEnum};
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
@@ -61,10 +56,10 @@ pub fn assemble(
     let source_boxes = scan.center.source_boxes();
     // 先用源管整根并集盒粗筛，再按源管各叶子盒求最小距离（N3）。
     let measure = |aabb: &Aabb| -> Option<f32> {
-        if spatial_query::aabb_min_distance(&source_box, aabb) > params.radius {
+        if query::aabb_min_distance(&source_box, aabb) > params.radius {
             return None;
         }
-        let distance = spatial_query::aabb_slice_min_distance(source_boxes, aabb);
+        let distance = query::aabb_slice_min_distance(source_boxes, aabb);
         (distance <= params.radius).then_some(distance)
     };
 
@@ -82,7 +77,7 @@ pub fn assemble(
             unresolved.insert(refno);
             continue;
         };
-        if spatial_query::is_negative_noun(&noun) {
+        if query::is_negative_noun(&noun) {
             continue;
         }
         if noun == "BRAN" {
@@ -126,7 +121,7 @@ pub fn assemble(
         }
         for record in memory.records_of_root(ProjectionScope::Current, root) {
             if record.mesh_id.is_empty()
-                || spatial_query::is_negative_noun(&record.noun)
+                || query::is_negative_noun(&record.noun)
                 || record.tube.as_ref().is_some_and(|tube| tube.invalid)
             {
                 continue;
@@ -183,7 +178,7 @@ pub fn assemble(
             .then_with(|| a.refno.cmp(&b.refno))
     });
     let total_count = results.len();
-    let (results, has_more) = spatial_query::paginate(results, params.page, params.per_page);
+    let (results, has_more) = query::paginate(results, params.page, params.per_page);
     let mut warnings = Vec::new();
     if !unresolved.is_empty() {
         warnings.push(format!(
@@ -231,8 +226,8 @@ pub async fn nearby(
     if attrs.noun_of(source).as_deref() != Some("BRAN") {
         return Err(SpatialQueryError::BadRequest("周边管道查询源必须为 BRAN".into()));
     }
-    spatial_tube_index::ensure_started();
-    let scan = match spatial_query::scan_global_tree_for_branches(params).await {
+    tube_index::ensure_started();
+    let scan = match query::scan_global_tree_for_branches(params).await {
         // The projection is empty after a restart, but the source's rows are in the database.
         Err(SpatialQueryError::NotFound(_)) => {
             let records =
@@ -244,11 +239,11 @@ pub async fn nearby(
                     RefnoEnum::from(source).to_pdms_str()
                 ))
             })?;
-            spatial_query::scan_global_tree_for_branches_with_center(params, center).await?
+            query::scan_global_tree_for_branches_with_center(params, center).await?
         }
         scan => scan?,
     };
-    let tubes = spatial_tube_index::current();
+    let tubes = tube_index::current();
     let params = params.clone();
     tokio::task::spawn_blocking(move || {
         assemble(scan, &params, attrs.as_ref(), ModelMemoryStore::global(), &tubes)
@@ -258,7 +253,7 @@ pub async fn nearby(
 }
 
 /// Source bounds when the projection has none: the union and individual leaf boxes of the root's
-/// database rows that carry geometry, filtered like the projection path of `spatial_query::resolve_center`.
+/// database rows that carry geometry, filtered like the projection path of `spatial::query::resolve_center`.
 pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Center> {
     let mut union: Option<Aabb> = None;
     let mut leaf_boxes = Vec::new();
@@ -273,7 +268,7 @@ pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Cente
             .all(|value| value.is_finite())
             && (0..3).all(|axis| aabb.mins[axis] <= aabb.maxs[axis]);
         if !usable
-            || spatial_query::is_negative_noun(&record.generic)
+            || query::is_negative_noun(&record.generic)
             || record.insts.iter().all(|inst| inst.geo_hash.is_empty())
         {
             continue;
@@ -297,11 +292,7 @@ pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Cente
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::refno_to_e3d;
-    use crate::fast_model::{
-        model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, packed_refno, },
-        spatial_query::RawSpatialQuery,
-        spatial_state::SpatialTreeState,
-    };
+    use crate::{spatial::query::RawSpatialQuery, spatial::state::SpatialTreeState, fast_model::{model_memory_store::{ ProjectedGeometry, ProjectedShape, ProjectionCommit, RootReceipt, packed_refno, }}};
     use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
     use e3d_model::elmodl::GeometryId;
     use parry3d::math::Point;
@@ -518,7 +509,7 @@ mod tests {
         ]);
         let query = params();
         let scan =
-            spatial_query::scan_tree_for_branches(&tree, SpatialTreeState::Ready, &query, &memory).expect("scan");
+            query::scan_tree_for_branches(&tree, SpatialTreeState::Ready, &query, &memory).expect("scan");
         let tubes = index(&[(2, aabb([3_000.0, 3_000.0, 0.0], [3_100.0, 3_100.0, 100.0]))]);
         let response = assemble(scan, &query, &Attrs, &memory, &tubes);
         assert_eq!(refnos(&response), [id(3).to_string()]);

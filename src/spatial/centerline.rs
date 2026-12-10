@@ -309,8 +309,8 @@ pub struct CenterlineSegmentJson {
     pub order: u32,
     pub noun: String,
     pub implicit: bool,
-    pub start: crate::fast_model::spatial_clearance::PointJson,
-    pub end: crate::fast_model::spatial_clearance::PointJson,
+    pub start: crate::spatial::clearance::PointJson,
+    pub end: crate::spatial::clearance::PointJson,
     pub length_mm: f32,
     /// 这一段自己的外径（mm），包括隐式直段；不得以首个成员的外径替代变径段。
     pub outside_diameter_mm: Option<f32>,
@@ -331,7 +331,7 @@ pub struct CenterlineResponse {
     /// 首个外径仅供兼容；验收应逐段读取，并检查来源是否为估算。
     pub outside_diameter_refno: Option<String>,
     pub diameter_evidence: Option<crate::mbd::branch_query::DiameterEvidence>,
-    pub centerline_bbox: Option<crate::fast_model::spatial_clearance::AabbJson>,
+    pub centerline_bbox: Option<crate::spatial::clearance::AabbJson>,
     /// 按成员序排好
     pub segments: Vec<CenterlineSegmentJson>,
     pub warnings: Vec<String>,

@@ -25,6 +25,7 @@ pub mod history;
 pub mod runtime_exec;
 pub mod e3d_direct;
 pub mod model_domain;
+pub mod spatial;
 pub mod store_ops;
 pub mod defines;
 pub mod events;

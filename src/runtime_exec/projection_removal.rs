@@ -427,7 +427,7 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+    let bump = crate::spatial::aabb_tree::render_spatial_epoch_bump();
     let started = std::time::Instant::now();
     let total = levels.iter().map(Vec::len).sum::<usize>();
     let mut done = 0;
@@ -435,7 +435,7 @@ where
         for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {
             // 锁序：根锁 → 库级生成锁（`remove_subtree` 里已经拿了）→ 空间串行锁，
             // 与随后清房间归属（`delete_helper::delete_room_membership`）取这把锁的位置同序。
-            let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+            let _serial = crate::spatial::state::lock_spatial_serial().await;
             let _probe = crate::bench_probe::span("remove.tombstone.slice");
             run_slice(vec![bump.clone()]).await?;
             let tx_batches = pack_tombstone_tx_batches(slice, record_counts, has_projection_counts);

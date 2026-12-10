@@ -768,7 +768,7 @@ fn the_bracketed_tombstone_is_the_spooled_one_without_the_epoch_bump() {
     let bracketed = render_bracketed_scope_deletion(root, &[root], &[branch]);
     let bump = format!(
         "{}\n",
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump()
+        crate::spatial::aabb_tree::render_spatial_epoch_bump()
     );
     assert_eq!(spooled.matches(&bump).count(), 1, "{spooled}");
     assert!(!bracketed.contains("spatial_epoch"), "{bracketed}");
@@ -1434,7 +1434,7 @@ async fn batched_persist_converges_the_spatial_tree_from_projected_world_bounds(
     );
     let target = PersistTarget::converging_for_test(&db, PersistMedium::Mem);
     let sources = [refno_from_e3d(BRANCH), refno_from_e3d(RefNo::new(24383, 500)), refno_from_e3d(RefNo::new(24383, 9999)),];
-    crate::fast_model::aabb_tree::evict_tree_entries_for_test(&sources).await;
+    crate::spatial::aabb_tree::evict_tree_entries_for_test(&sources).await;
     let first = persist_roots_batched(target, &store, BATCH_DBNUM, &[root], None).await.expect("first batch");
     assert!(first.failed.is_empty(), "{:?}", first.failed);
     let entries_of = |tree: &aios_core::accel_tree::acceleration_tree::AccelerationTree,
@@ -1494,7 +1494,7 @@ async fn batched_persist_converges_the_spatial_tree_from_projected_world_bounds(
         .await.expect("aabb query").check().expect("aabb statement");
     let landed: Option<parry3d::bounding_volume::Aabb> = response.take(0).expect("aabb row");
     assert_eq!(landed, Some(expect_box(&moved_again)));
-    crate::fast_model::aabb_tree::evict_tree_entries_for_test(&sources).await;
+    crate::spatial::aabb_tree::evict_tree_entries_for_test(&sources).await;
 }
 
 /// 空间收敛**不带**数据窗口（`file_round` / `active_data_window`）条件，也不再往
@@ -1536,7 +1536,7 @@ fn spatial_convergence_after_persist_is_unconditional_and_takes_projected_boxes(
         .1
         .split_once("pub(crate) struct RootAuxiliarySql")
         .expect("helper end");
-    assert!(helper.0.contains("filter_map(crate::fast_model::aabb_tree::projected_tree_entry)"), "共享树条目折叠来自 projected_tree_entry: {}", helper.0);
+    assert!(helper.0.contains("filter_map(crate::spatial::aabb_tree::projected_tree_entry)"), "共享树条目折叠来自 projected_tree_entry: {}", helper.0);
     assert!(group.contains("collect_spatial_index_update(&records)"), "组内记录直接折成树条目: {group}");
     assert!(!group.contains("file_round"), "persist_group 不再认识数据窗口: {group}");
     let per_root = production

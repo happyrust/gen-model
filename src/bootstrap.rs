@@ -4,7 +4,7 @@
 
 use crate::bench_probe::fmt_elapsed;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
-use crate::fast_model::cal_model::{update_cal_bran_component, update_cal_equip};
+use crate::spatial::cal_model::{update_cal_bran_component, update_cal_equip};
 use crate::versioned_db::database::retire_dbnum_event;
 use aios_core::SUL_DB;
 use aios_core::aios_db_mgr::aios_mgr::AiosDBMgr;
@@ -476,7 +476,7 @@ async fn prepare_room_resident_at_startup(
     room_resident::mark_loading("spatial-tree");
     println!("正在装载空间树（指纹一致直接复用，失配则重建）...");
     let step_started = Instant::now();
-    match crate::fast_model::aabb_tree::load_project_tree_verified().await {
+    match crate::spatial::aabb_tree::load_project_tree_verified().await {
         Ok(_) => println!(
             "空间树装载完成，耗时 {}",
             fmt_elapsed(step_started.elapsed())
@@ -484,7 +484,7 @@ async fn prepare_room_resident_at_startup(
         Err(error) => eprintln!("空间树启动加载失败（{error:#}），房间 resident 保持 blocked"),
     }
     let wake_host = Arc::clone(increment);
-    crate::fast_model::spatial_state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
+    crate::spatial::state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
 
     if !crate::options::room_membership() {
         room_resident::mark_disabled(crate::options::room_membership_off_reason());
@@ -506,7 +506,7 @@ async fn prepare_room_resident_at_startup(
 /// 一次性注册子 crate（MBD / 规则校验 / RVM 比对）所需的宿主配置与服务适配器。
 pub fn init_host_bridges() {
     crate::mbd::ensure_host_configs();
-    crate::fast_model::rule_check::ensure_host_registered();
+    crate::spatial::rule_check::ensure_host_registered();
     crate::rvm_check::ensure_host_registered();
 }
 
@@ -806,11 +806,11 @@ pub async fn prepare_host_runtime(base: ProcessBootstrap) -> anyhow::Result<Prep
         "spatial-tree",
         "装载空间树（指纹一致复用，失配/缺失重建；失败降级空树不拦启动）",
     );
-    if let Err(error) = crate::fast_model::aabb_tree::load_project_tree_verified().await {
+    if let Err(error) = crate::spatial::aabb_tree::load_project_tree_verified().await {
         eprintln!("空间树启动加载失败（{error:#}），以空树启动，等待后台复检重建");
     }
     let wake_host = Arc::clone(&base.increment);
-    crate::fast_model::spatial_state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
+    crate::spatial::state::spawn_spatial_revalidator(Arc::new(move || wake_host.wake()));
     startup_step_done("spatial-tree", stage, "");
 
     Ok(PreparedRuntime::Ingest(
@@ -1092,8 +1092,8 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         }
     }
 
-    crate::fast_model::pbs_rebuild::install_db_option(&db_option);
-    crate::fast_model::pbs_rebuild::restore_at_startup().await;
+    crate::spatial::pbs_rebuild::install_db_option(&db_option);
+    crate::spatial::pbs_rebuild::restore_at_startup().await;
 
     Ok(PreparedIngest {
         db_option,
@@ -1406,7 +1406,7 @@ async fn run_ingest_runtime(
 
     if db_option.rebuild_ssc_tree {
         let stage = startup_step_begin("ssc-tree", "生成 PBS 节点树（全量先清后建）");
-        crate::fast_model::pbs_rebuild::run_at_startup(&aios_mgr.db_option).await;
+        crate::spatial::pbs_rebuild::run_at_startup(&aios_mgr.db_option).await;
         startup_step_done("ssc-tree", stage, "");
     }
 

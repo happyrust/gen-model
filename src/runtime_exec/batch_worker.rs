@@ -621,7 +621,7 @@ pub(crate) async fn refresh_equip_derived(
     job: &FrozenBatch,
     result: &mut DataBatchTaskResult,
 ) {
-    use crate::fast_model::cal_model::equip_model;
+    use crate::spatial::cal_model::equip_model;
 
     let roots = result
         .units
@@ -733,7 +733,7 @@ pub(crate) fn equip_derived_budget() -> Duration {
     crate::runtime_exec::model_refresh::test_hook_var("AIOS_TEST_EQUIP_DERIVED_BUDGET_MS")
         .and_then(|millis| millis.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(crate::fast_model::cal_model::equip_model::EQUIP_DERIVED_BUDGET)
+        .unwrap_or(crate::spatial::cal_model::equip_model::EQUIP_DERIVED_BUDGET)
 }
 
 /// 测试钩：`AIOS_TEST_DELAY_EQUIP_DERIVED="<dbnum>:<ms>"`（或 `"*:<ms>"`）——设备派生量这一段开头睡 `<ms>` 毫秒，
@@ -1850,7 +1850,7 @@ pub(crate) async fn refresh_post_regen_aabbs_for(items: &[ModelWorkItem]) -> any
         .filter_map(|item| aios_core::RefU64::from_str(&item.target_refno).ok())
         .map(aios_core::RefnoEnum::from)
         .collect();
-    crate::fast_model::aabb_refresh::refresh_post_regen_aabbs(&refnos).await
+    crate::spatial::aabb_refresh::refresh_post_regen_aabbs(&refnos).await
 }
 
 /// 这一轮跑完了：把冻结右端追平、数据事务成功、交付单元全部生成——三件事同时成立，
@@ -3583,7 +3583,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     let outcome = data_outcome;
 
     // 空间树增量变更落盘（ADR-010 落盘时机，2026-07-28 已决）：TransformOnly 的
-    let aabb_persisted = match crate::fast_model::aabb_tree::persist_aabb_tree_if_dirty().await {
+    let aabb_persisted = match crate::spatial::aabb_tree::persist_aabb_tree_if_dirty().await {
         Ok(true) => {
             println!("空间树增量变更已写回项目树文件");
             true

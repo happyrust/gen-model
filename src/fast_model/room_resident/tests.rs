@@ -878,7 +878,7 @@ fn the_task_start_refresh_reuses_the_install_diff_instead_of_computing_it_twice(
     assert_eq!(source.matches("TopologyDiff::between(").count(), 2, "生产代码里只剩两处算差：启动对比（StartupRoomPlan）与 install()");
 }
 
-/// `initialize_file_backed_at_startup`，那里取 `spatial_state::lock_spatial_serial()` 整份替换，而那是一把
+/// `initialize_file_backed_at_startup`，那里取 `spatial::state::lock_spatial_serial()` 整份替换，而那是一把
 /// tokio Mutex、不可重入——持着它调开工前对齐 = 自锁，不报错、任务永远收不了尾。钉法：全仓生产代码
 /// （每个文件到第一个内联 `#[cfg(test)] mod … {` 为止）里每一处 `refresh_before_task()` /
 /// `refresh_room_reference_before_task(` 的调用，所在函数体全文不含 `lock_spatial_serial(`；调用点就是已知的

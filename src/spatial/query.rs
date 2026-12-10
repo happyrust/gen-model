@@ -22,10 +22,10 @@ use serde::{Deserialize, Serialize};
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
 use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-use crate::fast_model::spatial_centerline::{
+use crate::spatial::centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_distance, segment_bbox,
 };
-use crate::fast_model::spatial_state::{self, SpatialTreeState};
+use crate::spatial::state::{self, SpatialTreeState};
 
 /// `per_page` 缺省值。
 pub const DEFAULT_PER_PAGE: usize = 500;
@@ -134,7 +134,7 @@ pub struct SpatialQueryParams {
     pub include_negative: bool,
     /// `None` = 不限库。
     pub dbnums: Option<BTreeSet<u32>>,
-    /// `None` = 不按房间过滤；`Some` = 所选房间的 refno（成员集由 `spatial_rooms::resolve_room_scope` 解）。
+    /// `None` = 不按房间过滤；`Some` = 所选房间的 refno（成员集由 `spatial::rooms::resolve_room_scope` 解）。
     pub rooms: Option<BTreeSet<RefU64>>,
     /// `None` = 不按专业过滤。
     pub spec_values: Option<BTreeSet<i64>>,
@@ -358,7 +358,7 @@ impl std::fmt::Display for SpatialQueryError {
             Self::NotReady(state) => write!(
                 f,
                 "{}: 空间树状态为 {}，范围查询暂不可用",
-                spatial_state::SPATIAL_TREE_NOT_READY,
+                state::SPATIAL_TREE_NOT_READY,
                 state.as_str()
             ),
             Self::RoomsUnavailable { status, reason } => write!(
@@ -442,8 +442,8 @@ impl DirectTreeService {
         &self,
         epoch: u64,
         refno: RefU64,
-    ) -> Option<crate::fast_model::spatial_discipline::LineageStep> {
-        use crate::fast_model::spatial_discipline::LineageStep;
+    ) -> Option<crate::spatial::discipline::LineageStep> {
+        use crate::spatial::discipline::LineageStep;
         type StepMap = dashmap::DashMap<RefU64, Option<LineageStep>>;
         static STEP_MEMO: std::sync::OnceLock<std::sync::RwLock<(u64, Arc<StepMap>)>> =
             std::sync::OnceLock::new();
@@ -492,7 +492,7 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn spec_value_of(&self, refno: RefU64) -> i64 {
-        crate::fast_model::spatial_discipline::spec_value_of_shared(
+        crate::spatial::discipline::spec_value_of_shared(
             self,
             self.lineage_epoch(),
             refno,
@@ -502,8 +502,8 @@ impl ElementAttributes for DirectTreeService {
     fn unit_root_of(
         &self,
         refno: RefU64,
-    ) -> Option<crate::fast_model::spatial_tree_view::UnitRoot> {
-        crate::fast_model::spatial_tree_view::unit_root_of_shared(self, self.lineage_epoch(), refno)
+    ) -> Option<crate::spatial::tree_view::UnitRoot> {
+        crate::spatial::tree_view::unit_root_of_shared(self, self.lineage_epoch(), refno)
     }
 
     fn noun_of(&self, refno: RefU64) -> Option<String> {
@@ -1184,7 +1184,7 @@ pub fn filter_candidates(
     params: &SpatialQueryParams,
     center: &Center,
     attrs: &dyn ElementAttributes,
-    room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
+    room_scope: Option<&crate::spatial::rooms::RoomScope>,
 ) -> Filtered {
     let mut memo = DbnumMemo {
         attrs,
@@ -1396,7 +1396,7 @@ fn source_json(center: &Center) -> Option<SourceJson> {
 /// 预取走廊时的非致命问题（有成员没成段、refno 解不出）+ 房间过滤的缺口（判不出归属的候选数、边不是当前代）。
 pub(crate) fn response_warnings(
     center: &Center,
-    room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
+    room_scope: Option<&crate::spatial::rooms::RoomScope>,
 ) -> Option<Vec<String>> {
     let mut warnings = center
         .centerline
@@ -1410,8 +1410,8 @@ pub(crate) fn response_warnings(
 }
 
 fn room_status_json(
-    room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
-) -> Option<crate::fast_model::spatial_rooms::RoomStatusJson> {
+    room_scope: Option<&crate::spatial::rooms::RoomScope>,
+) -> Option<crate::spatial::rooms::RoomStatusJson> {
     room_scope.map(|scope| scope.status_json())
 }
 
@@ -1458,7 +1458,7 @@ pub struct NearbyResponse {
     pub filter_options: FilterOptions,
     /// 只在给了 `rooms=` 时出现。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_status: Option<crate::fast_model::spatial_rooms::RoomStatusJson>,
+    pub room_status: Option<crate::spatial::rooms::RoomStatusJson>,
     pub spatial_state: &'static str,
     pub coverage: &'static str,
 }
@@ -1483,7 +1483,7 @@ pub struct NearbyRefnosResponse {
     pub shape: &'static str,
     /// 只在给了 `rooms=` 时出现。
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub room_status: Option<crate::fast_model::spatial_rooms::RoomStatusJson>,
+    pub room_status: Option<crate::spatial::rooms::RoomStatusJson>,
     pub spatial_state: &'static str,
     pub coverage: &'static str,
 }
@@ -1493,7 +1493,7 @@ pub fn assemble_nearby(
     scan: Scan,
     params: &SpatialQueryParams,
     attrs: &dyn ElementAttributes,
-    room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
+    room_scope: Option<&crate::spatial::rooms::RoomScope>,
 ) -> NearbyResponse {
     let candidate_count = scan.candidates.len();
     let Filtered {
@@ -1547,7 +1547,7 @@ pub fn assemble_nearby_refnos(
     scan: Scan,
     params: &SpatialQueryParams,
     attrs: &dyn ElementAttributes,
-    room_scope: Option<&crate::fast_model::spatial_rooms::RoomScope>,
+    room_scope: Option<&crate::spatial::rooms::RoomScope>,
 ) -> NearbyRefnosResponse {
     let Filtered { mut hits, .. } =
         filter_candidates(scan.candidates, params, &scan.center, attrs, room_scope);
@@ -1595,7 +1595,7 @@ async fn resolve_rooms_for_scan(
     scan: &Scan,
     params: &SpatialQueryParams,
     attrs: &dyn ElementAttributes,
-) -> Result<Option<crate::fast_model::spatial_rooms::RoomScope>, SpatialQueryError> {
+) -> Result<Option<crate::spatial::rooms::RoomScope>, SpatialQueryError> {
     let Some(rooms) = &params.rooms else {
         return Ok(None);
     };
@@ -1604,7 +1604,7 @@ async fn resolve_rooms_for_scan(
         .iter()
         .map(|candidate| candidate.entry.refno)
         .collect::<Vec<_>>();
-    crate::fast_model::spatial_rooms::resolve_room_scope(rooms, &candidates, attrs)
+    crate::spatial::rooms::resolve_room_scope(rooms, &candidates, attrs)
         .await
         .map(Some)
 }
@@ -1644,7 +1644,7 @@ pub(crate) async fn scan_global_tree_for_branches_with_center(
 /// 树的读锁只在这里拿：只罩住「解中心 + 取候选」，中间没有 await；候选 `collect()` 完即放锁。
 async fn with_global_tree<T>(scan: impl FnOnce(&AccelerationTree, SpatialTreeState) -> T) -> T {
     let tree = GLOBAL_AABB_TREE.read().await;
-    scan(&tree, spatial_state::current_state())
+    scan(&tree, state::current_state())
 }
 
 /// 锁外的后半程（[`assemble_nearby`] / [`assemble_nearby_refnos`]）在 `spawn_blocking` 里跑，不占 tokio worker：
@@ -1700,10 +1700,10 @@ pub async fn nearby_tree(
     centerline: Option<&BranCenterline>,
     attrs: Arc<dyn ElementAttributes>,
     unit_types: Vec<String>,
-    options: crate::fast_model::spatial_tree_view::TreeOptions,
-) -> Result<crate::fast_model::spatial_tree_view::TreeResponse, SpatialQueryError> {
+    options: crate::spatial::tree_view::TreeOptions,
+) -> Result<crate::spatial::tree_view::TreeResponse, SpatialQueryError> {
     if let Some(rooms) = &params.rooms {
-        crate::fast_model::spatial_rooms::ensure_rooms_registered(rooms)?;
+        crate::spatial::rooms::ensure_rooms_registered(rooms)?;
     }
     // 先核房间（不在册 400 / 体制不可用 422），再扫树（中心没盒 404）：`rooms/{refno}/tree` 的房间既是范围又是过滤，
     // 不在册的房间自然也没有盒，扫在前就会答成 404。
@@ -1714,14 +1714,14 @@ pub async fn nearby_tree(
         .map(|candidate| candidate.entry.refno)
         .collect::<Vec<_>>();
     let room_scope = Arc::new(
-        crate::fast_model::spatial_rooms::resolve_tree_room_scope(
+        crate::spatial::rooms::resolve_tree_room_scope(
             params.rooms.as_ref(),
             &candidates,
             attrs.as_ref(),
         )
         .await?,
     );
-    // 折树分两段（`spatial_tree_view::TreeDraft`，计划 `2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2）：
+    // 折树分两段（`spatial::tree_view::TreeDraft`，计划 `2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2）：
     // 第一段过滤 / 排 / 去重 / 单元；`tubes=1` 时中间按树里出现的 BRAN 单元读直段（投影有回执取投影，否则冷读要 await，
     let tubes_on = options.tubes;
     let draft = {
@@ -1729,7 +1729,7 @@ pub async fn nearby_tree(
         let attrs = Arc::clone(&attrs);
         let scope = Arc::clone(&room_scope);
         assemble_off_runtime("nearby/tree", move || {
-            crate::fast_model::spatial_tree_view::draft_tree(
+            crate::spatial::tree_view::draft_tree(
                 scan,
                 &params,
                 attrs.as_ref(),
@@ -1741,10 +1741,10 @@ pub async fn nearby_tree(
     };
     let supplement = if tubes_on {
         let roots = draft.tube_roots();
-        let by_root = crate::fast_model::spatial_tree_tubes::load_tube_records(&roots.roots)
+        let by_root = crate::spatial::tree_tubes::load_tube_records(&roots.roots)
             .await
             .map_err(SpatialQueryError::Internal)?;
-        Some(crate::fast_model::spatial_tree_view::TubeSupplement {
+        Some(crate::spatial::tree_view::TubeSupplement {
             by_root,
             roots_total: roots.total,
             truncated: roots.truncated,
@@ -2903,7 +2903,7 @@ mod tests {
 
     #[test]
     fn spatial_query_never_writes_the_tree_or_takes_the_serial_lock() {
-        let source = include_str!("spatial_query.rs");
+        let source = include_str!("query.rs");
         let body = source
             .split_once("#[cfg(test)]")
             .expect("tests module follows the implementation").0;
@@ -3083,7 +3083,7 @@ mod tests {
 
     #[test]
     fn room_scope_keeps_only_members_and_room_status_reports_the_gap() {
-        use crate::fast_model::spatial_rooms::{RoomRef, room_scope_from_members};
+        use crate::spatial::rooms::{RoomRef, room_scope_from_members};
         let tree = filter_tree();
         let table = attrs_with_specs(&[(1, 24381), (3, 24383), (4, 24383), (5, 24383)], &[(1, 1), (4, 1)]);
         let query = origin_query(&[("rooms", "4000000011/900")]);

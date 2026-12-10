@@ -20,7 +20,7 @@
 //! - **房间派生面**（[`room_edges_to_clear`]）。被对账掉的来源两个方向的
 //!   房间归属。全库落库（[`persist_dbnum`]）只清边不排重算。
 //! - **空间版本号**。动过几何的每一块在同一条事务里把 `spatial_epoch` +1——它与各库水位数对
-//!   `world_bounds`（[`crate::fast_model::aabb_tree::projected_tree_entry`]），交给
+//!   `world_bounds`（[`crate::spatial::aabb_tree::projected_tree_entry`]），交给
 //!   （`file_round`）分两条路：窗口内寄进 `spatial_reconcile` 意图行等 publish 阶段重放，
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -328,7 +328,7 @@ pub(crate) fn pack_publication_transactions(
         // 「凡是改变了树应有内容的已提交变更，都在同一事务内把 epoch +1」——落库改的正是树
         // 镜像的那些 `inst_relate.aabb` 指针，所以每一笔都要带，不能只带最后一笔。多 bump
         for statements in &mut transactions {
-            statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+            statements.push_str(&crate::spatial::aabb_tree::render_spatial_epoch_bump());
             statements.push('\n');
         }
     }
@@ -939,7 +939,7 @@ async fn persist_roots_batched_unacked_impl(
 
     // 行已经提交，进程内空间树还停在旧盒上——就地收敛：盒是刚落库那批记录的 `world_bounds`
     if target.converge_spatial && total.commits > 0 {
-        crate::fast_model::aabb_tree::converge_tree_after_persist(
+        crate::spatial::aabb_tree::converge_tree_after_persist(
             &refresh_all,
             boxes_all,
             &cleared_all,
@@ -964,7 +964,7 @@ struct GroupOutcome {
     max_transaction_bytes: usize,
     /// 写了新几何的来源（隐式管身不算）。
     refresh: Vec<aios_core::RefnoEnum>,
-    /// `refresh` 的投影世界盒（[`crate::fast_model::aabb_tree::projected_tree_entry`]）。
+    /// `refresh` 的投影世界盒（[`crate::spatial::aabb_tree::projected_tree_entry`]）。
     boxes: Vec<aios_core::accel_tree::acceleration_tree::RStarBoundingBox>,
     /// 整片删掉之后这一轮不再有几何的来源：房间边清掉、树条目摘掉。
     cleared: Vec<aios_core::RefnoEnum>,
@@ -1124,7 +1124,7 @@ pub(crate) fn collect_spatial_index_update(
 ) -> SpatialIndexUpdate {
     let tree_boxes = records
         .iter()
-        .filter_map(crate::fast_model::aabb_tree::projected_tree_entry)
+        .filter_map(crate::spatial::aabb_tree::projected_tree_entry)
         .collect::<Vec<_>>();
     let refreshed = records
         .iter()
@@ -1574,7 +1574,7 @@ async fn persist_root_impl(
 
     // 行已经提交，进程内空间树还停在旧盒上——就地收敛：盒是刚落库那批记录的 `world_bounds`
     if target.converge_spatial && commits > 0 {
-        crate::fast_model::aabb_tree::converge_tree_after_persist(
+        crate::spatial::aabb_tree::converge_tree_after_persist(
             &deferred_refresh,
             tree_boxes,
             &cleared_room_edges,
@@ -1683,7 +1683,7 @@ pub fn render_spooled_root(store: &ModelMemoryStore, root: RefNo) -> anyhow::Res
             &lines,
         ));
     }
-    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+    statements.push_str(&crate::spatial::aabb_tree::render_spatial_epoch_bump());
     statements.push('\n');
     Ok(publication_transaction(&statements))
 }
@@ -1696,7 +1696,7 @@ pub fn render_spooled_scope_deletion(
     tube_branches: &[RefNo],
 ) -> String {
     let mut statements = render_scope_deletion_statements(root, affected_roots, tube_branches);
-    statements.push_str(&crate::fast_model::aabb_tree::render_spatial_epoch_bump());
+    statements.push_str(&crate::spatial::aabb_tree::render_spatial_epoch_bump());
     statements.push('\n');
     publication_transaction(&statements)
 }

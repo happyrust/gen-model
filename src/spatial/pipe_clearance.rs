@@ -9,8 +9,8 @@ use glam::DVec3;
 use plant_mbd::BranchQueryResult;
 use serde::{Deserialize, Serialize};
 
-use crate::fast_model::spatial_clearance::ModelVersionJson;
-use crate::fast_model::spatial_query::{parse_f32, parse_flag};
+use crate::spatial::clearance::ModelVersionJson;
+use crate::spatial::query::{parse_f32, parse_flag};
 
 pub const UNIT: &str = "mm";
 pub const METHOD: &str = "pipe_to_pipe_analytic";

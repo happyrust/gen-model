@@ -2309,7 +2309,7 @@ async fn probe_manifest(
 }
 
 /// 换代点（P2）：把这一路的当前模型对齐到此刻那一组文件版本，交回归属路径要用的那份。
-/// **调用方必须已持 `spatial_state::lock_spatial_serial()`**（源码钉
+/// **调用方必须已持 `spatial::state::lock_spatial_serial()`**（源码钉
 /// `the_generation_swap_happens_inside_the_spatial_serial_lock`）。换代、本轮读任务、写归属边
 /// `None` = 摄入侧没有发布清单，**不是失败**：调用方回到今天的读法。建不起来才是 `Err`
 pub(crate) async fn ensure_current(
@@ -2621,7 +2621,7 @@ async fn initialize_file_backed_at_startup(
         model.mesh_warm.expected,
         warm_started.elapsed().as_millis()
     );
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let _serial = crate::spatial::state::lock_spatial_serial().await;
     let install_started = Instant::now();
     let InstallOutcome {
         model,
@@ -2664,7 +2664,7 @@ async fn initialize_latest_at_startup(
     let frozen = Vec::new();
     mark_loading("mesh-warm");
     warm_for_install(&mut model, mesh_dir).await?;
-    let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+    let _serial = crate::spatial::state::lock_spatial_serial().await;
     let InstallOutcome {
         model,
         diff,

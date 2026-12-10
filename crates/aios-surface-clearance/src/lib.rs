@@ -100,7 +100,7 @@ pub fn is_wall_noun(noun: &str) -> bool {
 
 // ───────────────────────────── 参数 ─────────────────────────────
 
-/// query 串原文：全部按字串收，理由同 `spatial_query::RawSpatialQuery`。
+/// query 串原文：全部按字串收，理由同 `spatial::query::RawSpatialQuery`。
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct RawSurfaceClearanceQuery {

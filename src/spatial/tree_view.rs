@@ -1,6 +1,6 @@
 //! 房间层级树（plant3d-web ADR 0068；计划
 //! `plant3d-web/docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2）：
-//! - `GET /api/v1/spatial/nearby/tree`（[`crate::fast_model::spatial_query::nearby_tree`]）：同 `nearby` 的一次查询，
+//! - `GET /api/v1/spatial/nearby/tree`（[`crate::spatial::query::nearby_tree`]）：同 `nearby` 的一次查询，
 //!   `rooms=` 必填，命中不分页、按 refno 去重后折成 **房间 → 专业 → 最小交付单元类型 → 单元 → 构件**，
 //!   不属于任何单元的构件归专业下的「其他构件」按 noun 分；
 //! - `GET /api/v1/spatial/rooms/{refno}/tree`（[`room_tree_params`]）：以房间自身的包围盒为范围、`rooms=` 它自己的同一棵树，
@@ -16,15 +16,15 @@ use aios_core::RefU64;
 use serde::Serialize;
 
 use crate::model_domain::generation_root::{is_coarse_hierarchy_noun, is_delivery_unit_noun};
-use crate::fast_model::spatial_discipline::Lineage;
-use crate::fast_model::spatial_query::{
+use crate::spatial::discipline::Lineage;
+use crate::spatial::query::{
     BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Filtered, Hit,
     MAX_RADIUS_MM, RawSpatialQuery, Scan, SortBy, SpatialQueryParams, filter_candidates,
     keyword_matches, measure_box_in_range, parse_f32, response_warnings, sort_hits,
 };
-use crate::fast_model::spatial_rooms::{RoomScope, RoomStatusJson};
-use crate::fast_model::spatial_state::SpatialTreeState;
-use crate::fast_model::spatial_tree_tubes::TubeRecord;
+use crate::spatial::rooms::{RoomScope, RoomStatusJson};
+use crate::spatial::state::SpatialTreeState;
+use crate::spatial::tree_tubes::TubeRecord;
 
 /// 叶子放置数（跨房构件每间房各算一次）的内联上限；超过就省略全部 `elements`。
 pub const DEFAULT_LEAF_CAP: usize = 5000;
@@ -290,7 +290,7 @@ pub struct TreeTube {
     /// 两端的 noun（大写）；命中里有就用命中的，没有回记录读一次，读不出为空串。
     pub from_noun: String,
     pub to_noun: String,
-    /// 到中心（点 / 目标盒 / 走廊）的最小表面距离，mm——与管件同一把尺（`spatial_query::measure_box_in_range`）。
+    /// 到中心（点 / 目标盒 / 走廊）的最小表面距离，mm——与管件同一把尺（`spatial::query::measure_box_in_range`）。
     pub distance: f32,
     /// 直管长度，mm（存下的世界变换 z 轴列的模）。
     pub length: f32,
@@ -948,7 +948,7 @@ impl TreeDraft {
             room_status.rooms = rooms_out
                 .iter()
                 .filter(|room| room.refno != "unassigned")
-                .map(|room| crate::fast_model::spatial_rooms::RoomRef {
+                .map(|room| crate::spatial::rooms::RoomRef {
                     refno: room.refno.clone(),
                     room_num: room.room_num.clone(),
                 })
@@ -982,7 +982,7 @@ impl TreeDraft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::spatial_discipline::LineageStep;
+    use crate::spatial::discipline::LineageStep;
     use std::cell::Cell;
 
     /// 本文件的用例独占 `4000000015/*` 这一组 refno。
@@ -1098,9 +1098,9 @@ mod tests {
     }
 
     use crate::fast_model::model_memory_store::ModelMemoryStore;
-    use crate::fast_model::spatial_query::scan_tree;
-    use crate::fast_model::spatial_rooms::{RoomRef, room_scope_with_member_rooms};
-    use crate::fast_model::spatial_state::SpatialTreeState;
+    use crate::spatial::query::scan_tree;
+    use crate::spatial::rooms::{RoomRef, room_scope_with_member_rooms};
+    use crate::spatial::state::SpatialTreeState;
     use aios_core::RefnoEnum;
     use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
     use parry3d::bounding_volume::Aabb;
@@ -1690,8 +1690,8 @@ mod tests {
     fn room_tree_params_take_the_room_as_target_scope_and_cube_with_zero_margin() {
         let room = refno(5);
         let params = room_tree_params(room, &RawSpatialQuery::default()).expect("defaults");
-        assert_eq!(params.target, crate::fast_model::spatial_query::Target::Refno(room));
-        assert_eq!(params.shape, crate::fast_model::spatial_query::Shape::Cube);
+        assert_eq!(params.target, crate::spatial::query::Target::Refno(room));
+        assert_eq!(params.shape, crate::spatial::query::Shape::Cube);
         assert_eq!(params.radius, 0.0, "缺省不外扩");
         assert!(!params.include_self, "房间自己的面板不算成员");
         assert_eq!(params.rooms, Some(std::collections::BTreeSet::from([room])));

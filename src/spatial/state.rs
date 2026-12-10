@@ -307,11 +307,11 @@ async fn revalidator_loop(on_recovered: Arc<dyn Fn() + Send + Sync>) {
         println!("空间树降级复检开始（当前状态 {}）", state.as_str());
         let attempt = match state {
             SpatialTreeState::DegradedReuse => {
-                crate::fast_model::aabb_tree::load_project_tree_verified().await
+                crate::spatial::aabb_tree::load_project_tree_verified().await
             }
             SpatialTreeState::DegradedBlocked => {
                 // 只有指针重建连续漂移/失败才会落到这一档（ADR-072 之后启动判据本身
-                crate::fast_model::aabb_tree::load_project_tree_verified().await
+                crate::spatial::aabb_tree::load_project_tree_verified().await
             }
             _ => unreachable!("上面刚筛过"),
         };
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn revalidator_only_handles_degraded_states_with_bounded_backoff() {
-        let source = include_str!("spatial_state.rs");
+        let source = include_str!("state.rs");
         let body = source
             .split_once(concat!("async fn ", "revalidator_loop("))
             .expect("revalidator_loop must exist")

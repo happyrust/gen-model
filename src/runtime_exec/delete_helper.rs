@@ -250,7 +250,7 @@ pub async fn prune_roots_stale_model_rows(
 fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
     crate::e3d_direct::primitives::wrap_in_transaction(&[
         render_room_membership_delete(pe_keys),
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
     ])
     .expect("删除事务至少包含边删除与 epoch bump")
 }
@@ -293,7 +293,7 @@ async fn delete_room_membership_on_lanes(
 
         // 锁序与探测的纪律同按块那条路：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，写锁跨「探测 → 提交 → 摘除」。
         let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
-        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _serial = crate::spatial::state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
@@ -304,7 +304,7 @@ async fn delete_room_membership_on_lanes(
             let _probe = crate::bench_probe::span("relate.room.epoch_bump");
             lanes
                 .run_all(
-                    vec![crate::fast_model::aabb_tree::render_spatial_epoch_bump()],
+                    vec![crate::spatial::aabb_tree::render_spatial_epoch_bump()],
                     "bump spatial epoch before deleting room membership",
                 )
                 .await?;
@@ -322,12 +322,12 @@ async fn delete_room_membership_on_lanes(
         if present {
             // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：库侧都已提交
             // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
-            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+            crate::spatial::state::failpoint("spatial_direct_after_db_commit");
         }
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+            crate::spatial::aabb_tree::mark_aabb_tree_dirty();
         }
     }
     Ok(())
@@ -347,7 +347,7 @@ async fn delete_room_membership_in_transactions(
         // 锁序（一致性闭环方案 D6）：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，
         // 与 staged 提交后收敛、指针重建换树段、快照发布同一条串行线。
         let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
-        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _serial = crate::spatial::state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
@@ -366,7 +366,7 @@ async fn delete_room_membership_in_transactions(
             .await?;
             // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：事务已提交
             // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
-            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+            crate::spatial::state::failpoint("spatial_direct_after_db_commit");
         } else {
             // 树上本来就没有这些条目，删边不改变「树应有内容」，不作废别人的树文件。
             execute_model_write(
@@ -379,7 +379,7 @@ async fn delete_room_membership_in_transactions(
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+            crate::spatial::aabb_tree::mark_aabb_tree_dirty();
         }
     }
     Ok(())

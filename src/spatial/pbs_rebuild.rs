@@ -584,7 +584,7 @@ struct RoomList {
 /// 房间清单取常驻房间模型里的在册房间——与房间页签（`/api/v1/spatial/rooms`）同一份。vendor 自己的口径
 /// （ARCH 站点下第三层、带名字的 FRMW）漏掉不在那一层的房间，那些房间里的构件就挂在不存在的父节点下。
 async fn room_list_on(db: &Surreal<Any>) -> anyhow::Result<RoomList> {
-    let availability = crate::fast_model::spatial_rooms::rooms_availability();
+    let availability = crate::spatial::rooms::rooms_availability();
     let Some(model) = availability.model else {
         let reason = availability.reason.map(|reason| format!("：{reason}")).unwrap_or_default();
         return Ok(RoomList {

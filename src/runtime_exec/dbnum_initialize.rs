@@ -350,7 +350,7 @@ pub(crate) async fn initialize(
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
-        let synced = crate::fast_model::aabb_tree::converge_tree_after_persist(
+        let synced = crate::spatial::aabb_tree::converge_tree_after_persist(
             &model.refreshed,
             model.tree_boxes.clone(),
             &[],

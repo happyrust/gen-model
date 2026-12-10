@@ -765,7 +765,7 @@ async fn dual_pointer_scan_pagination_agrees() {
         let mut cursor: Option<String> = None;
         let mut ids = Vec::new();
         loop {
-            let sql = crate::fast_model::aabb_tree::render_pointer_scan_page(cursor.as_deref(), page);
+            let sql = crate::spatial::aabb_tree::render_pointer_scan_page(cursor.as_deref(), page);
             let mut response = db.query(&sql).await.expect("scan page").check().expect("scan page ok");
             let rows: Vec<WalkRow> = response.take(0).expect("decode scan page");
             let fetched = rows.len();

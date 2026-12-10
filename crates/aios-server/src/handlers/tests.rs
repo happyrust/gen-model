@@ -11,7 +11,7 @@ use aios_database::runtime_exec::increment_host::InitializationNotReady;
 use aios_database::runtime_exec::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration,
 };
-use aios_database::fast_model::spatial_query;
+use aios_database::spatial::query;
 use crate::{ApiError, AppState, ServiceIdentity};
 use super::*;
 
@@ -1741,7 +1741,7 @@ fn reinitialize_scope_never_gates_sys_meta() {
 
 #[tokio::test]
 async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
-    use aios_database::fast_model::spatial_state::SpatialTreeState;
+    use aios_database::spatial::state::SpatialTreeState;
     for state in [
         SpatialTreeState::Uninitialized,
         SpatialTreeState::Loading,
@@ -1750,12 +1750,12 @@ async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
         SpatialTreeState::DegradedReuse,
         SpatialTreeState::DegradedBlocked,
     ] {
-        let error: SpatialApiError = spatial_query::SpatialQueryError::NotReady(state).into();
+        let error: SpatialApiError = query::SpatialQueryError::NotReady(state).into();
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{state:?}");
         assert_eq!(
             response.headers().get(header::RETRY_AFTER),
-            Some(&header::HeaderValue::from(spatial_query::RETRY_AFTER_SECS)),
+            Some(&header::HeaderValue::from(query::RETRY_AFTER_SECS)),
             "{state:?}"
         );
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("503 body is readable");
@@ -1765,7 +1765,7 @@ async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
         assert!(body["message"].as_str().unwrap_or_default().contains(state.as_str()), "{state:?}: {body}");
     }
 
-    let bad: SpatialApiError = spatial_query::SpatialQueryError::BadRequest("radius".into()).into();
+    let bad: SpatialApiError = query::SpatialQueryError::BadRequest("radius".into()).into();
     let response = bad.into_response();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.headers().get(header::RETRY_AFTER).is_none());

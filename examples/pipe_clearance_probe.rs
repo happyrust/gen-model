@@ -162,19 +162,13 @@ fn main() -> anyhow::Result<()> {
 
 fn check_candidates() -> anyhow::Result<()> {
     use aios_core::{RefU64, RefnoEnum, accel_tree::acceleration_tree::RStarBoundingBox};
-    use aios_database::fast_model::{
-        model_memory_store::{
-            ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
-            RootReceipt,
-        },
-        spatial_branches::assemble,
-        spatial_query::{
+    use aios_database::{spatial::branches::assemble, spatial::query::{
             Candidate, Center, CenterSource, ElementAttributes, RawSpatialQuery, Scan,
             SpatialQueryParams,
-        },
-        spatial_state::SpatialTreeState,
-        spatial_tube_index::TubeIndexState,
-    };
+        }, spatial::state::SpatialTreeState, spatial::tube_index::TubeIndexState, fast_model::{model_memory_store::{
+            ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
+            RootReceipt,
+        }}};
     use e3d_model::elmodl::GeometryId;
     use parry3d::bounding_volume::Aabb;
     use std::collections::{HashMap, HashSet};

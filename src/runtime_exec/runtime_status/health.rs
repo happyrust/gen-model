@@ -540,14 +540,14 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
         "batch_failures": increment.batch_failure_snapshot(),
         "whole_library_retries": increment.whole_library_retry_snapshot(),
         "node_generate_ingest": crate::runtime_exec::node_generate_ingest::health_block(increment),
-        "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
+        "equip_derived": crate::spatial::cal_model::equip_model::equip_derived_snapshot(),
         "model_root_backoff": crate::model_domain::model_root_ledger::backoff_snapshot(),
         "model_catch_up_enqueued_total": crate::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
         "model_concurrency": crate::model_domain::model_concurrency::snapshot(),
         "geometry_concurrency": crate::store_ops::concurrency::snapshot(),
         "runtime_lag": crate::runtime_lag::snapshot(),
-        "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
-        "pbs": crate::fast_model::pbs_rebuild::health(),
+        "spatial_serial": crate::spatial::state::spatial_serial_snapshot(),
+        "pbs": crate::spatial::pbs_rebuild::health(),
         "sul_db": sul_db,
         "static_assets": ctx.static_assets,
         "debug_dbnums": debug_dbnums,
@@ -654,7 +654,7 @@ where
     );
     let spatial_tree = or_degraded(
         "spatial_tree",
-        within_health_budget(crate::fast_model::aabb_tree::spatial_tree_status()).await,
+        within_health_budget(crate::spatial::aabb_tree::spatial_tree_status()).await,
         &mut degraded,
         || Value::Null,
     );

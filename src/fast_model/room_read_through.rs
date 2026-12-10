@@ -136,7 +136,7 @@ async fn lookup_scoped(
         );
         pinned.push((root, epoch, receipt, target));
     }
-    let serial = crate::fast_model::spatial_state::lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)
+    let serial = crate::spatial::state::lock_spatial_serial_within(LOOKUP_SERIAL_WAIT)
         .await
         .ok_or(RoomNotReady("room jobs hold the spatial lock; retry"))?;
     let rooms = room_resident::current_for_calculation()

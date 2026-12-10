@@ -13,10 +13,10 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
 use serde::{Deserialize, Serialize};
 
-use crate::fast_model::spatial_centerline::{
+use crate::spatial::centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_nearest, segment_aabb_nearest,
 };
-use crate::fast_model::spatial_query::{
+use crate::spatial::query::{
     self, Candidate, Center, ElementAttributes, MAX_RADIUS_MM, Scan, Shape, SortBy, SourceMode,
     SpatialQueryError, SpatialQueryParams, Target, aabb_min_distance, is_negative_noun, parse_f32,
     parse_flag, split_csv,
@@ -38,7 +38,7 @@ pub const TARGET_GEOMETRY_AABB: &str = "aabb";
 const WALL_NOUNS: [&str; 4] = ["WALL", "PANE", "GWALL", "STWALL"];
 const COLUMN_NOUNS: [&str; 3] = ["COLU", "SCTN", "GENSEC"];
 
-/// query 串原文：全部按字串收，理由同 [`spatial_query::RawSpatialQuery`]。
+/// query 串原文：全部按字串收，理由同 [`crate::spatial::query::RawSpatialQuery`]。
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct RawClearanceQuery {
@@ -321,7 +321,7 @@ impl ClearanceParams {
             rooms: None,
             spec_values: None,
             page: 1,
-            per_page: spatial_query::MAX_PER_PAGE,
+            per_page: query::MAX_PER_PAGE,
         }
     }
 }
@@ -886,7 +886,7 @@ pub fn assemble_clearance(
     if debug.truncated_candidates {
         warnings.push(format!(
             "truncated_candidates: 半径内候选超过 {} 条被截断，未进来的候选可能更近，请缩小 radius",
-            spatial_query::MAX_PER_PAGE
+            query::MAX_PER_PAGE
         ));
     }
 
@@ -947,7 +947,7 @@ pub fn assemble_clearance(
         excluded_self_members: debug.self_filtered,
         warnings,
         spatial_state: scan.state.as_str(),
-        coverage: spatial_query::COVERAGE,
+        coverage: query::COVERAGE,
         debug: params.debug.then_some(debug),
     }
 }
@@ -1033,7 +1033,7 @@ pub async fn nearest_clearance(
     attrs: &dyn ElementAttributes,
 ) -> Result<ClearanceResponse, SpatialQueryError> {
     let query = params.to_spatial_query();
-    let scan = spatial_query::scan_global_tree(&query, centerline).await?;
+    let scan = query::scan_global_tree(&query, centerline).await?;
     let mut response = assemble_clearance(scan, params, attrs);
     attach_model_version(&mut response, model_version);
     Ok(response)
@@ -1043,8 +1043,8 @@ pub async fn nearest_clearance(
 mod tests {
     use super::*;
     use crate::fast_model::model_memory_store::ModelMemoryStore;
-    use crate::fast_model::spatial_centerline::CenterlineSegment;
-    use crate::fast_model::spatial_state::SpatialTreeState;
+    use crate::spatial::centerline::CenterlineSegment;
+    use crate::spatial::state::SpatialTreeState;
     use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
     use std::collections::HashSet;
 
@@ -1158,7 +1158,7 @@ mod tests {
         let params = params(pairs);
         let line = corridor();
         let centerline = (params.source_mode == SourceMode::BranCenterline).then(|| line.clone());
-        let scan = spatial_query::scan_tree(
+        let scan = query::scan_tree(
             &tree,
             SpatialTreeState::Ready,
             &params.to_spatial_query(),
@@ -1532,7 +1532,7 @@ mod tests {
     fn truncated_scans_are_reported_at_the_top_level() {
         let params = params(&[("target_groups", "wall")]);
         let line = corridor();
-        let mut scan = spatial_query::scan_tree(
+        let mut scan = query::scan_tree(
             &tree(),
             SpatialTreeState::Ready,
             &params.to_spatial_query(),
@@ -1712,7 +1712,7 @@ mod tests {
     /// 被禁的字面量用 `concat!` 拼——`aabb_tree.rs` 的写点白名单扫描是整文件 `contains`，
     #[test]
     fn clearance_never_touches_the_global_tree_directly() {
-        let source = include_str!("spatial_clearance.rs");
+        let source = include_str!("clearance.rs");
         let body = source
             .split_once("#[cfg(test)]")
             .expect("tests module follows the implementation").0;
@@ -1766,7 +1766,7 @@ mod tests {
                 ("surface", "1"),
                 ("max_per_group", "5"),
             ]);
-            let scan = spatial_query::scan_tree(
+            let scan = query::scan_tree(
                 &tree,
                 SpatialTreeState::Ready,
                 &p.to_spatial_query(),
@@ -1813,7 +1813,7 @@ mod tests {
             ("vertical_nouns", "floor"),
             ("surface", "1"),
         ]);
-        let scan_vert = spatial_query::scan_tree(
+        let scan_vert = query::scan_tree(
             &vertical_varying_tree,
             SpatialTreeState::Ready,
             &p_vert.to_spatial_query(),
