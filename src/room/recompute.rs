@@ -1653,6 +1653,7 @@ async fn recompute_dbnum_room_edges_now_locked(dbnum: u32, trigger: &'static str
 }
 
 /// 重算一个库并在任务表里记一行，交回这个库的结果。调用方已持有这个库的任务锁。
+#[tracing::instrument(name = "room.recompute", skip_all, fields(dbnum, trigger))]
 async fn recompute_dbnum_room_edges_tracked(
     dbnum: u32,
     trigger: &'static str,

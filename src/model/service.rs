@@ -892,6 +892,7 @@ impl E3dModelService {
     /// evaluating geometry touches neither the projection store nor the root
     /// receipts that lock protects.  What each slice carries out of here is the
     /// pinned `source_sesno`; the consumer re-checks it under the lock before it
+    #[tracing::instrument(name = "model.produce_slices", skip_all, fields(dbnum, roots = roots.len()))]
     pub(crate) async fn produce_slices(
         &self,
         dbnum: u32,

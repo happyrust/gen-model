@@ -1001,10 +1001,19 @@ async fn persist_batch(controller: &ModelWriteBehind, dbnum: u32, jobs: Vec<Pers
         state.persist_attempts = state.persist_attempts.saturating_add(jobs.len() as u64);
         state.last_attempt_at = Some(chrono::Utc::now().to_rfc3339());
     }
-    let outcome = controller
-        .persistence
-        .persist(controller.store, dbnum, roots.clone())
-        .await;
+    let outcome = {
+        use tracing::Instrument;
+        let span = tracing::info_span!(
+            "write_behind.persist_batch",
+            dbnum,
+            roots = jobs.len()
+        );
+        controller
+            .persistence
+            .persist(controller.store, dbnum, roots.clone())
+            .instrument(span)
+            .await
+    };
     // 行账先收进来再动队列：`acknowledged` / `failures` 下面就被 `into_iter` 吃掉了。
     // 没走到写库那一步（`rows` 是 `None`）就一格都不动——那与「写了 0 行」不是一回事。
     if let Some(rows) = outcome.rows {

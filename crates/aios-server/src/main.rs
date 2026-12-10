@@ -345,6 +345,7 @@ fn main() -> anyhow::Result<()> {
     aios_server::review::ensure_host_hooks();
     aios_database::process_diagnostics::install_panic_hook();
     aios_database::process_diagnostics::install_crash_handlers();
+    let _ = aios_database::tracing_telemetry::init_from_env();
     use clap::Parser;
 
     let cli = Cli::parse();

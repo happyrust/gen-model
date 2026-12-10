@@ -201,6 +201,12 @@ pub fn plan_window_roots(
     roots_s: &[PersistedRoot],
     impact: &WindowImpact,
 ) -> WindowRootPlan {
+    let _span = tracing::info_span!(
+        "model.window_root_plan",
+        roots_t = roots_t.len(),
+        roots_s = roots_s.len()
+    )
+    .entered();
     let degraded = impact.degraded_reason();
     let at_target: BTreeSet<RefnoEnum> = roots_t.iter().map(|root| root.root).collect();
     let persisted: BTreeSet<RefnoEnum> = roots_s.iter().map(|root| root.refno).collect();
