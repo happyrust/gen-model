@@ -3,7 +3,7 @@
 //! come only from [`ModelMemoryStore`]; RocksDB is an output and cold-read
 //! `settle` 那条路已退役——两个写者写同一格水位，任务说完了库里还没有，正是它造出来的形状。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -24,6 +24,7 @@ use crate::model::memory_store::{
 };
 
 const ROOTS_PER_FLUSH: usize = 512;
+const GEOMETRIES_PER_FLUSH: usize = 8_192;
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BLOCKED_SAMPLE_LIMIT: usize = 8;
 
@@ -76,6 +77,8 @@ struct PendingRoot {
 struct State {
     accepting: bool,
     pending: BTreeMap<(u32, i64), PendingRoot>,
+    /// 轮转调度游标：上一批刷过的 `dbnum`，避免小库号积压饿死大库号。
+    last_flushed_dbnum: Option<u32>,
     superseded_submissions: u64,
     stale_jobs_dropped: u64,
     last_success_at: Option<String>,
@@ -102,6 +105,7 @@ impl Default for State {
         Self {
             accepting: true,
             pending: BTreeMap::new(),
+            last_flushed_dbnum: None,
             superseded_submissions: 0,
             stale_jobs_dropped: 0,
             last_success_at: None,
@@ -335,6 +339,8 @@ pub struct WriteBehindSnapshot {
     pub ack_mismatches: u64,
     pub last_attempt_at: Option<String>,
     pub pending_unique_roots: usize,
+    pub pending_geometries: usize,
+    pub pending_dbnums: usize,
     pub in_flight_roots: usize,
     pub retrying_roots: usize,
     pub blocked_roots: usize,
@@ -384,6 +390,12 @@ fn snapshot_for(controller: &ModelWriteBehind) -> WriteBehindSnapshot {
         })
         .take(BLOCKED_SAMPLE_LIMIT)
         .collect();
+    let mut pending_dbnums = BTreeSet::new();
+    let mut pending_geometries = 0usize;
+    for root in state.pending.values() {
+        pending_dbnums.insert(root.root.dbno());
+        pending_geometries = pending_geometries.saturating_add(root.identity.geometry_count);
+    }
     WriteBehindSnapshot {
         accepting: state.accepting,
         worker_alive,
@@ -394,6 +406,8 @@ fn snapshot_for(controller: &ModelWriteBehind) -> WriteBehindSnapshot {
         ack_mismatches: state.ack_mismatches,
         last_attempt_at: state.last_attempt_at.clone(),
         pending_unique_roots: state.pending.len(),
+        pending_geometries,
+        pending_dbnums: pending_dbnums.len(),
         in_flight_roots: state
             .pending
             .values()
@@ -908,30 +922,68 @@ async fn worker_loop(controller: &'static ModelWriteBehind) {
     }
 }
 
+fn next_due_dbnum(state: &State, now: Instant) -> Option<u32> {
+    let is_due = |root: &PendingRoot| {
+        root.status != PendingStatus::Persisting && root.next_retry_at <= now
+    };
+    if let Some(last) = state.last_flushed_dbnum {
+        if let Some(next_db) = last.checked_add(1) {
+            if let Some(root) = state
+                .pending
+                .range((next_db, i64::MIN)..)
+                .map(|(_, root)| root)
+                .find(|root| is_due(root))
+            {
+                return Some(root.root.dbno());
+            }
+        }
+        return state
+            .pending
+            .range(..=(last, i64::MAX))
+            .map(|(_, root)| root)
+            .find(|root| is_due(root))
+            .map(|root| root.root.dbno());
+    }
+    state
+        .pending
+        .values()
+        .find(|root| is_due(root))
+        .map(|root| root.root.dbno())
+}
+
 fn take_due_roots(controller: &ModelWriteBehind) -> Option<(u32, Vec<PersistJob>)> {
     let now = Instant::now();
     let mut state = controller.state();
     // 到点就试，`Blocked` 也一样：它的到点在 [`BLOCKED_RETRY`] 之后，不是永不。
-    let dbnum = state
+    let dbnum = next_due_dbnum(&state, now)?;
+    state.last_flushed_dbnum = Some(dbnum);
+    let mut roots = Vec::new();
+    let mut batch_geometries = 0usize;
+    for (_, root) in state
         .pending
-        .values()
-        .find(|root| root.next_retry_at <= now)?
-        .root
-        .dbno();
-    let roots = state
-        .pending
-        .values_mut()
-        .filter(|root| root.root.dbno() == dbnum && root.next_retry_at <= now)
-        .take(ROOTS_PER_FLUSH)
-        .map(|root| {
-            root.status = PendingStatus::Persisting;
-            PersistJob {
-                root: root.root,
-                identity: root.identity.clone(),
-                submission_epoch: root.submission_epoch,
-            }
-        })
-        .collect();
+        .range_mut((dbnum, i64::MIN)..=(dbnum, i64::MAX))
+    {
+        if root.status == PendingStatus::Persisting || root.next_retry_at > now {
+            continue;
+        }
+        let geom_weight = root.identity.geometry_count.max(1);
+        if !roots.is_empty()
+            && (roots.len() >= ROOTS_PER_FLUSH
+                || batch_geometries.saturating_add(geom_weight) > GEOMETRIES_PER_FLUSH)
+        {
+            break;
+        }
+        root.status = PendingStatus::Persisting;
+        batch_geometries = batch_geometries.saturating_add(geom_weight);
+        roots.push(PersistJob {
+            root: root.root,
+            identity: root.identity.clone(),
+            submission_epoch: root.submission_epoch,
+        });
+    }
+    if roots.is_empty() {
+        return None;
+    }
     Some((dbnum, roots))
 }
 
@@ -2422,5 +2474,73 @@ mod tests {
             vec![superseded],
             "出队的那根不会再被取出来"
         );
+    }
+
+    #[test]
+    fn take_due_roots_round_robins_across_dbnums_without_starvation() {
+        let store: &'static ModelMemoryStore = Box::leak(Box::new(ModelMemoryStore::default()));
+        let adapter = Arc::new(ScriptedPersistence::new(Vec::new()));
+        let controller: &'static ModelWriteBehind =
+            Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
+        let now = Instant::now();
+        let identity = |geoms: usize| RootIdentity {
+            source_sesno: 1,
+            manifest_hash: "m".to_string(),
+            geometry_count: geoms,
+            model_target: None,
+        };
+        {
+            let mut state = controller.state();
+            // dbnum 1001 has two batches worth of roots; 2002 and 3003 have one root each.
+            for i in 1..=3u32 {
+                upsert_pending(
+                    &mut state,
+                    1001,
+                    RefNo::new(1001, i),
+                    identity(5_000),
+                    now,
+                    None,
+                );
+            }
+            upsert_pending(&mut state, 2002, RefNo::new(2002, 1), identity(10), now, None);
+            upsert_pending(&mut state, 3003, RefNo::new(3003, 1), identity(10), now, None);
+        }
+
+        let snap = snapshot_for(controller);
+        assert_eq!(snap.pending_dbnums, 3);
+        assert_eq!(snap.pending_geometries, 15_020);
+
+        let (first_db, first_jobs) = take_due_roots(controller).unwrap();
+        let (second_db, second_jobs) = take_due_roots(controller).unwrap();
+        let (third_db, third_jobs) = take_due_roots(controller).unwrap();
+        let (fourth_db, fourth_jobs) = take_due_roots(controller).unwrap();
+        assert_eq!([first_db, second_db, third_db, fourth_db], [1001, 2002, 3003, 1001]);
+        assert_eq!(first_jobs.len(), 1, "5_000 + 5_000 > GEOMETRIES_PER_FLUSH caps batch to 1");
+        assert_eq!(second_jobs.len(), 1);
+        assert_eq!(third_jobs.len(), 1);
+        assert_eq!(fourth_jobs.len(), 1);
+    }
+
+    #[test]
+    fn take_due_roots_still_admits_single_oversized_root() {
+        let store: &'static ModelMemoryStore = Box::leak(Box::new(ModelMemoryStore::default()));
+        let adapter = Arc::new(ScriptedPersistence::new(Vec::new()));
+        let controller: &'static ModelWriteBehind =
+            Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
+        let now = Instant::now();
+        let huge = RootIdentity {
+            source_sesno: 1,
+            manifest_hash: "huge".to_string(),
+            geometry_count: GEOMETRIES_PER_FLUSH * 3,
+            model_target: None,
+        };
+        {
+            let mut state = controller.state();
+            upsert_pending(&mut state, 7997, RefNo::new(7997, 1), huge.clone(), now, None);
+            upsert_pending(&mut state, 7997, RefNo::new(7997, 2), huge, now, None);
+        }
+        let (dbnum, jobs) = take_due_roots(controller).expect("oversized root must still be admitted");
+        assert_eq!(dbnum, 7997);
+        assert_eq!(jobs.len(), 1);
     }
 }
