@@ -15,7 +15,6 @@ aho-corasick = { version = "=1.1.3", features = ["perf-literal", "std"] }
 approx = { version = "=0.5.1", features = ["std"] }
 arrayvec = { version = "=0.7.6", features = ["serde", "std"] }
 async-compression = { version = "=0.4.33", default-features = false, features = ["deflate", "deflate64", "futures-io", "gzip", "tokio"] }
-async-std = { version = "=1.13.1", features = ["alloc", "async-channel", "async-global-executor", "async-io", "async-lock", "async-process", "crossbeam-utils", "futures-channel", "futures-core", "futures-io", "futures-lite", "gloo-timers", "kv-log-macro", "log", "memchr", "once_cell", "pin-project-lite", "pin-utils", "slab", "std", "unstable", "wasm-bindgen-futures"] }
 bitflags = { version = "=2.13.2", default-features = false, features = ["serde", "serde_core", "std"] }
 blake2 = { version = "=0.10.6", features = ["std"] }
 bytemuck = { version = "=1.23.0", default-features = false, features = ["aarch64_simd", "bytemuck_derive", "derive", "extern_crate_alloc", "wasm_simd"] }
@@ -23,10 +22,13 @@ bytes = { version = "=1.12.1", features = ["serde", "std"] }
 cavalier_contours = { git = "https://gitee.com/happydpc/cavalier_contours", features = ["serde"] }
 chrono = { version = "=0.4.45", features = ["alloc", "clock", "iana-time-zone", "js-sys", "now", "oldtime", "serde", "std", "wasm-bindgen", "wasmbind", "winapi", "windows-link"] }
 compression-codecs = { version = "=0.4.32", default-features = false, features = ["deflate", "deflate64", "flate2", "gzip", "memchr"] }
+concurrent-queue = { version = "=2.5.0", features = ["std"] }
+crossbeam-queue = { version = "=0.3.12", features = ["alloc", "std"] }
 dashmap = { version = "=7.0.0-rc2", default-features = false, features = ["rayon", "serde"] }
-digest = { version = "=0.10.7", features = ["alloc", "block-buffer", "const-oid", "core-api", "mac", "oid", "std", "subtle"] }
-either = { version = "=1.15.0", features = ["serde", "std", "use_std"] }
+digest = { version = "=0.10.7", features = ["alloc", "block-buffer", "core-api", "mac", "std", "subtle"] }
+either = { version = "=1.15.0", features = ["std", "use_std"] }
 event-listener = { version = "=5.4.0", features = ["parking", "std"] }
+fastrand = { version = "=2.3.0", features = ["alloc", "std"] }
 flate2 = { version = "=1.1.1", features = ["any_impl", "any_zlib", "libz-rs-sys", "miniz_oxide", "rust_backend", "zlib-rs"] }
 flume = { version = "=0.11.1", features = ["async", "eventual-fairness", "futures-core", "futures-sink", "nanorand", "select"] }
 futures-channel = { version = "=0.3.33", features = ["alloc", "futures-sink", "sink", "std"] }
@@ -44,7 +46,6 @@ hashbrown_0_16_1 = { package = "hashbrown", version = "=0.16.1", default-feature
 hyper = { version = "=1.6.0", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "=0.1.14", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
 indexmap = { version = "=2.14.0", features = ["serde", "std"] }
-lazy_static = { version = "=1.5.0", default-features = false, features = ["spin", "spin_no_std"] }
 log = { version = "=0.4.35", default-features = false, features = ["alloc", "kv", "kv_serde", "kv_std", "kv_unstable", "kv_unstable_serde", "kv_unstable_std", "serde", "serde_core", "std", "value-bag"] }
 matrixmultiply = { version = "=0.3.10", features = ["cgemm", "std"] }
 memchr = { version = "=2.8.3", features = ["alloc", "std"] }
@@ -60,7 +61,6 @@ regex-automata = { version = "=0.4.16", default-features = false, features = ["a
 regex-syntax = { version = "=0.8.11", features = ["std", "unicode", "unicode-age", "unicode-bool", "unicode-case", "unicode-gencat", "unicode-perl", "unicode-script", "unicode-segment"] }
 reqwest = { version = "=0.11.27", default-features = false, features = ["__rustls", "__tls", "hyper-rustls", "json", "rustls", "rustls-tls", "rustls-tls-webpki-roots", "serde_json", "stream", "tokio-rustls", "tokio-util", "wasm-streams", "webpki-roots"] }
 ring = { version = "=0.17.14", features = ["alloc", "dev_urandom_fallback", "std"] }
-rustls = { version = "=0.21.12", features = ["dangerous_configuration", "log", "logging", "tls12"] }
 rustls-pki-types = { version = "=1.15.1", features = ["alloc", "std", "web", "web-time"] }
 schemars = { version = "=1.2.2", features = ["chrono04", "derive", "indexmap2", "schemars_derive", "std"] }
 serde = { version = "=1.0.229", features = ["alloc", "derive", "rc", "serde_derive", "std"] }
@@ -80,11 +80,8 @@ tower = { version = "=0.5.2", default-features = false, features = ["__common", 
 tracing = { version = "=0.1.44", features = ["attributes", "log", "std", "tracing-attributes"] }
 tracing-core = { version = "=0.1.36", features = ["once_cell", "std"] }
 typenum = { version = "=1.18.0", default-features = false, features = ["const-generics"] }
-unicode-normalization = { version = "=0.1.24", features = ["std"] }
-unicode-properties = { version = "=0.1.3", features = ["emoji", "general-category"] }
 uuid = { version = "=1.24.0", features = ["rng", "serde", "sha1", "std", "v4", "v5", "v7"] }
-value-bag = { version = "=1.14.1", default-features = false, features = ["alloc", "error", "error-core", "inline-i128", "serde", "serde1", "std", "value-bag-serde1"] }
-winapi = { version = "=0.3.9", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "in6addr", "inaddr", "knownfolders", "minwinbase", "ntsecapi", "objbase", "processenv", "shlobj", "winbase", "windef", "winerror", "winioctl", "ws2ipdef", "ws2tcpip"] }
+winapi = { version = "=0.3.9", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "in6addr", "inaddr", "knownfolders", "minwinbase", "ntsecapi", "objbase", "processenv", "shlobj", "winbase", "windef", "winerror", "winioctl"] }
 zip = { version = "=4.0.0", default-features = false, features = ["_deflate-any", "deflate", "deflate-flate2", "deflate-flate2-zlib-rs", "deflate-zopfli"] }
 
 [build-dependencies]
@@ -102,5 +99,5 @@ toml = { version = "=1.1.6", features = ["display", "parse", "serde", "std"] }
 toml_datetime_0_6_9 = { package = "toml_datetime", version = "=0.6.9", default-features = false, features = ["serde"] }
 toml_datetime_1_1_3_spec_1_1_0 = { package = "toml_datetime", version = "=1.1.3", features = ["alloc", "serde", "std"] }
 toml_parser = { version = "=1.1.7", features = ["alloc", "std"] }
-winapi = { version = "=0.3.9", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "in6addr", "inaddr", "knownfolders", "minwinbase", "ntsecapi", "objbase", "processenv", "shlobj", "winbase", "wincon", "windef", "winerror", "winioctl", "ws2ipdef", "ws2tcpip"] }
+winapi = { version = "=0.3.9", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "in6addr", "inaddr", "knownfolders", "minwinbase", "ntsecapi", "objbase", "processenv", "shlobj", "winbase", "wincon", "windef", "winerror", "winioctl"] }
 winnow = { version = "=1.0.4", features = ["alloc", "ascii", "binary", "parser", "std"] }
