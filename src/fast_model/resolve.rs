@@ -1,4 +1,4 @@
-use crate::fast_model::query_gm_params;
+use crate::fast_model::query::query_gm_params;
 use aios_core::expression::query_cata::{query_axis_params, resolve_cata_comp};
 use aios_core::expression::resolve::{SCOM_INFO_MAP, resolve_axis_param};
 use aios_core::parsed_data::{CateAxisParam, CateGeomsInfo};
@@ -77,25 +77,6 @@ pub async fn get_or_create_scom_info(cata_refno: RefnoEnum) -> anyhow::Result<Sc
         }
     };
     Ok(scom_info)
-}
-
-/// 求解axis的数值
-pub async fn resolve_axis_params(
-    refno: RefnoEnum,
-    context: Option<CataContext>,
-) -> anyhow::Result<BTreeMap<i32, CateAxisParam>> {
-    let mut map = BTreeMap::new();
-    let scom_refno = aios_core::get_cat_refno(refno).await?.unwrap_or_default();
-    if !scom_refno.is_valid() {
-        return Ok(Default::default());
-    }
-    let scom = get_or_create_scom_info(scom_refno).await?;
-    let context = context.unwrap_or(aios_core::get_or_create_cata_context(refno, false).await?);
-    for i in 0..scom.axis_params.len() {
-        let axis = resolve_axis_param(&scom.axis_params[i], &scom, &context);
-        map.insert(scom.axis_param_numbers[i], axis);
-    }
-    Ok(map)
 }
 
 #[cfg(test)]

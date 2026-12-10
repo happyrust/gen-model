@@ -1921,14 +1921,6 @@ pub struct RoomUpdateRecord {
     pub generation: String,
 }
 
-pub(crate) fn last_room_update_record() -> Option<RoomUpdateRecord> {
-    coordinator_state_slot()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .room_update_record
-        .clone()
-}
-
 pub(crate) fn record_room_update_record(record: Option<RoomUpdateRecord>) {
     coordinator_state_slot()
         .write()
@@ -3823,15 +3815,6 @@ pub(crate) struct GenerationSwapReport {
     /// 护栏那一句；或者判不了时的原因（面板页满了，后面还有页）。
     pub note: Option<String>,
     pub at: String,
-}
-
-/// 本进程最近一次换代的观测；还没换过代就是 `None`。
-pub(crate) fn last_generation_swap() -> Option<GenerationSwapReport> {
-    coordinator_state_slot()
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .generation_swap
-        .clone()
 }
 
 pub(crate) fn record_generation_swap(report: GenerationSwapReport) {

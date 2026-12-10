@@ -38,17 +38,6 @@ fn render_vec3_chunk_sql(chunk: &[u64], vec3_map: &DashMap<u64, String>) -> Stri
     sql
 }
 
-pub async fn save_pts_to_surreal(vec3_map: &DashMap<u64, String>) -> anyhow::Result<()> {
-    if !vec3_map.is_empty() {
-        let keys = vec3_map.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
-        for chunk in keys.chunks(100) {
-            let sql = render_vec3_chunk_sql(chunk, vec3_map);
-            execute_model_write(&sql, "insert vec3 records").await?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

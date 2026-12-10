@@ -1,5 +1,5 @@
 use crate::consts::*;
-use crate::fast_model::{SEND_INST_SIZE, get_generic_type, shared};
+use crate::{fast_model::query::get_generic_type, fast_model::{SEND_INST_SIZE, shared}};
 use aios_core::RefU64;
 use aios_core::geometry::*;
 use aios_core::options::DbOption;

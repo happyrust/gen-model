@@ -7,7 +7,7 @@ use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::model_memory_store::ProjectionCommit;
+use crate::fast_model::model_memory_store::ProjectionCommit;
 
 #[derive(Serialize, Deserialize)]
 struct Artifact {

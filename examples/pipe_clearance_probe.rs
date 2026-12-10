@@ -1,6 +1,6 @@
 //! Analytic finite-cylinder references through the production surface kernel.
 //! Developer geometry evidence; does not substitute professional E3D/ISO acceptance.
-use aios_database::fast_model::surface_clearance::{
+use aios_surface_clearance::{
     LeafMesh, SurfaceClearanceOptions, surface_clearance,
 };
 use parry3d::{

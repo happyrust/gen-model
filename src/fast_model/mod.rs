@@ -19,8 +19,6 @@ pub mod historical_model;
 pub mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
 pub mod mesh_lod1;
-/// `.mesh` 写出前的共面/重合面对消、同向去重与离群碎楔清理（GitHub #369）。
-pub use aios_mesh_tessellate::mesh_coplanar_clean;
 pub(crate) mod model_artifact;
 pub mod model_db_adapter;
 pub mod room_edge_recompute;
@@ -67,21 +65,8 @@ pub mod shared;
 
 pub mod aabb_refresh;
 
-pub use aios_mesh_tessellate::libgm_discretise;
-
-pub use aios_mesh_tessellate::mesh_primitives;
-
-pub use aios_mesh_tessellate::sweep_mesh;
-
-#[cfg(test)]
-pub use aios_mesh_tessellate::mesh_assert;
-
 pub mod manifold_bool;
 pub(crate) mod manifold_types;
-
-pub use aios_mesh_tessellate::manifold_csg;
-
-pub use aios_mesh_tessellate::manifold_tessellate;
 
 pub mod room_predicate;
 
@@ -135,8 +120,6 @@ pub mod spatial_centerline;
 
 pub mod spatial_clearance;
 
-pub use aios_surface_clearance as surface_clearance;
-
 /// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
 pub mod pipe_clearance;
 /// 三维模型规则校验引擎骨架与原语（GitHub #175/#176/#177）：表驱动规则 + BRAN 拓扑链 + 房间语义。
@@ -163,12 +146,5 @@ pub mod unit_geometry_snapshot;
 /// （spec §4.14 / §4.14.1）。
 pub mod datacenter_delete_reader;
 
-use aios_core::RefU64;
-use dashmap::{DashMap, DashSet};
-use once_cell::sync::Lazy;
-use parry3d::bounding_volume::Aabb;
-pub use query::*;
-pub use resolve::*;
 
 pub const SEND_INST_SIZE: usize = 500;
-pub static EXIST_MESH_GEO_HASHES: Lazy<DashMap<String, Aabb>> = Lazy::new(DashMap::new);

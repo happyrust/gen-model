@@ -18,12 +18,12 @@ use surrealdb::engine::any::Any;
 use surrealdb::sql::Thing;
 use surrealdb::Surreal;
 
-use super::e3d_mesh_store::geometry_record_id;
-use super::model_memory_store::{
+use crate::fast_model::e3d_mesh_store::geometry_record_id;
+use crate::fast_model::model_memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectedTube, RootReceipt, manifest_hash,
     packed_refno,
 };
-use super::model_types::parse_refno;
+use crate::fast_model::model_types::parse_refno;
 use crate::model_domain::generation_root::refno_from_e3d;
 use aios_e3d_record::refno_route::refno_dbnum_of;
 
@@ -321,7 +321,7 @@ async fn load_root(db: &Surreal<Any>, root: RefNo, observed_epoch: u64) -> Resul
     for row in tubes {
         records.push(decode_tube(&row).map_err(|error| format!("durable hydrate failed: {error}"))?);
     }
-    let line_count = super::line_rows::durable_scope_line_count(db, root)
+    let line_count = crate::fast_model::line_rows::durable_scope_line_count(db, root)
         .await
         .map_err(|error| format!("durable hydrate failed: {}", public_db_error(&error)))?;
     dedupe_records(&mut records);
@@ -787,7 +787,7 @@ mod tests {
             &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
         assert_eq!(hydrate.incomplete_reason(root()), "projection incomplete");
-        assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
+        assert!(store.receipt(crate::fast_model::model_memory_store::ProjectionScope::Current, root()).is_none());
     }
 
     #[test]
@@ -822,7 +822,7 @@ mod tests {
             &[RepublishRoot { root: root(), baseline_sesno: 41, target_sesno: 42, }],
         );
         assert!(
-            store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root(), &dir),
+            store.root_projection_complete(crate::fast_model::model_memory_store::ProjectionScope::Current, root(), &dir),
             "installed root must satisfy the cheap-path precondition"
         );
         let store = ModelMemoryStore::default();
@@ -838,7 +838,7 @@ mod tests {
         );
         let reason = stale_hydrate.incomplete_reason(root());
         assert!(reason.contains("durable hydrate failed:") && reason.contains("projection epoch"), "{reason}");
-        assert!(store.receipt(super::super::model_memory_store::ProjectionScope::Current, root()).is_none());
+        assert!(store.receipt(crate::fast_model::model_memory_store::ProjectionScope::Current, root()).is_none());
     }
 
     #[test]
@@ -885,7 +885,7 @@ mod tests {
         hydrate.install_into(&store, &dir, &specs);
         for r in [outer, inner, peer] {
             assert!(
-                store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, r, &dir),
+                store.root_projection_complete(crate::fast_model::model_memory_store::ProjectionScope::Current, r, &dir),
                 "同库批量装回的根 {r} 必须全部装进内存投影，不能被前一根自己的装入抬纪元挡掉"
             );
         }
@@ -921,8 +921,8 @@ mod tests {
             ..record("mesh_a", 42)
         };
         store.commit(
-            super::super::model_memory_store::ProjectionScope::Current,
-            vec![super::super::model_memory_store::ProjectionCommit { upserts: vec![external],..Default::default() }],
+            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            vec![crate::fast_model::model_memory_store::ProjectionCommit { upserts: vec![external],..Default::default() }],
         );
         let fresh_epoch = store.commit_epoch(8000);
         assert_ne!(stale_epoch, fresh_epoch);
@@ -940,7 +940,7 @@ mod tests {
         );
         assert!(hydrate.incomplete_reason(root_a).contains("projection epoch"), "外部真实提交之前读出的陈旧镜像仍必须被拒绝");
         assert!(
-            store.root_projection_complete(super::super::model_memory_store::ProjectionScope::Current, root_b, &dir),
+            store.root_projection_complete(crate::fast_model::model_memory_store::ProjectionScope::Current, root_b, &dir),
             "外部提交之后读出的新镜像照常装入"
         );
     }
@@ -955,8 +955,8 @@ mod tests {
 
     #[tokio::test]
     async fn durable_rows_round_trip_into_a_projection_image() {
-        use super::super::model_types::transform_value;
-        use super::super::model_db_adapter::{render_records, WriteMode};
+        use crate::fast_model::model_types::transform_value;
+        use crate::fast_model::model_db_adapter::{render_records, WriteMode};
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem");
         db.use_ns("hydrate").use_db("hydrate").await.expect("ns");
@@ -1035,7 +1035,7 @@ mod tests {
             ProjectedShape::Baked => panic!("canonical row came back baked"),
         }
 
-        let line = super::super::model_memory_store::ProjectedLine {
+        let line = crate::fast_model::model_memory_store::ProjectedLine {
             record_id: "mark_24384_100".into(),
             root,
             source_refno: root,
@@ -1043,14 +1043,14 @@ mod tests {
             source_sesno: 42,
             noun: "AIDLIN".into(),
             name: None,
-            kind: super::super::e3d_mesh_store::LineKind::DraftingAid,
+            kind: crate::fast_model::e3d_mesh_store::LineKind::DraftingAid,
             line_id: "line_durable_fixture".into(),
             segment_offset: 0,
             segment_count: 1,
             world_bounds: [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
             ancestors: vec![packed_refno(root)],
         };
-        let line_sql = super::super::line_rows::render_rows(root, 42, &[line]);
+        let line_sql = crate::fast_model::line_rows::render_rows(root, 42, &[line]);
         db.query(&line_sql).await.expect("write model_line").check().expect("write model_line ok");
         let loaded_with_line = load_root(&db, root, 0).await.expect("load with line");
         assert_eq!(loaded_with_line.receipt.published_line_count, 1);

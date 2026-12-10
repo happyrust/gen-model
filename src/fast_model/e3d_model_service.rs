@@ -1319,7 +1319,7 @@ impl E3dModelService {
                 units,
                 &mut hydrate,
                 |commits| {
-                    super::model_write_behind::publish(commits)?;
+                    crate::fast_model::model_write_behind::publish(commits)?;
                     Ok(())
                 },
             )
@@ -1518,7 +1518,7 @@ impl E3dModelService {
                 &mut hydrate,
                 produce,
                 |commits| {
-                    super::model_write_behind::publish(commits)?;
+                    crate::fast_model::model_write_behind::publish(commits)?;
                     Ok(())
                 },
             )
@@ -2033,7 +2033,7 @@ impl E3dModelService {
         if total.failed == 0 || cohort_was_empty {
             // One generate_roots call is one projection cohort: an OWNER move
             // (old root cleanup + new root takeover) and a PIPE expansion
-            super::model_write_behind::publish(commits)?;
+            crate::fast_model::model_write_behind::publish(commits)?;
             for report in prepared_reports {
                 total.merge_counts(report);
             }

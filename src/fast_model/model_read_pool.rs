@@ -19,8 +19,8 @@ use crate::store_ops::model_connection::open_connection;
 use crate::store_ops::concurrency::{
     ReadLeaseGate, ReadLeasePermit, configured_read_connections as configured_connections,
 };
-use super::model_memory_store::{ModelMemoryStore, ProjectionScope};
-use super::model_record_reader::{self as reader, ModelRecord, RecordWindow, ShadowedRoots};
+use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::fast_model::model_record_reader::{self as reader, ModelRecord, RecordWindow, ShadowedRoots};
 
 /// 读连接开几条的环境变量、缺省值、上限与取值规则。定义在 [`concurrency`](super::concurrency)（并发宽度只在那里定），
 /// 这里照原来的名字转出来。

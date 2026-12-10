@@ -259,12 +259,6 @@ pub fn ensure_spatial_ready() -> anyhow::Result<()> {
 /// 显式测试装载模式（方案 §2 步骤 0）：live 夹具自己灌树、不走启动校验时调用。
 static FIXTURE_PRELOAD: AtomicBool = AtomicBool::new(false);
 
-pub fn mark_spatial_tree_fixture_preloaded() {
-    FIXTURE_PRELOAD.store(true, Ordering::SeqCst);
-    // 夹具流程不跑装载器，状态直接置 Ready，消费者门对夹具敞开。
-    set_ready_by_entries(1);
-}
-
 pub(crate) fn fixture_preload_requested() -> bool {
     FIXTURE_PRELOAD.load(Ordering::SeqCst)
 }

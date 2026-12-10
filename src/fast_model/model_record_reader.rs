@@ -10,7 +10,7 @@ use surrealdb::sql::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex;
 
-use super::model_memory_store::{ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope};
+use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope};
 
 pub async fn records_of_root(
     db: &Surreal<Any>,
@@ -920,7 +920,7 @@ mod tests {
     use glam::DMat4;
 
     use super::project_cached_window;
-    use super::super::model_memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube};
+    use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube};
 
     fn projected(shape: ProjectedShape, tube: Option<ProjectedTube>) -> ProjectedGeometry {
         ProjectedGeometry {

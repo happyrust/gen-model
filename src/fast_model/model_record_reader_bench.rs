@@ -16,7 +16,7 @@ use aios_core::RefnoEnum;
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 
-use super::model_record_reader::{
+use crate::fast_model::model_record_reader::{
     DURABLE_READ_CHUNK, ModelRecord, durable_count_sql, durable_model_records_of_root,
     durable_model_records_window, durable_records_of_root,
 };

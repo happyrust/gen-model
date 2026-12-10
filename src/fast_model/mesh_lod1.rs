@@ -23,7 +23,7 @@ use e3d_model::solid::MAX_SEGMENTS;
 use crate::fast_model::e3d_mesh_store::{
     MeshWrite, canonical_mesh_id, element_mesh, ensure_mesh_file, local_generated_mesh,
 };
-use crate::fast_model::manifold_csg::manifold_to_plant_mesh;
+use aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh;
 pub use crate::fast_model::model_types::Lod1Bake;
 
 /// 粗网格策略版本：容差、比例、门槛任一变动就 +1，目录随之换名（见 [`LOD1_DIR`]）。

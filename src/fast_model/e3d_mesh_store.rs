@@ -515,7 +515,7 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(PlantM
     match element.primitive_instance.as_ref() {
         Some(instance) => {
             let canonical = canonical_primitive_mesh(instance.key)?;
-            let mesh = crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*canonical);
+            let mesh = aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*canonical);
             let mesh_id = canonical_mesh_id(instance.key, &mesh);
             Ok((mesh, mesh_id))
         }
@@ -532,10 +532,10 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
     let mut mesh = element.parts.as_deref().map_or_else(
         || {
             let local = element.solid.transform(&dmat4_to_affine4x3(inverse_world));
-            crate::fast_model::manifold_csg::manifold_to_plant_mesh(&local)
+            aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&local)
         },
         |parts| {
-            crate::fast_model::manifold_csg::manifolds_to_transformed_plant_mesh(
+            aios_mesh_tessellate::manifold_csg::manifolds_to_transformed_plant_mesh(
                 parts,
                 inverse_world,
             )
@@ -553,7 +553,7 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
             vertex.z = 0.0;
         }
     }
-    crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
+    aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
 }
 
 #[cfg(test)]
@@ -614,7 +614,7 @@ mod tests {
 
     fn box_mesh() -> PlantMesh {
         let solid = e3d_model::primitive_instance::canonical_primitive_mesh(PrimitiveMeshKey::BoxV1).unwrap();
-        crate::fast_model::manifold_csg::manifold_to_plant_mesh(&*solid)
+        aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*solid)
     }
 
     #[test]

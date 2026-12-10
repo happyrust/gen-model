@@ -1,7 +1,7 @@
 //! Nearby BRAN roots. Implicit tubes deliberately do not enter the ordinary spatial tree (ADR-072):
 //! loaded roots contribute them from the current projection, every other BRAN from the per-BRAN
 //! tube box index (`spatial_tube_index`).
-use super::{
+use crate::fast_model::{
     model_memory_store::{ModelMemoryStore, ProjectionScope},
     model_record_reader,
     spatial_query::{

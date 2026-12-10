@@ -1,5 +1,5 @@
 use crate::store_ops::geom_error::{self, BOOL_NEG, BOOL_POS};
-use crate::fast_model::manifold_csg::{load_manifold, manifold_to_plant_mesh, subtract_negatives};
+use aios_mesh_tessellate::manifold_csg::{load_manifold, manifold_to_plant_mesh, subtract_negatives};
 use crate::fast_model::manifold_types::{CataNegGroup, GmGeoData, ManiGeoTransQuery, NegInfo};
 use aios_core::error::{init_deserialize_error, init_query_error};
 use aios_core::shape::pdms_shape::PlantMesh;
@@ -202,7 +202,7 @@ pub async fn apply_cata_neg_boolean_manifold(
                     {
                         let new_id = g.refno.hash_with_another_refno(bg[0]);
                         let final_manifold = subtract_negatives(pos_manifold, &neg_manifolds);
-                        let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                        let mesh = aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
                             manifold_to_plant_mesh(&final_manifold),
                         );
                         // 与设计路径同一条 T025 门：差集为空不落盘、不写 inst_geo，
@@ -486,7 +486,7 @@ pub async fn apply_insts_boolean_manifold_single(
                                         subtract_negatives(pos_manifold, &neg_manifolds);
                                     #[cfg(feature = "debug_model")]
                                     dbg!(final_manifold.num_tri());
-                                    let mesh = crate::fast_model::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
+                                    let mesh = aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(
                                         manifold_to_plant_mesh(&final_manifold),
                                     );
                                     // T025 / ADR-029 决策 3：空差集是失败不是结果——不写盘、
@@ -704,7 +704,7 @@ fn manifold_io_uses_the_staged_router_and_propagates_worker_failures() {
     );
     assert!(
         design.contains("subtract_negatives"),
-        "设计布尔必须走 `fast_model::manifold_csg` 适配层"
+        "设计布尔必须走 `aios_mesh_tessellate::manifold_csg` 适配层"
     );
     assert!(
         !design.contains("ManifoldRust") && !catalogue.contains("ManifoldRust"),

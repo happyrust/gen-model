@@ -13,13 +13,13 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 use tokio::time::Instant;
 
-use super::model_db_adapter::{
+use crate::fast_model::model_db_adapter::{
     ExactAckCandidate, PersistFailureKind, PersistTarget, PersistedRows, RootPersistFailure,
     persist_dbnum, persist_roots_batched_unacked,
 };
-use super::model_types::{ModelTarget, PersistMedium};
-use super::room_edge_recompute::frozen_room_calculator;
-use super::model_memory_store::{
+use crate::fast_model::model_types::{ModelTarget, PersistMedium};
+use crate::fast_model::room_edge_recompute::frozen_room_calculator;
+use crate::fast_model::model_memory_store::{
     ModelMemoryStore, OverlayRejected, ProjectionCommit, ProjectionScope, RootReceipt, packed_refno,
 };
 
@@ -1264,7 +1264,7 @@ mod tests {
     fn ack(root: RefNo, manifest: &str) -> ExactAckCandidate {
         ExactAckCandidate {
             root,
-            ack: super::super::model_memory_store::RootPublicationAck {
+            ack: crate::fast_model::model_memory_store::RootPublicationAck {
                 dbnum: root.dbno(),
                 source_sesno: 42,
                 geometry_count: 0,
@@ -1272,7 +1272,7 @@ mod tests {
                 model_target: None,
                 room_membership: false,
                 room_generation: None,
-                medium: super::super::model_db_adapter::PersistMedium::RocksDb,
+                medium: crate::fast_model::model_db_adapter::PersistMedium::RocksDb,
             },
         }
     }
@@ -1394,7 +1394,7 @@ mod tests {
     /// write-behind 登记的 durable 身份必须是**盖完的那份**——从 `commits` 里提前抄走占位值，
     #[tokio::test(start_paused = true)]
     async fn a_partial_publish_registers_the_receipt_the_store_actually_stamped() {
-        use super::super::model_memory_store::{CommitScope, ProjectedGeometry, ProjectedShape};
+        use crate::fast_model::model_memory_store::{CommitScope, ProjectedGeometry, ProjectedShape};
         let root = RefNo::new(7997, 140);
         let source = RefNo::new(7997, 141);
         let adapter = Arc::new(ScriptedPersistence::new(Vec::new()));
@@ -1508,7 +1508,7 @@ mod tests {
     async fn the_durable_row_account_reaches_health_so_a_swap_recheck_can_count_rows() {
         fn rows(upserted: usize, removed: usize, receipts: usize, commits: usize) -> PersistedRows {
             PersistedRows {
-                medium: super::super::model_db_adapter::PersistMedium::RocksDb,
+                medium: crate::fast_model::model_db_adapter::PersistMedium::RocksDb,
                 upserted,
                 removed,
                 receipts,

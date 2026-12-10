@@ -8,7 +8,7 @@ use glam::DMat4;
 use crate::model_domain::generation_root::refno_to_e3d;
 use crate::model_domain::rigid_motion::{TransformAnchor, pure_translation, translate_bounds};
 
-use super::model_memory_store::{ProjectedGeometry, packed_refno};
+use crate::fast_model::model_memory_store::{ProjectedGeometry, packed_refno};
 
 /// 记录该乘哪个 `Δ`：`ancestors` 是「自身 → 顶层」序，第一个命中锚点集的就是最近的锚点祖先
 pub fn nearest_anchor<'a>(record: &ProjectedGeometry, anchors: &'a [TransformAnchor]) -> Option<&'a TransformAnchor> {

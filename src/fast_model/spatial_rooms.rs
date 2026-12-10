@@ -531,7 +531,7 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
             Ok(Some(state)) => state.model_room_generation,
             _ => None,
         };
-        if !super::room_resident::library_room_alignment_is_current(generation.as_deref()) {
+        if !crate::fast_model::room_resident::library_room_alignment_is_current(generation.as_deref()) {
             all_current = false;
         }
     }

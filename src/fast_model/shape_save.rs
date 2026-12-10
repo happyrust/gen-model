@@ -14,7 +14,7 @@ use aios_core::types::*;
 use bevy_transform::prelude::Transform;
 use itertools::Itertools;
 
-use super::pdms_inst::{ResolvedInstMeta, mark_insts_flat_dirty, resolve_inst_meta};
+use crate::fast_model::pdms_inst::{ResolvedInstMeta, mark_insts_flat_dirty, resolve_inst_meta};
 use crate::store_ops::relate_delete::delete_inst_relate_cascade;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1439,7 +1439,7 @@ mod tests {
         assert_eq!(sql.matches("\"ptdm\":0.556").count(), 1, "{sql}");
     }
 
-    use crate::fast_model::libgm_discretise::{self, FACET_TOL_MM};
+    use aios_mesh_tessellate::libgm_discretise::{self, FACET_TOL_MM};
 
     fn dish_of(dia: f32, height_ratio: f32, prad_ratio: f32) -> aios_core::prim_geo::Dish {
         aios_core::prim_geo::Dish { pdia: dia, pheig: dia * height_ratio, prad: dia * prad_ratio, ..Default::default() }

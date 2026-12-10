@@ -41,7 +41,6 @@ use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
-use crate::fast_model::*;
 use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;

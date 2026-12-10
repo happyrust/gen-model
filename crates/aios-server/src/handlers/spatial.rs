@@ -8,7 +8,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use aios_database::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use aios_database::fast_model::{spatial_clearance, spatial_query};
+use aios_surface_clearance as surface_clearance;
 use crate::{ApiError, AppState};
 use super::*;
 
