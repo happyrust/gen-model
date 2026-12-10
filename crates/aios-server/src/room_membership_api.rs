@@ -496,7 +496,7 @@ async fn durable_settled(refno: RefnoEnum, tree: Arc<DirectTreeService>) -> Resu
     let keys: Vec<String> = roots.iter().map(|(key, _)| key.clone()).collect();
     let (current, owed) = tokio::join!(
         aios_database::fast_model::model_coverage::generation_roots_cache_current(&keys),
-        aios_database::fast_model::room_sync::room_recompute::owed_dbnums_in_scope(),
+        aios_database::fast_model::room_recompute::owed_dbnums_in_scope(),
     );
     let current = current.map_err(|error| format!("{error:#}"));
     let roots = roots
@@ -573,7 +573,7 @@ async fn read_through_answer(
     refno: RefnoEnum,
     tree: Arc<DirectTreeService>,
 ) -> Result<(Vec<Edge>, Settled)> {
-    use aios_database::fast_model::room_sync::room_read_through::{RoomNotReady, lookup_with_members};
+    use aios_database::fast_model::room_read_through::{RoomNotReady, lookup_with_members};
     match lookup_with_members(refno, tree).await {
         Ok(reply) => read_through_reply_answer(refno.refno(), &reply),
         Err(error) if error.is::<RoomNotReady>() => Ok((

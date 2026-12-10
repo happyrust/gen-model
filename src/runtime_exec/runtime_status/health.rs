@@ -679,9 +679,9 @@ where
             increment.watch_admits(dbnum)
         }),
         "bootstrap": increment.initialization_snapshot().room_bootstrap,
-        "parked": crate::fast_model::room_sync::room_reverse::parked_health(),
-        "alignment_debt": crate::fast_model::room_sync::room_recompute::alignment_debt_health().await,
-        "debt_sweep": crate::fast_model::room_sync::room_recompute::debt_sweep_health(),
+        "parked": crate::fast_model::room_reverse::parked_health(),
+        "alignment_debt": crate::fast_model::room_recompute::alignment_debt_health().await,
+        "debt_sweep": crate::fast_model::room_recompute::debt_sweep_health(),
         "reinit": crate::fast_model::room_reinit::health(),
     });
     let read_through = match within_health_budget(read_through_health).await {

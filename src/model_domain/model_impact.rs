@@ -297,7 +297,7 @@ pub const GEN_MODEL_READ_MODULES: [&str; 9] = [
     "src/fast_model/room_topology.rs",
     "src/fast_model/room_predicate.rs",
     "src/fast_model/room_resident.rs",
-    "src/fast_model/room_sync/room_read_through.rs",
+    "src/fast_model/room_read_through.rs",
     "src/model_domain/structural_connection.rs",
     "src/model_domain/cable_endpoint.rs",
     "src/fast_model/window_root_plan.rs",

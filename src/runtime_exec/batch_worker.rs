@@ -481,7 +481,7 @@ pub(crate) async fn execute_frozen_batch(
         ));
     }
     if job.db_type.eq_ignore_ascii_case("DESI") {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::fast_model::room_recompute::trigger_immediate_debt_sweep();
     }
     result
 }
@@ -878,7 +878,7 @@ impl RoomRecomputeVerdict {
     }
 }
 
-use crate::fast_model::room_sync::room_recompute::{
+use crate::fast_model::room_recompute::{
     room_recompute_uncovered, split_stuck_by_ancestry, split_unresolved_by_existence,
 };
 
@@ -1055,12 +1055,12 @@ pub(crate) fn settle_room_recompute_failures(
 pub(crate) async fn run_room_recompute(
     env: TaskEnv<'_>,
     job: &FrozenBatch,
-    request: &crate::fast_model::room_sync::room_recompute::RoomRecomputeRequest,
+    request: &crate::fast_model::room_recompute::RoomRecomputeRequest,
     task_rooms: Option<&std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> RoomRecomputeVerdict {
-    use crate::fast_model::room_sync::room_recompute::RoomRecomputeScope;
+    use crate::fast_model::room_recompute::RoomRecomputeScope;
     let verdict = match &request.scope {
         RoomRecomputeScope::WholeLibrary => {
             run_room_only_recompute(env, job, &request.reason, result, target_sesno).await
@@ -1108,7 +1108,7 @@ pub(crate) async fn run_room_recompute(
     match (&verdict, &request.scope) {
         (RoomRecomputeVerdict::Targeted(_), RoomRecomputeScope::Targeted { parked, .. }) => {
             let (consumed, left) =
-                crate::fast_model::room_sync::room_reverse::clear_consumed(job.dbnum, parked);
+                crate::fast_model::room_reverse::clear_consumed(job.dbnum, parked);
             if consumed > 0 || left > 0 {
                 println!(
                     "dbnum={} 定向房间重算成功，槽里消费过的 {consumed} 段停放物清掉，任务期间新停进来的 {left} 段留给下一个任务",
@@ -1117,7 +1117,7 @@ pub(crate) async fn run_room_recompute(
             }
         }
         (RoomRecomputeVerdict::WholeLibrary(_) | RoomRecomputeVerdict::Targeted(_), _) => {
-            let cleared = crate::fast_model::room_sync::room_reverse::clear(job.dbnum);
+            let cleared = crate::fast_model::room_reverse::clear(job.dbnum);
             if cleared > 0 {
                 println!(
                     "dbnum={} 整库房间重算成功，槽里 {cleared} 段停放物已被覆盖，清掉",
@@ -1145,15 +1145,15 @@ pub(crate) async fn run_targeted_room_recompute(
     env: TaskEnv<'_>,
     job: &FrozenBatch,
     reason: &str,
-    swaps: &[crate::fast_model::room_sync::room_recompute::PanelSwap],
-    parked: &[crate::fast_model::room_sync::room_reverse::RoomRoots],
+    swaps: &[crate::fast_model::room_recompute::PanelSwap],
+    parked: &[crate::fast_model::room_reverse::RoomRoots],
     stale_roots: &[e3d_io::refno::RefNo],
     expected_generation: Option<&str>,
     rooms: &std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>,
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> Option<RoomRecomputeVerdict> {
-    use crate::fast_model::room_sync::room_recompute::{
+    use crate::fast_model::room_recompute::{
         TargetedRecomputeOutcome, recompute_targeted_for_library,
     };
     let dbnum = job.dbnum;
@@ -1464,16 +1464,16 @@ pub(crate) async fn execute_model_only_body(
     // 同一份读数也给定向准入（库上是不是上一代，`room_recompute::scope_for_task`）。常驻代号取冻好的那台
     // （H1，2026-09-19）：准入链的终点与收尾定向重算用的计算器必须是同一台，不再另读一次生命周期。
     let alignment =
-        crate::fast_model::room_sync::room_recompute::durable_alignment(job.dbnum, rooms.generation())
+        crate::fast_model::room_recompute::durable_alignment(job.dbnum, rooms.generation())
             .await;
     // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链。
     let parked =
-        crate::fast_model::room_sync::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
+        crate::fast_model::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
     // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::fast_model::room_sync::room_recompute::swaps_for_task(alignment.as_ref());
+    let swaps = crate::fast_model::room_recompute::swaps_for_task(alignment.as_ref());
     // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
     let acked =
-        crate::fast_model::room_sync::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
+        crate::fast_model::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
 
     registry.set_stage(&job.task_id, "pre_generation");
     let mut failed = false;
@@ -1580,7 +1580,7 @@ pub(crate) async fn execute_model_only_body(
     let room_recompute = if failed || whole_library_model_only(job) {
         None
     } else {
-        crate::fast_model::room_sync::room_recompute::request_for_task(
+        crate::fast_model::room_recompute::request_for_task(
             &side_actions,
             Some(&room_reference),
             alignment.as_ref(),
@@ -2084,19 +2084,19 @@ pub(crate) async fn execute_frozen_batch_body(
     // = 这个库欠一次整库重算。前两条触发的原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐都会把它丢掉；
     registry.set_stage(&job.task_id, "room_alignment");
     let alignment = if room_half {
-        crate::fast_model::room_sync::room_recompute::durable_alignment(job.dbnum, rooms.generation())
+        crate::fast_model::room_recompute::durable_alignment(job.dbnum, rooms.generation())
             .await
     } else {
         None
     };
     // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链（`alignment` 为 `None` 时不动槽）。
     let parked =
-        crate::fast_model::room_sync::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
+        crate::fast_model::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
     // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::fast_model::room_sync::room_recompute::swaps_for_task(alignment.as_ref());
+    let swaps = crate::fast_model::room_recompute::swaps_for_task(alignment.as_ref());
     // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
     let acked =
-        crate::fast_model::room_sync::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
+        crate::fast_model::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
 
     // SYST 数据落库后：MDB / CURD 就在这个库里，本期执行范围可能刚被它撑宽。先重读 SYS 里的
     // MDB 声明、按新声明重做成员绑定（ADR-085 D2：读成功才换，失败留旧并写进本批回执），再让
@@ -2273,7 +2273,7 @@ pub(crate) async fn execute_frozen_batch_body(
     let room_recompute = if defer_model_phase || settlement_failed {
         None
     } else {
-        crate::fast_model::room_sync::room_recompute::request_for_task(
+        crate::fast_model::room_recompute::request_for_task(
             &side_actions,
             room_reference.as_ref(),
             alignment.as_ref(),

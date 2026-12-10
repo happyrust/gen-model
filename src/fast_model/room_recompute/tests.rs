@@ -805,7 +805,7 @@ fn function_body<'a>(source: &'a str, start: &str) -> &'a str {
 #[test]
 fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_end() {
     let body = function_body(
-        include_str!("../../window_root_plan.rs"),
+        include_str!("../window_root_plan.rs"),
         "pub(crate) async fn build_model_update_plan_from_window(",
     );
     assert!(
@@ -816,15 +816,15 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     );
     assert!(body.contains("room_only_work_item("), "排 RoomOnly 工作项");
     let worker = concat!(
-        include_str!("../../../runtime_exec/task_context.rs"),
+        include_str!("../../runtime_exec/task_context.rs"),
         "\n",
-        include_str!("../../../runtime_exec/increment_host.rs"),
+        include_str!("../../runtime_exec/increment_host.rs"),
         "\n",
-        include_str!("../../../../crates/aios-increment/src/failure.rs"),
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+        include_str!("../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker.rs"),
+        include_str!("../../runtime_exec/batch_worker.rs"),
     );
     let executor = worker
         .split_once("async fn execute_frozen_batch_body(")
@@ -912,7 +912,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
             && tail.contains("RoomRecomputeVerdict::rooms_ok"),
         "收尾要分开问两句：算齐了没有（水位）、覆盖整库了没有、对齐到哪一代（对齐代号）: {tail}"
     );
-    let manual = include_str!("../../../runtime_exec/manual_update.rs");
+    let manual = include_str!("../../runtime_exec/manual_update.rs");
     assert!(manual.contains("&& !item.action.is_room_recalc()"), "side_actions 的过滤只拦 RoomRecalc*，RoomOnly 经它交给任务");
 }
 
@@ -1468,15 +1468,15 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
 fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_lookup_cannot_answer()
  {
     let worker = concat!(
-        include_str!("../../../runtime_exec/task_context.rs"),
+        include_str!("../../runtime_exec/task_context.rs"),
         "\n",
-        include_str!("../../../runtime_exec/increment_host.rs"),
+        include_str!("../../runtime_exec/increment_host.rs"),
         "\n",
-        include_str!("../../../../crates/aios-increment/src/failure.rs"),
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+        include_str!("../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker.rs"),
+        include_str!("../../runtime_exec/batch_worker.rs"),
     );
     let dispatch = function_body(worker, "async fn run_room_recompute(");
     assert!(
@@ -1597,7 +1597,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         "链上每一块 recalc 面板自己的拓扑边随面板级语句一起写: {targeted}"
     );
     let adapter = function_body(
-        include_str!("../../room_edge_recompute.rs"),
+        include_str!("../room_edge_recompute.rs"),
         "pub async fn recompute_dbnum_room_edges(",
     );
     assert!(
@@ -1645,15 +1645,15 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
 fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_projection() {
     let recompute = function_body(
         concat!(
-        include_str!("../../../runtime_exec/task_context.rs"),
+        include_str!("../../runtime_exec/task_context.rs"),
         "\n",
-        include_str!("../../../runtime_exec/increment_host.rs"),
+        include_str!("../../runtime_exec/increment_host.rs"),
         "\n",
-        include_str!("../../../../crates/aios-increment/src/failure.rs"),
+        include_str!("../../../crates/aios-increment/src/failure.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker/runner.rs"),
+        include_str!("../../runtime_exec/batch_worker/runner.rs"),
         "\n",
-        include_str!("../../../runtime_exec/batch_worker.rs"),
+        include_str!("../../runtime_exec/batch_worker.rs"),
     ),
         "async fn run_room_only_recompute(",
     );
@@ -1675,7 +1675,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
             && !production.contains("fn rearm_library("),
         "去重表已退役，本模块不该再定义它"
     );
-    let adapter = include_str!("../../room_edge_recompute.rs");
+    let adapter = include_str!("../room_edge_recompute.rs");
     let body = adapter.split_once("pub async fn recompute_dbnum_room_edges(").expect("recompute_dbnum_room_edges").1;
     let body = &body[..body
         .find("\n}\r\n")

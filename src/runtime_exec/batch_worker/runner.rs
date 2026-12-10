@@ -54,7 +54,7 @@ pub struct DataBatchTaskResult {
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
-    pub room_recompute: Option<crate::fast_model::room_sync::room_recompute::RoomRecomputeRequest>,
+    pub room_recompute: Option<crate::fast_model::room_recompute::RoomRecomputeRequest>,
     /// 模型半边开工前对齐（ADR-073 D12）**之后**记下的常驻房间代号——整库重排的 ModelOnly 收尾盖
     /// `model_room_generation` 时拿它与此刻比（审核 P2-3）：不等 = 任务中途换过代，各批根的边不是同一代
     /// 算的，那一格 `Untouched`。只有 ModelOnly 执行体填；取不到（开关关 / `Blocked`）是 `None`。不进回执。

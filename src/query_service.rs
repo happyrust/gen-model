@@ -671,10 +671,10 @@ impl QueryService {
                 .get()
                 .await
                 .map_err(|error| QueryError::new("SOURCE_UNAVAILABLE", error))?;
-            return crate::fast_model::room_sync::room_read_through::lookup(refno, tree)
+            return crate::fast_model::room_read_through::lookup(refno, tree)
                 .await
                 .map_err(|error| {
-                    if error.is::<crate::fast_model::room_sync::room_read_through::RoomNotReady>() {
+                    if error.is::<crate::fast_model::room_read_through::RoomNotReady>() {
                         QueryError::new("UPDATING", error)
                     } else {
                         room_source_error(error, &refno)

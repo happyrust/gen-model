@@ -14,7 +14,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use crate::store_ops::dbnum_state::{self, escape_surql_str};
-use crate::fast_model::room_sync::room_recompute::{self, LibraryRoomRecompute};
+use crate::fast_model::room_recompute::{self, LibraryRoomRecompute};
 use crate::fast_model::room_load::RoomLoadSummary;
 use crate::fast_model::room_resident::{
     ForgottenRooms, ResidentBuildError, ResidentRoomModel, RoomUpdateRecord, StartupInitOutcome,
@@ -1415,7 +1415,7 @@ pub struct InProcessInvalidation {
 pub fn invalidate_in_process() -> InProcessInvalidation {
     let group_generations = crate::fast_model::room_topology::clear_group_cache();
     let rooms = crate::fast_model::room_resident::forget_installed_models();
-    let parked_reverse = crate::fast_model::room_sync::room_reverse::clear_all();
+    let parked_reverse = crate::fast_model::room_reverse::clear_all();
     crate::fast_model::room_anchor_sync::invalidate_synced_generation();
     crate::fast_model::room_resident::record_room_update_record(None);
     InProcessInvalidation {
@@ -1468,7 +1468,7 @@ pub(crate) async fn count_room_rows_on(db: &Surreal<Any>) -> RowsAfter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fast_model::room_sync::room_recompute::LibraryRecomputeNumbers;
+    use crate::fast_model::room_recompute::LibraryRecomputeNumbers;
     use crate::fast_model::room_load::{
         FailedPanel, GroupLoadCounts, PanelLoadCounts, RoomFunnel, RoomLoadPolicy, RoomRule,
     };
@@ -3222,7 +3222,7 @@ mod tests {
             .find("if crate::fast_model::room_reinit::complete_at_startup(outcome).await {")
             .expect("启动房间检查要先问一句要不要补齐");
         let fallback_call = entry
-            .find("crate::fast_model::room_sync::room_recompute::run_startup_room_check(")
+            .find("crate::fast_model::room_recompute::run_startup_room_check(")
             .expect("没有需要补齐的回执时再进逐库启动检查");
         assert!(call < fallback_call, "补齐排在启动房间检查的最前面");
         assert!(
@@ -3236,7 +3236,7 @@ mod tests {
             "启动段必须经过 room::lifecycle 协调启动检查"
         );
 
-        let room_recompute = production_part(include_str!("room_sync/room_recompute.rs"));
+        let room_recompute = production_part(include_str!("room_recompute.rs"));
         let startup = function_text(
             room_recompute,
             "pub(crate) async fn run_startup_room_check(",

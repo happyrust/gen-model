@@ -11,5 +11,5 @@ pub async fn check_and_init_rooms_at_startup(
     if crate::fast_model::room_reinit::complete_at_startup(outcome).await {
         return;
     }
-    crate::fast_model::room_sync::room_recompute::run_startup_room_check(outcome, increment).await;
+    crate::fast_model::room_recompute::run_startup_room_check(outcome, increment).await;
 }

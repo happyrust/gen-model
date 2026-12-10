@@ -12,7 +12,7 @@ use crate::fast_model::room_reinit::{
     self as reinit, ClearCounts, RecordSettle, ReinitRun, ReinitStage,
 };
 use crate::fast_model::room_resident::{self as resident, RebuildTicket, ResidentInputs};
-use crate::fast_model::room_sync::room_recompute;
+use crate::fast_model::room_recompute;
 use crate::runtime_exec::increment_host::IncrementHost;
 use crate::store_ops::dbnum_state;
 
@@ -275,7 +275,7 @@ pub async fn run_rooms_rebuild(
         resident::note_recompute_dbnum_done();
     }
     if all_ok {
-        if crate::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(
+        if crate::fast_model::room_recompute::refresh_room_update_record_with_model(
             &outcome.model,
             &std::collections::BTreeSet::new(),
             None,

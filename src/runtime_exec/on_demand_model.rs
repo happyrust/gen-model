@@ -1152,7 +1152,7 @@ async fn align_room_reference_before_generate(root: RefnoEnum) {
             ..
         }
     ) {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::fast_model::room_recompute::trigger_immediate_debt_sweep();
     }
 }
 

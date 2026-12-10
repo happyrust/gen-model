@@ -1611,7 +1611,7 @@ async fn initialize_startup_room_dbnums(mgr: &Arc<AiosDBManager>) -> String {
     }
 
     crate::fast_model::room_anchor_sync::sync_room_anchors_best_effort(&model).await;
-    let _ = crate::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(
+    let _ = crate::fast_model::room_recompute::refresh_room_update_record_with_model(
         &model,
         &unchecked,
         None,

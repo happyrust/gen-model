@@ -632,7 +632,7 @@ async fn serve_with_ready(
     // 房间欠账清扫器（issue #153）：就绪后按 tick 补「没新会话就一直不更新」的那批库。
     // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
-    aios_database::fast_model::room_sync::room_recompute::ensure_debt_sweep_started(Arc::clone(
+    aios_database::fast_model::room_recompute::ensure_debt_sweep_started(Arc::clone(
         &state.increment,
     ));
 
