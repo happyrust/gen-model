@@ -139,6 +139,33 @@ pub fn manifold_to_plant_mesh(solid: &Manifold) -> PlantMesh {
     PlantMesh { indices, vertices, normals, wire_vertices: vec![], aabb: Some(aabb), }
 }
 
+/// Direct world-space AABB from a `Manifold`'s precomputed `f64` bounds projected to `f32`.
+/// Matches `manifold_to_plant_mesh(solid).aabb` without exporting mesh buffers or smoothing normals.
+pub fn manifold_world_aabb(solid: &Manifold) -> Option<Aabb> {
+    let bb = solid.bounding_box()?;
+    let (lo, hi) = (bb.min(), bb.max());
+    let mut aabb = Aabb::new_invalid();
+    aabb.take_point(Point::new(lo[0] as f32, lo[1] as f32, lo[2] as f32));
+    aabb.take_point(Point::new(hi[0] as f32, hi[1] as f32, hi[2] as f32));
+    Some(aabb)
+}
+
+/// Combined world-space AABB across independent display parts without exporting mesh buffers
+/// or smoothing normals.
+pub fn manifolds_world_aabb(solids: &[Manifold]) -> Option<Aabb> {
+    let mut aabb = Aabb::new_invalid();
+    let mut any = false;
+    for solid in solids {
+        let Some(part) = manifold_world_aabb(solid) else {
+            continue;
+        };
+        aabb.take_point(part.mins);
+        aabb.take_point(part.maxs);
+        any = true;
+    }
+    any.then_some(aabb)
+}
+
 /// Convert and concatenate independent display parts without a boolean union.
 pub fn manifolds_to_plant_mesh(solids: &[Manifold]) -> PlantMesh {
     manifolds_to_transformed_plant_mesh(solids, DMat4::IDENTITY)
@@ -414,5 +441,98 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "绕过 e3d_model::csg 直接用 CSG 内核：{offenders:?}");
+    }
+
+    fn assert_aabb_bits_eq(actual: Option<Aabb>, expected: Option<Aabb>, label: &str) {
+        match (actual, expected) {
+            (None, None) => {}
+            (Some(a), Some(e)) => {
+                assert_eq!(
+                    [a.mins.x.to_bits(), a.mins.y.to_bits(), a.mins.z.to_bits()],
+                    [e.mins.x.to_bits(), e.mins.y.to_bits(), e.mins.z.to_bits()],
+                    "{label}: mins mismatch ({:?} vs {:?})",
+                    a.mins,
+                    e.mins
+                );
+                assert_eq!(
+                    [a.maxs.x.to_bits(), a.maxs.y.to_bits(), a.maxs.z.to_bits()],
+                    [e.maxs.x.to_bits(), e.maxs.y.to_bits(), e.maxs.z.to_bits()],
+                    "{label}: maxs mismatch ({:?} vs {:?})",
+                    a.maxs,
+                    e.maxs
+                );
+            }
+            (a, e) => panic!("{label}: option mismatch ({a:?} vs {e:?})"),
+        }
+    }
+
+    #[test]
+    fn manifold_world_aabb_matches_plant_mesh_aabb_bit_for_bit() {
+        let rotated_scaled = Manifold::cube(17.3, 42.7, 9.1, true).transform(&dmat4_to_affine4x3(
+            DMat4::from_translation(DVec3::new(-123_456.789, 54_321.125, -8_888.5))
+                * DMat4::from_rotation_x(0.41)
+                * DMat4::from_rotation_y(-1.13)
+                * DMat4::from_rotation_z(2.27)
+                * DMat4::from_scale(DVec3::new(1.5, 0.75, 2.25)),
+        ));
+        let boolean_cut = subtract_negatives(
+            Manifold::cube(200.0, 100.0, 200.0, true),
+            &[Manifold::cube(80.0, 109.99, 80.0, true).transform(&dmat4_to_affine4x3(
+                DMat4::from_translation(DVec3::new(12.5, -5.005, -25.0)),
+            ))],
+        );
+        let extruded = Manifold::extrude(
+            &e3d_model::csg::CrossSection::from_polygons(&[vec![
+                [-100.0, 0.0],
+                [-100.0, -350.0],
+                [-3.59, -350.0],
+                [-62.0, -175.0],
+                [-3.59, 0.0],
+            ]]),
+            15.25,
+        );
+        let cases = [
+            ("empty", Manifold::empty()),
+            ("cube", Manifold::cube(20.0, 30.0, 40.0, true)),
+            ("sphere", Manifold::sphere(12.345, 32)),
+            ("rotated_scaled", rotated_scaled),
+            ("boolean_cut", boolean_cut),
+            ("extruded", extruded),
+        ];
+        for (label, solid) in cases {
+            assert_aabb_bits_eq(
+                manifold_world_aabb(&solid),
+                manifold_to_plant_mesh(&solid).aabb,
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn manifolds_world_aabb_matches_plant_mesh_aabb_bit_for_bit() {
+        let part_a = Manifold::cube(20.0, 15.0, 10.0, true).transform(&dmat4_to_affine4x3(
+            DMat4::from_translation(DVec3::new(-50.25, 10.5, 300.75))
+                * DMat4::from_rotation_z(0.6),
+        ));
+        let part_b = Manifold::sphere(18.0, 24).transform(&dmat4_to_affine4x3(
+            DMat4::from_translation(DVec3::new(120.0, -80.125, -45.0)),
+        ));
+
+        assert_aabb_bits_eq(
+            manifolds_world_aabb(&[]),
+            manifolds_to_plant_mesh(&[]).aabb,
+            "empty_slice",
+        );
+        assert_aabb_bits_eq(
+            manifolds_world_aabb(&[Manifold::empty(), Manifold::empty()]),
+            manifolds_to_plant_mesh(&[Manifold::empty(), Manifold::empty()]).aabb,
+            "all_empty_parts",
+        );
+        let mixed = [Manifold::empty(), part_a, Manifold::empty(), part_b];
+        assert_aabb_bits_eq(
+            manifolds_world_aabb(&mixed),
+            manifolds_to_plant_mesh(&mixed).aabb,
+            "mixed_parts_with_empty",
+        );
     }
 }

@@ -132,11 +132,14 @@ pub(crate) fn bake_element(
 ) -> anyhow::Result<BakedElement> {
     let bounds_probe = crate::bench_probe::span("bake.world_bounds");
     let world_bounds = {
-        let world_mesh = element.parts.as_deref().map_or_else(
-            || aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&element.solid),
-            aios_mesh_tessellate::manifold_csg::manifolds_to_plant_mesh,
-        );
-        let aabb = world_mesh.aabb.context("world PlantMesh missing AABB")?;
+        let aabb = element
+            .parts
+            .as_deref()
+            .map_or_else(
+                || aios_mesh_tessellate::manifold_csg::manifold_world_aabb(&element.solid),
+                aios_mesh_tessellate::manifold_csg::manifolds_world_aabb,
+            )
+            .context("world PlantMesh missing AABB")?;
         [point3(&aabb.mins), point3(&aabb.maxs)]
     };
     drop(bounds_probe);
