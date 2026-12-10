@@ -66,7 +66,10 @@ mod unit_publish_cascade_target_tests;
 mod window_plan;
 mod input_cache;
 mod delta_publish;
-pub use window_plan::{ModelFileTarget, ModelTarget, RigidMotionReport, RigidMotionUnit, UnitDelta, UnitPublishReport, UnitPublishUnit};
+pub use window_plan::{
+    ModelFileTarget, ModelTarget, RigidMotionReport, RigidMotionUnit, UnitDelta, UnitPublishReport,
+    UnitPublishUnit, WindowPlanCacheStats, window_plan_cache_stats,
+};
 pub use input_cache::{GenerationInputCacheLimits, GenerationInputFootprint, forget_all_cached_db_handles, generation_input_cache_footprint, generation_input_cache_limits, historical_input_stats};
 pub use delta_publish::{BakedElement, BakedLineEntry, BakedSnapshot, apply_geometry_delta, parse_refno};
 #[allow(unused_imports)]

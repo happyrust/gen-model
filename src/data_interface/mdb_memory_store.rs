@@ -400,6 +400,12 @@ pub fn get(project: &str, mdb: &str) -> Option<Arc<MdbMemoryStore>> {
         .map(|(_, _, store)| store.clone())
 }
 
+/// 汇总已装载 MDB 骨架的元素总数；持写锁争用时返回 `None`。
+pub fn resident_element_count() -> Option<usize> {
+    let cache = registry().try_read().ok()?;
+    Some(cache.iter().map(|(_, _, store)| store.stats().elements).sum())
+}
+
 /// 预热过就拿现成的，没预热过就现建一份并登记。
 pub fn ensure(project: &str, mdb: &str) -> anyhow::Result<Arc<MdbMemoryStore>> {
     if let Some(hit) = get(project, mdb) {

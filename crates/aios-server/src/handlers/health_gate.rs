@@ -105,6 +105,28 @@ pub(crate) fn model_cache_health(store_reachable: bool) -> Value {
     health["idle_release"] = json!(aios_database::fast_model::model_idle_release::snapshot());
     // 实时历史几何（spec `model-version-timeline-scrub`）：结果缓存、并发闸与历史输入缓存三项。
     health["realtime_history"] = realtime_history_health();
+    let (working_set_bytes, commit_bytes) =
+        aios_database::process_diagnostics::process_memory();
+    health["process_memory"] = json!({
+        "working_set_mb": working_set_bytes >> 20,
+        "commit_mb": commit_bytes >> 20,
+    });
+    health["mdb_read_store"] =
+        json!(aios_database::data_interface::mdb_read_store::all_cache_stats());
+    health["cata_closure_cache"] =
+        json!(aios_database::data_interface::cata_closure_cache::health_stats());
+    health["window_plan_cache"] =
+        json!(aios_database::fast_model::e3d_model_service::window_plan_cache_stats());
+    health["resident_rooms"] =
+        json!(aios_database::fast_model::room_resident::resident_memory_stats());
+    health["aabb_tree_entries"] = json!(
+        aios_core::room::room::GLOBAL_AABB_TREE
+            .try_read()
+            .ok()
+            .map(|tree| tree.size())
+    );
+    health["mdb_memory_store_elements"] =
+        json!(aios_database::data_interface::mdb_memory_store::resident_element_count());
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
         json!(aios_database::options::store_mode().is_durable() && !store_reachable);

@@ -318,6 +318,15 @@ async fn forgetting_all_rooms_drops_both_forms_both_generations_the_meshes_and_t
     let first = rooms.install(model_of(groups(), vec![], rooms.mesh_cache()));
     assert!(first.diff.is_none() && first.panels.is_none(), "清过之后装的是第一代");
     assert!(rooms.swap_segments().is_empty());
+
+    let stats = rooms.memory_stats().expect("本地常驻房间内存统计可读");
+    assert_eq!(stats.models, 1);
+    drop(rooms);
+    let _write = resident_rooms().write().unwrap();
+    assert!(
+        resident_memory_stats().is_none(),
+        "写锁持有期间非阻塞常驻内存统计应返回 None"
+    );
 }
 
 /// 与「重新初始化房间模型」互斥（Spec 036 S0）：开工前对齐入口那一道 `Loading` 查在等锁之前，等锁期间

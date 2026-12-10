@@ -458,6 +458,28 @@ pub(crate) fn window_plan_cache() -> &'static std::sync::Mutex<WindowPlanCache> 
     WINDOW_PLAN_CACHE.get_or_init(|| std::sync::Mutex::new(WindowPlanCache::new()))
 }
 
+/// `/health.model_cache.window_plan_cache` 的非阻塞快照。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct WindowPlanCacheStats {
+    pub entries: usize,
+    pub capacity: usize,
+}
+
+/// 非阻塞读取窗口计划缓存条数；未初始化返回 0 条，持锁争用时返回 `None`。
+pub fn window_plan_cache_stats() -> Option<WindowPlanCacheStats> {
+    let Some(lock) = WINDOW_PLAN_CACHE.get() else {
+        return Some(WindowPlanCacheStats {
+            entries: 0,
+            capacity: WindowPlanCache::CAPACITY,
+        });
+    };
+    let guard = lock.try_lock().ok()?;
+    Some(WindowPlanCacheStats {
+        entries: guard.len(),
+        capacity: WindowPlanCache::CAPACITY,
+    })
+}
+
 /// 一窗计划折成缓存的载荷：分域键在这里与 `plan_update` 的产出绑定，规划器与执行体兜底路径
 pub(crate) fn window_plan_sets(
     dbnum: u32,

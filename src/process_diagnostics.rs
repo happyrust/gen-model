@@ -201,7 +201,7 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
 }
 
 /// `(working set, private commit)` in bytes; zeros where the platform query is not wired.
-pub(crate) fn process_memory() -> (usize, usize) {
+pub fn process_memory() -> (usize, usize) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
