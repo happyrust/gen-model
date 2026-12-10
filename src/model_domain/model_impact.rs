@@ -1774,10 +1774,10 @@ mod tests {
     }
 
     fn strip_test_module(source: &str) -> &str {
-        match source.find("#[cfg(test)]") {
-            Some(cut) => &source[..cut],
-            None => source,
-        }
+        let cut = source.match_indices("#[cfg(test)]").find_map(|(at, attr)| {
+            source[at + attr.len()..].trim_start().starts_with("mod ").then_some(at)
+        });
+        cut.map_or(source, |cut| &source[..cut])
     }
 
     fn uppercase_literals(source: &str, out: &mut BTreeSet<String>) {
