@@ -440,9 +440,6 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         changes.extend(chunk_changes);
     }
 
-    // aabb 一到位，行才够格进 insts_flat 清扫（谓词含 `aabb.d != none`）：置脏，
-    crate::fast_model::pdms_inst::mark_insts_flat_dirty();
-
     Ok(changes)
 }
 

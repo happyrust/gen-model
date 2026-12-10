@@ -847,7 +847,7 @@ pub fn validate_and_report_startup_options(watch_notice: Option<String>) -> anyh
     Ok(geometry_workers)
 }
 
-/// 写前存储准备：自定义函数自检、dbnum 增量水位存储兼容检查、退役事件清理及 `inst_relate` 索引回填。
+/// 写前存储准备：自定义函数自检、dbnum 增量水位存储兼容检查、退役事件清理及 `inst_relate` 索引。
 pub async fn prepare_store_for_mutations(protected: &[u32]) -> anyhow::Result<usize> {
     crate::runtime_exec::increment_pipeline::selfcheck_surreal_functions()
         .await?;
@@ -857,9 +857,6 @@ pub async fn prepare_store_for_mutations(protected: &[u32]) -> anyhow::Result<us
     retire_dbnum_event().await?;
     if let Err(e) = crate::fast_model::pdms_inst::init_inst_relate_indices().await {
         eprintln!("初始化inst_relate索引失败: {}", e);
-    }
-    if let Err(e) = crate::fast_model::pdms_inst::backfill_inst_relate_anc().await {
-        eprintln!("inst_relate anc/dbnum 回填失败（下次启动重试）: {}", e);
     }
     Ok(migrated)
 }
@@ -994,21 +991,6 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");
-    let stage = startup_step_begin("inst-flat-sweep", "inst_relate 平表副本清扫（幂等）");
-    if let Err(e) = crate::fast_model::pdms_inst::sweep_inst_relate_flat(&increment).await {
-        eprintln!("inst_relate 平表副本清扫失败（下次启动重试）: {}", e);
-    }
-    startup_step_done("inst-flat-sweep", stage, "");
-    let stage = startup_step_begin(
-        "flat-regression-probe",
-        "布尔平表老格式再现探针（迁移标记后仍有不符行才报）",
-    );
-    if let Err(e) =
-        crate::fast_model::pdms_inst::probe_booled_flat_regression_after_migration(&increment).await
-    {
-        eprintln!("布尔平表老格式再现探针失败（下次启动再探）: {}", e);
-    }
-    startup_step_done("flat-regression-probe", stage, "");
     println!(
         "启动预加载与自愈维护全部完成，总耗时 {}",
         fmt_elapsed(preload_started.elapsed())

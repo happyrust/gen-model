@@ -1,6 +1,5 @@
 use bevy_transform::components::Transform;
 use glam::Vec3;
-pub use aios_rvm_check::surface_distance::*;
 use parry3d::bounding_volume::*;
 use parry3d::math::*;
 use std::f32::consts::FRAC_PI_2;

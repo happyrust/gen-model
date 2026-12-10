@@ -260,6 +260,7 @@ dependencies = [
  "aios-database",
  "aios-e3d-record",
  "aios-increment",
+ "aios-rvm-check",
  "aios-workspace-hack",
  "aios_core",
  "anyhow",

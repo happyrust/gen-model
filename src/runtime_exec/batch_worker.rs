@@ -3637,16 +3637,6 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     if wakes_immediately(outcome) {
         mgr.increment.wake();
     }
-
-    // inst_relate 平表副本清扫（P4 写时物化）：生成/刷新过才扫（脏位门控），
-    // 唯一现场求值的 insts 子查询收口在持久层非 journal 路径。窗口写回在
-    match crate::fast_model::pdms_inst::sweep_inst_relate_flat_if_dirty(&mgr.increment).await {
-        Ok(0) => {}
-        Ok(swept) => println!("inst_relate 平表副本清扫：补 {swept} 行"),
-        Err(error) => {
-            println!("inst_relate 平表副本清扫失败（保留脏位，下一轮重试）: {error:#}")
-        }
-    }
 }
 
 /// 一个空闲轮消化完这一页之后的处置。

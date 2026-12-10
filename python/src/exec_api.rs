@@ -287,20 +287,13 @@ pub fn full_init(
             //     任务的计划只在内存，库里没有跨进程的调度账本可清；崩溃残留的出路是
             //     服务启动水化段的写入标记回退（`dbnum_write_state`），不归绑定管。
 
-            // 3. 与 run_cli 同款：写前存储自检、增量水位表兼容检查、退役事件与 inst_relate 索引/回填。
+            // 3. 与 run_cli 同款：写前存储自检、增量水位表兼容检查、退役事件与 inst_relate 索引。
             aios_database::prepare_store_for_mutations(&[])
                 .await
                 .context("写前存储准备失败")?;
 
             // 先构建进程级 manager（监控目录解析 + IncrementHost，与房间模型无关）。
             let mgr = crate::db_api::manager().await?;
-
-            // 4. inst_relate 平表副本清扫（run_cli 同款：失败不阻断，出声）。
-            if let Err(error) =
-                aios_database::fast_model::pdms_inst::sweep_inst_relate_flat(&mgr.increment).await
-            {
-                eprintln!("inst_relate 平表副本清扫失败: {error}");
-            }
 
             // 4b. 恢复持久化队列暂停标志（与 run_cli 同口径：失败只告警不阻断）。
             match mgr.increment.restore_persisted_pause().await {
@@ -2501,8 +2494,8 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                 if inst_refnos.is_empty() {
                     // 空结果分两种，必须说得出是哪种（plant-ui P3 同款纪律：anc 未
                     // 回填响亮失败带自愈指引，不静默降级）。存量行 anc 未回填的库上
-                    // 子树收集会漏行；gen-model 启动序列的 backfill_inst_relate_anc
-                    // 幂等自愈，只连库不启服务的调试进程才看得到未回填态。探针与
+                    // 子树收集会漏行；这类行只出在没迁移过的老库上，gen-model 不再回填，
+                    // 重新生成时新写入的行自带 anc。探针与
                     // rs-core `inst_relate_anc_ready` 同口径（LIMIT 1，全回填库扫
                     // 不到即通过；只在空结果分支付这一次扫描成本）。
                     let unfilled = crate::db_api::take_json(
@@ -2513,8 +2506,8 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                     .await?;
                     if unfilled.as_array().is_some_and(|rows| !rows.is_empty()) {
                         anyhow::bail!(
-                            "库里还有 anc 未回填的 inst_relate 行，子树收集不可信——\
-                             先启动一次 gen-model（启动回填幂等自愈）再导"
+                            "库里还有 anc 未回填的 inst_relate 行（没迁移过的老库），子树收集不可信——\
+                             这类行不再自动回填，先重新生成该库的模型再导"
                         );
                     }
                     anyhow::bail!(
