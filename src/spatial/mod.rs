@@ -1,4 +1,4 @@
-//! 空间查询、校核与派生计算：AABB 树与变换、空间状态与查询、净距、规则校验、PBS 重建、设备与分支派生、AABB / 变换落库。
+//! 空间查询、校核与派生计算。
 
 pub mod aabb_transform;
 pub mod aabb_refresh;

@@ -223,7 +223,6 @@ def check_workspace_hack_invariants() -> None:
                 )
 
 
-# The four model-side domains name each other (room <-> model and friends), so they share one rank.
 DOMAIN_GROUP = ("model", "room", "spatial", "history")
 LAYERS = ("e3d_direct", "store_ops", "model_domain", DOMAIN_GROUP, "runtime_exec")  # low to high
 
@@ -476,7 +475,6 @@ def _inline_mod_ranges(code: str) -> list[tuple[int, int]]:
 
 
 def _layer_submodule_edges(layer: str, target: str = "") -> tuple[set[str], dict[str, set[str]]]:
-    """Edges from production submodules of `layer` to submodules of `target` (default: the same layer)."""
     target = target or layer
     ldir = REPO_ROOT / "src" / layer
 

@@ -2494,8 +2494,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                 if inst_refnos.is_empty() {
                     // 空结果分两种，必须说得出是哪种（plant-ui P3 同款纪律：anc 未
                     // 回填响亮失败带自愈指引，不静默降级）。存量行 anc 未回填的库上
-                    // 子树收集会漏行；这类行只出在没迁移过的老库上，gen-model 不再回填，
-                    // 重新生成时新写入的行自带 anc。探针与
+                    // 子树收集会漏行。探针与
                     // rs-core `inst_relate_anc_ready` 同口径（LIMIT 1，全回填库扫
                     // 不到即通过；只在空结果分支付这一次扫描成本）。
                     let unfilled = crate::db_api::take_json(
