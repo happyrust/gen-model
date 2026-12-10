@@ -263,7 +263,6 @@
 ],
 "gen_model":{
 "files":[
-"src/fast_model/cata_model.rs",
 "src/fast_model/room_model.rs",
 "src/fast_model/room_topology.rs",
 "src/fast_model/room_predicate.rs",
@@ -281,7 +280,6 @@
 "ENDREF",
 "JOIE",
 "JOIS",
-"PARA",
 "PFRE",
 "ROUTND",
 "STAREF"

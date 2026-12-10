@@ -1,7 +1,6 @@
 //! 全局几何并发闸（specs/023，ADR-041 第 3 条）。
 //! 生成路径此前的并行形态是「根内并行、根间串行」，且每处 fan-out 的宽度都是
-//! 写死的（`manifold_bool` 固定切 16 块、`mesh_generate`/`pdms_inst`/`gen_model`
-//! 同类）：这层代码写的时候假设自己独占进程，彼此不知道对方存在。两层各限各的
+//! 写死的：这层代码写的时候假设自己独占进程，彼此不知道对方存在。两层各限各的
 //! 一个 kv-mem 实例），调参时无法归因。
 //! 本模块是**唯一**的额度权威：根级与根内 fan-out 共用同一份额度，它同时就是
 //! 对 fork 服务器和 kv-mem 的限流阀门。额度也是唯一的性能旋钮兼回滚开关——
@@ -9,8 +8,6 @@
 //! - CPU 段用 [`run_gated_cpu`]，只收同步闭包，闭包里写不出 `.await`，上面那条
 //! - fan-out 宽度用 [`resident_workers`]（`min(额度, 件数)` 个常驻 worker 从共享
 //! - 顺序循环里的分批（SQL 写回攒批这种不并发的 chunk）只用 [`GeometryGate::chunk_size`]
-//! - [`spawn_gated_leaf`] 已退役，只剩 specs/033 T011～T018 待迁的七处调用点。
-//! 走退役的 [`spawn_gated_leaf`] 的那七处仍罩整个 `Future`（数据库查询、跨 `.await`
 //! （[`configured_read_connections`]，环境变量 [`READ_CONNECTIONS_ENV`]），以及按连接数发放的借出额度
 //! 它自己不建信号量、不读那个环境变量（[`tests::no_hardcoded_fanout_width_survives_in_fast_model`] 与
 //! - 罩的东西相反。几何许可只准罩同步 CPU 段，拿着它不许 `.await`；一份读连接额度罩的恰恰是「一句冷读从
@@ -242,20 +239,6 @@ pub fn geometry_gate() -> &'static GeometryGate {
         let quota = resolve_geometry_quota(crate::options::configured_geometry_workers())
             .unwrap_or_else(|error| panic!("几何并发闸配置非法：{error}"));
         GeometryGate::with_quota(quota)
-    })
-}
-
-/// **已退役（ADR-052 第 1 条 / specs/033 T007），新代码一律用 [`run_gated_cpu`]。**
-/// 它罩的是整个 `Future`：数据库查询、跨 `.await` 的锁、同步文件写都在一张许可
-/// 之内，于是许可可以被「等库 / 等锁」的任务全部占住而 CPU 空着（ADR-052 背景
-pub(crate) fn spawn_gated_leaf<F>(future: F) -> tokio::task::JoinHandle<F::Output>
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    tokio::spawn(async move {
-        let _permit = geometry_gate().acquire().await;
-        future.await
     })
 }
 
@@ -512,8 +495,7 @@ mod tests {
                 "{name}: 并发宽度不得自行探测核数，额度只能来自几何并发闸"
             );
 
-            let spawns = source.contains("spawn_gated_leaf(")
-                || source.contains("run_gated_cpu(")
+            let spawns = source.contains("run_gated_cpu(")
                 || source.contains("tokio::spawn(");
             if !spawns {
                 continue;
@@ -667,43 +649,6 @@ mod tests {
                 .is_none(),
             "宽度 0 的闸一份也借不出"
         );
-    }
-
-    /// specs/033 T007：`spawn_gated_leaf` 已退役，剩下的调用点是一份点名清单
-    /// 用清单而不是 `#[deprecated]`，是因为后者会在这七处各喷一条警告，逼着六个
-    /// 不属于本轮的文件各挂一个 `#[allow(deprecated)]`——那既弄脏了别人的文件，
-    #[test]
-    fn the_retired_future_wide_gate_gains_no_new_call_sites() {
-        let expected = [
-            ("cata_model.rs", 1_usize),
-            ("loop_model.rs", 1),
-            ("manifold_bool.rs", 2),
-            ("prim_model.rs", 1),
-        ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fast_model");
-        for entry in std::fs::read_dir(&dir).expect("read src/fast_model") {
-            let path = entry.expect("dir entry").path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .expect("utf8 file name").to_string();
-            if name == "concurrency.rs" {
-                continue;
-            }
-            let source = std::fs::read_to_string(&path).expect("read source");
-            let found = source.matches("concurrency::spawn_gated_leaf(").count();
-            let allowed = expected
-                .iter()
-                .find_map(|(file, count)| (*file == name).then_some(*count))
-                .unwrap_or(0);
-            assert_eq!(
-                found, allowed,
-                "{name}: spawn_gated_leaf 是退役接口，调用点只出不进；新 fan-out 用 run_gated_cpu"
-            );
-        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

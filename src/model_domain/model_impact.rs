@@ -288,12 +288,11 @@ pub fn attribute_no_event(raw_name: &str) -> bool {
     wnoevt_no_event_names().contains(&normalize_attribute_name(raw_name))
 }
 
-/// gen-model 侧的模型面读点模块（开发计划 2026-09-15 D2 / S5）：目录求值入口、房间、结构连接、电缆端点、
+/// gen-model 侧的模型面读点模块（开发计划 2026-09-15 D2 / S5）：房间、结构连接、电缆端点、
 /// direct 窗口规划器与刚体前移。生成读取集合的第二半从这些文件里扫（第一半是 e3d-model 整个 `src`，
 /// 由它自己的 `data/attribute-read-set.json` 交付）。与 `output/gen_read_set.py::GEN_MODEL_READ_MODULES`
 /// 一字不差，守卫钉两边相等。
-pub const GEN_MODEL_READ_MODULES: [&str; 10] = [
-    "src/fast_model/cata_model.rs",
+pub const GEN_MODEL_READ_MODULES: [&str; 9] = [
     "src/fast_model/room_model.rs",
     "src/fast_model/room_topology.rs",
     "src/fast_model/room_predicate.rs",
@@ -1942,7 +1941,7 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "DESP", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "ROUTND", "STAREF"]);
+        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "DESP", "ENDREF", "JOIE", "JOIS", "PFRE", "ROUTND", "STAREF"]);
         assert!(file.gen_model.design_side_names.is_empty());
         // e3d-io 目录求值那一侧整体不投票，只有它在设计元素上读的那几个名字进并集（GitHub #132；
         let design_side = sorted_set(&file.e3d_io_catalogue_eval.design_side_names);

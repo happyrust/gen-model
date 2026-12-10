@@ -55,18 +55,13 @@ pub mod time_resolve;
 pub mod unit_versions;
 
 
-pub mod cata_model;
 
-pub mod prim_model;
 
-pub mod loop_model;
 
 pub mod shared;
 
 pub mod aabb_refresh;
 
-pub mod manifold_bool;
-pub(crate) mod manifold_types;
 
 pub mod room_predicate;
 
@@ -89,11 +84,8 @@ pub mod cal_model;
 
 pub mod pdms_inst;
 
-pub(crate) mod shape_save;
 
-pub mod resolve;
 
-pub mod query;
 
 pub mod utils;
 
@@ -125,7 +117,6 @@ pub mod pipe_clearance;
 /// 三维模型规则校验引擎骨架与原语（GitHub #175/#176/#177）：表驱动规则 + BRAN 拓扑链 + 房间语义。
 pub mod rule_check;
 
-pub mod coverage_audit;
 /// 稳态增量窗口 S→T 的模型面选根：`roots_S ∪ roots_T` 与 `touches_roots`（ADR-056 P2-1 / D9 / N7）。
 pub mod window_root_plan;
 /// 模型覆盖的只读取数（模型门 / 目录落款核对与反向级联排工；原 `model_update_pending`，
@@ -147,4 +138,3 @@ pub mod unit_geometry_snapshot;
 pub mod datacenter_delete_reader;
 
 
-pub const SEND_INST_SIZE: usize = 500;

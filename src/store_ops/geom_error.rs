@@ -104,56 +104,6 @@ async fn seed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 记一次布尔降级。
-pub(crate) async fn note_skip(kind: &'static str, target: &str, geom: &str, error: &str) {
-    if let Err(error) = seed().await {
-        log::warn!("[geom_error] 已有降级行播种失败（本轮不销账）: {error:#}");
-    }
-    if let Err(write_error) = SUL_DB
-        .query(render_upsert(kind, target, geom, error))
-        .await
-        .and_then(|response| response.check())
-    {
-        log::warn!("[geom_error] 布尔降级记录落库失败 target={target}: {write_error}");
-        return;
-    }
-    if let Some(set) = known().as_mut() {
-        set.insert(known_key(kind, target));
-    }
-}
-
-/// 记一次基本体数据降级。
-pub(crate) async fn note_primitive_skip(target: &str, noun: &str, error: &str) {
-    if let Err(seed_error) = seed().await {
-        log::warn!("[geom_error] 已有错误行播种失败（继续尝试写当前基本体）: {seed_error:#}");
-    }
-    if let Err(write_error) = SUL_DB
-        .query(render_primitive_upsert(target, noun, error))
-        .await
-        .and_then(|response| response.check())
-    {
-        log::warn!("[geom_error] 基本体降级记录落库失败 target={target}: {write_error}");
-        return;
-    }
-    if let Some(set) = known().as_mut() {
-        set.insert(known_key(PRIMITIVE, target));
-    }
-}
-
-/// 基本体重新生成成功后销掉它自己的错误行，不触碰同一目标可能存在的布尔错误。
-pub(crate) async fn clear_primitive_failure(target: &str) -> anyhow::Result<()> {
-    seed().await?;
-    let key = known_key(PRIMITIVE, target);
-    if !known().as_ref().is_some_and(|set| set.contains(&key)) {
-        return Ok(());
-    }
-    SUL_DB.query(render_clear_kind(PRIMITIVE, target)).await?.check()?;
-    if let Some(set) = known().as_mut() {
-        set.remove(&key);
-    }
-    Ok(())
-}
-
 /// 这个元素这一轮布尔做成了：销账。没在册的目标一个 DELETE 都不发。
 pub(crate) async fn note_success(target: &str) {
     if let Err(error) = seed().await {

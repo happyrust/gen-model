@@ -570,7 +570,7 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
 /// 在 2.1.4 上**真的定义得进、执行得对**。
 /// `DEFINE FUNCTION OVERWRITE` 或闭包（`|$a| …`）若在 2.1.4 不合法，两引擎会
 /// 再逐个执行：字符串 id / 历史数组 id 打包、owner 链上溯（NONE 与 pe:0_0
-/// （`save_instance_data` 的 INSERT RELATION、`gen_cata_geos` 的 RELATE SET）
+/// （`save_instance_data` 的 INSERT RELATION）
 /// 一并钉 P3 读侧便捷层 `fn::zone_u64` / `fn::site_u64`（anc 尾部定位，
 /// 24383 族 SITE.owner→pe:0_0 哨兵被滤、链止于 SITE（无 WORL 形），24384 族
 /// `array::at` 负下标与 `%` 若在 2.1.4 不合法，同样靠在场断言防假绿。
