@@ -2,14 +2,15 @@
 //! 生成侧（[`crate::model::service`]）现在只写
 //! [`crate::model::memory_store`]，全程不认识数据库。本模块是另一头：从存储里
 //! 读结构化记录，拼回 Plant UI 一直在消费的那套库行——`inst_relate` / `tubi_relate` /
-//! `inst_info` / `aabb` / `trans`，外加共享网格的 `inst_geo` 与 `geo_relate`。
-//! | `inst_relate` / `inst_info` / `aabb` 世界盒 / `trans` 世界变换 | `<记录 id>` |
+//! `inst_info`，外加共享网格的 `inst_geo` / `aabb` 本地盒与 `geo_relate`。世界盒与世界变换是
+//! `inst_relate` / `tubi_relate` 行上的值字段（`aabb_d` / `world_trans_d`），不单开行。
+//! | `inst_relate` / `inst_info` | `<记录 id>` |
 //! | `aabb` 共享本地盒 / `inst_geo` | `<mesh id>`——按网格做键，多个元素共用一行 |
 //! | `tubi_relate` | `[pe:⟨branch⟩, 分支全局槽位]`（旧 TUBI 协议的数组 id） |
 //! - `direct_` / `direct_world_` / `direct_shared_`：防旧生成器同表撞 id 的。今天这几张表只剩
 //! - `direct_local_`：共享图元的**本地变换不再单开一行 `trans`**，直接以 `transform` 字段写在
 //! 因此本模块只服务**当前投影**一种命名空间：历史快照过去靠 `hist_<key>_` 前缀与
-//! 是记录链接（`aabb.d` / `world_trans.d` / `booled_id`）与 `in` 反查，从不解析 id 形状。
+//! 是行上的值字段（`aabb_d` / `world_trans_d` / `booled_id`）与 `in` 反查，从不解析 id 形状。
 //! `表:⟨…⟩` 那种位置没有转义序列可用，所以走 [`bracketed_id`] **拒绝**超出机器 id 字母表的
 //! `gen_root` 表退役：一根落库成功之后没有任何一行章要盖，「这根这一版成了」记进进程内账本
 //! （`model_root_ledger`），库里模型面唯一的持久事实是 `dbnum_watermark.model_sesno`。
@@ -613,7 +614,7 @@ async fn slice_sources_on(
 /// 插入是 `INSERT IGNORE`——不删，模型面的新行就一次也落不进库，冷读（重启后、逻出后）答的永远是第一次生成的几何
 /// （夹具 8023 真机：BRAN `24384/23257` 的 FTUBE 在 E3D 里抬到 U3400、库上永远 2900，`docs/plans/2026-10-24-increment-records-server-gaps-plan.md`
 /// 那是模型面自己的槽位，老行在时模型面每一轮的 `INSERT IGNORE` 都把盒 / 变换插进了槽位、关系行却被老行挡在外面，槽位里
-/// 属性面行照旧碰不到（模型冷读 `aabb.d != NONE AND world_trans.d != NONE` 本来也看不见它们）。不按本批要写的 id 点删：
+/// 属性面行照旧碰不到（模型冷读 `aabb_d != NONE AND world_trans_d != NONE` 本来也看不见它们）。不按本批要写的 id 点删：
 /// 一根两千件就是两千项的 `type::thing()` 数组，正是 [`persist_group`] 给有回执的根改走 `Initial` 要省掉的那笔账；谓词走
 /// `idx_inst_relate_anc`，与上面两句同价。
 /// （它们与关系行同名），`DELETE $数组` 是逐条点删，不扫表。
@@ -1236,7 +1237,7 @@ async fn persist_group(
 
     let spatial = collect_spatial_index_update(&records);
     let deferred_refresh = spatial.refreshed;
-    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
+    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb_d` 的同一份值，提交后直接进树。
     let tree_boxes = spatial.tree_boxes;
 
     // 几何段：**逐根**渲染，每根再按 [`PERSIST_CHUNK`] 条切块。这一根的两张房间边紧跟在
@@ -1503,7 +1504,7 @@ async fn persist_root_impl(
 
     let spatial = collect_spatial_index_update(&records);
     let deferred_refresh = spatial.refreshed;
-    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
+    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb_d` 的同一份值，提交后直接进树。
     let tree_boxes = spatial.tree_boxes;
 
     // **一根一串事务，按 [`PERSIST_CHUNK`] 条装块。** 删整片与清边进第一笔；库里不再有逐根的章

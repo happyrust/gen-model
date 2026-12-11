@@ -9,9 +9,9 @@ define function fn::fggd_flex($pes:array<record>) {
         refno.DESP[5]?:0.0 as l, // 长
         string::concat(<string>math::fixed(refno.DESP[1]?:0.0,2),',',<string>math::fixed(refno.DESP[3],2)) as w, // 宽
         if fn::hvac_shape($this.id) == 'RECT' { string::concat(<string>math::fixed(refno.DESP[2]?:0.0,2),',',<string>math::fixed(refno.DESP[4]?:0.0,2)) } else { '' } as h, // 高
-        (->inst_relate.world_trans.d.translation[0])[0]?:0.0 as x, // 坐标 x
-        (->inst_relate.world_trans.d.translation[1])[0]?:0.0 as y, // 坐标 y
-        (->inst_relate.world_trans.d.translation[2])[0]?:0.0 as z, // 坐标 z
+        (->inst_relate.world_trans_d.translation[0])[0]?:0.0 as x, // 坐标 x
+        (->inst_relate.world_trans_d.translation[1])[0]?:0.0 as y, // 坐标 y
+        (->inst_relate.world_trans_d.translation[2])[0]?:0.0 as z, // 坐标 z
         <string>refno.DESP[32]?:0.0  as thickness, // 风管壁厚
         <string>math::fixed(refno.DESP[80] / 1000000,2) as area, // 风管面积
         <string>math::fixed(refno.DESP[84],3) as weight,  // 风管总重

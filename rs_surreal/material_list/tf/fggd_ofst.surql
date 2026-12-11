@@ -10,9 +10,9 @@ define function fn::fggd_ofst($pes:array<record>) {
         string::concat(<string>(refno.DESP?:[])[5]?:0,'-',<string>(refno.DESP?:[])[9]?:0) as l, // 风管长度
         string::replace(if (fn::hvac_shape($this.id)?:'') == 'RECT' { <string>(refno.DESP?:[])[1]?:0 } else if (fn::hvac_shape($this.id)?:'') == 'CIRC' { string::concat('φ',<string>(refno.DESP?:[])[1]?:0) } else { '' },'f','') as w, // 宽
         if (fn::hvac_shape($this.id)?:'') == 'RECT' { string::replace(<string>(refno.DESP?:[])[2]?:0,'f','') } else if (fn::hvac_shape($this.id)?:'') == 'CIRC' { '' } else { '' } as h, // 高
-        ((->inst_relate.world_trans.d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
-        ((->inst_relate.world_trans.d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
-        ((->inst_relate.world_trans.d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
+        ((->inst_relate.world_trans_d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
+        ((->inst_relate.world_trans_d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
+        ((->inst_relate.world_trans_d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
         string::slice(<string>(refno.DESP?:[])[32]?:0,0,string::len(<string>(refno.DESP?:[])[32]?:0)-1)  as thickness, // 厚度
         string::slice(<string>math::fixed((refno.DESP?:[])[80]?:0 / 1000000,2),0,string::len(<string>math::fixed((refno.DESP?:[])[80]?:0 / 1000000,2)) -1 ) as area, // 面积
         string::slice(<string>math::fixed((refno.DESP?:[])[84]?:0,3),0,string::len(<string>math::fixed((refno.DESP?:[])[84]?:0,3))-1) as weight,  // 总重
