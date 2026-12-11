@@ -66,6 +66,33 @@ pub async fn rooms_rule_preview(
     Ok(Json(preview))
 }
 
+/// GET /api/v1/rooms/audit — 房间计算复核账（`room_audit` 开关）：按库的计数与问题行。开关关着时 `state = disabled`。
+pub async fn rooms_audit_get(State(_state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    Ok(Json(aios_database::room::audit_ledger::snapshot()))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct RoomsAuditRunRequest {
+    pub dbnum: u32,
+}
+
+/// POST /api/v1/rooms/audit/run — 「复核整库」：把内存投影里这个库的全部根交给后台复核，202 立即返回。
+pub async fn rooms_audit_run(
+    State(_state): State<AppState>,
+    Json(req): Json<RoomsAuditRunRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !aios_database::options::room_audit() {
+        return Err(ApiError::coded(
+            StatusCode::CONFLICT,
+            "disabled",
+            "房间计算复核没开：在 DbOption.toml 写 room_audit = true 并重启后端",
+        ));
+    }
+    let roots = aios_database::room::audit_ledger::submit_dbnum(req.dbnum)
+        .map_err(|error| ApiError::coded(StatusCode::CONFLICT, "updating", format!("{error:#}")))?;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted", "dbnum": req.dbnum, "roots": roots }))))
+}
+
 /// POST /api/v1/rooms/rebuild — 「重新初始化房间模型」（Spec 036）。
 pub async fn rooms_rebuild(
     State(state): State<AppState>,

@@ -261,6 +261,11 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub group_scosel: Option<bool>,
 
+    /// 房间计算复核（**默认关**）：开了以后每批生成完用同一台冻结的房间计算器跑独立判定器，
+    /// 对不上的地方记进进程内复核账，部署面板「房间 · 计算复核」读它。详见 [`room_audit`]。
+    #[serde(default)]
+    pub room_audit: Option<bool>,
+
     /// `[review_auth]`：三维校审接口的 JWT 鉴权。详见 [`ReviewAuthSection`]。
     #[serde(default)]
     pub review_auth: Option<ReviewAuthSection>,
@@ -544,6 +549,7 @@ impl From<DbOption> for DbOptionExt {
             model_cable_endpoint_cascade: None,
             model_design_reference_cascade: None,
             group_scosel: None,
+            room_audit: None,
             review_auth: None,
             platform_auth: None,
             review_attachments: None,
@@ -690,6 +696,8 @@ struct DbOptionExtFields {
     model_design_reference_cascade: Option<bool>,
     #[serde(default)]
     group_scosel: Option<bool>,
+    #[serde(default)]
+    room_audit: Option<bool>,
     #[serde(default)]
     review_auth: Option<ReviewAuthSection>,
     #[serde(default)]
@@ -962,6 +970,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_cable_endpoint_cascade: ext.model_cable_endpoint_cascade,
         model_design_reference_cascade: ext.model_design_reference_cascade,
         group_scosel: ext.group_scosel,
+        room_audit: ext.room_audit,
         review_auth: ext.review_auth.clone(),
         platform_auth: ext.platform_auth.clone(),
         review_attachments: ext.review_attachments.clone(),
@@ -2561,6 +2570,20 @@ pub fn group_scosel() -> bool {
         load_ext_fields().group_scosel,
         std::env::var(GROUP_SCOSEL_ENV).ok().as_deref(),
     )
+}
+
+/// 环境变量名：覆盖 [`room_audit`]，不必改配置文件。
+pub const ROOM_AUDIT_ENV: &str = "AIOS_ROOM_AUDIT";
+
+/// 房间计算复核开不开（`DbOption.toml` 的 `room_audit`，**默认关**；环境变量 [`ROOM_AUDIT_ENV`] 压过配置）。
+/// 开着时每批生成完把这批构件交给 [`crate::room::audit_ledger`] 在后台复核，只读、不改边、不影响生成成败；
+/// 进程算不了房间（[`room_membership`] 为假）时一律当关。改了要重启后端才生效。
+pub fn room_audit() -> bool {
+    room_membership()
+        && effective_default_off_switch(
+            load_ext_fields().room_audit,
+            std::env::var(ROOM_AUDIT_ENV).ok().as_deref(),
+        )
 }
 
 /// 环境变量名：一次性关掉 [`model_element_cache`]，不必改配置文件。

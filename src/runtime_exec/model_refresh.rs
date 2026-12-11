@@ -310,6 +310,14 @@ impl ModelRefreshPolicy {
                 error
             })?;
         drop(generate_probe);
+        // 房间计算复核（`room_audit`，默认关）：这批新生成的根交给后台判定器，用的就是生成写边的那台计算器；不等它。
+        if let Some(rooms) = task_rooms.as_ref() {
+            crate::room::audit_ledger::submit(
+                rooms.clone(),
+                dbnum,
+                persisted.visited_by_root.keys().copied().collect(),
+            );
+        }
         // `failed=0 failures=[]` 是这一行的常态，而「按设计不画」的那几根管就消失在这份
         let tubes_not_drawn = persisted.tubes_not_drawn.clone();
         diagnostic.stage(

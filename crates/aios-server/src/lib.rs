@@ -762,6 +762,9 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // 房间计算复核（`room_audit` 开关）：读复核账 / 对一个库补跑整库复核（202）。
+        .route("/api/v1/rooms/audit", get(handlers::rooms_audit_get))
+        .route("/api/v1/rooms/audit/run", post(handlers::rooms_audit_run))
         // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
         .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
         .route("/api/v1/pbs/roots", get(pbs::pbs_roots))

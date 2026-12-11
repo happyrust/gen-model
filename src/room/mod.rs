@@ -7,6 +7,7 @@ pub mod edge_recompute;
 pub mod predicate;
 /// 房间归属的独立复核判定器（只读）：表面相交 / 体积求交，不经 `predicate` 的采样口径。
 pub mod audit;
+pub mod audit_ledger;
 pub mod model;
 pub mod topology;
 pub mod load;
