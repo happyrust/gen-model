@@ -225,11 +225,16 @@ pub fn classify_by_aabb(panel: &TriMesh, aabb: &Aabb) -> AabbVerdict {
     membership_by_aabb(panel, aabb).map_or(AabbVerdict::Outside, |(verdict, _)| verdict)
 }
 
-/// 面板表面有没有三角碰到元素包围盒（实心盒）。没碰到时盒子整块在面板实体内或整块在外，
+/// 「面板表面碰没碰到包围盒」这一问把盒子各向外扩的余量（mm）。记录上的世界盒与焊接后的网格差在 f32 末几位，
+/// 只贴着面板表面的元素（体积比例 0）会被不扩的盒子判成「没碰到 → 整块在外」，而真实网格是相接的
+/// （ams 7997 复核里 5 条漏判）。只扩这一问：扩了只会让更多盒子去看真实网格，不会改任何结论；`inside_count` 照旧用原盒。
+const BOX_SURFACE_MARGIN_MM: f32 = 1.0;
+
+/// 面板表面有没有三角碰到元素包围盒（实心盒，外扩 [`BOX_SURFACE_MARGIN_MM`]）。没碰到时盒子整块在面板实体内或整块在外，
 /// 八个角点的计数才能当结论用；碰到了就必须看元素真实网格。
 fn box_meets_panel_surface(panel: &TriMesh, aabb: &Aabb) -> bool {
     let center = aabb.center();
-    let cuboid = Cuboid::new(aabb.half_extents());
+    let cuboid = Cuboid::new(aabb.half_extents() + Vector::repeat(BOX_SURFACE_MARGIN_MM));
     parry3d::query::intersection_test(
         &Isometry::identity(),
         panel,
@@ -681,6 +686,21 @@ mod tests {
         assert!(!point_inside_panel(&room, &far_outside));
         assert!(point_inside_panel(&room, &Point::new(500.0, 500.0, 500.0)));
         assert_eq!(count_vertices_inside(&room, &aabb(Vec3::splat(400.0), Vec3::splat(600.0))), 8);
+    }
+
+    /// 只贴着面板表面的元素，记录上的世界盒比网格短 0.01 mm（f32 末位差）：仍要去看真实网格、判成相交成员，
+    /// 不能被包围盒判成「整块在外」（ams 7997 复核里的 5 条漏判就是这样）。
+    #[test]
+    fn an_element_touching_the_panel_surface_is_a_member_even_when_its_box_falls_short() {
+        let room = panel(Vec3::ZERO, Vec3::splat(1000.0));
+        let mesh = box_mesh_for_test(Vec3::new(1000.0, 400.0, 400.0), Vec3::new(1100.0, 600.0, 600.0));
+        let short_box = aabb(Vec3::new(1000.01, 400.0, 400.0), Vec3::new(1100.0, 600.0, 600.0));
+        let mut element = LazyElement::new(|| ElementShape::from_mesh(mesh, DMat4::IDENTITY));
+        let membership = element_membership(&room, &short_box, &mut element)
+            .unwrap()
+            .expect("touching the surface is contact");
+        assert_eq!(membership.relation, MemberRelation::Intersecting);
+        assert_eq!(membership.inside_count, 0, "inside_count still counts the stored box");
     }
 
     #[test]
