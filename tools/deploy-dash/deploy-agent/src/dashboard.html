@@ -9146,7 +9146,8 @@ function recentFails(js) {
 	return fails.slice().sort((a, b) => at(b) - at(a));
 }
 function canOpenFailureHex(dbnum, message) {
-	return dbnum > 0 && !String(message || "").startsWith("队列停滞");
+	const said = String(message || "");
+	return dbnum > 0 && !said.startsWith("队列停滞") && !said.includes("根没生成成：");
 }
 function svcBusyWord(s, job) {
 	if (!job || s.enabled === false || s.state === "disabled") return "";
@@ -55924,7 +55925,7 @@ var InitProgressPanel_default = defineComponent({
 							createBaseVNode("td", null, toDisplayString(unref(initStageLabel)(e.stage)), 1),
 							createBaseVNode("td", _hoisted_36$7, toDisplayString(fmtRowTime(e.elapsed_ms, e.started_at, e.finished_at)), 1),
 							createBaseVNode("td", _hoisted_37$5, [e.error ? (openBlock(), createElementBlock("div", _hoisted_38$5, toDisplayString(e.error), 1)) : e.pieces != null ? (openBlock(), createElementBlock("div", _hoisted_39$5, toDisplayString(e.pieces) + " 构件", 1)) : createCommentVNode("", true), e.task_id || e.failure_id ? (openBlock(), createElementBlock("div", _hoisted_40$5, [e.task_id ? (openBlock(), createElementBlock("span", _hoisted_41$5, "task: " + toDisplayString(e.task_id), 1)) : createCommentVNode("", true), e.failure_id ? (openBlock(), createElementBlock("span", _hoisted_42$5, " · fail: " + toDisplayString(e.failure_id), 1)) : createCommentVNode("", true)])) : createCommentVNode("", true)]),
-							createBaseVNode("td", null, [unref(isInitIssueState)(e.state) ? (openBlock(), createElementBlock("button", {
+							createBaseVNode("td", null, [unref(isInitIssueState)(e.state) && unref(canOpenFailureHex)(e.dbnum, e.error) ? (openBlock(), createElementBlock("button", {
 								key: 0,
 								type: "button",
 								class: "link-btn",

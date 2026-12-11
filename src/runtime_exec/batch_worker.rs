@@ -18,6 +18,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
+use crate::runtime_exec::batch_failure_log::REASON_FROM_UNITS;
 use crate::runtime_exec::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, FrozenBatch, IncrementHost, PhaseBlocker, TracePoint,
 };
@@ -3386,20 +3387,20 @@ pub(crate) fn render_batch_steps_line(dbnum: u32, task_id: &str, steps: &[TaskSt
 }
 
 /// 失败批次的原因行。
-/// 完成行只报 `状态=failed`；真话在 `result.batch.message` 里，而那句话此前**只**
+/// 完成行只报 `状态=failed`；原因在 `result.batch.message` 或单元清单里，而那句话此前**只**
 /// 进任务回执，控制台上唯一的提示是「失败原因见本批回执」——把人指向一个当时未
 /// 在那台机器前面。2026-08-27 的 SYST 8191 就是这个形状：屏幕上一整屏阶段日志把
 /// - warnings 截断并报剩余条数：净窗口的口径标注一条就一百多字，整串打出来会把
 pub(crate) fn render_failure_reason_lines(
     dbnum: u32,
     task_id: &str,
-    batch_message: Option<&str>,
+    batch: Option<&DataBatchResult>,
     units: &[ModelUnitResult],
     warnings: &[String],
 ) -> Vec<String> {
     const SHOWN: usize = 3;
     let head = format!("[增量] 失败原因 task={task_id} dbnum={dbnum}");
-    let (reason, from) = failure_reason(batch_message, units, warnings);
+    let (reason, from) = failure_reason(batch, units, warnings);
 
     let mut out = vec![format!("{head} 来源={from} {reason}")];
     for warning in warnings.iter().take(SHOWN) {
@@ -3417,15 +3418,28 @@ pub(crate) fn render_failure_reason_lines(
 /// 自己抛的原话，`warnings.last()` 在硬失败路径上很可能只是一条口径标注。
 /// 标注——告警是空的时候落到最后那句兜底话上，一次原因明明白白的失败被说成了引擎缺陷。兜底话只留给三样
 pub(crate) fn failure_reason(
-    batch_message: Option<&str>,
+    batch: Option<&DataBatchResult>,
     units: &[ModelUnitResult],
     warnings: &[String],
 ) -> (String, &'static str) {
-    if let Some(message) = batch_message {
+    let message = batch.and_then(|batch| batch.message.as_deref());
+    let roots = failed_roots_summary(units);
+    // 已应用的批次里 `message` 是回执不是原因：回执只说失败了几根，是哪几根、各报什么错只在
+    // 单元清单里（GitHub #154）。让回执抢走这一句，失败账、`/health` 与面板就只剩一个数字。
+    if batch.is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && let Some(roots) = &roots
+    {
+        // 回执拼在后面而不是丢掉：它带着窗口与水位口径，翻记录的人只有这一句可看。
+        return match message {
+            Some(receipt) => (format!("{roots}（{receipt}）"), REASON_FROM_UNITS),
+            None => (roots.clone(), REASON_FROM_UNITS),
+        };
+    }
+    if let Some(message) = message {
         return (message.to_string(), "result.batch.message");
     }
-    if let Some(roots) = failed_roots_summary(units) {
-        return (roots, "result.units（没生成成的根）");
+    if let Some(roots) = roots {
+        return (roots, REASON_FROM_UNITS);
     }
     match warnings.last() {
         Some(warning) => (
