@@ -395,6 +395,8 @@ pub struct PanelIndex {
 /// 各占一块）；常驻那条路上是模型里那**一块**面板（同 refno 的多行已在
 struct PanelEntry {
     panel: RefnoEnum,
+    /// 面板所属房间的 refno；复核账的问题行带出去，面板据此跳到 plant-ui 房间树。
+    room: RefnoEnum,
     room_num: String,
     /// 候选相交与 `center_dist` 排序键的基准。
     world_aabb: Aabb,
@@ -554,7 +556,7 @@ fn fill_panel_index_from_rows(
     let mut indexed: HashSet<RefnoEnum> = HashSet::new();
     let mut invalid: HashSet<RefnoEnum> = HashSet::new();
     for inst in insts {
-        let Some(room_num) = rooms.room_num_of(inst.refno) else {
+        let Some(owner) = rooms.room_of_panel(inst.refno) else {
             continue;
         };
         if !aabb_is_usable(&inst.world_aabb) {
@@ -565,7 +567,8 @@ fn fill_panel_index_from_rows(
         index.boxes.push(inst.world_aabb);
         index.entries.push(PanelEntry {
             panel: inst.refno,
-            room_num: room_num.to_string(),
+            room: owner.room,
+            room_num: owner.room_num.clone(),
             world_aabb: inst.world_aabb,
             inst: Some(inst),
             mesh_cache: OnceLock::new(),
@@ -588,7 +591,7 @@ fn fill_panel_index_from_resident(
     model: &ResidentRoomModel,
 ) {
     for panel in registered {
-        let Some(room_num) = rooms.room_num_of(*panel) else {
+        let Some(owner) = rooms.room_of_panel(*panel) else {
             continue;
         };
         let Some(entry) = model.panel(*panel) else {
@@ -597,7 +600,8 @@ fn fill_panel_index_from_resident(
         index.boxes.push(entry.world_aabb);
         index.entries.push(PanelEntry {
             panel: *panel,
-            room_num: room_num.to_string(),
+            room: owner.room,
+            room_num: owner.room_num.clone(),
             world_aabb: entry.world_aabb,
             inst: None,
             mesh_cache: OnceLock::new(),
@@ -1522,7 +1526,7 @@ impl MemoryRoomCalculator {
         let mut panels = PanelIndex::default();
         let mut geom_fingerprint: Vec<(String, [u32; 6], Vec<(usize, usize)>)> = Vec::new();
         for panel in &registered {
-            let Some(room_num) = map.room_num_of(*panel) else {
+            let Some(owner) = map.room_of_panel(*panel) else {
                 continue;
             };
             if let Some((world_aabb, built_meshes)) = grouped.remove(panel) {
@@ -1546,7 +1550,8 @@ impl MemoryRoomCalculator {
                 panels.boxes.push(world_aabb);
                 panels.entries.push(PanelEntry {
                     panel: *panel,
-                    room_num: room_num.to_string(),
+                    room: owner.room,
+                    room_num: owner.room_num.clone(),
                     world_aabb,
                     inst: None,
                     mesh_cache: OnceLock::from(built_meshes),
@@ -1890,7 +1895,7 @@ impl MemoryRoomCalculator {
                 })
                 .collect();
             rows.extend(crate::room::audit::rows_for_panel(
-                (&element_name, &label, &candidate.panel.to_string(), &candidate.room_num),
+                (&element_name, &label, &candidate.panel.to_string(), &candidate.room.to_string(), &candidate.room_num),
                 production.get(&candidate.panel).copied(),
                 pieces,
             ));

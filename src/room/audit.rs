@@ -56,6 +56,8 @@ pub struct AuditRow {
     pub label: String,
     pub panel: String,
     pub piece: usize,
+    /// 面板所属房间的 refno（前端跳到 plant-ui 房间树用）。
+    pub room: String,
     pub room_num: String,
     /// 生产对这块面板写的边；不写边是 `None`。
     pub production: Option<ProductionEdge>,
@@ -151,11 +153,11 @@ pub fn classify(production: Option<ProductionEdge>, pieces: &[PieceVerdict]) -> 
 }
 
 pub(crate) fn rows_for_panel(
-    head: (&str, &str, &str, &str),
+    head: (&str, &str, &str, &str, &str),
     production: Option<ProductionEdge>,
     pieces: Vec<PieceVerdict>,
 ) -> Vec<AuditRow> {
-    let (element, label, panel, room_num) = head;
+    let (element, label, panel, room, room_num) = head;
     let class = classify(production, &pieces);
     pieces
         .into_iter()
@@ -165,6 +167,7 @@ pub(crate) fn rows_for_panel(
             label: label.to_string(),
             panel: panel.to_string(),
             piece,
+            room: room.to_string(),
             room_num: room_num.to_string(),
             production,
             relation: verdict.relation,
