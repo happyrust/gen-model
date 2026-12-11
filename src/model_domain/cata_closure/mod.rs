@@ -42,6 +42,7 @@ pub(crate) fn is_valid_ref0(ref0: u32) -> bool {
 
 pub use crate::e3d_direct::primitives::CataDbLocator;
 pub use cache::{ClosureCacheHealth, health_stats};
+pub(crate) use cache::release_entries as release_closure_cache_entries;
 
 /// 一个 dbnum 的文件身份（供 `db_type_of` / `file_of`）。
 #[derive(Debug, Clone)]

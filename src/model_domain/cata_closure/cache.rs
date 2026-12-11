@@ -204,6 +204,18 @@ impl ClosureCache {
         self.bytes = 0;
     }
 
+    /// 闲时释放用：只放条目（`entries` / `lru` / 字节账），回放掉的条数与记账字节数。
+    /// 身份表 `identities`、项目号 `project_ids`、累计计数 `stats` 都留着：前两者一库一条、几十字节，
+    /// 而每次 resolve 都先 [`Self::begin_catalogue`] 再读写，留着与清掉对之后的命中毫无差别；
+    /// 留着计数，命中率跨释放仍是进程累计。
+    pub(crate) fn drop_entries(&mut self) -> (usize, usize) {
+        let released = (self.entries.len(), self.bytes);
+        self.entries = HashMap::new();
+        self.lru = BTreeMap::new();
+        self.bytes = 0;
+        released
+    }
+
     fn bump_tick(&mut self) -> u64 {
         self.next_tick += 1;
         self.next_tick
@@ -272,6 +284,12 @@ static CLOSURE_CACHE: Lazy<Mutex<ClosureCache>> =
 /// 全局那一份。锁内只做查表 / 写表，解析在锁外。
 pub(crate) fn closure_cache() -> MutexGuard<'static, ClosureCache> {
     CLOSURE_CACHE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// 闲时释放（`AIOS_MODEL_IDLE_RELEASE_CLOSURE_CACHE`）：放掉全局那一份的全部条目，回 `(条数, 记账字节数)`。
+/// 新建空表而不是 `clear()`，让哈希表 / 树的容量一起还掉。正在用的 `Arc` 由用的人放完再落地。
+pub(crate) fn release_entries() -> (usize, usize) {
+    closure_cache().drop_entries()
 }
 
 /// `/health.model_cache.cata_closure_cache` 的非阻塞快照。
@@ -446,6 +464,34 @@ mod tests {
             assert_eq!(stats.hits + stats.misses, 0, "关着连账都不记");
         }
         assert!(ClosureCache::new(CacheLimits::default()).enabled());
+    }
+
+    #[test]
+    fn drop_entries_releases_entries_and_bytes_but_keeps_identities_and_counters() {
+        let mut cache = ClosureCache::new(CacheLimits::default());
+        cache.begin_catalogue("ams", 5052, &identity("1:1", 189));
+        for n in 1..=4 {
+            cache.insert("ams", 5052, element(5052, n, 0));
+        }
+        assert!(cache.get("ams", 5052, refu(5052, 1)).is_some());
+        let before = cache.stats();
+        assert_eq!(cache.drop_entries(), (4, before.bytes), "回放掉的条数与记账字节数");
+        let after = cache.stats();
+        assert_eq!((after.entries, after.bytes), (0, 0));
+        assert_eq!(
+            (after.hits, after.misses, after.inserts, after.evicted, after.retired),
+            (before.hits, before.misses, before.inserts, before.evicted, before.retired),
+            "累计计数跨释放保留"
+        );
+        assert!(cache.lru.is_empty());
+        assert!(cache.get("ams", 5052, refu(5052, 1)).is_none(), "放掉之后是 miss");
+        // 身份还在：同一份文件不必再登记就能写回，且不会被当成「身份变了」整库作废。
+        cache.insert("ams", 5052, element(5052, 1, 0));
+        cache.begin_catalogue("ams", 5052, &identity("1:1", 189));
+        assert!(cache.get("ams", 5052, refu(5052, 1)).is_some());
+        assert_eq!(cache.stats().retired, before.retired);
+        assert_eq!(cache.drop_entries(), (1, element(5052, 1, 0).approx_bytes));
+        assert_eq!(ClosureCache::new(CacheLimits::default()).drop_entries(), (0, 0));
     }
 
     #[test]
