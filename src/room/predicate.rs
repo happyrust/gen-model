@@ -755,7 +755,7 @@ mod tests {
             .expect("legacy trimesh");
         assert!(
             legacy.contains_point(&parry3d::math::Isometry::identity(), &floor_72903.vertices()[0]),
-            "parry contains_point 在这块面板上的假阳性不再复现"
+            "前提：parry contains_point 在这块面板上仍有假阳性（盒外这个角被它判成在内），本测试正是要证明我们的判定不受它影响"
         );
         let c = panel_box.center();
         for probe in [
