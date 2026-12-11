@@ -643,21 +643,6 @@ class AiosClient:
     def rooms_rebuild(self) -> dict:
         return self._request("POST", "/rooms/rebuild", {})
 
-    def storage_version_upgrade(
-        self,
-        dbnums: Sequence[int] | None = None,
-        project: str | None = None,
-        *,
-        mdb: str | None = None,
-        namespace: str | None = None,
-    ) -> dict:
-        body: dict[str, Any] = self._identity(project, mdb, namespace)
-        if dbnums is not None:
-            if isinstance(dbnums, (str, bytes, bytearray)):
-                raise TypeError("dbnums 必须是 int 序列，不能是 str/bytes")
-            body["dbnums"] = list(dbnums)
-        return self._request("POST", "/storage-version/upgrade", body)
-
     def model_records(
         self,
         generation_root: str | Sequence[str] | None = None,

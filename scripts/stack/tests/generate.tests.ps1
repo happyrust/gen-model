@@ -545,7 +545,7 @@ Test '冒烟第 0 层有一项「rs-server 的网页包认 assets_url」：认�
     $base = 'http://127.0.0.1:51098'
     $plain = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'
     $pointed = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098","assets_url":"http://127.0.0.1:51022/assets"}'
-    $database = '{"stored":1,"expected":1,"upgradeRequired":false,"databases":[]}'
+    $database = '{"stored":1,"expected":1,"compatible":true,"databases":[]}'
     $script:GenHttp["$base/api/metadata/database"] = @{ Ok = $true; Status = 200; Body = $database; Bytes = $database.Length; Error = '' }
     $script:GenHttp["$base/metadata"] = @{ Ok = $true; Status = 200; Body = '<html></html>'; Bytes = 13; Error = '' }
     $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }

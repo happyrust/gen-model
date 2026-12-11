@@ -124,6 +124,11 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
     }
     loop {
         beat();
+        // 空库早期写版本瞬态失败时不受 idle_round_open（暂停 / 未上弦 / panic 停跑）阻断，每轮直接重试补写。
+        if crate::store_ops::storage_version_reconcile::is_fresh_database() {
+            let _ = crate::store_ops::storage_version_reconcile::write_version_if_fresh_database()
+                .await;
+        }
         let ran = drain_queue_until_empty(&mgr).await;
         if ran > 0 {
             increment.clear_idle_panic_streak();

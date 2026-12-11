@@ -194,17 +194,6 @@ pub(crate) async fn dbnum_mesh_ids(
     Ok(ids)
 }
 
-/// [`dbnum_mesh_ids`] 的库那一半：进程内投影照旧按 `dbnum` 收（那是本进程的记忆，与哪个
-/// 库无关），库上那一份走传进来的 `db`。固定两边都收——升级清库删完行之后，谁也再说不
-pub(crate) async fn dbnum_mesh_ids_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-) -> anyhow::Result<BTreeSet<String>> {
-    let mut ids = projected_dbnum_mesh_ids(dbnum);
-    ids.extend(durable_dbnum_mesh_ids(db, dbnum).await?);
-    Ok(ids)
-}
-
 /// 进程内投影里这个库的记录引用的键（管身与标准图元的记录不计）。整库范围不按祖先链取（那个只对子树
 /// 有意义），逐条看记录的 `dbnum`——它与库行的 `dbnum` 同一来源。
 pub(crate) fn projected_dbnum_mesh_ids(dbnum: u32) -> BTreeSet<String> {

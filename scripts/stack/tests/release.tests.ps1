@@ -551,3 +551,23 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     Assert-True ($null -ne $compAgent -and $compAgent.sha256 -eq $agentHash) 'components 自动补入 deploy-agent 指纹'
     Assert-True ($null -ne $compDash -and $compDash.sha256 -eq $dashHash) 'components 自动补入 deploy-dash 指纹'
 }
+
+Test '后端调试符号：同目录有 aios_database.pdb 时默认打进 bin\ 并进清单；include_backend_pdb=false 时不带' {
+    $fake = New-FakeRelease
+    $pdbSrc = Join-Path $fake.Src 'aios_database.pdb'
+    Write-TestFile $pdbSrc 'fake pdb payload for aios-database'
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "带 PDB 退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    Assert-True ($files -contains 'bin/aios_database.pdb') '默认将同目录 aios_database.pdb 打进 bin/aios_database.pdb'
+    $listed = @($r.Manifest.files | ForEach-Object { $_.path })
+    Assert-True ($listed -contains 'bin/aios_database.pdb') 'release.json 清单包含 bin/aios_database.pdb'
+
+    $fakeOff = New-FakeRelease
+    Write-TestFile (Join-Path $fakeOff.Src 'aios_database.pdb') 'fake pdb payload for aios-database'
+    $fakeOff.Spec['include_backend_pdb'] = $false
+    $rOff = Invoke-Release $fakeOff
+    Assert-Equal 0 $rOff.Code "关闭 PDB 退出码（$($rOff.Text)）"
+    $filesOff = Get-StageFiles $rOff.Stage
+    Assert-True ($filesOff -notcontains 'bin/aios_database.pdb') 'include_backend_pdb=false 时不打 bin/aios_database.pdb'
+}

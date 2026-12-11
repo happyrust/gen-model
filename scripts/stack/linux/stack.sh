@@ -1245,11 +1245,8 @@ def text: if . == null then "" else tostring end;
     | (.initialization.model_ready == true) as $model_ready
     | (.initialization.status | text) as $init_status
     | (.initialization.startup_reconcile_pending == true) as $startup_reconcile
-    | ($sv.upgrade.state? | text) as $upg_state
     | ("库里的版本记录：" + (if $stored == null then "还没有" else ($stored | tostring) end) + "；程序要的：\($expected)") as $txt
     | (if $caught then "ok"
-       elif $upg_state == "running" then "upgrading"
-       elif $upg_state == "failed" then "upgrade-failed"
        elif $stored == null then
          if $model_ready then "no-record"
          elif ($init_status == "" or $init_status == "discovering" or $startup_reconcile) then "starting"
@@ -1267,15 +1264,19 @@ storage_version_kind() {
     parsed=$(printf '%s' "$health" | "$JQ" -c "$STORAGE_VER_JQ" 2>/dev/null) || return 0
     SV_KIND=$(json_get "$parsed" '.kind'); SV_CAUGHT_UP=$(json_get "$parsed" '.caught_up | tostring')
     SV_TEXT=$(json_get "$parsed" '.text'); SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
-    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup && "$SV_KIND" != upgrading && "$SV_KIND" != upgrade-failed ]]; then
-        if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
-            local why="${R_REASON:-没有给出原因}"
-            SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
-        elif [[ "$R_EXPLICIT_LOADING" == true && "$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')" == '' ]]; then
-            local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
-            SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup ]]; then
+        local stored_val
+        stored_val=$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')
+        if [[ -z "$stored_val" ]]; then
+            if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
+                local why="${R_REASON:-没有给出原因}"
+                SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
+            elif [[ "$R_EXPLICIT_LOADING" == true ]]; then
+                local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
+                SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+            fi
         fi
     fi
     return 0
@@ -1508,7 +1509,7 @@ wait_storage_version() {
         SV_WAITED=$(( SECONDS - started ))
         local waitable=false
         case "$SV_KIND" in
-            starting|room-loading|upgrading|unknown) waitable=true ;;
+            starting|room-loading|unknown) waitable=true ;;
             awaiting-model) backend_busy; [[ "$BUSY_KNOWN" == true && -n "$BUSY_REASONS" ]] && waitable=true ;;
         esac
         [[ "$waitable" != true ]] && return 0
@@ -1563,7 +1564,7 @@ cmd_up() {
                     if [[ "$SV_KIND" != ok ]]; then
                         local wnote=''; (( SV_WAITED >= 1 )) && wnote="等了 $SV_WAITED 秒，"
                         say "  先不起 rs-server：${wnote}后端的库版本还没对上（$SV_TEXT）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
-                        [[ "$SV_KIND" == awaiting-model ]] && say '  下一步：先初始化至少一个设计库（./stack.sh init <库号> 或在界面初始化），做完再运行 ./stack.sh up 即可补起 rs-server。'
+                        say '  下一步：启动仅做数据库版本兼容性检查（统一以 aios_core 为准），不触发升级；请确认 aios-database、rs-server 与数据库版本一致，或备份旧库目录后重起新库。'
                         rs_deferred=true; rs_up=false
                         continue
                     fi

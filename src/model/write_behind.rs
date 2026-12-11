@@ -2655,13 +2655,6 @@ mod tests {
             Some((dbnum, "写后台批次")),
             "{model_face:#}"
         );
-        let upgrade = crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade(dbnum)
-            .await
-            .expect_err("the write-behind is writing the dbnum");
-        assert!(
-            upgrade.to_string().contains("有写后台批次在飞"),
-            "{upgrade:#}"
-        );
         assert!(controller.state().pending.contains_key(&key), "回 busy 时条目原样留着");
         controller.state().pending.remove(&key);
         controller

@@ -987,7 +987,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     if !crate::options::data_face().is_read_through() {
         crate::store_ops::tree_idx::start(hydrated_states.iter().map(|state| state.dbnum));
     }
-    crate::runtime_exec::storage_upgrade::probe_fresh_database_before_startup_writes().await;
+    crate::store_ops::storage_version_reconcile::probe_fresh_database_before_startup_writes().await;
     let stage = startup_step_begin("retired-tables", "确认退役表与函数不存在（一次性幂等迁移）");
     retire_publish_run_tables().await;
     startup_step_done("retired-tables", stage, "");

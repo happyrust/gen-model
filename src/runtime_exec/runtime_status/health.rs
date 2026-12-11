@@ -126,29 +126,13 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
 
 /// 数据库架构版本这一格（顶层 `/health.storage_version`）。
 pub fn storage_version_health() -> Value {
-    let upgrade = crate::runtime_exec::storage_upgrade::last_progress();
     match crate::store_ops::storage_version_reconcile::last_report() {
         Some(report) => json!({
             "expected": report.expected,
             "stored": report.stored,
             "caught_up": report.is_caught_up(),
-            "upgrade_required": !report.is_caught_up(),
             "shape": report.shape,
             "rebuild": report.rebuild,
-            "upgrade": match &upgrade {
-                Some(progress) => json!({
-                    "state": progress.state(),
-                    "requested": progress.requested,
-                    "done": progress.done.len(),
-                    "done_dbnums": progress.done,
-                    "failed": progress.failed,
-                    "started_at": progress.started_at,
-                    "finished_at": progress.finished_at,
-                    "full_scope": progress.full_scope,
-                    "shared_wipe": progress.shared_wipe,
-                }),
-                None => json!({ "state": "idle" }),
-            },
         }),
         None => Value::Null,
     }
@@ -602,12 +586,6 @@ where
         .is_none()
     {
         degraded.push("storage_version_refresh");
-    }
-    if within_health_budget(crate::runtime_exec::storage_upgrade::reconcile_progress(increment))
-        .await
-        .is_none()
-    {
-        degraded.push("storage_upgrade_reconcile");
     }
     let (worker_alive, worker_idle_secs) = crate::runtime_exec::batch_worker::worker_liveness();
     let http_addresses = json!({

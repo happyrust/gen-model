@@ -521,25 +521,6 @@ impl<'a> ManualUpdateService<'a> {
         }
     }
 
-    pub async fn start_storage_upgrade(
-        &self,
-        project: &str,
-        mdb: Option<&str>,
-        requested: &[u32],
-        full_scope: bool,
-    ) -> anyhow::Result<(
-        crate::runtime_exec::storage_upgrade::StorageUpgradeProgress,
-        ManualEnqueueReceipt,
-    )> {
-        crate::runtime_exec::storage_upgrade::start_with_enqueue(
-            self.increment.as_ref(),
-            requested,
-            full_scope,
-            |options| self.enqueue_manual_update_with(project, mdb, Some(requested), options),
-        )
-        .await
-    }
-
     /// Idempotently establish the current-file baseline for one project dbnum.
     /// This is the non-UI entry point used by regression tooling. It shares the
     /// same scoped initializer as confirmed manual update execution.
@@ -2971,13 +2952,8 @@ impl<'a> ManualUpdateService<'a> {
                 "wipe_reinit",
                 &format!("{reason}，按 ADR-021 整库清空重建"),
             );
-            let purge_geometry =
-                crate::runtime_exec::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
-            let wiped = if purge_geometry {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
-            } else {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
-            };
+            let wiped =
+                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await;
             match wiped {
                 Ok(report) => {
                     let note = format!(
@@ -3001,13 +2977,9 @@ impl<'a> ManualUpdateService<'a> {
                             start_sesno_time: None,
                             end_sesno_time: None,
                             status: BatchStatus::Failed,
-                            message: Some(if purge_geometry {
-                                format!("{reason}；升级清库失败: {error:#}")
-                            } else {
-                                format!(
-                                    "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
-                                )
-                            }),
+                            message: Some(format!(
+                                "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
+                            )),
                             merged_sesnos: Vec::new(),
                             merged_sesno_times: Vec::new(),
                             changed_elements: 0,
