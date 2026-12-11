@@ -67,14 +67,51 @@ pub fn relation_by_surfaces(panel: &TriMesh, element: &TriMesh) -> Relation {
         Ok(false) => {}
         Err(_) => return Relation::Undecidable("trimesh pair intersection unsupported".into()),
     }
-    // 表面不相交：要么一个在另一个里面，要么分离。任取一个顶点即可定。
-    if point_inside_panel(panel, &element.vertices()[0]) {
+    // 表面不相交：每个连通分量要么整块在另一张网里面，要么整块在外面，所以**每块**取一个顶点即可定。
+    // 只取一个顶点只对单块实体成立：一件由几块互不相连的实体组成、一块在房内一块在房外的元素会被判成分离。
+    let seeds = component_seeds(element);
+    let inside = seeds.iter().filter(|seed| point_inside_panel(panel, seed)).count();
+    if inside == seeds.len() {
         return Relation::Contained;
     }
-    if is_closed(element) && point_inside_panel(element, &panel.vertices()[0]) {
+    if inside > 0 {
+        return Relation::Intersecting;
+    }
+    if is_closed(element)
+        && component_seeds(panel)
+            .iter()
+            .all(|seed| point_inside_panel(element, seed))
+    {
         return Relation::Encloses;
     }
     Relation::Disjoint
+}
+
+/// 每个连通分量（按三角形共用顶点连通）取一个被三角形用到的顶点。
+fn component_seeds(mesh: &TriMesh) -> Vec<parry3d::math::Point<parry3d::math::Real>> {
+    let mut parent: Vec<u32> = (0..mesh.vertices().len() as u32).collect();
+    fn root(parent: &mut [u32], mut v: u32) -> u32 {
+        while parent[v as usize] != v {
+            parent[v as usize] = parent[parent[v as usize] as usize];
+            v = parent[v as usize];
+        }
+        v
+    }
+    for tri in mesh.indices() {
+        let a = root(&mut parent, tri[0]);
+        for &other in &tri[1..] {
+            let b = root(&mut parent, other);
+            parent[b as usize] = a;
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut seeds = Vec::new();
+    for tri in mesh.indices() {
+        if seen.insert(root(&mut parent, tri[0])) {
+            seeds.push(mesh.vertices()[tri[0] as usize]);
+        }
+    }
+    seeds
 }
 
 /// 方法 B 的结果：重叠体积与元素自身体积（mm³）。
@@ -403,6 +440,27 @@ mod tests {
         let element = tri_mesh(&box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), Mat4::IDENTITY);
         assert!(matches!(relation_by_surfaces(&panel, &element), Relation::Undecidable(_)));
         assert!(overlap_by_volume(&open, DMat4::IDENTITY, &box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), DMat4::IDENTITY).is_err());
+    }
+
+    /// 7997 上 `24381_110080`：元素由几块互不相连的实体组成，一块整块在房内、一块在房外，表面都不碰墙。
+    /// 只拿第一个顶点判内外会把它判成分离，体积求交却是 0.5。
+    #[test]
+    fn oracle_sees_a_multi_part_element_with_one_part_inside() {
+        let panel_mesh = room();
+        let panel = tri_mesh(&panel_mesh, Mat4::IDENTITY);
+        for outside_first in [true, false] {
+            let outside = box_mesh_for_test(Vec3::splat(2000.0), Vec3::splat(2200.0));
+            let inside = box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0));
+            let (mut parts, second) = if outside_first { (outside, inside) } else { (inside, outside) };
+            let offset = parts.vertices.len() as u32;
+            parts.vertices.extend(second.vertices.iter().copied());
+            parts.indices.extend(second.indices.iter().map(|i| i + offset));
+            parts.aabb = parts.cal_aabb();
+            let element = tri_mesh(&parts, Mat4::IDENTITY);
+            assert_eq!(relation_by_surfaces(&panel, &element), Relation::Intersecting, "outside_first={outside_first}");
+            let got = overlap(&panel_mesh, &parts, Mat4::IDENTITY).fraction().unwrap();
+            assert!((got - 0.5).abs() < 1e-6, "outside_first={outside_first}: fraction {got}");
+        }
     }
 
     // ---- 先红：现行采样判据 vs 判定器。修判据（T3 / T4）之前这几条应当失败 ----
