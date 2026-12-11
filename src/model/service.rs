@@ -76,6 +76,7 @@ pub use crate::model::source_inputs::{
 };
 pub use window_plan::{
     RigidMotionReport, RigidMotionUnit, UnitDelta, UnitPublishReport, UnitPublishUnit,
+    WindowPlanCacheStats, window_plan_cache_stats,
 };
 pub use delta_publish::{BakedElement, BakedLineEntry, BakedSnapshot, apply_geometry_delta};
 

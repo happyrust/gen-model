@@ -387,7 +387,7 @@ struct ScopeState {
     /// 生成根 → 这根最近一次 `WholeRoot` 提交带来的路由成员 P 点集（`pe_ptset` 行的来源）。
     /// 有条目 = 本进程这一世真提交过（空表也是条目）；没条目的根（从库里恢复的视图、没带点集的旧产物）落库时不动它的 `pe_ptset` 行。
     point_sets: BTreeMap<i64, Vec<crate::model::ptset_rows::ProjectedPointSet>>,
-    /// 独立 3D 线框存储：绝不混入 `geometries` / `by_ancestor` / `root_bounds` / `room_changes`。
+    /// 独立 3D 线框存储：绝不混入 `geometries` / `by_ancestor` / `root_bounds`。
     lines: BTreeMap<String, ProjectedLine>,
     /// 生成根 → 挂在该根下的线框 `record_id`。
     lines_by_root: BTreeMap<i64, BTreeSet<String>>,
@@ -407,8 +407,6 @@ struct ScopeState {
     /// [`ModelMemoryStore::restore_dbnum`] 靠它判断「读库那几秒里有没有人提交过」。
     commit_epochs: BTreeMap<u32, u64>,
     by_source: BTreeMap<(u32, i64), BTreeSet<String>>,
-    room_changes: BTreeMap<u32, BTreeMap<i64, GeometryChange>>,
-    room_baselines: BTreeSet<u32>,
     /// F3 落库收口（ADR-073 D13，2026-09-19 晚）：本进程**这一世**写进各库 `dbnum_watermark.model_room_stray_generations`
     /// 的代号。只有这些代号写过的根，ACK 才在这份投影里、准入点名点得到；那一格里别的代号是重启前那一世写的，
     /// 点不到——`room::recompute::request_for_task` 见了就整库。随本库 ACK 整体作废一并清掉。
@@ -419,7 +417,6 @@ struct ScopeState {
     /// ——这样的根不进按根数限额的逐出候选，它的 ACK 是 `room::recompute::stale_acked_roots` 与
     /// `query_service::room_calculation_status` 点得到它的唯一证据（d-149 补丁，2026-09-22）。
     stamped_room_generations: BTreeMap<u32, String>,
-    model_digests: BTreeMap<u32, [u8; 32]>,
     /// 生成根 → 最近一次盖回执的序号（单调计数，不是时刻）。按根数限额逐出时的 LRU 键
     commit_ticks: BTreeMap<i64, u64>,
     next_commit_tick: u64,
@@ -440,50 +437,7 @@ impl std::fmt::Debug for ScopeState {
     }
 }
 
-/// Coalesced from the last room ACK through the current projection. A deletion
-/// keeps its old bounds even when the last geometry of the member disappears.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(crate) struct GeometryChange {
-    pub before: Vec<[[f32; 3]; 2]>,
-    pub after: Vec<[[f32; 3]; 2]>,
-}
-
 impl ScopeState {
-    fn toggle_digest(&mut self, record: &ProjectedGeometry) {
-        // Include the unique record identity, so equal geometry cannot cancel.
-        let bytes = serde_json::to_vec(record).expect("projection is serializable");
-        let hash = Sha256::digest(bytes);
-        let digest = self.model_digests.entry(record.dbnum).or_default();
-        for (target, byte) in digest.iter_mut().zip(hash) {
-            *target ^= byte;
-        }
-    }
-
-    fn observe_member(&mut self, record: &ProjectedGeometry) {
-        let member = packed_refno(record.source_refno);
-        if self
-            .room_changes
-            .get(&record.dbnum)
-            .is_some_and(|changes| changes.contains_key(&member))
-        {
-            return;
-        }
-        let before = self
-            .by_source
-            .get(&(record.dbnum, member))
-            .into_iter()
-            .flatten()
-            .filter_map(|id| self.geometries.get(id))
-            .map(|row| row.world_bounds)
-            .collect();
-        self.room_changes.entry(record.dbnum).or_default().insert(
-            member,
-            GeometryChange {
-                before,
-                after: Vec::new(),
-            },
-        );
-    }
     fn bump_epoch(&mut self, dbnum: u32) {
         *self.commit_epochs.entry(dbnum).or_default() += 1;
     }
@@ -572,9 +526,7 @@ impl ScopeState {
 
     fn insert(&mut self, record: ProjectedGeometry) {
         let dbnum = record.dbnum;
-        self.observe_member(&record);
         self.remove(&record.record_id);
-        self.toggle_digest(&record);
         self.by_source
             .entry((dbnum, packed_refno(record.source_refno)))
             .or_default()
@@ -605,28 +557,10 @@ impl ScopeState {
     }
 
     fn remove(&mut self, record_id: &str) -> Option<ProjectedGeometry> {
-        self.remove_internal(record_id, true)
-    }
-
-    /// 只把这条记录从驻留视图里摘掉，不记成模型删除。索引照常变，但
-    fn evict(&mut self, record_id: &str) -> Option<ProjectedGeometry> {
-        self.remove_internal(record_id, false)
-    }
-
-    fn remove_internal(
-        &mut self,
-        record_id: &str,
-        observe_change: bool,
-    ) -> Option<ProjectedGeometry> {
-        let previous = self.geometries.get(record_id)?.clone();
-        if observe_change {
-            self.observe_member(&previous);
-        }
         let record = self.geometries.remove(record_id)?;
         self.record_bytes = self
             .record_bytes
             .saturating_sub(approx_record_bytes(&record));
-        self.toggle_digest(&record);
         let key = (record.dbnum, packed_refno(record.source_refno));
         if let Some(ids) = self.by_source.get_mut(&key) {
             ids.remove(record_id);
@@ -818,7 +752,7 @@ impl ScopeState {
                     .any(|ancestor| self.receipts.contains_key(ancestor))
             });
             if !shared {
-                self.evict(&id);
+                self.remove(&id);
             }
         }
     }
@@ -1291,15 +1225,6 @@ pub struct ModelMemoryStore {
 static STORE: OnceLock<ModelMemoryStore> = OnceLock::new();
 
 impl ModelMemoryStore {
-    /// A restored projection has no complete deletion history. Until an exact
-    /// room ACK, compare against the complete local membership baseline.
-    #[cfg(test)]
-    pub(crate) fn room_baseline_known(&self, dbnum: u32) -> bool {
-        self.read(LockLane::Current)
-            .get(&ScopeKey::Current)
-            .is_some_and(|state| state.room_baselines.contains(&dbnum))
-    }
-
     /// 记下「本进程这一世按 `generation` 写进了 `dbnum` 的 `model_room_stray_generations`」——
     /// `model::db_adapter::note_stray_generation_written` 在那一句随本组提交成功之后调（F3 落库收口）。
     pub(crate) fn note_stray_generation_written(&self, dbnum: u32, generation: &str) {
@@ -1377,63 +1302,6 @@ impl ModelMemoryStore {
             })
             .filter_map(|id| state.geometries.get(id).cloned())
             .collect()
-    }
-    #[cfg(test)]
-    pub(crate) fn room_snapshot(
-        &self,
-        dbnum: u32,
-        full: bool,
-    ) -> (
-        u64,
-        String,
-        BTreeMap<i64, GeometryChange>,
-        Vec<ProjectedGeometry>,
-    ) {
-        let scopes = self.read(LockLane::Current);
-        let Some(state) = scopes.get(&ScopeKey::Current) else {
-            return (0, hex::encode([0u8; 32]), BTreeMap::new(), Vec::new());
-        };
-        let mut changes = state.room_changes.get(&dbnum).cloned().unwrap_or_default();
-        if full {
-            for ((db, member), _) in state.by_source.range((dbnum, i64::MIN)..=(dbnum, i64::MAX)) {
-                if *db == dbnum {
-                    changes.entry(*member).or_default();
-                }
-            }
-        }
-        let mut records = Vec::new();
-        for (member, change) in &mut changes {
-            let rows = state
-                .by_source
-                .get(&(dbnum, *member))
-                .into_iter()
-                .flatten()
-                .filter_map(|id| state.geometries.get(id));
-            for row in rows {
-                change.after.push(row.world_bounds);
-                records.push(row.clone());
-            }
-        }
-        (
-            state.commit_epochs.get(&dbnum).copied().unwrap_or(0),
-            hex::encode(state.model_digests.get(&dbnum).copied().unwrap_or_default()),
-            changes,
-            records,
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ack_rooms(&self, dbnum: u32, epoch: u64) -> bool {
-        let mut scopes = self.write(LockLane::Current);
-        let Some(state) = scopes.get_mut(&ScopeKey::Current) else {
-            return epoch == 0;
-        };
-        if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != epoch {
-            return false;
-        }
-        state.room_changes.remove(&dbnum);
-        state.room_baselines.insert(dbnum);
-        true
     }
     pub fn global() -> &'static Self {
         STORE.get_or_init(Self::default)
@@ -1631,7 +1499,6 @@ impl ModelMemoryStore {
         if state.commit_epochs.get(&dbnum).copied().unwrap_or(0) != expected_epoch {
             return false;
         }
-        state.room_baselines.remove(&dbnum);
         let old = state
             .geometries
             .values()
@@ -1718,14 +1585,13 @@ impl ModelMemoryStore {
                     .any(|ancestor| *ancestor != packed && state.receipts.contains_key(ancestor))
             });
             if !shared {
-                state.evict(&id);
+                state.remove(&id);
             }
         }
         for record in records {
             state.insert(record);
         }
         state.clear_root_lines(root);
-        state.room_baselines.remove(&dbnum);
         state.invalidated_roots.remove(&packed);
         state.receipts.insert(packed, receipt);
         state.refresh_root_bounds(packed);
@@ -1783,7 +1649,6 @@ impl ModelMemoryStore {
     pub(crate) fn clear_dbnum(&self, _authority: &RemovalAuthority, dbnum: u32) {
         let mut scopes = self.write(LockLane::Current);
         let state = scopes.entry(ProjectionScope::Current.key()).or_default();
-        state.room_baselines.remove(&dbnum);
         let old = state
             .geometries
             .values()
@@ -1831,8 +1696,6 @@ impl ModelMemoryStore {
         state.stray_generations_written.remove(&dbnum);
         state.stamped_room_generations.remove(&dbnum);
         state.published_sesno.remove(&dbnum);
-        state.room_changes.remove(&dbnum);
-        state.model_digests.remove(&dbnum);
         state.bump_epoch(dbnum);
     }
 

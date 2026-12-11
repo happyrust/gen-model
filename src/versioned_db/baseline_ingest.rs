@@ -37,8 +37,9 @@ use crate::versioned_db::baseline::{
 pub(crate) use crate::store_ops::persist_writer::{
     Lane, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
-/// `sync_chunk_size` 没写时一块的元素数（与 legacy 同值：对绝大多数库等于整文件一块）。
-const DEFAULT_CHUNK_ELEMENTS: usize = 10_0000;
+/// `sync_chunk_size` 没写时一块的元素数。1 万与 10 万在 7997（17 万元素）上耗时持平，
+/// 峰值私有内存低约 170 MB：解析侧不再整块等写者（2026-12-11 rocksdb 实测）。
+const DEFAULT_CHUNK_ELEMENTS: usize = 10_000;
 
 /// 一个库文件的基线摄入回执。
 #[derive(Debug, Clone)]

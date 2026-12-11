@@ -88,7 +88,7 @@ parse_toml() {
 declare -A KNOWN=(
     [stack]='name root private_temp'
     [project]='e3d_root name dir code mdb e3d_version'
-    [database]='enabled exe host port user password data_dir'
+    [database]='enabled exe host port user password data_dir memory_limit_mb'
     [backend]='exe port work_dir config_template resource_dir schema_root plant_ui_web_root rvm_check_dir watch_dbnums'
     [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
     [frontend]='enabled kind root node port exe conf_template'
@@ -157,6 +157,8 @@ load_config() {
     DB_EXE=$(resolve_path "$(cfg database.exe)" "$ROOT")
     DB_USER=$(cfg database.user); DB_PASSWORD=$(cfg database.password)
     DB_DATA_DIR=$(resolve_path "$(cfg database.data_dir data/surreal)" "$ROOT")
+    DB_MEM_LIMIT_MB=$(cfg database.memory_limit_mb 2048)
+    [[ "$DB_MEM_LIMIT_MB" =~ ^[0-9]+$ ]] || die 2 "配置$(cfg_at database.memory_limit_mb)[database] memory_limit_mb 要写不小于 0 的整数（MB，0 = 不设上限），现在是「$DB_MEM_LIMIT_MB」"
     DB_PROBE_HOST="$DB_HOST"; case "$DB_HOST" in 0.0.0.0|::|localhost) DB_PROBE_HOST=127.0.0.1 ;; esac
     DB_MANAGED=false
     if [[ "$DB_ENABLED" == true ]]; then case "$DB_HOST" in 127.*|localhost|0.0.0.0|::|::1) DB_MANAGED=true ;; esac; fi
@@ -772,7 +774,14 @@ service_spec() {
             SPEC_EXE="$DB_EXE"; SPEC_CWD=$(dirname "$DB_DATA_DIR")
             # 数据目录用相对写法（工作目录设成它的上一级），和 Windows 上的起法一样。
             SPEC_ARGS=(start --no-banner --bind "$DB_HOST:$DB_PORT" "rocksdb:$(basename "$DB_DATA_DIR")")
-            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0"); extra_env database.env
+            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0")
+            local db_item db_key db_val
+            # RocksDB Block Cache 1 GiB + 写缓冲 64 MiB × 4，合计约 1.3 GiB，装进 [database] memory_limit_mb
+            for db_item in SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824 SURREAL_ROCKSDB_WRITE_BUFFER_SIZE=67108864 SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER=4 SURREAL_ROCKSDB_MAX_OPEN_FILES=256 SURREAL_ROCKSDB_BACKGROUND_FLUSH=true; do
+                db_key="${db_item%%=*}"; db_val="${db_item#*=}"
+                if ! cfg_has "database.env.$db_key"; then SPEC_ENV+=("$db_key=$db_val"); fi
+            done
+            extra_env database.env
             if [[ "$secrets" == secrets ]]; then
                 local user pass
                 user=$(toml_top_get "$BACKEND_CONFIG" v_user); pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
@@ -782,7 +791,7 @@ service_spec() {
         backend)
             SPEC_EXE="$BACKEND_EXE"; SPEC_CWD="$BACKEND_WORK"; SPEC_ARGS=()
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
-                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=134217728" "RUST_BACKTRACE=1")
+                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
             backend_auto_mem_env
             extra_env backend.env ;;
@@ -799,6 +808,20 @@ service_spec() {
     esac
 }
 
+# 数据库的内存硬上限：能用 systemd-run --scope 就套一层 MemoryMax（scope 模式原地 exec，进程号不变），
+# 用不了就只提示、照常起。结果放在 MEM_LAUNCH 里，作为启动命令的前缀。
+mem_limit_launcher() {
+    MEM_LAUNCH=()
+    (( DB_MEM_LIMIT_MB > 0 )) || return 0
+    local user_flag=''; [[ "$(id -u)" -eq 0 ]] || user_flag='--user'
+    if command -v systemd-run >/dev/null 2>&1 && systemd-run $user_flag --scope -q -p MemoryMax=64M true </dev/null >/dev/null 2>&1; then
+        MEM_LAUNCH=(systemd-run $user_flag --scope -q -p "MemoryMax=${DB_MEM_LIMIT_MB}M" --)
+        say "  数据库内存上限 ${DB_MEM_LIMIT_MB} MB（systemd scope MemoryMax）"
+    else
+        say "  ⚠ 这台机器用不了 systemd-run --scope，数据库不设内存硬上限（只靠 RocksDB 缓存参数）；不要这句提示就在 [database] 写 memory_limit_mb = 0"
+    fi
+}
+
 # 起一个服务。setsid 让它脱离当前终端会话（关终端、断开 ssh 都不带走它）；sh 把自己的进程号写进 pid 文件、
 # 把输入输出接好，然后原地换成服务本身，所以那个进程号就是服务的进程号。
 start_service() {
@@ -807,12 +830,13 @@ start_service() {
     [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
     local pid_file="$RUN_DIR/$name.spawn.pid"; rm -f "$pid_file"
+    MEM_LAUNCH=(); [[ "$name" == database ]] && mem_limit_launcher
     # 子 shell 里一路 exec 下去，不留下等着的 bash；输入输出都接到别处，锁文件（9 号）先关掉——
     # 否则服务会一直拿着入口的输出管道和这把锁，调用方读不到结束，下一条 stack 命令也拿不到锁。
     (
         cd "$SPEC_CWD" || exit 1
         exec 9>&-
-        exec env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
+        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
     ) &
     local pid='' waited=0
     while (( waited < 150 )); do pid=$(cat "$pid_file" 2>/dev/null || true); [[ -n "$pid" ]] && break; sleep 0.1; waited=$(( waited + 1 )); done

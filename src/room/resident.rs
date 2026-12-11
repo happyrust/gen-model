@@ -2185,6 +2185,26 @@ impl ResidentRooms {
             .collect()
     }
 
+    pub(crate) fn memory_stats(&self) -> Option<ResidentRoomMemoryStats> {
+        let models = [
+            &self.published.current,
+            &self.published.previous,
+            &self.latest.current,
+            &self.latest.previous,
+        ]
+        .into_iter()
+        .filter(|generation| generation.is_some())
+        .count();
+        let mesh_guard = self.meshes.inner.try_read().ok()?;
+        let meshes = mesh_guard.len();
+        let mesh_bytes = mesh_guard.values().map(|mesh| tri_mesh_bytes(mesh)).sum();
+        Some(ResidentRoomMemoryStats {
+            models,
+            meshes,
+            mesh_bytes,
+        })
+    }
+
     /// 「重新初始化房间模型」的进程内清理（Spec 036 FR-003）：两种形态的两代模型、面板网格缓存、换代段账本
     /// 一起放掉，回到进程刚起来、还没建过模型的样子。返回放掉了什么。
     /// （之后逐库重算会把那个库整库重写）；新模型从空缓存建起，一块旧网格都拿不到。账本清空与进程重启等价：
@@ -2228,9 +2248,27 @@ pub struct ForgottenRooms {
     pub swap_segments: usize,
 }
 
+static ROOMS: OnceLock<RwLock<ResidentRooms>> = OnceLock::new();
+
+/// `/health.model_cache.resident_rooms` 的非阻塞内存快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ResidentRoomMemoryStats {
+    pub models: usize,
+    pub meshes: usize,
+    pub mesh_bytes: usize,
+}
+
+/// 非阻塞读取常驻房间模型代与三角网缓存字节数；未初始化返回全零，持锁争用时返回 `None`。
+pub fn resident_memory_stats() -> Option<ResidentRoomMemoryStats> {
+    let Some(lock) = ROOMS.get() else {
+        return Some(ResidentRoomMemoryStats::default());
+    };
+    let rooms = lock.try_read().ok()?;
+    rooms.memory_stats()
+}
+
 /// 进程级单例。锁只在取放 `Arc` 的那一瞬持有，不跨 `await`。
 pub(crate) fn resident_rooms() -> &'static RwLock<ResidentRooms> {
-    static ROOMS: OnceLock<RwLock<ResidentRooms>> = OnceLock::new();
     ROOMS.get_or_init(|| RwLock::new(ResidentRooms::default()))
 }
 

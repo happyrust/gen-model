@@ -151,6 +151,9 @@ pub struct DbOptionExt {
     /// 生成用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 200,000；0 = 不限）。详见 [`model_element_cache_max_entries`]。
     #[serde(default)]
     pub model_element_cache_max_entries: Option<usize>,
+    /// 共享读视图与版本检查用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 50,000；0 = 不限）。详见 [`mdb_read_cache_max_entries`]。
+    #[serde(default)]
+    pub mdb_read_cache_max_entries: Option<usize>,
     /// 生成输入缓存最多同时留多少个库的 `GenerationInput`（没写 = 0 = 不限）。详见 [`model_generation_input_max_dbnums`]。
     #[serde(default)]
     pub model_generation_input_max_dbnums: Option<usize>,
@@ -512,6 +515,7 @@ impl From<DbOption> for DbOptionExt {
             model_memory_slice_elements: None,
             model_overlay_max_roots: None,
             model_element_cache_max_entries: None,
+            mdb_read_cache_max_entries: None,
             model_generation_input_max_dbnums: None,
             model_historical_snapshots_max: None,
             model_whole_library_retry_limit: None,
@@ -629,6 +633,8 @@ struct DbOptionExtFields {
     model_overlay_max_roots: Option<usize>,
     #[serde(default)]
     model_element_cache_max_entries: Option<usize>,
+    #[serde(default)]
+    mdb_read_cache_max_entries: Option<usize>,
     #[serde(default)]
     model_generation_input_max_dbnums: Option<usize>,
     #[serde(default)]
@@ -927,6 +933,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_memory_slice_elements: ext.model_memory_slice_elements,
         model_overlay_max_roots: ext.model_overlay_max_roots,
         model_element_cache_max_entries: ext.model_element_cache_max_entries,
+        mdb_read_cache_max_entries: ext.mdb_read_cache_max_entries,
         model_generation_input_max_dbnums: ext.model_generation_input_max_dbnums,
         model_historical_snapshots_max: ext.model_historical_snapshots_max,
         model_whole_library_retry_limit: ext.model_whole_library_retry_limit,
@@ -1026,6 +1033,8 @@ pub fn model_memory_slice_elements() -> usize {
 pub const MODEL_OVERLAY_MAX_ROOTS_ENV: &str = "AIOS_MODEL_OVERLAY_MAX_ROOTS";
 /// 环境变量名：一次性覆盖 [`model_element_cache_max_entries`]，不必改配置文件。
 pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV: &str = "AIOS_MODEL_ELEMENT_CACHE_MAX_ENTRIES";
+/// 环境变量名：一次性覆盖 [`mdb_read_cache_max_entries`]，不必改配置文件。
+pub const MDB_READ_CACHE_MAX_ENTRIES_ENV: &str = "AIOS_MDB_READ_CACHE_MAX_ENTRIES";
 /// 环境变量名：一次性覆盖 [`model_generation_input_max_dbnums`]，不必改配置文件。
 pub const MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV: &str = "AIOS_MODEL_GENERATION_INPUT_MAX_DBNUMS";
 /// 环境变量名：一次性覆盖 [`model_historical_snapshots_max`]，不必改配置文件。
@@ -1039,6 +1048,8 @@ pub const MODEL_OVERLAY_MAX_ROOTS_DEFAULT: usize = 50_000;
 /// 每份 `DbSet` **3.6–4.7 KB / 元素**（7997 176,982 条 643.8 MB、1112 30,967 条 121.8 MB、8000 11,674 条 54.9 MB），
 /// 200,000 条 ≈ 0.7–0.95 GB / 库；样例里最大的 7997 整库一遍只装到 177k，默认值下一遍生成不会清一次，
 pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT: usize = 200_000;
+/// [`mdb_read_cache_max_entries`] 没写时的默认值：50,000 条，防止共享读视图与版本检查缓存无界膨胀。
+pub const MDB_READ_CACHE_MAX_ENTRIES_DEFAULT: usize = 50_000;
 /// [`model_generation_input_max_dbnums`] 没写时的默认值：**0 = 不限**（ADR-084 D3，2026-09-22）。
 /// 与 ADR-082 D5 同一条路——先只加能力、行为一个字不变，真机量过「每窗重开一份 `GenerationInput` 的代价」
 /// （两库交替窗 × 上限 1）再定数字；候选 2–4（一个长驻实例通常同时活跃的 DESI 库数）。
@@ -1073,6 +1084,18 @@ pub fn model_element_cache_max_entries() -> usize {
             .as_deref(),
         load_ext_fields().model_element_cache_max_entries,
         MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT,
+    )
+}
+
+/// 共享读视图与版本检查用 `DbSet` 的池级元素缓存最多装多少个**元素**
+/// （`DbOption.toml` 的 `mdb_read_cache_max_entries`，环境变量 [`MDB_READ_CACHE_MAX_ENTRIES_ENV`] 压过；0 = 不限）。
+pub fn mdb_read_cache_max_entries() -> usize {
+    effective_count_limit(
+        std::env::var(MDB_READ_CACHE_MAX_ENTRIES_ENV)
+            .ok()
+            .as_deref(),
+        load_ext_fields().mdb_read_cache_max_entries,
+        MDB_READ_CACHE_MAX_ENTRIES_DEFAULT,
     )
 }
 

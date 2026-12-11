@@ -153,6 +153,14 @@ protect_ports = [8009, 8022]
     Assert-ConfigError ($text.Replace('cors_origins = ["http://a.example.invalid:8080"]', 'cors_origins = ["a.example.invalid/path"]')) 'cors_origins 里每一项要写成' '跨域来源写得不对'
 }
 
+Test '数据库内存硬上限：[database] memory_limit_mb 缺省 2048，可改、0 = 不设，负数或非整数报错' {
+    Assert-Equal 2048 (Get-StackConfig (New-TestConfig $script:CfgBase)).Database.MemoryLimitMb '缺省 2048 MB'
+    Assert-Equal 3072 (Get-StackConfig (New-TestConfig (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = 3072"))).Database.MemoryLimitMb '可以改'
+    Assert-Equal 0 (Get-StackConfig (New-TestConfig (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = 0"))).Database.MemoryLimitMb '0 = 不设上限'
+    Assert-ConfigError (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = -1") '不能是负数' '负数'
+    Assert-ConfigError (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = `"2G`"") '要写整数' '写成字符串'
+}
+
 Test '数据库连接信息：[database] 可配 host / user / password' {
     $text = Edit-Base 'port = 51009' "host = `"10.0.0.12`"`nport = 51009`nuser = `"ops`"`npassword = `"p@ss123`""
     $cfg = Get-StackConfig (New-TestConfig $text)

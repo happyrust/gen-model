@@ -685,33 +685,6 @@ fn canonical_room_input_is_not_reported_as_a_boolean_mesh() {
 }
 
 #[test]
-fn restored_room_baseline_requires_new_ack_and_is_dbnum_scoped() {
-    let store = store();
-    let root = RefNo::new(24381, 1);
-    store.commit(
-        ProjectionScope::Current,
-        vec![ProjectionCommit {
-            upserts: vec![record("a", root, root, 7997), record("b", root, root, 1112)],
-            ..Default::default()
-        }],
-    );
-    assert!(!store.room_baseline_known(7997));
-    assert!(store.ack_rooms(7997, store.commit_epoch(7997)));
-    assert!(store.ack_rooms(1112, store.commit_epoch(1112)));
-    assert!(store.room_baseline_known(7997));
-    let epoch = store.commit_epoch(7997);
-    assert!(!store.restore_dbnum(7997, vec![], vec![], epoch + 1));
-    assert!(store.room_baseline_known(7997), "rejected restore preserves baseline");
-    assert!(store.restore_dbnum(7997, vec![], vec![], epoch));
-    assert!(!store.room_baseline_known(7997), "restored empty model may have deleted prior members");
-    assert!(store.room_baseline_known(1112), "other database baseline stays valid");
-    assert!(!store.ack_rooms(7997, epoch));
-    assert!(!store.room_baseline_known(7997));
-    assert!(store.ack_rooms(7997, store.commit_epoch(7997)));
-    assert!(store.room_baseline_known(7997));
-}
-
-#[test]
 fn clearing_one_dbnum_drops_only_its_projection_and_advances_the_epoch() {
     let store = store();
     let root_a = RefNo::new(24381, 1);
@@ -746,7 +719,7 @@ fn clearing_one_dbnum_drops_only_its_projection_and_advances_the_epoch() {
 }
 
 #[test]
-fn room_changes_preserve_old_bounds_and_newer_obligations() {
+fn moving_and_removing_records_updates_bounds_and_record_bytes_cleanly() {
     let store = store();
     let root = RefNo::new(24381, 1);
     let member = RefNo::new(24381, 2);
@@ -754,33 +727,25 @@ fn room_changes_preserve_old_bounds_and_newer_obligations() {
     let put = |row| {
         store.commit(
             ProjectionScope::Current,
-            vec![ProjectionCommit { upserts: vec![row],..Default::default() }],
+            vec![ProjectionCommit { upserts: vec![row], ..Default::default() }],
         )
     };
     put(original.clone());
-    let (baseline, digest, _, _) = store.room_snapshot(7997, true);
-    assert!(store.ack_rooms(7997, baseline));
+    let bytes_after_insert = store.overlay_footprint().approx_bytes;
+    assert!(bytes_after_insert > 0);
     let mut moved = original.clone();
     moved.world_bounds = [[10.0; 3], [11.0; 3]];
     put(moved.clone());
-    let (epoch, moved_digest, changes, records) = store.room_snapshot(7997, false);
-    assert_eq!(records.len(), 1);
-    assert_ne!(digest, moved_digest);
-    assert_eq!(changes[&packed_refno(member)].before, vec![original.world_bounds]);
-    assert_eq!(changes[&packed_refno(member)].after, vec![moved.world_bounds]);
+    assert_eq!(store.overlay_footprint().approx_bytes, bytes_after_insert);
     assert!(members_intersecting(&store, 7997, &[original.world_bounds]).is_empty());
     assert!(members_intersecting(&store, 7997, &[moved.world_bounds]).contains(&packed_refno(member)));
     store.commit(
         ProjectionScope::Current,
-        vec![ProjectionCommit { removals: vec!["a".into()],..Default::default() }],
+        vec![ProjectionCommit { removals: vec!["a".into()], ..Default::default() }],
     );
-    assert!(!store.ack_rooms(7997, epoch), "new deletion survives old ACK");
-    let (_, _, deleted, records) = store.room_snapshot(7997, false);
-    assert!(records.is_empty());
-    assert_eq!(deleted[&packed_refno(member)].before, vec![original.world_bounds]);
-    assert!(deleted[&packed_refno(member)].after.is_empty());
-    put(original);
-    assert_eq!(store.room_snapshot(7997, false).1, digest, "content digest is history independent");
+    assert!(members_intersecting(&store, 7997, &[moved.world_bounds]).is_empty());
+    assert_eq!(store.overlay_footprint().approx_bytes, 0);
+    assert!(store.room_records_for_members(&BTreeSet::from([packed_refno(member)])).is_empty());
 }
 
 #[test]
@@ -1556,29 +1521,20 @@ fn evicting_a_missing_root_leaves_no_orphan_ack_or_tick() {
     }
     let before = store.overlay_footprint();
     assert_eq!((before.records, before.roots, before.acks), (2, 2, 2));
-    let (baseline, _, _, _) = store.room_snapshot(7997, true);
-    assert!(store.ack_rooms(7997, baseline));
     let epoch = store.commit_epoch(7997);
     assert!(store.evict_missing_root(gone, epoch));
     let after = store.overlay_footprint();
     assert_eq!((after.records, after.roots, after.acks), (1, 1, 1), "ACK 跟回执一起走，不留孤儿: {after:?}");
     assert!(store.publication_ack(ProjectionScope::Current, gone).is_none());
     assert!(store.publication_ack(ProjectionScope::Current, kept).is_some());
+    assert!(store.records_of_root(ProjectionScope::Current, gone).is_empty());
+    assert_eq!(store.records_of_root(ProjectionScope::Current, kept).len(), 1);
     {
         let scopes = store.read(super::LockLane::Current);
         let state = scopes.get(&ScopeKey::Current).expect("current scope");
         assert!(!state.commit_ticks.contains_key(&packed_refno(gone)), "提交序号也不留");
         assert!(state.commit_ticks.contains_key(&packed_refno(kept)));
     }
-    let (_, _, changes, _) = store.room_snapshot(7997, false);
-    let gone_member = packed_refno(RefNo::new(gone.word0, gone.word1 + 1000));
-    assert!(
-        changes
-            .get(&gone_member)
-            .is_some_and(|change| change.before.len() == 1 && change.after.is_empty()),
-        "源上没了的根是删除，进房间变化账: {changes:?}"
-    );
-    assert_eq!(changes.len(), 1, "kept 没动，账上只有 gone 那一条");
     let outcome = store.enforce_root_limit(1, false);
     assert_eq!((outcome.resident_before, outcome.evicted, outcome.resident_after), (1, 0, 1), "{outcome:?}");
 }

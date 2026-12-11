@@ -353,10 +353,12 @@ function Get-StackConfig([string]$Path) {
     Assert-Type $listen 'listen' 'loopback_only' 'bool'
 
     $database = Get-Opt $raw 'database'
-    Assert-KnownKeys $database 'database' @('enabled', 'exe', 'host', 'port', 'user', 'password', 'data_dir', 'env')
+    Assert-KnownKeys $database 'database' @('enabled', 'exe', 'host', 'port', 'user', 'password', 'data_dir', 'memory_limit_mb', 'env')
     Assert-Type $database 'database' 'enabled' 'bool'
     foreach ($k in 'exe', 'host', 'user', 'password', 'data_dir') { Assert-Type $database 'database' $k 'string' }
     Assert-Type $database 'database' 'port' 'int'
+    Assert-Type $database 'database' 'memory_limit_mb' 'int'
+    if ([int](Get-Opt $database 'memory_limit_mb' 2048) -lt 0) { Stop-Stack '配置 [database] memory_limit_mb 不能是负数（0 = 不设上限）' 2 }
     $dbEnabled = [bool](Get-Opt $database 'enabled' $true)
     $dbHostRaw = [string](Get-Opt $database 'host' '127.0.0.1')
     if ($dbEnabled -and (Test-IsLocalHost $dbHostRaw)) {
@@ -479,6 +481,8 @@ function Get-StackConfig([string]$Path) {
             User = [string](Get-Opt $database 'user' '')
             Password = [string](Get-Opt $database 'password' '')
             DataDir = Resolve-StackPath ([string](Get-Opt $database 'data_dir' 'data/surreal')) $root
+            # 数据库进程提交内存硬上限（MB），0 = 不设。超了数据库分配失败退出，不去挤占整机内存。
+            MemoryLimitMb = [int](Get-Opt $database 'memory_limit_mb' 2048)
             Env = ConvertTo-EnvTable (Get-Opt $database 'env') 'database.env'
         }
         Backend = @{
@@ -2231,12 +2235,20 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
     $set = [ordered]@{}
     if ($Name -eq 'database') {
         $spec.Exe = $Cfg.Database.Exe
+        $spec.MemoryLimitMb = $Cfg.Database.MemoryLimitMb
         # 数据目录用相对写法（工作目录设成它的上一级）：不让盘符里的冒号混进 rocksdb: 这个前缀里。
         $spec.Cwd = Split-Path -Parent $Cfg.Database.DataDir
         $spec.Args = @('start', '--no-banner', '--bind', "$($Cfg.Database.Host):$($Cfg.Database.Port)", ('rocksdb:' + (Split-Path -Leaf $Cfg.Database.DataDir)))
         $envTable = New-BaseEnv $Cfg @()
         # 自家分支缺省的响应缓冲在 Windows 上给每次顺序请求加十几毫秒；现有的各个起库脚本都设成 0。
         $set['SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE'] = '0'
+        # 限制 RocksDB Block Cache（1 GiB）与写缓冲（64 MiB × 4），合计约 1.3 GiB，装进 [database] memory_limit_mb
+        # 缺省的 2 GB 上限；不设的话 32 GB 宿主机上按 15 GiB 上限持续膨胀（可由 [database.env] 覆盖）。
+        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '1073741824'
+        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = '67108864'
+        $set['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] = '4'
+        $set['SURREAL_ROCKSDB_MAX_OPEN_FILES'] = '256'
+        $set['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] = 'true'
         foreach ($key in $Cfg.Database.Env.Keys) { $set[$key] = $Cfg.Database.Env[$key] }
         $spec.SecretNames = @('SURREAL_USER', 'SURREAL_PASS')
         foreach ($key in $spec.SecretNames) { $spec.Late[$key] = '起的时候从后端配置读，不显示' }
@@ -2258,7 +2270,8 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['AIOS_E3D_SCHEMA_ROOT'] = $Cfg.Backend.SchemaRoot
         if ($Cfg.Backend.PlantUiWebRoot) { $set['PLANT_UI_WEB_ROOT'] = $Cfg.Backend.PlantUiWebRoot }
         $set['AIOS_OPEN_BROWSER'] = '0'
-        $set['RUST_MIN_STACK'] = '134217728'
+        # 几何池、Tokio 与全局 Rayon 池已在 Rust 内显式设 64 MiB 栈，此处仅给普通第三方线程留 16 MiB 兜底。
+        $set['RUST_MIN_STACK'] = '16777216'
         $set['RUST_BACKTRACE'] = '1'
         foreach ($key in $Cfg.Backend.Env.Keys) { $set[$key] = $Cfg.Backend.Env[$key] }
     } elseif ($Name -eq 'rs_server') {
@@ -2390,6 +2403,36 @@ function Get-GitCommit($Cfg, [string]$Dir) {
     return ''
 }
 
+# 给数据库套内存硬上限：把这个（只活一会儿的）__spawn 进程放进一个设了单进程提交内存上限的 Job，
+# 之后它起的 cmd 和 surreal.exe 都继承这个 Job。句柄随手关掉：Job 跟着里面的进程活，不会连带结束服务。
+$script:MemJobSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class StackMemJob {
+    [StructLayout(LayoutKind.Sequential)] struct Basic { public long A; public long B; public uint LimitFlags; public UIntPtr MinWs; public UIntPtr MaxWs; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass; }
+    [StructLayout(LayoutKind.Sequential)] struct Io { public ulong R; public ulong W; public ulong O; public ulong RT; public ulong WT; public ulong OT; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended { public Basic BasicInfo; public Io IoInfo; public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref Extended info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    // 返回 0 成功，否则是 Win32 错误码。
+    public static int LimitSelf(long megabytes) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (job == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        try {
+            Extended info = new Extended();
+            info.BasicInfo.LimitFlags = 0x100; // JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            info.ProcessMemoryLimit = new UIntPtr((ulong)megabytes << 20);
+            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(Extended)))) return Marshal.GetLastWin32Error();
+            if (!AssignProcessToJobObject(job, GetCurrentProcess())) return Marshal.GetLastWin32Error();
+            return 0;
+        } finally { CloseHandle(job); }
+    }
+}
+'@
+
 # 内部命令：真正把一个服务起起来。up 通过「另开一个隐藏的 PowerShell」来调它，
 # 这样长命的服务进程不会继承调用方的输出管道（否则调用方永远等不到输出结束）。
 # 这里再经 cmd 把服务的输出接到日志文件，并且给一份明确列出的环境变量。
@@ -2410,6 +2453,11 @@ function Invoke-Spawn($Cfg, [string]$Name) {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         Set-StartInfoEnv $psi $spec.Env
+        if ($Name -eq 'database' -and $spec.MemoryLimitMb -gt 0) {
+            Add-Type -TypeDefinition $script:MemJobSource -ErrorAction Stop
+            $rc = [StackMemJob]::LimitSelf([long]$spec.MemoryLimitMb)
+            if ($rc -ne 0) { throw "没能给数据库设 $($spec.MemoryLimitMb) MB 内存上限（Win32 错误 $rc）；不要上限就在 [database] 写 memory_limit_mb = 0" }
+        }
         $process = [System.Diagnostics.Process]::Start($psi)
         $wrapper = Get-ProcInfo $process.Id
         $doc = [ordered]@{ wrapperPid = $process.Id; wrapperTicks = (Get-ProcTicks $wrapper); log = $spec.Log }

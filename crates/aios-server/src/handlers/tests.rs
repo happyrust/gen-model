@@ -717,6 +717,32 @@ fn health_declares_node_versions_since_fastpath() {
     assert!(aios_database::history::node_versions::SINCE_FASTPATH_ENABLED);
 }
 
+#[test]
+fn model_cache_health_exposes_complete_memory_ledger() {
+    let cache = aios_database::runtime_exec::runtime_status::model_cache_health(false);
+    assert!(cache.get("process_memory").is_some(), "{cache}");
+    assert!(cache["process_memory"].get("working_set_mb").is_some(), "{cache}");
+    assert!(cache["process_memory"].get("commit_mb").is_some(), "{cache}");
+    for key in [
+        "mdb_read_store",
+        "cata_closure_cache",
+        "window_plan_cache",
+        "resident_rooms",
+        "aabb_tree_entries",
+        "mdb_memory_store_elements",
+    ] {
+        assert!(cache.get(key).is_some(), "missing {key} in {cache}");
+    }
+    // 非阻塞读数：provider 锁被并行测试占住时是 null；读得到时必须带上限。
+    match &cache["mdb_read_store"] {
+        Value::Null => {}
+        Value::Object(mdb_read) => {
+            assert!(mdb_read.contains_key("max_entries"), "{cache}");
+        }
+        other => panic!("mdb_read_store must be null or object, got {other}"),
+    }
+}
+
 /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
 /// 头一份样本出来之前 /health 一直报 `degraded`，面板和升级自检把这当成「后端不健康」。
 /// 还在采只给 `null`；采样出错、超过分项上限才记 `dbnum_consistency`。

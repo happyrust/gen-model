@@ -372,7 +372,8 @@ pub(crate) fn open_pinned_session_with_retry(
     sesno: u32,
 ) -> Result<DbSet, UnitVersionsError> {
     open_with_retry_delays(dbnum, sesno, &SOURCE_CHANGED_RETRY_DELAYS, || {
-        let set = DbSet::new(attlib.clone()).with_element_cache();
+        let set = DbSet::new(attlib.clone())
+            .with_element_cache_limit(crate::options::mdb_read_cache_max_entries());
         set.add_db(DbFilePin {
             file: file.to_path_buf(),
             template: template.to_path_buf(),
