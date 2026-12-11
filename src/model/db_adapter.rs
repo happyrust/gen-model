@@ -263,16 +263,24 @@ pub(crate) async fn commit_publication_transaction(
     context: &str,
 ) -> anyhow::Result<()> {
     let sql = publication_transaction(statements);
+    let sql_bytes = sql.len();
+    let timeout = crate::store_ops::persist_writer::transaction_timeout(sql_bytes);
     crate::surreal_retry::retry_surreal_write_operation(context, || {
         // 每次尝试拷一份 `String` 进 future：借 `&str` 进去会让整条 async 链的 `Send` 推断卡在
         let sql = sql.clone();
         async move {
             // `Raw`：原样交给服务端解析。`String` 会先在客户端 `syn::parse` 成 AST、再打印回文本才发，
             // 几 MB 一笔时那两下占提交耗时的一成多，而服务端照样要再解析一遍。
-            db.query(surrealdb::opt::Raw::from(sql))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(check_publication_response)
+            // WS 连接挂起时 `query` 永远不返回（router 把 pending response 留到重连），没有期限，
+            // 写后台 worker 就停在这一笔上。超时直接报错、不在这里重试：交给写后台记次数、原因并退避。
+            match tokio::time::timeout(timeout, db.query(surrealdb::opt::Raw::from(sql))).await {
+                Ok(response) => response
+                    .map_err(anyhow::Error::from)
+                    .and_then(check_publication_response),
+                Err(_) => Err(anyhow::anyhow!(
+                    "transaction timed out after {timeout:?} (sql_bytes={sql_bytes})"
+                )),
+            }
         }
     })
     .await
