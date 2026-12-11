@@ -116,6 +116,9 @@ async fn main() -> anyhow::Result<()> {
         "records": audit.records,
         "pairs": audit.rows.len(),
         "classes": counts.iter().map(|(class, n)| (format!("{class:?}"), *n)).collect::<std::collections::BTreeMap<_, _>>(),
+        // 逐（记录, 候选面板片）计：生产写了边的行数 / 判定器认作成员的行数（未按构件合并）。
+        "production_member_rows": audit.rows.iter().filter(|row| row.production.is_some()).count(),
+        "oracle_member_rows": audit.rows.iter().filter(|row| row.relation.is_member() == Some(true)).count(),
         "open_panel_pieces": open.len(),
         "open_panels": open.iter().map(|(panel, piece)| format!("{panel}#{piece}")).collect::<Vec<_>>(),
         "record_failures": audit.failures.len(),
@@ -132,7 +135,7 @@ async fn main() -> anyhow::Result<()> {
     });
     std::fs::write(out.join("summary.json"), serde_json::to_string_pretty(&summary)?)?;
     let mut csv = std::io::BufWriter::new(std::fs::File::create(out.join("diffs.csv"))?);
-    writeln!(csv, "element,label,panel,piece,room_num,production,relation,panel_closed,overlap_fraction,overlap_error,class")?;
+    writeln!(csv, "element,label,panel,piece,room_num,production,production_relation,production_fraction,relation,panel_closed,overlap_fraction,overlap_error,class")?;
     for row in audit.rows.iter().filter(|row| row.class != AuditClass::Agree) {
         writeln!(csv, "{}", csv_line(row))?;
     }
@@ -167,7 +170,15 @@ fn csv_line(row: &AuditRow) -> String {
         row.panel.clone(),
         row.piece.to_string(),
         row.room_num.clone(),
-        row.production.map(|n| n.to_string()).unwrap_or_default(),
+        row.production.map(|edge| edge.inside_count.to_string()).unwrap_or_default(),
+        row.production
+            .and_then(|edge| edge.relation)
+            .map(|relation| relation.as_str().to_string())
+            .unwrap_or_default(),
+        row.production
+            .and_then(|edge| edge.overlap_fraction)
+            .map(|f| format!("{f:.6}"))
+            .unwrap_or_default(),
         format!("{:?}", row.relation),
         row.panel_closed.to_string(),
         row.overlap_fraction.map(|f| format!("{f:.6}")).unwrap_or_default(),
