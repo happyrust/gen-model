@@ -1773,6 +1773,9 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("PUT", ["v1", "config", "services"]) => h_config_services(sh, site, &req).await,
         ("PUT", ["v1", "config", "rooms"]) => h_config_rooms(sh, site, &req).await,
         ("POST", ["v1", "config", "rooms", "preview"]) => h_config_rooms_preview(sh, site, &req).await,
+        ("GET", ["v1", "rooms", "audit"]) => h_rooms_audit(site).await,
+        ("PUT", ["v1", "rooms", "audit"]) => h_rooms_audit_set(sh, site, &req).await,
+        ("POST", ["v1", "rooms", "audit", "run"]) => h_rooms_audit_run(sh, site, &req).await,
         ("POST", ["v1", "config", "apply"]) => h_config_apply(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
@@ -4981,6 +4984,175 @@ async fn h_config_rooms_preview(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Reque
             err(out_status, c, msg)
         }
         Err(e) => err(502, code::INTERNAL, format!("请求后端预览房间规则失败：{e}")),
+    }
+}
+
+fn backend_port_and_running(site: &Site) -> (u16, bool) {
+    let stack = site.stack();
+    let running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+    (port, running)
+}
+
+/// 演示站点的复核账：两类问题各一条，计数与问题条数对得上。
+fn mock_rooms_audit() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": true,
+        "state": "ok",
+        "generation": "mock|v1",
+        "queued": 0,
+        "skipped_batches": 0,
+        "last_error": null,
+        "problems": 2,
+        "dbnums": [{
+            "dbnum": 7997,
+            "roots": 12,
+            "audited_at_ms": 1_797_000_000_000u64,
+            "records": 482,
+            "pairs": 1310,
+            "counts": { "agree": 1308, "false_negative": 1, "false_positive": 0, "undecidable": 1, "strength_distorted": 0 },
+            "problems_total": 2,
+            "problems": [
+                { "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room_num": "R101", "class": "false_negative",
+                  "production": null, "relation": "Intersecting", "panel_closed": true, "overlap_fraction": 0.042, "overlap_error": null },
+                { "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "panel": "24381_1188", "room_num": "R102", "class": "undecidable",
+                  "production": { "inside_count": 8, "relation": "Contained", "overlap_fraction": 1.0 }, "relation": "Undecidable(\"panel is not closed\")",
+                  "panel_closed": false, "overlap_fraction": null, "overlap_error": "panel is not a closed solid" }
+            ],
+            "failures_total": 0,
+            "failures": []
+        }]
+    })
+}
+
+/// `GET /v1/rooms/audit`：房间计算复核账，原样转后端 `GET /api/v1/rooms/audit`（不缓存，不进状态快照）。
+/// 答复里多一格 `reachable`：后端没在跑 / 太旧时 `false`，带 `reason`，网页据此提示。
+async fn h_rooms_audit(site: &Arc<Site>) -> Response {
+    // `configured` = 配置里写的（下次启动后端生效）；答复里的 `enabled` = 后端此刻生效的。两者不同就是要重启。
+    let configured = if site.mock {
+        true
+    } else {
+        let toml_path = site_paths::stack_toml(&site.root);
+        tokio::task::spawn_blocking(move || stackcfg::room_audit_configured(&toml_path)).await.unwrap_or(false)
+    };
+    let unreachable = |reason: &str| {
+        json(
+            200,
+            &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "reachable": false, "configured": configured, "reason": reason }),
+        )
+    };
+    let mut body = if site.mock {
+        mock_rooms_audit()
+    } else {
+        let (port, running) = backend_port_and_running(site);
+        if !running {
+            return unreachable("后端没有运行");
+        }
+        match send_backend_json("GET", port, "/api/v1/rooms/audit", "", Duration::from_secs(10)).await {
+            Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => v,
+                Err(e) => return err(502, code::INTERNAL, format!("后端返回的复核结果无法解析：{e}")),
+            },
+            Ok((404, _)) => return unreachable("当前后端版本较旧，没有房间计算复核，请先升级后端"),
+            Ok((status, _)) => return unreachable(&format!("后端读复核结果失败（HTTP {status}）")),
+            Err(e) => return unreachable(&format!("请求后端失败：{e}")),
+        }
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("schema".into(), serde_json::json!(proto::SCHEMA));
+        obj.insert("agent_version".into(), serde_json::json!(AGENT_VERSION));
+        obj.insert("reachable".into(), serde_json::json!(true));
+        obj.insert("configured".into(), serde_json::json!(configured));
+    }
+    json(200, &body)
+}
+
+#[derive(serde::Deserialize)]
+struct RoomsAuditSet {
+    enabled: bool,
+}
+
+/// `PUT /v1/rooms/audit` `{enabled}`：写房间计算复核开关（`[backend.config_set] room_audit` 与已生成的后端配置）。
+/// 不热切换：答复带 `restart_required`，后端重启后生效。
+async fn h_rooms_audit_set(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let body: RoomsAuditSet = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let detail = serde_json::json!({ "enabled": body.enabled });
+    if !site.mock {
+        let _g = site.submit.lock().await;
+        if let Some(id) = site.active_job_id() {
+            sh.audit(req, "rooms.audit_set", detail, None, None, "busy");
+            return busy(id);
+        }
+        let toml_path = site_paths::stack_toml(&site.root);
+        let on = body.enabled;
+        match tokio::task::spawn_blocking(move || stackcfg::update_room_audit_toml(&toml_path, on)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                sh.audit(req, "rooms.audit_set", detail, None, None, "bad_request");
+                return err(400, code::BAD_REQUEST, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("保存复核开关失败：{e}")),
+        }
+    }
+    sh.audit(req, "rooms.audit_set", detail, None, None, "ok");
+    json(
+        200,
+        &serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "configured": body.enabled,
+            "restart_required": true,
+            "note": if body.enabled { "房间计算复核已打开，重启后端后生效" } else { "房间计算复核已关闭，重启后端后生效" },
+        }),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct RoomsAuditRun {
+    dbnum: u32,
+}
+
+/// `POST /v1/rooms/audit/run` `{dbnum}`：让后端对这个库补跑整库复核（`POST /api/v1/rooms/audit/run`，202）。
+async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let body: RoomsAuditRun = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let detail = serde_json::json!({ "dbnum": body.dbnum });
+    if site.mock {
+        sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
+        return json(202, &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "status": "accepted", "dbnum": body.dbnum, "roots": 12 }));
+    }
+    let (port, running) = backend_port_and_running(site);
+    if !running {
+        return err(409, code::BACKEND_DOWN, "后端未运行，无法复核");
+    }
+    let payload = serde_json::json!({ "dbnum": body.dbnum }).to_string();
+    match send_backend_json("POST", port, "/api/v1/rooms/audit/run", &payload, Duration::from_secs(10)).await {
+        Ok((status, text)) if (200..300).contains(&status) => {
+            sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => json(202, &v),
+                Err(e) => err(502, code::INTERNAL, format!("后端返回无法解析：{e}")),
+            }
+        }
+        Ok((404, _)) => err(409, code::REJECTED, "当前后端版本较旧，没有房间计算复核，请先升级后端"),
+        Ok((status, text)) => {
+            sh.audit(req, "rooms.audit_run", detail, None, None, "rejected");
+            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("复核没有开始（HTTP {status}）"));
+            err(409, code::REJECTED, msg)
+        }
+        Err(e) => err(502, code::INTERNAL, format!("请求后端复核失败：{e}")),
     }
 }
 
