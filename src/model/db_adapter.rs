@@ -266,7 +266,9 @@ pub(crate) async fn commit_publication_transaction(
         // 每次尝试拷一份 `String` 进 future：借 `&str` 进去会让整条 async 链的 `Send` 推断卡在
         let sql = sql.clone();
         async move {
-            db.query(sql)
+            // `Raw`：原样交给服务端解析。`String` 会先在客户端 `syn::parse` 成 AST、再打印回文本才发，
+            // 几 MB 一笔时那两下占提交耗时的一成多，而服务端照样要再解析一遍。
+            db.query(surrealdb::opt::Raw::from(sql))
                 .await
                 .map_err(anyhow::Error::from)
                 .and_then(check_publication_response)
