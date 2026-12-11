@@ -799,23 +799,11 @@ impl ModelWriteBehind {
         for (root, receipt) in unacked {
             let identity = RootIdentity::from(&receipt);
             let key = (root.dbno(), packed_refno(root));
-            let rearm = match state.pending.get(&key) {
-                Some(entry)
-                    if entry.identity == identity
-                        && matches!(
-                            entry.status,
-                            PendingStatus::Pending
-                                | PendingStatus::Persisting
-                                | PendingStatus::Blocked
-                        ) =>
-                {
-                    None
-                }
-                _ => {
-                    state.next_submission_epoch =
-                        state.next_submission_epoch.wrapping_add(1).max(1);
-                    Some(state.next_submission_epoch)
-                }
+            let rearm = match same_identity_status(&state, key, &identity) {
+                Some(
+                    PendingStatus::Pending | PendingStatus::Persisting | PendingStatus::Blocked,
+                ) => None,
+                _ => Some(allocate_submission_epoch(&mut state)),
             };
             upsert_pending(&mut state, root.dbno(), root, identity, now, rearm);
         }
@@ -841,16 +829,19 @@ impl ModelWriteBehind {
             .map(|(root, receipt)| (packed_refno(root), (root, receipt)))
             .collect::<BTreeMap<_, _>>();
         for (root, receipt) in receipts.values() {
-            state.next_submission_epoch = state.next_submission_epoch.wrapping_add(1).max(1);
-            let submission_epoch = state.next_submission_epoch;
-            upsert_pending(
-                &mut state,
-                root.dbno(),
-                *root,
-                RootIdentity::from(receipt),
-                now,
-                Some(submission_epoch),
-            );
+            let identity = RootIdentity::from(receipt);
+            let key = (root.dbno(), packed_refno(*root));
+            // 同一份回执再发布：不作废在写的那批，也不抹掉退避中的次数和原因，否则在写的回执
+            // 永远被当成过期丢掉，期限到了只剩 `0 attempts: 无原因`。`Blocked` 照旧重新计数。
+            let rearm = match same_identity_status(&state, key, &identity) {
+                Some(
+                    PendingStatus::Pending
+                    | PendingStatus::Persisting
+                    | PendingStatus::Retryable,
+                ) => None,
+                _ => Some(allocate_submission_epoch(&mut state)),
+            };
+            upsert_pending(&mut state, root.dbno(), *root, identity, now, rearm);
         }
         drop(state);
         // d-149：刚发布的这批根还没 ACK、不在候选里；被挤出去的是更早已落盘的根。
@@ -1108,6 +1099,24 @@ async fn persist_batch(controller: &ModelWriteBehind, dbnum: u32, jobs: Vec<Pers
     controller.durable.notify_waiters();
 }
 
+fn allocate_submission_epoch(state: &mut State) -> u64 {
+    state.next_submission_epoch = state.next_submission_epoch.wrapping_add(1).max(1);
+    state.next_submission_epoch
+}
+
+/// 没有条目、或条目登记的已不是这份 identity 时为 `None`。
+fn same_identity_status(
+    state: &State,
+    key: (u32, i64),
+    identity: &RootIdentity,
+) -> Option<PendingStatus> {
+    state
+        .pending
+        .get(&key)
+        .filter(|entry| entry.identity == *identity)
+        .map(|entry| entry.status)
+}
+
 fn upsert_pending(
     state: &mut State,
     dbnum: u32,
@@ -1125,16 +1134,15 @@ fn upsert_pending(
                 entry.status = PendingStatus::Pending;
                 entry.next_retry_at = now;
                 entry.last_error = None;
+            } else if entry.status == PendingStatus::Retryable {
+                entry.next_retry_at = now;
             }
             return;
         }
         Some(_) => state.superseded_submissions += 1,
         None => {}
     }
-    let submission_epoch = submission_epoch.unwrap_or_else(|| {
-        state.next_submission_epoch = state.next_submission_epoch.wrapping_add(1).max(1);
-        state.next_submission_epoch
-    });
+    let submission_epoch = submission_epoch.unwrap_or_else(|| allocate_submission_epoch(state));
     state.pending.insert(
         key,
         PendingRoot {
@@ -1756,6 +1764,111 @@ mod tests {
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
         assert_eq!(snapshot_for(controller).stale_jobs_dropped, 1);
         assert!(!store.root_needs_persist(root));
+        controller.state().accepting = false;
+        controller.notify.notify_waiters();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn republishing_the_same_identity_mid_flight_keeps_the_in_flight_batch() {
+        let root = RefNo::new(7997, 120);
+        let adapter = blocking_persistence(vec![acked(root, "same"), acked(root, "same")]);
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
+
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
+        wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
+        adapter.release.notify_one();
+        wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
+
+        assert_eq!(snapshot_for(controller).stale_jobs_dropped, 0);
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        assert!(!store.root_needs_persist(root));
+        controller.state().accepting = false;
+        controller.notify.notify_waiters();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn republishing_a_retryable_root_retries_now_and_keeps_its_history() {
+        let root = RefNo::new(7997, 121);
+        let adapter = Arc::new(ScriptedPersistence::new(vec![
+            failed(root, PersistFailureKind::Retryable, "connection reset"),
+            acked(root, "same"),
+        ]));
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
+
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
+        wait_until(|| snapshot_for(controller).retrying_roots == 1).await;
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
+        {
+            let state = controller.state();
+            let entry = &state.pending[&(root.dbno(), packed_refno(root))];
+            assert_eq!(entry.attempts, 1);
+            assert_eq!(entry.last_error.as_deref(), Some("connection reset"));
+            assert!(entry.status == PendingStatus::Retryable);
+        }
+        // 不推进时钟：退避（2s）还没到，能 ACK 只能是再发布让它立刻重试。
+        wait_until(|| snapshot_for(controller).pending_unique_roots == 0).await;
+        assert_eq!(adapter.calls.load(Ordering::SeqCst), 2);
+        assert!(!store.root_needs_persist(root));
+        controller.state().accepting = false;
+        controller.notify.notify_waiters();
+    }
+
+    struct SlowRetryablePersistence {
+        root: RefNo,
+        calls: AtomicUsize,
+    }
+
+    impl PersistencePort for SlowRetryablePersistence {
+        fn persist<'a>(
+            &'a self,
+            _store: &'static ModelMemoryStore,
+            _dbnum: u32,
+            _roots: Vec<RefNo>,
+        ) -> PortFuture<'a, DurableBatchResult> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                failed(self.root, PersistFailureKind::Retryable, "connection reset")
+            })
+        }
+    }
+
+    /// 截图里的 `still not durable after 600s (0 attempts): 无原因`：写一批比两次再发布的间隔长，
+    /// 每次再发布都把在写的那批作废，期限到了既没有次数也没有原因。
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_under_repeated_republishing_reports_real_attempts_and_cause() {
+        let root = RefNo::new(7997, 122);
+        let adapter = Arc::new(SlowRetryablePersistence {
+            root,
+            calls: AtomicUsize::new(0),
+        });
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller: &'static ModelWriteBehind =
+            Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
+
+        controller.publish_commits(vec![commit(root, "same")]).unwrap();
+        let republisher = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if controller.publish_commits(vec![commit(root, "same")]).is_err() {
+                    return;
+                }
+            }
+        });
+        let outcome = controller.await_roots(7997, &[root], budget(100, 30)).await;
+        republisher.abort();
+
+        assert!(outcome.acked.is_empty());
+        assert!(outcome.blocked.is_empty());
+        assert_eq!(outcome.exhausted.len(), 1);
+        let (reported, reason) = &outcome.exhausted[0];
+        assert_eq!(*reported, root);
+        assert!(reason.contains("connection reset"), "{reason}");
+        assert!(!reason.contains("(0 attempts)"), "{reason}");
         controller.state().accepting = false;
         controller.notify.notify_waiters();
     }
