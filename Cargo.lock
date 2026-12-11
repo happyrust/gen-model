@@ -3354,6 +3354,7 @@ dependencies = [
  "e3d-attlib 0.1.1",
  "encoding_rs",
  "nom 8.0.0",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.19",
