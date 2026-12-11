@@ -501,9 +501,28 @@ fn room_stage<'a>(
     group: &'a [RootShare],
     rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> (Vec<LiveShare<'a>>, Vec<(RefNo, String)>) {
+    use rayon::prelude::*;
+    // 逐根互不依赖（输入只有该根投影与只读的 `rooms`），按根并行算；`collect` 保序，成败与串行时同序。
+    let staged = group
+        .par_iter()
+        .map(|share| room_stage_one(share, rooms))
+        .collect::<Vec<_>>();
     let mut live = Vec::with_capacity(group.len());
     let mut failed = Vec::new();
-    for share in group {
+    for staged in staged {
+        match staged {
+            Ok(share) => live.push(share),
+            Err(failure) => failed.push(failure),
+        }
+    }
+    (live, failed)
+}
+
+fn room_stage_one<'a>(
+    share: &'a RootShare,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
+) -> Result<LiveShare<'a>, (RefNo, String)> {
+    {
         // 每根事务携带自己的全集。祖先根失败后，随后嵌套根仍能独立写下共享记录与房间边。
         let claimed = share.records.clone();
         let (room_statements, room_edges, room_source) = match rooms {
@@ -522,14 +541,13 @@ fn room_stage<'a>(
                         Ok(edges) => (edges, RoomEdgeSource::Recomputed),
                         Err(error) => {
                             // 这一根一行都不落；同组更晚的根始终携带自己的完整记录。
-                            failed.push((
+                            return Err((
                                 share.root,
                                 format!(
                                     "room membership of root {} could not be computed: {error:#}",
                                     share.root
                                 ),
                             ));
-                            continue;
                         }
                     },
                 };
@@ -541,15 +559,14 @@ fn room_stage<'a>(
             }
             _ => (String::new(), 0, RoomEdgeSource::NotComputed),
         };
-        live.push(LiveShare {
+        Ok(LiveShare {
             share,
             claimed,
             room_statements,
             room_edges,
             room_source,
-        });
+        })
     }
-    (live, failed)
 }
 
 /// 一批生成根名下、模型面已经落过的来源元素（去重、按 refno 排序）。
