@@ -703,10 +703,32 @@ async fn model_half(
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
     let _release = ReleaseGenerationInput(dbnum);
-    match model_half_inner(dbnum, frozen, sender).await {
+    let probe = crate::options::model_element_cache_probe()
+        .then(|| (Instant::now(), e3d_io::read_stats::snapshot()));
+    let report = match model_half_inner(dbnum, frozen, sender).await {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
+    };
+    if let Some((probe_started, reads_before)) = probe {
+        let reads = e3d_io::read_stats::snapshot().delta_from(reads_before);
+        for (epoch, stats) in crate::model::source_inputs::generation_input_cache_probe(dbnum) {
+            println!(
+                "[element-cache-probe] dbnum={dbnum} model_half_ms={} limit={} cache_epoch={epoch} parsed_entries={} extraction_entries={} approx_bytes={} parse_misses={} parse_shared_hits={} extract_misses={} extract_shared_hits={} parse_ms={} extract_ms={}",
+                probe_started.elapsed().as_millis(),
+                stats.limit,
+                stats.parsed_entries,
+                stats.extraction_entries,
+                stats.approx_bytes,
+                reads.parse_misses,
+                reads.parse_shared_hits,
+                reads.extract_misses,
+                reads.extract_shared_hits,
+                reads.parse_time().as_millis(),
+                reads.extract_time().as_millis(),
+            );
+        }
     }
+    report
 }
 
 /// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）

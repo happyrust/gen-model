@@ -1006,6 +1006,24 @@ pub fn generation_input_cache_footprint() -> Vec<GenerationInputFootprint> {
     out
 }
 
+/// #550 D3 探针用：该库各份生成输入的 `(cache_epoch, 元素缓存统计)`。`cache_epoch` 每整张清一次加一
+/// （换库失效也加，初始化期间不换库）。只读，不动 LRU 的先后。
+pub(crate) fn generation_input_cache_probe(dbnum: u32) -> Vec<(u64, e3d_io::db_element::ElementCacheStats)> {
+    let Some(cache) = GENERATION_INPUT_CACHE.get() else {
+        return Vec::new();
+    };
+    let sets: Vec<Arc<DbSet>> = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|((key_dbnum, _, _), _, _)| *key_dbnum == dbnum)
+        .map(|(_, input, _)| input.set.clone())
+        .collect();
+    sets.into_iter()
+        .map(|set| (set.cache_epoch(), set.element_cache_stats()))
+        .collect()
+}
+
 pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
     let Some(cache) = GENERATION_INPUT_CACHE.get() else {
         return 0;

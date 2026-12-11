@@ -2579,6 +2579,19 @@ fn effective_model_element_cache(env_override: Option<&str>) -> bool {
     env_override.and_then(parse_bool_flag).unwrap_or(true)
 }
 
+/// 环境变量名：整库初始化模型半边收工时打一行元素缓存探针（#550 D3，只为量，缺省关）。
+pub const MODEL_ELEMENT_CACHE_PROBE_ENV: &str = "AIOS_MODEL_ELEMENT_CACHE_PROBE";
+
+/// 探针开不开（**默认关**）：开了只多打一行日志（`cache_epoch`、缓存条数与记账字节、本段 e3d-io 读计数增量），
+/// 不改任何生成行为。
+pub fn model_element_cache_probe() -> bool {
+    effective_model_element_cache_probe(std::env::var(MODEL_ELEMENT_CACHE_PROBE_ENV).ok().as_deref())
+}
+
+fn effective_model_element_cache_probe(env_override: Option<&str>) -> bool {
+    env_override.and_then(parse_bool_flag).unwrap_or(false)
+}
+
 /// 已退役的环境变量名（ADR-031）。曾经一次性覆盖收集口径，现在没有口径可覆盖。
 pub const RETIRED_NET_WINDOW_ENV: &str = "AIOS_NET_WINDOW";
 

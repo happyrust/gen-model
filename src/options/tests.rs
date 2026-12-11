@@ -680,6 +680,17 @@ fn the_element_cache_is_on_unless_someone_spells_the_switch_right() {
     assert!(!effective_model_element_cache(Some("off")));
 }
 
+/// #550 D3：元素缓存探针缺省关（不设 = 与 a3e5329a 同一行为、不多打日志），只有拼对的真值才开。
+#[test]
+fn the_element_cache_probe_stays_off_unless_turned_on() {
+    assert!(!effective_model_element_cache_probe(None));
+    assert!(!effective_model_element_cache_probe(Some("")));
+    assert!(!effective_model_element_cache_probe(Some("ture")));
+    assert!(!effective_model_element_cache_probe(Some("0")));
+    assert!(effective_model_element_cache_probe(Some("1")));
+    assert!(effective_model_element_cache_probe(Some("true")));
+}
+
 /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
 /// 配置侧「没写」这一格用 `effective_default_on_switch(None, None)` 断言：缺省、未写或写 `true`
 /// 都求值；显式 `false` 或 `AIOS_GROUP_SCOSEL=0` / `false` 才关。与 `DbOption.toml` 里写死的
