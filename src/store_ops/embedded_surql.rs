@@ -170,6 +170,35 @@ mod tests {
             .to_string()
     }
 
+    /// 主房间口径（Q2）：`fn::room_relate_of` 先比重叠体积占比，缺占比的老边排最后，
+    /// 再比 `inside_count`——与 `room_membership_api::edge_cmp` 同序，材料表房号才和 API 一致。
+    #[tokio::test]
+    async fn room_relate_of_prefers_the_larger_overlap_fraction_and_puts_missing_fractions_last() {
+        use surrealdb::engine::any::connect;
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test").use_db("embedded_surql_room_relate_of").await.expect("select fixture db");
+        define_embedded_functions_on(&db).await.expect("embedded load succeeds");
+        db.query(
+            "CREATE pe:⟨9_1⟩ SET noun = 'PANE'; CREATE pe:⟨9_2⟩ SET noun = 'PANE'; CREATE pe:⟨9_3⟩ SET noun = 'PANE';
+             CREATE pe:⟨9_10⟩ SET noun = 'TUBI'; CREATE pe:⟨9_11⟩ SET noun = 'TUBI';
+             -- 9_10：八角全在内但只占 20%，对两角在内却占 70%，再加一条缺占比的老边。
+             RELATE pe:⟨9_1⟩->room_relate->pe:⟨9_10⟩ SET room_num = 'R1', inside_count = 8, center_dist = 10.0, overlap_fraction = 0.2;
+             RELATE pe:⟨9_2⟩->room_relate->pe:⟨9_10⟩ SET room_num = 'R2', inside_count = 2, center_dist = 90.0, overlap_fraction = 0.7;
+             RELATE pe:⟨9_3⟩->room_relate->pe:⟨9_10⟩ SET room_num = 'R0', inside_count = 8, center_dist = 1.0;
+             -- 9_11：贴面（占比 0）仍排在缺占比的老边前面。
+             RELATE pe:⟨9_1⟩->room_relate->pe:⟨9_11⟩ SET room_num = 'R1', inside_count = 8, center_dist = 1.0;
+             RELATE pe:⟨9_2⟩->room_relate->pe:⟨9_11⟩ SET room_num = 'R2', inside_count = 0, center_dist = 99.0, overlap_fraction = 0.0;",
+        )
+        .await.expect("fixture reaches db").check().expect("fixture statements");
+        let mut response = db
+            .query("RETURN fn::room_relate_of(pe:⟨9_10⟩).room_num; RETURN fn::room_relate_of(pe:⟨9_11⟩).room_num;")
+            .await.expect("query reaches db").check().expect("room_relate_of runs");
+        let first: Option<String> = response.take(0).expect("decode 9_10");
+        let second: Option<String> = response.take(1).expect("decode 9_11");
+        assert_eq!(first.as_deref(), Some("R2"), "占比 0.7 应压过 inside_count 8");
+        assert_eq!(second.as_deref(), Some("R2"), "缺占比的老边应排在占比 0 之后");
+    }
+
     /// hd 版 `fn::room_code` 对挂着 `room_relate` 边的构件必须回出「前缀-房间号」。
     /// 2026-09-16 rocksdb 真库上它对每个构件都回 NONE：函数体用 `{ $code = …; }` 给变量
     /// 2026-10-29 起 `fn::room_code` 统一返回**数组**（与 hh 版、与 core 的
