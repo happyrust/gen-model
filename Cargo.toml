@@ -45,7 +45,7 @@ name = "db8000_session_pairs"
 path = "tests/db8000_session_pairs.rs"
 
 [workspace.dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "aabb3cb3ac48e2f88b81d2ba3338cc13210c8d5f", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "f34be47fba4e662fea84510e4eb18cb2d76ad57f", default-features = false }
 anyhow = "1.0.57"
 bincode = "1.3.3"
 chrono = { version = "0.4.22", features = ["serde"] }
