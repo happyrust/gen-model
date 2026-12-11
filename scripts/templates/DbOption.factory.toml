@@ -21,7 +21,7 @@ sync_tidb = false
 sync_localdb = false
 sync_live = true
 replace_dbs = false
-sync_chunk_size = 100_0000
+sync_chunk_size = 10_000
 
 #项目设置 —— 向导第①步填这里
 # 手动指定模板版本后跳过自动识别，优先于 AIOS_E3D_TEMPLATE_DIR。
