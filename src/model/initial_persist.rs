@@ -450,14 +450,19 @@ mod tests {
 
     #[derive(serde::Deserialize)]
     struct RelationRow {
-        aabb: String,
+        #[serde(default)]
+        aabb: Option<String>,
+        inline_box: bool,
         #[serde(default)]
         model_sesno: Option<i64>,
     }
 
     async fn relation_row(db: &Surreal<Any>) -> RelationRow {
         let rows: Vec<RelationRow> = db
-            .query("SELECT record::id(aabb) AS aabb, model_sesno FROM inst_relate:⟨24383_73948⟩;")
+            .query(
+                "SELECT (IF aabb = NONE THEN NONE ELSE record::id(aabb) END) AS aabb, \
+                 aabb_d != NONE AS inline_box, model_sesno FROM inst_relate:⟨24383_73948⟩;",
+            )
             .await.unwrap().check().unwrap().take(0).unwrap();
         rows.into_iter().next().expect("relation row")
     }
@@ -473,7 +478,8 @@ mod tests {
         uncleared.query(LEGACY_POINTER_ROW).await.unwrap().check().unwrap();
         uncleared.query(sql.clone()).await.unwrap().check().unwrap();
         let stale = relation_row(&uncleared).await;
-        assert_eq!(stale.aabb, "legacybox", "不清就直写：旧指针赢");
+        assert_eq!(stale.aabb.as_deref(), Some("legacybox"), "不清就直写：旧指针赢");
+        assert!(!stale.inline_box, "旧行没有行内世界盒");
         assert_eq!(stale.model_sesno, None);
         let db = database("legacy_cleared").await;
         db.query(LEGACY_POINTER_ROW).await.unwrap().check().unwrap();
@@ -483,7 +489,8 @@ mod tests {
         assert_eq!(cleared, 1, "清之前模型面只有那一行 legacy");
         db.query(sql).await.unwrap().check().unwrap();
         let fresh = relation_row(&db).await;
-        assert_eq!(fresh.aabb, "24383_73948", "关系行换成这次生成的盒指针");
+        assert_eq!(fresh.aabb, None, "关系行换成这次生成的行：不再带盒指针");
+        assert!(fresh.inline_box, "这次生成的行把世界盒写在行内 `aabb_d`");
         assert_eq!(fresh.model_sesno, Some(42));
     }
 
@@ -514,19 +521,16 @@ mod tests {
         db.query(
             "INSERT INTO inst_relate [\
                 {id: inst_relate:⟨24381_100⟩, in: pe:⟨24381_100⟩, dbnum: 7997, generic: 'EQUI', \
-                 aabb: aabb:⟨24381_100⟩, world_trans: trans:⟨24381_100⟩, model_sesno: 447},\
+                 aabb_d: {mins: [0, 0, 0], maxs: [1, 1, 1]}, model_sesno: 447},\
                 {id: inst_relate:⟨16189_5⟩, in: pe:⟨16189_5⟩, dbnum: 7997, generic: 'EQUI', \
                  model_sesno: 447},\
                 {id: inst_relate:⟨24384_1⟩, in: pe:⟨24384_1⟩, dbnum: 8000, generic: 'EQUI', \
-                 aabb: aabb:⟨24384_1⟩, model_sesno: 1139}];\
+                 aabb_d: {mins: [0, 0, 0], maxs: [1, 1, 1]}, model_sesno: 1139}];\
              INSERT RELATION INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_200⟩, 0], in: pe:⟨24381_200⟩, out: inst_geo:tube, dbnum: 7997},\
                 {id: tubi_relate:[pe:⟨24384_2⟩, 0], in: pe:⟨24384_2⟩, out: inst_geo:tube, dbnum: 8000}];\
-             CREATE aabb:⟨24381_100⟩ SET d = [0, 0, 0, 1, 1, 1];\
-             CREATE trans:⟨24381_100⟩ SET d = [1];\
              CREATE inst_info:⟨24381_100⟩ SET dbnum = 7997;\
              CREATE pe_ptset:⟨24381_100⟩ SET points = [];\
-             CREATE aabb:⟨24384_1⟩ SET d = [0, 0, 0, 1, 1, 1];\
              CREATE dbnum_watermark:7997 SET applied_sesno = 0, model_sesno = 0, state_revision = 4;",
         )
         .await.unwrap().check().unwrap();
@@ -536,8 +540,6 @@ mod tests {
         for (label, sql) in [
             ("inst_relate", "SELECT count() AS n FROM inst_relate WHERE dbnum = 7997 GROUP ALL;"),
             ("tubi_relate", "SELECT count() AS n FROM tubi_relate WHERE dbnum = 7997 GROUP ALL;"),
-            ("aabb", "SELECT count() AS n FROM aabb:⟨24381_100⟩ GROUP ALL;"),
-            ("trans", "SELECT count() AS n FROM trans:⟨24381_100⟩ GROUP ALL;"),
             ("inst_info", "SELECT count() AS n FROM inst_info:⟨24381_100⟩ GROUP ALL;"),
             ("pe_ptset", "SELECT count() AS n FROM pe_ptset:⟨24381_100⟩ GROUP ALL;"),
         ] {
@@ -546,7 +548,6 @@ mod tests {
         for (label, sql) in [
             ("inst_relate", "SELECT count() AS n FROM inst_relate WHERE dbnum = 8000 GROUP ALL;"),
             ("tubi_relate", "SELECT count() AS n FROM tubi_relate WHERE dbnum = 8000 GROUP ALL;"),
-            ("aabb", "SELECT count() AS n FROM aabb:⟨24384_1⟩ GROUP ALL;"),
         ] {
             assert_eq!(count(&db, sql).await, 1, "别的库的 {label} 不许动");
         }

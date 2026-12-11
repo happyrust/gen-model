@@ -69,8 +69,8 @@ struct TubeBoxRow {
 }
 
 /// 整表扫一遍：周边查询要的是「哪根管的直管段在附近」，不分库。
-const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, aabb.d AS world_aabb FROM tubi_relate \
-     WHERE aabb.d != NONE AND (invalid ?? false) = false;";
+const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, aabb_d AS world_aabb FROM tubi_relate \
+     WHERE aabb_d != NONE AND (invalid ?? false) = false;";
 
 pub async fn read_from(db: &Surreal<Any>) -> anyhow::Result<HashMap<RefU64, Aabb>> {
     let mut response = db.query(TUBE_BOXES_SQL).await?.check()?;
@@ -140,13 +140,10 @@ mod tests {
         db.use_ns("test").use_db("tube_index").await.unwrap();
         db.query(format!(
             r#"
-          CREATE aabb:a SET d={{mins:[0,0,0],maxs:[100,10,10]}};
-          CREATE aabb:b SET d={{mins:[200,0,0],maxs:[300,10,10]}};
-          CREATE aabb:c SET d={{mins:[5000,0,0],maxs:[6000,10,10]}};
           INSERT RELATION INTO tubi_relate [
-            {{id:tubi_relate:[pe:⟨{a}⟩,0],in:pe:⟨{a}⟩,out:inst_geo:m,aabb:aabb:a}},
-            {{id:tubi_relate:[pe:⟨{a}⟩,1],in:pe:⟨{a}⟩,out:inst_geo:m,aabb:aabb:b,invalid:false}},
-            {{id:tubi_relate:[pe:⟨{a}⟩,2],in:pe:⟨{a}⟩,out:inst_geo:m,aabb:aabb:c,invalid:true}},
+            {{id:tubi_relate:[pe:⟨{a}⟩,0],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[0,0,0],maxs:[100,10,10]}}}},
+            {{id:tubi_relate:[pe:⟨{a}⟩,1],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[200,0,0],maxs:[300,10,10]}},invalid:false}},
+            {{id:tubi_relate:[pe:⟨{a}⟩,2],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[5000,0,0],maxs:[6000,10,10]}},invalid:true}},
             {{id:tubi_relate:[pe:⟨{b}⟩,0],in:pe:⟨{b}⟩,out:inst_geo:m}}
           ];
         "#,

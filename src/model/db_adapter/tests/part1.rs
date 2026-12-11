@@ -3,73 +3,53 @@ use super::super::*;
 
 /// `INSERT IGNORE`：只删关系行的话，同一条槽位下一轮插出来的关系仍指向那条没被覆盖的旧
 /// 改成 999mm 之后，`/model/ensure force=true` 整根重生成也没把它写回来。
+/// 2026-12 起管身的盒与变换是 `tubi_relate` 行上的值字段（`aabb_d` / `world_trans_d`），没有另外的
+/// `aabb` / `trans` 行要顺指针追：重置就是按 id 把这根分支的关系行删尽，一句就够。
 #[test]
-fn a_branch_reset_clears_the_tube_boxes_and_transforms_before_the_relations() {
+fn a_branch_reset_deletes_every_tube_row_of_the_branch_by_id() {
     let sql = render_tube_branch_resets(&[RefNo::new(24381, 103320)]);
-    let pointers = sql.find("DELETE $tube_reset_24381_103320.map(|$row| $row.aabb);").expect(&format!("盒要顺指针删: {sql}"));
-    let transforms = sql
-        .find("DELETE $tube_reset_24381_103320.map(|$row| $row.world_trans);").expect(&format!("变换要顺指针删: {sql}"));
-    let relations = sql
-        .find("DELETE (SELECT VALUE id FROM tubi_relate WHERE in = pe:⟨24381_103320⟩);")
-        .expect(&format!("关系行按 id 点删，连没登记成边的历史行一起走: {sql}"));
-    assert!(pointers < relations && transforms < relations, "指针要在关系行之前捞出来删，否则读到的是空集: {sql}");
-    assert!(
-        sql.contains("FROM tubi_relate WHERE in = pe:⟨24381_103320⟩ AND aabb != NONE AND world_trans != NONE"),
-        "指针查询走 idx_tubi_relate_in，并挡住没有指针的历史行: {sql}"
+    assert_eq!(
+        sql,
+        "DELETE (SELECT VALUE id FROM tubi_relate WHERE in = pe:⟨24381_103320⟩);\n",
+        "关系行按 id 点删，连没登记成边的历史行一起走；盒与变换随行同生同灭: {sql}"
     );
     assert!(!sql.contains("->tubi_relate"), "图遍历漏掉没登记成边的历史行，INSERT RELATION IGNORE 会把旧槽位留下: {sql}");
+    assert!(!sql.contains("aabb") && !sql.contains("trans"), "没有单开的盒 / 变换行可删: {sql}");
 }
 
 /// 普通 `INSERT` 写下的 `tubi_relate` 不是图边。按 `pe->tubi_relate` 删会漏掉它，
 /// 同槽位的 `INSERT RELATION IGNORE` 再把旧 mesh 留下——BRAN 上 HSTU / HPOS 重算了，
-/// 画面仍是第一次发布的管。没有指针的历史行也要能删掉，且不能因 `DELETE NONE` 把事务打失败。
+/// 画面仍是第一次发布的管。盒与变换以 `aabb_d` / `world_trans_d` 写在行上，关系行删尽它们就一起走；
+/// 不带值字段的历史行也要能删掉。
 #[tokio::test]
 async fn a_branch_reset_deletes_tubi_rows_that_were_not_graph_edges() {
     let db = surreal_mem().await;
     db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
     db.query(
-        "INSERT INTO aabb [{id:aabb:oldbox,d:1},{id:aabb:edgebox,d:1},{id:aabb:keepbox,d:1}];\n\
-         INSERT INTO trans [{id:trans:oldtrans,d:1},{id:trans:edgetrans,d:1},{id:trans:keeptrans,d:1}];\n\
-         INSERT INTO tubi_relate [\
+        "INSERT INTO tubi_relate [\
            {id:tubi_relate:[pe:⟨24381_103320⟩,0],in:pe:⟨24381_103320⟩,out:inst_geo:mesh1,\
-            aabb:aabb:oldbox,world_trans:trans:oldtrans},\
+            aabb_d:{mins:[0,0,0],maxs:[1,1,1]},world_trans_d:{scale:[1,1,144]}},\
            {id:tubi_relate:[pe:⟨24381_103320⟩,1],in:pe:⟨24381_103320⟩,out:inst_geo:mesh1}];\n\
          INSERT RELATION INTO tubi_relate [\
            {id:tubi_relate:[pe:⟨24381_103320⟩,2],in:pe:⟨24381_103320⟩,out:inst_geo:edgemesh,\
-            aabb:aabb:edgebox,world_trans:trans:edgetrans},\
+            aabb_d:{mins:[0,0,0],maxs:[2,2,2]},world_trans_d:{scale:[1,1,2]}},\
            {id:tubi_relate:[pe:⟨24381_999⟩,0],in:pe:⟨24381_999⟩,out:inst_geo:mesh1,\
-            aabb:aabb:keepbox,world_trans:trans:keeptrans}];",
+            aabb_d:{mins:[0,0,0],maxs:[3,3,3]},world_trans_d:{scale:[1,1,3]}}];",
     )
     .await.unwrap().check().unwrap();
     let sql = render_tube_branch_resets(&[RefNo::new(24381, 103320)]);
     let predicated = assert_delete_block_never_iterates_a_table(&db, &sql, &[]).await;
-    assert_eq!(predicated.len(), 2, "指针查询与按 id 删关系各走一次 idx_tubi_relate_in: {predicated:?}");
+    assert_eq!(predicated.len(), 1, "按 id 删关系只走一次 idx_tubi_relate_in: {predicated:?}");
     db.query(publication_transaction(&sql)).await.unwrap().check().unwrap();
-    let ids: Vec<String> = db
-        .query("SELECT VALUE <string>id FROM aabb, trans, tubi_relate;").await.unwrap().check().unwrap().take(0).unwrap();
-    let survivors = ids.into_iter().collect::<BTreeSet<_>>();
+    let rows: Vec<serde_json::Value> = db
+        .query("SELECT <string>id AS id, world_trans_d.scale AS scale FROM tubi_relate;")
+        .await.unwrap().check().unwrap().take(0).unwrap();
     assert!(
-        survivors.iter().all(|id| !id.contains("24381_103320")),
-        "这根分支的非边行、缺指针行、图边行都要消失: {survivors:?}"
+        rows.iter().all(|row| !row["id"].as_str().unwrap_or_default().contains("24381_103320")),
+        "这根分支的非边行、缺值字段行、图边行都要消失: {rows:?}"
     );
-    assert!(
-        survivors.iter().any(|id| id.contains("24381_999")),
-        "邻支的管不动: {survivors:?}"
-    );
-    assert!(
-        !survivors.iter().any(|id| {
-            id.contains("oldbox")
-                || id.contains("oldtrans")
-                || id.contains("edgebox")
-                || id.contains("edgetrans")
-        }),
-        "旧盒与旧变换要在关系行之前删掉: {survivors:?}"
-    );
-    assert!(
-        survivors.iter().any(|id| id.contains("keepbox"))
-            && survivors.iter().any(|id| id.contains("keeptrans")),
-        "邻支指着的盒与变换留下: {survivors:?}"
-    );
+    assert_eq!(rows.len(), 1, "只剩邻支那一条: {rows:?}");
+    assert_eq!(rows[0]["scale"], json!([1, 1, 3]), "邻支的管连同它自己的变换原样留下: {rows:?}");
 }
 
 /// 整片删也顺着 `tubi_relate` 行上的指针删管身的盒与变换，所以它必须排在分支重置**之前**：
@@ -114,17 +94,15 @@ fn slice_delete_is_one_predicate_block_guarded_by_the_model_column() {
     for target in [
         "DELETE $slice_infos;",
         "type::thing('inst_relate', $key)",
-        "type::thing('aabb', $key)",
-        "type::thing('trans', $key)",
-        "DELETE $slice_tubes.map(|$row| $row.id);",
-        "DELETE $slice_tubes.map(|$row| $row.aabb);",
-        "DELETE $slice_tubes.map(|$row| $row.world_trans);",
+        "LET $slice_tubes = SELECT VALUE id FROM tubi_relate WHERE anc CONTAINSANY [42,43] AND model_sesno != NONE;",
+        "DELETE $slice_tubes;",
     ] {
         assert!(sql.contains(target), "{target} 也要跟着整片走: {sql}");
     }
+    // 实例与管身的盒 / 变换是行上的值字段（`aabb_d` / `world_trans_d`），整片删不再碰 aabb / trans 表。
     assert!(
-        !sql.contains("type::thing('aabb', record::id(") && !sql.contains("$slice_tube_keys"),
-        "管身的 aabb / trans 不能从 tubi_relate 的槽位 id 拼——那不是它们的键: {sql}"
+        !sql.contains("type::thing('aabb'") && !sql.contains("type::thing('trans'") && !sql.contains("$row."),
+        "aabb / trans 表不再有按实例键或按指针的行可删: {sql}"
     );
 }
 
@@ -140,11 +118,11 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
     let db = surreal_mem().await;
     let packed = packed_refno(RefNo::new(7997, 10));
     let other = packed_refno(RefNo::new(7997, 20));
+    // 模型面行的盒与变换是值字段；只有老生成链的行还指着按摘要另键的 aabb / trans。
+    let boxed = "aabb_d:{mins:[0,0,0],maxs:[1,1,1]},world_trans_d:{scale:[1,1,1]}";
     db.query(format!(
-        "INSERT INTO aabb [{{id:aabb:c1,d:1}},{{id:aabb:b1,d:1}},{{id:aabb:tube1digest,d:1}},\
-                          {{id:aabb:n1,d:1}},{{id:aabb:mesh1,d:1}},{{id:aabb:olddigest,d:1}},{{id:aabb:oldgeo,d:1}}];\n\
-         INSERT INTO trans [{{id:trans:c1,d:1}},{{id:trans:b1,d:1}},{{id:trans:tube1digest,d:1}},\
-                           {{id:trans:n1,d:1}},{{id:trans:olddigest,d:1}},{{id:trans:oldgeo,d:1}}];\n\
+        "INSERT INTO aabb [{{id:aabb:mesh1,d:1}},{{id:aabb:olddigest,d:1}}];\n\
+         INSERT INTO trans [{{id:trans:olddigest,d:1}}];\n\
          INSERT INTO inst_geo [{{id:inst_geo:mesh1,aabb:aabb:mesh1}}];\n\
          INSERT INTO inst_info [{{id:inst_info:c1,model_sesno:5}},{{id:inst_info:n1,model_sesno:5}},\
                                {{id:inst_info:oldshared}},{{id:inst_info:oldgeo,model_sesno:4}}];\n\
@@ -152,18 +130,14 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
             {{id:geo_relate:[inst_info:c1,inst_geo:mesh1],in:inst_info:c1,out:inst_geo:mesh1}},\
             {{id:geo_relate:[inst_info:n1,inst_geo:mesh1],in:inst_info:n1,out:inst_geo:mesh1}}];\n\
          INSERT INTO inst_relate [\
-            {{id:inst_relate:c1,in:pe:⟨7997_11⟩,out:inst_info:c1,anc:[{packed}],\
-              aabb:aabb:c1,world_trans:trans:c1,model_sesno:5}},\
-            {{id:inst_relate:b1,in:pe:⟨7997_12⟩,booled_id:'mesh1',booled:true,anc:[{packed}],\
-              aabb:aabb:b1,world_trans:trans:b1,model_sesno:5}},\
-            {{id:inst_relate:n1,in:pe:⟨7997_21⟩,out:inst_info:n1,anc:[{other}],\
-              aabb:aabb:n1,world_trans:trans:n1,model_sesno:5}},\
+            {{id:inst_relate:c1,in:pe:⟨7997_11⟩,out:inst_info:c1,anc:[{packed}],{boxed},model_sesno:5}},\
+            {{id:inst_relate:b1,in:pe:⟨7997_12⟩,booled_id:'mesh1',booled:true,anc:[{packed}],{boxed},model_sesno:5}},\
+            {{id:inst_relate:n1,in:pe:⟨7997_21⟩,out:inst_info:n1,anc:[{other}],{boxed},model_sesno:5}},\
             {{id:inst_relate:legacy,in:pe:⟨7997_13⟩,anc:[{packed}],generic:'EQUI'}},\
             {{id:inst_relate:oldgeo,in:pe:⟨7997_15⟩,out:inst_info:oldshared,anc:[{packed}],\
               generic:'PIPE',aabb:aabb:olddigest,world_trans:trans:olddigest}}];\n\
          INSERT RELATION INTO tubi_relate [\
-            {{id:tubi_relate:[pe:⟨7997_14⟩,0],in:pe:⟨7997_14⟩,out:inst_geo:mesh1,\
-              aabb:aabb:tube1digest,world_trans:trans:tube1digest,anc:[{packed}],model_sesno:5}}];"
+            {{id:tubi_relate:[pe:⟨7997_14⟩,0],in:pe:⟨7997_14⟩,out:inst_geo:mesh1,{boxed},anc:[{packed}],model_sesno:5}}];"
     ))
     .await.unwrap().check().unwrap();
     db.query(publication_transaction(&render_slice_delete(&[packed]))).await.unwrap().check().unwrap();
@@ -175,10 +149,8 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
         .await.unwrap().check().unwrap().take(0).unwrap();
     let survivors = survivors.into_iter().collect::<BTreeSet<_>>();
     let expected = [
-        "aabb:n1",
         "aabb:mesh1",
         "aabb:olddigest",
-        "trans:n1",
         "trans:olddigest",
         "inst_geo:mesh1",
         "inst_info:n1",
@@ -188,7 +160,7 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
         "inst_relate:legacy",
     ]
     .into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
-    assert_eq!(survivors, expected, "整片删之后只许剩下邻根、没有几何指针的属性面行、内容寻址的网格，以及老行按摘要另键的盒 / 变换 / inst_info（老关系行本身必须走）");
+    assert_eq!(survivors, expected, "整片删之后只许剩下邻根、没有几何指针的属性面行、内容寻址的网格与它的本地盒，以及老行按摘要另键的盒 / 变换 / inst_info（老关系行本身必须走）");
 }
 
 #[tokio::test]
@@ -351,9 +323,7 @@ fn an_initial_batch_is_insert_ignore_only() {
     let sql = render_records(&[baked_record()], WriteMode::Initial).expect("render");
     let world = sql_value(&transform_value(DMat4::IDENTITY));
     let expected = format!(
-        "INSERT IGNORE INTO aabb [{{id:type::thing('aabb','24383_73948'),d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}}}}];\n\
-         INSERT IGNORE INTO trans [{{id:type::thing('trans','24383_73948'),d:{world}}}];\n\
-         INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb:type::thing('aabb','24383_73948'),world_trans:type::thing('trans','24383_73948'),aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},insts_flat:[{{geo_hash:'e3d_baked_v2_deadbeef'}}],model_sesno:42}}];\n"
+        "INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},insts_flat:[{{geo_hash:'e3d_baked_v2_deadbeef'}}],model_sesno:42}}];\n"
     );
     assert_eq!(sql, expected.replace("];\n", "] RETURN NONE;\n"));
 }
@@ -364,9 +334,7 @@ fn an_incremental_batch_deletes_the_ids_first() {
     let sql = render_records(&[baked_record()], WriteMode::Incremental).expect("render");
     let expected_head = "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::thing('inst_info','24383_73948'));\n\
          DELETE type::thing('inst_info','24383_73948');\n\
-         DELETE type::thing('inst_relate','24383_73948');\n\
-         DELETE type::thing('aabb','24383_73948');\n\
-         DELETE type::thing('trans','24383_73948');\n";
+         DELETE type::thing('inst_relate','24383_73948');\n";
     assert!(sql.starts_with(expected_head), "{sql}");
     assert_eq!(
         &sql[expected_head.len()..],
@@ -381,7 +349,9 @@ fn a_canonical_record_keeps_the_shared_mesh_contract() {
     let sql = render_records(&[canonical_record()], WriteMode::Initial).expect("render");
     let local = sql_value(&transform_value(DMat4::IDENTITY));
     assert!(sql.contains("{id:type::thing('aabb','123456789'),d:{mins:[-1.0,-1.0,0.0],maxs:[1.0,1.0,2.0]}}"));
-    assert_eq!(sql.matches("INSERT IGNORE INTO trans [").count(), 1, "trans 表一个元素只占一行：本地变换写在 geo_relate 边上");
+    assert!(!sql.contains("INSERT IGNORE INTO trans"), "trans 表不再有行：世界变换写在 inst_relate.world_trans_d，本地变换写在 geo_relate 边上: {sql}");
+    assert!(!sql.contains("type::thing('aabb','24383_73948')"), "实例不再单开世界盒行，aabb 表只剩按 mesh 做键的本地盒: {sql}");
+    assert!(sql.contains("aabb_d:{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}"), "世界盒随 inst_relate 行内联: {sql}");
     assert!(sql.contains(
         "{id:inst_geo:⟨123456789⟩,meshed:true,visible:true,bad:false,aabb:type::thing('aabb','123456789')}"
     ));
@@ -401,9 +371,16 @@ fn an_implied_tube_renders_the_legacy_tubi_contract() {
     assert!(sql.contains("leave:pe:⟨24383_10⟩"));
     assert!(sql.contains("arrive:pe:⟨24383_20⟩"));
     // 2026-09-22（方案 B T2）：直段身份四元组的序号随行落盘，冷读不再按出现序补号
-    assert!(sql.contains("arrive:pe:⟨24383_20⟩,route_ordinal:0,aabb:"), "{sql}");
+    assert!(sql.contains("arrive:pe:⟨24383_20⟩,route_ordinal:0,aabb_d:"), "{sql}");
     assert!(sql.contains("out:inst_geo:⟨e3d_baked_v2_deadbeef⟩"));
-    assert!(sql.contains(&format!("aabb:aabb:⟨{TUBE_A}⟩,world_trans:trans:⟨{TUBE_A}⟩")));
+    // 管身的世界盒与变换是行上的值字段，不再指向按身份做键的 aabb / trans 行。
+    let world = sql_value(&transform_value(DMat4::IDENTITY));
+    assert!(
+        sql.contains(&format!("aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world}")),
+        "{sql}"
+    );
+    assert!(!sql.contains(TUBE_A), "管身身份不再出现在任何行键上: {sql}");
+    assert!(!sql.contains("INSERT IGNORE INTO aabb") && !sql.contains("INSERT IGNORE INTO trans"), "{sql}");
     assert!(!sql.contains("INSERT IGNORE INTO inst_relate"));
 }
 
@@ -440,8 +417,10 @@ fn a_removal_never_deletes_a_shared_mesh() {
     let sql = render_removals(&[TUBE_A.into()]);
     assert!(sql.contains(&format!("DELETE type::thing('inst_relate','{TUBE_A}');")));
     assert!(sql.contains(&format!("DELETE type::thing('inst_info','{TUBE_A}');")));
-    assert!(sql.contains(&format!("DELETE type::thing('aabb','{TUBE_A}');")));
-    assert!(sql.contains(&format!("DELETE type::thing('trans','{TUBE_A}');")));
+    assert!(
+        !sql.contains("type::thing('aabb'") && !sql.contains("type::thing('trans'"),
+        "盒与变换是 inst_relate 上的值字段，删行即删尽；aabb 表里剩的只有共享网格的本地盒，不许碰: {sql}"
+    );
     assert!(!sql.contains("DELETE inst_geo"));
     assert!(!sql.contains(".mesh"));
 }
@@ -509,7 +488,7 @@ async fn slice_predicates_are_planned_through_ancestor_indexes() {
     let sql = render_slice_delete(&[packed_refno(RefNo::new(7997, 1)), packed_refno(RefNo::new(7997, 2)),]);
     assert_eq!(
         sql.lines().filter(|line| !line.trim().is_empty()).count(),
-        13,
+        9,
         "块的形状变了就来更新这条测试: {sql}"
     );
     let predicated = assert_delete_block_never_iterates_a_table(&db, &sql, &[("$slice_infos", "[inst_info:a, inst_info:b]")])
@@ -531,7 +510,7 @@ async fn spooled_cleanup_predicates_are_planned_through_indexes() {
     let sql = render_spooled_scope_cleanup(RefNo::new(7997, 1));
     assert_eq!(
         sql.lines().filter(|line| !line.trim().is_empty()).count(),
-        18,
+        14,
         "块的形状变了就来更新这条测试: {sql}"
     );
     assert!(!sql.contains(" OR "), "两路作用域不许合成一条 OR 谓词——优化器会整条退回扫表: {sql}");
@@ -594,14 +573,14 @@ async fn the_flat_fast_path_finds_all_three_inline_copies() {
     let mut response = db
         .query(
             "SELECT <string>in AS refno, anc[1] AS owner_packed, generic, \
-             aabb != NONE AS has_aabb, aabb_d, world_trans_d, insts_flat, booled_id \
+             (aabb = NONE AND world_trans = NONE) AS no_links, aabb_d, world_trans_d, insts_flat, booled_id \
              FROM type::thing('inst_relate','24383_73948');",
         )
         .await.expect("flat").check().expect("flat statement");
     let rows = response.take::<Vec<Value>>(0).expect("flat rows");
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
-    assert_eq!(row["has_aabb"], json!(true));
+    assert_eq!(row["no_links"], json!(true), "模型面行只带内联值，不再指向 aabb / trans 行: {row}");
     assert_eq!(
         row["aabb_d"],
         json!({"mins":[0.0,0.0,0.0],"maxs":[1.0,2.0,3.0]})
@@ -786,7 +765,7 @@ async fn a_spooled_tombstone_deletes_durable_rows_of_the_whole_slice() {
     ))
     .await.unwrap().check().unwrap();
     let tombstone = render_spooled_scope_deletion(root, &[root], &[]);
-    assert!(tombstone.contains("DELETE $mirror_tubes.map(|$row| $row.id);"));
+    assert!(tombstone.contains("DELETE $mirror_tubes;"), "{tombstone}");
     db.query(tombstone).await.unwrap().check().unwrap();
     assert_eq!(count(&db, "inst_relate").await, 0);
 }
@@ -797,29 +776,23 @@ async fn a_spooled_tombstone_removes_every_representation_of_the_root_and_nothin
     let root = RefNo::new(7997, 10);
     let packed = packed_refno(root);
     let other = packed_refno(RefNo::new(7997, 20));
+    // 盒与变换以值字段写在行上；aabb 表里只有共享网格的本地盒。
+    let boxed = "aabb_d:{mins:[0,0,0],maxs:[1,1,1]},world_trans_d:{scale:[1,1,1]}";
     db.query(format!(
-        "INSERT INTO aabb [{{id:aabb:c1,d:1}},{{id:aabb:b1,d:1}},{{id:aabb:tube1digest,d:1}},\
-                          {{id:aabb:own,d:1}},{{id:aabb:n1,d:1}},{{id:aabb:mesh1,d:1}}];\n\
-         INSERT INTO trans [{{id:trans:c1,d:1}},{{id:trans:b1,d:1}},{{id:trans:tube1digest,d:1}},\
-                           {{id:trans:own,d:1}},{{id:trans:n1,d:1}}];\n\
+        "INSERT INTO aabb [{{id:aabb:mesh1,d:1}}];\n\
          INSERT INTO inst_geo [{{id:inst_geo:mesh1,aabb:aabb:mesh1}}];\n\
          INSERT INTO inst_info [{{id:inst_info:c1,model_sesno:5}},{{id:inst_info:n1,model_sesno:5}}];\n\
          INSERT RELATION INTO geo_relate [\
             {{id:geo_relate:[inst_info:c1,inst_geo:mesh1],in:inst_info:c1,out:inst_geo:mesh1}},\
             {{id:geo_relate:[inst_info:n1,inst_geo:mesh1],in:inst_info:n1,out:inst_geo:mesh1}}];\n\
          INSERT INTO inst_relate [\
-            {{id:inst_relate:c1,in:pe:⟨7997_11⟩,out:inst_info:c1,anc:[{packed}],\
-              aabb:aabb:c1,world_trans:trans:c1,model_sesno:5}},\
-            {{id:inst_relate:b1,in:pe:⟨7997_12⟩,booled_id:'mesh1',booled:true,anc:[{packed}],\
-              aabb:aabb:b1,world_trans:trans:b1,model_sesno:5}},\
-            {{id:inst_relate:own,in:pe:⟨7997_10⟩,booled_id:'mesh1',booled:true,\
-              aabb:aabb:own,world_trans:trans:own,model_sesno:5}},\
-            {{id:inst_relate:n1,in:pe:⟨7997_21⟩,out:inst_info:n1,anc:[{other}],\
-              aabb:aabb:n1,world_trans:trans:n1,model_sesno:5}},\
+            {{id:inst_relate:c1,in:pe:⟨7997_11⟩,out:inst_info:c1,anc:[{packed}],{boxed},model_sesno:5}},\
+            {{id:inst_relate:b1,in:pe:⟨7997_12⟩,booled_id:'mesh1',booled:true,anc:[{packed}],{boxed},model_sesno:5}},\
+            {{id:inst_relate:own,in:pe:⟨7997_10⟩,booled_id:'mesh1',booled:true,{boxed},model_sesno:5}},\
+            {{id:inst_relate:n1,in:pe:⟨7997_21⟩,out:inst_info:n1,anc:[{other}],{boxed},model_sesno:5}},\
             {{id:inst_relate:legacy,in:pe:⟨7997_13⟩,anc:[{packed}],generic:'EQUI'}}];\n\
          INSERT RELATION INTO tubi_relate [\
-            {{id:tubi_relate:[pe:⟨7997_14⟩,0],in:pe:⟨7997_14⟩,out:inst_geo:mesh1,\
-              aabb:aabb:tube1digest,world_trans:trans:tube1digest,anc:[{packed}],model_sesno:5}}];"
+            {{id:tubi_relate:[pe:⟨7997_14⟩,0],in:pe:⟨7997_14⟩,out:inst_geo:mesh1,{boxed},anc:[{packed}],model_sesno:5}}];"
     ))
     .await.unwrap().check().unwrap();
     db.query(render_spooled_scope_deletion(root, &[root], &[])).await.unwrap().check().unwrap();
@@ -831,9 +804,7 @@ async fn a_spooled_tombstone_removes_every_representation_of_the_root_and_nothin
         .await.unwrap().check().unwrap().take(0).unwrap();
     let survivors = survivors.into_iter().collect::<BTreeSet<_>>();
     let expected = [
-        "aabb:n1",
         "aabb:mesh1",
-        "trans:n1",
         "inst_geo:mesh1",
         "inst_info:n1",
         "geo_relate:[inst_info:n1, inst_geo:mesh1]",
@@ -949,22 +920,29 @@ async fn a_regenerated_tube_overwrites_its_previous_transform_under_the_same_ide
         }],
     );
     persist_root_on(target, &store, root).await.expect("second persist");
-    assert_eq!(tube_scale_z(&db).await, vec![50.0], "同一条身份第二次发布，库里必须是新长度，不许被第一次发布的那条 trans 钉住");
-    assert_eq!(count(&db, "trans").await, 2, "元素一条 + 管身一条：旧变换要被删掉，不许留成孤儿");
-    assert_eq!(count(&db, "aabb").await, 2, "盒同理");
+    assert_eq!(tube_scale_z(&db).await, vec![50.0], "同一条槽位第二次发布，库里必须是新长度，不许被第一次发布的那条 world_trans_d 钉住");
+    assert_eq!(count(&db, "tubi_relate").await, 1, "旧槽位行被换掉，不堆叠");
+    assert_eq!(count(&db, "trans").await, 0, "实例与管身都不再单开变换行");
+    assert_eq!(count(&db, "aabb").await, 0, "烘焙实体与管身都不再单开盒行（只有共享网格才有本地盒）");
 }
 
 /// 否则 `INSERT IGNORE` 撞上孤儿，建回来的管又是旧长度。
 #[tokio::test]
-async fn an_orphaned_identity_row_does_not_pin_a_returning_tube() {
+async fn a_stale_slot_row_does_not_pin_a_returning_tube() {
     let db = surreal_mem().await;
     seed_pe(&db).await;
     let root = RefNo::new(24383, 1);
     let store = ModelMemoryStore::default();
     let target = PersistTarget::new(&db, PersistMedium::Mem);
+    // 上一世留在同一条槽位上的管身行（带旧长度的 world_trans_d）：`INSERT RELATION IGNORE`
+    // 撞上它就整行落空，必须被这一轮的整片删 / 分支重置先清掉。
     let stale = sql_value(&transform_value(DMat4::from_scale(glam::DVec3::new(1.0, 1.0, 144.875))));
-    db.query(format!("CREATE trans:⟨{TUBE_A}⟩ SET d = {stale};"))
-        .await.expect("seed orphan").check().expect("seed orphan statement");
+    let anc = format!("[{},{}]", packed_refno(BRANCH), packed_refno(root));
+    db.query(format!(
+        "INSERT RELATION INTO tubi_relate [{{id:tubi_relate:[pe:⟨24383_73948⟩,0],in:pe:⟨24383_73948⟩,\
+         out:inst_geo:stale,anc:{anc},model_sesno:5,world_trans_d:{stale}}}];"
+    ))
+        .await.expect("seed stale slot").check().expect("seed stale slot statement");
     store.commit(
         ProjectionScope::Current,
         vec![ProjectionCommit {
@@ -974,12 +952,15 @@ async fn an_orphaned_identity_row_does_not_pin_a_returning_tube() {
         }],
     );
     persist_root_on(target, &store, root).await.expect("persist");
-    assert_eq!(tube_scale_z(&db).await, vec![50.0], "建回来的管身要带自己的长度，不许被没人指着的旧 trans 钉住");
-    assert_eq!(count(&db, "trans").await, 2);
+    assert_eq!(tube_scale_z(&db).await, vec![50.0], "建回来的管身要带自己的长度，不许被同槽位的旧行钉住");
+    assert_eq!(count(&db, "tubi_relate").await, 1);
+    assert_eq!(count(&db, "trans").await, 0);
 }
 
+/// 管身的盒与变换随 `tubi_relate` 行内联，没有身份键的 aabb / trans 行要先扫；
+/// 剩下的保证是「这根分支的旧槽位行先删、再 `INSERT RELATION IGNORE`」。
 #[test]
-fn a_spooled_root_sweeps_tube_identities_before_inserting() {
+fn a_spooled_root_resets_its_tube_branch_before_inserting_and_writes_no_identity_rows() {
     let root = RefNo::new(24383, 1);
     let store = ModelMemoryStore::default();
     store.commit(
@@ -991,19 +972,17 @@ fn a_spooled_root_sweeps_tube_identities_before_inserting() {
         }],
     );
     let sql = render_spooled_root(&store, root).expect("render");
-    let sweep = sql
-        .find(&format!(
-            "LET $tube_sweep_trans = [trans:⟨{TUBE_A}⟩];\nDELETE $tube_sweep_trans;"
-        ))
-        .expect(&format!("管身变换按身份先删: {sql}"));
+    let reset = sql
+        .find("DELETE (SELECT VALUE id FROM tubi_relate WHERE in = pe:⟨24383_73948⟩);")
+        .expect(&format!("管身分支先按 id 重置: {sql}"));
+    let insert = sql.find("INSERT RELATION IGNORE INTO tubi_relate [").expect("插管身");
+    assert!(reset < insert, "先删后插: {sql}");
+    assert!(sql[insert..].contains("aabb_d:") && sql[insert..].contains("world_trans_d:"), "盒与变换随行内联: {sql}");
+    assert!(!sql.contains("$tube_sweep"), "身份清扫已退役: {sql}");
     assert!(
-        sql.contains(&format!(
-            "LET $tube_sweep_aabb = [aabb:⟨{TUBE_A}⟩];\nDELETE $tube_sweep_aabb;"
-        )),
-        "盒同理: {sql}"
+        !sql.contains("INSERT IGNORE INTO aabb") && !sql.contains("INSERT IGNORE INTO trans") && !sql.contains(TUBE_A),
+        "烘焙实体与管身都不写 aabb / trans 行: {sql}"
     );
-    let insert = sql.find("INSERT IGNORE INTO trans [").expect("插变换");
-    assert!(sweep < insert, "先删后插: {sql}");
 }
 
 #[tokio::test]
@@ -1111,7 +1090,8 @@ async fn a_record_may_lag_its_root_receipt_but_never_lead_it() {
 /// 回执由存储在写锁里盖到 43（D5）。两边各再 `persist_root` 一次——unit 路**不得**报「outside its
 #[tokio::test]
 async fn a_partial_commit_persists_the_same_rows_as_a_regen_commit_and_only_model_sesno_lags() {
-    const TABLES: [&str; 7] = ["inst_relate", "inst_info", "geo_relate", "inst_geo", "aabb", "trans", "tubi_relate",];
+    // `trans` 表退役（世界变换内联为 `world_trans_d`）；`aabb` 只剩共享网格的本地盒。
+    const TABLES: [&str; 6] = ["inst_relate", "inst_info", "geo_relate", "inst_geo", "aabb", "tubi_relate",];
     const SESNO_TABLES: [&str; 3] = ["inst_relate", "inst_info", "tubi_relate"];
     let root = RefNo::new(24383, 1);
     let baseline = || {
@@ -1490,7 +1470,7 @@ async fn batched_persist_converges_the_spatial_tree_from_projected_world_bounds(
         assert_eq!(entries_of(&tree, refno_from_e3d(BRANCH))[0].aabb, expect_box(&baked_record()), "没动的记录原盒不变");
     }
     let mut response = db
-        .query("SELECT VALUE aabb.d FROM type::thing('inst_relate', '24383_500');")
+        .query("SELECT VALUE aabb_d FROM type::thing('inst_relate', '24383_500');")
         .await.expect("aabb query").check().expect("aabb statement");
     let landed: Option<parry3d::bounding_volume::Aabb> = response.take(0).expect("aabb row");
     assert_eq!(landed, Some(expect_box(&moved_again)));

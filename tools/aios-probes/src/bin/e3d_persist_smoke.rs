@@ -716,7 +716,7 @@ fn analyze_grouping(service: &E3dModelService, dbnum: u32) -> anyhow::Result<()>
 }
 
 /// 渲成 SQL 之后的字节账：**落库时间几乎全部按字节收费**（2026-09-14 RocksDB 实测
-/// 已经写过一份：`aabb_d` / `world_trans_d` 是 `aabb` / `trans` 两行的副本（`inst_relate`
+/// 世界盒与世界变换只以值字段 `aabb_d` / `world_trans_d` 写在关系行上，不再单开 `aabb` / `trans` 行（`inst_relate`
 fn render_cost(
     records: &[aios_database::model::memory_store::ProjectedGeometry],
 ) -> anyhow::Result<()> {
@@ -785,7 +785,7 @@ fn render_cost(
         );
     }
     for (what, (bytes, hits)) in [
-        ("aabb_d+world_trans_d（aabb/trans 两行的副本）", flat),
+        ("aabb_d+world_trans_d（行内世界盒与世界变换）", flat),
         ("insts_flat（geo_relate.transform 的副本）", insts),
         ("anc（祖先链数组）", anc),
     ] {
@@ -840,7 +840,8 @@ async fn read_back(dbnum: u32) -> anyhow::Result<()> {
              RETURN array::len((SELECT VALUE id FROM tubi_relate WHERE dbnum={dbnum} AND model_sesno != NONE));\
              RETURN array::len((SELECT VALUE id FROM inst_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE AND insts_flat != NONE));\
              RETURN array::len((SELECT VALUE id FROM geo_relate WHERE transform != NONE));\
-             RETURN array::len((SELECT VALUE id FROM inst_geo));"
+             RETURN array::len((SELECT VALUE id FROM inst_geo));\
+             RETURN array::len((SELECT VALUE id FROM tubi_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE));"
         ))
         .await?.check()?;
     let inst = response.take::<Option<i64>>(0)?.unwrap_or_default();
@@ -848,10 +849,12 @@ async fn read_back(dbnum: u32) -> anyhow::Result<()> {
     let flat_ready = response.take::<Option<i64>>(2)?.unwrap_or_default();
     let edges = response.take::<Option<i64>>(3)?.unwrap_or_default();
     let meshes = response.take::<Option<i64>>(4)?.unwrap_or_default();
+    let tubi_ready = response.take::<Option<i64>>(5)?.unwrap_or_default();
     println!(
-        "READBACK inst_relate={inst} tubi_relate={tubi} 平表三件齐活={flat_ready} geo_relate带本地变换={edges} inst_geo={meshes}"
+        "READBACK inst_relate={inst} tubi_relate={tubi} 平表三件齐活={flat_ready} 管身盒与变换齐活={tubi_ready} geo_relate带本地变换={edges} inst_geo={meshes}"
     );
     anyhow::ensure!(inst > 0 || tubi > 0, "落库之后一行都查不到");
-    anyhow::ensure!(flat_ready == inst, "有 {} 行缺行内副本，会整行退回 slim 兜底", inst - flat_ready);
+    anyhow::ensure!(flat_ready == inst, "有 {} 行缺行内盒 / 变换 / insts_flat，读端看不见它们", inst - flat_ready);
+    anyhow::ensure!(tubi_ready == tubi, "有 {} 条管身行缺行内盒 / 变换，读端看不见它们", tubi - tubi_ready);
     Ok(())
 }

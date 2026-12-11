@@ -1398,13 +1398,13 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
     let self_key = refno.to_string();
     let sql = format!(
         "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
-                world_trans.d AS wt, insts_flat, booled_id, model_sesno \
+                world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          SELECT type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
-                world_trans.d AS wt, model_sesno \
+                world_trans_d AS wt, model_sesno \
          FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
-                world_trans.d AS wt, insts_flat, booled_id, model_sesno \
+                world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM type::thing('inst_relate', '{self_key}');"
     );
     let mut response = db

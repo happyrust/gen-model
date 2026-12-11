@@ -2,7 +2,7 @@
 //! 「谁离开了」（L1-P，2026-09-19）→ 折成本库的根。
 //! - **命中源三路，都不分库**。① 全局空间树（真实元素、全库、`GLOBAL_AABB_TREE::locate_intersecting_bounds`，
 //!   （**管身不进树**，`aabb_tree::projected_tree_entry` 对 `tube.is_some()` 回 `None`；一把读锁过全 MDB，
-//!   不复制）；③ 库上 `tubi_relate` 的 `aabb.d` 范围过滤（不在投影里的根的管身——初始化的、重启前生成的），
+//!   不复制）；③ 库上 `tubi_relate` 的 `aabb_d` 范围过滤（不在投影里的根的管身——初始化的、重启前生成的），
 //!   **不带 `dbnum =`**——面板在 A 库、成员在 B 库是常态，按库过滤会把 B 的命中漏在这一层。
 //!   调用方（`batch_worker::run_targeted_room_recompute`）再问一句它在 `DbSet@T` 上还在不在（审核 M2，2026-09-19）：
 //!   `inst_relate` 里没有它的行，那个库回库也取不到）。`cross_library` 是这些元素的总数。
@@ -357,10 +357,10 @@ fn rows_into_pairs(rows: Vec<AncestorRow>) -> Vec<(i64, Vec<i64>)> {
         .collect()
 }
 
-/// 一个盒的 SurrealQL 相交谓词（闭区间，与 `intersecting_panel_slots` 同口径）：`aabb.d` 是链接解引用，
+/// 一个盒的 SurrealQL 相交谓词（闭区间，与 `intersecting_panel_slots` 同口径）：`aabb_d` 是行上的值字段，
 fn box_predicate(aabb: &Aabb) -> String {
     format!(
-        "(aabb.d.mins[0] <= {} AND aabb.d.maxs[0] >= {} AND aabb.d.mins[1] <= {} AND aabb.d.maxs[1] >= {} AND aabb.d.mins[2] <= {} AND aabb.d.maxs[2] >= {})",
+        "(aabb_d.mins[0] <= {} AND aabb_d.maxs[0] >= {} AND aabb_d.mins[1] <= {} AND aabb_d.maxs[1] >= {} AND aabb_d.mins[2] <= {} AND aabb_d.maxs[2] >= {})",
         aabb.maxs.x, aabb.mins.x, aabb.maxs.y, aabb.mins.y, aabb.maxs.z, aabb.mins.z
     )
 }
@@ -381,7 +381,7 @@ pub(crate) async fn durable_tube_hits(
         .join(" OR ");
     let rows: Vec<AncestorRow> = db
         .query(format!(
-            "SELECT in AS refno, anc FROM tubi_relate WHERE aabb.d != NONE AND ({predicate});"
+            "SELECT in AS refno, anc FROM tubi_relate WHERE aabb_d != NONE AND ({predicate});"
         ))
         .await?
         .check()?
@@ -788,16 +788,14 @@ mod tests {
         // 祖先链要走第二遍按 `in` 取 → 根 D）、别的库的 24382/20（`inst_relate` 带 anc → 进 foreign）。
         db.query(format!(
             r#"
-            CREATE aabb:near SET d={{mins:[5,5,5],maxs:[6,6,6]}};
-            CREATE aabb:far SET d={{mins:[50,50,50],maxs:[51,51,51]}};
             CREATE inst_relate:⟨24381_300⟩ SET in=pe:⟨24381_300⟩, anc=[{}, {}], dbnum=7997;
             CREATE inst_relate:⟨24381_310⟩ SET in=pe:⟨24381_310⟩, anc=[{}], dbnum=7997;
             CREATE inst_relate:⟨24382_8⟩ SET in=pe:⟨24382_8⟩, anc=[{}, {}], dbnum=7998;
             CREATE inst_relate:⟨24382_20⟩ SET in=pe:⟨24382_20⟩, anc=[{}], dbnum=7998;
-            CREATE tubi_relate:⟨t400⟩ SET in=pe:⟨24381_400⟩, anc=[{}], dbnum=7997, aabb=aabb:near;
-            CREATE tubi_relate:⟨t500⟩ SET in=pe:⟨24381_500⟩, anc=[{}], dbnum=7997, aabb=aabb:far;
-            CREATE tubi_relate:⟨t501⟩ SET in=pe:⟨24381_500⟩, anc=[{}], dbnum=7997, aabb=aabb:far;
-            CREATE tubi_relate:⟨t9⟩ SET in=pe:⟨24382_9⟩, anc=[{}], dbnum=7998, aabb=aabb:near;
+            CREATE tubi_relate:⟨t400⟩ SET in=pe:⟨24381_400⟩, anc=[{}], dbnum=7997, aabb_d={{mins:[5,5,5],maxs:[6,6,6]}};
+            CREATE tubi_relate:⟨t500⟩ SET in=pe:⟨24381_500⟩, anc=[{}], dbnum=7997, aabb_d={{mins:[50,50,50],maxs:[51,51,51]}};
+            CREATE tubi_relate:⟨t501⟩ SET in=pe:⟨24381_500⟩, anc=[{}], dbnum=7997, aabb_d={{mins:[50,50,50],maxs:[51,51,51]}};
+            CREATE tubi_relate:⟨t9⟩ SET in=pe:⟨24382_9⟩, anc=[{}], dbnum=7998, aabb_d={{mins:[5,5,5],maxs:[6,6,6]}};
             -- 已删构件：`deleted=true` 且没有 `inst_relate` 几何（真库 196 条脏边的形状）。
             -- 它挂在面板 7 名下，但 `durable_panel_members` 必须把它滤掉。
             CREATE pe:⟨24381_600⟩ SET deleted = true, noun = 'BEND';
@@ -1136,7 +1134,7 @@ mod tests {
             .expect("durable_tube_hits").1;
         let query = &query[..query.find("\n}\n").expect("end")];
         assert!(
-            query.contains("FROM tubi_relate WHERE aabb.d != NONE AND (")
+            query.contains("FROM tubi_relate WHERE aabb_d != NONE AND (")
                 && !query.contains("dbnum ="),
             "{query}"
         );
@@ -1150,7 +1148,7 @@ mod tests {
         ));
         assert_eq!(
             predicate,
-            "(aabb.d.mins[0] <= 4 AND aabb.d.maxs[0] >= 1 AND aabb.d.mins[1] <= 5 AND aabb.d.maxs[1] >= 2 AND aabb.d.mins[2] <= 6 AND aabb.d.maxs[2] >= 3)"
+            "(aabb_d.mins[0] <= 4 AND aabb_d.maxs[0] >= 1 AND aabb_d.mins[1] <= 5 AND aabb_d.maxs[1] >= 2 AND aabb_d.mins[2] <= 6 AND aabb_d.maxs[2] >= 3)"
         );
     }
 

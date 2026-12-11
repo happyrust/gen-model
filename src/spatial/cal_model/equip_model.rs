@@ -549,8 +549,8 @@ impl EquipScan {
 fn child_aabbs_raw_expr(e: &str) -> String {
     format!(
         "array::flatten([\
-         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb.d), \
-         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb.d)\
+         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb_d), \
+         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb_d)\
          ])"
     )
 }
@@ -989,8 +989,8 @@ async fn child_aabbs_batch(
                             .join(",");
                         let mut response = SUL_DB
                             .query(format!(
-                                "SELECT record::id(id) AS key, aabb.d AS aabb FROM [{keys}] \
-                                 WHERE aabb.d != NONE;"
+                                "SELECT record::id(id) AS key, aabb_d AS aabb FROM [{keys}] \
+                                 WHERE aabb_d != NONE;"
                             ))
                             .await?
                             .check()?;

@@ -717,10 +717,8 @@ mod tests {
                 let key = format!("r{}_{}_{part}", root.word0, root.word1);
                 setup.push_str(&format!(
                     "CREATE inst_info:{key} SET model_sesno = 5;\n\
-                     CREATE aabb:{key} SET d = 1;\n\
-                     CREATE trans:{key} SET d = 1;\n\
                      CREATE inst_relate:{key} SET in = pe:{key}, out = inst_info:{key}, \
-                     anc = [{packed}], aabb = aabb:{key}, world_trans = trans:{key}, model_sesno = 5;\n"
+                     anc = [{packed}], aabb_d = 1, world_trans_d = 1, model_sesno = 5;\n"
                 ));
             }
         }
@@ -749,8 +747,6 @@ mod tests {
             .query(
                 "RETURN array::len((SELECT VALUE id FROM inst_relate));\n\
                  RETURN array::len((SELECT VALUE id FROM inst_info));\n\
-                 RETURN array::len((SELECT VALUE id FROM aabb));\n\
-                 RETURN array::len((SELECT VALUE id FROM trans));\n\
                  SELECT VALUE record::id(id) FROM inst_relate;\n\
                  SELECT VALUE `value` FROM ONLY spatial_epoch:current;",
             )
@@ -758,13 +754,13 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        for index in 0..4 {
+        for index in 0..2 {
             assert_eq!(response.take::<Option<i64>>(index).unwrap(), Some(2), "只剩邻根的两条（第 {index} 张表）");
         }
-        let mut left = response.take::<Vec<String>>(4).unwrap();
+        let mut left = response.take::<Vec<String>>(2).unwrap();
         left.sort();
         assert_eq!(left, vec!["r7997_5_1".to_owned(), "r7997_5_2".to_owned()]);
-        assert_eq!(response.take::<Option<i64>>(5).unwrap(), Some(4), "两片，每片前后各递增一次");
+        assert_eq!(response.take::<Option<i64>>(3).unwrap(), Some(4), "两片，每片前后各递增一次");
     }
 
     #[test]
