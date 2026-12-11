@@ -58,6 +58,12 @@ async fn main() -> anyhow::Result<()> {
     println!("ROOMS expected_dbnums={:?} 用时={:?}", init.expected_dbnums(), started.elapsed());
     let rooms_at = started.elapsed();
 
+    // 与生产 `model_refresh` 同口径：开工冻一台计算器传进生成，bake 时就按生产房间关卡写边；复核用同一台。
+    let calculator = std::sync::Arc::new(
+        aios_database::room::edge_recompute::frozen_room_calculator()?.with_context(|| {
+            format!("冻不出房间计算器：{}", aios_database::options::room_membership_off_reason())
+        })?,
+    );
     let service = E3dModelService::from_current().await.context("打开生成服务")?;
     let mut roots = service
         .generation_roots_of(dbnum)
@@ -71,7 +77,7 @@ async fn main() -> anyhow::Result<()> {
             dbnum,
             &roots,
             aios_database::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback,
-            None,
+            Some(calculator.clone()),
         )
         .await
         .with_context(|| format!("生成 {dbnum}"))?;
@@ -83,9 +89,6 @@ async fn main() -> anyhow::Result<()> {
     );
     let generated_at = started.elapsed();
 
-    let calculator = aios_database::room::edge_recompute::frozen_room_calculator()?.with_context(|| {
-        format!("冻不出房间计算器：{}", aios_database::options::room_membership_off_reason())
-    })?;
     let store = ModelMemoryStore::global();
     let mut seen = BTreeSet::new();
     let mut records = Vec::new();
@@ -153,6 +156,7 @@ async fn main() -> anyhow::Result<()> {
         println!("  CLASS {class:?} {n}");
     }
     println!("OUT {}", out.display());
+    aios_database::bench_probe::dump(&format!("room_audit dbnum={dbnum}"));
     Ok(())
 }
 
