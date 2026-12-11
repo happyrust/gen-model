@@ -13,7 +13,7 @@ DEFINE FUNCTION fn::find_group_box_size_and_high_z($pe:record) {
 
     let $max_size = array::max(array::flatten(select value (trans.d.scale?:[])
                 from array::flatten(array::flatten(($b->inst_relate.out->geo_relate?:[])))));
-    let $high_z = array::max(array::flatten(select value (world_trans.d.translation?:[])[2]?:0
+    let $high_z = array::max(array::flatten(select value (world_trans_d.translation?:[])[2]?:0
                 from array::flatten($b->inst_relate?:[])));
     return [($max_size?:0), ($high_z?:0)];
 };

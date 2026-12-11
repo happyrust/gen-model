@@ -418,18 +418,19 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
             "id AS record_order, <string>record::id(id) AS record_id, <string>record::id(in) AS source, \
              anc, model_sesno, generic ?? '' AS noun, dbnum, booled ?? false AS booled, \
              booled_id ?? '' AS booled_id, \
-             (aabb_d ?? aabb.d) AS aabb_d, (world_trans_d ?? world_trans.d) AS world_trans_d, \
+             aabb_d AS aabb_d, world_trans_d AS world_trans_d, \
              insts_flat ?? [] AS insts_flat",
-            "(aabb_d ?? aabb.d) != NONE AND (world_trans_d ?? world_trans.d) != NONE AND model_sesno != NONE",
+            "aabb_d != NONE AND world_trans_d != NONE AND model_sesno != NONE",
         ),
         Table::Tube => (
-            "id AS record_order, <string>record::id(aabb) AS record_id, <string>record::id(in) AS source, \
+            // 管身的记录 id 不在行上：[`decode_tube`] 按直段身份（分支、两端、序号）现算。
+            "id AS record_order, <string>record::id(in) AS source, \
              <string>record::id(out) AS mesh_id, \
              IF leave IS NONE { '' } ELSE { <string>record::id(leave) } AS tube_from, \
              IF arrive IS NONE { '' } ELSE { <string>record::id(arrive) } AS tube_to, \
              route_ordinal ?? 0 AS tube_ordinal, invalid ?? false AS tube_invalid, \
-             anc, dbnum, model_sesno, aabb.d AS aabb_d, world_trans.d AS world_trans_d",
-            "aabb.d != NONE AND world_trans.d != NONE AND model_sesno != NONE",
+             anc, dbnum, model_sesno, aabb_d AS aabb_d, world_trans_d AS world_trans_d",
+            "aabb_d != NONE AND world_trans_d != NONE AND model_sesno != NONE",
         ),
     };
     let object = match table {
@@ -440,7 +441,7 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
              aabb_d: aabb_d, world_trans_d: world_trans_d, insts_flat: insts_flat"
         }
         Table::Tube => {
-            "record_id: record_id, source: source, mesh_id: mesh_id, tube_from: tube_from, \
+            "source: source, mesh_id: mesh_id, tube_from: tube_from, \
              tube_to: tube_to, tube_ordinal: tube_ordinal, tube_invalid: tube_invalid, \
              anc: anc, dbnum: dbnum, model_sesno: model_sesno, aabb_d: aabb_d, \
              world_trans_d: world_trans_d"

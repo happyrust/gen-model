@@ -133,8 +133,11 @@ pub struct RsServerConfigSummary {
     pub plat_url: String,
     #[serde(default)]
     pub plat_ukey_set: bool,
+    /// 普华材料库地址（只填主机名或 IP，端口在 `puhua_database_port`）
     #[serde(default)]
     pub puhua_database_ip: String,
+    #[serde(default)]
+    pub puhua_database_port: String,
     #[serde(default)]
     pub puhua_database_user: String,
     #[serde(default)]
@@ -662,6 +665,7 @@ pub struct ConfigApplyRequest {
     pub rs_plat_url: Option<String>,
     pub rs_plat_ukey: Option<String>,
     pub rs_puhua_database_ip: Option<String>,
+    pub rs_puhua_database_port: Option<String>,
     pub rs_puhua_database_user: Option<String>,
     pub rs_puhua_database_password: Option<String>,
     pub rs_mysql_ip: Option<String>,

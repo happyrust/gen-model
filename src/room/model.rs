@@ -875,7 +875,7 @@ impl RoomInput for DurableRoomGeometry {
 /// 一件几何、共用该行的世界盒；「网格 → 世界」= 行上的世界变换 × 实例的本地变换——烘焙实体（`booled_id`）
 /// 与管身（`tubi_relate`）读回来的本地变换是单位阵，落库时本地摆放已折进世界变换，与投影记录的 `Baked`
 /// 同义（`model::record_reader::projection_record_to_query` 的反向）。读回的行已由 SQL 过滤掉没有世界盒 /
-/// 世界变换的（`aabb.d != NONE AND world_trans.d != NONE`）。
+/// 世界变换的（`aabb_d != NONE AND world_trans_d != NONE`）。
 pub(crate) fn durable_room_inputs(rows: &[GeomInstQuery]) -> Vec<DurableRoomGeometry> {
     rows.iter()
         .flat_map(|row| {

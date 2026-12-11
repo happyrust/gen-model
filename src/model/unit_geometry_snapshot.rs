@@ -209,13 +209,13 @@ mod tests {
         let packed = root.refno().0;
         db.query(format!(
             r#"
-            CREATE aabb:a SET d={{mins:[0,0,2900],maxs:[10,10,2930]}};
-            CREATE aabb:b SET d={{mins:[20,0,2900],maxs:[30,10,2950]}};
-            CREATE trans:a SET d={{translation:[5,5,2900],rotation:[0,0,0,1],scale:[1,1,1]}};
-            CREATE trans:b SET d={{translation:[25,5,2900],rotation:[0,0,0,1],scale:[1,1,1]}};
-            CREATE inst_relate:a SET in=pe:⟨24384_23262⟩, anc=[{packed}], aabb=aabb:a, world_trans=trans:a, generic='PIPE', booled_id='x';
-            CREATE inst_relate:b SET in=pe:⟨24384_23260⟩, anc=[{packed}], aabb=aabb:b, world_trans=trans:b, generic='PIPE', booled_id='y';
-            CREATE inst_relate:other SET in=pe:⟨24384_999⟩, anc=[1], aabb=aabb:b, world_trans=trans:b, generic='PIPE', booled_id='z';
+            LET $box_a = {{mins:[0,0,2900],maxs:[10,10,2930]}};
+            LET $box_b = {{mins:[20,0,2900],maxs:[30,10,2950]}};
+            LET $trans_a = {{translation:[5,5,2900],rotation:[0,0,0,1],scale:[1,1,1]}};
+            LET $trans_b = {{translation:[25,5,2900],rotation:[0,0,0,1],scale:[1,1,1]}};
+            CREATE inst_relate:a SET in=pe:⟨24384_23262⟩, anc=[{packed}], aabb_d=$box_a, world_trans_d=$trans_a, generic='PIPE', booled_id='x';
+            CREATE inst_relate:b SET in=pe:⟨24384_23260⟩, anc=[{packed}], aabb_d=$box_b, world_trans_d=$trans_b, generic='PIPE', booled_id='y';
+            CREATE inst_relate:other SET in=pe:⟨24384_999⟩, anc=[1], aabb_d=$box_b, world_trans_d=$trans_b, generic='PIPE', booled_id='z';
             "#
         ))
         .await.unwrap().check().unwrap();
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(before.summary.records, 2);
         assert_eq!(before.summary.aabb, Some([0.0, 0.0, 2900.0, 30.0, 10.0, 2950.0]));
         assert_eq!(before.members.len(), 2);
-        db.query("UPDATE aabb:a SET d={mins:[0,0,3400],maxs:[10,10,3430]}; UPDATE trans:a SET d={translation:[5,5,3400],rotation:[0,0,0,1],scale:[1,1,1]};")
+        db.query("UPDATE inst_relate:a SET aabb_d={mins:[0,0,3400],maxs:[10,10,3430]}, world_trans_d={translation:[5,5,3400],rotation:[0,0,0,1],scale:[1,1,1]};")
             .await.unwrap().check().unwrap();
         let after = snapshot_on(&db, &["24384/23257".to_owned()]).await;
         let after = after.get("24384/23257").unwrap();

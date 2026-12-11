@@ -714,19 +714,23 @@ describe('近 24 小时失败的清单', () => {
     await w.findAll('button.pop-item')[0].trigger('click');
     expect([shown, opened.join(), ui.curView].join(' # ')).toBe('近 24 小时失败 1 次 | 写库失败 | true | 查看 Hex | 去增量任务页,打开后端运维面板 | true # http://10.0.0.5:8022/ops # queue');
   });
-  it('失败浮层 队列停滞行不显示查看 Hex，批次失败行仍保留查看 Hex', () => {
+  it('失败浮层 队列停滞与模型根失败不显示查看 Hex，批次失败行仍保留查看 Hex', () => {
     const { w } = pop({
       jobs_summary: {
         failures_24h: [
           { dbnum: 30999, message: '队列停滞：前置阶段（目录库）阻塞且无任务在跑', at: '2026-12-10T12:30:00+08:00' },
+          // 30511 那条：回执模板前面被代理加了「已停自动重跑：」，仍要认出来
+          { dbnum: 30511, message: '已停自动重跑：2 根没生成成：24384/7（EQUI）：manifold boolean failed', at: '2026-12-11T14:32:00+08:00' },
           { dbnum: 8000, message: '解析失败', at: '2026-12-10T12:20:00+08:00' }
         ]
       }
     }, 'queue');
     const rows = w.findAll('.pop-row.bad');
-    expect(rows.length).toBe(2);
+    expect(rows.length).toBe(3);
+    expect(rows[0].text()).toContain('根没生成成');
     expect(rows[0].find('[data-act="open-fail-hex"]').exists()).toBe(false);
-    expect(rows[1].find('[data-act="open-fail-hex"]').exists()).toBe(true);
+    expect(rows[1].find('[data-act="open-fail-hex"]').exists()).toBe(false);
+    expect(rows[2].find('[data-act="open-fail-hex"]').exists()).toBe(true);
   });
   it('失败浮层 已在增量任务页且没有运维链接：不画空跳转', () => {
     const { w } = pop({ jobs_summary: { failures_24h: [{ dbnum: 9, message: '', at: '2026-11-20T16:00:00+08:00' }] } }, 'queue');

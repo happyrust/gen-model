@@ -3890,33 +3890,24 @@ pub(crate) async fn refresh_world_transform_products(
 
     for chunk in refnos_vec.chunks(TRANSFORM_BATCH_SIZE) {
         let mut update_sqls = Vec::new();
-        let mut transform_map: HashMap<u64, String> = HashMap::new();
 
         // 批量计算和更新
         for &refno in chunk {
             // 重新计算该节点的世界变换矩阵
             if let Some(world_transform) = get_world_transform(refno).await? {
-                // 必须写成 `trans:⟨hash⟩` 记录链接，不能直接塞裸对象：全部读者取的都是
-                // `world_trans.d`（`query_insts`、`update_inst_relate_aabbs_by_refnos`…），
-                // 而 inst_relate 是 schemaless 表，裸对象会被静默接受、`.d` 变成 none，
+                // 世界变换只以值字段 `world_trans_d` 写在 inst_relate 行上，读者
+                // （`query_insts`、`update_inst_relate_aabbs_by_refnos`…）都直接读它。
                 let json = serde_json::to_string(&world_transform)
                     .map_err(|e| anyhow::anyhow!("序列化Transform失败: {}", e))?;
-                let transform_hash = aios_core::gen_transform_hash(&world_transform);
-                // world_trans_d 与指针同语句原子写（P4 写时物化）：值在内存渲染
                 update_sqls.push(format!(
-                    "UPDATE {} SET world_trans = trans:⟨{}⟩, world_trans_d = {};",
+                    "UPDATE {} SET world_trans_d = {};",
                     refno.to_inst_relate_key(),
-                    transform_hash,
                     json
                 ));
-                transform_map.entry(transform_hash).or_insert(json);
             } else {
                 anyhow::bail!("无法计算已有模型节点 {refno} 的 world transform");
             }
         }
-
-        // trans 记录要先落库，否则 world_trans 会指向不存在的记录，`.d` 一样取不到。
-        crate::spatial::persist::save_transforms_to_surreal(&transform_map).await?;
 
         // 指针批量改指：与 trans 记录、AABB 指针同一条写路由——暂存窗口内进
         if !update_sqls.is_empty() {

@@ -35,11 +35,6 @@ async fn scratch_db(name: &str) -> Surreal<Any> {
     let db = connect("mem://").await.unwrap();
     db.use_ns("bench").use_db(name).await.unwrap();
     db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
-    db.query(
-        "CREATE aabb:bench SET d={mins:[0,0,0],maxs:[1,1,1]};
-         CREATE trans:bench SET d={translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]};",
-    )
-    .await.unwrap().check().unwrap();
     db
 }
 
@@ -51,7 +46,7 @@ async fn seed_inst_rows(db: &Surreal<Any>, packed: u64, in_expr: &str, first: us
            LET $k = '24384_' + <string> ({first} + $i);
            CREATE type::thing('inst_relate', $k) SET
              in = {in_expr}, anc = [{packed}],
-             aabb = aabb:bench, world_trans = trans:bench, generic = 'FLOOR', booled_id = $k;
+             aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}}, generic = 'FLOOR', booled_id = $k;
          }};"
     ))
     .await.unwrap().check().unwrap();
@@ -76,7 +71,7 @@ async fn seed_tubes(db: &Surreal<Any>, packed: u64, branches: usize) {
            FOR $s IN 0..{TUBE_SLOTS} {{
              CREATE type::thing('tubi_relate', [type::thing('pe', $bk), $s]) SET
                in = type::thing('pe', $bk), out = type::thing('inst_geo', $bk + '_' + <string> $s),
-               anc = [{packed}], aabb = aabb:bench, world_trans = trans:bench,
+               anc = [{packed}], aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}},
                leave = type::thing('pe', $bk), arrive = type::thing('pe', $bk);
            }};
          }};"
@@ -268,7 +263,7 @@ async fn coldread_paging_keeps_the_rows_ahead_of_the_roots_own_row() {
     seed_inst_rows(&db, packed, "type::thing('pe', $k)", 100_000, subtree).await;
     db.query(format!(
         "CREATE inst_relate:⟨24384_9⟩ SET in = {owner}, anc = [{packed}],
-           aabb = aabb:bench, world_trans = trans:bench, generic = 'EQUI', booled_id = '24384_9';",
+           aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}}, generic = 'EQUI', booled_id = '24384_9';",
         owner = root.to_pe_key()
     ))
     .await.unwrap().check().unwrap();

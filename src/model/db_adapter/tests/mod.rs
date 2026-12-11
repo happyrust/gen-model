@@ -197,7 +197,7 @@ fn receipt() -> RootReceipt {
 
 async fn tube_scale_z(db: &Surreal<Any>) -> Vec<f32> {
     let mut response = db
-        .query("SELECT VALUE world_trans.d.scale FROM tubi_relate;").await.expect("scale").check().expect("scale statement");
+        .query("SELECT VALUE world_trans_d.scale FROM tubi_relate;").await.expect("scale").check().expect("scale statement");
     response
         .take::<Vec<[f32; 3]>>(0)
         .expect("scale rows")

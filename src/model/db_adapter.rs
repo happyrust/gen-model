@@ -2,14 +2,15 @@
 //! 生成侧（[`crate::model::service`]）现在只写
 //! [`crate::model::memory_store`]，全程不认识数据库。本模块是另一头：从存储里
 //! 读结构化记录，拼回 Plant UI 一直在消费的那套库行——`inst_relate` / `tubi_relate` /
-//! `inst_info` / `aabb` / `trans`，外加共享网格的 `inst_geo` 与 `geo_relate`。
-//! | `inst_relate` / `inst_info` / `aabb` 世界盒 / `trans` 世界变换 | `<记录 id>` |
+//! `inst_info`，外加共享网格的 `inst_geo` / `aabb` 本地盒与 `geo_relate`。世界盒与世界变换是
+//! `inst_relate` / `tubi_relate` 行上的值字段（`aabb_d` / `world_trans_d`），不单开行。
+//! | `inst_relate` / `inst_info` | `<记录 id>` |
 //! | `aabb` 共享本地盒 / `inst_geo` | `<mesh id>`——按网格做键，多个元素共用一行 |
 //! | `tubi_relate` | `[pe:⟨branch⟩, 分支全局槽位]`（旧 TUBI 协议的数组 id） |
 //! - `direct_` / `direct_world_` / `direct_shared_`：防旧生成器同表撞 id 的。今天这几张表只剩
 //! - `direct_local_`：共享图元的**本地变换不再单开一行 `trans`**，直接以 `transform` 字段写在
 //! 因此本模块只服务**当前投影**一种命名空间：历史快照过去靠 `hist_<key>_` 前缀与
-//! 是记录链接（`aabb.d` / `world_trans.d` / `booled_id`）与 `in` 反查，从不解析 id 形状。
+//! 是行上的值字段（`aabb_d` / `world_trans_d` / `booled_id`）与 `in` 反查，从不解析 id 形状。
 //! `表:⟨…⟩` 那种位置没有转义序列可用，所以走 [`bracketed_id`] **拒绝**超出机器 id 字母表的
 //! `gen_root` 表退役：一根落库成功之后没有任何一行章要盖，「这根这一版成了」记进进程内账本
 //! （`model_root_ledger`），库里模型面唯一的持久事实是 `dbnum_watermark.model_sesno`。
@@ -262,16 +263,24 @@ pub(crate) async fn commit_publication_transaction(
     context: &str,
 ) -> anyhow::Result<()> {
     let sql = publication_transaction(statements);
+    let sql_bytes = sql.len();
+    let timeout = crate::store_ops::persist_writer::transaction_timeout(sql_bytes);
     crate::surreal_retry::retry_surreal_write_operation(context, || {
         // 每次尝试拷一份 `String` 进 future：借 `&str` 进去会让整条 async 链的 `Send` 推断卡在
         let sql = sql.clone();
         async move {
             // `Raw`：原样交给服务端解析。`String` 会先在客户端 `syn::parse` 成 AST、再打印回文本才发，
             // 几 MB 一笔时那两下占提交耗时的一成多，而服务端照样要再解析一遍。
-            db.query(surrealdb::opt::Raw::from(sql))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(check_publication_response)
+            // WS 连接挂起时 `query` 永远不返回（router 把 pending response 留到重连），没有期限，
+            // 写后台 worker 就停在这一笔上。超时直接报错、不在这里重试：交给写后台记次数、原因并退避。
+            match tokio::time::timeout(timeout, db.query(surrealdb::opt::Raw::from(sql))).await {
+                Ok(response) => response
+                    .map_err(anyhow::Error::from)
+                    .and_then(check_publication_response),
+                Err(_) => Err(anyhow::anyhow!(
+                    "transaction timed out after {timeout:?} (sql_bytes={sql_bytes})"
+                )),
+            }
         }
     })
     .await
@@ -615,7 +624,7 @@ async fn slice_sources_on(
 /// 插入是 `INSERT IGNORE`——不删，模型面的新行就一次也落不进库，冷读（重启后、逻出后）答的永远是第一次生成的几何
 /// （夹具 8023 真机：BRAN `24384/23257` 的 FTUBE 在 E3D 里抬到 U3400、库上永远 2900，`docs/plans/2026-10-24-increment-records-server-gaps-plan.md`
 /// 那是模型面自己的槽位，老行在时模型面每一轮的 `INSERT IGNORE` 都把盒 / 变换插进了槽位、关系行却被老行挡在外面，槽位里
-/// 属性面行照旧碰不到（模型冷读 `aabb.d != NONE AND world_trans.d != NONE` 本来也看不见它们）。不按本批要写的 id 点删：
+/// 属性面行照旧碰不到（模型冷读 `aabb_d != NONE AND world_trans_d != NONE` 本来也看不见它们）。不按本批要写的 id 点删：
 /// 一根两千件就是两千项的 `type::thing()` 数组，正是 [`persist_group`] 给有回执的根改走 `Initial` 要省掉的那笔账；谓词走
 /// `idx_inst_relate_anc`，与上面两句同价。
 /// （它们与关系行同名），`DELETE $数组` 是逐条点删，不扫表。
@@ -645,17 +654,13 @@ fn render_slice_delete(packed_roots: &[i64]) -> String {
          WHERE anc CONTAINSANY [{roots}] AND model_sesno = NONE \
          AND aabb != NONE AND world_trans != NONE;\n\
          LET $slice_keys = array::union($slice_model_keys, $slice_legacy_keys);\n\
-         LET $slice_tubes = SELECT id, aabb, world_trans FROM tubi_relate \
+         LET $slice_tubes = SELECT VALUE id FROM tubi_relate \
          WHERE anc CONTAINSANY [{roots}] AND model_sesno != NONE;\n\
          LET $slice_infos = $slice_keys.map(|$key| type::thing('inst_info', $key));\n\
          DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $slice_infos);\n\
          DELETE $slice_infos;\n\
          DELETE $slice_keys.map(|$key| type::thing('inst_relate', $key));\n\
-         DELETE $slice_tubes.map(|$row| $row.id);\n\
-         DELETE $slice_keys.map(|$key| type::thing('aabb', $key));\n\
-         DELETE $slice_tubes.map(|$row| $row.aabb);\n\
-         DELETE $slice_keys.map(|$key| type::thing('trans', $key));\n\
-         DELETE $slice_tubes.map(|$row| $row.world_trans);\n"
+         DELETE $slice_tubes;\n"
     )
 }
 
@@ -1240,7 +1245,7 @@ async fn persist_group(
 
     let spatial = collect_spatial_index_update(&records);
     let deferred_refresh = spatial.refreshed;
-    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
+    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb_d` 的同一份值，提交后直接进树。
     let tree_boxes = spatial.tree_boxes;
 
     // 几何段：**逐根**渲染，每根再按 [`PERSIST_CHUNK`] 条切块。这一根的两张房间边紧跟在
@@ -1313,9 +1318,8 @@ async fn persist_group(
     // **一组一串事务，按条数装块。** 删整片与清边进第一笔；中途崩就是「有行没账」，那几根
     // 不剩时才推进 `dbnum_watermark.model_sesno`）。
     let mut prelude = String::new();
-    // 整片删排在分支重置**之前**：它靠 `tubi_relate` 行上的 `aabb` / `world_trans` 指针去删
-    // 管身的盒与变换，重置先把关系行删光的话，它读到的就是空集（管身的盒与变换按身份做键、
-    // 插入又是 `INSERT IGNORE`，没删掉就等于把第一次发布的几何永久钉在那条槽位上）。
+    // 整片删与分支重置都只删关系行本身：管身的盒与变换以 `aabb_d` / `world_trans_d` 值字段
+    // 写在 `tubi_relate` 行上，随行同生同灭，没有另外的行要追。
     prelude.push_str(&render_slice_delete(&sliced_roots));
     // 整片删也清这些根名下的 `pe_ptset` 旧行（成员删了、换了目录件的那几行靠它走）——只清带点集条目的根，
     // 没条目的根是「这一世没带过」，库里那份不动。新行跟在各根最后一块几何后面。
@@ -1334,8 +1338,6 @@ async fn persist_group(
     for &(word0, word1) in &branches {
         append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
     }
-    // 本轮要插的管身按身份再删一遍盒 / 变换：重置只捞得到还有关系行指着的，没人指着的
-    prelude.push_str(&render_tube_identity_sweep(&records)?);
     // 清边跟着删几何走，任务内外一律如此（ADR-072 D4：没有 publish 阶段替它补做）。
     prelude.push_str(&render_room_edge_clear(&cleared_room_edges));
     let touches_geometry = !pieces.is_empty() || !sliced_roots.is_empty() || !branches.is_empty();
@@ -1510,7 +1512,7 @@ async fn persist_root_impl(
 
     let spatial = collect_spatial_index_update(&records);
     let deferred_refresh = spatial.refreshed;
-    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb.d` 的同一份值，提交后直接进树。
+    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb_d` 的同一份值，提交后直接进树。
     let tree_boxes = spatial.tree_boxes;
 
     // **一根一串事务，按 [`PERSIST_CHUNK`] 条装块。** 删整片与清边进第一笔；库里不再有逐根的章
@@ -1540,9 +1542,8 @@ async fn persist_root_impl(
     append_to_last_piece(&mut pieces, aux.sql);
 
     let mut prelude = String::new();
-    // 整片删排在分支重置**之前**：它靠 `tubi_relate` 行上的 `aabb` / `world_trans` 指针去删
-    // 管身的盒与变换，重置先把关系行删光的话，它读到的就是空集（管身的盒与变换按身份做键、
-    // 插入又是 `INSERT IGNORE`，没删掉就等于把第一次发布的几何永久钉在那条槽位上）。
+    // 整片删与分支重置都只删关系行本身：管身的盒与变换以 `aabb_d` / `world_trans_d` 值字段
+    // 写在 `tubi_relate` 行上，随行同生同灭，没有另外的行要追。
     prelude.push_str(&render_slice_delete(&sliced_roots));
     if source_sesno.is_some() && point_sets.is_some() {
         prelude.push_str(&crate::model::ptset_rows::render_root_clear(root));
@@ -1553,8 +1554,6 @@ async fn persist_root_impl(
     for &(word0, word1) in &branches {
         append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
     }
-    // 本轮要插的管身按身份再删一遍盒 / 变换：重置只捞得到还有关系行指着的，没人指着的
-    prelude.push_str(&render_tube_identity_sweep(&records)?);
     // 清边跟着删几何走，任务内外一律如此（ADR-072 D4：没有 publish 阶段替它补做）。
     prelude.push_str(&render_room_edge_clear(&cleared_room_edges));
     let touches_geometry = !pieces.is_empty() || !sliced_roots.is_empty() || !branches.is_empty();
@@ -1684,7 +1683,6 @@ pub fn render_spooled_root(store: &ModelMemoryStore, root: RefNo) -> anyhow::Res
         .map(|record| record.source_refno)
         .collect::<Vec<_>>();
     statements.push_str(&render_tube_branch_resets(&branches));
-    statements.push_str(&render_tube_identity_sweep(&records)?);
     statements.push_str(&render_records(&records, WriteMode::Initial)?);
     // `pe_ptset` 行随整根替换走镜像：内存里有这根的点集条目才清旧写新（没条目 = 这一世没带过，镜像上那份不动）。
     if let Some(point_sets) = store.point_sets_of_root(ProjectionScope::Current, root) {
@@ -1794,20 +1792,16 @@ fn render_spooled_scope_cleanup(root: RefNo) -> String {
          WHERE in = $mirror_owner AND model_sesno = NONE AND aabb != NONE AND world_trans != NONE;\n\
          LET $mirror_keys = array::union(array::union($mirror_keys_by_anc, $mirror_keys_by_owner), \
          array::union($mirror_legacy_by_anc, $mirror_legacy_by_owner));\n\
-         LET $mirror_tubes_by_anc = SELECT id, aabb, world_trans FROM tubi_relate \
+         LET $mirror_tubes_by_anc = SELECT VALUE id FROM tubi_relate \
          WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
-         LET $mirror_tubes_by_owner = SELECT id, aabb, world_trans FROM tubi_relate \
+         LET $mirror_tubes_by_owner = SELECT VALUE id FROM tubi_relate \
          WHERE in = $mirror_owner AND model_sesno != NONE;\n\
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
          LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
          DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
          DELETE $mirror_infos;\n\
          DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
-         DELETE $mirror_tubes.map(|$row| $row.id);\n\
-         DELETE $mirror_keys.map(|$key| type::thing('aabb', $key));\n\
-         DELETE $mirror_tubes.map(|$row| $row.aabb);\n\
-         DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
-         DELETE $mirror_tubes.map(|$row| $row.world_trans);\n"
+         DELETE $mirror_tubes;\n"
     )
 }
 
@@ -1842,9 +1836,9 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
          WHERE in IN $mirror_owners AND model_sesno = NONE AND aabb != NONE AND world_trans != NONE;\n\
          LET $mirror_keys = array::union(array::union($mirror_keys_by_anc, $mirror_keys_by_owner), \
          array::union($mirror_legacy_by_anc, $mirror_legacy_by_owner));\n\
-         LET $mirror_tubes_by_anc = SELECT id, aabb, world_trans FROM tubi_relate \
+         LET $mirror_tubes_by_anc = SELECT VALUE id FROM tubi_relate \
          WHERE anc CONTAINSANY [{packed}] AND model_sesno != NONE;\n\
-         LET $mirror_tubes_by_owner = SELECT id, aabb, world_trans FROM tubi_relate \
+         LET $mirror_tubes_by_owner = SELECT VALUE id FROM tubi_relate \
          WHERE in IN $mirror_owners AND model_sesno != NONE;\n\
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
          IF array::len($mirror_keys) > 0 {{\n\
@@ -1852,13 +1846,9 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
              DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
              DELETE $mirror_infos;\n\
              DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
-             DELETE $mirror_keys.map(|$key| type::thing('aabb', $key));\n\
-             DELETE $mirror_keys.map(|$key| type::thing('trans', $key));\n\
          }};\n\
          IF array::len($mirror_tubes) > 0 {{\n\
-             DELETE $mirror_tubes.map(|$row| $row.id);\n\
-             DELETE $mirror_tubes.map(|$row| $row.aabb);\n\
-             DELETE $mirror_tubes.map(|$row| $row.world_trans);\n\
+             DELETE $mirror_tubes;\n\
          }};\n"
     )
 }
@@ -1892,7 +1882,6 @@ fn render_chunk(
 #[derive(Debug, Default)]
 struct RowBatch {
     aabb: Vec<String>,
-    trans: Vec<String>,
     inst_geo: BTreeMap<String, String>,
     inst_info: Vec<String>,
     geo_relate: Vec<String>,
@@ -1911,7 +1900,6 @@ impl RowBatch {
         let shared_meshes = self.inst_geo.values().cloned().collect::<Vec<_>>();
         for (table, rows, relation) in [
             ("aabb", &self.aabb, false),
-            ("trans", &self.trans, false),
             ("inst_geo", &shared_meshes, false),
             ("inst_info", &self.inst_info, false),
             ("geo_relate", &self.geo_relate, true),
@@ -1962,14 +1950,11 @@ fn collect_record(
         sql_value(&f32_values(record.world_bounds[0])),
         sql_value(&f32_values(record.world_bounds[1])),
     );
-    batch.aabb.push(format!(
-        "{{id:type::thing('aabb',{id_sql}),d:{world_bounds}}}"
-    ));
-    batch.trans.push(format!(
-        "{{id:type::thing('trans',{id_sql}),d:{world_transform}}}"
-    ));
-    // Plant UI 的平表快路（`query_insts_flat`）读的是 `inst_relate` 行上的这两个副本：
-    // 三件（`aabb_d` / `world_trans_d` / `insts_flat`）齐活的行零解引用零子查询直接成型，
+    // 世界盒与世界变换只以值字段写在关系行上（`aabb_d` / `world_trans_d`），不再单开
+    // `aabb:<记录 id>` / `trans:<记录 id>` 行；表 `aabb` 只剩按 mesh 去重的网格本地盒。
+    // Plant UI 的平表快路（`query_insts_flat`）读的是 `inst_relate` 行上的这两个字段：
+    // 三件（`aabb_d` / `world_trans_d` / 显示集）齐活的行零解引用零子查询直接成型。显示集在正体行上是
+    // `insts_flat`；烘焙行只写 `booled_id`——读端按 booled 优先（Plant UI `flat_display`），同一个网格键不写两遍。
     let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}");
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
@@ -1996,7 +1981,7 @@ fn collect_record(
         // `route_ordinal`（2026-09-22，方案 B T2）：同 `(leave, arrive)` 站点对内的序号，与投影 `ProjectedTube::route_ordinal` /
         // `GeometryId::ImpliedTube` 同一份——`/model/records` 与房间层级树 `tubes=1` 的直段身份四元组 `(BRAN, from, to, ordinal)`
         batch.tubi_relate.push(format!(
-            "{{id:tubi_relate:[pe:⟨{source_id}⟩,{slot}],in:pe:⟨{source_id}⟩,out:inst_geo:⟨{mesh_id}⟩,leave:pe:⟨{}_{}⟩,arrive:pe:⟨{}_{}⟩,route_ordinal:{},aabb:aabb:⟨{id}⟩,world_trans:trans:⟨{id}⟩,bore_size:0,invalid:{},anc:{anc},dbnum:{dbnum},model_sesno:{source_sesno}}}",
+            "{{id:tubi_relate:[pe:⟨{source_id}⟩,{slot}],in:pe:⟨{source_id}⟩,out:inst_geo:⟨{mesh_id}⟩,leave:pe:⟨{}_{}⟩,arrive:pe:⟨{}_{}⟩,route_ordinal:{},{flat_copies},bore_size:0,invalid:{},anc:{anc},dbnum:{dbnum},model_sesno:{source_sesno}}}",
             tube.from.word0, tube.from.word1, tube.to.word0, tube.to.word1,
             tube.route_ordinal,
             tube.invalid,
@@ -2017,12 +2002,12 @@ fn collect_record(
                 "{{id:geo_relate:[type::thing('inst_info',{id_sql}),inst_geo:⟨{mesh_id}⟩],in:type::thing('inst_info',{id_sql}),out:inst_geo:⟨{mesh_id}⟩,geom_refno:type::thing('pe',{source_id_sql}),transform:{local_transform},visible:true,geo_type:'Pos'}}"
             ));
             batch.inst_relate.push(format!(
-                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),out:type::thing('inst_info',{id_sql}),booled_id:NONE,booled:false,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::thing('aabb',{id_sql}),world_trans:type::thing('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql},transform:{local_transform}}}],model_sesno:{source_sesno}}}"
+                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),out:type::thing('inst_info',{id_sql}),booled_id:NONE,booled:false,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql},transform:{local_transform}}}],model_sesno:{source_sesno}}}"
             ));
         }
         ProjectedShape::Baked => {
             batch.inst_relate.push(format!(
-                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},aabb:type::thing('aabb',{id_sql}),world_trans:type::thing('trans',{id_sql}),{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql}}}],model_sesno:{source_sesno}}}"
+                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},{flat_copies},model_sesno:{source_sesno}}}"
             ));
         }
     }
@@ -2067,7 +2052,6 @@ impl BoundTable {
 #[derive(Debug, Default)]
 struct BoundBatch {
     aabb: Vec<SurValue>,
-    trans: Vec<SurValue>,
     inst_geo: BTreeMap<String, SurValue>,
     inst_info: Vec<SurValue>,
     geo_relate: Vec<SurValue>,
@@ -2080,7 +2064,6 @@ impl BoundBatch {
         let shared_meshes = self.inst_geo.into_values().collect::<Vec<_>>();
         [
             ("aabb", self.aabb, false),
-            ("trans", self.trans, false),
             ("inst_geo", shared_meshes, false),
             ("inst_info", self.inst_info, false),
             ("geo_relate", self.geo_relate, true),
@@ -2152,15 +2135,6 @@ fn collect_bound_record(
         "maxs": f32_values(record.world_bounds[1]),
     }))?;
 
-    batch.aabb.push(sur_object([
-        ("id", sur_thing("aabb", id)),
-        ("d", world_bounds.clone()),
-    ]));
-    batch.trans.push(sur_object([
-        ("id", sur_thing("trans", id)),
-        ("d", world_transform.clone()),
-    ]));
-
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
         batch.aabb.push(sur_object([
             ("id", sur_thing("aabb", mesh_id)),
@@ -2216,8 +2190,8 @@ fn collect_bound_record(
                 "route_ordinal",
                 SurValue::Number(SurNumber::Int(i64::from(tube.route_ordinal))),
             ),
-            ("aabb", sur_thing("aabb", id)),
-            ("world_trans", sur_thing("trans", id)),
+            ("aabb_d", world_bounds),
+            ("world_trans_d", world_transform),
             ("bore_size", SurValue::Number(SurNumber::Int(0))),
             ("invalid", SurValue::Bool(tube.invalid)),
             ("anc", anc),
@@ -2264,8 +2238,6 @@ fn collect_bound_record(
                 ("generic", noun),
                 ("dbnum", dbnum),
                 ("anc", anc),
-                ("aabb", sur_thing("aabb", id)),
-                ("world_trans", sur_thing("trans", id)),
                 ("aabb_d", world_bounds),
                 ("world_trans_d", world_transform),
                 (
@@ -2289,17 +2261,8 @@ fn collect_bound_record(
                 ("generic", noun),
                 ("dbnum", dbnum),
                 ("anc", anc),
-                ("aabb", sur_thing("aabb", id)),
-                ("world_trans", sur_thing("trans", id)),
                 ("aabb_d", world_bounds),
                 ("world_trans_d", world_transform),
-                (
-                    "insts_flat",
-                    SurValue::Array(SurArray::from(vec![sur_object([(
-                        "geo_hash",
-                        SurValue::from(mesh_id.to_owned()),
-                    )])])),
-                ),
                 ("model_sesno", source_sesno),
             ]));
         }
@@ -2330,43 +2293,10 @@ fn append_tube_branch_reset(statements: &mut String, branch: RefNo) {
     // 只看见 `INSERT RELATION` 登记成边的行；普通 `INSERT` 写下的历史行 `in` 只是字段，
     // 边索引够不着，后面的 `INSERT RELATION IGNORE` 会把旧槽位（旧 mesh、旧变换指针）留在库里。
     // 与 [`append_geometry_removal`] 同一纪律：先 `SELECT` 出 id（吃索引，也含非边行），再按 id 点删。
-    // 指针那一笔仍要 `aabb != NONE AND world_trans != NONE`，否则 `DELETE` 见到 NONE 整笔事务失败。
-    // 关系行本身按 id 全删，不再靠图遍历。
+    // 盒与变换是行上的值字段，删行即删尽。
     statements.push_str(&format!(
-        "LET $tube_reset_{key} = SELECT aabb, world_trans FROM tubi_relate \
-         WHERE in = pe:⟨{key}⟩ AND aabb != NONE AND world_trans != NONE;\n\
-         DELETE $tube_reset_{key}.map(|$row| $row.aabb);\n\
-         DELETE $tube_reset_{key}.map(|$row| $row.world_trans);\n\
-         DELETE (SELECT VALUE id FROM tubi_relate WHERE in = pe:⟨{key}⟩);\n"
+        "DELETE (SELECT VALUE id FROM tubi_relate WHERE in = pe:⟨{key}⟩);\n"
     ));
-}
-
-/// 本轮要插的管身，按**身份**先把同 id 的盒与变换删一遍（`aabb:⟨id⟩` / `trans:⟨id⟩`，
-/// 沿指针捞不到它们，`INSERT IGNORE` 撞上同 id 新几何就整行落空，而管身的身份键在几何变了
-/// 之后也**不变**（e3d-model 故意如此，键的局部性）。所以「这条身份马上要插」就是
-/// 「库里同 id 的旧行必须先走」的充分条件；不存在的 id `DELETE` 是空操作。
-/// 只管管身：元素行的盒 / 变换与 `inst_relate` 同键，整片删 / 按 id 删都顺手带走。
-fn render_tube_identity_sweep(records: &[ProjectedGeometry]) -> anyhow::Result<String> {
-    let ids = records
-        .iter()
-        .filter(|record| record.tube.is_some())
-        .map(|record| bracketed_id(record.record_id.as_str()))
-        .collect::<anyhow::Result<BTreeSet<_>>>()?;
-    if ids.is_empty() {
-        return Ok(String::new());
-    }
-    let mut statements = String::new();
-    for table in ["aabb", "trans"] {
-        let refs = ids
-            .iter()
-            .map(|id| format!("{table}:⟨{id}⟩"))
-            .collect::<Vec<_>>()
-            .join(",");
-        statements.push_str(&format!(
-            "LET $tube_sweep_{table} = [{refs}];\nDELETE $tube_sweep_{table};\n"
-        ));
-    }
-    Ok(statements)
 }
 
 /// 从库里删掉这些记录 id 的全部表示。
@@ -2389,9 +2319,7 @@ fn append_geometry_removal(statements: &mut String, id: &str) {
     statements.push_str(&format!(
         "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::thing('inst_info',{id}));\n\
          DELETE type::thing('inst_info',{id});\n\
-         DELETE type::thing('inst_relate',{id});\n\
-         DELETE type::thing('aabb',{id});\n\
-         DELETE type::thing('trans',{id});\n"
+         DELETE type::thing('inst_relate',{id});\n"
     ));
 }
 
@@ -2402,7 +2330,7 @@ fn append_geometry_removals(statements: &mut String, ids: &[&str]) {
         }
         return;
     }
-    for table in ["inst_info", "inst_relate", "aabb", "trans"] {
+    for table in ["inst_info", "inst_relate"] {
         let refs = ids
             .iter()
             .map(|id| format!("type::thing('{table}',{})", sql_string(id)))

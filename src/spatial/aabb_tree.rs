@@ -692,7 +692,7 @@ fn render_spatial_tree_status(
 /// 后立即落盘盖章。
 /// - 排除版本化历史行（数组 id，`fn::backup_data` 遗产——字段整行拷贝、能命中
 ///   `sync_refnos` 折叠，条目数自此对不上 usable 口径）；
-/// - `world_trans.d != none AND aabb.d != none`（与刷新层一致）；
+/// - `world_trans_d != none AND aabb_d != none`（与刷新层一致）；
 /// 提交，丢弃整轮重扫，连续 [`REBUILD_MAX_ATTEMPTS`] 次漂移或查询失败进入
 /// `DegradedBlocked`（revalidator 退避重试）。锁外读期间 staged journal 写回的
 /// 来（重算几何并回写指针），用显式修复工具 [`manual_update_aabbs`]。
@@ -778,9 +778,9 @@ pub(crate) fn render_pointer_scan_page(cursor: Option<&str>, page: usize) -> Str
         None => "inst_relate".to_string(),
     };
     format!(
-        "SELECT record::id(id) AS row_id, in AS refno, in.noun AS noun, aabb.d AS aabb \
+        "SELECT record::id(id) AS row_id, in AS refno, in.noun AS noun, aabb_d AS aabb \
          FROM {source} WHERE !type::is::array(record::id(id)) AND in.deleted != true \
-         AND world_trans.d != none AND aabb.d != none LIMIT {page};"
+         AND world_trans_d != none AND aabb_d != none LIMIT {page};"
     )
 }
 
@@ -899,8 +899,8 @@ pub async fn sync_aabb_tree_with_db() -> anyhow::Result<()> {
     // 慢路径：上界不满足不代表树是坏的。实测本库 906 个存量包围盒里只有 403 个还能从
     let buildable_count = count_rows(
         "SELECT count() FROM inst_relate \
-         WHERE world_trans.d != none \
-           AND (aabb.d != none \
+         WHERE world_trans_d != none \
+           AND (aabb_d != none \
              OR count((SELECT id FROM out->geo_relate WHERE out.aabb.d != none AND (transform ?? trans.d) != none)) > 0) \
          GROUP ALL",
     )
@@ -1200,7 +1200,7 @@ mod tests {
         );
     }
 
-    /// 按已提交指针 `select … aabb.d from inst_relate` 回读一遍，再往前则复跑
+    /// 按已提交指针 `select … aabb_d from inst_relate` 回读一遍，再往前则复跑
     /// `update_inst_relate_aabbs_by_refnos(.., true)` 把几何整个重算重写——两条路都
     #[test]
     fn post_persist_convergence_takes_boxes_from_the_projection_not_the_database() {
@@ -1484,7 +1484,7 @@ mod tests {
             "必须排除软删元素: {first}"
         );
         assert!(
-            first.contains("world_trans.d != none AND aabb.d != none"),
+            first.contains("world_trans_d != none AND aabb_d != none"),
             "进树前提与刷新层一致: {first}"
         );
         assert!(first.contains("LIMIT 5000"), "{first}");

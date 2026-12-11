@@ -800,21 +800,18 @@ pub(crate) async fn run_one_batch(
     }
     // 紧跟完成行：人在控制台上找的锚点是「执行完毕 … 状态=failed」，原因就该
     if matches!(state, TaskState::Failed | TaskState::Partial) {
-        let batch_message = result
-            .batch
-            .as_ref()
-            .and_then(|batch| batch.message.as_deref());
+        let batch = result.batch.as_ref();
         for line in render_failure_reason_lines(
             job.dbnum,
             &task_id,
-            batch_message,
+            batch,
             &result.units,
             &result.warnings,
         ) {
             println!("{line}");
         }
         // 控制台那份会被下一轮冷启动的阶段日志冲掉，回执活不过重启。同一句话
-        let (reason, reason_from) = failure_reason(batch_message, &result.units, &result.warnings);
+        let (reason, reason_from) = failure_reason(batch, &result.units, &result.warnings);
         let entry = registry.get(&task_id);
         let died_at = entry.as_ref().and_then(|entry| entry.current_stage.clone());
         let (steps, steps_dropped) = entry

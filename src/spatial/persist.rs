@@ -5,29 +5,6 @@ use tokio::task::JoinSet;
 
 use crate::surreal_retry::execute_model_write;
 
-/// 把一批 `aabb:⟨hash⟩` 记录写进库。
-/// **必须先于指向它们的 `inst_relate.aabb` 指针落库**——与 `trans` 记录同一条 D9
-/// `INSERT IGNORE` 幂等，重放收敛；失败上抛由调用方按任务结算，不再静默吞掉。
-pub async fn save_aabb_to_surreal(aabb_map: &DashMap<String, Aabb>) -> anyhow::Result<()> {
-    if aabb_map.is_empty() {
-        return Ok(());
-    }
-    let keys = aabb_map
-        .iter()
-        .map(|kv| kv.key().clone())
-        .collect::<Vec<_>>();
-    for chunk in keys.chunks(300) {
-        let mut sql = "".to_string();
-        for k in chunk {
-            let v = aabb_map.get(k).expect("key was collected from this map");
-            let json = format!("{{'id':aabb:⟨{}⟩, 'd':{}}}", k, serde_json::to_string(v.value())?);
-            sql.push_str(&format!("INSERT IGNORE INTO aabb {};", json));
-        }
-        execute_model_write(&sql, "insert aabb records").await?;
-    }
-    Ok(())
-}
-
 fn render_vec3_chunk_sql(chunk: &[u64], vec3_map: &DashMap<u64, String>) -> String {
     let mut sql = String::new();
     for &k in chunk {

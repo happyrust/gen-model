@@ -29,15 +29,13 @@ const RANGE_TABLES: &[&str] = &[
     "room_panel_relate",
     "ref_rev",
     "geo_relate",
-    // 几何行的另外三张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
-    // （`model::db_adapter::collect_record`：`type::thing('aabb', id)` / `trans` / `inst_info`），
-    // 此前不在清单里，清库后留成孤儿——旧发布路每根先删后插把它们顺手盖掉，看不出来。
+    // 几何行的另一张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
+    // （`model::db_adapter::collect_record`），此前不在清单里，清库后留成孤儿。
     // 空库初始化改走 `WriteMode::Initial`（只插不删）之后，「`inst_relate` / `tubi_relate`
-    // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧盒 / 旧变换赢。
-    // `aabb:<mesh id>` 共享本地盒是 64 位十六进制、不含下划线，落不进 `<ref0>_0..<ref0>_9999999999`
+    // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧行赢。
+    // 世界盒 / 世界变换是 `inst_relate` / `tubi_relate` 行上的值字段，不再单开 `aabb` / `trans` 行；
+    // `aabb:<mesh id>` 共享本地盒按 mesh 做键，不在 Ref0 区间里。
     "inst_info",
-    "aabb",
-    "trans",
     // 管件目录 P 点分表（ptset 分表计划 W2，`model::ptset_rows`）：record id 与 `pe` 同键 `<ref0>_<ref1>`，
     // 行随模型行同一笔发布写出，所以是模型面：整库清模型 / 重初始化跟 `inst_relate` 一起按 Ref0 区间删，
     "pe_ptset",
@@ -136,24 +134,13 @@ fn geo_edge_range_of(ref0: &str) -> String {
     format!("geo_relate:[inst_info:{ref0}_0, NONE]..=[inst_info:{ref0}_{RANGE_END}, ..]")
 }
 
-/// 一个库的隐式管身行，连同它们指着的盒与变换（GitHub #147）。
-/// 不在任何 Ref0 区间里，只有顺着管身行上的指针才找得到；而插入一律 `INSERT IGNORE`。只删行的话，重建出来的同一段
+/// 一个库的隐式管身行（GitHub #147）；盒与变换是行上的值字段，删行即删尽。
 /// 两种圈法都要：按 `dbnum` 列（`idx_tubi_relate_dbnum`；`pe` 圈不到的残留、老的字符串 id 行也点得到）与按
 /// 本库 Ref0 的复合键区间（[`tube_range_of`]；没带 `dbnum` 列的旧行也圈得住）。
 fn render_tube_wipe(dbnum: u32, ref0s: &[String]) -> Vec<String> {
-    let mut scopes = vec![(format!("tubi_relate WHERE dbnum = {dbnum}"), "AND")];
-    scopes.extend(ref0s.iter().map(|ref0| (tube_range_of(ref0), "WHERE")));
-    let mut statements = Vec::with_capacity(scopes.len() * 3);
-    for (scope, glue) in scopes {
-        // 指针为 NONE 的历史行要先滤掉：`DELETE` 见到 NONE 整句失败。
-        for pointer in ["aabb", "world_trans"] {
-            statements.push(format!(
-                "DELETE (SELECT VALUE {pointer} FROM {scope} {glue} {pointer} != NONE);"
-            ));
-        }
-        statements.push(format!("DELETE {scope};"));
-    }
-    statements
+    std::iter::once(format!("DELETE tubi_relate WHERE dbnum = {dbnum};"))
+        .chain(ref0s.iter().map(|ref0| format!("DELETE {};", tube_range_of(ref0))))
+        .collect()
 }
 
 fn collect_ref0s(prefix_rows: Vec<Ref0Row>) -> anyhow::Result<(usize, Vec<String>)> {
@@ -1770,7 +1757,7 @@ mod tests {
         );
         assert!(ranges.contains(&"DELETE EQUI:24381_0..24381_9999999999;".into()));
         assert!(ranges.contains(&"DELETE inst_relate:24381_0..24381_9999999999;".into()));
-        for table in ["inst_info", "aabb", "trans"] {
+        for table in ["inst_info", "geo_relate", "pe_ptset"] {
             assert!(
                 ranges.contains(&format!("DELETE {table}:24381_0..24381_9999999999;")),
                 "{table} 必须随清库一起走: {ranges:?}"
@@ -1779,6 +1766,12 @@ mod tests {
         assert_eq!(
             ranges.last().unwrap(),
             "DELETE pe:24381_0..24381_9999999999;"
+        );
+        assert!(
+            !ranges
+                .iter()
+                .any(|sql| sql.starts_with("DELETE aabb:") || sql.starts_with("DELETE trans:")),
+            "世界盒与变换是行上的值字段，没有按 Ref0 区间的 aabb / trans 行可删: {ranges:?}"
         );
         assert_eq!(metadata.last().unwrap(), "DELETE dbnum_watermark:7997;");
     }
@@ -1796,8 +1789,6 @@ mod tests {
             "tubi_relate",
             "geo_relate",
             "inst_info",
-            "aabb",
-            "trans",
             "pe_ptset",
         ] {
             assert!(
@@ -2335,8 +2326,6 @@ mod tests {
                 "room_panel_relate",
                 "geo_relate",
                 "inst_info",
-                "aabb",
-                "trans",
                 "pe_ptset",
             ]
         );
@@ -2417,8 +2406,6 @@ mod tests {
                     "ref_rev",
                     "geo_relate",
                     "inst_info",
-                    "aabb",
-                    "trans",
                     "pe_ptset",
                     "BRAN",
                     "ATT_UDA",
@@ -2533,14 +2520,9 @@ mod tests {
         assert!(quiesce < collect, "{body}");
     }
 
-    /// 64 位十六进制、不含下划线，落不进任何 `<ref0>_0..<ref0>_9999999999` 区间。`A` / `B` 是 8000 的两段，`Z` 是 8001 的。
-    const TUBE_KEY_A: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
-    const TUBE_KEY_B: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
-    const TUBE_KEY_Z: &str = "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9";
-
     /// 一只 `mem://` 库：8000（Ref0 24381）已初始化——有 `pe`、有水位——模型面是**生产的写法**
-    /// - 构件行 `inst_relate` / `inst_info` / `aabb` / `trans` 的 id 是 `<ref0>_<ref1>`；
-    /// - 管身边 `tubi_relate` 是 `INSERT RELATION`、复合键 `[pe:⟨分支⟩, 槽位]`，盒与变换按身份哈希做键；
+    /// - 构件行 `inst_relate` / `inst_info` 的 id 是 `<ref0>_<ref1>`；
+    /// - 管身边 `tubi_relate` 是 `INSERT RELATION`、复合键 `[pe:⟨分支⟩, 槽位]`，世界盒与变换内联在行上（`aabb_d` / `world_trans_d`）；
     /// - 几何边 `geo_relate` 是 `INSERT RELATION`、复合键 `[inst_info:⟨键⟩, inst_geo:⟨网格⟩]`。
     /// 另有三种历史行：普通 `INSERT` 写的管身行与几何边（`in` 只是字段，不是图边，顶点删了它们不跟着走），
     async fn initialized_model_face(name: &str) -> Surreal<Any> {
@@ -2555,28 +2537,20 @@ mod tests {
              CREATE inst_relate:24381_10 SET in = pe:24381_10, dbnum = 8000;\
              CREATE inst_relate:24381_20 SET in = pe:24381_20, dbnum = 8000;\
              CREATE inst_info:24381_10 SET dbnum = 8000;\
-             CREATE aabb:24381_10 SET dbnum = 8000;\
-             CREATE trans:24381_10 SET dbnum = 8000;\
              CREATE ref_rev:24381_1 SET dbnum = 8000;\
              CREATE BRAN:24381_10 SET dbnum = 8000;\
              CREATE room_relate SET in = pe:24381_1, out = pe:24381_10;\
              CREATE room_panel_relate SET in = pe:24381_1, out = pe:24381_20;\
              CREATE aabb:deadbeef SET mesh = true;\
-             CREATE aabb:⟨<A>⟩ SET d = {mins:[0,0,0],maxs:[100,10,10]};\
-             CREATE trans:⟨<A>⟩ SET d = {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]};\
-             CREATE aabb:⟨<B>⟩ SET d = {mins:[100,0,0],maxs:[300,10,10]};\
-             CREATE trans:⟨<B>⟩ SET d = {translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]};\
-             CREATE aabb:⟨<Z>⟩ SET d = {mins:[0,0,0],maxs:[10,10,900]};\
-             CREATE trans:⟨<Z>⟩ SET d = {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]};\
              INSERT RELATION INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_20⟩, 0], in: pe:⟨24381_20⟩, out: inst_geo:tube, \
-                 leave: pe:⟨24381_21⟩, arrive: pe:⟨24381_22⟩, aabb: aabb:⟨<A>⟩, world_trans: trans:⟨<A>⟩, \
+                 leave: pe:⟨24381_21⟩, arrive: pe:⟨24381_22⟩, aabb_d: {mins:[0,0,0],maxs:[100,10,10]}, world_trans_d: {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]}, \
                  anc: [1], dbnum: 8000, model_sesno: 4},\
                 {id: tubi_relate:[pe:⟨24381_20⟩, 1], in: pe:⟨24381_20⟩, out: inst_geo:tube, \
-                 leave: pe:⟨24381_22⟩, arrive: pe:⟨24381_23⟩, aabb: aabb:⟨<B>⟩, world_trans: trans:⟨<B>⟩, \
+                 leave: pe:⟨24381_22⟩, arrive: pe:⟨24381_23⟩, aabb_d: {mins:[100,0,0],maxs:[300,10,10]}, world_trans_d: {translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]}, \
                  anc: [1], dbnum: 8000, model_sesno: 4},\
                 {id: tubi_relate:[pe:⟨31909_1⟩, 0], in: pe:⟨31909_1⟩, out: inst_geo:tube, \
-                 leave: pe:⟨31909_2⟩, arrive: pe:⟨31909_3⟩, aabb: aabb:⟨<Z>⟩, world_trans: trans:⟨<Z>⟩, \
+                 leave: pe:⟨31909_2⟩, arrive: pe:⟨31909_3⟩, aabb_d: {mins:[0,0,0],maxs:[10,10,900]}, world_trans_d: {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]}, \
                  anc: [2], dbnum: 8001, model_sesno: 9}];\
              INSERT INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_10⟩, 0], in: pe:⟨24381_10⟩, out: inst_geo:tube, dbnum: 8000}];\
@@ -2591,49 +2565,37 @@ mod tests {
              CREATE inst_relate:31909_1 SET in = pe:31909_1, dbnum = 8001;\
              CREATE inst_info:31909_1 SET dbnum = 8001;\
              CREATE dbnum_watermark:8000 SET applied_sesno = 4, sesno = 4, model_sesno = 4, \
-                 state_revision = 2;"
-            .replace("<A>", TUBE_KEY_A)
-            .replace("<B>", TUBE_KEY_B)
-            .replace("<Z>", TUBE_KEY_Z);
+                 state_revision = 2;";
         db.query(seed).await.unwrap().check().unwrap();
         db
     }
 
-    /// [`initialized_model_face`] 里管身行与两种边还剩多少：
-    /// `(8000 的管身行, 8000 的管身盒与变换, 库里全部几何边, 8001 的管身行, 8001 的管身盒与变换)`。
-    async fn tubes_and_edges_left(db: &Surreal<Any>) -> (usize, usize, usize, usize, usize) {
-        let own_boxes = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_A}⟩, trans:⟨{TUBE_KEY_A}⟩, \
-             aabb:⟨{TUBE_KEY_B}⟩, trans:⟨{TUBE_KEY_B}⟩ GROUP ALL;"
-        );
-        let other_boxes = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_Z}⟩, trans:⟨{TUBE_KEY_Z}⟩ GROUP ALL;"
-        );
+    /// [`initialized_model_face`] 里管身行与几何边还剩多少：`(8000 的管身行, 库里全部几何边, 8001 的管身行)`。
+    /// 世界盒与变换是管身行上的值字段，行没了盒也就没了，不用另数。
+    async fn tubes_and_edges_left(db: &Surreal<Any>) -> (usize, usize, usize) {
         (
             count_of(
                 db,
                 "SELECT count() AS count FROM tubi_relate WHERE dbnum = 8000 GROUP ALL;",
             )
             .await,
-            count_of(db, &own_boxes).await,
             count_of(db, "SELECT count() AS count FROM geo_relate GROUP ALL;").await,
             count_of(
                 db,
                 "SELECT count() AS count FROM tubi_relate WHERE dbnum = 8001 GROUP ALL;",
             )
             .await,
-            count_of(db, &other_boxes).await,
         )
     }
 
     /// `CREATE tubi_relate:24381_20 …`，按字符串区间删得掉，所以「清干净」一直过；生产的管身行不在那条区间里，
-    /// 纪律）：它们按身份做键、插入一律 `INSERT IGNORE`，只删行的话重建出来的管身沿用旧盒、旧变换。
+    /// 所以按 `dbnum` 列与复合键区间删。世界盒与变换是管身行上的值字段（`aabb_d` / `world_trans_d`），行删了就跟着没了。
     #[tokio::test]
-    async fn wiping_the_model_face_on_mem_zeroes_eight_tables_and_keeps_pe() {
+    async fn wiping_the_model_face_on_mem_zeroes_the_model_tables_and_keeps_pe() {
         let db = initialized_model_face("wipe").await;
         assert_eq!(
             tubes_and_edges_left(&db).await,
-            (4, 4, 4, 1, 2),
+            (4, 4, 1),
             "夹具：8000 四条管身行（两条生产写法、一条非边、一条老 id）、四条几何边里三条是它的"
         );
 
@@ -2642,8 +2604,8 @@ mod tests {
         assert_eq!(result.ref0s, vec!["24381".to_string()]);
         assert_eq!(
             tubes_and_edges_left(&db).await,
-            (0, 0, 1, 1, 2),
-            "8000 的管身行、它们的盒与变换、几何边都清掉；8001 的一样不少"
+            (0, 1, 1),
+            "8000 的管身行（连同行上的盒与变换）、几何边都清掉；8001 的一样不少"
         );
 
         #[derive(Debug, serde::Deserialize)]
@@ -2870,9 +2832,9 @@ mod tests {
         .expect("render tube publication")
     }
 
-    /// 分支 24381/20 名下管身行读回来的世界盒 x 上界（顺着行上的 `aabb` 指针读，与读路径同一种读法）。
+    /// 分支 24381/20 名下管身行读回来的世界盒 x 上界（读行上的 `aabb_d`，与读路径同一种读法）。
     async fn tube_box_max_x(db: &Surreal<Any>) -> Vec<f64> {
-        db.query("SELECT VALUE aabb.d.maxs[0] FROM tubi_relate WHERE in = pe:⟨24381_20⟩;")
+        db.query("SELECT VALUE aabb_d.maxs[0] FROM tubi_relate WHERE in = pe:⟨24381_20⟩;")
             .await
             .unwrap()
             .check()
@@ -2932,10 +2894,10 @@ mod tests {
         );
     }
 
-    /// 整库清库（回退重建 / 人工重新解析 / 升级 / 整库删除）也要把管身的盒与变换带走（修 GitHub #147 时查出）。
-    /// 还在的管身行才找得到——所以要赶在顶点被删之前顺着指针删。此前这一趟清完，管身行剩下普通 `INSERT` 写的那条
+    /// 整库清库（回退重建 / 人工重新解析 / 升级 / 整库删除）也要把管身行带走（修 GitHub #147 时查出）；盒与变换是行上的值字段，跟着行一起走。
+    /// 管身行按 `dbnum` 列删：生产写法的、普通 `INSERT` 写的、老 id 的一条不剩。
     #[tokio::test]
-    async fn the_whole_library_wipe_takes_the_tubes_boxes_before_the_vertices_go() {
+    async fn the_whole_library_wipe_takes_every_tube_row_of_the_library() {
         for (name, disposal) in [
             ("reinit", WatermarkDisposal::ResetForReinit),
             ("drop", WatermarkDisposal::DropRow),
@@ -2944,8 +2906,8 @@ mod tests {
             wipe_dbnum_rows_on(&db, 8000, disposal).await.unwrap();
             assert_eq!(
                 tubes_and_edges_left(&db).await,
-                (0, 0, 1, 1, 2),
-                "{disposal:?}：8000 的管身行、盒与变换、几何边都不该留下；8001 的一样不少"
+                (0, 1, 1),
+                "{disposal:?}：8000 的管身行（连同行上的盒与变换）、几何边都不该留下；8001 的一样不少"
             );
         }
 
@@ -2954,9 +2916,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            tubes_and_edges_left(&db).await.1,
-            4,
-            "重启初始化数据不清模型面：管身的盒与变换归还活着的初始化管"
+            tubes_and_edges_left(&db).await.0,
+            2,
+            "重启初始化数据不发管身删除：两条图边随 pe 顶点走，普通 INSERT 那条与老 id 那条原样留着"
         );
     }
 
@@ -3060,7 +3022,7 @@ mod tests {
 
     /// `[inst_info, inst_geo]` 的区间删；核对逐处都数。整库清库（回退重建 / 删库）的三段语句不取这一栏，
     #[test]
-    fn the_model_face_wipe_renders_the_composite_keyed_edges_and_the_tubes_boxes() {
+    fn the_model_face_wipe_renders_the_composite_keyed_edges_by_range() {
         let ref0s = ["24381".to_string(), "16189".to_string()];
         let rendered = render_model_face_wipe(7997, &ref0s);
         let tube_range =
@@ -3068,22 +3030,9 @@ mod tests {
         let geo_range = |ref0: &str| {
             format!("geo_relate:[inst_info:{ref0}_0, NONE]..=[inst_info:{ref0}_9999999999, ..]")
         };
-        let mut expected = vec![
-            "DELETE (SELECT VALUE aabb FROM tubi_relate WHERE dbnum = 7997 AND aabb != NONE);"
-                .to_string(),
-            "DELETE (SELECT VALUE world_trans FROM tubi_relate WHERE dbnum = 7997 AND world_trans != NONE);"
-                .to_string(),
-            "DELETE tubi_relate WHERE dbnum = 7997;".to_string(),
-        ];
+        let mut expected = vec!["DELETE tubi_relate WHERE dbnum = 7997;".to_string()];
         for ref0 in &ref0s {
-            let range = tube_range(ref0);
-            expected.push(format!(
-                "DELETE (SELECT VALUE aabb FROM {range} WHERE aabb != NONE);"
-            ));
-            expected.push(format!(
-                "DELETE (SELECT VALUE world_trans FROM {range} WHERE world_trans != NONE);"
-            ));
-            expected.push(format!("DELETE {range};"));
+            expected.push(format!("DELETE {};", tube_range(ref0)));
         }
         for ref0 in &ref0s {
             expected.push(format!("DELETE {};", geo_range(ref0)));
@@ -3114,8 +3063,8 @@ mod tests {
         );
         assert_eq!(
             checks.len(),
-            9 * 2 + 2 * 2 + 3,
-            "九张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端各一句"
+            7 * 2 + 2 * 2 + 3,
+            "七张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端各一句"
         );
         for disposal in [
             WatermarkDisposal::DropRow,
@@ -3184,8 +3133,7 @@ mod tests {
 
     /// 一只 `mem://` 库：7997 的 `pe` 一行都没有，模型面却有一整套行（按需生成对基线没落的库落的那种）——
     /// 两个 extent（24381 / 16189，`refno_route` 按位解码都是 7997）下各有构件行、一条复合键管身边、几何伴生行；
-    /// 旁边是 8000（Ref0 24384）自己的行，谁也不该碰。两个库的管身边各带着按身份哈希做键的盒与变换
-    /// （7997 的是 [`TUBE_KEY_A`]，8000 的是 [`TUBE_KEY_Z`]）。
+    /// 旁边是 8000（Ref0 24384）自己的行，谁也不该碰。两个库的管身边各把世界盒与变换内联在行上（`aabb_d` / `world_trans_d`）。
     async fn unbaselined_model_face(name: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("unbaselined_model_face")
@@ -3199,33 +3147,22 @@ mod tests {
                 {id: inst_relate:⟨24384_1⟩, in: pe:⟨24384_1⟩, dbnum: 8000, model_sesno: 1139}];\
              INSERT RELATION INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_200⟩, 0], in: pe:⟨24381_200⟩, out: inst_geo:tube, dbnum: 7997, \
-                 aabb: aabb:⟨<A>⟩, world_trans: trans:⟨<A>⟩},\
+                 aabb_d: {mins:[0,0,0],maxs:[100,10,10]}, world_trans_d: {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]}},\
                 {id: tubi_relate:[pe:⟨24384_2⟩, 0], in: pe:⟨24384_2⟩, out: inst_geo:tube, dbnum: 8000, \
-                 aabb: aabb:⟨<Z>⟩, world_trans: trans:⟨<Z>⟩}];\
-             CREATE aabb:⟨<A>⟩ SET d = [0, 0, 0, 1, 1, 9];\
-             CREATE trans:⟨<A>⟩ SET d = [1];\
-             CREATE aabb:⟨<Z>⟩ SET d = [0, 0, 0, 1, 1, 9];\
-             CREATE trans:⟨<Z>⟩ SET d = [1];\
-             CREATE aabb:⟨24381_100⟩ SET d = [0, 0, 0, 1, 1, 1];\
-             CREATE trans:⟨24381_100⟩ SET d = [1];\
+                 aabb_d: {mins:[0,0,0],maxs:[10,10,900]}, world_trans_d: {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]}}];\
              CREATE inst_info:⟨24381_100⟩ SET dbnum = 7997;\
-             CREATE pe_ptset:⟨16189_5⟩ SET points = [];\
-             CREATE aabb:⟨24384_1⟩ SET d = [0, 0, 0, 1, 1, 1];"
-                .replace("<A>", TUBE_KEY_A)
-                .replace("<Z>", TUBE_KEY_Z);
+             CREATE pe_ptset:⟨16189_5⟩ SET points = [];";
         db.query(seed).await.unwrap().check().unwrap();
         db
     }
 
-    /// [`unbaselined_model_face`] 里两条管身边指着的盒与变换还在几条：`(7997 的, 8000 的)`，各自齐全是 2。
-    async fn unbaselined_tube_boxes_left(db: &Surreal<Any>) -> (usize, usize) {
-        let own = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_A}⟩, trans:⟨{TUBE_KEY_A}⟩ GROUP ALL;"
-        );
-        let other = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_Z}⟩, trans:⟨{TUBE_KEY_Z}⟩ GROUP ALL;"
-        );
-        (count_of(db, &own).await, count_of(db, &other).await)
+    /// [`unbaselined_model_face`] 里两条管身边还在几条：`(7997 的, 8000 的)`，各自齐全是 1。
+    /// 世界盒与变换是行上的值字段，行在盒就在、行没了盒也没了。
+    async fn unbaselined_tubes_left(db: &Surreal<Any>) -> (usize, usize) {
+        let of = |dbnum: u32| {
+            format!("SELECT count() AS count FROM tubi_relate WHERE dbnum = {dbnum} GROUP ALL;")
+        };
+        (count_of(db, &of(7997)).await, count_of(db, &of(8000)).await)
     }
 
     async fn count_of(db: &Surreal<Any>, sql: &str) -> usize {
@@ -3291,16 +3228,16 @@ mod tests {
         .check()
         .unwrap();
 
-        // 「回成功、没删」的样子。管身行不靠 Ref0：#147 之后两个入口都按 `dbnum` 列删它（连同盒与变换），
+        // 「回成功、没删」的样子。管身行不靠 Ref0：#147 之后两个入口都按 `dbnum` 列删它，
         // 所以这一份现在删得到那一条，剩下的是两行 `inst_relate`。
-        assert_eq!(unbaselined_tube_boxes_left(&db).await, (2, 2));
+        assert_eq!(unbaselined_tubes_left(&db).await, (1, 1));
         let by_pe_only = wipe_dbnum_model_face_on(&db, 7997).await.unwrap();
         assert!(by_pe_only.ref0s.is_empty());
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 2);
         assert_eq!(
-            unbaselined_tube_boxes_left(&db).await,
-            (0, 2),
-            "管身行带着它的盒与变换一起走；8000 的不动"
+            unbaselined_tubes_left(&db).await,
+            (0, 1),
+            "管身行（连同行上的盒与变换）按 dbnum 列删掉；8000 的不动"
         );
 
         let result = wipe_unbaselined_model_face_on(&db, 7997).await.unwrap();
@@ -3308,14 +3245,6 @@ mod tests {
         assert!(result.range_statements > 0);
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 0);
         for (label, sql) in [
-            (
-                "aabb",
-                "SELECT count() AS count FROM aabb:⟨24381_100⟩ GROUP ALL;",
-            ),
-            (
-                "trans",
-                "SELECT count() AS count FROM trans:⟨24381_100⟩ GROUP ALL;",
-            ),
             (
                 "inst_info",
                 "SELECT count() AS count FROM inst_info:⟨24381_100⟩ GROUP ALL;",
@@ -3331,14 +3260,6 @@ mod tests {
             model_face_residue_rows_on(&db, 8000).await.unwrap(),
             2,
             "别的库一行不动"
-        );
-        assert_eq!(
-            count_of(
-                &db,
-                "SELECT count() AS count FROM aabb:⟨24384_1⟩ GROUP ALL;"
-            )
-            .await,
-            1
         );
         assert_eq!(
             count_of(
@@ -3376,10 +3297,10 @@ mod tests {
         assert_eq!(
             model_face_residue_rows_on(&db, 7997).await.unwrap(),
             1,
-            "pe 圈到的那个 extent 清了，24381 下的复合键管身边也清了（整库清库先按 dbnum 列删管身行，连同盒与变换）；\
+            "pe 圈到的那个 extent 清了，24381 下的复合键管身边也清了（整库清库先按 dbnum 列删管身行，盒与变换是行上的值字段）；\
              16189 下的构件行还在"
         );
-        assert_eq!(unbaselined_tube_boxes_left(&db).await, (0, 2));
+        assert_eq!(unbaselined_tubes_left(&db).await, (0, 1));
         assert_eq!(
             count_of(
                 &db,
@@ -3395,9 +3316,9 @@ mod tests {
         );
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 0);
         assert_eq!(
-            unbaselined_tube_boxes_left(&db).await,
-            (0, 2),
-            "8000 的管身边与它的盒、变换自始至终不动"
+            unbaselined_tubes_left(&db).await,
+            (0, 1),
+            "8000 的管身边自始至终不动"
         );
         assert_eq!(
             count_of(

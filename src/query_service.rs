@@ -962,7 +962,7 @@ impl QueryService {
         // 而 `LIMIT 1` 救不了没有 aabb 的 refno：那种情况要一路扫到表尾才知道没有。
         let mut response = SUL_DB
             .query(format!(
-                "SELECT aabb.d AS world_aabb FROM {} WHERE aabb.d != NONE;",
+                "SELECT aabb_d AS world_aabb FROM {} WHERE aabb_d != NONE;",
                 refno.to_inst_relate_key()
             ))
             .await

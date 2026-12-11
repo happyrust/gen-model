@@ -90,7 +90,7 @@ declare -A KNOWN=(
     [project]='e3d_root name dir code mdb e3d_version'
     [database]='enabled exe host port user password data_dir memory_limit_mb'
     [backend]='exe port work_dir config_template resource_dir schema_root plant_ui_web_root rvm_check_dir watch_dbnums'
-    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
+    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_port puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
     [frontend]='enabled kind root node port exe conf_template'
     [listen]='loopback_only'
     [init]='dbnums auto_new on_node_generate'
@@ -191,7 +191,7 @@ load_config() {
     [[ -n "$RS_PLANT_UI_RAW" ]] && RS_PLANT_UI=$(resolve_path "$RS_PLANT_UI_RAW" "$ROOT")
     RS_CORS=$(cfg rs_server.cors_origins)
     RS_PLAT_URL=$(cfg rs_server.plat_url); RS_PLAT_UKEY=$(cfg rs_server.plat_ukey)
-    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
+    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_PORT=$(cfg rs_server.puhua_database_port); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
     RS_MYSQL_IP=$(cfg rs_server.mysql_ip); RS_MYSQL_PORT=$(cfg rs_server.mysql_port); RS_MYSQL_USER=$(cfg rs_server.mysql_user); RS_MYSQL_PASS=$(cfg rs_server.mysql_password)
     RS_URL="http://127.0.0.1:$RS_PORT"
     if [[ "$RS_ENABLED" == true ]]; then
@@ -383,6 +383,22 @@ toml_top_get() {
             if (v ~ /^"/) { v = substr(v, 2); sub(/".*$/, "", v) } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
             print v; exit } }' "$1"
 }
+# stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
+join_puhua_host_port() {
+    local ip="$1" port="$2" tail n
+    ip="$(printf '%s' "$ip" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    port="$(printf '%s' "$port" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$ip" ]] && return 0
+    [[ -z "$port" ]] && { printf '%s' "$ip"; return 0; }
+    tail="${ip##*:}"
+    if [[ "$ip" == *:* && "$tail" =~ ^[0-9]+$ ]]; then
+        n=$((10#$tail))
+        (( n >= 1 && n <= 65535 )) && { printf '%s' "$ip"; return 0; }
+    fi
+    printf '%s:%s' "$ip" "$port"
+}
+
 # 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插在第一个 [节] 前面。
 # kind：string / int / bool / array（array 的值是空格隔开的整数）。
 toml_top_set() {
@@ -549,7 +565,12 @@ prepare_rs_server_files() {
         toml_top_set "$RS_CONFIG" ip string "$RS_MYSQL_IP"
         toml_top_set "$RS_CONFIG" user string "$RS_MYSQL_USER"
         toml_top_set "$RS_CONFIG" password string "$RS_MYSQL_PASS"
-        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_IP"
+        if [[ -n "$RS_PUHUA_PORT" ]]; then
+            [[ "$RS_PUHUA_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$RS_PUHUA_PORT <= 65535 )) \
+                || die 2 "rs_server.puhua_database_port 必须是 1 到 65535 之间的整数（现在是「$RS_PUHUA_PORT」）"
+        fi
+        RS_PUHUA_CONN=$(join_puhua_host_port "$RS_PUHUA_IP" "$RS_PUHUA_PORT")
+        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_CONN"
         toml_top_set "$RS_CONFIG" puhua_database_user string "$RS_PUHUA_USER"
         toml_top_set "$RS_CONFIG" puhua_database_password string "$RS_PUHUA_PASS"
         toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"

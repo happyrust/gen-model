@@ -511,13 +511,13 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
          ];"
     );
     let q_bran = format!(
-        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {bran} AND aabb.d != none ORDER BY id;"
+        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {bran} AND aabb_d != none ORDER BY id;"
     );
     let q_zone = format!(
-        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {zone} AND aabb.d != none ORDER BY id;"
+        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {zone} AND aabb_d != none ORDER BY id;"
     );
     let q_site = format!(
-        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {site} AND aabb.d != none ORDER BY id;"
+        "SELECT VALUE record::id(id) FROM inst_relate WHERE anc CONTAINS {site} AND aabb_d != none ORDER BY id;"
     );
     // dbnum 是按库补丁式刷新的过滤键（P3 衔接），与 anc 组合必须可用。
     let q_site_dbnum = format!(

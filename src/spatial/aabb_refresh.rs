@@ -1,15 +1,13 @@
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use aios_core::room::room::GLOBAL_AABB_TREE;
-use aios_core::{RefU64, RefnoEnum, gen_bytes_hash, get_inst_relate_keys};
+use aios_core::{RefU64, RefnoEnum, get_inst_relate_keys};
 use bevy_transform::prelude::Transform;
-use dashmap::DashMap;
 use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::Point;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use surrealdb::sql::Thing;
 
-use crate::spatial::persist;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueryAabbParam {
     pub id: Thing,
@@ -192,7 +190,7 @@ pub async fn existing_geometric_aabb_changes(
         let keys = get_inst_relate_keys(chunk);
         let mut response = aios_core::SUL_DB
             .query(format!(
-                "SELECT in AS refno, in.noun AS noun FROM {keys} WHERE aabb.d != NONE;"
+                "SELECT in AS refno, in.noun AS noun FROM {keys} WHERE aabb_d != NONE;"
             ))
             .await?
             .check()?;
@@ -279,12 +277,12 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         let mut rstar_objs = Vec::new();
         let inst_keys = get_inst_relate_keys(chunk);
         let mut sql = format!(
-            r#"select id, in as refno, world_trans.d as world_trans, in.noun as noun, aabb.d as old_aabb,
+            r#"select id, in as refno, world_trans_d as world_trans, in.noun as noun, aabb_d as old_aabb,
             (select out.aabb.d as aabb, (transform ?? trans.d) as trans,
              out.param.PrimLoft.path.SpineArc.angle as revolve_sweep,
              out.param.PrimLoft.path.SpineArc.clock_wise as revolve_cw
              from out->geo_relate where out.aabb.d != none and (transform ?? trans.d) != none)
-            as geo_aabbs from {inst_keys} where world_trans.d != none"#,
+            as geo_aabbs from {inst_keys} where world_trans_d != none"#,
         );
         //替换所有的aabb
         if !replace_exist {
@@ -303,7 +301,6 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         let result: Vec<QueryAabbParam> = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解析 inst_relate 包围盒输入失败: {e}"))?;
-        let chunk_aabbs: DashMap<String, Aabb> = DashMap::new();
         let mut update_sql = String::new();
         // 本块每行的「当前真值」，树同步与变更判定共用。
         let mut new_boxes: Vec<(RefnoEnum, String, Aabb)> = Vec::new();
@@ -335,15 +332,12 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
                     }
                 }
             } else {
-                // 只有重算出来的值需要写库；指针回退的那条本来就是库里现值
-                let aabb_hash = gen_bytes_hash::<_, 64>(&computed).to_string();
+                // 只有重算出来的值需要写库；回退的那条本来就是库里现值
                 let aabb_json = serde_json::to_string(&computed)
                     .map_err(|e| anyhow::anyhow!("序列化 Aabb 失败: {e}"))?;
-                chunk_aabbs.entry(aabb_hash.clone()).or_insert(computed);
                 update_sql.push_str(&format!(
-                    "update {} set aabb = aabb:⟨{}⟩, aabb_d = {};",
+                    "update {} set aabb_d = {};",
                     r.refno.to_inst_relate_key(),
-                    aabb_hash,
                     aabb_json,
                 ));
                 computed
@@ -395,9 +389,6 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
                 same_aabb_geometry
             );
         }
-
-        // aabb 记录先落库、指针后落库（与 trans 记录同一条 D9 教训，方向不能反）：
-        persist::save_aabb_to_surreal(&chunk_aabbs).await?;
 
         if !chunk_changes.is_empty() {
             // 本块确有包围盒变化或定向几何变化 → 指针写与 epoch bump 必须同事务。
@@ -478,9 +469,9 @@ mod aabb_write_order_tests {
         );
     }
 
-    /// `aabb:⟨hash⟩` 记录必须先于 `inst_relate.aabb` 指针落库（与 `trans` 记录同一条
+    /// 包围盒以值字段 `aabb_d` 写在 `inst_relate` 行上；内存树只在本块写库成功之后才动。
     #[test]
-    fn aabb_records_persist_before_the_pointers_that_reference_them() {
+    fn aabb_values_persist_before_the_tree_moves() {
         let body = refresh_body();
         assert!(
             body.contains("aabb_z_revolve_apply_transform"),
@@ -490,16 +481,13 @@ mod aabb_write_order_tests {
             body.contains("SpineArc.angle as revolve_sweep"),
             "AABB 输入查询必须带上 PrimLoft SpineArc 扫掠角"
         );
-        let records_at = body
-            .find("save_aabb_to_surreal(&chunk_aabbs)")
-            .expect("per-chunk aabb record insert missing");
+        assert!(!body.contains("save_aabb_to_surreal"), "实例包围盒不再单开 aabb 行");
         let pointers_at = body
             .find("update inst_relate aabb pointers")
             .expect("pointer update missing");
         let tree_at = body
             .find("tree.sync_refnos(rstar_objs.clone())")
             .expect("tree update missing");
-        assert!(records_at < pointers_at, "aabb 记录必须先于指针落库，否则指针会指向缺位记录");
         assert!(pointers_at < tree_at, "内存树必须在本块 DB 写入全部成功之后才动，失败块不得留下树新库旧的半掺状态");
     }
 
@@ -515,9 +503,6 @@ mod aabb_write_order_tests {
         let input_at = body
             .find("查询 inst_relate 包围盒输入失败")
             .expect("aabb input query missing");
-        let records_at = body
-            .find("save_aabb_to_surreal(&chunk_aabbs)")
-            .expect("aabb record insert missing");
         let pointer_at = body
             .find("statements.push(update_sql.clone())")
             .expect("pointer statement is not part of the direct transaction");
@@ -537,8 +522,7 @@ mod aabb_write_order_tests {
             lock_at < input_at,
             "直写锁必须先于本块输入查询，禁止提交陈旧快照"
         );
-        assert!(classify_at < records_at, "变化判定必须发生在任何持久写之前");
-        assert!(records_at < pointer_at, "AABB 内容记录必须先于指针事务");
+        assert!(classify_at < pointer_at, "变化判定必须发生在任何持久写之前");
         assert!(pointer_at < epoch_at, "指针、epoch 顺序漂移");
         assert!(epoch_at < commit_at && commit_at < tree_at, "事务成功之前不得推进内存树");
         assert!(body.contains("wrap_in_transaction(&statements)"));

@@ -1,3 +1,17 @@
+## 2026-12-12
+
+### 0.2.0 主线版本基线（未发包）
+
+- 默认开发分支为 `dissolve-fast-model-v2`；模型后端、监控面板和代理从 0.2.0 起编号。独立组件维持各自版本。详见 [0.2.0 说明](docs/release-notes/0.2.0.md)。
+
+## 2026-12-11
+
+### 首次按需初始化「部分失败」的原因写明是哪几根；Hex 不再拿文件头当现场（`aios-database` / `deploy-dash`）
+
+- **现象**：dbnum=30511 首次按需初始化，回执是「首次按需初始化完成：解析 353595 个元素、整库模型 25 根已直写（失败 2）…」，任务因此是 `partial`；面板「查看 Hex」打开的却是 `e1 p0 @00000000+0100` 的 256 字节文件头，看着像库文件坏了。
+- **根因（两条）**：① 原因拼装先看 `result.batch.message`，而「已应用」批次的 message 是回执、只说失败了几根——是哪几根、各报什么错只在 `result.units` 里，于是失败账、`/health` 与面板同声只剩一个数字。② 失败账对每条失败都抓 256 字节现场，这句回执里没有 `page` / `offset`，自动定位落到 extent 1 的 page 0；抓下来的正是健康的描述页（页头自洽：32908 页、`latest_session_page=0x88d`、`page_size_words=0x200`、首字 `0x772f` 就是库号）。
+- **修法**：`failure_reason` 按批次状态分岔——`Applied` 且有失败根时取「N 根没生成成：根（noun）：错误；…（回执）」，来源记 `result.units（没生成成的根）`；`Failed` 批次照旧以 `message` 为准。失败账见到这个来源就不再抓字节（判断依据是原因来源，不是「原话里没有页坐标」，没有页号的真实解析错误照旧留现场）。面板对含「根没生成成：」的行不显示「查看 Hex」，与队列停滞同一条规矩；一键初始化进度面板同判。
+- **验证**：`an_applied_receipt_names_the_roots_that_failed_behind_it`（把规则改回「先看回执」即红）、`a_root_failure_does_not_capture_the_header_as_the_scene`；web-vue 失败浮层与初始化面板各一条（同样先红后绿）。`cargo test --lib runtime_exec::batch_worker` 94 通过、`runtime_exec::batch_failure_log` 20 通过、web-vue 1421 通过。
 ## 2026-12-09
 
 ### 后端升至 0.1.66、部署面板/代理升至 0.1.18 (Web 0.3.10)、stack 升至 0.5.9（`20261209-0.1.66-r26`）

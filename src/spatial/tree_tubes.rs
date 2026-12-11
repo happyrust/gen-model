@@ -258,13 +258,13 @@ mod tests {
         let cold_bran = refno(20);
         db.query(format!(
             r#"
-          CREATE aabb:c SET d={{mins:[0,0,0],maxs:[900,10,10]}};
-          CREATE trans:c SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[5,5,900]}};
+          LET $box = {{mins:[0,0,0],maxs:[900,10,10]}};
+          LET $world = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[5,5,900]}};
           INSERT RELATION INTO tubi_relate [
             {{id:tubi_relate:[pe:⟨{cold}⟩,0],in:pe:⟨{cold}⟩,out:inst_geo:m,leave:pe:⟨{cold}⟩,arrive:pe:⟨{m}⟩,
-             aabb:aabb:c,world_trans:trans:c,anc:[1],dbnum:1}},
+             aabb_d:$box,world_trans_d:$world,anc:[1],dbnum:1}},
             {{id:tubi_relate:[pe:⟨{resident}⟩,0],in:pe:⟨{resident}⟩,out:inst_geo:m,leave:pe:⟨{resident}⟩,arrive:pe:⟨{m}⟩,
-             aabb:aabb:c,world_trans:trans:c,anc:[1],dbnum:1}}
+             aabb_d:$box,world_trans_d:$world,anc:[1],dbnum:1}}
           ];
         "#,
             cold = cold_bran,

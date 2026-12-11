@@ -61,7 +61,7 @@ describe('设置页的分组和设置项', () => {
   for (const id of [
     'cfg-e3d-root', 'cfg-name', 'cfg-dir', 'cfg-code', 'cfg-version', 'cfg-mdb',
     'cfg-db-host', 'cfg-port-db', 'cfg-db-user', 'cfg-db-pass', 'cfg-port-be',
-    'cfg-port-rs', 'cfg-rs-plat-url', 'cfg-rs-plat-ukey', 'cfg-rs-puhua-ip', 'cfg-rs-puhua-user', 'cfg-rs-puhua-pass',
+    'cfg-port-rs', 'cfg-rs-plat-url', 'cfg-rs-plat-ukey', 'cfg-rs-puhua-ip', 'cfg-rs-puhua-port', 'cfg-rs-puhua-user', 'cfg-rs-puhua-pass',
     'cfg-rs-mysql-ip', 'cfg-rs-mysql-port', 'cfg-rs-mysql-user', 'cfg-rs-mysql-pass',
     'cfg-port-fe', 'cfg-loopback', 'cfg-guard-box', 'cfg-drift-box'
   ]) {

@@ -257,7 +257,7 @@ async fn read_durable_in_chunks(
     root: RefnoEnum,
     table: DurableTable,
 ) -> anyhow::Result<Vec<DurableRow>> {
-    read_durable_in_chunks_with(db, root, table, DURABLE_READ_CHUNK, flat_read()).await
+    read_durable_in_chunks_with(db, root, table, DURABLE_READ_CHUNK).await
 }
 
 /// [`read_durable_in_chunks`] 的本体；页大小与读法明给，单测好用几行一页把翻页走一遍。
@@ -266,12 +266,11 @@ async fn read_durable_in_chunks_with(
     root: RefnoEnum,
     table: DurableTable,
     chunk: usize,
-    flat: bool,
 ) -> anyhow::Result<Vec<DurableRow>> {
     let mut out: Vec<DurableRow> = Vec::new();
     let mut cursor: Option<Thing> = None;
     loop {
-        let page = read_durable_page(db, root, table, cursor.as_ref(), chunk, flat, false).await?;
+        let page = read_durable_page(db, root, table, cursor.as_ref(), chunk, false).await?;
         out.extend(page.rows);
         match page.next {
             Some(next) => cursor = Some(next),
@@ -288,7 +287,6 @@ async fn read_durable_page(
     table: DurableTable,
     cursor: Option<&Thing>,
     limit: usize,
-    flat: bool,
     with_anc: bool,
 ) -> anyhow::Result<DurablePage> {
     let literal = cursor.map(Thing::to_string);
@@ -298,7 +296,6 @@ async fn read_durable_page(
         &root.to_pe_key(),
         literal.as_deref(),
         limit,
-        flat,
         with_anc,
     );
     let mut response = db.query(sql).await?.check()?;
@@ -424,7 +421,7 @@ pub(super) async fn durable_model_records_window(
     skip: usize,
     limit: usize,
 ) -> anyhow::Result<RecordWindow> {
-    durable_model_records_window_with(db, root, skip, limit, DURABLE_READ_CHUNK, flat_read()).await
+    durable_model_records_window_with(db, root, skip, limit, DURABLE_READ_CHUNK).await
 }
 
 /// [`durable_model_records_window`] 的本体；库上一页多少条与读法明给，单测好用几行一页把续读走一遍。
@@ -434,9 +431,8 @@ async fn durable_model_records_window_with(
     skip: usize,
     limit: usize,
     chunk: usize,
-    flat: bool,
 ) -> anyhow::Result<RecordWindow> {
-    durable_window(db, root, None, skip, limit, chunk, flat).await
+    durable_window(db, root, None, skip, limit, chunk).await
 }
 
 /// 按窗口冷读的本体。`shadowed` 给了就让开这些根名下的行（[`ShadowedRoots`]）：窗口按让开之后剩下的行数，
@@ -447,7 +443,6 @@ async fn durable_window(
     skip: usize,
     limit: usize,
     chunk: usize,
-    flat: bool,
 ) -> anyhow::Result<RecordWindow> {
     let key = (root.refno().0, shadowed.map_or(0, ShadowedRoots::fingerprint));
     let slot = {
@@ -465,7 +460,7 @@ async fn durable_window(
     }
     let target = skip.saturating_add(limit);
     while progress.records.len() < target && !progress.finished() {
-        pull_durable_chunk(db, root, &mut progress, chunk, flat, shadowed).await?;
+        pull_durable_chunk(db, root, &mut progress, chunk, shadowed).await?;
     }
     let finished = progress.finished();
     let (start, end, skip_consumed, more) = project_cached_window(progress.records.len(), finished, skip, limit);
@@ -480,7 +475,6 @@ async fn pull_durable_chunk(
     root: RefnoEnum,
     progress: &mut DurableProgress,
     chunk: usize,
-    flat: bool,
     shadowed: Option<&ShadowedRoots>,
 ) -> anyhow::Result<()> {
     let covered = |row: &DurableRow| shadowed.is_some_and(|roots| roots.covers(&row.inst, &row.anc));
@@ -491,7 +485,6 @@ async fn pull_durable_chunk(
             DurableTable::InstRelate,
             progress.inst_cursor.as_ref(),
             chunk,
-            flat,
             shadowed.is_some(),
         )
         .await?;
@@ -519,7 +512,6 @@ async fn pull_durable_chunk(
         DurableTable::TubiRelate,
         progress.tubi_cursor.as_ref(),
         chunk,
-        flat,
         shadowed.is_some(),
     )
     .await?;
@@ -545,7 +537,7 @@ pub async fn durable_model_records_outside(
     node: RefnoEnum,
     shadowed: &ShadowedRoots,
 ) -> anyhow::Result<Vec<ModelRecord>> {
-    durable_model_records_outside_with(db, node, shadowed, DURABLE_READ_CHUNK, flat_read()).await
+    durable_model_records_outside_with(db, node, shadowed, DURABLE_READ_CHUNK).await
 }
 
 /// [`durable_model_records_outside`] 的本体；库上一页多少条与读法明给，单测好用几行一页把翻页走一遍。
@@ -554,11 +546,10 @@ async fn durable_model_records_outside_with(
     node: RefnoEnum,
     shadowed: &ShadowedRoots,
     chunk: usize,
-    flat: bool,
 ) -> anyhow::Result<Vec<ModelRecord>> {
     let mut progress = DurableProgress::default();
     while !progress.finished() {
-        pull_durable_chunk(db, node, &mut progress, chunk, flat, Some(shadowed)).await?;
+        pull_durable_chunk(db, node, &mut progress, chunk, Some(shadowed)).await?;
     }
     Ok(progress.records)
 }
@@ -572,7 +563,7 @@ pub async fn durable_model_records_outside_window(
     skip: usize,
     limit: usize,
 ) -> anyhow::Result<RecordWindow> {
-    durable_window(db, node, Some(shadowed), skip, limit, DURABLE_READ_CHUNK, flat_read())
+    durable_window(db, node, Some(shadowed), skip, limit, DURABLE_READ_CHUNK)
     .await
 }
 
@@ -644,43 +635,15 @@ pub(crate) async fn durable_renderable_count(db: &Surreal<Any>, root: RefnoEnum)
     Ok(total)
 }
 
-/// 冷读要不要先读行上的扁平副本（A6，2026-11-10）。缺省开；环境变量 `AIOS_MODEL_RECORDS_FLAT_READ=0` 退回逐条解引用的
-/// 旧写法。两种写法回的内容相同（`flat_and_dereferencing_cold_reads_return_the_same_rows` + 真库逐条对拍），开关只为
-/// 两件事：在同一个二进制上量前后差；出了意外不必重编就能退回。进程启动后读一次。
-fn flat_read() -> bool {
-    static FLAT: OnceLock<bool> = OnceLock::new();
-    *FLAT.get_or_init(|| {
-        flat_read_from(
-            std::env::var("AIOS_MODEL_RECORDS_FLAT_READ")
-                .ok().as_deref(),
-        )
-    })
-}
-
-/// 开关的取值规则：只有明写 `0` / `false` / `off` / `no` 才关，没设、空白、认不出的值都按开。
-fn flat_read_from(raw: Option<&str>) -> bool {
-    !matches!(
-        raw.map(|raw| raw.trim().to_ascii_lowercase()).as_deref(),
-        Some("0" | "false" | "off" | "no")
-    )
-}
-
-/// 「这一行有几何」的那两个谓词。
-/// `inst_relate` 行上带着包围盒与世界变换的扁平副本（`aabb_d` / `world_trans_d`；`model_db_adapter` 把它们和
-/// 2026-11-10 真库量得（ams7333 `23717/2`，一页 5000 行，库内语句时间）：这两个谓词解引用 250–370 ms，读副本几乎不要钱。
-fn geometry_predicates(table: &str, flat: bool) -> &'static str {
-    if flat && table == "inst_relate" {
-        "(aabb_d ?? aabb.d) != NONE AND (world_trans_d ?? world_trans.d) != NONE"
-    } else {
-        "aabb.d != NONE AND world_trans.d != NONE"
-    }
-}
+/// 「这一行有几何」的那两个谓词。`inst_relate` 与 `tubi_relate` 行上都以值字段带着包围盒与世界变换
+/// （`aabb_d` / `world_trans_d`，`model_db_adapter` 写），不再解引用 `aabb` / `trans` 行。
+const GEOMETRY_PREDICATES: &str = "aabb_d != NONE AND world_trans_d != NONE";
 
 /// 一张表的两路作用域读——`(按 anc 的一句, 按 in 的一句)`：子树行 `anc CONTAINS <根>` 走 `idx_<表>_anc`，
 /// 根自己的几何 / `anc` 缺失的历史行 `in = <根>` 走 `idx_<表>_in`。两句只差 WHERE 的第一个谓词，
 /// 都不带 `ORDER BY`——排序留给并集之后那一层。
 fn durable_scope_reads(table: &str, projection: &str, packed: u64, owner: &str) -> [String; 2] {
-    durable_scope_reads_from(table, projection, packed, owner, None, flat_read())
+    durable_scope_reads_from(table, projection, packed, owner, None)
 }
 
 /// [`durable_scope_reads`] 的带游标版：只要 `id` 在 `cursor` 之后的行。
@@ -690,12 +653,11 @@ fn durable_scope_reads_from(
     packed: u64,
     owner: &str,
     cursor: Option<&str>,
-    flat: bool,
 ) -> [String; 2] {
     let cursor = cursor
         .map(|cursor| format!(" AND id > {cursor}"))
         .unwrap_or_default();
-    let geometry = geometry_predicates(table, flat);
+    let geometry = GEOMETRY_PREDICATES;
     [
         format!(
             "SELECT {projection} FROM {table} WHERE anc CONTAINS {packed}{cursor} AND {geometry}"
@@ -707,7 +669,7 @@ fn durable_scope_reads_from(
 /// 冷读一页的 SQL，一句：`cursor` 之后、按记录 id 排的前 `limit` 行，每行是 [`DurablePageRow`] 的形状
 /// 作用域仍是 [`durable_scope_reads`] 的两路（`anc CONTAINS` + `in =`），**分开读、各走各的索引、
 /// 再 `array::union`**，不写成一条 `anc CONTAINS … OR in = …`：优化器碰到 OR 再挂上别的 AND 谓词
-/// （这里的 `aabb.d != NONE AND world_trans.d != NONE`）整条放弃索引退回 `Iterate Table`——单独一条 OR
+/// （这里的 `aabb_d != NONE AND world_trans_d != NONE`）整条放弃索引退回 `Iterate Table`——单独一条 OR
 /// 它会做索引并集，一加 AND 就不做了（SurrealDB 2.1.4 rocksdb 现场 EXPLAIN 实测：47,751 行的
 /// `inst_relate` 上一根 0.76 s，拆开 2–3 ms；mem 引擎同样，
 /// 对 overlay 之外的每一根都要来一次冷读，那 0.8 s 乘上根数就是 O(根 × 库)——d-149 真机 7997
@@ -722,9 +684,8 @@ fn durable_page_sql(
     owner: &str,
     cursor: Option<&str>,
     limit: usize,
-    flat: bool,
 ) -> String {
-    durable_page_sql_with(table, packed, owner, cursor, limit, flat, false)
+    durable_page_sql_with(table, packed, owner, cursor, limit, false)
 }
 
 /// [`durable_page_sql`] 的本体。`with_anc` 时每行多投出祖先链 `anc`（按根让开时用，[`ShadowedRoots`]，GitHub #407）：
@@ -736,11 +697,10 @@ fn durable_page_sql_with(
     owner: &str,
     cursor: Option<&str>,
     limit: usize,
-    flat: bool,
     with_anc: bool,
 ) -> String {
     let (mut projection, tube_columns) = match table {
-        DurableTable::InstRelate => (inst_projection_for(owner, flat), ""),
+        DurableTable::InstRelate => (inst_projection(owner), ""),
         DurableTable::TubiRelate => (tubi_projection(owner), ", tube_from, tube_to, tube_ordinal"),
     };
     let anc_column = if with_anc {
@@ -750,7 +710,7 @@ fn durable_page_sql_with(
         ""
     };
     // 游标谓词排在哪儿见 [`durable_scope_reads_from`]。
-    let [by_anc, by_owner] = durable_scope_reads_from(table.name(), &projection, packed, owner, cursor, flat);
+    let [by_anc, by_owner] = durable_scope_reads_from(table.name(), &projection, packed, owner, cursor);
     format!(
         "SELECT record_order AS rid{tube_columns}{anc_column}, $this AS row \
          FROM array::union(({by_anc} LIMIT {limit}), ({by_owner} LIMIT {limit})) \
@@ -758,19 +718,11 @@ fn durable_page_sql_with(
     )
 }
 
-fn inst_projection(owner: &str) -> String { inst_projection_for(owner, flat_read()) }
-
-/// `inst_relate` 行的投影。`flat` 时包围盒与世界变换先读行上的扁平副本，没有副本的行再解引用
-/// （见 [`geometry_predicates`]）；两种写法投出来的行逐字段相同。`in.old_pe` 那一次点查两种写法都还在：
-fn inst_projection_for(owner: &str, flat: bool) -> String {
-    let (world_aabb, world_trans) = if flat {
-        ("aabb_d ?? aabb.d", "world_trans_d ?? world_trans.d")
-    } else {
-        ("aabb.d", "world_trans.d")
-    };
+/// `inst_relate` 行的投影。包围盒与世界变换读行上的值字段（见 [`GEOMETRY_PREDICATES`]）。
+fn inst_projection(owner: &str) -> String {
     format!(
         "id AS record_order, in AS refno, in.old_pe AS old_refno, {owner} AS owner, \
-         generic, {world_aabb} AS world_aabb, {world_trans} AS world_trans, \
+         generic, aabb_d AS world_aabb, world_trans_d AS world_trans, \
          NONE AS pts, booled_id != NONE AS has_neg, \
          IF booled_id != NONE {{ [{{geo_hash: booled_id}}] }} \
          ELSE {{ insts_flat ?? (SELECT transform ?? trans.d AS transform, \
@@ -785,7 +737,7 @@ fn inst_projection_for(owner: &str, flat: bool) -> String {
 fn tubi_projection(owner: &str) -> String {
     format!(
         "id AS record_order, in AS refno, in.old_pe AS old_refno, {owner} AS owner, \
-         'TUBI' AS generic, aabb.d AS world_aabb, world_trans.d AS world_trans, \
+         'TUBI' AS generic, aabb_d AS world_aabb, world_trans_d AS world_trans, \
          false AS has_neg, \
          [{{geo_hash: record::id(out), is_tubi: true, is_invalid_tubi: invalid ?? false}}] AS insts, \
          IF leave != NONE {{ record::id(leave) }} ELSE {{ NONE }} AS tube_from, \
@@ -848,9 +800,9 @@ pub(crate) fn durable_tube_rows_sql(branches: &[RefU64]) -> String {
             let owner = RefnoEnum::from(*branch).to_pe_key();
             format!(
                 "SELECT record::id(in) AS container, record::id(leave) AS tube_from, record::id(arrive) AS tube_to, \
-                 route_ordinal AS tube_ordinal, aabb.d AS world_aabb, world_trans.d AS world_trans, \
+                 route_ordinal AS tube_ordinal, aabb_d AS world_aabb, world_trans_d AS world_trans, \
                  invalid ?? false AS invalid, id AS record_order FROM tubi_relate \
-                 WHERE in = {owner} AND aabb.d != NONE AND world_trans.d != NONE \
+                 WHERE in = {owner} AND aabb_d != NONE AND world_trans_d != NONE \
                  AND leave != NONE AND arrive != NONE ORDER BY record_order;"
             )
         })
@@ -1106,23 +1058,23 @@ mod tests {
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let packed = root.refno().0;
         db.query(format!(r#"
-          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
-          CREATE trans:world SET d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          LET $box = {{mins:[0,0,0],maxs:[1,1,1]}};
+          LET $world = {{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           CREATE inst_relate:baked SET in=pe:⟨24384_26609⟩, anc=[{packed}],
-            aabb=aabb:box,world_trans=trans:world,generic='FLOOR',booled_id='hole';
+            aabb_d=$box,world_trans_d=$world,generic='FLOOR',booled_id='hole';
           CREATE inst_relate:canonical SET in=pe:⟨24384_26610⟩,anc=[{packed}],
-            aabb=aabb:box,world_trans=trans:world,generic='BOX',
+            aabb_d=$box,world_trans_d=$world,generic='BOX',
             insts_flat=[{{geo_hash:'box',transform:{{translation:[5,0,0],rotation:[0,0,0,1],scale:[2,3,4]}}}}];
           CREATE inst_relate:other SET in=pe:⟨24384_999⟩,anc=[1],
-            aabb=aabb:box,world_trans=trans:world,generic='BOX',booled_id='other';
+            aabb_d=$box,world_trans_d=$world,generic='BOX',booled_id='other';
           CREATE tubi_relate:tube SET in=pe:⟨24384_26611⟩,anc=[{packed}],
-            out=inst_geo:tube,aabb=aabb:box,world_trans=trans:world,invalid=true;
+            out=inst_geo:tube,aabb_d=$box,world_trans_d=$world,invalid=true;
           -- 根自己的几何、`anc` 缺失的历史形态：只有 `in = 根` 那一路兜得住。
           CREATE inst_relate:own SET in=pe:⟨24384_26606⟩,anc=[1],
-            aabb=aabb:box,world_trans=trans:world,generic='EQUI',booled_id='own';
+            aabb_d=$box,world_trans_d=$world,generic='EQUI',booled_id='own';
           -- 根自己的管身、`anc` 含自身：两路都命中，并集里只许出现一次。
           CREATE tubi_relate:both SET in=pe:⟨24384_26606⟩,anc=[{packed}],
-            out=inst_geo:tube,aabb=aabb:box,world_trans=trans:world;
+            out=inst_geo:tube,aabb_d=$box,world_trans_d=$world;
         "#)).await.unwrap().check().unwrap();
         let records = super::durable_records_of_root(&db, root).await.unwrap();
         assert_eq!(records.len(), 5, "两路并集：子树 2 + 根自己 1，管身 1 + 根自己的 1（去重）");
@@ -1214,7 +1166,7 @@ mod tests {
         let mut response = db
             .query(format!(
                 "SELECT id FROM inst_relate WHERE (anc CONTAINS {packed} OR in = {owner}) \
-                 AND aabb.d != NONE AND world_trans.d != NONE EXPLAIN FULL;"
+                 AND aabb_d != NONE AND world_trans_d != NONE EXPLAIN FULL;"
             ))
             .await.unwrap().check().unwrap();
         let plan: surrealdb::Value = response.take(0).unwrap();
@@ -1237,36 +1189,34 @@ mod tests {
             (InstRelate, "inst_relate:9_10"),
             (TubiRelate, "tubi_relate:[pe:9_10, 3]"),
         ] {
-            for flat in [true, false] {
-                let sql = super::durable_page_sql(table, 1234, "pe:1_2", Some(cursor), 5000, flat);
-                assert!(!sql.contains(';'), "一页一句: {sql}");
-                assert!(
-                    sql.starts_with("SELECT record_order AS rid")
-                        && sql.contains(", $this AS row FROM array::union(("),
-                    "外层投出这一行的记录 id 与记录本体: {sql}"
-                );
-                assert_eq!(
-                    sql.contains(" AS rid, tube_from, tube_to, tube_ordinal, $this AS row "),
-                    matches!(table, TubiRelate),
-                    "管身行的三格在外层单独投出来，构件行没有: {sql}"
-                );
-                assert_eq!(sql.matches("ORDER BY").count(), 1, "里层两路不许排序整根（3.3 s → 3 ms），只在并集之后排一次: {sql}");
-                assert!(sql.ends_with(")) ORDER BY rid LIMIT 5000"), "并集之后按记录 id 排、截到一页: {sql}");
-                assert_eq!(
-                    sql.matches(" LIMIT 5000), (").count()
-                        + sql.matches(" LIMIT 5000)) ORDER BY").count(),
-                    2,
-                    "LIMIT 必须落到每一路: {sql}"
-                );
-                assert_eq!(sql.matches("LIMIT 5000").count(), 3, "两路各一处 + 并集之后一处: {sql}");
-                assert_eq!(sql.matches(&format!(" AND id > {cursor} AND ")).count(), 2, "游标是不带引号的记录 id 字面量，且落到每一路: {sql}");
-                assert!(
-                    !sql.contains("id > '") && !sql.contains("id > \""),
-                    "带引号的游标库不报错也不滤，每一页都从头读: {sql}"
-                );
-            }
+            let sql = super::durable_page_sql(table, 1234, "pe:1_2", Some(cursor), 5000);
+            assert!(!sql.contains(';'), "一页一句: {sql}");
+            assert!(
+                sql.starts_with("SELECT record_order AS rid")
+                    && sql.contains(", $this AS row FROM array::union(("),
+                "外层投出这一行的记录 id 与记录本体: {sql}"
+            );
+            assert_eq!(
+                sql.contains(" AS rid, tube_from, tube_to, tube_ordinal, $this AS row "),
+                matches!(table, TubiRelate),
+                "管身行的三格在外层单独投出来，构件行没有: {sql}"
+            );
+            assert_eq!(sql.matches("ORDER BY").count(), 1, "里层两路不许排序整根（3.3 s → 3 ms），只在并集之后排一次: {sql}");
+            assert!(sql.ends_with(")) ORDER BY rid LIMIT 5000"), "并集之后按记录 id 排、截到一页: {sql}");
+            assert_eq!(
+                sql.matches(" LIMIT 5000), (").count()
+                    + sql.matches(" LIMIT 5000)) ORDER BY").count(),
+                2,
+                "LIMIT 必须落到每一路: {sql}"
+            );
+            assert_eq!(sql.matches("LIMIT 5000").count(), 3, "两路各一处 + 并集之后一处: {sql}");
+            assert_eq!(sql.matches(&format!(" AND id > {cursor} AND ")).count(), 2, "游标是不带引号的记录 id 字面量，且落到每一路: {sql}");
+            assert!(
+                !sql.contains("id > '") && !sql.contains("id > \""),
+                "带引号的游标库不报错也不滤，每一页都从头读: {sql}"
+            );
         }
-        let first = super::durable_page_sql(InstRelate, 1234, "pe:1_2", None, 10, true);
+        let first = super::durable_page_sql(InstRelate, 1234, "pe:1_2", None, 10);
         assert!(!first.contains("id >"), "首屏不该带游标: {first}");
         assert_eq!(first.matches("LIMIT 10").count(), 3, "{first}");
     }
@@ -1298,150 +1248,28 @@ mod tests {
         assert!(super::ensure_page_is_past_cursor(InstRelate, root, Some(&inst("a")), None).is_ok());
     }
 
-    #[test]
-    fn the_flat_read_only_changes_where_inst_rows_take_their_box_and_transform_from() {
-        use super::DurableTable::{InstRelate, TubiRelate};
-        let cursor = Some("inst_relate:9_10");
-        let flat = super::durable_page_sql(InstRelate, 1234, "pe:1_2", cursor, 5000, true);
-        let deref = super::durable_page_sql(InstRelate, 1234, "pe:1_2", cursor, 5000, false);
-        assert!(
-            flat.contains("aabb_d ?? aabb.d AS world_aabb")
-                && flat.contains("world_trans_d ?? world_trans.d AS world_trans"),
-            "{flat}"
-        );
-        assert!(flat.contains("(aabb_d ?? aabb.d) != NONE AND (world_trans_d ?? world_trans.d) != NONE"), "{flat}");
-        assert!(
-            deref.contains("aabb.d AS world_aabb, world_trans.d AS world_trans")
-                && !deref.contains("aabb_d")
-                && !deref.contains("world_trans_d"),
-            "{deref}"
-        );
-        assert_eq!(
-            flat.replace("aabb_d ?? aabb.d", "aabb.d")
-                .replace("world_trans_d ?? world_trans.d", "world_trans.d")
-                .replace("(aabb.d) != NONE AND (world_trans.d) != NONE", "aabb.d != NONE AND world_trans.d != NONE"),
-            deref,
-            "两种写法只差这三处"
-        );
-        for sql in [&flat, &deref] {
-            assert_eq!(sql.matches("WHERE anc CONTAINS 1234 AND id > inst_relate:9_10 AND ").count(), 1, "{sql}");
-            assert_eq!(sql.matches("WHERE in = pe:1_2 AND id > inst_relate:9_10 AND ").count(), 1, "{sql}");
-            assert!(!sql.contains("NONE AND id >"), "游标不许排在「有几何」的谓词后面——被滤掉的行会白付那两次判断: {sql}");
-        }
-        assert_eq!(
-            super::durable_page_sql(TubiRelate, 1234, "pe:1_2", cursor, 5000, true),
-            super::durable_page_sql(TubiRelate, 1234, "pe:1_2", cursor, 5000, false),
-            "管身行没有副本"
-        );
-        for on in [None, Some(""), Some("1"), Some("true"), Some("whatever")] {
-            assert!(super::flat_read_from(on), "{on:?}");
-        }
-        for off in [Some("0"), Some(" FALSE "), Some("off"), Some("No")] {
-            assert!(!super::flat_read_from(off), "{off:?}");
-        }
-    }
-
     #[tokio::test]
-    async fn flat_and_cursor_scope_reads_stay_on_the_indexes() {
+    async fn cursor_scope_reads_stay_on_the_indexes() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("flat_read_plans").await.unwrap();
         db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let (packed, owner) = (root.refno().0, root.to_pe_key());
-        for flat in [false, true] {
-            for cursor in [None, Some("inst_relate:24384_26609")] {
-                let reads = super::durable_scope_reads_from("inst_relate", "id", packed, &owner, cursor, flat);
-                for (read, index) in reads
-                    .iter()
-                    .zip(["idx_inst_relate_anc", "idx_inst_relate_in"])
-                {
-                    let mut response = db.query(format!("{read} EXPLAIN FULL;")).await.unwrap().check().unwrap();
-                    let plan: surrealdb::Value = response.take(0).unwrap();
-                    let plan = plan.to_string();
-                    assert!(
-                        !plan.contains("Iterate Table") && plan.contains(index),
-                        "{read} must be planned through {index}, plan: {plan}"
-                    );
-                }
+        for cursor in [None, Some("inst_relate:24384_26609")] {
+            let reads = super::durable_scope_reads_from("inst_relate", "id", packed, &owner, cursor);
+            for (read, index) in reads
+                .iter()
+                .zip(["idx_inst_relate_anc", "idx_inst_relate_in"])
+            {
+                let mut response = db.query(format!("{read} EXPLAIN FULL;")).await.unwrap().check().unwrap();
+                let plan: surrealdb::Value = response.take(0).unwrap();
+                let plan = plan.to_string();
+                assert!(
+                    !plan.contains("Iterate Table") && plan.contains(index),
+                    "{read} must be planned through {index}, plan: {plan}"
+                );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn flat_and_dereferencing_cold_reads_return_the_same_rows() {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("test").use_db("flat_cold_read").await.unwrap();
-        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
-        let root: aios_core::RefnoEnum = "24384_26606".into();
-        let packed = root.refno().0;
-        db.query(format!(
-            r#"
-          CREATE pe:⟨24384_26609⟩ SET old_pe = pe:⟨9_9⟩;
-          CREATE aabb:a SET d={{mins:[0,0,0],maxs:[1,2,3]}};
-          CREATE aabb:b SET d={{mins:[-1,-1,-1],maxs:[4,5,6]}};
-          CREATE trans:a SET d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
-          CREATE trans:b SET d={{translation:[0,7,0],rotation:[0,0,0,1],scale:[1,1,1]}};
-          CREATE inst_relate:⟨24384_26609⟩ SET in=pe:⟨24384_26609⟩, anc=[{packed}], generic='FLOOR', booled_id='hole',
-            aabb=aabb:a, world_trans=trans:a,
-            aabb_d={{mins:[0,0,0],maxs:[1,2,3]}},
-            world_trans_d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}},
-            insts_flat=[{{geo_hash:'hole'}}];
-          CREATE inst_relate:⟨24384_26610⟩ SET in=pe:⟨24384_26610⟩, anc=[{packed}], generic='BOX',
-            aabb=aabb:b, world_trans=trans:b,
-            aabb_d={{mins:[-1,-1,-1],maxs:[4,5,6]}},
-            world_trans_d={{translation:[0,7,0],rotation:[0,0,0,1],scale:[1,1,1]}},
-            insts_flat=[{{geo_hash:'box',transform:{{translation:[5,0,0],rotation:[0,0,0,1],scale:[2,3,4]}}}}];
-          CREATE inst_relate:⟨24384_26611⟩ SET in=pe:⟨24384_26611⟩, anc=[{packed}], generic='CYLI', booled_id='old',
-            aabb=aabb:a, world_trans=trans:b;
-          CREATE inst_relate:⟨24384_26612⟩ SET in=pe:⟨24384_26612⟩, anc=[{packed}], generic='GONE', booled_id='gone',
-            aabb=aabb:missing, world_trans=trans:missing;
-          CREATE inst_relate:⟨24384_26606⟩ SET in=pe:⟨24384_26606⟩, anc=[1], generic='EQUI', booled_id='own',
-            aabb=aabb:b, world_trans=trans:a,
-            aabb_d={{mins:[-1,-1,-1],maxs:[4,5,6]}},
-            world_trans_d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
-          CREATE inst_relate:⟨24384_999⟩ SET in=pe:⟨24384_999⟩, anc=[1], generic='BOX', booled_id='other',
-            aabb=aabb:a, world_trans=trans:a;
-        "#
-        ))
-        .await.unwrap().check().unwrap();
-        async fn read_all(
-            db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-            root: aios_core::RefnoEnum,
-            chunk: usize,
-            flat: bool,
-        ) -> Vec<serde_json::Value> {
-            super::read_durable_in_chunks_with(db, root, super::DurableTable::InstRelate, chunk, flat)
-            .await
-            .unwrap()
-            .iter()
-            .map(|row| serde_json::to_value(&row.inst).unwrap())
-            .collect()
-        }
-        let whole_deref = read_all(&db, root, 100, false).await;
-        let whole_flat = read_all(&db, root, 100, true).await;
-        assert_eq!(whole_deref.len(), 4, "悬空的那一行与别的根的行不在里面: {whole_deref:?}");
-        assert_eq!(whole_flat, whole_deref, "一页读完：两种写法逐条相同");
-        let generics: Vec<&str> = whole_flat
-            .iter()
-            .map(|row| row["generic"].as_str().unwrap())
-            .collect();
-        assert_eq!(generics, ["EQUI", "FLOOR", "BOX", "CYLI"], "两路合起来按记录 id 排：根自己的几何（`in = 根` 那一路读到的）排在它的 id 该在的位置");
-        assert_eq!(
-            whole_flat
-                .iter()
-                .filter(|row| !row["old_refno"].is_null())
-                .count(),
-            1,
-            "旧节点号照旧带出来: {whole_flat:?}"
-        );
-        // 没有副本的老行读到的是指针指向的值：包围盒是 a 的（与 FLOOR 同）、世界变换是 b 的（与 BOX 同）。
-        let (floor, boxed, legacy) = (&whole_flat[1], &whole_flat[2], &whole_flat[3]);
-        assert_eq!(legacy["world_trans"], boxed["world_trans"]);
-        assert_eq!(legacy["world_aabb"], floor["world_aabb"]);
-        let paged_deref = read_all(&db, root, 2, false).await;
-        let paged_flat = read_all(&db, root, 2, true).await;
-        assert_eq!(paged_flat, paged_deref, "两行一页：两种写法逐条相同");
-        assert_eq!(paged_flat, whole_flat, "两行一页与一页读完逐条相同：不丢行、不重行、顺序不变");
     }
 
     #[tokio::test]
@@ -1453,36 +1281,36 @@ mod tests {
         let (packed, owner) = (root.refno().0, root.to_pe_key());
         db.query(format!(
             r#"
-          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
-          CREATE trans:world SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          LET $box = {{mins:[0,0,0],maxs:[1,1,1]}};
+          LET $world = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           FOR $i IN 0..7 {{
             LET $k = 'c' + <string> $i;
             CREATE type::thing('inst_relate', $k) SET in = type::thing('pe', '24384_8' + <string> $i),
-              anc = [{packed}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $k;
+              anc = [{packed}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $k;
           }};
           -- 只有 `in = 根` 那一路读得到的三行：排在子树行的前面（a0）、中间（c3x）、后面（z9）
           FOR $k IN ['a0', 'c3x', 'z9'] {{
             CREATE type::thing('inst_relate', $k) SET in = {owner},
-              anc = [1], aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = $k;
+              anc = [1], aabb_d = $box, world_trans_d = $world, generic = 'EQUI', booled_id = $k;
           }};
           -- 两路都命中
           CREATE inst_relate:c5x SET in = {owner}, anc = [{packed}],
-            aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = 'c5x';
+            aabb_d = $box, world_trans_d = $world, generic = 'EQUI', booled_id = 'c5x';
           -- 别的根的
           CREATE inst_relate:c4x SET in = pe:⟨24384_999⟩, anc = [1],
-            aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = 'c4x';
+            aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = 'c4x';
           FOR $s IN 0..12 {{
             CREATE type::thing('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
               out = type::thing('inst_geo', 't71_' + <string> $s), anc = [{packed}],
-              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+              aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
             CREATE type::thing('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
               out = type::thing('inst_geo', 't72_' + <string> $s), anc = [{packed}],
-              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+              aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           CREATE tubi_relate:[{owner}, 0] SET in = {owner}, out = inst_geo:t_own, anc = [1],
-            aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+            aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
         "#
         ))
         .await.unwrap().check().unwrap();
@@ -1501,36 +1329,27 @@ mod tests {
         assert_eq!(want, expected, "不分页的读法：构件行在前、管身在后，各按记录 id 排（根自己的 `[pe:24384_70000, 0]` 排在两条分支前面，槽位按数排）");
 
         // 一页 12 行时，管身那张表第一页的最后一行是 `[pe:24384_71, 10]`：游标带着两位数的槽位。
-        for (chunk, flat) in [
-            (1, true),
-            (2, true),
-            (2, false),
-            (3, true),
-            (5, false),
-            (12, true),
-            (13, false),
-            (100, true),
-        ] {
+        for chunk in [1, 2, 3, 5, 12, 13, 100] {
             let mut whole = Vec::new();
             for table in [
                 super::DurableTable::InstRelate,
                 super::DurableTable::TubiRelate,
             ] {
                 whole.extend(
-                    super::read_durable_in_chunks_with(&db, root, table, chunk, flat)
+                    super::read_durable_in_chunks_with(&db, root, table, chunk)
                         .await
                         .unwrap()
                         .iter()
                         .map(|row| tag(&row.inst)),
                 );
             }
-            assert_eq!(whole, want, "整根，一页 {chunk} 行，flat={flat}");
+            assert_eq!(whole, want, "整根，一页 {chunk} 行");
             for window in [1, 4, 100] {
                 let mut paged = Vec::new();
                 let mut ordinals = Vec::new();
                 let mut finished = false;
                 for _ in 0..(want.len() + 2) {
-                    let page = super::durable_model_records_window_with(&db, root, paged.len(), window, chunk, flat)
+                    let page = super::durable_model_records_window_with(&db, root, paged.len(), window, chunk)
                     .await.unwrap();
                     assert!(page.rows.len() <= window);
                     for record in &page.rows {
@@ -1544,8 +1363,8 @@ mod tests {
                         break;
                     }
                 }
-                assert!(finished, "按窗口翻得完：一页 {chunk} 行、一窗 {window} 行，flat={flat}");
-                assert_eq!(paged, want, "按窗口，一页 {chunk} 行、一窗 {window} 行，flat={flat}");
+                assert!(finished, "按窗口翻得完：一页 {chunk} 行、一窗 {window} 行");
+                assert_eq!(paged, want, "按窗口，一页 {chunk} 行、一窗 {window} 行");
                 assert_eq!(
                     ordinals,
                     [0].into_iter().chain(0..12).chain(0..3).collect::<Vec<u32>>(),
@@ -1558,15 +1377,13 @@ mod tests {
     #[test]
     fn telling_rows_apart_by_root_only_adds_the_anc_column() {
         for table in [super::DurableTable::InstRelate, super::DurableTable::TubiRelate] {
-            for flat in [true, false] {
-                for cursor in [None, Some("inst_relate:x")] {
-                    let plain = super::durable_page_sql(table, 42, "pe:⟨1_2⟩", cursor, 7, flat);
-                    assert_eq!(super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, flat, false), plain);
-                    let with_anc = super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, flat, true);
-                    assert_eq!(with_anc.matches(", anc").count(), 3, "{with_anc}");
-                    assert_eq!(with_anc.replace(", anc", ""), plain);
-                    assert!(with_anc.contains(", anc, $this AS row"), "外层把祖先链单独投出来: {with_anc}");
-                }
+            for cursor in [None, Some("inst_relate:x")] {
+                let plain = super::durable_page_sql(table, 42, "pe:⟨1_2⟩", cursor, 7);
+                assert_eq!(super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, false), plain);
+                let with_anc = super::durable_page_sql_with(table, 42, "pe:⟨1_2⟩", cursor, 7, true);
+                assert_eq!(with_anc.matches(", anc").count(), 3, "{with_anc}");
+                assert_eq!(with_anc.replace(", anc", ""), plain);
+                assert!(with_anc.contains(", anc, $this AS row"), "外层把祖先链单独投出来: {with_anc}");
             }
         }
     }
@@ -1585,36 +1402,36 @@ mod tests {
         let (n_key, a_key) = (node.to_pe_key(), root_a.to_pe_key());
         db.query(format!(
             r#"
-          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
-          CREATE trans:world SET d={{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          LET $box = {{mins:[0,0,0],maxs:[1,1,1]}};
+          LET $world = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           -- A、B 名下各三条构件行，祖先链是「自身 → 根 → 节点」
           FOR $i IN 0..3 {{
             LET $ka = 'a' + <string> $i;
             CREATE type::thing('inst_relate', $ka) SET in = type::thing('pe', '24384_9110' + <string> $i),
-              anc = [7, {a}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $ka;
+              anc = [7, {a}, {n}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $ka;
             LET $kb = 'b' + <string> $i;
             CREATE type::thing('inst_relate', $kb) SET in = type::thing('pe', '24384_9210' + <string> $i),
-              anc = [8, {b}, {n}], aabb = aabb:box, world_trans = trans:world, generic = 'BOX', booled_id = $kb;
+              anc = [8, {b}, {n}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $kb;
           }};
           -- A 自己的几何：`anc` 里没有 A，只有 `in` 说得出它是 A 的
           CREATE inst_relate:a_own SET in = {a_key}, anc = [{n}],
-            aabb = aabb:box, world_trans = trans:world, generic = 'EQUI', booled_id = 'a_own';
+            aabb_d = $box, world_trans_d = $world, generic = 'EQUI', booled_id = 'a_own';
           -- 节点自己的几何
           CREATE inst_relate:n_own SET in = {n_key}, anc = [{n}],
-            aabb = aabb:box, world_trans = trans:world, generic = 'ZONE', booled_id = 'n_own';
+            aabb_d = $box, world_trans_d = $world, generic = 'ZONE', booled_id = 'n_own';
           -- 管身：A 名下两段、B 名下三段、C 名下两段
           FOR $s IN 0..2 {{
             CREATE type::thing('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
               out = type::thing('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
-              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+              aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
             CREATE type::thing('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
               out = type::thing('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
-              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+              aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
             CREATE type::thing('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
               out = type::thing('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
-              aabb = aabb:box, world_trans = trans:world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
+              aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
         "#
         ))
@@ -1632,9 +1449,9 @@ mod tests {
         );
         let shadowed = ShadowedRoots::new([to_refno(root_a), to_refno(root_c)]);
         let want = ["b0", "b1", "b2", "n_own", "tb_0", "tb_1", "tb_2"];
-        for (chunk, flat) in [(1, true), (2, false), (3, true), (5, true), (100, false)] {
-            let records = super::durable_model_records_outside_with(&db, node, &shadowed, chunk, flat).await.unwrap();
-            assert_eq!(records.iter().map(tag).collect::<Vec<_>>(), want, "让开 A、C：只剩 B 的行与节点自己那一条；一页 {chunk} 行，flat={flat}");
+        for chunk in [1, 2, 3, 5, 100] {
+            let records = super::durable_model_records_outside_with(&db, node, &shadowed, chunk).await.unwrap();
+            assert_eq!(records.iter().map(tag).collect::<Vec<_>>(), want, "让开 A、C：只剩 B 的行与节点自己那一条；一页 {chunk} 行");
             assert_eq!(
                 records
                     .iter()
@@ -1653,7 +1470,7 @@ mod tests {
                 let mut paged = Vec::new();
                 let mut finished = false;
                 for _ in 0..(want.len() + 2) {
-                    let page = super::durable_window(&db, node, Some(&shadowed), paged.len(), window, chunk, flat)
+                    let page = super::durable_window(&db, node, Some(&shadowed), paged.len(), window, chunk)
                     .await.unwrap();
                     assert!(page.rows.len() <= window);
                     paged.extend(page.rows.iter().map(tag));
@@ -1663,19 +1480,19 @@ mod tests {
                     }
                 }
                 assert!(finished, "按窗口翻得完：一页 {chunk} 行、一窗 {window} 行");
-                assert_eq!(paged, want, "按窗口，一页 {chunk} 行、一窗 {window} 行，flat={flat}");
+                assert_eq!(paged, want, "按窗口，一页 {chunk} 行、一窗 {window} 行");
             }
         }
         let only_b = ShadowedRoots::new([to_refno(root_b)]);
         assert_eq!(
-            super::durable_model_records_outside_with(&db, node, &only_b, 4, true)
+            super::durable_model_records_outside_with(&db, node, &only_b, 4)
                 .await.unwrap().iter().map(tag).collect::<Vec<_>>(),
             ["a0", "a1", "a2", "a_own", "n_own", "ta_0", "ta_1", "tc_0", "tc_1"]
         );
         let nothing = ShadowedRoots::default();
         assert!(nothing.is_empty() && !shadowed.is_empty());
         assert_eq!(
-            super::durable_model_records_outside_with(&db, node, &nothing, 4, true)
+            super::durable_model_records_outside_with(&db, node, &nothing, 4)
                 .await.unwrap().iter().map(tag).collect::<Vec<_>>(),
             whole
         );
@@ -1696,20 +1513,20 @@ mod tests {
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let packed = root.refno().0;
         db.query(format!(r#"
-          CREATE aabb:box SET d={{mins:[0,0,0],maxs:[1,1,1]}};
-          CREATE trans:world SET d={{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
+          LET $box = {{mins:[0,0,0],maxs:[1,1,1]}};
+          LET $world = {{translation:[120,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           CREATE inst_relate:baked SET in=pe:⟨24384_26609⟩, anc=[{packed}],
-            aabb=aabb:box,world_trans=trans:world,generic='FLOOR',booled_id='hole';
+            aabb_d=$box,world_trans_d=$world,generic='FLOOR',booled_id='hole';
           -- 三段同一容器：前两段同 (leave, arrive) 且没有 route_ordinal（按出现序补 0、1）；第三段落了盘的 route_ordinal=5 原样
           CREATE tubi_relate:[pe:⟨24384_26606⟩,0] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
-            aabb=aabb:box,world_trans=trans:world,leave=pe:⟨24384_1⟩,arrive=pe:⟨24384_2⟩;
+            aabb_d=$box,world_trans_d=$world,leave=pe:⟨24384_1⟩,arrive=pe:⟨24384_2⟩;
           CREATE tubi_relate:[pe:⟨24384_26606⟩,1] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
-            aabb=aabb:box,world_trans=trans:world,leave=pe:⟨24384_1⟩,arrive=pe:⟨24384_2⟩,invalid=true;
+            aabb_d=$box,world_trans_d=$world,leave=pe:⟨24384_1⟩,arrive=pe:⟨24384_2⟩,invalid=true;
           CREATE tubi_relate:[pe:⟨24384_26606⟩,2] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
-            aabb=aabb:box,world_trans=trans:world,leave=pe:⟨24384_2⟩,arrive=pe:⟨24384_3⟩,route_ordinal=5;
+            aabb_d=$box,world_trans_d=$world,leave=pe:⟨24384_2⟩,arrive=pe:⟨24384_3⟩,route_ordinal=5;
           -- 两端缺失的历史行：还是一条 TUBI 记录，只是没有 tube
           CREATE tubi_relate:[pe:⟨24384_26606⟩,3] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
-            aabb=aabb:box,world_trans=trans:world;
+            aabb_d=$box,world_trans_d=$world;
         "#)).await.unwrap().check().unwrap();
         let records = super::durable_model_records_of_root(&db, root).await.unwrap();
         assert_eq!(records.len(), 5, "1 构件 + 4 管身");
@@ -1763,21 +1580,21 @@ mod tests {
         db.use_ns("test").use_db("tube_rows").await.unwrap();
         db.query(
             r#"
-          CREATE aabb:t0 SET d={mins:[0,0,0],maxs:[100,10,10]};
-          CREATE aabb:t1 SET d={mins:[100,0,0],maxs:[300,10,10]};
-          CREATE trans:t0 SET d={translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]};
-          CREATE trans:t1 SET d={translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]};
+          LET $box_t0 = {mins:[0,0,0],maxs:[100,10,10]};
+          LET $box_t1 = {mins:[100,0,0],maxs:[300,10,10]};
+          LET $trans_t0 = {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]};
+          LET $trans_t1 = {translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]};
           INSERT RELATION INTO tubi_relate [
             {id:tubi_relate:[pe:⟨24384_100⟩,1],in:pe:⟨24384_100⟩,out:inst_geo:m,leave:pe:⟨24384_102⟩,arrive:pe:⟨24384_103⟩,
-             aabb:aabb:t1,world_trans:trans:t1,invalid:true,anc:[1],dbnum:24384},
+             aabb_d:$box_t1,world_trans_d:$trans_t1,invalid:true,anc:[1],dbnum:24384},
             {id:tubi_relate:[pe:⟨24384_100⟩,0],in:pe:⟨24384_100⟩,out:inst_geo:m,leave:pe:⟨24384_101⟩,arrive:pe:⟨24384_102⟩,
-             aabb:aabb:t0,world_trans:trans:t0,invalid:false,anc:[1],dbnum:24384,route_ordinal:2},
+             aabb_d:$box_t0,world_trans_d:$trans_t0,invalid:false,anc:[1],dbnum:24384,route_ordinal:2},
             {id:tubi_relate:[pe:⟨24384_100⟩,2],in:pe:⟨24384_100⟩,out:inst_geo:m,leave:pe:⟨24384_103⟩,
-             aabb:aabb:t0,world_trans:trans:t0,anc:[1],dbnum:24384},
+             aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384},
             {id:tubi_relate:[pe:⟨24384_200⟩,0],in:pe:⟨24384_200⟩,out:inst_geo:m,leave:pe:⟨24384_200⟩,arrive:pe:⟨24384_201⟩,
-             aabb:aabb:t0,world_trans:trans:t0,anc:[1],dbnum:24384},
+             aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384},
             {id:tubi_relate:[pe:⟨24384_300⟩,0],in:pe:⟨24384_300⟩,out:inst_geo:m,leave:pe:⟨24384_301⟩,arrive:pe:⟨24384_302⟩,
-             aabb:aabb:t0,world_trans:trans:t0,anc:[1],dbnum:24384}
+             aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384}
           ];
         "#,
         )

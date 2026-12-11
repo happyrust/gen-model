@@ -121,6 +121,19 @@ async fn record_count(db: &Surreal<Any>, table: &str, record_id: &str) -> i64 {
         .unwrap_or_default()
 }
 
+/// 世界盒与世界变换是 `inst_relate` 行上的值字段（不再单开 `aabb` / `trans` 行）：这一行两样都带着。
+async fn has_inline_geometry(db: &Surreal<Any>, record_id: &str) -> bool {
+    let mut response = db
+        .query(format!(
+            "RETURN (SELECT VALUE aabb_d != NONE AND world_trans_d != NONE FROM ONLY inst_relate:⟨{record_id}⟩) ?? false;"
+        ))
+        .await.expect("query inline geometry").check().expect("check inline geometry sql");
+    response
+        .take::<Option<bool>>(0)
+        .expect("decode inline geometry")
+        .unwrap_or_default()
+}
+
 async fn dump_table_ids(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
     let mut response = db
         .query(format!("SELECT VALUE <string>id FROM {table};"))
@@ -588,8 +601,6 @@ async fn c3_1_receipted_redraw_reclaims_absent_primitive_and_unreceipted_partial
         BTreeSet::from(["inst_relate:24383_101".to_string()]),
         "带回执重画后被删成员 inst_relate 必须彻底消失"
     );
-    assert_eq!(record_count(&db, "aabb", "24383_600").await, 0);
-    assert_eq!(record_count(&db, "trans", "24383_600").await, 0);
     assert_eq!(
         dump_room_relate_triples(&db).await,
         BTreeSet::from([(
@@ -663,12 +674,11 @@ async fn c3_2_descendant_then_ancestor_overlap_redraw_conserves_single_row_and_u
     persist_root_on(target, &store_anc, ancestor).await.expect("persist ancestor root");
     assert_eq!(record_count(&db, "inst_relate", "24383_600").await, 1, "祖先根重画后后代成员 inst_relate 必须恰好保留 1 行");
     assert_eq!(record_count(&db, "inst_info", "24383_600").await, 1);
-    assert_eq!(record_count(&db, "aabb", "24383_600").await, 1);
-    assert_eq!(record_count(&db, "trans", "24383_600").await, 1);
+    assert!(has_inline_geometry(&db, "24383_600").await, "{} 的行内盒与变换要在", "24383_600");
     assert_eq!(table_count(&db, "inst_relate").await, 2, "全库应恰好只有 ancestor_only 与 shared_member 两行");
     assert_eq!(table_count(&db, "geo_relate").await, 2, "geo_relate 边数不得因重叠重画翻倍");
     let min_x_p2: Option<f64> = db
-        .query("SELECT VALUE d.mins[0] FROM ONLY aabb:⟨24383_600⟩;")
+        .query("SELECT VALUE aabb_d.mins[0] FROM ONLY inst_relate:⟨24383_600⟩;")
         .await.expect("read aabb p2").check().expect("read aabb p2 sql").take(0).expect("decode min_x p2");
     assert_eq!(min_x_p2, Some(500.0), "祖先覆盖重画必须刷新成员几何盒为 P2（500.0），不得停留在 P1");
 
@@ -704,7 +714,7 @@ async fn c3_2_descendant_then_ancestor_overlap_redraw_conserves_single_row_and_u
     assert_eq!(table_count(&db, "inst_relate").await, 2);
     assert_eq!(table_count(&db, "geo_relate").await, 2);
     let min_x_p3: Option<f64> = db
-        .query("SELECT VALUE d.mins[0] FROM ONLY aabb:⟨24383_600⟩;")
+        .query("SELECT VALUE aabb_d.mins[0] FROM ONLY inst_relate:⟨24383_600⟩;")
         .await.expect("read aabb p3").check().expect("read aabb p3 sql").take(0).expect("decode min_x p3");
     assert_eq!(min_x_p3, Some(900.0), "同批重叠落库后成员几何盒应更新为 P3");
 }
@@ -733,8 +743,6 @@ async fn c3_3_block_and_primitive_rows_erase_independently_preserving_shared_ins
     db.query(render_removals(&[gone.record_id.clone()])).await.expect("remove gone").check().expect("remove gone sql");
     assert_eq!(record_count(&db, "inst_relate", &gone.record_id).await, 0);
     assert_eq!(record_count(&db, "inst_info", &gone.record_id).await, 0);
-    assert_eq!(record_count(&db, "aabb", &gone.record_id).await, 0);
-    assert_eq!(record_count(&db, "trans", &gone.record_id).await, 0);
     assert_eq!(record_count(&db, "inst_relate", &neighbor.record_id).await, 1, "共享同一 inst_geo 的邻居实例行不得被误删");
     assert_eq!(table_count(&db, "geo_relate").await, 1);
     assert_eq!(table_count(&db, "inst_geo").await, 1, "擦除首个引用者不得删除共享 inst_geo");
@@ -1060,7 +1068,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     );
     assert_eq!(table_count(&db, "tubi_relate").await, 1, "管身重写后仍只留 1 条");
     let tube_scale_z: Vec<f64> = db
-        .query("SELECT VALUE world_trans.d.scale[2] FROM tubi_relate;")
+        .query("SELECT VALUE world_trans_d.scale[2] FROM tubi_relate;")
         .await.expect("query tube scale").check().expect("check tube scale sql").take(0).expect("decode tube scale");
     assert_eq!(tube_scale_z, vec![50.0], "同身份管身重画后必须刷新为新长度 50.0，不得被旧 trans 钉在 144.875");
     assert_eq!(
@@ -2138,8 +2146,6 @@ async fn prod_pipeline_persist_roots_batched_shrink_and_empty_projection_reclaim
         BTreeSet::from(["inst_relate:24383_8511".to_string(), "inst_relate:24383_8521".to_string(),]),
         "被删构件 8512 的 inst_relate 必须彻底回收，keep_a 与兄弟根 sib_b 完好"
     );
-    assert_eq!(record_count(&db, "aabb", "24383_8512").await, 0);
-    assert_eq!(record_count(&db, "trans", "24383_8512").await, 0);
     assert_eq!(
         dump_room_relate_triples(&db).await,
         BTreeSet::from([
@@ -2167,10 +2173,7 @@ async fn prod_pipeline_persist_roots_batched_shrink_and_empty_projection_reclaim
         BTreeSet::from(["inst_relate:24383_8521".to_string()]),
         "空投影后 root_a 模型行全清，兄弟根 root_b 零变动"
     );
-    assert_eq!(record_count(&db, "aabb", "24383_8511").await, 0);
-    assert_eq!(record_count(&db, "trans", "24383_8511").await, 0);
-    assert_eq!(record_count(&db, "aabb", "24383_8521").await, 1);
-    assert_eq!(record_count(&db, "trans", "24383_8521").await, 1);
+    assert!(has_inline_geometry(&db, "24383_8521").await, "{} 的行内盒与变换要在", "24383_8521");
 
     // 对照独立全量库（仅含存活的 root_b 并跑 recompute_dbnum_room_edges(All)）。
     let store_oracle = ModelMemoryStore::default();

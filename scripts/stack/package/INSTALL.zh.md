@@ -282,7 +282,7 @@ plant3d-web 模型树里的「PBS」页签，按标准 SSC 结构逐层列出厂
 
 | 功能 | 要配什么（都在 `work\rs-server\DbOption.toml` 里） | 没配时的样子 |
 |---|---|---|
-| 登录、从普华系统跳转登录 | MySQL 的普华库：`puhua_database_ip`、`puhua_database_user`、`puhua_database_password` | 登不上；`/get_user` 回 401 |
+| 登录、从普华系统跳转登录 | MySQL 的普华库：`puhua_database_ip`、`puhua_database_port`、`puhua_database_user`、`puhua_database_password`（`puhua_database_ip` 只填地址，端口单列；写库时合成 `地址:端口`） | 登不上；`/get_user` 回 401 |
 | 项目地址表 | MySQL 的全局项目库：`ip`、`port`、`user`、`password` | 回「无法连接到数据库」 |
 | 把元数据推给数据中心（各专业的「提资」推送） | `plat_url`（平台地址），再加一行 `plat_ukey = "平台令牌"` | 启动日志里写着「平台令牌: 未配置」 |
 | 接数据中心的回执和回调 | 对方平台要能访问到这台机器的 9098 端口 | |

@@ -38,6 +38,7 @@ const IDS: Record<keyof ConfigForm, string> = {
   db_host: 'cfg-db-host', db_user: 'cfg-db-user', db_pass: 'cfg-db-pass', port_db: 'cfg-port-db', port_be: 'cfg-port-be',
   port_rs: 'cfg-port-rs',
   rs_plat_url: 'cfg-rs-plat-url', rs_plat_ukey: 'cfg-rs-plat-ukey', rs_puhua_ip: 'cfg-rs-puhua-ip',
+  rs_puhua_port: 'cfg-rs-puhua-port',
   rs_puhua_user: 'cfg-rs-puhua-user', rs_puhua_pass: 'cfg-rs-puhua-pass',
   rs_mysql_ip: 'cfg-rs-mysql-ip', rs_mysql_port: 'cfg-rs-mysql-port', rs_mysql_user: 'cfg-rs-mysql-user', rs_mysql_pass: 'cfg-rs-mysql-pass',
   port_fe: 'cfg-port-fe', loopback: 'cfg-loopback'
@@ -244,7 +245,8 @@ onBeforeUnmount(() => {
           <div class="form-grid">
             <label for="cfg-rs-plat-url">普华平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
             <label for="cfg-rs-plat-ukey">平台令牌 (plat_ukey)</label><input id="cfg-rs-plat-ukey" type="password" autocomplete="new-password" :placeholder="cfg.platUkeyPlaceholder">
-            <label for="cfg-rs-puhua-ip">普华材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="含端口，如 10.0.0.10:3306">
+            <label for="cfg-rs-puhua-ip">普华材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="不带端口，如 10.0.0.10">
+            <label for="cfg-rs-puhua-port">普华材料库端口</label><input id="cfg-rs-puhua-port" type="number" min="1" max="65535" placeholder="如 3306">
             <label for="cfg-rs-puhua-user">普华材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
             <label for="cfg-rs-puhua-pass">普华材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
           </div>
