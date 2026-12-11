@@ -4,7 +4,7 @@
 //! - 不改房间边、不影响生成成败；结果只在进程内存里，重启清空。
 //! - 复核在**一条专用后台线程**上跑（判定器内部的 rayon 并行限在一台单线程池里），不抢生成的线程池。
 //! - 队列有上限 [`QUEUE_CAP`]；满了这一批不复核，只记进 `skipped_batches`，面板照实显示。
-//! - 按根记：同一根再生成就覆盖它那一份；房间模型换代或判据版本变，整本账清空（旧结论对不上新模型）。
+//! - 按根记：同一根再生成就覆盖它那一份；房间模型换代（定义版本变），整本账清空（旧结论对不上新模型）。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -39,7 +39,7 @@ struct RootAudit {
 
 #[derive(Debug, Default)]
 struct Ledger {
-    /// 结论对应的房间模型：`常驻代号|判据版本`。变了就清账。
+    /// 结论对应的房间模型定义版本（常驻模型换代就变）。变了就清账；判据编在二进制里，改判据要重启，账本来就空了。
     key: String,
     dbnums: BTreeMap<u32, BTreeMap<RefNo, RootAudit>>,
     queued: usize,
@@ -245,7 +245,7 @@ fn sender() -> &'static SyncSender<Job> {
 
 fn run(job: &Job) {
     use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
-    let key = format!("{}|{}", job.calculator.resident_generation(), job.calculator.definition_version());
+    let key = job.calculator.definition_version().to_owned();
     let store = ModelMemoryStore::global();
     for root in &job.roots {
         let records = store.records_of_root(ProjectionScope::Current, *root);
