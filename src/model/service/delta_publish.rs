@@ -38,8 +38,9 @@ use crate::model_domain::rigid_motion::{
 };
 use crate::model::rigid_republish::republish_records;
 use crate::model::mesh_store::{
-    E3dPersistReport, LineKind, MeshWrite, baked_lines_id, baked_mesh_id, canonical_mesh_id,
-    element_mesh, ensure_lines_file, ensure_mesh_file, geometry_record_id, read_mesh_file,
+    E3dPersistReport, LineKind, MeshTicket, MeshWrite, await_mesh_tickets, baked_lines_id,
+    baked_mesh_id, canonical_mesh_id, element_mesh, enqueue_mesh_file, ensure_lines_file,
+    geometry_record_id, read_mesh_file,
 };
 use crate::model::historical_input::HistoricalInputLru;
 use crate::model::memory_store::{
@@ -63,9 +64,10 @@ pub struct BakedElement {
     pub is_invalid_tubi: bool,
     pub world: DMat4,
     pub primitive_instance: Option<e3d_model::primitive_instance::PrimitiveInstance>,
-    /// Content-addressed id; the file is already published under it.
+    /// Content-addressed id; the file is published under it once `mesh_write` resolves.
     pub mesh_id: String,
-    pub mesh_write: MeshWrite,
+    /// 写盘池里这份网格的票据：`project_geometry_delta` 先等它落盘，再折出引用它的记录。
+    pub mesh_write: MeshTicket,
     /// 盘上 `{mesh_id}.mesh` 的三角形数；粗精度副本（[`bake_lod1_root`]）拿它判值不值得写。
     pub mesh_triangles: usize,
     pub world_bounds: [[f32; 3]; 2],
@@ -105,6 +107,14 @@ pub struct BakedSnapshot {
     pub lines: Vec<BakedLineEntry>,
     /// 这一根的显示用粗网格账（`AIOS_MESH_LOD1` 关着时全零）。只进报表，不进身份、投影与回执。
     pub lod1: crate::model::types::Lod1Bake,
+}
+
+impl BakedSnapshot {
+    /// 等这一根引用的网格全部落盘。写盘失败就是这一根失败，与烘焙出错同一个待遇。
+    pub(crate) fn await_meshes(self) -> anyhow::Result<Self> {
+        await_mesh_tickets(self.elements.iter().map(|element| &element.mesh_write))?;
+        Ok(self)
+    }
 }
 
 impl<'a> From<&'a BakedElement> for crate::model::mesh_lod1::Lod1Source<'a> {
@@ -155,7 +165,7 @@ pub(crate) fn bake_element(
         None => None,
     };
     let file_probe = crate::bench_probe::span("bake.ensure_mesh_file");
-    let mesh_write = ensure_mesh_file(&mesh_dir.join(format!("{mesh_id}.mesh")), &mesh)?;
+    let mesh_write = enqueue_mesh_file(mesh_dir.join(format!("{mesh_id}.mesh")), mesh.clone());
     drop(file_probe);
     let _rooms_probe = crate::bench_probe::span("bake.room_edges");
     let room_edges = match rooms {
@@ -912,6 +922,9 @@ pub(crate) fn project_geometry_delta(
     publication: Option<&RootPublication>,
     owners: &BTreeMap<(u32, u32), RefNo>,
 ) -> anyhow::Result<(ProjectionCommit, E3dPersistReport)> {
+    // 持久契约：引用一份网格的记录（当前投影、初始化日志、历史快照）都从这里折出来，
+    // 所以先等这批网格刷盘、按内容 id 发布，再产出任何一条引用它们的记录。
+    let mesh_writes = await_mesh_tickets(upserts.iter().map(|element| &element.mesh_write))?;
     let mut report = E3dPersistReport::default();
     let mut commit = ProjectionCommit::default();
     // 一条 BRAN 的隐式管身是整段重写的：碰到的分支先清空旧管身，再插这一轮的。
@@ -938,7 +951,7 @@ pub(crate) fn project_geometry_delta(
         report.removed += 1;
     }
 
-    for element in upserts {
+    for (element, mesh_write) in upserts.into_iter().zip(mesh_writes) {
         let source_refno = geometry_source_refno(&element.geometry_id)?;
         let record_id = geometry_record_id(&element.geometry_id, source_refno);
         let ancestors = ancestor_chain(source_refno, owners)?;
@@ -948,7 +961,7 @@ pub(crate) fn project_geometry_delta(
             element.primitive_instance.as_ref(),
             element.world,
         );
-        note_mesh_write(&mut report, element.mesh_write);
+        note_mesh_write(&mut report, mesh_write);
         report.mesh_ids.insert(element.mesh_id.clone());
 
         let shape = match element.primitive_instance.as_ref() {

@@ -1115,23 +1115,8 @@ impl E3dModelService {
                                 projection.panel_signature = Some(subtree_sig);
                             }
                         }
-                        // Mesh files are content addressed. Flush dependencies before
-                        for mesh in projection
-                            .upserts
-                            .iter()
-                            .map(|g| g.mesh_id.as_str())
-                            .collect::<BTreeSet<_>>()
-                        {
-                            let path = self.mesh_dir.join(format!("{mesh}.mesh"));
-                            std::fs::OpenOptions::new()
-                                .read(true)
-                                .write(true)
-                                .open(&path)
-                                .with_context(|| {
-                                    format!("missing handed-off mesh {}", path.display())
-                                })?
-                                .sync_all()?;
-                        }
+                        // Mesh files are content addressed and `project_geometry_delta` has
+                        // already waited for every referenced one to be fsynced and published.
                         Ok(projection)
                     })()
                     .map_err(|e| format!("{e:#}"));
@@ -1223,6 +1208,16 @@ impl E3dModelService {
             visited_by_root: HashMap::new(),
         };
         for (root, snapshot) in snapshots {
+            // 网格写盘失败与烘焙失败同一个待遇：这一根成死信。
+            let snapshot = match snapshot.await_meshes() {
+                Ok(snapshot) => snapshot,
+                Err(error) if !matches!(failure_policy, GeometryFailurePolicy::Required) => {
+                    log::error!("e3d-model root {root} failed: {error:#}");
+                    projection.failures.push((root, format!("{error:#}")));
+                    continue;
+                }
+                Err(error) => return Err(error).with_context(|| format!("generate root {root}")),
+            };
             let root_failed = snapshot.report.failed.len();
             if root_failed > 0 {
                 if matches!(failure_policy, GeometryFailurePolicy::Required) {
@@ -1923,17 +1918,16 @@ impl E3dModelService {
                 publication.published.is_some(),
                 !prior[root_index].is_empty(),
             );
-            let snapshot = if let Some(snapshots) = memory_snapshots.as_deref_mut() {
+            let baked = if let Some(snapshots) = memory_snapshots.as_deref_mut() {
                 let index = snapshots
                     .iter()
                     .position(|(candidate, _)| *candidate == root)
                     .with_context(|| format!("memory batch missing root {root}"))?;
-                snapshots.swap_remove(index).1
+                Ok(snapshots.swap_remove(index).1)
             } else {
-                match generate_snapshot_from_set(set, index, root, &mut catalogue_mesh_cache)
+                generate_snapshot_from_set(set, index, root, &mut catalogue_mesh_cache)
                     .and_then(|snapshot| bake_snapshot(snapshot, &self.mesh_dir, None))
-                {
-                    Ok(mut outcome) => {
+                    .map(|mut outcome| {
                         if let Some(lod1_cache) = lod1_cache.as_mut() {
                             outcome.lod1 = crate::model::mesh_lod1::bake_lod1_root(
                                 set,
@@ -1944,16 +1938,19 @@ impl E3dModelService {
                             );
                         }
                         outcome
-                    }
-                    Err(error) if !matches!(failure_policy, GeometryFailurePolicy::Required) => {
-                        total.failed += 1;
-                        total.failed_roots.push((root, format!("{error:#}")));
-                        log::error!("e3d-model root {root} failed: {error:#}");
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(error).with_context(|| format!("generate root {root}"));
-                    }
+                    })
+            };
+            // 网格写盘失败与烘焙失败同一个待遇。
+            let snapshot = match baked.and_then(BakedSnapshot::await_meshes) {
+                Ok(snapshot) => snapshot,
+                Err(error) if !matches!(failure_policy, GeometryFailurePolicy::Required) => {
+                    total.failed += 1;
+                    total.failed_roots.push((root, format!("{error:#}")));
+                    log::error!("e3d-model root {root} failed: {error:#}");
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("generate root {root}"));
                 }
             };
             let root_failed = snapshot.report.failed.len();

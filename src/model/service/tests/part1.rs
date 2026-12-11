@@ -378,6 +378,8 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
         ((8000, 30), root),
     ]);
     for baked in [&inside, &straddling, &outside] {
+        // 克隆换掉了票据，所以先等原票据：flush 路要从盘上回读这份 .mesh。
+        crate::model::mesh_store::await_mesh_tickets(std::iter::once(&baked.mesh_write)).expect("mesh durable");
         let expected = baked.room_edges.clone();
         let clone = BakedElement {
             geometry_id: baked.geometry_id.clone(),
@@ -387,7 +389,7 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
             world: baked.world,
             primitive_instance: baked.primitive_instance.clone(),
             mesh_id: baked.mesh_id.clone(),
-            mesh_write: MeshWrite::Reused,
+            mesh_write: crate::model::mesh_store::MeshTicket::resolved(MeshWrite::Reused),
             mesh_triangles: baked.mesh_triangles,
             world_bounds: baked.world_bounds,
             local_bounds: baked.local_bounds,

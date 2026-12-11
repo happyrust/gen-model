@@ -307,8 +307,17 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
     }
 
     let parent = path.parent().context("mesh 路径没有父目录")?;
-    std::fs::create_dir_all(parent)?;
-    let temp = stage_mesh_file(parent, path, mesh)?;
+    // The directory almost always exists, and every request on the directory itself (create_dir_all,
+    // even a stat) queues behind the creates and renames other workers are doing in it. Only touch it
+    // when staging failed and the directory turns out to be missing.
+    let temp = match stage_mesh_file(parent, path, mesh) {
+        Ok(temp) => temp,
+        Err(_) if !parent.is_dir() => {
+            std::fs::create_dir_all(parent)?;
+            stage_mesh_file(parent, path, mesh)?
+        }
+        Err(error) => return Err(error),
+    };
     let _publish_probe = crate::bench_probe::span("mesh.publish");
     match publish_staged_file(&temp, path) {
         Ok(published) => {
@@ -345,6 +354,150 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
             Err(error).with_context(|| format!("发布 {}", path.display()))
         }
     }
+}
+
+/// 写 `.mesh` 的后台线程数。共享的 `meshes` 目录锁让 16 路并发写把总耗时放大 9 倍，2 路已接近吞吐上限。
+const MESH_WRITER_THREADS: usize = 2;
+
+/// 交给写盘池的一份 `.mesh`：[`await_mesh_tickets`] 等到它刷过盘、按内容 id 发布了才放行。
+/// 同一路径同一时刻只有一个写盘任务；后到的票据共享它的结果，领头的报实况，跟随的报 `Reused`。
+pub struct MeshTicket {
+    completion: Arc<MeshCompletion>,
+    leader: bool,
+}
+
+impl MeshTicket {
+    pub(crate) fn resolved(write: MeshWrite) -> Self {
+        let completion = MeshCompletion::default();
+        completion.finish(Ok(write));
+        Self {
+            completion: Arc::new(completion),
+            leader: true,
+        }
+    }
+
+    fn wait(&self) -> anyhow::Result<MeshWrite> {
+        match self.completion.wait() {
+            Ok(write) if self.leader => Ok(write),
+            Ok(_) => Ok(MeshWrite::Reused),
+            Err(error) => Err(anyhow::anyhow!("{error}")),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MeshCompletion {
+    result: std::sync::Mutex<Option<Result<MeshWrite, Arc<str>>>>,
+    ready: std::sync::Condvar,
+}
+
+impl MeshCompletion {
+    fn finish(&self, result: Result<MeshWrite, Arc<str>>) {
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> Result<MeshWrite, Arc<str>> {
+        let mut slot = self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while slot.is_none() {
+            slot = self
+                .ready
+                .wait(slot)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        slot.clone().expect("checked above")
+    }
+}
+
+struct MeshJob {
+    path: PathBuf,
+    mesh: Arc<PlantMesh>,
+    completion: Arc<MeshCompletion>,
+}
+
+fn mesh_writes_in_flight() -> &'static DashMap<PathBuf, Arc<MeshCompletion>> {
+    static IN_FLIGHT: OnceLock<DashMap<PathBuf, Arc<MeshCompletion>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(DashMap::new)
+}
+
+fn mesh_writer_pool() -> &'static std::sync::mpsc::Sender<MeshJob> {
+    static POOL: OnceLock<std::sync::mpsc::Sender<MeshJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (sender, receiver) = std::sync::mpsc::channel::<MeshJob>();
+        let receiver = Arc::new(std::sync::Mutex::new(receiver));
+        for index in 0..MESH_WRITER_THREADS {
+            let receiver = receiver.clone();
+            std::thread::Builder::new()
+                .name(format!("mesh-writer-{index}"))
+                .spawn(move || loop {
+                    let job = receiver
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv();
+                    match job {
+                        Ok(job) => run_mesh_job(job),
+                        Err(_) => return,
+                    }
+                })
+                .expect("spawn mesh writer thread");
+        }
+        sender
+    })
+}
+
+fn run_mesh_job(job: MeshJob) {
+    let MeshJob {
+        path,
+        mesh,
+        completion,
+    } = job;
+    // 一次 panic 不许让等着这张票的根永远挂住，也不许带走写盘线程。
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ensure_mesh_file(&path, &mesh)
+    }))
+    .unwrap_or_else(|_| Err(anyhow::anyhow!("写盘线程 panic")))
+    .map_err(|error| Arc::<str>::from(format!("写 {}: {error:#}", path.display())));
+    // 先给结果再撤登记：撤之前到的跟随者拿到这份结果，撤之后到的走缓存或重新校验盘上文件。
+    completion.finish(outcome);
+    mesh_writes_in_flight().remove(&path);
+}
+
+/// 把 [`ensure_mesh_file`] 挪出烘焙线程：已验缓存干净命中就地给一张 `Reused` 票，否则按路径并进
+/// 在途的同一次写，或交给写盘池。引用这份网格的任何提交之前都必须经 [`await_mesh_tickets`]。
+pub(crate) fn enqueue_mesh_file(path: PathBuf, mesh: Arc<PlantMesh>) -> MeshTicket {
+    if verified_mesh_cache().try_clean_hit(&path, mesh_verify_cache_enabled()) {
+        return MeshTicket::resolved(MeshWrite::Reused);
+    }
+    let mut leader = false;
+    let completion = Arc::clone(&*mesh_writes_in_flight().entry(path.clone()).or_insert_with(|| {
+        leader = true;
+        Arc::new(MeshCompletion::default())
+    }));
+    if leader {
+        let job = MeshJob {
+            path,
+            mesh,
+            completion: completion.clone(),
+        };
+        if let Err(unsent) = mesh_writer_pool().send(job) {
+            run_mesh_job(unsent.0);
+        }
+    }
+    MeshTicket { completion, leader }
+}
+
+/// 等票据全部落定：每份网格都已刷盘、按内容 id 发布。任何一张失败就是整批失败。
+pub(crate) fn await_mesh_tickets<'a>(
+    tickets: impl IntoIterator<Item = &'a MeshTicket>,
+) -> anyhow::Result<Vec<MeshWrite>> {
+    let _probe = crate::bench_probe::span("mesh.await_durable");
+    tickets.into_iter().map(MeshTicket::wait).collect()
 }
 
 /// 把一个写好、刷过盘的临时文件发布成**同目录下**的正式名。目标已经存在就失败，不顶掉并发的胜者；
@@ -412,23 +565,27 @@ fn stage_mesh_file(parent: &Path, path: &Path, mesh: &PlantMesh) -> anyhow::Resu
         std::process::id(),
         TEMP_MESH_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let write_probe = crate::bench_probe::span("mesh.stage_write");
-    let written = mesh.ser_to_file(&temp);
-    drop(write_probe);
-    let staged = written
-        .and_then(|()| {
+    // Serialize once, check the archive round-trips bit-exactly in memory, then create, write and
+    // fsync through one handle (was: write, reopen to read back, reopen to sync).
+    let staged = (|| -> anyhow::Result<()> {
+        let bytes = mesh.ser_to_bytes();
+        {
             let _probe = crate::bench_probe::span("mesh.stage_verify");
-            verify_mesh_file(&temp, mesh)
-        })
-        // 校验过的是页缓存里的字节，不落盘等于没写：发布队列的 Result 帧 fsync 过、引用着
-        .and_then(|()| {
-            let _probe = crate::bench_probe::span("mesh.stage_sync");
-            std::fs::OpenOptions::new()
-                .write(true)
-                .open(&temp)?
-                .sync_all()
-                .with_context(|| format!("落盘 {}", temp.display()))
-        });
+            let decoded = PlantMesh::des_from_bytes(&bytes)?;
+            ensure_mesh_bits_equal(&decoded, mesh)
+                .with_context(|| format!("{} 序列化回读不一致", temp.display()))?;
+        }
+        let mut file = {
+            let _probe = crate::bench_probe::span("mesh.stage_write");
+            let mut file = std::fs::File::create(&temp)?;
+            std::io::Write::write_all(&mut file, &bytes)?;
+            file
+        };
+        // 不落盘等于没写：发布队列的 Result 帧 fsync 过、引用着这个文件。
+        let _probe = crate::bench_probe::span("mesh.stage_sync");
+        file.sync_all().with_context(|| format!("落盘 {}", temp.display()))?;
+        Ok(())
+    })();
     if let Err(error) = staged {
         let _ = std::fs::remove_file(&temp);
         return Err(error);
@@ -513,11 +670,16 @@ fn verify_mesh_file(path: &Path, expected: &PlantMesh) -> anyhow::Result<()> {
         PlantMesh::des_mesh_file(&path)
     }))
     .map_err(|_| anyhow::anyhow!("{} mesh 文件损坏", path.display()))??;
+    ensure_mesh_bits_equal(&actual, expected)
+        .with_context(|| format!("{} 内容 ID 对应文件", path.display()))
+}
+
+fn ensure_mesh_bits_equal(actual: &PlantMesh, expected: &PlantMesh) -> anyhow::Result<()> {
     if !vec3_buffers_bit_equal(&actual.vertices, &expected.vertices)
         || !vec3_buffers_bit_equal(&actual.normals, &expected.normals)
         || actual.indices != expected.indices
     {
-        bail!("{} 内容 ID 对应文件的 vertices/normals/indices 不一致", path.display());
+        bail!("vertices/normals/indices 不一致");
     }
     Ok(())
 }
@@ -859,14 +1021,63 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(Arc<Pl
             canonical_plant_mesh_cache().get_or_build(instance.key, canonical_mesh_cache_limit())
         }
         None => {
-            let mesh = local_generated_mesh(element);
-            let mesh_id = baked_mesh_id(&mesh);
+            let mesh = localized_mesh(element);
+            let raw_id = baked_mesh_id(&mesh);
+            let (mesh, mesh_id) = coplanar_cleaned(mesh, raw_id);
             Ok((Arc::new(mesh), mesh_id))
         }
     }
 }
 
+/// 共面清理按清理前网格的 `baked_mesh_id` 记忆：`None` 表示原样保留（最终 id 就是清理前 id），
+/// 否则是删除掩码与清理后 id。掩码只取决于顶点/索引，清理后的顶点/法线/索引只取决于输入这三项与掩码，
+/// 而 `baked_mesh_id` 正好覆盖这三项，所以命中结果与重算逐位相同。
+type CoplanarMemo = DashMap<String, Option<(Arc<[bool]>, String)>>;
+/// 每条只有 id 字符串（少数带掩码），满了整表清空。
+const COPLANAR_MEMO_LIMIT: usize = 65_536;
+
+fn coplanar_memo() -> &'static CoplanarMemo {
+    static MEMO: OnceLock<CoplanarMemo> = OnceLock::new();
+    MEMO.get_or_init(DashMap::new)
+}
+
+fn coplanar_cleaned(mesh: PlantMesh, raw_id: String) -> (PlantMesh, String) {
+    use aios_mesh_tessellate::mesh_coplanar_clean::{
+        apply_coplanar_clean_mask, coplanar_clean_enabled, coplanar_clean_mask,
+    };
+    if !coplanar_clean_enabled() {
+        return (mesh, raw_id);
+    }
+    let memo = coplanar_memo();
+    if let Some(plan) = memo.get(&raw_id).map(|entry| entry.value().clone()) {
+        return match plan {
+            None => (mesh, raw_id),
+            Some((removed, id)) => (apply_coplanar_clean_mask(&mesh, &removed), id),
+        };
+    }
+    let (mesh, id, plan) = match coplanar_clean_mask(&mesh) {
+        None => (mesh, raw_id.clone(), None),
+        Some(removed) => {
+            let cleaned = apply_coplanar_clean_mask(&mesh, &removed);
+            let id = baked_mesh_id(&cleaned);
+            (cleaned, id.clone(), Some((Arc::from(removed), id)))
+        }
+    };
+    if memo.len() >= COPLANAR_MEMO_LIMIT {
+        memo.clear();
+    }
+    memo.insert(raw_id, plan);
+    (mesh, id)
+}
+
 pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
+    aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(localized_mesh(
+        element,
+    ))
+}
+
+/// 细分并转回本地坐标、归零残差、重算 aabb；不做共面清理。
+fn localized_mesh(element: &GeneratedElement) -> PlantMesh {
     let inverse_world = element.world.inverse();
     let mut mesh = element.parts.as_deref().map_or_else(
         || {
@@ -895,7 +1106,7 @@ pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
     // mesh_id 只覆盖 vertices/normals/indices。归零改了顶点，aabb 必须按归零后的顶点重算，
     // 否则同一 id 的文件里留下的是先落盘那个元素的本地化残差。
     mesh.aabb = aios_mesh_tessellate::mesh_primitives::compute_aabb(&mesh.vertices);
-    aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(mesh)
+    mesh
 }
 
 #[cfg(test)]
@@ -957,6 +1168,34 @@ mod tests {
     fn box_mesh() -> PlantMesh {
         let solid = e3d_model::primitive_instance::canonical_primitive_mesh(PrimitiveMeshKey::BoxV1).unwrap();
         aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*solid)
+    }
+
+    #[test]
+    fn coplanar_memo_hits_match_a_fresh_clean_bit_for_bit() {
+        use aios_mesh_tessellate::mesh_coplanar_clean::{
+            clean_coplanar_mesh_if_enabled, coplanar_clean_enabled, coplanar_clean_mask,
+        };
+        if !coplanar_clean_enabled() {
+            return;
+        }
+        let clean = box_mesh();
+        let mut duplicated = box_mesh();
+        let first: Vec<u32> = duplicated.indices[..3].to_vec();
+        duplicated.indices.extend(first);
+        assert!(coplanar_clean_mask(&clean).is_none());
+        assert!(coplanar_clean_mask(&duplicated).is_some());
+        for input in [clean, duplicated] {
+            let expected = clean_coplanar_mesh_if_enabled(input.clone());
+            let expected_id = baked_mesh_id(&expected);
+            // first call fills the memo, second call is served from it
+            for _ in 0..2 {
+                let (mesh, id) = coplanar_cleaned(input.clone(), baked_mesh_id(&input));
+                assert_eq!(id, expected_id);
+                assert_eq!(baked_mesh_id(&mesh), expected_id);
+                assert_eq!(mesh.aabb, expected.aabb);
+                assert_eq!(mesh.wire_vertices, expected.wire_vertices);
+            }
+        }
     }
 
     #[test]
@@ -1287,6 +1526,45 @@ mod tests {
         for off in ["0", "false", "FALSE", "off", "no", " 0 "] {
             assert!(!mesh_verify_cache_enabled_from(Some(off)), "{off}");
         }
+    }
+
+    #[test]
+    fn enqueued_writes_of_one_mesh_share_one_durable_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Arc::new(box_mesh());
+        let path = dir.path().join(format!("{}.mesh", baked_mesh_id(&mesh)));
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let tickets: Vec<MeshTicket> = (0..16)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let path = path.clone();
+                let mesh = mesh.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    enqueue_mesh_file(path, mesh)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let writes = await_mesh_tickets(&tickets).unwrap();
+        assert_eq!(
+            writes.iter().filter(|write| **write == MeshWrite::Written).count(),
+            1,
+            "{writes:?}"
+        );
+        assert_eq!(
+            writes.iter().filter(|write| **write == MeshWrite::Reused).count(),
+            15,
+            "{writes:?}"
+        );
+        verify_mesh_file(&path, &mesh).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![path.file_name().unwrap().to_os_string()], "只剩正式名，没有残留临时文件");
     }
 }
 
