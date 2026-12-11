@@ -3,10 +3,12 @@
 import { onMounted } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { AUDIT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
+import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const ui = useUiStore();
 const audit = useRoomAuditStore();
+const rooms = useRoomsStore();
 onMounted(() => {
   if (ui.curView === 'rooms') void audit.load();
 });
@@ -49,7 +51,7 @@ function onClass(e: Event): void {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" @click="audit.select(r.dbnum)">
+          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库的问题，再点一下回到全部库" @click="audit.select(r.dbnum)">
             <td class="cell-mono">{{ r.dbnum }}</td>
             <td class="num">{{ r.pairs }}</td>
             <td class="num">{{ r.agree }}</td>
@@ -61,30 +63,36 @@ function onClass(e: Event): void {
         </tbody>
       </table>
     </div>
-    <template v-if="audit.selected != null && audit.dbRows.length">
+    <template v-if="audit.dbRows.length">
       <div class="card-tools">
-        <span class="card-note">库 {{ audit.selected }} 的问题（最多列 500 条）</span>
+        <span id="room-audit-scope" class="card-note">{{ audit.selected == null ? '全部库' : '库 ' + audit.selected }}的问题 {{ audit.problems.length }} 条（每库最多列 500 条）</span>
+        <button v-if="audit.selected != null" id="room-audit-all" type="button" class="link-btn" @click="audit.select(audit.selected)">看全部库</button>
         <select id="room-audit-class" aria-label="按类别筛" :value="audit.cls" @change="onClass">
           <option value="">全部类别</option>
           <option v-for="c in AUDIT_CLASSES" :key="c.key" :value="c.key">{{ c.label }}</option>
           <option value="failure">复核失败</option>
         </select>
+        <button id="room-audit-export" type="button" class="btn-sm" :disabled="!audit.problems.length" data-tip="把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开" @click="audit.exportCsv()">导出 CSV</button>
       </div>
       <div class="table-scroll">
         <table id="room-audit-problems" class="data-table">
           <thead>
-            <tr><th>构件</th><th>房间号</th><th>面板</th><th>类别</th><th>生产判据</th><th>判定器</th></tr>
+            <tr><th>库</th><th>构件</th><th>房间号</th><th>面板</th><th>类别</th><th>生产判据</th><th>判定器</th><th></th></tr>
           </thead>
           <tbody>
             <tr v-for="(p, i) in audit.problems" :key="i">
+              <td class="cell-mono">{{ p.dbnum }}</td>
               <td><div>{{ p.label }}</div><div class="cell-mono cell-muted">{{ p.element }}</div></td>
               <td class="cell-mono">{{ p.room }}</td>
               <td class="cell-mono cell-muted">{{ p.panel }}</td>
               <td>{{ p.clsLabel }}</td>
               <td>{{ p.production }}</td>
               <td>{{ p.oracle }}</td>
+              <td>
+                <button type="button" class="btn-sm ghost room-audit-open" :disabled="!p.roomRefno" :data-tip="p.roomRefno ? '在 plant-ui 房间树里打开房间 ' + p.room + '（' + p.roomRefno + '）' : '这一行没有房间编号（复核失败，或后端版本较旧）'" @click="rooms.openPlantUiRoom(p.roomRefno)">plant-ui</button>
+              </td>
             </tr>
-            <tr v-if="!audit.problems.length"><td colspan="6" class="empty-cell">没有问题</td></tr>
+            <tr v-if="!audit.problems.length"><td colspan="8" class="empty-cell">没有问题</td></tr>
           </tbody>
         </table>
       </div>

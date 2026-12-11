@@ -5018,9 +5018,9 @@ fn mock_rooms_audit() -> serde_json::Value {
             "counts": { "agree": 1308, "false_negative": 1, "false_positive": 0, "undecidable": 1, "strength_distorted": 0 },
             "problems_total": 2,
             "problems": [
-                { "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room_num": "R101", "class": "false_negative",
+                { "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room": "24381_1101", "room_num": "R101", "class": "false_negative",
                   "production": null, "relation": "Intersecting", "panel_closed": true, "overlap_fraction": 0.042, "overlap_error": null },
-                { "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "panel": "24381_1188", "room_num": "R102", "class": "undecidable",
+                { "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "panel": "24381_1188", "room": "24381_1102", "room_num": "R102", "class": "undecidable",
                   "production": { "inside_count": 8, "relation": "Contained", "overlap_fraction": 1.0 }, "relation": "Undecidable(\"panel is not closed\")",
                   "panel_closed": false, "overlap_fraction": null, "overlap_error": "panel is not a closed solid" }
             ],

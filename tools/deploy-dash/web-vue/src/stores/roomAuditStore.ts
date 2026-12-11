@@ -1,9 +1,11 @@
 // 「房间 · 计算复核」（DbOption 的 room_audit 开关）：读 GET /v1/rooms/audit，按库列出生产判据与独立判定器对不上的地方；
-// 开关写 PUT /v1/rooms/audit（重启后端生效），「复核整库」发 POST /v1/rooms/audit/run。只在看着房间页时读，复核进行中每 5 秒再读一次。
+// 开关写 PUT /v1/rooms/audit（重启后端生效），「复核整库」发 POST /v1/rooms/audit/run。在房间页和概览页时读（概览卡片的角标），
+// 复核进行中且看着房间页时每 5 秒再读一次。问题表可导出 CSV，每行能跳到 plant-ui 的房间树。
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { errWhy } from '../domain/status.js';
 import { api, isStale, type ApiData } from '../services/apiClient';
+import { toCsv } from './dataModel';
 import { useFleetStore } from './fleetStore';
 import { useUiStore } from './uiStore';
 
@@ -52,6 +54,20 @@ export function auditHead(d: ApiData): AuditHead {
     : { text: `复核结果全部一致${skipped}${tail}`, tone: 'ok', configured, restart, canRun: true };
 }
 
+const dbList = (d: ApiData): ApiData[] => (d && d.reachable !== false && Array.isArray(d.dbnums) ? d.dbnums : []);
+
+/** 概览卡片的角标（纯函数）：复核开着、有问题或复核失败才有，数的是全部库的问题数加复核失败数。 */
+export function auditBadge(d: ApiData): { n: number; text: string; tip: string } | null {
+  if (!d || d.reachable === false || !d.enabled) return null;
+  const dbs = dbList(d);
+  const problems = dbs.reduce((s, x) => s + (Number(x.problems_total) || 0), 0);
+  const failures = dbs.reduce((s, x) => s + (Number(x.failures_total) || 0), 0);
+  const n = problems + failures;
+  if (!n) return null;
+  const tip = `房间计算复核：${problems} 处问题` + (failures ? `、${failures} 件复核失败` : '') + '。点一下到房间页看明细';
+  return { n, text: `复核问题 ${n}`, tip };
+}
+
 export interface AuditDbRow {
   dbnum: number;
   pairs: number;
@@ -62,17 +78,16 @@ export interface AuditDbRow {
   at: string;
 }
 
+const pad = (n: number) => String(n).padStart(2, '0');
 function fmtAt(ms: number): string {
   if (!ms) return '—';
   const d = new Date(ms);
-  const p = (n: number) => String(n).padStart(2, '0');
-  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 /** 每库一行（纯函数）。 */
 export function auditDbRows(d: ApiData): AuditDbRow[] {
-  const list = d && d.reachable !== false && Array.isArray(d.dbnums) ? d.dbnums : [];
-  return list.map((x: ApiData) => {
+  return dbList(d).map((x: ApiData) => {
     const c = x.counts || {};
     return {
       dbnum: Number(x.dbnum),
@@ -87,9 +102,13 @@ export function auditDbRows(d: ApiData): AuditDbRow[] {
 }
 
 export interface AuditProblemRow {
+  dbnum: number;
   label: string;
   element: string;
+  /** 房间号（显示用） */
   room: string;
+  /** 房间的 refno（跳 plant-ui 房间树用）；复核失败行、老后端的行是空串 */
+  roomRefno: string;
   panel: string;
   cls: string;
   clsLabel: string;
@@ -99,27 +118,63 @@ export interface AuditProblemRow {
 
 const pct = (f: unknown) => (typeof f === 'number' ? ` · 重叠 ${(f * 100).toFixed(1)}%` : '');
 
-/** 选中那个库的问题行，可按类别筛（纯函数）。复核不下去的记录排在最后，类别记作「复核失败」。 */
+/** 问题行（纯函数）：`dbnum` 为 null 时是全部库，否则只那个库；可按类别筛。每库里复核不下去的记录排在最后，类别记作「复核失败」。 */
 export function auditProblemRows(d: ApiData, dbnum: number | null, cls: string): AuditProblemRow[] {
-  const db = d && Array.isArray(d.dbnums) ? d.dbnums.find((x: ApiData) => Number(x.dbnum) === dbnum) : null;
-  if (!db) return [];
-  const rows: AuditProblemRow[] = (db.problems || []).map((p: ApiData) => {
-    const prod = p.production;
-    return {
-      label: p.label || p.element,
-      element: p.element,
-      room: p.room_num || '—',
-      panel: p.panel,
-      cls: p.class,
-      clsLabel: CLASS_LABEL[p.class] || p.class,
-      production: prod ? `${prod.relation || '在内点 ' + prod.inside_count}${pct(prod.overlap_fraction)}` : '未写归属',
-      oracle: `${p.relation}${pct(p.overlap_fraction)}${p.panel_closed === false ? ' · 面板不闭合' : ''}${p.overlap_error ? ' · ' + p.overlap_error : ''}`
-    };
-  });
-  for (const f of db.failures || []) {
-    rows.push({ label: f.label, element: '', room: '—', panel: '', cls: 'failure', clsLabel: '复核失败', production: '—', oracle: f.error });
+  const dbs = dbList(d).filter((x: ApiData) => dbnum == null || Number(x.dbnum) === dbnum);
+  const rows: AuditProblemRow[] = [];
+  for (const db of dbs) {
+    const n = Number(db.dbnum);
+    for (const p of db.problems || []) {
+      const prod = p.production;
+      rows.push({
+        dbnum: n,
+        label: p.label || p.element,
+        element: p.element,
+        room: p.room_num || '—',
+        roomRefno: p.room || '',
+        panel: p.panel,
+        cls: p.class,
+        clsLabel: CLASS_LABEL[p.class] || p.class,
+        production: prod ? `${prod.relation || '在内点 ' + prod.inside_count}${pct(prod.overlap_fraction)}` : '未写归属',
+        oracle: `${p.relation}${pct(p.overlap_fraction)}${p.panel_closed === false ? ' · 面板不闭合' : ''}${p.overlap_error ? ' · ' + p.overlap_error : ''}`
+      });
+    }
+    for (const f of db.failures || []) {
+      rows.push({ dbnum: n, label: f.label, element: '', room: '—', roomRefno: '', panel: '', cls: 'failure', clsLabel: '复核失败', production: '—', oracle: f.error });
+    }
   }
   return cls ? rows.filter((r) => r.cls === cls) : rows;
+}
+
+/** 问题行导出成 CSV（纯函数；带 BOM，Excel 直接打开不乱码）。 */
+export function auditCsv(rows: AuditProblemRow[]): string {
+  const cols = ['库', '类别', '构件', '构件编号', '房间号', '房间编号', '面板', '生产判据', '判定器'];
+  return toCsv(
+    rows.map((r) => ({
+      库: r.dbnum,
+      类别: r.clsLabel,
+      构件: r.label,
+      构件编号: r.element,
+      房间号: r.room === '—' ? '' : r.room,
+      房间编号: r.roomRefno,
+      面板: r.panel,
+      生产判据: r.production,
+      判定器: r.oracle
+    })),
+    cols
+  );
+}
+
+function downloadText(filename: string, content: string): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
+  const href = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(href), 1000);
 }
 
 export const useRoomAuditStore = defineStore('roomAudit', () => {
@@ -127,6 +182,7 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   const fleet = useFleetStore();
   const why = (e: unknown) => errWhy(e, fleet.activeBase, fleet.pageHost);
   const data = ref<ApiData>(null);
+  /** 问题表看哪个库；null 是全部库 */
   const selected = ref<number | null>(null);
   const cls = ref('');
   const msg = ref('');
@@ -134,6 +190,7 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const head = computed(() => auditHead(data.value));
+  const badge = computed(() => auditBadge(data.value));
   const dbRows = computed(() => auditDbRows(data.value));
   const problems = computed(() => auditProblemRows(data.value, selected.value, cls.value));
 
@@ -146,8 +203,7 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
       if (isStale(e)) return;
       data.value = { reachable: false, reason: '读不到复核结果：' + why(e), configured: data.value ? data.value.configured : false };
     }
-    const rows = dbRows.value;
-    if (selected.value == null || !rows.some((r) => r.dbnum === selected.value)) selected.value = rows.find((r) => r.problems || r.failures)?.dbnum ?? rows[0]?.dbnum ?? null;
+    if (selected.value != null && !dbRows.value.some((r) => r.dbnum === selected.value)) selected.value = null;
     if (data.value && data.value.state === 'running' && ui.curView === 'rooms') timer = setTimeout(() => void load(), AUDIT_POLL_MS);
   }
 
@@ -179,17 +235,37 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
     await load();
   }
 
+  /** 点库那一行：只看这个库；再点一次回到全部库 */
   function select(dbnum: number): void {
-    selected.value = dbnum;
+    selected.value = selected.value === dbnum ? null : dbnum;
   }
   function setClass(key: string): void {
     cls.value = key;
   }
 
+  /** 把眼下表里的问题行（按库、类别筛过的）存成 CSV */
+  function exportCsv(): void {
+    const d = new Date();
+    const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const scope = selected.value == null ? '全部库' : `库${selected.value}`;
+    downloadText(`房间复核问题-${scope}-${stamp}.csv`, auditCsv(problems.value));
+  }
+
+  /** 概览角标：切到房间页，问题表放开到全部库、全部类别，滚到复核区 */
+  function focus(): void {
+    selected.value = null;
+    cls.value = '';
+    ui.switchView('rooms');
+    requestAnimationFrame(() => {
+      const el = document.getElementById('room-audit');
+      if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    });
+  }
+
   watch(
     () => ui.curView,
     (v) => {
-      if (v === 'rooms') void load();
+      if (v === 'rooms' || v === 'overview') void load();
       else if (timer) {
         clearTimeout(timer);
         timer = null;
@@ -197,5 +273,5 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
     }
   );
 
-  return { data, selected, cls, msg, busy, head, dbRows, problems, load, setEnabled, runDbnum, select, setClass };
+  return { data, selected, cls, msg, busy, head, badge, dbRows, problems, load, setEnabled, runDbnum, select, setClass, exportCsv, focus };
 });
