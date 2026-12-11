@@ -402,6 +402,11 @@ pub(crate) struct MeshWarmStats {
 
 impl ResidentRoomModel {
     pub(crate) fn input_version(&self) -> String {
+        self.input_version_with(crate::room::predicate::PREDICATE_VERSION)
+    }
+
+    /// [`Self::input_version`] 的本体；判据版本单独作参数，测试才能证明它参与了摘要。
+    pub(crate) fn input_version_with(&self, predicate_version: &str) -> String {
         // Registration keywords and room-code parsing can change without an E3D
         let mut rooms: Vec<_> = self
             .map
@@ -418,6 +423,8 @@ impl ResidentRoomModel {
         excluded.sort();
         let mut digest = Sha256::new();
         digest.update(b"room-memory-input-v1");
+        digest.update(predicate_version.as_bytes());
+        digest.update([0u8]);
         digest.update(self.digest.as_bytes());
         digest.update(self.geometry_digest.as_bytes());
         digest.update(format!("{rooms:?}:{excluded:?}").as_bytes());

@@ -1390,6 +1390,47 @@ mod memory_calculation_tests {
             MemoryRoomCalculator::new(build("files-v2", &moved), dir.path().to_path_buf()).unwrap();
         assert_ne!(v1.resident_generation(), v3.resident_generation(), "面板几何变了：换代");
     }
+
+    /// 判据版本参与代号：同一份房间 / 面板输入，换判据版本就换代（判据改动自动触发整库重算）。
+    #[test]
+    fn the_resident_generation_changes_when_the_predicate_version_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let panel: RefnoEnum = "7000_1".into();
+        let map = RoomPanelMap {
+            rooms: vec![RoomPanels {
+                room: "7000_2".into(),
+                room_num: "R1".into(),
+                panels: vec![panel],
+            }],
+            all_panels: HashSet::from([panel]),
+        };
+        let mut panel_record = record(1, 0., 1000.);
+        panel_record.source_refno = e3d_io::refno::RefNo::new(7000, 1);
+        panel_record.dbnum = 7000;
+        panel_record.world_bounds = [[0.; 3], [1000.; 3]];
+        panel_record.mesh_id = "panel".into();
+        let model = Arc::new(ResidentRoomModel::from_projection(
+            ResidentManifest {
+                form: ResidentForm::Latest,
+                key: "files-v1".into(),
+            },
+            vec![],
+            map,
+            std::slice::from_ref(&panel_record),
+            Arc::<MeshCache>::default(),
+        ));
+        let calculator = MemoryRoomCalculator::new(model.clone(), dir.path().to_path_buf()).unwrap();
+        assert_eq!(
+            calculator.resident_generation(),
+            model.input_version_with(crate::room::predicate::PREDICATE_VERSION),
+            "常驻代号就是按当前判据版本算的摘要"
+        );
+        assert_ne!(
+            model.input_version_with(crate::room::predicate::PREDICATE_VERSION),
+            model.input_version_with("room-predicate-some-other-version"),
+            "判据版本变了：换代"
+        );
+    }
 }
 
 impl MemoryRoomCalculator {
@@ -1532,6 +1573,8 @@ impl MemoryRoomCalculator {
 
         let mut digest = Sha256::new();
         digest.update(b"room-memory-inline-v1");
+        digest.update(crate::room::predicate::PREDICATE_VERSION.as_bytes());
+        digest.update([0u8]);
         digest.update(format!("{rooms_sig:?}:{excluded_sig:?}:{geom_fingerprint:?}").as_bytes());
         let definition_version = hex::encode(digest.finalize());
 

@@ -39,6 +39,11 @@ const PANEL_WELD_STEP_MM: f32 = 0.01;
 /// 退化三角的判据：两条边夹角的正弦小于它就算共线（零面积碎片）。
 const PANEL_DEGENERATE_SIN: f64 = 1e-7;
 
+/// 成员判据的版本。参与常驻房间代号（`ResidentRoomModel::input_version` 与
+/// `MemoryRoomCalculator::from_memory_panels`）的摘要：判据（本文件的判定口径、余量、闭合规则）
+/// 改了就改这里，代号随之换代，旧代的边与 ACK 全部作废、整库按新判据重算。
+pub(crate) const PREDICATE_VERSION: &str = "room-predicate-exact-mesh-v2";
+
 /// 面板 `.mesh` → 判定用三角网。**全仓只有这一处定义**（常驻 [`crate::room::resident::build_tri_mesh`]
 /// 与库行那条路 `PanelMeshes::from_rows` 都经它），两条路对同一块面板建出的网格逐位相同。
 /// 三步：① 顶点按 [`PANEL_WELD_STEP_MM`] 焊接（首见者留原坐标，按三角遍历序编号、未被引用的顶点不进来，
