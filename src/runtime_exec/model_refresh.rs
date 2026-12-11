@@ -311,9 +311,15 @@ impl ModelRefreshPolicy {
             })?;
         drop(generate_probe);
         // 房间计算复核（`room_audit`，默认关）：这批新生成的根交给后台判定器，用的就是生成写边的那台计算器；不等它。
-        if let Some(rooms) = task_rooms.as_ref() {
+        // mem 档的按需生成 / 整库生成不带计算器来（上面只在持久档冻），复核开着时单为复核冻一台——生成那头照旧。
+        let audit_rooms = task_rooms.clone().or_else(|| {
+            crate::options::room_audit()
+                .then(|| crate::room::edge_recompute::TaskRoomCalculator::freeze().frozen().cloned())
+                .flatten()
+        });
+        if let Some(rooms) = audit_rooms {
             crate::room::audit_ledger::submit(
-                rooms.clone(),
+                rooms,
                 dbnum,
                 persisted.visited_by_root.keys().copied().collect(),
             );
