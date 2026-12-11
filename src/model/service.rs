@@ -222,6 +222,28 @@ pub struct FrozenGeneration {
 /// the length of a wave and returned afterwards.  Only the checkout touches the
 pub(crate) type CachePool = Arc<std::sync::Mutex<Vec<CatalogueMeshCache>>>;
 
+/// 环境变量名：一次生成里各 worker 共用一张目录网格表（#550 D2）。
+pub const SHARED_CATALOGUE_CACHE_ENV: &str = "AIOS_MODEL_SHARED_CATALOGUE_CACHE";
+
+/// 一次生成用的缓存池。开了 [`SHARED_CATALOGUE_CACHE_ENV`]，池里预先放好额度那么多份同一张表的句柄
+/// （e3d-model 的 64 把分片读写锁，建体在锁外），统计各记各的；没开就是空池，每个 worker 自己建一份，与原来一样。
+pub(crate) fn catalogue_cache_pool() -> CachePool {
+    let shared = std::env::var(SHARED_CATALOGUE_CACHE_ENV)
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "on"));
+    catalogue_cache_pool_with(shared, crate::store_ops::concurrency::geometry_gate().quota())
+}
+
+pub(crate) fn catalogue_cache_pool_with(shared: bool, workers: usize) -> CachePool {
+    let pool = CachePool::default();
+    if shared {
+        let table = CatalogueMeshCache::default();
+        pool.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend((0..workers).map(|_| table.fork_shared()));
+    }
+    pool
+}
+
 pub(crate) fn checkout_cache(pool: &CachePool) -> CatalogueMeshCache {
     pool.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -913,7 +935,8 @@ impl E3dModelService {
         let root_budget = crate::options::model_regen_execution_group().max(1);
         let element_budget = crate::options::model_memory_slice_elements();
         // A production run is one catalogue reuse window: identical evaluated
-        let caches = CachePool::default();
+        let caches = catalogue_cache_pool();
+        let _census = crate::model::catalogue_census::CensusOnDrop::new(&caches, dbnum);
         let queue = Arc::new(RootQueue::new(
             roots,
             run_ahead(consumer, element_budget, root_budget),

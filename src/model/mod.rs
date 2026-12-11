@@ -12,6 +12,7 @@ pub mod historical_input;
 pub mod line_rows;
 /// 显示用粗精度网格（`lod1-v1/`，ADR-096）：按 L0 键命名的显示增强副本，标准图元按键预生成。
 pub mod mesh_lod1;
+pub(crate) mod catalogue_census;
 pub(crate) mod artifact;
 pub mod db_adapter;
 /// 算完就释放：生成闲下来之后放掉生成输入缓存、让分配器退页（方案 2026-12-01 的 D2 / D3）。
