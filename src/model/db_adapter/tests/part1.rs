@@ -323,7 +323,7 @@ fn an_initial_batch_is_insert_ignore_only() {
     let sql = render_records(&[baked_record()], WriteMode::Initial).expect("render");
     let world = sql_value(&transform_value(DMat4::IDENTITY));
     let expected = format!(
-        "INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},insts_flat:[{{geo_hash:'e3d_baked_v2_deadbeef'}}],model_sesno:42}}];\n"
+        "INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},model_sesno:42}}];\n"
     );
     assert_eq!(sql, expected.replace("];\n", "] RETURN NONE;\n"));
 }
@@ -586,7 +586,8 @@ async fn the_flat_fast_path_finds_all_three_inline_copies() {
         json!({"mins":[0.0,0.0,0.0],"maxs":[1.0,2.0,3.0]})
     );
     assert_eq!(row["world_trans_d"], transform_value(DMat4::IDENTITY));
-    assert_eq!(row["insts_flat"][0]["geo_hash"], json!("e3d_baked_v2_deadbeef"));
+    assert_eq!(row["booled_id"], json!("e3d_baked_v2_deadbeef"), "烘焙行的显示集就是 booled_id");
+    assert!(row["insts_flat"].is_null(), "烘焙行不再重复写 insts_flat: {row}");
     assert_eq!(row["owner_packed"], json!(packed_refno(RefNo::new(24383, 1))), "owner 从 anc[1] 还原，写入侧的祖先链顺序得对得上");
 }
 

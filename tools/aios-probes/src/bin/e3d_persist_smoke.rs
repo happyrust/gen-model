@@ -759,8 +759,12 @@ fn render_cost(
             entry.0 += statement.len() + 1;
             entry.1 += 1;
         }
+        // 行内盒与变换只量这两个值本身：三种行（正体 / 烘焙 / 管身）在 `world_trans_d` 之后接的字段各不相同。
+        // 变换值 `{translation:[..],rotation:[..],scale:[..]}` 不嵌套对象，第一个 `}` 就是它的结尾（`span` 不含它，补 1）。
+        let boxes = span(&sql, ",aabb_d:", ",world_trans_d:");
+        let trans = span(&sql, ",world_trans_d:", "}");
         for (into, one) in [
-            (&mut flat, span(&sql, ",aabb_d:", ",insts_flat:")),
+            (&mut flat, (boxes.0 + trans.0 + trans.1, boxes.1)),
             (&mut insts, span(&sql, ",insts_flat:", ",model_sesno:")),
             (&mut anc, span(&sql, ",anc:[", "]")),
         ] {
@@ -838,7 +842,7 @@ async fn read_back(dbnum: u32) -> anyhow::Result<()> {
         .query(format!(
             "RETURN array::len((SELECT VALUE id FROM inst_relate WHERE dbnum={dbnum} AND model_sesno != NONE));\
              RETURN array::len((SELECT VALUE id FROM tubi_relate WHERE dbnum={dbnum} AND model_sesno != NONE));\
-             RETURN array::len((SELECT VALUE id FROM inst_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE AND insts_flat != NONE));\
+             RETURN array::len((SELECT VALUE id FROM inst_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE AND (insts_flat != NONE OR booled_id != NONE)));\
              RETURN array::len((SELECT VALUE id FROM geo_relate WHERE transform != NONE));\
              RETURN array::len((SELECT VALUE id FROM inst_geo));\
              RETURN array::len((SELECT VALUE id FROM tubi_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE));"
@@ -854,7 +858,7 @@ async fn read_back(dbnum: u32) -> anyhow::Result<()> {
         "READBACK inst_relate={inst} tubi_relate={tubi} 平表三件齐活={flat_ready} 管身盒与变换齐活={tubi_ready} geo_relate带本地变换={edges} inst_geo={meshes}"
     );
     anyhow::ensure!(inst > 0 || tubi > 0, "落库之后一行都查不到");
-    anyhow::ensure!(flat_ready == inst, "有 {} 行缺行内盒 / 变换 / insts_flat，读端看不见它们", inst - flat_ready);
+    anyhow::ensure!(flat_ready == inst, "有 {} 行缺行内盒 / 变换 / 显示集（insts_flat 或 booled_id），读端看不见它们", inst - flat_ready);
     anyhow::ensure!(tubi_ready == tubi, "有 {} 条管身行缺行内盒 / 变换，读端看不见它们", tubi - tubi_ready);
     Ok(())
 }

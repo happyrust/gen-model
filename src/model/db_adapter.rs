@@ -1945,7 +1945,8 @@ fn collect_record(
     // 世界盒与世界变换只以值字段写在关系行上（`aabb_d` / `world_trans_d`），不再单开
     // `aabb:<记录 id>` / `trans:<记录 id>` 行；表 `aabb` 只剩按 mesh 去重的网格本地盒。
     // Plant UI 的平表快路（`query_insts_flat`）读的是 `inst_relate` 行上的这两个字段：
-    // 三件（`aabb_d` / `world_trans_d` / `insts_flat`）齐活的行零解引用零子查询直接成型，
+    // 三件（`aabb_d` / `world_trans_d` / 显示集）齐活的行零解引用零子查询直接成型。显示集在正体行上是
+    // `insts_flat`；烘焙行只写 `booled_id`——读端按 booled 优先（Plant UI `flat_display`），同一个网格键不写两遍。
     let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}");
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
@@ -1998,7 +1999,7 @@ fn collect_record(
         }
         ProjectedShape::Baked => {
             batch.inst_relate.push(format!(
-                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},{flat_copies},insts_flat:[{{geo_hash:{mesh_id_sql}}}],model_sesno:{source_sesno}}}"
+                "{{id:type::thing('inst_relate',{id_sql}),in:type::thing('pe',{source_id_sql}),booled_id:{mesh_id_sql},booled:true,bad_bool:false,solid:true,generic:{noun},dbnum:{dbnum},anc:{anc},{flat_copies},model_sesno:{source_sesno}}}"
             ));
         }
     }
@@ -2254,13 +2255,6 @@ fn collect_bound_record(
                 ("anc", anc),
                 ("aabb_d", world_bounds),
                 ("world_trans_d", world_transform),
-                (
-                    "insts_flat",
-                    SurValue::Array(SurArray::from(vec![sur_object([(
-                        "geo_hash",
-                        SurValue::from(mesh_id.to_owned()),
-                    )])])),
-                ),
                 ("model_sesno", source_sesno),
             ]));
         }
