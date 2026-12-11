@@ -789,7 +789,7 @@ if ($existing) {
             New-Item -ItemType Directory -Force $dataDir | Out-Null
             # 与 Start-Surreal.ps1 同一条：fork 默认的响应缓冲在 Windows 上给每次顺序 RPC 加 ~15 ms。
             if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) { $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '2147483648' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
             if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
             if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
             if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }
@@ -922,7 +922,7 @@ if ($ver -notmatch '(\d+)\.(\d+)\.(\d+)' -or [int]$Matches[1] -ne 2) {
 if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
     $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
 }
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '2147483648' }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
 if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
 if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
 if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }

@@ -30,10 +30,13 @@ port = 8009                   # 【必填】
 # user = "root"               # 可选：写入后端/rs-server DbOption.toml 的 v_user（不填照模板）
 # password = "root"           # 可选：写入后端/rs-server DbOption.toml 的 v_password（不填照模板）
 # data_dir = "data/surreal"   # 缺省 data/surreal：数据放哪
+# memory_limit_mb = 2048      # 缺省 2048：数据库进程内存硬上限（MB），超了申请内存会失败而不是吃光整台机器；
+#                             # 0 = 不设。Windows 用 Job 对象，Linux 用 systemd scope 的 MemoryMax（没有 systemd 时只警告不设）
 
 # [database.env]                # 额外传给 surreal.exe 的环境变量（入口缺省已设 RocksDB 上限：
-#                               # Block Cache 2 GiB = 2147483648、Write Buffer 64 MiB、Max Open Files 256，可在此覆写）
-# SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = "2147483648"
+#                               # Block Cache 1 GiB = 1073741824、Write Buffer 64 MiB × 4、Max Open Files 256，可在此覆写；
+#                               # 调大 Block Cache 记得同步调大 memory_limit_mb）
+# SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = "1073741824"
 
 # ───────────── 后端（aios-database） ─────────────
 [backend]

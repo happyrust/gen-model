@@ -341,17 +341,18 @@ Test '每个服务的环境变量由入口给定：不带调用方的，口令�
         $database = Get-ServiceSpec $cfg 'database'
         Assert-Equal 'start --no-banner --bind 127.0.0.1:51009 rocksdb:surreal' ($database.Args -join ' ') '数据库的启动参数'
         Assert-Equal @('SURREAL_USER', 'SURREAL_PASS') @($database.SecretNames) '数据库的账号口令是起的时候才读的两项'
-        Assert-Equal '2147483648' $database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '数据库缺省设 2 GiB RocksDB Block Cache'
+        Assert-Equal '1073741824' $database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '数据库缺省设 1 GiB RocksDB Block Cache'
+        Assert-Equal 2048 $database.MemoryLimitMb '数据库缺省内存硬上限 2048 MB'
         Assert-Equal '67108864' $database.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '数据库缺省设 64 MiB Write Buffer'
         Assert-Equal '4' $database.Env['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] '数据库缺省限制 Write Buffer 个数为 4'
         Assert-Equal '256' $database.Env['SURREAL_ROCKSDB_MAX_OPEN_FILES'] '数据库缺省限制最大打开文件数为 256'
         Assert-Equal 'true' $database.Env['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] '数据库缺省开启后台 flush'
 
-        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = `"1073741824`"`r`n"
+        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = `"536870912`"`r`n"
         Set-Content -LiteralPath $env0.Config -Value $cfgOverrideText -Encoding UTF8
         $cfgOverride = Get-StackConfig $env0.Config
         $dbOverride = Get-ServiceSpec $cfgOverride 'database'
-        Assert-Equal '1073741824' $dbOverride.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '[database.env] 可覆写 RocksDB Block Cache 上限'
+        Assert-Equal '536870912' $dbOverride.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '[database.env] 可覆写 RocksDB Block Cache 上限'
     } finally {
         [Environment]::SetEnvironmentVariable('STACK_TEST_LEAK', $old)
     }

@@ -119,6 +119,8 @@ bad_config 'E3D 版本不认识' 's/e3d31/e3d99/' 'e3d_version 只能是 e3d31 �
 bad_config '开着 rs-server 但缺必填项' 's/^enabled = false/enabled = true/' '配置里缺 [rs_server] exe'
 bad_config '前端不是 nginx' 's/^kind = "nginx"/kind = "vite-dev"/' '只支持 [frontend] kind = "nginx"'
 bad_config '值没加引号' 's/^name = "P"/name = P/' '配置第 3 行：'
+bad_config '数据库内存上限写成负数' 's/^port = 8009/port = 8009\nmemory_limit_mb = -1/' 'memory_limit_mb'
+bad_config '数据库内存上限写成字符串' 's/^port = 8009/port = 8009\nmemory_limit_mb = "2G"/' 'memory_limit_mb'
 
 # 能读过的配置：doctor 走到预检，程序不在，逐条报，退出码 2。入口先找运行目录里的 bin/jq，这里放一个。
 mkdir -p "$WORK/bin"; ln -s "$JQ_FOR_TEST" "$WORK/bin/jq"

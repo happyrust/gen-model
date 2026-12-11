@@ -23,7 +23,7 @@
 
 | 编号 | 决策项 | 选定方案 |
 |---|---|---|
-| Q1 | `surreal.exe` 默认 `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE` | 固定默认 `2 GiB`（`2147483648`），给大项目留足读缓存，稳态约 2.5 至 3.5 GB；`stack.toml` 的 `[database.env]` 仍可覆写 |
+| Q1 | `surreal.exe` 默认 `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE` | 固定默认 `1 GiB`（`1073741824`），加上写缓冲 256 MiB 约 1.3 至 1.5 GB，装进每站点 `[database] memory_limit_mb = 2048` 的硬上限（同一台服务器要跑多个站点）；`stack.toml` 的 `[database.env]` 仍可覆写 |
 | Q2 | `aios-database` 默认阈值落位 | 同步收紧代码默认与 `DbOption.factory.toml`（`model_generation_input_max_dbnums = 2`、`model_element_cache_max_entries = 100_000`、`model_overlay_max_roots = 10_000`、`AIOS_MODEL_IDLE_OVERLAY_ROOTS = 2000`、`sync_chunk_size = 10_000`） |
 | Q3 | `mimalloc` 全局分配器替换（Phase 4） | 纳入本轮作为 Phase 4（先完成 Phase 1 至 3 并记录实测，确认剩余堆碎片大于 300 MB 后合入独立 PR） |
 | Q4 | `vendor/e3d-model` 协同修改 | 同步联动修改 `vendor/e3d-model`，公开 `CatalogueMeshCache::fork_shared()`、`csg::memo::forget()` 与 `clear_world_matrix_cache()` |
@@ -34,7 +34,7 @@
 
 | 验收指标 | 当前基线 | 目标上限 | 对应阶段 |
 |---|---|---|---|
-| `surreal.exe` 初始化完成空闲 60 秒后私有内存 | 9,972.2 MB（实测） | <= 3.5 GB（2 GiB Block Cache 档，推断） | Phase 1 |
+| `surreal.exe` 初始化完成空闲 60 秒后私有内存 | 9,972.2 MB（实测） | <= 2 GB（1 GiB Block Cache 档，`memory_limit_mb = 2048` 硬上限兜底） | Phase 1 |
 | `aios-database.exe` 初始化完成空闲 60 秒后私有内存 | 3,322.3 MB（实测） | <= 1.2 GB（Phase 1 至 3），<= 0.8 GB（含 Phase 4） | Phase 2 至 4 |
 | 正确性不变量 | 基准线 | 初始化与增量产物逐字不变，未落盘 overlay 根一条不丢，`READBACK` 与房间边逐边一致 | 全阶段 |
 | 可观测性 | 仅覆盖 overlay、element_cache、historical | `/health.model_cache` 覆盖全部百 MB 级常驻结构与进程内存读数 | Phase 0 |
@@ -80,12 +80,13 @@
    - `scripts/stack/tests/generate.tests.ps1`
 2. **具体改动**
    - 在生成 `database` 服务启动环境表时注入以下默认环境变量，并保持 `stack.toml` 的 `[database.env]` 优先级更高（用户显式配置覆盖默认）：
-     - `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE`：`2147483648`（2 GiB）。
+     - `SURREAL_ROCKSDB_BLOCK_CACHE_SIZE`：`1073741824`（1 GiB）。
      - `SURREAL_ROCKSDB_WRITE_BUFFER_SIZE`：`67108864`（64 MiB）。
      - `SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER`：`4`（写缓冲上限 256 MiB）。
      - `SURREAL_ROCKSDB_MAX_OPEN_FILES`：`256`（限制 SSTable 常驻索引与布隆过滤器内存）。
      - `SURREAL_ROCKSDB_BACKGROUND_FLUSH`：`true`。
    - 保留已有的 `SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0`。
+   - 数据库进程另设内存硬上限 `[database] memory_limit_mb`（缺省 2048，0 = 不设）：Windows 由 `__spawn` 进程把自己放进带 `JOB_OBJECT_LIMIT_PROCESS_MEMORY` 的 Job、子进程继承；Linux 用 `systemd-run --scope -p MemoryMax=`，无 systemd 时警告并不设。发布包自带的 `Start-AMS` / `Start-Surreal` 只降缓存、不设硬上限。
    - 移除或下调 `scripts/stack/stack.ps1` 第 2259 行的 `RUST_MIN_STACK=134217728`（`crates/aios-server/src/main.rs` 与 `src/fast_model/concurrency.rs` 已对全局 Rayon 池、Tokio 运行时与 `geometry-cpu-N` 私有池显式设定 `64 MiB` 栈，避免普通 I/O 线程池也按 128 MiB 保留栈空间）。
 3. **验证方法**
    - 执行 PowerShell 脚本测试 `scripts/stack/tests/generate.tests.ps1` 与 `scripts/stack/tests/release.tests.ps1`。
