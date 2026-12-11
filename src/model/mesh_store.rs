@@ -372,8 +372,9 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
     }
 }
 
-/// 写 `.mesh` 的后台线程数。共享的 `meshes` 目录锁让 16 路并发写把总耗时放大 9 倍，2 路已接近吞吐上限。
-const MESH_WRITER_THREADS: usize = 2;
+/// 写 `.mesh` 的后台线程数。共享的 `meshes` 目录锁让 16 路并发写把总耗时放大 9 倍；同一目录 19,071 个
+/// 5 KB 文件（创建 + 写 + fsync + 不覆盖改名）实测 1 / 2 / 4 / 8 路墙钟 12.3 / 7.9 / 6.4 / 6.4 s——4 路到顶。
+const MESH_WRITER_THREADS: usize = 4;
 
 /// 交给写盘池的一份 `.mesh`：[`await_mesh_tickets`] 等到它刷过盘、按内容 id 发布了才放行。
 /// 同一路径同一时刻只有一个写盘任务；后到的票据共享它的结果，领头的报实况，跟随的报 `Reused`。
