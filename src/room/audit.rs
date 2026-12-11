@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use crate::room::predicate::point_inside_panel;
 
 /// 元素与一块房间面板的几何关系。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Relation {
     /// 元素网格完全在房间实体内。
     Contained,
@@ -110,6 +110,194 @@ pub fn overlap_by_volume(
         intersection_mm3: shared.volume(),
         element_mm3: part.volume(),
     })
+}
+
+/// 生产判据对一对（元素，面板）的结论与判定器对不对得上。按**整块面板**定（一块面板可能有几片网格），
+/// 每片网格各一行，同面板的行同一个类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub enum AuditClass {
+    Agree,
+    /// 判定器说是成员，生产没写边。
+    FalseNegative,
+    /// 生产写了边，判定器说不相交。
+    FalsePositive,
+    /// 判定器判不了（面板不闭合、网格对不受支持、元素网格建不成三角网）。
+    Undecidable,
+    /// 生产按 8/8 角点当完全包含，体积求交却不到 0.999。
+    StrengthDistorted,
+}
+
+/// 判定器对一片面板网格的结论。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PieceVerdict {
+    pub relation: Relation,
+    pub closed: bool,
+    pub overlap_fraction: Option<f64>,
+    pub overlap_error: Option<String>,
+}
+
+/// 一件几何对着生产粗筛给出的一片候选面板网格。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AuditRow {
+    pub element: String,
+    pub label: String,
+    pub panel: String,
+    pub piece: usize,
+    pub room_num: String,
+    /// 生产对这块面板写的边的 `inside_count`；不写边是 `None`。
+    pub production: Option<u8>,
+    pub relation: Relation,
+    pub panel_closed: bool,
+    pub overlap_fraction: Option<f64>,
+    pub overlap_error: Option<String>,
+    pub class: AuditClass,
+}
+
+/// 一件几何复核不下去（网格读不出、世界盒不可用、面板网格不全）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecordFailure {
+    pub label: String,
+    pub error: String,
+}
+
+#[derive(Debug, Default)]
+pub struct AuditReport {
+    pub records: usize,
+    pub rows: Vec<AuditRow>,
+    pub failures: Vec<RecordFailure>,
+}
+
+impl AuditReport {
+    pub fn class_counts(&self) -> std::collections::BTreeMap<AuditClass, usize> {
+        let mut counts = std::collections::BTreeMap::new();
+        for row in &self.rows {
+            *counts.entry(row.class).or_default() += 1;
+        }
+        counts
+    }
+
+    /// 出现过的不闭合面板网格：`(面板, 片号)`。
+    pub fn open_panels(&self) -> std::collections::BTreeSet<(String, usize)> {
+        self.rows
+            .iter()
+            .filter(|row| !row.panel_closed)
+            .map(|row| (row.panel.clone(), row.piece))
+            .collect()
+    }
+}
+
+pub(crate) fn judge_piece(
+    panel: &TriMesh,
+    element: Option<&TriMesh>,
+    element_mesh: &PlantMesh,
+    element_to_world: DMat4,
+) -> PieceVerdict {
+    let relation = match element {
+        Some(element) => relation_by_surfaces(panel, element),
+        None => Relation::Undecidable("element mesh does not build a trimesh".into()),
+    };
+    let (overlap_fraction, overlap_error) =
+        match overlap_by_volume(&plant_mesh_of(panel), DMat4::IDENTITY, element_mesh, element_to_world) {
+            Ok(overlap) => match overlap.fraction() {
+                Some(fraction) => (Some(fraction), None),
+                None => (None, Some("element volume is zero".into())),
+            },
+            Err(error) => (None, Some(format!("{error:#}"))),
+        };
+    PieceVerdict { relation, closed: is_closed(panel), overlap_fraction, overlap_error }
+}
+
+/// 世界坐标的面板三角网折回 `PlantMesh`（配单位变换喂给体积求交）。
+fn plant_mesh_of(mesh: &TriMesh) -> PlantMesh {
+    let mut plant = PlantMesh {
+        indices: mesh.indices().iter().flatten().copied().collect(),
+        vertices: mesh.vertices().iter().map(|p| glam::Vec3::new(p.x, p.y, p.z)).collect(),
+        normals: Vec::new(),
+        wire_vertices: Vec::new(),
+        aabb: None,
+    };
+    plant.aabb = plant.cal_aabb();
+    plant
+}
+
+/// 整块面板的类：任一片是成员即成员；全部不相交才不相交；其余判不了。
+pub fn classify(production: Option<u8>, pieces: &[PieceVerdict]) -> AuditClass {
+    let member = if pieces.iter().any(|p| p.relation.is_member() == Some(true)) {
+        Some(true)
+    } else if pieces.iter().all(|p| p.relation.is_member() == Some(false)) {
+        Some(false)
+    } else {
+        None
+    };
+    let fraction = pieces
+        .iter()
+        .map(|p| p.overlap_fraction)
+        .sum::<Option<f64>>()
+        .map(|sum| sum.min(1.0));
+    match (member, production) {
+        (None, _) => AuditClass::Undecidable,
+        (Some(true), None) => AuditClass::FalseNegative,
+        (Some(false), Some(_)) => AuditClass::FalsePositive,
+        (Some(true), Some(8)) if fraction.is_some_and(|f| f < 0.999) => AuditClass::StrengthDistorted,
+        _ => AuditClass::Agree,
+    }
+}
+
+pub(crate) fn rows_for_panel(
+    head: (&str, &str, &str, &str),
+    production: Option<u8>,
+    pieces: Vec<PieceVerdict>,
+) -> Vec<AuditRow> {
+    let (element, label, panel, room_num) = head;
+    let class = classify(production, &pieces);
+    pieces
+        .into_iter()
+        .enumerate()
+        .map(|(piece, verdict)| AuditRow {
+            element: element.to_string(),
+            label: label.to_string(),
+            panel: panel.to_string(),
+            piece,
+            room_num: room_num.to_string(),
+            production,
+            relation: verdict.relation,
+            panel_closed: verdict.closed,
+            overlap_fraction: verdict.overlap_fraction,
+            overlap_error: verdict.overlap_error,
+            class,
+        })
+        .collect()
+}
+
+/// 复核一批投影记录：逐件按生产粗筛取候选面板，生产判据与判定器并排出行。元素网格从计算器的网格目录读
+/// `{mesh_id}.mesh`，只在有候选面板时读。只读，不写边。
+pub fn audit_records(
+    calculator: &crate::room::model::MemoryRoomCalculator,
+    records: &[crate::model::memory_store::ProjectedGeometry],
+) -> AuditReport {
+    use crate::room::model::RoomInput;
+    use rayon::prelude::*;
+
+    let mesh_dir = calculator.mesh_dir();
+    let outcomes: Vec<Result<Vec<AuditRow>, RecordFailure>> = records
+        .par_iter()
+        .map(|record| {
+            calculator
+                .audit_record(record, || {
+                    let path = mesh_dir.join(format!("{}.mesh", record.mesh_id()));
+                    PlantMesh::des_mesh_file(&path).map_err(|error| anyhow!("{}: {error}", path.display()))
+                })
+                .map_err(|error| RecordFailure { label: record.label(), error: format!("{error:#}") })
+        })
+        .collect();
+    let mut report = AuditReport { records: records.len(), ..Default::default() };
+    for outcome in outcomes {
+        match outcome {
+            Ok(rows) => report.rows.extend(rows),
+            Err(failure) => report.failures.push(failure),
+        }
+    }
+    report
 }
 
 #[cfg(test)]

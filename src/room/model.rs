@@ -1776,6 +1776,100 @@ impl MemoryRoomCalculator {
     }
 }
 
+/// 复核（只读，[`crate::room::audit`]）：一件几何对着生产粗筛的每片候选面板网格，生产判据怎么说、判定器怎么说。
+impl MemoryRoomCalculator {
+    pub(crate) fn mesh_dir(&self) -> &Path {
+        self.panels.mesh_dir()
+    }
+
+    /// `production` 就是 [`Self::edges_for_record`] 对这块面板写的那条边（未与同构件的其它实例合并）。
+    /// 元素网格只在有候选面板时取。构件本身是房间面板时与生产一样不判，没有行。
+    pub(crate) fn audit_record<G: RoomInput>(
+        &self,
+        record: &G,
+        element_mesh: impl FnOnce() -> anyhow::Result<PlantMesh>,
+    ) -> anyhow::Result<Vec<crate::room::audit::AuditRow>> {
+        let element = record.element();
+        if self.room_panels().contains(&element) {
+            return Ok(Vec::new());
+        }
+        let [mins, maxs] = record.world_bounds();
+        let bounds = Aabb::new(mins.into(), maxs.into());
+        anyhow::ensure!(aabb_is_usable(&bounds), "invalid room input bounds: {}", record.label());
+        let slots = self.panels.candidate_slots(&bounds);
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+        let element_mesh = element_mesh()?;
+        let mesh_to_world = record.mesh_to_world();
+        let production: HashMap<RefnoEnum, u8> = self
+            .edges_for_record(record, || world_points_of(&element_mesh, mesh_to_world))?
+            .into_iter()
+            .map(|edge| (edge.panel, edge.member.inside_count))
+            .collect();
+        let element_tri = crate::room::predicate::panel_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
+        let (element_name, label) = (element.to_string(), record.label());
+        let mut rows = Vec::new();
+        for slot in slots {
+            let candidate = self.panels.entry(slot);
+            let pieces = self
+                .panels
+                .meshes(candidate)
+                .tri_meshes
+                .iter()
+                .map(|piece| {
+                    crate::room::audit::judge_piece(piece, element_tri.as_ref(), &element_mesh, mesh_to_world)
+                })
+                .collect();
+            rows.extend(crate::room::audit::rows_for_panel(
+                (&element_name, &label, &candidate.panel.to_string(), &candidate.room_num),
+                production.get(&candidate.panel).copied(),
+                pieces,
+            ));
+        }
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::room::audit::{AuditClass, Relation};
+
+    /// F1 穿房直管：盒角全在房外，生产不写边；判定器说表面相交——复核必须把它点成漏判。
+    #[test]
+    fn a_pipe_through_the_room_is_reported_as_a_false_negative() {
+        let panel: RefnoEnum = "7000_1".into();
+        let map = RoomPanelMap {
+            rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R1".into(), panels: vec![panel] }],
+            all_panels: HashSet::from([panel]),
+        };
+        let calc = MemoryRoomCalculator::from_memory_panels(
+            map,
+            [(panel, box_mesh_for_test(Vec3::ZERO, Vec3::splat(1000.0)), Mat4::IDENTITY)],
+        )
+        .unwrap();
+        let pipe = box_mesh_for_test(Vec3::new(-500.0, 450.0, 450.0), Vec3::new(1500.0, 550.0, 550.0));
+        let input = BakedRoomInput {
+            element: "8000_10".into(),
+            label: "pipe".into(),
+            world_bounds: [[-500.0, 450.0, 450.0], [1500.0, 550.0, 550.0]],
+            mesh_id: "pipe".into(),
+            mesh_to_world: DMat4::IDENTITY,
+        };
+        let rows = calc.audit_record(&input, || Ok(pipe.clone())).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = &rows[0];
+        assert_eq!(row.panel, panel.to_string());
+        assert_eq!(row.room_num, "R1");
+        assert_eq!(row.production, None);
+        assert_eq!(row.relation, Relation::Intersecting);
+        assert!(row.panel_closed);
+        assert!((row.overlap_fraction.unwrap() - 0.5).abs() < 1e-6, "{row:?}");
+        assert_eq!(row.class, AuditClass::FalseNegative);
+    }
+}
+
 impl ElementRoomEdge {
     /// 进根回执的 wire 形（[`crate::model::memory_store::CarriedRoomEdge`]）。
     pub(crate) fn to_carried(&self) -> crate::model::memory_store::CarriedRoomEdge {
