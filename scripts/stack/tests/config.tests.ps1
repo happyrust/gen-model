@@ -192,7 +192,8 @@ port = 51098
 template_dir = "rs-server"
 plat_url = "  http://plat.example.invalid:8080/  "
 plat_ukey = "ukey-sample-token"
-puhua_database_ip = "10.0.0.10:3306"
+puhua_database_ip = "10.0.0.10"
+puhua_database_port = "3306"
 puhua_database_user = "phuser"
 puhua_database_password = "phpass-sample"
 mysql_ip = "10.0.0.11"
@@ -203,7 +204,8 @@ mysql_password = "mypass-sample"
     $cfg = Get-StackConfig (New-TestConfig $text)
     Assert-Equal 'http://plat.example.invalid:8080' $cfg.RsServer.PlatUrl 'plat_url 去首尾空白与末尾斜杠'
     Assert-Equal 'ukey-sample-token' $cfg.RsServer.PlatUkey 'plat_ukey 原样保留'
-    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp 'puhua_database_ip'
+    Assert-Equal '10.0.0.10' $cfg.RsServer.PuhuaDatabaseIp 'puhua_database_ip'
+    Assert-Equal '3306' $cfg.RsServer.PuhuaDatabasePort 'puhua_database_port'
     Assert-Equal 'phuser' $cfg.RsServer.PuhuaDatabaseUser 'puhua_database_user'
     Assert-Equal 'phpass-sample' $cfg.RsServer.PuhuaDatabasePassword 'puhua_database_password'
     Assert-Equal '10.0.0.11' $cfg.RsServer.MysqlIp 'mysql_ip'

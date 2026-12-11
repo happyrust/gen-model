@@ -4265,6 +4265,7 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                     "rs_plat_url": u.rs_plat_url,
                     "rs_plat_ukey_updated": u.rs_plat_ukey.as_deref().is_some_and(|p| !p.is_empty()),
                     "rs_puhua_database_ip": u.rs_puhua_database_ip,
+                    "rs_puhua_database_port": u.rs_puhua_database_port,
                     "rs_puhua_database_user": u.rs_puhua_database_user,
                     "rs_puhua_database_password_updated": u.rs_puhua_database_password.as_deref().is_some_and(|p| !p.is_empty()),
                     "rs_mysql_ip": u.rs_mysql_ip,

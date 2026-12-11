@@ -68,7 +68,7 @@ function open() {
 const formOf = (o?: Partial<ConfigForm>): ConfigForm => ({
   e3d_root: 'D:/AVEVA', name: 'PLANT-B', dir: '', code: '2002', version: 'e3d31', mdb: 'ALL', db_host: '127.0.0.1', db_user: 'root', db_pass: '',
   port_db: '8109', port_be: '8122', port_rs: '9198',
-  rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+  rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_port: '', rs_puhua_user: '', rs_puhua_pass: '',
   rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
   port_fe: '3200', loopback: 'false', ...o
 });
@@ -554,7 +554,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
       rs_server: {
         plat_url: 'http://10.0.0.10:8080',
         plat_ukey_set: true,
-        puhua_database_ip: '10.0.0.10:3306',
+        puhua_database_ip: '10.0.0.10',
+        puhua_database_port: '3306',
         puhua_database_user: 'phuser',
         puhua_database_password_set: true,
         mysql_ip: '10.0.0.11',
@@ -567,7 +568,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     await cfg.loadConfig();
     expect(cfg.fill.rs_plat_url).toBe('http://10.0.0.10:8080');
     expect(cfg.fill.rs_plat_ukey).toBe('');
-    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10:3306');
+    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10');
+    expect(cfg.fill.rs_puhua_port).toBe('3306');
     expect(cfg.fill.rs_puhua_user).toBe('phuser');
     expect(cfg.fill.rs_puhua_pass).toBe('');
     expect(cfg.fill.rs_mysql_ip).toBe('10.0.0.11');
@@ -579,6 +581,14 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     expect(cfg.rsMysqlPassPlaceholder).toBe('输入 MySQL 密码');
   });
 
+  it('loadConfig 兼容旧后端把端口写在地址里：拆成两栏回填', async () => {
+    const { cfg } = open();
+    script['GET /v1/config'] = { rs_server: { puhua_database_ip: '10.0.0.10:3306' } };
+    await cfg.loadConfig();
+    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10');
+    expect(cfg.fill.rs_puhua_port).toBe('3306');
+  });
+
   it('saveConfigOnly 提交 rs_server 字段：非密字段照传，留空密钥不带，非空密钥才带', async () => {
     const ctx = open();
     ctx.fleet.agentInfo = { schema: 1, caps: [] };
@@ -588,7 +598,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
 
     ctx.cfg.registerForm(() => formOf({
       rs_plat_url: 'http://10.0.0.10:8080',
-      rs_puhua_ip: '10.0.0.10:3306',
+      rs_puhua_ip: '10.0.0.10',
+      rs_puhua_port: '3306',
       rs_puhua_user: 'phuser',
       rs_mysql_ip: '10.0.0.11',
       rs_mysql_port: '3307',
@@ -597,7 +608,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     await ctx.cfg.saveConfigOnly();
     await settle();
     expect(sent.rs_plat_url).toBe('http://10.0.0.10:8080');
-    expect(sent.rs_puhua_database_ip).toBe('10.0.0.10:3306');
+    expect(sent.rs_puhua_database_ip).toBe('10.0.0.10');
+    expect(sent.rs_puhua_database_port).toBe('3306');
     expect('rs_plat_ukey' in sent).toBe(false);
     expect('rs_puhua_database_password' in sent).toBe(false);
     expect('rs_mysql_password' in sent).toBe(false);
@@ -620,6 +632,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     ctx.fleet.agentInfo = { schema: 1, caps: [] };
     for (const patch of [
       { rs_plat_url: '10.0.0.10:8080' },
+      { rs_puhua_ip: '10.0.0.10:3306' },
+      { rs_puhua_port: '70000' },
       { rs_mysql_port: '70000' },
       { rs_mysql_ip: '10.0.0.11:3306' }
     ]) {

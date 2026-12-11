@@ -99,6 +99,12 @@ const IMPACT_RS_PUHUA_IP: ImpactSpec = ImpactSpec {
     group: "rs_server",
     services: &[SvcName::RsServer],
 };
+const IMPACT_RS_PUHUA_PORT: ImpactSpec = ImpactSpec {
+    key: "rs_server.puhua_database_port",
+    label: "普华材料库端口",
+    group: "rs_server",
+    services: &[SvcName::RsServer],
+};
 const IMPACT_RS_PUHUA_USER: ImpactSpec = ImpactSpec {
     key: "rs_server.puhua_database_user",
     label: "普华材料库用户名",
@@ -281,6 +287,14 @@ pub fn plan_config_apply(
         .map(str::to_string)
         .unwrap_or_else(|| cur_puhua_ip.clone());
 
+    let cur_puhua_port = current.rs_server.puhua_database_port.trim().to_string();
+    let next_puhua_port = req
+        .rs_puhua_database_port
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string)
+        .unwrap_or_else(|| cur_puhua_port.clone());
+
     let cur_puhua_user = current.rs_server.puhua_database_user.trim().to_string();
     let next_puhua_user = req
         .rs_puhua_database_user
@@ -327,6 +341,7 @@ pub fn plan_config_apply(
         rs_plat_url: req.rs_plat_url.clone(),
         rs_plat_ukey: req.rs_plat_ukey.clone(),
         rs_puhua_database_ip: req.rs_puhua_database_ip.clone(),
+        rs_puhua_database_port: req.rs_puhua_database_port.clone(),
         rs_puhua_database_user: req.rs_puhua_database_user.clone(),
         rs_puhua_database_password: req.rs_puhua_database_password.clone(),
         rs_mysql_ip: req.rs_mysql_ip.clone(),
@@ -385,6 +400,10 @@ pub fn plan_config_apply(
     }
     if next_puhua_ip != cur_puhua_ip {
         record_change(&mut changed_fields, &mut affected_set, IMPACT_RS_PUHUA_IP);
+        services_or_listen_or_rs_changed = true;
+    }
+    if next_puhua_port != cur_puhua_port {
+        record_change(&mut changed_fields, &mut affected_set, IMPACT_RS_PUHUA_PORT);
         services_or_listen_or_rs_changed = true;
     }
     if next_puhua_user != cur_puhua_user {
@@ -1291,7 +1310,8 @@ mod tests {
             rs_server: RsServerConfigSummary {
                 plat_url: "http://10.0.0.10:8080".into(),
                 plat_ukey_set: true,
-                puhua_database_ip: "10.0.0.10:3306".into(),
+                puhua_database_ip: "10.0.0.10".into(),
+                puhua_database_port: "3306".into(),
                 puhua_database_user: "ph".into(),
                 puhua_database_password_set: true,
                 mysql_ip: "10.0.0.11".into(),

@@ -39,6 +39,7 @@ export interface ConfigForm {
   rs_plat_url: string;
   rs_plat_ukey: string;
   rs_puhua_ip: string;
+  rs_puhua_port: string;
   rs_puhua_user: string;
   rs_puhua_pass: string;
   rs_mysql_ip: string;
@@ -66,6 +67,19 @@ export interface GroupState {
 }
 
 const DEFAULT_VERSIONS = ['e3d31', 'e3d210'];
+/** 旧版本把端口写在地址里（`10.0.0.10:3306`），新版本是地址、端口两栏；读的时候拆开兜底 */
+function splitPuhuaHostPort(host: string, port: string): { host: string; port: string } {
+  const h = host.trim();
+  if (port || !h) return { host: h, port: String(port || '').trim() };
+  const ipv6 = h.startsWith('[');
+  const end = ipv6 ? h.lastIndexOf(']') : h.lastIndexOf(':');
+  if (end < 0) return { host: h, port: '' };
+  const head = h.slice(0, ipv6 ? end + 1 : end).trim();
+  const tail = h.slice(end + 1).replace(/^:/, '').trim();
+  const n = Number(tail);
+  if (!/^\d+$/.test(tail) || !Number.isInteger(n) || n < 1 || n > 65535) return { host: h, port: '' };
+  return { host: head, port: tail };
+}
 const NAME_LOCK_NOTE = '站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。';
 const SVC_TITLES: Record<string, string> = { database: '数据库', backend: '后端', rs_server: 'rs-server', frontend: '前端' };
 const svcTitle = (s: string): string => SVC_TITLES[s] || s;
@@ -78,7 +92,7 @@ export const useConfigStore = defineStore('config', () => {
   const fill = ref<ConfigFill>({
     seq: 0, e3d_root: '', name: '', dir: '', code: '', version: '', mdb: '',
     db_host: '', db_user: '', db_pass: '', port_db: '', port_be: '', port_rs: '',
-    rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+    rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_port: '', rs_puhua_user: '', rs_puhua_pass: '',
     rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
     port_fe: '', loopback: 'false'
   });
@@ -199,6 +213,7 @@ export const useConfigStore = defineStore('config', () => {
       for (const s of res.services || []) svcs[s.name] = s.port;
       const db = res.database || {};
       const rs = res.rs_server || {};
+      const puhua = splitPuhuaHostPort(rs.puhua_database_ip || '', rs.puhua_database_port || '');
       const version = String(p.e3d_version || 'e3d31');
       if (version && !versions.value.includes(version)) versions.value = versions.value.concat(version);
       fill.value = {
@@ -217,7 +232,8 @@ export const useConfigStore = defineStore('config', () => {
         port_rs: String(svcs.rs_server || 9098),
         rs_plat_url: rs.plat_url || '',
         rs_plat_ukey: '',
-        rs_puhua_ip: rs.puhua_database_ip || '',
+        rs_puhua_ip: puhua.host,
+        rs_puhua_port: puhua.port,
         rs_puhua_user: rs.puhua_database_user || '',
         rs_puhua_pass: '',
         rs_mysql_ip: rs.mysql_ip || '',
@@ -295,6 +311,7 @@ export const useConfigStore = defineStore('config', () => {
       database_user: v('db_user').trim(),
       rs_plat_url: v('rs_plat_url').trim(),
       rs_puhua_database_ip: v('rs_puhua_ip').trim(),
+      rs_puhua_database_port: v('rs_puhua_port').trim(),
       rs_puhua_database_user: v('rs_puhua_user').trim(),
       rs_mysql_ip: v('rs_mysql_ip').trim(),
       rs_mysql_port: v('rs_mysql_port').trim(),
@@ -477,6 +494,7 @@ export const useConfigStore = defineStore('config', () => {
       payload.rs_server = svcs.rs_server;
       payload.rs_plat_url = svcs.rs_plat_url;
       payload.rs_puhua_database_ip = svcs.rs_puhua_database_ip;
+      payload.rs_puhua_database_port = svcs.rs_puhua_database_port;
       payload.rs_puhua_database_user = svcs.rs_puhua_database_user;
       payload.rs_mysql_ip = svcs.rs_mysql_ip;
       payload.rs_mysql_port = svcs.rs_mysql_port;

@@ -286,7 +286,8 @@ Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 
 [rs_server]
 plat_url = "http://plat.example.invalid:8080/"
 plat_ukey = "test-ukey-secret"
-puhua_database_ip = "10.0.0.10:3306"
+puhua_database_ip = "10.0.0.10"
+puhua_database_port = "3306"
 puhua_database_user = "phuser"
 puhua_database_password = "test-ph-pass-secret"
 mysql_ip = "10.0.0.11"
@@ -313,12 +314,31 @@ mysql_password = "test-my-pass-secret"
     [void](Invoke-ShowConfig $cfg)
     $out = $script:GenSaid -join "`n"
     Assert-Match $out 'plat\.example\.invalid:8080' 'stack config 显示 plat_url'
-    Assert-Match $out '10\.0\.0\.10:3306' 'stack config 显示 puhua_database_ip'
+    Assert-Match $out 'puhua_database_ip = "10\.0\.0\.10"' 'stack config 显示 puhua 地址'
+    Assert-Match $out 'puhua_database_port = "3306"' 'stack config 显示 puhua_database_port'
     Assert-Match $out 'phuser' 'stack config 显示 puhua_database_user'
     Assert-Match $out 'myuser' 'stack config 显示 mysql user'
     Assert-NotMatch $out 'test-ukey-secret' 'stack config 绝不打印 plat_ukey'
     Assert-NotMatch $out 'test-ph-pass-secret' 'stack config 绝不打印 puhua_database_password'
     Assert-NotMatch $out 'test-my-pass-secret' 'stack config 绝不打印 mysql_password'
+}
+
+Test 'rs-server 接口配置写入：旧 stack.toml 把端口写在地址里也不重复拼' {
+    $env0 = New-GenRoot ''
+    $extra = @"
+[rs_server]
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp '旧地址原样读出'
+    Assert-Equal '' $cfg.RsServer.PuhuaDatabasePort '旧地址不产生端口栏'
+    Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') '旧值不会拼成 host:port:port'
 }
 
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {

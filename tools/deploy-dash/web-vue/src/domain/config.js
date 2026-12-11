@@ -282,6 +282,16 @@ export function validateRsServerConfig(svcs) {
     if (ip) {
       if (ip.length > 253) return '普华材料库地址不能超过 253 个字符';
       if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return '普华材料库地址不能包含空白、引号、斜杠或控制字符';
+      const bracketed = ip.startsWith('[') && ip.endsWith(']');
+      if (!bracketed && ip.includes(':')) return '普华材料库地址请只填 IP 或主机名，端口请在「普华材料库端口」里填';
+    }
+  }
+  if (svcs.rs_puhua_database_port != null && svcs.rs_puhua_database_port !== '') {
+    const pp = String(svcs.rs_puhua_database_port).trim();
+    if (pp) {
+      if (!/^\d+$/.test(pp)) return '普华材料库端口必须是 1 到 65535 之间的整数';
+      const n = Number(pp);
+      if (!Number.isInteger(n) || n < 1 || n > 65535) return '普华材料库端口必须是 1 到 65535 之间的整数';
     }
   }
   if (svcs.rs_mysql_ip != null && svcs.rs_mysql_ip !== '') {

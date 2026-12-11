@@ -84,7 +84,8 @@ plant_ui_web_root = "web"                      # 后端自带界面（plant-ui�
 # cors_origins = []             # 额外允许从哪些页面里调它（"http://主机:端口"）。缺省已经放行：回环、机器名、本机各个地址 × 后端和前端的端口
 # plat_url = ""                 # 可选：普华数据中心推送地址（如 "http://10.0.0.10:8080"），写入 rs-server/DbOption.toml
 # plat_ukey = ""                # 可选：普华数据中心推送令牌（密钥，不显示在面板摘要和日志中）
-# puhua_database_ip = ""        # 可选：普华材料库 MySQL 地址（含端口，如 "10.0.0.10:3306"）
+# puhua_database_ip = ""        # 可选：普华材料库 MySQL 地址（不带端口，如 "10.0.0.10"；旧值写着 "10.0.0.10:3306" 也能读）
+# puhua_database_port = ""      # 可选：普华材料库 MySQL 端口（如 "3306"）。写库时合成 puhua_database_ip = "地址:端口"
 # puhua_database_user = ""      # 可选：普华材料库 MySQL 用户名
 # puhua_database_password = ""  # 可选：普华材料库 MySQL 密码（密钥）
 # mysql_ip = ""                 # 可选：MySQL 业务库地址（不带端口，写入 rs-server/DbOption.toml 的 ip）
