@@ -710,10 +710,11 @@ async fn model_half(
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
     };
     if let Some((probe_started, reads_before)) = probe {
-        let reads = e3d_io::read_stats::snapshot().delta_from(reads_before);
+        let total = e3d_io::read_stats::snapshot();
+        let reads = total.delta_from(reads_before);
         for (epoch, stats) in crate::model::source_inputs::generation_input_cache_probe(dbnum) {
             println!(
-                "[element-cache-probe] dbnum={dbnum} model_half_ms={} limit={} cache_epoch={epoch} parsed_entries={} extraction_entries={} approx_bytes={} parse_misses={} parse_shared_hits={} extract_misses={} extract_shared_hits={} parse_ms={} extract_ms={}",
+                "[element-cache-probe] dbnum={dbnum} model_half_ms={} limit={} cache_epoch={epoch} parsed_entries={} extraction_entries={} approx_bytes={} parse_misses={} parse_shared_hits={} extract_misses={} extract_shared_hits={} parse_ms={} extract_ms={} process_parse_misses={} process_extract_misses={}",
                 probe_started.elapsed().as_millis(),
                 stats.limit,
                 stats.parsed_entries,
@@ -725,6 +726,8 @@ async fn model_half(
                 reads.extract_shared_hits,
                 reads.parse_time().as_millis(),
                 reads.extract_time().as_millis(),
+                total.parse_misses,
+                total.extract_misses,
             );
         }
     }
