@@ -343,6 +343,22 @@ fn an_incremental_batch_deletes_the_ids_first() {
     );
 }
 
+/// 多个元素共用一个规范网格时，按 mesh 做键的本地盒与 `inst_geo` 一批只写一行，每个元素的关系行照旧各一条。
+#[test]
+fn instances_sharing_a_canonical_mesh_write_its_local_box_once() {
+    let second = ProjectedGeometry {
+        record_id: "24383_600".into(),
+        geometry_id: GeometryId::Element { refno: "24383/600".into() },
+        source_refno: RefNo::new(24383, 600),
+        ..canonical_record()
+    };
+    let sql = render_records(&[canonical_record(), second], WriteMode::Initial).expect("render");
+    assert_eq!(sql.matches("{id:type::thing('aabb','123456789')").count(), 1, "{sql}");
+    assert_eq!(sql.matches("{id:inst_geo:⟨123456789⟩").count(), 1, "{sql}");
+    assert!(sql.contains("{id:type::thing('inst_relate','24383_73948')"), "{sql}");
+    assert!(sql.contains("{id:type::thing('inst_relate','24383_600')"), "{sql}");
+}
+
 /// 共享图元走的是另一条老协议：网格挂 `inst_geo`（本地盒按 mesh 做键，多个元素共用
 #[test]
 fn a_canonical_record_keeps_the_shared_mesh_contract() {

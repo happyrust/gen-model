@@ -1881,7 +1881,7 @@ fn render_chunk(
 /// 网格、实例信息）排在引用它们的关系之前。
 #[derive(Debug, Default)]
 struct RowBatch {
-    aabb: Vec<String>,
+    aabb: BTreeMap<String, String>,
     inst_geo: BTreeMap<String, String>,
     inst_info: Vec<String>,
     geo_relate: Vec<String>,
@@ -1897,9 +1897,10 @@ impl RowBatch {
         // 走不通。关键字顺序是 `INSERT RELATION IGNORE INTO`（语法上 RELATION 在 IGNORE 前）。
         // `inst_relate` 反过来**不能**带：烘焙实体那一行只有 `in` 没有 `out`（网格直接挂在
         // `booled_id` 上），而关系插入两端都是必填；读侧也从来是按 id 点查，不走图跳。
+        let mesh_bounds = self.aabb.values().cloned().collect::<Vec<_>>();
         let shared_meshes = self.inst_geo.values().cloned().collect::<Vec<_>>();
         for (table, rows, relation) in [
-            ("aabb", &self.aabb, false),
+            ("aabb", &mesh_bounds, false),
             ("inst_geo", &shared_meshes, false),
             ("inst_info", &self.inst_info, false),
             ("geo_relate", &self.geo_relate, true),
@@ -1958,7 +1959,7 @@ fn collect_record(
     let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}");
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
-        batch.aabb.push(format!(
+        batch.aabb.insert(mesh_id.to_owned(), format!(
             "{{id:type::thing('aabb',{mesh_id_sql}),d:{{mins:{},maxs:{}}}}}",
             sql_value(&f32_values(local_bounds[0])),
             sql_value(&f32_values(local_bounds[1])),
@@ -2051,7 +2052,7 @@ impl BoundTable {
 /// [`RowBatch`] 的值版：同样按表攒行，同样的表间顺序。
 #[derive(Debug, Default)]
 struct BoundBatch {
-    aabb: Vec<SurValue>,
+    aabb: BTreeMap<String, SurValue>,
     inst_geo: BTreeMap<String, SurValue>,
     inst_info: Vec<SurValue>,
     geo_relate: Vec<SurValue>,
@@ -2061,9 +2062,10 @@ struct BoundBatch {
 
 impl BoundBatch {
     fn finish(self) -> Vec<BoundTable> {
+        let mesh_bounds = self.aabb.into_values().collect::<Vec<_>>();
         let shared_meshes = self.inst_geo.into_values().collect::<Vec<_>>();
         [
-            ("aabb", self.aabb, false),
+            ("aabb", mesh_bounds, false),
             ("inst_geo", shared_meshes, false),
             ("inst_info", self.inst_info, false),
             ("geo_relate", self.geo_relate, true),
@@ -2136,7 +2138,7 @@ fn collect_bound_record(
     }))?;
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
-        batch.aabb.push(sur_object([
+        batch.aabb.insert(mesh_id.to_owned(), sur_object([
             ("id", sur_thing("aabb", mesh_id)),
             (
                 "d",
