@@ -351,7 +351,7 @@ impl MdbReadProvider {
                 schema.shared_attlib(),
                 Box::new(directory.as_ref().clone()),
             )
-            .with_element_cache(),
+            .with_element_cache_limit(crate::options::mdb_read_cache_max_entries()),
         );
         let current = Arc::new(MdbReadStore::new(schema.clone(), directory.clone(), set, 1));
         Arc::new(Self {
@@ -501,6 +501,7 @@ pub struct MdbReadCacheHealth {
     pub providers: usize,
     pub opened_dbnums: usize,
     pub cached_elements: usize,
+    pub max_entries: usize,
 }
 
 /// 汇总进程内所有已装载 `MdbReadProvider` 的打开库数与缓存元素数；任何锁争用时返回 `None`。
@@ -511,6 +512,7 @@ pub fn all_cache_stats() -> Option<MdbReadCacheHealth> {
     };
     let mut health = MdbReadCacheHealth {
         providers: snapshot.len(),
+        max_entries: crate::options::mdb_read_cache_max_entries(),
         ..Default::default()
     };
     for provider in snapshot {
@@ -867,6 +869,7 @@ mod tests {
         assert!(agg.providers >= 1);
         assert!(agg.opened_dbnums >= 1);
         assert!(agg.cached_elements >= 1);
+        assert_eq!(agg.max_entries, crate::options::mdb_read_cache_max_entries());
 
         let _lock = providers().lock().expect("lock providers");
         assert!(
