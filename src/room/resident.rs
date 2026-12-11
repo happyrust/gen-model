@@ -211,8 +211,8 @@ pub(crate) fn build_tri_mesh(
     let file_path = mesh_dir.join(format!("{geo_hash}.mesh"));
     let mesh = PlantMesh::des_mesh_file(&file_path)
         .map_err(|error| format!("{}: {error}", file_path.display()))?;
-    crate::room::predicate::panel_tri_mesh(&mesh, matrix)
-        .ok_or_else(|| format!("{}: 三角网转换失败", file_path.display()))
+    crate::room::predicate::panel_tri_mesh_checked(&mesh, matrix)
+        .map_err(|refusal| format!("{}: {refusal}", file_path.display()))
 }
 
 /// 一张世界坐标三角网占的字节（顶点 + 索引），`mesh_bytes` 指标的口径。

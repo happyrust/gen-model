@@ -10,144 +10,12 @@
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::anyhow;
 use glam::DMat4;
-use parry3d::bounding_volume::BoundingVolume;
-use parry3d::math::Isometry;
 use parry3d::shape::TriMesh;
-use std::collections::HashMap;
 
-use crate::room::predicate::point_inside_panel;
-
-/// 元素与一块房间面板的几何关系。
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub enum Relation {
-    /// 元素网格完全在房间实体内。
-    Contained,
-    /// 两张网格的表面相交（穿过、部分在内、贴面都算）。
-    Intersecting,
-    /// 房间完全在元素内。
-    Encloses,
-    Disjoint,
-    /// 判不了：面板不闭合、网格对不受支持等。
-    Undecidable(String),
-}
-
-impl Relation {
-    /// 按“只要有接触就算成员”的口径，这个关系是否算成员；判不了时为 `None`。
-    pub fn is_member(&self) -> Option<bool> {
-        match self {
-            Relation::Contained | Relation::Intersecting | Relation::Encloses => Some(true),
-            Relation::Disjoint => Some(false),
-            Relation::Undecidable(_) => None,
-        }
-    }
-}
-
-/// 三角网是否闭合：每条无向边恰好被两个三角共用。射线奇偶法只在闭合网格上成立。
-pub fn is_closed(mesh: &TriMesh) -> bool {
-    let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
-    for tri in mesh.indices() {
-        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
-            *uses.entry((a.min(b), a.max(b))).or_default() += 1;
-        }
-    }
-    !uses.is_empty() && uses.values().all(|&n| n == 2)
-}
-
-/// 方法 A：表面相交 + 内部点判断。两张网都必须已经在世界坐标系里。
-pub fn relation_by_surfaces(panel: &TriMesh, element: &TriMesh) -> Relation {
-    if !is_closed(panel) {
-        return Relation::Undecidable("room panel mesh is not closed".into());
-    }
-    if !panel.local_aabb().intersects(element.local_aabb()) {
-        return Relation::Disjoint;
-    }
-    let identity = Isometry::identity();
-    match parry3d::query::intersection_test(&identity, panel, &identity, element) {
-        Ok(true) => return Relation::Intersecting,
-        Ok(false) => {}
-        Err(_) => return Relation::Undecidable("trimesh pair intersection unsupported".into()),
-    }
-    // 表面不相交：每个连通分量要么整块在另一张网里面，要么整块在外面，所以**每块**取一个顶点即可定。
-    // 只取一个顶点只对单块实体成立：一件由几块互不相连的实体组成、一块在房内一块在房外的元素会被判成分离。
-    let seeds = component_seeds(element);
-    let inside = seeds.iter().filter(|seed| point_inside_panel(panel, seed)).count();
-    if inside == seeds.len() {
-        return Relation::Contained;
-    }
-    if inside > 0 {
-        return Relation::Intersecting;
-    }
-    if is_closed(element)
-        && component_seeds(panel)
-            .iter()
-            .all(|seed| point_inside_panel(element, seed))
-    {
-        return Relation::Encloses;
-    }
-    Relation::Disjoint
-}
-
-/// 每个连通分量（按三角形共用顶点连通）取一个被三角形用到的顶点。
-fn component_seeds(mesh: &TriMesh) -> Vec<parry3d::math::Point<parry3d::math::Real>> {
-    let mut parent: Vec<u32> = (0..mesh.vertices().len() as u32).collect();
-    fn root(parent: &mut [u32], mut v: u32) -> u32 {
-        while parent[v as usize] != v {
-            parent[v as usize] = parent[parent[v as usize] as usize];
-            v = parent[v as usize];
-        }
-        v
-    }
-    for tri in mesh.indices() {
-        let a = root(&mut parent, tri[0]);
-        for &other in &tri[1..] {
-            let b = root(&mut parent, other);
-            parent[b as usize] = a;
-        }
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut seeds = Vec::new();
-    for tri in mesh.indices() {
-        if seen.insert(root(&mut parent, tri[0])) {
-            seeds.push(mesh.vertices()[tri[0] as usize]);
-        }
-    }
-    seeds
-}
-
-/// 方法 B 的结果：重叠体积与元素自身体积（mm³）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Overlap {
-    pub intersection_mm3: f64,
-    pub element_mm3: f64,
-}
-
-impl Overlap {
-    /// 元素有多大比例落在房间里（0–1）；元素体积为 0 时为 `None`。
-    pub fn fraction(&self) -> Option<f64> {
-        (self.element_mm3 > 0.0).then(|| (self.intersection_mm3 / self.element_mm3).clamp(0.0, 1.0))
-    }
-}
-
-/// 方法 B：经 `e3d_model::csg` 求交算体积。任一侧不是合格的封闭实体时返回错误，不猜。
-pub fn overlap_by_volume(
-    panel: &PlantMesh,
-    panel_to_world: DMat4,
-    element: &PlantMesh,
-    element_to_world: DMat4,
-) -> anyhow::Result<Overlap> {
-    use aios_mesh_tessellate::manifold_csg::plant_mesh_to_manifold;
-    let room = plant_mesh_to_manifold(panel, panel_to_world)?;
-    room.status()
-        .map_err(|error| anyhow!("room panel is not a valid solid: {error:?}"))?;
-    let part = plant_mesh_to_manifold(element, element_to_world)?;
-    part.status()
-        .map_err(|error| anyhow!("element is not a valid solid: {error:?}"))?;
-    let shared = room.intersection(&part);
-    Ok(Overlap {
-        intersection_mm3: shared.volume(),
-        element_mm3: part.volume(),
-    })
-}
+pub use crate::room::predicate::{
+    MemberRelation, Overlap, Relation, is_closed, overlap_by_volume, relation_by_surfaces,
+};
+use crate::room::predicate::plant_mesh_of;
 
 /// 生产判据对一对（元素，面板）的结论与判定器对不对得上。按**整块面板**定（一块面板可能有几片网格），
 /// 每片网格各一行，同面板的行同一个类。
@@ -160,7 +28,7 @@ pub enum AuditClass {
     FalsePositive,
     /// 判定器判不了（面板不闭合、网格对不受支持、元素网格建不成三角网）。
     Undecidable,
-    /// 生产按 8/8 角点当完全包含，体积求交却不到 0.999。
+    /// 生产存的体积比例与判定器体积求交差出 0.001 以上（两边都有比例时才比）。
     StrengthDistorted,
 }
 
@@ -173,6 +41,14 @@ pub struct PieceVerdict {
     pub overlap_error: Option<String>,
 }
 
+/// 生产对一块面板写的那条边（与同构件其它实例合并之前）。
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ProductionEdge {
+    pub inside_count: u8,
+    pub relation: Option<MemberRelation>,
+    pub overlap_fraction: Option<f64>,
+}
+
 /// 一件几何对着生产粗筛给出的一片候选面板网格。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AuditRow {
@@ -181,8 +57,8 @@ pub struct AuditRow {
     pub panel: String,
     pub piece: usize,
     pub room_num: String,
-    /// 生产对这块面板写的边的 `inside_count`；不写边是 `None`。
-    pub production: Option<u8>,
+    /// 生产对这块面板写的边；不写边是 `None`。
+    pub production: Option<ProductionEdge>,
     pub relation: Relation,
     pub panel_closed: bool,
     pub overlap_fraction: Option<f64>,
@@ -244,21 +120,8 @@ pub(crate) fn judge_piece(
     PieceVerdict { relation, closed: is_closed(panel), overlap_fraction, overlap_error }
 }
 
-/// 世界坐标的面板三角网折回 `PlantMesh`（配单位变换喂给体积求交）。
-fn plant_mesh_of(mesh: &TriMesh) -> PlantMesh {
-    let mut plant = PlantMesh {
-        indices: mesh.indices().iter().flatten().copied().collect(),
-        vertices: mesh.vertices().iter().map(|p| glam::Vec3::new(p.x, p.y, p.z)).collect(),
-        normals: Vec::new(),
-        wire_vertices: Vec::new(),
-        aabb: None,
-    };
-    plant.aabb = plant.cal_aabb();
-    plant
-}
-
 /// 整块面板的类：任一片是成员即成员；全部不相交才不相交；其余判不了。
-pub fn classify(production: Option<u8>, pieces: &[PieceVerdict]) -> AuditClass {
+pub fn classify(production: Option<ProductionEdge>, pieces: &[PieceVerdict]) -> AuditClass {
     let member = if pieces.iter().any(|p| p.relation.is_member() == Some(true)) {
         Some(true)
     } else if pieces.iter().all(|p| p.relation.is_member() == Some(false)) {
@@ -275,14 +138,21 @@ pub fn classify(production: Option<u8>, pieces: &[PieceVerdict]) -> AuditClass {
         (None, _) => AuditClass::Undecidable,
         (Some(true), None) => AuditClass::FalseNegative,
         (Some(false), Some(_)) => AuditClass::FalsePositive,
-        (Some(true), Some(8)) if fraction.is_some_and(|f| f < 0.999) => AuditClass::StrengthDistorted,
+        (Some(true), Some(edge))
+            if edge
+                .overlap_fraction
+                .zip(fraction)
+                .is_some_and(|(stored, exact)| (stored - exact).abs() > 1e-3) =>
+        {
+            AuditClass::StrengthDistorted
+        }
         _ => AuditClass::Agree,
     }
 }
 
 pub(crate) fn rows_for_panel(
     head: (&str, &str, &str, &str),
-    production: Option<u8>,
+    production: Option<ProductionEdge>,
     pieces: Vec<PieceVerdict>,
 ) -> Vec<AuditRow> {
     let (element, label, panel, room_num) = head;
@@ -341,7 +211,10 @@ pub fn audit_records(
 mod tests {
     use super::*;
     use crate::room::model::box_mesh_for_test;
-    use crate::room::predicate::{element_in_panel, membership_by_aabb, panel_tri_mesh, AabbVerdict};
+    use crate::room::predicate::{
+        element_in_panel, element_tri_mesh, membership_by_aabb, panel_tri_mesh, point_inside_panel, AabbVerdict,
+        ElementShape,
+    };
     use glam::{Mat4, Vec2, Vec3};
     use parry3d::math::{Point, Real};
 
@@ -352,10 +225,9 @@ mod tests {
         panel_tri_mesh(mesh, matrix).expect("mesh -> trimesh")
     }
 
-    /// 现行生产判据对这个元素的结论（取点与生产一致：元素网格的世界顶点）。
+    /// 现行生产判据对这个元素的结论（生产入口 [`element_in_panel`]，元素给它世界三角网）。
     fn production_says(panel: &TriMesh, element: &TriMesh) -> bool {
-        let points: Vec<Point<Real>> = element.vertices().to_vec();
-        element_in_panel(panel, element.local_aabb(), || points)
+        element_in_panel(panel, element.local_aabb(), || ElementShape::from_tri(element.clone()))
     }
 
     fn overlap(panel: &PlantMesh, element: &PlantMesh, element_matrix: Mat4) -> Overlap {
@@ -436,7 +308,7 @@ mod tests {
     fn oracle_refuses_an_open_panel() {
         let mut open = room();
         open.indices.drain(6..12); // 拿掉 +z 盖面
-        let panel = tri_mesh(&open, Mat4::IDENTITY);
+        let panel = element_tri_mesh(&open, Mat4::IDENTITY).expect("open box still welds");
         let element = tri_mesh(&box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), Mat4::IDENTITY);
         assert!(matches!(relation_by_surfaces(&panel, &element), Relation::Undecidable(_)));
         assert!(overlap_by_volume(&open, DMat4::IDENTITY, &box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), DMat4::IDENTITY).is_err());

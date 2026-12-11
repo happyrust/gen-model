@@ -1,5 +1,6 @@
 use crate::room::predicate::{
-    AabbVerdict, aabb_is_usable, any_point_inside, center_distance, membership_by_aabb,
+    ElementShape, LazyElement, MemberRelation, Membership, aabb_is_usable, center_distance,
+    element_membership,
 };
 use crate::room::resident::ResidentRoomModel;
 use aios_core::RefnoEnum;
@@ -21,19 +22,29 @@ use std::sync::{Arc, OnceLock};
 
 use crate::store_ops::dbnum_state::escape_surql_str;
 
+/// 一条 `room_relate` 行。`relation` / `overlap_fraction` 缺（老回执读回的边、体积求交做不了）写 `NONE`，
+/// 不补值：主房间读者（`query_service::read_room_memberships`、aios-server `room_membership_api`）按
+/// `overlap_fraction` 降序排，缺比例的边落到有比例的边后面。
 fn render_room_edge_row(
     panel: RefnoEnum,
     element: RefnoEnum,
     room_num: &str,
-    inside_count: u8,
-    center_dist: f32,
+    member: &RoomMember,
 ) -> String {
+    let relation = member
+        .relation
+        .map_or_else(|| "NONE".to_string(), |relation| format!("'{}'", relation.as_str()));
+    let fraction = member
+        .overlap_fraction
+        .map_or_else(|| "NONE".to_string(), |fraction| fraction.to_string());
     format!(
         "{{ id: room_relate:{panel}_{element}, in: {}, out: {}, room_num: '{}', \
-         inside_count: {inside_count}, center_dist: {center_dist} }}",
+         inside_count: {}, center_dist: {}, relation: {relation}, overlap_fraction: {fraction} }}",
         panel.to_pe_key(),
         element.to_pe_key(),
         escape_surql_str(room_num),
+        member.inside_count,
+        member.center_dist,
     )
 }
 
@@ -325,18 +336,35 @@ where
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoomMember {
     pub refno: RefnoEnum,
-    /// 元素 AABB 八顶点落在面板内的个数（0–8），越大归属越强。
+    /// 元素 AABB 八顶点落在面板内的个数（0–8）。老读者的排序键，照旧写；新口径里是第二键。
     pub inside_count: u8,
     /// 元素中心到面板中心的距离，平局时越小越强。
     pub center_dist: f32,
+    /// 精确关系（包含 / 相交 / 包住）；老回执读回的边没有，为 `None`。
+    pub relation: Option<MemberRelation>,
+    /// 元素体积落在房间内的比例（0–1），主房间排序的第一键；体积求交做不了时为 `None`。
+    pub overlap_fraction: Option<f64>,
+}
+
+/// 归属强度全序（主房间口径）：体积比例降序（没有比例的排在有比例的后面）→ `inside_count` 降序 →
+/// `center_dist` 升序。房间号那一级由按边排序的调用方接上（[`room_edge_strength_order`]）。
+pub(crate) fn member_strength_order(a: &RoomMember, b: &RoomMember) -> std::cmp::Ordering {
+    let fraction = |m: &RoomMember| m.overlap_fraction.unwrap_or(f64::NEG_INFINITY);
+    fraction(b)
+        .total_cmp(&fraction(a))
+        .then_with(|| b.inside_count.cmp(&a.inside_count))
+        .then_with(|| a.center_dist.total_cmp(&b.center_dist))
+}
+
+/// 一个构件的多条边按主房间口径排：强的在前，同强度按 `room_num` 升序，全序。
+pub(crate) fn room_edge_strength_order(a: &ElementRoomEdge, b: &ElementRoomEdge) -> std::cmp::Ordering {
+    member_strength_order(&a.member, &b.member).then_with(|| a.room_num.cmp(&b.room_num))
 }
 
 impl RoomMember {
-    /// 同一个件可能在多次实例遍历中被算到，保留更强的那次。
+    /// 同一个件可能在多次实例遍历中被算到，保留更强的那次（[`member_strength_order`]）。
     fn stronger(self, other: Self) -> Self {
-        let mine = (self.inside_count, -self.center_dist);
-        let theirs = (other.inside_count, -other.center_dist);
-        if theirs.0 > mine.0 || (theirs.0 == mine.0 && theirs.1 > mine.1) {
+        if member_strength_order(&other, &self).is_lt() {
             other
         } else {
             self
@@ -411,14 +439,17 @@ impl PanelMeshes {
                         continue;
                     }
                 };
-                let Some(tri_mesh) = crate::room::predicate::panel_tri_mesh(
+                let tri_mesh = match crate::room::predicate::panel_tri_mesh_checked(
                     &mesh,
                     (inst.world_trans * geo.transform).to_matrix(),
-                ) else {
-                    built
-                        .failures
-                        .push(format!("{}: 三角网转换失败", file_path.display()));
-                    continue;
+                ) {
+                    Ok(tri_mesh) => tri_mesh,
+                    Err(refusal) => {
+                        built
+                            .failures
+                            .push(format!("{}: {refusal}", file_path.display()));
+                        continue;
+                    }
                 };
                 built.world_aabbs.push(inst.world_aabb);
                 built.tri_meshes.push(Arc::new(tri_mesh));
@@ -677,12 +708,14 @@ fn merge_element_edge(
     candidate: &PanelEntry,
     element: RefnoEnum,
     element_aabb: &Aabb,
-    inside_count: u8,
+    membership: Membership,
 ) {
     let member = RoomMember {
         refno: element,
-        inside_count,
+        inside_count: membership.inside_count,
         center_dist: center_distance(&candidate.world_aabb, element_aabb),
+        relation: Some(membership.relation),
+        overlap_fraction: membership.overlap_fraction,
     };
     edges
         .entry(candidate.panel)
@@ -1049,7 +1082,7 @@ mod memory_calculation_tests {
             .iter()
             .flat_map(|record| {
                 calc.edges_for_record(record, || {
-                    world_points_of(&component, record.mesh_to_world())
+                    ElementShape::from_mesh(component.clone(), record.mesh_to_world())
                 })
                 .unwrap()
             })
@@ -1086,6 +1119,8 @@ mod memory_calculation_tests {
                 refno: RefnoEnum::from(RefU64::from_two_nums(8000, element)),
                 inside_count: inside,
                 center_dist: dist,
+                relation: Some(MemberRelation::Intersecting),
+                overlap_fraction: Some(0.25),
             },
         };
         let a = edge(30, 1, 4, 12.5);
@@ -1200,7 +1235,7 @@ mod memory_calculation_tests {
                 model_sesno,
                 &rooms_version,
                 &[straddling.clone()],
-                |_| Ok(vec![Point::new(950., 500., 500.)]),
+                |_| Ok(ElementShape::from_points(vec![Point::new(950., 500., 500.)])),
             )
             .unwrap();
         assert_eq!(edges.len(), 1);
@@ -1371,16 +1406,7 @@ impl MemoryRoomCalculator {
             model_sesno,
             room_definition_version,
             records,
-            |record| {
-                Ok(crate::room::resident::build_tri_mesh(
-                    self.panels.mesh_dir(),
-                    &record.mesh_id,
-                    record.mesh_to_world().as_mat4(),
-                )
-                .map_err(anyhow::Error::msg)?
-                .vertices()
-                .to_vec())
-            },
+            |record| memory_model_shape(record, self.panels.mesh_dir()),
         )
     }
 
@@ -1424,8 +1450,8 @@ impl MemoryRoomCalculator {
             if map.room_num_of(panel).is_none() {
                 continue;
             }
-            let tri_mesh = crate::room::predicate::panel_tri_mesh(&mesh, transform)
-                .ok_or_else(|| anyhow::anyhow!("invalid in-memory room panel mesh: {panel}"))?;
+            let tri_mesh = crate::room::predicate::panel_tri_mesh_checked(&mesh, transform)
+                .map_err(|refusal| anyhow::anyhow!("invalid in-memory room panel mesh: {panel}: {refusal}"))?;
             let piece_aabb = *tri_mesh.local_aabb();
             anyhow::ensure!(
                 aabb_is_usable(&piece_aabb),
@@ -1549,12 +1575,12 @@ impl MemoryRoomCalculator {
             .map(|model| model.expected_dbnums.as_slice())
     }
 
-    fn resolve_world_points<G: RoomInput>(&self, record: &G) -> anyhow::Result<Vec<Point<Real>>> {
+    fn resolve_element_shape<G: RoomInput>(&self, record: &G) -> anyhow::Result<ElementShape> {
         if let Some(mesh) = self.inline_component_meshes.get(record.mesh_id()) {
-            world_points_of(mesh, record.mesh_to_world())
+            ElementShape::from_mesh(mesh.clone(), record.mesh_to_world())
                 .with_context(|| format!("in-memory component mesh {}", record.mesh_id()))
         } else {
-            memory_model_world_points(record, self.panels.mesh_dir())
+            memory_model_shape(record, self.panels.mesh_dir())
         }
     }
 
@@ -1580,7 +1606,7 @@ impl MemoryRoomCalculator {
                 {
                     *reads.entry(record.mesh_id.clone()).or_default() += 1;
                 }
-                self.resolve_world_points(record)
+                self.resolve_element_shape(record)
             },
         );
         #[cfg(test)]
@@ -1599,9 +1625,9 @@ impl MemoryRoomCalculator {
         model_sesno: i32,
         room_definition_version: &str,
         records: &[crate::model::memory_store::ProjectedGeometry],
-        points: impl FnMut(
+        shape: impl FnMut(
             &crate::model::memory_store::ProjectedGeometry,
-        ) -> anyhow::Result<Vec<Point<Real>>>,
+        ) -> anyhow::Result<ElementShape>,
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         anyhow::ensure!(
             model_sesno >= 0
@@ -1615,7 +1641,7 @@ impl MemoryRoomCalculator {
                 "room model input is outside the frozen file window"
             );
         }
-        self.calculate_edges(records, points)
+        self.calculate_edges(records, shape)
     }
 
     /// 逐根房间归属（ADR-073 D1）：一根的模型算完，紧接着用它的内存投影算这一根名下每个
@@ -1624,7 +1650,7 @@ impl MemoryRoomCalculator {
         &self,
         records: &[G],
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
-        self.calculate_edges(records, |record| self.resolve_world_points(record))
+        self.calculate_edges(records, |record| self.resolve_element_shape(record))
     }
 
     /// 这台计算器冻结的 resident generation——**计算输入的摘要**（`ResidentRoomModel::input_version`：
@@ -1711,11 +1737,11 @@ impl MemoryRoomCalculator {
     fn calculate_edges<G: RoomInput>(
         &self,
         records: &[G],
-        mut points: impl FnMut(&G) -> anyhow::Result<Vec<Point<Real>>>,
+        mut shape: impl FnMut(&G) -> anyhow::Result<ElementShape>,
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         let mut edges = Vec::new();
         for record in records {
-            edges.extend(self.edges_for_record(record, || points(record))?);
+            edges.extend(self.edges_for_record(record, || shape(record))?);
         }
         Ok(merge_root_edges(edges))
     }
@@ -1725,10 +1751,12 @@ impl MemoryRoomCalculator {
     /// 盒 → 候选面板（[`PanelIndex::candidate_slots`]）→ 每片面板网格 [`membership_by_aabb`]，只有
     /// 不影响结果——盘上回读（[`memory_model_world_points`]）与 bake 手上的网格都经 [`world_points_of`]
     /// 同一个函数取点，数值一个不差（源码钉 `component_points_from_the_in_memory_mesh_equal_the_disk_read_back`）。
+    /// 细判一律经 [`element_membership`]（与复核判定器同一份精确关系）：包围盒定不了的面板才取元素几何，
+    /// 一件几何最多取一次。
     pub(crate) fn edges_for_record<G: RoomInput>(
         &self,
         record: &G,
-        points: impl FnOnce() -> anyhow::Result<Vec<Point<Real>>>,
+        shape: impl FnOnce() -> anyhow::Result<ElementShape>,
     ) -> anyhow::Result<Vec<ElementRoomEdge>> {
         let element = record.element();
         if self.room_panel_map().all_panels.contains(&element) {
@@ -1742,8 +1770,7 @@ impl MemoryRoomCalculator {
             record.label()
         );
         let mut edges = HashMap::<RefnoEnum, ElementRoomEdge>::new();
-        let mut points = Some(points);
-        let mut world_points: Option<Vec<Point<Real>>> = None;
+        let mut element_shape = LazyElement::new(shape);
         for slot in self.panels.candidate_slots(&bounds) {
             let candidate = self.panels.entry(slot);
             let meshes = self.panels.meshes(candidate);
@@ -1753,22 +1780,10 @@ impl MemoryRoomCalculator {
                 candidate.panel
             );
             for mesh in &meshes.tri_meshes {
-                let Some((verdict, count)) = membership_by_aabb(mesh, &bounds) else {
-                    continue;
-                };
-                let inside = match verdict {
-                    AabbVerdict::Inside => true,
-                    AabbVerdict::Outside => false,
-                    AabbVerdict::NeedsPointCheck => {
-                        if world_points.is_none() {
-                            let take = points.take().expect("points are taken at most once");
-                            world_points = Some(take()?);
-                        }
-                        any_point_inside(mesh, world_points.as_ref().unwrap().iter().copied())
-                    }
-                };
-                if inside {
-                    merge_element_edge(&mut edges, candidate, element, &bounds, count);
+                let membership = element_membership(mesh, &bounds, &mut element_shape)
+                    .with_context(|| format!("{} against panel {}", record.label(), candidate.panel))?;
+                if let Some(membership) = membership {
+                    merge_element_edge(&mut edges, candidate, element, &bounds, membership);
                 }
             }
         }
@@ -1802,12 +1817,22 @@ impl MemoryRoomCalculator {
         }
         let element_mesh = element_mesh()?;
         let mesh_to_world = record.mesh_to_world();
-        let production: HashMap<RefnoEnum, u8> = self
-            .edges_for_record(record, || world_points_of(&element_mesh, mesh_to_world))?
+        let production: HashMap<RefnoEnum, crate::room::audit::ProductionEdge> = self
+            .edges_for_record(record, || ElementShape::from_mesh(element_mesh.clone(), mesh_to_world))?
             .into_iter()
-            .map(|edge| (edge.panel, edge.member.inside_count))
+            .map(|edge| {
+                let edge_member = edge.member;
+                (
+                    edge.panel,
+                    crate::room::audit::ProductionEdge {
+                        inside_count: edge_member.inside_count,
+                        relation: edge_member.relation,
+                        overlap_fraction: edge_member.overlap_fraction,
+                    },
+                )
+            })
             .collect();
-        let element_tri = crate::room::predicate::panel_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
+        let element_tri = crate::room::predicate::element_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
         let (element_name, label) = (element.to_string(), record.label());
         let mut rows = Vec::new();
         for slot in slots {
@@ -1836,9 +1861,9 @@ mod audit_tests {
     use super::*;
     use crate::room::audit::{AuditClass, Relation};
 
-    /// F1 穿房直管：盒角全在房外，生产不写边；判定器说表面相交——复核必须把它点成漏判。
+    /// F1 穿房直管：盒角全在房外（`inside_count` 0），但表面相交——生产现在与判定器同源，写出相交边，复核判一致。
     #[test]
-    fn a_pipe_through_the_room_is_reported_as_a_false_negative() {
+    fn a_pipe_through_the_room_is_written_and_the_audit_agrees() {
         let panel: RefnoEnum = "7000_1".into();
         let map = RoomPanelMap {
             rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R1".into(), panels: vec![panel] }],
@@ -1862,11 +1887,14 @@ mod audit_tests {
         let row = &rows[0];
         assert_eq!(row.panel, panel.to_string());
         assert_eq!(row.room_num, "R1");
-        assert_eq!(row.production, None);
+        let production = row.production.as_ref().expect("生产必须写出这条相交边");
+        assert_eq!(production.inside_count, 0);
+        assert_eq!(production.relation, Some(MemberRelation::Intersecting));
+        assert!((production.overlap_fraction.unwrap() - 0.5).abs() < 1e-6, "{row:?}");
         assert_eq!(row.relation, Relation::Intersecting);
         assert!(row.panel_closed);
         assert!((row.overlap_fraction.unwrap() - 0.5).abs() < 1e-6, "{row:?}");
-        assert_eq!(row.class, AuditClass::FalseNegative);
+        assert_eq!(row.class, AuditClass::Agree);
     }
 }
 
@@ -1879,6 +1907,8 @@ impl ElementRoomEdge {
             member: self.member.refno.to_string(),
             inside_count: self.member.inside_count,
             center_dist: self.member.center_dist,
+            relation: self.member.relation.map(|relation| relation.as_str().to_string()),
+            overlap_fraction: self.member.overlap_fraction,
         }
     }
 
@@ -1893,6 +1923,8 @@ impl ElementRoomEdge {
                 refno: RefnoEnum::from(carried.member.as_str()),
                 inside_count: carried.inside_count,
                 center_dist: carried.center_dist,
+                relation: carried.relation.as_deref().and_then(MemberRelation::from_wire),
+                overlap_fraction: carried.overlap_fraction,
             },
         }
     }
@@ -1929,7 +1961,16 @@ pub(crate) fn merge_root_edges(
     merged.into_values().collect()
 }
 
+/// 盘上回读一件几何的判定几何：读 `{mesh_id}.mesh`，再经 [`ElementShape::from_mesh`]。
+fn memory_model_shape<G: RoomInput>(record: &G, mesh_dir: &Path) -> anyhow::Result<ElementShape> {
+    let path = mesh_dir.join(format!("{}.mesh", record.mesh_id()));
+    let mesh = PlantMesh::des_mesh_file(&path)?;
+    ElementShape::from_mesh(mesh, record.mesh_to_world())
+        .with_context(|| format!("component mesh {}", path.display()))
+}
+
 /// 盘上回读一件几何的判定点：读 `{mesh_id}.mesh`，再经 [`world_points_of`]。
+#[cfg(test)]
 fn memory_model_world_points<G: RoomInput>(
     record: &G,
     mesh_dir: &Path,
@@ -1942,6 +1983,8 @@ fn memory_model_world_points<G: RoomInput>(
 
 /// 网格 → 这件几何的世界判定点。**全仓只有这一处定义**：盘上回读（[`memory_model_world_points`]）与
 /// bake 时手上那份就要写盘的网格（`model::service::bake_element`）都走它——增量算出的边要与从零
+/// 判定已改走 [`ElementShape`]；留着它只为测试对拍「盘上回读与手上网格取到同一组点」。
+#[cfg(test)]
 pub(crate) fn world_points_of(
     mesh: &PlantMesh,
     mesh_to_world: DMat4,
@@ -2010,13 +2053,7 @@ fn render_element_relate_statements_guarded(
     let rows = edges
         .iter()
         .map(|edge| {
-            render_room_edge_row(
-                edge.panel,
-                element,
-                &edge.room_num,
-                edge.member.inside_count,
-                edge.member.center_dist,
-            )
+            render_room_edge_row(edge.panel, element, &edge.room_num, &edge.member)
         })
         .collect::<Vec<_>>();
     if !rows.is_empty() {
@@ -2191,6 +2228,8 @@ mod tests {
             refno: RefnoEnum::from(format!("4000000001_{seq}").as_str()),
             inside_count,
             center_dist,
+            relation: None,
+            overlap_fraction: None,
         }
     }
 
@@ -2269,7 +2308,8 @@ mod tests {
         assert!(
             sql.contains(
                 "{ id: room_relate:4000000001_10_4000000001_20, \
-                 in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'K\\'100', inside_count: 8, center_dist: 12.5 }"
+                 in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'K\\'100', inside_count: 8, center_dist: 12.5, \
+                 relation: NONE, overlap_fraction: NONE }"
             ),
             "{sql}"
         );
