@@ -89,6 +89,7 @@ pub async fn rooms_audit_run(
         ));
     }
     let roots = aios_database::room::audit_ledger::submit_dbnum(req.dbnum)
+        .await
         .map_err(|error| ApiError::coded(StatusCode::CONFLICT, "updating", format!("{error:#}")))?;
     Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted", "dbnum": req.dbnum, "roots": roots }))))
 }

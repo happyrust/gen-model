@@ -1,12 +1,15 @@
-//! 房间计算复核账（`room_audit` 开关，只读）：每批生成完，用同一台冻结的房间计算器对这批新生成的根跑
-//! [`crate::room::audit`] 判定器，与生产判据对不上的地方按根记下来，供 `GET /api/v1/rooms/audit` 与部署面板读。
+//! 房间计算复核账（`room_audit` 开关，只读）：每批生成完、或点「复核整库」时，用同一台冻结的房间计算器对这些根跑
+//! [`crate::room::audit`] 判定器，按**构件**定一个最终类（[`ElementClass`]），按根（= 最小交付单元）汇总，
+//! 供 `GET /api/v1/rooms/audit` 与部署面板读。
 //!
 //! - 不改房间边、不影响生成成败；结果只在进程内存里，重启清空。
 //! - 复核在**一条专用后台线程**上跑（判定器内部的 rayon 并行限在一台单线程池里），不抢生成的线程池。
+//! - 投影里没有的根（重启前发布的）经 `durable_records_of_root` 从库上读回几何；持久档再读一次这一根构件的
+//!   `room_relate`，与当前计算对比出「库里的边过期」。库读借提交方的 tokio 运行时（`Handle::block_on`）。
 //! - 队列有上限 [`QUEUE_CAP`]；满了这一批不复核，只记进 `skipped_batches`，面板照实显示。
-//! - 按根记：同一根再生成就覆盖它那一份；房间模型换代（定义版本变），整本账清空（旧结论对不上新模型）。
+//! - 按根记：同一根再复核就覆盖它那一份；房间模型换代（定义版本变），整本账清空（旧结论对不上新模型）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,12 +17,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
 
-use crate::room::audit::{AuditClass, AuditReport, AuditRow, RecordFailure};
+use crate::room::audit::{AuditClass, AuditReport, AuditRow, ElementClass, ElementVerdict, RecordFailure};
 use crate::room::model::MemoryRoomCalculator;
 
 /// 排队等复核的批数上限。
 pub const QUEUE_CAP: usize = 8;
-/// 每个库对外最多给多少条问题（按构件 × 面板去重之后）；每根也最多留这么多。
+/// 每个库对外最多给多少条问题（构件级、面板对级各自这么多）；每根也最多留这么多。
 pub const PROBLEMS_PER_DBNUM: usize = 500;
 /// 每个库对外最多给多少条复核不下去的记录。
 pub const FAILURES_PER_DBNUM: usize = 50;
@@ -35,6 +38,24 @@ struct RootAudit {
     problems: Vec<AuditRow>,
     problems_total: usize,
     failures: Vec<RecordFailure>,
+    /// 构件数与各最终类的构件数。
+    elements: usize,
+    classes: BTreeMap<ElementClass, usize>,
+    /// 子类计数（`false_negative` / `false_positive` / `strength_distorted` / `outside`）。
+    subs: BTreeMap<&'static str, usize>,
+    /// 最终类不是「计算正确」的构件。
+    element_problems: Vec<ElementVerdict>,
+    element_problems_total: usize,
+    /// 库里的边查过没有（mem 档、读不出都是没查）。
+    stored_checked: bool,
+    /// 这一根复核里出的岔子（读库失败等），原文。
+    note: Option<String>,
+}
+
+impl RootAudit {
+    fn worst(&self) -> Option<ElementClass> {
+        ElementClass::ALL.into_iter().find(|class| self.classes.get(class).copied().unwrap_or(0) > 0)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -42,10 +63,28 @@ struct Ledger {
     /// 结论对应的房间模型定义版本（常驻模型换代就变）。变了就清账；判据编在二进制里，改判据要重启，账本来就空了。
     key: String,
     dbnums: BTreeMap<u32, BTreeMap<RefNo, RootAudit>>,
+    /// 「复核整库」点名的根数（库上全部生成根 ∪ 投影里的）及点名时的房间模型定义版本；没点过的库没有。
+    /// 点名在复核记账之前，换代清账不能清它，快照只认与当前 `key` 同代的。
+    expected: BTreeMap<u32, (String, usize)>,
+    /// 生成根的类型与名字（「复核整库」从库上枚举时拿到的）。
+    unit_names: BTreeMap<RefNo, (String, String)>,
+    /// 房间模型里在册却没几何的面板（不闭合、预热失败降级的）。
+    missing_panels: Vec<String>,
+    /// 房间号为空 / 不合规则、没算归属的房间面板数。
+    unnumbered_room_panels: usize,
     queued: usize,
     running: bool,
     skipped_batches: u64,
     last_error: Option<String>,
+}
+
+fn class_counts_json(classes: &BTreeMap<ElementClass, usize>) -> Value {
+    Value::Object(
+        ElementClass::ALL
+            .into_iter()
+            .map(|class| (class.key().to_string(), json!(classes.get(&class).copied().unwrap_or(0))))
+            .collect(),
+    )
 }
 
 impl Ledger {
@@ -63,18 +102,32 @@ impl Ledger {
             .iter()
             .map(|(dbnum, roots)| {
                 let mut counts: BTreeMap<AuditClass, usize> = BTreeMap::new();
+                let mut classes: BTreeMap<ElementClass, usize> = BTreeMap::new();
+                let mut subs: BTreeMap<&'static str, usize> = BTreeMap::new();
                 let (mut records, mut pairs, mut problems_total, mut failures_total) = (0, 0, 0, 0);
+                let (mut elements, mut element_problems_total, mut stored_unchecked) = (0, 0, 0);
                 let mut audited_at_ms = 0;
                 let mut problems = Vec::new();
                 let mut failures = Vec::new();
-                for audit in roots.values() {
+                let mut element_problems: Vec<(RefNo, &ElementVerdict)> = Vec::new();
+                let mut units = Vec::with_capacity(roots.len());
+                for (root, audit) in roots {
                     records += audit.records;
                     pairs += audit.pairs;
                     problems_total += audit.problems_total;
                     failures_total += audit.failures.len();
+                    elements += audit.elements;
+                    element_problems_total += audit.element_problems_total;
+                    stored_unchecked += usize::from(!audit.stored_checked);
                     audited_at_ms = audited_at_ms.max(audit.audited_at_ms);
                     for (class, n) in &audit.counts {
                         *counts.entry(*class).or_default() += n;
+                    }
+                    for (class, n) in &audit.classes {
+                        *classes.entry(*class).or_default() += n;
+                    }
+                    for (sub, n) in &audit.subs {
+                        *subs.entry(sub).or_default() += n;
                     }
                     for row in &audit.problems {
                         if problems.len() < PROBLEMS_PER_DBNUM {
@@ -83,13 +136,36 @@ impl Ledger {
                     }
                     for failure in &audit.failures {
                         if failures.len() < FAILURES_PER_DBNUM {
-                            failures.push(json!({ "label": failure.label, "error": failure.error }));
+                            failures.push(json!({ "element": failure.element, "label": failure.label, "error": failure.error }));
                         }
                     }
+                    element_problems.extend(audit.element_problems.iter().map(|verdict| (*root, verdict)));
+                    let (noun, name) = self.unit_names.get(root).cloned().unwrap_or_default();
+                    units.push(json!({
+                        "root": root.to_string(),
+                        "noun": noun,
+                        "name": name,
+                        "elements": audit.elements,
+                        "classes": Value::Object(
+                            audit.classes.iter().map(|(class, n)| (class.key().to_string(), json!(n))).collect()
+                        ),
+                        "worst": audit.worst().map(ElementClass::key),
+                        "stored_checked": audit.stored_checked,
+                        "audited_at_ms": audit.audited_at_ms,
+                        "note": audit.note,
+                    }));
                 }
+                // 最要紧的类排前面，同类按构件。
+                element_problems.sort_by(|a, b| a.1.class.cmp(&b.1.class).then_with(|| a.1.element.cmp(&b.1.element)));
+                let element_problems: Vec<Value> = element_problems
+                    .into_iter()
+                    .take(PROBLEMS_PER_DBNUM)
+                    .map(|(root, verdict)| verdict_json(root, verdict, &self.unit_names))
+                    .collect();
                 json!({
                     "dbnum": dbnum,
                     "roots": roots.len(),
+                    "expected_roots": self.expected.get(dbnum).filter(|(key, _)| *key == self.key).map(|(_, n)| *n),
                     "audited_at_ms": audited_at_ms,
                     "records": records,
                     "pairs": pairs,
@@ -98,6 +174,13 @@ impl Ledger {
                     "problems": problems,
                     "failures_total": failures_total,
                     "failures": failures,
+                    "elements": elements,
+                    "classes": class_counts_json(&classes),
+                    "subs": subs,
+                    "element_problems_total": element_problems_total,
+                    "element_problems": element_problems,
+                    "stored_unchecked_roots": stored_unchecked,
+                    "units": units,
                 })
             })
             .collect();
@@ -118,26 +201,20 @@ impl Ledger {
             "skipped_batches": self.skipped_batches,
             "last_error": self.last_error,
             "problems": self.problem_count(),
+            "missing_panels": self.missing_panels.len(),
+            "missing_panel_ids": self.missing_panels.iter().take(FAILURES_PER_DBNUM).collect::<Vec<_>>(),
+            "unnumbered_room_panels": self.unnumbered_room_panels,
             "dbnums": dbnums,
         })
     }
 
+    /// 最终类不是「计算正确」的构件数（含「房间号缺失」），加上复核里出岔子的根数。
     fn problem_count(&self) -> usize {
         self.dbnums
             .values()
             .flat_map(|roots| roots.values())
-            .map(|audit| audit.problems_total + audit.failures.len())
+            .map(|audit| audit.element_problems_total + usize::from(audit.note.is_some()))
             .sum()
-    }
-}
-
-fn class_key(class: AuditClass) -> &'static str {
-    match class {
-        AuditClass::Agree => "agree",
-        AuditClass::FalseNegative => "false_negative",
-        AuditClass::FalsePositive => "false_positive",
-        AuditClass::Undecidable => "undecidable",
-        AuditClass::StrengthDistorted => "strength_distorted",
     }
 }
 
@@ -151,7 +228,7 @@ fn counts_json(counts: &BTreeMap<AuditClass, usize>) -> Value {
     ];
     Value::Object(
         all.into_iter()
-            .map(|class| (class_key(class).to_string(), json!(counts.get(&class).copied().unwrap_or(0))))
+            .map(|class| (class.key().to_string(), json!(counts.get(&class).copied().unwrap_or(0))))
             .collect(),
     )
 }
@@ -163,7 +240,7 @@ fn problem_json(row: &AuditRow) -> Value {
         "panel": row.panel,
         "room": row.room,
         "room_num": row.room_num,
-        "class": class_key(row.class),
+        "class": row.class.key(),
         "production": row.production,
         "relation": format!("{:?}", row.relation),
         "panel_closed": row.panel_closed,
@@ -172,13 +249,37 @@ fn problem_json(row: &AuditRow) -> Value {
     })
 }
 
-/// 把一根的判定器报告折成账上的一份：计数按整块面板（每对取第一片），问题只留非 `Agree`。
-fn fold(report: AuditReport, audited_at_ms: u64) -> RootAudit {
+fn verdict_json(root: RefNo, verdict: &ElementVerdict, names: &BTreeMap<RefNo, (String, String)>) -> Value {
+    let (noun, name) = names.get(&root).cloned().unwrap_or_default();
+    json!({
+        "root": root.to_string(),
+        "unit_noun": noun,
+        "unit_name": name,
+        "element": verdict.element,
+        "label": verdict.label,
+        "class": verdict.class.key(),
+        "sub": verdict.sub,
+        "room_nums": verdict.room_nums,
+        "detail": verdict.detail,
+    })
+}
+
+/// 把一根的判定器报告折成账上的一份：面板对按整块面板计数（每对取第一片）；构件按最终类计数，问题只留非「计算正确」。
+fn fold(
+    report: AuditReport,
+    audited_at_ms: u64,
+    stored: Option<&HashMap<String, BTreeSet<String>>>,
+    missing_panels: &BTreeSet<String>,
+    note: Option<String>,
+) -> RootAudit {
+    let verdicts = crate::room::audit::classify_elements(&report, stored, missing_panels);
     let mut seen = BTreeSet::new();
     let mut audit = RootAudit {
         audited_at_ms,
         records: report.records,
-        failures: report.failures,
+        elements: verdicts.len(),
+        stored_checked: stored.is_some(),
+        note,
         ..Default::default()
     };
     for row in report.rows {
@@ -194,6 +295,19 @@ fn fold(report: AuditReport, audited_at_ms: u64) -> RootAudit {
             }
         }
     }
+    audit.failures = report.failures;
+    for verdict in verdicts {
+        *audit.classes.entry(verdict.class).or_default() += 1;
+        if let Some(sub) = verdict.sub {
+            *audit.subs.entry(sub).or_default() += 1;
+        }
+        if verdict.class != ElementClass::Correct {
+            audit.element_problems_total += 1;
+            if audit.element_problems.len() < PROBLEMS_PER_DBNUM {
+                audit.element_problems.push(verdict);
+            }
+        }
+    }
     audit
 }
 
@@ -201,6 +315,8 @@ struct Job {
     calculator: Arc<MemoryRoomCalculator>,
     dbnum: u32,
     roots: Vec<RefNo>,
+    /// 提交方的 tokio 运行时：读库借它。没有（不在运行时里提交的）就只复核投影里的根、不查库里的边。
+    handle: Option<tokio::runtime::Handle>,
 }
 
 fn ledger() -> &'static Mutex<Ledger> {
@@ -243,25 +359,66 @@ fn sender() -> &'static SyncSender<Job> {
     })
 }
 
+/// 这一根构件在库里 `room_relate` 上挂着的面板。
+async fn stored_panels(elements: &BTreeMap<String, String>) -> anyhow::Result<HashMap<String, BTreeSet<String>>> {
+    use aios_core::RefnoEnum;
+    let refnos: Vec<RefnoEnum> = elements.keys().map(|element| RefnoEnum::from(element.as_str())).collect();
+    let history = crate::room::model::ElementRoomHistory::load(&refnos).await?;
+    Ok(refnos
+        .iter()
+        .map(|refno| (refno.to_string(), history.panels_of(*refno).iter().map(ToString::to_string).collect()))
+        .collect())
+}
+
 fn run(job: &Job) {
     use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
-    let key = job.calculator.definition_version().to_owned();
+    let calculator = &job.calculator;
+    let key = calculator.definition_version().to_owned();
     let store = ModelMemoryStore::global();
+    let missing: BTreeSet<String> = calculator.missing_panels().iter().map(ToString::to_string).collect();
+    {
+        let mut ledger = lock();
+        ledger.missing_panels = missing.iter().cloned().collect();
+        ledger.unnumbered_room_panels = calculator.unnumbered_room_panels();
+    }
+    // mem 档的边不走库（或走进程内的库），对它查「库里的边」会把每个构件都判成过期；只在持久档查。
+    let check_stored = !matches!(crate::options::store_mode(), crate::options::StoreMode::Mem);
     for root in &job.roots {
-        let records = store.records_of_root(ProjectionScope::Current, *root);
-        let report = crate::room::audit::audit_records(&job.calculator, &records);
+        let mut note = None;
+        let projected = store.records_of_root(ProjectionScope::Current, *root);
+        let report = match (&job.handle, projected.is_empty()) {
+            (Some(handle), true) => {
+                let refno = crate::model_domain::generation_root::refno_from_e3d(*root);
+                match handle.block_on(crate::model::record_reader::durable_records_of_root(&aios_core::SUL_DB, refno)) {
+                    Ok(rows) => crate::room::audit::audit_inputs(calculator, &crate::room::model::durable_room_inputs(&rows)),
+                    Err(error) => {
+                        note = Some(format!("从库上读这一根的几何失败：{error:#}"));
+                        AuditReport::default()
+                    }
+                }
+            }
+            _ => crate::room::audit::audit_records(calculator, &projected),
+        };
+        let stored = match &job.handle {
+            // 没有构件的根（空根、几何全删了）没有边可查，算查过。
+            Some(_) if check_stored && report.elements.is_empty() && note.is_none() => Some(HashMap::new()),
+            Some(handle) if check_stored && !report.elements.is_empty() => match handle.block_on(stored_panels(&report.elements)) {
+                Ok(stored) => Some(stored),
+                Err(error) => {
+                    note.get_or_insert_with(|| format!("读库里这一根的房间边失败：{error:#}"));
+                    None
+                }
+            },
+            _ => None,
+        };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        lock().record(&key, job.dbnum, *root, fold(report, now));
+        lock().record(&key, job.dbnum, *root, fold(report, now, stored.as_ref(), &missing, note));
     }
 }
 
-/// 交一批给后台复核。开关关着、没有根时什么都不做；队列满了这一批记作跳过。不阻塞调用方。
-pub fn submit(calculator: Arc<MemoryRoomCalculator>, dbnum: u32, roots: Vec<RefNo>) {
-    if !crate::options::room_audit() || roots.is_empty() {
-        return;
-    }
+fn enqueue(job: Job) {
     lock().queued += 1;
-    match sender().try_send(Job { calculator, dbnum, roots }) {
+    match sender().try_send(job) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
             let mut ledger = lock();
@@ -271,22 +428,55 @@ pub fn submit(calculator: Arc<MemoryRoomCalculator>, dbnum: u32, roots: Vec<RefN
     }
 }
 
-/// 「复核整库」：冻一台计算器，把内存投影里这个库的全部根交给后台。返回交了多少根。
-pub fn submit_dbnum(dbnum: u32) -> anyhow::Result<usize> {
+/// 交一批给后台复核。开关关着、没有根时什么都不做；队列满了这一批记作跳过。不阻塞调用方。
+pub fn submit(calculator: Arc<MemoryRoomCalculator>, dbnum: u32, roots: Vec<RefNo>) {
+    if !crate::options::room_audit() || roots.is_empty() {
+        return;
+    }
+    enqueue(Job { calculator, dbnum, roots, handle: tokio::runtime::Handle::try_current().ok() });
+}
+
+/// 「复核整库」：冻一台计算器，把这个库**全部生成根**交给后台——库上枚举的（与整库房间重算同一来源，
+/// 重启前发布的也在）并上投影里的。返回交了多少根。
+pub async fn submit_dbnum(dbnum: u32) -> anyhow::Result<usize> {
     use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+    use crate::model_domain::generation_root::{
+        configured_delivery_unit_types, enumerate_durable_generation_roots, refno_to_e3d,
+    };
     anyhow::ensure!(crate::options::room_audit(), "房间计算复核没开（DbOption.toml 的 room_audit）");
     let calculator = match crate::room::edge_recompute::TaskRoomCalculator::freeze() {
         crate::room::edge_recompute::TaskRoomCalculator::Frozen(calculator) => calculator,
         crate::room::edge_recompute::TaskRoomCalculator::Unavailable(reason) => anyhow::bail!(reason),
         crate::room::edge_recompute::TaskRoomCalculator::Disabled => anyhow::bail!("房间计算关着"),
     };
-    let roots: Vec<RefNo> = ModelMemoryStore::global()
+    let mut roots: BTreeSet<RefNo> = ModelMemoryStore::global()
         .roots(ProjectionScope::Current)
         .into_iter()
         .filter(|root| root.dbno() == dbnum)
         .collect();
+    let mut names = Vec::new();
+    match enumerate_durable_generation_roots(dbnum, &configured_delivery_unit_types()).await {
+        Ok(found) => {
+            for unit in found {
+                let root = refno_to_e3d(unit.root);
+                roots.insert(root);
+                names.push((root, (unit.noun, unit.name)));
+            }
+        }
+        Err(error) if !roots.is_empty() => {
+            lock().last_error = Some(format!("dbnum={dbnum} 库上的生成根取不出，只复核本进程生成过的 {} 根：{error:#}", roots.len()));
+        }
+        Err(error) => anyhow::bail!("dbnum={dbnum} 库上的生成根取不出：{error:#}"),
+    }
     let n = roots.len();
-    submit(calculator, dbnum, roots);
+    {
+        let mut ledger = lock();
+        ledger.expected.insert(dbnum, (calculator.definition_version().to_owned(), n));
+        ledger.unit_names.extend(names);
+    }
+    if n > 0 {
+        enqueue(Job { calculator, dbnum, roots: roots.into_iter().collect(), handle: tokio::runtime::Handle::try_current().ok() });
+    }
     Ok(n)
 }
 
@@ -298,8 +488,9 @@ pub fn snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::room::audit::Relation;
+    use crate::room::audit::{MemberRelation, ProductionEdge, Relation};
 
+    /// 生产对漏判那一类不写边，其余都写。
     fn row(element: &str, panel: &str, piece: usize, class: AuditClass) -> AuditRow {
         AuditRow {
             element: element.into(),
@@ -308,7 +499,11 @@ mod tests {
             piece,
             room: "9_1".into(),
             room_num: "R101".into(),
-            production: None,
+            production: (class != AuditClass::FalseNegative).then_some(ProductionEdge {
+                inside_count: 8,
+                relation: Some(MemberRelation::Intersecting),
+                overlap_fraction: None,
+            }),
             relation: Relation::Undecidable("test".into()),
             panel_closed: true,
             overlap_fraction: None,
@@ -318,12 +513,24 @@ mod tests {
     }
 
     fn report(rows: Vec<AuditRow>) -> AuditReport {
-        AuditReport { records: 3, rows, failures: vec![RecordFailure { label: "bad".into(), error: "no mesh".into() }] }
+        let mut elements: BTreeMap<String, String> =
+            rows.iter().map(|row| (row.element.clone(), row.label.clone())).collect();
+        elements.insert("bad".into(), "bad-label".into());
+        AuditReport {
+            records: 3,
+            rows,
+            failures: vec![RecordFailure { element: "bad".into(), label: "bad-label".into(), error: "no mesh".into() }],
+            elements,
+        }
+    }
+
+    fn fold_plain(report: AuditReport, at: u64) -> RootAudit {
+        fold(report, at, None, &BTreeSet::new(), None)
     }
 
     #[test]
-    fn a_panel_with_several_pieces_counts_once_and_only_disagreements_become_problems() {
-        let audit = fold(
+    fn a_panel_with_several_pieces_counts_once_and_each_element_gets_one_final_class() {
+        let audit = fold_plain(
             report(vec![
                 row("e1", "p1", 0, AuditClass::Agree),
                 row("e1", "p1", 1, AuditClass::Agree),
@@ -338,41 +545,85 @@ mod tests {
         assert_eq!(audit.counts[&AuditClass::FalseNegative], 1);
         assert_eq!(audit.problems_total, 2);
         assert_eq!(audit.problems.iter().map(|r| r.element.as_str()).collect::<Vec<_>>(), ["e2", "e3"]);
+
+        assert_eq!(audit.elements, 4);
+        assert_eq!(audit.classes[&ElementClass::Correct], 1);
+        assert_eq!(audit.classes[&ElementClass::Wrong], 1);
+        assert_eq!(audit.classes[&ElementClass::Undecidable], 1);
+        assert_eq!(audit.classes[&ElementClass::ElementModelMissing], 1, "复核不下去的构件归「构件模型缺失」");
+        assert_eq!(audit.subs["false_negative"], 1);
+        assert_eq!(audit.element_problems_total, 3);
+        assert_eq!(audit.worst(), Some(ElementClass::ElementModelMissing));
+        assert!(!audit.stored_checked);
+    }
+
+    #[test]
+    fn stored_edges_on_a_failed_panel_or_off_the_computed_set_are_called_out_and_a_lone_element_has_no_room() {
+        let mut rep = report(vec![row("e1", "p", 0, AuditClass::Agree), row("e2", "p", 0, AuditClass::Agree)]);
+        rep.elements.insert("e4".into(), "e4-label".into());
+        let stored = HashMap::from([
+            ("e1".to_string(), BTreeSet::from(["p".to_string(), "x".to_string()])),
+            ("e2".to_string(), BTreeSet::from(["q".to_string()])),
+        ]);
+        let missing = BTreeSet::from(["x".to_string()]);
+        let verdicts = crate::room::audit::classify_elements(&rep, Some(&stored), &missing);
+        let class_of = |element: &str| verdicts.iter().find(|v| v.element == element).map(|v| (v.class, v.sub));
+        assert_eq!(class_of("e1"), Some((ElementClass::RoomModelFailed, None)), "库里挂在坏面板上");
+        assert_eq!(class_of("e2"), Some((ElementClass::StaleEdge, None)), "库里存 q、应为 p");
+        assert_eq!(class_of("e4"), Some((ElementClass::NoRoom, Some("outside"))), "没有候选面板的构件也出结论");
+        let audit = fold(rep, 0, Some(&stored), &missing, None);
+        assert!(audit.stored_checked);
+        assert_eq!(audit.classes.get(&ElementClass::Correct), None);
     }
 
     #[test]
     fn problems_past_the_cap_are_counted_but_not_kept() {
         let rows = (0..PROBLEMS_PER_DBNUM + 5).map(|i| row(&format!("e{i}"), "p", 0, AuditClass::FalsePositive)).collect();
-        let audit = fold(report(rows), 0);
+        let audit = fold_plain(report(rows), 0);
         assert_eq!(audit.problems_total, PROBLEMS_PER_DBNUM + 5);
         assert_eq!(audit.problems.len(), PROBLEMS_PER_DBNUM);
+        assert_eq!(audit.element_problems_total, PROBLEMS_PER_DBNUM + 6);
+        assert_eq!(audit.element_problems.len(), PROBLEMS_PER_DBNUM);
     }
 
     #[test]
     fn a_regenerated_root_replaces_its_entry_and_a_new_room_generation_clears_the_ledger() {
         let mut ledger = Ledger::default();
         let (a, b) = (RefNo::new(7997, 1), RefNo::new(7997, 2));
-        ledger.record("g1|v1", 7997, a, fold(report(vec![row("e1", "p", 0, AuditClass::FalseNegative)]), 1));
-        ledger.record("g1|v1", 7997, b, fold(report(vec![row("e2", "p", 0, AuditClass::Agree)]), 2));
-        ledger.record("g1|v1", 7997, a, fold(report(vec![row("e1", "p", 0, AuditClass::Agree)]), 3));
+        ledger.expected.insert(7997, ("g1|v1".into(), 2));
+        ledger.unit_names.insert(a, ("BRAN".into(), "/B1".into()));
+        ledger.record("g1|v1", 7997, a, fold_plain(report(vec![row("e1", "p", 0, AuditClass::FalseNegative)]), 1));
+        ledger.record("g1|v1", 7997, b, fold_plain(report(vec![row("e2", "p", 0, AuditClass::Agree)]), 2));
+        ledger.record("g1|v1", 7997, a, fold_plain(report(vec![row("e1", "p", 0, AuditClass::Agree)]), 3));
         let snap = ledger.snapshot(true);
+        let db = &snap["dbnums"][0];
         assert_eq!(snap["state"], "ok");
-        assert_eq!(snap["dbnums"][0]["counts"]["agree"], 2);
-        assert_eq!(snap["dbnums"][0]["problems_total"], 0);
-        // 每根一条复核不下去的记录也算问题。
+        assert_eq!(db["counts"]["agree"], 2);
+        assert_eq!(db["problems_total"], 0);
+        // 每根一个复核不下去的构件，都算问题。
         assert_eq!(snap["problems"], 2);
-        assert_eq!(snap["dbnums"][0]["audited_at_ms"], 3);
+        assert_eq!(db["audited_at_ms"], 3);
+        assert_eq!(db["expected_roots"], 2);
+        assert_eq!(db["classes"]["correct"], 2);
+        assert_eq!(db["classes"]["element_model_missing"], 2);
+        assert_eq!(db["classes"]["wrong"], 0);
+        assert_eq!(db["stored_unchecked_roots"], 2);
+        assert_eq!(db["units"][0]["name"], "/B1");
+        assert_eq!(db["units"][0]["worst"], "element_model_missing");
+        assert_eq!(db["element_problems"][0]["unit_noun"], "BRAN");
 
-        ledger.record("g2|v1", 1112, a, fold(report(Vec::new()), 4));
+        ledger.record("g2|v1", 1112, a, fold_plain(AuditReport::default(), 4));
         let snap = ledger.snapshot(true);
         assert_eq!(snap["dbnums"].as_array().unwrap().len(), 1, "换代后旧库的结论清掉");
         assert_eq!(snap["dbnums"][0]["dbnum"], 1112);
+        assert_eq!(snap["dbnums"][0]["expected_roots"], Value::Null);
+        assert_eq!(snap["dbnums"][0]["units"][0]["worst"], Value::Null, "空根没有最差类");
     }
 
     #[test]
     fn a_closed_switch_reports_disabled_even_with_old_entries() {
         let mut ledger = Ledger::default();
-        ledger.record("g|v", 1, RefNo::new(1, 1), fold(report(Vec::new()), 0));
+        ledger.record("g|v", 1, RefNo::new(1, 1), fold_plain(AuditReport::default(), 0));
         assert_eq!(ledger.snapshot(false)["state"], "disabled");
         assert_eq!(Ledger::default().snapshot(true)["state"], "empty");
     }

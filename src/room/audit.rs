@@ -32,6 +32,171 @@ pub enum AuditClass {
     StrengthDistorted,
 }
 
+impl AuditClass {
+    /// 对外（接口 / 面板）用的键。
+    pub fn key(self) -> &'static str {
+        match self {
+            AuditClass::Agree => "agree",
+            AuditClass::FalseNegative => "false_negative",
+            AuditClass::FalsePositive => "false_positive",
+            AuditClass::Undecidable => "undecidable",
+            AuditClass::StrengthDistorted => "strength_distorted",
+        }
+    }
+}
+
+/// 一个构件的**最终类**：它对着各块面板的判定、库里存的边、房间模型的坏面板合起来定一个。
+/// 枚举顺序就是先后——一个构件同时够得上几类时取最靠前的（越靠前越要人管）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub enum ElementClass {
+    /// 它挂着（或对着）的面板在房间模型里坏了：不闭合、没几何。这块面板上的归属都不可信。
+    RoomModelFailed,
+    /// 构件自己的模型不能用：网格读不出、世界盒不可用、网格建不成三角网。
+    ElementModelMissing,
+    /// 判据错：漏判 / 误判 / 比例失真（子类给出是哪一种）。
+    Wrong,
+    /// 库里 `room_relate` 存的面板集合和当前计算器算出来的不一样：初始化 / 增量没刷到、写库失败。
+    StaleEdge,
+    /// 判定器判不了（网格对不受支持等），又不属于上面几类。
+    Undecidable,
+    /// 不在任何有号的房间里（室外、管廊上的构件可能本来就对）。
+    NoRoom,
+    Correct,
+}
+
+impl ElementClass {
+    pub const ALL: [ElementClass; 7] = [
+        ElementClass::RoomModelFailed,
+        ElementClass::ElementModelMissing,
+        ElementClass::Wrong,
+        ElementClass::StaleEdge,
+        ElementClass::Undecidable,
+        ElementClass::NoRoom,
+        ElementClass::Correct,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            ElementClass::RoomModelFailed => "room_model_failed",
+            ElementClass::ElementModelMissing => "element_model_missing",
+            ElementClass::Wrong => "wrong",
+            ElementClass::StaleEdge => "stale_edge",
+            ElementClass::Undecidable => "undecidable",
+            ElementClass::NoRoom => "no_room",
+            ElementClass::Correct => "correct",
+        }
+    }
+}
+
+/// 一个构件的复核结论。
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ElementVerdict {
+    pub element: String,
+    pub label: String,
+    pub class: ElementClass,
+    /// 子类：「计算错误」是 `false_negative` / `false_positive` / `strength_distorted`；「房间号缺失」是 `outside`。
+    pub sub: Option<&'static str>,
+    /// 生产算出它属于的房间号。
+    pub room_nums: Vec<String>,
+    /// 一句说明：哪块面板、库里存的和应算的各是什么、报错原文。
+    pub detail: String,
+}
+
+fn join(set: &std::collections::BTreeSet<String>) -> String {
+    if set.is_empty() { "无".to_string() } else { set.iter().cloned().collect::<Vec<_>>().join("、") }
+}
+
+/// 把一根的判定器报告折成逐构件的最终类。
+///
+/// - `stored`：构件 → 库里 `room_relate` 存着的面板；`None` 是没读（或读不出），不做「边过期」检查。
+/// - `missing_panels`：房间模型里在册却没几何的面板（不闭合、预热失败降级进来的）。它们不进空间索引，几何上
+///   找不到挨着它们的构件；但它们上面的存量边是受保护、原样留着的，所以**库里挂着坏面板的构件**就是受影响的。
+pub fn classify_elements(
+    report: &AuditReport,
+    stored: Option<&std::collections::HashMap<String, std::collections::BTreeSet<String>>>,
+    missing_panels: &std::collections::BTreeSet<String>,
+) -> Vec<ElementVerdict> {
+    use std::collections::{BTreeMap, BTreeSet};
+    #[derive(Default)]
+    struct Acc {
+        label: String,
+        panel_failed: Option<String>,
+        element_bad: Option<String>,
+        wrong: Option<(AuditClass, String)>,
+        undecidable: Option<String>,
+        production: BTreeSet<String>,
+        room_nums: BTreeSet<String>,
+    }
+    let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
+    for (element, label) in &report.elements {
+        acc.entry(element.clone()).or_default().label = label.clone();
+    }
+    for failure in &report.failures {
+        let a = acc.entry(failure.element.clone()).or_default();
+        if a.label.is_empty() {
+            a.label = failure.label.clone();
+        }
+        a.element_bad.get_or_insert_with(|| failure.error.clone());
+    }
+    for row in &report.rows {
+        let a = acc.entry(row.element.clone()).or_default();
+        if a.label.is_empty() {
+            a.label = row.label.clone();
+        }
+        if row.production.is_some() {
+            a.production.insert(row.panel.clone());
+            a.room_nums.insert(row.room_num.clone());
+        }
+        match row.class {
+            AuditClass::FalseNegative | AuditClass::FalsePositive | AuditClass::StrengthDistorted => {
+                a.wrong.get_or_insert_with(|| (row.class, format!("面板 {}（房间 {}）", row.panel, row.room_num)));
+            }
+            AuditClass::Undecidable => {
+                // 同一块面板几片网格共用一个类，只有真判不了的那片带原因。
+                if let Relation::Undecidable(reason) = &row.relation {
+                    if !row.panel_closed {
+                        a.panel_failed.get_or_insert_with(|| format!("面板 {}（房间 {}）网格不闭合", row.panel, row.room_num));
+                    } else if reason.contains("element mesh") {
+                        a.element_bad.get_or_insert_with(|| reason.clone());
+                    } else {
+                        a.undecidable.get_or_insert_with(|| format!("面板 {}（房间 {}）：{reason}", row.panel, row.room_num));
+                    }
+                }
+            }
+            AuditClass::Agree => {}
+        }
+    }
+    acc.into_iter()
+        .map(|(element, a)| {
+            let stored_panels = stored.map(|stored| stored.get(&element).cloned().unwrap_or_default());
+            let on_failed: BTreeSet<String> = stored_panels
+                .iter()
+                .flatten()
+                .filter(|panel| missing_panels.contains(*panel))
+                .cloned()
+                .collect();
+            let (class, sub, detail) = if let Some(detail) = a.panel_failed {
+                (ElementClass::RoomModelFailed, None, detail)
+            } else if !on_failed.is_empty() {
+                (ElementClass::RoomModelFailed, None, format!("库里挂在坏面板 {} 上（面板没几何，这条边受保护没重算）", join(&on_failed)))
+            } else if let Some(detail) = a.element_bad {
+                (ElementClass::ElementModelMissing, None, detail)
+            } else if let Some((class, detail)) = a.wrong {
+                (ElementClass::Wrong, Some(class.key()), detail)
+            } else if let Some(stored) = stored_panels.filter(|stored| *stored != a.production) {
+                (ElementClass::StaleEdge, None, format!("库里存的面板 {}；按当前房间模型应为 {}", join(&stored), join(&a.production)))
+            } else if let Some(detail) = a.undecidable {
+                (ElementClass::Undecidable, None, detail)
+            } else if a.production.is_empty() {
+                (ElementClass::NoRoom, Some("outside"), "不在任何有号房间的面板内".to_string())
+            } else {
+                (ElementClass::Correct, None, String::new())
+            };
+            ElementVerdict { element, label: a.label, class, sub, room_nums: a.room_nums.into_iter().collect(), detail }
+        })
+        .collect()
+}
+
 /// 判定器对一片面板网格的结论。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PieceVerdict {
@@ -71,6 +236,8 @@ pub struct AuditRow {
 /// 一件几何复核不下去（网格读不出、世界盒不可用、面板网格不全）。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RecordFailure {
+    /// 这件几何挂在哪个构件上。
+    pub element: String,
     pub label: String,
     pub error: String,
 }
@@ -80,6 +247,8 @@ pub struct AuditReport {
     pub records: usize,
     pub rows: Vec<AuditRow>,
     pub failures: Vec<RecordFailure>,
+    /// 复核过的全部构件（房间面板自己除外）→ 一个标签。没有候选面板的构件不出行，靠这一格才数得到。
+    pub elements: std::collections::BTreeMap<String, String>,
 }
 
 impl AuditReport {
@@ -185,10 +354,23 @@ pub fn audit_records(
     calculator: &crate::room::model::MemoryRoomCalculator,
     records: &[crate::model::memory_store::ProjectedGeometry],
 ) -> AuditReport {
-    use crate::room::model::RoomInput;
+    audit_inputs(calculator, records)
+}
+
+/// [`audit_records`] 对任意房间输入：投影记录，或从库上读回的几何（`durable_room_inputs`）。
+pub(crate) fn audit_inputs<G: crate::room::model::RoomInput + Sync>(
+    calculator: &crate::room::model::MemoryRoomCalculator,
+    records: &[G],
+) -> AuditReport {
     use rayon::prelude::*;
 
     let mesh_dir = calculator.mesh_dir();
+    let room_panels = calculator.room_panels();
+    let elements = records
+        .iter()
+        .filter(|record| !room_panels.contains(&record.element()))
+        .map(|record| (record.element().to_string(), record.label()))
+        .collect();
     let outcomes: Vec<Result<Vec<AuditRow>, RecordFailure>> = records
         .par_iter()
         .map(|record| {
@@ -197,10 +379,14 @@ pub fn audit_records(
                     let path = mesh_dir.join(format!("{}.mesh", record.mesh_id()));
                     PlantMesh::des_mesh_file(&path).map_err(|error| anyhow!("{}: {error}", path.display()))
                 })
-                .map_err(|error| RecordFailure { label: record.label(), error: format!("{error:#}") })
+                .map_err(|error| RecordFailure {
+                    element: record.element().to_string(),
+                    label: record.label(),
+                    error: format!("{error:#}"),
+                })
         })
         .collect();
-    let mut report = AuditReport { records: records.len(), ..Default::default() };
+    let mut report = AuditReport { records: records.len(), elements, ..Default::default() };
     for outcome in outcomes {
         match outcome {
             Ok(rows) => report.rows.extend(rows),

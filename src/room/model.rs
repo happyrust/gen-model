@@ -1725,6 +1725,13 @@ impl MemoryRoomCalculator {
         &self.room_panel_map().all_panels
     }
 
+    /// 房间号为空或不合命名规则、装载时被筛掉的房间的面板数：它们不进成员判定，里面的构件不会有房间号。
+    pub(crate) fn unnumbered_room_panels(&self) -> usize {
+        let map = self.room_panel_map();
+        let numbered: HashSet<RefnoEnum> = map.rooms.iter().flat_map(|room| room.panels.iter().copied()).collect();
+        map.all_panels.iter().filter(|panel| !numbered.contains(panel)).count()
+    }
+
     /// 一根的两张房间边，拼进该根落库的**同一笔**事务（ADR-073 D1 / W2；模型行在前、这一段在后）。
     /// 按构件先删后插：这一根投影里每个构件各一句 `DELETE {element}<-room_relate`，再把算出来的
     /// 成员边 `INSERT RELATION` 回去——新归属为空的构件只剩那句 DELETE，旧边随之清掉。构件本身是
