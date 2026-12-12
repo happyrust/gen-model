@@ -69,6 +69,10 @@ pub fn enqueue(
     epoch_id: u64,
 ) -> Enqueued {
     let reinit_requested = reinit_requested && intent == BatchIntent::Reinitialize;
+    let running_end = queue
+        .iter()
+        .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
+        .map(|b| b.end_sesno);
     if let Some(queued) = queue
         .iter_mut()
         .find(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
@@ -112,7 +116,9 @@ pub fn enqueue(
             return Enqueued::AlreadyCovered;
         }
         if intent == BatchIntent::ApplyWindow && queued.intent == BatchIntent::ModelOnly {
-            let next_start = applied_sesno.saturating_add(1);
+            let next_start = applied_sesno
+                .saturating_add(1)
+                .max(running_end.map_or(i32::MIN, |end| end.saturating_add(1)));
             let next_end = queued.end_sesno.max(file_latest_sesno);
             if !covers(next_start, next_end) {
                 return if previous_model_start != queued.model_start_sesno {
@@ -161,10 +167,6 @@ pub fn enqueue(
         };
     }
 
-    let running_end = queue
-        .iter()
-        .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
-        .map(|b| b.end_sesno);
     let effective_end_sesno = if intent == BatchIntent::ModelOnly {
         running_end
             .map(|end| end.max(file_latest_sesno))
@@ -455,6 +457,27 @@ mod tests {
             DataPhase::Design,
             1,
         )
+    }
+
+    #[test]
+    fn apply_window_upgrading_queued_model_only_starts_after_running_end() {
+        let mut running = queued(7, 100, 120);
+        running.intent = BatchIntent::ModelOnly;
+        running.model_start_sesno = Some(99);
+        running.state = BatchState::Running;
+        let mut behind = queued(7, 120, 120);
+        behind.intent = BatchIntent::ModelOnly;
+        behind.model_start_sesno = Some(120);
+        let mut queue = vec![running, behind];
+
+        live_trigger(&mut queue, 7, "DESI", 99, 130);
+
+        let row = queue
+            .iter()
+            .find(|b| b.state == BatchState::Queued)
+            .unwrap();
+        assert_eq!(row.intent, BatchIntent::ApplyWindow);
+        assert_eq!((row.start_sesno, row.end_sesno), (121, 130));
     }
 
     #[test]
