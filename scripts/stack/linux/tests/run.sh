@@ -454,7 +454,16 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}'
                 fi ;;
-            */api/v1/tasks\?*)
+            */api/v1/tasks\?state=running*)
+                # A different task really is running; it must drain before init returns.
+                if [[ -e "$WORK/hist_running" ]]; then
+                    printf 'running_drained\n' >>"$WORK/hist_calls"
+                    HTTP_BODY='{"tasks":[]}'
+                else
+                    : >"$WORK/hist_running"
+                    HTTP_BODY='{"tasks":[{"task_id":"other-live","dbnum":9001,"kind":"external"}]}'
+                fi ;;
+            */api/v1/tasks\?state=failed*)
                 printf 'failed_tasks_hit\n' >>"$WORK/hist_calls"
                 HTTP_BODY='{"tasks":[{"task_id":"t-old-z","dbnum":7997,"finished_at":"2020-01-01T00:00:00Z","error":"old-z"},{"task_id":"t-old-8","dbnum":7997,"finished_at":"2020-01-01T08:00:00+08:00","error":"old-8"},{"task_id":"t-old-minus5","dbnum":7997,"finished_at":"2020-01-01T00:00:00-05:00","error":"old-m5"},{"task_id":"t-bad-ts","dbnum":7997,"finished_at":"not-a-timestamp","error":"bad-ts"}]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
@@ -471,6 +480,7 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：首轮轮询命中 failed 回退分支且忽略 Z/+08:00/-05:00/无效时间戳旧记录，返回 0' 0 "$CODE"
 contains 'cmd_init：确认实际请求了 /api/v1/tasks?state=failed' 'failed_tasks_hit' "$(cat "$WORK/hist_calls" 2>/dev/null || true)"
+contains 'cmd_init：历史失败不算在跑，但其他真正运行的任务必须等它结束' 'running_drained' "$(cat "$WORK/hist_calls" 2>/dev/null || true)"
 
 OUT=$( (
     sleep() { :; }
@@ -479,7 +489,8 @@ OUT=$( (
         HTTP_STATUS=200; HTTP_ERROR=''
         case "$1" in
             */api/v1/dbnums) HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}' ;;
-            */api/v1/tasks\?*) HTTP_BODY="{\"tasks\":[{\"task_id\":\"t-now\",\"dbnum\":7997,\"finished_at\":\"$fresh_iso\",\"error\":\"当轮带时区真实报错\"}]}" ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/tasks\?state=failed*) HTTP_BODY="{\"tasks\":[{\"task_id\":\"t-now\",\"dbnum\":7997,\"finished_at\":\"$fresh_iso\",\"error\":\"当轮带时区真实报错\"}]}" ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
             *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
@@ -517,7 +528,11 @@ OUT=$( (
                     HTTP_BODY='{"task_id":"t-same","state":"queued"}'
                 fi ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
-            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}'
+                # t-same finished on poll 3. Keep the real blocked t-wait row visible.
+                if (( $(<"$WORK/blk_polls") >= 3 )); then
+                    HTTP_BODY=$("$JQ" -c '.rows |= map(select(.task_id != "t-same"))' <<<"$HTTP_BODY")
+                fi ;;
             *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
@@ -531,15 +546,21 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：真实 queued 阻塞行不死锁 backend_busy 且同相 design blocker 不误跳过，返回 7' 7 "$CODE"
 contains 'cmd_init：前置阻塞输出 SYST 原因' 'SYST 解析失败' "$OUT"
+contains 'cmd_init：同阶段无关旧阻塞不得跳过库 8400' '✓ 库 8400 初始化完成' "$OUT"
 
 OUT=$( (
     sleep() { :; }
-    rm -f "$WORK/h1_polls"
+    rm -f "$WORK/h1_started" "$WORK/h1_states"
+    # Preflight precedes enqueue; initialized may become true while that task is running.
     printf '0\n' >"$WORK/h1_polls"
     http_get() {
         HTTP_STATUS=200; HTTP_ERROR=''
         case "$1" in
             */api/v1/dbnums)
+                if [[ ! -e "$WORK/h1_started" ]]; then
+                    HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false},{"dbnum":8600,"initialized":false}]}'
+                    return 0
+                fi
                 local p
                 p=$(cat "$WORK/h1_polls")
                 p=$(( p + 1 ))
@@ -548,7 +569,13 @@ OUT=$( (
             */api/v1/tasks/t-ok)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}'; else HTTP_BODY='{"task_id":"t-ok","state":"running"}'; fi ;;
             */api/v1/tasks/t-part)
-                if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-part","state":"partial","error":"部分模型根失败"}'; else HTTP_BODY='{"task_id":"t-part","state":"running"}'; fi ;;
+                if (( $(<"$WORK/h1_polls") >= 2 )); then
+                    echo partial >>"$WORK/h1_states"
+                    HTTP_BODY='{"task_id":"t-part","state":"partial","error":"部分模型根失败"}'
+                else
+                    echo running >>"$WORK/h1_states"
+                    HTTP_BODY='{"task_id":"t-part","state":"running"}'
+                fi ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
             *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
@@ -556,6 +583,8 @@ OUT=$( (
     }
     http_post() {
         HTTP_STATUS=200; HTTP_ERROR=''
+        [[ "$1" == */api/v1/update/execute ]] || return 1
+        printf '%s' "$2" >"$WORK/h1_started"
         HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
         return 0
     }
@@ -563,6 +592,9 @@ OUT=$( (
 ) 2>&1 ); CODE=$?
 check 'cmd_init：H1 initialized=true 时仍等任务终态 partial 并返回 7' 7 "$CODE"
 contains 'cmd_init：H1 输出 partial 错误详情' '部分模型根失败' "$OUT"
+
+check 'cmd_init：H1 确实提交了本轮的两个库' '7997,8600' "$("$JQ" -r '.dbnums | join(",")' "$WORK/h1_started" 2>/dev/null)"
+contains 'cmd_init：H1 已标初始化仍从 running 跟踪到 partial' $'running\npartial' "$(cat "$WORK/h1_states" 2>/dev/null || true)"
 
 OUT=$( (
     sleep() { :; }
