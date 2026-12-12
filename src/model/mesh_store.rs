@@ -1675,6 +1675,10 @@ mod tests {
         verify_content_addressed_lines(&c_path, &c_id).unwrap();
     }
 
+    fn mesh_modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
     #[test]
     fn verified_mesh_cache_short_circuits_non_racy_files_and_invalidates_on_change_or_purge() {
         let dir = tempfile::tempdir().unwrap();
@@ -1683,14 +1687,14 @@ mod tests {
         mesh.ser_to_file(&path).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
+        let now = mesh_modified(&path);
         // Recorded immediately after write: within racy window -> must NOT cache or short-circuit.
         cache.record_verified(&path, true, 16, now);
         assert_eq!(cache.stats(true, 16).entries, 0, "racy write must not pollute cache entries");
         assert!(!cache.try_clean_hit(&path, true), "within racy window must still verify");
 
         // Recorded past the racy window -> clean hit with metadata match.
-        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
+        let later = now + RACY_CLEAN_WINDOW;
         cache.record_verified(&path, true, 16, later);
         assert_eq!(cache.stats(true, 16).entries, 1);
         assert!(cache.try_clean_hit(&path, true), "non-racy matching file must short-circuit");
@@ -1703,7 +1707,7 @@ mod tests {
 
         // Explicit invalidation (mesh_purge hook) clears path entry.
         mesh.ser_to_file(&path).unwrap();
-        cache.record_verified(&path, true, 16, later);
+        cache.record_verified(&path, true, 16, mesh_modified(&path) + RACY_CLEAN_WINDOW);
         assert!(cache.try_clean_hit(&path, true));
         cache.invalidate_path(&path);
         assert!(!cache.try_clean_hit(&path, true));
@@ -1720,16 +1724,16 @@ mod tests {
         mesh.ser_to_file(&clean_b).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
-        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
-        cache.record_verified(&clean_a, true, 2, later);
-        cache.record_verified(&clean_b, true, 2, later);
+        // 文件年龄相对实际修改时间构造，不依赖 CI 的调度速度。
+        let clean = |path: &Path| cache.record_verified(path, true, 2, mesh_modified(path) + RACY_CLEAN_WINDOW);
+        clean(&clean_a);
+        clean(&clean_b);
         assert_eq!(cache.stats(true, 2).entries, 2);
         assert_eq!(cache.stats(true, 2).evicted, 0);
 
         // Recording a newly-written racy file when the cache is full must not evict clean entries.
         mesh.ser_to_file(&racy_c).unwrap();
-        cache.record_verified(&racy_c, true, 2, SystemTime::now());
+        cache.record_verified(&racy_c, true, 2, mesh_modified(&racy_c));
         let stats = cache.stats(true, 2);
         assert_eq!(stats.entries, 2);
         assert_eq!(stats.evicted, 0);
@@ -1738,7 +1742,8 @@ mod tests {
         assert!(!cache.try_clean_hit(&racy_c, true));
 
         // Re-recording an existing clean path while racy must invalidate its stale clean entry.
-        cache.record_verified(&clean_a, true, 2, SystemTime::now());
+        mesh.ser_to_file(&clean_a).unwrap();
+        cache.record_verified(&clean_a, true, 2, mesh_modified(&clean_a));
         assert_eq!(cache.stats(true, 2).entries, 1);
         assert!(!cache.try_clean_hit(&clean_a, true));
         assert!(cache.try_clean_hit(&clean_b, true));
@@ -1746,17 +1751,16 @@ mod tests {
         // Clean insert over capacity evicts cleanly and clear() resets approx_entries.
         let clean_d = dir.path().join("clean_d.mesh");
         mesh.ser_to_file(&clean_d).unwrap();
-        let far_later = SystemTime::now() + RACY_CLEAN_WINDOW + Duration::from_secs(2);
-        cache.record_verified(&racy_c, true, 2, far_later);
-        cache.record_verified(&clean_d, true, 2, far_later);
+        clean(&racy_c);
+        clean(&clean_d);
         let after_evict = cache.stats(true, 2);
         assert!(after_evict.entries <= 2, "{after_evict:?}");
         assert!(after_evict.evicted >= 1, "{after_evict:?}");
 
         assert!(cache.clear() > 0);
         assert_eq!(cache.stats(true, 2).entries, 0);
-        cache.record_verified(&clean_a, true, 2, far_later);
-        cache.record_verified(&clean_b, true, 2, far_later);
+        clean(&clean_a);
+        clean(&clean_b);
         assert_eq!(cache.stats(true, 2).entries, 2);
     }
 
