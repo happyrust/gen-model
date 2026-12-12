@@ -796,6 +796,9 @@ impl BatchControlPlane {
                                     meta.regen_roots.sort();
                                     meta.regen_roots.dedup();
                                 }
+                                if row.intent == BatchIntent::Reinitialize {
+                                    meta.regen_roots.clear();
+                                }
                                 merge_catalogue_stamps(
                                     &mut meta.catalogue_stamps,
                                     &found.catalogue_stamps,
@@ -2038,6 +2041,35 @@ mod tests {
             seq += 1;
             format!("db-test-{seq}")
         }
+    }
+
+    #[test]
+    fn reinitialize_absorbing_queued_model_only_drops_regen_roots() {
+        let cp = plane();
+        let mut id = next_id();
+        let cascade = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(727),
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            ..found(8000, 727, 728)
+        };
+        let _ = cp.enqueue(&cascade, false, "t1", &mut id);
+        let reinit = DiscoveredBatch {
+            intent: BatchIntent::Reinitialize,
+            model_start_sesno: Some(0),
+            ..found(8000, 727, 730)
+        };
+        let _ = cp.enqueue(&reinit, false, "t2", &mut id);
+
+        let rows = cp.snapshot();
+        assert_eq!(rows.len(), 1);
+        let meta = cp
+            .lock()
+            .meta
+            .get(&(8000, false))
+            .cloned()
+            .expect("queued meta");
+        assert!(meta.regen_roots.is_empty());
     }
 
     #[test]
