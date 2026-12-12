@@ -38,7 +38,7 @@ use crate::model_domain::rigid_motion::{
 };
 use crate::model::rigid_republish::republish_records;
 use crate::model::mesh_store::{
-    E3dPersistReport, LineKind, MeshTicket, MeshWrite, await_mesh_tickets, baked_lines_id,
+    E3dPersistReport, LineKind, MeshTicket, MeshWrite, MeshWriteDrain, await_mesh_tickets, baked_lines_id,
     baked_mesh_id, canonical_mesh_id, element_mesh, enqueue_mesh_file, ensure_lines_file,
     geometry_record_id, read_mesh_file,
 };
@@ -836,6 +836,7 @@ pub(crate) async fn apply_geometry_delta_on(
                 removals,
                 None,
                 owners,
+                None,
             )?;
             crate::model::write_behind::publish(vec![commit])?;
             report
@@ -909,9 +910,7 @@ pub(crate) fn project_historical_records(
         baked.push(bake_element(element, mesh_dir, None)?);
     }
     let (commit, report) =
-        project_geometry_delta(dbnum, source_sesno, baked, Vec::new(), None, owners)?;
-    // 历史快照的入口自己烤网格：返回前等单文件发布齐，与生成各入口同一个收尾。
-    crate::model::mesh_store::drain_mesh_writes()?;
+        project_geometry_delta(dbnum, source_sesno, baked, Vec::new(), None, owners, None)?;
     Ok(HistoricalProjection { commit, report })
 }
 
@@ -923,6 +922,7 @@ pub(crate) fn project_geometry_delta(
     removals: Vec<GeometryId>,
     publication: Option<&RootPublication>,
     owners: &BTreeMap<(u32, u32), RefNo>,
+    mesh_task: Option<&mut MeshWriteDrain>,
 ) -> anyhow::Result<(ProjectionCommit, E3dPersistReport)> {
     // 持久契约：引用一份网格的记录（当前投影、初始化日志、历史快照）都从这里折出来，
     // 所以先等这批网格持久（盘上已有的校验过；新的进了日志并刷盘，单文件随后由写盘池发布），
@@ -954,7 +954,9 @@ pub(crate) fn project_geometry_delta(
         report.removed += 1;
     }
 
+    let mut files = MeshWriteDrain::default();
     for (element, mesh_write) in upserts.into_iter().zip(mesh_writes) {
+        files.track(&element.mesh_write);
         let source_refno = geometry_source_refno(&element.geometry_id)?;
         let record_id = geometry_record_id(&element.geometry_id, source_refno);
         let ancestors = ancestor_chain(source_refno, owners)?;
@@ -1045,6 +1047,7 @@ pub(crate) fn project_geometry_delta(
         ));
     }
     report.unique_meshes = report.mesh_ids.len();
+    files.finish_or_defer(mesh_task)?;
     Ok((commit, report))
 }
 

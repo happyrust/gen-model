@@ -4,6 +4,7 @@
 //! 是另一层适配器的事，它从存储里读结构化记录，不必回头再算一遍几何。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use crate::model::mesh_store::MeshWriteDrain;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -864,6 +865,7 @@ impl E3dModelService {
             .iter()
             .map(|value| parse_refno(value))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut mesh_task = MeshWriteDrain::default();
         let report = self
             .generate_refs(
                 dbnum,
@@ -874,11 +876,12 @@ impl E3dModelService {
                 failure_policy,
                 &input.dependency_sessions,
                 None,
+                &mut mesh_task,
             )
             .await?;
         // 新网格凭日志放行，单文件由写盘池补齐；收尾前等齐，盘上布局对外完整。
         // （切片消费端也走 `generate_refs`，所以 drain 只在这些外层入口上，不进每片的发布。）
-        tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
+        mesh_task.finish().await?;
         Ok(report)
     }
 
@@ -1000,8 +1003,20 @@ impl E3dModelService {
     /// root.  Only this phase commits into the projection store.
     pub async fn persist_memory_batch(
         &self,
+        batch: GeneratedMemoryBatch,
+        failure_policy: GeometryFailurePolicy,
+    ) -> anyhow::Result<E3dPersistReport> {
+        let mut mesh_task = MeshWriteDrain::default();
+        let report = self.persist_memory_batch_with_meshes(batch, failure_policy, &mut mesh_task).await?;
+        mesh_task.finish().await?;
+        Ok(report)
+    }
+
+    async fn persist_memory_batch_with_meshes(
+        &self,
         mut batch: GeneratedMemoryBatch,
         failure_policy: GeometryFailurePolicy,
+        mesh_task: &mut MeshWriteDrain,
     ) -> anyhow::Result<E3dPersistReport> {
         let lock_probe = crate::bench_probe::span("persist.db_generation_lock_wait");
         let _generation_guard = db_generation_lock(batch.dbnum).lock_owned().await;
@@ -1038,6 +1053,7 @@ impl E3dModelService {
                     failure_policy,
                     &batch.dependency_sessions,
                     Some(&mut memory_chunk),
+                    mesh_task,
                 )
                 .await?;
             total.merge_counts(report);
@@ -1071,7 +1087,8 @@ impl E3dModelService {
             drop(tx);
             result
         };
-        let freeze = async move {
+        let mut mesh_task = MeshWriteDrain::default();
+        let freeze = async {
             // 一库一份的子树签名上下文：所有批共享同一个 index Arc，见到第一批时建一次。
             let mut signature_index: Option<PanelSignatureIndex> = None;
             while let Some(batch) = rx.recv().await {
@@ -1109,6 +1126,7 @@ impl E3dModelService {
                             Vec::new(),
                             Some(&publication),
                             &batch.index.owners,
+                            Some(&mut mesh_task),
                         )?;
                         // 内容签名：DFS 读到的元素（visited）全落在子树里，才证明「子树位置未变 ⇒
                         let ctx = signature_index
@@ -1122,8 +1140,8 @@ impl E3dModelService {
                                 projection.panel_signature = Some(subtree_sig);
                             }
                         }
-                        // Mesh files are content addressed and `project_geometry_delta` has
-                        // already waited for every referenced one to be fsynced and published.
+                        // New files are journal-durable here. This task confirms their
+                        // individual publication after the last slice.
                         Ok(projection)
                     })()
                     .map_err(|e| format!("{e:#}"));
@@ -1136,7 +1154,7 @@ impl E3dModelService {
         };
         futures::future::try_join(produce, freeze).await?;
         // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
-        tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
+        mesh_task.finish().await?;
         Ok(())
     }
 
@@ -1168,10 +1186,11 @@ impl E3dModelService {
             drop(sender);
             outcome
         };
-        let consume = async move {
+        let mut mesh_task = MeshWriteDrain::default();
+        let consume = async {
             let mut total = E3dPersistReport::default();
             while let Some(slice) = receiver.recv().await {
-                match self.persist_memory_batch(slice, failure_policy).await {
+                match self.persist_memory_batch_with_meshes(slice, failure_policy, &mut mesh_task).await {
                     Ok(report) => total.merge_counts(report),
                     Err(error) => {
                         // Stop the producer at its next hand-off rather than
@@ -1187,7 +1206,7 @@ impl E3dModelService {
         let total = consumed?;
         produced?;
         // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
-        tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
+        mesh_task.finish().await?;
         Ok(total)
     }
 
@@ -1198,6 +1217,7 @@ impl E3dModelService {
         &self,
         batch: GeneratedMemoryBatch,
         failure_policy: GeometryFailurePolicy,
+        mesh_task: &mut MeshWriteDrain,
     ) -> anyhow::Result<InitialSliceProjection> {
         let GeneratedMemoryBatch {
             dbnum,
@@ -1262,6 +1282,7 @@ impl E3dModelService {
                 Vec::new(),
                 Some(&publication),
                 &index.owners,
+                Some(&mut *mesh_task),
             )?;
             // 初始切片与整根重生成同一条规矩：P 点行与 3D 线框随根落。
             commit.point_sets = Some(crate::model::ptset_rows::project_point_sets(
@@ -1855,6 +1876,7 @@ impl E3dModelService {
         failure_policy: GeometryFailurePolicy,
         dependency_sessions: &DependencySessions,
         mut memory_snapshots: Option<&mut Vec<(RefNo, BakedSnapshot)>>,
+        mesh_task: &mut MeshWriteDrain,
     ) -> anyhow::Result<E3dPersistReport> {
         let store = ModelMemoryStore::global();
         let mut total = E3dPersistReport {
@@ -2020,6 +2042,7 @@ impl E3dModelService {
                 removals,
                 Some(&publication),
                 &index.owners,
+                Some(&mut *mesh_task),
             )?;
             // bake 时算好的房间边随这一根的回执走（B/T3）：只有整根重生成这一条路带；清单没变、几何一条不重写的
             let projected_lines =

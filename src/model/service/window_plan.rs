@@ -1191,6 +1191,7 @@ impl<'a> UnitDeltaProducer<'a> {
             outcome.removals,
             None,
             &self.target.index.owners,
+            None,
         )?;
         for removed_id in &commit.removals {
             line_removals.push(format!("cl_{removed_id}"));

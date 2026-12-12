@@ -178,7 +178,7 @@ fn an_invalid_implied_tube_survives_projection_for_the_ui() {
     let owners = BTreeMap::from([((root.word0, root.word1), root), ((branch.word0, branch.word1), root),]);
     let mut tube = baked_tube(branch, 0, "diagnostic_tube");
     tube.is_invalid_tubi = true;
-    let (commit, _) = project_geometry_delta(7997, 42, vec![tube], Vec::new(), None, &owners).expect("project invalid tube");
+    let (commit, _) = project_geometry_delta(7997, 42, vec![tube], Vec::new(), None, &owners, None).expect("project invalid tube");
     assert!(commit.upserts[0].tube.as_ref().unwrap().invalid);
 }
 
@@ -195,6 +195,7 @@ fn project_historical_records_matches_the_legacy_bake_then_project() {
         Vec::new(),
         None,
         &owners,
+        None,
     )
     .unwrap();
     let shared_dir = tempfile::tempdir().unwrap();
@@ -271,7 +272,7 @@ fn bake_time_room_input_matches_the_projected_record() {
         )
         .expect("bake-time room input");
         let (commit, _) =
-            project_geometry_delta(24383, 42, vec![element], Vec::new(), None, &owners).expect("project");
+            project_geometry_delta(24383, 42, vec![element], Vec::new(), None, &owners, None).expect("project");
         let record = &commit.upserts[0];
         assert_eq!(input.element(), record.element(), "{shape}");
         assert_eq!(input.label(), record.label(), "{shape}");
@@ -395,7 +396,7 @@ fn baking_computes_the_same_room_edges_the_flush_would_and_fails_the_root_when_i
             local_bounds: baked.local_bounds,
             room_edges: Vec::new(),
         };
-        let (commit, _) = project_geometry_delta(8000, 1, vec![clone], Vec::new(), None, &owners).expect("project");
+        let (commit, _) = project_geometry_delta(8000, 1, vec![clone], Vec::new(), None, &owners, None).expect("project");
         let record = &commit.upserts[0];
         let from_flush = rooms.calculate_for_root(std::slice::from_ref(record)).unwrap();
         assert_eq!(
@@ -786,6 +787,7 @@ fn a_reprojected_root_resets_its_branch_tubes_and_drops_stale_geometry() {
         Vec::new(),
         None,
         &owners,
+        None,
     )
     .expect("first projection");
     store.commit(ProjectionScope::Current, vec![first]);
@@ -804,6 +806,7 @@ fn a_reprojected_root_resets_its_branch_tubes_and_drops_stale_geometry() {
         stale,
         None,
         &owners,
+        None,
     )
     .expect("second projection");
     assert_eq!((report.upserted, report.removed), (2, 1));
@@ -932,6 +935,7 @@ fn a_unit_root_on_its_baseline_publishes_a_partial_commit_and_replays_idempotent
                 vec![GeometryId::Element { refno: RefNo::new(24383, 107).to_string(), }],
                 None,
                 &owners,
+                None,
             )?;
             Ok(UnitDelta {
                 tube_branch_resets: delta.tube_branch_resets,
@@ -1194,6 +1198,7 @@ fn the_tube_segment_gate_rejects_unreset_unaccounted_and_short_branches() {
             Vec::new(),
             None,
             &owners,
+            None,
         )
         .expect("tube projection")
         .0
@@ -1262,6 +1267,7 @@ fn a_partial_delta_missing_one_tube_segment_falls_back_before_publishing() {
         Vec::new(),
         None,
         &owners,
+        None,
     )
     .expect("seed");
     let (manifest, geometry_count) = manifest_hash(&seed.upserts).unwrap();
@@ -1290,6 +1296,7 @@ fn a_partial_delta_missing_one_tube_segment_falls_back_before_publishing() {
             Vec::new(),
             None,
             &owners,
+            None,
         )?;
         Ok(UnitDelta {
             tube_branch_resets: delta.tube_branch_resets,
@@ -1724,3 +1731,30 @@ fn unit_delta_falls_back_when_subplan_touches_ptset_bearing_elements() {
     );
 }
 
+#[tokio::test]
+async fn journaled_file_failure_blocks_direct_projection_or_its_own_terminal_fence() {
+    for deferred in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Arc::new(crate::room::model::box_mesh_for_test(glam::Vec3::ZERO, glam::Vec3::ONE));
+        let id = baked_mesh_id(&mesh);
+        let path = dir.path().join(format!("{id}.mesh"));
+        let journal = crate::model::mesh_journal::journal_for(dir.path());
+        assert!(!journal.was_listed(path.file_name().unwrap().to_str().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        let root = RefNo::new(24383, 10);
+        let mut element = baked_element(root, &id);
+        element.mesh_write = crate::model::mesh_store::enqueue_mesh_file(path.clone(), mesh);
+        let owners = BTreeMap::from([((root.word0, root.word1), root)]);
+        let mut task = MeshWriteDrain::default();
+        let projected = project_geometry_delta(
+            7999, 42, vec![element], vec![], None, &owners, deferred.then_some(&mut task),
+        );
+        let error = if deferred {
+            assert!(projected.is_ok(), "日志已持久，应允许随切片移交");
+            task.finish().await.unwrap_err()
+        } else {
+            projected.err().expect("直写必须在发布前报告错误")
+        };
+        assert!(error.to_string().contains(&path.display().to_string()));
+    }
+}
