@@ -211,8 +211,8 @@ pub(crate) fn build_tri_mesh(
     let file_path = mesh_dir.join(format!("{geo_hash}.mesh"));
     let mesh = crate::model::mesh_store::read_mesh_file(&file_path)
         .map_err(|error| format!("{}: {error:#}", file_path.display()))?;
-    crate::room::predicate::panel_tri_mesh(&mesh, matrix)
-        .ok_or_else(|| format!("{}: 三角网转换失败", file_path.display()))
+    crate::room::predicate::panel_tri_mesh_checked(&mesh, matrix)
+        .map_err(|refusal| format!("{}: {refusal}", file_path.display()))
 }
 
 /// 一张世界坐标三角网占的字节（顶点 + 索引），`mesh_bytes` 指标的口径。
@@ -402,6 +402,11 @@ pub(crate) struct MeshWarmStats {
 
 impl ResidentRoomModel {
     pub(crate) fn input_version(&self) -> String {
+        self.input_version_with(crate::room::predicate::PREDICATE_VERSION)
+    }
+
+    /// [`Self::input_version`] 的本体；判据版本单独作参数，测试才能证明它参与了摘要。
+    pub(crate) fn input_version_with(&self, predicate_version: &str) -> String {
         // Registration keywords and room-code parsing can change without an E3D
         let mut rooms: Vec<_> = self
             .map
@@ -418,6 +423,8 @@ impl ResidentRoomModel {
         excluded.sort();
         let mut digest = Sha256::new();
         digest.update(b"room-memory-input-v1");
+        digest.update(predicate_version.as_bytes());
+        digest.update([0u8]);
         digest.update(self.digest.as_bytes());
         digest.update(self.geometry_digest.as_bytes());
         digest.update(format!("{rooms:?}:{excluded:?}").as_bytes());

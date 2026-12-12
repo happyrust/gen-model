@@ -112,6 +112,10 @@ pub struct RoomMembership {
     pub inside_count: Option<u8>,
     /// 元素中心到面板中心的距离，平局时越小越强。老边没有这一格时 `null`。
     pub center_dist: Option<f32>,
+    /// 精确关系：`contained` / `intersecting` / `encloses`。老边没有这一格时 `null`。
+    pub relation: Option<String>,
+    /// 元素体积落在房间内的比例（0–1），主排序键。老边没有、体积求交做不了时 `null`。
+    pub overlap_fraction: Option<f64>,
     /// 这条归属来自某个后代（成员、成员的成员……）而非元素自身。
     pub via_member: bool,
 }
@@ -125,6 +129,8 @@ struct Edge {
     room_num: String,
     inside_count: Option<u8>,
     center_dist: Option<f32>,
+    relation: Option<String>,
+    overlap_fraction: Option<f64>,
     /// 这条边挂在谁身上：元素自身或某个后代。
     holder: RefU64,
 }
@@ -180,6 +186,17 @@ fn edge_strength(edge: &Edge) -> (Option<u8>, Option<f32>) {
     (edge.inside_count, edge.center_dist)
 }
 
+/// 主房间口径（与 `fn::room_relate_of` 同序）：体积比例降序为第一键（缺的算最弱），再接 [`strength_cmp`]。
+fn edge_cmp(a: &Edge, b: &Edge) -> Ordering {
+    let fraction = match (a.overlap_fraction, b.overlap_fraction) {
+        (Some(x), Some(y)) => y.total_cmp(&x),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    };
+    fraction.then_with(|| strength_cmp(edge_strength(a), edge_strength(b)))
+}
+
 /// 与 `fn::room_code` 同构：前缀 = 房间名去掉首 `/` 后按 `-` 分割的首段；
 /// 房号 4 位原样，5 位去掉第 2 个字符（`RM301` -> `R301`），其余长度算不出。
 fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
@@ -222,7 +239,7 @@ fn merge_edges(self_refno: RefU64, edges: Vec<Edge>) -> Vec<Edge> {
             Entry::Occupied(mut slot) => {
                 let current = slot.get_mut();
                 // 平局保自身边：强度一样时「自己在房里」比「成员在房里」说得更直接。
-                let ord = strength_cmp(edge_strength(&edge), edge_strength(current))
+                let ord = edge_cmp(&edge, current)
                     .then_with(|| (edge.holder != self_refno).cmp(&(current.holder != self_refno)));
                 if ord.is_lt() {
                     *current = edge;
@@ -232,7 +249,7 @@ fn merge_edges(self_refno: RefU64, edges: Vec<Edge>) -> Vec<Edge> {
     }
     let mut merged: Vec<Edge> = best.into_values().collect();
     merged.sort_by(|a, b| {
-        strength_cmp(edge_strength(a), edge_strength(b))
+        edge_cmp(a, b)
             .then_with(|| a.room_num.cmp(&b.room_num))
             .then_with(|| a.room.map(|room| room.0).cmp(&b.room.map(|room| room.0)))
             .then_with(|| a.panel.0.cmp(&b.panel.0))
@@ -296,6 +313,27 @@ fn parse_center_dist(value: Option<&Value>) -> Result<Option<f32>> {
         .ok_or_else(|| anyhow!("center_dist 不是数：{value}"))
 }
 
+/// `relation` 一格：缺 → `None`；字符串 → 值；别的一律报错。
+fn parse_relation(value: Option<&Value>) -> Result<Option<String>> {
+    match value.filter(|value| !value.is_null()) {
+        None => Ok(None),
+        Some(Value::String(relation)) => Ok(Some(relation.clone())),
+        Some(other) => bail!("relation 不是字符串：{other}"),
+    }
+}
+
+/// `overlap_fraction` 一格：缺 → `None`；0–1 的数 → 值；别的一律报错。
+fn parse_overlap_fraction(value: Option<&Value>) -> Result<Option<f64>> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_f64()
+        .filter(|fraction| (0.0..=1.0).contains(fraction))
+        .map(Some)
+        .ok_or_else(|| anyhow!("overlap_fraction 不是 0–1 的数：{value}"))
+}
+
 /// 边查询：自身边 ∪ 全部后代的边，一边一行。
 /// `anc CONTAINS` 的结果里）。`($targets)<-room_relate` 按目标分组（每个目标一个边数组），
 /// `array::flatten` 摊平后再投影**显式列**（`SELECT in, room_num, ...`，不是 `SELECT VALUE <-room_relate`），
@@ -307,7 +345,7 @@ fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
     format!(
         "LET $kids = (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {refno_u64}); \
          LET $targets = array::distinct(array::append($kids, {pe_key})); \
-         SELECT in, room_num, inside_count, center_dist, out \
+         SELECT in, room_num, inside_count, center_dist, relation, overlap_fraction, out \
          FROM array::flatten(($targets)<-room_relate);"
     )
 }
@@ -339,6 +377,10 @@ async fn read_edges_on(
         inside_count: Option<Value>,
         #[serde(default)]
         center_dist: Option<Value>,
+        #[serde(default)]
+        relation: Option<Value>,
+        #[serde(default)]
+        overlap_fraction: Option<Value>,
         out: RefnoEnum,
     }
 
@@ -362,6 +404,9 @@ async fn read_edges_on(
                 room_num: parse_room_num(row.room_num.as_ref()).with_context(label)?,
                 inside_count: parse_inside_count(row.inside_count.as_ref()).with_context(label)?,
                 center_dist: parse_center_dist(row.center_dist.as_ref()).with_context(label)?,
+                relation: parse_relation(row.relation.as_ref()).with_context(label)?,
+                overlap_fraction: parse_overlap_fraction(row.overlap_fraction.as_ref())
+                    .with_context(label)?,
                 holder: row.out.refno(),
             })
         })
@@ -543,6 +588,8 @@ fn edges_from_read_through_reply(self_refno: RefU64, reply: &Value) -> Result<Ve
                 room_num: parse_room_num(field("room_num")).with_context(label)?,
                 inside_count: parse_inside_count(field("inside_count")).with_context(label)?,
                 center_dist: parse_center_dist(field("center_dist")).with_context(label)?,
+                relation: parse_relation(field("relation")).with_context(label)?,
+                overlap_fraction: parse_overlap_fraction(field("overlap_fraction")).with_context(label)?,
                 holder: refno_field("holder")
                     .with_context(label)?
                     .unwrap_or(self_refno),
@@ -617,6 +664,8 @@ fn membership_of(self_refno: RefU64, edge: Edge, names: &HashMap<u64, String>) -
         panel: edge.panel.to_string(),
         inside_count: edge.inside_count,
         center_dist: edge.center_dist,
+        relation: edge.relation,
+        overlap_fraction: edge.overlap_fraction,
         via_member: edge.holder != self_refno,
         room_num: edge.room_num,
     }
@@ -696,8 +745,32 @@ mod tests {
             room_num: room_num.to_string(),
             inside_count: strength.0,
             center_dist: strength.1,
+            relation: None,
+            overlap_fraction: None,
             holder: refno(holder),
         }
+    }
+
+    /// 体积比例是第一键：比例大的胜过 `inside_count` 更大的；没有比例的排在有比例的后面。
+    #[test]
+    fn overlap_fraction_orders_before_inside_count() {
+        let with = |panel: u64, room: u64, num: &str, inside: u8, fraction: Option<f64>| Edge {
+            overlap_fraction: fraction,
+            ..edge(panel, Some(room), num, (Some(inside), Some(1.0)), 9)
+        };
+        let merged = merge_edges(
+            refno(9),
+            vec![
+                with(1, 101, "R1", 8, Some(0.2)),
+                with(2, 102, "R2", 3, Some(0.7)),
+                with(3, 103, "R3", 8, None),
+            ],
+        );
+        let order = merged.iter().map(|e| e.room_num.as_str()).collect::<Vec<_>>();
+        assert_eq!(order, ["R2", "R1", "R3"]);
+        assert!(parse_overlap_fraction(Some(&serde_json::json!(1.5))).is_err());
+        assert_eq!(parse_overlap_fraction(Some(&serde_json::json!(0.5))).unwrap(), Some(0.5));
+        assert_eq!(parse_relation(Some(&serde_json::json!("intersecting"))).unwrap().as_deref(), Some("intersecting"));
     }
 
     #[test]
@@ -769,7 +842,7 @@ mod tests {
         let sql = edges_sql("pe:1_2", 4294967298);
         assert!(
             sql.contains(
-                "SELECT in, room_num, inside_count, center_dist, out \
+                "SELECT in, room_num, inside_count, center_dist, relation, overlap_fraction, out \
                  FROM array::flatten(($targets)<-room_relate);"
             ),
             "{sql}"
@@ -1005,6 +1078,8 @@ mod tests {
                 panel: "24383_12".into(),
                 inside_count: None,
                 center_dist: None,
+                relation: None,
+                overlap_fraction: None,
                 via_member: true,
             }],
         };
@@ -1014,7 +1089,7 @@ mod tests {
         assert!(json.get("reason").is_none(), "{json}");
         assert_eq!(json["settled_reason"], NO_GENERATION_ROOT);
         let row = &json["memberships"][0];
-        for key in ["room", "room_code", "inside_count", "center_dist"] {
+        for key in ["room", "room_code", "inside_count", "center_dist", "relation", "overlap_fraction"] {
             assert!(row.get(key).is_some_and(Value::is_null), "{key}: {row}");
         }
         let settled = ElementRoomsReply {

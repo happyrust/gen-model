@@ -181,7 +181,7 @@ pub(crate) fn bake_element(
             // 与 flush 时 `room_stage` 的同族，账本 / 回执的消费方不用分辨是哪一处算的。
             rooms
                 .edges_for_record(&input, || {
-                    crate::room::model::world_points_of(&mesh, input.mesh_to_world)
+                    crate::room::predicate::ElementShape::from_mesh((*mesh).clone(), input.mesh_to_world)
                 })
                 .with_context(|| {
                     format!("room membership of {} could not be computed", input.label)

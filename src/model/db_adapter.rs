@@ -511,6 +511,8 @@ fn room_stage<'a>(
     rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> (Vec<LiveShare<'a>>, Vec<(RefNo, String)>) {
     use rayon::prelude::*;
+    // 计时放在函数里：串行分组与 `persist_shares_concurrently` 两个调用点都要计到。
+    let _probe = crate::bench_probe::span("wb.room_stage");
     // 逐根互不依赖（输入只有该根投影与只读的 `rooms`），按根并行算；`collect` 保序，成败与串行时同序。
     let staged = group
         .par_iter()
@@ -890,9 +892,7 @@ async fn persist_roots_batched_unacked_impl(
     for group in concurrent_groups.chunks(BATCHED_PERSIST_ROOTS_PER_GROUP) {
         out.groups += 1;
         // 房间关卡在写库之前、按根（ADR-073 D1 / D2）：算不出来的根就地记失败，
-        let room_probe = crate::bench_probe::span("wb.room_stage");
         let (live, room_failed) = room_stage(group, rooms);
-        drop(room_probe);
         for (root, error) in room_failed {
             out.push_failure(root, PersistFailureKind::Blocked, error);
         }

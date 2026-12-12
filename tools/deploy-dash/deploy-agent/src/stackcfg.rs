@@ -460,13 +460,7 @@ pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), 
     let parsed: toml::Table = next.parse().map_err(|e| format!("加上房间规则后 stack.toml 读不回来（{e}），没有写入"))?;
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
     if let Some(root) = stack_toml.parent() {
-        let be_path = parsed
-            .get("backend")
-            .and_then(|v| v.as_table())
-            .map(|b| text(b.get("work_dir")))
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
-            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
+        let be_path = backend_dbopt_path(&parsed, root);
         if be_path.is_file() {
             let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
             if let Some(on) = u.enabled {
@@ -489,6 +483,47 @@ pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), 
             }
             std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
         }
+    }
+    Ok(())
+}
+
+/// 已生成的后端配置在哪：`[backend] work_dir` 下的 `DbOption.toml`，没写 `work_dir` 是 `work/backend/DbOption.toml`。
+fn backend_dbopt_path(parsed: &toml::Table, root: &Path) -> std::path::PathBuf {
+    parsed
+        .get("backend")
+        .and_then(|v| v.as_table())
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/backend/DbOption.toml"))
+}
+
+const ROOM_AUDIT_KEY: &str = "room_audit";
+
+/// 房间计算复核开关此刻配成什么（下次启动后端时生效的值）：已生成的后端配置优先，再看
+/// `[backend.config_set]`；都没写是关（后端默认关）。读不到 `stack.toml` 也当关。
+pub fn room_audit_configured(stack_toml: &Path) -> bool {
+    let Some(parsed) = std::fs::read_to_string(stack_toml).ok().and_then(|s| s.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()) else {
+        return false;
+    };
+    let root = stack_toml.parent().unwrap_or(Path::new(""));
+    let work = read_toml_file(&backend_dbopt_path(&parsed, root));
+    let config_set = parsed.get("backend").and_then(|b| b.get("config_set")).and_then(|v| v.as_table()).cloned();
+    [work, config_set].into_iter().flatten().find_map(|t| t.get(ROOM_AUDIT_KEY).and_then(|v| v.as_bool())).unwrap_or(false)
+}
+
+/// 写房间计算复核开关：`stack.toml` 的 `[backend.config_set]`，已生成的后端配置一并改。后端重启后生效。
+pub fn update_room_audit_toml(stack_toml: &Path, on: bool) -> Result<(), String> {
+    let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
+    let value = if on { "true" } else { "false" };
+    let next = set_toml_section_kv(src.trim_start_matches('\u{feff}'), "backend.config_set", ROOM_AUDIT_KEY, value);
+    let parsed: toml::Table = next.parse().map_err(|e| format!("加上复核开关后 stack.toml 读不回来（{e}），没有写入"))?;
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
+    let be_path = backend_dbopt_path(&parsed, stack_toml.parent().unwrap_or(Path::new("")));
+    if be_path.is_file() {
+        let s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
+        std::fs::write(&be_path, set_toml_top_level_kv(&s, ROOM_AUDIT_KEY, value).as_bytes())
+            .map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
     Ok(())
 }
@@ -1736,6 +1771,35 @@ mod tests {
         assert_eq!(parsed_toml["database"]["user"].as_str(), Some("dom\\svc"));
         let parsed_dbopt: toml::Table = std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().parse().unwrap();
         assert_eq!(parsed_dbopt["v_password"].as_str(), Some(special_pass));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_room_audit_switch_lands_in_config_set_and_the_generated_backend_config() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-room-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/backend")).unwrap();
+        let toml_p = dir.join("stack.toml");
+        let dbopt_p = dir.join("work/backend/DbOption.toml");
+        std::fs::write(&toml_p, "[backend]\nport = 8022\n").unwrap();
+        assert!(!room_audit_configured(&toml_p), "都没写就是关");
+
+        // 还没生成后端配置：只进 config_set，下次生成时带进去
+        update_room_audit_toml(&toml_p, true).unwrap();
+        let stack: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        assert_eq!(stack["backend"]["config_set"]["room_audit"].as_bool(), Some(true));
+        assert!(room_audit_configured(&toml_p));
+
+        // 生成过的后端配置一并改，且优先于 config_set
+        std::fs::write(&dbopt_p, "v_port = 8009\nroom_audit = true\n\n[rvm_check]\nenabled = true\n").unwrap();
+        update_room_audit_toml(&toml_p, false).unwrap();
+        let dbopt: toml::Table = std::fs::read_to_string(&dbopt_p).unwrap().parse().unwrap();
+        assert_eq!(dbopt["room_audit"].as_bool(), Some(false));
+        assert_eq!(dbopt["rvm_check"]["enabled"].as_bool(), Some(true), "别的节不动");
+        assert!(!room_audit_configured(&toml_p));
+        std::fs::write(&dbopt_p, "room_audit = true\n").unwrap();
+        assert!(room_audit_configured(&toml_p), "后端读的是生成的那份");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

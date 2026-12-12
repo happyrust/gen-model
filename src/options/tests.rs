@@ -680,6 +680,14 @@ fn the_element_cache_is_on_unless_someone_spells_the_switch_right() {
     assert!(!effective_model_element_cache(Some("off")));
 }
 
+/// `room_audit` 默认关：仓库根 DbOption.toml 只写注释，没设环境变量时 getter 必须是关。
+#[test]
+fn the_room_audit_switch_is_off_unless_configured() {
+    if std::env::var(ROOM_AUDIT_ENV).is_err() {
+        assert!(!room_audit(), "没写 room_audit、没设 AIOS_ROOM_AUDIT 时复核必须关着");
+    }
+}
+
 /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
 /// 配置侧「没写」这一格用 `effective_default_on_switch(None, None)` 断言：缺省、未写或写 `true`
 /// 都求值；显式 `false` 或 `AIOS_GROUP_SCOSEL=0` / `false` 才关。与 `DbOption.toml` 里写死的

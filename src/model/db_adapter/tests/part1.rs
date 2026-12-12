@@ -1879,6 +1879,46 @@ fn room_stage_renders_carried_edges_and_recomputes_when_a_gate_fails() {
     assert!(none[0].room_statements.is_empty());
 }
 
+/// b5ee01dfa 把 `room_stage` 改成按根并行：同一组输入，并行与逐根串行算出的每根语句、边数、来源与根序逐字相同。
+#[test]
+fn room_stage_in_parallel_matches_a_serial_pass_root_by_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let calculator = room_calculator(dir.path());
+    let shares: Vec<RootShare> = (0..48u32)
+        .map(|i| {
+            let root = RefNo::new(24383, 1000 + i * 10);
+            let records = (0..(1 + i % 4))
+                .map(|j| {
+                    let lo = ((i * 37 + j * 113) % 2300) as f32 - 400.;
+                    room_record(RefNo::new(24383, 1000 + i * 10 + j + 1), lo, lo + 50.)
+                })
+                .collect::<Vec<_>>();
+            RootShare { root, records, receipt: None, point_sets: None, lines: None }
+        })
+        .collect();
+    let (parallel, parallel_failed) = room_stage(&shares, Some(&calculator));
+    let mut serial = Vec::new();
+    let mut serial_failed = Vec::new();
+    for share in &shares {
+        match room_stage_one(share, Some(&calculator)) {
+            Ok(live) => serial.push(live),
+            Err(failure) => serial_failed.push(failure),
+        }
+    }
+    assert_eq!(parallel_failed, serial_failed, "算不出来的根（跨面板却没 .mesh）及其次序与串行一致");
+    assert_eq!(parallel.len(), serial.len());
+    assert!(
+        !serial_failed.is_empty() && serial.iter().any(|s| s.room_edges > 0) && serial.iter().any(|s| s.room_edges == 0),
+        "夹具前提：成功在房间里、成功不在房间里、算不出来三种根都有"
+    );
+    for (p, s) in parallel.iter().zip(&serial) {
+        assert_eq!(p.share.root, s.share.root, "根序与串行一致");
+        assert_eq!(p.room_statements, s.room_statements, "根 {}", s.share.root);
+        assert_eq!(p.room_edges, s.room_edges);
+        assert_eq!(p.room_source, s.room_source);
+    }
+}
+
 /// 空 kv-mem 不预建 `pe` / `gen_root` / 属性表也必须能接住一根完整发布：
 #[tokio::test]
 async fn empty_kv_mem_publishes_an_indoor_root_without_attribute_ingestion() {
