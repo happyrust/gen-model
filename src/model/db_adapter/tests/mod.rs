@@ -143,6 +143,9 @@ async fn assert_delete_block_never_iterates_a_table(
         plan.to_string()
     }
 
+    // `geo_relate_ids_in` 的分块读：每块是闭包参数 `$c`，按一小块样例数组去 EXPLAIN 块里那一句。
+    let bindings = [bindings, &[("$c", "[inst_info:a, inst_info:b]")]].concat();
+    let bindings = bindings.as_slice();
     let mut predicated = Vec::new();
     for statement in sql
         .lines()
@@ -152,6 +155,8 @@ async fn assert_delete_block_never_iterates_a_table(
     {
         let select = if let Some((_, select)) = statement.split_once(" = SELECT ") {
             Some(format!("SELECT {select}"))
+        } else if let Some((_, chunk)) = statement.split_once("|$c| ") {
+            Some(chunk.trim_end_matches(')').to_owned())
         } else {
             statement
                 .strip_prefix("DELETE (")
