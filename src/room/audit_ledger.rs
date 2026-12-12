@@ -52,6 +52,10 @@ struct RootAudit {
     note: Option<String>,
     /// 问题构件在 `pe` 上的名字（构件 refno 串 → 名字）；查不到、没名字的不在里面。
     names: BTreeMap<String, String>,
+    /// 每个构件的最终类与子类、每个（构件, 面板）对的类。最小交付单元会嵌套（STRU 套 FRMW），
+    /// 同一构件会出现在几根里；按库合计时靠这两张表按构件去重，不把一个构件数几遍。
+    element_classes: BTreeMap<String, (ElementClass, Option<&'static str>)>,
+    pair_classes: BTreeMap<(String, String), AuditClass>,
 }
 
 impl RootAudit {
@@ -89,6 +93,30 @@ fn class_counts_json(classes: &BTreeMap<ElementClass, usize>) -> Value {
     )
 }
 
+/// 一个库各根的构件类与面板对类按构件（对）合并：同一构件在几根里出现只算一个，取最要紧的类。
+fn merged(
+    roots: &BTreeMap<RefNo, RootAudit>,
+) -> (BTreeMap<&str, (ElementClass, Option<&'static str>)>, BTreeMap<(&str, &str), AuditClass>) {
+    let mut elements: BTreeMap<&str, (ElementClass, Option<&'static str>)> = BTreeMap::new();
+    let mut pairs: BTreeMap<(&str, &str), AuditClass> = BTreeMap::new();
+    for audit in roots.values() {
+        for (element, verdict) in &audit.element_classes {
+            elements
+                .entry(element.as_str())
+                .and_modify(|current| {
+                    if verdict.0 < current.0 {
+                        *current = *verdict;
+                    }
+                })
+                .or_insert(*verdict);
+        }
+        for ((element, panel), class) in &audit.pair_classes {
+            pairs.entry((element.as_str(), panel.as_str())).or_insert(*class);
+        }
+    }
+    (elements, pairs)
+}
+
 impl Ledger {
     fn record(&mut self, key: &str, dbnum: u32, root: RefNo, audit: RootAudit) {
         if self.key != key {
@@ -103,41 +131,42 @@ impl Ledger {
             .dbnums
             .iter()
             .map(|(dbnum, roots)| {
+                // 合计按构件（对）去重：嵌套的单元共享构件，按根相加会把一个构件数几遍。
+                let (element_class, pair_class) = merged(roots);
                 let mut counts: BTreeMap<AuditClass, usize> = BTreeMap::new();
+                for class in pair_class.values() {
+                    *counts.entry(*class).or_default() += 1;
+                }
                 let mut classes: BTreeMap<ElementClass, usize> = BTreeMap::new();
                 let mut subs: BTreeMap<&'static str, usize> = BTreeMap::new();
-                let (mut records, mut pairs, mut problems_total, mut failures_total) = (0, 0, 0, 0);
-                let (mut elements, mut element_problems_total, mut stored_unchecked) = (0, 0, 0);
-                let mut audited_at_ms = 0;
+                for (class, sub) in element_class.values() {
+                    *classes.entry(*class).or_default() += 1;
+                    if let Some(sub) = sub {
+                        *subs.entry(*sub).or_default() += 1;
+                    }
+                }
+                let pairs = pair_class.len();
+                let problems_total = pair_class.values().filter(|class| **class != AuditClass::Agree).count();
+                let elements = element_class.len();
+                let element_problems_total =
+                    element_class.values().filter(|(class, _)| *class != ElementClass::Correct).count();
+                let (mut records, mut stored_unchecked, mut audited_at_ms) = (0, 0, 0);
                 let mut problems = Vec::new();
                 let mut failures = Vec::new();
+                let (mut seen_pairs, mut seen_failures) = (BTreeSet::new(), BTreeSet::new());
                 let mut element_problems: Vec<(RefNo, &ElementVerdict, &str)> = Vec::new();
                 let mut units = Vec::with_capacity(roots.len());
                 for (root, audit) in roots {
                     records += audit.records;
-                    pairs += audit.pairs;
-                    problems_total += audit.problems_total;
-                    failures_total += audit.failures.len();
-                    elements += audit.elements;
-                    element_problems_total += audit.element_problems_total;
                     stored_unchecked += usize::from(!audit.stored_checked);
                     audited_at_ms = audited_at_ms.max(audit.audited_at_ms);
-                    for (class, n) in &audit.counts {
-                        *counts.entry(*class).or_default() += n;
-                    }
-                    for (class, n) in &audit.classes {
-                        *classes.entry(*class).or_default() += n;
-                    }
-                    for (sub, n) in &audit.subs {
-                        *subs.entry(sub).or_default() += n;
-                    }
                     for row in &audit.problems {
-                        if problems.len() < PROBLEMS_PER_DBNUM {
+                        if problems.len() < PROBLEMS_PER_DBNUM && seen_pairs.insert((row.element.as_str(), row.panel.as_str())) {
                             problems.push(problem_json(row, &audit.names));
                         }
                     }
                     for failure in &audit.failures {
-                        if failures.len() < FAILURES_PER_DBNUM {
+                        if seen_failures.insert(failure.element.as_str()) && failures.len() < FAILURES_PER_DBNUM {
                             failures.push(json!({ "element": failure.element, "label": failure.label, "error": failure.error }));
                         }
                     }
@@ -159,10 +188,12 @@ impl Ledger {
                         "note": audit.note,
                     }));
                 }
-                // 最要紧的类排前面，同类按构件。
+                // 最要紧的类排前面，同类按构件；同一构件在几根里都有问题只列一行（列根号小的那根）。
                 element_problems.sort_by(|a, b| a.1.class.cmp(&b.1.class).then_with(|| a.1.element.cmp(&b.1.element)));
+                let mut seen_elements = BTreeSet::new();
                 let element_problems: Vec<Value> = element_problems
                     .into_iter()
+                    .filter(|(_, verdict, _)| seen_elements.insert(verdict.element.as_str()))
                     .take(PROBLEMS_PER_DBNUM)
                     .map(|(root, verdict, name)| verdict_json(root, verdict, name, &self.unit_names))
                     .collect();
@@ -176,7 +207,7 @@ impl Ledger {
                     "counts": counts_json(&counts),
                     "problems_total": problems_total,
                     "problems": problems,
-                    "failures_total": failures_total,
+                    "failures_total": seen_failures.len(),
                     "failures": failures,
                     "elements": elements,
                     "classes": class_counts_json(&classes),
@@ -212,12 +243,14 @@ impl Ledger {
         })
     }
 
-    /// 最终类不是「计算正确」的构件数（含「房间号缺失」），加上复核里出岔子的根数。
+    /// 最终类不是「计算正确」的构件数（含「房间号缺失」，按构件去重），加上复核里出岔子的根数。
     fn problem_count(&self) -> usize {
         self.dbnums
             .values()
-            .flat_map(|roots| roots.values())
-            .map(|audit| audit.element_problems_total + usize::from(audit.note.is_some()))
+            .map(|roots| {
+                merged(roots).0.values().filter(|(class, _)| *class != ElementClass::Correct).count()
+                    + roots.values().filter(|audit| audit.note.is_some()).count()
+            })
             .sum()
     }
 }
@@ -294,6 +327,7 @@ fn fold(
         }
         audit.pairs += 1;
         *audit.counts.entry(row.class).or_default() += 1;
+        audit.pair_classes.insert((row.element.clone(), row.panel.clone()), row.class);
         if row.class != AuditClass::Agree {
             audit.problems_total += 1;
             if audit.problems.len() < PROBLEMS_PER_DBNUM {
@@ -303,6 +337,7 @@ fn fold(
     }
     audit.failures = report.failures;
     for verdict in verdicts {
+        audit.element_classes.insert(verdict.element.clone(), (verdict.class, verdict.sub));
         *audit.classes.entry(verdict.class).or_default() += 1;
         if let Some(sub) = verdict.sub {
             *audit.subs.entry(sub).or_default() += 1;
@@ -658,12 +693,13 @@ mod tests {
         assert_eq!(snap["state"], "ok");
         assert_eq!(db["counts"]["agree"], 2);
         assert_eq!(db["problems_total"], 0);
-        // 每根一个复核不下去的构件，都算问题。
-        assert_eq!(snap["problems"], 2);
+        // 两根里复核不下去的是同一个构件 bad，按构件去重只算一个问题。
+        assert_eq!(snap["problems"], 1);
         assert_eq!(db["audited_at_ms"], 3);
         assert_eq!(db["expected_roots"], 2);
         assert_eq!(db["classes"]["correct"], 2);
-        assert_eq!(db["classes"]["element_model_missing"], 2);
+        assert_eq!(db["classes"]["element_model_missing"], 1);
+        assert_eq!(db["elements"], 3);
         assert_eq!(db["classes"]["wrong"], 0);
         assert_eq!(db["stored_unchecked_roots"], 2);
         assert_eq!(db["units"][0]["name"], "/B1");
@@ -676,6 +712,33 @@ mod tests {
         assert_eq!(snap["dbnums"][0]["dbnum"], 1112);
         assert_eq!(snap["dbnums"][0]["expected_roots"], Value::Null);
         assert_eq!(snap["dbnums"][0]["units"][0]["worst"], Value::Null, "空根没有最差类");
+    }
+
+    #[test]
+    fn an_element_shared_by_nested_units_counts_once_per_dbnum_with_its_worst_class() {
+        // STRU 套 FRMW：e1 在两根里都有；外层那根里它计算正确，内层那根里库里的边过期。
+        let mut ledger = Ledger::default();
+        let (outer, inner) = (RefNo::new(7997, 1), RefNo::new(7997, 2));
+        let stored = HashMap::from([("e1".to_string(), BTreeSet::from(["q".to_string()]))]);
+        ledger.record("g|v", 7997, outer, fold_plain(report(vec![row("e1", "p", 0, AuditClass::Agree)]), 1));
+        ledger.record(
+            "g|v",
+            7997,
+            inner,
+            fold(report(vec![row("e1", "p", 0, AuditClass::Agree)]), 2, Some(&stored), &BTreeSet::new(), None),
+        );
+        let snap = ledger.snapshot(true);
+        let db = &snap["dbnums"][0];
+        assert_eq!(db["elements"], 2, "e1 与 bad，各算一次");
+        assert_eq!(db["classes"]["stale_edge"], 1);
+        assert_eq!(db["classes"]["correct"], 0, "同一构件取最要紧的类");
+        assert_eq!(db["classes"]["element_model_missing"], 1);
+        assert_eq!(db["pairs"], 1);
+        assert_eq!(db["failures_total"], 1);
+        assert_eq!(db["element_problems"].as_array().unwrap().len(), 2, "bad 只列一行");
+        assert_eq!(snap["problems"], 2);
+        assert_eq!(db["units"].as_array().unwrap().len(), 2, "单元视图仍是每根一行");
+        assert_eq!(db["units"][1]["classes"]["stale_edge"], 1);
     }
 
     #[test]
