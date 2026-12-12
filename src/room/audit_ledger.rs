@@ -50,6 +50,8 @@ struct RootAudit {
     stored_checked: bool,
     /// 这一根复核里出的岔子（读库失败等），原文。
     note: Option<String>,
+    /// 问题构件在 `pe` 上的名字（构件 refno 串 → 名字）；查不到、没名字的不在里面。
+    names: BTreeMap<String, String>,
 }
 
 impl RootAudit {
@@ -109,7 +111,7 @@ impl Ledger {
                 let mut audited_at_ms = 0;
                 let mut problems = Vec::new();
                 let mut failures = Vec::new();
-                let mut element_problems: Vec<(RefNo, &ElementVerdict)> = Vec::new();
+                let mut element_problems: Vec<(RefNo, &ElementVerdict, &str)> = Vec::new();
                 let mut units = Vec::with_capacity(roots.len());
                 for (root, audit) in roots {
                     records += audit.records;
@@ -131,7 +133,7 @@ impl Ledger {
                     }
                     for row in &audit.problems {
                         if problems.len() < PROBLEMS_PER_DBNUM {
-                            problems.push(problem_json(row));
+                            problems.push(problem_json(row, &audit.names));
                         }
                     }
                     for failure in &audit.failures {
@@ -139,7 +141,9 @@ impl Ledger {
                             failures.push(json!({ "element": failure.element, "label": failure.label, "error": failure.error }));
                         }
                     }
-                    element_problems.extend(audit.element_problems.iter().map(|verdict| (*root, verdict)));
+                    element_problems.extend(audit.element_problems.iter().map(|verdict| {
+                        (*root, verdict, audit.names.get(&verdict.element).map(String::as_str).unwrap_or(""))
+                    }));
                     let (noun, name) = self.unit_names.get(root).cloned().unwrap_or_default();
                     units.push(json!({
                         "root": root.to_string(),
@@ -160,7 +164,7 @@ impl Ledger {
                 let element_problems: Vec<Value> = element_problems
                     .into_iter()
                     .take(PROBLEMS_PER_DBNUM)
-                    .map(|(root, verdict)| verdict_json(root, verdict, &self.unit_names))
+                    .map(|(root, verdict, name)| verdict_json(root, verdict, name, &self.unit_names))
                     .collect();
                 json!({
                     "dbnum": dbnum,
@@ -233,9 +237,10 @@ fn counts_json(counts: &BTreeMap<AuditClass, usize>) -> Value {
     )
 }
 
-fn problem_json(row: &AuditRow) -> Value {
+fn problem_json(row: &AuditRow, names: &BTreeMap<String, String>) -> Value {
     json!({
         "element": row.element,
+        "name": names.get(&row.element).map(String::as_str).unwrap_or(""),
         "label": row.label,
         "panel": row.panel,
         "room": row.room,
@@ -249,13 +254,14 @@ fn problem_json(row: &AuditRow) -> Value {
     })
 }
 
-fn verdict_json(root: RefNo, verdict: &ElementVerdict, names: &BTreeMap<RefNo, (String, String)>) -> Value {
-    let (noun, name) = names.get(&root).cloned().unwrap_or_default();
+fn verdict_json(root: RefNo, verdict: &ElementVerdict, name: &str, units: &BTreeMap<RefNo, (String, String)>) -> Value {
+    let (unit_noun, unit_name) = units.get(&root).cloned().unwrap_or_default();
     json!({
         "root": root.to_string(),
-        "unit_noun": noun,
-        "unit_name": name,
+        "unit_noun": unit_noun,
+        "unit_name": unit_name,
         "element": verdict.element,
+        "name": name,
         "label": verdict.label,
         "class": verdict.class.key(),
         "sub": verdict.sub,
@@ -370,6 +376,30 @@ async fn stored_panels(elements: &BTreeMap<String, String>) -> anyhow::Result<Ha
         .collect())
 }
 
+/// 一批元素在 `pe` 上的类型与名字；查不到的不在里面。
+async fn pe_names(refnos: &[aios_core::RefnoEnum]) -> anyhow::Result<HashMap<aios_core::RefnoEnum, (String, String)>> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        id: aios_core::RefnoEnum,
+        #[serde(default)]
+        noun: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let keys: Vec<String> = refnos.iter().filter(|refno| refno.is_valid()).map(|refno| refno.to_pe_key()).collect();
+    let mut names = HashMap::new();
+    for chunk in keys.chunks(500) {
+        let mut response = aios_core::SUL_DB
+            .query(format!("SELECT id, noun, name FROM [{}] WHERE record::exists(id);", chunk.join(",")))
+            .await?
+            .check()?;
+        for row in response.take::<Vec<Row>>(0)? {
+            names.insert(row.id, (row.noun.unwrap_or_default(), row.name.unwrap_or_default()));
+        }
+    }
+    Ok(names)
+}
+
 fn run(job: &Job) {
     use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
     let calculator = &job.calculator;
@@ -412,7 +442,35 @@ fn run(job: &Job) {
             _ => None,
         };
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-        lock().record(&key, job.dbnum, *root, fold(report, now, stored.as_ref(), &missing, note));
+        let mut audit = fold(report, now, stored.as_ref(), &missing, note);
+        // 名字只为显示：查这一根和它的问题构件，查不出就不显示，不影响结论。
+        let mut unit_name = None;
+        if let Some(handle) = &job.handle {
+            let root_refno = crate::model_domain::generation_root::refno_from_e3d(*root);
+            let mut refnos: Vec<aios_core::RefnoEnum> =
+                audit.element_problems.iter().map(|verdict| aios_core::RefnoEnum::from(verdict.element.as_str())).collect();
+            refnos.push(root_refno);
+            let names = handle.block_on(pe_names(&refnos)).unwrap_or_default();
+            for verdict in &audit.element_problems {
+                if let Some((_, name)) = names.get(&aios_core::RefnoEnum::from(verdict.element.as_str())) {
+                    if !name.is_empty() {
+                        audit.names.insert(verdict.element.clone(), name.clone());
+                    }
+                }
+            }
+            unit_name = names.get(&root_refno).cloned();
+        }
+        let mut ledger = lock();
+        ledger.record(&key, job.dbnum, *root, audit);
+        if let Some((noun, name)) = unit_name {
+            let entry = ledger.unit_names.entry(*root).or_default();
+            if entry.0.is_empty() {
+                entry.0 = noun;
+            }
+            if entry.1.is_empty() {
+                entry.1 = name;
+            }
+        }
     }
 }
 
@@ -618,6 +676,19 @@ mod tests {
         assert_eq!(snap["dbnums"][0]["dbnum"], 1112);
         assert_eq!(snap["dbnums"][0]["expected_roots"], Value::Null);
         assert_eq!(snap["dbnums"][0]["units"][0]["worst"], Value::Null, "空根没有最差类");
+    }
+
+    #[test]
+    fn problem_elements_carry_their_pe_names_and_unnamed_ones_stay_empty() {
+        let mut ledger = Ledger::default();
+        let mut audit = fold_plain(report(vec![row("e1", "p", 0, AuditClass::FalseNegative)]), 1);
+        audit.names.insert("e1".into(), "/E1".into());
+        ledger.record("g1|v1", 7997, RefNo::new(7997, 1), audit);
+        let snap = ledger.snapshot(true);
+        let rows = snap["dbnums"][0]["element_problems"].as_array().unwrap().clone();
+        let name_of = |element: &str| rows.iter().find(|p| p["element"] == element).map(|p| p["name"].clone());
+        assert_eq!(name_of("e1"), Some(json!("/E1")));
+        assert_eq!(name_of("bad"), Some(json!("")), "查不到名字的构件留空，网页退回标签");
     }
 
     #[test]
