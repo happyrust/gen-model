@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::fast_model::{rule_check, spatial_query};
+use aios_database::{spatial::rule_check, spatial::query};
 use crate::{ApiError, AppState};
 use super::*;
 
@@ -67,7 +67,7 @@ pub async fn rule_check_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     Ok(Json(
         rule_check::run_with(
             ids,
@@ -217,11 +217,11 @@ pub async fn rule_check_bran_run_all(
             .map(str::to_string)
             .collect()
     });
-    let brans = aios_database::fast_model::spatial_tube_index::read_from(&aios_core::SUL_DB)
+    let brans = aios_database::spatial::tube_index::read_from(&aios_core::SUL_DB)
         .await
         .map_err(ApiError::from_domain)?;
     let attrs = match (requested_scope.is_some(), state.direct_tree.get().await) {
-        (_, Ok(service)) => Some(service as std::sync::Arc<dyn spatial_query::ElementAttributes>),
+        (_, Ok(service)) => Some(service as std::sync::Arc<dyn query::ElementAttributes>),
         // 带了范围参数却读不到属性面时显式报错，不静默退回全项目（#415）。
         (true, Err(err)) => return Err(ApiError::from_domain(err)),
         (false, Err(_)) => None,
@@ -249,7 +249,7 @@ pub async fn rule_check_rooms(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
 ) -> Result<Json<rule_check::room::RoomsResponse>, ApiError> {
-    use aios_database::fast_model::rule_check::room;
+    use aios_database::spatial::rule_check::room;
 
     resolve_identity(&state, &request.identity)?;
     let semantics = room::load().await.map_err(ApiError::from_domain)?;
@@ -343,7 +343,7 @@ pub async fn rule_check_room_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     let response = rule_check::room_rules::run(ids, attrs)
         .await
         .map_err(ApiError::from_domain)?;
@@ -399,7 +399,7 @@ pub async fn rule_check_attr_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
@@ -457,12 +457,12 @@ pub async fn rule_check_readiness_audit(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::readiness::ReadinessAuditReport>, ApiError> {
     resolve_identity(&state, &request)?;
-    let attrs: Option<std::sync::Arc<dyn spatial_query::ElementAttributes>> = state
+    let attrs: Option<std::sync::Arc<dyn query::ElementAttributes>> = state
         .direct_tree
         .get()
         .await
         .ok()
-        .map(|svc| svc as std::sync::Arc<dyn spatial_query::ElementAttributes>);
+        .map(|svc| svc as std::sync::Arc<dyn query::ElementAttributes>);
     let meshes_dir = aios_database::options::meshes_dir();
     Ok(Json(
         rule_check::readiness::collect_readiness_audit(attrs, &meshes_dir).await,
@@ -498,7 +498,7 @@ pub async fn rule_check_create_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     let mbd_service = crate::mbd::service()
         .await
         .ok()
@@ -530,7 +530,7 @@ pub async fn rule_check_run_delta(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     let mbd_service = crate::mbd::service()
         .await
         .ok()

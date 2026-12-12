@@ -742,7 +742,7 @@ async fn dictionary_regression_reference_edges_add_retarget_delete() -> anyhow::
 /// ADR-063：`ref_rev` 只是 UI 便利，不是正确性依赖。三条钉在一起看才成立——
 #[test]
 fn ref_rev_is_a_ui_convenience_and_never_answers_root_selection() {
-    let planner = include_str!("../../../fast_model/window_root_plan.rs");
+    let planner = include_str!("../../../model/window_root_plan.rs");
     for forbidden in ["<-ref_rev", "->ref_rev", "ref_reversal", "FROM ref_rev"] {
         assert!(!planner.contains(forbidden), "默认窗口规划器不许反查 ref_rev（ADR-063 D1）：{forbidden}");
     }
@@ -880,7 +880,7 @@ fn assemble_ref_reversal_groups_by_referenced_and_dedupes() {
 
 #[test]
 fn the_batch_receipt_carries_the_credential_advance_receipt() {
-    use crate::fast_model::window_root_plan::CredentialAdvanceReceipt;
+    use crate::model::window_root_plan::CredentialAdvanceReceipt;
 
     // 正常形态：名单非空 → requested = advanced，degraded 整格不出现。
     let mut advanced = batch(7997, BatchStatus::Applied);

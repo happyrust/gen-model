@@ -1113,20 +1113,18 @@ impl IncrementHost {
                 continue;
             }
             if let Some(entry) = self.tasks.get(&row.task_id) {
-                let queued_at_secs = DateTime::parse_from_rfc3339(&entry.created_at)
-                    .ok()
-                    .map(|dt| dt.timestamp());
                 row_contexts.insert(
                     row.task_id.clone(),
                     StallRowContext {
                         created_at: Some(entry.created_at),
-                        queued_at_secs,
                     },
                 );
             }
         }
+        let link = self.link_gate_state();
         let records = self.plane.inspect_stalls(
             &row_contexts,
+            &link,
             data_incremental,
             worker_alive,
             worker_idle_secs.map(|s| s.max(0) as u64),
@@ -1139,7 +1137,7 @@ impl IncrementHost {
     }
 }
 
-impl crate::fast_model::batch_queue::BatchQueue for IncrementHost {
+impl crate::model::batch_queue::BatchQueue for IncrementHost {
     fn watch_admits(&self, dbnum: u32) -> bool {
         self.plane.watch_admits(dbnum)
     }
@@ -1259,11 +1257,11 @@ pub fn root_failure_is_retryable(increment: &IncrementHost, error: &anyhow::Erro
     caused_by::<ModelGenerationInProgress>(error)
         || caused_by::<ModelStaleAfterGeneration>(error)
         || caused_by::<InitializationNotReady>(error)
-        || caused_by::<crate::fast_model::model_memory_store::OverlayRejected>(error)
+        || caused_by::<crate::model::memory_store::OverlayRejected>(error)
         || error.chain().any(|cause| {
             cause
                 .to_string()
-                .starts_with(crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+                .starts_with(crate::room::resident::RESIDENT_MODEL_UPDATING)
                 || match cause.downcast_ref::<DirectStoreError>() {
                     Some(DirectStoreError::Session { .. }) => true,
                     Some(DirectStoreError::NoFileForDbnum { dbnum }) => {

@@ -14,9 +14,9 @@ use serde::Serialize;
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, refno_from_e3d, refno_to_e3d, };
 use crate::model_domain::model_read_route::{MemoryReason, ModelReadRoute};
-use crate::fast_model::model_source::RootDbError;
+use crate::model::source::RootDbError;
 use crate::runtime_exec::node_generate_ingest::{DataIngestBlock, NodeEnqueueOutcome, Probes, Target};
-use crate::fast_model::node_diff_summary::{
+use crate::history::node_diff_summary::{
     DiffScope, DiffStatus, DiffSummaryReport, StatusCounts, confirm_gate, confirm_threshold_units,
     node_diff_summary,
 };
@@ -595,9 +595,9 @@ pub fn forget_all() {
 /// 节点的文件侧事实（或从缓存取）。回 `(事实, 是否命中缓存)`。同步、读文件，调用方负责 `spawn_blocking`。
 /// 生成单元取 `DirectTreeService::generation_roots_in_subtree`——`/model/generate` 用的同一段遍历；节点在某个单元之内
 pub fn node_scope(tree: &DirectTreeService, node: RefNo) -> Result<(Arc<NodeScope>, bool), NodeStatusError> {
-    let version = crate::fast_model::model_source::root_source_version(node)
+    let version = crate::model::source::root_source_version(node)
         .map_err(NodeStatusError::from_source)?;
-    let fingerprint = crate::fast_model::historical_model::source_fingerprint(&version.file)
+    let fingerprint = crate::history::historical_model::source_fingerprint(&version.file)
         .map_err(|error| NodeStatusError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let cache_key: ScopeKey = (key(node), fingerprint.clone());
     if let Some(scope) = cached(scope_cache(), &cache_key) {
@@ -731,7 +731,7 @@ pub async fn library_status(
 
 /// 子树里每个生成单元的进程内事实：投影回执的会话（一把读锁取完）与账本条目。
 pub fn unit_facts(scope: &NodeScope) -> Vec<UnitFacts> {
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
 
     let receipts = ModelMemoryStore::global().receipt_sesnos(ProjectionScope::Current, &scope.roots);
     scope
@@ -775,7 +775,7 @@ async fn hydrate_durable_unit_facts_on(
     units: &mut [UnitFacts],
 ) {
     hydrate_durable_unit_facts_with(store_is_durable, read_through, library, units, |roots| async move {
-        crate::fast_model::model_coverage::durable_roots_model_sesnos_on(db, &roots).await
+        crate::model::coverage::durable_roots_model_sesnos_on(db, &roots).await
     })
     .await;
 }
@@ -852,7 +852,7 @@ pub struct NodeModelStatus {
 
 /// 在文件上把 [`judge`] 跑一遍：差分走 [`scope_window`]，被删单元的回执问投影，时刻先用手里已有的两个。
 pub fn judge_on_files(scope: &NodeScope, library: &LibraryStatus, units: &[UnitFacts]) -> (Judgement, bool) {
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
 
     let mut all_cached = true;
     let judgement = judge(
@@ -978,8 +978,8 @@ where
 mod tests {
     use super::*;
     use crate::model_domain::model_read_route::route;
-    use crate::fast_model::node_diff_summary::{DiffGroup, DiffRow, DiffSummaryStats, UnitTally as DiffUnits};
-    use crate::fast_model::unit_versions::UnitVersionImpact;
+    use crate::history::node_diff_summary::{DiffGroup, DiffRow, DiffSummaryStats, UnitTally as DiffUnits};
+    use crate::history::unit_versions::UnitVersionImpact;
     use crate::options::DataFace;
 
     const DBNUM: u32 = 7999;
@@ -1436,7 +1436,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://").await.expect("mem db");
         db.use_ns("test").use_db("test").await.expect("use ns/db");
         let unit = refno(101);
-        let packed = crate::fast_model::model_memory_store::packed_refno(unit);
+        let packed = crate::model::memory_store::packed_refno(unit);
         db.query(format!(
             "INSERT INTO inst_relate {{ id: inst_relate:⟨24383_101⟩, in: pe:⟨24383_101⟩, anc: [{packed}], model_sesno: 447 }};"
         ))
@@ -1473,8 +1473,8 @@ mod tests {
         db.use_ns("test").use_db("nested_unit_sesno").await.expect("use ns/db");
         let outer = refno(100);
         let inner = refno(200);
-        let p_outer = crate::fast_model::model_memory_store::packed_refno(outer);
-        let p_inner = crate::fast_model::model_memory_store::packed_refno(inner);
+        let p_outer = crate::model::memory_store::packed_refno(outer);
+        let p_inner = crate::model::memory_store::packed_refno(inner);
         db.query(format!(
             "INSERT INTO inst_relate [\
                {{ id: inst_relate:⟨24383_050⟩, in: pe:⟨24383_200⟩, anc: [{p_inner}, {p_outer}], model_sesno: 20 }},\

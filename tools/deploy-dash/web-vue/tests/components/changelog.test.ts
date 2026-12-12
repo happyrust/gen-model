@@ -23,18 +23,18 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.1.18',
+      agent_version: '0.2.0',
       stack: { version: '0.5.9', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.1.66+gabcdef123456' },
+        { name: 'backend', state: 'ok', version: '0.2.0+gabcdef123456' },
         { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.14（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     expect(live.every((b) => b.latest.length > 0)).toBe(true);
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.1.18:true');
-    expect(byComp.backend).toBe('0.1.66:true');
+    expect(byComp['deploy-dash']).toBe('0.2.0:true');
+    expect(byComp.backend).toBe('0.2.0:true');
     expect(byComp.stack).toBe('0.5.9:true');
     expect(byComp.frontend).toBe('0.2.14:true');
     expect(byComp['plant-ui']).toBe('随包内嵌:false');
@@ -43,19 +43,19 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     const older = Object.fromEntries(
       extractLiveBadges({
         schema: 1,
-        agent_version: '0.1.1',
+        agent_version: '0.1.18',
         stack: { version: '0.5.8', root: '/opt/plant-stack' },
-        services: [{ name: 'backend', state: 'ok', version: '0.1.65' }]
+        services: [{ name: 'backend', state: 'ok', version: '0.1.66' }]
       }).map((b) => [b.comp, `${b.current}:${b.upToDate}`])
     );
-    expect(older['deploy-dash']).toBe('0.1.1:false');
-    expect(older.backend).toBe('0.1.65:false');
+    expect(older['deploy-dash']).toBe('0.1.18:false');
+    expect(older.backend).toBe('0.1.66:false');
     expect(older.stack).toBe('0.5.8:false');
 
     const prerelease = extractLiveBadges({
       schema: 1,
-      agent_version: '0.1.18-rc1',
-      services: [{ name: 'backend', state: 'ok', version: '0.1.66-rc1' }]
+      agent_version: '0.2.0-rc1',
+      services: [{ name: 'backend', state: 'ok', version: '0.2.0-rc1' }]
     });
     expect(prerelease.find((b) => b.comp === 'deploy-dash')?.upToDate).toBe(true);
     expect(prerelease.find((b) => b.comp === 'backend')?.upToDate).toBe(true);
@@ -81,9 +81,9 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     const status = useStatusStore();
     status.lastStatus = {
       schema: 1,
-      agent_version: '0.1.18',
+      agent_version: '0.2.0',
       stack: { version: '0.5.9', root: '/data/stack' },
-      services: [{ name: 'backend', state: 'ok', version: '0.1.66' }]
+      services: [{ name: 'backend', state: 'ok', version: '0.2.0' }]
     };
 
     const Shell = defineComponent({
@@ -96,8 +96,7 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     await w.find('#btn-changelog').trigger('click');
     await nextTick();
     expect(w.find('#changelog-modal').classes()).not.toContain('hidden');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.66');
-    expect(w.find('#changelog-modal').text()).toContain('0.1.18');
+    expect(w.find('#changelog-modal').text()).toContain('0.2.0');
 
     await w.find('[data-cl-comp="backend"]').trigger('click');
     await nextTick();

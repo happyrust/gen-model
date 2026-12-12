@@ -172,7 +172,7 @@ uv pip install pytest --python .venv     # 首次
 → 装 wheel → smoke-import → 跑这一档 → 传 wheel artifact）。
 
 在线档对一次性内存 SurrealDB（conftest 自起 `bin/surreal.exe` @8071，进程
-退出即全丢）跑。合成房间夹具（`aios_db.fixture.*` ↔ `src/fast_model/room_fixture.rs`）
+退出即全丢）跑。合成房间夹具（`aios_db.fixture.*` ↔ `room_fixture.rs`）
 与房间对拍档（`test_room_incremental.py` / `test_connection_layer.py`）已随房间独立
 流程整体删除（ADR-073 D1，S1）——房间归属随生成根在任务内算，绑定侧没有可单独
 造夹具、单独重算的入口了。

@@ -1,13 +1,24 @@
-//! 房间计算、规则、准入闸与整库重建的统一深模块。
+//! 房间计算、规则与准入闸的统一深模块。
 
 pub mod gate;
 pub mod lifecycle;
-pub mod rebuild;
 pub mod rules;
+pub mod edge_recompute;
+pub mod predicate;
+/// 房间归属的独立复核判定器（只读）：表面相交 / 体积求交，不经 `predicate` 的采样口径。
+pub mod audit;
+pub mod audit_ledger;
+pub mod model;
+pub mod topology;
+pub mod load;
+pub mod resident;
+pub mod anchor_sync;
+pub mod reinit;
+pub mod read_through;
+/// 面板自身的变化 → 本库整库房间归属重算（`RoomOnly`，d-819 / ADR-073 D13）：变更集里的房间定义族
+/// 与开工前对齐换代两条触发，任务在本批根刷盘之后、收尾之前用现有几何重写两张边。
+pub mod recompute;
+/// 反向传播（ADR-073 D13 反查）：面板变了 → 拿新盒查全局树 / 管身（谁进来）+ 库上名下的成员边（谁离开）→ 折成本库受影响的根，整库重算降为兜底。
+pub mod reverse;
 
-pub use crate::fast_model::room_sync::{room_read_through, room_recompute, room_reverse};
-pub use crate::fast_model::{
-    room_anchor_sync, room_load, room_model, room_predicate, room_reinit, room_resident,
-    room_topology,
-};
 pub use crate::model_domain::unit_room_snapshot;

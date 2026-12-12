@@ -100,7 +100,7 @@ pub fn is_wall_noun(noun: &str) -> bool {
 
 // ───────────────────────────── 参数 ─────────────────────────────
 
-/// query 串原文：全部按字串收，理由同 `spatial_query::RawSpatialQuery`。
+/// query 串原文：全部按字串收，理由同 `spatial::query::RawSpatialQuery`。
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct RawSurfaceClearanceQuery {
@@ -1388,7 +1388,7 @@ fn row_to_leaf(row: &serde_json::Value, tube: bool) -> Option<LeafRow> {
     Some(LeafRow { key, refno, noun, world_trans, insts, model_sesno, placement_fingerprint, })
 }
 
-/// 打包成 `anc` 数组里的那个整数（与 `model_memory_store::packed_refno` 同一口径）。
+/// 打包成 `anc` 数组里的那个整数（与 `model::memory_store::packed_refno` 同一口径）。
 fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
 /// 一个构件（含全部后代）在模型面上的叶子行：`inst_relate` + `tubi_relate` 各一句 `anc CONTAINS`，
@@ -1398,13 +1398,13 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
     let self_key = refno.to_string();
     let sql = format!(
         "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
-                world_trans.d AS wt, insts_flat, booled_id, model_sesno \
+                world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          SELECT type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
-                world_trans.d AS wt, model_sesno \
+                world_trans_d AS wt, model_sesno \
          FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
-                world_trans.d AS wt, insts_flat, booled_id, model_sesno \
+                world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM type::thing('inst_relate', '{self_key}');"
     );
     let mut response = db

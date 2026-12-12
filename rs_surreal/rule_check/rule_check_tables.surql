@@ -1,7 +1,7 @@
 -- ============================================================================
 -- 规则校验持久化域 · 表与索引（首启自动执行）
 --
--- 执行方：`src/fast_model/rule_check/store.rs::ensure_rule_check_schema`
+-- 执行方：`src/spatial/rule_check/store.rs::ensure_rule_check_schema`
 -- （`include_str!` 冻进二进制，进程内 OnceCell 只跑一次，幂等可重试）。
 --
 -- 设计约束：

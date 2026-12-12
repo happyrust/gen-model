@@ -256,7 +256,7 @@ def test_conftest_shelves_every_tree_artifact_rust_can_write():
     被测试产物顶掉。V2 迁移（`.bin` + `.meta.json` → `.snapshot`）时这张表差点
     没跟上，所以改成从源码反查而不是靠人记。
     """
-    source = (REPO_ROOT / "src" / "fast_model" / "aabb_tree.rs").read_text(
+    source = (REPO_ROOT / "src" / "spatial" / "aabb_tree.rs").read_text(
         encoding="utf-8"
     )
     written = set(re.findall(r'accel_tree_\{\}(\.[A-Za-z0-9.]+)"', source))

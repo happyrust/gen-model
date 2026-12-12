@@ -109,7 +109,7 @@ pub(crate) fn ensure_error(error: anyhow::Error) -> ApiError {
     if error.chain().any(|cause| {
         cause
             .to_string()
-            .starts_with(aios_database::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+            .starts_with(aios_database::room::resident::RESIDENT_MODEL_UPDATING)
     }) {
         return ApiError::coded(StatusCode::CONFLICT, "updating", message);
     }
@@ -199,8 +199,8 @@ pub(crate) fn datacenter_deletes_time_bound(
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_reason(
     raw: Option<&str>,
-) -> Result<Option<aios_database::fast_model::datacenter_delete_reader::DeleteReason>, ApiError> {
-    use aios_database::fast_model::datacenter_delete_reader::DeleteReason;
+) -> Result<Option<aios_database::model::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use aios_database::model::datacenter_delete_reader::DeleteReason;
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
         Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
@@ -213,8 +213,8 @@ pub(crate) fn datacenter_deletes_reason(
 /// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
-) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter;
+) -> Result<aios_database::model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    use aios_database::model::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -273,13 +273,13 @@ pub(crate) fn datacenter_deletes_filter(
 pub async fn datacenter_deletes(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeletesReq>,
-) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
+) -> Result<Json<aios_database::model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = aios_database::fast_model::datacenter_delete_reader::list_delete_records_with(
+    let page = aios_database::model::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -300,9 +300,9 @@ pub struct DatacenterDeleteTreeReq {
 
 pub(crate) fn datacenter_delete_tree_filter(
     req: &DatacenterDeleteTreeReq,
-) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+) -> Result<aios_database::model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
     Ok(
-        aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter {
+        aios_database::model::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
             ..Default::default()
@@ -317,13 +317,13 @@ pub(crate) fn datacenter_delete_tree_filter(
 pub async fn datacenter_delete_tree(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeleteTreeReq>,
-) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+) -> Result<Json<aios_database::model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = aios_database::fast_model::datacenter_delete_reader::delete_record_tree_with(
+    let tree = aios_database::model::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -369,7 +369,7 @@ pub(crate) struct NameDiffRequest {
     /// `Some((from, b))` = 批次窗口入口。
     pub window: Option<(u32, u32)>,
     pub scope: Vec<e3d_io::refno::RefNo>,
-    pub query: aios_database::fast_model::name_diff_source::NameDiffQuery,
+    pub query: aios_database::history::name_diff_source::NameDiffQuery,
 }
 
 /// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错
@@ -378,8 +378,8 @@ pub(crate) fn name_diff_request(
     req: &NameDiffReq,
     raw_query: Option<&str>,
 ) -> Result<NameDiffRequest, ApiError> {
-    use aios_database::fast_model::name_diff::Category;
-    use aios_database::fast_model::name_diff_source::{NameDiffQuery, UnchangedRows};
+    use aios_database::history::name_diff::Category;
+    use aios_database::history::name_diff_source::{NameDiffQuery, UnchangedRows};
     let dbnum = req
         .dbnum
         .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
@@ -402,7 +402,7 @@ pub(crate) fn name_diff_request(
             continue;
         }
         for raw in value.split(',').map(str::trim).filter(|raw| !raw.is_empty()) {
-            let refno = aios_database::fast_model::e3d_model_service::parse_refno(raw).map_err(|error| {
+            let refno = aios_database::model::service::parse_refno(raw).map_err(|error| {
                 ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{error:#}"))
             })?;
             scope.push(refno);
@@ -462,7 +462,7 @@ pub async fn name_diff(
     State(state): State<AppState>,
     Query(req): Query<NameDiffReq>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-) -> Result<Json<aios_database::fast_model::name_diff_source::NameDiffReport>, ApiError> {
+) -> Result<Json<aios_database::history::name_diff_source::NameDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let NameDiffRequest {
         dbnum,
@@ -487,7 +487,7 @@ pub async fn name_diff(
                     format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
                 )
             })?;
-            let ledger = aios_database::fast_model::name_keyed_ledger::read_published_ledger(
+            let ledger = aios_database::model::name_keyed_ledger::read_published_ledger(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -498,13 +498,13 @@ pub async fn name_diff(
     };
     let mut report = tokio::task::spawn_blocking(move || match (sessions, window, published) {
         (Some((a, b)), _, _) => {
-            aios_database::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
         }
         (None, Some((from, b)), _) => {
-            aios_database::fast_model::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
         }
         (None, None, Some((target, ledger))) => {
-            aios_database::fast_model::name_diff_published::name_diff_published(
+            aios_database::history::name_diff_published::name_diff_published(
                 dbnum, target, &scope, &query, &ledger,
             )
         }
@@ -523,9 +523,9 @@ pub async fn name_diff(
     Ok(Json(report))
 }
 
-pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
-    use aios_database::fast_model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
-    let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
+pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::history::name_diff_source::NameDiffReport) {
+    use aios_database::model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    let mut names = aios_database::history::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;
     }
@@ -993,7 +993,7 @@ pub(crate) fn records_timing(
     read: Duration,
     total: Duration,
     rows: usize,
-    reads: Option<&aios_database::fast_model::model_read_pool::ReadTally>,
+    reads: Option<&aios_database::model::read_pool::ReadTally>,
 ) -> RecordsTiming {
     let mut value = format!(
         "read;dur={:.1};desc=\"{rows} rows\", total;dur={:.1}",
@@ -1026,7 +1026,7 @@ pub async fn model_records(
     let parsed_roots = roots
         .iter()
         .map(|root| {
-            aios_database::fast_model::model_types::parse_refno(root)
+            aios_database::model::types::parse_refno(root)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))
         })
         .collect::<Result<Vec<_>, _>>()?;

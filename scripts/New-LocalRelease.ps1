@@ -789,6 +789,11 @@ if ($existing) {
             New-Item -ItemType Directory -Force $dataDir | Out-Null
             # 与 Start-Surreal.ps1 同一条：fork 默认的响应缓冲在 Windows 上给每次顺序 RPC 加 ~15 ms。
             if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) { $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }
+            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BACKGROUND_FLUSH)) { $env:SURREAL_ROCKSDB_BACKGROUND_FLUSH = 'true' }
             # 同服务一样由 cmd 接日志，不把调用方的句柄继承给长命进程。
             $dbStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
             $dbArgs = '/c ""{0}" start --user "{1}" --pass "{2}" --bind 127.0.0.1:{3} "rocksdb:{4}" 1>"{5}" 2>"{6}""' -f $surrealExe,
@@ -805,9 +810,8 @@ if ($existing) {
         }
     }
     $env:DB_OPTION_FILE = $configPath
-    # 与仓内各启动脚本同口径给 128MB 线程栈兜底（GitHub #78）：没显式设栈大小的线程（第三方库自己开的那些）
-    # 默认只有 2MB，而几何与解析链对栈的需求远超这个数。已经设了就不动。
-    if ([string]::IsNullOrEmpty($env:RUST_MIN_STACK)) { $env:RUST_MIN_STACK = '134217728' }
+    # 几何池、Tokio 与全局 Rayon 池已在 Rust 内显式设 64 MiB 栈，此处仅给普通第三方线程留 16 MiB 兜底。
+    if ([string]::IsNullOrEmpty($env:RUST_MIN_STACK)) { $env:RUST_MIN_STACK = '16777216' }
     $offlineRoot = Split-Path -Parent $root
     if (Test-Path -LiteralPath (Join-Path $offlineRoot 'Sync-OfflineConfig.ps1')) { $env:AIOS_OFFLINE_ROOT = $offlineRoot }
     $env:PLANT_UI_WEB_ROOT = Join-Path $root 'web'
@@ -918,6 +922,11 @@ if ($ver -notmatch '(\d+)\.(\d+)\.(\d+)' -or [int]$Matches[1] -ne 2) {
 if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
     $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
 }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }
+if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BACKGROUND_FLUSH)) { $env:SURREAL_ROCKSDB_BACKGROUND_FLUSH = 'true' }
 Write-Host "SurrealDB $ver  bind 127.0.0.1:$Port  data $Datastore  response-buffer $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE"
 & $exe start --user $User --pass $Password --bind "127.0.0.1:$Port" $Datastore
 '@

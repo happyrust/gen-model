@@ -4,7 +4,7 @@
 //! initialize ──┤                                                                          ├─► drain ×2 → 核对 → task_end（一笔）
 //!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: flume(2) → 单写者] ─┘
 //!   两条 lane 的这一层做得对（ADR-077 D8）。解析那一半（`baseline_ingest::stream_frozen_into`）与生成那一半
-//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model_initial_persist::render_slice`）
+//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model::initial_persist::render_slice`）
 //!   根回执**不落库**（ADR-079：`gen_root` 退役）——两 lane 排空成功后逐根成败进进程内账本
 //! * **水位一个写者。** `applied_sesno` + `model_sesno` + 写入标记 `finished` 在收尾那**一笔**
 //! * **lane 失败**（解析器 / 闭包出错、任一写者有失败事务）→ 两条 lane 排空 → `wipe_dbnum_for_reinit` → `Err`。
@@ -350,7 +350,7 @@ pub(crate) async fn initialize(
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
-        let synced = crate::fast_model::aabb_tree::converge_tree_after_persist(
+        let synced = crate::spatial::aabb_tree::converge_tree_after_persist(
             &model.refreshed,
             model.tree_boxes.clone(),
             &[],
@@ -408,7 +408,7 @@ pub(crate) async fn initialize(
     crate::bench_probe::dump(&format!("initialize dbnum={dbnum}"));
 
     if request.db_type.eq_ignore_ascii_case("DESI") {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
 
     Ok(InitializationOutcome {
@@ -717,7 +717,7 @@ struct ReleaseGenerationInput(u32);
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
         let dbnum = self.0;
-        let forgotten = crate::fast_model::source_inputs::forget_generation_input(dbnum);
+        let forgotten = crate::model::source_inputs::forget_generation_input(dbnum);
         log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
     }
 }
@@ -727,7 +727,7 @@ async fn model_half_inner(
     frozen: &FrozenSource,
     sender: flume::Sender<WriteJob>,
 ) -> anyhow::Result<ModelHalfReport> {
-    use crate::fast_model::e3d_model_service::E3dModelService;
+    use crate::model::service::E3dModelService;
 
     let service = E3dModelService::from_frozen_source(frozen).await?;
     // 根从文件枚举（ADR-077 D6）：模型面开工不等属性面。
@@ -760,9 +760,9 @@ async fn model_half_inner(
     let progress = ingest_progress::current().unwrap_or_default();
     progress.set_model_total(nouns.len() as u64);
     // 冻计算器之前先把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：初始化的库多半就是刚出现 /
-    crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+    crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     // 房间计算器任务开工冻一次（ADR-073 D1）；冻不出来 = 本批一根都不落（房间失败 = 该根失败）。
-    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
+    let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(rooms) => rooms,
         Err(error) => {
             let reason = format!("room calculator unavailable for this task: {error:#}");
@@ -784,7 +784,7 @@ async fn model_half_inner(
     );
     let failure_policy =
         crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
-    let cap = crate::fast_model::model_initial_persist::default_transaction_cap();
+    let cap = crate::model::initial_persist::default_transaction_cap();
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
         let outcome = service
@@ -794,7 +794,7 @@ async fn model_half_inner(
                 failure_policy,
                 &tx,
                 None,
-                crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,
+                crate::model::service::RunAheadFor::DirectWrite,
             )
             .await;
         drop(tx);
@@ -834,7 +834,7 @@ async fn model_half_inner(
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");
-            let rendered = crate::fast_model::model_initial_persist::render_slice(
+            let rendered = crate::model::initial_persist::render_slice(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
@@ -881,6 +881,8 @@ async fn model_half_inner(
     let (produced, consumed) = futures::future::join(produce, consume).await;
     let mut report = consumed?;
     produced?;
+    // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
+    tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
     // 这一库的每个根都是这台计算器算的房间（ADR-073 D14）：整库都成时收尾那一笔把代号盖进
     // `model_room_generation`，冷重启后 `e3d.room.lookup` 靠它替没有 ACK 的根说话。
     report.room_generation = rooms
@@ -1132,7 +1134,7 @@ mod tests {
         for forbidden in [
             "ModelMemoryStore",
             "ModelWriteBehind",
-            "model_write_behind::",
+            "write_behind::",
             "load_baseline_nodes",
             "baseline_model_plan",
             "enqueue_model_watermark_write_behind",

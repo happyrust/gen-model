@@ -60,7 +60,7 @@ pub struct DataBatchResult {
     pub deleted_elements: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_advance:
-        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model::window_root_plan::CredentialAdvanceReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_base_sesno: Option<i32>,
 }
@@ -137,11 +137,11 @@ pub struct ModelUnitResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rooms_after: Option<Vec<crate::model_domain::unit_room_snapshot::RoomRef>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_before: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_before: Option<crate::model::unit_geometry_snapshot::GeometrySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_after: Option<crate::fast_model::unit_geometry_snapshot::GeometrySnapshot>,
+    pub geometry_after: Option<crate::model::unit_geometry_snapshot::GeometrySnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub geometry_diff: Option<crate::fast_model::unit_geometry_snapshot::GeometryDiff>,
+    pub geometry_diff: Option<crate::model::unit_geometry_snapshot::GeometryDiff>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

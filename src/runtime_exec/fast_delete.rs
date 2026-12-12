@@ -29,16 +29,14 @@ const RANGE_TABLES: &[&str] = &[
     "room_panel_relate",
     "ref_rev",
     "geo_relate",
-    // 几何行的另外三张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
-    // （`model_db_adapter::collect_record`：`type::thing('aabb', id)` / `trans` / `inst_info`），
-    // 此前不在清单里，清库后留成孤儿——旧发布路每根先删后插把它们顺手盖掉，看不出来。
+    // 几何行的另一张表（2026-09-07）：record id 与 `inst_relate` 同为 `<ref0>_<ref1>`
+    // （`model::db_adapter::collect_record`），此前不在清单里，清库后留成孤儿。
     // 空库初始化改走 `WriteMode::Initial`（只插不删）之后，「`inst_relate` / `tubi_relate`
-    // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧盒 / 旧变换赢。
-    // `aabb:<mesh id>` 共享本地盒是 64 位十六进制、不含下划线，落不进 `<ref0>_0..<ref0>_9999999999`
+    // 为空」这枚证据必须真的意味着没有任何几何行，否则 `INSERT IGNORE` 让旧行赢。
+    // 世界盒 / 世界变换是 `inst_relate` / `tubi_relate` 行上的值字段，不再单开 `aabb` / `trans` 行；
+    // `aabb:<mesh id>` 共享本地盒按 mesh 做键，不在 Ref0 区间里。
     "inst_info",
-    "aabb",
-    "trans",
-    // 管件目录 P 点分表（ptset 分表计划 W2，`fast_model::ptset_rows`）：record id 与 `pe` 同键 `<ref0>_<ref1>`，
+    // 管件目录 P 点分表（ptset 分表计划 W2，`model::ptset_rows`）：record id 与 `pe` 同键 `<ref0>_<ref1>`，
     // 行随模型行同一笔发布写出，所以是模型面：整库清模型 / 重初始化跟 `inst_relate` 一起按 Ref0 区间删，
     "pe_ptset",
     // **不在**这份清单里的两张交付台账（plan 2026-09-22 D7）：`datacenter_version`（rs-server 的
@@ -124,7 +122,7 @@ fn owner_range_of(ref0: &str) -> String {
 }
 
 /// 本 Ref0 下全部分支的隐式管身行，按 `tubi_relate` 的复合 record id 一段区间圈住（GitHub #147）。
-/// 管身边的 id 是 `[分支 PE, 槽位]`（`model_db_adapter::RowBatch::render` 与 `cata_model::render_tubi_branch_replace`
+/// 管身边的 id 是 `[分支 PE, 槽位]`（`model::db_adapter::RowBatch::render` 与 `cata_model::render_tubi_branch_replace`
 fn tube_range_of(ref0: &str) -> String {
     format!("tubi_relate:[pe:{ref0}_0, NONE]..=[pe:{ref0}_{RANGE_END}, ..]")
 }
@@ -136,24 +134,13 @@ fn geo_edge_range_of(ref0: &str) -> String {
     format!("geo_relate:[inst_info:{ref0}_0, NONE]..=[inst_info:{ref0}_{RANGE_END}, ..]")
 }
 
-/// 一个库的隐式管身行，连同它们指着的盒与变换（GitHub #147）。
-/// 不在任何 Ref0 区间里，只有顺着管身行上的指针才找得到；而插入一律 `INSERT IGNORE`。只删行的话，重建出来的同一段
+/// 一个库的隐式管身行（GitHub #147）；盒与变换是行上的值字段，删行即删尽。
 /// 两种圈法都要：按 `dbnum` 列（`idx_tubi_relate_dbnum`；`pe` 圈不到的残留、老的字符串 id 行也点得到）与按
 /// 本库 Ref0 的复合键区间（[`tube_range_of`]；没带 `dbnum` 列的旧行也圈得住）。
 fn render_tube_wipe(dbnum: u32, ref0s: &[String]) -> Vec<String> {
-    let mut scopes = vec![(format!("tubi_relate WHERE dbnum = {dbnum}"), "AND")];
-    scopes.extend(ref0s.iter().map(|ref0| (tube_range_of(ref0), "WHERE")));
-    let mut statements = Vec::with_capacity(scopes.len() * 3);
-    for (scope, glue) in scopes {
-        // 指针为 NONE 的历史行要先滤掉：`DELETE` 见到 NONE 整句失败。
-        for pointer in ["aabb", "world_trans"] {
-            statements.push(format!(
-                "DELETE (SELECT VALUE {pointer} FROM {scope} {glue} {pointer} != NONE);"
-            ));
-        }
-        statements.push(format!("DELETE {scope};"));
-    }
-    statements
+    std::iter::once(format!("DELETE tubi_relate WHERE dbnum = {dbnum};"))
+        .chain(ref0s.iter().map(|ref0| format!("DELETE {};", tube_range_of(ref0))))
+        .collect()
 }
 
 fn collect_ref0s(prefix_rows: Vec<Ref0Row>) -> anyhow::Result<(usize, Vec<String>)> {
@@ -333,7 +320,7 @@ pub(crate) fn render_rollback(
     // 房间面整库删（房间本来就是整库重算，边上不带 sesno）。两句谓词都发：`in.dbnum`
     // 圈本库的面板 / 房间那一端，`out.dbnum` 圈本库的构件那一端。只发 `in` 会漏掉跨库那一半——
     // 本库构件被别的库的面板算成成员时，边挂在对方库的 `in` 上，清掉本库构件之后那条边
-    // 边行上没有 `dbnum` 列（`room_model::render_room_edge_row` /
+    // 边行上没有 `dbnum` 列（`room::model::render_room_edge_row` /
     // `render_room_panel_relate_write` 只写 `in / out / room_num / …`），所以只能走两端解引用。
     // 代价：解引用谓词用不上索引，这四句都是整表扫（审核 N8：SurrealDB 2.1.4 上 EXPLAIN 为
     // `Iterate Table`，见 `docs/evidence/2026-11-25-room-edge-delete-explain.md`）。回退与清库是
@@ -367,7 +354,7 @@ pub(crate) fn render_rollback(
         format!("UPDATE dbnum_watermark:{dbnum} SET {};", sets.join(", ")),
         // 回退删掉了 inst_relate / room_relate 行：epoch 不递增的话，重启会按指纹相等
         // 复用一棵还留着被删构件包围盒的树（ADR-010 D4 的幽灵形态）。
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
         // 标记行最后删——它是回退的提交点：删除半途失败时 `writing` 还在，下一轮重放。
         aios_increment::write_state::render_clear(dbnum),
     ];
@@ -481,7 +468,7 @@ pub async fn rollback_to_watermark(
     // 进程内那一半（§4.3-7）：镜像格作废（下一次读回填）、空间树置脏，启动判据落到指针重建；
     crate::store_ops::dbnum_state::invalidate_mirrored(dbnum);
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
-    crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+    crate::spatial::aabb_tree::mark_aabb_tree_dirty();
 
     Ok(RollbackReport {
         elapsed_ms: started.elapsed().as_millis() as u64,
@@ -542,7 +529,7 @@ pub(crate) async fn rollback_to_watermark_on(
         .check()
         .with_context(|| format!("rollback dbnum {dbnum} watermark and marker statement"))?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
 
     Ok(RollbackReport {
@@ -586,8 +573,8 @@ const ROOM_MEMBER_EDGE_TABLE: &str = "room_relate";
 /// 本 Ref0 下全部构件名下的房间归属边：`room_relate` 里构件端（`out`）落在本 Ref0 区间里的那些。与 [`range_of`]
 /// 同一种用法——接在 `DELETE` / `SELECT count() … FROM` 后面，区间两端也是同一对。
 /// **为什么不按 id 区间**：`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件
-/// （`room_model::render_room_edge_row`），id 的 Ref0 区间与 `in.dbnum` 圈到的都是**面板**在本库的边。而边归构件
-/// 所在的库管：逐根生成按构件先删后写（ADR-073 D1，`room_model::render_root_room_edges`），清完之后重新生成的
+/// （`room::model::render_room_edge_row`），id 的 Ref0 区间与 `in.dbnum` 圈到的都是**面板**在本库的边。而边归构件
+/// 所在的库管：逐根生成按构件先删后写（ADR-073 D1，`room::model::render_root_room_edges`），清完之后重新生成的
 /// 只有本库的构件。按面板端删，**别的库的构件**算在本库面板名下的边就删掉了、没有人再写回来；本库构件算在
 /// **别的库的面板**名下的边又一条没清到。2026-11-22 实测：7330、1112 初始化完有 7,365 条边（面板都在 7997），
 /// 在 7997 上按需生成过一个节点、再初始化 7997，初始化入口清残留把这 7,365 条全删了，总数 59,314（应为 66,679），
@@ -645,7 +632,7 @@ pub(crate) fn render_model_face_wipe(dbnum: u32, ref0s: &[String]) -> ModelFaceR
         "DELETE room_panel_relate WHERE out.dbnum = {dbnum};"
     ));
     let metadata = vec![
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
         format!(
             "UPDATE dbnum_watermark:{dbnum} SET {MODEL_WATERMARK_RESET}, \
              state_revision = (state_revision ?? 0) + 1;"
@@ -832,291 +819,11 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
 fn forget_dbnum_model_in_process(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
     crate::runtime_exec::projection_removal::clear_dbnum(dbnum, spool_tombstones)?;
     crate::model_domain::model_root_ledger::forget_dbnum(dbnum);
-    crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+    crate::spatial::aabb_tree::mark_aabb_tree_dirty();
     crate::model_domain::model_read_route::announce_source_changed(
         dbnum,
         crate::model_domain::model_read_route::ModelReadSource::Memory,
     );
-    Ok(())
-}
-
-/// 升级批次的清库：与 [`wipe_dbnum_for_reinit`] 清同一份解析行和模型行，另外删掉这个库
-/// 引用过的内容寻址几何（`inst_geo`、哈希 `aabb`、`.mesh`）。
-/// 网格键在生成锁和写库锁之内、删行之前从库上的 `inst_relate` 收。`inst_geo` 不按 Ref0
-/// 寻址，行一删就收不出来。升级当时读路由经常是内存，投影里没有这一代的键，所以这里
-/// 人工重新解析和回退重建不走这里。
-pub async fn wipe_dbnum_for_upgrade(dbnum: u32) -> anyhow::Result<FastDeleteDbnumResult> {
-    wipe_dbnum_for_upgrade_on(&SUL_DB, dbnum).await
-}
-
-/// [`wipe_dbnum_for_upgrade`] 的库那一半：删的是 `db` 那个库的行与几何，锁与进程内作废
-/// 与公开入口同一串（那些是本进程的，与哪个库无关）。
-pub(crate) async fn wipe_dbnum_for_upgrade_on(
-    db: &Surreal<Any>,
-    dbnum: u32,
-) -> anyhow::Result<FastDeleteDbnumResult> {
-    if dbnum == 0 {
-        bail!("dbnum must be greater than zero");
-    }
-    let _generation = match crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum) {
-        Ok(guard) => guard,
-        Err(_) => bail!("dbnum {dbnum} 有生成在飞，升级清库拒绝、一行不删"),
-    };
-    // 任务在飞锁不试：升级清库只在任务自己的重建阶段里跑，那把锁就在调用方手里。
-    let queued = match crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum) {
-        Ok(queued) => queued,
-        Err(busy) => bail!("{busy}，升级清库拒绝、一行不删"),
-    };
-    if queued.purged + queued.stale > 0 {
-        println!(
-            "[upgrade-wipe] dbnum={dbnum} 摘掉写后台排队 {} 根（顺带摘掉过期条目 {} 根）",
-            queued.purged, queued.stale
-        );
-    }
-    aios_increment::pe_batch::require_no_event_on(db).await?;
-    let started = Instant::now();
-    let commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
-        .lock()
-        .await;
-    let state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
-        .write()
-        .await;
-    // 升级清的是库上这一代。读路由这时常常已经是内存（模型水位落后，或重新解析任务在飞），
-    // 进程内投影还没有键。键必须从即将删掉的 `inst_relate` 上收，不能按路由跳过。
-    let keys = mesh_purge::dbnum_mesh_ids_on(db, dbnum).await?;
-    let mut result = wipe_dbnum_rows_on(db, dbnum, WatermarkDisposal::ResetForReinit).await?;
-    forget_dbnum_model_in_process(dbnum, false)?;
-    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
-        crate::model_domain::cata_dependency::ForgetScope::Everything,
-    );
-    drop(state_guard);
-    drop(commit_guard);
-    let geometry = mesh_purge::purge_geometry(db, keys.clone(), true).await?;
-    delete_aabb_mesh_rows(db, &keys).await?;
-    println!(
-        "存储架构升级：dbnum={dbnum} 已清网格几何（{}）",
-        geometry.note()
-    );
-    result.elapsed_ms = started.elapsed().as_millis() as u64;
-    Ok(result)
-}
-
-/// 整库升级前清掉的共享解析数据。`rows` 是这些目录库清掉之前的 `pe` 行数。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedParseWipeReport {
-    pub catalogues: usize,
-    pub rows: usize,
-}
-
-/// 目录库号：依赖状态行 ∪ MDB 里的 CATA 库，去掉 0，升序去重。
-pub(crate) fn union_catalogue_dbnums(
-    from_state: impl IntoIterator<Item = u32>,
-    from_mdb: impl IntoIterator<Item = u32>,
-) -> Vec<u32> {
-    let mut dbnums = from_state
-        .into_iter()
-        .chain(from_mdb)
-        .filter(|dbnum| *dbnum != 0)
-        .collect::<Vec<_>>();
-    dbnums.sort_unstable();
-    dbnums.dedup();
-    dbnums
-}
-
-/// 整库升级开始时清共享解析数据：目录库的 `pe` / noun / `ATT_UDA` / `pe_owner` / `ref_rev`、
-/// `cata_dependency_state`、全部 `parse_error`，然后作废目录 memo。
-/// 不动 `dbnum_watermark` 和交付台账。失败时调用方不得排重新解析批次；再发起一次是幂等的。
-/// 锁序与 [`wipe_dbnum_rows`] 相同。
-pub async fn wipe_shared_parse_rows_for_upgrade() -> anyhow::Result<SharedParseWipeReport> {
-    aios_increment::pe_batch::require_no_event_on(&SUL_DB).await?;
-    let _commit_guard = crate::store_ops::commit_locks::DATA_COMMIT_SERIAL
-        .lock()
-        .await;
-    let _state_guard = crate::store_ops::dbnum_state::DBNUM_STATE_WRITE_GATE
-        .write()
-        .await;
-    let dbnums = catalogue_dbnums_for_upgrade().await?;
-    let report = wipe_shared_parse_rows_on(&SUL_DB, &dbnums).await?;
-    crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
-        crate::model_domain::cata_dependency::ForgetScope::Everything,
-    );
-    Ok(report)
-}
-
-/// [`wipe_shared_parse_rows_for_upgrade`] 的库那一半，给 `mem://` 用例在自己的实例上跑。
-/// 不碰进程内目录 memo，也不读 MDB：目录库号由调用方传入。
-pub(crate) async fn wipe_shared_parse_rows_on(
-    db: &Surreal<Any>,
-    catalogue_dbnums: &[u32],
-) -> anyhow::Result<SharedParseWipeReport> {
-    let dbnums = union_catalogue_dbnums(catalogue_dbnums.iter().copied(), std::iter::empty());
-    let mut planned = Vec::with_capacity(dbnums.len());
-    let mut rows = 0usize;
-    for dbnum in &dbnums {
-        let (pe_rows, ref0s, noun_tables) = collect_dbnum_ref0s_on(db, *dbnum).await?;
-        rows += pe_rows;
-        let (relations, ranges) = render_catalogue_parse_wipe(&ref0s, &noun_tables);
-        planned.push((*dbnum, ref0s, relations, ranges));
-    }
-    for (dbnum, _, relations, ranges) in &planned {
-        execute_phase(db, "delete catalogue owner relations", relations).await?;
-        execute_phase(db, "delete catalogue parse ranges", ranges).await?;
-        execute_phase(
-            db,
-            "delete catalogue dependency state",
-            &[format!("DELETE cata_dependency_state:{dbnum};")],
-        )
-        .await?;
-    }
-    execute_phase(
-        db,
-        "delete parse errors",
-        &["DELETE parse_error;".to_string()],
-    )
-    .await?;
-    for (dbnum, ref0s, _, _) in &planned {
-        assert_parse_face_gone(db, *dbnum, ref0s).await?;
-        crate::store_ops::dbnum_state::invalidate_mirrored_on(db, *dbnum);
-    }
-    Ok(SharedParseWipeReport {
-        catalogues: dbnums.len(),
-        rows,
-    })
-}
-
-/// 目录库的解析行。不含模型面，也不动水位和交付台账：那些行按目录库号存放，
-fn render_catalogue_parse_wipe(
-    ref0s: &[String],
-    noun_tables: &[String],
-) -> (Vec<String>, Vec<String>) {
-    let mut relations = Vec::new();
-    let mut ranges = Vec::new();
-    for ref0 in ref0s {
-        relations.push(format!("DELETE {};", owner_range_of(ref0)));
-        ranges.push(format!("DELETE {};", range_of("ref_rev", ref0)));
-        for table in noun_tables {
-            if table == "ATT_UDA" {
-                continue;
-            }
-            ranges.push(format!("DELETE {};", range_of(table, ref0)));
-        }
-        ranges.push(format!("DELETE {};", range_of("ATT_UDA", ref0)));
-        ranges.push(format!("DELETE {};", range_of("pe", ref0)));
-    }
-    (relations, ranges)
-}
-
-async fn catalogue_dbnums_for_upgrade() -> anyhow::Result<Vec<u32>> {
-    let from_state = dependency_state_dbnums_on(&SUL_DB).await?;
-    let from_mdb = catalogue_dbnums_declared().await?;
-    Ok(union_catalogue_dbnums(from_state, from_mdb))
-}
-
-async fn dependency_state_dbnums_on(db: &Surreal<Any>) -> anyhow::Result<Vec<u32>> {
-    let mut response = db
-        .query("SELECT VALUE dbnum FROM cata_dependency_state;")
-        .await
-        .context("读取 cata_dependency_state 失败")?
-        .check()
-        .context("读取 cata_dependency_state 失败")?;
-    let dbnums: Vec<Option<u32>> = response
-        .take(0)
-        .context("解码 cata_dependency_state 的库号失败")?;
-    Ok(dbnums.into_iter().flatten().collect())
-}
-
-async fn catalogue_dbnums_declared() -> anyhow::Result<Vec<u32>> {
-    let option = aios_core::get_db_option().clone();
-    tokio::task::spawn_blocking(move || {
-        let membership = match crate::e3d_direct::mdb_membership::get(
-            &option.project_name,
-            &option.mdb_name,
-        ) {
-            Some(membership) => membership,
-            None => std::sync::Arc::new(crate::e3d_direct::mdb_membership::resolve(
-                &option,
-                &option.project_name,
-                &option.mdb_name,
-            )?),
-        };
-        Ok::<_, anyhow::Error>(
-            membership
-                .of_type(crate::e3d_direct::mdb_membership::CATA_STYP)
-                .map(|database| database.dbnum)
-                .collect::<Vec<_>>(),
-        )
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("读取 MDB 目录库的阻塞任务异常: {error}"))?
-}
-
-async fn assert_parse_face_gone(
-    db: &Surreal<Any>,
-    dbnum: u32,
-    ref0s: &[String],
-) -> anyhow::Result<()> {
-    let mut verify = db
-        .query(render_verify_query(dbnum, ref0s))
-        .await
-        .context("核对目录库清库")?
-        .check()
-        .context("核对目录库清库失败")?;
-    let remaining = verify
-        .take::<Vec<CountRow>>(0)
-        .context("解码目录库 PE 残留")?
-        .first()
-        .map(|row| row.count)
-        .unwrap_or_default();
-    if remaining != 0 {
-        bail!("目录库 {dbnum} 清库未完成：还剩 {remaining} 行 PE");
-    }
-    let mut edges = 0usize;
-    for (offset, ref0) in ref0s.iter().enumerate() {
-        edges += verify
-            .take::<Vec<CountRow>>(offset + 1)
-            .with_context(|| format!("解码目录库 {dbnum} 的 pe_owner 残留 {ref0}"))?
-            .first()
-            .map(|row| row.count)
-            .unwrap_or_default();
-    }
-    if edges != 0 {
-        bail!("目录库 {dbnum} 清库未完成：Ref0 区间里还剩 {edges} 条 pe_owner");
-    }
-    Ok(())
-}
-
-const MESH_KEY_DELETE_BATCH: usize = 500;
-
-fn render_aabb_mesh_delete(keys: &[String]) -> String {
-    keys.iter()
-        .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key))
-        .filter(|key| !mesh_purge::is_shared_unit_key(key))
-        .map(|key| format!("DELETE aabb:⟨{key}⟩;"))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-async fn delete_aabb_mesh_rows(
-    db: &Surreal<Any>,
-    ids: &std::collections::BTreeSet<String>,
-) -> anyhow::Result<()> {
-    let keys = ids
-        .iter()
-        .filter(|key| crate::fast_model::e3d_mesh_store::is_valid_mesh_key(key))
-        .filter(|key| !mesh_purge::is_shared_unit_key(key))
-        .cloned()
-        .collect::<Vec<_>>();
-    for chunk in keys.chunks(MESH_KEY_DELETE_BATCH) {
-        let sql = render_aabb_mesh_delete(chunk);
-        if sql.is_empty() {
-            continue;
-        }
-        db.query(sql)
-            .await
-            .context("delete hashed aabb rows")?
-            .check()
-            .context("delete hashed aabb rows")?;
-    }
     Ok(())
 }
 
@@ -1205,11 +912,11 @@ pub async fn wipe_dbnum_model_face(
         bail!("dbnum must be greater than zero");
     }
     let busy = |holder| ModelFaceGenerationBusy { dbnum, holder };
-    let _generation = crate::fast_model::e3d_model_service::try_lock_db_generation(dbnum)
+    let _generation = crate::model::service::try_lock_db_generation(dbnum)
         .map_err(|_| busy("生成"))?;
     let _task = crate::store_ops::commit_locks::try_lock_dbnum_task(dbnum)
         .map_err(|_| busy("任务"))?;
-    let queued = crate::fast_model::model_write_behind::quiesce_dbnum_for_wipe(dbnum)
+    let queued = crate::model::write_behind::quiesce_dbnum_for_wipe(dbnum)
         .map_err(|_| busy("写后台批次"))?;
     if queued.purged + queued.stale > 0 {
         println!(
@@ -1332,7 +1039,7 @@ async fn wipe_model_face_ranges_on(
     statements.extend(rendered.range_deletes);
     statements.extend(rendered.room_predicates);
     execute_phase(db, "delete model face", &statements).await?;
-    db.query(crate::fast_model::line_rows::render_dbnum_clear(dbnum))
+    db.query(crate::model::line_rows::render_dbnum_clear(dbnum))
         .await?
         .check()?;
     execute_transactional_phase(db, "reset model watermark", &rendered.metadata).await?;
@@ -1340,7 +1047,7 @@ async fn wipe_model_face_ranges_on(
     verify_model_face_gone_on(db, dbnum, &ref0s).await?;
     crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
     Ok(ModelFaceWipeResult {
         dbnum,
@@ -1705,7 +1412,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     execute_phase(db, "delete Ref0 ranges", &ranges).await?;
     execute_transactional_phase(db, "delete dbnum metadata", &metadata).await?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
-        crate::fast_model::room_anchor_sync::invalidate_synced_generation();
+        crate::room::anchor_sync::invalidate_synced_generation();
     }
 
     let mut verify = db
@@ -1770,7 +1477,7 @@ mod tests {
         );
         assert!(ranges.contains(&"DELETE EQUI:24381_0..24381_9999999999;".into()));
         assert!(ranges.contains(&"DELETE inst_relate:24381_0..24381_9999999999;".into()));
-        for table in ["inst_info", "aabb", "trans"] {
+        for table in ["inst_info", "geo_relate", "pe_ptset"] {
             assert!(
                 ranges.contains(&format!("DELETE {table}:24381_0..24381_9999999999;")),
                 "{table} 必须随清库一起走: {ranges:?}"
@@ -1779,6 +1486,12 @@ mod tests {
         assert_eq!(
             ranges.last().unwrap(),
             "DELETE pe:24381_0..24381_9999999999;"
+        );
+        assert!(
+            !ranges
+                .iter()
+                .any(|sql| sql.starts_with("DELETE aabb:") || sql.starts_with("DELETE trans:")),
+            "世界盒与变换是行上的值字段，没有按 Ref0 区间的 aabb / trans 行可删: {ranges:?}"
         );
         assert_eq!(metadata.last().unwrap(), "DELETE dbnum_watermark:7997;");
     }
@@ -1796,8 +1509,6 @@ mod tests {
             "tubi_relate",
             "geo_relate",
             "inst_info",
-            "aabb",
-            "trans",
             "pe_ptset",
         ] {
             assert!(
@@ -2335,8 +2046,6 @@ mod tests {
                 "room_panel_relate",
                 "geo_relate",
                 "inst_info",
-                "aabb",
-                "trans",
                 "pe_ptset",
             ]
         );
@@ -2417,8 +2126,6 @@ mod tests {
                     "ref_rev",
                     "geo_relate",
                     "inst_info",
-                    "aabb",
-                    "trans",
                     "pe_ptset",
                     "BRAN",
                     "ATT_UDA",
@@ -2528,19 +2235,14 @@ mod tests {
             "要不要连几何清由调用方的 ClearGeometry 定: {body}"
         );
         let quiesce = body
-            .find("model_write_behind::quiesce_dbnum_for_wipe(dbnum)")
+            .find("write_behind::quiesce_dbnum_for_wipe(dbnum)")
             .expect("摘写后台");
         assert!(quiesce < collect, "{body}");
     }
 
-    /// 64 位十六进制、不含下划线，落不进任何 `<ref0>_0..<ref0>_9999999999` 区间。`A` / `B` 是 8000 的两段，`Z` 是 8001 的。
-    const TUBE_KEY_A: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
-    const TUBE_KEY_B: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
-    const TUBE_KEY_Z: &str = "c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9";
-
     /// 一只 `mem://` 库：8000（Ref0 24381）已初始化——有 `pe`、有水位——模型面是**生产的写法**
-    /// - 构件行 `inst_relate` / `inst_info` / `aabb` / `trans` 的 id 是 `<ref0>_<ref1>`；
-    /// - 管身边 `tubi_relate` 是 `INSERT RELATION`、复合键 `[pe:⟨分支⟩, 槽位]`，盒与变换按身份哈希做键；
+    /// - 构件行 `inst_relate` / `inst_info` 的 id 是 `<ref0>_<ref1>`；
+    /// - 管身边 `tubi_relate` 是 `INSERT RELATION`、复合键 `[pe:⟨分支⟩, 槽位]`，世界盒与变换内联在行上（`aabb_d` / `world_trans_d`）；
     /// - 几何边 `geo_relate` 是 `INSERT RELATION`、复合键 `[inst_info:⟨键⟩, inst_geo:⟨网格⟩]`。
     /// 另有三种历史行：普通 `INSERT` 写的管身行与几何边（`in` 只是字段，不是图边，顶点删了它们不跟着走），
     async fn initialized_model_face(name: &str) -> Surreal<Any> {
@@ -2555,28 +2257,20 @@ mod tests {
              CREATE inst_relate:24381_10 SET in = pe:24381_10, dbnum = 8000;\
              CREATE inst_relate:24381_20 SET in = pe:24381_20, dbnum = 8000;\
              CREATE inst_info:24381_10 SET dbnum = 8000;\
-             CREATE aabb:24381_10 SET dbnum = 8000;\
-             CREATE trans:24381_10 SET dbnum = 8000;\
              CREATE ref_rev:24381_1 SET dbnum = 8000;\
              CREATE BRAN:24381_10 SET dbnum = 8000;\
              CREATE room_relate SET in = pe:24381_1, out = pe:24381_10;\
              CREATE room_panel_relate SET in = pe:24381_1, out = pe:24381_20;\
              CREATE aabb:deadbeef SET mesh = true;\
-             CREATE aabb:⟨<A>⟩ SET d = {mins:[0,0,0],maxs:[100,10,10]};\
-             CREATE trans:⟨<A>⟩ SET d = {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]};\
-             CREATE aabb:⟨<B>⟩ SET d = {mins:[100,0,0],maxs:[300,10,10]};\
-             CREATE trans:⟨<B>⟩ SET d = {translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]};\
-             CREATE aabb:⟨<Z>⟩ SET d = {mins:[0,0,0],maxs:[10,10,900]};\
-             CREATE trans:⟨<Z>⟩ SET d = {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]};\
              INSERT RELATION INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_20⟩, 0], in: pe:⟨24381_20⟩, out: inst_geo:tube, \
-                 leave: pe:⟨24381_21⟩, arrive: pe:⟨24381_22⟩, aabb: aabb:⟨<A>⟩, world_trans: trans:⟨<A>⟩, \
+                 leave: pe:⟨24381_21⟩, arrive: pe:⟨24381_22⟩, aabb_d: {mins:[0,0,0],maxs:[100,10,10]}, world_trans_d: {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]}, \
                  anc: [1], dbnum: 8000, model_sesno: 4},\
                 {id: tubi_relate:[pe:⟨24381_20⟩, 1], in: pe:⟨24381_20⟩, out: inst_geo:tube, \
-                 leave: pe:⟨24381_22⟩, arrive: pe:⟨24381_23⟩, aabb: aabb:⟨<B>⟩, world_trans: trans:⟨<B>⟩, \
+                 leave: pe:⟨24381_22⟩, arrive: pe:⟨24381_23⟩, aabb_d: {mins:[100,0,0],maxs:[300,10,10]}, world_trans_d: {translation:[200,5,5],rotation:[0,0,0,1],scale:[5,5,200]}, \
                  anc: [1], dbnum: 8000, model_sesno: 4},\
                 {id: tubi_relate:[pe:⟨31909_1⟩, 0], in: pe:⟨31909_1⟩, out: inst_geo:tube, \
-                 leave: pe:⟨31909_2⟩, arrive: pe:⟨31909_3⟩, aabb: aabb:⟨<Z>⟩, world_trans: trans:⟨<Z>⟩, \
+                 leave: pe:⟨31909_2⟩, arrive: pe:⟨31909_3⟩, aabb_d: {mins:[0,0,0],maxs:[10,10,900]}, world_trans_d: {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]}, \
                  anc: [2], dbnum: 8001, model_sesno: 9}];\
              INSERT INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_10⟩, 0], in: pe:⟨24381_10⟩, out: inst_geo:tube, dbnum: 8000}];\
@@ -2591,49 +2285,37 @@ mod tests {
              CREATE inst_relate:31909_1 SET in = pe:31909_1, dbnum = 8001;\
              CREATE inst_info:31909_1 SET dbnum = 8001;\
              CREATE dbnum_watermark:8000 SET applied_sesno = 4, sesno = 4, model_sesno = 4, \
-                 state_revision = 2;"
-            .replace("<A>", TUBE_KEY_A)
-            .replace("<B>", TUBE_KEY_B)
-            .replace("<Z>", TUBE_KEY_Z);
+                 state_revision = 2;";
         db.query(seed).await.unwrap().check().unwrap();
         db
     }
 
-    /// [`initialized_model_face`] 里管身行与两种边还剩多少：
-    /// `(8000 的管身行, 8000 的管身盒与变换, 库里全部几何边, 8001 的管身行, 8001 的管身盒与变换)`。
-    async fn tubes_and_edges_left(db: &Surreal<Any>) -> (usize, usize, usize, usize, usize) {
-        let own_boxes = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_A}⟩, trans:⟨{TUBE_KEY_A}⟩, \
-             aabb:⟨{TUBE_KEY_B}⟩, trans:⟨{TUBE_KEY_B}⟩ GROUP ALL;"
-        );
-        let other_boxes = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_Z}⟩, trans:⟨{TUBE_KEY_Z}⟩ GROUP ALL;"
-        );
+    /// [`initialized_model_face`] 里管身行与几何边还剩多少：`(8000 的管身行, 库里全部几何边, 8001 的管身行)`。
+    /// 世界盒与变换是管身行上的值字段，行没了盒也就没了，不用另数。
+    async fn tubes_and_edges_left(db: &Surreal<Any>) -> (usize, usize, usize) {
         (
             count_of(
                 db,
                 "SELECT count() AS count FROM tubi_relate WHERE dbnum = 8000 GROUP ALL;",
             )
             .await,
-            count_of(db, &own_boxes).await,
             count_of(db, "SELECT count() AS count FROM geo_relate GROUP ALL;").await,
             count_of(
                 db,
                 "SELECT count() AS count FROM tubi_relate WHERE dbnum = 8001 GROUP ALL;",
             )
             .await,
-            count_of(db, &other_boxes).await,
         )
     }
 
     /// `CREATE tubi_relate:24381_20 …`，按字符串区间删得掉，所以「清干净」一直过；生产的管身行不在那条区间里，
-    /// 纪律）：它们按身份做键、插入一律 `INSERT IGNORE`，只删行的话重建出来的管身沿用旧盒、旧变换。
+    /// 所以按 `dbnum` 列与复合键区间删。世界盒与变换是管身行上的值字段（`aabb_d` / `world_trans_d`），行删了就跟着没了。
     #[tokio::test]
-    async fn wiping_the_model_face_on_mem_zeroes_eight_tables_and_keeps_pe() {
+    async fn wiping_the_model_face_on_mem_zeroes_the_model_tables_and_keeps_pe() {
         let db = initialized_model_face("wipe").await;
         assert_eq!(
             tubes_and_edges_left(&db).await,
-            (4, 4, 4, 1, 2),
+            (4, 4, 1),
             "夹具：8000 四条管身行（两条生产写法、一条非边、一条老 id）、四条几何边里三条是它的"
         );
 
@@ -2642,8 +2324,8 @@ mod tests {
         assert_eq!(result.ref0s, vec!["24381".to_string()]);
         assert_eq!(
             tubes_and_edges_left(&db).await,
-            (0, 0, 1, 1, 2),
-            "8000 的管身行、它们的盒与变换、几何边都清掉；8001 的一样不少"
+            (0, 1, 1),
+            "8000 的管身行（连同行上的盒与变换）、几何边都清掉；8001 的一样不少"
         );
 
         #[derive(Debug, serde::Deserialize)]
@@ -2789,8 +2471,8 @@ mod tests {
 
     #[tokio::test]
     async fn after_the_model_face_wipe_no_read_path_still_finds_the_tubes() {
-        use crate::fast_model::model_record_reader::durable_tube_rows_of_branches;
-        use crate::fast_model::spatial_tube_index;
+        use crate::model::record_reader::durable_tube_rows_of_branches;
+        use crate::spatial::tube_index;
         let db = initialized_model_face("read_paths").await;
         let branch = aios_core::RefU64::from_two_nums(24381, 20);
         let other = aios_core::RefU64::from_two_nums(31909, 1);
@@ -2798,7 +2480,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(before.len(), 3, "清之前：8000 两段、8001 一段");
-        let index = spatial_tube_index::read_from(&db).await.unwrap();
+        let index = tube_index::read_from(&db).await.unwrap();
         assert!(index.contains_key(&branch) && index.contains_key(&other));
 
         wipe_dbnum_model_face_on(&db, 8000).await.unwrap();
@@ -2823,7 +2505,7 @@ mod tests {
             ["31909_1"],
             "8000 的管身行读不到了，8001 的照旧"
         );
-        let index = spatial_tube_index::read_from(&db).await.unwrap();
+        let index = tube_index::read_from(&db).await.unwrap();
         assert!(
             !index.contains_key(&branch) && index.contains_key(&other),
             "管身空间索引里不再有 8000 的分支"
@@ -2832,7 +2514,7 @@ mod tests {
 
     /// 带回执的按根发布用的都是它，一律 `INSERT IGNORE`）：8000 的分支 24381/20 上从 24381/21 到 24381/22 的第 0 段，
     fn tube_publication(max_x: f32) -> String {
-        use crate::fast_model::model_memory_store::{
+        use crate::model::memory_store::{
             ProjectedGeometry, ProjectedShape, ProjectedTube,
         };
         use e3d_io::refno::RefNo;
@@ -2845,7 +2527,7 @@ mod tests {
             to_refno: "24381/22".into(),
         };
         let record = ProjectedGeometry {
-            record_id: crate::fast_model::e3d_mesh_store::geometry_record_id(&geometry_id, branch),
+            record_id: crate::model::mesh_store::geometry_record_id(&geometry_id, branch),
             geometry_id,
             source_refno: branch,
             dbnum: 8000,
@@ -2863,16 +2545,16 @@ mod tests {
                 invalid: false,
             }),
         };
-        crate::fast_model::model_db_adapter::render_records(
+        crate::model::db_adapter::render_records(
             &[record],
-            crate::fast_model::model_db_adapter::WriteMode::Initial,
+            crate::model::db_adapter::WriteMode::Initial,
         )
         .expect("render tube publication")
     }
 
-    /// 分支 24381/20 名下管身行读回来的世界盒 x 上界（顺着行上的 `aabb` 指针读，与读路径同一种读法）。
+    /// 分支 24381/20 名下管身行读回来的世界盒 x 上界（读行上的 `aabb_d`，与读路径同一种读法）。
     async fn tube_box_max_x(db: &Surreal<Any>) -> Vec<f64> {
-        db.query("SELECT VALUE aabb.d.maxs[0] FROM tubi_relate WHERE in = pe:⟨24381_20⟩;")
+        db.query("SELECT VALUE aabb_d.maxs[0] FROM tubi_relate WHERE in = pe:⟨24381_20⟩;")
             .await
             .unwrap()
             .check()
@@ -2932,10 +2614,10 @@ mod tests {
         );
     }
 
-    /// 整库清库（回退重建 / 人工重新解析 / 升级 / 整库删除）也要把管身的盒与变换带走（修 GitHub #147 时查出）。
-    /// 还在的管身行才找得到——所以要赶在顶点被删之前顺着指针删。此前这一趟清完，管身行剩下普通 `INSERT` 写的那条
+    /// 整库清库（回退重建 / 人工重新解析 / 升级 / 整库删除）也要把管身行带走（修 GitHub #147 时查出）；盒与变换是行上的值字段，跟着行一起走。
+    /// 管身行按 `dbnum` 列删：生产写法的、普通 `INSERT` 写的、老 id 的一条不剩。
     #[tokio::test]
-    async fn the_whole_library_wipe_takes_the_tubes_boxes_before_the_vertices_go() {
+    async fn the_whole_library_wipe_takes_every_tube_row_of_the_library() {
         for (name, disposal) in [
             ("reinit", WatermarkDisposal::ResetForReinit),
             ("drop", WatermarkDisposal::DropRow),
@@ -2944,8 +2626,8 @@ mod tests {
             wipe_dbnum_rows_on(&db, 8000, disposal).await.unwrap();
             assert_eq!(
                 tubes_and_edges_left(&db).await,
-                (0, 0, 1, 1, 2),
-                "{disposal:?}：8000 的管身行、盒与变换、几何边都不该留下；8001 的一样不少"
+                (0, 1, 1),
+                "{disposal:?}：8000 的管身行（连同行上的盒与变换）、几何边都不该留下；8001 的一样不少"
             );
         }
 
@@ -2954,9 +2636,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            tubes_and_edges_left(&db).await.1,
-            4,
-            "重启初始化数据不清模型面：管身的盒与变换归还活着的初始化管"
+            tubes_and_edges_left(&db).await.0,
+            2,
+            "重启初始化数据不发管身删除：两条图边随 pe 顶点走，普通 INSERT 那条与老 id 那条原样留着"
         );
     }
 
@@ -3060,7 +2742,7 @@ mod tests {
 
     /// `[inst_info, inst_geo]` 的区间删；核对逐处都数。整库清库（回退重建 / 删库）的三段语句不取这一栏，
     #[test]
-    fn the_model_face_wipe_renders_the_composite_keyed_edges_and_the_tubes_boxes() {
+    fn the_model_face_wipe_renders_the_composite_keyed_edges_by_range() {
         let ref0s = ["24381".to_string(), "16189".to_string()];
         let rendered = render_model_face_wipe(7997, &ref0s);
         let tube_range =
@@ -3068,22 +2750,9 @@ mod tests {
         let geo_range = |ref0: &str| {
             format!("geo_relate:[inst_info:{ref0}_0, NONE]..=[inst_info:{ref0}_9999999999, ..]")
         };
-        let mut expected = vec![
-            "DELETE (SELECT VALUE aabb FROM tubi_relate WHERE dbnum = 7997 AND aabb != NONE);"
-                .to_string(),
-            "DELETE (SELECT VALUE world_trans FROM tubi_relate WHERE dbnum = 7997 AND world_trans != NONE);"
-                .to_string(),
-            "DELETE tubi_relate WHERE dbnum = 7997;".to_string(),
-        ];
+        let mut expected = vec!["DELETE tubi_relate WHERE dbnum = 7997;".to_string()];
         for ref0 in &ref0s {
-            let range = tube_range(ref0);
-            expected.push(format!(
-                "DELETE (SELECT VALUE aabb FROM {range} WHERE aabb != NONE);"
-            ));
-            expected.push(format!(
-                "DELETE (SELECT VALUE world_trans FROM {range} WHERE world_trans != NONE);"
-            ));
-            expected.push(format!("DELETE {range};"));
+            expected.push(format!("DELETE {};", tube_range(ref0)));
         }
         for ref0 in &ref0s {
             expected.push(format!("DELETE {};", geo_range(ref0)));
@@ -3114,8 +2783,8 @@ mod tests {
         );
         assert_eq!(
             checks.len(),
-            9 * 2 + 2 * 2 + 3,
-            "九张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端各一句"
+            7 * 2 + 2 * 2 + 3,
+            "七张模型面表 × 两个 Ref0（room_relate 那一张按构件端）、两张复合键边表 × 两个 Ref0、管身按列、房间 → 面板两端各一句"
         );
         for disposal in [
             WatermarkDisposal::DropRow,
@@ -3184,8 +2853,7 @@ mod tests {
 
     /// 一只 `mem://` 库：7997 的 `pe` 一行都没有，模型面却有一整套行（按需生成对基线没落的库落的那种）——
     /// 两个 extent（24381 / 16189，`refno_route` 按位解码都是 7997）下各有构件行、一条复合键管身边、几何伴生行；
-    /// 旁边是 8000（Ref0 24384）自己的行，谁也不该碰。两个库的管身边各带着按身份哈希做键的盒与变换
-    /// （7997 的是 [`TUBE_KEY_A`]，8000 的是 [`TUBE_KEY_Z`]）。
+    /// 旁边是 8000（Ref0 24384）自己的行，谁也不该碰。两个库的管身边各把世界盒与变换内联在行上（`aabb_d` / `world_trans_d`）。
     async fn unbaselined_model_face(name: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("unbaselined_model_face")
@@ -3199,33 +2867,22 @@ mod tests {
                 {id: inst_relate:⟨24384_1⟩, in: pe:⟨24384_1⟩, dbnum: 8000, model_sesno: 1139}];\
              INSERT RELATION INTO tubi_relate [\
                 {id: tubi_relate:[pe:⟨24381_200⟩, 0], in: pe:⟨24381_200⟩, out: inst_geo:tube, dbnum: 7997, \
-                 aabb: aabb:⟨<A>⟩, world_trans: trans:⟨<A>⟩},\
+                 aabb_d: {mins:[0,0,0],maxs:[100,10,10]}, world_trans_d: {translation:[50,5,5],rotation:[0,0,0,1],scale:[5,5,100]}},\
                 {id: tubi_relate:[pe:⟨24384_2⟩, 0], in: pe:⟨24384_2⟩, out: inst_geo:tube, dbnum: 8000, \
-                 aabb: aabb:⟨<Z>⟩, world_trans: trans:⟨<Z>⟩}];\
-             CREATE aabb:⟨<A>⟩ SET d = [0, 0, 0, 1, 1, 9];\
-             CREATE trans:⟨<A>⟩ SET d = [1];\
-             CREATE aabb:⟨<Z>⟩ SET d = [0, 0, 0, 1, 1, 9];\
-             CREATE trans:⟨<Z>⟩ SET d = [1];\
-             CREATE aabb:⟨24381_100⟩ SET d = [0, 0, 0, 1, 1, 1];\
-             CREATE trans:⟨24381_100⟩ SET d = [1];\
+                 aabb_d: {mins:[0,0,0],maxs:[10,10,900]}, world_trans_d: {translation:[5,5,450],rotation:[0,0,0,1],scale:[5,5,900]}}];\
              CREATE inst_info:⟨24381_100⟩ SET dbnum = 7997;\
-             CREATE pe_ptset:⟨16189_5⟩ SET points = [];\
-             CREATE aabb:⟨24384_1⟩ SET d = [0, 0, 0, 1, 1, 1];"
-                .replace("<A>", TUBE_KEY_A)
-                .replace("<Z>", TUBE_KEY_Z);
+             CREATE pe_ptset:⟨16189_5⟩ SET points = [];";
         db.query(seed).await.unwrap().check().unwrap();
         db
     }
 
-    /// [`unbaselined_model_face`] 里两条管身边指着的盒与变换还在几条：`(7997 的, 8000 的)`，各自齐全是 2。
-    async fn unbaselined_tube_boxes_left(db: &Surreal<Any>) -> (usize, usize) {
-        let own = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_A}⟩, trans:⟨{TUBE_KEY_A}⟩ GROUP ALL;"
-        );
-        let other = format!(
-            "SELECT count() AS count FROM aabb:⟨{TUBE_KEY_Z}⟩, trans:⟨{TUBE_KEY_Z}⟩ GROUP ALL;"
-        );
-        (count_of(db, &own).await, count_of(db, &other).await)
+    /// [`unbaselined_model_face`] 里两条管身边还在几条：`(7997 的, 8000 的)`，各自齐全是 1。
+    /// 世界盒与变换是行上的值字段，行在盒就在、行没了盒也没了。
+    async fn unbaselined_tubes_left(db: &Surreal<Any>) -> (usize, usize) {
+        let of = |dbnum: u32| {
+            format!("SELECT count() AS count FROM tubi_relate WHERE dbnum = {dbnum} GROUP ALL;")
+        };
+        (count_of(db, &of(7997)).await, count_of(db, &of(8000)).await)
     }
 
     async fn count_of(db: &Surreal<Any>, sql: &str) -> usize {
@@ -3291,16 +2948,16 @@ mod tests {
         .check()
         .unwrap();
 
-        // 「回成功、没删」的样子。管身行不靠 Ref0：#147 之后两个入口都按 `dbnum` 列删它（连同盒与变换），
+        // 「回成功、没删」的样子。管身行不靠 Ref0：#147 之后两个入口都按 `dbnum` 列删它，
         // 所以这一份现在删得到那一条，剩下的是两行 `inst_relate`。
-        assert_eq!(unbaselined_tube_boxes_left(&db).await, (2, 2));
+        assert_eq!(unbaselined_tubes_left(&db).await, (1, 1));
         let by_pe_only = wipe_dbnum_model_face_on(&db, 7997).await.unwrap();
         assert!(by_pe_only.ref0s.is_empty());
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 2);
         assert_eq!(
-            unbaselined_tube_boxes_left(&db).await,
-            (0, 2),
-            "管身行带着它的盒与变换一起走；8000 的不动"
+            unbaselined_tubes_left(&db).await,
+            (0, 1),
+            "管身行（连同行上的盒与变换）按 dbnum 列删掉；8000 的不动"
         );
 
         let result = wipe_unbaselined_model_face_on(&db, 7997).await.unwrap();
@@ -3308,14 +2965,6 @@ mod tests {
         assert!(result.range_statements > 0);
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 0);
         for (label, sql) in [
-            (
-                "aabb",
-                "SELECT count() AS count FROM aabb:⟨24381_100⟩ GROUP ALL;",
-            ),
-            (
-                "trans",
-                "SELECT count() AS count FROM trans:⟨24381_100⟩ GROUP ALL;",
-            ),
             (
                 "inst_info",
                 "SELECT count() AS count FROM inst_info:⟨24381_100⟩ GROUP ALL;",
@@ -3331,14 +2980,6 @@ mod tests {
             model_face_residue_rows_on(&db, 8000).await.unwrap(),
             2,
             "别的库一行不动"
-        );
-        assert_eq!(
-            count_of(
-                &db,
-                "SELECT count() AS count FROM aabb:⟨24384_1⟩ GROUP ALL;"
-            )
-            .await,
-            1
         );
         assert_eq!(
             count_of(
@@ -3376,10 +3017,10 @@ mod tests {
         assert_eq!(
             model_face_residue_rows_on(&db, 7997).await.unwrap(),
             1,
-            "pe 圈到的那个 extent 清了，24381 下的复合键管身边也清了（整库清库先按 dbnum 列删管身行，连同盒与变换）；\
+            "pe 圈到的那个 extent 清了，24381 下的复合键管身边也清了（整库清库先按 dbnum 列删管身行，盒与变换是行上的值字段）；\
              16189 下的构件行还在"
         );
-        assert_eq!(unbaselined_tube_boxes_left(&db).await, (0, 2));
+        assert_eq!(unbaselined_tubes_left(&db).await, (0, 1));
         assert_eq!(
             count_of(
                 &db,
@@ -3395,9 +3036,9 @@ mod tests {
         );
         assert_eq!(model_face_residue_rows_on(&db, 7997).await.unwrap(), 0);
         assert_eq!(
-            unbaselined_tube_boxes_left(&db).await,
-            (0, 2),
-            "8000 的管身边与它的盒、变换自始至终不动"
+            unbaselined_tubes_left(&db).await,
+            (0, 1),
+            "8000 的管身边自始至终不动"
         );
         assert_eq!(
             count_of(
@@ -3471,201 +3112,6 @@ mod tests {
         assert_eq!(ModelFaceDatabase::Untouched.as_str(), "untouched");
     }
 
-    #[test]
-    fn catalogue_dbnums_are_the_union_of_state_and_mdb() {
-        assert_eq!(
-            union_catalogue_dbnums([7002, 5052, 0], [7002, 8001]),
-            vec![5052, 7002, 8001]
-        );
-        assert!(union_catalogue_dbnums([0], std::iter::empty()).is_empty());
-    }
-
-    #[test]
-    fn the_catalogue_wipe_only_renders_parse_rows() {
-        let (relations, ranges) =
-            render_catalogue_parse_wipe(&["5052".into()], &["SCOM".into(), "ATT_UDA".into()]);
-        let sql = relations
-            .iter()
-            .chain(&ranges)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(sql.contains("DELETE pe_owner:[pe:5052_0, NONE]..=[pe:5052_9999999999, ..];"));
-        assert!(sql.contains("DELETE SCOM:5052_0..5052_9999999999;"));
-        assert_eq!(sql.matches("DELETE ATT_UDA:").count(), 1, "{sql}");
-        assert!(sql.contains("DELETE ref_rev:5052_0..5052_9999999999;"));
-        assert!(
-            sql.ends_with("DELETE pe:5052_0..5052_9999999999;")
-                || sql.contains("DELETE pe:5052_0..5052_9999999999;")
-        );
-        for forbidden in [
-            "inst_relate",
-            "room_relate",
-            "datacenter",
-            "dbnum_watermark",
-            "cata_dependency_state",
-        ] {
-            assert!(!sql.contains(forbidden), "{forbidden} 不该出现在目录解析清理里: {sql}");
-        }
-    }
-
-    #[test]
-    fn aabb_mesh_deletes_skip_shared_unit_keys_and_illegal_keys() {
-        let sql = render_aabb_mesh_delete(&[
-            "aa".into(),
-            "1".into(),
-            "2".into(),
-            "3".into(),
-            "../x".into(),
-        ]);
-        assert_eq!(sql, "DELETE aabb:⟨aa⟩;");
-    }
-
-    /// 最前由行为测试钉（`projection_removal_contract`）；这几步要全局 `SUL_DB` 和盘上的 `.mesh`，只能按源码
-    #[test]
-    fn the_upgrade_wipe_collects_mesh_keys_before_the_rows_and_purges_after() {
-        let body = include_str!("fast_delete.rs")
-            .split_once("pub async fn wipe_dbnum_for_upgrade(")
-            .expect("upgrade wipe")
-            .1
-            .split_once("pub async fn wipe_shared_parse_rows_for_upgrade(")
-            .expect("shared wipe follows").0;
-        let collect = body
-            .find("mesh_purge::dbnum_mesh_ids_on(db, dbnum)")
-            .expect("收键");
-        let wipe = body.find("wipe_dbnum_rows_on(").expect("删行");
-        let purge = body.find("mesh_purge::purge_geometry(").expect("删几何");
-        let aabb = body.find("delete_aabb_mesh_rows(").expect("删哈希盒");
-        assert!(
-            collect < wipe && wipe < purge && purge < aabb,
-            "顺序必须是 收键 → 删行 → 删 inst_geo/.mesh → 删哈希 aabb: {body}"
-        );
-        assert!(
-            body.contains("purge_geometry(db, keys.clone(), true)"),
-            "升级清库必须删库上的 inst_geo，不能按读路由跳过: {body}"
-        );
-        assert!(
-            !body.contains("route.is_database()"),
-            "升级当时读路由经常是内存，按它跳过就收不到即将删掉的网格键: {body}"
-        );
-        assert!(
-            body.contains("is_shared_unit_key")
-                || include_str!("fast_delete.rs").contains("is_shared_unit_key"),
-            "单位几何必须跳过"
-        );
-    }
-
-    /// 共享清理在写库锁内做完，再作废目录 memo。memo 若先作废，并发任务会按空记忆把旧行当成没写过。
-    #[test]
-    fn the_shared_wipe_forgets_the_catalogue_memo_after_the_rows() {
-        let body = include_str!("fast_delete.rs")
-            .split_once("pub async fn wipe_shared_parse_rows_for_upgrade(")
-            .expect("shared wipe")
-            .1
-            .split_once("pub(crate) async fn wipe_shared_parse_rows_on(")
-            .expect("library half follows").0;
-        let rows = body.find("wipe_shared_parse_rows_on(").expect("清行");
-        let forget = body
-            .find("forget_persisted_catalogue_rows(")
-            .expect("作废 memo");
-        assert!(rows < forget, "先清行再作废 memo: {body}");
-        assert!(body.contains("ForgetScope::Everything"), "{body}");
-        assert!(body.contains("require_no_event_on"), "{body}");
-        assert!(body.contains("DATA_COMMIT_SERIAL"), "{body}");
-        assert!(body.contains("DBNUM_STATE_WRITE_GATE"), "{body}");
-    }
-
-    #[tokio::test]
-    async fn wiping_shared_parse_rows_on_mem_zeroes_catalogue_rows_and_keeps_delivery_ledgers() {
-        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
-        db.use_ns("shared_parse").use_db("test").await.unwrap();
-        db.query(
-            "CREATE pe:5052_10 SET dbnum = 5052, noun = 'SCOM';\
-             CREATE pe:5052_11 SET dbnum = 5052, noun = 'SCOM';\
-             RELATE pe:5052_10->pe_owner:[pe:5052_10, 0]->pe:5052_11;\
-             CREATE SCOM:5052_10 SET dbnum = 5052, sesno = 3;\
-             CREATE ATT_UDA:5052_10 SET dbnum = 5052, sesno = 3;\
-             CREATE ref_rev:5052_10 SET dbnum = 5052;\
-             CREATE cata_dependency_state:5052 SET dbnum = 5052, sesno = 9, rows = 2;\
-             CREATE cata_dependency_state:7002 SET dbnum = 7002, sesno = 1, rows = 0;\
-             CREATE parse_error:sample SET kind = 'element', target = '5052/10';\
-             CREATE dbnum_watermark:5052 SET applied_sesno = 9, sesno = 9;\
-             CREATE datacenter_version:keep SET mark = 'stay';\
-             CREATE datacenter_delete:keep SET mark = 'stay';\
-             CREATE pe:24381_1 SET dbnum = 7997, noun = 'EQUI';\
-             CREATE ATT_UDA:24381_1 SET dbnum = 7997;\
-             CREATE EQUI:24381_1 SET dbnum = 7997;\
-             CREATE cata_dependency_state:7003 SET dbnum = 7003, sesno = 2, rows = 1;\
-             CREATE pe:7003_1 SET dbnum = 7003, noun = 'SCOM';",
-        )
-        .await
-        .unwrap()
-        .check()
-        .unwrap();
-
-        let report = wipe_shared_parse_rows_on(&db, &[7002, 5052, 5052])
-            .await
-            .unwrap();
-        assert_eq!(report.catalogues, 2);
-        assert_eq!(report.rows, 2, "只数被清目录库的 pe 行");
-
-        let mut response = db
-            .query(
-                "SELECT count() AS count FROM pe WHERE dbnum = 5052 GROUP ALL;\
-                 SELECT count() AS count FROM SCOM:5052_0..5052_9999999999 GROUP ALL;\
-                 SELECT count() AS count FROM ATT_UDA:5052_0..5052_9999999999 GROUP ALL;\
-                 SELECT count() AS count FROM ref_rev:5052_0..5052_9999999999 GROUP ALL;\
-                 SELECT count() AS count FROM cata_dependency_state:5052 GROUP ALL;\
-                 SELECT count() AS count FROM cata_dependency_state:7002 GROUP ALL;\
-                 SELECT count() AS count FROM parse_error GROUP ALL;\
-                 SELECT count() AS count FROM dbnum_watermark:5052 GROUP ALL;\
-                 SELECT count() AS count FROM datacenter_version:keep GROUP ALL;\
-                 SELECT count() AS count FROM datacenter_delete:keep GROUP ALL;\
-                 SELECT count() AS count FROM pe WHERE dbnum = 7997 GROUP ALL;\
-                 SELECT count() AS count FROM ATT_UDA:24381_0..24381_9999999999 GROUP ALL;\
-                 SELECT count() AS count FROM cata_dependency_state:7003 GROUP ALL;\
-                 SELECT count() AS count FROM pe WHERE dbnum = 7003 GROUP ALL;\
-                 SELECT count() AS count FROM pe_owner:[pe:5052_0, NONE]..=[pe:5052_9999999999, ..] GROUP ALL;",
-            )
-            .await
-            .unwrap()
-            .check()
-            .unwrap();
-        for index in 0..7 {
-            let count = response
-                .take::<Vec<CountRow>>(index)
-                .unwrap()
-                .first()
-                .map(|row| row.count)
-                .unwrap_or_default();
-            assert_eq!(count, 0, "查询 {index} 应该被清掉");
-        }
-        for (index, label) in [
-            (7, "目录库水位"),
-            (8, "datacenter_version"),
-            (9, "datacenter_delete"),
-            (10, "设计库 pe"),
-            (11, "设计库 ATT_UDA"),
-            (12, "未点名的目录状态"),
-            (13, "未点名的目录 pe"),
-        ] {
-            let count = response
-                .take::<Vec<CountRow>>(index)
-                .unwrap()
-                .first()
-                .map(|row| row.count)
-                .unwrap_or_default();
-            assert!(count >= 1, "{label} 不该被共享清理删掉，剩下 {count}");
-        }
-        let owners = response
-            .take::<Vec<CountRow>>(14)
-            .unwrap()
-            .first()
-            .map(|row| row.count)
-            .unwrap_or_default();
-        assert_eq!(owners, 0, "目录库的 pe_owner 区间必须清空");
-    }
-
     /// `wipe_dbnum_for_reinit_on` 只清给它的那个库：两个库同一 dbnum 各有行，清 `a`，`b` 一行不少。
     /// 清库会整份作废进程级目录记忆，拿着 memo 单测那把锁跑；锁留在同步栈上，不跨 `.await`。
     #[test]
@@ -3693,7 +3139,7 @@ mod tests {
             });
     }
 
-    /// 跨库的房间边，**生产的写法**（`room_model::render_room_edge_row` / `render_room_panel_relate_write`：
+    /// 跨库的房间边，**生产的写法**（`room::model::render_room_edge_row` / `render_room_panel_relate_write`：
     /// `INSERT RELATION`；`room_relate` 的 id 是 `{面板}_{构件}`、`in` 是面板、`out` 是构件，`room_panel_relate` 的 id 是
     /// `{房间}_{面板}`、`in` 是房间）。房间面板在 7997（Ref0 24381），8000（Ref0 24384）也有一块：
     /// - 8000 的两个构件算在 7997 的面板名下；

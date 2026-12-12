@@ -137,7 +137,7 @@ async fn seed(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, sql: &str) {
 }
 
 fn mem_env(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, data_face: crate::options::DataFace) -> TaskEnv<'_> {
-    use crate::fast_model::model_db_adapter::{PersistMedium, PersistTarget};
+    use crate::model::db_adapter::{PersistMedium, PersistTarget};
     static DB_OPTION: std::sync::OnceLock<aios_core::options::DbOption> =
         std::sync::OnceLock::new();
     TaskEnv {

@@ -68,7 +68,7 @@ function open() {
 const formOf = (o?: Partial<ConfigForm>): ConfigForm => ({
   e3d_root: 'D:/AVEVA', name: 'PLANT-B', dir: '', code: '2002', version: 'e3d31', mdb: 'ALL', db_host: '127.0.0.1', db_user: 'root', db_pass: '',
   port_db: '8109', port_be: '8122', port_rs: '9198',
-  rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+  rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_port: '', rs_puhua_user: '', rs_puhua_pass: '',
   rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
   port_fe: '3200', loopback: 'false', ...o
 });
@@ -554,7 +554,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
       rs_server: {
         plat_url: 'http://10.0.0.10:8080',
         plat_ukey_set: true,
-        puhua_database_ip: '10.0.0.10:3306',
+        puhua_database_ip: '10.0.0.10',
+        puhua_database_port: '3306',
         puhua_database_user: 'phuser',
         puhua_database_password_set: true,
         mysql_ip: '10.0.0.11',
@@ -567,7 +568,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     await cfg.loadConfig();
     expect(cfg.fill.rs_plat_url).toBe('http://10.0.0.10:8080');
     expect(cfg.fill.rs_plat_ukey).toBe('');
-    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10:3306');
+    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10');
+    expect(cfg.fill.rs_puhua_port).toBe('3306');
     expect(cfg.fill.rs_puhua_user).toBe('phuser');
     expect(cfg.fill.rs_puhua_pass).toBe('');
     expect(cfg.fill.rs_mysql_ip).toBe('10.0.0.11');
@@ -579,6 +581,14 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     expect(cfg.rsMysqlPassPlaceholder).toBe('输入 MySQL 密码');
   });
 
+  it('loadConfig 兼容旧后端把端口写在地址里：拆成两栏回填', async () => {
+    const { cfg } = open();
+    script['GET /v1/config'] = { rs_server: { puhua_database_ip: '10.0.0.10:3306' } };
+    await cfg.loadConfig();
+    expect(cfg.fill.rs_puhua_ip).toBe('10.0.0.10');
+    expect(cfg.fill.rs_puhua_port).toBe('3306');
+  });
+
   it('saveConfigOnly 提交 rs_server 字段：非密字段照传，留空密钥不带，非空密钥才带', async () => {
     const ctx = open();
     ctx.fleet.agentInfo = { schema: 1, caps: [] };
@@ -588,7 +598,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
 
     ctx.cfg.registerForm(() => formOf({
       rs_plat_url: 'http://10.0.0.10:8080',
-      rs_puhua_ip: '10.0.0.10:3306',
+      rs_puhua_ip: '10.0.0.10',
+      rs_puhua_port: '3306',
       rs_puhua_user: 'phuser',
       rs_mysql_ip: '10.0.0.11',
       rs_mysql_port: '3307',
@@ -597,7 +608,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     await ctx.cfg.saveConfigOnly();
     await settle();
     expect(sent.rs_plat_url).toBe('http://10.0.0.10:8080');
-    expect(sent.rs_puhua_database_ip).toBe('10.0.0.10:3306');
+    expect(sent.rs_puhua_database_ip).toBe('10.0.0.10');
+    expect(sent.rs_puhua_database_port).toBe('3306');
     expect('rs_plat_ukey' in sent).toBe(false);
     expect('rs_puhua_database_password' in sent).toBe(false);
     expect('rs_mysql_password' in sent).toBe(false);
@@ -620,6 +632,8 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     ctx.fleet.agentInfo = { schema: 1, caps: [] };
     for (const patch of [
       { rs_plat_url: '10.0.0.10:8080' },
+      { rs_puhua_ip: '10.0.0.10:3306' },
+      { rs_puhua_port: '70000' },
       { rs_mysql_port: '70000' },
       { rs_mysql_ip: '10.0.0.11:3306' }
     ]) {
@@ -631,5 +645,147 @@ describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
     function cfgErr(c: ReturnType<typeof open>) {
       return c.cfg.msgCls.includes('err') ? c.cfg.msgText : '';
     }
+  });
+});
+
+describe('按需热更新（applyConfig -> POST /v1/config/apply）', () => {
+  it('applyConfig("rs_server") 仅提交 rs_server 分组字段、在确认窗列出仅重启 rs-server 并等待任务完成', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf({ port_rs: '19098', rs_plat_url: 'http://10.0.0.10:8080', rs_plat_ukey: 'tok-1' }));
+    const confirmSpy = vi.spyOn(ctx.ui, 'askConfirm');
+    const bodies: Data[] = [];
+    script['GET /v1/config'] = {};
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      bodies.push(b);
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: {
+            changed_fields: [{ key: 'rs_server.port', label: 'rs-server 端口', group: 'rs_server' }],
+            restart_services: ['rs_server'],
+            unaffected_running: ['database', 'backend', 'frontend'],
+            summary: '将仅重启 rs-server'
+          }
+        };
+      }
+      return { mode: 'selective_restart', job_id: 42 };
+    };
+
+    await ctx.cfg.applyConfig('rs_server');
+    await settle();
+
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toMatchObject({ rs_server: 19098, rs_plat_url: 'http://10.0.0.10:8080', rs_plat_ukey: 'tok-1', dry_run: true });
+    expect('database' in bodies[0] || 'backend' in bodies[0] || 'project' in bodies[0]).toBe(false);
+    expect(bodies[1]).toMatchObject({ dry_run: false, confirm: true, force: false });
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    const confirmBody = (confirmSpy.mock.calls[0]?.[0] as { body?: string } | undefined)?.body || '';
+    expect(confirmBody).toContain('仅重启受影响服务：rs-server');
+    expect(confirmBody).toContain('保持运行不中断：数据库、后端、前端');
+    expect(calls).toContain('等任务 #42');
+    expect(ctx.cfg.msgCls).toBe('form-msg field-msg ok');
+    expect(ctx.cfg.msgText).toBe('设置已应用，仅重启：rs-server');
+  });
+
+  it('applyConfig("all") 处理 no_change、hot 以及后端忙(exit_code=6)后用户确认 force 重试', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf());
+    const rooms = useRoomsStore();
+    rooms.takeConfigRooms({ enabled: true, key_words: ['-RM'] });
+    rooms.registerPanel('cfg', () => ({ on: true, kw: '-RM', noun: '', depth: '', extract: '', rule: '' }));
+    script['GET /v1/config'] = {};
+
+    const confirmSpy = vi.spyOn(ctx.ui, 'askConfirm');
+    script['POST /v1/config/apply'] = () => ({ mode: 'no_change', message: '设置没有变化，无需保存或重启' });
+    await ctx.cfg.applyConfig('all');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(ctx.cfg.msgText).toBe('设置没有变化，无需保存或重启');
+
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'hot',
+          plan: { changed_fields: [{ key: 'rooms.key_words', label: '房间名称关键字', group: 'backend' }], restart_services: [], unaffected_running: ['database', 'backend'] }
+        };
+      }
+      return { mode: 'hot', rooms_applied_live: true, message: '房间规则已热更新到后端' };
+    };
+    await ctx.cfg.applyConfig('all');
+    await settle();
+    expect(ctx.cfg.msgText).toBe('房间规则已热更新到后端');
+
+    const sentForce: boolean[] = [];
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: { changed_fields: [{ key: 'backend.port', label: '后端端口', group: 'backend' }], restart_services: ['backend', 'rs_server'], unaffected_running: ['database'] }
+        };
+      }
+      sentForce.push(!!b.force);
+      return { mode: 'selective_restart', job_id: b.force ? 79 : 78 };
+    };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, o: RequestInit) => {
+      if (String(url).endsWith('/v1/jobs/78')) {
+        return json({ job: { id: 78, state: 'done', exit_code: 6, message: '后端正在忙', busy_reasons: ['库 7997 正在解析'] } });
+      }
+      return (origFetch as typeof fetch)(url, o);
+    });
+    await ctx.cfg.applyConfig('all');
+    await settle();
+    expect(sentForce).toEqual([false, true]);
+    expect(ctx.cfg.msgText).toBe('设置已应用，仅重启：后端、rs-server');
+  });
+
+  it('applyConfig 遇到 exit_code=6 但 busy_reasons 为空时仍提示原因并支持强制重试，且弹窗期间切站不会误写入新站', async () => {
+    const ctx = open();
+    ctx.fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    ctx.cfg.registerForm(() => formOf({ port_be: '8122' }));
+    script['GET /v1/config'] = {};
+
+    const confirmBodies: string[] = [];
+    vi.spyOn(ctx.ui, 'askConfirm').mockImplementation(async (o) => {
+      confirmBodies.push(typeof o === 'string' ? o : String(o?.body || ''));
+      return true;
+    });
+    const sentForce: boolean[] = [];
+    script['POST /v1/config/apply'] = (o: RequestInit) => {
+      const b = JSON.parse(String(o.body));
+      if (b.dry_run) {
+        return {
+          mode: 'selective_restart',
+          plan: { changed_fields: [{ key: 'backend.port', label: '后端端口', group: 'backend' }], restart_services: ['backend'], unaffected_running: [] }
+        };
+      }
+      sentForce.push(!!b.force);
+      return { mode: 'selective_restart', job_id: b.force ? 89 : 88 };
+    };
+    const origFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (url: string, o: RequestInit) => {
+      if (String(url).endsWith('/v1/jobs/88')) {
+        return json({ job: { id: 88, state: 'done', exit_code: 6, message: '后端接口没应答，判断不了是否在写东西', busy_reasons: [] } });
+      }
+      return (origFetch as typeof fetch)(url, o);
+    });
+    await ctx.cfg.applyConfig('backend');
+    await settle();
+    expect(sentForce).toEqual([false, true]);
+    expect(confirmBodies[1]).toContain('后端接口没应答，判断不了是否在写东西');
+
+    calls.length = 0;
+    vi.spyOn(ctx.ui, 'askConfirm').mockImplementationOnce(async () => {
+      ctx.fleet.switchSite('PLANT-B');
+      return true;
+    });
+    await ctx.cfg.applyConfig('backend');
+    await settle();
+    const writes = calls.filter((c) => c === 'POST /v1/config/apply');
+    expect(writes).toHaveLength(1);
   });
 });

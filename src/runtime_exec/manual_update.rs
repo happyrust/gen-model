@@ -521,25 +521,6 @@ impl<'a> ManualUpdateService<'a> {
         }
     }
 
-    pub async fn start_storage_upgrade(
-        &self,
-        project: &str,
-        mdb: Option<&str>,
-        requested: &[u32],
-        full_scope: bool,
-    ) -> anyhow::Result<(
-        crate::runtime_exec::storage_upgrade::StorageUpgradeProgress,
-        ManualEnqueueReceipt,
-    )> {
-        crate::runtime_exec::storage_upgrade::start_with_enqueue(
-            self.increment.as_ref(),
-            requested,
-            full_scope,
-            |options| self.enqueue_manual_update_with(project, mdb, Some(requested), options),
-        )
-        .await
-    }
-
     /// Idempotently establish the current-file baseline for one project dbnum.
     /// This is the non-UI entry point used by regression tooling. It shares the
     /// same scoped initializer as confirmed manual update execution.
@@ -1332,7 +1313,7 @@ impl<'a> ManualUpdateService<'a> {
             return HashMap::new();
         }
         let pins = match tokio::task::spawn_blocking(
-            crate::fast_model::source_inputs::current_mdb_sources,
+            crate::model::source_inputs::current_mdb_sources,
         )
         .await
         {
@@ -1352,12 +1333,12 @@ impl<'a> ManualUpdateService<'a> {
         };
         let handles = pins
             .into_iter()
-            .filter(|pin| crate::fast_model::model_source::is_element_db(&pin.db_type))
+            .filter(|pin| crate::model::source::is_element_db(&pin.db_type))
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::runtime_exec::increment_manager::remote_io(move || {
                     let version =
-                        crate::fast_model::model_source::latest_source_version_of_file(
+                        crate::model::source::latest_source_version_of_file(
                             dbnum,
                             &pin.db_type,
                             &pin.file,
@@ -1974,7 +1955,7 @@ impl<'a> ManualUpdateService<'a> {
                             })
                             .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
-                        let model_plan = crate::fast_model::window_root_plan::
+                        let model_plan = crate::model::window_root_plan::
                             build_effective_model_update_plan(
                                 cand.db_num,
                                 &cand.db_type,
@@ -2549,7 +2530,7 @@ impl<'a> ManualUpdateService<'a> {
     /// 仍遵守进程监听限定（`watch_scope`）、调试限定（`debug_scope`）与批次停跑账本（`batch_failure_parked`）。
     pub(crate) async fn enqueue_startup_room_dbnums(
         &self,
-        model: &crate::fast_model::room_resident::ResidentRoomModel,
+        model: &crate::room::resident::ResidentRoomModel,
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
@@ -2593,11 +2574,11 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 continue;
             };
-            let path = PathBuf::from(crate::fast_model::e3d_model_service::plain_file_path(
+            let path = PathBuf::from(crate::model::service::plain_file_path(
                 source.path(),
             ));
             let live_latest = tokio::task::spawn_blocking(move || {
-                crate::fast_model::model_source::latest_source_version(dbnum)
+                crate::model::source::latest_source_version(dbnum)
                     .ok()
                     .map(|target| target.sesno as i32)
                     .unwrap_or(0)
@@ -2971,13 +2952,8 @@ impl<'a> ManualUpdateService<'a> {
                 "wipe_reinit",
                 &format!("{reason}，按 ADR-021 整库清空重建"),
             );
-            let purge_geometry =
-                crate::runtime_exec::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
-            let wiped = if purge_geometry {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
-            } else {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
-            };
+            let wiped =
+                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await;
             match wiped {
                 Ok(report) => {
                     let note = format!(
@@ -3001,13 +2977,9 @@ impl<'a> ManualUpdateService<'a> {
                             start_sesno_time: None,
                             end_sesno_time: None,
                             status: BatchStatus::Failed,
-                            message: Some(if purge_geometry {
-                                format!("{reason}；升级清库失败: {error:#}")
-                            } else {
-                                format!(
-                                    "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
-                                )
-                            }),
+                            message: Some(format!(
+                                "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
+                            )),
                             merged_sesnos: Vec::new(),
                             merged_sesno_times: Vec::new(),
                             changed_elements: 0,
@@ -3449,7 +3421,7 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
                 warnings.extend(
-                    crate::fast_model::cross_db_handoff::hand_off(
+                    crate::model::cross_db_handoff::hand_off(
                         self.increment,
                         dbnum,
                         &success.model_plan.cross_db_elements,

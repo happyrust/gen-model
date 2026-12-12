@@ -24,7 +24,7 @@ use aios_e3d_record::frozen_source::FrozenSource;
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
-pub(crate) use crate::fast_model::datacenter_delete_reader::DATACENTER_DELETE;
+pub(crate) use crate::model::datacenter_delete_reader::DATACENTER_DELETE;
 
 /// datacenter 上溯用的 `pe` 行视图：noun / owner / name。overlay（本窗净态）与持久层
 /// 窗口前态都渲成这一形状，`effective_view` 逐字段 overlay 优先合成。
@@ -102,7 +102,7 @@ pub struct IncrFileSuccess {
     /// （direct DESI）给了名单或退化原因时才有；老规划器与 CATA / SYST 窗口是 `None`，
     /// 回执上整格不出现。
     pub credential_advance:
-        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model::window_root_plan::CredentialAdvanceReceipt>,
 }
 
 /// One file that failed before watermark advance.
@@ -1080,7 +1080,7 @@ impl IncrementPipeline {
         )?;
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
-            crate::fast_model::window_root_plan::build_effective_model_update_plan(
+            crate::model::window_root_plan::build_effective_model_update_plan(
                 dbnum,
                 db_type,
                 base_sesno,
@@ -1283,7 +1283,7 @@ impl IncrementPipeline {
         .await?;
         // 前移那一格只剩回执材料（`DataBatchResult.credential_advance`，ADR-079）：名单上的根
         let credential_advance =
-            crate::fast_model::window_root_plan::CredentialAdvanceReceipt::from_plan(
+            crate::model::window_root_plan::CredentialAdvanceReceipt::from_plan(
                 &model_plan,
             );
 

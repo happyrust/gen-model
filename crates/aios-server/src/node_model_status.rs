@@ -143,7 +143,7 @@ fn parse_node(refno: Option<&str>) -> Result<RefNo, ApiError> {
         .map(str::trim)
         .filter(|raw| !raw.is_empty())
         .ok_or_else(|| invalid_refno("缺少 refno（a/b 或 a_b）"))?;
-    aios_database::fast_model::e3d_model_service::parse_refno(raw)
+    aios_database::model::service::parse_refno(raw)
         .map_err(|error| invalid_refno(format!("{error:#}")))
 }
 

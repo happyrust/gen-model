@@ -293,6 +293,14 @@ export function recentFails(js) {
   return fails.slice().sort((a, b) => at(b) - at(a));
 }
 
+// 队列停滞告警与「根没生成成」都不是二进制文件解析失败，不显示「查看 Hex」入口——点开的只会是一张
+// 健康的文件头（模型根失败时后端也不存字节）。用「包含」是因为代理会在前面加上「已停自动重跑：」。
+// 老后端批次失败记录即便没有 failureId 仍保留。
+export function canOpenFailureHex(dbnum, message) {
+  const said = String(message || '');
+  return dbnum > 0 && !said.startsWith('队列停滞') && !said.includes('根没生成成：');
+}
+
 // —— 服务表 ——
 export function svcBusyWord(s, job) {
   if (!job || s.enabled === false || s.state === 'disabled') return '';

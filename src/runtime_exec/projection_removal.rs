@@ -11,7 +11,7 @@ use tokio::sync::OwnedMutexGuard;
 
 use crate::model_domain::generation_root::refno_to_e3d;
 use super::batch_types::try_generation_root;
-use crate::fast_model::model_memory_store::{
+use crate::model::memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectionCommit, ProjectionScope, RemovalAuthority,
     packed_refno,
 };
@@ -83,7 +83,7 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     let generation_probe = crate::bench_probe::stage("remove.db_generation_lock");
     for dbnum in dbnums {
         generation_guards
-            .push(crate::fast_model::e3d_model_service::lock_db_generation(dbnum).await);
+            .push(crate::model::service::lock_db_generation(dbnum).await);
     }
     drop(generation_probe);
 
@@ -130,7 +130,7 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     // 投影里本来就没有这片就不发：写后台停收之后连空提交也回绝。
     let publish_probe = crate::bench_probe::stage("remove.publish");
     if !commit.is_empty() {
-        crate::fast_model::model_write_behind::publish(vec![commit])?;
+        crate::model::write_behind::publish(vec![commit])?;
     }
     drop(publish_probe);
     let retire_probe = crate::bench_probe::stage("remove.retire_roots");
@@ -215,7 +215,7 @@ fn persist_spooled_tombstone(
     let epoch = crate::e3d_direct::mdb_memory_store::get(&option.project_name, &option.mdb_name)
         .map(|snapshot| snapshot.epoch())
         .unwrap_or(source_sesno_epoch);
-    let transaction = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+    let transaction = crate::model::db_adapter::render_spooled_scope_deletion(
         node,
         affected_roots,
         &tube_branches(records.iter().copied()),
@@ -268,7 +268,7 @@ async fn write_database_tombstone(
     let started = std::time::Instant::now();
     for (done, node) in nodes.iter().enumerate() {
         let render_probe = crate::bench_probe::span("remove.tombstone.render");
-        let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+        let tombstone = crate::model::db_adapter::render_spooled_scope_deletion(
             *node,
             affected_roots,
             &tube_branches(records_under(records, *node)),
@@ -427,7 +427,7 @@ where
     F: Fn(Vec<String>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<()>>,
 {
-    let bump = crate::fast_model::aabb_tree::render_spatial_epoch_bump();
+    let bump = crate::spatial::aabb_tree::render_spatial_epoch_bump();
     let started = std::time::Instant::now();
     let total = levels.iter().map(Vec::len).sum::<usize>();
     let mut done = 0;
@@ -435,7 +435,7 @@ where
         for slice in level.chunks(TOMBSTONE_SLICE_ROOTS) {
             // 锁序：根锁 → 库级生成锁（`remove_subtree` 里已经拿了）→ 空间串行锁，
             // 与随后清房间归属（`delete_helper::delete_room_membership`）取这把锁的位置同序。
-            let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+            let _serial = crate::spatial::state::lock_spatial_serial().await;
             let _probe = crate::bench_probe::span("remove.tombstone.slice");
             run_slice(vec![bump.clone()]).await?;
             let tx_batches = pack_tombstone_tx_batches(slice, record_counts, has_projection_counts);
@@ -453,7 +453,7 @@ where
                             }
                         }
                     }
-                    crate::fast_model::model_db_adapter::render_bracketed_roots_deletion(
+                    crate::model::db_adapter::render_bracketed_roots_deletion(
                         &batch_roots,
                         affected_roots,
                         &batch_tubes,
@@ -661,7 +661,7 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
             .into_iter()
             .filter(|record| record.dbnum == dbnum)
             .collect::<Vec<_>>();
-        let transaction = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+        let transaction = crate::model::db_adapter::render_spooled_scope_deletion(
             root,
             &[root],
             &tube_branches(records.iter()),
@@ -717,10 +717,8 @@ mod tests {
                 let key = format!("r{}_{}_{part}", root.word0, root.word1);
                 setup.push_str(&format!(
                     "CREATE inst_info:{key} SET model_sesno = 5;\n\
-                     CREATE aabb:{key} SET d = 1;\n\
-                     CREATE trans:{key} SET d = 1;\n\
                      CREATE inst_relate:{key} SET in = pe:{key}, out = inst_info:{key}, \
-                     anc = [{packed}], aabb = aabb:{key}, world_trans = trans:{key}, model_sesno = 5;\n"
+                     anc = [{packed}], aabb_d = 1, world_trans_d = 1, model_sesno = 5;\n"
                 ));
             }
         }
@@ -749,8 +747,6 @@ mod tests {
             .query(
                 "RETURN array::len((SELECT VALUE id FROM inst_relate));\n\
                  RETURN array::len((SELECT VALUE id FROM inst_info));\n\
-                 RETURN array::len((SELECT VALUE id FROM aabb));\n\
-                 RETURN array::len((SELECT VALUE id FROM trans));\n\
                  SELECT VALUE record::id(id) FROM inst_relate;\n\
                  SELECT VALUE `value` FROM ONLY spatial_epoch:current;",
             )
@@ -758,13 +754,13 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        for index in 0..4 {
+        for index in 0..2 {
             assert_eq!(response.take::<Option<i64>>(index).unwrap(), Some(2), "只剩邻根的两条（第 {index} 张表）");
         }
-        let mut left = response.take::<Vec<String>>(4).unwrap();
+        let mut left = response.take::<Vec<String>>(2).unwrap();
         left.sort();
         assert_eq!(left, vec!["r7997_5_1".to_owned(), "r7997_5_2".to_owned()]);
-        assert_eq!(response.take::<Option<i64>>(5).unwrap(), Some(4), "两片，每片前后各递增一次");
+        assert_eq!(response.take::<Option<i64>>(3).unwrap(), Some(4), "两片，每片前后各递增一次");
     }
 
     #[test]

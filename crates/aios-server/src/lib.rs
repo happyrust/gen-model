@@ -335,7 +335,7 @@ impl ApiError {
     ) -> Self {
         let message = format!("{error:#}");
         if error
-            .downcast_ref::<aios_database::fast_model::model_memory_store::OverlayRejected>()
+            .downcast_ref::<aios_database::model::memory_store::OverlayRejected>()
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
@@ -628,11 +628,11 @@ async fn serve_with_ready(
         state.direct_tree.clone(),
     ));
     // 周边管道查询的直管段索引：就绪后在后台读一遍库，之后定时重读（`spatial_tube_index`）。
-    aios_database::fast_model::spatial_tube_index::ensure_started();
+    aios_database::spatial::tube_index::ensure_started();
     // 房间欠账清扫器（issue #153）：就绪后按 tick 补「没新会话就一直不更新」的那批库。
     // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
-    aios_database::fast_model::room_sync::room_recompute::ensure_debt_sweep_started(Arc::clone(
+    aios_database::room::recompute::ensure_debt_sweep_started(Arc::clone(
         &state.increment,
     ));
 
@@ -696,7 +696,7 @@ async fn serve_with_ready(
             post(handlers::model_history_generate),
         )
         // 实时历史几何（spec `model-version-timeline-scrub`）：只读、不建任务、不写投影存储；
-        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `fast_model::realtime_history`。
+        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `history::realtime`。
         .route(
             "/api/v1/model/history/geometry",
             get(handlers::model_history_geometry),
@@ -762,6 +762,9 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // 房间计算复核（`room_audit` 开关）：读复核账 / 对一个库补跑整库复核（202）。
+        .route("/api/v1/rooms/audit", get(handlers::rooms_audit_get))
+        .route("/api/v1/rooms/audit/run", post(handlers::rooms_audit_run))
         // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
         .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
         .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
@@ -972,12 +975,6 @@ async fn serve_with_ready(
         .route(
             "/api/v1/dbnums/{dbnum}/data",
             delete(handlers::dbnum_fast_delete),
-        )
-        // 数据库架构版本一键升级：缺省升级全部设计库，逐库排既有 reinitialize，
-        // 全部成功且全范围才写 `storage_version:current`（ADR-091 二次修订）。
-        .route(
-            "/api/v1/storage-version/upgrade",
-            post(handlers::storage_version_upgrade),
         )
         // 人工「重新解析」（2026-09-10 重新计算契约 C3）：排一条整库重建批次，清库在 worker
         .route(
@@ -1883,7 +1880,7 @@ mod tests {
     #[test]
     fn overlay_rejection_is_retryable_service_unavailable() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::fast_model::model_memory_store::OverlayRejected,
+            aios_database::model::memory_store::OverlayRejected,
         ));
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code, "overlay_rejected");
@@ -1943,7 +1940,7 @@ mod tests {
     #[test]
     fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
         let changing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SOURCE_CHANGED",
                 "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
             ),
@@ -1954,7 +1951,7 @@ mod tests {
         assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(changing_resp.headers().get(axum::http::header::RETRY_AFTER), Some(&HeaderValue::from_static("2")));
         let missing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SESSION_NOT_FOUND",
                 "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
             ),

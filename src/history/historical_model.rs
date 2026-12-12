@@ -1,0 +1,1151 @@
+//! On-demand historical model projection.
+//! Source reads are session-pinned e3d-io reads.  The resulting geometry lands in
+//! its own namespace of the in-process projection store
+//! ([`crate::model::memory_store`]), never in the production
+//! projection and never in a database.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::{Instant, UNIX_EPOCH};
+
+use anyhow::Context;
+use chrono::{DateTime, FixedOffset};
+use e3d_io::ReadOnlyEngine;
+use e3d_io::refno::RefNo;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::OnceCell;
+
+use aios_e3d_record::db_file_header::DbFileHeader;
+use crate::e3d_direct::element_attributes::{ElementAttributeService, PinnedRead};
+use crate::store_ops::geom_error::GeometryFailurePolicy;
+use crate::model::service::{E3dModelService, apply_geometry_delta_on};
+use crate::model::types::parse_refno;
+pub use crate::model::source_inputs::{
+    HistoricalModelError, ResolvedSession, SessionSelector, parse_selector,
+};
+use crate::model::source_inputs::{
+    SnapshotSourceError, current_mdb_sources, resolve_session,
+};
+#[cfg(test)]
+use crate::model::source_inputs::{ChainTime, select_session_at, time_of};
+use crate::model::memory_store::{
+    ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope,
+};
+use crate::history::time_resolve::{SelectAt, select_latest_at};
+
+pub const MAX_HISTORY_ELEMENTS: usize = 100_000;
+
+/// `tool=attributes` 裁决完入参之后要读的东西：哪份回执、哪个构件、单元根是谁。
+#[derive(Debug)]
+struct AttributesTarget {
+    report: HistoricalModelReport,
+    target: RefNo,
+    unit: RefNo,
+}
+
+/// 快照回执表。几何本身不在这里，在投影存储的 `Historical(<key>)` 命名空间里。
+/// 按**条数**封顶（内存控制计划 P4 / D4，2026-09-22，`options::model_historical_snapshots_max`，默认 16、0 = 不限）：
+/// 每格是一个单元子树的完整投影，此前只有显式 `DELETE` / 同 key 重生成才丢、`/health` 也看不见。发布第 N+1 格时
+/// 按最近一次 generate 的先后把最旧的那格连回执一起丢——走的就是 `drop_snapshot`，之后再查是既有的 `SNAPSHOT_NOT_FOUND`。
+#[derive(Default)]
+pub struct HistoricalModelStore {
+    reports: RwLock<HashMap<String, HistoricalModelReport>>,
+    /// 每个快照最近一次 `publish` 的序号（进程内单调计数，不是时刻）——封顶时最小的先出。
+    publish_ticks: RwLock<HashMap<String, u64>>,
+    next_tick: std::sync::atomic::AtomicU64,
+    /// 进程起来以来按条数上限顶掉了几格（显式 `DELETE` 与同 key 重生成不计）。
+    evicted_total: std::sync::atomic::AtomicU64,
+}
+
+/// `HistoricalModelStore` 这一维的现值（`/health.model_cache.historical`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct HistoricalStoreStats {
+    /// 此刻有回执的快照格数。
+    pub snapshots: usize,
+    /// 生效的条数上限（0 = 不限）。
+    pub max_snapshots: usize,
+    /// 按上限顶掉的累计格数。
+    pub evicted_total: u64,
+}
+
+static STORE: OnceCell<HistoricalModelStore> = OnceCell::const_new();
+
+impl HistoricalModelStore {
+    async fn open() -> anyhow::Result<Self> {
+        Ok(Self::default())
+    }
+
+    pub async fn global() -> anyhow::Result<&'static Self> {
+        STORE.get_or_try_init(Self::open).await
+    }
+
+    /// 同步拿全局表：还没人 generate 过就是 `None`（`/health` 这种同步观测用，不去初始化）。
+    pub fn try_global() -> Option<&'static Self> {
+        STORE.get()
+    }
+
+    /// 丢掉一个快照：回执与它那一格几何一起走。共享的 mesh 文件不动——它们是内容寻址的，
+    pub async fn drop_snapshot(&self, snapshot_key: &str) -> anyhow::Result<()> {
+        validate_snapshot_key(snapshot_key)?;
+        ModelMemoryStore::global().drop_scope(ProjectionScope::Historical(snapshot_key));
+        self.reports
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(snapshot_key);
+        self.publish_ticks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(snapshot_key);
+        Ok(())
+    }
+
+    /// 条数 / 上限 / 累计顶掉——查时现读，不落库。
+    pub fn stats(&self) -> HistoricalStoreStats {
+        HistoricalStoreStats {
+            snapshots: self
+                .reports
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            max_snapshots: crate::options::model_historical_snapshots_max(),
+            evicted_total: self
+                .evicted_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    pub async fn snapshot(&self, snapshot_key: &str) -> anyhow::Result<Option<Value>> {
+        validate_snapshot_key(snapshot_key)?;
+        self.reports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(snapshot_key)
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub async fn query(&self, snapshot_key: &str, tool: &str) -> anyhow::Result<Value> {
+        validate_snapshot_key(snapshot_key)?;
+        if tool == "snapshot" {
+            return Ok(self.snapshot(snapshot_key).await?.unwrap_or(Value::Null));
+        }
+        let records = ModelMemoryStore::global().records(ProjectionScope::Historical(snapshot_key));
+        let rows = match tool {
+            "instances" => records
+                .iter()
+                .filter(|record| record.tube.is_none())
+                .map(|record| instance_json(record, snapshot_key))
+                .collect::<Vec<_>>(),
+            "tubes" => records
+                .iter()
+                .filter(|record| record.tube.is_some())
+                .map(|record| tube_json(record, snapshot_key))
+                .collect::<Vec<_>>(),
+            "geometry" => {
+                let mut meshes = records
+                    .iter()
+                    .map(|record| (record.mesh_id.as_str(), record))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+                    .into_values()
+                    .map(mesh_json)
+                    .collect::<Vec<_>>();
+                meshes.dedup();
+                meshes
+            }
+            other => anyhow::bail!(
+                "unknown historical query tool {other:?}; expected snapshot/instances/tubes/geometry/attributes"
+            ),
+        };
+        Ok(Value::Array(rows))
+    }
+
+    /// `tool=attributes` 的入参裁决，不碰文件：快照回执在不在、refno 合不合法、是不是快照所在库。
+    fn attributes_target(
+        &self,
+        snapshot_key: &str,
+        refno: &str,
+    ) -> Result<AttributesTarget, HistoricalModelError> {
+        // 键格式不对的快照不可能存在——与 DELETE 之后再问同一档。
+        validate_snapshot_key(snapshot_key)
+            .map_err(|error| HistoricalModelError::new("SNAPSHOT_NOT_FOUND", error))?;
+        let report = self
+            .reports
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(snapshot_key)
+            .cloned()
+            .ok_or_else(|| {
+                HistoricalModelError::new(
+                    "SNAPSHOT_NOT_FOUND",
+                    format!("snapshot 不存在（已 DELETE 或从未 generate）: {snapshot_key}"),
+                )
+            })?;
+        let target = parse_refno(refno)
+            .map_err(|error| HistoricalModelError::new("INVALID_REFNO", format!("{error:#}")))?;
+        if target.dbno() != report.dbnum {
+            return Err(HistoricalModelError::new(
+                "INVALID_REFNO",
+                format!(
+                    "refno {}/{} 不属于快照 {} 所在的库 dbnum {}",
+                    target.word0, target.word1, snapshot_key, report.dbnum
+                ),
+            ));
+        }
+        let unit = parse_refno(&report.refno).map_err(|error| {
+                HistoricalModelError::new(
+                    "SNAPSHOT_NOT_FOUND",
+                    format!(
+                        "快照 {snapshot_key} 的单元根 {} 解析失败: {error:#}",
+                        report.refno
+                    ),
+                )
+            })?;
+        Ok(AttributesTarget {
+            report,
+            target,
+            unit,
+        })
+    }
+
+    /// `tool=attributes`：某构件在快照那个会话下的属性（ADR-081 候选条，契约 2026-09-18）。
+    /// - 该 refno 在那个会话不存在（还没建 / 已删）→ `exists: false, noun: null, attributes: []`，
+    /// - 快照不在 / 已 DELETE → `SNAPSHOT_NOT_FOUND`；refno 非法或不属于快照所在库 → `INVALID_REFNO`。
+    pub async fn attributes_at(
+        &self,
+        snapshot_key: &str,
+        refno: &str,
+        service: std::sync::Arc<ElementAttributeService>,
+    ) -> Result<Value, HistoricalModelError> {
+        let AttributesTarget {
+            report,
+            target,
+            unit,
+        } = self.attributes_target(snapshot_key, refno)?;
+        let started = Instant::now();
+        let sesno = report.resolved_session.sesno;
+        let file = PathBuf::from(&report.source_file);
+        let dbnum = report.dbnum;
+        let outcome = tokio::task::spawn_blocking(move || {
+            read_attributes_at(&service, &file, dbnum, sesno, target, Some(unit))
+        })
+        .await
+        .map_err(|error| {
+            HistoricalModelError::new("internal", format!("属性历史读取线程异常退出: {error}"))
+        })??;
+        let refno_text = format!("{}/{}", target.word0, target.word1);
+        Ok(match outcome {
+            Some(response) => json!({
+                "snapshot_key": snapshot_key,
+                "dbnum": dbnum,
+                "sesno": sesno,
+                "refno": refno_text,
+                "exists": true,
+                "noun": response.noun,
+                "complete": response.complete,
+                "attributes": response.attributes,
+                "diagnostics": response.diagnostics,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+            None => json!({
+                "snapshot_key": snapshot_key,
+                "dbnum": dbnum,
+                "sesno": sesno,
+                "refno": refno_text,
+                "exists": false,
+                "noun": Value::Null,
+                "complete": true,
+                "attributes": [],
+                "diagnostics": Value::Null,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+            }),
+        })
+    }
+}
+
+/// 读某构件在某会话下的属性（`attributes_at` 与 `element/attributes-at` 路由共用的阻塞段，
+/// design §1.7）。不经快照回执：调用方给全 `(file, dbnum, sesno, target)`。
+/// - 构件在那个会话不存在 → `Ok(None)`（调用方回 `exists: false`，不是错误）；
+/// 同步阻塞，调用方放 `spawn_blocking`。
+pub fn read_attributes_at(
+    service: &ElementAttributeService,
+    file: &Path,
+    dbnum: u32,
+    sesno: u32,
+    target: RefNo,
+    unit: Option<RefNo>,
+) -> Result<
+    Option<crate::e3d_direct::element_attributes::ElementAttributesResponse>,
+    HistoricalModelError,
+> {
+    let header = DbFileHeader::read(file)
+        .map_err(|error| HistoricalModelError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
+    let pin = PinnedRead {
+        dbnum: dbnum as i32,
+        db_type: header.db_type,
+        file: file.to_path_buf(),
+        sesno,
+    };
+    let set = service.open_pinned(&pin).map_err(|error| {
+        let text = format!("{error:#}");
+        if crate::history::element_versions::is_source_changed_text(&text) {
+            HistoricalModelError::new(
+                "SOURCE_CHANGED",
+                format!("打开 dbnum {dbnum} 会话 {sesno} 时库文件正在写入，请稍后重试"),
+            )
+        } else {
+            HistoricalModelError::new("SESSION_NOT_FOUND", text)
+        }
+    })?;
+    let element = set.element(target);
+    let exists = element
+        .exists()
+        .map_err(|error| HistoricalModelError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
+    if !exists {
+        return Ok(None);
+    }
+    if let Some(unit) = unit
+        && target != unit
+    {
+        let root = set.element(unit);
+        let inside = element
+            .is_descendant_of(&root)
+            .map_err(|error| HistoricalModelError::new("SOURCE_NOT_FOUND", format!("{error:#}")))?;
+        if !inside {
+            return Err(HistoricalModelError::new(
+                "REFNO_OUTSIDE_SNAPSHOT",
+                format!(
+                    "{}/{} 在会话 {sesno} 不在单元 {}/{} 的子树里",
+                    target.word0, target.word1, unit.word0, unit.word1
+                ),
+            ));
+        }
+    }
+    service
+        .read_pinned(&set, &pin, target)
+        .map_err(|error| HistoricalModelError::new("SOURCE_NOT_FOUND", format!("{error:#}")))
+}
+
+impl HistoricalModelStore {
+    async fn publish(&self, report: &HistoricalModelReport) -> anyhow::Result<()> {
+        let evicted = self
+            .publish_capped(report, crate::options::model_historical_snapshots_max())
+            .await?;
+        if !evicted.is_empty() {
+            log::info!(
+                "historical snapshots capped: published {} and dropped the oldest {} ({}); cap {}",
+                report.snapshot_key,
+                evicted.len(),
+                evicted.join(", "),
+                crate::options::model_historical_snapshots_max()
+            );
+        }
+        Ok(())
+    }
+
+    /// 登记回执并按条数封顶：刚发布的这格永远留，超出上限时最久没 generate 的先丢（连它那一格几何，
+    /// 与 `DELETE` 同一条路）。同 key 重生成只是刷新序号、不算新格。`max_snapshots == 0` = 不限。
+    async fn publish_capped(
+        &self,
+        report: &HistoricalModelReport,
+        max_snapshots: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let tick = self
+            .next_tick
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.reports
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(report.snapshot_key.clone(), report.clone());
+        self.publish_ticks
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(report.snapshot_key.clone(), tick);
+        let mut evicted = Vec::new();
+        if max_snapshots == 0 {
+            return Ok(evicted);
+        }
+        loop {
+            let oldest = {
+                let ticks = self
+                    .publish_ticks
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if ticks.len() <= max_snapshots {
+                    break;
+                }
+                ticks
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != report.snapshot_key)
+                    .min_by_key(|(_, tick)| **tick)
+                    .map(|(key, _)| key.clone())
+            };
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.drop_snapshot(&oldest).await?;
+            self.evicted_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            evicted.push(oldest);
+        }
+        Ok(evicted)
+    }
+}
+
+fn refno_key(refno: RefNo) -> String {
+    format!("{}_{}", refno.word0, refno.word1)
+}
+
+fn transform_json(matrix: glam::DMat4) -> Value {
+    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    json!({
+        "translation": [translation.x as f32, translation.y as f32, translation.z as f32],
+        "rotation": [rotation.x as f32, rotation.y as f32, rotation.z as f32, rotation.w as f32],
+        "scale": [scale.x as f32, scale.y as f32, scale.z as f32],
+    })
+}
+
+fn bounds_json(bounds: [[f32; 3]; 2]) -> Value {
+    json!({ "mins": bounds[0], "maxs": bounds[1] })
+}
+
+fn geometry_format(shape: &ProjectedShape) -> &'static str {
+    match shape {
+        ProjectedShape::Canonical { .. } => "canonical-primitive-v1",
+        ProjectedShape::Baked => "baked-v2",
+    }
+}
+
+fn direct_model_json(record: &ProjectedGeometry) -> Value {
+    json!({
+        "source": "e3d-model",
+        "format": geometry_format(&record.shape),
+        "sesno": record.source_sesno,
+        "geometry_id": record.geometry_id,
+        "mesh_id": record.mesh_id,
+    })
+}
+
+pub(crate) fn instance_json(record: &ProjectedGeometry, snapshot_key: &str) -> Value {
+    let mut row = json!({
+        "id": record.record_id,
+        "snapshot_key": snapshot_key,
+        "dbnum": record.dbnum,
+        "generic": record.noun,
+        "solid": true,
+        "anc": record.ancestors,
+        "source_refno": refno_key(record.source_refno),
+        "mesh_id": record.mesh_id,
+        "world_bounds": bounds_json(record.world_bounds),
+        "world_transform": transform_json(record.world_transform),
+        "direct_model": direct_model_json(record),
+    });
+    match &record.shape {
+        ProjectedShape::Canonical {
+            key,
+            local_transform,
+            local_bounds,
+        } => {
+            row["booled"] = json!(false);
+            row["primitive_key"] = json!(key);
+            row["local_transform"] = transform_json(*local_transform);
+            row["local_bounds"] = bounds_json(*local_bounds);
+        }
+        ProjectedShape::Baked => {
+            row["booled"] = json!(true);
+            row["booled_id"] = json!(record.mesh_id);
+        }
+    }
+    row
+}
+
+pub(crate) fn tube_json(record: &ProjectedGeometry, snapshot_key: &str) -> Value {
+    let tube = record.tube.as_ref().expect("tube record");
+    json!({
+        "id": record.record_id,
+        "snapshot_key": snapshot_key,
+        "dbnum": record.dbnum,
+        "container_refno": refno_key(record.source_refno),
+        "source_refno": refno_key(record.source_refno),
+        "leave_refno": refno_key(tube.from),
+        "arrive_refno": refno_key(tube.to),
+        "route_ordinal": tube.route_ordinal,
+        "bore_size": 0,
+        "invalid": false,
+        "anc": record.ancestors,
+        "mesh_id": record.mesh_id,
+        "world_bounds": bounds_json(record.world_bounds),
+        "world_transform": transform_json(record.world_transform),
+        "direct_model": direct_model_json(record),
+    })
+}
+
+fn mesh_json(record: &ProjectedGeometry) -> Value {
+    json!({
+        "id": record.mesh_id,
+        "mesh": format!("{}.mesh", record.mesh_id),
+        "meshed": true,
+        "visible": true,
+        "bad": false,
+        "direct_model": {
+            "source": "e3d-model",
+            "format": geometry_format(&record.shape),
+        },
+    })
+}
+
+pub async fn generate_historical(
+    request: HistoricalModelRequest,
+) -> Result<HistoricalModelReport, HistoricalModelError> {
+    let started = Instant::now();
+    if request.refno.dbno() != request.dbnum {
+        return Err(HistoricalModelError::new(
+            "INVALID_SELECTOR",
+            format!(
+                "refno {} belongs to dbnum {}, not requested dbnum {}",
+                request.refno,
+                request.refno.dbno(),
+                request.dbnum
+            ),
+        ));
+    }
+
+    let service = source_service().map_err(|e| HistoricalModelError::new("SOURCE_NOT_FOUND", e))?;
+    let source_file = service
+        .source_file(request.dbnum)
+        .map_err(|e| HistoricalModelError::new("SOURCE_NOT_FOUND", e))?
+        .to_path_buf();
+    let resolved = resolve_session(&source_file, &request.selector)?;
+    let source_fingerprint = source_fingerprint(&source_file)
+        .map_err(|e| HistoricalModelError::new("GEOMETRY_GENERATION_FAILED", e))?;
+    let snapshot_key = format!(
+        "{}_{}@{}",
+        request.refno.word0, request.refno.word1, resolved.sesno
+    );
+    validate_snapshot_key(&snapshot_key)
+        .map_err(|e| HistoricalModelError::new("INVALID_SELECTOR", e))?;
+
+    let generated = service
+        .generate_snapshot_source(
+            request.dbnum,
+            request.refno,
+            resolved.sesno,
+            request.failure_policy,
+        )
+        .await
+        .map_err(classify_generation_error)?;
+    if generated.report.visited > MAX_HISTORY_ELEMENTS {
+        return Err(HistoricalModelError::new(
+            "GENERATION_LIMIT_EXCEEDED",
+            format!(
+                "visited {} elements; limit is {MAX_HISTORY_ELEMENTS}",
+                generated.report.visited
+            ),
+        ));
+    }
+
+    let store = HistoricalModelStore::global()
+        .await
+        .map_err(|e| HistoricalModelError::new("SNAPSHOT_COMMIT_FAILED", e))?;
+    store
+        .drop_snapshot(&snapshot_key)
+        .await
+        .map_err(|e| HistoricalModelError::new("SNAPSHOT_COMMIT_FAILED", e))?;
+    let option = aios_core::get_db_option();
+    let persisted = apply_geometry_delta_on(
+        ProjectionScope::Historical(&snapshot_key),
+        request.dbnum,
+        resolved.sesno,
+        generated.elements,
+        Vec::new(),
+        &generated.owners,
+        &crate::options::meshes_dir_for(option),
+    )
+    .await
+    .map_err(|e| HistoricalModelError::new("SNAPSHOT_COMMIT_FAILED", e))?;
+
+    let report = HistoricalModelReport {
+        snapshot_key,
+        dbnum: request.dbnum,
+        refno: request.refno.to_string(),
+        resolved_session: resolved,
+        source_fingerprint,
+        source_file: source_file.display().to_string(),
+        visited: generated.report.visited,
+        generated: generated.report.generated,
+        failed: generated.report.failed.len(),
+        skipped: generated.report.skipped.len(),
+        upserted: persisted.upserted,
+        shared_instances: persisted.shared_instances,
+        baked_instances: persisted.baked_instances,
+        mesh_written: persisted.mesh_written,
+        mesh_reused: persisted.mesh_reused,
+        mesh_repaired: persisted.mesh_repaired,
+        unique_meshes: persisted.unique_meshes,
+        elapsed_ms: started.elapsed().as_millis(),
+    };
+    store
+        .publish(&report)
+        .await
+        .map_err(|e| HistoricalModelError::new("SNAPSHOT_COMMIT_FAILED", e))?;
+    log::info!(
+        "historical model ready snapshot_key={} dbnum={} refno={} sesno={} visited={} generated={} failed={} elapsed_ms={}",
+        report.snapshot_key,
+        report.dbnum,
+        report.refno,
+        report.resolved_session.sesno,
+        report.visited,
+        report.generated,
+        report.failed,
+        report.elapsed_ms
+    );
+    Ok(report)
+}
+
+/// 把 `generate_snapshot_source` 的失败分成两个错误码。**按类型分，不按消息文本分。**
+/// 此前靠 `message.contains("索引") || message.contains("not found")`，而 `message` 又是
+/// （2026-09-13 live 回执 `verification/historical-model-live-20260913-2233` 用例 3）。
+fn classify_generation_error(error: anyhow::Error) -> HistoricalModelError {
+    let code = match error.downcast_ref::<SnapshotSourceError>() {
+        Some(SnapshotSourceError::RootNotInSession { .. }) => "REFNO_NOT_FOUND_AT_SESSION",
+        None => "GEOMETRY_GENERATION_FAILED",
+    };
+    // `{:#}` 才带整条因果链；`to_string()` 只给最外层那句 context。
+    HistoricalModelError::new(code, format!("{error:#}"))
+}
+
+pub fn source_service() -> anyhow::Result<E3dModelService> {
+    let option = aios_core::get_db_option();
+    let (pins, locator) = current_mdb_sources()?;
+    E3dModelService::from_source_files(pins, locator, crate::options::meshes_dir_for(option))
+}
+
+#[derive(Debug, Clone)]
+pub struct HistoricalModelRequest {
+    pub dbnum: u32,
+    pub refno: RefNo,
+    pub selector: SessionSelector,
+    pub failure_policy: GeometryFailurePolicy,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoricalModelReport {
+    pub snapshot_key: String,
+    pub dbnum: u32,
+    pub refno: String,
+    pub resolved_session: ResolvedSession,
+    pub source_file: String,
+    pub source_fingerprint: String,
+    pub visited: usize,
+    pub generated: usize,
+    pub failed: usize,
+    pub skipped: usize,
+    pub upserted: usize,
+    pub shared_instances: usize,
+    pub baked_instances: usize,
+    pub mesh_written: usize,
+    pub mesh_reused: usize,
+    #[serde(default)]
+    pub mesh_repaired: usize,
+    pub unique_meshes: usize,
+    pub elapsed_ms: u128,
+}
+
+pub(crate) fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let mut hash = Sha256::new();
+    hash.update(path.as_os_str().to_string_lossy().as_bytes());
+    hash.update(meta.len().to_be_bytes());
+    hash.update(modified.to_be_bytes());
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn validate_snapshot_key(value: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'_' | b'@')),
+        "invalid snapshot key {value:?}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain_of(entries: &[(u32, &str)]) -> Vec<ChainTime> {
+        entries
+            .iter()
+            .map(|(sesno, time)| ChainTime {
+                sesno: *sesno,
+                time: (*time).to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn selector_requires_one_or_zero_inputs() {
+        assert!(matches!(
+            parse_selector(None, None).unwrap(),
+            SessionSelector::Latest
+        ));
+        assert!(matches!(
+            parse_selector(Some(24), None).unwrap(),
+            SessionSelector::Sesno(24)
+        ));
+        assert_eq!(
+            parse_selector(Some(24), Some("2026-01-01T00:00:00Z"))
+                .unwrap_err().code,
+            "INVALID_SELECTOR"
+        );
+        assert_eq!(
+            parse_selector(None, Some("2026-01-01 00:00:00"))
+                .unwrap_err().code,
+            "INVALID_SELECTOR"
+        );
+    }
+
+    #[test]
+    fn a_root_missing_from_the_session_index_is_not_a_geometry_failure() {
+        let error = anyhow::Error::from(SnapshotSourceError::RootNotInSession {
+            root: RefNo::new(24384, 26229),
+            dbnum: 8000,
+            sesno: 100,
+        })
+        .context("generate root 24384/26229");
+        let classified = classify_generation_error(error);
+        assert_eq!(classified.code, "REFNO_NOT_FOUND_AT_SESSION");
+        assert!(
+            classified.message.contains("24384/26229")
+                && classified.message.contains("8000")
+                && classified.message.contains("100"),
+            "消息要点名根、库、会话：{}",
+            classified.message
+        );
+    }
+
+    #[test]
+    fn other_generation_failures_keep_the_whole_cause_chain() {
+        let error = anyhow::anyhow!("catalogue SPRE /X missing")
+            .context("evaluate element 24384/26230")
+            .context("generate root 24384/26229");
+        let classified = classify_generation_error(error);
+        assert_eq!(classified.code, "GEOMETRY_GENERATION_FAILED");
+        assert!(
+            classified.message.contains("generate root 24384/26229")
+                && classified.message.contains("catalogue SPRE /X missing"),
+            "{}",
+            classified.message
+        );
+        let text_only = anyhow::anyhow!("element not found in 索引");
+        assert_eq!(classify_generation_error(text_only).code, "GEOMETRY_GENERATION_FAILED");
+    }
+
+    #[test]
+    fn snapshot_keys_are_refno_plus_session() {
+        assert!(validate_snapshot_key("24384_24775@24").is_ok());
+        assert!(validate_snapshot_key("24384_24775@24';DELETE").is_err());
+    }
+
+    #[test]
+    fn time_selector_compares_in_utc_and_walks_back_from_the_chain_head() {
+        let chain = chain_of(&[
+            (24, "2026-01-01T08:00:00+08:00"),
+            (25, "2026-01-01T00:00:00Z"),
+            (26, "2026-01-02T00:00:00Z"),
+        ]);
+        let between = DateTime::parse_from_rfc3339("2026-01-01T12:00:00+08:00").unwrap();
+        assert_eq!(select_session_at(&chain, &between).unwrap().0, 25);
+        let late = DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z").unwrap();
+        assert_eq!(select_session_at(&chain, &late).unwrap().0, 26);
+        let early = DateTime::parse_from_rfc3339("2025-12-31T23:59:59Z").unwrap();
+        assert_eq!(select_session_at(&chain, &early).unwrap_err().code, "TIME_BEFORE_OLDEST_SESSION");
+        assert_eq!(
+            select_session_at(&[], &late).unwrap_err().code,
+            "SESSION_TIME_UNAVAILABLE"
+        );
+    }
+
+    /// 形状照抄目录库 `ams251049_0001`：会话 1 停在 2016-01-05（文件在本项目里被
+    #[test]
+    fn a_session_one_stamped_after_the_whole_chain_never_wins() {
+        let chain = chain_of(&[
+            (1, "2016-01-05T09:12:00+08:00"),
+            (2, "2014-08-06T10:00:00+08:00"),
+            (37, "2015-03-11T14:20:00+08:00"),
+            (64, "2015-08-19T16:45:00+08:00"),
+        ]);
+        let now = DateTime::parse_from_rfc3339("2026-09-08T19:00:00+08:00").unwrap();
+        assert_eq!(select_session_at(&chain, &now).unwrap().0, 64, "此刻的模型是链头，不是时刻最晚的那条");
+        let after_session_one = DateTime::parse_from_rfc3339("2016-06-01T00:00:00+08:00").unwrap();
+        assert_eq!(select_session_at(&chain, &after_session_one).unwrap().0, 64);
+        let mid = DateTime::parse_from_rfc3339("2015-06-01T00:00:00+08:00").unwrap();
+        assert_eq!(select_session_at(&chain, &mid).unwrap().0, 37);
+        let before = DateTime::parse_from_rfc3339("2014-01-01T00:00:00+08:00").unwrap();
+        assert_eq!(select_session_at(&chain, &before).unwrap_err().code, "TIME_BEFORE_OLDEST_SESSION");
+    }
+
+    /// `ModelMemoryStore`，`Current` 才走 `model::write_behind::publish`（durable）；mesh 在两条路之前就已
+    /// `bake_elements` 落成盘上的 `.mesh` 文件（内容寻址、共享）。这条守卫钉住分派的形状，谁把历史那一臂
+    /// 也接到 write-behind 上，这里先红。
+    #[test]
+    fn historical_scope_never_reaches_the_durable_publisher() {
+        let service = include_str!("../model/service/delta_publish.rs");
+        let body = service
+            .split_once("pub(crate) async fn apply_geometry_delta_on(")
+            .expect("apply_geometry_delta_on must exist")
+            .1
+            .split_once("\n}\n")
+            .expect("function body must end").0;
+        let historical_arm = body
+            .split_once("ProjectionScope::Historical(_) =>")
+            .expect("historical arm must exist").1.split_once("}").expect("arm must close").0;
+        assert!(
+            historical_arm.contains("ModelMemoryStore::global().commit(scope"),
+            "historical projections must land in the in-process store only: {historical_arm}"
+        );
+        assert!(
+            !historical_arm.contains("write_behind") && !historical_arm.contains("publish("),
+            "historical projections must never reach the durable publisher: {historical_arm}"
+        );
+        let current_arm = body
+            .split_once("ProjectionScope::Current =>")
+            .expect("current arm must exist").1.split_once("}").expect("arm must close").0;
+        assert!(
+            current_arm.contains("write_behind::publish("),
+            "only the current projection goes durable: {current_arm}"
+        );
+        // 合并后 `bake_elements` 多了房间计算器那一位（ADR-073 D1，B/T2）；历史快照不算房间归属，传 `None`。
+        assert!(
+            current_arm.contains("bake_elements(upserts, mesh_dir, None)"),
+            "meshes are the one on-disk artifact, baked before the current projection is published"
+        );
+        // 历史那一臂的 bake + project 收在 `project_historical_records`（Legacy 与实时两路共用，R6.15），
+        assert!(
+            historical_arm.contains("project_historical_records("),
+            "historical projections are produced by the shared bake + project: {historical_arm}"
+        );
+        let shared = service
+            .split_once("pub(crate) fn project_historical_records(")
+            .expect("project_historical_records must exist")
+            .1
+            .split_once("\n}\n")
+            .expect("function body must end").0;
+        assert!(
+            shared.contains("bake_element(element, mesh_dir, None)")
+                && shared.contains("project_geometry_delta("),
+            "the shared function bakes (no room calculator) then projects: {shared}"
+        );
+        let this = include_str!("historical_model.rs");
+        let store = this
+            .split_once("pub struct HistoricalModelStore {")
+            .expect("store struct").1.split_once("}").expect("struct end").0;
+        assert!(
+            store.contains("RwLock<HashMap<String, HistoricalModelReport>>"),
+            "snapshot reports stay in memory: {store}"
+        );
+    }
+
+    #[test]
+    fn a_session_time_is_looked_up_by_number_not_by_position() {
+        let chain = chain_of(&[(1, "2016-01-05T09:12:00+08:00"), (64, "2015-08-19T16:45:00+08:00"),]);
+        assert_eq!(time_of(&chain, 64).as_deref(), Some("2015-08-19T16:45:00+08:00"));
+        assert_eq!(time_of(&chain, 63), None);
+    }
+
+    #[tokio::test]
+    async fn dropping_snapshot_removes_its_namespace_but_leaves_other_snapshots() {
+        use crate::model::memory_store::{
+            ProjectedGeometry, ProjectedShape, ProjectionCommit,
+        };
+
+        let store = HistoricalModelStore::open().await.expect("report store");
+        let key = "24384_24775@24";
+        let neighbour = "24384_24775@25";
+        let report = HistoricalModelReport {
+            snapshot_key: key.to_string(),
+            dbnum: 24384,
+            refno: "24384/24775".to_string(),
+            resolved_session: ResolvedSession {
+                requested: "sesno:24".to_string(),
+                sesno: 24,
+                session_time: None,
+            },
+            source_file: "fixture".to_string(),
+            source_fingerprint: "fingerprint".to_string(),
+            visited: 1,
+            generated: 1,
+            failed: 0,
+            skipped: 0,
+            upserted: 1,
+            shared_instances: 1,
+            baked_instances: 0,
+            mesh_written: 0,
+            mesh_reused: 1,
+            mesh_repaired: 0,
+            unique_meshes: 1,
+            elapsed_ms: 1,
+        };
+        store.publish(&report).await.expect("publish snapshot");
+
+        let projection = ModelMemoryStore::global();
+        let seed = |record_id: &str| ProjectionCommit {
+            upserts: vec![ProjectedGeometry {
+                record_id: record_id.to_string(),
+                geometry_id: e3d_model::elmodl::GeometryId::Element {
+                    refno: "24384/24775".into(),
+                },
+                source_refno: RefNo::new(24384, 24775),
+                dbnum: 24384,
+                source_sesno: 24,
+                noun: "EQUI".into(),
+                mesh_id: "shared_mesh_hash".into(),
+                world_transform: glam::DMat4::IDENTITY,
+                world_bounds: [[0.0; 3], [1.0; 3]],
+                ancestors: vec![104_722_154_390_487],
+                shape: ProjectedShape::Baked,
+                tube: None,
+            }],
+            ..ProjectionCommit::default()
+        };
+        projection.commit(ProjectionScope::Historical(key), vec![seed("24384_24775")]);
+        projection.commit(
+            ProjectionScope::Historical(neighbour),
+            vec![seed("24384_24775")],
+        );
+
+        assert!(store.snapshot(key).await.expect("read snapshot").is_some());
+        assert_eq!(
+            store.query(key, "instances").await.unwrap()[0]["id"],
+            "24384_24775"
+        );
+        assert_eq!(
+            store.query(key, "geometry").await.unwrap()[0]["mesh"],
+            "shared_mesh_hash.mesh"
+        );
+
+        store.drop_snapshot(key).await.expect("drop snapshot");
+        assert!(store.snapshot(key).await.expect("read dropped").is_none());
+        assert_eq!(store.query(key, "instances").await.unwrap(), json!([]));
+        assert_eq!(
+            store.query(neighbour, "instances").await.unwrap()[0]["id"],
+            "24384_24775",
+            "别的快照不该被这一次丢连累"
+        );
+        projection.drop_scope(ProjectionScope::Historical(neighbour));
+    }
+
+    fn attributes_fixture_report(key: &str, unit: RefNo, sesno: u32) -> HistoricalModelReport {
+        HistoricalModelReport {
+            snapshot_key: key.to_string(),
+            dbnum: unit.dbno(),
+            refno: format!("{}/{}", unit.word0, unit.word1),
+            resolved_session: ResolvedSession {
+                requested: format!("sesno:{sesno}"),
+                sesno,
+                session_time: None,
+            },
+            source_file: "fixture".to_string(),
+            source_fingerprint: "fingerprint".to_string(),
+            visited: 1,
+            generated: 1,
+            failed: 0,
+            skipped: 0,
+            upserted: 1,
+            shared_instances: 1,
+            baked_instances: 0,
+            mesh_written: 0,
+            mesh_reused: 1,
+            mesh_repaired: 0,
+            unique_meshes: 1,
+            elapsed_ms: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn attributes_target_settles_the_contract_error_codes_before_touching_any_file() {
+        let store = HistoricalModelStore::open().await.expect("report store");
+        let unit = RefNo::new(24384, 23257);
+        assert_eq!(unit.dbno(), 8000, "夹具单元根应落在 dbnum 8000");
+        let key = "24384_23257@573";
+        store
+            .publish(&attributes_fixture_report(key, unit, 573))
+            .await
+            .expect("publish fixture report");
+        let missing = store
+            .attributes_target("24384_23257@574", "24384/23262")
+            .expect_err("没 generate 过的快照");
+        assert_eq!(missing.code, "SNAPSHOT_NOT_FOUND");
+        let malformed = store
+            .attributes_target("24384_23257@573';DELETE", "24384/23262")
+            .expect_err("键格式不对的快照不可能存在");
+        assert_eq!(malformed.code, "SNAPSHOT_NOT_FOUND");
+        let garbage = store
+            .attributes_target(key, "not-a-refno")
+            .expect_err("refno 解析失败");
+        assert_eq!(garbage.code, "INVALID_REFNO");
+        let other_db = RefNo::new(24381, 145018);
+        assert_ne!(other_db.dbno(), unit.dbno(), "夹具需要一个别的库的 refno");
+        let foreign = store
+            .attributes_target(key, "24381/145018")
+            .expect_err("别的库的 refno 不属于这个快照");
+        assert_eq!(foreign.code, "INVALID_REFNO");
+        assert!(
+            foreign.message.contains("dbnum 8000"),
+            "{}",
+            foreign.message
+        );
+
+        let member = store
+            .attributes_target(key, "24384_23262").expect("a_b 写法也收");
+        assert_eq!(member.target, RefNo::new(24384, 23262));
+        assert_eq!(member.unit, unit);
+        assert_eq!(member.report.resolved_session.sesno, 573);
+        let root = store
+            .attributes_target(key, "24384/23257")
+            .expect("单元根自己也允许");
+        assert_eq!(root.target, root.unit);
+    }
+
+    /// 内存控制计划 P4 / D4（2026-09-22）：历史快照按条数封顶——发布第 N+1 格时最久没 generate 的先丢，连它那一格
+    /// 几何一起（与 `DELETE` 同一条路，之后再问是 `SNAPSHOT_NOT_FOUND`）；刚发布的永远留；同 key 重生成只刷新序号、
+    /// 不算新格、不顶别人；0 = 不限；显式 `DELETE` 不计入顶掉数。
+    #[tokio::test]
+    async fn the_snapshot_cap_drops_the_oldest_generated_first_and_a_regenerated_key_takes_no_new_slot()
+     {
+        use crate::model::memory_store::ProjectionCommit;
+
+        let store = HistoricalModelStore::open().await.expect("report store");
+        let projection = ModelMemoryStore::global();
+        let unit = RefNo::new(24384, 23257);
+        let seed = |key: &str| ProjectionCommit {
+            upserts: vec![ProjectedGeometry {
+                record_id: format!("cap-{key}"),
+                geometry_id: e3d_model::elmodl::GeometryId::Element {
+                    refno: "24384/23257".into(),
+                },
+                source_refno: unit,
+                dbnum: 8000,
+                source_sesno: 1,
+                noun: "EQUI".into(),
+                mesh_id: "cap_mesh".into(),
+                world_transform: glam::DMat4::IDENTITY,
+                world_bounds: [[0.0; 3], [1.0; 3]],
+                ancestors: vec![crate::model::memory_store::packed_refno(unit)],
+                shape: ProjectedShape::Baked,
+                tube: None,
+            }],
+            ..ProjectionCommit::default()
+        };
+        let keys = ["24384_23257@7001", "24384_23257@7002", "24384_23257@7003", "24384_23257@7004",];
+        let store = &store;
+        let seed = &seed;
+        let publish = move |key: &'static str, cap: usize| async move {
+            projection.commit(ProjectionScope::Historical(key), vec![seed(key)]);
+            store
+                .publish_capped(&attributes_fixture_report(key, unit, 7000), cap)
+                .await
+                .expect("publish")
+        };
+        for key in &keys[..3] {
+            assert!(publish(key, 0).await.is_empty());
+        }
+        assert_eq!(store.stats().snapshots, 3);
+
+        assert!(publish(keys[0], 3).await.is_empty());
+        assert_eq!(store.stats().snapshots, 3);
+        assert_eq!(store.stats().evicted_total, 0);
+
+        assert_eq!(publish(keys[3], 3).await, vec![keys[1].to_string()]);
+        assert_eq!(store.stats().snapshots, 3);
+        assert_eq!(store.stats().evicted_total, 1);
+        assert!(store.snapshot(keys[1]).await.expect("read").is_none());
+        assert!(
+            projection
+                .records(ProjectionScope::Historical(keys[1]))
+                .is_empty(),
+            "被顶掉的那格几何一起走"
+        );
+        assert_eq!(
+            store
+                .attributes_target(keys[1], "24384/23257")
+                .expect_err("被顶掉 = DELETE 过")
+                .code,
+            "SNAPSHOT_NOT_FOUND"
+        );
+        for kept in [keys[0], keys[2], keys[3]] {
+            assert!(
+                store.snapshot(kept).await.expect("read").is_some(),
+                "{kept}"
+            );
+            assert_eq!(
+                projection.records(ProjectionScope::Historical(kept)).len(),
+                1
+            );
+        }
+
+        let dropped = publish(keys[1], 1).await;
+        assert_eq!(dropped, vec![keys[2].to_string(), keys[0].to_string(), keys[3].to_string()], "最久没 generate 的先出");
+        assert_eq!(store.stats().snapshots, 1);
+        assert_eq!(store.stats().evicted_total, 4);
+        assert!(store.snapshot(keys[1]).await.expect("read").is_some());
+
+        // 显式 DELETE 不计入顶掉数。
+        store.drop_snapshot(keys[1]).await.expect("drop");
+        assert_eq!(store.stats().snapshots, 0);
+        assert_eq!(store.stats().evicted_total, 4);
+        for key in keys {
+            projection.drop_scope(ProjectionScope::Historical(key));
+        }
+    }
+
+    /// 快照 DELETE 之后再问属性，回的是 SNAPSHOT_NOT_FOUND，不是一份空表。
+    #[tokio::test]
+    async fn attributes_after_drop_is_snapshot_not_found() {
+        let store = HistoricalModelStore::open().await.expect("report store");
+        let unit = RefNo::new(24384, 23257);
+        let key = "24384_23257@626";
+        store
+            .publish(&attributes_fixture_report(key, unit, 626))
+            .await
+            .expect("publish fixture report");
+        assert!(store.attributes_target(key, "24384/23262").is_ok());
+        store.drop_snapshot(key).await.expect("drop");
+        let gone = store
+            .attributes_target(key, "24384/23262")
+            .expect_err("DELETE 之后回执一起走");
+        assert_eq!(gone.code, "SNAPSHOT_NOT_FOUND");
+    }
+
+    #[test]
+    fn attributes_at_keeps_absence_as_a_normal_response() {
+        let source = include_str!("historical_model.rs");
+        let body = source
+            .split_once("pub async fn attributes_at(")
+            .expect("attributes_at exists")
+            .1
+            .split_once("async fn publish(")
+            .expect("publish follows attributes_at").0;
+        assert!(
+            body.contains("return Ok(None);"),
+            "构件在该会话不存在必须走正常回执，不是错误"
+        );
+        assert!(body.contains("\"exists\": false"));
+        assert!(body.contains("\"REFNO_OUTSIDE_SNAPSHOT\""));
+        for forbidden in ["write_behind", "publish(", "SUL_DB", "commit("] {
+            assert!(!body.contains(forbidden), "属性历史读取不得碰持久层 / 生产投影（d-179）: {forbidden}");
+        }
+    }
+}

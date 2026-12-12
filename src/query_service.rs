@@ -50,8 +50,8 @@ struct RoomMembershipEdge {
 /// 一个构件挂在哪些面板上：直接读 `room_relate` 边（ADR-073 D1 / D4）。
 /// 房间归属由生成路径逐根写成 `panel -> room_relate -> element` 边、与该根的模型行同事务落库，
 /// 库上没有别的房间结果形态——结果目录 / 分片工件与旧结果表随房间流程退役，结果版本那一格
-/// 随第三枚水位退（D2）。排序与 `fn::room_relate_of` 同一口径（`inside_count` 降序 →
-/// `center_dist` 升序 → `room_num` 升序，ADR-010 §5），多归属时首条即材料表取到的那条。
+/// 随第三枚水位退（D2）。排序为主房间口径：`overlap_fraction` 降序（缺的排最后）→ `inside_count` 降序 →
+/// `center_dist` 升序 → `room_num` 升序（ADR-010 §5 前加体积比例一键），多归属时首条即主房间。
 /// 边按**边目标**读（`$pe<-room_relate`，计划 `Iterate Edges`；与 `fn::room_relate_of` 同一写法，GitHub #66）：
 /// 此前按 `out = $pe` 过滤 `room_relate` 表，`out` 够不着 `unique_room_relate (in, out)` 的前缀，整表扫，夹具 15.7 万条边上
 /// 点查一个构件 694 ms，边目标 0.4 ms。边目标不依赖 `pe` 属性行（图键挂在顶点 id 下，`RELATE` / `INSERT RELATION` 写边时就有），
@@ -64,8 +64,9 @@ async fn read_room_memberships(
         .query(
             "LET $pe = type::thing('pe', $member);
             SELECT record::id(in) AS panel, room_num, inside_count ?? 0 AS inside_count, \
-             center_dist ?? 0.0 AS center_dist FROM $pe<-room_relate \
-             ORDER BY inside_count DESC, center_dist ASC, room_num ASC;",
+             center_dist ?? 0.0 AS center_dist, overlap_fraction ?? -1.0 AS overlap_fraction \
+             FROM $pe<-room_relate \
+             ORDER BY overlap_fraction DESC, inside_count DESC, center_dist ASC, room_num ASC;",
         )
         .bind(("member", member.to_owned()))
         .await?
@@ -78,8 +79,8 @@ async fn read_room_memberships(
 ///    在进程里）——rocksdb 形态下冷重启后一条 ACK 都没有，而库里的边还在。
 /// 2. **库上的整库对齐承诺**（ADR-073 D14）：`dbnum_watermark.model_room_generation` ——「这个库的
 /// 的 `.mesh` 暂时读不出（→ g2）、期间 `/model/ensure` 按 g2 生成了这根、`.mesh` 恢复（→ g1）：库上 g1 == 常驻 g1，
-/// （`model_db_adapter::align_room_acks_along_chain`），所以「ACK ≠ 常驻」在库上与常驻同代时只剩「盖章之后另一代写的」
-/// 一种含义——第 2 层替不了它，回 `not_computed`，下一个任务的空段定向（`room_recompute::scope_for_task`）点名重算它。
+/// （`model::db_adapter::align_room_acks_along_chain`），所以「ACK ≠ 常驻」在库上与常驻同代时只剩「盖章之后另一代写的」
+/// 一种含义——第 2 层替不了它，回 `not_computed`，下一个任务的空段定向（`room::recompute::scope_for_task`）点名重算它。
 fn room_calculation_status(
     memberships: usize,
     dbnum: u32,
@@ -87,13 +88,13 @@ fn room_calculation_status(
     library_room_generation: Option<&str>,
     room_bootstrap_status: Option<&str>,
 ) -> &'static str {
-    use crate::fast_model::room_resident::ResidentLifecycle;
+    use crate::room::resident::ResidentLifecycle;
 
     if !crate::options::room_membership() {
         return "disabled";
     }
     // `Degraded` 的模型照常算房间（ADR-073 D10）：缺几何的面板在保护集里、缺文件的库不在册，
-    let generation = match crate::fast_model::room_resident::lifecycle() {
+    let generation = match crate::room::resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. }
         | ResidentLifecycle::Degraded { generation, .. } => generation,
         ResidentLifecycle::Loading { .. } => return "initializing",
@@ -111,8 +112,8 @@ fn room_calculation_status(
     let Some(root) = generation_root else {
         return "not_computed";
     };
-    let ack = crate::fast_model::model_memory_store::ModelMemoryStore::global().publication_ack(
-        crate::fast_model::model_memory_store::ProjectionScope::Current,
+    let ack = crate::model::memory_store::ModelMemoryStore::global().publication_ack(
+        crate::model::memory_store::ProjectionScope::Current,
         root,
     );
     let process_ack = match ack {
@@ -168,9 +169,9 @@ fn room_edges_ready(ack: ProcessAck, chasing_here: bool, aligned_on_store: bool)
     }
 }
 
-pub use crate::fast_model::room_resident::{library_room_alignment_is_current, resident_room_generation};
+pub use crate::room::resident::{library_room_alignment_is_current, resident_room_generation};
 #[cfg(test)]
-use crate::fast_model::room_resident::room_alignment_current;
+use crate::room::resident::room_alignment_current;
 
 #[derive(Clone)]
 pub struct QueryService {
@@ -365,7 +366,7 @@ impl QueryService {
     /// 随模型水位推进的派生面发布状态三元组
     /// `(published_version, stale, publication_status)`。
     /// 读透形态（`data_face = read-through`，`store_mode = mem` 派生出的那一档）没有数据批次，
-    /// 房间任务读实时行（`room_model::consumption_view`）。这时既没有「发布版本」也谈不上
+    /// 房间任务读实时行（`room::model::consumption_view`）。这时既没有「发布版本」也谈不上
     /// 「stale」——读透不承诺文件级发布语义，所以两格回 `null`、状态回 `unsupported`（审核 F-B）。
     /// ingest 形态（ADR-072 D4，publish 阶段退役）：**`published_version` = 该库的
     /// `model_sesno`**，读水位镜像、不问派生表。**`stale` = 该库有任务在飞**
@@ -375,7 +376,7 @@ impl QueryService {
         if crate::options::data_face().is_read_through() {
             return Ok((Value::Null, Value::Null, "unsupported"));
         }
-        crate::fast_model::spatial_state::ensure_spatial_ready()
+        crate::spatial::state::ensure_spatial_ready()
             .map_err(|error| QueryError::new("UPDATING", error))?;
         let registry = crate::store_ops::task_registry::TaskRegistry::global();
         let (published_version, stale) = match dbnum {
@@ -671,10 +672,10 @@ impl QueryService {
                 .get()
                 .await
                 .map_err(|error| QueryError::new("SOURCE_UNAVAILABLE", error))?;
-            return crate::fast_model::room_sync::room_read_through::lookup(refno, tree)
+            return crate::room::read_through::lookup(refno, tree)
                 .await
                 .map_err(|error| {
-                    if error.is::<crate::fast_model::room_sync::room_read_through::RoomNotReady>() {
+                    if error.is::<crate::room::read_through::RoomNotReady>() {
                         QueryError::new("UPDATING", error)
                     } else {
                         room_source_error(error, &refno)
@@ -682,7 +683,7 @@ impl QueryService {
                 });
         }
         Self::ensure_model_db().await?;
-        let _published_view_guard = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _published_view_guard = crate::spatial::state::lock_spatial_serial().await;
         #[derive(Deserialize)]
         struct RoomEdge {
             panel: String,
@@ -716,7 +717,7 @@ impl QueryService {
         let edges = read_room_memberships(&SUL_DB, &refno.to_string())
             .await
             .map_err(|error| QueryError::new("DATABASE_ERROR", error.to_string()))?;
-        let resident = crate::fast_model::room_resident::current_for_calculation().ok();
+        let resident = crate::room::resident::current_for_calculation().ok();
         let mut memberships = Vec::new();
         for edge in edges {
             let panel = RefnoEnum::from(
@@ -832,9 +833,9 @@ impl QueryService {
     async fn spatial_bounds(&self, args: BoundsArgs) -> Result<Value, QueryError> {
         let refno = parsed_model_refno(&args.refno)?;
         let source_root = crate::model_domain::generation_root::refno_to_e3d(refno);
-        let overlay_present = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+        let overlay_present = crate::model::memory_store::ModelMemoryStore::global()
             .receipt(
-                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                crate::model::memory_store::ProjectionScope::Current,
                 source_root,
             )
             .is_some();
@@ -844,7 +845,7 @@ impl QueryService {
         {
             true
         } else if args.scope == BoundsScope::Subtree {
-            let dbnum = crate::fast_model::e3d_model_service::E3dModelService::dbnum_for_roots(
+            let dbnum = crate::model::service::E3dModelService::dbnum_for_roots(
                 std::slice::from_ref(&args.refno),
             )
             .await
@@ -858,10 +859,10 @@ impl QueryService {
         };
         if memory_projection {
             let source = source_root;
-            let target = crate::fast_model::model_memory_store::packed_refno(source);
-            let records = crate::fast_model::model_memory_store::ModelMemoryStore::global()
+            let target = crate::model::memory_store::packed_refno(source);
+            let records = crate::model::memory_store::ModelMemoryStore::global()
                 .records_of_root(
-                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    crate::model::memory_store::ProjectionScope::Current,
                     source,
                 )
                 .into_iter()
@@ -915,11 +916,11 @@ impl QueryService {
             }));
         }
         Self::ensure_model_db().await?;
-        let _published_view_guard = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _published_view_guard = crate::spatial::state::lock_spatial_serial().await;
         let (published_version, stale, publication_status) =
             Self::published_derivation_status(None).await?;
         if args.scope == BoundsScope::Subtree {
-            let records = crate::fast_model::model_record_reader::records_of_root(&SUL_DB, refno)
+            let records = crate::model::record_reader::records_of_root(&SUL_DB, refno)
                 .await
                 .map_err(db_error)?;
             let bounds =
@@ -961,7 +962,7 @@ impl QueryService {
         // 而 `LIMIT 1` 救不了没有 aabb 的 refno：那种情况要一路扫到表尾才知道没有。
         let mut response = SUL_DB
             .query(format!(
-                "SELECT aabb.d AS world_aabb FROM {} WHERE aabb.d != NONE;",
+                "SELECT aabb_d AS world_aabb FROM {} WHERE aabb_d != NONE;",
                 refno.to_inst_relate_key()
             ))
             .await
@@ -1418,7 +1419,11 @@ mod tests {
         // 边按关系写（生产写路是 `INSERT RELATION`）：`RELATE` 只挂图键，不建 `pe` 行——下面的「夹具没有属性行」断言正是要证
         db.query(
             "RELATE pe:24383_500->room_relate:edge->pe:24383_10 SET \
-             room_num='R1', inside_count=8, center_dist=12.5;",
+             room_num='R1', inside_count=8, center_dist=12.5; \
+             RELATE pe:24383_501->room_relate:edge2->pe:24383_10 SET \
+             room_num='R2', inside_count=0, center_dist=99.0, relation='intersecting', overlap_fraction=0.6; \
+             RELATE pe:24383_502->room_relate:edge3->pe:24383_10 SET \
+             room_num='R3', inside_count=8, center_dist=1.0, relation='contained', overlap_fraction=0.4;",
         )
         .await
         .expect("seed relation")
@@ -1440,14 +1445,29 @@ mod tests {
         let memberships = read_room_memberships(&db, "24383_10")
             .await
             .expect("read relation directly");
+        // 体积比例是第一键：0.6 的相交边排在 0.4 的包含边前面；没有比例的老边排最后。
         assert_eq!(
             memberships,
-            vec![RoomMembershipEdge {
-                panel: "24383_500".into(),
-                room_num: "R1".into(),
-                inside_count: 8,
-                center_dist: 12.5,
-            }]
+            vec![
+                RoomMembershipEdge {
+                    panel: "24383_501".into(),
+                    room_num: "R2".into(),
+                    inside_count: 0,
+                    center_dist: 99.0,
+                },
+                RoomMembershipEdge {
+                    panel: "24383_502".into(),
+                    room_num: "R3".into(),
+                    inside_count: 8,
+                    center_dist: 1.0,
+                },
+                RoomMembershipEdge {
+                    panel: "24383_500".into(),
+                    room_num: "R1".into(),
+                    inside_count: 8,
+                    center_dist: 12.5,
+                },
+            ]
         );
     }
 

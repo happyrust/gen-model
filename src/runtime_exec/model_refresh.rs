@@ -4,7 +4,7 @@
 //! `manual_update::generate_unit_model`；整库模型就绪 `model_dbnum_ensure`；`lib.rs` 的
 //! 定向重生成入口。`model_update_pending::drain` / `side_effect_pending::drain` 那两条
 //! 队列链路已退役（ADR-065 D3 / ADR-072 D5）——模型重算在任务内同步完成，生成出的根经
-//! `model_write_behind::publish` 进投影并登记刷盘，任务收尾前等它们拿到 durable ACK
+//! `model::write_behind::publish` 进投影并登记刷盘，任务收尾前等它们拿到 durable ACK
 
 use std::sync::Arc;
 
@@ -12,8 +12,8 @@ use aios_core::RefnoEnum;
 use aios_core::pdms_types::*;
 use anyhow::Context;
 
-use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::room_model::MemoryRoomCalculator;
+use crate::model::service::E3dModelService;
+use crate::room::model::MemoryRoomCalculator;
 use crate::runtime_exec::increment_host::IncrementHostRef;
 
 /// process-store 形态下这一批根用哪台房间计算器：任务传进来的那台（一任务一台，B/T1）或没有任务
@@ -290,7 +290,7 @@ impl ModelRefreshPolicy {
             Some(rooms) => Some(rooms),
             None if crate::options::store_mode().is_durable() => {
                 let _probe = crate::bench_probe::span("gen.freeze_rooms");
-                crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze()
+                crate::room::edge_recompute::TaskRoomCalculator::freeze()
                     .frozen()
                     .cloned()
             }
@@ -310,6 +310,20 @@ impl ModelRefreshPolicy {
                 error
             })?;
         drop(generate_probe);
+        // 房间计算复核（`room_audit`，默认关）：这批新生成的根交给后台判定器，用的就是生成写边的那台计算器；不等它。
+        // mem 档的按需生成 / 整库生成不带计算器来（上面只在持久档冻），复核开着时单为复核冻一台——生成那头照旧。
+        let audit_rooms = task_rooms.clone().or_else(|| {
+            crate::options::room_audit()
+                .then(|| crate::room::edge_recompute::TaskRoomCalculator::freeze().frozen().cloned())
+                .flatten()
+        });
+        if let Some(rooms) = audit_rooms {
+            crate::room::audit_ledger::submit(
+                rooms,
+                dbnum,
+                persisted.visited_by_root.keys().copied().collect(),
+            );
+        }
         // `failed=0 failures=[]` 是这一行的常态，而「按设计不画」的那几根管就消失在这份
         let tubes_not_drawn = persisted.tubes_not_drawn.clone();
         diagnostic.stage(
@@ -407,7 +421,7 @@ impl ModelRefreshPolicy {
             {
                 match task_rooms.as_ref() {
                     Some(task) => Ok(Some(TaskOrGroupRooms::Task(Arc::clone(task)))),
-                    None => crate::fast_model::room_edge_recompute::frozen_room_calculator()
+                    None => crate::room::edge_recompute::frozen_room_calculator()
                         .and_then(|rooms| {
                             if let Some(expected) = expected_room_generation {
                                 let actual = rooms
@@ -440,7 +454,7 @@ impl ModelRefreshPolicy {
                     if generation_failed_roots.contains(root) {
                         continue;
                     }
-                    let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
+                    let refno = crate::model::service::parse_refno(root)?;
                     if let Some(visited) = persisted.visited_by_root.get(&refno) {
                         visited_lists.push(visited.as_slice());
                     }
@@ -474,7 +488,7 @@ impl ModelRefreshPolicy {
                 if generation_failed_roots.contains(root) {
                     continue;
                 }
-                let refno = crate::fast_model::e3d_model_service::parse_refno(root)?;
+                let refno = crate::model::service::parse_refno(root)?;
                 if !dependencies_persisted
                     && let (Some(set), Some(visited)) = (
                         dependency_source.as_ref(),
@@ -509,9 +523,9 @@ impl ModelRefreshPolicy {
                         if let Err(error) =
                             Self::write_through_root(set, source, refno, visited).await
                         {
-                            crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                            crate::model::memory_store::ModelMemoryStore::global()
                                 .invalidate_receipt(
-                                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                                    crate::model::memory_store::ProjectionScope::Current,
                                     refno,
                                 );
                             failures.push(RootGenerationFailure {
@@ -521,9 +535,9 @@ impl ModelRefreshPolicy {
                             continue;
                         }
                     } else {
-                        crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                        crate::model::memory_store::ModelMemoryStore::global()
                             .invalidate_receipt(
-                                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                                crate::model::memory_store::ProjectionScope::Current,
                                 refno,
                             );
                         failures.push(RootGenerationFailure {
@@ -534,9 +548,9 @@ impl ModelRefreshPolicy {
                         continue;
                     }
                     if let Err(error) = Self::spool_model_root(source, refno) {
-                        crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                        crate::model::memory_store::ModelMemoryStore::global()
                             .invalidate_receipt(
-                                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                                crate::model::memory_store::ProjectionScope::Current,
                                 refno,
                             );
                         failures.push(RootGenerationFailure {
@@ -590,9 +604,9 @@ impl ModelRefreshPolicy {
                 } else {
                     let batched = match &rooms {
                         Ok(rooms) => {
-                            crate::fast_model::model_db_adapter::persist_roots_batched(
-                                crate::fast_model::model_db_adapter::PersistTarget::process(),
-                                crate::fast_model::model_memory_store::ModelMemoryStore::global(),
+                            crate::model::db_adapter::persist_roots_batched(
+                                crate::model::db_adapter::PersistTarget::process(),
+                                crate::model::memory_store::ModelMemoryStore::global(),
                                 dbnum,
                                 &refnos,
                                 rooms.as_ref().map(TaskOrGroupRooms::calculator),
@@ -603,7 +617,7 @@ impl ModelRefreshPolicy {
                             // 房间失败 = 该根失败（ADR-073 D1）：计算器冻不出来，本批一根都不落库，
                             let text =
                                 format!("room calculator unavailable for this task: {error:#}");
-                            crate::fast_model::model_db_adapter::BatchedPersist {
+                            crate::model::db_adapter::BatchedPersist {
                                 failed: refnos.iter().map(|refno| (*refno, text.clone())).collect(),
                                 ..Default::default()
                             }
@@ -641,13 +655,13 @@ impl ModelRefreshPolicy {
                     let mut failed_by_refno = std::collections::BTreeMap::new();
                     for (refno, error) in batched.failed {
                         failed_by_refno.insert(
-                            crate::fast_model::model_memory_store::packed_refno(refno),
+                            crate::model::memory_store::packed_refno(refno),
                             error,
                         );
                     }
                     for (root, refno) in &publishable {
                         if let Some(error) = failed_by_refno
-                            .get(&crate::fast_model::model_memory_store::packed_refno(*refno))
+                            .get(&crate::model::memory_store::packed_refno(*refno))
                         {
                             failures.push(RootGenerationFailure {
                                 root: root.clone(),
@@ -699,7 +713,7 @@ impl ModelRefreshPolicy {
     fn open_read_through_source(
         service: &E3dModelService,
         dbnum: u32,
-        persisted: &crate::fast_model::e3d_mesh_store::E3dPersistReport,
+        persisted: &crate::model::mesh_store::E3dPersistReport,
     ) -> anyhow::Result<(
         std::sync::Arc<e3d_io::db_element::DbSet>,
         crate::e3d_direct::read_through::ReadThroughSource,
@@ -788,8 +802,8 @@ impl ModelRefreshPolicy {
         root: e3d_io::refno::RefNo,
     ) -> anyhow::Result<()> {
         let option = aios_core::get_db_option();
-        let transaction = crate::fast_model::model_db_adapter::render_spooled_root(
-            crate::fast_model::model_memory_store::ModelMemoryStore::global(),
+        let transaction = crate::model::db_adapter::render_spooled_root(
+            crate::model::memory_store::ModelMemoryStore::global(),
             root,
         )?;
         let spool = crate::e3d_direct::mirror_spool::MirrorSpool::for_process(
@@ -911,7 +925,7 @@ mod tests {
             .find("Self::write_through_root(")
             .expect("generate_roots_report 必须在读透形态下调 write_through_root");
         let publish = body
-            .find("model_db_adapter::persist_roots_batched(")
+            .find("db_adapter::persist_roots_batched(")
             .expect("generate_roots_report 必须调 persist_roots_batched");
         assert!(write_through < publish, "写透必须排在 persist_roots_batched 之前");
         assert!(
@@ -959,24 +973,24 @@ mod tests {
             "wait_for_dbnum(",
             "render_file_model_publish_root",
             "initialization_source",
-            "model_db_adapter::persist_root(",
+            "db_adapter::persist_root(",
         ] {
             assert!(!body.contains(needle), "generate_roots_report 不得再含 `{needle}`（ADR-071）");
         }
         assert_eq!(
-            body.matches("model_db_adapter::persist_roots_batched(")
+            body.matches("db_adapter::persist_roots_batched(")
                 .count(),
             1,
             "非持久 process store 仍只走一次跨根合块落库"
         );
-        assert!(!body.contains("model_db_adapter::enqueue_roots_write_behind("));
+        assert!(!body.contains("db_adapter::enqueue_roots_write_behind("));
         assert!(
             concat!(
-                include_str!("../fast_model/e3d_model_service.rs"),
+                include_str!("../model/service.rs"),
                 "\n",
-                include_str!("../fast_model/e3d_model_service/delta_publish.rs"),
+                include_str!("../model/service/delta_publish.rs"),
             )
-            .contains("model_write_behind::publish")
+            .contains("write_behind::publish")
         );
         assert!(body.contains("memory=ready durable=pending"));
     }
@@ -994,7 +1008,7 @@ mod tests {
             "memory-routed read-through uses the volatile process store; it must not skip publication"
         );
         assert!(
-            body.contains("model_db_adapter::persist_roots_batched("),
+            body.contains("db_adapter::persist_roots_batched("),
             "the volatile process store must reuse the same per-root model+room transaction"
         );
     }

@@ -5,7 +5,7 @@ use aios_database::model_domain::{
     generation_root::{GenerationRoot, GenerationRootKind},
     model_update_plan::ModelWorkAction,
 };
-use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
+use aios_database::model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 
 fn id(n: u32) -> RefnoEnum { RefU64::from_two_nums(24384, n).into() }
 fn root(n: u32) -> GenerationRoot {

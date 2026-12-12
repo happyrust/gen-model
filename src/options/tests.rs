@@ -589,6 +589,7 @@ fn factory_template_drops_the_retired_room_membership_key() {
     for (key, default) in [
         ("model_overlay_max_roots", MODEL_OVERLAY_MAX_ROOTS_DEFAULT),
         ("model_element_cache_max_entries", MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT),
+        ("mdb_read_cache_max_entries", MDB_READ_CACHE_MAX_ENTRIES_DEFAULT),
         ("model_generation_input_max_dbnums", MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT),
         ("model_historical_snapshots_max", MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT),
     ] {
@@ -677,6 +678,14 @@ fn the_element_cache_is_on_unless_someone_spells_the_switch_right() {
     assert!(!effective_model_element_cache(Some("false")));
     assert!(!effective_model_element_cache(Some("0")));
     assert!(!effective_model_element_cache(Some("off")));
+}
+
+/// `room_audit` 默认关：仓库根 DbOption.toml 只写注释，没设环境变量时 getter 必须是关。
+#[test]
+fn the_room_audit_switch_is_off_unless_configured() {
+    if std::env::var(ROOM_AUDIT_ENV).is_err() {
+        assert!(!room_audit(), "没写 room_audit、没设 AIOS_ROOM_AUDIT 时复核必须关着");
+    }
 }
 
 /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
@@ -1506,9 +1515,11 @@ fn a_count_limit_takes_a_valid_env_override_falls_back_to_config_then_to_the_def
     assert_eq!(effective_count_limit(Some(""), None, 9), 9);
     assert_eq!(MODEL_OVERLAY_MAX_ROOTS_DEFAULT, 50_000);
     assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT, 200_000);
+    assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_DEFAULT, 50_000);
     assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT, 0, "ADR-084 D3：先 0 不限落地，真机量过每窗重开代价再定");
     assert_eq!(MODEL_OVERLAY_MAX_ROOTS_ENV, "AIOS_MODEL_OVERLAY_MAX_ROOTS");
     assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV, "AIOS_MODEL_ELEMENT_CACHE_MAX_ENTRIES");
+    assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_ENV, "AIOS_MDB_READ_CACHE_MAX_ENTRIES");
     assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV, "AIOS_MODEL_GENERATION_INPUT_MAX_DBNUMS");
     assert_eq!(MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT, 16);
     assert_eq!(MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV, "AIOS_MODEL_HISTORICAL_SNAPSHOTS_MAX");

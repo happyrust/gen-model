@@ -247,6 +247,13 @@ model_unit_level_publish = true
 # 注意：求值域是 MDB 全量跨库——规则组所在的 aps250204 里 0 个 ZONE，2622 个 ZONE 分布在 68 个库。
 group_scosel = true
 
+#【新增 2026-12-12】room_audit —— 房间计算复核，默认关
+# 开了以后每批生成完，用同一台冻结的房间计算器对这批构件跑独立判定器（表面相交 + 体积求交），
+# 与生产判据对不上的（漏判 / 误判 / 判不了 / 体积比例失真）记进后端内存，部署面板「房间 · 计算复核」可看。
+# 只读：不改房间边，不影响生成成败；结果不落库，重启清空。代价：每件约多 1.7 ms CPU（7997 debug 实测），在后台单线程跑。
+# 改了要重启后端。环境变量 AIOS_ROOM_AUDIT 压过本键（取值规则同 AIOS_GROUP_SCOSEL）。本进程算不了房间时一律当关。
+# room_audit = false
+
 #【新增 2026-08-19】watch_dbnums —— 调试用，默认不写 = 全范围
 # 把增量摄入的数据批次圈到这几个 dbnum，例如 watch_dbnums = [7998, 8000]。
 # SYS meta（SYST/DICT/GLB/GLOB）不受限：MDB 的成员名单就存在那些库里，圈掉它们
@@ -356,7 +363,7 @@ puhua_database_password = ""
 
 
 #【新增 2026-07-29】room_key_word（列表），替代旧键 room_keyword（单字符串，已废弃）。
-# 房间名关键词列表，用于房间面板关系匹配（fast_model/room_model.rs get_room_key_word）。
+# 房间名关键词列表，用于房间面板关系匹配（room/model.rs get_room_key_word）。
 # AMS 房间名形如 /1RX-RM03-R301；末段 R301 由 project_hd 规则校验。
 room_key_word = ["-RM"]
 

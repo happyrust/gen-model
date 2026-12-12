@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use crate::phase::{
     StartupCoverage,
 };
 use crate::scope::{DebugTraceBuffer, Origin, TRACE_PREFIX, TracePoint, WatchPolicy};
-use crate::stall::{StallRowContext, StallWatchState};
+use crate::stall::{StallGateContext, StallRowContext, StallWatchState};
 
 pub fn initial_auto_work_armed(startup_autorun: bool, watch_scope_active: bool) -> bool {
     startup_autorun || watch_scope_active
@@ -1862,6 +1862,7 @@ impl BatchControlPlane {
     pub fn inspect_stalls(
         &self,
         row_contexts: &HashMap<String, StallRowContext>,
+        link: &LinkGateState,
         data_incremental: bool,
         worker_alive: bool,
         worker_idle_secs: Option<u64>,
@@ -1871,16 +1872,30 @@ impl BatchControlPlane {
         let mut inner = self.lock();
         let rows = snapshot_from_inner(&inner);
         let init = inner.phase.snapshot();
-        let paused = inner.paused;
-        let armed = inner.auto_work_armed;
+        let gate = StallGateContext {
+            paused: inner.paused,
+            auto_work_armed: inner.auto_work_armed,
+            data_incremental,
+            link_open: matches!(link, LinkGateState::Open),
+            worker_alive,
+            worker_idle_secs,
+        };
+        let pause_exempt_dbnums: HashSet<u32> = if inner.paused {
+            let exemptions = PauseExemptions::of(&inner.queue, &inner.meta);
+            inner
+                .queue
+                .iter()
+                .filter(|b| b.state == BatchState::Queued && !b.held && exemptions.admits(b))
+                .map(|b| b.dbnum)
+                .collect()
+        } else {
+            HashSet::new()
+        };
         inner.stall.inspect_rows(
             &rows,
             row_contexts,
-            paused,
-            armed,
-            data_incremental,
-            worker_alive,
-            worker_idle_secs,
+            gate,
+            &pause_exempt_dbnums,
             &init,
             now_secs,
             now_rfc3339,
@@ -2556,5 +2571,51 @@ mod tests {
         assert!(snap.model_ready);
         assert_eq!(snap.status, "model_ready");
         assert!(!cp.rescan_requested());
+    }
+
+    #[test]
+    fn inspect_stalls_respects_link_gate_and_pause_exemptions() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(30525, 1, 5), false, "t1", &mut id);
+        let _ = cp.enqueue(&found(30511, 1, 5), false, "t2", &mut id);
+        let link_down = LinkGateState::Down {
+            since_rfc3339: Some("2026-12-10T12:00:00+08:00".into()),
+            display: "down".into(),
+        };
+
+        assert!(cp
+            .inspect_stalls(&HashMap::new(), &link_down, true, true, Some(5), 1_000, "2026-12-10T12:00:00+08:00")
+            .is_empty());
+        assert!(cp
+            .inspect_stalls(&HashMap::new(), &link_down, true, true, Some(5), 1_300, "2026-12-10T12:05:00+08:00")
+            .is_empty());
+
+        cp.pause();
+        let _ = cp.enqueue(&found(8000, 1, 5), false, "t3", &mut id);
+        let _ = cp.tag_node_origin(
+            8000,
+            NodeOrigin {
+                refno: "24381/1".into(),
+                requested_at: "t3".into(),
+                prerequisites: Vec::new(),
+            },
+        );
+
+        assert!(cp
+            .inspect_stalls(&HashMap::new(), &LinkGateState::Open, true, true, Some(5), 2_000, "2026-12-10T12:10:00+08:00")
+            .is_empty());
+        let emitted = cp.inspect_stalls(
+            &HashMap::new(),
+            &LinkGateState::Open,
+            true,
+            true,
+            Some(5),
+            2_060,
+            "2026-12-10T12:11:00+08:00",
+        );
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0]["dbnum"], serde_json::json!(8000));
+        assert_eq!(emitted[0]["pause_exempt"], serde_json::json!(true));
     }
 }

@@ -20,6 +20,7 @@ import { useUiStore } from './uiStore';
 
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
 export const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
+export type ConfigApplyScope = 'all' | 'general' | 'database' | 'backend' | 'rs_server' | 'frontend';
 
 /** 设置页上各栏在动手那一刻的值（契约 C10：从页面上读）。下拉框是选中的 value */
 export interface ConfigForm {
@@ -38,6 +39,7 @@ export interface ConfigForm {
   rs_plat_url: string;
   rs_plat_ukey: string;
   rs_puhua_ip: string;
+  rs_puhua_port: string;
   rs_puhua_user: string;
   rs_puhua_pass: string;
   rs_mysql_ip: string;
@@ -65,7 +67,22 @@ export interface GroupState {
 }
 
 const DEFAULT_VERSIONS = ['e3d31', 'e3d210'];
+/** 旧版本把端口写在地址里（`10.0.0.10:3306`），新版本是地址、端口两栏；读的时候拆开兜底 */
+function splitPuhuaHostPort(host: string, port: string): { host: string; port: string } {
+  const h = host.trim();
+  if (port || !h) return { host: h, port: String(port || '').trim() };
+  const ipv6 = h.startsWith('[');
+  const end = ipv6 ? h.lastIndexOf(']') : h.lastIndexOf(':');
+  if (end < 0) return { host: h, port: '' };
+  const head = h.slice(0, ipv6 ? end + 1 : end).trim();
+  const tail = h.slice(end + 1).replace(/^:/, '').trim();
+  const n = Number(tail);
+  if (!/^\d+$/.test(tail) || !Number.isInteger(n) || n < 1 || n > 65535) return { host: h, port: '' };
+  return { host: head, port: tail };
+}
 const NAME_LOCK_NOTE = '站点的名字就是工程名，建好以后不能改。要用别的工程，请新建一个站点。';
+const SVC_TITLES: Record<string, string> = { database: '数据库', backend: '后端', rs_server: 'rs-server', frontend: '前端' };
+const svcTitle = (s: string): string => SVC_TITLES[s] || s;
 
 export const useConfigStore = defineStore('config', () => {
   const ui = useUiStore();
@@ -75,7 +92,7 @@ export const useConfigStore = defineStore('config', () => {
   const fill = ref<ConfigFill>({
     seq: 0, e3d_root: '', name: '', dir: '', code: '', version: '', mdb: '',
     db_host: '', db_user: '', db_pass: '', port_db: '', port_be: '', port_rs: '',
-    rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '', rs_puhua_pass: '',
+    rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_port: '', rs_puhua_user: '', rs_puhua_pass: '',
     rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
     port_fe: '', loopback: 'false'
   });
@@ -103,6 +120,7 @@ export const useConfigStore = defineStore('config', () => {
 
   /** 设置页「目标」那一行：哪台服务器；这台服务器有两个以上站点时接着写明是哪个站点 */
   const targetText = computed<string>(() => cfgTargetText({ activeBase: fleet.activeBase, host: fleet.pageHost, siteRows: fleet.siteRows, curSite: fleet.curSite }));
+  const canHotApply = computed<boolean>(() => Array.isArray(fleet.agentInfo?.caps) && fleet.agentInfo.caps.includes('config.apply.v1'));
 
   let readForm: (() => ConfigForm) | null = null;
   let layout: ConfigLayout | null = null;
@@ -129,8 +147,14 @@ export const useConfigStore = defineStore('config', () => {
     const anyRun = !!(st && (st.services || []).some(isLocalServiceRunning));
     if (generated || anyRun) {
       const parts: string[] = [];
-      if (generated) parts.push('后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项；若需使运行中服务生效，请点「保存并重新部署」。');
-      if (anyRun) parts.push('当前有本机服务在运行：「只保存」会被代理拒绝，请先「全部停止」或直接使用「保存并重新部署」。');
+      if (generated) parts.push('后端配置（DbOption.toml）已生成：保存设置时会同步更新端口、工程参数与数据库连接项。');
+      if (anyRun) {
+        parts.push(
+          canHotApply.value
+            ? '当前有本机服务在运行：推荐使用「保存并热更新」或各组「应用本组」（仅重启受影响服务），「只保存」会被代理拒绝。'
+            : '当前有本机服务在运行：修改服务端口、数据库或工程参数请先在概览页全部停止，或点下方「保存并重新部署」。'
+        );
+      }
       lockBanner.value = { shown: true, text: parts.join(' ') };
     } else {
       lockBanner.value = { shown: false, text: lockBanner.value.text };
@@ -189,6 +213,7 @@ export const useConfigStore = defineStore('config', () => {
       for (const s of res.services || []) svcs[s.name] = s.port;
       const db = res.database || {};
       const rs = res.rs_server || {};
+      const puhua = splitPuhuaHostPort(rs.puhua_database_ip || '', rs.puhua_database_port || '');
       const version = String(p.e3d_version || 'e3d31');
       if (version && !versions.value.includes(version)) versions.value = versions.value.concat(version);
       fill.value = {
@@ -207,7 +232,8 @@ export const useConfigStore = defineStore('config', () => {
         port_rs: String(svcs.rs_server || 9098),
         rs_plat_url: rs.plat_url || '',
         rs_plat_ukey: '',
-        rs_puhua_ip: rs.puhua_database_ip || '',
+        rs_puhua_ip: puhua.host,
+        rs_puhua_port: puhua.port,
         rs_puhua_user: rs.puhua_database_user || '',
         rs_puhua_pass: '',
         rs_mysql_ip: rs.mysql_ip || '',
@@ -285,6 +311,7 @@ export const useConfigStore = defineStore('config', () => {
       database_user: v('db_user').trim(),
       rs_plat_url: v('rs_plat_url').trim(),
       rs_puhua_database_ip: v('rs_puhua_ip').trim(),
+      rs_puhua_database_port: v('rs_puhua_port').trim(),
       rs_puhua_database_user: v('rs_puhua_user').trim(),
       rs_mysql_ip: v('rs_mysql_ip').trim(),
       rs_mysql_port: v('rs_mysql_port').trim(),
@@ -427,6 +454,173 @@ export const useConfigStore = defineStore('config', () => {
     }
   }
 
+  function buildApplyPayload(scope: ConfigApplyScope): { payload: Record<string, unknown>; clashProbe: Record<string, unknown> | null; err: string } {
+    const rooms = useRoomsStore();
+    const proj = readConfigForm();
+    const svcs = readServicesForm();
+    const roomsForm = rooms.readRoomsForm('cfg');
+    const allSvcs = Object.assign({}, svcs, roomsForm.body);
+    let err = '';
+    if (scope === 'all') {
+      err = validateProjectAndPorts(proj, allSvcs, true, guardCfg.value) || validateRsServerConfig(allSvcs) || roomsForm.err;
+    } else if (scope === 'backend') {
+      err = validateProjectAndPorts(proj, allSvcs, true, guardCfg.value) || roomsForm.err;
+    } else if (scope === 'rs_server') {
+      err = validateProjectAndPorts(proj, allSvcs, false, guardCfg.value) || validateRsServerConfig(allSvcs);
+    } else if (scope === 'database' || scope === 'frontend') {
+      err = validateProjectAndPorts(proj, allSvcs, false, guardCfg.value);
+    }
+    if (err) return { payload: {}, clashProbe: null, err };
+
+    const payload: Record<string, unknown> = {};
+    let clashProbe: Record<string, unknown> | null = null;
+    if (scope === 'all' || scope === 'general') {
+      payload.loopback_only = svcs.loopback_only;
+    }
+    if (scope === 'all' || scope === 'database') {
+      payload.database = svcs.database;
+      payload.database_host = svcs.database_host;
+      payload.database_user = svcs.database_user;
+      if (svcs.database_password) payload.database_password = svcs.database_password;
+      clashProbe = clashProbe || { database: svcs.database };
+    }
+    if (scope === 'all' || scope === 'backend') {
+      payload.backend = svcs.backend;
+      payload.project = proj;
+      payload.rooms = roomsForm.apiBody;
+      clashProbe = clashProbe || { backend: svcs.backend };
+    }
+    if (scope === 'all' || scope === 'rs_server') {
+      payload.rs_server = svcs.rs_server;
+      payload.rs_plat_url = svcs.rs_plat_url;
+      payload.rs_puhua_database_ip = svcs.rs_puhua_database_ip;
+      payload.rs_puhua_database_port = svcs.rs_puhua_database_port;
+      payload.rs_puhua_database_user = svcs.rs_puhua_database_user;
+      payload.rs_mysql_ip = svcs.rs_mysql_ip;
+      payload.rs_mysql_port = svcs.rs_mysql_port;
+      payload.rs_mysql_user = svcs.rs_mysql_user;
+      if (svcs.rs_plat_ukey) payload.rs_plat_ukey = svcs.rs_plat_ukey;
+      if (svcs.rs_puhua_database_password) payload.rs_puhua_database_password = svcs.rs_puhua_database_password;
+      if (svcs.rs_mysql_password) payload.rs_mysql_password = svcs.rs_mysql_password;
+      clashProbe = clashProbe || { rs_server: svcs.rs_server };
+    }
+    if (scope === 'all' || scope === 'frontend') {
+      payload.frontend = svcs.frontend;
+      clashProbe = clashProbe || { frontend: svcs.frontend };
+    }
+    if (scope === 'all') {
+      clashProbe = allSvcs;
+    }
+    return { payload, clashProbe, err: '' };
+  }
+
+  async function runApplyAndWait(payload: Record<string, unknown>, force: boolean, restartTitles: string, note: string): Promise<ApiData> {
+    const jobs = useJobsStore();
+    const res = await api('/v1/config/apply', {
+      method: 'POST',
+      body: JSON.stringify(Object.assign({}, payload, { dry_run: false, confirm: true, force, note }))
+    });
+    const jid = jobIdOf(res);
+    if (jid != null) {
+      jobs.myJobs.add(String(jid));
+      setMsg('form-msg', restartTitles ? `正在保存设置并重启：${restartTitles}…` : '正在应用设置…');
+      await jobs.waitJobDone(jid, 180000);
+    }
+    return res;
+  }
+
+  async function applyConfig(scope: ConfigApplyScope = 'all'): Promise<void> {
+    if (saving.value) return;
+    const ep = fleet.epoch;
+    const built = buildApplyPayload(scope);
+    if (built.err) {
+      setMsg('form-msg field-msg err', built.err);
+      return;
+    }
+    saving.value = true;
+    try {
+      if (built.clashProbe) {
+        const clash = await sitePortsClashNow(built.clashProbe);
+        if (fleet.epoch !== ep) return;
+        if (clash) {
+          setMsg('form-msg field-msg err', clash);
+          return;
+        }
+      }
+      setMsg('form-msg', '正在分析配置变更影响范围…');
+      const preview = await api('/v1/config/apply', {
+        method: 'POST',
+        body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true }))
+      });
+      if (fleet.epoch !== ep) return;
+      if (preview.mode === 'no_change') {
+        setMsg('form-msg', preview.message || '设置没有变化，无需保存或重启');
+        return;
+      }
+      const plan = preview.plan || {};
+      const changesText = Array.isArray(plan.changed_fields)
+        ? plan.changed_fields.map((f: ApiData) => String(f.label || f.key || '')).filter(Boolean).join('、')
+        : '';
+      const restartList: string[] = Array.isArray(plan.restart_services) ? plan.restart_services : [];
+      const keepList: string[] = Array.isArray(plan.unaffected_running) ? plan.unaffected_running : [];
+      const restartTitles = restartList.map(svcTitle).join('、');
+      const keepTitles = keepList.map(svcTitle).join('、');
+      const restartLine = restartList.length
+        ? `仅重启受影响服务：${restartTitles}${keepList.length ? `；保持运行不中断：${keepTitles}` : ''}`
+        : '无需重启任何服务（直接保存或热更新生效）';
+      const ok = await ui.askConfirm({
+        title: restartList.length ? '应用设置并重启受影响服务？' : '应用设置？',
+        body: `变更设置：${changesText || '已选分组设置'}\n${restartLine}`,
+        okLabel: '确认应用',
+        danger: restartList.length > 0
+      });
+      if (!ok || fleet.epoch !== ep) return;
+
+      const note = scope === 'all' ? 'web-hot-apply' : `web-hot-apply-${scope}`;
+      let applied: ApiData;
+      try {
+        applied = await runApplyAndWait(built.payload, false, restartTitles, note);
+        if (fleet.epoch !== ep) return;
+      } catch (e) {
+        if (isStale(e) || fleet.epoch !== ep) return;
+        const job = (e as Error & { job?: ApiData }).job;
+        if (job && job.exit_code === 6) {
+          const busyDetail = Array.isArray(job.busy_reasons) && job.busy_reasons.length
+            ? job.busy_reasons.join('；')
+            : String(job.message || (e as Error).message || '后端接口无应答或正在忙');
+          const forceOk = await ui.askConfirm({
+            title: '后端正在忙，是否强制重启？',
+            body: `受影响服务暂未停止：${busyDetail}\n是否强制停止并重启 ${restartTitles}？`,
+            okLabel: '强制重启',
+            danger: true
+          });
+          if (fleet.epoch !== ep) return;
+          if (!forceOk) {
+            setMsg('form-msg field-msg err', '已取消强制重启：' + (e as Error).message);
+            return;
+          }
+          applied = await runApplyAndWait(built.payload, true, restartTitles, note);
+          if (fleet.epoch !== ep) return;
+        } else {
+          throw e;
+        }
+      }
+      const actualRestartList: string[] = Array.isArray(applied.plan?.restart_services) ? applied.plan.restart_services : restartList;
+      const actualRestartTitles = actualRestartList.map(svcTitle).join('、');
+      const okMsg = actualRestartList.length
+        ? `设置已应用，仅重启：${actualRestartTitles}`
+        : String(applied.message || plan.summary || '设置已应用');
+      setMsg('form-msg field-msg ok', okMsg);
+      void status.refreshNow();
+      void loadConfig(true);
+    } catch (e) {
+      if (isStale(e) || fleet.epoch !== ep) return;
+      setMsg('form-msg field-msg err', '应用失败: ' + (e as Error).message);
+    } finally {
+      saving.value = false;
+    }
+  }
+
   /** 切换目标以后：不管看着哪一页都重读设置（和旧实现一样） */
   function afterSwitch(): void {
     void loadConfig();
@@ -434,8 +628,8 @@ export const useConfigStore = defineStore('config', () => {
 
   return {
     fill, versions, passPlaceholder, platUkeyPlaceholder, puhuaPassPlaceholder, rsMysqlPassPlaceholder,
-    nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText,
+    nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText, canHotApply,
     registerForm, registerLayout, isLoading, loadConfig, gotoConfigGroup, readConfigForm, readServicesForm, sitePortsClashNow,
-    saveConfigOnly, saveAndRedeploy, afterSwitch
+    applyConfig, saveConfigOnly, saveAndRedeploy, afterSwitch
   };
 });

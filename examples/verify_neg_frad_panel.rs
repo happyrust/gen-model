@@ -16,7 +16,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use aios_database::fast_model::libgm_discretise::{
+use aios_mesh_tessellate::libgm_discretise::{
     FACET_TOL_MM, ProfileSpan, profile_spans, span_arc, span_polyline_by_tol,
 };
 use anyhow::{Context, bail};

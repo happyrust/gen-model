@@ -17,7 +17,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use super::ApiError;
-use aios_database::fast_model::pbs_rebuild::{self, PbsRun};
+use aios_database::spatial::pbs_rebuild::{self, PbsRun};
 
 /// 两份配置表的位置：vendor 按进程工作目录的相对路径打开，准入时按同一个路径查。
 const PBS_RESOURCES: [&str; 2] = ["resource/ssc_level.xlsx", "resource/专业分类.xlsx"];
@@ -665,7 +665,7 @@ mod tests {
             .expect("collect_health exists")
             .0;
         assert_eq!(
-            base.matches("\"pbs\": crate::fast_model::pbs_rebuild::health(),").count(),
+            base.matches("\"pbs\": crate::spatial::pbs_rebuild::health(),").count(),
             1,
             "/health 的共享基线（连上 / 连不上库共用）都要有 pbs 段：部署面板按 m.h.pbs 读"
         );

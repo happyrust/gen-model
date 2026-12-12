@@ -88,9 +88,9 @@ parse_toml() {
 declare -A KNOWN=(
     [stack]='name root private_temp'
     [project]='e3d_root name dir code mdb e3d_version'
-    [database]='enabled exe host port user password data_dir'
+    [database]='enabled exe host port user password data_dir memory_limit_mb'
     [backend]='exe port work_dir config_template resource_dir schema_root plant_ui_web_root rvm_check_dir watch_dbnums'
-    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
+    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_port puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
     [frontend]='enabled kind root node port exe conf_template'
     [listen]='loopback_only'
     [init]='dbnums auto_new on_node_generate'
@@ -157,6 +157,8 @@ load_config() {
     DB_EXE=$(resolve_path "$(cfg database.exe)" "$ROOT")
     DB_USER=$(cfg database.user); DB_PASSWORD=$(cfg database.password)
     DB_DATA_DIR=$(resolve_path "$(cfg database.data_dir data/surreal)" "$ROOT")
+    DB_MEM_LIMIT_MB=$(cfg database.memory_limit_mb 2048)
+    [[ "$DB_MEM_LIMIT_MB" =~ ^[0-9]+$ ]] || die 2 "配置$(cfg_at database.memory_limit_mb)[database] memory_limit_mb 要写不小于 0 的整数（MB，0 = 不设上限），现在是「$DB_MEM_LIMIT_MB」"
     DB_PROBE_HOST="$DB_HOST"; case "$DB_HOST" in 0.0.0.0|::|localhost) DB_PROBE_HOST=127.0.0.1 ;; esac
     DB_MANAGED=false
     if [[ "$DB_ENABLED" == true ]]; then case "$DB_HOST" in 127.*|localhost|0.0.0.0|::|::1) DB_MANAGED=true ;; esac; fi
@@ -189,7 +191,7 @@ load_config() {
     [[ -n "$RS_PLANT_UI_RAW" ]] && RS_PLANT_UI=$(resolve_path "$RS_PLANT_UI_RAW" "$ROOT")
     RS_CORS=$(cfg rs_server.cors_origins)
     RS_PLAT_URL=$(cfg rs_server.plat_url); RS_PLAT_UKEY=$(cfg rs_server.plat_ukey)
-    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
+    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_PORT=$(cfg rs_server.puhua_database_port); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
     RS_MYSQL_IP=$(cfg rs_server.mysql_ip); RS_MYSQL_PORT=$(cfg rs_server.mysql_port); RS_MYSQL_USER=$(cfg rs_server.mysql_user); RS_MYSQL_PASS=$(cfg rs_server.mysql_password)
     RS_URL="http://127.0.0.1:$RS_PORT"
     if [[ "$RS_ENABLED" == true ]]; then
@@ -381,6 +383,22 @@ toml_top_get() {
             if (v ~ /^"/) { v = substr(v, 2); sub(/".*$/, "", v) } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
             print v; exit } }' "$1"
 }
+# stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
+join_puhua_host_port() {
+    local ip="$1" port="$2" tail n
+    ip="$(printf '%s' "$ip" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    port="$(printf '%s' "$port" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$ip" ]] && return 0
+    [[ -z "$port" ]] && { printf '%s' "$ip"; return 0; }
+    tail="${ip##*:}"
+    if [[ "$ip" == *:* && "$tail" =~ ^[0-9]+$ ]]; then
+        n=$((10#$tail))
+        (( n >= 1 && n <= 65535 )) && { printf '%s' "$ip"; return 0; }
+    fi
+    printf '%s:%s' "$ip" "$port"
+}
+
 # 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插在第一个 [节] 前面。
 # kind：string / int / bool / array（array 的值是空格隔开的整数）。
 toml_top_set() {
@@ -547,7 +565,12 @@ prepare_rs_server_files() {
         toml_top_set "$RS_CONFIG" ip string "$RS_MYSQL_IP"
         toml_top_set "$RS_CONFIG" user string "$RS_MYSQL_USER"
         toml_top_set "$RS_CONFIG" password string "$RS_MYSQL_PASS"
-        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_IP"
+        if [[ -n "$RS_PUHUA_PORT" ]]; then
+            [[ "$RS_PUHUA_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$RS_PUHUA_PORT <= 65535 )) \
+                || die 2 "rs_server.puhua_database_port 必须是 1 到 65535 之间的整数（现在是「$RS_PUHUA_PORT」）"
+        fi
+        RS_PUHUA_CONN=$(join_puhua_host_port "$RS_PUHUA_IP" "$RS_PUHUA_PORT")
+        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_CONN"
         toml_top_set "$RS_CONFIG" puhua_database_user string "$RS_PUHUA_USER"
         toml_top_set "$RS_CONFIG" puhua_database_password string "$RS_PUHUA_PASS"
         toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"
@@ -772,7 +795,14 @@ service_spec() {
             SPEC_EXE="$DB_EXE"; SPEC_CWD=$(dirname "$DB_DATA_DIR")
             # 数据目录用相对写法（工作目录设成它的上一级），和 Windows 上的起法一样。
             SPEC_ARGS=(start --no-banner --bind "$DB_HOST:$DB_PORT" "rocksdb:$(basename "$DB_DATA_DIR")")
-            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0"); extra_env database.env
+            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0")
+            local db_item db_key db_val
+            # RocksDB Block Cache 1 GiB + 写缓冲 64 MiB × 4，合计约 1.3 GiB，装进 [database] memory_limit_mb
+            for db_item in SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824 SURREAL_ROCKSDB_WRITE_BUFFER_SIZE=67108864 SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER=4 SURREAL_ROCKSDB_MAX_OPEN_FILES=256 SURREAL_ROCKSDB_BACKGROUND_FLUSH=true; do
+                db_key="${db_item%%=*}"; db_val="${db_item#*=}"
+                if ! cfg_has "database.env.$db_key"; then SPEC_ENV+=("$db_key=$db_val"); fi
+            done
+            extra_env database.env
             if [[ "$secrets" == secrets ]]; then
                 local user pass
                 user=$(toml_top_get "$BACKEND_CONFIG" v_user); pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
@@ -782,7 +812,7 @@ service_spec() {
         backend)
             SPEC_EXE="$BACKEND_EXE"; SPEC_CWD="$BACKEND_WORK"; SPEC_ARGS=()
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
-                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=134217728" "RUST_BACKTRACE=1")
+                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
             backend_auto_mem_env
             extra_env backend.env ;;
@@ -799,6 +829,20 @@ service_spec() {
     esac
 }
 
+# 数据库的内存硬上限：能用 systemd-run --scope 就套一层 MemoryMax（scope 模式原地 exec，进程号不变），
+# 用不了就只提示、照常起。结果放在 MEM_LAUNCH 里，作为启动命令的前缀。
+mem_limit_launcher() {
+    MEM_LAUNCH=()
+    (( DB_MEM_LIMIT_MB > 0 )) || return 0
+    local user_flag=''; [[ "$(id -u)" -eq 0 ]] || user_flag='--user'
+    if command -v systemd-run >/dev/null 2>&1 && systemd-run $user_flag --scope -q -p MemoryMax=64M true </dev/null >/dev/null 2>&1; then
+        MEM_LAUNCH=(systemd-run $user_flag --scope -q -p "MemoryMax=${DB_MEM_LIMIT_MB}M" --)
+        say "  数据库内存上限 ${DB_MEM_LIMIT_MB} MB（systemd scope MemoryMax）"
+    else
+        say "  ⚠ 这台机器用不了 systemd-run --scope，数据库不设内存硬上限（只靠 RocksDB 缓存参数）；不要这句提示就在 [database] 写 memory_limit_mb = 0"
+    fi
+}
+
 # 起一个服务。setsid 让它脱离当前终端会话（关终端、断开 ssh 都不带走它）；sh 把自己的进程号写进 pid 文件、
 # 把输入输出接好，然后原地换成服务本身，所以那个进程号就是服务的进程号。
 start_service() {
@@ -807,12 +851,13 @@ start_service() {
     [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
     local pid_file="$RUN_DIR/$name.spawn.pid"; rm -f "$pid_file"
+    MEM_LAUNCH=(); [[ "$name" == database ]] && mem_limit_launcher
     # 子 shell 里一路 exec 下去，不留下等着的 bash；输入输出都接到别处，锁文件（9 号）先关掉——
     # 否则服务会一直拿着入口的输出管道和这把锁，调用方读不到结束，下一条 stack 命令也拿不到锁。
     (
         cd "$SPEC_CWD" || exit 1
         exec 9>&-
-        exec env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
+        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
     ) &
     local pid='' waited=0
     while (( waited < 150 )); do pid=$(cat "$pid_file" 2>/dev/null || true); [[ -n "$pid" ]] && break; sleep 0.1; waited=$(( waited + 1 )); done
@@ -1200,11 +1245,8 @@ def text: if . == null then "" else tostring end;
     | (.initialization.model_ready == true) as $model_ready
     | (.initialization.status | text) as $init_status
     | (.initialization.startup_reconcile_pending == true) as $startup_reconcile
-    | ($sv.upgrade.state? | text) as $upg_state
     | ("库里的版本记录：" + (if $stored == null then "还没有" else ($stored | tostring) end) + "；程序要的：\($expected)") as $txt
     | (if $caught then "ok"
-       elif $upg_state == "running" then "upgrading"
-       elif $upg_state == "failed" then "upgrade-failed"
        elif $stored == null then
          if $model_ready then "no-record"
          elif ($init_status == "" or $init_status == "discovering" or $startup_reconcile) then "starting"
@@ -1222,15 +1264,19 @@ storage_version_kind() {
     parsed=$(printf '%s' "$health" | "$JQ" -c "$STORAGE_VER_JQ" 2>/dev/null) || return 0
     SV_KIND=$(json_get "$parsed" '.kind'); SV_CAUGHT_UP=$(json_get "$parsed" '.caught_up | tostring')
     SV_TEXT=$(json_get "$parsed" '.text'); SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
-    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup && "$SV_KIND" != upgrading && "$SV_KIND" != upgrade-failed ]]; then
-        if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
-            local why="${R_REASON:-没有给出原因}"
-            SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
-        elif [[ "$R_EXPLICIT_LOADING" == true && "$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')" == '' ]]; then
-            local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
-            SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup ]]; then
+        local stored_val
+        stored_val=$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')
+        if [[ -z "$stored_val" ]]; then
+            if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
+                local why="${R_REASON:-没有给出原因}"
+                SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
+            elif [[ "$R_EXPLICIT_LOADING" == true ]]; then
+                local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
+                SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+            fi
         fi
     fi
     return 0
@@ -1463,7 +1509,7 @@ wait_storage_version() {
         SV_WAITED=$(( SECONDS - started ))
         local waitable=false
         case "$SV_KIND" in
-            starting|room-loading|upgrading|unknown) waitable=true ;;
+            starting|room-loading|unknown) waitable=true ;;
             awaiting-model) backend_busy; [[ "$BUSY_KNOWN" == true && -n "$BUSY_REASONS" ]] && waitable=true ;;
         esac
         [[ "$waitable" != true ]] && return 0
@@ -1518,7 +1564,7 @@ cmd_up() {
                     if [[ "$SV_KIND" != ok ]]; then
                         local wnote=''; (( SV_WAITED >= 1 )) && wnote="等了 $SV_WAITED 秒，"
                         say "  先不起 rs-server：${wnote}后端的库版本还没对上（$SV_TEXT）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
-                        [[ "$SV_KIND" == awaiting-model ]] && say '  下一步：先初始化至少一个设计库（./stack.sh init <库号> 或在界面初始化），做完再运行 ./stack.sh up 即可补起 rs-server。'
+                        say '  下一步：启动仅做数据库版本兼容性检查（统一以 aios_core 为准），不触发升级；请确认 aios-database、rs-server 与数据库版本一致，或备份旧库目录后重起新库。'
                         rs_deferred=true; rs_up=false
                         continue
                     fi

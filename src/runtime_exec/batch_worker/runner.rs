@@ -54,7 +54,7 @@ pub struct DataBatchTaskResult {
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
-    pub room_recompute: Option<crate::fast_model::room_sync::room_recompute::RoomRecomputeRequest>,
+    pub room_recompute: Option<crate::room::recompute::RoomRecomputeRequest>,
     /// 模型半边开工前对齐（ADR-073 D12）**之后**记下的常驻房间代号——整库重排的 ModelOnly 收尾盖
     /// `model_room_generation` 时拿它与此刻比（审核 P2-3）：不等 = 任务中途换过代，各批根的边不是同一代
     /// 算的，那一格 `Untouched`。只有 ModelOnly 执行体填；取不到（开关关 / `Blocked`）是 `None`。不进回执。
@@ -64,7 +64,7 @@ pub struct DataBatchTaskResult {
     /// 更新的计算器也诚实）。开关关 / 冻不出 / 模型半边没跑是 `None`——定向那一档随之定不了、退整库。不进回执。
     #[serde(skip)]
     pub room_calculator:
-        Option<std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        Option<std::sync::Arc<crate::room::model::MemoryRoomCalculator>>,
     /// 本任务消费了持久化跨库交接表（`cross_db_handoff:{dbnum}`）的这一代；任务落盘并收尾成功后按
     /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
     #[serde(skip)]
@@ -124,6 +124,11 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
     }
     loop {
         beat();
+        // 空库早期写版本瞬态失败时不受 idle_round_open（暂停 / 未上弦 / panic 停跑）阻断，每轮直接重试补写。
+        if crate::store_ops::storage_version_reconcile::is_fresh_database() {
+            let _ = crate::store_ops::storage_version_reconcile::write_version_if_fresh_database()
+                .await;
+        }
         let ran = drain_queue_until_empty(&mgr).await;
         if ran > 0 {
             increment.clear_idle_panic_streak();
@@ -800,21 +805,18 @@ pub(crate) async fn run_one_batch(
     }
     // 紧跟完成行：人在控制台上找的锚点是「执行完毕 … 状态=failed」，原因就该
     if matches!(state, TaskState::Failed | TaskState::Partial) {
-        let batch_message = result
-            .batch
-            .as_ref()
-            .and_then(|batch| batch.message.as_deref());
+        let batch = result.batch.as_ref();
         for line in render_failure_reason_lines(
             job.dbnum,
             &task_id,
-            batch_message,
+            batch,
             &result.units,
             &result.warnings,
         ) {
             println!("{line}");
         }
         // 控制台那份会被下一轮冷启动的阶段日志冲掉，回执活不过重启。同一句话
-        let (reason, reason_from) = failure_reason(batch_message, &result.units, &result.warnings);
+        let (reason, reason_from) = failure_reason(batch, &result.units, &result.warnings);
         let entry = registry.get(&task_id);
         let died_at = entry.as_ref().and_then(|entry| entry.current_stage.clone());
         let (steps, steps_dropped) = entry

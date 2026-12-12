@@ -42,7 +42,7 @@ pub struct DbOptionExt {
     pub append_delivery_unit_types: Option<Vec<String>>,
 
     /// 名称口径（ADR-098）的自动命名前缀：名称以其中之一开头的不算真实名字。`{n}` 匹配一个或多个数字，
-    /// [`crate::fast_model::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
+    /// [`crate::history::name_diff::DEFAULT_AUTO_NAME_PREFIXES`]（`/Copy-of-`、`/Copy-({n})-of-`）。
     #[serde(default)]
     pub name_keyed_auto_name_prefixes: Option<Vec<String>>,
 
@@ -151,6 +151,9 @@ pub struct DbOptionExt {
     /// 生成用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 200,000；0 = 不限）。详见 [`model_element_cache_max_entries`]。
     #[serde(default)]
     pub model_element_cache_max_entries: Option<usize>,
+    /// 共享读视图与版本检查用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 50,000；0 = 不限）。详见 [`mdb_read_cache_max_entries`]。
+    #[serde(default)]
+    pub mdb_read_cache_max_entries: Option<usize>,
     /// 生成输入缓存最多同时留多少个库的 `GenerationInput`（没写 = 0 = 不限）。详见 [`model_generation_input_max_dbnums`]。
     #[serde(default)]
     pub model_generation_input_max_dbnums: Option<usize>,
@@ -257,6 +260,11 @@ pub struct DbOptionExt {
     /// （`ResolvedMember::Rule`，`via` 是 `null`）。显式 `false` 或环境变量
     #[serde(default)]
     pub group_scosel: Option<bool>,
+
+    /// 房间计算复核（**默认关**）：开了以后每批生成完用同一台冻结的房间计算器跑独立判定器，
+    /// 对不上的地方记进进程内复核账，部署面板「房间 · 计算复核」读它。详见 [`room_audit`]。
+    #[serde(default)]
+    pub room_audit: Option<bool>,
 
     /// `[review_auth]`：三维校审接口的 JWT 鉴权。详见 [`ReviewAuthSection`]。
     #[serde(default)]
@@ -512,6 +520,7 @@ impl From<DbOption> for DbOptionExt {
             model_memory_slice_elements: None,
             model_overlay_max_roots: None,
             model_element_cache_max_entries: None,
+            mdb_read_cache_max_entries: None,
             model_generation_input_max_dbnums: None,
             model_historical_snapshots_max: None,
             model_whole_library_retry_limit: None,
@@ -540,6 +549,7 @@ impl From<DbOption> for DbOptionExt {
             model_cable_endpoint_cascade: None,
             model_design_reference_cascade: None,
             group_scosel: None,
+            room_audit: None,
             review_auth: None,
             platform_auth: None,
             review_attachments: None,
@@ -630,6 +640,8 @@ struct DbOptionExtFields {
     #[serde(default)]
     model_element_cache_max_entries: Option<usize>,
     #[serde(default)]
+    mdb_read_cache_max_entries: Option<usize>,
+    #[serde(default)]
     model_generation_input_max_dbnums: Option<usize>,
     #[serde(default)]
     model_historical_snapshots_max: Option<usize>,
@@ -684,6 +696,8 @@ struct DbOptionExtFields {
     model_design_reference_cascade: Option<bool>,
     #[serde(default)]
     group_scosel: Option<bool>,
+    #[serde(default)]
+    room_audit: Option<bool>,
     #[serde(default)]
     review_auth: Option<ReviewAuthSection>,
     #[serde(default)]
@@ -927,6 +941,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_memory_slice_elements: ext.model_memory_slice_elements,
         model_overlay_max_roots: ext.model_overlay_max_roots,
         model_element_cache_max_entries: ext.model_element_cache_max_entries,
+        mdb_read_cache_max_entries: ext.mdb_read_cache_max_entries,
         model_generation_input_max_dbnums: ext.model_generation_input_max_dbnums,
         model_historical_snapshots_max: ext.model_historical_snapshots_max,
         model_whole_library_retry_limit: ext.model_whole_library_retry_limit,
@@ -955,6 +970,7 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_cable_endpoint_cascade: ext.model_cable_endpoint_cascade,
         model_design_reference_cascade: ext.model_design_reference_cascade,
         group_scosel: ext.group_scosel,
+        room_audit: ext.room_audit,
         review_auth: ext.review_auth.clone(),
         platform_auth: ext.platform_auth.clone(),
         review_attachments: ext.review_attachments.clone(),
@@ -1026,6 +1042,8 @@ pub fn model_memory_slice_elements() -> usize {
 pub const MODEL_OVERLAY_MAX_ROOTS_ENV: &str = "AIOS_MODEL_OVERLAY_MAX_ROOTS";
 /// 环境变量名：一次性覆盖 [`model_element_cache_max_entries`]，不必改配置文件。
 pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV: &str = "AIOS_MODEL_ELEMENT_CACHE_MAX_ENTRIES";
+/// 环境变量名：一次性覆盖 [`mdb_read_cache_max_entries`]，不必改配置文件。
+pub const MDB_READ_CACHE_MAX_ENTRIES_ENV: &str = "AIOS_MDB_READ_CACHE_MAX_ENTRIES";
 /// 环境变量名：一次性覆盖 [`model_generation_input_max_dbnums`]，不必改配置文件。
 pub const MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV: &str = "AIOS_MODEL_GENERATION_INPUT_MAX_DBNUMS";
 /// 环境变量名：一次性覆盖 [`model_historical_snapshots_max`]，不必改配置文件。
@@ -1039,6 +1057,8 @@ pub const MODEL_OVERLAY_MAX_ROOTS_DEFAULT: usize = 50_000;
 /// 每份 `DbSet` **3.6–4.7 KB / 元素**（7997 176,982 条 643.8 MB、1112 30,967 条 121.8 MB、8000 11,674 条 54.9 MB），
 /// 200,000 条 ≈ 0.7–0.95 GB / 库；样例里最大的 7997 整库一遍只装到 177k，默认值下一遍生成不会清一次，
 pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT: usize = 200_000;
+/// [`mdb_read_cache_max_entries`] 没写时的默认值：50,000 条，防止共享读视图与版本检查缓存无界膨胀。
+pub const MDB_READ_CACHE_MAX_ENTRIES_DEFAULT: usize = 50_000;
 /// [`model_generation_input_max_dbnums`] 没写时的默认值：**0 = 不限**（ADR-084 D3，2026-09-22）。
 /// 与 ADR-082 D5 同一条路——先只加能力、行为一个字不变，真机量过「每窗重开一份 `GenerationInput` 的代价」
 /// （两库交替窗 × 上限 1）再定数字；候选 2–4（一个长驻实例通常同时活跃的 DESI 库数）。
@@ -1076,7 +1096,19 @@ pub fn model_element_cache_max_entries() -> usize {
     )
 }
 
-/// 生成输入缓存（`e3d_model_service::GENERATION_INPUT_CACHE`）最多同时留多少个**库**的 `GenerationInput`
+/// 共享读视图与版本检查用 `DbSet` 的池级元素缓存最多装多少个**元素**
+/// （`DbOption.toml` 的 `mdb_read_cache_max_entries`，环境变量 [`MDB_READ_CACHE_MAX_ENTRIES_ENV`] 压过；0 = 不限）。
+pub fn mdb_read_cache_max_entries() -> usize {
+    effective_count_limit(
+        std::env::var(MDB_READ_CACHE_MAX_ENTRIES_ENV)
+            .ok()
+            .as_deref(),
+        load_ext_fields().mdb_read_cache_max_entries,
+        MDB_READ_CACHE_MAX_ENTRIES_DEFAULT,
+    )
+}
+
+/// 生成输入缓存（`model::service::GENERATION_INPUT_CACHE`）最多同时留多少个**库**的 `GenerationInput`
 /// （`DbOption.toml` 的 `model_generation_input_max_dbnums`，环境变量 [`MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV`]
 /// 每份 `GenerationInput` = 一份 `DbSet`（MDB 全部 DESI 文件都开着 + 池级元素缓存，≤ `model_element_cache_max_entries`
 /// N 个 DESI 库就留 N 份——ADR-082 D4 管住了单份的元素数，管不住这一维。设了上限之后按**最近一次生成用到**的先后
@@ -2075,7 +2107,7 @@ pub const ROOM_MEMBERSHIP_ENV: &str = "AIOS_ROOM_MEMBERSHIP";
 /// 本进程算不算房间归属（ADR-073 D1 的逐根房间归属）。
 /// **2026-10-23 起不再是开关**：只要这个进程算得了房间（[`room_membership_capable`]：编译进了
 /// `project_hd` / `project_hh`）就恒开——一个生成根算完几何，紧接着用常驻房间模型里的面板做点包含
-/// [`crate::fast_model::model_db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
+/// [`crate::model::db_adapter::frozen_room_calculator`]。输入不全（缺 DESI 文件、面板缺几何）
 /// 算不了的进程（编译时没有 `project_hd` / `project_hh` 特性，或本站点在 `DbOption.toml` 里写了
 /// `room_enabled = false`，见 [`room_enabled_configured`]）根本不建常驻房间模型（没编特性记 `Unsupported`，
 /// 返回 `false`：`frozen_room_calculator` 给 `Ok(None)`，模型根照常落库、`model_sesno` 照常前移，只是不写
@@ -2089,7 +2121,7 @@ pub fn room_membership() -> bool {
     room_membership_capable()
 }
 
-/// 编译时有没有房间层级特性（`project_hd` / `project_hh`，与 `room_topology::RoomHierarchy::configured`
+/// 编译时有没有房间层级特性（`project_hd` / `project_hh`，与 `room::topology::RoomHierarchy::configured`
 /// 同一对）。
 const ROOM_HIERARCHY_COMPILED: bool = cfg!(any(feature = "project_hd", feature = "project_hh"));
 
@@ -2373,7 +2405,7 @@ pub const MODEL_REBUILD_ON_GENERATOR_CHANGE_ENV: &str = "AIOS_MODEL_REBUILD_ON_G
 /// 2026-10-27）。
 /// 开着时启动复核（`startup_reconcile`）与 `update/execute`（`generator_reconcile::reconcile_generator_now`）把水位行的
 /// 库级生成器落款（`dbnum_watermark.model_generator`，任务收尾随 `model_sesno` 同盖）与本进程的生成器指纹
-/// （`fast_model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
+/// （`model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
 /// 落款）的 DESI 库各排一条 `ModelOnly` 起点 0——与 `POST /api/v1/dbnums/{dbnum}/model/rebuild` 同一条任务，由 worker
 /// 照常跑。关着时只在 `/health` 点名（`initialization.startup.reconcile.generator_stale_dbnums`、
 /// `generator_reconcile.stale`），重算仍靠人手打 rebuild。第一次带着这条上线会把每个盖过模型水位的库都排一遍：
@@ -2538,6 +2570,20 @@ pub fn group_scosel() -> bool {
         load_ext_fields().group_scosel,
         std::env::var(GROUP_SCOSEL_ENV).ok().as_deref(),
     )
+}
+
+/// 环境变量名：覆盖 [`room_audit`]，不必改配置文件。
+pub const ROOM_AUDIT_ENV: &str = "AIOS_ROOM_AUDIT";
+
+/// 房间计算复核开不开（`DbOption.toml` 的 `room_audit`，**默认关**；环境变量 [`ROOM_AUDIT_ENV`] 压过配置）。
+/// 开着时每批生成完把这批构件交给 [`crate::room::audit_ledger`] 在后台复核，只读、不改边、不影响生成成败；
+/// 进程算不了房间（[`room_membership`] 为假）时一律当关。改了要重启后端才生效。
+pub fn room_audit() -> bool {
+    room_membership()
+        && effective_default_off_switch(
+            load_ext_fields().room_audit,
+            std::env::var(ROOM_AUDIT_ENV).ok().as_deref(),
+        )
 }
 
 /// 环境变量名：一次性关掉 [`model_element_cache`]，不必改配置文件。

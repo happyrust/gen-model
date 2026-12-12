@@ -133,8 +133,11 @@ pub struct RsServerConfigSummary {
     pub plat_url: String,
     #[serde(default)]
     pub plat_ukey_set: bool,
+    /// 普华材料库地址（只填主机名或 IP，端口在 `puhua_database_port`）
     #[serde(default)]
     pub puhua_database_ip: String,
+    #[serde(default)]
+    pub puhua_database_port: String,
     #[serde(default)]
     pub puhua_database_user: String,
     #[serde(default)]
@@ -618,6 +621,114 @@ pub struct AuthMeResponse {
 pub struct ChangePasswordRequest {
     pub current_password: String,
     pub new_password: String,
+}
+
+/// 能力标识：`POST /v1/config/apply` 按变更影响面热更新配置与单服务选择性重启。
+pub const CAP_CONFIG_APPLY: &str = "config.apply.v1";
+
+/// `POST /v1/config/apply` 中的工程参数补丁（只传需改或当前表单的值）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectPatch {
+    pub e3d_root: Option<String>,
+    pub name: Option<String>,
+    pub dir: Option<String>,
+    pub code: Option<String>,
+    pub mdb: Option<String>,
+    pub e3d_version: Option<String>,
+}
+
+/// `POST /v1/config/apply` 中的房间规则补丁。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoomsRulePatch {
+    pub enabled: Option<bool>,
+    pub key_words: Option<Vec<String>>,
+    pub room_noun: Option<String>,
+    pub panel_depth: Option<u32>,
+    pub extract_rule: Option<String>,
+    pub name_rule: Option<String>,
+}
+
+/// `POST /v1/config/apply` 的请求体：可只传某服务分组的字段，代理按实际变化推导受影响服务并选择性重启。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyRequest {
+    pub database: Option<u16>,
+    pub backend: Option<u16>,
+    pub rs_server: Option<u16>,
+    pub frontend: Option<u16>,
+    pub loopback_only: Option<bool>,
+    pub database_host: Option<String>,
+    pub database_user: Option<String>,
+    pub database_password: Option<String>,
+    pub rs_plat_url: Option<String>,
+    pub rs_plat_ukey: Option<String>,
+    pub rs_puhua_database_ip: Option<String>,
+    pub rs_puhua_database_port: Option<String>,
+    pub rs_puhua_database_user: Option<String>,
+    pub rs_puhua_database_password: Option<String>,
+    pub rs_mysql_ip: Option<String>,
+    pub rs_mysql_port: Option<String>,
+    pub rs_mysql_user: Option<String>,
+    pub rs_mysql_password: Option<String>,
+    pub project: Option<ProjectPatch>,
+    pub rooms: Option<RoomsRulePatch>,
+    pub dry_run: bool,
+    pub confirm: bool,
+    pub force: bool,
+    pub note: String,
+}
+
+/// 一项实际发生变化的设置（不含密钥明文）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigFieldChange {
+    pub key: String,
+    pub label: String,
+    pub group: String,
+}
+
+/// `POST /v1/config/apply` 的执行方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConfigApplyMode {
+    #[default]
+    NoChange,
+    Hot,
+    SavedStopped,
+    SelectiveRestart,
+    #[serde(other)]
+    Unknown,
+}
+
+/// 变更影响面与重启计划（`dry_run` 与执行结果共用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyPlan {
+    pub changed_fields: Vec<ConfigFieldChange>,
+    pub affected_services: Vec<SvcName>,
+    pub restart_services: Vec<SvcName>,
+    pub unaffected_running: Vec<SvcName>,
+    pub rooms_hot_update: bool,
+    pub needs_confirm: bool,
+    pub summary: String,
+}
+
+/// `POST /v1/config/apply` 的应答。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigApplyResponse {
+    pub schema: u32,
+    pub agent_version: String,
+    pub ok: bool,
+    pub mode: ConfigApplyMode,
+    pub dry_run: bool,
+    pub plan: ConfigApplyPlan,
+    pub rooms_applied_live: bool,
+    pub job_id: Option<u64>,
+    pub job: Option<crate::jobs::JobInfo>,
+    pub message: String,
 }
 
 /// `ErrorBody::error` 的取值。

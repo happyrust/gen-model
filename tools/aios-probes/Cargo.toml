@@ -23,6 +23,7 @@ required-features = ["rvm_verify"]
 aios-database = { path = "../.." }
 aios-e3d-record = { path = "../../crates/aios-e3d-record" }
 aios-increment = { path = "../../crates/aios-increment" }
+aios-rvm-check = { path = "../../crates/aios-rvm-check" }
 aios_core = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }

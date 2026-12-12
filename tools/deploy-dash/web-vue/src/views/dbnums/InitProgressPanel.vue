@@ -2,6 +2,7 @@
 // 「设计库」页顶部内嵌的一键初始化进度与错误账本面板（与「增量任务」页联动）。
 import { computed, onUnmounted, ref, watch } from 'vue';
 import { fmtSpan, parseTs, srvNow } from '../../domain/core.js';
+import { canOpenFailureHex } from '../../domain/status.js';
 import {
   initOutcomeMeta,
   initStageLabel,
@@ -265,7 +266,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
               </td>
               <td>
                 <button
-                  v-if="isInitIssueState(e.state)"
+                  v-if="isInitIssueState(e.state) && canOpenFailureHex(e.dbnum, e.error)"
                   type="button"
                   class="link-btn"
                   @click="openRowHex(e)"

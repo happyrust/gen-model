@@ -18,6 +18,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
+use crate::runtime_exec::batch_failure_log::REASON_FROM_UNITS;
 use crate::runtime_exec::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, FrozenBatch, IncrementHost, PhaseBlocker, TracePoint,
 };
@@ -468,7 +469,7 @@ pub(crate) async fn execute_frozen_batch(
             result.batch.as_ref(),
             &result.units,
         )
-        && let Err(error) = crate::fast_model::cross_db_handoff::clear_pending_up_to_on(
+        && let Err(error) = crate::model::cross_db_handoff::clear_pending_up_to_on(
             env.db,
             job.dbnum,
             consumed_generation,
@@ -481,7 +482,7 @@ pub(crate) async fn execute_frozen_batch(
         ));
     }
     if job.db_type.eq_ignore_ascii_case("DESI") {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
     result
 }
@@ -533,7 +534,7 @@ pub(crate) fn generated_roots(units: &[ModelUnitResult]) -> Vec<e3d_io::refno::R
     units
         .iter()
         .filter(|unit| unit.status == UnitGenStatus::Generated)
-        .filter_map(|unit| crate::fast_model::e3d_model_service::parse_refno(&unit.root_refno).ok())
+        .filter_map(|unit| crate::model::service::parse_refno(&unit.root_refno).ok())
         .collect()
 }
 
@@ -542,11 +543,11 @@ pub(crate) async fn await_units_durable(
     registry: &'static TaskRegistry,
     job: &FrozenBatch,
     units: &[ModelUnitResult],
-) -> crate::fast_model::model_write_behind::RootsFlushOutcome {
+) -> crate::model::write_behind::RootsFlushOutcome {
     let roots = generated_roots(units);
     let dbnum = job.dbnum;
     let task_id = job.task_id.as_str();
-    crate::fast_model::model_write_behind::await_roots_durable_with_progress(
+    crate::model::write_behind::await_roots_durable_with_progress(
         dbnum,
         &roots,
         DURABLE_FLUSH_BUDGET,
@@ -621,7 +622,7 @@ pub(crate) async fn refresh_equip_derived(
     job: &FrozenBatch,
     result: &mut DataBatchTaskResult,
 ) {
-    use crate::fast_model::cal_model::equip_model;
+    use crate::spatial::cal_model::equip_model;
 
     let roots = result
         .units
@@ -733,7 +734,7 @@ pub(crate) fn equip_derived_budget() -> Duration {
     crate::runtime_exec::model_refresh::test_hook_var("AIOS_TEST_EQUIP_DERIVED_BUDGET_MS")
         .and_then(|millis| millis.trim().parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(crate::fast_model::cal_model::equip_model::EQUIP_DERIVED_BUDGET)
+        .unwrap_or(crate::spatial::cal_model::equip_model::EQUIP_DERIVED_BUDGET)
 }
 
 /// 测试钩：`AIOS_TEST_DELAY_EQUIP_DERIVED="<dbnum>:<ms>"`（或 `"*:<ms>"`）——设备派生量这一段开头睡 `<ms>` 毫秒，
@@ -764,7 +765,7 @@ pub(crate) async fn delay_before_equip_derived(dbnum: u32) {
 /// `applied_sesno` 早已同步落库、模型行按根幂等、没 ACK 的根账本上不是 `Generated`——收标记不会掩盖
 pub(crate) async fn abandon_undurable_roots(
     dbnum: u32,
-    flush: &crate::fast_model::model_write_behind::RootsFlushOutcome,
+    flush: &crate::model::write_behind::RootsFlushOutcome,
     result: &mut DataBatchTaskResult,
 ) {
     let verdicts = flush_verdicts(flush);
@@ -772,8 +773,8 @@ pub(crate) async fn abandon_undurable_roots(
         .iter()
         .map(|(root, _, _)| *root)
         .collect::<Vec<_>>();
-    crate::fast_model::model_write_behind::abandon_roots(dbnum, &roots);
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    crate::model::write_behind::abandon_roots(dbnum, &roots);
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     for root in &roots {
         store.drop_cached_root(*root);
     }
@@ -852,10 +853,10 @@ pub(crate) enum RoomRecomputeVerdict {
     /// 水位可盖，`model_room_generation` 可盖成**这一代**——载荷就是重算那台计算器的 `resident_generation()`，
     WholeLibrary(String),
     /// 定向（反向传播，ADR-073 D13 反查，2026-09-17）：这一次换代的面板变化就是本库的全部欠账
-    /// （`room_recompute::scope_for_task`），反查命中的每一根都算齐了、面板级处置也写了——库上每条边都与这一代
+    /// （`room::recompute::scope_for_task`），反查命中的每一根都算齐了、面板级处置也写了——库上每条边都与这一代
     Targeted(String),
     /// 算齐了、但说不了「整库」：`DbSet@T` 的根清单枚举不出来（覆盖面未知，只算了投影里的根——不在投影里的
-    /// 说话，正是 D14 要挡的事。电平型触发（`room_recompute::library_alignment_owed`）按库上的事实在下一个
+    /// 说话，正是 D14 要挡的事。电平型触发（`room::recompute::library_alignment_owed`）按库上的事实在下一个
     PartialCoverage,
     /// 开关关着：没有房间可算，如实记一句；那一格由收尾的 `Cleared` 处置。
     Disabled,
@@ -878,7 +879,7 @@ impl RoomRecomputeVerdict {
     }
 }
 
-use crate::fast_model::room_sync::room_recompute::{
+use crate::room::recompute::{
     room_recompute_uncovered, split_stuck_by_ancestry, split_unresolved_by_existence,
 };
 
@@ -888,14 +889,14 @@ pub(crate) async fn library_generation_roots(
     dbnum: u32,
     target_sesno: i32,
 ) -> anyhow::Result<Vec<e3d_io::refno::RefNo>> {
-    crate::fast_model::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
+    crate::model::window_root_plan::library_target_roots(dbnum, target_sesno.max(0) as u32)
         .await
 }
 
 /// 整库房间边重算（`RoomOnly`，d-819 / ADR-073 D13）的执行体那一步：冻一台计算器，先枚举本库 `DbSet@T`
 /// **不在投影里**的根按库上读回的几何（U1 第二半）重算归属、重写两张边（[`recompute_dbnum_room_edges`]），
 /// （`Ok(None)`）= 没有房间可算，如实记一句；计算器冻不出（`Blocked`）= 本库这一版的房间算不了，`Failed`。
-/// [`recompute_dbnum_room_edges`]: crate::fast_model::model_db_adapter::recompute_dbnum_room_edges
+/// [`recompute_dbnum_room_edges`]: crate::model::db_adapter::recompute_dbnum_room_edges
 pub(crate) async fn run_room_only_recompute(
     env: TaskEnv<'_>,
     job: &FrozenBatch,
@@ -903,7 +904,7 @@ pub(crate) async fn run_room_only_recompute(
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> RoomRecomputeVerdict {
-    use crate::fast_model::room_edge_recompute::{
+    use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
     let dbnum = job.dbnum;
@@ -934,7 +935,7 @@ pub(crate) async fn run_room_only_recompute(
             None
         }
     };
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     match recompute_dbnum_room_edges(
         env.persist,
         store,
@@ -1055,12 +1056,12 @@ pub(crate) fn settle_room_recompute_failures(
 pub(crate) async fn run_room_recompute(
     env: TaskEnv<'_>,
     job: &FrozenBatch,
-    request: &crate::fast_model::room_sync::room_recompute::RoomRecomputeRequest,
-    task_rooms: Option<&std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    request: &crate::room::recompute::RoomRecomputeRequest,
+    task_rooms: Option<&std::sync::Arc<crate::room::model::MemoryRoomCalculator>>,
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> RoomRecomputeVerdict {
-    use crate::fast_model::room_sync::room_recompute::RoomRecomputeScope;
+    use crate::room::recompute::RoomRecomputeScope;
     let verdict = match &request.scope {
         RoomRecomputeScope::WholeLibrary => {
             run_room_only_recompute(env, job, &request.reason, result, target_sesno).await
@@ -1108,7 +1109,7 @@ pub(crate) async fn run_room_recompute(
     match (&verdict, &request.scope) {
         (RoomRecomputeVerdict::Targeted(_), RoomRecomputeScope::Targeted { parked, .. }) => {
             let (consumed, left) =
-                crate::fast_model::room_sync::room_reverse::clear_consumed(job.dbnum, parked);
+                crate::room::reverse::clear_consumed(job.dbnum, parked);
             if consumed > 0 || left > 0 {
                 println!(
                     "dbnum={} 定向房间重算成功，槽里消费过的 {consumed} 段停放物清掉，任务期间新停进来的 {left} 段留给下一个任务",
@@ -1117,7 +1118,7 @@ pub(crate) async fn run_room_recompute(
             }
         }
         (RoomRecomputeVerdict::WholeLibrary(_) | RoomRecomputeVerdict::Targeted(_), _) => {
-            let cleared = crate::fast_model::room_sync::room_reverse::clear(job.dbnum);
+            let cleared = crate::room::reverse::clear(job.dbnum);
             if cleared > 0 {
                 println!(
                     "dbnum={} 整库房间重算成功，槽里 {cleared} 段停放物已被覆盖，清掉",
@@ -1131,29 +1132,29 @@ pub(crate) async fn run_room_recompute(
 }
 
 /// 定向房间重算（反向传播，ADR-073 D13 反查，2026-09-17）：准入链上每一段换代的面板变化 → 各反查一次命中的根
-/// （`room_reverse::affected_roots`；段来自换代段账本，本任务自己那一次重建的、别处重建时记的都算，M1 2026-09-19），
-/// 加上别的库停放给本库的元素折成的根（`room_reverse::fold_parked`，U3 b 档），再加上准入时点名的、投影里 ACK 房间代号不在
+/// （`room::reverse::affected_roots`；段来自换代段账本，本任务自己那一次重建的、别处重建时记的都算，M1 2026-09-19），
+/// 加上别的库停放给本库的元素折成的根（`room::reverse::fold_parked`，U3 b 档），再加上准入时点名的、投影里 ACK 房间代号不在
 /// 链上的根（`stale_roots`，F3 2026-09-19：库上盖章之后中间那一代生成的，链说不了它那一代与链的差；库上已与常驻同代时链长 0、
 /// （`RootScope::Targeted`：各段的面板级语句按链序拼、末尾补要反查的面板自己的 `room_panel_relate`（F2），整串作
 /// 写过，面板级语句天然跨库）。回 `None` = 这一路定不了、调用方退整库：树不就绪、`DbSet@T` 的根清单枚举不出来
-/// （`room_reverse::park_foreign_hits`）——按段停，别的库从它库上那一代起才接得上；由那个库的下一个任务消费；
+/// （`room::reverse::park_foreign_hits`）——按段停，别的库从它库上那一代起才接得上；由那个库的下一个任务消费；
 /// （`run_room_recompute`），按结论。
 /// **计算器是本任务开工冻的那台**（`rooms`，一任务一台；H1 2026-09-19），不在收尾新冻：scope 是按它的代号定的
 /// （`RoomRecomputeScope::targeted_generation`）——与它的代号不等就不是同一段欠账（对齐、冻、读数之间被 `/model/ensure`
-/// 各段都反查过、没命中就是边没变——与库上那一格说的是同一句话，`model_db_adapter::align_room_acks_along_chain` 把它们的代号
+/// 各段都反查过、没命中就是边没变——与库上那一格说的是同一句话，`model::db_adapter::align_room_acks_along_chain` 把它们的代号
 pub(crate) async fn run_targeted_room_recompute(
     env: TaskEnv<'_>,
     job: &FrozenBatch,
     reason: &str,
-    swaps: &[crate::fast_model::room_sync::room_recompute::PanelSwap],
-    parked: &[crate::fast_model::room_sync::room_reverse::RoomRoots],
+    swaps: &[crate::room::recompute::PanelSwap],
+    parked: &[crate::room::reverse::RoomRoots],
     stale_roots: &[e3d_io::refno::RefNo],
     expected_generation: Option<&str>,
-    rooms: &std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: &std::sync::Arc<crate::room::model::MemoryRoomCalculator>,
     result: &mut DataBatchTaskResult,
     target_sesno: i32,
 ) -> Option<RoomRecomputeVerdict> {
-    use crate::fast_model::room_sync::room_recompute::{
+    use crate::room::recompute::{
         TargetedRecomputeOutcome, recompute_targeted_for_library,
     };
     let dbnum = job.dbnum;
@@ -1199,7 +1200,7 @@ pub(crate) async fn run_targeted_room_recompute(
 
 /// 把栅栏的判决摊平成 `(根, blocked | exhausted, 原因)`。
 pub(crate) fn flush_verdicts(
-    flush: &crate::fast_model::model_write_behind::RootsFlushOutcome,
+    flush: &crate::model::write_behind::RootsFlushOutcome,
 ) -> Vec<(e3d_io::refno::RefNo, &'static str, String)> {
     flush
         .blocked
@@ -1225,7 +1226,7 @@ pub(crate) fn mark_units_undurable(
         if unit.status != UnitGenStatus::Generated {
             continue;
         }
-        let Ok(root) = crate::fast_model::e3d_model_service::parse_refno(&unit.root_refno) else {
+        let Ok(root) = crate::model::service::parse_refno(&unit.root_refno) else {
             continue;
         };
         let Some((_, kind, error)) = verdicts.iter().find(|(candidate, _, _)| *candidate == root)
@@ -1242,7 +1243,7 @@ pub(crate) fn mark_units_undurable(
 
 /// 收尾那一笔的模型半边：一根都没放弃才盖 `model_sesno`；`dead_roots` 只数判死的（确定性失败），
 pub(crate) fn model_outcome_of(
-    flush: &crate::fast_model::model_write_behind::RootsFlushOutcome,
+    flush: &crate::model::write_behind::RootsFlushOutcome,
     catalogue_sessions: Option<std::collections::BTreeMap<u32, u32>>,
     room_generation: aios_increment::task_end::RoomGenerationStamp,
 ) -> aios_increment::task_end::TaskModelOutcome {
@@ -1267,7 +1268,7 @@ pub(crate) fn model_outcome_of(
 /// - 整库重排的 ModelOnly 拿**开工对齐后记下的代号**（[`DataBatchTaskResult::room_generation_at_start`]），
 ///   收尾与此刻的 [`required_room_generation`] 比：相等 = 每次刷盘冻的都是这一代，盖它；不等 = 中途换过代、
 /// 开关关着（此刻取到 `None`）两路都 `Cleared`。
-/// [`required_room_generation`]: crate::fast_model::model_db_adapter::required_room_generation
+/// [`required_room_generation`]: crate::model::db_adapter::required_room_generation
 pub(crate) fn task_room_generation_stamp(
     job: &FrozenBatch,
     recomputed_library_generation: Option<&str>,
@@ -1281,7 +1282,7 @@ pub(crate) fn task_room_generation_stamp(
         None => LibraryRoomClaim::None,
     };
     room_generation_stamp_of(
-        crate::fast_model::room_edge_recompute::required_room_generation(),
+        crate::room::edge_recompute::required_room_generation(),
         claim,
     )
 }
@@ -1355,12 +1356,12 @@ pub(crate) fn task_catalogue_stamps(
     if !whole_library_model_only(job) {
         return explicit_stamps.cloned();
     }
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let mut stamps = std::collections::BTreeMap::new();
     for root in generated_roots(units) {
         let Some(target) = store
             .receipt(
-                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                crate::model::memory_store::ProjectionScope::Current,
                 root,
             )
             .and_then(|receipt| receipt.model_target)
@@ -1390,7 +1391,7 @@ pub(crate) async fn execute_model_only_body(
     warnings: &mut Vec<String>,
 ) -> DataBatchTaskResult {
     // 没有「保留的初始化 run」可接管了（ADR-071 S5，d-300）：ModelOnly 任务一律按镜像里的
-    let target = crate::fast_model::model_source::SourceVersion {
+    let target = crate::model::source::SourceVersion {
         dbnum: job.dbnum,
         db_type: job.db_type.clone(),
         file: cand.path.clone(),
@@ -1403,7 +1404,7 @@ pub(crate) async fn execute_model_only_body(
     };
     let floor = job.model_start_sesno.filter(|value| *value > 0);
     // 规划器把这一窗的工作项**直接交回**（ADR-072 D5：任务计划在内存，不再写 pending 行
-    let planned = match crate::fast_model::window_root_plan::reconcile_startup_window(
+    let planned = match crate::model::window_root_plan::reconcile_startup_window(
         job.dbnum,
         &job.db_type,
         floor,
@@ -1438,7 +1439,7 @@ pub(crate) async fn execute_model_only_body(
     };
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
-            crate::fast_model::cross_db_handoff::hand_off(
+            crate::model::cross_db_handoff::hand_off(
                 &mgr.increment,
                 job.dbnum,
                 &planned.cross_db_elements,
@@ -1451,29 +1452,29 @@ pub(crate) async fn execute_model_only_body(
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
     // 同一条纪律；回执留着，换了房间代号是整库房间重算（`RoomOnly`，D13）的第二条触发。
     let room_reference =
-        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
+        crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
     // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，批量重生成与逐根重试都用它；冻不出
     // 时单元工作单入口按 D2 把每根记失败。flush 侧 `frozen_room_calculator()` 只剩「没带边的根」的兜底。
-    let rooms = crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze();
+    let rooms = crate::room::edge_recompute::TaskRoomCalculator::freeze();
     // 对齐之后记一次代号：整库重排（起点 0）收尾盖 `model_room_generation` 时与此刻比——不等 = 任务中途
     // 换过代，各批根的边不是同一代算的，那一格不盖（审核 P2-3，`task_room_generation_stamp`）。
-    let room_generation_at_start = crate::fast_model::room_edge_recompute::required_room_generation()
+    let room_generation_at_start = crate::room::edge_recompute::required_room_generation()
         .ok()
         .flatten();
     // 第三条触发（电平型）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等 = 欠一次整库重算；
-    // 同一份读数也给定向准入（库上是不是上一代，`room_recompute::scope_for_task`）。常驻代号取冻好的那台
+    // 同一份读数也给定向准入（库上是不是上一代，`room::recompute::scope_for_task`）。常驻代号取冻好的那台
     // （H1，2026-09-19）：准入链的终点与收尾定向重算用的计算器必须是同一台，不再另读一次生命周期。
     let alignment =
-        crate::fast_model::room_sync::room_recompute::durable_alignment(job.dbnum, rooms.generation())
+        crate::room::recompute::durable_alignment(job.dbnum, rooms.generation())
             .await;
     // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链。
     let parked =
-        crate::fast_model::room_sync::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
+        crate::room::recompute::parked_for_task(job.dbnum, alignment.as_ref());
     // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::fast_model::room_sync::room_recompute::swaps_for_task(alignment.as_ref());
+    let swaps = crate::room::recompute::swaps_for_task(alignment.as_ref());
     // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
     let acked =
-        crate::fast_model::room_sync::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
+        crate::room::recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
 
     registry.set_stage(&job.task_id, "pre_generation");
     let mut failed = false;
@@ -1497,7 +1498,7 @@ pub(crate) async fn execute_model_only_body(
         (Vec::new(), true)
     } else {
         let pending_handoff = if job.db_type.eq_ignore_ascii_case("DESI") {
-            match crate::fast_model::cross_db_handoff::load_and_fold_pending_on(
+            match crate::model::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 target.sesno,
@@ -1580,7 +1581,7 @@ pub(crate) async fn execute_model_only_body(
     let room_recompute = if failed || whole_library_model_only(job) {
         None
     } else {
-        crate::fast_model::room_sync::room_recompute::request_for_task(
+        crate::room::recompute::request_for_task(
             &side_actions,
             Some(&room_reference),
             alignment.as_ref(),
@@ -1850,12 +1851,12 @@ pub(crate) async fn refresh_post_regen_aabbs_for(items: &[ModelWorkItem]) -> any
         .filter_map(|item| aios_core::RefU64::from_str(&item.target_refno).ok())
         .map(aios_core::RefnoEnum::from)
         .collect();
-    crate::fast_model::aabb_refresh::refresh_post_regen_aabbs(&refnos).await
+    crate::spatial::aabb_refresh::refresh_post_regen_aabbs(&refnos).await
 }
 
 /// 这一轮跑完了：把冻结右端追平、数据事务成功、交付单元全部生成——三件事同时成立，
 /// 在承诺「未触根到 T 仍有效」。这里加一句 `!units.is_empty()` 就会把「这一窗省掉了 N 根重
-/// [`crate::fast_model::model_write_behind::RootsFlushOutcome::all_acked`]，整条链钉在
+/// [`crate::model::write_behind::RootsFlushOutcome::all_acked`]，整条链钉在
 /// `tests::a_window_with_no_model_work_still_stamps_the_model_watermark`。
 pub(crate) fn batch_round_complete(
     committed_end_sesno: Option<i32>,
@@ -2043,7 +2044,7 @@ pub(crate) async fn execute_frozen_batch_body(
         .as_ref()
         .filter(|batch| batch.status == BatchStatus::Applied)
     {
-        crate::fast_model::task_change_list::attach_to_task(
+        crate::model::task_change_list::attach_to_task(
             &job.task_id,
             job.dbnum,
             batch.start_sesno,
@@ -2067,7 +2068,7 @@ pub(crate) async fn execute_frozen_batch_body(
     registry.set_stage(&job.task_id, "room_reference");
     let room_reference = if room_half {
         Some(
-            crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(job.dbnum)
+            crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum)
                 .await,
         )
     } else {
@@ -2076,27 +2077,27 @@ pub(crate) async fn execute_frozen_batch_body(
     // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，本窗的批量重生成与逐根重试都用它；
     registry.set_stage(&job.task_id, "room_calculator");
     let rooms = if room_half {
-        crate::fast_model::room_edge_recompute::TaskRoomCalculator::freeze()
+        crate::room::edge_recompute::TaskRoomCalculator::freeze()
     } else {
-        crate::fast_model::room_edge_recompute::TaskRoomCalculator::Disabled
+        crate::room::edge_recompute::TaskRoomCalculator::Disabled
     };
     // 第三条触发（电平型，2026-09-17）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等
     // = 这个库欠一次整库重算。前两条触发的原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐都会把它丢掉；
     registry.set_stage(&job.task_id, "room_alignment");
     let alignment = if room_half {
-        crate::fast_model::room_sync::room_recompute::durable_alignment(job.dbnum, rooms.generation())
+        crate::room::recompute::durable_alignment(job.dbnum, rooms.generation())
             .await
     } else {
         None
     };
     // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链（`alignment` 为 `None` 时不动槽）。
     let parked =
-        crate::fast_model::room_sync::room_recompute::parked_for_task(job.dbnum, alignment.as_ref());
+        crate::room::recompute::parked_for_task(job.dbnum, alignment.as_ref());
     // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::fast_model::room_sync::room_recompute::swaps_for_task(alignment.as_ref());
+    let swaps = crate::room::recompute::swaps_for_task(alignment.as_ref());
     // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
     let acked =
-        crate::fast_model::room_sync::room_recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
+        crate::room::recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
 
     // SYST 数据落库后：MDB / CURD 就在这个库里，本期执行范围可能刚被它撑宽。先重读 SYS 里的
     // MDB 声明、按新声明重做成员绑定（ADR-085 D2：读成功才换，失败留旧并写进本批回执），再让
@@ -2178,7 +2179,7 @@ pub(crate) async fn execute_frozen_batch_body(
             .unwrap_or(job.end_sesno);
         let pending_handoff = if initialization.is_none() && job.db_type.eq_ignore_ascii_case("DESI")
         {
-            match crate::fast_model::cross_db_handoff::load_and_fold_pending_on(
+            match crate::model::cross_db_handoff::load_and_fold_pending_on(
                 env.db,
                 job.dbnum,
                 handoff_sesno.max(0) as u32,
@@ -2273,7 +2274,7 @@ pub(crate) async fn execute_frozen_batch_body(
     let room_recompute = if defer_model_phase || settlement_failed {
         None
     } else {
-        crate::fast_model::room_sync::room_recompute::request_for_task(
+        crate::room::recompute::request_for_task(
             &side_actions,
             room_reference.as_ref(),
             alignment.as_ref(),
@@ -2323,7 +2324,7 @@ pub(crate) fn room_half_applies(defer_model_phase: bool, db_type: &str) -> bool 
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
 pub(crate) fn unit_joins_regen_batch(task: &UnitTask) -> bool {
-    crate::fast_model::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
+    crate::model::window_root_plan::root_joins_regen_batch(task.attempts, &task.root_refno)
 }
 
 pub(crate) async fn run_single_unit(
@@ -2334,7 +2335,7 @@ pub(crate) async fn run_single_unit(
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
     emit_started: bool,
-    rooms: Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> (ModelUnitResult, bool) {
     use crate::runtime_exec::manual_update::{
         emit, generate_unit_model_with_rooms, generation_root_lock,
@@ -2425,23 +2426,23 @@ pub(crate) async fn persist_republished_roots(
     env: TaskEnv<'_>,
     dbnum: u32,
     roots: &[String],
-    rooms: Option<&crate::fast_model::room_model::MemoryRoomCalculator>,
+    rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    use crate::fast_model::model_db_adapter::persist_roots_batched;
+    use crate::model::db_adapter::persist_roots_batched;
     let refnos = roots
         .iter()
-        .map(|root| crate::fast_model::e3d_model_service::parse_refno(root))
+        .map(|root| crate::model::service::parse_refno(root))
         .collect::<anyhow::Result<Vec<_>>>()?;
     if env.store_mode.is_durable() {
         // Completed roots already crossed the ModelWriteBehind::publish seam,
         // any unacknowledged landed root is tracked by write-behind before the
-        crate::fast_model::model_write_behind::reconcile_replayed_roots(&refnos)
+        crate::model::write_behind::reconcile_replayed_roots(&refnos)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         return Ok(std::collections::HashMap::new());
     }
     let batched = persist_roots_batched(
         env.persist,
-        crate::fast_model::model_memory_store::ModelMemoryStore::global(),
+        crate::model::memory_store::ModelMemoryStore::global(),
         dbnum,
         &refnos,
         rooms,
@@ -2463,7 +2464,7 @@ pub(crate) async fn run_rigid_motion_units(
     progress: &Option<ManualUpdateProgress>,
     fallback_reason: &mut std::collections::HashMap<String, String>,
     warnings: &mut Vec<String>,
-    task_rooms: &Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    task_rooms: &Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> (
     Vec<ModelUnitResult>,
     Vec<crate::runtime_exec::manual_update::UnitTask>,
@@ -2474,7 +2475,7 @@ pub(crate) async fn run_rigid_motion_units(
     let mut requeue = Vec::new();
     let mut settlement_failed = false;
 
-    let service = match crate::fast_model::e3d_model_service::E3dModelService::from_current().await
+    let service = match crate::model::service::E3dModelService::from_current().await
     {
         Ok(service) => service,
         Err(error) => {
@@ -2521,7 +2522,7 @@ pub(crate) async fn run_rigid_motion_units(
             }
             continue;
         }
-        let units: Vec<crate::fast_model::e3d_model_service::RigidMotionUnit> = group
+        let units: Vec<crate::model::service::RigidMotionUnit> = group
             .iter()
             .map(|task| {
                 // 提示整条带过来：锚点 + 算 Δ 的窗口基线 S（重放闸对回执用，S4b 审核 P0）。
@@ -2530,7 +2531,7 @@ pub(crate) async fn run_rigid_motion_units(
                     .as_ref()
                     .map(|hint| (hint.source_start_sesno, hint.anchors()))
                     .unwrap_or_default();
-                crate::fast_model::e3d_model_service::RigidMotionUnit {
+                crate::model::service::RigidMotionUnit {
                     root_refno: task.root_refno.clone(),
                     source_start_sesno,
                     anchors,
@@ -2667,7 +2668,7 @@ pub(crate) async fn run_unit_publish_units(
     progress: &Option<ManualUpdateProgress>,
     fallback_reason: &mut std::collections::HashMap<String, String>,
     warnings: &mut Vec<String>,
-    task_rooms: &Option<Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+    task_rooms: &Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> (
     Vec<ModelUnitResult>,
     Vec<crate::runtime_exec::manual_update::UnitTask>,
@@ -2678,7 +2679,7 @@ pub(crate) async fn run_unit_publish_units(
     let mut requeue = Vec::new();
     let mut settlement_failed = false;
 
-    let service = match crate::fast_model::e3d_model_service::E3dModelService::from_current().await
+    let service = match crate::model::service::E3dModelService::from_current().await
     {
         Ok(service) => service,
         Err(error) => {
@@ -2729,10 +2730,10 @@ pub(crate) async fn run_unit_publish_units(
             }
             continue;
         }
-        let units: Vec<crate::fast_model::e3d_model_service::UnitPublishUnit> = group
+        let units: Vec<crate::model::service::UnitPublishUnit> = group
             .iter()
             .map(
-                |task| crate::fast_model::e3d_model_service::UnitPublishUnit {
+                |task| crate::model::service::UnitPublishUnit {
                     root_refno: task.root_refno.clone(),
                     source_start_sesno: base_sesno,
                     // D10：规划器点名「只被 no_model 候选碰到」的根，空子计划许只推回执。
@@ -2896,7 +2897,7 @@ pub(crate) async fn run_unit_worklist(
     worklist: Vec<crate::runtime_exec::manual_update::UnitTask>,
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
-    rooms: &crate::fast_model::room_edge_recompute::TaskRoomCalculator,
+    rooms: &crate::room::edge_recompute::TaskRoomCalculator,
 ) -> (Vec<ModelUnitResult>, bool) {
     use crate::runtime_exec::manual_update::{emit, generation_root_lock};
 
@@ -3034,11 +3035,11 @@ pub(crate) async fn run_unit_worklist(
     let rooms_before_ms = snapshot_started.elapsed().as_millis();
     // 几何的「前」同一处拍（计划 2026-10-24 W4）：整根重算先删行再写行，过了这一行就问不到了。
     let geometry_gated =
-        crate::fast_model::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
+        crate::model::unit_geometry_snapshot::gate_skips(&snapshot_roots, env.data_face);
     let geometry_before = if geometry_gated {
         std::collections::HashMap::new()
     } else {
-        crate::fast_model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
+        crate::model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots).await
     };
     // 两次快照的账要自己出声（#66：第一版按构件扫 `room_relate` 整表，60 根一窗前后共 29 分钟藏在「数据应用+模型生成」里）。
     println!(
@@ -3298,7 +3299,7 @@ pub(crate) async fn run_unit_worklist(
     let after_started = Instant::now();
     if !geometry_before.is_empty() {
         let geometry_after =
-            crate::fast_model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
+            crate::model::unit_geometry_snapshot::snapshot_on(env.db, &snapshot_roots)
                 .await;
         for result in &mut results {
             let before = geometry_before.get(&result.root_refno);
@@ -3307,7 +3308,7 @@ pub(crate) async fn run_unit_worklist(
             result.geometry_after = after.map(|g| g.summary.clone());
             result.geometry_diff = match (before, after) {
                 (Some(before), Some(after)) => Some(
-                    crate::fast_model::unit_geometry_snapshot::diff(before, after),
+                    crate::model::unit_geometry_snapshot::diff(before, after),
                 ),
                 _ => None,
             };
@@ -3386,20 +3387,20 @@ pub(crate) fn render_batch_steps_line(dbnum: u32, task_id: &str, steps: &[TaskSt
 }
 
 /// 失败批次的原因行。
-/// 完成行只报 `状态=failed`；真话在 `result.batch.message` 里，而那句话此前**只**
+/// 完成行只报 `状态=failed`；原因在 `result.batch.message` 或单元清单里，而那句话此前**只**
 /// 进任务回执，控制台上唯一的提示是「失败原因见本批回执」——把人指向一个当时未
 /// 在那台机器前面。2026-08-27 的 SYST 8191 就是这个形状：屏幕上一整屏阶段日志把
 /// - warnings 截断并报剩余条数：净窗口的口径标注一条就一百多字，整串打出来会把
 pub(crate) fn render_failure_reason_lines(
     dbnum: u32,
     task_id: &str,
-    batch_message: Option<&str>,
+    batch: Option<&DataBatchResult>,
     units: &[ModelUnitResult],
     warnings: &[String],
 ) -> Vec<String> {
     const SHOWN: usize = 3;
     let head = format!("[增量] 失败原因 task={task_id} dbnum={dbnum}");
-    let (reason, from) = failure_reason(batch_message, units, warnings);
+    let (reason, from) = failure_reason(batch, units, warnings);
 
     let mut out = vec![format!("{head} 来源={from} {reason}")];
     for warning in warnings.iter().take(SHOWN) {
@@ -3417,15 +3418,28 @@ pub(crate) fn render_failure_reason_lines(
 /// 自己抛的原话，`warnings.last()` 在硬失败路径上很可能只是一条口径标注。
 /// 标注——告警是空的时候落到最后那句兜底话上，一次原因明明白白的失败被说成了引擎缺陷。兜底话只留给三样
 pub(crate) fn failure_reason(
-    batch_message: Option<&str>,
+    batch: Option<&DataBatchResult>,
     units: &[ModelUnitResult],
     warnings: &[String],
 ) -> (String, &'static str) {
-    if let Some(message) = batch_message {
+    let message = batch.and_then(|batch| batch.message.as_deref());
+    let roots = failed_roots_summary(units);
+    // 已应用的批次里 `message` 是回执不是原因：回执只说失败了几根，是哪几根、各报什么错只在
+    // 单元清单里（GitHub #154）。让回执抢走这一句，失败账、`/health` 与面板就只剩一个数字。
+    if batch.is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && let Some(roots) = &roots
+    {
+        // 回执拼在后面而不是丢掉：它带着窗口与水位口径，翻记录的人只有这一句可看。
+        return match message {
+            Some(receipt) => (format!("{roots}（{receipt}）"), REASON_FROM_UNITS),
+            None => (roots.clone(), REASON_FROM_UNITS),
+        };
+    }
+    if let Some(message) = message {
         return (message.to_string(), "result.batch.message");
     }
-    if let Some(roots) = failed_roots_summary(units) {
-        return (roots, "result.units（没生成成的根）");
+    if let Some(roots) = roots {
+        return (roots, REASON_FROM_UNITS);
     }
     match warnings.last() {
         Some(warning) => (
@@ -3583,7 +3597,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     let outcome = data_outcome;
 
     // 空间树增量变更落盘（ADR-010 落盘时机，2026-07-28 已决）：TransformOnly 的
-    let aabb_persisted = match crate::fast_model::aabb_tree::persist_aabb_tree_if_dirty().await {
+    let aabb_persisted = match crate::spatial::aabb_tree::persist_aabb_tree_if_dirty().await {
         Ok(true) => {
             println!("空间树增量变更已写回项目树文件");
             true
@@ -3599,7 +3613,7 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     } else if mgr.increment.watch_active() {
         let mut current = true;
         for dbnum in mgr.increment.watch_dbnums() {
-            match crate::fast_model::model_coverage::model_coverage_current(dbnum).await {
+            match crate::model::coverage::model_coverage_current(dbnum).await {
                 Ok(true) => {}
                 Ok(false) => current = false,
                 Err(error) => {
@@ -3619,13 +3633,6 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
         && model_coverage_current
         && mgr.increment.data_ready()
         && mgr.increment.mark_model_ready();
-    // D-7：全新空库从零初始化完成时自动写架构版本记录（只写一次；老库不碰）。
-    if model_became_ready {
-        let _ = crate::runtime_exec::storage_upgrade::write_version_if_fresh_database().await;
-    }
-    // 升级完成判定：全部请求库落终态才写 `storage_version:current`。没有升级记录时
-    // `ensure_loaded` 只读一次库，空闲轮不会反复付这次往返。
-    let _ = crate::runtime_exec::storage_upgrade::reconcile_progress(&mgr.increment).await;
     let outcome = if model_became_ready && outcome == IdleOutcome::Settled {
         IdleOutcome::MoreWork
     } else {
@@ -3636,16 +3643,6 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
     // `wait_for_work(IDLE_WAKE)` 于是立刻返回。持续性故障（SurrealDB 不可达之类）
     if wakes_immediately(outcome) {
         mgr.increment.wake();
-    }
-
-    // inst_relate 平表副本清扫（P4 写时物化）：生成/刷新过才扫（脏位门控），
-    // 唯一现场求值的 insts 子查询收口在持久层非 journal 路径。窗口写回在
-    match crate::fast_model::pdms_inst::sweep_inst_relate_flat_if_dirty(&mgr.increment).await {
-        Ok(0) => {}
-        Ok(swept) => println!("inst_relate 平表副本清扫：补 {swept} 行"),
-        Err(error) => {
-            println!("inst_relate 平表副本清扫失败（保留脏位，下一轮重试）: {error:#}")
-        }
     }
 }
 

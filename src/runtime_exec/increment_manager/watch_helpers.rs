@@ -37,8 +37,7 @@ use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
-use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
-use crate::fast_model::*;
+use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;
@@ -1557,7 +1556,7 @@ pub(crate) async fn release_cached_source_handles() {
     let attr_cleared = crate::e3d_direct::element_attributes::invalidate_all().await;
     let read_views_cleared = crate::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
     let model_inputs_cleared =
-        crate::fast_model::e3d_model_service::forget_all_cached_db_handles();
+        crate::model::service::forget_all_cached_db_handles();
     if tree_cleared + attr_cleared + read_views_cleared + model_inputs_cleared > 0 {
         println!(
             "[watch] 已释放缓存的源文件句柄（tree={tree_cleared}, attr={attr_cleared}, read_view={read_views_cleared}, model_input={model_inputs_cleared}），避免共享盘重连后读到陈旧文件缓存"

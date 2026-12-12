@@ -250,7 +250,7 @@ pub async fn prune_roots_stale_model_rows(
 fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
     crate::e3d_direct::primitives::wrap_in_transaction(&[
         render_room_membership_delete(pe_keys),
-        crate::fast_model::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::aabb_tree::render_spatial_epoch_bump(),
     ])
     .expect("删除事务至少包含边删除与 epoch bump")
 }
@@ -293,7 +293,7 @@ async fn delete_room_membership_on_lanes(
 
         // 锁序与探测的纪律同按块那条路：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，写锁跨「探测 → 提交 → 摘除」。
         let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
-        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _serial = crate::spatial::state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
@@ -304,7 +304,7 @@ async fn delete_room_membership_on_lanes(
             let _probe = crate::bench_probe::span("relate.room.epoch_bump");
             lanes
                 .run_all(
-                    vec![crate::fast_model::aabb_tree::render_spatial_epoch_bump()],
+                    vec![crate::spatial::aabb_tree::render_spatial_epoch_bump()],
                     "bump spatial epoch before deleting room membership",
                 )
                 .await?;
@@ -322,12 +322,12 @@ async fn delete_room_membership_on_lanes(
         if present {
             // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：库侧都已提交
             // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
-            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+            crate::spatial::state::failpoint("spatial_direct_after_db_commit");
         }
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+            crate::spatial::aabb_tree::mark_aabb_tree_dirty();
         }
     }
     Ok(())
@@ -347,7 +347,7 @@ async fn delete_room_membership_in_transactions(
         // 锁序（一致性闭环方案 D6）：SPATIAL_STATE_SERIAL → GLOBAL_AABB_TREE，
         // 与 staged 提交后收敛、指针重建换树段、快照发布同一条串行线。
         let lock_probe = crate::bench_probe::span("relate.room.lock_wait");
-        let _serial = crate::fast_model::spatial_state::lock_spatial_serial().await;
+        let _serial = crate::spatial::state::lock_spatial_serial().await;
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
@@ -366,7 +366,7 @@ async fn delete_room_membership_in_transactions(
             .await?;
             // 崩溃窗口 ①（direct 删除侧，一致性闭环方案 §8）：事务已提交
             // （epoch 已 bump）、树未摘除——重启判据必然认出失配并重建。
-            crate::fast_model::spatial_state::failpoint("spatial_direct_after_db_commit");
+            crate::spatial::state::failpoint("spatial_direct_after_db_commit");
         } else {
             // 树上本来就没有这些条目，删边不改变「树应有内容」，不作废别人的树文件。
             execute_model_write(
@@ -379,7 +379,7 @@ async fn delete_room_membership_in_transactions(
         let _remove_probe = crate::bench_probe::span("relate.room.tree_remove");
         if tree.remove_by_refnos(&stale) > 0 {
             // 摘除同样是「内存树相对项目树文件的未持久化变更」：不标脏的话，
-            crate::fast_model::aabb_tree::mark_aabb_tree_dirty();
+            crate::spatial::aabb_tree::mark_aabb_tree_dirty();
         }
     }
     Ok(())
@@ -412,7 +412,7 @@ pub(crate) async fn query_valid_insts_on(
         .query(format!(
             r#"SELECT
                    in AS refno, in.old_pe AS old_refno, {owner} AS owner,
-                   generic, aabb.d AS world_aabb, world_trans.d AS world_trans,
+                   generic, aabb_d AS world_aabb, world_trans_d AS world_trans,
                    out.ptset.d.pt AS pts,
                    IF booled_id != NONE {{ [{{ "geo_hash": booled_id }}] }}
                    ELSE {{ (SELECT trans.d AS transform, record::id(out) AS geo_hash
@@ -421,10 +421,10 @@ pub(crate) async fn query_valid_insts_on(
                    AS insts,
                    booled_id != NONE AS has_neg
                FROM {keys}
-               WHERE aabb.d != NONE AND world_trans.d != NONE;
+               WHERE aabb_d != NONE AND world_trans_d != NONE;
                SELECT
                    in AS refno, in.old_pe AS old_refno, {owner} AS owner,
-                   generic, aabb.d AS world_aabb, world_trans.d AS world_trans,
+                   generic, aabb_d AS world_aabb, world_trans_d AS world_trans,
                    out.ptset.d.pt AS pts,
                    IF booled_id != NONE {{ [{{ "geo_hash": booled_id }}] }}
                    ELSE {{ (SELECT trans.d AS transform, record::id(out) AS geo_hash
@@ -434,7 +434,7 @@ pub(crate) async fn query_valid_insts_on(
                    booled_id != NONE AS has_neg
                FROM inst_relate
                WHERE in IN [{derived_inputs}] AND id NOT IN [{keys}]
-                 AND aabb.d != NONE AND world_trans.d != NONE"#,
+                 AND aabb_d != NONE AND world_trans_d != NONE"#,
             owner = OWNER_PROJECTION,
         ))
         .await?
@@ -445,7 +445,7 @@ pub(crate) async fn query_valid_insts_on(
 }
 
 /// 实例行 `owner` 的投影：`in.owner` 取不到时，用本行 `anc[1]` 还原成 `pe` 记录链接。
-/// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `e3d_model_service::ancestor_chain`
+/// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `model::service::ancestor_chain`
 /// 同口径：`[0]` 自身、`[1]` 属主），生成期就写进了产物行，不依赖解析进库的 `pe`。
 /// SurrealDB 的整数是 i64，裸给会照样报「RefnoEnum parse error」。
 const OWNER_PROJECTION: &str = "(in.owner ?? type::thing('pe', string::concat(\
@@ -458,7 +458,7 @@ mod valid_inst_tests {
     use surrealdb::engine::any::connect;
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn valid_inst_query_skips_dangling_world_transform() {
+    async fn valid_inst_query_skips_rows_without_world_transform() {
         let staging = connect("mem://").await.expect("mem boots");
         staging
             .use_ns("staging")
@@ -469,17 +469,17 @@ mod valid_inst_tests {
             .query(
                 "CREATE pe:⟨4000000001_1⟩ SET owner = pe:⟨4000000001_1⟩;\
                  CREATE pe:⟨4000000001_2⟩ SET owner = pe:⟨4000000001_1⟩;\
-                 CREATE aabb:valid SET d = { mins: [0, 0, 0], maxs: [1, 1, 1] };\
-                 CREATE trans:identity SET d = { translation: [0, 0, 0], \
-                     rotation: [0, 0, 0, 1], scale: [1, 1, 1] };\
-                 CREATE inst_info:valid; CREATE inst_info:dangling;\
+                 CREATE inst_info:valid; CREATE inst_info:untransformed;\
                  RELATE pe:⟨4000000001_1⟩->inst_relate:⟨4000000001_1⟩->inst_info:valid \
-                     SET aabb = aabb:valid, world_trans = trans:identity, generic = 'PANE';\
+                     SET aabb_d = { mins: [0, 0, 0], maxs: [1, 1, 1] }, \
+                     world_trans_d = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] }, \
+                     generic = 'PANE';\
                  UPSERT inst_relate:derived_tube SET in = pe:⟨4000000001_1⟩, \
-                     out = inst_info:valid, aabb = aabb:valid, world_trans = trans:identity, \
+                     out = inst_info:valid, aabb_d = { mins: [0, 0, 0], maxs: [1, 1, 1] }, \
+                     world_trans_d = { translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] }, \
                      generic = 'TUBI', booled_id = 'tube_mesh';\
-                 RELATE pe:⟨4000000001_2⟩->inst_relate:⟨4000000001_2⟩->inst_info:dangling \
-                     SET aabb = aabb:valid, world_trans = trans:missing, generic = 'PANE';",
+                 RELATE pe:⟨4000000001_2⟩->inst_relate:⟨4000000001_2⟩->inst_info:untransformed \
+                     SET aabb_d = { mins: [0, 0, 0], maxs: [1, 1, 1] }, generic = 'PANE';",
             )
             .await
             .expect("plant inst rows")
@@ -487,10 +487,10 @@ mod valid_inst_tests {
             .expect("planted");
 
         let good: RefnoEnum = "4000000001_1".into();
-        let dangling: RefnoEnum = "4000000001_2".into();
-        let rows = super::query_valid_insts_on(&staging, &[good, dangling])
+        let untransformed: RefnoEnum = "4000000001_2".into();
+        let rows = super::query_valid_insts_on(&staging, &[good, untransformed])
             .await
-            .expect("dangling transform must not poison the batch");
+            .expect("a row without world_trans_d must not poison the batch");
         assert_eq!(
             rows.len(),
             2,
@@ -514,12 +514,11 @@ mod valid_inst_tests {
         let owner_packed: i64 = ((24384u64 << 32) | 24828u64) as i64;
         staging
             .query(format!(
-                "CREATE aabb:valid SET d = {{ mins: [0, 0, 0], maxs: [1, 1, 1] }};\
-                 CREATE trans:identity SET d = {{ translation: [0, 0, 0], \
-                     rotation: [0, 0, 0, 1], scale: [1, 1, 1] }};\
-                 CREATE inst_info:valid;\
+                "CREATE inst_info:valid;\
                  UPSERT inst_relate:⟨24384_24829⟩ SET in = pe:⟨24384_24829⟩, out = inst_info:valid, \
-                     aabb = aabb:valid, world_trans = trans:identity, generic = 'BOX', \
+                     aabb_d = {{ mins: [0, 0, 0], maxs: [1, 1, 1] }}, \
+                     world_trans_d = {{ translation: [0, 0, 0], rotation: [0, 0, 0, 1], scale: [1, 1, 1] }}, \
+                     generic = 'BOX', \
                      anc = [{self_packed}, {owner_packed}];"
             ))
             .await

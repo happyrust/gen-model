@@ -46,7 +46,7 @@ async fn reference_and_receipt(db: &surrealdb::Surreal<surrealdb::engine::any::A
 }
 
 fn rebuild_source() -> &'static str {
-    include_str!("../../../src/room/rebuild.rs")
+    include_str!("../../../src/runtime_exec/room_rebuild.rs")
 }
 
 fn gate_source() -> &'static str {
@@ -82,15 +82,15 @@ async fn room_rebuild_regression_same_generation_failure_keeps_alignment_owed() 
     let before = alignment(&db).await;
     assert_eq!(before.as_deref(), Some("g1"));
     assert!(
-        aios_database::fast_model::room_sync::room_recompute::library_alignment_owed(before.as_deref(), Some("g1")).is_none(),
+        aios_database::room::recompute::library_alignment_owed(before.as_deref(), Some("g1")).is_none(),
         "control: original edges are aligned"
     );
-    aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear fixture edges");
+    aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear fixture edges");
     assert_eq!(count(&db, "room_relate").await, 0);
     assert_eq!(count(&db, "room_panel_relate").await, 0);
     let after = alignment(&db).await;
     assert!(
-        aios_database::fast_model::room_sync::room_recompute::library_alignment_owed(after.as_deref(), Some("g1")).is_some(),
+        aios_database::room::recompute::library_alignment_owed(after.as_deref(), Some("g1")).is_some(),
         "cleared edges plus failed same-generation recompute must remain owed; alignment={after:?}"
     );
 }
@@ -98,7 +98,7 @@ async fn room_rebuild_regression_same_generation_failure_keeps_alignment_owed() 
 #[test]
 fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
     // Structural contract, not a cache-behavior test. Do not initialize the
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let body = source
         .split_once("async fn recompute_dbnum_room_edges_now(")
         .expect("recompute boundary exists")
@@ -117,11 +117,11 @@ fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
 
 /// 同一格的**第二个镜像**：库上 `model_room_generation` 的进程镜像
 /// （`ModelMemoryStore::stamped_room_generations`，`ack_is_stray_room_evidence` 拿它判一枚 ACK 还能不能逐）。
-/// 「那几根的边是另一代算的」的唯一证据（`room_recompute::request_for_task` 的准入与
+/// 「那几根的边是另一代算的」的唯一证据（`room::recompute::request_for_task` 的准入与
 /// `query_service::room_calculation_status` 的一票否决都靠它）；清边那一笔把**整表**写成 `NONE` 而镜像
 #[test]
 fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() {
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let body = source
         .split_once("async fn recompute_dbnum_room_edges_now(")
         .expect("recompute boundary exists")
@@ -144,7 +144,7 @@ fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() 
 /// （`DurableAlignment::owed()`）产出，不许长出并行的简化判据——不然 health 报的欠账、
 #[test]
 fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let face = source
         .split_once("struct AlignmentDebtSnapshot {")
         .expect("共用欠账点名段存在")
@@ -193,7 +193,7 @@ fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
     let runtime_health = include_str!("../../../src/runtime_exec/runtime_status/health.rs");
     assert!(
         runtime_health.contains(
-            r#""alignment_debt": crate::fast_model::room_sync::room_recompute::alignment_debt_health().await"#
+            r#""alignment_debt": crate::room::recompute::alignment_debt_health().await"#
         ),
         "room_build 要挂上 alignment_debt——不读 stderr 就能看见哪几间库欠着整库房间重算"
     );
@@ -202,8 +202,8 @@ fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
 /// 换代（`refresh_before_task` → `initialize_file_backed_at_startup` → `mark_loading`）会把展示帧
 /// 因此：「在飞」单列一格（`ResidentProgress::edge_recompute_in_flight`），清零展示帧时由
 /// `reset_progress_in` 从被换掉的那帧接手，准入读那一格；`run_rooms_rebuild` 的第三段由守卫
-/// （`start_edge_recompute`，见 `fast_model::room_resident::RoomRebuildFlight`）开工、由它的
-/// `fast_model::room_resident::room_rebuild_regression_tests::room_rebuild_regression_a_generation_swap_must_not_reopen_the_edge_loop_gate`。
+/// （`start_edge_recompute`，见 `room::resident::RoomRebuildFlight`）开工、由它的
+/// `room::resident::room_rebuild_regression_tests::room_rebuild_regression_a_generation_swap_must_not_reopen_the_edge_loop_gate`。
 #[test]
 fn room_rebuild_regression_the_edge_loop_flight_is_not_a_display_frame_fact() {
     let source = rebuild_source();
@@ -213,7 +213,7 @@ fn room_rebuild_regression_the_edge_loop_flight_is_not_a_display_frame_fact() {
     let loop_start = rebuild.find("for dbnum in &dbnums {").expect("逐库循环存在");
     assert!(guard < loop_start, "开工在循环之前: {rebuild}");
     assert!(!rebuild.contains("note_edge_recompute_finished("), "放开只许走守卫 Drop（panic 展开的那条路上手工成对到不了）: {rebuild}");
-    let resident = include_str!("../../../src/fast_model/room_resident.rs");
+    let resident = include_str!("../../../src/room/resident.rs");
     let reset = resident
         .split_once("fn reset_progress_locked(slot: &mut ResidentProgress, phase: &str) {")
         .expect("reset_progress_locked exists").1;
@@ -295,11 +295,11 @@ fn room_initialization_and_the_full_rebuild_never_consult_the_watch_scope() {
     }
     assert!(rebuild.contains("room_dbnums()"), "清单的五路来源少了 `room_dbnums()`——那一路的库会被全表清边删掉后永不补算: {rebuild}");
     let generate = rebuild.find("rebuild_resident_model(").expect("重新生成那一步存在");
-    let targets = rebuild.find("room_recompute::room_rebuild_targets(").expect("逐库清单来自五路并集，不是 MDB 声明一家");
+    let targets = rebuild.find("recompute::room_rebuild_targets(").expect("逐库清单来自五路并集，不是 MDB 声明一家");
     let loop_start = rebuild.find("for dbnum in &dbnums {").expect("逐库循环存在");
     assert!(generate < targets && targets < loop_start, "并集要用新模型的两路，所以在新模型装好之后、逐库循环之前: {rebuild}");
     assert!(!rebuild.contains("watch_scope"), "整库重建不得按限定域圈库（房间是参照系，不是增量的一部分）: {rebuild}");
-    let room_recompute = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let room_recompute = include_str!("../../../src/room/recompute.rs");
     let startup = room_recompute
         .split_once("pub(crate) async fn run_startup_room_check(").expect("startup room check exists").1;
     let full_init = startup
@@ -343,7 +343,7 @@ fn room_rebuild_regression_a_failed_global_clear_must_veto_success_stamp() {
 /// `refresh_room_update_record_with_model` 的结果分叉——写不进库就不推进 `room_updated_at`，留到下次启动补检。
 #[test]
 fn room_update_record_write_failures_are_never_reported_as_done() {
-    let room_recompute = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let room_recompute = include_str!("../../../src/room/recompute.rs");
     let refresh = room_recompute
         .split_once("pub async fn refresh_room_update_record_with_model(").expect("record refresh exists").1;
     let signature = &refresh[..refresh.find('{').expect("function body")];
@@ -354,7 +354,7 @@ fn room_update_record_write_failures_are_never_reported_as_done() {
     let rebuild = rebuild_source()
         .split_once("async fn run_rooms_rebuild(").expect("rebuild body exists").1;
     let settle = rebuild
-        .find("if crate::fast_model::room_sync::room_recompute::refresh_room_update_record_with_model(")
+        .find("if crate::room::recompute::refresh_room_update_record_with_model(")
         .expect("重建收尾按写库结果分叉");
     let done = rebuild.find("整库房间边重算完成").expect("完成那一句");
     assert!(settle < done, "写进库之后才报完成: {rebuild}");
@@ -362,8 +362,8 @@ fn room_update_record_write_failures_are_never_reported_as_done() {
 
 #[test]
 fn room_startup_audit_regression_missing_watermark_is_not_up_to_date() {
-    use aios_database::fast_model::room_sync::room_recompute::{StartupRoomCheckPlan, plan_startup_room_check};
-    use aios_database::fast_model::room_resident::RoomUpdateRecord;
+    use aios_database::room::recompute::{StartupRoomCheckPlan, plan_startup_room_check};
+    use aios_database::room::resident::RoomUpdateRecord;
     use std::collections::{BTreeMap, BTreeSet};
     let record = RoomUpdateRecord {
         room_updated_at: "2026-10-16T10:00:00+08:00".into(),
@@ -394,8 +394,8 @@ fn room_startup_audit_regression_missing_watermark_is_not_up_to_date() {
 
 #[test]
 fn room_startup_audit_regression_current_generation_is_checked_before_up_to_date() {
-    use aios_database::fast_model::room_sync::room_recompute::{StartupRoomCheckPlan, plan_startup_room_check};
-    use aios_database::fast_model::room_resident::RoomUpdateRecord;
+    use aios_database::room::recompute::{StartupRoomCheckPlan, plan_startup_room_check};
+    use aios_database::room::resident::RoomUpdateRecord;
     use std::collections::{BTreeMap, BTreeSet};
     let rooms = BTreeSet::from([7000]);
     let states = vec![aios_database::store_ops::dbnum_state::DbnumState {
@@ -429,8 +429,8 @@ fn room_startup_audit_regression_current_generation_is_checked_before_up_to_date
 
 #[test]
 fn room_startup_audit_regression_missing_watermark_vetoes_an_incremental_plan() {
-    use aios_database::fast_model::room_sync::room_recompute::{StartupRoomCheckPlan, plan_startup_room_check};
-    use aios_database::fast_model::room_resident::RoomUpdateRecord;
+    use aios_database::room::recompute::{StartupRoomCheckPlan, plan_startup_room_check};
+    use aios_database::room::resident::RoomUpdateRecord;
     use std::collections::{BTreeMap, BTreeSet};
     let record = RoomUpdateRecord {
         room_updated_at: "2026-10-16T10:00:00+08:00".into(),
@@ -460,7 +460,7 @@ fn room_startup_audit_regression_missing_watermark_vetoes_an_incremental_plan() 
 
 #[test]
 fn room_startup_audit_regression_runner_passes_installed_generation_to_planner() {
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let runner = source.split_once("pub(crate) async fn run_startup_room_check(").expect("runner exists").1;
     let call = runner
         .split_once("match plan_startup_room_check(")
@@ -473,7 +473,7 @@ fn room_startup_audit_regression_runner_passes_installed_generation_to_planner()
 
 #[test]
 fn room_startup_audit_regression_foreign_hits_are_handed_off_before_panel_writes() {
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let body = source
         .split_once("async fn apply_targeted_room_update_for_dbnum(")
         .expect("startup targeted updater exists")
@@ -493,7 +493,7 @@ fn room_startup_audit_regression_foreign_hits_are_handed_off_before_panel_writes
 
 #[tokio::test]
 async fn room_startup_audit_regression_foreign_updates_finish_before_local_panel_writes() {
-    use aios_database::fast_model::room_sync::room_recompute::startup_room_update_after_foreign;
+    use aios_database::room::recompute::startup_room_update_after_foreign;
     let calls = std::cell::RefCell::new(Vec::new());
     let ok = startup_room_update_after_foreign(
         [7011, 7010, 7011],
@@ -517,7 +517,7 @@ async fn room_startup_audit_regression_foreign_updates_finish_before_local_panel
 
 #[tokio::test]
 async fn room_startup_audit_regression_a_failed_foreign_update_blocks_local_panel_writes() {
-    use aios_database::fast_model::room_sync::room_recompute::startup_room_update_after_foreign;
+    use aios_database::room::recompute::startup_room_update_after_foreign;
     let calls = std::cell::RefCell::new(Vec::new());
     let ok = startup_room_update_after_foreign(
         [7011, 7010],
@@ -541,7 +541,7 @@ async fn room_startup_audit_regression_a_failed_foreign_update_blocks_local_pane
 
 #[tokio::test]
 async fn room_startup_audit_regression_local_failure_is_not_hidden_by_foreign_success() {
-    use aios_database::fast_model::room_sync::room_recompute::startup_room_update_after_foreign;
+    use aios_database::room::recompute::startup_room_update_after_foreign;
     let calls = std::cell::RefCell::new(Vec::new());
     for foreign in [vec![], vec![7010]] {
         calls.borrow_mut().clear();
@@ -565,7 +565,7 @@ async fn room_startup_audit_regression_local_failure_is_not_hidden_by_foreign_su
 
 #[test]
 fn room_startup_audit_regression_unavailable_reverse_lookup_covers_all_mdb_targets() {
-    use aios_database::fast_model::room_sync::room_recompute::startup_room_fallback_targets;
+    use aios_database::room::recompute::startup_room_fallback_targets;
     use std::collections::BTreeSet;
     assert_eq!(
         startup_room_fallback_targets(7000, &[7010, 7011, 7010], &BTreeSet::from([7012])),
@@ -576,7 +576,7 @@ fn room_startup_audit_regression_unavailable_reverse_lookup_covers_all_mdb_targe
 }
 
 async fn assert_room_clear_atomic_with_fault(fault_schema: &str) {
-    use aios_database::fast_model::room_resident::{
+    use aios_database::room::resident::{
         RoomUpdateRecord, read_room_update_record_on, write_room_update_record_on,
     };
     use std::collections::BTreeMap;
@@ -615,12 +615,12 @@ async fn assert_room_clear_atomic_with_fault(fault_schema: &str) {
         (true, Some("old receipt".to_owned())),
         "control: the reference and the receipt hold their old values"
     );
-    let result = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await;
+    let result = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await;
     if fault_schema.is_empty() {
         let counts = result.expect("atomic clear succeeds without injected faults");
         assert_eq!(
             counts,
-            aios_database::fast_model::room_reinit::ClearCounts {
+            aios_database::room::reinit::ClearCounts {
                 room_relate: Some(1),
                 room_panel_relate: Some(1),
                 room_panel_anchor: Some(0),
@@ -696,7 +696,7 @@ async fn room_rebuild_regression_clear_wipes_room_panel_anchor_atomically() {
     )
     .await.expect("fixture transport").check().expect("fixture statements");
     assert_eq!(count(&db, "room_panel_anchor").await, 1);
-    let counts = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
+    let counts = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
     assert_eq!(counts.room_panel_anchor, Some(1), "锚点表清掉几行要数得出来");
     assert_eq!(count(&db, "room_panel_anchor").await, 0);
     assert_eq!(count(&db, "room_relate").await, 0);
@@ -705,7 +705,7 @@ async fn room_rebuild_regression_clear_wipes_room_panel_anchor_atomically() {
 
 #[tokio::test]
 async fn room_rebuild_regression_clear_reports_what_it_removed() {
-    use aios_database::fast_model::room_reinit::ClearCounts;
+    use aios_database::room::reinit::ClearCounts;
     let db = surrealdb::engine::any::connect("mem://")
         .await.expect("isolated mem database");
     db.use_ns("room_rebuild_regression").use_db("clear_counts").await.expect("fixture ns/db");
@@ -722,7 +722,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
          CREATE dbnum_watermark:7001 SET applied_sesno=10, model_sesno=10;",
     )
     .await.expect("fixture transport").check().expect("fixture statements");
-    let first = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
+    let first = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clear succeeds");
     assert_eq!(
         first,
         ClearCounts {
@@ -737,7 +737,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
     assert_eq!(count(&db, "room_panel_relate").await, 0);
     assert_eq!(count(&db, "room_panel_anchor").await, 0);
     assert_eq!(count(&db, "dbnum_watermark").await, 2, "水位行只清代号，不删行");
-    let second = aios_database::room::rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clearing empty tables succeeds");
+    let second = aios_database::runtime_exec::room_rebuild::clear_room_rebuild_edges_on(&db, CLEAR_MARKER).await.expect("clearing empty tables succeeds");
     assert_eq!(
         second,
         ClearCounts {
@@ -753,7 +753,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
 /// 「重新初始化房间模型」先把三张房间表整表删空。若这种库被空清单的覆盖面自证
 #[test]
 fn room_rebuild_regression_an_empty_root_plan_on_a_library_with_model_rows_is_not_current() {
-    let source = include_str!("../../../src/fast_model/room_sync/room_recompute.rs");
+    let source = include_str!("../../../src/room/recompute.rs");
     let inner = source.split_once("async fn recompute_dbnum_room_edges_now_inner(").expect("整库重算执行体存在").1;
     let empty_guard = inner.find("if roots.is_empty() && (has_projected || has_durable)").expect("空清单 + 有模型行必须单独拦一道，不许直接进重算");
     let recompute = inner.find("match recompute_dbnum_room_edges(").expect("重算调用存在");
@@ -767,7 +767,7 @@ fn room_rebuild_regression_an_empty_root_plan_on_a_library_with_model_rows_is_no
 /// 2. 集外**设计库**必须进清单（现场 `owed_outside_scope` 的病灶）。
 #[test]
 fn room_rebuild_regression_the_live_shape_excludes_meta_but_keeps_off_mdb_design_libraries() {
-    use aios_database::fast_model::room_sync::room_recompute::room_rebuild_targets;
+    use aios_database::room::recompute::room_rebuild_targets;
     use std::collections::BTreeSet;
 
     // 现场 expected_dbnums 的前几个 + 一个「有模型行但不在声明里」的设计库。
@@ -927,7 +927,7 @@ fn room_reinit_entry_hands_the_ticket_and_the_receipt_to_the_background_run() {
     let handlers = crate::handlers::handlers_source();
     let http_entry = function_body(handlers, "pub async fn rooms_rebuild(");
     assert!(
-        http_entry.contains("aios_database::room::rebuild::start_rooms_rebuild("),
+        http_entry.contains("aios_database::runtime_exec::room_rebuild::start_rooms_rebuild("),
         "HTTP 入口必须直接委托给领域启动函数: {http_entry}"
     );
     assert!(
@@ -955,7 +955,7 @@ fn room_reinit_entry_hands_the_ticket_and_the_receipt_to_the_background_run() {
 /// 生成入口那道房间门的真值表（FR-031）。判定是纯函数，四个输入：本进程算不算房间、有没有一趟重新初始化在做、
 #[test]
 fn room_generation_door_refuses_from_the_trigger_to_the_end_of_the_recompute() {
-    use aios_database::fast_model::room_resident::{RESIDENT_MODEL_UPDATING, ResidentProgress};
+    use aios_database::room::resident::{RESIDENT_MODEL_UPDATING, ResidentProgress};
     let idle = ResidentProgress::default();
     let loading = || -> Result<(), String> {
         Err(format!("{RESIDENT_MODEL_UPDATING}: room resident model is not ready (loading:mesh-warm)"))
@@ -1053,7 +1053,7 @@ fn whole_library_model_entries_refuse_while_a_room_reinit_is_running() {
 
 #[test]
 fn room_progress_text_names_the_stage_and_its_own_pair_of_counts() {
-    use aios_database::fast_model::room_resident::ResidentProgress;
+    use aios_database::room::resident::ResidentProgress;
     let frame = |phase: &str| ResidentProgress {
         phase: phase.to_owned(),
         files_done: 1,
@@ -1080,7 +1080,7 @@ fn room_progress_text_names_the_stage_and_its_own_pair_of_counts() {
 
 #[test]
 fn retryable_surreal_conflict_classifier_matches_occ_conflicts_only() {
-    use aios_database::room::rebuild::is_retryable_surreal_conflict_message;
+    use aios_database::runtime_exec::room_rebuild::is_retryable_surreal_conflict_message;
     assert!(is_retryable_surreal_conflict_message(
         "Failed to commit transaction due to a read or write conflict. This transaction can be retried"
     ));

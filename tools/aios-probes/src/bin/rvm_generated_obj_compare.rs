@@ -152,13 +152,13 @@ fn main() -> anyhow::Result<()> {
     let generated = obj_object(&generated_obj, &generated_object)?;
     let rvm_metrics = metrics(&rvm);
     let generated_metrics = metrics(&generated);
-    let distance = aios_database::fast_model::shared::two_sided_surface_distance(&rvm, &generated, args.samples)
+    let distance = aios_rvm_check::surface_distance::two_sided_surface_distance(&rvm, &generated, args.samples)
     .context("empty comparison mesh")?;
     let rvm_to_generated =
-        aios_database::fast_model::shared::one_way_surface_distance(&rvm, &generated, args.samples)
+        aios_rvm_check::surface_distance::one_way_surface_distance(&rvm, &generated, args.samples)
             .context("empty RVM comparison mesh")?;
     let generated_to_rvm =
-        aios_database::fast_model::shared::one_way_surface_distance(&generated, &rvm, args.samples)
+        aios_rvm_check::surface_distance::one_way_surface_distance(&generated, &rvm, args.samples)
             .context("empty generated comparison mesh")?;
     println!(
         "RVM_OBJ_COMPARE rvm_tris={} generated_tris={} mean_mm={:.6} rms_mm={:.6} p95_mm={:.6} hausdorff_mm={:.6} samples={}",
@@ -184,8 +184,8 @@ fn main() -> anyhow::Result<()> {
         generated_to_rvm.p95,
         generated_to_rvm.hausdorff,
     );
-    let rvm_worst = aios_database::fast_model::shared::farthest_surface_pairs(&rvm, &generated, args.samples, 10);
-    let generated_worst = aios_database::fast_model::shared::farthest_surface_pairs(
+    let rvm_worst = aios_rvm_check::surface_distance::farthest_surface_pairs(&rvm, &generated, args.samples, 10);
+    let generated_worst = aios_rvm_check::surface_distance::farthest_surface_pairs(
         &generated,
         &rvm,
         args.samples,

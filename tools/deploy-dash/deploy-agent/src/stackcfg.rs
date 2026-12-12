@@ -121,7 +121,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         .collect();
     let db_sec = section("database");
     let db_host = db_sec.map(|s| text(s.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
+    let db_host = if db_host.is_empty() { "127.0.0.1".to_string() } else { db_host };
     let mut db_user = db_sec.map(|s| text(s.get("user"))).unwrap_or_default().trim().to_string();
     let mut db_pass_set = db_sec.and_then(|s| s.get("password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let be_work_dbopt = section("backend")
@@ -158,6 +158,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
     let mut rs_plat_url = rs_sec.map(|s| text(s.get("plat_url"))).unwrap_or_default().trim().trim_end_matches('/').to_string();
     let mut rs_plat_ukey_set = rs_sec.and_then(|s| s.get("plat_ukey")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let mut rs_puhua_ip = rs_sec.map(|s| text(s.get("puhua_database_ip"))).unwrap_or_default().trim().to_string();
+    let mut rs_puhua_port = rs_sec.map(|s| text(s.get("puhua_database_port"))).unwrap_or_default().trim().to_string();
     let mut rs_puhua_user = rs_sec.map(|s| text(s.get("puhua_database_user"))).unwrap_or_default().trim().to_string();
     let mut rs_puhua_pass_set = rs_sec.and_then(|s| s.get("puhua_database_password")).and_then(|v| v.as_str()).is_some_and(|v| !v.is_empty());
     let mut rs_mysql_ip = rs_sec.map(|s| text(s.get("mysql_ip"))).unwrap_or_default().trim().to_string();
@@ -193,6 +194,14 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
             rs_mysql_pass_set = true;
         }
     }
+    // 旧站点把端口写在地址里（`10.0.0.10:3306`）：回显前拆成两栏，页面上就能按统一格式改。
+    if rs_puhua_port.is_empty() {
+        let (host, port) = split_puhua_host_port(&rs_puhua_ip);
+        if let Some(port) = port {
+            rs_puhua_ip = host;
+            rs_puhua_port = port;
+        }
+    }
     let guard = section("guard");
     let g = |k: &str| num(guard.and_then(|g| g.get(k)));
     let ints = |v: Option<&toml::Value>| -> Vec<i64> { v.and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_integer()).collect()).unwrap_or_default() };
@@ -210,6 +219,7 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
             plat_url: rs_plat_url,
             plat_ukey_set: rs_plat_ukey_set,
             puhua_database_ip: rs_puhua_ip,
+            puhua_database_port: rs_puhua_port,
             puhua_database_user: rs_puhua_user,
             puhua_database_password_set: rs_puhua_pass_set,
             mysql_ip: rs_mysql_ip,
@@ -323,9 +333,12 @@ pub struct ServicesPortUpdate {
     /// 普华数据中心推送令牌（空串 `""` 或 None = 保留原令牌）；不传 = 不改。
     #[serde(default)]
     pub rs_plat_ukey: Option<String>,
-    /// 普华材料库 MySQL 地址（含端口，如 `10.0.0.10:3306`；空串 `""` = 清空）。
+    /// 普华材料库 MySQL 地址（只填主机名或 IP；旧客户端仍可传 `host:port`，会被拆开）。
     #[serde(default)]
     pub rs_puhua_database_ip: Option<String>,
+    /// 普华材料库 MySQL 端口（1..=65535；空串 `""` = 清空）。
+    #[serde(default)]
+    pub rs_puhua_database_port: Option<String>,
     /// 普华材料库 MySQL 用户名（空串 `""` = 清空）。
     #[serde(default)]
     pub rs_puhua_database_user: Option<String>,
@@ -447,13 +460,7 @@ pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), 
     let parsed: toml::Table = next.parse().map_err(|e| format!("加上房间规则后 stack.toml 读不回来（{e}），没有写入"))?;
     std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
     if let Some(root) = stack_toml.parent() {
-        let be_path = parsed
-            .get("backend")
-            .and_then(|v| v.as_table())
-            .map(|b| text(b.get("work_dir")))
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
-            .unwrap_or_else(|| root.join("work/backend/DbOption.toml"));
+        let be_path = backend_dbopt_path(&parsed, root);
         if be_path.is_file() {
             let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
             if let Some(on) = u.enabled {
@@ -476,6 +483,47 @@ pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), 
             }
             std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
         }
+    }
+    Ok(())
+}
+
+/// 已生成的后端配置在哪：`[backend] work_dir` 下的 `DbOption.toml`，没写 `work_dir` 是 `work/backend/DbOption.toml`。
+fn backend_dbopt_path(parsed: &toml::Table, root: &Path) -> std::path::PathBuf {
+    parsed
+        .get("backend")
+        .and_then(|v| v.as_table())
+        .map(|b| text(b.get("work_dir")))
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| resolve_cfg_path(root, s.trim()).join("DbOption.toml"))
+        .unwrap_or_else(|| root.join("work/backend/DbOption.toml"))
+}
+
+const ROOM_AUDIT_KEY: &str = "room_audit";
+
+/// 房间计算复核开关此刻配成什么（下次启动后端时生效的值）：已生成的后端配置优先，再看
+/// `[backend.config_set]`；都没写是关（后端默认关）。读不到 `stack.toml` 也当关。
+pub fn room_audit_configured(stack_toml: &Path) -> bool {
+    let Some(parsed) = std::fs::read_to_string(stack_toml).ok().and_then(|s| s.trim_start_matches('\u{feff}').parse::<toml::Table>().ok()) else {
+        return false;
+    };
+    let root = stack_toml.parent().unwrap_or(Path::new(""));
+    let work = read_toml_file(&backend_dbopt_path(&parsed, root));
+    let config_set = parsed.get("backend").and_then(|b| b.get("config_set")).and_then(|v| v.as_table()).cloned();
+    [work, config_set].into_iter().flatten().find_map(|t| t.get(ROOM_AUDIT_KEY).and_then(|v| v.as_bool())).unwrap_or(false)
+}
+
+/// 写房间计算复核开关：`stack.toml` 的 `[backend.config_set]`，已生成的后端配置一并改。后端重启后生效。
+pub fn update_room_audit_toml(stack_toml: &Path, on: bool) -> Result<(), String> {
+    let src = std::fs::read_to_string(stack_toml).map_err(|e| format!("读取 stack.toml 失败: {e}"))?;
+    let value = if on { "true" } else { "false" };
+    let next = set_toml_section_kv(src.trim_start_matches('\u{feff}'), "backend.config_set", ROOM_AUDIT_KEY, value);
+    let parsed: toml::Table = next.parse().map_err(|e| format!("加上复核开关后 stack.toml 读不回来（{e}），没有写入"))?;
+    std::fs::write(stack_toml, next.as_bytes()).map_err(|e| format!("写入 stack.toml 失败: {e}"))?;
+    let be_path = backend_dbopt_path(&parsed, stack_toml.parent().unwrap_or(Path::new("")));
+    if be_path.is_file() {
+        let s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
+        std::fs::write(&be_path, set_toml_top_level_kv(&s, ROOM_AUDIT_KEY, value).as_bytes())
+            .map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
     Ok(())
 }
@@ -723,7 +771,8 @@ fn check_toml_host(field: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_puhua_host_port(field: &str, val: &str) -> Result<(), String> {
+/// stack.toml 的普华地址只放主机名；端口单列一栏。IPv6 字面量写成 `[::1]`。
+fn check_puhua_host(field: &str, val: &str) -> Result<(), String> {
     check_toml_safe_str(field, val)?;
     if val.len() > 253 {
         return Err(format!("{field} 不能超过 253 个字符"));
@@ -731,7 +780,51 @@ fn check_puhua_host_port(field: &str, val: &str) -> Result<(), String> {
     if val.chars().any(|c| c.is_whitespace() || c == '/') {
         return Err(format!("{field} 不能包含空白或斜杠"));
     }
+    let bracketed = val.starts_with('[') && val.ends_with(']');
+    if !bracketed && val.contains(':') {
+        return Err(format!("{field} 请只填 IP 或主机名，端口请在「普华材料库端口」里填"));
+    }
     Ok(())
+}
+
+/// 把旧格式的 `host:port` 拆成两栏。端口不是 1..=65535 的数字时整串仍按主机名看待。
+fn split_puhua_host_port(raw: &str) -> (String, Option<String>) {
+    let value = raw.trim();
+    if value.is_empty() {
+        return (String::new(), None);
+    }
+    let (host, tail) = if let Some(rest) = value.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => (&value[..end + 2], rest[end + 1..].trim_start_matches(':')),
+            None => (value, ""),
+        }
+    } else {
+        match value.rsplit_once(':') {
+            Some((host, port)) => (host, port),
+            None => (value, ""),
+        }
+    };
+    let port = tail.trim();
+    let valid = !port.is_empty()
+        && port.chars().all(|c| c.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0);
+    if !valid {
+        return (value.to_string(), None);
+    }
+    (host.trim().to_string(), Some(port.to_string()))
+}
+
+/// rs-server 只认 `puhua_database_ip = host[:port]` 这一个键；stack.toml 里是地址、端口两栏，写库时合成。
+fn join_puhua_host_port(host: &str, port: &str) -> String {
+    let host = host.trim();
+    let port = port.trim();
+    if host.is_empty() {
+        return String::new();
+    }
+    if port.is_empty() || split_puhua_host_port(host).1.is_some() {
+        return host.to_string();
+    }
+    format!("{host}:{port}")
 }
 
 fn check_plat_url(field: &str, raw: &str) -> Result<String, String> {
@@ -783,6 +876,7 @@ struct CheckedServices {
     rs_plat_url: Option<String>,
     rs_plat_ukey: Option<String>,
     rs_puhua_ip: Option<String>,
+    rs_puhua_port: Option<String>,
     rs_puhua_user: Option<String>,
     rs_puhua_pass: Option<String>,
     rs_mysql_ip: Option<String>,
@@ -817,7 +911,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         }
     }
     let db_host = match u.database_host.as_deref().map(str::trim) {
-        Some("") => Some(crate::server::default_local_ip()),
+        Some("") => Some("127.0.0.1".to_string()),
         Some(h) => {
             check_toml_host("database.host", h)?;
             Some(h.to_string())
@@ -847,14 +941,25 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
             Some(ukey.to_string())
         }
     };
+    // 旧客户端会把端口塞在地址里（`10.0.0.10:3306`）：这里拆开，显式端口优先。
+    let mut rs_puhua_embedded_port = None;
     let rs_puhua_ip = match u.rs_puhua_database_ip.as_deref().map(str::trim) {
         None => None,
         Some("") => Some(String::new()),
-        Some(ip) => {
-            check_puhua_host_port("rs_server.puhua_database_ip", ip)?;
-            Some(ip.to_string())
+        Some(raw) => {
+            let (host, port) = split_puhua_host_port(raw);
+            rs_puhua_embedded_port = port;
+            check_puhua_host("rs_server.puhua_database_ip", &host)?;
+            Some(host)
         }
     };
+    let rs_puhua_port = match u.rs_puhua_database_port.as_deref().map(str::trim) {
+        None => rs_puhua_embedded_port,
+        Some("") => Some(String::new()),
+        Some(port) => Some(check_mysql_port("rs_server.puhua_database_port", port)?),
+    };
+    // 地址清空时端口没有意义：一并清掉，免得留下一个指向空的端口。
+    let rs_puhua_port = if rs_puhua_ip.as_deref() == Some("") { Some(String::new()) } else { rs_puhua_port };
     let rs_puhua_user = match u.rs_puhua_database_user.as_deref().map(str::trim) {
         None => None,
         Some("") => Some(String::new()),
@@ -913,6 +1018,7 @@ fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<C
         rs_plat_url,
         rs_plat_ukey,
         rs_puhua_ip,
+        rs_puhua_port,
         rs_puhua_user,
         rs_puhua_pass,
         rs_mysql_ip,
@@ -942,6 +1048,7 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         rs_plat_url,
         rs_plat_ukey,
         rs_puhua_ip,
+        rs_puhua_port,
         rs_puhua_user,
         rs_puhua_pass,
         rs_mysql_ip,
@@ -1010,6 +1117,7 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
         next = set_toml_section_kv(&next, "rs_server", "plat_ukey", &toml_quote_str(ukey));
     }
     next = set_or_remove_rs(next, "puhua_database_ip", rs_puhua_ip.as_deref());
+    next = set_or_remove_rs(next, "puhua_database_port", rs_puhua_port.as_deref());
     next = set_or_remove_rs(next, "puhua_database_user", rs_puhua_user.as_deref());
     if let Some(pass) = rs_puhua_pass.as_deref() {
         next = set_toml_section_kv(&next, "rs_server", "puhua_database_password", &toml_quote_str(pass));
@@ -1045,6 +1153,7 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     let has_rs_ext = rs_plat_url.is_some()
         || rs_plat_ukey.is_some()
         || rs_puhua_ip.is_some()
+        || rs_puhua_port.is_some()
         || rs_puhua_user.is_some()
         || rs_puhua_pass.is_some()
         || rs_mysql_ip.is_some()
@@ -1328,7 +1437,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
 
     let db_sec = sec("database");
     let db_host = db_sec.map(|d| text(d.get("host"))).unwrap_or_default().trim().to_string();
-    let db_host = if db_host.is_empty() { crate::server::default_local_ip() } else { db_host };
+    let db_host = if db_host.is_empty() { "127.0.0.1".to_string() } else { db_host };
     check_toml_host("database.host", &db_host)?;
     let db_user = db_sec.map(|d| text(d.get("user"))).unwrap_or_default().trim().to_string();
     if !db_user.is_empty() {
@@ -1442,10 +1551,27 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     if !rs_plat_ukey.is_empty() {
         check_plat_ukey("rs_server.plat_ukey", &rs_plat_ukey)?;
     }
-    let rs_puhua_ip = rs_sec.map(|s| text(s.get("puhua_database_ip"))).unwrap_or_default().trim().to_string();
+    // 旧 stack.toml 可能还把端口写在地址里：先拆开再校验，最后合成回 rs-server 认的 `host[:port]`。
+    let (rs_puhua_ip, rs_puhua_embedded_port) = split_puhua_host_port(
+        &rs_sec.map(|s| text(s.get("puhua_database_ip"))).unwrap_or_default(),
+    );
+    let rs_puhua_port = rs_sec
+        .map(|s| text(s.get("puhua_database_port")))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let rs_puhua_port = if rs_puhua_port.is_empty() {
+        rs_puhua_embedded_port.unwrap_or_default()
+    } else {
+        rs_puhua_port
+    };
     if !rs_puhua_ip.is_empty() {
-        check_puhua_host_port("rs_server.puhua_database_ip", &rs_puhua_ip)?;
+        check_puhua_host("rs_server.puhua_database_ip", &rs_puhua_ip)?;
     }
+    if !rs_puhua_port.is_empty() {
+        check_mysql_port("rs_server.puhua_database_port", &rs_puhua_port)?;
+    }
+    let rs_puhua_conn_host = join_puhua_host_port(&rs_puhua_ip, &rs_puhua_port);
     let rs_puhua_user = rs_sec.map(|s| text(s.get("puhua_database_user"))).unwrap_or_default().trim().to_string();
     if !rs_puhua_user.is_empty() {
         check_toml_escapable_str("rs_server.puhua_database_user", &rs_puhua_user)?;
@@ -1493,7 +1619,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         s = set_toml_top_level_kv(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""));
         if !rs_plat_url.is_empty() { s = set_toml_top_level_kv(&s, "plat_url", &toml_quote_str(&rs_plat_url)); }
         if !rs_plat_ukey.is_empty() { s = set_toml_top_level_kv(&s, "plat_ukey", &toml_quote_str(&rs_plat_ukey)); }
-        if !rs_puhua_ip.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_ip", &toml_quote_str(&rs_puhua_ip)); }
+        if !rs_puhua_conn_host.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_ip", &toml_quote_str(&rs_puhua_conn_host)); }
         if !rs_puhua_user.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_user", &toml_quote_str(&rs_puhua_user)); }
         if !rs_puhua_pass.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_password", &toml_quote_str(&rs_puhua_pass)); }
         if !rs_mysql_ip.is_empty() { s = set_toml_top_level_kv(&s, "ip", &toml_quote_str(&rs_mysql_ip)); }
@@ -1645,6 +1771,35 @@ mod tests {
         assert_eq!(parsed_toml["database"]["user"].as_str(), Some("dom\\svc"));
         let parsed_dbopt: toml::Table = std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().parse().unwrap();
         assert_eq!(parsed_dbopt["v_password"].as_str(), Some(special_pass));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_room_audit_switch_lands_in_config_set_and_the_generated_backend_config() {
+        let dir = std::env::temp_dir().join(format!("deploy-agent-stackcfg-room-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("work/backend")).unwrap();
+        let toml_p = dir.join("stack.toml");
+        let dbopt_p = dir.join("work/backend/DbOption.toml");
+        std::fs::write(&toml_p, "[backend]\nport = 8022\n").unwrap();
+        assert!(!room_audit_configured(&toml_p), "都没写就是关");
+
+        // 还没生成后端配置：只进 config_set，下次生成时带进去
+        update_room_audit_toml(&toml_p, true).unwrap();
+        let stack: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        assert_eq!(stack["backend"]["config_set"]["room_audit"].as_bool(), Some(true));
+        assert!(room_audit_configured(&toml_p));
+
+        // 生成过的后端配置一并改，且优先于 config_set
+        std::fs::write(&dbopt_p, "v_port = 8009\nroom_audit = true\n\n[rvm_check]\nenabled = true\n").unwrap();
+        update_room_audit_toml(&toml_p, false).unwrap();
+        let dbopt: toml::Table = std::fs::read_to_string(&dbopt_p).unwrap().parse().unwrap();
+        assert_eq!(dbopt["room_audit"].as_bool(), Some(false));
+        assert_eq!(dbopt["rvm_check"]["enabled"].as_bool(), Some(true), "别的节不动");
+        assert!(!room_audit_configured(&toml_p));
+        std::fs::write(&dbopt_p, "room_audit = true\n").unwrap();
+        assert!(room_audit_configured(&toml_p), "后端读的是生成的那份");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1909,7 +2064,8 @@ mod tests {
         let rs = t["rs_server"].as_table().unwrap();
         assert_eq!(rs["plat_url"].as_str(), Some("http://plat.example.invalid:8080"));
         assert_eq!(rs["plat_ukey"].as_str(), Some("secret\\ukey\"01"));
-        assert_eq!(rs["puhua_database_ip"].as_str(), Some("10.0.0.10:3306"));
+        assert_eq!(rs["puhua_database_ip"].as_str(), Some("10.0.0.10"));
+        assert_eq!(rs["puhua_database_port"].as_str(), Some("3306"));
         assert_eq!(rs["puhua_database_user"].as_str(), Some("ph_admin"));
         assert_eq!(rs["puhua_database_password"].as_str(), Some("ph\\pass\"99"));
         assert_eq!(rs["mysql_ip"].as_str(), Some("10.0.0.11"));
@@ -1932,7 +2088,8 @@ mod tests {
         let sum = summary(&toml_p, &dir, None, &[], "0.1.0");
         assert_eq!(sum.rs_server.plat_url, "http://plat.example.invalid:8080");
         assert!(sum.rs_server.plat_ukey_set);
-        assert_eq!(sum.rs_server.puhua_database_ip, "10.0.0.10:3306");
+        assert_eq!(sum.rs_server.puhua_database_ip, "10.0.0.10");
+        assert_eq!(sum.rs_server.puhua_database_port, "3306");
         assert_eq!(sum.rs_server.puhua_database_user, "ph_admin");
         assert!(sum.rs_server.puhua_database_password_set);
         assert_eq!(sum.rs_server.mysql_ip, "10.0.0.11");
@@ -1943,6 +2100,18 @@ mod tests {
         for secret in ["secret", "ukey\"01", "ph\\pass", "my_pass_88"] {
             assert!(!json.contains(secret), "摘要绝不能泄漏 {secret}");
         }
+
+        // 2b. 只改端口：stack.toml 仍是地址、端口两栏，DbOption 合成新端口
+        let port_only = ServicesPortUpdate {
+            rs_puhua_database_port: Some("3307".into()),
+            ..base.clone()
+        };
+        update_services_toml_with_agent_port(&toml_p, &port_only, Some(8600)).unwrap();
+        let t3: toml::Table = std::fs::read_to_string(&toml_p).unwrap().parse().unwrap();
+        assert_eq!(t3["rs_server"]["puhua_database_ip"].as_str(), Some("10.0.0.10"));
+        assert_eq!(t3["rs_server"]["puhua_database_port"].as_str(), Some("3307"));
+        let d3: toml::Table = std::fs::read_to_string(&rs_dbopt).unwrap().parse().unwrap();
+        assert_eq!(d3["puhua_database_ip"].as_str(), Some("10.0.0.10:3307"));
 
         // 3. 留空密钥再次保存：保留原密钥不被清空；清空 plat_url 则同步清空
         let keep_and_clear = ServicesPortUpdate {
@@ -1975,7 +2144,8 @@ mod tests {
         let sum_fb = summary(&fb_toml, &dir_fb, None, &[], "0.1.0");
         assert_eq!(sum_fb.rs_server.plat_url, "http://hand.example.invalid");
         assert!(sum_fb.rs_server.plat_ukey_set);
-        assert_eq!(sum_fb.rs_server.puhua_database_ip, "10.1.2.3:3306");
+        assert_eq!(sum_fb.rs_server.puhua_database_ip, "10.1.2.3");
+        assert_eq!(sum_fb.rs_server.puhua_database_port, "3306");
         assert_eq!(sum_fb.rs_server.mysql_ip, "10.1.2.4");
         assert_eq!(sum_fb.rs_server.mysql_port, "3308");
         assert!(sum_fb.rs_server.mysql_password_set);
@@ -1989,6 +2159,9 @@ mod tests {
             ServicesPortUpdate { rs_mysql_port: Some("abc".into()), ..base.clone() },
             ServicesPortUpdate { rs_mysql_ip: Some("10.0.0.1:3306".into()), ..base.clone() },
             ServicesPortUpdate { rs_puhua_database_ip: Some("10.0.0.1/bad".into()), ..base.clone() },
+            ServicesPortUpdate { rs_puhua_database_ip: Some("10.0.0.1:bad".into()), ..base.clone() },
+            ServicesPortUpdate { rs_puhua_database_port: Some("70000".into()), ..base.clone() },
+            ServicesPortUpdate { rs_puhua_database_port: Some("abc".into()), ..base.clone() },
             ServicesPortUpdate { rs_plat_ukey: Some("bad\nukey".into()), ..base.clone() },
         ] {
             assert!(check_services_update(&bad, Some(8600)).is_err(), "{bad:?}");

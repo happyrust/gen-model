@@ -217,7 +217,7 @@ pub(crate) fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         "mesh_purge_keeps_shared": aios_database::runtime_exec::mesh_purge::KEEPS_SHARED,
         // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
-        "node_versions_ancestor_placement": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
+        "node_versions_ancestor_placement": aios_database::history::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if aios_database::options::data_face().is_read_through() {
             "memory"
@@ -225,7 +225,7 @@ pub(crate) fn model_capabilities() -> Value {
             "durable"
         },
         // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
-        "node_versions_since_fastpath": aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
+        "node_versions_since_fastpath": aios_database::history::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -245,12 +245,12 @@ pub(crate) fn check_room_init_gate_with(
     allow_degraded: bool,
     startup_rooms_pending: bool,
 ) -> Result<(), ApiError> {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     if !aios_database::options::room_membership() {
         return Ok(());
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } | ResidentLifecycle::Unsupported { .. } => Ok(()),
         ResidentLifecycle::Degraded { problems, .. } => {
             if allow_degraded {
@@ -278,7 +278,7 @@ pub(crate) fn check_room_init_gate_with(
         .with_detail(json!({
             "status": "loading",
             "phase": phase,
-            "progress": room_resident::progress(),
+            "progress": resident::progress(),
         }))),
         ResidentLifecycle::Disabled { source }
             if source == STARTUP_NOT_EVALUATED_SOURCE && startup_rooms_pending =>
@@ -295,7 +295,7 @@ pub(crate) fn check_room_init_gate_with(
         }
         ResidentLifecycle::Disabled { .. } => Ok(()),
         ResidentLifecycle::Blocked { problems } => {
-            let last_failure = room_resident::last_failure();
+            let last_failure = resident::last_failure();
             let reason = last_failure
                 .as_ref()
                 .map(|failure| failure.reason.clone())
@@ -319,7 +319,7 @@ pub(crate) fn check_room_init_gate_with(
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
 pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: bool) -> Value {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     let required = aios_database::options::room_membership();
     if mode != "normal" {
@@ -342,7 +342,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": aios_database::options::room_membership_off_reason(),
         });
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } => json!({
             "required": true,
             "status": "ready",
@@ -379,7 +379,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": format!("房间参照模型正在初始化（阶段：{phase}）"),
         }),
         ResidentLifecycle::Blocked { problems } => {
-            let reason = room_resident::last_failure()
+            let reason = resident::last_failure()
                 .map(|failure| failure.reason)
                 .or_else(|| problems.first().cloned())
                 .unwrap_or_else(|| "房间参照模型初始化失败".to_string());

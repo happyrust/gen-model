@@ -1,7 +1,6 @@
 //! 扫掠体网格：目录截面 → 2D 闭合环 → 三角网格。
 //! 截面语义（倒角半径、弧段、环形扇区）走 `libgm_discretise::profile_spans`——
 //! E3D `mth::mthArcFillet` 的口径，与 `manifold_tessellate` 的挤出截面同一份实现。
-//! CSG 内核不参与成体，布尔另走 `manifold_bool.rs`。
 
 use crate::libgm_discretise;
 use aios_core::parsed_data::{CateProfileParam, SProfileData, SannData};

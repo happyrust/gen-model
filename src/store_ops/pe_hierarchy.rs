@@ -263,22 +263,6 @@ pub(crate) async fn ancestor_refnos_from(
     Ok(all)
 }
 
-/// 自己连同祖先的 noun 列表（优先层级索引，不可用或失败时回退 `aios_core::get_ancestor_types`）。
-pub(crate) async fn ancestor_types_or_fallback(refno: RefnoEnum) -> anyhow::Result<Vec<String>> {
-    if let Some(types) = ancestor_types(refno).await {
-        return Ok(types);
-    }
-    aios_core::get_ancestor_types(refno).await
-}
-
-/// 自己连同祖先的 noun 列表（自己在前，不含 WORL），索引不可用或 staging 读作用域内返回 `None`。
-pub(crate) async fn ancestor_types(refno: RefnoEnum) -> Option<Vec<String>> {
-    if aios_core::rs_surreal::staging::active_staging_reads().is_some() {
-        return None;
-    }
-    ancestor_types_on(&SUL_DB, refno).await
-}
-
 pub(crate) async fn ancestor_types_on(db: &Surreal<Any>, refno: RefnoEnum) -> Option<Vec<String>> {
     if !(refno.is_valid() && refno.is_latest()) {
         return None;
@@ -290,54 +274,6 @@ pub(crate) async fn ancestor_types_on(db: &Surreal<Any>, refno: RefnoEnum) -> Op
             None
         }
     }
-}
-
-/// 按类型过滤祖先链（先走层级索引，不可用或失败时回退 `aios_core::query_filter_ancestors`）。
-pub(crate) async fn filter_ancestors_by_type(
-    refno: RefnoEnum,
-    types: &[&str],
-) -> anyhow::Result<Vec<RefnoEnum>> {
-    if aios_core::rs_surreal::staging::active_staging_reads().is_none() {
-        if let Some(found) = filter_ancestors_by_type_on(&SUL_DB, refno, types).await? {
-            return Ok(found);
-        }
-    }
-    aios_core::query_filter_ancestors(refno, types).await
-}
-
-pub(crate) async fn filter_ancestors_by_type_on(
-    db: &Surreal<Any>,
-    refno: RefnoEnum,
-    types: &[&str],
-) -> anyhow::Result<Option<Vec<RefnoEnum>>> {
-    if !(refno.is_valid() && refno.is_latest()) {
-        return Ok(None);
-    }
-    let chain = match tree_idx::indexed_ancestor_refnos_on(db, refno.refno()).await {
-        Ok(Some(chain)) => chain,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            log::warn!("[tree_idx] 按索引取 {refno} 的祖先出错，改问 aios_core: {error:#}");
-            return Ok(None);
-        }
-    };
-    let keys = chain
-        .iter()
-        .map(RefU64::to_pe_key)
-        .collect::<Vec<_>>()
-        .join(",");
-    let types = types
-        .iter()
-        .map(|noun| format!("'{noun}'"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut response = db
-        .query(format!(
-            "select value refno from [{keys}] where refno.TYPE in [{types}] or refno.TYPEX in [{types}]"
-        ))
-        .await?
-        .check()?;
-    Ok(Some(response.take(0)?))
 }
 
 /// 从 `tree_idx` 尝试读取不超过 `max_depth` 跳的祖先 RefU64 链，出错时打警告并返回 `None` 回退沿 `owner` 走。
@@ -565,7 +501,7 @@ use aios_increment::write_state::WriteIntent;
     #[tokio::test]
     async fn deleted_members_are_found_through_anc_after_owner_edges_are_gone() {
         let db = mem_db().await;
-        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
             .await
             .unwrap()
             .check()
@@ -679,7 +615,7 @@ use aios_increment::write_state::WriteIntent;
     #[tokio::test]
     async fn deleted_members_under_the_generation_root_cover_sibling_subtrees() {
         let db = mem_db().await;
-        db.query(crate::fast_model::pdms_inst::INST_RELATE_INDEX_SQL)
+        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
             .await
             .unwrap()
             .check()

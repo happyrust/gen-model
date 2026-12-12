@@ -1,5 +1,6 @@
 use super::*;
 use super::super::*;
+use crate::runtime_exec::batch_failure_log::REASON_FROM_UNITS;
 
 #[cfg(test)]
 fn pin_slice<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
@@ -32,6 +33,29 @@ fn worker_production() -> String {
     .join("\n")
 }
 
+/// 一份只有终态与消息的批次回执：原因拼装只读这两格，别的格子摆成中性值就行。
+#[cfg(test)]
+fn batch(status: BatchStatus, message: &str) -> DataBatchResult {
+    DataBatchResult {
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        file_path: String::new(),
+        start_sesno: 0,
+        end_sesno: 0,
+        start_sesno_time: None,
+        end_sesno_time: None,
+        status,
+        message: Some(message.into()),
+        merged_sesnos: Vec::new(),
+        merged_sesno_times: Vec::new(),
+        changed_elements: 0,
+        added_elements: 0,
+        modified_elements: 0,
+        deleted_elements: 0,
+        credential_advance: None,
+        model_base_sesno: None,
+    }
+}
 #[test]
 fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
     let mut ledger = BatchFailureLedger::default();
@@ -553,13 +577,15 @@ fn the_steps_line_lists_every_step_in_order() {
 #[test]
 fn a_failed_batch_says_why_on_the_console() {
     // 是那个出口自己的原话（这条取 `collect_net_window` 的冻结会话校验）。8191
+    let failed = batch(
+        BatchStatus::Failed,
+        "读取增量数据失败: dabacon 窗口在 冻结会话校验 阶段不完整: \
+         窗口终点 37 与快照冻结会话 36 不一致",
+    );
     let lines = render_failure_reason_lines(
         8191,
         "db-20260827-114844-000000",
-        Some(
-            "读取增量数据失败: dabacon 窗口在 冻结会话校验 阶段不完整: \
-             窗口终点 37 与快照冻结会话 36 不一致",
-        ),
+        Some(&failed),
         &[],
         &[],
     );
@@ -639,14 +665,55 @@ fn a_model_only_failure_names_the_failed_roots_instead_of_blaming_the_engine() {
     let lines = render_failure_reason_lines(7997, "t", None, &units, &noted);
     assert!(lines[0].contains("来源=result.units") && lines[0].contains("24384/7（EQUI）"), "{lines:?}");
     assert!(lines[1].contains("伴随告警") && lines[1].contains("未产管=1"), "{lines:?}");
-    let (reason, from) = failure_reason(Some("读取增量数据失败: boom"), &units, &noted);
+    let failed = batch(BatchStatus::Failed, "读取增量数据失败: boom");
+    let (reason, from) = failure_reason(Some(&failed), &units, &noted);
     assert_eq!((reason.as_str(), from), ("读取增量数据失败: boom", "result.batch.message"));
     let (reason, from) = failure_reason(None, &units[..1], &noted);
     assert!(from.starts_with("warnings.last()") && reason.contains("未产管=1"), "{reason} / {from}");
     let (reason, from) = failure_reason(None, &units, &[]);
-    assert_eq!((reason.as_str(), from), ("1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS", "result.units（没生成成的根）"));
+    assert_eq!((reason.as_str(), from), ("1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS", REASON_FROM_UNITS));
 }
 
+/// 2026-12-11 现场（dbnum=30511）：属性面落了 353595 个元素，回执写着「整库模型 25 根已直写（失败 2）」，
+/// 而失败账与面板只剩这一个数字——回执是计数，是哪两根、各报什么错只在单元清单里。
+#[test]
+fn an_applied_receipt_names_the_roots_that_failed_behind_it() {
+    let receipt =
+        "首次按需初始化完成：解析 353595 个元素、整库模型 25 根已直写（失败 2），水位与写入标记一笔收口";
+    let applied = batch(BatchStatus::Applied, receipt);
+    let units = [
+        ModelUnitResult {
+            message: Some("manifold boolean failed".into()),
+            ..unit("24384/7", UnitGenStatus::Failed)
+        },
+        ModelUnitResult {
+            noun: "STRU".into(),
+            message: Some(
+                "root 24384/9 renders to 9000000 bytes, over the 8388608 byte transaction cap".into(),
+            ),
+            ..unit("24384/9", UnitGenStatus::Failed)
+        },
+        unit("24384/1", UnitGenStatus::Generated),
+    ];
+    let (reason, from) = failure_reason(Some(&applied), &units, &[]);
+    assert_eq!(from, REASON_FROM_UNITS);
+    assert!(reason.starts_with("2 根没生成成："), "{reason}");
+    assert!(reason.contains("24384/7（EQUI）：manifold boolean failed"), "{reason}");
+    assert!(reason.contains("24384/9（STRU）：root 24384/9 renders to 9000000 bytes"), "{reason}");
+    assert!(reason.ends_with(&format!("（{receipt}）")), "回执拼在后面，窗口与水位口径不能丢: {reason}");
+
+    // 已应用却没有失败的根：回执本来就是这一句。
+    assert_eq!(
+        failure_reason(Some(&applied), &units[2..], &[]),
+        (receipt.to_string(), "result.batch.message")
+    );
+    // 批次真败了照旧以那句原话为准——这次只让「已应用的回执」不再抢话。
+    let failed = batch(BatchStatus::Failed, "读取增量数据失败: boom");
+    assert_eq!(
+        failure_reason(Some(&failed), &units, &[]),
+        ("读取增量数据失败: boom".to_string(), "result.batch.message")
+    );
+}
 /// GitHub #154：整库重排连败到上限停下时，失败账上的那句话（`/health.batch_failures.<dbnum>.reason`、
 /// 「数据批次未完整收口」。没到上限的那几次，次数账（`/health.whole_library_retries`）的那一句同样点名。
 #[tokio::test]
@@ -706,18 +773,19 @@ fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
     );
     let console = pin_slice(&body, "for line in render_failure_reason_lines(", ") {");
     assert!(console.contains("&result.units,"), "{console}");
-    assert!(body.contains("failure_reason(batch_message, &result.units, &result.warnings);"), "落盘记录与控制台念同一句: {body}");
+    assert!(body.contains("failure_reason(batch, &result.units, &result.warnings);"), "落盘记录与控制台念同一句: {body}");
 }
 
 /// 告警截断：净窗口口径标注一条上百字，整串打出来会把上方的阶段行冲掉，
 #[test]
 fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
     let warnings = (0..5).map(|i| format!("w{i}")).collect::<Vec<_>>();
-    let lines = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings);
+    let boom = batch(BatchStatus::Failed, "boom");
+    let lines = render_failure_reason_lines(8191, "t", Some(&boom), &[], &warnings);
     assert_eq!(lines.len(), 1 + 3 + 1, "原因 1 行 + 前 3 条 + 剩余提示");
     assert!(lines.last().unwrap().contains("另有 2 条"), "{lines:?}");
     assert!(lines.last().unwrap().contains("/api/v1/tasks/t"), "截断了就得指出去哪儿取全: {lines:?}");
-    let exact = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings[..3]);
+    let exact = render_failure_reason_lines(8191, "t", Some(&boom), &[], &warnings[..3]);
     assert_eq!(exact.len(), 4, "正好三条时不该冒出「另有 0 条」");
 }
 
@@ -995,7 +1063,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::runtime_exec::table_parity::{fresh_mem_db, init_schema_on};
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{commit_task_end_on};
-    use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+    use crate::model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
     use DataFailureBooking::{Clear, Record, Untouched};
     use e3d_attlib::db1_hash;
     use e3d_io::db_element::{DbFilePin, DbSet};
@@ -1417,8 +1485,8 @@ fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chas
 #[test]
 fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() {
     use crate::runtime_exec::increment_host::{BatchIntent, DataPhase, FrozenBatch, RegenRoot};
-    use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
+    use crate::model::service::{ModelFileTarget, ModelTarget};
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
     use e3d_io::refno::RefNo;
 
     let dbnum = 9808;

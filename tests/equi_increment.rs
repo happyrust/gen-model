@@ -13,7 +13,7 @@ use aios_database::model_domain::{
     },
     model_update_plan::ModelWorkAction,
 };
-use aios_database::fast_model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
+use aios_database::model::window_root_plan::{PersistedRoot, WindowImpact, plan_window_roots};
 
 const ZONE: u32 = 1;
 const EQUI_A: u32 = 10;

@@ -114,7 +114,7 @@ fn the_batch_side_barrier_needs_the_frozen_end_a_clean_batch_and_every_unit() {
 fn a_window_with_no_model_work_still_stamps_the_model_watermark() {
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{render_task_end_tail};
-    use crate::fast_model::model_write_behind::RootsFlushOutcome;
+    use crate::model::write_behind::RootsFlushOutcome;
     assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &[]), "regen 为空的窗口也是一轮完整的追平");
     let flush = RootsFlushOutcome::default();
     assert!(flush.all_acked(), "空的刷盘判决就是全 ACK");
@@ -239,8 +239,8 @@ fn commit_task_end_is_called_once_per_task() {
 #[test]
 fn nothing_outside_the_task_writes_model_sesno() {
     for (name, source) in [
-        ("model_write_behind.rs", include_str!("../../../fast_model/model_write_behind.rs")),
-        ("model_db_adapter.rs", include_str!("../../../fast_model/model_db_adapter.rs")),
+        ("model_write_behind.rs", include_str!("../../../model/write_behind.rs")),
+        ("model_db_adapter.rs", include_str!("../../../model/db_adapter.rs")),
     ] {
         let production = source
             .split_once("#[cfg(test)]")
@@ -260,7 +260,7 @@ fn nothing_outside_the_task_writes_model_sesno() {
 fn an_abandoned_root_leaves_the_task_partial_the_watermark_unstamped_and_the_marker_finished() {
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{render_task_end_tail};
-    use crate::fast_model::model_write_behind::RootsFlushOutcome;
+    use crate::model::write_behind::RootsFlushOutcome;
     use e3d_io::refno::RefNo;
     let blocked = RefNo::new(8000, 7);
     let fine = RefNo::new(8000, 8);
@@ -443,13 +443,13 @@ fn unresolved_hits_that_no_longer_exist_at_the_target_are_ignored_and_the_rest_b
     assert!(stuck.is_empty(), "一个都不在 T 上：定向照走");
     assert_eq!(ignored, vec![refno(10), refno(20)]);
     assert_eq!(split_unresolved_by_existence(&[], &[e3d(10)]), (Vec::new(), Vec::new()));
-    let targeted = include_str!("../../../fast_model/room_sync/room_recompute.rs")
+    let targeted = include_str!("../../../room/recompute.rs")
         .split_once("pub(crate) async fn recompute_targeted_for_library(")
         .expect("共享定向执行体")
         .1
         .split_once("\n}\r\n")
         .or_else(|| {
-            include_str!("../../../fast_model/room_sync/room_recompute.rs")
+            include_str!("../../../room/recompute.rs")
                 .split_once("pub(crate) async fn recompute_targeted_for_library(")
                 .expect("共享定向执行体")
                 .1
@@ -490,13 +490,13 @@ fn stuck_hits_whose_whole_ancestor_chain_still_exists_are_out_of_scope_and_ignor
     assert_eq!(out_of_scope, vec![refno(10)], "祖先都在、没有一级是根：范围之外，忽略");
     assert_eq!(still_stuck, vec![refno(20), refno(30), refno(40)], "链陈旧 / 链空 / 没有链的（40 不在表里）都说不了，仍卡住");
     assert_eq!(split_stuck_by_ancestry(&[], &ancestors, &[]), (Vec::new(), Vec::new()));
-    let targeted = include_str!("../../../fast_model/room_sync/room_recompute.rs")
+    let targeted = include_str!("../../../room/recompute.rs")
         .split_once("pub(crate) async fn recompute_targeted_for_library(")
         .expect("共享定向执行体")
         .1
         .split_once("\n}\r\n")
         .or_else(|| {
-            include_str!("../../../fast_model/room_sync/room_recompute.rs")
+            include_str!("../../../room/recompute.rs")
                 .split_once("pub(crate) async fn recompute_targeted_for_library(")
                 .expect("共享定向执行体")
                 .1

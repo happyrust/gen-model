@@ -15,7 +15,7 @@ use std::fmt;
 use std::path::Path;
 use std::time::SystemTime;
 
-/// 文件身份：长度 + 修改时刻。与 `direct_store::FileIdentity`、`model_source::FileStamp` 同一口径
+/// 文件身份：长度 + 修改时刻。与 `direct_store::FileIdentity`、`model::source::FileStamp` 同一口径
 /// （那两个是模块私有的；接线时收敛成这一份）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct FileIdentity {

@@ -21,13 +21,15 @@ pub mod bench_probe;
 pub mod bootstrap;
 pub mod build_info;
 pub mod consts;
+pub mod history;
+pub mod model;
 pub mod runtime_exec;
 pub mod e3d_direct;
 pub mod model_domain;
+pub mod spatial;
 pub mod store_ops;
 pub mod defines;
 pub mod events;
-pub mod fast_model;
 mod increment_diagnostics;
 /// MBD 管道尺寸标注宿主侧：e3d-model Route → plant-mbd 成员结点视图 → V2 契约
 /// （`.planning/2026-09-06-plant-mbd-pipe-dimension`）。
@@ -46,6 +48,7 @@ pub mod sul_db_link;
 pub mod surreal_retry;
 #[cfg(test)]
 mod test;
+pub mod tracing_telemetry;
 /// 测试侧一次性初始化入口（幂等的 `init_test_surreal`）。见模块文档。
 #[cfg(test)]
 pub mod test_support;

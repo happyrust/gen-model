@@ -47,17 +47,17 @@ pub fn health_status(
 }
 
 pub fn model_cache_health(store_reachable: bool) -> Value {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let (resident_records, resident_roots) = store.current_counts();
     let overlay = store.overlay_footprint();
     let element_cache =
-        crate::fast_model::e3d_model_service::generation_input_cache_footprint();
-    let generation_inputs = crate::fast_model::e3d_model_service::generation_input_cache_limits();
+        crate::model::service::generation_input_cache_footprint();
+    let generation_inputs = crate::model::service::generation_input_cache_limits();
     let historical_scopes = store.historical_footprint();
     let historical_store =
-        crate::fast_model::historical_model::HistoricalModelStore::try_global()
+        crate::history::historical_model::HistoricalModelStore::try_global()
             .map(|store| store.stats())
-            .unwrap_or(crate::fast_model::historical_model::HistoricalStoreStats {
+            .unwrap_or(crate::history::historical_model::HistoricalStoreStats {
                 snapshots: 0,
                 max_snapshots: crate::options::model_historical_snapshots_max(),
                 evicted_total: 0,
@@ -94,9 +94,30 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
             "snapshots_detail": historical_scopes,
         },
     });
-    health["write_behind"] = json!(crate::fast_model::model_write_behind::snapshot());
-    health["idle_release"] = json!(crate::fast_model::model_idle_release::snapshot());
+    health["write_behind"] = json!(crate::model::write_behind::snapshot());
+    health["canonical_mesh_cache"] =
+        json!(crate::model::mesh_store::canonical_plant_mesh_cache_stats());
+    health["verified_mesh_cache"] = json!(crate::model::mesh_store::verified_mesh_cache_stats());
+    health["telemetry"] = json!(crate::tracing_telemetry::snapshot());
+    health["idle_release"] = json!(crate::model::idle_release::snapshot());
     health["realtime_history"] = realtime_history_health();
+    let (working_set_bytes, commit_bytes) = crate::process_diagnostics::process_memory();
+    health["process_memory"] = json!({
+        "working_set_mb": working_set_bytes >> 20,
+        "commit_mb": commit_bytes >> 20,
+    });
+    health["mdb_read_store"] = json!(crate::e3d_direct::mdb_read_store::all_cache_stats());
+    health["cata_closure_cache"] = json!(crate::model_domain::cata_closure::health_stats());
+    health["window_plan_cache"] = json!(crate::model::service::window_plan_cache_stats());
+    health["resident_rooms"] = json!(crate::room::resident::resident_memory_stats());
+    health["aabb_tree_entries"] = json!(
+        aios_core::room::room::GLOBAL_AABB_TREE
+            .try_read()
+            .ok()
+            .map(|tree| tree.size())
+    );
+    health["mdb_memory_store_elements"] =
+        json!(crate::e3d_direct::mdb_memory_store::resident_element_count());
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
         json!(crate::options::store_mode().is_durable() && !store_reachable);
@@ -105,29 +126,13 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
 
 /// 数据库架构版本这一格（顶层 `/health.storage_version`）。
 pub fn storage_version_health() -> Value {
-    let upgrade = crate::runtime_exec::storage_upgrade::last_progress();
     match crate::store_ops::storage_version_reconcile::last_report() {
         Some(report) => json!({
             "expected": report.expected,
             "stored": report.stored,
             "caught_up": report.is_caught_up(),
-            "upgrade_required": !report.is_caught_up(),
             "shape": report.shape,
             "rebuild": report.rebuild,
-            "upgrade": match &upgrade {
-                Some(progress) => json!({
-                    "state": progress.state(),
-                    "requested": progress.requested,
-                    "done": progress.done.len(),
-                    "done_dbnums": progress.done,
-                    "failed": progress.failed,
-                    "started_at": progress.started_at,
-                    "finished_at": progress.finished_at,
-                    "full_scope": progress.full_scope,
-                    "shared_wipe": progress.shared_wipe,
-                }),
-                None => json!({ "state": "idle" }),
-            },
         }),
         None => Value::Null,
     }
@@ -135,9 +140,9 @@ pub fn storage_version_health() -> Value {
 
 /// `/health.model_cache.realtime_history`。
 pub fn realtime_history_health() -> Value {
-    let state = crate::fast_model::realtime_history::RealtimeHistoryState::global();
+    let state = crate::history::realtime::RealtimeHistoryState::global();
     let stats = state.cache().stats();
-    let input = crate::fast_model::e3d_model_service::historical_input_stats();
+    let input = crate::model::service::historical_input_stats();
     json!({
         "cache_entries": stats.entries,
         "cache_capacity": stats.capacity,
@@ -250,7 +255,7 @@ pub fn room_feature_status(
     store_connected: bool,
     worker_alive: bool,
 ) -> Value {
-    use crate::fast_model::room_resident::ResidentLifecycle;
+    use crate::room::resident::ResidentLifecycle;
 
     if !crate::options::room_membership() {
         return json!({
@@ -262,7 +267,7 @@ pub fn room_feature_status(
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
     let initialization = increment.initialization_snapshot();
-    let (generation, problems) = match crate::fast_model::room_resident::lifecycle() {
+    let (generation, problems) = match crate::room::resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. } => (generation, Vec::new()),
         ResidentLifecycle::Degraded {
             generation,
@@ -278,7 +283,7 @@ pub fn room_feature_status(
             return json!({"status": "unavailable", "reason": reason});
         }
         ResidentLifecycle::Disabled { source } => {
-            if source == crate::fast_model::room_resident::STARTUP_NOT_EVALUATED_SOURCE
+            if source == crate::room::resident::STARTUP_NOT_EVALUATED_SOURCE
                 && initialization.startup_rooms_pending
             {
                 return json!({"status": "initializing", "reason": "startup-pending"});
@@ -540,14 +545,14 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
         "batch_failures": increment.batch_failure_snapshot(),
         "whole_library_retries": increment.whole_library_retry_snapshot(),
         "node_generate_ingest": crate::runtime_exec::node_generate_ingest::health_block(increment),
-        "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
+        "equip_derived": crate::spatial::cal_model::equip_model::equip_derived_snapshot(),
         "model_root_backoff": crate::model_domain::model_root_ledger::backoff_snapshot(),
         "model_catch_up_enqueued_total": crate::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
         "model_concurrency": crate::model_domain::model_concurrency::snapshot(),
         "geometry_concurrency": crate::store_ops::concurrency::snapshot(),
         "runtime_lag": crate::runtime_lag::snapshot(),
-        "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
-        "pbs": crate::fast_model::pbs_rebuild::health(),
+        "spatial_serial": crate::spatial::state::spatial_serial_snapshot(),
+        "pbs": crate::spatial::pbs_rebuild::health(),
         "sul_db": sul_db,
         "static_assets": ctx.static_assets,
         "debug_dbnums": debug_dbnums,
@@ -581,12 +586,6 @@ where
         .is_none()
     {
         degraded.push("storage_version_refresh");
-    }
-    if within_health_budget(crate::runtime_exec::storage_upgrade::reconcile_progress(increment))
-        .await
-        .is_none()
-    {
-        degraded.push("storage_upgrade_reconcile");
     }
     let (worker_alive, worker_idle_secs) = crate::runtime_exec::batch_worker::worker_liveness();
     let http_addresses = json!({
@@ -654,7 +653,7 @@ where
     );
     let spatial_tree = or_degraded(
         "spatial_tree",
-        within_health_budget(crate::fast_model::aabb_tree::spatial_tree_status()).await,
+        within_health_budget(crate::spatial::aabb_tree::spatial_tree_status()).await,
         &mut degraded,
         || Value::Null,
     );
@@ -669,20 +668,20 @@ where
         .map(|plan| plan.health_json())
         .unwrap_or(Value::Null);
     if matches!(
-        crate::fast_model::room_resident::lifecycle(),
-        crate::fast_model::room_resident::ResidentLifecycle::Degraded { .. }
+        crate::room::resident::lifecycle(),
+        crate::room::resident::ResidentLifecycle::Degraded { .. }
     ) {
         degraded.push("room");
     }
     let room_build = json!({
-        "resident": crate::fast_model::room_resident::resident_health(|dbnum| {
+        "resident": crate::room::resident::resident_health(|dbnum| {
             increment.watch_admits(dbnum)
         }),
         "bootstrap": increment.initialization_snapshot().room_bootstrap,
-        "parked": crate::fast_model::room_sync::room_reverse::parked_health(),
-        "alignment_debt": crate::fast_model::room_sync::room_recompute::alignment_debt_health().await,
-        "debt_sweep": crate::fast_model::room_sync::room_recompute::debt_sweep_health(),
-        "reinit": crate::fast_model::room_reinit::health(),
+        "parked": crate::room::reverse::parked_health(),
+        "alignment_debt": crate::room::recompute::alignment_debt_health().await,
+        "debt_sweep": crate::room::recompute::debt_sweep_health(),
+        "reinit": crate::room::reinit::health(),
     });
     let read_through = match within_health_budget(read_through_health).await {
         Some(health) => health,
@@ -717,7 +716,7 @@ where
         object.insert("geom_errors".into(), json!(geom_errors));
         object.insert(
             "catalogue_reconcile".into(),
-            json!(crate::fast_model::model_coverage::catalogue_reconcile_snapshot()),
+            json!(crate::model::coverage::catalogue_reconcile_snapshot()),
         );
         object.insert(
             "generator_reconcile".into(),

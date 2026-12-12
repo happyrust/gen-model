@@ -40,8 +40,7 @@ use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
-use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
-use crate::fast_model::*;
+use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;
@@ -795,7 +794,7 @@ impl<'a> IncrementWatcher<'a> {
         // sweep 是文件驱动的：从盘上有的文件出发逐个过门，所以「MDB 声明了却没文件」
         let mut seen_design_dbnums: BTreeSet<u32> = BTreeSet::new();
         // 目录库文件 → 文件最新会话。目录库不进数据面（ADR-058 D1），但它的会话前移
-        let mut catalogue_observed: crate::fast_model::model_coverage::ObservedCatalogueFiles =
+        let mut catalogue_observed: crate::model::coverage::ObservedCatalogueFiles =
             BTreeMap::new();
         let mut catalogue_unreadable: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
@@ -1457,25 +1456,25 @@ impl<'a> IncrementWatcher<'a> {
         if surface == SweepSurface::Full {
             let observed = catalogue_observed.len();
             let verdict =
-                crate::fast_model::model_coverage::reconcile_catalogue_versions_after_sweep(
+                crate::model::coverage::reconcile_catalogue_versions_after_sweep(
                     self.increment.clone(),
                     origin,
                     catalogue_observed,
                     origin == "reconcile",
                 );
             match verdict {
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
+                crate::model::coverage::CatalogueSweepVerdict::Run { trigger } => {
                     sweep_log::note(format!(
                         "[{origin}] 目录版本核对已另起任务（{trigger}，本轮观察到 {observed} 个目录库）：\
                      目录库不进数据批次，前移只触发模型面重算引用它的根；结果见 /health.catalogue_reconcile"
                     ))
                 }
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Seeded => {
+                crate::model::coverage::CatalogueSweepVerdict::Seeded => {
                     log::debug!(
                         "[{origin}] 首轮 sweep 记下 {observed} 个目录库的最新会话；启动那次目录版本核对归 reconcile_model_coverage_at_startup"
                     )
                 }
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Unchanged => {}
+                crate::model::coverage::CatalogueSweepVerdict::Unchanged => {}
             }
             if !catalogue_unreadable.is_empty() {
                 sweep_log::note(format!(
@@ -1801,7 +1800,7 @@ impl<'a> IncrementWatcher<'a> {
         // 快道自己那一小份遮蔽名单（被叶子代表的抽取父文件、被精确副本遮蔽的别名）。
         let mut shadowed: Vec<String> = Vec::new();
         let mut manifest_totals = Vec::new();
-        let mut catalogue_observed: crate::fast_model::model_coverage::ObservedCatalogueFiles =
+        let mut catalogue_observed: crate::model::coverage::ObservedCatalogueFiles =
             BTreeMap::new();
         let mut escalate: Option<String> = None;
         let time = Instant::now();
@@ -2389,21 +2388,21 @@ impl<'a> IncrementWatcher<'a> {
         // CATA 观察部分并入（没扫到的库观察原样保留），前移仍触发目录核对。
         if !catalogue_observed.is_empty() {
             let observed = catalogue_observed.len();
-            match crate::fast_model::model_coverage::observe_catalogue_files_partial(
+            match crate::model::coverage::observe_catalogue_files_partial(
                 self.increment.clone(),
                 origin,
                 &catalogue_observed,
             ) {
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Run { trigger } => {
+                crate::model::coverage::CatalogueSweepVerdict::Run { trigger } => {
                     sweep_log::note(format!(
                         "[{origin}] 目录版本核对已另起任务（{trigger}，快道本轮观察到 {observed} 个目录库文件）：\
                          结果见 /health.catalogue_reconcile"
                     ));
                 }
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Seeded => {
+                crate::model::coverage::CatalogueSweepVerdict::Seeded => {
                     log::debug!("[{origin}] 快道首轮记下 {observed} 个目录库文件会话");
                 }
-                crate::fast_model::model_coverage::CatalogueSweepVerdict::Unchanged => {}
+                crate::model::coverage::CatalogueSweepVerdict::Unchanged => {}
             }
         }
 
@@ -3891,33 +3890,24 @@ pub(crate) async fn refresh_world_transform_products(
 
     for chunk in refnos_vec.chunks(TRANSFORM_BATCH_SIZE) {
         let mut update_sqls = Vec::new();
-        let mut transform_map: HashMap<u64, String> = HashMap::new();
 
         // 批量计算和更新
         for &refno in chunk {
             // 重新计算该节点的世界变换矩阵
             if let Some(world_transform) = get_world_transform(refno).await? {
-                // 必须写成 `trans:⟨hash⟩` 记录链接，不能直接塞裸对象：全部读者取的都是
-                // `world_trans.d`（`query_insts`、`update_inst_relate_aabbs_by_refnos`…），
-                // 而 inst_relate 是 schemaless 表，裸对象会被静默接受、`.d` 变成 none，
+                // 世界变换只以值字段 `world_trans_d` 写在 inst_relate 行上，读者
+                // （`query_insts`、`update_inst_relate_aabbs_by_refnos`…）都直接读它。
                 let json = serde_json::to_string(&world_transform)
                     .map_err(|e| anyhow::anyhow!("序列化Transform失败: {}", e))?;
-                let transform_hash = aios_core::gen_transform_hash(&world_transform);
-                // world_trans_d 与指针同语句原子写（P4 写时物化）：值在内存渲染
                 update_sqls.push(format!(
-                    "UPDATE {} SET world_trans = trans:⟨{}⟩, world_trans_d = {};",
+                    "UPDATE {} SET world_trans_d = {};",
                     refno.to_inst_relate_key(),
-                    transform_hash,
                     json
                 ));
-                transform_map.entry(transform_hash).or_insert(json);
             } else {
                 anyhow::bail!("无法计算已有模型节点 {refno} 的 world transform");
             }
         }
-
-        // trans 记录要先落库，否则 world_trans 会指向不存在的记录，`.d` 一样取不到。
-        crate::fast_model::utils::save_transforms_to_surreal(&transform_map).await?;
 
         // 指针批量改指：与 trans 记录、AABB 指针同一条写路由——暂存窗口内进
         if !update_sqls.is_empty() {

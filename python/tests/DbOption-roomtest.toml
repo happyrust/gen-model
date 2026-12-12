@@ -2,8 +2,9 @@
 # 在线档 pytest 专用配置（python/tests/）
 #
 # 从 testbed/DbOption-pytest.toml 拷贝（2026-08-12），差异只有五处：
-#   1. v_port=8071：conftest 自起的一次性内存 SurrealDB（bin/surreal.exe），
-#      进程退出即全部丢弃——不碰 8009 正式库、也不碰 8019 testbed 库；
+#   1. v_port=8071：conftest 自起的一次性 rocksdb SurrealDB（bin/surreal.exe，
+#      数据在 target/pytest-surreal、内存硬上限 2 GB），session 结束即删——
+#      不碰 8009 正式库、也不碰 8019 testbed 库；
 #   2. room_key_word=["ZZ-R-"]：历史上只匹配合成夹具那一间房（/ZZ-R-K100）；
 #      夹具与房间对拍档已随房间独立流程删除（ADR-073 D1），这一键留着只是
 #      不让 8071 上任何真名字被误圈成房间；
@@ -28,7 +29,7 @@ sync_versioned = false
 sync_tidb = false
 replace_dbs = true
 enable_index = false
-sync_chunk_size = 10_0000
+sync_chunk_size = 10_000
 
 #项目设置：testbed 项目副本（Sync-TestbedProjects.ps1 维护）
 project_path = "D:/work/plant-code/old/gen-model/python/testbed/projects"

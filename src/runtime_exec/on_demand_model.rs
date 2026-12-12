@@ -18,7 +18,7 @@ pub use crate::runtime_exec::increment_host::root_failure_is_retryable;
 use crate::runtime_exec::increment_host::{IncrementHost, InitializationNotReady};
 use crate::runtime_exec::manual_update::generate_unit_model;
 use crate::runtime_exec::mesh_purge::{self, ClearGeometry, MeshPurgeReport};
-use crate::fast_model::model_coverage::{
+use crate::model::coverage::{
     SessionRule, generation_root_cache_current, generation_roots_cache_current,
     target_current_under,
 };
@@ -106,7 +106,7 @@ impl OnDemandModelService {
                 targets.sort_unstable_by_key(|r| (r.word0, r.word1));
                 targets.dedup();
                 for scope_root in &targets {
-                    let tombstone = crate::fast_model::model_db_adapter::render_spooled_scope_deletion(
+                    let tombstone = crate::model::db_adapter::render_spooled_scope_deletion(
                         *scope_root,
                         &targets,
                         &[],
@@ -616,7 +616,7 @@ impl OnDemandModelService {
         force: bool,
     ) -> anyhow::Result<OnDemandModelResult> {
         // 从进门到出门都算「在用生成输入」：先删要二十多秒，中途不让闲时释放把上一次用过的输入放掉。
-        let _generating = crate::fast_model::model_idle_release::hold();
+        let _generating = crate::model::idle_release::hold();
         if force {
             // 先删后生成（见 `clear_model_scope`）。放在解根之后、逐根加锁之前：清理自己拿
             // 根锁 / 库级锁，范围内有根正在生成就按「正在后台生成」回，不与它抢。
@@ -1144,15 +1144,15 @@ async fn align_room_reference_before_generate(root: RefnoEnum) {
         return;
     }
     let refresh =
-        crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+        crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     if matches!(
         refresh,
-        crate::fast_model::room_resident::RoomReferenceRefresh::Rebuilt {
+        crate::room::resident::RoomReferenceRefresh::Rebuilt {
             generation_changed: true,
             ..
         }
     ) {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
 }
 
@@ -1203,11 +1203,11 @@ async fn memory_root_current(root: RefnoEnum, rule: SessionRule) -> anyhow::Resu
 }
 
 fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: SessionRule) -> bool {
-    crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+    crate::model::service::parse_refno(&root.to_pdms_str())
         .ok()
         .and_then(|root| {
-            crate::fast_model::model_memory_store::ModelMemoryStore::global().receipt(
-                crate::fast_model::model_memory_store::ProjectionScope::Current,
+            crate::model::memory_store::ModelMemoryStore::global().receipt(
+                crate::model::memory_store::ProjectionScope::Current,
                 root,
             )
         })
@@ -1235,7 +1235,7 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
 async fn generation_source_identity(root: RefnoEnum) -> anyhow::Result<String> {
     tokio::task::spawn_blocking(move || {
         let native = crate::model_domain::generation_root::refno_to_e3d(root);
-        let version = crate::fast_model::model_source::root_source_version(native)?;
+        let version = crate::model::source::root_source_version(native)?;
         cached_commit_token(&version.file)
     })
     .await?
@@ -1307,7 +1307,7 @@ async fn cached_durable_renderable_count(root: RefnoEnum) -> anyhow::Result<usiz
         return Ok(hit);
     }
     let count =
-        crate::fast_model::model_record_reader::durable_renderable_count(&SUL_DB, root).await?;
+        crate::model::record_reader::durable_renderable_count(&SUL_DB, root).await?;
     let mut cache = DURABLE_COUNTS
         .get()
         .expect("durable count cache")
@@ -1337,17 +1337,17 @@ fn insert_bounded<K: Eq + std::hash::Hash, V>(
 }
 
 fn memory_counts(roots: &[RefnoEnum]) -> InstanceCounts {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let mut ids = std::collections::HashSet::new();
     for root in roots {
-        let Ok(root) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        let Ok(root) = crate::model::service::parse_refno(&root.to_pdms_str())
         else {
             continue;
         };
         ids.extend(
             store
                 .records_of_root(
-                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    crate::model::memory_store::ProjectionScope::Current,
                     root,
                 )
                 .into_iter()
@@ -1364,18 +1364,18 @@ async fn counts_with_durable_fallback(
     roots: &[RefnoEnum],
     allow_durable: bool,
 ) -> anyhow::Result<InstanceCounts> {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let mut ids = std::collections::HashSet::new();
     let mut cold_roots = Vec::new();
     let mut seen_cold = std::collections::HashSet::new();
     for root in roots {
-        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        let Ok(parsed) = crate::model::service::parse_refno(&root.to_pdms_str())
         else {
             continue;
         };
         if store
             .receipt(
-                crate::fast_model::model_memory_store::ProjectionScope::Current,
+                crate::model::memory_store::ProjectionScope::Current,
                 parsed,
             )
             .is_some()
@@ -1383,7 +1383,7 @@ async fn counts_with_durable_fallback(
             ids.extend(
                 store
                     .records_of_root(
-                        crate::fast_model::model_memory_store::ProjectionScope::Current,
+                        crate::model::memory_store::ProjectionScope::Current,
                         parsed,
                     )
                     .into_iter()
@@ -1413,15 +1413,15 @@ async fn counts_with_durable_fallback(
 }
 
 fn memory_line_count(roots: &[RefnoEnum]) -> usize {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let mut seen = std::collections::HashSet::new();
     for root in roots {
-        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        let Ok(parsed) = crate::model::service::parse_refno(&root.to_pdms_str())
         else {
             continue;
         };
         for line in store.lines_of_root(
-            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            crate::model::memory_store::ProjectionScope::Current,
             parsed,
         ) {
             seen.insert(line.record_id);
@@ -1434,23 +1434,23 @@ async fn line_count_with_durable_fallback(
     roots: &[RefnoEnum],
     allow_durable: bool,
 ) -> anyhow::Result<usize> {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let mut mem_ids = std::collections::HashSet::new();
     let mut cold = Vec::new();
     let mut seen_cold = std::collections::HashSet::new();
     for root in roots {
-        let Ok(parsed) = crate::fast_model::e3d_model_service::parse_refno(&root.to_pdms_str())
+        let Ok(parsed) = crate::model::service::parse_refno(&root.to_pdms_str())
         else {
             continue;
         };
         let lines = store.lines_of_root(
-            crate::fast_model::model_memory_store::ProjectionScope::Current,
+            crate::model::memory_store::ProjectionScope::Current,
             parsed,
         );
         if !lines.is_empty()
             || store
                 .receipt(
-                    crate::fast_model::model_memory_store::ProjectionScope::Current,
+                    crate::model::memory_store::ProjectionScope::Current,
                     parsed,
                 )
                 .is_some()
@@ -1472,7 +1472,7 @@ async fn line_count_with_durable_fallback(
     });
     for parsed in cold {
         let _probe = crate::bench_probe::span("counts.durable_line_count_per_root");
-        durable_total += crate::fast_model::line_rows::durable_scope_line_count(
+        durable_total += crate::model::line_rows::durable_scope_line_count(
             &*aios_core::SUL_DB,
             parsed,
         )
@@ -2269,11 +2269,11 @@ mod tests {
             anyhow::Error::new(InitializationNotReady {
                 snapshot: increment.initialization_snapshot(),
             }),
-            anyhow::Error::new(crate::fast_model::model_memory_store::OverlayRejected)
+            anyhow::Error::new(crate::model::memory_store::OverlayRejected)
                 .context("publish"),
             anyhow::anyhow!(
                 "{}: room resident model is not ready (loading)",
-                crate::fast_model::room_resident::RESIDENT_MODEL_UPDATING
+                crate::room::resident::RESIDENT_MODEL_UPDATING
             )
             .context("房间归属"),
             anyhow::Error::new(DirectStoreError::Session {

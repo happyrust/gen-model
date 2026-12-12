@@ -34,7 +34,7 @@ from typing import Any
 # 手抄常量，靠测试自锁：`python/tests/test_client_offline.py::
 # test_expected_version_tracks_the_crate_version` 会拿它跟 Cargo.toml 对表，
 # release bump 忘了同步这里，CI 的离线档立刻红。
-EXPECTED_SERVER_VERSION = "0.1.66"
+EXPECTED_SERVER_VERSION = "0.2.0"
 
 MESH_BATCH_STREAM_MAGIC = b"PMB1"
 MESH_BATCH_TRAILER_MAGIC = b"PMBE"
@@ -642,21 +642,6 @@ class AiosClient:
 
     def rooms_rebuild(self) -> dict:
         return self._request("POST", "/rooms/rebuild", {})
-
-    def storage_version_upgrade(
-        self,
-        dbnums: Sequence[int] | None = None,
-        project: str | None = None,
-        *,
-        mdb: str | None = None,
-        namespace: str | None = None,
-    ) -> dict:
-        body: dict[str, Any] = self._identity(project, mdb, namespace)
-        if dbnums is not None:
-            if isinstance(dbnums, (str, bytes, bytearray)):
-                raise TypeError("dbnums 必须是 int 序列，不能是 str/bytes")
-            body["dbnums"] = list(dbnums)
-        return self._request("POST", "/storage-version/upgrade", body)
 
     def model_records(
         self,

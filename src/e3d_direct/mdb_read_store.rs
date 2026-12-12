@@ -351,7 +351,7 @@ impl MdbReadProvider {
                 schema.shared_attlib(),
                 Box::new(directory.as_ref().clone()),
             )
-            .with_element_cache(),
+            .with_element_cache_limit(crate::options::mdb_read_cache_max_entries()),
         );
         let current = Arc::new(MdbReadStore::new(schema.clone(), directory.clone(), set, 1));
         Arc::new(Self {
@@ -493,6 +493,34 @@ pub fn invalidate_all() -> anyhow::Result<usize> {
     }
     drop(old_stores);
     Ok(dropped)
+}
+
+/// `/health.model_cache.mdb_read_store` 的非阻塞聚合快照。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MdbReadCacheHealth {
+    pub providers: usize,
+    pub opened_dbnums: usize,
+    pub cached_elements: usize,
+    pub max_entries: usize,
+}
+
+/// 汇总进程内所有已装载 `MdbReadProvider` 的打开库数与缓存元素数；任何锁争用时返回 `None`。
+pub fn all_cache_stats() -> Option<MdbReadCacheHealth> {
+    let snapshot: Vec<Arc<MdbReadProvider>> = {
+        let guard = providers().try_lock().ok()?;
+        guard.values().cloned().collect()
+    };
+    let mut health = MdbReadCacheHealth {
+        providers: snapshot.len(),
+        max_entries: crate::options::mdb_read_cache_max_entries(),
+        ..Default::default()
+    };
+    for provider in snapshot {
+        let view = provider.current.try_lock().ok()?;
+        health.opened_dbnums += view.set.db_numbers().len();
+        health.cached_elements += view.cached_elements();
+    }
+    Some(health)
 }
 
 /// Observability only. Health must not create a provider, check source files,
@@ -837,6 +865,18 @@ mod tests {
 
         let opened = provider.view().expect("view after read");
         assert_eq!(opened.opened_dbnums(), vec![9191]);
+        let agg = all_cache_stats().expect("all_cache_stats readable");
+        assert!(agg.providers >= 1);
+        assert!(agg.opened_dbnums >= 1);
+        assert!(agg.cached_elements >= 1);
+        assert_eq!(agg.max_entries, crate::options::mdb_read_cache_max_entries());
+
+        let _lock = providers().lock().expect("lock providers");
+        assert!(
+            all_cache_stats().is_none(),
+            "all_cache_stats must return None without blocking when providers lock is held"
+        );
+        drop(_lock);
 
         let dropped = invalidate_all().expect("invalidate_all");
         assert!(dropped >= 1, "invalidate_all must drop the opened dbnum");

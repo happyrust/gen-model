@@ -9,7 +9,7 @@ use std::f64::consts::FRAC_PI_2;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
-use aios_database::fast_model::e3d_model_service::parse_refno;
+use aios_database::model::service::parse_refno;
 use aios_database::mbd::civil_faces::{
     CorridorHit, LOCATE_CORRIDOR_HALF_WIDTH_MM, LOCATE_RAY_MM, SectionBox, candidate_aabb,
     civil_candidate, curved_wall, locate_candidates, prism_faces, ray_corridors,

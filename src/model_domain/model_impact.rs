@@ -288,20 +288,19 @@ pub fn attribute_no_event(raw_name: &str) -> bool {
     wnoevt_no_event_names().contains(&normalize_attribute_name(raw_name))
 }
 
-/// gen-model 侧的模型面读点模块（开发计划 2026-09-15 D2 / S5）：目录求值入口、房间、结构连接、电缆端点、
+/// gen-model 侧的模型面读点模块（开发计划 2026-09-15 D2 / S5）：房间、结构连接、电缆端点、
 /// direct 窗口规划器与刚体前移。生成读取集合的第二半从这些文件里扫（第一半是 e3d-model 整个 `src`，
 /// 由它自己的 `data/attribute-read-set.json` 交付）。与 `output/gen_read_set.py::GEN_MODEL_READ_MODULES`
 /// 一字不差，守卫钉两边相等。
-pub const GEN_MODEL_READ_MODULES: [&str; 10] = [
-    "src/fast_model/cata_model.rs",
-    "src/fast_model/room_model.rs",
-    "src/fast_model/room_topology.rs",
-    "src/fast_model/room_predicate.rs",
-    "src/fast_model/room_resident.rs",
-    "src/fast_model/room_sync/room_read_through.rs",
+pub const GEN_MODEL_READ_MODULES: [&str; 9] = [
+    "src/room/model.rs",
+    "src/room/topology.rs",
+    "src/room/predicate.rs",
+    "src/room/resident.rs",
+    "src/room/read_through.rs",
     "src/model_domain/structural_connection.rs",
     "src/model_domain/cable_endpoint.rs",
-    "src/fast_model/window_root_plan.rs",
+    "src/model/window_root_plan.rs",
     "src/model_domain/rigid_motion.rs",
 ];
 
@@ -1775,10 +1774,10 @@ mod tests {
     }
 
     fn strip_test_module(source: &str) -> &str {
-        match source.find("#[cfg(test)]") {
-            Some(cut) => &source[..cut],
-            None => source,
-        }
+        let cut = source.match_indices("#[cfg(test)]").find_map(|(at, attr)| {
+            source[at + attr.len()..].trim_start().starts_with("mod ").then_some(at)
+        });
+        cut.map_or(source, |cut| &source[..cut])
     }
 
     fn uppercase_literals(source: &str, out: &mut BTreeSet<String>) {
@@ -1942,7 +1941,7 @@ mod tests {
             other,
             "gen_model.non_attribute_literals 与源码重扫不一致，重跑 output/gen_read_set.py"
         );
-        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "DESP", "ENDREF", "JOIE", "JOIS", "PARA", "PFRE", "ROUTND", "STAREF"]);
+        assert_eq!(file.gen_model.names, ["CFRA", "CREF", "DESP", "ENDREF", "JOIE", "JOIS", "PFRE", "ROUTND", "STAREF"]);
         assert!(file.gen_model.design_side_names.is_empty());
         // e3d-io 目录求值那一侧整体不投票，只有它在设计元素上读的那几个名字进并集（GitHub #132；
         let design_side = sorted_set(&file.e3d_io_catalogue_eval.design_side_names);
@@ -2322,7 +2321,7 @@ mod tests {
     /// 它是在**设计元素**上读的，所以进第二票（`generation_read_set.json` 的
     #[test]
     fn a_support_whose_component_reference_alone_changed_is_not_let_through_the_metadata_gate() {
-        use crate::fast_model::window_root_plan::{
+        use crate::model::window_root_plan::{
             change_is_metadata_only, change_metadata_tier, metadata_only_change_seeds_no_root,
         };
         assert_eq!(raw_dchc_code("COMPRE"), Some(0));
@@ -2438,7 +2437,7 @@ mod tests {
         assert_eq!(mixed.effects, vec![AttributeEffect::DataOnly]);
         assert_eq!(classify_operation_impact(&modified_operation_with_attrs(&["NAME", "DIR"])), OperationImpact::Regen);
         assert_eq!(metadata_only_tier(["NAME", "DUTY"]), Some(NoModelTier::UnreadAttribute));
-        let gate = include_str!("../fast_model/window_root_plan.rs");
+        let gate = include_str!("../model/window_root_plan.rs");
         assert!(gate.contains("model_impact::metadata_only_tier"), "元数据门必须共用 metadata_only_tier");
         assert!(gate.contains("model_impact::attribute_is_metadata_only"), "元数据门文档必须指回 attribute_is_metadata_only");
     }

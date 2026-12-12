@@ -422,7 +422,7 @@ pub(crate) fn lod_mesh_dir(
 ) -> Result<std::path::PathBuf, ApiError> {
     match lod {
         0 => Ok(base),
-        1 => Ok(aios_database::fast_model::mesh_lod1::lod1_dir(&base)),
+        1 => Ok(aios_database::model::mesh_lod1::lod1_dir(&base)),
         other => Err(ApiError::bad_request(format!("lod 只支持 0 或 1: {other}"))),
     }
 }
@@ -457,7 +457,12 @@ pub async fn mesh_glb(
     let lod = query.lod.unwrap_or(0);
     let dir = lod_mesh_dir(aios_database::options::meshes_dir(), lod)?;
     let path = dir.join(format!("{stem}.mesh"));
-    let bytes = match tokio::fs::read(&path).await {
+    // 生成进行中的新网格可能只在日志与内存里，单文件稍后才发布：`read_mesh_bytes` 兜这一段。
+    let read_path = path.clone();
+    let read = tokio::task::spawn_blocking(move || aios_database::model::mesh_store::read_mesh_bytes(&read_path))
+        .await
+        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("读取网格任务异常结束: {error}")))?;
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(ApiError::not_found(if lod == 0 {
@@ -497,7 +502,7 @@ pub async fn mesh_glb(
             "public, max-age=604800",
             format!(
                 "\"{stem}-lod1v{}\"",
-                aios_database::fast_model::mesh_lod1::LOD1_POLICY_VERSION
+                aios_database::model::mesh_lod1::LOD1_POLICY_VERSION
             ),
         )
     };

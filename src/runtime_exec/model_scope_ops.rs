@@ -8,10 +8,10 @@ use anyhow::Context;
 use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
 
-use crate::fast_model::e3d_model_service::E3dModelService;
-use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-use crate::fast_model::model_types::parse_refno;
-use crate::fast_model::model_write_behind::{self, FlushBudget};
+use crate::model::service::E3dModelService;
+use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::model::types::parse_refno;
+use crate::model::write_behind::{self, FlushBudget};
 use crate::model_domain::direct_tree::{DirectTreeService, GroupGenerationScope};
 use crate::model_domain::generation_root::{
     GenerationRoot, configured_delivery_unit_types, refno_from_e3d,
@@ -46,7 +46,7 @@ pub async fn flush_newly_generated_roots(roots: &[String]) {
     if generated_refnos.is_empty() {
         return;
     }
-    let _ = model_write_behind::flush_roots(
+    let _ = write_behind::flush_roots(
         &generated_refnos,
         FlushBudget {
             max_attempts_per_root: 3,

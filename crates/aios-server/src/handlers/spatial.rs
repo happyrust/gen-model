@@ -8,26 +8,27 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use aios_database::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use aios_database::{spatial::clearance, spatial::query};
+use aios_surface_clearance as surface_clearance;
 use crate::{ApiError, AppState};
 use super::*;
 
 /// `GET /api/v1/spatial/nearby[/refnos]` 的 query 串：身份三格 + 查询参数原文。
-/// 查询参数全部按字串收、由 `spatial_query::SpatialQueryParams::parse` 解析：`serde(flatten)`
+/// 查询参数全部按字串收、由 `spatial::query::SpatialQueryParams::parse` 解析：`serde(flatten)`
 /// 「invalid type: string」；自己解还能给出中文错误信息。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialNearbyReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_query::RawSpatialQuery,
+    pub query: query::RawSpatialQuery,
 }
 
 /// `spatial/*` 的错误：`ApiError` 之外多一档「空间树未就绪」（spec §4.13）。
 #[derive(Debug)]
 pub enum SpatialApiError {
     Api(ApiError),
-    NotReady(aios_database::fast_model::spatial_state::SpatialTreeState),
+    NotReady(aios_database::spatial::state::SpatialTreeState),
 }
 
 impl From<ApiError> for SpatialApiError {
@@ -36,9 +37,9 @@ impl From<ApiError> for SpatialApiError {
     }
 }
 
-impl From<spatial_query::SpatialQueryError> for SpatialApiError {
-    fn from(error: spatial_query::SpatialQueryError) -> Self {
-        use spatial_query::SpatialQueryError;
+impl From<query::SpatialQueryError> for SpatialApiError {
+    fn from(error: query::SpatialQueryError) -> Self {
+        use query::SpatialQueryError;
         match error {
             SpatialQueryError::BadRequest(message) => Self::Api(ApiError::bad_request(message)),
             SpatialQueryError::NotFound(message) => Self::Api(ApiError::not_found(message)),
@@ -69,7 +70,7 @@ impl IntoResponse for SpatialApiError {
         match self {
             Self::Api(error) => error.into_response(),
             Self::NotReady(state) => {
-                let retry_after = spatial_query::RETRY_AFTER_SECS;
+                let retry_after = query::RETRY_AFTER_SECS;
                 let body = json!({
                     "code": "spatial_not_ready",
                     "message": format!(
@@ -93,9 +94,9 @@ impl IntoResponse for SpatialApiError {
 /// 拿树的读锁**之前**读完——查询流水线整段都在锁内跑，不能在那里等 I/O。
 /// 其它 `source_mode` 直接给 `None`，一次库都不读。
 pub(crate) async fn prepare_centerline(
-    source_mode: spatial_query::SourceMode,
+    source_mode: query::SourceMode,
     branch: Option<RefU64>,
-) -> Result<Option<aios_database::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+) -> Result<Option<aios_database::spatial::centerline::BranCenterline>, SpatialApiError> {
     prepare_centerline_versioned(source_mode, branch)
         .await
         .map(|prepared| prepared.map(|(centerline, _version)| centerline))
@@ -103,18 +104,18 @@ pub(crate) async fn prepare_centerline(
 
 /// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
 pub(crate) async fn prepare_centerline_versioned(
-    source_mode: spatial_query::SourceMode,
+    source_mode: query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<
     Option<(
-        aios_database::fast_model::spatial_centerline::BranCenterline,
-        spatial_clearance::ModelVersionJson,
+        aios_database::spatial::centerline::BranCenterline,
+        clearance::ModelVersionJson,
     )>,
     SpatialApiError,
 > {
-    use aios_database::fast_model::spatial_centerline::BranCenterline;
+    use aios_database::spatial::centerline::BranCenterline;
 
-    if source_mode != spatial_query::SourceMode::BranCenterline {
+    if source_mode != query::SourceMode::BranCenterline {
         return Ok(None);
     }
     let Some(branch) = branch else {
@@ -123,7 +124,7 @@ pub(crate) async fn prepare_centerline_versioned(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
-    let version = spatial_clearance::ModelVersionJson {
+    let version = clearance::ModelVersionJson {
         dbnum: query.source_version.dbnum,
         sesno: query.source_version.sesno,
     };
@@ -144,7 +145,7 @@ pub(crate) async fn query_branch(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()
@@ -172,7 +173,7 @@ pub(crate) async fn query_branch_for_rule_check(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()
@@ -203,8 +204,8 @@ pub struct SpatialCenterlineReq {
 pub async fn spatial_centerline(
     State(state): State<AppState>,
     Query(request): Query<SpatialCenterlineReq>,
-) -> Result<Json<aios_database::fast_model::spatial_centerline::CenterlineResponse>, SpatialApiError> {
-    use aios_database::fast_model::spatial_centerline::{
+) -> Result<Json<aios_database::spatial::centerline::CenterlineResponse>, SpatialApiError> {
+    use aios_database::spatial::centerline::{
         BranCenterline, centerline_response_with_diameters,
     };
 
@@ -236,25 +237,25 @@ pub async fn spatial_centerline(
 pub async fn spatial_nearby(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<spatial_query::NearbyResponse>, SpatialApiError> {
+) -> Result<Json<query::NearbyResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby(&params, centerline.as_ref(), service).await?;
+    let response = query::nearby(&params, centerline.as_ref(), service).await?;
     Ok(Json(response))
 }
 
 /// 目标是 refno 就给它，点模式没有 refno。中心线模式下的「必须给 refno」由参数解析挡，
-pub(crate) fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<RefU64> {
+pub(crate) fn branch_of(params: &query::SpatialQueryParams) -> Option<RefU64> {
     match params.target {
-        spatial_query::Target::Refno(refno) => Some(refno),
-        spatial_query::Target::Position(_) => None,
+        query::Target::Refno(refno) => Some(refno),
+        query::Target::Position(_) => None,
     }
 }
 
@@ -262,10 +263,10 @@ pub(crate) fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<Re
 pub async fn spatial_nearby_branches(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<aios_database::fast_model::spatial_branches::NearbyBranchesResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::branches::NearbyBranchesResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     // This route has one fixed coverage contract; do not silently ignore filters.
     if request.query.source_mode.is_some()
         || request.query.nouns.is_some()
@@ -289,7 +290,7 @@ pub async fn spatial_nearby_branches(
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(
-        aios_database::fast_model::spatial_branches::nearby(&params, service).await?,
+        aios_database::spatial::branches::nearby(&params, service).await?,
     ))
 }
 
@@ -302,7 +303,7 @@ pub async fn spatial_nearby_branches(
 pub async fn spatial_rooms(
     State(state): State<AppState>,
     Query(request): Query<SpatialRoomsReq>,
-) -> Result<Json<aios_database::fast_model::spatial_rooms::RoomsResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::rooms::RoomsResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let member_counts =
         aios_surface_clearance::parse_flag("member_counts", request.member_counts.as_deref(), false)
@@ -313,12 +314,12 @@ pub async fn spatial_rooms(
         .await
         .map_err(ApiError::from_domain)?;
     let (mut response, model) = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::spatial_rooms::list_rooms_with_model(service.as_ref())
+        aios_database::spatial::rooms::list_rooms_with_model(service.as_ref())
     })
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
     if member_counts && let Some(model) = model {
-        aios_database::fast_model::spatial_room_counts::attach_member_counts(
+        aios_database::spatial::room_counts::attach_member_counts(
             &mut response,
             &model.map.rooms,
         )
@@ -340,17 +341,17 @@ pub struct SpatialRoomsReq {
 pub async fn spatial_nearby_refnos(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<spatial_query::NearbyRefnosResponse>, SpatialApiError> {
+) -> Result<Json<query::NearbyRefnosResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_refnos(&params, centerline.as_ref(), service).await?;
+    let response = query::nearby_refnos(&params, centerline.as_ref(), service).await?;
     Ok(Json(response))
 }
 
@@ -369,15 +370,15 @@ pub struct SpatialTreeReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_query::RawSpatialQuery,
+    pub query: query::RawSpatialQuery,
     #[serde(flatten)]
     pub leaves: RawLeafSelector,
 }
 
 pub(crate) fn tree_options(
     raw: &RawLeafSelector,
-) -> Result<aios_database::fast_model::spatial_tree_view::TreeOptions, SpatialApiError> {
-    use aios_database::fast_model::spatial_tree_view::{LeafSelector, TreeOptions};
+) -> Result<aios_database::spatial::tree_view::TreeOptions, SpatialApiError> {
+    use aios_database::spatial::tree_view::{LeafSelector, TreeOptions};
     let only = LeafSelector::parse(raw.unit.as_deref(), raw.other_noun.as_deref())
         .map_err(ApiError::bad_request)?;
     let tubes = aios_surface_clearance::parse_flag("tubes", raw.tubes.as_deref(), false)
@@ -396,10 +397,10 @@ pub(crate) fn tree_options(
 pub async fn spatial_nearby_tree(
     State(state): State<AppState>,
     Query(request): Query<SpatialTreeReq>,
-) -> Result<Json<aios_database::fast_model::spatial_tree_view::TreeResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::tree_view::TreeResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
@@ -407,7 +408,7 @@ pub async fn spatial_nearby_tree(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_tree(
+    let response = query::nearby_tree(
         &params,
         centerline.as_ref(),
         service,
@@ -425,7 +426,7 @@ pub async fn spatial_room_tree(
     State(state): State<AppState>,
     Path(refno): Path<String>,
     Query(request): Query<SpatialTreeReq>,
-) -> Result<Json<aios_database::fast_model::spatial_tree_view::TreeResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::tree_view::TreeResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let room = RefU64::from_str(refno.trim())
         .ok()
@@ -433,7 +434,7 @@ pub async fn spatial_room_tree(
         .ok_or_else(|| {
             ApiError::bad_request(format!("房间 refno 格式非法（应为 a_b）: {refno}"))
         })?;
-    let params = aios_database::fast_model::spatial_tree_view::room_tree_params(room, &request.query)
+    let params = aios_database::spatial::tree_view::room_tree_params(room, &request.query)
         .map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
     let service = state
@@ -441,7 +442,7 @@ pub async fn spatial_room_tree(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_tree(
+    let response = query::nearby_tree(
         &params,
         None,
         service,
@@ -458,7 +459,7 @@ pub struct SpatialClearanceReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_clearance::RawClearanceQuery,
+    pub query: clearance::RawClearanceQuery,
 }
 
 /// GET /api/v1/spatial/nearest-clearance — 沿 BRAN 中心线（或按源包围盒）找每组最近的目标，
@@ -466,10 +467,10 @@ pub struct SpatialClearanceReq {
 pub async fn spatial_nearest_clearance(
     State(state): State<AppState>,
     Query(request): Query<SpatialClearanceReq>,
-) -> Result<Json<spatial_clearance::ClearanceResponse>, SpatialApiError> {
+) -> Result<Json<clearance::ClearanceResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
     let (centerline, model_version) = match prepared {
         Some((centerline, version)) => (Some(centerline), Some(version)),
@@ -480,7 +481,7 @@ pub async fn spatial_nearest_clearance(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_clearance::nearest_clearance(
+    let response = clearance::nearest_clearance(
         &params,
         centerline.as_ref(),
         model_version,
@@ -601,7 +602,7 @@ pub struct SpatialPipeClearanceReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: aios_database::fast_model::pipe_clearance::RawPipeClearanceQuery,
+    pub query: aios_database::spatial::pipe_clearance::RawPipeClearanceQuery,
 }
 
 /// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
@@ -610,15 +611,15 @@ pub struct SpatialPipeClearanceReq {
 pub async fn spatial_pipe_clearance(
     State(state): State<AppState>,
     Query(request): Query<SpatialPipeClearanceReq>,
-) -> Result<Json<aios_database::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
-    use aios_database::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+) -> Result<Json<aios_database::spatial::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use aios_database::spatial::pipe_clearance::{self, PipeClearanceParams, PipeSide};
 
     resolve_identity(&state, &request.identity)?;
     let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let (source, target) =
         tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
     let version = |query: &aios_database::mbd::branch_query::BranchQueryWithDiameters| {
-        spatial_clearance::ModelVersionJson {
+        clearance::ModelVersionJson {
             dbnum: query.source_version.dbnum,
             sesno: query.source_version.sesno,
         }
@@ -657,6 +658,6 @@ pub async fn spatial_negative_nouns(
     Query(identity): Query<ProjectReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &identity)?;
-    Ok(Json(json!({ "nouns": spatial_query::negative_nouns() })))
+    Ok(Json(json!({ "nouns": query::negative_nouns() })))
 }
 
