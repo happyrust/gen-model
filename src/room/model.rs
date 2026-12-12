@@ -1294,15 +1294,18 @@ mod memory_calculation_tests {
             1,
             "两个构件共用同一句绑定: {sql}"
         );
+        let deletes = sql.lines().filter(|line| line.starts_with("DELETE ") && line.contains("<-room_relate")).collect::<Vec<_>>();
+        assert_eq!(deletes.len(), 1, "一根的构件入边合成一句多目标 DELETE: {sql}");
+        assert!(
+            deletes[0].ends_with(&format!(" WHERE in NOT IN {ROOM_PROTECTED_PANELS_VAR};")),
+            "那一句 DELETE 必须让开保护集: {sql}"
+        );
         for record in &records {
             let element =
                 crate::model_domain::generation_root::refno_from_e3d(record.source_refno);
             assert!(
-                sql.contains(&format!(
-                    "DELETE {}<-room_relate WHERE in NOT IN {ROOM_PROTECTED_PANELS_VAR};\n",
-                    element.to_pe_key()
-                )),
-                "构件 {element} 的 DELETE 必须让开保护集: {sql}"
+                deletes[0].contains(&format!("{}<-room_relate", element.to_pe_key())),
+                "构件 {element} 必须是那一句 DELETE 的目标: {sql}"
             );
         }
         assert!(
@@ -1652,7 +1655,8 @@ impl MemoryRoomCalculator {
     }
 
     /// 一根的两张房间边，拼进该根落库的**同一笔**事务（ADR-073 D1 / W2；模型行在前、这一段在后）。
-    /// 按构件先删后插：这一根投影里每个构件各一句 `DELETE {element}<-room_relate`，再把算出来的
+    /// 先删后插：这一根投影里全部构件合成**一句**多目标 `DELETE a<-room_relate, b<-room_relate, …`
+    /// （每个目标只删 `out` = 该构件的边，提到整根最前不会误删本根后面写回的边），再逐构件把算出来的
     /// 成员边 `INSERT RELATION` 回去——新归属为空的构件只剩那句 DELETE，旧边随之清掉。构件本身是
     /// 面板（在册与否都算）时再补 `room_panel_relate` 那一半：删掉指向它的旧 `房间 → 面板` 入边，
     /// 构件不在 `records` 里，它的边由对账删除那一半清（`model::db_adapter::room_edges_to_clear`）。
@@ -1685,8 +1689,13 @@ impl MemoryRoomCalculator {
             out.push_str(";\n");
             Some(ROOM_PROTECTED_PANELS_VAR)
         };
+        if !by_element.is_empty() {
+            let elements = by_element.keys().copied().collect::<Vec<_>>();
+            out.push_str(&render_room_relate_delete(&elements, guard));
+            out.push_str(";\n");
+        }
         for (element, edges) in &by_element {
-            let mut statements = render_element_relate_statements_guarded(*element, edges, guard);
+            let mut statements = Vec::from_iter(render_room_relate_insert(*element, edges));
             if map.all_panels.contains(element) {
                 statements.extend(render_panel_room_topology_statements(
                     *element,
@@ -1904,13 +1913,29 @@ fn render_element_relate_statements_guarded(
     edges: &[ElementRoomEdge],
     guard: Option<&str>,
 ) -> Vec<String> {
-    let element_key = element.to_pe_key();
-    let mut delete = format!("DELETE {element_key}<-room_relate");
+    let mut statements = vec![render_room_relate_delete(&[element], guard)];
+    statements.extend(render_room_relate_insert(element, edges));
+    statements
+}
+
+/// 一句删掉多个构件的 `room_relate` 入边：`DELETE a<-room_relate, b<-room_relate [WHERE in NOT IN …]`。
+/// 多目标走的仍是边目标遍历（与 [`render_element_room_history`] 同一写法），不退化成边表全扫；
+/// 一根一句而不是一个构件一句——离线重放 7997 冷跑 49723 句单行 DELETE 占提交约 1.8 s，按语句数计费。
+fn render_room_relate_delete(elements: &[RefnoEnum], guard: Option<&str>) -> String {
+    let targets = elements
+        .iter()
+        .map(|element| format!("{}<-room_relate", element.to_pe_key()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut delete = format!("DELETE {targets}");
     if let Some(guard) = guard {
         delete.push_str(&format!(" WHERE in NOT IN {guard}"));
     }
-    let mut statements = vec![delete];
+    delete
+}
 
+/// 一个构件本代算出的成员边写回；没有边时为 `None`。
+fn render_room_relate_insert(element: RefnoEnum, edges: &[ElementRoomEdge]) -> Option<String> {
     let mut edges: Vec<&ElementRoomEdge> = edges.iter().collect();
     edges.sort_by_key(|edge| edge.panel.to_string());
     let rows = edges
@@ -1925,13 +1950,7 @@ fn render_element_relate_statements_guarded(
             )
         })
         .collect::<Vec<_>>();
-    if !rows.is_empty() {
-        statements.push(format!(
-            "INSERT RELATION INTO room_relate [{}]",
-            rows.join(",")
-        ));
-    }
-    statements
+    (!rows.is_empty()).then(|| format!("INSERT RELATION INTO room_relate [{}]", rows.join(",")))
 }
 
 /// 写入层的幂等性守护（ADR-010 §8）。
@@ -2265,6 +2284,47 @@ mod tests {
 
         assert!(history.room_nums_of(element).is_empty());
         assert!(history.panels_of(element).is_empty());
+    }
+
+    /// 真实 mem 库（不建 `pe` 行）：一根一句的多目标 DELETE 删掉每个目标的入边，让开保护集，不碰别的构件。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_multi_target_delete_clears_every_element_but_the_protected_and_the_rest() {
+        use surrealdb::engine::any::connect;
+
+        let db = connect("mem://").await.expect("mem boots");
+        db.use_ns("test").use_db("test").await.expect("ns/db");
+        db.query(
+            "INSERT RELATION INTO room_relate [\
+             { id: room_relate:a1, in: pe:4000000001_10, out: pe:4000000001_20, room_num: 'K100' },\
+             { id: room_relate:a2, in: pe:4000000001_12, out: pe:4000000001_20, room_num: 'K300' },\
+             { id: room_relate:b1, in: pe:4000000001_10, out: pe:4000000001_21, room_num: 'K100' },\
+             { id: room_relate:b_protected, in: pe:4000000001_11, out: pe:4000000001_21, room_num: 'K200' },\
+             { id: room_relate:other, in: pe:4000000001_10, out: pe:4000000001_22, room_num: 'K100' }];",
+        )
+        .await
+        .expect("seed transport")
+        .check()
+        .expect("seed");
+
+        let delete = render_room_relate_delete(
+            &[RefnoEnum::from("4000000001_20"), RefnoEnum::from("4000000001_21")],
+            Some(ROOM_PROTECTED_PANELS_VAR),
+        );
+        db.query(format!("LET {ROOM_PROTECTED_PANELS_VAR} = [pe:4000000001_11];\n{delete};"))
+            .await
+            .expect("delete transport")
+            .check()
+            .expect("delete");
+
+        let mut response = db
+            .query("SELECT VALUE record::id(id) FROM room_relate")
+            .await
+            .expect("inspect transport")
+            .check()
+            .expect("inspect");
+        let mut ids: Vec<String> = response.take(0).expect("edge ids");
+        ids.sort();
+        assert_eq!(ids, vec!["b_protected".to_string(), "other".to_string()], "{delete}");
     }
 
     /// 真实 mem 库：边目标的 DELETE 必须真的删掉 `INSERT RELATION` 写进去的边。
