@@ -21,7 +21,7 @@ env:
   CARGO_TARGET_DIR: target
   # 代码用了一批 #![feature(...)]，.cargo/config.toml 还带 -Z threads=8：必须 nightly。
   # 固定到与本地开发一致、已知可编译的版本；要升级只改这一行。
-  RUST_TOOLCHAIN: nightly-2026-08-02
+  RUST_TOOLCHAIN: nightly-2026-11-13
   PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
   PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
 
@@ -32,6 +32,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v6
+
+      - name: Install verified Forge v0.2.0
+        uses: ./.github/actions/setup-forge
 
       - name: Install Rust nightly
         shell: pwsh
@@ -63,13 +66,13 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-release-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-release-
+            forge-020-s11001-n20261113-cargo-release-
 
       - name: Build release binary
         run: >-
-          cargo build --release --locked -p aios-server --bin aios-database
+          forge +nightly-2026-11-13 build --release --locked -p aios-server --bin aios-database
           --no-default-features
           --features project_hd,http_api
 
@@ -82,7 +85,7 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-release-${{ hashFiles('Cargo.lock') }}
 
       - name: Package binary
         shell: pwsh

@@ -57,7 +57,7 @@ env:
   # runner below its paging/commit-memory limit (the repository default is 8x8).
   CARGO_BUILD_JOBS: "2"
   RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
-  RUST_TOOLCHAIN: nightly-2026-08-02
+  RUST_TOOLCHAIN: nightly-2026-11-13
   # SurrealDB mem:// 在 debug 未优化构建下递归求值栈帧较大，Rust 默认 2 MiB
   # 测试线程栈会触发 STATUS_STACK_OVERFLOW；16 MiB 兼顾防溢出与 Windows 提交内存上限。
   RUST_MIN_STACK: "16777216"
@@ -75,6 +75,7 @@ jobs:
       - uses: actions/checkout@v6
       - name: Check repository invariants
         run: |
+          python3 -B tests/python/test_forge_ci.py
           python3 -B tests/python/test_repo_invariants.py
           python3 scripts/check_repo_invariants.py
 
@@ -202,6 +203,9 @@ jobs:
         shell: pwsh
         run: python -m unittest discover -s tests/python -p "test_*.py" -v
 
+      - name: Install verified Forge v0.2.0
+        uses: ./gen-model/.github/actions/setup-forge
+
       - name: Install Rust nightly
         shell: pwsh
         run: |
@@ -229,16 +233,16 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: cargo-windows-tests-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-windows-tests-${{ hashFiles('gen-model/Cargo.lock') }}
           restore-keys: |
-            cargo-windows-tests-
+            forge-020-s11001-n20261113-cargo-windows-tests-
 
       # Compile-time reachability gate: the production feature set must build while
       # both IncrementPipeline::collect_changes and pdms_io's replay APIs are absent.
       - name: Check production build without legacy session replay
         shell: pwsh
         run: >-
-          cargo check --locked
+          forge +nightly-2026-11-13 check --locked
           -p aios-server
           --bin aios-database
           --no-default-features
@@ -257,7 +261,7 @@ jobs:
       - name: Prove legacy replay API is absent from production docs build
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database --doc
+          forge +nightly-2026-11-13 test --locked -p aios-database --doc
           --no-default-features
           --features project_hd
           LegacySessionReplayUnavailableInProduction
@@ -281,7 +285,7 @@ jobs:
       - name: Run pure planner-contract increment cases
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test pipe26229_increment
           --test equi_increment
           --test hvac_bran_increment
@@ -296,7 +300,7 @@ jobs:
       - name: Run portable db8000 model-increment cases
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test db8000_two_delete_fixture
           --no-default-features
           --features project_hd
@@ -308,7 +312,7 @@ jobs:
       - name: Replay issue-019 history with the generic session cutter
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test db_session_fixture_selfcheck
           --no-default-features
           --features project_hd
@@ -323,7 +327,7 @@ jobs:
           AIOS_SESSION_FIXTURE_KEEP: ${{ github.workspace }}\artifacts\session-fixture
         run: |
           New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\artifacts" | Out-Null
-          cargo test --locked -p aios-database `
+          forge +nightly-2026-11-13 test --locked -p aios-database `
             --test db8000_session_pairs `
             --no-default-features `
             --features project_hd `
@@ -351,7 +355,7 @@ jobs:
       - name: Run baseline-stream and read-through regressions
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test baseline_stream_8000
           --test read_through_rows_parity
           --no-default-features
@@ -361,7 +365,7 @@ jobs:
       - name: Verify topmost model delete cleanup
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database --lib
+          forge +nightly-2026-11-13 test --locked -p aios-database --lib
           child_delete_then_parent_delete_across_sessions_schedules_only_the_parent
           --no-default-features
           --features project_hd
@@ -374,7 +378,7 @@ jobs:
       - name: Pin the increment test-case registry
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test increment_cases_registry
           --no-default-features
           --features project_hd
@@ -387,7 +391,7 @@ jobs:
       - name: Compile and self-test the increment replay harness
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test increment_replay
           --no-default-features
           --features project_hd
@@ -398,7 +402,7 @@ jobs:
       - name: Run the unit-test layer (cargo test --lib)
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database --lib
+          forge +nightly-2026-11-13 test --locked -p aios-database --lib
           --no-default-features
           --features project_hd
           -- --nocapture
@@ -413,7 +417,7 @@ jobs:
       - name: Run the unit-test layer under project_hh
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database --lib
+          forge +nightly-2026-11-13 test --locked -p aios-database --lib
           --no-default-features
           --features project_hh
           -- --nocapture
@@ -421,7 +425,7 @@ jobs:
       - name: Run offline contract and guard tests
         shell: pwsh
         run: >-
-          cargo test --locked -p aios-database
+          forge +nightly-2026-11-13 test --locked -p aios-database
           --test refno_native_api_contract
           --test refno_native_guards
           --test merge_window_midpoint
@@ -433,11 +437,11 @@ jobs:
       - name: Run workspace crate unit tests (aios-server, aios-e3d-record, aios-probes)
         shell: pwsh
         run: |
-          cargo test --locked -p aios-server --lib --no-default-features --features project_hd,http_api -- --nocapture
+          forge +nightly-2026-11-13 test --locked -p aios-server --lib --no-default-features --features project_hd,http_api -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw "aios-server --lib failed ($LASTEXITCODE)" }
-          cargo test --locked -p aios-e3d-record --lib -- --nocapture
+          forge +nightly-2026-11-13 test --locked -p aios-e3d-record --lib -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw "aios-e3d-record --lib failed ($LASTEXITCODE)" }
-          cargo test --locked -p aios-probes --bin db_session_fixture -- --nocapture
+          forge +nightly-2026-11-13 test --locked -p aios-probes --bin db_session_fixture -- --nocapture
           if ($LASTEXITCODE -ne 0) { throw "aios-probes db_session_fixture failed ($LASTEXITCODE)" }
 
       - name: Run suite process-tree and portable offline contracts
@@ -445,7 +449,7 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/e3d/increment_suite/Test-SuiteProcessTree.ps1
           if ($LASTEXITCODE -ne 0) { throw "Test-SuiteProcessTree.ps1 failed ($LASTEXITCODE)" }
-          cargo test --locked --manifest-path pml_increment_contract/Cargo.toml
+          forge +nightly-2026-11-13 test --locked --manifest-path pml_increment_contract/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw "pml_increment_contract failed ($LASTEXITCODE)" }
           pwsh -NoProfile -File scripts/e3d/increment_suite/Test-PortableRunner.ps1
           if ($LASTEXITCODE -ne 0) { throw "Test-PortableRunner.ps1 failed ($LASTEXITCODE)" }
@@ -575,6 +579,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install verified Forge v0.2.0
+        uses: ./gen-model/.github/actions/setup-forge
+
       - name: Install Rust nightly
         shell: pwsh
         run: |
@@ -611,9 +618,9 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: cargo-python-bindings-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-python-bindings-${{ hashFiles('gen-model/Cargo.lock') }}
           restore-keys: |
-            cargo-python-bindings-
+            forge-020-s11001-n20261113-cargo-python-bindings-
 
       - name: Install maturin and pytest
         shell: pwsh
@@ -622,7 +629,7 @@ jobs:
       - name: Build abi3 wheel
         shell: pwsh
         working-directory: gen-model/python
-        run: maturin build --locked --out "$env:CARGO_TARGET_DIR\wheels"
+        run: python ../.github/actions/setup-forge/wheel.py build --locked --out "$env:CARGO_TARGET_DIR\wheels"
 
       # 只在命中缓存失败时保存，避免每次运行都重写同一份大缓存（写也算额度与时长）。
       - name: Save cargo cache
@@ -633,14 +640,13 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target
-          key: cargo-python-bindings-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-python-bindings-${{ hashFiles('gen-model/Cargo.lock') }}
 
       - name: Install wheel
         shell: pwsh
         run: |
-          $wheel = Get-ChildItem "$env:CARGO_TARGET_DIR\wheels\*.whl" | Select-Object -First 1
-          if (-not $wheel) { throw 'maturin 没有产出 wheel' }
-          python -m pip install --force-reinstall $wheel.FullName
+          if (-not (Test-Path -LiteralPath $env:GENMODEL_FRESH_WHEEL -PathType Leaf)) { throw 'No verified wheel from this run' }
+          python -m pip install --force-reinstall "$env:GENMODEL_FRESH_WHEEL"
 
       # 先单独试一次 import：加载失败会让整档 60+ 条用例一起变成同一条错误，
       # 噪声盖过信号。扩展不链接外部原生库，一句真 import 就够了。
@@ -656,12 +662,12 @@ jobs:
         run: python -m pytest -m offline -q
 
       - name: Upload wheel
-        if: always()
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: aios-db-wheel
-          path: ${{ github.workspace }}\target\wheels\*.whl
-          if-no-files-found: warn
+          path: ${{ env.GENMODEL_FRESH_WHEEL }}
+          if-no-files-found: error
           # 7 天足够取件；30 天会在 Free plan 的 10 GB 账户额度里长期占着 25 MB/轮，
           # 而这份额度与 cargo 缓存共用（见上面 Restore cargo cache 的注释）。
           retention-days: 7
@@ -679,7 +685,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 60
     env:
-      RUST_TOOLCHAIN: stable
+      RUST_TOOLCHAIN: '1.100.1'
       RUSTFLAGS: -C link-arg=/DEBUG:NONE
       CARGO_TARGET_DIR: ${{ github.workspace }}\target-deploy-dash
     defaults:
@@ -742,6 +748,9 @@ jobs:
           node scripts/gate.mjs --check
           if ($LASTEXITCODE -ne 0) { throw "dashboard.html consistency check failed ($LASTEXITCODE)" }
 
+      - name: Install verified Forge v0.2.0
+        uses: ./gen-model/.github/actions/setup-forge
+
       - name: Install Rust stable
         shell: pwsh
         run: |
@@ -757,22 +766,22 @@ jobs:
             ~\.cargo\registry
             ~\.cargo\git
             target-deploy-dash
-          key: cargo-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
           restore-keys: |
-            cargo-deploy-dash-
+            forge-020-s11001-n20261113-cargo-deploy-dash-
 
       - name: Check deploy-dash workspace (all targets and headless-agent)
         shell: pwsh
         run: |
-          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace --all-targets
+          forge +1.100.1 check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace --all-targets
           if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo check --workspace failed ($LASTEXITCODE)" }
-          cargo check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml -p deploy-dash --bin deploy-dash-agent --features headless-agent
+          forge +1.100.1 check --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml -p deploy-dash --bin deploy-dash-agent --features headless-agent
           if ($LASTEXITCODE -ne 0) { throw "deploy-dash-agent cargo check failed ($LASTEXITCODE)" }
 
       - name: Test deploy-dash workspace
         shell: pwsh
         run: |
-          cargo test --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace
+          forge +1.100.1 test --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace
           if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo test failed ($LASTEXITCODE)" }
 
       - name: Run stack tests and PowerShell syntax checks
