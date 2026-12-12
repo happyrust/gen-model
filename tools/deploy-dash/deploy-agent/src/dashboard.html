@@ -58836,7 +58836,7 @@ function auditBadge(d) {
 	if (!d || d.reachable === false || !d.enabled) return null;
 	const dbs = dbList(d);
 	if (dbs.some((x) => x.classes)) {
-		const counts = ELEMENT_CLASSES.filter((c) => c.key !== "correct").map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)]);
+		const counts = ELEMENT_CLASSES.filter((c) => c.key !== "correct" && c.key !== "no_room").map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)]);
 		const n = counts.reduce((s, [, k]) => s + k, 0);
 		if (!n) return null;
 		const tip = "房间计算复核：" + counts.filter(([, k]) => k).map(([l, k]) => `${l} ${k}`).join("、") + "。点一下到房间页看明细";
@@ -58891,7 +58891,7 @@ function auditElementRows(d, dbnum, cls, root) {
 			root: p.root,
 			unit: unitText(p.unit_noun || "", p.unit_name || "", p.root),
 			element: p.element,
-			label: p.label || p.element,
+			label: p.name || p.label || p.element,
 			cls: p.class,
 			clsLabel: ELEMENT_LABEL[p.class] || p.class,
 			sub: p.sub ? SUB_LABEL[p.sub] || p.sub : "",
@@ -58980,7 +58980,7 @@ function auditProblemRows(d, dbnum, cls) {
 			const prod = p.production;
 			rows.push({
 				dbnum: n,
-				label: p.label || p.element,
+				label: p.name || p.label || p.element,
 				element: p.element,
 				room: p.room_num || "—",
 				roomRefno: p.room || "",

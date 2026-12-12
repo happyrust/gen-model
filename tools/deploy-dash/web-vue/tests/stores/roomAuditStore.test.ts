@@ -26,7 +26,7 @@ const db7997: Data = {
   problems_total: 3,
   problems: [
     { element: '17_1', label: '/P-1', panel: '20_1', room: '9_1', room_num: 'A101', class: 'false_negative', production: null, relation: 'Inside', panel_closed: true, overlap_fraction: 1 },
-    { element: '17_2', label: '/P-2', panel: '20_1', room_num: 'A101', class: 'false_positive', production: { relation: 'Intersect', overlap_fraction: 0.25 }, relation: 'Disjoint', panel_closed: true, overlap_fraction: 0 },
+    { element: '17_2', name: '/P-2/TUBI 1', label: '/P-2', panel: '20_1', room_num: 'A101', class: 'false_positive', production: { relation: 'Intersect', overlap_fraction: 0.25 }, relation: 'Disjoint', panel_closed: true, overlap_fraction: 0 },
     { element: '17_3', label: '/P-3', panel: '20_2', room_num: 'A102', class: 'strength_distorted', production: { relation: 'Intersect', overlap_fraction: 0.5 }, relation: 'Intersect', panel_closed: true, overlap_fraction: 0.4 }
   ],
   failures_total: 1,
@@ -63,13 +63,13 @@ describe('每库一行与问题行（auditDbRows / auditProblemRows）', () => {
     const all = auditProblemRows(okData(), 7997, '');
     expect(all.map((r) => r.clsLabel).join(',')).toBe('漏判,误判,比例失真,复核失败');
     expect([all[0].production, all[1].production, all[1].oracle, all[3].oracle].join('|')).toBe('未写归属|Intersect · 重叠 25.0%|Disjoint · 重叠 0.0%|读不出网格');
-    expect(auditProblemRows(okData(), 7997, 'false_positive').map((r) => r.label).join(',')).toBe('/P-2');
+    expect(auditProblemRows(okData(), 7997, 'false_positive').map((r) => r.label).join(',')).toBe('/P-2/TUBI 1');
     expect(auditProblemRows(okData(), 1234, '').length).toBe(0);
   });
   it('dbnum 为 null 是全部库：每行带库号，房间 refno 带出来（老后端没有就是空串）', () => {
     const db8000: Data = { dbnum: 8000, problems_total: 1, failures_total: 0, problems: [{ element: '30_1', label: '/E-1', panel: '40_1', room: '9_7', room_num: 'B201', class: 'undecidable', production: null, relation: 'Undecidable("open")', panel_closed: false }], failures: [] };
     const rows = auditProblemRows(okData({ dbnums: [db7997, db8000] }), null, '');
-    expect(rows.map((r) => `${r.dbnum}:${r.label}:${r.roomRefno}`).join(',')).toBe('7997:/P-1:9_1,7997:/P-2:,7997:/P-3:,7997:/P-9:,8000:/E-1:9_7');
+    expect(rows.map((r) => `${r.dbnum}:${r.label}:${r.roomRefno}`).join(',')).toBe('7997:/P-1:9_1,7997:/P-2/TUBI 1:,7997:/P-3:,7997:/P-9:,8000:/E-1:9_7');
     expect(auditProblemRows(okData({ dbnums: [db7997, db8000] }), null, 'undecidable').map((r) => r.dbnum).join()).toBe('8000');
   });
   it('导出 CSV：带 BOM，表头是中文列名，失败行房间号留空', () => {
@@ -149,7 +149,7 @@ describe('构件七类与最小交付单元（新后端）', () => {
       { root: '17/2', unit_noun: 'EQUI', unit_name: '/E-1', element: '17_5', label: '/E-1 BOX', class: 'no_room', sub: 'outside', room_nums: [], detail: '不在任何有号房间的面板内' },
       { root: '17/1', unit_noun: 'BRAN', unit_name: '/P/B1', element: '17_1', label: '/P-1', class: 'wrong', sub: 'false_negative', room_nums: [], detail: '面板 20_1（房间 A101）' },
       { root: '17/1', unit_noun: 'BRAN', unit_name: '', element: '17_2', label: '/P-2', class: 'room_model_failed', sub: null, room_nums: ['A101'], detail: '库里挂在坏面板 20_9 上' },
-      { root: '17/3', element: '17_7', label: '/P-7', class: 'stale_edge', sub: null, room_nums: ['A102'], detail: '库里存的面板 20_1；按当前房间模型应为 20_2' }
+      { root: '17/3', element: '17_7', name: '/P-7/TUBI 2', label: '/P-7', class: 'stale_edge', sub: null, room_nums: ['A102'], detail: '库里存的面板 20_1；按当前房间模型应为 20_2' }
     ],
     units: [
       { root: '17/1', noun: 'BRAN', name: '/P/B1', elements: 3, classes: { room_model_failed: 1, wrong: 1, correct: 1 }, worst: 'room_model_failed', audited_at_ms: 0, note: null },
@@ -170,6 +170,7 @@ describe('构件七类与最小交付单元（新后端）', () => {
     expect(rows.map((r) => r.clsLabel).join(',')).toBe('房间模型生成失败,计算错误,库里的边过期,房间号缺失');
     expect([rows[0].unit, rows[1].unit, rows[1].sub, rows[3].sub, rows[0].rooms, rows[1].rooms].join('|')).toBe('BRAN 17/1|BRAN /P/B1|漏判|不在房间内|A101|—');
     expect(auditElementRows(data(), 7997, 'stale_edge').map((r) => r.element).join()).toBe('17_7');
+    expect([rows[2].label, rows[1].label].join('|')).toBe('/P-7/TUBI 2|/P-1');
     expect(auditElementRows(data(), null, '', '17/1').map((r) => r.element).join()).toBe('17_2,17_1');
   });
   it('单元行：最差类排前面，默认不列全部正确的单元，勾上才列；按类筛只要含这一类的', () => {
@@ -177,13 +178,14 @@ describe('构件七类与最小交付单元（新后端）', () => {
     expect(auditUnitRows(data(), null, '', true).map((u) => `${u.root}:${u.worstLabel}`).join()).toBe('17/1:房间模型生成失败,17/3:库里的边过期,17/2:房间号缺失,17/4:计算正确');
     expect(auditUnitRows(data(), null, 'wrong', false).map((u) => u.root).join()).toBe('17/1');
   });
-  it('一句话结论按构件说，只有房间号缺失时是黄；角标按六类问题数', () => {
+  it('一句话结论按构件说，只有房间号缺失时是黄；角标不算房间号缺失', () => {
     const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, classes: { no_room: 1, correct: 5 } }] });
     expect([auditHead(data()).text, auditHead(data()).tone, auditHead(onlyNoRoom).text, auditHead(onlyNoRoom).tone].join('|'))
       .toBe('复核发现 4 个构件有问题（其中房间号缺失 1 个）|bad|复核发现 1 个构件有问题，都是房间号缺失|warn');
     const b = auditBadge(data());
-    expect([b && b.text, b && b.tip].join('|')).toBe('复核问题 4|房间计算复核：房间模型生成失败 1、计算错误 1、库里的边过期 1、房间号缺失 1。点一下到房间页看明细');
+    expect([b && b.text, b && b.tip].join('|')).toBe('复核问题 3|房间计算复核：房间模型生成失败 1、计算错误 1、库里的边过期 1。点一下到房间页看明细');
     expect(auditBadge(data({ dbnums: [{ ...db, classes: { correct: 6 } }] }))).toBe(null);
+    expect(auditBadge(onlyNoRoom)).toBe(null);
   });
   it('CSV：构件与单元两种表头', () => {
     const el = auditElementCsv(auditElementRows(data(), null, '')).split('\r\n');

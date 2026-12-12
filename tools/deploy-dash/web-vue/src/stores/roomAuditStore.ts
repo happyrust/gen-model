@@ -81,12 +81,13 @@ export function auditHead(d: ApiData): AuditHead {
 
 const dbList = (d: ApiData): ApiData[] => (d && d.reachable !== false && Array.isArray(d.dbnums) ? d.dbnums : []);
 
-/** 概览卡片的角标（纯函数）：复核开着、有问题或复核失败才有，数的是全部库的问题数加复核失败数。 */
+/** 概览卡片的角标（纯函数）：复核开着、有问题或复核失败才有，数的是全部库的问题数加复核失败数。
+ *  「房间号缺失」不算：室外、管廊上的构件本来就没有房间，房间页的一句话结论里照样会说。 */
 export function auditBadge(d: ApiData): { n: number; text: string; tip: string } | null {
   if (!d || d.reachable === false || !d.enabled) return null;
   const dbs = dbList(d);
   if (dbs.some((x) => x.classes)) {
-    const counts = ELEMENT_CLASSES.filter((c) => c.key !== 'correct').map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)] as const);
+    const counts = ELEMENT_CLASSES.filter((c) => c.key !== 'correct' && c.key !== 'no_room').map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)] as const);
     const n = counts.reduce((s, [, k]) => s + k, 0);
     if (!n) return null;
     const tip = '房间计算复核：' + counts.filter(([, k]) => k).map(([l, k]) => `${l} ${k}`).join('、') + '。点一下到房间页看明细';
@@ -171,7 +172,7 @@ export function auditElementRows(d: ApiData, dbnum: number | null, cls: string, 
         root: p.root,
         unit: unitText(p.unit_noun || '', p.unit_name || '', p.root),
         element: p.element,
-        label: p.label || p.element,
+        label: p.name || p.label || p.element,
         cls: p.class,
         clsLabel: ELEMENT_LABEL[p.class] || p.class,
         sub: p.sub ? SUB_LABEL[p.sub] || p.sub : '',
@@ -271,7 +272,7 @@ export function auditProblemRows(d: ApiData, dbnum: number | null, cls: string):
       const prod = p.production;
       rows.push({
         dbnum: n,
-        label: p.label || p.element,
+        label: p.name || p.label || p.element,
         element: p.element,
         room: p.room_num || '—',
         roomRefno: p.room || '',

@@ -5018,7 +5018,7 @@ fn mock_rooms_audit() -> serde_json::Value {
             "counts": { "agree": 1308, "false_negative": 1, "false_positive": 0, "undecidable": 1, "strength_distorted": 0 },
             "problems_total": 2,
             "problems": [
-                { "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room": "24381_1101", "room_num": "R101", "class": "false_negative",
+                { "element": "24383_1021", "name": "/1RX-PIPE-0012/B1/TUBI 3", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room": "24381_1101", "room_num": "R101", "class": "false_negative",
                   "production": null, "relation": "Intersecting", "panel_closed": true, "overlap_fraction": 0.042, "overlap_error": null },
                 { "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "panel": "24381_1188", "room": "24381_1102", "room_num": "R102", "class": "undecidable",
                   "production": { "inside_count": 8, "relation": "Contained", "overlap_fraction": 1.0 }, "relation": "Undecidable(\"panel is not closed\")",
@@ -5034,8 +5034,8 @@ fn mock_rooms_audit() -> serde_json::Value {
             "element_problems": [
                 { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "class": "room_model_failed", "sub": null, "room_nums": ["R102"], "detail": "库里挂在坏面板 24381_1188 上（面板没几何，这条边受保护没重算）" },
                 { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1030", "label": "/1RX-PIPE-0012 ELBO 2", "class": "element_model_missing", "sub": null, "room_nums": [], "detail": "e3d_baked_v2_xxx.mesh: 系统找不到指定的文件" },
-                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "class": "wrong", "sub": "false_negative", "room_nums": [], "detail": "面板 24381_1170（房间 R101）" },
-                { "root": "24383/1200", "unit_noun": "EQUI", "unit_name": "/1RX-PUMP-01", "element": "24383_1201", "label": "/1RX-PUMP-01", "class": "stale_edge", "sub": null, "room_nums": ["R103"], "detail": "库里存的面板 24381_1170；按当前房间模型应为 24381_1190" },
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1021", "name": "/1RX-PIPE-0012/B1/TUBI 3", "label": "/1RX-PIPE-0012 TUBI 3", "class": "wrong", "sub": "false_negative", "room_nums": [], "detail": "面板 24381_1170（房间 R101）" },
+                { "root": "24383/1200", "unit_noun": "EQUI", "unit_name": "/1RX-PUMP-01", "element": "24383_1201", "name": "/1RX-PUMP-01", "label": "/1RX-PUMP-01", "class": "stale_edge", "sub": null, "room_nums": ["R103"], "detail": "库里存的面板 24381_1170；按当前房间模型应为 24381_1190" },
                 { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1301", "label": "/1RX-HANG-07 ATTA 1", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" },
                 { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1302", "label": "/1RX-HANG-07 ATTA 2", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" }
             ],
