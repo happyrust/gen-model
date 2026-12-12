@@ -209,8 +209,8 @@ pub(crate) fn build_tri_mesh(
     matrix: Mat4,
 ) -> Result<TriMesh, String> {
     let file_path = mesh_dir.join(format!("{geo_hash}.mesh"));
-    let mesh = PlantMesh::des_mesh_file(&file_path)
-        .map_err(|error| format!("{}: {error}", file_path.display()))?;
+    let mesh = crate::model::mesh_store::read_mesh_file(&file_path)
+        .map_err(|error| format!("{}: {error:#}", file_path.display()))?;
     crate::room::predicate::panel_tri_mesh(&mesh, matrix)
         .ok_or_else(|| format!("{}: 三角网转换失败", file_path.display()))
 }

@@ -141,11 +141,14 @@ fn generated(state: State) -> GeneratedElement {
 fn full(state: State, sesno: u32, dir: &Path) -> ProjectedGeometry {
     let baked = bake_element(generated(state), dir, None).expect("bake full synthetic solid");
     let owners = BTreeMap::from([((DB, 10), rf(10)), ((DB, 11), rf(10))]);
-    project_geometry_delta(DB, sesno, vec![baked], vec![], None, &owners)
+    let projected = project_geometry_delta(DB, sesno, vec![baked], vec![], None, &owners)
         .expect("full projection")
         .0
         .upserts
-        .remove(0)
+        .remove(0);
+    // 投影只等到网格进日志；下面的用例要直接动盘上的 `.mesh`。
+    crate::model::mesh_store::drain_mesh_writes().expect("mesh files published");
+    projected
 }
 
 fn publish(store: &ModelMemoryStore, records: Vec<ProjectedGeometry>, sesno: u32, via: &str) {

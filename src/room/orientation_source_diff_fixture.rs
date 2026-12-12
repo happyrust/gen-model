@@ -296,10 +296,13 @@ fn regenerate(set: &Arc<DbSet>, path: &Path, sesno: u32, meshes: &Path, root_n: 
         .map(|e| bake_element(e, meshes, None).unwrap())
         .collect();
     let index = scan_index(path, Some(sesno)).unwrap();
-    project_geometry_delta(SOURCE_DB, sesno, baked, vec![], None, index.owners.as_ref())
+    let upserts = project_geometry_delta(SOURCE_DB, sesno, baked, vec![], None, index.owners.as_ref())
         .unwrap()
         .0
-        .upserts
+        .upserts;
+    // 投影只等到网格进日志；用例随后直接读盘上的 `.mesh`。
+    crate::model::mesh_store::drain_mesh_writes().unwrap();
+    upserts
 }
 
 #[test]

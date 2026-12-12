@@ -881,6 +881,8 @@ async fn model_half_inner(
     let (produced, consumed) = futures::future::join(produce, consume).await;
     let mut report = consumed?;
     produced?;
+    // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
+    tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
     // 这一库的每个根都是这台计算器算的房间（ADR-073 D14）：整库都成时收尾那一笔把代号盖进
     // `model_room_generation`，冷重启后 `e3d.room.lookup` 靠它替没有 ACK 的根说话。
     report.room_generation = rooms

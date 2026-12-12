@@ -910,6 +910,8 @@ pub(crate) fn project_historical_records(
     }
     let (commit, report) =
         project_geometry_delta(dbnum, source_sesno, baked, Vec::new(), None, owners)?;
+    // 历史快照的入口自己烤网格：返回前等单文件发布齐，与生成各入口同一个收尾。
+    crate::model::mesh_store::drain_mesh_writes()?;
     Ok(HistoricalProjection { commit, report })
 }
 
@@ -923,7 +925,8 @@ pub(crate) fn project_geometry_delta(
     owners: &BTreeMap<(u32, u32), RefNo>,
 ) -> anyhow::Result<(ProjectionCommit, E3dPersistReport)> {
     // 持久契约：引用一份网格的记录（当前投影、初始化日志、历史快照）都从这里折出来，
-    // 所以先等这批网格刷盘、按内容 id 发布，再产出任何一条引用它们的记录。
+    // 所以先等这批网格持久（盘上已有的校验过；新的进了日志并刷盘，单文件随后由写盘池发布），
+    // 再产出任何一条引用它们的记录。
     let mesh_writes = await_mesh_tickets(upserts.iter().map(|element| &element.mesh_write))?;
     let mut report = E3dPersistReport::default();
     let mut commit = ProjectionCommit::default();

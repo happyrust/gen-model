@@ -376,11 +376,21 @@ pub fn ensure_mesh_file(path: &Path, mesh: &PlantMesh) -> anyhow::Result<MeshWri
 /// 5 KB 文件（创建 + 写 + fsync + 不覆盖改名）实测 1 / 2 / 4 / 8 路墙钟 12.3 / 7.9 / 6.4 / 6.4 s——4 路到顶。
 const MESH_WRITER_THREADS: usize = 4;
 
-/// 交给写盘池的一份 `.mesh`：[`await_mesh_tickets`] 等到它刷过盘、按内容 id 发布了才放行。
+/// 交给写盘池的一份 `.mesh`：[`await_mesh_tickets`] 等到它可以被引用了才放行——盘上已有的，等写盘池
+/// 校验（或修复）完；盘上没有的新网格，等它进了 [`mesh_journal`](crate::model::mesh_journal) 的组提交，
+/// 单文件由写盘池随后照常写好（在途期间进程内的读取方从 [`pending_mesh`] 取）。
 /// 同一路径同一时刻只有一个写盘任务；后到的票据共享它的结果，领头的报实况，跟随的报 `Reused`。
 pub struct MeshTicket {
     completion: Arc<MeshCompletion>,
     leader: bool,
+    journaled: Option<Journaled>,
+}
+
+/// 一份新网格在日志里的位置。
+#[derive(Clone)]
+struct Journaled {
+    journal: Arc<crate::model::mesh_journal::MeshJournal>,
+    seq: u64,
 }
 
 impl MeshTicket {
@@ -390,10 +400,15 @@ impl MeshTicket {
         Self {
             completion: Arc::new(completion),
             leader: true,
+            journaled: None,
         }
     }
 
     fn wait(&self) -> anyhow::Result<MeshWrite> {
+        if let Some(Journaled { journal, seq }) = &self.journaled {
+            journal.wait_durable(*seq)?;
+            return Ok(if self.leader { MeshWrite::Written } else { MeshWrite::Reused });
+        }
         match self.completion.wait() {
             Ok(write) if self.leader => Ok(write),
             Ok(_) => Ok(MeshWrite::Reused),
@@ -436,11 +451,58 @@ struct MeshJob {
     path: PathBuf,
     mesh: Arc<PlantMesh>,
     completion: Arc<MeshCompletion>,
+    journaled: Option<Journaled>,
 }
 
-fn mesh_writes_in_flight() -> &'static DashMap<PathBuf, Arc<MeshCompletion>> {
-    static IN_FLIGHT: OnceLock<DashMap<PathBuf, Arc<MeshCompletion>>> = OnceLock::new();
+/// 在途的一次写：网格本身也挂着，单文件发布前进程内的读取方从这里取。
+struct InFlight {
+    completion: Arc<MeshCompletion>,
+    mesh: Arc<PlantMesh>,
+    journaled: Option<Journaled>,
+}
+
+fn mesh_writes_in_flight() -> &'static DashMap<PathBuf, InFlight> {
+    static IN_FLIGHT: OnceLock<DashMap<PathBuf, InFlight>> = OnceLock::new();
     IN_FLIGHT.get_or_init(DashMap::new)
+}
+
+/// 已经放行（可能已被提交引用）、单文件还没发布的网格。读 `{id}.mesh` 遇到 `NotFound` 的进程内读取方
+/// 拿它兜底；发布之后就从这里消失，再读盘一定读得到。
+pub fn pending_mesh(path: &Path) -> Option<Arc<PlantMesh>> {
+    mesh_writes_in_flight().get(path).map(|entry| entry.mesh.clone())
+}
+
+/// 读一份 `.mesh` 的原始字节：盘上没有就取在途的那份现场序列化（与写盘池将要写下的字节相同）。
+pub fn read_mesh_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => match pending_mesh(path) {
+            Some(mesh) => Ok(mesh.ser_to_bytes()),
+            // 查表前一刻刚发布完。
+            None => std::fs::read(path),
+        },
+        other => other,
+    }
+}
+
+/// 等到此刻在途的每一份写都把单文件发布了。流程收尾调用：之后盘上布局与逐文件同步写盘时一样完整，
+/// 直接读目录的使用方（plant-ui 桌面端）看到的就是全部网格。
+pub(crate) fn drain_mesh_writes() -> anyhow::Result<()> {
+    let _probe = crate::bench_probe::span("mesh.drain");
+    let pending: Vec<_> = mesh_writes_in_flight()
+        .iter()
+        .map(|entry| entry.completion.clone())
+        .collect();
+    let failures: Vec<_> = pending
+        .iter()
+        .filter_map(|completion| completion.wait().err())
+        .collect();
+    match failures.first() {
+        None => Ok(()),
+        Some(first) => anyhow::bail!(
+            "{} 份网格单文件没写成（日志段留着，下次打开目录时重放）；首个: {first}",
+            failures.len()
+        ),
+    }
 }
 
 fn mesh_writer_pool() -> &'static std::sync::mpsc::Sender<MeshJob> {
@@ -473,6 +535,7 @@ fn run_mesh_job(job: MeshJob) {
         path,
         mesh,
         completion,
+        journaled,
     } = job;
     // 一次 panic 不许让等着这张票的根永远挂住，也不许带走写盘线程。
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -480,36 +543,74 @@ fn run_mesh_job(job: MeshJob) {
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("写盘线程 panic")))
     .map_err(|error| Arc::<str>::from(format!("写 {}: {error:#}", path.display())));
+    if journaled.is_some()
+        && let Err(error) = &outcome
+    {
+        // 票据早已凭日志放行，这里没人在等：点名，段留给重放，收尾的 drain 会报出来。
+        log::error!("[mesh] 已入日志的网格单文件没写成: {error}");
+    }
+    // `ensure_mesh_file` 成功返回时单文件已经刷盘、发布：先报回日志（段可能就此删掉），等 drain 的人
+    // 醒来时看到的就是收拾干净的目录。
+    if let Some(Journaled { journal, .. }) = journaled {
+        journal.materialized(outcome.is_ok());
+    }
     // 先给结果再撤登记：撤之前到的跟随者拿到这份结果，撤之后到的走缓存或重新校验盘上文件。
     completion.finish(outcome);
     mesh_writes_in_flight().remove(&path);
 }
 
 /// 把 [`ensure_mesh_file`] 挪出烘焙线程：已验缓存干净命中就地给一张 `Reused` 票，否则按路径并进
-/// 在途的同一次写，或交给写盘池。引用这份网格的任何提交之前都必须经 [`await_mesh_tickets`]。
+/// 在途的同一次写，或交给写盘池。盘上还没有的新网格同时追加进日志，票据凭日志的组提交放行。
+/// 引用这份网格的任何提交之前都必须经 [`await_mesh_tickets`]。
 pub(crate) fn enqueue_mesh_file(path: PathBuf, mesh: Arc<PlantMesh>) -> MeshTicket {
     if verified_mesh_cache().try_clean_hit(&path, mesh_verify_cache_enabled()) {
         return MeshTicket::resolved(MeshWrite::Reused);
     }
     let mut leader = false;
-    let completion = Arc::clone(&*mesh_writes_in_flight().entry(path.clone()).or_insert_with(|| {
-        leader = true;
-        Arc::new(MeshCompletion::default())
-    }));
+    let (completion, journaled) = {
+        let entry = mesh_writes_in_flight().entry(path.clone()).or_insert_with(|| {
+            leader = true;
+            InFlight {
+                completion: Arc::new(MeshCompletion::default()),
+                journaled: journal_new_mesh(&path, &mesh),
+                mesh: mesh.clone(),
+            }
+        });
+        (entry.completion.clone(), entry.journaled.clone())
+    };
     if leader {
         let job = MeshJob {
             path,
             mesh,
             completion: completion.clone(),
+            journaled: journaled.clone(),
         };
         if let Err(unsent) = mesh_writer_pool().send(job) {
             run_mesh_job(unsent.0);
         }
     }
-    MeshTicket { completion, leader }
+    MeshTicket {
+        completion,
+        leader,
+        journaled,
+    }
 }
 
-/// 等票据全部落定：每份网格都已刷盘、按内容 id 发布。任何一张失败就是整批失败。
+/// 盘上已有同名文件的（热跑、别的进程写过）不进日志：它要的是校验或修复，票据等写盘池的实况。
+/// “已有”查日志打开时的目录快照，不在烘焙线程上 stat（见 `MeshJournal::listed`）。
+fn journal_new_mesh(path: &Path, mesh: &PlantMesh) -> Option<Journaled> {
+    let (parent, name) = (path.parent()?, path.file_name()?.to_str()?);
+    let journal = crate::model::mesh_journal::journal_for(parent);
+    if journal.was_listed(name) {
+        return None;
+    }
+    let _probe = crate::bench_probe::span("mesh.journal_append");
+    let seq = journal.append(name, &mesh.ser_to_bytes());
+    Some(Journaled { journal, seq })
+}
+
+/// 等票据全部落定：每份网格都已持久（盘上的单文件校验过，或新网格已进日志并刷盘），可以被提交引用。
+/// 任何一张失败就是整批失败。
 pub(crate) fn await_mesh_tickets<'a>(
     tickets: impl IntoIterator<Item = &'a MeshTicket>,
 ) -> anyhow::Result<Vec<MeshWrite>> {
@@ -658,6 +759,10 @@ fn update_mesh_digest(hash: &mut Sha256, mesh: &PlantMesh) {
 
 /// 读回一份落盘的 mesh。老的 rkyv 读取器在某些截断输入上会 panic：损坏的缓存文件是普通的
 pub(crate) fn read_mesh_file(path: &Path) -> anyhow::Result<PlantMesh> {
+    // 在途的那份就是要写下的内容，单文件可能还没发布。
+    if let Some(mesh) = pending_mesh(path) {
+        return Ok((*mesh).clone());
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         PlantMesh::des_mesh_file(&path)
     }))
@@ -1645,12 +1750,50 @@ mod tests {
             15,
             "{writes:?}"
         );
+        // 放行时单文件可能还在写盘池里：读取方此刻就要能拿到它。
+        ensure_mesh_bits_equal(&read_mesh_file(&path).unwrap(), &mesh).unwrap();
+        assert_eq!(read_mesh_bytes(&path).unwrap(), mesh.ser_to_bytes());
+        drain_mesh_writes().unwrap();
         verify_mesh_file(&path, &mesh).unwrap();
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != crate::model::mesh_journal::JOURNAL_DIR)
             .collect();
         assert_eq!(names, vec![path.file_name().unwrap().to_os_string()], "只剩正式名，没有残留临时文件");
+        let segments = std::fs::read_dir(dir.path().join(crate::model::mesh_journal::JOURNAL_DIR))
+            .map_or(0, |entries| entries.count());
+        assert_eq!(segments, 0, "全部展开之后日志段删掉");
+    }
+
+    #[test]
+    fn an_abandoned_journal_segment_is_replayed_into_mesh_files_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = box_mesh();
+        let name = format!("{}.mesh", baked_mesh_id(&mesh));
+        let bytes = mesh.ser_to_bytes();
+        let segment = crate::model::mesh_journal::write_abandoned_segment(
+            dir.path(),
+            &[(name.as_str(), bytes.as_slice())],
+            true,
+        );
+        crate::model::mesh_journal::recover(dir.path());
+        verify_mesh_file(&dir.path().join(&name), &mesh).unwrap();
+        assert!(!segment.exists(), "重放完的段删掉");
+        assert!(!dir.path().join("torn.mesh").exists(), "截断的尾巴从没被确认过，不重放");
+    }
+
+    #[test]
+    fn a_mesh_already_on_disk_is_verified_not_journaled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Arc::new(box_mesh());
+        let path = dir.path().join(format!("{}.mesh", baked_mesh_id(&mesh)));
+        assert_eq!(ensure_mesh_file(&path, &mesh).unwrap(), MeshWrite::Written);
+        invalidate_verified_mesh_path(&path);
+        let ticket = enqueue_mesh_file(path.clone(), mesh.clone());
+        assert!(ticket.journaled.is_none());
+        assert_eq!(await_mesh_tickets([&ticket]).unwrap(), vec![MeshWrite::Reused]);
+        assert!(!dir.path().join(crate::model::mesh_journal::JOURNAL_DIR).exists());
     }
 }
 

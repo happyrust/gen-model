@@ -3,6 +3,7 @@
 /// 持久库里一根的投影按需装回内存（刚体前移 / 单元增量的冷根）。不把整片作用域装进内存。
 pub(crate) mod durable_root_hydrate;
 pub mod mesh_store;
+pub(crate) mod mesh_journal;
 pub mod service;
 /// 生成器身份（GitHub #73）：逐根回执的 `generator_fingerprint` 与水位行库级落款 `model_generator` 共用的那一串。
 pub mod generator_identity;

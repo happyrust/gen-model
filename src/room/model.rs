@@ -402,7 +402,7 @@ impl PanelMeshes {
             }
             for geo in &inst.insts {
                 let file_path = mesh_dir.join(format!("{}.mesh", geo.geo_hash));
-                let mesh = match PlantMesh::des_mesh_file(&file_path) {
+                let mesh = match crate::model::mesh_store::read_mesh_file(&file_path) {
                     Ok(mesh) => mesh,
                     Err(error) => {
                         built
@@ -1841,7 +1841,7 @@ fn memory_model_world_points<G: RoomInput>(
     mesh_dir: &Path,
 ) -> anyhow::Result<Vec<Point<Real>>> {
     let path = mesh_dir.join(format!("{}.mesh", record.mesh_id()));
-    let mesh = PlantMesh::des_mesh_file(&path)?;
+    let mesh = crate::model::mesh_store::read_mesh_file(&path)?;
     world_points_of(&mesh, record.mesh_to_world())
         .with_context(|| format!("component mesh {}", path.display()))
 }
