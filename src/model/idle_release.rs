@@ -21,8 +21,21 @@ pub const DEFAULT_IDLE_RELEASE_SECONDS: u64 = 30;
 /// 环境变量名：释放时 overlay 收到多少根。`0`（缺省）= 不动 overlay。
 pub const IDLE_OVERLAY_ROOTS_ENV: &str = "AIOS_MODEL_IDLE_OVERLAY_ROOTS";
 
+/// 环境变量名：释放时连目录闭包缓存（`model_domain::cata_closure` 的全局解析缓存）的条目一起放。
+/// 缺省不放，与没有这个开关时逐位相同。
+pub const IDLE_RELEASE_CLOSURE_CACHE_ENV: &str = "AIOS_MODEL_IDLE_RELEASE_CLOSURE_CACHE";
+
 /// 多久看一眼。
 const TICK: Duration = Duration::from_secs(1);
+
+/// 取值规则：`1` / `true` / `yes` / `on`（不分大小写）→ 放；其余（含没设）→ 不放。
+fn idle_release_closure_cache_from(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|raw| {
+        ["1", "true", "yes", "on"]
+            .iter()
+            .any(|on| raw.eq_ignore_ascii_case(on))
+    })
+}
 
 /// 取值规则：没设、空白、认不出的值 → 缺省；`0` → 不释放。
 fn idle_seconds_from(raw: Option<&str>) -> u64 {
@@ -51,6 +64,21 @@ fn configured() -> (u64, usize) {
     })
 }
 
+/// 释放时放不放目录闭包缓存。进程启动后读一次。
+fn configured_closure_cache() -> bool {
+    static CONFIGURED: OnceLock<bool> = OnceLock::new();
+    *CONFIGURED.get_or_init(|| {
+        idle_release_closure_cache_from(std::env::var(IDLE_RELEASE_CLOSURE_CACHE_ENV).ok().as_deref())
+    })
+}
+
+/// 目录闭包缓存放掉了多少（放之前量的；条数与程序自己记账的字节数，不是 RSS）。
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+pub struct ClosureCacheReleased {
+    pub entries: usize,
+    pub bytes: usize,
+}
+
 /// 一次释放放掉了什么（`/health.model_cache.idle_release.last`）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct IdleRelease {
@@ -65,6 +93,9 @@ pub struct IdleRelease {
     pub element_cache_bytes: usize,
     /// overlay 逐出了几根（没让动就是 0）。
     pub overlay_roots_evicted: usize,
+    /// 目录闭包缓存放掉了多少；开关没开时是 `None`，也不出现在 JSON 里（与没有这个开关时逐位相同）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closure_cache: Option<ClosureCacheReleased>,
     /// 进程私有内存：放之前、放之后（MB；平台读不到时是 0）。
     pub commit_before_mb: u64,
     pub commit_after_mb: u64,
@@ -81,6 +112,9 @@ pub struct IdleReleaseSnapshot {
     pub idle_seconds: u64,
     /// 释放时 overlay 收到多少根；`0` = 不动。
     pub overlay_roots: usize,
+    /// 释放时连目录闭包缓存一起放（`AIOS_MODEL_IDLE_RELEASE_CLOSURE_CACHE`）；关着时不出现在 JSON 里。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub closure_cache: bool,
     /// 自上一次释放以来有没有生成用过输入：`true` = 闲够了就会放。
     pub armed: bool,
     /// 自上一次释放以来见到的最高私有内存（MB，每秒采一次；没在记的时候是 0）。
@@ -190,6 +224,7 @@ fn ensure_watcher() {
 
 async fn watch_loop() {
     let (idle_seconds, overlay_roots) = configured();
+    let release_closure_cache = configured_closure_cache();
     let idle_for = Duration::from_secs(idle_seconds);
     let mut ticker = tokio::time::interval(TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -204,13 +239,23 @@ async fn watch_loop() {
         let Some((idle, peak_commit)) = due else {
             continue;
         };
-        let released =
-            tokio::task::spawn_blocking(move || release(idle, peak_commit, overlay_roots)).await;
+        let released = tokio::task::spawn_blocking(move || {
+            release(idle, peak_commit, overlay_roots, release_closure_cache)
+        })
+        .await;
         match released {
             Ok(release) => {
+                let closure_note = release.closure_cache.map_or_else(String::new, |closure| {
+                    format!(
+                        "；目录闭包缓存放掉 {} 条，记账 {} 字节（约 {} MB）",
+                        closure.entries,
+                        closure.bytes,
+                        closure.bytes >> 20
+                    )
+                });
                 println!(
                     "[model-idle-release] 生成闲了 {:.0} 秒：放掉生成输入 {} 份（元素缓存 {} 条，约 {} MB），\
-                     overlay 逐出 {} 根；进程私有内存 {} → {} MB（这一段的峰值 {} MB），耗时 {} ms",
+                     overlay 逐出 {} 根；进程私有内存 {} → {} MB（这一段的峰值 {} MB），耗时 {} ms{}",
                     release.idle_ms as f64 / 1000.0,
                     release.generation_inputs,
                     release.element_cache_entries,
@@ -220,6 +265,7 @@ async fn watch_loop() {
                     release.commit_after_mb,
                     release.peak_commit_mb,
                     release.elapsed_ms,
+                    closure_note,
                 );
                 watch().record(release);
             }
@@ -250,7 +296,12 @@ fn commit_bytes() -> usize {
     crate::process_diagnostics::process_memory().1
 }
 
-fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRelease {
+fn release(
+    idle: Duration,
+    peak_commit: usize,
+    overlay_roots: usize,
+    release_closure_cache: bool,
+) -> IdleRelease {
     let started = Instant::now();
     let commit_before = commit_bytes();
     let inputs = crate::model::source_inputs::forget_all_generation_inputs();
@@ -263,6 +314,10 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
     } else {
         0
     };
+    let closure_cache = release_closure_cache.then(|| {
+        let (entries, bytes) = crate::model_domain::cata_closure::release_closure_cache_entries();
+        ClosureCacheReleased { entries, bytes }
+    });
     return_freed_memory_to_system();
     let commit_after = commit_bytes();
     IdleRelease {
@@ -272,6 +327,7 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
         element_cache_entries: inputs.parsed_entries,
         element_cache_bytes: inputs.approx_bytes,
         overlay_roots_evicted,
+        closure_cache,
         commit_before_mb: (commit_before >> 20) as u64,
         commit_after_mb: (commit_after >> 20) as u64,
         peak_commit_mb: (peak_commit.max(commit_before) >> 20) as u64,
@@ -304,6 +360,7 @@ pub fn snapshot() -> IdleReleaseSnapshot {
     IdleReleaseSnapshot {
         idle_seconds,
         overlay_roots,
+        closure_cache: configured_closure_cache(),
         armed: watch.last_use.is_some(),
         peak_commit_mb: (watch.peak_commit >> 20) as u64,
         releases_total: watch.releases,
@@ -326,6 +383,86 @@ mod tests {
         assert_eq!(idle_seconds_from(Some("0")), 0, "0 = 不释放");
         assert_eq!(idle_seconds_from(Some(" 120 ")), 120);
         assert_eq!(idle_overlay_roots_from(Some("4096")), 4096);
+    }
+
+    #[test]
+    fn the_closure_cache_switch_is_off_unless_asked_and_off_leaves_health_unchanged() {
+        assert_eq!(IDLE_RELEASE_CLOSURE_CACHE_ENV, "AIOS_MODEL_IDLE_RELEASE_CLOSURE_CACHE");
+        for off in [None, Some(""), Some(" "), Some("0"), Some("false"), Some("off"), Some("2")] {
+            assert!(!idle_release_closure_cache_from(off), "{off:?}");
+        }
+        for on in [Some("1"), Some(" true "), Some("YES"), Some("On")] {
+            assert!(idle_release_closure_cache_from(on), "{on:?}");
+        }
+
+        // 关着：读数与 a3e5329a 的字段集逐个相同，新字段不出现。
+        let release = IdleRelease {
+            at: "t".into(),
+            idle_ms: 1,
+            generation_inputs: 1,
+            element_cache_entries: 2,
+            element_cache_bytes: 3,
+            overlay_roots_evicted: 0,
+            closure_cache: None,
+            commit_before_mb: 4,
+            commit_after_mb: 5,
+            peak_commit_mb: 6,
+            elapsed_ms: 7,
+        };
+        let keys = |value: serde_json::Value| -> Vec<String> {
+            value.as_object().expect("object").keys().cloned().collect()
+        };
+        let mut off = keys(serde_json::to_value(&release).unwrap());
+        off.sort();
+        let mut baseline: Vec<String> = [
+            "at", "idle_ms", "generation_inputs", "element_cache_entries", "element_cache_bytes",
+            "overlay_roots_evicted", "commit_before_mb", "commit_after_mb", "peak_commit_mb", "elapsed_ms",
+        ]
+        .map(String::from)
+        .to_vec();
+        baseline.sort();
+        assert_eq!(off, baseline);
+        let snapshot = IdleReleaseSnapshot {
+            idle_seconds: 30,
+            overlay_roots: 0,
+            closure_cache: false,
+            armed: false,
+            peak_commit_mb: 0,
+            releases_total: 0,
+            last: None,
+        };
+        let mut snap = keys(serde_json::to_value(&snapshot).unwrap());
+        snap.sort();
+        assert_eq!(
+            snap,
+            ["armed", "idle_seconds", "last", "overlay_roots", "peak_commit_mb", "releases_total"]
+        );
+
+        // 开着：条数与记账字节数都在。
+        let on = serde_json::to_value(IdleRelease {
+            closure_cache: Some(ClosureCacheReleased { entries: 8, bytes: 9 }),
+            ..release
+        })
+        .unwrap();
+        assert_eq!(on["closure_cache"], serde_json::json!({ "entries": 8, "bytes": 9 }));
+        let on = serde_json::to_value(IdleReleaseSnapshot { closure_cache: true, ..snapshot }).unwrap();
+        assert_eq!(on["closure_cache"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn the_closure_cache_is_only_touched_when_the_switch_is_on() {
+        let this = include_str!("idle_release.rs").replace("\r\n", "\n");
+        let release = this
+            .split_once("\nfn release(")
+            .expect("release")
+            .1
+            .split_once("\n}\n")
+            .expect("release end").0;
+        assert!(
+            release.contains("release_closure_cache.then(|| {"),
+            "闭包缓存只在开关开着时放：{release}"
+        );
+        assert_eq!(release.matches("release_closure_cache_entries()").count(), 1);
     }
 
     #[test]
