@@ -704,7 +704,7 @@ impl BatchControlPlane {
                 found.epoch_id,
             );
             if (!found.regen_roots.is_empty() || !found.catalogue_stamps.is_empty())
-                && found.intent == BatchIntent::ModelOnly
+                && found.intent != BatchIntent::Reinitialize
                 && outcome == Enqueued::AlreadyCovered
                 && !inner
                     .queue
@@ -2070,6 +2070,25 @@ mod tests {
             .cloned()
             .expect("queued meta");
         assert!(meta.regen_roots.is_empty());
+    }
+
+    #[test]
+    fn covered_apply_window_with_regen_roots_keeps_them_behind_the_running_row() {
+        let cp = plane();
+        let mut id = next_id();
+        let _ = cp.enqueue(&found(8000, 725, 728), false, "t1", &mut id);
+        let _ = cp.freeze_next(&LinkGateState::Open);
+        let covered = DiscoveredBatch {
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            ..found(8000, 725, 728)
+        };
+        let _ = cp.enqueue(&covered, false, "t2", &mut id);
+
+        let meta = cp.lock().meta.get(&(8000, false)).cloned();
+        assert_eq!(
+            meta.map(|m| m.regen_roots),
+            Some(vec![regen("24384/24776", "EQUI")])
+        );
     }
 
     #[test]
