@@ -421,6 +421,8 @@ impl MeshTicket {
 struct MeshCompletion {
     result: std::sync::Mutex<Option<Result<MeshWrite, Arc<str>>>>,
     ready: std::sync::Condvar,
+    #[cfg(test)]
+    waiter_entered: OnceLock<std::sync::mpsc::Sender<()>>,
 }
 
 impl MeshCompletion {
@@ -438,6 +440,11 @@ impl MeshCompletion {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while slot.is_none() {
+            #[cfg(test)]
+            if let Some(entered) = self.waiter_entered.get() {
+                // 持锁通知，finish 必须等 condvar 开始等待、释放锁后才能继续。
+                let _ = entered.send(());
+            }
             slot = self
                 .ready
                 .wait(slot)
@@ -484,24 +491,68 @@ pub fn read_mesh_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// 等到此刻在途的每一份写都把单文件发布了。流程收尾调用：之后盘上布局与逐文件同步写盘时一样完整，
-/// 直接读目录的使用方（plant-ui 桌面端）看到的就是全部网格。
-pub(crate) fn drain_mesh_writes() -> anyhow::Result<()> {
-    let _probe = crate::bench_probe::span("mesh.drain");
-    let pending: Vec<_> = mesh_writes_in_flight()
-        .iter()
-        .map(|entry| entry.completion.clone())
-        .collect();
-    let failures: Vec<_> = pending
-        .iter()
-        .filter_map(|completion| completion.wait().err())
-        .collect();
-    match failures.first() {
-        None => Ok(()),
-        Some(first) => anyhow::bail!(
-            "{} 份网格单文件没写成（日志段留着，下次打开目录时重放）；首个: {first}",
-            failures.len()
-        ),
+/// 一次任务的单文件发布屏障。日志只保证可重放，任务收尾还得确认文件实际发布成功。
+/// 保存每次写的完成凭据，不保存网格和日志。共用一次写的任务各自看见结果；
+/// 同一路径重试会拿到新凭据，不会被旧失败污染。全局在途表只负责去重和读取。
+#[derive(Default)]
+#[must_use = "移交给所属任务或在返回前确认单文件发布"]
+pub(crate) struct MeshWriteDrain {
+    // 持有 Arc 期间地址不会复用，同一份写被多个元素引用时只等一次。
+    pending: std::collections::HashMap<usize, Arc<MeshCompletion>>,
+}
+
+impl MeshWriteDrain {
+    pub(crate) fn track(&mut self, ticket: &MeshTicket) {
+        // 热命中和未入日志的写已由 await_mesh_tickets 验过。
+        if ticket.journaled.is_some() {
+            self.insert(ticket.completion.clone());
+        }
+    }
+
+    fn insert(&mut self, completion: Arc<MeshCompletion>) {
+        if self.pending.len() == self.pending.capacity() && self.pending.len() >= 64 {
+            // 只在扩容时清掉已成功的项，避免每张票都扫描全表。
+            self.pending.retain(|_, item| {
+                !matches!(
+                    item.result.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref(),
+                    Some(Ok(_))
+                )
+            });
+            self.pending.reserve(self.pending.len());
+        }
+        self.pending.insert(Arc::as_ptr(&completion) as usize, completion);
+    }
+
+    /// 有外层收尾时让文件发布与写库重叠。直写路径没有外层，必须就地等齐。
+    pub(crate) fn finish_or_defer(self, task: Option<&mut Self>) -> anyhow::Result<()> {
+        if let Some(task) = task {
+            for completion in self.pending.into_values() {
+                task.insert(completion);
+            }
+            Ok(())
+        } else {
+            self.drain()
+        }
+    }
+
+    pub(crate) async fn finish(self) -> anyhow::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        tokio::task::spawn_blocking(move || self.drain()).await?
+    }
+
+    fn drain(self) -> anyhow::Result<()> {
+        let _probe = crate::bench_probe::span("mesh.drain");
+        let mut failures = self.pending.into_values().filter_map(|completion| completion.wait().err());
+        if let Some(first) = failures.next() {
+            // 即使首项失败也等完本任务其余项。
+            anyhow::bail!(
+                "{} 份网格单文件没写成（日志段留着，下次打开目录时重放）；首个: {first}",
+                1 + failures.count()
+            );
+        }
+        Ok(())
     }
 }
 
@@ -554,9 +605,10 @@ fn run_mesh_job(job: MeshJob) {
     if let Some(Journaled { journal, .. }) = journaled {
         journal.materialized(outcome.is_ok());
     }
-    // 先给结果再撤登记：撤之前到的跟随者拿到这份结果，撤之后到的走缓存或重新校验盘上文件。
-    completion.finish(outcome);
+    // 先撤登记再唤醒等待者，失败后立即重试必须领到新票。
+    // 已经领票的任务通过完成凭据收尾，不依赖全局在途表。
     mesh_writes_in_flight().remove(&path);
+    completion.finish(outcome);
 }
 
 /// 把 [`ensure_mesh_file`] 挪出烘焙线程：已验缓存干净命中就地给一张 `Reused` 票，否则按路径并进
@@ -1623,6 +1675,10 @@ mod tests {
         verify_content_addressed_lines(&c_path, &c_id).unwrap();
     }
 
+    fn mesh_modified(path: &Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
     #[test]
     fn verified_mesh_cache_short_circuits_non_racy_files_and_invalidates_on_change_or_purge() {
         let dir = tempfile::tempdir().unwrap();
@@ -1631,14 +1687,14 @@ mod tests {
         mesh.ser_to_file(&path).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
+        let now = mesh_modified(&path);
         // Recorded immediately after write: within racy window -> must NOT cache or short-circuit.
         cache.record_verified(&path, true, 16, now);
         assert_eq!(cache.stats(true, 16).entries, 0, "racy write must not pollute cache entries");
         assert!(!cache.try_clean_hit(&path, true), "within racy window must still verify");
 
         // Recorded past the racy window -> clean hit with metadata match.
-        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
+        let later = now + RACY_CLEAN_WINDOW;
         cache.record_verified(&path, true, 16, later);
         assert_eq!(cache.stats(true, 16).entries, 1);
         assert!(cache.try_clean_hit(&path, true), "non-racy matching file must short-circuit");
@@ -1651,7 +1707,7 @@ mod tests {
 
         // Explicit invalidation (mesh_purge hook) clears path entry.
         mesh.ser_to_file(&path).unwrap();
-        cache.record_verified(&path, true, 16, later);
+        cache.record_verified(&path, true, 16, mesh_modified(&path) + RACY_CLEAN_WINDOW);
         assert!(cache.try_clean_hit(&path, true));
         cache.invalidate_path(&path);
         assert!(!cache.try_clean_hit(&path, true));
@@ -1668,16 +1724,16 @@ mod tests {
         mesh.ser_to_file(&clean_b).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
-        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
-        cache.record_verified(&clean_a, true, 2, later);
-        cache.record_verified(&clean_b, true, 2, later);
+        // 文件年龄相对实际修改时间构造，不依赖 CI 的调度速度。
+        let clean = |path: &Path| cache.record_verified(path, true, 2, mesh_modified(path) + RACY_CLEAN_WINDOW);
+        clean(&clean_a);
+        clean(&clean_b);
         assert_eq!(cache.stats(true, 2).entries, 2);
         assert_eq!(cache.stats(true, 2).evicted, 0);
 
         // Recording a newly-written racy file when the cache is full must not evict clean entries.
         mesh.ser_to_file(&racy_c).unwrap();
-        cache.record_verified(&racy_c, true, 2, SystemTime::now());
+        cache.record_verified(&racy_c, true, 2, mesh_modified(&racy_c));
         let stats = cache.stats(true, 2);
         assert_eq!(stats.entries, 2);
         assert_eq!(stats.evicted, 0);
@@ -1686,7 +1742,8 @@ mod tests {
         assert!(!cache.try_clean_hit(&racy_c, true));
 
         // Re-recording an existing clean path while racy must invalidate its stale clean entry.
-        cache.record_verified(&clean_a, true, 2, SystemTime::now());
+        mesh.ser_to_file(&clean_a).unwrap();
+        cache.record_verified(&clean_a, true, 2, mesh_modified(&clean_a));
         assert_eq!(cache.stats(true, 2).entries, 1);
         assert!(!cache.try_clean_hit(&clean_a, true));
         assert!(cache.try_clean_hit(&clean_b, true));
@@ -1694,17 +1751,16 @@ mod tests {
         // Clean insert over capacity evicts cleanly and clear() resets approx_entries.
         let clean_d = dir.path().join("clean_d.mesh");
         mesh.ser_to_file(&clean_d).unwrap();
-        let far_later = SystemTime::now() + RACY_CLEAN_WINDOW + Duration::from_secs(2);
-        cache.record_verified(&racy_c, true, 2, far_later);
-        cache.record_verified(&clean_d, true, 2, far_later);
+        clean(&racy_c);
+        clean(&clean_d);
         let after_evict = cache.stats(true, 2);
         assert!(after_evict.entries <= 2, "{after_evict:?}");
         assert!(after_evict.evicted >= 1, "{after_evict:?}");
 
         assert!(cache.clear() > 0);
         assert_eq!(cache.stats(true, 2).entries, 0);
-        cache.record_verified(&clean_a, true, 2, far_later);
-        cache.record_verified(&clean_b, true, 2, far_later);
+        clean(&clean_a);
+        clean(&clean_b);
         assert_eq!(cache.stats(true, 2).entries, 2);
     }
 
@@ -1753,7 +1809,11 @@ mod tests {
         // 放行时单文件可能还在写盘池里：读取方此刻就要能拿到它。
         ensure_mesh_bits_equal(&read_mesh_file(&path).unwrap(), &mesh).unwrap();
         assert_eq!(read_mesh_bytes(&path).unwrap(), mesh.ser_to_bytes());
-        drain_mesh_writes().unwrap();
+        let mut files = MeshWriteDrain::default();
+        for ticket in &tickets {
+            files.track(ticket);
+        }
+        files.drain().unwrap();
         verify_mesh_file(&path, &mesh).unwrap();
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
@@ -1764,6 +1824,79 @@ mod tests {
         let segments = std::fs::read_dir(dir.path().join(crate::model::mesh_journal::JOURNAL_DIR))
             .map_or(0, |entries| entries.count());
         assert_eq!(segments, 0, "全部展开之后日志段删掉");
+    }
+
+    #[test]
+    fn journaled_failure_after_retirement_reaches_each_owner_and_replay_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = Arc::new(box_mesh());
+        let path = dir.path().join(format!("{}.mesh", baked_mesh_id(&mesh)));
+        // 冻结空目录的日志快照后制造发布失败，不依赖休眠或调度顺序。
+        let journal = crate::model::mesh_journal::journal_for(dir.path());
+        assert!(!journal.was_listed(path.file_name().unwrap().to_str().unwrap()));
+        std::fs::create_dir(&path).unwrap();
+        let ticket = enqueue_mesh_file(path.clone(), mesh.clone());
+        assert!(ticket.journaled.is_some());
+        assert_eq!(await_mesh_tickets([&ticket]).unwrap(), vec![MeshWrite::Written]);
+        assert!(ticket.completion.wait().is_err());
+        assert!(pending_mesh(&path).is_none());
+
+        // 任务消费到这个根前写盘池已撤登记。两个引用它的任务都必须报错。
+        let mut first = MeshWriteDrain::default();
+        let mut second = MeshWriteDrain::default();
+        first.track(&ticket);
+        second.track(&ticket);
+        first.track(&ticket);
+        assert_eq!(first.pending.len(), 1);
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(read_mesh_bytes(&path).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(first.drain().unwrap_err().to_string().contains(&path.display().to_string()));
+        let segments = || std::fs::read_dir(dir.path().join(crate::model::mesh_journal::JOURNAL_DIR)).unwrap().count();
+        assert_eq!(segments(), 1);
+
+        // 同目录独立任务不接收旧错。重放后的新票不会吞掉另一位旧等待者的失败。
+        let other = dir.path().join("independent.mesh");
+        let independent = enqueue_mesh_file(other.clone(), mesh.clone());
+        await_mesh_tickets([&independent]).unwrap();
+        let mut unrelated = MeshWriteDrain::default();
+        unrelated.track(&independent);
+        unrelated.finish_or_defer(None).unwrap();
+        verify_mesh_file(&other, &mesh).unwrap();
+        crate::model::mesh_journal::recover(dir.path());
+        assert_eq!(read_mesh_bytes(&path).unwrap(), mesh.ser_to_bytes());
+        assert_eq!(segments(), 0);
+        let retry = enqueue_mesh_file(path.clone(), mesh.clone());
+        await_mesh_tickets([&retry]).unwrap();
+        let mut retried = MeshWriteDrain::default();
+        retried.track(&retry);
+        retried.drain().unwrap();
+        verify_mesh_file(&path, &mesh).unwrap();
+        assert!(second.drain().is_err());
+    }
+
+    #[test]
+    fn deferred_mesh_failure_cannot_hide_behind_successful_writes() {
+        let mut task = MeshWriteDrain::default();
+        let failed = Arc::new(MeshCompletion::default());
+        let mut slice = MeshWriteDrain::default();
+        slice.insert(failed.clone());
+        slice.finish_or_defer(Some(&mut task)).unwrap();
+        for _ in 0..1024 {
+            let completed = Arc::new(MeshCompletion::default());
+            completed.finish(Ok(MeshWrite::Written));
+            task.insert(completed);
+        }
+        assert!(task.pending.len() < 128);
+        let prior = Arc::new(MeshCompletion::default());
+        prior.finish(Err("first write failed".into()));
+        task.insert(prior);
+        let (entered, ready) = std::sync::mpsc::channel();
+        failed.waiter_entered.set(entered).unwrap();
+        let waiter = std::thread::spawn(move || task.drain());
+        ready.recv_timeout(Duration::from_secs(5)).expect("drain 必须等未完成的发布");
+        failed.finish(Err("background writer failed".into()));
+        let error = waiter.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("2 份网格"), "{error}");
     }
 
     #[test]

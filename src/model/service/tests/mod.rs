@@ -167,6 +167,7 @@ fn seed_complete_root(
         Vec::new(),
         None,
         &owners,
+        None,
     )
     .expect("seed projection");
     for mesh in ["mesh_five", "mesh_six", "mesh_seven", "mesh_six_rebuilt"] {

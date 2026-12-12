@@ -74,6 +74,7 @@ fn an_unchanged_manifest_commits_only_the_receipt() {
         vec![GeometryId::Element { refno: "8000/9".into(), }],
         Some(&publication),
         &BTreeMap::new(),
+        None,
     )
     .expect("prepare unchanged root");
     assert_eq!((report.upserted, report.removed), (0, 0));
@@ -109,6 +110,7 @@ fn an_unchanged_manifest_still_repairs_an_incomplete_projection() {
         vec![GeometryId::Element { refno: "8000/9".into(), }],
         Some(&publication),
         &BTreeMap::new(),
+        None,
     )
     .expect("prepare repair projection");
     assert_eq!(report.removed, 1);

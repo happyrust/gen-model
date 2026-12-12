@@ -800,6 +800,7 @@ async fn model_half_inner(
         drop(tx);
         outcome
     };
+    let mut mesh_task = crate::model::mesh_store::MeshWriteDrain::default();
     let consume = async {
         let mut report = ModelHalfReport::default();
         loop {
@@ -810,7 +811,7 @@ async fn model_half_inner(
             };
             drop(waiting);
             let project_probe = crate::bench_probe::span("init.model.project_slice");
-            let projection = service.project_slice_for_initialization(batch, failure_policy)?;
+            let projection = service.project_slice_for_initialization(batch, failure_policy, &mut mesh_task)?;
             drop(project_probe);
             let commits = projection
                 .commits
@@ -882,7 +883,7 @@ async fn model_half_inner(
     let mut report = consumed?;
     produced?;
     // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
-    tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
+    mesh_task.finish().await?;
     // 这一库的每个根都是这台计算器算的房间（ADR-073 D14）：整库都成时收尾那一笔把代号盖进
     // `model_room_generation`，冷重启后 `e3d.room.lookup` 靠它替没有 ACK 的根说话。
     report.room_generation = rooms
