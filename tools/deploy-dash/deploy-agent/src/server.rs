@@ -5025,8 +5025,31 @@ fn mock_rooms_audit() -> serde_json::Value {
                   "panel_closed": false, "overlap_fraction": null, "overlap_error": "panel is not a closed solid" }
             ],
             "failures_total": 0,
-            "failures": []
-        }]
+            "failures": [],
+            "elements": 482,
+            "expected_roots": 14,
+            "classes": { "room_model_failed": 1, "element_model_missing": 1, "wrong": 1, "stale_edge": 1, "undecidable": 0, "no_room": 2, "correct": 476 },
+            "subs": { "false_negative": 1, "outside": 2 },
+            "element_problems_total": 6,
+            "element_problems": [
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "class": "room_model_failed", "sub": null, "room_nums": ["R102"], "detail": "库里挂在坏面板 24381_1188 上（面板没几何，这条边受保护没重算）" },
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1030", "label": "/1RX-PIPE-0012 ELBO 2", "class": "element_model_missing", "sub": null, "room_nums": [], "detail": "e3d_baked_v2_xxx.mesh: 系统找不到指定的文件" },
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1021", "label": "/1RX-PIPE-0012 TUBI 3", "class": "wrong", "sub": "false_negative", "room_nums": [], "detail": "面板 24381_1170（房间 R101）" },
+                { "root": "24383/1200", "unit_noun": "EQUI", "unit_name": "/1RX-PUMP-01", "element": "24383_1201", "label": "/1RX-PUMP-01", "class": "stale_edge", "sub": null, "room_nums": ["R103"], "detail": "库里存的面板 24381_1170；按当前房间模型应为 24381_1190" },
+                { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1301", "label": "/1RX-HANG-07 ATTA 1", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" },
+                { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1302", "label": "/1RX-HANG-07 ATTA 2", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" }
+            ],
+            "stored_unchecked_roots": 0,
+            "units": [
+                { "root": "24383/1000", "noun": "BRAN", "name": "/1RX-PIPE-0012/B1", "elements": 40, "classes": { "room_model_failed": 1, "element_model_missing": 1, "wrong": 1, "correct": 37 }, "worst": "room_model_failed", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1200", "noun": "EQUI", "name": "/1RX-PUMP-01", "elements": 3, "classes": { "stale_edge": 1, "correct": 2 }, "worst": "stale_edge", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1300", "noun": "HANG", "name": "/1RX-HANG-07", "elements": 2, "classes": { "no_room": 2 }, "worst": "no_room", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1400", "noun": "BRAN", "name": "/1RX-PIPE-0020/B1", "elements": 437, "classes": { "correct": 437 }, "worst": "correct", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null }
+            ]
+        }],
+        "missing_panels": 3,
+        "missing_panel_ids": ["24381_1188", "24381_35033", "24381_35040"],
+        "unnumbered_room_panels": 5
     })
 }
 

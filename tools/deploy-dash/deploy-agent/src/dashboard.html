@@ -16032,45 +16032,45 @@ var _hoisted_29$20 = [
 	"onClick"
 ];
 var _hoisted_30$19 = { class: "site-text" };
-var _hoisted_31$18 = { class: "site-line" };
-var _hoisted_32$17 = { class: "site-name" };
-var _hoisted_33$17 = ["aria-label", "data-tip"];
-var _hoisted_34$16 = { class: "site-sub" };
-var _hoisted_35$13 = [
+var _hoisted_31$19 = { class: "site-line" };
+var _hoisted_32$18 = { class: "site-name" };
+var _hoisted_33$18 = ["aria-label", "data-tip"];
+var _hoisted_34$17 = { class: "site-sub" };
+var _hoisted_35$14 = [
 	"data-share",
 	"aria-label",
 	"onClick"
 ];
-var _hoisted_36$13 = [
+var _hoisted_36$14 = [
 	"data-edit",
 	"aria-label",
 	"onClick"
 ];
-var _hoisted_37$11 = [
+var _hoisted_37$12 = [
 	"data-del",
 	"aria-label",
 	"onClick"
 ];
-var _hoisted_38$11 = {
+var _hoisted_38$12 = {
 	key: 0,
 	class: "site-kids",
 	role: "group",
 	"aria-label": "这台服务器上的站点"
 };
-var _hoisted_39$10 = [
+var _hoisted_39$11 = [
 	"data-site",
 	"aria-current",
 	"aria-disabled",
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_40$10 = { class: "site-kid-name" };
-var _hoisted_41$10 = {
+var _hoisted_40$11 = { class: "site-kid-name" };
+var _hoisted_41$11 = {
 	key: 0,
 	class: "site-kid-tag"
 };
-var _hoisted_42$10 = ["aria-label", "data-tip"];
-var _hoisted_43$10 = { class: "sidebar-foot" };
+var _hoisted_42$11 = ["aria-label", "data-tip"];
+var _hoisted_43$11 = { class: "sidebar-foot" };
 // src/components/layout/FleetSidebar.vue
 var FleetSidebar_default = defineComponent({
 	__name: "FleetSidebar",
@@ -16407,16 +16407,16 @@ var FleetSidebar_default = defineComponent({
 							"aria-current": item.isSel ? "true" : void 0,
 							"data-tip": item.tip,
 							onClick: ($event) => pickServer(item.base)
-						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", item.tone]) }, [createVNode(SiteMark, { health: item.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_30$19, [createBaseVNode("span", _hoisted_31$18, [
-							createBaseVNode("span", _hoisted_32$17, toDisplayString(item.title), 1),
+						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", item.tone]) }, [createVNode(SiteMark, { health: item.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_30$19, [createBaseVNode("span", _hoisted_31$19, [
+							createBaseVNode("span", _hoisted_32$18, toDisplayString(item.title), 1),
 							createBaseVNode("span", { class: normalizeClass(["site-word", item.wordCls]) }, toDisplayString(item.word), 3),
 							createBaseVNode("span", {
 								class: normalizeClass(["site-net", item.netTone]),
 								role: "img",
 								"aria-label": item.netTip,
 								"data-tip": item.netTip
-							}, [createVNode(NetIcon)], 10, _hoisted_33$17)
-						]), createBaseVNode("span", _hoisted_34$16, toDisplayString(item.addr), 1)])], 8, _hoisted_29$20), item.isCurrent ? (openBlock(), createElementBlock("button", {
+							}, [createVNode(NetIcon)], 10, _hoisted_33$18)
+						]), createBaseVNode("span", _hoisted_34$17, toDisplayString(item.addr), 1)])], 8, _hoisted_29$20), item.isCurrent ? (openBlock(), createElementBlock("button", {
 							key: 0,
 							type: "button",
 							class: "site-share only",
@@ -16438,7 +16438,7 @@ var FleetSidebar_default = defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "share",
 								cls: "sm"
-							})], 8, _hoisted_35$13),
+							})], 8, _hoisted_35$14),
 							createBaseVNode("button", {
 								type: "button",
 								class: "site-edit",
@@ -16449,7 +16449,7 @@ var FleetSidebar_default = defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "edit",
 								cls: "sm"
-							})], 8, _hoisted_36$13),
+							})], 8, _hoisted_36$14),
 							createBaseVNode("button", {
 								type: "button",
 								class: "site-del",
@@ -16460,8 +16460,8 @@ var FleetSidebar_default = defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "x",
 								cls: "sm"
-							})], 8, _hoisted_37$11)
-						], 64))], 2), item.isSel && kids.value.length ? (openBlock(), createElementBlock("div", _hoisted_38$11, [(openBlock(true), createElementBlock(Fragment, null, renderList(kids.value, (k) => {
+							})], 8, _hoisted_37$12)
+						], 64))], 2), item.isSel && kids.value.length ? (openBlock(), createElementBlock("div", _hoisted_38$12, [(openBlock(true), createElementBlock(Fragment, null, renderList(kids.value, (k) => {
 							return openBlock(), createElementBlock("button", {
 								key: k.key,
 								type: "button",
@@ -16476,20 +16476,20 @@ var FleetSidebar_default = defineComponent({
 								onClick: ($event) => unref(fleet).switchSite(k.key)
 							}, [
 								createBaseVNode("span", { class: normalizeClass(["site-mark", k.tone]) }, [createVNode(SiteMark, { health: k.health }, null, 8, ["health"])], 2),
-								createBaseVNode("span", _hoisted_40$10, toDisplayString(k.title), 1),
-								k.tag ? (openBlock(), createElementBlock("span", _hoisted_41$10, "默认")) : createCommentVNode("", true),
+								createBaseVNode("span", _hoisted_40$11, toDisplayString(k.title), 1),
+								k.tag ? (openBlock(), createElementBlock("span", _hoisted_41$11, "默认")) : createCommentVNode("", true),
 								createBaseVNode("span", { class: normalizeClass(["site-word", k.wordCls]) }, toDisplayString(k.word), 3),
 								createBaseVNode("span", {
 									class: normalizeClass(["site-net", k.netTone]),
 									role: "img",
 									"aria-label": k.netTip,
 									"data-tip": k.netTip
-								}, [createVNode(NetIcon)], 10, _hoisted_42$10)
-							], 10, _hoisted_39$10);
+								}, [createVNode(NetIcon)], 10, _hoisted_42$11)
+							], 10, _hoisted_39$11);
 						}), 128))])) : createCommentVNode("", true)], 64);
 					}), 128))
 				]),
-				createBaseVNode("div", _hoisted_43$10, [createBaseVNode("button", {
+				createBaseVNode("div", _hoisted_43$11, [createBaseVNode("button", {
 					class: "sidebar-add-btn",
 					"aria-label": "连接或导入站点",
 					"data-tip": "粘贴分享链接快速导入站点，或手动填 IP 连接",
@@ -18439,27 +18439,27 @@ var _hoisted_29$19 = {
 	"data-tip": "rs-server 跳转专业"
 };
 var _hoisted_30$18 = ["disabled"];
-var _hoisted_31$17 = ["value"];
-var _hoisted_32$16 = {
+var _hoisted_31$18 = ["value"];
+var _hoisted_32$17 = {
 	class: "select-wrap rs-forward-opt-wrap",
 	"data-tip": "rs-server 跳转角色"
 };
-var _hoisted_33$16 = ["disabled"];
-var _hoisted_34$15 = ["value"];
-var _hoisted_35$12 = ["disabled", "data-tip"];
-var _hoisted_36$12 = [
+var _hoisted_33$17 = ["disabled"];
+var _hoisted_34$16 = ["value"];
+var _hoisted_35$13 = ["disabled", "data-tip"];
+var _hoisted_36$13 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
 	"data-tip"
 ];
-var _hoisted_37$10 = [
+var _hoisted_37$11 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
 	"data-tip"
 ];
-var _hoisted_38$10 = [
+var _hoisted_38$11 = [
 	"href",
 	"aria-disabled",
 	"tabindex",
@@ -18938,9 +18938,9 @@ var HeroStatusRow_default = defineComponent({
 							return openBlock(), createElementBlock("option", {
 								key: m.value,
 								value: m.value
-							}, toDisplayString(m.label), 9, _hoisted_31$17);
+							}, toDisplayString(m.label), 9, _hoisted_31$18);
 						}), 128))], 40, _hoisted_30$18)), [[unref(vSelectValue), unref(rsForward).major]])]),
-						createBaseVNode("div", _hoisted_32$16, [withDirectives((openBlock(), createElementBlock("select", {
+						createBaseVNode("div", _hoisted_32$17, [withDirectives((openBlock(), createElementBlock("select", {
 							id: "rs-forward-role",
 							"aria-label": "rs-server 测试角色",
 							disabled: !rsForwardBar.value.hasUser,
@@ -18949,8 +18949,8 @@ var HeroStatusRow_default = defineComponent({
 							return openBlock(), createElementBlock("option", {
 								key: r.value,
 								value: r.value
-							}, toDisplayString(r.label), 9, _hoisted_34$15);
-						}), 128))], 40, _hoisted_33$16)), [[unref(vSelectValue), unref(rsForward).role]])]),
+							}, toDisplayString(r.label), 9, _hoisted_34$16);
+						}), 128))], 40, _hoisted_33$17)), [[unref(vSelectValue), unref(rsForward).role]])]),
 						createBaseVNode("button", {
 							id: "rs-forward-refresh",
 							type: "button",
@@ -18962,7 +18962,7 @@ var HeroStatusRow_default = defineComponent({
 						}, [createVNode(AppIcon_default, {
 							name: "restart",
 							cls: "sm"
-						})], 8, _hoisted_35$12)
+						})], 8, _hoisted_35$13)
 					])) : createCommentVNode("", true),
 					createBaseVNode("a", {
 						id: "link-web",
@@ -18976,7 +18976,7 @@ var HeroStatusRow_default = defineComponent({
 					}, [_cache[15] || (_cache[15] = createTextVNode("plant3d-web", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_36$12),
+					})], 10, _hoisted_36$13),
 					createBaseVNode("a", {
 						id: "link-api",
 						class: normalizeClass(["ext-link", links.value.api.cls]),
@@ -18989,7 +18989,7 @@ var HeroStatusRow_default = defineComponent({
 					}, [_cache[16] || (_cache[16] = createTextVNode("plant-ui", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_37$10),
+					})], 10, _hoisted_37$11),
 					createBaseVNode("a", {
 						id: "link-be",
 						class: normalizeClass(["ext-link", [links.value.be.cls, { hidden: !links.value.beOn }]]),
@@ -19002,7 +19002,7 @@ var HeroStatusRow_default = defineComponent({
 					}, [_cache[17] || (_cache[17] = createTextVNode("后端界面", -1)), createVNode(AppIcon_default, {
 						name: "ext",
 						cls: "sm"
-					})], 10, _hoisted_38$10)
+					})], 10, _hoisted_38$11)
 				])])
 			], 64);
 		};
@@ -23126,10 +23126,10 @@ var _hoisted_29$18 = {
 	role: "status"
 };
 var _hoisted_30$17 = { id: "site-done-title" };
-var _hoisted_31$16 = { id: "site-done-ports" };
-var _hoisted_32$15 = { class: "modal-foot" };
-var _hoisted_33$15 = ["aria-disabled", "data-tip"];
-var _hoisted_34$14 = [
+var _hoisted_31$17 = { id: "site-done-ports" };
+var _hoisted_32$16 = { class: "modal-foot" };
+var _hoisted_33$16 = ["aria-disabled", "data-tip"];
+var _hoisted_34$15 = [
 	"disabled",
 	"aria-disabled",
 	"data-tip"
@@ -23495,7 +23495,7 @@ var CreateSiteModal_default = defineComponent({
 							createBaseVNode("strong", _hoisted_30$17, toDisplayString(unref(v).doneTitle), 1),
 							createBaseVNode("span", null, [
 								_cache[34] || (_cache[34] = createTextVNode("这个站点监听全部网卡。别的机器要访问它，还得在那台服务器的防火墙里放行这三个端口：", -1)),
-								createBaseVNode("b", _hoisted_31$16, toDisplayString(unref(v).donePorts), 1),
+								createBaseVNode("b", _hoisted_31$17, toDisplayString(unref(v).donePorts), 1),
 								_cache[35] || (_cache[35] = createTextVNode("。面板不代办这一步（要管理员权限）：在那台服务器上用管理员身份打开命令提示符，运行下面这一条。", -1))
 							]),
 							createBaseVNode("textarea", {
@@ -23520,14 +23520,14 @@ var CreateSiteModal_default = defineComponent({
 							role: "status"
 						}, toDisplayString(unref(v).msgText), 3)
 					]),
-					createBaseVNode("div", _hoisted_32$15, [
+					createBaseVNode("div", _hoisted_32$16, [
 						createBaseVNode("button", {
 							id: "btn-cancel-site-job",
 							class: normalizeClass({ hidden: unref(v).cancelJobHidden }),
 							"aria-disabled": unref(v).cancelOff ? "true" : void 0,
 							"data-tip": unref(v).cancelTip || void 0,
 							onClick: _cache[14] || (_cache[14] = ($event) => unref(site).cancelSiteCreate())
-						}, "取消新建", 10, _hoisted_33$15),
+						}, "取消新建", 10, _hoisted_33$16),
 						createBaseVNode("button", {
 							id: "btn-close-site",
 							class: normalizeClass({ hidden: unref(v).closeHidden }),
@@ -23540,7 +23540,7 @@ var CreateSiteModal_default = defineComponent({
 							"aria-disabled": unref(v).createOff ? "true" : void 0,
 							"data-tip": unref(v).createTip || void 0,
 							onClick: _cache[16] || (_cache[16] = ($event) => unref(site).createAndStartSite())
-						}, toDisplayString(unref(v).createText), 11, _hoisted_34$14),
+						}, toDisplayString(unref(v).createText), 11, _hoisted_34$15),
 						createBaseVNode("button", {
 							id: "btn-site-done",
 							ref_key: "doneBtn",
@@ -28481,48 +28481,48 @@ var _hoisted_29$17 = {
 	class: "tag-pill"
 };
 var _hoisted_30$16 = { class: "cmp-kv" };
-var _hoisted_31$15 = {
+var _hoisted_31$16 = {
 	id: "up-new-path",
 	class: "v"
 };
-var _hoisted_32$14 = {
+var _hoisted_32$15 = {
 	id: "up-new-time",
 	class: "v"
 };
-var _hoisted_33$14 = { class: "up-source" };
-var _hoisted_34$13 = {
+var _hoisted_33$15 = { class: "up-source" };
+var _hoisted_34$14 = {
 	id: "up-source-title",
 	class: "up-source-title"
 };
-var _hoisted_35$11 = { class: "up-row" };
-var _hoisted_36$11 = {
+var _hoisted_35$12 = { class: "up-row" };
+var _hoisted_36$12 = {
 	id: "up-local-pick-note",
 	class: "field-msg"
 };
-var _hoisted_37$9 = { class: "up-row" };
-var _hoisted_38$9 = { class: "check" };
-var _hoisted_39$9 = { class: "check" };
-var _hoisted_40$9 = { class: "check" };
-var _hoisted_41$9 = { class: "check" };
-var _hoisted_42$9 = {
+var _hoisted_37$10 = { class: "up-row" };
+var _hoisted_38$10 = { class: "check" };
+var _hoisted_39$10 = { class: "check" };
+var _hoisted_40$10 = { class: "check" };
+var _hoisted_41$10 = { class: "check" };
+var _hoisted_42$10 = {
 	id: "up-history-box",
 	class: "field-msg"
 };
-var _hoisted_43$9 = { class: "cell-mono" };
-var _hoisted_44$9 = { class: "up-progress-head" };
-var _hoisted_45$8 = { id: "up-progress-text" };
-var _hoisted_46$7 = {
+var _hoisted_43$10 = { class: "cell-mono" };
+var _hoisted_44$10 = { class: "up-progress-head" };
+var _hoisted_45$9 = { id: "up-progress-text" };
+var _hoisted_46$8 = {
 	id: "up-progress-pct",
 	class: "num"
 };
-var _hoisted_47$7 = { class: "up-progress-bar" };
-var _hoisted_48$6 = { class: "modal-foot" };
-var _hoisted_49$6 = { class: "grow" };
-var _hoisted_50$5 = ["disabled", "data-tip"];
-var _hoisted_51$4 = { class: "check" };
-var _hoisted_52$4 = { class: "check" };
-var _hoisted_53$3 = ["disabled"];
-var _hoisted_54$3 = ["disabled"];
+var _hoisted_47$8 = { class: "up-progress-bar" };
+var _hoisted_48$7 = { class: "modal-foot" };
+var _hoisted_49$7 = { class: "grow" };
+var _hoisted_50$6 = ["disabled", "data-tip"];
+var _hoisted_51$5 = { class: "check" };
+var _hoisted_52$5 = { class: "check" };
+var _hoisted_53$4 = ["disabled"];
+var _hoisted_54$4 = ["disabled"];
 // src/modals/UpgradeModal.vue
 var UpgradeModal_default = defineComponent({
 	__name: "UpgradeModal",
@@ -28705,23 +28705,23 @@ var UpgradeModal_default = defineComponent({
 								class: normalizeClass(tone(unref(v).newBuild.tone))
 							}, toDisplayString(unref(v).newBuild.text), 3),
 							_cache[31] || (_cache[31] = createBaseVNode("span", { class: "k" }, "来源", -1)),
-							createBaseVNode("span", _hoisted_31$15, toDisplayString(unref(v).newPath), 1),
+							createBaseVNode("span", _hoisted_31$16, toDisplayString(unref(v).newPath), 1),
 							_cache[32] || (_cache[32] = createBaseVNode("span", { class: "k" }, "文件大小", -1)),
 							createBaseVNode("span", {
 								id: "up-new-bytes",
 								class: normalizeClass(tone(unref(v).newBytes.tone))
 							}, toDisplayString(unref(v).newBytes.text), 3),
 							_cache[33] || (_cache[33] = createBaseVNode("span", { class: "k" }, "时间", -1)),
-							createBaseVNode("span", _hoisted_32$14, toDisplayString(unref(v).newTime), 1),
+							createBaseVNode("span", _hoisted_32$15, toDisplayString(unref(v).newTime), 1),
 							_cache[34] || (_cache[34] = createBaseVNode("span", { class: "k" }, "SHA-256", -1)),
 							createBaseVNode("span", {
 								id: "up-new-sha",
 								class: normalizeClass(tone(unref(v).newSha.tone))
 							}, toDisplayString(unref(v).newSha.text), 3)
 						])])]),
-						createBaseVNode("div", _hoisted_33$14, [
-							createBaseVNode("div", _hoisted_34$13, toDisplayString(unref(v).sourceTitle), 1),
-							createBaseVNode("div", _hoisted_35$11, [
+						createBaseVNode("div", _hoisted_33$15, [
+							createBaseVNode("div", _hoisted_34$14, toDisplayString(unref(v).sourceTitle), 1),
+							createBaseVNode("div", _hoisted_35$12, [
 								createBaseVNode("input", {
 									id: "up-file-single",
 									ref_key: "fileSingleEl",
@@ -28775,7 +28775,7 @@ var UpgradeModal_default = defineComponent({
 									onClick: _cache[9] || (_cache[9] = ($event) => unref(up).clearServiceStage())
 								}, "清除暂存", 2)
 							]),
-							createBaseVNode("div", _hoisted_36$11, toDisplayString(unref(v).pickNote), 1),
+							createBaseVNode("div", _hoisted_36$12, toDisplayString(unref(v).pickNote), 1),
 							createBaseVNode("div", {
 								id: "up-server-path-row",
 								class: normalizeClass(["up-row", { hidden: unref(v).pathRowHidden }])
@@ -28803,35 +28803,35 @@ var UpgradeModal_default = defineComponent({
 							class: normalizeClass(["up-source", { hidden: unref(v).releaseExtraHidden }])
 						}, [
 							_cache[40] || (_cache[40] = createBaseVNode("div", { class: "up-source-title" }, "整包升级选项与历史记录（/v1/upgrade/*）", -1)),
-							createBaseVNode("div", _hoisted_37$9, [
-								createBaseVNode("label", _hoisted_38$9, [withDirectives(createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_37$10, [
+								createBaseVNode("label", _hoisted_38$10, [withDirectives(createBaseVNode("input", {
 									id: "up-rel-inc-agent",
 									ref_key: "incAgentEl",
 									ref: incAgentEl,
 									type: "checkbox"
 								}, null, 512), [[unref(vCheckedAttr), true]]), _cache[35] || (_cache[35] = createBaseVNode("span", null, "附带升级无界面代理（deploy-dash-agent）", -1))]),
-								createBaseVNode("label", _hoisted_39$9, [createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_39$10, [createBaseVNode("input", {
 									id: "up-rel-allow-storage",
 									ref_key: "allowStorageEl",
 									ref: allowStorageEl,
 									type: "checkbox"
 								}, null, 512), _cache[36] || (_cache[36] = createBaseVNode("span", null, "允许库版本变更（需重建库）", -1))]),
-								createBaseVNode("label", _hoisted_40$9, [createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_40$10, [createBaseVNode("input", {
 									id: "up-rel-overwrite",
 									ref_key: "overwriteEl",
 									ref: overwriteEl,
 									type: "checkbox"
 								}, null, 512), _cache[37] || (_cache[37] = createBaseVNode("span", null, "覆盖本机改过的文件", -1))]),
-								createBaseVNode("label", _hoisted_41$9, [createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_41$10, [createBaseVNode("input", {
 									id: "up-rel-ignore-unhealthy",
 									ref_key: "ignoreEl",
 									ref: ignoreEl,
 									type: "checkbox"
 								}, null, 512), _cache[38] || (_cache[38] = createBaseVNode("span", null, "忽略升级前异常服务", -1))])
 							]),
-							createBaseVNode("div", _hoisted_42$9, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(v).historyRows, (r, i) => {
+							createBaseVNode("div", _hoisted_42$10, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(v).historyRows, (r, i) => {
 								return openBlock(), createElementBlock("div", { key: i }, [
-									createBaseVNode("span", _hoisted_43$9, toDisplayString(r.when), 1),
+									createBaseVNode("span", _hoisted_43$10, toDisplayString(r.when), 1),
 									_cache[39] || (_cache[39] = createTextVNode(" · ", -1)),
 									createBaseVNode("strong", null, toDisplayString(r.outcome), 1),
 									createTextVNode(" · " + toDisplayString(r.ver) + " · " + toDisplayString(r.message), 1)
@@ -28841,7 +28841,7 @@ var UpgradeModal_default = defineComponent({
 						createBaseVNode("div", {
 							id: "up-progress-wrap",
 							class: normalizeClass({ hidden: unref(v).progressHidden })
-						}, [createBaseVNode("div", _hoisted_44$9, [createBaseVNode("span", _hoisted_45$8, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$7, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$7, [createBaseVNode("div", {
+						}, [createBaseVNode("div", _hoisted_44$10, [createBaseVNode("span", _hoisted_45$9, toDisplayString(unref(v).progressText), 1), createBaseVNode("span", _hoisted_46$8, toDisplayString(unref(v).progressPct), 1)]), createBaseVNode("div", _hoisted_47$8, [createBaseVNode("div", {
 							id: "up-progress-fill",
 							class: "up-progress-fill",
 							style: normalizeStyle(unref(v).progressWidth ? { width: unref(v).progressWidth } : void 0)
@@ -28855,8 +28855,8 @@ var UpgradeModal_default = defineComponent({
 							"aria-label": "升级过程"
 						}, toDisplayString(unref(v).logs), 3)
 					]),
-					createBaseVNode("div", _hoisted_48$6, [
-						createBaseVNode("div", _hoisted_49$6, [
+					createBaseVNode("div", _hoisted_48$7, [
+						createBaseVNode("div", _hoisted_49$7, [
 							createBaseVNode("button", {
 								id: "btn-up-rollback",
 								type: "button",
@@ -28867,14 +28867,14 @@ var UpgradeModal_default = defineComponent({
 							}, [createVNode(AppIcon_default, {
 								name: "undo",
 								cls: "sm"
-							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$5),
-							createBaseVNode("label", _hoisted_51$4, [withDirectives(createBaseVNode("input", {
+							}), _cache[41] || (_cache[41] = createTextVNode("回滚上一版…", -1))], 10, _hoisted_50$6),
+							createBaseVNode("label", _hoisted_51$5, [withDirectives(createBaseVNode("input", {
 								id: "up-auto-start",
 								ref_key: "autoStartEl",
 								ref: autoStartEl,
 								type: "checkbox"
 							}, null, 512), [[unref(vCheckedAttr), true]]), _cache[42] || (_cache[42] = createBaseVNode("span", null, "替换后启动并校验", -1))]),
-							createBaseVNode("label", _hoisted_52$4, [createBaseVNode("input", {
+							createBaseVNode("label", _hoisted_52$5, [createBaseVNode("input", {
 								id: "up-force-stop",
 								ref_key: "forceStopEl",
 								ref: forceStopEl,
@@ -28891,14 +28891,14 @@ var UpgradeModal_default = defineComponent({
 							class: normalizeClass({ hidden: unref(v).stageHidden }),
 							disabled: unref(v).stageDisabled,
 							onClick: _cache[14] || (_cache[14] = ($event) => unref(up).pushSelectedToStage())
-						}, "仅推送暂存", 10, _hoisted_53$3),
+						}, "仅推送暂存", 10, _hoisted_53$4),
 						createBaseVNode("button", {
 							id: "btn-up-apply",
 							type: "button",
 							class: "primary",
 							disabled: unref(v).applyDisabled,
 							onClick: _cache[15] || (_cache[15] = ($event) => unref(up).pushAndUpgradeSelected())
-						}, toDisplayString(unref(v).applyText), 9, _hoisted_54$3)
+						}, toDisplayString(unref(v).applyText), 9, _hoisted_54$4)
 					])
 				]),
 				_: 1
@@ -28962,44 +28962,44 @@ var _hoisted_30$15 = {
 	key: 0,
 	class: "hex-kv hex-kv-wide"
 };
-var _hoisted_31$14 = { class: "v" };
-var _hoisted_32$13 = { class: "hex-kv" };
-var _hoisted_33$13 = { class: "v" };
-var _hoisted_34$12 = { class: "hex-kv" };
-var _hoisted_35$10 = { class: "v" };
-var _hoisted_36$10 = { class: "hex-kv" };
-var _hoisted_37$8 = { class: "v" };
-var _hoisted_38$8 = {
+var _hoisted_31$15 = { class: "v" };
+var _hoisted_32$14 = { class: "hex-kv" };
+var _hoisted_33$14 = { class: "v" };
+var _hoisted_34$13 = { class: "hex-kv" };
+var _hoisted_35$11 = { class: "v" };
+var _hoisted_36$11 = { class: "hex-kv" };
+var _hoisted_37$9 = { class: "v" };
+var _hoisted_38$9 = {
 	key: 0,
 	class: "hex-assumed"
 };
-var _hoisted_39$8 = { class: "hex-kv" };
-var _hoisted_40$8 = { class: "v" };
-var _hoisted_41$8 = { class: "hex-kv" };
-var _hoisted_42$8 = { class: "v" };
-var _hoisted_43$8 = { class: "hex-kv" };
-var _hoisted_44$8 = { class: "v" };
-var _hoisted_45$7 = { class: "hex-kv hex-kv-wide" };
-var _hoisted_46$6 = { class: "v" };
-var _hoisted_47$6 = {
+var _hoisted_39$9 = { class: "hex-kv" };
+var _hoisted_40$9 = { class: "v" };
+var _hoisted_41$9 = { class: "hex-kv" };
+var _hoisted_42$9 = { class: "v" };
+var _hoisted_43$9 = { class: "hex-kv" };
+var _hoisted_44$9 = { class: "v" };
+var _hoisted_45$8 = { class: "hex-kv hex-kv-wide" };
+var _hoisted_46$7 = { class: "v" };
+var _hoisted_47$7 = {
 	key: 2,
 	class: "hex-fields",
 	"data-hex-fields": ""
 };
-var _hoisted_48$5 = { class: "hex-field-rel" };
-var _hoisted_49$5 = { class: "hex-field-name" };
-var _hoisted_50$4 = { class: "hex-field-val" };
-var _hoisted_51$3 = {
+var _hoisted_48$6 = { class: "hex-field-rel" };
+var _hoisted_49$6 = { class: "hex-field-name" };
+var _hoisted_50$5 = { class: "hex-field-val" };
+var _hoisted_51$4 = {
 	key: 0,
 	class: "hex-field-note"
 };
-var _hoisted_52$3 = {
+var _hoisted_52$4 = {
 	key: 3,
 	class: "hex-marks",
 	"data-hex-marks": ""
 };
-var _hoisted_53$2 = { class: "hex-pre" };
-var _hoisted_54$2 = { class: "modal-foot" };
+var _hoisted_53$3 = { class: "hex-pre" };
+var _hoisted_54$3 = { class: "modal-foot" };
 // src/modals/BinaryHexModal.vue
 var BinaryHexModal_default = defineComponent({
 	__name: "BinaryHexModal",
@@ -29194,36 +29194,36 @@ var BinaryHexModal_default = defineComponent({
 									class: normalizeClass(["v", { "hex-src-fallback": srcFallback.value }]),
 									"data-hex-source": ""
 								}, toDisplayString(srcText.value), 3)]),
-								unref(hex).dump.note ? (openBlock(), createElementBlock("div", _hoisted_30$15, [_cache[27] || (_cache[27] = createBaseVNode("span", { class: "k" }, "说明", -1)), createBaseVNode("span", _hoisted_31$14, toDisplayString(unref(hex).dump.note), 1)])) : createCommentVNode("", true),
-								createBaseVNode("div", _hoisted_32$13, [_cache[28] || (_cache[28] = createBaseVNode("span", { class: "k" }, "文件", -1)), createBaseVNode("span", _hoisted_33$13, toDisplayString(unref(hex).dump.file_name) + " (" + toDisplayString(unref(hex).dump.file_size) + " B)", 1)]),
-								createBaseVNode("div", _hoisted_34$12, [_cache[29] || (_cache[29] = createBaseVNode("span", { class: "k" }, "物理页", -1)), createBaseVNode("span", _hoisted_35$10, toDisplayString(pageLabel.value), 1)]),
-								createBaseVNode("div", _hoisted_36$10, [_cache[30] || (_cache[30] = createBaseVNode("span", { class: "k" }, "页大小", -1)), createBaseVNode("span", _hoisted_37$8, [createTextVNode(toDisplayString(unref(hex).dump.page_size_bytes) + " B (" + toDisplayString(unref(hex).dump.page_size_words ?? "坏") + " words)", 1), unref(hex).dump.page_size_assumed ? (openBlock(), createElementBlock("span", _hoisted_38$8, " 按2048推算")) : createCommentVNode("", true)])]),
-								createBaseVNode("div", _hoisted_39$8, [_cache[31] || (_cache[31] = createBaseVNode("span", { class: "k" }, "偏移范围", -1)), createBaseVNode("span", _hoisted_40$8, toDisplayString(rangeLabel.value), 1)]),
-								createBaseVNode("div", _hoisted_41$8, [_cache[32] || (_cache[32] = createBaseVNode("span", { class: "k" }, "页类型(BE)", -1)), createBaseVNode("span", _hoisted_42$8, toDisplayString(pageTypeLabel.value), 1)]),
-								createBaseVNode("div", _hoisted_43$8, [_cache[33] || (_cache[33] = createBaseVNode("span", { class: "k" }, "前 4 字(BE)", -1)), createBaseVNode("span", _hoisted_44$8, toDisplayString(unref(hex).dump.first_words_be.join(" ") || "—"), 1)]),
-								createBaseVNode("div", _hoisted_45$7, [_cache[34] || (_cache[34] = createBaseVNode("span", { class: "k" }, "分片 SHA256", -1)), createBaseVNode("span", _hoisted_46$6, toDisplayString(unref(hex).dump.slice_sha256), 1)])
+								unref(hex).dump.note ? (openBlock(), createElementBlock("div", _hoisted_30$15, [_cache[27] || (_cache[27] = createBaseVNode("span", { class: "k" }, "说明", -1)), createBaseVNode("span", _hoisted_31$15, toDisplayString(unref(hex).dump.note), 1)])) : createCommentVNode("", true),
+								createBaseVNode("div", _hoisted_32$14, [_cache[28] || (_cache[28] = createBaseVNode("span", { class: "k" }, "文件", -1)), createBaseVNode("span", _hoisted_33$14, toDisplayString(unref(hex).dump.file_name) + " (" + toDisplayString(unref(hex).dump.file_size) + " B)", 1)]),
+								createBaseVNode("div", _hoisted_34$13, [_cache[29] || (_cache[29] = createBaseVNode("span", { class: "k" }, "物理页", -1)), createBaseVNode("span", _hoisted_35$11, toDisplayString(pageLabel.value), 1)]),
+								createBaseVNode("div", _hoisted_36$11, [_cache[30] || (_cache[30] = createBaseVNode("span", { class: "k" }, "页大小", -1)), createBaseVNode("span", _hoisted_37$9, [createTextVNode(toDisplayString(unref(hex).dump.page_size_bytes) + " B (" + toDisplayString(unref(hex).dump.page_size_words ?? "坏") + " words)", 1), unref(hex).dump.page_size_assumed ? (openBlock(), createElementBlock("span", _hoisted_38$9, " 按2048推算")) : createCommentVNode("", true)])]),
+								createBaseVNode("div", _hoisted_39$9, [_cache[31] || (_cache[31] = createBaseVNode("span", { class: "k" }, "偏移范围", -1)), createBaseVNode("span", _hoisted_40$9, toDisplayString(rangeLabel.value), 1)]),
+								createBaseVNode("div", _hoisted_41$9, [_cache[32] || (_cache[32] = createBaseVNode("span", { class: "k" }, "页类型(BE)", -1)), createBaseVNode("span", _hoisted_42$9, toDisplayString(pageTypeLabel.value), 1)]),
+								createBaseVNode("div", _hoisted_43$9, [_cache[33] || (_cache[33] = createBaseVNode("span", { class: "k" }, "前 4 字(BE)", -1)), createBaseVNode("span", _hoisted_44$9, toDisplayString(unref(hex).dump.first_words_be.join(" ") || "—"), 1)]),
+								createBaseVNode("div", _hoisted_45$8, [_cache[34] || (_cache[34] = createBaseVNode("span", { class: "k" }, "分片 SHA256", -1)), createBaseVNode("span", _hoisted_46$7, toDisplayString(unref(hex).dump.slice_sha256), 1)])
 							]),
-							unref(hex).dump.header_fields?.length ? (openBlock(), createElementBlock("div", _hoisted_47$6, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.header_fields, (f) => {
+							unref(hex).dump.header_fields?.length ? (openBlock(), createElementBlock("div", _hoisted_47$7, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.header_fields, (f) => {
 								return openBlock(), createElementBlock("div", {
 									key: f.rel + f.name,
 									class: "hex-field-row"
 								}, [
-									createBaseVNode("span", _hoisted_48$5, toDisplayString(f.rel), 1),
-									createBaseVNode("span", _hoisted_49$5, toDisplayString(f.name), 1),
-									createBaseVNode("span", _hoisted_50$4, toDisplayString(f.value_hex) + " (" + toDisplayString(f.value) + ")", 1),
-									f.note ? (openBlock(), createElementBlock("span", _hoisted_51$3, toDisplayString(f.note), 1)) : createCommentVNode("", true)
+									createBaseVNode("span", _hoisted_48$6, toDisplayString(f.rel), 1),
+									createBaseVNode("span", _hoisted_49$6, toDisplayString(f.name), 1),
+									createBaseVNode("span", _hoisted_50$5, toDisplayString(f.value_hex) + " (" + toDisplayString(f.value) + ")", 1),
+									f.note ? (openBlock(), createElementBlock("span", _hoisted_51$4, toDisplayString(f.note), 1)) : createCommentVNode("", true)
 								]);
 							}), 128))])) : createCommentVNode("", true),
-							unref(hex).dump.highlights?.length ? (openBlock(), createElementBlock("div", _hoisted_52$3, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.highlights, (h) => {
+							unref(hex).dump.highlights?.length ? (openBlock(), createElementBlock("div", _hoisted_52$4, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(hex).dump.highlights, (h) => {
 								return openBlock(), createElementBlock("div", {
 									key: h.offset + ":" + h.len,
 									class: "hex-mark-row"
 								}, [createBaseVNode("strong", null, "! " + toDisplayString(markLabel(h)), 1), createTextVNode(" " + toDisplayString(h.why), 1)]);
 							}), 128))])) : createCommentVNode("", true),
-							createBaseVNode("pre", _hoisted_53$2, toDisplayString(hexLinesText.value), 1)
+							createBaseVNode("pre", _hoisted_53$3, toDisplayString(hexLinesText.value), 1)
 						], 2)) : createCommentVNode("", true)
 					]),
-					createBaseVNode("div", _hoisted_54$2, [_cache[35] || (_cache[35] = createBaseVNode("span", { class: "grow hex-foot-tip" }, "内网无法导出文件时，可切「拍照模式」拍下此框完整十六进制数据，或点右上角「复制完整诊断」。", -1)), createBaseVNode("button", {
+					createBaseVNode("div", _hoisted_54$3, [_cache[35] || (_cache[35] = createBaseVNode("span", { class: "grow hex-foot-tip" }, "内网无法导出文件时，可切「拍照模式」拍下此框完整十六进制数据，或点右上角「复制完整诊断」。", -1)), createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm",
 						onClick: _cache[16] || (_cache[16] = ($event) => unref(hex).closeHex())
@@ -30315,13 +30315,13 @@ var _hoisted_30$14 = {
 	key: 1,
 	class: "empty-cell"
 };
-var _hoisted_31$13 = {
+var _hoisted_31$14 = {
 	key: 2,
 	class: "table-scroll"
 };
-var _hoisted_32$12 = { class: "data-table" };
-var _hoisted_33$12 = { class: "cell-mono" };
-var _hoisted_34$11 = ["data-inbox-id"];
+var _hoisted_32$13 = { class: "data-table" };
+var _hoisted_33$13 = { class: "cell-mono" };
+var _hoisted_34$12 = ["data-inbox-id"];
 // src/views/collab/CollabHistory.vue
 var CollabHistory_default = defineComponent({
 	__name: "CollabHistory",
@@ -30481,7 +30481,7 @@ var CollabHistory_default = defineComponent({
 						"data-step": st.key,
 						"aria-pressed": x.value.inboxState === st.key ? "true" : "false"
 					}, toDisplayString(st.label), 11, _hoisted_28$14);
-				}), 128))]), _cache[6] || (_cache[6] = createBaseVNode("span", { class: "card-note" }, "一次最多 200 条", -1))]), x.value.inboxErr ? (openBlock(), createElementBlock("p", _hoisted_29$14, toDisplayString(x.value.inboxErr), 1)) : !x.value.inbox.length ? (openBlock(), createElementBlock("p", _hoisted_30$14, toDisplayString(x.value.inboxLoading ? "正在读取…" : "收件箱里没有这类记录"), 1)) : (openBlock(), createElementBlock("div", _hoisted_31$13, [createBaseVNode("table", _hoisted_32$12, [_cache[7] || (_cache[7] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}), 128))]), _cache[6] || (_cache[6] = createBaseVNode("span", { class: "card-note" }, "一次最多 200 条", -1))]), x.value.inboxErr ? (openBlock(), createElementBlock("p", _hoisted_29$14, toDisplayString(x.value.inboxErr), 1)) : !x.value.inbox.length ? (openBlock(), createElementBlock("p", _hoisted_30$14, toDisplayString(x.value.inboxLoading ? "正在读取…" : "收件箱里没有这类记录"), 1)) : (openBlock(), createElementBlock("div", _hoisted_31$14, [createBaseVNode("table", _hoisted_32$13, [_cache[7] || (_cache[7] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "时间"),
 					createBaseVNode("th", null, "库"),
 					createBaseVNode("th", null, "会话"),
@@ -30491,7 +30491,7 @@ var CollabHistory_default = defineComponent({
 					createBaseVNode("th")
 				])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(x.value.inbox, (it) => {
 					return openBlock(), createElementBlock("tr", { key: it.id }, [
-						createBaseVNode("td", _hoisted_33$12, toDisplayString(it.clock), 1),
+						createBaseVNode("td", _hoisted_33$13, toDisplayString(it.clock), 1),
 						createBaseVNode("td", null, toDisplayString(it.db), 1),
 						createBaseVNode("td", null, toDisplayString(it.ses), 1),
 						createBaseVNode("td", null, toDisplayString(it.from), 1),
@@ -30506,7 +30506,7 @@ var CollabHistory_default = defineComponent({
 							class: "btn-sm",
 							"data-collab-act": "history-retry",
 							"data-inbox-id": it.id
-						}, "重试", 8, _hoisted_34$11)) : createCommentVNode("", true)])
+						}, "重试", 8, _hoisted_34$12)) : createCommentVNode("", true)])
 					]);
 				}), 128))])])]))], 64))
 			])) : createCommentVNode("", true);
@@ -31742,13 +31742,13 @@ var _hoisted_30$13 = {
 	"data-collab-topo-detail": "",
 	class: "ct-detail"
 };
-var _hoisted_31$12 = { "data-collab-topo-live": "" };
-var _hoisted_32$11 = { class: "ct-side" };
-var _hoisted_33$11 = {
+var _hoisted_31$13 = { "data-collab-topo-live": "" };
+var _hoisted_32$12 = { class: "ct-side" };
+var _hoisted_33$12 = {
 	class: "ct-card",
 	"data-collab-recent": ""
 };
-var _hoisted_34$10 = {
+var _hoisted_34$11 = {
 	class: "ct-card",
 	"data-collab-define": ""
 };
@@ -32024,20 +32024,20 @@ var CollabStatus_default = defineComponent({
 							entries: v.value.entries
 						}, null, 8, ["open", "entries"])) : createCommentVNode("", true)]),
 						_cache[9] || (_cache[9] = createStaticVNode("<div class=\"ct-legend\"><span class=\"ct-swatch\">MQTT 连线</span><span class=\"ct-swatch ct-swatch-bc\">广播</span><span class=\"ct-swatch ct-swatch-dl\">CBA 下载</span><span class=\"ct-swatch ct-swatch-done\">刚落盘</span><span class=\"ct-swatch ct-swatch-bad\">死信 / 失败</span></div>", 1)),
-						createBaseVNode("div", _hoisted_31$12, [v.value.open && v.value.live ? (openBlock(), createBlock(CollabLiveBar_default, {
+						createBaseVNode("div", _hoisted_31$13, [v.value.open && v.value.live ? (openBlock(), createBlock(CollabLiveBar_default, {
 							key: 0,
 							live: v.value.live
 						}, null, 8, ["live"])) : createCommentVNode("", true)])
 					], 2),
 					v.value.open ? (openBlock(), createBlock(CollabHistory_default, { key: 0 })) : createCommentVNode("", true)
-				]), createBaseVNode("div", _hoisted_32$11, [createBaseVNode("section", _hoisted_33$11, [v.value.open ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [v.value.live ? (openBlock(), createBlock(CollabLiveSide_default, {
+				]), createBaseVNode("div", _hoisted_32$12, [createBaseVNode("section", _hoisted_33$12, [v.value.open ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [v.value.live ? (openBlock(), createBlock(CollabLiveSide_default, {
 					key: 0,
 					entries: v.value.entries,
 					live: v.value.live
 				}, null, 8, ["entries", "live"])) : (openBlock(), createBlock(CollabRecent_default, {
 					key: 1,
 					entries: v.value.entries
-				}, null, 8, ["entries"]))], 64)) : createCommentVNode("", true)]), createBaseVNode("section", _hoisted_34$10, [v.value.open ? (openBlock(), createBlock(CollabDefine_default, {
+				}, null, 8, ["entries"]))], 64)) : createCommentVNode("", true)]), createBaseVNode("section", _hoisted_34$11, [v.value.open ? (openBlock(), createBlock(CollabDefine_default, {
 					key: 0,
 					open: v.value.open
 				}, null, 8, ["open"])) : createCommentVNode("", true)])])])
@@ -33420,37 +33420,37 @@ var _hoisted_27$13 = { class: "form-grid" };
 var _hoisted_28$12 = { class: "check" };
 var _hoisted_29$12 = ["disabled"];
 var _hoisted_30$12 = ["disabled"];
-var _hoisted_31$11 = ["disabled"];
-var _hoisted_32$10 = ["disabled"];
-var _hoisted_33$10 = ["disabled"];
-var _hoisted_34$9 = {
+var _hoisted_31$12 = ["disabled"];
+var _hoisted_32$11 = ["disabled"];
+var _hoisted_33$11 = ["disabled"];
+var _hoisted_34$10 = {
 	id: "cfg-room-note",
 	class: "field-msg"
 };
-var _hoisted_35$9 = {
+var _hoisted_35$10 = {
 	class: "form-actions",
 	"^style": "margin-top:8px"
 };
-var _hoisted_36$9 = ["disabled"];
-var _hoisted_37$7 = ["disabled"];
-var _hoisted_38$7 = ["disabled"];
-var _hoisted_39$7 = {
+var _hoisted_36$10 = ["disabled"];
+var _hoisted_37$8 = ["disabled"];
+var _hoisted_38$8 = ["disabled"];
+var _hoisted_39$8 = {
 	class: "cfg-section-title",
 	"^style": "display:flex;justify-content:space-between;align-items:center;gap:8px"
 };
-var _hoisted_40$7 = { id: "cfg-room-preview-summary" };
-var _hoisted_41$7 = {
+var _hoisted_40$8 = { id: "cfg-room-preview-summary" };
+var _hoisted_41$8 = {
 	class: "table-scroll short",
 	"^style": "max-height:260px"
 };
-var _hoisted_42$7 = { class: "cfg-drift-table" };
-var _hoisted_43$7 = { id: "cfg-room-preview-body" };
-var _hoisted_44$7 = { class: "cell-mono" };
-var _hoisted_45$6 = { class: "cell-mono" };
-var _hoisted_46$5 = ["onClick"];
-var _hoisted_47$5 = { key: 2 };
-var _hoisted_48$4 = { class: "num" };
-var _hoisted_49$4 = { key: 0 };
+var _hoisted_42$8 = { class: "cfg-drift-table" };
+var _hoisted_43$8 = { id: "cfg-room-preview-body" };
+var _hoisted_44$8 = { class: "cell-mono" };
+var _hoisted_45$7 = { class: "cell-mono" };
+var _hoisted_46$6 = ["onClick"];
+var _hoisted_47$6 = { key: 2 };
+var _hoisted_48$5 = { class: "num" };
+var _hoisted_49$5 = { key: 0 };
 // src/views/rooms/RoomRulePanel.vue
 var RoomRulePanel_default = defineComponent({
 	__name: "RoomRulePanel",
@@ -33705,7 +33705,7 @@ var RoomRulePanel_default = defineComponent({
 						max: "8",
 						placeholder: "面板在房间节点下最多搜几层，如 2（留空按后端默认）",
 						disabled: off.value
-					}, null, 8, _hoisted_31$11),
+					}, null, 8, _hoisted_31$12),
 					_cache[32] || (_cache[32] = createBaseVNode("label", { for: "cfg-room-extract-rule" }, "房间号提取正则", -1)),
 					createBaseVNode("input", {
 						id: "cfg-room-extract-rule",
@@ -33714,7 +33714,7 @@ var RoomRulePanel_default = defineComponent({
 						type: "text",
 						placeholder: "留空按 - 分割取最后一段；填正则如 -R-([^-]+) 或 ([A-Z0-9]+·\\d+)（有捕获组取第 1 组）",
 						disabled: off.value
-					}, null, 8, _hoisted_32$10),
+					}, null, 8, _hoisted_32$11),
 					_cache[33] || (_cache[33] = createBaseVNode("label", { for: "cfg-room-name-rule" }, "房间号命名正则", -1)),
 					createBaseVNode("input", {
 						id: "cfg-room-name-rule",
@@ -33723,29 +33723,29 @@ var RoomRulePanel_default = defineComponent({
 						type: "text",
 						placeholder: "如 ^[A-Z]\\d{3}$ 或 ^[A-Z0-9]+·\\d+$；留空表示不校验房间号",
 						disabled: off.value
-					}, null, 8, _hoisted_33$10),
-					createBaseVNode("div", _hoisted_34$9, toDisplayString(p.value.note), 1)
+					}, null, 8, _hoisted_33$11),
+					createBaseVNode("div", _hoisted_34$10, toDisplayString(p.value.note), 1)
 				]),
-				createBaseVNode("div", _hoisted_35$9, [
+				createBaseVNode("div", _hoisted_35$10, [
 					createBaseVNode("button", {
 						id: "btn-room-preview",
 						type: "button",
 						disabled: off.value || p.value.previewing,
 						onClick: _cache[10] || (_cache[10] = ($event) => unref(rooms).previewRules("cfg"))
-					}, "预览房间号", 8, _hoisted_36$9),
+					}, "预览房间号", 8, _hoisted_36$10),
 					createBaseVNode("button", {
 						id: "btn-room-save",
 						type: "button",
 						disabled: p.value.saving,
 						onClick: _cache[11] || (_cache[11] = ($event) => unref(rooms).saveRulesOnly("cfg"))
-					}, "保存房间规则", 8, _hoisted_37$7),
+					}, "保存房间规则", 8, _hoisted_37$8),
 					createBaseVNode("button", {
 						id: "btn-room-save-reinit",
 						type: "button",
 						class: "primary",
 						disabled: off.value || p.value.saving,
 						onClick: _cache[12] || (_cache[12] = ($event) => unref(rooms).saveAndReinit("cfg"))
-					}, "保存并重新初始化房间模型", 8, _hoisted_38$7),
+					}, "保存并重新初始化房间模型", 8, _hoisted_38$8),
 					createBaseVNode("span", {
 						id: "cfg-room-save-msg",
 						class: normalizeClass(p.value.msgCls),
@@ -33756,29 +33756,29 @@ var RoomRulePanel_default = defineComponent({
 					id: "cfg-room-preview",
 					class: normalizeClass(["cfg-section-box", { hidden: !p.value.preview.shown }]),
 					"^style": "margin-top:10px"
-				}, [createBaseVNode("div", _hoisted_39$7, [createBaseVNode("span", _hoisted_40$7, toDisplayString(p.value.preview.summary), 1), createBaseVNode("button", {
+				}, [createBaseVNode("div", _hoisted_39$8, [createBaseVNode("span", _hoisted_40$8, toDisplayString(p.value.preview.summary), 1), createBaseVNode("button", {
 					type: "button",
 					class: "btn-sm ghost",
 					onClick: _cache[13] || (_cache[13] = ($event) => unref(rooms).hidePreview("cfg"))
-				}, "收起")]), createBaseVNode("div", _hoisted_41$7, [createBaseVNode("table", _hoisted_42$7, [_cache[36] || (_cache[36] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, "收起")]), createBaseVNode("div", _hoisted_41$8, [createBaseVNode("table", _hoisted_42$8, [_cache[36] || (_cache[36] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "节点名称"),
 					createBaseVNode("th", null, "提取的房间号"),
 					createBaseVNode("th", { class: "num" }, "面板数"),
 					createBaseVNode("th", null, "状态")
-				])], -1)), createBaseVNode("tbody", _hoisted_43$7, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_43$8, [p.value.preview.rows ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(p.value.preview.rows, (r, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_44$7, toDisplayString(r.name), 1),
-						createBaseVNode("td", _hoisted_45$6, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
+						createBaseVNode("td", _hoisted_44$8, toDisplayString(r.name), 1),
+						createBaseVNode("td", _hoisted_45$7, [!r.ok ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(r.num), 1)], 64)) : r.refno ? (openBlock(), createElementBlock("button", {
 							key: 1,
 							type: "button",
 							class: "link-btn cell-mono",
 							"data-tip": "在 plant-ui 房间树中打开",
 							onClick: ($event) => unref(rooms).openPlantUiRoom(r.refno)
-						}, [createBaseVNode("strong", null, toDisplayString(r.num), 1), _cache[34] || (_cache[34] = createTextVNode(" ↗", -1))], 8, _hoisted_46$5)) : (openBlock(), createElementBlock("strong", _hoisted_47$5, toDisplayString(r.num), 1))]),
-						createBaseVNode("td", _hoisted_48$4, toDisplayString(r.panels), 1),
+						}, [createBaseVNode("strong", null, toDisplayString(r.num), 1), _cache[34] || (_cache[34] = createTextVNode(" ↗", -1))], 8, _hoisted_46$6)) : (openBlock(), createElementBlock("strong", _hoisted_47$6, toDisplayString(r.num), 1))]),
+						createBaseVNode("td", _hoisted_48$5, toDisplayString(r.panels), 1),
 						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["st-pill", r.ok ? "ok" : "bad"]) }, toDisplayString(r.ok ? "匹配" : r.reason), 3)])
 					]);
-				}), 128)), !p.value.preview.rows.length ? (openBlock(), createElementBlock("tr", _hoisted_49$4, [..._cache[35] || (_cache[35] = [createBaseVNode("td", {
+				}), 128)), !p.value.preview.rows.length ? (openBlock(), createElementBlock("tr", _hoisted_49$5, [..._cache[35] || (_cache[35] = [createBaseVNode("td", {
 					colspan: "4",
 					class: "empty-cell"
 				}, "当前规则没有匹配到任何房间节点，请检查节点类型、关键字或正则表达式", -1)])])) : createCommentVNode("", true)], 64)) : createCommentVNode("", true)])])])], 2)
@@ -33848,42 +33848,42 @@ var _hoisted_28$11 = {
 };
 var _hoisted_29$11 = { class: "select-wrap" };
 var _hoisted_30$11 = { id: "cfg-version" };
-var _hoisted_31$10 = ["value"];
-var _hoisted_32$9 = { class: "cfg-drift-table" };
-var _hoisted_33$9 = { id: "cfg-drift-body" };
-var _hoisted_34$8 = { class: "cell-mono" };
-var _hoisted_35$8 = { class: "cell-mono" };
-var _hoisted_36$8 = { class: "cell-mono" };
-var _hoisted_37$6 = { class: "cfg-group-head" };
-var _hoisted_38$6 = {
+var _hoisted_31$11 = ["value"];
+var _hoisted_32$10 = { class: "cfg-drift-table" };
+var _hoisted_33$10 = { id: "cfg-drift-body" };
+var _hoisted_34$9 = { class: "cell-mono" };
+var _hoisted_35$9 = { class: "cell-mono" };
+var _hoisted_36$9 = { class: "cell-mono" };
+var _hoisted_37$7 = { class: "cfg-group-head" };
+var _hoisted_38$7 = {
 	class: "svc-ico",
 	"data-cfg-ico": "rs_server",
 	"aria-hidden": "true"
 };
-var _hoisted_39$6 = {
+var _hoisted_39$7 = {
 	id: "cfg-state-rs_server",
 	class: "cfg-group-state"
 };
-var _hoisted_40$6 = ["disabled"];
-var _hoisted_41$6 = { class: "form-grid" };
-var _hoisted_42$6 = ["placeholder"];
-var _hoisted_43$6 = ["placeholder"];
-var _hoisted_44$6 = { class: "form-grid" };
-var _hoisted_45$5 = ["placeholder"];
-var _hoisted_46$4 = { class: "cfg-group-head" };
-var _hoisted_47$4 = {
+var _hoisted_40$7 = ["disabled"];
+var _hoisted_41$7 = { class: "form-grid" };
+var _hoisted_42$7 = ["placeholder"];
+var _hoisted_43$7 = ["placeholder"];
+var _hoisted_44$7 = { class: "form-grid" };
+var _hoisted_45$6 = ["placeholder"];
+var _hoisted_46$5 = { class: "cfg-group-head" };
+var _hoisted_47$5 = {
 	class: "svc-ico",
 	"data-cfg-ico": "frontend",
 	"aria-hidden": "true"
 };
-var _hoisted_48$3 = {
+var _hoisted_48$4 = {
 	id: "cfg-state-frontend",
 	class: "cfg-group-state"
 };
-var _hoisted_49$3 = ["disabled"];
-var _hoisted_50$3 = { class: "form-actions" };
-var _hoisted_51$2 = ["disabled"];
-var _hoisted_52$2 = ["disabled"];
+var _hoisted_49$4 = ["disabled"];
+var _hoisted_50$4 = { class: "form-actions" };
+var _hoisted_51$3 = ["disabled"];
+var _hoisted_52$3 = ["disabled"];
 var WS_OPT = "\n              ";
 var WS_END = "\n            ";
 // src/views/config/ConfigView.vue
@@ -34190,7 +34190,7 @@ var ConfigView_default = defineComponent({
 									return openBlock(), createElementBlock("option", {
 										key: v,
 										value: v
-									}, toDisplayString(v), 9, _hoisted_31$10);
+									}, toDisplayString(v), 9, _hoisted_31$11);
 								}), 128))
 							])]),
 							_cache[26] || (_cache[26] = createBaseVNode("label", { for: "cfg-mdb" }, "MDB 名称", -1)),
@@ -34207,15 +34207,15 @@ var ConfigView_default = defineComponent({
 						createBaseVNode("div", {
 							id: "cfg-drift-box",
 							class: normalizeClass(["cfg-section-box", { hidden: !unref(cfg).drift.length }])
-						}, [_cache[29] || (_cache[29] = createBaseVNode("div", { class: "cfg-section-title" }, "两边配置差异（stack.toml 与后端 DbOption.toml）", -1)), createBaseVNode("table", _hoisted_32$9, [_cache[28] || (_cache[28] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+						}, [_cache[29] || (_cache[29] = createBaseVNode("div", { class: "cfg-section-title" }, "两边配置差异（stack.toml 与后端 DbOption.toml）", -1)), createBaseVNode("table", _hoisted_32$10, [_cache[28] || (_cache[28] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 							createBaseVNode("th", null, "配置项"),
 							createBaseVNode("th", null, "应当是 (stack.toml)"),
 							createBaseVNode("th", null, "现在是 (后端)")
-						])], -1)), createBaseVNode("tbody", _hoisted_33$9, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).drift, (d, i) => {
+						])], -1)), createBaseVNode("tbody", _hoisted_33$10, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(cfg).drift, (d, i) => {
 							return openBlock(), createElementBlock("tr", { key: i }, [
-								createBaseVNode("td", _hoisted_34$8, toDisplayString(d.key), 1),
-								createBaseVNode("td", _hoisted_35$8, toDisplayString(d.want), 1),
-								createBaseVNode("td", _hoisted_36$8, toDisplayString(d.have), 1)
+								createBaseVNode("td", _hoisted_34$9, toDisplayString(d.key), 1),
+								createBaseVNode("td", _hoisted_35$9, toDisplayString(d.want), 1),
+								createBaseVNode("td", _hoisted_36$9, toDisplayString(d.have), 1)
 							]);
 						}), 128))])])], 2)
 					], 2),
@@ -34225,10 +34225,10 @@ var ConfigView_default = defineComponent({
 						"data-cfg-grp": "rs_server",
 						"aria-labelledby": "cfg-grp-rs_server-t"
 					}, [
-						createBaseVNode("header", _hoisted_37$6, [
-							createBaseVNode("span", _hoisted_38$6, [createVNode(SvcIcon_default, { name: "rs_server" })]),
+						createBaseVNode("header", _hoisted_37$7, [
+							createBaseVNode("span", _hoisted_38$7, [createVNode(SvcIcon_default, { name: "rs_server" })]),
 							_cache[32] || (_cache[32] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
-							createBaseVNode("span", _hoisted_39$6, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
+							createBaseVNode("span", _hoisted_39$7, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
 							}, [unref(cfg).groupStates.rs_server.icon ? (openBlock(), createBlock(AppIcon_default, {
@@ -34243,7 +34243,7 @@ var ConfigView_default = defineComponent({
 								"data-cfg-apply": "rs_server",
 								disabled: unref(cfg).saving,
 								onClick: _cache[4] || (_cache[4] = ($event) => unref(cfg).applyConfig("rs_server"))
-							}, "应用本组", 8, _hoisted_40$6)) : createCommentVNode("", true)
+							}, "应用本组", 8, _hoisted_40$7)) : createCommentVNode("", true)
 						]),
 						_cache[38] || (_cache[38] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-rs" }, "rs-server 端口"), createBaseVNode("input", {
 							id: "cfg-port-rs",
@@ -34253,7 +34253,7 @@ var ConfigView_default = defineComponent({
 							placeholder: "如 9098"
 						})], -1)),
 						_cache[39] || (_cache[39] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
-						createBaseVNode("div", _hoisted_41$6, [
+						createBaseVNode("div", _hoisted_41$7, [
 							_cache[33] || (_cache[33] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
 							_cache[34] || (_cache[34] = createBaseVNode("input", {
 								id: "cfg-rs-plat-url",
@@ -34266,32 +34266,32 @@ var ConfigView_default = defineComponent({
 								type: "password",
 								autocomplete: "new-password",
 								placeholder: unref(cfg).platUkeyPlaceholder
-							}, null, 8, _hoisted_42$6),
+							}, null, 8, _hoisted_42$7),
 							_cache[36] || (_cache[36] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">普华材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.10\"><label for=\"cfg-rs-puhua-port\">普华材料库端口</label><input id=\"cfg-rs-puhua-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-puhua-user\">普华材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">普华材料库密码</label>", 7)),
 							createBaseVNode("input", {
 								id: "cfg-rs-puhua-pass",
 								type: "password",
 								autocomplete: "new-password",
 								placeholder: unref(cfg).puhuaPassPlaceholder
-							}, null, 8, _hoisted_43$6)
+							}, null, 8, _hoisted_43$7)
 						]),
 						_cache[40] || (_cache[40] = createBaseVNode("div", { class: "cfg-sub-title" }, "MySQL 业务库（可选）", -1)),
-						createBaseVNode("div", _hoisted_44$6, [_cache[37] || (_cache[37] = createStaticVNode("<label for=\"cfg-rs-mysql-ip\">MySQL 地址</label><input id=\"cfg-rs-mysql-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.11\"><label for=\"cfg-rs-mysql-port\">MySQL 端口</label><input id=\"cfg-rs-mysql-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-mysql-user\">MySQL 用户名</label><input id=\"cfg-rs-mysql-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-mysql-pass\">MySQL 密码</label>", 7)), createBaseVNode("input", {
+						createBaseVNode("div", _hoisted_44$7, [_cache[37] || (_cache[37] = createStaticVNode("<label for=\"cfg-rs-mysql-ip\">MySQL 地址</label><input id=\"cfg-rs-mysql-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.11\"><label for=\"cfg-rs-mysql-port\">MySQL 端口</label><input id=\"cfg-rs-mysql-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-mysql-user\">MySQL 用户名</label><input id=\"cfg-rs-mysql-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-mysql-pass\">MySQL 密码</label>", 7)), createBaseVNode("input", {
 							id: "cfg-rs-mysql-pass",
 							type: "password",
 							autocomplete: "new-password",
 							placeholder: unref(cfg).rsMysqlPassPlaceholder
-						}, null, 8, _hoisted_45$5)])
+						}, null, 8, _hoisted_45$6)])
 					], 2),
 					createBaseVNode("section", {
 						id: "cfg-grp-frontend",
 						class: normalizeClass(["cfg-group", { flash: flashing.value === "frontend" }]),
 						"data-cfg-grp": "frontend",
 						"aria-labelledby": "cfg-grp-frontend-t"
-					}, [createBaseVNode("header", _hoisted_46$4, [
-						createBaseVNode("span", _hoisted_47$4, [createVNode(SvcIcon_default, { name: "frontend" })]),
+					}, [createBaseVNode("header", _hoisted_46$5, [
+						createBaseVNode("span", _hoisted_47$5, [createVNode(SvcIcon_default, { name: "frontend" })]),
 						_cache[41] || (_cache[41] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-frontend-t" }, "前端"), createBaseVNode("span", { class: "cfg-group-sub" }, "plant3d-web 网页的监听端口")], -1)),
-						createBaseVNode("span", _hoisted_48$3, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("span", _hoisted_48$4, [unref(cfg).groupStates.frontend ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: normalizeClass(["st-pill", unref(cfg).groupStates.frontend.cls])
 						}, [unref(cfg).groupStates.frontend.icon ? (openBlock(), createBlock(AppIcon_default, {
@@ -34306,7 +34306,7 @@ var ConfigView_default = defineComponent({
 							"data-cfg-apply": "frontend",
 							disabled: unref(cfg).saving,
 							onClick: _cache[5] || (_cache[5] = ($event) => unref(cfg).applyConfig("frontend"))
-						}, "应用本组", 8, _hoisted_49$3)) : createCommentVNode("", true)
+						}, "应用本组", 8, _hoisted_49$4)) : createCommentVNode("", true)
 					]), _cache[42] || (_cache[42] = createBaseVNode("div", { class: "form-grid" }, [createBaseVNode("label", { for: "cfg-port-fe" }, "前端端口"), createBaseVNode("input", {
 						id: "cfg-port-fe",
 						type: "number",
@@ -34315,20 +34315,20 @@ var ConfigView_default = defineComponent({
 						placeholder: "如 3100"
 					})], -1))], 2)
 				]),
-				createBaseVNode("div", _hoisted_50$3, [
+				createBaseVNode("div", _hoisted_50$4, [
 					unref(cfg).canHotApply ? (openBlock(), createElementBlock("button", {
 						key: 0,
 						id: "btn-save-apply",
 						class: "primary",
 						disabled: unref(cfg).saving,
 						onClick: _cache[6] || (_cache[6] = ($event) => unref(cfg).applyConfig("all"))
-					}, "保存并热更新", 8, _hoisted_51$2)) : createCommentVNode("", true),
+					}, "保存并热更新", 8, _hoisted_51$3)) : createCommentVNode("", true),
 					createBaseVNode("button", {
 						id: "btn-save-redeploy",
 						class: normalizeClass({ primary: !unref(cfg).canHotApply }),
 						disabled: unref(cfg).saving,
 						onClick: _cache[7] || (_cache[7] = ($event) => unref(cfg).saveAndRedeploy())
-					}, "保存并重新部署", 10, _hoisted_52$2),
+					}, "保存并重新部署", 10, _hoisted_52$3),
 					createBaseVNode("button", { onClick: _cache[8] || (_cache[8] = ($event) => unref(cfg).saveConfigOnly()) }, "只保存"),
 					createBaseVNode("button", {
 						class: "ghost",
@@ -55694,29 +55694,29 @@ var _hoisted_29$10 = {
 	"aria-label": "筛选初始化设计库"
 };
 var _hoisted_30$10 = ["onClick"];
-var _hoisted_31$9 = {
+var _hoisted_31$10 = {
 	key: 0,
 	class: "card-note"
 };
-var _hoisted_32$8 = { class: "ip-table-wrap" };
-var _hoisted_33$8 = { class: "data-table" };
-var _hoisted_34$7 = { key: 0 };
-var _hoisted_35$7 = { class: "cell-mono" };
-var _hoisted_36$7 = { class: "num" };
-var _hoisted_37$5 = { class: "ip-err-cell" };
-var _hoisted_38$5 = { key: 0 };
-var _hoisted_39$5 = {
+var _hoisted_32$9 = { class: "ip-table-wrap" };
+var _hoisted_33$9 = { class: "data-table" };
+var _hoisted_34$8 = { key: 0 };
+var _hoisted_35$8 = { class: "cell-mono" };
+var _hoisted_36$8 = { class: "num" };
+var _hoisted_37$6 = { class: "ip-err-cell" };
+var _hoisted_38$6 = { key: 0 };
+var _hoisted_39$6 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_40$5 = {
+var _hoisted_40$6 = {
 	key: 2,
 	class: "ip-meta"
 };
-var _hoisted_41$5 = { key: 0 };
-var _hoisted_42$5 = { key: 1 };
-var _hoisted_43$5 = ["onClick"];
-var _hoisted_44$5 = {
+var _hoisted_41$6 = { key: 0 };
+var _hoisted_42$6 = { key: 1 };
+var _hoisted_43$6 = ["onClick"];
+var _hoisted_44$6 = {
 	key: 1,
 	class: "cell-muted"
 };
@@ -55944,8 +55944,8 @@ var InitProgressPanel_default = defineComponent({
 							class: normalizeClass(["seg-btn", { active: unref(db).initFilter === f.key }]),
 							onClick: ($event) => unref(db).initFilter = f.key
 						}, toDisplayString(f.label) + " (" + toDisplayString(filterCount(f.key)) + ") ", 11, _hoisted_30$10);
-					}), 64))]), job.value.message ? (openBlock(), createElementBlock("span", _hoisted_31$9, toDisplayString(job.value.message), 1)) : createCommentVNode("", true)]),
-					createBaseVNode("div", _hoisted_32$8, [createBaseVNode("table", _hoisted_33$8, [_cache[12] || (_cache[12] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					}), 64))]), job.value.message ? (openBlock(), createElementBlock("span", _hoisted_31$10, toDisplayString(job.value.message), 1)) : createCommentVNode("", true)]),
+					createBaseVNode("div", _hoisted_32$9, [createBaseVNode("table", _hoisted_33$9, [_cache[12] || (_cache[12] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 						createBaseVNode("th", null, "库号"),
 						createBaseVNode("th", null, "名称"),
 						createBaseVNode("th", null, "状态"),
@@ -55953,23 +55953,23 @@ var InitProgressPanel_default = defineComponent({
 						createBaseVNode("th", { class: "num" }, "用时"),
 						createBaseVNode("th", null, "错误说明与排查标识"),
 						createBaseVNode("th", null, "操作")
-					])], -1)), createBaseVNode("tbody", null, [!unref(db).initEntriesFiltered.length ? (openBlock(), createElementBlock("tr", _hoisted_34$7, [..._cache[11] || (_cache[11] = [createBaseVNode("td", {
+					])], -1)), createBaseVNode("tbody", null, [!unref(db).initEntriesFiltered.length ? (openBlock(), createElementBlock("tr", _hoisted_34$8, [..._cache[11] || (_cache[11] = [createBaseVNode("td", {
 						colspan: "7",
 						class: "empty-cell"
 					}, "当前筛选条件下没有记录", -1)])])) : createCommentVNode("", true), (openBlock(true), createElementBlock(Fragment, null, renderList(unref(db).initEntriesFiltered, (e) => {
 						return openBlock(), createElementBlock("tr", { key: e.dbnum }, [
-							createBaseVNode("td", _hoisted_35$7, toDisplayString(e.dbnum), 1),
+							createBaseVNode("td", _hoisted_35$8, toDisplayString(e.dbnum), 1),
 							createBaseVNode("td", null, toDisplayString(e.name || "—"), 1),
 							createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(initStateTone)(e.state)]) }, toDisplayString(unref(initStateLabel)(e.state)), 3)]),
 							createBaseVNode("td", null, toDisplayString(unref(initStageLabel)(e.stage)), 1),
-							createBaseVNode("td", _hoisted_36$7, toDisplayString(fmtRowTime(e.elapsed_ms, e.started_at, e.finished_at)), 1),
-							createBaseVNode("td", _hoisted_37$5, [e.error ? (openBlock(), createElementBlock("div", _hoisted_38$5, toDisplayString(e.error), 1)) : e.pieces != null ? (openBlock(), createElementBlock("div", _hoisted_39$5, toDisplayString(e.pieces) + " 构件", 1)) : createCommentVNode("", true), e.task_id || e.failure_id ? (openBlock(), createElementBlock("div", _hoisted_40$5, [e.task_id ? (openBlock(), createElementBlock("span", _hoisted_41$5, "task: " + toDisplayString(e.task_id), 1)) : createCommentVNode("", true), e.failure_id ? (openBlock(), createElementBlock("span", _hoisted_42$5, " · fail: " + toDisplayString(e.failure_id), 1)) : createCommentVNode("", true)])) : createCommentVNode("", true)]),
+							createBaseVNode("td", _hoisted_36$8, toDisplayString(fmtRowTime(e.elapsed_ms, e.started_at, e.finished_at)), 1),
+							createBaseVNode("td", _hoisted_37$6, [e.error ? (openBlock(), createElementBlock("div", _hoisted_38$6, toDisplayString(e.error), 1)) : e.pieces != null ? (openBlock(), createElementBlock("div", _hoisted_39$6, toDisplayString(e.pieces) + " 构件", 1)) : createCommentVNode("", true), e.task_id || e.failure_id ? (openBlock(), createElementBlock("div", _hoisted_40$6, [e.task_id ? (openBlock(), createElementBlock("span", _hoisted_41$6, "task: " + toDisplayString(e.task_id), 1)) : createCommentVNode("", true), e.failure_id ? (openBlock(), createElementBlock("span", _hoisted_42$6, " · fail: " + toDisplayString(e.failure_id), 1)) : createCommentVNode("", true)])) : createCommentVNode("", true)]),
 							createBaseVNode("td", null, [unref(isInitIssueState)(e.state) && unref(canOpenFailureHex)(e.dbnum, e.error) ? (openBlock(), createElementBlock("button", {
 								key: 0,
 								type: "button",
 								class: "link-btn",
 								onClick: ($event) => openRowHex(e)
-							}, " 查看 Hex ", 8, _hoisted_43$5)) : (openBlock(), createElementBlock("span", _hoisted_44$5, "—"))])
+							}, " 查看 Hex ", 8, _hoisted_43$6)) : (openBlock(), createElementBlock("span", _hoisted_44$6, "—"))])
 						]);
 					}), 128))])])])
 				], 64)) : createCommentVNode("", true)
@@ -56821,26 +56821,26 @@ var _hoisted_27$9 = { class: "mr-attr-head" };
 var _hoisted_28$9 = ["onClick"];
 var _hoisted_29$9 = { class: "mr-field" };
 var _hoisted_30$9 = { class: "mr-field" };
-var _hoisted_31$8 = { class: "mr-field" };
-var _hoisted_32$7 = { class: "mr-field" };
-var _hoisted_33$7 = { class: "data-table" };
-var _hoisted_34$6 = { class: "cell-mono" };
-var _hoisted_35$6 = { class: "cell-mono" };
-var _hoisted_36$6 = { class: "cell-muted" };
-var _hoisted_37$4 = { class: "col-act" };
-var _hoisted_38$4 = { class: "mr-actions" };
-var _hoisted_39$4 = ["onClick"];
-var _hoisted_40$4 = ["onClick"];
-var _hoisted_41$4 = { key: 0 };
-var _hoisted_42$4 = { key: 0 };
-var _hoisted_43$4 = {
+var _hoisted_31$9 = { class: "mr-field" };
+var _hoisted_32$8 = { class: "mr-field" };
+var _hoisted_33$8 = { class: "data-table" };
+var _hoisted_34$7 = { class: "cell-mono" };
+var _hoisted_35$7 = { class: "cell-mono" };
+var _hoisted_36$7 = { class: "cell-muted" };
+var _hoisted_37$5 = { class: "col-act" };
+var _hoisted_38$5 = { class: "mr-actions" };
+var _hoisted_39$5 = ["onClick"];
+var _hoisted_40$5 = ["onClick"];
+var _hoisted_41$5 = { key: 0 };
+var _hoisted_42$5 = { key: 0 };
+var _hoisted_43$5 = {
 	colspan: "7",
 	class: "empty-cell"
 };
-var _hoisted_44$4 = { class: "mr-pager" };
-var _hoisted_45$4 = { class: "card-note" };
-var _hoisted_46$3 = ["disabled"];
-var _hoisted_47$3 = ["disabled"];
+var _hoisted_44$5 = { class: "mr-pager" };
+var _hoisted_45$5 = { class: "card-note" };
+var _hoisted_46$4 = ["disabled"];
+var _hoisted_47$4 = ["disabled"];
 // src/views/meta-rules/ClassMappingTable.vue
 var ClassMappingTable_default = defineComponent({
 	__name: "ClassMappingTable",
@@ -57062,14 +57062,14 @@ var ClassMappingTable_default = defineComponent({
 								type: "text",
 								placeholder: "如 位号"
 							}, null, 512), [[vModelText, attrForm.internalAttrName]])]),
-							createBaseVNode("div", _hoisted_31$8, [_cache[26] || (_cache[26] = createBaseVNode("label", { for: "mr-attr-dc-code" }, "数据中心属性编码", -1)), withDirectives(createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_31$9, [_cache[26] || (_cache[26] = createBaseVNode("label", { for: "mr-attr-dc-code" }, "数据中心属性编码", -1)), withDirectives(createBaseVNode("input", {
 								id: "mr-attr-dc-code",
 								"onUpdate:modelValue": _cache[11] || (_cache[11] = ($event) => attrForm.datacenterAttrCode = $event),
 								type: "text",
 								placeholder: "如 ID / NOM_DIA",
 								required: ""
 							}, null, 512), [[vModelText, attrForm.datacenterAttrCode]])]),
-							createBaseVNode("div", _hoisted_32$7, [_cache[27] || (_cache[27] = createBaseVNode("label", { for: "mr-attr-dc-name" }, "数据中心属性名", -1)), withDirectives(createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_32$8, [_cache[27] || (_cache[27] = createBaseVNode("label", { for: "mr-attr-dc-name" }, "数据中心属性名", -1)), withDirectives(createBaseVNode("input", {
 								id: "mr-attr-dc-name",
 								"onUpdate:modelValue": _cache[12] || (_cache[12] = ($event) => attrForm.datacenterAttrName = $event),
 								type: "text",
@@ -57087,7 +57087,7 @@ var ClassMappingTable_default = defineComponent({
 								onClick: _cache[13] || (_cache[13] = ($event) => editingAttrFor.value = "")
 							}, "取消")
 						], 32)) : createCommentVNode("", true),
-						createBaseVNode("table", _hoisted_33$7, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+						createBaseVNode("table", _hoisted_33$8, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 							createBaseVNode("th", null, "内部属性"),
 							createBaseVNode("th", null, "内部中文名"),
 							createBaseVNode("th", null, "数据中心属性"),
@@ -57096,43 +57096,43 @@ var ClassMappingTable_default = defineComponent({
 							createBaseVNode("th")
 						])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(item.attributes, (a) => {
 							return openBlock(), createElementBlock("tr", { key: a.internalAttrCode }, [
-								createBaseVNode("td", _hoisted_34$6, toDisplayString(a.internalAttrCode), 1),
+								createBaseVNode("td", _hoisted_34$7, toDisplayString(a.internalAttrCode), 1),
 								createBaseVNode("td", null, toDisplayString(a.internalAttrName || "—"), 1),
-								createBaseVNode("td", _hoisted_35$6, toDisplayString(a.datacenterAttrCode), 1),
+								createBaseVNode("td", _hoisted_35$7, toDisplayString(a.datacenterAttrCode), 1),
 								createBaseVNode("td", null, toDisplayString(a.datacenterAttrName || "—"), 1),
-								createBaseVNode("td", _hoisted_36$6, toDisplayString(a.sheetName || "—"), 1),
-								createBaseVNode("td", _hoisted_37$4, [createBaseVNode("span", _hoisted_38$4, [createBaseVNode("button", {
+								createBaseVNode("td", _hoisted_36$7, toDisplayString(a.sheetName || "—"), 1),
+								createBaseVNode("td", _hoisted_37$5, [createBaseVNode("span", _hoisted_38$5, [createBaseVNode("button", {
 									type: "button",
 									class: "btn-sm ghost",
 									onClick: ($event) => openEditAttr(item.classRule.internalCode, a)
-								}, "编辑", 8, _hoisted_39$4), createBaseVNode("button", {
+								}, "编辑", 8, _hoisted_39$5), createBaseVNode("button", {
 									type: "button",
 									class: "btn-sm danger",
 									onClick: ($event) => unref(store).deleteAttr(item.classRule.internalCode, a.internalAttrCode)
-								}, "删除", 8, _hoisted_40$4)])])
+								}, "删除", 8, _hoisted_40$5)])])
 							]);
-						}), 128)), !item.attributes.length ? (openBlock(), createElementBlock("tr", _hoisted_41$4, [..._cache[29] || (_cache[29] = [createBaseVNode("td", {
+						}), 128)), !item.attributes.length ? (openBlock(), createElementBlock("tr", _hoisted_41$5, [..._cache[29] || (_cache[29] = [createBaseVNode("td", {
 							colspan: "6",
 							class: "empty-cell"
 						}, "暂无属性映射", -1)])])) : createCommentVNode("", true)])])
 					])])])) : createCommentVNode("", true)], 64);
-				}), 128)), !unref(store).classes.length ? (openBlock(), createElementBlock("tr", _hoisted_42$4, [createBaseVNode("td", _hoisted_43$4, toDisplayString(unref(store).loading ? "正在加载…" : "暂无类目规则"), 1)])) : createCommentVNode("", true)])])]),
-				createBaseVNode("div", _hoisted_44$4, [
-					createBaseVNode("span", _hoisted_45$4, "第 " + toDisplayString(unref(store).classPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
+				}), 128)), !unref(store).classes.length ? (openBlock(), createElementBlock("tr", _hoisted_42$5, [createBaseVNode("td", _hoisted_43$5, toDisplayString(unref(store).loading ? "正在加载…" : "暂无类目规则"), 1)])) : createCommentVNode("", true)])])]),
+				createBaseVNode("div", _hoisted_44$5, [
+					createBaseVNode("span", _hoisted_45$5, "第 " + toDisplayString(unref(store).classPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
 					createBaseVNode("button", {
 						id: "btn-mr-page-prev",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).classPage <= 1,
 						onClick: _cache[14] || (_cache[14] = ($event) => unref(store).loadClasses(unref(store).classPage - 1))
-					}, "上一页", 8, _hoisted_46$3),
+					}, "上一页", 8, _hoisted_46$4),
 					createBaseVNode("button", {
 						id: "btn-mr-page-next",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).classPage >= totalPages.value,
 						onClick: _cache[15] || (_cache[15] = ($event) => unref(store).loadClasses(unref(store).classPage + 1))
-					}, "下一页", 8, _hoisted_47$3)
+					}, "下一页", 8, _hoisted_47$4)
 				])
 			]);
 		};
@@ -57176,12 +57176,12 @@ var _hoisted_27$8 = { class: "cell-mono" };
 var _hoisted_28$8 = { class: "col-act" };
 var _hoisted_29$8 = { class: "mr-actions" };
 var _hoisted_30$8 = ["onClick"];
-var _hoisted_31$7 = ["onClick"];
-var _hoisted_32$6 = { key: 0 };
-var _hoisted_33$6 = { class: "mr-pager" };
-var _hoisted_34$5 = { class: "card-note" };
-var _hoisted_35$5 = ["disabled"];
-var _hoisted_36$5 = ["disabled"];
+var _hoisted_31$8 = ["onClick"];
+var _hoisted_32$7 = { key: 0 };
+var _hoisted_33$7 = { class: "mr-pager" };
+var _hoisted_34$6 = { class: "card-note" };
+var _hoisted_35$6 = ["disabled"];
+var _hoisted_36$6 = ["disabled"];
 // src/views/meta-rules/DqMaterialTable.vue
 var DqMaterialTable_default = defineComponent({
 	__name: "DqMaterialTable",
@@ -57402,28 +57402,28 @@ var DqMaterialTable_default = defineComponent({
 							type: "button",
 							class: "btn-sm danger",
 							onClick: ($event) => unref(store).deleteDqMaterial(r.itemId)
-						}, "删除", 8, _hoisted_31$7)])])
+						}, "删除", 8, _hoisted_31$8)])])
 					], 8, _hoisted_23$8);
-				}), 128)), !unref(store).dqMaterials.length ? (openBlock(), createElementBlock("tr", _hoisted_32$6, [..._cache[30] || (_cache[30] = [createBaseVNode("td", {
+				}), 128)), !unref(store).dqMaterials.length ? (openBlock(), createElementBlock("tr", _hoisted_32$7, [..._cache[30] || (_cache[30] = [createBaseVNode("td", {
 					colspan: "8",
 					class: "empty-cell"
 				}, "暂无电气大宗材料规则", -1)])])) : createCommentVNode("", true)])])]),
-				createBaseVNode("div", _hoisted_33$6, [
-					createBaseVNode("span", _hoisted_34$5, "第 " + toDisplayString(unref(store).dqPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
+				createBaseVNode("div", _hoisted_33$7, [
+					createBaseVNode("span", _hoisted_34$6, "第 " + toDisplayString(unref(store).dqPage) + " / " + toDisplayString(totalPages.value) + " 页", 1),
 					createBaseVNode("button", {
 						id: "btn-mr-dq-prev",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).dqPage <= 1,
 						onClick: _cache[15] || (_cache[15] = ($event) => unref(store).loadDqMaterials(unref(store).dqPage - 1))
-					}, "上一页", 8, _hoisted_35$5),
+					}, "上一页", 8, _hoisted_35$6),
 					createBaseVNode("button", {
 						id: "btn-mr-dq-next",
 						type: "button",
 						class: "btn-sm",
 						disabled: unref(store).dqPage >= totalPages.value,
 						onClick: _cache[16] || (_cache[16] = ($event) => unref(store).loadDqMaterials(unref(store).dqPage + 1))
-					}, "下一页", 8, _hoisted_36$5)
+					}, "下一页", 8, _hoisted_36$6)
 				])
 			]);
 		};
@@ -58064,12 +58064,12 @@ var _hoisted_27$7 = { id: "kpi-disk-f1" };
 var _hoisted_28$7 = { id: "kpi-disk-f2" };
 var _hoisted_29$7 = { class: "kpi-top" };
 var _hoisted_30$7 = ["data-tip"];
-var _hoisted_31$6 = { class: "kpi-val-row" };
-var _hoisted_32$5 = ["data-tip"];
-var _hoisted_33$5 = ["data-tip"];
-var _hoisted_34$4 = { class: "kpi-foot" };
-var _hoisted_35$4 = { id: "kpi-mem-f1" };
-var _hoisted_36$4 = { id: "kpi-mem-f2" };
+var _hoisted_31$7 = { class: "kpi-val-row" };
+var _hoisted_32$6 = ["data-tip"];
+var _hoisted_33$6 = ["data-tip"];
+var _hoisted_34$5 = { class: "kpi-foot" };
+var _hoisted_35$5 = { id: "kpi-mem-f1" };
+var _hoisted_36$5 = { id: "kpi-mem-f2" };
 // src/views/overview/KpiCardsGrid.vue
 var KpiCardsGrid_default = defineComponent({
 	__name: "KpiCardsGrid",
@@ -58455,14 +58455,14 @@ var KpiCardsGrid_default = defineComponent({
 						class: "kpi-hint",
 						"data-tip": mem.value ? mem.value.hintTip : void 0
 					}, toDisplayString(mem.value ? mem.value.hint : ""), 9, _hoisted_30$7)]),
-					createBaseVNode("div", _hoisted_31$6, [createBaseVNode("span", {
+					createBaseVNode("div", _hoisted_31$7, [createBaseVNode("span", {
 						id: "kpi-mem-val",
 						class: normalizeClass(["kpi-val", { skel: skel.value }])
 					}, toDisplayString(mem.value ? mem.value.val : blank.value), 3), createBaseVNode("span", {
 						id: "kpi-mem-unit",
 						class: "kpi-unit",
 						"data-tip": mem.value ? mem.value.unitTip : void 0
-					}, toDisplayString(mem.value ? mem.value.unit : ""), 9, _hoisted_32$5)]),
+					}, toDisplayString(mem.value ? mem.value.unit : ""), 9, _hoisted_32$6)]),
 					createBaseVNode("div", {
 						id: "kpi-mem-bar",
 						class: "kpi-viz",
@@ -58471,12 +58471,12 @@ var KpiCardsGrid_default = defineComponent({
 						key: 0,
 						points: memSpark.value,
 						refs: mem.value.refs
-					}, null, 8, ["points", "refs"])) : createCommentVNode("", true)], 8, _hoisted_33$5),
-					createBaseVNode("div", _hoisted_34$4, [createBaseVNode("span", _hoisted_35$4, [mem.value ? (openBlock(), createBlock(FlagText_default, {
+					}, null, 8, ["points", "refs"])) : createCommentVNode("", true)], 8, _hoisted_33$6),
+					createBaseVNode("div", _hoisted_34$5, [createBaseVNode("span", _hoisted_35$5, [mem.value ? (openBlock(), createBlock(FlagText_default, {
 						key: 0,
 						text: mem.value.f1,
 						tone: mem.value.f1tone
-					}, null, 8, ["text", "tone"])) : createCommentVNode("", true)]), createBaseVNode("span", _hoisted_36$4, toDisplayString(mem.value ? mem.value.f2 : ""), 1)])
+					}, null, 8, ["text", "tone"])) : createCommentVNode("", true)]), createBaseVNode("span", _hoisted_36$5, toDisplayString(mem.value ? mem.value.f2 : ""), 1)])
 				], 2)
 			]);
 		};
@@ -58706,6 +58706,66 @@ var AUDIT_CLASSES = [
 	}
 ];
 var CLASS_LABEL = Object.fromEntries(AUDIT_CLASSES.map((c) => [c.key, c.label]));
+var ELEMENT_CLASSES = [
+	{
+		key: "room_model_failed",
+		label: "房间模型生成失败",
+		tip: "构件挂着或对着的房间面板在房间模型里坏了（网格不闭合、没有几何），这块面板上的归属都不可信"
+	},
+	{
+		key: "element_model_missing",
+		label: "构件模型缺失",
+		tip: "构件自己的网格读不出、包围盒不可用或建不成三角网，没法复核"
+	},
+	{
+		key: "wrong",
+		label: "计算错误",
+		tip: "漏判、误判或比例失真：生产判据和独立判定器对不上"
+	},
+	{
+		key: "stale_edge",
+		label: "库里的边过期",
+		tip: "库里存的房间归属和按当前房间模型算出来的不一样：初始化或增量没刷到、写库失败"
+	},
+	{
+		key: "undecidable",
+		label: "判不了",
+		tip: "判定器给不出结论（网格对不受支持等）"
+	},
+	{
+		key: "no_room",
+		label: "房间号缺失",
+		tip: "构件不在任何有号房间里。室外、管廊上的构件本来就没有房间；房间号为空或不合命名规则的房间也不算归属"
+	},
+	{
+		key: "correct",
+		label: "计算正确",
+		tip: "每块候选面板上生产判据与判定器都一致，且属于至少一个有号的房间"
+	}
+];
+var ELEMENT_LABEL = Object.fromEntries(ELEMENT_CLASSES.map((c) => [c.key, c.label]));
+var ELEMENT_ORDER = Object.fromEntries(ELEMENT_CLASSES.map((c, i) => [c.key, i]));
+var SUB_LABEL = {
+	...CLASS_LABEL,
+	outside: "不在房间内"
+};
+var AUDIT_VIEWS = [
+	{
+		key: "elements",
+		label: "按构件",
+		tip: "每个有问题的构件一行，最要紧的类排前面"
+	},
+	{
+		key: "units",
+		label: "按最小交付单元",
+		tip: "每个生成根（BRAN / HANG / SUPPO / EQUI 等）一行，点一行展开它的问题构件"
+	},
+	{
+		key: "pairs",
+		label: "按面板对",
+		tip: "计算错误的明细：每个（构件, 面板）对一行，带生产判据和判定器的原话"
+	}
+];
 function auditHead(d) {
 	if (!d) return {
 		text: "正在读取复核结果…",
@@ -58754,9 +58814,12 @@ function auditHead(d) {
 	};
 	const n = Number(d.problems) || 0;
 	const skipped = d.skipped_batches ? `；队列满跳过 ${d.skipped_batches} 批` : "";
+	const noRoom = dbList(d).reduce((s, x) => s + (Number(x.classes && x.classes.no_room) || 0), 0);
+	const only = noRoom && noRoom === n ? "，都是房间号缺失" : noRoom ? `（其中房间号缺失 ${noRoom} 个）` : "";
+	const unit = dbList(d).some((x) => x.classes) ? "个构件有问题" : "处问题";
 	return n ? {
-		text: `复核发现 ${n} 处问题${skipped}${tail}`,
-		tone: "bad",
+		text: `复核发现 ${n} ${unit}${only}${skipped}${tail}`,
+		tone: noRoom === n ? "warn" : "bad",
 		configured,
 		restart,
 		canRun: true
@@ -58772,6 +58835,17 @@ var dbList = (d) => d && d.reachable !== false && Array.isArray(d.dbnums) ? d.db
 function auditBadge(d) {
 	if (!d || d.reachable === false || !d.enabled) return null;
 	const dbs = dbList(d);
+	if (dbs.some((x) => x.classes)) {
+		const counts = ELEMENT_CLASSES.filter((c) => c.key !== "correct").map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)]);
+		const n = counts.reduce((s, [, k]) => s + k, 0);
+		if (!n) return null;
+		const tip = "房间计算复核：" + counts.filter(([, k]) => k).map(([l, k]) => `${l} ${k}`).join("、") + "。点一下到房间页看明细";
+		return {
+			n,
+			text: `复核问题 ${n}`,
+			tip
+		};
+	}
 	const problems = dbs.reduce((s, x) => s + (Number(x.problems_total) || 0), 0);
 	const failures = dbs.reduce((s, x) => s + (Number(x.failures_total) || 0), 0);
 	const n = problems + failures;
@@ -58799,9 +58873,102 @@ function auditDbRows(d) {
 			counts: Object.fromEntries(AUDIT_CLASSES.map((k) => [k.key, Number(c[k.key]) || 0])),
 			problems: Number(x.problems_total) || 0,
 			failures: Number(x.failures_total) || 0,
-			at: fmtAt(Number(x.audited_at_ms) || 0)
+			at: fmtAt(Number(x.audited_at_ms) || 0),
+			elements: x.classes ? Number(x.elements) || 0 : null,
+			classes: Object.fromEntries(ELEMENT_CLASSES.map((k) => [k.key, Number(x.classes && x.classes[k.key]) || 0])),
+			rootsText: x.expected_roots != null ? `${Number(x.roots) || 0} / ${x.expected_roots}` : String(Number(x.roots) || 0),
+			storedUnchecked: Number(x.stored_unchecked_roots) || 0
 		};
 	});
+}
+var unitText = (noun, name, root) => name ? `${noun ? noun + " " : ""}${name}` : `${noun ? noun + " " : ""}${root}`;
+function auditElementRows(d, dbnum, cls, root) {
+	const rows = [];
+	for (const db of dbList(d).filter((x) => dbnum == null || Number(x.dbnum) === dbnum)) for (const p of db.element_problems || []) {
+		if (root && p.root !== root) continue;
+		rows.push({
+			dbnum: Number(db.dbnum),
+			root: p.root,
+			unit: unitText(p.unit_noun || "", p.unit_name || "", p.root),
+			element: p.element,
+			label: p.label || p.element,
+			cls: p.class,
+			clsLabel: ELEMENT_LABEL[p.class] || p.class,
+			sub: p.sub ? SUB_LABEL[p.sub] || p.sub : "",
+			rooms: (p.room_nums || []).join("、") || "—",
+			detail: p.detail || ""
+		});
+	}
+	rows.sort((a, b) => (ELEMENT_ORDER[a.cls] ?? 99) - (ELEMENT_ORDER[b.cls] ?? 99));
+	return cls ? rows.filter((r) => r.cls === cls) : rows;
+}
+function auditUnitRows(d, dbnum, cls, all) {
+	const rows = [];
+	for (const db of dbList(d).filter((x) => dbnum == null || Number(x.dbnum) === dbnum)) for (const u of db.units || []) {
+		const c = u.classes || {};
+		const row = {
+			dbnum: Number(db.dbnum),
+			root: u.root,
+			noun: u.noun || "",
+			name: u.name || "",
+			elements: Number(u.elements) || 0,
+			classes: Object.fromEntries(ELEMENT_CLASSES.map((k) => [k.key, Number(c[k.key]) || 0])),
+			worst: u.worst || "",
+			worstLabel: u.worst ? ELEMENT_LABEL[u.worst] || u.worst : u.note ? "复核出错" : "没有构件",
+			at: fmtAt(Number(u.audited_at_ms) || 0),
+			note: u.note || ""
+		};
+		if (cls ? row.classes[cls] > 0 : all || row.note || row.worst && row.worst !== "correct") rows.push(row);
+	}
+	rows.sort((a, b) => (a.worst ? ELEMENT_ORDER[a.worst] ?? 99 : -1) - (b.worst ? ELEMENT_ORDER[b.worst] ?? 99 : -1) || a.root.localeCompare(b.root));
+	return rows;
+}
+function auditElementCsv(rows) {
+	return toCsv(rows.map((r) => ({
+		库: r.dbnum,
+		最小交付单元: r.unit,
+		单元编号: r.root,
+		类别: r.clsLabel,
+		子类: r.sub,
+		构件: r.label,
+		构件编号: r.element,
+		房间号: r.rooms === "—" ? "" : r.rooms,
+		说明: r.detail
+	})), [
+		"库",
+		"最小交付单元",
+		"单元编号",
+		"类别",
+		"子类",
+		"构件",
+		"构件编号",
+		"房间号",
+		"说明"
+	]);
+}
+function auditUnitCsv(rows) {
+	const cols = [
+		"库",
+		"单元编号",
+		"类型",
+		"名字",
+		"构件数",
+		"最差类",
+		...ELEMENT_CLASSES.map((c) => c.label),
+		"复核时刻",
+		"说明"
+	];
+	return toCsv(rows.map((r) => ({
+		库: r.dbnum,
+		单元编号: r.root,
+		类型: r.noun,
+		名字: r.name,
+		构件数: r.elements,
+		最差类: r.worstLabel,
+		...Object.fromEntries(ELEMENT_CLASSES.map((c) => [c.label, r.classes[c.key]])),
+		复核时刻: r.at,
+		说明: r.note
+	})), cols);
 }
 var pct = (f) => typeof f === "number" ? ` · 重叠 ${(f * 100).toFixed(1)}%` : "";
 function auditProblemRows(d, dbnum, cls) {
@@ -58880,13 +59047,22 @@ var useRoomAuditStore = defineStore("roomAudit", () => {
 	const data = ref(null);
 	const selected = ref(null);
 	const cls = ref("");
+	const view = ref("elements");
+	const showAll = ref(false);
+	const expanded = ref("");
 	const msg = ref("");
 	const busy = ref(false);
 	let timer = null;
 	const head = computed$2(() => auditHead(data.value));
 	const badge = computed$2(() => auditBadge(data.value));
 	const dbRows = computed$2(() => auditDbRows(data.value));
-	const problems = computed$2(() => auditProblemRows(data.value, selected.value, cls.value));
+	const hasElements = computed$2(() => dbRows.value.some((r) => r.elements != null));
+	const curView = computed$2(() => hasElements.value ? view.value : "pairs");
+	const problems = computed$2(() => auditProblemRows(data.value, selected.value, curView.value === "pairs" ? cls.value : ""));
+	const elementRows = computed$2(() => auditElementRows(data.value, selected.value, curView.value === "elements" ? cls.value : ""));
+	const unitRows = computed$2(() => auditUnitRows(data.value, selected.value, curView.value === "units" ? cls.value : "", showAll.value));
+	const expandedRows = computed$2(() => expanded.value ? auditElementRows(data.value, null, "", expanded.value) : []);
+	const shown = computed$2(() => curView.value === "elements" ? elementRows.value.length : curView.value === "units" ? unitRows.value.length : problems.value.length);
 	async function load() {
 		if (timer) clearTimeout(timer);
 		timer = null;
@@ -58941,10 +59117,22 @@ var useRoomAuditStore = defineStore("roomAudit", () => {
 	function setClass(key) {
 		cls.value = key;
 	}
+	function setView(v) {
+		if (view.value === v) return;
+		view.value = v;
+		cls.value = "";
+		expanded.value = "";
+	}
+	function toggleUnit(root) {
+		expanded.value = expanded.value === root ? "" : root;
+	}
 	function exportCsv() {
 		const d = new Date();
 		const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-		downloadText(`房间复核问题-${selected.value == null ? "全部库" : `库${selected.value}`}-${stamp}.csv`, auditCsv(problems.value));
+		const scope = selected.value == null ? "全部库" : `库${selected.value}`;
+		if (curView.value === "elements") downloadText(`房间复核-按构件-${scope}-${stamp}.csv`, auditElementCsv(elementRows.value));
+		else if (curView.value === "units") downloadText(`房间复核-按最小交付单元-${scope}-${stamp}.csv`, auditUnitCsv(unitRows.value));
+		else downloadText(`房间复核问题-${scope}-${stamp}.csv`, auditCsv(problems.value));
 	}
 	function focus() {
 		selected.value = null;
@@ -58969,17 +59157,28 @@ var useRoomAuditStore = defineStore("roomAudit", () => {
 		data,
 		selected,
 		cls,
+		view,
+		showAll,
+		expanded,
 		msg,
 		busy,
 		head,
 		badge,
 		dbRows,
+		hasElements,
+		curView,
 		problems,
+		elementRows,
+		unitRows,
+		expandedRows,
+		shown,
 		load,
 		setEnabled,
 		runDbnum,
 		select,
 		setClass,
+		setView,
+		toggleUnit,
 		exportCsv,
 		focus
 	};
@@ -59809,41 +60008,41 @@ var _hoisted_29$6 = {
 	class: "dash"
 };
 var _hoisted_30$6 = { class: "col-cpu num" };
-var _hoisted_31$5 = {
+var _hoisted_31$6 = {
 	key: 0,
 	class: "metric"
 };
-var _hoisted_32$4 = { class: "metric-val" };
-var _hoisted_33$4 = {
+var _hoisted_32$5 = { class: "metric-val" };
+var _hoisted_33$5 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_34$3 = { class: "col-mem num" };
-var _hoisted_35$3 = ["data-tip"];
-var _hoisted_36$3 = {
+var _hoisted_34$4 = { class: "col-mem num" };
+var _hoisted_35$4 = ["data-tip"];
+var _hoisted_36$4 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_37$3 = { class: "col-up" };
-var _hoisted_38$3 = ["data-tip"];
-var _hoisted_39$3 = {
+var _hoisted_37$4 = { class: "col-up" };
+var _hoisted_38$4 = ["data-tip"];
+var _hoisted_39$4 = {
 	key: 1,
 	class: "dash"
 };
-var _hoisted_40$3 = { class: "col-ver" };
-var _hoisted_41$3 = { class: "col-act" };
-var _hoisted_42$3 = ["data-log"];
-var _hoisted_43$3 = [
+var _hoisted_40$4 = { class: "col-ver" };
+var _hoisted_41$4 = { class: "col-act" };
+var _hoisted_42$4 = ["data-log"];
+var _hoisted_43$4 = [
 	"data-svc",
 	"aria-disabled",
 	"data-tip"
 ];
-var _hoisted_44$3 = [
+var _hoisted_44$4 = [
 	"data-svc",
 	"aria-disabled",
 	"data-tip"
 ];
-var _hoisted_45$3 = ["data-svc", "aria-label"];
+var _hoisted_45$4 = ["data-svc", "aria-label"];
 // src/views/overview/ServiceRow.vue
 var ServiceRow_default = defineComponent({
 	__name: "ServiceRow",
@@ -60055,24 +60254,24 @@ var ServiceRow_default = defineComponent({
 					class: "ticks mini",
 					"data-tip": unref(TICK_TIP)
 				}, [createVNode(TickCells_default, { pick: pickState })], 8, _hoisted_28$6)) : (openBlock(), createElementBlock("span", _hoisted_29$6, "—"))]),
-				createBaseVNode("td", _hoisted_30$6, [r.value.cpu ? (openBlock(), createElementBlock("span", _hoisted_31$5, [createVNode(SparkLine_default, {
+				createBaseVNode("td", _hoisted_30$6, [r.value.cpu ? (openBlock(), createElementBlock("span", _hoisted_31$6, [createVNode(SparkLine_default, {
 					points: cpuPoints.value,
 					floor: 10
-				}, null, 8, ["points"]), createBaseVNode("span", _hoisted_32$4, toDisplayString(r.value.cpu), 1)])) : (openBlock(), createElementBlock("span", _hoisted_33$4, "—"))]),
-				createBaseVNode("td", _hoisted_34$3, [r.value.mem ? (openBlock(), createElementBlock("span", {
+				}, null, 8, ["points"]), createBaseVNode("span", _hoisted_32$5, toDisplayString(r.value.cpu), 1)])) : (openBlock(), createElementBlock("span", _hoisted_33$5, "—"))]),
+				createBaseVNode("td", _hoisted_34$4, [r.value.mem ? (openBlock(), createElementBlock("span", {
 					key: 0,
 					class: "metric",
 					"data-tip": r.value.overTip || void 0
 				}, [createVNode(SparkLine_default, {
 					points: memPoints.value,
 					floor: .1
-				}, null, 8, ["points"]), createBaseVNode("span", { class: normalizeClass(["metric-val", { bad: r.value.over }]) }, toDisplayString(r.value.mem), 3)], 8, _hoisted_35$3)) : (openBlock(), createElementBlock("span", _hoisted_36$3, "—"))]),
-				createBaseVNode("td", _hoisted_37$3, [r.value.up ? (openBlock(), createElementBlock("span", {
+				}, null, 8, ["points"]), createBaseVNode("span", { class: normalizeClass(["metric-val", { bad: r.value.over }]) }, toDisplayString(r.value.mem), 3)], 8, _hoisted_35$4)) : (openBlock(), createElementBlock("span", _hoisted_36$4, "—"))]),
+				createBaseVNode("td", _hoisted_37$4, [r.value.up ? (openBlock(), createElementBlock("span", {
 					key: 0,
 					"data-tip": r.value.upTip
-				}, toDisplayString(r.value.up), 9, _hoisted_38$3)) : (openBlock(), createElementBlock("span", _hoisted_39$3, "—"))]),
-				createBaseVNode("td", _hoisted_40$3, [createVNode(ServiceVersionCell_default, { s: __props.s }, null, 8, ["s"])]),
-				createBaseVNode("td", _hoisted_41$3, [(openBlock(), createElementBlock("div", {
+				}, toDisplayString(r.value.up), 9, _hoisted_38$4)) : (openBlock(), createElementBlock("span", _hoisted_39$4, "—"))]),
+				createBaseVNode("td", _hoisted_40$4, [createVNode(ServiceVersionCell_default, { s: __props.s }, null, 8, ["s"])]),
+				createBaseVNode("td", _hoisted_41$4, [(openBlock(), createElementBlock("div", {
 					key: r.value.actsSig,
 					class: "row-acts"
 				}, [
@@ -60082,7 +60281,7 @@ var ServiceRow_default = defineComponent({
 						class: "btn-sm ghost",
 						"data-log": r.value.name,
 						onClick: _cache[0] || (_cache[0] = ($event) => unref(log).focusLog(r.value.name))
-					}, "日志", 8, _hoisted_42$3)) : createCommentVNode("", true),
+					}, "日志", 8, _hoisted_42$4)) : createCommentVNode("", true),
 					r.value.enabled ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [r.value.stopped ? (openBlock(), createElementBlock("button", {
 						key: 0,
 						type: "button",
@@ -60095,7 +60294,7 @@ var ServiceRow_default = defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "play",
 						cls: "sm"
-					}), _cache[13] || (_cache[13] = createTextVNode("启动", -1))], 8, _hoisted_43$3)) : (openBlock(), createElementBlock("button", {
+					}), _cache[13] || (_cache[13] = createTextVNode("启动", -1))], 8, _hoisted_43$4)) : (openBlock(), createElementBlock("button", {
 						key: 1,
 						type: "button",
 						class: "btn-sm",
@@ -60107,7 +60306,7 @@ var ServiceRow_default = defineComponent({
 					}, [createVNode(AppIcon_default, {
 						name: "restart",
 						cls: "sm"
-					}), _cache[14] || (_cache[14] = createTextVNode("重启", -1))], 8, _hoisted_44$3))], 64)) : createCommentVNode("", true),
+					}), _cache[14] || (_cache[14] = createTextVNode("重启", -1))], 8, _hoisted_44$4))], 64)) : createCommentVNode("", true),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost icon-only",
@@ -60117,7 +60316,7 @@ var ServiceRow_default = defineComponent({
 						"aria-expanded": "false",
 						"aria-label": `${r.value.title} 的更多操作`,
 						onClick: openMenu
-					}, [createVNode(AppIcon_default, { name: "more" })], 8, _hoisted_45$3)
+					}, [createVNode(AppIcon_default, { name: "more" })], 8, _hoisted_45$4)
 				]))])
 			], 10, _hoisted_1$11);
 		};
@@ -60371,7 +60570,7 @@ var _hoisted_27$5 = { class: "cell-mono" };
 var _hoisted_28$5 = { class: "table-scroll short" };
 var _hoisted_29$5 = { class: "data-table proj-attrs" };
 var _hoisted_30$5 = { class: "cell-mono" };
-var _hoisted_31$4 = { key: 0 };
+var _hoisted_31$5 = { key: 0 };
 // src/views/project/ProjectBrowse.vue
 var ProjectBrowse_default = defineComponent({
 	__name: "ProjectBrowse",
@@ -60469,7 +60668,7 @@ var ProjectBrowse_default = defineComponent({
 					onClick: _cache[3] || (_cache[3] = ($event) => unref(project).showElement(""))
 				}, "收起")]), createBaseVNode("div", _hoisted_28$5, [createBaseVNode("table", _hoisted_29$5, [createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(project).detailRows, ([k, v]) => {
 					return openBlock(), createElementBlock("tr", { key: k }, [createBaseVNode("td", _hoisted_30$5, toDisplayString(k), 1), createBaseVNode("td", null, toDisplayString(v), 1)]);
-				}), 128)), !unref(project).detailRows.length ? (openBlock(), createElementBlock("tr", _hoisted_31$4, [..._cache[5] || (_cache[5] = [createBaseVNode("td", {
+				}), 128)), !unref(project).detailRows.length ? (openBlock(), createElementBlock("tr", _hoisted_31$5, [..._cache[5] || (_cache[5] = [createBaseVNode("td", {
 					colspan: "2",
 					class: "empty-cell"
 				}, "这个元素在库里没有属性行", -1)])])) : createCommentVNode("", true)])])])], 64)) : createCommentVNode("", true)], 2)
@@ -60678,44 +60877,44 @@ var _hoisted_29$4 = {
 	class: "cell-muted"
 };
 var _hoisted_30$4 = { key: 0 };
-var _hoisted_31$3 = {
+var _hoisted_31$4 = {
 	colspan: "6",
 	class: "empty-cell"
 };
-var _hoisted_32$3 = { class: "card-note" };
-var _hoisted_33$3 = ["disabled"];
-var _hoisted_34$2 = ["disabled"];
-var _hoisted_35$2 = { class: "cfg-section-title qn-detail-head" };
-var _hoisted_36$2 = { class: "cell-mono" };
-var _hoisted_37$2 = { class: "qn-list" };
-var _hoisted_38$2 = {
+var _hoisted_32$4 = { class: "card-note" };
+var _hoisted_33$4 = ["disabled"];
+var _hoisted_34$3 = ["disabled"];
+var _hoisted_35$3 = { class: "cfg-section-title qn-detail-head" };
+var _hoisted_36$3 = { class: "cell-mono" };
+var _hoisted_37$3 = { class: "qn-list" };
+var _hoisted_38$3 = {
 	key: 0,
 	class: "cell-muted"
 };
-var _hoisted_39$2 = {
+var _hoisted_39$3 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_40$2 = { class: "table-scroll short" };
-var _hoisted_41$2 = { class: "data-table" };
-var _hoisted_42$2 = { id: "qn-units-body" };
-var _hoisted_43$2 = ["data-unit"];
-var _hoisted_44$2 = {
+var _hoisted_40$3 = { class: "table-scroll short" };
+var _hoisted_41$3 = { class: "data-table" };
+var _hoisted_42$3 = { id: "qn-units-body" };
+var _hoisted_43$3 = ["data-unit"];
+var _hoisted_44$3 = {
 	key: 0,
 	class: "chip accent qn-tag"
 };
-var _hoisted_45$2 = { class: "cell-mono" };
-var _hoisted_46$2 = {
+var _hoisted_45$3 = { class: "cell-mono" };
+var _hoisted_46$3 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_47$2 = {
+var _hoisted_47$3 = {
 	key: 1,
 	class: "cell-muted"
 };
-var _hoisted_48$2 = { key: 0 };
-var _hoisted_49$2 = { class: "qn-list" };
-var _hoisted_50$2 = { "data-extra": "skipped" };
+var _hoisted_48$3 = { key: 0 };
+var _hoisted_49$3 = { class: "qn-list" };
+var _hoisted_50$3 = { "data-extra": "skipped" };
 // src/views/queue/QueueNamesView.vue
 var QueueNamesView_default = defineComponent({
 	__name: "QueueNamesView",
@@ -60877,71 +61076,71 @@ var QueueNamesView_default = defineComponent({
 						createBaseVNode("td", null, [unref(nameUnitText)(r).own ? (openBlock(), createElementBlock("span", _hoisted_27$4, "单元本身")) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(unref(nameUnitText)(r).text), 1)], 64))]),
 						createBaseVNode("td", _hoisted_28$4, [unref(nameChangeBrief)(r) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameChangeBrief)(r)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_29$4, "—"))])
 					], 10, _hoisted_24$4);
-				}), 128)), !unref(names).rows.length ? (openBlock(), createElementBlock("tr", _hoisted_30$4, [createBaseVNode("td", _hoisted_31$3, toDisplayString(unref(names).emptyText), 1)])) : createCommentVNode("", true)])])]),
+				}), 128)), !unref(names).rows.length ? (openBlock(), createElementBlock("tr", _hoisted_30$4, [createBaseVNode("td", _hoisted_31$4, toDisplayString(unref(names).emptyText), 1)])) : createCommentVNode("", true)])])]),
 				createBaseVNode("div", {
 					id: "qn-pager",
 					class: normalizeClass(["qn-pager", { hidden: !unref(names).pager }])
 				}, [unref(names).pager ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
-					createBaseVNode("span", _hoisted_32$3, toDisplayString(unref(names).pager.text), 1),
+					createBaseVNode("span", _hoisted_32$4, toDisplayString(unref(names).pager.text), 1),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost",
 						"data-page": "prev",
 						disabled: unref(names).pager.prevOff,
 						onClick: _cache[8] || (_cache[8] = ($event) => unref(names).goPage(-1))
-					}, "上一页", 8, _hoisted_33$3),
+					}, "上一页", 8, _hoisted_33$4),
 					createBaseVNode("button", {
 						type: "button",
 						class: "btn-sm ghost",
 						"data-page": "next",
 						disabled: unref(names).pager.nextOff,
 						onClick: _cache[9] || (_cache[9] = ($event) => unref(names).goPage(1))
-					}, "下一页", 8, _hoisted_34$2)
+					}, "下一页", 8, _hoisted_34$3)
 				], 64)) : createCommentVNode("", true)], 2),
 				createBaseVNode("div", {
 					id: "qn-detail",
 					class: normalizeClass(["cfg-section-box qn-box", { hidden: !unref(names).detailRow }])
-				}, [unref(names).detailRow ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("div", _hoisted_35$2, [createBaseVNode("span", null, [createTextVNode(toDisplayString(unref(names).detailRow.name) + " · " + toDisplayString(unref(names).detailRow.noun) + " · " + toDisplayString(unref(nameCategoryWord)(unref(names).detailRow.category)) + " · ", 1), createBaseVNode("span", _hoisted_36$2, toDisplayString(unref(nameRefText)(unref(names).detailRow)), 1)]), createBaseVNode("button", {
+				}, [unref(names).detailRow ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("div", _hoisted_35$3, [createBaseVNode("span", null, [createTextVNode(toDisplayString(unref(names).detailRow.name) + " · " + toDisplayString(unref(names).detailRow.noun) + " · " + toDisplayString(unref(nameCategoryWord)(unref(names).detailRow.category)) + " · ", 1), createBaseVNode("span", _hoisted_36$3, toDisplayString(unref(nameRefText)(unref(names).detailRow)), 1)]), createBaseVNode("button", {
 					type: "button",
 					class: "btn-sm ghost",
 					onClick: _cache[10] || (_cache[10] = ($event) => unref(names).showRow(""))
-				}, "收起")]), createBaseVNode("ul", _hoisted_37$2, [
+				}, "收起")]), createBaseVNode("ul", _hoisted_37$3, [
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(nameChangeLines)(unref(names).detailRow), (t, i) => {
 						return openBlock(), createElementBlock("li", { key: i }, toDisplayString(t), 1);
 					}), 128)),
-					!unref(nameChangeLines)(unref(names).detailRow).length ? (openBlock(), createElementBlock("li", _hoisted_38$2, "这一行没有变化摘要")) : createCommentVNode("", true),
-					unref(names).detailRow.changes_truncated ? (openBlock(), createElementBlock("li", _hoisted_39$2, "后端只给前 20 条摘要，还有没列出来的")) : createCommentVNode("", true)
+					!unref(nameChangeLines)(unref(names).detailRow).length ? (openBlock(), createElementBlock("li", _hoisted_38$3, "这一行没有变化摘要")) : createCommentVNode("", true),
+					unref(names).detailRow.changes_truncated ? (openBlock(), createElementBlock("li", _hoisted_39$3, "后端只给前 20 条摘要，还有没列出来的")) : createCommentVNode("", true)
 				])], 64)) : createCommentVNode("", true)], 2),
 				createBaseVNode("details", {
 					id: "qn-units",
 					class: normalizeClass(["qn-more", { hidden: !unref(names).report }])
-				}, [createBaseVNode("summary", null, "交付单元 " + toDisplayString(unref(names).units.total) + " 个，其中有变化、换了号或基准有问题的 " + toDisplayString(unref(names).units.notable) + " 个" + toDisplayString(unref(names).units.total > unref(names).units.shown.length ? `（只列前 ${unref(names).units.shown.length} 个）` : ""), 1), createBaseVNode("div", _hoisted_40$2, [createBaseVNode("table", _hoisted_41$2, [_cache[18] || (_cache[18] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, [createBaseVNode("summary", null, "交付单元 " + toDisplayString(unref(names).units.total) + " 个，其中有变化、换了号或基准有问题的 " + toDisplayString(unref(names).units.notable) + " 个" + toDisplayString(unref(names).units.total > unref(names).units.shown.length ? `（只列前 ${unref(names).units.shown.length} 个）` : ""), 1), createBaseVNode("div", _hoisted_40$3, [createBaseVNode("table", _hoisted_41$3, [_cache[18] || (_cache[18] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "单元"),
 					createBaseVNode("th", null, "类型"),
 					createBaseVNode("th", null, "类别"),
 					createBaseVNode("th", null, "参考号"),
 					createBaseVNode("th", null, "基准"),
 					createBaseVNode("th", null, "属于它的行")
-				])], -1)), createBaseVNode("tbody", _hoisted_42$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).units.shown, (u) => {
+				])], -1)), createBaseVNode("tbody", _hoisted_42$3, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).units.shown, (u) => {
 					return openBlock(), createElementBlock("tr", {
 						key: u.name + "|" + u.noun + "|" + u.category,
 						"data-unit": u.name
 					}, [
 						createBaseVNode("td", null, toDisplayString(u.name), 1),
 						createBaseVNode("td", null, toDisplayString(u.noun || "—"), 1),
-						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(u.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(u.category)), 3), u.renumbered ? (openBlock(), createElementBlock("span", _hoisted_44$2, "换号")) : createCommentVNode("", true)]),
-						createBaseVNode("td", _hoisted_45$2, toDisplayString(unref(nameRefText)(u)), 1),
-						createBaseVNode("td", null, [unref(nameUnitBaseline)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitBaseline)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_46$2, "—"))]),
-						createBaseVNode("td", null, [unref(nameUnitRows)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitRows)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_47$2, "—"))])
-					], 8, _hoisted_43$2);
-				}), 128)), !unref(names).units.shown.length ? (openBlock(), createElementBlock("tr", _hoisted_48$2, [..._cache[17] || (_cache[17] = [createBaseVNode("td", {
+						createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", unref(nameCategoryTone)(u.category) || void 0]) }, toDisplayString(unref(nameCategoryWord)(u.category)), 3), u.renumbered ? (openBlock(), createElementBlock("span", _hoisted_44$3, "换号")) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_45$3, toDisplayString(unref(nameRefText)(u)), 1),
+						createBaseVNode("td", null, [unref(nameUnitBaseline)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitBaseline)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_46$3, "—"))]),
+						createBaseVNode("td", null, [unref(nameUnitRows)(u) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createTextVNode(toDisplayString(unref(nameUnitRows)(u)), 1)], 64)) : (openBlock(), createElementBlock("span", _hoisted_47$3, "—"))])
+					], 8, _hoisted_43$3);
+				}), 128)), !unref(names).units.shown.length ? (openBlock(), createElementBlock("tr", _hoisted_48$3, [..._cache[17] || (_cache[17] = [createBaseVNode("td", {
 					colspan: "6",
 					class: "empty-cell"
 				}, "范围里没有有真实名字的交付单元", -1)])])) : createCommentVNode("", true)])])])], 2),
 				createBaseVNode("details", {
 					id: "qn-extras",
 					class: normalizeClass(["qn-more", { hidden: !unref(names).report }])
-				}, [createBaseVNode("summary", null, toDisplayString(unref(names).extras.summary), 1), createBaseVNode("ul", _hoisted_49$2, [
+				}, [createBaseVNode("summary", null, toDisplayString(unref(names).extras.summary), 1), createBaseVNode("ul", _hoisted_49$3, [
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(names).extras.warnings, (w, i) => {
 						return openBlock(), createElementBlock("li", {
 							key: "w" + i,
@@ -60960,7 +61159,7 @@ var QueueNamesView_default = defineComponent({
 							"data-extra": "elsewhere"
 						}, "别的库里也有这个名称（只提示，不算同一个构件）：" + toDisplayString(e), 1);
 					}), 128)),
-					createBaseVNode("li", _hoisted_50$2, "只计数、不出行的：" + toDisplayString(unref(names).extras.skipped), 1)
+					createBaseVNode("li", _hoisted_50$3, "只计数、不出行的：" + toDisplayString(unref(names).extras.skipped), 1)
 				])], 2)
 			])])], 2);
 		};
@@ -61137,60 +61336,60 @@ var _hoisted_27$3 = {
 var _hoisted_28$3 = { class: "kpi-foot" };
 var _hoisted_29$3 = { id: "q-k-day-f1" };
 var _hoisted_30$3 = { class: "q-main" };
-var _hoisted_31$2 = {
+var _hoisted_31$3 = {
 	key: 1,
 	class: "q-note"
 };
-var _hoisted_32$2 = {
+var _hoisted_32$3 = {
 	class: "panel-card",
 	"aria-label": "队列"
 };
-var _hoisted_33$2 = { class: "card-head" };
-var _hoisted_34$1 = { class: "card-head-left" };
-var _hoisted_35$1 = {
+var _hoisted_33$3 = { class: "card-head" };
+var _hoisted_34$2 = { class: "card-head-left" };
+var _hoisted_35$2 = {
 	id: "q-chips",
 	class: "chips"
 };
-var _hoisted_36$1 = {
+var _hoisted_36$2 = {
 	id: "q-rule",
 	class: "q-note"
 };
-var _hoisted_37$1 = { class: "table-scroll" };
-var _hoisted_38$1 = { class: "data-table q-table" };
-var _hoisted_39$1 = { id: "q-body" };
-var _hoisted_40$1 = { key: 0 };
-var _hoisted_41$1 = {
+var _hoisted_37$2 = { class: "table-scroll" };
+var _hoisted_38$2 = { class: "data-table q-table" };
+var _hoisted_39$2 = { id: "q-body" };
+var _hoisted_40$2 = { key: 0 };
+var _hoisted_41$2 = {
 	colspan: "8",
 	class: "empty-cell"
 };
-var _hoisted_42$1 = { key: 1 };
-var _hoisted_43$1 = { class: "num" };
-var _hoisted_44$1 = { class: "num" };
-var _hoisted_45$1 = { class: "num" };
-var _hoisted_46$1 = {
+var _hoisted_42$2 = { key: 1 };
+var _hoisted_43$2 = { class: "num" };
+var _hoisted_44$2 = { class: "num" };
+var _hoisted_45$2 = { class: "num" };
+var _hoisted_46$2 = {
 	key: 0,
 	class: "q-sub-text"
 };
-var _hoisted_47$1 = ["tabindex", "data-tip"];
-var _hoisted_48$1 = { class: "num" };
-var _hoisted_49$1 = { class: "q-foot" };
-var _hoisted_50$1 = { id: "q-foot-l" };
-var _hoisted_51$1 = { id: "q-foot-r" };
-var _hoisted_52$1 = { class: "q-side" };
-var _hoisted_53$1 = {
+var _hoisted_47$2 = ["tabindex", "data-tip"];
+var _hoisted_48$2 = { class: "num" };
+var _hoisted_49$2 = { class: "q-foot" };
+var _hoisted_50$2 = { id: "q-foot-l" };
+var _hoisted_51$2 = { id: "q-foot-r" };
+var _hoisted_52$2 = { class: "q-side" };
+var _hoisted_53$2 = {
 	class: "panel-card",
 	"aria-label": "最近完成"
 };
-var _hoisted_54$1 = { class: "card-head" };
-var _hoisted_55$1 = {
+var _hoisted_54$2 = { class: "card-head" };
+var _hoisted_55$2 = {
 	id: "q-recent-n",
 	class: "q-note"
 };
-var _hoisted_56$1 = {
+var _hoisted_56$2 = {
 	id: "q-recent",
 	class: "q-recent"
 };
-var _hoisted_57$1 = {
+var _hoisted_57$2 = {
 	key: 1,
 	class: "q-empty"
 };
@@ -61377,14 +61576,14 @@ var QueueView_default = defineComponent({
 					"run",
 					"paused",
 					"now"
-				])) : (openBlock(), createElementBlock("div", _hoisted_31$2, toDisplayString(q.value.why), 1))], 2), createBaseVNode("section", _hoisted_32$2, [
-					createBaseVNode("div", _hoisted_33$2, [createBaseVNode("div", _hoisted_34$1, [_cache[14] || (_cache[14] = createBaseVNode("h3", { class: "card-title" }, "队列", -1)), createBaseVNode("span", _hoisted_35$1, [(openBlock(true), createElementBlock(Fragment, null, renderList(q.value.chips, (c, i) => {
+				])) : (openBlock(), createElementBlock("div", _hoisted_31$3, toDisplayString(q.value.why), 1))], 2), createBaseVNode("section", _hoisted_32$3, [
+					createBaseVNode("div", _hoisted_33$3, [createBaseVNode("div", _hoisted_34$2, [_cache[14] || (_cache[14] = createBaseVNode("h3", { class: "card-title" }, "队列", -1)), createBaseVNode("span", _hoisted_35$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(q.value.chips, (c, i) => {
 						return openBlock(), createElementBlock("span", {
 							key: i,
 							class: normalizeClass(["chip", c.cls])
 						}, toDisplayString(c.text), 3);
-					}), 128))])]), createBaseVNode("span", _hoisted_36$1, toDisplayString(q.value.rule), 1)]),
-					createBaseVNode("div", _hoisted_37$1, [createBaseVNode("table", _hoisted_38$1, [_cache[16] || (_cache[16] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					}), 128))])]), createBaseVNode("span", _hoisted_36$2, toDisplayString(q.value.rule), 1)]),
+					createBaseVNode("div", _hoisted_37$2, [createBaseVNode("table", _hoisted_38$2, [_cache[16] || (_cache[16] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 						createBaseVNode("th", null, "位次"),
 						createBaseVNode("th", null, "库"),
 						createBaseVNode("th", null, "类型"),
@@ -61393,7 +61592,7 @@ var QueueView_default = defineComponent({
 						createBaseVNode("th", null, "来源"),
 						createBaseVNode("th", null, "状态"),
 						createBaseVNode("th", { class: "num" }, "已等")
-					])], -1)), createBaseVNode("tbody", _hoisted_39$1, [!q.value.js ? (openBlock(), createElementBlock("tr", _hoisted_40$1, [createBaseVNode("td", _hoisted_41$1, toDisplayString(q.value.why), 1)])) : !q.value.list.length ? (openBlock(), createElementBlock("tr", _hoisted_42$1, [..._cache[15] || (_cache[15] = [createBaseVNode("td", {
+					])], -1)), createBaseVNode("tbody", _hoisted_39$2, [!q.value.js ? (openBlock(), createElementBlock("tr", _hoisted_40$2, [createBaseVNode("td", _hoisted_41$2, toDisplayString(q.value.why), 1)])) : !q.value.list.length ? (openBlock(), createElementBlock("tr", _hoisted_42$2, [..._cache[15] || (_cache[15] = [createBaseVNode("td", {
 						colspan: "8",
 						class: "empty-cell"
 					}, "队里没有等着的库", -1)])])) : (openBlock(true), createElementBlock(Fragment, { key: 2 }, renderList(q.value.list, (x, i) => {
@@ -61401,29 +61600,29 @@ var QueueView_default = defineComponent({
 							key: i,
 							class: normalizeClass(x.tone || void 0)
 						}, [
-							createBaseVNode("td", _hoisted_43$1, toDisplayString(x.pos), 1),
-							createBaseVNode("td", _hoisted_44$1, [createBaseVNode("b", null, toDisplayString(x.dbnum), 1)]),
+							createBaseVNode("td", _hoisted_43$2, toDisplayString(x.pos), 1),
+							createBaseVNode("td", _hoisted_44$2, [createBaseVNode("b", null, toDisplayString(x.dbnum), 1)]),
 							createBaseVNode("td", null, toDisplayString(x.type), 1),
 							createBaseVNode("td", null, [createBaseVNode("span", { class: normalizeClass(["chip", x.intentTone]) }, toDisplayString(x.intent), 3)]),
-							createBaseVNode("td", _hoisted_45$1, toDisplayString(x.range), 1),
-							createBaseVNode("td", null, [createTextVNode(toDisplayString(x.source || "—"), 1), x.prereq ? (openBlock(), createElementBlock("span", _hoisted_46$1, toDisplayString(x.prereq), 1)) : createCommentVNode("", true)]),
+							createBaseVNode("td", _hoisted_45$2, toDisplayString(x.range), 1),
+							createBaseVNode("td", null, [createTextVNode(toDisplayString(x.source || "—"), 1), x.prereq ? (openBlock(), createElementBlock("span", _hoisted_46$2, toDisplayString(x.prereq), 1)) : createCommentVNode("", true)]),
 							createBaseVNode("td", null, [createBaseVNode("span", {
 								class: normalizeClass(["chip", x.status.tone]),
 								tabindex: x.status.tip ? "0" : void 0,
 								"data-tip": x.status.tip || void 0
-							}, toDisplayString(x.status.word), 11, _hoisted_47$1), x.status.sub ? (openBlock(), createElementBlock("span", {
+							}, toDisplayString(x.status.word), 11, _hoisted_47$2), x.status.sub ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["q-sub-text", x.status.tone])
 							}, toDisplayString(x.status.sub), 3)) : createCommentVNode("", true)]),
-							createBaseVNode("td", _hoisted_48$1, toDisplayString(x.wait), 1)
+							createBaseVNode("td", _hoisted_48$2, toDisplayString(x.wait), 1)
 						], 2);
 					}), 128))])])]),
-					createBaseVNode("div", _hoisted_49$1, [createBaseVNode("span", _hoisted_50$1, toDisplayString(q.value.footL), 1), createBaseVNode("span", _hoisted_51$1, toDisplayString(q.value.footR), 1)])
-				])]), createBaseVNode("div", _hoisted_52$1, [createBaseVNode("section", _hoisted_53$1, [createBaseVNode("div", _hoisted_54$1, [_cache[17] || (_cache[17] = createBaseVNode("h3", { class: "card-title" }, "最近完成", -1)), createBaseVNode("span", _hoisted_55$1, toDisplayString(q.value.recentN), 1)]), createBaseVNode("div", _hoisted_56$1, [q.value.js ? (openBlock(), createBlock(QueueRecentList_default, {
+					createBaseVNode("div", _hoisted_49$2, [createBaseVNode("span", _hoisted_50$2, toDisplayString(q.value.footL), 1), createBaseVNode("span", _hoisted_51$2, toDisplayString(q.value.footR), 1)])
+				])]), createBaseVNode("div", _hoisted_52$2, [createBaseVNode("section", _hoisted_53$2, [createBaseVNode("div", _hoisted_54$2, [_cache[17] || (_cache[17] = createBaseVNode("h3", { class: "card-title" }, "最近完成", -1)), createBaseVNode("span", _hoisted_55$2, toDisplayString(q.value.recentN), 1)]), createBaseVNode("div", _hoisted_56$2, [q.value.js ? (openBlock(), createBlock(QueueRecentList_default, {
 					key: 0,
 					list: q.value.recent,
 					counted: q.value.counted
-				}, null, 8, ["list", "counted"])) : (openBlock(), createElementBlock("div", _hoisted_57$1, "—"))])]), _cache[18] || (_cache[18] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>增量</dt><dd>只解析新保存的会话，再重算变了的模型</dd><dt>首次导入</dt><dd>库里还没有数据，从头解析整个库</dd><dt>整库重建</dt><dd>清掉这个库重来；上次写库中途断了时会自动排</dd><dt>只生成模型</dt><dd>数据不动，只把模型重新生成一遍</dd><dt>节点带出</dt><dd>有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑</dd><dt>挂起</dt><dd>巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑</dd><dt>等系统库</dt><dd>设计库用到的系统库还在队里，等它跑完自动放行</dd></dl></section>", 1))])], 2),
+				}, null, 8, ["list", "counted"])) : (openBlock(), createElementBlock("div", _hoisted_57$2, "—"))])]), _cache[18] || (_cache[18] = createStaticVNode("<section class=\"panel-card\" aria-label=\"怎么读\"><div class=\"card-head\"><h3 class=\"card-title\">怎么读</h3></div><dl class=\"q-dl\"><dt>增量</dt><dd>只解析新保存的会话，再重算变了的模型</dd><dt>首次导入</dt><dd>库里还没有数据，从头解析整个库</dd><dt>整库重建</dt><dd>清掉这个库重来；上次写库中途断了时会自动排</dd><dt>只生成模型</dt><dd>数据不动，只把模型重新生成一遍</dd><dt>节点带出</dt><dd>有人在模型里点了缺数据的节点；增量同步暂停时只有它照样跑</dd><dt>挂起</dt><dd>巡检发现的变更，等这个库来一次真实变更、或者后端空闲时再跑</dd><dt>等系统库</dt><dd>设计库用到的系统库还在队里，等它跑完自动放行</dd></dl></section>", 1))])], 2),
 				createVNode(QueueNamesView_default)
 			], 2);
 		};
@@ -61542,42 +61741,143 @@ var _hoisted_8$2 = {
 };
 var _hoisted_9$2 = {
 	key: 1,
-	class: "table-scroll"
+	id: "room-audit-model",
+	class: "card-note warn"
 };
 var _hoisted_10$2 = {
+	key: 0,
+	class: "cell-mono"
+};
+var _hoisted_11$2 = {
+	key: 2,
+	class: "table-scroll"
+};
+var _hoisted_12$2 = {
 	id: "room-audit-dbnums",
 	class: "data-table"
 };
-var _hoisted_11$2 = ["data-tip"];
-var _hoisted_12$2 = ["onClick"];
-var _hoisted_13$2 = { class: "cell-mono" };
-var _hoisted_14$2 = { class: "num" };
-var _hoisted_15$2 = { class: "num" };
-var _hoisted_16$2 = { class: "cell-mono cell-muted" };
-var _hoisted_17$2 = ["disabled", "onClick"];
-var _hoisted_18$2 = { class: "card-tools" };
-var _hoisted_19$2 = {
+var _hoisted_13$2 = ["data-tip"];
+var _hoisted_14$2 = ["onClick"];
+var _hoisted_15$2 = { class: "cell-mono" };
+var _hoisted_16$2 = { class: "num cell-mono" };
+var _hoisted_17$2 = { class: "num" };
+var _hoisted_18$2 = ["data-tip"];
+var _hoisted_19$2 = ["onClick"];
+var _hoisted_20$2 = { class: "cell-mono cell-muted" };
+var _hoisted_21$2 = ["disabled", "onClick"];
+var _hoisted_22$2 = {
+	key: 3,
+	class: "table-scroll"
+};
+var _hoisted_23$2 = {
+	id: "room-audit-dbnums",
+	class: "data-table"
+};
+var _hoisted_24$2 = ["data-tip"];
+var _hoisted_25$2 = ["onClick"];
+var _hoisted_26$2 = { class: "cell-mono" };
+var _hoisted_27$2 = { class: "num" };
+var _hoisted_28$2 = { class: "num" };
+var _hoisted_29$2 = { class: "cell-mono cell-muted" };
+var _hoisted_30$2 = ["disabled", "onClick"];
+var _hoisted_31$2 = { class: "card-tools" };
+var _hoisted_32$2 = {
+	key: 0,
+	id: "room-audit-views",
+	class: "seg-tabs",
+	role: "tablist"
+};
+var _hoisted_33$2 = [
+	"aria-selected",
+	"data-tip",
+	"onClick"
+];
+var _hoisted_34$1 = {
 	id: "room-audit-scope",
 	class: "card-note"
 };
-var _hoisted_20$2 = ["value"];
-var _hoisted_21$2 = ["value"];
-var _hoisted_22$2 = ["disabled"];
-var _hoisted_23$2 = { class: "table-scroll" };
-var _hoisted_24$2 = {
+var _hoisted_35$1 = ["value"];
+var _hoisted_36$1 = ["value"];
+var _hoisted_37$1 = ["value"];
+var _hoisted_38$1 = {
+	key: 2,
+	class: "check",
+	"data-tip": "也列出构件全部计算正确的单元"
+};
+var _hoisted_39$1 = ["checked"];
+var _hoisted_40$1 = ["disabled"];
+var _hoisted_41$1 = {
+	key: 0,
+	class: "table-scroll"
+};
+var _hoisted_42$1 = {
+	id: "room-audit-elements",
+	class: "data-table"
+};
+var _hoisted_43$1 = { class: "cell-mono" };
+var _hoisted_44$1 = { class: "cell-mono cell-muted" };
+var _hoisted_45$1 = { class: "cell-mono cell-muted" };
+var _hoisted_46$1 = {
+	key: 0,
+	class: "cell-muted"
+};
+var _hoisted_47$1 = { class: "cell-mono" };
+var _hoisted_48$1 = { key: 0 };
+var _hoisted_49$1 = {
+	key: 1,
+	class: "table-scroll"
+};
+var _hoisted_50$1 = {
+	id: "room-audit-units",
+	class: "data-table"
+};
+var _hoisted_51$1 = ["data-tip"];
+var _hoisted_52$1 = ["onClick"];
+var _hoisted_53$1 = { class: "cell-mono" };
+var _hoisted_54$1 = {
+	key: 0,
+	class: "cell-mono cell-muted"
+};
+var _hoisted_55$1 = { class: "num" };
+var _hoisted_56$1 = ["data-tip"];
+var _hoisted_57$1 = { class: "cell-mono cell-muted" };
+var _hoisted_58$1 = {
+	key: 0,
+	class: "room-audit-unit-detail"
+};
+var _hoisted_59$1 = ["colspan"];
+var _hoisted_60$1 = {
+	key: 0,
+	class: "card-note warn"
+};
+var _hoisted_61$1 = { class: "data-table" };
+var _hoisted_62$1 = { class: "cell-mono cell-muted" };
+var _hoisted_63$1 = {
+	key: 0,
+	class: "cell-muted"
+};
+var _hoisted_64$1 = { class: "cell-mono" };
+var _hoisted_65$1 = { key: 0 };
+var _hoisted_66$1 = { key: 0 };
+var _hoisted_67$1 = ["colspan"];
+var _hoisted_68$1 = {
+	key: 2,
+	class: "table-scroll"
+};
+var _hoisted_69$1 = {
 	id: "room-audit-problems",
 	class: "data-table"
 };
-var _hoisted_25$2 = { class: "cell-mono" };
-var _hoisted_26$2 = { class: "cell-mono cell-muted" };
-var _hoisted_27$2 = { class: "cell-mono" };
-var _hoisted_28$2 = { class: "cell-mono cell-muted" };
-var _hoisted_29$2 = [
+var _hoisted_70$1 = { class: "cell-mono" };
+var _hoisted_71$1 = { class: "cell-mono cell-muted" };
+var _hoisted_72$1 = { class: "cell-mono" };
+var _hoisted_73$1 = { class: "cell-mono cell-muted" };
+var _hoisted_74$1 = [
 	"disabled",
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_30$2 = { key: 0 };
+var _hoisted_75$1 = { key: 0 };
 // src/views/rooms/RoomAuditPanel.vue
 var RoomAuditPanel_default = defineComponent({
 	__name: "RoomAuditPanel",
@@ -61588,11 +61888,20 @@ var RoomAuditPanel_default = defineComponent({
 		onMounted(() => {
 			if (ui.curView === "rooms") audit.load();
 		});
+		const PROBLEM_CLASSES = ELEMENT_CLASSES.filter((c) => c.key !== "correct");
 		function onToggle(e) {
 			audit.setEnabled(e.target.checked);
 		}
 		function onClass(e) {
 			audit.setClass(e.target.value);
+		}
+		function onShowAll(e) {
+			audit.showAll = e.target.checked;
+		}
+		function pick(dbnum, key) {
+			if (audit.selected !== dbnum) audit.select(dbnum);
+			if (audit.curView === "pairs") audit.setView("elements");
+			audit.setClass(key);
 		}
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock("div", _hoisted_1$3, [
@@ -61620,23 +61929,83 @@ var RoomAuditPanel_default = defineComponent({
 					})])
 				])]),
 				unref(audit).msg ? (openBlock(), createElementBlock("p", _hoisted_8$2, toDisplayString(unref(audit).msg), 1)) : createCommentVNode("", true),
-				unref(audit).dbRows.length ? (openBlock(), createElementBlock("div", _hoisted_9$2, [createBaseVNode("table", _hoisted_10$2, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
-					_cache[5] || (_cache[5] = createBaseVNode("th", null, "库", -1)),
-					_cache[6] || (_cache[6] = createBaseVNode("th", { class: "num" }, "复核对数", -1)),
-					_cache[7] || (_cache[7] = createBaseVNode("th", { class: "num" }, "一致", -1)),
+				unref(audit).data && (unref(audit).data.missing_panels || unref(audit).data.unnumbered_room_panels) ? (openBlock(), createElementBlock("p", _hoisted_9$2, [
+					_cache[6] || (_cache[6] = createTextVNode(" 房间模型：", -1)),
+					unref(audit).data.missing_panels ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
+						createTextVNode(toDisplayString(unref(audit).data.missing_panels) + " 块面板没有可用几何（不闭合或生成失败）", 1),
+						unref(audit).data.missing_panel_ids && unref(audit).data.missing_panel_ids.length ? (openBlock(), createElementBlock("span", _hoisted_10$2, "（" + toDisplayString(unref(audit).data.missing_panel_ids.join("、")) + "）", 1)) : createCommentVNode("", true),
+						_cache[5] || (_cache[5] = createTextVNode("，挂在上面的构件归「房间模型生成失败」", -1))
+					], 64)) : createCommentVNode("", true),
+					unref(audit).data.missing_panels && unref(audit).data.unnumbered_room_panels ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode("；")], 64)) : createCommentVNode("", true),
+					unref(audit).data.unnumbered_room_panels ? (openBlock(), createElementBlock(Fragment, { key: 2 }, [createTextVNode(toDisplayString(unref(audit).data.unnumbered_room_panels) + " 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」", 1)], 64)) : createCommentVNode("", true)
+				])) : createCommentVNode("", true),
+				unref(audit).dbRows.length && unref(audit).hasElements ? (openBlock(), createElementBlock("div", _hoisted_11$2, [createBaseVNode("table", _hoisted_12$2, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[7] || (_cache[7] = createBaseVNode("th", null, "库", -1)),
+					_cache[8] || (_cache[8] = createBaseVNode("th", {
+						class: "num",
+						"data-tip": "已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的"
+					}, "单元", -1)),
+					_cache[9] || (_cache[9] = createBaseVNode("th", { class: "num" }, "构件", -1)),
+					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(ELEMENT_CLASSES), (c) => {
+						return openBlock(), createElementBlock("th", {
+							key: c.key,
+							class: "num",
+							"data-tip": c.tip
+						}, toDisplayString(c.label), 9, _hoisted_13$2);
+					}), 128)),
+					_cache[10] || (_cache[10] = createBaseVNode("th", null, "复核时刻", -1)),
+					_cache[11] || (_cache[11] = createBaseVNode("th", null, null, -1))
+				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).dbRows, (r) => {
+					return openBlock(), createElementBlock("tr", {
+						key: r.dbnum,
+						class: normalizeClass({ selected: r.dbnum === unref(audit).selected }),
+						"data-tip": "点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类",
+						onClick: ($event) => unref(audit).select(r.dbnum)
+					}, [
+						createBaseVNode("td", _hoisted_15$2, toDisplayString(r.dbnum), 1),
+						createBaseVNode("td", _hoisted_16$2, toDisplayString(r.rootsText), 1),
+						createBaseVNode("td", _hoisted_17$2, [createTextVNode(toDisplayString(r.elements), 1), r.storedUnchecked ? (openBlock(), createElementBlock("span", {
+							key: 0,
+							class: "cell-muted",
+							"data-tip": r.storedUnchecked + " 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」"
+						}, " *", 8, _hoisted_18$2)) : createCommentVNode("", true)]),
+						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(ELEMENT_CLASSES), (c) => {
+							return openBlock(), createElementBlock("td", {
+								key: c.key,
+								class: normalizeClass(["num", { "cell-muted": !r.classes[c.key] }])
+							}, [r.classes[c.key] && c.key !== "correct" ? (openBlock(), createElementBlock("button", {
+								key: 0,
+								type: "button",
+								class: "link-btn room-audit-pick",
+								onClick: withModifiers(($event) => pick(r.dbnum, c.key), ["stop"])
+							}, toDisplayString(r.classes[c.key]), 9, _hoisted_19$2)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(r.classes[c.key]), 1)], 64))], 2);
+						}), 128)),
+						createBaseVNode("td", _hoisted_20$2, toDisplayString(r.at), 1),
+						createBaseVNode("td", null, [createBaseVNode("button", {
+							type: "button",
+							class: "btn-sm",
+							disabled: !unref(audit).head.canRun || unref(audit).busy,
+							"data-tip": "把这个库库上全部生成根都复核一遍（重启前发布的也在内）",
+							onClick: withModifiers(($event) => unref(audit).runDbnum(r.dbnum), ["stop"])
+						}, "复核整库", 8, _hoisted_21$2)])
+					], 10, _hoisted_14$2);
+				}), 128))])])])) : unref(audit).dbRows.length ? (openBlock(), createElementBlock("div", _hoisted_22$2, [createBaseVNode("table", _hoisted_23$2, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[12] || (_cache[12] = createBaseVNode("th", null, "库", -1)),
+					_cache[13] || (_cache[13] = createBaseVNode("th", { class: "num" }, "复核对数", -1)),
+					_cache[14] || (_cache[14] = createBaseVNode("th", { class: "num" }, "一致", -1)),
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
 						return openBlock(), createElementBlock("th", {
 							key: c.key,
 							class: "num",
 							"data-tip": c.tip
-						}, toDisplayString(c.label), 9, _hoisted_11$2);
+						}, toDisplayString(c.label), 9, _hoisted_24$2);
 					}), 128)),
-					_cache[8] || (_cache[8] = createBaseVNode("th", {
+					_cache[15] || (_cache[15] = createBaseVNode("th", {
 						class: "num",
 						"data-tip": "读不出网格、包围盒不可用等，这几件没复核"
 					}, "复核失败", -1)),
-					_cache[9] || (_cache[9] = createBaseVNode("th", null, "复核时刻", -1)),
-					_cache[10] || (_cache[10] = createBaseVNode("th", null, null, -1))
+					_cache[16] || (_cache[16] = createBaseVNode("th", null, "复核时刻", -1)),
+					_cache[17] || (_cache[17] = createBaseVNode("th", null, null, -1))
 				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).dbRows, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: r.dbnum,
@@ -61644,9 +62013,9 @@ var RoomAuditPanel_default = defineComponent({
 						"data-tip": "点一下只看这个库的问题，再点一下回到全部库",
 						onClick: ($event) => unref(audit).select(r.dbnum)
 					}, [
-						createBaseVNode("td", _hoisted_13$2, toDisplayString(r.dbnum), 1),
-						createBaseVNode("td", _hoisted_14$2, toDisplayString(r.pairs), 1),
-						createBaseVNode("td", _hoisted_15$2, toDisplayString(r.agree), 1),
+						createBaseVNode("td", _hoisted_26$2, toDisplayString(r.dbnum), 1),
+						createBaseVNode("td", _hoisted_27$2, toDisplayString(r.pairs), 1),
+						createBaseVNode("td", _hoisted_28$2, toDisplayString(r.agree), 1),
 						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
 							return openBlock(), createElementBlock("td", {
 								key: c.key,
@@ -61654,19 +62023,30 @@ var RoomAuditPanel_default = defineComponent({
 							}, toDisplayString(r.counts[c.key]), 3);
 						}), 128)),
 						createBaseVNode("td", { class: normalizeClass(["num", { "cell-muted": !r.failures }]) }, toDisplayString(r.failures), 3),
-						createBaseVNode("td", _hoisted_16$2, toDisplayString(r.at), 1),
+						createBaseVNode("td", _hoisted_29$2, toDisplayString(r.at), 1),
 						createBaseVNode("td", null, [createBaseVNode("button", {
 							type: "button",
 							class: "btn-sm",
 							disabled: !unref(audit).head.canRun || unref(audit).busy,
 							onClick: withModifiers(($event) => unref(audit).runDbnum(r.dbnum), ["stop"])
-						}, "复核整库", 8, _hoisted_17$2)])
-					], 10, _hoisted_12$2);
+						}, "复核整库", 8, _hoisted_30$2)])
+					], 10, _hoisted_25$2);
 				}), 128))])])])) : createCommentVNode("", true),
-				unref(audit).dbRows.length ? (openBlock(), createElementBlock(Fragment, { key: 2 }, [createBaseVNode("div", _hoisted_18$2, [
-					createBaseVNode("span", _hoisted_19$2, toDisplayString(unref(audit).selected == null ? "全部库" : "库 " + unref(audit).selected) + "的问题 " + toDisplayString(unref(audit).problems.length) + " 条（每库最多列 500 条）", 1),
+				unref(audit).dbRows.length ? (openBlock(), createElementBlock(Fragment, { key: 4 }, [createBaseVNode("div", _hoisted_31$2, [
+					unref(audit).hasElements ? (openBlock(), createElementBlock("div", _hoisted_32$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_VIEWS), (v) => {
+						return openBlock(), createElementBlock("button", {
+							key: v.key,
+							type: "button",
+							class: normalizeClass(["seg-btn", { active: unref(audit).curView === v.key }]),
+							role: "tab",
+							"aria-selected": unref(audit).curView === v.key,
+							"data-tip": v.tip,
+							onClick: ($event) => unref(audit).setView(v.key)
+						}, toDisplayString(v.label), 11, _hoisted_33$2);
+					}), 128))])) : createCommentVNode("", true),
+					createBaseVNode("span", _hoisted_34$1, toDisplayString(unref(audit).selected == null ? "全部库" : "库 " + unref(audit).selected) + " · " + toDisplayString(unref(audit).shown) + " 行（每库最多列 500 条）", 1),
 					unref(audit).selected != null ? (openBlock(), createElementBlock("button", {
-						key: 0,
+						key: 1,
 						id: "room-audit-all",
 						type: "button",
 						class: "link-btn",
@@ -61677,25 +62057,95 @@ var RoomAuditPanel_default = defineComponent({
 						"aria-label": "按类别筛",
 						value: unref(audit).cls,
 						onChange: onClass
-					}, [
-						_cache[11] || (_cache[11] = createBaseVNode("option", { value: "" }, "全部类别", -1)),
-						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
-							return openBlock(), createElementBlock("option", {
-								key: c.key,
-								value: c.key
-							}, toDisplayString(c.label), 9, _hoisted_21$2);
-						}), 128)),
-						_cache[12] || (_cache[12] = createBaseVNode("option", { value: "failure" }, "复核失败", -1))
-					], 40, _hoisted_20$2),
+					}, [_cache[19] || (_cache[19] = createBaseVNode("option", { value: "" }, "全部类别", -1)), unref(audit).curView === "pairs" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
+						return openBlock(), createElementBlock("option", {
+							key: c.key,
+							value: c.key
+						}, toDisplayString(c.label), 9, _hoisted_36$1);
+					}), 128)), _cache[18] || (_cache[18] = createBaseVNode("option", { value: "failure" }, "复核失败", -1))], 64)) : (openBlock(true), createElementBlock(Fragment, { key: 1 }, renderList(unref(PROBLEM_CLASSES), (c) => {
+						return openBlock(), createElementBlock("option", {
+							key: c.key,
+							value: c.key
+						}, toDisplayString(c.label), 9, _hoisted_37$1);
+					}), 128))], 40, _hoisted_35$1),
+					unref(audit).curView === "units" ? (openBlock(), createElementBlock("label", _hoisted_38$1, [createBaseVNode("input", {
+						id: "room-audit-show-all",
+						type: "checkbox",
+						checked: unref(audit).showAll,
+						onChange: onShowAll
+					}, null, 40, _hoisted_39$1), _cache[20] || (_cache[20] = createBaseVNode("span", null, "含全部正确的单元", -1))])) : createCommentVNode("", true),
 					createBaseVNode("button", {
 						id: "room-audit-export",
 						type: "button",
 						class: "btn-sm",
-						disabled: !unref(audit).problems.length,
+						disabled: !unref(audit).shown,
 						"data-tip": "把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开",
 						onClick: _cache[2] || (_cache[2] = ($event) => unref(audit).exportCsv())
-					}, "导出 CSV", 8, _hoisted_22$2)
-				]), createBaseVNode("div", _hoisted_23$2, [createBaseVNode("table", _hoisted_24$2, [_cache[14] || (_cache[14] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					}, "导出 CSV", 8, _hoisted_40$1)
+				]), unref(audit).curView === "elements" ? (openBlock(), createElementBlock("div", _hoisted_41$1, [createBaseVNode("table", _hoisted_42$1, [_cache[22] || (_cache[22] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					createBaseVNode("th", null, "库"),
+					createBaseVNode("th", null, "构件"),
+					createBaseVNode("th", null, "最小交付单元"),
+					createBaseVNode("th", null, "类别"),
+					createBaseVNode("th", null, "房间号"),
+					createBaseVNode("th", null, "说明")
+				])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).elementRows, (p, i) => {
+					return openBlock(), createElementBlock("tr", { key: i }, [
+						createBaseVNode("td", _hoisted_43$1, toDisplayString(p.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_44$1, toDisplayString(p.element), 1)]),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.unit), 1), createBaseVNode("div", _hoisted_45$1, toDisplayString(p.root), 1)]),
+						createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_46$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_47$1, toDisplayString(p.rooms), 1),
+						createBaseVNode("td", null, toDisplayString(p.detail), 1)
+					]);
+				}), 128)), !unref(audit).elementRows.length ? (openBlock(), createElementBlock("tr", _hoisted_48$1, [..._cache[21] || (_cache[21] = [createBaseVNode("td", {
+					colspan: "6",
+					class: "empty-cell"
+				}, "没有问题", -1)])])) : createCommentVNode("", true)])])])) : unref(audit).curView === "units" ? (openBlock(), createElementBlock("div", _hoisted_49$1, [createBaseVNode("table", _hoisted_50$1, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[23] || (_cache[23] = createBaseVNode("th", null, "库", -1)),
+					_cache[24] || (_cache[24] = createBaseVNode("th", null, "最小交付单元", -1)),
+					_cache[25] || (_cache[25] = createBaseVNode("th", { class: "num" }, "构件", -1)),
+					_cache[26] || (_cache[26] = createBaseVNode("th", null, "最差类", -1)),
+					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(PROBLEM_CLASSES), (c) => {
+						return openBlock(), createElementBlock("th", {
+							key: c.key,
+							class: "num",
+							"data-tip": c.tip
+						}, toDisplayString(c.label), 9, _hoisted_51$1);
+					}), 128)),
+					_cache[27] || (_cache[27] = createBaseVNode("th", null, "复核时刻", -1))
+				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).unitRows, (u) => {
+					return openBlock(), createElementBlock(Fragment, { key: u.dbnum + ":" + u.root }, [createBaseVNode("tr", {
+						class: normalizeClass(["room-audit-unit", { selected: unref(audit).expanded === u.root }]),
+						"data-tip": "点一下展开这个单元的问题构件",
+						onClick: ($event) => unref(audit).toggleUnit(u.root)
+					}, [
+						createBaseVNode("td", _hoisted_53$1, toDisplayString(u.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(u.noun) + " " + toDisplayString(u.name || u.root), 1), u.name ? (openBlock(), createElementBlock("div", _hoisted_54$1, toDisplayString(u.root), 1)) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_55$1, toDisplayString(u.elements), 1),
+						createBaseVNode("td", { "data-tip": u.note || void 0 }, toDisplayString(u.worstLabel), 9, _hoisted_56$1),
+						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(PROBLEM_CLASSES), (c) => {
+							return openBlock(), createElementBlock("td", {
+								key: c.key,
+								class: normalizeClass(["num", { "cell-muted": !u.classes[c.key] }])
+							}, toDisplayString(u.classes[c.key]), 3);
+						}), 128)),
+						createBaseVNode("td", _hoisted_57$1, toDisplayString(u.at), 1)
+					], 10, _hoisted_52$1), unref(audit).expanded === u.root ? (openBlock(), createElementBlock("tr", _hoisted_58$1, [createBaseVNode("td", { colspan: 5 + unref(PROBLEM_CLASSES).length }, [u.note ? (openBlock(), createElementBlock("p", _hoisted_60$1, toDisplayString(u.note), 1)) : createCommentVNode("", true), createBaseVNode("table", _hoisted_61$1, [createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).expandedRows, (p, i) => {
+						return openBlock(), createElementBlock("tr", { key: i }, [
+							createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_62$1, toDisplayString(p.element), 1)]),
+							createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_63$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
+							createBaseVNode("td", _hoisted_64$1, toDisplayString(p.rooms), 1),
+							createBaseVNode("td", null, toDisplayString(p.detail), 1)
+						]);
+					}), 128)), !unref(audit).expandedRows.length ? (openBlock(), createElementBlock("tr", _hoisted_65$1, [..._cache[28] || (_cache[28] = [createBaseVNode("td", {
+						colspan: "4",
+						class: "empty-cell"
+					}, "这个单元没有列出的问题构件（全部正确，或超出每库 500 条的上限）", -1)])])) : createCommentVNode("", true)])])], 8, _hoisted_59$1)])) : createCommentVNode("", true)], 64);
+				}), 128)), !unref(audit).unitRows.length ? (openBlock(), createElementBlock("tr", _hoisted_66$1, [createBaseVNode("td", {
+					colspan: 5 + unref(PROBLEM_CLASSES).length,
+					class: "empty-cell"
+				}, toDisplayString(unref(audit).showAll ? "没有复核过的单元" : "没有有问题的单元"), 9, _hoisted_67$1)])) : createCommentVNode("", true)])])])) : (openBlock(), createElementBlock("div", _hoisted_68$1, [createBaseVNode("table", _hoisted_69$1, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "库"),
 					createBaseVNode("th", null, "构件"),
 					createBaseVNode("th", null, "房间号"),
@@ -61706,10 +62156,10 @@ var RoomAuditPanel_default = defineComponent({
 					createBaseVNode("th")
 				])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).problems, (p, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_25$2, toDisplayString(p.dbnum), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_26$2, toDisplayString(p.element), 1)]),
-						createBaseVNode("td", _hoisted_27$2, toDisplayString(p.room), 1),
-						createBaseVNode("td", _hoisted_28$2, toDisplayString(p.panel), 1),
+						createBaseVNode("td", _hoisted_70$1, toDisplayString(p.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_71$1, toDisplayString(p.element), 1)]),
+						createBaseVNode("td", _hoisted_72$1, toDisplayString(p.room), 1),
+						createBaseVNode("td", _hoisted_73$1, toDisplayString(p.panel), 1),
 						createBaseVNode("td", null, toDisplayString(p.clsLabel), 1),
 						createBaseVNode("td", null, toDisplayString(p.production), 1),
 						createBaseVNode("td", null, toDisplayString(p.oracle), 1),
@@ -61719,12 +62169,12 @@ var RoomAuditPanel_default = defineComponent({
 							disabled: !p.roomRefno,
 							"data-tip": p.roomRefno ? "在 plant-ui 房间树里打开房间 " + p.room + "（" + p.roomRefno + "）" : "这一行没有房间编号（复核失败，或后端版本较旧）",
 							onClick: ($event) => unref(rooms).openPlantUiRoom(p.roomRefno)
-						}, "plant-ui", 8, _hoisted_29$2)])
+						}, "plant-ui", 8, _hoisted_74$1)])
 					]);
-				}), 128)), !unref(audit).problems.length ? (openBlock(), createElementBlock("tr", _hoisted_30$2, [..._cache[13] || (_cache[13] = [createBaseVNode("td", {
+				}), 128)), !unref(audit).problems.length ? (openBlock(), createElementBlock("tr", _hoisted_75$1, [..._cache[29] || (_cache[29] = [createBaseVNode("td", {
 					colspan: "8",
 					class: "empty-cell"
-				}, "没有问题", -1)])])) : createCommentVNode("", true)])])])], 64)) : createCommentVNode("", true)
+				}, "没有问题", -1)])])) : createCommentVNode("", true)])])]))], 64)) : createCommentVNode("", true)
 			]);
 		};
 	}

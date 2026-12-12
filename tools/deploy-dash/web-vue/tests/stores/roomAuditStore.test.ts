@@ -1,7 +1,7 @@
 // roomAuditStore 的用例：「房间 · 计算复核」的一句话结论、每库计数、问题行筛选，以及开关和「复核整库」发出的请求。
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { auditBadge, auditCsv, auditDbRows, auditHead, auditProblemRows, useRoomAuditStore } from '../../src/stores/roomAuditStore';
+import { auditBadge, auditCsv, auditDbRows, auditElementCsv, auditElementRows, auditHead, auditProblemRows, auditUnitCsv, auditUnitRows, useRoomAuditStore } from '../../src/stores/roomAuditStore';
 
 type Data = Record<string, any>;
 const json = (body: unknown, status = 200) => ({ status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(body) });
@@ -137,5 +137,83 @@ describe('开关与「复核整库」发出的请求', () => {
     const s = useRoomAuditStore();
     await s.runDbnum(7997);
     expect(s.msg.startsWith('复核没有开始：')).toBe(true);
+  });
+});
+describe('构件七类与最小交付单元（新后端）', () => {
+  const db: Data = {
+    ...db7997,
+    roots: 3, expected_roots: 5, elements: 6, stored_unchecked_roots: 1,
+    classes: { room_model_failed: 1, element_model_missing: 0, wrong: 1, stale_edge: 1, undecidable: 0, no_room: 1, correct: 2 },
+    element_problems_total: 4,
+    element_problems: [
+      { root: '17/2', unit_noun: 'EQUI', unit_name: '/E-1', element: '17_5', label: '/E-1 BOX', class: 'no_room', sub: 'outside', room_nums: [], detail: '不在任何有号房间的面板内' },
+      { root: '17/1', unit_noun: 'BRAN', unit_name: '/P/B1', element: '17_1', label: '/P-1', class: 'wrong', sub: 'false_negative', room_nums: [], detail: '面板 20_1（房间 A101）' },
+      { root: '17/1', unit_noun: 'BRAN', unit_name: '', element: '17_2', label: '/P-2', class: 'room_model_failed', sub: null, room_nums: ['A101'], detail: '库里挂在坏面板 20_9 上' },
+      { root: '17/3', element: '17_7', label: '/P-7', class: 'stale_edge', sub: null, room_nums: ['A102'], detail: '库里存的面板 20_1；按当前房间模型应为 20_2' }
+    ],
+    units: [
+      { root: '17/1', noun: 'BRAN', name: '/P/B1', elements: 3, classes: { room_model_failed: 1, wrong: 1, correct: 1 }, worst: 'room_model_failed', audited_at_ms: 0, note: null },
+      { root: '17/2', noun: 'EQUI', name: '/E-1', elements: 1, classes: { no_room: 1 }, worst: 'no_room', audited_at_ms: 0, note: null },
+      { root: '17/4', noun: 'HANG', name: '/H-1', elements: 1, classes: { correct: 1 }, worst: 'correct', audited_at_ms: 0, note: null },
+      { root: '17/3', noun: '', name: '', elements: 1, classes: { stale_edge: 1 }, worst: 'stale_edge', audited_at_ms: 0, note: null }
+    ]
+  };
+  const data = (more?: Data) => okData({ problems: 4, dbnums: [db], ...more });
+
+  it('每库一行带七类计数、「已复核 / 应复核」根数和没查库边的根数；老后端没有构件数', () => {
+    const [r] = auditDbRows(data());
+    expect([r.elements, r.rootsText, r.storedUnchecked, r.classes.room_model_failed, r.classes.no_room, r.classes.correct].join(',')).toBe('6,3 / 5,1,1,1,2');
+    expect([auditDbRows(okData())[0].elements, auditDbRows(okData())[0].rootsText].join(',')).toBe(',3');
+  });
+  it('构件行按类的先后排，可按类筛、按单元筛；单元没名字时显示 refno', () => {
+    const rows = auditElementRows(data(), null, '');
+    expect(rows.map((r) => r.clsLabel).join(',')).toBe('房间模型生成失败,计算错误,库里的边过期,房间号缺失');
+    expect([rows[0].unit, rows[1].unit, rows[1].sub, rows[3].sub, rows[0].rooms, rows[1].rooms].join('|')).toBe('BRAN 17/1|BRAN /P/B1|漏判|不在房间内|A101|—');
+    expect(auditElementRows(data(), 7997, 'stale_edge').map((r) => r.element).join()).toBe('17_7');
+    expect(auditElementRows(data(), null, '', '17/1').map((r) => r.element).join()).toBe('17_2,17_1');
+  });
+  it('单元行：最差类排前面，默认不列全部正确的单元，勾上才列；按类筛只要含这一类的', () => {
+    expect(auditUnitRows(data(), null, '', false).map((u) => u.root).join()).toBe('17/1,17/3,17/2');
+    expect(auditUnitRows(data(), null, '', true).map((u) => `${u.root}:${u.worstLabel}`).join()).toBe('17/1:房间模型生成失败,17/3:库里的边过期,17/2:房间号缺失,17/4:计算正确');
+    expect(auditUnitRows(data(), null, 'wrong', false).map((u) => u.root).join()).toBe('17/1');
+  });
+  it('一句话结论按构件说，只有房间号缺失时是黄；角标按六类问题数', () => {
+    const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, classes: { no_room: 1, correct: 5 } }] });
+    expect([auditHead(data()).text, auditHead(data()).tone, auditHead(onlyNoRoom).text, auditHead(onlyNoRoom).tone].join('|'))
+      .toBe('复核发现 4 个构件有问题（其中房间号缺失 1 个）|bad|复核发现 1 个构件有问题，都是房间号缺失|warn');
+    const b = auditBadge(data());
+    expect([b && b.text, b && b.tip].join('|')).toBe('复核问题 4|房间计算复核：房间模型生成失败 1、计算错误 1、库里的边过期 1、房间号缺失 1。点一下到房间页看明细');
+    expect(auditBadge(data({ dbnums: [{ ...db, classes: { correct: 6 } }] }))).toBe(null);
+  });
+  it('CSV：构件与单元两种表头', () => {
+    const el = auditElementCsv(auditElementRows(data(), null, '')).split('\r\n');
+    const un = auditUnitCsv(auditUnitRows(data(), null, '', false)).split('\r\n');
+    expect([el[0].slice(1), el[1], un[0].slice(1), un[1]].join('\n')).toBe([
+      '库,最小交付单元,单元编号,类别,子类,构件,构件编号,房间号,说明',
+      '7997,BRAN 17/1,17/1,房间模型生成失败,,/P-2,17_2,A101,库里挂在坏面板 20_9 上',
+      '库,单元编号,类型,名字,构件数,最差类,房间模型生成失败,构件模型缺失,计算错误,库里的边过期,判不了,房间号缺失,计算正确,复核时刻,说明',
+      '7997,17/1,BRAN,/P/B1,3,房间模型生成失败,1,0,1,0,0,0,1,—,'
+    ].join('\n'));
+  });
+  it('store：默认按构件；换视图清掉类别和展开；展开单元列出它的问题构件；老后端只有面板对', async () => {
+    answer = () => json(data());
+    const s = useRoomAuditStore();
+    await s.load();
+    const seen: (string | number)[] = [s.curView, s.shown];
+    s.setClass('wrong');
+    seen.push(s.shown);
+    s.setView('units');
+    seen.push(s.curView + ':' + s.cls, s.shown);
+    s.toggleUnit('17/1');
+    seen.push(s.expandedRows.length);
+    s.showAll = true;
+    seen.push(s.shown);
+    s.setView('pairs');
+    seen.push(s.expanded, s.shown);
+    expect(seen.join(',')).toBe('elements,4,1,units:,3,2,4,,4');
+    answer = () => json(okData());
+    await s.load();
+    s.setView('elements');
+    expect(s.curView).toBe('pairs');
   });
 });
