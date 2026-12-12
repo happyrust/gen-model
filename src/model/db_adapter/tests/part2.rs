@@ -1873,3 +1873,14 @@ async fn bracketed_roots_deletion_matches_per_root_deletion_across_all_tables() 
     assert!(dump_a[6].contains("7997_99") && !dump_a[6].contains("7997_11"));
     assert!(dump_a[7].contains("7997_99") && !dump_a[7].contains("7997_10"));
 }
+
+/// 一批根在库上一行都没有时，`$slice_infos` 是空数组：`array::clump([], n)` 不许让整笔事务失败。
+#[tokio::test]
+async fn a_slice_delete_over_roots_with_no_rows_runs_cleanly() {
+    let db = surreal_mem().await;
+    db.query(render_slice_delete(&[1]))
+        .await
+        .expect("send slice delete")
+        .check()
+        .expect("slice delete with empty $slice_infos");
+}

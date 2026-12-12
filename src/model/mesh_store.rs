@@ -378,7 +378,7 @@ const MESH_WRITER_THREADS: usize = 4;
 
 /// 交给写盘池的一份 `.mesh`：[`await_mesh_tickets`] 等到它可以被引用了才放行——盘上已有的，等写盘池
 /// 校验（或修复）完；盘上没有的新网格，等它进了 [`mesh_journal`](crate::model::mesh_journal) 的组提交，
-/// 单文件由写盘池随后照常写好（在途期间进程内的读取方从 [`pending_mesh`] 取）。
+/// 并且写盘池已把单文件刷盘、发布到正式名。放行之后，库里引用的 id 在盘上一定有 `{id}.mesh`。
 /// 同一路径同一时刻只有一个写盘任务；后到的票据共享它的结果，领头的报实况，跟随的报 `Reused`。
 pub struct MeshTicket {
     completion: Arc<MeshCompletion>,
@@ -407,8 +407,9 @@ impl MeshTicket {
     fn wait(&self) -> anyhow::Result<MeshWrite> {
         if let Some(Journaled { journal, seq }) = &self.journaled {
             journal.wait_durable(*seq)?;
-            return Ok(if self.leader { MeshWrite::Written } else { MeshWrite::Reused });
         }
+        // 直接读目录的使用方（plant-ui 桌面端）没有 `pending_mesh` 兜底：库里一旦引用了这个 id，
+        // 盘上必须已经有 `{id}.mesh`，所以放行前也要等单文件发布。
         match self.completion.wait() {
             Ok(write) if self.leader => Ok(write),
             Ok(_) => Ok(MeshWrite::Reused),
@@ -484,8 +485,8 @@ pub fn read_mesh_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// 等到此刻在途的每一份写都把单文件发布了。流程收尾调用：之后盘上布局与逐文件同步写盘时一样完整，
-/// 直接读目录的使用方（plant-ui 桌面端）看到的就是全部网格。
+/// 等到此刻在途的每一份写都把单文件发布了。票据放行前已经各自等过，流程收尾的这一次通常没有可等的，
+/// 只兜住没经票据就派发的写。
 pub(crate) fn drain_mesh_writes() -> anyhow::Result<()> {
     let _probe = crate::bench_probe::span("mesh.drain");
     let pending: Vec<_> = mesh_writes_in_flight()
@@ -609,7 +610,7 @@ fn journal_new_mesh(path: &Path, mesh: &PlantMesh) -> Option<Journaled> {
     Some(Journaled { journal, seq })
 }
 
-/// 等票据全部落定：每份网格都已持久（盘上的单文件校验过，或新网格已进日志并刷盘），可以被提交引用。
+/// 等票据全部落定：每份网格的单文件都已在盘上（校验过，或新写、刷盘并发布），可以被提交引用。
 /// 任何一张失败就是整批失败。
 pub(crate) fn await_mesh_tickets<'a>(
     tickets: impl IntoIterator<Item = &'a MeshTicket>,
@@ -1750,7 +1751,8 @@ mod tests {
             15,
             "{writes:?}"
         );
-        // 放行时单文件可能还在写盘池里：读取方此刻就要能拿到它。
+        // 直接读盘、不走 `read_mesh_bytes` 兜底的读取方，放行时就要能读到。
+        std::fs::metadata(&path).unwrap();
         ensure_mesh_bits_equal(&read_mesh_file(&path).unwrap(), &mesh).unwrap();
         assert_eq!(read_mesh_bytes(&path).unwrap(), mesh.ser_to_bytes());
         drain_mesh_writes().unwrap();
@@ -1781,6 +1783,22 @@ mod tests {
         verify_mesh_file(&dir.path().join(&name), &mesh).unwrap();
         assert!(!segment.exists(), "重放完的段删掉");
         assert!(!dir.path().join("torn.mesh").exists(), "截断的尾巴从没被确认过，不重放");
+    }
+
+    #[test]
+    fn startup_recovery_replays_an_abandoned_segment_without_any_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mesh = box_mesh();
+        let name = format!("{}.mesh", baked_mesh_id(&mesh));
+        let bytes = mesh.ser_to_bytes();
+        let segment = crate::model::mesh_journal::write_abandoned_segment(
+            dir.path(),
+            &[(name.as_str(), bytes.as_slice())],
+            false,
+        );
+        crate::model::mesh_journal::recover_at_startup(dir.path());
+        verify_mesh_file(&dir.path().join(&name), &mesh).unwrap();
+        assert!(!segment.exists());
     }
 
     #[test]

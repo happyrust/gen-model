@@ -876,7 +876,7 @@ impl E3dModelService {
                 None,
             )
             .await?;
-        // 新网格凭日志放行，单文件由写盘池补齐；收尾前等齐，盘上布局对外完整。
+        // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
         // （切片消费端也走 `generate_refs`，所以 drain 只在这些外层入口上，不进每片的发布。）
         tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
         Ok(report)
@@ -991,7 +991,7 @@ impl E3dModelService {
                 }
             }
         }
-        // 新网格只等到进日志；单文件由写盘池随后补齐，调用方在写库也结束之后统一 drain。
+        // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
         slice.deliver(dbnum, source_sesno, &input, sink).await;
         Ok(())
     }
@@ -1135,7 +1135,7 @@ impl E3dModelService {
             Ok::<_, anyhow::Error>(())
         };
         futures::future::try_join(produce, freeze).await?;
-        // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
+        // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
         tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
         Ok(())
     }
@@ -1186,7 +1186,7 @@ impl E3dModelService {
         let (produced, consumed) = futures::future::join(produce, consume).await;
         let total = consumed?;
         produced?;
-        // 新网格凭日志放行，单文件由写盘池在写库期间补齐；收尾前等齐，盘上布局对外完整。
+        // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
         tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
         Ok(total)
     }
