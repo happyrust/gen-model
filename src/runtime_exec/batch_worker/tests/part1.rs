@@ -159,7 +159,7 @@ fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
         .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
         .expect("DESI durable barrier")
         .1
-        .split_once("// ── 写入标记的兜底收口")
+        .split_once("// 最终任务回执的双水位判决")
         .expect("settlement boundary").0;
     let (barrier, closing) = tail
         .split_once("registry.set_stage(&job.task_id, \"task_end\")")
@@ -198,7 +198,7 @@ fn the_durable_barrier_is_outside_the_catch_up_gate_and_the_stamp_is_inside() {
         .split_once("async fn execute_frozen_batch(")
         .expect("execute_frozen_batch exists")
         .1
-        .split_once("// ── 写入标记的兜底收口")
+        .split_once("// 最终任务回执的双水位判决")
         .expect("W1 marker").0;
     let (before_barrier, from_barrier) = body
         .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
@@ -217,22 +217,6 @@ fn the_durable_barrier_is_outside_the_catch_up_gate_and_the_stamp_is_inside() {
     assert!(stamp.contains("model_outcome = Some("), "盖水位的结论只在追平那一窗算: {stamp}");
     assert!(!stamp.contains("await_units_durable("), "追平门里不再有第二道栅栏: {stamp}");
     assert_eq!(body.matches("await_units_durable(").count(), 1, "整个执行体只有一道栅栏: {body}");
-}
-
-#[test]
-fn commit_task_end_is_called_once_per_task() {
-    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn execute_frozen_batch(", "async fn execute_model_only_body(");
-    let (before, fallback) = body
-        .split_once("// ── 写入标记的兜底收口")
-        .expect("W1 marker");
-    assert_eq!(before.matches("commit_task_end_on(").count(), 1, "收尾之前恰一处写点: {before}");
-    assert_eq!(fallback.matches("commit_task_end_on(").count(), 1, "兜底恰一处: {fallback}");
-    assert!(fallback.contains("if !write_marker_closed"), "兜底只在收尾那一笔没落时才走: {fallback}");
-    let mid_task = before
-        .split_once("registry.set_stage(&job.task_id, \"task_end\")")
-        .expect("task_end stage").0;
-    assert_eq!(mid_task.matches("commit_task_end_on(").count(), 0, "收尾这一笔恒宣告写完，task_end 阶段之前不许有写点: {mid_task}");
 }
 
 /// ADR-076 D5：`model_sesno` 只有任务一个写者——write-behind 与适配层都不再碰收尾事务。
@@ -867,7 +851,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     assert!(mark < body_call && mark < model_only, "标记必须早于任何执行体（第一笔写库）: {body}");
     let after_recovery_read = &body[recovery_read..mark];
     assert!(after_recovery_read.contains("return failed_window_result("), "恢复裁决失败必须早退，不许在半应用的库上再写一层: {after_recovery_read}");
-    assert_eq!(body.matches("commit_task_end_on(").count(), 2, "收口写点恰好两处（收尾 + 兜底），一个任务只写一次 task_end: {body}");
+    assert_eq!(body.matches("commit_task_end_on(").count(), 1, "主提交和兜底共用一个写入入口: {body}");
 }
 
 /// `Reinitialize` 恒 0。S 只许偏小不许偏大——偏小多删痕迹、重放补齐；偏大留下够不着的残留。
