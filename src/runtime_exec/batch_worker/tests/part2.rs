@@ -1331,7 +1331,7 @@ use crate::runtime_exec::task_end::{commit_task_end_on};
 fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "async fn execute_model_only_body(");
-    assert!(body.contains("let mut marker_left_writing = stopped_on_link_loss;"), "断库停下的批次一开始就有意留 writing");
+    assert!(body.contains("let completion = if stopped_on_link_loss {"));
     assert!(body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("), "先分走断库停下的批次，再收尾");
     let (stopped, rest) = body
         .split_once("if stopped_on_link_loss {")
@@ -1343,7 +1343,7 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
         .chain(closing.match_indices("dbnum_state::read_on(env.db, job.dbnum)"))
         .map(|(at, _)| at)
         .collect();
-    assert_eq!(calls.len(), 3, "收尾一笔、兜底、判决读各一处: {closing}");
+    assert_eq!(calls.len(), 2, "主提交与兜底共用写入口，另有判决读: {closing}");
     for at in calls {
         let wrapper = closing[..at].rfind("on_link(").expect("这一笔包在 on_link 里");
         assert!(
@@ -1352,18 +1352,9 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
             &closing[wrapper..at]
         );
     }
-    let lost_arm = pin_slice(&closing, "Err(error) if crate::sul_db_link::is_link_lost(&error) =>", "Err(error) =>");
-    assert!(lost_arm.contains("marker_left_writing = true;"), "{lost_arm}");
-    assert!(lost_arm.contains("status_after_link_lost_task_end(result.status)"), "{lost_arm}");
-    let fallback = closing
-        .split_once("// ── 写入标记的兜底收口")
-        .expect("W1 marker").1;
-    let gate = fallback.split_once("commit_task_end_on(").expect("兜底那一笔").0;
-    assert!(gate.contains("if !write_marker_closed") && gate.contains("&& !marker_left_writing"), "有意留 writing 的不兜底: {gate}");
-    assert!(
-        fallback.contains("eq_ignore_ascii_case(\"DESI\") && !marker_left_writing"),
-        "有意留 writing 的不读判决: {fallback}"
-    );
+    assert!(stopped.contains("TaskCompletion::LinkLost"));
+    assert!(closing.contains("completion::finish("));
+    assert!(closing.contains("completion.can_read_verdict()"));
 }
 
 #[test]
@@ -1421,7 +1412,7 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
         .1;
     assert!(
         release.contains("cross_db_handoff::clear_pending_up_to_on(")
-            && release.contains("write_marker_closed")
+            && release.contains("completion.can_clear_handoff()")
             && release.contains("flush.as_ref().is_none_or(|f| f.all_acked())")
             && release.contains("handoff_units_settled_for_clear("),
         "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"

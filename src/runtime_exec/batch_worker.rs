@@ -31,6 +31,8 @@ use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 
+mod completion;
+use completion::TaskCompletion;
 mod runner;
 pub use crate::runtime_exec::increment_host::{BatchFailurePeek, ParkCause};
 pub use crate::runtime_exec::task_context::worker_liveness;
@@ -210,11 +212,6 @@ pub(crate) async fn execute_frozen_batch(
             )
         };
     let round_complete = work_round_complete;
-    // 写入标记收没收（ADR-072 W1「有 writing 必有出路」）。下面收尾那一笔落地就是它收的；
-    let mut write_marker_closed = initialization_closed_task;
-    // 有意留 writing（断库停下，或收尾那一笔断库没发出去）：兜底那一笔也不发。
-    let mut marker_left_writing = stopped_on_link_loss;
-
     // 模型收尾（ADR-076 D2 / D5 / D6；增量路计划 D1–D3）：本任务单元清单里的根**全部拿到 durable
     // write-behind，栅栏立刻放行，两档走同一段代码。刷不进去有预算（[`DURABLE_FLUSH_BUDGET`]）：
     // Partial、水位不盖。任务只等，不替 worker 写（第二个写者在热库上实测撞冲突）。只有 DESI 才有模型可收。
@@ -315,16 +312,18 @@ pub(crate) async fn execute_frozen_batch(
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
     // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
     let link = crate::sul_db_link::LinkHandle::process();
-    if stopped_on_link_loss {
+    let completion = if stopped_on_link_loss {
         registry.set_stage(&job.task_id, "task_end");
         let why = result
             .batch
             .as_ref()
             .and_then(|batch| batch.message.clone())
             .unwrap_or_else(|| format!("dbnum={} 初始化断库停下", job.dbnum));
-        result
-            .warnings
-            .push(format!("收尾那一笔不发，写入标记留 writing：{why}"));
+        result.warnings.push(format!(
+            "收尾那一笔不发，写入标记留 writing。{}。{why}",
+            completion::RECOVERY_NOTE
+        ));
+        TaskCompletion::LinkLost
     } else if !initialization_closed_task {
         registry.set_stage(&job.task_id, "task_end");
         // ADR-092 D1：本任务的模型左端——窗口批取 `execute_one_dbnum` 随批次带回的计划
@@ -334,94 +333,35 @@ pub(crate) async fn execute_frozen_batch(
             .as_ref()
             .and_then(|batch| batch.model_base_sesno)
             .or(job.model_start_sesno);
-        match crate::sul_db_link::on_link(
-            &link,
-            &format!("dbnum={} 收尾那一笔", job.dbnum),
-            crate::runtime_exec::task_end::commit_task_end_on(
-                env.db,
-                &aios_increment::task_end::TaskEnd {
-                    dbnum: job.dbnum,
-                    target_sesno: file_latest_sesno,
-                    data: None,
-                    target_time: end_time,
-                    model: model_outcome,
-                    model_base_sesno,
-                },
-            ),
+        let task_link = &link;
+        completion::finish(
+            aios_increment::task_end::TaskEnd {
+                dbnum: job.dbnum,
+                target_sesno: file_latest_sesno,
+                data: None,
+                target_time: end_time,
+                model: model_outcome,
+                model_base_sesno,
+            },
+            &mut result.status,
+            &mut result.warnings,
+            |end, step| async move {
+                crate::sul_db_link::on_link(
+                    task_link,
+                    &format!("dbnum={} {step}", end.dbnum),
+                    crate::runtime_exec::task_end::commit_task_end_on(env.db, &end),
+                )
+                .await
+            },
         )
         .await
-        {
-            Ok(receipt) => {
-                write_marker_closed = true;
-                if receipt.blocked_by_data {
-                    result.warnings.push(format!(
-                        "模型水位被数据水位闸挡下（applied_sesno < {file_latest_sesno}），这一版 model_sesno 未盖 dbnum={}",
-                        job.dbnum
-                    ));
-                }
-                // ADR-092 D3：模型左端越过库上模型水位时拒绝盖章——数据水位照盖，
-                if receipt.model_watermark_discontinuous {
-                    result.status = ManualUpdateStatus::Partial;
-                    result.warnings.push(format!(
-                        "model_watermark_discontinuous：任务模型左端 {model_base_sesno:?} \
-                         越过库上 model_sesno={:?}，模型水位与落款未盖 dbnum={}",
-                        receipt.model_sesno, job.dbnum
-                    ));
-                }
-            }
-            Err(error) if crate::sul_db_link::is_link_lost(&error) => {
-                marker_left_writing = true;
-                result.status = status_after_link_lost_task_end(result.status);
-                result.warnings.push(format!(
-                    "任务收尾那一笔没发出去，写入标记留 writing（下一次开工整库重来） dbnum={}: {error:#}",
-                    job.dbnum
-                ));
-            }
-            Err(error) => {
-                result.status = ManualUpdateStatus::Partial;
-                result.warnings.push(format!(
-                    "任务收尾那一笔未落（模型水位随之未盖） dbnum={}: {error:#}",
-                    job.dbnum
-                ));
-            }
-        }
-    }
-
-    // ── 写入标记的兜底收口（ADR-072 W1）────────────────────────────────────────────
-    // 走到这里本任务就不会再写库了，无论它成、败还是 Partial：`finished` 说的是「本任务的
-    // （`model` 为 None → 水位那一句只前进 `state_revision`）。
-    if !write_marker_closed
-        && !marker_left_writing
-        && let Err(error) = crate::sul_db_link::on_link(
-            &link,
-            &format!("dbnum={} 写入标记兜底", job.dbnum),
-            crate::runtime_exec::task_end::commit_task_end_on(
-                env.db,
-                &aios_increment::task_end::TaskEnd {
-                    dbnum: job.dbnum,
-                    target_sesno: file_latest_sesno,
-                    data: None,
-                    target_time: None,
-                    model: None,
-                    model_base_sesno: None,
-                },
-            ),
-        )
-        .await
-    {
-        result.status = if crate::sul_db_link::is_link_lost(&error) {
-            status_after_link_lost_task_end(result.status)
-        } else {
-            ManualUpdateStatus::Partial
-        };
-        result.warnings.push(format!(
-            "写入标记未收口 dbnum={}（下一次启动会把这个库退回水位 {write_start_sesno} 重跑）: {error:#}",
-            job.dbnum
-        ));
-    }
+    } else {
+        // 初始化已在双写道汇合处提交水位和标记（ADR-077）。
+        TaskCompletion::Committed
+    };
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
-    if job.db_type.eq_ignore_ascii_case("DESI") && !marker_left_writing {
+    if job.db_type.eq_ignore_ascii_case("DESI") && completion.can_read_verdict() {
         match crate::sul_db_link::on_link(
             &link,
             &format!("dbnum={} 双水位判决读", job.dbnum),
@@ -461,8 +401,7 @@ pub(crate) async fn execute_frozen_batch(
     }
     drop(_task_in_flight);
     if let Some(consumed_generation) = result.consumed_handoff_generation
-        && write_marker_closed
-        && !marker_left_writing
+        && completion.can_clear_handoff()
         && flush.as_ref().is_none_or(|f| f.all_acked())
         && handoff_units_settled_for_clear(
             result.status,
