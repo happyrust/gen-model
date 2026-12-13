@@ -34,7 +34,7 @@ use aios_database::model::window_root_plan::{PersistedRoot, WindowImpact, plan_w
 use aios_database::{spatial::rule_check::room::RoomSemantics, {room::edge_recompute::{RootScope, recompute_dbnum_room_edges}, room::model::{
         ElementRoomHistory, MemoryRoomCalculator, RoomMember, RoomPanelMap, RoomPanels,
         match_room_name_hd, render_unregistered_panel_statements,
-    }, room::predicate::{ AabbVerdict, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }, {model::db_adapter::{
+    }, room::predicate::{ AabbVerdict, ElementShape, center_distance, element_in_panel, membership_by_aabb, panel_tri_mesh, }, {model::db_adapter::{
         PersistMedium, PersistTarget, WriteMode, persist_root_on, persist_roots_batched,
         render_records, render_removals, render_tube_branch_resets,
     }, model::memory_store::{
@@ -388,7 +388,7 @@ fn compute_member_edges(
             AabbVerdict::Inside => true,
             AabbVerdict::Outside => false,
             AabbVerdict::NeedsPointCheck => {
-                element_in_panel(&tri, &component.aabb, || component.world_points.iter().copied())
+                element_in_panel(&tri, &component.aabb, || ElementShape::from_points(component.world_points.clone()))
             }
         };
         if belongs {
@@ -399,6 +399,8 @@ fn compute_member_edges(
                     refno: component.refno,
                     inside_count,
                     center_dist: center_distance(&panel.aabb, &component.aabb),
+                    relation: None,
+                    overlap_fraction: None,
                 },
             ));
         }
