@@ -454,7 +454,8 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}'
                 fi ;;
-            */api/v1/tasks\?*)
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/tasks\?state=failed*)
                 printf 'failed_tasks_hit\n' >>"$WORK/hist_calls"
                 HTTP_BODY='{"tasks":[{"task_id":"t-old-z","dbnum":7997,"finished_at":"2020-01-01T00:00:00Z","error":"old-z"},{"task_id":"t-old-8","dbnum":7997,"finished_at":"2020-01-01T08:00:00+08:00","error":"old-8"},{"task_id":"t-old-minus5","dbnum":7997,"finished_at":"2020-01-01T00:00:00-05:00","error":"old-m5"},{"task_id":"t-bad-ts","dbnum":7997,"finished_at":"not-a-timestamp","error":"bad-ts"}]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
@@ -517,7 +518,11 @@ OUT=$( (
                     HTTP_BODY='{"task_id":"t-same","state":"queued"}'
                 fi ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
-            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}'
+                # Queue snapshots no longer include the task once it is succeeded.
+                if (( $(cat "$WORK/blk_polls") >= 3 )); then
+                    HTTP_BODY=$(printf '%s' "$HTTP_BODY" | "$JQ" -c '.rows |= map(select(.task_id != "t-same"))')
+                fi ;;
             *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
@@ -534,7 +539,7 @@ contains 'cmd_init：前置阻塞输出 SYST 原因' 'SYST 解析失败' "$OUT"
 
 OUT=$( (
     sleep() { :; }
-    rm -f "$WORK/h1_polls"
+    rm -f "$WORK/h1_polls" "$WORK/h1_execute"
     printf '0\n' >"$WORK/h1_polls"
     http_get() {
         HTTP_STATUS=200; HTTP_ERROR=''
@@ -544,7 +549,7 @@ OUT=$( (
                 p=$(cat "$WORK/h1_polls")
                 p=$(( p + 1 ))
                 printf '%s\n' "$p" >"$WORK/h1_polls"
-                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8600,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"partial","model_source":"db"}]}' ;;
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"in_sync","model_source":"db"},{"dbnum":8600,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"lagging","model_source":"db"}]}' ;;
             */api/v1/tasks/t-ok)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}'; else HTTP_BODY='{"task_id":"t-ok","state":"running"}'; fi ;;
             */api/v1/tasks/t-part)
@@ -556,13 +561,15 @@ OUT=$( (
     }
     http_post() {
         HTTP_STATUS=200; HTTP_ERROR=''
-        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
+        printf '%s\n' "$2" >"$WORK/h1_execute"
+        HTTP_BODY='{"enqueued":[{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
         return 0
     }
     cmd_init false 7997 8600
 ) 2>&1 ); CODE=$?
 check 'cmd_init：H1 initialized=true 时仍等任务终态 partial 并返回 7' 7 "$CODE"
 contains 'cmd_init：H1 输出 partial 错误详情' '部分模型根失败' "$OUT"
+check 'cmd_init：H1 只入队初始化过但模型仍落后的设计库' '{"project":"AvevaMarineSample","dbnums":[8600]}' "$(cat "$WORK/h1_execute" 2>/dev/null || true)"
 
 OUT=$( (
     sleep() { :; }

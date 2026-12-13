@@ -2122,6 +2122,20 @@ show_init_issue_summary() {
     done
 }
 
+# initialized is the data watermark, not proof that a design library's model is complete.
+# The current backend reports in_sync for a settled DESI model. Non-design rows
+# can omit model_verdict; preserve the data-only and older backend fallback.
+init_dbnum_ready() {
+    local doc="$1" db="$2"
+    printf '%s' "$doc" | "$JQ" -e --argjson d "$db" '
+        any((.dbnums // [])[]; .dbnum == $d and .initialized == true and
+            (if ((.db_type // "") | ascii_upcase) == "DESI"
+             then .model_verdict == "in_sync"
+             else (.model_verdict // "in_sync") as $v | ($v == "in_sync" or $v == "ok")
+             end))
+    ' >/dev/null 2>&1
+}
+
 run_init() {
     local allow_degraded="$1"; shift
     local raw_dbs=("$@") dbs=() db
@@ -2148,7 +2162,7 @@ run_init() {
             record_init_issue "$db" 'preflight' '' '不在后端库列表中（当前 MDB 未包含或库文件缺失）'
             continue
         fi
-        if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
+        if ! init_dbnum_ready "$dbnums_doc" "$db"; then
             need+=("$db")
         else
             INIT_SUCCEEDED+=("$db")
@@ -2302,7 +2316,7 @@ run_init() {
                         miss=$(( miss + 1 ))
                         set_task_miss "$db" "$miss"
                         if (( miss >= 5 )); then
-                            if [[ -n "$cur_doc" && "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                            if [[ -n "$cur_doc" ]] && init_dbnum_ready "$cur_doc" "$db"; then
                                 INIT_SUCCEEDED+=("$db")
                                 done_in_run=$(( done_in_run + 1 ))
                                 newly_done+="$db "
@@ -2351,7 +2365,7 @@ run_init() {
                 if [[ -n "$cur_doc" ]]; then
                     for db in "${no_tid[@]}"; do
                         [[ "$newly_failed" == *" $db "* ]] && continue
-                        if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                        if init_dbnum_ready "$cur_doc" "$db"; then
                             INIT_SUCCEEDED+=("$db")
                             done_in_run=$(( done_in_run + 1 ))
                             newly_done+="$db "
