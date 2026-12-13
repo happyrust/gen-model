@@ -163,6 +163,31 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
     assert_eq!(survivors, expected, "整片删之后只许剩下邻根、没有几何指针的属性面行、内容寻址的网格与它的本地盒，以及老行按摘要另键的盒 / 变换 / inst_info（老关系行本身必须走）");
 }
 
+/// `geo_relate` 按 `in` 分块读（[`GEO_RELATE_IN_CHUNK`] 一块）：一片跨好几块时每一块的边都要删到，邻根的边一条不碰。
+#[tokio::test]
+async fn slice_delete_reaches_geo_relate_rows_across_every_chunk() {
+    let db = surreal_mem().await;
+    let packed = packed_refno(RefNo::new(7997, 10));
+    let other = packed_refno(RefNo::new(7997, 20));
+    let count = GEO_RELATE_IN_CHUNK * 2 + 50;
+    let mut sql = String::from("INSERT INTO inst_geo [{id:inst_geo:mesh1}];\n");
+    for i in 0..=count {
+        let anc = if i == count { other } else { packed };
+        sql.push_str(&format!(
+            "INSERT INTO inst_info [{{id:inst_info:k{i},model_sesno:5}}];\n\
+             INSERT RELATION INTO geo_relate [{{id:geo_relate:[inst_info:k{i},inst_geo:mesh1],in:inst_info:k{i},out:inst_geo:mesh1}}];\n\
+             INSERT INTO inst_relate [{{id:inst_relate:k{i},in:pe:⟨7997_{}⟩,out:inst_info:k{i},anc:[{anc}],model_sesno:5}}];\n",
+            1000 + i
+        ));
+    }
+    db.query(sql).await.unwrap().check().unwrap();
+    db.query(publication_transaction(&render_slice_delete(&[packed]))).await.unwrap().check().unwrap();
+    let edges: Vec<String> = db
+        .query("SELECT VALUE <string>id FROM geo_relate;")
+        .await.unwrap().check().unwrap().take(0).unwrap();
+    assert_eq!(edges, vec![format!("geo_relate:[inst_info:k{count}, inst_geo:mesh1]")], "{count} 条片内的边分 3 块全删、邻根那条留下");
+}
+
 #[tokio::test]
 async fn slice_sources_include_legacy_geometry_rows_under_the_root() {
     let db = surreal_mem().await;
@@ -514,7 +539,10 @@ async fn slice_predicates_are_planned_through_ancestor_indexes() {
         predicated[1].contains("LET $slice_legacy_keys = SELECT VALUE record::id(id) FROM inst_relate"),
         "老行那一句也得走 anc 索引: {predicated:?}"
     );
-    assert!(predicated[3].contains("FROM geo_relate WHERE in IN $slice_infos"), "{predicated:?}");
+    assert!(
+        predicated[3].contains("array::clump($slice_infos, ") && predicated[3].contains("FROM geo_relate WHERE in IN $c"),
+        "geo_relate 按 in 分块走索引: {predicated:?}"
+    );
 }
 
 /// **分开读**各走各的索引再并——写成一条 `anc CONTAINS … OR in = $参数` 时优化器整条退回
@@ -1849,6 +1877,46 @@ fn room_stage_renders_carried_edges_and_recomputes_when_a_gate_fails() {
     let (none, _) = room_stage(&no_calculator, None);
     assert_eq!(none[0].room_source, RoomEdgeSource::NotComputed);
     assert!(none[0].room_statements.is_empty());
+}
+
+/// b5ee01dfa 把 `room_stage` 改成按根并行：同一组输入，并行与逐根串行算出的每根语句、边数、来源与根序逐字相同。
+#[test]
+fn room_stage_in_parallel_matches_a_serial_pass_root_by_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let calculator = room_calculator(dir.path());
+    let shares: Vec<RootShare> = (0..48u32)
+        .map(|i| {
+            let root = RefNo::new(24383, 1000 + i * 10);
+            let records = (0..(1 + i % 4))
+                .map(|j| {
+                    let lo = ((i * 37 + j * 113) % 2300) as f32 - 400.;
+                    room_record(RefNo::new(24383, 1000 + i * 10 + j + 1), lo, lo + 50.)
+                })
+                .collect::<Vec<_>>();
+            RootShare { root, records, receipt: None, point_sets: None, lines: None }
+        })
+        .collect();
+    let (parallel, parallel_failed) = room_stage(&shares, Some(&calculator));
+    let mut serial = Vec::new();
+    let mut serial_failed = Vec::new();
+    for share in &shares {
+        match room_stage_one(share, Some(&calculator)) {
+            Ok(live) => serial.push(live),
+            Err(failure) => serial_failed.push(failure),
+        }
+    }
+    assert_eq!(parallel_failed, serial_failed, "算不出来的根（跨面板却没 .mesh）及其次序与串行一致");
+    assert_eq!(parallel.len(), serial.len());
+    assert!(
+        !serial_failed.is_empty() && serial.iter().any(|s| s.room_edges > 0) && serial.iter().any(|s| s.room_edges == 0),
+        "夹具前提：成功在房间里、成功不在房间里、算不出来三种根都有"
+    );
+    for (p, s) in parallel.iter().zip(&serial) {
+        assert_eq!(p.share.root, s.share.root, "根序与串行一致");
+        assert_eq!(p.room_statements, s.room_statements, "根 {}", s.share.root);
+        assert_eq!(p.room_edges, s.room_edges);
+        assert_eq!(p.room_source, s.room_source);
+    }
 }
 
 /// 空 kv-mem 不预建 `pe` / `gen_root` / 属性表也必须能接住一根完整发布：

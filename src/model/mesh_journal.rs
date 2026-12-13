@@ -1,15 +1,15 @@
-//! 新网格的组提交日志：让“引用这份网格的提交可以放行”不再等逐文件的创建 + fsync + 改名。
+//! 新网格的组提交日志：单文件写到一半崩溃时，靠它在下次启动重放。
 //!
 //! 盘上布局 `{meshes_dir}/{id}.mesh` 是对外冻结的契约（plant-ui 桌面端 `meshes://` 直接 `std::fs::read`，
-//! 服务端按名取文件），所以单文件照写，只是挪出关键路径：
+//! 服务端按名取文件），所以单文件照写，并且票据放行前必须已经发布：
 //!
 //! 1. 盘上还没有的网格，序列化后追加进 `{meshes_dir}/.journal/` 下的当前段（内存缓冲，只是 memcpy）；
-//! 2. [`MeshJournal::wait_durable`] 做组提交：一次 write + fsync 覆盖到目前为止的全部追加，票据就此放行；
+//! 2. [`MeshJournal::wait_durable`] 做组提交：一次 write + fsync 覆盖到目前为止的全部追加；
 //! 3. 写盘池照旧用 `ensure_mesh_file` 把单文件写好、刷盘、发布（语义不变），每份完成后报回
-//!    [`MeshJournal::materialized`]；一段里的全部记录都展开、缓冲也已落段时，整段删掉。
+//!    [`MeshJournal::materialized`]，票据等到这一步才放行；一段里的全部记录都展开、缓冲也已落段时，整段删掉。
 //!
 //! 掉电或崩溃时，段里有、单文件还没展开的网格在下次打开同一目录时由 [`recover`] 重放。活着的进程
-//! 持有当前段的独占文件锁，别的进程重放时跳过它。
+//! 持有当前段的独占文件锁，别的进程重放时跳过它。进程启动时 [`recover_at_startup`] 主动重放一次。
 //!
 //! 2026-12-12 同盘微基准（19,071 × 5 KB）：一文件一 fsync 约 5.2 s，按段组提交 0.17 s。
 
@@ -190,18 +190,24 @@ impl MeshJournal {
 
 /// 这个网格目录的日志；进程内第一次打开时先重放残留的段。
 pub(crate) fn journal_for(mesh_dir: &Path) -> Arc<MeshJournal> {
-    static JOURNALS: OnceLock<DashMap<PathBuf, Arc<MeshJournal>>> = OnceLock::new();
+    type Slot = Arc<OnceLock<Arc<MeshJournal>>>;
+    static JOURNALS: OnceLock<DashMap<PathBuf, Slot>> = OnceLock::new();
     let journals = JOURNALS.get_or_init(DashMap::new);
-    if let Some(journal) = journals.get(mesh_dir) {
-        return journal.clone();
-    }
-    journals
-        .entry(mesh_dir.to_path_buf())
-        .or_insert_with(|| {
-            recover(mesh_dir);
-            Arc::new(MeshJournal::new(mesh_dir.to_path_buf()))
-        })
-        .clone()
+    let slot = match journals.get(mesh_dir) {
+        Some(slot) => slot.clone(),
+        None => journals.entry(mesh_dir.to_path_buf()).or_default().clone(),
+    };
+    // 重放可能要写上万个文件：放在分片锁外做，否则同一分片上的别的目录都得陪着等。
+    slot.get_or_init(|| {
+        recover(mesh_dir);
+        Arc::new(MeshJournal::new(mesh_dir.to_path_buf()))
+    })
+    .clone()
+}
+
+/// 进程启动时调用：重放上次崩溃留下的段，不等下一次生成碰到这个目录。
+pub(crate) fn recover_at_startup(mesh_dir: &Path) {
+    let _ = journal_for(mesh_dir);
 }
 
 /// 重放 `{mesh_dir}/.journal` 里没人持锁的段：逐条按原名补写单文件（已在且相符就是复用），
@@ -241,7 +247,13 @@ fn replay_segment(mesh_dir: &Path, path: &Path) -> anyhow::Result<Option<usize>>
     std::io::Read::read_to_end(&mut file, &mut bytes)?;
     let mut records = 0;
     let mut failures = Vec::new();
-    for (name, payload) in decode_records(&bytes) {
+    let (decoded, stop) = decode_records(&bytes);
+    if let Some(error) = corrupted_in_middle(&bytes[stop..]) {
+        drop(file);
+        log::warn!("[mesh-journal] {} 在偏移 {stop} 处损坏，不是截断的尾巴: {error}", path.display());
+        anyhow::bail!("段在偏移 {stop} 处损坏: {error}");
+    }
+    for (name, payload) in decoded {
         records += 1;
         let target = mesh_dir.join(name);
         let outcome = std::panic::catch_unwind(|| PlantMesh::des_from_bytes(payload))
@@ -271,10 +283,11 @@ fn encode_record(buffer: &mut Vec<u8>, file_name: &str, payload: &[u8]) {
 }
 
 /// 按序解出完整、校验相符、名字合法的记录；第一条不合格的就是被截断的尾巴，到此为止。
-fn decode_records(bytes: &[u8]) -> Vec<(&str, &[u8])> {
+/// 同时返回停下的字节偏移。
+fn decode_records(bytes: &[u8]) -> (Vec<(&str, &[u8])>, usize) {
     let mut records = Vec::new();
     let Some(mut rest) = bytes.strip_prefix(MAGIC.as_slice()) else {
-        return records;
+        return (records, bytes.len());
     };
     loop {
         let Some((name_len, tail)) = take_le::<2>(rest) else { break };
@@ -297,7 +310,18 @@ fn decode_records(bytes: &[u8]) -> Vec<(&str, &[u8])> {
         records.push((name, payload));
         rest = tail;
     }
-    records
+    let stop = bytes.len() - rest.len();
+    (records, stop)
+}
+
+/// 解码停下之后剩下的字节：够装下记录头声明的整条记录，就不是写一半被截断，而是中间坏了。
+fn corrupted_in_middle(rest: &[u8]) -> Option<String> {
+    let (name_len, tail) = take_le::<2>(rest)?;
+    let name_len = u16::from_le_bytes(name_len) as usize;
+    let (_, tail) = tail.split_at_checked(name_len)?;
+    let (payload_len, _) = take_le::<4>(tail)?;
+    let full = 2 + name_len + 4 + u32::from_le_bytes(payload_len) as usize + 8;
+    (rest.len() >= full).then(|| format!("剩余 {} 字节，记录声明 {full} 字节", rest.len()))
 }
 
 fn take_le<const N: usize>(bytes: &[u8]) -> Option<([u8; N], &[u8])> {
@@ -342,11 +366,13 @@ mod tests {
         let mut bytes = MAGIC.to_vec();
         encode_record(&mut bytes, "1.mesh", b"first");
         encode_record(&mut bytes, "2.mesh", b"second");
-        let whole = decode_records(&bytes);
+        let (whole, end) = decode_records(&bytes);
+        assert_eq!(end, bytes.len());
         assert_eq!(whole, vec![("1.mesh", b"first".as_slice()), ("2.mesh", b"second".as_slice())]);
         for cut in MAGIC.len()..bytes.len() {
-            let torn = decode_records(&bytes[..cut]);
+            let (torn, stop) = decode_records(&bytes[..cut]);
             assert!(torn.len() < 2, "cut={cut}");
+            assert!(corrupted_in_middle(&bytes[stop..cut]).is_none(), "cut={cut}");
             assert!(torn.iter().all(|record| whole.contains(record)), "cut={cut}");
         }
     }
@@ -355,7 +381,7 @@ mod tests {
     fn a_record_naming_a_path_outside_the_mesh_dir_is_not_replayed() {
         let mut bytes = MAGIC.to_vec();
         encode_record(&mut bytes, "../evil.mesh", b"x");
-        assert!(decode_records(&bytes).is_empty());
+        assert!(decode_records(&bytes).0.is_empty());
     }
 
     #[test]
@@ -364,7 +390,29 @@ mod tests {
         encode_record(&mut bytes, "1.mesh", b"first");
         let keep = bytes.len();
         encode_record(&mut bytes, "2.mesh", b"second");
-        bytes[keep + 10] ^= 0xff;
-        assert_eq!(decode_records(&bytes), vec![("1.mesh", b"first".as_slice())]);
+        let mut length_flipped = bytes.clone();
+        length_flipped[keep + 10] ^= 0xff;
+        let (records, stop) = decode_records(&length_flipped);
+        assert_eq!(records, vec![("1.mesh", b"first".as_slice())]);
+        // 长度字段本身坏了时，声明的长度超出剩余字节，与截断无从区分，只能按截断处理。
+        assert!(corrupted_in_middle(&length_flipped[stop..]).is_none());
+        bytes[keep + 14] ^= 0xff;
+        let (records, stop) = decode_records(&bytes);
+        assert_eq!(records, vec![("1.mesh", b"first".as_slice())]);
+        assert!(corrupted_in_middle(&bytes[stop..]).is_some());
+    }
+
+    #[test]
+    fn a_segment_corrupted_in_the_middle_is_kept_for_inspection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_abandoned_segment(dir.path(), &[], false);
+        let mut bytes = std::fs::read(&path).unwrap();
+        encode_record(&mut bytes, "1.mesh", b"first");
+        let at = bytes.len() - 3;
+        bytes[at] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        recover(dir.path());
+        assert!(path.exists());
+        assert!(!dir.path().join("1.mesh").exists());
     }
 }

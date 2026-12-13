@@ -288,7 +288,8 @@
 "DBMDAT",
 "DBMETA",
 "DESI",
-"DICT"
+"DICT",
+"NONE"
 ]
 },
 "e3d_io_catalogue_eval":{

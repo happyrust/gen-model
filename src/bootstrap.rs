@@ -1135,6 +1135,17 @@ async fn run_ingest_runtime(
 
     let startup_data_ready =
         crate::options::data_face().is_read_through() || increment.is_auto_work_armed();
+    let stage = startup_step_begin("mesh-journal-recover", "重放上次崩溃留下的网格日志段");
+    let mesh_dir = crate::options::meshes_dir();
+    if let Err(error) = tokio::task::spawn_blocking(move || {
+        crate::model::mesh_journal::recover_at_startup(&mesh_dir)
+    })
+    .await
+    {
+        log::warn!("[mesh-journal] 启动时重放没有完成: {error}");
+    }
+    startup_step_done("mesh-journal-recover", stage, "");
+
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
     crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");

@@ -1775,6 +1775,8 @@ async fn bracketed_roots_cleanup_predicates_are_planned_through_indexes() {
             let line = line.trim_end_matches(';');
             if let Some((_, select)) = line.split_once(" = SELECT ") {
                 Some(format!("SELECT {select}"))
+            } else if let Some((_, chunk)) = line.split_once("|$c| ") {
+                Some(chunk.trim_end_matches(')').to_owned())
             } else {
                 line.strip_prefix("DELETE (")
                     .and_then(|rest| rest.strip_suffix(')'))
@@ -1789,10 +1791,14 @@ async fn bracketed_roots_cleanup_predicates_are_planned_through_indexes() {
             format!("LET $mirror_owners = {owners};\n{select} EXPLAIN FULL;")
         } else if select.contains("$mirror_infos") {
             format!("LET $mirror_infos = [inst_info:a, inst_info:b];\n{select} EXPLAIN FULL;")
+        } else if select.ends_with("in IN $c") {
+            format!("LET $c = [inst_info:a, inst_info:b];\n{select} EXPLAIN FULL;")
         } else {
             format!("{select} EXPLAIN FULL;")
         };
-        let take_idx = usize::from(select.contains("$mirror_owners") || select.contains("$mirror_infos"));
+        let take_idx = usize::from(
+            select.contains("$mirror_owners") || select.contains("$mirror_infos") || select.ends_with("in IN $c"),
+        );
         let mut resp = db.query(full_sql).await.unwrap().check().unwrap();
         let plan = resp.take::<surrealdb::Value>(take_idx).unwrap().to_string();
         assert!(
@@ -1866,4 +1872,15 @@ async fn bracketed_roots_deletion_matches_per_root_deletion_across_all_tables() 
     assert!(dump_a[0].contains("keep_k") && !dump_a[0].contains("r1_k") && !dump_a[0].contains("r2_leg"));
     assert!(dump_a[6].contains("7997_99") && !dump_a[6].contains("7997_11"));
     assert!(dump_a[7].contains("7997_99") && !dump_a[7].contains("7997_10"));
+}
+
+/// 一批根在库上一行都没有时，`$slice_infos` 是空数组：`array::clump([], n)` 不许让整笔事务失败。
+#[tokio::test]
+async fn a_slice_delete_over_roots_with_no_rows_runs_cleanly() {
+    let db = surreal_mem().await;
+    db.query(render_slice_delete(&[1]))
+        .await
+        .expect("send slice delete")
+        .check()
+        .expect("slice delete with empty $slice_infos");
 }

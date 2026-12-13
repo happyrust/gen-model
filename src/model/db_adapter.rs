@@ -511,6 +511,8 @@ fn room_stage<'a>(
     rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> (Vec<LiveShare<'a>>, Vec<(RefNo, String)>) {
     use rayon::prelude::*;
+    // 计时放在函数里：串行分组与 `persist_shares_concurrently` 两个调用点都要计到。
+    let _probe = crate::bench_probe::span("wb.room_stage");
     // 逐根互不依赖（输入只有该根投影与只读的 `rooms`），按根并行算；`collect` 保序，成败与串行时同序。
     let staged = group
         .par_iter()
@@ -615,6 +617,18 @@ async fn slice_sources_on(
     Ok(sources.into_iter().collect())
 }
 
+/// 按 `in` 圈 `geo_relate` 的一次读，一次只给 `idx_geo_relate_in` 一小块。`in IN $数组` 走索引，但
+/// 部署引擎（fork 2.1.4）上它的耗时随数组长度**平方**涨：同一库上 9721 个 `inst_info` 一句 12.6 s，
+/// 切成每块 100 再并只要 0.68 s，取到的行一样（2026-12-12，decision.tsv a22b）。仍按索引查、不改走
+/// `->geo_relate` 图遍历：历史上不经 RELATION 插入的行遍历不到（见 [`append_geometry_removal`]）。
+const GEO_RELATE_IN_CHUNK: usize = 100;
+
+fn geo_relate_ids_in(infos: &str) -> String {
+    format!(
+        "array::flatten(array::clump({infos}, {GEO_RELATE_IN_CHUNK}).map(|$c| SELECT VALUE id FROM geo_relate WHERE in IN $c))"
+    )
+}
+
 /// 一批生成根名下模型面**整片**的删除：不先读、不点名 id，谓词直接圈。
 /// `model_sesno != NONE` 是护栏：属性面独有的行（`pdms_inst` 写的、从没被模型碰过的）不带
 /// **护栏有一个例外（2026-10-24，ADR-088）：带几何指针的同根老行一并删。** 老生成链（`pdms_inst`）写的 `inst_relate` 行与模型面
@@ -633,6 +647,7 @@ fn render_slice_delete(packed_roots: &[i64]) -> String {
     if packed_roots.is_empty() {
         return String::new();
     }
+    let slice_geo = geo_relate_ids_in("$slice_infos");
     let roots = packed_roots
         .iter()
         .map(i64::to_string)
@@ -655,7 +670,7 @@ fn render_slice_delete(packed_roots: &[i64]) -> String {
          LET $slice_tubes = SELECT VALUE id FROM tubi_relate \
          WHERE anc CONTAINSANY [{roots}] AND model_sesno != NONE;\n\
          LET $slice_infos = $slice_keys.map(|$key| type::thing('inst_info', $key));\n\
-         DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $slice_infos);\n\
+         DELETE {slice_geo};\n\
          DELETE $slice_infos;\n\
          DELETE $slice_keys.map(|$key| type::thing('inst_relate', $key));\n\
          DELETE $slice_tubes;\n"
@@ -877,9 +892,7 @@ async fn persist_roots_batched_unacked_impl(
     for group in concurrent_groups.chunks(BATCHED_PERSIST_ROOTS_PER_GROUP) {
         out.groups += 1;
         // 房间关卡在写库之前、按根（ADR-073 D1 / D2）：算不出来的根就地记失败，
-        let room_probe = crate::bench_probe::span("wb.room_stage");
         let (live, room_failed) = room_stage(group, rooms);
-        drop(room_probe);
         for (root, error) in room_failed {
             out.push_failure(root, PersistFailureKind::Blocked, error);
         }
@@ -1780,6 +1793,7 @@ fn render_scope_deletion_statements(
 fn render_spooled_scope_cleanup(root: RefNo) -> String {
     let packed = packed_refno(root);
     let owner = sql_string(&refno_key(root));
+    let mirror_geo = geo_relate_ids_in("$mirror_infos");
     format!(
         "LET $mirror_owner = type::thing('pe',{owner});\n\
          LET $mirror_keys_by_anc = SELECT VALUE record::id(id) FROM inst_relate \
@@ -1798,7 +1812,7 @@ fn render_spooled_scope_cleanup(root: RefNo) -> String {
          WHERE in = $mirror_owner AND model_sesno != NONE;\n\
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
          LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
-         DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
+         DELETE {mirror_geo};\n\
          DELETE $mirror_infos;\n\
          DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
          DELETE $mirror_tubes;\n"
@@ -1824,6 +1838,7 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
         .map(|root| format!("type::thing('pe',{})", sql_string(&refno_key(*root))))
         .collect::<Vec<_>>()
         .join(", ");
+    let mirror_geo = geo_relate_ids_in("$mirror_infos");
     format!(
         "LET $mirror_owners = [{owners}];\n\
          LET $mirror_keys_by_anc = SELECT VALUE record::id(id) FROM inst_relate \
@@ -1843,7 +1858,7 @@ fn render_spooled_roots_cleanup(roots: &[RefNo]) -> String {
          LET $mirror_tubes = array::union($mirror_tubes_by_anc, $mirror_tubes_by_owner);\n\
          IF array::len($mirror_keys) > 0 {{\n\
              LET $mirror_infos = $mirror_keys.map(|$key| type::thing('inst_info', $key));\n\
-             DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $mirror_infos);\n\
+             DELETE {mirror_geo};\n\
              DELETE $mirror_infos;\n\
              DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));\n\
          }};\n\
@@ -2340,9 +2355,10 @@ fn append_geometry_removals(statements: &mut String, ids: &[&str]) {
             .join(",");
         statements.push_str(&format!("LET $delete_{table}_ids = [{refs}];\n"));
         if table == "inst_info" {
-            statements.push_str(
-                "DELETE (SELECT VALUE id FROM geo_relate WHERE in IN $delete_inst_info_ids);\n",
-            );
+            statements.push_str(&format!(
+                "DELETE {};\n",
+                geo_relate_ids_in("$delete_inst_info_ids")
+            ));
         }
         statements.push_str(&format!("DELETE $delete_{table}_ids;\n"));
     }

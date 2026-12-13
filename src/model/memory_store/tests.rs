@@ -1665,6 +1665,8 @@ fn a_matching_ack_drops_the_carried_room_edges_from_the_receipt() {
                 member: format!("24381/{}", 1001 + i),
                 inside_count: 8,
                 center_dist: 120.5,
+                relation: None,
+                overlap_fraction: None,
             })
             .collect(),
     });

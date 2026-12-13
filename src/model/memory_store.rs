@@ -231,6 +231,13 @@ pub struct CarriedRoomEdge {
     pub member: String,
     pub inside_count: u8,
     pub center_dist: f32,
+    /// 精确关系的小写串（`contained` / `intersecting` / `encloses`）；老回执没有这一格，读回 `None`。
+    /// 存串不存枚举：本模块是叶子，不引用 `room::*`。
+    #[serde(default)]
+    pub relation: Option<String>,
+    /// 体积比例；老回执没有、体积求交做不了时为 `None`。
+    #[serde(default)]
+    pub overlap_fraction: Option<f64>,
 }
 
 /// 当前进程里一根“模型行 + 房间边 + 数据库回执”已经完整提交的确认。

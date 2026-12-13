@@ -578,7 +578,7 @@ dependencies = [
 [[package]]
 name = "aios_core"
 version = "0.2.2"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=aabb3cb3ac48e2f88b81d2ba3338cc13210c8d5f#aabb3cb3ac48e2f88b81d2ba3338cc13210c8d5f"
+source = "git+https://github.com/happyrust/old-aios-core.git?rev=f34be47fba4e662fea84510e4eb18cb2d76ad57f#f34be47fba4e662fea84510e4eb18cb2d76ad57f"
 dependencies = [
  "anyhow",
  "approx 0.5.1",

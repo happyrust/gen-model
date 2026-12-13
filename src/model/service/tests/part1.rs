@@ -533,7 +533,10 @@ fn bake_computes_room_edges_from_the_mesh_it_is_about_to_write() {
     }
     let bake = function_body(source, "fn bake_element(");
     let edges = bake.find(".edges_for_record(&input, || {").expect("逐元素判定走 edges_for_record");
-    assert!(bake[edges..].contains("world_points_of(&mesh, input.mesh_to_world)"), "取点用手上就要写盘的那份 `mesh`: {bake}");
+    assert!(
+        bake[edges..].contains("ElementShape::from_mesh((*mesh).clone(), input.mesh_to_world)"),
+        "判定用手上就要写盘的那份 `mesh`: {bake}"
+    );
     assert!(
         !bake.contains("world_mesh.vertices") && !bake.contains("world_points_of(&world_mesh"),
         "不许拿 f64 折出来的 world_mesh 取点: {bake}"
