@@ -9501,7 +9501,7 @@ function canStopSingleService(agentInfo) {
 	if (!agentInfo) return true;
 	if (agentInfo.mock) return true;
 	const caps = Array.isArray(agentInfo.caps) ? agentInfo.caps : [];
-	return caps.includes("service.stop") || caps.includes("single_stop");
+	return caps.includes("jobs.stop_single") || caps.includes("service.stop") || caps.includes("single_stop");
 }
 function singleStopDisabledTip(agentInfo) {
 	return `当前后端（${agentInfo && agentInfo.backend ? agentInfo.backend : "真实 stack"}）不支持单独停止或重启运行中的服务，请使用「全部停止…」`;
