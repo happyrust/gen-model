@@ -1875,12 +1875,22 @@ impl MemoryRoomCalculator {
         let [mins, maxs] = record.world_bounds();
         let bounds = Aabb::new(mins.into(), maxs.into());
         anyhow::ensure!(aabb_is_usable(&bounds), "invalid room input bounds: {}", record.label());
-        let slots = self.panels.candidate_slots(&bounds);
+        // 复核要独立于生产的粗筛：候选取「存的世界盒」和「真实网格的世界盒」两边的并集，
+        // 存的盒子偏了也照样拿网格判，漏判不会被记成「房间号缺失」。
+        let element_mesh = element_mesh()?;
+        let mesh_to_world = record.mesh_to_world();
+        let element_tri = crate::room::predicate::element_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
+        let mut slots = self.panels.candidate_slots(&bounds);
+        if let Some(tri) = element_tri.as_ref() {
+            for slot in self.panels.candidate_slots(tri.local_aabb()) {
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+        }
         if slots.is_empty() {
             return Ok(Vec::new());
         }
-        let element_mesh = element_mesh()?;
-        let mesh_to_world = record.mesh_to_world();
         let production: HashMap<RefnoEnum, crate::room::audit::ProductionEdge> = self
             .edges_for_record(record, || ElementShape::from_mesh(element_mesh.clone(), mesh_to_world))?
             .into_iter()
@@ -1896,7 +1906,6 @@ impl MemoryRoomCalculator {
                 )
             })
             .collect();
-        let element_tri = crate::room::predicate::element_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
         let (element_name, label) = (element.to_string(), record.label());
         let mut rows = Vec::new();
         for slot in slots {
@@ -1959,6 +1968,33 @@ mod audit_tests {
         assert!(row.panel_closed);
         assert!((row.overlap_fraction.unwrap() - 0.5).abs() < 1e-6, "{row:?}");
         assert_eq!(row.class, AuditClass::Agree);
+    }
+
+    /// 库里的世界盒偏到房外、真实网格却在房里：复核不能只信存的盒子，要按网格重算候选，判出漏判。
+    #[test]
+    fn an_element_whose_stored_box_misses_the_room_is_still_judged_by_its_real_mesh() {
+        let panel: RefnoEnum = "7000_1".into();
+        let map = RoomPanelMap {
+            rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R1".into(), panels: vec![panel] }],
+            all_panels: HashSet::from([panel]),
+        };
+        let calc = MemoryRoomCalculator::from_memory_panels(
+            map,
+            [(panel, box_mesh_for_test(Vec3::ZERO, Vec3::splat(1000.0)), Mat4::IDENTITY)],
+        )
+        .unwrap();
+        let inside = box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0));
+        let input = BakedRoomInput {
+            element: "8000_11".into(),
+            label: "stale-box".into(),
+            world_bounds: [[5000.0, 5000.0, 5000.0], [5100.0, 5100.0, 5100.0]],
+            mesh_id: "stale-box".into(),
+            mesh_to_world: DMat4::IDENTITY,
+        };
+        let rows = calc.audit_record(&input, || Ok(inside.clone())).unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].production.is_none(), "{rows:?}");
+        assert_eq!(rows[0].class, AuditClass::FalseNegative, "{rows:?}");
     }
 }
 
