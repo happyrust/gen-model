@@ -2056,3 +2056,51 @@ fn startup_targeted_alignment_guard_rejects_unstamped_mismatched_and_stray_water
         .expect("必须有单库全量兜底回退");
     assert!(guard_pos < coverage_pos && coverage_pos < fallback_pos);
 }
+
+/// 停放槽在准入时的三档（PLAN 4.2）：已对齐清槽、欠账读槽、对齐读不出（`None`）不动槽。各用独立库号，避免并行测试抢同一个槽。
+#[test]
+fn task_admission_handles_the_parked_slot_by_alignment_state() {
+    let aligned_db = 7_931;
+    let owed_db = 7_932;
+    let unknown_db = 7_933;
+    for dbnum in [aligned_db, owed_db, unknown_db] {
+        crate::room::reverse::clear(dbnum);
+        crate::room::reverse::park(dbnum, parked("g0", "g1", 1, &[11]));
+    }
+
+    let aligned = alignment(Some("g1"), "g1");
+    assert!(parked_for_task(aligned_db, Some(&aligned)).is_empty());
+    assert!(crate::room::reverse::pending(aligned_db).is_empty(), "已对齐：过期停放物清掉");
+
+    let owed = alignment(Some("g0"), "g1");
+    let taken = parked_for_task(owed_db, Some(&owed));
+    assert_eq!(taken.len(), 1, "欠账：读出待处理停放物");
+    assert_eq!(crate::room::reverse::pending(owed_db).len(), 1, "欠账读槽不清槽");
+
+    assert!(parked_for_task(unknown_db, None).is_empty());
+    assert_eq!(crate::room::reverse::pending(unknown_db).len(), 1, "水位读不出 / 计算器不在：槽保留");
+
+    let missing_row = alignment(None, "g1");
+    assert!(missing_row.owed().is_some(), "水位行不存在按欠账处理");
+
+    for dbnum in [aligned_db, owed_db, unknown_db] {
+        crate::room::reverse::clear(dbnum);
+    }
+}
+
+/// 账本与 ACK 的读取门：对齐读不出时两者都不读；已对齐不读账本。
+#[test]
+fn task_admission_reads_swaps_and_acks_only_when_alignment_allows() {
+    assert!(swaps_for_task(None).is_empty());
+    assert!(swaps_for_task(Some(&alignment(Some("g1"), "g1"))).is_empty());
+    assert!(acked_roots_for_task(7_934, None).is_empty());
+}
+
+/// 空准入快照（`alignment == None`）不能吞掉工作项与刷新换代两条触发。
+#[test]
+fn task_admission_without_alignment_still_honours_room_only_items() {
+    let item = room_only_work_item(7_935, "DESI", 163);
+    let request = request_for_task(std::slice::from_ref(&item), None, None, &[], &[], &[])
+        .expect("RoomOnly 单独触发");
+    assert!(matches!(request.scope, RoomRecomputeScope::WholeLibrary));
+}
