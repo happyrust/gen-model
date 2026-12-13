@@ -117,7 +117,7 @@ fn room_rebuild_regression_success_stamp_has_mirror_invalidation_contract() {
 
 /// 同一格的**第二个镜像**：库上 `model_room_generation` 的进程镜像
 /// （`ModelMemoryStore::stamped_room_generations`，`ack_is_stray_room_evidence` 拿它判一枚 ACK 还能不能逐）。
-/// 「那几根的边是另一代算的」的唯一证据（`room::recompute::request_for_task` 的准入与
+/// 「那几根的边是另一代算的」的唯一证据（`room::recompute::TaskRoomAdmission::into_request` 的准入与
 /// `query_service::room_calculation_status` 的一票否决都靠它）；清边那一笔把**整表**写成 `NONE` 而镜像
 #[test]
 fn room_rebuild_regression_generation_stamp_feeds_the_process_eviction_mirror() {

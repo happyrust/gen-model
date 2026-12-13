@@ -2044,35 +2044,23 @@ pub(crate) async fn execute_frozen_batch_body(
     // 房间半边（开工前对齐常驻房间参照、冻本任务的房间计算器、查 durable 对齐欠账）只有模型半边用得着。
     // （`sys_meta_changes_never_create_model_work`），却按阶段序排在同一次 SAVEWORK 连带的设计库窗口前头：
     // 顺序与代价都不变。目录批次（CATA）可能带目录级联的根名单，照旧走模型半边。
-    let room_half = room_half_applies(defer_model_phase, &job.db_type);
-
-    // 模型半边开工前把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：本窗的几何按这一版文件算，
-    // 留旧代继续算、缺口进 /health。冻计算器的那几处（位姿便宜路、单元工作单 → write-behind）都在它后面。
-    // 回执留着：换了房间代号是整库房间重算（`RoomOnly`，D13）的第二条触发。
+    use crate::room::{edge_recompute::TaskRoomCalculator, recompute::TaskRoomAdmission};
+    // ADR-073 D12/D13：对齐、冻结、采集一起过门，跳过时仍按原顺序报告任务阶段。
     registry.set_stage(&job.task_id, "room_reference");
-    let room_reference = if room_half {
-        Some(
-            crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum)
-                .await,
-        )
-    } else {
-        None
-    };
-    // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，本窗的批量重生成与逐根重试都用它；
-    registry.set_stage(&job.task_id, "room_calculator");
-    let rooms = if room_half {
-        crate::room::edge_recompute::TaskRoomCalculator::freeze()
-    } else {
-        crate::room::edge_recompute::TaskRoomCalculator::Disabled
-    };
-    // 第三条触发（电平型，2026-09-17）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等
-    // = 这个库欠一次整库重算。前两条触发的原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐都会把它丢掉；
-    registry.set_stage(&job.task_id, "room_alignment");
-    let admission = if room_half {
-        crate::room::recompute::TaskRoomAdmission::prepare(job.dbnum, &rooms).await
-    } else {
-        crate::room::recompute::TaskRoomAdmission::disabled()
-    };
+    let (room_reference, rooms, admission) = run_room_half(defer_model_phase, &job.db_type, async {
+        let refresh = crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
+        registry.set_stage(&job.task_id, "room_calculator");
+        let rooms = TaskRoomCalculator::freeze();
+        registry.set_stage(&job.task_id, "room_alignment");
+        let admission = TaskRoomAdmission::prepare(job.dbnum, &rooms).await;
+        (Some(refresh), rooms, admission)
+    })
+    .await
+    .unwrap_or_else(|| {
+        registry.set_stage(&job.task_id, "room_calculator");
+        registry.set_stage(&job.task_id, "room_alignment");
+        (None, TaskRoomCalculator::Disabled, TaskRoomAdmission::disabled())
+    });
 
     // SYST 数据落库后：MDB / CURD 就在这个库里，本期执行范围可能刚被它撑宽。先重读 SYS 里的
     // MDB 声明、按新声明重做成员绑定（ADR-085 D2：读成功才换，失败留旧并写进本批回执），再让
@@ -2281,6 +2269,18 @@ pub(crate) fn batch_regen_is_allowed(non_regen_failed: bool) -> bool {
 
 pub(crate) fn model_phase_is_deferred(model_incremental: bool, data_applied: bool) -> bool {
     !model_incremental || !data_applied
+}
+
+async fn run_room_half<T>(
+    defer_model_phase: bool,
+    db_type: &str,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if room_half_applies(defer_model_phase, db_type) {
+        Some(work.await)
+    } else {
+        None
+    }
 }
 
 /// 本任务要不要在开工前对齐房间参照、冻房间计算器、查 durable 对齐欠账（GitHub #69）：

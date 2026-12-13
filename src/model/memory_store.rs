@@ -416,7 +416,7 @@ struct ScopeState {
     by_source: BTreeMap<(u32, i64), BTreeSet<String>>,
     /// F3 落库收口（ADR-073 D13，2026-09-19 晚）：本进程**这一世**写进各库 `dbnum_watermark.model_room_stray_generations`
     /// 的代号。只有这些代号写过的根，ACK 才在这份投影里、准入点名点得到；那一格里别的代号是重启前那一世写的，
-    /// 点不到——`room::recompute::request_for_task` 见了就整库。随本库 ACK 整体作废一并清掉。
+    /// 点不到——`room::recompute::TaskRoomAdmission::into_request` 见了就整库。随本库 ACK 整体作废一并清掉。
     stray_generations_written: BTreeMap<u32, BTreeSet<String>>,
     /// 收尾那一笔最近一次把 `dbnum_watermark.model_room_generation` 盖成了哪一代（`task_end::commit_task_end_on`
     /// 成功之后记；`Cleared` 记成没有）。与 `stray_generations_written` 合起来判一枚 ACK 是不是 F3 的证据
@@ -817,7 +817,7 @@ impl ScopeState {
 
     /// 这枚 ACK 是不是 F3 的证据（ADR-073 F3；d-149 补丁 2026-09-22）：房间代号是本进程这一世写进
     /// `model_room_stray_generations` 的代号之一（`stray_generations_written`），而库上最近一次盖章
-    /// （`stamped_room_generations`）不是这一代。`room::recompute::request_for_task` 靠「本进程写过的根 ACK 都在
+    /// （`stamped_room_generations`）不是这一代。`room::recompute::TaskRoomAdmission::into_request` 靠「本进程写过的根 ACK 都在
     /// 投影里」放行这些代号、`query_service::room_calculation_status` 靠这枚 ACK 一票否决——逐出了它，
     /// 两处都会把另一代算的边当成这一代的。盖到这一代之后同代的 ACK 不再是证据；没盖过 / `Cleared` 时只看 stray 集合。
     fn ack_is_stray_room_evidence(&self, ack: &RootPublicationAck) -> bool {
@@ -1268,7 +1268,7 @@ impl ModelMemoryStore {
     /// （`web_service::handlers::clear_room_rebuild_edges_on`）**成功之后**调（2026-10-15）。
     /// 库上那一格整表清掉，这一层镜像若还留着旧代号，[`ScopeState::ack_is_stray_room_evidence`] 会把
     /// 那个旧代号的 ACK 当成「库上已经是这一代」放行逐出——而它正是「那几根的边是另一代算的」的唯一证据
-    /// （`room::recompute::request_for_task` 的空段定向准入与 `query_service::room_calculation_status` 的
+    /// （`room::recompute::TaskRoomAdmission::into_request` 的空段定向准入与 `query_service::room_calculation_status` 的
     /// 走 [`Self::note_room_generation_stamped`] 传 `None`。不改任何 ACK、不动 `stray_generations_written`。
     pub fn clear_stamped_room_generations(&self) {
         let mut scopes = self.write(LockLane::Current);

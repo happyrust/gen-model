@@ -20,10 +20,8 @@
 //! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model::db_adapter::align_room_acks_along_chain`），
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
-use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::room::reverse::RoomRoots;
 use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
-use crate::room::resident::RoomReferenceRefresh;
 use e3d_io::refno::RefNo;
 use std::collections::BTreeSet;
 
@@ -76,6 +74,41 @@ impl DurableAlignment {
             .or_else(|| stray_generations_owed(self.library.as_deref(), &self.stray))
     }
 
+    /// 任务和欠账清扫共用定向准入。返回整库回退时无法由换代链或本进程 ACK 解释的代号，供任务回执说明原因。
+    fn recompute_scope(
+        &self,
+        swaps: &[PanelSwap],
+        parked: &[RoomRoots],
+        acked: &[AckedRoot],
+    ) -> (RoomRecomputeScope, Vec<String>) {
+        let scope = scope_for_task(
+            self.library.as_deref(), Some(&self.resident), swaps, parked, acked,
+        );
+        let RoomRecomputeScope::Targeted { swaps, parked, generation, .. } = &scope else {
+            return (scope, Vec::new());
+        };
+        if self.stray.is_empty() {
+            return (scope, Vec::new());
+        }
+        // 只认实际选中的链，候选账本里未走过的分支不能证明已覆盖。
+        let mut on_chain = BTreeSet::from([generation.as_str()]);
+        on_chain.extend(self.library.as_deref());
+        for swap in swaps {
+            on_chain.insert(swap.from_generation.as_str());
+            on_chain.insert(swap.to_generation.as_str());
+        }
+        for entry in parked {
+            on_chain.insert(entry.from_generation.as_str());
+            on_chain.insert(entry.to_generation.as_str());
+        }
+        let unaccounted = self.unaccounted_stray_generations(&on_chain);
+        if unaccounted.is_empty() {
+            (scope, unaccounted)
+        } else {
+            (RoomRecomputeScope::WholeLibrary, unaccounted)
+        }
+    }
+
     /// `stray` 里定向**说不了**的那几代：既不与库上同代（那几根的边与盖章一致）、又不在准入链上（它那一代到链尾之间
     /// 面板动了什么各段都反查过，没命中就是边没变）、也不是本进程这一世写的（写过的根 ACK 都在投影里，
     /// `stale_acked_roots` 点得到）。非空 = 那几代的根点不到（重启前那一世写的），只有整库能覆盖它们。字典序。
@@ -121,7 +154,7 @@ async fn durable_alignment(
     resident: Option<&str>,
 ) -> Option<DurableAlignment> {
     let resident = resident?;
-    let (library, stray) = match crate::store_ops::dbnum_state::read(dbnum).await {
+    let (library, stray) = match admission::read_state(dbnum).await {
         Ok(state) => state
             .map(|state| {
                 (
@@ -141,7 +174,7 @@ async fn durable_alignment(
         library,
         resident: resident.to_owned(),
         stray,
-        stray_written_here: ModelMemoryStore::global().stray_generations_written(dbnum),
+        stray_written_here: admission::with_store(|store| store.stray_generations_written(dbnum)),
     })
 }
 
@@ -362,6 +395,8 @@ pub(crate) use crate::room::resident::PanelSwap;
 
 mod admission;
 pub(crate) use admission::TaskRoomAdmission;
+#[cfg(test)]
+pub(crate) use admission::ADMISSION_INPUTS;
 
 /// 这个任务的房间重算要算多大范围（ADR-073 D13 反查，2026-09-17）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -466,7 +501,7 @@ fn acked_roots_for_task(
     if alignment.is_none() {
         return Vec::new();
     }
-    acked_roots(ModelMemoryStore::global(), dbnum)
+    admission::with_store(|store| acked_roots(store, dbnum))
 }
 
 /// ACK 房间代号不在 `on_chain` 里任一代的根（没算房间的 `None` 也算），打包 refno 序、去重。
@@ -601,141 +636,6 @@ fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<Room
         }
         None => Vec::new(),
     }
-}
-
-/// 这个任务要不要跑房间重算、为什么、算多大。三条触发合成一句：规划器排的 `RoomOnly` 工作项
-/// （本窗碰了房间定义族）、开工前对齐换了房间代号、库上整库对齐代号欠着（[`DurableAlignment::owed`]）；第四句是
-/// 单独也触发（空段定向）。都没有 = `None`。范围由 [`scope_for_task`] 定（账本里的换代段 `swaps` + 停放链 `parked` +
-/// 点名的 `stale_roots`）；库上已与常驻同代却被 ①/② 问到仍按整库办——它们说不出欠什么，整库覆盖 F3 点名的那几根。
-fn decide_request(
-    side_actions: &[ModelWorkItem],
-    refresh: Option<&RoomReferenceRefresh>,
-    alignment: Option<&DurableAlignment>,
-    swaps: &[PanelSwap],
-    parked: &[RoomRoots],
-    acked: &[AckedRoot],
-) -> Option<RoomRecomputeRequest> {
-    let mut reasons = Vec::new();
-    if side_actions
-        .iter()
-        .any(|item| item.action == ModelWorkAction::RoomOnly)
-    {
-        reasons.push("本窗变更集碰到房间定义族（PANE / FRMW / SBFR / CWALL / CFLOOR）".to_string());
-    }
-    if let Some(RoomReferenceRefresh::Rebuilt {
-        generation_changed: true,
-        diff,
-        ..
-    }) = refresh
-    {
-        reasons.push(format!(
-            "开工前对齐换了房间代号{}",
-            diff.as_deref()
-                .map(|diff| format!("（在册视图之差 {diff}）"))
-                .unwrap_or_default()
-        ));
-    }
-    if let Some(owed) = alignment.and_then(DurableAlignment::owed) {
-        reasons.push(owed);
-    }
-    // 库上已与常驻同代却被 ①/② 问到：它们说不出欠什么，整库（与今天同；F3 点名的根整库也覆盖）。其余由准入链定，
-    let library_current = alignment.is_some_and(|alignment| alignment.owed().is_none());
-    let mut scope = if library_current && !reasons.is_empty() {
-        RoomRecomputeScope::WholeLibrary
-    } else {
-        scope_for_task(
-            alignment.and_then(|alignment| alignment.library.as_deref()),
-            alignment.map(|alignment| alignment.resident.as_str()),
-            swaps,
-            parked,
-            acked,
-        )
-    };
-    // F3 落库收口（2026-09-19 晚，D13 收口总表第 11 行）：那一格里记着的代号，凡是既不在准入链上、又不是本进程这一世写进去的
-    // ——重启前那一世写的，那几根的 ACK 已随重启丢了，`acked` 里点不到它们——定向说不全欠账，退整库。链上的不算（各段都反查过）；
-    // 本进程写过的不算（写过的根 ACK 都在投影里，`stale_acked_roots` 已点名）。库上 == 常驻时链就是常驻这一代。
-    if let (
-        Some(alignment),
-        RoomRecomputeScope::Targeted {
-            swaps: used_swaps,
-            parked: used,
-            generation,
-            ..
-        },
-    ) = (alignment, &scope)
-    {
-        let mut on_chain: BTreeSet<&str> = BTreeSet::from([generation.as_str()]);
-        on_chain.extend(alignment.library.as_deref());
-        for swap in used_swaps {
-            on_chain.insert(swap.from_generation.as_str());
-            on_chain.insert(swap.to_generation.as_str());
-        }
-        for entry in used {
-            on_chain.insert(entry.from_generation.as_str());
-            on_chain.insert(entry.to_generation.as_str());
-        }
-        let unaccounted = alignment.unaccounted_stray_generations(&on_chain);
-        if !unaccounted.is_empty() {
-            reasons.push(format!(
-                "库上记着盖章之后按 {} 代写过边（{}）既不在准入链上、也不是本进程这一世写的（重启前写的，那几根的 ACK 已丢，点名点不到）——整库",
-                unaccounted.len(),
-                unaccounted
-                    .iter()
-                    .map(|generation| generation.chars().take(12).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ));
-            scope = RoomRecomputeScope::WholeLibrary;
-        }
-    }
-    if let RoomRecomputeScope::Targeted {
-        swaps: used_swaps,
-        parked: used,
-        stale_roots,
-        ..
-    } = &scope
-    {
-        if !stale_roots.is_empty() {
-            reasons.push(format!(
-                "投影里 {} 根的 ACK 房间代号不在准入链上（库上盖章之后中间那一代生成的，F3），点名重算：例如 {}",
-                stale_roots.len(),
-                stale_roots
-                    .iter()
-                    .take(5)
-                    .map(RefNo::to_string)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ));
-        }
-        if !used_swaps.is_empty() {
-            reasons.push(format!(
-                "沿换代段账本接了 {} 段：{}",
-                used_swaps.len(),
-                used_swaps
-                    .iter()
-                    .map(PanelSwap::summary)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ));
-        }
-        if !used.is_empty() {
-            reasons.push(format!(
-                "别的库的面板变化停放到本库 {} 段：{}",
-                used.len(),
-                used.iter()
-                    .map(RoomRoots::summary)
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ));
-        }
-    }
-    if reasons.is_empty() {
-        return None;
-    }
-    Some(RoomRecomputeRequest {
-        reason: reasons.join("；"),
-        scope,
-    })
 }
 
 /// 启动房间检查的四步计划结果：
@@ -2308,35 +2208,7 @@ fn plan_debt_sweep_scope(
     parked: &[RoomRoots],
     acked: &[AckedRoot],
 ) -> RoomRecomputeScope {
-    let scope = scope_for_task(
-        alignment.library.as_deref(),
-        Some(alignment.resident.as_str()),
-        swaps,
-        parked,
-        acked,
-    );
-    if let RoomRecomputeScope::Targeted {
-        swaps: used_swaps,
-        parked: used_parked,
-        generation,
-        ..
-    } = &scope
-    {
-        let mut on_chain: BTreeSet<&str> = BTreeSet::from([generation.as_str()]);
-        on_chain.extend(alignment.library.as_deref());
-        for swap in used_swaps {
-            on_chain.insert(swap.from_generation.as_str());
-            on_chain.insert(swap.to_generation.as_str());
-        }
-        for entry in used_parked {
-            on_chain.insert(entry.from_generation.as_str());
-            on_chain.insert(entry.to_generation.as_str());
-        }
-        if !alignment.unaccounted_stray_generations(&on_chain).is_empty() {
-            return RoomRecomputeScope::WholeLibrary;
-        }
-    }
-    scope
+    alignment.recompute_scope(swaps, parked, acked).0
 }
 
 /// 欠账清扫器（#153 方案 S）对单个欠账库的执行体：有模型行的库优先按准入链走定向重算

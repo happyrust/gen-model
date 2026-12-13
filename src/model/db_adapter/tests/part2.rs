@@ -664,7 +664,7 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
 /// ADR-073 D13 追记 F3（2026-09-19），`mem://` 端到端：常驻代号是输入摘要、不单调。库上 g1（R1 @0–1000，A1 在里面）
 /// → 中间一代 g2（R1 挪到 2000–3000；当作「进保护集」那种空段——不进账本）期间 `/model/ensure` 按 g2 生成了 A2
 /// （2100–2200，按 g2 在 R1 里、写了边）与空根 A3 → 常驻回到 g1：库上 g1 == 常驻 g1，③ 不欠、账本没段，此前
-/// `request_for_task` 回 `None`，A2 的边却是 g2 算的（按 g1 它不在任何面板里），读侧第二层还替它说「就绪」。
+/// `TaskRoomAdmission::into_request` 回 `None`，A2 的边却是 g2 算的（按 g1 它不在任何面板里），读侧第二层还替它说「就绪」。
 /// （`align_room_acks_along_chain`）：链上任一代的对齐到链尾，链外的（正是这种证据）与没算房间的不动。
 #[tokio::test]
 async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_resident_returns() {
@@ -704,7 +704,9 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
         vec![AckedRoot { root: a1, room_generation: Some(g1.clone()), }]
     );
     assert!(
-        TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked_roots(&store, BATCH_DBNUM)).into_request(&[], Some(&unchanged)).is_none(),
+        TaskRoomAdmission::for_alignment(&aligned)
+            .with_acks(acked_roots(&store, BATCH_DBNUM))
+            .into_request(&[], Some(&unchanged)).is_none(),
         "库上 g1 == 常驻 g1、ACK 都是 g1：不欠"
     );
     persist_roots_batched(PersistTarget::new(&db, PersistMedium::Mem), &store, BATCH_DBNUM, &[a2, a3], Some(&calc_g2))
@@ -741,7 +743,9 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
         },
         "空段定向：只点名 ACK 不是 g1 的两根"
     );
-    let request = TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked.clone()).into_request(&[], Some(&unchanged)).expect("F3 alone triggers");
+    let request = TaskRoomAdmission::for_alignment(&aligned)
+        .with_acks(acked.clone())
+        .into_request(&[], Some(&unchanged)).expect("F3 alone triggers");
     assert_eq!(request.scope, scope);
     assert!(request.reason.contains("投影里 2 根的 ACK 房间代号不在准入链上"), "{}", request.reason);
     let RoomRecomputeScope::Targeted { stale_roots, .. } = &scope else {
@@ -767,7 +771,9 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
     assert_eq!(ack(a2).as_deref(), Some(g1.as_str()));
     assert_eq!(ack(a3).as_deref(), Some(g1.as_str()), "空根的 ACK 也对齐——否则每个任务都再点名一次、读侧一票否决它");
     assert!(
-        TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked_roots(&store, BATCH_DBNUM)).into_request(&[], Some(&unchanged)).is_none(),
+        TaskRoomAdmission::for_alignment(&aligned)
+            .with_acks(acked_roots(&store, BATCH_DBNUM))
+            .into_request(&[], Some(&unchanged)).is_none(),
         "算齐之后不欠"
     );
     recompute_dbnum_room_edges(
@@ -885,8 +891,10 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
         "{alignment:?}"
     );
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
-    let request = TaskRoomAdmission::from_parts(Some(alignment.clone()), Vec::new(), Vec::new(), acked_roots(&fresh, BATCH_DBNUM)).into_request(&[], Some(&unchanged))
-    .expect("the watermark cell rearms the recompute after a restart");
+    let request = TaskRoomAdmission::for_alignment(&alignment)
+        .with_acks(acked_roots(&fresh, BATCH_DBNUM))
+        .into_request(&[], Some(&unchanged))
+        .expect("the watermark cell rearms the recompute after a restart");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary, "进程内没有 ACK 可点名：整库（多算不漏算）");
     let report = recompute_dbnum_room_edges(
         PersistTarget::new(&db, PersistMedium::Mem),
@@ -1014,7 +1022,9 @@ async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_
         stray_written_here: after.stray_generations_written(BATCH_DBNUM),
     };
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
-    let request = TaskRoomAdmission::from_parts(Some(alignment.clone()), Vec::new(), Vec::new(), acked.clone()).into_request(&[], Some(&unchanged)).expect("the cell owes");
+    let request = TaskRoomAdmission::for_alignment(&alignment)
+        .with_acks(acked.clone())
+        .into_request(&[], Some(&unchanged)).expect("the cell owes");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary, "{}", request.reason);
     assert!(request.reason.contains("F3 落库") && request.reason.contains("也不是本进程这一世写的"), "{}", request.reason);
     let report = recompute_dbnum_room_edges(
@@ -1883,4 +1893,136 @@ async fn a_slice_delete_over_roots_with_no_rows_runs_cleanly() {
         .expect("send slice delete")
         .check()
         .expect("slice delete with empty $slice_infos");
+}
+
+#[tokio::test]
+async fn task_admission_captures_the_frozen_generation_parked_chain_and_old_ack() {
+    use crate::room::edge_recompute::TaskRoomCalculator;
+    use crate::room::recompute::{ADMISSION_INPUTS, RoomRecomputeScope, TaskRoomAdmission};
+    use crate::room::reverse::{self, RoomRoots};
+    use std::sync::Arc;
+
+    async fn stamp(db: &Surreal<Any>, dbnum: u32, generation: &str) {
+        db.query(format!("UPDATE dbnum_watermark:{dbnum} SET model_room_generation=$generation;"))
+            .bind(("generation", generation.to_owned()))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    let root = RefNo::new(7941, 10);
+    let dbnum = root.dbno();
+    let dir = tempfile::tempdir().unwrap();
+    let old = room_calculator_with(dir.path(), 0., None);
+    let current = room_calculator_with(dir.path(), 2000., None);
+    let g1 = old.resident_generation().to_owned();
+    let g2 = current.resident_generation().to_owned();
+    assert_ne!(g1, g2);
+    let db = surreal_mem().await;
+    let store = Arc::new(room_store(vec![root_commit(root, Vec::new())]));
+    let rooms = TaskRoomCalculator::Frozen(Arc::new(current));
+    let prepare = || {
+        ADMISSION_INPUTS.scope(
+            (db.clone(), store.clone()),
+            TaskRoomAdmission::prepare(dbnum, &rooms),
+        )
+    };
+    let segment = RoomRoots {
+        from_generation: g1.clone(),
+        to_generation: g2.clone(),
+        elements: [(11, vec![12])].into(),
+        parked_by: 1,
+        parked_at: std::time::Instant::now(),
+    };
+    reverse::clear(dbnum);
+    reverse::park(dbnum, segment.clone());
+
+    // 缺行触发整库，水位无法解析则不猜测欠账。两者都不能清槽。
+    let missing = prepare().await.into_request(&[], None).unwrap();
+    assert_eq!(missing.scope, RoomRecomputeScope::WholeLibrary);
+    db.query(format!(
+        "CREATE dbnum_watermark:{dbnum} SET dbnum={dbnum}, model_room_generation=123;"
+    ))
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+    assert!(
+        crate::store_ops::dbnum_state::read_on(&db, dbnum)
+            .await
+            .is_err()
+    );
+    assert!(prepare().await.into_request(&[], None).is_none());
+    assert_eq!(reverse::pending(dbnum), vec![segment.clone()]);
+
+    stamp(&db, dbnum, &g1).await;
+    let owed = prepare().await;
+    assert_eq!(reverse::pending(dbnum), vec![segment.clone()]);
+    stamp(&db, dbnum, &g2).await;
+    for unavailable in [
+        TaskRoomCalculator::Disabled,
+        TaskRoomCalculator::Unavailable("loading".into()),
+    ] {
+        let skipped = ADMISSION_INPUTS
+            .scope(
+                (db.clone(), store.clone()),
+                TaskRoomAdmission::prepare(dbnum, &unavailable),
+            )
+            .await;
+        assert!(skipped.into_request(&[], None).is_none());
+        assert_eq!(reverse::pending(dbnum), vec![segment.clone()]);
+    }
+    assert!(prepare().await.into_request(&[], None).is_none());
+    assert!(reverse::pending(dbnum).is_empty());
+    // 后续任务已清槽，开工时的快照仍能接上原来的停放链。
+    assert_eq!(
+        owed.into_request(&[], None).unwrap().scope,
+        RoomRecomputeScope::Targeted {
+            swaps: vec![],
+            parked: vec![segment],
+            stale_roots: vec![],
+            generation: g2.clone(),
+        }
+    );
+
+    persist_roots_batched(
+        PersistTarget::new(&db, PersistMedium::Mem),
+        &store,
+        dbnum,
+        &[root],
+        Some(&old),
+    )
+    .await
+    .unwrap();
+    let stale = prepare().await;
+    // 另一个任务冻结回 g1，看到同一个根已对齐；不能影响先前以 g2 开工的任务。
+    stamp(&db, dbnum, &g1).await;
+    let next_rooms = TaskRoomCalculator::Frozen(Arc::new(old));
+    let next = ADMISSION_INPUTS
+        .scope(
+            (db.clone(), store.clone()),
+            TaskRoomAdmission::prepare(dbnum, &next_rooms),
+        )
+        .await;
+    assert!(next.into_request(&[], None).is_none());
+
+    // 修复 ACK 后，旧任务仍按冻结代号和开工时点名的根判决。
+    stamp(&db, dbnum, &g2).await;
+    let mut ack = store
+        .publication_ack(ProjectionScope::Current, root)
+        .unwrap();
+    assert_eq!(ack.room_generation.as_deref(), Some(g1.as_str()));
+    ack.room_generation = Some(g2.clone());
+    assert!(store.record_publication_ack(ProjectionScope::Current, root, ack));
+    assert!(prepare().await.into_request(&[], None).is_none());
+    assert_eq!(
+        stale.into_request(&[], None).unwrap().scope,
+        RoomRecomputeScope::Targeted {
+            swaps: vec![],
+            parked: vec![],
+            stale_roots: vec![root],
+            generation: g2,
+        }
+    );
 }

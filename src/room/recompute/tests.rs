@@ -1,18 +1,8 @@
 use crate::model_domain::room_trigger::{room_definition_change_excluding_cache_stamps, room_definition_change_excluding_cache_stamps_with_room_noun, room_definition_change_from_base_nouns_with_room_noun, room_definition_change_from_panel_descendants, room_only_work_item, room_definition_change, room_definition_change_from_base_nouns};
 use super::*;
 
-/// 旧六参数判决经准入快照入口走一遍，断言语义不变。
-fn request_for_task(
-    side_actions: &[ModelWorkItem],
-    refresh: Option<&RoomReferenceRefresh>,
-    alignment: Option<&DurableAlignment>,
-    swaps: &[PanelSwap],
-    parked: &[RoomRoots],
-    acked: &[AckedRoot],
-) -> Option<RoomRecomputeRequest> {
-    TaskRoomAdmission::from_parts(alignment.cloned(), parked.to_vec(), swaps.to_vec(), acked.to_vec())
-        .into_request(side_actions, refresh)
-}
+use crate::model_domain::model_update_plan::ModelWorkAction;
+use crate::room::resident::RoomReferenceRefresh;
 use crate::room::resident::PanelDelta;
 use e3d_model::ledger::{ChangeKind, LedgerEntry};
 
@@ -678,6 +668,30 @@ fn debt_sweep_plans_targeted_from_parked_and_swaps_and_falls_back_on_broken_chai
     );
 }
 
+#[test]
+fn task_and_sweep_only_count_generations_on_the_selected_chain() {
+    let mut behind = alignment(Some("g1"), "g3");
+    behind.stray = vec!["g2".into()];
+    let swaps = [swap("g1", "g2", moved_panel()), swap("g2", "g3", moved_panel())];
+    // 停放段优先，直接到 g3 时不能把未选中账本分支里的 g2 算作已覆盖。
+    let shortcut = [parked("g1", "g3", 7_997, &[11])];
+    for parked in [&shortcut[..], &[]] {
+        let request = TaskRoomAdmission::for_alignment(&behind)
+            .with_swaps(&swaps)
+            .with_parked(parked)
+            .into_request(&[], None)
+            .unwrap();
+        assert_eq!(request.scope, plan_debt_sweep_scope(&behind, &swaps, parked, &[]));
+        if parked.is_empty() {
+            assert!(matches!(request.scope, RoomRecomputeScope::Targeted { .. }));
+            assert!(!request.reason.contains("既不在准入链上"));
+        } else {
+            assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary);
+            assert!(request.reason.contains("（g2）既不在准入链上"));
+        }
+    }
+}
+
 /// 方案 S（issue #153）：清扫器定向结果在 `/health.room_build.debt_sweep.last_swept` 报
 /// `scope: "targeted"`、重算根数与耗时，在任务表 `room_rebuild` 记 `scope: "dbnum_targeted"`。
 #[tokio::test]
@@ -918,11 +932,11 @@ fn alignment(library: Option<&str>, resident: &str) -> DurableAlignment {
 #[test]
 fn a_task_recomputes_rooms_on_either_trigger() {
     let item = room_only_work_item(7997, "DESI", 163);
-    assert!(request_for_task(&[], None, None, &[], &[], &[]).is_none());
+    assert!(TaskRoomAdmission::disabled()
+        .into_request(&[], None).is_none());
     assert!(
-        request_for_task(
-            &[],
-            Some(&RoomReferenceRefresh::Rebuilt {
+        TaskRoomAdmission::disabled()
+            .into_request(&[], Some(&RoomReferenceRefresh::Rebuilt {
                 previous_key: Some("a".into()),
                 key: "b".into(),
                 generation_changed: false,
@@ -931,33 +945,22 @@ fn a_task_recomputes_rooms_on_either_trigger() {
                 diff: None,
                 panels: None,
                 elapsed_ms: 1,
-            }),
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .is_none(),
+            }))
+            .is_none(),
         "文件前进但房间 / 面板没变：代号不变，不重算"
     );
     assert!(
-        request_for_task(
-            &[],
-            Some(&RoomReferenceRefresh::Unchanged { key: "a".into() }),
-            Some(&alignment(Some("g"), "g")),
-            &[],
-            &[],
-            &[],
-        )
-        .is_none(),
+        TaskRoomAdmission::for_alignment(&alignment(Some("g"), "g"))
+            .into_request(&[], Some(&RoomReferenceRefresh::Unchanged { key: "a".into() }))
+            .is_none(),
         "库上与常驻同一代：不欠"
     );
-    let planned = request_for_task(std::slice::from_ref(&item), None, None, &[], &[], &[]).unwrap();
+    let planned = TaskRoomAdmission::disabled()
+        .into_request(std::slice::from_ref(&item), None).unwrap();
     assert!(planned.reason.contains("房间定义族"), "{planned:?}");
     assert_eq!(planned.scope, RoomRecomputeScope::WholeLibrary);
-    let swapped = request_for_task(
-        &[],
-        Some(&RoomReferenceRefresh::Rebuilt {
+    let swapped = TaskRoomAdmission::disabled()
+        .into_request(&[], Some(&RoomReferenceRefresh::Rebuilt {
             previous_key: None,
             key: "b".into(),
             generation_changed: true,
@@ -966,20 +969,15 @@ fn a_task_recomputes_rooms_on_either_trigger() {
             diff: Some("removed=1 recalc=0".into()),
             panels: None,
             elapsed_ms: 1,
-        }),
-        None,
-        &[],
-        &[],
-        &[],
-    )
-    .unwrap();
+        }))
+        .unwrap();
     assert!(swapped.reason.contains("换了房间代号") && swapped.reason.contains("removed=1"), "{swapped:?}");
-    let owed = request_for_task(&[], None, Some(&alignment(Some("old"), "new")), &[], &[], &[]).unwrap();
+    let owed = TaskRoomAdmission::for_alignment(&alignment(Some("old"), "new"))
+        .into_request(&[], None).unwrap();
     assert!(owed.reason.contains("old ≠ 此刻常驻代号 new"), "{owed:?}");
     assert_eq!(owed.scope, RoomRecomputeScope::WholeLibrary);
-    let all = request_for_task(
-        std::slice::from_ref(&item),
-        Some(&RoomReferenceRefresh::Rebuilt {
+    let all = TaskRoomAdmission::for_alignment(&alignment(None, "new"))
+        .into_request(std::slice::from_ref(&item), Some(&RoomReferenceRefresh::Rebuilt {
             previous_key: None,
             key: "b".into(),
             generation_changed: true,
@@ -988,13 +986,8 @@ fn a_task_recomputes_rooms_on_either_trigger() {
             diff: None,
             panels: None,
             elapsed_ms: 1,
-        }),
-        Some(&alignment(None, "new")),
-        &[],
-        &[],
-        &[],
-    )
-    .unwrap();
+        }))
+        .unwrap();
     assert_eq!(all.reason.matches("；").count(), 2, "三条触发合成一句: {all:?}");
 }
 
@@ -1062,9 +1055,9 @@ fn a_task_goes_targeted_only_when_the_ledger_explains_the_librarys_whole_debt() 
     );
     assert_eq!(scope_for_task(Some("g2"), Some("g2"), &[own.clone()], &[], &[]), RoomRecomputeScope::WholeLibrary);
     let item = room_only_work_item(7997, "DESI", 163);
-    let request = request_for_task(
-        std::slice::from_ref(&item),
-        Some(&RoomReferenceRefresh::Rebuilt {
+    let request = TaskRoomAdmission::for_alignment(&alignment(Some("g1"), "g2"))
+        .with_swaps(std::slice::from_ref(&own))
+        .into_request(std::slice::from_ref(&item), Some(&RoomReferenceRefresh::Rebuilt {
             previous_key: Some("k1".into()),
             key: "k2".into(),
             generation_changed: true,
@@ -1073,13 +1066,8 @@ fn a_task_goes_targeted_only_when_the_ledger_explains_the_librarys_whole_debt() 
             diff: None,
             panels: Some(delta.clone()),
             elapsed_ms: 1,
-        }),
-        Some(&alignment(Some("g1"), "g2")),
-        &[own.clone()],
-        &[],
-        &[],
-    )
-    .unwrap();
+        }))
+        .unwrap();
     assert_eq!(request.scope, targeted);
     assert_eq!(request.reason.matches("；").count(), 3, "{request:?}");
     assert!(
@@ -1189,15 +1177,10 @@ fn the_admission_walks_the_parked_chain_from_the_library_generation_to_the_resid
     }
     assert_eq!(scope_for_task(Some("g2"), Some("g2"), &[], &[g1_g2.clone()], &[]), RoomRecomputeScope::WholeLibrary);
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k2".into() };
-    let request = request_for_task(
-        &[],
-        Some(&unchanged),
-        Some(&alignment(Some("g1"), "g3")),
-        &[],
-        &[g1_g2.clone(), g2_g3.clone()],
-        &[],
-    )
-    .unwrap();
+    let request = TaskRoomAdmission::for_alignment(&alignment(Some("g1"), "g3"))
+        .with_parked(&[g1_g2.clone(), g2_g3.clone()])
+        .into_request(&[], Some(&unchanged))
+        .unwrap();
     assert_eq!(
         request.scope,
         RoomRecomputeScope::Targeted {
@@ -1283,7 +1266,9 @@ fn a_stale_ack_in_an_aligned_library_is_the_debt_itself_and_goes_targeted_on_its
     );
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
     let current = alignment(Some("g1"), "g1");
-    let request = request_for_task(&[], Some(&unchanged), Some(&current), &[], &[], &stale_two).expect("F3 alone triggers");
+    let request = TaskRoomAdmission::for_alignment(&current)
+        .with_acks(stale_two.to_vec())
+        .into_request(&[], Some(&unchanged)).expect("F3 alone triggers");
     assert_eq!(request.scope, empty_segment);
     assert!(
         request
@@ -1294,10 +1279,14 @@ fn a_stale_ack_in_an_aligned_library_is_the_debt_itself_and_goes_targeted_on_its
         request.reason
     );
     assert_eq!(request.reason.matches("；").count(), 0, "只有这一句");
-    assert!(request_for_task(&[], Some(&unchanged), Some(&current), &[], &[], &[acked(10, Some("g1"))]).is_none(), "都对得上：不欠");
+    assert!(TaskRoomAdmission::for_alignment(&current)
+        .with_acks([acked(10, Some("g1"))])
+        .into_request(&[], Some(&unchanged)).is_none(), "都对得上：不欠");
     let item = room_only_work_item(7997, "DESI", 163);
-    let planned = request_for_task(std::slice::from_ref(&item), Some(&unchanged), Some(&current), &[], &[], &stale_two)
-    .unwrap();
+    let planned = TaskRoomAdmission::for_alignment(&current)
+        .with_acks(stale_two.to_vec())
+        .into_request(std::slice::from_ref(&item), Some(&unchanged))
+        .unwrap();
     assert_eq!(planned.scope, RoomRecomputeScope::WholeLibrary);
     assert!(!planned.reason.contains("F3"), "{}", planned.reason);
     let back = RoomReferenceRefresh::Rebuilt {
@@ -1310,16 +1299,23 @@ fn a_stale_ack_in_an_aligned_library_is_the_debt_itself_and_goes_targeted_on_its
         panels: None,
         elapsed_ms: 1,
     };
-    let rebuilt = request_for_task(&[], Some(&back), Some(&current), &[], &[], &stale_two).unwrap();
+    let rebuilt = TaskRoomAdmission::for_alignment(&current)
+        .with_acks(stale_two.to_vec())
+        .into_request(&[], Some(&back)).unwrap();
     assert_eq!(rebuilt.scope, RoomRecomputeScope::WholeLibrary);
-    let chained = request_for_task(&[], Some(&unchanged), Some(&alignment(Some("g1"), "g2")), &[own.clone()], &[], &mixed)
-    .unwrap();
+    let chained = TaskRoomAdmission::for_alignment(&alignment(Some("g1"), "g2"))
+        .with_swaps(std::slice::from_ref(&own))
+        .with_acks(mixed)
+        .into_request(&[], Some(&unchanged))
+        .unwrap();
     assert_eq!(chained.reason.matches("；").count(), 2, "{}", chained.reason);
     assert!(
         matches!(&chained.scope, RoomRecomputeScope::Targeted { stale_roots, .. } if stale_roots.len() == 2),
         "{chained:?}"
     );
-    assert!(request_for_task(&[], Some(&unchanged), None, &[], &[], &stale_two).is_none());
+    assert!(TaskRoomAdmission::disabled()
+        .with_acks(stale_two.to_vec())
+        .into_request(&[], Some(&unchanged)).is_none());
 }
 
 /// F3 落库（2026-09-19）：库上 == 常驻、③ 不欠、账本没段，而水位行上记着「盖章之后本库有根按另一代写过边」
@@ -1350,20 +1346,16 @@ fn the_library_owes_a_recompute_when_the_watermark_remembers_writes_at_another_g
 
     // 重启后：进程内没有 ACK → 整库；原因只有 F3 落库那一句。
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
-    let request = request_for_task(&[], Some(&unchanged), Some(&current), &[], &[], &[])
+    let request = TaskRoomAdmission::for_alignment(&current)
+        .into_request(&[], Some(&unchanged))
         .expect("the watermark cell alone triggers");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary);
     assert!(request.reason.contains("F3 落库") && request.reason.matches("；").count() == 0, "{}", request.reason);
     current.stray_written_here = vec!["g2".to_string()];
-    let request = request_for_task(
-        &[],
-        Some(&unchanged),
-        Some(&current),
-        &[],
-        &[],
-        &[acked(10, Some("g1")), acked(30, Some("g2"))],
-    )
-    .unwrap();
+    let request = TaskRoomAdmission::for_alignment(&current)
+        .with_acks([acked(10, Some("g1")), acked(30, Some("g2"))])
+        .into_request(&[], Some(&unchanged))
+        .unwrap();
     assert_eq!(
         request.scope,
         RoomRecomputeScope::Targeted {
@@ -1404,7 +1396,9 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
         },
         "准入本身只看得见 g3 那一根"
     );
-    let request = request_for_task(&[], Some(&unchanged), Some(&current), &[], &[], &witnesses)
+    let request = TaskRoomAdmission::for_alignment(&current)
+        .with_acks(witnesses)
+        .into_request(&[], Some(&unchanged))
         .expect("the cell alone triggers");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary);
     assert!(
@@ -1418,24 +1412,23 @@ fn a_stray_generation_nobody_here_wrote_and_no_chain_explains_forces_the_whole_l
     );
     current.stray = vec!["g2".to_string()];
     current.stray_written_here = Vec::new();
-    let request = request_for_task(
-        &[],
-        Some(&unchanged),
-        Some(&current),
-        &[],
-        &[],
-        &[acked(10, Some("g1")), acked(30, Some("g2"))],
-    )
-    .unwrap();
+    let request = TaskRoomAdmission::for_alignment(&current)
+        .with_acks([acked(10, Some("g1")), acked(30, Some("g2"))])
+        .into_request(&[], Some(&unchanged))
+        .unwrap();
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary, "有见证 ≠ 全见证：这一世没写过 g2，格里的 g2 就是别人的");
     let mut behind = alignment(Some("g1"), "g3");
     behind.stray = vec!["g2".to_string()];
     let direct = swap("g1", "g3", moved_panel());
-    let request = request_for_task(&[], None, Some(&behind), &[direct.clone()], &[], &[]).unwrap();
+    let request = TaskRoomAdmission::for_alignment(&behind)
+        .with_swaps(std::slice::from_ref(&direct))
+        .into_request(&[], None).unwrap();
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary);
     assert!(request.reason.contains("g1 ≠ 此刻常驻代号 g3") && request.reason.contains("（g2）既不在准入链上"), "{}", request.reason);
     let via_g2 = [swap("g1", "g2", moved_panel()), swap("g2", "g3", moved_panel()),];
-    let request = request_for_task(&[], None, Some(&behind), &via_g2, &[], &[]).unwrap();
+    let request = TaskRoomAdmission::for_alignment(&behind)
+        .with_swaps(&via_g2)
+        .into_request(&[], None).unwrap();
     assert_eq!(
         request.scope,
         RoomRecomputeScope::Targeted {
@@ -2087,7 +2080,8 @@ fn task_admission_reads_swaps_and_acks_only_when_alignment_allows() {
 #[test]
 fn task_admission_without_alignment_still_honours_room_only_items() {
     let item = room_only_work_item(7_935, "DESI", 163);
-    let request = request_for_task(std::slice::from_ref(&item), None, None, &[], &[], &[])
+    let request = TaskRoomAdmission::disabled()
+        .into_request(std::slice::from_ref(&item), None)
         .expect("RoomOnly 单独触发");
     assert!(matches!(request.scope, RoomRecomputeScope::WholeLibrary));
 }

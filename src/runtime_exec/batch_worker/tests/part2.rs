@@ -940,25 +940,33 @@ fn failed_non_regen_work_blocks_the_batch_regen_worklist() {
 
 /// SAVEWORK 连带的 SYST 批次排在设计库窗口前头时，会替设计库付那次常驻房间模型重建（8023 实测 10.4 s）。
 /// 三处都得过同一道 `room_half` 门；设计库与目录库照旧走。
-#[test]
-fn meta_batches_skip_the_room_half() {
-    assert!(room_half_applies(false, "DESI"));
-    assert!(room_half_applies(false, "ISOD"));
-    assert!(room_half_applies(false, "CATA"));
-    for meta in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
-        assert!(!room_half_applies(false, meta), "{meta}");
-    }
-    assert!(!room_half_applies(true, "DESI"));
-    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
-    let gate = body.find("let room_half = room_half_applies(defer_model_phase, &job.db_type);").expect("room_half 门");
-    for gated in [
-        "refresh_room_reference_before_task(job.dbnum)",
-        "TaskRoomCalculator::freeze()",
-        "TaskRoomAdmission::prepare(job.dbnum, &rooms)",
+#[tokio::test]
+async fn meta_batches_skip_the_room_half() {
+    for (deferred, db_type, expected) in [
+        (false, "DESI", true),
+        (false, "ISOD", true),
+        (false, "CATA", true),
+        (false, "SYST", false),
+        (false, "DICT", false),
+        (false, "COMM", false),
+        (false, "MISC", false),
+        (false, "GLB", false),
+        (false, "GLOB", false),
+        (false, "syst", false),
+        (true, "DESI", false),
+        (true, "CATA", false),
     ] {
-        let at = body.find(gated).unwrap_or_else(|| panic!("{gated}"));
-        assert!(at > gate, "{gated} 必须在 room_half 门之后");
+        let mut calls = 0;
+        let result = run_room_half(deferred, db_type, async {
+            calls += 1;
+        })
+        .await;
+        assert_eq!(
+            calls,
+            usize::from(expected),
+            "{db_type} deferred={deferred}"
+        );
+        assert_eq!(result.is_some(), expected);
     }
 }
 
