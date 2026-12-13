@@ -192,9 +192,8 @@ fn room_rebuild_regression_health_alignment_debt_uses_the_same_owed_verdict() {
     );
     let runtime_health = include_str!("../../../src/runtime_exec/runtime_status/health.rs");
     assert!(
-        runtime_health.contains(
-            r#""alignment_debt": crate::room::recompute::alignment_debt_health().await"#
-        ),
+        runtime_health.contains(r#""alignment_debt": alignment_debt"#)
+            && runtime_health.contains("try_alignment_debt_health()"),
         "room_build 要挂上 alignment_debt——不读 stderr 就能看见哪几间库欠着整库房间重算"
     );
 }
