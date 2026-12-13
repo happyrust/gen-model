@@ -270,47 +270,47 @@ fn evaluate_alignment_debt(
     }
 }
 
-async fn collect_alignment_debt() -> Option<AlignmentDebtSnapshot> {
+/// 调用方负责等待预算。未启用或尚未就绪是空读数，水位查询失败则保留错误。
+async fn collect_alignment_debt() -> anyhow::Result<Option<AlignmentDebtSnapshot>> {
     if !crate::options::store_mode().is_durable() {
-        return None;
+        return Ok(None);
     }
     let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
-        Ok(None) | Err(_) => return None,
+        Ok(None) | Err(_) => return Ok(None),
     };
     let resident = rooms.resident_generation().to_owned();
     let expected: Option<BTreeSet<u32>> = rooms
         .expected_dbnums()
         .map(|dbnums| dbnums.iter().copied().collect());
-    // 水位列表走 Surreal；共享盘或库抖动时这一读会挂住，把 /health 和欠账清扫一起拖死。
-    let states = match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        crate::store_ops::dbnum_state::list_registered(),
-    )
-    .await
-    {
-        Ok(Ok(states)) => states,
-        Ok(Err(error)) => {
+    let states = crate::store_ops::dbnum_state::list_registered()
+        .await
+        .inspect_err(|error| {
             log::warn!("房间欠账评估读已注册水位列表失败，这一轮不点名欠账: {error:#}");
-            return None;
-        }
-        Err(elapsed) => {
-            log::warn!("房间欠账评估读已注册水位列表超时（2 秒），这一轮不点名欠账: {elapsed}");
-            return None;
-        }
-    };
+        })?;
     let store = ModelMemoryStore::global();
-    Some(evaluate_alignment_debt(
+    Ok(Some(evaluate_alignment_debt(
         &resident,
         expected,
         states,
         |dbnum| store.stray_generations_written(dbnum),
-    ))
+    )))
+}
+
+/// 后台清扫与原有 Option 接口独立限时，不叠加 HTTP 分项预算。
+async fn bounded_alignment_debt() -> Option<AlignmentDebtSnapshot> {
+    match tokio::time::timeout(std::time::Duration::from_secs(2), collect_alignment_debt()).await {
+        Ok(result) => result.ok().flatten(),
+        Err(elapsed) => {
+            log::warn!("房间欠账评估读已注册水位列表超时（2 秒），这一轮不点名欠账: {elapsed}");
+            None
+        }
+    }
 }
 
 pub async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
     Some(
-        collect_alignment_debt()
+        bounded_alignment_debt()
             .await?
             .owed_in_scope
             .into_iter()
@@ -320,7 +320,15 @@ pub async fn owed_dbnums_in_scope() -> Option<Vec<u32>> {
 }
 
 pub async fn alignment_debt_health() -> Option<serde_json::Value> {
-    let snapshot = collect_alignment_debt().await?;
+    bounded_alignment_debt().await.map(render_alignment_debt)
+}
+
+/// 供健康检查统一限时和记名，保留失败与未启用的区别。
+pub(crate) async fn try_alignment_debt_health() -> anyhow::Result<Option<serde_json::Value>> {
+    Ok(collect_alignment_debt().await?.map(render_alignment_debt))
+}
+
+fn render_alignment_debt(snapshot: AlignmentDebtSnapshot) -> serde_json::Value {
     let render_entry = |item: OwedLibraryDebt| {
         serde_json::json!({
             "dbnum": item.dbnum,
@@ -341,14 +349,14 @@ pub async fn alignment_debt_health() -> Option<serde_json::Value> {
         .into_iter()
         .map(render_entry)
         .collect();
-    Some(serde_json::json!({
+    serde_json::json!({
         "resident_generation": snapshot.resident,
         "expected_dbnums": snapshot
             .expected
             .map(|scope| scope.into_iter().collect::<Vec<_>>()),
         "owed_dbnums": owed_dbnums,
         "owed_outside_scope": owed_outside_scope,
-    }))
+    })
 }
 
 /// 最近一次整库房间重算的逐库留底（进程内账本，`/health` 欠账点名的「为什么欠」格，issue #57）。
@@ -2900,7 +2908,7 @@ fn sweep_guard_skip_reason(
 
 /// 一个 tick 做的事：取欠账名单 → 逐个库补 → 记下这一 tick 的结果。
 /// * 队列暂停或整库重建 `edge_recompute_in_flight` / `rebuild_in_progress` 时让位跳过；
-/// * `collect_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
+/// * `bounded_alignment_debt()` 回 `None` = 这一面不作数（开关关着 / 非落盘 / 常驻参照没装上），直接跳过；
 /// * 单库的 `try_lock_dbnum_task` 拿不到 = 那个库有任务在飞，跳过它且不占每拍名额。
 /// 单库失败不中断整轮：记进 `note_recompute_attempt`，按指数退避 + 轮转推进，连续同因失败不刷任务表。
 /// 有跨库停放命中的库排在本拍最前，有模型行的库优先沿准入链走定向重算（#153 方案 S），链断或定不了时退整库。
@@ -2914,7 +2922,7 @@ async fn sweep_once(
     ) {
         return SweepOutcome::skipped(reason);
     }
-    let owed = collect_alignment_debt().await.map(|snapshot| {
+    let owed = bounded_alignment_debt().await.map(|snapshot| {
         snapshot
             .owed_in_scope
             .into_iter()
