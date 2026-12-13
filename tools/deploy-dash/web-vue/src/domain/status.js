@@ -668,7 +668,7 @@ export function canStopSingleService(agentInfo) {
   if (!agentInfo) return true;
   if (agentInfo.mock) return true;
   const caps = Array.isArray(agentInfo.caps) ? agentInfo.caps : [];
-  return caps.includes('service.stop') || caps.includes('single_stop');
+  return caps.includes('jobs.stop_single') || caps.includes('service.stop') || caps.includes('single_stop');
 }
 
 // 旧签名 singleStopDisabledTip()，原来读 agentInfo
