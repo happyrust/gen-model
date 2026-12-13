@@ -517,9 +517,11 @@ async fn sweep_candidates_stops_early_when_rebuild_starts_mid_tick() {
     use crate::store_ops::task_registry::TaskRegistry;
     use std::sync::atomic::{AtomicBool, Ordering};
     let registry = TaskRegistry::default();
+    // 库号与 8910（停放命中用例）错开：并行时两条都会对库加 `try_lock_dbnum_task`，
+    // 撞号会让这里跳过首库、改试下一库。
     let owed = vec![
-        (8910, "欠重算".to_string()),
-        (8911, "欠重算".to_string()),
+        (8920, "欠重算".to_string()),
+        (8921, "欠重算".to_string()),
     ];
     let state = std::sync::Mutex::new(DebtSweepState::default());
     let stop = AtomicBool::new(false);
@@ -539,7 +541,7 @@ async fn sweep_candidates_stops_early_when_rebuild_starts_mid_tick() {
         },
     )
     .await;
-    assert_eq!(attempted_dbnums, vec![8910]);
+    assert_eq!(attempted_dbnums, vec![8920]);
     assert_eq!(tick.swept.len(), 1);
     assert!(!tick.continue_immediately);
     assert!(state.lock().unwrap().failures.is_empty());
