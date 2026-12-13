@@ -116,7 +116,7 @@ pub(crate) fn stray_generations_owed(library: Option<&str>, stray: &[String]) ->
 
 /// 第三条触发的取数：库上那一格与两枚水位同一行（`DbnumState::read`），常驻代号是**本任务冻好的那台计算器**的
 /// 从那台计算器上取。冻不出 / 开关关（`None`）= 没有可对齐的目标，直接 `None`；水位行读不出**不**触发（读错不是
-pub(crate) async fn durable_alignment(
+async fn durable_alignment(
     dbnum: u32,
     resident: Option<&str>,
 ) -> Option<DurableAlignment> {
@@ -360,6 +360,9 @@ fn recompute_attempt_for(dbnum: u32) -> Option<RecomputeAttempt> {
 /// 准入链的一种段。
 pub(crate) use crate::room::resident::PanelSwap;
 
+mod admission;
+pub(crate) use admission::TaskRoomAdmission;
+
 /// 这个任务的房间重算要算多大范围（ADR-073 D13 反查，2026-09-17）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RoomRecomputeScope {
@@ -456,7 +459,7 @@ pub(crate) fn acked_roots(store: &ModelMemoryStore, dbnum: u32) -> Vec<AckedRoot
 
 /// [`acked_roots`] 的执行体取数：两个执行体在读过库上那一格之后调。说不出常驻代号 / 库上那一格读不出（`alignment` 为 `None`）
 /// 就没有可比对的目标，不取。
-pub(crate) fn acked_roots_for_task(
+fn acked_roots_for_task(
     dbnum: u32,
     alignment: Option<&DurableAlignment>,
 ) -> Vec<AckedRoot> {
@@ -575,7 +578,7 @@ fn walk_chain<'a>(
 }
 
 /// 换代段账本（M1）的取数，两个执行体在读过库上那一格之后调：库上欠着（③）才拿账本里的段去接准入链；不欠 / 说不出
-pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelSwap> {
+fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelSwap> {
     match alignment.map(DurableAlignment::owed) {
         Some(Some(_)) => crate::room::resident::swap_segments(),
         _ => Vec::new(),
@@ -584,7 +587,7 @@ pub(crate) fn swaps_for_task(alignment: Option<&DurableAlignment>) -> Vec<PanelS
 
 /// 停放链（U3 b 档）的取数，两个执行体在开工前对齐、读过库上那一格之后调：库上欠着（③）才拿本库槽里的停放物去接
 /// 水位读不出）不动槽、也不接链。
-pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<RoomRoots> {
+fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) -> Vec<RoomRoots> {
     match alignment.map(DurableAlignment::owed) {
         Some(Some(_)) => crate::room::reverse::pending(dbnum),
         Some(None) => {
@@ -604,7 +607,7 @@ pub(crate) fn parked_for_task(dbnum: u32, alignment: Option<&DurableAlignment>) 
 /// （本窗碰了房间定义族）、开工前对齐换了房间代号、库上整库对齐代号欠着（[`DurableAlignment::owed`]）；第四句是
 /// 单独也触发（空段定向）。都没有 = `None`。范围由 [`scope_for_task`] 定（账本里的换代段 `swaps` + 停放链 `parked` +
 /// 点名的 `stale_roots`）；库上已与常驻同代却被 ①/② 问到仍按整库办——它们说不出欠什么，整库覆盖 F3 点名的那几根。
-pub(crate) fn request_for_task(
+fn decide_request(
     side_actions: &[ModelWorkItem],
     refresh: Option<&RoomReferenceRefresh>,
     alignment: Option<&DurableAlignment>,

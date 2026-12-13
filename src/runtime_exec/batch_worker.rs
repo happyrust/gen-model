@@ -1464,17 +1464,8 @@ pub(crate) async fn execute_model_only_body(
     // 第三条触发（电平型）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等 = 欠一次整库重算；
     // 同一份读数也给定向准入（库上是不是上一代，`room::recompute::scope_for_task`）。常驻代号取冻好的那台
     // （H1，2026-09-19）：准入链的终点与收尾定向重算用的计算器必须是同一台，不再另读一次生命周期。
-    let alignment =
-        crate::room::recompute::durable_alignment(job.dbnum, rooms.generation())
-            .await;
-    // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链。
-    let parked =
-        crate::room::recompute::parked_for_task(job.dbnum, alignment.as_ref());
-    // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::room::recompute::swaps_for_task(alignment.as_ref());
-    // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
-    let acked =
-        crate::room::recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
+    let admission =
+        crate::room::recompute::TaskRoomAdmission::prepare(job.dbnum, &rooms).await;
 
     registry.set_stage(&job.task_id, "pre_generation");
     let mut failed = false;
@@ -1581,14 +1572,7 @@ pub(crate) async fn execute_model_only_body(
     let room_recompute = if failed || whole_library_model_only(job) {
         None
     } else {
-        crate::room::recompute::request_for_task(
-            &side_actions,
-            Some(&room_reference),
-            alignment.as_ref(),
-            &swaps,
-            &parked,
-            &acked,
-        )
+        admission.into_request(&side_actions, Some(&room_reference))
     };
 
     DataBatchTaskResult {
@@ -2084,20 +2068,11 @@ pub(crate) async fn execute_frozen_batch_body(
     // 第三条触发（电平型，2026-09-17）：库上 durable 侧的整库对齐代号与本任务冻的计算器代号不等
     // = 这个库欠一次整库重算。前两条触发的原因只活在本任务里，拆窗 / 单元失败 / 刷盘没齐都会把它丢掉；
     registry.set_stage(&job.task_id, "room_alignment");
-    let alignment = if room_half {
-        crate::room::recompute::durable_alignment(job.dbnum, rooms.generation())
-            .await
+    let admission = if room_half {
+        crate::room::recompute::TaskRoomAdmission::prepare(job.dbnum, &rooms).await
     } else {
-        None
+        crate::room::recompute::TaskRoomAdmission::disabled()
     };
-    // 停放链（U3 b 档）：别的库定向重算时停放给本库的根级工作项，库上欠着才取来接准入链（`alignment` 为 `None` 时不动槽）。
-    let parked =
-        crate::room::recompute::parked_for_task(job.dbnum, alignment.as_ref());
-    // 换代段账本（M1）：本进程每一次常驻重建记下的 `from → to → 面板变化`，库上欠着才取来接准入链。
-    let swaps = crate::room::recompute::swaps_for_task(alignment.as_ref());
-    // 投影里本库每一根 ACK 的房间代号（F3）：库上已与常驻同代时，代号不等的根就是欠账本身（盖章之后中间那一代
-    let acked =
-        crate::room::recompute::acked_roots_for_task(job.dbnum, alignment.as_ref());
 
     // SYST 数据落库后：MDB / CURD 就在这个库里，本期执行范围可能刚被它撑宽。先重读 SYS 里的
     // MDB 声明、按新声明重做成员绑定（ADR-085 D2：读成功才换，失败留旧并写进本批回执），再让
@@ -2274,14 +2249,7 @@ pub(crate) async fn execute_frozen_batch_body(
     let room_recompute = if defer_model_phase || settlement_failed {
         None
     } else {
-        crate::room::recompute::request_for_task(
-            &side_actions,
-            room_reference.as_ref(),
-            alignment.as_ref(),
-            &swaps,
-            &parked,
-            &acked,
-        )
+        admission.into_request(&side_actions, room_reference.as_ref())
     };
 
     let batch_slice: Vec<DataBatchResult> = batch.clone().into_iter().collect();

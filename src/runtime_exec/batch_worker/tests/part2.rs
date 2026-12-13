@@ -956,7 +956,7 @@ fn meta_batches_skip_the_room_half() {
     for gated in [
         "refresh_room_reference_before_task(job.dbnum)",
         "TaskRoomCalculator::freeze()",
-        "durable_alignment(job.dbnum, rooms.generation())",
+        "TaskRoomAdmission::prepare(job.dbnum, &rooms)",
     ] {
         let at = body.find(gated).unwrap_or_else(|| panic!("{gated}"));
         assert!(at > gate, "{gated} 必须在 room_half 门之后");

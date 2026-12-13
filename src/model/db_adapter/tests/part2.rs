@@ -669,7 +669,7 @@ async fn a_mid_task_generation_swap_keeps_the_targeted_recompute_on_the_task_cal
 #[tokio::test]
 async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_resident_returns() {
     use crate::room::recompute::{
-        AckedRoot, DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task,
+        AckedRoot, DurableAlignment, RoomRecomputeScope, acked_roots, TaskRoomAdmission,
         scope_for_task,
     };
     use crate::room::resident::RoomReferenceRefresh;
@@ -704,7 +704,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
         vec![AckedRoot { root: a1, room_generation: Some(g1.clone()), }]
     );
     assert!(
-        request_for_task(&[], Some(&unchanged), Some(&aligned), &[], &[], &acked_roots(&store, BATCH_DBNUM)).is_none(),
+        TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked_roots(&store, BATCH_DBNUM)).into_request(&[], Some(&unchanged)).is_none(),
         "库上 g1 == 常驻 g1、ACK 都是 g1：不欠"
     );
     persist_roots_batched(PersistTarget::new(&db, PersistMedium::Mem), &store, BATCH_DBNUM, &[a2, a3], Some(&calc_g2))
@@ -741,7 +741,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
         },
         "空段定向：只点名 ACK 不是 g1 的两根"
     );
-    let request = request_for_task(&[], Some(&unchanged), Some(&aligned), &[], &[], &acked).expect("F3 alone triggers");
+    let request = TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked.clone()).into_request(&[], Some(&unchanged)).expect("F3 alone triggers");
     assert_eq!(request.scope, scope);
     assert!(request.reason.contains("投影里 2 根的 ACK 房间代号不在准入链上"), "{}", request.reason);
     let RoomRecomputeScope::Targeted { stale_roots, .. } = &scope else {
@@ -767,7 +767,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
     assert_eq!(ack(a2).as_deref(), Some(g1.as_str()));
     assert_eq!(ack(a3).as_deref(), Some(g1.as_str()), "空根的 ACK 也对齐——否则每个任务都再点名一次、读侧一票否决它");
     assert!(
-        request_for_task(&[], Some(&unchanged), Some(&aligned), &[], &[], &acked_roots(&store, BATCH_DBNUM)).is_none(),
+        TaskRoomAdmission::from_parts(Some(aligned.clone()), Vec::new(), Vec::new(), acked_roots(&store, BATCH_DBNUM)).into_request(&[], Some(&unchanged)).is_none(),
         "算齐之后不欠"
     );
     recompute_dbnum_room_edges(
@@ -809,7 +809,7 @@ async fn a_root_generated_in_a_transient_generation_is_repaired_when_the_residen
 /// 现在：刷盘一组按 g2 写边、而库上盖章的是 g1 → 随那一组同一笔事务在水位行记 `model_room_stray_generations += [g2]`
 #[tokio::test]
 async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_the_recompute() {
-    use crate::room::recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task};
+    use crate::room::recompute::{DurableAlignment, RoomRecomputeScope, acked_roots, TaskRoomAdmission};
     use crate::room::resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
     let a2 = RefNo::new(24383, 30);
@@ -885,7 +885,7 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
         "{alignment:?}"
     );
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
-    let request = request_for_task(&[], Some(&unchanged), Some(&alignment), &[], &[], &acked_roots(&fresh, BATCH_DBNUM))
+    let request = TaskRoomAdmission::from_parts(Some(alignment.clone()), Vec::new(), Vec::new(), acked_roots(&fresh, BATCH_DBNUM)).into_request(&[], Some(&unchanged))
     .expect("the watermark cell rearms the recompute after a restart");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary, "进程内没有 ACK 可点名：整库（多算不漏算）");
     let report = recompute_dbnum_room_edges(
@@ -932,7 +932,7 @@ async fn a_stray_generation_survives_a_restart_on_the_watermark_row_and_rearms_t
 async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_even_when_another_generation_is_witnessed()
  {
     use crate::room::recompute::{
-        DurableAlignment, RoomRecomputeScope, acked_roots, request_for_task, scope_for_task,
+        DurableAlignment, RoomRecomputeScope, acked_roots, TaskRoomAdmission, scope_for_task,
     };
     use crate::room::resident::RoomReferenceRefresh;
     let a1 = ROOM_ROOT_A;
@@ -1014,7 +1014,7 @@ async fn a_stray_generation_written_before_the_restart_forces_the_whole_library_
         stray_written_here: after.stray_generations_written(BATCH_DBNUM),
     };
     let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
-    let request = request_for_task(&[], Some(&unchanged), Some(&alignment), &[], &[], &acked).expect("the cell owes");
+    let request = TaskRoomAdmission::from_parts(Some(alignment.clone()), Vec::new(), Vec::new(), acked.clone()).into_request(&[], Some(&unchanged)).expect("the cell owes");
     assert_eq!(request.scope, RoomRecomputeScope::WholeLibrary, "{}", request.reason);
     assert!(request.reason.contains("F3 落库") && request.reason.contains("也不是本进程这一世写的"), "{}", request.reason);
     let report = recompute_dbnum_room_edges(

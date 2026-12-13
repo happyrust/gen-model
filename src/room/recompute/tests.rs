@@ -1,5 +1,18 @@
 use crate::model_domain::room_trigger::{room_definition_change_excluding_cache_stamps, room_definition_change_excluding_cache_stamps_with_room_noun, room_definition_change_from_base_nouns_with_room_noun, room_definition_change_from_panel_descendants, room_only_work_item, room_definition_change, room_definition_change_from_base_nouns};
 use super::*;
+
+/// 旧六参数判决经准入快照入口走一遍，断言语义不变。
+fn request_for_task(
+    side_actions: &[ModelWorkItem],
+    refresh: Option<&RoomReferenceRefresh>,
+    alignment: Option<&DurableAlignment>,
+    swaps: &[PanelSwap],
+    parked: &[RoomRoots],
+    acked: &[AckedRoot],
+) -> Option<RoomRecomputeRequest> {
+    TaskRoomAdmission::from_parts(alignment.cloned(), parked.to_vec(), swaps.to_vec(), acked.to_vec())
+        .into_request(side_actions, refresh)
+}
 use crate::room::resident::PanelDelta;
 use e3d_model::ledger::{ChangeKind, LedgerEntry};
 
@@ -831,7 +844,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     let executor = worker
         .split_once("async fn execute_frozen_batch_body(")
         .expect("执行体").1.split_once("fn batch_regen_is_allowed(").expect("执行体边界").0;
-    assert!(executor.contains("recompute::request_for_task("), "执行体把「要不要整库重算」交出去: {executor}");
+    assert!(executor.contains("admission.into_request("), "执行体把「要不要整库重算」交出去: {executor}");
     // 从冻好的那台取（`rooms.generation()`，H1 2026-09-19），不另读生命周期——准入链的终点与收尾定向重算用的
     for (label, body) in [
         ("批次执行体", executor),
@@ -843,40 +856,15 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
         let frozen = body
             .find("TaskRoomCalculator::freeze()")
             .unwrap_or_else(|| panic!("{label}: 一任务一台，对齐之后冻一次"));
-        let owed = body
-            .find("recompute::durable_alignment(job.dbnum, rooms.generation())")
-            .unwrap_or_else(|| {
-                panic!("{label}: 要拿本任务冻的计算器代号读库上的整库对齐代号（第三条触发 / 定向准入）: {body}")
-            });
-        let parked = body
-            .find("recompute::parked_for_task(job.dbnum, alignment.as_ref())")
-            .unwrap_or_else(|| panic!("{label}: 停放链（U3 b 档）按库上那一格取: {body}"));
-        let swaps = body
-            .find("recompute::swaps_for_task(alignment.as_ref())")
-            .unwrap_or_else(|| panic!("{label}: 换代段账本（M1）按库上那一格取: {body}"));
-        let acked = body
-            .find("recompute::acked_roots_for_task(job.dbnum, alignment.as_ref())")
-            .unwrap_or_else(|| {
-                panic!("{label}: 投影里 ACK 的房间代号（F3）按库上那一格取: {body}")
-            });
+        let prepare = body
+            .find("TaskRoomAdmission::prepare(job.dbnum, &rooms)")
+            .unwrap_or_else(|| panic!("{label}: 冻好计算器之后用同一台准备准入快照: {body}"));
         let request = body
-            .find("recompute::request_for_task(")
-            .unwrap_or_else(|| panic!("{label}: request_for_task"));
+            .find("admission.into_request(&side_actions, ")
+            .unwrap_or_else(|| panic!("{label}: 任务主体之后用掉准入快照: {body}"));
         assert!(
-            refresh < frozen
-                && frozen < owed
-                && owed < parked
-                && parked < swaps
-                && swaps < acked
-                && acked < request,
-            "{label}: 对齐 → 冻计算器 → 读库上那一格 → 取停放链 → 取账本 → 取 ACK 代号 → 合成触发，顺序不能乱"
-        );
-        assert!(
-            body.contains("alignment.as_ref(),")
-                && body.contains("&swaps,")
-                && body.contains("&parked,")
-                && body.contains("&acked,"),
-            "{label}: 库上那一格、账本段、停放链与 ACK 代号要真的传进 request_for_task（三条触发、定向准入与 F3 点名都从它出发）: {body}"
+            refresh < frozen && frozen < prepare && prepare < request,
+            "{label}: 对齐 → 冻计算器 → 开工采集准入 → 收尾判决，顺序不能乱"
         );
         assert!(body.contains("room_calculator: rooms.frozen().cloned(),"), "{label}: 冻的那台随回执交给收尾段，定向重算复用它（H1）: {body}");
         assert!(!body.contains("resident_room_generation()"), "{label}: 常驻代号只从冻好的那台取，不另读生命周期（H1）");
@@ -884,8 +872,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     // `side_actions` 进来，这里此前硬编码 `room_recompute: None`，停机期间的 PANE 改动被静默吃掉。
     let model_only = function_body(worker, "async fn execute_model_only_body(");
     assert!(
-        model_only.contains("recompute::request_for_task(")
-            && model_only.contains("Some(&room_reference)"),
+        model_only.contains("admission.into_request(&side_actions, Some(&room_reference))"),
         "ModelOnly 执行体也要把「要不要整库重算」交出去（三条触发都带上）: {model_only}"
     );
     // 规划失败的早退（模型半边没跑）仍是 `None`；跑完的那一份回执必须接住上面那句的结果。
