@@ -2091,3 +2091,17 @@ fn task_admission_without_alignment_still_honours_room_only_items() {
         .expect("RoomOnly 单独触发");
     assert!(matches!(request.scope, RoomRecomputeScope::WholeLibrary));
 }
+
+/// Meta 库与延迟路径拿到的空快照：不采集任何准入依据，没有工作项与刷新换代时不产生重算请求，
+/// 有 RoomOnly 时仍整库重算。
+#[test]
+fn a_disabled_admission_reads_nothing_and_only_honours_explicit_triggers() {
+    assert!(TaskRoomAdmission::disabled().into_request(&[], None).is_none());
+    let unchanged = RoomReferenceRefresh::Unchanged { key: "k".into() };
+    assert!(TaskRoomAdmission::disabled().into_request(&[], Some(&unchanged)).is_none());
+    let item = room_only_work_item(7_936, "DESI", 163);
+    let request = TaskRoomAdmission::disabled()
+        .into_request(std::slice::from_ref(&item), None)
+        .expect("RoomOnly 单独触发");
+    assert!(matches!(request.scope, RoomRecomputeScope::WholeLibrary));
+}

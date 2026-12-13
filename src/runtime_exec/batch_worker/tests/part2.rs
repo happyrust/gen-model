@@ -952,7 +952,6 @@ fn meta_batches_skip_the_room_half() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     let gate = body.find("let room_half = room_half_applies(defer_model_phase, &job.db_type);").expect("room_half 门");
-    assert_eq!(body.matches("if room_half {").count(), 3, "对齐 / 冻计算器 / 查欠账三处都要过 room_half 门");
     for gated in [
         "refresh_room_reference_before_task(job.dbnum)",
         "TaskRoomCalculator::freeze()",
