@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 「房间 · 计算复核」：开关、每库七类计数、问题表（按构件 / 按最小交付单元 / 按面板对）。数据和动作都在 roomAuditStore。
-import { onMounted } from 'vue';
+import { onMounted, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useRoomsStore } from '../../stores/roomsStore';
@@ -12,6 +12,13 @@ const rooms = useRoomsStore();
 onMounted(() => {
   if (ui.curView === 'rooms') void audit.load();
 });
+
+/** 手动复核时选的库号（可从已复核过的库里挑，也可直接输入） */
+const runDb = ref('');
+function onRunDb(): void {
+  const n = Number(runDb.value);
+  if (Number.isInteger(n) && n > 0) void audit.runDbnum(n);
+}
 
 const PROBLEM_CLASSES = ELEMENT_CLASSES.filter((c) => c.key !== 'correct');
 
@@ -44,6 +51,10 @@ function pick(dbnum: number, key: string): void {
           <input id="room-audit-switch" type="checkbox" :checked="audit.head.configured" :disabled="audit.busy || (audit.data && audit.data.reachable === false && audit.data.configured === undefined)" @change="onToggle"><span>开启房间计算复核</span>
         </label>
         <span v-if="audit.head.restart" id="room-audit-restart" class="tag-pill">需重启后端</span>
+        <input id="room-audit-run-dbnum" v-model="runDb" type="number" min="1" list="room-audit-dbnum-list" placeholder="库号" aria-label="要复核的库号" style="width: 6em" :disabled="!audit.head.canRun || audit.busy" @keyup.enter="onRunDb">
+        <datalist id="room-audit-dbnum-list"></datalist>
+        <button id="room-audit-run-one" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy || !runDb" data-tip="手动复核这个库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="onRunDb">复核该库</button>
+        <button id="room-audit-run-all" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="手动复核全部含房间的库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="audit.runAll()">复核全部库</button>
         <button id="room-audit-refresh" class="btn-sm ghost icon-only" aria-label="重新读取复核结果" data-tip="重新读取" @click="audit.load()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
@@ -53,57 +64,57 @@ function pick(dbnum: number, key: string): void {
     </p>
 
     <!-- 每库一行：新后端按构件七类计数；老后端只有面板对计数 -->
-    <div v-if="audit.dbRows.length && audit.hasElements" class="table-scroll">
+    <div v-if="audit.dbRows.length" class="table-scroll">
       <table id="room-audit-dbnums" class="data-table">
-        <thead>
-          <tr>
-            <th>库</th>
-            <th class="num" data-tip="已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的">单元</th>
-            <th class="num">构件</th>
-            <th v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
-            <th>复核时刻</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类" @click="audit.select(r.dbnum)">
-            <td class="cell-mono">{{ r.dbnum }}</td>
-            <td class="num cell-mono">{{ r.rootsText }}</td>
-            <td class="num">{{ r.elements }}<span v-if="r.storedUnchecked" class="cell-muted" :data-tip="r.storedUnchecked + ' 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」'"> *</span></td>
-            <td v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.classes[c.key] }">
-              <button v-if="r.classes[c.key] && c.key !== 'correct'" type="button" class="link-btn room-audit-pick" @click.stop="pick(r.dbnum, c.key)">{{ r.classes[c.key] }}</button>
-              <template v-else>{{ r.classes[c.key] }}</template>
-            </td>
-            <td class="cell-mono cell-muted">{{ r.at }}</td>
-            <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="把这个库库上全部生成根都复核一遍（重启前发布的也在内）" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <div v-else-if="audit.dbRows.length" class="table-scroll">
-      <table id="room-audit-dbnums" class="data-table">
-        <thead>
-          <tr>
-            <th>库</th>
-            <th class="num">复核对数</th>
-            <th class="num">一致</th>
-            <th v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
-            <th class="num" data-tip="读不出网格、包围盒不可用等，这几件没复核">复核失败</th>
-            <th>复核时刻</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库的问题，再点一下回到全部库" @click="audit.select(r.dbnum)">
-            <td class="cell-mono">{{ r.dbnum }}</td>
-            <td class="num">{{ r.pairs }}</td>
-            <td class="num">{{ r.agree }}</td>
-            <td v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.counts[c.key] }">{{ r.counts[c.key] }}</td>
-            <td class="num" :class="{ 'cell-muted': !r.failures }">{{ r.failures }}</td>
-            <td class="cell-mono cell-muted">{{ r.at }}</td>
-            <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
-          </tr>
-        </tbody>
+        <template v-if="audit.hasElements">
+          <thead>
+            <tr>
+              <th>库</th>
+              <th class="num" data-tip="已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的">单元</th>
+              <th class="num">构件</th>
+              <th v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
+              <th>复核时刻</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类" @click="audit.select(r.dbnum)">
+              <td class="cell-mono">{{ r.dbnum }}</td>
+              <td class="num cell-mono">{{ r.rootsText }}</td>
+              <td class="num">{{ r.elements }}<span v-if="r.storedUnchecked" class="cell-muted" :data-tip="r.storedUnchecked + ' 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」'"> *</span></td>
+              <td v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.classes[c.key] }">
+                <button v-if="r.classes[c.key] && c.key !== 'correct'" type="button" class="link-btn room-audit-pick" @click.stop="pick(r.dbnum, c.key)">{{ r.classes[c.key] }}</button>
+                <template v-else>{{ r.classes[c.key] }}</template>
+              </td>
+              <td class="cell-mono cell-muted">{{ r.at }}</td>
+              <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="把这个库库上全部生成根都复核一遍（重启前发布的也在内）" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
+            </tr>
+          </tbody>
+        </template>
+        <template v-else>
+          <thead>
+            <tr>
+              <th>库</th>
+              <th class="num">复核对数</th>
+              <th class="num">一致</th>
+              <th v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
+              <th class="num" data-tip="读不出网格、包围盒不可用等，这几件没复核">复核失败</th>
+              <th>复核时刻</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库的问题，再点一下回到全部库" @click="audit.select(r.dbnum)">
+              <td class="cell-mono">{{ r.dbnum }}</td>
+              <td class="num">{{ r.pairs }}</td>
+              <td class="num">{{ r.agree }}</td>
+              <td v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.counts[c.key] }">{{ r.counts[c.key] }}</td>
+              <td class="num" :class="{ 'cell-muted': !r.failures }">{{ r.failures }}</td>
+              <td class="cell-mono cell-muted">{{ r.at }}</td>
+              <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
+            </tr>
+          </tbody>
+        </template>
       </table>
     </div>
 

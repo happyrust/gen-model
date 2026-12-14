@@ -50,7 +50,7 @@ export interface AuditHead {
   configured: boolean;
   /** 配置和后端此刻生效的不一样：要重启后端 */
   restart: boolean;
-  /** 能不能点「复核整库」 */
+  /** 能不能手动复核（「复核整库」「复核全部库」）；不看 room_audit 开关，只要后端连得上 */
   canRun: boolean;
 }
 
@@ -61,12 +61,12 @@ export function auditHead(d: ApiData): AuditHead {
   if (d.reachable === false) return { text: d.reason || '读不到复核结果', tone: 'warn', configured, restart: false, canRun: false };
   const enabled = !!d.enabled;
   const restart = configured !== enabled;
-  if (!enabled) {
+  if (!enabled && (!d.state || d.state === 'disabled')) {
     return configured
-      ? { text: '房间计算复核已打开，重启后端后生效', tone: 'warn', configured, restart, canRun: false }
-      : { text: '房间计算复核未开启。打开后每次生成模型都会用独立判定器复核房间归属，有问题的会列在这里', tone: '', configured, restart, canRun: false };
+      ? { text: '房间计算复核已打开，重启后端后生效。也可以点「复核全部库」手动复核已算完的房间', tone: 'warn', configured, restart, canRun: true }
+      : { text: '计算过程中的自动复核未开启。可以点「复核全部库」或选一个库，手动复核已算完的房间归属', tone: '', configured, restart, canRun: true };
   }
-  const tail = restart ? '（已关闭，重启后端后停止复核）' : '';
+  const tail = !enabled ? '（手动复核；自动复核未开启）' : restart ? '（已关闭，重启后端后停止复核）' : '';
   if (d.state === 'running') return { text: `复核进行中，排队 ${d.queued || 0} 批${tail}`, tone: '', configured, restart, canRun: true };
   if (d.state === 'empty') return { text: `复核已开启，还没有结果：生成模型后、或点「复核整库」后这里会出结果${tail}`, tone: '', configured, restart, canRun: true };
   const n = Number(d.problems) || 0;
@@ -393,6 +393,22 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
     await load();
   }
 
+  /** 手动复核全部含房间的库（已算完的房间归属，不依赖 room_audit 开关） */
+  async function runAll(): Promise<void> {
+    busy.value = true;
+    try {
+      const r = await api('/v1/rooms/audit/run', { method: 'POST', body: JSON.stringify({}) });
+      const dbs = r && Array.isArray(r.dbnums) ? r.dbnums : [];
+      msg.value = `已开始复核全部库（${dbs.length ? dbs.length + ' 个库，' : ''}${r && r.roots != null ? r.roots : '?'} 个生成根）`;
+    } catch (e) {
+      if (isStale(e)) return;
+      msg.value = '复核没有开始：' + why(e);
+    } finally {
+      busy.value = false;
+    }
+    await load();
+  }
+
   /** 点库那一行：只看这个库；再点一次回到全部库 */
   function select(dbnum: number): void {
     selected.value = selected.value === dbnum ? null : dbnum;
@@ -445,6 +461,6 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
 
   return {
     data, selected, cls, view, showAll, expanded, msg, busy, head, badge, dbRows, hasElements, curView, problems, elementRows, unitRows, expandedRows, shown,
-    load, setEnabled, runDbnum, select, setClass, setView, toggleUnit, exportCsv, focus
+    load, setEnabled, runDbnum, runAll, select, setClass, setView, toggleUnit, exportCsv, focus
   };
 });
