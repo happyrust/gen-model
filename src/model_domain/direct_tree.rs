@@ -398,6 +398,29 @@ impl DirectTreeService {
             .to_string())
     }
 
+    /// 当前 MDB 各设计库里出现过的 noun 及元素数，按名升序。哈希经内嵌 noun 字典换名，
+    /// 字典里没有名字的哈希丢掉（前端拿名字做类型筛选，没名字的选不了）。
+    pub fn noun_census(&self) -> anyhow::Result<Vec<(String, usize)>> {
+        let caps = crate::noun_dict::default_noun_capabilities();
+        let mut totals: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for db in self.membership.element_databases() {
+            if db.path.is_none() {
+                continue;
+            }
+            for (hash, count) in self.store.indexes(db.dbnum as i32)?.noun_census() {
+                let Some(cap) = caps.by_hash(hash as i32) else {
+                    continue;
+                };
+                let name = cap.noun_name.trim().to_ascii_uppercase();
+                if name.is_empty() {
+                    continue;
+                }
+                *totals.entry(name).or_default() += count;
+            }
+        }
+        Ok(totals.into_iter().collect())
+    }
+
     /// Search the NAME indexes of every DESI/ISOD member in this snapshot.
     pub fn search_names(&self, query: &str) -> anyhow::Result<Vec<(String, RefnoEnum, u32)>> {
         let mut out = Vec::new();
