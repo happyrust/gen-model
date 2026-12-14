@@ -2188,7 +2188,7 @@ function doWatch(source, cb, options = EMPTY_OBJ) {
 			return watchStopHandle;
 		}
 	}
-	const instance = currentInstance;
+	const instance = currentInstance$1;
 	baseWatchOptions.call = (fn, type, args) => callWithAsyncErrorHandling(fn, instance, type, args);
 	let isPre = false;
 	if (flush === "post") baseWatchOptions.scheduler = (job) => {
@@ -2377,7 +2377,7 @@ getGlobalThis().requestIdleCallback;
 getGlobalThis().cancelIdleCallback;
 var isAsyncWrapper = (i) => !!i.type.__asyncLoader;
 var isKeepAlive = (vnode) => vnode.type.__isKeepAlive;
-function injectHook(type, hook, target = currentInstance, prepend = false) {
+function injectHook(type, hook, target = currentInstance$1, prepend = false) {
 	if (target) {
 		const hooks = target[type] || (target[type] = []);
 		const wrappedHook = hook.__weh || (hook.__weh = (...args) => {
@@ -2393,7 +2393,7 @@ function injectHook(type, hook, target = currentInstance, prepend = false) {
 		return wrappedHook;
 	}
 }
-var createHook = (lifecycle) => (hook, target = currentInstance) => {
+var createHook = (lifecycle) => (hook, target = currentInstance$1) => {
 	if (!isInSSRComponentSetup || lifecycle === "sp") injectHook(lifecycle, (...args) => hook(...args), target);
 };
 var onMounted = createHook("m");
@@ -2406,7 +2406,7 @@ function resolveDynamicComponent(component) {
 	else return component || NULL_DYNAMIC_COMPONENT;
 }
 function resolveAsset(type, name, warnMissing = true, maybeSelfReference = false) {
-	const instance = currentRenderingInstance || currentInstance;
+	const instance = currentRenderingInstance || currentInstance$1;
 	if (instance) {
 		const Component = instance.type;
 		if (type === COMPONENTS) {
@@ -4128,8 +4128,8 @@ function createComponentInstance(vnode, parent, suspense) {
 	if (vnode.ce) vnode.ce(instance);
 	return instance;
 }
-var currentInstance = null;
-var getCurrentInstance = () => currentInstance || currentRenderingInstance;
+var currentInstance$1 = null;
+var getCurrentInstance = () => currentInstance$1 || currentRenderingInstance;
 var internalSetCurrentInstance;
 var setInSSRSetupState;
 {
@@ -4143,11 +4143,11 @@ var setInSSRSetupState;
 			else setters[0](v);
 		};
 	};
-	internalSetCurrentInstance = registerGlobalSetter(`__VUE_INSTANCE_SETTERS__`, (v) => currentInstance = v);
+	internalSetCurrentInstance = registerGlobalSetter(`__VUE_INSTANCE_SETTERS__`, (v) => currentInstance$1 = v);
 	setInSSRSetupState = registerGlobalSetter(`__VUE_SSR_SETTERS__`, (v) => isInSSRComponentSetup = v);
 }
 var setCurrentInstance = (instance) => {
-	const prev = currentInstance;
+	const prev = currentInstance$1;
 	internalSetCurrentInstance(instance);
 	instance.scope.on();
 	return () => {
@@ -4156,7 +4156,7 @@ var setCurrentInstance = (instance) => {
 	};
 };
 var unsetCurrentInstance = () => {
-	currentInstance && currentInstance.scope.off();
+	currentInstance$1 && currentInstance$1.scope.off();
 	internalSetCurrentInstance(null);
 };
 function isStatefulComponent(instance) {
@@ -8859,6 +8859,9 @@ function activeJob(st) {
 	const j = st && st.job;
 	return j && (j.state === "running" || j.state === "queued") ? j : null;
 }
+function cancellableInit(j) {
+	return !!j && j.kind === "init" && j.state === "running";
+}
 function svcActing(s, job) {
 	return !!svcBusyWord(s, job);
 }
@@ -11538,6 +11541,63 @@ function resolveEffectivePeerServer(activeBaseVal, prefVal, savedList, origin) {
 	};
 	return null;
 }
+// src/stores/operationTarget.ts
+function currentInstance() {
+	const st = useStatusStore().lastStatus;
+	return st && typeof st.instance === "string" && st.instance ? st.instance : null;
+}
+function captureTarget() {
+	const fleet = useFleetStore();
+	const base = fleet.activeBase;
+	const site = fleet.curSite;
+	return {
+		base,
+		site,
+		epoch: fleet.epoch,
+		agentInstance: currentInstance(),
+		serverLabel: base ? String(hostOf(base)) : String(fleet.pageHost || "本机"),
+		siteLabel: site || "默认站点"
+	};
+}
+function isTargetCurrent(t) {
+	const fleet = useFleetStore();
+	if (fleet.epoch !== t.epoch || fleet.activeBase !== t.base || fleet.curSite !== t.site) return false;
+	const inst = currentInstance();
+	return t.agentInstance === null || inst === null || inst === t.agentInstance;
+}
+function targetLine(t, extra = "") {
+	return "服务器 " + t.serverLabel + " · 站点 " + t.siteLabel + (extra ? " · " + extra : "");
+}
+async function confirmForTarget(t, options) {
+	if (!isTargetCurrent(t)) return false;
+	const ui = useUiStore();
+	const { targetExtra, ...rest } = options;
+	const line = targetLine(t, targetExtra);
+	let settled = false;
+	const stop = watch(() => isTargetCurrent(t), (ok) => {
+		if (!ok && !settled) ui.settleConfirm(false);
+	});
+	try {
+		const ok = await ui.askConfirm({
+			...rest,
+			body: line + (rest.body ? "\n\n" + rest.body : "")
+		});
+		settled = true;
+		return ok && isTargetCurrent(t);
+	} finally {
+		settled = true;
+		stop();
+	}
+}
+function targetApi(t) {
+	return {
+		site: t.site,
+		target: {
+			base: t.base,
+			bind: true
+		}
+	};
+}
 // src/stores/upgradeStore.ts
 var NO_PEER = {
 	base: null,
@@ -12065,10 +12125,11 @@ var useUpgradeStore = defineStore("upgrade", () => {
 			view.historyText = hist.text;
 			const canRb = !!(inv && inv.can_rollback);
 			view.rbHidden = !canRb;
-			view.rbDisabled = !canRb || upgradeBusy.value;
-			view.rbTip = canRb ? "整包回滚到上一次成功提交的版本备份" : "暂无可回滚的整包备份";
+			const rbWhy = opBlock("rollback");
+			view.rbDisabled = !canRb || upgradeBusy.value || !!rbWhy;
+			view.rbTip = !canRb ? "暂无可回滚的整包备份" : rbWhy || "整包回滚到上一次成功提交的版本备份";
 			view.stageHidden = true;
-			view.applyDisabled = !sel || !(inv && inv.managed) || upgradeBusy.value;
+			view.applyDisabled = !sel || !(inv && inv.managed) || upgradeBusy.value || !!opBlock("upgrade");
 			view.applyText = "推送整包并升级…";
 			renderUpgradeKeyStatus();
 			return;
@@ -12178,11 +12239,12 @@ var useUpgradeStore = defineStore("upgrade", () => {
 		}
 		const hasBackup = !!(vEntry && vEntry.backup && vEntry.backup.exists);
 		view.rbHidden = !hasBackup;
-		view.rbDisabled = !hasBackup || upgradeBusy.value;
-		view.rbTip = hasBackup ? `回滚到备份 (${vEntry.backup.saved_at || ""})` : "当前暂无可回滚备份";
+		const svcRbWhy = opBlock("rollback");
+		view.rbDisabled = !hasBackup || upgradeBusy.value || !!svcRbWhy;
+		view.rbTip = svcRbWhy && hasBackup ? svcRbWhy : hasBackup ? `回滚到备份 (${vEntry.backup.saved_at || ""})` : "当前暂无可回滚备份";
 		const canApply = !!(localCmp || staged);
 		view.stageDisabled = !localCmp || upgradeBusy.value;
-		view.applyDisabled = !canApply || upgradeBusy.value;
+		view.applyDisabled = !canApply || upgradeBusy.value || !!opBlock("upgrade");
 		renderUpgradeKeyStatus();
 	}
 	function openUpgradeModal(svc) {
@@ -12869,8 +12931,19 @@ var useUpgradeStore = defineStore("upgrade", () => {
 			if (totalBytes === 0) break;
 		}
 	}
+	function opBlock(kind) {
+		const d = status.decide(kind);
+		return d.allowed ? "" : d.message || "现在不能操作";
+	}
+	function gateUpgradeOp(kind) {
+		const why = opBlock(kind);
+		if (why) ui.toast(why, "bad");
+		return !why;
+	}
 	async function executeReleaseUpgrade() {
-		const base = fleet.activeBase, ep = fleet.epoch;
+		if (!gateUpgradeOp("upgrade")) return;
+		const t = captureTarget();
+		const base = t.base, ep = t.epoch;
 		const sel = releaseSelection;
 		if (!sel) {
 			ui.toast("请先选择包含 release.json 的整包发布目录", "bad");
@@ -12880,12 +12953,12 @@ var useUpgradeStore = defineStore("upgrade", () => {
 		const inv = upgradeInventory[base || ""];
 		const srvAgentKind = inv && inv.agent_exe ? inv.agent_exe.kind : "headless";
 		const effectiveAgent = opts.incAgent && sel.agent && sel.agent.kind === srvAgentKind ? sel.agent : null;
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `整包升级到 ${sel.release.version}？`,
 			body: "会开启升级会话、按内容去重传输缺失分片，并在服务端安全暂停增量队列、替换文件与健康检查（失败自动回滚）。",
 			okLabel: "开始整包升级",
 			danger: true
-		}) || stale(base, ep)) return;
+		}) || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp("upgrade")) return;
 		setUpgradeBusy(true, "正在开启整包升级会话…");
 		try {
 			appendUpLog(`1/4 开启升级会话 (${sel.release.version})…`);
@@ -12976,13 +13049,15 @@ var useUpgradeStore = defineStore("upgrade", () => {
 		}
 	}
 	async function executeReleaseRollback() {
-		const base = fleet.activeBase, ep = fleet.epoch;
-		if (!await ui.askConfirm({
+		if (!gateUpgradeOp("rollback")) return;
+		const t = captureTarget();
+		const base = t.base, ep = t.epoch;
+		if (!await confirmForTarget(t, {
 			title: "回滚最近一次整包升级？",
 			body: "会按上一次整包升级日志反向还原全部已替换文件及 release.json，并恢复服务状态。",
 			okLabel: "执行整包回滚",
 			danger: true
-		}) || stale(base, ep)) return;
+		}) || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp("rollback")) return;
 		setUpgradeBusy(true, "正在执行整包回滚…");
 		setUploadProgress(50, "正在停止服务并还原上一版整包备份…");
 		try {
@@ -13022,7 +13097,9 @@ var useUpgradeStore = defineStore("upgrade", () => {
 			await executeReleaseUpgrade();
 			return;
 		}
-		const svc = upgradeModalSvc.value, base = fleet.activeBase, ep = fleet.epoch;
+		if (!gateUpgradeOp("upgrade")) return;
+		const t = captureTarget();
+		const svc = upgradeModalSvc.value, base = t.base, ep = t.epoch;
 		const { forceStop: force, autoStart } = form.read();
 		const hasLocal = !!localComparisons.value[svc];
 		const hasStaged = !!(svcVersions.value[svc] && svcVersions.value[svc].staged);
@@ -13031,11 +13108,11 @@ var useUpgradeStore = defineStore("upgrade", () => {
 			return;
 		}
 		const name = upSvcName(svc);
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `推送并升级 ${name}？`,
 			body: "流程：推送新版本 → 停止服务 → 备份当前版本 → 原子替换 → 启动并健康检查。\n启动失败会自动回滚。",
 			okLabel: "推送并升级"
-		}) || stale(base, ep)) return;
+		}) || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp("upgrade")) return;
 		setUpgradeBusy(true, "准备升级 " + name + "…");
 		try {
 			if (hasLocal) {
@@ -13075,15 +13152,17 @@ var useUpgradeStore = defineStore("upgrade", () => {
 			await executeReleaseRollback();
 			return;
 		}
-		const svc = upgradeModalSvc.value, base = fleet.activeBase, ep = fleet.epoch;
+		if (!gateUpgradeOp("rollback")) return;
+		const t = captureTarget();
+		const svc = upgradeModalSvc.value, base = t.base, ep = t.epoch;
 		const { forceStop: force, autoStart } = form.read();
 		const name = upSvcName(svc);
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `回滚 ${name}？`,
 			body: "会换回最近一次升级前的备份。",
 			okLabel: "回滚",
 			danger: true
-		}) || stale(base, ep)) return;
+		}) || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp("rollback")) return;
 		setUpgradeBusy(true, `正在回滚 ${name}…`);
 		setUploadProgress(0, `正在停止并恢复 ${name} 备份…`);
 		try {
@@ -13244,16 +13323,25 @@ var useJobsStore = defineStore("jobs", () => {
 		}
 		throw new Error("等待后台任务超时");
 	}
-	async function runJob(kind, args, confirmReq) {
+	async function runJob(kind, args, confirmReq, t) {
+		if (t && !isTargetCurrent(t)) return null;
 		try {
-			const res = await api$1("/v1/jobs", {
+			const body = JSON.stringify({
+				kind,
+				args: args || {},
+				confirm: !!confirmReq,
+				note: "web-dashboard"
+			});
+			const res = t ? await api$1("/v1/jobs", {
 				method: "POST",
-				body: JSON.stringify({
-					kind,
-					args: args || {},
-					confirm: !!confirmReq,
-					note: "web-dashboard"
-				})
+				body,
+				site: t.site
+			}, {
+				base: t.base,
+				bind: true
+			}) : await api$1("/v1/jobs", {
+				method: "POST",
+				body
 			});
 			const id = jobIdOf(res);
 			if (id != null) myJobs.add(String(id));
@@ -13303,8 +13391,13 @@ var useJobsStore = defineStore("jobs", () => {
 			}
 		}, keepAsIs);
 	}
+	function gateBusyStop(isSingle, svcName) {
+		const d = isSingle && svcName ? status.decide("stop", svcName) : status.decide("down");
+		if (!d.allowed && d.message) ui.toast(d.message, "bad");
+		return d.allowed;
+	}
 	async function handleBusyStopJob(j, mine) {
-		const ep = fleet.epoch;
+		const t = captureTarget();
 		const full = await guarded(() => api$1("/v1/jobs/" + encodeURIComponent(j.id)), () => null);
 		if (full === void 0) return;
 		const reasons = full && Array.isArray(full.busy_reasons) ? full.busy_reasons : [];
@@ -13313,18 +13406,19 @@ var useJobsStore = defineStore("jobs", () => {
 		const targetLabel = isSingle ? `停止 ${svcLabel(svcName, status.lastStatus).label}` : "全部停止";
 		const reasonText = reasons.length ? "正在进行：\n" + reasons.map((r) => "• " + r).join("\n") + "\n\n" : "";
 		if (mine) {
-			const ok = await ui.askConfirm({
+			if (!gateBusyStop(isSingle, svcName)) return;
+			if (!await confirmForTarget(t, {
 				title: "后端正在忙，强行停止？",
 				body: `${reasonText}手上的活会停在半截，下次启动需重做；若正在写库版本记录，强制停止可能导致 rs-server 无法启动。`,
 				okLabel: "强行停止",
 				danger: true
-			});
-			if (fleet.epoch !== ep || !ok) return;
+			}) || !isTargetCurrent(t)) return;
+			if (!gateBusyStop(isSingle, svcName)) return;
 			if (isSingle && svcName) await runJob("stop", {
 				service: svcName,
 				force: true
-			}, true);
-			else await runJob("down", { force: true }, true);
+			}, true, t);
+			else await runJob("down", { force: true }, true, t);
 		} else {
 			const summary = reasons.length ? "：" + reasons.join("；") : "";
 			ui.toast(`${targetLabel}未执行（后端正在忙${summary}）`, "bad", {
@@ -13522,9 +13616,19 @@ var useJobsStore = defineStore("jobs", () => {
 		ui.switchView("jobs");
 		viewJobOut(id);
 	}
-	async function cancelJob(id) {
+	async function cancelJob(id, t) {
+		if (t && !isTargetCurrent(t)) return false;
 		try {
-			await api$1(`/v1/jobs/${encodeURIComponent(String(id))}/cancel`, {
+			const path = "/v1/jobs/" + encodeURIComponent(String(id)) + "/cancel";
+			if (t) await api$1(path, {
+				method: "POST",
+				body: "{}",
+				site: t.site
+			}, {
+				base: t.base,
+				bind: true
+			});
+			else await api$1(path, {
 				method: "POST",
 				body: "{}"
 			});
@@ -13594,7 +13698,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 	const busy = ref(false);
 	const errMsg = ref("");
 	const triggerLabel = ref("");
-	let openEpoch = -1;
+	let openTarget = null;
 	let inFlight = false;
 	let modalToken = 0;
 	let activeModalToken = 0;
@@ -13615,12 +13719,12 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 		const caps = fleet.agentInfo && fleet.agentInfo.caps;
 		return Array.isArray(caps) && caps.includes(CAP_STORAGE_VERSION);
 	}
-	async function ensureDatabaseRunning(ep, refreshStatusFirst = false) {
+	async function ensureDatabaseRunning(t, refreshStatusFirst = false) {
 		let services = [];
 		if (!refreshStatusFirst && status.lastStatus && Array.isArray(status.lastStatus.services)) services.push(...status.lastStatus.services);
 		else try {
 			const st = await api$1("/v1/status");
-			if (fleet.epoch !== ep) return {
+			if (!isTargetCurrent(t)) return {
 				ok: false,
 				startedHere: false
 			};
@@ -13650,7 +13754,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 					note: "storage-version-preflight"
 				})
 			});
-			if (fleet.epoch !== ep) return {
+			if (!isTargetCurrent(t)) return {
 				ok: false,
 				startedHere: false
 			};
@@ -13664,7 +13768,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 			}
 			jobs.myJobs.add(String(id));
 			await jobs.waitJobDone(id, 6e4);
-			if (fleet.epoch !== ep) return {
+			if (!isTargetCurrent(t)) return {
 				ok: false,
 				startedHere: false
 			};
@@ -13690,23 +13794,23 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 			};
 		}
 	}
-	async function fetchCheckWithRetry(waitDbReady, ep) {
+	async function fetchCheckWithRetry(waitDbReady, t) {
 		const attempts = waitDbReady ? 4 : 1;
 		let res = await api$1("/v1/db/storage-version");
 		for (let i = 1; i < attempts && res.status === "unavailable" && res.state === "db_down"; i++) {
 			await sleep$1(400);
-			if (fleet.epoch !== ep) break;
+			if (!isTargetCurrent(t)) break;
 			res = await api$1("/v1/db/storage-version");
 		}
 		return res;
 	}
-	function promptMismatch(res, label, ep) {
+	function promptMismatch(res, label, t) {
 		if (pendingResolve) settle(false);
 		check.value = res;
 		triggerLabel.value = label;
 		errMsg.value = "";
 		busy.value = false;
-		openEpoch = ep;
+		openTarget = t;
 		activeModalToken = ++modalToken;
 		return new Promise((resolve) => {
 			pendingResolve = resolve;
@@ -13718,16 +13822,16 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 		if (inFlight) return false;
 		inFlight = true;
 		try {
-			const ep = fleet.epoch;
+			const t = captureTarget();
 			let startedHere = false;
 			if (opts.ensureDatabaseFirst) {
-				const dbReady = await ensureDatabaseRunning(ep, !!opts.refreshStatusFirst);
+				const dbReady = await ensureDatabaseRunning(t, !!opts.refreshStatusFirst);
 				if (!dbReady.ok) return false;
 				startedHere = dbReady.startedHere;
 			}
 			let res;
 			try {
-				res = await fetchCheckWithRetry(startedHere, ep);
+				res = await fetchCheckWithRetry(startedHere, t);
 			} catch (e) {
 				if (isStale(e)) return false;
 				const err = e;
@@ -13736,7 +13840,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 				ui.toast("读取数据库存储版本失败：" + errWhy(err, fleet.activeBase, fleet.pageHost) + "，将继续常规启动流程", "info");
 				return true;
 			}
-			if (fleet.epoch !== ep) return false;
+			if (!isTargetCurrent(t)) return false;
 			if (res.status === "matched") return true;
 			if (res.status === "missing") try {
 				const stamped = await api$1("/v1/db/storage-version/stamp", {
@@ -13746,7 +13850,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 						confirm: false
 					})
 				});
-				if (fleet.epoch !== ep) return false;
+				if (!isTargetCurrent(t)) return false;
 				if (stamped.state === "ok") return true;
 				ui.toast(stamped.reason || "初始化写入数据库存储版本失败", "bad");
 				return false;
@@ -13760,8 +13864,8 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 				}
 				if (err && err.status === 409 && err.code === "version_mismatch") try {
 					const latest = await api$1("/v1/db/storage-version");
-					if (fleet.epoch !== ep) return false;
-					if (latest.status === "mismatch") return await promptMismatch(latest, opts.triggerLabel, ep);
+					if (!isTargetCurrent(t)) return false;
+					if (latest.status === "mismatch") return await promptMismatch(latest, opts.triggerLabel, t);
 					if (latest.status === "matched") return true;
 				} catch (reErr) {
 					if (isStale(reErr)) return false;
@@ -13769,7 +13873,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 				ui.toast("初始化写入数据库存储版本失败：" + errWhy(err, fleet.activeBase, fleet.pageHost), "bad");
 				return false;
 			}
-			if (res.status === "mismatch") return await promptMismatch(res, opts.triggerLabel, ep);
+			if (res.status === "mismatch") return await promptMismatch(res, opts.triggerLabel, t);
 			if (res.reason) ui.toast(`未完成存储版本预检（${res.reason}），将继续常规启动流程`, "info");
 			return true;
 		} finally {
@@ -13778,7 +13882,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 	}
 	async function forceWriteAndContinue() {
 		if (busy.value) return;
-		const ep = openEpoch;
+		const t = openTarget;
 		const tok = activeModalToken;
 		busy.value = true;
 		errMsg.value = "";
@@ -13790,7 +13894,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 					confirm: true
 				})
 			});
-			if (fleet.epoch !== ep || tok !== activeModalToken) return;
+			if (!t || !isTargetCurrent(t) || tok !== activeModalToken) return;
 			if (res.state !== "ok") {
 				errMsg.value = res.reason || "强制写入数据库存储版本失败";
 				busy.value = false;
@@ -13799,7 +13903,7 @@ var useStorageVersionGateStore = defineStore("storageVersionGate", () => {
 			ui.toast(`已强制将数据库存储版本写入为 v${res.current}，正在继续${triggerLabel.value || "启动"}`, "ok");
 			settle(true);
 		} catch (e) {
-			if (fleet.epoch !== ep || tok !== activeModalToken) return;
+			if (!t || !isTargetCurrent(t) || tok !== activeModalToken) return;
 			if (isStale(e)) {
 				settle(false);
 				return;
@@ -15351,6 +15455,45 @@ var useRoomsStore = defineStore("rooms", () => {
 		saveAndReinit
 	};
 });
+// src/stores/operationPolicy.ts
+var CONFIRM = {
+	up: false,
+	down: true,
+	start: false,
+	stop: true,
+	restart: true,
+	upgrade: true,
+	rollback: true,
+	rebuild_rooms: true,
+	watchdog_resume: false
+};
+var deny = (reasonCode, message) => ({
+	allowed: false,
+	reasonCode,
+	message,
+	requiresConfirm: false,
+	cancelInitFirst: false
+});
+function decideOperation(kind, input, svc) {
+	const st = input.status;
+	if (input.conn === "token") return deny("token_invalid", "需要访问令牌");
+	if (input.conn === "error" || input.conn === "loading" || !st) return deny("agent_offline", "现在拿不到状态");
+	if (input.conn === "stale") return deny("agent_offline", "代理没有回应，状态可能是旧的");
+	if (input.sampleExpired) return deny("sample_stale", "采样过期，服务状态未知");
+	const job = activeJob(st);
+	const initCancel = cancellableInit(job);
+	if (job && !initCancel) return deny("job_running", "正在跑：" + jobLabel(job));
+	if (!job && st.lock && st.lock.held) return deny("external_lock", "另一个 " + (st.lock.command || "命令") + " 在跑，等它结束后才能启停");
+	if (initCancel && (kind === "upgrade" || kind === "rollback" || kind === "rebuild_rooms")) return deny("job_running", "正在跑：" + jobLabel(job));
+	const s = svc ? (st.services || []).find((x) => x.name === svc) || null : null;
+	if ((kind === "stop" || kind === "restart" && s && hasProc(s)) && !canStopSingleService(input.agentInfo)) return deny("stop_unsupported", singleStopDisabledTip(input.agentInfo));
+	return {
+		allowed: true,
+		message: initCancel ? "会先取消正在跑的生成模型" : void 0,
+		requiresConfirm: initCancel || CONFIRM[kind],
+		cancelInitFirst: initCancel
+	};
+}
 // src/stores/statusStore.ts
 var useStatusStore = defineStore("status", () => {
 	const ui = useUiStore();
@@ -15529,6 +15672,7 @@ var useStatusStore = defineStore("status", () => {
 			extLock,
 			busyTip,
 			busy: !!(job || extLock),
+			initCancel: cancellableInit(job),
 			wd,
 			bh: st.backend || null
 		};
@@ -15739,20 +15883,102 @@ var useStatusStore = defineStore("status", () => {
 		}
 		return tab;
 	}
+	const INIT_CANCEL_WAIT_MS = 6e4;
+	const STOPPED = {
+		go: false,
+		asked: true
+	};
+	function policyInput() {
+		ui.now;
+		const st = lastStatus.value;
+		return {
+			conn: connNow.value,
+			sampleExpired: !st || sampleExpired(Date.now()),
+			status: st,
+			agentInfo: fleet.agentInfo
+		};
+	}
+	function decide(kind, svc) {
+		return decideOperation(kind, policyInput(), svc);
+	}
+	function gateOp(kind, svc) {
+		const dec = decide(kind, svc);
+		if (dec.allowed) return dec;
+		if (dec.message) ui.toast(dec.message, "bad");
+		return null;
+	}
+	async function cancelInitBefore(t, action, extra = "", text) {
+		const job = activeJob(lastStatus.value);
+		if (!cancellableInit(job)) return {
+			go: true,
+			asked: false
+		};
+		const jobId = job.id;
+		if (!await confirmForTarget(t, {
+			title: text && text.title || "先取消生成模型，再" + action + "？",
+			targetExtra: "生成模型任务 #" + jobId,
+			body: text && text.body || "已完成的库将保留，未执行的库将标记为取消。" + (extra ? "\n" + extra : ""),
+			okLabel: text && text.okLabel || "取消生成模型并" + action,
+			danger: true
+		}) || !isTargetCurrent(t)) return STOPPED;
+		if (!await useJobsStore().cancelJob(jobId, t)) return STOPPED;
+		const abort = (why) => {
+			if (isTargetCurrent(t)) ui.toast(why + "，" + action + "已中止", "bad");
+			return STOPPED;
+		};
+		const { site, target } = targetApi(t);
+		const end = Date.now() + INIT_CANCEL_WAIT_MS;
+		while (Date.now() < end) {
+			if (!isTargetCurrent(t)) return STOPPED;
+			let j = null;
+			try {
+				const res = await api$1("/v1/jobs/" + encodeURIComponent(String(jobId)), { site }, target);
+				j = res && res.job || res;
+			} catch (e) {
+				if (isStale(e) || !isTargetCurrent(t)) return STOPPED;
+				return abort("查不到生成模型（任务 #" + jobId + "）的状态");
+			}
+			if (!isTargetCurrent(t)) return STOPPED;
+			if (j && j.state && j.state !== "running" && j.state !== "queued") {
+				let st;
+				try {
+					st = await api$1("/v1/status", { site }, target);
+				} catch (e) {
+					if (isStale(e) || !isTargetCurrent(t)) return STOPPED;
+					return abort("取消后读不到服务状态");
+				}
+				if (!isTargetCurrent(t)) return STOPPED;
+				if (!st || st.schema !== 1 || !Array.isArray(st.services)) return abort("取消后服务状态不确定");
+				const next = activeJob(st);
+				if (next) return abort("又有任务在跑（" + jobLabel(next) + "）");
+				if (st.lock && st.lock.held) return abort("另一个 " + (st.lock.command || "命令") + " 占着启停");
+				return {
+					go: true,
+					asked: true
+				};
+			}
+			await sleep$1(1e3);
+		}
+		return abort("生成模型（任务 #" + jobId + "）60 秒内没有停下");
+	}
 	async function startStack() {
+		if (!gateOp("up")) return;
+		const t = captureTarget();
+		if (!(await cancelInitBefore(t, "一键启动")).go) return;
 		const jobs = useJobsStore();
 		const gate = useStorageVersionGateStore();
-		if (!gate.isSupported()) {
-			await jobs.runJob("up", {}, false);
-			return;
+		if (gate.isSupported()) {
+			if (!await gate.ensureBackendStorageVersionReady({
+				triggerLabel: "一键启动",
+				ensureDatabaseFirst: true
+			}) || !isTargetCurrent(t)) return;
 		}
-		if (!await gate.ensureBackendStorageVersionReady({
-			triggerLabel: "一键启动",
-			ensureDatabaseFirst: true
-		})) return;
-		await jobs.runJob("up", {}, false);
+		await jobs.runJob("up", {}, false, t);
 	}
 	async function startSingleService(svc) {
+		if (!gateOp("start", svc)) return;
+		const t = captureTarget();
+		if (!(await cancelInitBefore(t, "启动 " + svcLabel(svc, lastStatus.value).label)).go) return;
 		const jobs = useJobsStore();
 		if (svc === "backend") {
 			const gate = useStorageVersionGateStore();
@@ -15760,12 +15986,12 @@ var useStatusStore = defineStore("status", () => {
 				if (!await gate.ensureBackendStorageVersionReady({
 					triggerLabel: "启动后端",
 					ensureDatabaseFirst: false
-				})) return;
+				}) || !isTargetCurrent(t)) return;
 			}
 		}
-		const blocker = svc === "rs_server" ? plantUiAutoOpenBlocker(location.hostname, fleet.activeBase) : null;
+		const blocker = svc === "rs_server" ? plantUiAutoOpenBlocker(location.hostname, t.base) : null;
 		const tab = blocker === "" ? openPlantUiWaitingTab() : null;
-		const id = jobIdOf(await jobs.runJob("start", { service: svc }, false));
+		const id = jobIdOf(await jobs.runJob("start", { service: svc }, false, t));
 		if (id == null) {
 			if (tab) tab.close();
 		} else if (tab || blocker) jobs.plantUiPending.set(String(id), {
@@ -15774,13 +16000,18 @@ var useStatusStore = defineStore("status", () => {
 		});
 	}
 	async function stopSingleService(svc) {
-		if (!canStopSingleService(fleet.agentInfo)) {
-			ui.toast(singleStopDisabledTip(fleet.agentInfo), "bad");
-			return;
-		}
+		const dec = gateOp("stop", svc);
+		if (!dec) return;
+		const t = captureTarget();
 		const { label } = svcLabel(svc, lastStatus.value);
-		if (!await ui.askConfirm({
-			title: `停止 ${label}？`,
+		if (dec.cancelInitFirst) {
+			if (!(await cancelInitBefore(t, "停止 " + label, "", {
+				title: "先取消生成模型，再停止" + label + "？",
+				body: "已完成的库将保留，未执行的库将标记为取消。" + label + "停止后，依赖它的服务也可能中断。",
+				okLabel: "取消生成模型并停止"
+			})).go) return;
+		} else if (!await confirmForTarget(t, {
+			title: "停止 " + label + "？",
 			body: "停着的时候它的端口打不开，依赖它的上层服务也会一起停。",
 			okLabel: "停止",
 			danger: true
@@ -15788,17 +16019,17 @@ var useStatusStore = defineStore("status", () => {
 		await useJobsStore().runJob("stop", {
 			service: svc,
 			force: false
-		}, true);
+		}, true, t);
 	}
 	async function restartSingleService(svc) {
+		if (!gateOp("restart", svc)) return;
+		const t = captureTarget();
 		const { s, label } = svcLabel(svc, lastStatus.value);
-		if (!!s && hasProc(s) && !canStopSingleService(fleet.agentInfo)) {
-			ui.toast(singleStopDisabledTip(fleet.agentInfo), "bad");
-			return;
-		}
-		if (!!s && (s.state === "ok" || s.state === "waiting")) {
-			if (!await ui.askConfirm({
-				title: `重启 ${label}？`,
+		const pre = await cancelInitBefore(t, "重启 " + label);
+		if (!pre.go) return;
+		if (!!s && (s.state === "ok" || s.state === "waiting") && !pre.asked) {
+			if (!await confirmForTarget(t, {
+				title: "重启 " + label + "？",
 				body: "重启期间这个服务会短暂中断。",
 				okLabel: "重启"
 			})) return;
@@ -15809,32 +16040,41 @@ var useStatusStore = defineStore("status", () => {
 				if (!await gate.ensureBackendStorageVersionReady({
 					triggerLabel: "重启后端",
 					ensureDatabaseFirst: false
-				})) return;
+				}) || !isTargetCurrent(t)) return;
 			}
 		}
 		const confirm = s ? hasProc(s) : true;
-		await useJobsStore().runJob("restart", { service: svc }, confirm);
+		await useJobsStore().runJob("restart", { service: svc }, confirm, t);
 	}
 	async function confirmRebuildRooms() {
-		if (!await ui.askConfirm({
+		if (!gateOp("rebuild_rooms")) return;
+		const t = captureTarget();
+		if (!await confirmForTarget(t, {
 			title: "重新初始化房间模型？",
 			body: "会删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成：重新读取每个库的房间数据、重新生成面板、预热网格、逐库重算房间关系。\n不再读缓存，比以前慢；进行期间不能生成模型，做完才能继续。清理之后如果失败或被中断，房间数据是缺的，要再执行一次（后端重启时也会自动补齐）。",
 			okLabel: "重新初始化",
 			danger: true
 		})) return;
-		await useJobsStore().runJob("rebuild_rooms", {}, true);
+		await useJobsStore().runJob("rebuild_rooms", {}, true, t);
 	}
 	async function confirmDown() {
+		if (!gateOp("down")) return;
+		const t = captureTarget();
 		const st = lastStatus.value;
 		const running = st ? enabledSvcs(st).filter(hasProc).map((s) => s.title || s.name) : [];
 		const nJobs = st && st.jobs_summary ? st.jobs_summary.running || 0 : 0;
-		if (!await ui.askConfirm({
-			title: "全部停止？",
-			body: (running.length ? `会停掉 ${running.join("、")}。` : "会停掉所有服务。") + "停着的时候网页和接口都打不开。" + (nJobs > 0 ? `\n后端还有 ${nJobs} 个任务在跑，会被打断。` : ""),
-			okLabel: "全部停止",
-			danger: true
-		})) return;
-		await useJobsStore().runJob("down", { force: false }, true);
+		const body = (running.length ? "会停掉 " + running.join("、") + "。" : "会停掉所有服务。") + "停着的时候网页和接口都打不开。" + (nJobs > 0 ? "\n后端还有 " + nJobs + " 个任务在跑，会被打断。" : "");
+		const pre = await cancelInitBefore(t, "全部停止", body);
+		if (!pre.go) return;
+		if (!pre.asked) {
+			if (!await confirmForTarget(t, {
+				title: "全部停止？",
+				body,
+				okLabel: "全部停止",
+				danger: true
+			})) return;
+		}
+		await useJobsStore().runJob("down", { force: false }, true, t);
 	}
 	function openFrontend() {
 		const st = lastStatus.value;
@@ -15922,6 +16162,7 @@ var useStatusStore = defineStore("status", () => {
 		openServiceWeb,
 		openServiceConfig,
 		runAct,
+		decide,
 		targetHooks: {
 			beforeSwitch() {
 				histSave();
@@ -16914,15 +17155,18 @@ var useConfigStore = defineStore("config", () => {
 			setMsg("form-msg field-msg err", vErr);
 			return;
 		}
-		if (!await ui.askConfirm({
+		const t = captureTarget();
+		if (!await confirmForTarget(t, {
 			title: "保存全部设置？",
 			body: "会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求本机服务当前已停止）。",
 			okLabel: "保存设置"
-		}) || saving.value) return;
+		}) || saving.value || !isTargetCurrent(t)) return;
 		saving.value = true;
 		let portsSaved = false;
+		const { site, target } = targetApi(t);
 		try {
 			const clash = await sitePortsClashNow(svcs);
+			if (!isTargetCurrent(t)) return;
 			if (clash) {
 				setMsg("form-msg field-msg err", clash);
 				return;
@@ -16930,23 +17174,29 @@ var useConfigStore = defineStore("config", () => {
 			setMsg("form-msg", "1/2 正在保存服务端口与数据库设置…");
 			await api$1("/v1/config/services", {
 				method: "PUT",
-				body: JSON.stringify(svcs)
-			});
+				body: JSON.stringify(svcs),
+				site
+			}, target);
+			if (!isTargetCurrent(t)) return;
 			portsSaved = true;
 			msgText.value = "2/2 正在保存工程参数并自检…";
-			const jid = jobIdOf(await api$1("/v1/config/project", {
+			const res = await api$1("/v1/config/project", {
 				method: "PUT",
 				body: JSON.stringify(Object.assign({}, proj, {
 					confirm: true,
 					note: "web-dashboard"
-				}))
-			}));
-			if (jid) await useJobsStore().waitJobDone(jid, 6e4);
+				})),
+				site
+			}, target);
+			if (!isTargetCurrent(t)) return;
+			const jid = jobIdOf(res);
+			if (jid) await useJobsStore().waitJobDone(jid, 6e4, site, target);
+			if (!isTargetCurrent(t)) return;
 			setMsg("form-msg field-msg ok", roomsForm.changed ? "设置已保存并同步到底层配置；房间设置在后端下次启动时生效" : "设置已保存并同步到底层配置");
 			status.refreshNow();
 			loadConfig(true);
 		} catch (e) {
-			if (isStale(e)) return;
+			if (isStale(e) || !isTargetCurrent(t)) return;
 			setMsg("form-msg field-msg err", "保存失败: " + e.message + saveClashNote(e, portsSaved, false));
 		} finally {
 			saving.value = false;
@@ -16965,22 +17215,27 @@ var useConfigStore = defineStore("config", () => {
 			setMsg("form-msg field-msg err", vErr);
 			return;
 		}
-		if (!await ui.askConfirm({
+		const t = captureTarget();
+		if (!await confirmForTarget(t, {
 			title: "保存并重新部署？",
 			body: "会先停止所有在运行的本机服务，写入端口和工程配置并自检，然后重新启动全套服务。",
 			okLabel: "保存并重新部署",
 			danger: true
-		}) || saving.value) return;
+		}) || saving.value || !isTargetCurrent(t)) return;
 		saving.value = true;
 		let stopped = false;
 		let portsSaved = false;
+		const { site, target } = targetApi(t);
 		try {
 			const clash = await sitePortsClashNow(svcs);
+			if (!isTargetCurrent(t)) return;
 			if (clash) {
 				setMsg("form-msg field-msg err", clash);
 				return;
 			}
-			if (((await api$1("/v1/status")).services || []).some(isLocalServiceRunning)) {
+			const st = await api$1("/v1/status", { site }, target);
+			if (!isTargetCurrent(t)) return;
+			if ((st.services || []).some(isLocalServiceRunning)) {
 				setMsg("form-msg", "1/4 正在停止运行中的服务…");
 				const dj = await api$1("/v1/jobs", {
 					method: "POST",
@@ -16989,16 +17244,20 @@ var useConfigStore = defineStore("config", () => {
 						args: { force: false },
 						confirm: true,
 						note: "web-redeploy"
-					})
-				});
-				await jobs.waitJobDone(jobIdOf(dj), 9e4);
+					}),
+					site
+				}, target);
+				await jobs.waitJobDone(jobIdOf(dj), 9e4, site, target);
+				if (!isTargetCurrent(t)) return;
 				stopped = true;
 			}
 			setMsg("form-msg", "2/4 正在保存服务端口并同步底层配置…");
 			await api$1("/v1/config/services", {
 				method: "PUT",
-				body: JSON.stringify(svcs)
-			});
+				body: JSON.stringify(svcs),
+				site
+			}, target);
+			if (!isTargetCurrent(t)) return;
 			portsSaved = true;
 			msgText.value = "3/4 正在保存工程参数并自检…";
 			const cj = await api$1("/v1/config/project", {
@@ -17006,25 +17265,27 @@ var useConfigStore = defineStore("config", () => {
 				body: JSON.stringify(Object.assign({}, proj, {
 					confirm: true,
 					note: "web-redeploy"
-				}))
-			});
-			await jobs.waitJobDone(jobIdOf(cj), 9e4);
+				})),
+				site
+			}, target);
+			await jobs.waitJobDone(jobIdOf(cj), 9e4, site, target);
+			if (!isTargetCurrent(t)) return;
 			const gate = useStorageVersionGateStore();
 			if (gate.isSupported()) {
-				const ep = fleet.epoch;
 				msgText.value = "4/4 正在核对数据库存储版本…";
 				const ok = await gate.ensureBackendStorageVersionReady({
 					triggerLabel: "重新部署",
 					ensureDatabaseFirst: true,
 					refreshStatusFirst: true
 				});
-				if (fleet.epoch !== ep) return;
+				if (!isTargetCurrent(t)) return;
 				if (!ok) {
 					setMsg("form-msg field-msg err", "已取消启动全栈服务，配置已保存");
 					return;
 				}
 			}
 			msgText.value = "4/4 正在重新启动全栈服务…";
+			if (!isTargetCurrent(t)) return;
 			const uid = jobIdOf(await api$1("/v1/jobs", {
 				method: "POST",
 				body: JSON.stringify({
@@ -17032,13 +17293,14 @@ var useConfigStore = defineStore("config", () => {
 					args: {},
 					confirm: false,
 					note: "web-redeploy"
-				})
-			}));
+				}),
+				site
+			}, target));
 			if (uid != null) jobs.myJobs.add(String(uid));
 			setMsg("form-msg field-msg ok", "已触发重新部署启动，请查看概览状态");
 			ui.switchView("overview");
 		} catch (e) {
-			if (isStale(e)) return;
+			if (isStale(e) || !isTargetCurrent(t)) return;
 			setMsg("form-msg field-msg err", "重新部署失败: " + e.message + saveClashNote(e, portsSaved, stopped));
 		} finally {
 			saving.value = false;
@@ -17101,8 +17363,9 @@ var useConfigStore = defineStore("config", () => {
 			err: ""
 		};
 	}
-	async function runApplyAndWait(payload, force, restartTitles, note) {
+	async function runApplyAndWait(t, payload, force, restartTitles, note) {
 		const jobs = useJobsStore();
+		const { site, target } = targetApi(t);
 		const res = await api$1("/v1/config/apply", {
 			method: "POST",
 			body: JSON.stringify(Object.assign({}, payload, {
@@ -17110,19 +17373,21 @@ var useConfigStore = defineStore("config", () => {
 				confirm: true,
 				force,
 				note
-			}))
-		});
+			})),
+			site
+		}, target);
 		const jid = jobIdOf(res);
 		if (jid != null) {
 			jobs.myJobs.add(String(jid));
 			setMsg("form-msg", restartTitles ? `正在保存设置并重启：${restartTitles}…` : "正在应用设置…");
-			await jobs.waitJobDone(jid, 18e4);
+			await jobs.waitJobDone(jid, 18e4, site, target);
 		}
 		return res;
 	}
 	async function applyConfig(scope = "all") {
 		if (saving.value) return;
-		const ep = fleet.epoch;
+		const t = captureTarget();
+		const { site, target } = targetApi(t);
 		const built = buildApplyPayload(scope);
 		if (built.err) {
 			setMsg("form-msg field-msg err", built.err);
@@ -17132,7 +17397,7 @@ var useConfigStore = defineStore("config", () => {
 		try {
 			if (built.clashProbe) {
 				const clash = await sitePortsClashNow(built.clashProbe);
-				if (fleet.epoch !== ep) return;
+				if (!isTargetCurrent(t)) return;
 				if (clash) {
 					setMsg("form-msg field-msg err", clash);
 					return;
@@ -17141,9 +17406,10 @@ var useConfigStore = defineStore("config", () => {
 			setMsg("form-msg", "正在分析配置变更影响范围…");
 			const preview = await api$1("/v1/config/apply", {
 				method: "POST",
-				body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true }))
-			});
-			if (fleet.epoch !== ep) return;
+				body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true })),
+				site
+			}, target);
+			if (!isTargetCurrent(t)) return;
 			if (preview.mode === "no_change") {
 				setMsg("form-msg", preview.message || "设置没有变化，无需保存或重启");
 				return;
@@ -17155,35 +17421,34 @@ var useConfigStore = defineStore("config", () => {
 			const restartTitles = restartList.map(svcTitle).join("、");
 			const keepTitles = keepList.map(svcTitle).join("、");
 			const restartLine = restartList.length ? `仅重启受影响服务：${restartTitles}${keepList.length ? `；保持运行不中断：${keepTitles}` : ""}` : "无需重启任何服务（直接保存或热更新生效）";
-			if (!await ui.askConfirm({
+			if (!await confirmForTarget(t, {
 				title: restartList.length ? "应用设置并重启受影响服务？" : "应用设置？",
 				body: `变更设置：${changesText || "已选分组设置"}\n${restartLine}`,
 				okLabel: "确认应用",
 				danger: restartList.length > 0
-			}) || fleet.epoch !== ep) return;
+			}) || !isTargetCurrent(t)) return;
 			const note = scope === "all" ? "web-hot-apply" : `web-hot-apply-${scope}`;
 			let applied;
 			try {
-				applied = await runApplyAndWait(built.payload, false, restartTitles, note);
-				if (fleet.epoch !== ep) return;
+				applied = await runApplyAndWait(t, built.payload, false, restartTitles, note);
+				if (!isTargetCurrent(t)) return;
 			} catch (e) {
-				if (isStale(e) || fleet.epoch !== ep) return;
+				if (isStale(e) || !isTargetCurrent(t)) return;
 				const job = e.job;
 				if (job && job.exit_code === 6) {
-					const busyDetail = Array.isArray(job.busy_reasons) && job.busy_reasons.length ? job.busy_reasons.join("；") : String(job.message || e.message || "后端接口无应答或正在忙");
-					const forceOk = await ui.askConfirm({
+					const forceOk = await confirmForTarget(t, {
 						title: "后端正在忙，是否强制重启？",
-						body: `受影响服务暂未停止：${busyDetail}\n是否强制停止并重启 ${restartTitles}？`,
+						body: `受影响服务暂未停止：${Array.isArray(job.busy_reasons) && job.busy_reasons.length ? job.busy_reasons.join("；") : String(job.message || e.message || "后端接口无应答或正在忙")}\n是否强制停止并重启 ${restartTitles}？`,
 						okLabel: "强制重启",
 						danger: true
 					});
-					if (fleet.epoch !== ep) return;
+					if (!isTargetCurrent(t)) return;
 					if (!forceOk) {
 						setMsg("form-msg field-msg err", "已取消强制重启：" + e.message);
 						return;
 					}
-					applied = await runApplyAndWait(built.payload, true, restartTitles, note);
-					if (fleet.epoch !== ep) return;
+					applied = await runApplyAndWait(t, built.payload, true, restartTitles, note);
+					if (!isTargetCurrent(t)) return;
 				} else throw e;
 			}
 			const actualRestartList = Array.isArray(applied.plan?.restart_services) ? applied.plan.restart_services : restartList;
@@ -17192,7 +17457,7 @@ var useConfigStore = defineStore("config", () => {
 			status.refreshNow();
 			loadConfig(true);
 		} catch (e) {
-			if (isStale(e) || fleet.epoch !== ep) return;
+			if (isStale(e) || !isTargetCurrent(t)) return;
 			setMsg("form-msg field-msg err", "应用失败: " + e.message);
 		} finally {
 			saving.value = false;
@@ -18525,6 +18790,12 @@ var HeroStatusRow_default = defineComponent({
 				if (c.busy && !act.href) {
 					off = true;
 					tip = c.busyTip;
+				} else if (act.kind === "restart-service" || act.kind === "rebuild-rooms") {
+					const dec = status.decide(act.kind === "rebuild-rooms" ? "rebuild_rooms" : "restart", act.svc);
+					if (!dec.allowed) {
+						off = true;
+						tip = dec.message || "";
+					}
 				}
 			}
 			if (!act) return null;
@@ -18565,7 +18836,7 @@ var HeroStatusRow_default = defineComponent({
 			if (c.down) {
 				upOff = downOff = docOff = true;
 				upTip = downTip = docTip = "现在拿不到状态";
-			} else if (c.busy) {
+			} else if (c.busy && !c.initCancel) {
 				upOff = downOff = docOff = true;
 				upTip = downTip = docTip = c.busyTip;
 				if (key === "starting" && c.job) downTip = "启动任务不能中途取消";
@@ -18586,6 +18857,22 @@ var HeroStatusRow_default = defineComponent({
 			} else {
 				downOff = !anyProc;
 				downTip = anyProc ? "" : "已经都停了";
+			}
+			if (c.initCancel && !c.down) {
+				docOff = true;
+				docTip = c.busyTip;
+				const why = `会先取消${c.busyTip.replace(/^正在跑：/, "正在跑的")}`;
+				if (!upOff) upTip = why;
+				if (!downOff) downTip = why;
+			}
+			const dUp = status.decide("up"), dDown = status.decide("down");
+			if (!dUp.allowed && !upOff) {
+				upOff = true;
+				upTip = dUp.message || "";
+			}
+			if (!dDown.allowed && !downOff) {
+				downOff = true;
+				downTip = dDown.message || "";
 			}
 			const fe = (st.services || []).find((s) => s.name === "frontend");
 			const feOk = !!(fe && fe.state === "ok") && !c.down;
@@ -25603,14 +25890,14 @@ var useDbnumsStore = defineStore("dbnums", () => {
 			return;
 		}
 		const doneCount = all.length - arr.length;
-		const ep = fleet.epoch;
+		const t = captureTarget();
 		const skipNote = doneCount > 0 ? `（已跳过 ${doneCount} 个已生成的库）` : "";
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `一键初始化全部 ${arr.length} 个设计库？`,
 			body: `将以下全部未初始化设计库排入初始化队列${skipNote}：\n库号：` + arr.slice(0, 40).join("、") + (arr.length > 40 ? ` 等 ${arr.length} 个` : "") + "\n生成模型时会自动计算房间关系。",
 			okLabel: "全部入队初始化"
-		}) || fleet.epoch !== ep) return;
-		const res = await useJobsStore().runJob("init", initArgs(arr), true);
+		}) || !isTargetCurrent(t)) return;
+		const res = await useJobsStore().runJob("init", initArgs(arr), true, t);
 		if (res) seedInitJobFromAccepted(res, arr);
 	}
 	async function triggerGenerate() {
@@ -25628,14 +25915,14 @@ var useDbnumsStore = defineStore("dbnums", () => {
 			gateToast(g);
 			return;
 		}
-		const ep = fleet.epoch;
+		const t = captureTarget();
 		const shown = arr.slice().sort((a, b) => a - b);
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `生成 ${arr.length} 个库的模型？`,
 			body: "库号：" + shown.slice(0, 40).join("、") + (shown.length > 40 ? ` 等 ${shown.length} 个` : "") + "\n生成模型时会自动计算房间关系。",
 			okLabel: "开始生成"
-		}) || fleet.epoch !== ep) return;
-		const res = await useJobsStore().runJob("init", initArgs(arr), true);
+		}) || !isTargetCurrent(t)) return;
+		const res = await useJobsStore().runJob("init", initArgs(arr), true, t);
 		if (res) {
 			seedInitJobFromAccepted(res, arr);
 			ui.switchView("overview");
@@ -25652,29 +25939,29 @@ var useDbnumsStore = defineStore("dbnums", () => {
 			gateToast(g);
 			return;
 		}
-		const ep = fleet.epoch;
+		const t = captureTarget();
 		const shown = arr.slice().sort((a, b) => a - b);
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: `仅重试 ${arr.length} 个异常设计库？`,
 			body: "将重新初始化以下失败或跳过的库：\n库号：" + shown.slice(0, 40).join("、") + (shown.length > 40 ? ` 等 ${shown.length} 个` : ""),
 			okLabel: "仅重试异常库"
-		}) || fleet.epoch !== ep) return;
-		const res = await useJobsStore().runJob("init", initArgs(arr), true);
+		}) || !isTargetCurrent(t)) return;
+		const res = await useJobsStore().runJob("init", initArgs(arr), true, t);
 		if (res) seedInitJobFromAccepted(res, arr);
 	}
 	async function cancelActiveInit() {
 		const j = initJob.value;
 		if (!j || !initActive.value || initBusyAction.value) return;
-		const ep = fleet.epoch;
-		if (!await ui.askConfirm({
+		const t = captureTarget();
+		if (!await confirmForTarget(t, {
 			title: "取消剩余未执行的初始化库？",
 			body: "已完成的库保留不变；当前正在后端写库的批次不强杀，只停止继续提交剩余未执行的设计库。",
 			okLabel: "取消剩余库",
 			danger: true
-		}) || fleet.epoch !== ep) return;
+		}) || !isTargetCurrent(t)) return;
 		initBusyAction.value = true;
 		try {
-			await useJobsStore().cancelJob(j.id);
+			await useJobsStore().cancelJob(j.id, t);
 			await refreshInitJob(j.id);
 		} finally {
 			initBusyAction.value = false;
@@ -25683,13 +25970,13 @@ var useDbnumsStore = defineStore("dbnums", () => {
 	async function skipStalledInit(dbnum) {
 		const j = initJob.value;
 		if (!j || !initActive.value || initBusyAction.value) return;
-		const ep = fleet.epoch;
+		const t = captureTarget();
 		const target = dbnum ?? (initReport.value && initReport.value.current_dbnum) ?? void 0;
-		if (!await ui.askConfirm({
+		if (!await confirmForTarget(t, {
 			title: target != null ? `跳过等待库 ${target}？` : "跳过当前正在等待的库？",
 			body: "跳过后将把该库记为「人工跳过」，立即推进下一个设计库；已在后端运行的任务不会强杀。",
 			okLabel: "跳过并继续"
-		}) || fleet.epoch !== ep) return;
+		}) || !isTargetCurrent(t)) return;
 		initBusyAction.value = true;
 		try {
 			await useJobsStore().skipInitDbnum(j.id, target);
@@ -59648,54 +59935,110 @@ var ServiceRowMenu_default = defineComponent({
 			off: false,
 			tip: ""
 		};
-		const st = status.lastStatus;
-		const s = (st && st.services || []).find((x) => x.name === props.name) || null;
-		const cs = status.connNow;
-		const noConn = cs === "error" || cs === "token";
-		const busy = !!s && (!!(activeJob(st) || st.lock && st.lock.held) || noConn);
-		const busyTip = cs === "token" ? "需要访问令牌" : cs === "error" ? "现在拿不到状态" : "有任务正在运行";
-		const off = busy ? {
-			off: true,
-			tip: busyTip
-		} : ON;
-		const canStop = canStopSingleService(fleet.agentInfo);
-		const stopBlocked = !!s && hasProc(s) && !canStop;
-		const stopTip = singleStopDisabledTip(fleet.agentInfo);
-		const stopOff = busy ? off : !canStop ? {
-			off: true,
-			tip: stopTip
-		} : ON;
-		const restartOff = busy ? off : stopBlocked ? {
-			off: true,
-			tip: stopTip
-		} : ON;
-		const enabled = !!s && s.enabled !== false && s.state !== "disabled";
-		const webUrl = enabled ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : "";
-		const webOff = s && s.state !== "ok" ? {
-			off: true,
-			tip: s.name === "rs_server" ? rsServerDownReason(s) : "服务还没起好"
-		} : ON;
-		const stopped = !!s && s.state === "stopped";
-		const showStop = enabled && hasProc(s);
-		const downOff = noConn ? {
-			off: true,
-			tip: busyTip
-		} : ON;
-		const wdSvc = st && st.watchdog && st.watchdog.enabled && hasWatchdogCap(fleet.agentInfo) ? (st.watchdog.services || []).find((x) => x.service === props.name) : null;
-		const showWdResume = !!(wdSvc && wdSvc.paused);
-		const wdOff = downOff.off ? downOff : fleet.getActiveToken() ? ON : {
-			off: true,
-			tip: "没有填访问令牌，现在只能看；要恢复先填令牌"
-		};
-		const upWhy = upgradeOffWhy(fleet.curSite);
-		const upOff = upWhy ? {
-			off: true,
-			tip: upWhy
-		} : downOff;
+		const m = computed$2(() => {
+			const st = status.lastStatus;
+			const s = (st && st.services || []).find((x) => x.name === props.name) || null;
+			const cs = status.connNow;
+			const noConn = cs === "error" || cs === "token";
+			const initCancel = !noConn && cancellableInit(activeJob(st));
+			const busy = !!s && (!!(activeJob(st) || st.lock && st.lock.held) && !initCancel || noConn);
+			const initTip = initCancel ? "会先取消正在跑的生成模型" : void 0;
+			const busyTip = cs === "token" ? "需要访问令牌" : cs === "error" ? "现在拿不到状态" : "有任务正在运行";
+			const off = busy ? {
+				off: true,
+				tip: busyTip
+			} : ON;
+			const canStop = canStopSingleService(fleet.agentInfo);
+			const stopBlocked = !!s && hasProc(s) && !canStop;
+			const stopTip = singleStopDisabledTip(fleet.agentInfo);
+			const stopOff = busy ? off : initCancel ? {
+				off: true,
+				tip: "有任务正在运行"
+			} : !canStop ? {
+				off: true,
+				tip: stopTip
+			} : ON;
+			const restartOff = busy ? off : stopBlocked ? {
+				off: true,
+				tip: stopTip
+			} : ON;
+			const enabled = !!s && s.enabled !== false && s.state !== "disabled";
+			const webUrl = enabled ? serviceWebUrl(s, st, fleet.activeBase, fleet.origin) : "";
+			const webOff = s && s.state !== "ok" ? {
+				off: true,
+				tip: s.name === "rs_server" ? rsServerDownReason(s) : "服务还没起好"
+			} : ON;
+			const stopped = !!s && s.state === "stopped";
+			const showStop = enabled && hasProc(s);
+			const downOff = noConn ? {
+				off: true,
+				tip: busyTip
+			} : ON;
+			const wdSvc = st && st.watchdog && st.watchdog.enabled && hasWatchdogCap(fleet.agentInfo) ? (st.watchdog.services || []).find((x) => x.service === props.name) : null;
+			const showWdResume = !!(wdSvc && wdSvc.paused);
+			const wdOff = downOff.off ? downOff : fleet.getActiveToken() ? ON : {
+				off: true,
+				tip: "没有填访问令牌，现在只能看；要恢复先填令牌"
+			};
+			const upWhy = upgradeOffWhy(fleet.curSite);
+			const upOff = upWhy ? {
+				off: true,
+				tip: upWhy
+			} : downOff;
+			const dStart = status.decide("start", props.name), dRestart = status.decide("restart", props.name), dStop = status.decide("stop", props.name);
+			const offOf = (x) => x.allowed ? ON : {
+				off: true,
+				tip: x.message || ""
+			};
+			return {
+				st,
+				s,
+				cs,
+				noConn,
+				initCancel,
+				busy,
+				initTip,
+				busyTip,
+				off,
+				canStop,
+				stopBlocked,
+				stopTip,
+				stopOff,
+				restartOff,
+				enabled,
+				webUrl,
+				webOff,
+				stopped,
+				showStop,
+				downOff,
+				wdSvc,
+				showWdResume,
+				wdOff,
+				upWhy,
+				upOff,
+				startOff: offOf(dStart),
+				restartOp: offOf(dRestart),
+				stopOp: offOf(dStop),
+				initHint: dStart.allowed && dStart.cancelInitFirst ? dStart.message : void 0
+			};
+		});
+		const s = computed$2(() => m.value.s);
+		const enabled = computed$2(() => m.value.enabled);
+		const webUrl = computed$2(() => m.value.webUrl);
+		const webOff = computed$2(() => m.value.webOff);
+		const stopped = computed$2(() => m.value.stopped);
+		const showStop = computed$2(() => m.value.showStop);
+		const showWdResume = computed$2(() => m.value.showWdResume);
+		const wdOff = computed$2(() => m.value.wdOff);
+		const upOff = computed$2(() => m.value.upOff);
+		const startOff = computed$2(() => m.value.startOff);
+		const restartOp = computed$2(() => m.value.restartOp);
+		const stopOp = computed$2(() => m.value.stopOp);
+		const initHint = computed$2(() => m.value.initHint);
 		const dis = (o) => o.off ? "true" : void 0;
 		const tip = (o) => o.off ? o.tip : void 0;
 		return (_ctx, _cache) => {
-			return unref(s) ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
+			return s.value ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
 				createBaseVNode("button", {
 					type: "button",
 					class: "pop-item",
@@ -59704,24 +60047,24 @@ var ServiceRowMenu_default = defineComponent({
 					"data-svc": __props.name,
 					onClick: _cache[0] || (_cache[0] = ($event) => unref(log).focusLog(__props.name))
 				}, [createVNode(AppIcon_default, { name: "file" }), _cache[8] || (_cache[8] = createTextVNode("看日志", -1))], 8, _hoisted_1$13),
-				unref(webUrl) ? (openBlock(), createElementBlock("button", {
+				webUrl.value ? (openBlock(), createElementBlock("button", {
 					key: 0,
 					type: "button",
 					class: "pop-item",
 					role: "menuitem",
-					"aria-disabled": dis(unref(webOff)),
-					"data-tip": tip(unref(webOff)),
+					"aria-disabled": dis(webOff.value),
+					"data-tip": tip(webOff.value),
 					"data-pop-act": "open-web",
 					"data-svc": __props.name,
 					onClick: _cache[1] || (_cache[1] = ($event) => unref(status).openServiceWeb(__props.name, false))
 				}, [createVNode(AppIcon_default, { name: "ext" }), createTextVNode(toDisplayString(__props.name === "rs_server" ? "打开 rs-plant" : "打开网页"), 1)], 8, _hoisted_2$13)) : createCommentVNode("", true),
-				unref(enabled) ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [unref(stopped) ? (openBlock(), createElementBlock("button", {
+				enabled.value ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [stopped.value ? (openBlock(), createElementBlock("button", {
 					key: 0,
 					type: "button",
 					class: "pop-item",
 					role: "menuitem",
-					"aria-disabled": dis(unref(off)),
-					"data-tip": tip(unref(off)),
+					"aria-disabled": dis(startOff.value),
+					"data-tip": tip(startOff.value) || initHint.value,
 					"data-pop-act": "start",
 					"data-svc": __props.name,
 					onClick: _cache[2] || (_cache[2] = ($event) => unref(status).startSingleService(__props.name))
@@ -59730,29 +60073,29 @@ var ServiceRowMenu_default = defineComponent({
 					type: "button",
 					class: "pop-item",
 					role: "menuitem",
-					"aria-disabled": dis(unref(restartOff)),
-					"data-tip": tip(unref(restartOff)),
+					"aria-disabled": dis(restartOp.value),
+					"data-tip": tip(restartOp.value) || initHint.value,
 					"data-pop-act": "restart",
 					"data-svc": __props.name,
 					onClick: _cache[3] || (_cache[3] = ($event) => unref(status).restartSingleService(__props.name))
-				}, [createVNode(AppIcon_default, { name: "restart" }), _cache[10] || (_cache[10] = createTextVNode("重启", -1))], 8, _hoisted_4$12)), unref(showStop) ? (openBlock(), createElementBlock("button", {
+				}, [createVNode(AppIcon_default, { name: "restart" }), _cache[10] || (_cache[10] = createTextVNode("重启", -1))], 8, _hoisted_4$12)), showStop.value ? (openBlock(), createElementBlock("button", {
 					key: 2,
 					type: "button",
 					class: "pop-item danger",
 					role: "menuitem",
-					"aria-disabled": dis(unref(stopOff)),
-					"data-tip": tip(unref(stopOff)),
+					"aria-disabled": dis(stopOp.value),
+					"data-tip": tip(stopOp.value) || initHint.value,
 					"data-pop-act": "stop",
 					"data-svc": __props.name,
 					onClick: _cache[4] || (_cache[4] = ($event) => unref(status).stopSingleService(__props.name))
 				}, [createVNode(AppIcon_default, { name: "square" }), _cache[11] || (_cache[11] = createTextVNode("停止…", -1))], 8, _hoisted_5$11)) : createCommentVNode("", true)], 64)) : createCommentVNode("", true),
-				showWdResume ? (openBlock(), createElementBlock("button", {
+				showWdResume.value ? (openBlock(), createElementBlock("button", {
 					key: 2,
 					type: "button",
 					class: "pop-item",
 					role: "menuitem",
-					"aria-disabled": dis(unref(wdOff)),
-					"data-tip": tip(unref(wdOff)),
+					"aria-disabled": dis(wdOff.value),
+					"data-tip": tip(wdOff.value),
 					"data-pop-act": "wd-resume",
 					"data-svc": __props.name,
 					onClick: _cache[5] || (_cache[5] = ($event) => unref(status).resumeWatchdog(__props.name))
@@ -59770,8 +60113,8 @@ var ServiceRowMenu_default = defineComponent({
 					type: "button",
 					class: "pop-item",
 					role: "menuitem",
-					"aria-disabled": dis(unref(upOff)),
-					"data-tip": tip(unref(upOff)),
+					"aria-disabled": dis(upOff.value),
+					"data-tip": tip(upOff.value),
 					"data-pop-act": "upgrade",
 					"data-svc": __props.name,
 					onClick: _cache[7] || (_cache[7] = ($event) => unref(upgrade).openUpgradeModal(__props.name))
@@ -60139,10 +60482,14 @@ var ServiceRow_default = defineComponent({
 			const over = name === "backend" && g.max_backend_gb > 0 && s.mem_gb > g.max_backend_gb;
 			const t0 = parseTs(s.started_at);
 			const stopBlocked = hasProc(s) && !canStopSingleService(fleet.agentInfo);
-			const off = c.busy || c.down;
+			const off = c.busy && !c.initCancel || c.down;
+			const initTip = !off && c.initCancel ? "会先取消正在跑的生成模型" : "";
 			const offTip = off ? c.down ? "现在拿不到状态" : c.busyTip : "";
-			const restartOff = off || stopBlocked;
-			const restartTip = off ? offTip : stopBlocked ? singleStopDisabledTip(fleet.agentInfo) : "";
+			const dRestart = status.decide("restart", s.name), dStart = status.decide("start", s.name);
+			const restartOff = off || stopBlocked || !dRestart.allowed;
+			const restartTip = off ? offTip : stopBlocked ? singleStopDisabledTip(fleet.agentInfo) : dRestart.message || "";
+			const startOff = off || !dStart.allowed;
+			const startTip = off ? offTip : dStart.allowed ? "" : dStart.message || "";
 			const showLog = enabled && s.state === "bad" && !busyWord;
 			const stopped = s.state === "stopped";
 			return {
@@ -60176,8 +60523,11 @@ var ServiceRow_default = defineComponent({
 				upTip: proc && !isNaN(t0) ? `起于 ${fmtDateTime(s.started_at)}` : "",
 				off,
 				offTip,
+				startOff,
+				startTip,
 				restartOff,
 				restartTip,
+				initTip,
 				showLog,
 				stopped,
 				actsSig: [
@@ -60186,8 +60536,11 @@ var ServiceRow_default = defineComponent({
 					stopped,
 					off,
 					offTip,
+					startOff,
+					startTip,
 					restartOff,
 					restartTip,
+					initTip,
 					title
 				].join("|")
 			};
@@ -60306,8 +60659,8 @@ var ServiceRow_default = defineComponent({
 						class: "btn-sm",
 						"data-act": "start",
 						"data-svc": r.value.name,
-						"aria-disabled": r.value.off ? "true" : void 0,
-						"data-tip": r.value.off ? r.value.offTip : void 0,
+						"aria-disabled": r.value.startOff ? "true" : void 0,
+						"data-tip": r.value.startOff ? r.value.startTip : r.value.initTip || void 0,
 						onClick: _cache[1] || (_cache[1] = ($event) => unref(status).startSingleService(r.value.name))
 					}, [createVNode(AppIcon_default, {
 						name: "play",
@@ -60319,7 +60672,7 @@ var ServiceRow_default = defineComponent({
 						"data-act": "restart",
 						"data-svc": r.value.name,
 						"aria-disabled": r.value.restartOff ? "true" : void 0,
-						"data-tip": r.value.restartOff ? r.value.restartTip : void 0,
+						"data-tip": r.value.restartOff ? r.value.restartTip : r.value.initTip || void 0,
 						onClick: _cache[2] || (_cache[2] = ($event) => unref(status).restartSingleService(r.value.name))
 					}, [createVNode(AppIcon_default, {
 						name: "restart",

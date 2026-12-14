@@ -3,6 +3,7 @@
 // 改签名的 roomsTake、plantUiRoomUrl，房间规则面板发出的请求和写的话，状态和切换目标怎么牏动这一页。
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { freshen } from '../helpers/freshStatus';
 import { plantUiRoomUrl, roomKeywordsParse, roomsUpdate } from '../../src/domain/config.js';
 import { roomsNorm, roomsTake } from '../../src/domain/rooms.js';
 import { useFleetStore } from '../../src/stores/fleetStore';
@@ -83,7 +84,7 @@ describe('房间页和别处的衔接', () => {
     const status = useStatusStore();
     rooms.openPlantUiRoom('9_1');
     const toast = ui.toasts.map((t) => t.kind + ':' + t.text).join();
-    status.lastStatus = { services: [], urls: { backend: 'http://10.0.0.5:5391/ui' } };
+    status.lastStatus = { services: [], urls: { backend: 'http://10.0.0.5:5391/ui' } }; freshen(status);
     rooms.openPlantUiRoom('9_1');
     expect(toast + ' / ' + opened.join()).toBe('bad:plant-ui 服务未就绪，请先启动 rs-server 或后端 / http://10.0.0.5:5391/ui?tab=room_tree&room=9_1 _blank noopener,noreferrer');
   });
@@ -155,7 +156,7 @@ describe('房间规则面板', () => {
 
   it('读到一份房间配置：两套面板都照它填，配置里没写的几栏用后端当前生效的规则补；给 null 就只记下没有', () => {
     const { rooms, status } = open(form());
-    status.lastStatus = up({ room_rule: { key_words: ['-LIVE'], room_noun: 'SBFR', panel_depth: 3, extract_rule: '-R-([^-]+)', name_rule: '' } });
+    status.lastStatus = up({ room_rule: { key_words: ['-LIVE'], room_noun: 'SBFR', panel_depth: 3, extract_rule: '-R-([^-]+)', name_rule: '' } }); freshen(status);
     rooms.takeConfigRooms({ enabled: false, key_words: [], name_rule: '^X$' });
     const f = rooms.panels.cfg.fill;
     const filled = [f.seq, f.on, f.kw, f.noun, f.depth, f.extract, f.rule, rooms.panels.rm.fill.seq, rooms.panels.cfg.on].join('|');
@@ -172,10 +173,10 @@ describe('房间规则面板', () => {
     const { rooms, status } = open(form());
     rooms.setOn('rm', false);
     const offNote = rooms.panels.rm.note;
-    status.lastStatus = up({ room_rule: { room_noun: 'FRMW', panel_depth: 2 } });
+    status.lastStatus = up({ room_rule: { room_noun: 'FRMW', panel_depth: 2 } }); freshen(status);
     rooms.setOn('rm', true);
     const onNote = rooms.panels.rm.note;
-    status.lastStatus = up({ room_rule: { room_noun: 'SBFR' } });
+    status.lastStatus = up({ room_rule: { room_noun: 'SBFR' } }); freshen(status);
     expect([offNote, onNote, rooms.panels.rm.note === onNote].join('|'))
       .toBe('关掉后后端不建房间模型、不算房间归属，房间清单为空；点「保存房间规则」即可生效。|后端当前生效：节点类型 FRMW；面板取房间节点下第 2 层。修改房间规则无需重新部署，保存后点「保存并重新初始化房间模型」即可按新规则重建。|true');
   });
@@ -236,10 +237,10 @@ describe('房间规则面板', () => {
     await rooms.saveAndReinit('rm');
     const notLive = [msg(), asked()].join('|');
     answer = () => json({ ok: true, applied_live: true });
-    status.lastStatus = { services: [{ name: 'backend', state: 'stopped', pid: 0 }], backend: null };
+    status.lastStatus = { services: [{ name: 'backend', state: 'stopped', pid: 0 }], backend: null }; freshen(status);
     await rooms.saveAndReinit('rm');
     const down = msg();
-    status.lastStatus = up({ room_status: 'ready' });
+    status.lastStatus = up({ room_status: 'ready' }); freshen(status);
     const down2 = asked();
     void rooms.saveAndReinit('rm');
     await settle();

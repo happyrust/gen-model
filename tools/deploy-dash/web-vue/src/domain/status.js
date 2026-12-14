@@ -38,6 +38,9 @@ export function activeJob(st) {
   return j && (j.state === 'running' || j.state === 'queued') ? j : null;
 }
 
+/** 正在跑、能中途取消的生成模型（init）。排着队的还没拿到取消开关，代理会回 501，所以不算 */
+export function cancellableInit(j) { return !!j && j.kind === 'init' && j.state === 'running'; }
+
 export function svcActing(s, job) { return !!svcBusyWord(s, job); }
 
 export function reasonPhrase(s) {

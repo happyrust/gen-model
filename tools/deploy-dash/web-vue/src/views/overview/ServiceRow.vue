@@ -102,10 +102,14 @@ const r = computed(() => {
 
   // 操作按钮：有任务在跑、拿不到状态时置灰；后端不支持单独停止时，跑着的服务不能重启
   const stopBlocked = hasProc(s) && !canStopSingleService(fleet.agentInfo);
-  const off = c.busy || c.down;
+  const off = (c.busy && !c.initCancel) || c.down;
+  const initTip = !off && c.initCancel ? '会先取消正在跑的生成模型' : '';
   const offTip = off ? (c.down ? '现在拿不到状态' : c.busyTip) : '';
-  const restartOff = off || stopBlocked;
-  const restartTip = off ? offTip : (stopBlocked ? (singleStopDisabledTip(fleet.agentInfo) as string) : '');
+  const dRestart = status.decide('restart', s.name), dStart = status.decide('start', s.name);
+  const restartOff = off || stopBlocked || !dRestart.allowed;
+  const restartTip = off ? offTip : (stopBlocked ? (singleStopDisabledTip(fleet.agentInfo) as string) : (dRestart.message || ''));
+  const startOff = off || !dStart.allowed;
+  const startTip = off ? offTip : (dStart.allowed ? '' : (dStart.message || ''));
   const showLog = enabled && s.state === 'bad' && !busyWord;
   const stopped = s.state === 'stopped';
 
@@ -122,9 +126,9 @@ const r = computed(() => {
     over, overTip: over ? `超过上限 ${fmtGb(g.max_backend_gb)} GB` : '',
     up: proc && !isNaN(t0) ? (fmtDur(srvNow(status.clockOffset) - t0) as string) : '',
     upTip: proc && !isNaN(t0) ? `起于 ${fmtDateTime(s.started_at)}` : '',
-    off, offTip, restartOff, restartTip, showLog, stopped,
+    off, offTip, startOff, startTip, restartOff, restartTip, initTip, showLog, stopped,
     // 按钮这一格的内容变了（状态换了、置灰了）就整格重画（旧实现是整格替换）：从这一行打开的菜单会跟着收起，不留一份过时的
-    actsSig: [enabled, showLog, stopped, off, offTip, restartOff, restartTip, title].join('|')
+    actsSig: [enabled, showLog, stopped, off, offTip, startOff, startTip, restartOff, restartTip, initTip, title].join('|')
   };
 });
 
@@ -160,6 +164,6 @@ function openEssentialDetail(e: MouseEvent): void {
     <td class="col-mem num"><span v-if="r.mem" class="metric" :data-tip="r.overTip || undefined"><SparkLine :points="memPoints" :floor="0.1" /><span class="metric-val" :class="{ bad: r.over }">{{ r.mem }}</span></span><span v-else class="dash">—</span></td>
     <td class="col-up"><span v-if="r.up" :data-tip="r.upTip">{{ r.up }}</span><span v-else class="dash">—</span></td>
     <td class="col-ver"><ServiceVersionCell :s="s" /></td>
-    <td class="col-act"><div :key="r.actsSig" class="row-acts"><button v-if="r.showLog" type="button" class="btn-sm ghost" :data-log="r.name" @click="log.focusLog(r.name)">日志</button><template v-if="r.enabled"><button v-if="r.stopped" type="button" class="btn-sm" data-act="start" :data-svc="r.name" :aria-disabled="r.off ? 'true' : undefined" :data-tip="r.off ? r.offTip : undefined" @click="status.startSingleService(r.name)"><AppIcon name="play" cls="sm" />启动</button><button v-else type="button" class="btn-sm" data-act="restart" :data-svc="r.name" :aria-disabled="r.restartOff ? 'true' : undefined" :data-tip="r.restartOff ? r.restartTip : undefined" @click="status.restartSingleService(r.name)"><AppIcon name="restart" cls="sm" />重启</button></template><button type="button" class="btn-sm ghost icon-only" data-act="menu" :data-svc="r.name" aria-haspopup="menu" aria-expanded="false" :aria-label="`${r.title} 的更多操作`" @click="openMenu"><AppIcon name="more" /></button></div></td>
+    <td class="col-act"><div :key="r.actsSig" class="row-acts"><button v-if="r.showLog" type="button" class="btn-sm ghost" :data-log="r.name" @click="log.focusLog(r.name)">日志</button><template v-if="r.enabled"><button v-if="r.stopped" type="button" class="btn-sm" data-act="start" :data-svc="r.name" :aria-disabled="r.startOff ? 'true' : undefined" :data-tip="r.startOff ? r.startTip : (r.initTip || undefined)" @click="status.startSingleService(r.name)"><AppIcon name="play" cls="sm" />启动</button><button v-else type="button" class="btn-sm" data-act="restart" :data-svc="r.name" :aria-disabled="r.restartOff ? 'true' : undefined" :data-tip="r.restartOff ? r.restartTip : (r.initTip || undefined)" @click="status.restartSingleService(r.name)"><AppIcon name="restart" cls="sm" />重启</button></template><button type="button" class="btn-sm ghost icon-only" data-act="menu" :data-svc="r.name" aria-haspopup="menu" aria-expanded="false" :aria-label="`${r.title} 的更多操作`" @click="openMenu"><AppIcon name="more" /></button></div></td>
   </tr>
 </template>

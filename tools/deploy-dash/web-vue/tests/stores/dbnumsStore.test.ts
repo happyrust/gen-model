@@ -36,6 +36,8 @@ function open() {
   const writes = () => sent.filter((s) => s.o.method && s.o.method !== 'GET').map((s) => s.o.method + ' ' + s.url + ' ' + s.o.body);
   return { ui, db, status, last, writes };
 }
+// 确认框正文开头固定是「服务器 · 站点」一行，这里只比后面的内容
+const bodyOf = (ui: { confirmBox: { body: string } }) => ui.confirmBox.body.replace(/^服务器 [^\n]* · 站点 [^\n]*\n\n/, '');
 const settle = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
 const desi = (dbnum: number, initialized = false, more?: Data): Data => ({ dbnum, db_type: 'DESI', name: '/D' + dbnum, initialized, ...more });
 
@@ -255,7 +257,7 @@ describe('生成所选库的模型、一键初始化全部', () => {
     db.toggle(8000);
     ui.curView = 'dbnums';
     const p = db.triggerGenerate();
-    const box = [ui.confirmBox.title, ui.confirmBox.body, ui.confirmBox.okLabel, ui.confirmBox.danger].join(' | ');
+    const box = [ui.confirmBox.title, bodyOf(ui), ui.confirmBox.okLabel, ui.confirmBox.danger].join(' | ');
     ui.settleConfirm(true);
     await p;
     expect([box, writes().join(), ui.curView].join(' / '))
@@ -266,7 +268,7 @@ describe('生成所选库的模型、一键初始化全部', () => {
     db.list = Array.from({ length: 41 }, (_, i) => desi(100 - i));
     db.toggleAll(true);
     const p = db.triggerGenerate();
-    const body = ui.confirmBox.body;
+    const body = bodyOf(ui);
     ui.settleConfirm(false);
     await p;
     expect(body.split('\n')[0]).toBe('库号：' + Array.from({ length: 40 }, (_, i) => 60 + i).join('、') + ' 等 41 个');
@@ -325,7 +327,7 @@ describe('生成所选库的模型、一键初始化全部', () => {
     ui.curView = 'dbnums';
     db.list = [desi(8012), desi(7352, true), { dbnum: 3, db_type: 'CATA', initialized: false }, desi(8000), desi(1112, true)];
     const p = db.triggerInitAll();
-    const box = [ui.confirmBox.title, ui.confirmBox.body, ui.confirmBox.okLabel].join(' | ');
+    const box = [ui.confirmBox.title, bodyOf(ui), ui.confirmBox.okLabel].join(' | ');
     ui.settleConfirm(true);
     await p;
     expect([box, writes().join(), ui.curView, db.initPanelVisible].join(' / '))
@@ -335,7 +337,7 @@ describe('生成所选库的模型、一键初始化全部', () => {
     const { db, ui, last, writes } = open();
     db.list = [desi(2), desi(1)];
     const p = db.triggerInitAll();
-    const head = ui.confirmBox.body.split('\n')[0];
+    const head = bodyOf(ui).split('\n')[0];
     ui.settleConfirm(false);
     await p;
     const said: string[] = [];
