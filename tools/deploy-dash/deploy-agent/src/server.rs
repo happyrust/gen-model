@@ -378,12 +378,12 @@ impl Site {
                 st.project
                     .as_ref()
                     .and_then(|p| {
-                        let dir = p.dir.trim();
-                        if !dir.is_empty() {
-                            Some(dir.to_string())
+                        let name = p.name.trim();
+                        if !name.is_empty() {
+                            Some(name.to_string())
                         } else {
-                            let name = p.name.trim();
-                            (!name.is_empty()).then(|| name.to_string())
+                            let dir = p.dir.trim();
+                            (!dir.is_empty()).then(|| dir.to_string())
                         }
                     })
                     .or_else(|| {

@@ -1545,7 +1545,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     let e3d_root = proj.map(|p| crate::fsx::normalize_path(&text(p.get("e3d_root"))).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
     let proj_dir = proj.map(|p| text(p.get("dir"))).unwrap_or_default();
-    let proj_folder = if !proj_dir.trim().is_empty() { proj_dir.trim().to_string() } else { proj_name.clone() };
+    let proj_folder = if !proj_name.trim().is_empty() { proj_name.trim().to_string() } else { proj_dir.trim().to_string() };
     let proj_code = proj.map(|p| text(p.get("code"))).unwrap_or_default();
     let proj_mdb = proj.map(|p| text(p.get("mdb"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "ALL".into());
     let e3d_ver = proj.map(|p| text(p.get("e3d_version"))).unwrap_or_default();
@@ -1818,7 +1818,7 @@ mod tests {
             (SvcName::RsServer, false, 19098),
             (SvcName::Frontend, false, 13100),
         ], "原本未配 rs_server / frontend 节时，保存端口后仍须保持未启用");
-        assert!(std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().contains("project_name = \"AMS_REAL\""), "自定义 work_dir 与 project.dir 同步生效");
+        assert!(std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().contains("project_name = \"AMS\""), "自定义 work_dir 与 project.dir 同步生效");
 
         // 含反斜杠与双引号的复杂密码安全转义写入并能被 TOML 正确还原
         let special_pass = "P@ss\\word\"2026!";
