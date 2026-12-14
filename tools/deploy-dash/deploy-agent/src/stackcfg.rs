@@ -1545,7 +1545,7 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     let e3d_root = proj.map(|p| crate::fsx::normalize_path(&text(p.get("e3d_root"))).replace('\\', "/")).unwrap_or_default();
     let proj_name = proj.map(|p| text(p.get("name"))).unwrap_or_default();
     let proj_dir = proj.map(|p| text(p.get("dir"))).unwrap_or_default();
-    let proj_folder = if !proj_name.trim().is_empty() { proj_name.trim().to_string() } else { proj_dir.trim().to_string() };
+    let project_name = if proj_name.trim().is_empty() { proj_dir.trim() } else { proj_name.trim() };
     let proj_code = proj.map(|p| text(p.get("code"))).unwrap_or_default();
     let proj_mdb = proj.map(|p| text(p.get("mdb"))).filter(|s| !s.is_empty()).unwrap_or_else(|| "ALL".into());
     let e3d_ver = proj.map(|p| text(p.get("e3d_version"))).unwrap_or_default();
@@ -1579,7 +1579,10 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     if be_path.is_file() {
         let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
-        if !proj_folder.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_folder}\"")); }
+        if !project_name.is_empty() {
+            s = set_toml_top_level_kv(&s, "project_name", &toml_quote_str(project_name));
+            s = set_toml_top_level_kv(&s, "project_folder", &toml_quote_str(proj_dir.trim()));
+        }
         if !proj_code.is_empty() {
             let code_trimmed = proj_code.trim();
             s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
@@ -1660,7 +1663,10 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
     if rs_path.is_file() {
         let mut s = std::fs::read_to_string(&rs_path).map_err(|e| format!("读取 rs-server DbOption.toml 失败: {e}"))?;
         if !e3d_root.is_empty() { s = set_toml_top_level_kv(&s, "project_path", &format!("\"{e3d_root}\"")); }
-        if !proj_folder.is_empty() { s = set_toml_top_level_kv(&s, "project_name", &format!("\"{proj_folder}\"")); }
+        if !project_name.is_empty() {
+            s = set_toml_top_level_kv(&s, "project_name", &toml_quote_str(project_name));
+            s = set_toml_top_level_kv(&s, "project_folder", &toml_quote_str(proj_dir.trim()));
+        }
         if !proj_code.is_empty() {
             let code_trimmed = proj_code.trim();
             s = set_toml_top_level_kv(&s, "project_code", code_trimmed);
@@ -1727,6 +1733,28 @@ mod tests {
         assert!(check_project(&ProjectForm { code: "15a".into(), ..ok.clone() }).is_err());
         assert!(check_project(&ProjectForm { name: "x\"y".into(), ..ok.clone() }).is_err());
         assert!(check_project(&ProjectForm { e3d_root: "D:\\a\nb".into(), ..ok }).is_err());
+    }
+
+    #[test]
+    fn sync_project_name_and_folder_independently() {
+        let root = std::env::temp_dir().join(format!("deploy-agent-project-{}", std::process::id()));
+        let stack = root.join("stack.toml");
+        let files = ["backend", "rs-server"].map(|svc| root.join("work").join(svc).join("DbOption.toml"));
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "project_name = \"OLD\"\n").unwrap();
+        }
+        for (name, dir, expected) in [("工程甲", "1516", "工程甲"), ("  ", "AMS", "AMS"), ("工程乙", "", "工程乙")] {
+            std::fs::write(&stack, format!("[project]\nname = \"{name}\"\ndir = \"{dir}\"\ncode = 1516\n")).unwrap();
+            sync_work_dboptions(&root, &stack).unwrap();
+            for file in &files {
+                let t: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
+                assert_eq!(t["project_name"].as_str(), Some(expected));
+                assert_eq!(t["project_folder"].as_str(), Some(dir));
+                assert_eq!(t["project_code"].as_integer(), Some(1516));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1818,7 +1846,9 @@ mod tests {
             (SvcName::RsServer, false, 19098),
             (SvcName::Frontend, false, 13100),
         ], "原本未配 rs_server / frontend 节时，保存端口后仍须保持未启用");
-        assert!(std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().contains("project_name = \"AMS\""), "自定义 work_dir 与 project.dir 同步生效");
+        let custom: toml::Table = std::fs::read_to_string(dir.join("custom_work/be/DbOption.toml")).unwrap().parse().unwrap();
+        assert_eq!(custom["project_name"].as_str(), Some("AMS"));
+        assert_eq!(custom["project_folder"].as_str(), Some("AMS_REAL"));
 
         // 含反斜杠与双引号的复杂密码安全转义写入并能被 TOML 正确还原
         let special_pass = "P@ss\\word\"2026!";

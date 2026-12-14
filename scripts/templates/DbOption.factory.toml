@@ -4,8 +4,10 @@
 # ============================================================================
 
 # ── 项目与 E3D 数据源 ────────────────────────────────────────────────────────
-# 项目目录名（位于 project_path 下），如 "AvevaMarineSample"
+# 工程名称，也是数据库名
 project_name = ""
+# project_path 下的实际文件夹名，留空按 project_name 定位
+project_folder = ""
 # 项目编码与 SurrealDB 命名空间（通常保持一致）
 project_code = 0
 surreal_ns = 0

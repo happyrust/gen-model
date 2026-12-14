@@ -178,7 +178,16 @@ Test '[project] dir 可选文件夹名：解析、同步到后端 project_name �
     Assert-Equal 'AMS_SUB' $cfg.Project.Dir '[project] dir'
     Assert-Equal 'AMS_SUB' $cfg.Project.FolderName '实际目录名取 dir'
     $keys = Get-BackendConfigKeys $cfg
-    Assert-Equal 'AMS_SUB' $keys['project_name'] '后端 project_name 取 FolderName'
+    Assert-Equal 'Sample' $keys['project_name'] '后端 project_name 优先取工程名'
+    Assert-Equal 'AMS_SUB' $keys['project_folder'] '后端单独接收目录名'
+    foreach ($replacement in @('dir = "  "', '')) {
+        $default = Get-StackConfig (New-TestConfig ($text.Replace('dir = "AMS_SUB"', $replacement)))
+        Assert-Equal 'Sample' $default.Project.FolderName '目录为空或缺失时使用工程名'
+    }
+    foreach ($replacement in @('name = "  "', '')) {
+        $fallback = Get-StackConfig (New-TestConfig ($text.Replace('name = "Sample"', $replacement)))
+        Assert-Equal 'AMS_SUB' (Get-BackendConfigKeys $fallback)['project_name'] '名称为空或缺失时回退到目录名'
+    }
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"sub/bad`"") '只能是一段文件夹名字' '[project] dir 含斜杠'
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"..`"") '只能是一段文件夹名字' '[project] dir 为 ..'
 }

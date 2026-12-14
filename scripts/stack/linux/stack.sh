@@ -111,6 +111,7 @@ resolve_path() {
 }
 
 load_config() {
+    CFG=(); CFG_TYPE=(); CFG_LINE=()
     CONFIG_PATH=$(realpath -m -- "$1")
     [[ -f "$CONFIG_PATH" ]] || die 2 "找不到配置文件：$CONFIG_PATH"
     local kind lineno a b c d
@@ -128,7 +129,7 @@ load_config() {
 
     local config_dir; config_dir=$(dirname "$CONFIG_PATH")
     local key
-    for key in project.e3d_root project.name project.code project.e3d_version backend.exe backend.port backend.config_template backend.resource_dir backend.schema_root database.port; do
+    for key in project.e3d_root project.code project.e3d_version backend.exe backend.port backend.config_template backend.resource_dir backend.schema_root database.port; do
         cfg_has "$key" || die 2 "配置里缺 [${key%%.*}] ${key#*.}"
     done
     for key in project.code database.port backend.port rs_server.port frontend.port; do
@@ -141,8 +142,12 @@ load_config() {
     RUN_DIR="$ROOT/run"; LOGS_DIR="$ROOT/logs"; TMP_DIR="$ROOT/tmp"; STATE_FILE="$RUN_DIR/state.json"
 
     E3D_ROOT=$(resolve_path "$(cfg project.e3d_root)" "$ROOT")
-    PROJECT_NAME=$(cfg project.name)
-    PROJECT_FOLDER=$(cfg project.dir "$PROJECT_NAME")
+    PROJECT_NAME=$(cfg project.name | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    PROJECT_DIR=$(cfg project.dir | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    case "$PROJECT_DIR" in .|..|*/*|*\\*|*:*) die 2 '[project] dir 只能是一段文件夹名字' ;; esac
+    PROJECT_NAME=${PROJECT_NAME:-$PROJECT_DIR}
+    [[ -n "$PROJECT_NAME" ]] || die 2 '配置里缺 [project] name（也没有可回退的 dir）'
+    PROJECT_FOLDER=${PROJECT_DIR:-$PROJECT_NAME}
     PROJECT_CODE=$(cfg project.code)
     PROJECT_MDB=$(cfg project.mdb ALL)
     E3D_VERSION=$(cfg project.e3d_version)
@@ -459,11 +464,12 @@ prepare_backend_files() {
         for file in "$BACKEND_RESOURCE"/*.xlsx; do [[ -f "$file" ]] && copy_if_changed "$file" "$BACKEND_WORK/resource/$(basename "$file")"; done
     fi
     if [[ ! -f "$BACKEND_CONFIG" ]]; then
-        local bind="$BIND_HOST:$BACKEND_PORT" changed=13
+        local bind="$BIND_HOST:$BACKEND_PORT" changed=14
         sed 's/\r$//' "$BACKEND_TEMPLATE" >"$BACKEND_CONFIG"
         chmod 600 "$BACKEND_CONFIG"
         toml_top_set "$BACKEND_CONFIG" project_path string "$E3D_ROOT"
-        toml_top_set "$BACKEND_CONFIG" project_name string "$PROJECT_FOLDER"
+        toml_top_set "$BACKEND_CONFIG" project_name string "$PROJECT_NAME"
+        toml_top_set "$BACKEND_CONFIG" project_folder string "$PROJECT_DIR"
         toml_top_set "$BACKEND_CONFIG" project_code int "$PROJECT_CODE"
         toml_top_set "$BACKEND_CONFIG" surreal_ns int "$PROJECT_CODE"
         toml_top_set "$BACKEND_CONFIG" mdb_name string "$PROJECT_MDB"
@@ -479,6 +485,7 @@ prepare_backend_files() {
         local key
         for key in "${!CFG[@]}"; do
             [[ "$key" == backend.config_set.* ]] || continue
+            [[ "$key" != backend.config_set.project_name && "$key" != backend.config_set.project_folder ]] || continue
             [[ "${key,,}" =~ pass|user|secret|token ]] && die 2 "配置 [backend.config_set] 里不要放账号口令类的键（${key#backend.config_set.}）。入口不经手后端配置里的账号口令"
             toml_top_set "$BACKEND_CONFIG" "${key#backend.config_set.}" "${CFG_TYPE[$key]}" "${CFG[$key]}"; changed=$(( changed + 1 ))
         done
@@ -2225,7 +2232,7 @@ run_init() {
     fi
 
     local csv body; csv=$(IFS=,; printf '%s' "${need[*]}")
-    body=$("$JQ" -nc --arg p "$PROJECT_FOLDER" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
+    body=$("$JQ" -nc --arg p "$PROJECT_NAME" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
         'if $allow then {project: $p, dbnums: $dbs, allow_degraded_rooms: true} else {project: $p, dbnums: $dbs} end')
     if ! http_post "$BACKEND_URL/api/v1/update/execute" "$body" 120; then
         restore_queue

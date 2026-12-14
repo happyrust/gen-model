@@ -115,7 +115,7 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
         foreach ($key in $managed) { if ($line -match ('^' + $key + '\s*=')) { $isManaged = $true } }
         if (-not $isManaged) { Assert-True (@($made) -ccontains $line) "模板里的这一行原样在：$line" }
     }
-    Assert-Equal ($template.Count + 7) $made.Count '多出来的行：开头一行说明、三个新键、一个空行、[rvm_check] 一节两行'
+    Assert-Equal ($template.Count + 8) $made.Count '多出来的行：开头一行说明、四个新键、一个空行、[rvm_check] 一节两行'
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
 }
 

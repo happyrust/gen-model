@@ -338,10 +338,13 @@ function Get-StackConfig([string]$Path) {
 
     $project = Get-Opt $raw 'project'
     Assert-KnownKeys $project 'project' @('e3d_root', 'name', 'dir', 'code', 'mdb', 'e3d_version')
-    Assert-Required $project 'project' @('e3d_root', 'name', 'code', 'e3d_version')
+    Assert-Required $project 'project' @('e3d_root', 'code', 'e3d_version')
     foreach ($k in 'e3d_root', 'name', 'dir', 'mdb', 'e3d_version') { Assert-Type $project 'project' $k 'string' }
     Assert-Type $project 'project' 'code' 'int'
     $projectDirOpt = ([string](Get-Opt $project 'dir' '')).Trim()
+    $projectName = ([string](Get-Opt $project 'name' '')).Trim()
+    if (-not $projectName) { $projectName = $projectDirOpt }
+    if (-not $projectName) { Stop-Stack '配置 [project] 缺必填项「name」（也没有可回退的 dir）' 2 }
     if ($projectDirOpt -and ($projectDirOpt -match '[\\/:\x00-\x1f"]' -or $projectDirOpt -eq '.' -or $projectDirOpt -eq '..')) {
         Stop-Stack "配置$(Get-LineText 'project' 'dir')[project] dir 只能是一段文件夹名字（不带斜杠、冒号或控制字符），现在是「$projectDirOpt」" 2
     }
@@ -465,9 +468,9 @@ function Get-StackConfig([string]$Path) {
         StateFile = Join-Path $root 'run\state.json'
         Project = @{
             E3dRoot = Resolve-StackPath ([string]$project['e3d_root']) $root
-            Name = [string]$project['name']
+            Name = $projectName
             Dir = $projectDirOpt
-            FolderName = $(if ($projectDirOpt) { $projectDirOpt } else { [string]$project['name'] })
+            FolderName = $(if ($projectDirOpt) { $projectDirOpt } else { $projectName })
             Code = [int]$project['code']
             Mdb = [string](Get-Opt $project 'mdb' 'ALL')
             E3dVersion = $e3dVersion
@@ -1582,7 +1585,8 @@ function Get-BackendConfigKeys($Cfg) {
     $bind = (Get-BackendBindHost $Cfg) + ':' + $Cfg.Backend.Port
     $keys = [ordered]@{
         project_path = $Cfg.Project.E3dRoot.Replace('\', '/')
-        project_name = $Cfg.Project.FolderName
+        project_name = $Cfg.Project.Name
+        project_folder = $Cfg.Project.Dir
         project_code = $Cfg.Project.Code
         surreal_ns = $Cfg.Project.Code
         mdb_name = $Cfg.Project.Mdb
@@ -1599,7 +1603,9 @@ function Get-BackendConfigKeys($Cfg) {
         node_generate_data_ingest = $Cfg.Init.OnNodeGenerate
     }
     if ($null -ne $Cfg.Backend.WatchDbnums) { $keys['watch_dbnums'] = $Cfg.Backend.WatchDbnums }
-    foreach ($key in $Cfg.Backend.ConfigSet.Keys) { $keys[$key] = $Cfg.Backend.ConfigSet[$key] }
+    foreach ($key in $Cfg.Backend.ConfigSet.Keys) {
+        if ($key -notin 'project_name', 'project_folder') { $keys[$key] = $Cfg.Backend.ConfigSet[$key] }
+    }
     return $keys
 }
 
@@ -4034,9 +4040,10 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             $temporarilyResumed = $true
             Say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。' 'Yellow'
         }
-        $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + ']}'
+        $projectJson = ConvertTo-Json -InputObject $Cfg.Project.Name -Compress
+        $body = '{"project":' + $projectJson + ',"dbnums":[' + ($need -join ',') + ']}'
         if ($AllowDegradedRooms) {
-            $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
+            $body = '{"project":' + $projectJson + ',"dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
         }
         $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
         if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }

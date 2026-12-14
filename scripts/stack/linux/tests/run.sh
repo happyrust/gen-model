@@ -309,7 +309,14 @@ contains '库版本：room-blocked 原因带出' '房间参照模型初始化未
 storage_version_kind '{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"},"room_build":{"resident":{"status":"loading","phase":"source-snapshot"}}}'
 check '库版本：房间加载中改判为 room-loading' 'room-loading' "$SV_KIND"
 
+sed 's/^name = "P"/name = "Logical"\ndir = "AMS_REAL"/' "$WORK/base.toml" >"$WORK/named.toml"
+load_config "$WORK/named.toml"
+check '工程名与目录分开' 'Logical|AMS_REAL' "$PROJECT_NAME|$PROJECT_FOLDER"
+sed '/^name =/d' "$WORK/named.toml" >"$WORK/fallback.toml"
+load_config "$WORK/fallback.toml"
+check '目录名兜底' 'AMS_REAL' "$PROJECT_NAME"
 load_config "$WORK/base.toml"
+check '未填目录按名称查找' 'P' "$PROJECT_FOLDER"
 check '默认超时：database/backend/rs_server/essential/storage_version/frontend/init/stop' '30|300|180|600|600|90|600|30' "$T_DATABASE|$T_BACKEND|$T_RS|$T_ESSENTIAL|$T_STORAGE_VER|$T_FRONTEND|$T_INIT|$T_STOP"
 
 SV_PROGRESS_OUT=$(

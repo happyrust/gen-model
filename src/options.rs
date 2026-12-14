@@ -620,6 +620,8 @@ struct DbOptionExtFields {
     #[serde(default)]
     project_search_paths: Option<Vec<String>>,
     #[serde(default)]
+    project_folder: Option<String>,
+    #[serde(default)]
     watch_dbnums: Option<Vec<u32>>,
     #[serde(default)]
     extra_element_dbnums: Option<Vec<u32>>,
@@ -1692,6 +1694,10 @@ pub fn project_search_paths() -> Vec<String> {
         .project_search_paths
         .clone()
         .unwrap_or_default()
+}
+
+pub(crate) fn project_folder() -> Option<&'static str> {
+    load_ext_fields().project_folder.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
 /// 文件名/文件头库号不一致、同项目同 dbnum 多文件等身份冲突是否阻断初始化。
