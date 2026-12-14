@@ -6,6 +6,10 @@ import { AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 
+const runLabels: Record<string, string> = {
+  finalizing: '全库对账中', queued: '排队中', running: '复核中', completed: '已完成', invalidated: '数据已变更', failed: '执行失败',
+  cancelled: '已取消', interrupted: '已中断', incomplete: '未完整验证', review_required: '需复查'
+};
 const ui = useUiStore();
 const audit = useRoomAuditStore();
 const rooms = useRoomsStore();
@@ -40,70 +44,93 @@ function pick(dbnum: number, key: string): void {
         <span id="room-audit-head" class="rooms-note" :class="audit.head.tone || undefined">{{ audit.head.text }}</span>
       </div>
       <div class="card-tools">
-        <label class="check" data-tip="写进后端配置的 room_audit，重启后端后生效。每件构件约多 1.7 ms CPU，在后台单线程跑；结果只在内存里，重启清空">
+        <label class="check" data-tip="写进后端配置的 room_audit，重启后端后生效。自动复核结果保存在进程内，手动整库报告可在重启后查看">
           <input id="room-audit-switch" type="checkbox" :checked="audit.head.configured" :disabled="audit.busy || (audit.data && audit.data.reachable === false && audit.data.configured === undefined)" @change="onToggle"><span>开启房间计算复核</span>
         </label>
         <span v-if="audit.head.restart" id="room-audit-restart" class="tag-pill">需重启后端</span>
         <button id="room-audit-refresh" class="btn-sm ghost icon-only" aria-label="重新读取复核结果" data-tip="重新读取" @click="audit.load()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
+    <p v-if="audit.data?.last_error" class="card-note warn">{{ audit.data.last_error }}</p>
+    <p v-for="run in [...(audit.data?.active_runs || []), ...(audit.data?.last_runs || [])]" :key="run.run_id" class="card-note">
+      库 {{ run.dbnum }} · {{ runLabels[run.status] || run.status }} · 已处理 {{ run.processed }}/{{ run.roots }} 个单元
+      <span v-if="run.status === 'completed'"> · {{ run.verdict === 'failed' ? '发现问题' : runLabels[run.verdict] }} · 问题 {{ run.issues }} · 未验证 {{ run.unchecked }} · 失败单元 {{ run.failed_roots }} · 主房间变化 {{ run.changed_primary }}</span>
+      <button v-if="['queued', 'running'].includes(run.status)" class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('cancel', run.run_id)">取消复核</button>
+      <span v-if="run.error" class="warn">{{ run.error }}</span>
+    </p>
+    <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('history')">读取历史报告</button>
+    <div v-for="r in audit.history" :key="r.run_id" class="card-note">
+      库 {{ r.dbnum }} · {{ r.started_at_ms ? new Date(r.started_at_ms).toLocaleString() : r.run_id }} · {{ runLabels[r.status] || r.status }}
+      <template v-if="r.status === 'completed'">
+        <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('download', r.run_id)">完整 JSON</button>
+        <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('plan', r.run_id)">修复清单</button>
+      </template>
+    </div>
+    <div v-if="audit.plan" class="card-note">
+      库 {{ audit.plan.dbnum }} · 过期关系构件 {{ audit.plan.stale_elements.length }} 个 · 其他记录 {{ audit.plan.other_findings }} 条
+      <details><summary>查看构件编号</summary>{{ audit.plan.stale_elements.join('、') }}</details>
+      <button v-if="audit.plan.can_recompute && !audit.plan.repair" class="btn-sm" :disabled="audit.busy" @click="audit.reportAction('repair', audit.plan.run_id)">重算整库关系并复验</button>
+      <span v-if="audit.plan.repair">{{ audit.plan.repair.status }} {{ audit.plan.repair.detail || audit.plan.repair.error }}</span>
+      <button v-if="audit.plan.repair?.recheck" class="btn-sm" @click="audit.reportAction('diff', audit.plan.run_id)">查看复验差异</button>
+      <p v-if="audit.difference">已解决 {{ audit.difference.resolved.length }} · 仍存在 {{ audit.difference.remaining.length }} · 新增 {{ audit.difference.introduced.length }} · 未验证 {{ audit.difference.unverified.length }}</p>
+    </div>
     <p v-if="audit.msg" id="room-audit-msg" class="card-note">{{ audit.msg }}</p>
     <p v-if="audit.data && (audit.data.missing_panels || audit.data.unnumbered_room_panels)" id="room-audit-model" class="card-note warn">
-      房间模型：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（不闭合或生成失败）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」</template>
+      房间模型：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（不闭合或生成失败）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「未匹配房间」</template>
     </p>
 
     <!-- 每库一行：新后端按构件七类计数；老后端只有面板对计数 -->
-    <div v-if="audit.dbRows.length && audit.hasElements" class="table-scroll">
+    <div v-if="audit.dbRows.length" class="table-scroll">
       <table id="room-audit-dbnums" class="data-table">
-        <thead>
-          <tr>
-            <th>库</th>
-            <th class="num" data-tip="已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的">单元</th>
-            <th class="num">构件</th>
-            <th v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
-            <th>复核时刻</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类" @click="audit.select(r.dbnum)">
-            <td class="cell-mono">{{ r.dbnum }}</td>
-            <td class="num cell-mono">{{ r.rootsText }}</td>
-            <td class="num">{{ r.elements }}<span v-if="r.storedUnchecked" class="cell-muted" :data-tip="r.storedUnchecked + ' 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」'"> *</span></td>
-            <td v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.classes[c.key] }">
-              <button v-if="r.classes[c.key] && c.key !== 'correct'" type="button" class="link-btn room-audit-pick" @click.stop="pick(r.dbnum, c.key)">{{ r.classes[c.key] }}</button>
-              <template v-else>{{ r.classes[c.key] }}</template>
-            </td>
-            <td class="cell-mono cell-muted">{{ r.at }}</td>
-            <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="把这个库库上全部生成根都复核一遍（重启前发布的也在内）" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-    <div v-else-if="audit.dbRows.length" class="table-scroll">
-      <table id="room-audit-dbnums" class="data-table">
-        <thead>
-          <tr>
-            <th>库</th>
-            <th class="num">复核对数</th>
-            <th class="num">一致</th>
-            <th v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
-            <th class="num" data-tip="读不出网格、包围盒不可用等，这几件没复核">复核失败</th>
-            <th>复核时刻</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库的问题，再点一下回到全部库" @click="audit.select(r.dbnum)">
-            <td class="cell-mono">{{ r.dbnum }}</td>
-            <td class="num">{{ r.pairs }}</td>
-            <td class="num">{{ r.agree }}</td>
-            <td v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.counts[c.key] }">{{ r.counts[c.key] }}</td>
-            <td class="num" :class="{ 'cell-muted': !r.failures }">{{ r.failures }}</td>
-            <td class="cell-mono cell-muted">{{ r.at }}</td>
-            <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
-          </tr>
-        </tbody>
+        <template v-if="audit.hasElements">
+          <thead>
+            <tr>
+              <th>库</th>
+              <th class="num" data-tip="已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的">单元</th>
+              <th class="num">构件</th>
+              <th v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
+              <th>复核时刻</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类" @click="audit.select(r.dbnum)">
+              <td class="cell-mono">{{ r.dbnum }}</td>
+              <td class="num cell-mono">{{ r.rootsText }}</td>
+              <td class="num">{{ r.elements }}<span v-if="r.storedUnchecked" class="cell-muted" :data-tip="r.storedUnchecked + ' 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」'"> *</span></td>
+              <td v-for="c in ELEMENT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.classes[c.key] }">
+                <button v-if="r.classes[c.key] && c.key !== 'correct'" type="button" class="link-btn room-audit-pick" @click.stop="pick(r.dbnum, c.key)">{{ r.classes[c.key] }}</button>
+                <template v-else>{{ r.classes[c.key] }}</template>
+              </td>
+              <td class="cell-mono cell-muted">{{ r.at }}</td>
+              <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="把这个库库上全部生成根都复核一遍（重启前发布的也在内）" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
+            </tr>
+          </tbody>
+        </template>
+        <template v-else>
+          <thead>
+            <tr>
+              <th>库</th>
+              <th class="num">复核对数</th>
+              <th class="num">一致</th>
+              <th v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :data-tip="c.tip">{{ c.label }}</th>
+              <th class="num" data-tip="读不出网格、包围盒不可用等，这几件没复核">复核失败</th>
+              <th>复核时刻</th>
+              <th></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in audit.dbRows" :key="r.dbnum" :class="{ selected: r.dbnum === audit.selected }" data-tip="点一下只看这个库的问题，再点一下回到全部库" @click="audit.select(r.dbnum)">
+              <td class="cell-mono">{{ r.dbnum }}</td>
+              <td class="num">{{ r.pairs }}</td>
+              <td class="num">{{ r.agree }}</td>
+              <td v-for="c in AUDIT_CLASSES" :key="c.key" class="num" :class="{ 'cell-muted': !r.counts[c.key] }">{{ r.counts[c.key] }}</td>
+              <td class="num" :class="{ 'cell-muted': !r.failures }">{{ r.failures }}</td>
+              <td class="cell-mono cell-muted">{{ r.at }}</td>
+              <td><button type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" @click.stop="audit.runDbnum(r.dbnum)">复核整库</button></td>
+            </tr>
+          </tbody>
+        </template>
       </table>
     </div>
 
@@ -125,7 +152,7 @@ function pick(dbnum: number, key: string): void {
           </template>
         </select>
         <label v-if="audit.curView === 'units'" class="check" data-tip="也列出构件全部计算正确的单元">
-          <input id="room-audit-show-all" type="checkbox" :checked="audit.showAll" @change="onShowAll"><span>含全部正确的单元</span>
+          <input id="room-audit-show-all" type="checkbox" :checked="audit.showAll" @change="onShowAll"><span>含已核项一致的单元</span>
         </label>
         <button id="room-audit-export" type="button" class="btn-sm" :disabled="!audit.shown" data-tip="把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开" @click="audit.exportCsv()">导出 CSV</button>
       </div>
@@ -181,7 +208,7 @@ function pick(dbnum: number, key: string): void {
                         <td class="cell-mono">{{ p.rooms }}</td>
                         <td>{{ p.detail }}</td>
                       </tr>
-                      <tr v-if="!audit.expandedRows.length"><td colspan="4" class="empty-cell">这个单元没有列出的问题构件（全部正确，或超出每库 500 条的上限）</td></tr>
+                      <tr v-if="!audit.expandedRows.length"><td colspan="4" class="empty-cell">这个单元没有列出的问题构件（已核项一致，或超出每库 500 条的上限）</td></tr>
                     </tbody>
                   </table>
                 </td>

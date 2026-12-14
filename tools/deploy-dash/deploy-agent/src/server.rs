@@ -1776,6 +1776,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "rooms", "audit"]) => h_rooms_audit(site).await,
         ("PUT", ["v1", "rooms", "audit"]) => h_rooms_audit_set(sh, site, &req).await,
         ("POST", ["v1", "rooms", "audit", "run"]) => h_rooms_audit_run(sh, site, &req).await,
+        ("GET" | "POST", ["v1", "rooms", "audit", "runs", tail @ ..]) =>
+            audit_run_route(sh,site,&req,tail).await,
         ("POST", ["v1", "config", "apply"]) => h_config_apply(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
@@ -5174,7 +5176,7 @@ async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                 .ok()
                 .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
                 .unwrap_or_else(|| format!("复核没有开始（HTTP {status}）"));
-            err(409, code::REJECTED, msg)
+            err(if status == 429 {429} else {409}, code::REJECTED, msg)
         }
         Err(e) => err(502, code::INTERNAL, format!("请求后端复核失败：{e}")),
     }
@@ -6727,4 +6729,39 @@ pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body:
         }
     }
     Ok((status, String::from_utf8_lossy(&resp_body).into_owned()))
+}
+
+async fn audit_run_route(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, tail: &[&str]) -> Response {
+    let method = req.method.as_str();
+    let valid = matches!((method,tail), ("GET", [] | [_] | [_, "findings" | "repair-plan" | "diff"]) | ("POST", [_, "cancel" | "repair"]));
+    if !valid || tail.first().is_some_and(|id|id.len()>40 || !id.bytes().all(|b|b.is_ascii_digit())) {
+        return err(404, code::NOT_FOUND, "无效复核操作");
+    }
+    if site.mock {
+        return if tail.is_empty() {json(200,&serde_json::json!([]))} else {err(404,code::NOT_FOUND,"模拟站点没有持久报告")};
+    }
+    let (port,running)=backend_port_and_running(site);
+    if !running {return err(409,code::BACKEND_DOWN,"后端未运行");}
+    let mut path=format!("/api{}",req.path.trim_end_matches('/'));
+    if tail.last()==Some(&"findings"){
+        let offset=req.query("offset").and_then(|x|x.parse::<usize>().ok()).unwrap_or(0);
+        let limit=req.query("limit").and_then(|x|x.parse::<usize>().ok()).unwrap_or(100).clamp(1,500);
+        path.push_str(&format!("?offset={offset}&limit={limit}"));
+    }
+    let body=if tail.last()==Some(&"repair"){
+        let value:serde_json::Value=match parse_body(req){Ok(v)=>v,Err(e)=>return e};
+        value.to_string()
+    }else{String::new()};
+    match send_backend_json(method,port,&path,&body,Duration::from_secs(30)).await{
+        Ok((status,text))=>{
+            if method=="POST"{
+                sh.audit(req,"rooms.audit_run",serde_json::json!({"run_id":tail[0],"action":tail[1]}),None,None,if status<300{"ok"}else{"rejected"});
+            }
+            match serde_json::from_str::<serde_json::Value>(&text){
+                Ok(value)=>json(status,&value),
+                Err(_)=>err(502,code::INTERNAL,"报告响应无效"),
+            }
+        }
+        Err(e)=>err(502,code::INTERNAL,format!("复核请求失败：{e}")),
+    }
 }

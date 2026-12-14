@@ -1,4 +1,4 @@
-// 「房间 · 计算复核」（DbOption 的 room_audit 开关）：读 GET /v1/rooms/audit，按库列出生产判据与独立判定器对不上的地方；
+// 「房间 · 计算复核」（DbOption 的 room_audit 开关）：读 GET /v1/rooms/audit，按库列出生产判据与网格复核结果对不上的地方；
 // 开关写 PUT /v1/rooms/audit（重启后端生效），「复核整库」发 POST /v1/rooms/audit/run。在房间页和概览页时读（概览卡片的角标），
 // 复核进行中且看着房间页时每 5 秒再读一次。问题表可导出 CSV，每行能跳到 plant-ui 的房间树。
 import { defineStore } from 'pinia';
@@ -25,11 +25,11 @@ export type ElementClassKey = 'room_model_failed' | 'element_model_missing' | 'w
 export const ELEMENT_CLASSES: { key: ElementClassKey; label: string; tip: string }[] = [
   { key: 'room_model_failed', label: '房间模型生成失败', tip: '构件挂着或对着的房间面板在房间模型里坏了（网格不闭合、没有几何），这块面板上的归属都不可信' },
   { key: 'element_model_missing', label: '构件模型缺失', tip: '构件自己的网格读不出、包围盒不可用或建不成三角网，没法复核' },
-  { key: 'wrong', label: '计算错误', tip: '漏判、误判或比例失真：生产判据和独立判定器对不上' },
+  { key: 'wrong', label: '计算错误', tip: '漏判、误判或比例失真：生产判据和网格复核结果对不上' },
   { key: 'stale_edge', label: '库里的边过期', tip: '库里存的房间归属和按当前房间模型算出来的不一样：初始化或增量没刷到、写库失败' },
   { key: 'undecidable', label: '判不了', tip: '判定器给不出结论（网格对不受支持等）' },
-  { key: 'no_room', label: '房间号缺失', tip: '构件不在任何有号房间里。室外、管廊上的构件本来就没有房间；房间号为空或不合命名规则的房间也不算归属' },
-  { key: 'correct', label: '计算正确', tip: '每块候选面板上生产判据与判定器都一致，且属于至少一个有号的房间' }
+  { key: 'no_room', label: '未匹配房间', tip: '构件不在任何有号房间里。室外、管廊上的构件本来就没有房间；房间号为空或不合命名规则的房间也不算归属' },
+  { key: 'correct', label: '已核项一致', tip: '每块候选面板上生产判据与判定器都一致，且属于至少一个有号的房间' }
 ];
 const ELEMENT_LABEL: Record<string, string> = Object.fromEntries(ELEMENT_CLASSES.map((c) => [c.key, c.label]));
 const ELEMENT_ORDER: Record<string, number> = Object.fromEntries(ELEMENT_CLASSES.map((c, i) => [c.key, i]));
@@ -64,7 +64,7 @@ export function auditHead(d: ApiData): AuditHead {
   if (!enabled) {
     return configured
       ? { text: '房间计算复核已打开，重启后端后生效', tone: 'warn', configured, restart, canRun: false }
-      : { text: '房间计算复核未开启。打开后每次生成模型都会用独立判定器复核房间归属，有问题的会列在这里', tone: '', configured, restart, canRun: false };
+      : { text: '房间计算复核未开启。打开后每次生成模型都会后台复核房间归属，有问题的会列在这里', tone: '', configured, restart, canRun: false };
   }
   const tail = restart ? '（已关闭，重启后端后停止复核）' : '';
   if (d.state === 'running') return { text: `复核进行中，排队 ${d.queued || 0} 批${tail}`, tone: '', configured, restart, canRun: true };
@@ -72,8 +72,14 @@ export function auditHead(d: ApiData): AuditHead {
   const n = Number(d.problems) || 0;
   const skipped = d.skipped_batches ? `；队列满跳过 ${d.skipped_batches} 批` : '';
   const noRoom = dbList(d).reduce((s, x) => s + (Number(x.classes && x.classes.no_room) || 0), 0);
-  const only = noRoom && noRoom === n ? '，都是房间号缺失' : noRoom ? `（其中房间号缺失 ${noRoom} 个）` : '';
+  const only = noRoom && noRoom === n ? '，均未匹配房间' : noRoom ? `（其中未匹配房间 ${noRoom} 个）` : '';
   const unit = dbList(d).some((x) => x.classes) ? '个构件有问题' : '处问题';
+  const incomplete = skipped || d.last_error || d.missing_panels || d.unnumbered_room_panels ||
+    dbList(d).some((x) => x.stored_unchecked_roots || x.failures_total || (x.expected_roots != null && x.roots !== x.expected_roots)) ||
+    d.last_runs?.some((x: ApiData) => x.verdict !== 'passed');
+  if (!n && (incomplete || d.verification_scope === 'diagnostic')) {
+    return { text: `已核项未发现差异，尚未通过完整验收${skipped}${tail}`, tone: 'warn', configured, restart, canRun: true };
+  }
   return n
     ? { text: `复核发现 ${n} ${unit}${only}${skipped}${tail}`, tone: noRoom === n ? 'warn' : 'bad', configured, restart, canRun: true }
     : { text: `复核结果全部一致${skipped}${tail}`, tone: 'ok', configured, restart, canRun: true };
@@ -311,7 +317,7 @@ export function auditCsv(rows: AuditProblemRow[]): string {
 
 function downloadText(filename: string, content: string): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
-  const href = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  const href = URL.createObjectURL(new Blob([content], { type: filename.endsWith('.json') ? 'application/json' : 'text/csv;charset=utf-8' }));
   const a = document.createElement('a');
   a.href = href;
   a.download = filename;
@@ -393,6 +399,64 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
     await load();
   }
 
+  const history = ref<ApiData[]>([]);
+  const plan = ref<ApiData>(null);
+  const difference = ref<ApiData>(null);
+  const runsPath = '/v1/rooms/audit/runs';
+  watch(() => fleet.epoch, () => {
+    history.value = [];
+    plan.value = null;
+    difference.value = null;
+    data.value = null;
+    msg.value = '';
+  });
+  async function reportAction(action: 'history' | 'cancel' | 'plan' | 'repair' | 'diff' | 'download', id = '') {
+    if (busy.value) return;
+    const path = runsPath + '/' + id;
+    busy.value = true;
+    msg.value = '';
+    try {
+      if (action === 'history') {
+        history.value = await api(runsPath);
+        if (!history.value.length) msg.value = '暂无整库复核报告';
+      } else if (action === 'cancel') {
+        await api(path + '/cancel', { method: 'POST' });
+        msg.value = '已请求取消，等待当前计算结束';
+      } else if (action === 'plan') {
+        difference.value = null;
+        plan.value = await api(path + '/repair-plan');
+      } else if (action === 'repair') {
+        if (plan.value?.run_id !== id || !plan.value.can_recompute || plan.value.repair) return;
+        const dbnum = plan.value.dbnum;
+        const epoch = fleet.epoch;
+        const confirmed = await ui.askConfirm({
+          title: '重算整库房间关系',
+          body: `将写入库 ${dbnum} 的全部房间关系，成功后自动复验。确认继续？`,
+          danger: true, okLabel: '确认重算'
+        });
+        if (!confirmed || epoch !== fleet.epoch || plan.value?.run_id !== id) return;
+        plan.value.repair = await api(path + '/repair', { method: 'POST', body: JSON.stringify({ dbnum, confirm_run: id }) });
+        msg.value = '已提交重算，可重新打开修复清单查看进度';
+      } else if (action === 'diff') {
+        difference.value = await api(path + '/diff');
+      } else {
+        const summary = await api(path);
+        const items: ApiData[] = [];
+        for (;;) {
+          const page = await api(path + '/findings?limit=500&offset=' + items.length);
+          items.push(...page.items);
+          if (!page.has_more || !page.items.length) break;
+        }
+        downloadText('房间复核-' + id + '.json', JSON.stringify({ summary, items }));
+      }
+    } catch (e) {
+      if (!isStale(e)) msg.value = '报告操作失败：' + why(e);
+    } finally {
+      busy.value = false;
+    }
+    if (action === 'cancel' || action === 'repair') await load();
+  }
+
   /** 点库那一行：只看这个库；再点一次回到全部库 */
   function select(dbnum: number): void {
     selected.value = selected.value === dbnum ? null : dbnum;
@@ -445,6 +509,6 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
 
   return {
     data, selected, cls, view, showAll, expanded, msg, busy, head, badge, dbRows, hasElements, curView, problems, elementRows, unitRows, expandedRows, shown,
-    load, setEnabled, runDbnum, select, setClass, setView, toggleUnit, exportCsv, focus
+    history, plan, difference, reportAction, load, setEnabled, runDbnum, select, setClass, setView, toggleUnit, exportCsv, focus
   };
 });
