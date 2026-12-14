@@ -49,7 +49,7 @@ function pick(dbnum: number, key: string): void {
     </div>
     <p v-if="audit.msg" id="room-audit-msg" class="card-note">{{ audit.msg }}</p>
     <p v-if="audit.data && (audit.data.missing_panels || audit.data.unnumbered_room_panels)" id="room-audit-model" class="card-note warn">
-      房间模型：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（不闭合或生成失败）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」</template>
+      房间模型警告：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（网格不闭合或生成失败，只记警告、不让房间功能降级）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」</template>
     </p>
 
     <!-- 每库一行：新后端按构件七类计数；老后端只有面板对计数 -->
