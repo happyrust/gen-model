@@ -48,9 +48,9 @@ export interface LiveCompBadge {
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
   { id: 'all', label: '全部组件', latestVersion: '20261209-r26' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.1' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.2.1' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.10' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.2' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.2.2' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.11' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.21' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }

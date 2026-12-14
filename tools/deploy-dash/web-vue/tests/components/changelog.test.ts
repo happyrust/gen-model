@@ -23,19 +23,19 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.1',
-      stack: { version: '0.5.10', root: '/opt/plant-stack' },
+      agent_version: '0.2.2',
+      stack: { version: '0.5.11', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.2.1+gabcdef123456' },
+        { name: 'backend', state: 'ok', version: '0.2.2+gabcdef123456' },
         { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.14（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     expect(live.every((b) => b.latest.length > 0)).toBe(true);
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.2.1:true');
-    expect(byComp.backend).toBe('0.2.1:true');
-    expect(byComp.stack).toBe('0.5.10:true');
+    expect(byComp['deploy-dash']).toBe('0.2.2:true');
+    expect(byComp.backend).toBe('0.2.2:true');
+    expect(byComp.stack).toBe('0.5.11:true');
     expect(byComp.frontend).toBe('0.2.14:true');
     expect(byComp['plant-ui']).toBe('随包内嵌:false');
     expect(byComp['rs-server']).toBe('未启用:false');
@@ -54,8 +54,8 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const prerelease = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.1-rc1',
-      services: [{ name: 'backend', state: 'ok', version: '0.2.1-rc1' }]
+      agent_version: '0.2.2-rc1',
+      services: [{ name: 'backend', state: 'ok', version: '0.2.2-rc1' }]
     });
     expect(prerelease.find((b) => b.comp === 'deploy-dash')?.upToDate).toBe(true);
     expect(prerelease.find((b) => b.comp === 'backend')?.upToDate).toBe(true);
