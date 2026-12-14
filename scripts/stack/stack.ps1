@@ -1415,8 +1415,9 @@ function Format-TomlLiteral($Value, [bool]$QuoteNumbers) {
     return '"' + ([string]$Value).Replace('\', '\\').Replace('"', '\"') + '"'
 }
 
-# 在「第一个表头之前」找这个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插进去。
-function Set-TomlTopLevelKey($Lines, [string]$Key, $Value) {
+# 在「第一个表头之前」找这个键：有就换值（原来带引号的数字继续带引号，行尾注释留着）；
+# 没有就优先插在 AfterKey 之后，找不到锚点再插在第一个表头之前。
+function Set-TomlTopLevelKey($Lines, [string]$Key, $Value, [string]$AfterKey = '') {
     $topEnd = $Lines.Count
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         if ($Lines[$i] -match '^\s*\[') { $topEnd = $i; break }
@@ -1436,7 +1437,39 @@ function Set-TomlTopLevelKey($Lines, [string]$Key, $Value) {
         $Lines[$i] = $m.Groups[1].Value + $Key + $m.Groups[2].Value + (Format-TomlLiteral $Value $quoteNumbers) + $tail
         return
     }
-    $Lines.Insert($topEnd, "$Key = " + (Format-TomlLiteral $Value $false))
+    $insertAt = $topEnd
+    if ($AfterKey) {
+        $afterPattern = '^\s*' + [regex]::Escape($AfterKey) + '\s*='
+        for ($i = 0; $i -lt $topEnd; $i++) {
+            if ($Lines[$i] -match $afterPattern) { $insertAt = $i + 1; break }
+        }
+    }
+    $Lines.Insert($insertAt, "$Key = " + (Format-TomlLiteral $Value $false))
+}
+
+# 生成 rs-server 配置时剥离模板中标明「仅 aios-database 后端使用」的分区，避免无关的后端参数干扰阅读。
+function Remove-BackendOnlyDbOptionSections($Lines) {
+    $kept = New-Object System.Collections.Generic.List[string]
+    $skip = $false
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*#\s*──.*（仅 aios-database 后端使用）') {
+            $skip = $true
+            continue
+        }
+        if ($skip) {
+            if ($line -match '^\s*#\s*──' -or $line -match '^\s*\[') {
+                $skip = $false
+            } else {
+                continue
+            }
+        }
+        if ($line.Trim() -eq '' -and $kept.Count -gt 0 -and $kept[$kept.Count - 1].Trim() -eq '') {
+            continue
+        }
+        $kept.Add($line)
+    }
+    $Lines.Clear()
+    foreach ($line in $kept) { $Lines.Add($line) }
 }
 
 # stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
@@ -1612,7 +1645,15 @@ function Initialize-BackendFiles($Cfg) {
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($line in ($text -split "`r?`n")) { $lines.Add($line) }
         $keys = Get-BackendConfigKeys $Cfg
-        foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
+        $beAfterMap = @{
+            store_mode = 'model_cache_mode'
+            auto_initialize_new_dbnums = 'watch_dbnums'
+            node_generate_data_ingest = 'auto_initialize_new_dbnums'
+        }
+        foreach ($key in $keys.Keys) {
+            $after = if ($beAfterMap.ContainsKey($key)) { $beAfterMap[$key] } else { '' }
+            Set-TomlTopLevelKey $lines $key $keys[$key] $after
+        }
         $changed = @($keys.Keys)
         # 账号口令不放进 Get-BackendConfigKeys（避免 stack config 明文回显），只在配置了 [database] user/password 时写入模板。
         if ($Cfg.Database.User) {
@@ -1629,7 +1670,7 @@ function Initialize-BackendFiles($Cfg) {
             Set-TomlTableKey $lines 'rvm_check' 'work_dir' (Format-TomlPath $Cfg.Backend.RvmCheckDir)
             $changed += '[rvm_check] work_dir'
         }
-        $lines.Insert(0, "# 由 stack.ps1 从模板生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))）。入口改过的键：$($changed -join '、')。其余照模板。")
+        $lines.Insert(0, "# 由 stack.ps1 从模板生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），仅首次生成；建议通过部署面板修改，手改后需重启服务。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
         Say "  后端配置已从模板生成：$configFile（入口改了 $($changed.Count) 个键，其余照模板）"
     }
@@ -1941,7 +1982,8 @@ function Initialize-RsServerFiles($Cfg) {
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($line in ($text -split "`r?`n")) { $lines.Add($line) }
         if ($lines.Count -gt 0 -and $lines[0].StartsWith('# 由 stack.ps1 从模板生成')) { $lines.RemoveAt(0) }
-        # [rvm_check] 一节只和后端有关（「核对」是后端的功能），不带进 rs-server 的配置。
+        # 剥离仅后端使用的增量 / 模型 / 缓存分区以及 [rvm_check]，保留 rs-server 有效配置与反序列化必填项。
+        Remove-BackendOnlyDbOptionSections $lines
         $sectionStart = -1
         for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*\[\s*rvm_check\s*\]\s*(#.*)?$') { $sectionStart = $i; break } }
         if ($sectionStart -ge 0) {
@@ -1964,9 +2006,16 @@ function Initialize-RsServerFiles($Cfg) {
         }
         if ($Cfg.RsServer.MysqlPort) { $keys['port'] = $Cfg.RsServer.MysqlPort }
         if ($Cfg.RsServer.PlatUkey) { $keys['plat_ukey'] = $Cfg.RsServer.PlatUkey }
-        foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
-        $lines.Insert(0, '# 要用登录、工艺 / 仪控提资查材料、项目地址表：填 ip / port / user / password 和 puhua_database_* 三项（MySQL）。要往数据中心推送：填 plat_url，再加一行 plat_ukey = "平台令牌"。改完 stack down 再 stack up。')
-        $lines.Insert(0, "# rs-server 的配置。由 stack.ps1 以后端的配置为底生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），只生成一次，以后不覆盖。入口另写的键：$(@($keys.Keys) -join '、')。")
+        $afterMap = @{
+            aios_database_url = 'server_release_ip'
+            plat_ukey = 'plat_url'
+        }
+        foreach ($key in $keys.Keys) {
+            $after = if ($afterMap.ContainsKey($key)) { $afterMap[$key] } else { '' }
+            Set-TomlTopLevelKey $lines $key $keys[$key] $after
+        }
+        $lines.Insert(0, '# 修改普华 / MySQL / 平台令牌建议走部署面板；手改本文件后需执行 stack down 再 stack up。')
+        $lines.Insert(0, "# rs-server 配置，由 stack.ps1 基于后端配置生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），仅首次生成（已精简仅后端参数）。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
         $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabasePort -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
         if ($hasRsExt) {

@@ -341,6 +341,45 @@ puhua_database_user = "phuser"
     Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') '旧值不会拼成 host:port:port'
 }
 
+Test '真实出厂模板生成的两份配置：后端不把新键追加到兼容区末尾，rs-server 剥离仅后端分区并就近插入专属键' {
+    $env0 = New-GenRoot ''
+    $realTemplate = Join-Path (Split-Path (Split-Path $script:StackScript)) 'templates\DbOption.factory.toml'
+    Copy-Item -LiteralPath $realTemplate -Destination (Join-Path $env0.Root 'config\DbOption.factory.toml') -Force
+    $extra = @"
+[rs_server]
+plat_url = "http://10.27.11.179:80"
+plat_ukey = "test-ukey"
+puhua_database_ip = "10.27.14.57"
+puhua_database_port = "3306"
+puhua_database_user = "ModelUser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+
+    $be = Read-Lines $cfg.Backend.ConfigFile
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+
+    $compatIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '兼容保留项' })
+    $storeIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^store_mode\s*=' })
+    $ingestIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^node_generate_data_ingest\s*=' })
+    Assert-True ($compatIdx -gt 0 -and $storeIdx -lt $compatIdx -and $ingestIdx -lt $compatIdx) '后端配置：常用键都在兼容保留区之前'
+
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_design_reference_cascade\s*=' })) 'rs-server 剥离了仅后端的模型级联开关'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_overlay_max_roots\s*=' })) 'rs-server 剥离了仅后端的缓存上限'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^room_enabled\s*=' })) 'rs-server 剥离了仅后端的房间开关'
+
+    $srvIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^server_release_ip\s*=' })
+    $urlIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^aios_database_url\s*=' })
+    $platIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_url\s*=' })
+    $ukeyIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_ukey\s*=' })
+    Assert-Equal ($srvIdx + 1) $urlIdx 'aios_database_url 紧插在 server_release_ip 下一行'
+    Assert-Equal ($platIdx + 1) $ukeyIdx 'plat_ukey 紧插在 plat_url 下一行'
+}
+
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
     $env0 = New-GenRoot
     $cfg = Get-StackConfig $env0.Config

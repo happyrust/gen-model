@@ -623,13 +623,26 @@ printf 'SELECT 1;\n' >"$RS_TEST_ROOT/rs-server/resource/surreal/fn_query_room_co
 printf '// plant-ui\n' >"$RS_TEST_ROOT/rs-server/web/pkg/rs-plant.js"
 cat >"$RS_TEST_ROOT/work/backend/DbOption.toml" <<'TOML'
 # 由 stack.sh 从模板生成
+# ── 2. 服务监听与联调地址 ──
+server_release_ip = "127.0.0.1:28022"
+
+# ── 3. 版本数据库（SurrealDB） ──
 v_ip = "127.0.0.1"
 v_port = "28009"
 v_user = "root"
 v_password = "secret"
 surreal_ns = 1516
 project_name = "AvevaMarineSample"
-server_release_ip = "127.0.0.1:28022"
+
+# ── 4. 普华平台、材料库与 MySQL 业务库（仅 rs-server 使用） ──
+plat_url = ""
+
+# ── 5. 房间、增量监听与初始化（仅 aios-database 后端使用） ──
+room_enabled = true
+model_overlay_max_roots = 50000
+
+# ── 7. 兼容保留项（反序列化必填，通常无需修改） ──
+enable_log = false
 
 [rvm_check]
 work_dir = '/tmp/rvm'
@@ -651,6 +664,14 @@ contains 'rs-server 配置：监听端口写入 server_release_ip' 'server_relea
 contains 'rs-server 配置：写入后端地址 aios_database_url' 'aios_database_url = "http://127.0.0.1:28022"' "$rs_cfg_txt"
 contains 'rs-server 配置：写入普华与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
 check 'rs-server 配置：剥离后端专属 [rvm_check] 节' 0 "$(grep -c '^\[rvm_check\]' "$RS_CONFIG" || true)"
+check 'rs-server 配置：剥离仅后端使用的分区键' 0 "$(grep -c '^model_overlay_max_roots' "$RS_CONFIG" || true)"
+contains 'rs-server 配置：保留兼容必填区' 'enable_log = false' "$rs_cfg_txt"
+srv_ln=$(grep -n '^server_release_ip =' "$RS_CONFIG" | cut -d: -f1)
+url_ln=$(grep -n '^aios_database_url =' "$RS_CONFIG" | cut -d: -f1)
+plat_ln=$(grep -n '^plat_url =' "$RS_CONFIG" | cut -d: -f1)
+ukey_ln=$(grep -n '^plat_ukey =' "$RS_CONFIG" | cut -d: -f1)
+check 'rs-server 配置：aios_database_url 紧跟 server_release_ip' $((srv_ln + 1)) "$url_ln"
+check 'rs-server 配置：plat_ukey 紧跟 plat_url' $((plat_ln + 1)) "$ukey_ln"
 check 'rs-server 资源：hd 后端生成 zz_room_code_active.surql' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
 check 'rs-server 网页包：拷入运行目录 web/pkg/rs-plant.js' yes "$([[ -f "$RS_WORK/web/pkg/rs-plant.js" ]] && echo yes || echo no)"
 

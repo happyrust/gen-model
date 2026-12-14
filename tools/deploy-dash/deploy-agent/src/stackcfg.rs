@@ -463,23 +463,24 @@ pub fn update_rooms_toml(stack_toml: &Path, u: &CheckedRoomsRule) -> Result<(), 
         let be_path = backend_dbopt_path(&parsed, root);
         if be_path.is_file() {
             let mut s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
+            let room_anchors = [ROOM_KEY_WORD_KEY, ROOM_ENABLED_KEY];
             if let Some(on) = u.enabled {
-                s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" });
+                s = set_toml_top_level_kv_after(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }, &[ROOM_KEY_WORD_KEY]);
             }
             if let Some(words) = u.key_words.as_deref() {
-                s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words));
+                s = set_toml_top_level_kv_after(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words), &[ROOM_ENABLED_KEY]);
             }
             if let Some(noun) = u.room_noun.as_deref() {
-                s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun));
+                s = set_toml_top_level_kv_after(&s, ROOM_NOUN_KEY, &toml_quote_str(noun), &room_anchors);
             }
             if let Some(depth) = u.panel_depth {
-                s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string());
+                s = set_toml_top_level_kv_after(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string(), &room_anchors);
             }
             if let Some(extract) = u.extract_rule.as_deref() {
-                s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract));
+                s = set_toml_top_level_kv_after(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract), &room_anchors);
             }
             if let Some(rule) = u.name_rule.as_deref() {
-                s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+                s = set_toml_top_level_kv_after(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule), &room_anchors);
             }
             std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
         }
@@ -522,7 +523,7 @@ pub fn update_room_audit_toml(stack_toml: &Path, on: bool) -> Result<(), String>
     let be_path = backend_dbopt_path(&parsed, stack_toml.parent().unwrap_or(Path::new("")));
     if be_path.is_file() {
         let s = std::fs::read_to_string(&be_path).map_err(|e| format!("读取 backend DbOption.toml 失败: {e}"))?;
-        std::fs::write(&be_path, set_toml_top_level_kv(&s, ROOM_AUDIT_KEY, value).as_bytes())
+        std::fs::write(&be_path, set_toml_top_level_kv_after(&s, ROOM_AUDIT_KEY, value, &[ROOM_KEY_WORD_KEY, ROOM_ENABLED_KEY]).as_bytes())
             .map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
     Ok(())
@@ -591,7 +592,45 @@ fn value_end(lines: &[String], key_idx: usize) -> usize {
     if depth == 0 { end } else { key_idx + 1 }
 }
 
+/// 提取单行 TOML 值后面的行尾注释（连同前导空白）；跳过引号字符串内部的 `#`。
+fn inline_comment_tail(rhs: &str) -> &str {
+    let bytes = rhs.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        match quote {
+            Some(b'"') if b == b'\\' => esc = true,
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'#' => {
+                    let mut start = i;
+                    while start > 0 && matches!(bytes[start - 1], b' ' | b'\t') {
+                        start -= 1;
+                    }
+                    return &rhs[start..];
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    ""
+}
+
 fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
+    set_toml_top_level_kv_after(src, key, value_literal, &[])
+}
+
+fn set_toml_top_level_kv_after(src: &str, key: &str, value_literal: &str, after_keys: &[&str]) -> String {
     let eol = if src.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = src.lines().map(|l| l.to_string()).collect();
     let mut first_sec = lines.len();
@@ -611,13 +650,31 @@ fn set_toml_top_level_kv(src: &str, key: &str, value_literal: &str) -> String {
             }
         }
     }
-    let new_line = format!("{key} = {value_literal}");
     if let Some(i) = key_idx {
         let end = value_end(&lines, i);
-        lines[i] = new_line;
+        let tail = if end == i + 1 {
+            lines[i].split_once('=').map_or("", |(_, rhs)| inline_comment_tail(rhs)).to_string()
+        } else {
+            String::new()
+        };
+        lines[i] = format!("{key} = {value_literal}{tail}");
         lines.drain(i + 1..end);
     } else {
-        lines.insert(first_sec, new_line);
+        let mut insert_at = first_sec;
+        'outer: for anchor in after_keys {
+            for idx in 0..first_sec {
+                let trimmed = lines[idx].trim();
+                if !trimmed.starts_with('#') && !trimmed.is_empty() {
+                    if let Some((k, _)) = trimmed.split_once('=') {
+                        if k.trim() == *anchor {
+                            insert_at = value_end(&lines, idx);
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+        }
+        lines.insert(insert_at, format!("{key} = {value_literal}"));
     }
     let mut out = lines.join(eol);
     if src.ends_with('\n') && !out.ends_with('\n') {
@@ -1537,11 +1594,12 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
         if let Some(on) = room_enabled { s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }); }
-        if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words)); }
-        if let Some(noun) = room_noun.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NOUN_KEY, &toml_quote_str(noun)); }
-        if let Some(depth) = room_panel_depth { s = set_toml_top_level_kv(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string()); }
-        if let Some(extract) = room_extract_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract)); }
-        if let Some(rule) = room_name_rule.as_deref() { s = set_toml_top_level_kv(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule)); }
+        let room_anchors = [ROOM_KEY_WORD_KEY, ROOM_ENABLED_KEY];
+        if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv_after(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words), &[ROOM_ENABLED_KEY]); }
+        if let Some(noun) = room_noun.as_deref() { s = set_toml_top_level_kv_after(&s, ROOM_NOUN_KEY, &toml_quote_str(noun), &room_anchors); }
+        if let Some(depth) = room_panel_depth { s = set_toml_top_level_kv_after(&s, ROOM_PANEL_DEPTH_KEY, &depth.to_string(), &room_anchors); }
+        if let Some(extract) = room_extract_rule.as_deref() { s = set_toml_top_level_kv_after(&s, ROOM_EXTRACT_RULE_KEY, &toml_quote_str(extract), &room_anchors); }
+        if let Some(rule) = room_name_rule.as_deref() { s = set_toml_top_level_kv_after(&s, ROOM_NAME_RULE_KEY, &toml_quote_str(rule), &room_anchors); }
         std::fs::write(&be_path, s.as_bytes()).map_err(|e| format!("写入 backend DbOption.toml 失败: {e}"))?;
     }
 
@@ -1616,9 +1674,9 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &toml_quote_str(&db_pass)); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{rs_port}\""));
-        s = set_toml_top_level_kv(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""));
+        s = set_toml_top_level_kv_after(&s, "aios_database_url", &format!("\"http://127.0.0.1:{be_port}\""), &["server_release_ip"]);
         if !rs_plat_url.is_empty() { s = set_toml_top_level_kv(&s, "plat_url", &toml_quote_str(&rs_plat_url)); }
-        if !rs_plat_ukey.is_empty() { s = set_toml_top_level_kv(&s, "plat_ukey", &toml_quote_str(&rs_plat_ukey)); }
+        if !rs_plat_ukey.is_empty() { s = set_toml_top_level_kv_after(&s, "plat_ukey", &toml_quote_str(&rs_plat_ukey), &["plat_url"]); }
         if !rs_puhua_conn_host.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_ip", &toml_quote_str(&rs_puhua_conn_host)); }
         if !rs_puhua_user.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_user", &toml_quote_str(&rs_puhua_user)); }
         if !rs_puhua_pass.is_empty() { s = set_toml_top_level_kv(&s, "puhua_database_password", &toml_quote_str(&rs_puhua_pass)); }
@@ -2168,5 +2226,32 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_toml_top_level_kv_preserves_inline_comments_and_inserts_near_anchor() {
+        let src = concat!(
+            "server_release_ip = \"0.0.0.0:9098\"   # 监听地址\n",
+            "plat_url = \"http://a#b\"   # 带井号字符串的注释\n",
+            "room_enabled = true\n",
+            "room_key_word = [\"-RM\"]\n",
+            "\n",
+            "# ── 兼容区 ──\n",
+            "enable_log = false\n",
+        );
+        let s1 = set_toml_top_level_kv(src, "server_release_ip", "\"127.0.0.1:9013\"");
+        assert!(s1.contains("server_release_ip = \"127.0.0.1:9013\"   # 监听地址\n"), "{s1}");
+        let s2 = set_toml_top_level_kv(&s1, "plat_url", "\"http://10.27.11.179:80\"");
+        assert!(s2.contains("plat_url = \"http://10.27.11.179:80\"   # 带井号字符串的注释\n"), "{s2}");
+
+        let s3 = set_toml_top_level_kv_after(&s2, "aios_database_url", "\"http://127.0.0.1:8022\"", &["server_release_ip"]);
+        let s4 = set_toml_top_level_kv_after(&s3, "plat_ukey", "\"tok\"", &["plat_url"]);
+        let s5 = set_toml_top_level_kv_after(&s4, "room_audit", "true", &["room_key_word", "room_enabled"]);
+        let lines: Vec<&str> = s5.lines().collect();
+        let pos = |prefix: &str| lines.iter().position(|l| l.starts_with(prefix)).unwrap();
+        assert_eq!(pos("aios_database_url ="), pos("server_release_ip =") + 1, "{s5}");
+        assert_eq!(pos("plat_ukey ="), pos("plat_url =") + 1, "{s5}");
+        assert_eq!(pos("room_audit ="), pos("room_key_word =") + 1, "{s5}");
+        assert!(pos("room_audit =") < pos("enable_log ="), "新键不应落到兼容区之后:\n{s5}");
     }
 }
