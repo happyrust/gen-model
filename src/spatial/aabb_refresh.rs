@@ -1,4 +1,4 @@
-use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
+use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::{RefU64, RefnoEnum, get_inst_relate_keys};
 use bevy_transform::prelude::Transform;
@@ -250,6 +250,53 @@ fn note_stale_lookup(elapsed: std::time::Duration, tree_entries: usize) {
     STALE_LOOKUP_MAX_TREE.fetch_max(tree_entries as u64, Ordering::Relaxed);
 }
 
+static REFNO_SCAN_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
+fn note_scan_fallback(tree: &AccelerationTree) {
+    let count = REFNO_SCAN_FALLBACKS.fetch_add(1, Ordering::Relaxed) + 1;
+    log::warn!("空间树编号索引失效，回退批量扫描：条目数={}，累计={count}", tree.size());
+}
+
+fn stale_boxes_by_refno(
+    tree: &AccelerationTree,
+    refnos: &HashSet<RefU64>,
+) -> HashMap<RefU64, Vec<Aabb>> {
+    let mut stale = HashMap::with_capacity(refnos.len());
+    for refno in refnos {
+        let entries = tree.entries_of(*refno);
+        // 当前依赖以 Owned 表示已退回线性扫描，剩余编号不能再逐个扫树。
+        if matches!(entries, std::borrow::Cow::Owned(_)) {
+            note_scan_fallback(tree);
+            stale.clear();
+            for entry in tree.iter() {
+                if refnos.contains(&entry.refno) {
+                    stale.entry(entry.refno).or_insert_with(Vec::new).push(entry.aabb);
+                }
+            }
+            return stale;
+        }
+        if !entries.is_empty() {
+            stale.insert(*refno, entries.iter().map(|entry| entry.aabb).collect());
+        }
+    }
+    stale
+}
+
+/// 这批 refno 是否至少有一条在树上；命中即停，不物化条目。
+pub(crate) fn any_refno_present(tree: &AccelerationTree, refnos: &HashSet<RefU64>) -> bool {
+    for refno in refnos {
+        match tree.entries_of(*refno) {
+            std::borrow::Cow::Owned(found) => {
+                note_scan_fallback(tree);
+                return !found.is_empty() || tree.iter().any(|entry| refnos.contains(&entry.refno));
+            }
+            std::borrow::Cow::Borrowed(entries) if !entries.is_empty() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 async fn update_inst_relate_aabbs_by_refnos_mode(
     refnos: &[RefnoEnum],
     replace_exist: bool,
@@ -358,11 +405,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
         let t_stale = std::time::Instant::now();
         let (stale_by_refno, stale_tree_entries) = {
             let tree = direct_tree.as_ref().expect("两条分支到这里都已持有树写锁");
-            let mut stale = HashMap::<RefU64, Vec<Aabb>>::new();
-            for old in tree.iter().filter(|old| target_refnos.contains(&old.refno)) {
-                stale.entry(old.refno).or_default().push(old.aabb);
-            }
-            (stale, tree.size())
+            (stale_boxes_by_refno(tree, &target_refnos), tree.size())
         };
         note_stale_lookup(t_stale.elapsed(), stale_tree_entries);
         let mut aabb_change_count = 0usize;
@@ -611,6 +654,169 @@ mod aabb_write_order_tests {
         assert!(commit_at < fail_at && fail_at < sync_at, "崩溃注入点必须落在事务提交后、树同步前: {body}");
     }
 
+    #[test]
+    fn stale_lookup_goes_through_the_refno_index_not_a_tree_scan() {
+        let body = refresh_body();
+        assert!(!body.contains("tree.iter()"), "旧盒定位不得退回整树遍历: {body}");
+        let lookup_at = body
+            .find("stale_boxes_by_refno(tree, &target_refnos)")
+            .expect("旧盒定位必须走 entries_of 查找");
+        let lock_at = body
+            .rfind("direct_tree = Some(GLOBAL_AABB_TREE.write().await)")
+            .expect("树写锁获取点缺失");
+        let commit_at = body.find("execute_surreal_checked(").expect("直写事务缺失");
+        let sync_at = body.find("tree.sync_refnos(rstar_objs.clone())").expect("树同步缺失");
+        assert!(lock_at < lookup_at && lookup_at < commit_at && commit_at < sync_at, "旧盒定位在锁下、事务与树同步之前: {body}");
+        let helpers = include_str!("aabb_refresh.rs")
+            .split_once("fn stale_boxes_by_refno(")
+            .expect("helper")
+            .1
+            .split_once("async fn update_inst_relate_aabbs_by_refnos_mode(")
+            .expect("helpers precede the refresh body")
+            .0;
+        assert_eq!(helpers.matches("entries_of(").count(), 2, "{helpers}");
+    }
+
+}
+
+#[cfg(test)]
+mod refno_lookup_equivalence_tests {
+    use super::{any_refno_present, stale_boxes_by_refno};
+    use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
+    use aios_core::{RefU64, RefnoEnum};
+    use parry3d::bounding_volume::Aabb;
+    use parry3d::math::Point;
+    use std::collections::{HashMap, HashSet};
+
+    pub(super) fn refno(seq: u32) -> RefnoEnum {
+        RefnoEnum::from(format!("4000000017/{seq}").as_str())
+    }
+
+    pub(super) fn bbox(seq: u32, lo: f32) -> RStarBoundingBox {
+        let aabb = Aabb::new(Point::new(lo, lo, lo), Point::new(lo + 1.0, lo + 1.0, lo + 1.0));
+        RStarBoundingBox::new(aabb, refno(seq), "BOX".to_string())
+    }
+
+    pub(super) fn linear_stale(tree: &AccelerationTree, refnos: &HashSet<RefU64>) -> HashMap<RefU64, Vec<Aabb>> {
+        let mut stale = HashMap::<RefU64, Vec<Aabb>>::new();
+        for old in tree.iter().filter(|old| refnos.contains(&old.refno)) {
+            stale.entry(old.refno).or_default().push(old.aabb);
+        }
+        stale
+    }
+
+    pub(super) fn linear_present(tree: &AccelerationTree, refnos: &HashSet<RefU64>) -> bool {
+        tree.iter().any(|bbox| refnos.contains(&bbox.refno))
+    }
+
+    fn sorted(mut map: HashMap<RefU64, Vec<Aabb>>) -> Vec<(RefU64, Vec<[f32; 6]>)> {
+        let mut out = map
+            .drain()
+            .map(|(k, v)| {
+                let mut v = v
+                    .iter()
+                    .map(|a| [a.mins.x, a.mins.y, a.mins.z, a.maxs.x, a.maxs.y, a.maxs.z])
+                    .collect::<Vec<_>>();
+                v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                (k, v)
+            })
+            .collect::<Vec<_>>();
+        out.sort_by_key(|(k, _)| k.0);
+        out
+    }
+
+    /// 1: 单盒；2: 历史堆叠两只不同盒；3: 两条逐位相同的盒（定向语义要求它们都被看见）；4: 不在树上。
+    fn fixture() -> AccelerationTree {
+        AccelerationTree::load(vec![bbox(1, 0.0), bbox(2, 0.0), bbox(2, 5.0), bbox(3, 7.0), bbox(3, 7.0), bbox(9, 3.0)])
+    }
+
+    fn query(seqs: &[u32]) -> HashSet<RefU64> {
+        seqs.iter().map(|seq| refno(*seq).refno()).collect()
+    }
+
+    #[test]
+    fn indexed_stale_lookup_matches_the_linear_scan_for_multi_and_identical_boxes() {
+        let tree = fixture();
+        for seqs in [&[1u32, 2, 3, 4][..], &[4], &[], &[2], &[3, 9]] {
+            let refnos = query(seqs);
+            assert_eq!(sorted(stale_boxes_by_refno(&tree, &refnos)), sorted(linear_stale(&tree, &refnos)), "{seqs:?}");
+            assert_eq!(any_refno_present(&tree, &refnos), linear_present(&tree, &refnos), "{seqs:?}");
+        }
+        let stale = stale_boxes_by_refno(&tree, &query(&[2, 3]));
+        assert_eq!(stale[&refno(2).refno()].len(), 2, "堆叠的两只盒都要拿到");
+        assert_eq!(stale[&refno(3).refno()].len(), 2, "逐位相同的两条也都要拿到");
+        assert!(super::tree_box_changed(&stale[&refno(3).refno()], &bbox(3, 7.0).aabb), "重复条目仍强制重算");
+    }
+
+    #[test]
+    fn stale_index_falls_back_per_batch_not_per_refno() {
+        use super::{Ordering, REFNO_SCAN_FALLBACKS};
+        let tree: AccelerationTree =
+            bincode::deserialize(&bincode::serialize(&fixture()).unwrap()).unwrap();
+        let all = query(&[1, 2, 3, 4, 9]);
+        let before = REFNO_SCAN_FALLBACKS.load(Ordering::Relaxed);
+        assert_eq!(sorted(stale_boxes_by_refno(&tree, &all)), sorted(linear_stale(&tree, &all)));
+        assert!(!any_refno_present(&tree, &query(&[5, 6, 7, 8])));
+        assert!(any_refno_present(&tree, &all));
+        assert_eq!(REFNO_SCAN_FALLBACKS.load(Ordering::Relaxed) - before, 3);
+    }
+
+    #[test]
+    fn indexed_lookup_tracks_sync_and_remove() {
+        let mut tree = fixture();
+        tree.sync_refnos(vec![bbox(2, 11.0), bbox(4, 1.0)]);
+        let removed: HashSet<RefU64> = query(&[1]);
+        tree.remove_by_refnos(&removed);
+        let refnos = query(&[1, 2, 3, 4]);
+        assert_eq!(sorted(stale_boxes_by_refno(&tree, &refnos)), sorted(linear_stale(&tree, &refnos)));
+        assert!(!any_refno_present(&tree, &query(&[1])), "摘掉的 refno 不再在树上");
+        assert!(any_refno_present(&tree, &query(&[1, 4])));
+    }
+}
+
+/// 单独运行：cargo test --lib refno_lookup_bench -- --ignored --nocapture
+#[cfg(test)]
+mod refno_lookup_bench {
+    use super::refno_lookup_equivalence_tests::{bbox, linear_present, linear_stale, refno};
+    use super::{any_refno_present, stale_boxes_by_refno};
+    use aios_core::RefU64;
+    use aios_core::accel_tree::acceleration_tree::AccelerationTree;
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+
+    const TARGETS: u32 = 100;
+    const MISS_BASE: u32 = 50_000_000;
+
+    fn time<T>(rounds: u32, mut f: impl FnMut() -> T) -> Duration {
+        let start = Instant::now();
+        for _ in 0..rounds {
+            std::hint::black_box(f());
+        }
+        start.elapsed() / rounds
+    }
+
+    #[test]
+    #[ignore = "基准：手动 --ignored --nocapture 运行"]
+    fn refno_lookup_linear_vs_indexed() {
+        for size in [10_000u32, 100_000, 400_000] {
+            let tree = AccelerationTree::load((0..size).map(|seq| bbox(seq, (seq % 1000) as f32)).collect());
+            let miss: HashSet<RefU64> = (0..TARGETS).map(|i| refno(MISS_BASE + i).refno()).collect();
+            let mixed: HashSet<RefU64> = (0..TARGETS)
+                .map(|i| if i % 2 == 0 { refno(i * (size / TARGETS)).refno() } else { refno(MISS_BASE + i).refno() })
+                .collect();
+            for (label, set) in [("all-miss", &miss), ("mixed", &mixed)] {
+                assert_eq!(stale_boxes_by_refno(&tree, set).len(), linear_stale(&tree, set).len());
+                let rounds = if size >= 100_000 { 5 } else { 20 };
+                let lin_stale = time(rounds, || linear_stale(&tree, set));
+                let idx_stale = time(rounds * 20, || stale_boxes_by_refno(&tree, set));
+                let lin_any = time(rounds, || linear_present(&tree, set));
+                let idx_any = time(rounds * 20, || any_refno_present(&tree, set));
+                println!(
+                    "[refno-lookup] tree={size} targets={TARGETS} {label}: stale linear={lin_stale:?} indexed={idx_stale:?} | present linear={lin_any:?} indexed={idx_any:?}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
