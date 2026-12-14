@@ -297,7 +297,7 @@ async fn delete_room_membership_on_lanes(
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
-        let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        let present = crate::spatial::aabb_refresh::any_refno_present(&tree, &stale);
         drop(scan_probe);
         if present {
             // 树上本来就没有这些条目时不 bump：删边不改变「树应有内容」，不作废别人的树文件。
@@ -351,7 +351,7 @@ async fn delete_room_membership_in_transactions(
         let mut tree = GLOBAL_AABB_TREE.write().await;
         drop(lock_probe);
         let scan_probe = crate::bench_probe::span("relate.room.tree_scan");
-        let present = tree.iter().any(|bbox| stale.contains(&bbox.refno));
+        let present = crate::spatial::aabb_refresh::any_refno_present(&tree, &stale);
         drop(scan_probe);
         let query_probe = crate::bench_probe::span(if present {
             "relate.room.query_with_epoch"
@@ -632,8 +632,9 @@ mod tests {
             .find("GLOBAL_AABB_TREE.write().await")
             .expect("窗口外分支必须持写锁");
         let probe_at = body
-            .find("tree.iter().any(")
-            .expect("present 探测必须在锁下进行");
+            .find("any_refno_present(&tree, &stale)")
+            .expect("present 探测必须在锁下走 entries_of 查找");
+        assert!(!body.contains("tree.iter()"), "present 探测不得退回整树遍历: {body}");
         let bump_at = body
             .find("render_room_membership_delete_transaction")
             .expect("确有条目时必须走带 bump 的事务");
@@ -667,8 +668,9 @@ mod tests {
             .find("GLOBAL_AABB_TREE.write().await")
             .expect("必须持树写锁");
         let probe_at = body
-            .find("tree.iter().any(")
-            .expect("present 探测必须在锁下进行");
+            .find("any_refno_present(&tree, &stale)")
+            .expect("present 探测必须在锁下走 entries_of 查找");
+        assert!(!body.contains("tree.iter()"), "present 探测不得退回整树遍历: {body}");
         let gate_at = body.find("if present {").expect("树上确有条目才 bump");
         let bump_at = body
             .find("render_spatial_epoch_bump()")

@@ -129,8 +129,10 @@ pub(crate) async fn affected_roots(
         BTreeSet::new()
     } else {
         let room_panels = packed_panels(room_panels);
-        let tree = GLOBAL_AABB_TREE.read().await;
-        tree_element_hits(&tree, &boxes, &room_panels)
+        match tree_hits_if_ready(&GLOBAL_AABB_TREE, ensure_spatial_ready, &boxes, &room_panels).await {
+            Ok(hits) => hits,
+            Err(error) => return Ok(ReverseLookup::TreeUnavailable(format!("{error:#}"))),
+        }
     };
     let mut lookup = resolve(
         db,
@@ -147,6 +149,18 @@ pub(crate) async fn affected_roots(
         affected.durable_member_ms = member_ms;
     }
     Ok(lookup)
+}
+
+async fn tree_hits_if_ready(
+    tree: &tokio::sync::RwLock<AccelerationTree>,
+    check_ready: impl FnOnce() -> anyhow::Result<()>,
+    boxes: &[Aabb],
+    room_panels: &BTreeSet<i64>,
+) -> anyhow::Result<BTreeSet<i64>> {
+    let tree = tree.read().await;
+    // 查旧成员和等锁期间可能开始重建，入口处的检查不能替代本次检查。
+    check_ready()?;
+    Ok(tree_element_hits(&tree, boxes, room_panels))
 }
 
 /// 房间面板集打包成树上条目的同一种 refno（[`packed_refno`]，会话引用只取 refno 部分）。
@@ -1168,5 +1182,40 @@ mod tests {
         assert_eq!(remaining[0].from_generation, "g2");
         assert_eq!(remaining[0].to_generation, "g3");
         clear(db);
+    }
+
+    #[tokio::test]
+    async fn reverse_lookup_checks_readiness_only_after_obtaining_the_tree() {
+        use crate::spatial::state::SpatialTreeState;
+        let tree = tokio::sync::RwLock::new(AccelerationTree::load(vec![RStarBoundingBox::new(
+            aabb(0.0, 1.0),
+            refno(24381, 10),
+            "BOX".into(),
+        )]));
+        let boxes = [aabb(0.0, 1.0)];
+        let panels = BTreeSet::new();
+        let state = std::cell::Cell::new(SpatialTreeState::Ready);
+        let check = || {
+            anyhow::ensure!(state.get().is_ready(), "{}", state.get().as_str());
+            Ok(())
+        };
+        let writer = tree.write().await;
+        let mut pending = std::pin::pin!(tree_hits_if_ready(&tree, check, &boxes, &panels));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("写锁未释放，不应完成反查"),
+            _ = std::future::ready(()) => {}
+        }
+        state.set(SpatialTreeState::Rebuilding);
+        drop(writer);
+        assert_eq!(pending.await.unwrap_err().to_string(), "rebuilding");
+        state.set(SpatialTreeState::Ready);
+        assert_eq!(
+            tree_hits_if_ready(&tree, check, &boxes, &panels).await.unwrap(),
+            BTreeSet::from([packed(24381, 10)])
+        );
+        state.set(SpatialTreeState::ReadyEmpty);
+        let empty = tokio::sync::RwLock::new(AccelerationTree::default());
+        assert!(tree_hits_if_ready(&empty, check, &boxes, &panels).await.unwrap().is_empty());
     }
 }
