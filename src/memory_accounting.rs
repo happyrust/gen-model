@@ -1,4 +1,5 @@
 //! 进程读数用于观察任务边界。并发时只能解释进程趋势，不能归属到单个任务。
+pub(crate) mod database;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -60,6 +61,11 @@ pub(crate) fn native_memory() -> Memory {
 
 #[cfg(target_os = "macos")]
 pub(crate) fn native_memory() -> Memory {
+    mac_memory(std::process::id())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_memory(pid: u32) -> Memory {
     // Darwin <sys/resource.h> rusage_info_v2, 固定的 V2 ABI。
     #[repr(C)]
     #[derive(Default)]
@@ -89,7 +95,7 @@ pub(crate) fn native_memory() -> Memory {
     }
     let mut info = Usage::default();
     // SAFETY: 指向本次调用独占且对齐的 V2 输出缓冲，系统不会保留指针。
-    if unsafe { proc_pid_rusage(std::process::id() as i32, 2, &mut info) } != 0 {
+    if unsafe { proc_pid_rusage(pid as i32, 2, &mut info) } != 0 {
         return Memory::default();
     }
     Memory {
@@ -286,7 +292,7 @@ pub(crate) fn workers(n: usize) -> usize {
 }
 pub(crate) fn budget() -> serde_json::Value {
     serde_json::json!({"limit_bytes":*LIMIT,"enforce":*ENFORCE,"level":LEVEL.load(Ordering::Relaxed),
-        "queue":crate::store_ops::persist_writer::queue_stats(),"process":native_memory()})
+        "surrealdb":database::health(),"queue":crate::store_ops::persist_writer::queue_stats(),"process":native_memory()})
 }
 
 pub(crate) fn start_monitor() {

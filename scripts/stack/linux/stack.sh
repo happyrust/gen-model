@@ -856,6 +856,13 @@ service_spec() {
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
                 "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
+            # 只绑定本套启动且身份仍匹配的数据库，不探测其他站点。
+            if [[ "$secrets" == secrets ]] && record_is_ours database; then
+                if ! cfg_has backend.env.AIOS_SURREAL_PID; then
+                    SPEC_ENV+=("AIOS_SURREAL_PID=$(state_get database pid)")
+                fi
+                SPEC_ENV+=("AIOS_SURREAL_HARD_LIMIT_MB=$DB_MEM_LIMIT_MB")
+            fi
             backend_auto_mem_env
             extra_env backend.env ;;
         rs_server)

@@ -289,11 +289,23 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
     let mut ran = 0usize;
     loop {
         while !exclusive_in_flight && in_flight.len() < slots {
-            if !crate::memory_accounting::may_dispatch() { break; }
+            if !crate::memory_accounting::may_dispatch() {
+                break;
+            }
+            if !crate::memory_accounting::database::admits(in_flight.len(), slots) {
+                // 队列非空时等到下次采样重试，避免误入空闲轮并多睡 30 秒。
+                if in_flight.is_empty() && increment.snapshot().iter().any(|r| r.state == "queued") {
+                    beat();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                break;
+            }
             match increment.next_dispatch(in_flight.is_empty(), |batch| {
                 batch_needs_exclusive_lane(&batch.db_type, batch.start_sesno)
             }) {
                 DispatchOutcome::Frozen { job, exclusive } => {
+                    crate::memory_accounting::database::dispatched();
                     exclusive_in_flight = exclusive;
                     let mgr = mgr.clone();
                     in_flight.spawn(async move {
