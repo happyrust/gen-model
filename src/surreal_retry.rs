@@ -131,6 +131,7 @@ pub async fn execute_surreal_checked_returning_on(
     sql: &str,
     context: &str,
 ) -> anyhow::Result<surrealdb::Response> {
+    crate::memory_accounting::database::pace_write().await;
     aios_increment::surreal_exec::execute_surreal_checked_with_hook_on(
         db,
         sql,

@@ -348,6 +348,7 @@ where
             if outcome.errors > 0 && on_error == OnWriteError::StopWriting {
                 continue;
             }
+            crate::memory_accounting::database::pace_write().await;
             let _busy = crate::bench_probe::span(probe_execute);
             let job: &WriteJob = std::borrow::Borrow::borrow(&job);
             match execute_job(&send, job, context, &link, &mut outcome).await {

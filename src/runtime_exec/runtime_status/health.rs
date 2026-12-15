@@ -67,6 +67,7 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
     let element_cache =
         crate::model::service::generation_input_cache_footprint();
     let generation_inputs = crate::model::service::generation_input_cache_limits();
+    let element_limit = crate::options::model_element_cache_max_entries();
     let historical_scopes = store.historical_footprint();
     let historical_store =
         crate::history::historical_model::HistoricalModelStore::try_global()
@@ -90,7 +91,8 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
         },
         "element_cache": {
             "enabled": crate::options::model_element_cache(),
-            "max_entries": crate::options::model_element_cache_max_entries(),
+            "max_entries": element_limit,
+            "frozen_max_entries": crate::model::service::generation_element_limit(element_limit, true),
             "parsed_entries": element_cache.iter().map(|db| db.parsed_entries).sum::<usize>(),
             "approx_bytes": element_cache.iter().map(|db| db.approx_bytes).sum::<usize>(),
             "max_dbnums": generation_inputs.max_dbnums,

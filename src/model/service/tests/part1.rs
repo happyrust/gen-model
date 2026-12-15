@@ -32,6 +32,21 @@ fn panel_signature_refuses_a_missing_location_and_formats_the_input() {
 }
 
 #[test]
+fn frozen_generation_bounds_the_element_pool_without_raising_smaller_limits() {
+    for (configured, frozen, expected) in [
+        (100_000, true, 32_768),
+        (4_096, true, 4_096),
+        (0, true, 0),
+        (100_000, false, 100_000),
+        (0, false, 0),
+    ] {
+        let set = DbSet::new(Arc::default())
+            .with_element_cache_limit(generation_element_limit(configured, frozen));
+        assert_eq!(set.element_cache_limit(), expected);
+    }
+}
+
+#[test]
 fn build_set_opens_its_databases_on_the_dedicated_pool() {
     let source = concat!(include_str!("../../service.rs"), "\n", include_str!("../window_plan.rs"), "\n", include_str!("../input_cache.rs"), "\n", include_str!("../delta_publish.rs"));
     let body = source

@@ -1109,6 +1109,7 @@ async fn run_ingest_runtime(
     http_banner_line: Option<String>,
     web_task: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
 ) -> anyhow::Result<()> {
+    crate::memory_accounting::database::start();
     let PreparedIngest {
         db_option,
         increment,
@@ -1401,6 +1402,7 @@ async fn run_ingest_runtime(
         );
     }
 
+    crate::memory_accounting::database::ready();
     println!("房间关键字为: {:?}", db_option.get_room_key_word());
     println!("房间计算采用逐 dbnum 实时内存模式；启动项目全算与数据库计算输入已停用");
     increment.wake();

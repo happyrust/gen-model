@@ -2335,6 +2335,13 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $spec.Args = @()
         $spec.Cwd = $Cfg.Backend.WorkDir
         $envTable = New-BaseEnv $Cfg @()
+        if ($WithSecrets) {
+            $dbRecord = (Read-StackState $Cfg)['database']
+            if ($dbRecord -and (Test-RecordedProcess $Cfg 'database' $dbRecord).Ours) {
+                $set['AIOS_SURREAL_PID'] = [string]$dbRecord.pid
+                $set['AIOS_SURREAL_HARD_LIMIT_MB'] = [string]$Cfg.Database.MemoryLimitMb
+            }
+        }
         $set['DB_OPTION_FILE'] = $Cfg.Backend.ConfigFile
         $set['AIOS_STORE_MODE'] = 'rocksdb'
         $set['PLANT_ASSET_ROOT'] = (Join-Path $Cfg.Backend.WorkDir 'assets')

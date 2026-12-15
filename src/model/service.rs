@@ -218,6 +218,16 @@ pub struct FrozenGeneration {
     pub outcome: Result<ProjectionCommit, String>,
 }
 
+/// 冻结源只在本轮复用，限制大库在整表淘汰前积累的解析记录。显式 0 仍表示不限。
+pub(crate) fn generation_element_limit(configured: usize, frozen: bool) -> usize {
+    const FROZEN_MAX_ENTRIES: usize = 32_768;
+    if frozen {
+        configured.min(FROZEN_MAX_ENTRIES)
+    } else {
+        configured
+    }
+}
+
 /// The run's catalogue mesh caches, one per resident worker, checked out for
 /// the length of a wave and returned afterwards.  Only the checkout touches the
 pub(crate) type CachePool = Arc<std::sync::Mutex<Vec<CatalogueMeshCache>>>;
@@ -2305,12 +2315,11 @@ impl E3dModelService {
                 sessions: self.dependency_sessions.clone(),
             }),
         )?;
-        // 池级元素缓存（[`crate::options::model_element_cache`]，**默认开**）。
-        // 同一批目录件反复查索引反复解析（AMS 7999 实测：15,968 个元素跑出 537 万次点查、
-        // 落下去的行逐字不变——它换的是内存（7997 峰值 768 MB → 1.55 GB），所以留了关位。
-        // 默认 200,000；**写 0 才是不限**）：
         let set = if crate::options::model_element_cache() {
-            set.with_element_cache_limit(crate::options::model_element_cache_max_entries())
+            set.with_element_cache_limit(generation_element_limit(
+                crate::options::model_element_cache_max_entries(),
+                self.generation_identity.is_some(),
+            ))
         } else {
             set
         };
