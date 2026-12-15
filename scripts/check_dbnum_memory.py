@@ -6,7 +6,7 @@ import math
 import statistics
 
 
-def tasks(lines):
+def tasks(lines, require_registry=False):
     active = None
     for line in lines:
         if line.startswith(("INIT|", "BASELINE|")):
@@ -19,10 +19,16 @@ def tasks(lines):
                 raise ValueError("结果与任务不匹配")
             values = dict(field.split("=", 1) for field in fields if "=" in field)
             if kind == "INIT":
+                roots = int(values["roots"])
                 if int(values["failed"]) or (int(values["roots"]) and
                                              values["model_sesno_stamped"] != "true"):
                     raise ValueError(f"{db} 模型未完整提交")
             ok = True
+        elif line.startswith("REGISTRY|"):
+            _, db, value = line.strip().split("|")
+            if active != int(db) or checked or roots is None or value != f"round_trip_units={roots}":
+                raise ValueError(f"{db} 注册表读回与初始化结果不匹配")
+            checked = True
         elif "[dbnum-memory] " in line:
             sample = json.loads(line.split("[dbnum-memory] ", 1)[1])
             db, phase = sample["dbnum"], sample["phase"]
@@ -30,6 +36,7 @@ def tasks(lines):
                 if active is not None:
                     raise ValueError("任务重叠")
                 active, synced, ok = db, False, False
+                checked, roots = False, None
             elif phase in ("spatial_synced", "task_released"):
                 if phase == "spatial_synced" and active is None:  # SYS 预热在采样窗口外
                     continue
@@ -40,6 +47,11 @@ def tasks(lines):
                 else:
                     if not synced or not ok:
                         raise ValueError(f"{db} 缺少空间同步或成功记录")
+                    if require_registry:
+                        if not checked:
+                            raise ValueError(f"{db} 未核对归档和注册表")
+                        if any(sample[key] for key in ("registry_units", "input_dbnums", "writer_bytes", "root_cache_bytes")):
+                            raise ValueError(f"{db} 任务结束仍有逐库残留")
                     active = None
                     yield sample
     if active is not None:
@@ -82,10 +94,12 @@ if __name__ == "__main__":
     parser.add_argument("log")
     parser.add_argument("--mode", choices=["repeat", "distinct"], required=True)
     parser.add_argument("--tree-bytes", type=float)
+    parser.add_argument("--require-registry", action="store_true",
+                        help="核对每次任务和归档读回，检查任务结束时各临时缓存归零")
     args = parser.parse_args()
     try:
         with open(args.log, encoding="utf-8") as fp:
-            result = evaluate(list(tasks(fp)), args.mode, args.tree_bytes)
+            result = evaluate(list(tasks(fp, args.require_registry)), args.mode, args.tree_bytes)
     except (OSError, KeyError, ValueError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result))

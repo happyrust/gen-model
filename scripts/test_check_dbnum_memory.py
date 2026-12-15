@@ -20,6 +20,19 @@ class MemoryTests(unittest.TestCase):
                "INIT|x|1|ok|roots=0|failed=0|model_sesno_stamped=false", phase("task_released")]
         self.assertEqual(len(list(tasks(log))), 1)
 
+    def test_registry_round_trip_and_cleanup_required(self):
+        end = dict(dbnum=1, phase="task_released", registry_units=0, writer_bytes=0,
+                   input_dbnums=0, root_cache_bytes=0)
+        head = [phase("task_begin"), phase("spatial_synced"),
+                "INIT|x|1|ok|roots=3|failed=0|model_sesno_stamped=true"]
+        success = "REGISTRY|1|round_trip_units=3"
+        for extra, held in [([], 0), ([success], 1), (["REGISTRY|1|round_trip_units=2"], 0),
+                            ([success, success], 0)]:
+            log = head + extra + ["[dbnum-memory] " + json.dumps(dict(end, registry_units=held))]
+            with self.assertRaises(ValueError):
+                list(tasks(log, True))
+        self.assertEqual(list(tasks(head + [success, "[dbnum-memory] " + json.dumps(end)], True)), [end])
+
     def test_invalid_windows(self):
         for middle in [[], [phase("task_begin")], [phase("spatial_synced", 2)],
                        ["BASELINE|x|1|failed"], ["INIT|x|1|ok|failed=2|roots=3"],

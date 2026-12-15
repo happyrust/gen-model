@@ -720,6 +720,9 @@ struct ReleaseGenerationInput(crate::model::source_inputs::GenerationInputKey);
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
         let dbnum = self.0.0;
+        // 这里只清理可重算的布尔结果。其它任务正在使用的几何体仍由各自的 Arc 持有。
+        crate::memory_accounting::stage(dbnum, "before_csg_release");
+        e3d_model::csg::forget_memo();
         crate::memory_accounting::stage(dbnum, "before_input_release");
         let forgotten = crate::model::source_inputs::forget_frozen_input(&self.0);
         crate::memory_accounting::stage(dbnum, "input_released");

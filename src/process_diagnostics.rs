@@ -200,6 +200,28 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
+/// Darwin 的系统分配器在进入 main 之前读取策略。首次启动时保留 PID、参数和工作目录，
+/// 在建立运行时、实例锁和数据库连接之前用新环境重新加载一次。尊重运维显式配置。
+#[cfg(target_os = "macos")]
+pub fn prefer_space_efficient_malloc() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    if std::env::var_os("MallocSpaceEfficient").is_some()
+        || std::env::var_os("AIOS_MALLOC_BOOTSTRAPPED").is_some()
+    {
+        return Ok(());
+    }
+    let mut args = std::env::args_os();
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    if let Some(arg0) = args.next() {
+        cmd.arg0(arg0);
+    }
+    let error = cmd.args(args)
+        .env("MallocSpaceEfficient", "1")
+        .env("AIOS_MALLOC_BOOTSTRAPPED", "1")
+        .exec();
+    Err(error)
+}
+
 /// 字节数。Windows 为工作集和私有提交量，macOS 为驻留量和物理足迹，Linux 为 RSS 和私有页。
 /// Linux 读取 smaps_rollup 需要分配内存，分配失败时的崩溃留痕不能调用它。
 pub fn process_memory() -> (usize, usize) {

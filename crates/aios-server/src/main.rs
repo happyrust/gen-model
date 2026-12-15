@@ -341,6 +341,10 @@ struct TraceArgs {
 }
 
 fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os().nth(1).is_none_or(|arg| arg == "serve") {
+        aios_database::process_diagnostics::prefer_space_efficient_malloc()?;
+    }
     aios_database::init_host_bridges();
     aios_server::review::ensure_host_hooks();
     aios_database::process_diagnostics::install_panic_hook();

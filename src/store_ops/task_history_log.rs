@@ -4,9 +4,9 @@
 //! 用的人眼里就是历史被吃掉了（`docs/plans/2026-10-24-increment-records-server-gaps-plan.md` W5）。
 //! `logs/task-history-YYYY-MM-DD.jsonl` 追加一行，形制与 [`super::batch_failure_log`] 一致（同一个目录、
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -24,10 +24,79 @@ const MAX_CACHED: usize = 5000;
 /// 预热时最多翻几天的文件。
 const MAX_FILES_SCANNED: usize = 30;
 
+pub const TASK_KIND_DATA_BATCH: &str = "data_batch";
+
+/// JSONL 成功写入才允许卸载明细。只在按需读取时打开文件，避免每个库持有一个句柄。
+#[derive(Clone, Debug)]
+pub(crate) struct StoredUnits {
+    path: PathBuf,
+    start: u64,
+    len: u64,
+}
+
+impl StoredUnits {
+    fn read(&self, task_id: &str, finished: Option<&str>) -> std::io::Result<Value> {
+        let mut file = fs::File::open(&self.path)?;
+        file.seek(SeekFrom::Start(self.start))?;
+        let mut line = Vec::new();
+        file.take(self.len).read_to_end(&mut line)?;
+        let mut row: Value = serde_json::from_slice(&line)?;
+        // 日志被轮转或替换时绝不能返回别的任务的明细。
+        if line.len() as u64 != self.len || row["task_id"] != task_id
+            || row["finished_at"].as_str() != finished || !row["result"]["units"].is_array()
+        {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(row["result"]["units"].take())
+    }
+
+    pub(crate) fn restore(&self, task_id: &str, finished: Option<&str>, result: &mut Value) {
+        match self.read(task_id, finished) {
+            Ok(units) => result["units"] = units,
+            Err(error) => {
+                log::warn!("任务 {task_id} 的归档明细不可用: {error}");
+                result["units_unavailable"] = Value::Bool(true);
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Archived {
+    row: Value,
+    units: Option<StoredUnits>,
+}
+
+impl Archived {
+    fn new(mut row: Value, location: Option<StoredUnits>) -> Self {
+        let units = location.filter(|_| {
+            row["kind"] == TASK_KIND_DATA_BATCH
+                && row["result"]["units"].as_array().is_some_and(|items| !items.is_empty())
+        });
+        if units.is_some() {
+            row["result"]["units"].take();
+        }
+        Self { row, units }
+    }
+
+    fn into_value(mut self) -> Value {
+        if let Some(location) = self.units {
+            let mut result = self.row["result"].take();
+            location.restore(
+                self.row["task_id"].as_str().unwrap_or_default(),
+                self.row["finished_at"].as_str(),
+                &mut result,
+            );
+            self.row["result"] = result;
+        }
+        self.row
+    }
+}
+
 /// 进程内归档：按 `created_at` 倒序（最新在前）。
 pub struct TaskHistory {
     directory: PathBuf,
-    cache: Mutex<VecDeque<Value>>,
+    cache: Mutex<VecDeque<Archived>>,
 }
 
 static HISTORY: OnceLock<TaskHistory> = OnceLock::new();
@@ -57,7 +126,7 @@ impl TaskHistory {
         Self { directory: directory.to_path_buf(), cache: Mutex::new(cache), }
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Value>> {
+    fn cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Archived>> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -65,26 +134,27 @@ impl TaskHistory {
 
     /// 记一条已收口的任务 JSON 行：追加到当天文件，再进归档。
     pub fn record_value(&self, task_id: &str, value: Value) {
-        let path = daily_path(&self.directory, Local::now());
-        if let Err(error) = append_json_line(&path, &value) {
-            eprintln!("[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内", task_id, path.display());
-        }
-        self.push(value);
+        self.record_indexed(task_id, value);
     }
 
-    fn push(&self, value: Value) {
+    pub(crate) fn record_indexed(&self, task_id: &str, value: Value) -> Option<StoredUnits> {
+        let path = daily_path(&self.directory, Local::now());
+        let location = match append_json_line(&path, &value) {
+            Ok(location) => Some(location),
+            Err(error) => {
+                eprintln!("[任务历史] {} 落盘失败 {}: {error}——这条只活在进程内", task_id, path.display());
+                None
+            }
+        };
+        let archived = Archived::new(value, location);
+        let units = archived.units.clone();
         let mut cache = self.cache();
-        if let Some(id) = value.get("task_id").and_then(Value::as_str) {
-            cache.retain(|row| row.get("task_id").and_then(Value::as_str) != Some(id));
-        }
-        let at = created_at_of(&value).to_owned();
-        // 按 created_at 倒序插入：收口顺序≠入队顺序（排久的行晒收口），列表和 `?before=` 都按入队时刻翻。
-        let position = cache
-            .iter()
-            .position(|row| created_at_of(row) < at.as_str())
-            .unwrap_or(cache.len());
-        cache.insert(position, value);
+        cache.retain(|entry| entry.row["task_id"] != task_id);
+        let at = created_at_of(&archived.row);
+        let position = cache.iter().position(|entry| created_at_of(&entry.row) < at).unwrap_or(cache.len());
+        cache.insert(position, archived);
         cache.truncate(MAX_CACHED);
+        units
     }
 
     /// 翻一页归档：`exclude` 是注册表里还在的 task_id（那份更新，不重复给）；`before` 是入队时刻上界（不含）；
@@ -96,27 +166,24 @@ impl TaskHistory {
         before: Option<&str>,
         limit: usize,
     ) -> Vec<Value> {
-        self.cache()
-            .iter()
-            .filter(|row| before.is_none_or(|before| created_at_of(row) < before))
-            .filter(|row| state.is_none_or(|s| row.get("state").and_then(Value::as_str) == Some(s)))
-            .filter(|row| kind.is_none_or(|k| row.get("kind").and_then(Value::as_str) == Some(k)))
-            .filter(|row| {
-                row.get("task_id")
-                    .and_then(Value::as_str)
-                    .is_none_or(|id| !exclude.contains(id))
-            })
-            .take(limit)
-            .cloned()
-            .collect()
+        let selected: Vec<_> = self.cache().iter().filter(|entry| {
+            let row = &entry.row;
+            before.is_none_or(|before| created_at_of(row) < before)
+                && state.is_none_or(|s| row["state"] == s)
+                && kind.is_none_or(|k| row["kind"] == k)
+                && row["task_id"].as_str().is_none_or(|id| !exclude.contains(id))
+        }).take(limit).cloned().collect();
+        selected.into_iter().map(Archived::into_value).collect()
     }
 
-    /// 按 task_id 取一条归档行（`GET /tasks/{id}` 在注册表里找不到时的退路：重启前收口的任务详情也要答得出）。
     pub fn get(&self, task_id: &str) -> Option<Value> {
-        self.cache()
-            .iter()
-            .find(|row| row.get("task_id").and_then(Value::as_str) == Some(task_id))
-            .cloned()
+        let found = self.cache().iter().find(|entry| entry.row["task_id"] == task_id).cloned();
+        found.map(Archived::into_value)
+    }
+
+    pub fn created_at(&self, task_id: &str) -> Option<String> {
+        self.cache().iter().find(|entry| entry.row["task_id"] == task_id)
+            .and_then(|entry| entry.row["created_at"].as_str().map(str::to_owned))
     }
 
     /// 归档里有几条（单测与 `/health` 用）。
@@ -132,7 +199,7 @@ fn daily_path(directory: &Path, now: DateTime<Local>) -> PathBuf {
 }
 
 /// 几个任务可能同一时刻收口、从不同线程追加。`writeln!` 会把一行拆成许多次小写，交错了两行都读不回来
-fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
+fn append_json_line(path: &Path, record: &Value) -> std::io::Result<StoredUnits> {
     static ONE_WRITER: Mutex<()> = Mutex::new(());
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -142,11 +209,14 @@ fn append_json_line(path: &Path, record: &Value) -> std::io::Result<()> {
     let _one_writer = ONE_WRITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())?;
-    file.flush()
+    file.flush()?;
+    let end = file.stream_position()?;
+    let len = line.len() as u64;
+    Ok(StoredUnits { path: path.to_owned(), start: end.checked_sub(len).ok_or(std::io::ErrorKind::InvalidData)?, len })
 }
 
 /// 预热：最近 [`MAX_FILES_SCANNED`] 天的文件，按文件名（即日期）倒序读，认不出的行跳过而不是整份放弃；
-fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
+fn preload(directory: &Path) -> std::io::Result<VecDeque<Archived>> {
     let mut files: Vec<PathBuf> = fs::read_dir(directory)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -158,9 +228,11 @@ fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
         .collect();
     files.sort();
     files.reverse();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut rows: Vec<Value> = Vec::new();
-    for path in files.iter().take(MAX_FILES_SCANNED) {
+    // 预热也只保留最新的 MAX_CACHED 行。按日期倒序读文件，同一文件后写的行优先。
+    let mut rows = BTreeMap::<(String, usize, u64), Archived>::new();
+    let mut keys = HashMap::<String, (String, usize, u64)>::new();
+    for (file_no, path) in files.iter().take(MAX_FILES_SCANNED).enumerate() {
+        let day = MAX_FILES_SCANNED - file_no;
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) => {
@@ -168,37 +240,41 @@ fn preload(directory: &Path) -> std::io::Result<VecDeque<Value>> {
                 continue;
             }
         };
-        let mut in_file: Vec<Value> = Vec::new();
-        for line in BufReader::new(file).lines() {
-            let Ok(line) = line else { break };
-            let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            in_file.push(value);
-        }
-        // 文件内是追加序：后写的在后，同 id 重复时后写的为准。
-        for value in in_file.into_iter().rev() {
-            let Some(id) = value.get("task_id").and_then(Value::as_str) else {
-                continue;
-            };
-            if seen.insert(id.to_owned()) {
-                rows.push(value);
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut offset = 0u64;
+        // 行内明细解析后立即放掉。同一文件重复的 id 以后写者为准。
+        loop {
+            line.clear();
+            let Ok(len) = reader.read_until(b'\n', &mut line) else { break };
+            if len == 0 { break; }
+            let start = offset;
+            offset += len as u64;
+            let Ok(row) = serde_json::from_slice::<Value>(&line) else { continue };
+            let Some(id) = row["task_id"].as_str() else { continue };
+            if let Some(previous) = keys.get(id) {
+                if previous.1 != day { continue; }
+                rows.remove(previous);
+            }
+            let key = (created_at_of(&row).to_owned(), day, start);
+            let location = StoredUnits { path: path.clone(), start, len: len as u64 };
+            keys.insert(id.to_owned(), key.clone());
+            rows.insert(key, Archived::new(row, Some(location)));
+            if rows.len() > MAX_CACHED {
+                let (_, oldest) = rows.pop_first().unwrap();
+                keys.remove(oldest.row["task_id"].as_str().unwrap());
             }
         }
-        if rows.len() >= MAX_CACHED {
-            break;
-        }
+        if rows.len() == MAX_CACHED { break; }
     }
-    rows.sort_by(|a, b| created_at_of(b).cmp(created_at_of(a)));
-    rows.truncate(MAX_CACHED);
-    Ok(rows.into_iter().collect())
+    Ok(rows.into_values().rev().collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store_ops::task_registry::{
-        TASK_KIND_DATA_BATCH, TASK_KIND_MODEL_DRAIN, TaskEntry, TaskState, should_record_history,
+        TASK_KIND_MODEL_DRAIN, TaskEntry, TaskState, should_record_history,
     };
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -256,6 +332,31 @@ mod tests {
             .collect();
         assert_eq!(failed, vec!["db-3"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preload_caps_a_single_large_day_and_reads_the_last_duplicate() {
+        let dir = temp_dir("large-day");
+        fs::create_dir_all(&dir).unwrap();
+        let path = daily_path(&dir, Local::now());
+        let mut file = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        for index in 0..=MAX_CACHED {
+            writeln!(file, "{}", serde_json::json!({
+                "task_id": format!("db-{index}"), "created_at": format!("{index:06}"),
+                "kind": TASK_KIND_DATA_BATCH, "result": { "units": [index] }
+            })).unwrap();
+        }
+        writeln!(file, "{}", serde_json::json!({
+            "task_id": "db-2", "created_at": "000002", "kind": TASK_KIND_DATA_BATCH,
+            "result": { "units": ["last"] }
+        })).unwrap();
+        drop(file);
+        let history = TaskHistory::open(&dir);
+        assert_eq!(history.len(), MAX_CACHED);
+        assert!(history.get("db-0").is_none());
+        assert!(history.cache().iter().all(|e| e.row["result"]["units"].is_null()));
+        assert_eq!(history.get("db-2").unwrap()["result"]["units"][0], "last");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -441,6 +441,7 @@ impl Drop for AbandonOnDrop {
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
 pub(crate) fn spawn_generation_worker(
+    scoped_pool: Option<&rayon::ThreadPool>,
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
     queue: Arc<RootQueue>,
@@ -448,7 +449,7 @@ pub(crate) fn spawn_generation_worker(
     mesh_dir: PathBuf,
     rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
-    crate::store_ops::concurrency::run_gated_cpu(move || {
+    crate::store_ops::concurrency::run_gated_cpu_on(scoped_pool, move || {
         let mut cache = checkout_cache(&caches);
         let mut lod1_cache =
             crate::model::mesh_lod1::lod1_enabled().then(CatalogueMeshCache::default);
@@ -918,6 +919,9 @@ impl E3dModelService {
         let root_budget = crate::options::model_regen_execution_group().max(1);
         let element_budget = crate::options::model_memory_slice_elements();
         // A production run is one catalogue reuse window: identical evaluated
+        let scoped_pool = self.generation_identity.is_some()
+            .then(crate::store_ops::concurrency::cpu_pool)
+            .transpose()?;
         let caches = CachePool::default();
         let queue = Arc::new(RootQueue::new(
             roots,
@@ -932,6 +936,7 @@ impl E3dModelService {
             let wanted = crate::memory_accounting::workers(crate::store_ops::concurrency::resident_workers(queue.claimable()));
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
+                    scoped_pool.as_ref(),
                     input.set.clone(),
                     input.index.clone(),
                     queue.clone(),

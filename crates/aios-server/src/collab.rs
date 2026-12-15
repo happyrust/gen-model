@@ -276,7 +276,7 @@ fn published_values(items: Vec<PublishedEntry>) -> Vec<Value> {
 }
 
 fn landed_values(items: Vec<LandedEntry>) -> Vec<Value> {
-    let tasks = TaskRegistry::global().list(None, Some("data_batch"), 160);
+    let tasks = TaskRegistry::global().list_summaries(None, Some("data_batch"), 160);
     let now = Utc::now();
     items
         .into_iter()

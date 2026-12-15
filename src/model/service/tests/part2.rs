@@ -606,7 +606,7 @@ fn generation_workers_claim_dynamically_and_never_share_one_catalogue_cache() {
         .split_once("\n}\n")
         .expect("generation worker end").0;
     assert!(
-        worker.contains("concurrency::run_gated_cpu(")
+        worker.contains("concurrency::run_gated_cpu_on(scoped_pool,")
             && worker.contains("while let Some((slot, root)) = queue.claim()")
             && worker.contains("queue.store(slot, outcome)"),
         "worker 是「一张许可 + 一个领取循环」，写回按领取序号落槽"

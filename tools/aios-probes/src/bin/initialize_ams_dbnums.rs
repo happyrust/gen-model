@@ -11,11 +11,18 @@
 use aios_database::runtime_exec::dbnum_initialize::ModelHalf;
 use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 
+fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    aios_database::process_diagnostics::prefer_space_efficient_malloc()?;
+    run()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn run() -> anyhow::Result<()> {
     let mut with_model = false;
     let mut idle_seconds = 0u64;
     let mut detail = false;
+    let mut record_tasks = false;
     #[cfg(target_os = "macos")]
     let mut relief = false;
     let mut dbnums = Vec::new();
@@ -23,13 +30,14 @@ async fn main() -> anyhow::Result<()> {
         match arg.as_str() {
             "--with-model" => with_model = true,
             "--memory-detail" => detail = true,
+            "--record-tasks" => record_tasks = true,
             #[cfg(target_os = "macos")]
             "--pressure-relief" => relief = true,
             arg if arg.starts_with("--idle-seconds=") => idle_seconds = arg[15..].parse()?,
             other => dbnums.push(other.parse::<u32>()?),
         }
     }
-    anyhow::ensure!(!dbnums.is_empty(), "usage: initialize_ams_dbnums [--with-model] [--memory-detail] [--idle-seconds=N] <dbnum>...");
+    anyhow::ensure!(!dbnums.is_empty(), "usage: initialize_ams_dbnums [--with-model] [--memory-detail] [--record-tasks] [--idle-seconds=N] <dbnum>...");
 
     // 两条 lane 排空时各打一行账（`persist lane drained: …`）；初始化编排的收尾一行走 println。
     let log_config = simplelog::ConfigBuilder::new()
@@ -115,6 +123,20 @@ async fn main() -> anyhow::Result<()> {
                     || (!outcome.units.is_empty() && !outcome.model_stamped)
                 {
                     failures += 1;
+                }
+                if record_tasks {
+                    use aios_database::store_ops::task_registry::{TaskRegistry, TaskState};
+                    let registry = TaskRegistry::global();
+                    let id = TaskRegistry::new_task_id("probe");
+                    registry.insert_queued_batch(&id, &project, dbnum, "PROBE", 0, None, 0, None);
+                    registry.mark_started(&id);
+                    let state = if generated == outcome.units.len() { TaskState::Succeeded } else { TaskState::Partial };
+                    let result = serde_json::json!({"units": outcome.units, "warnings": outcome.warnings});
+                    registry.finish(&id, state, result.clone());
+                    anyhow::ensure!(registry.get(&id).and_then(|t| t.result).as_ref() == Some(&result));
+                    let archived = aios_database::store_ops::task_history_log::TaskHistory::global();
+                    anyhow::ensure!(archived.get(&id).is_some_and(|v| v["result"] == result));
+                    println!("REGISTRY|{dbnum}|round_trip_units={}", outcome.units.len());
                 }
                 for warning in &outcome.warnings {
                     println!("INIT|{project}|{dbnum}|warning|{warning}");
