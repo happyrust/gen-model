@@ -108,6 +108,11 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
             "snapshots_detail": historical_scopes,
         },
     });
+    health["released_inputs_still_live"] = crate::model::source_inputs::input_liveness();
+    health["root_set_cache"] = json!(crate::model::root_set_cache::stats());
+    health["memory_budget"] = crate::memory_accounting::budget();
+    health["initialization_memory"] = crate::memory_accounting::recent();
+    health["element_cache"]["unlimited_dbnums"] = json!(generation_inputs.max_dbnums == 0);
     health["write_behind"] = json!(crate::model::write_behind::snapshot());
     health["canonical_mesh_cache"] =
         json!(crate::model::mesh_store::canonical_plant_mesh_cache_stats());

@@ -171,11 +171,14 @@ pub(crate) fn tasks_page(
     let archived = aios_database::store_ops::task_history_log::TaskHistory::global()
         .page(&live_ids, state, kind, before, want);
     let mut rows: Vec<(String, serde_json::Value)> = live
-        .iter()
-        .filter_map(|entry| {
-            serde_json::to_value(entry)
-                .ok()
-                .map(|value| (entry.created_at.clone(), value))
+        .into_iter()
+        .filter_map(|mut entry| {
+            let result = entry.result.take();
+            let mut value = serde_json::to_value(&entry).ok()?;
+            if let Some(result) = result {
+                value["result"] = result;
+            }
+            Some((entry.created_at, value))
         })
         .chain(archived.into_iter().map(|value| {
             let created_at = value
@@ -196,18 +199,17 @@ pub(crate) fn tasks_page(
 pub async fn tasks_list(
     State(state): State<AppState>,
     Query(query): Query<TaskListQuery>,
-) -> Json<serde_json::Value> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     // `model_drain` 每页保留 10 个根样本时，200 条任务会超过 256 KiB；
     // 160 条保留足够查询窗口，同时守住单响应体积契约。默认 50 不变。
     let limit = query.limit.unwrap_or(50).min(160);
-    let (tasks, has_more) = tasks_page(
-        &state.tasks,
-        query.state.as_deref(),
-        query.kind.as_deref(),
-        query.before.as_deref(),
-        limit,
-    );
-    Json(json!({ "tasks": tasks, "has_more": has_more }))
+    let registry = state.tasks;
+    let (tasks, has_more) = tokio::task::spawn_blocking(move || {
+        tasks_page(registry, query.state.as_deref(), query.kind.as_deref(), query.before.as_deref(), limit)
+    }).await.map_err(|error| ApiError::from_domain(error.into()))?;
+    let mut page = json!({ "has_more": has_more });
+    page["tasks"] = serde_json::Value::Array(tasks);
+    Ok(Json(page))
 }
 
 /// GET /api/v1/tasks/{id}
@@ -216,15 +218,18 @@ pub async fn task_get(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(entry) = state.tasks.get(&id) {
-        return serde_json::to_value(&entry)
+    let registry = state.tasks;
+    tokio::task::spawn_blocking(move || {
+        if let Some(entry) = registry.get(&id) {
+            return serde_json::to_value(&entry)
+                .map(Json)
+                .map_err(|e| ApiError::from_domain(e.into()));
+        }
+        aios_database::store_ops::task_history_log::TaskHistory::global()
+            .get(&id)
             .map(Json)
-            .map_err(|e| ApiError::from_domain(e.into()));
-    }
-    aios_database::store_ops::task_history_log::TaskHistory::global()
-        .get(&id)
-        .map(Json)
-        .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))
+            .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))
+    }).await.map_err(|error| ApiError::from_domain(error.into()))?
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -243,17 +248,9 @@ pub async fn task_changes(
     Path(id): Path<String>,
     Query(query): Query<TaskChangesQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let created_at = match state.tasks.get(&id) {
-        Some(entry) => entry.created_at,
-        None => aios_database::store_ops::task_history_log::TaskHistory::global()
-            .get(&id)
-            .and_then(|row| {
-                row.get("created_at")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            })
-            .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))?,
-    };
+    let created_at = state.tasks.created_at(&id)
+        .or_else(|| aios_database::store_ops::task_history_log::TaskHistory::global().created_at(&id))
+        .ok_or_else(|| ApiError::not_found(format!("task_id 不存在: {id}")))?;
     let changes = aios_database::model::task_change_list::ChangeStore::global()
         .get(&id, &created_at)
         .ok_or_else(|| {

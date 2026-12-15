@@ -441,6 +441,7 @@ impl Drop for AbandonOnDrop {
 /// One resident worker: one permit, one catalogue cache, and a loop that keeps
 /// Dropping the returned future does not cancel the closure — a synchronous CPU
 pub(crate) fn spawn_generation_worker(
+    scoped_pool: Option<&rayon::ThreadPool>,
     set: Arc<DbSet>,
     index: Arc<SourceIndex>,
     queue: Arc<RootQueue>,
@@ -448,7 +449,7 @@ pub(crate) fn spawn_generation_worker(
     mesh_dir: PathBuf,
     rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
 ) -> impl std::future::Future<Output = anyhow::Result<()>> {
-    crate::store_ops::concurrency::run_gated_cpu(move || {
+    crate::store_ops::concurrency::run_gated_cpu_on(scoped_pool, move || {
         let mut cache = checkout_cache(&caches);
         let mut lod1_cache =
             crate::model::mesh_lod1::lod1_enabled().then(CatalogueMeshCache::default);
@@ -918,6 +919,9 @@ impl E3dModelService {
         let root_budget = crate::options::model_regen_execution_group().max(1);
         let element_budget = crate::options::model_memory_slice_elements();
         // A production run is one catalogue reuse window: identical evaluated
+        let scoped_pool = self.generation_identity.is_some()
+            .then(crate::store_ops::concurrency::cpu_pool)
+            .transpose()?;
         let caches = CachePool::default();
         let queue = Arc::new(RootQueue::new(
             roots,
@@ -929,9 +933,10 @@ impl E3dModelService {
         loop {
             // Top the pool back up: a worker that found the budget spent
             // returned its permit rather than sit on it, so it has to be
-            let wanted = crate::store_ops::concurrency::resident_workers(queue.claimable());
+            let wanted = crate::memory_accounting::workers(crate::store_ops::concurrency::resident_workers(queue.claimable()));
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
+                    scoped_pool.as_ref(),
                     input.set.clone(),
                     input.index.clone(),
                     queue.clone(),
@@ -1641,6 +1646,10 @@ impl E3dModelService {
         Ok(report)
     }
 
+    pub(crate) fn frozen_input_key(&self, dbnum: u32) -> anyhow::Result<crate::model::source_inputs::GenerationInputKey> {
+        Ok((dbnum, self.source_session(self.pin(dbnum)?)?, input_cache::generation_input_identity(self, dbnum)))
+    }
+
     /// 初始化（ADR-077 D6）的交付单元根：**从文件枚举**，一行库都不读。
     /// 与 `model_dbnum_ensure::capture_snapshot` 同一条路（`enumerate_generation_roots` 从文件顶层
     pub(crate) fn initialization_roots(
@@ -1650,6 +1659,7 @@ impl E3dModelService {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
         let input = generation_input(self, dbnum, source_sesno)?;
+        crate::memory_accounting::stage(dbnum,"input_ready");
         let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
         let roots = crate::model_domain::generation_root::enumerate_generation_roots(
             &input.set,
@@ -1658,13 +1668,13 @@ impl E3dModelService {
         )?;
         // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
         // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
-        crate::model::root_set_cache::remember_root_set(
+        crate::model::root_set_cache::persist_initial_roots(
             dbnum,
             std::path::Path::new(&pin.file),
             source_sesno,
             &unit_types,
             input.index.as_ref(),
-            std::sync::Arc::new(roots.clone()),
+            &roots,
         );
         let mut roots = roots;
         // 共享遍历本就唯一；留这道护栏，畸形成员图不至于让任务总数与真正生成的集合对不上。

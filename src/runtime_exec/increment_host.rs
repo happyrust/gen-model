@@ -335,7 +335,7 @@ impl IncrementHost {
 
     fn apply_non_task_effects(&self, deferred: DeferredEffects) {
         for entry in &deferred.history_entries {
-            TaskRegistry::record_finished_entry(entry);
+            self.tasks.record_finished_entry(entry);
         }
         for (task_id, payload) in deferred.drain_finished_events {
             crate::events::publish(

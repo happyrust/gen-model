@@ -24,7 +24,7 @@ use crate::model_domain::generation_root::GenerationRoot;
 use crate::runtime_exec::ingest_progress;
 use crate::runtime_exec::batch_types::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::store_ops::persist_writer::{
-    Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
+    Lane, LaneSender, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 use aios_increment::task_end::{RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome};
 use crate::store_ops::task_registry::TaskRegistry;
@@ -278,6 +278,7 @@ pub(crate) async fn initialize(
     let (attribute_writer, model_writer) =
         futures::future::join(attributes.drain(), model_lane.drain()).await;
     drop(progress);
+    crate::memory_accounting::stage(dbnum, "writers_drained");
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库；排在裁决之前——解析失败恰恰是最需要留痕的那一次。
     if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
@@ -292,7 +293,7 @@ pub(crate) async fn initialize(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let (data, model) = match halves {
+    let (data, mut model) = match halves {
         Ok((data, model)) => (data, model),
         Err(error) => {
             // lane 停收时半边那头只看得到 send 失败，断开的来龙去脉在 lane 的账里，一并带上。
@@ -352,7 +353,7 @@ pub(crate) async fn initialize(
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
         let synced = crate::spatial::aabb_tree::converge_tree_after_persist(
             &model.refreshed,
-            model.tree_boxes.clone(),
+            std::mem::take(&mut model.tree_boxes),
             &[],
         )
         .await;
@@ -361,6 +362,7 @@ pub(crate) async fn initialize(
 
     // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
     crate::runtime_exec::task_context::set_active_task_stage("task_end");
+    crate::memory_accounting::stage(dbnum, "spatial_synced");
     let model_outcome = model.outcome();
     let end = TaskEnd {
         dbnum,
@@ -557,7 +559,7 @@ async fn data_half(
     frozen: &FrozenSource,
     file_path: &Path,
     extract_parent: Option<&Path>,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DataHalfReport> {
     let mut leaf = baseline_ingest::stream_frozen_into(
@@ -645,10 +647,10 @@ fn first_wins(
 async fn send_tree_index(
     dbnum: u32,
     elements: &[crate::store_ops::tree_idx::Element],
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
 ) -> anyhow::Result<Option<crate::store_ops::tree_idx::IngestIndex>> {
     let render_started = Instant::now();
-    let (statements, index) = match crate::store_ops::tree_idx::render_ingest(dbnum, elements) {
+    let (statements, index) = match crate::store_ops::tree_idx::ingest_statements(dbnum, elements) {
         Ok(rendered) => rendered,
         Err(reason) => {
             println!("[tree_idx] dbnum={dbnum} 入库时不写索引：{reason}；收尾之后由后台对账处理");
@@ -685,7 +687,7 @@ async fn model_half(
     dbnum: u32,
     db_type: &str,
     frozen: &FrozenSource,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
 ) -> ModelHalfReport {
     if mode == ModelHalf::Skip {
         return ModelHalfReport::skipped("调用方只要属性面（模型留给启动核对）".to_owned());
@@ -702,8 +704,9 @@ async fn model_half(
     if let Err(error) = increment.require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
-    let _release = ReleaseGenerationInput(dbnum);
-    match model_half_inner(dbnum, frozen, sender).await {
+    let result = model_half_inner(dbnum, frozen, sender).await;
+    crate::memory_accounting::stage(dbnum, "model_finished");
+    match result {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
     }
@@ -712,12 +715,17 @@ async fn model_half(
 /// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）
 /// 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
 /// 却要占到进程退出（7997 上元素缓存一项约 720 MB）。挂在 drop 上放：模型半边跑完时切片手里的 `Arc`
-struct ReleaseGenerationInput(u32);
+struct ReleaseGenerationInput(crate::model::source_inputs::GenerationInputKey);
 
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
-        let dbnum = self.0;
-        let forgotten = crate::model::source_inputs::forget_generation_input(dbnum);
+        let dbnum = self.0.0;
+        // 这里只清理可重算的布尔结果。其它任务正在使用的几何体仍由各自的 Arc 持有。
+        crate::memory_accounting::stage(dbnum, "before_csg_release");
+        e3d_model::csg::forget_memo();
+        crate::memory_accounting::stage(dbnum, "before_input_release");
+        let forgotten = crate::model::source_inputs::forget_frozen_input(&self.0);
+        crate::memory_accounting::stage(dbnum, "input_released");
         log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
     }
 }
@@ -725,13 +733,15 @@ impl Drop for ReleaseGenerationInput {
 async fn model_half_inner(
     dbnum: u32,
     frozen: &FrozenSource,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
 ) -> anyhow::Result<ModelHalfReport> {
     use crate::model::service::E3dModelService;
 
     let service = E3dModelService::from_frozen_source(frozen).await?;
     // 根从文件枚举（ADR-077 D6）：模型面开工不等属性面。
+    let _release = ReleaseGenerationInput(service.frozen_input_key(dbnum)?);
     let roots = service.initialization_roots(dbnum)?;
+    crate::memory_accounting::stage(dbnum, "roots_ready");
     // 模型增量类型限定是消费门：名单外的根照常存在、只是本进程不生成它（不算失败、不留回执）。
     let (admitted, withheld): (Vec<GenerationRoot>, Vec<GenerationRoot>) = roots
         .into_iter()
@@ -742,6 +752,7 @@ async fn model_half_inner(
             withheld.len()
         );
     }
+    drop(withheld);
     let nouns = admitted
         .iter()
         .map(|root| {
@@ -775,7 +786,7 @@ async fn model_half_inner(
         }
     };
     let root_strings = admitted
-        .iter()
+        .into_iter()
         .map(|root| root.root.to_pdms_str())
         .collect::<Vec<_>>();
     println!(
@@ -1218,19 +1229,9 @@ mod tests {
     /// 初始化用冻结源摘要当键，之后没人再取；不放就要占到进程退出，多库长驻按 dbnum 累加。
     #[test]
     fn the_model_half_forgets_its_generation_input_however_it_ends() {
-        let body = production()
-            .split_once("async fn model_half(")
-            .expect("model_half")
-            .1
-            .split_once("struct ReleaseGenerationInput(")
-            .expect("the release guard follows model_half").0;
-        let armed = body
-            .find("let _release = ReleaseGenerationInput(dbnum);")
-            .expect("model_half 在跑内层之前挂上放缓存的守卫");
-        let inner = body
-            .find("model_half_inner(dbnum, frozen, sender)")
-            .expect("runs the inner half");
-        assert!(armed < inner, "守卫要在内层开跑之前挂上，内层一被丢下就放");
+        let body = production().split_once("async fn model_half_inner(").unwrap().1;
+        let armed = body.find("let _release = ReleaseGenerationInput(service.frozen_input_key(dbnum)?);").unwrap();
+        assert!(armed < body.find("service.initialization_roots(dbnum)?").unwrap());
         let release = production()
             .split_once("impl Drop for ReleaseGenerationInput")
             .expect("the guard releases on drop")
@@ -1238,7 +1239,7 @@ mod tests {
             .split_once("\n}")
             .expect("impl ends").0;
         assert!(
-            release.contains("forget_generation_input(dbnum)"),
+            release.contains("forget_frozen_input(&self.0)"),
             "守卫 drop 时放掉本 dbnum 的生成输入缓存"
         );
         assert!(

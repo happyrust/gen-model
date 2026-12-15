@@ -18,7 +18,7 @@ pub const IDLE_RELEASE_SECONDS_ENV: &str = "AIOS_MODEL_IDLE_RELEASE_SECONDS";
 /// 缺省闲 30 秒就放。方案的验收线是「算完 60 秒内回到生成前的 1.15 倍以内」，留一半余量；
 pub const DEFAULT_IDLE_RELEASE_SECONDS: u64 = 30;
 
-/// 环境变量名：释放时 overlay 收到多少根。`0`（缺省）= 不动 overlay。
+/// 环境变量名：释放时 overlay 收到多少根。`0` = 不动 overlay，缺省 2000 根。
 pub const IDLE_OVERLAY_ROOTS_ENV: &str = "AIOS_MODEL_IDLE_OVERLAY_ROOTS";
 
 /// 多久看一眼。
@@ -32,12 +32,12 @@ fn idle_seconds_from(raw: Option<&str>) -> u64 {
         .unwrap_or(DEFAULT_IDLE_RELEASE_SECONDS)
 }
 
-/// 取值规则：没设、空白、认不出的值、`0` → 不动 overlay。
+/// 取值规则：没设、空白、认不出的值 → 2000 根，显式 `0` → 不动 overlay。
 fn idle_overlay_roots_from(raw: Option<&str>) -> usize {
     raw.map(str::trim)
         .filter(|raw| !raw.is_empty())
         .and_then(|raw| raw.parse::<usize>().ok())
-        .unwrap_or(0)
+        .unwrap_or(2000)
 }
 
 /// `(闲多少秒放, overlay 收到多少根)`。进程启动后读一次。
@@ -265,6 +265,7 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
     };
     return_freed_memory_to_system();
     let commit_after = commit_bytes();
+    crate::memory_accounting::stage(0,"idle_released");
     IdleRelease {
         at: chrono::Utc::now().to_rfc3339(),
         idle_ms: idle.as_millis() as u64,
@@ -321,10 +322,11 @@ mod tests {
         assert_eq!(IDLE_OVERLAY_ROOTS_ENV, "AIOS_MODEL_IDLE_OVERLAY_ROOTS");
         for unset in [None, Some(""), Some("  "), Some("soon"), Some("-5")] {
             assert_eq!(idle_seconds_from(unset), 30, "{unset:?}");
-            assert_eq!(idle_overlay_roots_from(unset), 0, "{unset:?}");
+            assert_eq!(idle_overlay_roots_from(unset), 2000, "{unset:?}");
         }
         assert_eq!(idle_seconds_from(Some("0")), 0, "0 = 不释放");
         assert_eq!(idle_seconds_from(Some(" 120 ")), 120);
+        assert_eq!(idle_overlay_roots_from(Some("0")), 0);
         assert_eq!(idle_overlay_roots_from(Some("4096")), 4096);
     }
 

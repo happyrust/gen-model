@@ -250,15 +250,14 @@ static CPU_POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
 /// 2MB（或 `RUST_MIN_STACK`）——仓内脚本都靠 `RUST_MIN_STACK=128MB` 兜底，发布包没有。与 tokio 运行时同取
 pub(crate) const GEOMETRY_THREAD_STACK: usize = 64 * 1024 * 1024;
 
-fn cpu_pool() -> &'static rayon::ThreadPool {
-    CPU_POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(geometry_gate().quota())
-            .stack_size(GEOMETRY_THREAD_STACK)
-            .thread_name(|index| format!("geometry-cpu-{index}"))
-            .build()
-            .expect("private geometry CPU pool")
-    })
+/// 冻结源的世界矩阵以 DbSet 身份为键保存在 Rayon 工作线程中。
+/// 让初始化独占这批线程的生命周期，普通增量继续复用常驻池。
+pub(crate) fn cpu_pool() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(geometry_gate().quota())
+        .stack_size(GEOMETRY_THREAD_STACK)
+        .thread_name(|index| format!("geometry-cpu-{index}"))
+        .build()
 }
 
 /// 几何 CPU 段的执行域（ADR-052 第 1、3 条 / specs/033 T006）。
@@ -269,9 +268,21 @@ where
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
     T: Send + 'static,
 {
+    run_gated_cpu_on(None, job).await
+}
+
+pub(crate) async fn run_gated_cpu_on<T, F>(
+    scoped: Option<&rayon::ThreadPool>,
+    job: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce() -> anyhow::Result<T> + Send + 'static,
+    T: Send + 'static,
+{
     let permit = geometry_gate().acquire().await;
     let (sender, receiver) = tokio::sync::oneshot::channel();
-    cpu_pool().spawn(move || {
+    let pool = scoped.unwrap_or_else(|| CPU_POOL.get_or_init(|| cpu_pool().expect("private geometry CPU pool")));
+    pool.spawn(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("geometry CPU segment panicked")));
         // 许可跟着 CPU 段走：在 worker 线程上归还，不留在等结果的 async 外壳里。

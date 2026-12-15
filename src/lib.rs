@@ -37,6 +37,8 @@ pub mod mbd;
 pub mod native_runtime;
 pub mod options;
 pub mod process_diagnostics;
+mod memory_accounting;
+pub use memory_accounting::DbnumResourceScope;
 pub mod query_service;
 pub mod room;
 pub mod runtime_lag;

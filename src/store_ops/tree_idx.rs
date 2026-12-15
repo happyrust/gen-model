@@ -779,7 +779,15 @@ pub(crate) fn ingest_enabled() -> bool {
     *ON.get_or_init(|| switch_is_on(std::env::var("AIOS_TREE_IDX_INGEST").ok().as_deref()))
 }
 
+#[cfg(test)]
 pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<String>, IngestIndex), &'static str> {
+    ingest_statements(dbnum, elements).map(|(sql, index)| (sql.collect(), index))
+}
+
+pub(crate) fn ingest_statements(
+    dbnum: u32,
+    elements: &[Element],
+) -> Result<(impl ExactSizeIterator<Item = String> + use<>, IngestIndex), &'static str> {
     if elements
         .iter()
         .any(|element| aios_e3d_record::refno_route::refno_dbnum(element.refno) != Some(dbnum))
@@ -793,27 +801,25 @@ pub(crate) fn render_ingest(dbnum: u32, elements: &[Element]) -> Result<(Vec<Str
     if !desired.extra_worlds.is_empty() {
         return Err("这个库有不止一个 WORL");
     }
-    let mut rows = desired.rows.iter().collect::<Vec<_>>();
-    rows.sort_by(|left, right| left.0.cmp(right.0));
-    let mut statements = Vec::with_capacity(rows.len() / WRITE_ROWS + 2);
-    statements.push(format!(
-        "BEGIN TRANSACTION; DELETE {} RETURN NONE; COMMIT TRANSACTION;",
-        library_range(dbnum)
-    ));
-    for chunk in rows.chunks(WRITE_ROWS) {
-        let values = chunk
-            .iter()
-            .map(|(path, row)| render_row(path, row))
+    let index = IngestIndex {
+        rows: desired.rows.len() as u64,
+        elements: elements.len(),
+        dangling: desired.dangling,
+    };
+    let mut rows = desired.rows.into_iter().collect::<Vec<_>>();
+    rows.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let chunks = rows.len().div_ceil(WRITE_ROWS);
+    let mut rows = rows.into_iter();
+    let statements = (0..chunks + 1).map(move |number| {
+        if number == 0 {
+            return format!("BEGIN TRANSACTION; DELETE {} RETURN NONE; COMMIT TRANSACTION;", library_range(dbnum));
+        }
+        let values = rows.by_ref().take(WRITE_ROWS)
+            .map(|(path, row)| render_row(&path, &row))
             .collect::<Vec<_>>().join(", ");
-        statements.push(format!(
-            "BEGIN TRANSACTION; INSERT INTO {TABLE} [{values}] ON DUPLICATE KEY UPDATE \
-             target = $input.target, noun = $input.noun RETURN NONE; COMMIT TRANSACTION;"
-        ));
-    }
-    Ok((
-        statements,
-        IngestIndex { rows: desired.rows.len() as u64, elements: elements.len(), dangling: desired.dangling, },
-    ))
+        format!("BEGIN TRANSACTION; INSERT INTO {TABLE} [{values}] ON DUPLICATE KEY UPDATE target = $input.target, noun = $input.noun RETURN NONE; COMMIT TRANSACTION;")
+    });
+    Ok((statements, index))
 }
 
 pub(crate) async fn wait_for_reconcile(dbnum: u32) {

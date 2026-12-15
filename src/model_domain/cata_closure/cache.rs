@@ -3,7 +3,7 @@
 //! 不是闭包结果：扩边规则（容器白名单 / 排除库 / owner 链 / 只收 CATA）仍由 `CataClosureResolver::resolve()`
 //! 按**本次** cfg 施加，四个调用点 cfg 的差别不会污染缓存。
 //! - 键 `(project, dbnum, refno)`；每库一份身份戳 [`CatalogueIdentity`]（文件指纹 + 目录会话号），
-//! S2 把它接进 `resolve()`；S4 用 `options.rs` 的 `cata_dependency_cache_max_entries / _max_bytes` 换掉 [`CacheLimits::default`]。
+//! AIOS_CATA_CACHE_MB 控制进程级目录缓存估算字节上限，0 禁用。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -46,10 +46,10 @@ impl CacheLimits {
 }
 
 impl Default for CacheLimits {
-    /// plan D8 / Q1（暂定，S4 接 `options.rs`）：三库闭包并集 ≈ 29,000 个元素、每行 SQL ≈ 1 KB，
-    /// 200,000 条 / 256 MiB 是「整份 AMS 目录 × 6」的量级。
+    /// AMS 交错初始化 50 库，4 MiB 预算相比原限额减少约 27 MiB 在用堆。
+    /// 条目大小按属性和关系估算，实际分配还包括容器余量和分配器开销。
     fn default() -> Self {
-        Self { max_entries: 200_000, max_bytes: 256 * 1024 * 1024, }
+        Self { max_entries: 200_000, max_bytes: 4 * 1024 * 1024, }
     }
 }
 
@@ -266,8 +266,20 @@ pub(crate) fn approx_bytes(parsed: &ParsedCataEle, att: &NamedAttrMap) -> usize 
     total
 }
 
+fn configured_limits(raw: Option<&str>) -> CacheLimits {
+    let mut limits = CacheLimits::default();
+    if let Some(mb) = raw.and_then(|s| s.trim().parse::<usize>().ok()) {
+        limits.max_bytes = mb.saturating_mul(1024 * 1024);
+    }
+    limits
+}
+
+static LIMITS: Lazy<CacheLimits> = Lazy::new(|| {
+    configured_limits(std::env::var("AIOS_CATA_CACHE_MB").ok().as_deref())
+});
+
 static CLOSURE_CACHE: Lazy<Mutex<ClosureCache>> =
-    Lazy::new(|| Mutex::new(ClosureCache::new(CacheLimits::default())));
+    Lazy::new(|| Mutex::new(ClosureCache::new(*LIMITS)));
 
 /// 全局那一份。锁内只做查表 / 写表，解析在锁外。
 pub(crate) fn closure_cache() -> MutexGuard<'static, ClosureCache> {
@@ -290,7 +302,7 @@ pub struct ClosureCacheHealth {
 /// 非阻塞读取目录闭包缓存体量；未初始化返回零值默认限额，持锁争用时返回 `None`。
 pub fn health_stats() -> Option<ClosureCacheHealth> {
     let Some(lock) = Lazy::get(&CLOSURE_CACHE) else {
-        let limits = CacheLimits::default();
+        let limits = *LIMITS;
         return Some(ClosureCacheHealth {
             max_entries: limits.max_entries,
             max_bytes: limits.max_bytes,
@@ -425,6 +437,17 @@ mod tests {
         assert!(cache.get("ams", 7002, refu(7002, 1)).is_some());
         cache.begin_catalogue("ams", 7002, &identity("7:7", 98));
         assert_eq!(cache.stats().retired, 5);
+    }
+
+    #[test]
+    fn configured_byte_limit_preserves_the_entry_ceiling() {
+        assert_eq!(configured_limits(None), CacheLimits::default());
+        assert_eq!(configured_limits(Some("-1")), CacheLimits::default());
+        assert!(!configured_limits(Some("0")).enabled());
+        assert_eq!(configured_limits(None).max_bytes, 4 * 1024 * 1024);
+        let limits = configured_limits(Some(" 256 "));
+        assert_eq!(limits.max_bytes, 256 * 1024 * 1024);
+        assert_eq!(limits.max_entries, CacheLimits::default().max_entries);
     }
 
     #[test]

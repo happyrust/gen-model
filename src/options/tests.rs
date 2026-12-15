@@ -1553,10 +1553,10 @@ fn a_count_limit_takes_a_valid_env_override_falls_back_to_config_then_to_the_def
     assert_eq!(effective_count_limit(Some("-1"), Some(20_000), 9), 20_000, "负数拼错了当没设");
     assert_eq!(effective_count_limit(Some("many"), Some(20_000), 9), 20_000, "非数字当没设");
     assert_eq!(effective_count_limit(Some(""), None, 9), 9);
-    assert_eq!(MODEL_OVERLAY_MAX_ROOTS_DEFAULT, 50_000);
-    assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT, 200_000);
+    assert_eq!(MODEL_OVERLAY_MAX_ROOTS_DEFAULT, 10_000);
+    assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT, 100_000);
     assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_DEFAULT, 50_000);
-    assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT, 0, "ADR-084 D3：先 0 不限落地，真机量过每窗重开代价再定");
+    assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT, 2);
     assert_eq!(MODEL_OVERLAY_MAX_ROOTS_ENV, "AIOS_MODEL_OVERLAY_MAX_ROOTS");
     assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV, "AIOS_MODEL_ELEMENT_CACHE_MAX_ENTRIES");
     assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_ENV, "AIOS_MDB_READ_CACHE_MAX_ENTRIES");
