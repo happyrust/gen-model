@@ -221,7 +221,11 @@ pub(crate) fn plant_ui_wasm_response(
                         std::fs::metadata(&br_path).and_then(|meta| meta.modified()),
                         wasm_meta.modified(),
                     ) {
-                        (Ok(br_time), Ok(wasm_time)) => br_time >= wasm_time,
+                        // brotli 复制源 mtime 时只保留整秒，按秒比较避免把同次构建的 .br 误判为过期。
+                        (Ok(br_time), Ok(wasm_time)) => {
+                            let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                            secs(br_time) >= secs(wasm_time)
+                        }
                         _ => false,
                     };
                     if fresh {
