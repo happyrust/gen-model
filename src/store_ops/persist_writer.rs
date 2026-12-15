@@ -16,7 +16,8 @@ use surrealdb::{Surreal, engine::any::Any};
 use crate::sul_db_link::{LinkHandle, LinkLost};
 
 /// 属性 lane 的有界队列容量：解析最多领先写者这么多笔事务。
-pub(crate) const QUEUE_CAPACITY: usize = 100;
+pub(crate) const QUEUE_CAPACITY: usize = 8;
+pub(crate) use super::write_budget::{queued_bytes, queue_stats};
 /// 模型 lane 的有界队列深度（按片计）：一片在库里写、一片渲好等着、生成侧在攒第三片（ADR-077 D9）。
 pub(crate) const MODEL_LANE_DEPTH: usize = 2;
 
@@ -70,6 +71,41 @@ impl WriteJob {
         self
     }
 }
+
+/// 许可只跟随通道中的事务，公开的 WriteJob 仍可独立构造和比较。
+#[derive(Debug)]
+pub(crate) struct QueuedJob {
+    job: WriteJob,
+    _charge: super::write_budget::Charge,
+}
+
+impl std::borrow::Borrow<WriteJob> for QueuedJob {
+    fn borrow(&self) -> &WriteJob { &self.job }
+}
+
+#[derive(Clone)]
+pub(crate) struct LaneSender(flume::Sender<QueuedJob>);
+
+impl LaneSender {
+    pub(crate) fn channel(capacity: usize) -> (Self, flume::Receiver<QueuedJob>) {
+        let (sender, receiver) = flume::bounded(capacity.max(1));
+        (Self(sender), receiver)
+    }
+
+    pub(crate) fn is_disconnected(&self) -> bool { self.0.is_disconnected() }
+
+    pub(crate) async fn send_async(&self, job: WriteJob) -> Result<(), flume::SendError<WriteJob>> {
+        let charge = super::write_budget::Charge::reserve(job.sql.capacity()).await;
+        self.0.send_async(QueuedJob { job, _charge: charge }).await
+            .map_err(|error| flume::SendError(error.0.job))
+    }
+
+    /// 仅由 spawn_blocking 中的同步解析器调用。
+    pub(crate) fn send(&self, job: WriteJob) -> Result<(), flume::SendError<WriteJob>> {
+        futures::executor::block_on(self.send_async(job))
+    }
+}
+
 
 /// 第一笔失败之后怎么办。两档都**照常把队列排空**，区别只在还发不发库。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,7 +297,7 @@ where
 /// 库由调用方给（测试对一次性 `mem://` 实例用）。过去还有一个取本进程 `SUL_DB` 的包装，
 pub(crate) fn spawn_writer_on(
     db: Surreal<Any>,
-    receiver: flume::Receiver<WriteJob>,
+    receiver: flume::Receiver<impl std::borrow::Borrow<WriteJob> + Send + Sync + 'static>,
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
@@ -278,7 +314,7 @@ pub(crate) fn spawn_writer_on(
 /// [`spawn_writer_on`] 的本体，「发一笔」由调用方给：测试注入永不返回的 future，模拟请求挂在断了的连接上。
 fn spawn_writer_with<S, F>(
     send: S,
-    receiver: flume::Receiver<WriteJob>,
+    receiver: flume::Receiver<impl std::borrow::Borrow<WriteJob> + Send + Sync + 'static>,
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
@@ -313,7 +349,8 @@ where
                 continue;
             }
             let _busy = crate::bench_probe::span(probe_execute);
-            match execute_job(&send, &job, context, &link, &mut outcome).await {
+            let job: &WriteJob = std::borrow::Borrow::borrow(&job);
+            match execute_job(&send, job, context, &link, &mut outcome).await {
                 Ok(()) => {
                     outcome.transactions += 1;
                     outcome.bytes += job.sql.len();
@@ -348,15 +385,15 @@ fn lane_probe_steps(context: &'static str) -> (&'static str, &'static str) {
 }
 
 /// 库连接断了：记一笔失败、记下这次断开，队里已有的非阻塞取出计入 `abandoned`。调用方随即结束写者，
-fn give_up(outcome: &mut WriterOutcome, receiver: &flume::Receiver<WriteJob>, context: &str, lost: LinkLost) {
+fn give_up<J>(outcome: &mut WriterOutcome, receiver: &flume::Receiver<J>, context: &str, lost: LinkLost) {
     outcome.record(context, anyhow::Error::new(lost.clone()));
     outcome.link_lost = Some(lost);
     outcome.abandoned += receiver.drain().count();
 }
 
 /// 收尾写入管线：先关闭 sender、等写者把队列排空，再把账交出去。
-pub(crate) async fn drain_writer(
-    sender: flume::Sender<WriteJob>,
+pub(crate) async fn drain_writer<J>(
+    sender: flume::Sender<J>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
 ) -> WriterOutcome {
     drop(sender);
@@ -373,7 +410,7 @@ pub(crate) async fn drain_writer(
 /// 一条写入 lane：一条有界 channel + 一个单写者。属性 / 模型各一条，不同 lane 并发、同 lane 串行。
 pub struct Lane {
     name: &'static str,
-    sender: Option<flume::Sender<WriteJob>>,
+    sender: Option<LaneSender>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
     written_units: Arc<AtomicU64>,
     written_dependency: Arc<AtomicU64>,
@@ -388,7 +425,7 @@ impl Lane {
         on_error: OnWriteError,
         link: LinkHandle,
     ) -> Self {
-        let (sender, receiver) = flume::bounded::<WriteJob>(capacity.max(1));
+        let (sender, receiver) = LaneSender::channel(capacity);
         let written_units = Arc::new(AtomicU64::new(0));
         let written_dependency = Arc::new(AtomicU64::new(0));
         Self {
@@ -417,7 +454,7 @@ impl Lane {
     pub(crate) fn written_dependency(&self) -> Arc<AtomicU64> { self.written_dependency.clone() }
 
     /// 给生产者的那一头。`drain` 之后再调是编程错误。
-    pub(crate) fn sender(&self) -> flume::Sender<WriteJob> {
+    pub(crate) fn sender(&self) -> LaneSender {
         self.sender
             .clone()
             .expect("a persist lane hands out senders only before it is drained")
@@ -426,7 +463,7 @@ impl Lane {
     /// 关掉自己那一份 sender、等写者排空、交账。生产者手里 clone 出去的 sender 也得先掉，
     pub(crate) async fn drain(mut self) -> WriterOutcome {
         let sender = self.sender.take().expect("a persist lane is drained exactly once");
-        let outcome = drain_writer(sender, self.writer).await;
+        let outcome = drain_writer(sender.0, self.writer).await;
         log::info!("{}", outcome.summary(self.name));
         outcome
     }

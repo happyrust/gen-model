@@ -202,6 +202,8 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
 
 /// `(working set, private commit)` in bytes; zeros where the platform query is not wired.
 pub fn process_memory() -> (usize, usize) {
+    #[cfg(any(target_os="macos",target_os="linux"))]
+    {let m=crate::memory_accounting::native_memory(); return (m.rss,m.private);}
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
@@ -212,6 +214,7 @@ pub fn process_memory() -> (usize, usize) {
             return (counters.WorkingSetSize, counters.PagefileUsage);
         }
     }
+    #[cfg(not(any(target_os="macos",target_os="linux")))]
     (0, 0)
 }
 
@@ -234,6 +237,9 @@ fn system_memory() -> (u64, u64, u64) {
 fn render_crash_note(line: &mut NoteLine, kind: &str, extra: std::fmt::Arguments<'_>) {
     use std::fmt::Write as _;
     let (word0, word1) = CURRENT_ROOT.try_with(|root| root.get()).unwrap_or((0, 0));
+    #[cfg(target_os="linux")]
+    let (working_set, commit) = (0usize,0usize);
+    #[cfg(not(target_os="linux"))]
     let (working_set, commit) = process_memory();
     let (sys_commit_limit, sys_commit_free, sys_phys_free) = system_memory();
     let unix_ms = std::time::SystemTime::now()

@@ -1006,6 +1006,30 @@ pub fn generation_input_cache_footprint() -> Vec<GenerationInputFootprint> {
     out
 }
 
+type ReleasedInput = (u32, std::sync::Weak<DbSet>, std::sync::Weak<SourceIndex>, std::time::Instant);
+static RELEASED_INPUTS: std::sync::Mutex<std::collections::VecDeque<ReleasedInput>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+pub(crate) fn forget_frozen_input(key: &GenerationInputKey) -> usize {
+    let Some(cache) = GENERATION_INPUT_CACHE.get() else { return 0 };
+    let removed = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.remove(key);
+    let Some((input, _)) = removed else { return 0 };
+    let released = (key.0, Arc::downgrade(&input.set), Arc::downgrade(&input.index), std::time::Instant::now());
+    drop(input);
+    let mut recent = RELEASED_INPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if recent.len() == 32 { recent.pop_front(); }
+    recent.push_back(released);
+    1
+}
+
+pub(crate) fn input_liveness() -> serde_json::Value {
+    let recent = RELEASED_INPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    serde_json::Value::Array(recent.iter().filter_map(|(dbnum, set, index, time)| {
+        let (a, b) = (set.strong_count(), index.strong_count());
+        (a + b > 0).then(|| serde_json::json!({"dbnum":dbnum,"dbset_refs":a,"index_refs":b,"age_ms":time.elapsed().as_millis()}))
+    }).collect())
+}
+
 pub(crate) fn forget_generation_input(dbnum: u32) -> usize {
     let Some(cache) = GENERATION_INPUT_CACHE.get() else {
         return 0;

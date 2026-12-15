@@ -289,6 +289,7 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
     let mut ran = 0usize;
     loop {
         while !exclusive_in_flight && in_flight.len() < slots {
+            if !crate::memory_accounting::may_dispatch() { break; }
             match increment.next_dispatch(in_flight.is_empty(), |batch| {
                 batch_needs_exclusive_lane(&batch.db_type, batch.start_sesno)
             }) {
@@ -447,6 +448,7 @@ pub(crate) async fn run_one_batch(
     registry: &'static TaskRegistry,
     mut job: FrozenBatch,
 ) {
+    let _memory = crate::memory_accounting::DbnumResourceScope::start(job.dbnum);
     let task_id = job.task_id.clone();
     let started = std::time::Instant::now();
     println!(

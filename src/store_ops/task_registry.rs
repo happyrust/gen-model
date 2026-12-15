@@ -1145,6 +1145,13 @@ impl TaskRegistry {
         }
     }
 
+    pub(crate) fn retained_batch_units(&self) -> usize {
+        self.entries().values()
+            .filter(|entry| entry.kind == TASK_KIND_DATA_BATCH && entry.state.is_terminal())
+            .filter_map(|entry| entry.result.as_ref()?.get("units")?.as_array())
+            .map(Vec::len).sum()
+    }
+
     pub fn get(&self, task_id: &str) -> Option<TaskEntry> { self.entries().get(task_id).cloned() }
 
     /// 有没有数据批次任务正在跑（任一库）。

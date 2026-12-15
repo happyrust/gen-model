@@ -37,7 +37,7 @@ fn idle_overlay_roots_from(raw: Option<&str>) -> usize {
     raw.map(str::trim)
         .filter(|raw| !raw.is_empty())
         .and_then(|raw| raw.parse::<usize>().ok())
-        .unwrap_or(0)
+        .unwrap_or(2000)
 }
 
 /// `(闲多少秒放, overlay 收到多少根)`。进程启动后读一次。
@@ -265,6 +265,7 @@ fn release(idle: Duration, peak_commit: usize, overlay_roots: usize) -> IdleRele
     };
     return_freed_memory_to_system();
     let commit_after = commit_bytes();
+    crate::memory_accounting::stage(0,"idle_released");
     IdleRelease {
         at: chrono::Utc::now().to_rfc3339(),
         idle_ms: idle.as_millis() as u64,
@@ -321,10 +322,11 @@ mod tests {
         assert_eq!(IDLE_OVERLAY_ROOTS_ENV, "AIOS_MODEL_IDLE_OVERLAY_ROOTS");
         for unset in [None, Some(""), Some("  "), Some("soon"), Some("-5")] {
             assert_eq!(idle_seconds_from(unset), 30, "{unset:?}");
-            assert_eq!(idle_overlay_roots_from(unset), 0, "{unset:?}");
+            assert_eq!(idle_overlay_roots_from(unset), 2000, "{unset:?}");
         }
         assert_eq!(idle_seconds_from(Some("0")), 0, "0 = 不释放");
         assert_eq!(idle_seconds_from(Some(" 120 ")), 120);
+        assert_eq!(idle_overlay_roots_from(Some("0")), 0);
         assert_eq!(idle_overlay_roots_from(Some("4096")), 4096);
     }
 

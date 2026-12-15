@@ -145,18 +145,20 @@ pub struct DbOptionExt {
     /// 一片内存批最多携带多少个已生成元素。详见 [`model_memory_slice_elements`]。
     #[serde(default)]
     pub model_memory_slice_elements: Option<usize>,
-    /// 进程内模型投影 overlay 最多常驻多少个根（没写 = 50,000；0 = 不限）。详见 [`model_overlay_max_roots`]。
+    /// 进程内模型投影 overlay 最多常驻多少个根（没写 = 10,000；0 = 不限）。详见 [`model_overlay_max_roots`]。
     #[serde(default)]
     pub model_overlay_max_roots: Option<usize>,
-    /// 生成用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 200,000；0 = 不限）。详见 [`model_element_cache_max_entries`]。
+    /// 生成用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 100,000；0 = 不限）。详见 [`model_element_cache_max_entries`]。
     #[serde(default)]
     pub model_element_cache_max_entries: Option<usize>,
     /// 共享读视图与版本检查用 `DbSet` 池级元素缓存最多装多少个元素（没写 = 50,000；0 = 不限）。详见 [`mdb_read_cache_max_entries`]。
     #[serde(default)]
     pub mdb_read_cache_max_entries: Option<usize>,
-    /// 生成输入缓存最多同时留多少个库的 `GenerationInput`（没写 = 0 = 不限）。详见 [`model_generation_input_max_dbnums`]。
+    /// 生成输入缓存最多同时留多少个库的 `GenerationInput`（没写 = 2，0 = 不限）。详见 [`model_generation_input_max_dbnums`]。
     #[serde(default)]
     pub model_generation_input_max_dbnums: Option<usize>,
+    pub model_root_set_cache_max_dbnums: Option<usize>,
+    pub model_root_set_cache_max_mb: Option<usize>,
     /// 历史快照（`POST /model/history/generate` 造的 `Historical(*)` 作用域）最多同时留几格（没写 = 16；0 = 不限）。详见 [`model_historical_snapshots_max`]。
     #[serde(default)]
     pub model_historical_snapshots_max: Option<usize>,
@@ -522,6 +524,8 @@ impl From<DbOption> for DbOptionExt {
             model_element_cache_max_entries: None,
             mdb_read_cache_max_entries: None,
             model_generation_input_max_dbnums: None,
+            model_root_set_cache_max_dbnums: None,
+            model_root_set_cache_max_mb: None,
             model_historical_snapshots_max: None,
             model_whole_library_retry_limit: None,
             model_history_realtime_concurrency: None,
@@ -645,6 +649,8 @@ struct DbOptionExtFields {
     mdb_read_cache_max_entries: Option<usize>,
     #[serde(default)]
     model_generation_input_max_dbnums: Option<usize>,
+    model_root_set_cache_max_dbnums: Option<usize>,
+    model_root_set_cache_max_mb: Option<usize>,
     #[serde(default)]
     model_historical_snapshots_max: Option<usize>,
     #[serde(default)]
@@ -945,6 +951,8 @@ pub fn get_db_option_ext() -> DbOptionExt {
         model_element_cache_max_entries: ext.model_element_cache_max_entries,
         mdb_read_cache_max_entries: ext.mdb_read_cache_max_entries,
         model_generation_input_max_dbnums: ext.model_generation_input_max_dbnums,
+        model_root_set_cache_max_dbnums: ext.model_root_set_cache_max_dbnums,
+        model_root_set_cache_max_mb: ext.model_root_set_cache_max_mb,
         model_historical_snapshots_max: ext.model_historical_snapshots_max,
         model_whole_library_retry_limit: ext.model_whole_library_retry_limit,
         model_history_realtime_concurrency: ext.model_history_realtime_concurrency,
@@ -1053,18 +1061,16 @@ pub const MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV: &str = "AIOS_MODEL_HISTORICAL_SNAP
 
 /// [`model_overlay_max_roots`] 没写时的默认值（ADR-082 D5，2026-09-20 mem 档实测定的）：
 /// 4 库 7,743 根 / 59,929 条记录量 106.5 MB ≈ **13.8 KB / 根**（7997 单库 6,772 根 94.2 MB），
-/// 50,000 根 ≈ 0.7 GB——整套 AMS 样例 MDB 装得下六遍、生产「AMS 全量 12 万根」量级下把常驻压到四成。
-pub const MODEL_OVERLAY_MAX_ROOTS_DEFAULT: usize = 50_000;
+/// 按样例估算，10,000 根约 138 MB。
+pub const MODEL_OVERLAY_MAX_ROOTS_DEFAULT: usize = 10_000;
 /// [`model_element_cache_max_entries`] 没写时的默认值（ADR-082 D5，同一次实测）：
 /// 每份 `DbSet` **3.6–4.7 KB / 元素**（7997 176,982 条 643.8 MB、1112 30,967 条 121.8 MB、8000 11,674 条 54.9 MB），
-/// 200,000 条 ≈ 0.7–0.95 GB / 库；样例里最大的 7997 整库一遍只装到 177k，默认值下一遍生成不会清一次，
-pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT: usize = 200_000;
+/// 默认每份 100,000 条，约 360–470 MB。
+pub const MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT: usize = 100_000;
 /// [`mdb_read_cache_max_entries`] 没写时的默认值：50,000 条，防止共享读视图与版本检查缓存无界膨胀。
 pub const MDB_READ_CACHE_MAX_ENTRIES_DEFAULT: usize = 50_000;
-/// [`model_generation_input_max_dbnums`] 没写时的默认值：**0 = 不限**（ADR-084 D3，2026-09-22）。
-/// 与 ADR-082 D5 同一条路——先只加能力、行为一个字不变，真机量过「每窗重开一份 `GenerationInput` 的代价」
-/// （两库交替窗 × 上限 1）再定数字；候选 2–4（一个长驻实例通常同时活跃的 DESI 库数）。
-pub const MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT: usize = 0;
+/// 默认两个活跃库，显式 0 仍表示不限。
+pub const MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT: usize = 2;
 /// [`model_historical_snapshots_max`] 没写时的默认值（内存控制计划 P4 / D4，2026-09-22）：一次分析开几个时点对照，
 /// 十几格够用；每格是一个单元子树的完整投影（一根到一库不等），此前无界、`/health` 也看不见。
 pub const MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT: usize = 16;
@@ -2825,4 +2831,11 @@ mod tests;
 pub fn data_tx_limits() -> aios_increment::tx_limits::DataTxLimits {
     let (max_bytes, max_write_rows, elements) = data_tx_limits_config();
     aios_increment::tx_limits::DataTxLimits::from_config(max_bytes, max_write_rows, elements)
+}
+
+/// 启动时首次访问固定。任一为零时关闭内存根集缓存。
+pub(crate) fn root_cache_limits() -> (usize, usize) {
+    let ext = load_ext_fields();
+    (ext.model_root_set_cache_max_dbnums.unwrap_or(2),
+     ext.model_root_set_cache_max_mb.unwrap_or(64).saturating_mul(1024 * 1024))
 }

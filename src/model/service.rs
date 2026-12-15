@@ -929,7 +929,7 @@ impl E3dModelService {
         loop {
             // Top the pool back up: a worker that found the budget spent
             // returned its permit rather than sit on it, so it has to be
-            let wanted = crate::store_ops::concurrency::resident_workers(queue.claimable());
+            let wanted = crate::memory_accounting::workers(crate::store_ops::concurrency::resident_workers(queue.claimable()));
             while workers.len() < wanted {
                 workers.push(spawn_generation_worker(
                     input.set.clone(),
@@ -1641,6 +1641,10 @@ impl E3dModelService {
         Ok(report)
     }
 
+    pub(crate) fn frozen_input_key(&self, dbnum: u32) -> anyhow::Result<crate::model::source_inputs::GenerationInputKey> {
+        Ok((dbnum, self.source_session(self.pin(dbnum)?)?, input_cache::generation_input_identity(self, dbnum)))
+    }
+
     /// 初始化（ADR-077 D6）的交付单元根：**从文件枚举**，一行库都不读。
     /// 与 `model_dbnum_ensure::capture_snapshot` 同一条路（`enumerate_generation_roots` 从文件顶层
     pub(crate) fn initialization_roots(
@@ -1650,6 +1654,7 @@ impl E3dModelService {
         let pin = self.pin(dbnum)?;
         let source_sesno = self.source_session(pin)?;
         let input = generation_input(self, dbnum, source_sesno)?;
+        crate::memory_accounting::stage(dbnum,"input_ready");
         let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
         let roots = crate::model_domain::generation_root::enumerate_generation_roots(
             &input.set,
@@ -1658,13 +1663,13 @@ impl E3dModelService {
         )?;
         // init 枚举出的根集顺手写进窗口规划的根集缓存——首个数据窗 `roots_S` 直接命中，
         // 不再为这个库冷枚举一遍（键：文件+sesno+口径+索引形状，同一份输入才命中）。
-        crate::model::root_set_cache::remember_root_set(
+        crate::model::root_set_cache::persist_initial_roots(
             dbnum,
             std::path::Path::new(&pin.file),
             source_sesno,
             &unit_types,
             input.index.as_ref(),
-            std::sync::Arc::new(roots.clone()),
+            &roots,
         );
         let mut roots = roots;
         // 共享遍历本就唯一；留这道护栏，畸形成员图不至于让任务总数与真正生成的集合对不上。
