@@ -446,6 +446,38 @@ pub fn render_item_transactions_with_limits(
     mode: WriteMode,
     limits: DataTxLimits,
 ) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
+    // 成员的 pe.deleted / pe.noun 与 pe_owner 决定房间构件数：每笔事务在 COMMIT 前带一次房间归属版本号 +1，
+    // 与数据同事务作废构件数缓存。执行口的写行估算（`statement_check::estimate_write_rows`）把这条 UPSERT 算作
+    // 一行，所以它的一行与字节都预先从上限里扣出。
+    let bump = crate::spatial::member_epoch::render_room_member_epoch_bump();
+    let inner = DataTxLimits {
+        max_bytes: limits.max_bytes.saturating_sub(bump.len() + 1),
+        max_write_rows: limits.max_write_rows.saturating_sub(1),
+        ..limits
+    };
+    let (mut transactions, mut report) = render_unbumped_transactions(items, dbnum, mode, inner)?;
+    for tx in &mut transactions {
+        *tx = with_member_epoch_bump(tx, &bump);
+        report.max_transaction_bytes = report.max_transaction_bytes.max(tx.len());
+    }
+    Ok((transactions, report))
+}
+
+const TX_COMMIT_TAIL: &str = "\nCOMMIT TRANSACTION;";
+
+fn with_member_epoch_bump(tx: &str, bump: &str) -> String {
+    match tx.strip_suffix(TX_COMMIT_TAIL) {
+        Some(body) => format!("{body}\n{bump}{TX_COMMIT_TAIL}"),
+        None => format!("{tx}\n{bump}"),
+    }
+}
+
+fn render_unbumped_transactions(
+    items: &[BatchItem],
+    dbnum: i32,
+    mode: WriteMode,
+    limits: DataTxLimits,
+) -> anyhow::Result<(Vec<String>, ElementBatchReport)> {
     let mut transactions = Vec::new();
     let mut report = ElementBatchReport::default();
 
@@ -1100,7 +1132,8 @@ mod tests {
             .iter()
             .map(|tx| owner_edges_in(tx, cate).map_or(0, |edges| edges.matches("{ id: ").count()))
             .collect();
-        assert_eq!(per_tx, vec![0, 4_998, 5_000, 922, 0]);
+        // 每笔为房间归属版本号 +1 留一行：头块 4,997 条边，续块每笔 4,999 条。
+        assert_eq!(per_tx, vec![0, 4_997, 4_999, 924, 0]);
 
         assert_eq!(owner_edges_across(&txs, cate), whole.owner_edges.join(","));
         let own_row = format!("\"id\": pe:{cate}");
@@ -1118,8 +1151,8 @@ mod tests {
         for tx in &txs[2..4] {
             assert_eq!(
                 tx.matches(';').count(),
-                3,
-                "BEGIN、一条 INSERT RELATION、COMMIT"
+                4,
+                "BEGIN、一条 INSERT RELATION、房间归属版本号 +1、COMMIT"
             );
             assert!(tx.contains(OWNER_EDGE_INSERT_HEAD));
         }
@@ -1153,8 +1186,10 @@ mod tests {
             let own_rows = aios_increment::pe_batch::measure(DBNUM as u32, &own.ids, &own.sql).unwrap().rows;
             let (txs, report) = render_item_transactions_with_limits(&items, DBNUM, mode, limits).unwrap();
             assert_within(&txs, limits);
-            assert_eq!(txs.len(), 3, "{mode:?}");
-            assert_eq!(report.transactions, 3);
+            // 每笔留一行给版本号 +1；Replace 的头块多了删除行、装的边更少，余下的边溢出成第四笔。
+            let expected = if mode == WriteMode::Replace { 4 } else { 3 };
+            assert_eq!(txs.len(), expected, "{mode:?}");
+            assert_eq!(report.transactions, expected);
             assert_eq!(report.elements, 1);
             assert_eq!(report.split_elements.len(), 1);
             assert_eq!(owner_edges_across(&txs, owner), whole.owner_edges.join(","));
@@ -1162,10 +1197,10 @@ mod tests {
             assert!(txs[0].contains(own.sql.trim_end()), "{mode:?}\n{}", txs[0]);
             let in_head =
                 owner_edges_in(&txs[0], owner).map_or(0, |edges| edges.matches("{ id: ").count());
-            assert_eq!(in_head as u64, limits.max_write_rows - own_rows, "{mode:?}");
+            assert_eq!(in_head as u64, limits.max_write_rows - 1 - own_rows, "{mode:?}：留一行给版本号 +1");
             head_edges.push(in_head);
             for tx in &txs[1..] {
-                assert_eq!(tx.matches(';').count(), 3, "{mode:?}\n{tx}");
+                assert_eq!(tx.matches(';').count(), 4, "{mode:?}：BEGIN、INSERT RELATION、版本号 +1、COMMIT\n{tx}");
                 assert!(!tx.contains("DELETE"), "{mode:?}：续块不删\n{tx}");
                 assert!(owner_edges_in(tx, owner).is_some());
             }
@@ -1185,7 +1220,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(head_edges[0], 8);
+        assert_eq!(head_edges[0], 7);
         assert!(head_edges[1] < head_edges[0], "{head_edges:?}");
         let changes = vec![
             change(
@@ -1261,7 +1296,8 @@ mod tests {
         let text = format!("{error:#}");
         assert!(
             text.contains("single element 24384_9 exceeds the data transaction limits")
-                && text.contains("2 write rows > 1"),
+                // 上限里已扣掉版本号 +1 那一行，数据可用的是 0 行。
+                && text.contains("2 write rows > 0"),
             "{text}"
         );
         assert!(!text.contains("statistics"), "{text}");

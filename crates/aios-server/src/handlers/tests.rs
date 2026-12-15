@@ -322,6 +322,88 @@ fn plant_ui_web_bundle_contains_bootstrap_and_runtime_assets() {
 }
 
 #[test]
+fn plant_ui_wasm_accept_encoding_brotli_parsing() {
+    let headers = |value: Option<&str>| {
+        let mut map = axum::http::HeaderMap::new();
+        if let Some(value) = value {
+            map.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    };
+    assert!(accepts_brotli(&headers(Some("gzip, deflate, br, zstd"))));
+    assert!(accepts_brotli(&headers(Some("gzip;q=1.0, BR;q=0.5"))));
+    assert!(!accepts_brotli(&headers(None)));
+    assert!(!accepts_brotli(&headers(Some("gzip"))));
+    assert!(!accepts_brotli(&headers(Some("gzip, br;q=0"))));
+    assert!(!accepts_brotli(&headers(Some("gzip, br;q=0.000"))));
+    assert!(!accepts_brotli(&headers(Some("brotli"))));
+}
+
+async fn plant_ui_wasm_parts(
+    response: axum::response::Response,
+) -> (Option<String>, Option<String>, Option<String>, Vec<u8>) {
+    let headers = response.headers().clone();
+    let get = |name| headers.get(name).map(|v: &HeaderValue| v.to_str().unwrap().to_string());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec();
+    (get(header::CONTENT_ENCODING), get(header::VARY), get(header::CONTENT_TYPE), body)
+}
+
+#[tokio::test]
+async fn plant_ui_wasm_embedded_brotli_only_when_accepted() {
+    let raw = embedded_web_asset(PLANT_UI_WASM_PATH).unwrap().bytes;
+    let (encoding, vary, content_type, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(None, true)).await;
+    assert_eq!(encoding.as_deref(), Some("br"));
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(content_type.as_deref(), Some("application/wasm"));
+    assert_eq!(body, PLANT_UI_WASM_BR);
+
+    let (encoding, vary, content_type, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(None, false)).await;
+    assert_eq!(encoding, None);
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(content_type.as_deref(), Some("application/wasm"));
+    assert_eq!(body, raw);
+}
+
+#[tokio::test]
+async fn plant_ui_wasm_disk_brotli_must_not_be_older_than_disk_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = dir.path().join("rs-plant_bg.wasm");
+    let br = dir.path().join("rs-plant_bg.wasm.br");
+    std::fs::write(&wasm, b"disk-raw").unwrap();
+    std::fs::write(&br, b"disk-br").unwrap();
+    let wasm_time = std::fs::metadata(&wasm).unwrap().modified().unwrap();
+    let set_br_time = |time| {
+        std::fs::OpenOptions::new().write(true).open(&br).unwrap().set_modified(time).unwrap();
+    };
+
+    set_br_time(wasm_time - Duration::from_secs(60));
+    let (encoding, vary, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding, None, "旧的磁盘 .br 不得配新的磁盘 .wasm");
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(body, b"disk-raw");
+
+    set_br_time(wasm_time + Duration::from_secs(60));
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding.as_deref(), Some("br"));
+    assert_eq!(body, b"disk-br");
+
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), false)).await;
+    assert_eq!(encoding, None);
+    assert_eq!(body, b"disk-raw");
+
+    std::fs::remove_file(&br).unwrap();
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding, None, "磁盘缺 .br 时不得回落到内嵌 br");
+    assert_eq!(body, b"disk-raw");
+}
+
+#[test]
 fn disk_served_virtual_hole_assets_get_executable_mime_types() {
     // 浏览器拒收 application/octet-stream 的 module Worker 脚本与 instantiateStreaming 的
     for path in [

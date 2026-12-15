@@ -1,0 +1,324 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="drawio" version="26.0.0">
+  <diagram id="overview" name="① 总流程">
+    <mxGraphModel dx="1400" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1760" pageHeight="1320" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <mxCell id="title" value="gen-model 当前增量更新总流程（2026-11-24）" style="text;html=1;fontSize=22;fontStyle=1;align=left;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="16" width="900" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="sub" value="对照现行代码，不沿用 2026-07-27 那张审核图。稳态只有一条路：发现保存 → 按库入队 → 一个库一个任务先写属性、再生成受影响模型 → 本批写入 RocksDB 并盖上模型水位，任务才结束。" style="text;html=1;fontSize=13;align=left;verticalAlign=top;fontColor=#333333;" vertex="1" parent="1">
+          <mxGeometry x="40" y="48" width="1680" height="40" as="geometry" />
+        </mxCell>
+
+        <mxCell id="band1" value="" style="rounded=0;fillColor=#fff4e6;strokeColor=#d79b00;dashed=1;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="100" width="1680" height="200" as="geometry" />
+        </mxCell>
+        <mxCell id="band1l" value="① 发现这次保存" style="text;html=1;fontSize=14;fontStyle=1;align=left;fontColor=#b86e00;" vertex="1" parent="1">
+          <mxGeometry x="56" y="108" width="220" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="a1" value="设计人员在 E3D 里改完并保存&#xa;SAVEWORK 把新会话写进库文件&#xa;会话号只增不减" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="56" y="144" width="280" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="a2" value="文件监听，启动后一直开着&#xa;原生事件：亚秒级&#xa;轮询兜底：默认 30 秒&#xa;周期对账：漏掉的事件再扫一遍&#xa;sync_live 开关已退役" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="360" y="144" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="a3" value="启动第一遍扫描&#xa;文件最新会话 vs 已入库水位&#xa;有缺口就入队&#xa;未声明要自动跑的库只入队、先不消费" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="684" y="144" width="300" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="a4" value="人工立刻扫&#xa;POST /api/v1/update/preview 只看、不推进水位&#xa;POST /api/v1/update/execute 马上入队&#xa;顺带补排停着的模型、核对目录与生成器" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="1008" y="144" width="340" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="a5" value="自己补跑&#xa;上次死在写库中途：退回原窗口重来&#xa;属性已新、模型还旧：只补模型&#xa;不另开一条旁路" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="1372" y="144" width="320" height="130" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e12" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d79b00;" edge="1" parent="1" source="a1" target="q">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e22" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d79b00;" edge="1" parent="1" source="a2" target="q">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e32" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d79b00;" edge="1" parent="1" source="a3" target="q">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e42" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d79b00;" edge="1" parent="1" source="a4" target="q">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e52" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d79b00;" edge="1" parent="1" source="a5" target="q">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="band2" value="" style="rounded=0;fillColor=#eef4fb;strokeColor=#6c8ebf;dashed=1;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="340" width="1680" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="band2l" value="② 进同一个队列" style="text;html=1;fontSize=14;fontStyle=1;align=left;fontColor=#3d6a9a;" vertex="1" parent="1">
+          <mxGeometry x="56" y="348" width="220" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="q" value="唯一消费者：批次 worker&#xa;同一个库严格一个接一个，不重叠&#xa;文件事件和人工执行排进同一条队列" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=13;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="56" y="380" width="420" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="i1" value="常规增量&#xa;ApplyWindow&#xa;属性窗口 S→T，接着做模型" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="520" y="380" width="340" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="i2" value="整库重建&#xa;Reinitialize&#xa;文件被换掉、回退，或上次写到一半" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="890" y="380" width="380" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="i3" value="只补模型&#xa;ModelOnly&#xa;属性已经追上，模型水位还落在后面" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1300" y="380" width="390" height="72" as="geometry" />
+        </mxCell>
+
+        <mxCell id="eq" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#6c8ebf;" edge="1" parent="1" source="q" target="c1">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <mxCell id="band3" value="" style="rounded=0;fillColor=#f6f0f8;strokeColor=#9673a6;dashed=1;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="510" width="1680" height="250" as="geometry" />
+        </mxCell>
+        <mxCell id="band3l" value="③ 一个库、一次任务（隔离单位是 dbnum，不是整次保存）" style="text;html=1;fontSize=14;fontStyle=1;align=left;fontColor=#6b4c7a;" vertex="1" parent="1">
+          <mxGeometry x="56" y="518" width="640" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="c1" value="1. 冻住这一窗&#xa;开工前再读一次文件&#xa;右端收到此刻最新会话&#xa;保存中途又存了一次，并进同一窗" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="56" y="556" width="360" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="c2" value="2. 属性先入库&#xa;e3d-io 收集 S→T，只解析一次&#xa;结构行同步写入 RocksDB&#xa;尾事务只推进 applied_sesno&#xa;模型计划留在任务内存里" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="460" y="556" width="380" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="c3" value="3. 只重算被碰到的模型&#xa;默认按单元重建，整根是兜底&#xa;先放进进程内投影，接口立刻能读&#xa;再等本批这些根写进 RocksDB" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="884" y="556" width="400" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="c4" value="4. 任务才算结束&#xa;收尾一笔盖上 model_sesno&#xa;并收下写入标记&#xa;没刷完不算完成" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="1328" y="556" width="360" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="ec12" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#9673a6;" edge="1" parent="1" source="c1" target="c2">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ec23" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#9673a6;" edge="1" parent="1" source="c2" target="c3">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="ec34" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#9673a6;" edge="1" parent="1" source="c3" target="c4">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="fail" value="模型没生成成，不把属性水位退回去。model_sesno 停在原地，下一轮用「只补模型」把缺口补上。属性面板会先看到新数据，三维还是旧的，这段是承认的中间态。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;align=left;spacingLeft=8;" vertex="1" parent="1">
+          <mxGeometry x="56" y="684" width="1632" height="52" as="geometry" />
+        </mxCell>
+
+        <mxCell id="band4" value="" style="rounded=0;fillColor=#f7f7f7;strokeColor=#666666;dashed=1;pointerEvents=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="790" width="1680" height="360" as="geometry" />
+        </mxCell>
+        <mxCell id="band4l" value="④ 画面什么时候换新（对照《模型树数据源方案汇报》第八章）" style="text;html=1;fontSize=14;fontStyle=1;align=left;fontColor=#444444;" vertex="1" parent="1">
+          <mxGeometry x="56" y="800" width="700" height="24" as="geometry" />
+        </mxCell>
+        <mxCell id="d1" value="方案一：模型树直读 E3D&#xa;&#xa;树不走这条增量。保存后几秒内，树上的新增、删除、改名就已经是新的。&#xa;&#xa;三维模型走数据库，要等上面这个任务结束。一次小改动实测大约 15–45 秒。&#xa;这段时间里：树是新的，三维还是旧的。&#xa;&#xa;已显示又被改过的节点，行上先标「更新」；任务结束后变成「重载」；用户点「取最新」才换上屏幕。&#xa;&#xa;没入库、靠点开现场生成的模型，不在自动增量里。行上出现「更新」后，要点一下才按新设计重生成。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d79b00;fontSize=13;align=left;spacingLeft=12;spacingRight=10;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="56" y="836" width="800" height="290" as="geometry" />
+        </mxCell>
+        <mxCell id="d2" value="方案二：模型树读数据库&#xa;&#xa;树和三维都等这一次任务结束，然后一起换新，中间不会一个新、一个旧。&#xa;&#xa;新增：树上先没有，完成后才和模型一起出现。&#xa;删除：树上先还在，完成后才一起消失。&#xa;改名：搜索和树上先仍是旧名字。&#xa;移动：树上本来就看不出，三维停在旧位置，直到点「取最新」。&#xa;&#xa;提示三步与方案一相同：落后标「更新」，就绪标「重载」，点「取最新」不到 1 秒换上当前画面。&#xa;方案二只显示已经初始化入库的库，没有「现场生成、不会自动跟上」这一支。" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=13;align=left;spacingLeft=12;spacingRight=10;verticalAlign=top;" vertex="1" parent="1">
+          <mxGeometry x="880" y="836" width="808" height="290" as="geometry" />
+        </mxCell>
+
+        <mxCell id="note" value="两枚水位各说各的话。applied_sesno 只表示属性已经入库；model_sesno 只表示模型已经落盘。热路径读模型先看进程内投影，没有才查 RocksDB。直连库的诊断口看不见还没刷盘的那一层投影。&#xa;7 月那张图里的暂存库、model_update_pending 队列、sync_live 互斥、MySQL 增量表，都已经不在这条路上。历史图仍留在 docs/diagrams/2026-07-27-increment-update-audit.drawio。" style="rounded=1;whiteSpace=wrap;html=1;align=left;verticalAlign=top;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;spacingLeft=10;spacingTop=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1170" width="1680" height="110" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram id="task" name="② 一个库的任务">
+    <mxGraphModel dx="1200" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1280" pageHeight="2480" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t" value="一个 dbnum 任务里面按这个顺序走" style="text;html=1;fontSize=22;fontStyle=1;align=left;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="700" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="ts" value="入口在 batch_worker::execute_frozen_batch。数据半边进 manual_update::execute_one_dbnum → IncrementPipeline::apply_one。模型半边在同一任务里接着做，不再领队列。" style="text;html=1;fontSize=13;align=left;" vertex="1" parent="1">
+          <mxGeometry x="40" y="56" width="1160" height="36" as="geometry" />
+        </mxCell>
+
+        <mxCell id="n1" value="开工前看写入标记&#xa;上一任务死在写库中途 → 本批改成整库重建，不在半截数据上补" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="110" width="640" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="n2" value="设计库先做收口预检&#xa;依赖的库函数缺失就整批不跑，避免白生成一圈再在写回上死循环" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="200" width="640" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="n3" value="再扫一次文件，冻住右端会话&#xa;日志打出「检测到保存」和会话区间。右端只能变宽，不能变窄" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="290" width="640" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="n4" value="这批是不是「只补模型」？" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="400" y="390" width="400" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="n4y" value="是：跳过属性解析&#xa;从 model_sesno 规划要补的根" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="900" y="405" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n5" value="复核文件身份&#xa;和水位、路径、库类型对一次。身份对不上就跳过，不覆盖登记" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="540" width="640" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="n6" value="需要整库清空吗？&#xa;文件回退、换文件，或人工要求重新解析，且身份没有歧义" style="rhombus;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="400" y="640" width="400" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="n6y" value="清空该库的属性与模型&#xa;水位归零，接下去按首次导入" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="900" y="660" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n7" value="收集这一窗&#xa;e3d-io 按冻结会话读文件。空保存也记在会话清单里。&#xa;同一文件同一窗口只收集一次，算单元归并时复用这份结果" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="800" width="640" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n8" value="落库前算出模型计划&#xa;此刻属主关系还是旧的，删除、改挂、级联只能在这里算。&#xa;计划留在内存，不写待处理队列表" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="910" width="640" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n9" value="同步写入，水位最后动&#xa;目录依赖 → 缓存失效 → 反向引用 → 交付语句 → 结构行落库&#xa;→ 提交前再核对冻结文件没被换掉 → 尾事务推进 applied_sesno&#xa;任一步失败，水位不动，同一区间可以重放" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1020" width="640" height="96" as="geometry" />
+        </mxCell>
+        <mxCell id="n10" value="设计库才做房间半边&#xa;把房间参照对齐到这一版文件，冻住本任务的房间计算器，查这库还欠不欠整库房间重算。&#xa;系统库、字典库不做这一步，避免一次保存里先跑到的系统库替所有人付重建" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1150" width="640" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="n11" value="系统库刚刚入库&#xa;重读 MDB 声明，把新进范围的库交给下一轮扫描。读失败就沿用旧声明" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#6c8ebf;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1270" width="640" height="64" as="geometry" />
+        </mxCell>
+        <mxCell id="n12" value="位姿、删除、级联先做&#xa;只改了位置、没改形状的走便宜路径；删掉的清几何；级联展开的根并进后面的工作单" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1364" width="640" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="n13" value="属性没推上水位，或模型阶段关着&#xa;本窗不生成。关着时记一笔，等以后按模型水位缺口排「只补模型」" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1480" width="360" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="n14" value="生成受影响的根&#xa;默认只重建变了的单元，结果仍挂在这根的回执下面。&#xa;整根重算是默认档的兜底。改挂会让两端的根都重算。&#xa;还在退避期、源会话又没往前走的根，这一轮跳过" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="440" y="1470" width="480" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="n15" value="写入两层&#xa;进程内投影：服务接口马上能读到新模型&#xa;RocksDB：任务等到本批这些根的落盘回执&#xa;直连库看不到还在投影里的那一层" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1620" width="640" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="n16" value="收尾一笔&#xa;盖 model_sesno，写入标记改为完成，记下元素统计。&#xa;applied_sesno 已经在属性尾事务里盖过，这里不再盖一次" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;fontStyle=1;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1740" width="640" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="n17" value="刷盘仍失败&#xa;任务内有限次再试。用尽后再失败：模型水位不盖，记为部分完成，下次用「只补模型」从缺口接着做。属性水位保持已推进" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="280" y="1850" width="640" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="k1" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n1" target="n2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n2" target="n3"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k3" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n3" target="n4"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k4y" value="是" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d6b656;" edge="1" parent="1" source="n4" target="n4y"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k4n" value="否，走属性窗" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n4" target="n5"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k4join" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;dashed=1;strokeColor=#d6b656;" edge="1" parent="1" source="n4y" target="n12"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k5" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n5" target="n6"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k6y" value="是" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#b85450;" edge="1" parent="1" source="n6" target="n6y"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k6n" value="否" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n6" target="n7"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k6j" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;dashed=1;strokeColor=#b85450;" edge="1" parent="1" source="n6y" target="n7"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k7" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n7" target="n8"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k8" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n8" target="n9"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k9" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n9" target="n10"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k10" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n10" target="n11"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k11" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n11" target="n12"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k12a" value="水位没动 / 模型关" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;strokeColor=#d6b656;" edge="1" parent="1" source="n12" target="n13"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k12b" value="继续生成" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n12" target="n14"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k14" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n14" target="n15"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k15" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;" edge="1" parent="1" source="n15" target="n16"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="k16" value="刷盘失败" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;endFill=1;dashed=1;strokeColor=#b85450;" edge="1" parent="1" source="n16" target="n17"><mxGeometry relative="1" as="geometry" /></mxCell>
+
+        <mxCell id="foot" value="目录库不进属性批次。目录换版时，核对任务另起，只重算引用了它的那些根。生成器版本和库存落款不一致时，整库从 0 排一次「只补模型」。&#xa;这两件在人工执行时会顺带触发，不插在上面这条属性窗口中间。" style="rounded=1;whiteSpace=wrap;html=1;align=left;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;spacingLeft=10;spacingTop=6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1980" width="1160" height="80" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+
+  <diagram id="readers" name="③ 两枚水位与画面">
+    <mxGraphModel dx="1400" dy="900" grid="0" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="980" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="rt" value="同一次保存，三处读者不是同时换新" style="text;html=1;fontSize=22;fontStyle=1;align=left;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="800" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="rs" value="时间从左到右。纵轴是读者。方案一的模型树不读水位；方案二的模型树和三维模型都等任务结束。" style="text;html=1;fontSize=13;align=left;" vertex="1" parent="1">
+          <mxGeometry x="40" y="56" width="1400" height="28" as="geometry" />
+        </mxCell>
+
+        <mxCell id="h0" value="" style="rounded=0;fillColor=#fff4e6;strokeColor=none;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="280" height="640" as="geometry" />
+        </mxCell>
+        <mxCell id="h1" value="保存之后&#xa;几秒内" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="340" y="110" width="300" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="h2" value="属性入库&#xa;applied_sesno 已推进" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="660" y="110" width="320" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="h3" value="模型落盘&#xa;model_sesno 已推进" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="110" width="300" height="36" as="geometry" />
+        </mxCell>
+        <mxCell id="h4" value="用户点「取最新」" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="1320" y="110" width="300" height="36" as="geometry" />
+        </mxCell>
+
+        <mxCell id="r1l" value="方案一&#xa;模型树&#xa;直读 E3D" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="50" y="180" width="250" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r1a" value="已展开的要再点一次才刷新；&#xa;没展开过的，一展开就是新的&#xa;新增、删除、改名这里就变了" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="340" y="170" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r1b" value="树已经是新的&#xa;和属性是否入库无关" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="670" y="180" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r1c" value="仍然是新的&#xa;三维还没换上屏幕" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffe6cc;strokeColor=#d79b00;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="180" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r1d" value="已展开部分再刷新一次" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="180" width="280" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="r2l" value="方案二&#xa;模型树&#xa;读数据库" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="50" y="340" width="250" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r2a" value="还是旧的&#xa;新节点还没出现&#xa;删掉的还在，名字也还是旧的" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="340" y="320" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r2b" value="库里的属性已经新了&#xa;树上仍要等模型任务结束&#xa;才和三维一起换" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="670" y="320" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r2c" value="和三维同时变为可换新&#xa;行上出现「重载」" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="330" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r2d" value="树和三维一起换成最新" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="330" width="280" height="80" as="geometry" />
+        </mxCell>
+
+        <mxCell id="r3l" value="三维模型&#xa;两种方案相同" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="50" y="500" width="250" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="r3a" value="仍是旧模型&#xa;已显示又被改过的节点&#xa;行上标「更新」" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="340" y="480" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r3b" value="属性新、模型旧&#xa;这是任务进行中的正常中间态&#xa;画面先不变" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="670" y="480" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r3c" value="新模型已在库里&#xa;当前画面还是旧的&#xa;状态栏提示受影响个数" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="480" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="r3d" value="不到 1 秒换上新模型&#xa;现场生成、未入库的节点&#xa;不在此列，要点「更新」重生成" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="470" width="280" height="110" as="geometry" />
+        </mxCell>
+
+        <mxCell id="r4l" value="属性 / 搜索&#xa;（库内）" style="text;html=1;fontSize=14;fontStyle=1;align=center;" vertex="1" parent="1">
+          <mxGeometry x="50" y="650" width="250" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="r4a" value="还是上一窗" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="340" y="640" width="300" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="r4b" value="从这里开始按新属性回答&#xa;搜索、属性面板走 applied_sesno" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="670" y="630" width="300" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="r4c" value="保持新属性&#xa;不随模型水位再变一次" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1000" y="640" width="300" height="70" as="geometry" />
+        </mxCell>
+        <mxCell id="r4d" value="已经是新的，不必再点" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="1330" y="640" width="280" height="70" as="geometry" />
+        </mxCell>
+
+        <mxCell id="rn" value="小改动从保存到模型落盘，实测大约 15–45 秒，改动越多越长。方案一的时间差就落在「树已新」和「点取最新之后三维才新」之间；方案二把树也推迟到最后一列，换来树和三维始终一致。&#xa;「取最新」刷新的是当前画面和已展开的树，不是再跑一遍增量。" style="rounded=1;whiteSpace=wrap;html=1;align=left;fillColor=#d5e8d4;strokeColor=#82b366;fontSize=13;spacingLeft=10;spacingTop=8;" vertex="1" parent="1">
+          <mxGeometry x="40" y="800" width="1580" height="90" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

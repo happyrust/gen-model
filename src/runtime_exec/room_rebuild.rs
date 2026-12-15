@@ -70,9 +70,11 @@ pub async fn clear_room_rebuild_edges_on(
          DELETE room_relate; DELETE room_panel_relate; DELETE room_panel_anchor; \
          UPDATE dbnum_watermark SET model_room_generation = NONE, model_room_stray_generations = []; \
          UPSERT room_build:main SET room_update_record = NONE, room_updated_at = NONE, resident_reference = NONE, {receipt}; \
+         {bump} \
          RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
          COMMIT TRANSACTION;",
         receipt = reinit::receipt_assignment(running_receipt),
+        bump = crate::spatial::member_epoch::render_room_member_epoch_bump(),
     );
     let mut response = {
         let mut attempt = 0usize;

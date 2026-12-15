@@ -355,6 +355,7 @@ pub(crate) fn render_rollback(
         // 回退删掉了 inst_relate / room_relate 行：epoch 不递增的话，重启会按指纹相等
         // 复用一棵还留着被删构件包围盒的树（ADR-010 D4 的幽灵形态）。
         crate::spatial::aabb_tree::render_spatial_epoch_bump(),
+        crate::spatial::member_epoch::render_room_member_epoch_bump(),
         // 标记行最后删——它是回退的提交点：删除半途失败时 `writing` 还在，下一轮重放。
         aios_increment::write_state::render_clear(dbnum),
     ];
@@ -1401,16 +1402,29 @@ pub(crate) async fn wipe_dbnum_rows_on(
     };
     // 层级索引先退（`tree_idx` 模块文档）：状态行在任何一行 `pe` 被删之前作废，读的人从这一刻起不再用这个库的索引；
     // 索引行随后整段删掉，重新初始化之后由对账按新的 `pe` 行重建。三种水位处置都删 `pe`，所以都发。
-    execute_phase(
+    let phases = async {
+        execute_phase(
+            db,
+            "retire tree index",
+            &crate::store_ops::tree_idx::render_wipe(dbnum),
+        )
+        .await?;
+        execute_phase(db, "delete composite-keyed model edges", &composite).await?;
+        execute_phase(db, "delete owner relations", &relations).await?;
+        execute_phase(db, "delete Ref0 ranges", &ranges).await?;
+        execute_transactional_phase(db, "delete dbnum metadata", &metadata).await
+    }
+    .await;
+    // 清库分阶段提交、删了 pe 与 room_relate，没法与 bump 同事务：全部阶段结束后（成败都算）单独 bump，
+    // 失败也作废构件数缓存，删了一半的库不能被旧数掩住。
+    let bumped = execute_phase(
         db,
-        "retire tree index",
-        &crate::store_ops::tree_idx::render_wipe(dbnum),
+        "bump room member epoch after wipe",
+        &[crate::spatial::member_epoch::render_room_member_epoch_bump()],
     )
-    .await?;
-    execute_phase(db, "delete composite-keyed model edges", &composite).await?;
-    execute_phase(db, "delete owner relations", &relations).await?;
-    execute_phase(db, "delete Ref0 ranges", &ranges).await?;
-    execute_transactional_phase(db, "delete dbnum metadata", &metadata).await?;
+    .await;
+    phases?;
+    bumped?;
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         crate::room::anchor_sync::invalidate_synced_generation();
     }

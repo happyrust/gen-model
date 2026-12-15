@@ -5,12 +5,14 @@
 //! ② 负实体——[`is_negative_noun`]；③ 这间房自己的面板；④ 关系还在、成员记录已经读不出 noun 的。
 //! 这样数出来的数与 `rooms/{refno}/tree` 上那间房的 `count` 同一口径（样例工程 205 间逐间相等）。
 //! **取数**与「按房间过滤」共用同一条语句（[`panel_member_rows_sql`]：逐面板图遍历、滤掉已删构件），
-//! 只多带一列成员的 noun；一条语句最多带 [`PANELS_PER_STATEMENT`] 块面板，顺序执行。
+//! 只多带一列成员的 noun；一条语句最多带 [`PANELS_PER_STATEMENT`] 块面板，多条语句并发执行。
 //! 或关系里有解析不了的记录号 → `failed`。两种情况清单照给，每间房的 `member_count` 是 `null`，
 //! 原因写在 `member_counts.reason`——原因是固定的话，不带库的报错原文（里面可能有地址），原文只进日志。
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
+
+use futures::{StreamExt, TryStreamExt};
 
 use aios_core::{RefU64, RefnoEnum};
 
@@ -25,7 +27,11 @@ use crate::spatial::tree_view::TUBE_UNIT_NOUNS;
 /// 一条语句最多带多少块面板（样例工程 230 块面板 → 两条语句）。
 pub(crate) const PANELS_PER_STATEMENT: usize = 200;
 
-/// 数构件数的时间封顶（含读「欠账的库」那一步）；超过就答 `failed`，不让读清单的人一直等。
+/// 同时在途的语句数；结果仍按块的先后拼接。
+const STATEMENTS_IN_FLIGHT: usize = 8;
+
+/// 读归属关系那一步的时间封顶；超过就答 `failed`，不让读清单的人一直等。欠账评估与取数并行、
+/// 自带 2 秒封顶，不在这份预算里。
 pub(crate) const COUNT_BUDGET: Duration = Duration::from_secs(15);
 
 const REASON_READ_THROUGH: &str = "读透形态下房间归属不落库，数不出每间房的构件数";
@@ -141,10 +147,19 @@ async fn fetch_member_rows(rooms: &[RoomPanels]) -> anyhow::Result<FetchedRows> 
         rows: Vec::new(),
         unreadable: 0,
     };
-    for chunk in keys.chunks(PANELS_PER_STATEMENT) {
+    // 每块持有自己的面板副本：借用 keys 的 future 会让 axum handler 撞上 rustc #100013（高阶生命周期）。
+    let chunks: Vec<Vec<_>> = keys.chunks(PANELS_PER_STATEMENT).map(<[_]>::to_vec).collect();
+    let batches = futures::stream::iter(chunks.into_iter().map(|owned| async move {
+        let chunk = owned.as_slice();
         let sql = panel_member_rows_sql(chunk, true);
         let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
         let raw: Vec<RawMemberRow> = response.take(0)?;
+        anyhow::Ok(raw)
+    }))
+    .buffered(STATEMENTS_IN_FLIGHT)
+    .try_collect::<Vec<_>>()
+    .await?;
+    for raw in batches {
         for row in raw {
             match member_row(row) {
                 Some(row) => fetched.rows.push(row),
@@ -203,21 +218,103 @@ pub(crate) fn apply_member_counts(
 
 /// `member_counts=1`：数一遍，把结果写进 `response`。`rooms` 是这份清单所依据的那一代模型的在册房间
 /// （`spatial::rooms::list_rooms_with_model` 一并给的）。
+/// 同一代房间模型、同一个房间归属版本号下数过一次就记住（单槽，只记 `Ready`）；欠账的库每次现场评估。
 pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPanels]) {
     let started = Instant::now();
-    // 欠账的库与房间状态里「欠账 N 个库」是同一批（那一读自带 2 秒封顶）；评估不出来是 `None`，不当成没有欠账。
-    let owed_dbnums = crate::room::recompute::owed_dbnums_in_scope()
-        .await
+    let definition_version = response.definition_version.clone();
+    // 欠账的库与房间状态里「欠账 N 个库」是同一批；评估不出来是 `None`，不当成没有欠账。
+    // 欠账评估与读归属关系互不依赖，并行跑；欠账那一读自带 2 秒封顶，不占 `COUNT_BUDGET`。
+    let owed = crate::room::recompute::owed_dbnums_in_scope();
+    let count = async {
+        if crate::options::data_face().is_read_through() {
+            return CountOutcome::Unknown(REASON_READ_THROUGH.to_string());
+        }
+        // 版本号必须在取数之前读：取数期间落库的写入会推进它，记下的键因此只会偏旧、不会把旧数据记在新键下。
+        let stamp = match crate::spatial::member_epoch::read_room_member_epoch_stamp().await {
+            Ok(stamp) => Some(stamp),
+            Err(error) => {
+                log::warn!("数房间构件数：读房间归属版本号失败，这次不用缓存: {error:#}");
+                None
+            }
+        };
+        let key = counts_cache_key(definition_version.as_deref(), stamp);
+        if let Some(hit) = cached_counts(&counts_slot(), key.as_ref()) {
+            return CountOutcome::Ready(hit);
+        }
+        let outcome = count_outcome(
+            tokio::time::timeout(COUNT_BUDGET, fetch_member_rows(rooms)).await,
+            rooms,
+        );
+        if let Some(entry) = cache_entry(key, &outcome) {
+            *counts_slot() = Some(entry);
+        }
+        outcome
+    };
+    let (owed, outcome) = tokio::join!(owed, count);
+    let owed_dbnums = owed
         .map(|mut dbnums| {
             dbnums.sort_unstable();
             dbnums.dedup();
             dbnums
         });
-    let outcome = if crate::options::data_face().is_read_through() {
-        CountOutcome::Unknown(REASON_READ_THROUGH.to_string())
-    } else {
-        let budget = COUNT_BUDGET.saturating_sub(started.elapsed());
-        match tokio::time::timeout(budget, fetch_member_rows(rooms)).await {
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    apply_member_counts(response, rooms, outcome, owed_dbnums, elapsed_ms);
+}
+
+/// 缓存键：清单所依据的常驻房间模型那一代，加房间归属版本号的 `(value, updated_at)`。
+/// `updated_at` 一并入键：版本号记录被整表清掉后从 0 重新计数，单看值会撞上旧键。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CountsCacheKey {
+    input_version: String,
+    epoch: u64,
+    updated_at: String,
+}
+
+type CountsSlot = Option<(CountsCacheKey, RoomMemberCounts)>;
+
+static COUNTS_CACHE: std::sync::Mutex<CountsSlot> = std::sync::Mutex::new(None);
+
+fn counts_slot() -> std::sync::MutexGuard<'static, CountsSlot> {
+    COUNTS_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// 模型那一代或版本号缺一样就没有键：这次不读也不写缓存。
+pub(crate) fn counts_cache_key(
+    input_version: Option<&str>,
+    stamp: Option<(u64, String)>,
+) -> Option<CountsCacheKey> {
+    let (epoch, updated_at) = stamp?;
+    Some(CountsCacheKey {
+        input_version: input_version?.to_string(),
+        epoch,
+        updated_at,
+    })
+}
+
+pub(crate) fn cached_counts(slot: &CountsSlot, key: Option<&CountsCacheKey>) -> Option<RoomMemberCounts> {
+    let key = key?;
+    slot.as_ref()
+        .filter(|(cached, _)| cached == key)
+        .map(|(_, counts)| counts.clone())
+}
+
+/// 只记 `Ready`：没数成的结局下次要重数，不能被记住。
+pub(crate) fn cache_entry(
+    key: Option<CountsCacheKey>,
+    outcome: &CountOutcome,
+) -> Option<(CountsCacheKey, RoomMemberCounts)> {
+    match outcome {
+        CountOutcome::Ready(counts) => Some((key?, counts.clone())),
+        CountOutcome::Unknown(_) | CountOutcome::Failed(_) => None,
+    }
+}
+
+fn count_outcome(
+    fetched: Result<anyhow::Result<FetchedRows>, tokio::time::error::Elapsed>,
+    rooms: &[RoomPanels],
+) -> CountOutcome {
+    {
+        match fetched {
             Ok(Ok(fetched)) if fetched.unreadable == 0 => {
                 CountOutcome::Ready(count_room_members(rooms, &fetched.rows))
             }
@@ -247,9 +344,7 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
                 ))
             }
         }
-    };
-    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    apply_member_counts(response, rooms, outcome, owed_dbnums, elapsed_ms);
+    }
 }
 
 #[cfg(test)]
@@ -652,11 +747,66 @@ mod tests {
         ] {
             assert!(!code.contains(banned), "生产段不许有 `{banned}`：{why}");
         }
-        assert!(
-            !code.to_lowercase().contains("lock"),
-            "只读：数构件数不拿任何锁"
-        );
+        // 进程内缓存槽自带一把短锁；这里钉住的是不拿数据库 / 房间体制 / 空间树的锁。
+        for banned in [
+            "lock_spatial_serial",
+            "GLOBAL_AABB_TREE",
+            "DATA_COMMIT_SERIAL",
+            "DBNUM_STATE_WRITE_GATE",
+            "lock_db_generation",
+            "try_lock_dbnum_task",
+            "commit_locks",
+            ".write().await",
+        ] {
+            assert!(!code.contains(banned), "只读：数构件数不拿 `{banned}`");
+        }
+        assert_eq!(code.matches(".lock()").count(), 1, "只有缓存槽那一把");
         assert_eq!(PANELS_PER_STATEMENT, 200);
         assert_eq!(COUNT_BUDGET, Duration::from_secs(15));
+    }
+
+    fn ready(n: u64) -> CountOutcome {
+        CountOutcome::Ready(RoomMemberCounts { counts: vec![n], excluded: nothing_excluded() })
+    }
+
+    fn key(version: &str, epoch: u64) -> Option<CountsCacheKey> {
+        counts_cache_key(Some(version), Some((epoch, "t1".into())))
+    }
+
+    #[test]
+    fn same_model_and_epoch_hits_the_cache() {
+        let slot = cache_entry(key("v1", 3), &ready(7));
+        let hit = cached_counts(&slot, key("v1", 3).as_ref()).expect("命中");
+        assert_eq!(hit.counts, vec![7]);
+    }
+
+    #[test]
+    fn a_new_model_generation_recounts() {
+        let slot = cache_entry(key("v1", 3), &ready(7));
+        assert_eq!(cached_counts(&slot, key("v2", 3).as_ref()), None);
+    }
+
+    #[test]
+    fn a_new_member_epoch_recounts() {
+        let slot = cache_entry(key("v1", 3), &ready(7));
+        assert_eq!(cached_counts(&slot, key("v1", 4).as_ref()), None);
+        let reset = counts_cache_key(Some("v1"), Some((3, "t2".into())));
+        assert_eq!(cached_counts(&slot, reset.as_ref()), None, "版本号记录重建后同值不同时刻");
+    }
+
+    #[test]
+    fn failed_and_unknown_outcomes_are_not_cached() {
+        assert_eq!(cache_entry(key("v1", 3), &CountOutcome::Failed("x".into())), None);
+        assert_eq!(cache_entry(key("v1", 3), &CountOutcome::Unknown("x".into())), None);
+    }
+
+    #[test]
+    fn without_an_epoch_stamp_the_cache_is_neither_read_nor_written() {
+        let slot = cache_entry(key("v1", 3), &ready(7));
+        let no_key = counts_cache_key(Some("v1"), None);
+        assert_eq!(no_key, None);
+        assert_eq!(cached_counts(&slot, no_key.as_ref()), None);
+        assert_eq!(cache_entry(no_key, &ready(7)), None);
+        assert_eq!(counts_cache_key(None, Some((3, "t1".into()))), None);
     }
 }

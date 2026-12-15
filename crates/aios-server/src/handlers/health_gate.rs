@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
@@ -167,6 +167,82 @@ pub(crate) fn disk_web_asset_path(
     })
 }
 
+pub(crate) const PLANT_UI_WASM_PATH: &str = "pkg/rs-plant_bg.wasm";
+
+/// 与内嵌 `rs-plant_bg.wasm` 同源构建的 brotli 预压缩副本（`build-wasm.ps1` 生成）。
+pub(crate) const PLANT_UI_WASM_BR: &[u8] =
+    include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant_bg.wasm.br");
+
+/// `Accept-Encoding` 是否接受 `br`：按逗号拆分，只看 q 参数，`q=0` 或解析不出的 q 视为不接受。
+pub(crate) fn accepts_brotli(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("br") {
+                return false;
+            }
+            parts.all(|param| match param.split_once('=') {
+                Some((key, q)) if key.trim().eq_ignore_ascii_case("q") => {
+                    q.trim().parse::<f32>().is_ok_and(|q| q > 0.0)
+                }
+                _ => true,
+            })
+        })
+}
+
+fn wasm_response(content_encoding: Option<&'static str>, body: impl Into<Body>) -> Response {
+    let mut response = web_response("application/wasm", body);
+    let headers = response.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if let Some(encoding) = content_encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+    }
+    response
+}
+
+/// 磁盘副本优先：磁盘有 `.wasm` 时只配同目录且不早于它的 `.br`，绝不拿内嵌 br 去配磁盘 wasm，
+/// 否则两次构建的产物会错配。
+pub(crate) fn plant_ui_wasm_response(
+    disk_wasm: Option<&std::path::Path>,
+    accept_br: bool,
+) -> Response {
+    if let Some(wasm_path) = disk_wasm {
+        if let Ok(wasm_meta) = std::fs::metadata(wasm_path) {
+            if wasm_meta.is_file() {
+                if accept_br {
+                    let mut br_path = wasm_path.as_os_str().to_owned();
+                    br_path.push(".br");
+                    let br_path = std::path::PathBuf::from(br_path);
+                    let fresh = match (
+                        std::fs::metadata(&br_path).and_then(|meta| meta.modified()),
+                        wasm_meta.modified(),
+                    ) {
+                        (Ok(br_time), Ok(wasm_time)) => br_time >= wasm_time,
+                        _ => false,
+                    };
+                    if fresh {
+                        if let Ok(bytes) = std::fs::read(&br_path) {
+                            return wasm_response(Some("br"), bytes);
+                        }
+                    }
+                }
+                if let Ok(bytes) = std::fs::read(wasm_path) {
+                    return wasm_response(None, bytes);
+                }
+            }
+        }
+    }
+    if accept_br {
+        return wasm_response(Some("br"), PLANT_UI_WASM_BR);
+    }
+    let embedded = embedded_web_asset(PLANT_UI_WASM_PATH).expect("内嵌 plant-ui 必含 wasm");
+    wasm_response(None, embedded.bytes)
+}
+
 pub async fn plant_ui_web(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -181,6 +257,10 @@ pub async fn plant_ui_web(
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    if path == PLANT_UI_WASM_PATH {
+        let disk = disk_web_asset_path(&state.ui_root, &state.asset_root, path);
+        return plant_ui_wasm_response(disk.as_deref(), accepts_brotli(request.headers()));
+    }
     if let Some(disk_path) = disk_web_asset_path(&state.ui_root, &state.asset_root, path) {
         if let Ok(bytes) = std::fs::read(&disk_path) {
             return web_response(web_content_type(path), bytes);
