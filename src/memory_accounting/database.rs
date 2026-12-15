@@ -9,7 +9,6 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 
 const MIB: usize = 1024 * 1024;
 static LEVEL: AtomicUsize = AtomicUsize::new(0);
-static DELAYS: AtomicU64 = AtomicU64::new(0);
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<Option<Snapshot>> = Mutex::new(None);
 static READY: Mutex<Option<Instant>> = Mutex::new(None);
@@ -118,6 +117,7 @@ async fn monitor(pid: u32, limits: Limits) {
         .await;
         let Ok((returned, reading)) = sampled else {
             LEVEL.store(0, Relaxed);
+            crate::surreal_retry::set_write_pace_ms(0);
             *STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
             break;
         };
@@ -139,6 +139,7 @@ async fn monitor(pid: u32, limits: Limits) {
         }
         let level = pressure.level;
         LEVEL.store(level, Relaxed);
+        crate::surreal_retry::set_write_pace_ms(delay(level));
         let transition = (phase, level, observed.is_some());
         if previous != Some(transition) {
             log::info!(
@@ -161,14 +162,6 @@ async fn monitor(pid: u32, limits: Limits) {
 
 fn delay(level: usize) -> u64 {
     [0, 2, 10, 40, 100][level]
-}
-
-pub(crate) async fn pace_write() {
-    let ms = delay(LEVEL.load(Relaxed));
-    if ms > 0 {
-        DELAYS.fetch_add(1, Relaxed);
-        tokio::time::sleep(Duration::from_millis(ms)).await;
-    }
 }
 
 // 在 next_dispatch 之前检查，不冻结尚不能运行的任务。高压时保留一个慢速探测机会。
@@ -205,7 +198,7 @@ pub(crate) fn dispatched() {
 pub(crate) fn health() -> serde_json::Value {
     serde_json::json!({
         "sample": *STATE.lock().unwrap_or_else(|e| e.into_inner()),
-        "paced_writes": DELAYS.load(Relaxed),
+        "paced_writes": crate::surreal_retry::paced_writes(),
         "deferred_dispatches": DEFERRED.load(Relaxed),
     })
 }

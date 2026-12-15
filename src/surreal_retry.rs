@@ -126,12 +126,35 @@ pub async fn execute_surreal_checked_on(
         .map(|_| ())
 }
 
+/// 本机 SurrealDB 内存背压下每笔写入前的等待毫秒数，由 `memory_accounting::database` 按采样设置，0 表示不等待。
+/// store_ops、e3d_direct 等低层模块都调用本模块；节流原语若放在 memory_accounting，
+/// 它们会经由该模块触及模型层（scripts/check_repo_invariants.py 层级规则 2）。
+static WRITE_PACE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PACED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn set_write_pace_ms(ms: u64) {
+    WRITE_PACE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn paced_writes() -> u64 {
+    PACED_WRITES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// 背压期间在写入前等待一次；未绑定数据库或读数失效时延迟为 0，直接返回。
+pub(crate) async fn pace_write() {
+    let ms = WRITE_PACE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        PACED_WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+    }
+}
+
 pub async fn execute_surreal_checked_returning_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     sql: &str,
     context: &str,
 ) -> anyhow::Result<surrealdb::Response> {
-    crate::memory_accounting::database::pace_write().await;
+    pace_write().await;
     aios_increment::surreal_exec::execute_surreal_checked_with_hook_on(
         db,
         sql,
