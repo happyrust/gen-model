@@ -785,6 +785,10 @@ impl<V: Clone> DbnumLru<V> {
         Some(value.clone())
     }
 
+    fn remove_exact(&mut self, key: &GenerationInputKey) -> Option<V> {
+        self.entries.remove(key).map(|(input, _)| input)
+    }
+
     pub(crate) fn insert(&mut self, key: GenerationInputKey, value: V, max_dbnums: usize) -> Vec<V> {
         let dbnum = key.0;
         let mut displaced: Vec<V> = Vec::new();
@@ -1006,14 +1010,30 @@ pub fn generation_input_cache_footprint() -> Vec<GenerationInputFootprint> {
     out
 }
 
+#[cfg(test)]
+#[test]
+fn frozen_input_cleanup_preserves_a_newer_source_and_active_readers() {
+    let mut cache = DbnumLru::new();
+    let frozen = (8000, 42, String::from("frozen"));
+    let other = (8000, 42, String::from("live"));
+    cache.insert(frozen.clone(), Arc::new(1), 2);
+    let active = cache.get_touch(&frozen).unwrap();
+    drop(cache.insert(other.clone(), Arc::new(2), 2));
+    assert!(cache.remove_exact(&frozen).is_none());
+    assert_eq!(*cache.get_touch(&other).unwrap(), 2);
+    assert_eq!(*active, 1);
+    assert_eq!(*cache.remove_exact(&other).unwrap(), 2);
+    assert_eq!(cache.dbnum_count(), 0);
+}
+
 type ReleasedInput = (u32, std::sync::Weak<DbSet>, std::sync::Weak<SourceIndex>, std::time::Instant);
 static RELEASED_INPUTS: std::sync::Mutex<std::collections::VecDeque<ReleasedInput>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
 pub(crate) fn forget_frozen_input(key: &GenerationInputKey) -> usize {
     let Some(cache) = GENERATION_INPUT_CACHE.get() else { return 0 };
-    let removed = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entries.remove(key);
-    let Some((input, _)) = removed else { return 0 };
+    let removed = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_exact(key);
+    let Some(input) = removed else { return 0 };
     let released = (key.0, Arc::downgrade(&input.set), Arc::downgrade(&input.index), std::time::Instant::now());
     drop(input);
     let mut recent = RELEASED_INPUTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

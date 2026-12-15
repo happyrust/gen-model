@@ -16,6 +16,7 @@ async fn main() -> anyhow::Result<()> {
     let mut with_model = false;
     let mut idle_seconds = 0u64;
     let mut detail = false;
+    #[cfg(target_os = "macos")]
     let mut relief = false;
     let mut dbnums = Vec::new();
     for arg in std::env::args().skip(1) {
@@ -28,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
             other => dbnums.push(other.parse::<u32>()?),
         }
     }
-    anyhow::ensure!(!dbnums.is_empty(), "usage: initialize_ams_dbnums [--with-model] <dbnum>...");
+    anyhow::ensure!(!dbnums.is_empty(), "usage: initialize_ams_dbnums [--with-model] [--memory-detail] [--idle-seconds=N] <dbnum>...");
 
     // 两条 lane 排空时各打一行账（`persist lane drained: …`）；初始化编排的收尾一行走 println。
     let log_config = simplelog::ConfigBuilder::new()

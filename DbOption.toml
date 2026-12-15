@@ -391,7 +391,7 @@ model_memory_slice_elements = 8000
 # model_overlay_max_roots —— 进程内模型投影 overlay 最多常驻多少个根。超了按最近一次盖回执的先后
 #   逐出「已 durable ACK 且与回执逐字相符」的根（整根记录 + 回执 + ACK 一起掉），未落盘的不丢；
 #   只在 rocksdb 介质下生效，逐出后读路直读 RocksDB、便宜路回退 regen、RoomOnly 整库房间重算从库读冷根。
-#   50,000 根 ≈ 0.7 GB：整套 AMS 样例 MDB 装得下六遍，「AMS 全量 12 万根」量级下常驻压到四成。
+#   按样例估算，10,000 根约 138 MB。
 #   看现值：/health.model_cache.overlay（根数 / 估算字节 / 累计逐出）；环境变量 AIOS_MODEL_OVERLAY_MAX_ROOTS 压过本键。
 # model_element_cache_max_entries —— 生成用 DbSet 池级元素缓存最多装多少个元素，满了整张清（每份 DbSet
 #   各算，进程里 = 库数 × 这个数）。100,000 条约 360–470 MB，大库单次生成可能触发清理。

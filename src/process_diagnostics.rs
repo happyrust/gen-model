@@ -200,10 +200,14 @@ fn utf8_prefix(bytes: &[u8]) -> &str {
     }
 }
 
-/// `(working set, private commit)` in bytes; zeros where the platform query is not wired.
+/// 字节数。Windows 为工作集和私有提交量，macOS 为驻留量和物理足迹，Linux 为 RSS 和私有页。
+/// Linux 读取 smaps_rollup 需要分配内存，分配失败时的崩溃留痕不能调用它。
 pub fn process_memory() -> (usize, usize) {
-    #[cfg(any(target_os="macos",target_os="linux"))]
-    {let m=crate::memory_accounting::native_memory(); return (m.rss,m.private);}
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let m = crate::memory_accounting::native_memory();
+        return (m.rss, m.private);
+    }
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
