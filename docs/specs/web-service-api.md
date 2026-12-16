@@ -16,7 +16,7 @@
 > **修订注记（2026-07-27，ADR-011 合流落地）**：手动与自动已合流到一条数据批次队列，
 > 本文以下与实现不符的点以 ADR-011 与 `plant-ui/docs/plans/task-queue-rollout.md`
 > 第九节为准，全文修订随服务端 5–9 项（暂停端点 / health / dbnums 扩展）一并做：
-> ① `/update/execute` 不再 409/422，一律 202 返回入队回执
+> ① `/update/execute` 受理成功返回 202，过载重试见 §4.3。入队回执为
 > `{scanned, enqueued:[{task_id,dbnum,position,…}], merged, already_covered, blocked, up_to_date, warnings}`；
 > ② `TaskState` 新增 `queued`，kind 由 `manual_update` 改为 `data_batch` / `room_recalc`（`room_recalc` 其后已退役，ADR-073 D1，见 §6），
 > `TaskEntry` 增加 `dbnum / db_type / start_sesno / end_sesno / started_at / units_done / total_units`；
@@ -73,6 +73,7 @@
 | 409 | `ref0_affiliation_conflict` | 同一 Ref0 同时归属多个 dbnum；需修正项目文件 |
 | 503 | `ref0_affiliation_unavailable` | 合法 Ref0 当前无法解析到所属 dbnum；模型任务保留待重试 |
 | 503 | `model_dependency_unavailable` | 数据库查询、项目文件读取或 locator 临时不可用；可重试 |
+| 503 | `update_scans_busy` | 8 个不同的更新范围已占满扫描名额，或扫描意外中断。按 `Retry-After: 2` 重试，见 §4.3 |
 | 503 | `dependency_db_initializing` | 依赖库（典型是 CATA）还在入库：队列里有它的行，或数据面尚未收敛。`detail { dbnum, ingest }`，带 `Retry-After: 2` |
 | 503 | `dependency_db_unreadable` | 依赖库的文件开不开 / 读不动（占用、损坏、权限）。`detail { dbnum }`，带 `Retry-After: 2` |
 | 422 | `dependency_file_missing` | 数据面已收敛、队列里也没有它：这个 dbnum 在项目里就是没有文件。**重试无用**，去 MDB 补这个库或修路径。`detail { dbnum, ingest }` |
@@ -90,7 +91,7 @@
   就是承诺一个并不存在的重试时刻。
 
 > 旧的通用 409 `conflict` 与「`sync_live=true` 拒手动」的 422 随 ADR-011 §12 退役：数据批次
-> 由派发器统一出队（默认单 worker 串行，ADR-011 2026-08-09 修订），执行请求一律 202 入队
+> 由派发器统一出队（默认单 worker 串行，ADR-011 2026-08-09 修订），受理成功返回 202，扫描范围超限时返回 503
 > （见 §4.3）。`model/generate`（旧名 `model/ensure`，§4.5）的
 > 422 `container` / `precondition` 以及归属不变量被破坏时的
 > `409 ref0_affiliation_conflict` 不受影响。
@@ -377,6 +378,12 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   失败，不伪造空窗口。
 
 ### 4.3 `POST /api/v1/update/execute` — 扫描 + 入队（ADR-011 合流后）
+- 每个服务实例按 `dbnums` 去重排序后的集合、监听范围、调试范围及 `allow_degraded_rooms` 合并请求。省略 `dbnums` 与显式空数组分开处理。项目、MDB 和命名空间在合并前校验。
+- 每个范围最多同时有一轮扫描和一轮待复扫。扫描已开始时到达的请求等待下一轮，以覆盖请求前的保存。同轮客户端收到相同回执，不能把多份回执里的 `enqueued` 数量相加。断开连接不取消已受理的工作。
+- 最多同时处理 8 个不同范围。满载时同范围仍可合并，新范围收到 `503 update_scans_busy` 和 `Retry-After: 2`。扫描异常中断也返回该错误，重试前可查队列及任务号。
+- `202` 表示已受理。摄入模式的目录核对与生成器核对、读透模式的模型和缓存刷新分别合并并在后台执行。`GET /health` 与 `GET /queue` 的 `update_work` 均给出 `scans`、`catalogue`、`generator` 和 `read_through` 四组计数。`active_scopes` 为占用的范围数，`pending_rounds` 为待启动轮数，`oldest_ms` 为最长活动轮年龄。`started`、`completed`、`merged`、`rejected`、`failed` 为进程内累计值，`failed` 统计异常退出。业务核对结果另见 `catalogue_reconcile` 和 `generator_reconcile`。
+- 空扫描及局部扫描保留当前轮次，已追平的库只放行模型重试，保留在跑批次的失败记录。人工数据重试必须实际排上后继，才解除该库的失败阻断。
+
 - 映射：`AiosDBManager::enqueue_manual_update(project, mdb, dbnums)`；执行由进程内唯一的数据批次
   派发器从队列取走并派给 worker（`batch_worker`，至多 `data_batch_workers` 个在飞、默认 1
   ——ADR-011 2026-08-09 修订；与 `async_watch` 自动发现共用同一条队列与冻结语义）。
@@ -412,11 +419,11 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   （`enqueued`、`merged`、`already_covered` 都空）时不说。
 - **人工执行是通用的「再试一次」（2026-11-12，用户定）**：数据已是最新的库（算在 `up_to_date` 里）若模型侧欠着重试——
   停在失败账上（§4.8.1，多半是 `model_only` / `whole_library_retry_limit`）、整库重排的次数在数、或有失败的根还在退避期——
-  本次执行把这三样清掉，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
+  该库没有在跑批次且没有数据失败账时，本次执行清除以上模型重试限制，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
   清的只是**重试资格**：不碰数据、不碰模型，已放弃（判死）的根不动，没被勾选的库（`unselected`）不清。
   此前「已是最新」在清账之前就早退，模型侧停下来的库人工执行解不开，只能整库重排、保存新会话或重启。
   - 回执 `model_retry_released[]` 逐库列出清了什么：`{ dbnum, cause, streak, parked, whole_library_failed_runs, backoff_cleared_roots }`
-    ——`cause` 是清掉的失败账的原因（`data_batch` / `model_only` / `whole_library_retry_limit`；`null` = 这个库没停，清的只是次数或退避），
+    ——`cause` 是清掉的失败账的原因（`model_only` / `whole_library_retry_limit`；`null` = 这个库没停，清的只是次数或退避），
     `streak` / `parked` 是清账前 `/health.batch_failures.<dbnum>` 的那两格，`whole_library_failed_runs` 是清账前
     `/health.whole_library_retries.<dbnum>.failed_runs`，`backoff_cleared_roots` 是清掉退避、这就可以重算的失败根数（连败数不动：
     再败，退避接着上一档翻倍，同错连败照样数到判死线）。没有这种库时为 `[]`，行为与此前完全一致。
@@ -447,11 +454,13 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   202 回执、排队中合并、运行中冻结全部照旧——过滤只决定谁入队。
 - 每个数据批次是一条 `kind = "data_batch"` 的任务：`queued -> running -> succeeded|partial|failed`；
   进度经 WebSocket 推送（第 5 节），终态 result 为 `{ project, status, batch: DataBatchResult,
-  units: [ModelUnitResult], warnings, model_verdict?, model_caught_up_at? }`（一行任务一个批次，
+  units: [ModelUnitResult], warnings, model_verdict?, model_caught_up_at?, remainder_task_id? }`（一行任务一个批次，
   「一次运行」的复数形态随 ADR-011 退役）。双水位字段在任务收尾那一笔之后读取（ADR-072 D4
   之前是「模型与文件轮次发布之后」——文件轮次退役了）；`model_caught_up_at` 只在
   `model_verdict = in_sync` 时出现，取自水位行的 `model_settled_at`。回执里文件轮次 /
   pending / drain / publish 那一族格随 ADR-072 一并消失，逐条见 §4.7.1。
+- 被冻结任务吸收的排队行以 `result.status = absorbed_by_running` 结束。沿 `result.absorbed_by_task_id` 查询执行结果。预算拆窗时，`detail.frozen_target_sesno` 保留冻结时的目标，已应用的 `end_sesno` 和 `result.batch.end_sesno` 记录本段实际提交的右端。沿 `result.remainder_task_id` 跟踪余量，承接失败会出现在承接任务上。未确认余量受理时当前任务返回部分成功或失败并附告警。
+
 - **已退役（ADR-072 D5）**：pending 表退役后不再创建 `model_drain` 新行，常量仅供兼容既有事件 / 测试（`src/data_interface/task_registry.rs:20-21`）；
   模型随数据任务同步生成（§4.7.1）。以下原描述仅供追溯——模型持久工作由正式消费者 `kind = "model_drain"`（已退役）分页认领（每页至多 16 根）。状态为
   `running -> succeeded|partial|failed|yielded`；`yielded` 表示初始化门或数据优先级要求让位，
@@ -762,9 +771,9 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 {"task_id":"model-rebuild-7997-...","dbnum":7997,"expected_roots":2720,"state":"new"}
 ```
 
-`state` = `new`（新排一行）或 `merged`（并进该库已排队的行，名单取并集）。相同 dbnum 已有活动重建时
-返回同一 `task_id`。任务调用权威生成根同步并把全部根投入既有模型协调器，不直调整库生成函数；
-不预删旧模型、不改变水位。重建期间同库 `/model/ensure` 返回 409。任务仅进程内有效，重启后需重新调用本端点。
+`state` = `new` 表示新任务，`merged` 表示承接到排队行或复用活动重建。数据库路径按库、源版本、目标会话和生成器区分在途重建。人工重建和生成器核对可复用同一目标。若任务被吸收或拆窗，后续相同请求会返回当前承接任务号，原回执可沿 §4.3 的任务链查询。
+`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window`，`model_start_sesno = 0` 表示整库重算。
+模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。队列仅进程内有效，重启后需重新调用本端点。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不触发任何架构升级。
@@ -1819,6 +1828,10 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
   库类型取登记行，登记表里没有这个库时只能按库号判（配了监听名单、名单外的库 400，原因原文不变）。没配监听名单时与此前逐位相同。
 
 ### 4.8 `GET /api/v1/queue`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`（ADR-011 §9）
+- 默认保留逐行 `waiting_on`。大队列可用 `GET /api/v1/queue?compact=true`，每个阶段只输出一次依赖数组，按 `waiting_on_by_phase[row.waiting_on_phase]` 读取。行上 `waiting_on_count` 是库数，空依赖省略。
+- `wait.queued` 统计排队行，排除挂起和运行中。`oldest_queued_ms` 取最早排队行的年龄，没有可用时间时为 `null`。`running_task_id` 指向当前执行任务，`waiting_for_worker` 统计其他门已放行但前面还有执行中批次的行数。直写阶段保持独占。
+- `queued_ms` 从 `created_at` 计算，含暂停和前置等待。`wait_reason` 可能为 `held`、`data_disabled`、`model_disabled`、`paused`、`link`、`room_resident`、`full_model`、`phase`、`running_batch` 或 `queued`。`waiting_on_gate` 标出常驻房间或全模型工作。运行行可查 `stage_started_at`、`stage_last_progress_at` 和 `stage_idle_ms`，耗时取决于阶段更新进度的频率。
+
 - `GET /queue` → `{ "paused": false, "epoch_id": 7, "blocked_by_phase": "catalogue",
   "blockers": [], "shadowed": [], "rows": [{ "task_id": "db-…", "dbnum": 7997,
   "db_type": "DESI", "phase": "design", "epoch_id": 7,
@@ -1910,8 +1923,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 
 出处：`src/data_interface/batch_worker.rs:47-51`、`:412-434`、`:548-573`；`/health` 在 `handlers.rs:1000` / `:1189` 带出。
 
-- 数据批次**不自动重试**：`DATA_BATCH_PARK_AFTER = 1`（`batch_worker.rs:51`），失败一次即 park。新会话（文件右端 `end_sesno` 前进）、
-  人工执行（`POST /api/v1/update/execute`）或重启进程（账本在进程内）才清账；清账不治病因，先修 §4.8.2 里那句 `reason`。
+- 数据批次失败一次即停跑（`DATA_BATCH_PARK_AFTER = 1`）。请先处理 §4.8.2 中 `reason` 记录的原因。更高版本到达或人工执行成功登记重试窗口后可继续。重启会清空进程内账本。
 - **停法只有这一套，进来的原因有三种**（`cause`，`batch_worker::ParkCause`）：
   - `data_batch`：数据窗口没收口；
   - `model_only`：`ModelOnly` 失败，且没有一根还会按退避重试——失败的根都已判死（同一错误连败 5 次），或败在没有逐根的账可托付的地方。
@@ -1922,12 +1934,9 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
     就停下等人。没到上限时的次数在 `/health.whole_library_retries`（下）。
   - 三种谁先到谁算。缺省上限 3 小于判死线 5，所以从没盖过水位的库上先到的是第三种；盖过水位的库重试只重算欠账的根，
     不数第三种。
-- 解除按原因给（`unblock`）。三种原因现在是同样三条路——新会话、人工执行、重启——差别只在人工那一条的措辞：
-  `data_batch` 的库还有窗口可跑，`update/execute` 清账并重跑窗口；后两种的库数据多半已经追平，`update/execute` 在「已是最新」
-  那里同样清账、清失败根的退避，并当场重排模型补算（**2026-11-12 起**，回执 `model_retry_released`，§4.3；此前它在清账之前
-  早退，这两种原因的人工那一条只有整库重排），措辞是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，
-  模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」。
-  `model/rebuild` 仍可用：它从头重算全库，排的任务不过 park 那道闸；成了账就清，不成仍停着。
+- 数据窗口失败时，选中该库调用 `POST /api/v1/update/execute`。只有实际排上后继数据窗口，才可通过人工重试解除该库阻断。空选择、仅选其他库或没有后继时，原有阻断保留。
+- 模型失败时，修复原因后选中该库执行更新。数据已追平、同库没有在跑批次且无数据失败账时，才可释放模型重试和退避。请核对 `model_retry_released` 和 `warnings`，详见 §4.3。
+- 需要重算全库模型时可调用 `POST /api/v1/dbnums/{dbnum}/model/rebuild`。排队后仍受系统库、房间、全模型及适用的失败阻断约束，受理本身不会解除这些阻断。
 - 账为空时整格为 `null`；否则按 dbnum（字符串键）一项（这里的每一项都是「已经停了」的库）：
 
 | 字段 | 类型 | 说明 |
@@ -1943,7 +1952,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 ```json
 "batch_failures": {
   "7997": { "streak": 1, "parked": true, "cause": "data_batch",
-            "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
+            "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（选中该库，排上重试窗口后清账）", "重启进程（账本在进程内）"],
             "end_sesno": 92, "reason": "读取增量数据失败: …",
             "first_at": "2026-10-27T10:15:00+08:00", "last_at": "2026-10-27T10:15:00+08:00" }
 }
@@ -2028,7 +2037,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 | `last_reason` | string | 失败账上的那一句（同 §4.8.1 的 `reason`：只跑模型的任务有失败的根时是根摘要，其余是 `warnings.last()`）；权威那句在同 dbnum 的 `batch_failure` 记录里 |
 | `first_at` / `last_at` | string | |
 | `auto_retry` | bool | 恒 `false` |
-| `unblock` | array | 三条解法，按 `cause` 给。`data_batch`：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（显式重试，立即清零）」/「重启进程（账本在进程内）」；`model_only` 与 `whole_library_retry_limit`：人工那一条是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」（2026-11-12 起；此前的记录里这一条是整库重排） |
+| `unblock` | array | 三条解法，按 `cause` 给。`data_batch`：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（选中该库，排上重试窗口后清账）」/「重启进程（账本在进程内）」；`model_only` 与 `whole_library_retry_limit`：人工那一条是「修好原因后 POST /api/v1/update/execute（选中已追平且无在跑批次或数据失败账的库，清除模型重试限制并尝试补算。整库重算用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」（2026-11-12 起；此前的记录里这一条是整库重排） |
 | `unblock_note` | string | 「三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。」 |
 
 ```json
@@ -2036,7 +2045,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
     { "event": "batch_park", "at": "2026-10-27T10:15:01+08:00", "dbnum": 7997, "db_type": "DESI", "project": "HD",
       "phase": "design", "streak": 1, "max_attempts": 1, "cause": "data_batch", "end_sesno": 92, "file_path": "...",
       "last_reason": "读取增量数据失败: …", "first_at": "...", "last_at": "...", "auto_retry": false,
-      "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
+      "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（选中该库，排上重试窗口后清账）", "重启进程（账本在进程内）"],
       "unblock_note": "三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。" },
     { "event": "batch_failure", "at": "2026-10-27T10:15:00+08:00", "task_id": "db-20261027-101500-000041",
       "project": "HD", "dbnum": 7997, "db_type": "DESI", "phase": "design", "epoch_id": 7, "state": "failed",

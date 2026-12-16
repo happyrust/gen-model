@@ -106,6 +106,7 @@ async fn enqueue_full_rebuild(
     state: &DbnumState,
 ) -> anyhow::Result<crate::runtime_exec::increment_host::Enqueued> {
     let dbnum = state.dbnum;
+    let _admission = super::increment_host::rebuild::admission_lock(dbnum).lock_owned().await;
     let source = tokio::task::spawn_blocking(move || {
         crate::model::source::latest_source_version(dbnum)
     })
@@ -135,12 +136,12 @@ async fn enqueue_full_rebuild(
         regen_roots: Vec::new(),
         catalogue_stamps: BTreeMap::new(),
     };
-    let outcome = increment.enqueue(&found, false);
+    let (outcome, task_id) = super::increment_host::rebuild::enqueue_full(increment, &found, source, None)?;
     println!(
-        "生成器核对已排整库重排 dbnum={dbnum} model=0→{} intent={} outcome={:?} task={}",
-        state.applied_sesno, outcome.info.intent, outcome.outcome, outcome.info.task_id
+        "生成器核对已排整库重排 dbnum={dbnum} model=0→{} outcome={outcome:?} task={task_id}",
+        state.applied_sesno
     );
-    Ok(outcome.outcome)
+    Ok(outcome)
 }
 
 /// 运行期入口（`update/execute`）：读登记表与落款，对当前 MDB 里、监听域内、盖过模型水位的 DESI 库逐个判，
@@ -279,7 +280,7 @@ mod tests {
         let production = source.split_once("#[cfg(test)]").expect("test boundary").0;
         assert!(production.contains("BatchIntent::ModelOnly"));
         assert!(production.contains("model_start_sesno: Some(0)"));
-        assert!(production.contains("increment.enqueue("));
+        assert!(production.contains("rebuild::enqueue_full("));
         for forbidden in ["UPDATE dbnum_watermark", "DELETE", "wipe_dbnum", "REMOVE"] {
             assert!(!production.contains(forbidden), "{forbidden}");
         }

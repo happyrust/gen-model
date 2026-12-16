@@ -1295,6 +1295,22 @@ fn native_watch_skips_a_file_while_its_landing_window_is_open() {
 }
 
 #[test]
+fn a_full_watcher_buffer_marks_only_distinct_overflow_and_clears_on_take() {
+    use super::super::WatchPendingNotes;
+    let paths: Vec<_> = (0..1000).map(|i| std::path::PathBuf::from(format!("ams{i}_0001"))).collect();
+    let mut pending = WatchPendingNotes::default();
+    pending.note_paths(&paths[..64]);
+    pending.note_paths(&paths[..64]);
+    assert!(!pending.overflowed);
+    pending.note_paths(&paths[64..65]);
+    assert!(std::mem::take(&mut pending).overflowed);
+    assert!(!pending.overflowed);
+    pending.note_paths(&paths);
+    assert!(pending.overflowed);
+    assert_eq!(pending.paths.len(), WatchPendingNotes::MAX_PATHS);
+}
+
+#[test]
 fn drain_watch_signals_and_notes_preserves_subsequent_notifications() {
     let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
     let notes = std::sync::Mutex::new(super::super::WatchPendingNotes::default());

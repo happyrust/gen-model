@@ -121,11 +121,11 @@ impl ParkCause {
         match self {
             Self::DataBatch => [
                 "文件长出新会话（右端 sesno 前进）",
-                "POST /api/v1/update/execute（显式重试，立即清零）",
+                "POST /api/v1/update/execute（选中该库，排上重试窗口后清账）",
                 "重启进程（账本在进程内）",
             ],
             Self::ModelOnly | Self::WholeLibraryRetryLimit => [
-                "修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）",
+                "修好原因后 POST /api/v1/update/execute（选中已追平且无在跑批次或数据失败账的库，清除模型重试限制并尝试补算。整库重算用 POST /api/v1/dbnums/{dbnum}/model/rebuild）",
                 "文件长出新会话（右端 sesno 前进；旧账作废，从头再数）",
                 "重启进程（账本在进程内；启动核对会再排，从头再数）",
             ],

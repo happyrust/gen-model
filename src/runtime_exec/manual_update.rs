@@ -88,7 +88,19 @@ pub(crate) fn release_model_retry(
     increment: &IncrementHost,
     dbnum: u32,
 ) -> Option<ModelRetryReleased> {
+    // 已追平的数据不构成对失败数据窗口的重试。派发、失败阻断和收尾均经过同一把闸。
+    let _activation = increment.epoch_activation_guard();
+    if increment.is_batch_running(dbnum)
+        || increment.peek_batch_failure(dbnum, 0).is_some_and(|entry| {
+            entry.cause == crate::runtime_exec::increment_host::ParkCause::DataBatch
+        })
+    {
+        return None;
+    }
     let failure = increment.release_batch_failure(dbnum);
+    if failure.is_some_and(|entry| entry.cause.is_some()) {
+        increment.lift_model_retry_blockers(dbnum);
+    }
     let backoff_cleared_roots = crate::model_domain::model_root_ledger::clear_backoff(dbnum);
     if failure.is_none() && backoff_cleared_roots == 0 {
         return None;
@@ -2445,10 +2457,6 @@ impl<'a> ManualUpdateService<'a> {
                 },
                 cand.file_latest_sesno,
             );
-            // 人工执行是显式的重试指令：清掉该库的连败账（batch_worker 的
-            if source.is_manual() {
-                self.increment.reset_batch_failure(dbnum);
-            }
             to_enqueue.push(DiscoveredBatch {
                 project: cand.project.clone(),
                 dbnum,
@@ -2497,17 +2505,45 @@ impl<'a> ManualUpdateService<'a> {
             // 开 epoch → 装清单 → 入队 → 收养，一把活动闸、没有 `.await`：与启动 / 周期重扫
             // 互斥，两边谁也插不进对方中间；先装清单再入队与 increment_manager 同序。
             let _activation = self.increment.epoch_activation_guard();
-            let epoch_id = self.increment.begin_discovery();
-            self.increment
-                .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
-            self.increment.set_phase_totals(epoch_id, manifest_totals);
-            self.increment.set_shadowed(epoch_id, shadowed);
+            // 局部选择、无变化和在飞批次都不能用一份不完整的清单取代当前轮次。
+            let active = self.increment.initialization_snapshot();
+            let extend = active.epoch_id != 0
+                && (selected_dbnums.is_some() || to_enqueue.is_empty()
+                    || active.model_in_flight || !self.increment.running_data_dbnums().is_empty());
+            let epoch_id = if extend {
+                self.increment.merge_blockers(active.epoch_id, phase_blockers);
+                self.increment.merge_shadowed(active.epoch_id, shadowed);
+                active.epoch_id
+            } else {
+                let epoch_id = self.increment.begin_discovery();
+                self.increment
+                    .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
+                self.increment.set_phase_totals(epoch_id, manifest_totals);
+                self.increment.set_shadowed(epoch_id, shadowed);
+                epoch_id
+            };
             for mut found in to_enqueue {
                 found.epoch_id = epoch_id;
                 let dbnum = found.dbnum;
                 // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
                 // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
                 let outcome = self.increment.enqueue(&found, false);
+                if extend && outcome.entered_epoch {
+                    self.increment.adopt_rows(epoch_id, [crate::runtime_exec::increment_host::AdoptedRow {
+                        dbnum,
+                        task_id: outcome.info.task_id.clone(),
+                        phase: found.phase,
+                        held: false,
+                        from_epoch: epoch_id,
+                    }]);
+                }
+                // 只有确有后继行的显式重试才可清除该库的失败账。
+                if source.is_manual() && outcome.info.position > 0 {
+                    self.increment.reset_batch_failure(dbnum);
+                    if extend {
+                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
+                    }
+                }
                 // `previous_observed_sesno` 是 `merged_sesnos` 的基线，入队时冻结、随
                 // 队列行传给 worker，此后只活在内存里。2026-08-17 的九场景全红就是栽在
                 self.increment.debug_trace(TracePoint::Enqueue, dbnum, || {

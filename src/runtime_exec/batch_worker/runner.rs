@@ -30,7 +30,7 @@ use super::{
     failure_reason, idle_round, ledger_failure_sentence, progress_sink, refresh_candidate,
     render_batch_finished_line, render_batch_steps_line, render_failure_reason_lines,
     rescan_for_phase_or_scope, schedule_frozen_source_replacement, set_active_task_stage,
-    update_active_end_sesno, update_active_frozen_source_token, whole_library_model_only,
+    update_active_end_sesno, update_active_frozen_source_token,
     worker_liveness,
 };
 
@@ -73,7 +73,10 @@ pub struct DataBatchTaskResult {
     /// 仅在模型已追平时出现，取自 `dbnum_watermark.model_settled_at`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_caught_up_at: Option<String>,
-    /// 初始化自行收尾，未执行模型的任务只关闭写入标记。
+    /// 本段已提交但尚未追平时，承接剩余窗口的独立任务号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remainder_task_id: Option<String>,
+    /// 执行体传给收尾的模型处理结果，不写入任务回执。
     #[serde(skip)]
     pub(crate) model_phase: ModelPhase,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
@@ -408,6 +411,7 @@ pub(crate) async fn run_one_batch_isolated(
         .record_batch_failure(dbnum, end_sesno, &message, park_cause, phase);
     mgr.increment
         .record_failure_barrier(epoch_id, park_cause, streak, blocker);
+    crate::runtime_exec::increment_host::rebuild::task_ended(dbnum, &task_id, None);
     mgr.increment.finish(dbnum);
     registry.finish(
         &task_id,
@@ -527,6 +531,7 @@ pub(crate) async fn run_one_batch(
             warnings: vec![reason],
             model_verdict: None,
             model_caught_up_at: None,
+            remainder_task_id: None,
             model_phase: ModelPhase::Skipped,
             room_recompute: None,
             room_generation_at_start: None,
@@ -561,6 +566,7 @@ pub(crate) async fn run_one_batch(
                                     )],
                                     model_verdict: None,
                                     model_caught_up_at: None,
+                                    remainder_task_id: None,
                                     model_phase: ModelPhase::Skipped,
                                     room_recompute: None,
                                     room_generation_at_start: None,
@@ -668,6 +674,7 @@ pub(crate) async fn run_one_batch(
                         warnings: std::mem::take(&mut warnings),
                         model_verdict: None,
                         model_caught_up_at: None,
+                        remainder_task_id: None,
                         model_phase: ModelPhase::Skipped,
                         room_recompute: None,
                         room_generation_at_start: None,
@@ -696,7 +703,7 @@ pub(crate) async fn run_one_batch(
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
     let whole_library_run = (booking == DataFailureBooking::Untouched
-        && whole_library_model_only(&job))
+        && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
             .note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure)
@@ -784,6 +791,7 @@ pub(crate) async fn run_one_batch(
     }
     let result_json = serde_json::to_value(&result).unwrap_or_default();
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
+    crate::runtime_exec::increment_host::rebuild::task_ended(job.dbnum, &task_id, None);
     mgr.increment.finish(job.dbnum);
     if let Some(batch) = applied_batch {
         if let Some((sync_start, sync_start_time, sync_end, sync_end_time)) =

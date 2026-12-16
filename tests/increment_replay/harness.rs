@@ -861,6 +861,32 @@ impl Service {
         })
     }
 
+    /// 同时发出请求，保留各自的原始回执，避免串行重试掩盖并发准入问题。
+    pub fn post_burst(&self, route: &str, body: Value, count: usize) -> Vec<Value> {
+        let url = format!("{}/{route}", self.base);
+        self.runtime.block_on(async {
+            let mut requests = tokio::task::JoinSet::new();
+            let start = std::sync::Arc::new(tokio::sync::Barrier::new(count));
+            for _ in 0..count {
+                let start = start.clone();
+                let request = self.client.post(&url).json(&body).timeout(Duration::from_secs(120));
+                requests.spawn(async move {
+                    start.wait().await;
+                    let response = request.send().await.expect("burst request");
+                    let status = response.status();
+                    let value = response.json::<Value>().await.expect("receipt");
+                    assert_eq!(status.as_u16(), 202, "{value}");
+                    value
+                });
+            }
+            let mut receipts = Vec::new();
+            while let Some(reply) = requests.join_next().await {
+                receipts.push(reply.expect("burst client"));
+            }
+            receipts
+        })
+    }
+
     pub fn post(&self, route: &str, body: Value) -> Value {
         let url = format!("{}/{route}", self.base);
         let started = Instant::now();

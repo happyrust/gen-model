@@ -27,14 +27,13 @@ pub async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         static_assets: state.static_assets,
         capabilities: model_capabilities(),
     };
-    Json(
-        aios_database::runtime_exec::runtime_status::collect_health(
-            &state.increment,
-            state.element_attributes.health(),
-            ctx,
-        )
-        .await,
-    )
+    let mut health = aios_database::runtime_exec::runtime_status::collect_health(
+        &state.increment,
+        state.element_attributes.health(),
+        ctx,
+    ).await;
+    health["update_work"] = state.update_work.snapshot();
+    Json(health)
 }
 
 /// GET /api/v1/trace — 取进程内的增量链路追踪环形缓存。

@@ -19,7 +19,17 @@ impl BatchIntent {
         match self {
             Self::ModelOnly => Some(floor.unwrap_or(0).max(0)),
             Self::Reinitialize => Some(0),
-            Self::ApplyWindow => floor,
+            Self::ApplyWindow => floor.map(|v| v.max(0)),
+        }
+    }
+
+    /// 只有显式合入的模型请求能把普通数据窗提升为整库重算。
+    /// 模型水位表中尚未建模的 0 不在这里参与判断。
+    pub fn requests_full_model(self, model_start_sesno: Option<i32>) -> bool {
+        match self {
+            Self::ModelOnly => model_start_sesno.is_none_or(|floor| floor <= 0),
+            Self::ApplyWindow => model_start_sesno.is_some_and(|floor| floor <= 0),
+            Self::Reinitialize => false,
         }
     }
 
@@ -98,8 +108,11 @@ pub fn enqueue(
         if !hold || queued.startup_room {
             queued.held = false;
         }
-        // 独立任务的 epoch 0 不能解除已排队的阶段约束，旧一轮的余量也不能覆盖新一轮。
-        if epoch_id >= queued.epoch_id {
+        // 模型请求的零轮次不能改写数据阶段，旧轮次余量不能覆盖新的登记。
+        if epoch_id > queued.epoch_id
+            || (epoch_id == queued.epoch_id
+                && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly))
+        {
             queued.phase = phase;
             queued.epoch_id = epoch_id;
         }
@@ -141,6 +154,9 @@ pub fn enqueue(
                 .max(running_end.map_or(i32::MIN, |end| end.saturating_add(1)));
             let next_end = queued.end_sesno.max(file_latest_sesno);
             if !covers(next_start, next_end) {
+                if let Some(floor) = queued.model_start_sesno {
+                    queued.start_sesno = floor.saturating_add(1).min(queued.end_sesno);
+                }
                 return if previous_model_start != queued.model_start_sesno {
                     Enqueued::Merged
                 } else {
@@ -181,6 +197,15 @@ pub fn enqueue(
         };
     }
 
+    // 数据窗已经在运行或已提交时，显式的模型范围仍须排在它后面。
+    let intent = if intent == BatchIntent::ApplyWindow
+        && model_start_sesno.is_some()
+        && running_end.unwrap_or(applied_sesno) >= file_latest_sesno
+    {
+        BatchIntent::ModelOnly
+    } else {
+        intent
+    };
     let effective_end_sesno = if intent == BatchIntent::ModelOnly {
         running_end
             .map(|end| end.max(file_latest_sesno))
@@ -195,8 +220,8 @@ pub fn enqueue(
             Enqueued::BehindRunning,
         ),
         (None, BatchIntent::Reinitialize) => (reinitialize_start(file_latest_sesno), Enqueued::New),
-        (Some(end), BatchIntent::ApplyWindow) => (end + 1, Enqueued::BehindRunning),
-        (None, BatchIntent::ApplyWindow) => (applied_sesno + 1, Enqueued::New),
+        (Some(end), BatchIntent::ApplyWindow) => (end.saturating_add(1), Enqueued::BehindRunning),
+        (None, BatchIntent::ApplyWindow) => (applied_sesno.saturating_add(1), Enqueued::New),
         (Some(_), BatchIntent::ModelOnly) => (
             model_start_sesno.unwrap_or(applied_sesno).saturating_add(1),
             Enqueued::BehindRunning,

@@ -292,6 +292,9 @@ WholeModelPreserved ==
 EpochGatePreserved ==
     wholeDue => desiRowEpoch # 0
 
+ModelMergeKeepsDataEpoch ==
+    desiRowState = "queued" => desiRowEpoch # 0
+
 PhaseBarrierRespected ==
     ~lastDispatchBad
 

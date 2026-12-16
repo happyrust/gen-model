@@ -153,8 +153,6 @@ pub(crate) async fn execute_frozen_batch(
     // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
     let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
-    // 房间段要的源身份：本任务冻住的那份文件世代（`cand` 随后被移进执行体，这里留一份）。
-    let frozen_source = cand.frozen.clone();
     let mut result = if job.intent == BatchIntent::ModelOnly {
         execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new()).await
     } else {
@@ -176,15 +174,24 @@ pub(crate) async fn execute_frozen_batch(
     if let Some(committed_end_sesno) = committed_end_sesno
         && committed_end_sesno < file_latest_sesno
     {
-        requeue_window_remainder(
+        result.remainder_task_id = requeue_window_remainder(
             &mgr.increment,
             job,
             committed_end_sesno,
             file_latest_sesno,
         );
-        result.warnings.push(format!(
-            "本批只应用到 sesno {committed_end_sesno}（文件最新 {file_latest_sesno}），余量已排回队列继续"
-        ));
+        if let Some(task_id) = &result.remainder_task_id {
+            result.warnings.push(format!(
+                "本批只应用到 sesno {committed_end_sesno}（文件最新 {file_latest_sesno}），余量由任务 {task_id} 继续"
+            ));
+        } else {
+            if result.status != ManualUpdateStatus::Failed {
+                result.status = ManualUpdateStatus::Partial;
+            }
+            result.warnings.push(format!(
+                "本批只应用到 sesno {committed_end_sesno}（文件最新 {file_latest_sesno}），未确认余量入队，需要重扫"
+            ));
+        }
     }
 
     let initialization_closed_task = result.model_phase == ModelPhase::ClosedByInitialization;
@@ -1267,12 +1274,6 @@ pub(crate) fn room_generation_stamp_of(
     }
 }
 
-/// 「整库重排的 ModelOnly」：起点模型水位为 0 / 缺席，`DbSet@T` 上的每一个根都在本任务重算。
-pub(crate) fn whole_library_model_only(job: &FrozenBatch) -> bool {
-    job.intent == crate::runtime_exec::increment_host::BatchIntent::ModelOnly
-        && job.model_start_sesno.is_none_or(|floor| floor <= 0)
-}
-
 /// 本任务成了要盖的库级目录落款（ADR-079：随 `gen_root` 退役，逐根的 `published_model_target.catalogue`
 /// 收成每库一份，写在水位行上）。两种任务有资格说「这个库的整份模型与该目录到这一版一致」：
 ///   `CATA dbnum → 会话`——**不**从回执反推，免得把同期也前移了、却还没核对过的另一个目录库一并盖掉；
@@ -1354,19 +1355,22 @@ fn model_replay_after_window(
     }
 }
 
+/// 保留数据窗口的删除、级联和后置动作。全库清单在 T 端仍在的根不能被旧删除动作抹掉。
 fn model_replay_work(
-    planned: Vec<ModelWorkItem>,
+    work_items: Vec<ModelWorkItem>,
     window_actions: Vec<ModelWorkItem>,
 ) -> (Vec<ModelWorkItem>, Vec<ModelWorkItem>) {
-    let (roots, mut actions): (Vec<_>, Vec<_>) = planned
+    let (roots, mut actions): (Vec<_>, Vec<_>) = work_items
         .into_iter()
         .partition(|item| item.action == ModelWorkAction::RegenRoot);
     if !window_actions.is_empty() {
-        actions.extend(window_actions);
-        actions.sort_by(|a, b| {
-            (a.action, &a.target_refno).cmp(&(b.action, &b.target_refno))
-        });
-        actions.dedup_by(|a, b| a.action == b.action && a.target_refno == b.target_refno);
+        let live: std::collections::BTreeSet<_> = roots.iter()
+            .map(|item| (item.dbnum, item.target_refno.as_str())).collect();
+        actions.extend(window_actions.into_iter().filter(|item| {
+            !matches!(item.action, ModelWorkAction::DeleteCleanup | ModelWorkAction::Transform)
+                || !live.contains(&(item.dbnum, item.target_refno.as_str()))
+        }));
+        crate::model::window_root_plan::normalize_recovery_items(&mut actions);
     }
     (roots, actions)
 }
@@ -1393,7 +1397,11 @@ pub(crate) async fn execute_model_only_body(
             cand.file_latest_sesno,
         ),
     };
-    let floor = job.model_start_sesno.filter(|value| *value > 0);
+    let floor = if job.requests_full_model() {
+        None
+    } else {
+        Some(job.model_start_sesno.unwrap_or(cand.file_latest_sesno))
+    };
     // 规划器把这一窗的工作项**直接交回**（ADR-072 D5：任务计划在内存，不再写 pending 行
     let planned = match crate::model::window_root_plan::reconcile_startup_window(
         job.dbnum,
@@ -1420,6 +1428,7 @@ pub(crate) async fn execute_model_only_body(
                 warnings: std::mem::take(warnings),
                 model_verdict: None,
                 model_caught_up_at: None,
+                remainder_task_id: None,
                 model_phase: ModelPhase::Skipped,
                 room_recompute: None,
                 room_generation_at_start: None,
@@ -1499,34 +1508,18 @@ pub(crate) async fn execute_model_only_body(
                 (Vec::new(), true)
             }
             Ok(pending) => {
-                // 明确要重算的根（目录级联反查命中的名单，ADR-071 S4）随任务本身进来，与规划器
-                // 排出来的根、级联展开出来的根、持久化跨库交接折出的根并成一张工作单。
-                let mut worklist = explicit_regen_units(job, target.sesno as i32);
-                worklist.extend(regen_items.iter().map(unit_task_from_regen_item));
-                worklist.extend(derived_units);
-                if let Some((generation, folded, _)) = pending {
-                    consumed_handoff_generation = Some(generation);
-                    if !folded.unresolved.is_empty() {
-                        warnings.push(format!(
-                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
-                            folded.unresolved.len(),
-                            target.sesno,
-                            folded.unresolved
-                        ));
-                    }
-                    worklist.extend(folded.roots.into_iter().map(|root| UnitTask {
-                        dbnum: job.dbnum,
-                        root_refno: root.refno,
-                        noun: root.noun,
-                        source_end_sesno: target.sesno as i32,
-                        attempts: 0,
-                        old_owner: None,
-                        new_owner: None,
-                        transform: None,
-                        unit_publish: None,
-                    }));
-                }
-                let worklist = merge_unit_worklist(worklist);
+                let worklist = task_worklist(
+                    job,
+                    target.sesno as i32,
+                    regen_items.iter().map(unit_task_from_regen_item).collect(),
+                    derived_units,
+                    &side_actions,
+                    pending.map(|(generation, folded, _)| {
+                        consumed_handoff_generation = Some(generation);
+                        folded
+                    }),
+                    warnings,
+                );
                 run_unit_worklist(
                     env,
                     mgr,
@@ -1556,8 +1549,8 @@ pub(crate) async fn execute_model_only_body(
     // `build_model_update_plan_from_window`，本窗碰了房间定义族时 `RoomOnly` 工作项就在 `side_actions`
     // 里（`run_model_side_actions` 不认它，只是带过）；开工前对齐换了房间代号是第二条触发。此前这里
     // 硬编码 `None`，停机期间的 PANE 改动经启动追平进来就被静默吃掉。真跑在执行体收尾段（刷盘之后）。
-    // 再来一遍是 O(本库) 的空转，且 durable 侧的对齐承诺已由 `whole_library_model_only` 那一句盖上。
-    let room_recompute = if failed || whole_library_model_only(job) {
+    // 整库重排已经计算每根的房间边，收尾只需核对开工代号。
+    let room_recompute = if failed || job.requests_full_model() {
         None
     } else {
         admission.into_request(&side_actions, Some(&room_reference))
@@ -1575,7 +1568,8 @@ pub(crate) async fn execute_model_only_body(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
-        model_phase: if whole_library_model_only(job) {
+        remainder_task_id: None,
+        model_phase: if job.requests_full_model() {
             ModelPhase::WholeLibrary
         } else {
             ModelPhase::Executed
@@ -1588,27 +1582,54 @@ pub(crate) async fn execute_model_only_body(
     }
 }
 
-/// 任务随身带来的**明确根名单**（[`FrozenBatch::regen_roots`]，目录级联反查命中的根）→ 工作单。
-/// 生成时点取任务的目标会话（ADR-054：文件最新）；它们是本任务的新单元（`attempts = 0`、无队列
-/// revision），与规划器的待重试按 `(dbnum, root)` 去重合并。
-pub(crate) fn explicit_regen_units(
+/// 明确要求重算的根（目录、反向级联、跨库交接）覆盖局部发布和刚体前移。
+/// 删除动作按库和根裁决，不能由失败重试或过期名单重新加回。
+fn task_worklist(
     job: &FrozenBatch,
-    source_end_sesno: i32,
-) -> Vec<crate::runtime_exec::manual_update::UnitTask> {
-    job.regen_roots
-        .iter()
-        .map(|root| crate::runtime_exec::manual_update::UnitTask {
-            dbnum: job.dbnum,
-            root_refno: root.refno.clone(),
-            noun: root.noun.clone(),
-            source_end_sesno,
-            attempts: 0,
-            old_owner: None,
-            new_owner: None,
-            transform: None,
-            unit_publish: None,
-        })
-        .collect()
+    target: i32,
+    mut planned: Vec<UnitTask>,
+    mut forced: Vec<UnitTask>,
+    actions: &[ModelWorkItem],
+    pending: Option<crate::model::cross_db_handoff::FoldedRoots>,
+    warnings: &mut Vec<String>,
+) -> Vec<UnitTask> {
+    let folded = pending.unwrap_or_default();
+    if !folded.unresolved.is_empty() {
+        warnings.push(format!(
+            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
+            folded.unresolved.len(), target, folded.unresolved
+        ));
+    }
+    forced.extend(job.regen_roots.iter().chain(&folded.roots).map(|root| UnitTask {
+        dbnum: job.dbnum,
+        root_refno: root.refno.clone(),
+        noun: root.noun.clone(),
+        source_end_sesno: target,
+        attempts: 0,
+        old_owner: None,
+        new_owner: None,
+        transform: None,
+        unit_publish: None,
+    }));
+    let deleted: std::collections::BTreeSet<_> = actions.iter()
+        .filter(|item| item.action == ModelWorkAction::DeleteCleanup)
+        .map(|item| (item.dbnum, item.target_refno.as_str())).collect();
+    let full: std::collections::BTreeSet<_> = forced.iter()
+        .map(|unit| (unit.dbnum, unit.root_refno.as_str())).collect();
+    // 每个合并来源都必须撤销提示，否则普通合并保留的非空值会再次胜出。
+    for unit in &mut planned {
+        if full.contains(&(unit.dbnum, unit.root_refno.as_str())) {
+            unit.transform = None;
+            unit.unit_publish = None;
+        }
+    }
+    // 整库清单来自 DbSet@T，已包含所有还活着的强制根。
+    // 不把 T 端已消失且从未落库的旧名单补回来。
+    if !job.requests_full_model() {
+        planned.extend(forced);
+    }
+    planned.retain(|unit| !deleted.contains(&(unit.dbnum, unit.root_refno.as_str())));
+    merge_unit_worklist(planned)
 }
 
 /// 规划器排出来的一条 `RegenRoot` 工作项 → 本任务的一个交付单元（整根重算，无刚体前移 /
@@ -1894,21 +1915,30 @@ pub(crate) fn window_remainder_batch(
     }
 }
 
-/// 截断窗口的余量排回队列（ADR-017 拆窗）。不指望下一轮重扫——那要等一个
-/// IDLE_WAKE，一段积压会被拖成分钟级的等待链。`hold = false`：本 dbnum 正在被
+/// 立即把余量排到独立的后继行，不能把当前运行行的覆盖回执当成受理成功。
 pub(crate) fn requeue_window_remainder(
     increment: &IncrementHost,
     job: &FrozenBatch,
     committed_end_sesno: i32,
     file_latest_sesno: i32,
-) {
+) -> Option<String> {
     let found = window_remainder_batch(job, committed_end_sesno, file_latest_sesno);
     let outcome = increment.enqueue_remainder(&job.task_id, &found);
+    if outcome.info.position == 0
+        || outcome.info.task_id.is_empty()
+        || outcome.info.task_id == job.task_id
+        || outcome.info.start_sesno > committed_end_sesno.saturating_add(1)
+        || outcome.info.end_sesno < file_latest_sesno
+    {
+        return None;
+    }
+    super::increment_host::rebuild::task_ended(job.dbnum, &job.task_id, Some(&outcome.info.task_id));
     increment.inherit_node_origin(job.dbnum);
     println!(
         "dbnum={} 截断窗口余量已排队：sesno {}..={}（task {}）",
         job.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
     );
+    Some(outcome.info.task_id)
 }
 
 pub(crate) fn failed_window_result(
@@ -1950,6 +1980,7 @@ pub(crate) fn failed_window_result(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
+        remainder_task_id: None,
         model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
@@ -1984,7 +2015,7 @@ pub(crate) async fn execute_frozen_batch_body(
     let crate::runtime_exec::manual_update::DbnumExecOutcome {
         already_applied,
         mut batch,
-        unit_tasks: mut new_units,
+        unit_tasks: new_units,
         warnings: exec_warnings,
         side_actions,
         mut initialization,
@@ -2050,7 +2081,9 @@ pub(crate) async fn execute_frozen_batch_body(
         result.batch = batch;
         return result;
     }
-    let defer_model_phase = model_phase_is_deferred(model_incremental, applied);
+    let truncated_rebuild = job.requests_full_model()
+        && batch.as_ref().is_some_and(|data| data.end_sesno < cand.file_latest_sesno);
+    let defer_model_phase = model_phase_is_deferred(model_incremental, applied) || truncated_rebuild;
     // 房间半边（开工前对齐常驻房间参照、冻本任务的房间计算器、查 durable 对齐欠账）只有模型半边用得着。
     // （`sys_meta_changes_never_create_model_work`），却按阶段序排在同一次 SAVEWORK 连带的设计库窗口前头：
     // 顺序与代价都不变。目录批次（CATA）可能带目录级联的根名单，照旧走模型半边。
@@ -2133,7 +2166,9 @@ pub(crate) async fn execute_frozen_batch_body(
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场
         // 只能绕到 `/api/v1/tasks/<id>` 回执里才拿到真错。让位不等于成功，
-        if applied && !model_incremental {
+        if applied && truncated_rebuild {
+            warnings.push("整库模型重算随余量排回，提交到目标会话后再执行".to_owned());
+        } else if applied && !model_incremental {
             println!(
                 "dbnum={} 数据应用完成，水位已推进；model_incremental=false，本窗模型工作不执行，模型阶段开启后由恢复任务按凭证缺口重排",
                 job.dbnum
@@ -2175,32 +2210,18 @@ pub(crate) async fn execute_frozen_batch_body(
                 (Vec::new(), true)
             }
             Ok(pending) => {
-                // 明确要重算的根（目录级联并进这条 ApplyWindow 时带来的名单）也进本任务的工作单。
-                new_units.extend(explicit_regen_units(job, handoff_sesno));
-                new_units.extend(derived_units);
-                if let Some((generation, folded, _)) = pending {
-                    consumed_handoff_generation = Some(generation);
-                    if !folded.unresolved.is_empty() {
-                        warnings.push(format!(
-                            "持久化跨库交接有 {} 个元素在会话 {} 下找不到生成根: {:?}",
-                            folded.unresolved.len(),
-                            handoff_sesno,
-                            folded.unresolved
-                        ));
-                    }
-                    new_units.extend(folded.roots.into_iter().map(|root| UnitTask {
-                        dbnum: job.dbnum,
-                        root_refno: root.refno,
-                        noun: root.noun,
-                        source_end_sesno: handoff_sesno,
-                        attempts: 0,
-                        old_owner: None,
-                        new_owner: None,
-                        transform: None,
-                        unit_publish: None,
-                    }));
-                }
-                let worklist = merge_unit_worklist(new_units);
+                let worklist = task_worklist(
+                    job,
+                    handoff_sesno,
+                    new_units,
+                    derived_units,
+                    &side_actions,
+                    pending.map(|(generation, folded, _)| {
+                        consumed_handoff_generation = Some(generation);
+                        folded
+                    }),
+                    warnings,
+                );
                 run_unit_worklist(
                     env,
                     mgr,
@@ -2263,6 +2284,7 @@ pub(crate) async fn execute_frozen_batch_body(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
+        remainder_task_id: None,
         model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
         room_recompute,
         // 整库请求已由模型执行体接管。

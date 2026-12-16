@@ -17,6 +17,7 @@
 mod assertions;
 mod case;
 mod harness;
+mod queue;
 mod seed_cache;
 
 use std::collections::{BTreeMap, BTreeSet};

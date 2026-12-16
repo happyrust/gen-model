@@ -64,6 +64,14 @@ struct RowMeta {
     catalogue_stamps: BTreeMap<u32, u32>,
     node_origin: Option<NodeOrigin>,
     rescan: bool,
+    // 派发时的许可决定冻结点能否接收后来排入的模型工作。
+    data_only: bool,
+}
+
+impl RowMeta {
+    fn has_model_work(&self) -> bool {
+        !self.regen_roots.is_empty() || !self.catalogue_stamps.is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -141,8 +149,9 @@ struct RowNotes<'a> {
     startup_essential: bool,
     startup_room: bool,
     pause_release: Option<&'static str>,
-    waiting_on: Vec<u32>,
+    waiting_on: std::sync::Arc<Vec<u32>>,
     waiting_on_link: Option<&'a LinkGateState>,
+    active_gate: Option<&'static str>,
 }
 
 fn batch_detail(
@@ -196,11 +205,19 @@ fn waiting_on(queue: &[DataBatch], row: &DataBatch, blockers: &[PhaseBlocker]) -
     dbnums
 }
 
-fn panel_row(row: &QueueRow, task: Option<&TaskRowCells>, notes: Option<&RowNotes<'_>>) -> Value {
+fn panel_row(
+    row: &QueueRow,
+    task: Option<&TaskRowCells>,
+    notes: Option<&RowNotes<'_>>,
+    compact: bool,
+) -> Value {
     let mut value = serde_json::to_value(row).unwrap_or_default();
     if let Some(task) = task {
         let cells = [
             ("stage", serde_json::json!(task.stage)),
+            ("created_at", serde_json::json!(task.created_at)),
+            ("stage_started_at", serde_json::json!(task.stage_started_at)),
+            ("stage_last_progress_at", serde_json::json!(task.stage_last_progress_at)),
             ("started_at", serde_json::json!(task.started_at)),
             ("data_progress", serde_json::json!(task.data_progress)),
             (
@@ -232,8 +249,16 @@ fn panel_row(row: &QueueRow, task: Option<&TaskRowCells>, notes: Option<&RowNote
         if let Some(release) = notes.pause_release {
             value["pause_release"] = serde_json::json!(release);
         }
+        if let Some(gate) = notes.active_gate {
+            value["waiting_on_gate"] = gate.into();
+        }
         if !notes.waiting_on.is_empty() {
-            value["waiting_on"] = serde_json::json!(notes.waiting_on);
+            if compact {
+                value["waiting_on_phase"] = row.phase.into();
+                value["waiting_on_count"] = notes.waiting_on.len().into();
+            } else {
+                value["waiting_on"] = serde_json::json!(notes.waiting_on.as_slice());
+            }
         }
         if let Some(wait) = notes.waiting_on_link.and_then(LinkGateState::view) {
             value["waiting_on_link"] = wait;
@@ -766,14 +791,15 @@ impl BatchControlPlane {
                     .find(|b| b.dbnum == found.dbnum && b.state == BatchState::Running)
                     .map(|b| b.end_sesno.max(found.file_latest_sesno))
                     .unwrap_or(found.file_latest_sesno);
+                let floor = found.model_start_sesno.unwrap_or(end).max(0).min(end);
                 inner.queue.push(DataBatch {
                     dbnum: found.dbnum,
                     phase: found.phase,
                     epoch_id: found.epoch_id,
                     db_type: found.db_type.clone(),
                     intent: BatchIntent::ModelOnly,
-                    model_start_sesno: Some(found.model_start_sesno.unwrap_or(end).min(end)),
-                    start_sesno: found.model_start_sesno.unwrap_or(end).saturating_add(1).min(end),
+                    model_start_sesno: Some(floor),
+                    start_sesno: floor.saturating_add(1).min(end),
                     end_sesno: end,
                     previous_observed_sesno: found.previous_observed_sesno,
                     state: BatchState::Queued,
@@ -929,6 +955,7 @@ impl BatchControlPlane {
                                     catalogue_stamps: found.catalogue_stamps.clone(),
                                     node_origin: None,
                                     rescan: hold,
+                                    data_only: false,
                                 },
                             );
                             effects.push(ControlEffect::LinkSupersession {
@@ -1082,6 +1109,20 @@ impl BatchControlPlane {
         link: &LinkGateState,
         is_exclusive: impl Fn(&DataBatch) -> bool,
     ) -> (DispatchOutcome, Vec<ControlEffect>) {
+        self.next_dispatch_with_model_stage(in_flight_empty, link, is_exclusive, true, || {
+            unreachable!("the enabled model stage never splits a task")
+        })
+    }
+
+    #[must_use]
+    pub fn next_dispatch_with_model_stage(
+        &self,
+        in_flight_empty: bool,
+        link: &LinkGateState,
+        is_exclusive: impl Fn(&DataBatch) -> bool,
+        model_enabled: bool,
+        new_task_id: impl FnOnce() -> String,
+    ) -> (DispatchOutcome, Vec<ControlEffect>) {
         let mut effects = Vec::new();
         let mut inner = self.lock();
         let paused = inner.paused;
@@ -1127,8 +1168,8 @@ impl BatchControlPlane {
             in_flight_empty,
             &is_exclusive,
             |batch| {
-                batch.epoch_id == 0
-                    || phase.allows_dbnum(batch.phase, batch.epoch_id, Some(batch.dbnum))
+                (model_enabled || batch.intent != BatchIntent::ModelOnly)
+                    && phase.allows_dbnum(batch.phase, batch.epoch_id, Some(batch.dbnum))
             },
             |batch| exemptions.admits(batch),
         ) {
@@ -1138,9 +1179,9 @@ impl BatchControlPlane {
             }
             NextDispatch::Idle => return (DispatchOutcome::Idle, effects),
         };
-        let row = queue[index].clone();
+        let mut row = queue[index].clone();
         let exclusive = is_exclusive(&row);
-        let Some(row_meta) = meta.remove(&(row.dbnum, false)) else {
+        let Some(mut row_meta) = meta.remove(&(row.dbnum, false)) else {
             effects.push(ControlEffect::LogError(format!(
                 "dbnum={} 被冻结却没有排队元数据，丢弃该行",
                 row.dbnum
@@ -1148,6 +1189,60 @@ impl BatchControlPlane {
             queue.remove(index);
             return (DispatchOutcome::Idle, effects);
         };
+        // ADR-033：数据可先行。原任务号留给尚未消费的模型请求，显式根和目录落款
+        // 不随数据批完成。两个队列槽的切换在同一把锁内完成。
+        if !model_enabled
+            && row.intent == BatchIntent::ApplyWindow
+            && (row.model_start_sesno.is_some() || row_meta.has_model_work())
+        {
+            let floor = row.model_start_sesno.unwrap_or(row.end_sesno);
+            let start = floor.saturating_add(1).min(row.end_sesno);
+            queue.push(DataBatch {
+                intent: BatchIntent::ModelOnly,
+                state: BatchState::Queued,
+                // 仅数据半边计入本轮发现清单，补算沿用独立模型请求的调度口径。
+                epoch_id: 0,
+                startup_room: false,
+                model_start_sesno: Some(floor),
+                start_sesno: start,
+                ..row.clone()
+            });
+            effects.push(ControlEffect::SetQueuedStart {
+                task_id: row_meta.task_id.clone(),
+                start_sesno: start,
+                start_sesno_time: None,
+            });
+            effects.push(ControlEffect::SetTaskDetail {
+                task_id: row_meta.task_id.clone(),
+                detail: batch_detail(
+                    BatchIntent::ModelOnly.as_str(), Some(floor), row.end_sesno,
+                    None, row_meta.node_origin.as_ref(),
+                ),
+            });
+            meta.insert((row.dbnum, false), row_meta.clone());
+            row.model_start_sesno = None;
+            queue[index].model_start_sesno = None;
+            row_meta.task_id = new_task_id();
+            row_meta.regen_roots.clear();
+            row_meta.catalogue_stamps.clear();
+            effects.push(ControlEffect::InsertQueuedTask {
+                task_id: row_meta.task_id.clone(),
+                project: row_meta.project.clone(),
+                dbnum: row.dbnum,
+                db_type: row.db_type.clone(),
+                start_sesno: row.start_sesno,
+                start_sesno_time: None,
+                end_sesno: row.end_sesno,
+                end_sesno_time: None,
+            });
+            effects.push(ControlEffect::SetTaskDetail {
+                task_id: row_meta.task_id.clone(),
+                detail: batch_detail(
+                    row.intent.as_str(), None, row.end_sesno, None, row_meta.node_origin.as_ref(),
+                ),
+            });
+        }
+        row_meta.data_only = !model_enabled;
         meta.insert((row.dbnum, true), row_meta.clone());
         effects.push(ControlEffect::MarkTaskStarted {
             task_id: row_meta.task_id.clone(),
@@ -1216,10 +1311,7 @@ impl BatchControlPlane {
             return (false, Vec::new());
         };
         // 数据水位只能证明数据窗完成。保留原任务、阶段和元数据，让模型义务照常被接管。
-        if inner.queue[index].model_start_sesno.is_some()
-            || !meta.regen_roots.is_empty()
-            || !meta.catalogue_stamps.is_empty()
-        {
+        if inner.queue[index].model_start_sesno.is_some() || meta.has_model_work() {
             let origin = meta.node_origin.clone();
             let row = &mut inner.queue[index];
             let end = applied.applied_sesno;
@@ -1313,9 +1405,6 @@ impl BatchControlPlane {
             inner.queue[running_index].end_sesno = end_sesno;
         }
 
-        let running_is_whole_library_model = running_intent == BatchIntent::ModelOnly
-            && running_model_start.is_none_or(|floor| floor <= 0);
-
         let mut absorbed = AbsorbedQueuedMeta::default();
         let mut absorbed_task_id = None;
         let mut shifted_task_id = None;
@@ -1329,16 +1418,23 @@ impl BatchControlPlane {
             let queued_start = inner.queue[queued_index].start_sesno;
             let queued_end = inner.queue[queued_index].end_sesno;
             let queued_model_start = inner.queue[queued_index].model_start_sesno;
-            let queued_is_whole_library_model = queued_intent == BatchIntent::ModelOnly
-                && queued_model_start.is_none_or(|floor| floor <= 0);
+            // 普通数据窗可在冻结时通过 apply_frozen_end 接管更早的模型起点。
+            // 独立模型任务不能扩展已选范围，仅数据任务不能接收任何模型工作。
+            let wider_model = running_intent == BatchIntent::ModelOnly
+                && queued_model_start.is_some_and(|floor| {
+                    running_model_start.is_none_or(|running| running > floor)
+                });
+            let deferred_model = inner.meta.get(&(dbnum, true)).is_some_and(|m| m.data_only)
+                && (queued_model_start.is_some()
+                    || inner.meta.get(&(dbnum, false)).is_some_and(RowMeta::has_model_work));
             let keep_queued_intact = queued_intent == BatchIntent::Reinitialize
+                || deferred_model
+                || wider_model
                 || (queued_intent == BatchIntent::ModelOnly
                     && running_intent != BatchIntent::ModelOnly)
                 || (running_intent == BatchIntent::ModelOnly
                     && queued_intent != BatchIntent::ModelOnly)
-                || (queued_intent == BatchIntent::ModelOnly
-                    && (queued_start < running_start
-                        || (queued_is_whole_library_model && !running_is_whole_library_model)));
+                || (queued_intent == BatchIntent::ModelOnly && queued_start < running_start);
             if !keep_queued_intact {
                 if queued_end <= end_sesno {
                     if running_intent == BatchIntent::ApplyWindow {
@@ -1439,9 +1535,13 @@ impl BatchControlPlane {
             });
         }
         if let Some(task_id) = absorbed_task_id {
+            let successor = inner.meta.get(&(dbnum, true)).map(|meta| &meta.task_id);
             effects.push(ControlEffect::FinishTaskSucceeded {
                 task_id,
-                result: serde_json::json!({ "status": "absorbed_by_running" }),
+                result: serde_json::json!({
+                    "status": "absorbed_by_running",
+                    "absorbed_by_task_id": successor,
+                }),
                 publish_event: true,
             });
         }
@@ -1578,6 +1678,14 @@ impl BatchControlPlane {
         self.lock().data_writing_dbnums.iter().copied().collect()
     }
 
+    pub fn is_batch_running(&self, dbnum: u32) -> bool {
+        self.lock().meta.contains_key(&(dbnum, true))
+    }
+
+    pub fn lift_model_retry_blockers(&self, dbnum: u32) -> usize {
+        self.lock().phase.lift_model_retry_blockers(dbnum)
+    }
+
     pub fn running_data_dbnums(&self) -> BTreeSet<u32> {
         self.lock()
             .queue
@@ -1597,24 +1705,35 @@ impl BatchControlPlane {
         task_cells: &HashMap<String, TaskRowCells>,
         link: &LinkGateState,
     ) -> Vec<Value> {
+        self.panel_snapshot(task_cells, link, false).0
+    }
+
+    /// 默认完整保留旧接口。紧凑视图按目标阶段只写一次依赖列表。
+    pub fn panel_snapshot(
+        &self,
+        task_cells: &HashMap<String, TaskRowCells>,
+        link: &LinkGateState,
+        compact: bool,
+    ) -> (Vec<Value>, BTreeMap<&'static str, Vec<u32>>) {
         let inner = self.lock();
         let paused = inner.paused;
         let exemptions = paused.then(|| PauseExemptions::of(&inner.queue, &inner.meta));
         let blockers = inner.phase.blockers();
         let mut notes_by_id = BTreeMap::new();
+        let mut phase_dependencies = BTreeMap::new();
+        let no_dependencies = std::sync::Arc::new(Vec::new());
         for b in &inner.queue {
             let running = b.state == BatchState::Running;
             let Some(meta) = inner.meta.get(&(b.dbnum, running)) else {
                 continue;
             };
-            let blocked = b.epoch_id != 0
-                && !inner
-                    .phase
-                    .allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum));
+            let blocked = !inner.phase.allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum));
             let waiting_on_list = if blocked {
-                waiting_on(&inner.queue, b, blockers)
+                phase_dependencies.entry(b.phase)
+                    .or_insert_with(|| std::sync::Arc::new(waiting_on(&inner.queue, b, blockers)))
+                    .clone()
             } else {
-                Vec::new()
+                no_dependencies.clone()
             };
             let pause_release = exemptions.as_ref().and_then(|exemptions| {
                 if running {
@@ -1672,19 +1791,29 @@ impl BatchControlPlane {
                     pause_release,
                     waiting_on: waiting_on_list,
                     waiting_on_link,
+                    active_gate: if running { None } else { inner.phase.active_gate(b.phase) },
                 },
             );
         }
-        snapshot_from_inner(&inner)
-            .iter()
+        let rows = snapshot_from_inner(&inner);
+        // 依赖列表按阶段共享；JSON 展开与逐行格式化不占用队列锁。
+        drop(inner);
+        let rows = rows.iter()
             .map(|row| {
                 panel_row(
                     row,
                     task_cells.get(&row.task_id),
                     notes_by_id.get(&row.task_id),
+                    compact,
                 )
             })
-            .collect()
+            .collect();
+        drop(notes_by_id);
+        let dependencies = phase_dependencies.into_iter()
+            .filter(|(_, list)| compact && !list.is_empty())
+            .map(|(phase, list)| (phase.as_str(), std::sync::Arc::unwrap_or_clone(list)))
+            .collect();
+        (rows, dependencies)
     }
 
     pub fn dbnum_ingest_state(&self, dbnum: u32) -> DbnumIngestState {
@@ -1860,6 +1989,20 @@ impl BatchControlPlane {
         blocker: PhaseBlocker,
     ) -> Vec<ControlEffect> {
         let mut inner = self.lock();
+        // 已排好的新窗口与失败后才发现的新窗口使用同一条放行规则。
+        // 只跳过这一次将要添加的阻断，保留其他来源的阻断以及同版本的退避。
+        if park_cause == ParkCause::DataBatch
+            && blocker.dbnum_scoped
+            && let Some(dbnum) = blocker.dbnum
+            && let Some(failure) = inner.failures.peek(dbnum, 0)
+            && inner.queue.iter().any(|row| {
+                row.dbnum == dbnum && row.epoch_id == epoch_id && row.phase == blocker.phase
+                    && row.state == BatchState::Queued && !row.held
+                    && row.intent != BatchIntent::ModelOnly && row.end_sesno > failure.end_sesno
+            })
+        {
+            return vec![ControlEffect::WakeWorkers];
+        }
         if blocker.phase == DataPhase::Meta
             && park_cause == ParkCause::DataBatch
             && streak >= failure::data_batch_park_after(DataPhase::Meta)
@@ -1978,6 +2121,7 @@ impl BatchControlPlane {
         row_contexts: &HashMap<String, StallRowContext>,
         link: &LinkGateState,
         data_incremental: bool,
+        model_incremental: bool,
         worker_alive: bool,
         worker_idle_secs: Option<u64>,
         now_secs: i64,
@@ -1990,7 +2134,10 @@ impl BatchControlPlane {
             paused: inner.paused,
             auto_work_armed: inner.auto_work_armed,
             data_incremental,
+            model_incremental,
             link_open: matches!(link, LinkGateState::Open),
+            room_resident_pending: inner.phase.active_gate(DataPhase::Design) == Some("room_resident"),
+            full_model_running: init.model_in_flight,
             worker_alive,
             worker_idle_secs,
         };
@@ -2035,11 +2182,8 @@ fn snapshot_from_inner(inner: &ControlPlaneInner) -> Vec<QueueRow> {
                 db_type: b.db_type.clone(),
                 phase: b.phase.as_str(),
                 epoch_id: b.epoch_id,
-                blocked_by_phase: (b.epoch_id != 0
-                    && !inner
-                        .phase
-                        .allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum)))
-                .then_some(current_phase_fallback),
+                blocked_by_phase: (!inner.phase.allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum)))
+                    .then_some(current_phase_fallback),
                 intent: b.intent.as_str(),
                 reinit_trigger: reinit_trigger(b.intent, b.reinit_requested),
                 model_start_sesno: b.model_start_sesno,
@@ -2322,6 +2466,261 @@ mod tests {
     }
 
     #[test]
+    fn standalone_model_request_waits_for_prerequisites_then_runs_without_a_design_manifest() {
+        let cp = plane();
+        let mut id = next_id();
+        let epoch_id = cp.begin_discovery();
+        let model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(0),
+            ..found(8000, 728, 728)
+        };
+        let _ = cp.enqueue(&model, false, "t", &mut id);
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+        cp.install_manifest(epoch_id, [DataPhase::Meta], false, []);
+        assert_eq!(cp.snapshot()[0].blocked_by_phase, Some("meta"));
+        let meta = DiscoveredBatch {
+            phase: DataPhase::Meta, db_type: "SYST".into(), epoch_id, ..found(8191, 100, 101)
+        };
+        let _ = cp.enqueue(&meta, false, "t", &mut id);
+        let cells = HashMap::new();
+        let (compact, deps) = cp.panel_snapshot(&cells, &LinkGateState::Open, true);
+        let full = cp.panel_rows(&cells, &LinkGateState::Open);
+        let row = compact.iter().find(|r| r["dbnum"] == 8000).unwrap();
+        let old = full.iter().find(|r| r["dbnum"] == 8000).unwrap();
+        assert!(row.get("waiting_on").is_none());
+        assert_eq!(row["waiting_on_count"], 1);
+        assert_eq!(deps[row["waiting_on_phase"].as_str().unwrap()], vec![8191]);
+        assert_eq!(old["waiting_on"], serde_json::json!([8191]));
+        assert_eq!(cp.freeze_next(&LinkGateState::Open).0.unwrap().dbnum, 8191);
+        cp.finish(8191);
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+        cp.install_manifest(epoch_id, [], false, []);
+        cp.begin_room_resident_gate();
+        assert_eq!(cp.panel_rows(&cells, &LinkGateState::Open)[0]["waiting_on_gate"], "room_resident");
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+        cp.release_room_resident_gate();
+        assert!(cp.begin_full_model());
+        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
+        cp.end_full_model();
+        assert!(cp.freeze_next(&LinkGateState::Open).0.unwrap().requests_full_model());
+    }
+
+    #[test]
+    fn only_a_newer_data_successor_can_bypass_a_failed_window() {
+        for (end, intent, runnable) in [
+            (727, BatchIntent::Reinitialize, false),
+            (728, BatchIntent::ModelOnly, false),
+            (728, BatchIntent::ApplyWindow, true),
+        ] {
+            let cp = plane();
+            let mut id = next_id();
+            let epoch_id = cp.begin_discovery();
+            cp.install_manifest(epoch_id, [DataPhase::Design], false, []);
+            let first = DiscoveredBatch { epoch_id, ..found(8000, 726, 727) };
+            let _ = cp.enqueue(&first, false, "t", &mut id);
+            let _job = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+            let later = DiscoveredBatch {
+                epoch_id, intent, model_start_sesno: (intent != BatchIntent::ApplyWindow).then_some(0),
+                ..found(8000, 726, end)
+            };
+            let _ = cp.enqueue(&later, false, "t", &mut id);
+            let (streak, _) = cp.record_batch_failure(8000, 727, "stale", ParkCause::DataBatch,
+                DataPhase::Design, Instant::now(), "t");
+            let _ = cp.record_failure_barrier(epoch_id, ParkCause::DataBatch, streak,
+                PhaseBlocker::new(DataPhase::Design, "failed").scoped_to(8000));
+            cp.finish(8000);
+            assert_eq!(cp.freeze_next(&LinkGateState::Open).0.is_some(), runnable, "{intent:?}");
+            assert!(!cp.data_ready());
+        }
+    }
+
+    #[test]
+    fn model_merge_cannot_bypass_a_data_epoch_or_its_gates() {
+        for gate in ["meta", "room", "full", "failed"] {
+            for model_first in [false, true] {
+                for floor in [Some(0), None, Some(728)] {
+                    let cp = plane();
+                    let mut id = next_id();
+                    let epoch_id = cp.begin_discovery();
+                    if gate == "full" {
+                        cp.install_manifest(epoch_id, [], false, []);
+                        assert!(cp.begin_full_model());
+                    }
+                    if gate == "room" {
+                        cp.begin_room_resident_gate();
+                    }
+                    let mut phases = vec![DataPhase::Design];
+                    if gate == "meta" {
+                        phases.push(DataPhase::Meta);
+                    }
+                    cp.install_manifest(epoch_id, phases, false, []);
+                    if gate == "failed" {
+                        cp.mark_phase_failed(epoch_id, PhaseBlocker::new(DataPhase::Design, "failed").scoped_to(8000));
+                    }
+                    let data = DiscoveredBatch { epoch_id, ..found(8000, 725, 728) };
+                    let model = DiscoveredBatch {
+                        intent: BatchIntent::ModelOnly,
+                        model_start_sesno: floor,
+                        regen_roots: vec![regen("24384/24776", "EQUI")],
+                        ..found(8000, 728, 728)
+                    };
+                    let requests = if model_first { [&model, &data] } else { [&data, &model] };
+                    for request in requests {
+                        let _ = cp.enqueue(request, false, "t", &mut id);
+                    }
+                    let rows = cp.snapshot();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].epoch_id, epoch_id, "{gate}, model_first={model_first}");
+                    assert_eq!(rows[0].intent, "apply_window");
+                    if gate == "meta" {
+                        let meta = DiscoveredBatch {
+                            epoch_id,
+                            phase: DataPhase::Meta,
+                            db_type: "SYST".into(),
+                            ..found(8191, 1455, 1456)
+                        };
+                        let _ = cp.enqueue(&meta, false, "t", &mut id);
+                        assert_eq!(cp.freeze_next(&LinkGateState::Open).0.unwrap().dbnum, 8191);
+                    } else {
+                        assert!(cp.freeze_next(&LinkGateState::Open).0.is_none(), "{gate}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_remainder_reuses_only_the_source_for_its_own_target() {
+        for later in ["none", "before", "after"] {
+            let cp = plane();
+            let mut id = next_id();
+            let _ = cp.enqueue(&found(8000, 725, 728), false, "t", &mut id);
+            let running = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+            cp.record_frozen_source(8000, true, "source-728".into());
+            if later == "before" {
+                let _ = cp.enqueue(&found(8000, 725, 730), false, "save", &mut id);
+                cp.record_frozen_source(8000, false, "source-730".into());
+            }
+            let _ = cp.enqueue_remainder(&running.task_id, &found(8000, 726, 728), "slice", &mut id);
+            if later == "after" {
+                let _ = cp.enqueue(&found(8000, 726, 730), false, "save", &mut id);
+            }
+            cp.finish(8000);
+            let next = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+            assert_eq!(next.start_sesno, 727);
+            let expected = match later {
+                "before" => (730, Some("source-730")),
+                "after" => (730, None),
+                _ => (728, Some("source-728")),
+            };
+            assert_eq!((next.end_sesno, next.frozen_source_token.as_deref()), expected, "{later}");
+        }
+    }
+
+    #[test]
+    fn deferred_model_work_does_not_hold_the_data_manifest_open() {
+        let cp = plane();
+        let mut id = next_id();
+        let epoch_id = cp.begin_discovery();
+        let window = DiscoveredBatch {
+            epoch_id, model_start_sesno: Some(0), ..found(8000, 725, 727)
+        };
+        cp.install_manifest(epoch_id, [DataPhase::Design], false, []);
+        let _ = cp.enqueue(&window, false, "t", &mut id);
+        let (outcome, _) = cp.next_dispatch_with_model_stage(
+            true, &LinkGateState::Open, |_| false, false, &mut id,
+        );
+        assert!(matches!(outcome, DispatchOutcome::Frozen { .. }));
+        cp.finish(8000);
+        assert!(cp.data_ready(), "模型暂停时数据阶段应已完成");
+        assert_eq!(cp.snapshot().len(), 1);
+        let next = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+        assert!(next.requests_full_model());
+    }
+
+    #[test]
+    fn truncated_window_requeues_from_the_committed_end_with_its_full_rebuild() {
+        for later in [None, Some(730)] {
+            let cp = plane();
+            let mut id = next_id();
+            let window = DiscoveredBatch {
+                model_start_sesno: Some(0), ..found(8000, 725, 728)
+            };
+            let _ = cp.enqueue(&window, false, "t", &mut id);
+            let first = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+            assert!(first.requests_full_model());
+            if let Some(end) = later {
+                let _ = cp.enqueue(&found(8000, 725, end), false, "later", &mut id);
+            }
+            let rest = DiscoveredBatch { applied_sesno: 726, ..window };
+            let (next, _) = cp.enqueue_remainder(&first.task_id, &rest, "slice", &mut id);
+            assert_ne!(next.info.task_id, first.task_id);
+            assert_eq!(cp.snapshot().len(), 2);
+            cp.finish(8000);
+            let job = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+            assert!(job.requests_full_model());
+            assert_eq!((job.start_sesno, job.end_sesno), (727, later.unwrap_or(728)));
+        }
+    }
+
+    #[test]
+    fn a_mixed_rebuild_beyond_the_frozen_end_survives_data_coverage() {
+        for model_first in [false, true] {
+            for floor in [None, Some(0), Some(724)] {
+                let cp = plane();
+                let mut id = next_id();
+                let _ = cp.enqueue(&found(8000, 725, 726), false, "t0", &mut id);
+                let _ = cp.freeze_next(&LinkGateState::Open);
+                let model = DiscoveredBatch {
+                    intent: BatchIntent::ModelOnly,
+                    model_start_sesno: floor,
+                    ..found(8000, 726, 726)
+                };
+                let data = found(8000, 726, 728);
+                for request in if model_first { [&model, &data] } else { [&data, &model] } {
+                    let _ = cp.enqueue(request, false, "t1", &mut id);
+                }
+                let queued = cp.snapshot().into_iter().find(|r| r.state == "queued").unwrap();
+                assert_eq!(queued.intent, "apply_window");
+                assert_eq!(queued.model_start_sesno, floor.or(Some(0)), "model_first={model_first}");
+                let (_, effects) = cp.record_frozen_end(8000, 727, None);
+                assert!(!effects.iter().any(|e| matches!(e, ControlEffect::FinishTaskSucceeded { .. })));
+                cp.finish(8000);
+                let applied = AppliedWatermark {
+                    dbnum: 8000, initialized: true, owner_project: "P".into(),
+                    db_type: "DESI".into(), file_path: "D:/proj/db8000".into(), applied_sesno: 728,
+                };
+                assert!(!cp.retire_covered_window(&queued.task_id, &applied).0);
+                let job = cp.freeze_next(&LinkGateState::Open).0.expect("仍欠模型工作");
+                assert_eq!(job.model_start_sesno, floor.or(Some(0)));
+                assert_eq!(job.task_id, queued.task_id);
+                assert_eq!(job.intent, BatchIntent::ModelOnly);
+                assert_eq!(job.end_sesno, 728);
+            }
+        }
+    }
+
+    #[test]
+    fn applied_data_alone_cannot_retire_explicit_roots_or_catalogue_stamps() {
+        for with_root in [true, false] {
+            let cp = plane();
+            let mut data = found(8000, 726, 727);
+            if with_root {
+                data.regen_roots.push(regen("24384/24776", "EQUI"));
+            } else {
+                data.catalogue_stamps.insert(5052, 192);
+            }
+            let (queued, _) = cp.enqueue(&data, false, "t", next_id());
+            let applied = AppliedWatermark {
+                dbnum: 8000, initialized: true, owner_project: "P".into(),
+                db_type: "DESI".into(), file_path: "D:/proj/db8000".into(), applied_sesno: 727,
+            };
+            assert!(!cp.retire_covered_window(&queued.info.task_id, &applied).0);
+        }
+    }
+
+    #[test]
     fn reinitialize_absorbing_queued_model_only_drops_regen_roots() {
         let cp = plane();
         let mut id = next_id();
@@ -2367,6 +2766,54 @@ mod tests {
             meta.map(|m| m.regen_roots),
             Some(vec![regen("24384/24776", "EQUI")])
         );
+    }
+
+    #[test]
+    fn paused_model_stage_runs_data_and_preserves_the_original_model_request() {
+        let cp = plane();
+        let mut id = next_id();
+        let model = DiscoveredBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(0),
+            regen_roots: vec![regen("24384/24776", "EQUI")],
+            catalogue_stamps: BTreeMap::from([(5052, 192)]),
+            ..found(8000, 726, 726)
+        };
+        let (pending, _) = cp.enqueue(&model, false, "t", &mut id);
+        let _ = cp.enqueue(&found(8001, 726, 727), false, "t", &mut id);
+        let dispatch = |enabled, id: &mut dyn FnMut() -> String| {
+            cp.next_dispatch_with_model_stage(true, &LinkGateState::Open, |_| true, enabled, id)
+        };
+        let (DispatchOutcome::Frozen { job, .. }, _) = dispatch(false, &mut id) else {
+            panic!("另一库应能提交数据");
+        };
+        assert_eq!(job.dbnum, 8001);
+        cp.finish(8001);
+        assert!(matches!(dispatch(false, &mut id).0, DispatchOutcome::Idle));
+        let _ = cp.enqueue(&found(8000, 726, 727), false, "t", &mut id);
+        let (DispatchOutcome::Frozen { job, .. }, effects) = dispatch(false, &mut id) else {
+            panic!("同库合并的数据窗应能提交");
+        };
+        assert_eq!(job.intent, BatchIntent::ApplyWindow);
+        assert_ne!(job.task_id, pending.info.task_id);
+        assert_eq!(job.model_start_sesno, None);
+        assert!(job.regen_roots.is_empty() && job.catalogue_stamps.is_empty());
+        assert!(effects.iter().any(|e| matches!(e,
+            ControlEffect::InsertQueuedTask { task_id, .. } if task_id == &job.task_id)));
+        assert_eq!(cp.snapshot().len(), 2);
+        let _ = cp.record_frozen_end(8000, 727, None);
+        cp.finish(8000);
+        assert!(matches!(dispatch(false, &mut id).0, DispatchOutcome::Idle));
+        let (DispatchOutcome::Frozen { job, .. }, _) = dispatch(true, &mut id) else {
+            panic!("恢复许可后仍能领取原请求");
+        };
+        assert_eq!(job.task_id, pending.info.task_id);
+        assert_eq!(job.intent, BatchIntent::ModelOnly);
+        assert_eq!((job.model_start_sesno, job.end_sesno), (Some(0), 727));
+        assert_eq!(job.regen_roots, model.regen_roots);
+        assert_eq!(job.catalogue_stamps, model.catalogue_stamps);
+        cp.finish(8000);
+        assert!(cp.snapshot().is_empty());
     }
 
     #[test]
@@ -2713,6 +3160,36 @@ mod tests {
     }
 
     #[test]
+    fn data_only_freeze_cannot_absorb_late_model_payloads_even_without_a_floor() {
+        for with_root in [true, false] {
+            let cp = plane();
+            let mut id = next_id();
+            let _ = cp.enqueue(&found(8000, 725, 727), false, "t1", &mut id);
+            let (DispatchOutcome::Frozen { .. }, _) = cp.next_dispatch_with_model_stage(
+                true, &LinkGateState::Open, |_| false, false, &mut id,
+            ) else {
+                panic!("应当先派发数据");
+            };
+            let mut successor = found(8000, 725, 728);
+            if with_root {
+                successor.regen_roots.push(regen("24384/24776", "EQUI"));
+            } else {
+                successor.catalogue_stamps.insert(5052, 192);
+            }
+            let (queued, _) = cp.enqueue(&successor, false, "t2", &mut id);
+            assert_eq!(queued.outcome, Enqueued::BehindRunning);
+            let (absorbed, effects) = cp.record_frozen_end(8000, 728, None);
+            assert!(absorbed.is_empty(), "数据任务不能接收模型工作");
+            assert!(!effects.iter().any(|e| matches!(e, ControlEffect::FinishTaskSucceeded { .. })));
+            cp.finish(8000);
+            let job = cp.freeze_next(&LinkGateState::Open).0.expect("模型工作仍可派发");
+            assert_eq!(job.task_id, queued.info.task_id);
+            assert_eq!(job.regen_roots, successor.regen_roots);
+            assert_eq!(job.catalogue_stamps, successor.catalogue_stamps);
+        }
+    }
+
+    #[test]
     fn sim_same_dbnum_freeze_point_absorption_preserves_queued_metadata_and_node_origin() {
         let cp = plane();
         let mut id = next_id();
@@ -2914,10 +3391,10 @@ mod tests {
         };
 
         assert!(cp
-            .inspect_stalls(&HashMap::new(), &link_down, true, true, Some(5), 1_000, "2026-12-10T12:00:00+08:00")
+            .inspect_stalls(&HashMap::new(), &link_down, true, true, true, Some(5), 1_000, "2026-12-10T12:00:00+08:00")
             .is_empty());
         assert!(cp
-            .inspect_stalls(&HashMap::new(), &link_down, true, true, Some(5), 1_300, "2026-12-10T12:05:00+08:00")
+            .inspect_stalls(&HashMap::new(), &link_down, true, true, true, Some(5), 1_300, "2026-12-10T12:05:00+08:00")
             .is_empty());
 
         cp.pause();
@@ -2932,11 +3409,12 @@ mod tests {
         );
 
         assert!(cp
-            .inspect_stalls(&HashMap::new(), &LinkGateState::Open, true, true, Some(5), 2_000, "2026-12-10T12:10:00+08:00")
+            .inspect_stalls(&HashMap::new(), &LinkGateState::Open, true, true, true, Some(5), 2_000, "2026-12-10T12:10:00+08:00")
             .is_empty());
         let emitted = cp.inspect_stalls(
             &HashMap::new(),
             &LinkGateState::Open,
+            true,
             true,
             true,
             Some(5),
