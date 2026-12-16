@@ -31,7 +31,7 @@ pwsh -File scripts/Start-Surreal8009.ps1 -Datastore "surrealkv://$env:AIOS_SURRE
 
 介质按 `AIOS_STORE_MODE`、配置文件 `store_mode`、默认值 `surrealkv` 的顺序确定。保留旧的 `rocksdb` 配置名供识别，不提供 RocksDB 引擎或跨版本转换。`-Memory` 只用于一次性外部 SQL 验证，进程内模式由后端的 `kv_mem` 特性和 `mem` 配置控制。内嵌库随进程退出而消失，校审路由按持久化要求返回 HTTP 503。
 
-检查后端 `/health` 返回的 `sul_db` 字段。
+检查后端 `GET /api/v1/health` 返回的 `sul_db` 字段。
 
 | 字段 | 核对内容 |
 | --- | --- |
