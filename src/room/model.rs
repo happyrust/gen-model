@@ -1315,6 +1315,14 @@ mod memory_calculation_tests {
         let calc = MemoryRoomCalculator::new(model, dir.path().to_path_buf())
             .expect("缺几何的面板不阻断计算器（ADR-073 D9）");
         assert_eq!(calc.missing_panels(), &[bare]);
+        let ordinary: RefnoEnum = "7000_5".into();
+        let targeted = crate::room::edge_recompute::render_recalc_panel_topology_statements(
+            &calc, [panel, ordinary, panel],
+        );
+        let cleanup = format!("DELETE {}<-room_relate WHERE in NOT IN [{}]", panel.to_pe_key(), bare.to_pe_key());
+        assert_eq!(targeted.matches(&cleanup).count(), 1, "{targeted}");
+        assert!(!targeted.contains(&format!("{}<-room_relate", ordinary.to_pe_key())));
+        assert!(targeted.contains("INSERT RELATION INTO room_panel_relate"));
         let inside = record(10, 400., 600.);
         let far = record(20, 5400., 5600.);
         let records = [inside.clone(), far.clone()];
@@ -1795,7 +1803,17 @@ impl MemoryRoomCalculator {
     /// 旧入边，在册再写回本代的；不在册 = 只删）。定向重算拿它给要反查的面板（`PanelDelta::recalc`）补自己的拓扑边
     pub(crate) fn render_panel_topology_statements(&self, panel: RefnoEnum) -> Vec<String> {
         let map = self.room_panel_map();
-        render_panel_room_topology_statements(panel, map.room_of_panel(panel))
+        let mut statements = render_panel_room_topology_statements(panel, map.room_of_panel(panel));
+        // 定向反查已排除在册面板，面板自己的根可能不会重写。与逐根发布一样，
+        // 在同一笔事务里清掉它作为普通成员时的旧入边，保留缺几何面板的保护边。
+        // 连续撤销/恢复取最后一代身份，已退出面板集合的普通构件不能再清。
+        if map.all_panels.contains(&panel) {
+            let protected = self.missing_panels();
+            let guard = (!protected.is_empty())
+                .then(|| format!("[{}]", render_protected_panel_keys(protected)));
+            statements.insert(0, render_room_relate_delete(&[panel], guard.as_deref()));
+        }
+        statements
     }
 
     fn calculate_edges<G: RoomInput>(
