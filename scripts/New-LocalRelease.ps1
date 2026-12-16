@@ -1419,7 +1419,7 @@ function Invoke-SurrealKvSmoke {
                     # plant-ui 的房间归属 / 房间详情直连 /config.json 的 db 段，它必须指向这台库。
                     $browserDb = (Invoke-RestMethod -Uri "http://127.0.0.1:$SmokeHttpPort/config.json" -TimeoutSec 3).db
                     if ("$($browserDb.port)" -ne "$kvSmokeStorePort" -or $browserDb.host -ne [Net.IPAddress]::Loopback.ToString()) {
-                        $result.reason = "/config.json 的 db 指向 $($browserDb.host):$($browserDb.port)，不是这台库 127.0.0.1:$kvSmokeStorePort"
+                        $result.reason = "/config.json 的 db 指向 $($browserDb.host):$($browserDb.port)，预期本机数据库端口为 $kvSmokeStorePort"
                         break
                     }
                     $result.status = 'passed'
