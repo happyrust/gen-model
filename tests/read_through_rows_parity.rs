@@ -181,6 +181,9 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
     let db = surrealdb::engine::any::connect("mem://")
         .await.expect("mem 引擎应能启动（surrealdb 需带 kv-mem feature）");
     db.use_ns("read_through").use_db("parity").await.expect("select ns/db");
+    aios_database::store_ops::embedded_surql::define_embedded_functions_on(&db)
+        .await
+        .expect("install read-through schema");
     let mut refnos: Vec<RefNo> = sample(&fixture.baseline)
         .iter()
         .map(|(_, ele)| refno_of(ele.refno))
@@ -236,7 +239,14 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
     assert_eq!(receipt.cache_epoch, 1, "first material cache change advances epoch");
     assert_eq!(again.cache_epoch, receipt.cache_epoch, "same session and same content must not advance cache epoch");
     assert_eq!(count(&db, "pe").await, requested as i64, "重写不许多出一行");
-    assert_eq!(count(&db, "dbnum_info_table").await, 0, "Ref0 统计已退役，读透写入不得把统计表写出来");
+    #[derive(serde::Deserialize)]
+    struct DbInfo {
+        tables: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let info = db.query("INFO FOR DB").await.expect("inspect read-through schema")
+        .check().expect("check database info")
+        .take_serde::<Option<DbInfo>>(0).expect("decode database info").expect("database info");
+    assert!(!info.tables.contains_key("dbnum_info_table"), "Ref0 统计已退役，读透写入不得把统计表写出来");
     assert_eq!(count(&db, "pe_owner").await, edges_before, "边也不许翻倍");
     assert_eq!(count(&db, &format!("pe_owner WHERE out = pe:{world}")).await, world_edges);
     let nouns: BTreeMap<String, usize> = receipt_nouns(&fixture, &refnos[..requested]);

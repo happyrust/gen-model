@@ -10,7 +10,7 @@
 //!    - 局部变更隔离性：仅修改局部区域构件时，未受影响房间的 `room_relate`、`room_panel_relate`、`room_panel_anchor` 及查询读数零变动；
 //!    - 跨库锚点与软删过滤：验证 `room_panel_anchor` 回退、跨双房插入顺序无关的 `fn::room_relate_of` / `fn::room_height` / `fn::room_top_height` 同步配对，以及已软删构件边过滤。
 
-use aios_surreal_compat::TakeSerde;
+use aios_surreal_compat::{TakeSerde, record_id_raw};
 use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -50,6 +50,7 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::Point;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+use surrealdb::types::RecordId;
 use tokio::sync::{Mutex, MutexGuard};
 
 const TEST_DBNO: u32 = 24383;
@@ -62,6 +63,7 @@ async fn isolated_mem_db(ns: &str, db_name: &str) -> Surreal<Any> {
         .await
         .expect("connect isolated mem:// surreal");
     db.use_ns(ns).use_db(db_name).await.expect("select isolated ns/db");
+    define_embedded_functions_on(&db).await.expect("install isolated model and room schema");
     db
 }
 
@@ -140,70 +142,58 @@ async fn has_inline_geometry(db: &Surreal<Any>, record_id: &str) -> bool {
 
 async fn dump_table_ids(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
     let mut response = db
-        .query(format!("SELECT VALUE <string>id FROM {table};"))
+        .query(format!("SELECT VALUE id FROM {table};"))
         .await.expect("query table ids").check().expect("check table ids sql");
     response
-        .take_serde::<Vec<String>>(0)
+        .take::<Vec<RecordId>>(0)
         .expect("decode table ids")
-        .into_iter()
+        .iter()
+        .map(record_id_raw)
         .collect()
 }
 
 async fn dump_edge_endpoints(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
+    #[derive(serde::Deserialize)]
+    struct Edge {
+        source: RecordId,
+        target: RecordId,
+    }
     let mut response = db
-        .query(format!("SELECT VALUE string::concat(<string>in, '->', <string>out) FROM {table};"))
+        .query(format!("SELECT in AS source, out AS target FROM {table};"))
         .await.expect("query edge endpoints").check().expect("check edge endpoints sql");
     response
-        .take_serde::<Vec<String>>(0)
+        .take_serde::<Vec<Edge>>(0)
         .expect("decode edge endpoints")
         .into_iter()
+        .map(|edge| format!("{}->{}", record_id_raw(&edge.source), record_id_raw(&edge.target)))
         .collect()
 }
 
-/// 房间归属边标准化快照：`(panel, element, room_num)`，忽略随机 RELATE id。
+/// 保留边的方向和房间号，按业务键比较端点，忽略随机生成的关系 ID。
+async fn dump_room_edges(db: &Surreal<Any>, table: &str) -> BTreeSet<(String, String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Edge {
+        source: RecordId,
+        target: RecordId,
+        room_num: String,
+    }
+    let mut response = db
+        .query(format!("SELECT in AS source, out AS target, room_num ?? '' AS room_num FROM {table};"))
+        .await.expect("query room edges").check().expect("check room edges sql");
+    response
+        .take_serde::<Vec<Edge>>(0)
+        .expect("decode room edges")
+        .into_iter()
+        .map(|edge| (record_id_raw(&edge.source), record_id_raw(&edge.target), edge.room_num))
+        .collect()
+}
+
 async fn dump_room_relate_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        panel: String,
-        element: String,
-        #[serde(default)]
-        room_num: String,
-    }
-    let mut response = db
-        .query(
-            "SELECT <string>in AS panel, <string>out AS element, room_num ?? '' AS room_num \
-             FROM room_relate;",
-        )
-        .await.expect("query room_relate triples").check().expect("check room_relate triples sql");
-    response
-        .take_serde::<Vec<Row>>(0)
-        .expect("decode room_relate triples")
-        .into_iter()
-        .map(|row| (row.panel, row.element, row.room_num))
-        .collect()
+    dump_room_edges(db, "room_relate").await
 }
 
-/// 面板拓扑边标准化快照：`(room, panel, room_num)`。
 async fn dump_room_panel_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        room: String,
-        panel: String,
-        #[serde(default)]
-        room_num: String,
-    }
-    let mut response = db
-        .query(
-            "SELECT <string>in AS room, <string>out AS panel, room_num ?? '' AS room_num \
-             FROM room_panel_relate;",
-        )
-        .await.expect("query room_panel_relate triples").check().expect("check room_panel_relate triples sql");
-    response
-        .take_serde::<Vec<Row>>(0)
-        .expect("decode room_panel_relate triples")
-        .into_iter()
-        .map(|row| (row.room, row.panel, row.room_num))
-        .collect()
+    dump_room_edges(db, "room_panel_relate").await
 }
 
 async fn spatial_epoch_of(db: &Surreal<Any>) -> i64 {
@@ -953,7 +943,9 @@ async fn c3_5_different_dchc_codes_plan_identical_regen_roots_and_persist_identi
                 },
             ],
         );
-        persist_roots_batched(target, &base_store, TEST_DBNUM, &[bran_root, sib_root], None).await.expect("seed base model");
+        let seeded = persist_roots_batched(target, &base_store, TEST_DBNUM, &[bran_root, sib_root], None)
+            .await.expect("seed base model");
+        assert!(seeded.failed.is_empty(), "{:?}", seeded.failed);
         let redraw_store = ModelMemoryStore::default();
         for regen_ref in &regen_roots {
             assert_eq!(*regen_ref, refno_enum(BRAN));
@@ -1040,7 +1032,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     );
     let init_res = persist_roots_batched(target, &init_store, TEST_DBNUM, &[root_a, root_b], None)
         .await.expect("initial batched persist");
-    assert!(init_res.failed.is_empty());
+    assert!(init_res.failed.is_empty(), "{:?}", init_res.failed);
     db.query(
         "RELATE pe:⟨24383_9001⟩->room_relate:⟨24383_9001_24383_11⟩->pe:⟨24383_11⟩ \
             SET room_num = 'R101', inside_count = 8, center_dist = 10.0;
@@ -1065,7 +1057,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     );
     let redraw_res = persist_roots_batched(target, &redraw_store, TEST_DBNUM, &[root_a], None)
         .await.expect("redraw root_a batched");
-    assert!(redraw_res.failed.is_empty());
+    assert!(redraw_res.failed.is_empty(), "{:?}", redraw_res.failed);
     assert_eq!(redraw_res.rows.expect("rows").removed, 1);
     assert_eq!(
         dump_table_ids(&db, "inst_relate").await,
@@ -1095,7 +1087,6 @@ async fn ct_d8_ri12_cross_room_move_and_straddle_edges_match_full_rebuild_endpoi
     let db_incr = isolated_mem_db("ct_d8_ri12", "incremental").await;
     let db_full = isolated_mem_db("ct_d8_ri12", "full_rebuild").await;
     for db in [&db_incr, &db_full] {
-        define_embedded_functions_on(db).await.expect("define embedded room functions");
         db.query(
             "CREATE pe:⟨24383_8101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R101';
              CREATE pe:⟨24383_8102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R102';
@@ -1477,7 +1468,6 @@ async fn ct_d8_room_panel_topology_change_unregistration_and_idempotent_recomput
 #[tokio::test]
 async fn ct_d8_local_component_change_isolates_unrelated_rooms_and_anchors() {
     let db = isolated_mem_db("ct_d8_isolation", "unrelated_rooms").await;
-    define_embedded_functions_on(&db).await.expect("define embedded functions");
     db.query(
         "CREATE pe:⟨24383_9101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R301';
          CREATE pe:⟨24383_9102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R302';
@@ -1637,7 +1627,6 @@ async fn ct_d8_panel_anchor_fallback_and_deleted_member_filter_keep_room_queries
     let mut results_by_order = Vec::new();
     for reverse in [false, true] {
         let db = isolated_mem_db("ct_d8_anchor", if reverse { "rev" } else { "fwd" }).await;
-        define_embedded_functions_on(&db).await.expect("define embedded functions");
         assert!(missing_embedded_functions_on(&db).await.expect("check embedded functions").is_empty(), "内置房间函数必须全部就位");
 
         // 刻意不创建面板 pe 行，模拟跨库仅同步了 room_panel_anchor 的场景。
@@ -1727,7 +1716,6 @@ fn build_memory_room_calculator(
 }
 
 async fn seed_three_room_pe_topology(db: &Surreal<Any>, element_seqs: &[u32]) {
-    define_embedded_functions_on(db).await.expect("define embedded room functions");
     let mut sql = String::from(
         "CREATE pe:⟨24383_8101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R101';
          CREATE pe:⟨24383_8102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R102';
@@ -2125,7 +2113,7 @@ async fn prod_pipeline_persist_roots_batched_shrink_and_empty_projection_reclaim
     );
     let init_res = persist_roots_batched(target, &store, TEST_DBNUM, &[root_a, root_b], Some(&calc))
     .await.expect("seed shrink/empty fixture");
-    assert!(init_res.failed.is_empty());
+    assert!(init_res.failed.is_empty(), "{:?}", init_res.failed);
     assert_eq!(init_res.room_edges, 3);
     assert_eq!(table_count(&db, "inst_relate").await, 3);
     assert_eq!(dump_room_relate_triples(&db).await.len(), 3);
