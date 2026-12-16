@@ -23,6 +23,7 @@ pub mod memory_store;
 pub mod types;
 pub mod read_pool;
 pub mod record_reader;
+pub(crate) mod record_scope;
 /// 冷读翻页的回归与基准夹具：造行数过页的根，把整根与按窗口两种翻法对着不分页的读法逐条比。
 #[cfg(test)]
 mod record_reader_bench;

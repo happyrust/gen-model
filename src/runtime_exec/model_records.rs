@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
@@ -12,10 +11,10 @@ use serde_json::{Value, json};
 
 use crate::model::service::E3dModelService;
 use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
-use crate::model::read_pool::{self, ReadReport, ReadTally, ReadVia};
-use crate::model::record_reader::{
-    self, ModelRecord, RecordWindow, ShadowedRoots,
-};
+use crate::model::read_pool::{self, ReadTally};
+use crate::model::record_reader::{self, ModelRecord, ShadowedRoots};
+use crate::model::record_scope::current_record_reads;
+pub use crate::model::record_scope::{RecordRead, expand_requested_roots, load_model_record_window};
 use crate::model::types::parse_refno;
 use crate::room::edge_recompute::required_room_generation;
 use crate::model_domain::direct_tree::DirectTreeService;
@@ -70,71 +69,6 @@ pub fn page_records_across_roots<T>(
     }
 }
 
-/// `/model/records` 把一个请求节点展开成的一次读（[`expand_requested_roots`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordRead {
-    /// 整根：投影里有回执就读投影，否则冷读库。
-    Root(RefNo),
-    /// 投影里 `root` 这一根名下、`node` 以下的记录。
-    UnderNode { root: RefNo, node: RefNo },
-    /// 库上 `node` 名下、不在 `shadowed` 这些根名下的行（GitHub #407）。
-    DurableOutside {
-        node: RefNo,
-        shadowed: Vec<RefNo>,
-    },
-}
-
-impl RecordRead {
-    pub fn projection_root(&self) -> Option<RefNo> {
-        match self {
-            Self::Root(root) | Self::UnderNode { root, .. } => Some(*root),
-            Self::DurableOutside { .. } => None,
-        }
-    }
-}
-
-/// 每个请求节点展成要做的几次读，连同回读过持久层的请求节点名字。
-pub fn expand_requested_roots(
-    route: &ModelReadRoute,
-    roots: &[String],
-    parsed_roots: &[RefNo],
-    has_receipt: impl Fn(RefNo) -> bool,
-    receipt_roots_under: impl Fn(RefNo) -> Vec<RefNo>,
-    receipt_root_above: impl Fn(RefNo) -> Option<RefNo>,
-) -> (Vec<(String, Vec<RecordRead>)>, Vec<String>) {
-    let durable_fallback = route.allows_durable_fallback();
-    let mut durable_fallback_roots: Vec<String> = Vec::new();
-    let mut expanded_roots = Vec::with_capacity(roots.len());
-    for (name, root) in roots.iter().zip(parsed_roots) {
-        let pieces = if route.is_database() || has_receipt(*root) {
-            vec![RecordRead::Root(*root)]
-        } else if let Some(generation_root) = receipt_root_above(*root) {
-            vec![RecordRead::UnderNode {
-                root: generation_root,
-                node: *root,
-            }]
-        } else {
-            let under = receipt_roots_under(*root);
-            let mut pieces = Vec::with_capacity(under.len() + 1);
-            if durable_fallback {
-                durable_fallback_roots.push(name.clone());
-                pieces.push(if under.is_empty() {
-                    RecordRead::Root(*root)
-                } else {
-                    RecordRead::DurableOutside {
-                        node: *root,
-                        shadowed: under.clone(),
-                    }
-                });
-            }
-            pieces.extend(under.into_iter().map(RecordRead::Root));
-            pieces
-        };
-        expanded_roots.push((name.clone(), pieces));
-    }
-    (expanded_roots, durable_fallback_roots)
-}
-
 /// `/model/records` 回执的 `source` 标签。
 pub fn records_source_label(
     route: &ModelReadRoute,
@@ -147,36 +81,6 @@ pub fn records_source_label(
         "model-memory+rocksdb-fallback"
     } else {
         route.source.records_source_label()
-    }
-}
-
-pub async fn load_model_record_window(
-    piece: &RecordRead,
-    skip: usize,
-    limit: usize,
-) -> anyhow::Result<(RecordWindow, ReadReport)> {
-    let refno_of = |node: &RefNo| RefnoEnum::from(RefU64::from_two_nums(node.word0, node.word1));
-    match piece {
-        RecordRead::UnderNode { root, node } => {
-            let store = ModelMemoryStore::global();
-            let records = record_reader::overlay_records_under_node(store, *root, *node)?;
-            Ok((
-                record_reader::slice_model_records(records, skip, limit),
-                ReadReport {
-                    via: ReadVia::Memory,
-                    waited: Duration::ZERO,
-                },
-            ))
-        }
-        RecordRead::Root(root) => {
-            let refno = refno_of(root);
-            read_pool::model_records_window(refno, skip, limit).await
-        }
-        RecordRead::DurableOutside { node, shadowed } => {
-            let refno = refno_of(node);
-            let shadowed = ShadowedRoots::new(shadowed.iter().copied());
-            read_pool::model_records_outside_window(refno, &shadowed, skip, limit).await
-        }
     }
 }
 
@@ -200,14 +104,7 @@ pub async fn collect_model_records(
     let dbnum = route.dbnum;
     let store = ModelMemoryStore::global();
     let scope = ProjectionScope::Current;
-    let (expanded_roots, durable_fallback_roots) = expand_requested_roots(
-        route,
-        roots,
-        parsed_roots,
-        |root| store.receipt(scope, root).is_some(),
-        |root| store.receipt_roots_under(scope, root),
-        |root| store.receipt_root_above(scope, root),
-    );
+    let (expanded_roots, durable_fallback_roots) = current_record_reads(route, roots, parsed_roots);
     let mut memory_overlay_used = false;
     let mut db_reads = ReadTally::default();
     let mut per_root: Vec<(String, Vec<ModelRecord>)> = Vec::with_capacity(roots.len());

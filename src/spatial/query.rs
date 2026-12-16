@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::model_domain::direct_tree::DirectTreeService;
 use crate::model_domain::generation_root::{refno_from_e3d, refno_to_e3d};
 use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+use crate::model::record_scope::{current_record_reads, load_model_record_window};
 use crate::spatial::centerline::{
     BranCenterline, CenterlineSegment, centerline_aabb_distance, segment_bbox,
 };
@@ -58,6 +59,7 @@ pub struct RawSpatialQuery {
     pub sort: Option<String>,
     pub include_self: Option<String>,
     pub include_negative: Option<String>,
+    pub dedup_refno: Option<String>,
     pub dbnums: Option<String>,
     /// 逗号分隔的房间 refno（`a/b` / `a_b`）：只保留归属含任一所选房间的候选（ADR 0067，`spatial_rooms`）。
     pub rooms: Option<String>,
@@ -132,6 +134,8 @@ pub struct SpatialQueryParams {
     pub sort: SortBy,
     pub include_self: bool,
     pub include_negative: bool,
+    /// 构件列表与批量编号按 Refno 计数并保留最近的命中盒。默认仍按空间索引条目返回。
+    pub dedup_refno: bool,
     /// `None` = 不限库。
     pub dbnums: Option<BTreeSet<u32>>,
     /// `None` = 不按房间过滤；`Some` = 所选房间的 refno（成员集由 `spatial::rooms::resolve_room_scope` 解）。
@@ -262,6 +266,7 @@ impl SpatialQueryParams {
         let include_self = parse_flag("include_self", raw.include_self.as_deref(), false)?;
         let include_negative =
             parse_flag("include_negative", raw.include_negative.as_deref(), false)?;
+        let dedup_refno = parse_flag("dedup_refno", raw.dedup_refno.as_deref(), false)?;
         let dbnums = {
             let items = split_csv(raw.dbnums.as_deref())
                 .map(|item| {
@@ -325,6 +330,7 @@ impl SpatialQueryParams {
             sort,
             include_self,
             include_negative,
+            dedup_refno,
             dbnums,
             rooms,
             spec_values,
@@ -1194,7 +1200,9 @@ pub fn filter_candidates(
     let exclude_subtree = !params.include_self && center.target_box.is_some();
     let mut noun_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut spec_counts: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut hits = Vec::new();
+    // 同一 Refno 可能有多个几何盒。选项按构件计，结果保留通过过滤的最近盒，之后再排序、分组、分页。
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut hit_indices: HashMap<RefU64, usize> = HashMap::new();
     for Candidate { entry, distance } in candidates {
         if exclude_subtree && center.subtree.contains(&entry.refno) {
             continue;
@@ -1214,11 +1222,13 @@ pub fn filter_candidates(
         {
             continue;
         }
-        let spec_value = *spec_memo
-            .entry(entry.refno)
-            .or_insert_with(|| attrs.spec_value_of(entry.refno));
-        *noun_counts.entry(noun_upper.clone()).or_default() += 1;
-        *spec_counts.entry(spec_value).or_default() += 1;
+        let spec_entry = spec_memo.entry(entry.refno);
+        let count = !params.dedup_refno || matches!(spec_entry, std::collections::hash_map::Entry::Vacant(_));
+        let spec_value = *spec_entry.or_insert_with(|| attrs.spec_value_of(entry.refno));
+        if count {
+            *noun_counts.entry(noun_upper.clone()).or_default() += 1;
+            *spec_counts.entry(spec_value).or_default() += 1;
+        }
         if !params.nouns.is_empty() && !params.nouns.contains(&noun_upper) {
             continue;
         }
@@ -1232,14 +1242,24 @@ pub fn filter_candidates(
         {
             continue;
         }
-        hits.push(Hit {
+        let hit = Hit {
             refno: entry.refno,
             noun: entry.noun,
             aabb: entry.aabb,
             distance,
             dbnum,
             spec_value,
-        });
+        };
+        if params.dedup_refno {
+            let index = *hit_indices.entry(hit.refno).or_insert(hits.len());
+            if let Some(previous) = hits.get_mut(index) {
+                if hit.distance < previous.distance {
+                    *previous = hit;
+                }
+                continue;
+            }
+        }
+        hits.push(hit);
     }
     let mut nouns = noun_counts
         .into_iter()
@@ -1611,15 +1631,92 @@ async fn resolve_rooms_for_scan(
 
 // 入口（全局树 + 进程状态）
 
+/// 没有自己的树条目的父节点（如重启后的 BRAN / PIPE），按模型记录接口的读源和
+/// 子树范围取有效几何。分批只保留盒与归属，不在空间树读锁内读库，也不触发生成。
+async fn model_center(source: RefU64) -> anyhow::Result<Option<Center>> {
+    let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(source) else {
+        return Ok(None);
+    };
+    let route = crate::model_domain::model_read_route::route_for(dbnum).await?;
+    let roots = [source.to_string()];
+    let nodes = [refno_to_e3d(RefnoEnum::from(source))];
+    let (reads, _) = current_record_reads(&route, &roots, &nodes);
+    let mut center = RecordBounds::default();
+    for piece in reads.iter().flat_map(|(_, pieces)| pieces) {
+        let mut cursor = 0;
+        loop {
+            let (window, _) = load_model_record_window(piece, cursor, 5000).await?;
+            for row in &window.rows {
+                center.include(&row.inst);
+            }
+            if !window.more {
+                break;
+            }
+            anyhow::ensure!(!window.rows.is_empty(), "模型记录读取未推进");
+            cursor += window.rows.len();
+        }
+    }
+    Ok(center.finish(source))
+}
+
+#[derive(Default)]
+pub(crate) struct RecordBounds {
+    union: Option<Aabb>,
+    leaf_boxes: Vec<Aabb>,
+    subtree: HashSet<RefU64>,
+}
+
+impl RecordBounds {
+    pub fn include(&mut self, record: &aios_core::GeomInstQuery) {
+        let aabb = record.world_aabb;
+        if is_negative_noun(&record.generic)
+            || record
+                .insts
+                .iter()
+                .all(|inst| inst.geo_hash.is_empty() || inst.is_invalid_tubi)
+        {
+            return;
+        }
+        let Some(aabb) = usable_bounds([aabb.mins.into(), aabb.maxs.into()]) else {
+            return;
+        };
+        self.subtree.insert(record.refno.refno());
+        self.union = Some(merge(self.union, aabb));
+        self.leaf_boxes.push(aabb);
+    }
+
+    pub fn finish(mut self, source: RefU64) -> Option<Center> {
+        let target = self.union?;
+        self.subtree.insert(source);
+        Some(Center {
+            point: target.center(),
+            source: CenterSource::RefnoAabbCenter,
+            target_box: Some(target),
+            leaf_boxes: self.leaf_boxes,
+            subtree: self.subtree,
+            centerline: None,
+        })
+    }
+}
+
 /// 全局树上的那一段（`nearest-clearance` 也走这里：读锁只在本文件拿，别处不碰 `GLOBAL_AABB_TREE`）。
 pub(crate) async fn scan_global_tree(
     params: &SpatialQueryParams,
     centerline: Option<&BranCenterline>,
 ) -> Result<Scan, SpatialQueryError> {
-    with_global_tree(|tree, state| {
+    let scan = with_global_tree(|tree, state| {
         scan_tree(tree, state, params, centerline, ModelMemoryStore::global())
     })
-    .await
+    .await;
+    if let (Err(SpatialQueryError::NotFound(_)), Target::Refno(source), None) =
+        (&scan, &params.target, centerline)
+    {
+        if let Some(center) = model_center(*source).await.map_err(SpatialQueryError::Internal)? {
+            return with_global_tree(|tree, state| scan_tree_with_center(tree, state, params, center))
+                .await;
+        }
+    }
+    scan
 }
 
 /// [`scan_tree_for_branches`] 的全局树版。
@@ -1693,8 +1790,7 @@ pub async fn nearby_refnos(
     .await
 }
 
-/// `GET /api/v1/spatial/nearby/tree`（plant3d-web ADR 0068）：同参的一次查询折成房间层级树。`rooms=` 必填——
-/// 树以所选房间为根，没选房间的命中没有根可挂（要对全部候选反查归属，另一笔账），400。
+/// 同参的一次查询折成房间层级树。显式选房时过滤，未选房时自动归房并保留未归属构件。
 pub async fn nearby_tree(
     params: &SpatialQueryParams,
     centerline: Option<&BranCenterline>,
@@ -1705,7 +1801,7 @@ pub async fn nearby_tree(
     if let Some(rooms) = &params.rooms {
         crate::spatial::rooms::ensure_rooms_registered(rooms)?;
     }
-    // 先核房间（不在册 400 / 体制不可用 422），再扫树（中心没盒 404）：`rooms/{refno}/tree` 的房间既是范围又是过滤，
+    // 先核房间（不在册 400 / 体制不可用 422），再扫树（中心没盒 404）。单房间查询既用它定范围，又用它过滤，
     // 不在册的房间自然也没有盒，扫在前就会答成 404。
     let scan = scan_global_tree(params, centerline).await?;
     let candidates = scan
@@ -1713,35 +1809,40 @@ pub async fn nearby_tree(
         .iter()
         .map(|candidate| candidate.entry.refno)
         .collect::<Vec<_>>();
-    let room_scope = Arc::new(
-        crate::spatial::rooms::resolve_tree_room_scope(
-            params.rooms.as_ref(),
-            &candidates,
-            attrs.as_ref(),
-        )
-        .await?,
-    );
+    let room_scope = crate::spatial::rooms::resolve_tree_scope_with_panels(
+        params.rooms.as_ref(),
+        &candidates,
+        attrs.as_ref(),
+    )
+    .await?;
     // 折树分两段（`spatial::tree_view::TreeDraft`，计划 `2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2）：
-    // 第一段过滤 / 排 / 去重 / 单元；`tubes=1` 时中间按树里出现的 BRAN 单元读直段（投影有回执取投影，否则冷读要 await，
+    // 第一段过滤、排序、去重、归到单元。需要直段时，在两段之间异步读取 BRAN 及范围外端点归属。
     let tubes_on = options.tubes;
-    let draft = {
+    let (draft, mut room_scope) = {
         let params = params.clone();
         let attrs = Arc::clone(&attrs);
-        let scope = Arc::clone(&room_scope);
         assemble_off_runtime("nearby/tree", move || {
-            crate::spatial::tree_view::draft_tree(
+            let draft = crate::spatial::tree_view::draft_tree(
                 scan,
                 &params,
                 attrs.as_ref(),
-                &scope,
+                &room_scope.scope,
                 &options,
-            )
+            );
+            (draft, room_scope)
         })
         .await?
     };
     let supplement = if tubes_on {
         let roots = draft.tube_roots();
         let by_root = crate::spatial::tree_tubes::load_tube_records(&roots.roots)
+            .await
+            .map_err(SpatialQueryError::Internal)?;
+        room_scope
+            .include_tube_ends(
+                &aios_core::SUL_DB,
+                by_root.values().flatten().flat_map(|tube| [tube.from, tube.to]),
+            )
             .await
             .map_err(SpatialQueryError::Internal)?;
         Some(crate::spatial::tree_view::TubeSupplement {
@@ -1753,7 +1854,7 @@ pub async fn nearby_tree(
         None
     };
     assemble_off_runtime("nearby/tree/finish", move || {
-        draft.finish(attrs.as_ref(), &room_scope, &unit_types, supplement)
+        draft.finish(attrs.as_ref(), &room_scope.scope, &unit_types, supplement)
     })
     .await
 }
@@ -1795,6 +1896,7 @@ mod tests {
                 "sort" => &mut raw.sort,
                 "include_self" => &mut raw.include_self,
                 "include_negative" => &mut raw.include_negative,
+                "dedup_refno" => &mut raw.dedup_refno,
                 "dbnums" => &mut raw.dbnums,
                 "rooms" => &mut raw.rooms,
                 "spec_values" => &mut raw.spec_values,
@@ -2218,6 +2320,44 @@ mod tests {
             vec![refno(41)]
         );
         assert_eq!(filtered.hits[0].distance, 5.0);
+    }
+
+    #[test]
+    fn record_center_rechecks_state_and_excludes_every_source_member() {
+        let source = refno(20);
+        let mut bounds = RecordBounds::default();
+        for (seq, x) in [(21, 0.0), (22, 20.0)] {
+            bounds.include(&aios_core::GeomInstQuery {
+                refno: RefnoEnum::from(refno(seq)),
+                old_refno: None,
+                owner: RefnoEnum::from(source),
+                world_aabb: cube([x, 0.0, 0.0], [x + 10.0, 10.0, 10.0]),
+                world_trans: Default::default(),
+                insts: vec![aios_core::ModelHashInst { geo_hash: "mesh".into(), ..Default::default() }],
+                generic: "BOX".into(),
+                has_neg: false,
+                pts: None,
+                date: None,
+            });
+        }
+        let center = bounds.finish(source).unwrap();
+        assert_eq!(center.point, Point::new(15.0, 5.0, 5.0));
+        assert_eq!(center.subtree, HashSet::from([source, refno(21), refno(22)]));
+        let tree = AccelerationTree::load(vec![
+            entry(21, "BOX", [0.0; 3], [10.0; 3]),
+            entry(22, "BOX", [20.0, 0.0, 0.0], [30.0, 10.0, 10.0]),
+            entry(41, "BOX", [0.0, 15.0, 0.0], [5.0, 16.0, 1.0]),
+        ]);
+        let query = params(&[("refno", &source.to_string()), ("radius", "5")]);
+        assert!(matches!(
+            scan_tree_with_center(&tree, SpatialTreeState::Rebuilding, &query, center.clone()),
+            Err(SpatialQueryError::NotReady(SpatialTreeState::Rebuilding))
+        ));
+        let scan = scan_tree_with_center(&tree, SpatialTreeState::Ready, &query, center).unwrap();
+        let filtered = filter_candidates(scan.candidates, &query, &scan.center, &attrs(&[]), None);
+        assert_eq!(filtered.hits.len(), 1);
+        assert_eq!(filtered.hits[0].refno, refno(41));
+        assert_eq!(filtered.hits[0].distance, 5.0, "恰在范围边界");
     }
 
     /// L 形走廊：`(0,0,0) → (1000,0,0) → (1000,1000,0)`；成员集里放一个 ELBO（树上另有条目）。
@@ -2836,6 +2976,47 @@ mod tests {
             hits.iter().map(|h| h.refno).collect::<Vec<_>>(),
             vec![refno(9), refno(2), refno(1), refno(3)]
         );
+    }
+
+    #[test]
+    fn dedup_refno_keeps_nearest_box_before_counts_groups_and_pagination() {
+        let tree = AccelerationTree::load(vec![
+            entry(1, "PIPE", [8.0, 0.0, 0.0], [9.0, 1.0, 1.0]),
+            entry(2, "VALV", [3.0, 0.0, 0.0], [4.0, 1.0, 1.0]),
+            entry(1, "PIPE", [1.0, 0.0, 0.0], [2.0, 1.0, 1.0]),
+        ]);
+        let table = attrs_with_specs(&[(1, 10), (2, 10)], &[(1, 1), (2, 1)]);
+        let legacy = origin_query(&[]);
+        let old = assemble_nearby(scan_local(&tree, &legacy), &legacy, &table, None);
+        assert_eq!(old.total_count, 3);
+        for sort in ["distance", "name", "spec_distance"] {
+            let mut query = origin_query(&[("dedup_refno", "true"), ("per_page", "1"), ("sort", sort)]);
+            let mut scan = scan_local(&tree, &query);
+            scan.candidates.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+            let first = assemble_nearby(scan, &query, &table, None);
+            assert_eq!((first.candidate_count, first.total_count, first.returned_count), (3, 2, 1));
+            assert_eq!(refnos_of(&first.results), vec![refno(1).to_string()]);
+            assert_eq!(first.results[0].distance, 1.0);
+            assert_eq!(first.results[0].aabb.min[0], 1.0);
+            assert!(first.has_more);
+            assert_eq!(first.groups[0].count, 2);
+            assert_eq!(first.spec_groups[0].count, 2);
+            assert_eq!(first.filter_options.spec_values[0].count, 2);
+            assert!(first.filter_options.nouns.iter().all(|n| n.count == 1));
+            query.page = 2;
+            let second = assemble_nearby(scan_local(&tree, &query), &query, &table, None);
+            assert_eq!(refnos_of(&second.results), vec![refno(2).to_string()]);
+            assert!(!second.has_more);
+            let full = assemble_nearby_refnos(scan_local(&tree, &query), &query, &table, None);
+            assert_eq!(full.refnos, vec![refno(1).to_string(), refno(2).to_string()]);
+            assert_eq!(full.total_count, 2);
+            assert_eq!(full.by_dbnum["10"], full.refnos);
+            assert_eq!(full.by_spec_value["1"], full.refnos);
+        }
+        let filtered = origin_query(&[("dedup_refno", "1"), ("nouns", "PIPE")]);
+        let one = assemble_nearby(scan_local(&tree, &filtered), &filtered, &table, None);
+        assert_eq!(one.total_count, 1);
+        assert_eq!(one.filter_options.nouns.len(), 2);
     }
 
     #[test]

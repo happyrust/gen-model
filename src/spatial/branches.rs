@@ -255,37 +255,11 @@ pub async fn nearby(
 /// Source bounds when the projection has none: the union and individual leaf boxes of the root's
 /// database rows that carry geometry, filtered like the projection path of `spatial::query::resolve_center`.
 pub fn durable_center(source: RefU64, records: &[GeomInstQuery]) -> Option<Center> {
-    let mut union: Option<Aabb> = None;
-    let mut leaf_boxes = Vec::new();
-    let mut subtree = HashSet::from([source]);
+    let mut bounds = query::RecordBounds::default();
     for record in records {
-        let aabb = record.world_aabb;
-        let usable = aabb
-            .mins
-            .coords
-            .iter()
-            .chain(aabb.maxs.coords.iter())
-            .all(|value| value.is_finite())
-            && (0..3).all(|axis| aabb.mins[axis] <= aabb.maxs[axis]);
-        if !usable
-            || query::is_negative_noun(&record.generic)
-            || record.insts.iter().all(|inst| inst.geo_hash.is_empty())
-        {
-            continue;
-        }
-        subtree.insert(record.refno.refno());
-        union = Some(union.map_or(aabb, |current| current.merged(&aabb)));
-        leaf_boxes.push(aabb);
+        bounds.include(record);
     }
-    let target = union?;
-    Some(Center {
-        point: target.center(),
-        source: CenterSource::RefnoAabbCenter,
-        target_box: Some(target),
-        leaf_boxes,
-        subtree,
-        centerline: None,
-    })
+    bounds.finish(source)
 }
 
 #[cfg(test)]
@@ -472,6 +446,11 @@ mod tests {
         assert_eq!(center.leaf_boxes.len(), 2);
         assert_eq!(center.subtree, HashSet::from([id(1), id(11)]));
         assert!(durable_center(id(1), &[row(12, [0.0; 3], [1.0; 3], "")]).is_none());
+        let mut invalid = row(1, [0.0; 3], [5000.0; 3], "bad-tube");
+        invalid.insts[0].is_invalid_tubi = true;
+        let mut negative = row(12, [0.0; 3], [9000.0; 3], "cut");
+        negative.generic = "NBOX".into();
+        assert!(durable_center(id(1), &[invalid, negative]).is_none());
     }
 
     #[test]

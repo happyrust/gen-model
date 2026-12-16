@@ -1051,8 +1051,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn marking_dirty_is_observable() {
+    // 两个用例都会主动清空进程级脏标记，不能在对方写入与断言之间复位。
+    static DIRTY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn marking_dirty_is_observable() {
+        let _guard = DIRTY_TEST_LOCK.lock().await;
         AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
         mark_aabb_tree_dirty();
         assert!(AABB_TREE_DIRTY.swap(false, Ordering::SeqCst));
@@ -1653,6 +1657,7 @@ mod tests {
             )
         }
         let refno = |seq: u32| RefnoEnum::from(format!("4000000009/{seq}").as_str());
+        let _guard = DIRTY_TEST_LOCK.lock().await;
         // 本用例独占这一组 refno（4000000009/*），与同进程其它用例不撞。
         {
             let mut tree = GLOBAL_AABB_TREE.write().await;
