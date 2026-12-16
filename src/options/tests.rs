@@ -278,7 +278,7 @@ fn a_retired_store_mode_still_parses_but_says_what_it_became() {
     assert!(notice.contains("spawned-rocksdb"), "{notice}");
     assert!(notice.contains("rocksdb"), "{notice}");
     assert!(notice.contains("不再拉起"), "必须说出行为变了，不能只说改名：{notice}");
-    assert!(notice.contains("AIOS_STORE_MODE=rocksdb"), "要给出该改成的写法——改的是环境变量，不是配置文件：{notice}");
+    assert!(notice.contains("AIOS_STORE_MODE=surrealkv"), "要给出该改成的写法——改的是环境变量，不是配置文件：{notice}");
     let notices = store_mode_notices_for(Some("spawned-mem"), None, None, None);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("没有端口"), "丢端口这件事必须当场说：{notices:?}");
@@ -294,12 +294,13 @@ fn a_retired_store_mode_in_the_config_file_is_named_too() {
     assert!(notices[0].contains("spawned-rocksdb"), "{notices:?}");
     assert!(notices[0].contains("不再拉起"), "{notices:?}");
     assert!(
-        notices[0].contains(r#"store_mode = "rocksdb""#),
+        notices[0].contains(r#"store_mode = "surrealkv""#),
         "给的是文件层的改法（改这行 / 向导向导重写），不是只指环境变量：{notices:?}"
     );
     let notices = store_mode_notices_for(None, Some("external"), None, None);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("external"), "{notices:?}");
+    assert!(notices[0].contains(r#"store_mode = "surrealkv""#), "{notices:?}");
     // 环境变量压了它时：退役点名与「两边不是同一档」并排念，一条不丢。
     let notices = store_mode_notices_for(Some("mem"), Some("external"), None, None);
     assert_eq!(notices.len(), 2, "{notices:?}");

@@ -204,7 +204,7 @@ pub struct DbOptionExt {
     pub store_mode: Option<String>,
 
     /// Durable model projection policy. `incremental-overlay` keeps only
-    /// generated deltas in kv-mem and never hydrates them from RocksDB.
+    /// generated deltas in kv-mem and never hydrates them from the persistent store.
     #[serde(default)]
     pub model_cache_mode: Option<String>,
 
@@ -1358,7 +1358,7 @@ pub const MODEL_CACHE_MODE_ENV: &str = "AIOS_MODEL_CACHE_MODE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ModelCacheMode {
-    /// Memory contains generated root overlays; RocksDB serves cold roots.
+    /// Memory contains generated root overlays. The persistent store serves cold roots.
     IncrementalOverlay,
 }
 
@@ -1432,13 +1432,17 @@ fn retired_store_mode_meaning(raw: &str) -> Option<&'static str> {
              与 plant-ui 的「库供数」读面在这一档都够不着",
         ),
         "spawned-rocksdb" => Some(
-            "本进程不再拉起 rocksdb 后端的 surreal 子进程，改为**连** v_ip:v_port 上那台：\
-             请确认那台服务已经在跑，否则启动就会连不上",
+            "本进程不再拉起数据库。请配置独立的 4.0.2 实例，保留原 RocksDB 数据目录",
         ),
-        "external" => Some("已更名为 rocksdb，行为不变（连 v_ip:v_port 上那台）"),
+        "external" => Some("保留旧版外部库配置的解析。请配置独立的 4.0.2 实例，保留原 RocksDB 数据目录"),
         "embedded-mem" => Some("已更名为 mem，行为不变（进程内嵌 mem://）"),
         _ => None,
     }
+}
+
+/// 旧持久模式名仍按原值解析，迁移建议只指向 4.x 可用的外部引擎。
+fn recommended_store_mode(mode: StoreMode) -> &'static str {
+    if mode.is_durable() { "surrealkv" } else { "mem" }
 }
 
 /// 介质这一件事上所有该出声的地方（[`data_read_mode_notice`] 同款纪律：静默吃掉一个设了的
@@ -1479,7 +1483,7 @@ fn store_mode_notices_for(
                         "⚠ {STORE_MODE_ENV} = {normalized:?} 是退役写法，已按 {:?} 生效：{meaning}。\
                          请改成 {STORE_MODE_ENV}={}",
                         declared.as_str(),
-                        declared.as_str()
+                        recommended_store_mode(declared)
                     ));
                 }
             }
@@ -1501,7 +1505,7 @@ fn store_mode_notices_for(
                         "⚠ DbOption.toml 里的 store_mode = {raw:?} 是退役写法，已按 {} 生效：{meaning}。\
                          改成 store_mode = {:?}，或在向导第②步重选让它重写。",
                         file_mode.as_str(),
-                        file_mode.as_str()
+                        recommended_store_mode(file_mode)
                     ));
                 }
                 if parse_store_mode(env_value).is_some() && file_mode != effective {
@@ -1514,7 +1518,7 @@ fn store_mode_notices_for(
             }
             None => notices.push(format!(
                 "⚠ DbOption.toml 里的 store_mode = {raw:?} 认不出来（只认 mem / surrealkv / rocksdb），按 {} 跑（{}）。\
-                 改成 mem / surrealkv / rocksdb，或在向导第②步重选让它重写。",
+                 改成 mem / surrealkv，或在向导第②步重选让它重写。",
                 effective.as_str(),
                 store_mode_source_for(env_value, configured_store_mode)
             )),
@@ -1526,7 +1530,7 @@ fn store_mode_notices_for(
         notices.push(format!(
             "⚠ DbOption.toml 里的 in_memory_db = {flag} 已不再生效（旧开关，ADR-083 起不参与裁决）；\
              本进程按 {} 跑（{}）。请删掉这一行；要选介质：向导第②步写 store_mode，\
-             或启动前设 {STORE_MODE_ENV}=mem / surrealkv / rocksdb",
+             或启动前设 {STORE_MODE_ENV}=mem / surrealkv",
             effective.as_str(),
             store_mode_source_for(env_value, configured_store_mode)
         ));
@@ -1534,7 +1538,7 @@ fn store_mode_notices_for(
     if let Some(raw) = in_memory_db_env.filter(|raw| !raw.trim().is_empty()) {
         notices.push(format!(
             "⚠ 环境变量 {IN_MEMORY_DB_ENV} = {raw:?} 已不再决定介质（ADR-083），本进程按 {} 跑；\
-             请改用 {STORE_MODE_ENV}=mem / surrealkv / rocksdb，或在向导第②步重选让它写进 store_mode",
+             请改用 {STORE_MODE_ENV}=mem / surrealkv，或在向导第②步重选让它写进 store_mode",
             effective.as_str()
         ));
     }

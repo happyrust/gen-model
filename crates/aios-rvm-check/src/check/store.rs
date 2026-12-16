@@ -1088,7 +1088,7 @@ fn persist_timeout(element_rows: usize) -> Duration {
 fn ensure_store_reachable() -> Result<()> {
     anyhow::ensure!(
         crate::host::host().store_is_durable(),
-        "store_mode 是 mem（进程内嵌库），库只在服务进程里，这里连不上；以 AIOS_STORE_MODE=rocksdb 指到真在跑的 SurrealDB 再跑"
+        "store_mode 是 mem，命令行无法访问服务进程内的库。请配置独立的 SurrealDB 4.0.2 实例，设置 AIOS_STORE_MODE=surrealkv 后重试"
     );
     Ok(())
 }

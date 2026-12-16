@@ -1,6 +1,6 @@
 //! 规则校验 CheckRun 与违规项 SurrealDB 持久化层（GitHub #513）。
 //! 表与索引定义在 `rs_surreal/rule_check/rule_check_tables.surql`，经 `include_str!` 冻进二进制。
-//! 遵循本仓锁定 SurrealDB 2.1.4 fork 的查询约束：
+//! 在 SurrealDB 4.0.2 中沿用 2.1.4-fork 的分页与计数约定。
 //! - 分页查询一律外包内层子查询 + `id` 平手键，避免复合索引上的 `ORDER BY ... LIMIT ... START` 缺陷；
 //! - 计数走 `array::len((SELECT VALUE id ...))`，避免未索引 `AND` + `GROUP ALL` 陷阱；
 //! - 所有时间戳以 RFC3339 字符串落库，规避 `type::string(NONE)` 报错；

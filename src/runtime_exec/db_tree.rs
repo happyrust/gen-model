@@ -1,6 +1,6 @@
 //! SurrealDB-backed model-tree and name search queries for the Web API (`?source=db`).
 //! Reads persisted `MDB` / `pe` / `pe_owner` tables from `SUL_DB`. Intended for
-//! durable deployments (`store_mode = rocksdb`); in-memory / read-through mode
+//! durable deployments (`store_mode = "surrealkv"`); in-memory / read-through mode
 //! does not persist element tables and returns [`DbTreeError::NotDurable`].
 
 use aios_surreal_compat::TakeSerde;
@@ -69,7 +69,7 @@ impl fmt::Display for DbTreeError {
         match self {
             Self::NotDurable => write!(
                 f,
-                "当前服务运行在内存（read-through）存储模式，未持久化 pe / pe_owner 表，无法使用数据库查询接口；请切换为 E3D 项目数据或启用 rocksdb 存储模式"
+                "当前服务运行在内存（read-through）存储模式，未持久化 pe / pe_owner 表，无法使用数据库查询接口。请切换为 E3D 项目数据或启用 SurrealKV 持久模式"
             ),
             Self::NotFound(refno) => {
                 write!(f, "数据库中不存在元素 {}（或已删除）", RefnoEnum::from(*refno).to_pdms_str())
