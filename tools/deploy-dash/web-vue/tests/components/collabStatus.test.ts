@@ -51,7 +51,7 @@ function answer(s: Seen): unknown {
   if (p.startsWith('/v1/broker/status')) return { installed: true, running: true, port_owner: null, version: 'mosquitto 2.0' };
   if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
   if (p === pre + '/collab/status') {
-    return { location: local ? 'site-a' : 'site-b', configured: true, active: true, intent: 'active', publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
+    return { location: local ? 'site-a' : 'site-b', configured: true, active: true, intent: 'active', inbox: { dead: 0, done: 3, pending: 0 }, publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
   }
   if (p === pre + '/collab/config') return { config: { group_id: 'scb' } };
   if (p === pre + '/collab/group') return { group: GROUP };
@@ -141,18 +141,106 @@ describe('组状态的列表', () => {
     const top = w.find('[data-collab-status-top] .ct-top-left');
     expect([top.find('.ct-gid').text(), ...top.findAll('.tag-pill').map((t) => t.text()), top.find('.st-pill').text()].join('|')).toBe('scb|工程 SCB|2 个成员|全部连通');
     expect(top.find('.card-note').text()).toMatch(/^更新于 \d\d:\d\d:\d\d · 每 10 秒$/);
-    expect(w.findAll('.ct-top-actions button').map((b) => b.text())).toEqual(['推送', '拉齐', '停止全组', '加成员…', '改分库 / 地址…', '轮换密钥…', '解散组…']);
+    expect(w.findAll('.ct-top-actions button').map((b) => b.text())).toEqual(['刷新', '推送', '拉齐', '停止全组', '加成员…']);
+    expect(w.findAll('.ct-define-acts button').map(b => b.text())).toEqual(['改分库 / 地址…', '轮换密钥…', '解散组…']);
     expect(w.findAll('[data-collab-status-kpis] .ct-kpi').map((k) => k.find('.ct-kpi-label').text() + '=' + k.find('.ct-kpi-val').text())).toEqual(['连通=2 / 2个成员', '对端滞后=0个库', '收件箱=0待处理', 'broker=在跑']);
     const rows = w.findAll('[data-collab-list] tr.ct-row');
     expect(rows.map((r) => r.findAll('td').slice(0, 6).map((td) => td.text()).join(' / '))).toEqual([
-      '甲 · PLANT-Asite-a / 7997 / 在跑发 已连接 · 订 已连接 / 0 / 0 / 0 / 在跑',
-      '二号机 · PLANT-Bsite-b / 1112 / 在跑发 已连接 · 订 已连接 / 0 / 0 / 0 / 在跑'
+      '甲 · PLANT-Asite-a / 7997 / 在跑发 已连接 · 订 已连接 / 0 / 0 / 0 / 未预检',
+      '二号机 · PLANT-Bsite-b / 1112 / 在跑发 已连接 · 订 已连接 / 0 / 0 / 0 / 未预检'
     ]);
     expect(w.find('[data-collab-recent] .empty-cell').text()).toBe('最近没有同步记录');
     expect(w.findAll('[data-collab-define] .ct-define-row').map((r) => r.text())).toEqual([
       'broker甲 · ' + HOST + ':1883 · collab-scb', '密钥本页没有上次的密钥。轮换会重新生成，只写不回显', expect.stringMatching(/^最近修改.* · web-dashboard$/)
     ]);
     expect(w.find('[data-collab-define] .ct-card-head').text()).toBe('组定义rev 2一致');
+  });
+  it('进入新阶段时定位面板，刷新成员状态不打断正在操作的按钮', async () => {
+    const { w, c } = await toStatus();
+    expect(document.activeElement).toBe(w.element);
+    const control = w.find<HTMLButtonElement>('.ct-row button').element;
+    control.focus();
+    await c.refreshStatus();
+    await nextTick();
+    expect(document.activeElement).toBe(control);
+  });
+  it('没有读到组定义和解析失败时不显示一致，已有成员仍可只读查看', async () => {
+    const { w, c } = await toStatus();
+    const sites = c.s.projects[0].sites;
+    sites[1].parseError = true;
+    c.render();
+    await nextTick();
+    expect(w.find('[data-collab-define] .ct-card-head').text()).toContain('未核实');
+    sites[1].parseError = false;
+    sites[1].group = null;
+    c.render();
+    await nextTick();
+    expect(w.find('[data-collab-define] .ct-card-head').text()).toContain('未核实');
+    expect(w.findAll('.ct-row')).toHaveLength(2);
+  });
+  it('读不到成员时不把缺失的数据算成正常，禁用全组启停，保留手动刷新', async () => {
+    const { w, c } = await toStatus();
+    c.s.snap.rows.forEach((r: {status: unknown; peers: unknown; inbox: unknown}) => {
+      r.status = r.peers = r.inbox = null;
+    });
+    c.s.snap.broker = null;
+    c.render();
+    await nextTick();
+    expect(w.findAll('.ct-kpi-val').map(v => v.text())).toEqual(['—', '—', '—', '—']);
+    expect(w.find('tr.ct-row').findAll('td').slice(3, 6).map(v => v.text())).toEqual(['—', '—', '未预检']);
+    expect(btn(w, '全组启停')!.attributes('aria-disabled')).toBe('true');
+    const refresh = btn(w, '刷新')!;
+    seen = [];
+    await refresh.trigger('click');
+    await refresh.trigger('click');
+    await flush();
+    expect(seen.filter(x => x.path.endsWith('/collab/status'))).toHaveLength(2);
+    expect(refresh.attributes('aria-disabled')).toBeUndefined();
+    expect(w.find('.ct-top .st-pill').text()).toBe('全部连通');
+  });
+  it('成员发布断开时列表和拓扑给出同一警告，其他成员的状态不变', async () => {
+    const { w, c } = await toStatus();
+    c.s.snap.rows[1].status.publisher.state = 'disconnected';
+    c.s.snap.rows[1].peers = null;
+    c.render();
+    await nextTick();
+    expect(w.find('.ct-top .st-pill').text()).toBe('部分连通');
+    expect(w.findAll('tr.ct-row')[1].find('td .st-pill.warn').text()).toBe('连接断开');
+    expect(w.findAll('.ct-kpi-foot')[1].text()).toContain('1 / 2');
+    await btn(w, '拓扑')!.trigger('click');
+    await flush();
+    expect(w.find('[data-node-key="site-a"]').attributes('data-state')).toBe('ok');
+    expect(w.find('[data-node-key="site-b"]').attributes('data-state')).toBe('warn');
+    expect(w.find('[data-node-key="site-b"] .ct-meta').text()).toBe('连接断开');
+    expect(w.find('[data-edge-key="mqtt:site-b"]').classes()).toContain('ct-edge-bad');
+  });
+  it('展开按钮可收起，拓扑节点只有一个入口，连线支持回车和空格', async () => {
+    const { w, c } = await toStatus();
+    const open = w.find('tr.ct-row button');
+    expect(open.attributes('aria-expanded')).toBe('false');
+    await open.trigger('click');
+    expect(open.attributes('aria-expanded')).toBe('true');
+    expect(open.attributes('aria-controls')).toBe(w.find('tr.ct-expand').attributes('id'));
+    await open.trigger('click');
+    expect(w.find('tr.ct-expand').exists()).toBe(false);
+    c.openBucket().bucket.latest.members[1].location_dbs = [];
+    await btn(w, '拓扑')!.trigger('click');
+    await flush();
+    expect(w.findAll('[data-collab-topo-nodes] [data-node-key]')).toHaveLength(3);
+    const button = w.find('[data-node-key="site-b"] button');
+    await button.trigger('click');
+    expect(button.attributes('aria-pressed')).toBe('true');
+    expect(w.find('.ct-detail').text()).toContain('只收不发');
+    expect(w.find('.ct-detail [data-collab-act="push-loc"]').exists()).toBe(false);
+    expect(w.find('[data-edge-key="dl:site-b->site-a"]').exists()).toBe(false);
+    const edge = w.find('[data-edge-key="mqtt:site-a"]');
+    expect(edge.attributes('role')).toBe('button');
+    expect(edge.attributes('tabindex')).toBe('0');
+    await edge.trigger('keydown', { key: 'Enter' });
+    expect(c.s.topoSel).toBe('edge:mqtt:site-a');
+    expect(edge.attributes('aria-pressed')).toBe('true');
+    await edge.trigger('keydown', { key: ' ' });
+    expect(c.s.topoSel).toBe('');
   });
   it('点成员行展开；「重新预检」先写「正在预检」，读回来全过就写绿色摘要，行上的预检改成「N 项通过」', async () => {
     const { w, c } = await toStatus();

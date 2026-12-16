@@ -17,19 +17,29 @@ function div(cls: string, attrs: Record<string, string>, text?: string): HTMLDiv
   return el;
 }
 
+// 用原生按钮覆盖节点标题，避免把跳转增量任务的按钮嵌进另一个按钮。
+function nodeButton(el: HTMLElement): void {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ct-node-choice';
+  el.appendChild(btn);
+}
+
 // 旧的 topoEnsureCard(parent, key, kind)：kind 是 broker、machine 或成员卡片
-function topoEnsureCard(parent: Element, key: string, kind: string): HTMLElement {
+function topoEnsureCard(parent: Element, key: string, kind: string, preview = false): HTMLElement {
   let el = topoByKey(parent, 'data-node-key', key) as HTMLElement | null;
   if (el) return el;
   el = document.createElement('div');
   el.setAttribute('data-node-key', key);
-  el.setAttribute('data-collab-act', 'topo-node');
+  if (!preview && kind !== 'machine') {
+    el.setAttribute('data-collab-act', 'topo-node');
+    nodeButton(el);
+  }
   if (kind === 'broker') {
     el.className = 'ct-broker';
     el.append(div('ct-k', {}, 'broker'), div('ct-sub', { 'data-slot': 'a' }), div('ct-sub', { 'data-slot': 'b' }));
   } else if (kind === 'machine') {
     el.className = 'ct-machine';
-    el.removeAttribute('data-collab-act');
     el.append(div('ct-machine-name', { 'data-slot': 'name' }));
   } else {
     el.className = 'ct-node';
@@ -50,7 +60,7 @@ function topoEnsureEdge(svg: Element, key: string): Element {
   if (g) return g;
   g = document.createElementNS(SVG_NS, 'g');
   g.setAttribute('data-edge-key', key);
-  g.setAttribute('data-collab-act', 'topo-edge');
+
   const hit = document.createElementNS(SVG_NS, 'path');
   hit.setAttribute('class', 'ct-hit');
   const line = document.createElementNS(SVG_NS, 'path');
@@ -136,23 +146,30 @@ export function topoMount(host: HTMLElement, model: Loose): void {
   }
   topoDropMissing(machines, 'data-node-key', keepM);
   // 中继和成员卡片
-  const keepN: Record<string, boolean> = { broker: true };
-  const brokerEl = topoEnsureCard(cards, 'broker', 'broker');
+  const keepN: Record<string, boolean> = Object.create(null);
+  keepN.broker = true;
+  const brokerEl = topoEnsureCard(cards, 'broker', 'broker', model.preview);
   topoPlace(brokerEl, layout.broker);
   const brokerFace = model.broker || {};
   topoSlot(brokerEl, 'a', brokerFace.a || '');
   topoSlot(brokerEl, 'b', brokerFace.b || '');
   brokerEl.setAttribute('data-state', brokerFace.state || '');
   brokerEl.classList.toggle('ct-broker-on', selected === 'node:broker');
+  const brokerBtn = brokerEl.querySelector('button');
+  brokerBtn?.setAttribute('aria-label', '中继 ' + brokerFace.a);
+  brokerBtn?.setAttribute('aria-pressed', String(selected === 'node:broker'));
   const faces = model.faces || {};
   const nodes = layout.nodes || [];
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     keepN[node.key] = true;
-    const el = topoEnsureCard(cards, node.key, 'node');
+    const el = topoEnsureCard(cards, node.key, 'node', model.preview);
     topoPlace(el, node);
-    const face = faces[node.key] || {};
-    topoSlot(el, 'name', face.name || node.site || node.location);
+    const face = faces[node.location] || {};
+    const choice = el.querySelector('.ct-node-choice');
+    choice?.setAttribute('aria-label', [face.name, face.loc, face.meta, face.liveText].filter(Boolean).join(' · '));
+    choice?.setAttribute('aria-pressed', String(selected === 'node:' + node.key));
+    topoSlot(el, 'name', (node.w < 140 ? node.site : face.name) || node.site || node.location);
     topoSlot(el, 'loc', face.loc || node.location);
     topoSlot(el, 'dbs', face.dbs || '');
     topoSlot(el, 'meta', face.meta || '');
@@ -185,6 +202,13 @@ export function topoMount(host: HTMLElement, model: Loose): void {
     const liveSt = edge.liveState ? (' ct-live-' + edge.liveState) : '';
     const flowCls = edge.flowing && !model.reducedMotion ? ' ct-edge-flow' : '';
     const on = selected === 'edge:' + edge.key;
+    if (!model.preview) {
+      g.setAttribute('data-collab-act', 'topo-edge');
+      g.setAttribute('role', 'button');
+      g.setAttribute('tabindex', '0');
+      g.setAttribute('aria-pressed', String(on));
+      g.setAttribute('aria-label', [edge.from + ' 到 ' + edge.to, edge.kind === 'download' ? 'CBA 下载' : 'MQTT 连线', edge.liveChip || edge.reason].filter(Boolean).join('，'));
+    }
     g.setAttribute('class', 'ct-edge ' + kind + ' ct-edge-' + st + liveSt + flowCls + (on ? ' ct-edge-on' : ''));
     const d = topoPathD(edge.points);
     const paths = g.querySelectorAll('path');
@@ -246,6 +270,9 @@ export function topoMount(host: HTMLElement, model: Loose): void {
       if (!label && edge.dbs && edge.dbs.length) label = edge.dbs.join(' ');
       if (!edge.liveChip && edge.deadCount) label = (label ? label + ' ' : '') + '死信 ' + edge.deadCount;
       else if (!edge.liveChip && edge.lagCount) label = (label ? label + ' ' : '') + '滞后 ' + edge.lagCount;
+      // 窄画布保留连线和详情入口，避免长地址或库号盖住相邻节点。
+      const room = pts.length >= 4 ? Math.abs(pts[2][0] - pts[1][0]) : Math.abs(pts[1][0] - pts[0][0]);
+      if (room < label.length * 7 + 16 || (edge.kind === 'download' && room < 84)) label = '';
       if (text.textContent !== label) text.textContent = label;
     }
   }

@@ -170,6 +170,25 @@ describe('成员的同步记录', () => {
     expect(failed.find('summary').text() + '|' + failed.text().includes('clone_failed: HTTP 403 第 129 条')).toBe('详情|true');
     expect(card(w).find('.collab-banner').exists()).toBe(false);
   });
+  it('打开记录聚焦标题，筛选只读一次，关闭后焦点回到入口', async () => {
+    const { w } = await toStatus();
+    await w.find('tr.ct-row[data-member="' + KEY_B + '"]').trigger('click');
+    const open = w.find('tr.ct-expand [data-collab-act="history"]');
+    (open.element as HTMLButtonElement).focus();
+    await open.trigger('click');
+    await flush();
+    expect(document.activeElement).toBe(card(w).find('h3').element);
+    const db = card(w).find('[data-collab-field="history-dbnum"]');
+    (db.element as HTMLSelectElement).focus();
+    seen = [];
+    await db.setValue('7997');
+    await db.trigger('change');
+    await flush();
+    expect(seen.filter(x => x.path.includes('/events?'))).toHaveLength(1);
+    expect(document.activeElement).toBe(db.element);
+    await card(w).find('[data-collab-act="history-close"]').trigger('click');
+    expect(document.activeElement).toBe(open.element);
+  });
   it('按事件类、库号、对端筛；「更早的」接着往前翻，翻到头就没有这个按钮', async () => {
     const { w } = await toStatus();
     await openFromRow(w, KEY_B);

@@ -2,7 +2,7 @@
 // 向导第 3 步：密钥卡、逐台预检、右栏的下发步骤和要放行的端口（旧的 collabPrecheckHtml）。
 // 密钥只看有没有，两段值永远画成圆点。
 import { computed } from 'vue';
-import { collabDraftMember, collabFirewallText, collabIntendGroupId, collabMemberKey, collabUsername } from '../../domain/collabPlan.js';
+import { collabDraftMember, collabFirewallText, collabIntendGroupId, collabUsername } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import CollabBtn from './CollabBtn.vue';
 import CollabPill from './CollabPill.vue';
@@ -11,14 +11,11 @@ import CollabSteps from './CollabSteps.vue';
 type Loose = CollabData;
 const collab = useCollabStore();
 
-// 旧的 collabMemberLabel(key)：草稿里有就写「服务器 / location」，没有就到下发计划里找
+// 预检结果按成员键关联当前草稿。
 function memberLabel(key: string): string {
   const s = collab.s;
-  const m = (s.draft && collabDraftMember(s.draft, key)) || (s.result && null);
-  if (m) return (m.serverName ? m.serverName + ' / ' : '') + (m.location || m.site || key);
-  const planMembers = (s.draft && s.draft._plan && s.draft._plan.members) || [];
-  for (let i = 0; i < planMembers.length; i++) if (collabMemberKey(planMembers[i]) === key) return planMembers[i].location || planMembers[i].site || key;
-  return key;
+  const m = collabDraftMember(s.draft, key);
+  return m ? (m.serverName ? m.serverName + ' / ' : '') + (m.location || m.site || key) : key;
 }
 
 const v = computed(() => {
@@ -30,6 +27,7 @@ const v = computed(() => {
   return {
     stage: s.stage,
     hasKey: collab.hasSecrets(),
+    rotate: s.draft?.forceRotate,
     user,
     rows: rows.map((r: Loose, i: number) => ({ i, who: r.kind === 'broker' ? '中继' : memberLabel(r.member), ok: !!r.ok, message: r.message || '' })),
     pass: { tone: passCount === rows.length ? 'ok' : 'bad', text: passCount + ' / ' + rows.length + ' 通过' },
@@ -41,24 +39,17 @@ const v = computed(() => {
 <template>
   <div class="ct-page">
     <CollabSteps :stage="v.stage" />
-    <div v-if="!v.rows.length" class="collab-stack">
-      <section class="ct-card">
-        <div class="ct-card-head"><h3 class="ct-card-title">密钥</h3><CollabPill :tone="v.hasKey ? 'ok' : 'warn'" :text="v.hasKey ? '已生成' : '未生成'" /></div>
-        <div class="ct-define-row"><span>共享密钥（64 位十六进制）</span><span class="cell-mono">••••••••••••••••</span></div>
-        <div class="ct-define-row"><span>broker 口令（48 位 · 账号 {{ v.user }}）</span><span class="cell-mono">••••••••••••</span></div>
-        <p class="card-note ct-foot-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p>
-      </section>
-      <p class="empty-cell">正在预检…</p>
-    </div>
-    <div v-else class="ct-main">
+    <div class="ct-main">
       <div class="collab-stack">
         <section class="ct-card">
           <div class="ct-card-head"><h3 class="ct-card-title">密钥</h3><CollabPill :tone="v.hasKey ? 'ok' : 'warn'" :text="v.hasKey ? '已生成' : '未生成'" /></div>
-          <div class="ct-define-row"><span>共享密钥（64 位十六进制）</span><span class="cell-mono">••••••••••••••••</span></div>
-          <div class="ct-define-row"><span>broker 口令（48 位 · 账号 {{ v.user }}）</span><span class="cell-mono">••••••••••••</span></div>
-          <p class="card-note ct-foot-note">口令和共享密钥经这台面板下发，和访问令牌一样是明文，只留在这次打开的页面里。页面上不显示这两段值。</p>
+          <div class="ct-define-row"><span>共享密钥（64 位十六进制）</span><span class="cell-mono">••••••••</span></div>
+          <div class="ct-define-row"><span>broker 口令（48 位 · 账号 {{ v.user }}）</span><span class="cell-mono">••••••••</span></div>
+          <p class="card-note ct-foot-note">密钥只保存在本页内存。下发时会明文传输，请确认网络可信。</p>
         </section>
-        <section class="ct-card">
+        <p v-if="v.rotate" role="status" class="collab-banner collab-banner-warn">本页没有原密钥。本次下发会轮换全组密钥和中继口令。</p>
+        <p v-if="!v.rows.length" role="status" class="empty-cell">正在预检…</p>
+        <section v-else class="ct-card">
           <div class="ct-card-head"><h3 class="ct-card-title">逐台预检</h3><CollabPill :tone="v.pass.tone" :text="v.pass.text" /></div>
           <div class="table-scroll">
             <table class="data-table">
@@ -77,7 +68,7 @@ const v = computed(() => {
         </section>
         <section v-if="v.fw" class="ct-card">
           <div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3><CollabBtn act="copy-fw" label="复制命令" kind="btn-sm" /></div>
-          <div class="ct-pad"><div class="collab-fw"><textarea readonly rows="2" v-text="v.fw"></textarea></div></div>
+          <div class="ct-pad"><div class="collab-fw"><textarea readonly rows="2" aria-label="中继防火墙命令" v-text="v.fw"></textarea></div></div>
         </section>
       </div>
     </div>

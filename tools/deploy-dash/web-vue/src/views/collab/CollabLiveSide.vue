@@ -7,7 +7,7 @@ import { useCollabStore, type CollabData } from '../../stores/collabStore';
 import CollabPill from './CollabPill.vue';
 
 type Loose = CollabData;
-const props = defineProps<{ entries: Loose[]; live: Loose }>();
+const props = defineProps<{ live: Loose }>();
 const collab = useCollabStore();
 
 const stepCls = (state: string): string => (state === 'done' ? 'ct-step ct-step-done' : (state === 'active' ? 'ct-step ct-step-active' : (state === 'bad' ? 'ct-step ct-step-bad' : 'ct-step')));
@@ -17,7 +17,7 @@ const v = computed(() => {
   const live = props.live;
   const onlyActive = collab.s.liveOnlyActive;
   const allItems: Loose[] = live.items || [];
-  const shown = onlyActive ? allItems.filter((it) => it.active) : allItems.slice(0, 12);
+  const shown = onlyActive ? allItems.filter((it) => it.ongoing) : allItems.slice(0, 12);
   const cards = shown.map((it) => {
     const sesRange = it.sesno_from != null && it.sesno_to != null
       ? ('会话 ' + it.sesno_from + ' → ' + it.sesno_to)
@@ -27,7 +27,9 @@ const v = computed(() => {
     const recs = (it.receivers || []).map((rec: Loose) => {
       let note = '';
       let taskId = '';
-      if (rec.inFlight) {
+      if (rec.stage === 'publish' || rec.stage === 'broadcast') {
+        note = '等待接收确认';
+      } else if (rec.inFlight) {
         note = rec.stage === 'verify' || rec.stage === 'swap' ? '落盘中' : (rec.percent != null ? ('下载 ' + rec.percent + '%') : '下载中');
       } else if (rec.outcome === 'dead') {
         note = '死信：' + (rec.error || '失败');
@@ -36,7 +38,7 @@ const v = computed(() => {
       } else if (rec.increment && rec.increment.state && rec.increment.state !== 'unknown') {
         // 旧实现在「增量 状态」后面拼一个空格再跟按钮
         taskId = rec.increment.task_id ? String(rec.increment.task_id) : '';
-        note = '增量 ' + rec.increment.state + (taskId ? ' ' : '');
+        note = '增量 ' + rec.incrementText + (taskId ? ' ' : '');
       } else {
         note = rec.outcome === 'skipped' ? '已跳过' : '已落盘';
       }
@@ -50,23 +52,21 @@ const v = computed(() => {
     });
     return {
       label: it.dbnum != null ? ('库 ' + it.dbnum) : String(it.code),
-      pill: it.state === 'running'
+      pill: it.state === 'published' ? { tone: 'off', text: '已发布' } : it.state === 'running'
         ? { tone: 'warn', text: '同步中' }
         : (it.state === 'failed' ? { tone: 'bad', text: '失败' } : (it.state === 'retrying' ? { tone: 'bad', text: '待重试' } : { tone: 'ok', text: '已落盘' })),
       meta: ['发布方 ' + it.from, sesRange, sizeText, diffText].filter(Boolean).join(' · '),
       recs
     };
   });
-  const sum = live.summary || { ongoing: 0, queued: 0, landedLastMin: 0 };
-  return { onlyActive, cards, sum };
+  return { onlyActive, cards, unknown: live.summary?.unavailable };
 });
 </script>
 
 <template>
   <div class="ct-card-head"><h3 class="ct-card-title">正在同步</h3><button type="button" class="btn-sm" :class="{ active: v.onlyActive }" data-collab-act="live-filter" :aria-pressed="v.onlyActive ? 'true' : 'false'">只看进行中</button></div>
-  <p v-if="!v.cards.length" class="empty-cell">{{ v.onlyActive ? '当前没有正在同步的批次' : '最近没有同步记录' }}</p>
+  <p v-if="!v.cards.length" class="empty-cell">{{ v.unknown ? '实况数据不完整' : v.onlyActive ? '当前没有正在同步的批次' : '最近没有同步记录' }}</p>
   <div v-else class="ct-sync-list">
     <div v-for="(c, i) in v.cards" :key="i" class="ct-sync-item"><div class="ct-sync-head"><b>{{ c.label }}</b><CollabPill :tone="c.pill.tone" :text="c.pill.text" /></div><div class="card-note">{{ c.meta }}</div><div v-for="(rec, j) in c.recs" :key="j" class="ct-sync-rec"><div class="ct-sync-rec-top"><span class="cell-mono">{{ rec.route }}</span><span class="ct-sync-note">{{ rec.note }}<button v-if="rec.taskId" type="button" class="btn-link" data-collab-act="go-task" :data-task-id="rec.taskId">增量任务 →</button></span></div><div class="ct-steps"><span v-for="(st, k) in rec.steps" :key="k" :class="st.cls">{{ st.label }}</span></div><div v-if="rec.percent != null" class="ct-prog"><div class="ct-prog-fill" :style="{ width: rec.percent + '%' }"></div></div></div></div>
   </div>
-  <p class="card-note ct-foot-note">进行中 {{ v.sum.ongoing }} · 排队 {{ v.sum.queued }} · 近 1 分钟落盘 {{ v.sum.landedLastMin }}</p>
 </template>
