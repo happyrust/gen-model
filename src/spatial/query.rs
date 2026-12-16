@@ -2323,6 +2323,67 @@ mod tests {
     }
 
     #[test]
+    fn indexed_source_matches_its_full_projection_across_rooms() {
+        use crate::spatial::rooms::{RoomRef, room_scope_with_member_rooms};
+        use crate::spatial::tree_view::{TreeOptions, assemble_tree};
+
+        let tree = AccelerationTree::load(vec![
+            entry(20, "EQUI", [0.0; 3], [100.0; 3]),
+            entry(21, "NOZZ", [120.0, 0.0, 0.0], [150.0, 100.0, 100.0]),
+            entry(22, "NOZZ", [900.0, 0.0, 0.0], [1000.0, 100.0, 100.0]),
+            entry(41, "PIPE", [1020.0, 0.0, 0.0], [1030.0, 100.0, 100.0]),
+        ]);
+        let query = params(&[("refno", &refno(20).to_string()), ("radius", "50")]);
+        let point = params(&[("x", "1000"), ("y", "0"), ("z", "0"), ("radius", "50")]);
+        let scope = room_scope_with_member_rooms(
+            vec![
+                RoomRef { refno: refno(900).to_string(), room_num: "A".into() },
+                RoomRef { refno: refno(901).to_string(), room_num: "B".into() },
+            ],
+            [(refno(20), vec![0]), (refno(21), vec![0]), (refno(22), vec![0]), (refno(41), vec![1])],
+            0,
+        );
+        let attrs = attrs_with_specs(&[], &[(21, 1), (41, 3)]);
+        let memory = ModelMemoryStore::default();
+        let state = SpatialTreeState::Ready;
+        let check = || {
+            let scan = scan_tree(&tree, state, &query, None, &memory).unwrap();
+            let result = assemble_tree(scan.clone(), &query, &attrs, &scope, &[], &TreeOptions::default());
+            let rooms = result.rooms.iter().filter(|r| r.count > 0)
+                .map(|r| (r.room_num.as_str(), r.specs[0].spec_value, r.count)).collect::<Vec<_>>();
+            assert_eq!(rooms, [("B", 3, 1)]);
+            let ids = assemble_nearby_refnos(scan.clone(), &query, &attrs, None);
+            assert_eq!(ids.refnos, [refno(41).to_string()]);
+            let nearby = assemble_nearby(scan, &query, &attrs, None);
+            assert_eq!(refnos_of(&nearby.results), [refno(41).to_string()]);
+            assert_eq!(nearby.results[0].distance, 20.0);
+            let scan = scan_tree(&tree, state, &point, None, &memory).unwrap();
+            let control = assemble_nearby_refnos(scan, &point, &attrs, None);
+            assert_eq!(control.refnos, [refno(22).to_string(), refno(41).to_string()]);
+        };
+        check();
+        let root = projected(20, &[], 7997, [0.0; 3], [100.0; 3]);
+        memory.commit(ProjectionScope::Current, vec![ProjectionCommit {
+            upserts: vec![root.clone()],
+            ..Default::default()
+        }]);
+        check();
+        memory.commit(ProjectionScope::Current, vec![ProjectionCommit {
+            receipt: Some((root.source_refno, crate::model::memory_store::RootReceipt {
+                source_sesno: 1, model_target: None, manifest_hash: "test".into(),
+                geometry_count: 3, published_line_count: 0, published_via: "regen".into(), room: None,
+            })),
+            upserts: vec![
+                root,
+                projected(21, &[20], 7997, [120.0, 0.0, 0.0], [150.0, 100.0, 100.0]),
+                projected(22, &[20], 7997, [900.0, 0.0, 0.0], [1000.0, 100.0, 100.0]),
+            ],
+            ..Default::default()
+        }]);
+        check();
+    }
+
+    #[test]
     fn record_center_rechecks_state_and_excludes_every_source_member() {
         let source = refno(20);
         let mut bounds = RecordBounds::default();

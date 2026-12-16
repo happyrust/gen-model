@@ -1602,6 +1602,64 @@ mod tests {
     }
 
     #[test]
+    fn spatial_revisions_cover_the_same_matches_and_all_hidden_details() {
+        use crate::spatial::query::{assemble_nearby, assemble_nearby_refnos};
+        let (tree, attrs, scope) = fixture();
+        let params = origin_params(&format!("{},{}", refno(51), refno(52)));
+        let scan = scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default()).unwrap();
+        let legacy = assemble_nearby(scan.clone(), &params, &attrs, Some(&scope));
+        let legacy_ids = assemble_nearby_refnos(scan.clone(), &params, &attrs, Some(&scope));
+        assert!(serde_json::to_value(legacy).unwrap().get("match_revision").is_none());
+        assert!(serde_json::to_value(legacy_ids).unwrap().get("match_revision").is_none());
+
+        let mut list = params.clone();
+        list.dedup_refno = true;
+        list.per_page = 1;
+        list.page = 2;
+        list.sort = SortBy::Name;
+        let page = assemble_nearby(scan.clone(), &list, &attrs, Some(&scope));
+        let ids = assemble_nearby_refnos(scan.clone(), &list, &attrs, Some(&scope));
+        let page = serde_json::to_value(page).unwrap();
+        let ids = serde_json::to_value(ids).unwrap();
+        let matches = page["match_revision"].as_str().expect("去重列表要返回命中版本");
+        assert!(!matches.is_empty());
+        assert_eq!(matches, ids["match_revision"]);
+
+        let fetch = |only, scope: &RoomScope, attrs: &TableAttrs, tubes| {
+            let options = tubes_on(TreeOptions { only, leaf_cap: 1, ..Default::default() });
+            let tree = draft_tree(scan.clone(), &params, attrs, scope, &options)
+                .finish(attrs, scope, &types(), Some(tubes));
+            let json = serde_json::to_value(tree).unwrap();
+            assert_eq!(matches, json["match_revision"]);
+            json["tree_revision"].as_str().expect("树要返回完整明细版本").to_owned()
+        };
+        let base = fetch(None, &scope, &attrs, supplement());
+        assert!(!base.is_empty());
+        for only in [
+            LeafSelector::Unit(refno(10)),
+            LeafSelector::OtherNoun("PANE".into()),
+            LeafSelector::Page(2.try_into().unwrap()),
+        ] {
+            assert_eq!(base, fetch(Some(only), &scope, &attrs, supplement()));
+        }
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap().reverse();
+        assert_eq!(base, fetch(None, &scope, &attrs, tubes));
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap()[0].ordinal += 1;
+        assert_ne!(base, fetch(None, &scope, &attrs, tubes));
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap()[0].length += 1.0;
+        assert_ne!(base, fetch(None, &scope, &attrs, tubes));
+        let mut moved = scope.clone();
+        moved.member_rooms.insert(refno(1), vec![1]);
+        assert_ne!(base, fetch(None, &moved, &attrs, supplement()));
+        let mut renamed = attrs;
+        renamed.units.insert(refno(3), unit(21, "EQUI", "/E21"));
+        assert_ne!(base, fetch(None, &scope, &renamed, supplement()));
+    }
+
+    #[test]
     fn leaf_pages_cover_every_placement_once_with_units_and_tubes_kept_together() {
         assert!(LeafSelector::parse_request(None, None, Some("0")).is_err());
         assert!(LeafSelector::parse_request(None, None, Some("-1")).is_err());
