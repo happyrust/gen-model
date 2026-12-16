@@ -107,7 +107,8 @@ resolve_path() {
     local value="${1//\\//}" base="$2"
     [[ -z "$value" ]] && return 0
     [[ "$value" != /* ]] && value="$base/$value"
-    realpath -m -- "$value"
+    # 数据目录保留末级软链，供 surrealkv_directory_ok 在启动前拒绝。
+    if [[ "${3:-}" == no_symlinks ]]; then realpath -ms -- "$value"; else realpath -m -- "$value"; fi
 }
 
 load_config() {
@@ -123,6 +124,12 @@ load_config() {
                 CFG["$a.__present"]=1 ;;
             KV)
                 if [[ "$FREE_SECTIONS" != *" $a "* && " ${KNOWN[$a]} " != *" $b "* ]]; then die 2 "配置第 $lineno 行：[$a] 里有不认识的键「$b」。认识的有：${KNOWN[$a]}"; fi
+                if [[ "$a" == database.env ]]; then
+                    case "${b^^}" in
+                        SURREAL_USER|SURREAL_PASS|SURREAL_PATH)
+                            die 2 "配置第 ${lineno} 行：[database.env] 不可覆盖 ${b}，请在 [database] 设置账号和数据目录" ;;
+                    esac
+                fi
                 CFG["$a.$b"]="$d"; CFG_TYPE["$a.$b"]="$c"; CFG_LINE["$a.$b"]="$lineno" ;;
         esac
     done < <(parse_toml "$CONFIG_PATH")
@@ -161,7 +168,7 @@ load_config() {
     DB_PORT=$(cfg database.port)
     DB_EXE=$(resolve_path "$(cfg database.exe)" "$ROOT")
     DB_USER=$(cfg database.user); DB_PASSWORD=$(cfg database.password)
-    DB_DATA_DIR=$(resolve_path "$(cfg database.data_dir data/surreal)" "$ROOT")
+    DB_DATA_DIR=$(resolve_path "$(cfg database.data_dir data/surrealkv)" "$ROOT" no_symlinks)
     DB_MEM_LIMIT_MB=$(cfg database.memory_limit_mb 2048)
     [[ "$DB_MEM_LIMIT_MB" =~ ^[0-9]+$ ]] || die 2 "配置$(cfg_at database.memory_limit_mb)[database] memory_limit_mb 要写不小于 0 的整数（MB，0 = 不设上限），现在是「$DB_MEM_LIMIT_MB」"
     DB_PROBE_HOST="$DB_HOST"; case "$DB_HOST" in 0.0.0.0|::|localhost) DB_PROBE_HOST=127.0.0.1 ;; esac
@@ -385,7 +392,16 @@ record_is_ours() {
 toml_top_get() {
     awk -v key="$2" '/^[ \t]*\[/ { exit }
         { line = $0; sub(/\r$/, "", line); if (match(line, "^[ \t]*" key "[ \t]*=[ \t]*")) { v = substr(line, RLENGTH + 1)
-            if (v ~ /^"/) { v = substr(v, 2); sub(/".*$/, "", v) } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
+            if (v ~ /^"/) {
+                decoded = ""
+                for (j = 2; j <= length(v); j++) {
+                    c = substr(v, j, 1)
+                    if (c == "\"") break
+                    if (c == "\\" && substr(v, j + 1, 1) ~ /^["\\]$/) c = substr(v, ++j, 1)
+                    decoded = decoded c
+                }
+                v = decoded
+            } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
             print v; exit } }' "$1"
 }
 # stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
@@ -407,14 +423,23 @@ join_puhua_host_port() {
 # 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着）；
 # 没有时若给定 after_key 则插在其下一行，否则插在第一个 [节] 前面。
 # kind：string / int / bool / array（array 的值是空格隔开的整数）。
-toml_top_set() {
+toml_top_set() (
+    umask 077
     local file="$1" key="$2" kind="$3" value="$4" after_key="${5:-}"
-    awk -v key="$key" -v kind="$kind" -v value="$value" -v after_key="$after_key" '
-        function literal(quote_numbers,    v) {
+    # value 可能是口令。禁止通过 awk -v 传到进程命令行，也保留值中的反斜线。
+    STACK_TOML_VALUE="$value" awk -v key="$key" -v kind="$kind" -v after_key="$after_key" '
+        BEGIN { value = ENVIRON["STACK_TOML_VALUE"] }
+        function literal(quote_numbers,    v, j, c) {
             if (kind == "bool") return value
             if (kind == "int") return quote_numbers ? "\"" value "\"" : value
             if (kind == "array") { v = value; gsub(/ +/, ", ", v); return "[" v "]" }
-            v = value; gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\""
+            v = ""
+            for (j = 1; j <= length(value); j++) {
+                c = substr(value, j, 1)
+                if (c == "\\" || c == "\"") v = v "\\"
+                v = v c
+            }
+            return "\"" v "\""
         }
         {
             lines[NR] = $0
@@ -452,7 +477,7 @@ toml_top_set() {
             }
             if (!inserted) print key " = " literal(0)
         }' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
-}
+)
 copy_if_changed() { local from="$1" to="$2"; if [[ ! -f "$to" ]] || ! cmp -s "$from" "$to"; then cp -p -- "$from" "$to"; fi; }
 
 prepare_backend_files() {
@@ -476,7 +501,7 @@ prepare_backend_files() {
         toml_top_set "$BACKEND_CONFIG" e3d_version string "$E3D_VERSION"
         toml_top_set "$BACKEND_CONFIG" v_ip string "$DB_HOST"
         toml_top_set "$BACKEND_CONFIG" v_port int "$DB_PORT"
-        toml_top_set "$BACKEND_CONFIG" store_mode string rocksdb model_cache_mode
+        toml_top_set "$BACKEND_CONFIG" store_mode string surrealkv model_cache_mode
         toml_top_set "$BACKEND_CONFIG" http_api_addr string "$bind"
         toml_top_set "$BACKEND_CONFIG" server_release_ip string "$bind"
         toml_top_set "$BACKEND_CONFIG" auto_initialize_new_dbnums bool "$INIT_AUTO_NEW" watch_dbnums
@@ -826,7 +851,7 @@ backend_auto_mem_env() {
     AUTO_MEM_NOTE="低内存/无交换区保护（${why}）：自动设 ${applied[*]}（可在 [backend.env] 覆盖）"
 }
 
-# 算出一个服务的启动说明：SPEC_EXE、SPEC_ARGS、SPEC_CWD、SPEC_ENV、SPEC_LOG。$2 = secrets 时才带数据库账号。
+# 服务启动说明：数据库账号在 start_service 临启动时读取，不进入参数或启动说明。
 service_spec() {
     local name="$1" secrets="${2-}"
     SPEC_LOG="$LOGS_DIR/$name/$name-$(date '+%Y%m%d-%H%M%S').log"
@@ -836,24 +861,17 @@ service_spec() {
         database)
             SPEC_EXE="$DB_EXE"; SPEC_CWD=$(dirname "$DB_DATA_DIR")
             # 数据目录用相对写法（工作目录设成它的上一级），和 Windows 上的起法一样。
-            SPEC_ARGS=(start --no-banner --bind "$DB_HOST:$DB_PORT" "rocksdb:$(basename "$DB_DATA_DIR")")
-            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0")
+            SPEC_ARGS=(start --log warn --bind "$DB_HOST:$DB_PORT" "surrealkv://$(basename "$DB_DATA_DIR")")
             local db_item db_key db_val
-            # RocksDB Block Cache 1 GiB + 写缓冲 64 MiB × 4，合计约 1.3 GiB，装进 [database] memory_limit_mb
-            for db_item in SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824 SURREAL_ROCKSDB_WRITE_BUFFER_SIZE=67108864 SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER=4 SURREAL_ROCKSDB_MAX_OPEN_FILES=256 SURREAL_ROCKSDB_BACKGROUND_FLUSH=true; do
+            # 单位为字节。缓存与 Memtable 限额不等于进程内存硬上限。
+            for db_item in SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY=536870912 SURREAL_SURREALKV_MAX_MEMTABLE_SIZE=134217728; do
                 db_key="${db_item%%=*}"; db_val="${db_item#*=}"
                 if ! cfg_has "database.env.$db_key"; then SPEC_ENV+=("$db_key=$db_val"); fi
             done
-            extra_env database.env
-            if [[ "$secrets" == secrets ]]; then
-                local user pass
-                user=$(toml_top_get "$BACKEND_CONFIG" v_user); pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
-                [[ -n "$user" && -n "$pass" ]] || die 4 "后端配置 $BACKEND_CONFIG 里没有数据库账号（v_user / v_password 两个键）"
-                SPEC_ENV+=("SURREAL_USER=$user" "SURREAL_PASS=$pass")
-            fi ;;
+            extra_env database.env ;;
         backend)
             SPEC_EXE="$BACKEND_EXE"; SPEC_CWD="$BACKEND_WORK"; SPEC_ARGS=()
-            SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
+            SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=surrealkv" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
                 "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
             # 只绑定本套启动且身份仍匹配的数据库，不探测其他站点。
@@ -867,7 +885,7 @@ service_spec() {
             extra_env backend.env ;;
         rs_server)
             SPEC_EXE="$RS_EXE"; SPEC_CWD="$RS_WORK"; SPEC_ARGS=()
-            SPEC_ENV+=("AIOS_STORE_MODE=rocksdb" "AIOS_DATABASE_URL=$BACKEND_URL" "AIOS_STORAGE_VERSION_UPGRADE=off"
+            SPEC_ENV+=("AIOS_STORE_MODE=surrealkv" "AIOS_DATABASE_URL=$BACKEND_URL" "AIOS_STORAGE_VERSION_UPGRADE=off"
                 "SESSION_COOKIE_SECURE=false" "RUST_BACKTRACE=1" "CORS_ALLOWED_ORIGINS=$(rs_cors_origins)")
             local ui_src; ui_src=$(rs_plant_ui_source)
             [[ "$ui_src" == *:* ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$RS_WORK/web")
@@ -888,14 +906,63 @@ mem_limit_launcher() {
         MEM_LAUNCH=(systemd-run $user_flag --scope -q -p "MemoryMax=${DB_MEM_LIMIT_MB}M" --)
         say "  数据库内存上限 ${DB_MEM_LIMIT_MB} MB（systemd scope MemoryMax）"
     else
-        say "  ⚠ 这台机器用不了 systemd-run --scope，数据库不设内存硬上限（只靠 RocksDB 缓存参数）；不要这句提示就在 [database] 写 memory_limit_mb = 0"
+        say "  ⚠ 这台机器用不了 systemd-run --scope，数据库不设内存硬上限（只靠 SurrealKV 缓存参数）；不要这句提示就在 [database] 写 memory_limit_mb = 0"
     fi
+}
+
+# 只接收空目录和官方 SurrealKV 布局。拒绝旧 RocksDB 和无法确认格式的非空目录。
+surrealkv_directory_ok() {
+    local dir="$1" entry ancestor
+    [[ -n "$dir" && "$dir" != / && "$dir" != *[?#]* ]] || return 1
+    [[ "/$dir/" != */../* && "/$dir/" != */./* ]] || return 1
+    # 新路径也要检查上层目录，防止链接或旧库的子目录绕过保护。
+    ancestor="$dir"
+    while [[ "$ancestor" != / && "$ancestor" != . ]]; do
+        [[ ! -L "$ancestor" && ! -e "$ancestor/CURRENT" && ! -e "$ancestor/IDENTITY" ]] || return 1
+        [[ "$(basename "$ancestor")" != ams-8009 ]] || return 1
+        ancestor=$(dirname "$ancestor") || return 1
+    done
+    [[ -e "$dir" ]] || return 0
+    [[ -d "$dir" && -r "$dir" && -x "$dir" ]] || return 1
+    entry=$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit) || return 1
+    [[ -n "$entry" ]] || return 0
+    entry=$(find "$dir" -mindepth 1 -maxdepth 1 -type l -print -quit) || return 1
+    [[ -z "$entry" ]] || return 1
+    for entry in wal manifest sstables; do
+        [[ -d "$dir/$entry" && ! -L "$dir/$entry" ]] || return 1
+    done
+    return 0
+}
+
+surreal_version_ok() {
+    [[ "$1" =~ ^(surrealdb-)?4\.0\.2(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$ ]]
+}
+
+check_database_inputs() {
+    local version
+    if ! surrealkv_directory_ok "$DB_DATA_DIR"; then
+        problem "拒绝打开非 SurrealKV 目录：$DB_DATA_DIR" '请配置独立空目录，保留原 RocksDB 数据'
+    fi
+    [[ -x "$DB_EXE" ]] || return 0
+    version=$(cd "$ROOT" && timeout 60 "$DB_EXE" version 2>&1) || version=''
+    if surreal_version_ok "${version%% *}"; then note "数据库程序：$version"
+    else problem "数据库程序的版本不对：$DB_EXE version 的输出是「$(limit_text "$version" 100)」" '使用官方 SurrealDB 4.0.2 和独立的 SurrealKV 数据目录'; fi
 }
 
 # 起一个服务。setsid 让它脱离当前终端会话（关终端、断开 ssh 都不带走它）；sh 把自己的进程号写进 pid 文件、
 # 把输入输出接好，然后原地换成服务本身，所以那个进程号就是服务的进程号。
 start_service() {
-    local name="$1" title; title=$(service_title "$name")
+    local name="$1" title db_user='' db_pass=''
+    title=$(service_title "$name")
+    if [[ "$name" == database ]]; then
+        surrealkv_directory_ok "$DB_DATA_DIR" || die 4 "拒绝打开非 SurrealKV 目录：$DB_DATA_DIR"
+        # 4.0.2 重启时再次接收初始账号会在日志回显用户名。
+        if [[ ! -d "$DB_DATA_DIR/manifest" ]]; then
+            db_user=$(toml_top_get "$BACKEND_CONFIG" v_user)
+            db_pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
+            [[ -n "$db_user" && -n "$db_pass" ]] || die 4 "后端配置 ${BACKEND_CONFIG} 里没有数据库账号（v_user / v_password 两个键）"
+        fi
+    fi
     service_spec "$name" secrets
     [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
@@ -906,7 +973,18 @@ start_service() {
     (
         cd "$SPEC_CWD" || exit 1
         exec 9>&-
-        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
+        # 账号通过标准输入交给启动进程，不出现在 env 或 systemd-run 的命令行。
+        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c '
+            if [ "$1" = database ]; then
+                IFS= read -r SURREAL_USER && IFS= read -r SURREAL_PASS || exit 1
+                if [ -n "$SURREAL_USER" ]; then export SURREAL_USER SURREAL_PASS; fi
+            fi
+            echo $$ > "$2"; log="$3"; shift 3
+            exec "$@" </dev/null >>"$log" 2>&1
+        ' stack-spawn "$name" "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" >/dev/null 2>&1 <<CREDENTIALS
+$db_user
+$db_pass
+CREDENTIALS
     ) &
     local pid='' waited=0
     while (( waited < 150 )); do pid=$(cat "$pid_file" 2>/dev/null || true); [[ -n "$pid" ]] && break; sleep 0.1; waited=$(( waited + 1 )); done
@@ -915,7 +993,7 @@ start_service() {
     waited=0
     while (( waited < 150 )); do
         proc_alive "$pid" || break
-        [[ "$(proc_exe "$pid")" == "$SPEC_EXE" ]] && { state_record "$name" "$pid" "$SPEC_LOG"; say "  已起：进程 $pid，输出写到 $SPEC_LOG"; return 0; }
+        [[ "$(proc_exe "$pid")" == "$SPEC_EXE" ]] && { state_record "$name" "$pid" "$SPEC_LOG"; say "  已起：进程 ${pid}，输出写到 $SPEC_LOG"; return 0; }
         sleep 0.1; waited=$(( waited + 1 ))
     done
     show_log_tail "$SPEC_LOG"
@@ -940,10 +1018,11 @@ service_health() {
     case "$name" in
         database)
             local url="http://$DB_PROBE_HOST:$DB_PORT/version"
-            H_CHECKED="GET $url 要回 2.1.x 的版本号"
+            H_CHECKED="SurrealDB 4.0.2 版本及健康检查"
             http_get "$url" 3 || { H_REASON="没有应答（$HTTP_ERROR）"; return 1; }
             local body="${HTTP_BODY//[$'\r\n']/}"
-            if [[ ! "$body" =~ (^|[^0-9])2\.1\.[0-9] ]]; then H_REASON="这个端口上答话的不是 2.1.x 的数据库，而是「$(limit_text "$body" 80)」。本系统只能用自带的 2.1.4；不要按 3.x 的提示去迁移数据"; return 1; fi
+            if [[ "$HTTP_STATUS" != 200 ]] || ! surreal_version_ok "$body"; then H_REASON="需要 SurrealDB 4.0.2，收到「$(limit_text "$body" 80)」"; return 1; fi
+            if ! http_get "${url%/version}/health" 3 || [[ "$HTTP_STATUS" != 200 ]]; then H_REASON="数据库尚未就绪（HTTP ${HTTP_STATUS} ${HTTP_ERROR}）"; return 1; fi
             H_OK=1; H_VERSION="$body" ;;
         backend)
             local url="$BACKEND_URL/api/v1/health"
@@ -1065,11 +1144,7 @@ preflight() {
     [[ "$FRONTEND_ENABLED" == true ]] && check_frontend_inputs
     for name in $(enabled_services); do check_port_of "$name"; done
 
-    if [[ "$DB_MANAGED" == true && -x "$DB_EXE" ]]; then
-        local version; version=$(cd "$ROOT" && timeout 60 "$DB_EXE" version 2>&1 | head -1)
-        if [[ "$version" =~ (^|[^0-9])2\.1\.[0-9] ]]; then note "数据库程序：$version"
-        else problem "数据库程序的版本不对：$DB_EXE version 的输出是「$(limit_text "$version" 100)」" '换成本系统自带的那一份（自家分支的 2.1.4）。装成 3.x 会要求做不可逆的数据迁移，不要照做'; fi
-    fi
+    if [[ "$DB_MANAGED" == true ]]; then check_database_inputs; fi
     if [[ -x "$BACKEND_EXE" ]]; then
         local version; version=$(cd "$ROOT" && timeout 60 "$BACKEND_EXE" version 2>&1 | head -1)
         if [[ -n "$version" ]]; then note "后端程序：$(limit_text "$version" 150)"; else problem "后端程序跑不起来：$BACKEND_EXE version 没有输出" '确认这是 64 位 Linux 上能运行的那一份后端程序（ldd 看一下缺不缺动态库）'; fi
@@ -1319,11 +1394,11 @@ storage_version_kind() {
         if [[ -z "$stored_val" ]]; then
             if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
                 local why="${R_REASON:-没有给出原因}"
-                SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
+                SV_KIND=room-blocked; SV_TEXT="${SV_TEXT}；房间参照模型初始化未通过（$why）"
                 SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
             elif [[ "$R_EXPLICIT_LOADING" == true ]]; then
                 local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
-                SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
+                SV_KIND=room-loading; SV_TEXT="${SV_TEXT}；后端正在初始化房间参照模型$pnote"
                 SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
             fi
         fi
@@ -1564,12 +1639,12 @@ wait_storage_version() {
         [[ "$waitable" != true ]] && return 0
         (( SV_WAITED >= T_STORAGE_VER )) && return 0
         if (( said == 0 )); then
-            say "  等后端库版本一致（现在：$SV_TEXT；最多等 $T_STORAGE_VER 秒）…"
+            say "  等后端库版本一致（现在：${SV_TEXT}；最多等 $T_STORAGE_VER 秒）…"
             said=1
             last_text="$SV_TEXT"
             last_report=$SECONDS
         elif [[ "$SV_TEXT" != "$last_text" ]] || (( SECONDS - last_report >= 30 )); then
-            say "  仍在等后端库版本一致（已等 $SV_WAITED / $T_STORAGE_VER 秒；$SV_TEXT）…"
+            say "  仍在等后端库版本一致（已等 $SV_WAITED / $T_STORAGE_VER 秒；${SV_TEXT}）…"
             last_text="$SV_TEXT"
             last_report=$SECONDS
         fi
@@ -1589,7 +1664,7 @@ cmd_doctor() {
 
 cmd_up() {
     local no_init="${1:-false}" allow_degraded="${2:-false}" sname
-    say "stack up —— $NAME（配置 $CONFIG_PATH）"
+    say "stack up —— ${NAME}（配置 ${CONFIG_PATH}）"
     for sname in $(enabled_services); do adopt_service "$sname" true || true; done
     say '预检'
     preflight || die 2 "预检有 $PROBLEMS 处没过，这一次什么都没有起"
@@ -1598,13 +1673,16 @@ cmd_up() {
         # 后端起好之后、起下一个服务之前：等必备数据（SYST 等）入库出结论。没有全部入库不算起好，但不拦后面的服务。
         if (( essential_done == 0 )) && [[ "$name" != database && "$name" != backend ]]; then wait_essential; show_essential; essential_done=1; fi
         index=$(( index + 1 )); title=$(service_title "$name")
-        say "[$index/$total] $title（端口 $(service_port "$name")）"
+        say "[$index/$total] ${title}（端口 $(service_port "$name")）"
         if state_has "$name" && record_is_ours "$name"; then say "  已经在跑（进程 $(state_get "$name" pid)），不动它"; continue; fi
         if adopt_service "$name" true; then wait_ready "$name"; continue; fi
         state_has "$name" && state_forget "$name"
         case "$name" in
             database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
-            backend) prepare_backend_files ;;
+            backend)
+                # 本套已在运行的数据库和外部数据库都必须通过版本与健康检查。
+                service_health database || die 4 "数据库（${DB_HOST}:${DB_PORT}）不可用，起不了后端：${H_REASON}"
+                prepare_backend_files ;;
             rs_server)
                 service_state backend
                 [[ "$S_STATE" == ok ]] || die 4 "后端不是正常状态（$S_REASON），不起 rs-server"
@@ -1612,12 +1690,12 @@ cmd_up() {
                     wait_storage_version
                     if [[ "$SV_KIND" != ok ]]; then
                         local wnote=''; (( SV_WAITED >= 1 )) && wnote="等了 $SV_WAITED 秒，"
-                        say "  先不起 rs-server：${wnote}后端的库版本还没对上（$SV_TEXT）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
+                        say "  先不起 rs-server：${wnote}后端的库版本还没对上（${SV_TEXT}）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
                         say '  下一步：启动仅做数据库版本兼容性检查（统一以 aios_core 为准），不触发升级；请确认 aios-database、rs-server 与数据库版本一致，或备份旧库目录后重起新库。'
                         rs_deferred=true; rs_up=false
                         continue
                     fi
-                    say "  后端的库版本一致（$SV_TEXT），可以起"
+                    say "  后端的库版本一致（${SV_TEXT}），可以起"
                 fi
                 prepare_rs_server_files ;;
             frontend) prepare_nginx_files ;;
@@ -1640,7 +1718,7 @@ cmd_up() {
             http_get "$BACKEND_URL/api/v1/health" 8 || true
             storage_version_kind "$HTTP_BODY"
             if [[ "$SV_KIND" == ok && -z "$(port_owners "$RS_PORT")" ]]; then
-                say "rs-server（端口 $RS_PORT）：初始化之后库版本一致了（$SV_TEXT），现在把它补起来"
+                say "rs-server（端口 $RS_PORT）：初始化之后库版本一致了（${SV_TEXT}），现在把它补起来"
                 prepare_rs_server_files
                 start_service rs_server
                 wait_ready rs_server
@@ -1846,7 +1924,7 @@ wait_ready_one() {
 cmd_start_one() {
     local name="$1" title port
     title=$(service_title "$name"); port=$(service_port "$name")
-    say "启动单个服务：$title（端口 $port）"
+    say "启动单个服务：${title}（端口 $port）"
     if [[ "$name" == database && "$DB_MANAGED" != true ]]; then
         if service_health database; then say "  ✓ 数据库不归本套起（$DB_HOST:$DB_PORT）；它连得通（$H_VERSION）"; return 0; fi
         die 4 "数据库不归本套起（$DB_HOST:$DB_PORT）；现在连不上它：$H_REASON"
@@ -1874,7 +1952,7 @@ cmd_start_one() {
         check_exe_of "$name"
         case "$name" in
             # 数据库的账号从后端配置里读；后端配置还没生成的话要靠模板生成。
-            database) [[ -f "$BACKEND_CONFIG" || -f "$BACKEND_TEMPLATE" ]] || problem "后端配置模板不在：$BACKEND_TEMPLATE（数据库的账号从后端配置里读）" '检查 [backend] config_template' ;;
+            database) check_database_inputs; [[ -f "$BACKEND_CONFIG" || -f "$BACKEND_TEMPLATE" ]] || problem "后端配置模板不在：${BACKEND_TEMPLATE}（数据库的账号从后端配置里读）" '检查 [backend] config_template' ;;
             backend) check_backend_inputs ;;
             rs_server) check_rs_inputs ;;
             frontend) check_frontend_inputs ;;
@@ -1898,7 +1976,7 @@ cmd_start_one() {
             [[ "$S_STATE" == ok ]] || die 4 '后端没在正常运行，起不了 rs-server。先起后端：stack start backend'
             if [[ "$RS_WAIT_SV" == true ]]; then
                 wait_storage_version
-                [[ "$SV_KIND" == ok ]] || die 4 "后端的库版本还没对上（$SV_TEXT），起不了 rs-server"
+                [[ "$SV_KIND" == ok ]] || die 4 "后端的库版本还没对上（${SV_TEXT}），起不了 rs-server"
             fi
             prepare_rs_server_files ;;
         frontend) prepare_nginx_files ;;
@@ -2182,7 +2260,8 @@ run_init() {
     done
     (( ${#dbs[@]} > 0 )) || return 0
     if [[ " $PROTECT_PORTS " == *" $BACKEND_PORT "* ]]; then die 2 '后端端口在受保护名单里，不向它发初始化请求'; fi
-    service_health backend || die 4 "后端现在不正常（$H_REASON），没法初始化库。先运行 stack status / stack up"
+    service_health database || die 4 "数据库现在不正常（${H_REASON}），没法初始化库。先运行 stack status / stack up"
+    service_health backend || die 4 "后端现在不正常（${H_REASON}），没法初始化库。先运行 stack status / stack up"
     local health_before="$H_JSON"
     if [[ "$(json_get "$health_before" '.mode')" == setup ]]; then
         say '后端在设置模式（配置还不完整），先不初始化库。在向导页里填完之后再运行 stack up。'

@@ -31,7 +31,7 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
 
 参数
   --from <目录>      Windows 离线包解开的目录：里面要有 release.json 和 config、resource、schema、web、www
-  --surreal <文件>   Linux 版数据库程序（自家分支的 surreal）；版本要和 Windows 包里的相同
+  --surreal <文件>   Linux 版数据库程序（官方 SurrealDB 4.0.2）；版本要和 Windows 包里的相同
   --backend <文件>   Linux 版后端程序 aios-database；版本要相同，提交默认核对 Windows 包里的那一个
   --backend-commit <提交号>
                      （可选）Linux 版后端从并入发布线后的新提交编译时，指定期望的提交号前缀（7–40 位十六进制）；
@@ -208,7 +208,8 @@ say '核对程序的版本'
 want_db=$(win '.components[] | select(.id == "database") | .version')
 [[ -n "$want_db" ]] || die "$WIN_MANIFEST 的 components 里没有 database 的版本"
 SURREAL_LINE=$(first_line "$STAGE/bin/surreal" version)
-[[ "$SURREAL_LINE" == *"$want_db"* ]] || die "数据库程序的版本不对：Windows 包里是 $want_db，给的这一个报的是「${SURREAL_LINE:-没有输出}」"
+surreal_version='^(surrealdb-)?4\.0\.2(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$'
+[[ "$want_db" =~ $surreal_version && "${SURREAL_LINE%% *}" =~ $surreal_version ]] || die "数据库程序的版本不对：Windows 包里是 ${want_db}，给的这一个报的是「${SURREAL_LINE:-没有输出}」"
 say "  数据库  $SURREAL_LINE"
 
 win_backend=$(win '.components[] | select(.id == "backend") | .version')

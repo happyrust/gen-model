@@ -50,7 +50,7 @@ sql_threads_number = 50
 batch_insert_sql_cnt = 100
 
 # ── 房间、增量监听与初始化（仅 aios-database 后端使用） ──────────────────────
-# 持久模式下的投影缓存策略（store_mode 由入口脚本或配置向导写入，缺省为 rocksdb）
+# 持久模式下的投影缓存策略（store_mode 由入口脚本或配置向导写入，程序缺省为 surrealkv）
 model_cache_mode = "incremental-overlay"
 
 # 房间计算开关与识别关键字；无房间的工程将 room_enabled 设为 false

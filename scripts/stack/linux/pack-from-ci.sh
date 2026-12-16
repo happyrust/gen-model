@@ -170,7 +170,8 @@ first_line() { ( cd "$TMP" && timeout 60 "$@" 2>&1 | head -n 1 | tr -d '\r' ) ||
 
 say '4. 核对二进制版本与 glibc 要求'
 SURREAL_LINE=$(first_line "$STAGE/bin/surreal" version)
-[[ "$SURREAL_LINE" == *"2.1.4"* ]] || die "surreal 版本异常：$SURREAL_LINE"
+surreal_version='^(surrealdb-)?4\.0\.2(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$'
+[[ "${SURREAL_LINE%% *}" =~ $surreal_version ]] || die "surreal 版本异常：$SURREAL_LINE"
 say "  数据库  $SURREAL_LINE"
 
 BACKEND_LINE=$(first_line "$STAGE/bin/aios-database" version)
@@ -262,7 +263,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
             commands: ["bash", "curl", "awk", "ss", "setsid", "flock", "realpath"]
         },
         components: ([
-            {id: "database", title: "SurrealDB (fork)", version: "2.1.4+20250317.45013fc9", path: "bin/surreal", reports: $surreal_line},
+            {id: "database", title: "SurrealDB (SurrealKV)", version: "4.0.2", path: "bin/surreal", reports: $surreal_line},
             {id: "backend", title: "aios-database", version: $backend_version, path: "bin/aios-database", build_id: $backend_build, reports: $backend_line, repo: $backend_repo, branch: $backend_branch, commit: $backend_commit},
             {id: "plant3d-web", title: "plant3d-web", version: $web_version, path: "www/index.html", repo: "happyrust/plant3d-web", branch: $web_branch, commit: $web_commit},
             {id: "plant-ui", title: "plant-ui web", version: $plant_ui_commit, path: "web/index.html", repo: "happyrust/plant-ui", branch: $plant_ui_branch, commit: $plant_ui_commit},

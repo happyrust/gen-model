@@ -102,7 +102,7 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
     Assert-Equal 'v_port = "51009"' (Get-Line $made 'v_port') '数据库端口'
     Assert-Equal 'http_api_addr = "0.0.0.0:51022"' (Get-Line $made 'http_api_addr') '后端监听地址'
     Assert-Equal 'server_release_ip = "0.0.0.0:51022"' (Get-Line $made 'server_release_ip') '后端发布地址'
-    Assert-Equal 'store_mode = "rocksdb"' (Get-Line $made 'store_mode') '模板里没有的键：插进去'
+    Assert-Equal 'store_mode = "surrealkv"' (Get-Line $made 'store_mode') '模板里没有的键：插进去'
     Assert-Equal 'auto_initialize_new_dbnums = false' (Get-Line $made 'auto_initialize_new_dbnums') '启动时不自动初始化'
     Assert-Equal 'node_generate_data_ingest = false' (Get-Line $made 'node_generate_data_ingest') 'stack.toml 没写 on_node_generate：节点缺数据时不带出入库'
     $rvm = (Join-Path $env0.Root 'data\rvm-check')
@@ -397,21 +397,33 @@ Test '每个服务的环境变量由入口给定：不带调用方的，口令�
         Assert-Equal $cfg.Backend.ConfigFile $backend.Env['DB_OPTION_FILE'] '后端的配置文件位置'
         Assert-Equal '0' $backend.Env['AIOS_OPEN_BROWSER'] '后端不自动开浏览器'
         Assert-Equal '16777216' $backend.Env['RUST_MIN_STACK'] '后端全局栈兜底降至 16 MiB（几何/Tokio/Rayon 已在源码设 64 MiB）'
+        Initialize-BackendFiles $cfg
+        $credential = Get-DatabaseCredential $cfg
+        $launch = Get-ServiceSpec $cfg 'database' -WithSecrets
+        Assert-True ($credential.User -eq $launch.Env['SURREAL_USER']) '启动时从后端配置读取数据库账号'
+        Assert-True ($credential.Pass -eq $launch.Env['SURREAL_PASS']) '启动时从后端配置读取数据库口令'
+        Assert-True (-not (($launch.Args -join ' ').Contains($credential.Pass))) '口令不进入启动命令行'
+        Assert-True (-not $launch.SetEnv.Contains('SURREAL_PASS')) '口令不进入配置展示'
+        foreach ($name in 'wal','manifest','sstables') {
+            $null = New-Item -ItemType Directory -Path (Join-Path $cfg.Database.DataDir $name) -Force
+        }
+        $restart = Get-ServiceSpec $cfg 'database' -WithSecrets
+        Assert-True (-not $restart.Env.Contains('SURREAL_USER')) '重启已初始化的库时不传初始账号'
+        Assert-True (-not $restart.Env.Contains('SURREAL_PASS')) '重启已初始化的库时不传初始口令'
         $database = Get-ServiceSpec $cfg 'database'
-        Assert-Equal 'start --no-banner --bind 127.0.0.1:51009 rocksdb:surreal' ($database.Args -join ' ') '数据库的启动参数'
+        Assert-Equal "start --log warn --bind $($cfg.Database.Host):$($cfg.Database.Port) surrealkv://surrealkv" ($database.Args -join ' ') '数据库的启动参数'
         Assert-Equal @('SURREAL_USER', 'SURREAL_PASS') @($database.SecretNames) '数据库的账号口令是起的时候才读的两项'
-        Assert-Equal '1073741824' $database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '数据库缺省设 1 GiB RocksDB Block Cache'
+        Assert-Equal 'surrealkv' $backend.Env['AIOS_STORE_MODE'] '后端配置 SurrealKV'
+        Assert-Equal '536870912' $database.Env['SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY'] '缺省缓存 512 MiB'
+        Assert-Equal '134217728' $database.Env['SURREAL_SURREALKV_MAX_MEMTABLE_SIZE'] '缺省 Memtable 128 MiB'
         Assert-Equal 2048 $database.MemoryLimitMb '数据库缺省内存硬上限 2048 MB'
-        Assert-Equal '67108864' $database.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '数据库缺省设 64 MiB Write Buffer'
-        Assert-Equal '4' $database.Env['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] '数据库缺省限制 Write Buffer 个数为 4'
-        Assert-Equal '256' $database.Env['SURREAL_ROCKSDB_MAX_OPEN_FILES'] '数据库缺省限制最大打开文件数为 256'
-        Assert-Equal 'true' $database.Env['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] '数据库缺省开启后台 flush'
+        Assert-True (-not $database.Env.Contains('SURREAL_ROCKSDB_BLOCK_CACHE_SIZE')) '不注入旧引擎参数'
 
-        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = `"536870912`"`r`n"
+        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_SURREALKV_BLOCK_CACHE_CAPACITY = `"268435456`"`r`n"
         Set-Content -LiteralPath $env0.Config -Value $cfgOverrideText -Encoding UTF8
         $cfgOverride = Get-StackConfig $env0.Config
         $dbOverride = Get-ServiceSpec $cfgOverride 'database'
-        Assert-Equal '536870912' $dbOverride.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '[database.env] 可覆写 RocksDB Block Cache 上限'
+        Assert-Equal '268435456' $dbOverride.Env['SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY'] '[database.env] 可覆写 SurrealKV Block Cache 上限'
     } finally {
         [Environment]::SetEnvironmentVariable('STACK_TEST_LEAK', $old)
     }

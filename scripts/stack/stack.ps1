@@ -300,6 +300,9 @@ function ConvertTo-EnvTable($Table, [string]$TableName) {
     if (-not ($Table -is [System.Collections.IDictionary])) { Stop-Stack "配置里 $TableName 应当是单独的一节（[$TableName]，里面一行一个「变量名 = `"值`"」），不是一个值" 2 }
     foreach ($key in $Table.Keys) {
         if ($key -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { Stop-Stack "配置 [$TableName] 里的环境变量名「$key」不合法" 2 }
+        if ($TableName -eq 'database.env' -and $key -in 'SURREAL_USER', 'SURREAL_PATH') {
+            Stop-Stack "配置 [database.env] 不可覆盖 ${key}，请在 [database] 设置账号和数据目录" 2
+        }
         if ($key -match '(?i)PASS|PWD|TOKEN|SECRET|_KEY$') { Stop-Stack "配置 [$TableName] 里不要放口令类的环境变量（$key）。数据库口令只从后端配置里读" 2 }
         if ($Table[$key] -is [System.Array]) { Stop-Stack "配置 [$TableName] 里 $key 的值要写成字符串" 2 }
         $out[$key] = [string]$Table[$key]
@@ -483,7 +486,7 @@ function Get-StackConfig([string]$Path) {
             Port = [int]$database['port']
             User = [string](Get-Opt $database 'user' '')
             Password = [string](Get-Opt $database 'password' '')
-            DataDir = Resolve-StackPath ([string](Get-Opt $database 'data_dir' 'data/surreal')) $root
+            DataDir = Resolve-StackPath ([string](Get-Opt $database 'data_dir' 'data/surrealkv')) $root
             # 数据库进程提交内存硬上限（MB），0 = 不设。超了数据库分配失败退出，不去挤占整机内存。
             MemoryLimitMb = [int](Get-Opt $database 'memory_limit_mb' 2048)
             Env = ConvertTo-EnvTable (Get-Opt $database 'env') 'database.env'
@@ -1593,7 +1596,7 @@ function Get-BackendConfigKeys($Cfg) {
         e3d_version = $Cfg.Project.E3dVersion
         v_ip = $Cfg.Database.Host
         v_port = $Cfg.Database.Port
-        store_mode = 'rocksdb'
+        store_mode = 'surrealkv'
         http_api_addr = $bind
         server_release_ip = $bind
         # 后端代码自己的缺省是「启动时自动初始化没初始化过的库」。入口明确写成不自动，
@@ -2309,23 +2312,18 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
     if ($Name -eq 'database') {
         $spec.Exe = $Cfg.Database.Exe
         $spec.MemoryLimitMb = $Cfg.Database.MemoryLimitMb
-        # 数据目录用相对写法（工作目录设成它的上一级）：不让盘符里的冒号混进 rocksdb: 这个前缀里。
+        # 数据目录用相对写法（工作目录设成它的上一级）：不让盘符里的冒号混进 surrealkv: 这个前缀里。
         $spec.Cwd = Split-Path -Parent $Cfg.Database.DataDir
-        $spec.Args = @('start', '--no-banner', '--bind', "$($Cfg.Database.Host):$($Cfg.Database.Port)", ('rocksdb:' + (Split-Path -Leaf $Cfg.Database.DataDir)))
+        $spec.Args = @('start', '--log', 'warn', '--bind', "$($Cfg.Database.Host):$($Cfg.Database.Port)", ('surrealkv://' + (Split-Path -Leaf $Cfg.Database.DataDir)))
         $envTable = New-BaseEnv $Cfg @()
-        # 自家分支缺省的响应缓冲在 Windows 上给每次顺序请求加十几毫秒；现有的各个起库脚本都设成 0。
-        $set['SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE'] = '0'
-        # 限制 RocksDB Block Cache（1 GiB）与写缓冲（64 MiB × 4），合计约 1.3 GiB，装进 [database] memory_limit_mb
-        # 缺省的 2 GB 上限；不设的话 32 GB 宿主机上按 15 GiB 上限持续膨胀（可由 [database.env] 覆盖）。
-        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '1073741824'
-        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = '67108864'
-        $set['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] = '4'
-        $set['SURREAL_ROCKSDB_MAX_OPEN_FILES'] = '256'
-        $set['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] = 'true'
+        # 单位为字节。限制缓存与 Memtable，进程上限另由 memory_limit_mb 控制。
+        $set['SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY'] = '536870912'
+        $set['SURREAL_SURREALKV_MAX_MEMTABLE_SIZE'] = '134217728'
         foreach ($key in $Cfg.Database.Env.Keys) { $set[$key] = $Cfg.Database.Env[$key] }
         $spec.SecretNames = @('SURREAL_USER', 'SURREAL_PASS')
         foreach ($key in $spec.SecretNames) { $spec.Late[$key] = '起的时候从后端配置读，不显示' }
-        if ($WithSecrets) {
+        # 4.0.2 在已有账号的库上会将重复注入的用户名输出到警告日志。
+        if ($WithSecrets -and -not (Test-Path -LiteralPath (Join-Path $Cfg.Database.DataDir 'manifest'))) {
             $cred = Get-DatabaseCredential $Cfg
             $envTable['SURREAL_USER'] = $cred.User
             $envTable['SURREAL_PASS'] = $cred.Pass
@@ -2343,7 +2341,7 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
             }
         }
         $set['DB_OPTION_FILE'] = $Cfg.Backend.ConfigFile
-        $set['AIOS_STORE_MODE'] = 'rocksdb'
+        $set['AIOS_STORE_MODE'] = 'surrealkv'
         $set['PLANT_ASSET_ROOT'] = (Join-Path $Cfg.Backend.WorkDir 'assets')
         $set['GEN_MODEL_RUN_DIR'] = $Cfg.Backend.WorkDir
         $set['AIOS_DIRECT_INDEX_DIR'] = (Join-Path $Cfg.Backend.WorkDir 'direct-index')
@@ -2360,7 +2358,7 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         # 它的配置（DbOption.toml）、resource\、assets\、target\ 全按当前目录找。
         $spec.Cwd = $Cfg.RsServer.WorkDir
         $envTable = New-BaseEnv $Cfg @()
-        $set['AIOS_STORE_MODE'] = 'rocksdb'
+        $set['AIOS_STORE_MODE'] = 'surrealkv'
         $set['AIOS_DATABASE_URL'] = (Get-BackendUrl $Cfg)
         # rs-server 现已默认只在启动时做数据库版本兼容检查、不自动触发升级；保留 off 以兼容旧版 rs-server。
         $set['AIOS_STORAGE_VERSION_UPGRADE'] = 'off'
@@ -2512,6 +2510,37 @@ public static class StackMemJob {
 }
 '@
 
+function Test-SurrealVersion([string]$Version) {
+    return $Version.Trim() -cmatch '^(surrealdb-)?4\.0\.2(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$'
+}
+
+function Test-SurrealKvDirectory([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path) -or $Path -match '[?#\x00-\x1f]') { return $false }
+    try {
+        $dir = [IO.DirectoryInfo]::new([IO.Path]::GetFullPath($Path))
+        if (-not $dir.Parent) { return $false }
+        for ($ancestor = $dir; $ancestor; $ancestor = $ancestor.Parent) {
+            if ($ancestor.Name -eq 'ams-8009') { return $false }
+            if ($ancestor.Attributes -ne -1 -and ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+            if (-not (Test-Path -LiteralPath $ancestor.FullName)) { continue }
+            $item = Get-Item -LiteralPath $ancestor.FullName -Force -ErrorAction Stop
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+            foreach ($marker in 'CURRENT', 'IDENTITY') {
+                if (Test-Path -LiteralPath (Join-Path $ancestor.FullName $marker)) { return $false }
+            }
+        }
+        if (-not $dir.Exists) { return $true }
+        $entries = @(Get-ChildItem -LiteralPath $dir.FullName -Force -ErrorAction Stop)
+        if (-not $entries.Count) { return $true }
+        if ($entries | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint } | Select-Object -First 1) { return $false }
+        foreach ($name in 'wal', 'manifest', 'sstables') {
+            $item = Get-Item -LiteralPath (Join-Path $Path $name) -Force -ErrorAction Stop
+            if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+        }
+        return $true
+    } catch { return $false }
+}
+
 # 内部命令：真正把一个服务起起来。up 通过「另开一个隐藏的 PowerShell」来调它，
 # 这样长命的服务进程不会继承调用方的输出管道（否则调用方永远等不到输出结束）。
 # 这里再经 cmd 把服务的输出接到日志文件，并且给一份明确列出的环境变量。
@@ -2519,6 +2548,9 @@ function Invoke-Spawn($Cfg, [string]$Name) {
     $resultFile = Join-Path $Cfg.RunDir "$Name.spawn.json"
     $errorFile = Join-Path $Cfg.RunDir "$Name.spawn.err.txt"
     try {
+        if ($Name -eq 'database' -and -not (Test-SurrealKvDirectory $Cfg.Database.DataDir)) {
+            throw "拒绝打开非 SurrealKV 目录：$($Cfg.Database.DataDir)"
+        }
         $spec = Get-ServiceSpec $Cfg $Name -WithSecrets
         New-Dir (Split-Path -Parent $spec.Log)
         if ($Cfg.PrivateTemp) { New-Dir $Cfg.TmpDir }
@@ -2573,11 +2605,13 @@ function Test-ServiceHealth($Cfg, [string]$Name) {
     $out = @{ Ok = $false; Version = ''; Detail = ''; Reason = ''; Checked = ''; Json = $null }
     if ($Name -eq 'database') {
         $url = "http://$(Get-DatabaseProbeHost $Cfg):$($Cfg.Database.Port)/version"
-        $out.Checked = "GET $url 要回 2.1.x 的版本号"
+        $out.Checked = "SurrealDB 4.0.2 版本及健康检查"
         $r = Invoke-StackHttp 'GET' $url '' 3
         if (-not $r.Ok) { $out.Reason = "没有应答（$($r.Error)）"; return $out }
         $body = $r.Body.Trim()
-        if ($body -notmatch '(?<!\d)2\.1\.\d') { $out.Reason = "这个端口上答话的不是 2.1.x 的数据库，而是「$(Limit-Text $body 80)」。本系统只能用自带的 2.1.4；不要按 3.x 的提示去迁移数据"; return $out }
+        if ($r.Status -ne 200 -or -not (Test-SurrealVersion $body)) { $out.Reason = "需要 SurrealDB 4.0.2，收到「$(Limit-Text $body 80)」"; return $out }
+        $r = Invoke-StackHttp 'GET' ($url -replace '/version$', '/health') '' 3
+        if (-not $r.Ok -or $r.Status -ne 200) { $out.Reason = "数据库尚未就绪（$($r.Error)）"; return $out }
         $out.Ok = $true
         $out.Version = $body
         return $out
@@ -3309,7 +3343,7 @@ function Invoke-Preflight($Cfg, $State) {
     else {
         $dbHealth = Test-ServiceHealth $Cfg 'database'
         if ($dbHealth.Ok) { Add-Note "远端数据库（$($Cfg.Database.Host):$($Cfg.Database.Port)）：$($dbHealth.Version)" }
-        else { Add-Problem '远端数据库连不上' $dbHealth.Checked $dbHealth.Reason "确认 $($Cfg.Database.Host):$($Cfg.Database.Port) 上的 SurrealDB 2.1.x 已启动且网络防火墙放行" }
+        else { Add-Problem '远端数据库连不上' $dbHealth.Checked $dbHealth.Reason "确认 $($Cfg.Database.Host):$($Cfg.Database.Port) 上的 SurrealDB 4.0.2 已启动且网络防火墙放行" }
     }
     if ($Cfg.RsServer.Enabled) { $exeChecks += @{ What = 'rs-server 程序'; Path = $Cfg.RsServer.Exe; Key = '[rs_server] exe' } }
     if ($Cfg.Frontend.Enabled -and $Cfg.Frontend.Kind -eq 'nginx') { $exeChecks += @{ What = 'nginx 程序'; Path = $Cfg.Frontend.Exe; Key = '[frontend] exe' } }
@@ -3412,9 +3446,12 @@ function Invoke-Preflight($Cfg, $State) {
     # 超时和「跑不起来」分开说，免得把人带到「程序不对」那条路上去。
     $slowNext = '第一次运行这个程序时，杀毒软件要先把它扫一遍，会慢：再运行一次 stack up（再双击一次「开始」）一般就过了。每次都这样，把安装文件夹加进杀毒软件的排除项'
     if ($probeDir -and (Test-IsManagedDatabase $Cfg) -and $Cfg.Database.Exe -and (Test-Path -LiteralPath $Cfg.Database.Exe -PathType Leaf)) {
+        if (-not (Test-SurrealKvDirectory $Cfg.Database.DataDir)) {
+            Add-Problem '数据库目录格式不兼容' '检查 SurrealKV 目录' $Cfg.Database.DataDir '请配置独立空目录，保留原 RocksDB 数据'
+        }
         $v = Invoke-Capture $Cfg $Cfg.Database.Exe 'version' $probeDir 60
         if ($v.TimedOut) { Add-Problem '数据库程序问版本没有答完' "$($Cfg.Database.Exe) version 能不能在 60 秒内结束" '等了 60 秒没有结束（这一次已经停掉）' $slowNext }
-        elseif ($v.Text -notmatch '(?<!\d)2\.1\.\d+') { Add-Problem '数据库程序的版本不对' "$($Cfg.Database.Exe) version 的输出里有没有 2.1.x" "输出是「$(Limit-Text $v.Text 100)」" '换成本系统自带的那一份（自家分支的 2.1.4）。装成 3.x 会要求做不可逆的数据迁移，不要照做' }
+        elseif (-not $v.Ok -or -not (Test-SurrealVersion (($v.Text.Trim() -split '\s+')[0]))) { Add-Problem '数据库程序的版本不对' "$($Cfg.Database.Exe) version 需要 4.0.2" "输出是「$(Limit-Text $v.Text 100)」" '使用官方 SurrealDB 4.0.2 和独立的 SurrealKV 数据目录' }
         else { Add-Note "数据库程序：$(Limit-Text $v.Text 100)" }
     }
     if ($probeDir -and (Test-Path -LiteralPath $Cfg.Backend.Exe -PathType Leaf)) {
@@ -5967,7 +6004,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
   work\backend\         后端的工作目录：生成的 DbOption.toml、网格、日志、锁
   work\rs-server\       rs-server 的运行目录：生成的 DbOption.toml、resource、assets
   work\nginx\           nginx 的配置、日志、临时文件（开发档是 work\frontend\）
-  data\surreal\         数据库的数据
+  data\surrealkv\         数据库的数据
   data\rvm-check\       「核对」（RVM 比对）的产物，每次核对一个子文件夹
   tmp\                  给服务用的临时目录
 

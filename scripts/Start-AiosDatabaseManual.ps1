@@ -14,20 +14,13 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
     Select-Object -First 1
 if ($listener) {
-    Stop-Process -Id $listener.OwningProcess
-    Wait-Process -Id $listener.OwningProcess -Timeout 20 -ErrorAction SilentlyContinue
+    throw "HTTP 端口 $Port 已由进程 $($listener.OwningProcess) 占用。"
 }
 
 $env:DB_OPTION_FILE = $Config
-# 这个脚本只负责起服务，库由人自己先起好（`Start-Surreal8009.ps1`）：明写 rocksdb，
-# 显式写出来、不靠默认：介质是这一跑的事（ADR-083），默认档 2026-09-18 起是 rocksdb，但默认会翻，
-# 而这个脚本要连的就是手工起的那台库——写死它，翻多少次都不影响。
-# 服务在任何档位都不自己拉库（ADR-074）。
-$env:AIOS_STORE_MODE = 'rocksdb'
-# 数据面同理：这个脚本服务的是摄入部署（基线 + 增量窗口），明写 ingest，免得 data_face 的
-# 新默认（read-through，2026-09-05）让它开机不做基线。要试读透形态就把这一行改成 read-through。
-$env:AIOS_DATA_FACE = 'ingest'
-# GEN_MODEL_DIRECT_INCREMENT 随 kv-mem 暂存窗口退役（ADR-056 P1）：稳态增量只有直写一条路。
+# 数据库由独立脚本启动，持久介质自动选择 ingest。
+$env:AIOS_STORE_MODE = 'surrealkv'
+Remove-Item Env:AIOS_DATA_FACE -ErrorAction SilentlyContinue
 $env:RUST_MIN_STACK = '134217728'
 $env:RUST_BACKTRACE = '1'
 

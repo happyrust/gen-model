@@ -20,6 +20,8 @@ mdb = "ALL"                           # 用哪个 MDB；"ALL" = 全部
 
 # ───────────── 端口（和这台机器上别的程序冲突时才改） ─────────────
 [database]
+# 仅用于官方 4.0.2，必须使用独立空目录或已有的 SurrealKV 目录。
+data_dir = "data/surrealkv"
 exe = "bin/surreal"
 port = 8009                   # 数据库。只给本机的后端用，别的机器连不到
 
