@@ -254,6 +254,7 @@ pub(crate) struct Site {
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
+    pub(crate) migrations: crate::db_migration::Sessions,
     /// 模拟站点的元数据规则库状态，第一次用到时建。
     pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
     /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
@@ -286,6 +287,7 @@ impl Site {
             watchdog_save: tokio::sync::Mutex::new(()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
+            migrations: Default::default(),
             meta_rules_mock: Mutex::new(None),
             rule_pack_mock: Mutex::new(None),
             root,
@@ -355,6 +357,32 @@ impl Site {
 
     pub(crate) fn update_init_report(&self, id: u64, report: proto::InitReport, persist_now: bool) {
         lock(&self.jobs).update_init_report(id, report, persist_now);
+    }
+
+    pub(crate) async fn accept_migration(&self, req: &Request, session: &str, plan: &str, report: proto::DbMigrationReport) -> Result<proto::JobInfo, Response> {
+        let _submit = self.submit.lock().await;
+        let mut jobs = lock(&self.jobs);
+        if let Some(id) = jobs.active_id() {
+            return Err(busy(id));
+        }
+        self.migrations.consume(req, session, plan)?;
+        let id = jobs.create_local(NewJob {
+            kind: JobKindName::DbMigration,
+            args: JobArgs::default(),
+            label: format!("数据迁移（{} 张表）", report.tables.len()),
+            by: audit::clean_client(req.header(proto::HEADER_CLIENT)),
+            from: req.peer.ip().to_string(),
+            confirm: true,
+            note: String::new(),
+            chain: Vec::new(),
+        });
+        jobs.set_cancellable(id, true);
+        jobs.update_migration(id, report, true);
+        Ok(jobs.get(id).expect("刚创建的迁移任务").clone())
+    }
+
+    pub(crate) fn update_migration(&self, id: u64, report: proto::DbMigrationReport, persist: bool) {
+        lock(&self.jobs).update_migration(id, report, persist);
     }
 
     pub(crate) fn finish_init_job(&self, id: u64, exit_code: i32, message: String, report: proto::InitReport, cancelled: bool) {
@@ -596,6 +624,39 @@ impl Shared {
         if let Err(e) = self.audit.append(&entry) {
             self.agent_log(LogLevel::Error, format!("审计写不进去（{}）：{e}", self.audit.path().display()));
         }
+    }
+
+    /// 迁移由后台执行，审计沿用受理任务时保存的客户端和来源，不保留带授权头的请求。
+    pub(crate) fn finish_migration(&self, site: &Site, id: u64, exit: Option<i32>, message: String) {
+        let entry = {
+            let mut jobs = lock(&site.jobs);
+            let Some(job) = jobs.get(id).filter(|j| j.state.is_active() && j.kind == JobKindName::DbMigration) else { return };
+            let entry = AuditEntry {
+                t: timefmt::now_iso(),
+                from_ip: job.from.clone(),
+                client: job.by.clone(),
+                site: site.name.clone(),
+                action: "db.migration.finish".into(),
+                args: serde_json::json!({ "exit_code": exit }),
+                job_id: Some(id),
+                confirm: Some(job.confirm),
+                result: match exit {
+                    None => "cancelled",
+                    Some(0) => "succeeded",
+                    Some(proto::EXIT_PARTIAL) => "partial",
+                    Some(_) => "failed",
+                }.into(),
+            };
+            match exit {
+                Some(code) => jobs.finish_local(id, code, message, None),
+                None => jobs.finish_cancelled(id, message, None),
+            }
+            entry
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            self.agent_log(LogLevel::Error, format!("审计写不进去（{}）：{e}", self.audit.path().display()));
+        }
+        self.publish(site);
     }
 
     /// 不是哪个请求做的事（服务守护，规范 045）进审计：来源 `local`、客户端「守护」，站点照它登记的名字，别的和 `audit` 一样。
@@ -2998,6 +3059,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_DB,
         // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
         proto::CAP_DB_STORAGE_VERSION,
+        proto::CAP_DB_MIGRATION,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -3351,7 +3413,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
         }
         CancelRequest::NotSupported => {
             sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
-            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段、新建站点在拷程序的阶段、以及初始化剩余库阶段可取消；up 按设计本来就不许取消）")
+            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务。升级等待、新建站点拷贝、初始化剩余库和数据迁移可在安全阶段取消。")
         }
     }
 }
@@ -3448,6 +3510,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
         // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
         JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
+        JobKindName::DbMigration => return Err("迁移要先比对，再走 POST /v1/db/migration/start".into()),
         JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、reinit_meta、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))

@@ -1,0 +1,111 @@
+//! 站点间数据迁移。连接信息只接收一次，计划和任务都不包含凭据。
+
+use serde::{Deserialize, Serialize};
+
+pub const CAP_DB_MIGRATION: &str = "db.migration.v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbMigrationConnect {
+    pub host: String,
+    pub port: u16,
+    pub ns: String,
+    pub db: String,
+    pub user: String,
+    pub password: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DbMigrationSession {
+    pub session: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DbMigrationConnected {
+    pub schema: u32,
+    pub agent_version: String,
+    pub session: String,
+    pub source: String,
+    pub target: String,
+    pub writable: bool,
+    pub idle_seconds: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DbMigrationPlan {
+    pub schema: u32,
+    pub agent_version: String,
+    pub plan: String,
+    pub tables: Vec<DbMigrationTable>,
+}
+
+/// None 表示这一侧没有此表。表存在但未能统计时 count 为 None。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationSide {
+    pub kind: String,
+    pub count: Option<u64>,
+    pub schemafull: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationTable {
+    pub name: String,
+    pub source: Option<DbMigrationSide>,
+    pub target: Option<DbMigrationSide>,
+    pub eligible: bool,
+    pub selected: bool,
+    pub reason: String,
+    /// 按名称列出有差异的字段、索引，不回传可能含敏感值的定义原文。
+    pub fields: Vec<String>,
+    pub indexes: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbMigrationStart {
+    pub session: String,
+    pub plan: String,
+    pub tables: Vec<DbMigrationChoice>,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbMigrationChoice {
+    pub name: String,
+    /// 仅替换 ID 匹配的记录。默认仅新增。
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationReport {
+    pub tables: Vec<DbMigrationProgress>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationProgress {
+    pub name: String,
+    pub replace: bool,
+    pub total: Option<u64>,
+    pub inserted: u64,
+    pub replaced: u64,
+    pub skipped: u64,
+    pub created: bool,
+    pub state: DbMigrationState,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbMigrationState {
+    #[default]
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}

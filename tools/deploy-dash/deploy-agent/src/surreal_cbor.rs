@@ -541,7 +541,7 @@ fn is_plain_key(s: &str) -> bool {
     digits > 0 && s.as_bytes().get(digits) == Some(&b'_') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn angle(s: &str) -> String {
+pub(crate) fn angle(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 6);
     out.push('⟨');
     for c in s.chars() {

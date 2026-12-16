@@ -1,0 +1,196 @@
+import { mount, type VueWrapper } from '@vue/test-utils';
+import { createPinia, setActivePinia } from 'pinia';
+import { nextTick } from 'vue';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import DbWriteModal from '../../src/modals/DbWriteModal.vue';
+import { useDataStore } from '../../src/stores/dataStore';
+import { useDbMigrationStore } from '../../src/stores/dbMigrationStore';
+import { useFleetStore } from '../../src/stores/fleetStore';
+import { useUiStore } from '../../src/stores/uiStore';
+import DbMigrationPane from '../../src/views/data/DbMigrationPane.vue';
+import JobStateCell from '../../src/views/jobs/JobStateCell.vue';
+
+const side = { kind: 'normal', count: null, schemafull: false };
+const base = { source: side, target: side, eligible: true, selected: true, fields: [], indexes: [], reason: '结构一致' };
+const plan = { plan: 'plan-id', tables: [
+  { ...base, name: 'review' },
+  { ...base, name: 'history', target: null, reason: '自动创建普通无约束表' },
+  { ...base, name: 'parse_error', selected: false, reason: '影响健康状态' },
+  { ...base, name: 'pe', eligible: false, selected: false, reason: 'E3D' }
+] };
+const connection = { session: 'session-id', source: 'test-source', target: 'test-target', writable: true, idle_seconds: 900 };
+const job = { kind: 'db_migration', id: 42, state: 'running', migration: { tables: [
+  { name: 'review', state: 'running', replaced: 2, skipped: 0, inserted: 3, total: null }
+] } };
+const json = (body: unknown, status = 200) => ({ status, ok: status < 400, text: async () => JSON.stringify(body) });
+const settle = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); await nextTick(); };
+let answer: (path: string) => unknown;
+const sent: { url: string; request: RequestInit }[] = [];
+const bodies = (suffix: string) => sent.filter(s => s.url.endsWith('/' + suffix)).map(s => JSON.parse(String(s.request.body)));
+const wrappers: VueWrapper[] = [];
+function normal(path: string) {
+  if (path.endsWith('/info')) return json({ state: 'ok', ns: 'test', db: 'destination', write_allowed: true });
+  if (path.endsWith('/connect')) return json(connection);
+  if (path.endsWith('/compare')) return json(plan);
+  if (path.endsWith('/start')) return json({ job_id: job.id, job }, 202);
+  if (path.endsWith('/jobs/42')) return json(job);
+  return json({});
+}
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  sent.length = 0;
+  answer = normal;
+  vi.stubGlobal('fetch', (url: string, request: RequestInit) => {
+    sent.push({ url, request });
+    return Promise.resolve(answer(url));
+  });
+});
+afterEach(() => {
+  for (const w of wrappers.splice(0)) w.unmount();
+  useDbMigrationStore().resetForTarget();
+  useDataStore().exitWriteMode();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+async function open(mock = true) {
+  const pinia = createPinia();
+  setActivePinia(pinia);
+  const ui = useUiStore(), fleet = useFleetStore(), data = useDataStore(), m = useDbMigrationStore();
+  fleet.agentInfo = { schema: 1, caps: ['db.migration.v1'], mock };
+  fleet.token = crypto.randomUUID();
+  fleet.curSite = 'red';
+  fleet.onTargetSwitch({ beforeSwitch: m.resetForTarget, resetForTarget: data.resetForTarget });
+  await data.loadInfo();
+  const options = { attachTo: document.body, global: { plugins: [pinia] } };
+  const pane = mount(DbMigrationPane, options), modal = mount(DbWriteModal, options);
+  wrappers.push(pane, modal);
+  const button = (label: string) => pane.findAll('button').find(b => b.text() === label)!;
+  async function connect() {
+    await pane.get('form').trigger('submit');
+    await settle();
+  }
+  async function write() {
+    const asked = data.enterWriteMode();
+    ui.settleConfirm(true);
+    await asked;
+  }
+  return { ui, fleet, data, m, pane, modal, button, connect, write };
+}
+
+describe('数据迁移', () => {
+  it('只向当前站点发送一次源口令，表单立即清空，比较结果沿用服务器默认与禁用规则', async () => {
+    const { pane, m, fleet, button } = await open(false);
+    const secret = crypto.randomUUID();
+    const fields = { host: 'source', port: '1234', ns: 'test', db: 'src', user: 'reader', password: secret };
+    for (const [name, value] of Object.entries(fields)) await pane.get('[name=' + name + ']').setValue(value);
+    const password = pane.get('input[type=password]').element as HTMLInputElement;
+    const submitting = pane.get('form').trigger('submit');
+    expect(password.value).toBe('');
+    await submitting;
+    await settle();
+    expect(bodies('connect')).toEqual([{ ...fields, port: 1234 }]);
+    expect(bodies('compare')).toEqual([{ session: connection.session }]);
+    expect(sent.every(s => s.url.startsWith('/v1/sites/red/db/') && new Headers(s.request.headers).get('authorization') === 'Bearer ' + fleet.token)).toBe(true);
+    expect(JSON.stringify([localStorage, sessionStorage, m.$state])).not.toContain(secret);
+    expect(m.selected.map(t => t.name)).toEqual(['review', 'history']);
+    expect(pane.text()).toContain('未知');
+    expect(pane.get('[aria-label="迁移 pe"]').attributes('disabled')).toBeDefined();
+    await pane.get('[aria-label="筛选迁移表"]').setValue('blocked');
+    expect(pane.findAll('tbody tr')).toHaveLength(1);
+    await pane.get('[aria-label="筛选迁移表"]').setValue('all');
+    await pane.get('[aria-label="搜索迁移表"]').setValue('REVIEW');
+    expect(pane.findAll('tbody tr')).toHaveLength(1);
+    await button('清空选择').trigger('click');
+    expect(m.selected).toHaveLength(0);
+    await button('恢复默认').trigger('click');
+    expect(m.selected).toHaveLength(2);
+  });
+
+  it('写模式与二次确认均生效，提交逐表策略，支持取消和查看部分完成', async () => {
+    const { m, pane, data, modal, connect, write, button } = await open();
+    await connect();
+    expect(bodies('connect')).toEqual([{}]);
+    await m.start();
+    expect(bodies('start')).toHaveLength(0);
+    await write();
+    await pane.get('[aria-label="迁移 parse_error"]').setValue(true);
+    await pane.get('[aria-label="review 同 ID 处理"]').setValue('true');
+    await button('开始迁移…').trigger('click');
+    expect(data.ask.warn).toContain('健康状态');
+    expect(data.ask.warn).toContain('目标记录独有');
+    expect(data.ask.statements).toHaveLength(3);
+    await modal.get('#db-write-cancel').trigger('click');
+    await settle();
+    expect(data.ask.warn).toBe('');
+    expect(bodies('start')).toHaveLength(0);
+    await button('开始迁移…').trigger('click');
+    await modal.get('#db-write-ok').trigger('click');
+    await settle();
+    expect(bodies('start')).toEqual([{ session: connection.session, plan: plan.plan, confirm: true, tables: [
+      { name: 'review', replace: true }, { name: 'history', replace: false }, { name: 'parse_error', replace: false }
+    ] }]);
+    expect(m.plan).toBe('');
+    expect(pane.get('[aria-label="逐表迁移结果"]').text()).toContain('迁移中');
+    await button('取消剩余批次').trigger('click');
+    expect(bodies('jobs/42/cancel')).toEqual([{}]);
+    const done = { ...job, state: 'done', exit_code: 7, message: '数据迁移部分完成' };
+    answer = url => url.endsWith('/jobs/42') ? json(done) : normal(url);
+    await m.progress(42);
+    await settle();
+    expect(m.active).toBe(false);
+    expect(pane.text()).toContain('数据迁移部分完成');
+    const cell = mount(JobStateCell, { props: { job: done } });
+    wrappers.push(cell);
+    expect(cell.text()).toContain('部分完成');
+  });
+
+  it('切换站点会向旧目标断开，并清除确认、计划、结果和写状态', async () => {
+    const { m, fleet, data, connect, write } = await open();
+    await connect();
+    await write();
+    const pending = m.start();
+    expect(data.ask.migration).toBe(true);
+    fleet.switchTarget('', undefined, 'blue');
+    await pending;
+    expect(sent.some(s => s.url === '/v1/sites/red/db/migration/disconnect')).toBe(true);
+    expect(bodies('start')).toHaveLength(0);
+    expect([m.job, m.connection, m.rows, m.busy, data.ask.warn, data.writeMode]).toEqual([null, null, [], '', '', false]);
+  });
+
+  it('只读站点只允许比对，过期会话必须重新连接', async () => {
+    const { m, pane, connect, write } = await open();
+    answer = url => url.endsWith('/connect') ? json({ ...connection, writable: false }) : normal(url);
+    await connect();
+    await write();
+    expect(pane.text()).toContain('只允许比对');
+    await m.start();
+    expect(bodies('start')).toHaveLength(0);
+    answer = () => json({ error: 'migration_session_expired', message: '连接已失效' }, 409);
+    await m.compare();
+    expect(m.connection).toBeNull();
+    expect(m.error).toContain('连接已失效');
+  });
+
+  it('闲置到期会关闭待确认的迁移，旧进度不会覆盖新的比对', async () => {
+    vi.useFakeTimers();
+    const { m, data, connect, write } = await open();
+    await connect();
+    let release!: () => void;
+    answer = url => url.endsWith('/jobs/42') ? new Promise(resolve => { release = () => resolve(json(job)); }) : normal(url);
+    const progress = m.progress(42);
+    await m.compare();
+    release();
+    await progress;
+    expect(m.job).toBeNull();
+    await write();
+    const pending = m.start();
+    expect(data.ask.migration).toBe(true);
+    await vi.advanceTimersByTimeAsync(900000);
+    await pending;
+    expect([m.connection, m.plan, m.rows, data.ask.warn]).toEqual([null, '', [], '']);
+    expect(bodies('start')).toHaveLength(0);
+    expect(bodies('disconnect')).toHaveLength(1);
+  });
+});

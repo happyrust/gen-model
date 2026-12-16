@@ -36,6 +36,7 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         ["v1", "db", "info" | "tables" | "table" | "records" | "count" | "record" | "storage-version"] => "GET",
         ["v1", "db", "query" | "write"] | ["v1", "db", "storage-version", "stamp"] => "POST",
+        ["v1", "db", "migration", "connect" | "compare" | "start" | "disconnect"] => "POST",
         _ => return None,
     })
 }
@@ -65,6 +66,8 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         ("POST", ["v1", "db", "storage-version", "stamp"]) => storage_version_stamp(sh, site, req).await,
         ("POST", ["v1", "db", "query"]) => query(sh, site, req).await,
         ("POST", ["v1", "db", "write"]) => write(sh, site, req).await,
+        ("POST", ["v1", "db", "migration", action @ ("connect" | "compare" | "start" | "disconnect")]) =>
+            crate::db_migration::handle(sh, site, req, action).await,
         (_, s) => match method_allow(s) {
             Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
             None => err(404, code::NOT_FOUND, "没有这个端点"),
@@ -78,7 +81,7 @@ fn ok<T: Serialize>(v: &T) -> Response {
     Response::json(200, proto::encode(v))
 }
 
-fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
+pub(crate) fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
     Response::json(status, proto::encode(&ErrorBody { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), error: c.into(), message: message.into(), busy_job_id: None }))
 }
 
@@ -232,7 +235,7 @@ pub(crate) fn table_kind(define: &str) -> &'static str {
     }
 }
 
-fn defines(info: &Cbor, key: &str) -> Vec<DbDefine> {
+pub(crate) fn defines(info: &Cbor, key: &str) -> Vec<DbDefine> {
     entries(info, key).into_iter().map(|(name, define)| DbDefine { name, define }).collect()
 }
 

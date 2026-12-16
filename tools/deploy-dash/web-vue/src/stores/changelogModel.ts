@@ -47,8 +47,8 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261209-r26' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.3' },
+  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.2.5' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.5' },
   { id: 'backend', label: '后端 aios-database', latestVersion: '0.2.3' },
   { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.12' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
@@ -57,6 +57,24 @@ export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-16-deploy-dash-0.2.5',
+    date: '2026-12-16',
+    headline: '数据管理支持跨库迁移业务数据（#567）',
+    tag: 'deploy-dash 0.2.5',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.2.5 (Web 0.3.15)',
+        items: [
+          '在「数据管理 → 数据迁移」用库级只读账号连接源库，目标库沿用当前站点配置。比对两端的表结构和行数，自动排除 PE、属性、模型等 E3D 可重建数据和站点运行状态。',
+          '默认仅补齐缺失的记录，可逐表选择整条替换同 ID 记录。目标库独有的记录始终保留。',
+          '迁移前请备份目标库并暂停源库写入。在写模式下确认选表和策略，分批写入后可在「任务记录」查看结果。取消或失败时已提交的批次会保留。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-09-r26',
     date: '2026-12-09',

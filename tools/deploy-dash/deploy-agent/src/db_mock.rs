@@ -105,6 +105,63 @@ fn with_db<R>(site: &Site, f: impl FnOnce(&mut MockDb) -> R) -> R {
     f(guard.get_or_insert_with(MockDb::sample))
 }
 
+fn migration_sample() -> MockDb {
+    let mut db = MockDb::sample();
+    for (name, count) in [("review_tasks", 401), ("datacenter_version", 3), ("parse_error", 2), ("inst_relate", 1), ("queue_control", 1)] {
+        db.tables.push(MockTable {
+            name: name.into(),
+            define: format!("DEFINE TABLE {name} TYPE ANY SCHEMALESS PERMISSIONS NONE"),
+            fields: vec![],
+            indexes: vec![],
+            rows: (1..=count).map(|i| lit(&format!("{{ id: {name}:{i}, seq: {i}, title: '模拟记录 {i}' }}"))).collect(),
+        });
+    }
+    db
+}
+
+pub(crate) fn migration_catalogs(site: &Site) -> (crate::db_migration::catalog::Catalog, crate::db_migration::catalog::Catalog) {
+    use crate::db_migration::catalog::{Catalog, Schema};
+    fn catalog(db: &MockDb) -> Catalog {
+        let mut out = Catalog::default();
+        for t in &db.tables {
+            let defs = |v: &[DbDefine]| v.iter().map(|d| (d.name.clone(), d.define.clone())).collect();
+            out.tables.insert(t.name.clone(), Schema {
+                name: t.name.clone(), kind: table_kind(&t.define).into(), inspected: true, plain: true,
+                fields: defs(&t.fields), indexes: defs(&t.indexes), ..Default::default()
+            });
+            out.counts.insert(t.name.clone(), t.rows.len() as u64);
+        }
+        out
+    }
+    (catalog(&migration_sample()), with_db(site, |db| catalog(db)))
+}
+
+pub(crate) fn migration_rows(name: &str) -> Vec<Cbor> {
+    migration_sample().tables.into_iter().find(|t| t.name == name).map(|t| t.rows).unwrap_or_default()
+}
+
+pub(crate) fn migration_batch(site: &Site, name: &str, rows: &[Cbor], replace: bool) -> u64 {
+    with_db(site, |db| {
+        if db.table(name).is_none() {
+            db.tables.push(MockTable {
+                name: name.into(), define: format!("DEFINE TABLE {name} TYPE ANY SCHEMALESS PERMISSIONS NONE"),
+                fields: vec![], indexes: vec![], rows: vec![],
+            });
+        }
+        let table = db.table_mut(name).unwrap();
+        let mut existing = 0;
+        for row in rows {
+            if let Some(old) = table.rows.iter_mut().find(|old| field(old, "id") == field(row, "id")) {
+                existing += 1;
+                if replace { *old = row.clone(); }
+            } else {
+                table.rows.push(row.clone());
+            }
+        }
+        existing
+    })
+}
+
 fn field<'a>(row: &'a Cbor, name: &str) -> Option<&'a Cbor> {
     let Cbor::Map(m) = row else { return None };
     m.iter().find(|(k, _)| matches!(k, Cbor::Text(t) if t == name)).map(|(_, v)| v)

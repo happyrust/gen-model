@@ -272,6 +272,8 @@ export const useJobsStore = defineStore('jobs', () => {
     }
     if (j.state === 'done' && !j.exit_code) {
       if (mine) ui.toast(withPlantUiNote(msg || cjkSpace(`${label}完成`), plantUiNote), 'ok', startedPlantUiAct(j));
+    } else if (j.kind === 'db_migration' && j.state === 'done' && j.exit_code === 7) {
+      ui.toast(msg || '数据迁移部分完成', 'warn', { actionLabel: '看逐表结果', onAction: () => showJob(j.id) });
     } else if (j.kind === 'init' && j.state === 'done' && j.exit_code === 7) {
       ui.toast(msg || '一键初始化部分完成（已跳过异常库）', 'warn', {
         actionLabel: ui.curView === 'dbnums' ? '看输出' : '看进度与错误',
@@ -365,7 +367,7 @@ export const useJobsStore = defineStore('jobs', () => {
         reasons: reasons.length ? '没收下的原因：' + reasons.join('；') : '',
         preview: r.preview ? JSON.stringify(r.preview, null, 2) : '',
         lines: lines.join('\n'),
-        none: lines.length || r.doctor || r.upgrade || r.preview ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
+        none: lines.length || r.doctor || r.upgrade || r.preview || job.migration ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
         err: ''
       };
     }, (e) => {
