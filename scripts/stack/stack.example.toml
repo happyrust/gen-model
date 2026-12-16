@@ -37,6 +37,9 @@ port = 8009                   # 【必填】
 # SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY = "536870912"
 # SURREAL_SURREALKV_MAX_MEMTABLE_SIZE = "134217728"
 
+# 从 2.1.4 配置迁移时，请移除所有 SURREAL_ROCKSDB_* 设置。下面这类旧参数不适用于 SurrealKV。
+# SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = "1073741824"
+
 # ───────────── 后端（aios-database） ─────────────
 [backend]
 exe = "bin/aios-database.exe"                  # 【必填】后端程序。同样要放在 root 下面
