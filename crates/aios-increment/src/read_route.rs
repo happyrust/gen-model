@@ -337,14 +337,16 @@ mod tests {
 
     #[test]
     fn publication_policy_separates_read_source_from_process_store_target() {
-        assert_eq!(
-            publication_policy_for(false, DataFace::Ingest, StoreMode::RocksDb),
-            ModelPublicationPolicy::ProcessStore { durable: true }
-        );
-        assert_eq!(
-            publication_policy_for(true, DataFace::Ingest, StoreMode::RocksDb),
-            ModelPublicationPolicy::ProjectionOnly,
-        );
+        for mode in [StoreMode::RocksDb, StoreMode::SurrealKv] {
+            assert_eq!(
+                publication_policy_for(false, DataFace::Ingest, mode),
+                ModelPublicationPolicy::ProcessStore { durable: true }
+            );
+            assert_eq!(
+                publication_policy_for(true, DataFace::Ingest, mode),
+                ModelPublicationPolicy::ProjectionOnly,
+            );
+        }
         assert_eq!(
             publication_policy_for(true, DataFace::ReadThrough, StoreMode::Mem),
             ModelPublicationPolicy::ProcessStore { durable: false }

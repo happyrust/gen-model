@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeMap;
 
 use anyhow::Context;
@@ -5,7 +6,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::increment_tail::{render_confirmed_empty_baseline, render_watermark_advance};
 use crate::surql::escape_surql_str;
-use crate::surreal_exec::retry_surreal_write_operation;
+use crate::surreal_exec::{check_write_results, retry_surreal_write_operation};
 use crate::tree_idx_sql::{IngestIndex, render_ingest_state};
 use crate::write_state::render_mark_finished;
 
@@ -232,7 +233,7 @@ async fn commit_task_end_via<F, Fut>(
 ) -> anyhow::Result<Option<i32>>
 where
     F: FnMut(String) -> Fut,
-    Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
+    Fut: std::future::Future<Output = surrealdb::Result<surrealdb::IndexedResults>>,
 {
     let sql = render_task_end_tail(end, generator_fingerprint, source_token);
     anyhow::ensure!(
@@ -245,30 +246,21 @@ where
     #[derive(serde::Deserialize)]
     struct Touched {
         #[allow(dead_code)]
-        id: surrealdb::sql::Thing,
+        id: aios_surreal_compat::Thing,
         model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
     retry_surreal_write_operation(&format!("commit task end of dbnum {dbnum}"), || {
         let attempt = run(sql.clone());
         async move {
-            let mut response = attempt.await.map_err(anyhow::Error::from)?;
-            // Count statements before take_errors drains per-statement entries.
-            let index = response.num_statements().saturating_sub(1);
-            let mut errors = response.take_errors().into_iter().collect::<Vec<_>>();
-            errors.sort_by_key(|(index, _)| *index);
-            if !errors.is_empty() {
-                anyhow::bail!(
-                    "任务收尾事务失败 dbnum={dbnum}: {}",
-                    errors
-                        .into_iter()
-                        .map(|(index, error)| format!("statement {index}: {error}"))
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                );
-            }
+            let mut response = check_write_results(attempt.await?)?;
+            // 4.x 的 COMMIT 自占末项，前一项才是事务内水位 UPDATE 的回执。
+            let count = response.num_statements();
+            let index = count
+                .checked_sub(2)
+                .context("任务收尾缺少水位 UPDATE 或 COMMIT 回执")?;
             let touched: Vec<Touched> = response
-                .take(index)
+                .take_serde(index)
                 .with_context(|| format!("decode task end watermark write of dbnum {dbnum}"))?;
             Ok::<Option<i32>, anyhow::Error>(
                 touched
@@ -315,6 +307,11 @@ mod tests {
     async fn database() -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("task_end").use_db("tail").await.unwrap();
+        db.query(crate::dbnum_state::INCREMENT_STATE_SCHEMA)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
         db
     }
 
@@ -334,7 +331,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Option<WatermarkRow>>(0)
+            .take_serde::<Option<WatermarkRow>>(0)
             .unwrap()
             .expect("watermark row")
     }
@@ -501,7 +498,9 @@ mod tests {
             }),
         });
         let sql = render_tail(&init_end);
-        let applied = sql.find("applied_sesno = math::max(").expect("applied advance");
+        let applied = sql
+            .find("applied_sesno = math::max(")
+            .expect("applied advance");
         let state = sql.find("UPSERT tree_idx_state:").expect("index state");
         let finished = sql.find("status = 'finished'").expect("marker closed");
         assert!(applied < state && state < finished, "{sql}");
@@ -566,7 +565,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         let row = row.expect("watermark row created by the tail");
         assert_eq!(row.applied_sesno, Some(26));
@@ -578,7 +577,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(status.as_deref(), Some("finished"));
 
@@ -598,7 +597,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         let row = row.expect("watermark row");
         assert_eq!(row.applied_sesno, Some(26));
@@ -631,7 +630,7 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap()
-                .take::<Vec<Stamp>>(0)
+                .take_serde::<Vec<Stamp>>(0)
                 .unwrap();
             rows.sort();
             rows
@@ -751,7 +750,7 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap()
-                .take::<Option<String>>(0)
+                .take_serde::<Option<String>>(0)
                 .unwrap()
         }
         async fn stray(db: &Surreal<Any>) -> Vec<String> {
@@ -762,7 +761,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Vec<String>>(0)
+            .take_serde::<Vec<String>>(0)
             .unwrap()
         }
 
@@ -857,7 +856,10 @@ mod tests {
                     .unwrap()
                     .check()
                     .unwrap();
-                    return Err(surrealdb::Error::Db(surrealdb::error::Db::TxRetryable));
+                    return Err(surrealdb::Error::query(
+                        "busy".to_owned(),
+                        surrealdb::types::QueryError::TransactionConflict,
+                    ));
                 }
                 db.query(sql).await
             }
@@ -879,7 +881,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Option<Row>>(0)
+            .take_serde::<Option<Row>>(0)
             .unwrap()
             .expect("watermark row");
         assert_eq!(row.model_sesno, Some(26));
@@ -892,11 +894,7 @@ mod tests {
         let attempts = AtomicUsize::new(0);
         let error = commit_task_end_via(&aligned, TEST_GENERATOR, TEST_MAX_BYTES, None, |_sql| {
             attempts.fetch_add(1, SeqCst);
-            async {
-                Err(surrealdb::Error::Db(surrealdb::error::Db::Thrown(
-                    "specific-tail-cause".to_owned(),
-                )))
-            }
+            async { Err(surrealdb::Error::thrown("specific-tail-cause".to_owned())) }
         })
         .await
         .expect_err("a non-conflict error is not retried");
@@ -928,6 +926,38 @@ mod tests {
                 && via.contains("let attempt = run(sql.clone());"),
             "收尾那一笔要包进冲突重试、每次尝试重发同一段 SQL: {via}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_commit_keeps_the_writing_marker_and_previous_watermarks() -> anyhow::Result<()>
+    {
+        let db = database().await;
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=20, model_sesno=20, state_revision=4;")
+            .await?
+            .check()?;
+        mark_writing_on(&db, 8000, 20, 26, WriteIntent::ApplyWindow).await?;
+        let mut task = end();
+        task.data = Some(TaskDataOutcome::default());
+        let err = commit_task_end_via(&task, TEST_GENERATOR, TEST_MAX_BYTES, None, |sql| {
+            let db = &db;
+            async move {
+                db.query(sql.replace(
+                    "COMMIT TRANSACTION;",
+                    "THROW 'abort-tail'; COMMIT TRANSACTION;",
+                ))
+                .await
+            }
+        })
+        .await
+        .expect_err("事务内报错必须向上传递");
+        assert!(format!("{err:#}").contains("abort-tail"), "{err:#}");
+        let marker = crate::write_state::load_on(&db, 8000).await?.unwrap();
+        assert!(marker.is_writing());
+        let row = crate::dbnum_state::read_row_on(&db, 8000).await?.unwrap();
+        assert_eq!(row.applied_sesno, Some(20));
+        assert_eq!(row.model_sesno, Some(20));
+        assert_eq!(row.state_revision, Some(4));
+        Ok(())
     }
 
     #[tokio::test]
@@ -966,9 +996,13 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
-        assert_eq!(status.as_deref(), Some("finished"), "写入标记与水位同一笔关上");
+        assert_eq!(
+            status.as_deref(),
+            Some("finished"),
+            "写入标记与水位同一笔关上"
+        );
     }
 
     #[test]
@@ -1101,14 +1135,18 @@ mod tests {
 
         let row = watermark(&db, 8000).await;
         assert_eq!(row.model_sesno, Some(26), "模型水位盖上");
-        assert_eq!(row.state_revision, Some(8), "一个任务只前进一格 state_revision");
+        assert_eq!(
+            row.state_revision,
+            Some(8),
+            "一个任务只前进一格 state_revision"
+        );
         let status: Option<String> = db
             .query("SELECT VALUE status FROM ONLY dbnum_write_state:8000;")
             .await
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(status.as_deref(), Some("finished"), "写入标记同一笔收");
     }

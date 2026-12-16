@@ -218,6 +218,7 @@ pub async fn finalize_baseline_on(
 
 #[cfg(test)]
 mod tests {
+    use aios_surreal_compat::TakeSerde;
     use super::*;
 
     #[derive(Debug, PartialEq, serde::Deserialize)]
@@ -247,7 +248,7 @@ mod tests {
         .expect("read transport")
         .check()
         .expect("read watermark")
-        .take(0)
+        .take_serde(0)
         .expect("decode watermark")
     }
 
@@ -273,7 +274,7 @@ mod tests {
             .expect("read transport")
             .check()
             .expect("read probe")
-            .take(0)
+            .take_serde(0)
             .expect("decode probe");
         assert_eq!(landed, Some(true), "窗口语句批落在同一个库");
         assert_eq!(

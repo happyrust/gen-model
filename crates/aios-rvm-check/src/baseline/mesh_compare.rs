@@ -261,6 +261,7 @@ mod gen_side {
     use aios_core::shape::pdms_shape::PlantMesh;
     use glam::{Mat4, Quat, Vec3};
     use std::path::PathBuf;
+    use aios_surreal_compat::TakeSerde;
     use surrealdb::Surreal;
     use surrealdb::engine::any::Any;
 
@@ -309,13 +310,13 @@ mod gen_side {
             .query(format!("SELECT {columns} FROM {relation_key};"))
             .await
             .context("按 GeometryId 查询 inst_relate 失败")?;
-        let mut rows: Vec<serde_json::Value> = resp.take(0).context("解析 inst_relate 结果失败")?;
+        let mut rows: Vec<serde_json::Value> = resp.take_serde(0).context("解析 inst_relate 结果失败")?;
         if rows.is_empty() {
             let mut resp = db
                 .query(format!("SELECT {columns} FROM {pe_key}->inst_relate;"))
                 .await
                 .context("按旧出边查询 inst_relate 失败")?;
-            rows = resp.take(0).context("解析旧 inst_relate 结果失败")?;
+            rows = resp.take_serde(0).context("解析旧 inst_relate 结果失败")?;
         }
         let Some(row) = rows.into_iter().next() else {
             return Ok(None);
@@ -382,7 +383,7 @@ mod gen_side {
         let sql =
             format!("SELECT param FROM inst_geo WHERE record::id(id) = '{geo_hash}' LIMIT 1;");
         let mut resp = db.query(sql).await.context("查询 inst_geo.param 失败")?;
-        let rows: Vec<serde_json::Value> = resp.take(0).context("解析 inst_geo.param 失败")?;
+        let rows: Vec<serde_json::Value> = resp.take_serde(0).context("解析 inst_geo.param 失败")?;
         let param_json = rows
             .into_iter()
             .next()
@@ -415,13 +416,18 @@ pub use gen_side::gen_world_mesh;
 
 #[cfg(test)]
 mod mesh_wall_live {
+    use aios_surreal_compat::TakeSerde;
     use super::*;
     use surrealdb::engine::any::connect;
     use surrealdb::opt::auth::Root;
 
     async fn live_8009() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
-        let db = connect("ws://127.0.0.1:8009").await.expect("connect 8009");
-        db.signin(Root { username: "root", password: "root", })
+        let db = connect(std::env::var("SURREAL_ENDPOINT").expect("SURREAL_ENDPOINT"))
+            .await.expect("连接测试数据库");
+        db.signin(Root {
+            username: std::env::var("SURREAL_USER").expect("SURREAL_USER"),
+            password: std::env::var("SURREAL_PASS").expect("SURREAL_PASS"),
+        })
         .await
         .expect("signin");
         db.use_ns("1516")
@@ -450,7 +456,7 @@ mod mesh_wall_live {
         for pe_key in pe_keys {
             let sql = format!("SELECT booled_id FROM {pe_key}->inst_relate;");
             let mut resp = db.query(sql).await.expect("booled_id");
-            let rows: Vec<serde_json::Value> = resp.take(0).expect("booled rows");
+            let rows: Vec<serde_json::Value> = resp.take_serde(0).expect("booled rows");
             let raw = rows
                 .first()
                 .and_then(|r| r.get("booled_id"))

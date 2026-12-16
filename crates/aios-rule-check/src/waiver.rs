@@ -4,6 +4,7 @@
 //! - 模型重算后若 `geom_hash` 变化或超过 `expires_at`，已批准（`accepted`）豁免自动失效转为 `stale`
 //! - 所有 SurrealDB 读写均经由 [`RuleCheckStore`] 执行并在 `mem://` 上实跑验证。
 
+use aios_surreal_compat::{TakeSerde, to_value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -432,7 +433,7 @@ const AUDIT_PROJECTION: &str =
 
 async fn append_audit_on(db: &Surreal<Any>, entry: &WaiverAuditEntry) -> Result<()> {
     db.query("CREATE rule_check_waiver_audit CONTENT $entry;")
-        .bind(("entry", entry.clone()))
+        .bind(("entry", to_value(entry)?))
         .await.context("create rule_check_waiver_audit")?.check().context("check create rule_check_waiver_audit")?;
     Ok(())
 }
@@ -442,7 +443,7 @@ fn bind_waiver_filter<'a>(
     filter: &WaiverFilter,
 ) -> surrealdb::method::Query<'a, Any> {
     if let Some(status) = filter.status {
-        q = q.bind(("status", status));
+        q = q.bind(("status", status.as_str()));
     }
     if let Some(rule_id) = &filter.rule_id {
         q = q.bind(("rule_id", rule_id.clone()));
@@ -459,7 +460,7 @@ async fn get_waiver_raw(db: &Surreal<Any>, fingerprint: &str) -> Result<Option<W
         .query(sql)
         .bind(("fp", fingerprint.to_string()))
         .await.context("select rule_check_waivers")?.check().context("check select rule_check_waivers")?;
-    let rows: Vec<WaiverRecord> = resp.take(0).context("decode WaiverRecord")?;
+    let rows: Vec<WaiverRecord> = resp.take_serde(0).context("decode WaiverRecord")?;
     Ok(rows.into_iter().next())
 }
 
@@ -503,7 +504,7 @@ impl RuleCheckStore {
             .query(sql)
             .bind(("fp", fingerprint.to_string()))
             .await.context("select rule_check_waiver_audit")?.check().context("check select rule_check_waiver_audit")?;
-        let rows: Vec<WaiverAuditEntry> = resp.take(0).context("decode WaiverAuditEntry")?;
+        let rows: Vec<WaiverAuditEntry> = resp.take_serde(0).context("decode WaiverAuditEntry")?;
         Ok(rows)
     }
 
@@ -563,11 +564,11 @@ impl RuleCheckStore {
                      RETURN VALUE fingerprint;",
                 )
                 .bind(("fp", fp.clone()))
-                .bind(("expected_status", from_status))
+                .bind(("expected_status", from_status.as_str()))
                 .bind(("expected_updated_at", expected_updated_at))
                 .bind(("rule_id", updated.rule_id.clone()))
                 .bind(("engine", updated.engine.clone()))
-                .bind(("status", updated.status))
+                .bind(("status", updated.status.as_str()))
                 .bind(("geom_hash", updated.geom_hash.clone()))
                 .bind(("reason", updated.reason.clone()))
                 .bind(("actor", updated.actor.clone()))
@@ -575,7 +576,7 @@ impl RuleCheckStore {
                 .bind(("review_task_id", updated.review_task_id.clone()))
                 .bind(("updated_at", updated.updated_at.clone()))
                 .await.context("update rule_check_waivers")?.check().context("check update rule_check_waivers")?;
-            let updated_fps: Vec<String> = resp.take(0).context("decode update waiver result")?;
+            let updated_fps: Vec<String> = resp.take_serde(0).context("decode update waiver result")?;
             if updated_fps.is_empty() {
                 return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，请刷新后重试")));
             }
@@ -612,7 +613,7 @@ impl RuleCheckStore {
             };
             let create_res = db
                 .query("CREATE rule_check_waivers CONTENT $record;")
-                .bind(("record", record.clone()))
+                .bind(("record", to_value(&record).context("encode WaiverRecord")?))
                 .await
                 .context("create rule_check_waivers")
                 .and_then(|r| r.check().context("check create rule_check_waivers"));
@@ -696,16 +697,16 @@ impl RuleCheckStore {
                  RETURN VALUE fingerprint;",
             )
             .bind(("fp", fp.clone()))
-            .bind(("expected_status", existing.status))
+            .bind(("expected_status", existing.status.as_str()))
             .bind(("expected_updated_at", existing.updated_at.clone()))
-            .bind(("status", next_status))
+            .bind(("status", next_status.as_str()))
             .bind(("geom_hash", next_geom_hash.clone()))
             .bind(("reviewer", reviewer.clone()))
             .bind(("review_note", review_note.clone()))
             .bind(("expires_at", next_expires_at.clone()))
             .bind(("updated_at", now.clone()))
             .await.context("transition rule_check_waivers")?.check().context("check transition rule_check_waivers")?;
-        let updated_fps: Vec<String> = resp.take(0).context("decode transition rule_check_waivers result")?;
+        let updated_fps: Vec<String> = resp.take_serde(0).context("decode transition rule_check_waivers result")?;
         if updated_fps.is_empty() {
             return Err(WaiverError::Conflict(format!("豁免记录 {fp} 状态已被并发变更，请刷新后重试")));
         }
@@ -768,7 +769,7 @@ impl RuleCheckStore {
             .bind(("task_id", task_id.to_string()))
             .bind(("updated_at", now.clone()))
             .await.context("attach review_task_id to waiver")?.check().context("check attach review_task_id to waiver")?;
-        let updated_fps: Vec<String> = resp.take(0).context("decode attach review_task_id result")?;
+        let updated_fps: Vec<String> = resp.take_serde(0).context("decode attach review_task_id result")?;
         if updated_fps.is_empty() {
             return Err(WaiverError::Conflict(format!("豁免记录 {fp} 已被并发修改，关联审阅单失败")));
         }
@@ -812,7 +813,7 @@ impl RuleCheckStore {
         let Ok(offset_i64) = i64::try_from(filter.offset) else {
             let mut resp = bind_waiver_filter(db.query(count_sql), filter)
                 .await.context("count waivers")?.check()?;
-            let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
+            let total: usize = resp.take_serde::<Option<usize>>(0)?.unwrap_or(0);
             return Ok(WaiverPage { total, limit, offset: filter.offset, items: Vec::new(), });
         };
         let page_sql = format!(
@@ -824,8 +825,8 @@ impl RuleCheckStore {
             .bind(("limit", limit as i64))
             .bind(("offset", offset_i64));
         let mut resp = q.await.context("list rule_check_waivers")?.check().context("check list rule_check_waivers")?;
-        let total: usize = resp.take::<Option<usize>>(0).context("decode waivers total")?.unwrap_or(0);
-        let items: Vec<WaiverRecord> = resp.take(1).context("decode waivers page")?;
+        let total: usize = resp.take_serde::<Option<usize>>(0).context("decode waivers total")?.unwrap_or(0);
+        let items: Vec<WaiverRecord> = resp.take_serde(1).context("decode waivers page")?;
         Ok(WaiverPage { total, limit, offset: filter.offset, items, })
     }
 
@@ -849,7 +850,7 @@ impl RuleCheckStore {
             .query(sql)
             .bind(("fps", fps))
             .await.context("lookup waivers for findings")?.check().context("check lookup waivers for findings")?;
-        let rows: Vec<WaiverRecord> = resp.take(0).context("decode waivers map")?;
+        let rows: Vec<WaiverRecord> = resp.take_serde(0).context("decode waivers map")?;
         let by_fp: BTreeMap<String, WaiverRecord> = rows
             .into_iter()
             .map(|w| (w.fingerprint.clone(), w))
@@ -878,10 +879,10 @@ impl RuleCheckStore {
                     .bind(("fp", waiver.fingerprint.clone()))
                     .bind(("expected_geom_hash", waiver.geom_hash.clone()))
                     .bind(("expected_updated_at", waiver.updated_at.clone()))
-                    .bind(("status", WaiverStatus::Stale))
+                    .bind(("status", WaiverStatus::Stale.as_str()))
                     .bind(("now", now_str.clone()))
                     .await.context("auto-stale waiver")?.check().context("check auto-stale waiver")?;
-                let transitioned: Vec<String> = upd.take(0).unwrap_or_default();
+                let transitioned: Vec<String> = upd.take_serde(0).unwrap_or_default();
                 if !transitioned.is_empty() {
                     append_audit_on(
                         db,

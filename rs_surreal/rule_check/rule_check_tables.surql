@@ -1,13 +1,13 @@
 -- ============================================================================
 -- 规则校验持久化域 · 表与索引（首启自动执行）
 --
--- 执行方：`src/spatial/rule_check/store.rs::ensure_rule_check_schema`
+-- 执行方：`crates/aios-rule-check/src/store.rs`
 -- （`include_str!` 冻进二进制，进程内 OnceCell 只跑一次，幂等可重试）。
 --
 -- 设计约束：
 --   1. 一律 SCHEMALESS + 显式 DEFINE TABLE IF NOT EXISTS，字段随版本平滑演进。
 --   2. `idx_rule_check_runs_run_id` 为 UNIQUE，防并发/重试写重主记录。
---   3. 针对锁定 SurrealDB 2.1.4 fork：分页读一律外包内层子查询 + `id` 平手键，
+--   3. 分页读一律外包内层子查询 + `id` 平手键，
 --      计数走 `array::len((SELECT VALUE id ...))` 避开未索引 AND + GROUP ALL 陷阱。
 -- ============================================================================
 

@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use surrealdb::{Surreal, engine::any::Any};
@@ -191,7 +192,7 @@ pub async fn load_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<Wri
         .check()
         .with_context(|| format!("load write state of dbnum {dbnum} statement"))?;
     let rows: Vec<WriteStateRow> = response
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("decode write state of dbnum {dbnum}"))?;
     Ok(rows.into_iter().next().map(WriteState::from))
 }
@@ -206,7 +207,7 @@ pub async fn writing_states_on(db: &Surreal<Any>) -> anyhow::Result<Vec<WriteSta
         .context("scan writing dbnums")?
         .check()
         .context("scan writing dbnums statement")?;
-    let rows: Vec<WriteStateRow> = response.take(0).context("decode writing dbnums")?;
+    let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode writing dbnums")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }
 
@@ -220,7 +221,7 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<WriteState>> {
         .context("load write states")?
         .check()
         .context("load write states statement")?;
-    let rows: Vec<WriteStateRow> = response.take(0).context("decode write states")?;
+    let rows: Vec<WriteStateRow> = response.take_serde(0).context("decode write states")?;
     Ok(rows.into_iter().map(WriteState::from).collect())
 }
 
@@ -231,6 +232,11 @@ mod tests {
     async fn database(label: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("write_state").use_db(label).await.unwrap();
+        db.query(crate::dbnum_state::INCREMENT_STATE_SCHEMA)
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
         db
     }
 
@@ -350,7 +356,10 @@ mod tests {
             WriteIntent::RoomOnly,
             WriteIntent::Reinitialize,
         ] {
-            assert_eq!(WriteIntent::from_str_or_apply_window(intent.as_str()), intent);
+            assert_eq!(
+                WriteIntent::from_str_or_apply_window(intent.as_str()),
+                intent
+            );
         }
     }
 
