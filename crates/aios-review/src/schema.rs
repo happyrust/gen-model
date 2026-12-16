@@ -4,6 +4,8 @@
 //! 触发点是 [`super::db::fresh_review_db`]：六个业务子模块每次操作前本来就要取一次句柄，
 //! （`ensure_review_query_indexes` / `ensure_review_workflow_history_schema`）分别懒加载，
 
+#[cfg(test)]
+use aios_surreal_compat::TakeSerde;
 use anyhow::Result;
 use log::info;
 use surrealdb::Surreal;
@@ -62,7 +64,7 @@ mod tests {
 
     async fn table_names(db: &Surreal<Any>) -> Vec<String> {
         let mut response = db.query("INFO FOR DB;").await.expect("INFO FOR DB");
-        let info: Option<Value> = response.take(0).expect("decode INFO FOR DB");
+        let info: Option<Value> = response.take_serde(0).expect("decode INFO FOR DB");
         info.as_ref()
             .and_then(|value| value.get("tables"))
             .and_then(Value::as_object)
@@ -75,7 +77,7 @@ mod tests {
             .query(format!("INFO FOR TABLE {table};"))
             .await
             .unwrap_or_else(|error| panic!("INFO FOR TABLE {table}: {error}"));
-        let info: Option<Value> = response.take(0).expect("decode INFO FOR TABLE");
+        let info: Option<Value> = response.take_serde(0).expect("decode INFO FOR TABLE");
         info.as_ref()
             .and_then(|value| value.get("indexes"))
             .and_then(Value::as_object)
@@ -83,7 +85,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// 整份 DDL 必须能在**本仓锁定的 2.1.4 fork** 上一次跑通。
+    /// 整份 DDL 必须能在 SurrealDB 4.0.2 上一次跑通。
     #[tokio::test]
     async fn the_whole_schema_applies_on_a_fresh_database() {
         let db = fresh_db().await;
@@ -169,7 +171,7 @@ mod tests {
         assert!(second.is_err(), "同一 form_id 的第二行必须被唯一索引挡下（挡不下就会多出读不到的影子行）");
         db.query(create("FORM-UNIQUE-2", "blank")).await.expect("CREATE 应执行").check().expect("不同 form_id 不该被挡");
         let mut response = db.query("SELECT count() AS n FROM review_forms GROUP ALL;").await.expect("SELECT");
-        let counted: Option<Value> = response.take(0).expect("take count");
+        let counted: Option<Value> = response.take_serde(0).expect("take count");
         assert_eq!(
             counted.as_ref().and_then(|row| row.get("n")),
             Some(&Value::from(2)),
@@ -196,7 +198,7 @@ mod tests {
                  FROM review_workflow_history;",
             )
             .await.expect("SELECT");
-        let rows: Vec<Value> = response.take(0).expect("take rows");
+        let rows: Vec<Value> = response.take_serde(0).expect("take rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
         assert_eq!(row["task_id"], "task-1");
@@ -239,7 +241,7 @@ mod tests {
                  FROM review_attachment;",
             )
             .await.expect("SELECT");
-        let rows: Vec<Value> = response.take(0).expect("take rows");
+        let rows: Vec<Value> = response.take_serde(0).expect("take rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["file_name"], "现场云线.pdf");
         assert_eq!(rows[0]["file_size"], 2048);
@@ -264,13 +266,13 @@ mod tests {
                  SELECT title FROM review_tasks:t3;",
             )
             .await.expect("SELECT");
-        let history: Option<Value> = response.take(0).expect("take history count");
+        let history: Option<Value> = response.take_serde(0).expect("take history count");
         assert_eq!(
             history.as_ref().and_then(|row| row.get("n")),
             Some(&Value::from(1)),
             "重放 DDL 不该清掉历史行：{history:?}"
         );
-        let task: Option<Value> = response.take(1).expect("take task");
+        let task: Option<Value> = response.take_serde(1).expect("take task");
         assert_eq!(
             task.as_ref().and_then(|row| row.get("title")),
             Some(&Value::from("保留我")),
@@ -297,8 +299,8 @@ mod tests {
                  SELECT dimension_document_version AS v FROM review_records:new;",
             )
             .await.expect("SELECT");
-        let old: Option<Value> = response.take(0).expect("take old");
-        let new: Option<Value> = response.take(1).expect("take new");
+        let old: Option<Value> = response.take_serde(0).expect("take old");
+        let new: Option<Value> = response.take_serde(1).expect("take new");
         assert_eq!(
             old.as_ref().and_then(|row| row.get("v")),
             Some(&Value::from(0)),

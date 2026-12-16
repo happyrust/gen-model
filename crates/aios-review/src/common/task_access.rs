@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use anyhow::Result;
 use axum::http::StatusCode;
 use log::warn;
@@ -28,7 +29,7 @@ pub(crate) async fn query_review_task_page(
     }
 
     let mut response = await_review_query_long("review.tasks.page", q).await?;
-    let rows: Vec<TaskRow> = match response.take(0) {
+    let rows: Vec<TaskRow> = match response.take_serde(0) {
         Ok(rows) => rows,
         Err(deser_err) => {
             warn!(
@@ -122,7 +123,7 @@ pub(crate) async fn lookup_task_record_context(
         .bind(("id", id.to_string())),
     )
     .await?;
-    let rows: Vec<TaskContextRow> = resp.take(0).unwrap_or_default();
+    let rows: Vec<TaskContextRow> = resp.take_serde(0).unwrap_or_default();
     let Some(row) = rows.into_iter().next() else {
         return Ok(None);
     };
@@ -226,7 +227,7 @@ pub(crate) async fn authorize_task_write(
             format!("查询任务失败: {}", e),
         )
     })?;
-    let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+    let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
     let task = rows
         .into_iter()
         .next()

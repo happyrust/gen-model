@@ -650,20 +650,35 @@ mod tests {
         // 3. 落库仅写独立 `model_line` 表，绝不写 `inst_relate` / `tubi_relate` / `aabb` / `room_relate`
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("model_lines_guard").use_db("iso").await.unwrap();
+        // 对齐 common.surql。4.x 在整根清理时读取未建表会报错。
+        db.query(
+            "DEFINE TABLE inst_relate SCHEMALESS; \
+             DEFINE TABLE inst_info SCHEMALESS; \
+             DEFINE TABLE geo_relate SCHEMALESS; \
+             DEFINE TABLE tubi_relate SCHEMALESS; \
+             DEFINE TABLE aabb SCHEMALESS; \
+             DEFINE TABLE room_relate SCHEMALESS; \
+             DEFINE TABLE pe_ptset SCHEMALESS; \
+             DEFINE TABLE model_line SCHEMALESS;",
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
         let target = aios_database::model::db_adapter::PersistTarget::new(
             &db,
             aios_database::model::db_adapter::PersistMedium::Mem,
         );
         aios_database::model::db_adapter::persist_root_on(target, &store, root).await.unwrap();
         for forbidden in ["inst_relate", "tubi_relate", "aabb", "room_relate"] {
-            let mut r = db.query(format!("SELECT count() AS c FROM {forbidden} GROUP ALL;")).await.unwrap();
-            let rows: Vec<serde_json::Value> = r.take(0).unwrap_or_default();
-            let c = rows
-                .first()
-                .and_then(|v| v.get("c"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            assert_eq!(c, 0, "线框绝不得写入表 {forbidden}");
+            let mut response = db
+                .query(format!("SELECT VALUE count() FROM {forbidden} GROUP ALL;"))
+                .await
+                .unwrap()
+                .check()
+                .unwrap();
+            let counts: Vec<u64> = response.take(0).unwrap();
+            assert_eq!(counts.first().copied().unwrap_or(0), 0, "线框绝不得写入表 {forbidden}");
         }
         let durable = aios_database::model::line_rows::query_durable_batches_for_scope(&db, root).await.unwrap();
         assert_eq!(durable.len(), 1);

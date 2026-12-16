@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use log::warn;
 use serde::Deserialize;
 
@@ -65,7 +66,7 @@ pub(crate) async fn query_review_attachments_by_form_id(
         file_name: Option<String>,
         file_size: Option<i64>,
         mime_type: Option<String>,
-        created_at: Option<surrealdb::sql::Datetime>,
+        created_at: Option<surrealdb::types::Datetime>,
     }
 
     let db = fresh_review_db().await?;
@@ -83,7 +84,7 @@ pub(crate) async fn query_review_attachments_by_form_id(
     )
     .await?;
 
-    let rows: Vec<AttachmentRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<AttachmentRow> = response.take_serde(0).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|row| {

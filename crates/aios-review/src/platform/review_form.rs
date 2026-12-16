@@ -8,14 +8,15 @@
 //!   `warm_review_forms_schema`；本仓的表定义统一收在 `rs_surreal/review/review_tables.surql`，
 //!   由 [`super::super::schema::ensure_review_schema`] 在 `fresh_review_db()` 里首次调用时建好，
 //!   这里只保留「schema 尚未就位」的告警口径（[`warn_review_forms_schema_not_ready`]）。
-//! - `review_tasks` 行映射复用 [`super::super::common::TaskRow`]（T2 已按 2.1.4 fork 改写），
+//! - `review_tasks` 行映射复用 [`super::super::common::TaskRow`]。
 //! - 附件文件目录改走 [`crate::host::review_attachments_dir`]（旧端写死
 //!   `assets/review_attachments`；上传落盘与静态服务在本仓都从这一个函数取）。
 
+use aios_surreal_compat::TakeSerde;
 use std::fs;
 
 use log::warn;
-use surrealdb::sql::Thing;
+use surrealdb::types::RecordId as Thing;
 
 use super::super::annotation_state::delete_annotation_states_by_form_id;
 use super::super::common::{
@@ -67,7 +68,7 @@ pub async fn get_review_form_by_form_id(form_id: &str) -> anyhow::Result<Option<
         error
     })?;
 
-    let rows: Vec<ReviewFormRow> = response.take(0)?;
+    let rows: Vec<ReviewFormRow> = response.take_serde(0)?;
     Ok(rows.into_iter().next().map(review_form_from_row))
 }
 
@@ -257,7 +258,7 @@ async fn query_review_task_ids_by_form_id(form_id: &str) -> anyhow::Result<Vec<S
     )
     .await?;
 
-    let rows: Vec<ReviewTaskIdRow> = response.take(0)?;
+    let rows: Vec<ReviewTaskIdRow> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .map(|row| record_id_to_string(row.id))
@@ -280,7 +281,7 @@ async fn query_review_attachment_delete_rows(form_id: &str) -> anyhow::Result<Ve
     )
     .await?;
 
-    Ok(response.take(0)?)
+    Ok(response.take_serde(0)?)
 }
 
 fn remove_review_attachment_file(file_id: &str, file_ext: Option<&str>) -> anyhow::Result<()> {
@@ -470,7 +471,7 @@ pub(crate) async fn find_active_task_row_by_form_id(form_id: &str) -> anyhow::Re
     )
     .await?;
 
-    let rows: Vec<TaskRow> = response.take(0)?;
+    let rows: Vec<TaskRow> = response.take_serde(0)?;
     Ok(rows.into_iter().next())
 }
 

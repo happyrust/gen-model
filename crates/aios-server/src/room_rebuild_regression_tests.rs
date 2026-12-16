@@ -1,6 +1,7 @@
 //! Intentionally red regressions. Only a new embedded mem:// fixture is written;
 //! no SUL_DB, configuration, source models or process-global mirror are accessed.
 
+use aios_surreal_compat::TakeSerde;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -14,7 +15,7 @@ async fn alignment(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) -> Opti
         .query("SELECT model_room_generation FROM ONLY dbnum_watermark:7000;")
         .await
         .expect("query fixture alignment")
-        .check().expect("alignment statement succeeds").take(0).expect("decode fixture alignment");
+        .check().expect("alignment statement succeeds").take_serde(0).expect("decode fixture alignment");
     row.and_then(|row| row.model_room_generation)
 }
 
@@ -26,7 +27,7 @@ async fn count(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, table: &str
     let counts: Vec<CountRow> = db
         .query(format!("SELECT count() AS count FROM {table} GROUP ALL;"))
         .await
-        .expect("count fixture edges").check().expect("count statement succeeds").take(0).expect("decode fixture edge count");
+        .expect("count fixture edges").check().expect("count statement succeeds").take_serde(0).expect("decode fixture edge count");
     counts.first().map_or(0, |row| row.count)
 }
 
@@ -70,7 +71,8 @@ async fn room_rebuild_regression_same_generation_failure_keeps_alignment_owed() 
         .await.expect("new isolated memory database");
     db.use_ns("room_rebuild_regression").use_db("same_generation_failure").await.expect("fixture namespace and database");
     db.query(
-        "CREATE pe:room; CREATE pe:panel; CREATE pe:member; \
+        "DEFINE TABLE room_panel_anchor SCHEMALESS; \
+         CREATE pe:room; CREATE pe:panel; CREATE pe:member; \
          RELATE pe:panel->room_relate:edge->pe:member; \
          RELATE pe:room->room_panel_relate:edge->pe:panel; \
          CREATE dbnum_watermark:7000 SET applied_sesno = 1, model_sesno = 1, \
@@ -583,7 +585,8 @@ async fn assert_room_clear_atomic_with_fault(fault_schema: &str) {
         .await.expect("isolated mem database");
     db.use_ns("room_startup_audit").use_db("partial_clear").await.expect("fixture ns/db");
     db.query(
-        "CREATE pe:room; CREATE pe:panel; CREATE pe:member; \
+        "DEFINE TABLE room_panel_anchor SCHEMALESS; \
+         CREATE pe:room; CREATE pe:panel; CREATE pe:member; \
          RELATE pe:panel->room_relate:edge->pe:member; \
          RELATE pe:room->room_panel_relate:edge->pe:panel; \
          CREATE dbnum_watermark:7000 SET applied_sesno=10, model_sesno=10, \

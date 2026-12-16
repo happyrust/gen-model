@@ -1,8 +1,9 @@
 //! `/api/v1/pbs/*`：PBS 树的重建与读取（计划 `.planning/2026-11-25-pbs-tree` Phase 3）。
 //! - `POST /rebuild`：占门、开回执、后台跑 [`pbs_rebuild::run`]，202 立即返回；进度在 `/health.pbs`。
-//! 查询一律 `type::thing('pbs', $id)` 配字符串。父子边的 id 是 `pbs_owner:[父, 序号]`，边上没有 `order_num` 字段，
+//! 查询一律 `type::record('pbs', $id)` 配字符串。父子边的 id 是 `pbs_owner:[父, 序号]`，边上没有 `order_num` 字段，
 //! 读查询都带显式 `db` 参数（生产传 `SUL_DB`），供 `mem://` 隔离测试。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
@@ -113,7 +114,7 @@ fn missing_resources(base: &Path) -> Vec<&'static str> {
 pub(crate) async fn children_on(db: &Surreal<Any>, parent_id: &str) -> anyhow::Result<Vec<PbsNode>> {
     let mut response = db
         .query(
-            "LET $parent = type::thing('pbs', $parent_id); \
+            "LET $parent = type::record('pbs', $parent_id); \
              SELECT \
                <string> record::id(in) AS id, \
                in.name AS name, \
@@ -125,7 +126,7 @@ pub(crate) async fn children_on(db: &Surreal<Any>, parent_id: &str) -> anyhow::R
              ORDER BY order_num ASC;",
         )
         .bind(("parent_id", parent_id.to_owned())).await?.check()?;
-    let rows: Vec<NodeRow> = response.take(1)?;
+    let rows: Vec<NodeRow> = response.take_serde(1)?;
     Ok(rows.into_iter().map(NodeRow::into_node).collect())
 }
 
@@ -133,7 +134,7 @@ pub(crate) async fn children_on(db: &Surreal<Any>, parent_id: &str) -> anyhow::R
 async fn node_with_parent_on(db: &Surreal<Any>, id: &str) -> anyhow::Result<Option<(PbsNode, Option<String>)>> {
     let mut response = db
         .query(
-            "LET $node = type::thing('pbs', $node_id); \
+            "LET $node = type::record('pbs', $node_id); \
              SELECT \
                <string> record::id(id) AS id, \
                name, \
@@ -144,7 +145,7 @@ async fn node_with_parent_on(db: &Surreal<Any>, id: &str) -> anyhow::Result<Opti
              FROM $node;",
         )
         .bind(("node_id", id.to_owned())).await?.check()?;
-    let rows: Vec<NodeWithParentRow> = response.take(1)?;
+    let rows: Vec<NodeWithParentRow> = response.take_serde(1)?;
     Ok(rows
         .into_iter()
         .next()
@@ -222,8 +223,8 @@ pub(crate) async fn tree_index_on(db: &Surreal<Any>) -> anyhow::Result<PbsTreeIn
              SELECT <string> record::id(in) AS child, <string> record::id(out) AS parent FROM pbs_owner;",
         )
         .await?.check()?;
-    let rows: Vec<CountRow> = response.take(0)?;
-    let edges: Vec<EdgeRow> = response.take(1)?;
+    let rows: Vec<CountRow> = response.take_serde(0)?;
+    let edges: Vec<EdgeRow> = response.take_serde(1)?;
     let refnos: HashMap<String, Option<String>> = rows
         .into_iter()
         .map(|row| {

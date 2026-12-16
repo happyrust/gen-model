@@ -6,6 +6,7 @@
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
 //! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
+use aios_surreal_compat::{SerdeWrapper, TakeSerde};
 use std::collections::HashSet;
 
 use axum::{
@@ -107,10 +108,7 @@ struct AttachmentTaskContextRow {
 const ATTACHMENT_TASK_CONTEXT_BY_ID_SQL: &str = "SELECT record::id(id) AS logical_id, form_id, components, requester_id, checker_id, reviewer_id, approver_id, current_node, attachments \
      FROM review_tasks WHERE record::id(id) = $id AND (deleted IS NONE OR deleted = false) LIMIT 1";
 
-/// 按 form_id 反查最早的那条任务。投影里多带一列 `created_at`：本仓 2.1.4 fork 的解析器要求
-/// `ORDER BY` 的字段出现在非 `*` 投影里（旧端 3.x fork 不要求），否则整条报
-/// ``Missing order idiom `created_at` ``、`DELETE /api/review/attachments/{id}` 一律 504——
-/// 行结构体不接这一列，响应形状不变（2026-09-13 R5 复核，护栏 `tests::task_context_by_form_sql_picks_the_earliest_task`）。
+/// 按 form_id 反查最早的任务。排序字段须出现在投影中，API 响应不包含该辅助列。
 const ATTACHMENT_TASK_CONTEXT_BY_FORM_SQL: &str = "SELECT record::id(id) AS logical_id, form_id, components, requester_id, checker_id, reviewer_id, approver_id, current_node, attachments, created_at \
      FROM review_tasks WHERE form_id = $form_id AND (deleted IS NONE OR deleted = false) ORDER BY created_at ASC LIMIT 1";
 
@@ -464,7 +462,7 @@ async fn upload_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -487,7 +485,7 @@ async fn upload_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -686,7 +684,7 @@ async fn upload_attachment(
                     "UPDATE review_tasks SET attachments = $attachments, updated_at = time::now() \
                      WHERE record::id(id) = $id AND (deleted IS NONE OR deleted = false)",
                 )
-                .bind(("attachments", projected))
+                .bind(("attachments", SerdeWrapper(projected)))
                 .bind(("id", task_logical_id.to_string())),
             )
             .await
@@ -778,7 +776,7 @@ async fn delete_attachment(
     .await
     {
         Ok(mut resp) => {
-            let rows: Vec<AttachmentLookupRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<AttachmentLookupRow> = resp.take_serde(0).unwrap_or_default();
             rows.into_iter().next()
         }
         Err(e) => {
@@ -834,7 +832,7 @@ async fn delete_attachment(
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<AttachmentTaskContextRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<AttachmentTaskContextRow> = resp.take_serde(0).unwrap_or_default();
                 task_context = rows.into_iter().next();
             }
             Err(e) => {
@@ -899,7 +897,7 @@ async fn delete_attachment(
                         "UPDATE review_tasks SET attachments = $attachments, updated_at = time::now() \
                          WHERE record::id(id) = $id AND (deleted IS NONE OR deleted = false)",
                     )
-                    .bind(("attachments", projected))
+                    .bind(("attachments", SerdeWrapper(projected)))
                     .bind(("id", task_logical_id.to_string())),
                 )
                 .await
@@ -1033,14 +1031,14 @@ mod tests {
         }
     }
 
-    /// 两条任务上下文查询都必须能被本仓 2.1.4 fork 解析、读进 `AttachmentTaskContextRow`；
+    /// 两条任务上下文查询都必须能解析并读进 `AttachmentTaskContextRow`。
     #[tokio::test]
     async fn task_context_by_form_sql_picks_the_earliest_task() {
         let db = probe_db("attachments_task_context").await;
         db.query(
-            "CREATE type::thing('review_tasks', 'task-late') SET form_id = 'F-1', requester_id = 'u-late', checker_id = 'u-checker', reviewer_id = 'u-reviewer', approver_id = 'u-approver', current_node = 'jd', created_at = d'2026-09-13T02:00:00Z'; \
-             CREATE type::thing('review_tasks', 'task-early') SET form_id = 'F-1', requester_id = 'u-early', current_node = 'sj', created_at = d'2026-09-13T01:00:00Z', components = [{ id: 'c1', name: 'BRAN', refNo: '24381/145018', type: 'pipe' }]; \
-             CREATE type::thing('review_tasks', 'task-deleted') SET form_id = 'F-1', requester_id = 'u-gone', created_at = d'2026-09-13T00:00:00Z', deleted = true;",
+            "CREATE type::record('review_tasks', 'task-late') SET form_id = 'F-1', requester_id = 'u-late', checker_id = 'u-checker', reviewer_id = 'u-reviewer', approver_id = 'u-approver', current_node = 'jd', created_at = d'2026-09-13T02:00:00Z'; \
+             CREATE type::record('review_tasks', 'task-early') SET form_id = 'F-1', requester_id = 'u-early', current_node = 'sj', created_at = d'2026-09-13T01:00:00Z', components = [{ id: 'c1', name: 'BRAN', refNo: '24381/145018', type: 'pipe' }]; \
+             CREATE type::record('review_tasks', 'task-deleted') SET form_id = 'F-1', requester_id = 'u-gone', created_at = d'2026-09-13T00:00:00Z', deleted = true;",
         )
         .await
         .expect("seed")
@@ -1051,7 +1049,7 @@ mod tests {
             .bind(("form_id", "F-1"))
             .await
             .expect("按 form_id 的上下文查询必须能被本仓解析器接受（ORDER BY 列要在投影里）");
-        let rows: Vec<AttachmentTaskContextRow> = by_form.take(0).expect("typed rows");
+        let rows: Vec<AttachmentTaskContextRow> = by_form.take_serde(0).expect("typed rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
         assert_eq!(row.logical_id.as_deref(), Some("task-early"));
@@ -1066,7 +1064,7 @@ mod tests {
             .bind(("id", "task-late"))
             .await
             .expect("按 id 的上下文查询必须能被本仓解析器接受");
-        let rows: Vec<AttachmentTaskContextRow> = by_id.take(0).expect("typed rows");
+        let rows: Vec<AttachmentTaskContextRow> = by_id.take_serde(0).expect("typed rows");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].logical_id.as_deref(), Some("task-late"));
         assert_eq!(rows[0].current_node.as_deref(), Some("jd"));

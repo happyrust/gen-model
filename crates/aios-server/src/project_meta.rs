@@ -7,6 +7,7 @@
 //!   队列暂停时照样出队（[`aios_increment::batch_queue::is_manual_meta_reinit`]）。
 //! 读查询都带显式 `db` 参数（生产传 `SUL_DB`），供 `mem://` 隔离测试。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path as FsPath;
 use std::time::Duration;
@@ -190,7 +191,7 @@ pub(crate) async fn noun_counts_on(
     let mut response = db.query(sql).await?.check()?;
     let mut counts = BTreeMap::new();
     for (index, dbnum) in dbnums.iter().enumerate() {
-        let rows: Vec<NounCountRow> = response.take(index)?;
+        let rows: Vec<NounCountRow> = response.take_serde(index)?;
         let mut nouns: Vec<NounCount> = rows
             .into_iter()
             .map(|row| NounCount {
@@ -233,50 +234,50 @@ pub(crate) fn is_redacted_key(key: &str) -> bool {
     REDACTED_KEY_PARTS.iter().any(|part| upper.contains(part))
 }
 
-fn format_thing_ref(thing: surrealdb::sql::Thing) -> String {
-    if matches!(thing.id, surrealdb::sql::Id::Array(_)) {
+fn format_thing_ref(thing: surrealdb::types::RecordId) -> String {
+    if matches!(thing.key, surrealdb::types::RecordIdKey::Array(_)) {
         return RefnoEnum::from(thing).to_string().replace('/', "_");
     }
-    match thing.id {
-        surrealdb::sql::Id::String(s) => s.replace('/', "_"),
-        surrealdb::sql::Id::Number(n) => n.to_string(),
-        other => other.to_string(),
+    match thing.key {
+        surrealdb::types::RecordIdKey::String(s) => s.replace('/', "_"),
+        surrealdb::types::RecordIdKey::Number(n) => n.to_string(),
+        other => aios_surreal_compat::record_key_raw(&other),
     }
 }
 
 /// 属性值给人看的形状：引用一律是 `a_b` 形的 refno 字符串，其余直接按 SurrealDB 值展开。
-fn surl_value_to_display_json(value: surrealdb::sql::Value) -> Value {
-    use surrealdb::sql::{Number as SurlNumber, Value as SurlValue};
+fn surl_value_to_display_json(value: surrealdb::types::Value) -> Value {
+    use surrealdb::types::{Number as SurlNumber, ToSql, Value as SurlValue};
 
     match value {
         SurlValue::None | SurlValue::Null => Value::Null,
         SurlValue::Bool(b) => Value::Bool(b),
-        SurlValue::Number(n) => match n {
+        SurlValue::Number(n) => match n.widened() {
             SurlNumber::Int(i) => json!(i),
             SurlNumber::Float(f) => json!(f),
             SurlNumber::Decimal(d) => {
                 serde_json::to_value(d).unwrap_or_else(|_| Value::String(d.to_string()))
             }
-            _ => Value::String(n.to_string()),
+            _ => Value::String(n.to_sql()),
         },
-        SurlValue::Strand(s) => Value::String(s.0),
-        SurlValue::Thing(t) => Value::String(format_thing_ref(t)),
+        SurlValue::String(s) => Value::String(s),
+        SurlValue::RecordId(t) => Value::String(format_thing_ref(t)),
         SurlValue::Array(arr) => {
-            Value::Array(arr.0.into_iter().map(surl_value_to_display_json).collect())
+            Value::Array(arr.into_iter().map(surl_value_to_display_json).collect())
         }
         SurlValue::Object(obj) => Value::Object(
-            obj.0
+            obj
                 .into_iter()
                 .map(|(k, v)| (k, surl_value_to_display_json(v)))
                 .collect(),
         ),
         SurlValue::Datetime(dt) => Value::String(dt.to_string()),
-        other => Value::String(other.to_string()),
+        other => Value::String(other.to_sql()),
     }
 }
 
-fn decode_attribute_row(row: surrealdb::sql::Value) -> (Option<String>, BTreeMap<String, Value>) {
-    use surrealdb::sql::Value as SurlValue;
+fn decode_attribute_row(row: surrealdb::types::Value) -> (Option<String>, BTreeMap<String, Value>) {
+    use surrealdb::types::Value as SurlValue;
 
     let SurlValue::Object(obj) = row else {
         return (None, BTreeMap::new());
@@ -284,17 +285,17 @@ fn decode_attribute_row(row: surrealdb::sql::Value) -> (Option<String>, BTreeMap
     let mut refno_from_attr = None;
     let mut refno_from_id = None;
     let mut attrs = BTreeMap::new();
-    for (key, val) in obj.0 {
+    for (key, val) in obj {
         if key == "id" {
-            if let SurlValue::Thing(thing) = val {
+            if let SurlValue::RecordId(thing) = val {
                 refno_from_id = Some(format_thing_ref(thing));
             }
             continue;
         }
         if key == "REFNO" {
             refno_from_attr = match &val {
-                SurlValue::Thing(thing) => Some(format_thing_ref(thing.clone())),
-                SurlValue::Strand(s) => Some(s.0.replace('/', "_")),
+                SurlValue::RecordId(thing) => Some(format_thing_ref(thing.clone())),
+                SurlValue::String(s) => Some(s.replace('/', "_")),
                 _ => None,
             };
         }
@@ -366,11 +367,7 @@ async fn attribute_chunk_on(
         .collect::<Vec<_>>().join(", ");
     let mut response = db
         .query(format!("SELECT VALUE refno.* FROM [{ids}];")).await?.check()?;
-    let value: surrealdb::Value = response.take(0)?;
-    let rows: Vec<surrealdb::sql::Value> = value
-        .into_inner()
-        .try_into()
-        .map_err(|error| anyhow::anyhow!("解不开属性行: {error}"))?;
+    let rows: Vec<surrealdb::types::Value> = response.take(0)?;
     let decoded: Vec<_> = rows.into_iter().map(decode_attribute_row).collect();
     if decoded.len() == refnos.len() {
         return Ok(decoded.into_iter().map(|(_, attrs)| attrs).collect());
@@ -423,8 +420,8 @@ pub(crate) async fn elements_on(
         query = query.bind(("q", q.to_owned()));
     }
     let mut response = query.await?.check()?;
-    let rows: Vec<ElementRow> = response.take(0)?;
-    let totals: Vec<TotalRow> = response.take(1)?;
+    let rows: Vec<ElementRow> = response.take_serde(0)?;
+    let totals: Vec<TotalRow> = response.take_serde(1)?;
     let total = totals.first().map_or(0, |row| row.total);
     let refnos: Vec<&str> = rows.iter().map(|row| row.refno.as_str()).collect();
     let attributes = attributes_on(db, &refnos).await?;
@@ -839,10 +836,10 @@ mod tests {
     async fn seed(db: &Surreal<Any>) {
         db.query(
             "CREATE pe:⟨8191_1⟩ CONTENT { name: '/*', noun: 'WORL', dbnum: 8191, sesno: 1, deleted: false }; \
-             CREATE type::thing('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASS: 'x' }; \
-             CREATE pe:⟨8191_2⟩ CONTENT { name: '/BOB', noun: 'USER', dbnum: 8191, sesno: 5, deleted: false, refno: type::thing('USER', '8191_2') }; \
-             CREATE type::thing('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASS: 'y' }; \
-             CREATE pe:⟨8191_3⟩ CONTENT { name: '/ALICE', noun: 'USER', dbnum: 8191, sesno: 6, deleted: false, refno: type::thing('USER', '8191_3') }; \
+             CREATE type::record('USER', '8191_2') CONTENT { TYPE: 'USER', NAME: '/BOB', PASS: 'x' }; \
+             CREATE pe:⟨8191_2⟩ CONTENT { name: '/BOB', noun: 'USER', dbnum: 8191, sesno: 5, deleted: false, refno: type::record('USER', '8191_2') }; \
+             CREATE type::record('USER', '8191_3') CONTENT { TYPE: 'USER', NAME: '/ALICE', PASS: 'y' }; \
+             CREATE pe:⟨8191_3⟩ CONTENT { name: '/ALICE', noun: 'USER', dbnum: 8191, sesno: 6, deleted: false, refno: type::record('USER', '8191_3') }; \
              CREATE pe:⟨8191_4⟩ CONTENT { name: '/GONE', noun: 'USER', dbnum: 8191, sesno: 7, deleted: true }; \
              CREATE pe:⟨8191_5⟩ CONTENT { name: '/ADMIN', noun: 'TEAM', dbnum: 8191, sesno: 8, deleted: false }; \
              CREATE pe:⟨8000_1⟩ CONTENT { name: '/SITE', noun: 'SITE', dbnum: 8000, sesno: 3, deleted: false }; \
@@ -994,8 +991,8 @@ mod tests {
         let mut sql = String::new();
         for i in 1..=count {
             sql.push_str(&format!(
-                "CREATE type::thing('USER', '8191_{i}') CONTENT {{ TYPE: 'USER', NAME: 'U{i:03}', PASS: 'x' }}; \
-                 CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: 'U{i:03}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false, refno: type::thing('USER', '8191_{i}') }};"
+                "CREATE type::record('USER', '8191_{i}') CONTENT {{ TYPE: 'USER', NAME: 'U{i:03}', PASS: 'x' }}; \
+                 CREATE pe:⟨8191_{i}⟩ CONTENT {{ name: 'U{i:03}', noun: 'USER', dbnum: 8191, sesno: 1, deleted: false, refno: type::record('USER', '8191_{i}') }};"
             ));
         }
         db.query(sql).await.unwrap().check().unwrap();
@@ -1013,16 +1010,16 @@ mod tests {
     async fn elements_on_preserves_array_refs_and_newly_unblocked_noun_attributes() {
         let db = mem_db().await;
         db.query(
-            "CREATE type::thing('HROD', '8191_10') CONTENT { \
+            "CREATE type::record('HROD', '8191_10') CONTENT { \
                 TYPE: 'HROD', NAME: '/HR-1', REFNO: pe:⟨8191_10⟩, \
                 CRFA: [pe:⟨8191_1⟩, pe:⟨8191_2⟩] \
              }; \
-             CREATE pe:⟨8191_10⟩ CONTENT { name: '/HR-1', noun: 'HROD', dbnum: 8191, sesno: 1, deleted: false, refno: type::thing('HROD', '8191_10') }; \
-             CREATE type::thing('MDBL', '8191_11') CONTENT { \
+             CREATE pe:⟨8191_10⟩ CONTENT { name: '/HR-1', noun: 'HROD', dbnum: 8191, sesno: 1, deleted: false, refno: type::record('HROD', '8191_10') }; \
+             CREATE type::record('MDBL', '8191_11') CONTENT { \
                 TYPE: 'MDBL', NAME: '/MDBL-1', DESC: 'meta list', REFNO: pe:⟨8191_11⟩, \
                 DBLIST: [pe:⟨8191_1⟩] \
              }; \
-             CREATE pe:⟨8191_11⟩ CONTENT { name: '/MDBL-1', noun: 'MDBL', dbnum: 8191, sesno: 2, deleted: false, refno: type::thing('MDBL', '8191_11') };",
+             CREATE pe:⟨8191_11⟩ CONTENT { name: '/MDBL-1', noun: 'MDBL', dbnum: 8191, sesno: 2, deleted: false, refno: type::record('MDBL', '8191_11') };",
         )
         .await
         .unwrap()

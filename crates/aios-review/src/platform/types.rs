@@ -1,10 +1,8 @@
 //! PMS ↔ 平台入站接口的请求 / 响应类型（旧端 `platform_api/types.rs` 逐字搬入）。
-//! 与旧端的差异只在 SDK：`review_forms` 行结构体去掉 `SurrealValue` derive，record id /
-//! datetime 改用 2.1.4 fork 的 core 类型 `surrealdb::sql::{Thing, Id, Datetime}`
-//! （`docs/evidence/2026-09-12-surreal-sdk-diff.md` §2）。对外 JSON 形状一字不变。
+//! 数据库行使用 4.x RecordId 和 Datetime，保持对外 JSON 结构。
 
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
-use surrealdb::sql::{Datetime, Id, Thing};
+use surrealdb::types::{Datetime, RecordIdKey as Id, RecordId as Thing};
 
 use super::super::common::ReviewTask;
 use super::annotation_check::AnnotationCheckResult;
@@ -397,7 +395,7 @@ pub struct ReviewFormRow {
 pub fn review_form_from_row(row: ReviewFormRow) -> ReviewForm {
     let form_id = row
         .form_id
-        .or_else(|| match row.id.id {
+        .or_else(|| match row.id.key {
             Id::String(value) => Some(value),
             _ => None,
         })

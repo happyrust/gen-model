@@ -119,8 +119,13 @@ pub async fn health() -> Response {
 /// `/api/v1/health` 的断连账本（`surreal_retry::record_sul_db_disconnect`）不在这里记：
 async fn probe_review_store() -> Result<(), HealthProbeError> {
     match tokio::time::timeout(HEALTH_PROBE_TIMEOUT, aios_core::SUL_DB.query("RETURN 1;")).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(surrealdb::Error::Api(surrealdb::error::Api::ConnectionUninitialised))) => Err(
+        Ok(Ok(response)) => response.check()
+            .map(|_| ())
+            .map_err(|error| HealthProbeError::Unhealthy(error.to_string())),
+        Ok(Err(error)) if matches!(
+            error.connection_details(),
+            Some(surrealdb::types::ConnectionError::Uninitialised)
+        ) => Err(
             HealthProbeError::Unreachable("持久层连接尚未建立（SUL_DB 未 connect）".into()),
         ),
         Ok(Err(error)) => Err(HealthProbeError::Unhealthy(error.to_string())),
@@ -266,21 +271,15 @@ mod tests {
     }
 }
 
-/// SurrealDB SDK 差异探针 —— `docs/evidence/2026-09-12-surreal-sdk-diff.md` 的「最小样例编译」半边
-/// （计划 §7 风险 1：旧端 github happyrust `dev-3.1`（3.3.0-nightly）与本仓 gitee happydpc fork（2.1.4）
-/// 这里只用**本仓锁定的 2.1.4 fork** 能编译的写法，逐条对应旧端形态：
-/// 用嵌入式 `mem://` 引擎实跑（与 `test::fork_surreal_compat` 同款基建），所以这些断言不只是「编译过」，
-/// 是 2.1.4 fork 的实际行为。改 SDK 版本时这里先红。
+/// 使用 4.0.2 内嵌引擎验证校审域的 SDK 契约。
 #[cfg(test)]
 mod sdk_compat_probe {
+    use aios_surreal_compat::TakeSerde;
     use serde::Deserialize;
     use surrealdb::engine::any::{Any, connect};
-    use surrealdb::sql::{Datetime, Id, Thing};
-    use surrealdb::{Response, Surreal};
+    use surrealdb::types::{Datetime, RecordIdKey as Id, RecordId as Thing};
+    use surrealdb::{IndexedResults, Surreal};
 
-    /// 旧端 `review_api.rs::TaskRow` 的缩影。旧端是
-    /// `#[derive(Deserialize, SurrealValue)] struct TaskRow { id: surrealdb::types::RecordId, … }`，
-    /// 2.1.4 fork 里 `SurrealValue` derive 不存在，行结构体只要 serde `Deserialize`；
     #[derive(Debug, Deserialize)]
     struct ProbeRow {
         id: Thing,
@@ -292,9 +291,9 @@ mod sdk_compat_probe {
     }
 
     fn record_id_to_string(id: &Thing) -> String {
-        match &id.id {
+        match &id.key {
             Id::String(value) => value.clone(),
-            other => other.to_raw(),
+            other => aios_surreal_compat::record_key_raw(other),
         }
     }
 
@@ -309,11 +308,9 @@ mod sdk_compat_probe {
         db
     }
 
-    async fn seed_task(db: &Surreal<Any>, key: &'static str) -> Response {
-        // 旧端写法：`db.query("CREATE …").bind(("key", key)).bind(("created_at", surrealdb::types::Datetime::now()))`。
-        // 2.1.4：bind 只要 Serialize + 'static；datetime 裹 `sql::Datetime`，JSON 直接 bind `serde_json::Value`。
+    async fn seed_task(db: &Surreal<Any>, key: &'static str) -> IndexedResults {
         db.query(
-            "CREATE type::thing('review_tasks', $key) SET \
+            "CREATE type::record('review_tasks', $key) SET \
                 title = $title, \
                 created_at = $created_at, \
                 components = $components, \
@@ -336,10 +333,10 @@ mod sdk_compat_probe {
     async fn take_typed_rows_with_thing_datetime_option_and_json_fields() {
         let db = probe_db().await;
         let mut response = seed_task(&db, "task-123").await;
-        let rows: Vec<ProbeRow> = response.take(0).expect("typed take::<Vec<_>>");
+        let rows: Vec<ProbeRow> = response.take_serde(0).expect("typed take::<Vec<_>>");
         assert_eq!(rows.len(), 1, "{rows:?}");
         let row = &rows[0];
-        assert_eq!(row.id.tb, "review_tasks");
+        assert_eq!(row.id.table.as_str(), "review_tasks");
         assert_eq!(record_id_to_string(&row.id), "task-123");
         assert_eq!(row.title, "probe");
         assert_eq!(
@@ -349,24 +346,24 @@ mod sdk_compat_probe {
         assert_eq!(row.priority, 2);
         assert_eq!(row.components[0]["refno"], "24381/145018");
         assert!(
-            (chrono::Utc::now() - row.created_at.0).num_seconds().abs() < 60,
+            (chrono::Utc::now() - row.created_at.into_inner()).num_seconds().abs() < 60,
             "bind 进去的 sql::Datetime 必须以 datetime 类型落库并原样读回：{:?}",
             row.created_at
         );
     }
 
-    /// 不能图省事直接 bind chrono 原值（`time::*` 函数与 `ORDER BY` 会按字符串走）。
+    /// 显式文本与原生 datetime 必须有不同的库内类型。
     #[tokio::test]
-    async fn binding_raw_chrono_lands_as_string_but_sql_datetime_lands_as_datetime() {
+    async fn binding_rfc3339_text_and_native_datetime_preserves_types() {
         let db = probe_db().await;
         let mut response = db
             .query(
                 "CREATE review_probe_bind:1 SET raw = $raw, wrapped = $wrapped; \
-                 SELECT type::is::datetime(raw) AS raw_is_dt, type::is::string(raw) AS raw_is_str, \
-                        type::is::datetime(wrapped) AS wrapped_is_dt \
+                 SELECT type::is_datetime(raw) AS raw_is_dt, type::is_string(raw) AS raw_is_str, \
+                        type::is_datetime(wrapped) AS wrapped_is_dt \
                  FROM review_probe_bind:1;",
             )
-            .bind(("raw", chrono::Utc::now()))
+            .bind(("raw", chrono::Utc::now().to_rfc3339()))
             .bind(("wrapped", Datetime::from(chrono::Utc::now())))
             .await
             .expect("query executes");
@@ -377,7 +374,7 @@ mod sdk_compat_probe {
             raw_is_str: bool,
             wrapped_is_dt: bool,
         }
-        let kinds: Option<Kinds> = response.take(1).expect("take::<Option<_>>");
+        let kinds: Option<Kinds> = response.take_serde(1).expect("take::<Option<_>>");
         let kinds = kinds.expect("row");
         assert!(!kinds.raw_is_dt && kinds.raw_is_str, "{kinds:?}");
         assert!(kinds.wrapped_is_dt, "{kinds:?}");
@@ -390,44 +387,36 @@ mod sdk_compat_probe {
         seed_task(&db, "task-456").await;
 
         let mut hit = db
-            .query("SELECT * FROM type::thing('review_tasks', $key);")
+            .query("SELECT * FROM type::record('review_tasks', $key);")
             .bind(("key", "task-456"))
             .await
             .expect("SELECT 应执行");
-        let row: Option<ProbeRow> = hit.take(0).expect("take::<Option<_>> 命中");
+        let row: Option<ProbeRow> = hit.take_serde(0).expect("take::<Option<_>> 命中");
         assert_eq!(
             row.map(|r| record_id_to_string(&r.id)).as_deref(),
             Some("task-456")
         );
         let mut miss = db
-            .query("SELECT * FROM type::thing('review_tasks', $key);")
+            .query("SELECT * FROM type::record('review_tasks', $key);")
             .bind(("key", "nope"))
             .await
             .expect("SELECT 应执行");
-        let row: Option<ProbeRow> = miss.take(0).expect("take::<Option<_>> 不命中也是 Ok");
+        let row: Option<ProbeRow> = miss.take_serde(0).expect("take::<Option<_>> 不命中也是 Ok");
         assert!(row.is_none());
     }
 
-    /// 旧端有两处把整行读成 `Vec<serde_json::Value>`（`review_api.rs` 的弹性字段读法），
-    /// 2.1.4 fork 里这条路**走不通**：行里只要带 record id（`id` 字段总在），serde 桥就会以
-    /// `Id` 枚举喂给 `serde_json::Value`，报 `Serialization("invalid type: enum, expected any valid JSON value")`。
+    /// 业务 JSON 的 id 一律取裸键，不能传递 SDK 内部结构或 SQL 字面量。
     #[tokio::test]
-    async fn rows_with_record_ids_cannot_be_taken_as_json_unless_projected() {
+    async fn projected_record_id_and_datetime_have_stable_json_types() {
         let db = probe_db().await;
-        let mut response = seed_task(&db, "task-789").await;
-        let direct: Result<Vec<serde_json::Value>, _> = response.take(0);
-        let error = direct.expect_err("带 record id 的整行不能直接读成 serde_json::Value");
-        assert!(
-            error.to_string().contains("invalid type: enum"),
-            "期望 serde 桥的 enum 错误，实际：{error}"
-        );
+        seed_task(&db, "task-789").await.check().expect("CREATE");
         let mut only_datetime = db
             .query("SELECT created_at FROM review_tasks WHERE record::id(id) = $key;")
             .bind(("key", "task-789"))
             .await
             .expect("SELECT 应执行");
         let datetime_rows: Vec<serde_json::Value> = only_datetime
-            .take(0)
+            .take_serde(0)
             .expect("只含 datetime 的行可以读成 JSON");
         let created_at = &datetime_rows[0]["created_at"];
         assert!(created_at.is_string(), "datetime 经 serde 桥落 JSON 是 RFC 3339 字符串，实际：{created_at}");
@@ -441,7 +430,7 @@ mod sdk_compat_probe {
             .bind(("key", "task-789"))
             .await
             .expect("SELECT 应执行");
-        let rows: Vec<serde_json::Value> = projected.take(0).expect("投影后的行可以读成 JSON");
+        let rows: Vec<serde_json::Value> = projected.take_serde(0).expect("投影后的行可以读成 JSON");
         let row = &rows[0];
         assert_eq!(row["id"], "task-789");
         assert_eq!(row["title"], "probe");
@@ -472,7 +461,7 @@ mod sdk_compat_probe {
             .query("RETURN 1; THROW 'boom';")
             .await
             .expect("执行期错误不让 await 失败");
-        let one: Option<i64> = response.take(0).expect("出错语句之前的结果照常可取");
+        let one: Option<i64> = response.take_serde(0).expect("出错语句之前的结果照常可取");
         assert_eq!(one, Some(1));
         let error = response.check().expect_err("check() 必须把 THROW 上抛");
         assert!(error.to_string().contains("boom"), "{error}");

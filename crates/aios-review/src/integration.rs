@@ -9,6 +9,8 @@
 //! `generate_mock_collisions` 造两条假碰撞**——那正是宪法 III 定义的静默失效。gen-model 的模型数据面是
 //! e3d-direct / RocksDB（`QueryService` / direct store），既没有 `collision_events` 同形表，也没有任何写入
 
+#[cfg(test)]
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashSet;
 
 use axum::{
@@ -371,7 +373,7 @@ pub async fn create_review_issue_from_finding_on(
             updated_at: time::now(),
             deleted_at: NONE
         };
-        CREATE type::thing('review_tasks', $task_id) SET
+        CREATE type::record('review_tasks', $task_id) SET
             id_str = $task_id,
             form_id = $form_id,
             title = $title,
@@ -396,7 +398,7 @@ pub async fn create_review_issue_from_finding_on(
                 model_refno = $model_refno,
                 created_at = time::now();
         };
-        CREATE type::thing('review_records', $record_id) SET
+        CREATE type::record('review_records', $record_id) SET
             task_id = $task_id,
             form_id = $form_id,
             `type` = 'rule_check',
@@ -479,9 +481,9 @@ pub async fn create_review_issue_from_finding_on(
             let _ = db
                 .query(
                     "BEGIN TRANSACTION;\
-                     DELETE type::thing('review_records', $record_id);\
+                     DELETE type::record('review_records', $record_id);\
                      DELETE review_form_model WHERE form_id = $form_id;\
-                     DELETE type::thing('review_tasks', $task_id);\
+                     DELETE type::record('review_tasks', $task_id);\
                      DELETE review_forms WHERE form_id = $form_id;\
                      COMMIT TRANSACTION;",
                 )
@@ -1089,7 +1091,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let task_rows: Vec<super::super::common::TaskRow> = task_resp.take(0).unwrap();
+        let task_rows: Vec<super::super::common::TaskRow> = task_resp.take_serde(0).unwrap();
         assert_eq!(task_rows.len(), 1);
         assert!(task_rows[0].created_at.is_some());
         assert!(task_rows[0].updated_at.is_some());
@@ -1101,7 +1103,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let rec_rows: Vec<super::super::records::ReviewRecordRow> = rec_resp.take(0).unwrap();
+        let rec_rows: Vec<super::super::records::ReviewRecordRow> = rec_resp.take_serde(0).unwrap();
         assert_eq!(rec_rows.len(), 1);
         assert!(rec_rows[0].confirmed_at.is_some());
         assert_eq!(rec_rows[0].record_revision.as_deref(), Some("1"));
@@ -1115,7 +1117,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let form_rows: Vec<serde_json::Value> = form_resp.take(0).unwrap();
+        let form_rows: Vec<serde_json::Value> = form_resp.take_serde(0).unwrap();
         assert_eq!(form_rows.len(), 1);
         assert_eq!(form_rows[0]["status"], "draft");
         assert_eq!(form_rows[0]["task_created"], true);

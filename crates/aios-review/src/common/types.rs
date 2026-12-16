@@ -200,7 +200,7 @@ pub struct TaskListQuery {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TaskRow {
-    pub(crate) id: surrealdb::sql::Thing,
+    pub(crate) id: surrealdb::types::RecordId,
     pub(crate) form_id: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) description: Option<String>,
@@ -218,10 +218,9 @@ pub(crate) struct TaskRow {
     pub(crate) components: Option<Vec<ReviewComponent>>,
     pub(crate) attachments: Option<Vec<ReviewAttachment>>,
     pub(crate) review_comment: Option<String>,
-    pub(crate) created_at: Option<surrealdb::sql::Datetime>,
-    pub(crate) updated_at: Option<surrealdb::sql::Datetime>,
-    /// Historical writes stored RFC3339 strings; the 2.1.4 serde bridge
-    /// delivers datetime/string values as strings and numeric epochs as numbers.
+    pub(crate) created_at: Option<surrealdb::types::Datetime>,
+    pub(crate) updated_at: Option<surrealdb::types::Datetime>,
+    /// 兼容历史 RFC3339 字符串、原生日期和数值时间戳。
     pub(crate) due_date: Option<Value>,
     pub(crate) current_node: Option<String>,
     pub(crate) workflow_history: Option<Vec<WorkflowStep>>,
@@ -230,8 +229,8 @@ pub(crate) struct TaskRow {
 
 impl TaskRow {
     pub(crate) fn to_review_task(self) -> ReviewTask {
-        let id = match &self.id.id {
-            surrealdb::sql::Id::String(s) => s.clone(),
+        let id = match &self.id.key {
+            surrealdb::types::RecordIdKey::String(s) => s.clone(),
             other => format!("{:?}", other),
         };
         let checker_id = self
@@ -296,6 +295,7 @@ pub(crate) fn value_to_timestamp_millis(value: &Value) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use aios_surreal_compat::TakeSerde;
     use super::*;
 
     #[test]
@@ -323,7 +323,7 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_compat() {
         let row = TaskRow {
-            id: surrealdb::sql::Thing::from(("review_tasks", "task-123")),
+            id: surrealdb::types::RecordId::new("review_tasks", "task-123"),
             form_id: Some("form-456".to_string()),
             title: Some("Test Task".to_string()),
             description: None,
@@ -369,7 +369,7 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_checker_preferred() {
         let row = TaskRow {
-            id: surrealdb::sql::Thing::from(("review_tasks", "task-789")),
+            id: surrealdb::types::RecordId::new("review_tasks", "task-789"),
             form_id: None,
             title: Some("Task with checker".to_string()),
             description: None,
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(task.current_node, "sj");
     }
 
-    /// 验证 `TaskRow` 经 2.1.4 fork serde 桥读取 RFC3339 字符串、原生 datetime 与缺省 `due_date`。
+    /// 验证 `TaskRow` 经 SDK 的 serde 接口读取 RFC3339 字符串、原生 datetime 与缺省 `due_date`。
     #[tokio::test]
     async fn task_row_reads_every_due_date_shape_through_the_sdk_bridge() {
         let db = surrealdb::engine::any::connect("mem://")
@@ -423,12 +423,12 @@ mod tests {
             .expect("rfc3339")
             .with_timezone(&chrono::Utc);
         db.query(
-            "CREATE type::thing('review_tasks', 'due-string') SET title = 'string', created_at = time::now(), due_date = $due_string; \
-             CREATE type::thing('review_tasks', 'due-datetime') SET title = 'datetime', created_at = time::now(), due_date = $due_datetime; \
-             CREATE type::thing('review_tasks', 'due-none') SET title = 'none', created_at = time::now();",
+            "CREATE type::record('review_tasks', 'due-string') SET title = 'string', created_at = time::now(), due_date = $due_string; \
+             CREATE type::record('review_tasks', 'due-datetime') SET title = 'datetime', created_at = time::now(), due_date = $due_datetime; \
+             CREATE type::record('review_tasks', 'due-none') SET title = 'none', created_at = time::now();",
         )
         .bind(("due_string", due_string))
-        .bind(("due_datetime", surrealdb::sql::Datetime::from(due_datetime)))
+        .bind(("due_datetime", surrealdb::types::Datetime::from(due_datetime)))
         .await
         .expect("seed 应执行")
         .check()
@@ -438,7 +438,7 @@ mod tests {
             .query("SELECT * FROM review_tasks ORDER BY title ASC")
             .await
             .expect("SELECT 应执行");
-        let rows: Vec<TaskRow> = response.take(0).expect(
+        let rows: Vec<TaskRow> = response.take_serde(0).expect(
             "整页 TaskRow 必须能经 serde 桥读出：一行 due_date 读不出会让整页为空、写操作 404",
         );
         let tasks: Vec<ReviewTask> = rows.into_iter().map(TaskRow::to_review_task).collect();

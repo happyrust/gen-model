@@ -2,15 +2,16 @@
 //! 旧端 `platform_api/annotation_check.rs` 逐字搬入）。
 //! 对外符号 `AnnotationCheckOptions` / `AnnotationCheckResult` / `annotation_check_failed_response` /
 //! `build_annotation_check_context` / `evaluate_annotation_check` 被 `tasks.rs`（T2）依赖，签名不动。
-//! - 旧端两处 `response.take(0).unwrap_or_default()` 会把反序列化失败吞成「没有批注」——对一个
+//! - 旧端两处 `response.take_serde(0).unwrap_or_default()` 会把反序列化失败吞成「没有批注」——对一个
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{HashMap, HashSet};
 
 use axum::{ Json, http::{HeaderMap, StatusCode}, response::IntoResponse, };
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use surrealdb::sql::{Datetime, Thing};
+use surrealdb::types::{Datetime, RecordId as Thing};
 
 use super::super::annotation_state::load_annotation_states_by_task;
 use super::super::auth::{REVIEW_AUTH_CONFIG, ReviewAuthConfig, verify_token};
@@ -651,7 +652,7 @@ async fn load_effective_annotations(
     })?;
 
     // 旧端此处 `unwrap_or_default()`：解不出来就当「没有批注」放行——闸门最不能有的静默失效。
-    let rows: Vec<AnnotationCheckRecordRow> = response.take(0).map_err(|error| {
+    let rows: Vec<AnnotationCheckRecordRow> = response.take_serde(0).map_err(|error| {
         warn!("[ANNOTATION_CHECK] review_records 反序列化失败 task_id={} error={}", context.task_id, error);
         (StatusCode::INTERNAL_SERVER_ERROR, format!("解析 review_records 失败: {}", error))
     })?;
@@ -878,7 +879,7 @@ async fn find_annotation_check_task_by_id(
         (StatusCode::INTERNAL_SERVER_ERROR, format!("查询任务失败: {}", error))
     })?;
 
-    let rows: Vec<AnnotationCheckTaskRow> = response.take(0).map_err(|error| {
+    let rows: Vec<AnnotationCheckTaskRow> = response.take_serde(0).map_err(|error| {
         warn!("[ANNOTATION_CHECK] review_tasks 反序列化失败 task_id={} error={}", task_id, error);
         (StatusCode::INTERNAL_SERVER_ERROR, format!("解析任务失败: {}", error))
     })?;
