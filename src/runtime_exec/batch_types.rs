@@ -222,11 +222,8 @@ pub fn collect_unit_tasks(
         if !unit.will_generate || root_deleted || !seen.insert(unit.root_refno.as_str()) {
             continue;
         }
-        let unit_publish_base_sesno = unit_publish_base_sesno.filter(|_| {
-            !cascade_target_roots
-                .iter()
-                .any(|root| root == &unit.root_refno)
-        });
+        let forced = cascade_target_roots.iter().any(|root| root == &unit.root_refno);
+        let unit_publish_base_sesno = unit_publish_base_sesno.filter(|_| !forced);
         tasks.push(UnitTask {
             dbnum,
             root_refno: unit.root_refno.clone(),
@@ -235,9 +232,8 @@ pub fn collect_unit_tasks(
             attempts: 0,
             old_owner: unit.old_owner.clone(),
             new_owner: unit.new_owner.clone(),
-            transform: transform_units
-                .iter()
-                .find(|hint| hint.root_refno == unit.root_refno)
+            transform: transform_units.iter()
+                .find(|hint| !forced && hint.root_refno == unit.root_refno)
                 .cloned(),
             unit_publish: unit_publish_base_sesno.map(|source_start_sesno| UnitPublishHint {
                 source_start_sesno,

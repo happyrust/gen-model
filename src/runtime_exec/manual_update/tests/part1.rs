@@ -652,6 +652,10 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         .is_some()
     };
     assert_eq!(release_model_retry(&increment, dbnum), None, "没有账的库：什么都不发生");
+    increment.record_batch_failure(dbnum, 1139, "data", ParkCause::DataBatch, DataPhase::Design);
+    assert_eq!(release_model_retry(&increment, dbnum), None);
+    assert!(increment.batch_failure_parked(dbnum, 1139).is_some());
+    increment.reset_batch_failure(dbnum);
     assert!(catch_up_enqueues(dbnum));
     let root = |id: u32| ledger::parse_root(&format!("24384/{id}")).expect("refno");
     for dbnum in [dbnum, untouched] {
@@ -847,7 +851,10 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
     let window = at("window_times_rfc3339(");
     let reset = at("reset_batch_failure(dbnum)");
     assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
-    assert!(body[window..reset].contains("if source.is_manual()"), "失败账只对人工清");
+    let enqueue = at("self.increment.enqueue(&found, false)");
+    assert!(enqueue < reset);
+    assert!(body[enqueue..reset].contains("if source.is_manual() && outcome.info.position > 0"),
+        "只有排上了新任务的人工请求能清掉失败账");
     let early = at("source.enqueues_nothing(&to_enqueue)");
     let gate = at("epoch_activation_guard();");
     assert!(body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate, "全排或不排的早退在收集完之后、活动闸之前");

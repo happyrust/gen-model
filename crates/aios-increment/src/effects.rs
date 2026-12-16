@@ -159,6 +159,17 @@ pub struct FrozenBatch {
 }
 
 impl FrozenBatch {
+    pub fn requests_full_model(&self) -> bool {
+        self.intent.requests_full_model(self.model_start_sesno)
+    }
+
+    pub fn has_model_request(&self) -> bool {
+        self.intent == BatchIntent::ModelOnly
+            || self.model_start_sesno.is_some()
+            || !self.regen_roots.is_empty()
+            || !self.catalogue_stamps.is_empty()
+    }
+
     pub fn apply_frozen_end(&mut self, end_sesno: i32, absorbed: &AbsorbedQueuedMeta) {
         self.end_sesno = end_sesno;
         self.model_start_sesno = crate::batch_queue::earliest_floor(
@@ -297,6 +308,9 @@ pub enum DbnumIngestState {
 #[derive(Debug, Clone, Default)]
 pub struct TaskRowCells {
     pub stage: Option<String>,
+    pub created_at: Option<String>,
+    pub stage_started_at: Option<String>,
+    pub stage_last_progress_at: Option<String>,
     pub started_at: Option<String>,
     pub data_progress: Option<serde_json::Value>,
     pub dependency_write_progress: Option<serde_json::Value>,

@@ -10,7 +10,7 @@ export const colors = {
 
 export const group = (v) => {
   if (v.status === "discovering") return "Discovery";
-  if (v.status === "blocked" || v.desiRowState === "retired") return "Blocked";
+  if (v.status === "blocked" || (v.desiRowState === "retired" && !v.dataReady)) return "Blocked";
   if (v.modelReady) return "Ready";
   if (v.modelInFlight || v.status === "data_ready") return "Model";
   return "Data";
