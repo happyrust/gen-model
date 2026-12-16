@@ -10,19 +10,24 @@
 |---|---|---|
 | E3D 项目文件 | `D:/AVEVA/Projects/E3D3.1`（9099 服务监控中） | `testbed/projects` 副本（只镜像 `*000` 库文件目录） |
 | 单实例锁 | 真实项目根下 `.gen-model.instance.lock` | 项目**副本**根下的锁——`full_init` 拿的是自己的锁 |
-| SurrealDB | 8009（`.surreal/ams-8009`） | 8019（`testbed/.surreal/pytest-ams`），可与 8009 同时跑 |
+| SurrealDB | 8009（`.surreal/ams-8009`） | 8019（`testbed/.surreal/pytest-ams-v4`），可与 8009 同时跑 |
 | mesh 产物 | 仓库 assets | `testbed/meshes` |
 
-`projects/`、`.surreal/`、`meshes/`、`out/` 都被 .gitignore 排除——坏了、想从头
-再来，删掉重灌即可，零心理负担。
+`projects/`、`.surreal/`、`meshes/`、`out/` 都被 .gitignore 排除。
+重建测试库时用 `-Datastore` 指向新的独立 SurrealKV 目录，保留旧数据。
 
 ## 使用步骤
+
+用 `AIOS_SURREAL_EXE` 指定官方 SurrealDB 4.0.2。启动脚本和运行全链路的终端
+都需设置相同的 `SURREAL_USER`、`SURREAL_PASS`。请仅在本地环境中注入这两项。
+`run_full_loop.py` 基于 `DbOption-pytest.toml` 创建临时配置，退出后删除。
+`--parse-only` 不需要数据库或登录信息。
 
 ```powershell
 # ① 灌项目副本（一次性；想刷新/还原也是它，/MIR 镜像语义）
 .\python\testbed\Sync-TestbedProjects.ps1
 
-# ② 起沙箱 SurrealDB（独立终端常驻；用仓库自带 fork 2.1.x，版本守卫继承 8009 脚本）
+# ② 起沙箱 SurrealDB（独立终端常驻；官方 4.0.2，复用仓库启动脚本的版本检查）
 .\python\testbed\Start-TestSurreal.ps1
 
 # ③ 跑全链路冒烟：解析 → 基线(按需CATA) → 单根生成 → 导出OBJ → 房间/收尾
@@ -39,13 +44,11 @@ cd python
 # 换库/换样本构件
 .venv\Scripts\python.exe testbed\run_full_loop.py --dbnum 7998 --name /SOME-EQUI
 
-# 交互调试：所有 aios_db API 直接对着沙箱用
-.venv\Scripts\python.exe -i -c "import aios_db; aios_db.set_config(r'testbed\DbOption-pytest')"
+# 单独验证绑定，使用合成数据和临时 SurrealKV，无需项目副本
+.venv\Scripts\python.exe -m pytest -q tests/test_surreal4_binding.py
 ```
 
-现有 `scripts/smoke_m1..m5.py` 仍指向真实项目与 8009（历史验收基线），沙箱
-不动它们；要在沙箱里复跑，把脚本里的 `set_config` 指到 `testbed/DbOption-pytest`
-即可。
+历史验收脚本 `scripts/smoke_m1..m5.py` 指向真实工程和旧库，勿用于沙箱验证。
 
 ## ams8000 空间树启动初始化 + 增量回放（spatial_tree_8000.py）
 
@@ -58,7 +61,7 @@ reused / 缺失 rebuilt / 库侧 epoch 漂移 rebuilt / 字节损坏 rebuilt—�
 reused）；以及**双库对拍**（第二个内存实例 @8073 拿夹具 final-26 直接
 baseline@26 建库，与「基线@24 + 增量回放到 26」的产物比 `(refno, aabb哈希)`
 集合与树内容——增量 == 全量的空间树版本，`--skip-oracle` 可关）。
-自起自杀两个一次性内存 SurrealDB（8072/8073），全程不碰 8009/8019/8071。
+驱动创建两个临时内存实例，自动生成凭据，退出时停止实例并清理配置。
 
 ```powershell
 # 主 crate 变过要先重建 pyd（cd python; $env:VIRTUAL_ENV=...; maturin develop）
@@ -74,14 +77,6 @@ baseline@26 建库，与「基线@24 + 增量回放到 26」的产物比 `(refno
 
 ## 注意
 
-- SurrealDB 必须用仓库自带 fork 2.1.x（`Start-TestSurreal.ps1` 已带版本守卫），
-  PATH 上的 3.x 会把 RocksDB 数据目录写坏（见 `Start-Surreal8009.ps1` 头注释）。
-- **`.surreal/ams-8009`（正式库）已被 3.x 写坏，且决定不修**：测试一律用新建的
-  独立数据目录——本沙箱的 8019，或房间增量 pytest 那个进程退出即丢的内存实例
-  （`python/tests/`，8071）。真要恢复正式库，用 `sync.baseline` 重建基线即可，
-  但那是另一件事，不该挡住测试。历史验收脚本 `scripts/smoke_m1..m5.py` 里还写着
-  8009 与真实项目路径，在沙箱里复跑要先把 `set_config` 指到 `DbOption-pytest`。
-- 沙箱数据目录若被写坏：停库 → 删 `testbed/.surreal` → 重起重基线，几分钟的事。
-- `DbOption-pytest.toml` 的键面与仓库根 `DbOption.toml` 保持同步（差异只有
-  project_path / v_port / meshes_path / http_api_addr 四处），根配置增删必填键
-  时这里要跟着改，否则 config 反序列化报 missing field。
+- 启动脚本默认在 `python/testbed/.surreal/pytest-ams-v4` 使用独立的 SurrealKV。
+  禁止将旧 RocksDB 数据目录交给 4.0.2。可传 `-Memory` 启动一次性内存实例。
+- `DbOption-pytest.toml` 是配置模板。根配置增删必填项时请同步这里的对应项。

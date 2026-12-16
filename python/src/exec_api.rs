@@ -25,6 +25,7 @@ use pyo3::types::PyBytes;
 use pythonize::depythonize;
 use serde_json::{Value, json};
 
+use crate::db_api::clean_refno_text;
 use crate::{CONNECTED, anyhow_to_py, ensure_connected, pythonized, runtime};
 
 static FULL_INIT: AtomicBool = AtomicBool::new(false);
@@ -41,19 +42,11 @@ fn ensure_full() -> PyResult<()> {
 }
 
 fn parse_refno(refno: &str) -> RefnoEnum {
-    RefnoEnum::from(refno.trim())
+    RefnoEnum::from(clean_refno_text(refno).as_str())
 }
 
 fn parse_refnos(refnos: Vec<String>) -> Vec<RefnoEnum> {
     refnos.iter().map(|refno| parse_refno(refno)).collect()
-}
-
-fn clean_refno_text(raw: &str) -> String {
-    raw.trim()
-        .trim_start_matches('=')
-        .trim_start_matches("pe:")
-        .trim_start_matches('=')
-        .to_string()
 }
 
 fn parse_refno_enum(raw: &str) -> anyhow::Result<RefnoEnum> {
@@ -2751,7 +2744,7 @@ pub fn code(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(crate::db_api::take_json(
-                "RETURN fn::room_code(type::thing('pe', $refno));".into(),
+                "RETURN fn::room_code(type::record('pe', $refno));".into(),
                 vec![("refno", json!(refno))],
             ))
         })
@@ -2767,7 +2760,7 @@ pub fn nodes(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(crate::db_api::take_json(
-                "RETURN fn::get_room_nodes(type::thing('pe', $refno));".into(),
+                "RETURN fn::get_room_nodes(type::record('pe', $refno));".into(),
                 vec![("refno", json!(refno))],
             ))
         })
@@ -2783,7 +2776,7 @@ pub fn names(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(crate::db_api::take_json(
-                "RETURN fn::get_room_names(type::thing('pe', $refno));".into(),
+                "RETURN fn::get_room_names(type::record('pe', $refno));".into(),
                 vec![("refno", json!(refno))],
             ))
         })

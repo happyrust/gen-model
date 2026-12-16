@@ -14,6 +14,28 @@ use aios_database::e3d_direct::ele_ops::{
 };
 use serde_json::{Value, json};
 
+/// SurrealDB 4 的 JSON 会给数字开头的记录键加 SQL 引号。保留 Python
+/// 接口约定的 table:a_b 形态，不改普通字符串或其他类型的记录键。
+pub(crate) fn surreal_to_json(value: surrealdb::types::Value) -> Value {
+    use surrealdb::types::{RecordIdKey, Value as DbValue};
+
+    match value {
+        DbValue::RecordId(ref id)
+            if matches!(&id.key, RecordIdKey::String(key) if crate::db_api::is_refno_key(key)) =>
+        {
+            Value::String(aios_surreal_compat::record_id_raw(id))
+        }
+        DbValue::Array(items) => Value::Array(items.into_iter().map(surreal_to_json).collect()),
+        DbValue::Set(items) => Value::Array(items.into_iter().map(surreal_to_json).collect()),
+        DbValue::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(key, val)| (key, surreal_to_json(val)))
+                .collect(),
+        ),
+        other => other.into_json_value(),
+    }
+}
+
 pub fn window_to_json(window: &BTreeMap<u32, Vec<EleOperationData>>, detail: bool) -> Value {
     let mut out = serde_json::Map::new();
     for (sesno, ops) in window {

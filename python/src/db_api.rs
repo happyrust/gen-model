@@ -100,9 +100,30 @@ pub(crate) fn mdb_snapshot_epoch_and_vector() -> (u64, Vec<serde_json::Value>) {
     (epoch, session_vector)
 }
 
-/// refno 输入宽容两种形态：`a/b`（web 形态）与 `a_b`（record id 形态）。
+/// 仅识别数字双段的业务键，区分字符串键、数值键和复合键。
+pub(crate) fn is_refno_key(key: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    key.split_once('_')
+        .is_some_and(|(a, b)| digits(a) && digits(b))
+}
+
+pub(crate) fn clean_refno_text(raw: &str) -> String {
+    let key = raw
+        .trim()
+        .trim_start_matches('=')
+        .trim_start_matches("pe:")
+        .trim_start_matches('=');
+    // 同时接受 SurrealDB 4 输出的反引号和 SurrealQL 的尖括号。
+    key.strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .or_else(|| key.strip_prefix('⟨')?.strip_suffix('⟩'))
+        .filter(|s| is_refno_key(s))
+        .unwrap_or(key)
+        .to_owned()
+}
+
 pub(crate) fn normalize_refno(refno: &str) -> String {
-    refno.trim().trim_start_matches('=').replace('/', "_")
+    clean_refno_text(refno).replace('/', "_")
 }
 
 /// 跑一条只读 SQL，取第 0 条语句的干净 JSON。
@@ -118,10 +139,10 @@ pub(crate) async fn take_json(
         .await?
         .check()
         .map_err(|error| anyhow::anyhow!("查询失败: {error}"))?;
-    let value: surrealdb::Value = response
+    let value: surrealdb::types::Value = response
         .take(0usize)
         .map_err(|error| anyhow::anyhow!("解码查询结果失败: {error}"))?;
-    Ok(value.into_inner().into_json())
+    Ok(crate::convert::surreal_to_json(value))
 }
 
 /// 名字精确匹配的元素 refno 列表（`dbnum` 限定库；名字只保证库内唯一，跨库同名常见）。
@@ -179,7 +200,7 @@ pub fn child_of(
                 take_json(
                     format!(
                         "SELECT VALUE record::id(id) FROM pe \
-                         WHERE owner = type::thing('pe', $owner) AND noun = $noun AND deleted = false{};",
+                         WHERE owner = type::record('pe', $owner) AND noun = $noun AND deleted = false{};",
                         dbnum
                             .map(|dbnum| format!(" AND dbnum = {dbnum}"))
                             .unwrap_or_default()
@@ -201,7 +222,7 @@ pub fn pe(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
     let value = py
         .detach(|| {
             runtime().block_on(take_json(
-                "SELECT * FROM type::thing('pe', $refno);".into(),
+                "SELECT * FROM type::record('pe', $refno);".into(),
                 vec![("refno", json!(refno))],
             ))
         })
@@ -223,7 +244,7 @@ pub fn members(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
         .detach(|| {
             runtime().block_on(take_json(
                 "SELECT record::id(id) AS refno, noun, name, sesno \
-                 FROM pe WHERE owner = type::thing('pe', $refno) AND deleted = false;"
+                 FROM pe WHERE owner = type::record('pe', $refno) AND deleted = false;"
                     .into(),
                 vec![("refno", json!(refno))],
             ))
@@ -245,7 +266,8 @@ pub fn owner_chain(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
                 for _ in 0..64 {
                     let rows = take_json(
                         "SELECT record::id(id) AS refno, noun, name, \
-                         record::id(owner) AS owner FROM type::thing('pe', $refno);"
+                         IF owner != NONE AND owner != NULL { record::id(owner) } ELSE { NONE } \
+                         AS owner FROM type::record('pe', $refno);"
                             .into(),
                         vec![("refno", json!(current))],
                     )
@@ -315,7 +337,7 @@ pub fn inst(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
                 //    夹具那种直接 RELATE 出来的数据都靠这条兜住。
                 let own = take_json(
                     "SELECT * FROM array::flatten(\
-                       SELECT VALUE ->inst_relate FROM [type::thing('pe', $refno)]) \
+                       SELECT VALUE ->inst_relate FROM [type::record('pe', $refno)]) \
                      FETCH aabb, world_trans;"
                         .into(),
                     vec![("refno", json!(normalized))],

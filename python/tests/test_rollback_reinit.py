@@ -10,9 +10,9 @@
   把 `1..applied` 永远漏掉）；
 - **身份歧义**（类型变更）：照旧阻断，绝不自动清库。
 
-跑在 conftest 自起的一次性内存 SurrealDB @8071（房间增量档同款），不碰
+跑在 conftest 自起的临时 SurrealKV 实例，不碰
 8009 / 8019 / 9099。靶库是 testbed 副本里最小的设计库 7998（本模块会对它做
-真实的基线 / 清空 / 重建，session 结束内存库整体丢弃，零残留）。
+真实的基线 / 清空 / 重建，session 结束临时库整体丢弃，零残留）。
 
 引导成本：模块级 fixture 先跑一遍 `execute_manual()` 让 bootstrap 范围解析出
 SYS meta（MDB /ALL 由此可解），再按子集把 7998 建成基线——只付一次。
@@ -29,8 +29,8 @@ DBNUM = 7998
 # Ref0 段的保留高位 idx，真实工程不会用到；整库清空按 Ref0 区间删，正好把它们
 # 一并收走——这就是「全删而不是只删高于文件水位」的证据面。
 REF0 = 16190
-SURVIVOR = f"pe:{REF0}_999999901"
-GHOST = f"pe:{REF0}_999999902"
+SURVIVOR = f"pe:`{REF0}_999999901`"
+GHOST = f"pe:`{REF0}_999999902`"
 
 
 def _pe_count(binding) -> int:

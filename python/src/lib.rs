@@ -125,10 +125,9 @@ fn query(py: Python<'_>, sql: String, binds: Option<Bound<'_, PyAny>>) -> PyResu
                 let statements = response.num_statements();
                 let mut out = Vec::with_capacity(statements);
                 for index in 0..statements {
-                    match response.take::<surrealdb::Value>(index) {
-                        // into_inner → 核心 sql::Value，into_json 给干净 JSON
-                        //（Thing 等类型转简单形态，而不是 SDK 包装的 tagged 枚举）。
-                        Ok(value) => out.push(value.into_inner().into_json()),
+                    match response.take::<surrealdb::types::Value>(index) {
+                        // Python 端继续接收普通 JSON。
+                        Ok(value) => out.push(convert::surreal_to_json(value)),
                         Err(error) => out.push(serde_json::json!({
                             "error": error.to_string(),
                         })),

@@ -2,7 +2,7 @@
 """Python 绑定测试沙箱的全链路冒烟：解析 → 基线 → 生成 → 导出 → 房间/收尾。
 
 一切都发生在沙箱自己的资源上——项目副本（testbed/projects）、8019 专用
-SurrealDB（testbed/.surreal/pytest-ams）、项目副本里的单实例锁——与 8009
+SurrealDB（testbed/.surreal/pytest-ams-v4）、项目副本里的单实例锁——与 8009
 正式库和 9099 在跑服务零接触，**不用停任何服务**就能测执行层。
 
 用法（在 python/ 目录）：
@@ -23,15 +23,21 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 from pathlib import Path
+
+if __package__:
+    from . import _surreal4
+else:
+    import _surreal4
 
 sys.stdout.reconfigure(encoding="utf-8")
 
 TESTBED = Path(__file__).resolve().parent
 REPO_ROOT = TESTBED.parents[1]
 CONFIG = TESTBED / "DbOption-pytest"
-SURREAL_ADDR = ("127.0.0.1", 8019)
+SURREAL_ADDR = (_surreal4.LOOPBACK, 8019)
 
 failures: list[str] = []
 
@@ -48,7 +54,7 @@ def brief(value, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def main() -> int:
+def main(directory: Path) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dbnum", type=int, default=7997, help="目标 DESI 库号")
     parser.add_argument("--name", default="/-RX-CUP-001FA",
@@ -67,9 +73,20 @@ def main() -> int:
 
     # 必须在加载 aios_db 之前抬高 Rust 线程栈，否则 full_init 可能在深递归上溢出。
     os.environ.setdefault("RUST_MIN_STACK", "16777216")
+    config = CONFIG
+    if not args.parse_only:
+        user = os.environ.get("SURREAL_USER")
+        password = os.environ.get("SURREAL_PASS")
+        if not user or not password:
+            parser.error("请设置测试库的 SURREAL_USER 和 SURREAL_PASS")
+        os.environ["AIOS_STORE_MODE"] = "surrealkv"
+        config = _surreal4.write_config(
+            directory, CONFIG, v_ip=SURREAL_ADDR[0], v_port=SURREAL_ADDR[1],
+            v_user=user, v_password=password,
+        )
     import aios_db
 
-    aios_db.set_config(str(CONFIG))
+    aios_db.set_config(str(config))
 
     # ── 1. 解析层（不连库） ──────────────────────────────────────────────────
     print(f"\n== 解析层：{db_file.name}（项目副本） ==")
@@ -171,4 +188,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    with tempfile.TemporaryDirectory(prefix="aios-testbed-") as directory:
+        raise SystemExit(main(Path(directory)))
