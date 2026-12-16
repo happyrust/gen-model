@@ -17,9 +17,10 @@ use serde::Serialize;
 use crate::model_domain::generation_root::{is_coarse_hierarchy_noun, is_delivery_unit_noun};
 use crate::spatial::discipline::Lineage;
 use crate::spatial::query::{
-    BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Filtered, Hit,
-    MAX_RADIUS_MM, RawSpatialQuery, Scan, SortBy, SpatialQueryParams, filter_candidates,
-    keyword_matches, measure_box_in_range, parse_f32, response_warnings, sort_hits,
+    BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Hit,
+    MAX_RADIUS_MM, RawSpatialQuery, Scan, SortBy, SpatialQueryParams, filter_hits,
+    Revision, box_key, keyword_matches, match_revision, measure_box_in_range, parse_f32,
+    response_warnings, sort_hits,
 };
 use crate::spatial::rooms::{RoomScope, RoomStatusJson};
 use crate::spatial::state::SpatialTreeState;
@@ -391,6 +392,8 @@ pub struct TreeRoom {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeResponse {
+    pub match_revision: String,
+    pub tree_revision: String,
     pub center: CenterJson,
     pub radius: f32,
     pub shape: &'static str,
@@ -539,16 +542,16 @@ pub fn draft_tree(
     } else {
         HashSet::new()
     };
-    let Filtered { mut hits, .. } = filter_candidates(
+    let mut params = params.clone();
+    params.dedup_refno = true;
+    let mut hits = filter_hits(
         scan.candidates,
-        params,
+        &params,
         &scan.center,
         attrs,
         params.rooms.as_ref().map(|_| scope),
     );
     sort_hits(&mut hits, SortBy::Distance);
-    let mut seen = HashSet::new();
-    hits.retain(|hit| seen.insert(hit.refno));
 
     let room_count = scope.rooms.len();
     let all_rooms: Vec<usize> = (0..room_count).collect();
@@ -589,7 +592,7 @@ pub fn draft_tree(
         center: scan.center,
         candidate_count,
         truncated_candidates: scan.truncated_candidates,
-        params: params.clone(),
+        params,
         options: options.clone(),
         hits,
         candidate_refnos,
@@ -827,6 +830,11 @@ impl TreeDraft {
             leaf_count,
             per_room,
         } = self;
+        let match_revision = match_revision(&params, &center, &hits, truncated_candidates);
+        let mut revision = Revision::new(b"spatial-tree-v1");
+        revision.add((
+            &match_revision, &scope.definition_version, unit_types, tubes_on, tubes_on && supplement.truncated,
+        ));
         let total_count = hits.len();
         let room_count = scope.rooms.len();
         let inline_all = leaf_count <= options.leaf_cap
@@ -878,26 +886,41 @@ impl TreeDraft {
         let mut rooms_out = Vec::with_capacity(room_count);
         for room_index in order {
             let room_ref = &scope.rooms[room_index];
+            if params.rooms.is_none() && per_room[room_index].is_empty() {
+                continue;
+            }
+            let name = RefU64::from_str(&room_ref.refno).ok().and_then(|refno| attrs.name_of(refno));
+            revision.add((&room_ref.refno, &room_ref.room_num, &name, per_room[room_index].len()));
             let mut specs_out = Vec::new();
             let mut room_total = 0usize;
             let mut room_tubes = 0usize;
             for (spec_value, acc) in &per_room[room_index] {
+                revision.add((spec_value, acc.units.len(), acc.others.len()));
                 let mut unit_types_out = acc
                     .units
                     .iter()
                     .map(|(noun, units)| {
+                        revision.add((noun, units.len()));
                         let mut units_out = units
                             .iter()
                             .map(|(refno, unit)| {
+                                // members 是命中版本中稳定的全量下标，选择器只控制响应内联。
+                                let name = unit.root.as_ref().map(|root| &root.name).filter(|name| !name.is_empty());
+                                revision.add((refno.0, name, &unit.members, unit.tubes.len()));
+                                for index in &unit.tubes {
+                                    let hit = &tube_hits[*index];
+                                    let record = &hit.record;
+                                    revision.add((
+                                        record.bran.0, record.from.0, record.to.0, record.ordinal,
+                                        &hit.from_noun, &hit.to_noun, hit.distance, record.length,
+                                        box_key(&record.aabb), record.invalid, hit.rooms.len(),
+                                    ));
+                                }
                                 let selected = inline_for(&LeafSelector::Unit(*refno));
                                 TreeUnit {
                                     refno: refno.to_string(),
                                     noun: noun.clone(),
-                                    name: unit
-                                        .root
-                                        .as_ref()
-                                        .map(|root| root.name.clone())
-                                        .filter(|name| !name.is_empty()),
+                                    name: name.cloned(),
                                     count: unit.members.len(),
                                     tube_count: tubes_on.then_some(unit.tubes.len()),
                                     min_distance: unit
@@ -939,6 +962,7 @@ impl TreeDraft {
                     .others
                     .iter()
                     .map(|(noun, members)| {
+                        revision.add((noun, members));
                         let selected = inline_all || inline_for(&LeafSelector::OtherNoun(noun.clone()));
                         TreeOtherNoun {
                             noun: noun.clone(),
@@ -970,15 +994,10 @@ impl TreeDraft {
                     others: TreeOthers { count: others_count, by_noun, },
                 });
             }
-            if params.rooms.is_none() && room_total == 0 && room_tubes == 0 {
-                continue;
-            }
             rooms_out.push(TreeRoom {
                 refno: room_ref.refno.clone(),
                 room_num: room_ref.room_num.clone(),
-                name: RefU64::from_str(&room_ref.refno)
-                    .ok()
-                    .and_then(|refno| attrs.name_of(refno)),
+                name,
                 count: room_total,
                 tube_count: tubes_on.then_some(room_tubes),
                 specs: specs_out,
@@ -1017,6 +1036,8 @@ impl TreeDraft {
             room_status.matched = total_count;
         }
         TreeResponse {
+            match_revision,
+            tree_revision: revision.finish(),
             center: CenterJson::from(&center),
             radius: params.radius,
             shape: params.shape.as_str(),
@@ -1651,6 +1672,9 @@ mod tests {
         let mut tubes = supplement();
         tubes.by_root.get_mut(&refno(10)).unwrap()[0].length += 1.0;
         assert_ne!(base, fetch(None, &scope, &attrs, tubes));
+        let mut refreshed = scope.clone();
+        refreshed.definition_version = Some("new-room-definition".into());
+        assert_ne!(base, fetch(None, &refreshed, &attrs, supplement()));
         let mut moved = scope.clone();
         moved.member_rooms.insert(refno(1), vec![1]);
         assert_ne!(base, fetch(None, &moved, &attrs, supplement()));
@@ -1677,6 +1701,8 @@ mod tests {
             let mut total = 0;
             for n in 1..=pages {
                 let partial = fetch(n, cap);
+                assert_eq!(partial.match_revision, full.match_revision);
+                assert_eq!(partial.tree_revision, full.tree_revision);
                 assert_eq!(partial.total_count, full.total_count);
                 assert_eq!(partial.total_tube_count, full.total_tube_count);
                 assert_eq!(partial.inlined, Some(format!("leaf_page:{n}")));
@@ -1855,6 +1881,43 @@ mod tests {
         assert_eq!(excluded.total_tube_count, Some(2), "BRAN 11 的 f / g 照列");
         let included = run(&query("true"));
         assert_eq!(included.total_tube_count, Some(2 + 4), "include_self=true 才连它自己的直段一起列");
+    }
+
+    #[test]
+    fn room_path_and_equivalent_explicit_queries_share_revisions() {
+        use crate::spatial::query::{assemble_nearby, assemble_nearby_refnos};
+        let room = refno(51);
+        let path = room_tree_params(room, &RawSpatialQuery {
+            radius: Some("25".into()), ..Default::default()
+        }).unwrap();
+        let query = SpatialQueryParams::parse(&RawSpatialQuery {
+            refno: Some(RefnoEnum::from(room).to_pdms_str()),
+            rooms: Some(room.to_string()),
+            radius: Some("25.0".into()),
+            shape: Some("CUBE".into()),
+            dedup_refno: Some("true".into()),
+            ..Default::default()
+        }).unwrap();
+        let tree = AccelerationTree::load(vec![
+            entry(51, "FRMW", [0.0; 3], [1.0; 3]),
+            entry(1, "VALV", [2.0; 3], [3.0; 3]),
+        ]);
+        let scope = room_scope_with_member_rooms(
+            vec![RoomRef { refno: room.to_string(), room_num: "R1".into() }],
+            [(refno(1), vec![0])], 0,
+        );
+        let attrs = TableAttrs::default();
+        let scan = |params| scan_tree(&tree, SpatialTreeState::Ready, params, None, &ModelMemoryStore::default()).unwrap();
+        let fetch = |params| assemble_tree(scan(params), params, &attrs, &scope, &types(), &TreeOptions::default());
+        let by_path = fetch(&path);
+        let by_query = fetch(&query);
+        assert_eq!(by_path.total_count, 1);
+        assert_eq!(by_path.match_revision, by_query.match_revision);
+        assert_eq!(by_path.tree_revision, by_query.tree_revision);
+        let list = assemble_nearby(scan(&query), &query, &attrs, Some(&scope));
+        let ids = assemble_nearby_refnos(scan(&query), &query, &attrs, Some(&scope));
+        assert_eq!(list.match_revision, ids.match_revision);
+        assert_eq!(list.match_revision, Some(by_path.match_revision));
     }
 
     #[test]
