@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 协同页右上角的按钮（旧的 collabToolsHtml）：列表是「组网教程」「刷新」，向导是「返回 / 上一步」加「下一步」或「下发并激活」，
-// 下发进度是「返回工程列表」，组状态没有。「刷新」灰不灰按重画那一刻记下的忙标记（legacy-changes L11）。
+// 下发进度是「返回工程列表」，组状态有单独的操作栏。
 import { computed } from 'vue';
 import { validateCollabPlan } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
@@ -17,7 +17,7 @@ const btns = computed<Btn[]>(() => {
     const guideOpen = s.guideOpen == null ? (!s.projects.some((p: Loose) => p && p.group && p.group.buckets && p.group.buckets.length)) : !!s.guideOpen;
     return [
       { act: 'toggle-guide', label: guideOpen ? '收起组网教程' : '组网教程…', kind: 'btn-sm', off: false, tip: '5 步快速学会异地协同组网' },
-      { act: 'refresh', label: '刷新', kind: 'btn-sm', off: collab.painted.fleetBusy, tip: '' }
+      { act: 'refresh', label: s.fleetBusy ? '刷新中…' : '刷新', kind: 'btn-sm', off: s.fleetBusy, tip: '' }
     ];
   }
   if (s.stage === 'progress') return [{ act: 'back-list', label: '返回工程列表', kind: 'btn-sm', off: s.busy, tip: s.busy ? '下发还没结束' : '' }];

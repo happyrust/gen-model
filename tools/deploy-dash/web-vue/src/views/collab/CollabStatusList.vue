@@ -27,11 +27,11 @@ const rows = computed(() => {
       site: m.site || '',
       loc: m.location || '',
       dbs: (m.location_dbs || []).join(' '),
-      relay: relayWordAt(st),
+      relay: entry.site ? relayWordAt(st) : { cls: 'warn', text: '未找到站点' },
       pub: collabConnWord(st && st.publisher).text as string,
       sub: collabConnWord(st && st.subscriber).text as string,
       lag: collabLagText(entry.snap && entry.snap.peers) as string,
-      deadN,
+      deadN: st?.inbox?.dead != null || deadN ? deadN : null,
       preview: collabPreviewWord(s.doctor, entry),
       open: s.memberOpen === entry.key
     };
@@ -42,17 +42,32 @@ const rows = computed(() => {
 <template>
   <p v-if="!entries.length" class="empty-cell">这组还没有成员。</p>
   <template v-else>
-    <div class="table-scroll">
+    <div class="table-scroll ct-member-table">
       <table class="data-table">
-        <thead><tr><th>站点 / location</th><th>自有库</th><th>中继 / 连接</th><th>对端滞后</th><th>死信</th><th>预检</th><th></th></tr></thead>
+        <thead><tr><th>站点 / location</th><th>自有库</th><th>中继 / 连接</th><th class="num">对端滞后</th><th class="num">死信</th><th>预检</th><th aria-label="成员详情"></th></tr></thead>
         <tbody>
-          <template v-for="r in rows" :key="r.key">
-            <tr class="ct-row" :data-member="r.key" data-collab-act="member-open"><td>{{ r.where }}{{ r.site ? ' · ' + r.site : '' }}<div class="ct-member-loc">{{ r.loc }}</div></td><td class="cell-mono">{{ r.dbs || '只收不发' }}</td><td><CollabPill :tone="r.relay.cls" :text="r.relay.text" /><div class="card-note">发 {{ r.pub }} · 订 {{ r.sub }}</div></td><td class="num">{{ r.lag }}</td><td class="num"><CollabPill v-if="r.deadN" tone="bad" :text="String(r.deadN)" /><template v-else>0</template></td><td><CollabPill :tone="r.preview.cls" :text="r.preview.text" /></td><td><button type="button" class="icon-btn sm" data-collab-act="member-open" :data-member="r.key" :aria-label="r.open ? '收起' : '展开'"><span class="ct-chev" :class="{ 'ct-chev-on': r.open }"><AppIcon name="down" /></span></button></td></tr>
-            <tr v-if="r.open" class="ct-expand" :data-member="r.key"><td colspan="7"><CollabExpand :entry="r.entry" /></td></tr>
+          <template v-for="(r, i) in rows" :key="r.key">
+            <tr class="ct-row" :class="{ 'ct-selected': r.open }" :data-member="r.key" data-collab-act="member-open">
+              <td><b>{{ r.where }}{{ r.site ? ' · ' + r.site : '' }}</b><div class="ct-member-loc">{{ r.loc }}</div></td>
+              <td data-label="自有库" class="cell-mono">{{ r.dbs || '只收不发' }}</td>
+              <td data-label="中继"><CollabPill :tone="r.relay.cls" :text="r.relay.text" /><div class="card-note">发 {{ r.pub }} · 订 {{ r.sub }}</div></td>
+              <td data-label="对端滞后" class="num">{{ r.lag }}</td>
+              <td data-label="死信" class="num"><CollabPill v-if="r.deadN" tone="bad" :text="String(r.deadN)" /><template v-else>{{ r.deadN ?? '—' }}</template></td>
+              <td data-label="预检"><CollabPill :tone="r.preview.cls" :text="r.preview.text" /></td>
+              <td>
+                <button type="button" class="icon-btn sm" data-collab-act="member-open" :data-member="r.key"
+                  :aria-label="(r.open ? '收起' : '展开') + (r.loc || r.site) + ' 的详情'" :aria-expanded="r.open" :aria-controls="r.open ? 'ct-member-' + i : undefined">
+                  <span class="ct-chev" :class="{ 'ct-chev-on': r.open }"><AppIcon name="down" /></span>
+                </button>
+              </td>
+            </tr>
+            <tr v-if="r.open" :id="'ct-member-' + i" class="ct-expand" :data-member="r.key">
+              <td colspan="7"><CollabExpand v-if="r.entry.site" :entry="r.entry" /><p v-else class="card-note">请先重新连接该站点，返回工程列表刷新。</p></td>
+            </tr>
           </template>
         </tbody>
       </table>
     </div>
-    <p class="card-note ct-foot-note">滞后是我的自有库水位减去对方已收到的水位。只收不发的成员没有出站下载。</p>
+    <p class="card-note ct-foot-note">对端滞后显示滞后库数 / 最大会话差。展开成员可预检或查看同步记录。</p>
   </template>
 </template>

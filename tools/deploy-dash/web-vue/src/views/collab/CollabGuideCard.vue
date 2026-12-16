@@ -33,8 +33,8 @@ const g = computed(() => {
 
 <template>
   <section v-if="g" class="ct-card ct-guide-card" data-collab-guide>
-    <div class="ct-card-head"><div class="ct-top-left"><h3 class="ct-card-title">快速组网教学向导（5 步上手异地协同）</h3><CollabPill :tone="g.badgeTone" :text="g.cur.badge" /></div><button type="button" class="btn-sm" data-collab-act="toggle-guide">收起教程</button></div>
-    <div class="ct-guide-tabs"><button v-for="t in g.tabs" :key="t.index" type="button" class="ct-guide-tab" :class="{ 'ct-guide-tab-on': t.cur }" data-collab-act="guide-step" :data-step="t.index"><span class="ct-guide-num">{{ t.index + 1 }}</span>{{ t.text }}</button></div>
+    <div class="ct-card-head"><div class="ct-top-left"><h3 class="ct-card-title">组网教程</h3><CollabPill :tone="g.badgeTone" :text="g.cur.badge" /></div><button type="button" class="btn-sm" data-collab-act="toggle-guide">收起教程</button></div>
+    <div class="ct-guide-tabs"><button v-for="t in g.tabs" :key="t.index" type="button" class="ct-guide-tab" :class="{ 'ct-guide-tab-on': t.cur }" data-collab-act="guide-step" :data-step="t.index" :aria-current="t.cur ? 'step' : undefined"><span class="ct-guide-num">{{ t.index + 1 }}</span>{{ t.text }}</button></div>
     <div class="ct-guide-body">
       <div class="ct-guide-left">
         <div class="ct-guide-title">{{ g.cur.title }}</div>

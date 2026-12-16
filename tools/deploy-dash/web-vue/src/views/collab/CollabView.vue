@@ -5,7 +5,7 @@
 // 点击和输入照旧在整页上委托（旧的 collabBoot）：按钮带 data-collab-act，灰着的（aria-disabled="true"）不理，
 // 其余把按钮和外层的 data-* 交给 collabStore.onAct；库勾选框交给 onDb，其余带 data-collab-field 的交给 onField。
 // 输入框的值以页面上的为准（契约 C10）：挂上去时把读写函数登记给 collabStore，它要用时现读。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { collabShellKey } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabDom } from '../../stores/collabStore';
 import { useUiStore } from '../../stores/uiStore';
@@ -29,8 +29,16 @@ const shell = computed(() => {
   };
 });
 
+// 从较长的列表进入组状态或切换向导步骤时，让新页标题和操作栏保持可见。轮询不改变阶段。
+watch(() => shell.value.stage, () => {
+  const panel = bodyEl.value?.parentElement;
+  if (ui.curView !== 'collab' || !panel) return;
+  panel.focus({ preventScroll: true });
+  panel.scrollIntoView?.({ block: 'start' });
+}, { flush: 'post' });
+
 // ---- 委托（旧的 collabBoot 里的三个监听） ----
-function onClick(e: MouseEvent): void {
+function onClick(e: Event): void {
   const t = e.target as Element | null;
   const btn = t && t.closest ? t.closest('[data-collab-act]') : null;
   if (!btn || btn.getAttribute('aria-disabled') === 'true') return;
@@ -49,6 +57,11 @@ function onClick(e: MouseEvent): void {
     edgeKey: own('data-edge-key'),
     nodeKey: own('data-node-key')
   });
+}
+function onKeydown(e: KeyboardEvent): void {
+  if ((e.key !== 'Enter' && e.key !== ' ') || !(e.target as Element)?.matches('[data-collab-act="topo-edge"]')) return;
+  e.preventDefault();
+  if (!e.repeat) onClick(e);
 }
 function onInput(e: Event): void {
   const el = e.target as HTMLInputElement | null;
@@ -103,7 +116,7 @@ onBeforeUnmount(() => collab.bindCollabDom(null));
 </script>
 
 <template>
-  <section id="view-collab" class="panel-card" :class="{ hidden: ui.curView !== 'collab', 'ct-status-on': shell.stage === 'status' }" aria-label="异地协同" @click="onClick" @input="onInput" @change="onInput">
+  <section id="view-collab" tabindex="-1" class="panel-card" :class="{ hidden: ui.curView !== 'collab', 'ct-status-on': shell.stage === 'status' }" aria-label="异地协同" @click="onClick" @keydown="onKeydown" @input="onInput" @change="onInput">
     <div class="card-head">
       <div class="card-head-left">
         <h2 class="card-title">异地协同</h2>

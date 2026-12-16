@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { liveEvents } from '../../src/domain/collabLive.js';
-import { collabMemberKey } from '../../src/domain/collabPlan.js';
+import { liveEvents, liveMerge } from '../../src/domain/collabLive.js';
+import { collabExecStep, collabMemberKey, collabRetryPlan, planSteps } from '../../src/domain/collabPlan.js';
 import { useCollabStore, type CollabDom, type CollabOpForm } from '../../src/stores/collabStore';
 import { COLLAB_VIEW_KEY } from '../../src/stores/storageKeys';
 import { useUiStore } from '../../src/stores/uiStore';
@@ -175,13 +175,15 @@ describe('列表：各台服务器上的同工程站点', () => {
     expect(c.tabVisible).toBe(true);
     expect(c.summaryText()).toBe('按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。');
   });
-  it('刷新做完以后「刷新」按钮照旧灰到下一次重画（重画时还标着忙，和旧页面一样，legacy-changes L11）', async () => {
+  it('刷新只在请求进行中标忙，重复点击复用本轮读取', async () => {
     const { c, ui } = setup();
     ui.curView = 'collab';
+    const pending = c.refreshFleet();
+    expect(c.s.fleetBusy).toBe(true);
     await c.refreshFleet();
-    expect(c.s.fleetBusy + '|' + c.painted.fleetBusy).toBe('false|true');
-    c.render();
-    expect(c.painted.fleetBusy).toBe(false);
+    await pending;
+    expect(c.s.fleetBusy).toBe(false);
+    expect(readsOf('本机').filter(path => path === '/v1/info')).toHaveLength(1);
   });
   it('一台都没有 collab.v1：页签藏起来，正在看协同页就回总览', async () => {
     const { c, ui } = setup();
@@ -381,15 +383,15 @@ describe('组状态与拓扑实况', () => {
   });
   it('拓扑视图下每 2 秒只读实况（不读状态和对端）；全量刷新在途时让路；列表视图不读', async () => {
     const { c } = await toStatus();
+    c.s.snap.at = 123;
     c.setView('topo');
     expect(localStorage.getItem(COLLAB_VIEW_KEY)).toBe('topo');
     seen = [];
     c.liveTick();
     await flush();
-    // 和旧页面一样（legacy-changes L10）：成员是列表里找到的站点，没有 location，按 location 找上一轮的行都找到第一行，
-    // 所以二号机也沿用本机那一行：当作降级改读收件箱，状态也是本机的
-    expect(seen.map((x) => x.who + ' ' + x.path)).toEqual(['本机 /v1/collab/inbox?limit=15', OTHER + ' /v1/sites/PLANT-B/collab/inbox?limit=15']);
-    expect(c.s.snap.rows.map((r: { status: { location: string } }) => r.status.location)).toEqual(['site-a', 'site-a']);
+    expect(seen.map((x) => x.who + ' ' + x.path)).toEqual(['本机 /v1/collab/inbox?limit=15', OTHER + ' /v1/sites/PLANT-B/collab/activity?recent=20']);
+    expect(c.s.snap.rows.map((r: { status: { location: string } }) => r.status.location)).toEqual(['site-a', 'site-b']);
+    expect(c.s.snap.at).toBe(123);
     c.s.statusInFlight = true;
     seen = [];
     c.liveTick();
@@ -415,6 +417,121 @@ describe('组状态与拓扑实况', () => {
     release();
     await flush();
     expect(c.s.stage + '|' + c.s.snap + '|' + c.s.statusInFlight).toBe('list|null|false');
+  });
+  it('缺失一个成员时不会借用本机站点，保留可达成员的只读预检，拒绝组写入', async () => {
+    override = x => x.who === OTHER && x.path === '/v1/sites' ? { sites: [] } : undefined;
+    const { c } = await toStatus();
+    expect(c.groupIssue(c.openBucket().project)).toContain('site-b');
+    expect(readsOf('本机').filter(p => p.endsWith('/collab/status'))).toHaveLength(1);
+    expect(c.s.snap.rows[1].status).toBeUndefined();
+    expect(c.statusPlan()).toBeNull();
+    seen = [];
+    await c.toggleDoctor(KEY_B);
+    c.openHistory(KEY_B);
+    await c.retryInbox(KEY_B, ['missing']);
+    await c.broadcast('push');
+    await c.onAct('edit');
+    await c.onAct('dissolve');
+    expect(c.s.stage).toBe('status');
+    expect(c.s.history).toBeNull();
+    expect(c.s.opKind).toBe('');
+    expect(seen).toEqual([]);
+    await c.toggleDoctor(KEY_A);
+    expect(readsOf('本机')).toEqual(['/v1/collab/doctor']);
+  });
+  it('编辑时保留已入组但后端异常的成员，不会悄悄移除它的自有库', async () => {
+    const { c } = await toStatus();
+    c.openBucket().project.sites[1].backend = 'down';
+    await c.onAct('edit');
+    expect(c.s.draft.members[1]).toMatchObject({ picked: true, locked: true, location_dbs: [1112] });
+  });
+  it('实况较慢时不叠加轮询，暂停后的全量状态刷新也不改动实况', async () => {
+    const { c } = await toStatus();
+    c.setView('topo');
+    let release = () => {};
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    override = async x => {
+      if (x.path.includes('/activity?')) {
+        await wait;
+        return { location: 'site-b', queued: 5, published: [], landed: [] };
+      }
+    };
+    seen = [];
+    const pending = c.refreshLiveOnly();
+    c.liveTick();
+    c.liveTick();
+    await flush();
+    expect(seen.filter(x => x.path.includes('/activity?'))).toHaveLength(1);
+    await c.onAct('live-pause');
+    const saved = c.s.liveState;
+    release();
+    await pending;
+    seen = [];
+    await c.refreshStatus();
+    expect(seen.some(x => x.path.includes('/activity?'))).toBe(false);
+    expect(c.s.liveState).toBe(saved);
+    await c.onAct('live-pause');
+    await flush();
+    expect(c.s.liveState.summary.queued).toBe(5);
+  });
+  it('实况和收件箱同时失联时不沿用旧下载，保留连接状态，恢复后重新取数', async () => {
+    const { c } = await toStatus();
+    c.setView('topo');
+    const row = c.s.snap.rows[1];
+    row.status.inbox = { pending: 4 };
+    row.inbox = { items: [{ id: 'old', state: 'running', location: 'site-a', dbnum: 7997 }] };
+    override = x => {
+      if (x.who === OTHER && /collab\/(activity|inbox)\?/.test(x.path)) throw new Error('连接中断');
+    };
+    await c.refreshLiveOnly();
+    expect(c.s.liveState.nodeLive['site-b'].text).toBe('实况未知');
+    expect(c.s.liveState.summary.queued).toBe('—');
+    expect(c.s.liveState.edgeLive).not.toHaveProperty('dl:site-a->site-b');
+    expect(c.s.snap.rows[1].status).toBe(row.status);
+    expect(c.s.snap.rows[1].inbox).toBeNull();
+    override = x => x.who === OTHER && x.path.includes('/activity?') ? { queued: 2 } : undefined;
+    await c.refreshLiveOnly();
+    expect(c.s.liveState.summary.unavailable).toBe(false);
+    expect(c.s.liveState.summary.queued).toBe(2);
+  });
+  it('打开另一组时立即清空快照与实况，不让上一组的迟到响应写回', async () => {
+    const { c } = await toStatus();
+    let release = () => {};
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    override = async x => {
+      if (x.path.includes('/activity?')) {
+        await wait;
+        return { queued: 9 };
+      }
+    };
+    const old = c.refreshLiveOnly();
+    await flush();
+    override = () => undefined;
+    const next = structuredClone(c.openBucket().project);
+    next.key = 'next';
+    next.group.buckets[0].group_id = 'next';
+    next.group.buckets[0].latest.group_id = 'next';
+    c.s.projects.push(next);
+    c.goStatus(next);
+    expect(c.s.snap).toBeNull();
+    expect(c.s.liveState).toBeNull();
+    await flush();
+    release();
+    await old;
+    expect(c.s.liveState.summary.queued).toBe(0);
+    expect(c.openBucket().bucket.group_id).toBe('next');
+  });
+  it('预检乱序返回时保留最后查看的成员，组操作不会让预检一直等待', async () => {
+    const { c } = await toStatus();
+    let release = () => {};
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    override = async x => { if (x.path.endsWith('/doctor')) await wait; };
+    const first = c.toggleDoctor(KEY_A);
+    const last = c.toggleDoctor(KEY_B);
+    await c.broadcast('pull');
+    release();
+    await Promise.all([first, last]);
+    expect(c.s.doctor).toMatchObject({ key: KEY_B, loading: false, latency_ms: 12 });
   });
   it('问一台的预检：先标着在读，读回来展开在它那一行', async () => {
     const { c } = await toStatus();
@@ -534,6 +651,113 @@ describe('组上的操作和操作弹窗', () => {
     expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/config', 'POST /v1/sites/PLANT-B/collab/activate']);
     expect(c.hasSecrets()).toBe(true);
     expect(storageDump().includes(JSON.parse(seen.find((x) => x.path === '/v1/broker/accounts')!.body).password)).toBe(false);
+  });
+  it('轮换失败保留全部进度，单站重试只给失败站写配置和激活，不重写组定义', async () => {
+    const { c } = await toStatus();
+    override = req => {
+      if (req.who === OTHER && req.method === 'PUT' && req.path.endsWith('/config')) throw new Error('暂时无法写入');
+    };
+    await c.rotate(true);
+    expect(c.s.draft._plan.members.map(collabMemberKey)).toEqual([KEY_A, KEY_B]);
+    expect(c.s.result.members[KEY_B].ok).toBe(false);
+    override = () => undefined;
+    seen = [];
+    c.retryFrom('retry-member', KEY_B);
+    await flush();
+    expect(writesOf('本机')).toEqual([]);
+    expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/config', 'POST /v1/sites/PLANT-B/collab/activate']);
+    expect(c.s.result.ok).toBe(true);
+    expect(c.s.result.activated_at[KEY_A]).toBeTruthy();
+  });
+  it('同时两台失败，单站重试后仍保留另一台的失败状态，全部成功才确认连接', async () => {
+    const { c } = await toStatus();
+    override = req => {
+      if (req.path.endsWith('/activate')) throw new Error('激活失败');
+    };
+    await c.rotate(true);
+    expect(c.s.result.ok).toBe(false);
+    override = () => undefined;
+    seen = [];
+    c.retryFrom('retry-member', KEY_A);
+    await flush();
+    expect(c.s.result.ok).toBe(false);
+    expect(c.s.result.members[KEY_B].failedOp).toBe('activate');
+    expect(c.s.converge).toBeNull();
+    expect(writesOf('本机')).toEqual(['POST /v1/collab/activate']);
+    expect(writesOf(OTHER)).toEqual([]);
+    c.retryFrom('retry-member', KEY_B);
+    await flush();
+    expect(c.s.result.ok).toBe(true);
+    expect(c.s.converge.ok).toBe(true);
+    expect(c.s.result.steps.filter((step: { op: string }) => step.op === 'config')).toHaveLength(2);
+  });
+  it('编辑、加成员和轮换重试都沿用原计划的步骤', () => {
+    const members = GROUP.members.map((m, i) => ({ ...m, origin: m.server, existing: i === 0 }));
+    const retryOps = (mode: string, key: string, forceRotate: boolean, failedOp: string) => {
+      const plan = { mode, members, secrets: {}, forceRotate };
+      const retry = collabRetryPlan(plan, { members: { [key]: { ok: false, failedOp } } }, key);
+      return planSteps(retry).filter(step => step.phase === 'member').map(step => step.op);
+    };
+    expect(retryOps('edit', KEY_A, true, 'config')).toEqual(['config', 'group', 'activate']);
+    expect(retryOps('add', KEY_A, false, 'group')).toEqual(['group']);
+    expect(retryOps('add', KEY_B, false, 'group')).toEqual(['group', 'test-broker', 'activate']);
+    expect(retryOps('rotate', KEY_B, false, 'activate')).toEqual(['activate']);
+  });
+  it('重试组定义只跳过相同结果，在冲突、删除或解析失败时停止写入', async () => {
+    const member = { ...GROUP.members[1], origin: OTHER, groupRev: GROUP.rev - 1 };
+    const plan = { mode: 'retry', plannedRev: GROUP.rev, groupDoc: GROUP, members: [member] };
+    const step = { phase: 'member', op: 'group', member: KEY_B };
+    for (const actual of [
+      { group: { ...GROUP, members: GROUP.members.slice(1) } },
+      { group: { ...GROUP, rev: GROUP.rev + 1 } },
+      { group: { ...GROUP, group_id: 'other', rev: 1 } },
+      { group: { ...GROUP, project_code: 'other', rev: 1 } },
+      { group: { ...GROUP, rev: 0 } },
+      { group: null, parse_error: 'invalid' },
+      { group: null }
+    ]) {
+      const call = vi.fn(async () => actual);
+      await expect(collabExecStep(step, plan, {}, call)).rejects.toThrow(/组定义/);
+      expect(call).toHaveBeenCalledTimes(1);
+    }
+    const same = vi.fn(async () => ({ group: { ...GROUP, members: GROUP.members.slice().reverse() } }));
+    await collabExecStep(step, plan, {}, same);
+    expect(same).toHaveBeenCalledTimes(1);
+    const older = vi.fn(async () => ({ group: { ...GROUP, rev: 1 } }));
+    await collabExecStep(step, plan, {}, older);
+    expect(older).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'PUT', body: expect.objectContaining({ expect_rev: 1 }) }));
+    const create = vi.fn(async () => ({ group: null }));
+    await collabExecStep(step, { ...plan, members: [{ ...member, groupRev: null }] }, {}, create);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+  it('只覆盖用户确认的旧版组定义，携带该站原始版本号', async () => {
+    const { c, ui } = await toStatus();
+    override = req => req.method === 'GET' && req.who === OTHER && req.path.endsWith('/group') ? { group: { ...GROUP, rev: 1 } } : undefined;
+    await c.refreshFleet();
+    ui.askConfirm = async () => false;
+    await c.cover();
+    expect(writesOf(OTHER)).toEqual([]);
+    ui.askConfirm = async o => !!o && typeof o === 'object' && !!o.body?.includes('site-b');
+    await c.cover();
+    expect(writesOf('本机')).toEqual([]);
+    expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/group']);
+    expect(JSON.parse(seen.find(req => req.method === 'PUT')!.body).expect_rev).toBe(1);
+  });
+  it('同版本内容冲突或找不到中继时禁止覆盖和改写组定义', async () => {
+    const { c } = await toStatus();
+    override = req => req.who === OTHER && req.path.endsWith('/group') ? { group: { ...GROUP, broker: { ...GROUP.broker, port: 2000 } } } : undefined;
+    await c.refreshFleet();
+    expect(c.groupIssue(c.openBucket().project)).toContain('相同版本');
+    expect(c.statusPlan()).toBeNull();
+    await c.cover();
+    override = req => req.path.endsWith('/group') ? { group: { ...GROUP, broker: {} } } : undefined;
+    await c.refreshFleet();
+    expect(c.groupIssue(c.openBucket().project)).toContain('未找到中继');
+    expect(c.statusPlan()).toBeNull();
+    seen = [];
+    await c.refreshStatus();
+    await c.rotate(true);
+    expect(seen.some(r => r.path.startsWith('/v1/broker/') || r.method !== 'GET')).toBe(false);
   });
   it('停止全组要先确认；启动全组发的是激活；做完提示并重读组状态', async () => {
     const { c, toasts, asked } = await toStatus();
@@ -736,6 +960,24 @@ describe('小文件四步合成重放', () => {
     const { c, scheduled } = replay();
     scheduled[0].fn();
     scheduled[1].fn();
+    expect(c.s.liveState.nodeLive['ding-scb'].percent).toBeNull();
+    expect(c.s.liveState.nodeLive['ding-scb'].text).toContain('回放');
     expect(c.s.liveState.edgeLive['dl:yi-scb->ding-scb'].liveState === 'downloading' && c.s.liveState.edgeLive['dl:yi-scb->ding-scb'].flowing === true).toBe(true);
+  });
+});
+
+describe('接收实况', () => {
+  it('仅有发布记录时不凭空显示下载，失联成员也不会被标成空闲', () => {
+    const now = Date.now();
+    const live = liveMerge(GROUP, [
+      { location: 'site-a', activity: { published: [{ dbnum: 7997, sesno_to: 12, at: new Date(now).toISOString() }] } },
+      { location: 'site-b', activityDegraded: true }
+    ], now, null);
+    expect(live.items[0].state).toBe('published');
+    expect(live.items[0].receivers[0].inFlight).toBe(false);
+    expect(live.edgeLive).not.toHaveProperty('dl:site-a->site-b');
+    expect(live.nodeLive['site-b'].text).toBe('实况未知');
+    expect(live.summary.note).toContain('site-b');
+    expect(live.summary.queued).toBe('—');
   });
 });

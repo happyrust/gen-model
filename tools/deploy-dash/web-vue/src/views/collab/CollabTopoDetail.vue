@@ -6,6 +6,7 @@ import { collabFmtBytes } from '../../domain/collabLive.js';
 import { relayWordAt } from '../../domain/collabHistory';
 import { collabConnWord, collabDeadCount, collabDeadItems, collabLagText, collabUsername } from '../../domain/collabPlan.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
+import CollabDoctor from './CollabDoctor.vue';
 import { collabBrokerFace } from './statusModel';
 
 type Loose = CollabData;
@@ -20,9 +21,9 @@ function edgeDetail(edge: Loose, entries: Loose[]): { title: string; text: strin
   for (let i = 0; i < entries.length; i++) {
     if (entries[i].member.location === edge.from) sender = entries[i];
   }
-  const title = edge.kind === 'mqtt' ? (edge.from + ' → broker') : (edge.from + ' → ' + edge.to);
+  const title = edge.from + ' → ' + edge.to;
   const dbs = edge.dbs && edge.dbs.length ? ('库 ' + edge.dbs.join(' ')) : '';
-  const addr = sender && sender.member.advertise_base ? ('下载地址 ' + sender.member.advertise_base) : '';
+  const addr = edge.kind === 'mqtt' ? edge.label : sender && sender.member.advertise_base ? ('下载地址 ' + sender.member.advertise_base) : '';
   const lagBit = edge.lagCount && !(edge.reason && edge.reason.indexOf('滞后') >= 0) ? ('滞后 ' + edge.lagCount + ' 个库') : '';
   let liveBit = '';
   if (edge.kind === 'download' && s.liveState && Array.isArray(s.liveState.items)) {
@@ -36,9 +37,9 @@ function edgeDetail(edge: Loose, entries: Loose[]): { title: string; text: strin
         if (!rec.inFlight && !it.active && rec.outcome !== 'dead' && rec.outcome !== 'retrying') continue;
         const sizeStr = collabFmtBytes(it.cba_bytes);
         const diffStr = it.diff ? ('变更 +' + it.diff.inserted + '/-' + it.diff.deleted + '/~' + it.diff.modified) : '';
-        const stStr = rec.inFlight
-          ? (rec.stage + (rec.percent != null ? (' ' + rec.percent + '%') : ''))
-          : (rec.outcome || '已落盘');
+        const stStr = rec.stage === 'publish' || rec.stage === 'broadcast' ? '等待接收确认'
+          : rec.inFlight ? (rec.stage === 'download' ? '下载中' : '落盘中') + (rec.percent != null ? ' ' + rec.percent + '%' : '')
+          : rec.outcome === 'dead' ? '死信' : rec.outcome === 'retrying' ? '待重试' : rec.outcome === 'skipped' ? '已跳过' : '已落盘';
         subBits.push([it.code, stStr, sizeStr, diffStr].filter(Boolean).join(' '));
       }
     }
@@ -49,7 +50,7 @@ function edgeDetail(edge: Loose, entries: Loose[]): { title: string; text: strin
   if (edge.kind === 'download') {
     acts.push({ act: 'push-loc', label: '让 ' + edge.from + ' 推送', kind: 'btn-sm', loc: edge.from });
     acts.push({ act: 'retry-selected', label: '重试死信', kind: 'primary btn-sm', off: !edge.deadCount });
-  } else if (sender) {
+  } else if (sender?.site) {
     acts.push({ act: 'doctor', label: '重新预检', kind: 'btn-sm', member: sender.key });
   }
   return { title, text, acts };
@@ -66,6 +67,7 @@ function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | 
   const deadN = collabDeadCount(entry);
   const dbs = (m.location_dbs || []).join(' ') || '只收不发';
   const text = [dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · ');
+  if (!entry.site) return { title: m.location, text: '未找到站点，请检查服务器连接，返回工程列表刷新。', acts: null };
   const acts: Act[] = [
     { act: 'push-loc', label: '让 ' + m.location + ' 推送', kind: 'btn-sm', loc: m.location },
     { act: 'retry-member-dead', label: '重试死信', kind: 'primary btn-sm', member: entry.key, off: !dead.length },
@@ -73,6 +75,7 @@ function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | 
     { act: 'history', label: '查看同步记录', kind: 'btn-sm', member: entry.key },
     { act: 'remove', label: '移出这个成员…', kind: 'danger btn-sm', member: entry.key }
   ];
+  if (!m.location_dbs?.length) acts.shift();
   return { title: m.location || '', text, acts };
 }
 
@@ -98,11 +101,16 @@ const d = computed<{ note: string } | { title: string; text: string; acts: Act[]
       return { title: 'broker', text: [face.a, face.b, '账号 ' + user].filter(Boolean).join(' · '), acts: null };
     }
     let entry: Loose = null;
-    for (let i = 0; i < props.entries.length; i++) if (props.entries[i].member.location === key) entry = props.entries[i];
+    for (let i = 0; i < props.entries.length; i++) if (props.entries[i].member.location === (key === 'member:broker' ? 'broker' : key)) entry = props.entries[i];
     if (!entry) return { note: '这个节点已经不在组里。' };
     return nodeDetail(entry);
   }
   return null;
+});
+const doctorHere = computed(() => {
+  void collab.paint;
+  const doc = collab.s.doctor;
+  return doc && d.value && 'acts' in d.value && d.value.acts?.some(a => a.act === 'doctor' && a.member === doc.key);
 });
 </script>
 
@@ -111,7 +119,8 @@ const d = computed<{ note: string } | { title: string; text: string; acts: Act[]
     <div v-if="'note' in d" class="ct-detail-text">{{ d.note }}</div>
     <template v-else>
       <div class="ct-detail-text"><b>{{ d.title }}</b> {{ d.text }}</div>
-      <div v-if="d.acts" class="ct-detail-acts"><button v-for="a in d.acts" :key="a.act" type="button" :class="a.kind" :data-collab-act="a.act" :data-loc="a.loc" :data-member="a.member" :aria-disabled="a.off ? 'true' : undefined">{{ a.label }}</button></div>
+      <div v-if="d.acts" class="ct-detail-acts"><button v-for="a in d.acts" :key="a.act" type="button" :class="a.kind" :data-collab-act="a.act" :data-loc="a.loc" :data-member="a.member" :aria-disabled="a.off || collab.s.busy || (!!collab.groupIssue(open.project) && !['doctor', 'history'].includes(a.act)) || undefined">{{ a.label }}</button></div>
+      <CollabDoctor v-if="doctorHere" />
     </template>
   </template>
 </template>
