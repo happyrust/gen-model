@@ -5,6 +5,7 @@ import { ref, watch } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { useJobsStore } from '../../stores/jobsStore';
 import { useUiStore } from '../../stores/uiStore';
+import DbMigrationReport from '../data/DbMigrationReport.vue';
 import DoctorReport from './DoctorReport.vue';
 import JobStateCell from './JobStateCell.vue';
 import UpgradeReport from './UpgradeReport.vue';
@@ -48,7 +49,7 @@ function onRow(id: string): void {
     </div>
     <div class="job-out">
       <div class="job-out-head"><span id="job-out-title">{{ jobs.jobOut.title }}</span></div>
-      <div id="job-out-view" ref="outEl" class="log-scroll" tabindex="0"><template v-if="jobs.jobOut.phase === 'none'">点一条任务，在这里看它的输出</template><div v-else-if="jobs.jobOut.phase === 'loading'" class="log-empty">正在读取…</div><div v-else-if="jobs.jobOut.phase === 'error'" class="log-empty bad">读不到任务 {{ jobs.jobOut.id }}：{{ jobs.jobOut.err }}</div><template v-else><div class="job-sum"><JobStateCell :job="jobs.jobOut.job" /><span>{{ jobs.jobOut.bits }}</span></div><div v-if="jobs.jobOut.msg" class="job-msg">{{ jobs.jobOut.msg }}</div><div v-if="jobs.jobOut.reasons" class="job-msg">{{ jobs.jobOut.reasons }}</div><DoctorReport v-if="jobs.jobOut.job.result && jobs.jobOut.job.result.doctor" :doctor="jobs.jobOut.job.result.doctor" /><UpgradeReport v-if="jobs.jobOut.job.result && jobs.jobOut.job.result.upgrade" :upgrade="jobs.jobOut.job.result.upgrade" /><div v-if="jobs.jobOut.preview" class="job-lines">{{ jobs.jobOut.preview }}</div><div v-if="jobs.jobOut.lines" class="job-lines">{{ jobs.jobOut.lines }}</div><div v-else-if="jobs.jobOut.none" class="job-none">{{ jobs.jobOut.none }}</div></template></div>
+      <div id="job-out-view" ref="outEl" class="log-scroll" tabindex="0"><template v-if="jobs.jobOut.phase === 'none'">点一条任务，在这里看它的输出</template><div v-else-if="jobs.jobOut.phase === 'loading'" class="log-empty">正在读取…</div><div v-else-if="jobs.jobOut.phase === 'error'" class="log-empty bad">读不到任务 {{ jobs.jobOut.id }}：{{ jobs.jobOut.err }}</div><template v-else><div class="job-sum"><JobStateCell :job="jobs.jobOut.job" /><span>{{ jobs.jobOut.bits }}</span></div><div v-if="jobs.jobOut.msg" class="job-msg">{{ jobs.jobOut.msg }}</div><div v-if="jobs.jobOut.reasons" class="job-msg">{{ jobs.jobOut.reasons }}</div><DbMigrationReport v-if="jobs.jobOut.job.migration" :report="jobs.jobOut.job.migration" /><DoctorReport v-if="jobs.jobOut.job.result && jobs.jobOut.job.result.doctor" :doctor="jobs.jobOut.job.result.doctor" /><UpgradeReport v-if="jobs.jobOut.job.result && jobs.jobOut.job.result.upgrade" :upgrade="jobs.jobOut.job.result.upgrade" /><div v-if="jobs.jobOut.preview" class="job-lines">{{ jobs.jobOut.preview }}</div><div v-if="jobs.jobOut.lines" class="job-lines">{{ jobs.jobOut.lines }}</div><div v-else-if="jobs.jobOut.none" class="job-none">{{ jobs.jobOut.none }}</div></template></div>
     </div>
   </section>
 </template>

@@ -34,7 +34,7 @@ export interface DbQueryResult {
 }
 export interface QueryTab { id: number; name: string; sql: string }
 export interface Favorite { name: string; sql: string }
-export type DataSection = 'explore' | 'query';
+export type DataSection = 'explore' | 'query' | 'migration';
 
 interface Saved { tabs: QueryTab[]; activeTab: number; history: HistoryItem[]; favorites: Favorite[]; pinned: string[]; limit: number }
 
@@ -365,7 +365,7 @@ export const useDataStore = defineStore('data', () => {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** 写确认框的内容（DbWriteConfirm 画） */
-  const ask = reactive({ title: '', target: '', statements: [] as string[], warn: '' });
+  const ask = reactive({ title: '', target: '', statements: [] as string[], warn: '', migration: false });
   let askResolve: ((ok: boolean) => void) | null = null;
 
   function targetText(): string {
@@ -394,19 +394,21 @@ export const useDataStore = defineStore('data', () => {
       ui.toast('这台服务器的代理关掉了写模式（agent.toml 的 db_write = false）', 'warn');
       return;
     }
+    const epoch = fleet.epoch;
     const ok = await ui.askConfirm({
       title: '进入写模式',
       body: `写模式用站点数据库的 root 账号直接改数据：\n${targetText()}\n\n这是站点在用的库，后端可能同时在写。每次执行前都会再列出语句让你确认，并记进审计。闲置 15 分钟、切换服务器或站点、刷新页面都会自动退出。`,
       okLabel: '进入写模式',
       danger: true
     });
-    if (!ok) return;
+    if (!ok || epoch !== fleet.epoch || !writeAllowed.value) return;
     writeMode.value = true;
     touchWrite();
   }
 
   function exitWriteMode(why?: string): void {
     if (!writeMode.value) return;
+    if (askResolve) settleAsk(false);
     writeMode.value = false;
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = undefined;
@@ -416,9 +418,9 @@ export const useDataStore = defineStore('data', () => {
     if (why) ui.toast(why, 'info');
   }
 
-  function askWrite(title: string, statements: string[], warn: string): Promise<boolean> {
+  function askWrite(title: string, statements: string[], warn: string, migration = false): Promise<boolean> {
     if (askResolve) settleAsk(false);
-    Object.assign(ask, { title, target: targetText(), statements, warn });
+    Object.assign(ask, { title, target: targetText(), statements, warn, migration });
     return new Promise((resolve) => {
       askResolve = resolve;
       ui.showModal('db-write-modal', '#db-write-cancel');
@@ -429,6 +431,7 @@ export const useDataStore = defineStore('data', () => {
     const r = askResolve;
     askResolve = null;
     ui.hideModal('db-write-modal');
+    if (ask.migration) Object.assign(ask, { migration: false, title: '', target: '', statements: [], warn: '' });
     if (r) r(ok);
   }
 
@@ -602,7 +605,7 @@ export const useDataStore = defineStore('data', () => {
     drawer, openRecord, closeDrawer, useInQuery, editRecord, newRecord, cancelEdit, saveDrawer, deleteRecords,
     tabs, activeTab, currentTab, history, favorites, running, result, resultSql, resultErr, resultStatements, errorAt,
     setSql, addTab, closeTab, selectTab, renameTab, putInQuery, addFavorite, removeFavorite, runQuery,
-    writeMode, ask, enterWriteMode, exitWriteMode, settleAsk, executeWrite, touchWrite, targetText,
+    writeMode, ask, enterWriteMode, exitWriteMode, askWrite, settleAsk, executeWrite, touchWrite, targetText,
     enter, resetForTarget, afterSwitch, copy
   };
 });

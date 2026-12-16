@@ -1962,6 +1962,9 @@ fn db_count(body: &str) -> u64 {
     serde_json::from_str::<proto::DbCount>(body).unwrap().count.unwrap()
 }
 
+#[path = "http_api/db_migration.rs"]
+mod db_migration;
+
 /// 模拟站点的样例库：表清单、过滤排序分页、单条、只读查询（写语句不生效）、语法错误的位置、写要 confirm、写真改、都进审计。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn db_endpoints_browse_query_and_write_on_a_mock_site() {

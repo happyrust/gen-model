@@ -21,7 +21,7 @@ fn round_trip<T: DeserializeOwned + Serialize>(name: &str) -> T {
 }
 
 /// 端点 → 夹具。新增端点时在这里加一行，`every_fixture_is_covered` 会盯着。
-const COVERED: [&str; 65] = [
+const COVERED: [&str; 68] = [
     "ping.json",
     "info.json",
     "status.json",
@@ -88,6 +88,9 @@ const COVERED: [&str; 65] = [
     "db-query.json",
     "db-query-parse-error.json",
     "db-write-request.json",
+    "db-migration-connected.json",
+    "db-migration-plan.json",
+    "db-migration-accepted.json",
     // 项目管理（ADR-108）
     "project-meta.json",
     "project-elements.json",
@@ -162,6 +165,9 @@ fn fixture_constants_match_the_files() {
         ("db-query.json", f::DB_QUERY),
         ("db-query-parse-error.json", f::DB_QUERY_PARSE_ERROR),
         ("db-write-request.json", f::DB_WRITE_REQUEST),
+        ("db-migration-connected.json", f::DB_MIGRATION_CONNECTED),
+        ("db-migration-plan.json", f::DB_MIGRATION_PLAN),
+        ("db-migration-accepted.json", f::DB_MIGRATION_ACCEPTED),
         ("project-meta.json", f::PROJECT_META),
         ("project-elements.json", f::PROJECT_ELEMENTS),
         ("name-diff.json", f::NAME_DIFF),
@@ -219,6 +225,17 @@ fn db_management() {
 
     let w: DbWriteRequest = round_trip("db-write-request.json");
     assert!(w.confirm);
+    let connection: DbMigrationConnected = round_trip("db-migration-connected.json");
+    assert_eq!(connection.idle_seconds, 900);
+    let accepted: JobAccepted = round_trip("db-migration-accepted.json");
+    assert_eq!(accepted.job.kind, JobKindName::DbMigration);
+    assert_eq!(accepted.job.migration.unwrap().tables[0].state, DbMigrationState::Pending);
+    let migration: DbMigrationPlan = round_trip("db-migration-plan.json");
+    assert!(migration.tables[0].selected && migration.tables[0].target.is_none());
+    assert!(!migration.tables[1].eligible);
+    assert_eq!(migration.tables[1].source.as_ref().unwrap().count, None);
+    let choice: DbMigrationChoice = decode(r#"{"name":"review_tasks"}"#).unwrap();
+    assert!(!choice.replace);
     let no_confirm: DbWriteRequest = decode(r#"{"sql":"DELETE pe:1;"}"#).unwrap();
     assert!(!no_confirm.confirm, "没写 confirm 就是没确认");
     let old: DbInfo = decode(r#"{"schema":1,"agent_version":"0.1.0","state":"ok","something_new":1}"#).unwrap();

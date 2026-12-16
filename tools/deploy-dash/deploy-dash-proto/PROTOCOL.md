@@ -163,6 +163,10 @@
 | `GET /v1/db/record?id=` | 数据管理：一条记录（6.15）〔新增〕 | `DbRecord` | `db-record.json` |
 | `POST /v1/db/query` | 数据管理：用只读账号执行 SurrealQL（6.15）〔新增〕 | `DbQueryResult` | `db-query-request.json`（请求）、`db-query.json`、`db-query-parse-error.json` |
 | `POST /v1/db/write` | 数据管理：写模式，用 root 执行，要 `confirm`（6.15）〔新增〕 | `DbQueryResult` | `db-write-request.json`（请求） |
+| `POST /v1/db/migration/connect` | 校验另一个库的只读账号，申请内存会话（6.15.1） | `DbMigrationConnected` | `db-migration-connected.json` |
+| `POST /v1/db/migration/compare` | 比对源库和当前站点库（6.15.1） | `DbMigrationPlan` | `db-migration-plan.json` |
+| `POST /v1/db/migration/start` | 复核计划，确认后提交迁移（6.15.1） | `JobAccepted` | `db-migration-accepted.json` |
+| `POST /v1/db/migration/disconnect` | 释放会话和计划（6.15.1） | `OkResponse` | `refresh.json` |
 
 错误体样例：`error-busy.json`、`error-unauthorized.json`。路径常量：`deploy_dash_proto::paths::*`。
 
@@ -186,7 +190,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`rule_check`（有 `GET /v1/rule-check/overview`，见 6.18）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`rule_check`（有 `GET /v1/rule-check/overview`，见 6.18）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），支持跨库迁移的另有 `db.migration.v1`（6.15.1），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -755,11 +759,12 @@ Spec 045。stack 管的服务被外部关掉（记录还在、进程没了：`st
 
 ### 6.15 数据管理：`/v1/db/*`〔新增〕
 
-ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表、执行 SurrealQL。代理直连本站点的 SurrealDB（HTTP `POST /rpc`，CBOR），不经后端；不用 `/sql`，它把记录 ID、时间、小数这些都变成字符串（实测）。类型在 `deploy-dash-proto\src\db.rs`，路径常量 `paths::DB_INFO`、`DB_TABLES`、`DB_TABLE`、`DB_RECORDS`、`DB_COUNT`、`DB_RECORD`、`DB_QUERY`、`DB_WRITE`、`DB_STORAGE_VERSION`、`DB_STORAGE_VERSION_STAMP`。三样能力，每个站点都报：
+ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表、执行 SurrealQL。代理直连本站点的 SurrealDB（HTTP `POST /rpc`，CBOR），不经后端；不用 `/sql`，它把记录 ID、时间、小数这些都变成字符串（实测）。类型在 `deploy-dash-proto\src\db.rs`，路径常量 `paths::DB_INFO`、`DB_TABLES`、`DB_TABLE`、`DB_RECORDS`、`DB_COUNT`、`DB_RECORD`、`DB_QUERY`、`DB_WRITE`、`DB_STORAGE_VERSION`、`DB_STORAGE_VERSION_STAMP`。数据管理支持以下四项能力，具体以站点上报为准。
 
 - `db.v1`（`CAP_DB`）：有下面的读接口和 `POST /v1/db/query`。
+- `db.migration.v1`（`CAP_DB_MIGRATION`）支持跨库比对和迁移，能否写入见 6.15.1。
 - `db.storage_version.v1`（`CAP_DB_STORAGE_VERSION`）：有 `GET /v1/db/storage-version` 和 `POST /v1/db/storage-version/stamp`。
-- `db.write.v1`（`CAP_DB_WRITE`）：开着写模式（`agent.toml` 的 `db_write`，缺省 `true`），有 `POST /v1/db/write`。`db_write = false` 时不报这一项，`DbInfo.write_allowed` 是 `false`（网页据此把「写模式」按钮置灰、说明原因），`/v1/db/write` 与 `/v1/db/storage-version/stamp` 回 403 `db_write_disabled`。
+- `db.write.v1`（`CAP_DB_WRITE`）：开着写模式（`agent.toml` 的 `db_write`，缺省 `true`），有 `POST /v1/db/write`。`db_write = false` 时不报这一项，`DbInfo.write_allowed` 是 `false`（网页据此把「写模式」按钮置灰、说明原因），`/v1/db/write`、`/v1/db/migration/start` 与 `/v1/db/storage-version/stamp` 回 403 `db_write_disabled`。
 
 带站点的写法照 6.12：`/v1/sites/<名字>/db/…`，连的是那个站点的库。**都要令牌，免令牌模式（6.10）下也一样。**
 
@@ -819,6 +824,21 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 **模拟站点**（`mock`）用内存里的样例库答同一组路由：`pe`（37 条，带记录链接、时间、小数、时长、整数型浮点、数组）、`pe_owner`（关系表）、`pe_stats`（视图）、`TEAM`、`USER`。过滤只认 `字段 = 值`、`!=`、`CONTAINS`；查询按分号切语句，开头的词不认得就回语法错误（带行列）；只读下写语句回空、不生效，`DEFINE` / `REMOVE` 回权限错；写模式真改内存里的样例（`CREATE`、`UPDATE … CONTENT / MERGE`、`DELETE`），代理重启后复原。
 
 老代理没有这一组：不报 `db.v1`，`/v1/db/*` 回 404。
+
+#### 6.15.1 跨库迁移
+
+类型定义见 `src/db_migration.rs`。四个 POST 都需要令牌，可通过 6.12 的站点前缀选择目标。目标来自该站点配置。源库必须与目标不同。浏览器请求中不能指定目标、SQL 或建表定义。
+
+1. `connect` 接收 `DbMigrationConnect { host, port, ns, db, user, password }`。代理固定源主机解析出的地址，通过 HTTP CBOR RPC 校验现有库级账号仅有 VIEWER 角色。源库只读。目标库沿用数据管理的只读账号机制。模拟站点用内置样例，传空对象。成功返回 `session`、来源和目标标签、站点可写标志 `writable`、`idle_seconds`。会话按目标站点、请求令牌和客户端 IP 隔离，每站点最多 12 个，闲置 900 秒回收。凭据和计划只在内存保存。
+2. `compare` 接收 `{session}`，使旧计划失效，返回新 `plan` 及 `tables`。每一项的 `source`、`target` 为表类型、模式和行数，缺表为 `null`，计数失败为 `count: null`。`fields` 和 `indexes` 列差异名称。`eligible` 表示可选，`selected` 表示默认选择，`reason` 给出原因。禁止迁移 E3D 可重建数据、站点控制及已退役的生成状态。属性表按 noun 字典和两库 PE 的 noun 识别。业务表、独立诊断及交付台账默认选择，`parse_error`、`geom_error` 需手选。
+3. `start` 接收 `{session, plan, tables: [{name, replace}], confirm: true}`。`replace` 缺省为假。服务端核对站点写权限、会话、选表及两端最新结构和保护范围。只接受当前计划的可选表。拒绝空清单、重复表、视图、不可核实的结构、DROP 表、字段或唯一索引冲突、目标有事件及不兼容的类型、模式或关系约束。非唯一索引差异仅提示。只给普通、无约束、无写入事件、默认权限的 SCHEMALESS 表自动建表。成功返回 HTTP 202 和 `JobAccepted`，计划失效。任务类型 `db_migration` 只能从本入口提交，沿用站点单任务互斥。
+4. `disconnect` 接收 `{session}`。已受理任务独立运行。取消请用 `POST /v1/jobs/<id>/cancel`。
+
+**执行和结果** 先迁移普通表，再处理声明为 RELATION 的表。按记录 ID 范围分页，单次最多 200 条，按大小拆批。使用带类型的 CBOR 参数保留记录 ID、链接、小数、时间和图关系。每批在目标库事务中检查 ID、写入并回读。默认跳过同 ID，可逐表选择整条替换，仅目标存在的记录保留。替换关系时只在事务中重建同 ID 的边，普通记录和边互换会拒绝该批。建表及各批独立提交。任一表失败即停止该表，继续下一表。取消在批次间生效。没有跨库快照，建议暂停源写入及结构变更。网络中断未收到确认时，须先复查目标，再重新比对和重试。不会复制外部文件、JSONL、用户、权限、事件和函数。
+
+`GET /v1/jobs/<id>` 的 `migration.tables` 保留逐表状态、预计总数、建表标志、策略、已确认的新增、替换、跳过数和错误说明。列表省略明细。退出码 0 表示成功，7 表示部分完成，1 表示失败。取消沿用 `cancelled`。代理重启时仍在执行的任务标记为 `lost`，未完成的表标记失败，须核对目标库再重试。审计 `db.migration.*` 记录动作和受理结果，成功提交时含表名、替换策略及任务号，任务结束时 `db.migration.finish` 沿用提交者身份，记录结果和退出码。审计不记录连接信息、会话、计划、记录内容或数据库原始错误。
+
+**错误** 缺少认证返回 401。关闭写模式或只看站点禁止提交，分别返回 403 `db_write_disabled` 或 `not_supported`。缺少确认返回 409 `confirm_required`。会话失效返回 409 `migration_session_expired`。计划过期、保护表、结构变动或连接校验失败返回 409 `rejected`。站点已有任务返回 409 `busy`。无效选表清单返回 400 `bad_request`。
 
 ---
 
@@ -903,7 +923,7 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **防火墙、登录自启、开机自启**（安装类子命令，不过网）：`open-firewall`、`install-autostart`、`install-boot-start`、`uninstall-autostart` **缺省只打印**要执行的命令（`--dry-run` 同义），加 `--apply` 才执行。`open-firewall` 的规则只放入站 TCP 本端口、只限代理的 exe、只在 Domain / Private，对方地址缺省本网段 `remoteip=localsubnet`；`--remote-ip <网段>` 可以换成具体的地址、网段、范围，`any`、`/0`、比 IPv4 /8（IPv6 /7）还宽的都不收——没有「不限地址」。
 - **令牌**：第一次起来时生成（32 字节系统随机数，base64url 不带 `=`，43 个字），写 `<根>\run\gui\agent.token`：先建空文件、把它的权限表整个换成「不继承、只有当前账户一条 `(F)`」（`SetNamedSecurityInfoW`；文件上原来直接写着的别人的权限也一并换掉。拿不到当前账户的 SID 时退回 `icacls /inheritance:r /grant:r <账户名>:(F)`，这时直接写着的条目去不掉），再写内容、改名就位〔出入：设计写 `:R`；这里给当前账户 `(F)`，换令牌要改写文件；别的账户一样没有任何权限〕。内存里只留 SHA-256，比较是常量时间（`subtle`）。令牌文件换了（`rotate-token`）代理自己重读，旧令牌立刻 401。令牌不进日志、不进审计、`Debug` 打成 `••••`。
 - **401**：按来源 IP 轻量令牌桶限流（桶内短延迟、超阈值后立即拒绝不阻塞连接槽位），记审计（刷屏时每 20 次记一次）。
-- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）、`watchdog.set` / `watchdog.resume`（服务守护的开关和恢复，见 6.13）、`collab.config` / `collab.leave` / `collab.activate` / `collab.stop` / `collab.inbox_retry` / `collab.push` / `collab.pull` / `collab.group` / `collab.group_delete`、`broker.start` / `broker.stop` / `broker.account` / `broker.account_delete`（异地协同，见 6.14；`collab.config` 在 `check_only` 时不记，`broker.account` 只记 `group_id` 和 `created`）、`db.query` / `db.write`（数据管理，见 6.15；语句截 2 KB / 4 KB、过一遍隐去规则，结果不进审计，读接口不记）；服务守护自己动手的 `watchdog.restart`、`watchdog.pause` 不是哪个请求来的，`from_ip` 写 `local`、`client` 写「守护」（6.13）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令；协同的口令和共享密钥不进审计）。
+- **审计**：`<根>\logs\gui\agent-audit.jsonl`，一行一个 JSON `{ t, from_ip, client, action, args, job_id, confirm, result }`；满 10 MB 改名 `.1`（盖掉旧的 `.1`）。请求是带着某个登记的站点来的（6.12），`client` 后面多一个 `site`（登记的名字）；对默认站点的操作没有这一项，写出来和只有一个站点时一样。`action`：`job.<kind>`（含被 400 / 409 / 501 挡下的，`result` 写原因）、`job.cancel`、`queue.pause` / `queue.resume`、`debug.fault` / `debug.fixture`、`auth.401`、`site.default_only`（只对默认站点开放的写接口被带着别的站点来调，`args` 是方法和路径）、`site.create`（新建站点，含被拒绝的，`result` 写原因；`args` 见 6.12.1）、`watchdog.set` / `watchdog.resume`（服务守护的开关和恢复，见 6.13）、`collab.config` / `collab.leave` / `collab.activate` / `collab.stop` / `collab.inbox_retry` / `collab.push` / `collab.pull` / `collab.group` / `collab.group_delete`、`broker.start` / `broker.stop` / `broker.account` / `broker.account_delete`（异地协同，见 6.14；`collab.config` 在 `check_only` 时不记，`broker.account` 只记 `group_id` 和 `created`）、`db.query` / `db.write`（数据管理，见 6.15；语句截 2 KB / 4 KB、过一遍隐去规则，结果不进审计，读接口不记）、`db.migration.*`（跨库迁移，见 6.15.1）；服务守护自己动手的 `watchdog.restart`、`watchdog.pause` 不是哪个请求来的，`from_ip` 写 `local`、`client` 写「守护」（6.13）。`args` 是请求里的 `args`（没有口令：新建站点只记给没给口令；协同的口令和共享密钥不进审计）。
 - **能做的事的上限**：只会把白名单命令交给后端（第 5 节那张表）、读白名单文件、探路径（不列目录）、转发队列开关、把 `/v1/collab/*` 转到本机后端、按 6.14 读写组定义和托管安装根里的 mosquitto、按 6.15 在本站点的库上执行 SurrealQL（缺省用只读账号；写模式用 root，每次都要 `confirm`、进审计，`db_write = false` 可以整台关掉）。没有「执行任意命令」「读任意文件」「写任意配置」的接口；站点库里的数据在写模式下可以任意改，这是有意给管理员的（ADR-109）。防火墙仍只给命令、不代办。
 - 代理自己的日志：`<根>\logs\gui\agent.log`（满 10 MB 改名 `.1`），也进 `agent` 日志来源。
 

@@ -51,6 +51,17 @@ impl std::fmt::Debug for DbTarget {
     }
 }
 
+impl DbTarget {
+    /// 外部库只使用操作者提供的库级账号，不读写站点的 viewer 文件。
+    pub(crate) fn external(addr: String, input: crate::proto::DbMigrationConnect) -> Self {
+        Self { addr, ns: input.ns, db: input.db, user: input.user, pass: input.password }
+    }
+
+    pub(crate) fn username(&self) -> &str {
+        &self.user
+    }
+}
+
 /// 连库不成的各种原因。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DbError {
@@ -249,6 +260,8 @@ pub enum Auth {
     Root,
     /// 库级的只读账号。
     Viewer { pass: String },
+    /// 已存在的外部库级账号（迁移源）。
+    ExternalViewer,
 }
 
 fn next_id() -> u64 {
@@ -261,8 +274,12 @@ pub async fn rpc(t: &DbTarget, auth: &Auth, sql: &str, vars: Vec<(String, Cbor)>
     let mut headers = vec![("Accept", "application/cbor".to_string()), ("Content-Type", "application/cbor".to_string()), ("surreal-ns", t.ns.clone()), ("surreal-db", t.db.clone())];
     match auth {
         Auth::Root => headers.push(("Authorization", basic(&t.user, &t.pass))),
-        Auth::Viewer { pass } => {
-            headers.push(("Authorization", basic(VIEWER_USER, pass)));
+        Auth::Viewer { .. } | Auth::ExternalViewer => {
+            let authorization = match auth {
+                Auth::Viewer { pass } => basic(VIEWER_USER, pass),
+                _ => basic(&t.user, &t.pass),
+            };
+            headers.push(("Authorization", authorization));
             headers.push(("surreal-auth-ns", t.ns.clone()));
             headers.push(("surreal-auth-db", t.db.clone()));
         }

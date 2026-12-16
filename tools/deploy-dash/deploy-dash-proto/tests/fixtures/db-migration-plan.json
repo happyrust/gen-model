@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "agent_version": "0.2.3",
+  "plan": "example-plan",
+  "tables": [
+    {
+      "name": "review_tasks",
+      "source": { "kind": "normal", "count": 102, "schemafull": false },
+      "target": null,
+      "eligible": true,
+      "selected": true,
+      "reason": "自动创建普通无约束表",
+      "fields": [],
+      "indexes": []
+    },
+    {
+      "name": "pe",
+      "source": { "kind": "normal", "count": null, "schemafull": false },
+      "target": { "kind": "normal", "count": 42, "schemafull": false },
+      "eligible": false,
+      "selected": false,
+      "reason": "E3D 初始化或增量更新可重建",
+      "fields": [],
+      "indexes": []
+    }
+  ]
+}

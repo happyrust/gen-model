@@ -91,6 +91,15 @@ html.dark{--db-kw:#c4b5fd;--db-str:#86efac;--db-num:#fcd34d;--db-rec:#7dd3fc;--d
 .db-stmt{max-width:520px;overflow:hidden;color:var(--ink2);font-family:var(--mono);font-size:12px;text-overflow:ellipsis;white-space:nowrap}
 .db-result .db-table-scroll{max-height:50vh}
 
+/* 迁移 */
+.db-migration .db-banner{margin:0 0 8px}
+.db-migration .db-toolbar{gap:10px;overflow-wrap:anywhere}
+.db-source-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:12px;margin-top:8px}
+.db-source-fields label{display:grid;gap:6px;font-size:12px;color:var(--ink2)}
+.db-source-fields input{width:100%;min-width:0}
+.db-migration .db-table-scroll{max-height:60vh}
+.db-migration .cell-wrap{min-width:170px;overflow-wrap:anywhere}
+
 /* 写确认框 */
 .db-ask-list{display:flex;flex-direction:column;gap:6px;max-height:50vh;margin:0;padding-left:20px;overflow:auto}
 

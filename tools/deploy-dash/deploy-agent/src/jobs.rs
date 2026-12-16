@@ -86,6 +86,21 @@ pub struct JobTable {
     by_backend: HashMap<u64, u64>,
 }
 
+// 代理重启或执行器异常退出时，保留已完成的表和最后一次确认的计数。
+fn interrupt_migration(info: &mut JobInfo) {
+    use proto::DbMigrationState as State;
+    let Some(report) = info.migration.as_mut() else { return };
+    info.progress = None;
+    for row in &mut report.tables {
+        row.message = match row.state {
+            State::Running => "迁移中断，计数可能不完整，请核对目标表后重试".into(),
+            State::Pending => "迁移中断，尚未开始".into(),
+            _ => continue,
+        };
+        row.state = State::Failed;
+    }
+}
+
 impl JobTable {
     /// 读回 `dir` 里的结果文件。返回表和要记进代理日志的几句话。
     pub fn load(dir: PathBuf) -> (Self, Vec<String>) {
@@ -112,6 +127,7 @@ impl JobTable {
             let id = info.id;
             if info.state.is_active() {
                 info.state = JobState::Lost;
+                interrupt_migration(&mut info);
                 info.message = if info.message.is_empty() { "代理重启过，不知道这个任务的结果".into() } else { format!("{}（代理重启过，不知道结果）", info.message) };
                 notes.push(format!("任务 {id}（{}）在代理上次退出时还没结束，标成 lost", info.label));
             }
@@ -153,6 +169,7 @@ impl JobTable {
             .take(limit)
             .map(|r| {
                 let mut info = r.info.clone();
+                info.migration = None; // 逐表明细走 GET /v1/jobs/<id>
                 if let Some(init) = info.init.as_mut() {
                     init.entries.clear();
                 }
@@ -246,6 +263,7 @@ impl JobTable {
             progress: None,
             result: None,
             init: None,
+            migration: None,
         };
         let rec = JobRec {
             info,
@@ -332,6 +350,23 @@ impl JobTable {
             rec.info.init = Some(report);
         }
         if persist_now {
+            self.persist(id);
+        }
+    }
+
+    pub fn update_migration(&mut self, id: u64, report: proto::DbMigrationReport, persist: bool) {
+        use proto::DbMigrationState as State;
+        let Some(rec) = self.jobs.get_mut(&id) else { return };
+        if !rec.info.state.is_active() || rec.info.kind != JobKindName::DbMigration {
+            return;
+        }
+        let done = report.tables.iter().filter(|t| matches!(t.state, State::Succeeded | State::Failed)).count() as u32;
+        let step = report.tables.iter().find(|t| t.state == State::Running)
+            .map(|t| format!("{} · 已处理 {} 行", t.name, t.inserted + t.replaced + t.skipped))
+            .unwrap_or_default();
+        rec.info.progress = Some(JobProgress { done, total: report.tables.len() as u32, step });
+        rec.info.migration = Some(report);
+        if persist {
             self.persist(id);
         }
     }
@@ -594,6 +629,7 @@ impl JobTable {
 
     fn finalize(&mut self, id: u64, state: JobState, exit_code: Option<i32>, message: String) {
         let Some(rec) = self.jobs.get_mut(&id) else { return };
+        interrupt_migration(&mut rec.info);
         rec.awaiting_start = false;
         rec.cancellable = false;
         rec.chain.clear();
@@ -787,6 +823,7 @@ pub fn label_for(kind: JobKindName, service: Option<SvcName>) -> String {
         JobKindName::RebuildRooms => "重新初始化房间模型".into(),
         JobKindName::ReinitMeta => "重新初始化必备数据".into(),
         JobKindName::CreateSite => "新建站点".into(),
+        JobKindName::DbMigration => "数据迁移".into(),
         JobKindName::Unknown => "未知任务".into(),
     }
 }
@@ -852,6 +889,36 @@ mod tests {
         let (id3, _) = t.create(new_job(JobKindName::Doctor, vec![BackendCommand::Doctor]));
         assert_eq!(id3, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_migration_keeps_completed_tables_and_clears_active_progress() {
+        use proto::{DbMigrationProgress as Row, DbMigrationReport, DbMigrationState as State};
+        for restart in [true, false] {
+            let dir = temp_dir(if restart { "migration-restart" } else { "migration-panic" });
+            let (mut t, _) = JobTable::load(dir.clone());
+            let id = t.create_local(new_job(JobKindName::DbMigration, vec![]));
+            t.update_migration(id, DbMigrationReport { tables: vec![
+                Row { name: "finished".into(), state: State::Succeeded, inserted: 20, ..Default::default() },
+                Row { name: "active".into(), state: State::Running, skipped: 10, ..Default::default() },
+                Row { name: "later".into(), ..Default::default() },
+            ] }, true);
+            if !restart {
+                t.finish_local(id, 1, "迁移任务异常中断".into(), None);
+            }
+            drop(t);
+            let (t, _) = JobTable::load(dir.clone());
+            let job = t.get(id).unwrap();
+            assert_eq!(job.state, if restart { JobState::Lost } else { JobState::Done });
+            assert!(job.progress.is_none());
+            let rows = &job.migration.as_ref().unwrap().tables;
+            assert_eq!((rows[0].state, rows[0].inserted), (State::Succeeded, 20));
+            assert_eq!((rows[1].state, rows[1].skipped), (State::Failed, 10));
+            assert!(rows[1].message.contains("核对目标表"));
+            assert_eq!(rows[2].state, State::Failed);
+            assert!(rows[2].message.contains("尚未开始"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

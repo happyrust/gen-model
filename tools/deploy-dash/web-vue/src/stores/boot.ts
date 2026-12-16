@@ -4,6 +4,7 @@ import { watch } from 'vue';
 import { useCollabStore } from './collabStore';
 import { useConfigStore } from './configStore';
 import { useDataStore } from './dataStore';
+import { useDbMigrationStore } from './dbMigrationStore';
 import { useDbnumsStore } from './dbnumsStore';
 import { useFleetStore, type ParsedShare } from './fleetStore';
 import { useHexStore } from './hexStore';
@@ -90,6 +91,7 @@ export function bootApp(): void {
   fleet.onTargetSwitch({ resetForTarget: project.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: names.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: data.resetForTarget });
+  fleet.onTargetSwitch({ beforeSwitch: useDbMigrationStore().resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: metaRules.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: hex.resetForTarget });
   fleet.onTargetSwitch({ resetForTarget: ruleCheck.resetForTarget });
