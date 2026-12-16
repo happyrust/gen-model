@@ -120,6 +120,7 @@ impl NodeOrigin {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AbsorbedQueuedMeta {
+    pub model_start_sesno: Option<i32>,
     pub epoch_id: Option<u64>,
     pub regen_roots: Vec<RegenRoot>,
     pub catalogue_stamps: BTreeMap<u32, u32>,
@@ -129,6 +130,7 @@ pub struct AbsorbedQueuedMeta {
 impl AbsorbedQueuedMeta {
     pub fn is_empty(&self) -> bool {
         self.epoch_id.is_none()
+            && self.model_start_sesno.is_none()
             && self.regen_roots.is_empty()
             && self.catalogue_stamps.is_empty()
             && self.node_origin.is_none()
@@ -159,6 +161,10 @@ pub struct FrozenBatch {
 impl FrozenBatch {
     pub fn apply_frozen_end(&mut self, end_sesno: i32, absorbed: &AbsorbedQueuedMeta) {
         self.end_sesno = end_sesno;
+        self.model_start_sesno = crate::batch_queue::earliest_floor(
+            self.intent.model_floor(self.model_start_sesno),
+            absorbed.model_start_sesno,
+        );
         if let Some(epoch_id) = absorbed.epoch_id {
             self.epoch_id = epoch_id;
         }

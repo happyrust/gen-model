@@ -483,6 +483,17 @@ async fn hand_off_one(
     line
 }
 
+/// 单凭 Refused 不能断定旧几何已删除。保留批次停跑与生成根退避，允许待删根再次入队。
+fn periodic_replay_blocked(
+    increment: &dyn BatchQueue,
+    dbnum: u32,
+    end: i32,
+    now: std::time::Instant,
+) -> bool {
+    increment.is_batch_failure_blocked_for_end(dbnum, end)
+        || crate::model_domain::model_root_ledger::all_chasing_backing_off(dbnum, end, now)
+}
+
 /// 启动期 / 周期稳态补偿对持久化的未完成跨库交接重放入队。
 pub(crate) async fn replay_pending_handoffs(
     increment: &dyn BatchQueue,
@@ -550,16 +561,7 @@ pub(crate) async fn replay_pending_handoffs(
         if !crate::model::source::is_element_db(&version.db_type) {
             continue;
         }
-        if periodic
-            && (increment
-                .batch_failure_parked(dbnum, version.sesno as i32)
-                .is_some()
-                || crate::model_domain::model_root_ledger::all_chasing_backing_off(
-                    dbnum,
-                    version.sesno as i32,
-                    now,
-                ))
-        {
+        if periodic && periodic_replay_blocked(increment, dbnum, version.sesno as i32, now) {
             continue;
         }
         let elements: Vec<RefNo> = pending
@@ -592,18 +594,6 @@ pub(crate) async fn replay_pending_handoffs(
                 "[{origin}] cross-db handoff replay dbnum={dbnum} gen={}: nothing to hand off",
                 pending.generation
             ));
-            continue;
-        }
-        if periodic
-            && folded.roots.iter().all(|root| {
-                crate::model_domain::model_root_ledger::parse_root(&root.refno).is_some_and(
-                    |refno| {
-                        crate::model_domain::model_root_ledger::entry(dbnum, refno)
-                            .is_some_and(|entry| entry.is_refused())
-                    },
-                )
-            })
-        {
             continue;
         }
         invalidate_peer_caches_and_receipts(&pending.source_dbnums, dbnum, &folded.roots);
@@ -701,6 +691,24 @@ mod tests {
         );
         assert_eq!(folded.unresolved, vec![r(99).to_string()]);
         assert_eq!(fold_elements_to_roots(&owners, &roots_t, &[]), FoldedRoots::default());
+    }
+
+    #[tokio::test]
+    async fn a_refused_root_can_retry_retirement_when_the_batch_is_not_parked() {
+        use crate::model_domain::model_root_ledger as ledger;
+        use crate::runtime_exec::increment_host::{IncrementHost, ParkCause};
+        let host = IncrementHost::for_tests();
+        let dbnum = 996_844;
+        let root = ledger::parse_root("24381/4322").unwrap();
+        ledger::record_refused(dbnum, root, "EQUI", 26, "fixture");
+        let blocked = |end| periodic_replay_blocked(&host, dbnum, end, std::time::Instant::now());
+        assert!(!blocked(26));
+        host.record_batch_failure(dbnum, 26, "fixture", ParkCause::ModelOnly, DataPhase::Design);
+        assert!(blocked(26));
+        assert!(!blocked(27));
+        host.reset_batch_failure(dbnum);
+        assert!(!blocked(26));
+        ledger::forget_dbnum(dbnum);
     }
 
     #[test]

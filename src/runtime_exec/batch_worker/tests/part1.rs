@@ -156,7 +156,7 @@ fn room_membership_off_does_not_block_desi_model_settlement() {
 fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let tail = source
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_phase.awaits_durable(&job.db_type)")
         .expect("DESI durable barrier")
         .1
         .split_once("// 最终任务回执的双水位判决")
@@ -179,14 +179,15 @@ fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
 }
 
 /// 从前栅栏整个躲在 `round_complete` 后面——write-behind 里判死的根没人放弃、不逐出投影、不进账本，
-/// 谓词那一半：DESI 且收尾没被初始化编排接管就等，与追平、任务状态、单元清单都无关。
+/// 运行过模型阶段的 DESI 任务即使被截窗也等，跳过与初始化自收尾均不等。
 #[test]
 fn the_durable_barrier_applies_whenever_the_model_half_ran_not_only_on_catch_up() {
-    assert!(model_half_awaits_durable(false, "DESI"));
-    assert!(model_half_awaits_durable(false, "desi"));
-    assert!(!model_half_awaits_durable(true, "DESI"), "初始化双 lane 编排自己收尾，这里不再等");
+    assert!(!ModelPhase::Skipped.awaits_durable("DESI"));
+    assert!(ModelPhase::Executed.awaits_durable("DESI"));
+    assert!(ModelPhase::Executed.awaits_durable("desi"));
+    assert!(!ModelPhase::ClosedByInitialization.awaits_durable("DESI"), "初始化双 lane 编排自己收尾，这里不再等");
     for other in ["CATA", "SYST", "DICT", "PROP", ""] {
-        assert!(!model_half_awaits_durable(false, other), "{other:?} 没有模型半边可等");
+        assert!(!ModelPhase::Executed.awaits_durable(other), "{other:?} 没有模型半边可等");
     }
 }
 
@@ -201,9 +202,9 @@ fn the_durable_barrier_is_outside_the_catch_up_gate_and_the_stamp_is_inside() {
         .split_once("// 最终任务回执的双水位判决")
         .expect("W1 marker").0;
     let (before_barrier, from_barrier) = body
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_phase.awaits_durable(&job.db_type)")
         .expect("the barrier is gated by the pure predicate");
-    assert!(before_barrier.contains("let round_complete = work_round_complete;"), "追平判据算在栅栏之前，栅栏却不拿它当条件: {before_barrier}");
+    assert!(before_barrier.contains("let round_complete = batch_round_complete("), "追平判据算在栅栏之前，栅栏却不拿它当条件: {before_barrier}");
     let (barrier, after_barrier) = from_barrier
         .split_once("if let Some(flush) = flush.as_ref().filter(|_| round_complete)")
         .expect("the stamp block is gated by round_complete");
@@ -511,7 +512,7 @@ fn stuck_hits_whose_whole_ancestor_chain_still_exists_are_out_of_scope_and_ignor
     );
 }
 
-/// 资格判定只有一处：库级目录落款与 durable 侧房间就绪承诺共用 [`whole_library_model_only`]，
+/// 目录与房间落款必须看实际执行的模型范围。
 #[test]
 fn the_whole_library_eligibility_is_decided_in_one_place() {
     let source = worker_production();
@@ -522,7 +523,7 @@ fn the_whole_library_eligibility_is_decided_in_one_place() {
             .unwrap_or_else(|| panic!("{caller} exists"))
             .1;
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
-        assert!(body.contains("whole_library_model_only"), "{caller} 要走同一句资格判定：{body}");
+        assert!(body.contains("ModelPhase::WholeLibrary"), "{caller} 要看实际执行范围：{body}");
     }
 }
 
@@ -552,11 +553,13 @@ fn an_abandoned_root_loses_its_stale_model_in_the_window_it_dies() {
     let end = task.find("commit_task_end_on(").expect("收尾那一笔");
     assert!(abandon < retire && retire < end);
     let guard = task[..retire]
-        .rfind("if model_half_awaits_durable(initialization_closed_task, &job.db_type) {").expect("只在模型半边跑过的任务里撤");
+        .rfind("if flush.is_some() {").expect("只在模型半边跑过的任务里撤");
     assert!(abandon < guard);
-    let helper = pin_slice(&source, "async fn retire_newly_abandoned_roots(", "\n}\n");
+    let retire = pin_slice(&source, "async fn retire_newly_abandoned_roots(", "\n}\n");
+    assert!(retire.contains("service.delete_model_subtree(root)"));
+    let helper = pin_slice(&source, "async fn retire_refused_roots<Fut>(", "\n}\n");
     let refused = helper.find("is_refused()").expect("只撤判死的");
-    let delete = helper.find("delete_model_subtree(root)").expect("「清理模型」那一条撤法");
+    let delete = helper.find("delete(root).await").expect("调用清理模型");
     let restore = helper.find("ledger::restore(dbnum, root, entry)").expect("撤完记回已放弃");
     assert!(refused < delete && delete < restore, "{helper}");
 }
@@ -672,7 +675,7 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
         warnings: Vec::new(),
         model_verdict: Some("in_sync".into()),
         model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
-        initialization_closed_task: false,
+        model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
@@ -845,7 +848,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     let recovery_intent = at("aios_increment::write_state::recovery_batch_intent(marker.intent)");
     let mark = at("aios_increment::write_state::mark_writing_on(");
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
-    let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings)");
+    let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
     assert!(!body.contains("rollback_if_writing") && !body.contains("rollback_to_watermark"), "执行体不得再走按会话局部回滚: {body}");
     assert!(mark < body_call && mark < model_only, "标记必须早于任何执行体（第一笔写库）: {body}");

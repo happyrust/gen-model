@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use e3d_io::refno::RefNo;
 use e3d_model::elmodl::GeometryId;
@@ -1227,11 +1227,23 @@ impl Drop for ScopesWriteGuard<'_> {
 #[derive(Debug, Default)]
 pub struct ModelMemoryStore {
     scopes: RwLock<HashMap<ScopeKey, ScopeState>>,
+    publication_locks: Mutex<HashMap<u32, Arc<tokio::sync::RwLock<()>>>>,
 }
 
 static STORE: OnceLock<ModelMemoryStore> = OnceLock::new();
 
 impl ModelMemoryStore {
+    /// 写入者从取快照到提交持共享锁，删除者从落墓碑前到退役持独占锁。
+    /// 一个子树可能同时命中内外多个根，按库隔离。等待刷盘的生成者不参与这把锁。
+    pub(crate) fn publication_lock(&self, dbnum: u32) -> Arc<tokio::sync::RwLock<()>> {
+        self.publication_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(dbnum)
+            .or_default()
+            .clone()
+    }
+
     /// 记下「本进程这一世按 `generation` 写进了 `dbnum` 的 `model_room_stray_generations`」——
     /// `model::db_adapter::note_stray_generation_written` 在那一句随本组提交成功之后调（F3 落库收口）。
     pub(crate) fn note_stray_generation_written(&self, dbnum: u32, generation: &str) {
@@ -1806,6 +1818,18 @@ impl ModelMemoryStore {
                 .cloned()
                 .collect(),
         )
+    }
+
+    /// 在一把读锁里枚举有回执的根。逐出可能随时发生，读取内容仍需重新取快照。
+    pub(crate) fn receipted_roots(&self, scope: ProjectionScope<'_>, dbnum: u32) -> Vec<RefNo> {
+        let scopes = self.read(scope.lock_lane());
+        let Some(state) = scopes.get(&scope.key()) else {
+            return Vec::new();
+        };
+        state.receipts.keys()
+            .map(|&packed| RefNo::new((packed >> 32) as u32, packed as u32))
+            .filter(|root| root.dbno() == dbnum)
+            .collect()
     }
 
     /// 这个投影域里盖过章的生成根。落库适配器按它逐根对账。

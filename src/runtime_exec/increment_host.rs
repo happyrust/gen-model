@@ -381,6 +381,13 @@ impl IncrementHost {
         })
     }
 
+    pub(crate) fn enqueue_remainder(&self, task_id: &str, found: &DiscoveredBatch) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_remainder(task_id, found, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
     pub fn mark_startup_essential(&self, dbnum: u32) -> bool {
         let (marked, effects) = self.plane.mark_startup_essential(dbnum);
         self.apply_effects(effects);
@@ -1158,8 +1165,8 @@ impl crate::model::batch_queue::BatchQueue for IncrementHost {
         self.plane.snapshot()
     }
 
-    fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
-        self.plane.batch_failure_parked(dbnum, file_latest_sesno)
+    fn is_batch_failure_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32) -> bool {
+        IncrementHost::is_batch_failure_blocked_for_end(self, dbnum, file_latest_sesno)
     }
 
     fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {

@@ -474,7 +474,7 @@ fn the_stages_after_the_durable_fence_report_themselves_and_equip_derived_has_a_
         helper.contains("\"equip_derived\",") && helper.contains("beat();"),
         "每算完一个目标喊一次进度、打一次心跳"
     );
-    assert!(helper.contains("whole_library_model_only(job)"), "整库 ModelOnly 按整库口径算");
+    assert!(helper.contains("result.model_phase == ModelPhase::WholeLibrary"), "整库 ModelOnly 按整库口径算");
     assert!(helper.contains("note_equip_derived_run(run)"), "每一轮都记进 /health.equip_derived");
 }
 
@@ -908,7 +908,7 @@ fn node_rows_keep_moving_under_pause() {
     assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
     assert!(!idle.contains("take_rescan_requested"), "重扫只在共用函数里写一份: {idle}");
     let requeue = pin_slice(&source, "fn requeue_window_remainder(", "\npub(crate) fn failed_window_result(");
-    let enqueue = requeue.find(".enqueue(&found, false)").expect("余量入队");
+    let enqueue = requeue.find(".enqueue_remainder(&job.task_id, &found)").expect("余量入队");
     let inherit = requeue.find("inherit_node_origin(job.dbnum)").expect("余量行继承标记");
     assert!(enqueue < inherit, "先排回余量，再把标记带给它");
 }
@@ -1413,70 +1413,89 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
     assert!(
         release.contains("cross_db_handoff::clear_pending_up_to_on(")
             && release.contains("completion.can_clear_handoff()")
-            && release.contains("flush.as_ref().is_none_or(|f| f.all_acked())")
+            && release.contains("flush.as_ref().is_some_and(|f| f.all_acked())")
             && release.contains("handoff_units_settled_for_clear("),
         "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"
     );
 }
 
 #[test]
-fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chasing_failures() {
+fn handoff_clear_requires_a_successful_retirement_for_each_failure() {
     use crate::model_domain::model_root_ledger as ledger;
+    use ManualUpdateStatus::{Partial, Success};
     let dbnum = 996_842;
-    ledger::forget_dbnum(dbnum);
-    let root_ok = "24384/1";
-    let root_dead = "24384/2";
-    let root_chasing = "24384/3";
-    let r_dead = ledger::parse_root(root_dead).unwrap();
-    let r_chasing = ledger::parse_root(root_chasing).unwrap();
-    ledger::record_refused(dbnum, r_dead, "EQUI", 10, "http_422");
-    ledger::record_failed(dbnum, r_chasing, "EQUI", 10, "transient");
-
-    let unit = |root: &str, status: UnitGenStatus| ModelUnitResult {
-        dbnum,
-        root_refno: root.into(),
-        noun: "EQUI".into(),
-        status,
-        attempts: 1,
-        message: None,
-        old_owner: None,
-        new_owner: None,
-        kind: UnitKind::Regen,
-        transform_fallback_reason: None,
-        unit_fallback_reason: None,
-        rooms_before: None,
-        rooms_after: None,
-        geometry_before: None,
-        geometry_after: None,
-        geometry_diff: None,
+    let generated = ModelUnitResult { dbnum, ..super::unit("24384/1", UnitGenStatus::Generated) };
+    let failed = ModelUnitResult { dbnum, ..super::unit("24384/2", UnitGenStatus::Failed) };
+    let chasing = ModelUnitResult { dbnum, ..super::unit("24384/3", UnitGenStatus::Failed) };
+    let root = ledger::parse_root(&failed.root_refno).unwrap();
+    let retired = RetiredRoots::from([(dbnum, root)]);
+    let clear = |status, units: &[ModelUnitResult]| {
+        handoff_units_settled_for_clear(status, None, units, &retired)
     };
+    assert!(clear(Success, &[]));
+    assert!(clear(Success, std::slice::from_ref(&generated)));
+    assert!(!clear(Partial, &[]));
+    assert!(!clear(Partial, std::slice::from_ref(&generated)));
+    assert!(!clear(Success, std::slice::from_ref(&failed)));
+    assert!(!clear(Partial, &[failed.clone(), chasing]));
+    assert!(clear(Partial, &[generated, failed.clone()]));
+    assert!(!clear(Partial, &[ModelUnitResult { dbnum: dbnum + 1, ..failed }]));
+}
 
-    assert!(handoff_units_settled_for_clear(
-        ManualUpdateStatus::Success,
-        None,
-        &[],
-    ));
-    assert!(handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[
-            unit(root_ok, UnitGenStatus::Generated),
-            unit(root_dead, UnitGenStatus::Failed),
-        ],
-    ));
-    assert!(!handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[
-            unit(root_ok, UnitGenStatus::Generated),
-            unit(root_chasing, UnitGenStatus::Failed),
-        ],
-    ));
-    assert!(!handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[],
-    ));
+#[tokio::test]
+async fn failed_deletion_keeps_handoff_until_retry_and_respects_newer_generation() {
+    use crate::model::cross_db_handoff as pending;
+    use crate::model_domain::model_root_ledger as ledger;
+    use crate::runtime_exec::{
+        batch_types::try_generation_root,
+        projection_removal::{self, RemovalRequest, TombstoneSink},
+    };
+    let dbnum = 996_843;
+    let name = "24381/4321";
+    let root = ledger::parse_root(name).unwrap();
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("retirement").await.unwrap();
+    db.query("CREATE inst_relate:old SET src='24381/4321';").await.unwrap().check().unwrap();
+    let generation = pending::record_pending_handoff_on(&db, dbnum, 7998, &[name.to_owned()])
+        .await.unwrap().unwrap().generation;
+    ledger::record_refused(dbnum, root, "EQUI", 26, "fixture");
+    let failed = ModelUnitResult { dbnum, ..super::unit(name, UnitGenStatus::Failed) };
+    let units = [failed.clone(), failed];
+    let mut warnings = Vec::new();
+    let applied = batch(BatchStatus::Applied, "ok");
+    let allow = |retired: &RetiredRoots| {
+        handoff_units_settled_for_clear(ManualUpdateStatus::Partial, Some(&applied), &units, retired)
+    };
+    let database = &db;
+    let delete = |root| async move {
+        let _removal = projection_removal::remove_subtree(RemovalRequest {
+            subtrees: vec![root],
+            lock_roots: vec![],
+            tombstone: TombstoneSink::None,
+        }).await?;
+        database.query("DELETE inst_relate:old;").await?.check()?;
+        Ok(())
+    };
+    let held = try_generation_root(&root.to_pdms_str()).unwrap();
+    let retired = retire_refused_roots(&units, &mut warnings, delete).await;
+    assert_eq!(warnings.len(), 1, "同一根只删一次");
+    assert!(!allow(&retired));
+    assert_eq!(pending::load_pending_on(&db, dbnum).await.unwrap().unwrap().generation, generation);
+    let rows = db.query("SELECT VALUE src FROM inst_relate:old;").await.unwrap().check()
+        .unwrap().take::<Vec<String>>(0).unwrap();
+    assert_eq!(rows, [name]);
+    drop(held);
+    let retired = retire_refused_roots(&units, &mut warnings, delete).await;
+    assert!(allow(&retired));
+    assert!(ledger::entry(dbnum, root).unwrap().is_refused());
+    assert!(db.query("SELECT VALUE src FROM inst_relate:old;").await.unwrap().check()
+        .unwrap().take::<Vec<String>>(0).unwrap().is_empty());
+    let newer = pending::record_pending_handoff_on(&db, dbnum, 7999, &[name.to_owned()])
+        .await.unwrap().unwrap().generation;
+    pending::clear_pending_up_to_on(&db, dbnum, generation).await.unwrap();
+    assert_eq!(pending::load_pending_on(&db, dbnum).await.unwrap().unwrap().generation, newer);
+    pending::clear_pending_up_to_on(&db, dbnum, newer).await.unwrap();
+    assert!(pending::load_pending_on(&db, dbnum).await.unwrap().is_none());
     ledger::forget_dbnum(dbnum);
 }
 
@@ -1570,13 +1589,14 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
 
     assert_eq!(
-        task_catalogue_stamps(&job, &[unit(whole_root, UnitGenStatus::Generated)]),
+        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)]),
         None,
         "显式目录级联根未全部成功时不得盖落款"
     );
 
     let merged = task_catalogue_stamps(
         &job,
+        ModelPhase::WholeLibrary,
         &[
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
@@ -1593,6 +1613,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
     let narrow = task_catalogue_stamps(
         &narrow_job,
+        ModelPhase::Executed,
         &[
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
@@ -1670,4 +1691,160 @@ fn the_data_task_scope_registers_the_seams_of_the_lower_layers_first() {
     register_task_seams();
     assert!(crate::e3d_direct::primitives::dependency_progress_sink_registered());
     assert!(crate::e3d_direct::primitives::active_source_token_registered());
+}
+
+#[tokio::test]
+async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() {
+    use crate::model::write_behind::RootsFlushOutcome;
+    use aios_increment::reconcile::startup_model_recovery_plan;
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, commit_task_end_on};
+
+    #[derive(serde::Deserialize)]
+    struct Row {
+        applied_sesno: i32,
+        model_sesno: i32,
+        model_generator: String,
+    }
+    for (enabled, applied, window_end, base, expected_model) in [
+        (false, 26, 26, 25, 25), // 关闭模型，留待恢复
+        (true, 26, 26, 25, 26),  // 已执行的空窗
+        (true, 25, 26, 25, 25),  // 数据水位未到
+        (true, 27, 27, 26, 25),  // 左端不连续
+        (true, 25, 25, 25, 25),  // 截窗
+    ] {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("window_end").await.unwrap();
+        db.query(format!(
+            "CREATE dbnum_watermark:7997 SET applied_sesno={applied}, model_sesno=25, model_generator='old';"
+        )).await.unwrap().check().unwrap();
+        let phase = ModelPhase::for_window(false, model_phase_is_deferred(enabled, true));
+        let latest = window_end.max(26);
+        let mut status = ManualUpdateStatus::Success;
+        let complete = batch_round_complete(Some(window_end), latest, status, &[]);
+        let model = (phase.awaits_durable("DESI") && complete).then(|| {
+            model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched)
+        });
+        let end = TaskEnd {
+            dbnum: 7997,
+            target_sesno: latest,
+            data: None,
+            target_time: None,
+            model,
+            model_base_sesno: Some(base),
+        };
+        let conn = &db;
+        let done = completion::finish(end, &mut status, &mut Vec::new(), |end, _| async move {
+            commit_task_end_on(conn, &end, "new", 2 * 1024 * 1024, None).await
+        }).await;
+        assert_eq!(done, TaskCompletion::Committed);
+        let row = db.query("SELECT * FROM ONLY dbnum_watermark:7997;")
+            .await.unwrap().check().unwrap().take::<Option<Row>>(0).unwrap().unwrap();
+        assert_eq!((row.applied_sesno, row.model_sesno), (applied, expected_model));
+        assert_eq!(row.model_generator, if expected_model == 26 { "new" } else { "old" });
+        if !enabled {
+            assert!(startup_model_recovery_plan(row.applied_sesno, row.model_sesno).is_some());
+        }
+    }
+}
+
+#[test]
+fn mixed_window_replays_only_on_a_proven_final_data_version() {
+    use crate::runtime_exec::manual_update::window_model_floor;
+    let mut job = FrozenBatch {
+        task_id: "mixed".into(),
+        project: "P".into(),
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        phase: DataPhase::Design,
+        epoch_id: 1,
+        intent: BatchIntent::ApplyWindow,
+        model_start_sesno: Some(0),
+        path: "P/db7997".into(),
+        file_name: "db7997".into(),
+        start_sesno: 26,
+        end_sesno: 30,
+        previous_observed_sesno: 25,
+        frozen_source_token: None,
+        reinit_requested: false,
+        regen_roots: Vec::new(),
+        catalogue_stamps: Default::default(),
+    };
+    let mut applied = batch(BatchStatus::Applied, "ok");
+    applied.end_sesno = 30;
+    let replay = |job: &FrozenBatch, b: Option<&DataBatchResult>, covered, init, enabled| {
+        model_replay_after_window(job, b, covered, init, enabled, 30)
+    };
+    assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
+    assert_eq!(replay(&job, Some(&applied), false, true, true), None);
+    assert_eq!(replay(&job, Some(&applied), false, false, false), None);
+    applied.end_sesno = 29;
+    assert_eq!(replay(&job, Some(&applied), false, false, true), None);
+    applied.end_sesno = 30;
+    for status in [BatchStatus::Failed, BatchStatus::Skipped] {
+        let mut other = batch(status, "no");
+        other.end_sesno = 30;
+        assert_eq!(replay(&job, Some(&other), false, false, true), None);
+    }
+    assert_eq!(replay(&job, None, false, false, true), None);
+    assert_eq!(replay(&job, None, true, false, true), Some(0));
+    job.model_start_sesno = Some(12);
+    applied.model_base_sesno = Some(25);
+    assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
+    applied.model_base_sesno = Some(12);
+    assert_eq!(replay(&job, None, true, false, true), Some(12));
+    assert_eq!(replay(&job, Some(&applied), false, false, true), None);
+    job.model_start_sesno = None;
+    assert_eq!(replay(&job, None, true, false, true), None);
+    job.catalogue_stamps.insert(6001, 10);
+    assert_eq!(replay(&job, None, true, false, true), Some(30));
+    let retained = Some(&[11, 12, 25, 30][..]);
+    let floor = |recovery, requested| window_model_floor(recovery, requested, retained);
+    assert_eq!(floor(Some(11), Some(12)), Some(11));
+    assert_eq!(floor(Some(12), Some(11)), Some(11));
+    assert_eq!(floor(Some(0), Some(11)), Some(11));
+    assert_eq!(floor(Some(12), Some(0)), Some(12));
+    assert_eq!(floor(Some(0), None), Some(0));
+    assert_eq!(floor(None, Some(0)), None);
+}
+
+#[test]
+fn a_merged_request_does_not_turn_a_healthy_data_window_into_a_wipe() {
+    use crate::runtime_exec::manual_update::window_model_floor;
+    use aios_increment::discovery::merged_watermark_wipe_reason;
+    let chain = [15, 25, 30];
+    let recovery = Some(15);
+    let requested = Some(12);
+    assert_eq!(window_model_floor(recovery, requested, Some(&chain)), recovery);
+    assert_eq!(window_model_floor(recovery, requested, None), recovery);
+    assert_eq!(merged_watermark_wipe_reason(&chain, 25, recovery.map(i64::from), 30), None);
+    assert!(merged_watermark_wipe_reason(&chain, 25, requested.map(i64::from), 30).is_some());
+}
+
+#[test]
+fn full_replay_uses_all_target_roots_and_keeps_window_side_actions_exactly_once() {
+    use ModelWorkAction::{CascadeExpand, DeleteCleanup, PostRegenAabb, RegenRoot, Transform};
+    let item = |action, target: &str| ModelWorkItem {
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        source_end_sesno: 30,
+        action,
+        target_refno: target.into(),
+        noun: "EQUI".into(),
+    };
+    let roots = vec![item(RegenRoot, "24381/1"), item(RegenRoot, "24381/2")];
+    let mut planned = roots.clone();
+    planned.push(item(DeleteCleanup, "24381/3"));
+    let window = vec![
+        item(DeleteCleanup, "24381/3"),
+        item(Transform, "24381/4"),
+        item(CascadeExpand, "24381/5"),
+        item(PostRegenAabb, "24381/4"),
+    ];
+    let (regen, side) = model_replay_work(planned, window.clone());
+    assert_eq!(regen, roots);
+    assert_eq!(side.len(), window.len());
+    assert!(window.iter().all(|item| side.contains(item)));
+    for unit in regen.iter().map(unit_task_from_regen_item) {
+        assert!(unit.transform.is_none() && unit.unit_publish.is_none());
+    }
 }
