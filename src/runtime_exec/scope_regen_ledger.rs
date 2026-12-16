@@ -1,5 +1,6 @@
 //! 强制范围重生成的未完成留痕账本 `model_scope_regen`（issue #59 根因 2）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
@@ -167,7 +168,7 @@ pub async fn load_all_on(db: &Surreal<Any>) -> anyhow::Result<Vec<PendingScope>>
         .check()
         .context("load pending scope regenerations statement")?;
     response
-        .take(0)
+        .take_serde(0)
         .context("decode pending scope regenerations")
 }
 

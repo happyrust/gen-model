@@ -1,11 +1,11 @@
 //! 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 //! 计划与 16 问决策表：`docs/plans/2026-09-09-setup-wizard-web-frontend.md`；口径 ADR-069。
 //! 1. **配置真值是 `DbOption.toml` 文件**，本模块只是它的 HTTP 读写口。写盘走 `toml_edit`
-//!    先落 `DbOption.toml.bak`。唯一的例外是**介质**（`mem` / `rocksdb`）：它不在文件里、
-//!    由 `AIOS_STORE_MODE` > 配置文件 `store_mode` > 默认 rocksdb 分层决定（ADR-083 修订）；
+//!    先落 `DbOption.toml.bak`。唯一的例外是**介质**（`mem` / `surrealkv` / `rocksdb`）：它不在文件里、
+//!    由 `AIOS_STORE_MODE` > 配置文件 `store_mode` > 默认 surrealkv 分层决定（ADR-083 修订）；
 //!    向导第②步提供两档选择（external / memory），选中档写进 `store_mode` 持久化，
 //! 3. **两个判据各管一件事**：设置模式（启动臂）= 配置无效（`project_path` 缺/不存在，或
-//!    `rocksdb` 档的 `v_ip`/`v_port` 留空）；哨兵
+//!    持久档的 `v_ip`/`v_port` 留空）；哨兵
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -61,7 +61,7 @@ fn workspace_of(config_path: &Path) -> PathBuf {
 // 判据：设置模式（启动臂）与首跑哨兵（跳转旗）
 
 /// 配置无效 → 设置模式的理由；`None` = 正常启动。
-/// 只认两条：`project_path` 缺/不存在；`rocksdb` 档的库地址留空（`mem` 档不需要地址）。
+/// 只认两条：`project_path` 缺/不存在；持久档的库地址留空（`mem` 档不需要地址）。
 /// 空地址是出厂形态（Q15），回设置模式是安全的逃生门。**填了地址但连不上不算**
 /// ——判据只看配置文件自身，不做网络探测，理由见模块 doc。
 pub fn setup_mode_reason(option: &aios_core::options::DbOption) -> Option<String> {
@@ -89,7 +89,7 @@ pub(crate) fn setup_mode_reason_for(
     if !Path::new(project_path).is_dir() {
         return Some(format!("project_path 不存在或不是目录：{project_path}"));
     }
-    if store != aios_database::options::StoreMode::Mem && (v_ip.trim().is_empty() || v_port == 0) {
+    if store.is_durable() && (v_ip.trim().is_empty() || v_port == 0) {
         return Some(format!("介质 {} 需要 v_ip / v_port，当前未设置（v_port=0 是未设置哨兵值）", store.as_str()));
     }
     None
@@ -170,7 +170,7 @@ pub struct SetupConfigPatch {
     pub module: Option<String>,
     pub project_code: Option<i64>,
     pub surreal_ns: Option<String>,
-    /// 介质选择（ADR-083 修订，2026-10）：向导第②步的两档之一（`mem` / `rocksdb`，
+    /// 介质选择（ADR-083 修订，2026-10）：向导第②步的介质选择（`mem` / `surrealkv` / `rocksdb`，
     /// 旧别名照认），写进 `DbOption.toml` 持久化；环境变量 `AIOS_STORE_MODE` 仍能盖它。
     #[serde(default)]
     pub store_mode: Option<String>,
@@ -195,7 +195,7 @@ fn validate_patch(patch: &SetupConfigPatch) -> Vec<String> {
         && aios_database::options::parse_store_mode(Some(mode)).is_none()
     {
         problems.push(format!(
-            "store_mode 不是可识别的介质（mem / rocksdb）：{mode:?}"
+            "store_mode 不是可识别的介质（mem / surrealkv / rocksdb）：{mode:?}"
         ));
     }
     if let Some(port) = patch.v_port.as_deref()
@@ -263,7 +263,7 @@ fn apply_patch(document: &mut toml_edit::DocumentMut, patch: &SetupConfigPatch) 
         };
         set(document, "surreal_ns", item);
     }
-    // `store_mode` 落盘成规范写法（`mem` / `rocksdb`）：它是向导持久化的介质档，
+    // `store_mode` 落盘成规范写法（`mem` / `surrealkv` / `rocksdb`）：它是向导持久化的介质档，
     // 环境变量没说时按这一行跑（ADR-083 修订）。空白当没带，认不出的已被校验拦下。
     if let Some(mode) = patch.store_mode.as_deref()
         && let Some(parsed) = aios_database::options::parse_store_mode(Some(mode))
@@ -326,7 +326,7 @@ fn u32_array(values: &[u32]) -> toml_edit::Array {
 }
 
 // 合并后的整份文档校验（`merged_document_problem`）随自带存储两档一起退役。
-// 本进程从此一台库都不拉，没有 bind 这回事了；`rocksdb` 档空地址只会安全地回设置
+// 本进程从此一台库都不拉，没有 bind 这回事了；持久档空地址只会安全地回设置
 
 /// 读文档 → 应用补丁 → 合并后校验 → `.bak` → 原路写回。返回动过的键。
 fn write_config(config_path: &Path, patch: &SetupConfigPatch) -> anyhow::Result<Vec<&'static str>> {
@@ -626,13 +626,27 @@ pub struct StoreProbeRequest {
     pub v_port: String,
 }
 
-/// 库连通与版本：对 `http://ip:port/version` 手拼一个 HTTP/1.1 GET（SurrealDB 的 HTTP 面
-/// 与 ws 同端口）。不引 HTTP 客户端依赖——仓内先例是 `main.rs` 的 trace 子命令直接喊
-/// curl，这里连子进程都省了。版本门（Q14）：必须 2.1.x（本仓 fork 口径；官方 2.1 与
-/// fork 在 `/version` 上分不出来，这道门挡的是 3.x / 2.0 这类一定坏的档）。
+/// 只接受本分支的正式服务版本。允许官方构建元数据，拒绝预发布版本和子串命中。
+fn supported_store_version(body: &str) -> bool {
+    let version = body.trim().strip_prefix("surrealdb-").unwrap_or(body.trim());
+    match version.split_once('+') {
+        None => version == "4.0.2",
+        Some(("4.0.2", build)) => build.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }),
+        _ => false,
+    }
+}
+
+/// 配置向导沿用 fork_ok 字段表示服务版本可用。
 async fn probe_store_version(ip: &str, port: &str) -> serde_json::Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    if ip.trim().is_empty() || ip.trim().contains(char::is_whitespace)
+        || !matches!(port.trim().parse::<u16>(), Ok(1..))
+    {
+        return json!({ "reachable": false, "error": "数据库地址或端口无效" });
+    }
     let address = format!("{}:{}", ip.trim(), port.trim());
     let connect = tokio::net::TcpStream::connect(&address);
     let mut stream = match tokio::time::timeout(std::time::Duration::from_secs(3), connect).await {
@@ -648,7 +662,7 @@ async fn probe_store_version(ip: &str, port: &str) -> serde_json::Value {
     let exchange = async {
         stream.write_all(request.as_bytes()).await?;
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).await?;
+        stream.take(16 * 1024).read_to_end(&mut raw).await?;
         Ok::<Vec<u8>, std::io::Error>(raw)
     };
     let raw = match tokio::time::timeout(std::time::Duration::from_secs(3), exchange).await {
@@ -674,7 +688,7 @@ async fn probe_store_version(ip: &str, port: &str) -> serde_json::Value {
                 text.lines().next().unwrap_or("空响应")) });
     }
     let version = body.to_string();
-    let fork_ok = version.contains("2.1.");
+    let fork_ok = supported_store_version(&version);
     json!({ "reachable": true, "version": version, "fork_ok": fork_ok })
 }
 
@@ -1011,8 +1025,18 @@ pub async fn run_setup_mode(reason: String) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// 设置模式判据真值表：只有「project_path 缺/不存在」与「rocksdb 档地址留空」
-    /// 两条。`mem` 不需要地址；`rocksdb` 空地址连不出去，进设置模式当逃生门；
+    #[test]
+    fn store_probe_accepts_only_stable_402() {
+        for version in ["4.0.2", "surrealdb-4.0.2", "surrealdb-4.0.2+official.1234"] {
+            assert!(supported_store_version(version), "{version}");
+        }
+        for version in ["2.1.4", "3.3.5", "4.0.20", "14.0.2", "4.0.2-alpha.1", "4.0.2+", "fake-4.0.2"] {
+            assert!(!supported_store_version(version), "{version}");
+        }
+    }
+
+    /// 设置模式判据真值表：只有「project_path 缺/不存在」与「持久档地址留空」
+    /// 两条。`mem` 不需要地址；持久档空地址连不出去，进设置模式当逃生门；
     #[test]
     fn setup_mode_triggers_on_missing_project_path_or_blank_endpoint_address() {
         use aios_database::options::StoreMode;
@@ -1020,11 +1044,13 @@ mod tests {
         let real = dir.path().to_str().expect("utf8 路径");
 
         // project_path 缺/不存在：两档都进设置模式。
-        for store in [StoreMode::RocksDb, StoreMode::Mem] {
+        for store in [StoreMode::SurrealKv, StoreMode::RocksDb, StoreMode::Mem] {
             assert!(setup_mode_reason_for(store, "", "127.0.0.1", 8010).is_some());
             assert!(setup_mode_reason_for(store, "   ", "127.0.0.1", 8010).is_some());
             assert!(setup_mode_reason_for(store, "Z:/does/not/exist-9f2c", "127.0.0.1", 8010).is_some());
         }
+        assert!(setup_mode_reason_for(StoreMode::SurrealKv, real, "", 0).is_some());
+        assert!(setup_mode_reason_for(StoreMode::SurrealKv, real, "", 8010).is_some());
         // rocksdb 档 + 地址未设置（v_ip 空或 v_port=0 哨兵）= 设置模式；补齐即正常。
         assert!(setup_mode_reason_for(StoreMode::RocksDb, real, "", 0).is_some());
         assert!(setup_mode_reason_for(StoreMode::RocksDb, real, "127.0.0.1", 0).is_some());
@@ -1217,10 +1243,10 @@ room_key_word = ["-RM"]
         let path = dir.path().join("DbOption.toml");
         let factory_shape = "# 出厂注释\nproject_path = \"D:/X\"\nv_ip = \"\"\nv_port = \"0\"\n";
         std::fs::write(&path, factory_shape).unwrap();
-        let only_store = SetupConfigPatch { store_mode: Some("rocksdb".into()),..Default::default() };
+        let only_store = SetupConfigPatch { store_mode: Some("surreal-kv".into()),..Default::default() };
         assert_eq!(write_config(&path, &only_store).expect("store_mode 落盘"), vec!["store_mode"]);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(r#"store_mode = "rocksdb""#), "{text}");
+        assert!(text.contains(r#"store_mode = "surrealkv""#), "{text}");
         let rocks = SetupConfigPatch {
             store_mode: Some("external".into()),
             v_ip: Some("127.0.0.1".into()),

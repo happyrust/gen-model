@@ -9,6 +9,7 @@
 //! # 「没有 `pe_ptset` 行」不等于「老库」
 //! 空库或本来就没有 P 点的元素没有 `pe_ptset` 行属于正常状态，不作为版本判断依据。
 
+use aios_surreal_compat::TakeSerde;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
@@ -95,7 +96,11 @@ pub(crate) async fn stored_version_on(
             aios_core::model_storage::STORAGE_VERSION_RECORD
         ))
         .await?;
-    let row: Option<Row> = response.take(0)?;
+    let row: Option<Row> = match response.take_serde(0) {
+        Ok(row) => row,
+        Err(error) if aios_surreal_compat::is_missing_table_error(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     // 记录存在但 `version` 那格缺失 = 一份读不懂的记录，按「没有版本」处理。
     Ok(row.and_then(|row| row.version.map(|version| (version, row.shape, row.rebuild))))
 }
@@ -165,8 +170,9 @@ pub(crate) async fn ensure_or_check_storage_version_on(
     }
 
     let is_empty = match db.query("SELECT VALUE id FROM pe LIMIT 1;").await {
-        Ok(mut response) => match response.take::<Vec<surrealdb::sql::Thing>>(0) {
+        Ok(mut response) => match response.take::<Vec<aios_surreal_compat::Thing>>(0) {
             Ok(rows) => rows.is_empty(),
+            Err(error) if aios_surreal_compat::is_missing_table_error(&error) => true,
             Err(error) => {
                 log::warn!("解码 pe 空库探测结果失败，本次跳过: {error:#}");
                 return StartupStorageVersionState::ProbeFailed;

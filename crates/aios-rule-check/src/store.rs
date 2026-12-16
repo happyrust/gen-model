@@ -1,11 +1,12 @@
 //! 规则校验 CheckRun 与违规项 SurrealDB 持久化层（GitHub #513）。
 //! 表与索引定义在 `rs_surreal/rule_check/rule_check_tables.surql`，经 `include_str!` 冻进二进制。
-//! 遵循本仓锁定 SurrealDB 2.1.4 fork 的查询约束：
+//! 在 SurrealDB 4.0.2 中沿用 2.1.4-fork 的分页与计数约定。
 //! - 分页查询一律外包内层子查询 + `id` 平手键，避免复合索引上的 `ORDER BY ... LIMIT ... START` 缺陷；
 //! - 计数走 `array::len((SELECT VALUE id ...))`，避免未索引 `AND` + `GROUP ALL` 陷阱；
 //! - 所有时间戳以 RFC3339 字符串落库，规避 `type::string(NONE)` 报错；
 //! - 所有读/写均经由 [`RuleCheckStore`] 执行，`new(db)` 供 `mem://` 测试直接注入。
 
+use aios_surreal_compat::{TakeSerde, to_value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -713,7 +714,7 @@ impl RuleCheckStore {
     pub async fn create_run(&self, record: &CheckRunRecord) -> Result<()> {
         let db = self.conn().await?;
         db.query("CREATE rule_check_runs CONTENT $record;")
-            .bind(("record", record.clone()))
+            .bind(("record", to_value(record)?))
             .await.context("create rule_check_runs record")?.check().context("check create rule_check_runs record")?;
         Ok(())
     }
@@ -739,21 +740,21 @@ impl RuleCheckStore {
                  RETURN VALUE run_id;",
             )
             .bind(("run_id", record.run_id.clone()))
-            .bind(("status", record.status))
-            .bind(("summary", record.summary.clone()))
+            .bind(("status", record.status.as_str()))
+            .bind(("summary", to_value(&record.summary)?))
             .bind(("warnings", record.warnings.clone()))
             .bind(("error", record.error.clone()))
             .bind(("rule_pack_revision", record.rule_pack_revision))
             .bind(("rule_pack_checksum", record.rule_pack_checksum.clone()))
             .bind(("parent_run_id", record.parent_run_id.clone()))
-            .bind(("delta_stats", record.delta_stats.clone()))
+            .bind(("delta_stats", record.delta_stats.as_ref().map(to_value).transpose()?))
             .bind(("started_at", record.started_at.clone()))
             .bind(("finished_at", record.finished_at.clone()))
             .bind(("elapsed_ms", record.elapsed_ms))
             .await
             .context("update active rule_check_runs record")?
             .check().context("check update active rule_check_runs record")?;
-        let updated: Vec<String> = response.take(0).context("decode update active rule_check_runs result")?;
+        let updated: Vec<String> = response.take_serde(0).context("decode update active rule_check_runs result")?;
         Ok(!updated.is_empty())
     }
 
@@ -774,7 +775,7 @@ impl RuleCheckStore {
             .bind(("run_id", run_id.to_string()))
             .await
             .context("select rule_check_runs by run_id")?.check().context("check select rule_check_runs by run_id")?;
-        let rows: Vec<CheckRunRecord> = response.take(0).context("decode CheckRunRecord")?;
+        let rows: Vec<CheckRunRecord> = response.take_serde(0).context("decode CheckRunRecord")?;
         Ok(rows.into_iter().next())
     }
 
@@ -789,7 +790,7 @@ impl RuleCheckStore {
         let Ok(offset_i64) = i64::try_from(offset) else {
             let mut resp = db
                 .query(count_sql).await.context("count rule_check_runs")?.check().context("check count rule_check_runs")?;
-            let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
+            let total: usize = resp.take_serde::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
             return Ok(RunPage { total, limit: lim, offset, items: Vec::new(), });
         };
         let page_sql = format!(
@@ -802,8 +803,8 @@ impl RuleCheckStore {
             .bind(("limit", lim as i64))
             .bind(("offset", offset_i64))
             .await.context("list rule_check_runs")?.check().context("check list rule_check_runs")?;
-        let total: usize = response.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
-        let items: Vec<CheckRunRecord> = response.take(1).context("decode rule_check_runs page")?;
+        let total: usize = response.take_serde::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
+        let items: Vec<CheckRunRecord> = response.take_serde(1).context("decode rule_check_runs page")?;
         Ok(RunPage { total, limit: lim, offset, items, })
     }
 
@@ -813,9 +814,8 @@ impl RuleCheckStore {
         }
         let db = self.conn().await?;
         for chunk in findings.chunks(FINDINGS_INSERT_CHUNK_SIZE) {
-            let batch: Vec<CheckRunFinding> = chunk.to_vec();
             db.query("INSERT INTO rule_check_findings $rows;")
-                .bind(("rows", batch))
+                .bind(("rows", to_value(&chunk)?))
                 .await
                 .context("insert rule_check_findings chunk")?.check().context("check insert rule_check_findings chunk")?;
         }
@@ -834,7 +834,7 @@ impl RuleCheckStore {
             .bind(("seq", seq))
             .await
             .context("select single rule_check_finding")?.check().context("check select single rule_check_finding")?;
-        let rows: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding")?;
+        let rows: Vec<CheckRunFinding> = resp.take_serde(0).context("decode CheckRunFinding")?;
         Ok(rows.into_iter().next())
     }
 
@@ -852,7 +852,7 @@ impl RuleCheckStore {
             .await
             .context("select latest finished rule_check_runs")?
             .check().context("check select latest finished rule_check_runs")?;
-        let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+        let rows: Vec<CheckRunRecord> = resp.take_serde(0).context("decode latest CheckRunRecord")?;
         Ok(rows.into_iter().next())
     }
 
@@ -878,7 +878,7 @@ impl RuleCheckStore {
             .await
             .context("select latest completed rule_check_runs for identity")?
             .check().context("check select latest completed rule_check_runs for identity")?;
-        let rows: Vec<CheckRunRecord> = resp.take(0).context("decode latest CheckRunRecord")?;
+        let rows: Vec<CheckRunRecord> = resp.take_serde(0).context("decode latest CheckRunRecord")?;
         Ok(rows.into_iter().next())
     }
 
@@ -901,7 +901,7 @@ impl RuleCheckStore {
                 .bind(("offset", offset as i64))
                 .await
                 .context("list all findings chunk for run")?.check().context("check list all findings chunk for run")?;
-            let batch: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding chunk")?;
+            let batch: Vec<CheckRunFinding> = resp.take_serde(0).context("decode CheckRunFinding chunk")?;
             let count = batch.len();
             all.extend(batch);
             if count < CHUNK {
@@ -934,7 +934,7 @@ impl RuleCheckStore {
             let q = bind_finding_filter(db.query(count_sql), run_id, filter);
             let mut resp = q
                 .await.context("count rule_check_findings")?.check().context("check count rule_check_findings")?;
-            let total: usize = resp.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
+            let total: usize = resp.take_serde::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
             return Ok(FindingPage {
                 run_id: run_id.to_string(),
                 total,
@@ -955,8 +955,8 @@ impl RuleCheckStore {
 
         let mut response = q
             .await.context("query rule_check_findings")?.check().context("check query rule_check_findings")?;
-        let total: usize = response.take::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
-        let items: Vec<CheckRunFinding> = response.take(1).context("decode findings page")?;
+        let total: usize = response.take_serde::<Option<usize>>(0).context("decode findings total")?.unwrap_or(0);
+        let items: Vec<CheckRunFinding> = response.take_serde(1).context("decode findings page")?;
         Ok(FindingPage { run_id: run_id.to_string(), total, limit, offset: filter.offset, items, })
     }
 
@@ -982,11 +982,11 @@ impl RuleCheckStore {
                  RETURN VALUE run_id;",
             )
             .bind(("run_id", run_id.to_string()))
-            .bind(("status", CheckRunStatus::Cancelled))
+            .bind(("status", CheckRunStatus::Cancelled.as_str()))
             .bind(("finished_at", finished_at.to_string()))
             .bind(("error", reason.to_string()))
             .await.context("cancel active rule_check_runs")?.check().context("check cancel active rule_check_runs")?;
-        let updated_ids: Vec<String> = response.take(0).context("decode cancel active rule_check_runs result")?;
+        let updated_ids: Vec<String> = response.take_serde(0).context("decode cancel active rule_check_runs result")?;
         let transitioned = !updated_ids.is_empty();
         let refreshed = self.get_run(run_id)
             .await?

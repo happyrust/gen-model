@@ -6,7 +6,7 @@
 #      → 单实例锁 <项目副本根>/.gen-model.instance.lock 是自己的，
 #        与 9099 服务锁的真实 AVEVA 项目目录互不相干；
 #   2. v_port=8019 连 testbed 专用 SurrealDB（Start-TestSurreal.ps1 起，
-#      数据目录 python/testbed/.surreal/pytest-ams），8009 的正式库碰不到；
+#      数据目录 python/testbed/.surreal/pytest-ams-v4），8009 的正式库碰不到；
 #   3. meshes_path 指向 testbed/meshes，文件产物不混入仓库 assets。
 #
 # 项目副本用 Sync-TestbedProjects.ps1 重灌（只镜像 *000 库文件目录）。

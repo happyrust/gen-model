@@ -5,12 +5,12 @@
 //! 不等这一下进程一没行只落一半。此前这里直接调 `persist_dbnum`，那是第二个写者，跟后台
 //! worker 抢同一批行，热跑 5 次挂 2 次（`read or write conflict` 整笔回退）。内存介质那一档
 //! 没有 write-behind，由那个函数自己补落，抢不起来。
-//! **介质由环境变量 `AIOS_STORE_MODE` 说了算，本程序不自己挑**（与 `run_app` 同一个开关，
-//! ADR-083：配置文件不再参与）：`mem` 就接进程内嵌 kv-mem、跑完即消失、不碰任何外部库；
-//! `rocksdb` 就连 `DbOption.toml` 里 v_ip:v_port 那台 SurrealDB 真写。让程序自己挑介质，
+//! 介质沿用服务的环境变量和配置优先级。`mem` 就接进程内嵌 kv-mem、跑完即消失、不碰任何外部库；
+//! `surrealkv` 就连 `DbOption.toml` 里 v_ip:v_port 那台 SurrealDB 真写。让程序自己挑介质，
 //! 回执里那句「落在哪」立刻就会说谎——`PersistTarget` 的判据读的是同一个环境变量。
 //! $env:AIOS_STORE_MODE="mem"; cargo run --release --bin e3d_persist_smoke -- --dbnum 7997
 
+use aios_surreal_compat::TakeSerde;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -20,8 +20,11 @@ use surrealdb::engine::any::Any;
 use aios_database::model::service::E3dModelService;
 use aios_database::model::db_adapter;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    aios_probes::run_with_store(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let mut dbnum = 7997u32;
     let mut root: Option<String> = None;
     let mut batched = false;
@@ -84,9 +87,10 @@ async fn main() -> anyhow::Result<()> {
     if matches!(store, aios_database::options::StoreMode::Mem) {
         aios_core::SUL_DB.connect("mem://").await?;
         aios_core::SUL_DB.use_ns(&db_option.surreal_ns).use_db(&db_option.project_name).await?;
+        aios_database::runtime_exec::schema_install::init_schema_on(&aios_core::SUL_DB).await?;
         println!("介质：进程内嵌 kv-mem（mem，跑完即消失）");
     } else {
-        // `rocksdb` 那档由 `ensure_store_connected` 连配置指的那台 surreal，与 `run_app`
+        // `surrealkv` 那档由 `ensure_store_connected` 连配置指的那台 surreal，与 `run_app`
         // 同一条路——本进程一台库都不拉（ADR-074）。**介质由配置说了算，本程序不自己挑**。
         aios_database::ensure_store_connected(&db_option)
             .await
@@ -101,10 +105,8 @@ async fn main() -> anyhow::Result<()> {
                 "进程退出即消失"
             }
         );
+        aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
     }
-    // 落库路径上的谓词（整片删的 `anc CONTAINSANY`、`slice_sources_on`）全靠 `idx_*_anc`。
-    // 全新库上没人替它建，量到的就是整表扫，越往后越慢——那条曲线是缺索引画出来的。
-    aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
 
     if let Some(root) = root {
         return directed(dbnum, &root).await;
@@ -265,7 +267,7 @@ async fn bind_bench(
     use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
     use surrealdb::engine::any::connect;
     use surrealdb::opt::auth::Root;
-    use surrealdb::sql::{Array as SurArray, Value as SurValue};
+    use surrealdb::types::{Array as SurArray, Value as SurValue};
 
     anyhow::ensure!(rows > 0 && rounds > 0, "--bind-rows / --bind-rounds 要大于 0");
 
@@ -297,7 +299,8 @@ async fn bind_bench(
         .await
         .with_context(|| format!("连 {endpoint}"))?;
     if endpoint.starts_with("ws") || endpoint.starts_with("http") {
-        db.signin(Root { username: &db_option.v_user, password: &db_option.v_password, })
+        aios_core::ensure_surreal_version(&db).await?;
+        db.signin(Root { username: db_option.v_user.clone(), password: db_option.v_password.clone(), })
         .await
         .with_context(|| format!("登录 {endpoint}"))?;
     }
@@ -328,20 +331,7 @@ async fn bind_bench(
             .collect::<Vec<_>>().join(" "),
     );
 
-    // `db.query(String)` 内部那一下客户端解析，单独量一次：文本那一臂的账里有多少根本没出
-    // 本进程，看的就是它。`stringify_queries` 随后还要把 AST 打印回字符串。
-    let started = Instant::now();
-    let ast = surrealdb::syn::parse(&text_sql).context("客户端解析文本 SQL")?;
-    let client_parse = started.elapsed();
-    let started = Instant::now();
-    let restringified = ast.to_string();
-    let client_print = started.elapsed();
-    println!(
-        "BINDBENCH-CLIENT syn::parse={:?} Display={:?} 打印回来={:.2}MB（`db.query(String)` 每次都要做这两下）",
-        client_parse,
-        client_print,
-        restringified.len() as f64 / 1_048_576.0,
-    );
+    println!("BINDBENCH-CLIENT SurrealDB 4.x 直接发送 SQL 文本，无客户端 AST 解析阶段");
 
     let index_sql = aios_database::model::inst_relate::INST_RELATE_INDEX_SQL;
     let mut text_samples = Vec::new();
@@ -401,7 +391,7 @@ async fn bind_bench(
             // 服务端自报的逐句耗时：客户端那一截（渲染 / 解析 / 序列化 / 过线）全不在里面，
             let mut server = Vec::new();
             for index in 0..bound.len() + 2 {
-                if let Some((stats, _)) = response.take::<surrealdb::Value>(index) {
+                if let Some((stats, _)) = response.take::<surrealdb::types::Value>(index) {
                     server.push((index, stats.execution_time.unwrap_or_default()));
                 }
             }
@@ -460,7 +450,7 @@ async fn bind_bench_verify(
     bound: &[aios_database::model::db_adapter::BoundTable],
     rounds: usize,
 ) -> anyhow::Result<()> {
-    use surrealdb::sql::Value as SurValue;
+    use surrealdb::types::Value as SurValue;
 
     let mut mismatched = 0usize;
     for table in bound {
@@ -470,11 +460,11 @@ async fn bind_bench_verify(
             // 取成 SurrealDB 自己的值（不是 JSON）：两条路的差可能只在类型上
             let dumped = db
                 .query(format!("SELECT * FROM {} ORDER BY id;", table.table))
-                .await?.check()?.take::<surrealdb::Value>(0)?.into_inner();
+                .await?.check()?.take::<surrealdb::types::Value>(0)?;
             let SurValue::Array(rows) = dumped else {
                 anyhow::bail!("{} 的查询结果不是数组", table.table);
             };
-            dumps.push(rows.0);
+            dumps.push(rows.into_vec());
         }
         let (left, right) = (&dumps[0], &dumps[1]);
         if left.len() != right.len() {
@@ -490,7 +480,7 @@ async fn bind_bench_verify(
         {
             mismatched += 1;
             let cut = |value: &SurValue| {
-                let text = value.to_string();
+                let text = surrealdb::types::ToSql::to_sql(value);
                 text.chars().take(400).collect::<String>()
             };
             println!("BINDBENCH-DIFF {} 第 {index} 行", table.table);
@@ -848,12 +838,12 @@ async fn read_back(dbnum: u32) -> anyhow::Result<()> {
              RETURN array::len((SELECT VALUE id FROM tubi_relate WHERE dbnum={dbnum} AND model_sesno != NONE AND aabb_d != NONE AND world_trans_d != NONE));"
         ))
         .await?.check()?;
-    let inst = response.take::<Option<i64>>(0)?.unwrap_or_default();
-    let tubi = response.take::<Option<i64>>(1)?.unwrap_or_default();
-    let flat_ready = response.take::<Option<i64>>(2)?.unwrap_or_default();
-    let edges = response.take::<Option<i64>>(3)?.unwrap_or_default();
-    let meshes = response.take::<Option<i64>>(4)?.unwrap_or_default();
-    let tubi_ready = response.take::<Option<i64>>(5)?.unwrap_or_default();
+    let inst = response.take_serde::<Option<i64>>(0)?.unwrap_or_default();
+    let tubi = response.take_serde::<Option<i64>>(1)?.unwrap_or_default();
+    let flat_ready = response.take_serde::<Option<i64>>(2)?.unwrap_or_default();
+    let edges = response.take_serde::<Option<i64>>(3)?.unwrap_or_default();
+    let meshes = response.take_serde::<Option<i64>>(4)?.unwrap_or_default();
+    let tubi_ready = response.take_serde::<Option<i64>>(5)?.unwrap_or_default();
     println!(
         "READBACK inst_relate={inst} tubi_relate={tubi} 平表三件齐活={flat_ready} 管身盒与变换齐活={tubi_ready} geo_relate带本地变换={edges} inst_geo={meshes}"
     );

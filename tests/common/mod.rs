@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::SUL_DB;
 
 /// Refno of the single element carrying `name`, scoped to `dbnum` when given.
@@ -30,7 +31,7 @@ pub async fn child_of(parent: &str, noun: &str, dbnum: Option<u32>) -> String {
     let hits = query_refnos(
         &format!(
             "SELECT VALUE record::id(id) FROM pe \
-             WHERE owner = type::thing('pe', $owner) AND noun = $noun AND deleted = false{}",
+             WHERE owner = type::record('pe', $owner) AND noun = $noun AND deleted = false{}",
             dbnum_clause(dbnum)
         ),
         vec![("owner", owner), ("noun", noun.to_string())],
@@ -58,7 +59,7 @@ async fn query_refnos(sql: &str, binds: Vec<(&'static str, String)>) -> Vec<Stri
         query = query.bind(bind);
     }
     let mut response = query.await.expect("resolve target by name").check().expect("valid target lookup");
-    response.take(0).expect("decode target refnos")
+    response.take_serde(0).expect("decode target refnos")
 }
 
 fn exactly_one(hits: Vec<String>, what: &str) -> String {

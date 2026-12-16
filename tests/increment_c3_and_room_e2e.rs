@@ -10,6 +10,7 @@
 //!    - 局部变更隔离性：仅修改局部区域构件时，未受影响房间的 `room_relate`、`room_panel_relate`、`room_panel_anchor` 及查询读数零变动；
 //!    - 跨库锚点与软删过滤：验证 `room_panel_anchor` 回退、跨双房插入顺序无关的 `fn::room_relate_of` / `fn::room_height` / `fn::room_top_height` 同步配对，以及已软删构件边过滤。
 
+use aios_surreal_compat::{TakeSerde, record_id_raw};
 use aios_e3d_record::ele_data::EleData;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -49,6 +50,7 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::Point;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
+use surrealdb::types::RecordId;
 use tokio::sync::{Mutex, MutexGuard};
 
 const TEST_DBNO: u32 = 24383;
@@ -61,6 +63,7 @@ async fn isolated_mem_db(ns: &str, db_name: &str) -> Surreal<Any> {
         .await
         .expect("connect isolated mem:// surreal");
     db.use_ns(ns).use_db(db_name).await.expect("select isolated ns/db");
+    define_embedded_functions_on(&db).await.expect("install isolated model and room schema");
     db
 }
 
@@ -82,7 +85,10 @@ fn ensure_global_sul_db_mem_connected() {
                 .block_on(async {
                     match SUL_DB.connect("mem://").await {
                         Ok(()) => {}
-                        Err(surrealdb::Error::Api(surrealdb::error::Api::AlreadyConnected)) => {}
+                        Err(error) if matches!(
+                            error.connection_details(),
+                            Some(surrealdb::types::ConnectionError::AlreadyConnected)
+                        ) => {}
                         Err(error) => panic!("SUL_DB connect mem:// failed: {error}"),
                     }
                 });
@@ -106,7 +112,7 @@ async fn table_count(db: &Surreal<Any>, table: &str) -> i64 {
         .query(format!("RETURN array::len((SELECT VALUE id FROM {table}));"))
         .await.expect("query table count").check().expect("check table count sql");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("decode table count")
         .unwrap_or_default()
 }
@@ -116,7 +122,7 @@ async fn record_count(db: &Surreal<Any>, table: &str, record_id: &str) -> i64 {
         .query(format!("RETURN array::len((SELECT VALUE id FROM {table}:⟨{record_id}⟩));"))
         .await.expect("query record count").check().expect("check record count sql");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("decode record count")
         .unwrap_or_default()
 }
@@ -129,77 +135,65 @@ async fn has_inline_geometry(db: &Surreal<Any>, record_id: &str) -> bool {
         ))
         .await.expect("query inline geometry").check().expect("check inline geometry sql");
     response
-        .take::<Option<bool>>(0)
+        .take_serde::<Option<bool>>(0)
         .expect("decode inline geometry")
         .unwrap_or_default()
 }
 
 async fn dump_table_ids(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
     let mut response = db
-        .query(format!("SELECT VALUE <string>id FROM {table};"))
+        .query(format!("SELECT VALUE id FROM {table};"))
         .await.expect("query table ids").check().expect("check table ids sql");
     response
-        .take::<Vec<String>>(0)
+        .take::<Vec<RecordId>>(0)
         .expect("decode table ids")
-        .into_iter()
+        .iter()
+        .map(record_id_raw)
         .collect()
 }
 
 async fn dump_edge_endpoints(db: &Surreal<Any>, table: &str) -> BTreeSet<String> {
+    #[derive(serde::Deserialize)]
+    struct Edge {
+        source: RecordId,
+        target: RecordId,
+    }
     let mut response = db
-        .query(format!("SELECT VALUE string::concat(<string>in, '->', <string>out) FROM {table};"))
+        .query(format!("SELECT in AS source, out AS target FROM {table};"))
         .await.expect("query edge endpoints").check().expect("check edge endpoints sql");
     response
-        .take::<Vec<String>>(0)
+        .take_serde::<Vec<Edge>>(0)
         .expect("decode edge endpoints")
         .into_iter()
+        .map(|edge| format!("{}->{}", record_id_raw(&edge.source), record_id_raw(&edge.target)))
         .collect()
 }
 
-/// 房间归属边标准化快照：`(panel, element, room_num)`，忽略随机 RELATE id。
+/// 保留边的方向和房间号，按业务键比较端点，忽略随机生成的关系 ID。
+async fn dump_room_edges(db: &Surreal<Any>, table: &str) -> BTreeSet<(String, String, String)> {
+    #[derive(serde::Deserialize)]
+    struct Edge {
+        source: RecordId,
+        target: RecordId,
+        room_num: String,
+    }
+    let mut response = db
+        .query(format!("SELECT in AS source, out AS target, room_num ?? '' AS room_num FROM {table};"))
+        .await.expect("query room edges").check().expect("check room edges sql");
+    response
+        .take_serde::<Vec<Edge>>(0)
+        .expect("decode room edges")
+        .into_iter()
+        .map(|edge| (record_id_raw(&edge.source), record_id_raw(&edge.target), edge.room_num))
+        .collect()
+}
+
 async fn dump_room_relate_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        panel: String,
-        element: String,
-        #[serde(default)]
-        room_num: String,
-    }
-    let mut response = db
-        .query(
-            "SELECT <string>in AS panel, <string>out AS element, room_num ?? '' AS room_num \
-             FROM room_relate;",
-        )
-        .await.expect("query room_relate triples").check().expect("check room_relate triples sql");
-    response
-        .take::<Vec<Row>>(0)
-        .expect("decode room_relate triples")
-        .into_iter()
-        .map(|row| (row.panel, row.element, row.room_num))
-        .collect()
+    dump_room_edges(db, "room_relate").await
 }
 
-/// 面板拓扑边标准化快照：`(room, panel, room_num)`。
 async fn dump_room_panel_triples(db: &Surreal<Any>) -> BTreeSet<(String, String, String)> {
-    #[derive(serde::Deserialize)]
-    struct Row {
-        room: String,
-        panel: String,
-        #[serde(default)]
-        room_num: String,
-    }
-    let mut response = db
-        .query(
-            "SELECT <string>in AS room, <string>out AS panel, room_num ?? '' AS room_num \
-             FROM room_panel_relate;",
-        )
-        .await.expect("query room_panel_relate triples").check().expect("check room_panel_relate triples sql");
-    response
-        .take::<Vec<Row>>(0)
-        .expect("decode room_panel_relate triples")
-        .into_iter()
-        .map(|row| (row.room, row.panel, row.room_num))
-        .collect()
+    dump_room_edges(db, "room_panel_relate").await
 }
 
 async fn spatial_epoch_of(db: &Surreal<Any>) -> i64 {
@@ -207,7 +201,7 @@ async fn spatial_epoch_of(db: &Surreal<Any>) -> i64 {
         .query("SELECT VALUE value FROM ONLY spatial_epoch:current;")
         .await.expect("query spatial_epoch").check().expect("check spatial_epoch sql");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("decode spatial_epoch")
         .unwrap_or_default()
 }
@@ -681,7 +675,7 @@ async fn c3_2_descendant_then_ancestor_overlap_redraw_conserves_single_row_and_u
     assert_eq!(table_count(&db, "geo_relate").await, 2, "geo_relate 边数不得因重叠重画翻倍");
     let min_x_p2: Option<f64> = db
         .query("SELECT VALUE aabb_d.mins[0] FROM ONLY inst_relate:⟨24383_600⟩;")
-        .await.expect("read aabb p2").check().expect("read aabb p2 sql").take(0).expect("decode min_x p2");
+        .await.expect("read aabb p2").check().expect("read aabb p2 sql").take_serde(0).expect("decode min_x p2");
     assert_eq!(min_x_p2, Some(500.0), "祖先覆盖重画必须刷新成员几何盒为 P2（500.0），不得停留在 P1");
 
     // 阶段 3：同批 persist_roots_batched 同时落 [descendant, ancestor]（成员移至 P3: x ∈ [900, 1000]）。
@@ -717,7 +711,7 @@ async fn c3_2_descendant_then_ancestor_overlap_redraw_conserves_single_row_and_u
     assert_eq!(table_count(&db, "geo_relate").await, 2);
     let min_x_p3: Option<f64> = db
         .query("SELECT VALUE aabb_d.mins[0] FROM ONLY inst_relate:⟨24383_600⟩;")
-        .await.expect("read aabb p3").check().expect("read aabb p3 sql").take(0).expect("decode min_x p3");
+        .await.expect("read aabb p3").check().expect("read aabb p3 sql").take_serde(0).expect("decode min_x p3");
     assert_eq!(min_x_p3, Some(900.0), "同批重叠落库后成员几何盒应更新为 P3");
 }
 
@@ -791,7 +785,7 @@ async fn c3_3_block_and_primitive_rows_erase_independently_preserving_shared_ins
         )
         .await
         .expect("query after first cascade")
-        .check().expect("check after first cascade").take(0).expect("decode after first cascade");
+        .check().expect("check after first cascade").take_serde(0).expect("decode after first cascade");
     assert_eq!(after_first, vec![false, true, true, true, true], "首个引用者删除时，共享 inst_info / geo_relate / inst_geo 必须全部保留");
     delete_inst_relate_cascade(&[second], 1).await.expect("cascade delete last ref");
     let after_last: Vec<bool> = SUL_DB
@@ -805,7 +799,7 @@ async fn c3_3_block_and_primitive_rows_erase_independently_preserving_shared_ins
         )
         .await
         .expect("query after last cascade")
-        .check().expect("check after last cascade").take(0).expect("decode after last cascade");
+        .check().expect("check after last cascade").take_serde(0).expect("decode after last cascade");
     assert_eq!(after_last, vec![false, false, false, true], "最后引用者删除后 inst_info 与 geo_relate 回收，而共享 inst_geo 绝不顺带删除");
 }
 
@@ -949,7 +943,9 @@ async fn c3_5_different_dchc_codes_plan_identical_regen_roots_and_persist_identi
                 },
             ],
         );
-        persist_roots_batched(target, &base_store, TEST_DBNUM, &[bran_root, sib_root], None).await.expect("seed base model");
+        let seeded = persist_roots_batched(target, &base_store, TEST_DBNUM, &[bran_root, sib_root], None)
+            .await.expect("seed base model");
+        assert!(seeded.failed.is_empty(), "{:?}", seeded.failed);
         let redraw_store = ModelMemoryStore::default();
         for regen_ref in &regen_roots {
             assert_eq!(*regen_ref, refno_enum(BRAN));
@@ -1036,7 +1032,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     );
     let init_res = persist_roots_batched(target, &init_store, TEST_DBNUM, &[root_a, root_b], None)
         .await.expect("initial batched persist");
-    assert!(init_res.failed.is_empty());
+    assert!(init_res.failed.is_empty(), "{:?}", init_res.failed);
     db.query(
         "RELATE pe:⟨24383_9001⟩->room_relate:⟨24383_9001_24383_11⟩->pe:⟨24383_11⟩ \
             SET room_num = 'R101', inside_count = 8, center_dist = 10.0;
@@ -1061,7 +1057,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     );
     let redraw_res = persist_roots_batched(target, &redraw_store, TEST_DBNUM, &[root_a], None)
         .await.expect("redraw root_a batched");
-    assert!(redraw_res.failed.is_empty());
+    assert!(redraw_res.failed.is_empty(), "{:?}", redraw_res.failed);
     assert_eq!(redraw_res.rows.expect("rows").removed, 1);
     assert_eq!(
         dump_table_ids(&db, "inst_relate").await,
@@ -1071,7 +1067,7 @@ async fn c3_1_batched_persist_reclaims_stale_tube_and_element_without_touching_s
     assert_eq!(table_count(&db, "tubi_relate").await, 1, "管身重写后仍只留 1 条");
     let tube_scale_z: Vec<f64> = db
         .query("SELECT VALUE world_trans_d.scale[2] FROM tubi_relate;")
-        .await.expect("query tube scale").check().expect("check tube scale sql").take(0).expect("decode tube scale");
+        .await.expect("query tube scale").check().expect("check tube scale sql").take_serde(0).expect("decode tube scale");
     assert_eq!(tube_scale_z, vec![50.0], "同身份管身重画后必须刷新为新长度 50.0，不得被旧 trans 钉在 144.875");
     assert_eq!(
         dump_room_relate_triples(&db).await,
@@ -1091,7 +1087,6 @@ async fn ct_d8_ri12_cross_room_move_and_straddle_edges_match_full_rebuild_endpoi
     let db_incr = isolated_mem_db("ct_d8_ri12", "incremental").await;
     let db_full = isolated_mem_db("ct_d8_ri12", "full_rebuild").await;
     for db in [&db_incr, &db_full] {
-        define_embedded_functions_on(db).await.expect("define embedded room functions");
         db.query(
             "CREATE pe:⟨24383_8101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R101';
              CREATE pe:⟨24383_8102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R102';
@@ -1167,7 +1162,7 @@ async fn ct_d8_ri12_cross_room_move_and_straddle_edges_match_full_rebuild_endpoi
     );
     let code_after_move: Vec<String> = db_incr
         .query("RETURN fn::room_code(pe:⟨24383_8301⟩) ?? [];")
-        .await.expect("query room_code after move").check().expect("check room_code sql").take(0).expect("decode room_code");
+        .await.expect("query room_code after move").check().expect("check room_code sql").take_serde(0).expect("decode room_code");
     assert_eq!(code_after_move, vec!["1RX-R102".to_string()]);
     let e1_straddle = ComponentFixture {
         refno: refno_enum(8301),
@@ -1198,12 +1193,12 @@ async fn ct_d8_ri12_cross_room_move_and_straddle_edges_match_full_rebuild_endpoi
         .query("RETURN fn::room_code(pe:⟨24383_8301⟩) ?? [];")
         .await
         .expect("query straddle room_code incr")
-        .check().expect("check straddle room_code incr").take(0).expect("decode straddle room_code incr");
+        .check().expect("check straddle room_code incr").take_serde(0).expect("decode straddle room_code incr");
     let code_full: Vec<String> = db_full
         .query("RETURN fn::room_code(pe:⟨24383_8301⟩) ?? [];")
         .await
         .expect("query straddle room_code full")
-        .check().expect("check straddle room_code full").take(0).expect("decode straddle room_code full");
+        .check().expect("check straddle room_code full").take_serde(0).expect("decode straddle room_code full");
     assert_eq!(code_incr, vec!["1RX-R102".to_string()], "跨双房时更靠近房 B 中心的 R102 应由 center_dist 胜出");
     assert_eq!(code_incr, code_full, "增量与全量库的 fn::room_code 必须一致");
 }
@@ -1301,7 +1296,7 @@ async fn ct_d8_delete_parent_container_and_component_clears_room_edges_and_prese
         .query(format!("RETURN fn::room_code({}) ?? [];", sib_equi.to_pe_key()))
         .await
         .expect("query sibling room_code")
-        .check().expect("check sibling room_code sql").take(0).expect("decode sibling room_code");
+        .check().expect("check sibling room_code sql").take_serde(0).expect("decode sibling room_code");
     assert_eq!(sib_code, vec!["1RX-R101".to_string()], "兄弟父容器投票房间码必须保持 1RX-R101");
     let tree_refnos: BTreeSet<RefU64> = GLOBAL_AABB_TREE
         .read()
@@ -1473,7 +1468,6 @@ async fn ct_d8_room_panel_topology_change_unregistration_and_idempotent_recomput
 #[tokio::test]
 async fn ct_d8_local_component_change_isolates_unrelated_rooms_and_anchors() {
     let db = isolated_mem_db("ct_d8_isolation", "unrelated_rooms").await;
-    define_embedded_functions_on(&db).await.expect("define embedded functions");
     db.query(
         "CREATE pe:⟨24383_9101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R301';
          CREATE pe:⟨24383_9102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R302';
@@ -1579,9 +1573,9 @@ async fn ct_d8_local_component_change_isolates_unrelated_rooms_and_anchors() {
             FROM room_panel_anchor:⟨24383_9299⟩;
         RETURN [fn::room_code(pe:⟨24383_9901⟩), fn::room_height(pe:⟨24383_9901⟩), fn::room_top_height(pe:⟨24383_9901⟩)];
     ";
-    let snapshot_area2 = |resp: &mut surrealdb::Response| -> Vec<surrealdb::Value> {
+    let snapshot_area2 = |resp: &mut surrealdb::IndexedResults| -> Vec<surrealdb::types::Value> {
         (0..4usize)
-            .map(|idx| resp.take::<surrealdb::Value>(idx).expect("take snapshot"))
+            .map(|idx| resp.take::<surrealdb::types::Value>(idx).expect("take snapshot"))
             .collect()
     };
     let mut before_resp = db
@@ -1612,7 +1606,7 @@ async fn ct_d8_local_component_change_isolates_unrelated_rooms_and_anchors() {
     apply_incremental_component_room_recompute(&db, &panels, &m1_after).await;
     let m1_code: Vec<String> = db
         .query("RETURN fn::room_code(pe:⟨24383_9301⟩) ?? [];")
-        .await.expect("query m1 code").check().expect("check m1 code").take(0).expect("decode m1 code");
+        .await.expect("query m1 code").check().expect("check m1 code").take_serde(0).expect("decode m1 code");
     assert_eq!(m1_code, vec!["1RX-R302".to_string()]);
     let mut after_resp = db.query(r901_query).await.expect("snapshot area2 after").check().expect("snapshot area2 after sql");
     let area2_after = snapshot_area2(&mut after_resp);
@@ -1633,7 +1627,6 @@ async fn ct_d8_panel_anchor_fallback_and_deleted_member_filter_keep_room_queries
     let mut results_by_order = Vec::new();
     for reverse in [false, true] {
         let db = isolated_mem_db("ct_d8_anchor", if reverse { "rev" } else { "fwd" }).await;
-        define_embedded_functions_on(&db).await.expect("define embedded functions");
         assert!(missing_embedded_functions_on(&db).await.expect("check embedded functions").is_empty(), "内置房间函数必须全部就位");
 
         // 刻意不创建面板 pe 行，模拟跨库仅同步了 room_panel_anchor 的场景。
@@ -1662,10 +1655,10 @@ async fn ct_d8_panel_anchor_fallback_and_deleted_member_filter_keep_room_queries
                  RETURN fn::room_top_height(pe:⟨24383_9501⟩);",
             )
             .await.expect("query anchor fallback").check().expect("check anchor fallback sql");
-        let room_num: Option<String> = resp.take(0).expect("room_num");
-        let room_code: Vec<String> = resp.take(1).expect("room_code");
-        let bottom: Vec<f64> = resp.take(2).expect("room_height");
-        let top: Vec<f64> = resp.take(3).expect("room_top_height");
+        let room_num: Option<String> = resp.take_serde(0).expect("room_num");
+        let room_code: Vec<String> = resp.take_serde(1).expect("room_code");
+        let bottom: Vec<f64> = resp.take_serde(2).expect("room_height");
+        let top: Vec<f64> = resp.take_serde(3).expect("room_top_height");
         assert_eq!(room_num.as_deref(), Some("R402"), "inside_count=6 的 R402 必须胜出");
         assert_eq!(room_code, vec!["1RX-R402".to_string()], "无面板 pe 时必须无缝回退 room_panel_anchor.room_code");
         assert_eq!(bottom, vec![3200.0], "底标高必须与胜出面板锚点一致");
@@ -1681,8 +1674,8 @@ async fn ct_d8_panel_anchor_fallback_and_deleted_member_filter_keep_room_queries
                  RETURN fn::room_code(pe:⟨24383_9501⟩) ?? [];",
             )
             .await.expect("query after soft delete").check().expect("check after soft delete sql");
-        let deleted_num: Option<String> = del_resp.take(0).expect("deleted room_num");
-        let deleted_code: Vec<String> = del_resp.take(1).expect("deleted room_code");
+        let deleted_num: Option<String> = del_resp.take_serde(0).expect("deleted room_num");
+        let deleted_code: Vec<String> = del_resp.take_serde(1).expect("deleted room_code");
         assert_eq!(deleted_num, None, "软删构件不得再被 fn::room_num_of 返回");
         assert!(deleted_code.is_empty(), "软删构件不得再被 fn::room_code 返回: {deleted_code:?}");
     }
@@ -1723,7 +1716,6 @@ fn build_memory_room_calculator(
 }
 
 async fn seed_three_room_pe_topology(db: &Surreal<Any>, element_seqs: &[u32]) {
-    define_embedded_functions_on(db).await.expect("define embedded room functions");
     let mut sql = String::from(
         "CREATE pe:⟨24383_8101⟩ SET noun = 'FRMW', name = '/1RX-RM01-R101';
          CREATE pe:⟨24383_8102⟩ SET noun = 'FRMW', name = '/1RX-RM01-R102';
@@ -1902,7 +1894,7 @@ async fn prod_pipeline_persist_roots_batched_cross_room_move_and_straddle_matche
             .expect("query room_code")
             .check()
             .expect("check room_code sql")
-            .take::<Vec<String>>(0)
+            .take_serde::<Vec<String>>(0)
             .expect("decode room_code")
     }
     assert_eq!(room_code_of(&db_incr, elem_move).await, vec!["1RX-R102".to_string()], "跨双房时更靠近 R102 中心的 R102 应确定性胜出");
@@ -2121,7 +2113,7 @@ async fn prod_pipeline_persist_roots_batched_shrink_and_empty_projection_reclaim
     );
     let init_res = persist_roots_batched(target, &store, TEST_DBNUM, &[root_a, root_b], Some(&calc))
     .await.expect("seed shrink/empty fixture");
-    assert!(init_res.failed.is_empty());
+    assert!(init_res.failed.is_empty(), "{:?}", init_res.failed);
     assert_eq!(init_res.room_edges, 3);
     assert_eq!(table_count(&db, "inst_relate").await, 3);
     assert_eq!(dump_room_relate_triples(&db).await.len(), 3);

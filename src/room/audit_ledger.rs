@@ -9,6 +9,7 @@
 //! - 队列有上限 [`QUEUE_CAP`]；满了这一批不复核，只记进 `skipped_batches`，面板照实显示。
 //! - 按根记：同一根再复核就覆盖它那一份；房间模型换代（定义版本变），整本账清空（旧结论对不上新模型）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -427,7 +428,7 @@ async fn pe_names(refnos: &[aios_core::RefnoEnum]) -> anyhow::Result<HashMap<aio
             .query(format!("SELECT id, noun, name FROM [{}] WHERE record::exists(id);", chunk.join(",")))
             .await?
             .check()?;
-        for row in response.take::<Vec<Row>>(0)? {
+        for row in response.take_serde::<Vec<Row>>(0)? {
             names.insert(row.id, (row.noun.unwrap_or_default(), row.name.unwrap_or_default()));
         }
     }

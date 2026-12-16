@@ -1,6 +1,7 @@
 //! 项目级规范校验规则包治理（GitHub #513 M2-3）。
 //! 能力：
 
+use aios_surreal_compat::{TakeSerde, to_value};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -299,7 +300,7 @@ async fn get_revision_on(db: &Surreal<Any>, project: &str, revision: u64) -> Res
         .bind(("revision", revision))
         .await
         .context("select rule_check_packs revision")?.check().context("check select rule_check_packs revision")?;
-    let rows: Vec<RulePackRecord> = resp.take(0).context("decode RulePackRecord")?;
+    let rows: Vec<RulePackRecord> = resp.take_serde(0).context("decode RulePackRecord")?;
     Ok(rows.into_iter().next())
 }
 
@@ -317,7 +318,7 @@ async fn latest_revision_number_on(db: &Surreal<Any>, project: &str) -> Result<u
     struct RevRow {
         revision: u64,
     }
-    let rows: Vec<RevRow> = resp.take(0).context("decode RevRow")?;
+    let rows: Vec<RevRow> = resp.take_serde(0).context("decode RevRow")?;
     Ok(rows.into_iter().next().map(|r| r.revision).unwrap_or(0))
 }
 
@@ -364,7 +365,7 @@ async fn append_revision_cas_on(
     // 1. 同一 `next_rev` 的并发双写竞争同一主记录键，失败方直接中止事务，不会误把胜出方刚写入的 active 翻成 false；
     // 2. `idx_rule_check_packs_project_rev` UNIQUE 索引作二级兜底。
     let sql = "BEGIN TRANSACTION;\
-               CREATE type::thing('rule_check_packs', [$project, $next_rev]) CONTENT $record;\
+               CREATE type::record('rule_check_packs', [$project, $next_rev]) CONTENT $record;\
                UPDATE rule_check_packs SET active = false \
                    WHERE project = $project AND active = true AND revision != $next_rev;\
                COMMIT TRANSACTION;";
@@ -372,7 +373,7 @@ async fn append_revision_cas_on(
         .query(sql)
         .bind(("project", project.to_string()))
         .bind(("next_rev", next_rev))
-        .bind(("record", record.clone()))
+        .bind(("record", to_value(&record).context("encode RulePackRecord")?))
         .await
         .context("commit new rule_check_packs revision")
         .and_then(|r| r.check().context("check commit rule_check_packs revision"));
@@ -409,7 +410,7 @@ impl RuleCheckStore {
             .query(sql)
             .bind(("project", proj.to_string()))
             .await.context("select active rule_check_packs")?.check().context("check select active rule_check_packs")?;
-        let rows: Vec<RulePackRecord> = resp.take(0).context("decode active RulePackRecord")?;
+        let rows: Vec<RulePackRecord> = resp.take_serde(0).context("decode active RulePackRecord")?;
         Ok(rows
             .into_iter()
             .next()
@@ -433,7 +434,7 @@ impl RuleCheckStore {
         let Ok(offset_i64) = i64::try_from(offset) else {
             let mut resp = db
                 .query(count_sql).bind(("project", proj.clone())).await.context("count rule_check_packs")?.check()?;
-            let total: usize = resp.take::<Option<usize>>(0)?.unwrap_or(0);
+            let total: usize = resp.take_serde::<Option<usize>>(0)?.unwrap_or(0);
             return Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items: Vec::new(), });
         };
         let page_sql = format!(
@@ -447,8 +448,8 @@ impl RuleCheckStore {
             .bind(("limit", lim as i64))
             .bind(("offset", offset_i64))
             .await.context("list rule_check_packs revisions")?.check().context("check list rule_check_packs revisions")?;
-        let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_packs total")?.unwrap_or(0);
-        let items: Vec<RulePackRecord> = resp.take(1).context("decode rule_check_packs page")?;
+        let total: usize = resp.take_serde::<Option<usize>>(0).context("decode rule_check_packs total")?.unwrap_or(0);
+        let items: Vec<RulePackRecord> = resp.take_serde(1).context("decode rule_check_packs page")?;
         Ok(RulePackRevisionPage { project: proj, total, limit: lim, offset, items, })
     }
 
@@ -681,14 +682,14 @@ mod tests {
         let mut active_resp = store.conn().await.unwrap()
             .query("SELECT VALUE revision FROM rule_check_packs WHERE project = 'AMS' AND active = true;")
             .await.unwrap().check().unwrap();
-        let active_revs: Vec<u64> = active_resp.take(0).unwrap();
+        let active_revs: Vec<u64> = active_resp.take_serde(0).unwrap();
         assert_eq!(active_revs, vec![4]);
         let after_race = store.list_rule_pack_revisions("AMS", 10, 0).await.unwrap();
         assert_eq!(after_race.total, 4);
 
         // 6. 库侧确定性主键兜底：绕过应用层直接重插同 (project, revision) 必须被 SurrealDB 拒绝
         let dup_res = store.conn().await.unwrap()
-            .query("CREATE type::thing('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
+            .query("CREATE type::record('rule_check_packs', ['AMS', 4]) CONTENT { project: 'AMS', revision: 4, active: false };")
             .await.unwrap().check();
         assert!(dup_res.is_err(), "duplicate deterministic PK must be rejected by SurrealDB");
     }

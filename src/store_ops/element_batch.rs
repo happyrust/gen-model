@@ -7,7 +7,7 @@
 //! ```
 //! DELETE pe_owner:[pe:A, NONE]..=[pe:A, ..];      -- 每个元素：它名下的子槽位（id 区间删，O(children)，无表扫）
 //! LET $uda_ids  = [ATT_UDA:A, …];   DELETE $uda_ids;
-//! LET $del_n0   = [type::thing('BRAN','A'), …];  DELETE $del_n0;   -- 每个 noun 一组（含换 noun 的旧表、墓碑的基侧 noun）
+//! LET $del_n0   = [type::record('BRAN','A'), …];  DELETE $del_n0.filter(|$id| record::exists($id));   -- 每个 noun 一组（含换 noun 的旧表、墓碑的基侧 noun）
 //! INSERT INTO pe [ … ] ON DUPLICATE KEY UPDATE name = $input.name, … RETURN NONE;   -- 见下「pe 行为什么不删」
 //! INSERT IGNORE INTO BRAN    [ … ] RETURN NONE;          -- 每个 noun 一条
 //! INSERT IGNORE INTO ATT_UDA [ … ] RETURN NONE;
@@ -24,6 +24,7 @@
 //! 逐元素的 UPSERT / UPDATE 从这里退出；读透形态刷新缓存行的 `ElementRows::read_through_statements`
 //! 不是 rocksdb 口径，不在本模块。**本模块生产路径全文不含 `UPSERT ` 与逐记录的 `UPDATE <表>:`**，源码钉守着。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap};
 
 use aios_core::RefU64;
@@ -177,6 +178,7 @@ fn render_items_with_edge_cap(
         push_array_delete(
             &mut sql,
             "uda_ids",
+            false,
             items.iter().map(|item| format!("ATT_UDA:{}", item.id())),
         );
         // noun 行按表分组：Rows 的当前 noun、换过类型的旧 noun、墓碑的基侧 noun。
@@ -214,8 +216,9 @@ fn render_items_with_edge_cap(
             push_array_delete(
                 &mut sql,
                 &format!("del_n{index}"),
+                true,
                 ids.iter()
-                    .map(|id| format!("type::thing({}, {})", sql_string(noun), sql_string(id))),
+                    .map(|id| format!("type::record({}, {})", sql_string(noun), sql_string(id))),
             );
         }
         // `pe` 行不删（模块头「pe 行为什么不删」）：它是图顶点，删了会把别的块 / 模型面挂在它身上的边一起带走。
@@ -330,13 +333,20 @@ fn flag_dependency(pe_row: &str) -> String {
     }
 }
 
-fn push_array_delete(sql: &mut String, variable: &str, ids: impl Iterator<Item = String>) {
+fn push_array_delete(
+    sql: &mut String,
+    variable: &str,
+    dynamic_table: bool,
+    ids: impl Iterator<Item = String>,
+) {
     let ids = ids.collect::<Vec<_>>();
     if ids.is_empty() {
         return;
     }
+    // 4.x 中首次出现的类型可能还没有属性表。直接 DELETE 会中止整笔替换事务。
+    let guard = if dynamic_table { ".filter(|$id| record::exists($id))" } else { "" };
     sql.push_str(&format!(
-        "LET ${variable} = [{}];\nDELETE ${variable};\n",
+        "LET ${variable} = [{}];\nDELETE ${variable}{guard};\n",
         ids.join(", ")
     ));
 }
@@ -449,7 +459,7 @@ pub fn render_item_transactions_with_limits(
     // 成员的 pe.deleted / pe.noun 与 pe_owner 决定房间构件数：每笔事务在 COMMIT 前带一次房间归属版本号 +1，
     // 与数据同事务作废构件数缓存。执行口的写行估算（`statement_check::estimate_write_rows`）把这条 UPSERT 算作
     // 一行，所以它的一行与字节都预先从上限里扣出。
-    let bump = crate::spatial::member_epoch::render_room_member_epoch_bump();
+    let bump = super::member_epoch::render_room_member_epoch_bump();
     let inner = DataTxLimits {
         max_bytes: limits.max_bytes.saturating_sub(bump.len() + 1),
         max_write_rows: limits.max_write_rows.saturating_sub(1),
@@ -805,7 +815,7 @@ mod tests {
         let uda = at(
             "LET $uda_ids = [ATT_UDA:24384_1, ATT_UDA:24384_2, ATT_UDA:24384_3, ATT_UDA:24384_4];",
         );
-        let noun_del = at("type::thing('BRAN', '24384_2')");
+        let noun_del = at("type::record('BRAN', '24384_2')");
         let pe_ins = at("INSERT INTO pe [");
         assert!(
             slots < uda && uda < noun_del && noun_del < pe_ins,
@@ -817,7 +827,7 @@ mod tests {
         );
         assert!(!sql.contains("LET $pe_ids"), "{sql}");
         // 墓碑的基侧 noun（BOX）也在 noun 删除组里。
-        assert!(sql.contains("type::thing('BOX', '24384_4')"), "{sql}");
+        assert!(sql.contains("type::record('BOX', '24384_4')"), "{sql}");
         // pe：一条批量原地替换，字段清单齐全；其余每张表一条 INSERT IGNORE；边表带 RELATION。
         assert_eq!(sql.matches("INSERT INTO pe [").count(), 1);
         assert!(
@@ -953,7 +963,7 @@ mod tests {
         let items = items_from_changes(&fixture(), &retired, DBNUM, &UdaKeyMap::empty());
         let rendered = render_items(&items, DBNUM, WriteMode::Replace);
         assert!(
-            rendered.sql.contains("type::thing('NOZZ', '24384_2')"),
+            rendered.sql.contains("type::record('NOZZ', '24384_2')"),
             "{}",
             rendered.sql
         );
@@ -1336,10 +1346,10 @@ mod tests {
             .check()
             .unwrap();
         response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<aios_surreal_compat::Thing>>(0)
             .unwrap()
             .iter()
-            .map(ToString::to_string)
+            .map(aios_surreal_compat::record_id_raw)
             .collect()
     }
 
@@ -1348,8 +1358,9 @@ mod tests {
     async fn a_split_element_lands_and_replays_to_exactly_its_member_list() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("element_batch").use_db("split").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
-            "DEFINE TABLE pe_owner TYPE RELATION IN pe OUT pe SCHEMALESS; \
+            "DEFINE TABLE OVERWRITE pe_owner TYPE RELATION IN pe OUT pe SCHEMALESS; \
              DEFINE INDEX unique_pe_owner ON pe_owner FIELDS in, out UNIQUE;",
         )
         .await
@@ -1413,9 +1424,9 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = response.take(0).unwrap();
+        let rows: Vec<Count> = response.take_serde(0).unwrap();
         assert_eq!(rows[0].n, 1);
-        assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("ZONE"));
+        assert_eq!(response.take_serde::<Option<String>>(1).unwrap().as_deref(), Some("ZONE"));
     }
 
     /// 本模块是 rocksdb 数据面**唯一**的写法出口：生产代码里不许有 UPSERT，也不许有逐记录的

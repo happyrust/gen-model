@@ -6,6 +6,7 @@
 //! 共用类型与持久层接缝见 [`super::common`]。
 //! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
+use aios_surreal_compat::{SerdeWrapper, TakeSerde};
 use std::collections::HashSet;
 
 use axum::{
@@ -638,8 +639,8 @@ async fn create_task(
             .bind(("approver_name", resolved_names.approver_name.clone()))
             .bind(("reviewer_id", assignees.reviewer_id.clone()))
             .bind(("reviewer_name", resolved_names.reviewer_name.clone()))
-            .bind(("components", request.components.clone()))
-            .bind(("attachments", request.attachments.clone()))
+            .bind(("components", SerdeWrapper(request.components.clone())))
+            .bind(("attachments", SerdeWrapper(request.attachments.clone())))
             .bind((
                 "due_date",
                 request
@@ -948,7 +949,7 @@ async fn resave_existing_task(
         .bind(("description", request.description.clone()))
         .bind(("model_name", request.model_name.clone()))
         .bind(("priority", request.priority.clone()))
-        .bind(("components", request.components.clone()))
+        .bind(("components", SerdeWrapper(request.components.clone())))
         .bind((
             "model_refnos",
             distinct_component_refnos(&request.components),
@@ -963,7 +964,7 @@ async fn resave_existing_task(
             ),
         ));
     if let Some(attachments) = request.attachments.clone() {
-        query = query.bind(("attachments", attachments));
+        query = query.bind(("attachments", SerdeWrapper(attachments)));
     }
     if let Some(due_date) = request.due_date {
         query = query.bind((
@@ -1029,7 +1030,7 @@ async fn resave_existing_task(
     )
     .await
     .ok()
-    .and_then(|mut resp| resp.take::<Vec<TaskRow>>(0).ok())
+    .and_then(|mut resp| resp.take_serde::<Vec<TaskRow>>(0).ok())
     .and_then(|rows| rows.into_iter().next());
     match reread {
         Some(row) => {
@@ -1148,7 +1149,7 @@ async fn list_tasks(Query(query): Query<TaskListQuery>) -> impl IntoResponse {
             struct CountRow {
                 total: i64,
             }
-            let count_rows: Vec<CountRow> = response.take(0).unwrap_or_default();
+            let count_rows: Vec<CountRow> = response.take_serde(0).unwrap_or_default();
             let total = count_rows.first().map(|r| r.total).unwrap_or(0);
 
             let mut tasks =
@@ -1229,7 +1230,7 @@ async fn get_task(Path(id): Path<String>) -> impl IntoResponse {
 
     match await_review_query("review.tasks.get", db.query(sql).bind(("id", id.clone()))).await {
         Ok(mut response) => {
-            let rows: Vec<TaskRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<TaskRow> = response.take_serde(0).unwrap_or_default();
             if let Some(row) = rows.into_iter().next() {
                 let task = hydrate_task_attachments(row.to_review_task()).await;
                 (
@@ -1375,14 +1376,14 @@ async fn update_task(
         q = q.bind(("priority", priority.clone()));
     }
     if let Some(ref components) = request.components {
-        q = q.bind(("components", components.clone()));
+        q = q.bind(("components", SerdeWrapper(components.clone())));
     }
     if let Some(due_date) = request.due_date {
         let dt = chrono::DateTime::from_timestamp_millis(due_date).map(|d| d.to_rfc3339());
         q = q.bind(("due_date", dt));
     }
     if let Some(ref attachments) = request.attachments {
-        q = q.bind(("attachments", attachments.clone()));
+        q = q.bind(("attachments", SerdeWrapper(attachments.clone())));
     }
 
     match await_review_query("review.tasks.update", q).await {
@@ -1395,7 +1396,7 @@ async fn update_task(
             )
             .await
             {
-                let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
                 if let Some(row) = rows.into_iter().next() {
                     let task = hydrate_task_attachments(row.to_review_task()).await;
                     // `components` 变了就同步 `review_form_model`（PMS `workflow/sync` 的 `data.models`
@@ -1859,13 +1860,13 @@ async fn get_task_history(Path(id): Path<String>) -> impl IntoResponse {
 
     #[derive(Debug, Deserialize)]
     struct HistoryRow {
-        id: surrealdb::sql::Thing,
+        id: surrealdb::types::RecordId,
         task_id: Option<String>,
         action: Option<String>,
         operator_id: Option<String>,
         operator_name: Option<String>,
         comment: Option<String>,
-        timestamp: Option<surrealdb::sql::Datetime>,
+        timestamp: Option<surrealdb::types::Datetime>,
     }
 
     let sql =
@@ -1893,11 +1894,11 @@ async fn get_task_history(Path(id): Path<String>) -> impl IntoResponse {
     .await
     {
         Ok(mut response) => {
-            let rows: Vec<HistoryRow> = response.take(0).unwrap_or_default();
+            let rows: Vec<HistoryRow> = response.take_serde(0).unwrap_or_default();
             let history: Vec<HistoryItem> = rows
                 .into_iter()
                 .map(|r| HistoryItem {
-                    id: format!("{:?}", r.id.id),
+                    id: format!("{:?}", r.id.key),
                     task_id: r.task_id.unwrap_or_default(),
                     action: r.action.unwrap_or_default(),
                     user_id: r.operator_id.unwrap_or_default(),
@@ -1962,7 +1963,7 @@ async fn list_returned_tasks() -> impl IntoResponse {
 
     match await_review_query("review.tasks.returned", db.query(sql)).await {
         Ok(mut response) => {
-            let rows: Vec<serde_json::Value> = response.take(0).unwrap_or_default();
+            let rows: Vec<serde_json::Value> = response.take_serde(0).unwrap_or_default();
             info!("[RETURNED_TASKS] 查询到 {} 条驳回任务", rows.len());
             (
                 StatusCode::OK,
@@ -2186,7 +2187,7 @@ async fn submit_to_next_node(
 
     let task_row = match task_result {
         Ok(mut resp) => {
-            let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
             match rows.into_iter().next() {
                 Some(row) => row,
                 None => {
@@ -2461,7 +2462,7 @@ async fn return_to_node(
 
     let task_row = match task_result {
         Ok(mut resp) => {
-            let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
             match rows.into_iter().next() {
                 Some(row) => row,
                 None => {
@@ -2709,7 +2710,7 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
     .await
     {
         Ok(mut resp) => {
-            let rows: Vec<CurrentNodeRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<CurrentNodeRow> = resp.take_serde(0).unwrap_or_default();
             match rows.into_iter().next() {
                 Some(row) => row.current_node.unwrap_or_else(|| "sj".to_string()),
                 None => {
@@ -2748,7 +2749,7 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
         operator_id: Option<String>,
         operator_name: Option<String>,
         comment: Option<String>,
-        timestamp: Option<surrealdb::sql::Datetime>,
+        timestamp: Option<surrealdb::types::Datetime>,
     }
 
     let history_sql = r#"
@@ -2764,7 +2765,7 @@ async fn get_workflow_history(Path(id): Path<String>) -> impl IntoResponse {
     .await
     {
         Ok(mut resp) => {
-            let rows: Vec<WorkflowRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<WorkflowRow> = resp.take_serde(0).unwrap_or_default();
             rows.into_iter()
                 .map(|r| WorkflowStep {
                     node: r.node.unwrap_or_default(),

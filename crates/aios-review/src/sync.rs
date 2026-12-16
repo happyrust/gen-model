@@ -4,6 +4,7 @@
 //! 鉴权：`review_auth_middleware` 压在本模块全部路由之上。
 //! 文件归 T2（`docs/plans/2026-09-12-review-backend-port-plan.md` §5）。
 
+use aios_surreal_compat::{SerdeWrapper, TakeSerde};
 use axum::{
     Json, Router, http::StatusCode, middleware, response::IntoResponse,
     routing::post,
@@ -106,7 +107,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
 
     let tasks: Vec<ReviewTask> = match await_review_query("review.sync.export.tasks", q).await {
         Ok(mut resp) => {
-            let rows: Vec<TaskRow> = resp.take(0).unwrap_or_default();
+            let rows: Vec<TaskRow> = resp.take_serde(0).unwrap_or_default();
             let mut hydrated = Vec::with_capacity(rows.len());
             for row in rows {
                 hydrated.push(hydrate_task_attachments(row.to_review_task()).await);
@@ -135,7 +136,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
     let comments: Option<Vec<AnnotationComment>> = if include_comments {
         #[derive(Debug, Deserialize)]
         struct CommentRow {
-            id: surrealdb::sql::Thing,
+            id: surrealdb::types::RecordId,
             annotation_id: Option<String>,
             annotation_type: Option<String>,
             author_id: Option<String>,
@@ -143,17 +144,17 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
             author_role: Option<String>,
             content: Option<String>,
             reply_to_id: Option<String>,
-            created_at: Option<surrealdb::sql::Datetime>,
+            created_at: Option<surrealdb::types::Datetime>,
         }
 
         let sql = "SELECT * FROM review_comments ORDER BY created_at ASC LIMIT 10000";
         match await_review_query_long("review.sync.export.comments", db.query(sql)).await {
             Ok(mut resp) => {
-                let rows: Vec<CommentRow> = resp.take(0).unwrap_or_default();
+                let rows: Vec<CommentRow> = resp.take_serde(0).unwrap_or_default();
                 Some(
                     rows.into_iter()
                         .map(|r| AnnotationComment {
-                            id: format!("{:?}", r.id.id),
+                            id: format!("{:?}", r.id.key),
                             annotation_id: r.annotation_id.unwrap_or_default(),
                             annotation_type: r.annotation_type.unwrap_or_default(),
                             author_id: r.author_id.unwrap_or_default(),
@@ -189,7 +190,7 @@ async fn export_review_data(Json(request): Json<ExportRequest>) -> impl IntoResp
             .await
             {
                 Ok(mut resp) => {
-                    let rows: Vec<ReviewRecordRow> = resp.take(0).unwrap_or_default();
+                    let rows: Vec<ReviewRecordRow> = resp.take_serde(0).unwrap_or_default();
                     Some(
                         rows.into_iter()
                             .map(confirmed_record_with_meta_from_row)
@@ -237,11 +238,7 @@ pub struct ImportResponse {
     pub error_message: Option<String>,
 }
 
-/// `import_review_data` 的「任务已存在？」探针。旧端原文是 `SELECT id FROM review_tasks …`，
-/// 整行读成 `Vec<serde_json::Value>`；本仓 2.1.4 fork 的 serde 桥把 record id 以 enum 喂给
-/// `serde_json::Value` 会直接报错（见 `mod.rs::sdk_compat_probe`），`unwrap_or_default()`
-/// 把它吞成「不存在」——`overwrite=true` 时本该 UPDATE 的任务会走 CREATE 撞已有 id、被计成
-/// skipped。这里把 record id 投成键字符串，读法与旧端等价（2026-09-13 R5 复核）。
+/// 导入时按任务键判定是否覆盖。只取键字符串，避免把原生记录号读作 JSON。
 const IMPORT_TASK_EXISTS_SQL: &str =
     "SELECT record::id(id) AS id FROM review_tasks WHERE record::id(id) = $id";
 
@@ -278,7 +275,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
         .await
         {
             Ok(mut resp) => {
-                let rows: Vec<serde_json::Value> = resp.take(0).unwrap_or_default();
+                let rows: Vec<serde_json::Value> = resp.take_serde(0).unwrap_or_default();
                 !rows.is_empty()
             }
             Err(_) => false,
@@ -312,7 +309,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
                 updated_at = time::now()
             WHERE record::id(id) = $id"#
         } else {
-            r#"CREATE type::thing('review_tasks', $id) SET
+            r#"CREATE type::record('review_tasks', $id) SET
                 form_id = $form_id,
                 title = $title,
                 description = $description,
@@ -363,8 +360,8 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
                 .bind(("approver_name", task.approver_name.clone()))
                 .bind(("reviewer_id", task.reviewer_id.clone()))
                 .bind(("reviewer_name", task.reviewer_name.clone()))
-                .bind(("components", task.components.clone()))
-                .bind(("attachments", task.attachments.clone().unwrap_or_default()))
+                .bind(("components", SerdeWrapper(task.components.clone())))
+                .bind(("attachments", SerdeWrapper(task.attachments.clone().unwrap_or_default())))
                 .bind(("current_node", task.current_node.clone())),
         )
         .await;
@@ -441,10 +438,7 @@ async fn import_review_data(Json(request): Json<ImportRequest>) -> impl IntoResp
 mod tests {
     use super::*;
 
-    /// `POST /api/review/sync/import` 的存在性探针必须真能看见已有任务（计划 §7 SDK 半边）：
-    /// 命中 → 一行、`id` 是键字符串；不命中 → 空。用嵌入式 `mem://` 实跑，
-    /// 旧端 `SELECT id …` 原文在 2.1.4 fork 下会在 `take::<Vec<serde_json::Value>>` 处报 enum 错、
-    /// 被 `unwrap_or_default()` 吞成「不存在」（`overwrite=true` 的 UPDATE 语义静默失效）。
+    /// 已有任务应返回键字符串，缺失任务应返回空集。
     #[tokio::test]
     async fn import_exists_probe_sees_existing_task_through_the_sdk_bridge() {
         let db = surrealdb::engine::any::connect("mem://")
@@ -454,7 +448,7 @@ mod tests {
             .use_db("sync_import_exists")
             .await
             .expect("use ns/db");
-        db.query("CREATE type::thing('review_tasks', 'task-import-1') SET title = 'imported'")
+        db.query("CREATE type::record('review_tasks', 'task-import-1') SET title = 'imported'")
             .await
             .expect("seed 应执行")
             .check()
@@ -465,7 +459,7 @@ mod tests {
             .await
             .expect("探针 SQL 应执行");
         let rows: Vec<serde_json::Value> = hit
-            .take(0)
+            .take_serde(0)
             .expect("已有任务的探针行必须能读成 JSON，否则 import 永远以为任务不存在");
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["id"], "task-import-1");
@@ -474,7 +468,7 @@ mod tests {
             .bind(("id", "task-import-nope"))
             .await
             .expect("探针 SQL 应执行");
-        let rows: Vec<serde_json::Value> = miss.take(0).expect("不命中也是 Ok");
+        let rows: Vec<serde_json::Value> = miss.take_serde(0).expect("不命中也是 Ok");
         assert!(rows.is_empty(), "{rows:?}");
     }
 }

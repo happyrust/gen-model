@@ -6,6 +6,7 @@
 //! 夹具与 `baseline_stream_8000` 同一份：issue-019 的真实 db8000 归档（sesno 24/25/26），
 //! 跑法：`cargo test --locked --test read_through_rows_parity -- --nocapture`
 
+use aios_surreal_compat::TakeSerde;
 #[path = "../tools/aios-probes/src/bin/db8000_two_delete_fixture/archive.rs"]
 #[allow(dead_code)]
 mod archive;
@@ -180,6 +181,9 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
     let db = surrealdb::engine::any::connect("mem://")
         .await.expect("mem 引擎应能启动（surrealdb 需带 kv-mem feature）");
     db.use_ns("read_through").use_db("parity").await.expect("select ns/db");
+    aios_database::store_ops::embedded_surql::define_embedded_functions_on(&db)
+        .await
+        .expect("install read-through schema");
     let mut refnos: Vec<RefNo> = sample(&fixture.baseline)
         .iter()
         .map(|(_, ele)| refno_of(ele.refno))
@@ -207,7 +211,7 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
         let sql = format!("SELECT count() AS n FROM {from} GROUP ALL");
         async move {
             let mut response = db.query(sql).await.expect("count query");
-            let rows: Vec<serde_json::Value> = response.take(0).expect("count rows");
+            let rows: Vec<serde_json::Value> = response.take_serde(0).expect("count rows");
             rows.first()
                 .and_then(|row| row.get("n"))
                 .and_then(serde_json::Value::as_i64)
@@ -223,7 +227,7 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
         .find(|(_, ele)| ele.refno == world)
         .expect("world in baseline");
     let mut response = db.query(format!("SELECT VALUE sesno FROM pe:{world}")).await.expect("read back the world");
-    let sesno: Vec<i64> = response.take(0).expect("sesno");
+    let sesno: Vec<i64> = response.take_serde(0).expect("sesno");
     assert_eq!(sesno, vec![*world_sesno as i64], "WORL 的 pe.sesno 必须是 last-touch 会话");
     let world_edges = count(&db, &format!("pe_owner WHERE out = pe:{world}")).await;
     assert!(world_edges > 0, "WORL 名下的 pe_owner 边必须写进去");
@@ -235,7 +239,14 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
     assert_eq!(receipt.cache_epoch, 1, "first material cache change advances epoch");
     assert_eq!(again.cache_epoch, receipt.cache_epoch, "same session and same content must not advance cache epoch");
     assert_eq!(count(&db, "pe").await, requested as i64, "重写不许多出一行");
-    assert_eq!(count(&db, "dbnum_info_table").await, 0, "Ref0 统计已退役，读透写入不得把统计表写出来");
+    #[derive(serde::Deserialize)]
+    struct DbInfo {
+        tables: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let info = db.query("INFO FOR DB").await.expect("inspect read-through schema")
+        .check().expect("check database info")
+        .take_serde::<Option<DbInfo>>(0).expect("decode database info").expect("database info");
+    assert!(!info.tables.contains_key("dbnum_info_table"), "Ref0 统计已退役，读透写入不得把统计表写出来");
     assert_eq!(count(&db, "pe_owner").await, edges_before, "边也不许翻倍");
     assert_eq!(count(&db, &format!("pe_owner WHERE out = pe:{world}")).await, world_edges);
     let nouns: BTreeMap<String, usize> = receipt_nouns(&fixture, &refnos[..requested]);
@@ -262,7 +273,7 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
         .await.expect("late old write is accepted as a stale skip");
     assert_eq!(stale.skipped_stale, 1);
     let mut response = db.query(format!("SELECT VALUE sesno FROM pe:{stale_target}")).await.expect("read newer sentinel");
-    let sesno: Vec<i64> = response.take(0).expect("sentinel sesno");
+    let sesno: Vec<i64> = response.take_serde(0).expect("sentinel sesno");
     assert_eq!(sesno, vec![2_147_483_647]);
     assert_eq!(stale.cache_epoch, again.cache_epoch);
     let deleted_target = RefU64::from_two_nums(refnos[1].word0, refnos[1].word1);
@@ -273,7 +284,7 @@ async fn write_through_is_bounded_to_the_database_and_idempotent() {
     assert!(delete_epoch > stale.cache_epoch);
     write_through_on(&db, &fixture.set, &fixture.source, &refnos, &keys).await.expect("late snapshot after deletion");
     let mut response = db.query(format!("SELECT VALUE deleted FROM pe:{deleted_target}")).await.expect("read tombstone");
-    let deleted: Vec<bool> = response.take(0).expect("deleted flag");
+    let deleted: Vec<bool> = response.take_serde(0).expect("deleted flag");
     assert_eq!(deleted, vec![true], "old snapshot must not resurrect a tombstone");
 }
 

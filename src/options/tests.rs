@@ -216,15 +216,12 @@ fn the_model_type_env_override_wins_only_when_it_names_something() {
     assert_eq!(effective_model_incremental_types(Some(&owned(&["BRAN"])), Some(" , ")), (owned(&["BRAN"]), false));
 }
 
-/// **默认是 `rocksdb`**（ADR-083 D6，2026-09-18 当日把 ADR-074 D3 的 `mem` 翻过来）：环境变量
-/// 翻的理由是两种漏法的代价不对等，不是哪一档更常用：兜底 `mem` 时服务照常起、模型照常对，
-/// 只有属性行一直不进库、校审域整域 503——2026-09-18 现场为此查了半天；兜底 `rocksdb` 时
-/// 「解压即跑」改由 `Start-AMS.ps1` 显式回填 `AIOS_STORE_MODE=mem` 保住（ADR-083 D5），
+/// 4.x 缺省使用外部 SurrealKV，仍可显式选择内存。
 #[test]
-fn the_default_store_mode_is_rocksdb() {
-    assert_eq!(effective_store_mode(None, None), StoreMode::RocksDb);
-    assert_eq!(effective_store_mode(Some(""), None), StoreMode::RocksDb);
-    assert_eq!(effective_store_mode(Some("   "), Some("  ")), StoreMode::RocksDb);
+fn the_default_store_mode_is_surrealkv() {
+    assert_eq!(effective_store_mode(None, None), StoreMode::SurrealKv);
+    assert_eq!(effective_store_mode(Some(""), None), StoreMode::SurrealKv);
+    assert_eq!(effective_store_mode(Some("   "), Some("  ")), StoreMode::SurrealKv);
     assert_eq!(effective_store_mode(Some("mem"), None), StoreMode::Mem, "内存档仍然可显式选择——它只是不再是漏设时的那一档");
 }
 
@@ -250,18 +247,18 @@ fn the_store_mode_layers_are_env_then_file_then_default() {
     assert_eq!(effective_store_mode(None, Some("mem")), StoreMode::Mem);
     assert_eq!(effective_store_mode(Some("mem_"), Some("mem")), StoreMode::Mem);
     assert_eq!(effective_store_mode(None, Some("external")), StoreMode::RocksDb, "退役别名在文件里同样认");
-    assert_eq!(effective_store_mode(Some("mem_"), Some("bad")), StoreMode::RocksDb);
+    assert_eq!(effective_store_mode(Some("mem_"), Some("bad")), StoreMode::SurrealKv);
 }
 
 /// 一个 `memm` 的错字会让部署以为自己在内存形态，实际连着昨天那台落盘库。
 #[test]
 fn an_unrecognised_store_mode_is_ignored_but_never_silent() {
-    assert_eq!(effective_store_mode(Some("memm"), None), StoreMode::RocksDb);
+    assert_eq!(effective_store_mode(Some("memm"), None), StoreMode::SurrealKv);
     assert_eq!(effective_store_mode(Some("memm"), Some("mem")), StoreMode::Mem, "环境变量认不出时落给文件那一层，不是直接落默认");
     let notices = store_mode_notices_for(Some("memm"), None, None, None);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("memm"), "{notices:?}");
-    assert!(notices[0].contains("mem / rocksdb"), "{notices:?}");
+    assert!(notices[0].contains("mem / surrealkv / rocksdb"), "{notices:?}");
     assert!(store_mode_notices_for(Some("rocksdb"), None, None, None).is_empty());
     assert!(store_mode_notices_for(Some("  "), None, None, None).is_empty());
     assert!(store_mode_notices_for(None, None, None, None).is_empty());
@@ -281,7 +278,7 @@ fn a_retired_store_mode_still_parses_but_says_what_it_became() {
     assert!(notice.contains("spawned-rocksdb"), "{notice}");
     assert!(notice.contains("rocksdb"), "{notice}");
     assert!(notice.contains("不再拉起"), "必须说出行为变了，不能只说改名：{notice}");
-    assert!(notice.contains("AIOS_STORE_MODE=rocksdb"), "要给出该改成的写法——改的是环境变量，不是配置文件：{notice}");
+    assert!(notice.contains("AIOS_STORE_MODE=surrealkv"), "要给出该改成的写法——改的是环境变量，不是配置文件：{notice}");
     let notices = store_mode_notices_for(Some("spawned-mem"), None, None, None);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("没有端口"), "丢端口这件事必须当场说：{notices:?}");
@@ -297,12 +294,13 @@ fn a_retired_store_mode_in_the_config_file_is_named_too() {
     assert!(notices[0].contains("spawned-rocksdb"), "{notices:?}");
     assert!(notices[0].contains("不再拉起"), "{notices:?}");
     assert!(
-        notices[0].contains(r#"store_mode = "rocksdb""#),
+        notices[0].contains(r#"store_mode = "surrealkv""#),
         "给的是文件层的改法（改这行 / 向导向导重写），不是只指环境变量：{notices:?}"
     );
     let notices = store_mode_notices_for(None, Some("external"), None, None);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(notices[0].contains("external"), "{notices:?}");
+    assert!(notices[0].contains(r#"store_mode = "surrealkv""#), "{notices:?}");
     // 环境变量压了它时：退役点名与「两边不是同一档」并排念，一条不丢。
     let notices = store_mode_notices_for(Some("mem"), Some("external"), None, None);
     assert_eq!(notices.len(), 2, "{notices:?}");
@@ -366,6 +364,13 @@ fn the_legacy_in_memory_db_switch_is_named_not_swallowed() {
 /// `rocksdb` 的行活得过进程重启，`mem` 的活不过。
 #[test]
 fn only_the_disk_backed_store_is_durable() {
+    for raw in ["surrealkv", " SurrealKV ", "surreal-kv", "SURREAL_KV"] {
+        assert_eq!(parse_store_mode(Some(raw)), Some(StoreMode::SurrealKv));
+    }
+    assert_eq!(effective_store_mode(Some("surrealkv"), Some("mem")), StoreMode::SurrealKv);
+    assert_eq!(effective_store_mode(None, Some("surrealkv")), StoreMode::SurrealKv);
+    assert_eq!(StoreMode::SurrealKv.as_str(), "surrealkv");
+    assert!(StoreMode::SurrealKv.is_durable());
     assert!(StoreMode::RocksDb.is_durable());
     assert!(!StoreMode::Mem.is_durable());
     assert_eq!(StoreMode::RocksDb.as_str(), "rocksdb");
@@ -374,6 +379,7 @@ fn only_the_disk_backed_store_is_durable() {
 
 #[test]
 fn data_face_follows_storage_backup_scope() {
+    assert_eq!(data_face_for_store(StoreMode::SurrealKv), DataFace::Ingest);
     assert_eq!(data_face_for_store(StoreMode::RocksDb), DataFace::Ingest);
     assert_eq!(data_face_for_store(StoreMode::Mem), DataFace::ReadThrough);
     assert!(DataFace::ReadThrough.is_read_through());

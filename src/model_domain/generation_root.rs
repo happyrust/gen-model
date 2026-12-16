@@ -4,6 +4,7 @@
 //! The MDU type set is project configuration, not a compile-time constant:
 //! `delivery_unit_types` in `DbOption.toml` replaces
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -506,7 +507,7 @@ pub(crate) async fn resolve_generation_roots_from_nodes(
     let mut names: HashMap<RefnoEnum, String> = HashMap::with_capacity(unique_roots.len());
     read_in_order(via, statements, |_, response| {
         let mut resp = response?.check()?;
-        for (id, name) in resp.take::<Vec<(surrealdb::sql::Thing, String)>>(0)? {
+        for (id, name) in resp.take_serde::<Vec<(aios_surreal_compat::Thing, String)>>(0)? {
             let refno = RefnoEnum::from(id);
             if refno.is_valid() {
                 names.insert(refno, name);
@@ -561,8 +562,8 @@ async fn preload_nodes(
         let loaded = response
             .map_err(anyhow::Error::from)
             .and_then(|mut response| {
-                let ids = response.take::<Vec<surrealdb::sql::Thing>>(0)?;
-                let rows = response.take::<Vec<aios_core::pe::SPdmsElement>>(1)?;
+                let ids = response.take::<Vec<aios_surreal_compat::Thing>>(0)?;
+                let rows = response.take_serde::<Vec<aios_core::pe::SPdmsElement>>(1)?;
                 Ok((ids, rows))
             });
         let (ids, rows) = match loaded {
@@ -750,6 +751,14 @@ pub async fn enumerate_durable_generation_roots(
     dbnum: u32,
     unit_types: &[String],
 ) -> anyhow::Result<Vec<GenerationRoot>> {
+    enumerate_durable_generation_roots_on(&aios_core::SUL_DB, dbnum, unit_types).await
+}
+
+async fn enumerate_durable_generation_roots_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    unit_types: &[String],
+) -> anyhow::Result<Vec<GenerationRoot>> {
     use std::str::FromStr;
     #[derive(Debug, Deserialize)]
     struct PeRow {
@@ -757,13 +766,14 @@ pub async fn enumerate_durable_generation_roots(
         noun: Option<String>,
         owner: Option<String>,
     }
-    let mut resp = aios_core::SUL_DB
+    let mut resp = db
         .query(format!(
-            "SELECT record::id(id) AS refno, noun, record::id(owner) AS owner \
+            "SELECT record::id(id) AS refno, noun, \
+             IF type::is_record(owner) {{ record::id(owner) }} ELSE {{ NONE }} AS owner \
              FROM pe WHERE dbnum = {dbnum}"
         ))
         .await?.check()?;
-    let rows: Vec<PeRow> = resp.take(0)?;
+    let rows: Vec<PeRow> = resp.take_serde(0)?;
     let rows = rows
         .iter()
         .filter_map(|row| {
@@ -1582,7 +1592,25 @@ mod tests {
         );
     }
 
-    /// members 树的文件侧枚举逐根相同——`owner` 反查装成员、属主缺失 / 指向表外 /
+    #[tokio::test]
+    async fn missing_null_and_invalid_owners_do_not_hide_durable_roots() -> anyhow::Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("generation_roots").await?;
+        db.query(
+            "CREATE pe:⟨24381_1⟩ SET dbnum=7, noun='BRAN';
+             CREATE pe:⟨24381_2⟩ SET dbnum=7, noun='BRAN', owner=NULL;
+             CREATE pe:⟨24381_3⟩ SET dbnum=7, noun='BRAN', owner='invalid';
+             CREATE pe:⟨24381_4⟩ SET dbnum=7, noun='FTUB', owner=pe:⟨24381_1⟩;
+             CREATE pe:⟨24381_5⟩ SET dbnum=8, noun='BRAN';"
+        ).await?.check()?;
+        let roots = enumerate_durable_generation_roots_on(&db, 7, &resolve_delivery_unit_types(&[])).await?;
+        assert_eq!(keys(&roots), (1..=3)
+            .map(|n| (r(n), "BRAN".into(), GenerationRootKind::DeliveryUnit))
+            .collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// 按 owner 反查成员，处理缺失、跨库及自指的属主。
     #[test]
     fn durable_rows_rebuild_the_same_root_set_as_file_enumeration() {
         // 与 enumeration_prefers_delivery_units_and_falls_back_to_significant_nouns_outside_them
@@ -1710,6 +1738,7 @@ mod tests {
             .await
             .expect("mem:// 需要 kv-mem feature");
         db.use_ns("generation_root").use_db("preload").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 

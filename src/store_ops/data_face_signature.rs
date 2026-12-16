@@ -1,5 +1,6 @@
 //! Persistent ownership marker for the data-plane row set.
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::SUL_DB;
 use serde::{Deserialize, Serialize};
 
@@ -43,13 +44,22 @@ fn decide_claim(
 }
 
 pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result<DataFaceSignature> {
+    validate_or_claim_on(&SUL_DB, project, namespace, crate::options::data_face()).await
+}
+
+async fn validate_or_claim_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    project: &str,
+    namespace: &str,
+    face: crate::options::DataFace,
+) -> anyhow::Result<DataFaceSignature> {
     let expected = DataFaceSignature {
         project: project.to_owned(),
         namespace: namespace.to_owned(),
-        data_face: crate::options::data_face().as_str().to_owned(),
+        data_face: face.as_str().to_owned(),
         schema_version: SCHEMA_VERSION,
     };
-    let mut response = SUL_DB
+    let mut response = db
         .query(format!(
             "SELECT project, namespace, data_face, schema_version FROM ONLY {RECORD};\n\
              SELECT VALUE id FROM pe LIMIT 1;\n\
@@ -62,7 +72,7 @@ pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result
         .map_err(|error| anyhow::anyhow!("read data-face signature: {error}"))?
         .check()
         .map_err(|error| anyhow::anyhow!("query data-face signature: {error}"))?;
-    let stored: Option<DataFaceSignature> = response.take(0)?;
+    let stored: Option<DataFaceSignature> = response.take_serde(0)?;
     if let Some(stored) = stored {
         if decide_claim(Some(stored == expected), true, false, false) == ClaimDecision::UseExisting
         {
@@ -81,10 +91,10 @@ pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result
         );
     }
 
-    let pe: Vec<surrealdb::sql::Thing> = response.take(1).unwrap_or_default();
-    let watermarks: Vec<i64> = response.take(2).unwrap_or_default();
-    let applied: Vec<i64> = response.take(3).unwrap_or_default();
-    let has_model_projection: Option<bool> = response.take(4).unwrap_or_default();
+    let pe: Vec<aios_surreal_compat::Thing> = response.take(1)?;
+    let watermarks: Vec<i64> = response.take_serde(2)?;
+    let applied: Vec<i64> = response.take_serde(3)?;
+    let has_model_projection: Option<bool> = response.take_serde(4)?;
     let nonempty = !pe.is_empty() || !watermarks.is_empty();
     // 旧版本还没有水位表时，`pe` 与模型投影同时存在就是一份可识别的 ingest 库；
     // 后续 `ensure_increment_state_storage` 会从 `pe.sesno` 建表播种，两枚水位再由
@@ -97,7 +107,7 @@ pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result
         None,
         nonempty,
         has_legacy_ingest_evidence,
-        crate::options::data_face() == crate::options::DataFace::Ingest,
+        face == crate::options::DataFace::Ingest,
     );
     anyhow::ensure!(
         decision != ClaimDecision::RefuseAmbiguous,
@@ -112,8 +122,7 @@ pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result
         );
     }
     let json = serde_json::to_string(&expected)?;
-    SUL_DB
-        .query(format!("UPSERT {RECORD} CONTENT {json};"))
+    db.query(format!("UPSERT {RECORD} CONTENT {json};"))
         .await
         .map_err(|error| anyhow::anyhow!("write data-face signature: {error}"))?
         .check()
@@ -124,6 +133,22 @@ pub async fn validate_or_claim(project: &str, namespace: &str) -> anyhow::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_fresh_store_can_be_claimed_once_and_reopened_only_by_its_owner() -> anyhow::Result<()> {
+        use crate::options::DataFace;
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("claim").await?;
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
+        let claim = validate_or_claim_on(&db, "A", "N", DataFace::Ingest).await?;
+        assert_eq!(claim, validate_or_claim_on(&db, "A", "N", DataFace::Ingest).await?);
+        let mismatch = validate_or_claim_on(&db, "B", "N", DataFace::Ingest).await.unwrap_err();
+        assert!(mismatch.to_string().contains("DATA_FACE_SIGNATURE_MISMATCH"));
+        db.query("DELETE data_face_signature:current; CREATE pe:⟨24381_1⟩;").await?.check()?;
+        let ambiguous = validate_or_claim_on(&db, "B", "N", DataFace::Ingest).await.unwrap_err();
+        assert!(ambiguous.to_string().contains("DATA_FACE_SIGNATURE_REQUIRED"));
+        Ok(())
+    }
 
     #[test]
     fn signature_shape_includes_every_ownership_dimension() {

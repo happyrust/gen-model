@@ -17,6 +17,7 @@ once_cell = { workspace = true }
 parry3d = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+aios-surreal-compat = { workspace = true }
 surrealdb = { workspace = true }
 tokio = { workspace = true }
 

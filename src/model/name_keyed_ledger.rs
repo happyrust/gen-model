@@ -2,6 +2,7 @@
 //! - 别的库里的同名元素（`pe` 表）：名称口径只在同一个库里配对，别的库里同名只提示；
 //! - 缺省入口（#137）的两张台账：提资版本记录（`datacenter_version`，rs-server 写）与交付删除记录（`datacenter_delete`）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 
 use aios_core::pdms_types::RefnoEnum;
@@ -42,7 +43,7 @@ pub async fn same_name_elsewhere(
             )
             .bind(("names", chunk.to_vec()))
             .bind(("dbnum", i64::from(dbnum)))
-            .await.context("查别的库里的同名元素传输失败")?.check().context("查别的库里的同名元素语句失败")?.take(0).context("解别的库里的同名元素")?;
+            .await.context("查别的库里的同名元素传输失败")?.check().context("查别的库里的同名元素语句失败")?.take_serde(0).context("解别的库里的同名元素")?;
         for row in rows {
             let (Some(name), Some(other)) = (row.name, row.dbnum) else {
                 continue;
@@ -105,8 +106,8 @@ pub async fn read_published_ledger(db: &Surreal<Any>, dbnum: u32) -> anyhow::Res
         .query("SELECT refno, name, type, reason FROM datacenter_delete WHERE dbnum = $dbnum;")
         .bind(("dbnum", i64::from(dbnum)))
         .await.context("读提资版本记录与交付删除记录传输失败")?.check().context("读提资版本记录与交付删除记录语句失败")?;
-    let versions: Vec<VersionRow> = response.take(0).context("解 datacenter_version 行")?;
-    let deletes: Vec<DeleteRow> = response.take(1).context("解 datacenter_delete 行")?;
+    let versions: Vec<VersionRow> = response.take_serde(0).context("解 datacenter_version 行")?;
+    let deletes: Vec<DeleteRow> = response.take_serde(1).context("解 datacenter_delete 行")?;
     let mut ledger = PublishedLedger { versions: HashMap::new(), deletes: Vec::new(), };
     for row in versions {
         let refno = key_of(row.id.refno());
@@ -147,6 +148,7 @@ mod tests {
     pub(crate) async fn mem(db_name: &str) -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("name_keyed").use_db(db_name).await.expect("use db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
@@ -216,7 +218,7 @@ mod tests {
         );
         let counts: Vec<serde_json::Value> = db
             .query("SELECT count() AS n FROM datacenter_version GROUP ALL; SELECT count() AS n FROM datacenter_delete GROUP ALL;")
-            .await.expect("count transport").take(0).expect("count");
+            .await.expect("count transport").take_serde(0).expect("count");
         assert_eq!(counts[0]["n"], 4, "只读");
     }
 }

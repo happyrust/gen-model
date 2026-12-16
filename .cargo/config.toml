@@ -38,3 +38,21 @@ rustflags = ["-C", "debuginfo=line-tables-only", "-C", "link-arg=/DEBUG:FULL"]
 #linker = "x86_64-w64-mingw32-gcc"
 #[target.x86_64-unknown-linux-musl]
 #linker = "rust-lld"
+
+# nightly-2026-11-13 的默认 trait solver 无法编译以下两个内嵌引擎依赖。
+[unstable]
+profile-rustflags = true
+
+[profile.dev.package.surrealdb-diskann]
+rustflags = ["-Z", "next-solver=no"]
+
+[profile.release.package.surrealdb-diskann]
+rustflags = ["-Z", "next-solver=no"]
+
+# surrealdb-core 4.0.2 同样在新 solver 下失败：exec/vm/host.rs:568/9250 的
+# `Box<async block>: CoerceUnsized<Box<dyn Future + Send>>` 报 E0275 overflow（2026-12-16 复现）。
+[profile.dev.package.surrealdb-core]
+rustflags = ["-Z", "next-solver=no"]
+
+[profile.release.package.surrealdb-core]
+rustflags = ["-Z", "next-solver=no"]

@@ -61,8 +61,8 @@
   "components": [
     {
       "id": "database",
-      "title": "数据库 SurrealDB（自家分支）",
-      "version": "<数据库程序自报的版本>",
+      "title": "数据库 SurrealDB（SurrealKV）",
+      "version": "4.0.2",
       "path": "bin/surreal.exe",
       "source": "<这份程序是哪来的>",
       "dirty": false

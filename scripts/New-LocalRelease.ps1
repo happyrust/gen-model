@@ -11,7 +11,7 @@
         <包根>\
           aios-database.exe            后端（gen-model）
           web\                         plant-ui Web 静态资源（wasm/字体/贴图；不含冗余 meshes）
-          bin\surreal.exe              切到 rocksdb 档时用来起库的 SurrealDB 2.1.x
+          bin\surreal.exe              官方 SurrealDB 4.0.2，使用独立的 SurrealKV 数据目录
           resource\surreal\*.surql     连接后初始化数据库函数所需的同版脚本
           schema\e3d210|e3d31\         e3d_version 选择的 attlib / *vir.dat（未配置默认 e3d210）
           DbOption.toml                不带本机路径的出厂配置
@@ -20,7 +20,7 @@
           tools\rvm_compare.exe        RVM 比对页：和 E3D 导出的 RVM 对拍
           scripts\e3d\                 run_ams_c_entrymacro.bat、launch_detached.ps1（des.exe -tty）
           Start-AMS.ps1 / .cmd         通过 -Workspace / AMS_WORKSPACE 指向外部运行环境
-          Start-Surreal.ps1            用包根 bin\surreal.exe 起一台本地 rocksdb 库
+          Start-Surreal.ps1            通过包内 scripts\Start-Surreal8009.ps1 在前台起本地库
           Rollback.ps1
           CHANGELOG.md                 后端 + 前端两节（Q4=A）
           release.json                 程序文件 sha256 清单 + 资源摘要 + 冒烟结果
@@ -37,22 +37,16 @@
     CHANGELOG 找不到当版条目时只警告、不中止。releases 目录不自动清理旧构建，
     让后续二进制 patch 始终有精确的源包可取。
 
-    存储只有两档（ADR-074）：**出厂是 rocksdb**（2026-10-26 用户拍板，此前出厂是 mem）——出厂
-    DbOption.toml 不写 store_mode，Start-AMS.ps1 不给 -StoreMode、环境也没有时回填
-    AIOS_STORE_MODE=rocksdb；v_ip 是本机、v_port 上又没有库时，Start-AMS 先用包根 bin\surreal.exe
-    在那个端口起一台（数据落在工作区 .surreal\ams，进程记进包根 surreal.json）。**服务本身仍只连、
-    不拉起**（ADR-074 D2），起库的是启动脚本。mem 档（库在后端进程内、零依赖、重启即清空）仍可在
-    向导第②步选 memory 或 Start-AMS.ps1 -StoreMode mem，但 plant-ui 的房间归属 / 房间详情 / 房间视图
-    直连 SurrealDB，那一档用不了。
-    介质分层裁决（ADR-083 修订，2026-10）：AIOS_STORE_MODE > DbOption.toml 的 store_mode >
-    默认 rocksdb——向导第②步选的档写进 store_mode 持久化，环境变量是显式覆盖层。
-    包里保留 .first-run-pending 首跑哨兵，自动进入配置向导。
+    本机持久库使用官方 SurrealDB 4.0.2，数据在工作区 .surreal\aios-surreal4。
+    介质顺序为 -StoreMode、AIOS_STORE_MODE、DbOption.toml 的 store_mode、surrealkv。
+    仅显式 -SmokeStoreMode mem 构建的包支持进程内存库。旧 RocksDB 数据目录保持不动。
+    包内不携带初始化账号和密码。首次起本地新库时使用目标机运行配置或生成随机凭据。
 
     冒烟门（Q9，三腿）：A 腿出厂配置起服务考「设置模式 + 向导页」；B 腿本机配置全启动考
     health + 首页 + medium；C 腿走出厂默认那条路：本机配置把 v_port 指到 18010、不预先起库，
     包内 Start-AMS.ps1 不给 -StoreMode、以一个空的外部目录当 -Workspace 起服务——它得自己用包内
-    surreal.exe 在 18010 起库，考 medium=rocksdb + durable=true + 数据目录真落盘 + 服务没拉子进程 +
-    /config.json 的 db 段指向这台库——验的是「解压后直接启动就落到 rocksdb 并连上包内库」。端口被占或起不来则跳过/失败并在
+    surreal.exe 在 18010 起库，考 medium=surrealkv + durable=true + 数据目录真落盘 + 服务没拉子进程 +
+    /config.json 的 db 段指向这台库——验的是「解压后直接启动就落到 SurrealKV 并连上包内库」。端口被占或起不来则跳过/失败并在
     release.json / 产物名旁标「未冒烟」，不静默放行（-StrictSmoke 改为任一腿失败即中止、不出包）。
 
     资源不进包的部分（见 ADR-068）：SurrealDB 数据目录与源模型不打入 zip。
@@ -82,13 +76,11 @@
     的默认回退目标。缺它只影响冒烟，不影响产物。
 
 .PARAMETER SurrealExe
-    本仓 fork 的 SurrealDB 2.1.x 路径。必须提供；未传时按仓库与默认
-    Workspace 路径自动寻找。放进包根 bin\。
+    官方 SurrealDB 4.0.2 的路径。未传时按仓库与 Workspace 路径自动寻找。
 
 .PARAMETER SmokeStoreMode
-    B 腿冒烟时后端的存储形态（mem / rocksdb），以环境变量 AIOS_STORE_MODE 递给服务（三层裁决里
-    最高一层，ADR-083 修订：env > 配置 store_mode > 默认）。省略时两档都用 mem；给 rocksdb 时脚本
-    会先用包内 surreal.exe 在 18011 起一台库给服务连（服务自己不拉库）。
+    B 腿默认使用 surrealkv，在隔离目录与端口启动包内数据库。
+    显式 mem 时以 kv_mem 特性编译后端。复用后端仅接受清单及哈希可验证此特性的包。
 
 .PARAMETER BackendTargetDir
     可选的独立 Cargo target 目录；机器上已有 release exe 正在运行、Windows 锁住默认输出时使用。
@@ -97,7 +89,7 @@
     覆盖已存在的同名输出 zip / 暂存目录。
 
 .EXAMPLE
-    # 本次 0.1.19：复用包内 exe/web，自带内存库冒烟
+    # 复用包内 exe/web，以独立 SurrealKV 目录冒烟
     ./scripts/New-LocalRelease.ps1 -SkipBuild
 
     # 只重建后端，复用上一版已验证 Web
@@ -120,7 +112,7 @@ param(
     [switch]$IncludePc,
     [string]$ReuseWebFromZip,
     [switch]$SkipSmoke,
-    [ValidateSet('mem', 'rocksdb')][string]$SmokeStoreMode,
+    [ValidateSet('mem', 'surrealkv')][string]$SmokeStoreMode = 'surrealkv',
     [int]$SmokeTimeoutSeconds = 90,
     [ValidateRange(1, 65535)][int]$SmokeHttpPort = 9099,
     [switch]$StrictSmoke,
@@ -216,8 +208,231 @@ function Get-AiosBuildInfo([string]$exe) {
     }
 }
 
+function Get-LocalBackendFeatures([string]$Mode, [switch]$Reuse, [string]$Source) {
+    $hasMemory = $Mode -eq 'mem'
+    if ($Reuse) {
+        $manifestPath = Join-Path $Source 'release.json'
+        $hasMemory = $false
+        if (Test-Path -LiteralPath $manifestPath -PathType Leaf) {
+            $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $hasMemory = $manifest.backend_features -contains 'kv_mem' -and
+                $manifest.backend_sha256 -eq (Get-Sha256Compat (Join-Path $Source 'aios-database.exe'))
+        }
+        if ($Mode -eq 'mem' -and -not $hasMemory) {
+            throw '复用后端缺少可核验的 kv_mem 特性。请移除 -SkipBuild 后以 -SmokeStoreMode mem 重建。'
+        }
+    }
+    if ($hasMemory) { return 'http_api,kv_mem' }
+    return 'http_api'
+}
+
+function Get-LocalSurrealVersion([string]$Exe) {
+    $text = (& $Exe version) -join ' '
+    if ($LASTEXITCODE -ne 0) { throw '数据库版本检查失败。' }
+    Assert-Surreal4Version (($text.Trim() -split '\s+')[0])
+    return $text.Trim()
+}
+
+function Write-LocalSurrealScripts([string]$stage, [string]$scriptDir) {
+    $scripts = Join-Path $stage 'scripts'
+    New-Item -ItemType Directory -Force $scripts | Out-Null
+    $utf8 = [Text.UTF8Encoding]::new($true)
+    # Windows PowerShell 5.1 需要 BOM 才能可靠读取中文错误信息。
+    foreach ($name in 'Surreal4.ps1', 'Start-Surreal8009.ps1') {
+        [IO.File]::WriteAllText((Join-Path $scripts $name), [IO.File]::ReadAllText((Join-Path $scriptDir $name)), $utf8)
+    }
+    $localSurreal = @'
+. (Join-Path $PSScriptRoot 'Surreal4.ps1')
+$LocalSurrealDefault = 'surrealkv://.surreal/aios-surreal4'
+
+function Resolve-LocalSurrealStore([string]$Datastore, [string]$BaseDir) {
+    $uri = Resolve-Surreal4Datastore $Datastore $BaseDir
+    if ($uri -match '/\.surreal/ams(?:/|$)') { throw '旧版本保留目录不能用来启动 4.0.2。' }
+    return $uri
+}
+
+function Resolve-LocalStoreMode([string]$Mode, [string]$Root) {
+    switch ($Mode.Trim().ToLowerInvariant().Replace('_', '-')) {
+        { $_ -in '', 'surrealkv', 'surreal-kv' } { return 'surrealkv' }
+        { $_ -in 'rocksdb', 'external', 'spawned-rocksdb' } { return 'rocksdb' }
+        { $_ -in 'mem', 'memory', 'kv-mem', 'embedded-mem', 'spawned-mem' } {
+            $manifest = Get-Content -LiteralPath (Join-Path $Root 'release.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($manifest.backend_features -notcontains 'kv_mem' -or
+                $manifest.backend_sha256 -ne (Get-FileHash -LiteralPath (Join-Path $Root 'aios-database.exe')).Hash) {
+                throw '此包的后端未经核验支持 kv_mem。请使用 surrealkv 或以 -SmokeStoreMode mem 重建。'
+            }
+            return 'mem'
+        }
+        default { throw '无法识别 store_mode，请设置 surrealkv 或 mem。' }
+    }
+}
+
+# 仅处理 DbOption.toml 顶层的单行字符串和整数，保留各节内同名字段。
+function Get-LocalDbKey([string]$Text, [string]$Key) {
+    $head = ($Text -split '(?m)^[ \t]*\[', 2)[0]
+    $raw = [regex]::Match($head, '(?m)^[ \t]*' + [regex]::Escape($Key) + '[ \t]*=[ \t]*(.+)$').Groups[1].Value.Trim()
+    if ($raw.StartsWith('"""') -or $raw.StartsWith("'''")) { throw "数据库配置项 $Key 不支持多行字符串。" }
+    if (-not $raw) { return '' }
+    if ($raw -match '^("(?:\\.|[^"\\])*")\s*(?:#.*)?$') {
+        try { return (ConvertFrom-Json -InputObject $Matches[1] -ErrorAction Stop) }
+        catch { throw "无法读取数据库配置项 $Key，请检查字符串转义。" }
+    }
+    if ($raw -match "^'([^']*)'\s*(?:#.*)?$" -or $raw -match '^([0-9]+)\s*(?:#.*)?$') { return $Matches[1] }
+    throw "数据库配置项 $Key 必须是单行字符串或整数。"
+}
+
+function Set-LocalDbKeys([string]$Text, [hashtable]$Values) {
+    $head = ($Text -split '(?m)^[ \t]*\[', 2)[0]
+    $tail = $Text.Substring($head.Length)
+    foreach ($key in $Values.Keys) {
+        $pattern = '(?m)^[ \t]*' + [regex]::Escape($key) + '[ \t]*=.*(?:\n|$)'
+        if ($head -match $pattern) { $null = Get-LocalDbKey $head $key }
+        $head = [regex]::Replace($head, $pattern, '')
+        $head = $head.TrimEnd() + "`r`n$key = " + (ConvertTo-Json -InputObject $Values[$key] -Compress) + "`r`n"
+    }
+    return $head + $tail
+}
+
+function Get-LocalDbCredentials([string]$ConfigPath, [string]$Store) {
+    $text = [IO.File]::ReadAllText($ConfigPath)
+    $user = Get-LocalDbKey $text 'v_user'
+    $pass = Get-LocalDbKey $text 'v_password'
+    $manifest = Join-Path $Store.Substring('surrealkv://'.Length) 'manifest'
+    if (-not $user -and -not $pass) {
+        $user = $env:SURREAL_USER
+        $pass = $env:SURREAL_PASS
+        if (-not $user -and -not $pass -and -not (Test-Path -LiteralPath $manifest)) {
+            $user = 'u' + [Guid]::NewGuid().ToString('N')
+            $bytes = New-Object byte[] 32
+            $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($bytes); $pass = [Convert]::ToBase64String($bytes) }
+            finally { $rng.Dispose() }
+        }
+        Assert-Surreal4Credentials $user $pass
+        # 只改解压后的运行配置，让后端和本地数据库使用同一对凭据。
+        $text = Set-LocalDbKeys $text @{ v_user = $user; v_password = $pass }
+        [IO.File]::WriteAllText($ConfigPath, $text, [Text.UTF8Encoding]::new($false))
+    }
+    Assert-Surreal4Credentials $user $pass
+    return @{ User = $user; Password = $pass }
+}
+
+function Test-LocalDbListener([ValidateRange(1,65535)][int]$Port) {
+    return [bool]([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
+        Where-Object { $_.Port -eq $Port } | Select-Object -First 1)
+}
+
+function Assert-LocalSurrealReady([string]$DbHost, [ValidateRange(1,65535)][int]$Port) {
+    $url = [UriBuilder]::new('http', $DbHost, $Port).Uri.GetLeftPart([UriPartial]::Authority)
+    $reply = Invoke-WebRequest -Uri "$url/version" -UseBasicParsing -TimeoutSec 3 -MaximumRedirection 0
+    if ($reply.StatusCode -ne 200) { throw '无法确认数据库版本。' }
+    Assert-Surreal4Version $reply.Content
+    $reply = Invoke-WebRequest -Uri "$url/health" -UseBasicParsing -TimeoutSec 3 -MaximumRedirection 0
+    if ($reply.StatusCode -ne 200) { throw 'SurrealDB 尚未就绪。' }
+}
+
+function Test-LocalStoreHealth($Health, [string]$Mode) {
+    $db = $Health.sul_db
+    return $db.connected -is [bool] -and $db.connected -and $db.medium -eq $Mode -and
+        $db.durable -is [bool] -and $db.durable -eq ($Mode -ne 'mem')
+}
+
+function New-LocalSurrealStartInfo([string]$Root, [string]$ConfigPath, [string]$Datastore,
+        [string]$DbHost, [ValidateRange(1,65535)][int]$Port, [string]$LogRoot) {
+    $store = Resolve-LocalSurrealStore $Datastore $Root
+    $ipv6Flag = if ($DbHost -eq [Net.IPAddress]::IPv6Loopback.ToString()) { '-IPv6' } else { '' }
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    New-Item -ItemType Directory -Force $LogRoot | Out-Null
+    # 后台用独立 PowerShell 执行与前台相同的入口，凭据由子进程直接读取运行配置。
+    # cmd 只负责日志重定向，不让持久服务占住调用者的输出管道。
+    $launcher = Join-Path $Root 'Start-Surreal.ps1'
+    $stdout = Join-Path $LogRoot "$stamp.surreal.stdout.log"
+    $stderr = Join-Path $LogRoot "$stamp.surreal.stderr.log"
+    $line = '/d /s /c ""%LOCAL_PS%" -NoProfile -ExecutionPolicy Bypass -File "%LOCAL_SCRIPT%" -Port {0} -Datastore "%LOCAL_STORE%" {1} -ConfigPath "%LOCAL_CONFIG%" 1>"%LOCAL_OUT%" 2>"%LOCAL_ERR%""' -f $Port, $ipv6Flag
+    $info = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, $line)
+    $info.WorkingDirectory = $Root
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.EnvironmentVariables['LOCAL_PS'] = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $info.EnvironmentVariables['LOCAL_SCRIPT'] = $launcher
+    $info.EnvironmentVariables['LOCAL_STORE'] = $store
+    $info.EnvironmentVariables['LOCAL_CONFIG'] = $ConfigPath
+    $info.EnvironmentVariables['LOCAL_OUT'] = $stdout
+    $info.EnvironmentVariables['LOCAL_ERR'] = $stderr
+    # 初始账号只用于建库，重启时即使父进程仍设了这两个变量也不能继承。
+    $null = Get-LocalDbCredentials $ConfigPath $store
+    $info.EnvironmentVariables.Remove('AMS_WORKSPACE')
+    $info.EnvironmentVariables.Remove('SURREAL_USER')
+    $info.EnvironmentVariables.Remove('SURREAL_PASS')
+    return $info
+}
+
+function Get-LocalSurrealChild([int]$LauncherParentId, [string]$Exe) {
+    # cmd → powershell → surreal.exe。检查父子关系，拒绝认领同路径的其他实例。
+    $launcher = Get-CimInstance Win32_Process -Filter "ParentProcessId=$LauncherParentId AND Name='powershell.exe'" |
+        Select-Object -First 1
+    if ($launcher) {
+        Get-CimInstance Win32_Process -Filter "ParentProcessId=$($launcher.ProcessId) AND Name='surreal.exe'" |
+            Where-Object {
+                # 同一个脚本先执行 surreal.exe version，不能把它的 PID 当成服务进程。
+                $_.ExecutablePath -eq $Exe -and $_.CommandLine -match '\s"?start"?\s.*\s"?--bind"?\s'
+            } | Select-Object -First 1
+    }
+}
+
+function Start-LocalSurreal([string]$Root, [string]$ConfigPath, [string]$Datastore,
+        [string]$DbHost, [ValidateRange(1,65535)][int]$Port, [string]$LogRoot) {
+    if (Test-LocalDbListener $Port) { throw "端口 $Port 已占用，不启动本地库。" }
+    $exe = Join-Path $Root 'bin\surreal.exe'
+    $info = New-LocalSurrealStartInfo $Root $ConfigPath $Datastore $DbHost $Port $LogRoot
+    $stderr = $info.EnvironmentVariables['LOCAL_ERR']
+    $shell = [Diagnostics.Process]::Start($info)
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        if ($shell.HasExited) { throw "本地 SurrealDB 启动失败，请检查 $stderr" }
+        $db = Get-LocalSurrealChild $shell.Id $exe
+        if ($db) {
+            try { Assert-LocalSurrealReady $DbHost $Port; return $db }
+            catch { $reason = $_.Exception.Message }
+        }
+        Start-Sleep -Milliseconds 300
+    } while ((Get-Date) -lt $deadline)
+    $child = Get-LocalSurrealChild $shell.Id $exe
+    if ($child -and $child.ProcessId -eq $db.ProcessId -and $child.CreationDate -eq $db.CreationDate) {
+        Stop-Process -Id $child.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    throw "SurrealDB 30 秒内未通过版本与就绪检查。$reason 请检查 $stderr"
+}
+'@
+    [IO.File]::WriteAllText((Join-Path $scripts 'LocalSurreal.ps1'), $localSurreal, $utf8)
+    $startSurreal = @'
+# 前台启动使用运行目录的 DbOption.toml。初始凭据只通过运行配置或环境变量提供。
+param(
+    [ValidateRange(1,65535)][int]$Port,
+    [string]$Workspace = $env:AMS_WORKSPACE,
+    [string]$Datastore,
+    [string]$ConfigPath = (Join-Path $PSScriptRoot 'DbOption.toml'),
+    [switch]$IPv6
+)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'scripts\LocalSurreal.ps1')
+if (-not $Workspace) { $Workspace = $PSScriptRoot }
+if (-not $Datastore) { $Datastore = $LocalSurrealDefault }
+if (-not $Port) { $Port = [int](Get-LocalDbKey ([IO.File]::ReadAllText($ConfigPath)) 'v_port') }
+if ($Port -le 0 -or $Port -gt 65535) { throw '请指定有效的数据库端口。' }
+$store = Resolve-LocalSurrealStore $Datastore (Resolve-Path -LiteralPath $Workspace).Path
+$bindIp = if ($IPv6) { '[{0}]' -f [Net.IPAddress]::IPv6Loopback } else { [Net.IPAddress]::Loopback.ToString() }
+$credentials = Get-LocalDbCredentials $ConfigPath $store
+# 直接调用脚本，凭据只留在 PowerShell 进程内。启动器会核验二进制并在已有 manifest 时撤销凭据。
+& (Join-Path $PSScriptRoot 'scripts\Start-Surreal8009.ps1') -SurrealExe (Join-Path $PSScriptRoot 'bin\surreal.exe') `
+    -Bind ('{0}:{1}' -f $BindIp, $Port) -Datastore $store @credentials
+'@
+    [IO.File]::WriteAllText((Join-Path $stage 'Start-Surreal.ps1'), $startSurreal, $utf8)
+}
+
 # ── 0. 解析路径与版本 ────────────────────────────────────────────────────────
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+. (Join-Path $scriptDir 'Surreal4.ps1')
 if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $scriptDir }
 if (-not $PlantUiRoot) { $PlantUiRoot = Join-Path (Split-Path -Parent $RepoRoot) 'plant-ui' }
 if (-not $OutDir) { $OutDir = Join-Path $RepoRoot 'releases' }
@@ -230,14 +445,10 @@ if (-not $SurrealExe) {
     $SurrealExe = $surrealCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not $SurrealExe -or -not (Test-Path -LiteralPath $SurrealExe -PathType Leaf)) {
-    throw "找不到本仓 fork 的 surreal.exe；发布包要带它给 rocksdb 档起库（Start-Surreal.ps1）。请用 -SurrealExe 显式指定。"
+    throw '找不到官方 SurrealDB 4.0.2。请用 -SurrealExe 指定程序。'
 }
-$surrealVersion = (& $SurrealExe version 2>&1) -join ' '
-if ($LASTEXITCODE -ne 0 -or
-    $surrealVersion -notmatch '(?<!\d)(\d+)\.(\d+)\.(\d+)' -or
-    [int]$Matches[1] -ne 2) {
-    throw "surreal 版本不对：$surrealVersion（发布包要求本仓 fork 的 2.1.x）"
-}
+$SurrealExe = (Resolve-Path -LiteralPath $SurrealExe).Path
+$surrealVersion = Get-LocalSurrealVersion $SurrealExe
 if (-not $BackendVersion) { $BackendVersion = Get-CargoVersion (Join-Path $RepoRoot 'Cargo.toml') }
 if (-not $WebVersion) { $WebVersion = Get-CargoVersion (Join-Path $PlantUiRoot 'Cargo.toml') }
 if (-not $SourcePackage) { $SourcePackage = Join-Path $OutDir "ams-local-$BackendVersion" }
@@ -270,7 +481,7 @@ if ($ReuseWebFromZip) {
     $priorSmoke = $priorManifest.smoke
     if ($priorSmoke.status -ne 'passed' -or
         $priorSmoke.setup_leg.status -ne 'passed' -or
-        $priorSmoke.rocks_leg.status -ne 'passed') {
+        ($priorSmoke.surrealkv_leg.status -ne 'passed' -and $priorSmoke.rocks_leg.status -ne 'passed')) {
         throw "复用包三腿冒烟未全部通过，不能作为 Web 来源：$priorManifestPath"
     }
     $webSourceSha256 = Get-Sha256Compat $ReuseWebFromZip
@@ -322,10 +533,7 @@ if ($BuildId -notmatch '^\d+\.\d+\.\d+\+g[0-9a-f]+(\.[0-9]+)*(\.dirty)?$') {
 
 # 只剩这一档：workspace\ 不再进包，runtime-workspace / full 两档随两个开关一起退役。
 $packageTier = 'runtime'
-# B 腿取 mem：服务不拉库，mem 是唯一不需要脚本先起一台库就能全启动的档（这是本参数的缺省值，
-# 不是服务的默认档——服务那边 2026-09-18 起默认 rocksdb，本腿总是显式把介质递过去）；
-# rocksdb 档由 C 腿或显式 -SmokeStoreMode rocksdb 来考。
-if (-not $SmokeStoreMode) { $SmokeStoreMode = 'mem' }
+$backendFeatures = Get-LocalBackendFeatures $SmokeStoreMode -Reuse:$SkipBuild -Source $SourcePackage
 if (-not $Name) {
     $Name = "ams-local-$(ConvertTo-FileToken $BuildId)-$packageTier"
 }
@@ -413,7 +621,7 @@ else {
         # 符号。RUSTFLAGS 一给就整体顶掉配置里的 rustflags，这里只把 -Z threads=8 带回来；行表级调试信息够把偏移解到函数与行号。
         $env:RUSTFLAGS = '-Z threads=8'
         $env:CARGO_PROFILE_RELEASE_DEBUG = 'line-tables-only'
-        cargo build --release -p aios-server --features http_api --bin aios-database
+        cargo build --release -p aios-server --features $backendFeatures --bin aios-database
         if ($LASTEXITCODE) { throw "cargo build 失败（exit $LASTEXITCODE）" }
     }
     finally {
@@ -569,10 +777,12 @@ Write-Step "E3D schema packs 已就绪：$($schemaSources.Count) 个文件"
 $factoryConfig = Join-Path $scriptDir 'templates\DbOption.factory.toml'
 if (-not (Test-Path -LiteralPath $factoryConfig)) { throw "缺出厂配置模板：$factoryConfig" }
 Write-Step "包根：出厂 DbOption.toml + 首跑哨兵 + bin\surreal.exe（workspace\ 不进包）"
-# 模板是「设置模式」形态（project_path 空、监听 0.0.0.0:9099；介质不在文件里，随 AIOS_STORE_MODE
-# 走，包里由 Start-AMS.ps1 显式设 mem），解压首跑自动进 /setup.html 配置向导；哨兵由向导「完成」时删除。
-# 原样进包，不做外科改写。
-Copy-Item -LiteralPath $factoryConfig -Destination (Join-Path $stage 'DbOption.toml')
+# 保留设置模式与首跑哨兵。出厂包不得继承模板或打包机的凭据。
+Write-LocalSurrealScripts $stage $scriptDir
+. (Join-Path $stage 'scripts\LocalSurreal.ps1')
+$factoryText = [IO.File]::ReadAllText($factoryConfig)
+$factoryText = Set-LocalDbKeys $factoryText @{ v_user = ''; v_password = '' }
+[IO.File]::WriteAllText((Join-Path $stage 'DbOption.toml'), $factoryText, [Text.UTF8Encoding]::new($false))
 Set-Content -LiteralPath (Join-Path $stage '.first-run-pending') -Value ("shipped by New-LocalRelease " + (Get-Date -Format 'o')) -Encoding ascii
 $surrealBinDir = Join-Path $stage 'bin'
 New-Item -ItemType Directory -Force $surrealBinDir | Out-Null
@@ -677,15 +887,11 @@ else {
 # ── 4. 生成包内脚本与文档 ────────────────────────────────────────────────────
 Write-Step "生成 Start-AMS / Rollback / Start-Surreal / README / CHANGELOG"
 
+function Write-LocalAmsScript([string]$stage) {
 $startAms = @'
 param(
     [string]$Workspace = $env:AMS_WORKSPACE,
-    # 存储介质（mem / rocksdb）。分层裁决（ADR-083 修订，2026-10）：环境变量
-    # AIOS_STORE_MODE > DbOption.toml 的 store_mode > 默认。这里给了就设给服务；
-    # 不给、且调用方环境里也没有时，文件里写了 store_mode（向导持久化的档）就按它，
-    # 文件没写才**显式回填 rocksdb**。发布包是「机器上多半没有库」的场景：rocksdb 档下
-    # v_ip 是本机、端口上又没库时，本脚本先用包根 bin\surreal.exe 起一台，服务只连它。
-    [ValidateSet('mem', 'rocksdb')][string]$StoreMode,
+    [ValidateSet('mem', 'surrealkv', 'rocksdb')][string]$StoreMode,
     [switch]$NoBrowser,
     # 打开 Windows 崩溃转储（WER LocalDumps，写 HKLM，要管理员）：Rust 与 C++ 的 abort 都走 __fastfail，进程内钩子
     # 接不住，只有它能留下现场（GitHub #78）。转储落在 logs\dumps，配合 releases\pdb\<build_id> 解符号。
@@ -694,7 +900,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
-if ($StoreMode) { $env:AIOS_STORE_MODE = $StoreMode }
+. (Join-Path $root 'scripts\LocalSurreal.ps1')
 $exe = Join-Path $root 'aios-database.exe'
 $logRoot = Join-Path $root 'logs'
 New-Item -ItemType Directory -Force $logRoot | Out-Null
@@ -723,12 +929,9 @@ $rootConfig = Join-Path $root 'DbOption.toml'
 $configPath = if (Test-Path -LiteralPath $rootConfig) { $rootConfig } else { Join-Path $Workspace 'DbOption.toml' }
 if (-not (Test-Path -LiteralPath $configPath)) { throw "Missing workspace config: $Workspace" }
 $configText = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
-if (-not $env:AIOS_STORE_MODE) {
-    # 介质分层（ADR-083 修订）：环境变量 > 配置文件 store_mode > 默认。文件里写了就
-    # 按文件（向导第②步选完保存的档必须说了算），文件没写才回填 rocksdb。
-    $fileMode = [regex]::Match($configText, '(?m)^\s*store_mode\s*=\s*["'']?([^"''#\r\n]+)').Groups[1].Value.Trim()
-    $env:AIOS_STORE_MODE = if ($fileMode) { $fileMode } else { 'rocksdb' }
-}
+$fileMode = Get-LocalDbKey $configText 'store_mode'
+$mode = if ($StoreMode) { $StoreMode } elseif ($env:AIOS_STORE_MODE) { $env:AIOS_STORE_MODE } else { $fileMode }
+$env:AIOS_STORE_MODE = Resolve-LocalStoreMode $mode $root
 $addr = [regex]::Match($configText, '(?m)^\s*http_api_addr\s*=\s*["'']?([^"''#\r\n]+)').Groups[1].Value.Trim()
 if (-not $addr) {
     $addr = [regex]::Match($configText, '(?m)^\s*server_release_ip\s*=\s*["'']?([^"''#\r\n]+)').Groups[1].Value.Trim()
@@ -767,46 +970,22 @@ if ($existing) {
         New-Item -ItemType Directory -Force (Join-Path $Workspace 'resource') | Out-Null
         Copy-Item -LiteralPath (Join-Path $root 'resource\surreal') -Destination $workspaceSurql -Recurse
     }
-    # rocksdb 档要连的库若就在本机、端口上又没人听，用包内 surreal.exe 起一台（服务只连、不拉起，ADR-074 D2）。
-    # 远端地址、或端口上已经有库（上次起的那台、人自己起的那台）都不动。
-    $storeIsRocks = $env:AIOS_STORE_MODE.Trim().ToLowerInvariant() -in @('rocksdb', 'external', 'spawned-rocksdb')
-    $dbHost = [regex]::Match($configText, '(?m)^\s*v_ip\s*=\s*["'']?([^"''#\r\n]+)').Groups[1].Value.Trim()
-    $dbPortText = [regex]::Match($configText, '(?m)^\s*v_port\s*=\s*["'']?(\d+)').Groups[1].Value
-    $dbPort = if ($dbPortText) { [int]$dbPortText } else { 0 }
-    if ($storeIsRocks -and $dbPort -gt 0 -and $dbHost -in @('127.0.0.1', 'localhost', '::1')) {
-        $dbListening = {
-            [bool]([System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
-                Where-Object { $_.Port -eq $dbPort } | Select-Object -First 1)
-        }
-        if (-not (& $dbListening)) {
-            $surrealExe = Join-Path $root 'bin\surreal.exe'
-            if (-not (Test-Path -LiteralPath $surrealExe)) { throw "Missing bundled SurrealDB: $surrealExe" }
-            $dbUser = [regex]::Match($configText, '(?m)^\s*v_user\s*=\s*["'']([^"'']*)["'']').Groups[1].Value
-            $dbPassword = [regex]::Match($configText, '(?m)^\s*v_password\s*=\s*["'']([^"'']*)["'']').Groups[1].Value
-            if (-not $dbUser) { $dbUser = 'root' }
-            if (-not $dbPassword) { $dbPassword = 'root' }
-            $dataDir = Join-Path $Workspace '.surreal\ams'
-            New-Item -ItemType Directory -Force $dataDir | Out-Null
-            # 与 Start-Surreal.ps1 同一条：fork 默认的响应缓冲在 Windows 上给每次顺序 RPC 加 ~15 ms。
-            if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) { $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }
-            if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BACKGROUND_FLUSH)) { $env:SURREAL_ROCKSDB_BACKGROUND_FLUSH = 'true' }
-            # 同服务一样由 cmd 接日志，不把调用方的句柄继承给长命进程。
-            $dbStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-            $dbArgs = '/c ""{0}" start --user "{1}" --pass "{2}" --bind 127.0.0.1:{3} "rocksdb:{4}" 1>"{5}" 2>"{6}""' -f $surrealExe,
-                $dbUser, $dbPassword, $dbPort, $dataDir, (Join-Path $logRoot "$dbStamp.surreal.stdout.log"), (Join-Path $logRoot "$dbStamp.surreal.stderr.log")
-            Start-Process -FilePath $env:ComSpec -ArgumentList $dbArgs -WindowStyle Hidden | Out-Null
-            $dbDeadline = (Get-Date).AddSeconds(30)
-            while (-not (& $dbListening) -and (Get-Date) -lt $dbDeadline) { Start-Sleep -Milliseconds 300 }
-            if (-not (& $dbListening)) { throw "Bundled SurrealDB did not listen on 127.0.0.1:$dbPort within 30s; see $logRoot" }
-            $dbProcess = Get-CimInstance Win32_Process -Filter "Name='surreal.exe'" |
-                Where-Object { $_.ExecutablePath -eq $surrealExe -and $_.CommandLine -like "*127.0.0.1:$dbPort*" } | Select-Object -First 1
-            @{ pid = $dbProcess.ProcessId; port = $dbPort; datastore = $dataDir; executable = $surrealExe } |
-                ConvertTo-Json | Set-Content (Join-Path $root 'surreal.json')
-            Write-Output "SURREAL started PID=$($dbProcess.ProcessId) 127.0.0.1:$dbPort data=$dataDir"
+    if ($env:AIOS_STORE_MODE -ne 'mem') {
+        $dbHost = Get-LocalDbKey $configText 'v_ip'
+        $dbPort = [int](Get-LocalDbKey $configText 'v_port')
+        # 空地址和端口 0 由后端引导到设置模式。
+        if ($dbHost -and $dbPort -gt 0) {
+            $local = $dbHost -in @([Net.IPAddress]::Loopback.ToString(), 'localhost', '::1')
+            if ($local -and $env:AIOS_STORE_MODE -eq 'surrealkv' -and -not (Test-LocalDbListener $dbPort)) {
+                $store = Resolve-LocalSurrealStore $LocalSurrealDefault $workspaceFull
+                $db = Start-LocalSurreal $root $configPath $store $dbHost $dbPort $logRoot
+                @{ pid = $db.ProcessId; port = $dbPort; datastore = $store; executable = $db.ExecutablePath } |
+                    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'surreal.json') -Encoding UTF8
+                Write-Output "SURREAL started PID=$($db.ProcessId) port=$dbPort data=$store"
+            } else {
+                # 旧 rocksdb 仅允许显式连接已在运行的服务，绝不代它创建库。
+                Assert-LocalSurrealReady $dbHost $dbPort
+            }
         }
     }
     $env:DB_OPTION_FILE = $configPath
@@ -822,11 +1001,7 @@ if ($existing) {
     Remove-Item Env:AIOS_ROOM_MEMBERSHIP -ErrorAction SilentlyContinue
     Remove-Item Env:AIOS_SKIP_STARTUP_ROOM_BUILD -ErrorAction SilentlyContinue
     Remove-Item Env:AIOS_SPATIAL_COMPUTE -ErrorAction SilentlyContinue
-    # 服务不拉库（ADR-074 D2）：本机那台库由上面那段起，这里不再递 AIOS_SURREAL_EXE。
-    # 介质随环境变量 AIOS_STORE_MODE 进服务（cmd → 服务两层都继承）；日志里点一句，免得对着配置猜。
-    # 上面已经保证它非空（不给 -StoreMode 时按文件 store_mode 或回填 rocksdb），所以这里打出来的
-    # 就是服务实际吃到的那一档。
-    Write-Output ("STORE_MODE=" + $env:AIOS_STORE_MODE + $(if ($StoreMode) { ' (-StoreMode)' } elseif ($fileMode) { ' (配置文件 store_mode)' } elseif ($env:AIOS_STORE_MODE -ne 'rocksdb') { ' (环境变量)' } else { ' (包默认/环境变量；要内存库在向导第②步选 memory，或 -StoreMode mem)' }))
+    Write-Output ("STORE_MODE=" + $env:AIOS_STORE_MODE)
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $stdoutLog = Join-Path $logRoot "$stamp.stdout.log"
     $stderrLog = Join-Path $logRoot "$stamp.stderr.log"
@@ -854,7 +1029,9 @@ do {
         $health = Invoke-WebRequest -Uri ($probeUrl + 'api/v1/health') -UseBasicParsing -TimeoutSec 3
         $page = Invoke-WebRequest -Uri $probeUrl -UseBasicParsing -TimeoutSec 3
         # 首跑（哨兵在场）首页 302 到 /setup.html（含 ams-setup-wizard）；配置完成后是 plant-ui。
-        if ($health.StatusCode -eq 200 -and ($page.Content.Contains('rs-plant.js') -or $page.Content.Contains('ams-setup-wizard'))) {
+        $state = $health.Content | ConvertFrom-Json
+        $ready = $state.mode -eq 'setup' -or (Test-LocalStoreHealth $state $env:AIOS_STORE_MODE)
+        if ($ready -and $health.StatusCode -eq 200 -and ($page.Content.Contains('rs-plant.js') -or $page.Content.Contains('ams-setup-wizard'))) {
             Write-Output "READY PID=$($process.Id) URL=$browserUrl (probe $probeUrl)"
             if (-not $NoBrowser) { Start-Process $browserUrl }
             exit 0
@@ -868,6 +1045,9 @@ throw "Startup still pending; process left running. Inspect $logRoot"
 
 $startCmd = "@echo off`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0Start-AMS.ps1`"`r`nif errorlevel 1 pause`r`n"
 Set-Content -LiteralPath (Join-Path $stage 'Start-AMS.cmd') -Value $startCmd -Encoding ascii
+
+}
+Write-LocalAmsScript $stage
 
 $rollback = @'
 param([string]$Workspace = 'D:\work\plant-code\old\test-worklspace\bin')
@@ -889,60 +1069,22 @@ Write-Output 'Prior installation restored; files and database were not replaced.
 '@
 [System.IO.File]::WriteAllText((Join-Path $stage 'Rollback.ps1'), $rollback, (New-Object System.Text.UTF8Encoding -ArgumentList $true))
 
-$startSurreal = @'
-# 用包内 surreal.exe（本仓 fork 的 2.1.x）在前台起一台本地持久库（rocksdb 后端）。
-# 平常用不着它：Start-AMS.ps1 在 rocksdb 档、v_ip 是本机且端口上没库时会自己在后台起一台（数据在工作区
-# .surreal\ams）。这个脚本留给要在前台看库日志、换端口或换数据目录手工起库的场合；服务**不会**自己
-# 拉库，只连 DbOption.toml 里 v_ip:v_port 指的这台。mem 档完全不需要它。
-# 注意：本包不含既有库数据；这台是空库，属性/搜索/补齐/更新仍需连回原始库或先导入数据。
-param(
-    [int]$Port,
-    [string]$Datastore,
-    [string]$User = 'root',
-    [string]$Password = 'root'
-)
-$ErrorActionPreference = 'Stop'
-$root = $PSScriptRoot
-$exe = Join-Path $root 'bin\surreal.exe'
-if (-not (Test-Path -LiteralPath $exe)) { throw "包内没有 surreal.exe：$exe" }
-if (-not $Port) {
-    $dbo = Get-Content -LiteralPath (Join-Path $root 'DbOption.toml') -Raw -Encoding UTF8
-    $m = [regex]::Match($dbo, '(?m)^\s*v_port\s*=\s*"?(\d+)"?')
-    $Port = if ($m.Success) { [int]$m.Groups[1].Value } else { 8010 }
-}
-# 兼容旧模板的 v_port="0" 未设置哨兵：读到 0 一律回落 8010。
-if ($Port -le 0) { $Port = 8010 }
-if (-not $Datastore) { $Datastore = 'rocksdb:' + (Join-Path $root '.surreal\ams') }
-$ver = (& $exe version) -join ' '
-if ($ver -notmatch '(\d+)\.(\d+)\.(\d+)' -or [int]$Matches[1] -ne 2) {
-    throw "surreal 版本不对：$ver（本仓客户端是 fork 2.1.x；别用 PATH 上 cargo install 的 3.x）"
-}
-# fork 默认的响应缓冲定时器在 Windows 上给每次顺序 RPC 加 ~15 ms；服务以前自己拉库时替你设成 0，
-# 现在库由这个脚本起，这一行不能丢——否则模型顺序发布与初始化会明显变慢。显式设过的不覆盖。
-if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
-    $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
-}
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE)) { $env:SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '1073741824' }
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE)) { $env:SURREAL_ROCKSDB_WRITE_BUFFER_SIZE = '67108864' }
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER)) { $env:SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER = '4' }
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_MAX_OPEN_FILES)) { $env:SURREAL_ROCKSDB_MAX_OPEN_FILES = '256' }
-if ([string]::IsNullOrEmpty($env:SURREAL_ROCKSDB_BACKGROUND_FLUSH)) { $env:SURREAL_ROCKSDB_BACKGROUND_FLUSH = 'true' }
-Write-Host "SurrealDB $ver  bind 127.0.0.1:$Port  data $Datastore  response-buffer $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE"
-& $exe start --user $User --pass $Password --bind "127.0.0.1:$Port" $Datastore
-'@
-[System.IO.File]::WriteAllText((Join-Path $stage 'Start-Surreal.ps1'), $startSurreal, (New-Object System.Text.UTF8Encoding -ArgumentList $true))
-
 # README
 # 只剩 runtime 这一档（workspace 档随 -IncludeWorkspace / -ExcludeMeshes 于 2026-09-15 退役）。
 # 下面这几段以前是按档分叉的，而那两个开关删掉后变量再没被赋过值，分叉恒走 runtime 那一侧；
 # 留着只会让人以为还有第二档可走，索性摊平。
 $meshRuntimeNote = '- **本包不含 workspace 与 meshes。** 三维网格从外部 workspace 读取，或由目标环境连接 E3D 项目后生成。'
-$startupInstruction = '本包默认不带 workspace，``Start-AMS.ps1`` 默认以 ``rocksdb`` 启动：``v_ip`` 是本机、``v_port`` 上又没有库时，它先用包根 ``bin\surreal.exe`` 在后台起一台（数据在工作区 ``.surreal\ams``，进程号记在包根 ``surreal.json``），服务只连它、不拉起任何库。介质按 ``AIOS_STORE_MODE`` > DbOption.toml 的 ``store_mode`` > 默认裁决（ADR-083 修订）——向导第②步选 external / memory 会写进 ``store_mode`` 持久化；选 memory 或以 ``Start-AMS.ps1 -StoreMode mem`` 启动则数据库在后端进程内、重启即清空，plant-ui 的房间归属 / 房间详情 / 房间视图在那一档用不了。assets 等资源可通过 ``Start-AMS.ps1 -Workspace <外部 workspace 路径>`` 或 ``AMS_WORKSPACE`` 提供。'
-$rootSurrealLayoutLine = '- ``bin\surreal.exe`` —— 本仓 fork 的 SurrealDB 2.1.x；rocksdb 档（默认）要连的本机端口上没有库时，``Start-AMS.ps1`` 用它起一台'
+$startupInstruction = '本包默认使用 `surrealkv`。`Start-AMS.ps1` 在本地端口空闲时启动包内数据库，数据保存在工作区的 `.surreal\aios-surreal4`。远端或已运行的数据库必须通过 4.0.2 版本和就绪检查。介质优先级为 `-StoreMode`、`AIOS_STORE_MODE`、`DbOption.toml` 中的 `store_mode`、默认值。'
+$rootSurrealLayoutLine = '- `bin\surreal.exe` 为官方 SurrealDB 4.0.2。使用 `Start-Surreal.ps1 -Workspace <工作区>` 可前台启动，也可指定 `-Port` 和 `-Datastore surrealkv://<新目录>`。'
 $workspaceLayoutLines = '- 默认不含 ``workspace\``；索引、快照与 assets 由外部 workspace 提供'
 $configLayoutLine = '- ``DbOption.toml`` —— 默认运行包唯一一份、不含本机路径的出厂配置'
 $firstRunNote = '根目录附带一份不含本机路径的出厂 ``DbOption.toml`` 与首跑哨兵；第一次启动会进入配置向导。'
-$storeRuntimeNote = '- **workspace 默认不打入包。** runtime 默认 ``rocksdb``，本机那台库由 ``Start-AMS.ps1`` 用 ``bin\surreal.exe`` 起（数据在工作区 ``.surreal\ams``）。索引、快照与 assets 从 ``-Workspace`` / ``AMS_WORKSPACE`` 指向的外部目录读取。'
+$storeRuntimeNote = '- 通过 `-Workspace` 或 `AMS_WORKSPACE` 指定工作区，缺省使用包根。请为 4.0.2 设置单独的数据目录，保留旧库、旧配置和原有二进制以便回退。'
+$memoryNote = if ($backendFeatures -match 'kv_mem') {
+    '本包支持 `-StoreMode mem`，重启即清空，无法使用直连数据库的房间功能。'
+} else {
+    '本包未启用 `kv_mem`，请选择持久存储。需内存库时，使用 `-SmokeStoreMode mem` 重建。'
+}
 $readme = @"
 # AMS 本地发布包（-$packageTier）：gen-model $BackendVersion + plant-ui $WebVersion（Web）
 
@@ -957,10 +1099,10 @@ $startupInstruction
 ## 首跑：配置向导
 $firstRunNote
 进入配置向导后（浏览器首页跳到 ``/setup.html``）：
-①选 E3D 项目目录与项目 → ②选存储：rocksdb（默认，连 v_ip:v_port 上的 SurrealDB，本机那台已由 Start-AMS 起好）或 mem（库在进程里、重启即清空、没有房间详情）→ ③定监听端口
+①选 E3D 项目目录与项目 → ②选 SurrealKV 持久存储 → ③定监听端口
 → ④选「只导数据 / 一步到位」并保存重启 → ⑤勾库初始化。向导页只许在**本机**打开
 （局域网访问应用没问题，但改配置的接口只收 127.0.0.1 的请求）。
-不想用向导：直接改 ``workspace\DbOption.toml`` 后重启，并删掉 ``workspace\.first-run-pending``。
+不想用向导：直接改 ``DbOption.toml`` 后重启，并删掉 ``.first-run-pending``。
 出厂配置显式使用 ``e3d_version="e3d31"``；若项目来自 E3D 2.10，请在初始化前改成
 ``e3d_version="e3d210"``。服务不会按目录名或数据库会话字段猜版本。
 
@@ -979,9 +1121,9 @@ $workspaceLayoutLines
 ## 运行依赖（不在包内 —— 见 ADR-068）
 $storeRuntimeNote
   $meshRuntimeNote
-  - 出厂是 ``rocksdb``：kv-mem 保存增量 overlay、RocksDB 保存持久基线。服务在任何档位都**不拉起**数据库进程；本机那台库由 ``Start-AMS.ps1`` 起，停服务时一并结束 ``surreal.json`` 里记的那个进程即可（数据留在工作区 ``.surreal\ams``）。
-- **rocksdb 档连的 SurrealDB 必须是本仓 fork 的 2.1.x**（包内 ``bin\surreal.exe``）。别用 PATH 上 ``cargo install`` 装的 3.x：
-  它会要求对数据做不可逆迁移、且与 2.1.4 客户端握不上手。
+- 本地首次建库会从运行配置或 ``SURREAL_USER`` 和 ``SURREAL_PASS`` 读取凭据。均未提供时在目标机生成随机凭据并写入包根的 ``DbOption.toml``。妥善保护此文件。连接已有库时先在运行配置中填写原有凭据。
+- 已有 ``manifest`` 时不再注入初始化账号。停止本地库前核对 ``surreal.json`` 中记录的进程号和程序路径。
+- $memoryNote
 
 ## 回退
 ``Rollback.ps1`` 停本包服务并拉起 ``-Workspace`` 里原有的 ``aios-database.exe``（默认 ``test-worklspace\bin``）。
@@ -1043,50 +1185,27 @@ function Set-SmokeHttpPort([string]$ConfigText, [int]$Port) {
     return $ConfigText + "`r`nhttp_api_addr = `"127.0.0.1:$Port`"`r`n"
 }
 
-# 两档之后服务不再拉库：冒烟要考 rocksdb 档，就得由**脚本**先用包内 surreal.exe 起一台
-# （rocksdb 后端、隔离端口、临时数据目录），服务只连它。这同时验了包内二进制起得来。
-# 返回起好的进程；起不来直接 throw，调用方按「腿失败」记账。
-function Get-ConfigCredential([string]$ConfigText, [string]$Key, [string]$Default) {
-    $m = [regex]::Match($ConfigText, "(?m)^\s*$([regex]::Escape($Key))\s*=\s*[`"']([^`"']*)[`"']")
-    if ($m.Success -and $m.Groups[1].Value) { return $m.Groups[1].Value }
-    return $Default
+# B、C 两腿只使用临时账号和独立端口。顶层键缺失时也必须覆盖，防止误连现场库。
+function New-SmokeDbConfig([string]$Text, [int]$Port) {
+    return Set-LocalDbKeys $Text @{
+        v_ip = [Net.IPAddress]::Loopback.ToString()
+        v_port = $Port
+        v_user = 'u' + [Guid]::NewGuid().ToString('N')
+        v_password = [Guid]::NewGuid().ToString('N')
+    }
 }
 
-function Start-SmokeSurreal([string]$SurrealBin, [int]$Port, [string]$DataDir, [string]$User = 'root', [string]$Password = 'root') {
-    if (-not (Test-Path -LiteralPath $SurrealBin -PathType Leaf)) { throw "冒烟缺 surreal.exe：$SurrealBin" }
-    $listener = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($listener) { throw "$Port 被 PID $($listener.OwningProcess) 占用" }
-    New-Item -ItemType Directory -Force $DataDir | Out-Null
-    # 与包内 Start-Surreal.ps1 同一条纪律：响应缓冲设 0（退役的 spawner 以前替服务设的），显式设过的不覆盖。
-    if ([string]::IsNullOrEmpty($env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE)) {
-        $env:SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE = '0'
-    }
-    $proc = Start-Process -FilePath $SurrealBin -WindowStyle Hidden -PassThru `
-        -ArgumentList @('start', '--user', $User, '--pass', $Password, '--bind', "127.0.0.1:$Port", "rocksdb:$DataDir")
-    $deadline = (Get-Date).AddSeconds(30)
-    $up = $null
-    do {
+function Stop-SmokeSurreal($Db, [string]$Root) {
+    if (-not $Db) { return }
+    $exe = Join-Path $Root 'bin\surreal.exe'
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$($Db.ProcessId)" -ErrorAction SilentlyContinue
+    if ($process -and $process.ExecutablePath -eq $exe -and $process.CreationDate -eq $Db.CreationDate) {
+        Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 500
-        $proc.Refresh()
-        if ($proc.HasExited) { throw "包内 surreal.exe 起不来（exit $($proc.ExitCode)）" }
-        $up = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    } while (-not $up -and (Get-Date) -lt $deadline)
-    if (-not $up) {
-        Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
-        throw "包内 surreal.exe 30s 内没在 $Port 上监听"
     }
-    return $proc
 }
 
-function Stop-SmokeSurreal($proc, [int]$Port) {
-    if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
-    # 保险：按端口再收一遍，别让隔离端口被上一轮的库占着。
-    $left = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($left) { Stop-Process -Id $left.OwningProcess -Force -ErrorAction SilentlyContinue }
-    Start-Sleep -Milliseconds 500
-}
-
-# B 腿考 rocksdb 时给服务连的那台库绑的端口（避开真 8009 / 8010 与 C 腿的 18010）。
+# B 腿考 SurrealKV 时给服务连的那台库绑的端口（避开真 8009 / 8010 与 C 腿的 18010）。
 $smokeStorePort = 18011
 
 function Invoke-Smoke {
@@ -1103,51 +1222,43 @@ function Invoke-Smoke {
     }
     # 冒烟工作区：只复制根配置与存储启动资源（workspace 不进包）。assets 用环境变量指回源。
     # exe 以临时目录为 cwd，跑出的日志/锁落在临时目录、不污染待打包的暂存目录。
-    $smokeWs = Join-Path $env:TEMP ("ams-smoke-" + (Get-Date -Format 'yyyyMMddHHmmss'))
+    $smokeWs = Join-Path $env:TEMP ('ams-smoke-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force $smokeWs | Out-Null
     Copy-Item -LiteralPath (Join-Path $stage 'resource') -Destination (Join-Path $smokeWs 'resource') -Recurse
     Copy-Item -LiteralPath (Join-Path $stage 'bin') -Destination (Join-Path $smokeWs 'bin') -Recurse
+    Copy-Item -LiteralPath (Join-Path $stage 'scripts') -Destination (Join-Path $smokeWs 'scripts') -Recurse
+    Copy-Item -LiteralPath (Join-Path $stage 'Start-Surreal.ps1') -Destination $smokeWs
     # 全启动腿考的是「真配置 + 包内程序」：包里现在装的是出厂模板（设置模式形态），
     # 这一腿换回本机 workspace 的配置、摘掉首跑哨兵；出厂形态由 Invoke-SetupSmoke 那一腿考。
     $smokeConfigPath = Join-Path $smokeWs 'DbOption.toml'
-    $smokeConfig = Get-Content -LiteralPath $machineConfig -Raw
+    $smokeConfig = Get-Content -LiteralPath $machineConfig -Raw -Encoding UTF8
     # 介质不写进冒烟配置：由下面 $env:AIOS_STORE_MODE 显式递给服务（ADR-083 修订后 store_mode 是
     # 生效层——本机配置里那一行是向导持久化的档，留着它的话冒烟腿照样被 env 压过去，只是多一句
     # 「两边不是同一档」点名；顺手拿掉让冒烟介质只有一个来源，免得误读）。
     $smokeConfig = [regex]::Replace($smokeConfig, '(?m)^\s*store_mode\s*=.*\r?\n?', '')
-    # rocksdb 档：服务只连不拉，所以脚本先在隔离端口起一台，再把配置指过去。
     $smokeSurrealProc = $null
-    $smokeSurrealData = Join-Path $smokeWs '.surreal-smoke'
-    if ($SmokeStoreMode -eq 'rocksdb') {
-        try {
-            # 凭据跟本机配置走：服务拿配置里的 v_user / v_password 登录，库就得用同一对起。
-            $smokeSurrealProc = Start-SmokeSurreal (Join-Path $smokeWs 'bin\surreal.exe') $smokeStorePort $smokeSurrealData `
-                (Get-ConfigCredential $smokeConfig 'v_user' 'root') (Get-ConfigCredential $smokeConfig 'v_password' 'root')
-        }
-        catch {
-            Remove-Item -LiteralPath $smokeWs -Recurse -Force -ErrorAction SilentlyContinue
-            return [ordered]@{ status = 'failed'; reason = "起冒烟用的 rocksdb 库失败：$($_.Exception.Message)"; url = $smoke.url; store_mode = $SmokeStoreMode }
-        }
-        $smokeConfig = $smokeConfig -replace '(?m)^(\s*v_ip\s*=\s*).*$', '$1"127.0.0.1"'
-        $smokeConfig = $smokeConfig -replace '(?m)^(\s*v_port\s*=\s*).*$', "`$1`"$smokeStorePort`""
-    }
-    $smokeConfig = Set-SmokeHttpPort $smokeConfig $SmokeHttpPort
-    [System.IO.File]::WriteAllText($smokeConfigPath, $smokeConfig, [System.Text.UTF8Encoding]::new($false))
-    Remove-Item -LiteralPath (Join-Path $smokeWs '.first-run-pending') -Force -ErrorAction SilentlyContinue
-    $logDir = Join-Path $stage 'smoke-logs'
-    New-Item -ItemType Directory -Force $logDir | Out-Null
-    $env:DB_OPTION_FILE = Join-Path $smokeWs 'DbOption.toml'
-    $env:PLANT_UI_WEB_ROOT = Join-Path $stage 'web'
-    $env:PLANT_ASSET_ROOT = Join-Path $Workspace 'assets'
-    $env:AIOS_E3D_SCHEMA_ROOT = $stageSchema
-    $env:AIOS_STORE_MODE = $SmokeStoreMode
-    $env:AIOS_STARTUP_AUTORUN = '0'
-    $env:RUST_MIN_STACK = '134217728'
-    $proc = Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $smokeWs -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput (Join-Path $logDir 'smoke.stdout.log') -RedirectStandardError (Join-Path $logDir 'smoke.stderr.log')
-    $result = [ordered]@{ status = 'failed'; reason = 'readiness timeout'; url = $smoke.url; store_mode = $SmokeStoreMode }
-    $deadline = (Get-Date).AddSeconds($SmokeTimeoutSeconds)
+    $proc = $null
     try {
+        $smokeConfig = New-SmokeDbConfig $smokeConfig $smokeStorePort
+        $smokeConfig = Set-SmokeHttpPort $smokeConfig $SmokeHttpPort
+        [System.IO.File]::WriteAllText($smokeConfigPath, $smokeConfig, [System.Text.UTF8Encoding]::new($false))
+        Remove-Item -LiteralPath (Join-Path $smokeWs '.first-run-pending') -Force -ErrorAction SilentlyContinue
+        $logDir = Join-Path $stage 'smoke-logs'
+        New-Item -ItemType Directory -Force $logDir | Out-Null
+        $env:DB_OPTION_FILE = Join-Path $smokeWs 'DbOption.toml'
+        $env:PLANT_UI_WEB_ROOT = Join-Path $stage 'web'
+        $env:PLANT_ASSET_ROOT = Join-Path $Workspace 'assets'
+        $env:AIOS_E3D_SCHEMA_ROOT = $stageSchema
+        $env:AIOS_STORE_MODE = $SmokeStoreMode
+        $env:AIOS_STARTUP_AUTORUN = '0'
+        $env:RUST_MIN_STACK = '134217728'
+        if ($SmokeStoreMode -eq 'surrealkv') {
+            $smokeSurrealProc = Start-LocalSurreal $smokeWs $smokeConfigPath $LocalSurrealDefault ([Net.IPAddress]::Loopback.ToString()) $smokeStorePort $logDir
+        }
+        $proc = Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $smokeWs -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput (Join-Path $logDir 'smoke.stdout.log') -RedirectStandardError (Join-Path $logDir 'smoke.stderr.log')
+        $result = [ordered]@{ status = 'failed'; reason = 'readiness timeout'; url = $smoke.url; store_mode = $SmokeStoreMode }
+        $deadline = (Get-Date).AddSeconds($SmokeTimeoutSeconds)
         do {
             $proc.Refresh()
             if ($proc.HasExited) { $result.status = 'failed'; $result.reason = "backend exited $($proc.ExitCode)"; break }
@@ -1158,9 +1269,8 @@ function Invoke-Smoke {
                 # 服务在任何档位都不许拉起 surreal 子进程——两档之后这是硬约束，不再按档放宽。
                 $childStore = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($proc.Id)" -ErrorAction SilentlyContinue |
                     Where-Object { $_.Name -eq 'surreal.exe' } | Select-Object -First 1
-                $modeOk = $health.sul_db.medium -eq $SmokeStoreMode
-                $durableOk = [bool]$health.sul_db.durable -eq ($SmokeStoreMode -eq 'rocksdb')
-                if ($h.StatusCode -eq 200 -and $p.Content.Contains('rs-plant.js') -and $modeOk -and $durableOk -and -not $childStore) {
+                if ($h.StatusCode -eq 200 -and $p.Content.Contains('rs-plant.js') -and
+                    (Test-LocalStoreHealth $health $SmokeStoreMode) -and -not $childStore) {
                     $result.status = 'passed'
                     $result.reason = "health 200 + 首页含 rs-plant.js + medium=$SmokeStoreMode + durable=$($health.sul_db.durable) + 服务没拉 surreal 子进程"
                     break
@@ -1170,9 +1280,12 @@ function Invoke-Smoke {
             Start-Sleep -Seconds 2
         } while ((Get-Date) -lt $deadline)
     }
+    catch {
+        return [ordered]@{ status = 'failed'; reason = "冒烟启动失败：$($_.Exception.Message)"; url = $smoke.url; store_mode = $SmokeStoreMode }
+    }
     finally {
         if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
-        if ($smokeSurrealProc) { Stop-SmokeSurreal $smokeSurrealProc $smokeStorePort }
+        if ($smokeSurrealProc) { Stop-SmokeSurreal $smokeSurrealProc $smokeWs }
         Remove-Item -LiteralPath $smokeWs -Recurse -Force -ErrorAction SilentlyContinue
     }
     return $result
@@ -1201,9 +1314,7 @@ function Invoke-SetupSmoke {
     $env:DB_OPTION_FILE = Join-Path $setupWs 'DbOption.toml'
     $env:PLANT_UI_WEB_ROOT = Join-Path $stage 'web'
     $env:AIOS_E3D_SCHEMA_ROOT = $stageSchema
-    # 这一腿有意**不设**介质、也不起库：服务自己的默认 2026-09-18 起是 rocksdb（ADR-083 D6），而出厂配置
-    # project_path 留空——考的正是「就算落到 rocksdb 而库没起，出厂形态也仍然拐进设置模式、向导打得开」，
-    # 那是配置错了还能救回来的唯一逃生门。包的正常路径（Start-AMS.ps1 回填 rocksdb 并按需起包内库）由 C 腿考。
+    # 出厂 project_path 为空时直接进入设置模式，C 腿负责实际起库。
     Remove-Item Env:AIOS_STORE_MODE -ErrorAction SilentlyContinue
     Remove-Item Env:AIOS_STARTUP_AUTORUN -ErrorAction SilentlyContinue
     $proc = Start-Process -FilePath $exe -ArgumentList 'serve' -WorkingDirectory $setupWs -WindowStyle Hidden -PassThru `
@@ -1235,15 +1346,10 @@ function Invoke-SetupSmoke {
     return $result
 }
 
-# 冒烟第三腿（ADR-074，取代 ADR-070 的「自带持久库」腿）：包的出厂默认那条路要走得通——
-# 「Start-AMS -Workspace <空外部目录>，不给 -StoreMode → 回填 rocksdb → 本机端口上没库就用包内 surreal.exe 起一台 → 服务连它」。
-# 本机真配置把 v_port 指到 18010（避开真 8009 / 8010），脚本不预先起库：库得由 Start-AMS 起在 18010、
-# 数据落在空工作区的 .surreal\ams 下（resource\surreal 也得由 Start-AMS 放进去）。考正常模式起来、/health 报
-# medium=rocksdb + durable=true、数据目录真落盘、服务自己没拉任何 surreal 子进程，
-# 且 /config.json 的 db 段指向这台库（plant-ui 的房间功能直连它）。
-$rocksSmokeStorePort = 18010
-function Invoke-RocksSmoke {
-    foreach ($port in $SmokeHttpPort, $rocksSmokeStorePort) {
+# C 腿通过包内 Start-AMS 和空工作区验证默认持久库、后端状态和浏览器连接配置。
+$kvSmokeStorePort = 18010
+function Invoke-SurrealKvSmoke {
+    foreach ($port in $SmokeHttpPort, $kvSmokeStorePort) {
         $listener = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($listener) { return [ordered]@{ status = 'skipped'; reason = "$port 被 PID $($listener.OwningProcess) 占用" } }
     }
@@ -1254,70 +1360,70 @@ function Invoke-RocksSmoke {
     # 整份包拷到临时目录当「解压出来的包」，再给一个空的外部目录当工作区：Start-AMS 写的 logs\ /
     # process.json / surreal.json 落在那份拷贝里，不进暂存包。本机真配置把端口指到 18010、摘掉首跑哨兵
     # 与 store_mode——介质要由 Start-AMS 的出厂回填决定（ADR-083 分层里的最后一层）。
-    $stamp = Get-Date -Format 'yyyyMMddHHmmss'
-    $rocksPkg = Join-Path $env:TEMP "ams-rocks-smoke-pkg-$stamp"
-    $rocksWs = Join-Path $env:TEMP "ams-rocks-smoke-ws-$stamp"
-    Copy-Item -LiteralPath $stage -Destination $rocksPkg -Recurse
-    Remove-Item -LiteralPath (Join-Path $rocksPkg 'smoke-logs') -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $rocksPkg '.first-run-pending') -Force -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force $rocksWs | Out-Null
-    $rocksData = Join-Path $rocksWs '.surreal\ams'
-    $cfg = Get-Content -LiteralPath $machineConfig -Raw
+    $stamp = [Guid]::NewGuid().ToString('N')
+    $kvPkg = Join-Path $env:TEMP "ams-surrealkv-smoke-pkg-$stamp"
+    $kvWs = Join-Path $env:TEMP "ams-surrealkv-smoke-ws-$stamp"
+    Copy-Item -LiteralPath $stage -Destination $kvPkg -Recurse
+    Remove-Item -LiteralPath (Join-Path $kvPkg 'smoke-logs') -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $kvPkg '.first-run-pending') -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $kvWs | Out-Null
+    $kvData = (Resolve-Surreal4Datastore $LocalSurrealDefault $kvWs).Substring('surrealkv://'.Length)
+    $cfg = Get-Content -LiteralPath $machineConfig -Raw -Encoding UTF8
     $cfg = [regex]::Replace($cfg, '(?m)^\s*store_mode\s*=.*\r?\n?', '')
-    $cfg = $cfg -replace '(?m)^(\s*v_ip\s*=\s*).*$', '$1"127.0.0.1"'
-    $cfg = $cfg -replace '(?m)^(\s*v_port\s*=\s*).*$', "`$1`"$rocksSmokeStorePort`""
+    $cfg = New-SmokeDbConfig $cfg $kvSmokeStorePort
     $cfg = Set-SmokeHttpPort $cfg $SmokeHttpPort
-    Set-Content -LiteralPath (Join-Path $rocksPkg 'DbOption.toml') -Value $cfg -Encoding utf8
+    [IO.File]::WriteAllText((Join-Path $kvPkg 'DbOption.toml'), $cfg, [Text.UTF8Encoding]::new($false))
     $logDir = Join-Path $stage 'smoke-logs'
     New-Item -ItemType Directory -Force $logDir | Out-Null
     Remove-Item Env:AIOS_STARTUP_AUTORUN -ErrorAction SilentlyContinue
-    $exe = Join-Path $rocksPkg 'aios-database.exe'
+    $exe = Join-Path $kvPkg 'aios-database.exe'
     $result = [ordered]@{ status = 'failed'; reason = 'readiness timeout' }
     try {
         # 用 Start-AMS.cmd 同款的 powershell.exe 另起进程跑：Start-AMS 往自己的环境变量里写 DB_OPTION_FILE /
         # AIOS_STORE_MODE 等，不许漏进打包脚本。反过来也一样：B 腿在本会话里 pin 过 AIOS_STORE_MODE，
         # 子进程会继承它、压掉出厂回填，先摘掉。
         Remove-Item Env:AIOS_STORE_MODE -ErrorAction SilentlyContinue
-        $startOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $rocksPkg 'Start-AMS.ps1') `
-            -Workspace $rocksWs -NoBrowser -TimeoutSeconds $SmokeTimeoutSeconds 2>&1
+        $startOutput = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $kvPkg 'Start-AMS.ps1') `
+            -Workspace $kvWs -NoBrowser -TimeoutSeconds $SmokeTimeoutSeconds 2>&1
         $startExit = $LASTEXITCODE
         $startText = $startOutput | Out-String
-        $startText | Set-Content -LiteralPath (Join-Path $logDir 'rocks-smoke.start-ams.log') -Encoding utf8
+        $startText | Set-Content -LiteralPath (Join-Path $logDir 'surrealkv-smoke.start-ams.log') -Encoding utf8
         if ($startExit -ne 0) {
             $result.reason = "Start-AMS -Workspace <外部目录>（不给 -StoreMode）没起来（exit $startExit）"
             return $result
         }
-        if ($startText -notmatch 'STORE_MODE=rocksdb') {
-            $result.reason = 'Start-AMS 没按出厂默认回填 rocksdb（看 rocks-smoke.start-ams.log 的 STORE_MODE= 那行）'
+        if ($startText -notmatch 'STORE_MODE=surrealkv') {
+            $result.reason = 'Start-AMS 没按出厂默认回填 surrealkv（看 surrealkv-smoke.start-ams.log 的 STORE_MODE= 那行）'
             return $result
         }
         if ($startText -notmatch 'SURREAL started') {
-            $result.reason = "$rocksSmokeStorePort 上没库，Start-AMS 却没起包内 surreal（看 rocks-smoke.start-ams.log）"
+            $result.reason = "$kvSmokeStorePort 上没库，Start-AMS 却没起包内 surreal（看 surrealkv-smoke.start-ams.log）"
             return $result
         }
         $deadline = (Get-Date).AddSeconds($SmokeTimeoutSeconds)
         do {
             try {
                 $h = Invoke-WebRequest -Uri "http://127.0.0.1:$SmokeHttpPort/api/v1/health" -UseBasicParsing -TimeoutSec 3
-                if ($h.StatusCode -eq 200 -and $h.Content.Contains('"medium":"rocksdb"') -and $h.Content.Contains('"durable":true')) {
+                if ($h.StatusCode -eq 200 -and (Test-LocalStoreHealth ($h.Content | ConvertFrom-Json) 'surrealkv')) {
                     $service = Get-CimInstance Win32_Process -Filter "Name='aios-database.exe'" |
                         Where-Object { $_.ExecutablePath -eq $exe } | Select-Object -First 1
+                    if (-not $service) { $result.reason = '未找到临时包自己的后端进程'; break }
                     $childStore = if ($service) {
                         Get-CimInstance Win32_Process -Filter "ParentProcessId=$($service.ProcessId)" -ErrorAction SilentlyContinue |
                             Where-Object { $_.Name -eq 'surreal.exe' } | Select-Object -First 1
                     }
                     if ($childStore) { $result.reason = '服务自己拉起了 surreal 子进程——两档之后不许'; break }
-                    # 目录是脚本自己建的，不算证据；rocksdb 一打开就会落 CURRENT / MANIFEST / LOCK，数文件才算真落盘。
-                    $rocksFiles = @(Get-ChildItem -LiteralPath $rocksData -Recurse -File -ErrorAction SilentlyContinue).Count
-                    if ($rocksFiles -eq 0) { $result.reason = 'health 对了但 rocksdb 数据目录里一个文件都没有'; break }
+                    $null = Resolve-Surreal4Datastore $LocalSurrealDefault $kvWs
+                    $kvFiles = @(Get-ChildItem -LiteralPath (Join-Path $kvData 'manifest') -Recurse -File -ErrorAction Stop).Count
+                    if ($kvFiles -eq 0) { $result.reason = 'SurrealKV 没有生成 manifest 文件'; break }
                     # plant-ui 的房间归属 / 房间详情直连 /config.json 的 db 段，它必须指向这台库。
                     $browserDb = (Invoke-RestMethod -Uri "http://127.0.0.1:$SmokeHttpPort/config.json" -TimeoutSec 3).db
-                    if ("$($browserDb.port)" -ne "$rocksSmokeStorePort") {
-                        $result.reason = "/config.json 的 db 指向 $($browserDb.host):$($browserDb.port)，不是这台库 127.0.0.1:$rocksSmokeStorePort"
+                    if ("$($browserDb.port)" -ne "$kvSmokeStorePort" -or $browserDb.host -ne [Net.IPAddress]::Loopback.ToString()) {
+                        $result.reason = "/config.json 的 db 指向 $($browserDb.host):$($browserDb.port)，预期本机数据库端口为 $kvSmokeStorePort"
                         break
                     }
                     $result.status = 'passed'
-                    $result.reason = "Start-AMS 不给 -StoreMode、以空外部目录起服务：回填 rocksdb + 自己用包内 surreal 在 $rocksSmokeStorePort 起库并连上（medium=rocksdb + durable=true）+ 数据目录落了 $rocksFiles 个文件 + /config.json 的 db 指向这台库"
+                    $result.reason = "Start-AMS 不给 -StoreMode、以空外部目录起服务：回填 surrealkv + 自己用包内 surreal 在 $kvSmokeStorePort 起库并连上（medium=surrealkv + durable=true）+ 数据目录落了 $kvFiles 个文件 + /config.json 的 db 指向这台库"
                     break
                 }
             }
@@ -1329,25 +1435,27 @@ function Invoke-RocksSmoke {
         Get-CimInstance Win32_Process -Filter "Name='aios-database.exe'" | Where-Object { $_.ExecutablePath -eq $exe } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 500
-        # 库是 Start-AMS 起的，脚本手里没有进程对象；按端口收（先停再拷日志，文件才写完）。
-        Stop-SmokeSurreal $null $rocksSmokeStorePort
-        Get-ChildItem -LiteralPath (Join-Path $rocksPkg 'logs') -File -ErrorAction SilentlyContinue | ForEach-Object {
+        # 仅清理临时包启动的库。绝不按端口结束其他进程。
+        $dbExe = Join-Path $kvPkg 'bin\surreal.exe'
+        Get-CimInstance Win32_Process -Filter "Name='surreal.exe'" | Where-Object { $_.ExecutablePath -eq $dbExe } |
+            ForEach-Object { Stop-SmokeSurreal $_ $kvPkg }
+        Get-ChildItem -LiteralPath (Join-Path $kvPkg 'logs') -File -ErrorAction SilentlyContinue | ForEach-Object {
             $kind = if ($_.Name -like '*.stderr.log') { 'stderr' } else { 'stdout' }
-            $who = if ($_.Name -like '*.surreal.*') { 'rocks-smoke.surreal' } else { 'rocks-smoke' }
+            $who = if ($_.Name -like '*.surreal.*') { 'surrealkv-smoke.surreal' } else { 'surrealkv-smoke' }
             Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $logDir "$who.$kind.log") -Force
         }
-        Remove-Item -LiteralPath $rocksPkg, $rocksWs -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $kvPkg, $kvWs -Recurse -Force -ErrorAction SilentlyContinue
     }
     return $result
 }
 
 $setupSmoke = [ordered]@{ status = 'unknown'; reason = '' }
-$rocksSmoke = [ordered]@{ status = 'unknown'; reason = '' }
+$kvSmoke = [ordered]@{ status = 'unknown'; reason = '' }
 $smokeSkipReason = '-SkipSmoke'
 if ($SkipSmoke) {
     $smoke = [ordered]@{ status = 'skipped'; reason = $smokeSkipReason; url = $smoke.url; store_mode = $SmokeStoreMode }
     $setupSmoke = [ordered]@{ status = 'skipped'; reason = $smokeSkipReason }
-    $rocksSmoke = [ordered]@{ status = 'skipped'; reason = $smokeSkipReason }
+    $kvSmoke = [ordered]@{ status = 'skipped'; reason = $smokeSkipReason }
     Write-Warn2 "冒烟门已跳过（$smokeSkipReason）——产物标『未冒烟』"
 }
 else {
@@ -1370,26 +1478,28 @@ else {
     # 这一腿以前挂在「包里带不带 workspace」上，而那个档 2026-09-15 就退役了——于是它从那天起
     # 一次都没真跑过，release.json 里永远是 skipped，谁也没发现。它其实不需要包里带 workspace：
     # 库由包内 surreal.exe 现起，配置取打包机现场那份，两样都在包外。
-    Write-Step "冒烟门 C：Start-AMS 出厂默认（不给 -StoreMode）以空外部工作区起包内库并连它（rocksdb@$rocksSmokeStorePort，超时 ${SmokeTimeoutSeconds}s）"
-    $rocksSmoke = Invoke-RocksSmoke
-    switch ($rocksSmoke.status) {
-        'passed' { Write-Host "  [OK] 持久库腿通过：$($rocksSmoke.reason)" -ForegroundColor Green }
-        'skipped' { Write-Warn2 "持久库腿跳过：$($rocksSmoke.reason)" }
-        default { Write-Warn2 "持久库腿未过：$($rocksSmoke.reason)（看 $stage\smoke-logs\rocks-smoke.*.log）" }
+    Write-Step "冒烟门 C：Start-AMS 出厂默认（不给 -StoreMode）以空外部工作区起包内库并连它（SurrealKV@$kvSmokeStorePort，超时 ${SmokeTimeoutSeconds}s）"
+    $kvSmoke = Invoke-SurrealKvSmoke
+    switch ($kvSmoke.status) {
+        'passed' { Write-Host "  [OK] 持久库腿通过：$($kvSmoke.reason)" -ForegroundColor Green }
+        'skipped' { Write-Warn2 "持久库腿跳过：$($kvSmoke.reason)" }
+        default { Write-Warn2 "持久库腿未过：$($kvSmoke.reason)（看 $stage\smoke-logs\surrealkv-smoke.*.log）" }
     }
     $legFailed = ($smoke.status -eq 'failed') -or ($setupSmoke.status -eq 'failed') -or
-        ($rocksSmoke.status -eq 'failed')
+        ($kvSmoke.status -eq 'failed')
     if ($StrictSmoke -and $legFailed) {
-        throw "冒烟未过且 -StrictSmoke，中止、不出包。（A=$($setupSmoke.status) / B=$($smoke.status) / C=$($rocksSmoke.status)）"
+        throw "冒烟未过且 -StrictSmoke，中止、不出包。（A=$($setupSmoke.status) / B=$($smoke.status) / C=$($kvSmoke.status)）"
     }
     if ($legFailed) {
         Write-Warn2 "非严格模式：仍出包，但标『未冒烟』。"
     }
 }
 $smoke.setup_leg = $setupSmoke
-$smoke.rocks_leg = $rocksSmoke
+$smoke.surrealkv_leg = $kvSmoke
+# 兼容读取历史清单的工具。
+$smoke.rocks_leg = $kvSmoke
 $smoked = (($smoke.status -eq 'passed') -and ($setupSmoke.status -eq 'passed') -and
-    ($rocksSmoke.status -eq 'passed'))
+    ($kvSmoke.status -eq 'passed'))
 
 # ── 6. 组 zip + sha256 清单（assets 从源直灌，省磁盘） ───────────────────────
 if ($IncludePc) {
@@ -1452,6 +1562,10 @@ try {
         workspace_included = $false
         meshes_included  = $false
         backend_version  = $BackendVersion
+        backend_features = @($backendFeatures.Split(','))
+        surreal_version  = '4.0.2'
+        surreal_build    = $surrealVersion
+        default_store_mode = 'surrealkv'
         backend_build_id = $backendBuildInfo.build_id
         backend_build_epoch = $backendBuildInfo.build_epoch
         backend_git_commit = $backendBuildInfo.git_commit

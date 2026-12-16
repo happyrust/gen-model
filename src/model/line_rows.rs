@@ -3,6 +3,7 @@
 //! 每根按 `(kind, line_id)` 聚合成紧凑的一行，指向内容寻址的 `<meshes_dir>/<line_id>.lines` 文件——
 //! 哪怕 `ams251007` 有 31,618 条 `REFGLN`，落库也只需 1 行 + 1 个 `.lines` 文件。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 
 use e3d_io::refno::RefNo;
@@ -136,7 +137,7 @@ pub async fn query_durable_batches_for_scope(
          world_bounds, anc FROM {TABLE} WHERE anc CONTAINS {packed} OR root = pe:⟨{root_k}⟩;"
     );
     let mut response = db.query(sql).await?.check()?;
-    let rows: Vec<DurableLineBatch> = response.take(0)?;
+    let rows: Vec<DurableLineBatch> = response.take_serde(0)?;
     Ok(rows)
 }
 
@@ -154,7 +155,7 @@ pub async fn durable_scope_line_ids(db: &Surreal<Any>, root: RefNo) -> anyhow::R
         "SELECT VALUE line_id FROM {TABLE} WHERE anc CONTAINS {packed} OR root = pe:⟨{root_k}⟩;"
     );
     let mut response = db.query(sql).await?.check()?;
-    let ids: Vec<String> = response.take(0)?;
+    let ids: Vec<String> = response.take_serde(0)?;
     Ok(ids
         .into_iter()
         .filter(|id| is_valid_mesh_key(id))
@@ -165,7 +166,7 @@ pub async fn durable_scope_line_ids(db: &Surreal<Any>, root: RefNo) -> anyhow::R
 pub async fn durable_dbnum_line_ids(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<BTreeSet<String>> {
     let sql = format!("SELECT VALUE line_id FROM {TABLE} WHERE dbnum = {dbnum};");
     let mut response = db.query(sql).await?.check()?;
-    let ids: Vec<String> = response.take(0)?;
+    let ids: Vec<String> = response.take_serde(0)?;
     Ok(ids
         .into_iter()
         .filter(|id| is_valid_mesh_key(id))
@@ -192,7 +193,7 @@ pub async fn durable_line_ids_in_use(
         let mut response = db
             .query(format!("SELECT VALUE line_id FROM {TABLE} WHERE line_id IN $ids;"))
             .bind(("ids", chunk.to_vec())).await?.check()?;
-        let found: Vec<String> = response.take(0)?;
+        let found: Vec<String> = response.take_serde(0)?;
         in_use.extend(found);
     }
     Ok(in_use)

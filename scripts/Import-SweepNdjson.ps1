@@ -9,7 +9,7 @@
 param(
     [string]$Ndjson  = "d:\work\plant-code\old\gen-model\_7997_ensure_sweep.ndjson",
     [int]$Dbnum      = 7997,
-    [int]$ChunkSize  = 500
+    [ValidateRange(1, 2147483647)][int]$ChunkSize = 500
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,9 +23,19 @@ $latest = [ordered]@{}
 foreach ($r in $recs) { $latest[$r.refno] = $r }
 "去重后: $($latest.Count)"
 
-$known = ((& $invoke -Sql "SELECT VALUE record::id(pe) FROM gen_root WHERE dbnum = $Dbnum;" |
-    ConvertFrom-Json)[0].result) | ForEach-Object { $_.Replace('_', '/') }
-$knownSet = [System.Collections.Generic.HashSet[string]]::new([string[]]$known)
+function Invoke-CheckedSql([string]$Sql) {
+    $rows = & $invoke -Sql $Sql | ConvertFrom-Json
+    foreach ($row in $rows) {
+        if ($row.status -ne 'OK') { throw "导入失败: $($row.result)" }
+    }
+    $rows
+}
+
+$known = Invoke-CheckedSql "SELECT VALUE record::id(pe) FROM gen_root WHERE dbnum = $Dbnum;"
+$knownSet = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($key in $known.result) {
+    if ($key -is [string]) { $null = $knownSet.Add($key.Replace('_', '/')) }
+}
 "gen_root 现有根: $($knownSet.Count)"
 
 $todo = @($latest.Values | Where-Object { $knownSet.Contains($_.refno) })
@@ -51,21 +61,19 @@ for ($i = 0; $i -lt $todo.Count; $i += $ChunkSize) {
     $sql = @"
 LET `$recs = $payload;
 FOR `$r IN `$recs {
-    UPDATE type::thing('gen_root', `$r.rid) SET
+    UPDATE type::record('gen_root', `$r.rid) SET
         status = `$r.status, renderable = `$r.renderable, written = `$r.written,
         ms = `$r.ms, attempt = `$r.attempt, error = `$r.error, updated_at = time::now();
 };
 "@
-    $res = & $invoke -Sql $sql | ConvertFrom-Json
-    $bad = @($res | Where-Object { $_.status -ne 'OK' })
-    if ($bad.Count -gt 0) { throw "导入失败: $($bad[0].result)" }
+    Invoke-CheckedSql $sql | Out-Null
     $imported += $chunk.Count
     "  已导入 $imported/$($todo.Count)"
 }
 
-$after = (& $invoke -Sql @"
+$after = Invoke-CheckedSql @"
 SELECT count() AS c FROM gen_root WHERE dbnum = $Dbnum GROUP ALL;
 SELECT status, count() AS cnt FROM gen_root WHERE dbnum = $Dbnum GROUP BY status;
-"@ | ConvertFrom-Json)
-"gen_root 总行数: $($after[0].result[0].c)"
+"@
+"gen_root 总行数: $([int]$after[0].result[0].c)"
 $after[1].result | ForEach-Object { "  {0,-24} {1}" -f ($_.status ?? '<未跑>'), $_.cnt }

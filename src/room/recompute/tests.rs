@@ -1768,6 +1768,7 @@ async fn detect_room_data_in_pe_window_and_room_update_record_roundtrip_on_surre
     let db = surrealdb::engine::any::connect("mem://")
         .await.expect("mem surreal");
     db.use_ns("room_startup_check").use_db("window_and_record").await.expect("ns/db");
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
 
     // 1. 初始未写 room_update_record 时读取为 None。
     assert_eq!(read_room_update_record_on(&db).await.unwrap(), None);
@@ -1781,7 +1782,10 @@ async fn detect_room_data_in_pe_window_and_room_update_record_roundtrip_on_surre
 
     // 3. 在 pe 表中写入 7001 窗口 (10, 15] 的普通构件（BRAN / EQUI）和 7002 窗口 (20, 25] 的房间元素（PANE）。
     db.query(
-        "CREATE pe:7001_100 SET dbnum = 7001, sesno = 12, noun = 'BRAN';              CREATE pe:7001_101 SET dbnum = 7001, sesno = 15, noun = 'EQUI';              CREATE pe:7002_200 SET dbnum = 7002, sesno = 20, noun = 'PANE';              CREATE pe:7002_201 SET dbnum = 7002, sesno = 23, noun = 'PANE';",
+        "CREATE pe:⟨7001_100⟩ SET dbnum = 7001, sesno = 12, noun = 'BRAN';
+         CREATE pe:⟨7001_101⟩ SET dbnum = 7001, sesno = 15, noun = 'EQUI';
+         CREATE pe:⟨7002_200⟩ SET dbnum = 7002, sesno = 20, noun = 'PANE';
+         CREATE pe:⟨7002_201⟩ SET dbnum = 7002, sesno = 23, noun = 'PANE';",
     )
     .await.unwrap().check().unwrap();
     assert_eq!(detect_room_data_in_pe_window_on(&db, 7001, 10, 15).await.unwrap(), None, "仅包含 BRAN/EQUI 的更新窗口不应触发房间增量");

@@ -2,6 +2,7 @@
 //! A job contains already-rendered SurrealQL.  Replay never re-opens an E3D
 //! file, so a newer file session cannot silently change an older queued job.
 
+use aios_surreal_compat::TakeSerde;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -305,16 +306,18 @@ mod tests {
         crate::e3d_direct::pe_batch::execute_on(&db, &sql).await.unwrap();
         assert_eq!(spool.replay(&db).await.unwrap(), 1);
         assert_eq!(spool.replay(&db).await.unwrap(), 0);
-        // 重放收敛到同一行；Ref0 统计已退役（ADR-071 D6），统计表无行。
+        // 重放收敛到同一行；Ref0 统计已退役（ADR-071 D6），重放不得重建统计表。
         let mut result = db
-            .query("SELECT count() AS n FROM pe WHERE dbnum = 7 GROUP ALL; RETURN dbnum_info_table:40.count;").await.unwrap();
+            .query("SELECT count() AS n FROM pe WHERE dbnum = 7 GROUP ALL;")
+            .await.unwrap().check().unwrap();
         #[derive(serde::Deserialize)]
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = result.take(0).unwrap();
+        let rows: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(rows[0].n, 1);
-        assert_eq!(result.take::<Option<i64>>(1).unwrap(), None);
+        let tables = crate::runtime_exec::table_parity::table_names(&db).await.unwrap();
+        assert!(!tables.iter().any(|table| table == "dbnum_info_table"));
         fs::remove_dir_all(root).unwrap();
     }
 

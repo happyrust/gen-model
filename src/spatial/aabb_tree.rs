@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -347,7 +348,13 @@ struct EpochRow {
 /// 读库侧当前空间指纹 `(epoch 值, 该 epoch 的 updated_at)`。
 /// [`render_spatial_epoch_bump`] 同一事务写入，合成的指纹见 [`DbSpatialFingerprint`]。
 pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String)> {
-    let mut response = SUL_DB
+    read_db_spatial_epoch_stamp_on(&SUL_DB).await
+}
+
+pub(crate) async fn read_db_spatial_epoch_stamp_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<(u64, String)> {
+    let mut response = db
         // `value` 是 SurrealQL 的保留字（`SELECT VALUE …` 的投影修饰符）：不加反引号
         // 整条语句在 parse 阶段就失败，而启动路径上的 `?` 会把整个进程带下去。
         .query(format!(
@@ -358,7 +365,7 @@ pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String
         .check()
         .map_err(|e| anyhow::anyhow!("读取空间版本号语句失败: {e}"))?;
     Ok(response
-        .take::<Vec<EpochRow>>(0)?
+        .take_serde::<Vec<EpochRow>>(0)?
         .into_iter()
         .next()
         .map(|row| (row.value, row.updated_at.unwrap_or_default()))
@@ -803,7 +810,7 @@ pub(crate) fn render_pointer_scan_page(cursor: Option<&str>, page: usize) -> Str
     };
     format!(
         "SELECT record::id(id) AS row_id, in AS refno, in.noun AS noun, aabb_d AS aabb \
-         FROM {source} WHERE !type::is::array(record::id(id)) AND in.deleted != true \
+         FROM {source} WHERE !type::is_array(record::id(id)) AND in.deleted != true \
          AND world_trans_d != none AND aabb_d != none LIMIT {page};"
     )
 }
@@ -844,7 +851,7 @@ async fn scan_usable_pointers() -> anyhow::Result<PointerScan> {
             .check()
             .map_err(|e| anyhow::anyhow!("分页读取包围盒指针语句失败（cursor {cursor:?}）: {e}"))?;
         let rows: Vec<ScanRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解析包围盒指针失败（cursor {cursor:?}）: {e}"))?;
         let fetched = rows.len();
         let mut last_id: Option<String> = None;
@@ -899,7 +906,7 @@ struct CountRow {
 async fn count_rows(sql: &str) -> anyhow::Result<usize> {
     let mut response = SUL_DB.query(sql).await?.check()?;
     Ok(response
-        .take::<Vec<CountRow>>(0)?
+        .take_serde::<Vec<CountRow>>(0)?
         .first()
         .map(|row| row.count)
         .unwrap_or(0)
@@ -963,7 +970,7 @@ pub async fn manual_update_aabbs(replace_exist: bool) -> anyhow::Result<()> {
         );
         let mut response = SUL_DB.query(&sql).await?;
 
-        let refnos: Vec<RefnoEnum> = response.take(0).unwrap();
+        let refnos: Vec<RefnoEnum> = response.take_serde(0).unwrap();
         if refnos.is_empty() {
             break;
         }
@@ -1500,7 +1507,7 @@ mod tests {
             "首页从表头扫: {first}"
         );
         assert!(
-            first.contains("!type::is::array(record::id(id))"),
+            first.contains("!type::is_array(record::id(id))"),
             "必须排除版本化数组 id 行: {first}"
         );
         assert!(

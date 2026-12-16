@@ -8,6 +8,7 @@
 //! 只对**表里确实有行**的目标发 DELETE（[`KNOWN`]，首次记账/销账时从表里播种）。
 //! 否则每一轮布尔成功的几万个元素都要陪跑一条 DELETE，而其中绝大多数本来就不在
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -95,7 +96,7 @@ async fn seed() -> anyhow::Result<()> {
         kind: String,
         target: String,
     }
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     *known() = Some(
         rows.into_iter()
             .map(|row| known_key(&row.kind, &row.target))
@@ -232,7 +233,7 @@ pub async fn snapshot() -> Option<serde_json::Value> {
         .query(query)
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take(0))
+        .and_then(|mut response| response.take_serde(0))
         .unwrap_or_default();
     let latest = rows.first()?;
     let mut by_kind = serde_json::Map::new();
@@ -338,7 +339,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT type::string(first_seen_at) AS first_seen_at FROM {TABLE};"))
             .await.expect("read first_seen_at").check().expect("read first_seen_at statement");
-        let first: Vec<serde_json::Value> = response.take(0).expect("decode first_seen_at");
+        let first: Vec<serde_json::Value> = response.take_serde(0).expect("decode first_seen_at");
         let first_seen = first[0]["first_seen_at"].clone();
         db.query(render_upsert(BOOL_POS, "24384/23259", "9217283283071768476", "manifold3d status: NotManifold"))
         .await.expect("second upsert").check().expect("second upsert statement");
@@ -348,7 +349,7 @@ mod tests {
                  type::string(first_seen_at) AS first_seen_at FROM {TABLE};"
             ))
             .await.expect("read").check().expect("read statement");
-        let rows: Vec<serde_json::Value> = response.take(0).expect("decode");
+        let rows: Vec<serde_json::Value> = response.take_serde(0).expect("decode");
         assert_eq!(rows.len(), 1, "同一目标同一类只占一行: {rows:?}");
         assert_eq!(rows[0]["occurrences"], 2, "计数必须累加而不是覆盖");
         assert_eq!(rows[0]["target"], "24384/23259");
@@ -357,7 +358,7 @@ mod tests {
         db.query(render_clear("24384/23259")).await.expect("clear").check().expect("clear statement");
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};")).await.expect("recount").check().expect("recount statement");
-        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode remaining");
+        let remaining: Vec<serde_json::Value> = response.take_serde(0).expect("decode remaining");
         assert!(remaining.is_empty(), "销账之后不该还有行: {remaining:?}");
         db.query(render_primitive_upsert(
             "24381/38635",
@@ -368,7 +369,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT kind, target, noun, last_error FROM {TABLE};"))
             .await.expect("read primitive").check().expect("read primitive statement");
-        let rows: Vec<serde_json::Value> = response.take(0).expect("decode primitive");
+        let rows: Vec<serde_json::Value> = response.take_serde(0).expect("decode primitive");
         assert_eq!(rows.len(), 1, "基本体错误必须真实落库: {rows:?}");
         assert_eq!(rows[0]["kind"], PRIMITIVE);
         assert_eq!(rows[0]["target"], "24381/38635");
@@ -384,7 +385,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};"))
             .await.expect("recount primitive").check().expect("recount primitive statement");
-        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode primitive remaining");
+        let remaining: Vec<serde_json::Value> = response.take_serde(0).expect("decode primitive remaining");
         assert!(remaining.is_empty(), "基本体恢复后必须销账: {remaining:?}");
         db.query(render_equip_floor_miss_upsert("pe:24381_46895", "EQUI", "no_floor_below"))
         .await.expect("floor miss upsert 1").check().expect("floor miss upsert statement 1");
@@ -393,7 +394,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT kind, target, noun, occurrences, last_error FROM {TABLE};"))
             .await.expect("read floor miss").check().expect("read floor miss statement");
-        let rows: Vec<serde_json::Value> = response.take(0).expect("decode floor miss");
+        let rows: Vec<serde_json::Value> = response.take_serde(0).expect("decode floor miss");
         assert_eq!(rows.len(), 1, "同一设备只占一行: {rows:?}");
         assert_eq!(rows[0]["kind"], EQUIP_FLOOR_MISS);
         assert_eq!(rows[0]["target"], "pe:24381_46895");
@@ -405,7 +406,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};"))
             .await.expect("recount floor miss").check().expect("recount floor miss statement");
-        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode floor miss remaining");
+        let remaining: Vec<serde_json::Value> = response.take_serde(0).expect("decode floor miss remaining");
         assert!(remaining.is_empty(), "挂上楼板后必须销账: {remaining:?}");
     }
 }

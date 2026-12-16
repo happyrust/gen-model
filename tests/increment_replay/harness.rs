@@ -1273,7 +1273,7 @@ impl Service {
         let root_key = format!("{}_{}", word1.trim(), word2.trim());
         let sql = format!(
             "SELECT count() AS n FROM inst_relate WHERE anc CONTAINS {refno_u64} \
-             OR in = type::thing('pe', '{root_key}') OR owner = type::thing('pe', '{root_key}') GROUP ALL;"
+             OR in = type::record('pe', '{root_key}') OR owner = type::record('pe', '{root_key}') GROUP ALL;"
         );
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         self.runtime.block_on(async {
@@ -1703,7 +1703,7 @@ impl Service {
         let mut edges = BTreeSet::new();
         for member in self.store_subtree_members(root) {
             let rows = self.store_rows(&format!(
-                "LET $pe = type::thing('pe', '{member}');\n\
+                "LET $pe = type::record('pe', '{member}');\n\
                  SELECT record::id(in) AS panel, room_num FROM $pe<-room_relate;"
             ));
             for row in rows {
@@ -1755,7 +1755,7 @@ pub(crate) fn build_subtree_children_sql(frontier: &[String]) -> String {
         .collect();
     let pe_refs: Vec<String> = frontier
         .iter()
-        .map(|member| format!("type::thing('pe', '{}')", member.replace('/', "_")))
+        .map(|member| format!("type::record('pe', '{}')", member.replace('/', "_")))
         .collect();
     let mut statements = vec![format!(
         "SELECT VALUE record::id(in) FROM inst_relate WHERE anc CONTAINSANY [{}] OR owner IN [{}];",
@@ -1765,7 +1765,7 @@ pub(crate) fn build_subtree_children_sql(frontier: &[String]) -> String {
     for member in frontier {
         let key = member.replace('/', "_");
         statements.push(format!(
-            "SELECT VALUE record::id(in) FROM type::thing('pe', '{key}')<-pe_owner;"
+            "SELECT VALUE record::id(in) FROM type::record('pe', '{key}')<-pe_owner;"
         ));
     }
     statements.join("\n")

@@ -1,53 +1,12 @@
+use aios_surreal_compat::TakeSerde;
 use surrealdb::{Surreal, engine::any::Any};
 
 use crate::statement_check::estimate_write_rows;
 use crate::surreal_exec::execute_surreal_checked_on;
 use crate::tx_limits::DataTxLimits;
 
-fn write_rows(sql: &str) -> anyhow::Result<u64> {
-    use surrealdb::sql::statements::IfelseStatement;
-    use surrealdb::sql::{Data, Entry, Statement, Value};
-
-    fn branches(branch: &IfelseStatement) -> u64 {
-        branch
-            .exprs
-            .iter()
-            .map(|(_, body)| body)
-            .chain(branch.close.iter())
-            .map(|body| {
-                let Value::Block(block) = body else {
-                    return 0;
-                };
-                block
-                    .iter()
-                    .map(|entry| match entry {
-                        Entry::Create(write) => write.what.len() as u64,
-                        Entry::Upsert(write) => write.what.len() as u64,
-                        Entry::Update(write) => write.what.len().max(1) as u64,
-                        Entry::Delete(write) => write.what.len().max(1) as u64,
-                        Entry::Insert(write) => match &write.data {
-                            Data::ValuesExpression(rows) => rows.len() as u64,
-                            Data::SingleExpression(Value::Array(rows)) => rows.len() as u64,
-                            _ => 1,
-                        },
-                        Entry::Ifelse(nested) => branches(nested),
-                        _ => 0,
-                    })
-                    .sum::<u64>()
-            })
-            .sum()
-    }
-    let mut count = estimate_write_rows(sql)?;
-    for statement in surrealdb::sql::parse(sql)?.iter() {
-        if let Statement::Ifelse(branch) = statement {
-            count += branches(branch);
-        }
-    }
-    Ok(count)
-}
-
 fn batch_rows(_ids: &[String], writes: &str) -> anyhow::Result<u64> {
-    write_rows(writes)
+    estimate_write_rows(writes)
 }
 
 pub async fn retire_event_on(db: &Surreal<Any>) -> anyhow::Result<()> {
@@ -61,7 +20,7 @@ pub async fn retire_event_on(db: &Surreal<Any>) -> anyhow::Result<()> {
 
 pub async fn require_no_event_on(db: &Surreal<Any>) -> anyhow::Result<()> {
     let mut response = db.query("INFO FOR TABLE pe;").await?.check()?;
-    let info: Option<serde_json::Value> = response.take(0)?;
+    let info: Option<serde_json::Value> = response.take_serde(0)?;
     anyhow::ensure!(
         info.as_ref()
             .and_then(|v| v.get("events"))
@@ -352,7 +311,7 @@ mod tests {
         .unwrap();
         execute_on(&db, &sql).await.unwrap();
         let mut result = db.query("RETURN pe:30_1.dbnum;").await.unwrap();
-        assert_eq!(result.take::<Option<i64>>(0).unwrap(), Some(7));
+        assert_eq!(result.take_serde::<Option<i64>>(0).unwrap(), Some(7));
         let source = include_str!("pe_batch.rs");
         let execute = source
             .split_once("pub async fn execute_on(")
@@ -397,7 +356,7 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = result.take(0).unwrap();
+        let rows: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(rows[0].n, (2 * per_batch + 5) as i64);
     }
 
@@ -469,7 +428,7 @@ mod tests {
     fn batch_limits_validate_explicit_ids_and_split_by_bytes() {
         let limits = DataTxLimits::default();
         assert_eq!(
-            write_rows(
+            estimate_write_rows(
                 "IF true { UPSERT pe:1_1 SET name = '/*'; IF true { INSERT INTO pe [{id: pe:1_2}, {id: pe:1_3}]; }; };"
             )
             .unwrap(),

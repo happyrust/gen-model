@@ -16,7 +16,7 @@
    **每窗之后再重启一次**，断言中途重启的启动初始化按 reused 复用快照。
 
 隔离与残留纪律：
-- SurrealDB 用 bin/surreal.exe（fork 2.1.4）一次性内存实例 @8072，驱动整轮
+- SurrealDB 用官方 4.0.2 一次性内存实例 @8072，驱动整轮
   存活（跨 worker 子进程，「重启」重的是进程不是库），退出即全部丢弃；
   8009 / 8019 / 8071 / 9099 一概不碰。
 - 驱动会把 testbed 项目副本里的 ams000/ams8000_0001 临时换成 sesno-24 基线
@@ -42,9 +42,16 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
+
+if __package__:
+    from . import _surreal4
+else:
+    import _surreal4
 
 sys.stdout.reconfigure(encoding="utf-8")
 
@@ -68,7 +75,6 @@ FIXTURE = (
 WORK = TESTBED / ".spatial8000"
 EXTRACTED = WORK / "extracted"
 LOGS = WORK / "logs"
-SURREAL_EXE = REPO_ROOT / "bin" / "surreal.exe"
 SURREAL_PORT = 8072
 SURREAL_NS, SURREAL_DB = "1516", "AvevaMarineSample"
 
@@ -141,27 +147,18 @@ def publish_session_snapshot(source: Path, sesno: int, target: Path) -> None:
 def port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(0.5)
-        return probe.connect_ex(("127.0.0.1", port)) == 0
+        return probe.connect_ex((_surreal4.LOOPBACK, port)) == 0
 
 
-def wait_port(port: int, timeout: float = 30.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if port_in_use(port):
-            return True
-        time.sleep(0.2)
-    return False
-
-
-def surql(sql: str) -> str:
-    """经 surreal CLI 对 8072 执行 SQL（驱动侧的库状态篡改用，不经绑定）。"""
+def surql(server: _surreal4.Sandbox, sql: str) -> str:
+    """驱动用自己的测试实例修改数据库状态，凭据通过环境变量传递。"""
     proc = subprocess.run(
         [
-            str(SURREAL_EXE), "sql",
-            "--endpoint", f"http://127.0.0.1:{SURREAL_PORT}",
-            "--user", "root", "--pass", "root",
+            str(_surreal4.EXE), "sql",
+            "--endpoint", "http://" + server.env["SURREAL_BIND"],
             "--ns", SURREAL_NS, "--db", SURREAL_DB, "--json",
         ],
+        env={**os.environ, **server.env},
         input=sql,
         capture_output=True,
         text=True,
@@ -170,7 +167,7 @@ def surql(sql: str) -> str:
         timeout=30,
     )
     if proc.returncode:
-        raise RuntimeError(f"surreal sql 失败（exit {proc.returncode}）: {proc.stderr[-400:]}")
+        raise RuntimeError(f"surreal sql 失败（exit {proc.returncode}）")
     return proc.stdout
 
 
@@ -209,13 +206,16 @@ def _inst_rows_of(aios_db, refno: str) -> int:
     # 按记录 id 直接寻址：`inst_relate` 的 id 就是 refno，而这张表没有 `(in, out)`
     # 索引，`WHERE in = pe:{refno}` 在真库上是整表扫。
     rows = aios_db.db.query(
-        f"SELECT count() FROM inst_relate:{refno} GROUP ALL;"
+        "SELECT count() FROM type::record('inst_relate', $key) GROUP ALL;",
+        {"key": refno},
     )[0]
     return int(rows[0]["count"]) if rows else 0
 
 
 def _pe_deleted(aios_db, refno: str):
-    rows = aios_db.db.query(f"SELECT deleted FROM pe:{refno};")[0]
+    rows = aios_db.db.query(
+        "SELECT deleted FROM type::record('pe', $key);", {"key": refno},
+    )[0]
     return rows[0]["deleted"] if rows else None
 
 
@@ -245,7 +245,7 @@ def _pointer_rows(aios_db) -> list[dict]:
     """
     return aios_db.db.query(
         "SELECT record::id(in) AS refno, record::id(id) AS hash, aabb_d AS box "
-        "FROM inst_relate WHERE !type::is::array(record::id(id)) "
+        "FROM inst_relate WHERE !type::is_array(record::id(id)) "
         "AND in.deleted != true AND world_trans_d != none AND aabb_d != none;"
     )[0]
 
@@ -515,8 +515,7 @@ class Driver:
         self.args = args
         self.report: list[dict] = []
         self.seq = 0
-        self.surreal: subprocess.Popen | None = None
-        self.oracle_surreal: subprocess.Popen | None = None
+        self.resources = ExitStack()
         self.db_sha_before: str | None = None
         self.shelved: list[tuple[Path, Path]] = []
 
@@ -532,6 +531,7 @@ class Driver:
             # spawned worker.  Pin the editable package and Rust DLL directory
             # explicitly so every phase imports the same freshly built aios_db.
             worker_env = os.environ.copy()
+            worker_env["AIOS_STORE_MODE"] = "surrealkv"
             pysrc = TESTBED.parent / "pysrc"
             rust_debug = Path(r"D:\Rust\target\debug")
             worker_env["PYTHONPATH"] = os.pathsep.join(
@@ -599,10 +599,10 @@ class Driver:
                 backup.rename(artifact)
 
     def preflight(self) -> None:
-        assert SURREAL_EXE.exists(), f"缺 {SURREAL_EXE}（仓库自带 fork 2.1.4 服务端）"
+        _surreal4.check_version()
         for port in (SURREAL_PORT, ORACLE_PORT):
             assert not port_in_use(port), (
-                f"127.0.0.1:{port} 已被占用——先停掉占用者再跑"
+                f"测试端口 {port} 已被占用"
             )
         assert PROJECT_DB.exists(), (
             f"缺项目副本 {PROJECT_DB}；先跑 testbed\\Sync-TestbedProjects.ps1"
@@ -665,30 +665,23 @@ class Driver:
             DB_BACKUP.unlink()
             print(f"{PROJECT_DB.name} 已逐字节还原")
 
-    def _spawn_surreal(self, port: int, log_name: str) -> subprocess.Popen:
-        log = open(WORK / log_name, "w", encoding="utf-8")
-        proc = subprocess.Popen(
-            [str(SURREAL_EXE), "start", "--user", "root", "--pass", "root",
-             "--bind", f"127.0.0.1:{port}", "memory"],
-            cwd=str(REPO_ROOT), stdout=log, stderr=subprocess.STDOUT,
-        )
-        assert wait_port(port), f"SurrealDB 没能在 30s 内起来 @{port}（看 {log_name}）"
-        print(f"一次性内存 SurrealDB 已就绪 @{port}")
-        return proc
+    def _spawn_surreal(self, port: int, template: Path) -> tuple[_surreal4.Sandbox, Path]:
+        temp = tempfile.TemporaryDirectory(prefix="aios-spatial-")
+        server = _surreal4.Sandbox(Path(self.resources.enter_context(temp)), port)
+        config = server.config(template)
+        proc = server.start(memory=True)
+        self.resources.callback(_surreal4.stop, proc)
+        server.wait_ready(proc)
+        return server, config
 
     def start_surreal(self) -> None:
-        self.surreal = self._spawn_surreal(SURREAL_PORT, "surreal-8072.log")
+        self.surreal, self.config = self._spawn_surreal(SURREAL_PORT, CONFIG)
 
     def start_oracle_surreal(self) -> None:
-        self.oracle_surreal = self._spawn_surreal(ORACLE_PORT, "surreal-8073.log")
+        _, self.oracle_config = self._spawn_surreal(ORACLE_PORT, ORACLE_CONFIG)
 
     def stop_surreal(self) -> None:
-        for attr in ("surreal", "oracle_surreal"):
-            proc = getattr(self, attr)
-            if proc is not None:
-                proc.kill()
-                proc.wait()
-                setattr(self, attr, None)
+        self.resources.close()
 
     # -- 库状态篡改（启动矩阵用） ------------------------------------------------
 
@@ -701,7 +694,7 @@ class Driver:
             artifact.unlink(missing_ok=True)
 
     def bump_epoch(self) -> None:
-        surql("UPSERT spatial_epoch:current SET value = (value?:0) + 1, "
+        surql(self.surreal, "UPSERT spatial_epoch:current SET `value` = (`value` ?? 0) + 1, "
               "updated_at = time::now();")
 
     def corrupt_snapshot(self) -> None:
@@ -726,7 +719,7 @@ class Driver:
 
         oracle = self.run_phase(
             "ORACLE B：final-26 直接建基线 @8073", "prepare",
-            {"config": str(ORACLE_CONFIG), "expect_watermark": 26,
+            {"config": str(self.oracle_config), "expect_watermark": 26,
              "ensure_equi": False, "ensure_refnos": ensure_refnos, "dump": True},
             timeout=3600)
         if not oracle.get("ok"):
@@ -795,7 +788,7 @@ class Driver:
         exit_code = 1
         try:
             self.start_surreal()
-            cfg = {"config": str(CONFIG)}
+            cfg = {"config": str(self.config)}
 
             prepare = self.run_phase("P0 prepare（基线 + 生成 + 落快照）", "prepare",
                                      {**cfg, "gen_roots": self.args.gen_roots,

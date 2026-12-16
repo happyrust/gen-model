@@ -10,6 +10,7 @@
 //! 定位器登记不出的 dbnum、反查不到的 ref0、打不开的文件，一律 `Err` 并说出是哪个。
 //! **并发**：`DashMap<dbnum, Arc<Mutex<DbSession>>>`（ADR-053 R4 起步形态）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1198,7 +1199,7 @@ impl std::fmt::Debug for DirectStore {
 pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     #[derive(serde::Deserialize)]
     struct Row {
-        id: surrealdb::sql::Thing,
+        id: aios_surreal_compat::Thing,
         db_type: Option<String>,
         file_path: Option<String>,
         applied_sesno: Option<i32>,
@@ -1207,11 +1208,11 @@ pub async fn pins_from_watermark() -> anyhow::Result<Vec<DbPin>> {
     let mut response = aios_core::SUL_DB
         .query("SELECT id, db_type, file_path, applied_sesno FROM dbnum_watermark ORDER BY id;")
         .await?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
 
     let mut out = Vec::new();
     for row in rows {
-        let dbnum: i32 = match row.id.id.to_raw().parse() {
+        let dbnum: i32 = match aios_surreal_compat::record_key_raw(&row.id.key).parse() {
             Ok(dbnum) => dbnum,
             // 水位行的 id 就是 dbnum。解析不出来的行不是「跳过」，是这张表出了状况。
             Err(error) => anyhow::bail!("dbnum_watermark id {:?} is not a dbnum: {error}", row.id),

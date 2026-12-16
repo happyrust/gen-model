@@ -9,6 +9,7 @@
 //! - 一旦房间库完成正常解析与模型入库（含 `/BPENCODEID` UDA 覆盖），SurrealQL 函数优先读取活表
 //!   `pe` 与 `inst_relate`。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap};
 
 use aios_core::RefnoEnum;
@@ -183,11 +184,11 @@ fn mark_generation_synced(generation: String) {
 
 #[derive(Debug, serde::Deserialize)]
 struct ExistingPanelRelateRow {
-    id: surrealdb::sql::Thing,
+    id: aios_surreal_compat::Thing,
     #[serde(rename = "in")]
-    in_thing: Option<surrealdb::sql::Thing>,
+    in_thing: Option<aios_surreal_compat::Thing>,
     #[serde(rename = "out")]
-    out_thing: Option<surrealdb::sql::Thing>,
+    out_thing: Option<aios_surreal_compat::Thing>,
     #[serde(default)]
     room_num: Option<String>,
 }
@@ -261,25 +262,25 @@ pub(crate) async fn sync_room_anchors_with_hierarchy_on(
             .query("SELECT id, in, out, room_num FROM room_panel_relate;")
             .await
             .context("查询现有 room_panel_relate 失败")?
-            .check().context("查询现有 room_panel_relate 语句失败")?.take(0).context("解码现有 room_panel_relate 失败")?;
+            .check().context("查询现有 room_panel_relate 语句失败")?.take_serde(0).context("解码现有 room_panel_relate 失败")?;
         let stale_deletes: Vec<String> = existing_rows
             .into_iter()
             .filter_map(|row| {
-                let id_raw = row.id.id.to_raw();
-                let keep = row.id.tb == "room_panel_relate"
+                let id_raw = aios_surreal_compat::record_key_raw(&row.id.key);
+                let keep = row.id.table.as_str() == "room_panel_relate"
                     && expected_edges
                         .get(&id_raw)
                         .is_some_and(|(in_id, out_id, room_num)| {
                             row.in_thing
                                 .as_ref()
-                                .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *in_id)
+                                .is_some_and(|t| t.table.as_str() == "pe" && aios_surreal_compat::record_key_raw(&t.key) == *in_id)
                                 && row
                                     .out_thing
                                     .as_ref()
-                                    .is_some_and(|t| t.tb == "pe" && t.id.to_raw() == *out_id)
+                                    .is_some_and(|t| t.table.as_str() == "pe" && aios_surreal_compat::record_key_raw(&t.key) == *out_id)
                                 && row.room_num.as_deref() == Some(*room_num)
                         });
-                (!keep).then(|| format!("DELETE {};", row.id))
+                (!keep).then(|| format!("DELETE {};", aios_surreal_compat::record_id_to_sql(&row.id)))
             })
             .collect();
         for chunk in stale_relate_chunks(&stale_deletes) {
@@ -424,6 +425,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem boots");
         db.use_ns("test").use_db("room_anchor_sync").await.expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let room = RefnoEnum::from("24381_100");
         let panel_a = RefnoEnum::from("24381_101");
         let panel_b = RefnoEnum::from("24381_102");
@@ -458,11 +460,11 @@ mod tests {
                  SELECT room_code, min_z, max_z FROM ONLY room_panel_anchor:⟨24381_102⟩;",
             )
             .await.unwrap().check().unwrap();
-        let pe_n: Vec<CountRow> = counts.take(0).unwrap();
-        let inst_n: Vec<CountRow> = counts.take(1).unwrap();
-        let rel_n: Vec<CountRow> = counts.take(2).unwrap();
-        let anchor_a: Option<serde_json::Value> = counts.take(3).unwrap();
-        let anchor_b: Option<serde_json::Value> = counts.take(4).unwrap();
+        let pe_n: Vec<CountRow> = counts.take_serde(0).unwrap();
+        let inst_n: Vec<CountRow> = counts.take_serde(1).unwrap();
+        let rel_n: Vec<CountRow> = counts.take_serde(2).unwrap();
+        let anchor_a: Option<serde_json::Value> = counts.take_serde(3).unwrap();
+        let anchor_b: Option<serde_json::Value> = counts.take_serde(4).unwrap();
         assert_eq!(pe_n.first().map_or(0, |r| r.count), 0);
         assert_eq!(inst_n.first().map_or(0, |r| r.count), 0);
         assert_eq!(rel_n.first().map_or(0, |r| r.count), 2);
@@ -492,9 +494,9 @@ mod tests {
                  SELECT * FROM ONLY room_panel_anchor:⟨24381_102⟩;",
             )
             .await.unwrap().check().unwrap();
-        let rel_n2: Vec<CountRow> = after.take(0).unwrap();
-        let anchor_a2: Option<serde_json::Value> = after.take(1).unwrap();
-        let anchor_b2: Option<serde_json::Value> = after.take(2).unwrap();
+        let rel_n2: Vec<CountRow> = after.take_serde(0).unwrap();
+        let anchor_a2: Option<serde_json::Value> = after.take_serde(1).unwrap();
+        let anchor_b2: Option<serde_json::Value> = after.take_serde(2).unwrap();
         assert_eq!(rel_n2.first().map_or(0, |r| r.count), 1);
         let anchor_a2 = anchor_a2.expect("updated anchor_a");
         assert_eq!(anchor_a2["room_code"], "1RX-R205");
@@ -508,6 +510,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem boots");
         db.use_ns("test").use_db("room_anchor_prune_relate").await.expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let room_a = RefnoEnum::from("24381_200");
         let panel_a = RefnoEnum::from("24381_201");
         let room_b = RefnoEnum::from("24381_210");
@@ -539,13 +542,13 @@ mod tests {
 
         #[derive(serde::Deserialize)]
         struct RelRow {
-            id: surrealdb::sql::Thing,
+            id: aios_surreal_compat::Thing,
             room_num: String,
         }
         let rows: Vec<RelRow> = db
-            .query("SELECT id, room_num FROM room_panel_relate;").await.unwrap().check().unwrap().take(0).unwrap();
+            .query("SELECT id, room_num FROM room_panel_relate;").await.unwrap().check().unwrap().take_serde(0).unwrap();
         assert_eq!(rows.len(), 1, "retiring room_a must prune its room_panel_relate edge");
-        assert_eq!(rows[0].id.id.to_raw(), "24381_210_24381_211");
+        assert_eq!(aios_surreal_compat::record_key_raw(&rows[0].id.key), "24381_210_24381_211");
         assert_eq!(rows[0].room_num, "R205");
 
         // 所有房间清空时：room_panel_relate 与 room_panel_anchor 同步归零。
@@ -558,7 +561,7 @@ mod tests {
         );
         sync_room_anchors_with_hierarchy_on(&db, &model_empty, RoomHierarchy::Hd).await.expect("sync empty");
         let remaining: Vec<RelRow> = db
-            .query("SELECT id, room_num FROM room_panel_relate;").await.unwrap().check().unwrap().take(0).unwrap();
+            .query("SELECT id, room_num FROM room_panel_relate;").await.unwrap().check().unwrap().take_serde(0).unwrap();
         assert!(remaining.is_empty(), "empty room model must leave zero room_panel_relate");
     }
 
@@ -609,6 +612,7 @@ mod tests {
             .use_db("room_anchor_retry_converge")
             .await
             .expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
 
         let room_a = RefnoEnum::from("24381_300");
         let panel_a = RefnoEnum::from("24381_301");
@@ -680,6 +684,7 @@ mod tests {
             .use_db("room_anchor_retry_fresh")
             .await
             .expect("select fresh db");
+        crate::store_ops::embedded_surql::define_test_tables(&fresh_db).await;
         sync_room_anchors_with_hierarchy_on(&fresh_db, &model_v2, RoomHierarchy::Hd)
             .await
             .expect("fresh sync v2");
@@ -708,8 +713,8 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap();
-            let anchors: Vec<AnchorState> = resp.take(0).unwrap();
-            let relates: Vec<RelateState> = resp.take(1).unwrap();
+            let anchors: Vec<AnchorState> = resp.take_serde(0).unwrap();
+            let relates: Vec<RelateState> = resp.take_serde(1).unwrap();
             (anchors, relates)
         }
 
@@ -1011,38 +1016,41 @@ mod tests {
             BTreeSet<(String, String, Option<String>)>,
             Vec<(String, Option<String>, Option<f32>, Option<f32>)>,
         ) {
+            use aios_surreal_compat::{Thing, record_id_raw};
+
             #[derive(serde::Deserialize)]
             struct Rel {
-                i: String,
-                o: String,
+                i: Thing,
+                o: Thing,
                 room_num: Option<String>,
             }
             #[derive(serde::Deserialize)]
             struct Anchor {
-                id: surrealdb::sql::Thing,
+                id: aios_surreal_compat::Thing,
                 room_num: Option<String>,
                 min_z: Option<f32>,
                 max_z: Option<f32>,
             }
             let mut resp = db
                 .query(
-                    "SELECT <string>in AS i, <string>out AS o, room_num FROM room_relate; \
-                     SELECT <string>in AS i, <string>out AS o, room_num FROM room_panel_relate; \
+                    "SELECT in AS i, out AS o, room_num FROM room_relate; \
+                     SELECT in AS i, out AS o, room_num FROM room_panel_relate; \
                      SELECT id, room_num, min_z, max_z FROM room_panel_anchor ORDER BY id;",
                 )
                 .await
                 .unwrap()
                 .check()
                 .unwrap();
-            let room_rels: Vec<Rel> = resp.take(0).unwrap();
-            let panel_rels: Vec<Rel> = resp.take(1).unwrap();
-            let anchors: Vec<Anchor> = resp.take(2).unwrap();
+            let room_rels: Vec<Rel> = resp.take_serde(0).unwrap();
+            let panel_rels: Vec<Rel> = resp.take_serde(1).unwrap();
+            let anchors: Vec<Anchor> = resp.take_serde(2).unwrap();
+            let edge = |r: Rel| (record_id_raw(&r.i), record_id_raw(&r.o), r.room_num);
             (
-                room_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
-                panel_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
+                room_rels.into_iter().map(edge).collect(),
+                panel_rels.into_iter().map(edge).collect(),
                 anchors
                     .into_iter()
-                    .map(|a| (a.id.id.to_raw(), a.room_num, a.min_z, a.max_z))
+                    .map(|a| (aios_surreal_compat::record_key_raw(&a.id.key), a.room_num, a.min_z, a.max_z))
                     .collect(),
             )
         }

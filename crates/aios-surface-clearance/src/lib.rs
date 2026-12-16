@@ -7,6 +7,7 @@
 //! 用 `anc CONTAINS <packed refno>` 一次取齐（自身 + 全部后代，`idx_*_anc` 索引）。
 //! **不走** `tessellate_libgm_param`：缺网格文件的叶子记 warning 跳过，一个都没有 → `NoModelMesh`。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
@@ -1331,7 +1332,7 @@ fn placement_fingerprint(
 
 fn json_str(v: &serde_json::Value) -> Option<String> {
     v.as_str()
-        .map(|s| s.trim().trim_matches(|c| c == '⟨' || c == '⟩').to_string())
+        .map(|s| s.trim().trim_matches(['⟨', '⟩', '`']).to_string())
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
 }
 
@@ -1351,7 +1352,7 @@ fn json_string_any(v: Option<&serde_json::Value>) -> String {
 fn refno_text(raw: &str) -> String {
     raw.trim()
         .trim_start_matches("pe:")
-        .trim_matches(|c| c == '⟨' || c == '⟩')
+        .trim_matches(['⟨', '⟩', '`'])
         .to_string()
 }
 
@@ -1397,23 +1398,23 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
     let packed = packed(refno);
     let self_key = refno.to_string();
     let sql = format!(
-        "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
+        "SELECT record::id(id) AS key, record::id(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
-         SELECT type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
+         SELECT type::string(id) AS key, record::id(in) AS refno, record::id(out) AS geo_hash, \
                 world_trans_d AS wt, model_sesno \
          FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
-         SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
+         SELECT record::id(id) AS key, record::id(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
-         FROM type::thing('inst_relate', '{self_key}');"
+         FROM type::record('inst_relate', '{self_key}');"
     );
     let mut response = db
         .query(sql)
         .await
         .with_context(|| format!("查询 {refno} 的模型面叶子行失败"))?;
-    let insts: Vec<serde_json::Value> = response.take(0).context("解析 inst_relate 叶子行失败")?;
-    let tubes: Vec<serde_json::Value> = response.take(1).context("解析 tubi_relate 叶子行失败")?;
-    let own: Vec<serde_json::Value> = response.take(2).context("解析自身 inst_relate 行失败")?;
+    let insts: Vec<serde_json::Value> = response.take_serde(0).context("解析 inst_relate 叶子行失败")?;
+    let tubes: Vec<serde_json::Value> = response.take_serde(1).context("解析 tubi_relate 叶子行失败")?;
+    let own: Vec<serde_json::Value> = response.take_serde(2).context("解析自身 inst_relate 行失败")?;
 
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
@@ -2877,6 +2878,26 @@ mod tests {
         assert!(!is_wall_noun("EQUI"));
     }
 
+    #[tokio::test]
+    async fn fetch_leaf_rows_resolves_record_keys_and_deduplicates_the_owner() -> Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("clearance").use_db("leaves").await?;
+        let root = "17496_105812".parse::<RefU64>().unwrap();
+        db.query(
+            "CREATE inst_relate:17496_105812 SET in=pe:17496_105812, generic='BOX',
+                 booled_id='baked', model_sesno=17, anc=[$root];
+             CREATE tubi_relate:[pe:17496_105813,1] SET in=pe:17496_105813,
+                 out=inst_geo:tube_hash, model_sesno=17, anc=[$root];"
+        ).bind(("root", packed(root))).await?.check()?;
+        let rows = fetch_leaf_rows(&db, root).await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].refno, "17496_105812");
+        assert_eq!(rows[0].insts[0].0, "baked");
+        assert_eq!(rows[1].refno, "17496_105813");
+        assert_eq!(rows[1].insts[0].0, "tube_hash");
+        Ok(())
+    }
+
     #[test]
     fn row_to_leaf_reads_booled_flat_and_tube_rows() {
         let booled = serde_json::json!({
@@ -3171,8 +3192,12 @@ mod tests {
     async fn live_component_to_wall_timing() {
         use surrealdb::engine::any::connect;
         use surrealdb::opt::auth::Root;
-        let db = connect("ws://127.0.0.1:8009").await.expect("connect 8009");
-        db.signin(Root { username: "root", password: "root", }).await.expect("signin");
+        let db = connect(std::env::var("SURREAL_ENDPOINT").expect("SURREAL_ENDPOINT"))
+            .await.expect("连接测试数据库");
+        db.signin(Root {
+            username: std::env::var("SURREAL_USER").expect("SURREAL_USER"),
+            password: std::env::var("SURREAL_PASS").expect("SURREAL_PASS"),
+        }).await.expect("signin");
         db.use_ns("1516").use_db("AvevaMarineSample").await.expect("use ns/db");
         let meshes_dir = std::env::var_os("PLANT_MESH_DIR")
             .map(PathBuf::from)

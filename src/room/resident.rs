@@ -12,6 +12,7 @@
 //! （`drain_rooms_selected` 进串行锁后按清单键懒换代、三条归属入口改读这里）在 P2，
 //! 开关 `room_resident_model` 默认开，仍可显式关闭以走兼容读取路径。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -1886,7 +1887,7 @@ pub(crate) async fn read_resident_reference_on(
         .query("SELECT VALUE resident_reference FROM room_build:main;")
         .await?
         .check()?;
-    let rows: Vec<Option<ResidentReference>> = response.take(0)?;
+    let rows: Vec<Option<ResidentReference>> = response.take_serde(0)?;
     Ok(rows.into_iter().flatten().next())
 }
 
@@ -1972,13 +1973,13 @@ pub async fn read_room_update_record_on(
         .query("SELECT VALUE room_update_record FROM room_build:main; SELECT VALUE room_updated_at FROM room_build:main;")
         .await?
         .check()?;
-    let records: Vec<Option<RoomUpdateRecord>> = response.take(0)?;
+    let records: Vec<Option<RoomUpdateRecord>> = response.take_serde(0)?;
     if let Some(record) = records.into_iter().flatten().next() {
         if !record.room_updated_at.is_empty() {
             return Ok(Some(record));
         }
     }
-    let timestamps: Vec<Option<String>> = response.take(1)?;
+    let timestamps: Vec<Option<String>> = response.take_serde(1)?;
     if let Some(ts) = timestamps.into_iter().flatten().find(|s| !s.is_empty()) {
         return Ok(Some(RoomUpdateRecord {
             room_updated_at: ts,
@@ -3385,7 +3386,7 @@ pub(crate) async fn read_resident_blocked_on(
         .query("SELECT VALUE resident_blocked FROM room_build:main;")
         .await?
         .check()?;
-    let rows: Vec<Option<String>> = response.take(0)?;
+    let rows: Vec<Option<String>> = response.take_serde(0)?;
     Ok(rows.into_iter().flatten().next())
 }
 

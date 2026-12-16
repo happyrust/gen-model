@@ -45,15 +45,16 @@ $env:VIRTUAL_ENV = (Resolve-Path .venv).Path
     **机器级写者锁**（`acquire_database_writer_lock`），防止两个运行目录并发写同一台库。
   - 此外，`full_init` 还会探本机 `http_api_addr` / `8022` / `9099` 的 `/api/v1/health`：
     `project` 相同且**同一个 SurrealDB**（`sul_db.endpoint` + `namespace` 都对上，
-    `localhost`↔`127.0.0.1` 归一）才拒绝——同名工程各写各的库（比如 pytest 的一次性内存实例）
+    本地回环地址统一识别）才拒绝。同名工程各写各的库（比如 pytest 的临时 SurrealKV 实例）
     会被放行；老版本服务端（≤0.1.18）不报端点时按最坏情况拦。`full_init(..., force=True)` 仅
     跳过 `/health` 探测，不跳过单实例锁与写者锁。
 - **`full_init` 的前置段与 `run_cli` 同序**：函数自检与增量状态表 → `inst_relate` 索引回填 →
   恢复队列暂停标志 → 把库里上一进程没补齐的范围重生成留痕（`model_scope_regen`）装进本进程登记表
   （只装载、不续跑；失败只告警，读透形态跳过）→ 初始化 manager → 装载空间树并预建常驻房间参照模型。
   最后一步可能按库内记录触发房间边重算（**写库、可能耗时较长**），不是只读动作。
-- refno 输出统一 `a_b` 形态（与库内 `pe:` record id 一致，拿到即可拼 SurrealQL）；
-  输入宽容 `a/b` / `a_b` / `pe:a_b` / `=a/b`。
+- refno 输出统一为业务键 `a_b`，输入兼容 `a/b`、`a_b`、`pe:a_b`、`=a/b`。
+  在 SurrealQL 中用 `type::record` 绑定字符串键，避免 4.0.2 将数字中的下划线解释为分隔符。
+  例如 `db.query("SELECT * FROM type::record('pe', $key);", {"key": refno})`。
 
 ## 快速上手
 
@@ -157,7 +158,7 @@ for ev in c.watch_tasks():        # WebSocket 任务事件（需 pip install web
 | 轨 | 选择器 | 需要什么 | 盯什么 |
 |---|---|---|---|
 | 离线档 | `-m offline` | 只要装好的扩展 | 解析层（仓内 issue-019 会话快照）、三层硬守护、`.pyi` 与运行时一致性、HTTP 客户端路由 |
-| 在线档 | `-m "not offline"` | `bin/surreal.exe` + testbed 项目副本 | 净窗口 A/B（`test_net_window_ab.py`）、回退重初始化（`test_rollback_reinit.py`）、RVM 真件（`test_rvm_ams1112.py`）等要真库的用例 |
+| 在线档 | `-m "not offline"` | 官方 4.0.2 + 工程用例所需的 testbed 项目副本 | 净窗口 A/B（`test_net_window_ab.py`）、回退重初始化（`test_rollback_reinit.py`）、RVM 真件（`test_rvm_ams1112.py`）等要真库的用例 |
 
 ```powershell
 cd python
@@ -171,15 +172,19 @@ uv pip install pytest --python .venv     # 首次
 （`.github/workflows/windows-tests.yml` 的 `python-bindings` job：`maturin build`
 → 装 wheel → smoke-import → 跑这一档 → 传 wheel artifact）。
 
-在线档对一次性内存 SurrealDB（conftest 自起 `bin/surreal.exe` @8071，进程
-退出即全丢）跑。合成房间夹具（`aios_db.fixture.*` ↔ `room_fixture.rs`）
+在线档通过 `AIOS_SURREAL_EXE` 指定官方 4.0.2，可执行文件默认取仓库的 `bin/surreal.exe`。
+conftest 在临时目录自起独立 SurrealKV 实例，动态生成本地端口和凭据，用完即清理。
+在 `python/` 下运行 `python -m pytest -q tests/test_surreal4_binding.py` 可单独验证绑定，
+只使用合成数据，无需项目副本。
+
+合成房间夹具（`aios_db.fixture.*` ↔ `room_fixture.rs`）
 与房间对拍档（`test_room_incremental.py` / `test_connection_layer.py`）已随房间独立
 流程整体删除（ADR-073 D1，S1）——房间归属随生成根在任务内算，绑定侧没有可单独
 造夹具、单独重算的入口了。
 
-DbOption 是进程级 OnceCell，一个进程只能有一份配置：conftest 按选中集合裁定
-——有在线档用例就用 `DbOption-roomtest`，纯离线档用 `DbOption-ci`。离线用例在
-任一配置下都成立，所以两档同跑不冲突，不必分两次。
+DbOption 是进程级 OnceCell，一个进程只能有一份配置。选中 `binding` 工程用例时，
+conftest 用 `DbOption-roomtest` 生成临时配置。其余用例默认使用 `DbOption-ci`。
+合成数据测试另启子进程，独立加载配置。
 
 专为测试补的导出（生产脚本一般用不到）：
 
@@ -190,7 +195,7 @@ DbOption 是进程级 OnceCell，一个进程只能有一份配置：conftest �
 - `spatial.tree_dump()`——内存树逐条导出（refno/noun/mins/maxs），值级校验
   「树 == 已提交指针」用（`testbed/spatial_tree_8000.py` 的每窗断言就是它）。
 
-conftest 用 `tests/DbOption-roomtest`（v_port=8071 的一次性内存实例）；
+工程用例的连接参数由 conftest 在临时配置中覆盖。
 `full_init` 拿的是 testbed 项目副本的锁，测试期间别并行跑
 `testbed/run_full_loop.py`。
 
@@ -222,8 +227,6 @@ conftest 用 `tests/DbOption-roomtest`（v_port=8071 的一次性内存实例）
 - 零售组合（`apply_file` / `model.generate`）收工前只需 `spatial.persist()` 把内存树写盘；
   `incr.drain_data` / `incr.drain_side_effects` / `room.drain|enqueue` / `spatial.status|reconcile`
   与 `db.pending_model_units|window_blocks|root_attempts` 随第二条异步账退役（ADR-072 D5）。
-- `db.query` 返回干净 JSON（`Thing` 转简单形态），与 HTTP API 字段同源。
+- `db.query` 按语句返回 JSON。业务记录 ID 输出为 `pe:a_b` 等可读形式，普通字符串保持原值。
 - `parse.element` 读的是文件里真存了的持久属性（e3d-io 直读，不补模板默认值）；`sesno` 字段是这次读取钉住的会话，`name` 以文件内记录为准，可能为空。
-- SurrealDB 服务端必须用仓库自带的 fork 2.1.4（`scripts/Start-Surreal8009.ps1`），
-  **不要**用 PATH 上 cargo install 的 3.x 打开数据目录——它的 RocksDB 会把 SST
-  升级到旧版读不回的 format_version（见脚本头注释）。
+- `scripts/Start-Surreal8009.ps1` 仅启动官方 SurrealDB 4.0.2，请使用独立的 SurrealKV 数据目录。

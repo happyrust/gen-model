@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    external（ingest）形态稳态增量的 live 操作单：隔离运行目录 + 隔离 rocksdb + 隔离端口，
+    external（ingest）形态稳态增量的 live 操作单：隔离运行目录 + 隔离 SurrealKV + 隔离端口，
     按阶段走「准备 → 起库 / 起服务 → 等基线 → 每次 SAVEWORK 打点 → 盯到一致 → 出账」。
     计划：docs/plans/2026-09-08-external-increment-refactor-plan.md §4 S0 / S1、§5 验收门。
 
@@ -55,7 +55,7 @@
 .EXAMPLE
     # 终端 A（一次）
     ./scripts/Run-ExternalIncrementLive.ps1 -Phase prepare
-    ./scripts/Start-Surreal8009.ps1 -Bind 127.0.0.1:18109 -Datastore rocksdb:output/external-live/<stamp>/.surreal/external-live
+    按 prepare 输出的命令启动隔离 SurrealKV 实例，两端使用相同的 SURREAL_USER 与 SURREAL_PASS。
     # 终端 B
     ./scripts/Run-ExternalIncrementLive.ps1 -Phase serve
     # 终端 C
@@ -145,8 +145,15 @@ function Get-ManualExecuteCount {
 
 switch ($Phase) {
     'prepare' {
-        $stamp = Get-Date -Format yyyyMMdd-HHmmss
+        . (Join-Path $PSScriptRoot 'Surreal4.ps1')
+        Assert-Surreal4Credentials $env:SURREAL_USER $env:SURREAL_PASS
+        $stamp = Get-Date -Format yyyyMMdd-HHmmss-fffffff
         $run = Join-Path $liveRoot $stamp
+        New-Item -ItemType Directory -Force $liveRoot | Out-Null
+        New-Item -ItemType Directory -Path $run | Out-Null
+        if ($env:OS -ne 'Windows_NT') {
+            [IO.File]::SetUnixFileMode($run, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor [IO.UnixFileMode]::UserExecute)
+        }
         New-Item -ItemType Directory -Force (Join-Path $run 'marks') | Out-Null
         New-Item -ItemType Directory -Force (Join-Path $run '.surreal') | Out-Null
 
@@ -154,33 +161,34 @@ switch ($Phase) {
         if (-not (Test-Path -LiteralPath $base)) { throw "基础配置不存在：$base" }
         $text = Get-Content -LiteralPath $base -Raw
 
-        # 只改这几格，其余与 7997 初始化夹具保持一致。external 的数据面由
-        # store_mode 派生，派生配置不保留旧的 data_face 声明。
-        $text = [regex]::Replace($text, '(?m)^v_port\s*=\s*\d+', "v_port = $SurrealPort")
-        $text = [regex]::Replace($text, '(?m)^kv_port\s*=\s*"\d+"', "kv_port = `"$($SurrealPort + 1)`"")
-        $text = [regex]::Replace($text, '(?m)^#\s*http_api_addr\s*=.*$', "http_api_addr = `"127.0.0.1:$HttpPort`"")
-        if ($text -notmatch '(?m)^http_api_addr\s*=') {
-            $text += "`nhttp_api_addr = `"127.0.0.1:$HttpPort`"`n"
+        # 运行配置的顶层键一次生成。基础夹具不预写介质，也不沿用其中的连接凭据。
+        $loopback = [Net.IPAddress]::Loopback.ToString()
+        $watchList = $WatchDbnums -join ', '
+        $settings = [ordered]@{
+            v_ip = ($loopback | ConvertTo-Json -Compress)
+            v_port = $SurrealPort
+            v_user = ($env:SURREAL_USER | ConvertTo-Json -Compress)
+            v_password = ($env:SURREAL_PASS | ConvertTo-Json -Compress)
+            kv_port = ([string]($SurrealPort + 1) | ConvertTo-Json -Compress)
+            http_api_addr = ("${loopback}:$HttpPort" | ConvertTo-Json -Compress)
+            store_mode = '"surrealkv"'
+            manual_db_nums = "[$watchList]"
+            watch_dbnums = "[$watchList]"
+            startup_autorun = 'true'
+            room_resident_model = 'false'
         }
-        $watchList = ($WatchDbnums | ForEach-Object { $_ }) -join ', '
-        $text = [regex]::Replace($text, '(?m)^manual_db_nums\s*=.*$', "manual_db_nums = [$watchList]")
-        if ($text -notmatch '(?m)^store_mode\s*=') {
-            throw "基础配置缺 store_mode，护栏本该拦住它：$base"
-        }
-        $text = [regex]::Replace($text, '(?m)^data_face\s*=.*(?:\r?\n)?', '')
-        $text += @"
-
-# ── external 稳态增量 live（scripts/Run-ExternalIncrementLive.ps1 派生，$stamp）──
-# 计划 docs/plans/2026-09-08-external-increment-refactor-plan.md §3 Q7 / Q8 / Q10：
-# 监听限定到两库、启动自动干活、常驻房间模型关着验今天的路。
-watch_dbnums = [$watchList]
-startup_autorun = true
-room_resident_model = false
-"@
+        $sections = [regex]::Split($text, '(?m)(?=^[ 	]*\[\w)')
+        $keys = (@($settings.Keys) + @('data_face')) -join '|'
+        $sections[0] = [regex]::Replace($sections[0], "(?m)^[ 	]*($keys)\s*=.*$","")
+        $lines = $settings.GetEnumerator() | ForEach-Object { "$($_.Key) = $($_.Value)" }
+        $text = ($lines -join "`n") + "`n" + ($sections -join '')
         $configPath = Join-Path $run 'DbOption-external-live.toml'
-        Set-Content -LiteralPath $configPath -Value $text -Encoding UTF8
+        [IO.File]::WriteAllText($configPath, $text, [Text.UTF8Encoding]::new($false))
+        if ($env:OS -ne 'Windows_NT') {
+            [IO.File]::SetUnixFileMode($configPath, [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite)
+        }
 
-        $datastore = "rocksdb:" + (Join-Path $run '.surreal\external-live')
+        $datastore = "surrealkv://" + (Join-Path $run '.surreal/external-live')
         $current = [ordered]@{
             stamp          = $stamp
             run_dir        = $run
@@ -192,7 +200,6 @@ room_resident_model = false
             watch_dbnums   = $WatchDbnums
             in_sync_budget = $InSyncBudgetSecs
         }
-        New-Item -ItemType Directory -Force $liveRoot | Out-Null
         $current | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $currentPath -Encoding UTF8
         Set-Content -LiteralPath (Join-Path $run 'ledger.md') -Encoding UTF8 -Value @"
 # external 稳态增量 live · $stamp
@@ -203,11 +210,11 @@ room_resident_model = false
 
         Write-Host "运行目录 : $run"
         Write-Host "配置     : $configPath"
-        Write-Host "SurrealDB: 127.0.0.1:$SurrealPort  ($datastore)"
-        Write-Host "HTTP     : 127.0.0.1:$HttpPort"
+        Write-Host "SurrealDB: ${loopback}:$SurrealPort  ($datastore)"
+        Write-Host "HTTP     : ${loopback}:$HttpPort"
         Write-Host ''
         Write-Host '下一步（各自一个终端）：' -ForegroundColor Cyan
-        Write-Host "  A) ./scripts/Start-Surreal8009.ps1 -Bind 127.0.0.1:$SurrealPort -Datastore `"$datastore`""
+        Write-Host "  A) ./scripts/Start-Surreal8009.ps1 -Bind ${loopback}:$SurrealPort -Datastore `"$datastore`""
         Write-Host "  B) ./scripts/Run-ExternalIncrementLive.ps1 -Phase serve"
         Write-Host "  C) ./scripts/Run-ExternalIncrementLive.ps1 -Phase baseline-wait"
     }
@@ -221,9 +228,9 @@ room_resident_model = false
         $surreal = Get-NetTCPConnection -LocalPort $current.surreal_port -State Listen -ErrorAction SilentlyContinue
         if (-not $surreal) { throw "SurrealDB 端口 $($current.surreal_port) 上没人监听：先跑终端 A 那条 Start-Surreal8009.ps1" }
 
-        # 介质形态显式为 rocksdb（连终端 A 起的那台）；数据面由 store_mode 自动派生。
+        # 介质形态显式为 SurrealKV（连终端 A 起的那台）；数据面由 store_mode 自动派生。
         $env:DB_OPTION_FILE = $current.config_env
-        $env:AIOS_STORE_MODE = 'rocksdb'
+        $env:AIOS_STORE_MODE = 'surrealkv'
         Remove-Item Env:AIOS_DATA_FACE -ErrorAction SilentlyContinue
         $env:RUST_MIN_STACK = '134217728'
         $env:RUST_BACKTRACE = '1'

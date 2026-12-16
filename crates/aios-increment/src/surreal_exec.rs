@@ -1,11 +1,47 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use surrealdb::{Surreal, engine::any::Any};
+use surrealdb::{IndexedResults, Surreal, engine::any::Any, types::QueryError};
 
 pub const TRANSPORT_FAILURE_MARKER: &str = "transport failed";
 
 pub fn is_retryable_surreal_write_error(error: &str) -> bool {
     error.contains("read or write conflict") || error.contains("transaction can be retried")
+}
+
+fn is_transaction_conflict(error: &surrealdb::Error) -> bool {
+    matches!(error.query_details(), Some(QueryError::TransactionConflict))
+        || (error.is_internal() && is_retryable_surreal_write_error(&error.to_string()))
+}
+
+fn retryable_write(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<surrealdb::Error>() {
+        Some(source) => is_transaction_conflict(source),
+        None => is_retryable_surreal_write_error(&format!("{error:#}")),
+    }
+}
+
+/// 4.x 的事务可能先返回 NotExecuted，后面才是导致回滚的具体错误。
+pub(crate) fn check_write_results(mut results: IndexedResults) -> anyhow::Result<IndexedResults> {
+    let mut errors: Vec<_> = results.take_errors().into_iter().collect();
+    if errors.is_empty() {
+        return Ok(results);
+    }
+    errors.sort_by_key(|(index, _)| *index);
+    let message = errors
+        .iter()
+        .map(|(index, error)| format!("statement {index}: {error}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let cause = errors
+        .iter()
+        .position(|(_, error)| is_transaction_conflict(error))
+        .or_else(|| {
+            errors.iter().position(|(_, error)| {
+                !matches!(error.query_details(), Some(QueryError::NotExecuted))
+            })
+        })
+        .unwrap_or(0);
+    Err(anyhow::Error::from(errors.swap_remove(cause).1).context(message))
 }
 
 pub fn is_sul_db_transport_error(message: &str) -> bool {
@@ -36,16 +72,17 @@ pub async fn retry_surreal_write_operation<T, E, F, Fut>(
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    E: Into<anyhow::Error>,
 {
     const MAX_ATTEMPTS: usize = 16;
     for attempt in 1..=MAX_ATTEMPTS {
         match operation().await {
             Ok(value) => return Ok(value),
             Err(error) => {
-                let message = error.to_string();
-                if attempt == MAX_ATTEMPTS || !is_retryable_surreal_write_error(&message) {
-                    return Err(anyhow::anyhow!("{context}: {message}"));
+                let error = error.into();
+                if attempt == MAX_ATTEMPTS || !retryable_write(&error) {
+                    let message = format!("{context}: {error}");
+                    return Err(error.context(message));
                 }
                 tokio::time::sleep(conflict_retry_backoff(attempt)).await;
             }
@@ -68,7 +105,7 @@ pub async fn execute_surreal_checked_returning_on(
     db: &Surreal<Any>,
     sql: &str,
     context: &str,
-) -> anyhow::Result<surrealdb::Response> {
+) -> anyhow::Result<surrealdb::IndexedResults> {
     execute_surreal_checked_with_hook_on(db, sql, context, |_| {}).await
 }
 
@@ -77,23 +114,28 @@ pub async fn execute_surreal_checked_with_hook_on(
     sql: &str,
     context: &str,
     mut on_retry: impl FnMut(Duration),
-) -> anyhow::Result<surrealdb::Response> {
+) -> anyhow::Result<surrealdb::IndexedResults> {
     const MAX_ATTEMPTS: usize = 16;
     for attempt in 1..=MAX_ATTEMPTS {
         let result = async {
-            db.query(sql)
-                .await
-                .map_err(|error| anyhow::anyhow!("{context} {TRANSPORT_FAILURE_MARKER}: {error}"))?
-                .check()
-                .map_err(|error| anyhow::anyhow!("{context} statement failed: {error}"))
+            let response = db.query(sql).await.map_err(|error| {
+                let category = if error.is_connection() {
+                    TRANSPORT_FAILURE_MARKER
+                } else {
+                    "query failed"
+                };
+                let message = format!("{context} {category}: {error}");
+                anyhow::Error::from(error).context(message)
+            })?;
+            check_write_results(response).map_err(|error| {
+                let message = format!("{context} statement failed: {error}");
+                error.context(message)
+            })
         }
         .await;
         match result {
             Ok(response) => return Ok(response),
-            Err(error)
-                if attempt < MAX_ATTEMPTS
-                    && is_retryable_surreal_write_error(&error.to_string()) =>
-            {
+            Err(error) if attempt < MAX_ATTEMPTS && retryable_write(&error) => {
                 let backoff = conflict_retry_backoff(attempt);
                 on_retry(backoff);
                 tokio::time::sleep(backoff).await;
@@ -107,6 +149,16 @@ pub async fn execute_surreal_checked_with_hook_on(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdk_conflicts_use_the_query_error_kind_and_never_retry_thrown_text() {
+        let conflict = surrealdb::Error::query("busy".into(), QueryError::TransactionConflict);
+        assert!(retryable_write(
+            &anyhow::Error::from(conflict).context("write")
+        ));
+        let thrown = surrealdb::Error::thrown("transaction can be retried".into());
+        assert!(!retryable_write(&anyhow::Error::from(thrown)));
+    }
 
     #[test]
     fn surreal_write_conflicts_are_retryable_but_syntax_errors_are_not() {

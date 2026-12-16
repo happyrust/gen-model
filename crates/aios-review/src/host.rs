@@ -59,6 +59,7 @@ impl PlatformAuthConfig {
 pub enum StoreMode {
     Mem,
     RocksDb,
+    SurrealKv,
 }
 
 impl StoreMode {
@@ -66,16 +67,21 @@ impl StoreMode {
         Self::RocksDb
     }
 
+    pub const fn surrealkv() -> Self {
+        Self::SurrealKv
+    }
+
     pub const fn mem() -> Self {
         Self::Mem
     }
 
-    pub fn is_durable(self) -> bool { matches!(self, Self::RocksDb) }
+    pub fn is_durable(self) -> bool { matches!(self, Self::RocksDb | Self::SurrealKv) }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Mem => "mem",
             Self::RocksDb => "rocksdb",
+            Self::SurrealKv => "surrealkv",
         }
     }
 }
@@ -125,13 +131,14 @@ pub fn store_mode() -> StoreMode {
                 .ok()
                 .as_deref()
                 .map(str::trim)
-                .map(str::to_ascii_lowercase)
+                .map(|raw| raw.to_ascii_lowercase().replace('_', "-"))
                 .as_deref()
             {
                 Some("mem" | "embedded-mem" | "kv-mem" | "spawned-mem" | "memory") => {
                     StoreMode::mem()
                 }
-                _ => StoreMode::rocksdb(),
+                Some("rocksdb" | "external" | "spawned-rocksdb") => StoreMode::rocksdb(),
+                _ => StoreMode::surrealkv(),
             }
         })
 }

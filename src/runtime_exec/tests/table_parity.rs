@@ -1,18 +1,15 @@
-//! 持久层逐表对拍与「一个 SurrealDB 实例 + 生产 schema」的中性载体。
-//! 从 `staging/parity.rs`（kv-mem 暂存黄金等价 harness）抽出来的那一半**与暂存无关**：
-//! 任何「两个引擎 / 两条路径 / 两次执行的终态是否逐表相等」的对拍都用它——
-//! 直写版崩溃重放对拍（`direct_window_replay_parity`，spec 035 T171）、fork↔mem 一致性
-//! 套件、以及 P3 之后把 `mem://` 当载体的单测。暂存目录随 ADR-056 P3 整体删除时，
-//! - 快照是 `INFO FOR DB` 枚举表名 + 逐表 `SELECT * ORDER BY id` 的 serde 序列化文本：
+//! 直写和回放测试共用的逐表快照。保留原生值类型，按表名、记录键确定顺序。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 
 use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 
 /// 中途 diff 时排除的控制面表（I1 豁免面）。
-/// Ref0 统计的两张表（`dbnum_info_table` / `dbnum_stats_state`）随 ADR-071 D6 退役，都不再列在
-pub const CONTROL_PLANE_TABLES: [&str; 4] = [
+/// 每次提交与回退都会作废房间计数缓存。其次数和时间随切块而变，单独断言递增。
+pub const CONTROL_PLANE_TABLES: [&str; 5] = [
+    "room_member_epoch",
     "dbnum_watermark",
     "dbnum_write_state",
     "queue_control",
@@ -53,17 +50,14 @@ pub async fn table_names(db: &Surreal<Any>) -> anyhow::Result<Vec<String>> {
         .query("INFO FOR DB")
         .await
         .map_err(|error| anyhow::anyhow!("INFO FOR DB 失败: {error}"))?;
-    let info: surrealdb::Value = response
-        .take(0)
-        .map_err(|error| anyhow::anyhow!("读取 INFO FOR DB 结果失败: {error}"))?;
-    let info_json = serde_json::to_value(&info)?;
-    let mut tables: Vec<String> = info_json
-        .pointer("/Object/tables/Object")
-        .and_then(|value| value.as_object())
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default();
-    tables.sort();
-    Ok(tables)
+    #[derive(serde::Deserialize)]
+    struct Info {
+        tables: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let info: Info = response
+        .take_serde::<Option<Info>>(0)?
+        .ok_or_else(|| anyhow::anyhow!("INFO FOR DB 没有返回表清单"))?;
+    Ok(info.tables.into_keys().collect())
 }
 
 async fn rows_text(db: &Surreal<Any>, table: &str) -> anyhow::Result<String> {
@@ -71,7 +65,7 @@ async fn rows_text(db: &Surreal<Any>, table: &str) -> anyhow::Result<String> {
         .query(format!("SELECT * FROM `{table}` ORDER BY id"))
         .await
         .map_err(|error| anyhow::anyhow!("读取表 {table} 失败: {error}"))?;
-    let rows: surrealdb::Value = response
+    let rows: surrealdb::types::Value = response
         .take(0)
         .map_err(|error| anyhow::anyhow!("取表 {table} 行失败: {error}"))?;
     Ok(serde_json::to_string(&rows)?)
@@ -144,16 +138,20 @@ mod tests {
         apply_all(
             &db,
             &[
+                crate::store_ops::member_epoch::render_room_member_epoch_bump(),
                 "UPSERT pe:p1 CONTENT { noun: 'BOX', deleted: false };".into(),
                 "UPSERT dbnum_watermark:7997 SET dbnum = 7997, applied_sesno = 41;".into(),
             ],
         )
         .await.expect("fixture");
         let data = snapshot_data_tables(&db).await.expect("data snapshot");
-        assert!(data.contains_key("pe"));
+        assert_eq!(data.len(), 1);
+        assert!(data["pe"].contains("BOX"));
+        assert!(!data.contains_key("room_member_epoch"));
         assert!(!data.contains_key("dbnum_watermark"), "控制面表不进数据面快照: {data:?}");
         let full = snapshot_tables(&db).await.expect("full snapshot");
         assert!(full.contains("== dbnum_watermark ==") && full.contains("applied_sesno"));
         assert!(full.contains("== pe =="));
+        assert!(full.contains("== room_member_epoch =="));
     }
 }

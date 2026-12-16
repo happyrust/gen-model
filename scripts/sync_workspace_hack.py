@@ -40,6 +40,7 @@ SPECIAL_UNIFIED_CRATES = ("aios_core", "surrealdb", "surrealdb-core")
 
 HACK_CONSUMERS = [
     REPO_ROOT / "Cargo.toml",
+    REPO_ROOT / "crates" / "aios-surreal-compat" / "Cargo.toml",
     REPO_ROOT / "crates" / "aios-increment" / "Cargo.toml",
     REPO_ROOT / "crates" / "aios-rule-check" / "Cargo.toml",
     REPO_ROOT / "crates" / "aios-server" / "Cargo.toml",

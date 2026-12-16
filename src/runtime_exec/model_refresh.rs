@@ -6,6 +6,7 @@
 //! 队列链路已退役（ADR-065 D3 / ADR-072 D5）——模型重算在任务内同步完成，生成出的根经
 //! `model::write_behind::publish` 进投影并登记刷盘，任务收尾前等它们拿到 durable ACK
 
+use aios_surreal_compat::TakeSerde;
 use std::sync::Arc;
 
 use aios_core::RefnoEnum;
@@ -838,7 +839,7 @@ impl ModelRefreshPolicy {
                 .join(",");
             let sql = format!("SELECT VALUE id FROM [{keys}] WHERE deleted = true;");
             let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-            for value in response.take::<Vec<surrealdb::sql::Thing>>(0)? {
+            for value in response.take::<Vec<aios_surreal_compat::Thing>>(0)? {
                 deleted.push(crate::e3d_direct::primitives::pe_thing_to_refno(value)?);
             }
         }

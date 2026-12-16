@@ -153,7 +153,7 @@ pub async fn execute_surreal_checked_returning_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     sql: &str,
     context: &str,
-) -> anyhow::Result<surrealdb::Response> {
+) -> anyhow::Result<surrealdb::IndexedResults> {
     pace_write().await;
     aios_increment::surreal_exec::execute_surreal_checked_with_hook_on(
         db,

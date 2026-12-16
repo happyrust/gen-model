@@ -42,7 +42,7 @@ Test '写对的：解析得出来，相对路径相对配置所在的目录，�
     $cfg = Get-StackConfig $path
     Assert-Equal $root $cfg.Root '运行目录缺省是配置文件所在的目录'
     Assert-Equal (Join-Path $root 'bin\surreal.exe') $cfg.Database.Exe '相对路径相对运行目录'
-    Assert-Equal (Join-Path $root 'data\surreal') $cfg.Database.DataDir '数据目录的缺省值'
+    Assert-Equal (Join-Path $root 'data\surrealkv') $cfg.Database.DataDir '数据目录的缺省值'
     Assert-Equal (Join-Path $root 'work\backend\DbOption.toml') $cfg.Backend.ConfigFile '后端配置的位置'
     Assert-Equal (Join-Path $root 'data\rvm-check') $cfg.Backend.RvmCheckDir '「核对」产物目录的缺省值'
     Assert-Equal '127.0.0.1' $cfg.Database.Host '数据库缺省只听本机'
@@ -54,6 +54,64 @@ Test '写对的：解析得出来，相对路径相对配置所在的目录，�
     Assert-Equal $false $cfg.Init.AutoNew '缺省不自动初始化新库'
     Assert-Equal 'True/2' "$($cfg.Guard.RequireExeUnderRoot)/$($cfg.Guard.MinDiskFreeGb)" '护栏的缺省值'
     Assert-Equal @('database', 'backend') (Get-ServiceNames $cfg) '只有数据库和后端'
+}
+
+Test '数据库版本只接受正式 4.0.2，允许构建元数据' {
+    foreach ($v in '4.0.2', 'surrealdb-4.0.2', 'surrealdb-4.0.2+official.2026') {
+        Assert-Equal $true (Test-SurrealVersion $v) "支持 $v"
+    }
+    foreach ($v in '2.1.4', '4.0.20', '14.0.2', '4.0.2-alpha.1', '4.0.2+', 'unknown-4.0.2') {
+        Assert-Equal $false (Test-SurrealVersion $v) "拒绝 $v"
+    }
+}
+
+Test '数据库目录只接收新目录、空目录和现有 SurrealKV 目录' {
+    $dir = Join-Path (New-TestDir 'db') 'surrealkv'
+    Assert-Equal $true (Test-SurrealKvDirectory $dir) '新目录'
+    New-Dir $dir
+    Assert-Equal $true (Test-SurrealKvDirectory $dir) '空目录'
+    Write-TestFile (Join-Path $dir '.unknown') 'unknown'
+    Assert-Equal $false (Test-SurrealKvDirectory $dir) '拒绝未知非空目录'
+    Remove-Item -LiteralPath (Join-Path $dir '.unknown') -Force
+    foreach ($name in 'wal', 'manifest', 'sstables', 'vlog') { New-Dir (Join-Path $dir $name) }
+    Write-TestFile (Join-Path $dir 'LOCK') ''
+    Assert-Equal $true (Test-SurrealKvDirectory $dir) '现有 SurrealKV 目录可重启'
+    Assert-Equal $false (Test-SurrealKvDirectory (Join-Path $dir 'ams-8009/new')) '保留原生产目录'
+    if ($env:OS -ne 'Windows_NT') {
+        $alias = Join-Path (Split-Path -Parent $dir) 'alias'
+        $null = New-Item -ItemType SymbolicLink -Path $alias -Target $dir
+        Assert-Equal $false (Test-SurrealKvDirectory (Join-Path $alias 'new')) '拒绝上层目录软链'
+        $link = Join-Path $dir 'broken'
+        $null = New-Item -ItemType SymbolicLink -Path $link -Target (Join-Path $dir 'missing')
+        Assert-Equal $false (Test-SurrealKvDirectory $dir) '不接受库内断链'
+        Remove-Item -LiteralPath $link -Force
+    }
+    Write-TestFile (Join-Path $dir 'CURRENT') 'MANIFEST'
+    Assert-Equal $false (Test-SurrealKvDirectory (Join-Path $dir 'new')) '旧库下不创建新目录'
+    Assert-Equal $false (Test-SurrealKvDirectory $dir) '拒绝旧 RocksDB 目录'
+}
+
+Test '数据库启动说明不允许额外环境变量替换凭据或目录' {
+    foreach ($key in 'SURREAL_USER', 'SURREAL_PASS', 'SURREAL_PATH') {
+        Assert-ConfigError ($script:CfgBase + "`n[database.env]`n$key = `"x`"`n") $key "拒绝 $key"
+    }
+}
+
+Test '数据库健康检查要求版本及就绪检查都通过' {
+    $cfg = Get-StackConfig (New-TestConfig $script:CfgBase)
+    function Invoke-StackHttp($Method, $Url, $BodyJson, $TimeoutSec) {
+        if ($Url.EndsWith('/version')) { return @{ Ok = $true; Status = 200; Body = $version } }
+        if ($Url.EndsWith('/health')) { return @{ Ok = ($health -eq 200); Status = $health; Error = '' } }
+        throw "非预期的数据库检查：$Url"
+    }
+    $version = 'surrealdb-4.0.2'
+    $health = 200
+    Assert-Equal $true (Test-ServiceHealth $cfg 'database').Ok '版本和健康检查通过'
+    $health = 503
+    Assert-Equal $false (Test-ServiceHealth $cfg 'database').Ok '版本匹配但服务未就绪'
+    $health = 200
+    $version = 'surrealdb-4.0.20'
+    Assert-Equal $false (Test-ServiceHealth $cfg 'database').Ok '版本不符'
 }
 
 Test '[init] on_node_generate：不写 = 关，写 true = 开，带引号报错' {

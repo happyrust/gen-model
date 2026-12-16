@@ -1,5 +1,6 @@
 //! 房间整库重建（Spec 036）：预检占门、三路清单结算、OCC 重试清边与逐库重算闭环。
 
+use aios_surreal_compat::TakeSerde;
 use std::sync::Arc;
 
 use surrealdb::Surreal;
@@ -100,9 +101,10 @@ pub async fn clear_room_rebuild_edges_on(
     if std::ptr::eq(db, &*aios_core::SUL_DB) {
         anchor_sync::invalidate_synced_generation();
     }
-    let counted = response.num_statements().saturating_sub(1);
+    // 4.x 的 COMMIT 也占一个结果位置，计数来自紧邻它的 RETURN。
+    let counted = response.num_statements().saturating_sub(2);
     let counts = response
-        .take::<Option<ClearCounts>>(counted)
+        .take_serde::<Option<ClearCounts>>(counted)
         .unwrap_or_else(|error| {
             eprintln!("[房间重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
             None

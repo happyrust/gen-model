@@ -168,12 +168,11 @@ def _refno_sort_key(row: dict[str, Any]) -> tuple[int, int]:
 def fetch_gen_aabbs(query: Callable[..., Any], refnos: Sequence[str]) -> dict[str, dict[str, Any]]:
     if not refnos:
         return {}
-    keys = ", ".join(f"inst_relate:{refno}" for refno in refnos)
     sql = (
         "SELECT record::id(id) AS refno, aabb_d.mins AS mins, aabb_d.maxs AS maxs "
-        f"FROM [{keys}] WHERE id != NONE;"
+        "FROM array::map($keys, |$key| type::record('inst_relate', $key)) WHERE id != NONE;"
     )
-    rows = query(sql)
+    rows = query(sql, {"keys": list(refnos)})
     if isinstance(rows, list) and rows and isinstance(rows[0], list):
         rows = rows[0]
     return {str(row["refno"]): row for row in rows or []}

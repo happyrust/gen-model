@@ -4,6 +4,7 @@
 //! 做的原语分解（Cylinder / CircularTorus / Snout…），生成侧 `inst_geo.param`
 //! （`FTUBE n of BRANCH /x`）在 PDMS 里不是元素，落在 `tubi_relate` 上，单独一条路。
 
+use aios_surreal_compat::TakeSerde;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -171,10 +172,6 @@ fn canonical_refno(value: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("invalid PDMS refno: {value}"))
 }
 
-fn pe_key(refno: &str) -> String {
-    format!("pe:{}", refno.replace('/', "_"))
-}
-
 fn inst_relate_key(refno: &str) -> String {
     format!("inst_relate:{}", refno.replace('/', "_"))
 }
@@ -203,14 +200,14 @@ async fn load_branch_tubes(
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT type::string(in) AS leave, record::id(id)[1] AS slot, \
+            "SELECT record::id(in) AS leave, record::id(id)[1] AS slot, \
                     aabb_d AS aabb, world_trans_d AS world_trans \
              FROM {froms};"
         );
         let mut response = db.query(sql).await.context("查询 tubi_relate 失败")?;
         rows.extend(
             response
-                .take::<Vec<TubeRow>>(0)
+                .take_serde::<Vec<TubeRow>>(0)
                 .context("解析 tubi_relate 结果失败")?,
         );
     }
@@ -249,7 +246,7 @@ async fn load_gen_side(
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
-            "SELECT type::string(in) AS refno, \
+            "SELECT record::id(in) AS refno, \
                     aabb_d AS aabb, \
                     world_trans_d AS world_trans, \
                     array::len(out->geo_relate[WHERE visible = true] ?? []) AS visible_geos, \
@@ -258,10 +255,10 @@ async fn load_gen_side(
         );
 
         let mut response = db.query(sql).await.context("查询 inst_relate 失败")?;
-        let rows: Vec<GenRow> = response.take(0).context("解析 inst_relate 结果失败")?;
+        let rows: Vec<GenRow> = response.take_serde(0).context("解析 inst_relate 结果失败")?;
 
         for row in rows {
-            let refno = row.refno.trim_start_matches("pe:").replace('_', "/");
+            let refno = resolve::refno_from_pe_key(&row.refno);
             out.insert(
                 refno,
                 GenInstance {
@@ -299,9 +296,10 @@ pub async fn compare(options: &CompareOptions) -> Result<CompareSummary> {
     let db: Surreal<Any> = connect(options.url.clone())
         .await
         .with_context(|| format!("连接 SurrealDB 失败: {}", options.url))?;
+    aios_core::ensure_surreal_version(&db).await?;
     db.signin(Root {
-        username: &options.user,
-        password: &options.password,
+        username: options.user.clone(),
+        password: options.password.clone(),
     })
     .await
     .context("SurrealDB 登录失败")?;
@@ -772,6 +770,36 @@ pub fn default_report_path(root: Option<&str>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn generated_instance_and_tube_edges_keep_their_refno_and_slot_order() -> Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("rvm").use_db("generated").await?;
+        db.query(
+            "CREATE pe:24384_100;
+             CREATE inst_info:root;
+             RELATE pe:24384_100->inst_relate:24384_100->inst_info:root
+                 SET world_trans_d={translation:[1.0, 2.0, 3.0]};
+             RELATE inst_info:root->geo_relate->inst_geo:visible SET visible=true;
+             RELATE inst_info:root->geo_relate->inst_geo:hidden SET visible=false;
+             RELATE pe:24384_100->tubi_relate:[pe:24384_100,2]->inst_geo:b
+                 SET world_trans_d={translation:[2.0, 0.0, 0.0]};
+             RELATE pe:24384_100->tubi_relate:[pe:24384_100,1]->inst_geo:a
+                 SET world_trans_d={translation:[1.0, 0.0, 0.0]};"
+        ).await?.check()?;
+
+        let instances = load_gen_side(&db, &["24384/100".into(), "24384/999".into()]).await?;
+        assert_eq!(instances.len(), 1);
+        let instance = &instances["24384/100"];
+        assert_eq!(instance.translation, Some([1.0, 2.0, 3.0]));
+        assert_eq!((instance.visible_geos, instance.total_geos), (1, 2));
+
+        let tubes = load_branch_tubes(&db, &SubtreeIndex::default(), "24384/100").await?;
+        assert_eq!(tubes.len(), 2);
+        assert_eq!(tubes[0].translation, Some([1.0, 0.0, 0.0]));
+        assert_eq!(tubes[1].translation, Some([2.0, 0.0, 0.0]));
+        Ok(())
+    }
 
     /// `repre obst on` 导的，于是 17 个电缆槽的预留净空（100mm）被逐个报成
     #[test]

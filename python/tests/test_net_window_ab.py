@@ -3,7 +3,7 @@
 
 窗口执行走与服务完全相同的机器（`incr.execute_manual`：扫描 + 入队 + worker
 冻结 + ADR-017 暂存窗口 + 窗口内模型生成 + 提交 + 水位收口），在 conftest 自起
-的一次性内存 SurrealDB @8071 上对已跟踪 issue-019 快照跑固定窗口 25..=26。
+的临时 SurrealKV 实例上对已跟踪 issue-019 快照跑固定窗口 25..=26。
 
 序列：
 
@@ -212,8 +212,16 @@ def test_issue019_archive_is_the_fixed_net_window_truth():
     }
 
 
-def _query(binding, sql: str):
+def _execute(binding, sql: str):
     rows = binding.db.query(sql)
+    for index, result in enumerate(rows):
+        if isinstance(result, dict) and "error" in result:
+            raise AssertionError(f"第 {index + 1} 条语句执行失败，{result['error']}")
+    return rows
+
+
+def _query(binding, sql: str):
+    rows = _execute(binding, sql)
     return rows[0] if rows else []
 
 
@@ -264,7 +272,7 @@ def _wipe_mirroring_reinit(binding, ref0s: list[int]) -> None:
     relations = []
     ranges = []
     for ref0 in ref0s:
-        pe_range = f"pe:{ref0}_0..{ref0}_{RANGE_END}"
+        pe_range = f"pe:`{ref0}_0`..`{ref0}_{RANGE_END}`"
         relations.append(
             f"DELETE array::flatten(SELECT VALUE ->pe_owner FROM {pe_range});"
         )
@@ -272,18 +280,18 @@ def _wipe_mirroring_reinit(binding, ref0s: list[int]) -> None:
             f"DELETE array::flatten(SELECT VALUE <-pe_owner FROM {pe_range});"
         )
         for table in RANGE_TABLES + nouns:
-            ranges.append(f"DELETE {table}:{ref0}_0..{ref0}_{RANGE_END};")
+            ranges.append(f"DELETE {table}:`{ref0}_0`..`{ref0}_{RANGE_END}`;")
         ranges.append(f"DELETE {pe_range};")
     # 第二条异步账的三张表（模型意图队列 / 恢复记录 / 副作用队列）随 ADR-072 D5 整体
     # 退役，镜像清库不再点名它们——点名只会把退役表重新建出来。
     metadata = [
-        "UPSERT spatial_epoch:current SET value = (value?:0) + 1, updated_at = time::now();",
+        "UPSERT spatial_epoch:current SET `value` = (`value` ?? 0) + 1, updated_at = time::now();",
         f"UPDATE dbnum_watermark:{DBNUM} SET applied_sesno = 0, sesno = 0, "
         f"applied_sesno_time = NONE;",
     ]
-    binding.db.query("\n".join(relations))
-    binding.db.query("\n".join(ranges))
-    binding.db.query("\n".join(metadata))
+    _execute(binding, "\n".join(relations))
+    _execute(binding, "\n".join(ranges))
+    _execute(binding, "\n".join(metadata))
     assert _pe_count(binding) == 0, "镜像清库后 pe 必须零行"
 
 
@@ -356,7 +364,7 @@ def _dump(binding, ref0s: list[int]) -> dict:
     for ref0 in ref0s:
         for row in _query(
             binding,
-            f"SELECT <string>in AS child, <string>id AS edge, <string>out AS parent "
+            f"SELECT in AS child, id AS edge, out AS parent "
             f"FROM array::flatten(SELECT VALUE <-pe_owner FROM "
             f"pe:`{ref0}_0`..`{ref0}_{RANGE_END}`);",
         ):
@@ -367,7 +375,7 @@ def _dump(binding, ref0s: list[int]) -> dict:
     for ref0 in ref0s:
         for row in _query(
             binding,
-            f"SELECT <string>in AS src, <string>out AS dst "
+            f"SELECT in AS src, out AS dst "
             f"FROM array::flatten(SELECT VALUE ->ref_rev FROM "
             f"pe:`{ref0}_0`..`{ref0}_{RANGE_END}`);",
         ):
@@ -396,16 +404,10 @@ def _dbnum_ref0s(binding) -> list[int]:
     """当前 dbnum 已落库行的 Ref0 段；固定夹具的 24384 永远并入，避免空库漏清。"""
     rows = _query(
         binding,
-        f"SELECT string::split(<string>id, '_')[0] AS prefix, count() AS count "
+        f"SELECT string::split(record::id(id), '_')[0] AS prefix, count() AS count "
         f"FROM pe WHERE dbnum = {DBNUM} GROUP BY prefix;",
     )
-    return sorted(
-        {24384}
-        | {
-            int(str(row["prefix"]).removeprefix("pe:"))
-            for row in rows
-        }
-    )
+    return sorted({24384} | {int(row["prefix"]) for row in rows})
 
 
 def _atomic_install(data: bytes, dst: Path, scratch: Path) -> None:

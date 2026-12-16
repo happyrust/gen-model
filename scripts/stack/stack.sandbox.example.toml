@@ -24,7 +24,7 @@ mdb = "ALL"
 exe = "bin/surreal.exe"
 host = "127.0.0.1"
 port = 18009
-data_dir = "data/surreal"
+data_dir = "data/surrealkv"
 
 [backend]
 exe = "bin/aios-database.exe"

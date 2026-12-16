@@ -1,6 +1,7 @@
 //! IncrementPipeline — deep module for narrow incremental persist + watermark.
 //! Interface: `apply(ranges_map) -> IncrResult`
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::RangeInclusive;
@@ -579,7 +580,7 @@ pub enum FinalizePreflight {
 pub(crate) async fn desi_finalize_preflight_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
 ) -> FinalizePreflight {
-    const PROBE: &str = "RETURN fn::anc_u64(type::thing('pe','__finalize_preflight__'));";
+    const PROBE: &str = "RETURN fn::anc_u64(type::record('pe','__finalize_preflight__'));";
     match db.query(PROBE).await {
         Err(error) => FinalizePreflight::Unverified(format!("探针查询未送达持久层（{error}）")),
         Ok(response) => match response.check() {
@@ -1874,7 +1875,7 @@ impl IncrementPipeline {
                 ))
                 .await?
                 .check()?;
-            let rows: Vec<PeChainRow> = response.take(0)?;
+            let rows: Vec<PeChainRow> = response.take_serde(0)?;
             for row in rows {
                 out.insert(
                     row.id.refno(),
@@ -1902,13 +1903,21 @@ impl IncrementPipeline {
                 .map(|refno| refno.to_table_key(DATACENTER_VERSION))
                 .collect::<Vec<_>>()
                 .join(",");
-            let mut response = db
+            let mut response = match db
                 .query(format!(
                     "SELECT VALUE id FROM [{keys}] WHERE record::exists(id);"
                 ))
-                .await?
-                .check()?;
-            for id in response.take::<Vec<RefnoEnum>>(0)? {
+                .await
+                .and_then(|response| response.check())
+            {
+                Ok(response) => response,
+                // 首次发布前中台可能尚未建表，此时没有已发布的交付单元。
+                Err(error) if aios_surreal_compat::is_missing_table_error(&error) => {
+                    return Ok(HashSet::new());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            for id in response.take_serde::<Vec<RefnoEnum>>(0)? {
                 out.insert(id.refno());
             }
         }
@@ -2198,7 +2207,7 @@ mod cache_tests {
             .query("SELECT * FROM dbnum_watermark")
             .await
             .expect("query watermark");
-        let rows: surrealdb::Value = response.take(0).expect("take watermark");
+        let rows: surrealdb::types::Value = response.take(0).expect("take watermark");
         assert_eq!(
             serde_json::to_string(&rows).expect("serialize"),
             "{\"Array\":[]}",
@@ -2209,7 +2218,7 @@ mod cache_tests {
             .await
             .expect("query tombstone");
         assert_eq!(
-            response.take::<Option<bool>>(0).expect("take deleted"),
+            response.take_serde::<Option<bool>>(0).expect("take deleted"),
             Some(true),
             "Deleted 渲染成软删 UPDATE，而不是硬删"
         );
@@ -2273,7 +2282,7 @@ mod cache_tests {
             .query("SELECT VALUE <string>record::id(id) FROM pe")
             .await
             .expect("list pe rows");
-        let rows: Vec<String> = response.take(0).expect("take pe ids");
+        let rows: Vec<String> = response.take_serde(0).expect("take pe ids");
         assert!(rows.is_empty(), "持久层缺行时不得凭空长出 pe 行: {rows:?}");
     }
 
@@ -3674,7 +3683,7 @@ mod datacenter_tests {
         legacy
             .query(
                 "let $pe = fn::find_ancestor_types(pe:7997_1,['BRAN','HANG','SUPPO','EQUI','ZONE'])[0];\
-                 update type::thing('datacenter_version',$pe) set status = 'Modify';",
+                 update type::record('datacenter_version',$pe) set status = 'Modify';",
             )
             .await
             .expect("legacy modify transport")
@@ -3684,7 +3693,7 @@ mod datacenter_tests {
             .query(
                 "let $pe = pe:7997_3;\
                  let $belong_zone = if $pe.noun == 'BRAN' { $pe.owner.owner } else { $pe.owner };\
-                 update type::thing('datacenter_version',$pe) set status = 'Delete',belong_zone = $belong_zone;",
+                 update type::record('datacenter_version',$pe) set status = 'Delete',belong_zone = $belong_zone;",
             )
             .await
             .expect("legacy delete transport")
@@ -3725,7 +3734,7 @@ mod datacenter_tests {
                         ))
                         .await?
                         .check()?;
-                    let rows: Vec<Row> = response.take(0)?;
+                    let rows: Vec<Row> = response.take_serde(0)?;
                     Ok(rows
                         .into_iter()
                         .map(|row| {
@@ -3759,7 +3768,7 @@ mod datacenter_tests {
                 .expect("snapshot transport")
                 .check()
                 .expect("snapshot");
-            let rows: surrealdb::Value = response.take(0).expect("rows");
+            let rows: surrealdb::types::Value = response.take(0).expect("rows");
             serde_json::to_string(&rows).expect("serialize")
         };
         assert_eq!(

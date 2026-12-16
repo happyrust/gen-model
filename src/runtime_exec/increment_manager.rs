@@ -1,4 +1,5 @@
 // 标准库导入
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -3841,7 +3842,7 @@ impl<'a> IncrementWatcher<'a> {
         use aios_core::SUL_DB;
         use crate::e3d_direct::primitives::pe_thing_to_refno;
 use crate::store_ops::pe_hierarchy::{subtree_refnos};
-        use surrealdb::sql::Thing;
+        use aios_surreal_compat::Thing;
 
         if refnos.is_empty() {
             return Ok(HashSet::new());
@@ -3864,9 +3865,9 @@ use crate::store_ops::pe_hierarchy::{subtree_refnos};
             // - 位姿目标在 BRAN/HANG 之上（挪 PIPE/STRU/ZONE/SITE）→ 它保留 Transform
             //   刷子树，同时子树里的每个 BRAN/HANG 各排一条 RegenRoot。
             let sql = format!(
-                "array::flatten(SELECT VALUE IF record::exists(type::thing('inst_relate', record::id(id))) \
-                 AND type::thing('inst_relate', record::id(id)).out != inst_info:⟨1⟩ \
-                 AND type::thing('inst_relate', record::id(id)).out != inst_info:⟨2⟩ \
+                "array::flatten(SELECT VALUE IF record::exists(type::record('inst_relate', record::id(id))) \
+                 AND type::record('inst_relate', record::id(id)).out != inst_info:⟨1⟩ \
+                 AND type::record('inst_relate', record::id(id)).out != inst_info:⟨2⟩ \
                  {{ [id] }} ELSE {{ [] }} FROM [{pe_keys}]);"
             );
             let mut response = SUL_DB.query(&sql).await?.check()?;

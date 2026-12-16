@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -373,7 +374,7 @@ pub(crate) async fn dbnum_has_any_pe_row_on(
         .check()
         .map_err(|e| anyhow::anyhow!("读取 dbnum={dbnum} 的数据支撑语句失败: {e}"))?;
     let rows: Vec<serde_json::Value> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解析 dbnum={dbnum} 的数据支撑失败: {e}"))?;
     Ok(!rows.is_empty())
 }

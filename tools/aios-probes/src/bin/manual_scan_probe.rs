@@ -2,8 +2,11 @@ use aios_database::store_ops::dbnum_state::{self, FileAnomaly};
 use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 use std::path::PathBuf;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    aios_probes::run_with_store(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let project = args
         .first()

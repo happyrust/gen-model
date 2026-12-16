@@ -3,6 +3,7 @@
 //! 与 [`super::unit_room_snapshot`] 同一个拍法、同一道门：「前」在 worklist 开工之前读一次这根此刻对外答的样子，
 //! 回执就以它为准，没有再读库上的 `inst_relate` / `tubi_relate`）——整根重算的新行先进投影、durable ACK 之后才落库并逐出
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::str::FromStr;
 
@@ -205,6 +206,7 @@ mod tests {
     async fn a_root_snapshot_folds_rows_and_the_diff_names_the_moved_member() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("unit_geometry_snapshot").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let root: RefnoEnum = "24384_23257".into();
         let packed = root.refno().0;
         db.query(format!(

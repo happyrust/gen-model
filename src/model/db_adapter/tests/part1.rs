@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use super::*;
 use super::super::*;
 
@@ -43,7 +44,7 @@ async fn a_branch_reset_deletes_tubi_rows_that_were_not_graph_edges() {
     db.query(publication_transaction(&sql)).await.unwrap().check().unwrap();
     let rows: Vec<serde_json::Value> = db
         .query("SELECT <string>id AS id, world_trans_d.scale AS scale FROM tubi_relate;")
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(
         rows.iter().all(|row| !row["id"].as_str().unwrap_or_default().contains("24381_103320")),
         "这根分支的非边行、缺值字段行、图边行都要消失: {rows:?}"
@@ -93,7 +94,7 @@ fn slice_delete_is_one_predicate_block_guarded_by_the_model_column() {
     assert!(!sql.contains("DELETE aabb WHERE") && !sql.contains("DELETE trans WHERE"), "aabb / trans 必须按记录点删，不许下谓词: {sql}");
     for target in [
         "DELETE $slice_infos;",
-        "type::thing('inst_relate', $key)",
+        "type::record('inst_relate', $key)",
         "LET $slice_tubes = SELECT VALUE id FROM tubi_relate WHERE anc CONTAINSANY [42,43] AND model_sesno != NONE;",
         "DELETE $slice_tubes;",
     ] {
@@ -101,7 +102,7 @@ fn slice_delete_is_one_predicate_block_guarded_by_the_model_column() {
     }
     // 实例与管身的盒 / 变换是行上的值字段（`aabb_d` / `world_trans_d`），整片删不再碰 aabb / trans 表。
     assert!(
-        !sql.contains("type::thing('aabb'") && !sql.contains("type::thing('trans'") && !sql.contains("$row."),
+        !sql.contains("type::record('aabb'") && !sql.contains("type::record('trans'") && !sql.contains("$row."),
         "aabb / trans 表不再有按实例键或按指针的行可删: {sql}"
     );
 }
@@ -146,7 +147,7 @@ async fn slice_delete_removes_every_representation_of_the_slice_and_nothing_else
             "SELECT VALUE <string>id FROM aabb, trans, inst_geo, inst_info, geo_relate, \
              inst_relate, tubi_relate;",
         )
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     let survivors = survivors.into_iter().collect::<BTreeSet<_>>();
     let expected = [
         "aabb:mesh1",
@@ -184,7 +185,7 @@ async fn slice_delete_reaches_geo_relate_rows_across_every_chunk() {
     db.query(publication_transaction(&render_slice_delete(&[packed]))).await.unwrap().check().unwrap();
     let edges: Vec<String> = db
         .query("SELECT VALUE <string>id FROM geo_relate;")
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(edges, vec![format!("geo_relate:[inst_info:k{count}, inst_geo:mesh1]")], "{count} 条片内的边分 3 块全删、邻根那条留下");
 }
 
@@ -256,13 +257,13 @@ async fn shared_prototype_is_identical_in_both_publication_orders_and_existing_r
         for record in &records {
             db.query(render_records(&[record.clone()], WriteMode::Initial).unwrap()).await.unwrap().check().unwrap();
         }
-        let value:Vec<serde_json::Value>=db.query("SELECT <string>id AS id, <string>aabb AS aabb, meshed, visible, bad FROM inst_geo;").await.unwrap().check().unwrap().take(0).unwrap();
+        let value:Vec<serde_json::Value>=db.query("SELECT <string>id AS id, <string>aabb AS aabb, meshed, visible, bad FROM inst_geo;").await.unwrap().check().unwrap().take_serde(0).unwrap();
         states.push(value);
         db.query("UPDATE inst_geo:⟨123456789⟩ SET visible=false,aabb=NONE;").await.unwrap().check().unwrap();
         db.query(render_records(&[tube.clone()], WriteMode::Initial).unwrap()).await.unwrap().check().unwrap();
         let kept: Vec<serde_json::Value> = db
             .query("SELECT visible, aabb != NONE AS has_aabb FROM inst_geo:⟨123456789⟩;")
-            .await.unwrap().check().unwrap().take(0).unwrap();
+            .await.unwrap().check().unwrap().take_serde(0).unwrap();
         assert_eq!(kept.len(), 1, "再次发布不得复制或删掉共享原型行");
         assert_eq!(kept[0]["visible"], false);
         assert_eq!(kept[0]["has_aabb"], false, "INSERT IGNORE 撞上已有 id 必须原样保留旧行：{}", kept[0]);
@@ -324,12 +325,12 @@ async fn bound_rows_land_exactly_what_the_rendered_text_lands() {
         for table in &bound {
             let dumped = db
                 .query(format!("SELECT * FROM {} ORDER BY id;", table.table))
-                .await.unwrap().check().unwrap().take::<surrealdb::Value>(0).unwrap().into_inner();
+                .await.unwrap().check().unwrap().take::<surrealdb::types::Value>(0).unwrap();
             let SurValue::Array(rows) = dumped else {
                 panic!("{} 的查询结果不是数组", table.table);
             };
-            assert!(!rows.0.is_empty(), "{} 一行都没落下去", table.table);
-            tables.push(rows.0);
+            assert!(!rows.is_empty(), "{} 一行都没落下去", table.table);
+            tables.push(rows.into_vec());
         }
         dumps.push(tables);
     }
@@ -348,7 +349,7 @@ fn an_initial_batch_is_insert_ignore_only() {
     let sql = render_records(&[baked_record()], WriteMode::Initial).expect("render");
     let world = sql_value(&transform_value(DMat4::IDENTITY));
     let expected = format!(
-        "INSERT IGNORE INTO inst_relate [{{id:type::thing('inst_relate','24383_73948'),in:type::thing('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},model_sesno:42}}];\n"
+        "INSERT IGNORE INTO inst_relate [{{id:type::record('inst_relate','24383_73948'),in:type::record('pe','24383_73948'),booled_id:'e3d_baked_v2_deadbeef',booled:true,bad_bool:false,solid:true,generic:'EQUI',dbnum:7997,anc:[104724187652316,104724187578369],aabb_d:{{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}},world_trans_d:{world},model_sesno:42}}];\n"
     );
     assert_eq!(sql, expected.replace("];\n", "] RETURN NONE;\n"));
 }
@@ -357,9 +358,9 @@ fn an_initial_batch_is_insert_ignore_only() {
 #[test]
 fn an_incremental_batch_deletes_the_ids_first() {
     let sql = render_records(&[baked_record()], WriteMode::Incremental).expect("render");
-    let expected_head = "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::thing('inst_info','24383_73948'));\n\
-         DELETE type::thing('inst_info','24383_73948');\n\
-         DELETE type::thing('inst_relate','24383_73948');\n";
+    let expected_head = "DELETE (SELECT VALUE id FROM geo_relate WHERE in=type::record('inst_info','24383_73948'));\n\
+         DELETE type::record('inst_info','24383_73948');\n\
+         DELETE type::record('inst_relate','24383_73948');\n";
     assert!(sql.starts_with(expected_head), "{sql}");
     assert_eq!(
         &sql[expected_head.len()..],
@@ -378,10 +379,10 @@ fn instances_sharing_a_canonical_mesh_write_its_local_box_once() {
         ..canonical_record()
     };
     let sql = render_records(&[canonical_record(), second], WriteMode::Initial).expect("render");
-    assert_eq!(sql.matches("{id:type::thing('aabb','123456789')").count(), 1, "{sql}");
+    assert_eq!(sql.matches("{id:type::record('aabb','123456789')").count(), 1, "{sql}");
     assert_eq!(sql.matches("{id:inst_geo:⟨123456789⟩").count(), 1, "{sql}");
-    assert!(sql.contains("{id:type::thing('inst_relate','24383_73948')"), "{sql}");
-    assert!(sql.contains("{id:type::thing('inst_relate','24383_600')"), "{sql}");
+    assert!(sql.contains("{id:type::record('inst_relate','24383_73948')"), "{sql}");
+    assert!(sql.contains("{id:type::record('inst_relate','24383_600')"), "{sql}");
 }
 
 /// 共享图元走的是另一条老协议：网格挂 `inst_geo`（本地盒按 mesh 做键，多个元素共用
@@ -389,15 +390,15 @@ fn instances_sharing_a_canonical_mesh_write_its_local_box_once() {
 fn a_canonical_record_keeps_the_shared_mesh_contract() {
     let sql = render_records(&[canonical_record()], WriteMode::Initial).expect("render");
     let local = sql_value(&transform_value(DMat4::IDENTITY));
-    assert!(sql.contains("{id:type::thing('aabb','123456789'),d:{mins:[-1.0,-1.0,0.0],maxs:[1.0,1.0,2.0]}}"));
+    assert!(sql.contains("{id:type::record('aabb','123456789'),d:{mins:[-1.0,-1.0,0.0],maxs:[1.0,1.0,2.0]}}"));
     assert!(!sql.contains("INSERT IGNORE INTO trans"), "trans 表不再有行：世界变换写在 inst_relate.world_trans_d，本地变换写在 geo_relate 边上: {sql}");
-    assert!(!sql.contains("type::thing('aabb','24383_73948')"), "实例不再单开世界盒行，aabb 表只剩按 mesh 做键的本地盒: {sql}");
+    assert!(!sql.contains("type::record('aabb','24383_73948')"), "实例不再单开世界盒行，aabb 表只剩按 mesh 做键的本地盒: {sql}");
     assert!(sql.contains("aabb_d:{mins:[0.0,0.0,0.0],maxs:[1.0,2.0,3.0]}"), "世界盒随 inst_relate 行内联: {sql}");
     assert!(sql.contains(
-        "{id:inst_geo:⟨123456789⟩,meshed:true,visible:true,bad:false,aabb:type::thing('aabb','123456789')}"
+        "{id:inst_geo:⟨123456789⟩,meshed:true,visible:true,bad:false,aabb:type::record('aabb','123456789')}"
     ));
     assert!(sql.contains(&format!(
-        "{{id:geo_relate:[type::thing('inst_info','24383_73948'),inst_geo:⟨123456789⟩],in:type::thing('inst_info','24383_73948'),out:inst_geo:⟨123456789⟩,geom_refno:type::thing('pe','24383_73948'),transform:{local},visible:true,geo_type:'Pos'}}"
+        "{{id:geo_relate:[type::record('inst_info','24383_73948'),inst_geo:⟨123456789⟩],in:type::record('inst_info','24383_73948'),out:inst_geo:⟨123456789⟩,geom_refno:type::record('pe','24383_73948'),transform:{local},visible:true,geo_type:'Pos'}}"
     )));
     assert!(sql.contains(&format!("insts_flat:[{{geo_hash:'123456789',transform:{local}}}]")));
     assert!(sql.contains("booled_id:NONE,booled:false"));
@@ -456,10 +457,10 @@ fn model_rows_render_without_any_update_verb() {
 #[test]
 fn a_removal_never_deletes_a_shared_mesh() {
     let sql = render_removals(&[TUBE_A.into()]);
-    assert!(sql.contains(&format!("DELETE type::thing('inst_relate','{TUBE_A}');")));
-    assert!(sql.contains(&format!("DELETE type::thing('inst_info','{TUBE_A}');")));
+    assert!(sql.contains(&format!("DELETE type::record('inst_relate','{TUBE_A}');")));
+    assert!(sql.contains(&format!("DELETE type::record('inst_info','{TUBE_A}');")));
     assert!(
-        !sql.contains("type::thing('aabb'") && !sql.contains("type::thing('trans'"),
+        !sql.contains("type::record('aabb'") && !sql.contains("type::record('trans'"),
         "盒与变换是 inst_relate 上的值字段，删行即删尽；aabb 表里剩的只有共享网格的本地盒，不许碰: {sql}"
     );
     assert!(!sql.contains("DELETE inst_geo"));
@@ -499,7 +500,7 @@ async fn durable_root_probe_never_hydrates_the_incremental_overlay() {
             "SELECT anc,dbnum,model_sesno != NONE AS structured FROM inst_relate WHERE anc CONTAINS {};",
             packed_refno(requested_root)
         ))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(probe.len(), 1, "root lookup fixture: {probe:?}");
     let store = ModelMemoryStore::default();
     assert!(ensure_root_cached_on(&db, &store, requested_root).await.unwrap());
@@ -515,6 +516,12 @@ async fn a_missing_durable_root_is_not_negative_cached() {
     let root = RefNo::new(7997, 999);
     assert!(!ensure_root_cached_on(&db, &store, root).await.unwrap());
     assert!(!ensure_root_cached_on(&db, &store, root).await.unwrap());
+
+    let mut record = baked_record();
+    record.ancestors = vec![packed_refno(root)];
+    db.query(render_records(&[record], WriteMode::Initial).unwrap())
+        .await.unwrap().check().unwrap();
+    assert!(ensure_root_cached_on(&db, &store, root).await.unwrap(), "发布后应立即可见");
     assert_eq!(store.current_counts(), (0, 0));
 }
 
@@ -561,7 +568,7 @@ async fn spooled_cleanup_predicates_are_planned_through_indexes() {
     let predicated = assert_delete_block_never_iterates_a_table(
         &db,
         &sql,
-        &[("$mirror_owner", "type::thing('pe','7997_1')"), ("$mirror_infos", "[inst_info:a, inst_info:b]"),],
+        &[("$mirror_owner", "type::record('pe','7997_1')"), ("$mirror_infos", "[inst_info:a, inst_info:b]"),],
     )
     .await;
     assert_eq!(
@@ -582,25 +589,24 @@ async fn spooled_cleanup_predicates_are_planned_through_indexes() {
 #[tokio::test]
 async fn publication_error_retains_the_cause_after_rollback_errors() {
     let db = surreal_mem().await;
+    db.query("DEFINE TABLE publication_probe SCHEMALESS;").await.unwrap().check().unwrap();
     let response = db.query("BEGIN TRANSACTION; CREATE publication_probe:one; THROW 'specific-publication-cause'; COMMIT TRANSACTION;")
         .await.expect("transaction response");
     let error = check_publication_response(response).expect_err("must fail");
     assert!(error.to_string().contains("specific-publication-cause"), "{error}");
     assert!(error.to_string().contains("statement"), "{error}");
 
-    // 回滚本身也钉住：`BEGIN … COMMIT` 里一句报错——显式 `THROW` 或表达式算不出（F3 落库
-    // 同一笔事务」（房间边跟着几何走、stray 那一句跟着最后一笔）全靠这一条；memory 与
-    // rocksdb 是同一台执行器在管（2026-09-19 用 bin/surreal.exe 2.1.4+45013fc9 两边都核过）。
+    // 4.x 支持数组相加。模拟水位字段误写为整数，验证 array::union 的参数错误会回滚整笔发布。
     let response = db
         .query(
             "BEGIN TRANSACTION; CREATE publication_probe:two; \
-             UPDATE publication_probe:two SET x = [] + ['a']; COMMIT TRANSACTION;",
+             UPDATE publication_probe:two SET x = array::union(42, ['a']); COMMIT TRANSACTION;",
         )
         .await.expect("transaction response");
     let error = check_publication_response(response).expect_err("must fail");
-    assert!(error.to_string().contains("addition"), "{error}");
+    assert!(error.to_string().contains("array::union"), "{error}");
     let mut response = db.query("SELECT * FROM publication_probe;").await.expect("probe rows");
-    let rows = response.take::<Vec<Value>>(0).expect("probe rows");
+    let rows = response.take_serde::<Vec<Value>>(0).expect("probe rows");
     assert!(
         rows.is_empty(),
         "a failed transaction must commit nothing, not even the statements before the failing one: {rows:?}"
@@ -618,10 +624,10 @@ async fn the_flat_fast_path_finds_all_three_inline_copies() {
         .query(
             "SELECT <string>in AS refno, anc[1] AS owner_packed, generic, \
              (aabb = NONE AND world_trans = NONE) AS no_links, aabb_d, world_trans_d, insts_flat, booled_id \
-             FROM type::thing('inst_relate','24383_73948');",
+             FROM type::record('inst_relate','24383_73948');",
         )
         .await.expect("flat").check().expect("flat statement");
-    let rows = response.take::<Vec<Value>>(0).expect("flat rows");
+    let rows = response.take_serde::<Vec<Value>>(0).expect("flat rows");
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
     assert_eq!(row["no_links"], json!(true), "模型面行只带内联值，不再指向 aabb / trans 行: {row}");
@@ -646,10 +652,10 @@ async fn the_plant_ui_instance_subquery_still_resolves_the_local_transform() {
             "SELECT (select (transform ?? trans.d) as transform, record::id(out) as geo_hash \
              from out->geo_relate \
              where visible && out.meshed && (transform ?? trans.d) != none && geo_type='Pos') \
-             AS insts FROM type::thing('inst_relate','24383_500');",
+             AS insts FROM type::record('inst_relate','24383_500');",
         )
         .await.expect("insts").check().expect("insts statement");
-    let rows = response.take::<Vec<Value>>(0).expect("insts rows");
+    let rows = response.take_serde::<Vec<Value>>(0).expect("insts rows");
     assert_eq!(rows.len(), 1, "{rows:?}");
     let insts = rows[0]["insts"].as_array().expect("insts array");
     assert_eq!(insts.len(), 1, "{rows:?}");
@@ -661,13 +667,13 @@ async fn the_plant_ui_instance_subquery_still_resolves_the_local_transform() {
 async fn the_one_shot_sweep_takes_the_old_namespace_and_leaves_the_new_rows() {
     let db = surreal_mem().await;
     db.query(
-        "CREATE type::thing('inst_info','direct_24383_73948');\
-         CREATE type::thing('aabb','direct_world_24383_73948');\
-         CREATE type::thing('trans','direct_world_24383_73948');\
-         CREATE type::thing('trans','direct_local_24383_73948');\
-         CREATE type::thing('inst_info','24383_73948');\
-         CREATE type::thing('aabb','24383_73948');\
-         CREATE type::thing('trans','24383_73948_local');",
+        "CREATE type::record('inst_info','direct_24383_73948');\
+         CREATE type::record('aabb','direct_world_24383_73948');\
+         CREATE type::record('trans','direct_world_24383_73948');\
+         CREATE type::record('trans','direct_local_24383_73948');\
+         CREATE type::record('inst_info','24383_73948');\
+         CREATE type::record('aabb','24383_73948');\
+         CREATE type::record('trans','24383_73948_local');",
     )
     .await.expect("seed").check().expect("seed statements");
     db.query(publication_transaction(&render_legacy_prefix_cleanup()))
@@ -698,8 +704,8 @@ fn a_receipt_settles_the_root_in_the_process_ledger_not_in_a_table() {
         .split(concat!("#[cfg(test)]\n", "mod tests"))
         .next().expect("production half");
     for forbidden in [
-        "type::thing('gen_root'",
-        "type::thing('root_dependency'",
+        "type::record('gen_root'",
+        "type::record('root_dependency'",
         "publication_status='ready'",
     ] {
         assert!(!production.contains(forbidden), "落库适配器不许再写逐根凭证行: {forbidden}");
@@ -730,7 +736,7 @@ fn a_spooled_root_is_a_complete_idempotent_replacement() {
             && !sql.contains("$mirror_legacy_by_owner.map"),
         "老行自己的摘要键盒 / 变换不许顺指针删: {sql}"
     );
-    assert!(sql.contains("DELETE $mirror_keys.map(|$key| type::thing('inst_relate', $key));"));
+    assert!(sql.contains("DELETE $mirror_keys.map(|$key| type::record('inst_relate', $key));"));
     assert!(
         !sql.contains("DELETE inst_relate WHERE") && !sql.contains("DELETE aabb WHERE"),
         "spool 清理与整片删同一套纪律：点名删，不下谓词: {sql}"
@@ -846,7 +852,7 @@ async fn a_spooled_tombstone_removes_every_representation_of_the_root_and_nothin
             "SELECT VALUE <string>id FROM aabb, trans, inst_geo, inst_info, geo_relate, \
              inst_relate, tubi_relate;",
         )
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     let survivors = survivors.into_iter().collect::<BTreeSet<_>>();
     let expected = [
         "aabb:mesh1",
@@ -889,7 +895,7 @@ async fn switching_a_representation_leaves_only_the_new_one() {
     assert_eq!(count(&db, "inst_relate").await, 1);
     let mut response = db
         .query("SELECT VALUE booled FROM inst_relate;").await.expect("booled").check().expect("booled statement");
-    assert_eq!(response.take::<Vec<bool>>(0).expect("booled rows"), vec![false]);
+    assert_eq!(response.take_serde::<Vec<bool>>(0).expect("booled rows"), vec![false]);
 }
 
 #[tokio::test]
@@ -1162,11 +1168,11 @@ async fn a_partial_commit_persists_the_same_rows_as_a_regen_commit_and_only_mode
         let dumped = db
             .query(format!("SELECT * FROM {table} ORDER BY id;"))
             .await
-            .expect("dump").check().expect("dump statement").take::<surrealdb::Value>(0).expect("dump rows").into_inner();
+            .expect("dump").check().expect("dump statement").take::<surrealdb::types::Value>(0).expect("dump rows");
         let SurValue::Array(rows) = dumped else {
             panic!("{table} 的查询结果不是数组");
         };
-        rows.0
+        rows
             .into_iter()
             .map(|mut row| {
                 if let SurValue::Object(object) = &mut row {
@@ -1179,7 +1185,7 @@ async fn a_partial_commit_persists_the_same_rows_as_a_regen_commit_and_only_mode
     async fn model_sesno_by_id(db: &Surreal<Any>, table: &str) -> Vec<(String, i64)> {
         let rows: Vec<serde_json::Value> = db
             .query(format!("SELECT <string>id AS id, model_sesno FROM {table} ORDER BY id;"))
-            .await.expect("model_sesno").check().expect("model_sesno statement").take(0).expect("model_sesno rows");
+            .await.expect("model_sesno").check().expect("model_sesno statement").take_serde(0).expect("model_sesno rows");
         rows.iter()
             .map(|row| {
                 (row["id"].as_str().expect("id").to_owned(), row["model_sesno"].as_i64().expect("model_sesno"))
@@ -1515,9 +1521,9 @@ async fn batched_persist_converges_the_spatial_tree_from_projected_world_bounds(
         assert_eq!(entries_of(&tree, refno_from_e3d(BRANCH))[0].aabb, expect_box(&baked_record()), "没动的记录原盒不变");
     }
     let mut response = db
-        .query("SELECT VALUE aabb_d FROM type::thing('inst_relate', '24383_500');")
+        .query("SELECT VALUE aabb_d FROM type::record('inst_relate', '24383_500');")
         .await.expect("aabb query").check().expect("aabb statement");
-    let landed: Option<parry3d::bounding_volume::Aabb> = response.take(0).expect("aabb row");
+    let landed: Option<parry3d::bounding_volume::Aabb> = response.take_serde(0).expect("aabb row");
     assert_eq!(landed, Some(expect_box(&moved_again)));
     crate::spatial::aabb_tree::evict_tree_entries_for_test(&sources).await;
 }
@@ -1627,10 +1633,10 @@ async fn a_quote_in_a_pdms_noun_never_escapes_its_string_literal() {
     seed_pe(&db).await;
     db.query(publication_transaction(&sql)).await.expect("publish").check().expect("publish statements");
     let mut response = db
-        .query("SELECT VALUE generic FROM type::thing('inst_relate','24383_73948');")
+        .query("SELECT VALUE generic FROM type::record('inst_relate','24383_73948');")
         .await.expect("generic").check().expect("generic statement");
     assert_eq!(
-        response.take::<Vec<String>>(0).expect("generic rows"),
+        response.take_serde::<Vec<String>>(0).expect("generic rows"),
         vec!["IT'S\\BAD".to_string()]
     );
 }
@@ -1651,8 +1657,8 @@ async fn the_legacy_sweep_refuses_while_anything_still_points_at_the_old_namespa
     let db = surreal_mem().await;
     seed_legacy_namespace(&db).await;
     db.query(
-        "CREATE type::thing('inst_relate','24383_73948') SET \
-         aabb=type::thing('aabb','direct_world_24383_73948');",
+        "CREATE type::record('inst_relate','24383_73948') SET \
+         aabb=type::record('aabb','direct_world_24383_73948');",
     )
     .await.expect("seed live pointer").check().expect("seed live pointer statements");
     let target = PersistTarget::new(&db, PersistMedium::Mem);
@@ -1660,8 +1666,8 @@ async fn the_legacy_sweep_refuses_while_anything_still_points_at_the_old_namespa
     assert_eq!(count(&db, "aabb").await, 1, "还有人指着，不许删");
     assert_eq!(count(&db, "inst_info").await, 1);
     db.query(
-        "UPDATE type::thing('inst_relate','24383_73948') SET \
-         aabb=type::thing('aabb','24383_73948');",
+        "UPDATE type::record('inst_relate','24383_73948') SET \
+         aabb=type::record('aabb','24383_73948');",
     )
     .await.expect("repoint").check().expect("repoint statements");
     sweep_legacy_prefixes(target).await.expect("sweep");
@@ -1676,12 +1682,12 @@ async fn the_legacy_sweep_refuses_while_anything_still_points_at_the_old_namespa
 async fn the_legacy_sweep_keeps_the_shared_boxes_that_inst_geo_still_points_at() {
     let db = surreal_mem().await;
     db.query(
-        "CREATE type::thing('aabb','direct_shared_123456789');\
-         CREATE type::thing('aabb','direct_world_24383_73948');\
-         CREATE inst_geo:⟨123456789⟩ SET aabb=type::thing('aabb','direct_shared_123456789');\
-         CREATE type::thing('inst_info','direct_24383_73948');\
-         CREATE type::thing('trans','direct_local_24383_73948');\
-         INSERT RELATION IGNORE INTO geo_relate [{id:geo_relate:[type::thing('inst_info','direct_24383_73948'),inst_geo:⟨123456789⟩],in:type::thing('inst_info','direct_24383_73948'),out:inst_geo:⟨123456789⟩}];",
+        "CREATE type::record('aabb','direct_shared_123456789');\
+         CREATE type::record('aabb','direct_world_24383_73948');\
+         CREATE inst_geo:⟨123456789⟩ SET aabb=type::record('aabb','direct_shared_123456789');\
+         CREATE type::record('inst_info','direct_24383_73948');\
+         CREATE type::record('trans','direct_local_24383_73948');\
+         INSERT RELATION IGNORE INTO geo_relate [{id:geo_relate:[type::record('inst_info','direct_24383_73948'),inst_geo:⟨123456789⟩],in:type::record('inst_info','direct_24383_73948'),out:inst_geo:⟨123456789⟩}];",
     )
     .await.expect("seed").check().expect("seed statements");
     let target = PersistTarget::new(&db, PersistMedium::Mem);
@@ -1693,7 +1699,7 @@ async fn the_legacy_sweep_keeps_the_shared_boxes_that_inst_geo_still_points_at()
     let mut response = db
         .query("SELECT VALUE record::id(id) FROM aabb;").await.expect("aabb").check().expect("aabb statement");
     assert_eq!(
-        response.take::<Vec<String>>(0).expect("aabb rows"),
+        response.take_serde::<Vec<String>>(0).expect("aabb rows"),
         vec!["direct_shared_123456789".to_string()],
         "世界盒扫走，inst_geo 还指着的共享本地盒留着"
     );
@@ -1706,7 +1712,7 @@ async fn the_legacy_sweep_runs_once_per_database() {
     let target = PersistTarget::new(&db, PersistMedium::Mem);
     sweep_legacy_prefixes(target).await.expect("sweep");
     assert_eq!(count(&db, "inst_info").await, 0, "旧命名空间该被扫走");
-    db.query("CREATE type::thing('inst_info','direct_24383_500');")
+    db.query("CREATE type::record('inst_info','direct_24383_500');")
         .await.expect("reseed legacy").check().expect("reseed legacy statements");
     sweep_legacy_prefixes(target).await.expect("sweep");
     assert_eq!(count(&db, "inst_info").await, 1, "扫过的库不再重扫");
@@ -1803,10 +1809,10 @@ async fn room_edges_and_the_spatial_epoch_ride_the_publication_transaction() {
     );
     persist_root_on(target, &store, root).await.expect("persist");
     let mut response = db
-        .query("SELECT VALUE <string>in FROM room_relate;").await.expect("room edges").check().expect("room edge statement");
+        .query("SELECT VALUE in FROM room_relate;").await.expect("room edges").check().expect("room edge statement");
     assert_eq!(
-        response.take::<Vec<String>>(0).expect("room edge rows"),
-        vec!["pe:24383_73948".to_string()],
+        response.take::<Vec<SurThing>>(0).expect("room edge rows"),
+        vec![SurThing::new("pe", "24383_73948")],
         "被移除的来源清边，拿到新几何的来源留着（重算自己会先清后写）"
     );
     assert_eq!(count(&db, "room_panel_relate").await, 0);

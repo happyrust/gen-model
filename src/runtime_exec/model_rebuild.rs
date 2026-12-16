@@ -2,6 +2,7 @@
 //! 任务按 `DbSet@T` 枚举出该库**全部**权威生成根重算，ADR-079），由数据批次 worker 按普通任务执行——
 //! 生成、合块落库、空间树就地收敛、房间段、收尾盖章（含库级目录落款）全在那条任务里（ADR-071 / ADR-072）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
@@ -65,7 +66,7 @@ pub async fn reject_ensure_during_rebuild(root: RefnoEnum) -> anyhow::Result<()>
         .query(format!("SELECT VALUE dbnum FROM {};", root.to_pe_key()))
         .await?
         .check()?;
-    let dbnums: Vec<u32> = response.take(0)?;
+    let dbnums: Vec<u32> = response.take_serde(0)?;
     if let Some(dbnum) = dbnums.first().copied()
         && active_for_dbnum(dbnum).is_some()
     {

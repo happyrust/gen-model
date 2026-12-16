@@ -4,6 +4,7 @@
 //! 面板各有多少是重新生成的、谁失败了）、重算（哪些库、各算了多少、谁没算成）。失败只写后端日志等于没报告，
 //! 两个去处：进程内一份给 `/api/v1/health → room_build.reinit`；库里一份在 `room_build:main.reinit_receipt`，
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, PoisonError, RwLock};
@@ -851,11 +852,11 @@ pub(crate) async fn write_receipt_on(
 async fn read_receipt_text_on(db: &Surreal<Any>) -> anyhow::Result<Option<String>> {
     let mut response = db
         .query(format!(
-            "SELECT VALUE (IF type::is::string({RECEIPT_FIELD}) THEN {RECEIPT_FIELD} ELSE NONE END) FROM room_build:main;"
+            "SELECT VALUE (IF type::is_string({RECEIPT_FIELD}) THEN {RECEIPT_FIELD} ELSE NONE END) FROM room_build:main;"
         ))
         .await?
         .check()?;
-    let rows: Vec<Option<String>> = response.take(0)?;
+    let rows: Vec<Option<String>> = response.take_serde(0)?;
     Ok(rows.into_iter().flatten().next())
 }
 
@@ -1448,7 +1449,7 @@ pub(crate) async fn count_room_rows_on(db: &Surreal<Any>) -> RowsAfter {
                 return RowsAfter::default();
             }
         };
-    let mut cell = |index: usize| match response.take::<Option<u64>>(index) {
+    let mut cell = |index: usize| match response.take_serde::<Option<u64>>(index) {
         Ok(count) => count,
         Err(error) => {
             eprintln!(
@@ -1554,6 +1555,7 @@ mod tests {
             .use_db(name)
             .await
             .expect("fixture ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
@@ -2000,7 +2002,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(stamps.len(), 1, "仍是同一行");
         assert_eq!(

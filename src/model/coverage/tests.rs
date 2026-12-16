@@ -464,7 +464,7 @@ use crate::runtime_exec::increment_host::IncrementHost;
         let production = source
             .split(concat!("#[cfg(test)]\n", "mod tests"))
             .next().expect("production half");
-        for forbidden in ["FROM gen_root", "gen_root:", "type::thing('gen_root'"] {
+        for forbidden in ["FROM gen_root", "gen_root:", "type::record('gen_root'"] {
             assert!(!production.contains(forbidden), "覆盖取数不许再读逐根凭证行: {forbidden}");
         }
     }
@@ -916,8 +916,27 @@ use crate::runtime_exec::increment_host::IncrementHost;
         );
     }
 
+    #[tokio::test]
+    async fn empty_root_does_not_invalidate_other_durable_versions() {
+        use crate::model_domain::model_root_ledger::parse_root;
+
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("empty_durable_sesno").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
+        let present = parse_root("24383/101").unwrap();
+        let absent = parse_root("24383/102").unwrap();
+        assert!(durable_roots_model_sesnos_on(&db, &[absent]).await.unwrap().is_empty());
+        db.query(format!(
+            "CREATE inst_relate:fixture SET in = {}, model_sesno = 447;",
+            present.to_pe_key()
+        )).await.unwrap().check().unwrap();
+        let versions = durable_roots_model_sesnos_on(&db, &[absent, present]).await.unwrap();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions.get(&present), Some(&447));
+    }
+
     /// GitHub #168（第 4 点核实）：按根回读的四句单索引查询在 `INST_RELATE_INDEX_SQL` 下全部经索引规划，
-    /// 不退回 `Iterate Table`（即使是没有命中行的未生成根也只点查对应索引键，不扫两张整表）。
+    /// 不退回 `TableScan`（即使是没有命中行的未生成根也只点查对应索引键，不扫两张整表）。
     #[tokio::test]
     async fn durable_root_sesno_queries_are_planned_through_anc_and_in_indexes() {
         use crate::model_domain::model_root_ledger::parse_root;
@@ -950,10 +969,10 @@ use crate::runtime_exec::increment_host::IncrementHost;
                 .expect("explain query")
                 .check()
                 .expect("check explain");
-            let plan: surrealdb::Value = response.take(0).expect("take plan");
-            let plan_text = plan.to_string();
+            let plan: surrealdb::types::Value = response.take(0).expect("take plan");
+            let plan_text = surrealdb::types::ToSql::to_sql(&plan);
             assert!(
-                !plan_text.contains("Iterate Table") && plan_text.contains(expected_index),
+                !plan_text.contains("TableScan") && plan_text.contains(expected_index),
                 "{query} must use {expected_index} without table scan, got plan: {plan_text}"
             );
         }

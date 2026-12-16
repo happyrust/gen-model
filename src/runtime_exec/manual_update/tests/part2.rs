@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use crate::model_domain::model_impact::fixture_dictionary;
 
 use super::*;
@@ -655,31 +656,31 @@ fn collect_reverse_index_rows_backfills_all_current_referrers() {
 
 #[test]
 fn decode_reverse_index_attmaps_preserves_array_and_scalar_refs_for_rebuild() {
-    use surrealdb::sql::{Array, Object, Strand, Thing, Value as SurlValue};
+    use surrealdb::types::{Array, Object, RecordId as Thing, Value as SurlValue};
 
-    let pe_thing = |id: &str| SurlValue::Thing(Thing::from(("pe".to_string(), id.to_string())));
+    let pe_thing = |id: &str| SurlValue::RecordId(Thing::new("pe", id));
 
     let mut hrod = Object::default();
-    hrod.insert("REFNO".into(), pe_thing("7333_10"));
-    hrod.insert("TYPE".into(), SurlValue::Strand(Strand::from("HROD")));
-    hrod.insert("CRFA".into(), SurlValue::Array(Array::from(vec![pe_thing("0_0"), pe_thing("7333_20")])));
-    hrod.insert("SPRE".into(), pe_thing("7333_30"));
+    hrod.insert("REFNO", pe_thing("7333_10"));
+    hrod.insert("TYPE", SurlValue::String("HROD".to_owned()));
+    hrod.insert("CRFA", SurlValue::Array(Array::from(vec![pe_thing("0_0"), pe_thing("7333_20")])));
+    hrod.insert("SPRE", pe_thing("7333_30"));
 
     let mut fixing = Object::default();
-    fixing.insert("REFNO".into(), pe_thing("7333_11"));
-    fixing.insert("TYPE".into(), SurlValue::Strand(Strand::from("FIXING")));
-    fixing.insert("CFRA".into(), SurlValue::Array(Array::from(vec![pe_thing("7333_21")])));
+    fixing.insert("REFNO", pe_thing("7333_11"));
+    fixing.insert("TYPE", SurlValue::String("FIXING".to_owned()));
+    fixing.insert("CFRA", SurlValue::Array(Array::from(vec![pe_thing("7333_21")])));
 
     let mut cable = Object::default();
-    cable.insert("REFNO".into(), pe_thing("7333_12"));
-    cable.insert("TYPE".into(), SurlValue::Strand(Strand::from("CABLE")));
-    cable.insert("ROUTND".into(), SurlValue::Array(Array::from(vec![pe_thing("7333_22"), pe_thing("7333_23")])));
+    cable.insert("REFNO", pe_thing("7333_12"));
+    cable.insert("TYPE", SurlValue::String("CABLE".to_owned()));
+    cable.insert("ROUTND", SurlValue::Array(Array::from(vec![pe_thing("7333_22"), pe_thing("7333_23")])));
 
-    let payload = surrealdb::Value::from_inner(SurlValue::Array(Array::from(vec![
+    let payload = SurlValue::Array(Array::from(vec![
         SurlValue::Object(hrod),
         SurlValue::Object(fixing),
         SurlValue::Object(cable),
-    ])));
+    ]));
     let attmaps = crate::runtime_exec::manual_update::rollup::decode_reverse_index_attmaps(payload)
         .expect("decode reverse index attmaps");
     let rows = collect_reverse_index_rows(fixture_dictionary(), &attmaps);
@@ -729,7 +730,7 @@ async fn dictionary_regression_reference_edges_add_retarget_delete() -> anyhow::
                 for sql in build_reverse_index_statements(schema.attlib(), &range) {
                     db.query(sql).await?.check()?;
                 }
-                let rows: Vec<surrealdb::sql::Thing> = db.query("SELECT VALUE out FROM ref_rev;").await?.take(0)?;
+                let rows: Vec<aios_surreal_compat::Thing> = db.query("SELECT VALUE out FROM ref_rev;").await?.take_serde(0)?;
                 let targets: Vec<_> = rows.into_iter().map(RefnoEnum::from).collect();
                 let expected: Vec<_> = target.filter(|_| release == "e3d210").map(RefnoEnum::from).into_iter().collect();
                 assert_eq!(targets, expected, "{release}:{name}, step {step}");

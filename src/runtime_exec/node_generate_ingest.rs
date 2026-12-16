@@ -7,6 +7,7 @@
 //! 文件级的门（文件身份、同号多文件、回退、前置系统库）要到扫描时才知道，只在新接口的回执里出现。
 //! 新接口（[`ingest_block`]）走到 `would_enqueue` 才调人工执行那份扫描与入队的节点来源（`manual_update.rs`）；
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};
@@ -710,7 +711,7 @@ async fn count_existing(statement: String) -> anyhow::Result<usize> {
         .check()
         .map_err(|error| anyhow::anyhow!("点查 pe 语句失败: {error}"))?;
     let rows: Vec<serde_json::Value> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|error| anyhow::anyhow!("解析点查 pe 的结果失败: {error}"))?;
     Ok(rows.len())
 }

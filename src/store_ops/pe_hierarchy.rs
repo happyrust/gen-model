@@ -1,9 +1,10 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 pub(crate) use super::read_via::{ReadVia, SUBTREE_QUERY_BATCH, read_in_order};
 pub(crate) use super::tree_idx::SubtreeDepthQuery;
@@ -350,6 +351,7 @@ use aios_increment::write_state::WriteIntent;
     async fn mem_db() -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("pe_hierarchy").use_db("test").await.expect("use ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
@@ -604,9 +606,9 @@ use aios_increment::write_state::WriteIntent;
                 .unwrap()
                 .check()
                 .unwrap();
-            let plan = response.take::<surrealdb::Value>(0).unwrap().to_string();
+            let plan = surrealdb::types::ToSql::to_sql(&response.take::<surrealdb::types::Value>(0).unwrap());
             assert!(
-                plan.contains(&format!("idx_{table}_anc")) && !plan.contains("Iterate Table"),
+                plan.contains(&format!("idx_{table}_anc")) && !plan.contains("TableScan"),
                 "{plan}"
             );
         }

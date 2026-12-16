@@ -4,6 +4,7 @@
 //! 回执两处：进程内一份给 `/api/v1/health → pbs`；库里一份在 `pbs_build:main.receipt`，存整段 JSON 文本
 //! （与 `room_build:main.reinit_receipt` 同一种存法），重启后读回。「没数」与「0」分开：数不出来的那一格是 `null`。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -321,10 +322,15 @@ pub(crate) async fn write_receipt_on(db: &Surreal<Any>, receipt: &PbsReceipt) ->
 
 /// 读回库里那份回执。没有那一行、那一格不是文本、解析不了，都按「没有」算；只有库读失败才是 `Err`。
 pub(crate) async fn read_receipt_on(db: &Surreal<Any>) -> anyhow::Result<Option<PbsReceipt>> {
-    let mut response = db
-        .query("SELECT VALUE (IF type::is::string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;")
-        .await?.check()?;
-    let rows: Vec<Option<String>> = response.take(0)?;
+    let mut response = match db
+        .query("SELECT VALUE (IF type::is_string(receipt) THEN receipt ELSE NONE END) FROM pbs_build:main;")
+        .await.and_then(|response| response.check())
+    {
+        Ok(response) => response,
+        Err(error) if aios_surreal_compat::is_missing_table_error(&error) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let rows: Vec<Option<String>> = response.take_serde(0)?;
     let Some(text) = rows.into_iter().flatten().next() else {
         return Ok(None);
     };
@@ -371,24 +377,27 @@ fn as_read_back(mut receipt: PbsReceipt) -> PbsReceipt {
 
 /// 三张表此刻各有多少行。表还没建算 0。
 pub(crate) async fn count_tables_on(db: &Surreal<Any>) -> anyhow::Result<TableCounts> {
-    let mut response = db
-        .query(
-            "RETURN { \
-               pbs: (SELECT count() FROM pbs GROUP ALL)[0].count ?? 0, \
-               edges: (SELECT count() FROM pbs_owner GROUP ALL)[0].count ?? 0, \
-               major: (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0 \
-             };",
-        )
-        .await?.check()?;
-    let counts: Option<TableCounts> = response.take(0)?;
-    Ok(counts.unwrap_or_default())
+    // 分开取三条语句，避免一张尚未创建的表掩盖另两张表的真实计数。
+    let mut response = db.query(
+        "SELECT VALUE count() FROM pbs GROUP ALL;
+         SELECT VALUE count() FROM pbs_owner GROUP ALL;
+         SELECT VALUE count() FROM pdms_major GROUP ALL;"
+    ).await?;
+    let mut count = |index: usize| -> surrealdb::Result<Option<u64>> {
+        match response.take::<Option<u64>>(index) {
+            Ok(rows) => Ok(Some(rows.unwrap_or_default())),
+            Err(error) if aios_surreal_compat::is_missing_table_error(&error) => Ok(Some(0)),
+            Err(error) => Err(error),
+        }
+    };
+    Ok(TableCounts { pbs: count(0)?, edges: count(1)?, major: count(2)? })
 }
 
 /// 清理：一笔事务里先数后删三张表，同一笔把这一趟的回执写进 `pbs_build:main`。
 /// 显式 `db` 参数供隔离测试；生产传 `SUL_DB`。
 /// `pbs` / `pbs_owner` 整表 `REMOVE`，不用 `DELETE`：这个 SurrealDB 分支上 RELATE 撞了已有的边 id 不覆盖那条边，
 /// 却照样给自己写出边指针；`DELETE` 删不掉这条指针，节点重建后又挂回来，看着像同一个父节点下挂了两次。
-/// 两张表都没有表定义，下一次写入自动建回。`pdms_major` 还有别的写者，照旧 `DELETE`。
+/// 4.x 读取未声明的表会报错。清理事务内重建空表，保证后续阶段失败时仍能查询。`pdms_major` 还有别的写者，照旧 `DELETE`。
 pub(crate) async fn clear_pbs_tables_on(
     db: &Surreal<Any>,
     running_receipt: &PbsReceipt,
@@ -397,10 +406,15 @@ pub(crate) async fn clear_pbs_tables_on(
     let mut response = db
         .query(
             "BEGIN TRANSACTION; \
+             DEFINE TABLE IF NOT EXISTS pbs SCHEMALESS; \
+             DEFINE TABLE IF NOT EXISTS pbs_owner SCHEMALESS; \
+             DEFINE TABLE IF NOT EXISTS pdms_major SCHEMALESS; \
              LET $pbs = (SELECT count() FROM pbs GROUP ALL)[0].count ?? 0; \
              LET $edges = (SELECT count() FROM pbs_owner GROUP ALL)[0].count ?? 0; \
              LET $major = (SELECT count() FROM pdms_major GROUP ALL)[0].count ?? 0; \
              REMOVE TABLE IF EXISTS pbs; REMOVE TABLE IF EXISTS pbs_owner; DELETE pdms_major; \
+             DEFINE TABLE IF NOT EXISTS pbs SCHEMALESS; \
+             DEFINE TABLE IF NOT EXISTS pbs_owner SCHEMALESS; \
              UPSERT pbs_build:main SET receipt = $receipt; \
              RETURN { pbs: $pbs, edges: $edges, major: $major }; \
              COMMIT TRANSACTION;",
@@ -408,9 +422,10 @@ pub(crate) async fn clear_pbs_tables_on(
         .bind(("receipt", text))
         .await
         .and_then(|response| response.check())?;
-    let counted = response.num_statements().saturating_sub(1);
+    // 4.x 的 COMMIT 也占一个结果位置，计数来自紧邻它的 RETURN。
+    let counted = response.num_statements().saturating_sub(2);
     let counts = response
-        .take::<Option<TableCounts>>(counted)
+        .take_serde::<Option<TableCounts>>(counted)
         .unwrap_or_else(|error| {
             eprintln!("[PBS 重建] 清理已提交，但清理前的行数取不出来（回执里这几格留空）: {error}");
             None
@@ -623,7 +638,7 @@ async fn registered_room_list_on(db: &Surreal<Any>, registered: &[(RefnoEnum, St
     let mut response = db
         .query(format!("SELECT id, name, fn::get_uda_value(id, '/BPENCODEID') AS uda FROM [{keys}];"))
         .await?.check()?;
-    let rows: Vec<RoomFrmwRow> = response.take(0)?;
+    let rows: Vec<RoomFrmwRow> = response.take_serde(0)?;
     let frmws: HashMap<RefU64, RoomFrmwRow> = rows.into_iter().map(|row| (row.id.refno(), row)).collect();
     let mut unnamed = Vec::new();
     for (refno, room_num) in registered {
@@ -803,6 +818,12 @@ mod tests {
         let cleared = clear_pbs_tables_on(&db, &receipt).await.unwrap();
         assert_eq!(cleared, TableCounts { pbs: Some(2), edges: Some(1), major: Some(2) });
         assert_eq!(count_tables_on(&db).await.unwrap(), TableCounts::ZERO);
+        // 直接走树读取使用的表，不能让 count_tables_on 的缺表兼容掩盖清理后读失败。
+        let mut rows = db.query("SELECT * FROM pbs; SELECT * FROM pbs_owner;")
+            .await.unwrap().check().unwrap();
+        for index in 0..2 {
+            assert!(rows.take::<Vec<surrealdb::types::Value>>(index).unwrap().is_empty());
+        }
         assert_eq!(read_receipt_on(&db).await.unwrap(), Some(receipt));
     }
 

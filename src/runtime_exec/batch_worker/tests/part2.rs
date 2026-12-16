@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use super::*;
 use super::super::*;
 use crate::runtime_exec::batch_failure_log::REASON_FROM_UNITS;

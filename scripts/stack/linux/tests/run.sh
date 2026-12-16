@@ -3,6 +3,7 @@
 # 必备数据的归类、认进程用的启动时刻。起停服务的部分要在有程序的机器上实跑，不在这里。
 #
 # 用法：tests/run.sh        jq 用环境变量 JQ 指的那个；没指就用 PATH 里的。要在 Linux 上跑（读 /proc）。
+# 只查数据库及依赖它的启动条件可运行 tests/run.sh --database-only。
 # 退出码：0 全过；1 有没过的。
 
 set -u
@@ -40,8 +41,97 @@ if [[ "${1:-}" == --deferred-rs-only ]]; then
     printf '%s\n' "deferred rs-server: $passed passed, $failed failed"; (( failed == 0 )); exit $?
 fi
 [[ -n "$JQ_FOR_TEST" && -x "$JQ_FOR_TEST" ]] || { echo '要有 jq：设环境变量 JQ，或者装到 PATH 里' >&2; exit 1; }
-WORK=$(mktemp -d)
+WORK=$(mktemp -d) || exit 1
+# 统一临时根的物理路径，避免系统临时目录本身的别名干扰软链用例。
+WORK=$(cd "$WORK" && pwd -P) || exit 1
 trap 'rm -rf "$WORK"' EXIT
+
+# 数据库版本、目录及就绪条件。用函数替换 HTTP 边界，不访问网络。
+for version in 4.0.2 surrealdb-4.0.2 surrealdb-4.0.2+official.2026; do
+    surreal_version_ok "$version"; check "支持版本 $version" 0 "$?"
+done
+for version in 2.1.4 4.0.20 14.0.2 4.0.2-alpha.1 4.0.2+ unknown-4.0.2; do
+    surreal_version_ok "$version"; check "拒绝版本 $version" 1 "$?"
+done
+db_fixture="$WORK/surrealkv"
+surrealkv_directory_ok "$db_fixture"; check '新目录可用' 0 "$?"
+mkdir "$db_fixture"
+surrealkv_directory_ok "$db_fixture"; check '空目录可用' 0 "$?"
+touch "$db_fixture/.unknown"
+surrealkv_directory_ok "$db_fixture"; check '拒绝未知非空目录' 1 "$?"
+rm "$db_fixture/.unknown"
+mkdir "$db_fixture"/{wal,manifest,sstables,vlog}; touch "$db_fixture/LOCK"
+surrealkv_directory_ok "$db_fixture"; check '已有 SurrealKV 目录可重启' 0 "$?"
+ln -s "$db_fixture" "$WORK/surreal-link"
+surrealkv_directory_ok "$WORK/surreal-link"; check '不跟随数据目录软链' 1 "$?"
+surrealkv_directory_ok "$WORK/surreal-link/nested"; check '不跟随上层目录软链' 1 "$?"
+surrealkv_directory_ok "$WORK/ams-8009/new"; check '保留原生产目录' 1 "$?"
+surrealkv_directory_ok "$WORK/../new"; check '拒绝歧义路径' 1 "$?"
+ln -s "$WORK/missing" "$db_fixture/link"
+surrealkv_directory_ok "$db_fixture"; check '拒绝库内断链' 1 "$?"
+rm "$db_fixture/link"
+touch "$db_fixture/CURRENT"
+surrealkv_directory_ok "$db_fixture/new"; check '拒绝在旧库中创建子目录' 1 "$?"
+surrealkv_directory_ok "$db_fixture"; check '拒绝旧 RocksDB 目录' 1 "$?"
+mock_surreal_health() (
+    DB_PROBE_HOST=fixture DB_PORT=0 HTTP_ERROR='' version="$1" health="$2"
+    http_get() {
+        case "$1" in
+            */version) HTTP_STATUS=200; HTTP_BODY="$version" ;;
+            */health) HTTP_STATUS="$health"; HTTP_BODY='' ;;
+            *) return 1 ;;
+        esac
+    }
+    service_health database
+)
+mock_surreal_health surrealdb-4.0.2 200; check '版本与健康检查通过' 0 "$?"
+mock_surreal_health surrealdb-4.0.2 503; check '版本匹配但服务未就绪' 1 "$?"
+mock_surreal_health surrealdb-4.0.20 200; check '版本不符' 1 "$?"
+
+# 已运行的数据库不会走 start_service，起后端前也必须拦下不兼容或未就绪的数据库。
+mock_up_backend() (
+    NAME=test CONFIG_PATH=fixture DB_HOST=fixture DB_PORT=0 INIT_DBNUMS=''
+    enabled_services() { echo backend; }; preflight() { :; }; adopt_service() { return 1; }; state_has() { return 1; }
+    service_title() { echo backend; }; service_port() { echo 1; }
+    service_health() { [[ "$1" == database ]] || exit 99; H_REASON=bad-version; return "$result"; }
+    prepare_backend_files() { exit 0; }
+    result="$1"; cmd_up true false
+)
+mock_up_backend 1 >/dev/null; check '整套启动在后端写配置前拒绝不兼容的数据库' 4 "$?"
+mock_up_backend 0 >/dev/null; check '整套启动在数据库就绪后准备后端配置' 0 "$?"
+
+mock_db_init() (
+    PROTECT_PORTS='' BACKEND_PORT=0
+    service_health() { [[ "$1" == database ]] || exit 99; H_REASON=bad-version; return 1; }
+    run_init false 1
+)
+mock_db_init >/dev/null; check '初始化前拒绝不兼容的数据库' 4 "$?"
+mock_db_env() (
+    # 配置尚未读取到路径解析阶段就应当拒绝这几个键。
+    realpath() { printf '%s\n' "${!#}"; }
+    printf '[database.env]\n%s = "x"\n' "$1" >"$WORK/db-env.toml"
+    load_config "$WORK/db-env.toml"
+)
+for db_key in SURREAL_USER SURREAL_PASS SURREAL_PATH; do
+    OUT=$(mock_db_env "$db_key" 2>&1); CODE=$?
+    check "数据库环境禁止覆盖 $db_key" 2 "$CODE"
+    contains "配置报错点名 $db_key" "不可覆盖 $db_key" "$OUT"
+done
+mock_database_spec() (
+    LOGS_DIR="$WORK" DB_EXE=surreal DB_DATA_DIR="$db_fixture" DB_HOST=fixture DB_PORT=0 PRIVATE_TEMP=false
+    BACKEND_CONFIG="$WORK/backend.toml"; touch "$BACKEND_CONFIG"
+    local generated="$RANDOM-$RANDOM"'\path"$# !'
+    toml_top_set "$BACKEND_CONFIG" v_password string "$generated"
+    [[ "$(toml_top_get "$BACKEND_CONFIG" v_password)" == "$generated" ]] || return 1
+    service_spec database secrets
+    [[ "${SPEC_ARGS[*]}" == 'start --log warn --bind fixture:0 surrealkv://surrealkv' ]] || return 2
+    [[ "${SPEC_ENV[*]}" != *"$generated"* && "${SPEC_ENV[*]}" != *SURREAL_PASS=* && "${SPEC_ENV[*]}" != *SURREAL_USER=* ]] || return 3
+    [[ "${SPEC_ENV[*]}" == *SURREAL_SURREALKV_BLOCK_CACHE_CAPACITY=536870912* && "${SPEC_ENV[*]}" == *SURREAL_SURREALKV_MAX_MEMTABLE_SIZE=134217728* ]] || return 4
+)
+mock_database_spec; check '启动参数只含 SurrealKV 目录，凭据留在受限配置中' 0 "$?"
+if [[ "${1:-}" == --database-only ]]; then
+    printf '%s\n' "database: $passed passed, $failed failed"; (( failed == 0 )); exit $?
+fi
 
 # ─────────────────────────── 配置的读法 ───────────────────────────
 

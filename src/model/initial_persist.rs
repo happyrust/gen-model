@@ -4,6 +4,7 @@
 //! 见 `dbnum_initialize::clear_model_face_before_initial`）+ 这一根的两张房间边（`room_stage` 的
 //! 同一套算法，输入只有内存记录与任务开工冻住的计算器）。**没有回执行**（ADR-079：`gen_root` 退役）：
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::RefnoEnum;
 use aios_core::accel_tree::acceleration_tree::RStarBoundingBox;
 use e3d_io::refno::RefNo;
@@ -274,6 +275,7 @@ mod tests {
     async fn database(label: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("model_initial_persist").use_db(label).await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
@@ -283,7 +285,7 @@ mod tests {
     }
 
     async fn count(db: &Surreal<Any>, sql: &str) -> i64 {
-        let rows: Vec<Count> = db.query(sql).await.unwrap().check().unwrap().take(0).unwrap();
+        let rows: Vec<Count> = db.query(sql).await.unwrap().check().unwrap().take_serde(0).unwrap();
         rows.first().map(|row| row.n).unwrap_or(0)
     }
 
@@ -310,7 +312,7 @@ mod tests {
         struct Epoch {
             value: u64,
         }
-        let epoch: Vec<Epoch> = db.query("SELECT `value` FROM spatial_epoch:current;").await.unwrap().take(0).unwrap();
+        let epoch: Vec<Epoch> = db.query("SELECT `value` FROM spatial_epoch:current;").await.unwrap().take_serde(0).unwrap();
         assert_eq!(epoch[0].value, 1, "每笔 +1");
     }
 
@@ -463,7 +465,7 @@ mod tests {
                 "SELECT (IF aabb = NONE THEN NONE ELSE record::id(aabb) END) AS aabb, \
                  aabb_d != NONE AS inline_box, model_sesno FROM inst_relate:⟨24383_73948⟩;",
             )
-            .await.unwrap().check().unwrap().take(0).unwrap();
+            .await.unwrap().check().unwrap().take_serde(0).unwrap();
         rows.into_iter().next().expect("relation row")
     }
 

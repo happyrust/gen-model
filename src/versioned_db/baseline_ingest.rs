@@ -1072,6 +1072,7 @@ mod tests {
         use aios_increment::write_state::{WriteIntent, load_on};
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("marker").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
 
         mark_initialization_writing_on(&db, 7997, 43).await.unwrap();
 
@@ -1087,6 +1088,7 @@ mod tests {
         use aios_increment::pe_batch::require_no_event_on;
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("retire").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query("DEFINE EVENT update_dbnum_event ON pe WHEN true THEN { RETURN NONE; };")
             .await
             .unwrap()
@@ -1113,6 +1115,7 @@ mod tests {
     async fn the_streaming_half_reads_uda_keys_from_the_given_database() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("uda").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
         let (sender, _receiver) = LaneSender::channel(1);
 

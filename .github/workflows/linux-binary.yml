@@ -57,6 +57,10 @@ jobs:
         with:
           path: gen-model
 
+      - name: Require the production SurrealDB fork before deployment
+        working-directory: gen-model
+        run: python3 scripts/ci_surrealdb.py --legacy-release
+
       # Cargo.toml 用 path = "../vendor/..." 吃五个仓（仓内 path 依赖会被 cargo 强制
       # 收编成 workspace 成员，所以只能放仓外兄弟目录），其中四个是私有的，GITHUB_TOKEN 够不着。
       - name: Checkout vendor path dependencies

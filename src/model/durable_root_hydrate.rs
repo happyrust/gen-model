@@ -2,6 +2,7 @@
 //! 整库初始化与 `/model/generate` 的持久缓存命中都不把根留在内存里（ADR-077 / #146）。
 //! 刚体前移和单元增量只对「本窗口要点名的那几根」回读，读穿（mem）不走这里。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Instant;
@@ -15,7 +16,7 @@ use glam::{DMat4, DQuat, DVec3};
 use serde::Deserialize;
 use serde_json::Value;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 use surrealdb::Surreal;
 
 use crate::model::mesh_store::geometry_record_id;
@@ -402,10 +403,10 @@ async fn read_page(
     owner: &str,
     cursor: Option<&Thing>,
 ) -> anyhow::Result<Vec<PageWire>> {
-    let literal = cursor.map(Thing::to_string);
+    let literal = cursor.map(aios_surreal_compat::record_id_to_sql);
     let sql = page_sql(table, packed, owner, literal.as_deref());
     let mut response = db.query(&sql).await?.check()?;
-    let rows: Vec<PageWire> = response.take(0)?;
+    let rows: Vec<PageWire> = response.take_serde(0)?;
     Ok(rows)
 }
 
@@ -426,8 +427,8 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
             // 管身的记录 id 不在行上：[`decode_tube`] 按直段身份（分支、两端、序号）现算。
             "id AS record_order, <string>record::id(in) AS source, \
              <string>record::id(out) AS mesh_id, \
-             IF leave IS NONE { '' } ELSE { <string>record::id(leave) } AS tube_from, \
-             IF arrive IS NONE { '' } ELSE { <string>record::id(arrive) } AS tube_to, \
+             IF type::is_record(leave) { <string>record::id(leave) } ELSE { '' } AS tube_from, \
+             IF type::is_record(arrive) { <string>record::id(arrive) } ELSE { '' } AS tube_to, \
              route_ordinal ?? 0 AS tube_ordinal, invalid ?? false AS tube_invalid, \
              anc, dbnum, model_sesno, aabb_d AS aabb_d, world_trans_d AS world_trans_d",
             "aabb_d != NONE AND world_trans_d != NONE AND model_sesno != NONE",
@@ -566,12 +567,12 @@ async fn local_bounds_of(db: &Surreal<Any>, mesh_ids: &[String]) -> anyhow::Resu
         let mut sql = String::new();
         for mesh_id in chunk {
             sql.push_str(&format!(
-                "SELECT <string>record::id(id) AS mesh_id, d AS bounds FROM ONLY type::thing('aabb', '{mesh_id}');\n"
+                "SELECT <string>record::id(id) AS mesh_id, d AS bounds FROM ONLY type::record('aabb', '{mesh_id}');\n"
             ));
         }
         let mut response = db.query(&sql).await?.check()?;
         for index in 0..chunk.len() {
-            let row: Option<Value> = response.take(index)?;
+            let row: Option<Value> = response.take_serde(index)?;
             let Some(row) = row else { continue };
             let Some(mesh_id) = row.get("mesh_id").and_then(Value::as_str).map(bare_id) else {
                 continue;
@@ -955,12 +956,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn null_tube_endpoints_do_not_abort_the_hydration_page() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("hydrate_tubes").await.unwrap();
+        db.query(
+            "CREATE tubi_relate:a SET in=pe:branch, out=inst_geo:t, anc=[1], model_sesno=1,
+                aabb_d={}, world_trans_d={}, leave=NULL, arrive=NULL;
+             CREATE tubi_relate:b SET in=pe:branch, out=inst_geo:t, anc=[1], model_sesno=1,
+                aabb_d={}, world_trans_d={}, leave=pe:one, arrive=pe:two;",
+        )
+        .await.unwrap().check().unwrap();
+        let rows = read_page(&db, Table::Tube, 1, "pe:branch", None).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].row["tube_from"], "");
+        assert_eq!(rows[0].row["tube_to"], "");
+        assert_eq!(rows[1].row["tube_from"], "one");
+        assert_eq!(rows[1].row["tube_to"], "two");
+    }
+
+    #[tokio::test]
     async fn durable_rows_round_trip_into_a_projection_image() {
         use crate::model::types::transform_value;
         use crate::model::db_adapter::{render_records, WriteMode};
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem");
         db.use_ns("hydrate").use_db("hydrate").await.expect("ns");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let root = RefNo::new(24384, 100);
         let baked_source = RefNo::new(24384, 101);
         let canonical_source = RefNo::new(24384, 102);

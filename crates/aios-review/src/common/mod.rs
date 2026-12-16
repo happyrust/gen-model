@@ -26,7 +26,7 @@ pub use types::{
     TaskResponse, WORKFLOW_NODES, WorkflowStep, get_node_display_name,
 };
 
-pub(crate) fn datetime_to_millis(dt: &Option<surrealdb::sql::Datetime>) -> i64 {
+pub(crate) fn datetime_to_millis(dt: &Option<surrealdb::types::Datetime>) -> i64 {
     dt.as_ref()
         .map(|d| d.timestamp_millis())
         .unwrap_or_else(|| chrono::Utc::now().timestamp_millis())
@@ -52,9 +52,9 @@ pub(crate) fn normalize_optional_string(value: Option<String>) -> Option<String>
     })
 }
 
-pub(crate) fn record_id_to_string(id: surrealdb::sql::Thing) -> String {
-    match id.id {
-        surrealdb::sql::Id::String(value) => value,
+pub(crate) fn record_id_to_string(id: surrealdb::types::RecordId) -> String {
+    match id.key {
+        surrealdb::types::RecordIdKey::String(value) => value,
         other => format!("{:?}", other),
     }
 }
@@ -144,7 +144,7 @@ mod tests {
                     templates += 1;
                     continue;
                 }
-                match surrealdb::sql::parse(&sql) {
+                match surrealdb_expr::parser::parse(&sql) {
                     Ok(_) => parsed += 1,
                     Err(error) => failures.push(format!("{file}:{line}: {error}\n    {sql}")),
                 }
@@ -157,7 +157,7 @@ mod tests {
         );
         assert!(
             failures.is_empty(),
-            "以下 SurrealQL 在本仓 2.1.4 fork 下解析失败（运行时会整条 500）：\n{}",
+            "以下 SurrealQL 在SurrealDB 4.0.2 下解析失败（运行时会整条 500）：\n{}",
             failures.join("\n")
         );
     }
@@ -551,16 +551,16 @@ mod tests {
 
     #[test]
     fn record_id_debug_shape_matches_the_legacy_sdk() {
-        use surrealdb::sql::{Id, Thing};
+        use surrealdb::types::{RecordIdKey as Id, RecordId as Thing};
 
-        let string_key = Thing::from(("review_comments", "cmt-1"));
+        let string_key = Thing::new("review_comments", "cmt-1");
         assert_eq!(
-            format!("{:?}", string_key.id),
+            format!("{:?}", string_key.key),
             "String(\"cmt-1\")",
             "字符串主键的线上形制变了，前端按 id 回调的删改评论会 404"
         );
 
-        let number_key = Thing::from(("review_comments", Id::Number(7)));
-        assert_eq!(format!("{:?}", number_key.id), "Number(7)");
+        let number_key = Thing::new("review_comments", Id::Number(7));
+        assert_eq!(format!("{:?}", number_key.key), "Number(7)");
     }
 }

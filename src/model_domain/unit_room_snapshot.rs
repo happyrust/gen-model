@@ -7,11 +7,12 @@
 //! 「后」，而「前」就是库上那份。
 //! 不读的场合（回执里两格都缺席，前端不画）：本进程算不了房间；读透形态（边在进程 store，不在 `SUL_DB`）；
 //! 一批超过 [`MAX_ROOTS`] 根（初始化 / 整库重建：那不是「一轮增量改了什么」的账，每根多两次往返也不值）。
-//! 边怎么读（GitHub #66）：按构件走**边目标** `type::thing('pe', …)<-room_relate`（计划 `Iterate Edges`），不按 `out`
-//! 过滤 `room_relate` 表——`out` 够不着 `unique_room_relate (in, out)` 的前缀，那一句是整表扫（`Iterate Table`），
+//! 边怎么读（GitHub #66）：按构件走**边目标** `type::record('pe', …)<-room_relate`（计划 `Values`），不按 `out`
+//! 过滤 `room_relate` 表——`out` 够不着 `unique_room_relate (in, out)` 的前缀，那一句是整表扫（`TableScan`），
 //! 夹具 15.7 万条边上实测 694 ms / 句 vs 边目标 0.4 ms；第一版每构件一句扫表，7997 一窗 60 根 1117 构件前后两次快照吃掉
 //! 29 分钟（`db-20261024-231937-000000`）。与 `room_model` 写侧「边目标」的改写同一个教训。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 
@@ -71,8 +72,8 @@ pub(crate) async fn snapshot_on(
             ))
             .await?
             .check()?;
-        let mut members: Vec<String> = response.take(0)?;
-        members.extend(response.take::<Vec<String>>(1)?);
+        let mut members: Vec<String> = response.take_serde(0)?;
+        members.extend(response.take_serde::<Vec<String>>(1)?);
         // 根自己也是构件（EQUI 根的边就挂在根上）；没有模型行的根也要问一句。
         members.push(owner.trim_start_matches("pe:").to_owned());
         members.sort_unstable();
@@ -83,10 +84,10 @@ pub(crate) async fn snapshot_on(
     Ok(out)
 }
 
-/// 一个构件的房间边：从构件记录沿入边走（`Iterate Edges`）。构件记录不存在 / 没有边时回空表，不报错。
+/// 一个构件的房间边：从构件记录沿入边走（`Values`）。构件记录不存在 / 没有边时回空表，不报错。
 fn edge_statement(member: &str) -> String {
     format!(
-        "SELECT record::id(in) AS panel, room_num FROM type::thing('pe', '{}')<-room_relate;",
+        "SELECT record::id(in) AS panel, room_num FROM type::record('pe', '{}')<-room_relate;",
         member.replace('\'', "")
     )
 }
@@ -102,7 +103,7 @@ async fn edges_of(db: &Surreal<Any>, members: &[String]) -> anyhow::Result<Vec<E
             .join("\n");
         let mut response = db.query(sql).await?.check()?;
         for index in 0..chunk.len() {
-            edges.extend(response.take::<Vec<Edge>>(index)?);
+            edges.extend(response.take_serde::<Vec<Edge>>(index)?);
         }
     }
     Ok(edges)
@@ -145,10 +146,10 @@ mod tests {
         let root: RefnoEnum = "24384_23257".into();
         let packed = root.refno().0;
         db.query(format!(
-            "CREATE inst_relate:a SET in = type::thing('pe','24384_23260'), anc = [{packed}];\n\
-             CREATE inst_relate:b SET in = type::thing('pe','24384_23262'), anc = [{packed}];\n\
-             CREATE inst_relate:c SET in = type::thing('pe','24384_23257'), anc = [];\n\
-             CREATE inst_relate:d SET in = type::thing('pe','24384_99999'), anc = [1];\n\
+            "CREATE inst_relate:a SET in = type::record('pe','24384_23260'), anc = [{packed}];\n\
+             CREATE inst_relate:b SET in = type::record('pe','24384_23262'), anc = [{packed}];\n\
+             CREATE inst_relate:c SET in = type::record('pe','24384_23257'), anc = [];\n\
+             CREATE inst_relate:d SET in = type::record('pe','24384_99999'), anc = [1];\n\
              RELATE pe:24381_1204->room_relate:e1->pe:24384_23262 SET room_num = 'R113', inside_count = 8;\n\
              RELATE pe:24381_35186->room_relate:e2->pe:24384_23262 SET room_num = 'R345', inside_count = 2;\n\
              RELATE pe:24381_1204->room_relate:e3->pe:24384_23260 SET room_num = 'R113', inside_count = 8;\n\
@@ -158,8 +159,8 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
-        // 读边走边目标（#66）：计划沿边走（rocksdb 上 `Iterate Edges`，mem 引擎展开成逐条 `Iterate Thing`），不许出现
-        // `Iterate Table`——`out` 够不着 `unique_room_relate` 的前缀，按 `out` 过滤表就是整表扫，15.7 万条边上 694 ms / 句。
+        // 读边走边目标（#66）：计划沿边走（4.x 在 `Values` 中求值），不许出现
+        // `TableScan`——`out` 够不着 `unique_room_relate` 的前缀，按 `out` 过滤表就是整表扫，15.7 万条边上 694 ms / 句。
         let statement = edge_statement("24384_23262");
         assert!(
             statement.contains("<-room_relate") && !statement.contains("FROM room_relate WHERE"),
@@ -171,11 +172,11 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let plan: surrealdb::Value = response.take(0).unwrap();
-        let plan = plan.to_string();
+        let plan: surrealdb::types::Value = response.take(0).unwrap();
+        let plan = surrealdb::types::ToSql::to_sql(&plan);
         assert!(
-            !plan.contains("Iterate Table")
-                && (plan.contains("Iterate Edges") || plan.contains("Iterate Thing")),
+            !plan.contains("TableScan")
+                && plan.contains("Values") && plan.contains("<-room_relate"),
             "{plan}"
         );
         let production = include_str!("unit_room_snapshot.rs")

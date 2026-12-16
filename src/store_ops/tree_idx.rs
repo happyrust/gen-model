@@ -9,12 +9,12 @@
 //!   它自己的键就是 `[dbnum]`（方案 Q1）。
 //! - 不在 WORL 底下的元素照样一个一行：库的元数据元素（MNUM、DBMETA）属主是 `pe:0_0`，它们自己就是顶，键是
 //!   `[dbnum, 自己]`，和 WORL 的成员并排（2026-12-02 在 7997 / 1112 / 8000 上实测各有一到三个）。所以
-//!   `[dbnum, NONE]..=[dbnum]` 是整个库，比「WORL 的子树」多出这几个；取 WORL 的子树时把它们剔掉（[`subtree_on`]）。
+//!   `[dbnum]..=[dbnum, ..]` 是整个库，比「WORL 的子树」多出这几个；取 WORL 的子树时把它们剔掉（[`subtree_on`]）。
 //! - 一个库有两个没删的顶层 WORL 时，两个的键都是 `[dbnum]`。这样的库不建索引（[`IndexRows::extra_worlds`]）。
 //! - 第一段的 dbnum 由 refno 自己按位解出（`CONTEXT.md`「RefNo 库归属」），不查表。路径里用 refno 不用成员槽位：
 //!   槽位随兄弟的增删整体移位，refno 不变。代价是区间扫出来的顺序不是成员序，要成员序照旧查 `pe_owner`。
-//! - 库里的键序是「子孙在前，自己在后」：`[P, NONE]..=[P]` 是子孙加自己，`[P, NONE]..=[P, ..]` 只有子孙。
-//!   下界写成 `[P]` 的区间只命中 `[P]` 自己（2026-12-01 在 rocksdb 上实测）。区间只许由 [`subtree_range`] /
+//! - 4.x 数组按字典序比较，短前缀在前。`[P]..=[P, ..]` 包含自身与子孙，`[P]>..=[P, ..]` 仅含子孙。
+//!   分页时只推进下界，上界始终覆盖完整前缀。
 //! 一句话读回来的结果不能太大：连接上一帧的上限是 16 MiB，超了连接直接断开。2026-12-02 实测：一句读回 7997 的
 //! 17 万行索引行，报 `receiving from an empty and closed channel`；13.8 万行的 1112 过得去。所以这里读 `pe` 行、
 //! 索引没对到当前的数据水位 `applied_sesno`，就按这个库的 `pe` 行重算一遍、只落差异（[`reconcile_dbnum_on`]），
@@ -26,6 +26,7 @@
 //! 属主可以跨库：库 B 的元素挂在库 A 的节点底下（`mdb_memory_store` 的骨架就按这个形态设计：`/ALL` 的 SITE 在设计库、
 //! 可只停 B 不够：A 自己的索引是好的，按前缀取 A 那个节点的子树却会漏掉 B 的元素，沿 `pe_owner` 走不会漏。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 use aios_core::{RefU64, RefnoEnum, SUL_DB};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
 use super::dbnum_state::{self, escape_surql_str};
@@ -75,18 +76,18 @@ fn key_literal(path: &[i64]) -> String {
 /// 一行索引的记录号。
 pub(crate) fn record(path: &[i64]) -> String { format!("{TABLE}:[{}]", key_literal(path)) }
 
-/// `path` 这个节点连同它的全部子孙（库里的键序是子孙在前、自己在后，见模块文档）。
+/// `path` 这个节点连同它的全部子孙（含短前缀自身）。
 pub(crate) fn subtree_range(path: &[i64]) -> String {
     let head = key_literal(path);
-    format!("{TABLE}:[{head}, NONE]..=[{head}]")
+    format!("{TABLE}:[{head}]..=[{head}, ..]")
 }
 
-/// 一个库的全部索引行。`[dbnum]` 这个键上没有行，它只当区间的上界。
+/// 一个库的全部索引行。包含键为 `[dbnum]` 的 WORL。
 pub(crate) fn library_range(dbnum: u32) -> String { subtree_range(&[i64::from(dbnum)]) }
 
 /// `path` 这棵子树里排在 `after` 这个键后面的那一截（不含 `after` 自己）。分页读时接着上一页用。
 fn rest_of_subtree(path: &[i64], after: &[i64]) -> String {
-    format!("{TABLE}:[{}]>..=[{}]", key_literal(after), key_literal(path))
+    format!("{TABLE}:[{}]>..=[{}, ..]", key_literal(after), key_literal(path))
 }
 
 /// 一页读满了就还有下一页。
@@ -251,7 +252,7 @@ async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<
         .with_context(|| format!("数 dbnum={dbnum} 的 pe 行没送达"))?
         .check()
         .with_context(|| format!("数 dbnum={dbnum} 的 pe 行失败"))?
-        .take::<Vec<CountRow>>(0)
+        .take_serde::<Vec<CountRow>>(0)
         .with_context(|| format!("解 dbnum={dbnum} 的 pe 行数失败"))?
         .first()
         .map_or(0, |row| row.count);
@@ -279,7 +280,7 @@ async fn pe_segments_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<
             .with_context(|| format!("数 dbnum={dbnum} 各段的 pe 行失败"))?;
         for (index, word0) in word0s.into_iter().enumerate() {
             let rows = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .with_context(|| format!("解 dbnum={dbnum} 的 pe:{word0}_* 行数失败"))?
                 .first()
                 .map_or(0, |row| row.count);
@@ -318,10 +319,10 @@ async fn elements_paged_on(db: &Surreal<Any>, dbnum: u32, page: usize) -> anyhow
                 .with_context(|| format!("读 dbnum={dbnum} 的 pe 行没送达"))?
                 .check()
                 .with_context(|| format!("读 dbnum={dbnum} 的 pe 行失败"))?
-                .take(0)
+                .take_serde(0)
                 .with_context(|| format!("解 dbnum={dbnum} 的 pe 行失败"))?;
             let more = is_full(rows.len(), page);
-            after = rows.last().map(|row| row.id.id.to_raw());
+            after = rows.last().map(|row| aios_surreal_compat::record_key_raw(&row.id.key));
             for row in rows {
                 if row.dbnum != Some(i64::from(dbnum)) {
                     return Ok(None);
@@ -364,7 +365,7 @@ async fn existing_paged_on(db: &Surreal<Any>, dbnum: u32, page: usize) -> anyhow
             .with_context(|| format!("读 dbnum={dbnum} 的索引行没送达"))?
             .check()
             .with_context(|| format!("读 dbnum={dbnum} 的索引行失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 dbnum={dbnum} 的索引行失败"))?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, _)| key.clone());
@@ -414,7 +415,7 @@ pub(crate) async fn state_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Op
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态没送达"))?
         .check()
         .with_context(|| format!("读 dbnum={dbnum} 的索引状态失败"))?
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("解 dbnum={dbnum} 的索引状态失败"))?;
     Ok(rows.into_iter().next())
 }
@@ -524,15 +525,15 @@ impl Footing {
             write_state = aios_increment::write_state::WRITE_STATE_TABLE,
         );
         let mut resp = db.query(sql).await.context("读全部索引基准态没送达")?.check().context("读全部索引基准态失败")?;
-        let watermarks: Vec<FootingWatermarkRow> = resp.take(0).context("解索引基准水位失败")?;
+        let watermarks: Vec<FootingWatermarkRow> = resp.take_serde(0).context("解索引基准水位失败")?;
         let markers: HashMap<u32, FootingWriteRow> = resp
-            .take::<Vec<FootingWriteRow>>(1)
+            .take_serde::<Vec<FootingWriteRow>>(1)
             .context("解索引基准写入标记失败")?
             .into_iter()
             .map(|marker| (marker.dbnum, marker))
             .collect();
         let states: HashMap<u32, StampedState> = resp
-            .take::<Vec<StampedState>>(2)
+            .take_serde::<Vec<StampedState>>(2)
             .context("解全部索引状态失败")?
             .into_iter()
             .map(|state| (state.dbnum, state))
@@ -851,7 +852,7 @@ async fn seats_on(db: &Surreal<Any>, dbnum: u32, refnos: &[RefU64]) -> anyhow::R
             .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行没送达"))?
             .check()
             .with_context(|| format!("读 dbnum={dbnum} 的一批 pe 行失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 dbnum={dbnum} 的一批 pe 行失败"))?;
         for row in rows {
             let Some(refno) = latest_refno(row.id) else {
@@ -1031,10 +1032,10 @@ async fn try_begin_window_on(
         .check()
         .with_context(|| format!("读 dbnum={dbnum} 开工时索引对到的水位失败"))?;
     let base: Option<i32> = marker_resp
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("解 dbnum={dbnum} 开工时索引对到的水位失败"))?;
     let base_rows: Option<u64> = marker_resp
-        .take(1)
+        .take_serde(1)
         .with_context(|| format!("解 dbnum={dbnum} 开工时索引行数失败"))?;
     let Some(base) = base else {
         return Ok(Err("任务开工时索引没有对齐"));
@@ -1303,7 +1304,7 @@ impl WindowUpkeep {
             .with_context(|| format!("数 dbnum={dbnum} 的索引行没送达"))?
             .check()
             .with_context(|| format!("数 dbnum={dbnum} 的索引行失败"))?
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .with_context(|| format!("解 dbnum={dbnum} 的索引行数失败"))?
             .first()
             .map_or(0, |row| row.count as u64)
@@ -1335,7 +1336,7 @@ async fn keyed_rows_paged_on(
         };
         let rows: Vec<(Vec<i64>, Thing, String)> = db
             .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from} LIMIT {page};"))
-            .await.context("读一段索引行没送达")?.check().context("读一段索引行失败")?.take(0).context("解一段索引行失败")?;
+            .await.context("读一段索引行没送达")?.check().context("读一段索引行失败")?.take_serde(0).context("解一段索引行失败")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, ..)| key.clone());
         keyed.extend(rows);
@@ -1424,7 +1425,7 @@ pub(crate) async fn paths_on(db: &Surreal<Any>, refnos: &[RefU64]) -> anyhow::Re
                 .collect::<Vec<_>>().join(", ");
             let sql = format!("SELECT VALUE {{ id: id, deleted: deleted, hops: [{hops_expr}] }} FROM [{pe_keys}];");
             let rows: Vec<PathChainRow> = db
-                .query(sql).await.context("批量读节点属主链没送达")?.check().context("批量读节点属主链失败")?.take(0).context("解节点属主链失败")?;
+                .query(sql).await.context("批量读节点属主链没送达")?.check().context("批量读节点属主链失败")?.take_serde(0).context("解节点属主链失败")?;
             for row in rows {
                 let Some(cursor) = latest_refno(row.id) else {
                     continue;
@@ -1552,7 +1553,7 @@ pub(crate) async fn indexed_ancestors_on(
             .with_context(|| format!("按索引查 {refno} 的键没送达"))?
             .check()
             .with_context(|| format!("按索引查 {refno} 的键失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 {refno} 的索引键失败"))?;
         let [path] = keys.as_slice() else {
             return Ok(None);
@@ -1569,7 +1570,7 @@ pub(crate) async fn indexed_ancestors_on(
             .with_context(|| format!("按索引读 {refno} 的祖先没送达"))?
             .check()
             .with_context(|| format!("按索引读 {refno} 的祖先失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 {refno} 的祖先行失败"))?;
         if rows.len() != path.len() - 1 {
             return Ok(None);
@@ -1598,7 +1599,7 @@ pub(crate) async fn indexed_ancestor_refnos_on(
             .with_context(|| format!("按索引查 {refno} 的键没送达"))?
             .check()
             .with_context(|| format!("按索引查 {refno} 的键失败"))?
-            .take(0)
+            .take_serde(0)
             .with_context(|| format!("解 {refno} 的索引键失败"))?;
         let [path] = keys.as_slice() else {
             return Ok(None);
@@ -1634,7 +1635,7 @@ pub(crate) async fn batch_ancestors_on(
         let targets = chunk.iter().map(RefnoEnum::to_pe_key).collect::<Vec<_>>().join(", ");
         let rows: Vec<(Thing, Vec<i64>)> = db
             .query(format!("SELECT VALUE [target, record::id(id)] FROM {TABLE} WHERE target IN [{targets}];"))
-            .await.context("批量按索引查祖先键没送达")?.check().context("批量按索引查祖先键失败")?.take(0).context("解批量祖先索引键失败")?;
+            .await.context("批量按索引查祖先键没送达")?.check().context("批量按索引查祖先键失败")?.take_serde(0).context("解批量祖先索引键失败")?;
         for (target, path) in rows {
             let Some(refno) = latest_refno(target) else {
                 continue;
@@ -1714,7 +1715,7 @@ pub async fn subtree_on(db: &Surreal<Any>, root: RefU64) -> anyhow::Result<Optio
 async fn targets_paged_on(db: &Surreal<Any>, path: &[i64], first: usize, page: usize) -> anyhow::Result<Vec<Thing>> {
     let targets: Vec<Thing> = db
         .query(format!("SELECT VALUE target FROM {} LIMIT {first};", subtree_range(path)))
-        .await.context("没送达")?.check().context("失败")?.take(0).context("解不出来")?;
+        .await.context("没送达")?.check().context("失败")?.take_serde(0).context("解不出来")?;
     if !is_full(targets.len(), first) {
         return Ok(targets);
     }
@@ -1740,7 +1741,7 @@ async fn keyed_targets_paged_on(
         };
         let rows: Vec<(Vec<i64>, Thing)> = db
             .query(format!("SELECT VALUE [record::id(id), target] FROM {from} LIMIT {page};"))
-            .await.context("没送达")?.check().context("失败")?.take(0).context("解不出来")?;
+            .await.context("没送达")?.check().context("失败")?.take_serde(0).context("解不出来")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, _)| key.clone());
         keyed.extend(rows);
@@ -1773,7 +1774,7 @@ async fn filter_world_rows<T>(
             .collect::<Vec<_>>().join(", ");
         let pe_rows: Vec<PeRow> = db
             .query(format!("SELECT id, owner FROM [{nodes}];"))
-            .await.context("读顶层元素的属主没送达")?.check().context("读顶层元素的属主失败")?.take(0).context("解顶层元素的属主失败")?;
+            .await.context("读顶层元素的属主没送达")?.check().context("读顶层元素的属主失败")?.take_serde(0).context("解顶层元素的属主失败")?;
         for row in pe_rows {
             if row.owner.and_then(latest_refno) == Some(world) {
                 members.extend(latest_refno(row.id).map(packed));
@@ -1787,7 +1788,7 @@ async fn filter_world_rows<T>(
 }
 
 /// 这个库的 WORL（`world`，键是 `library` = `[dbnum]`）连同它的全部子孙。
-/// `[dbnum, NONE]..=[dbnum]` 是整个库。里面除了 WORL 和它底下的，还有和它并排的：库的元数据元素（MNUM、DBMETA 及其下的
+/// `[dbnum]..=[dbnum, ..]` 是整个库。里面除了 WORL 和它底下的，还有和它并排的：库的元数据元素（MNUM、DBMETA 及其下的
 /// DBMDAT，属主是 `pe:0_0`）、属主那一行不在库里的元素。它们的键和 WORL 的成员一样是 `[dbnum, 自己, …]`，
 /// 从键上分不开，要看键的第二段（顶层元素）的属主：属主不是 `world` 的，连同它名下的整棵子树剔掉。
 /// 沿 `pe_owner` 从 WORL 往下走到不了它们，剔掉之后两条路取到的是同一批。
@@ -1826,7 +1827,7 @@ async fn root_entry_on(db: &Surreal<Any>, path: &[i64]) -> anyhow::Result<Option
     let rows: Vec<(Vec<i64>, Thing, String)> = db
         .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {};", record(path)))
         .await
-        .context("点查 tree_idx 根节点没送达")?.check().context("点查 tree_idx 根节点失败")?.take(0).context("解 tree_idx 根节点失败")?;
+        .context("点查 tree_idx 根节点没送达")?.check().context("点查 tree_idx 根节点失败")?.take_serde(0).context("解 tree_idx 根节点失败")?;
     Ok(rows
         .into_iter()
         .next()
@@ -1862,7 +1863,7 @@ async fn subtree_rows_where_paged_on(
             .query(format!("SELECT VALUE [record::id(id), target, noun ?? ''] FROM {from}{filter_sql} LIMIT {page};"))
             .await
             .context("按区间分页读 tree_idx 没送达")?
-            .check().context("按区间分页读 tree_idx 失败")?.take(0).context("解 tree_idx 区间行失败")?;
+            .check().context("按区间分页读 tree_idx 失败")?.take_serde(0).context("解 tree_idx 区间行失败")?;
         let more = is_full(rows.len(), page);
         after = rows.last().map(|(key, ..)| key.clone());
         for (key, target, noun) in rows {
@@ -1905,7 +1906,7 @@ async fn resolve_ready_roots_on(
             ))
             .await
             .context("批量点查 tree_idx 根节点没送达")?
-            .check().context("批量点查 tree_idx 根节点失败")?.take(0).context("解批量 tree_idx 根节点失败")?;
+            .check().context("批量点查 tree_idx 根节点失败")?.take_serde(0).context("解批量 tree_idx 根节点失败")?;
         for (key, target, noun) in rows {
             let Some(target_refno) = latest_refno(target) else {
                 continue;
@@ -2000,7 +2001,7 @@ async fn resolve_top_owner_and_ancestors_on(
         let top_pe = RefU64(path[1] as u64).to_pe_key();
         let pe_rows: Vec<PeRow> = db
             .query(format!("SELECT id, owner FROM {top_pe};"))
-            .await.context("读顶层节点属主没送达")?.check().context("读顶层节点属主失败")?.take(0).context("解顶层节点属主失败")?;
+            .await.context("读顶层节点属主没送达")?.check().context("读顶层节点属主失败")?.take_serde(0).context("解顶层节点属主失败")?;
         let owner = pe_rows
             .into_iter()
             .next()
@@ -2051,7 +2052,7 @@ async fn subtree_owner_noun_fast_on(
         ))
         .await
         .context("按区间一次性读 tree_idx 没送达")?
-        .check().context("按区间一次性读 tree_idx 失败")?.take(0).context("解 tree_idx 一次性区间行失败")?;
+        .check().context("按区间一次性读 tree_idx 失败")?.take_serde(0).context("解 tree_idx 一次性区间行失败")?;
     if !is_full(rows.len(), fast_limit) {
         return Ok(rows
             .into_iter()
@@ -2316,7 +2317,7 @@ async fn direct_children_of_keys_on(
         let mut resp = db
             .query(sql).await.context("按 tree_idx 批量读直接子节点没送达")?.check().context("按 tree_idx 批量读直接子节点失败")?;
         for (idx, key) in chunk.iter().enumerate() {
-            let rows: Vec<(Vec<i64>, Thing, String)> = resp.take(idx).context("解 tree_idx 直接子节点失败")?;
+            let rows: Vec<(Vec<i64>, Thing, String)> = resp.take_serde(idx).context("解 tree_idx 直接子节点失败")?;
             if is_full(rows.len(), page) {
                 let clause = format!("array::len(record::id(id)) = {}", key.len() + 1);
                 out.extend(subtree_rows_where_paged_on(db, key, None, Some(&clause), page).await?);
@@ -2441,7 +2442,7 @@ async fn filter_live_intermediate_containers_on(
             .collect::<Vec<_>>().join(", ");
         let present: Vec<Vec<i64>> = db
             .query(format!("SELECT VALUE record::id(id) FROM [{record_ids}] WHERE target != NONE;"))
-            .await.context("校核设备中间容器存活状态没送达")?.check().context("校核设备中间容器存活状态失败")?.take(0).context("解设备中间容器存活状态失败")?;
+            .await.context("校核设备中间容器存活状态没送达")?.check().context("校核设备中间容器存活状态失败")?.take_serde(0).context("解设备中间容器存活状态失败")?;
         live_ancestors.extend(present);
     }
     Ok(rows
@@ -2513,7 +2514,7 @@ async fn filter_ungenerated_on(
              WHERE array::len(->inst_relate) = 0 AND array::len(->tubi_relate) = 0;"
         );
         let mut resp = db.query(sql).await.context("过滤已生成实例没送达")?.check().context("过滤已生成实例失败")?;
-        for ungen in resp.take::<Vec<RefnoEnum>>(0)? {
+        for ungen in resp.take_serde::<Vec<RefnoEnum>>(0)? {
             kept.insert(ungen);
         }
     }
@@ -2780,7 +2781,7 @@ pub(crate) async fn deep_children_filter_spre_on(
                 "SELECT VALUE id FROM [{pe_keys}] WHERE (refno.SPRE.id != NONE || refno.CATR.id != NONE){tail};"
             );
             let mut resp = db.query(sql).await.context("过滤 SPRE/CATR 没送达")?.check().context("过滤 SPRE/CATR 失败")?;
-            for hit in resp.take::<Vec<RefnoEnum>>(0)? {
+            for hit in resp.take_serde::<Vec<RefnoEnum>>(0)? {
                 out.insert(hit);
             }
         }

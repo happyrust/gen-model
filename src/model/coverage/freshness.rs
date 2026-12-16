@@ -1,6 +1,7 @@
 //! 模型覆盖与目标的只读新鲜度判据（ADR-058 / ADR-079 / ADR-089）。
 //! 统一回答「模型或投影回执相对当前数据与目录文件是否仍有效」，无任何写调度副作用。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -225,28 +226,28 @@ where
 /// 而不是无序 `LIMIT 1` 再取 `max`（GitHub #168）：`anc CONTAINS <外层根>` 同时命中子树内嵌套子根的行，
 /// 子根在更新会话单独重建后 `max` 会把子根的新版本号冒充成外层旧根的版本。同根内部未触记录的旧 `model_sesno`
 /// 在基线未落按需全量重算下不存在，而在已初始化库下已有 `dbnum_watermark.model_sesno` 兜底。
-/// 注意 SurrealDB 2.1 对 `GROUP ALL` 不会因 `SELECT VALUE` 解包对象，故用显式别名 `AS s` 解出。
+/// 4.0.2 的空分组会让 math::min 返回正无穷。仅在非空组中读取整数会话号。
 pub(crate) fn durable_root_min_sesno_queries(root: RefnoEnum) -> [String; 4] {
     let e3d_root = crate::model_domain::generation_root::refno_to_e3d(root);
     let packed = crate::model::memory_store::packed_refno(e3d_root);
     let owner = root.to_pe_key();
     [
         format!(
-            "SELECT math::min(model_sesno) AS s FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
+            "SELECT IF count() > 0 THEN math::min(model_sesno) ELSE NONE END AS s FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
         ),
         format!(
-            "SELECT math::min(model_sesno) AS s FROM inst_relate WHERE in = {owner} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
+            "SELECT IF count() > 0 THEN math::min(model_sesno) ELSE NONE END AS s FROM inst_relate WHERE in = {owner} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
         ),
         format!(
-            "SELECT math::min(model_sesno) AS s FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
+            "SELECT IF count() > 0 THEN math::min(model_sesno) ELSE NONE END AS s FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
         ),
         format!(
-            "SELECT math::min(model_sesno) AS s FROM tubi_relate WHERE in = {owner} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
+            "SELECT IF count() > 0 THEN math::min(model_sesno) ELSE NONE END AS s FROM tubi_relate WHERE in = {owner} AND model_sesno != NONE AND model_sesno > 0 GROUP ALL"
         ),
     ]
 }
 
-/// 从持久库（RocksDB）按生成根批量查回已落盘的保守 `model_sesno`（2026-11-13 GitHub #146；#168 改取最小值）。
+/// 从持久库按生成根批量查回已落盘的保守 `model_sesno`（2026-11-13 GitHub #146；#168 改取最小值）。
 /// 未建立库级水位的库上按需生成的结果会通过 write-behind 落盘，每条 `inst_relate` / `tubi_relate`
 pub async fn durable_roots_model_sesnos(
     roots: &[RefnoEnum],
@@ -291,7 +292,7 @@ pub async fn durable_roots_model_sesnos_on(
             let base = idx * 4;
             let mut conservative: Option<i64> = None;
             for offset in 0..4 {
-                let rows: Vec<MinSesnoRow> = response.take(base + offset)?;
+                let rows: Vec<MinSesnoRow> = response.take_serde(base + offset)?;
                 for v in rows.into_iter().filter_map(|row| row.s) {
                     if v > 0 {
                         conservative = Some(conservative.map_or(v, |prev| prev.min(v)));
@@ -340,7 +341,7 @@ async fn library_credential_on(
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(row.map(|row| LibraryCredential {
         model_sesno: row.model_sesno.unwrap_or_default(),
         catalogue: row

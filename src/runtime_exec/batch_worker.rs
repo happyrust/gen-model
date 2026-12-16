@@ -6,6 +6,7 @@
 //! 放开稳态 DESI 直写并发见 D10-B。
 //! 执行体复用 [`AiosDBManager::execute_one_dbnum`]（rollout 第九节第 6 条）：
 
+use aios_surreal_compat::TakeSerde;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;

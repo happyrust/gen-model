@@ -6,8 +6,11 @@
 
 use aios_database::runtime_exec::manual_update::rebuild_reverse_index;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    aios_probes::run_with_store(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     aios_database::attach_store_connected().await?;
     let report = rebuild_reverse_index().await?;
     println!("{}", serde_json::to_string_pretty(&report)?);

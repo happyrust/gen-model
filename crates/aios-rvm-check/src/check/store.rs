@@ -9,6 +9,7 @@
 //! 写法：`UPSERT` 运行行（同一 `run_id` 重跑覆盖）、按 `run_id` 删旧差异行再分批 `INSERT`——重跑或续跑
 //! 没落进去的单元（中途断了、当时库连不上）按库里已有的 `run_id` 补上。
 
+use aios_surreal_compat::{TakeSerde, is_missing_table_error, to_value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -201,38 +202,50 @@ pub struct ElementRow {
     /// 记录 id 的键（库里是 `rvm_check_element:⟨键⟩`）：由 refno 得出，见模块文档的表。查询应答里叫 `key`。
     pub id: String,
     /// 构件自己的 refno（`a/b`）；派生件是属主的。没解出来就没有这一格。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub refno: Option<String>,
     /// refno 解出来没有。假的那些行键里不含 refno，按 `unit_refno` / `name` 找。
     pub refno_resolved: bool,
     /// 派生件：没有自己的库记录（隐式管身一类），记在属主的 refno 名下。
     pub derived: bool,
     /// `implied_tube` / `hang_axis_tube` / `container_tubes` / `container_record`。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_kind: Option<String>,
     /// 派生件在属主名下的序号（管号、容器组里的记录号；整组为 0）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub derived_ordinal: Option<usize>,
     /// 隐式管身两端的构件 refno（上游 / 下游）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tube_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tube_to: Option<String>,
     /// 同一次比对里按 refno 得出的键已经被另一件占了（基准里按名字解出的 refno 与某个生成件相同），
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub key_shared: Option<bool>,
     /// 库号。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dbnum: Option<u32>,
     pub noun: String,
     /// 构件在 RVM 里的显示名。
     pub name: String,
     /// 配对用的主键；配上的件才有。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pair_key: Option<String>,
     /// 所在的核对单元（`a/b`）：按 ZONE 跑是那个 ZONE / 兜底单元，整根跑是 SITE / APPLDW。
     pub unit_refno: String,
     /// `zone` / `fallback` / `root`；页面单根落不进 WORLD 下任何一棵树时是 `node`。
     pub unit_kind: String,
     /// 所在的上级根（SITE / APPLDW）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root_refno: Option<String>,
     /// 这一行是只核对单元里一块时写的：`node`（只比那个节点自己）/ `subtree`，以及那个节点的 refno。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub scope_refno: Option<String>,
     /// 写下这一行的那次运行（`rvm_check_run.run_id`）与它的批次。
     pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<String>,
     /// `page` / `batch`。
     pub source: String,
@@ -241,21 +254,29 @@ pub struct ElementRow {
     /// 这一档算不算通过（包围盒在容差档内；只画中心线的不进判据，也算）。
     pub passed: bool,
     /// 两侧图元种类是否同一套；没配上的件没有。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub kind_match: Option<bool>,
     /// `ok` / `info` / `warning` / `error`。
     pub severity: String,
     /// 逐轴 |生成 − 基准| 的最大值（mm）。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_axis_delta_mm: Option<f64>,
     /// `reference_artifact` / `film` 两档才有：滤掉断开薄片 / 贴体薄膜之后的差。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub significant_max_axis_delta_mm: Option<f64>,
     pub baseline_kinds: Vec<String>,
     pub generated_kinds: Vec<String>,
     /// 两侧的包围盒 `[xmin, ymin, zmin, xmax, ymax, zmax]`（mm），在 `aabb_frame` 那一帧里
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_aabb: Option<[f64; 6]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub generated_aabb: Option<[f64; 6]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub aabb_frame: Option<String>,
     /// 有问题时的原因种类与带数值的说明，与 `rvm_check_mismatch` 里这一件的那一行相同。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub finished_at: String,
     pub finished_unix_ms: i64,
@@ -630,18 +651,18 @@ pub fn build_rows(facts: &RunFacts) -> (RunRow, Vec<MismatchRow>) {
 /// 落一次比对：运行行 `UPSERT`，差异行先按 `run_id` 删旧再分批插。
 pub async fn persist_on(db: &Surreal<Any>, run: &RunRow, rows: &[MismatchRow]) -> Result<()> {
     db.query(format!(
-        "UPSERT type::thing('{RUN_TABLE}', $run_id) CONTENT $run; \
+        "UPSERT type::record('{RUN_TABLE}', $run_id) CONTENT $run; \
          DELETE {MISMATCH_TABLE} WHERE run_id = $run_id;"
     ))
     .bind(("run_id", run.run_id.clone()))
-    .bind(("run", run.clone()))
+    .bind(("run", to_value(run)?))
     .await
     .with_context(|| format!("写 {RUN_TABLE} {}", run.run_id))?
     .check()
     .with_context(|| format!("写 {RUN_TABLE} {} 的语句", run.run_id))?;
     for chunk in rows.chunks(INSERT_CHUNK) {
         db.query(format!("INSERT INTO {MISMATCH_TABLE} $rows;"))
-            .bind(("rows", chunk.to_vec()))
+            .bind(("rows", to_value(&chunk)?))
             .await
             .with_context(|| format!("写 {MISMATCH_TABLE} {}", run.run_id))?
             .check()
@@ -779,8 +800,8 @@ async fn newer_run_on(db: &Surreal<Any>, target: &ElementTarget, finished_unix_m
         .bind(("root", root))
         .bind(("ms", finished_unix_ms))
         .bind(("compared", COMPARED_STATUSES.to_vec())).await.context("查这个单元有没有更晚的运行")?.check()?;
-    let unit: Vec<String> = response.take(0).context("读更晚的运行")?;
-    let root: Vec<String> = response.take(1).context("读更晚的整根运行")?;
+    let unit: Vec<String> = response.take_serde(0).context("读更晚的运行")?;
+    let root: Vec<String> = response.take_serde(1).context("读更晚的整根运行")?;
     Ok(unit.into_iter().chain(root).next())
 }
 
@@ -1010,14 +1031,14 @@ async fn persist_elements_on(
         let keys: Vec<String> = chunk.iter().map(|row| row.id.clone()).collect();
         db.query(format!(
             "BEGIN TRANSACTION; \
-             LET $ids = $keys.map(|$key| type::thing('{ELEMENT_TABLE}', $key)); \
+             LET $ids = $keys.map(|$key| type::record('{ELEMENT_TABLE}', $key)); \
              DELETE $ids WHERE finished_unix_ms <= $ms RETURN NONE; \
              INSERT IGNORE INTO {ELEMENT_TABLE} $rows RETURN NONE; \
              COMMIT TRANSACTION;"
         ))
         .bind(("keys", keys))
         .bind(("ms", finished_unix_ms))
-        .bind(("rows", chunk))
+        .bind(("rows", to_value(&chunk)?))
         .await
         .with_context(|| format!("写 {ELEMENT_TABLE} {run_id}"))?
         .check()
@@ -1047,7 +1068,7 @@ async fn persist_elements_on(
         .check()
         .with_context(|| format!("清 {ELEMENT_TABLE} 的陈旧行 {run_id} 的语句"))?;
     let stale: Option<usize> = response
-        .take(2)
+        .take_serde(2)
         .with_context(|| format!("读 {ELEMENT_TABLE} 清掉的行数 {run_id}"))?;
     Ok((written, stale.unwrap_or(0)))
 }
@@ -1067,7 +1088,7 @@ fn persist_timeout(element_rows: usize) -> Duration {
 fn ensure_store_reachable() -> Result<()> {
     anyhow::ensure!(
         crate::host::host().store_is_durable(),
-        "store_mode 是 mem（进程内嵌库），库只在服务进程里，这里连不上；以 AIOS_STORE_MODE=rocksdb 指到真在跑的 SurrealDB 再跑"
+        "store_mode 是 mem，命令行无法访问服务进程内的库。请配置独立的 SurrealDB 4.0.2 实例，设置 AIOS_STORE_MODE=surrealkv 后重试"
     );
     Ok(())
 }
@@ -1104,10 +1125,10 @@ async fn connect_store_read_only() -> Result<()> {
 }
 
 pub async fn stored_run_ids_on(db: &Surreal<Any>, batch_id: &str) -> Result<HashSet<String>> {
-    let mut response = db
+    let response = db
         .query(format!("SELECT VALUE run_id FROM {RUN_TABLE} WHERE batch_id = $batch_id;"))
-        .bind(("batch_id", batch_id.to_string())).await.context("查这一批已入库的 run_id")?.check()?;
-    let ids: Vec<String> = response.take(0).context("读这一批已入库的 run_id")?;
+        .bind(("batch_id", batch_id.to_string())).await.context("查这一批已入库的 run_id")?;
+    let ids: Vec<String> = read_rows(response).context("读这一批已入库的 run_id")?;
     Ok(ids.into_iter().collect())
 }
 
@@ -1394,6 +1415,15 @@ fn run_where(filter: &RunFilter) -> (String, Vec<(&'static str, Value)>) {
     ])
 }
 
+/// 首次入库前只读查询保持空结果，不给只读连接建表，也不吞掉语句或解码错误。
+fn read_rows<T: serde::de::DeserializeOwned>(results: surrealdb::IndexedResults) -> Result<Vec<T>> {
+    match results.check() {
+        Ok(mut response) => Ok(response.take_serde(0)?),
+        Err(error) if is_missing_table_error(&error) => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// 最近的比对运行，`finished_unix_ms` 倒序。
 pub async fn list_runs_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Vec<Value>> {
     let (clause, binds) = run_where(filter);
@@ -1404,10 +1434,7 @@ pub async fn list_runs_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Vec<V
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("查 rvm_check_run")?.check()?;
-    response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_run 行")
+    read_rows(query.await?).context("查 rvm_check_run")
 }
 
 /// 差异行，按 `run_id`、`seq` 排。
@@ -1421,10 +1448,7 @@ pub async fn list_mismatches_on(db: &Surreal<Any>, filter: &MismatchFilter) -> R
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("查 rvm_check_mismatch")?.check()?;
-    response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_mismatch 行")
+    read_rows(query.await?).context("查 rvm_check_mismatch")
 }
 
 /// 按原因种类汇总：`[{reason_kind, category, severity, n}]`，多的在前。
@@ -1437,8 +1461,7 @@ pub async fn reason_summary_on(db: &Surreal<Any>, filter: &MismatchFilter) -> Re
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("汇总 rvm_check_mismatch")?.check()?;
-    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_mismatch 汇总")?;
+    let mut rows: Vec<Value> = read_rows(query.await?).context("汇总 rvm_check_mismatch")?;
     rows.sort_by(|a, b| {
         b.get("n")
             .and_then(Value::as_u64)
@@ -1522,8 +1545,7 @@ pub async fn list_elements_on(db: &Surreal<Any>, filter: &ElementFilter) -> Resu
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("查 rvm_check_element")?.check()?;
-    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_element 行")?;
+    let mut rows: Vec<Value> = read_rows(query.await?).context("查 rvm_check_element")?;
     let more = rows.len() > limit;
     rows.truncate(limit);
     Ok((rows, more))
@@ -1617,12 +1639,7 @@ pub async fn element_grades_on(db: &Surreal<Any>, filter: &ElementFilter) -> Res
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("汇总 rvm_check_element")?.check()?;
-    let tallies: Vec<GradeTally> = response
-        .take::<Vec<Value>>(0)
-        .context("读 rvm_check_element 汇总")?
-        .into_iter()
-        .map(serde_json::from_value).collect::<std::result::Result<_, _>>().context("rvm_check_element 的汇总行读不成计数")?;
+    let tallies: Vec<GradeTally> = read_rows(query.await?).context("汇总 rvm_check_element")?;
     let mut total = GradeSum::default();
     let mut units: BTreeMap<(String, String), (Option<String>, GradeSum)> = BTreeMap::new();
     for tally in &tallies {
@@ -1729,8 +1746,7 @@ pub async fn rollup_on(db: &Surreal<Any>, filter: &RunFilter) -> Result<Value> {
     for (name, value) in binds {
         query = query.bind((name, value));
     }
-    let mut response = query.await.context("汇总 rvm_check_run")?.check()?;
-    let mut rows = response.take::<Vec<Value>>(0).context("读 rvm_check_run 汇总")?;
+    let mut rows: Vec<Value> = read_rows(query.await?).context("汇总 rvm_check_run")?;
     let truncated = rows.len() > ROLLUP_SCAN_LIMIT;
     rows.truncate(ROLLUP_SCAN_LIMIT);
     let scanned = rows.len();
@@ -2538,6 +2554,7 @@ mod tests {
     async fn queries_on_a_store_without_the_tables_come_back_empty() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("rvm_check_store").use_db("no-tables").await.unwrap();
+        assert!(stored_run_ids_on(&db, "first").await.unwrap().is_empty());
         for query in [
             Query::Runs(RunFilter::default()),
             Query::Rollup(RunFilter::default()),
@@ -2734,8 +2751,8 @@ mod tests {
                 triple("9_1:TUBI:2", "chord", "5/1"),
             ]
         );
-        let mut response = db.query("SELECT * OMIT id FROM type::thing('rvm_check_element', '7_2');").await.unwrap();
-        let by_id: Vec<Value> = response.take(0).unwrap();
+        let mut response = db.query("SELECT * OMIT id FROM type::record('rvm_check_element', '7_2');").await.unwrap();
+        let by_id: Vec<Value> = response.take_serde(0).unwrap();
         assert_eq!(by_id.len(), 1);
         assert_eq!(by_id[0]["refno"], "7/2");
         assert_eq!(by_id[0]["reason"], "/B 超差");

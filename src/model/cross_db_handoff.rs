@@ -6,6 +6,7 @@
 //! 任务，名单随行（[`DiscoveredBatch::regen_roots`]），目标会话 = 那个库的文件最新，`model_start_sesno` 也取它——
 //! [`DiscoveredBatch::regen_roots`]: crate::runtime_exec::batch_scheduler::DiscoveredBatch::regen_roots
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
@@ -105,7 +106,7 @@ pub(crate) async fn record_pending_handoff_on(
     let context = format!("upsert pending handoff for target dbnum {target_dbnum}");
     let rows = crate::surreal_retry::retry_surreal_write_operation(&context, || async {
         let mut response = db.query(&sql).await?.check()?;
-        let rows: Vec<PendingHandoffRow> = response.take(0)?;
+        let rows: Vec<PendingHandoffRow> = response.take_serde(0)?;
         Ok::<_, surrealdb::Error>(rows)
     })
     .await?;
@@ -129,7 +130,7 @@ pub(crate) async fn load_pending_on(
             format!("load pending handoff statement for target dbnum {target_dbnum}")
         })?;
     let rows: Vec<PendingHandoffRow> = response
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("decode pending handoff row for dbnum {target_dbnum}"))?;
     Ok(rows
         .into_iter()
@@ -150,7 +151,7 @@ pub(crate) async fn list_pending_on(db: &Surreal<Any>) -> anyhow::Result<Vec<Pen
         .check()
         .context("list pending cross-db handoffs statement")?;
     let rows: Vec<PendingHandoffRow> = response
-        .take(0)
+        .take_serde(0)
         .context("decode pending cross-db handoffs")?;
     Ok(rows
         .into_iter()

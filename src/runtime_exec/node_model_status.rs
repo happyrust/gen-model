@@ -1435,6 +1435,7 @@ mod tests {
     async fn uninitialized_durable_library_hydrates_persisted_unit_sesno_after_restart() {
         let db = surrealdb::engine::any::connect("mem://").await.expect("mem db");
         db.use_ns("test").use_db("test").await.expect("use ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let unit = refno(101);
         let packed = crate::model::memory_store::packed_refno(unit);
         db.query(format!(
@@ -1471,6 +1472,7 @@ mod tests {
     async fn hydrate_durable_unit_facts_takes_conservative_sesno_when_nested_child_is_newer() {
         let db = surrealdb::engine::any::connect("mem://").await.expect("mem db");
         db.use_ns("test").use_db("nested_unit_sesno").await.expect("use ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let outer = refno(100);
         let inner = refno(200);
         let p_outer = crate::model::memory_store::packed_refno(outer);

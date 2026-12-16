@@ -2005,7 +2005,7 @@ fn subtree_children_sql_uses_inst_relate_in_and_pe_owner() {
     let sql = harness::build_subtree_children_sql(&["24384_24776".to_string()]);
     assert!(sql.contains("SELECT VALUE record::id(in) FROM inst_relate WHERE anc CONTAINSANY"), "{sql}");
     assert!(!sql.contains("record::id(out)"), "{sql}");
-    assert!(sql.contains("type::thing('pe', '24384_24776')<-pe_owner"), "{sql}");
+    assert!(sql.contains("type::record('pe', '24384_24776')<-pe_owner"), "{sql}");
     assert_eq!(harness::normalize_pe_member_id("pe:24384/24777"), Some("24384_24777".to_string()));
     assert_eq!(harness::normalize_pe_member_id("deadbeef_bad"), None);
 }

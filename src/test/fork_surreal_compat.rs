@@ -1,16 +1,12 @@
-//! fork-surreal-compat-suite（ADR-017 / 开发方案 T0.1）。
-//! 暂存与写回把「嵌入式 mem 引擎」当作 fork 服务器（rocksdb 后端）的行为等价物：
-//! 生成读窗口新态走暂存库，写回时按语句日志对持久层重放。这个等价假设必须被
-//!   project_hd 对 `fn::room_code` 的重放矫正 + `retire_dbnum_event` + 索引）；
-//! - fn:: 覆盖顺序（`fn::room_code` hd/hh 两版、`fn::room_num_of` 排序键语义）；
-//! - `ast_payload` 兼容（fork 侧连接与生产完全同款：`Config::default().ast_payload()`）；
-//! - `INSERT RELATION` 撞 id 行为（ADR-010 D13：fork 服务器静默保留旧行）;
-//! 双跑侧基建：`bin/surreal.exe`（fork 2.1.4，gitignore 的机器本地文件）+ 一次性
-//! rocksdb 临时目录，每个用例自带服务器、互不共享全局连接（刻意不用 `SUL_DB`，
+//! 验证 4.0.2 的嵌入式 mem 与独立 SurrealKV 实例的业务语义。
+//! AIOS_SURREAL_EXE 指定本机 4.0.2。AIOS_COMPAT_REQUIRE=1 禁止缺失时跳过。
+//! 外部测试实例仅在显式设置 AIOS_COMPAT_WS 和认证环境变量时使用。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use tempfile::TempDir;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -29,25 +25,19 @@ async fn mem_db(db: &str) -> Surreal<Any> {
     handle
 }
 
-/// 一次性 fork 服务器：rocksdb 后端落在临时目录，进程随守卫销毁，目录尽力清扫。
-struct SpawnedFork {
+/// 只在本用例专用的全新临时目录中启动数据库。
+struct SpawnedServer {
     child: Child,
-    dir: PathBuf,
+    _dir: TempDir,
     ws_url: String,
-    preserve_dir: bool,
+    user: String,
+    pass: String,
 }
 
-impl SpawnedFork {
-}
-
-impl Drop for SpawnedFork {
+impl Drop for SpawnedServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        // Windows 上 rocksdb 句柄释放可能滞后于 kill，清不掉就留给系统临时目录。
-        if !self.preserve_dir {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
     }
 }
 
@@ -61,103 +51,84 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// 起一台一次性 fork 服务器（rocksdb 后端）。二进制缺失时返回 `None`（软跳过）。
-fn spawn_fork_server(case: &str) -> Option<SpawnedFork> {
-    let dir = std::env::temp_dir().join(format!("aios-compat-{}-{}-{}", std::process::id(), case, free_port()));
-    spawn_fork_server_in(case, dir)
-}
-
-fn fork_executable() -> PathBuf {
-    std::env::var_os("AIOS_SURREAL_EXE")
+fn spawn_server(case: &str) -> Option<SpawnedServer> {
+    let exe = std::env::var_os("AIOS_SURREAL_EXE")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin/surreal.exe"))
-}
-
-fn spawn_fork_server_in(case: &str, dir: PathBuf) -> Option<SpawnedFork> {
-    spawn_fork_server_at(case, dir, free_port())
-}
-
-fn spawn_fork_server_at(case: &str, dir: PathBuf, port: u16) -> Option<SpawnedFork> {
-    let exe = fork_executable();
-    if !exe.exists() {
-        if compat_require() {
-            panic!("AIOS_COMPAT_REQUIRE=1 但缺少 {}", exe.display());
-        }
-        eprintln!("[compat] skip {case}: 缺 {}（可用 AIOS_SURREAL_EXE 指定 fork 2.1.4）", exe.display());
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin/surreal.exe"));
+    if !exe.is_file() {
+        assert!(!compat_require(), "AIOS_COMPAT_REQUIRE=1 但缺少 {}", exe.display());
+        eprintln!("[compat] skip {case}: 请用 AIOS_SURREAL_EXE 指定 4.0.2");
         return None;
     }
-    std::fs::create_dir_all(&dir).expect("create compat temp dir");
+    let exe = exe.canonicalize().expect("resolve surreal binary");
+    let version = Command::new(&exe).arg("version").output().expect("surreal version");
+    let text = String::from_utf8_lossy(&version.stdout);
+    let release = text.split_whitespace().next()
+        .and_then(|token| token.trim_start_matches("surrealdb-").split('+').next());
+    if !version.status.success() || release != Some("4.0.2") {
+        assert!(!compat_require(), "期望 SurrealDB 4.0.2，实际为 {text}");
+        eprintln!("[compat] skip {case}: 未找到 4.0.2");
+        return None;
+    }
+    let dir = tempfile::Builder::new().prefix("aios-compat-").tempdir().unwrap();
+    let port = free_port();
+    let address = format!("{}:{port}", std::net::Ipv4Addr::LOCALHOST);
+    let user = format!("fixture_{port}");
+    let pass = surrealdb::types::Uuid::new_v4().to_string();
     let child = Command::new(&exe)
-        .args(["start", "--user", "root", "--pass", "root", "--bind", &format!("127.0.0.1:{port}"), "rocksdb:compat-db",])
-        .current_dir(&dir).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("spawn bin/surreal.exe");
-    let spawned = SpawnedFork {
-        child,
-        dir,
-        ws_url: format!("ws://127.0.0.1:{port}"),
-        preserve_dir: false,
+        .args(["start", "--bind", &address, "surrealkv://compat-db"])
+        .env("SURREAL_USER", &user)
+        .env("SURREAL_PASS", &pass)
+        .current_dir(dir.path()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().expect("spawn SurrealDB 4.0.2");
+    let mut spawned = SpawnedServer {
+        child, _dir: dir, ws_url: format!("ws://{address}"), user, pass,
     };
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if TcpStream::connect_timeout(
-            &format!("127.0.0.1:{port}").parse().unwrap(),
-            Duration::from_millis(200),
-        )
-        .is_ok()
-        {
+        assert!(spawned.child.try_wait().unwrap().is_none(), "{case} 服务端提前退出");
+        if TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_millis(200)).is_ok() {
             return Some(spawned);
         }
-        if Instant::now() > deadline {
-            if compat_require() {
-                panic!("AIOS_COMPAT_REQUIRE=1 但 fork 服务器 20s 内未就绪（port {port}）");
-            }
-            eprintln!("[compat] skip {case}: fork 服务器 20s 内未就绪");
-            return None;
-        }
+        assert!(Instant::now() < deadline, "{case} 服务端未就绪");
         std::thread::sleep(Duration::from_millis(100));
     }
 }
 
-async fn connect_fork(ws_url: &str, db: &str) -> Surreal<Any> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let handle = loop {
-        match connect((ws_url.to_string(), Config::default().ast_payload())).await {
-            Ok(h) => break h,
-            Err(error) => {
-                if Instant::now() > deadline {
-                    panic!("connect fork {ws_url}: {error}");
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    };
-    handle
-        .signin(Root { username: "root", password: "root", }).await.expect("fork signin root");
-    handle.use_ns("compat").use_db(db).await.expect("fork use_ns/use_db");
+async fn connect_server(ws_url: &str, db: &str, username: String, password: String) -> Surreal<Any> {
+    let handle = connect((ws_url.to_string(), Config::default().ast_payload()))
+        .await.expect("connect to test server");
+    aios_core::ensure_surreal_version(&handle).await.expect("SurrealDB 4.0.2");
+    handle.signin(Root { username, password }).await.expect("signin");
+    handle.use_ns("compat").use_db(db).await.expect("select test database");
     handle
 }
 
-enum ForkGuard {
-    Spawned(#[allow(dead_code)] SpawnedFork),
+enum ServerGuard {
+    Spawned(#[allow(dead_code)] SpawnedServer),
     External,
 }
 
-/// 双跑基建：mem 句柄 + fork 句柄。`AIOS_COMPAT_WS` 指向已运行的服务器时
+/// 双跑基建：mem 句柄 + server 句柄。`AIOS_COMPAT_WS` 指向已运行的服务器时
 /// 直接连它（人工排查用），否则自起一次性服务器；基建缺失时 `None`（软跳过）。
-async fn dual_dbs(case: &str) -> Option<(Surreal<Any>, Surreal<Any>, ForkGuard)> {
+async fn dual_dbs(case: &str) -> Option<(Surreal<Any>, Surreal<Any>, ServerGuard)> {
     if let Ok(url) = std::env::var("AIOS_COMPAT_WS") {
         let mem = mem_db(case).await;
-        let fork = connect_fork(&url, case).await;
-        return Some((mem, fork, ForkGuard::External));
+        let server = connect_server(
+            &url, case,
+            std::env::var("SURREAL_USER").expect("SURREAL_USER"),
+            std::env::var("SURREAL_PASS").expect("SURREAL_PASS"),
+        ).await;
+        return Some((mem, server, ServerGuard::External));
     }
-    let server = spawn_fork_server(case)?;
+    let instance = spawn_server(case)?;
     let mem = mem_db(case).await;
-    let fork = connect_fork(&server.ws_url, case).await;
-    Some((mem, fork, ForkGuard::Spawned(server)))
+    let server = connect_server(&instance.ws_url, case, instance.user.clone(), instance.pass.clone()).await;
+    Some((mem, server, ServerGuard::Spawned(instance)))
 }
 
 /// 把一次 `query()` 调用的每条语句结果规范化成 `Ok(JSON 文本)` / `Err(错误文本)`。
-/// 渲染（字符串不带引号、record id 不带 ⟨⟩ 转义），字符串 `"pe:x"` 和记录 id
-/// `pe:x` 会打成同一串，对拍会假相等。serde 序列化走 core 的结构化表示，
+/// 保留原生枚举标签，避免把字符串 `"pe:x"` 和记录 id `pe:x` 误判为相同。
 async fn exec_capture(db: &Surreal<Any>, sql: &str) -> Vec<Result<String, String>> {
     match db.query(sql).await {
         Err(error) => vec![Err(format!("transport: {error}"))],
@@ -169,7 +140,7 @@ async fn exec_capture(db: &Surreal<Any>, sql: &str) -> Vec<Result<String, String
                 if let Some(error) = errors.remove(&index) {
                     out.push(Err(error.to_string()));
                 } else {
-                    match response.take::<surrealdb::Value>(index) {
+                    match response.take::<surrealdb::types::Value>(index) {
                         Ok(value) => out.push(Ok(serde_json::to_string(&value)
                             .unwrap_or_else(|e| format!("<serialize error: {e}>")))),
                         Err(error) => out.push(Err(format!("take: {error}"))),
@@ -181,73 +152,63 @@ async fn exec_capture(db: &Surreal<Any>, sql: &str) -> Vec<Result<String, String
     }
 }
 
-async fn assert_dual_same(case: &str, mem: &Surreal<Any>, fork: &Surreal<Any>, scripts: &[&str]) {
+async fn assert_dual_same(case: &str, mem: &Surreal<Any>, server: &Surreal<Any>, scripts: &[&str]) {
     for (step, sql) in scripts.iter().enumerate() {
         let mem_out = exec_capture(mem, sql).await;
-        let fork_out = exec_capture(fork, sql).await;
+        let server_out = exec_capture(server, sql).await;
+        assert!(!mem_out.is_empty(), "[{case}] 第 {step} 步没有执行任何语句");
+        // 重复键、取消与回滚步骤允许返回错误。其余语句必须成功。
+        if !matches!((case, step), ("transactions", 1 | 3 | 5) | ("insert_collision", 2 | 5)) {
+            for result in &mem_out {
+                if let Err(error) = result {
+                    panic!("[{case}] 第 {step} 步执行失败: {error}\n{sql}");
+                }
+            }
+        }
         assert_eq!(
-            mem_out, fork_out,
-            "[{case}] 第 {step} 步 mem 与 fork 行为不一致\nsql:\n{sql}\nmem : {mem_out:#?}\nfork: {fork_out:#?}"
+            mem_out, server_out,
+            "[{case}] 第 {step} 步 mem 与 server 行为不一致\nsql:\n{sql}\nmem : {mem_out:#?}\nfork: {server_out:#?}"
         );
     }
 }
 
-/// 暂存库建库初始化（T0.3）＝生产启动序列减去 update_dbnum_event（F4：该事件
-/// `staging::lifecycle::init_staging_schema`——本套件排练的就是生产那个函数。
+/// 与正式服务共用同一组表、索引与函数。
 async fn replay_startup_defines(db: &Surreal<Any>) -> anyhow::Result<()> {
     crate::runtime_exec::table_parity::init_schema_on(db).await
 }
 
 async fn info_for_db(db: &Surreal<Any>) -> String {
     let mut response = db.query("INFO FOR DB").await.expect("INFO FOR DB");
-    let value: surrealdb::Value = response.take(0).expect("take info");
-    value.to_string()
+    let value: surrealdb::types::Value = response.take(0).expect("take info");
+    surrealdb::types::ToSql::to_sql(&value)
 }
 
 // ───────────────────────── mem-only：暂存介质自身的行为 ─────────────────────────
 
-/// kv-mem 打通的最小证明：`⟨⟩` 形制与数组形制的 record id 在 mem 引擎上
+/// 验证带转义的记录键与数组键经过 mem 读写后仍为原生 RecordId。
 #[tokio::test(flavor = "multi_thread")]
 async fn mem_engine_round_trips_record_id_shapes() {
     let mem = mem_db("record_id_shapes").await;
-    let out = exec_capture(
-        &mem,
-        r#"CREATE pe:⟨4000000001_10⟩ SET noun = 'PIPE', name = 'p1';"#,
-    )
-    .await;
-    assert_eq!(out.len(), 1, "{out:?}");
-    let created = out[0].as_ref().expect("create bracket id");
-    assert!(
-        created.contains(r#""Thing":{"tb":"pe","id":{"String":"4000000001_10"}}"#),
-        "⟨⟩ 形制 id 应作为 Thing(tb=pe, String id) 往返: {created}"
-    );
-    let out = exec_capture(
-        &mem,
-        r#"CREATE pe:['4000000001_10', 5] SET noun = 'PIPE_H';"#,
-    )
-    .await;
-    assert!(out[0].is_ok(), "数组形制 id 应能创建: {out:?}");
-    let out = exec_capture(&mem, "SELECT VALUE id FROM pe ORDER BY id;").await;
-    let ids = out[0].as_ref().expect("select ids");
-    assert!(
-        ids.contains(r#"{"Thing":{"tb":"pe","id":{"String":"4000000001_10"}}}"#),
-        "⟨⟩ 形制应在场: {ids}"
-    );
-    assert!(
-        ids.contains(r#""id":{"Array":[{"Strand":"4000000001_10"},{"Number":{"Int":5}}]}"#),
-        "数组形制应在场且元素类型保真: {ids}"
-    );
-    let out = exec_capture(&mem, "RETURN record::id(pe:⟨4000000001_10⟩);").await;
-    assert_eq!(
-        out[0].as_deref(),
-        Ok(r#"{"Strand":"4000000001_10"}"#),
-        "record::id 应还原裸 id 文本"
-    );
+    use surrealdb::types::{RecordId, RecordIdKey, Value};
+    let mut response = mem.query(
+        "CREATE pe:⟨4000000001_10⟩ SET noun = 'PIPE', name = 'p1' RETURN VALUE id;
+         CREATE pe:['4000000001_10', 5] SET noun = 'PIPE_H' RETURN VALUE id;
+         SELECT VALUE id FROM pe ORDER BY id;
+         RETURN record::id(pe:⟨4000000001_10⟩);"
+    ).await.unwrap().check().unwrap();
+    let scalar = RecordId::new("pe", "4000000001_10");
+    let compound = RecordId::new("pe", RecordIdKey::Array(vec![
+        Value::String("4000000001_10".into()), Value::Number(surrealdb::types::Number::Int(5)),
+    ].into()));
+    assert_eq!(response.take::<Vec<RecordId>>(0).unwrap(), vec![scalar.clone()]);
+    assert_eq!(response.take::<Vec<RecordId>>(1).unwrap(), vec![compound.clone()]);
+    let ids: Vec<RecordId> = response.take(2).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&scalar) && ids.contains(&compound));
+    assert_eq!(response.take::<Option<String>>(3).unwrap().unwrap(), "4000000001_10");
 }
 
-/// 暂存库初始化排练：生产启动序列的 DEFINE 全套在一个全新 mem 库上重放后，
-/// 关键 fn:: / 索引在场，且 project_hd 下 `fn::room_code` 的胜者是 hd 版
-/// （如全新库上 `REMOVE FUNCTION` 不存在的函数）被静默吞掉、后续 DEFINE 照常
+/// 验证全新 mem 库的函数、索引和 project_hd 下的房间编码实现。
 #[tokio::test(flavor = "multi_thread")]
 async fn mem_startup_define_replay_applies_and_hd_room_code_wins() {
     let mem = mem_db("startup_defines").await;
@@ -276,8 +237,8 @@ async fn mem_startup_define_replay_applies_and_hd_room_code_wins() {
 
     let table_info = {
         let mut response = mem.query("INFO FOR TABLE pe").await.expect("INFO FOR TABLE");
-        let value: surrealdb::Value = response.take(0).expect("take table info");
-        value.to_string()
+        let value: surrealdb::types::Value = response.take(0).expect("take table info");
+        surrealdb::types::ToSql::to_sql(&value)
     };
     for index in ["pe_refno_index", "pe_noun_dbnum_index"] {
         assert!(table_info.contains(index), "pe 表应有索引 {index}: {table_info}");
@@ -291,8 +252,7 @@ async fn mem_startup_define_replay_applies_and_hd_room_code_wins() {
 async fn mem_room_num_of_picks_strongest_relation() {
     let mem = mem_db("room_num_of").await;
     replay_startup_defines(&mem).await.expect("replay defines");
-    let out = exec_capture(
-        &mem,
+    let mut response = mem.query(
         r#"
         CREATE elem:e1 SET noun = 'BOX';
         CREATE panel:p1 SET noun = 'PANE';
@@ -304,63 +264,52 @@ async fn mem_room_num_of_picks_strongest_relation() {
         RETURN fn::room_num_of(elem:e1);
         "#,
     )
-    .await;
-    let verdict = out.last().unwrap().as_ref().expect("room_num_of");
-    assert_eq!(
-        verdict, r#"{"Strand":"R101"}"#,
-        "inside_count 高者应胜出: {out:?}"
-    );
+    .await.unwrap().check().unwrap();
+    assert_eq!(response.take::<Option<String>>(4).unwrap().unwrap(), "R101", "inside_count 高者应胜出");
 }
 
-// ───────────────────────── 双跑：mem ↔ fork 行为对拍 ─────────────────────────
+// ───────────────────────── 双跑：mem ↔ server 行为对拍 ─────────────────────────
 
-/// ADR-010 D13 的行为在两个引擎上必须一致：`INSERT RELATION` 撞 id 静默保留旧行。
-/// 普通表 `INSERT` 撞 id 的行为也一并对拍（写回重放的语句里两类都有）。
+/// 普通插入和关系插入在重复主键时都必须保留原行。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_insert_id_collision_behavior_agrees() {
-    let Some((mem, fork, _guard)) = dual_dbs("insert_collision").await else {
+    let Some((mem, server, _guard)) = dual_dbs("insert_collision").await else {
         return;
     };
     assert_dual_same(
         "insert_collision",
         &mem,
-        &fork,
+        &server,
         &[
             "CREATE pe:a SET noun = 'ZONE'; CREATE pe:b SET noun = 'BRAN';",
             "INSERT RELATION INTO rel_t [{ id: rel_t:dup, in: pe:a, out: pe:b, tag: 'first' }];",
-            // 撞 id：D13 说 fork 服务器静默保留旧行——mem 引擎必须同款。
             "INSERT RELATION INTO rel_t [{ id: rel_t:dup, in: pe:a, out: pe:b, tag: 'second' }];",
-            "SELECT tag FROM rel_t ORDER BY id;",
+            "SELECT id, tag FROM rel_t ORDER BY id;",
             "INSERT INTO plain_t { id: plain_t:dup, v: 1 };",
             "INSERT INTO plain_t { id: plain_t:dup, v: 2 };",
-            "SELECT v FROM plain_t ORDER BY id;",
+            "SELECT id, v FROM plain_t ORDER BY id;",
         ],
     )
     .await;
+    for db in [&mem, &server] {
+        let tags: Vec<String> = sorted_values(db, "SELECT VALUE tag FROM rel_t;").await;
+        let values: Vec<i64> = sorted_values(db, "SELECT VALUE v FROM plain_t;").await;
+        assert_eq!(tags, ["first"]);
+        assert_eq!(values, [1]);
+    }
 }
 
-async fn owner_block(db: &Surreal<Any>, owner: &str) -> Vec<String> {
-    let mut response = db
-        .query(format!("SELECT VALUE id FROM {owner}<-pe_owner ORDER BY id"))
-        .await.expect("读 owner 块传输").check().expect("读 owner 块");
-    let mut ids = response
-        .take::<Vec<surrealdb::sql::Thing>>(0)
-        .expect("解码边 id")
-        .into_iter()
-        .map(|thing| thing.to_string())
-        .collect::<Vec<_>>();
-    ids.sort();
-    ids
+async fn owner_block(db: &Surreal<Any>, owner: &str) -> Vec<surrealdb::types::RecordId> {
+    db.query(format!("SELECT VALUE id FROM {owner}<-pe_owner ORDER BY id"))
+        .await.expect("读 owner 块传输").check().expect("读 owner 块")
+        .take(0).expect("解码边 id")
 }
 
-/// `DELETE pe_owner:[owner, NONE]..=[owner, ..]` 要正好圈住这一个 owner 的全部槽位。
-/// `..` 排在所有槽位号之上），而生产写回落在 rocksdb 后端的 fork 服务器上、
-/// 暂存与本仓全部回归跑在 mem 引擎上——两边值序但凡有出入，失败形态是静默把
-/// 语句一律由生产渲染函数 [`render_pe_owner_replace`] 现渲染，不在这里抄一份字面量：
+/// 生产写回的范围删除只应清除指定 owner 的槽位，不能影响相邻 owner。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_pe_owner_owner_range_delete_agrees() {
     use crate::model_domain::cata_closure::render_pe_owner_replace;
-    let Some((mem, fork, _guard)) = dual_dbs("pe_owner_range").await else {
+    let Some((mem, server, _guard)) = dual_dbs("pe_owner_range").await else {
         return;
     };
     let owner_a = RefU64((16189u64 << 32) | 0);
@@ -382,7 +331,7 @@ async fn dual_pe_owner_owner_range_delete_agrees() {
     assert_dual_same(
         "pe_owner_range",
         &mem,
-        &fork,
+        &server,
         &[
             schema,
             &seed_a,
@@ -397,9 +346,16 @@ async fn dual_pe_owner_owner_range_delete_agrees() {
         ],
     )
     .await;
-    let survivor = format!("pe_owner:[{key_a}, 0]");
-    let b_block = vec![format!("pe_owner:[{key_b}, 0]"), format!("pe_owner:[{key_b}, 1]"),];
-    for (engine, db) in [("mem", &mem), ("fork", &fork)] {
+    use surrealdb::types::{Number, RecordId, RecordIdKey, Value};
+    let edge = |owner: RefU64, slot| {
+        RecordId::new("pe_owner", RecordIdKey::Array(vec![
+            Value::RecordId(RecordId::new("pe", owner.to_string())),
+            Value::Number(Number::Int(slot)),
+        ].into()))
+    };
+    let survivor = edge(owner_a, 0);
+    let b_block = vec![edge(owner_b, 0), edge(owner_b, 1)];
+    for (engine, db) in [("mem", &mem), ("server", &server)] {
         assert_eq!(owner_block(db, &key_a).await, vec![survivor.clone()], "[{engine}] 缩短后的尾槽必须全部删除");
         assert_eq!(owner_block(db, &key_b).await, b_block, "[{engine}] owner 前缀范围删除不能越界到相邻 owner");
     }
@@ -407,14 +363,15 @@ async fn dual_pe_owner_owner_range_delete_agrees() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_transaction_semantics_agree() {
-    let Some((mem, fork, _guard)) = dual_dbs("transactions").await else {
+    let Some((mem, server, _guard)) = dual_dbs("transactions").await else {
         return;
     };
     assert_dual_same(
         "transactions",
         &mem,
-        &fork,
+        &server,
         &[
+            "DEFINE TABLE tx_t SCHEMALESS;",
             "BEGIN; CREATE tx_t:a SET v = 1; CREATE tx_t:a SET v = 2; COMMIT;",
             "SELECT * FROM tx_t;",
             "BEGIN; CREATE tx_t:b SET v = 1; CANCEL;",
@@ -422,30 +379,35 @@ async fn dual_transaction_semantics_agree() {
             "BEGIN; CREATE tx_t:c SET v = 1; THROW 'boom'; COMMIT;",
             "SELECT * FROM tx_t;",
             "BEGIN; CREATE tx_t:d SET v = 4; UPSERT tx_t:e SET v = 5; COMMIT;",
-            "SELECT v FROM tx_t ORDER BY id;",
+            "SELECT id, v FROM tx_t ORDER BY id;",
         ],
     )
     .await;
+    for db in [&mem, &server] {
+        let values: Vec<i64> = db.query("SELECT VALUE v FROM tx_t ORDER BY v")
+            .await.unwrap().check().unwrap().take(0).unwrap();
+        assert_eq!(values, [4, 5], "重复键、取消和主动抛错均应回滚");
+    }
 }
 
-/// record id 形制与类型转换对拍：`⟨⟩`、数组 id、`type::thing`、字符串投射。
+/// record id 形制与类型转换对拍：`⟨⟩`、数组 id、`type::record`、字符串投射。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_record_id_shapes_agree() {
-    let Some((mem, fork, _guard)) = dual_dbs("record_ids").await else {
+    let Some((mem, server, _guard)) = dual_dbs("record_ids").await else {
         return;
     };
     assert_dual_same(
         "record_ids",
         &mem,
-        &fork,
+        &server,
         &[
             r#"CREATE pe:⟨4000000001_10⟩ SET noun = 'PIPE', name = 'p1';"#,
             r#"CREATE pe:['4000000001_10', 5] SET noun = 'PIPE_H';"#,
             "SELECT * FROM pe ORDER BY id;",
-            "RETURN type::thing('pe', '4000000001_10');",
+            "RETURN type::record('pe', '4000000001_10');",
             "RETURN record::id(pe:⟨4000000001_10⟩);",
             r#"RETURN <string> pe:⟨4000000001_10⟩;"#,
-            "RETURN pe:⟨4000000001_10⟩ == type::thing('pe', '4000000001_10');",
+            "RETURN pe:⟨4000000001_10⟩ == type::record('pe', '4000000001_10');",
         ],
     )
     .await;
@@ -454,13 +416,13 @@ async fn dual_record_id_shapes_agree() {
 /// 生成产物（inst_geo.pts 等）就是这类形态。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_schemaless_bare_objects_agree() {
-    let Some((mem, fork, _guard)) = dual_dbs("bare_objects").await else {
+    let Some((mem, server, _guard)) = dual_dbs("bare_objects").await else {
         return;
     };
     assert_dual_same(
         "bare_objects",
         &mem,
-        &fork,
+        &server,
         &[
             "UPSERT inst_geo:x CONTENT { pts: [{ x: 1.0, y: 2.0, z: 3.0 }], meta: { hash: 'abc', n: 3 }, arr: [1, 2, 3] };",
             "SELECT * FROM inst_geo;",
@@ -474,17 +436,10 @@ async fn dual_schemaless_bare_objects_agree() {
     .await;
 }
 
-/// `inst_relate` 增加 `anc: array<int>`（RefU64 打包祖先链）与 `dbnum: int` 之后，
-/// 2.1.4 上「普通索引 + CONTAINS」这条主路线是否成立。
-/// 1. 行为对拍：数组列/标量列索引 DEFINE 合法、CONTAINS / CONTAINSANY / dbnum
-///    过滤在 mem 与 fork 上结果一致，i64::MAX 边界值往返保真；
-/// 2. 标量索引绝对断言（备选路线地板）：`dbnum = n` 的 EXPLAIN 走 `idx_ir_dbnum`；
-/// 3. 数组索引绝对断言（主路线 Go/No-Go）：`anc CONTAINS n` 的 EXPLAIN 走
-/// 与暂存建库共用的 `INST_RELATE_INDEX_SQL` 首行靠它退役 zone_refno 索引
-/// （fork 侧已实测；这里连 mem 一起钉住，防升级回归）。
+/// 验证打包祖先数组与 dbnum 的过滤结果、整数上界，以及两个索引的实际命中。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_inst_relate_anc_u64_contains_index_agrees() {
-    let Some((mem, fork, _guard)) = dual_dbs("anc_u64_index").await else {
+    let Some((mem, server, _guard)) = dual_dbs("anc_u64_index").await else {
         return;
     };
     let site = RefU64((24383u64 << 32) | 1).0;
@@ -499,15 +454,15 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
 
     // 生产形制：inst_relate 是 pe -> inst_info 的 RELATION 边表（schemaless 裸字段）。
     let schema = "DEFINE TABLE inst_relate TYPE RELATION IN pe OUT inst_info SCHEMALESS; \
-                  DEFINE INDEX IF NOT EXISTS idx_ir_anc ON TABLE inst_relate COLUMNS anc; \
+                  DEFINE INDEX IF NOT EXISTS idx_ir_anc ON TABLE inst_relate COLUMNS anc[*]; \
                   DEFINE INDEX IF NOT EXISTS idx_ir_dbnum ON TABLE inst_relate COLUMNS dbnum;";
     let seed = format!(
         "CREATE pe:a SET noun = 'BOX'; CREATE pe:b SET noun = 'BOX'; CREATE pe:c SET noun = 'BOX'; \
          CREATE inst_info:h1; CREATE inst_info:h2; CREATE inst_info:h3; \
          INSERT RELATION INTO inst_relate [\
-            {{ id: inst_relate:ra, in: pe:a, out: inst_info:h1, dbnum: 7997, anc: [{leaf_a}, {bran}, {pipe}, {zone}, {site}], aabb: {{ d: [0,0,0,1,1,1] }} }}, \
-            {{ id: inst_relate:rb, in: pe:b, out: inst_info:h2, dbnum: 7997, anc: [{leaf_b}, {bran}, {pipe}, {zone}, {site}], aabb: {{ d: [1,1,1,2,2,2] }} }}, \
-            {{ id: inst_relate:rc, in: pe:c, out: inst_info:h3, dbnum: 7999, anc: [{leaf_c}, {other_zone}, {site}], aabb: {{ d: [2,2,2,3,3,3] }} }}\
+            {{ id: inst_relate:ra, in: pe:a, out: inst_info:h1, dbnum: 7997, anc: [{leaf_a}, {bran}, {pipe}, {zone}, {site}], aabb_d: [0,0,0,1,1,1] }}, \
+            {{ id: inst_relate:rb, in: pe:b, out: inst_info:h2, dbnum: 7997, anc: [{leaf_b}, {bran}, {pipe}, {zone}, {site}], aabb_d: [1,1,1,2,2,2] }}, \
+            {{ id: inst_relate:rc, in: pe:c, out: inst_info:h3, dbnum: 7999, anc: [{leaf_c}, {other_zone}, {site}], aabb_d: [2,2,2,3,3,3] }}\
          ];"
     );
     let q_bran = format!(
@@ -528,13 +483,13 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
     );
     let seed_boundary = format!(
         "CREATE pe:bmax SET noun = 'BOX'; CREATE inst_info:hmax; \
-         INSERT RELATION INTO inst_relate [{{ id: inst_relate:rmax, in: pe:bmax, out: inst_info:hmax, dbnum: 1, anc: [{boundary}], aabb: {{ d: [0,0,0,1,1,1] }} }}];"
+         INSERT RELATION INTO inst_relate [{{ id: inst_relate:rmax, in: pe:bmax, out: inst_info:hmax, dbnum: 1, anc: [{boundary}], aabb_d: [0,0,0,1,1,1] }}];"
     );
     let q_boundary = format!("SELECT VALUE anc FROM inst_relate WHERE anc CONTAINS {boundary};");
     assert_dual_same(
         "anc_u64_index",
         &mem,
-        &fork,
+        &server,
         &[
             schema,
             &seed,
@@ -554,34 +509,37 @@ async fn dual_inst_relate_anc_u64_contains_index_agrees() {
         ],
     )
     .await;
-    for (engine, db) in [("mem", &mem), ("fork", &fork)] {
+    for (engine, db) in [("mem", &mem), ("server", &server)] {
+        for (sql, want) in [
+            (&q_bran, vec!["ra", "rb"]),
+            (&q_zone, vec!["ra", "rb"]),
+            (&q_site, vec!["ra", "rb", "rc"]),
+            (&q_site_dbnum, vec!["rc"]),
+            (&q_multi, vec!["ra", "rb", "rc"]),
+        ] {
+            let rows: Vec<String> = sorted_values(db, sql).await;
+            assert_eq!(rows, want, "[{engine}] {sql}");
+        }
+        let edge: Vec<Vec<i64>> = sorted_values(db, &q_boundary).await;
+        assert_eq!(edge, vec![vec![i64::MAX]]);
         let plan = exec_capture(db, "SELECT * FROM inst_relate WHERE dbnum = 7999 EXPLAIN;").await;
         let text = plan[0].as_ref().expect("dbnum EXPLAIN 应可执行");
         assert!(text.contains("idx_ir_dbnum"), "[{engine}] 标量等值过滤应走 idx_ir_dbnum 索引，plan: {text}");
     }
-    for (engine, db) in [("mem", &mem), ("fork", &fork)] {
+    for (engine, db) in [("mem", &mem), ("server", &server)] {
         let plan = exec_capture(db, &format!("SELECT * FROM inst_relate WHERE anc CONTAINS {bran} EXPLAIN;")).await;
         let text = plan[0].as_ref().expect("anc EXPLAIN 应可执行");
         assert!(text.contains("idx_ir_anc"), "[{engine}] anc CONTAINS 应走 idx_ir_anc 索引（主路线 Go/No-Go 判据），plan: {text}");
     }
 }
 
-/// P1 判据（层级查询优化方案 P1 写入侧）：`fn::refno_u64` / `fn::anc_u64`
-/// 在 2.1.4 上**真的定义得进、执行得对**。
-/// `DEFINE FUNCTION OVERWRITE` 或闭包（`|$a| …`）若在 2.1.4 不合法，两引擎会
-/// 再逐个执行：字符串 id / 历史数组 id 打包、owner 链上溯（NONE 与 pe:0_0
-/// （`save_instance_data` 的 INSERT RELATION）
-/// 一并钉 P3 读侧便捷层 `fn::zone_u64` / `fn::site_u64`（anc 尾部定位，
-/// 24383 族 SITE.owner→pe:0_0 哨兵被滤、链止于 SITE（无 WORL 形），24384 族
-/// `array::at` 负下标与 `%` 若在 2.1.4 不合法，同样靠在场断言防假绿。
-/// 注意两个 helper 是**位置**判定不是名词判定（免责口径见 common.surql 定义处
-/// ZONE/SITE。
+/// 验证生产 INSERT 对祖先的打包与层级定位，含缺失的 WORL 和空哨兵。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_anc_u64_functions_execute_and_agree() {
-    let Some((mem, fork, _guard)) = dual_dbs("anc_u64_fns").await else {
+    let Some((mem, server, _guard)) = dual_dbs("anc_u64_fns").await else {
         return;
     };
-    for (engine, db) in [("mem", &mem), ("fork", &fork)] {
+    for (engine, db) in [("mem", &mem), ("server", &server)] {
         replay_startup_defines(db)
             .await
             .unwrap_or_else(|e| panic!("[{engine}] 启动 DEFINE 重放失败: {e}"));
@@ -594,8 +552,7 @@ async fn dual_anc_u64_functions_execute_and_agree() {
         ] {
             assert!(
                 info.contains(function),
-                "[{engine}] 启动重放后 {function} 必须在场——define_common_functions \
-                 吞逐语句错误，缺失说明 common.surql 里该定义没被 2.1.4 接受"
+                "[{engine}] 启动重放后未发现 {function}"
             );
         }
     }
@@ -628,7 +585,7 @@ async fn dual_anc_u64_functions_execute_and_agree() {
     assert_dual_same(
         "anc_u64_fns",
         &mem,
-        &fork,
+        &server,
         &[
             seed,
             "RETURN fn::refno_u64(pe:24383_66459);",
@@ -660,7 +617,7 @@ async fn dual_anc_u64_functions_execute_and_agree() {
     );
     let site_worl = RefU64((24384u64 << 32) | 2).0;
     let zone_worl = RefU64((24384u64 << 32) | 3).0;
-    for (engine, db) in [("mem", &mem), ("fork", &fork)] {
+    for (engine, db) in [("mem", &mem), ("server", &server)] {
         let out = exec_capture(db, "RETURN fn::refno_u64(pe:24383_66459);").await;
         assert_eq!(out[0].as_deref(), Ok(packed(bran).as_str()), "[{engine}] refno_u64 打包值必须等于 RefU64 的 high<<32|low");
         let out = exec_capture(db, "RETURN fn::anc_u64(pe:24383_66459);").await;
@@ -688,21 +645,21 @@ async fn dual_anc_u64_functions_execute_and_agree() {
     }
 }
 
-/// （函数体、事件、分析器一字不差），`fn::room_num_of` 的执行结果也一致。
+/// 对比完整架构与房间编号函数的执行结果。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_startup_define_replay_info_parity() {
-    let Some((mem, fork, _guard)) = dual_dbs("define_parity").await else {
+    let Some((mem, server, _guard)) = dual_dbs("define_parity").await else {
         return;
     };
     replay_startup_defines(&mem).await.expect("mem replay");
-    replay_startup_defines(&fork).await.expect("fork replay");
+    replay_startup_defines(&server).await.expect("server replay");
     let mem_info = info_for_db(&mem).await;
-    let fork_info = info_for_db(&fork).await;
-    assert_eq!(mem_info, fork_info, "启动 DEFINE 重放后的 INFO FOR DB 应一字不差");
+    let server_info = info_for_db(&server).await;
+    assert_eq!(mem_info, server_info, "启动 DEFINE 重放后的 INFO FOR DB 应一字不差");
     assert_dual_same(
         "define_parity_exec",
         &mem,
-        &fork,
+        &server,
         &[
             r#"
             CREATE elem:e1 SET noun = 'BOX';
@@ -717,11 +674,10 @@ async fn dual_startup_define_replay_info_parity() {
     .await;
 }
 
-/// 行与软删元素行被谓词排除、区间起点重复行由调用方剔重——mem 与 fork 两引擎行为
-/// （`aabb_tree::render_pointer_scan_page`）与本用例共用同一份 SQL。
+/// 复用正式指针扫描 SQL，比较分页、历史行过滤和软删除行为。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_pointer_scan_pagination_agrees() {
-    let Some((mem, fork, _guard)) = dual_dbs("pointer_scan").await else {
+    let Some((mem, server, _guard)) = dual_dbs("pointer_scan").await else {
         return;
     };
 
@@ -734,7 +690,7 @@ async fn dual_pointer_scan_pagination_agrees() {
             seed.push_str(&format!(
                 "UPSERT pe:{id} SET noun = 'BOX', deleted = false;\n\
                  INSERT RELATION INTO inst_relate {{ id: inst_relate:{id}, in: pe:{id}, out: inst_info:{id}, \
-                 world_trans: {{ d: {{ t: 1 }} }}, aabb: {{ d: {{ mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] }} }} }};\n"
+                 world_trans_d: {{ t: 1 }}, aabb_d: {{ mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] }} }};\n"
             ));
             expected.push(id);
         }
@@ -742,20 +698,22 @@ async fn dual_pointer_scan_pagination_agrees() {
     // 版本化历史行（数组 id，fn::backup_data 遗产形制）：字段齐全也不许进扫描。
     seed.push_str(
         "INSERT RELATION INTO inst_relate { id: inst_relate:['7997_1', 5], in: pe:7997_1, out: inst_info:7997_1, \
-         world_trans: { d: { t: 1 } }, aabb: { d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } } };\n",
+         world_trans_d: { t: 1 }, aabb_d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } };\n",
     );
     // 软删元素：inst_relate 行还在（DeleteCleanup 未跑），必须被 in.deleted 谓词排除。
     seed.push_str(
         "UPSERT pe:8000_99 SET noun = 'BOX', deleted = true;\n\
          INSERT RELATION INTO inst_relate { id: inst_relate:8000_99, in: pe:8000_99, out: inst_info:8000_99, \
-         world_trans: { d: { t: 1 } }, aabb: { d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } } };\n",
+         world_trans_d: { t: 1 }, aabb_d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } };\n",
     );
     seed.push_str(
         "UPSERT pe:8000_98 SET noun = 'BOX', deleted = false;\n\
          INSERT RELATION INTO inst_relate { id: inst_relate:8000_98, in: pe:8000_98, out: inst_info:8000_98, \
-         world_trans: { d: { t: 1 } } };\n",
+         world_trans_d: { t: 1 } };\n",
     );
-    assert_dual_same("pointer_scan", &mem, &fork, &[seed.as_str()]).await;
+    for db in [&mem, &server] {
+        db.query(&seed).await.expect("写入分页样本").check().expect("分页样本全部写入");
+    }
 
     #[derive(serde::Deserialize)]
     struct WalkRow {
@@ -767,7 +725,7 @@ async fn dual_pointer_scan_pagination_agrees() {
         loop {
             let sql = crate::spatial::aabb_tree::render_pointer_scan_page(cursor.as_deref(), page);
             let mut response = db.query(&sql).await.expect("scan page").check().expect("scan page ok");
-            let rows: Vec<WalkRow> = response.take(0).expect("decode scan page");
+            let rows: Vec<WalkRow> = response.take_serde(0).expect("decode scan page");
             let fetched = rows.len();
             let mut last = None;
             for row in rows {
@@ -786,7 +744,7 @@ async fn dual_pointer_scan_pagination_agrees() {
     }
 
     let mem_ids = walk(&mem, 7).await;
-    let fork_ids = walk(&fork, 7).await;
+    let fork_ids = walk(&server, 7).await;
     assert_eq!(mem_ids, fork_ids, "两引擎分页轨迹必须一致");
     let mut unique = mem_ids.clone();
     unique.sort();
@@ -802,20 +760,11 @@ async fn dual_pointer_scan_pagination_agrees() {
     assert_eq!(single, want, "单页与多页扫描必须同集合");
 }
 
-// ───────── 双跑：元素数据行「批量先删后插」要用到的四种语句形状（rocksdb 批量写回重构 P0-3） ─────────
-// `docs/plans/2026-09-06-rocksdb-batch-write-and-cata-dependency-plan.md` §3 D1/D2 把数据面的写法
-// 收成「`LET $ids = [..]; DELETE $ids` → 每表一条 `INSERT IGNORE` / `INSERT RELATION IGNORE`」，
-// §1.1 #7 把 `datacenter_version` 的逐条 UPDATE 归组成多目标 UPDATE。模型侧的 `render_chunk`
-// 已经在 rocksdb 上用前两种，但数据面的表（`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner`）此前只见过
-// UPSERT 与 `INSERT IGNORE INTO pe [..]`，多目标 UPDATE 全仓没用过——P1/P3 开工前先让四种形状
-// 在两个引擎上双跑，任何一条在 fork（rocksdb）侧不成立，对应处置改回逐条并记进计划。
-
-/// 一条 `SELECT VALUE …` 的结果按类型取回并排序（不经 JSON 文本，避免押 `surrealdb::Value` 的
-/// 序列化形状；`SELECT VALUE x … ORDER BY id` 在 2.1 上不合法——排序键必须在选择列里，所以这里
+/// 直接解码 SELECT VALUE 结果，按业务值排序以便比较。
 async fn sorted_values<T: serde::de::DeserializeOwned + Ord>(db: &Surreal<Any>, sql: &str) -> Vec<T> {
     let mut out = db
         .query(sql)
-        .await.expect("probe transport").check().expect("probe statements").take::<Vec<T>>(0).expect("probe decode");
+        .await.expect("probe transport").check().expect("probe statements").take_serde::<Vec<T>>(0).expect("probe decode");
     out.sort();
     out
 }
@@ -823,13 +772,13 @@ async fn sorted_values<T: serde::de::DeserializeOwned + Ord>(db: &Surreal<Any>, 
 /// `LET $ids = [pe:a, pe:b]; DELETE $ids;` 只删名单里的记录，邻居一行不动；
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_array_delete_removes_exactly_the_listed_records() {
-    let Some((mem, fork, _guard)) = dual_dbs("array_delete").await else {
+    let Some((mem, server, _guard)) = dual_dbs("array_delete").await else {
         return;
     };
     assert_dual_same(
         "array_delete",
         &mem,
-        &fork,
+        &server,
         &[
             "INSERT IGNORE INTO pe [\
                { id: pe:⟨8000_1⟩, noun: 'BRAN' }, { id: pe:⟨8000_2⟩, noun: 'BRAN' }, \
@@ -846,9 +795,9 @@ async fn dual_array_delete_removes_exactly_the_listed_records() {
         ],
     )
     .await;
-    let pe: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(id) FROM pe;").await;
+    let pe: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(id) FROM pe;").await;
     assert_eq!(pe, vec!["8000_3".to_string()], "只剩名单之外的那一行");
-    let bran: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(id) FROM BRAN;").await;
+    let bran: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(id) FROM BRAN;").await;
     assert_eq!(bran, vec!["8000_2".to_string()]);
 }
 
@@ -856,13 +805,13 @@ async fn dual_array_delete_removes_exactly_the_listed_records() {
 /// （`owner<-pe_owner` 走得通）；与 `INSERT IGNORE INTO <NOUN> [..]` 撞旧行同款。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_insert_ignore_keeps_existing_rows_and_relation_edges_stay_graph_edges() {
-    let Some((mem, fork, _guard)) = dual_dbs("insert_ignore").await else {
+    let Some((mem, server, _guard)) = dual_dbs("insert_ignore").await else {
         return;
     };
     assert_dual_same(
         "insert_ignore",
         &mem,
-        &fork,
+        &server,
         &[
             "INSERT IGNORE INTO pe [{ id: pe:⟨8000_10⟩, noun: 'ZONE' }, { id: pe:⟨8000_11⟩, noun: 'PIPE' }];",
             "INSERT RELATION IGNORE INTO pe_owner [\
@@ -878,11 +827,11 @@ async fn dual_insert_ignore_keeps_existing_rows_and_relation_edges_stay_graph_ed
         ],
     )
     .await;
-    let tags: Vec<String> = sorted_values(&fork, "SELECT VALUE tag FROM pe_owner;").await;
+    let tags: Vec<String> = sorted_values(&server, "SELECT VALUE tag FROM pe_owner;").await;
     assert_eq!(tags, vec!["first".to_string()], "撞 id 必须保留旧行");
-    let names: Vec<String> = sorted_values(&fork, "SELECT VALUE NAME FROM PIPE;").await;
+    let names: Vec<String> = sorted_values(&server, "SELECT VALUE NAME FROM PIPE;").await;
     assert_eq!(names, vec!["/P-old".to_string()]);
-    let children: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(in) FROM pe:⟨8000_10⟩<-pe_owner;").await;
+    let children: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(in) FROM pe:⟨8000_10⟩<-pe_owner;").await;
     assert_eq!(children, vec!["8000_11".to_string()], "INSERT RELATION IGNORE 写出来的必须是图上的边");
 }
 
@@ -890,13 +839,13 @@ async fn dual_insert_ignore_keeps_existing_rows_and_relation_edges_stay_graph_ed
 /// `datacenter_version` 状态归组（计划 §1.1 #7 / P3）押在这上面。
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_multi_target_update_sets_every_listed_record_only() {
-    let Some((mem, fork, _guard)) = dual_dbs("multi_update").await else {
+    let Some((mem, server, _guard)) = dual_dbs("multi_update").await else {
         return;
     };
     assert_dual_same(
         "multi_update",
         &mem,
-        &fork,
+        &server,
         &[
             "INSERT IGNORE INTO datacenter_version [\
                { id: datacenter_version:⟨8000_1⟩, status: 'None' }, \
@@ -915,7 +864,7 @@ async fn dual_multi_target_update_sets_every_listed_record_only() {
         id: String,
         status: String,
     }
-    let rows: Vec<Row> = sorted_values(&fork, "SELECT record::id(id) AS id, status FROM datacenter_version;").await;
+    let rows: Vec<Row> = sorted_values(&server, "SELECT record::id(id) AS id, status FROM datacenter_version;").await;
     assert_eq!(
         rows,
         vec![
@@ -932,7 +881,7 @@ async fn dual_multi_target_update_sets_every_listed_record_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_datacenter_delete_refno_ids_insert_ignore() {
     use crate::runtime_exec::increment_pipeline::{DatacenterDeleteRecord, render_datacenter_delete_insert_ignore};
-    let Some((mem, fork, _guard)) = dual_dbs("datacenter_delete").await else {
+    let Some((mem, server, _guard)) = dual_dbs("datacenter_delete").await else {
         return;
     };
     let refno = |n: u64| RefU64((8000u64 << 32) | n);
@@ -971,7 +920,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
     assert_dual_same(
         "datacenter_delete",
         &mem,
-        &fork,
+        &server,
         &[
             crate::model::inst_relate::INST_RELATE_INDEX_SQL,
             &renamed,
@@ -987,7 +936,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
             "SELECT name FROM datacenter_delete WHERE zone_refno = NONE ORDER BY name;",
             "SELECT VALUE record::id(id) FROM datacenter_delete ORDER BY name;",
             // 消费端仍可用 refno 字段 join datacenter_version。
-            "SELECT VALUE type::thing('datacenter_version', record::id(refno)) FROM datacenter_delete ORDER BY name;",
+            "SELECT VALUE type::record('datacenter_version', record::id(refno)) FROM datacenter_delete ORDER BY name;",
         ],
     )
     .await;
@@ -999,7 +948,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
         zone: String,
     }
     let zoned: Vec<Row> = sorted_values(
-        &fork,
+        &server,
         "SELECT name, reason, record::id(zone_refno) AS zone FROM datacenter_delete \
          WHERE zone_refno != NONE;",
     )
@@ -1009,26 +958,26 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
         vec![Row { name: "/A-OLD".into(), reason: "renamed".into(), zone: "8000_5".into(), }],
         "同一 refno 只保留首次事件，zone 链接往返保真"
     );
-    let unzoned: Vec<String> = sorted_values(&fork, "SELECT VALUE name FROM datacenter_delete WHERE zone_refno = NONE;")
+    let unzoned: Vec<String> = sorted_values(&server, "SELECT VALUE name FROM datacenter_delete WHERE zone_refno = NONE;")
     .await;
     assert_eq!(
         unzoned,
         vec!["/E'Q\\1".to_string()],
         "转义后的位号原样落库、链断的 zone_refno 是 NONE"
     );
-    let total: Vec<String> = sorted_values(&fork, "SELECT VALUE <string> record::id(id) FROM datacenter_delete;").await;
+    let total: Vec<String> = sorted_values(&server, "SELECT VALUE <string> record::id(id) FROM datacenter_delete;").await;
     assert_eq!(total, vec!["8000_21".to_string(), "8000_3".to_string()], "ID 只取 refno 值；同 refno 的重放和后续事件均被忽略");
     let by_zone: Vec<String> = sorted_values(
-        &fork,
+        &server,
         "SELECT VALUE name FROM datacenter_delete WHERE zone_refno = pe:⟨8000_5⟩;",
     )
     .await;
     assert_eq!(by_zone, vec!["/A-OLD".to_string()]);
-    let plan = exec_capture(&fork, "SELECT * FROM datacenter_delete WHERE zone_refno = pe:⟨8000_5⟩ EXPLAIN;").await;
+    let plan = exec_capture(&server, "SELECT * FROM datacenter_delete WHERE zone_refno = pe:⟨8000_5⟩ EXPLAIN;").await;
     let text = plan[0].as_ref().expect("zone_refno EXPLAIN 应可执行");
     assert!(
         text.contains("idx_datacenter_delete_zone"),
-        "[fork] 按 zone_refno 等值收行应走 idx_datacenter_delete_zone，plan: {text}"
+        "[server] 按 zone_refno 等值收行应走 idx_datacenter_delete_zone，plan: {text}"
     );
 }
 
@@ -1036,7 +985,7 @@ async fn dual_datacenter_delete_refno_ids_insert_ignore() {
 /// 模块头「pe 行为什么不删」）。所以 `pe` 行走一条批量 `INSERT … ON DUPLICATE KEY UPDATE <全部字段>`：
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
-    let Some((mem, fork, _guard)) = dual_dbs("pe_replace").await else {
+    let Some((mem, server, _guard)) = dual_dbs("pe_replace").await else {
         return;
     };
     let assignments = crate::store_ops::element_batch::PE_REPLACE_ASSIGNMENTS;
@@ -1054,14 +1003,14 @@ async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
     let probe = "SELECT record::id(id) AS id, name, sesno FROM pe ORDER BY id;\n\
                  SELECT VALUE record::id(in) FROM pe:⟨8000_31⟩<-pe_owner;\n\
                  SELECT VALUE record::id(out) FROM pe:⟨8000_30⟩->tubi_relate;";
-    assert_dual_same("pe_replace", &mem, &fork, &[seed, replace.as_str(), probe, replace.as_str(), probe]).await;
+    assert_dual_same("pe_replace", &mem, &server, &[seed, replace.as_str(), probe, replace.as_str(), probe]).await;
     #[derive(serde::Deserialize, PartialEq, Eq, PartialOrd, Ord, Debug)]
     struct Row {
         id: String,
         name: String,
         sesno: i64,
     }
-    let rows: Vec<Row> = sorted_values(&fork, "SELECT record::id(id) AS id, name, sesno FROM pe;").await;
+    let rows: Vec<Row> = sorted_values(&server, "SELECT record::id(id) AS id, name, sesno FROM pe;").await;
     assert_eq!(
         rows,
         vec![
@@ -1071,13 +1020,13 @@ async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
         ],
         "已有行整行换新、别的行不动、新 id 直接插"
     );
-    let children: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(in) FROM pe:⟨8000_31⟩<-pe_owner;").await;
+    let children: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(in) FROM pe:⟨8000_31⟩<-pe_owner;").await;
     assert_eq!(children, vec!["8000_30".to_string()], "owner 边必须还在");
-    let tubes: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(out) FROM pe:⟨8000_30⟩->tubi_relate;").await;
+    let tubes: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(out) FROM pe:⟨8000_30⟩->tubi_relate;").await;
     assert_eq!(tubes, vec!["t1".to_string()], "模型面的 tubi_relate 边必须还在");
     let after_delete: Vec<String> = {
-        fork.query("DELETE pe:⟨8000_30⟩;").await.unwrap().check().unwrap();
-        sorted_values(&fork, "SELECT VALUE record::id(in) FROM pe:⟨8000_31⟩<-pe_owner;")
+        server.query("DELETE pe:⟨8000_30⟩;").await.unwrap().check().unwrap();
+        sorted_values(&server, "SELECT VALUE record::id(in) FROM pe:⟨8000_31⟩<-pe_owner;")
         .await
     };
     assert!(after_delete.is_empty(), "删 pe 顶点应级联删掉它的 owner 边（证明不能删 pe）: {after_delete:?}");
@@ -1085,7 +1034,7 @@ async fn dual_pe_rows_replace_in_place_and_keep_their_edges() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dual_delete_then_insert_ignore_block_is_idempotent_and_replaces_rows() {
-    let Some((mem, fork, _guard)) = dual_dbs("replace_block").await else {
+    let Some((mem, server, _guard)) = dual_dbs("replace_block").await else {
         return;
     };
     let seed = "INSERT IGNORE INTO pe [{ id: pe:⟨8000_20⟩, noun: 'BRAN', sesno: 1 }, { id: pe:⟨8000_21⟩, noun: 'ZONE', sesno: 1 }];\n\
@@ -1108,18 +1057,18 @@ async fn dual_delete_then_insert_ignore_block_is_idempotent_and_replaces_rows() 
                  SELECT VALUE NAME FROM BRAN;\n\
                  SELECT VALUE record::id(id) FROM ATT_UDA;\n\
                  SELECT VALUE record::id(in) FROM pe:⟨8000_21⟩<-pe_owner;";
-    assert_dual_same("replace_block", &mem, &fork, &[seed, block, probe, block, probe]).await;
-    let sesno: Vec<i64> = sorted_values(&fork, "SELECT VALUE sesno FROM pe;").await;
+    assert_dual_same("replace_block", &mem, &server, &[seed, block, probe, block, probe]).await;
+    let sesno: Vec<i64> = sorted_values(&server, "SELECT VALUE sesno FROM pe;").await;
     assert_eq!(sesno, vec![2, 2]);
-    let names: Vec<String> = sorted_values(&fork, "SELECT VALUE NAME FROM BRAN;").await;
+    let names: Vec<String> = sorted_values(&server, "SELECT VALUE NAME FROM BRAN;").await;
     assert_eq!(names, vec!["/new".to_string()]);
-    let udas: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(id) FROM ATT_UDA;").await;
+    let udas: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(id) FROM ATT_UDA;").await;
     assert!(udas.is_empty(), "删除块里的 UDA 行不许残留: {udas:?}");
-    let children: Vec<String> = sorted_values(&fork, "SELECT VALUE record::id(in) FROM pe:⟨8000_21⟩<-pe_owner;").await;
+    let children: Vec<String> = sorted_values(&server, "SELECT VALUE record::id(in) FROM pe:⟨8000_21⟩<-pe_owner;").await;
     assert_eq!(children, vec!["8000_20".to_string()]);
 }
 
-/// 有 `(in, out)` 唯一索引的边表上，fork 2.1.4 对 `WHERE in IN [字面数组]` 一行都不回（真库 8009，
+/// 保持旧版本在联合唯一索引上的查询约束，以便两版共用业务 SQL。
 #[test]
 fn unique_in_out_tables_are_not_queried_with_in_in_literal() {
     const TABLES: [&str; 5] = ["nearest_relate", "room_relate", "neg_relate", "room_panel_relate", "pe_owner",];
@@ -1160,7 +1109,7 @@ fn unique_in_out_tables_are_not_queried_with_in_in_literal() {
     }
     assert!(
         offenders.is_empty(),
-        "这些语句在 (in, out) 唯一索引表上写了 `in IN [..]`，fork 2.1.4 会静默返回 0 行：\n{}",
+        "这些语句在 (in, out) 唯一索引表上写了 `in IN [..]`，旧版会静默返回 0 行：\n{}",
         offenders.join("\n")
     );
     let canary = concat!("SELECT * FROM nearest_", "relate WHERE in IN [pe:1_2];");

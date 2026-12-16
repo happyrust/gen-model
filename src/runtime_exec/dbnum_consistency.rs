@@ -1,5 +1,6 @@
 //! 每库双水位的一致性判决宿主层（纯模型、状态裁决与统计已迁至 `aios_increment::consistency`）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
@@ -90,7 +91,7 @@ async fn watermark_states(db: &Surreal<Any>) -> anyhow::Result<BTreeMap<u32, Dbn
         .context("read dbnum consistency watermarks")?
         .check()
         .context("check dbnum consistency watermark query")?;
-    let rows: Vec<WatermarkRow> = response.take(0).context("decode consistency watermarks")?;
+    let rows: Vec<WatermarkRow> = response.take_serde(0).context("decode consistency watermarks")?;
     Ok(rows.into_iter().map(|row| (row.dbnum, row.into())).collect())
 }
 

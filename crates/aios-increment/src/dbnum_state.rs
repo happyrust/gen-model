@@ -1,3 +1,4 @@
+use aios_surreal_compat::{TakeSerde, is_missing_table_error};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -14,6 +15,9 @@ pub const WATERMARK_TABLE: &str = "dbnum_watermark";
 pub const INCREMENT_STATE_SCHEMA: &str = r#"
 DEFINE TABLE IF NOT EXISTS dbnum_watermark SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS dbnum_write_state SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS tree_idx_state SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS pe SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS inst_info SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS idx_inst_info_dbnum ON inst_info FIELDS dbnum;
 DEFINE TABLE IF NOT EXISTS queue_control SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS model_scope_regen SCHEMALESS;
@@ -521,7 +525,7 @@ async fn count_watermark_rows_on(db: &Surreal<Any>) -> anyhow::Result<usize> {
         .check()
         .map_err(|e| anyhow::anyhow!("统计增量水位行数语句失败: {e}"))?;
     let rows: Vec<CountRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码增量水位行数失败: {e}"))?;
     Ok(rows.first().map(|row| row.count).unwrap_or_default())
 }
@@ -540,7 +544,7 @@ async fn seed_marker_present_on(db: &Surreal<Any>) -> anyhow::Result<bool> {
         .check()
         .map_err(|e| anyhow::anyhow!("读取播种完成标记语句失败: {e}"))?;
     let rows: Vec<MarkerRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码播种完成标记失败: {e}"))?;
     Ok(!rows.is_empty())
 }
@@ -621,7 +625,7 @@ pub async fn seed_legacy_model_watermarks_on(
         .check()
         .map_err(|e| anyhow::anyhow!("读取模型水位兼容播种候选语句失败: {e}"))?;
     let candidates: Vec<LegacyModelWatermarkCandidate> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码模型水位兼容播种候选失败: {e}"))?;
     let mut outcomes = Vec::with_capacity(candidates.len());
     for candidate in candidates {
@@ -637,7 +641,7 @@ pub async fn seed_legacy_model_watermarks_on(
             .check()
             .map_err(|e| anyhow::anyhow!("探测 dbnum={dbnum} 的模型投影语句失败: {e}"))?;
         let has_projection: Option<bool> = probe
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解码 dbnum={dbnum} 的模型投影探测失败: {e}"))?;
         let (sql, outcome) = if has_projection.unwrap_or(false) {
             (
@@ -657,9 +661,7 @@ pub async fn seed_legacy_model_watermarks_on(
             .await
             .map_err(|e| anyhow::anyhow!("写 dbnum={dbnum} 的模型 / 房间兼容水位失败: {e}"))?
             .check()
-            .map_err(|e| {
-                anyhow::anyhow!("写 dbnum={dbnum} 的模型 / 房间兼容水位语句失败: {e}")
-            })?;
+            .map_err(|e| anyhow::anyhow!("写 dbnum={dbnum} 的模型 / 房间兼容水位语句失败: {e}"))?;
         outcomes.push(outcome);
     }
     Ok(outcomes)
@@ -723,7 +725,7 @@ pub async fn ensure_increment_state_storage_on(
         .check()
         .map_err(|e| anyhow::anyhow!("检查增量状态表语句失败: {e}"))?;
     let database_info: Option<serde_json::Value> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码数据库表信息失败: {e}"))?;
     let database_info =
         database_info.ok_or_else(|| anyhow::anyhow!("数据库表信息为空，无法安全初始化增量状态"))?;
@@ -733,7 +735,8 @@ pub async fn ensure_increment_state_storage_on(
     } else {
         count_watermark_rows_on(db).await?
     };
-    let marker_present = seed_marker_present_on(db).await?;
+    let marker_present =
+        database_has_table(&database_info, "queue_control") && seed_marker_present_on(db).await?;
     let seed_from_current_database =
         should_seed_from_current_database(watermark_table_missing, watermark_rows, marker_present);
 
@@ -772,7 +775,7 @@ pub async fn ensure_increment_state_storage_on(
         .check()
         .map_err(|e| anyhow::anyhow!("读取{source_name}水位语句失败: {e}"))?;
     let watermarks: Vec<DatabaseWatermark> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码{source_name}水位失败: {e}"))?;
     let protected: BTreeSet<u32> = protected.iter().copied().collect();
     let (watermarks, held_back) = partition_seedable(watermarks, &protected);
@@ -829,7 +832,7 @@ pub async fn registered_rows_on(db: &Surreal<Any>) -> anyhow::Result<Vec<StateRo
         .check()
         .map_err(|e| anyhow::anyhow!("读取 DBNUM 注册表语句失败: {e}"))?;
     response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码 DBNUM 注册表失败: {e}"))
 }
 
@@ -837,7 +840,10 @@ pub async fn list_registered_on(
     db: &Surreal<Any>,
     is_in_flight: impl Fn(u32) -> bool,
 ) -> anyhow::Result<Vec<DbnumState>> {
-    Ok(states_from_rows(registered_rows_on(db).await?, is_in_flight))
+    Ok(states_from_rows(
+        registered_rows_on(db).await?,
+        is_in_flight,
+    ))
 }
 
 pub async fn read_row_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option<StateRow>> {
@@ -854,7 +860,7 @@ pub async fn read_row_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Result<Option
         .check()
         .map_err(|e| anyhow::anyhow!("读取 DBNUM 状态语句失败 dbnum={dbnum}: {e}"))?;
     let rows: Vec<StateRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解析 DBNUM 状态失败 dbnum={dbnum}: {e}"))?;
     Ok(rows.into_iter().next())
 }
@@ -875,11 +881,10 @@ pub async fn applied_sesno_on(
     is_in_flight: impl Fn(u32) -> bool,
 ) -> anyhow::Result<i32> {
     let row = read_row_on(db, dbnum).await?;
-    Ok(resolve_dbnum_applied_with(
-        is_in_flight(dbnum),
-        row.map(|r| (r.applied_sesno, r.sesno)),
+    Ok(
+        resolve_dbnum_applied_with(is_in_flight(dbnum), row.map(|r| (r.applied_sesno, r.sesno)))
+            .unwrap_or(0),
     )
-    .unwrap_or(0))
 }
 
 pub fn classify_scan_against_prior(
@@ -945,7 +950,11 @@ pub async fn classify_scan_on(
     resolve_session_time: impl Fn(&str, &Path, i32) -> Option<String>,
 ) -> anyhow::Result<ScanVerdict> {
     let prior = read_on(db, obs.dbnum, is_in_flight).await?;
-    Ok(classify_scan_against_prior(prior, obs, resolve_session_time))
+    Ok(classify_scan_against_prior(
+        prior,
+        obs,
+        resolve_session_time,
+    ))
 }
 
 pub fn render_record_scan(obs: &FileObservation) -> String {
@@ -1103,14 +1112,18 @@ pub async fn set_paused_persistent_on(db: &Surreal<Any>, paused: bool) -> anyhow
 
 /// 从指定数据库读取持久化的全局暂停标志（未记录时返回 `false`）。
 pub async fn restore_persisted_pause_on(db: &Surreal<Any>) -> anyhow::Result<bool> {
-    let mut response = db
+    let mut response = match db
         .query("SELECT VALUE paused FROM queue_control:main;")
         .await
         .map_err(|e| anyhow::anyhow!("读取队列暂停标志失败: {e}"))?
         .check()
-        .map_err(|e| anyhow::anyhow!("读取队列暂停标志语句失败: {e}"))?;
+    {
+        Ok(response) => response,
+        Err(error) if is_missing_table_error(&error) => return Ok(false),
+        Err(error) => return Err(anyhow::anyhow!("读取队列暂停标志语句失败: {error}")),
+    };
     let stored: Vec<bool> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码队列暂停标志失败: {e}"))?;
     Ok(stored.first().copied().unwrap_or(false))
 }
@@ -1120,9 +1133,31 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn an_empty_database_installs_increment_state_twice_and_keeps_pause() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("increment").use_db("first_boot").await.unwrap();
+        assert!(!restore_persisted_pause_on(&db).await.unwrap());
+        assert_eq!(
+            ensure_increment_state_storage_on(&db, &[]).await.unwrap(),
+            0
+        );
+        db.query("UPSERT queue_control:main SET paused = true;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            ensure_increment_state_storage_on(&db, &[]).await.unwrap(),
+            0
+        );
+        assert!(restore_persisted_pause_on(&db).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn a_first_observation_on_another_connection_registers_in_that_library() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("observe_on").await.unwrap();
+        ensure_increment_state_storage_on(&db, &[]).await.unwrap();
         let obs = FileObservation {
             dbnum: 7998,
             project: "AMS".into(),
@@ -1691,8 +1726,8 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let held: Vec<serde_json::Value> = result.take(0).unwrap();
-        let normal: Vec<serde_json::Value> = result.take(1).unwrap();
+        let held: Vec<serde_json::Value> = result.take_serde(0).unwrap();
+        let normal: Vec<serde_json::Value> = result.take_serde(1).unwrap();
         assert!(held[0]["applied_sesno"].is_null());
         assert_eq!(normal[0]["applied_sesno"], 12);
         assert_eq!(
@@ -1746,7 +1781,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let row: Option<LegacyRow> = response.take(0).unwrap();
+        let row: Option<LegacyRow> = response.take_serde(0).unwrap();
         row.expect("水位行还在")
     }
 
@@ -1881,6 +1916,7 @@ mod tests {
 
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("normalize_path").use_db("test").await.unwrap();
+        ensure_increment_state_storage_on(&db, &[]).await.unwrap();
         let obs_verbatim = FileObservation {
             dbnum: 7997,
             project: "AvevaMarineSample".into(),

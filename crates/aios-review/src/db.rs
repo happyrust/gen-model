@@ -82,9 +82,9 @@ where
 }
 
 /// 普通查询：5s 超时 + 慢查询告警（旧端 `review_db::await_review_query`）。
-pub async fn await_review_query<F>(operation: &'static str, fut: F) -> Result<surrealdb::Response>
+pub async fn await_review_query<F>(operation: &'static str, fut: F) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_QUERY_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)
@@ -96,9 +96,9 @@ where
 pub async fn await_review_query_long<F>(
     operation: &'static str,
     fut: F,
-) -> Result<surrealdb::Response>
+) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_QUERY_LONG_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)
@@ -107,9 +107,9 @@ where
 }
 
 /// 建表建索引：30s 超时（旧端 `review_db::await_review_ddl`）。只有 [`super::schema`] 用得上。
-pub async fn await_review_ddl<F>(operation: &'static str, fut: F) -> Result<surrealdb::Response>
+pub async fn await_review_ddl<F>(operation: &'static str, fut: F) -> Result<surrealdb::IndexedResults>
 where
-    F: IntoFuture<Output = std::result::Result<surrealdb::Response, surrealdb::Error>>,
+    F: IntoFuture<Output = std::result::Result<surrealdb::IndexedResults, surrealdb::Error>>,
 {
     with_review_timeout(operation, REVIEW_DDL_TIMEOUT, async {
         fut.into_future().await.map_err(anyhow::Error::from)
@@ -272,7 +272,7 @@ impl ReviewPersistenceRefusal {
         format!(
             "校审模块未启用：持久层介质 {} 活不过进程重启，而校审数据要求跨重启保留（ADR-075）。\
              先启动持久 SurrealDB，在向导第②步选 external（写进 store_mode），\
-             或以环境变量 {}=rocksdb 重启服务；明知会丢也要开，设环境变量 {}=1。",
+             或以环境变量 {}=surrealkv 重启服务；明知会丢也要开，设环境变量 {}=1。",
             self.store_mode,
             crate::host::STORE_MODE_ENV,
             crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV
@@ -296,7 +296,7 @@ impl ReviewPersistenceRefusal {
              怎么改（二选一）：\n\
                1. 先启动持久 SurrealDB，把 DbOption.toml 的 v_ip / v_port 指向它，\n\
                   再在向导第②步选 external（写进 store_mode），或以环境变量\n\
-                  {store_env}=rocksdb 重启 gen-model——这是正解；gen-model 不负责拉起数据库。\n\
+                  {store_env}=surrealkv 重启 gen-model——这是正解；gen-model 不负责拉起数据库。\n\
                   介质按 环境变量 > 配置文件 > 默认 裁决（ADR-083 修订）。\n\
                2. 只是演示 / 联调、明知重启即丢：设环境变量 {env}=1 后重启，\n\
                   校审域照常启用，启动横幅会持续点名它。\n\
@@ -394,21 +394,19 @@ mod tests {
 
     #[test]
     fn each_store_mode_lands_on_the_arm_its_durability_dictates() {
-        let durable = StoreMode::RocksDb;
-        assert!(matches!(
-            review_persistence_for(durable, false),
-            ReviewPersistence::Ready { ephemeral_override: false,.. }
-        ));
+        for durable in [StoreMode::SurrealKv, StoreMode::RocksDb] {
+            for allow_ephemeral in [false, true] {
+                assert!(matches!(
+                    review_persistence_for(durable, allow_ephemeral),
+                    ReviewPersistence::Ready { ephemeral_override: false, .. }
+                ));
+            }
+        }
         let ephemeral = StoreMode::Mem;
         assert!(matches!(review_persistence_for(ephemeral, false), ReviewPersistence::Refused(_)));
         assert!(matches!(
             review_persistence_for(ephemeral, true),
             ReviewPersistence::Ready { ephemeral_override: true,.. }
-        ));
-        // 逃生门只对 mem 有意义，不该把 rocksdb 标成「放行来的」。
-        assert!(matches!(
-            review_persistence_for(StoreMode::RocksDb, true),
-            ReviewPersistence::Ready { ephemeral_override: false,.. }
         ));
     }
 
@@ -421,7 +419,7 @@ mod tests {
             assert!(banner.contains(prefix), "横幅要点名 {prefix}：{banner}");
         }
         assert!(banner.contains("跨 gen-model 重启保留"), "{banner}");
-        assert!(banner.contains("rocksdb") && banner.contains("不负责拉起数据库"), "改法要给出可用的档位：{banner}");
+        assert!(banner.contains("surrealkv") && banner.contains("不负责拉起数据库"), "改法要给出可用的档位：{banner}");
         assert!(banner.contains(crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV), "逃生门要写出来：{banner}");
         assert!(banner.contains("ADR-075"), "{banner}");
         assert!(banner.lines().count() >= 10, "一行告警不算响亮拒绝（A9 原话）：{banner}");
@@ -454,7 +452,7 @@ mod tests {
             assert!(
                 payload["message"]
                     .as_str()
-                    .is_some_and(|message| message.contains("AIOS_STORE_MODE=rocksdb")),
+                    .is_some_and(|message| message.contains("AIOS_STORE_MODE=surrealkv")),
                 "{uri}: {payload}"
             );
         }
@@ -474,7 +472,7 @@ mod tests {
     fn the_one_line_message_carries_the_medium_and_the_escape_hatch() {
         let message = ReviewPersistenceRefusal { store_mode: "mem" }.message();
         assert!(message.contains("mem"), "{message}");
-        assert!(message.contains("rocksdb"), "{message}");
+        assert!(message.contains("surrealkv"), "{message}");
         assert!(message.contains(crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV), "{message}");
     }
 
@@ -485,7 +483,7 @@ mod tests {
         assert!(line.contains("mem"), "{line}");
         assert!(line.contains("活不过重启"), "{line}");
         assert!(line.contains(crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV), "{line}");
-        let quiet = ReviewPersistence::Ready { store_mode: "rocksdb", ephemeral_override: false, }.startup_line();
+        let quiet = ReviewPersistence::Ready { store_mode: "surrealkv", ephemeral_override: false, }.startup_line();
         assert!(!quiet.contains("***"), "正常档位不该喊：{quiet}");
     }
 
@@ -497,16 +495,17 @@ mod tests {
         let error = fresh_review_db_under(refused).await.expect_err("mem 未放行时不能拿到校审库句柄");
         let text = format!("{error}");
         assert!(text.contains("mem"), "{text}");
-        assert!(text.contains("rocksdb"), "要给出可用的档位：{text}");
+        assert!(text.contains("surrealkv"), "要给出可用的档位：{text}");
         assert!(text.contains(crate::host::REVIEW_ALLOW_EPHEMERAL_STORE_ENV), "逃生门要写出来：{text}");
     }
 
-    /// 放行来的裁决（`rocksdb`，或 `mem` 显式放行）不该在闸上被挡；这里只钉「闸不拦」，
+    /// 放行来的裁决（`surrealkv`，或 `mem` 显式放行）不该在闸上被挡；这里只钉「闸不拦」，
     /// 库句柄本身在 `platform::tests` 的 `mem://` 夹具上实跑。
     #[test]
     fn a_ready_verdict_is_never_refused_by_the_gate() {
         for verdict in [
             review_persistence_for(StoreMode::RocksDb, false),
+            review_persistence_for(StoreMode::SurrealKv, false),
             review_persistence_for(StoreMode::Mem, true),
         ] {
             assert!(

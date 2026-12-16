@@ -1,3 +1,4 @@
+use aios_surreal_compat::{TakeSerde, record_id_raw};
 use super::*;
 
 pub(super) use crate::room::edge_recompute::{
@@ -100,7 +101,7 @@ fn tube_record(route_ordinal: u32, record_id: &str) -> ProjectedGeometry {
     }
 }
 
-/// `Iterate Table`；其余一律是 `LET` 或 `DELETE $数组` 直接点名，一个 `WHERE` 都不许有。
+/// `TableScan`；其余一律是 `LET` 或 `DELETE $数组` 直接点名，一个 `WHERE` 都不许有。
 /// （`geo_relate` 那句的 `value` 是一串 `inst_info:…`）过不了 `serde_json::Value`，
 async fn assert_delete_block_never_iterates_a_table(
     db: &Surreal<Any>,
@@ -139,8 +140,8 @@ async fn assert_delete_block_never_iterates_a_table(
             .collect::<Vec<_>>();
         let sql = format!("{}{select} EXPLAIN FULL;", prelude.concat());
         let mut response = db.query(sql).await.unwrap().check().unwrap();
-        let plan: surrealdb::Value = response.take(prelude.len()).unwrap();
-        plan.to_string()
+        let plan: surrealdb::types::Value = response.take(prelude.len()).unwrap();
+        surrealdb::types::ToSql::to_sql(&plan)
     }
 
     // `geo_relate_ids_in` 的分块读：每块是闭包参数 `$c`，按一小块样例数组去 EXPLAIN 块里那一句。
@@ -168,7 +169,7 @@ async fn assert_delete_block_never_iterates_a_table(
                 let plan = explain(db, &select, bindings).await;
                 let index = expected_index(&select);
                 assert!(
-                    !plan.contains("Iterate Table") && plan.contains(&index),
+                    !plan.contains("TableScan") && plan.contains(&index),
                     "{statement} must be planned through {index}, plan: {plan}"
                 );
                 predicated.push(statement.to_owned());
@@ -204,7 +205,7 @@ async fn tube_scale_z(db: &Surreal<Any>) -> Vec<f32> {
     let mut response = db
         .query("SELECT VALUE world_trans_d.scale FROM tubi_relate;").await.expect("scale").check().expect("scale statement");
     response
-        .take::<Vec<[f32; 3]>>(0)
+        .take_serde::<Vec<[f32; 3]>>(0)
         .expect("scale rows")
         .into_iter()
         .map(|scale| scale[2])
@@ -220,7 +221,7 @@ fn tube_of_length(length_mm: f64) -> ProjectedGeometry {
 /// 库里有没有这张表（`INFO FOR DB` 的 tables 段）。ADR-079 之后 `gen_root` 不该被任何一笔落库建出来。
 async fn table_exists(db: &Surreal<Any>, table: &str) -> bool {
     let mut response = db.query("INFO FOR DB;").await.expect("info").check().expect("info statement");
-    let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+    let info: Option<serde_json::Value> = response.take_serde(0).expect("decode info");
     info.as_ref()
         .and_then(|value| value.get("tables"))
         .and_then(|tables| tables.get(table))
@@ -229,8 +230,8 @@ async fn table_exists(db: &Surreal<Any>, table: &str) -> bool {
 
 async fn seed_legacy_namespace(db: &Surreal<Any>) {
     db.query(
-        "CREATE type::thing('inst_info','direct_24383_73948');\
-         CREATE type::thing('aabb','direct_world_24383_73948');",
+        "CREATE type::record('inst_info','direct_24383_73948');\
+         CREATE type::record('aabb','direct_world_24383_73948');",
     )
     .await.expect("seed legacy").check().expect("seed legacy statements");
 }
@@ -317,17 +318,17 @@ fn room_calculator_with(
 async fn room_edges(db: &Surreal<Any>) -> Vec<String> {
     #[derive(serde::Deserialize)]
     struct Edge {
-        i: String,
-        o: String,
+        i: SurThing,
+        o: SurThing,
     }
     let mut response = db
-        .query("SELECT <string>in AS i, <string>out AS o FROM room_relate;")
+        .query("SELECT in AS i, out AS o FROM room_relate;")
         .await.expect("room edges").check().expect("room edge statement");
     let mut edges = response
-        .take::<Vec<Edge>>(0)
+        .take_serde::<Vec<Edge>>(0)
         .expect("room edge rows")
         .into_iter()
-        .map(|edge| format!("{}->{}", edge.i, edge.o))
+        .map(|edge| format!("{}->{}", record_id_raw(&edge.i), record_id_raw(&edge.o)))
         .collect::<Vec<_>>();
     edges.sort();
     edges
@@ -361,7 +362,7 @@ async fn spatial_epoch(db: &Surreal<Any>) -> i64 {
         .query("RETURN spatial_epoch:current.value ?: 0;")
         .await.expect("spatial epoch").check().expect("spatial epoch statement");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("spatial epoch row")
         .unwrap_or_default()
 }
@@ -378,6 +379,7 @@ async fn surreal_mem() -> Surreal<Any> {
     let db = surrealdb::engine::any::connect("mem://")
         .await.expect("mem surreal");
     db.use_ns("legacy_layout").use_db("legacy_layout").await.expect("namespace");
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     db
 }
 
@@ -386,7 +388,7 @@ async fn count(db: &Surreal<Any>, table: &str) -> i64 {
         .query(format!("RETURN array::len((SELECT VALUE id FROM {table}));"))
         .await.expect("count").check().expect("count statement");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("count row")
         .unwrap_or_default()
 }
@@ -395,11 +397,11 @@ async fn count_record(db: &Surreal<Any>, table: &str, id: &str) -> i64 {
     let mut response = db
         .query(format!(
             "RETURN array::len((SELECT VALUE id FROM {table} \
-             WHERE id=type::thing('{table}','{id}')));"
+             WHERE id=type::record('{table}','{id}')));"
         ))
         .await.expect("count record").check().expect("count record statement");
     response
-        .take::<Option<i64>>(0)
+        .take_serde::<Option<i64>>(0)
         .expect("count record row")
         .unwrap_or_default()
 }

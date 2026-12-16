@@ -28,6 +28,7 @@ fn to_store_mode() -> aios_review::host::StoreMode {
     match aios_database::options::store_mode() {
         aios_database::options::StoreMode::Mem => aios_review::host::StoreMode::mem(),
         aios_database::options::StoreMode::RocksDb => aios_review::host::StoreMode::rocksdb(),
+        aios_database::options::StoreMode::SurrealKv => aios_review::host::StoreMode::surrealkv(),
     }
 }
 

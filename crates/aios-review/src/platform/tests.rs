@@ -2,7 +2,7 @@
 //! 基建差异：旧端 `init_surreal()` + `project_primary_db()` 连一台外部 SurrealDB；这里把进程
 //! 全局 `aios_core::SUL_DB`（`fresh_review_db()` 的落点）接到嵌入式 `mem://` 引擎上一次
 //! （[`ensure_test_db`]），六条 handler 与它们背后的 `review_form` / `annotation_check` 查询
-//! 全部**实跑**，不 mock。种子 SQL 用 `type::thing('review_tasks', $id)` 定 record id，
+//! 全部**实跑**，不 mock。种子 SQL 用 `type::record('review_tasks', $id)` 定 record id，
 //! 与 `sdk_compat_probe` 同一写法。
 //! 旧端这份 tests.rs 有一部分断言落后于它自己的 handler（PMS 工作流 v3「verify 路径瘦身 /
 //! action-aware 批注闸门」之后没有跟着改），按旧代码原样跑本来就是红的。移植时**以旧端
@@ -16,6 +16,7 @@
 //! | `test_sync_actor_name_default_falls_back_to_id` | 种子只建 task 不建 review_forms，事务必 409 REVIEW_FORM_NOT_FOUND | 种子补一条主单据存根（真实链路里 embed-url 会先建它） |
 //! | 两条 `#[ignore]`（持久化 role 复用 / 回传既有 task） | 旧端要外部库 | 有 `mem://` 就能跑，去掉 ignore |
 
+use aios_surreal_compat::TakeSerde;
 use super::*;
 use axum::{ Router, body::Body, http::{Request, StatusCode}, };
 use serde::Deserialize;
@@ -132,7 +133,7 @@ async fn insert_task_with_form_id(form_id: &str, user_id: &str) {
         .await
         .query(
             r#"
-            CREATE ONLY type::thing('review_tasks', $id) SET
+            CREATE ONLY type::record('review_tasks', $id) SET
                 form_id = $form_id,
                 title = $title,
                 description = $description,
@@ -179,7 +180,7 @@ async fn insert_task_seed(
         .await
         .query(
             r#"
-            CREATE ONLY type::thing('review_tasks', $id) SET
+            CREATE ONLY type::record('review_tasks', $id) SET
                 form_id = $form_id,
                 title = $title,
                 description = $description,
@@ -258,7 +259,7 @@ async fn insert_review_record_with_state(
     };
     let sql = format!(
         r#"
-        CREATE ONLY type::thing('review_records', $id) CONTENT {{
+        CREATE ONLY type::record('review_records', $id) CONTENT {{
             task_id: $task_id,
             form_id: $form_id,
             type: "batch",
@@ -1153,7 +1154,7 @@ async fn seed_agreed_annotation_at_sh(form_id: &str, annotation_id: &str) -> Str
     }
     test_db()
         .await
-        .query("UPDATE type::thing('review_tasks', $id) SET current_node = 'sh'")
+        .query("UPDATE type::record('review_tasks', $id) SET current_node = 'sh'")
         .bind(("id", task.id.clone())).await.expect("move task to sh").check().expect("move task to sh statements");
     task.id
 }
@@ -1248,7 +1249,7 @@ async fn test_record_save_in_next_round_does_not_reopen_agreed_annotation() {
              WHERE form_id = $form_id AND annotation_id = 'ann-456-round'",
         )
         .bind(("form_id", form_id.to_string())).await.expect("query rounds");
-    let rounds: Vec<u32> = rounds.take(0).expect("rounds");
+    let rounds: Vec<u32> = rounds.take_serde(0).expect("rounds");
     assert_eq!(rounds, vec![1], "只有第 1 轮那一行");
     cleanup_form_bundle(form_id).await;
     }).await;
@@ -1259,7 +1260,7 @@ async fn insert_obb_only_record(task_id: &str, form_id: &str, annotation_id: &st
         .await
         .query(
             r#"
-            CREATE ONLY type::thing('review_records', $id) CONTENT {
+            CREATE ONLY type::record('review_records', $id) CONTENT {
                 task_id: $task_id,
                 form_id: $form_id,
                 type: "batch",
@@ -1346,8 +1347,8 @@ async fn test_annotation_gate_sees_records_hung_on_sibling_task_of_same_form() {
         .await
         .query(
             r#"
-            UPDATE type::thing('review_tasks', $old_id) SET updated_at = time::now() - 1h;
-            CREATE ONLY type::thing('review_tasks', $new_id) SET
+            UPDATE type::record('review_tasks', $old_id) SET updated_at = time::now() - 1h;
+            CREATE ONLY type::record('review_tasks', $new_id) SET
                 form_id = $form_id, title = 'newer', description = '', model_name = 'demo-model',
                 status = 'submitted', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
@@ -1739,7 +1740,7 @@ async fn test_sync_actor_name_default_falls_back_to_id() {
             "#,
         )
         .bind(("task_id", task_id)).await.expect("query workflow history");
-    let rows: Vec<HistoryRow> = response.take(0).expect("take history rows");
+    let rows: Vec<HistoryRow> = response.take_serde(0).expect("take history rows");
     let row = rows.into_iter().next().expect("at least one history row");
     assert_eq!(row.operator_id.as_deref(), Some("SJ"));
     assert_eq!(row.operator_name.as_deref(), Some("SJ"), "operator_name 应当从空串兜底为 actor.id");
@@ -1865,7 +1866,7 @@ async fn take_strings(sql: &str, key: &str, value: &str) -> Vec<String> {
         .await
         .unwrap_or_else(|e| panic!("query `{sql}`: {e}"));
     let rows: Vec<String> = response
-        .take(0)
+        .take_serde(0)
         .unwrap_or_else(|e| panic!("take `{sql}`: {e}"));
     sorted(rows)
 }
@@ -1895,7 +1896,7 @@ async fn task_attachment_ids(task_id: &str) -> Vec<String> {
         .await
         .query("SELECT VALUE attachments FROM review_tasks WHERE record::id(id) = $task_id")
         .bind(("task_id", task_id.to_string())).await.expect("query attachments");
-    let rows: Vec<Option<Vec<serde_json::Value>>> = response.take(0).expect("take attachments");
+    let rows: Vec<Option<Vec<serde_json::Value>>> = response.take_serde(0).expect("take attachments");
     sorted(
         rows.into_iter()
             .flatten()
@@ -2082,14 +2083,14 @@ async fn test_create_task_dedup_and_find_task_by_form_id_pick_the_same_task() {
         .await
         .query(
             r#"
-            CREATE ONLY type::thing('review_tasks', 'task-dedup-older') SET
+            CREATE ONLY type::record('review_tasks', 'task-dedup-older') SET
                 form_id = $form_id, title = 'older', description = '', model_name = 'older',
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
                 reviewer_id = 'JH', reviewer_name = 'JH', components = [], attachments = NONE,
                 current_node = 'sj', workflow_history = [],
                 created_at = time::now() - 2h, updated_at = time::now() - 2h;
-            CREATE ONLY type::thing('review_tasks', 'task-dedup-newer') SET
+            CREATE ONLY type::record('review_tasks', 'task-dedup-newer') SET
                 form_id = $form_id, title = 'newer', description = '', model_name = 'newer',
                 status = 'draft', priority = 'medium', requester_id = 'SJ', requester_name = 'SJ',
                 checker_id = 'JH', checker_name = 'JH', approver_id = 'SH', approver_name = 'SH',
@@ -2539,7 +2540,7 @@ async fn test_record_terminal_readonly_and_revision_cas_handlers() {
 async fn move_task_to_node(task_id: &str, node: &str) {
     test_db()
         .await
-        .query("UPDATE type::thing('review_tasks', $id) SET current_node = $node")
+        .query("UPDATE type::record('review_tasks', $id) SET current_node = $node")
         .bind(("id", task_id.to_string()))
         .bind(("node", node.to_string())).await.expect("move task").check().expect("move task statements");
 }

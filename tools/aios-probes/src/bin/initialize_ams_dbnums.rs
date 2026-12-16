@@ -6,7 +6,7 @@
 //! 退役）。它是初始化的一部分——服务启动的首轮重扫把 SYS 库当普通库入队首载、之后 watcher 按会话
 //! 增量追；这个工具走同一条 `initialize_dbnum_baseline`，只是不起服务。DESI 的 `ATT_UDA` 要 DICT
 //! 先落（`UdaKeyMap`），所以 SYS 这一步排在设计库之前，且不可跳过。
-//! RocksDB、收尾一笔盖两枚水位——与 dbnum 任务那条路同一个编排（`dbnum_initialize::initialize`）。
+//! 在持久库中收尾时写入两枚水位——与 dbnum 任务那条路同一个编排（`dbnum_initialize::initialize`）。
 //! cargo run --release --bin initialize_ams_dbnums -- --with-model 8000
 use aios_database::runtime_exec::dbnum_initialize::ModelHalf;
 use aios_database::runtime_exec::db_manager_host::AiosDBManager;
@@ -14,10 +14,9 @@ use aios_database::runtime_exec::db_manager_host::AiosDBManager;
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     aios_database::process_diagnostics::prefer_space_efficient_malloc()?;
-    run()
+    aios_probes::run_with_store(run())
 }
 
-#[tokio::main]
 async fn run() -> anyhow::Result<()> {
     let mut with_model = false;
     let mut idle_seconds = 0u64;
@@ -54,10 +53,6 @@ async fn run() -> anyhow::Result<()> {
     aios_database::attach_store_connected().await?;
     // 与 `run_cli` 的 schema 段同一套 DEFINE（函数 + 索引）：空店上没有它们，基线的计数与
     aios_database::runtime_exec::schema_install::init_schema_on(&aios_core::SUL_DB).await?;
-    if with_model {
-        // 模型面的谓词全靠 `idx_*_anc`；全新库上没人替它建。语句自带 `IF NOT EXISTS`。
-        aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
-    }
     let project = aios_core::get_db_option().project_name.clone();
     let manager = AiosDBManager::init_form_config().await?;
 

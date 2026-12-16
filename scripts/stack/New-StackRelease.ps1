@@ -61,6 +61,14 @@ if (-not (Test-Path -LiteralPath $specPath -PathType Leaf)) { Fail "找不到说
 $s = [System.IO.File]::ReadAllText($specPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
 $name = [string](Opt $s 'package_name' '')
 if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { Fail "说明文件里的 package_name 只能用字母、数字、点、横线、下划线，现在是「$name」" }
+# 出包不执行来源程序。先检查说明文件声明的版本，启动预检再核对实际程序。
+foreach ($component in @(Opt $s 'components' @())) {
+    if ((Opt $component 'id') -ne 'database') { continue }
+    $databaseVersion = [string](Opt $component 'version' '')
+    if ($databaseVersion.Trim() -cnotmatch '^(surrealdb-)?4\.0\.2(\+[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*)?$') {
+        Fail '说明文件的 database 部件版本必须为官方 SurrealDB 4.0.2'
+    }
+}
 $src = Opt $s 'sources'
 if ($null -eq $src) { Fail '说明文件里没有 sources 这一节' }
 $stage = $Stage

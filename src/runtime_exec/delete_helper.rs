@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashSet;
 
 use aios_core::room::room::GLOBAL_AABB_TREE;
@@ -5,7 +6,7 @@ use aios_core::{RefnoEnum, SUL_DB};
 use anyhow::anyhow;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 use crate::surreal_retry::{execute_model_write, execute_surreal_checked};
 
@@ -112,17 +113,17 @@ async fn cascade_delete_targets(
             .check()
             .map_err(|error| anyhow!("查询待清模型关系语句失败: {error}"))?;
         let inst_hits: Vec<Thing> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|error| anyhow!("解析待清 inst_relate 关系失败: {error}"))?;
         let tube_hits: Vec<Thing> = response
-            .take(1)
+            .take_serde(1)
             .map_err(|error| anyhow!("解析待清 tubi_relate 关系失败: {error}"))?;
         if inst_hits.is_empty() && tube_hits.is_empty() {
             return Ok(());
         }
         let mut present = HashSet::with_capacity(inst_hits.len() + tube_hits.len());
         for inst_id in inst_hits {
-            present.insert(pe_thing_to_refno(Thing::from(("pe", inst_id.id)))?);
+            present.insert(pe_thing_to_refno(Thing::new("pe", inst_id.key))?);
         }
         for pe_id in tube_hits {
             present.insert(pe_thing_to_refno(pe_id)?);
@@ -453,8 +454,8 @@ pub(crate) async fn query_valid_insts_on(
         ))
         .await?
         .check()?;
-    let mut rows: Vec<aios_core::GeomInstQuery> = response.take(0)?;
-    rows.extend(response.take::<Vec<aios_core::GeomInstQuery>>(1)?);
+    let mut rows: Vec<aios_core::GeomInstQuery> = response.take_serde(0)?;
+    rows.extend(response.take_serde::<Vec<aios_core::GeomInstQuery>>(1)?);
     Ok(rows)
 }
 
@@ -462,7 +463,7 @@ pub(crate) async fn query_valid_insts_on(
 /// `anc` 是「自身 → 顶层」的打包祖先链（`fn::anc_u64` 与 `model::service::ancestor_chain`
 /// 同口径：`[0]` 自身、`[1]` 属主），生成期就写进了产物行，不依赖解析进库的 `pe`。
 /// SurrealDB 的整数是 i64，裸给会照样报「RefnoEnum parse error」。
-const OWNER_PROJECTION: &str = "(in.owner ?? type::thing('pe', string::concat(\
+const OWNER_PROJECTION: &str = "(in.owner ?? type::record('pe', string::concat(\
     <string><int>math::floor(anc[1] / 4294967296), '_', <string>(anc[1] % 4294967296))))";
 
 /// `query_valid_insts` 的口径验收，对一次性 `mem://` 实例执行。随函数从 `staging/mod.rs` 搬来。
@@ -524,6 +525,7 @@ mod valid_inst_tests {
             .use_db("zero_parse_insts")
             .await
             .expect("use staging db");
+        crate::store_ops::embedded_surql::define_test_tables(&staging).await;
         let self_packed: i64 = ((24384u64 << 32) | 24829u64) as i64;
         let owner_packed: i64 = ((24384u64 << 32) | 24828u64) as i64;
         staging
@@ -826,10 +828,9 @@ mod tests {
             left.push(
                 (0..4)
                     .map(|index| {
-                        response
-                            .take::<surrealdb::Value>(index)
-                            .unwrap()
-                            .to_string()
+                        surrealdb::types::ToSql::to_sql(&response
+                            .take::<surrealdb::types::Value>(index)
+                            .unwrap())
                     })
                     .collect::<Vec<_>>(),
             );
@@ -901,9 +902,9 @@ mod tests {
     #[tokio::test]
     async fn cascade_target_probe_plans_through_tubi_relate_in_index() {
         let db = mem_db().await;
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
-            "DEFINE TABLE tubi_relate SCHEMALESS;\n\
-             DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
+            "DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
              INSERT RELATION INTO tubi_relate [\
                { id: tubi_relate:[pe:24383_81000, 0], in: pe:24383_81000, out: inst_info:zz_tube_a }\
              ] RETURN NONE;",
@@ -925,9 +926,9 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let plan = response.take::<surrealdb::Value>(0).unwrap().to_string();
+        let plan = surrealdb::types::ToSql::to_sql(&response.take::<surrealdb::types::Value>(0).unwrap());
         assert!(
-            !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
+            !plan.contains("TableScan") && plan.contains("idx_tubi_relate_in"),
             "tubi_relate cascade probe must use idx_tubi_relate_in without table scan: {plan}"
         );
         let hits = cascade_delete_targets(
@@ -1004,7 +1005,7 @@ mod tests {
                 .expect("dump")
                 .check()
                 .expect("dump sql");
-            let mut ids: Vec<String> = response.take(0).expect("dump rows");
+            let mut ids: Vec<String> = response.take_serde(0).expect("dump rows");
             ids.sort();
             ids
         }

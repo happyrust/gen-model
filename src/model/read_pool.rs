@@ -7,6 +7,7 @@
 //!   [`model_record_reader`] 的几个读函数（整根、按窗口，以及让开有回执的根的那两个），那里只有 `SELECT`。增量批次的写入仍然全部走 `SUL_DB`，不经过这里——
 //! - 出了岔子就退回 `SUL_DB`：开不出来、等连接等太久、在读连接上读失败，都照原来的路再读一遍，
 
+use aios_surreal_compat::TakeSerde;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -515,7 +516,7 @@ mod tests {
         );
 
         let mut response = first.db().query("RETURN 1;").await.unwrap().check().unwrap();
-        let one: Option<i64> = response.take(0).unwrap();
+        let one: Option<i64> = response.take_serde(0).unwrap();
         assert_eq!(one, Some(1));
 
         let returned = first.index;

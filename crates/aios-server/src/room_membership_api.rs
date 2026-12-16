@@ -14,11 +14,12 @@
 //! 选 PIPE 一个成员都找不到：AMS 上 4 个 PIPE（含两个复制出来的）全答空、界面写「无房间归属」，而它们
 //! 的管件在 2–9 间房里（2026-11-20）。WORL / SITE / ZONE 这类层级容器不在这里答（[`ContainerScope`]）。
 //! - **读透形态**（`data_face().is_read_through()`，内存库）：走常驻房间模型的投影现算，子树里的生成根逐个算；
-//! - **落盘形态**（RocksDB）：直读 `room_relate` 边 + `room_panel_relate` 登记表。
+//! - **落盘形态**（SurrealKV / RocksDB）：直读 `room_relate` 边 + `room_panel_relate` 登记表。
 //! 房间名（算 `room_code` 的前缀）两支都从树服务的 `name_of` 取，与 `/spatial/rooms` 的 `name` 同源。
 //! 注意落盘形态的边遍历写法：**不许**写 `SELECT VALUE <-room_relate FROM <数组>`（见上）。
 //! `(<数组>)<-room_relate` 是每个目标一行、每列是该目标全部边的数组，只取首项会丢掉同一
 
+use aios_surreal_compat::TakeSerde;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -387,7 +388,7 @@ async fn read_edges_on(
     let sql = edges_sql(&refno.to_pe_key(), refno.refno().0);
     let mut response = db.query(&sql).await?.check()?;
     let rows: Vec<Row> = response
-        .take(2)
+        .take_serde(2)
         .with_context(|| format!("{} 的 room_relate 边读不出", refno.to_pe_key()))?;
     rows.into_iter()
         .map(|row| {
@@ -432,7 +433,7 @@ async fn read_panel_rooms_on(
     }
     let keys: Vec<String> = panels.iter().map(|panel| panel.to_pe_key()).collect();
     let mut response = db.query(panel_rooms_sql(&keys)).await?.check()?;
-    let rows: Vec<Row> = response.take(0).context("room_panel_relate 行解析不了")?;
+    let rows: Vec<Row> = response.take_serde(0).context("room_panel_relate 行解析不了")?;
     for row in rows {
         let room = row.r#in.refno();
         let rooms = out.entry(row.out.refno().0).or_default();
@@ -1157,8 +1158,8 @@ mod tests {
             .map(|raw| packed(raw).to_string())
             .collect();
         format!(
-            "{{ id: type::thing('inst_relate', '{key}'), in: type::thing('pe', '{key}'), \
-             out: type::thing('inst_info', '{key}'), anc: [{}] }}",
+            "{{ id: type::record('inst_relate', '{key}'), in: type::record('pe', '{key}'), \
+             out: type::record('inst_info', '{key}'), anc: [{}] }}",
             anc.join(", "),
         )
     }

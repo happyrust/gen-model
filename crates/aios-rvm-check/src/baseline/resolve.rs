@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use aios_surreal_compat::TakeSerde;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
@@ -124,12 +125,12 @@ pub async fn load_subtree(db: &Surreal<Any>, root_refno: &str) -> Result<Subtree
         let mut next = Vec::new();
         for owner in &frontier {
             let sql = format!(
-                "SELECT type::string(in) AS refno, record::id(id)[1] AS slot \
+                "SELECT record::id(in) AS refno, record::id(id)[1] AS slot \
                  FROM {}<-pe_owner;",
                 pe_key(owner)
             );
             let mut response = db.query(sql).await.context("查询 PE 成员表失败")?;
-            let rows: Vec<OwnerEdgeRow> = response.take(0).context("解析 PE 成员表失败")?;
+            let rows: Vec<OwnerEdgeRow> = response.take_serde(0).context("解析 PE 成员表失败")?;
             let mut ordered: BTreeMap<(i64, String), String> = BTreeMap::new();
             for row in rows {
                 let child = refno_from_pe_key(&row.refno);
@@ -154,9 +155,9 @@ pub async fn load_subtree(db: &Surreal<Any>, root_refno: &str) -> Result<Subtree
             .collect::<Vec<_>>()
             .join(", ");
         let sql =
-            format!("SELECT type::string(id) AS refno, name, noun FROM [{ids}] WHERE id != NONE;");
+            format!("SELECT record::id(id) AS refno, name, noun FROM [{ids}] WHERE id != NONE;");
         let mut response = db.query(sql).await.context("查询 PE 行失败")?;
-        let rows: Vec<PeRow> = response.take(0).context("解析 PE 行失败")?;
+        let rows: Vec<PeRow> = response.take_serde(0).context("解析 PE 行失败")?;
         for row in rows {
             let refno = refno_from_pe_key(&row.refno);
             let name = row.name.unwrap_or_default().trim().to_string();
@@ -183,14 +184,14 @@ pub async fn find_refno_by_name(
 ) -> Result<Option<String>> {
     let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
     let sql = format!(
-        "SELECT VALUE type::string(id) FROM pe \
+        "SELECT VALUE record::id(id) FROM pe \
          WHERE dbnum = {dbnum} AND name = \"{escaped}\" AND deleted != true;"
     );
     let mut response = db
         .query(sql)
         .await
         .with_context(|| format!("按名字查 pe 失败: {name}"))?;
-    let ids: Vec<String> = response.take(0).context("解析按名字查 pe 的结果失败")?;
+    let ids: Vec<String> = response.take_serde(0).context("解析按名字查 pe 的结果失败")?;
     // 同名多份时不挑：挑错一个，整棵子树都对错了对象。
     match ids.len() {
         1 => Ok(Some(refno_from_pe_key(&ids[0]))),
@@ -309,13 +310,34 @@ pub fn pe_key(refno: &str) -> String {
 pub fn refno_from_pe_key(raw: &str) -> String {
     raw.trim()
         .trim_start_matches("pe:")
-        .trim_matches(|c| c == '⟨' || c == '⟩')
+        .trim_matches(['⟨', '⟩', '`'])
         .replace('_', "/")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subtree_restores_pe_keys_in_slot_order() -> Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("rvm").use_db("subtree").await?;
+        db.query(
+            "CREATE pe:24384_100 SET dbnum=24384, name='/ROOT', noun='BRAN';
+             CREATE pe:24384_104 SET dbnum=24384, name='/FIRST', noun='BEND';
+             CREATE pe:24384_103 SET dbnum=24384, name='/LAST', noun='FLAN';
+             RELATE pe:24384_103->pe_owner:[pe:24384_100,2]->pe:24384_100;
+             RELATE pe:24384_104->pe_owner:[pe:24384_100,1]->pe:24384_100;"
+        ).await?.check()?;
+
+        let root = find_refno_by_name(&db, 24384, "/ROOT").await?.unwrap();
+        assert_eq!(root, "24384/100");
+        let subtree = load_subtree(&db, &root).await?;
+        assert_eq!(subtree.len(), 3);
+        assert_eq!(subtree.children_of(&root), ["24384/104", "24384/103"]);
+        assert_eq!(subtree.noun_of("24384/104"), Some("BEND"));
+        Ok(())
+    }
 
     fn element(refno: &str, name: &str, noun: &str) -> (String, PeElement) {
         (

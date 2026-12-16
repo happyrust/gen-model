@@ -147,6 +147,17 @@ function Find-InStage([string]$Stage, [string]$Needle) {
     return $found
 }
 
+Test '数据库声明版本不兼容时保留已有摆包目录' {
+    $fake = New-FakeRelease
+    $fake.Spec.components += [ordered]@{ id = 'database'; version = '4.0.20'; path = 'bin/surreal.exe' }
+    $marker = Join-Path $fake.Stage '.stack-release-stage'
+    Write-TestFile $marker 'existing'
+    $r = Invoke-Release $fake
+    Assert-Equal 2 $r.Code '拒绝不兼容的数据库版本'
+    Assert-True ($r.Text.Contains('SurrealDB 4.0.2')) '输出应说明所需版本'
+    Assert-Equal 'existing' ([IO.File]::ReadAllText($marker)) '预检失败时保留原摆包目录'
+}
+
 Test '清单：列出来的每个文件都在、大小和校验值都对；目录里没有清单之外的文件；版本信息对' {
     $fake = New-FakeRelease
     $r = Invoke-Release $fake

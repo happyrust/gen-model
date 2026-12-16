@@ -634,7 +634,7 @@ async fn cancel_stops_remaining_without_enqueuing_and_restores_pause() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty_blockers() {
+async fn review_regressions_project_name_initial_pause_yielded_404_skip_and_empty_blockers() {
     let root = temp_root("review-reg");
     let st = Arc::new(Mutex::new(FakeBackendState::new(false, vec![70, 7009, 7010, 7011, 7012, 7013, 7099])));
     {
@@ -737,7 +737,8 @@ async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty
 
     {
         let g = st.lock().unwrap();
-        assert!(g.execute_projects.iter().all(|p| p == "REAL_PROJECT_DIR"), "H1: 必须使用 project.dir={:?}", g.execute_projects);
+        assert!(!g.execute_dbnums.is_empty());
+        assert_eq!(g.execute_projects, vec!["TestProj"; g.execute_dbnums.len()], "入队使用 project.name，目录单独配置");
         assert_eq!(g.pause_calls, 1, "H2: 接管 pending_initial_pause 后整轮结束须暂停队列 1 次");
     }
 

@@ -178,6 +178,7 @@ fn add_real_design(dir: &Path) -> PathBuf {
 async fn exercise() {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("c1").use_db("isolate").await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     let (a, b) = paired_catalogue_dirs();
     let desi = add_real_design(&b);
     publish(&a).await;
@@ -269,6 +270,7 @@ fn a_warm_unrestricted_locator_cannot_authorize_scoped_dependency_rows() {
         use aios_increment::WatchPolicy;
         SUL_DB.connect("mem://").await.unwrap();
         SUL_DB.use_ns("scope").use_db("warm").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&SUL_DB).await;
         let opt = get_db_option();
         let scope = WatchPolicy::from_config(vec![8000]);
         let seeds = BTreeSet::from([RefU64::from_two_nums(24384, 24776)]);
@@ -316,6 +318,7 @@ fn a_process_locator_hit_needs_the_same_effective_watch_set_project_and_scan() {
         use aios_increment::WatchPolicy;
         SUL_DB.connect("mem://").await.unwrap();
         SUL_DB.use_ns("scope").use_db("covered").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&SUL_DB).await;
         let opt = get_db_option();
         let (a, b) = paired_catalogue_dirs();
         add_real_design(&a);

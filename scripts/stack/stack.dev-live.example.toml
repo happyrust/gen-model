@@ -22,10 +22,10 @@ e3d_version = "e3d31"
 mdb = "ALL"
 
 [database]
-exe = "D:/work/plant-code/old/gen-model/bin/surreal.exe"
+exe = "bin/surreal.exe"       # 使用官方 4.0.2
 host = "127.0.0.1"                                               # 待核对：要和现有 DbOption.toml 里的 v_ip 一字不差
 port = 8009
-data_dir = "D:/work/plant-code/old/gen-model/.surreal/ams-8009"  # 待核对：现有数据实际所在的目录
+data_dir = "data/surrealkv"   # 独立数据目录，禁止指向原 RocksDB
 
 [backend]
 exe = "D:/work/plant-code/old/gen-model/target/rvm-check-frontend-20261110/aios-database-release-r3.exe"

@@ -110,27 +110,17 @@ v_ip = "localhost"
 v_port = 8009
 v_user = "root"
 v_password = "root"
-#【修订 2026-09-13，ADR-074】只有 mem / rocksdb 两档：mem = 数据库在服务进程内，退出即消失；
-# rocksdb = 连 v_ip:v_port 上那台**已经在跑、以 RocksDB 后端起的** surreal
-#（scripts/Start-Surreal8009.ps1），服务只连接、不拉起数据库。
-#【变更 2026-10，ADR-083 二次修订】store_mode 在本文件**生效**，但身份是配置向导第②步
-#「外部库 external / 内存库 memory」落盘的那一格：介质按 环境变量 AIOS_STORE_MODE > 本键 >
-# 默认 rocksdb 三层裁决——环境变量没说时按这里写的跑，两边不同档启动会并排点名「两边不是同一档」。
-# 退役别名（external / spawned-* / kv-mem / embedded-mem / memory）写了仍认但会被点名；
-# in_memory_db 与 AIOS_IN_MEMORY_DB 只点名不生效。
-# 本文件当前不写它：本机开发档由启动脚本递 AIOS_STORE_MODE（Start-AiosDatabaseManual.ps1 /
-# Run-*.ps1 已带 rocksdb），先跑 Start-Surreal8009.ps1 把库起起来。配合下面的 incremental-overlay：
-# kv-mem 只留新生成的 root overlay，冷 root 直接查 RocksDB。
-# 沿革：2026-09-18 前这里写的是 store_mode = "rocksdb"；2026-09-18~2026-10 期间本键曾随
-#「介质只由环境变量决定」退出，后随「向导里可选 external / memory」恢复生效。
-# RocksDB durable mode keeps only newly generated root overlays in kv-mem.
-# Cold roots are queried directly from RocksDB and never hydrated into kv-mem.
+# 4.0.2 兼容分支默认连接独立的 SurrealKV 实例。服务只连接，数据库由启动脚本管理。
+# 介质优先级为 AIOS_STORE_MODE、向导写入的 store_mode、默认 surrealkv。
+# mem 使用进程内临时库，进程退出即丢失数据。校审写入需要持久库。
+# 旧 rocksdb 配置只保留识别能力，不可用 4.x 打开旧数据目录。
+# 本文件不预选介质。模型缓存仅保留新生成的根，冷根直接读取外部持久库。
 model_cache_mode = "incremental-overlay"
 
 #【新增 2026-08-27；退役 2026-09-18，ADR-083】in_memory_db —— store_mode 之前的旧开关，
 # 只表达得了 mem 那一档。写了不生效、只会在启动日志被点名；
 # 环境变量 AIOS_IN_MEMORY_DB 同样不再决定介质。要选介质：向导第②步（写进 store_mode），
-# 或启动前设 AIOS_STORE_MODE=mem / rocksdb。
+# 或启动前设 AIOS_STORE_MODE=mem / surrealkv。
 # /health 的 in_memory_db 栏仍在（按生效介质派生），供老客户端读。
 # in_memory_db = true
 pe_chunk = 300
@@ -390,7 +380,7 @@ model_memory_slice_elements = 8000
 #  7997 单库整库一遍装到 176,982 条 643.8 MB；RSS 2.04 GB 里这两块合计 0.93 GB）：
 # model_overlay_max_roots —— 进程内模型投影 overlay 最多常驻多少个根。超了按最近一次盖回执的先后
 #   逐出「已 durable ACK 且与回执逐字相符」的根（整根记录 + 回执 + ACK 一起掉），未落盘的不丢；
-#   只在 rocksdb 介质下生效，逐出后读路直读 RocksDB、便宜路回退 regen、RoomOnly 整库房间重算从库读冷根。
+#   只在持久介质下生效，逐出后直接读外部库、便宜路回退 regen、RoomOnly 整库房间重算从库读冷根。
 #   按样例估算，10,000 根约 138 MB。
 #   看现值：/health.model_cache.overlay（根数 / 估算字节 / 累计逐出）；环境变量 AIOS_MODEL_OVERLAY_MAX_ROOTS 压过本键。
 # model_element_cache_max_entries —— 生成用 DbSet 池级元素缓存最多装多少个元素，满了整张清（每份 DbSet

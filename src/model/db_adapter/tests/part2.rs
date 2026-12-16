@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use super::*;
 use super::super::*;
 
@@ -189,18 +190,18 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
     async fn topology(db: &Surreal<Any>) -> Vec<String> {
         #[derive(serde::Deserialize)]
         struct Edge {
-            i: String,
-            o: String,
+            i: SurThing,
+            o: SurThing,
             room_num: String,
         }
         let mut response = db
-            .query("SELECT <string>in AS i, <string>out AS o, room_num FROM room_panel_relate;")
+            .query("SELECT in AS i, out AS o, room_num FROM room_panel_relate;")
             .await.expect("topology edges").check().expect("topology statement");
         let mut edges = response
-            .take::<Vec<Edge>>(0)
+            .take_serde::<Vec<Edge>>(0)
             .expect("topology rows")
             .into_iter()
-            .map(|edge| format!("{}->{} {}", edge.i, edge.o, edge.room_num))
+            .map(|edge| format!("{}->{} {}", record_id_raw(&edge.i), record_id_raw(&edge.o), edge.room_num))
             .collect::<Vec<_>>();
         edges.sort();
         edges
@@ -1110,8 +1111,7 @@ async fn a_failed_model_write_leaves_no_room_edge_behind() {
     let db = surreal_mem().await;
     seed_pe(&db).await;
     db.query(
-        "DEFINE TABLE inst_relate SCHEMALESS; \
-         DEFINE EVENT boom ON TABLE inst_relate WHEN $after.generic = 'BOOM' THEN { THROW 'boom' };",
+        "DEFINE EVENT boom ON TABLE inst_relate WHEN $after.generic = 'BOOM' THEN { THROW 'boom' };",
     )
     .await.expect("define event").check().expect("define event statements");
     let mut doomed = room_record(ROOM_ROOT_A, 100., 200.);
@@ -1166,8 +1166,7 @@ async fn a_failed_ancestor_cannot_steal_an_uncommitted_shared_record_from_a_nest
     let ancestor_root = RefNo::new(24383, 1);
     let nested_root = RefNo::new(24383, 30);
     db.query(
-        "DEFINE TABLE inst_relate SCHEMALESS; \
-         DEFINE EVENT boom ON TABLE inst_relate WHEN $after.generic = 'BOOM' THEN { THROW 'boom' };",
+        "DEFINE EVENT boom ON TABLE inst_relate WHEN $after.generic = 'BOOM' THEN { THROW 'boom' };",
     )
     .await.expect("define event").check().expect("define event statements");
     let mut doomed = room_record(ROOM_ROOT_A, 100., 200.);
@@ -1308,7 +1307,7 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
             .query(format!("SELECT VALUE model_sesno FROM dbnum_watermark:{dbnum};"))
             .await.expect("read model watermark").check().expect("model watermark statement");
         response
-            .take::<Vec<i32>>(0)
+            .take_serde::<Vec<i32>>(0)
             .expect("model watermark rows")
             .into_iter()
             .next()
@@ -1406,7 +1405,7 @@ fn room_membership_is_computed_per_root_before_the_write_and_rides_the_same_tran
     let commit_at = group.find("commit_publication_transaction(db, statements").expect("提交");
     assert!(render_at < attach_at && attach_at < pack_at && pack_at < commit_at, "顺序：渲几何 → 房间边 → 装块 → 提交");
     assert!(
-        !group.contains("type::thing('gen_root'") && !group.contains("receipt_body"),
+        !group.contains("type::record('gen_root'") && !group.contains("receipt_body"),
         "persist_group 不再渲任何逐根回执行（ADR-079）"
     );
     let accept = pin_slice(&production, "fn accept_group_outcome(", "\n}\n");
@@ -1523,7 +1522,7 @@ async fn memory_model_publication_does_not_require_or_copy_attributes() {
     .await.expect("publish model into an empty memory database");
     assert_eq!(count(&db, "inst_relate").await, 2);
     assert_eq!(count(&db, "pe").await, 0);
-    assert_eq!(count(&db, "ATT_EQUI").await, 0);
+    assert!(!table_exists(&db, "ATT_EQUI").await, "模型发布不应创建动态属性表");
     assert_eq!(count(&db, "ATT_UDA").await, 0);
     assert_eq!(count(&db, "pe_owner").await, 0);
 }
@@ -1573,12 +1572,12 @@ fn a_spooled_root_carries_its_pe_ptset_rows_only_when_the_overlay_has_them() {
     assert!(tombstone.contains("DELETE (SELECT VALUE id FROM pe_ptset WHERE root = pe:⟨24383_1⟩);"));
 }
 
-/// 落库：`pe_ptset` 行与模型行同一次发布落下，`gy_common.surql`（含建表 / 索引）原文灌进内存库后长度函数就能算；
+/// `pe_ptset` 行与模型行同一次发布落下，长度函数依赖 `common.surql` 与 `gy_common.surql`。
 #[tokio::test]
 async fn pe_ptset_rows_land_with_the_publication_and_feed_the_length_functions() {
     let db = surreal_mem().await;
-    db.query(aios_core::function::embedded_script("gy_common.surql").expect("aios_core 内置了 gy_common.surql"))
-        .await.expect("gy_common.surql");
+    crate::store_ops::embedded_surql::define_embedded_functions_on(&db)
+        .await.expect("安装点集和长度函数及其依赖");
     seed_pe(&db).await;
     db.query(
         "UPDATE pe:⟨24383_500⟩ SET noun = 'FTUB', refno = refno:⟨24383_500⟩, dbnum = 7999; \
@@ -1634,17 +1633,17 @@ async fn pe_ptset_rows_land_with_the_publication_and_feed_the_length_functions()
                  RETURN (SELECT VALUE generator FROM ONLY pe_ptset:⟨24383_500⟩);",
             )
             .await.expect("query").check().expect("query statements");
-        let length: Option<f64> = response.take(0).expect("len");
+        let length: Option<f64> = response.take_serde(0).expect("len");
         assert!((length.expect("length") - 2000.0).abs() < 1e-9, "batched={batched}");
-        let bore: Option<f64> = response.take(1).expect("bore");
+        let bore: Option<f64> = response.take_serde(1).expect("bore");
         assert_eq!(bore, Some(500.0));
-        let reason: Option<String> = response.take(2).expect("reason");
+        let reason: Option<String> = response.take_serde(2).expect("reason");
         assert_eq!(reason.as_deref(), Some("no catalogue chain"));
-        let count_field: Option<i64> = response.take(3).expect("count");
+        let count_field: Option<i64> = response.take_serde(3).expect("count");
         assert_eq!(count_field, Some(0));
-        let sesno: Option<i64> = response.take(4).expect("sesno");
+        let sesno: Option<i64> = response.take_serde(4).expect("sesno");
         assert_eq!(sesno, Some(42));
-        let generator: Option<i64> = response.take(5).expect("generator");
+        let generator: Option<i64> = response.take_serde(5).expect("generator");
         assert_eq!(generator, Some(i64::from(e3d_model::PTSET_EVAL_VERSION)));
         store.commit(
             ProjectionScope::Current,
@@ -1796,7 +1795,7 @@ async fn bracketed_roots_cleanup_predicates_are_planned_through_indexes() {
         .collect::<Vec<_>>();
     assert_eq!(top_selects.len(), 7, "{top_selects:?}");
     for select in &top_selects {
-        let owners = "[type::thing('pe','7997_1'), type::thing('pe','7997_2'), type::thing('pe','7997_3')]";
+        let owners = "[type::record('pe','7997_1'), type::record('pe','7997_2'), type::record('pe','7997_3')]";
         let full_sql = if select.contains("$mirror_owners") {
             format!("LET $mirror_owners = {owners};\n{select} EXPLAIN FULL;")
         } else if select.contains("$mirror_infos") {
@@ -1810,9 +1809,9 @@ async fn bracketed_roots_cleanup_predicates_are_planned_through_indexes() {
             select.contains("$mirror_owners") || select.contains("$mirror_infos") || select.ends_with("in IN $c"),
         );
         let mut resp = db.query(full_sql).await.unwrap().check().unwrap();
-        let plan = resp.take::<surrealdb::Value>(take_idx).unwrap().to_string();
+        let plan = surrealdb::types::ToSql::to_sql(&resp.take::<surrealdb::types::Value>(take_idx).unwrap());
         assert!(
-            !plan.contains("Iterate Table")
+            !plan.contains("TableScan")
                 && (plan.contains("idx_inst_relate_anc")
                     || plan.contains("idx_inst_relate_in")
                     || plan.contains("idx_tubi_relate_anc")
@@ -1866,7 +1865,7 @@ async fn bracketed_roots_deletion_matches_per_root_deletion_across_all_tables() 
     db_batched.query(batch_sql).await.unwrap().check().unwrap();
     let mut resp_a = db_batched.query(dump_sql).await.unwrap().check().unwrap();
     let dump_a = (0..8)
-        .map(|i| resp_a.take::<surrealdb::Value>(i).unwrap().to_string())
+        .map(|i| surrealdb::types::ToSql::to_sql(&resp_a.take::<surrealdb::types::Value>(i).unwrap()))
         .collect::<Vec<_>>();
     let db_serial = surreal_mem().await;
     db_serial.query(&setup).await.unwrap().check().unwrap();
@@ -1876,7 +1875,7 @@ async fn bracketed_roots_deletion_matches_per_root_deletion_across_all_tables() 
     }
     let mut resp_b = db_serial.query(dump_sql).await.unwrap().check().unwrap();
     let dump_b = (0..8)
-        .map(|i| resp_b.take::<surrealdb::Value>(i).unwrap().to_string())
+        .map(|i| surrealdb::types::ToSql::to_sql(&resp_b.take::<surrealdb::types::Value>(i).unwrap()))
         .collect::<Vec<_>>();
     assert_eq!(dump_a, dump_b, "合批墓碑与逐根墓碑后的 8 张表状态必须逐行相同");
     assert!(dump_a[0].contains("keep_k") && !dump_a[0].contains("r1_k") && !dump_a[0].contains("r2_leg"));
