@@ -1417,6 +1417,7 @@ mod tests {
             .use_db("room_lookup")
             .await
             .expect("namespace");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         // 边按关系写（生产写路是 `INSERT RELATION`）：`RELATE` 只挂图键，不建 `pe` 行——下面的「夹具没有属性行」断言正是要证
         db.query(
             "RELATE pe:24383_500->room_relate:edge->pe:24383_10 SET \

@@ -833,6 +833,7 @@ async fn discovery_admits_never_initialized_meta_libraries_while_the_gate_is_clo
     use crate::runtime_exec::increment_host::DataPhase;
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("meta_admission_test").await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     let tmp = tempfile::tempdir().expect("tempdir");
     let ams_dir = tmp.path().join("AvevaMarineSample").join("ams000");
     std::fs::create_dir_all(&ams_dir).unwrap();

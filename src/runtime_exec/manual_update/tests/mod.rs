@@ -129,6 +129,7 @@ fn unit_task(dbnum: u32, root: u64, end_sesno: i32, attempts: u32) -> UnitTask {
 async fn mem_db(label: &str) -> surrealdb::Surreal<surrealdb::engine::any::Any> {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("manual_update").use_db(label).await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     db
 }
 

@@ -690,6 +690,7 @@ fn the_rollback_line_reports_disposition_not_a_presumed_enqueue() {
 async fn the_scan_verdict_and_observation_use_the_given_database() {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("increment").use_db("scan_on").await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     let mgr = super::super::offline_manager_for_tests();
     let check = super::super::IncrementWatcher::new(&mgr)
         .scan_and_check_file_on(&db, "AMS", std::path::Path::new("ams7997"), "ams7997", "DESI", 7997, 12)

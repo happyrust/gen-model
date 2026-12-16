@@ -525,6 +525,7 @@ mod valid_inst_tests {
             .use_db("zero_parse_insts")
             .await
             .expect("use staging db");
+        crate::store_ops::embedded_surql::define_test_tables(&staging).await;
         let self_packed: i64 = ((24384u64 << 32) | 24829u64) as i64;
         let owner_packed: i64 = ((24384u64 << 32) | 24828u64) as i64;
         staging
@@ -901,9 +902,9 @@ mod tests {
     #[tokio::test]
     async fn cascade_target_probe_plans_through_tubi_relate_in_index() {
         let db = mem_db().await;
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
-            "DEFINE TABLE tubi_relate SCHEMALESS;\n\
-             DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
+            "DEFINE INDEX idx_tubi_relate_in ON TABLE tubi_relate COLUMNS in;\n\
              INSERT RELATION INTO tubi_relate [\
                { id: tubi_relate:[pe:24383_81000, 0], in: pe:24383_81000, out: inst_info:zz_tube_a }\
              ] RETURN NONE;",

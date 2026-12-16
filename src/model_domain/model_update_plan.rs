@@ -1952,6 +1952,7 @@ mod tests {
             .use_db("with_row")
             .await
             .expect("with_row ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&with_row).await;
         // `#[serde(default)]` 只在字段缺席时生效，显式 NONE 会解码失败）。真实 `pe` 行总有名字。
         with_row
             .query(format!(
@@ -1968,6 +1969,7 @@ mod tests {
             .use_db("without_row")
             .await
             .expect("without_row ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&without_row).await;
         let window = || {
             BTreeMap::from([(
                 42u32,
