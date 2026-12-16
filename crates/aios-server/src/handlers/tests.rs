@@ -1847,6 +1847,28 @@ fn reinitialize_scope_never_gates_sys_meta() {
     );
 }
 
+#[test]
+fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
+    use aios_database::spatial::tree_view::{LeafSelector, room_tree_params};
+
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/rooms/7997_1/tree?{args}").parse().unwrap();
+        Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0
+    };
+    let request = parse("leaf_page=2&tubes=1&radius=15");
+    let options = tree_options(&request.leaves).unwrap();
+    assert_eq!(options.only, Some(LeafSelector::Page(2.try_into().unwrap())));
+    assert!(options.tubes);
+    let room = RefU64::from_two_nums(7997, 1);
+    let params = room_tree_params(room, &request.query).unwrap();
+    assert_eq!(params.target, query::Target::Refno(room));
+    assert_eq!(params.radius, 15.0);
+    for args in ["leaf_page=0", "leaf_page=1&unit=7997_2", "leaf_page=1&other_noun=PANE"] {
+        let error = tree_options(&parse(args).leaves).unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 #[tokio::test]
 async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
     use aios_database::spatial::state::SpatialTreeState;

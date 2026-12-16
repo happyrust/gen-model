@@ -2557,13 +2557,19 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 | `page` / `per_page` | `page` 从 1 起；`per_page` 默认 500、夹在 `1..=1000`（超出钳位，不报错） |
 | `source_mode` | `aabb`（默认：源 = 目标含子树的并集盒）\| `bran_centerline`（源 = 这条 BRAN 的真实中心线走廊，见 §4.13.1）；大小写不敏感；只能与 `refno` 搭配，与 `x,y,z` 同给 400 |
 
-- **中心**：点模式 `center.source = "position"`。refno 模式先在 `ModelMemoryStore` 里并「来源是目标或祖先链含目标、`mesh_id`
-  非空、盒可用」的记录（与 `/api/v1/query` 的 `model.spatial.bounds` subtree 口径逐字相同），投影里没有再看树上该 refno 自己的
-  条目（`AccelerationTree::entries_of`，只读、不触发索引重建），仍无盒的在册房间使用常驻面板的并集。
-  其他无盒节点（如重启后的 BRAN、PIPE）在锁外按 `/model/records` 的读源取子树中有效几何的并集，按构件 Refno 排除自身子树。
-  所有来源均无可用几何才返回 **404 `not_found`**（消息「…还没生成过模型」；
-  客户端提示先显示该构件，接口内**不**隐式 `ensure`——把生成塞进查询会让一次 GET 挂 120 s，计划 §5-3 按 (a)）。
-  解出来的是目标含子树的并集盒，`center.source = "refno_aabb_center"`。
+- **中心**。点查询直接使用世界坐标，`center.source = "position"`。Refno 查询以目标及其子树的有效几何并集盒为范围，
+  `center.source = "refno_aabb_center"`。`include_self=false` 排除目标和贡献几何的子树成员。
+  在册房间优先使用常驻面板的并集盒，排除全部在册面板。完整投影按目标或上级生成根的当前回执读取，限定在目标子树内。
+  缺少完整回执时，即使目标自身有索引盒，服务端也会在空间树读锁外按 `/model/records` 的路由读取已有模型记录。
+  缺少完整回执且未读到有效记录时，依次尝试局部投影和目标索引盒。此时 `warnings` 会提示子树完整性无法确认，距离与自身排除可能有误。
+  完整回执已确认子树没有有效几何，或所有来源都没有可用几何时，返回 **404 `not_found`**。
+  查询不触发生成。BRAN 中心线的范围与排除规则见 §4.13.1。
+- **命中版本**。`nearby` 和 `nearby/refnos` 仅在 `dedup_refno=true` 时返回顶层字符串 `match_revision`。
+  `nearby/tree` 和 `rooms/{refno}/tree` 始终返回该字段。同一项目中，查询起点、有效过滤条件和去重命中相同的请求可跨接口比较。
+  服务端按距离、库号、Refno 的固定顺序计算摘要，覆盖起点几何、半径、形状、过滤条件、候选是否截断，以及每个命中的
+  Refno、noun、专业、库号、距离和最近盒。等距的多个盒按坐标确定唯一结果。版本在分页和 `result_cap` 截断前计算。
+  `sort`、`page`、`per_page`、树的明细选择器和 `tubes` 不影响命中版本。
+  客户端只比较版本字符串是否相等。版本不锁定数据，也不能代替 `truncated_candidates` 或 `truncated_results` 检查。
 - **距离口径**（与前端本地扫描 `aabbMinDistanceToPoint` 同口径，两条纯函数有单测钉住）：点模式是候选盒到点的最小表面距离
   （盒内为 0；sphere 走 rstar `locate_within_distance(p, r²)`，即 `sqrt(distance_2)`；cube 是与 `center ± r` 的盒相交）；
   refno 模式是候选盒到目标并集盒的最小表面距离（逐轴 `max(0, a.min − b.max, b.min − a.max)` 的欧氏范数；sphere 再按 `≤ r`
@@ -2874,10 +2880,16 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 - 场景过滤需要全树明细时可指定 `leaf_page=1`。首批从 1 开始，非法值返回 400。小树仍一次返回全部明细。
   超过上限时，每批保留完整树结构和相同计数，返回 `leaf_pages`（总批数） 和 `inlined = "leaf_page:N"`。按单元 Refno 或其他构件类型整组分批，
   同一组的所有房间、专业、构件及直管只在同一批带明细。单组超过上限时独占一批。超出总批数的请求只返回结构和计数。
-  未指定批次时原有响应不变。跨批读取如遇模型版本变化，客户端应重新查询。
+- **树版本**。两条树路由均返回顶层字符串 `tree_revision`。它基于 `match_revision`，还覆盖房间定义版本、完整的房间归属、专业分组、
+  交付单元类型、单元编号与名称、其他构件分组以及各组的全部构件，包括本批省略的明细。
+  `tubes=1` 时还包括直管截断状态，以及每个已归组直管的身份、两端类型、距离、长度、包围盒、有效性和跨房放置。
+  相同数据下，改变 `unit`、`other_noun` 或 `leaf_page` 不改变两个版本。
+  合并明细前，客户端应核对树版本。将树与构件列表或编号集合一起使用前，应核对命中版本。版本变化时丢弃待合并的结果并重新查询。
+  旧版服务可能省略版本字段，缺失值无法证明两份结果一致。
 
 ```json
 { "center": { "x": 1.0, "y": 2.0, "z": 3.0, "source": "refno_aabb_center" }, "radius": 3000, "shape": "sphere",
+  "match_revision": "…", "tree_revision": "…",
   "total_count": 1055,
   "candidate_count": 3940, "truncated_candidates": false, "candidate_cap": 200000,
   "leaves_inline": true, "leaf_cap": 5000, "leaf_count": 1061,
@@ -2915,7 +2927,7 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 - **叶子**：`leaf_count` 是叶子放置数（跨房构件每间房各算一次）；≤ `leaf_cap`（5000）时全部 `elements` 内联、`leaves_inline = true`；
   超过就整体省略（所有 `elements` 键不出现）、`leaves_inline = false`，客户端按 `unit=` / `other_noun=` 再取一组——那一次响应里只有
   被点到的单元 / noun 组带 `elements`，`inlined` 字段说明是哪一组（`unit:24381_1200` / `other_noun:PANE`），`leaves_inline` 仍为 `false`。
-- 与 `nearby` / `nearby/refnos` 的关系：同参数下 `total_count` = `nearby/refnos` 的 `refnos` 去重数；显式选房时 `room_status` / `warnings` 同一份。
+- 同参数且命中版本相同时，树的 `total_count` 等于 `nearby/refnos?dedup_refno=true` 的 `total_count`，即使编号列表被截断也成立。
   自动归房时，`room_status.rooms` 只列命中的真实房间，`matched` 为去重构件总数，含未归属构件。树响应不重复给 `filter_options` / `spec_groups` / `groups`。
 - 错误：显式选房时，不在册房间 400，房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
   （404 / 503 / 422 `identity_mismatch`）。
@@ -2959,12 +2971,12 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 出处同 §4.13.5（计划 §4.5，给模型树 ROOM 标签页在 gen-model-v1 源下浏览一间房）；实现 `spatial_tree_view::room_tree_params` +
 `handlers::spatial_room_tree`，之后与 §4.13.5 同一条流水线。
 
-- **范围就是这间房**：目标 = 路径里的房间（`a_b`；同 `nearby?refno=` 的口径，它的并集盒来自投影里祖先链含它的记录——也就是它名下的
-  面板——投影没有再看树上它自己的条目），`shape=cube`，`rooms=` 它自己，`include_self=false`（房间自己的面板不算成员）。
+- **范围就是这间房**。路径指定房间（`a_b`），按 §4.13 的规则取面板并集盒，固定使用 `shape=cube`、`rooms=<房间 Refno>` 和
+  `include_self=false`，房间自己的面板不算成员。
   `radius` 在这里是**盒的外扩量**，缺省 0 = 只要与房间盒相交、上限同 `nearby`（100 000 mm）。
 - **不接受** `refno` / `x,y,z` / `source_mode` / `rooms`（都 400，范围与房间已由路径定死）；其余过滤（`nouns` / `keyword` /
-  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun`）、`tubes=1`（§4.13.5，2026-09-22）透传。
-- 响应同 §4.13.5，`rooms[]` 恒一条、`center.source = refno_aabb_center`。房间从没生成过面板模型（投影与树里都没有它的盒）→ 404
+  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun` / `leaf_page`）、`tubes=1`（§4.13.5）透传。
+- 响应同 §4.13.5，含 `match_revision` 和 `tree_revision`。`rooms[]` 恒一条、`center.source = refno_aabb_center`。房间从没生成过面板模型（投影与树里都没有它的盒）→ 404
   `not_found`；不在册（名字不含房间关键词或房间号不合规）→ 400；房间体制不可用 → 422 `rooms_unavailable`。
 
 #### 4.13.7 `GET /api/v1/spatial/nearby/branches` — 一条 BRAN 周边的 BRAN 根：候选折成所属管道 + 当前投影的隐式管身（2026-10-22）
