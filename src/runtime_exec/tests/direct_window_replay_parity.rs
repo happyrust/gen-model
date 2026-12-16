@@ -1,10 +1,8 @@
-//! 直写版崩溃重放对拍（ADR-056 实施约束 3 / spec 035 T171，R1）。
-//! 接替 `staging/parity.rs` 里随 kv-mem 暂存退役的三条「写回前零落盘」用例：暂存路径
-//! 靶的是「写回之前持久层不得变」，直写路径没有这个不变量——它靶的是 **ADR-001 的
-//! plan 2026-09-06 §3 D2）与兼容路（`render_persist_statements` → old-pdms-io `to_surql` /
+//! 直写和崩溃重放对拍。按业务表比较重放与一次成功的终态，另验水位和缓存失效。
 
 #![cfg(test)]
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap};
 
 use aios_e3d_record::ele_data::EleData;
@@ -17,7 +15,7 @@ use crate::runtime_exec::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHU
 use crate::model_domain::increment_tail::render_finalize_tail;
 use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::runtime_exec::table_parity::{
-    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
+    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables, table_names,
 };
 use aios_increment::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
 
@@ -209,18 +207,18 @@ async fn watermark(db: &Surreal<Any>) -> Option<i32> {
     let mut response = db
         .query(format!("RETURN dbnum_watermark:{DBNUM}.applied_sesno;"))
         .await.expect("watermark transport");
-    response.take(0).expect("watermark value")
+    response.take_serde(0).expect("watermark value")
 }
 
 async fn write_state_status(db: &Surreal<Any>) -> Option<String> {
     let mut response = db
         .query(format!("RETURN {WRITE_STATE_TABLE}:{DBNUM}.status;")).await.expect("write state transport");
-    response.take(0).expect("write state status")
+    response.take_serde(0).expect("write state status")
 }
 
 async fn ids(db: &Surreal<Any>, sql: String) -> Vec<String> {
     let mut response = db.query(sql).await.expect("query transport");
-    let mut rows: Vec<String> = response.take(0).expect("take ids");
+    let mut rows: Vec<String> = response.take_serde(0).expect("take ids");
     rows.sort();
     rows
 }
@@ -309,7 +307,7 @@ async fn the_direct_window_lands_the_expected_shapes() {
     // 软删：只翻 pe.deleted。
     let mut response = db
         .query(format!("RETURN {gone}.deleted;")).await.expect("deleted transport");
-    let deleted: Option<bool> = response.take(0).expect("deleted flag");
+    let deleted: Option<bool> = response.take_serde(0).expect("deleted flag");
     assert_eq!(deleted, Some(true), "Deleted 渲染成软删");
 
     // 折叠：两次 Modified 合成一条 MERGE——NAME 与 FUNC 都在、PURP 被置空。
@@ -319,10 +317,10 @@ async fn the_direct_window_lands_the_expected_shapes() {
             f.equi, f.equi, f.equi
         ))
         .await.expect("equi transport");
-    let name: Option<String> = response.take(0).expect("NAME");
-    let func: Option<String> = response.take(1).expect("FUNC");
-    let purp: Option<String> = response.take(2).expect("PURP");
-    let pe_name: Option<String> = response.take(3).expect("pe.name");
+    let name: Option<String> = response.take_serde(0).expect("NAME");
+    let func: Option<String> = response.take_serde(1).expect("FUNC");
+    let purp: Option<String> = response.take_serde(2).expect("PURP");
+    let pe_name: Option<String> = response.take_serde(3).expect("pe.name");
     assert_eq!(name.as_deref(), Some("/RP-EQUI-2"), "会话 42 的 NAME 修改在折叠后仍落库");
     assert_eq!(func.as_deref(), Some("pump"), "会话 43 的 FUNC 修改在折叠后仍落库");
     assert_eq!(purp, None, "deleted_explicit_attrs 渲染成 null，属性被置空");
@@ -345,8 +343,8 @@ async fn the_direct_window_lands_the_expected_shapes() {
     assert!(stale_slots.is_empty(), "旧世代子槽位必须被清掉: {stale_slots:?}");
     let mut response = db
         .query(format!("RETURN {reused}.noun; RETURN {new_box}.noun;")).await.expect("noun transport");
-    let reused_noun: Option<String> = response.take(0).expect("reused noun");
-    let new_noun: Option<String> = response.take(1).expect("new noun");
+    let reused_noun: Option<String> = response.take_serde(0).expect("reused noun");
+    let new_noun: Option<String> = response.take_serde(1).expect("new noun");
     assert_eq!(reused_noun.as_deref(), Some("BOX"), "pe 行整行替换成新世代");
     assert_eq!(new_noun.as_deref(), Some("BOX"));
 
@@ -355,7 +353,7 @@ async fn the_direct_window_lands_the_expected_shapes() {
     // `None`，不许静默改。
     let mut response = db
         .query(format!("RETURN NOZZ:⟨{}⟩.NAME;", f.reused)).await.expect("nozz transport");
-    let lingering: Option<String> = response.take(0).expect("NOZZ row");
+    let lingering: Option<String> = response.take_serde(0).expect("NOZZ row");
     assert_eq!(lingering.as_deref(), Some("/RP-OLD-NOZZ"), "今天 refno 复用不清旧 noun 行（已知残留，P4 TypeChanged 收口时翻转本断言）");
 }
 
@@ -709,7 +707,7 @@ async fn the_rollback_takes_every_face_back_to_s_and_leaves_the_older_rows_alone
             "SELECT applied_sesno, model_sesno FROM ONLY dbnum_watermark:{DBNUM};"
         ))
         .await.expect("watermark transport");
-    let marks: Option<Marks> = response.take(0).expect("watermark row");
+    let marks: Option<Marks> = response.take_serde(0).expect("watermark row");
     let marks = marks.expect("watermark row exists");
     assert_eq!(
         (marks.applied_sesno, marks.model_sesno),
@@ -734,11 +732,11 @@ async fn the_production_window_lands_the_expected_shapes() {
             f.gone
         ))
         .await.expect("tombstone transport");
-    assert_eq!(response.take::<Option<bool>>(0).unwrap(), Some(true));
-    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
-    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some(f.equi.to_string().as_str()));
-    assert_eq!(response.take::<Option<i64>>(3).unwrap(), Some(END_SESNO as i64));
-    assert_eq!(response.take::<Option<String>>(4).unwrap(), None, "被删元素的 noun 行随删除块消失");
+    assert_eq!(response.take_serde::<Option<bool>>(0).unwrap(), Some(true));
+    assert_eq!(response.take_serde::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
+    assert_eq!(response.take_serde::<Option<String>>(2).unwrap().as_deref(), Some(f.equi.to_string().as_str()));
+    assert_eq!(response.take_serde::<Option<i64>>(3).unwrap(), Some(END_SESNO as i64));
+    assert_eq!(response.take_serde::<Option<String>>(4).unwrap(), None, "被删元素的 noun 行随删除块消失");
 
     // 被删元素在 owner 名下的边没了；EQUI 的 children 边 = 终态。
     let children = ids(&db, format!("SELECT VALUE record::id(in) FROM pe_owner WHERE out = {equi};")).await;
@@ -750,9 +748,9 @@ async fn the_production_window_lands_the_expected_shapes() {
     let mut response = db
         .query(format!("RETURN EQUI:⟨{}⟩.NAME; RETURN EQUI:⟨{}⟩.FUNC; RETURN {equi}.name;", f.equi, f.equi))
         .await.expect("equi transport");
-    assert_eq!(response.take::<Option<String>>(0).unwrap().as_deref(), Some("/RP-EQUI-2"));
-    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("pump"));
-    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some("/RP-EQUI-2"));
+    assert_eq!(response.take_serde::<Option<String>>(0).unwrap().as_deref(), Some("/RP-EQUI-2"));
+    assert_eq!(response.take_serde::<Option<String>>(1).unwrap().as_deref(), Some("pump"));
+    assert_eq!(response.take_serde::<Option<String>>(2).unwrap().as_deref(), Some("/RP-EQUI-2"));
 
     // refno 复用：旧出向边与旧子槽位清掉、只剩新 owner 边；旧 noun（NOZZ）行随删除块消失。
     let owners = ids(
@@ -766,9 +764,9 @@ async fn the_production_window_lands_the_expected_shapes() {
     let mut response = db
         .query(format!("RETURN NOZZ:⟨{}⟩.NAME; RETURN {reused}.noun; RETURN BOX:⟨{}⟩.NAME;", f.reused, f.reused))
         .await.expect("reused transport");
-    assert_eq!(response.take::<Option<String>>(0).unwrap(), None, "换 noun 的旧表行随删除块消失（D2）");
-    assert_eq!(response.take::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
-    assert_eq!(response.take::<Option<String>>(2).unwrap().as_deref(), Some("/RP-REUSED-BOX"));
+    assert_eq!(response.take_serde::<Option<String>>(0).unwrap(), None, "换 noun 的旧表行随删除块消失（D2）");
+    assert_eq!(response.take_serde::<Option<String>>(1).unwrap().as_deref(), Some("BOX"));
+    assert_eq!(response.take_serde::<Option<String>>(2).unwrap().as_deref(), Some("/RP-REUSED-BOX"));
 }
 
 // ───────────────────── 整棵子树被删（GitHub #30 EQUI + BOX、#18 BRAN + 管件）─────────────────────
@@ -952,27 +950,27 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
                 ))
                 .await.expect("tombstone transport");
             assert_eq!(
-                response.take::<Option<bool>>(0).unwrap(),
+                response.take_serde::<Option<bool>>(0).unwrap(),
                 Some(true),
                 "{label} {noun} {refno}: 子树成员都得落墓碑（#30：子元素 deleted=false）"
             );
             assert_eq!(
-                response.take::<Option<String>>(1).unwrap().as_deref(),
+                response.take_serde::<Option<String>>(1).unwrap().as_deref(),
                 Some(*noun),
                 "{label} {refno}: 墓碑保留 noun"
             );
             assert_eq!(
-                response.take::<Option<String>>(2).unwrap(),
+                response.take_serde::<Option<String>>(2).unwrap(),
                 Some(owner.to_string()),
                 "{label} {refno}: 墓碑保留 owner"
             );
             assert_eq!(
-                response.take::<Option<i64>>(3).unwrap(),
+                response.take_serde::<Option<i64>>(3).unwrap(),
                 Some(END_SESNO as i64),
                 "{label} {refno}: 墓碑 sesno = 删除会话"
             );
             assert_eq!(
-                response.take::<Option<String>>(4).unwrap(),
+                response.take_serde::<Option<String>>(4).unwrap(),
                 None,
                 "{label} {noun}:{refno}: noun 行随删除块消失（#30：名词属性行完整残留）"
             );
@@ -1008,12 +1006,12 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
                 .query(format!("RETURN {key}.deleted; RETURN {noun}:⟨{refno}⟩.NAME;"))
                 .await.expect("survivor transport");
             assert_eq!(
-                response.take::<Option<bool>>(0).unwrap(),
+                response.take_serde::<Option<bool>>(0).unwrap(),
                 Some(false),
                 "{label} {noun} {refno}: 不在被删子树里的元素不许被连带"
             );
             assert_eq!(
-                response.take::<Option<String>>(1).unwrap(),
+                response.take_serde::<Option<String>>(1).unwrap(),
                 Some(subtree_name(refno)),
                 "{label} {noun} {refno}"
             );
@@ -1062,22 +1060,9 @@ async fn terminal_production_batches_replay_statistics_before_watermark() {
         assert_eq!(watermark(&db).await, Some(BASE_SESNO));
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
     }
-    // Ref0 统计已退役（ADR-071 D6）：终态批次重放两遍，`dbnum_info_table` 一行都不出现。
-    let mut response = db
-        .query("SELECT count() AS n FROM pe GROUP ALL; SELECT count() AS n FROM dbnum_info_table GROUP ALL;")
-        .await.unwrap();
-    #[derive(Debug, serde::Deserialize)]
-    struct Count {
-        n: i64,
-    }
-    let pe: Vec<Count> = response.take(0).unwrap();
-    let stats: Vec<Count> = response.take(1).unwrap();
-    assert!(pe[0].n > 0);
-    assert_eq!(
-        stats.first().map_or(0, |count| count.n),
-        0,
-        "写事务不再碰 dbnum_info_table: {stats:?}"
-    );
+    // ADR-071 D6 退役的统计表不应被重新创建。4.x 不允许对未建表直接 SELECT。
+    assert!(!table_names(&db).await.unwrap().iter().any(|t| t == "dbnum_info_table"));
+    assert!(!ids(&db, "SELECT VALUE record::id(id) FROM pe;".into()).await.is_empty());
     finalize(&db).await;
     assert_eq!(watermark(&db).await, Some(END_SESNO));
 }
@@ -1215,7 +1200,7 @@ async fn watermark_pair(db: &Surreal<Any>) -> Option<WatermarkPair> {
             "SELECT applied_sesno, model_sesno FROM ONLY dbnum_watermark:{DBNUM};"
         ))
         .await.expect("watermark transport");
-    response.take(0).expect("watermark row")
+    response.take_serde(0).expect("watermark row")
 }
 
 /// 一次成功与「崩溃 → 回退 → 重跑」之后的终态对拍：数据面逐表相等（`spatial_epoch` 是回退
@@ -1369,8 +1354,15 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         run_steps(&db, &model_only[..killed_after]).await;
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
 
+        use crate::spatial::aabb_tree::read_db_spatial_epoch_stamp_on;
+        let spatial_before = read_db_spatial_epoch_stamp_on(&db).await.unwrap().0;
+        let epoch_before = crate::spatial::member_epoch::read_epoch_on(&db).await.unwrap().0;
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ModelOnly)
             .await.expect("rollback");
+        let epoch_after = crate::spatial::member_epoch::read_epoch_on(&db).await.unwrap().0;
+        assert!(epoch_after > epoch_before, "{context}: 回退必须作废房间构件数缓存");
+        let spatial_after = read_db_spatial_epoch_stamp_on(&db).await.unwrap().0;
+        assert_eq!(spatial_after, spatial_before + 1, "{context}: 回退必须推进一次空间缓存版本");
         assert!(!report.wiped, "{context}");
         assert_eq!(
             watermark_pair(&db).await,
@@ -1383,13 +1375,17 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         // 数据面一行不少、模型面 / 房间面回到「还没跑模型」那一刻。被删空的表还留着表定义，
         let after_rollback = snapshot_data_tables(&db).await.expect("post-rollback snapshot");
         for (table, rows) in &data_only {
+            // 初始化已声明空间版本表，回退会更新上面独立校验的版本记录。
+            if table == "spatial_epoch" {
+                continue;
+            }
             assert_eq!(after_rollback.get(table), Some(rows), "{context}: 回退不得动 {table}（数据面）");
         }
         for (table, rows) in &after_rollback {
             if table == "spatial_epoch" || data_only.contains_key(table) {
                 continue;
             }
-            // 空表的序列化形态是 `surrealdb::Value::Array([])`。
+            // 空表的序列化形态是 `surrealdb::types::Value::Array([])`。
             assert!(
                 rows == "[]" || rows == "{\"Array\":[]}",
                 "{context}: 回退之后 {table} 必须清空: {rows}"
@@ -1444,6 +1440,7 @@ async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
             .await.expect("rollback = wipe");
         assert!(report.wiped, "{context}: 初始化的回退是整库 wipe");
         assert_eq!(report.target_watermark, 0);
+        let installed = table_names(&db).await.unwrap();
         for table in [
             "pe",
             "EQUI",
@@ -1453,6 +1450,10 @@ async fn an_initialization_killed_at_any_step_wipes_and_reruns_from_scratch() {
             "room_relate",
             "room_panel_relate",
         ] {
+            // 在对应的属性块之前中断时，动态类型表还未创建。
+            if matches!(table, "EQUI" | "BOX") && !installed.iter().any(|name| name == table) {
+                continue;
+            }
             let rows = ids(&db, format!("SELECT VALUE <string>id FROM {table};")).await;
             assert!(rows.is_empty(), "{context}: wipe 之后 {table} 还剩 {rows:?}");
         }

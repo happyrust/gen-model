@@ -1,5 +1,6 @@
 //! Shared read-only query service used by MCP stdio and the HTTP API.
 
+use aios_surreal_compat::TakeSerde;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,7 +63,7 @@ async fn read_room_memberships(
 ) -> anyhow::Result<Vec<RoomMembershipEdge>> {
     let mut response = db
         .query(
-            "LET $pe = type::thing('pe', $member);
+            "LET $pe = type::record('pe', $member);
             SELECT record::id(in) AS panel, room_num, inside_count ?? 0 AS inside_count, \
              center_dist ?? 0.0 AS center_dist, overlap_fraction ?? -1.0 AS overlap_fraction \
              FROM $pe<-room_relate \
@@ -71,7 +72,7 @@ async fn read_room_memberships(
         .bind(("member", member.to_owned()))
         .await?
         .check()?;
-    Ok(response.take(1)?)
+    Ok(response.take_serde(1)?)
 }
 
 /// `e3d.room.lookup` 的 `calculation_status`：空 `memberships` 到底是「算过、不属于任何房间」
@@ -969,7 +970,7 @@ impl QueryService {
             .and_then(|response| response.check())
             .map_err(db_error)?;
         let rows: Vec<BoundsRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|error| QueryError::new("PARSE_ERROR", error))?;
         let row = rows.first().ok_or_else(|| {
             QueryError::new("NOT_FOUND", format!("no persisted AABB for {refno}"))
@@ -1436,7 +1437,7 @@ mod tests {
                 .unwrap()
                 .check()
                 .unwrap()
-                .take::<Option<i64>>(0)
+                .take_serde::<Option<i64>>(0)
                 .unwrap()
                 .unwrap_or_default(),
             0,

@@ -17,7 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use aios_core::pdms_types::RefU64;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 use aios_e3d_record::db_file_header::DbBasicInfo;
 

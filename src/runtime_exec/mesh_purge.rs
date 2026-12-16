@@ -21,6 +21,7 @@
 //! 它的 `.mesh` 也留着——键是怎么进删除集的都一样（老生成链的行、脏行、将来别的收集口）。
 //! `model-input-cache` 之类）。唯一跟着键走进子目录的是显示用粗网格 `lod1-v1/{键}.mesh` 及其
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -220,7 +221,7 @@ async fn collect_durable_mesh_ids(
     sql: &str,
 ) -> anyhow::Result<BTreeSet<String>> {
     let mut response = db.query(sql).await?.check()?;
-    let insts: Vec<DurableInstMeshRow> = response.take(0)?;
+    let insts: Vec<DurableInstMeshRow> = response.take_serde(0)?;
     let mut ids = BTreeSet::new();
     for row in insts {
         // `booled_id` 与 `insts_flat` 在烘焙行上说的是同一件事，但脏行可能只对得上一个
@@ -357,7 +358,7 @@ pub(crate) async fn delete_inst_geo_rows(
             "delete inst_geo rows",
         )
         .await?;
-        let kept: Vec<String> = response.take(INST_GEO_DELETE_SURVIVORS)?;
+        let kept: Vec<String> = response.take_serde(INST_GEO_DELETE_SURVIVORS)?;
         purge.removed += chunk.len().saturating_sub(kept.len());
         purge.in_use.extend(kept);
     }
@@ -386,7 +387,7 @@ async fn delete_inst_geo_rows_on_lanes(
             .run_all_returning(statements, "delete inst_geo rows")
             .await?;
         for (chunk, mut response) in slice.iter().zip(responses) {
-            let kept: Vec<String> = response.take(INST_GEO_DELETE_SURVIVORS)?;
+            let kept: Vec<String> = response.take_serde(INST_GEO_DELETE_SURVIVORS)?;
             purge.removed += chunk.len().saturating_sub(kept.len());
             purge.in_use.extend(kept);
         }
@@ -843,7 +844,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let remaining: Vec<String> = response.take(0).unwrap();
+        let remaining: Vec<String> = response.take_serde(0).unwrap();
         assert_eq!(
             remaining.into_iter().collect::<BTreeSet<_>>(),
             ["1", "2", "e3d_baked_v2_bb"].into_iter().map(str::to_owned).collect::<BTreeSet<_>>(),
@@ -1053,9 +1054,9 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let geo: Vec<String> = response.take(0).unwrap();
-        let tubes: Vec<String> = response.take(1).unwrap();
-        let meshes: Vec<String> = response.take(2).unwrap();
+        let geo: Vec<String> = response.take_serde(0).unwrap();
+        let tubes: Vec<String> = response.take_serde(1).unwrap();
+        let meshes: Vec<String> = response.take_serde(2).unwrap();
         (geo.len(), tubes.len(), meshes.into_iter().collect())
     }
 
@@ -1377,7 +1378,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let mut remaining: Vec<String> = resp.take(0).unwrap();
+        let mut remaining: Vec<String> = resp.take_serde(0).unwrap();
         remaining.sort();
         assert_eq!(remaining, vec!["used_by_geo", "used_by_tubi"]);
     }

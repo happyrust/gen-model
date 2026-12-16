@@ -4,14 +4,14 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 /// 在给定实例上装**生产启动序列同一套** DEFINE（`run_cli` 的 schema 段）。
-/// 单一事实来源：fork↔mem 一致性套件排练的就是这个函数，暂存库建库
-/// （`staging::lifecycle::init_staging_schema`）也只是委托到这里。
+/// mem 与独立 SurrealKV 的一致性测试和诊断探针共用该入口。
 /// F1（`idx_inst_relate_zone_refno` 的 `TYPE BTREE` 语法非法 + 吞错）已修，且该索引已随
 /// P3 退役——生产与这里共用 `INST_RELATE_INDEX_SQL`（含摘除它的迁移语句），错误显式上抛。
 /// schema 不安装数据库事件（旧的统计事件 `update_dbnum_event` 已随 Ref0 统计退役）。
 pub async fn init_schema_on(db: &Surreal<Any>) -> anyhow::Result<()> {
     // 统一由 aios_core 完成 SurrealQL 函数集、架构版本号与变更日志初始化及核验。
     aios_core::function::define_common_functions_on(db).await?;
+    crate::store_ops::embedded_surql::define_local_tables_on(db).await?;
     aios_core::create_geom_index_on(db).await?;
     aios_core::define_room_index_on(db).await?;
     aios_core::define_owner_index_on(db).await?;

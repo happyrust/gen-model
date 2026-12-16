@@ -421,13 +421,61 @@ fn core_health_snapshot(project: &str, mdb: &str) -> Value {
     core
 }
 
-async fn probe_sul_db_health() -> Value {
-    let sul_db_connected = match crate::sul_db_link::probe_once(
-        &aios_core::SUL_DB,
-        crate::sul_db_link::LIVE_PROBE_TIMEOUT,
-    )
-    .await
+/// 只识别明确绑定的本地数据库进程，绝不把命令行、路径或凭据放进健康响应。
+fn engine_from_command(cmd: &[std::ffi::OsString]) -> Option<&'static str> {
+    let executable = std::path::Path::new(cmd.first()?).file_name()?.to_str()?.to_ascii_lowercase();
+    if !(executable == "surreal" || executable == "surreal.exe" || executable.starts_with("surreal-"))
+        || cmd.get(1)? != "start"
     {
+        return None;
+    }
+    // 受管启动器将数据源作为最后一个位置参数。跳过标志值，避免把密码等误识别为存储 URI。
+    let last = cmd.last()?.to_str()?;
+    if cmd.get(cmd.len().checked_sub(2)?)?.to_str()?.starts_with('-') {
+        return None;
+    }
+    if last.starts_with("surrealkv:") {
+        Some("surrealkv")
+    } else if last.starts_with("rocksdb:") {
+        Some("rocksdb")
+    } else if matches!(last, "memory" | "mem://") {
+        Some("mem")
+    } else {
+        None
+    }
+}
+
+fn local_surreal_engine(pid: u32) -> Option<&'static str> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut system = System::new();
+    let pid = Pid::from_u32(pid);
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    engine_from_command(system.process(pid)?.cmd())
+}
+
+async fn observed_engine(mode: crate::options::StoreMode) -> Option<&'static str> {
+    if !mode.is_durable() {
+        return Some("mem");
+    }
+    let pid = std::env::var("AIOS_SURREAL_PID").ok()?.parse::<u32>().ok()?;
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || local_surreal_engine(pid)).await.ok().flatten()
+}
+
+async fn probe_sul_db_health() -> Value {
+    let mode = crate::options::store_mode();
+    let (ping, version, engine) = tokio::join!(
+        crate::sul_db_link::probe_once(&aios_core::SUL_DB, crate::sul_db_link::LIVE_PROBE_TIMEOUT),
+        within_health_budget(async { aios_core::SUL_DB.version().await.ok() }),
+        within_health_budget(observed_engine(mode)),
+    );
+    let sul_db_connected = match ping {
         Ok(elapsed) => json!({
             "connected": true,
             "ping_ms": elapsed.as_millis() as u64,
@@ -447,7 +495,16 @@ async fn probe_sul_db_health() -> Value {
     sul_db["last_disconnect_error"] = json!(last_disconnect_error);
 
     let db_option = aios_core::get_db_option();
-    let mode = crate::options::store_mode();
+    let engine = engine.flatten();
+    sul_db["version"] = json!(version.flatten().map(|v| v.to_string()));
+    sul_db["medium_source"] = json!(crate::options::store_mode_source());
+    sul_db["engine"] = json!(engine);
+    sul_db["engine_source"] = json!(match (mode.is_durable(), engine) {
+        (false, _) => "embedded",
+        (true, Some(_)) => "AIOS_SURREAL_PID",
+        (true, None) => "unknown",
+    });
+    sul_db["engine_matches_medium"] = json!(engine.map(|name| name == mode.as_str()));
     sul_db["endpoint"] = if mode.is_durable() {
         json!(format!("{}:{}", db_option.v_ip, db_option.v_port))
     } else {
@@ -768,6 +825,24 @@ async fn collect_after_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_detection_requires_a_database_start_command_and_a_known_datastore() {
+        let read = |cmd: &[&str]| engine_from_command(&cmd.iter().map(std::ffi::OsString::from).collect::<Vec<_>>());
+        assert_eq!(read(&["surreal", "start", "surrealkv://fixture"]), Some("surrealkv"));
+        assert_eq!(read(&["surreal.exe", "start", "memory"]), Some("mem"));
+        assert_eq!(read(&["surreal-2.1.4-fork", "start", "rocksdb:fixture"]), Some("rocksdb"));
+        assert_eq!(read(&["other", "start", "surrealkv://fixture"]), None);
+        assert_eq!(read(&["surreal", "export", "memory"]), None);
+        assert_eq!(read(&["surreal", "start", "--user", "memory"]), None);
+        assert_eq!(read(&["surreal", "start", "file:fixture"]), None);
+        assert_eq!(read(&[]), None);
+    }
+
+    #[tokio::test]
+    async fn embedded_engine_does_not_require_external_process_metadata() {
+        assert_eq!(observed_engine(crate::options::StoreMode::Mem).await, Some("mem"));
+    }
 
     #[test]
     fn health_status_only_reports_ok_when_degraded_and_blockers_are_empty() {

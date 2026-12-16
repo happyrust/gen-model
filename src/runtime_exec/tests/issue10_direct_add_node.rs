@@ -10,6 +10,7 @@
 
 #![cfg(test)]
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeMap;
 
 use aios_e3d_record::ele_data::EleData;
@@ -123,7 +124,7 @@ async fn viewer_children(db: &Surreal<Any>, owner: RefU64) -> Vec<String> {
         pe_key(owner)
     );
     let mut response = db.query(sql).await.expect("tree query transport");
-    let mut children: Vec<String> = response.take(0).expect("tree query rows");
+    let mut children: Vec<String> = response.take_serde(0).expect("tree query rows");
     children.sort();
     children
 }
@@ -132,7 +133,7 @@ async fn applied_sesno(db: &Surreal<Any>) -> Option<i32> {
     let mut response = db
         .query(format!("RETURN dbnum_watermark:{DBNUM}.applied_sesno;"))
         .await.expect("watermark transport");
-    response.take(0).expect("watermark value")
+    response.take_serde(0).expect("watermark value")
 }
 
 /// 直写路径的数据面：生产同一份渲染（主数据 + 反向索引）直接打在持久层。
@@ -216,7 +217,7 @@ async fn added_branches_land_in_the_model_tree_across_consecutive_direct_increme
             pipe = pe_key(refu(PIPE))
         ))
         .await.expect("member order transport");
-    let order: Vec<Option<String>> = response.take(0).expect("member order");
+    let order: Vec<Option<String>> = response.take_serde(0).expect("member order");
     assert_eq!(
         order,
         vec![Some("4000000001_10".into()), Some("4000000001_20".into()), Some("4000000001_30".into())],

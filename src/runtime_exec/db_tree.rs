@@ -3,6 +3,7 @@
 //! durable deployments (`store_mode = rocksdb`); in-memory / read-through mode
 //! does not persist element tables and returns [`DbTreeError::NotDurable`].
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
@@ -200,7 +201,7 @@ pub async fn db_tree_roots_on(
     let mut resp = db
         .query(MDB_ELEMENT_DBNOS_SQL)
         .bind(("mdb", mdb_name)).bind(("element_db_types", element_db_types)).await?.check()?;
-    let dbnos: Vec<u32> = resp.take(0)?;
+    let dbnos: Vec<u32> = resp.take_serde(0)?;
 
     let mut out = Vec::new();
     let mut seen_refnos: HashSet<RefU64> = HashSet::new();
@@ -219,13 +220,13 @@ pub async fn db_tree_roots_on(
                 "SELECT id, dbnum FROM pe WHERE noun = 'WORL' AND dbnum IN $dbnos AND deleted != true;",
             )
             .bind(("dbnos", dbnos_i64)).await?.check()?;
-        world_resp.take(0)?
+        world_resp.take_serde(0)?
     } else {
         // 部分设计库单独初始化但尚未解析 SYST/MDB 时，回退查库中已写入的 WORL 根。
         let mut world_resp = db
             .query("SELECT id, dbnum FROM pe WHERE noun = 'WORL' AND deleted != true;")
             .await?.check()?;
-        world_resp.take(0)?
+        world_resp.take_serde(0)?
     };
 
     if !dbnos.is_empty() {
@@ -261,16 +262,15 @@ pub async fn db_tree_roots_on(
                     record::id(id)[1] AS edge_order,
                     in.op ?? 0 AS op,
                     in.status_code AS status_code,
-                    array::len((SELECT VALUE id FROM in<-pe_owner WHERE in.id != NONE AND record::exists(in.id) AND in.deleted != true)) AS children_count
+                    array::len((SELECT VALUE id FROM in<-pe_owner WHERE record::exists(in) AND in.deleted != true)) AS children_count
                 FROM {world_key}<-pe_owner
-                WHERE in.id != NONE
-                  AND record::exists(in.id)
+                WHERE record::exists(in)
                   AND in.deleted != true
                   AND in.noun IN $nouns;
                 "#
         );
         let mut child_resp = db.query(sql).bind(("nouns", wanted_nouns.clone())).await?.check()?;
-        let mut rows: Vec<RawDbTreeRow> = child_resp.take(0)?;
+        let mut rows: Vec<RawDbTreeRow> = child_resp.take_serde(0)?;
         rows.sort_by_key(|row| row.edge_order.unwrap_or(i64::MAX));
         for (idx, row) in rows.into_iter().enumerate() {
             let converted = row.into_db_tree_node(idx);
@@ -293,7 +293,7 @@ pub async fn db_tree_roots_on(
                     dbnum,
                     op ?? 0 AS op,
                     status_code,
-                    array::len((SELECT VALUE id FROM <-pe_owner WHERE in.id != NONE AND record::exists(in.id) AND in.deleted != true)) AS children_count
+                    array::len((SELECT VALUE id FROM <-pe_owner WHERE record::exists(in) AND in.deleted != true)) AS children_count
                 FROM pe
                 WHERE noun IN $nouns
                   AND dbnum IN $extra
@@ -301,7 +301,7 @@ pub async fn db_tree_roots_on(
                 "#,
             )
             .bind(("nouns", wanted_nouns)).bind(("extra", extra_i64)).await?.check()?;
-        let rows: Vec<RawDbTreeRow> = extra_resp.take(0)?;
+        let rows: Vec<RawDbTreeRow> = extra_resp.take_serde(0)?;
         for (idx, row) in rows.into_iter().enumerate() {
             let converted = row.into_db_tree_node(idx);
             if seen_refnos.insert(converted.node.refno.refno()) {
@@ -323,7 +323,7 @@ pub async fn db_tree_children_on(db: &Surreal<Any>, parent: RefU64) -> anyhow::R
         "SELECT VALUE id FROM {parent_key} WHERE deleted != true LIMIT 1;"
     );
     let mut exists_resp = db.query(exists_sql).await?.check()?;
-    let existing: Vec<RefnoEnum> = exists_resp.take(0)?;
+    let existing: Vec<RefnoEnum> = exists_resp.take_serde(0)?;
     if existing.is_empty() {
         return Err(DbTreeError::NotFound(parent).into());
     }
@@ -339,15 +339,14 @@ pub async fn db_tree_children_on(db: &Surreal<Any>, parent: RefU64) -> anyhow::R
             record::id(id)[1] AS edge_order,
             in.op ?? 0 AS op,
             in.status_code AS status_code,
-            array::len((SELECT VALUE id FROM in<-pe_owner WHERE in.id != NONE AND record::exists(in.id) AND in.deleted != true)) AS children_count
+            array::len((SELECT VALUE id FROM in<-pe_owner WHERE record::exists(in) AND in.deleted != true)) AS children_count
         FROM {parent_key}<-pe_owner
-        WHERE in.id != NONE
-          AND record::exists(in.id)
+        WHERE record::exists(in)
           AND in.deleted != true;
         "#
     );
     let mut resp = db.query(sql).await?.check()?;
-    let mut rows: Vec<RawDbTreeRow> = resp.take(0)?;
+    let mut rows: Vec<RawDbTreeRow> = resp.take_serde(0)?;
     rows.sort_by_key(|row| row.edge_order.unwrap_or(i64::MAX));
     Ok(rows
         .into_iter()
@@ -381,7 +380,7 @@ pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::R
                 "SELECT VALUE id FROM {start_key} WHERE deleted != true LIMIT 1;"
             );
             let mut exists_resp = db.query(exists_sql).await?.check()?;
-            let existing: Vec<RefnoEnum> = exists_resp.take(0)?;
+            let existing: Vec<RefnoEnum> = exists_resp.take_serde(0)?;
             if existing.is_empty() {
                 return Err(DbTreeError::NotFound(start).into());
             }
@@ -417,7 +416,7 @@ pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::R
             "#
         );
         let mut resp = db.query(sql).await?.check()?;
-        let hops: Vec<Option<RefnoEnum>> = resp.take(0)?;
+        let hops: Vec<Option<RefnoEnum>> = resp.take_serde(0)?;
         if hops.is_empty() {
             break;
         }
@@ -449,7 +448,7 @@ pub async fn db_tree_ancestors_on(db: &Surreal<Any>, start: RefU64) -> anyhow::R
         };
         let tail_key = tail.refno().to_pe_key();
         let mut next_resp = db.query(format!("SELECT VALUE owner FROM {tail_key} LIMIT 1;")).await?.check()?;
-        let next_owner: Vec<Option<RefnoEnum>> = next_resp.take(0)?;
+        let next_owner: Vec<Option<RefnoEnum>> = next_resp.take_serde(0)?;
         cursor = next_owner
             .into_iter()
             .flatten()
@@ -521,7 +520,7 @@ pub async fn db_search_names_on(
             .bind(("lo", prefix.clone()))
             .bind(("hi", format!("{prefix}\u{10FFFF}")))
             .bind(("limit", scan_limit)).await?.check()?;
-        let rows: Vec<RawDbSearchRow> = resp.take(0)?;
+        let rows: Vec<RawDbSearchRow> = resp.take_serde(0)?;
         for row in rows {
             let refno_u64 = row.id.refno();
             let dbnum = row
@@ -573,7 +572,9 @@ mod tests {
                 { id: pe_owner:[pe:100_1, 2], in: pe:100_4, out: pe:100_1 },
                 { id: pe_owner:[pe:100_2, 0], in: pe:100_5, out: pe:100_2 },
                 { id: pe_owner:[pe:100_5, 0], in: pe:100_6, out: pe:100_5 },
-                { id: pe_owner:[pe:100_5, 1], in: pe:100_7, out: pe:100_5 }
+                { id: pe_owner:[pe:100_5, 1], in: pe:100_7, out: pe:100_5 },
+                { id: pe_owner:[pe:100_5, 2], in: pe:100_8, out: pe:100_5 },
+                { id: pe_owner:[pe:100_2, 1], in: pe:100_9, out: pe:100_2 }
             ];
 
             CREATE DB:8000 SET DBNO = 8000, STYP = 1;
@@ -613,7 +614,7 @@ mod tests {
         assert_eq!(with_extra[3].node.name, "/SITE-EXTRA");
         let zone = RefU64::from_two_nums(100, 5);
         let children = db_tree_children_on(&db, zone).await.expect("children");
-        assert_eq!(children.len(), 1, "soft-deleted child must be excluded");
+        assert_eq!(children.len(), 1, "soft-deleted and dangling children must be excluded");
         assert_eq!(children[0].node.name, "/PIPE-101");
         let missing = RefU64::from_two_nums(999, 999);
         let err = db_tree_children_on(&db, missing).await.unwrap_err();

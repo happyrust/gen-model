@@ -1,9 +1,10 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use aios_core::{NamedAttrMap, NamedAttrValue, RefnoEnum, SUL_DB};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 use crate::runtime_exec::task_context::TaskEnv;
 use crate::e3d_direct::ele_ops::EleOperationData;
@@ -319,37 +320,35 @@ pub(crate) fn render_reverse_index_insert(table: &str, rows: &[(RefnoEnum, Refno
 }
 
 fn thing_to_ref_attr(record: Thing) -> NamedAttrValue {
-    if matches!(record.id, surrealdb::sql::Id::Array(_)) {
+    if matches!(record.key, surrealdb::types::RecordIdKey::Array(_)) {
         NamedAttrValue::RefnoEnumType(record.into())
     } else {
         NamedAttrValue::RefU64Type(record.into())
     }
 }
 
-pub(crate) fn decode_reverse_index_attmaps(value: surrealdb::Value) -> anyhow::Result<Vec<NamedAttrMap>> {
-    use surrealdb::sql::Value as SurlValue;
+pub(crate) fn decode_reverse_index_attmaps(value: surrealdb::types::Value) -> anyhow::Result<Vec<NamedAttrMap>> {
+    use surrealdb::types::Value as SurlValue;
 
-    let values: Vec<SurlValue> = value
-        .into_inner()
-        .try_into()
-        .map_err(|e| anyhow::anyhow!("expand reverse-index attribute rows failed: {e}"))?;
+    let SurlValue::Array(values) = value else {
+        anyhow::bail!("reverse-index attribute query did not return an array");
+    };
     let mut out = Vec::with_capacity(values.len());
     for item in values {
         let SurlValue::Object(obj) = item else {
             continue;
         };
         let mut map = BTreeMap::new();
-        for (key, val) in obj.0 {
+        for (key, val) in obj.into_inner() {
             match val {
-                SurlValue::Thing(record) => {
+                SurlValue::RecordId(record) => {
                     map.insert(key, thing_to_ref_attr(record));
                 }
                 SurlValue::Array(items) => {
                     let refs: Vec<RefnoEnum> = items
-                        .0
                         .into_iter()
                         .filter_map(|entry| match entry {
-                            SurlValue::Thing(record) => Some(RefnoEnum::from(record)),
+                            SurlValue::RecordId(record) => Some(RefnoEnum::from(record)),
                             _ => None,
                         })
                         .collect();
@@ -357,8 +356,8 @@ pub(crate) fn decode_reverse_index_attmaps(value: surrealdb::Value) -> anyhow::R
                         map.insert(key, NamedAttrValue::RefU64Array(refs));
                     }
                 }
-                SurlValue::Strand(text) if key == "TYPE" => {
-                    map.insert(key, NamedAttrValue::StringType(text.to_string()));
+                SurlValue::String(text) if key == "TYPE" => {
+                    map.insert(key, NamedAttrValue::StringType(text));
                 }
                 _ => {}
             }
@@ -414,7 +413,7 @@ pub async fn repair_reverse_index_for(referrers: &[RefnoEnum]) -> anyhow::Result
             .query(format!("SELECT VALUE refno.* FROM [{ids}] WHERE !deleted;"))
             .await
             .map_err(|e| anyhow::anyhow!("读取待修复引用者的当前属性失败: {e}"))?;
-        let value: surrealdb::Value = response
+        let value: surrealdb::types::Value = response
             .take(0)
             .map_err(|e| anyhow::anyhow!("解码待修复引用者的当前属性失败: {e}"))?;
         let rows = collect_reverse_index_rows(schema.attlib(), &decode_reverse_index_attmaps(value)?);
@@ -449,7 +448,9 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
     const WRITE_CHUNK: usize = 500;
 
     SUL_DB
-        .query(format!("DELETE {STAGE_TABLE};"))
+        .query(format!(
+            "DEFINE TABLE IF NOT EXISTS {STAGE_TABLE} SCHEMALESS; DELETE {STAGE_TABLE};"
+        ))
         .await
         .map_err(|e| anyhow::anyhow!("clear reverse-index staging table failed: {e}"))?
         .check()
@@ -465,7 +466,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             .check()
             .map_err(|e| anyhow::anyhow!("load reverse-index source ids statement failed: {e}"))?;
         let source_ids = response
-            .take::<Vec<surrealdb::sql::Thing>>(0)
+            .take::<Vec<aios_surreal_compat::Thing>>(0)
             .map_err(|e| anyhow::anyhow!("decode reverse-index source ids failed: {e}"))?;
         let source_ids = source_ids
             .into_iter()
@@ -489,7 +490,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
                 .query(&sql)
                 .await
                 .map_err(|e| anyhow::anyhow!("load reverse-index attribute chunk failed: {e}"))?;
-            let value: surrealdb::Value = response
+            let value: surrealdb::types::Value = response
                 .take(0)
                 .map_err(|e| anyhow::anyhow!("decode reverse-index attribute chunk failed: {e}"))?;
             let attmaps = decode_reverse_index_attmaps(value)?;
@@ -516,13 +517,13 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             loop {
                 let sql = format!(
                     "SELECT * FROM {noun} \
-                     WHERE type::is::record(REFNO) AND !record::exists(REFNO) \
+                     WHERE type::is_record(REFNO) AND !record::exists(REFNO) \
                      LIMIT {READ_CHUNK} START {start};"
                 );
                 let mut response = SUL_DB.query(&sql).await.map_err(|e| {
                     anyhow::anyhow!("load orphan noun rows from {noun} failed: {e}")
                 })?;
-                let value: surrealdb::Value = response.take(0).map_err(|e| {
+                let value: surrealdb::types::Value = response.take(0).map_err(|e| {
                     anyhow::anyhow!("decode orphan noun rows from {noun} failed: {e}")
                 })?;
                 let attmaps = decode_reverse_index_attmaps(value)?;
@@ -551,7 +552,7 @@ pub async fn rebuild_reverse_index() -> anyhow::Result<ReverseIndexRebuildReport
             "BEGIN TRANSACTION;\n\
              DELETE ref_rev;\n\
              INSERT RELATION INTO ref_rev \
-                 (SELECT type::thing('ref_rev', [in, out]) AS id, in, out FROM {STAGE_TABLE}) \
+                 (SELECT type::record('ref_rev', [in, out]) AS id, in, out FROM {STAGE_TABLE}) \
                  RETURN NONE;\n\
              DELETE {STAGE_TABLE};\n\
              COMMIT TRANSACTION;\n\
@@ -652,7 +653,7 @@ pub(crate) async fn load_non_design_dbnums_on(
         .await?
         .check()
         .map_err(|error| anyhow::anyhow!("load non-design dbnums statement failed: {error}"))?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     Ok(rows.into_iter().filter_map(|row| row.dbnum).collect())
 }
 
@@ -699,7 +700,7 @@ pub(crate) async fn load_referrer_dbnums_on(
             .check()
             .map_err(|error| anyhow::anyhow!("读取引用者所属库号语句失败: {error}"))?;
         for row in response
-            .take::<Vec<DbnumRow>>(0)
+            .take_serde::<Vec<DbnumRow>>(0)
             .map_err(|error| anyhow::anyhow!("解码引用者所属库号失败: {error}"))?
         {
             if let Some(dbnum) = row.dbnum {

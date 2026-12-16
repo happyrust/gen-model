@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -272,7 +273,7 @@ async fn query_dbnum_cache_and_dependency_meta()
         .await
         .and_then(|response| response.check())
     {
-        let states: Vec<Value> = response.take(2).unwrap_or_default();
+        let states: Vec<Value> = response.take_serde(2).unwrap_or_default();
         for row in states {
             if let Some(dbnum) = row.get("dbnum").and_then(Value::as_i64) {
                 dependency_meta.insert(
@@ -284,7 +285,7 @@ async fn query_dbnum_cache_and_dependency_meta()
                 );
             }
         }
-        let counts: Vec<Value> = response.take(0).unwrap_or_default();
+        let counts: Vec<Value> = response.take_serde(0).unwrap_or_default();
         for row in counts {
             if let (Some(dbnum), Some(count)) = (
                 row.get("dbnum").and_then(Value::as_i64),
@@ -293,7 +294,7 @@ async fn query_dbnum_cache_and_dependency_meta()
                 cache_meta.entry(dbnum).or_default().1 = count;
             }
         }
-        let epochs: Vec<Value> = response.take(1).unwrap_or_default();
+        let epochs: Vec<Value> = response.take_serde(1).unwrap_or_default();
         for row in epochs {
             if let (Some(dbnum), Some(epoch)) = (
                 row.get("dbnum").and_then(Value::as_i64),

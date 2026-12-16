@@ -1,10 +1,11 @@
 //! Fast, Ref0-range based removal of one DBNUM's persisted data.
 
+use aios_surreal_compat::TakeSerde;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 
 use aios_core::SUL_DB;
@@ -161,17 +162,15 @@ fn collect_ref0s(prefix_rows: Vec<Ref0Row>) -> anyhow::Result<(usize, Vec<String
 }
 
 fn pe_key(id: &Thing) -> anyhow::Result<String> {
-    let rendered = id.to_string();
-    let key = rendered
-        .strip_prefix("pe:")
-        .filter(|key| {
-            !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'_')
-        })
-        .with_context(|| format!("unexpected PE record id: {rendered}"))?;
-    Ok(key.to_owned())
+    let key = aios_surreal_compat::record_key_raw(&id.key);
+    anyhow::ensure!(
+        id.table.as_str() == "pe"
+            && !key.is_empty()
+            && key.bytes().all(|byte| byte.is_ascii_digit() || byte == b'_'),
+        "unexpected PE record id: {}",
+        aios_surreal_compat::record_id_to_sql(id)
+    );
+    Ok(key)
 }
 
 async fn inspect_prune_rows(
@@ -194,7 +193,7 @@ async fn inspect_prune_rows(
         .check()
         .context("inspect rows above watermark statement")?;
     let state = response
-        .take::<Option<WatermarkRow>>(0)
+        .take_serde::<Option<WatermarkRow>>(0)
         .context("decode dbnum watermark")?
         .with_context(|| format!("dbnum {dbnum} has no registered watermark"))?;
     let applied = state.applied_sesno.unwrap_or_default();
@@ -204,7 +203,7 @@ async fn inspect_prune_rows(
         );
     }
     let rows = response
-        .take::<Vec<PrunePeRow>>(1)
+        .take_serde::<Vec<PrunePeRow>>(1)
         .context("decode rows above watermark")?;
     Ok((state, rows))
 }
@@ -406,18 +405,16 @@ pub(crate) async fn noun_tables_on(db: &Surreal<Any>) -> anyhow::Result<Vec<Stri
         .context("list tables for rollback")?
         .check()
         .context("list tables for rollback statement")?;
-    let info: Option<serde_json::Value> = response.take(0).context("decode INFO FOR DB")?;
+    let info: Option<serde_json::Value> = response.take_serde(0).context("decode INFO FOR DB")?;
     let mut tables: Vec<String> = info
         .as_ref()
         .and_then(|value| value.get("tables"))
         .and_then(|value| value.as_object())
-        .map(|map| {
-            map.keys()
-                .filter(|name| valid_table_name(name))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+        .context("INFO FOR DB did not return a table map")?
+        .keys()
+        .filter(|name| valid_table_name(name))
+        .cloned()
+        .collect();
     tables.sort_unstable();
     tables.dedup();
     Ok(tables)
@@ -1081,7 +1078,7 @@ pub(crate) async fn verify_model_face_gone_on(
         .context("verify model face wipe statement")?;
     for (index, scope) in checks.iter().enumerate() {
         let remaining = verify
-            .take::<Vec<CountRow>>(index)
+            .take_serde::<Vec<CountRow>>(index)
             .with_context(|| format!("decode model face residue of {scope}"))?
             .first()
             .map(|row| row.count)
@@ -1165,7 +1162,7 @@ pub(crate) async fn collect_dbnum_ref0s_on(
 ) -> anyhow::Result<(usize, Vec<String>, Vec<String>)> {
     let mut response = db
         .query(format!(
-            "SELECT string::split(<string>id, '_')[0] AS prefix, count() AS count \
+            "SELECT string::concat('pe:', string::split(<string>record::id(id), '_')[0]) AS prefix, count() AS count \
              FROM pe WHERE dbnum = {dbnum} GROUP BY prefix;\n\
              SELECT noun FROM pe WHERE dbnum = {dbnum} GROUP BY noun;"
         ))
@@ -1174,10 +1171,10 @@ pub(crate) async fn collect_dbnum_ref0s_on(
         .check()
         .context("inspect dbnum rows for fast delete statement")?;
     let prefix_rows = response
-        .take::<Vec<Ref0Row>>(0)
+        .take_serde::<Vec<Ref0Row>>(0)
         .context("decode Ref0 groups")?;
     let noun_rows = response
-        .take::<Vec<NounRow>>(1)
+        .take_serde::<Vec<NounRow>>(1)
         .context("decode noun groups")?;
     // Ref0 取自本库 PE 行的 id 前缀。不能把 dbnum 数值直接拼进 record range：一个库每个
     // extent 一个 `word0`，例如 dbnum=7333 的 Ref0 是 23717/31909（「RefNo 库归属」）。
@@ -1220,7 +1217,7 @@ pub(crate) async fn model_face_residue_ref0s_on(
     let mut by_ref0 = std::collections::BTreeMap::<String, usize>::new();
     for (index, table) in TABLES.into_iter().enumerate() {
         let rows = response
-            .take::<Vec<Ref0Row>>(index)
+            .take_serde::<Vec<Ref0Row>>(index)
             .with_context(|| format!("decode {table} residue Ref0 groups"))?;
         for row in rows {
             let ref0 = residue_ref0(&row.prefix).with_context(|| {
@@ -1261,7 +1258,7 @@ pub(crate) async fn model_face_residue_rows_on(
             .check()
             .with_context(|| format!("count {table} statement for dbnum {dbnum}"))?;
         total += response
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .context("decode model-face row count")?
             .first()
             .map(|row| row.count)
@@ -1389,7 +1386,12 @@ pub(crate) async fn wipe_dbnum_rows_on(
         bail!("dbnum must be greater than zero");
     }
     let started = Instant::now();
-    let (pe_rows, ref0s, noun_tables) = collect_dbnum_ref0s_on(db, dbnum).await?;
+    let (pe_rows, ref0s, mut noun_tables) = collect_dbnum_ref0s_on(db, dbnum).await?;
+    // PE 可先于属性表写入。4.x 对尚未建表的 DELETE 报错，只清理已存在的类型表。
+    if !noun_tables.is_empty() {
+        let existing = noun_tables_on(db).await?;
+        noun_tables.retain(|name| existing.binary_search(name).is_ok());
+    }
 
     let (relations, ranges, metadata) =
         render_delete_phases(dbnum, &ref0s, &noun_tables, watermark);
@@ -1436,7 +1438,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
         .check()
         .context("verify fast delete statement")?;
     let remaining = verify
-        .take::<Vec<CountRow>>(0)
+        .take_serde::<Vec<CountRow>>(0)
         .context("decode fast delete verification")?
         .first()
         .map(|row| row.count)
@@ -1447,7 +1449,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     let mut remaining_owner_edges = 0usize;
     for (offset, ref0) in ref0s.iter().enumerate() {
         remaining_owner_edges += verify
-            .take::<Vec<CountRow>>(offset + 1)
+            .take_serde::<Vec<CountRow>>(offset + 1)
             .with_context(|| format!("decode pe_owner residue for Ref0 {ref0}"))?
             .first()
             .map(|row| row.count)
@@ -2265,6 +2267,7 @@ mod tests {
             .use_db(name)
             .await
             .unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let seed = "CREATE pe:24381_1 SET dbnum = 8000, sesno = 4, noun = 'BRAN';\
              CREATE pe:24381_10 SET dbnum = 8000, noun = 'BRAN';\
              CREATE pe:24381_20 SET dbnum = 8000, noun = 'BRAN';\
@@ -2361,7 +2364,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let mark: Option<Mark> = response.take(0).unwrap();
+        let mark: Option<Mark> = response.take_serde(0).unwrap();
         let mark = mark.expect("水位行还在");
         assert_eq!(mark.model_sesno, 0, "模型水位归零");
         assert_eq!(mark.state_revision, 3, "state_revision 加一");
@@ -2374,7 +2377,7 @@ mod tests {
             (5, "共享盒"),
         ] {
             let count = response
-                .take::<Vec<CountRow>>(index)
+                .take_serde::<Vec<CountRow>>(index)
                 .unwrap()
                 .first()
                 .map(|row| row.count)
@@ -2391,6 +2394,7 @@ mod tests {
     async fn a_wipe_clears_the_room_edges_of_this_librarys_members_even_when_the_panel_lives_elsewhere() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("room_edge_side").use_db("wipe").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
             "CREATE pe:24381_1 SET dbnum = 8000, noun = 'BRAN';
              CREATE pe:24381_10 SET dbnum = 8000, noun = 'EQUI';
@@ -2573,7 +2577,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Vec<serde_json::Value>>(0)
+            .take_serde::<Vec<serde_json::Value>>(0)
             .unwrap()
             .iter()
             .map(|value| value.as_f64().expect("世界盒读得出来"))
@@ -2587,6 +2591,7 @@ mod tests {
             .use_db(name)
             .await
             .unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
             "CREATE pe:24381_20 SET dbnum = 8000, sesno = 4, noun = 'BRAN';\
              CREATE pe:24381_21 SET dbnum = 8000, noun = 'ELBO';\
@@ -2838,6 +2843,7 @@ mod tests {
             .use_db("test")
             .await
             .unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(
             "INSERT INTO inst_relate [\
                 {id: inst_relate:⟨24381_1⟩, in: pe:⟨24381_1⟩, dbnum: 7997},\
@@ -2874,6 +2880,7 @@ mod tests {
             .use_db(name)
             .await
             .unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let seed =
             "INSERT INTO inst_relate [\
                 {id: inst_relate:⟨24381_100⟩, in: pe:⟨24381_100⟩, dbnum: 7997, model_sesno: 447},\
@@ -2905,7 +2912,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Vec<CountRow>>(0)
+            .take_serde::<Vec<CountRow>>(0)
             .unwrap()
             .first()
             .map(|row| row.count)
@@ -3189,6 +3196,7 @@ mod tests {
     async fn cross_library_rooms(name: &str, initialized: bool) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("cross_library_rooms").use_db(name).await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let mut seed = String::from(
             "CREATE pe:24384_1 SET dbnum = 8000, noun = 'FRMW';\
              CREATE pe:24384_7 SET dbnum = 8000, noun = 'PANE';\
@@ -3218,7 +3226,7 @@ mod tests {
             .await
             .unwrap()
             .check()
-            .unwrap().take::<Vec<String>>(0).unwrap();
+            .unwrap().take_serde::<Vec<String>>(0).unwrap();
         ids.sort();
         ids
     }

@@ -10,6 +10,7 @@
 //! * **lane 失败**（解析器 / 闭包出错、任一写者有失败事务）→ 两条 lane 排空 → `wipe_dbnum_for_reinit` → `Err`。
 //!   属性行照落、`applied_sesno` 照盖、写入标记照收，`model_sesno` 不盖，回执里 `Partial` + 逐根 `Failed`
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -985,7 +986,7 @@ pub(crate) async fn baseline_counts_on(
         count: usize,
     }
     async fn scalar_count(db: &Surreal<Any>, sql: String) -> anyhow::Result<usize> {
-        let rows = db.query(sql).await?.check()?.take::<Vec<CountRow>>(0)?;
+        let rows = db.query(sql).await?.check()?.take_serde::<Vec<CountRow>>(0)?;
         Ok(rows.first().map(|row| row.count).unwrap_or_default())
     }
     let pe_count = scalar_count(
@@ -1087,6 +1088,7 @@ pub(crate) async fn two_databases_sharing_a_dbnum(
     async fn seeded(name: &str, dbnum: u32, ref0: u32, nouns: &[&str]) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("two_databases").use_db(name).await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let sql = nouns
             .iter()
             .enumerate()

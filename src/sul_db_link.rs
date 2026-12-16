@@ -272,7 +272,11 @@ pub async fn on_link<T>(
 pub async fn probe_once(db: &Surreal<Any>, within: Duration) -> Result<Duration, ProbeMiss> {
     let started = Instant::now();
     match tokio::time::timeout(within, db.query("RETURN 1;")).await {
-        Ok(Ok(_)) => Ok(started.elapsed()),
+        Ok(Ok(mut response)) => match response.take::<Option<i64>>(0) {
+            Ok(Some(1)) => Ok(started.elapsed()),
+            Ok(_) => Err(ProbeMiss::Failed("数据库探活结果异常".into())),
+            Err(error) => Err(ProbeMiss::Failed(error.to_string())),
+        },
         Ok(Err(error)) => Err(ProbeMiss::Failed(error.to_string())),
         Err(_) => Err(ProbeMiss::TimedOut(within)),
     }
@@ -785,6 +789,7 @@ mod tests {
     fn only_durable_stores_are_probed() {
         assert!(!needs_probe(StoreMode::Mem));
         assert!(needs_probe(StoreMode::RocksDb));
+        assert!(needs_probe(StoreMode::SurrealKv));
     }
 
     #[test]

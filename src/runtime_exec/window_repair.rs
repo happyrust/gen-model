@@ -5,6 +5,7 @@
 //! （old-pdms-io `expand_deleted_membership_roots`：把 base 会话成员表里的子树整枝判删）
 //! 一并退役——两根索引差分本身就是终态：base 有、target 无的记录**每一条**都已是 `Deleted`，
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -65,7 +66,7 @@ async fn orphan_candidates(dbnum: u32, affected_owners: &BTreeSet<RefU64>) -> an
              AND owner IN [{owners}] AND array::len(<-pe_owner) = 0;"
         ))
         .await.context("可达性审计查询传输失败")?.check().context("可达性审计查询失败")?;
-    let ids: Vec<String> = response.take(0).context("可达性审计结果解码失败")?;
+    let ids: Vec<String> = response.take_serde(0).context("可达性审计结果解码失败")?;
     Ok(ids
         .iter()
         .map(|id| RefnoEnum::from(id.as_str()).refno())
@@ -99,7 +100,7 @@ async fn deleted_nouns(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<(RefnoEnum, S
     for refno in refnos {
         let mut response = SUL_DB
             .query(format!("SELECT VALUE noun FROM ONLY {};", refno.to_pe_key())).await?.check()?;
-        if let Some(noun) = response.take::<Option<String>>(0)? {
+        if let Some(noun) = response.take_serde::<Option<String>>(0)? {
             anyhow::ensure!(
                 !noun.is_empty()
                     && noun
@@ -116,7 +117,7 @@ async fn deleted_nouns(refnos: &[RefnoEnum]) -> anyhow::Result<Vec<(RefnoEnum, S
 async fn verify_hard_deleted(refnos: &[RefnoEnum]) -> anyhow::Result<()> {
     for refno in refnos {
         let mut response = SUL_DB.query(format!("RETURN record::exists({});", refno.to_pe_key())).await?.check()?;
-        anyhow::ensure!(!response.take::<Option<bool>>(0)?.unwrap_or(false), "纠正验证失败: {} 仍存在", refno.to_pe_key());
+        anyhow::ensure!(!response.take_serde::<Option<bool>>(0)?.unwrap_or(false), "纠正验证失败: {} 仍存在", refno.to_pe_key());
     }
     Ok(())
 }

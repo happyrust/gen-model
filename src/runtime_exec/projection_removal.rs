@@ -5,6 +5,7 @@
 //! 生成」、一行不删），再按库号升序拿生成锁，拿齐之后才结算受影响的根、落墓碑、发删除。根锁必须
 //! [`clear_dbnum`] 不拿锁：整库清理各入口的锁序与「收键 → 删库行 → 删几何」都在 `fast_delete` 里。
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::RefnoEnum;
 use e3d_io::RefNo;
 use tokio::sync::OwnedMutexGuard;
@@ -485,13 +486,13 @@ const OWNER_CHAIN_MAX_DEPTH: usize = 64;
 
 #[derive(serde::Deserialize)]
 struct OwnerRow {
-    id: surrealdb::sql::Thing,
+    id: aios_surreal_compat::Thing,
     #[serde(default)]
-    owner: Option<surrealdb::sql::Thing>,
+    owner: Option<aios_surreal_compat::Thing>,
 }
 
 /// `pe` 记录号的打包编号；不是合法的元素号（比如空哨兵 `pe:0_0`）回 `None`。
-fn pe_packed(thing: surrealdb::sql::Thing) -> Option<i64> {
+fn pe_packed(thing: aios_surreal_compat::Thing) -> Option<i64> {
     let refno = RefnoEnum::from(thing);
     refno.is_valid().then(|| refno.refno().0 as i64)
 }
@@ -530,7 +531,7 @@ async fn node_ancestor_chains(
         let mut next = Vec::new();
         crate::runtime_exec::delete_helper::read_in_order(via, statements, |_, response| {
             let mut response = response?.check()?;
-            for row in response.take::<Vec<OwnerRow>>(0)? {
+            for row in response.take_serde::<Vec<OwnerRow>>(0)? {
                 let (Some(node), Some(owner)) = (pe_packed(row.id), row.owner.and_then(pe_packed))
                 else {
                     continue;
@@ -700,6 +701,7 @@ mod tests {
             .use_db("tombstone")
             .await
             .unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
@@ -755,12 +757,12 @@ mod tests {
             .check()
             .unwrap();
         for index in 0..2 {
-            assert_eq!(response.take::<Option<i64>>(index).unwrap(), Some(2), "只剩邻根的两条（第 {index} 张表）");
+            assert_eq!(response.take_serde::<Option<i64>>(index).unwrap(), Some(2), "只剩邻根的两条（第 {index} 张表）");
         }
-        let mut left = response.take::<Vec<String>>(2).unwrap();
+        let mut left = response.take_serde::<Vec<String>>(2).unwrap();
         left.sort();
         assert_eq!(left, vec!["r7997_5_1".to_owned(), "r7997_5_2".to_owned()]);
-        assert_eq!(response.take::<Option<i64>>(3).unwrap(), Some(4), "两片，每片前后各递增一次");
+        assert_eq!(response.take_serde::<Option<i64>>(3).unwrap(), Some(4), "两片，每片前后各递增一次");
     }
 
     #[test]
@@ -893,7 +895,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        assert_eq!(response.take::<Option<i64>>(0).unwrap(), Some(6), "三片，每片前后各递增一次");
+        assert_eq!(response.take_serde::<Option<i64>>(0).unwrap(), Some(6), "三片，每片前后各递增一次");
     }
 
     #[test]
@@ -941,7 +943,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        assert_eq!(response.take::<Option<i64>>(0).unwrap(), Some(2), "先递增与后递增都提交了");
+        assert_eq!(response.take_serde::<Option<i64>>(0).unwrap(), Some(2), "先递增与后递增都提交了");
     }
 
     #[test]

@@ -199,7 +199,7 @@ pub struct DbOptionExt {
 
     /// **向导持久化的介质选择（ADR-083 修订，2026-10）**：环境变量 [`STORE_MODE_ENV`]
     /// 没设（或认不出）时按这一行跑；环境变量说了就以环境变量为准，两边不同档时由
-    /// [`store_mode_notices`] 并排念出来。不写 = 落到默认 `rocksdb`。详见 [`store_mode`]。
+    /// [`store_mode_notices`] 并排念出来。不写 = 落到默认 `surrealkv`。详见 [`store_mode`]。
     #[serde(default)]
     pub store_mode: Option<String>,
 
@@ -1347,7 +1347,7 @@ pub fn model_full_rebuild_enabled() -> bool {
 /// 启动时被 [`store_mode_notices`] 点名，提醒改用 [`STORE_MODE_ENV`]。
 pub const IN_MEMORY_DB_ENV: &str = "AIOS_IN_MEMORY_DB";
 
-/// 环境变量名：**介质唯一的决定者**（ADR-083，2026-09-18）。`mem` / `rocksdb`，不设 = `rocksdb`。
+/// 存储介质覆盖。4.x 默认连接外部 SurrealKV。
 /// 详见 [`store_mode`]。
 pub const STORE_MODE_ENV: &str = "AIOS_STORE_MODE";
 
@@ -1385,23 +1385,11 @@ pub fn model_cache_mode() -> ModelCacheMode {
         .unwrap_or(ModelCacheMode::IncrementalOverlay)
 }
 
-/// 持久层的介质。**只有两档**（2026-09-13 用户拍板）。
-/// 此前有四档，多出来的那两档（`spawned-mem` / `spawned-rocksdb`）不是第三第四种介质，
-/// 而是同样那两种介质外加「**本进程负责把那台 surreal 拉起来并收尸**」。为此背着
-/// 本进程不再拉起任何数据库。
+/// 进程内存库或外部持久库。本进程不自行启动数据库。
 pub use aios_increment::data_face::{DataFace, StoreMode};
 
-/// 本进程生效的存储形态。**环境变量 [`STORE_MODE_ENV`] > 配置文件 `store_mode` > 默认 `rocksdb`**
-/// （ADR-083 分层修订，2026-10）。
-/// - `AIOS_STORE_MODE=mem` / `AIOS_STORE_MODE=rocksdb`：启动命令那一层的显式覆盖，
-/// - `DbOption.toml` 的 `store_mode`：配置向导第②步落盘的用户选择。环境变量没说时按它跑；
-///   「配置 rocksdb、环境残留 mem、服务按 mem 起来、属性行一直不进库」的静默覆盖，不许再无声。
-/// - 都没说 = **`rocksdb`**（ADR-083 D6）：漏设要落在「地址上没库就当场连不上」那一侧，
-/// `in_memory_db` 与旧环境变量 `AIOS_IN_MEMORY_DB` 仍然不参与裁决，写了由
-/// [`store_mode_notices`] 逐条点名。这个值同时决定 [`data_face`]（`rocksdb` → `ingest`，
-/// `mem` → `read-through`），所以漏设换掉的不只是介质，还有整个数据面。
-/// 「解压即跑」不靠默认兜：发布包的 `Start-AMS.ps1` 在不给 `-StoreMode`、环境也没有时回填
-/// `AIOS_STORE_MODE`——文件里写了 `store_mode` 就按文件，文件没写才回填 `mem`。
+/// 环境变量 AIOS_STORE_MODE 优先于配置文件，缺省使用外部 SurrealKV。
+/// 显式的旧介质名称仍保留，避免把现有 RocksDB 数据目录当作 SurrealKV。
 pub fn store_mode() -> StoreMode {
     effective_store_mode(
         std::env::var(STORE_MODE_ENV).ok().as_deref(),
@@ -1409,13 +1397,13 @@ pub fn store_mode() -> StoreMode {
     )
 }
 
-/// 三层裁决：**环境变量 > 配置文件 `store_mode` > 默认 `rocksdb`**。
-/// 兜底那一档是 `rocksdb`（ADR-083 D6，2026-09-18 当日翻过来的）：漏设的代价要落在
+/// 三层裁决：**环境变量 > 配置文件 `store_mode` > 默认 `surrealkv`**。
+/// 兜底那一档是 `surrealkv`（ADR-083 D6，2026-09-18 当日翻过来的）：漏设的代价要落在
 /// 「起不来、当场报连不上」这一侧，不能落在「起来了、但属性行不进库、日志没人喊」那一侧。
 fn effective_store_mode(env_value: Option<&str>, file_value: Option<&str>) -> StoreMode {
     parse_store_mode(env_value)
         .or_else(|| parse_store_mode(file_value))
-        .unwrap_or(StoreMode::RocksDb)
+        .unwrap_or(StoreMode::SurrealKv)
 }
 
 /// `Some(mode)` = 认出来了；`None` = 没设、设成空白，或设成认不出的值
@@ -1425,6 +1413,7 @@ fn effective_store_mode(env_value: Option<&str>, file_value: Option<&str>) -> St
 pub fn parse_store_mode(raw: Option<&str>) -> Option<StoreMode> {
     match normalized_store_mode(raw)?.as_str() {
         "mem" | "embedded-mem" | "kv-mem" | "spawned-mem" | "memory" => Some(StoreMode::Mem),
+        "surrealkv" | "surreal-kv" => Some(StoreMode::SurrealKv),
         "rocksdb" | "external" | "spawned-rocksdb" => Some(StoreMode::RocksDb),
         _ => None,
     }
@@ -1480,7 +1469,7 @@ fn store_mode_notices_for(
     if let Some(raw) = env_value.filter(|raw| !raw.trim().is_empty()) {
         match parse_store_mode(Some(raw)) {
             None => notices.push(format!(
-                "⚠ {STORE_MODE_ENV} = {raw:?} 认不出来（只认 mem / rocksdb），按未设置处理：本进程按 {} 跑",
+                "⚠ {STORE_MODE_ENV} = {raw:?} 认不出来（只认 mem / surrealkv / rocksdb），按未设置处理：本进程按 {} 跑",
                 effective.as_str()
             )),
             Some(declared) => {
@@ -1524,8 +1513,8 @@ fn store_mode_notices_for(
                 }
             }
             None => notices.push(format!(
-                "⚠ DbOption.toml 里的 store_mode = {raw:?} 认不出来（只认 mem / rocksdb），按 {} 跑（{}）。\
-                 改成 mem / rocksdb，或在向导第②步重选让它重写。",
+                "⚠ DbOption.toml 里的 store_mode = {raw:?} 认不出来（只认 mem / surrealkv / rocksdb），按 {} 跑（{}）。\
+                 改成 mem / surrealkv / rocksdb，或在向导第②步重选让它重写。",
                 effective.as_str(),
                 store_mode_source_for(env_value, configured_store_mode)
             )),
@@ -1537,7 +1526,7 @@ fn store_mode_notices_for(
         notices.push(format!(
             "⚠ DbOption.toml 里的 in_memory_db = {flag} 已不再生效（旧开关，ADR-083 起不参与裁决）；\
              本进程按 {} 跑（{}）。请删掉这一行；要选介质：向导第②步写 store_mode，\
-             或启动前设 {STORE_MODE_ENV}=mem / rocksdb",
+             或启动前设 {STORE_MODE_ENV}=mem / surrealkv / rocksdb",
             effective.as_str(),
             store_mode_source_for(env_value, configured_store_mode)
         ));
@@ -1545,7 +1534,7 @@ fn store_mode_notices_for(
     if let Some(raw) = in_memory_db_env.filter(|raw| !raw.trim().is_empty()) {
         notices.push(format!(
             "⚠ 环境变量 {IN_MEMORY_DB_ENV} = {raw:?} 已不再决定介质（ADR-083），本进程按 {} 跑；\
-             请改用 {STORE_MODE_ENV}=mem / rocksdb，或在向导第②步重选让它写进 store_mode",
+             请改用 {STORE_MODE_ENV}=mem / surrealkv / rocksdb，或在向导第②步重选让它写进 store_mode",
             effective.as_str()
         ));
     }
@@ -1568,7 +1557,7 @@ fn store_mode_source_for(env_value: Option<&str>, file_value: Option<&str>) -> &
     } else if parse_store_mode(file_value).is_some() {
         "配置文件 DbOption.toml 的 store_mode（向导持久化的选择）"
     } else {
-        "默认 rocksdb（环境变量与配置文件都没设）"
+        "默认 surrealkv（环境变量与配置文件都没设）"
     }
 }
 
@@ -1615,7 +1604,7 @@ pub fn data_face_notice() -> Option<String> {
     let mode = store_mode();
     let effective = data_face_for_store(mode);
     (requested != effective).then(|| format!(
-        "⚠ data_face={} 与介质 {}（由 AIOS_STORE_MODE 决定）的备份范围不符，采用 {}：内存库仅存模型，RocksDB 备份属性与模型",
+        "⚠ data_face={} 与介质 {}（由 AIOS_STORE_MODE 决定）的备份范围不符，采用 {}：内存库仅存模型，外部持久库备份属性与模型",
         requested.as_str(), mode.as_str(), effective.as_str()
     ))
 }

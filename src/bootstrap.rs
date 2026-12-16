@@ -1837,9 +1837,10 @@ fn print_startup_complete_banner(
              进程一退整库即消失，外部无端口可连",
             crate::options::store_mode_source()
         ),
-        crate::options::StoreMode::RocksDb => {
+        mode @ (crate::options::StoreMode::RocksDb | crate::options::StoreMode::SurrealKv) => {
             println!(
-                "  存储介质：rocksdb（{}，连配置指的 {}——本进程不拉起它）",
+                "  存储介质：{}（{}，连配置指的 {}——本进程不拉起它）",
+                mode.as_str(),
                 crate::options::store_mode_source(),
                 db_option.get_version_db_conn_str()
             )
@@ -1865,7 +1866,7 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
     {
         let _ = db_option;
         anyhow::bail!(
-            "当前构建未启用 kv_mem 特性，无法使用进程内嵌 mem:// 引擎；请配置外部 SurrealDB（AIOS_STORE_MODE=rocksdb）或以 --features kv_mem 重新编译"
+            "当前构建未启用 kv_mem 特性，无法使用进程内嵌 mem:// 引擎；请配置外部 SurrealDB（AIOS_STORE_MODE=surrealkv）或以 --features kv_mem 重新编译"
         );
     }
     #[cfg(any(test, feature = "kv_mem"))]
@@ -1887,7 +1888,7 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
             "*** 进程一退整库即消失，外部没有端口可连（rvm_verify / /sql 探针 / \
              Capture-*Evidence 与 plant-ui 的「库供数」读面都够不着）。\
              要留证据请在向导第②步选 external（写进 store_mode），或临时以 \
-             AIOS_STORE_MODE=rocksdb 启动，并把 v_ip:v_port 指到一台真在跑的库\
+             AIOS_STORE_MODE=surrealkv 启动，并把 v_ip:v_port 指到一台真在跑的库\
              （介质按 环境变量 > 配置文件 > 默认 裁决，ADR-083 修订）。"
         );
         println!(
@@ -1895,8 +1896,8 @@ async fn connect_in_memory_store(db_option: &DbOption) -> anyhow::Result<()> {
              `pe` / `ATT_<noun>` / `pe_owner` 行只有「模型生成时写透」一个来源\
              （`POST /api/v1/element/ensure` 在这一档直接回 skipped-memory）。\
              所以改了属性之后库里那一行不会跟着变——属性由 /api/v1/element/attributes 从 E3D 文件现读，\
-             值是对的。要让属性行真的进库，切到 rocksdb（向导第②步选 external，或 \
-             AIOS_STORE_MODE=rocksdb）这一条路。"
+             值是对的。要让属性行真的进库，切到 surrealkv（向导第②步选 external，或 \
+             AIOS_STORE_MODE=surrealkv）这一条路。"
         );
         Ok(())
     }
@@ -1921,8 +1922,11 @@ async fn connect_configured_store(db_option: &DbOption) -> anyhow::Result<()> {
 pub async fn ensure_store_connected(db_option: &DbOption) -> anyhow::Result<()> {
     match crate::options::store_mode() {
         crate::options::StoreMode::Mem => connect_in_memory_store(db_option).await,
-        crate::options::StoreMode::RocksDb => connect_configured_store(db_option).await,
-    }
+        crate::options::StoreMode::RocksDb | crate::options::StoreMode::SurrealKv => {
+            connect_configured_store(db_option).await
+        }
+    }?;
+    crate::store_ops::embedded_surql::define_local_tables_on(&SUL_DB).await
 }
 
 /// 旁路入口（探针 / 一次性工具 / python 调试）：读配置、连上去。
