@@ -2214,6 +2214,7 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
             .with_increment(increment.clone()),
     );
     AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
@@ -2269,7 +2270,12 @@ async fn health_handler_exposes_core_contract_fields() {
 async fn queue_snapshot_handler_exposes_barrier_and_blocker() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let state = test_app_state(dir.path());
-    let Json(body) = queue_snapshot(State(state)).await;
+    let Json(body) = queue_snapshot(State(state.clone()), Query(QueueQuery::default())).await;
+    assert!(body["wait"]["queued"].is_number());
+    assert!(body["update_work"]["scans"]["active_scopes"].is_number());
+    assert!(body.get("waiting_on_by_phase").is_none());
+    let Json(compact) = queue_snapshot(State(state), Query(QueueQuery { compact: true })).await;
+    assert!(compact["waiting_on_by_phase"].is_object());
 
     assert!(body["paused"].is_boolean());
     assert!(body["rows"].is_array());

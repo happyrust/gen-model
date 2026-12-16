@@ -11,6 +11,7 @@ pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 pub mod handlers;
+mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 /// 一次取一批网格（`POST /api/v1/meshes/batch`，spec §4.11.4）：一个键一帧的二进制流。
@@ -195,6 +196,7 @@ impl ServiceIdentity {
 /// 各 handler 共享的服务状态。
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) update_work: update_work::UpdateWork,
     pub mgr: Arc<AiosDBManager>,
     pub increment: Arc<aios_database::runtime_exec::increment_host::IncrementHost>,
     pub tasks: &'static TaskRegistry,
@@ -221,7 +223,7 @@ impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
 }
 
 /// 统一错误响应：`{ "code": ..., "message": ..., "detail": null }`（spec §3）。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
@@ -436,7 +438,8 @@ fn dependency_unavailable(
 }
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
-const RETRY_AFTER_CODES: [&str; 4] = [
+const RETRY_AFTER_CODES: [&str; 5] = [
+    "update_scans_busy",
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
@@ -609,6 +612,7 @@ async fn serve_with_ready(
     let tasks = increment.tasks();
     let draft_project = draft::DraftProjectProvider::new(identity.project.clone(), identity.mdb.clone());
     let state = AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
