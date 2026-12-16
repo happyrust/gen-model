@@ -7,6 +7,9 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "macos")]
+pub mod macos;
+
 /// 一个安装根的单实例锁名字，两个用同一个哈希。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstanceNames {

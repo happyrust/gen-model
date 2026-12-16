@@ -6,24 +6,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
 
 pub fn listening_port_owners() -> HashMap<u16, u32> {
-    // -F 的字段不受列宽和进程名里的空格影响。只看 TCP 监听，忽略已建立的连接。
-    let text = command_output("/usr/sbin/lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]).unwrap_or_default();
-    parse_listeners(&text)
-}
-
-fn parse_listeners(text: &str) -> HashMap<u16, u32> {
-    let mut ports = HashMap::new();
-    let mut pid = None;
-    for line in text.lines() {
-        if let Some(id) = line.strip_prefix('p') {
-            pid = id.parse::<u32>().ok().filter(|id| *id > 0);
-        } else if let (Some(id), Some(addr)) = (pid, line.strip_prefix('n')) {
-            if let Some(port) = addr.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok()) {
-                ports.entry(port).or_insert(id);
-            }
-        }
-    }
-    ports
+    deploy_agent::sys::macos::tcp_listeners(None)
+        .into_iter()
+        .map(|(port, owner)| (port, owner.pid))
+        .collect()
 }
 
 pub fn proc_sample(pid: u32) -> Option<ProcSample> {
@@ -84,12 +70,6 @@ fn available_bytes(vm: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn listener_fields_keep_their_owner() {
-        let records = "p7\nf3\nn*:3500\np11\nn[::]:3501\nn*:3500\npx\nn*:3502\n";
-        assert_eq!(parse_listeners(records), HashMap::from([(3500, 7), (3501, 11)]));
-    }
 
     #[test]
     fn samples_include_utc_start_time_and_skip_zombies() {
