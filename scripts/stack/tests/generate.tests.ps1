@@ -380,6 +380,29 @@ puhua_database_user = "ModelUser"
     Assert-Equal ($platIdx + 1) $ukeyIdx 'plat_ukey 紧插在 plat_url 下一行'
 }
 
+Test '后端仅绑定当前托管的数据库，保留显式进程及上限' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    function Read-StackState($Cfg) { return @{ database = @{ pid = 777 } } }
+    function Test-RecordedProcess($Cfg, $Name, $Record) { return @{ Ours = $true } }
+
+    $managed = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '777' $managed.Env['AIOS_SURREAL_PID'] '绑定本套数据库'
+    Assert-Equal '2048' $managed.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '采用本套数据库硬上限'
+
+    $cfg.Database.Enabled = $false
+    $external = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_PID')) '停用托管后忽略旧进程记录'
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_HARD_LIMIT_MB')) '停用托管后不注入硬上限'
+
+    $cfg.Database.Enabled = $true
+    $cfg.Backend.Env['AIOS_SURREAL_PID'] = '888'
+    $cfg.Backend.Env['AIOS_SURREAL_HARD_LIMIT_MB'] = '1536'
+    $custom = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '888' $custom.Env['AIOS_SURREAL_PID'] '保留显式进程'
+    Assert-Equal '1536' $custom.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '保留显式硬上限'
+}
+
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
     $env0 = New-GenRoot
     $cfg = Get-StackConfig $env0.Config

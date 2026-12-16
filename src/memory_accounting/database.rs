@@ -18,7 +18,11 @@ struct Snapshot {
     pid: u32,
     phase: &'static str,
     limit_bytes: usize,
+    rss_bytes: Option<usize>,
+    footprint_bytes: Option<usize>,
     observed_bytes: Option<usize>,
+    level_seconds: u64,
+    below_threshold_samples: u8,
     peak_bytes: usize,
     level: usize,
     write_delay_ms: u64,
@@ -39,8 +43,15 @@ impl Limits {
                 .unwrap_or(fallback)
         }
         let hard = mb("AIOS_SURREAL_HARD_LIMIT_MB", usize::MAX);
-        let startup = mb("AIOS_SURREAL_STARTUP_MB", 8192).min(hard);
-        let steady = mb("AIOS_SURREAL_STEADY_MB", 2048).min(startup);
+        Self::bounded(
+            mb("AIOS_SURREAL_STARTUP_MB", 8192),
+            mb("AIOS_SURREAL_STEADY_MB", 2048),
+            hard,
+        )
+    }
+    fn bounded(startup: usize, steady: usize, hard: usize) -> Self {
+        let startup = startup.min(hard);
+        let steady = steady.min(startup);
         Self {
             startup: startup.saturating_mul(MIB),
             steady: steady.saturating_mul(MIB),
@@ -54,6 +65,31 @@ impl Limits {
                 self.startup - ((self.startup - self.steady) / 60) * s as usize,
             ),
             _ => ("steady", self.steady),
+        }
+    }
+}
+
+// 原有快速恢复条件优先。若长期停在回差区，每 30 个连续低于入档线的
+// 样本最多退一级。回到入档线立即取消计数，绝不在超预算时降档。
+#[derive(Default)]
+struct Feedback {
+    pressure: Pressure,
+    below: u8,
+}
+impl Feedback {
+    fn update(&mut self, bytes: usize, limit: usize) {
+        let pct = (bytes as u128 * 100 / limit as u128) as usize;
+        let prior = self.pressure.level;
+        self.pressure.update(pct);
+        if self.pressure.level != prior || pct >= Pressure::THRESHOLDS[prior] {
+            self.below = 0;
+        } else {
+            self.below += 1;
+            if self.below == 30 {
+                self.pressure.level -= 1;
+                self.pressure.below = 0;
+                self.below = 0;
+            }
         }
     }
 }
@@ -86,7 +122,8 @@ pub(crate) fn start() {
 async fn monitor(pid: u32, limits: Limits) {
     let mut system = System::new();
     let mut birth = None;
-    let mut pressure = Pressure::default();
+    let mut feedback = Feedback::default();
+    let mut changed = Instant::now();
     let mut peak = 0;
     let mut previous = None;
     loop {
@@ -104,13 +141,13 @@ async fn monitor(pid: u32, limits: Limits) {
                 })
                 .map(|p| {
                     #[cfg(target_os = "macos")]
-                    let bytes = {
+                    let (rss, footprint) = {
                         let m = super::mac_memory(pid);
-                        m.rss.max(m.private)
+                        (m.rss, (m.private > 0).then_some(m.private))
                     };
                     #[cfg(not(target_os = "macos"))]
-                    let bytes = p.memory() as usize;
-                    (p.start_time(), bytes)
+                    let (rss, footprint) = (p.memory() as usize, None::<usize>);
+                    (p.start_time(), rss, footprint)
                 });
             (system, reading)
         })
@@ -122,9 +159,10 @@ async fn monitor(pid: u32, limits: Limits) {
             break;
         };
         system = returned;
-        let observed = reading.and_then(|(started, bytes)| {
-            (*birth.get_or_insert(started) == started && bytes > 0).then_some(bytes)
+        let valid = reading.filter(|&(started, rss, foot)| {
+            *birth.get_or_insert(started) == started && (rss > 0 || foot.is_some())
         });
+        let observed = valid.map(|(_, rss, foot)| rss.max(foot.unwrap_or_default()));
         let elapsed = READY
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -133,15 +171,16 @@ async fn monitor(pid: u32, limits: Limits) {
         match observed {
             Some(bytes) => {
                 peak = peak.max(bytes);
-                pressure.update(bytes.saturating_mul(100) / limit);
+                feedback.update(bytes, limit);
             }
-            None => pressure = Pressure::default(),
+            None => feedback = Feedback::default(),
         }
-        let level = pressure.level;
+        let level = feedback.pressure.level;
         LEVEL.store(level, Relaxed);
         crate::surreal_retry::set_write_pace_ms(delay(level));
         let transition = (phase, level, observed.is_some());
         if previous != Some(transition) {
+            changed = Instant::now();
             log::info!(
                 "surreal_memory pid={pid} phase={phase} bytes={observed:?} limit={limit} level={level}"
             );
@@ -151,7 +190,11 @@ async fn monitor(pid: u32, limits: Limits) {
             pid,
             phase,
             limit_bytes: limit,
+            rss_bytes: valid.map(|(_, rss, _)| rss),
+            footprint_bytes: valid.and_then(|(_, _, foot)| foot),
             observed_bytes: observed,
+            level_seconds: changed.elapsed().as_secs(),
+            below_threshold_samples: feedback.below,
             peak_bytes: peak,
             level,
             write_delay_ms: delay(level),
@@ -229,5 +272,44 @@ mod tests {
         assert!(!permits(4, 1, 4, Duration::from_secs(60)));
         assert_eq!(delay(0), 0);
         assert!(delay(4) > delay(1));
+    }
+
+    #[test]
+    fn lower_hard_limit_also_caps_initialization() {
+        let l = Limits::bounded(8192, 2048, 1536);
+        assert_eq!(l.current(None), ("startup", 1536 * MIB));
+        assert_eq!(l.current(Some(Duration::ZERO)), ("steady", 1536 * MIB));
+    }
+    #[test]
+    fn plateau_recovers_without_relaxing_at_the_entry_threshold() {
+        let mut f = Feedback::default();
+        f.update(2072, 2048);
+        for _ in 0..29 {
+            f.update(1933, 2048);
+        }
+        assert_eq!(f.pressure.level, 4);
+        f.update(1946, 2048);
+        assert_eq!(f.below, 0);
+        for _ in 0..30 {
+            f.update(1933, 2048);
+        }
+        assert_eq!(f.pressure.level, 3);
+        for _ in 0..90 {
+            f.update(1933, 2048);
+        }
+        assert_eq!(f.pressure.level, 3);
+        for _ in 0..9 {
+            f.update(1024, 2048);
+        }
+        assert_eq!(f.pressure.level, 0);
+    }
+    #[test]
+    fn sustained_overload_never_releases() {
+        let mut f = Feedback::default();
+        for _ in 0..120 {
+            f.update(2050, 2048);
+        }
+        assert_eq!(f.pressure.level, 4);
+        assert_eq!(f.below, 0);
     }
 }

@@ -265,8 +265,10 @@ struct Pressure {
     below: u8,
 }
 impl Pressure {
+    const THRESHOLDS: [usize; 5] = [0, 65, 80, 90, 95];
+
     fn update(&mut self, pct: usize) {
-        let thresholds = [0, 65, 80, 90, 95];
+        let thresholds = Self::THRESHOLDS;
         let target = thresholds.iter().rposition(|v| pct >= *v).unwrap_or(0);
         if target >= self.level {
             self.level = target;

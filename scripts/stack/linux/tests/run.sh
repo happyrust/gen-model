@@ -261,6 +261,32 @@ MemAvailable:   50331648 kB
 SwapTotal:      16777216 kB
 MEM
 
+database_cache_env() (
+    DB_DATA_DIR="$WORK/db" DB_EXE=surreal DB_HOST=local DB_PORT=0
+    service_spec database
+    printf '%s\n' "${SPEC_ENV[@]}" | grep '^SURREAL_ROCKSDB_BLOCK_CACHE_SIZE='
+)
+CFG=()
+check '数据库默认块缓存' 'SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824' "$(database_cache_env)"
+CFG=([database.env.SURREAL_ROCKSDB_BLOCK_CACHE_SIZE]=268435456)
+check '数据库自定义块缓存仅注入一次' 'SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=268435456' "$(database_cache_env)"
+backend_database_env() (
+    DB_MANAGED="$1" DB_MEM_LIMIT_MB=2048
+    local record="${2:-valid}"
+    state_has() { [[ "$record" != missing ]]; }
+    record_is_ours() { [[ "$record" != stale ]]; }
+    state_get() { printf 777; }
+    service_spec backend secrets
+    printf '%s\n' "${SPEC_ENV[@]}" | grep '^AIOS_SURREAL_' || true
+)
+CFG=()
+check '外部数据库不绑定进程' '' "$(backend_database_env false)"
+check '托管数据库的进程及上限' $'AIOS_SURREAL_PID=777\nAIOS_SURREAL_HARD_LIMIT_MB=2048' "$(backend_database_env true)"
+check '没有进程记录时不绑定' '' "$(backend_database_env true missing)"
+check '进程身份不符时不绑定' '' "$(backend_database_env true stale)"
+CFG=([backend.env.AIOS_SURREAL_PID]=888 [backend.env.AIOS_SURREAL_HARD_LIMIT_MB]=1536)
+check '显式进程及上限各注入一次' $'AIOS_SURREAL_HARD_LIMIT_MB=1536\nAIOS_SURREAL_PID=888' "$(backend_database_env true | LC_ALL=C sort)"
+
 CFG=()
 STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
 env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")

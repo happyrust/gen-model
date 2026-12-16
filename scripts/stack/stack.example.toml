@@ -37,6 +37,7 @@ port = 8009                   # 【必填】
 #                               # Block Cache 1 GiB = 1073741824、Write Buffer 64 MiB × 4、Max Open Files 256，可在此覆写；
 #                               # 调大 Block Cache 记得同步调大 memory_limit_mb）
 # SURREAL_ROCKSDB_BLOCK_CACHE_SIZE = "1073741824"
+# SURREAL_ROCKSDB_STORAGE_LOG_LEVEL = "info"  # 临时诊断，使用 scripts/rocksdb_memory.py 读取数据目录中的 LOG
 
 # ───────────── 后端（aios-database） ─────────────
 [backend]

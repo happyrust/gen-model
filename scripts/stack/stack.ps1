@@ -2335,7 +2335,7 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $spec.Args = @()
         $spec.Cwd = $Cfg.Backend.WorkDir
         $envTable = New-BaseEnv $Cfg @()
-        if ($WithSecrets) {
+        if ($WithSecrets -and (Test-IsManagedDatabase $Cfg)) {
             $dbRecord = (Read-StackState $Cfg)['database']
             if ($dbRecord -and (Test-RecordedProcess $Cfg 'database' $dbRecord).Ours) {
                 $set['AIOS_SURREAL_PID'] = [string]$dbRecord.pid
