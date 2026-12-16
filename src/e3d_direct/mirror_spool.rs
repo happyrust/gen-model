@@ -2,6 +2,7 @@
 //! A job contains already-rendered SurrealQL.  Replay never re-opens an E3D
 //! file, so a newer file session cannot silently change an older queued job.
 
+use aios_surreal_compat::TakeSerde;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -312,9 +313,9 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let rows: Vec<Count> = result.take(0).unwrap();
+        let rows: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(rows[0].n, 1);
-        assert_eq!(result.take::<Option<i64>>(1).unwrap(), None);
+        assert_eq!(result.take_serde::<Option<i64>>(1).unwrap(), None);
         fs::remove_dir_all(root).unwrap();
     }
 

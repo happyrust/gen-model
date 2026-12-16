@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use crate::room::predicate::{
     ElementShape, LazyElement, MemberRelation, Membership, aabb_is_usable, center_distance,
     element_membership,
@@ -658,7 +659,7 @@ impl ElementRoomHistory {
             .check()
             .map_err(|error| anyhow::anyhow!("查询构件现存房间归属语句失败: {error}"))?;
         for row in response
-            .take::<Vec<EdgeRow>>(0)
+            .take_serde::<Vec<EdgeRow>>(0)
             .map_err(|error| anyhow::anyhow!("解析构件现存房间归属失败: {error}"))?
         {
             history
@@ -2547,7 +2548,7 @@ mod tests {
             .expect("inspect transport")
             .check()
             .expect("inspect");
-        let mut ids: Vec<String> = response.take(0).expect("edge ids");
+        let mut ids: Vec<String> = response.take_serde(0).expect("edge ids");
         ids.sort();
         assert_eq!(ids, vec!["b_protected".to_string(), "other".to_string()], "{delete}");
     }
@@ -2583,7 +2584,7 @@ mod tests {
                 .expect("inspect transport")
                 .check()
                 .expect("inspect statement");
-            let mut ids: Vec<String> = response.take(0).expect("edge ids");
+            let mut ids: Vec<String> = response.take_serde(0).expect("edge ids");
             ids.sort();
             ids
         }

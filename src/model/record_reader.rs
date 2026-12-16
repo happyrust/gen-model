@@ -1,12 +1,13 @@
 //! Select one complete root from the process overlay or the durable baseline.
 //! A resident receipt shadows RocksDB for the whole root. Durable reads are
 //! returned directly and never hydrate kv-mem.
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::sync::{Mutex as StdMutex, OnceLock};
 
 use aios_core::{GeomInstQuery, ModelHashInst, RefU64, RefnoEnum};
 use serde::{Deserialize, Serialize};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::sync::Mutex;
 
@@ -289,7 +290,7 @@ async fn read_durable_page(
     limit: usize,
     with_anc: bool,
 ) -> anyhow::Result<DurablePage> {
-    let literal = cursor.map(Thing::to_string);
+    let literal = cursor.map(aios_surreal_compat::record_id_to_sql);
     let sql = durable_page_sql_with(
         table,
         root.refno().0,
@@ -299,7 +300,7 @@ async fn read_durable_page(
         with_anc,
     );
     let mut response = db.query(sql).await?.check()?;
-    let wire: Vec<DurablePageRow> = response.take(0)?;
+    let wire: Vec<DurablePageRow> = response.take_serde(0)?;
     ensure_page_is_past_cursor(table, root, cursor, wire.first().map(|row| &row.rid))?;
     let next = if wire.len() < limit {
         None
@@ -327,8 +328,10 @@ fn ensure_page_is_past_cursor(
     if let (Some(cursor), Some(first)) = (cursor, first) {
         anyhow::ensure!(
             first > cursor,
-            "durable {} page of {root} did not move past its cursor {cursor}: the first row is {first}",
-            table.name()
+            "durable {} page of {root} did not move past its cursor {}: the first row is {}",
+            table.name(),
+            aios_surreal_compat::record_id_to_sql(cursor),
+            aios_surreal_compat::record_id_to_sql(first)
         );
     }
     Ok(())
@@ -609,8 +612,8 @@ pub(crate) async fn durable_records_of_root(
     let owner = root.to_pe_key();
     let mut response = db
         .query(durable_records_sql(packed, &owner)).await?.check()?;
-    let mut records: Vec<GeomInstQuery> = response.take(0)?;
-    records.extend(response.take::<Vec<GeomInstQuery>>(1)?);
+    let mut records: Vec<GeomInstQuery> = response.take_serde(0)?;
+    records.extend(response.take_serde::<Vec<GeomInstQuery>>(1)?);
     Ok(records)
 }
 
@@ -626,7 +629,7 @@ pub(crate) async fn durable_renderable_count(db: &Surreal<Any>, root: RefnoEnum)
         .query(durable_count_sql(packed, &owner)).await?.check()?;
     let mut total = 0usize;
     for index in 0..2 {
-        let rows: Vec<CountRow> = response.take(index)?;
+        let rows: Vec<CountRow> = response.take_serde(index)?;
         total += rows
             .into_iter()
             .map(|row| usize::try_from(row.n).unwrap_or(0))
@@ -669,7 +672,7 @@ fn durable_scope_reads_from(
 /// 冷读一页的 SQL，一句：`cursor` 之后、按记录 id 排的前 `limit` 行，每行是 [`DurablePageRow`] 的形状
 /// 作用域仍是 [`durable_scope_reads`] 的两路（`anc CONTAINS` + `in =`），**分开读、各走各的索引、
 /// 再 `array::union`**，不写成一条 `anc CONTAINS … OR in = …`：优化器碰到 OR 再挂上别的 AND 谓词
-/// （这里的 `aabb_d != NONE AND world_trans_d != NONE`）整条放弃索引退回 `Iterate Table`——单独一条 OR
+/// （这里的 `aabb_d != NONE AND world_trans_d != NONE`）整条放弃索引退回 `TableScan`——单独一条 OR
 /// 它会做索引并集，一加 AND 就不做了（SurrealDB 2.1.4 rocksdb 现场 EXPLAIN 实测：47,751 行的
 /// `inst_relate` 上一根 0.76 s，拆开 2–3 ms；mem 引擎同样，
 /// 对 overlay 之外的每一根都要来一次冷读，那 0.8 s 乘上根数就是 O(根 × 库)——d-149 真机 7997
@@ -740,8 +743,8 @@ fn tubi_projection(owner: &str) -> String {
          'TUBI' AS generic, aabb_d AS world_aabb, world_trans_d AS world_trans, \
          false AS has_neg, \
          [{{geo_hash: record::id(out), is_tubi: true, is_invalid_tubi: invalid ?? false}}] AS insts, \
-         IF leave != NONE {{ record::id(leave) }} ELSE {{ NONE }} AS tube_from, \
-         IF arrive != NONE {{ record::id(arrive) }} ELSE {{ NONE }} AS tube_to, \
+         IF type::is_record(leave) {{ record::id(leave) }} ELSE {{ NONE }} AS tube_from, \
+         IF type::is_record(arrive) {{ record::id(arrive) }} ELSE {{ NONE }} AS tube_to, \
          route_ordinal AS tube_ordinal"
     )
 }
@@ -791,8 +794,8 @@ pub(crate) struct DurableTubeRow {
 /// 一批 BRAN 名下隐式管身行的冷读 SQL：**只读 `tubi_relate`、只按 `in`**——管身行的 `in` 就是容器 BRAN，不需要
 /// [`durable_scope_reads`] 的 `anc` 那一路；每根一句等值（`idx_tubi_relate_in`，`model::inst_relate::INST_RELATE_INDEX_SQL`），
 /// 不写 `in IN [...]`（本 fork 2.1.4 对 `IN` 的索引联合支持没复核过，`model::inst_relate::render_watch_scope_filter` 的注记），
-/// 拼成一条多语句一次往返、调用方 `take(i)`。两端缺失的历史行（`leave` / `arrive` 为 NONE）没有身份，在库端就滤掉。
-/// 钉 `durable_tube_rows_are_planned_through_the_in_index`：每句 `EXPLAIN FULL` 不出现 `Iterate Table`、落在 `idx_tubi_relate_in`。
+/// 拼成一条多语句一次往返、调用方 `take(i)`。两端不完整的历史行（`leave` 或 `arrive` 缺失、为 NULL 或不是记录键）没有身份，在库端就滤掉。
+/// 钉 `durable_tube_rows_are_planned_through_the_in_index`：每句 `EXPLAIN FULL` 不出现 `TableScan`、落在 `idx_tubi_relate_in`。
 pub(crate) fn durable_tube_rows_sql(branches: &[RefU64]) -> String {
     branches
         .iter()
@@ -803,7 +806,7 @@ pub(crate) fn durable_tube_rows_sql(branches: &[RefU64]) -> String {
                  route_ordinal AS tube_ordinal, aabb_d AS world_aabb, world_trans_d AS world_trans, \
                  invalid ?? false AS invalid, id AS record_order FROM tubi_relate \
                  WHERE in = {owner} AND aabb_d != NONE AND world_trans_d != NONE \
-                 AND leave != NONE AND arrive != NONE ORDER BY record_order;"
+                 AND type::is_record(leave) AND type::is_record(arrive) ORDER BY record_order;"
             )
         })
         .collect::<Vec<_>>()
@@ -821,7 +824,7 @@ pub(crate) async fn durable_tube_rows_of_branches(
     let mut response = db.query(durable_tube_rows_sql(branches)).await?.check()?;
     let mut rows = Vec::new();
     for index in 0..branches.len() {
-        rows.extend(response.take::<Vec<DurableTubeRow>>(index)?);
+        rows.extend(response.take_serde::<Vec<DurableTubeRow>>(index)?);
     }
     Ok(rows)
 }
@@ -1052,9 +1055,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_read_distinguishes_missing_tables_from_an_empty_root() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("cold_schema").await.unwrap();
+        let root: aios_core::RefnoEnum = "24384_26606".into();
+
+        let error = super::durable_records_of_root(&db, root)
+            .await
+            .expect_err("未初始化的模型表必须报告查询错误");
+        let db_error = error.downcast_ref::<surrealdb::Error>().expect("保留数据库错误");
+        assert!(aios_surreal_compat::is_missing_table_error(db_error), "{error:#}");
+
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
+        assert!(super::durable_records_of_root(&db, root).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn cold_read_includes_baked_canonical_and_tube_but_not_other_roots() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("cold_records").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let packed = root.refno().0;
         db.query(format!(r#"
@@ -1114,7 +1134,7 @@ mod tests {
     }
 
     /// 冷读的每一路作用域读都必须落在索引上（`anc CONTAINS` → `idx_<表>_anc`，`in =` → `idx_<表>_in`），
-    /// 计划里不许出现 `Iterate Table`；两路合成一条 `… OR …` 时优化器整条退回扫表（改写前就是这样：
+    /// 计划里不许出现 `TableScan`；两路合成一条 `… OR …` 时优化器整条退回扫表（改写前就是这样：
     #[tokio::test]
     async fn durable_cold_read_scopes_are_planned_through_indexes() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -1153,10 +1173,10 @@ mod tests {
                     "冷读 SQL 里找不到这一路的谓词: {read}"
                 );
                 let mut response = db.query(format!("{read} EXPLAIN FULL;")).await.unwrap().check().unwrap();
-                let plan: surrealdb::Value = response.take(0).unwrap();
-                let plan = plan.to_string();
+                let plan: surrealdb::types::Value = response.take(0).unwrap();
+                let plan = surrealdb::types::ToSql::to_sql(&plan);
                 assert!(
-                    !plan.contains("Iterate Table") && plan.contains(&index),
+                    !plan.contains("TableScan") && plan.contains(&index),
                     "{read} must be planned through {index}, plan: {plan}"
                 );
             }
@@ -1169,11 +1189,11 @@ mod tests {
                  AND aabb_d != NONE AND world_trans_d != NONE EXPLAIN FULL;"
             ))
             .await.unwrap().check().unwrap();
-        let plan: surrealdb::Value = response.take(0).unwrap();
+        let plan: surrealdb::types::Value = response.take(0).unwrap();
         assert!(
-            plan.to_string().contains("Iterate Table"),
+            surrealdb::types::ToSql::to_sql(&plan).contains("TableScan"),
             "the OR shape no longer falls back to a table scan on this engine—\
-             the split is then only a style choice, update this note: {plan}"
+             the split is then only a style choice, update this note: {plan:?}"
         );
     }
 
@@ -1224,25 +1244,25 @@ mod tests {
     #[test]
     fn a_page_must_start_after_its_cursor() {
         use super::DurableTable::{InstRelate, TubiRelate};
-        use surrealdb::sql::{Id, Thing, Value};
+        use surrealdb::types::{Array, RecordId as Thing, SurrealValue, ToSql};
         let root: aios_core::RefnoEnum = "24384_26606".into();
-        let inst = |key: &str| Thing::from(("inst_relate", key));
+        let inst = |key: &str| Thing::new("inst_relate", key);
         let tube = |branch: &str, slot: i64| {
-            Thing::from(("tubi_relate", Id::from(vec![Value::from(Thing::from(("pe", branch))), Value::from(slot),])))
+            Thing::new("tubi_relate", Array::from(vec![Thing::new("pe", branch).into_value(), slot.into_value()]))
         };
         let check = |table, cursor: &Thing, first: &Thing| {
             super::ensure_page_is_past_cursor(table, root, Some(cursor), Some(first))
         };
         assert!(check(InstRelate, &inst("24384_100"), &inst("24384_101")).is_ok());
         let stuck = check(InstRelate, &inst("24384_100"), &inst("24384_100")).unwrap_err();
-        assert!(stuck.to_string().contains("did not move past its cursor inst_relate:24384_100"), "{stuck:#}");
+        assert!(stuck.to_string().contains("did not move past its cursor inst_relate:`24384_100`"), "{stuck:#}");
         assert!(check(InstRelate, &inst("24384_100"), &inst("24384_099")).is_err());
         assert!(check(TubiRelate, &tube("24384_7", 9), &tube("24384_7", 10)).is_ok());
         assert!(check(TubiRelate, &tube("24384_7", 10), &tube("24384_7", 9)).is_err());
         assert!(check(TubiRelate, &tube("24384_7", 14), &tube("24384_8", 0)).is_ok());
         // 拿分支拼出来的 `tubi_relate:<分支>` 是字符串键，排在所有 `[分支, 槽位]` 前面：库端等于没滤，
-        assert_eq!(tube("24384_7", 3).to_string(), "tubi_relate:[pe:24384_7, 3]");
-        assert!(Thing::from(("tubi_relate", "24384_7")) < tube("24384_1", 0));
+        assert_eq!(tube("24384_7", 3).to_sql(), "tubi_relate:[pe:`24384_7`, 3]");
+        assert!(Thing::new("tubi_relate", "24384_7") < tube("24384_1", 0));
         assert!(check(TubiRelate, &tube("24384_7", 3), &tube("24384_1", 0)).is_err());
         assert!(super::ensure_page_is_past_cursor(InstRelate, root, None, Some(&inst("a"))).is_ok());
         assert!(super::ensure_page_is_past_cursor(InstRelate, root, Some(&inst("a")), None).is_ok());
@@ -1262,10 +1282,10 @@ mod tests {
                 .zip(["idx_inst_relate_anc", "idx_inst_relate_in"])
             {
                 let mut response = db.query(format!("{read} EXPLAIN FULL;")).await.unwrap().check().unwrap();
-                let plan: surrealdb::Value = response.take(0).unwrap();
-                let plan = plan.to_string();
+                let plan: surrealdb::types::Value = response.take(0).unwrap();
+                let plan = surrealdb::types::ToSql::to_sql(&plan);
                 assert!(
-                    !plan.contains("Iterate Table") && plan.contains(index),
+                    !plan.contains("TableScan") && plan.contains(index),
                     "{read} must be planned through {index}, plan: {plan}"
                 );
             }
@@ -1276,6 +1296,7 @@ mod tests {
     async fn paging_by_record_id_reads_both_scopes_in_order_without_loss_or_repeats() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("paged_cold_read").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
         let root: aios_core::RefnoEnum = "24384_70000".into();
         let (packed, owner) = (root.refno().0, root.to_pe_key());
@@ -1285,12 +1306,12 @@ mod tests {
           LET $world = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}};
           FOR $i IN 0..7 {{
             LET $k = 'c' + <string> $i;
-            CREATE type::thing('inst_relate', $k) SET in = type::thing('pe', '24384_8' + <string> $i),
+            CREATE type::record('inst_relate', $k) SET in = type::record('pe', '24384_8' + <string> $i),
               anc = [{packed}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $k;
           }};
           -- 只有 `in = 根` 那一路读得到的三行：排在子树行的前面（a0）、中间（c3x）、后面（z9）
           FOR $k IN ['a0', 'c3x', 'z9'] {{
-            CREATE type::thing('inst_relate', $k) SET in = {owner},
+            CREATE type::record('inst_relate', $k) SET in = {owner},
               anc = [1], aabb_d = $box, world_trans_d = $world, generic = 'EQUI', booled_id = $k;
           }};
           -- 两路都命中
@@ -1300,13 +1321,13 @@ mod tests {
           CREATE inst_relate:c4x SET in = pe:⟨24384_999⟩, anc = [1],
             aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = 'c4x';
           FOR $s IN 0..12 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
-              out = type::thing('inst_geo', 't71_' + <string> $s), anc = [{packed}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_71⟩, $s]) SET in = pe:⟨24384_71⟩,
+              out = type::record('inst_geo', 't71_' + <string> $s), anc = [{packed}],
               aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
-              out = type::thing('inst_geo', 't72_' + <string> $s), anc = [{packed}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_72⟩, $s]) SET in = pe:⟨24384_72⟩,
+              out = type::record('inst_geo', 't72_' + <string> $s), anc = [{packed}],
               aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           CREATE tubi_relate:[{owner}, 0] SET in = {owner}, out = inst_geo:t_own, anc = [1],
@@ -1393,6 +1414,7 @@ mod tests {
         use super::ShadowedRoots;
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("outside_shadowed_roots").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
         let node: aios_core::RefnoEnum = "24384_90000".into();
         let root_a: aios_core::RefnoEnum = "24384_91000".into();
@@ -1407,10 +1429,10 @@ mod tests {
           -- A、B 名下各三条构件行，祖先链是「自身 → 根 → 节点」
           FOR $i IN 0..3 {{
             LET $ka = 'a' + <string> $i;
-            CREATE type::thing('inst_relate', $ka) SET in = type::thing('pe', '24384_9110' + <string> $i),
+            CREATE type::record('inst_relate', $ka) SET in = type::record('pe', '24384_9110' + <string> $i),
               anc = [7, {a}, {n}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $ka;
             LET $kb = 'b' + <string> $i;
-            CREATE type::thing('inst_relate', $kb) SET in = type::thing('pe', '24384_9210' + <string> $i),
+            CREATE type::record('inst_relate', $kb) SET in = type::record('pe', '24384_9210' + <string> $i),
               anc = [8, {b}, {n}], aabb_d = $box, world_trans_d = $world, generic = 'BOX', booled_id = $kb;
           }};
           -- A 自己的几何：`anc` 里没有 A，只有 `in` 说得出它是 A 的
@@ -1421,16 +1443,16 @@ mod tests {
             aabb_d = $box, world_trans_d = $world, generic = 'ZONE', booled_id = 'n_own';
           -- 管身：A 名下两段、B 名下三段、C 名下两段
           FOR $s IN 0..2 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
-              out = type::thing('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_911⟩, $s]) SET in = pe:⟨24384_911⟩,
+              out = type::record('inst_geo', 'ta_' + <string> $s), anc = [9, {a}, {n}],
               aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
-            CREATE type::thing('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
-              out = type::thing('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_931⟩, $s]) SET in = pe:⟨24384_931⟩,
+              out = type::record('inst_geo', 'tc_' + <string> $s), anc = [9, {c}, {n}],
               aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
           FOR $s IN 0..3 {{
-            CREATE type::thing('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
-              out = type::thing('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
+            CREATE type::record('tubi_relate', [pe:⟨24384_921⟩, $s]) SET in = pe:⟨24384_921⟩,
+              out = type::record('inst_geo', 'tb_' + <string> $s), anc = [9, {b}, {n}],
               aabb_d = $box, world_trans_d = $world, leave = pe:⟨24384_1⟩, arrive = pe:⟨24384_2⟩;
           }};
         "#
@@ -1510,6 +1532,7 @@ mod tests {
     async fn model_records_carry_tube_identity_from_durable_rows_and_number_legacy_ordinals() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("model_records_tube").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let root: aios_core::RefnoEnum = "24384_26606".into();
         let packed = root.refno().0;
         db.query(format!(r#"
@@ -1527,9 +1550,11 @@ mod tests {
           -- 两端缺失的历史行：还是一条 TUBI 记录，只是没有 tube
           CREATE tubi_relate:[pe:⟨24384_26606⟩,3] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
             aabb_d=$box,world_trans_d=$world;
+          CREATE tubi_relate:[pe:⟨24384_26606⟩,4] SET in=pe:⟨24384_26606⟩,anc=[{packed}],out=inst_geo:tube,
+            aabb_d=$box,world_trans_d=$world,leave=NULL,arrive=NULL;
         "#)).await.unwrap().check().unwrap();
         let records = super::durable_model_records_of_root(&db, root).await.unwrap();
-        assert_eq!(records.len(), 5, "1 构件 + 4 管身");
+        assert_eq!(records.len(), 6, "1 构件 + 5 管身");
         assert!(records[0].tube.is_none() && records[0].inst.generic == "FLOOR");
         let tubes = records[1..]
             .iter()
@@ -1550,6 +1575,7 @@ mod tests {
                     "TUBI",
                     Some(super::TubeMeta { ordinal: 5, from: "24384_2".into(), to: "24384_3".into() })
                 ),
+                ("TUBI", None),
                 ("TUBI", None),
             ]
         );
@@ -1591,6 +1617,8 @@ mod tests {
              aabb_d:$box_t0,world_trans_d:$trans_t0,invalid:false,anc:[1],dbnum:24384,route_ordinal:2},
             {id:tubi_relate:[pe:⟨24384_100⟩,2],in:pe:⟨24384_100⟩,out:inst_geo:m,leave:pe:⟨24384_103⟩,
              aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384},
+            {id:tubi_relate:[pe:⟨24384_100⟩,3],in:pe:⟨24384_100⟩,out:inst_geo:m,leave:NULL,arrive:pe:⟨24384_103⟩,
+             aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384},
             {id:tubi_relate:[pe:⟨24384_200⟩,0],in:pe:⟨24384_200⟩,out:inst_geo:m,leave:pe:⟨24384_200⟩,arrive:pe:⟨24384_201⟩,
              aabb_d:$box_t0,world_trans_d:$trans_t0,anc:[1],dbnum:24384},
             {id:tubi_relate:[pe:⟨24384_300⟩,0],in:pe:⟨24384_300⟩,out:inst_geo:m,leave:pe:⟨24384_301⟩,arrive:pe:⟨24384_302⟩,
@@ -1623,7 +1651,7 @@ mod tests {
         assert!(super::durable_tube_rows_of_branches(&db, &[]).await.unwrap().is_empty());
     }
 
-    /// 管身冷读每句都要落在 `idx_tubi_relate_in` 上、不许 `Iterate Table`（与 `durable_cold_read_scopes_are_planned_through_indexes`
+    /// 管身冷读每句都要落在 `idx_tubi_relate_in` 上、不许 `TableScan`（与 `durable_cold_read_scopes_are_planned_through_indexes`
     /// 同一条纪律）：`tubes=1` 在落盘形态下对每个 BRAN 单元来一句，走不上索引就是「每根扫一遍 tubi_relate」。
     #[tokio::test]
     async fn durable_tube_rows_are_planned_through_the_in_index() {
@@ -1651,10 +1679,10 @@ mod tests {
                 .to_string()
                 + " EXPLAIN FULL;";
             let mut response = db.query(explain).await.unwrap().check().unwrap();
-            let plan: surrealdb::Value = response.take(0).unwrap();
-            let plan = plan.to_string();
+            let plan: surrealdb::types::Value = response.take(0).unwrap();
+            let plan = surrealdb::types::ToSql::to_sql(&plan);
             assert!(
-                !plan.contains("Iterate Table") && plan.contains("idx_tubi_relate_in"),
+                !plan.contains("TableScan") && plan.contains("idx_tubi_relate_in"),
                 "{statement} must be planned through idx_tubi_relate_in, plan: {plan}"
             );
         }

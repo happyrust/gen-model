@@ -44,7 +44,7 @@ async fn seed_inst_rows(db: &Surreal<Any>, packed: u64, in_expr: &str, first: us
     db.query(format!(
         "FOR $i IN 0..{count} {{
            LET $k = '24384_' + <string> ({first} + $i);
-           CREATE type::thing('inst_relate', $k) SET
+           CREATE type::record('inst_relate', $k) SET
              in = {in_expr}, anc = [{packed}],
              aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}}, generic = 'FLOOR', booled_id = $k;
          }};"
@@ -59,7 +59,7 @@ async fn seed_root(db: &Surreal<Any>, root: RefnoEnum, rows: usize) {
     let owner = root.to_pe_key();
     let subtree = rows / 2;
     let own = rows - subtree;
-    seed_inst_rows(db, packed, "type::thing('pe', '24384_' + <string> (800000 + $i))", 100_000, subtree).await;
+    seed_inst_rows(db, packed, "type::record('pe', '24384_' + <string> (800000 + $i))", 100_000, subtree).await;
     seed_inst_rows(db, packed, &owner, 500_000, own).await;
 }
 
@@ -69,10 +69,10 @@ async fn seed_tubes(db: &Surreal<Any>, packed: u64, branches: usize) {
         "FOR $b IN 0..{branches} {{
            LET $bk = '24384_' + <string> (200000 + $b);
            FOR $s IN 0..{TUBE_SLOTS} {{
-             CREATE type::thing('tubi_relate', [type::thing('pe', $bk), $s]) SET
-               in = type::thing('pe', $bk), out = type::thing('inst_geo', $bk + '_' + <string> $s),
+             CREATE type::record('tubi_relate', [type::record('pe', $bk), $s]) SET
+               in = type::record('pe', $bk), out = type::record('inst_geo', $bk + '_' + <string> $s),
                anc = [{packed}], aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}},
-               leave = type::thing('pe', $bk), arrive = type::thing('pe', $bk);
+               leave = type::record('pe', $bk), arrive = type::record('pe', $bk);
            }};
          }};"
     ))
@@ -260,7 +260,7 @@ async fn coldread_paging_keeps_the_rows_ahead_of_the_roots_own_row() {
     let root: RefnoEnum = "24384_9".into();
     let packed = root.refno().0;
     let subtree = DURABLE_READ_CHUNK + 1000;
-    seed_inst_rows(&db, packed, "type::thing('pe', $k)", 100_000, subtree).await;
+    seed_inst_rows(&db, packed, "type::record('pe', $k)", 100_000, subtree).await;
     db.query(format!(
         "CREATE inst_relate:⟨24384_9⟩ SET in = {owner}, anc = [{packed}],
            aabb_d = {{mins:[0,0,0],maxs:[1,1,1]}}, world_trans_d = {{translation:[0,0,0],rotation:[0,0,0,1],scale:[1,1,1]}}, generic = 'EQUI', booled_id = '24384_9';",

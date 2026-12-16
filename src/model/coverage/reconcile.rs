@@ -1,5 +1,6 @@
 //! 目录落款核对、窗口收拢与级联入队协调（ADR-079）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -38,7 +39,7 @@ pub(crate) async fn library_catalogue_stamps_on(
         .check()?;
     crate::model_domain::model_concurrency::record_surreal_read(started.elapsed());
     let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
-    for row in response.take::<Vec<Row>>(0)? {
+    for row in response.take_serde::<Vec<Row>>(0)? {
         let stamps = row.model_catalogue_sessions.unwrap_or_default();
         if stamps.is_empty() {
             continue;

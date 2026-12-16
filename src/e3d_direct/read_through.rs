@@ -9,6 +9,7 @@
 //! 3. **只写本库**（ADR-058 S3，不变量 R4）：`RefNo::dbno()` 不等于 `source.dbnum` 的一律
 //!    不写、计入 `foreign`——CATA 元素永不进 `pe` / `ATT_*`，别的 DESI 库的元素归它自己的
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -119,11 +120,11 @@ impl ReadThroughCommitCoordinator {
             "SELECT VALUE cache_epoch FROM ONLY read_through_cache:{};",
             source.dbnum
         ));
-        let mut current = db.query(current_sql).await?;
+        let mut current = db.query(current_sql).await?.check()?;
         let mut changed = false;
         let mut skipped_stale = 0usize;
         for (index, element) in rendered.elements.iter().enumerate() {
-            let existing: Option<i64> = current.take(index)?;
+            let existing: Option<i64> = current.take_serde(index)?;
             match existing {
                 Some(existing) if existing > i64::from(element.sesno) => skipped_stale += 1,
                 Some(existing) if existing == i64::from(element.sesno) => {}
@@ -131,7 +132,7 @@ impl ReadThroughCommitCoordinator {
             }
         }
         let epoch_index = rendered.elements.len();
-        let previous_epoch: Option<i64> = current.take(epoch_index).unwrap_or_default();
+        let previous_epoch: Option<i64> = current.take_serde(epoch_index)?;
         let cache_epoch = previous_epoch.unwrap_or_default().max(0) as u64 + u64::from(changed);
         let epoch_statement = changed.then(|| {
             format!(
@@ -183,12 +184,12 @@ impl ReadThroughCommitCoordinator {
         let mut response = db.query(sql).await?.check()?;
         let mut candidates = Vec::new();
         for (index, id) in ids.iter().enumerate() {
-            let existing: Option<Existing> = response.take(index)?;
+            let existing: Option<Existing> = response.take_serde(index)?;
             if existing.is_some_and(|row| !row.deleted && row.sesno <= i64::from(deletion_sesno)) {
                 candidates.push(id.clone());
             }
         }
-        let previous_epoch: Option<i64> = response.take(ids.len()).unwrap_or_default();
+        let previous_epoch: Option<i64> = response.take_serde(ids.len())?;
         let epoch =
             previous_epoch.unwrap_or_default().max(0) as u64 + u64::from(!candidates.is_empty());
         if candidates.is_empty() {
@@ -648,6 +649,7 @@ mod tests {
         use aios_core::NamedAttrValue;
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("stats").use_db("read_through").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let refno = RefU64::from_two_nums(24384, 1);
         let mut data = aios_e3d_record::ele_data::EleData::default();
         data.refno = refno;
@@ -693,10 +695,11 @@ mod tests {
         execute_serial(&db, &rendered, &source, None, &[])
             .await
             .unwrap();
-        let mut result = db.query("RETURN dbnum_info_table:24384.count; RETURN pe:24384_1.deleted; RETURN pe:24384_1.sesno;").await.unwrap();
-        assert_eq!(result.take::<Option<i64>>(0).unwrap(), None);
-        assert_eq!(result.take::<Option<bool>>(1).unwrap(), Some(true));
-        assert_eq!(result.take::<Option<i64>>(2).unwrap(), Some(6));
+        let tables = crate::runtime_exec::table_parity::table_names(&db).await.unwrap();
+        assert!(!tables.iter().any(|table| table == "dbnum_info_table"));
+        let mut result = db.query("RETURN pe:24384_1.deleted; RETURN pe:24384_1.sesno;").await.unwrap().check().unwrap();
+        assert_eq!(result.take_serde::<Option<bool>>(0).unwrap(), Some(true));
+        assert_eq!(result.take_serde::<Option<i64>>(1).unwrap(), Some(6));
     }
 
     #[tokio::test]
@@ -705,6 +708,7 @@ mod tests {
             .await
             .expect("mem db boots");
         db.use_ns("epoch-test").use_db("epoch-test").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let sql = mirror_epoch_guard(7997, 106, "abcdef0123456789");
         db.query(&sql).await.unwrap().check().unwrap();
         db.query(&sql).await.unwrap().check().unwrap();
@@ -712,7 +716,7 @@ mod tests {
             .query("SELECT VALUE cache_epoch FROM ONLY read_through_cache:7997;")
             .await
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(epoch, Some(1), "the same durable job advances epoch once");
 
@@ -725,7 +729,7 @@ mod tests {
             .query("SELECT VALUE cache_epoch FROM ONLY read_through_cache:7997;")
             .await
             .unwrap()
-            .take(0)
+            .take_serde(0)
             .unwrap();
         assert_eq!(epoch, Some(2), "new content advances the persistent epoch");
     }

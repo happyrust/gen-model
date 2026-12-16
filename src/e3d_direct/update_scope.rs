@@ -7,6 +7,7 @@
 //! `query_mdb_db_nums` 是后者，模型树用它）：MDB 列了却从没导入过的库正是
 //! `initialization_required` 那一档，该出现在范围里等人确认；用交集口径它们
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::BTreeSet;
 
 use aios_core::{DBType, SUL_DB};
@@ -139,8 +140,8 @@ impl UpdateScope {
                 ],
             ))
             .await?;
-        let known: Vec<String> = response.take(0)?;
-        let dbnos: Vec<u32> = response.take(1)?;
+        let known: Vec<String> = response.take_serde(0)?;
+        let dbnos: Vec<u32> = response.take_serde(1)?;
         Ok((known, dbnos))
     }
 

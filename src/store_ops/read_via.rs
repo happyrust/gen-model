@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use aios_core::SUL_DB;
 use futures::StreamExt as _;
 use surrealdb::Surreal;
@@ -25,7 +26,7 @@ impl<'a> ReadVia<'a> {
 pub(crate) async fn read_in_order(
     via: ReadVia<'_>,
     statements: Vec<String>,
-    mut absorb: impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+    mut absorb: impl FnMut(usize, Result<surrealdb::IndexedResults, surrealdb::Error>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let lanes = match via {
         ReadVia::Durable if statements.len() >= LANE_READS_AT => {
@@ -46,7 +47,7 @@ async fn read_in_order_on(
     db: &Surreal<Any>,
     lanes: Option<&crate::store_ops::model_write_lanes::WriteLanes>,
     statements: &[String],
-    absorb: &mut impl FnMut(usize, Result<surrealdb::Response, surrealdb::Error>) -> anyhow::Result<()>,
+    absorb: &mut impl FnMut(usize, Result<surrealdb::IndexedResults, surrealdb::Error>) -> anyhow::Result<()>,
 ) -> anyhow::Result<Option<anyhow::Error>> {
     let mut done = 0;
     let mut lane_error = None;
@@ -151,10 +152,10 @@ mod tests {
         ) -> (Vec<String>, Option<anyhow::Error>) {
             let mut seen = Vec::new();
             let mut absorb = |index: usize,
-                              response: Result<surrealdb::Response, surrealdb::Error>|
+                              response: Result<surrealdb::IndexedResults, surrealdb::Error>|
              -> anyhow::Result<()> {
                 assert_eq!(index, seen.len(), "按发出的顺序、每句一次");
-                let origin: Option<String> = response?.check()?.take(0)?;
+                let origin: Option<String> = response?.check()?.take_serde(0)?;
                 seen.push(origin.unwrap_or_default());
                 Ok(())
             };
@@ -187,9 +188,9 @@ mod tests {
         let broken = vec!["RETURN 1;".to_owned(), "THROW 'no such row';".to_owned()];
         let mut failures = 0;
         let mut tolerant = |_: usize,
-                            response: Result<surrealdb::Response, surrealdb::Error>|
+                            response: Result<surrealdb::IndexedResults, surrealdb::Error>|
          -> anyhow::Result<()> {
-            if response.and_then(surrealdb::Response::check).is_err() {
+            if response.and_then(surrealdb::IndexedResults::check).is_err() {
                 failures += 1;
             }
             Ok(())

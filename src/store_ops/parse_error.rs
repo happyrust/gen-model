@@ -6,6 +6,7 @@
 //! 只对**本进程见过它失败**的目标发 DELETE（[`KNOWN_FAILED`]，首次 flush 时从表里
 //! 播种）。否则每一轮成功解析的几万个元素都要陪跑一条 DELETE，而其中绝大多数
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
@@ -211,7 +212,7 @@ async fn seed_known_failed_on(db: &Surreal<Any>) -> anyhow::Result<()> {
         kind: String,
         target: String,
     }
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     let seeded = rows
         .into_iter()
         .filter_map(|row| {
@@ -296,7 +297,7 @@ pub async fn snapshot() -> Option<serde_json::Value> {
         .query(query)
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take(0))
+        .and_then(|mut response| response.take_serde(0))
         .unwrap_or_default();
     let latest = rows.first()?;
     // 按类别拆开：一个「解析不出来」的总数说明不了要去修什么——扫不动整个库、
@@ -450,7 +451,7 @@ mod tests {
         let mut response = db
             .query(format!("SELECT type::string(first_seen_at) AS first_seen_at FROM {TABLE};"))
             .await.expect("read first_seen_at").check().expect("read first_seen_at statement");
-        let first: Vec<serde_json::Value> = response.take(0).expect("decode first_seen_at");
+        let first: Vec<serde_json::Value> = response.take_serde(0).expect("decode first_seen_at");
         let first_seen = first[0]["first_seen_at"].clone();
         db.query(render_upsert(ELEMENT, "4000000001/11", 3, "页式元素解析失败"))
         .await.expect("second upsert").check().expect("second upsert statement");
@@ -460,7 +461,7 @@ mod tests {
                  type::string(first_seen_at) AS first_seen_at FROM {TABLE};"
             ))
             .await.expect("read").check().expect("read statement");
-        let rows: Vec<serde_json::Value> = response.take(0).expect("decode");
+        let rows: Vec<serde_json::Value> = response.take_serde(0).expect("decode");
         assert_eq!(rows.len(), 1, "同一目标只占一行: {rows:?}");
         assert_eq!(rows[0]["occurrences"], 5, "计数必须累加而不是覆盖");
         assert_eq!(rows[0]["last_error"], "页式元素解析失败");
@@ -469,7 +470,7 @@ mod tests {
         db.query(render_delete(ELEMENT, "4000000001/11")).await.expect("clear").check().expect("clear statement");
         let mut response = db
             .query(format!("SELECT target FROM {TABLE};")).await.expect("recount").check().expect("recount statement");
-        let remaining: Vec<serde_json::Value> = response.take(0).expect("decode remaining");
+        let remaining: Vec<serde_json::Value> = response.take_serde(0).expect("decode remaining");
         assert!(remaining.is_empty(), "销账之后不该还有行: {remaining:?}");
     }
 
@@ -492,7 +493,7 @@ mod tests {
             let mut response = db
                 .query(format!("SELECT kind, target FROM {TABLE};"))
                 .await.expect("read back").check().expect("read back statement");
-            let rows: Vec<serde_json::Value> = response.take(0).expect("decode rows");
+            let rows: Vec<serde_json::Value> = response.take_serde(0).expect("decode rows");
             let has = |kind: &str, target: &str| {
                 rows.iter()
                     .any(|row| row["kind"] == kind && row["target"] == target)

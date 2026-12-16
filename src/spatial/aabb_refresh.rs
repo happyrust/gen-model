@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use aios_core::accel_tree::acceleration_tree::{AccelerationTree, RStarBoundingBox};
 use aios_core::room::room::GLOBAL_AABB_TREE;
 use aios_core::{RefU64, RefnoEnum, get_inst_relate_keys};
@@ -6,7 +7,7 @@ use parry3d::bounding_volume::{Aabb, BoundingVolume};
 use parry3d::math::Point;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueryAabbParam {
@@ -196,7 +197,7 @@ pub async fn existing_geometric_aabb_changes(
             .check()?;
         changes.extend(
             response
-                .take::<Vec<Row>>(0)?
+                .take_serde::<Vec<Row>>(0)?
                 .into_iter()
                 .map(|row| AabbChange {
                     refno: row.refno,
@@ -346,7 +347,7 @@ async fn update_inst_relate_aabbs_by_refnos_mode(
             .check()
             .map_err(|e| anyhow::anyhow!("查询 inst_relate 包围盒输入语句失败: {e}"))?;
         let result: Vec<QueryAabbParam> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解析 inst_relate 包围盒输入失败: {e}"))?;
         let mut update_sql = String::new();
         // 本块每行的「当前真值」，树同步与变更判定共用。

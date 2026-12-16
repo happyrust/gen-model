@@ -2,11 +2,9 @@
 //! 都在同一事务内把它 +1。与 `spatial_epoch:current` 分开：后者是空间树快照的指纹，成员边与 pe 行
 //! 变化不改树应有内容，混用会让每次元素落库都作废树快照、触发不必要的重建。
 
-const ROOM_MEMBER_EPOCH_ID: &str = "room_member_epoch:current";
-
-pub(crate) fn render_room_member_epoch_bump() -> String {
-    format!("UPSERT {ROOM_MEMBER_EPOCH_ID} SET value = (value?:0) + 1, updated_at = time::now();")
-}
+use aios_surreal_compat::TakeSerde;
+pub(crate) use crate::store_ops::member_epoch::render_room_member_epoch_bump;
+use crate::store_ops::member_epoch::ROOM_MEMBER_EPOCH_ID;
 
 #[derive(serde::Deserialize)]
 struct EpochRow {
@@ -18,17 +16,23 @@ struct EpochRow {
 
 /// `(值, updated_at)`；记录不存在时是 `(0, "")`。
 pub(crate) async fn read_room_member_epoch_stamp() -> anyhow::Result<(u64, String)> {
-    let mut response = aios_core::SUL_DB
+    read_epoch_on(&aios_core::SUL_DB).await
+}
+
+pub(crate) async fn read_epoch_on(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) -> anyhow::Result<(u64, String)> {
+    let mut response = match db
         // `value` 是 SurrealQL 保留字，必须加反引号。
         .query(format!(
             "SELECT `value`, <string> updated_at AS updated_at FROM {ROOM_MEMBER_EPOCH_ID};"
         ))
-        .await
-        .map_err(|e| anyhow::anyhow!("读取房间归属版本号失败: {e}"))?
-        .check()
-        .map_err(|e| anyhow::anyhow!("读取房间归属版本号语句失败: {e}"))?;
+        .await.and_then(|response| response.check())
+    {
+        Ok(response) => response,
+        Err(error) if aios_surreal_compat::is_missing_table_error(&error) => return Ok((0, String::new())),
+        Err(error) => return Err(anyhow::anyhow!("读取房间归属版本号失败: {error}")),
+    };
     Ok(response
-        .take::<Vec<EpochRow>>(0)?
+        .take_serde::<Vec<EpochRow>>(0)?
         .into_iter()
         .next()
         .map(|row| (row.value, row.updated_at.unwrap_or_default()))
@@ -38,6 +42,17 @@ pub(crate) async fn read_room_member_epoch_stamp() -> anyhow::Result<(u64, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fresh_database_has_zero_epoch_until_first_bump() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("member_epoch").await.unwrap();
+        assert_eq!(read_epoch_on(&db).await.unwrap(), (0, String::new()));
+        db.query(render_room_member_epoch_bump()).await.unwrap().check().unwrap();
+        let (value, time) = read_epoch_on(&db).await.unwrap();
+        assert_eq!(value, 1);
+        assert!(!time.is_empty());
+    }
 
     fn body_of<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         let from = source.find(start).unwrap_or_else(|| panic!("找不到 {start}"));

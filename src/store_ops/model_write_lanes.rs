@@ -8,6 +8,7 @@
 //! 一次大范围的删除或范围生成，开头有几步**只读**的大批量查询：沿 `pe_owner` 展开子树、整块预读 `pe`、找已删成员、
 //! 7997 最大的 SITE（75,969 个元素）这四步合计约 10 秒。语句多的时候把它们分到写道上（[`WriteLanes::read_batch`]，
 
+use aios_surreal_compat::TakeSerde;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -62,12 +63,12 @@ impl WriteLanes {
         run_on(&self.connections, statements, context).await
     }
 
-    /// [`Self::run_all`] 的带回包版：按语句输入下标保序交回最后一次重试成功后的 [`surrealdb::Response`]。
+    /// [`Self::run_all`] 的带回包版：按语句输入下标保序交回最后一次重试成功后的 [`surrealdb::IndexedResults`]。
     pub(crate) async fn run_all_returning(
         &self,
         statements: Vec<String>,
         context: &'static str,
-    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+    ) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
         let _batch = self.batch.lock().await;
         run_on_returning(&self.connections, statements, context).await
     }
@@ -81,7 +82,7 @@ impl WriteLanes {
     pub(crate) async fn read_batch(
         &self,
         statements: &[String],
-    ) -> anyhow::Result<Vec<surrealdb::Response>> {
+    ) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
         let _batch = self.batch.lock().await;
         read_on(&self.connections, statements).await
     }
@@ -94,7 +95,7 @@ const READ_ROUNDS_PER_BATCH: usize = 4;
 pub(crate) async fn read_on(
     connections: &[Surreal<Any>],
     statements: &[String],
-) -> anyhow::Result<Vec<surrealdb::Response>> {
+) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
     use futures::{StreamExt as _, TryStreamExt as _};
 
     if statements.is_empty() {
@@ -154,12 +155,12 @@ pub(crate) async fn run_on(
     first.map_or(Ok(()), Err)
 }
 
-/// [`WriteLanes::run_all_returning`] 的本体：按输入语句顺序返回最后一次重试成功后的 [`surrealdb::Response`]（要求状态派生读法）。
+/// [`WriteLanes::run_all_returning`] 的本体：按输入语句顺序返回最后一次重试成功后的 [`surrealdb::IndexedResults`]（要求状态派生读法）。
 pub(crate) async fn run_on_returning(
     connections: &[Surreal<Any>],
     statements: Vec<String>,
     context: &'static str,
-) -> anyhow::Result<Vec<surrealdb::Response>> {
+) -> anyhow::Result<Vec<surrealdb::IndexedResults>> {
     if statements.is_empty() {
         return Ok(Vec::new());
     }
@@ -167,7 +168,7 @@ pub(crate) async fn run_on_returning(
     let count = statements.len();
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
-    let results: StdMutex<Vec<Option<surrealdb::Response>>> =
+    let results: StdMutex<Vec<Option<surrealdb::IndexedResults>>> =
         StdMutex::new((0..count).map(|_| None).collect());
     let mut lanes = Vec::with_capacity(connections.len().min(count));
     for db in connections.iter().take(count) {
@@ -374,7 +375,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        response.take::<Vec<i64>>(0).unwrap()
+        response.take_serde::<Vec<i64>>(0).unwrap()
     }
 
     #[tokio::test]
@@ -429,7 +430,7 @@ mod tests {
             .unwrap();
         let values = responses
             .into_iter()
-            .map(|mut resp| resp.take::<Option<i64>>(1).unwrap().unwrap())
+            .map(|mut resp| resp.take_serde::<Option<i64>>(1).unwrap().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(values, (0..12).collect::<Vec<_>>());
         assert_eq!(ids(&db).await, (0..12).collect::<Vec<_>>());
@@ -458,7 +459,7 @@ mod tests {
         let responses = read_on(&lanes, &statements).await.unwrap();
         let answers = responses
             .into_iter()
-            .map(|mut response| response.take::<Option<i64>>(0).unwrap().unwrap())
+            .map(|mut response| response.take_serde::<Option<i64>>(0).unwrap().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(answers, (0..10).collect::<Vec<_>>(), "按语句的顺序");
 

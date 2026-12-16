@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashSet;
 
 use super::*;
@@ -105,19 +106,20 @@ fn a_missing_world_row_and_a_cycle_are_fine_and_a_second_world_is_reported() {
 #[test]
 fn ranges_take_the_shape_measured_on_the_database() {
     assert_eq!(record(&[7997, 5, 9]), "tree_idx:[7997, 5, 9]");
-    assert_eq!(subtree_range(&[7997, 5]), "tree_idx:[7997, 5, NONE]..=[7997, 5]");
-    assert_eq!(library_range(7997), "tree_idx:[7997, NONE]..=[7997]");
-    assert_eq!(rest_of_subtree(&[7997, 5], &[7997, 5, 9, 2]), "tree_idx:[7997, 5, 9, 2]>..=[7997, 5]");
+    assert_eq!(subtree_range(&[7997, 5]), "tree_idx:[7997, 5]..=[7997, 5, ..]");
+    assert_eq!(library_range(7997), "tree_idx:[7997]..=[7997, ..]");
+    assert_eq!(rest_of_subtree(&[7997, 5], &[7997, 5, 9, 2]), "tree_idx:[7997, 5, 9, 2]>..=[7997, 5, ..]");
     assert_eq!(pe_segment(24381), "pe:24381_0..24381_9999999999");
     assert_eq!(
         render_wipe(7997),
-        vec!["DELETE tree_idx_state:7997;".to_owned(), "DELETE tree_idx:[7997, NONE]..=[7997] RETURN NONE;".to_owned(),]
+        vec!["DELETE tree_idx_state:7997;".to_owned(), "DELETE tree_idx:[7997]..=[7997, ..] RETURN NONE;".to_owned(),]
     );
 }
 
 async fn database() -> Surreal<Any> {
     let db = surrealdb::engine::any::connect("mem://").await.unwrap();
     db.use_ns("tree_idx").use_db("test").await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     db
 }
 
@@ -331,7 +333,7 @@ async fn an_initialization_writes_the_index_a_full_reconcile_would() {
     let state = state_on(&db, DB).await.unwrap().expect("状态行");
     assert_eq!((state.sesno, state.rows), (5, 8));
     let dangling: Option<i64> = db
-        .query(format!("SELECT VALUE dangling FROM ONLY {STATE_TABLE}:{DB};")).await.unwrap().take(0).unwrap();
+        .query(format!("SELECT VALUE dangling FROM ONLY {STATE_TABLE}:{DB};")).await.unwrap().take_serde(0).unwrap();
     assert_eq!(dangling, Some(1));
     assert_eq!(subtree(&db, site).await, set([site, zone, equi, pipe, sube]));
     assert_eq!(subtree(&db, at(2, 77)).await, None, "旧索引行已清掉");
@@ -678,12 +680,12 @@ async fn the_database_functions_agree_with_the_backend() {
     async fn sql_path(db: &Surreal<Any>, refno: RefU64) -> Option<Vec<i64>> {
         let path: Vec<i64> = db
             .query(format!("RETURN fn::tree_path({}) ?? [];", refno.to_pe_key()))
-            .await.unwrap().check().unwrap().take(0).unwrap();
+            .await.unwrap().check().unwrap().take_serde(0).unwrap();
         (!path.is_empty()).then_some(path)
     }
     async fn sql_subtree(db: &Surreal<Any>, refno: RefU64) -> HashSet<RefU64> {
         let things: Vec<Thing> = db
-            .query(format!("RETURN fn::subtree({});", refno.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+            .query(format!("RETURN fn::subtree({});", refno.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
         things.into_iter().filter_map(latest_refno).collect()
     }
     async fn sql_ready(db: &Surreal<Any>) -> bool {
@@ -692,7 +694,7 @@ async fn the_database_functions_agree_with_the_backend() {
             .unwrap()
             .check()
             .unwrap()
-            .take::<Option<bool>>(0)
+            .take_serde::<Option<bool>>(0)
             .unwrap()
             .unwrap()
     }
@@ -716,7 +718,7 @@ async fn the_database_functions_agree_with_the_backend() {
     async fn sql_typed(db: &Surreal<Any>, refno: RefU64, nouns: &str) -> HashSet<RefU64> {
         let things: Vec<Thing> = db
             .query(format!("RETURN fn::find_deep_children_types({}, [{nouns}]);", refno.to_pe_key()))
-            .await.unwrap().check().unwrap().take(0).unwrap();
+            .await.unwrap().check().unwrap().take_serde(0).unwrap();
         things.into_iter().filter_map(latest_refno).collect()
     }
     let typed = [equi, pipe].into_iter().collect::<HashSet<_>>();
@@ -1930,76 +1932,76 @@ async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
     .await;
     let found_site: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(found_site.and_then(latest_refno), Some(site));
     let found_types: Vec<Thing> = db
         .query(format!("RETURN fn::find_ancestor_types({}, ['ZONE', 'SITE']);", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(found_types.into_iter().filter_map(latest_refno).collect::<Vec<_>>(), vec![zone, site]);
 
     // 2) 破坏深链上层 pe.owner 证明走的是 tree_idx 而非备用 fn::ancestor
     seed(&db, format!("UPDATE {} SET owner = pe:0_0;", deep_chain[0].to_pe_key())).await;
     let ancestors: Vec<Thing> = db
-        .query(format!("RETURN fn::ancestors({});", deep_leaf.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::ancestors({});", deep_leaf.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(ancestors.first().cloned().and_then(latest_refno), Some(deep_leaf));
     assert_eq!(ancestors.last().cloned().and_then(latest_refno), Some(site));
     let found_site_after_break: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(found_site_after_break.and_then(latest_refno), Some(site));
     let full_name: String = db
         .query(format!("RETURN fn::default_full_name({});", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take::<Option<String>>(0).unwrap().unwrap_or_default();
+        .await.unwrap().check().unwrap().take_serde::<Option<String>>(0).unwrap().unwrap_or_default();
     assert!(full_name.contains("/SITE-A"), "default_full_name 应走 tree_idx 拿到被破坏 owner 之上的 SITE: {full_name}");
     seed(&db, format!("UPDATE {} SET owner = {};", deep_chain[0].to_pe_key(), zone.to_pe_key())).await;
     let found_world: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'WORL');", zone.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(found_world.and_then(latest_refno), Some(world));
     let hist_owner_ref = RefnoEnum::SesRef(aios_core::RefnoSesno::new(zone, 3));
     let hist_leaf_ref = RefnoEnum::SesRef(aios_core::RefnoSesno::new(deep_leaf, 3));
     let hist_ancestors: Vec<Thing> = db
-        .query(format!("RETURN fn::ancestors({hist_leaf});")).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::ancestors({hist_leaf});")).await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(hist_ancestors.into_iter().map(RefnoEnum::from).collect::<Vec<_>>(), vec![hist_leaf_ref, hist_owner_ref]);
     let hist_zone: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({hist_leaf}, 'ZONE');"))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(hist_zone.map(RefnoEnum::from), Some(hist_owner_ref));
     let hist_types: Vec<Thing> = db
         .query(format!("RETURN fn::find_ancestor_types({hist_leaf}, ['ELBO', 'ZONE']);"))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(hist_types.into_iter().map(RefnoEnum::from).collect::<Vec<_>>(), vec![hist_leaf_ref, hist_owner_ref]);
 
     //    而向下 fn::tree_idx_ready 仍保持全设计库口径为 false
     watermark_of(&db, OTHER, "DESI", 3).await;
     let db_ready: bool = db
         .query(format!("RETURN fn::tree_idx_db_ready({DB});"))
-        .await.unwrap().check().unwrap().take::<Option<bool>>(0).unwrap().unwrap();
+        .await.unwrap().check().unwrap().take_serde::<Option<bool>>(0).unwrap().unwrap();
     let all_ready: bool = db
         .query(format!("RETURN fn::tree_idx_ready({DB});"))
-        .await.unwrap().check().unwrap().take::<Option<bool>>(0).unwrap().unwrap();
+        .await.unwrap().check().unwrap().take_serde::<Option<bool>>(0).unwrap().unwrap();
     assert!(db_ready);
     assert!(!all_ready);
     let site_while_other_behind: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(site_while_other_behind.and_then(latest_refno), Some(site));
 
     // 5) name 缺失（NONE）的无名链，fn::default_full_name 必须正常定位到具名祖先且无前导 " OF "
     let none_full_name: String = db
         .query(format!("RETURN fn::default_full_name({});", none_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take::<Option<String>>(0).unwrap().unwrap_or_default();
+        .await.unwrap().check().unwrap().take_serde::<Option<String>>(0).unwrap().unwrap_or_default();
     assert!(
         !none_full_name.starts_with(" OF ") && none_full_name.contains("/SITE-A"),
         "name=NONE 时不应拼出前导 OF 或丢失具名祖先: {none_full_name}"
     );
     let deleted_anc: Vec<Thing> = db
         .query(format!("RETURN fn::ancestors({});", deleted_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(!deleted_anc.is_empty());
     let _deleted_find: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deleted_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
 
     // 7) 哨兵 pe:0_0 存在且自环、以及 dbnum = NULL / 自环节点在索引不可用时均不得抛错
     let null_db_node = at(2, 304);
@@ -2021,10 +2023,10 @@ async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
     .await;
     let null_db_site: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", null_db_node.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(null_db_site.and_then(latest_refno), Some(site));
     let path_without_zero: Vec<i64> = db
-        .query(format!("RETURN fn::tree_path({});", zone.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::tree_path({});", zone.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(path_without_zero, key(&[site, zone]));
 
     // 8) 索引不可用时（写标记置位）：深链（>12 跳）与自环节点均退回不抛错的备用 fn::ancestor
@@ -2032,17 +2034,17 @@ async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
     assert!(!ready_on(&db, DB).await.unwrap());
     let unready_site: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_chain[0].to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(unready_site.and_then(latest_refno), Some(site));
     let _unready_deep_no_throw: Option<Thing> = db
         .query(format!("RETURN fn::find_ancestor_type({}, 'SITE');", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     let cycle_anc: Vec<Thing> = db
-        .query(format!("RETURN fn::ancestors({});", self_cycle.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::ancestors({});", self_cycle.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(cycle_anc.first().cloned().and_then(latest_refno), Some(self_cycle));
     let unready_types: Vec<Thing> = db
         .query(format!("RETURN fn::find_ancestor_types({}, ['ZONE', 'SITE']);", deep_chain[0].to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(unready_types.into_iter().filter_map(latest_refno).collect::<Vec<_>>(), vec![zone, site]);
 
     // 批量 SELECT 场景（含哨兵、墓碑、正常行）不得整句中止
@@ -2052,14 +2054,14 @@ async fn ancestor_db_functions_prefer_tree_idx_and_fallback_only_when_needed() {
             deep_chain[0].to_pe_key(),
             deleted_leaf.to_pe_key(),
         ))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(bulk_sites[0].clone().and_then(latest_refno), Some(site));
     assert!(bulk_sites[2].is_none());
     let missing_one: Option<Thing> = db
-        .query("RETURN fn::find_ancestor_type(pe:2_999999, 'SITE');").await.unwrap().check().unwrap().take(0).unwrap();
+        .query("RETURN fn::find_ancestor_type(pe:2_999999, 'SITE');").await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(missing_one.is_none());
     let missing_many: Vec<Thing> = db
-        .query("RETURN fn::find_ancestor_types(pe:2_999999, ['SITE']);").await.unwrap().check().unwrap().take(0).unwrap();
+        .query("RETURN fn::find_ancestor_types(pe:2_999999, ['SITE']);").await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(missing_many.is_empty());
 }
 
@@ -2111,44 +2113,44 @@ async fn v4_surql_multihop_functions_use_tree_idx_and_match_fallback() {
     let _ = done(&db).await;
     let ready: Vec<bool> = db
         .query(format!("RETURN [fn::tree_idx_db_ready({DB}), fn::tree_idx_ready({DB})];"))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(ready, vec![true, true]);
     let deep_leaf = *deep_chain.last().unwrap();
     let with_world: Vec<Thing> = db
         .query(format!("RETURN fn::ancestors_with_world({});", deep_leaf.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     let with_world_refnos: Vec<RefU64> = with_world.into_iter().filter_map(latest_refno).collect();
     let mut expected_anc: Vec<RefU64> = deep_chain.iter().copied().rev().collect();
     expected_anc.extend([zone, site, world]);
     assert_eq!(with_world_refnos, expected_anc);
     let world_anc: Vec<Thing> = db
-        .query(format!("RETURN fn::ancestors({});", world.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::ancestors({});", world.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(world_anc.into_iter().filter_map(latest_refno).collect::<Vec<_>>(), vec![world]);
 
     // fn::subtree 对 >12 跳子树走 tree_idx 不抛错，且 WORL 剔除 beside。
     let deep_sub: Vec<Thing> = db
-        .query(format!("RETURN fn::subtree({});", zone.to_pe_key())).await.unwrap().check().unwrap().take(0).unwrap();
+        .query(format!("RETURN fn::subtree({});", zone.to_pe_key())).await.unwrap().check().unwrap().take_serde(0).unwrap();
     let deep_sub_set: BTreeSet<RefU64> = deep_sub.into_iter().filter_map(latest_refno).collect();
     assert!(deep_sub_set.contains(&deep_leaf));
     assert!(deep_sub_set.contains(&box1));
     let world_boxes: Vec<Thing> = db
         .query(format!("RETURN fn::find_deep_children_type({}, 'BOX');", world.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(world_boxes.into_iter().filter_map(latest_refno).collect::<Vec<_>>(), vec![box1]);
     let world_sites: Vec<Thing> = db
         .query(format!("RETURN fn::find_deep_children_types({}, ['SITE']);", world.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(world_sites.into_iter().filter_map(latest_refno).collect::<Vec<_>>(), vec![site]);
     let no_match: Vec<Thing> = db
         .query(format!("RETURN fn::find_deep_children_types({}, ['NO_SUCH_NOUN']);", equi.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(no_match.is_empty());
     let d12_indexed: Vec<Thing> = db
         .query(format!("RETURN fn::subtree_depth({}, 1, 2);", equi.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(d12_indexed.into_iter().filter_map(latest_refno).collect::<BTreeSet<_>>(), BTreeSet::from([sube, box1]));
     let missing_d0: Vec<Thing> = db
-        .query("RETURN fn::subtree_depth(pe:2_999999, 0, 2);").await.unwrap().check().unwrap().take(0).unwrap();
+        .query("RETURN fn::subtree_depth(pe:2_999999, 0, 2);").await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert!(missing_d0.is_empty());
 
     // 已删中间容器下的孤儿孙件在 tree_idx 路径也不得混入 fn::subtree_depth。
@@ -2169,7 +2171,7 @@ async fn v4_surql_multihop_functions_use_tree_idx_and_match_fallback() {
     let _ = done(&db).await;
     let d12_no_orphan: Vec<Thing> = db
         .query(format!("RETURN fn::subtree_depth({}, 1, 2);", equi.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(
         d12_no_orphan.into_iter().filter_map(latest_refno).collect::<BTreeSet<_>>(),
         BTreeSet::from([sube, box1]),
@@ -2177,7 +2179,7 @@ async fn v4_surql_multihop_functions_use_tree_idx_and_match_fallback() {
     );
     let d3_indexed: Vec<Thing> = db
         .query(format!("RETURN fn::subtree_depth({}, 3, 3);", site.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(
         d3_indexed.into_iter().filter_map(latest_refno).collect::<BTreeSet<_>>(),
         BTreeSet::from([sube, deep_chain[1]])
@@ -2187,11 +2189,11 @@ async fn v4_surql_multihop_functions_use_tree_idx_and_match_fallback() {
     seed(&db, format!("DELETE tree_idx_state:{DB};")).await;
     let d12_fallback: Vec<Thing> = db
         .query(format!("RETURN fn::subtree_depth({}, 1, 2);", equi.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(d12_fallback.into_iter().filter_map(latest_refno).collect::<BTreeSet<_>>(), BTreeSet::from([sube, box1]));
     let d3_fallback: Vec<Thing> = db
         .query(format!("RETURN fn::subtree_depth({}, 3, 3);", site.to_pe_key()))
-        .await.unwrap().check().unwrap().take(0).unwrap();
+        .await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(
         d3_fallback.into_iter().filter_map(latest_refno).collect::<BTreeSet<_>>(),
         BTreeSet::from([sube, deep_chain[1]])

@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::{TOTAL_LOOP_NOUN_NAMES, TOTAL_VERT_NOUN_NAMES};
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 pub(crate) const RANGE_END: &str = "9999999999";
 
@@ -11,7 +11,7 @@ pub(crate) fn range_of(table: &str, ref0: &str) -> String {
 }
 
 pub(crate) fn pe_thing_to_refno(value: Thing) -> anyhow::Result<RefnoEnum> {
-    let raw = value.to_string();
+    let raw = aios_surreal_compat::record_id_to_sql(&value);
     let refno = RefnoEnum::from(value);
     anyhow::ensure!(refno.is_valid(), "invalid PE record id: {raw}");
     Ok(refno)

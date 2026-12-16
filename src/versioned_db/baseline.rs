@@ -7,6 +7,7 @@
 //! * 事务切块按 `tx_limits`（默认 2 MiB / 5000 行 / 1000 元素）；`DbOption::pe_chunk / att_chunk` 不再参与切块。
 //! * 编排半边（收集 → 队列 → 单写者 → 闭包 → 清库）在 [`super::baseline_ingest`]。
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::RefU64;
 
 use crate::e3d_direct::e3d_collector::BaselineChunk;
@@ -133,9 +134,9 @@ mod tests {
         struct Count {
             n: i64,
         }
-        let pe: Vec<Count> = result.take(0).unwrap();
+        let pe: Vec<Count> = result.take_serde(0).unwrap();
         assert_eq!(pe[0].n, 3);
-        assert_eq!(result.take::<Option<i64>>(1).unwrap(), Some(5), "父层补缺重放：已有行赢（Fresh 只 INSERT IGNORE）");
+        assert_eq!(result.take_serde::<Option<i64>>(1).unwrap(), Some(5), "父层补缺重放：已有行赢（Fresh 只 INSERT IGNORE）");
     }
 
     fn refu(n: u64) -> RefU64 { RefU64((DBNUM as u64) << 32 | n) }

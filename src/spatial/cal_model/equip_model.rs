@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use crate::spatial::persist::save_transforms_to_surreal;
 use aios_core::{RefU64, RefnoEnum, SUL_DB, gen_bytes_hash, query_neareast_along_axis};
 use bevy_transform::components::Transform;
@@ -123,7 +124,7 @@ pub(crate) async fn clear_soft_deleted_equip_rows() -> anyhow::Result<()> {
     SUL_DB
         .query(
             "DELETE nearest_relate WHERE in.deleted = true; \
-             DELETE cal_equi WHERE type::thing('pe', record::id(id)).deleted = true;",
+             DELETE cal_equi WHERE type::record('pe', record::id(id)).deleted = true;",
         )
         .await?
         .check()?;
@@ -356,7 +357,7 @@ async fn floor_dependents(floors: &[RefnoEnum]) -> anyhow::Result<Vec<Node>> {
 
 fn soft_deleted_floor_dependents_sql() -> &'static str {
     "SELECT in AS id, in.noun AS noun, in.deleted AS deleted FROM nearest_relate \
-     WHERE type::thing('pe', record::id(out)).deleted = true;"
+     WHERE type::record('pe', record::id(out)).deleted = true;"
 }
 
 fn floor_dependents_sql(floors: &[RefnoEnum]) -> String {
@@ -412,13 +413,13 @@ const COLUMN_LOOKUP_BATCH: usize = 2000;
 
 #[derive(Debug, serde::Deserialize)]
 struct ColumnRow {
-    id: surrealdb::sql::Thing,
+    id: aios_surreal_compat::Thing,
     noun: Option<String>,
     deleted: Option<bool>,
-    o1: Option<surrealdb::sql::Thing>,
+    o1: Option<aios_surreal_compat::Thing>,
     n1: Option<String>,
     d1: Option<bool>,
-    o2: Option<surrealdb::sql::Thing>,
+    o2: Option<aios_surreal_compat::Thing>,
     n2: Option<String>,
     d2: Option<bool>,
 }
@@ -450,7 +451,7 @@ async fn column_dependents(
     deadline: Option<Instant>,
 ) -> anyhow::Result<(Vec<Node>, bool)> {
     let to_node =
-        |id: Option<surrealdb::sql::Thing>, noun: Option<String>, deleted: Option<bool>| {
+        |id: Option<aios_surreal_compat::Thing>, noun: Option<String>, deleted: Option<bool>| {
             let refno = crate::e3d_direct::primitives::pe_thing_to_refno(id?).ok()?;
             Some((refno, noun, deleted.unwrap_or(false)))
         };
@@ -471,7 +472,7 @@ async fn column_dependents(
             ))
             .await?
             .check()?;
-        let rows: Vec<ColumnRow> = response.take(0)?;
+        let rows: Vec<ColumnRow> = response.take_serde(0)?;
         nodes.extend(rows.into_iter().filter_map(|row| {
             floor_dependent_of(ColumnLink {
                 node: to_node(Some(row.id), row.noun, row.deleted)?,
@@ -485,7 +486,7 @@ async fn column_dependents(
 
 #[derive(Debug, serde::Deserialize)]
 struct PeNode {
-    id: surrealdb::sql::Thing,
+    id: aios_surreal_compat::Thing,
     noun: Option<String>,
     deleted: Option<bool>,
 }
@@ -549,8 +550,8 @@ impl EquipScan {
 fn child_aabbs_raw_expr(e: &str) -> String {
     format!(
         "array::flatten([\
-         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb_d), \
-         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::thing('inst_relate', record::id($c)).aabb_d)\
+         array::map((SELECT VALUE in FROM {e}<-pe_owner), |$c| type::record('inst_relate', record::id($c)).aabb_d), \
+         array::map((SELECT VALUE in FROM {e}<-pe_owner<-pe<-pe_owner), |$c| type::record('inst_relate', record::id($c)).aabb_d)\
          ])"
     )
 }
@@ -573,7 +574,7 @@ fn pe_keys(refnos: &[RefnoEnum]) -> String {
 
 async fn fetch_nodes(sql: String) -> anyhow::Result<Vec<(RefnoEnum, Option<String>, bool)>> {
     let mut response = SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<PeNode> = response.take(0)?;
+    let rows: Vec<PeNode> = response.take_serde(0)?;
     Ok(rows
         .into_iter()
         .filter_map(|row| {
@@ -698,7 +699,7 @@ async fn relink_floor(equip: RefnoEnum) -> anyhow::Result<bool> {
                 .await?
                 .check()?;
             // 读不出来是数据异常，不是「脚下没有楼板」：上抛，旧边原样留着。
-            response.take(0)?
+            response.take_serde(0)?
         }
     };
     let nearest = nearest_floor_below(&aabbs).await;
@@ -846,9 +847,9 @@ async fn nearest_floor_among(
 }
 
 /// 全量路径的设备枚举口径：与增量路径同源（`pe` + 未软删）。
-/// type::thing("cal_equi", record::id(id)) != none`。两处都有问题：
-/// 1. **`type::thing(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
-///    `type::thing('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
+/// type::record("cal_equi", record::id(id)) != none`。两处都有问题：
+/// 1. **`type::record(...) != none` 是恒真谓词，什么都没过滤。** `type::thing` 只
+///    `type::record('cal_equi', '999999_999999') != none` 返回 `true`。所以这行读起来
 ///    `read_through` 形态的软删只写 `UPDATE pe:{id} SET deleted = true`、不删类型行
 ///    （`src/runtime_exec/read_through.rs:228`），于是软删设备会被当成活设备重写
 /// 真库实测（2026-11-02）：`pe` 里 `noun = 'EQUI' AND deleted != true` 恰好 1165 台，
@@ -857,7 +858,7 @@ async fn enumerate_live_equips() -> anyhow::Result<Vec<RefnoEnum>> {
         .query("SELECT VALUE record::id(id) FROM pe WHERE noun = 'EQUI' AND deleted != true;")
         .await?
         .check()?;
-    Ok(response.take(0)?)
+    Ok(response.take_serde(0)?)
 }
 
 /// 全量补边入口只枚举**还没有楼板边**的未删设备。
@@ -874,7 +875,7 @@ fn unlinked_live_equips_sql() -> &'static str {
 
 async fn enumerate_unlinked_live_equips() -> anyhow::Result<Vec<RefnoEnum>> {
     let mut response = SUL_DB.query(unlinked_live_equips_sql()).await?.check()?;
-    Ok(response.take(0)?)
+    Ok(response.take_serde(0)?)
 }
 
 /// 把已经挂上楼板边的未删设备从 `geom_error` 账本里销掉。
@@ -882,14 +883,14 @@ async fn enumerate_unlinked_live_equips() -> anyhow::Result<Vec<RefnoEnum>> {
 async fn clear_linked_equip_floor_misses() {
     let targets = match SUL_DB
         .query(
-            "SELECT VALUE <string>id FROM pe WHERE noun = 'EQUI' AND deleted != true \
+            "SELECT VALUE id FROM pe WHERE noun = 'EQUI' AND deleted != true \
              AND array::len(->nearest_relate) > 0;",
         )
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take::<Vec<String>>(0))
+        .and_then(|mut response| response.take::<Vec<aios_surreal_compat::Thing>>(0))
     {
-        Ok(v) => v,
+        Ok(ids) => ids.iter().map(aios_surreal_compat::record_id_raw).collect::<Vec<_>>(),
         Err(error) => {
             log::warn!("[geom_error] 反查已挂边设备失败: {error}");
             return;
@@ -994,7 +995,7 @@ async fn child_aabbs_batch(
                             ))
                             .await?
                             .check()?;
-                        for row in response.take::<Vec<ChildAabbRow>>(0)? {
+                        for row in response.take_serde::<Vec<ChildAabbRow>>(0)? {
                             if let Some(aabb) = row.aabb {
                                 aabb_by_child.insert(row.key, aabb);
                             }
@@ -1024,7 +1025,7 @@ async fn child_aabbs_batch(
             ))
             .await?
             .check()?;
-        let rows: Vec<Row> = response.take(0)?;
+        let rows: Vec<Row> = response.take_serde(0)?;
         for row in rows {
             result.insert(row.id, row.aabbs);
         }
@@ -1175,7 +1176,7 @@ mod equip_scan_tests {
 
     /// `(SELECT VALUE <arr> FROM pe:x WHERE array::len(->nearest_relate) = 0)[0]`
     /// 过滤，已挂边的设备会让子查询无匹配行、返回 `CoreValue::None`，而
-    /// `response.take::<Vec<Aabb>>(0)` 会把 `None` 包成 `vec![CoreValue::None]`
+    /// `response.take_serde::<Vec<Aabb>>(0)` 会把 `None` 包成 `vec![CoreValue::None]`
     /// 再反序列化（`crates/sdk/src/api/opt/query.rs:366`），报
     /// `expected an object-like struct named Aabb, found None`。
     #[test]

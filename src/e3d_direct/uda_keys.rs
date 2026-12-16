@@ -4,6 +4,7 @@
 //! `u.UDNA / u.DYUDNA / u.UTYP`——`u` 必须是指向 `UDA:<refno>` 名词表行的记录链接，
 //! 同一套判据搬到内存：一次 `SELECT id, UKEY, UDNA FROM UDA` 建表，之后渲染器同步查。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Mutex;
 
@@ -89,7 +90,7 @@ impl UdaKeyMap {
             .await
             .map_err(|e| anyhow::anyhow!("读取 UDA 定义表失败: {e}"))?;
         let rows: Vec<UdaDefinitionRow> = response
-            .take(0)
+            .take_serde(0)
             .map_err(|e| anyhow::anyhow!("解码 UDA 定义表失败: {e}"))?;
         Ok(Self::from_rows(rows))
     }

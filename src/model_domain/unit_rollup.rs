@@ -3,6 +3,7 @@
 //! 规划（[`super::model_update_plan`]）与手动更新预览（`runtime_exec::manual_update`）共用这一份，所以住在模型域；
 //! 手动更新那边只留编排、落库与状态汇报，并把这里的名字原样再导出。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use aios_core::RefnoEnum;
 use aios_core::pdms_types::RefU64;
-use surrealdb::sql::Thing;
+use aios_surreal_compat::Thing;
 
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
 use crate::e3d_direct::primitives::pe_thing_to_refno;
@@ -474,7 +475,7 @@ pub(crate) async fn fetch_ref_rev_edges_on(
             chunk.join(", ")
         );
         let mut response = db.query(&sql).await?;
-        let rows: Vec<Row> = response.take(0)?;
+        let rows: Vec<Row> = response.take_serde(0)?;
         for row in rows {
             edges.push((
                 pe_thing_to_refno(row.referrer)?,
@@ -625,7 +626,7 @@ pub(crate) async fn fetch_base_graph_nodes_on(
             .check()
             .map_err(|error| anyhow::anyhow!("读取 PE/OWNER 图语句失败: {error}"))?;
         let rows = response
-            .take::<Vec<BaselineNodeRow>>(0)
+            .take_serde::<Vec<BaselineNodeRow>>(0)
             .map_err(|error| anyhow::anyhow!("解码 PE/OWNER 图失败: {error}"))?;
         for row in rows {
             let refno = pe_thing_to_refno(row.id)?;

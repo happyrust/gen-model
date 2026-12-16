@@ -3,6 +3,7 @@
 //! 本仓不再重复保存 `resource/surreal/` 副本。初始化时同时校验必需函数/表并将架构版本号与
 //! 内嵌变更日志写入统一的 `storage_version:current`（`changelog` 数组字段）。
 
+use aios_surreal_compat::TakeSerde;
 use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
@@ -15,10 +16,44 @@ pub use aios_core::function::{
     replay_room_code_variant_on,
 };
 
+/// 只安装正式 schema 的表声明，供只测试读写、不调用库函数的隔离用例使用。
+#[cfg(test)]
+pub(crate) async fn define_test_tables(db: &Surreal<Any>) {
+    let tables = embedded_script("common.surql").expect("common schema")
+        .lines().map(str::trim)
+        .filter(|line| line.starts_with("DEFINE TABLE IF NOT EXISTS ") && line.ends_with(';'))
+        .collect::<Vec<_>>().join("\n");
+    assert!(!tables.is_empty(), "common.surql 应包含正式表声明");
+    db.query(tables).await.expect("install common tables").check().expect("define tables");
+    define_local_tables_on(db).await.expect("install local tables");
+}
+
+/// SurrealDB 4 读取未声明的表会失败。启动时在首次查询之前建立本仓管理的业务表。
+pub(crate) async fn define_local_tables_on(db: &Surreal<Any>) -> anyhow::Result<()> {
+    db.query(
+        "DEFINE TABLE IF NOT EXISTS room_build SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS room_member_epoch SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS pbs_build SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS pbs SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS pbs_owner SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS ref_rev SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS data_face_signature SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS read_through_cache SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS read_through_commit SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS cata_dependency_state SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS cross_db_handoff SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS geom_error SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS parse_error SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS cal_equi SCHEMALESS;
+         DEFINE TABLE IF NOT EXISTS nearest_relate SCHEMALESS;"
+    ).await?.check()?;
+    Ok(())
+}
+
 /// 把内置函数集灌进指定库，写入架构版本与变更日志，并执行初始化校验。
 pub async fn define_embedded_functions_on(db: &Surreal<Any>) -> anyhow::Result<()> {
     init_surreal_schema_on(db, &SchemaInitOptions::embedded_only(RoomCodeVariant::default_for_build())).await?;
-    Ok(())
+    define_local_tables_on(db).await
 }
 
 /// [`define_embedded_functions_on`] 的进程主库（`SUL_DB`）入口。
@@ -56,6 +91,29 @@ mod tests {
             Some(serde_json::Value::String(s)) if !s.is_empty() => Some(s.clone()),
             _ => None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_fresh_store_supports_first_reads_and_reinstall_preserves_rows() -> anyhow::Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("local_schema").await?;
+        define_local_tables_on(&db).await?;
+        db.query(
+            "SELECT * FROM data_face_signature;
+             SELECT * FROM read_through_cache;
+             SELECT * FROM read_through_commit;
+             SELECT * FROM cata_dependency_state;
+             SELECT * FROM cross_db_handoff;
+             SELECT * FROM geom_error;
+             SELECT * FROM parse_error;
+             SELECT * FROM cal_equi;
+             SELECT * FROM nearest_relate;
+             CREATE read_through_cache:7 SET cache_epoch = 11;"
+        ).await?.check()?;
+        define_local_tables_on(&db).await?;
+        let mut rows = db.query("SELECT VALUE cache_epoch FROM ONLY read_through_cache:7;").await?.check()?;
+        assert_eq!(rows.take::<Option<i64>>(0)?, Some(11));
+        Ok(())
     }
 
     /// 权威 SurrealQL 脚本已统一收口至 `aios_core`，本仓根下不再重复维护 `resource/surreal/*.surql`。
@@ -103,7 +161,7 @@ mod tests {
         let changelog = read_schema_changelog_on(&db).await.expect("read changelog");
         assert_eq!(changelog.len(), SCHEMA_CHANGELOG.len());
         let mut response = db.query("INFO FOR DB;").await.expect("info reaches db").check().expect("info statement");
-        let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+        let info: Option<serde_json::Value> = response.take_serde(0).expect("decode info");
         let tables = info
             .as_ref()
             .and_then(|v| v.get("tables"))
@@ -161,7 +219,7 @@ mod tests {
 
     async fn room_code_definition_on(db: &Surreal<Any>) -> String {
         let mut response = db.query("INFO FOR DB;").await.expect("info reaches db").check().expect("info statement");
-        let info: Option<serde_json::Value> = response.take(0).expect("decode info");
+        let info: Option<serde_json::Value> = response.take_serde(0).expect("decode info");
         info.as_ref()
             .and_then(|v| v.get("functions"))
             .and_then(|f| f.get("room_code"))
@@ -193,8 +251,8 @@ mod tests {
         let mut response = db
             .query("RETURN fn::room_relate_of(pe:⟨9_10⟩).room_num; RETURN fn::room_relate_of(pe:⟨9_11⟩).room_num;")
             .await.expect("query reaches db").check().expect("room_relate_of runs");
-        let first: Option<String> = response.take(0).expect("decode 9_10");
-        let second: Option<String> = response.take(1).expect("decode 9_11");
+        let first: Option<String> = response.take_serde(0).expect("decode 9_10");
+        let second: Option<String> = response.take_serde(1).expect("decode 9_11");
         assert_eq!(first.as_deref(), Some("R2"), "占比 0.7 应压过 inside_count 8");
         assert_eq!(second.as_deref(), Some("R2"), "缺占比的老边应排在占比 0 之后");
     }
@@ -243,10 +301,10 @@ mod tests {
             .await.expect("room_code reaches db").check().expect("room_code statements");
         // mem 引擎会把 `RETURN [$x]` 的单元素数组扁平化成一个字符串，rocksdb 不会
         // （8009 真库上 `fn::room_code` 回 `["1RX-R144"]`）。两种形状都解，取首个元素。
-        let raw: Option<serde_json::Value> = response.take(0).expect("decode room code");
+        let raw: Option<serde_json::Value> = response.take_serde(0).expect("decode room code");
         let code = first_code(&raw);
-        let single: Option<String> = response.take(1).expect("decode single_room_code");
-        let raw_none: Option<serde_json::Value> = response.take(2).expect("decode member without edge");
+        let single: Option<String> = response.take_serde(1).expect("decode single_room_code");
+        let raw_none: Option<serde_json::Value> = response.take_serde(2).expect("decode member without edge");
         assert_eq!(code.as_deref(), Some("1RX-R144"), "房间码：面板属主名前缀 + 房间号（四字 R144 与五字 R0144 归一后同形），实际: {raw:?}");
         assert_eq!(single.as_deref(), Some("1RX-R144"), "五字房间号 R0144 → 去掉第二位；四字 R144 原样");
         assert_eq!(first_code(&raw_none), None, "没有 room_relate 边的构件仍回 NONE，实际: {raw_none:?}");
@@ -288,10 +346,10 @@ mod tests {
                  RETURN fn::room_code(pe:⟨9_30⟩);",
             )
             .await.expect("cross-room probes reach db").check().expect("cross-room probes execute");
-        let strongest: Option<String> = response.take(0).expect("decode strongest edge");
-        let num: Option<String> = response.take(1).expect("decode room_num_of");
-        let number: Option<String> = response.take(2).expect("decode get_room_number");
-        let code_raw: Option<serde_json::Value> = response.take(3).expect("decode room_code");
+        let strongest: Option<String> = response.take_serde(0).expect("decode strongest edge");
+        let num: Option<String> = response.take_serde(1).expect("decode room_num_of");
+        let number: Option<String> = response.take_serde(2).expect("decode get_room_number");
+        let code_raw: Option<serde_json::Value> = response.take_serde(3).expect("decode room_code");
         assert_eq!(strongest.as_deref(), Some("R301"), "最强边 = center_dist 更小的 R301（inside_count 相同时比 center_dist）");
         assert_eq!(num.as_deref(), Some("R301"), "fn::room_num_of 走同一条边");
         assert_eq!(number.as_deref(), Some("R301"), "fn::get_room_number 必须走 fn::room_num_of，不能按存储序取首条");
@@ -395,10 +453,10 @@ mod tests {
         let mut response = db.query(sql).await.expect("room vote probes reach db").check().expect("room vote probes execute");
         let mut codes = Vec::new();
         for index in 0..owners.len() {
-            let raw: Option<serde_json::Value> = response.take(index).expect("decode room code");
+            let raw: Option<serde_json::Value> = response.take_serde(index).expect("decode room code");
             codes.push(first_code(&raw));
         }
-        let bran: Vec<String> = response.take(owners.len()).expect("decode bran room codes");
+        let bran: Vec<String> = response.take_serde(owners.len()).expect("decode bran room codes");
         let expected = [
             Some("1RX-R201"),
             Some("1RX-R301"),
@@ -427,7 +485,9 @@ mod tests {
         db.use_ns("test").use_db("embedded_surql_room_height").await.expect("select fixture db");
         define_embedded_functions_on(&db).await.expect("embedded load succeeds");
         db.query(
-            "CREATE FLOOR:⟨8_1⟩ SET TYPE = 'FLOOR';
+            "DEFINE TABLE IF NOT EXISTS STRU SCHEMALESS;
+             DEFINE TABLE IF NOT EXISTS TUBI SCHEMALESS;
+             CREATE FLOOR:⟨8_1⟩ SET TYPE = 'FLOOR';
              CREATE pe:⟨8_1⟩ SET noun = 'FLOOR', refno = FLOOR:⟨8_1⟩;
              CREATE pe:⟨8_100⟩ SET noun = 'STRU', refno = STRU:⟨8_100⟩;
              CREATE pe:⟨8_200⟩ SET noun = 'TUBI', refno = TUBI:⟨8_200⟩;
@@ -450,11 +510,11 @@ mod tests {
                  RETURN fn::get_world_pos(pe:⟨8_300⟩);",
             )
             .await.expect("geometry probes reach db").check().expect("geometry probes execute");
-        let bottom: Vec<f32> = response.take(0).expect("decode room_height");
-        let top: Vec<f32> = response.take(1).expect("decode room_top_height");
-        let orphan: Vec<f32> = response.take(2).expect("decode room_height without edge");
-        let pos: Vec<Vec<f32>> = response.take(3).expect("decode get_world_pos");
-        let no_pos: Vec<Vec<f32>> = response.take(4).expect("decode get_world_pos without geometry");
+        let bottom: Vec<f32> = response.take_serde(0).expect("decode room_height");
+        let top: Vec<f32> = response.take_serde(1).expect("decode room_top_height");
+        let orphan: Vec<f32> = response.take_serde(2).expect("decode room_height without edge");
+        let pos: Vec<Vec<f32>> = response.take_serde(3).expect("decode get_world_pos");
+        let no_pos: Vec<Vec<f32>> = response.take_serde(4).expect("decode get_world_pos without geometry");
         assert_eq!(bottom, vec![-20.0], "底标高 = 面板 aabb_d.mins[2]");
         assert_eq!(top, vec![2705.0], "顶标高 = 面板 aabb_d.maxs[2]");
         assert!(orphan.is_empty(), "没有 room_relate 边的件回空数组（不能混 NONE，否则 Vec<f32> 解码整体失败）");
@@ -500,24 +560,23 @@ mod tests {
         )
         .await.expect("fixture reaches db").check().expect("fixture rows created");
 
-        // `fn::room_panels_of` 回的是 record 数组，SDK 解成 `Thing` 而非 String，
-        // 用 `type::string` 在库侧转成字符串再解码。
-        let panels: Vec<String> = db
-            .query("RETURN array::map(fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]), |$p| type::string($p));")
-            .await.expect("panel names reach db").check().expect("panel names execute").take(0).expect("decode panel names");
-        assert_eq!(panels, vec!["pe:7_1".to_string(), "pe:7_2".to_string()], "面板按记录 id 升序，与边的写入顺序无关（写入是 7_2 在前）");
+        let panels: Vec<surrealdb::types::RecordId> = db
+            .query("RETURN fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]);")
+            .await.expect("panel ids reach db").check().expect("panel ids execute").take(0).expect("decode panel ids");
+        assert_eq!(panels, ["7_1", "7_2"].map(|id| surrealdb::types::RecordId::new("pe", id)),
+            "面板按记录 id 升序，与边的写入顺序无关（写入是 7_2 在前）");
 
         // 配对校验：把面板按 room_panels_of 的顺序映射成标高，bottom[i] 与 top[i]
         let mut response = db
             .query(
                 "RETURN array::map(fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]),
-                    |$p| type::thing('inst_relate', record::id($p)).aabb_d.mins[2]);
+                    |$p| type::record('inst_relate', record::id($p)).aabb_d.mins[2]);
                  RETURN array::map(fn::room_panels_of([pe:⟨7_301⟩, pe:⟨7_302⟩]),
-                    |$p| type::thing('inst_relate', record::id($p)).aabb_d.maxs[2]);",
+                    |$p| type::record('inst_relate', record::id($p)).aabb_d.maxs[2]);",
             )
             .await.expect("elevation probes reach db").check().expect("elevation probes execute");
-        let bottom: Vec<f32> = response.take(0).expect("decode bottom");
-        let top: Vec<f32> = response.take(1).expect("decode top");
+        let bottom: Vec<f32> = response.take_serde(0).expect("decode bottom");
+        let top: Vec<f32> = response.take_serde(1).expect("decode top");
         assert_eq!(bottom, vec![-20.0, -280.0], "底标高顺序跟随面板 id 序：7_1(-20) 在前，7_2(-280) 在后");
         assert_eq!(top, vec![2705.0, 3500.0], "顶标高与底标高同序，bottom[i] 与 top[i] 是同一块面板");
         for (i, (b, t)) in bottom.iter().zip(top.iter()).enumerate() {
@@ -562,10 +621,10 @@ mod tests {
                  RETURN fn::room_relate_of(pe:⟨6_300⟩).room_num;",
             )
             .await.expect("deleted probes reach db").check().expect("deleted probes execute");
-        let alive: Option<String> = response.take(0).expect("decode alive member");
-        let deleted_edge: Option<serde_json::Value> = response.take(1).expect("decode deleted edge");
-        let deleted_num: Option<String> = response.take(2).expect("decode deleted room_num");
-        let legacy: Option<String> = response.take(3).expect("decode legacy member");
+        let alive: Option<String> = response.take_serde(0).expect("decode alive member");
+        let deleted_edge: Option<serde_json::Value> = response.take_serde(1).expect("decode deleted edge");
+        let deleted_num: Option<String> = response.take_serde(2).expect("decode deleted room_num");
+        let legacy: Option<String> = response.take_serde(3).expect("decode legacy member");
         assert_eq!(alive.as_deref(), Some("R301"), "活件照常取到房间");
         assert!(deleted_edge.is_none(), "已删件（deleted = true）不再有房间归属，实际: {deleted_edge:?}");
         assert!(deleted_num.is_none(), "已删件的 room_num_of 也必须是 NONE，实际: {deleted_num:?}");
@@ -646,11 +705,11 @@ mod tests {
                  RETURN fn::room_height(pe:⟨24384_700⟩);",
             )
             .await.expect("phase a probes reach db").check().expect("phase a probes execute");
-        let leaf_code: Option<serde_json::Value> = phase_a.take(0).unwrap();
-        let equi_code: Option<serde_json::Value> = phase_a.take(1).unwrap();
-        let bottom: Vec<f32> = phase_a.take(2).unwrap();
-        let top: Vec<f32> = phase_a.take(3).unwrap();
-        let missing_geom_bottom: Vec<f32> = phase_a.take(4).unwrap();
+        let leaf_code: Option<serde_json::Value> = phase_a.take_serde(0).unwrap();
+        let equi_code: Option<serde_json::Value> = phase_a.take_serde(1).unwrap();
+        let bottom: Vec<f32> = phase_a.take_serde(2).unwrap();
+        let top: Vec<f32> = phase_a.take_serde(3).unwrap();
+        let missing_geom_bottom: Vec<f32> = phase_a.take_serde(4).unwrap();
         assert_eq!(first_code(&leaf_code).as_deref(), Some("1RX-R144"));
         assert_eq!(first_code(&equi_code).as_deref(), Some("1RX-R144"));
         assert_eq!(bottom, vec![-20.0]);
@@ -672,9 +731,9 @@ mod tests {
                  RETURN fn::room_top_height(pe:⟨24384_500⟩);",
             )
             .await.unwrap().check().unwrap();
-        let live_code: Option<serde_json::Value> = phase_b1.take(0).unwrap();
-        let live_bottom: Vec<f32> = phase_b1.take(1).unwrap();
-        let live_top: Vec<f32> = phase_b1.take(2).unwrap();
+        let live_code: Option<serde_json::Value> = phase_b1.take_serde(0).unwrap();
+        let live_bottom: Vec<f32> = phase_b1.take_serde(1).unwrap();
+        let live_top: Vec<f32> = phase_b1.take_serde(2).unwrap();
         assert_eq!(first_code(&live_code).as_deref(), Some("2AB-R144"), "7997 入库后实时 pe 属主名优先于 room_panel_anchor");
         assert_eq!(live_bottom, vec![0.0], "7997 入库后 inst_relate 的 0.0 标高优先于锚点的 -20.0");
         assert_eq!(live_top, vec![3100.0]);
@@ -686,7 +745,7 @@ mod tests {
         )
         .await.unwrap().check().unwrap();
         let mut phase_b2 = db.query("RETURN fn::room_code(pe:⟨24384_500⟩);").await.unwrap().check().unwrap();
-        let uda_code: Option<serde_json::Value> = phase_b2.take(0).unwrap();
+        let uda_code: Option<serde_json::Value> = phase_b2.take_serde(0).unwrap();
         assert_eq!(first_code(&uda_code).as_deref(), Some("UDA-R999"), "/BPENCODEID UDA 优先于属主名与锚点");
     }
 }

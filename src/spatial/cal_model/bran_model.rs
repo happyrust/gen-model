@@ -23,7 +23,7 @@ async fn note_unlinked_valves() {
         )
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take::<Vec<surrealdb::sql::Thing>>(0))
+        .and_then(|mut response| response.take::<Vec<aios_surreal_compat::Thing>>(0))
     {
         Ok(v) => v,
         Err(error) => {
@@ -32,7 +32,7 @@ async fn note_unlinked_valves() {
         }
     };
     for refno in refnos {
-        let target = refno.to_string();
+        let target = aios_surreal_compat::record_id_raw(&refno);
         crate::store_ops::geom_error::note_equip_floor_miss(&target, "VALV", "no_floor_below")
             .await;
     }
@@ -46,14 +46,14 @@ async fn note_unlinked_valves() {
 async fn clear_linked_valves() {
     let targets = match SUL_DB
         .query(
-            "SELECT VALUE <string>id FROM pe WHERE noun = 'VALV' AND deleted != true \
+            "SELECT VALUE id FROM pe WHERE noun = 'VALV' AND deleted != true \
              AND array::len(->nearest_relate) > 0;",
         )
         .await
         .and_then(|response| response.check())
-        .and_then(|mut response| response.take::<Vec<String>>(0))
+        .and_then(|mut response| response.take::<Vec<aios_surreal_compat::Thing>>(0))
     {
-        Ok(v) => v,
+        Ok(ids) => ids.iter().map(aios_surreal_compat::record_id_raw).collect::<Vec<_>>(),
         Err(error) => {
             log::warn!("[geom_error] 反查已挂边阀门失败: {error}");
             return;

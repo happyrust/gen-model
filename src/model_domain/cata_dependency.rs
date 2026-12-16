@@ -16,6 +16,7 @@
 //! 驱动（P5）。三个写入点：数据窗口（排在 DESI 块与水位之前）、基线收尾、模型根发布前的独立事务。
 //! CATA 库**不进** `dbnum_watermark.applied_sesno`（ADR-001 语义不变）。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use aios_core::options::DbOption;
@@ -606,7 +607,7 @@ async fn dependency_state_dbnums_on(db: &Surreal<Any>) -> anyhow::Result<Vec<u32
         .query("SELECT VALUE dbnum FROM cata_dependency_state;")
         .await?
         .check()?;
-    let dbnums: Vec<Option<u32>> = response.take(0)?;
+    let dbnums: Vec<Option<u32>> = response.take_serde(0)?;
     Ok(dbnums
         .into_iter()
         .flatten()
@@ -633,7 +634,7 @@ async fn dependency_rows_among_on(
             ))
             .await?
             .check()?;
-        let ids: Vec<String> = response.take(0)?;
+        let ids: Vec<String> = response.take_serde(0)?;
         out.extend(ids.iter().filter_map(|id| id.parse::<RefU64>().ok()));
     }
     Ok(out)
@@ -647,7 +648,7 @@ async fn all_dependency_refnos_on(db: &Surreal<Any>, dbnum: u32) -> anyhow::Resu
         ))
         .await?
         .check()?;
-    let ids: Vec<String> = response.take(0)?;
+    let ids: Vec<String> = response.take_serde(0)?;
     Ok(ids
         .iter()
         .filter_map(|id| id.parse::<RefU64>().ok())
@@ -1072,7 +1073,7 @@ pub async fn dependency_rows_of_on(
         ))
         .await?
         .check()?;
-    let row: Option<Row> = response.take(0)?;
+    let row: Option<Row> = response.take_serde(0)?;
     Ok(row.map(|row| (row.sesno.unwrap_or(0), row.rows.unwrap_or(0))))
 }
 
@@ -1332,28 +1333,27 @@ mod tests {
                 "SELECT VALUE dependency FROM pe;\n\
                  SELECT VALUE NAME FROM SCOM;\n\
                  RETURN cata_dependency_state:5052.sesno;\n\
-                 RETURN dbnum_info_table:5052.count;",
+                 INFO FOR DB;",
             )
             .await
             .unwrap()
             .check()
             .unwrap();
-        let flags: Vec<bool> = response.take(0).unwrap();
+        let flags: Vec<bool> = response.take_serde(0).unwrap();
         assert_eq!(flags, vec![true, true], "依赖行都带 dependency = true");
-        let mut names: Vec<String> = response.take(1).unwrap();
+        let mut names: Vec<String> = response.take_serde(1).unwrap();
         names.sort();
         assert_eq!(
             names,
             vec!["/SCOM-100", "/SCOM-101"],
             "重跑不翻倍（已有行赢）"
         );
-        assert_eq!(response.take::<Option<i64>>(2).unwrap(), Some(184));
-        // Ref0 统计已退役（ADR-071 D6）：写事务不会把统计表写出来。
-        assert_eq!(
-            response.take::<Option<i64>>(3).unwrap(),
-            None,
-            "写事务不再动 dbnum_info_table（Ref0 统计已退役）"
-        );
+        assert_eq!(response.take_serde::<Option<i64>>(2).unwrap(), Some(184));
+        // Ref0 统计已退役（ADR-071 D6）。直接查缺表在 4.x 会报错，核对 schema 即可。
+        let info: serde_json::Value = response.take_serde::<Option<_>>(3).unwrap().unwrap();
+        let tables = info["tables"].as_object().expect("INFO FOR DB 返回表清单");
+        assert!(tables.contains_key("cata_dependency_state"));
+        assert!(!tables.contains_key("dbnum_info_table"));
     }
 
     #[test]
@@ -1495,8 +1495,8 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let ids: Vec<String> = response.take(0).unwrap();
-        let state: Option<i64> = response.take(1).unwrap();
+        let ids: Vec<String> = response.take_serde(0).unwrap();
+        let state: Option<i64> = response.take_serde(1).unwrap();
         (ids.len(), state.unwrap_or(0))
     }
 
@@ -1771,7 +1771,7 @@ mod tests {
         let rendered = render_dependency_transactions(&rows, &UdaKeyMap::empty(), WriteMode::Replace).unwrap();
         let sql = &rendered[0].1[0];
         assert!(
-            sql.contains("type::thing('SCOM', '5052_100')"),
+            sql.contains("type::record('SCOM', '5052_100')"),
             "旧 noun 行先删: {sql}"
         );
         assert!(
@@ -1956,6 +1956,7 @@ mod tests {
         crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("rows_on").await.unwrap();
+            crate::store_ops::embedded_surql::define_test_tables(&db).await;
             let mut option = DbOption::default();
             option.project_path = String::new();
             option.project_name = format!("Q5DepRowsOn{}", std::process::id());
@@ -1985,6 +1986,7 @@ mod tests {
         crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("dep").use_db("refresh_on").await.unwrap();
+            crate::store_ops::embedded_surql::define_test_tables(&db).await;
             let mut option = DbOption::default();
             option.project_path = String::new();
             option.project_name = format!("Q5DepRefreshOn{}", std::process::id());
@@ -2027,11 +2029,11 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        let count: Vec<Count> = response.take(0).unwrap();
-        let at_slot: Vec<surrealdb::sql::Thing> = response.take(1).unwrap();
+        let count: Vec<Count> = response.take_serde(0).unwrap();
+        let at_slot: Vec<aios_surreal_compat::Thing> = response.take_serde(1).unwrap();
         (
             count.first().map_or(0, |row| row.n),
-            at_slot.first().map(ToString::to_string),
+            at_slot.first().map(aios_surreal_compat::record_id_raw),
         )
     }
 

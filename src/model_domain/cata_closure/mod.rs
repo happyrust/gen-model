@@ -8,6 +8,7 @@
 //! Phase 3 的惰性兜底 `ensure_cata_refnos_parsed` 只剩 `staging::preload`（spec 035 P3 待拆）引用，
 //! 依赖缓存 `CataDepCache` / `preload_cata_for_roots`、env 开关 `AIOS_CATA_CLOSURE_MODE`、
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -582,7 +583,7 @@ async fn load_dbnum_files_from_watermark_on(
     #[cfg(test)]
     manifest_race_tests::pause_after_watermark_read().await;
     let rows: Vec<WatermarkFileRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码 dbnum_watermark 文件身份失败（CATA 定位器）: {e}"))?;
 
     let mut out = HashMap::new();
@@ -1788,7 +1789,7 @@ mod tests {
             body.contains(".check()"),
             "读表必须 check() 上浮语句级错误: {body}"
         );
-        let take_at = body.find(".take(0)").expect("必须有 take(0) 读行集");
+        let take_at = body.find(".take_serde(0)").expect("必须有 take(0) 读行集");
         let rest = &body[take_at..];
         let mut end = rest.len().min(200);
         while !rest.is_char_boundary(end) {
@@ -2164,9 +2165,9 @@ mod tests {
             .expect("read owner block")
             .check()
             .expect("valid owner query");
-        let children = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode children");
+        let children = response.take::<Vec<aios_surreal_compat::Thing>>(0).expect("decode children");
         assert_eq!(children.len(), 1, "缩短后的尾槽必须全部删除");
-        assert_eq!(children[0].to_string(), child_b.to_pe_key());
+        assert_eq!(children[0], child_b.to_pe_thing());
 
         let mut response = db
             .query("SELECT VALUE in FROM pe:16189_1<-pe_owner")
@@ -2174,9 +2175,9 @@ mod tests {
             .expect("read adjacent owner")
             .check()
             .expect("valid adjacent owner query");
-        let adjacent = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode adjacent owner");
+        let adjacent = response.take::<Vec<aios_surreal_compat::Thing>>(0).expect("decode adjacent owner");
         assert_eq!(adjacent.len(), 1, "owner 范围删除不能越界到相邻 owner");
-        assert_eq!(adjacent[0].to_string(), child_c.to_pe_key());
+        assert_eq!(adjacent[0], child_c.to_pe_thing());
 
         let large = (1..=1000)
             .map(|slot| RefU64((50000u64 << 32) | slot))
@@ -2194,7 +2195,7 @@ mod tests {
             .expect("read large owner")
             .check()
             .expect("valid large owner query");
-        let large_children = response.take::<Vec<surrealdb::sql::Thing>>(0).expect("decode large owner");
+        let large_children = response.take::<Vec<aios_surreal_compat::Thing>>(0).expect("decode large owner");
         assert_eq!(large_children.len(), 1000);
     }
 

@@ -1,3 +1,4 @@
+use aios_surreal_compat::TakeSerde;
 use super::*;
 use crate::room::model::match_room_name_hd;
 use aios_core::RefU64;
@@ -1139,7 +1140,7 @@ async fn resident_reference_roundtrips_and_leaves_the_spatial_stamp_alone() {
     }
     let mut response = db
         .query("SELECT spatial_epoch, tree_entries, rebuild_required FROM room_build:main;").await.unwrap().check().unwrap();
-    let stamps: Vec<Stamp> = response.take(0).unwrap();
+    let stamps: Vec<Stamp> = response.take_serde(0).unwrap();
     assert_eq!(stamps.len(), 1);
     assert_eq!(
         (stamps[0].spatial_epoch, stamps[0].tree_entries, stamps[0].rebuild_required),
@@ -1271,7 +1272,7 @@ async fn renumber_statements_change_only_the_room_num_column_of_the_intersection
 
     async fn room_nums(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, sql: &str) -> Vec<String> {
         let mut response = db.query(sql).await.unwrap().check().unwrap();
-        let mut nums: Vec<String> = response.take(0).unwrap();
+        let mut nums: Vec<String> = response.take_serde(0).unwrap();
         nums.sort();
         nums
     }
@@ -1288,8 +1289,8 @@ async fn renumber_statements_change_only_the_room_num_column_of_the_intersection
         ids.iter().any(|id| id.contains("24384_7_24384_5")),
         "边 id 不动: {ids:?}"
     );
-    let edges: Vec<surrealdb::sql::Thing> = db
-        .query("SELECT VALUE id FROM room_relate;").await.unwrap().check().unwrap().take(0).unwrap();
+    let edges: Vec<aios_surreal_compat::Thing> = db
+        .query("SELECT VALUE id FROM room_relate;").await.unwrap().check().unwrap().take_serde(0).unwrap();
     assert_eq!(edges.len(), 4, "改列不增删边");
 }
 
@@ -1343,7 +1344,7 @@ async fn resident_blocked_roundtrips_and_leaves_the_rest_of_the_record_alone() {
         tree_entries: u64,
     }
     let mut response = db.query("SELECT spatial_epoch, tree_entries FROM room_build:main;").await.unwrap().check().unwrap();
-    let stamps: Vec<Stamp> = response.take(0).unwrap();
+    let stamps: Vec<Stamp> = response.take_serde(0).unwrap();
     assert_eq!((stamps[0].spatial_epoch, stamps[0].tree_entries), (355, 105650), "空间凭据没动");
     assert_eq!(read_resident_reference_on(&db).await.unwrap(), Some(reference));
 }

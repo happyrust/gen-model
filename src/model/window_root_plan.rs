@@ -5,6 +5,7 @@
 //! `roots_S ∩ roots_T` 全部进 `regen`（「全部根过期」的行为），[`WindowRootPlan::degraded`]
 //! 记原因，回执字段 `credential_advance_degraded`。`lazy` 在退化时也不动——没生成过的根
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -3529,10 +3530,10 @@ async fn load_durable_model_entries_on(
         .check()
         .with_context(|| format!("load durable model entries statement for dbnum {dbnum}"))?;
     let inst_rows_raw: Vec<InstRow> = response
-        .take(0)
+        .take_serde(0)
         .with_context(|| format!("decode inst_relate rows for dbnum {dbnum}"))?;
     let tubi_rows_raw: Vec<Option<String>> = response
-        .take(1)
+        .take_serde(1)
         .with_context(|| format!("decode tubi_relate rows for dbnum {dbnum}"))?;
     let inst_rows = inst_rows_raw
         .into_iter()

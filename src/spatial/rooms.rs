@@ -8,6 +8,7 @@
 //! 归属不是当前代 / 没算过的候选**照常答**（Q13）：`room_status` 说清来源与缺口，不 409。
 //! 本来就不在任何一间房里），只记进 `room_status.unresolved`，不出警告。
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -494,7 +495,7 @@ async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members>
         member: String,
     }
     let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<Row> = response.take(0)?;
+    let rows: Vec<Row> = response.take_serde(0)?;
     let mut set = HashSet::new();
     let mut rooms_of = HashMap::new();
     for row in &rows {

@@ -80,24 +80,8 @@ impl LineKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PersistMedium {
-    RocksDb,
-    Mem,
-}
-
-impl PersistMedium {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::RocksDb => "rocksdb",
-            Self::Mem => "mem",
-        }
-    }
-
-    pub fn is_durable(self) -> bool {
-        matches!(self, Self::RocksDb)
-    }
-}
+/// 持久化回执与服务选择共用同一个介质定义，持久性也由同一处判断。
+pub use aios_increment::data_face::StoreMode as PersistMedium;
 
 pub fn is_negative_noun(noun: &str) -> bool {
     TOTAL_NEG_NOUN_NAMES

@@ -10,6 +10,7 @@
 //! 模型中心「待删除节点」页签（gen-model #94）另有一条按 SITE → ZONE 计数的聚合
 //! [`delete_record_tree`]（`GET /api/v1/datacenter/deletes/tree`，spec §4.14.1）：单元一级仍走
 
+use aios_surreal_compat::TakeSerde;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -307,7 +308,7 @@ pub async fn superseded_by_of(
                 .bind(("dbnum", i64::from(dbnum)))
                 .bind(("noun", noun.clone()))
                 .bind(("names", chunk.to_vec()))
-                .await.context("查接替的新单元传输失败")?.check().context("查接替的新单元语句失败")?.take(0).context("解接替的新单元")?;
+                .await.context("查接替的新单元传输失败")?.check().context("查接替的新单元语句失败")?.take_serde(0).context("解接替的新单元")?;
             for row in rows {
                 if let Some(name) = row.name {
                     by_name.entry(name).or_default().push(row.id.refno());
@@ -363,7 +364,7 @@ pub async fn list_delete_records_with(
             .query(filter.all_sql())
             .await
             .context("读 datacenter_delete 传输失败")?
-            .check().context("读 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 行")?;
+            .check().context("读 datacenter_delete 语句失败")?.take_serde(0).context("解 datacenter_delete 行")?;
         let total = rows.len();
         (rows, total)
     } else {
@@ -371,8 +372,8 @@ pub async fn list_delete_records_with(
             .query(filter.page_sql())
             .query(filter.count_sql())
             .await.context("读 datacenter_delete 传输失败")?.check().context("读 datacenter_delete 语句失败")?;
-        let rows: Vec<RawRow> = response.take(0).context("解 datacenter_delete 行")?;
-        let counts: Vec<CountRow> = response.take(1).context("解 datacenter_delete 总数")?;
+        let rows: Vec<RawRow> = response.take_serde(0).context("解 datacenter_delete 行")?;
+        let counts: Vec<CountRow> = response.take_serde(1).context("解 datacenter_delete 总数")?;
         (rows, counts.first().map(|row| row.n).unwrap_or(0))
     };
 
@@ -437,7 +438,7 @@ async fn published_status_of(
             ))
             .await
             .context("读 datacenter_version 传输失败")?
-            .check().context("读 datacenter_version 语句失败")?.take(0).context("解 datacenter_version 行")?;
+            .check().context("读 datacenter_version 语句失败")?.take_serde(0).context("解 datacenter_version 行")?;
         for row in rows {
             out.insert(row.id.refno(), row.status);
         }
@@ -533,7 +534,7 @@ pub async fn delete_record_tree_with(
         .query(filter.zone_count_sql())
         .await
         .context("按 ZONE 计数 datacenter_delete 传输失败")?
-        .check().context("按 ZONE 计数 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 按 ZONE 的计数")?;
+        .check().context("按 ZONE 计数 datacenter_delete 语句失败")?.take_serde(0).context("解 datacenter_delete 按 ZONE 的计数")?;
     let mut unassigned = 0;
     let mut zone_counts = Vec::new();
     for row in counts {
@@ -547,7 +548,7 @@ pub async fn delete_record_tree_with(
         .query(filter.all_sql())
         .await
         .context("读 datacenter_delete 传输失败")?
-        .check().context("读 datacenter_delete 语句失败")?.take(0).context("解 datacenter_delete 行")?;
+        .check().context("读 datacenter_delete 语句失败")?.take_serde(0).context("解 datacenter_delete 行")?;
     let successors = superseded_by_of(db, rows.iter().map(RawRow::identity), rules).await?;
     let mut superseded: HashMap<Option<RefU64>, usize> = HashMap::new();
     for row in &rows {
@@ -576,7 +577,7 @@ async fn zone_rows_of(
                  owner.deleted AS owner_deleted FROM [{keys}] WHERE record::exists(id);"
             ))
             .await
-            .context("读 ZONE 的 pe 行传输失败")?.check().context("读 ZONE 的 pe 行语句失败")?.take(0).context("解 ZONE 的 pe 行")?;
+            .context("读 ZONE 的 pe 行传输失败")?.check().context("读 ZONE 的 pe 行语句失败")?.take_serde(0).context("解 ZONE 的 pe 行")?;
         for row in rows {
             out.insert(row.id.refno(), row);
         }
@@ -872,7 +873,7 @@ mod tests {
         assert_eq!(flags, vec![("7997/3", false, None), ("7997/21", true, Some("Insert")), ("7997/40", false, None),]);
         let still: Vec<CountRow> = db
             .query("SELECT count() AS n FROM datacenter_delete GROUP ALL;")
-            .await.expect("count transport").check().expect("count").take(0).expect("count rows");
+            .await.expect("count transport").check().expect("count").take_serde(0).expect("count rows");
         assert_eq!(still[0].n, 3, "读者不删行，同一 refno 只保留首次事件");
     }
 
@@ -1201,7 +1202,7 @@ mod tests {
         assert_eq!(tree.sites[0].zones[0].superseded_count, 2);
         let still: Vec<CountRow> = db
             .query("SELECT count() AS n FROM datacenter_delete GROUP ALL;")
-            .await.expect("count transport").check().expect("count").take(0).expect("count rows");
+            .await.expect("count transport").check().expect("count").take_serde(0).expect("count rows");
         assert_eq!(still[0].n, 7, "标记不落库");
     }
 }

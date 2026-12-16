@@ -20,6 +20,7 @@
 //! （它那一代与链的差链说不了）。定向成功盖章那一刻把代号在链上的 ACK 一并对齐到链尾（`model::db_adapter::align_room_acks_along_chain`），
 //! 此后本库「ACK ≠ 库上代号」只剩一种含义——盖章之后另一代写的，读侧 `query_service::room_edges_ready` 拿它一票否决。
 
+use aios_surreal_compat::TakeSerde;
 use crate::room::reverse::RoomRoots;
 use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
 use e3d_io::refno::RefNo;
@@ -877,10 +878,10 @@ pub(crate) async fn dbnums_with_model_rows_on(
         .check()
         .map_err(|e| anyhow::anyhow!("枚举模型行所属库语句失败: {e}"))?;
     let insts: Vec<DbnumRow> = response
-        .take(0)
+        .take_serde(0)
         .map_err(|e| anyhow::anyhow!("解码 inst_relate 库号失败: {e}"))?;
     let tubis: Vec<DbnumRow> = response
-        .take(1)
+        .take_serde(1)
         .map_err(|e| anyhow::anyhow!("解码 tubi_relate 库号失败: {e}"))?;
     let mut seen = BTreeSet::new();
     let mut dbnums = Vec::new();
@@ -952,7 +953,7 @@ pub(crate) async fn detect_room_window_hits_on(
          ORDER BY id;"
     );
     let mut response = db.query(sql).await?.check()?;
-    let raw_hits: Vec<PeRoomHit> = response.take(0)?;
+    let raw_hits: Vec<PeRoomHit> = response.take_serde(0)?;
     if raw_hits.is_empty() {
         return Ok(None);
     }
@@ -2264,8 +2265,8 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
         .and_then(|r| r.check())
     {
         Ok(mut resp) => {
-            let insts: Vec<String> = resp.take(0).unwrap_or_default();
-            let tubis: Vec<String> = resp.take(1).unwrap_or_default();
+            let insts: Vec<String> = resp.take_serde(0).unwrap_or_default();
+            let tubis: Vec<String> = resp.take_serde(1).unwrap_or_default();
             !insts.is_empty() || !tubis.is_empty()
         }
         Err(_) => true,
@@ -2433,8 +2434,8 @@ async fn recompute_dbnum_room_edges_now_inner(
         .and_then(|r| r.check())
     {
         Ok(mut resp) => {
-            let insts: Vec<String> = resp.take(0).unwrap_or_default();
-            let tubis: Vec<String> = resp.take(1).unwrap_or_default();
+            let insts: Vec<String> = resp.take_serde(0).unwrap_or_default();
+            let tubis: Vec<String> = resp.take_serde(1).unwrap_or_default();
             let has_rows = !insts.is_empty() || !tubis.is_empty();
             numbers.has_model_rows = Some(has_projected || has_rows);
             has_rows

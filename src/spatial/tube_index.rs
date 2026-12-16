@@ -2,6 +2,7 @@
 //! `docs/plans/2026-10-23-pipe-nearby-clearance-plan.md` N1）。
 //! 它进不了候选。这里在服务就绪后从库里读一遍全部 `tubi_relate` 的世界盒（跳过 `invalid`），按容器求并集，
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::sync::{Arc, Once, PoisonError, RwLock};
 use std::time::Duration;
@@ -74,7 +75,7 @@ const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, aabb_d AS worl
 
 pub async fn read_from(db: &Surreal<Any>) -> anyhow::Result<HashMap<RefU64, Aabb>> {
     let mut response = db.query(TUBE_BOXES_SQL).await?.check()?;
-    let rows: Vec<TubeBoxRow> = response.take(0)?;
+    let rows: Vec<TubeBoxRow> = response.take_serde(0)?;
     Ok(fold(rows))
 }
 

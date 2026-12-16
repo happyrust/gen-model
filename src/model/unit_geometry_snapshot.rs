@@ -3,6 +3,7 @@
 //! 与 [`super::unit_room_snapshot`] 同一个拍法、同一道门：「前」在 worklist 开工之前读一次这根此刻对外答的样子，
 //! 回执就以它为准，没有再读库上的 `inst_relate` / `tubi_relate`）——整根重算的新行先进投影、durable ACK 之后才落库并逐出
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::HashMap;
 use std::str::FromStr;
 

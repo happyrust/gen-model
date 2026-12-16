@@ -15,13 +15,14 @@ pub(crate) async fn open_connection() -> anyhow::Result<Surreal<Any>> {
     db.connect((option.get_version_db_conn_str(), config))
         .with_capacity(CHANNEL_CAPACITY)
         .await?;
+    aios_core::ensure_surreal_version(&db).await?;
+    db.signin(Root {
+        username: option.v_user.clone(),
+        password: option.v_password.clone(),
+    })
+    .await?;
     db.use_ns(&option.surreal_ns)
         .use_db(&option.project_name)
         .await?;
-    db.signin(Root {
-        username: &option.v_user,
-        password: &option.v_password,
-    })
-    .await?;
     Ok(db)
 }

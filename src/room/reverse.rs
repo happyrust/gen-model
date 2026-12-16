@@ -9,6 +9,7 @@
 //! - 房间面板本身不是成员：剔掉计算器的房间面板集（`MemoryRoomCalculator::room_panels`，即 `RoomPanelMap::all_panels`），
 //!   与 `edges_for_record` 同口径。不属于任何房间的 `PANE`（甲板、舱壁一类结构板）照样是成员候选——按 `noun` 一律
 
+use aios_surreal_compat::TakeSerde;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{PoisonError, RwLock};
 use std::time::Instant;
@@ -330,7 +331,7 @@ pub(crate) async fn durable_panel_members(
             ))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         out.extend(
             members
                 .into_iter()
@@ -399,7 +400,7 @@ pub(crate) async fn durable_tube_hits(
         ))
         .await?
         .check()?
-        .take(0)?;
+        .take_serde(0)?;
     Ok(rows_into_pairs(rows))
 }
 
@@ -652,7 +653,7 @@ pub(crate) async fn durable_ancestors(
             .query(format!("SELECT in AS refno, anc FROM {targets};"))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         out.extend(rows_into_pairs(rows));
     }
     let found: BTreeSet<i64> = out.iter().map(|(source, _)| *source).collect();
@@ -673,7 +674,7 @@ pub(crate) async fn durable_ancestors(
             ))
             .await?
             .check()?
-            .take(0)?;
+            .take_serde(0)?;
         let mut seen = BTreeSet::new();
         out.extend(
             rows_into_pairs(rows)
