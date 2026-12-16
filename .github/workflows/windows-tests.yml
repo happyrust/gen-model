@@ -4,8 +4,8 @@ name: Windows tests
 #
 # 本仓的自研依赖是 **path 依赖**，指向仓库外的兄弟目录（Cargo.toml：
 # `../vendor/e3d-io`、`../vendor/e3d-attlib`、`../vendor/e3d-model`、
-# `../vendor/plant-mbd/crates/plant-mbd`，以及 aios_core 的 [patch] →
-# `../vendor/old-aios-core`）。path 依赖不能放 workspace 目录内——cargo 会把
+# `../vendor/plant-mbd/crates/plant-mbd`）。另按锁定的 git rev 检出 aios_core 资源。
+# path 依赖不能放 workspace 目录内——cargo 会把
 # 树内 path 依赖强制收编成本 workspace 成员（exclude 拦不住），vendor 仓自己的
 # workspace 继承会错位。e3d-io 自己又 path 依赖 `../e3d-attlib`，
 # 所以它们只能以「并排放在 vendor/ 下」的目录形状存在——git 依赖救不了。
@@ -23,7 +23,7 @@ name: Windows tests
 #     vendor/old-aios-core  ← happyrust/old-aios-core
 #     target/               ← CARGO_TARGET_DIR（缓存键照旧叫 target）
 #
-# vendor 仓是私有仓。`GITHUB_TOKEN` 只能读本仓，拿去拉 happyrust/e3d-io 等会在
+# 部分 vendor 仓是私有仓。`GITHUB_TOKEN` 只能读本仓，拿去拉 happyrust/e3d-io 等会在
 # 「Determining the default branch」得到 404 Not Found。检出用仓库 secret
 # `GH_PAT`（与 linux 打包同一把、对 happyrust/* 有读权限的 PAT）。
 # 跑之前的硬前提：**五个 vendor 仓的默认分支必须
@@ -57,7 +57,7 @@ env:
   # runner below its paging/commit-memory limit (the repository default is 8x8).
   CARGO_BUILD_JOBS: "2"
   RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
-  RUST_TOOLCHAIN: nightly-2026-08-02
+  RUST_TOOLCHAIN: nightly-2026-11-13
   # SurrealDB mem:// 在 debug 未优化构建下递归求值栈帧较大，Rust 默认 2 MiB
   # 测试线程栈会触发 STATUS_STACK_OVERFLOW；16 MiB 兼顾防溢出与 Windows 提交内存上限。
   RUST_MIN_STACK: "16777216"
@@ -102,7 +102,7 @@ jobs:
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
-            throw 'secret GH_PAT 未设置：e3d-io / e3d-attlib / e3d-model / plant-mbd / old-aios-core 都是私有仓，GITHUB_TOKEN 读不到'
+            throw 'secret GH_PAT 未设置：e3d-io / e3d-attlib / e3d-model / plant-mbd / e3d-draft 需要私有仓读取权限，GITHUB_TOKEN 读不到'
           }
 
       # ../vendor 兄弟仓：形状必须与本地 old/vendor 一致（见文件头说明）。
@@ -130,11 +130,16 @@ jobs:
           repository: happyrust/plant-mbd
           token: ${{ secrets.GH_PAT }}
           path: vendor/plant-mbd
+      - name: Verify SurrealDB and resolve the locked Core revision
+        id: database
+        shell: pwsh
+        run: python scripts/ci_surrealdb.py >> $env:GITHUB_OUTPUT
       - name: Check out vendor/old-aios-core
         uses: actions/checkout@v6
         with:
           repository: happyrust/old-aios-core
-          token: ${{ secrets.GH_PAT }}
+          ref: ${{ steps.database.outputs.core_rev }}
+          persist-credentials: false
           path: vendor/old-aios-core
       - name: Check out vendor/e3d-draft
         uses: actions/checkout@v6
@@ -394,6 +399,9 @@ jobs:
           --features project_hd
           -- --test-threads=1
 
+      - name: Test SurrealDB 4 value and record conversions
+        run: cargo test --locked -p aios-surreal-compat --lib
+
       # 单测层总闸（增量单测总纲 §3 的 CI 特性口径）：纯函数、源码契约与
       # 进程内 kv-mem 三层，U1–U13 全组。#[ignore] 的 live 用例照常跳过。
       - name: Run the unit-test layer (cargo test --lib)
@@ -487,7 +495,7 @@ jobs:
         shell: pwsh
         run: |
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
-            throw 'secret GH_PAT 未设置：e3d-io / e3d-attlib / e3d-model / plant-mbd / old-aios-core 都是私有仓，GITHUB_TOKEN 读不到'
+            throw 'secret GH_PAT 未设置：e3d-io / e3d-attlib / e3d-model / plant-mbd / e3d-draft 需要私有仓读取权限，GITHUB_TOKEN 读不到'
           }
 
       - name: Check out vendor/e3d-io
@@ -514,11 +522,16 @@ jobs:
           repository: happyrust/plant-mbd
           token: ${{ secrets.GH_PAT }}
           path: vendor/plant-mbd
+      - name: Verify SurrealDB and resolve the locked Core revision
+        id: database
+        shell: pwsh
+        run: python scripts/ci_surrealdb.py >> $env:GITHUB_OUTPUT
       - name: Check out vendor/old-aios-core
         uses: actions/checkout@v6
         with:
           repository: happyrust/old-aios-core
-          token: ${{ secrets.GH_PAT }}
+          ref: ${{ steps.database.outputs.core_rev }}
+          persist-credentials: false
           path: vendor/old-aios-core
       - name: Check out vendor/e3d-draft
         uses: actions/checkout@v6
@@ -776,6 +789,13 @@ jobs:
         run: |
           cargo test --locked --manifest-path gen-model\tools\deploy-dash\Cargo.toml --workspace
           if ($LASTEXITCODE -ne 0) { throw "deploy-dash cargo test failed ($LASTEXITCODE)" }
+
+      - name: Check SurrealKV safeguards and local package scripts offline
+        shell: pwsh
+        working-directory: gen-model
+        run: |
+          ./scripts/tests/Run-Surreal4Tests.ps1
+          ./scripts/tests/Test-LocalSurreal4Package.ps1
 
       - name: Run stack tests and PowerShell syntax checks
         shell: pwsh

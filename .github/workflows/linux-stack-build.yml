@@ -2,7 +2,7 @@ name: Linux stack build
 
 # 编译 Ubuntu 离线安装包所需的 Linux 程序（aios-database 0.1.56 与 deploy-dash-agent），
 # 并同时在 Ubuntu 24.04 与 Windows 上跑编译与单测门禁。
-# 只上传构建产物 artifact，绝不触碰 123.57.182.243 上的生产服务。
+# 只上传构建制品，不自动部署。
 
 on:
   push:
@@ -32,6 +32,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "16777216"
   VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
   PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
 
@@ -40,7 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      RUST_NIGHTLY: nightly-2026-08-02
+      RUST_NIGHTLY: nightly-2026-11-13
       PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
 
     steps:
@@ -49,18 +50,31 @@ jobs:
         with:
           path: gen-model
 
+      - name: Verify SurrealDB and resolve the locked Core revision
+        id: database
+        working-directory: gen-model
+        run: python3 scripts/ci_surrealdb.py >> "$GITHUB_OUTPUT"
+
+      - name: Check out vendor/old-aios-core
+        uses: actions/checkout@v4
+        with:
+          repository: happyrust/old-aios-core
+          ref: ${{ steps.database.outputs.core_rev }}
+          persist-credentials: false
+          path: vendor/old-aios-core
+
       - name: Checkout vendor path dependencies
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           set -euo pipefail
           if [ -z "${GH_PAT}" ]; then
-            echo "secret GH_PAT 未设置：e3d-model / e3d-io / e3d-attlib / plant-mbd / old-aios-core 都是私有仓" >&2
+            echo "secret GH_PAT 未设置：e3d-model / e3d-io / e3d-attlib / plant-mbd / e3d-draft 需要私有仓读取权限" >&2
             exit 1
           fi
           git config --global url."https://x-access-token:${GH_PAT}@github.com/happyrust/".insteadOf "https://github.com/happyrust/"
           mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
+          for repo in e3d-model e3d-io e3d-attlib plant-mbd e3d-draft; do
             git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
               "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
             echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short=12 HEAD)"
@@ -323,7 +337,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       CARGO_BUILD_JOBS: "2"
       RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
-      RUST_TOOLCHAIN: nightly-2026-08-02
+      RUST_TOOLCHAIN: nightly-2026-11-13
       PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
       PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
       AIOS_E3D_TEMPLATE_DIR: ${{ github.workspace }}\gen-model\tests\fixtures\e3d-templates
@@ -356,10 +370,16 @@ jobs:
           repository: happyrust/plant-mbd
           token: ${{ secrets.GH_PAT }}
           path: vendor/plant-mbd
-      - uses: actions/checkout@v6
+      - name: Verify SurrealDB and resolve the locked Core revision
+        id: database
+        shell: pwsh
+        run: python scripts/ci_surrealdb.py >> $env:GITHUB_OUTPUT
+      - name: Check out vendor/old-aios-core
+        uses: actions/checkout@v6
         with:
           repository: happyrust/old-aios-core
-          token: ${{ secrets.GH_PAT }}
+          ref: ${{ steps.database.outputs.core_rev }}
+          persist-credentials: false
           path: vendor/old-aios-core
       - uses: actions/checkout@v6
         with:

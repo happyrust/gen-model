@@ -33,6 +33,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      - name: Require the production SurrealDB fork before release
+        run: python scripts/ci_surrealdb.py --legacy-release
+
       - name: Install Rust nightly
         shell: pwsh
         run: |
