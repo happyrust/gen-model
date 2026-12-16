@@ -2,11 +2,8 @@
 //! 都在同一事务内把它 +1。与 `spatial_epoch:current` 分开：后者是空间树快照的指纹，成员边与 pe 行
 //! 变化不改树应有内容，混用会让每次元素落库都作废树快照、触发不必要的重建。
 
-const ROOM_MEMBER_EPOCH_ID: &str = "room_member_epoch:current";
-
-pub(crate) fn render_room_member_epoch_bump() -> String {
-    format!("UPSERT {ROOM_MEMBER_EPOCH_ID} SET value = (value?:0) + 1, updated_at = time::now();")
-}
+use crate::store_ops::member_epoch::ROOM_MEMBER_EPOCH_ID;
+pub(crate) use crate::store_ops::member_epoch::render_room_member_epoch_bump;
 
 #[derive(serde::Deserialize)]
 struct EpochRow {

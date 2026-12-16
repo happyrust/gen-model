@@ -449,7 +449,7 @@ pub fn render_item_transactions_with_limits(
     // 成员的 pe.deleted / pe.noun 与 pe_owner 决定房间构件数：每笔事务在 COMMIT 前带一次房间归属版本号 +1，
     // 与数据同事务作废构件数缓存。执行口的写行估算（`statement_check::estimate_write_rows`）把这条 UPSERT 算作
     // 一行，所以它的一行与字节都预先从上限里扣出。
-    let bump = crate::spatial::member_epoch::render_room_member_epoch_bump();
+    let bump = super::member_epoch::render_room_member_epoch_bump();
     let inner = DataTxLimits {
         max_bytes: limits.max_bytes.saturating_sub(bump.len() + 1),
         max_write_rows: limits.max_write_rows.saturating_sub(1),
