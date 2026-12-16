@@ -206,6 +206,7 @@ mod tests {
     async fn a_root_snapshot_folds_rows_and_the_diff_names_the_moved_member() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("test").use_db("unit_geometry_snapshot").await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let root: RefnoEnum = "24384_23257".into();
         let packed = root.refno().0;
         db.query(format!(

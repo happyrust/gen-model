@@ -1842,6 +1842,7 @@ mod tests {
         crate::store_ops::parse_error::with_ledger_locked(async {
             let db = surrealdb::engine::any::connect("mem://").await.unwrap();
             db.use_ns("cata").use_db("uncached").await.unwrap();
+            crate::store_ops::embedded_surql::define_test_tables(&db).await;
             let project = format!("Q5Uncached{}", std::process::id());
             let mut option = DbOption::default();
             option.project_path = String::new();

@@ -417,7 +417,7 @@ pub async fn list_delete_records_with(
 }
 
 /// `datacenter_version:{refno}` 的 `status`：有行 → `Some(status)`（`status` 字段缺 → `Some(None)`），
-/// 没行 → 键不在。显式 record id 点查、`record::exists` 过滤，表还不存在的新库也稳定回空。
+/// 没行 → 键不在。显式 record id 点查、`record::exists` 过滤，已初始化的新库没有版本行时回空。
 async fn published_status_of(
     db: &Surreal<Any>,
     refnos: impl Iterator<Item = RefU64>,
@@ -765,11 +765,17 @@ mod tests {
         );
     }
 
-    async fn seeded() -> Surreal<Any> {
+    async fn database(name: &str) -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete").use_db("reader").await.expect("use db");
+        db.use_ns("dc_delete").use_db(name).await.expect("use db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
             .await.expect("schema transport").check().expect("schema");
+        db
+    }
+
+    async fn seeded() -> Surreal<Any> {
+        let db = database("reader").await;
         let rows = [
             (3u64, "/A-OLD", "BRAN", Some(refu(5)), 12u32, "renamed"),
             (3, "/A-MID", "BRAN", Some(refu(5)), 14, "renamed"),
@@ -794,7 +800,7 @@ mod tests {
         db
     }
 
-    /// `datacenter_version` 表还不存在时稳定为 `false`，有行之后只对那个 refno 翻真、带 `status`。
+    /// `datacenter_version` 表为空时稳定为 `false`，有行之后只对那个 refno 翻真、带 `status`。
     /// 全程一条写语句都没有落在 `datacenter_delete` 上（只读读者）。
     #[tokio::test(flavor = "multi_thread")]
     async fn lists_pages_filters_and_the_published_flag() {
@@ -820,7 +826,7 @@ mod tests {
         assert_eq!(first.reason, "renamed");
         assert!(
             all.items.iter().all(|row| !row.published),
-            "datacenter_version 表还不存在：没人提资过，一行都不算 published"
+            "datacenter_version 表为空，没人提资过，一行都不算 published"
         );
         let orphan = &all.items[1];
         assert_eq!(orphan.zone_refno, None, "链断的 zone_refno 是 NONE → null");
@@ -924,10 +930,7 @@ mod tests {
     /// 时间界按真实时刻比、不按文本比；`[from, to)` 半开；带了时间界时 `sesno_time` 为空的行不出，
     #[tokio::test(flavor = "multi_thread")]
     async fn time_bounds_compare_instants_not_text() {
-        let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete").use_db("time").await.expect("use db");
-        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
-            .await.expect("schema transport").check().expect("schema");
+        let db = database("time").await;
         let rows = [
             (1u64, "/T-A", 10u32, Some("2026-09-22T10:00:00+08:00")),
             (2, "/T-B", 11, Some("2026-09-22T09:00:00+00:00")),
@@ -985,10 +988,7 @@ mod tests {
     /// 墓碑行仍给出删前的名字与归属；`zone_refno` 为空的行进「未归属区域」，按 `zone_unassigned` 分页取得回；
     #[tokio::test(flavor = "multi_thread")]
     async fn tree_counts_by_site_and_zone() {
-        let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete").use_db("tree").await.expect("use db");
-        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
-            .await.expect("schema transport").check().expect("schema");
+        let db = database("tree").await;
         let pe = format!(
             "CREATE {s2} SET noun = 'SITE', name = '/1PTU-PIPE';\n\
              CREATE {z5} SET noun = 'ZONE', name = '/1PTU-PIPE-Z1', owner = {s2};\n\
@@ -1106,23 +1106,19 @@ mod tests {
             vec!["/B-1", "/B-2"],
             "墓碑 ZONE 照样按 zone_refno 展开到单元"
         );
-        let fresh = connect("mem://").await.expect("mem boots");
-        fresh.use_ns("dc_delete").use_db("fresh").await.expect("use db");
+        let fresh = database("fresh").await;
         let empty = delete_record_tree(&fresh, &DeleteRecordFilter::default()).await.expect("tree on a fresh db");
         assert_eq!(
             empty,
             DeleteRecordTree { total: 0, unassigned: 0, superseded: 0, unassigned_superseded: 0, sites: Vec::new(), },
-            "表还不存在的新库稳定回空树"
+            "已初始化、没有删除记录的新库稳定回空树"
         );
     }
 
     /// 是筛过之后的数；树的各级数出已被接替的行。全程不写 `datacenter_delete`。
     #[tokio::test(flavor = "multi_thread")]
     async fn superseded_records_are_flagged_filtered_and_counted() {
-        let db = connect("mem://").await.expect("mem boots");
-        db.use_ns("dc_delete").use_db("superseded").await.expect("use db");
-        db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
-            .await.expect("schema transport").check().expect("schema");
+        let db = database("superseded").await;
         let pe = "CREATE pe:7997_5 SET noun = 'ZONE', name = '/Z', dbnum = 7997;\n\
                   CREATE pe:7997_30 SET noun = 'BRAN', name = '/A-1', dbnum = 7997, owner = pe:7997_5;\n\
                   CREATE pe:7997_4 SET noun = 'BRAN', name = '/B-1-OLD', dbnum = 7997;\n\

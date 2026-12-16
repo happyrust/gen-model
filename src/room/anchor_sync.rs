@@ -425,6 +425,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem boots");
         db.use_ns("test").use_db("room_anchor_sync").await.expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let room = RefnoEnum::from("24381_100");
         let panel_a = RefnoEnum::from("24381_101");
         let panel_b = RefnoEnum::from("24381_102");
@@ -509,6 +510,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://")
             .await.expect("mem boots");
         db.use_ns("test").use_db("room_anchor_prune_relate").await.expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         let room_a = RefnoEnum::from("24381_200");
         let panel_a = RefnoEnum::from("24381_201");
         let room_b = RefnoEnum::from("24381_210");
@@ -610,6 +612,7 @@ mod tests {
             .use_db("room_anchor_retry_converge")
             .await
             .expect("select db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
 
         let room_a = RefnoEnum::from("24381_300");
         let panel_a = RefnoEnum::from("24381_301");
@@ -681,6 +684,7 @@ mod tests {
             .use_db("room_anchor_retry_fresh")
             .await
             .expect("select fresh db");
+        crate::store_ops::embedded_surql::define_test_tables(&fresh_db).await;
         sync_room_anchors_with_hierarchy_on(&fresh_db, &model_v2, RoomHierarchy::Hd)
             .await
             .expect("fresh sync v2");
@@ -1012,10 +1016,12 @@ mod tests {
             BTreeSet<(String, String, Option<String>)>,
             Vec<(String, Option<String>, Option<f32>, Option<f32>)>,
         ) {
+            use aios_surreal_compat::{Thing, record_id_raw};
+
             #[derive(serde::Deserialize)]
             struct Rel {
-                i: String,
-                o: String,
+                i: Thing,
+                o: Thing,
                 room_num: Option<String>,
             }
             #[derive(serde::Deserialize)]
@@ -1027,8 +1033,8 @@ mod tests {
             }
             let mut resp = db
                 .query(
-                    "SELECT <string>in AS i, <string>out AS o, room_num FROM room_relate; \
-                     SELECT <string>in AS i, <string>out AS o, room_num FROM room_panel_relate; \
+                    "SELECT in AS i, out AS o, room_num FROM room_relate; \
+                     SELECT in AS i, out AS o, room_num FROM room_panel_relate; \
                      SELECT id, room_num, min_z, max_z FROM room_panel_anchor ORDER BY id;",
                 )
                 .await
@@ -1038,9 +1044,10 @@ mod tests {
             let room_rels: Vec<Rel> = resp.take_serde(0).unwrap();
             let panel_rels: Vec<Rel> = resp.take_serde(1).unwrap();
             let anchors: Vec<Anchor> = resp.take_serde(2).unwrap();
+            let edge = |r: Rel| (record_id_raw(&r.i), record_id_raw(&r.o), r.room_num);
             (
-                room_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
-                panel_rels.into_iter().map(|r| (r.i, r.o, r.room_num)).collect(),
+                room_rels.into_iter().map(edge).collect(),
+                panel_rels.into_iter().map(edge).collect(),
                 anchors
                     .into_iter()
                     .map(|a| (aios_surreal_compat::record_key_raw(&a.id.key), a.room_num, a.min_z, a.max_z))

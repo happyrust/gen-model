@@ -1555,6 +1555,7 @@ mod tests {
             .use_db(name)
             .await
             .expect("fixture ns/db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 

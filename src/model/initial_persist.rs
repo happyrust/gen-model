@@ -275,6 +275,7 @@ mod tests {
     async fn database(label: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("model_initial_persist").use_db(label).await.unwrap();
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 

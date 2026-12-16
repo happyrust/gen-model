@@ -34,6 +34,7 @@ fn bench_enabled() -> bool {
 async fn scratch_db(name: &str) -> Surreal<Any> {
     let db = connect("mem://").await.unwrap();
     db.use_ns("bench").use_db(name).await.unwrap();
+    crate::store_ops::embedded_surql::define_test_tables(&db).await;
     db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL).await.unwrap().check().unwrap();
     db
 }

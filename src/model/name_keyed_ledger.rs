@@ -148,6 +148,7 @@ mod tests {
     pub(crate) async fn mem(db_name: &str) -> Surreal<Any> {
         let db = connect("mem://").await.expect("mem boots");
         db.use_ns("name_keyed").use_db(db_name).await.expect("use db");
+        crate::store_ops::embedded_surql::define_test_tables(&db).await;
         db
     }
 
