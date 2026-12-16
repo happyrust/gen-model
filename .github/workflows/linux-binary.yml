@@ -39,7 +39,7 @@ env:
   # .cargo/config.toml 把 target-dir 指到仓库外（../target）；CI 里收回工作区内，
   # 缓存与打包路径才能对上。环境变量优先级高于 config 文件。
   CARGO_TARGET_DIR: target
-  RUST_TOOLCHAIN: nightly-2026-08-02
+  RUST_TOOLCHAIN: nightly-2026-11-13
   PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
   # 默认跟各仓主线：推 publish 之前，五个 vendor 仓的 main 与 plant-ui 的 master
   # 必须已经推到 GitHub，并且能编过被推的这个提交。
@@ -118,6 +118,9 @@ jobs:
           echo "PROTOC=/tmp/protoc/bin/protoc" >> "$GITHUB_ENV"
           /tmp/protoc/bin/protoc --version
 
+      - name: Install verified Forge v0.2.0
+        uses: ./gen-model/.github/actions/setup-forge
+
       - name: Install Rust nightly (pinned)
         run: |
           set -euo pipefail
@@ -137,9 +140,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             gen-model/target
-          key: cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
           restore-keys: |
-            cargo-linux-release-
+            forge-020-s11001-n20261113-cargo-linux-release-
 
       - name: Build release binary
         working-directory: gen-model
@@ -151,14 +154,9 @@ jobs:
           RUSTFLAGS: "-Z threads=8 --cfg rustix_use_libc"
         run: |
           set -euo pipefail
-          cached_version="$(target/release/aios-database version 2>&1 | head -1 || true)"
-          if [[ "$cached_version" == *"g86f8c7a1b"* || "$cached_version" == *"ge4ca50df0"* ]]; then
-            echo "复用上一轮已成功构建并保存的 refactor 二进制：$cached_version"
-          else
-            cargo build --release -p aios-server --bin aios-database \
-              --no-default-features \
-              --features project_hd,http_api
-          fi
+          forge +nightly-2026-11-13 build --release --locked -p aios-server --bin aios-database \
+            --no-default-features \
+            --features project_hd,http_api
 
       # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存（写也算额度与时长）。
       - name: Save cargo cache
@@ -169,7 +167,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             gen-model/target
-          key: cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-linux-release-${{ hashFiles('gen-model/Cargo.lock') }}
 
       - name: Package binary
         run: |
