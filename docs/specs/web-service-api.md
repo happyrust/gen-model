@@ -482,6 +482,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   在同库下一条数据批次排进来 / 扩窗到盖住它的 `end_sesno` 时，两行互指：失败行 `"superseded_by": "<task_id>"`，后继行
   `"supersedes": ["<task_id>", ...]`。只在服务端自己排出后继时写，不按时间猜；一条失败批次只被认领一次；
   `partial`（数据已应用、单元失败）不进链。两格缺席不序列化，老客户端不认也不坏。
+  失败行可能先于后继入队落盘。重启或注册表淘汰后，列表和详情会用归档内同项目、同库后继行的
+  `supersedes` 补回缺失的 `superseded_by`，即使后继不在当前页。后继尚未归档或已超出归档范围时，无法据此补回。
 - 单元的房间前后（2026-10-24）：`result.units[]` 每条可带 `rooms_before` / `rooms_after`，形状
   `[{"room_num":"R113","panel_refno":"24381_1204","members":2}]`——这根（根 + 子树全部构件）开工前 / **durable ACK + 房间重算之后**按
   房间 × 面板有几个构件被判在里面（读 `room_relate` 边，开工前那一份在落库事务删边之前拍；「后」那一份在任务等到 durable ACK、
