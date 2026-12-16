@@ -14,8 +14,11 @@ use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
 use aios_database::model::service::E3dModelService;
 use aios_database::room::audit::{AuditClass, AuditRow, audit_records};
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    aios_probes::run_with_store(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let mut dbnum = 7997u32;
     let mut out: Option<PathBuf> = None;
     let mut limit_roots: Option<usize> = None;
@@ -49,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
     let db_option = aios_core::get_db_option();
     aios_core::SUL_DB.connect("mem://").await?;
     aios_core::SUL_DB.use_ns(&db_option.surreal_ns).use_db(&db_option.project_name).await?;
-    aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
+    aios_database::runtime_exec::schema_install::init_schema_on(&aios_core::SUL_DB).await?;
 
     // 与 `bootstrap` 启动段同一步：装常驻房间模型，再记结局（生命周期由它从「未评估」改成 Ready / Degraded）。
     let init = aios_database::room::resident::rebuild_resident_model(aios_database::room::load::RoomLoadPolicy::Reuse).await;

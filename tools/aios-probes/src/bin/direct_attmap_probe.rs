@@ -14,6 +14,7 @@
 //! cargo run --release --bin direct_attmap_probe -- --dbnum 0            # 列水位行
 //! cargo run --release --bin direct_attmap_probe -- --dbnum 8000 --owner-climb --nouns EQUI,BRAN,GENSEC
 
+use aios_surreal_compat::TakeSerde;
 use aios_core::options::DbOption;
 use aios_core::types::NamedAttrValue;
 use aios_core::{NamedAttrMap, RefU64, RefnoEnum, SUL_DB};
@@ -347,7 +348,7 @@ async fn main() -> anyhow::Result<()> {
             args.dbnum, noun_filter, args.sample
         );
         let mut response = SUL_DB.query(sql).await?;
-        response.take(0)?
+        response.take_serde(0)?
     };
     anyhow::ensure!(!refnos.is_empty(), "采样为空：pe 里没有该 dbnum 的存活元素");
     println!("[probe] samples={}", refnos.len());

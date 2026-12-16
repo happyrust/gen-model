@@ -18,8 +18,11 @@ struct Args {
     file: PathBuf,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    aios_probes::run_with_store(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     anyhow::ensure!(args.file.is_file(), "数据库文件不存在: {}", args.file.display());
 

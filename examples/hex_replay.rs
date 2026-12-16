@@ -15,7 +15,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use aios_database::data_interface::db_hex_inspect::parse_transcript;
+use aios_db_hex::parse_transcript;
 use sha2::{Digest, Sha256};
 
 const USAGE: &str = "用法：hex_replay <抄回的文本文件 | -> [--out <字节输出文件>]";
