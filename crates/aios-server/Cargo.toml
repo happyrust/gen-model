@@ -51,7 +51,8 @@ plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
 rayon = { workspace = true }
 reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["preserve_order"] }
+aios-surreal-compat = { workspace = true }
 surrealdb = { workspace = true }
 tokio = { workspace = true }
 toml_edit = { version = "0.22", optional = true }

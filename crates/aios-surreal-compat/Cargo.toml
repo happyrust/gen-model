@@ -1,0 +1,21 @@
+# SurrealDB 4.x SDK 兼容层（评估分支 codex/surreal4-ams-compat 专用）。
+#
+# 2.1-fork 的 SDK 读写查询结果走 serde；4.x 改为 `SurrealValue`。gen-model 的行结构体、绑定参数、
+# 记录 ID 文本都按 2.1 语义写成，这里把差异收在一处，调用点只做机械替换。只依赖 surrealdb + serde，
+# 所以不依赖 aios_core 的 aios-increment 也能用。
+[package]
+name = "aios-surreal-compat"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+serde_json = { workspace = true }
+serde = { workspace = true }
+surrealdb = { workspace = true }
+
+[dev-dependencies]
+aios-workspace-hack = { path = "../aios-workspace-hack" }
+chrono = { workspace = true }
+surrealdb = { workspace = true, features = ["kv-mem"] }
+tokio = { workspace = true }

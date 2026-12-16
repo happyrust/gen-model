@@ -21,6 +21,7 @@ parry3d = { workspace = true }
 rvm-rs = { git = "https://github.com/happyrust/rvm-rs", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+aios-surreal-compat = { workspace = true }
 surrealdb = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
