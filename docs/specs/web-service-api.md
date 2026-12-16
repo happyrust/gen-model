@@ -2544,12 +2544,15 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 | `dbnums` | 逗号分隔 u32，限定库；给了它时答不出库号的条目一律剔除 |
 | `rooms` | 逗号分隔的**房间 refno**（`a/b` / `a_b`，2026-09-20）：只保留房间归属含**任一**所选房间的候选（横跨两间房的构件两边都算；材料表取的「主归属」不在这里用）。不在册的房间 → 400 `bad_request`（消息指去 `/spatial/rooms` 看清单）；房间体制此刻答不出来（本进程算不了房间 / 模型未就绪 / 非 hd·hh 构建）→ 422 `precondition`，`detail.reason = rooms_unavailable`、`detail.status` 同 §4.13.4 的 `status`。成员集怎么解见下文「房间归属」 |
 | `spec_values` | 逗号分隔的专业值整数（2026-09-20；0 = 其他）：只保留派生专业在其中的候选。专业怎么派生见下文「所属专业」 |
+| `dedup_refno` | 默认 `false`，按索引条目返回。设为 `true` 时，`nearby` 和 `nearby/refnos` 按构件计数，同一 Refno 保留满足筛选条件且距离最近的盒，再排序、分组、分页或截断。筛选选项按构件计，`candidate_count` 仍表示原始候选条数。房间树始终按构件去重 |
 | `page` / `per_page` | `page` 从 1 起；`per_page` 默认 500、夹在 `1..=1000`（超出钳位，不报错） |
 | `source_mode` | `aabb`（默认：源 = 目标含子树的并集盒）\| `bran_centerline`（源 = 这条 BRAN 的真实中心线走廊，见 §4.13.1）；大小写不敏感；只能与 `refno` 搭配，与 `x,y,z` 同给 400 |
 
 - **中心**：点模式 `center.source = "position"`。refno 模式先在 `ModelMemoryStore` 里并「来源是目标或祖先链含目标、`mesh_id`
   非空、盒可用」的记录（与 `/api/v1/query` 的 `model.spatial.bounds` subtree 口径逐字相同），投影里没有再看树上该 refno 自己的
-  条目（`AccelerationTree::entries_of`，只读、不触发索引重建），两处都没有 → **404 `not_found`**（消息「…还没生成过模型」；
+  条目（`AccelerationTree::entries_of`，只读、不触发索引重建），仍无盒的在册房间使用常驻面板的并集。
+  其他无盒节点（如重启后的 BRAN、PIPE）在锁外按 `/model/records` 的读源取子树中有效几何的并集，按构件 Refno 排除自身子树。
+  所有来源均无可用几何才返回 **404 `not_found`**（消息「…还没生成过模型」；
   客户端提示先显示该构件，接口内**不**隐式 `ensure`——把生成塞进查询会让一次 GET 挂 120 s，计划 §5-3 按 (a)）。
   解出来的是目标含子树的并集盒，`center.source = "refno_aabb_center"`。
 - **距离口径**（与前端本地扫描 `aabbMinDistanceToPoint` 同口径，两条纯函数有单测钉住）：点模式是候选盒到点的最小表面距离
@@ -2847,17 +2850,22 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 #### 4.13.5 `GET /api/v1/spatial/nearby/tree` — 同参的一次查询折成房间层级树（2026-09-20）
 
 出处：plant3d-web ADR 0068 / `docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2；实现
-`fast_model::spatial_tree_view::assemble_tree` + `spatial_query::nearby_tree` + `handlers::spatial_nearby_tree`。抽屉选了房间之后结果区不再
-平铺分组、改画这棵树；模型树 ROOM 标签页浏览一间房走 §4.13.6 的同一棵。
+`fast_model::spatial_tree_view::assemble_tree` + `spatial_query::nearby_tree` + `handlers::spatial_nearby_tree`。查看范围和查看周边物项默认展示这棵树；模型树 ROOM 标签页浏览一间房走 §4.13.6 的同一棵。
 
 参数与 `nearby` **完全相同**（`refno | x,y,z`、`radius`、`shape`、`source_mode`、`nouns`、`keyword`、`include_self`、`include_negative`、
 `dbnums`、`rooms`、`spec_values`），过滤链也相同（`include_self → 负实体 → dbnums → rooms → nouns → spec_values → keyword`），三处不同：
 
-- **`rooms=` 必填**：树以所选房间为根，没给 → 400 `bad_request`「nearby/tree 需要 rooms=」。不按房间过滤请用 `nearby`——没选房间的命中
-  要对全部候选反查归属才有根可挂，那是另一笔账（ADR 0067 Q7 不给房间 facet 的同一理由），先不给。
+- **`rooms=` 可选**。省略时，按范围内构件的房间归属自动分组，只返回命中的房间。没有归属的构件保留在
+  `refno = "unassigned"` 的「未归属房间」分组，不计入房间数。是否命中取决于构件的距离和归属，不单独测试房间几何。
+  如果房间服务不可用，全部命中仍可从未归属分组查看，`room_status.source = "unavailable"`，`warnings` 提示原因。
+  显式传入房间时，只保留属于任一所选房间的构件，所选房间即使没有命中也返回空节点。
 - **不分页、按 refno 去重**：`sort` / `page` / `per_page` 收下不生效；空间树里同一 refno 的多条条目在这里只算一条（距离取最近）。
 - 另两个可选参数只在叶子超上限后用：`unit=<单元 refno>`（`a/b` / `a_b`）/ `other_noun=<NOUN>`——只把这一组的叶子内联进来，树骨架照常给；
-  两个同时给 400。
+  这两项以及 §4.13.5 下述明细批次参数互斥，同时指定返回 400。
+- 场景过滤需要全树明细时可指定 `leaf_page=1`。首批从 1 开始，非法值返回 400。小树仍一次返回全部明细。
+  超过上限时，每批保留完整树结构和相同计数，返回 `leaf_pages`（总批数） 和 `inlined = "leaf_page:N"`。按单元 Refno 或其他构件类型整组分批，
+  同一组的所有房间、专业、构件及直管只在同一批带明细。单组超过上限时独占一批。超出总批数的请求只返回结构和计数。
+  未指定批次时原有响应不变。跨批读取如遇模型版本变化，客户端应重新查询。
 
 ```json
 { "center": { "x": 1.0, "y": 2.0, "z": 3.0, "source": "refno_aabb_center" }, "radius": 3000, "shape": "sphere",
@@ -2893,14 +2901,14 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   换代整体清空，锁只罩查表 / 写回不罩记录读）。`units[].name` 是单元的 `NAME`（爬链时顺手拿到，不另读），没有为 `null`；叶子**不带名字**。
 - **计数**：所有 `count` 都是该节点下按 refno 去重的构件数；`total_count` 是全树去重数。**横跨多间所选房间的构件在每间房下都出现**
   （任一归属，ADR 0067 Q2 的同一口径），只在 `total_count` 里算一次，叶子上带 `shared_rooms`（所属的所选房间数，≥ 2 才出现），
-  所以 `Σ rooms[].count ≥ total_count`。构件属于哪几间房来自 `rooms=` 解算时的 `面板 → 构件` 边（读透形态现算；落盘形态读
+  所以 `Σ rooms[].count ≥ total_count`。构件属于哪几间房来自本次查询的 `面板 → 构件` 边（读透形态现算；落盘形态读
   `room_relate` 的 `in`）——`RoomScope::member_rooms`，`nearby` 的响应一字不变。
 - **叶子**：`leaf_count` 是叶子放置数（跨房构件每间房各算一次）；≤ `leaf_cap`（5000）时全部 `elements` 内联、`leaves_inline = true`；
   超过就整体省略（所有 `elements` 键不出现）、`leaves_inline = false`，客户端按 `unit=` / `other_noun=` 再取一组——那一次响应里只有
   被点到的单元 / noun 组带 `elements`，`inlined` 字段说明是哪一组（`unit:24381_1200` / `other_noun:PANE`），`leaves_inline` 仍为 `false`。
-- 与 `nearby` / `nearby/refnos` 的关系：同参数下 `total_count` = `nearby/refnos` 的 `refnos` 去重数；`room_status` / `warnings` 同一份；
-  不再重复给 `filter_options` / `spec_groups` / `groups`。
-- 错误：`rooms=` 缺失 400；不在册房间 400；房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
+- 与 `nearby` / `nearby/refnos` 的关系：同参数下 `total_count` = `nearby/refnos` 的 `refnos` 去重数；显式选房时 `room_status` / `warnings` 同一份。
+  自动归房时，`room_status.rooms` 只列命中的真实房间，`matched` 为去重构件总数，含未归属构件。树响应不重复给 `filter_options` / `spec_groups` / `groups`。
+- 错误：显式选房时，不在册房间 400，房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
   （404 / 503 / 422 `identity_mismatch`）。
 
 **`tubes=1`——BRAN 单元下列出直段（2026-09-22；plant3d-web 方案 B，ADR 0068 追记 ②；计划
@@ -2990,7 +2998,7 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   模块文档把「隐式管身不进空间树」的出处写成 ADR-072（那条 ADR 讲的是发布阶段退役与写入标记），应指向本节 §4.13「覆盖面」（计划 2026-09-13 §5-5）；
   `mod.rs` 的只读 GET 钉 2026-10-22 补上这条。
 
-错误一览（十条路由）：400 `bad_request`（参数；`nearby/branches` 还包括源不是 BRAN、或带了它不接受的过滤格）、404 `not_found`（refno 模式中心在投影与树里都没有盒；中心线模式 `branch_query`
+错误一览（十条路由）：400 `bad_request`（参数；`nearby/branches` 还包括源不是 BRAN、或带了它不接受的过滤格）、404 `not_found`（refno 模式中心在投影、空间树、在册面板及可读模型记录中均无有效盒；中心线模式 `branch_query`
 找不到这条 refno）、422 `precondition`（中心线模式源不是 BRAN / 路由容器，或一段都拼不出）、422 `identity_mismatch`（§3）、
 503 `spatial_not_ready`（上文，唯一带 `Retry-After` 与非空 `detail` 的一档；`centerline` 不碰树、没有这一档）；其余暂时故障
 （`DirectTreeService` 取不到、MBD 服务不可用等）按 §3 统一信封 500。

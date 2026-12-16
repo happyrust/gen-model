@@ -316,6 +316,7 @@ impl ClearanceParams {
             sort: SortBy::Distance,
             include_self: true,
             include_negative: true,
+            dedup_refno: false,
             dbnums: None,
             // 净距不按房间 / 专业收窄候选（ADR 0067 的两格只给抽屉的范围 / 距离查询）。
             rooms: None,

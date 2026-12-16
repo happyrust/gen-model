@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use aios_core::{RefU64, RefnoEnum};
 use serde::Serialize;
+use surrealdb::{Surreal, engine::any::Any};
 
 use crate::room::model::MemoryRoomCalculator;
 use crate::room::resident::{self, ResidentLifecycle, ResidentRoomModel};
@@ -472,9 +473,36 @@ pub(crate) fn panel_member_rows_sql(panel_keys: &[String], with_noun: bool) -> S
     format!("RETURN array::flatten([{per_panel}]);")
 }
 
+#[derive(serde::Deserialize)]
+struct MembershipRow {
+    panel: String,
+    member: String,
+}
+
+/// 两种图遍历共用同一份在册面板映射。历史面板、重复边和共用墙都不能改变房间下标。
+fn index_memberships(
+    rooms_of: &mut HashMap<RefU64, Vec<usize>>,
+    panels: &PanelRooms,
+    rows: Vec<MembershipRow>,
+) {
+    for row in rows {
+        let Some(member) = parse_record_id(&row.member) else {
+            continue;
+        };
+        let Some(indices) =
+            parse_record_id(&row.panel).and_then(|panel| panels.get(&RefnoEnum::from(panel)))
+        else {
+            continue;
+        };
+        for index in indices {
+            push_room_index(rooms_of, member, *index);
+        }
+    }
+}
+
 /// 摄入 / 落盘形态：`room_relate` 边里 `in ∈ 所选面板` 的 `out`，连同 `in` 一起取，好知道每个成员挂在哪几间房下。
 /// 取数语句（含「滤掉已删构件」「走图遍历」两条口径）在 [`panel_member_rows_sql`]。
-async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members> {
+async fn resolve_members_durable(db: &Surreal<Any>, panels: &PanelRooms) -> anyhow::Result<Members> {
     if panels.is_empty() {
         return Ok(Members {
             set: HashSet::new(),
@@ -488,34 +516,44 @@ async fn resolve_members_durable(panels: &PanelRooms) -> anyhow::Result<Members>
         .collect::<Vec<_>>();
     keys.sort();
     let sql = panel_member_rows_sql(&keys, false);
-    #[derive(serde::Deserialize)]
-    struct Row {
-        panel: String,
-        member: String,
-    }
-    let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-    let rows: Vec<Row> = response.take(0)?;
-    let mut set = HashSet::new();
+    let mut response = db.query(sql).await?.check()?;
     let mut rooms_of = HashMap::new();
-    for row in &rows {
-        let Some(member) = parse_record_id(&row.member) else {
-            continue;
-        };
-        set.insert(member);
-        let Some(room_indices) =
-            parse_record_id(&row.panel).and_then(|panel| panels.get(&RefnoEnum::from(panel)))
-        else {
-            continue;
-        };
-        for room_index in room_indices {
-            push_room_index(&mut rooms_of, member, *room_index);
-        }
-    }
+    index_memberships(&mut rooms_of, panels, response.take(0)?);
     Ok(Members {
-        set,
+        set: rooms_of.keys().copied().collect(),
         rooms_of,
         unresolved: 0,
     })
+}
+
+/// 自动归房的小范围查询只沿候选构件的入边找面板。限制单次语句大小和往返次数，
+/// 大范围仍按面板读一遍，避免对多达 20 万个候选逐批反查。
+const MEMBER_BATCH: usize = 1024;
+const MEMBER_LOOKUP_LIMIT: usize = 16 * MEMBER_BATCH;
+
+async fn candidate_rooms(
+    db: &Surreal<Any>,
+    panels: &PanelRooms,
+    candidates: &[RefU64],
+) -> anyhow::Result<HashMap<RefU64, Vec<usize>>> {
+    let mut rooms_of = HashMap::new();
+    if panels.is_empty() {
+        return Ok(rooms_of);
+    }
+    for batch in candidates.chunks(MEMBER_BATCH) {
+        let keys = batch
+            .iter()
+            .map(|refno| RefnoEnum::from(*refno).to_pe_key())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT record::id(in) AS panel, record::id(out) AS member \
+             FROM array::flatten(([{keys}])<-room_relate) WHERE out.deleted != true;"
+        );
+        let mut response = db.query(sql).await?.check()?;
+        index_memberships(&mut rooms_of, panels, response.take(0)?);
+    }
+    Ok(rooms_of)
 }
 
 /// 候选所在库的房间边是否都对齐到当前代（`e3d.room.lookup` 的第 2 层判据）；只在落盘形态下作数。
@@ -551,36 +589,79 @@ pub fn ensure_rooms_registered(requested: &BTreeSet<RefU64>) -> Result<(), Spati
     select_rooms(&model, requested).map(|_| ())
 }
 
+/// 自动归房按候选反查时，直管两端可能在范围外。沿用同一次查询的面板下标补齐它们。
+pub(crate) struct TreeRoomScope {
+    pub scope: RoomScope,
+    endpoint_panels: Option<PanelRooms>,
+}
+
+impl TreeRoomScope {
+    pub async fn include_tube_ends(
+        &mut self,
+        db: &Surreal<Any>,
+        ends: impl Iterator<Item = RefU64>,
+    ) -> anyhow::Result<()> {
+        let Some(panels) = &self.endpoint_panels else {
+            return Ok(());
+        };
+        let missing = ends
+            .filter(|end| !self.scope.member_rooms.contains_key(end))
+            .collect::<BTreeSet<_>>();
+        // 端点只用于挂直管。无边的范围外端点留空，沿用单元归属，不能增加命中数。
+        if missing.len() > MEMBER_LOOKUP_LIMIT {
+            let all = resolve_members_durable(db, panels).await?;
+            self.scope.member_rooms.extend(
+                all.rooms_of.into_iter().filter(|(end, _)| missing.contains(end)),
+            );
+        } else {
+            let keys = missing.into_iter().collect::<Vec<_>>();
+            self.scope.member_rooms.extend(candidate_rooms(db, panels, &keys).await?);
+        }
+        Ok(())
+    }
+}
+
+/// 只需要构件归属的调用者保持原接口，直管补查使用保留面板下标的版本。
 pub async fn resolve_tree_room_scope(
     requested: Option<&BTreeSet<RefU64>>,
     candidates: &[RefU64],
     attrs: &dyn ElementAttributes,
 ) -> Result<RoomScope, SpatialQueryError> {
+    Ok(resolve_tree_scope_with_panels(requested, candidates, attrs).await?.scope)
+}
+
+pub(crate) async fn resolve_tree_scope_with_panels(
+    requested: Option<&BTreeSet<RefU64>>,
+    candidates: &[RefU64],
+    attrs: &dyn ElementAttributes,
+) -> Result<TreeRoomScope, SpatialQueryError> {
     if let Some(rooms) = requested {
-        return resolve_room_scope(rooms, candidates, attrs).await;
+        return Ok(TreeRoomScope {
+            scope: resolve_room_scope(rooms, candidates, attrs).await?,
+            endpoint_panels: None,
+        });
     }
-    let availability = rooms_availability();
-    let mut scope = if let Some(model) = availability.model {
-        let rooms = model
-            .map
-            .rooms
-            .iter()
-            .map(|room| room.room.refno())
-            .collect();
-        resolve_room_scope(&rooms, candidates, attrs).await?
+    let candidates = dedup(candidates);
+    let mut result = if let Some(model) = rooms_availability().model {
+        let rooms = model.map.rooms.iter().map(|room| room.room.refno()).collect();
+        resolve_registered_scope(model, &rooms, candidates.clone(), attrs, true).await?
     } else {
-        RoomScope {
-            rooms: Vec::new(),
-            members: HashSet::new(),
-            member_rooms: HashMap::new(),
-            unresolved: dedup(candidates).len(),
-            source: "unavailable",
-            definition_version: None,
-            library_alignment_current: None,
+        TreeRoomScope {
+            scope: RoomScope {
+                rooms: Vec::new(),
+                members: HashSet::new(),
+                member_rooms: HashMap::new(),
+                unresolved: candidates.len(),
+                source: "unavailable",
+                definition_version: None,
+                library_alignment_current: None,
+            },
+            endpoint_panels: None,
         }
     };
+    let scope = &mut result.scope;
     let unassigned = scope.rooms.len();
-    for refno in dedup(candidates) {
+    for refno in candidates {
         let rooms = scope.member_rooms.entry(refno).or_default();
         if rooms.is_empty() {
             rooms.push(unassigned);
@@ -591,10 +672,10 @@ pub async fn resolve_tree_room_scope(
         refno: "unassigned".to_string(),
         room_num: "未归属房间".to_string(),
     });
-    Ok(scope)
+    Ok(result)
 }
 
-/// `rooms=` 的解算入口：`requested` 是参数里的房间 refno，`candidates` 是这次扫出来的候选 refno（可重复）。
+/// `rooms=` 的解算入口，显式选房保留完整的面板成员集。
 pub async fn resolve_room_scope(
     requested: &BTreeSet<RefU64>,
     candidates: &[RefU64],
@@ -607,59 +688,62 @@ pub async fn resolve_room_scope(
             reason: availability.reason,
         });
     };
+    Ok(resolve_registered_scope(model, requested, dedup(candidates), attrs, false)
+        .await?
+        .scope)
+}
+
+async fn resolve_registered_scope(
+    model: Arc<ResidentRoomModel>,
+    requested: &BTreeSet<RefU64>,
+    candidates: Vec<RefU64>,
+    attrs: &dyn ElementAttributes,
+    auto_group: bool,
+) -> Result<TreeRoomScope, SpatialQueryError> {
     let (rooms, panels) = select_rooms(&model, requested)?;
     let definition_version = Some(model.input_version());
-    let candidates = dedup(candidates);
-    if candidates.is_empty() {
-        return Ok(RoomScope {
-            rooms,
-            members: HashSet::new(),
-            member_rooms: HashMap::new(),
-            unresolved: 0,
-            source: if crate::options::data_face().is_read_through() {
-                SOURCE_MEMORY
-            } else {
-                SOURCE_DURABLE
-            },
-            definition_version,
-            library_alignment_current: None,
-        });
-    }
-    if crate::options::data_face().is_read_through() {
-        let panels_for_task = panels.clone();
-        let members = tokio::task::spawn_blocking(move || {
-            resolve_members_in_memory(model, &panels_for_task, &candidates)
+    let read_through = crate::options::data_face().is_read_through();
+    let mut endpoint_panels = None;
+    let mut alignment = None;
+    let members = if candidates.is_empty() {
+        Members { set: HashSet::new(), rooms_of: HashMap::new(), unresolved: 0 }
+    } else if read_through {
+        tokio::task::spawn_blocking(move || {
+            resolve_members_in_memory(model, &panels, &candidates)
         })
         .await
         .map_err(|join| {
             SpatialQueryError::Internal(anyhow::anyhow!("room scope task aborted: {join}"))
         })?
-        .map_err(SpatialQueryError::Internal)?;
-        return Ok(RoomScope {
+        .map_err(SpatialQueryError::Internal)?
+    } else {
+        let members = if auto_group && candidates.len() <= MEMBER_LOOKUP_LIMIT {
+            let rooms_of = candidate_rooms(&aios_core::SUL_DB, &panels, &candidates)
+                .await
+                .map_err(SpatialQueryError::Internal)?;
+            endpoint_panels = Some(panels);
+            // 自动归房统一在调用处把所有候选（包括未归属）放进成员集。
+            Members { set: HashSet::new(), rooms_of, unresolved: 0 }
+        } else {
+            resolve_members_durable(&aios_core::SUL_DB, &panels)
+                .await
+                .map_err(SpatialQueryError::Internal)?
+        };
+        let dbnums = candidates.iter().filter_map(|refno| attrs.dbnum_of(*refno)).collect();
+        alignment = library_alignment_current(&dbnums).await;
+        members
+    };
+    Ok(TreeRoomScope {
+        scope: RoomScope {
             rooms,
             members: members.set,
             member_rooms: members.rooms_of,
             unresolved: members.unresolved,
-            source: SOURCE_MEMORY,
+            source: if read_through { SOURCE_MEMORY } else { SOURCE_DURABLE },
             definition_version,
-            library_alignment_current: None,
-        });
-    }
-    let members = resolve_members_durable(&panels)
-        .await
-        .map_err(SpatialQueryError::Internal)?;
-    let dbnums = candidates
-        .iter()
-        .filter_map(|refno| attrs.dbnum_of(*refno))
-        .collect::<BTreeSet<u32>>();
-    Ok(RoomScope {
-        rooms,
-        members: members.set,
-        member_rooms: members.rooms_of,
-        unresolved: 0,
-        source: SOURCE_DURABLE,
-        definition_version,
-        library_alignment_current: library_alignment_current(&dbnums).await,
+            library_alignment_current: alignment,
+        },
+        endpoint_panels,
     })
 }
 
@@ -986,7 +1070,47 @@ mod tests {
     /// 构件被删后 `pe` 行还在（`deleted` 置位）、`room_relate` 边也还在。不滤就会把
     /// 已删构件算成房间成员：真库两块跨房面板各多算 98 个（`pe:24381_35186`
     /// 2466 → 2368、`pe:24381_855` 1558 → 1460），全库 196 条这样的脏边。
-    /// 用源码钉而不是夹具：`resolve_members_durable` 硬编码 `SUL_DB`，没法在 `mem://`
+    #[tokio::test]
+    async fn reverse_membership_matches_panel_walk_across_batches_and_supplements_only_known_ends() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("candidate_rooms").await.unwrap();
+        let pe = |n| RefnoEnum::from(refno(n)).to_pe_key();
+        let panels = PanelRooms::from([
+            (RefnoEnum::from(refno(10)), vec![1, 2]),
+            (RefnoEnum::from(refno(20)), vec![0, 1]),
+        ]);
+        db.query(format!(
+            "CREATE {shared}; CREATE {deleted} SET deleted = true; \
+             CREATE {extra} SET deleted = false; \
+             RELATE {a}->room_relate->{shared}; RELATE {b}->room_relate->{shared}; \
+             RELATE {a}->room_relate->{deleted}; RELATE {a}->room_relate->{extra}; \
+             RELATE {b}->room_relate->{end}; RELATE {old}->room_relate->{outside};",
+            a = pe(10), b = pe(20), old = pe(30), shared = pe(101), deleted = pe(102),
+            extra = pe(103), end = pe(104), outside = pe(105)
+        ))
+        .await.unwrap().check().unwrap();
+
+        let mut candidates = (1000..1000 + MEMBER_BATCH as u32 - 1).map(refno).collect::<Vec<_>>();
+        candidates.extend([refno(101), refno(102), refno(103), refno(105), refno(101)]);
+        let got = candidate_rooms(&db, &panels, &candidates).await.unwrap();
+        assert_eq!(got, HashMap::from([(refno(101), vec![0, 1, 2]), (refno(103), vec![1, 2])]));
+        let all = resolve_members_durable(&db, &panels).await.unwrap().rooms_of;
+        assert_eq!(all.len(), 3);
+        let mut result = TreeRoomScope {
+            scope: room_scope_with_member_rooms(Vec::new(), got, 0),
+            endpoint_panels: Some(panels),
+        };
+        let members = result.scope.members.clone();
+        result.include_tube_ends(
+            &db,
+            [refno(101), refno(104), refno(104), refno(105), refno(106)].into_iter(),
+        ).await.unwrap();
+        assert_eq!(result.scope.member_rooms, all);
+        assert_eq!(result.scope.members, members);
+        assert!(!result.scope.contains(refno(104)));
+        assert!(candidate_rooms(&db, &PanelRooms::new(), &candidates).await.unwrap().is_empty());
+    }
+
     /// 2026-11-19（Spec 038）：取数语句抽成 `panel_member_rows_sql`，给「按房间数构件数」共用。三条断言原样
     /// 跟着语句走（切的是语句所在的函数），另钉 `resolve_members_durable` 只经它取数、不自己再拼一份。
     #[test]
