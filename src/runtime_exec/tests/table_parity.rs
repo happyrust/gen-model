@@ -11,11 +11,12 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 
 /// 中途 diff 时排除的控制面表（I1 豁免面）。
-/// Ref0 统计的两张表（`dbnum_info_table` / `dbnum_stats_state`）随 ADR-071 D6 退役，都不再列在
-pub const CONTROL_PLANE_TABLES: [&str; 4] = [
+/// 房间归属版本随每笔写事务递增，重放次数和分块方式会影响它，业务行仍要逐表相等。
+pub const CONTROL_PLANE_TABLES: [&str; 5] = [
     "dbnum_watermark",
     "dbnum_write_state",
     "queue_control",
+    "room_member_epoch",
     aios_core::model_storage::STORAGE_VERSION_TABLE,
 ];
 
@@ -146,13 +147,16 @@ mod tests {
             &[
                 "UPSERT pe:p1 CONTENT { noun: 'BOX', deleted: false };".into(),
                 "UPSERT dbnum_watermark:7997 SET dbnum = 7997, applied_sesno = 41;".into(),
+                crate::store_ops::member_epoch::render_room_member_epoch_bump(),
             ],
         )
         .await.expect("fixture");
         let data = snapshot_data_tables(&db).await.expect("data snapshot");
         assert!(data.contains_key("pe"));
         assert!(!data.contains_key("dbnum_watermark"), "控制面表不进数据面快照: {data:?}");
+        assert!(!data.contains_key("room_member_epoch"));
         let full = snapshot_tables(&db).await.expect("full snapshot");
+        assert!(full.contains("== room_member_epoch =="));
         assert!(full.contains("== dbnum_watermark ==") && full.contains("applied_sesno"));
         assert!(full.contains("== pe =="));
     }

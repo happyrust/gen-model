@@ -2137,3 +2137,101 @@ async fn a_root_outside_the_projection_gets_its_room_edges_recomputed_from_the_d
     );
     assert_eq!(room_edges(&db).await, before);
 }
+
+#[tokio::test]
+async fn a_late_publication_cannot_restore_geometry_after_a_tombstone() {
+    use crate::model::memory_store::RemovalAuthority;
+
+    let scope = ProjectionScope::Current;
+    let roots = [ROOM_ROOT_A];
+    for deletion_first in [false, true] {
+        let db = surreal_mem().await;
+        let target = PersistTarget::new(&db, PersistMedium::Mem);
+        let store = room_store(vec![root_commit(
+            ROOM_ROOT_A,
+            vec![room_record(ROOM_ROOT_A, 100., 200.)],
+        )]);
+        persist_root_on(target, &store, ROOM_ROOT_A).await.unwrap();
+        assert_eq!(count_record(&db, "inst_relate", "24383_10").await, 1);
+
+        let lock = store.publication_lock(BATCH_DBNUM);
+        let remove = async {
+            let _guard = lock.write().await;
+            db.query(render_spooled_scope_deletion(ROOM_ROOT_A, &roots, &[]))
+                .await.unwrap().check().unwrap();
+            store.retire_roots(&RemovalAuthority::for_tests(), scope, &roots, &[]);
+        };
+        let write = persist_roots_batched_unacked(target, &store, BATCH_DBNUM, &roots, None);
+        tokio::pin!(remove, write);
+        let result = if deletion_first {
+            assert!(futures::poll!(&mut remove).is_pending());
+            assert!(lock.try_read().is_err());
+            assert!(futures::poll!(&mut write).is_pending());
+            remove.await;
+            write.await.unwrap()
+        } else {
+            assert!(futures::poll!(&mut write).is_pending());
+            assert!(lock.try_write().is_err());
+            assert!(lock.try_read().is_ok());
+            assert!(store.publication_lock(BATCH_DBNUM + 1).try_write().is_ok());
+            assert!(futures::poll!(&mut remove).is_pending());
+            let written = write.await.unwrap();
+            assert_eq!(written.acknowledged.len(), 1);
+            remove.await;
+            written
+        };
+        assert!(result.failures.is_empty());
+        for candidate in result.acknowledged {
+            assert!(!store.record_publication_ack(scope, candidate.root, candidate.ack));
+        }
+        assert!(store.receipt(scope, ROOM_ROOT_A).is_none());
+        assert!(store.publication_ack(scope, ROOM_ROOT_A).is_none());
+        assert_eq!(count_record(&db, "inst_relate", "24383_10").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn evicted_room_roots_are_cold_read_even_after_inventory() {
+    use crate::room::edge_recompute::recompute_room_roots;
+
+    let dir = tempfile::tempdir().unwrap();
+    let before = room_calculator_with(dir.path(), 0., None);
+    let after = room_calculator_with(dir.path(), 2000., None);
+    for timing in ["before", "between", "resident"] {
+        let db = surreal_mem().await;
+        let target = PersistTarget::new(&db, PersistMedium::Mem);
+        let scope = ProjectionScope::Current;
+        let store = room_store(vec![root_commit(
+            ROOM_ROOT_A, vec![room_record(ROOM_ROOT_A, 100., 200.)],
+        )]);
+        persist_roots_batched(target, &store, BATCH_DBNUM, &[ROOM_ROOT_A], Some(&before))
+            .await.unwrap();
+        assert_eq!(room_edges(&db).await.len(), 1);
+        // 内存库模拟已持久化的回执，允许容量策略逐出 A。B 是真正的空根。
+        let mut ack = store.publication_ack(scope, ROOM_ROOT_A).unwrap();
+        ack.medium = PersistMedium::RocksDb;
+        assert!(store.record_publication_ack(scope, ROOM_ROOT_A, ack));
+        store.note_room_generation_stamped(BATCH_DBNUM, Some(before.resident_generation()));
+        store.commit(scope, vec![root_commit(ROOM_ROOT_B, vec![])]);
+        if timing == "before" {
+            assert_eq!(store.enforce_root_limit(1, true).evicted, 1);
+        }
+        let report = if timing == "between" {
+            let roots = store.receipted_roots(scope, BATCH_DBNUM);
+            assert!(roots.contains(&ROOM_ROOT_A));
+            assert_eq!(store.enforce_root_limit(1, true).evicted, 1);
+            recompute_room_roots(target, &store, BATCH_DBNUM, &after, roots, "").await
+        } else {
+            recompute_dbnum_room_edges(
+                target, &store, BATCH_DBNUM, &after,
+                Some(&[ROOM_ROOT_A, ROOM_ROOT_B]), RootScope::All,
+            ).await
+        }.unwrap();
+        assert!(report.failed.is_empty(), "{timing}: {report:?}");
+        assert_eq!(report.covered_roots, vec![ROOM_ROOT_A, ROOM_ROOT_B]);
+        assert_eq!(report.recomputed, 1, "{timing}");
+        assert_eq!(report.durable_roots, usize::from(timing != "resident"));
+        assert_eq!(report.acks_refreshed, usize::from(timing == "resident"));
+        assert!(room_edges(&db).await.is_empty(), "{timing}");
+    }
+}

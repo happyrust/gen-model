@@ -150,23 +150,21 @@ pub(crate) async fn execute_frozen_batch(
         warnings.push(message);
         return failed_window_result(job, warnings, "写入标记未落：本批不写库");
     }
-    let frozen_source_token = cand
-        .frozen
-        .as_ref()
-        .and_then(|source| source.commit_token_json().ok());
     // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
     let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
     // 房间段要的源身份：本任务冻住的那份文件世代（`cand` 随后被移进执行体，这里留一份）。
     let frozen_source = cand.frozen.clone();
     let mut result = if job.intent == BatchIntent::ModelOnly {
-        execute_model_only_body(env, mgr, registry, job, cand, progress, warnings).await
+        execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new()).await
     } else {
         execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await
     };
     let body_ms = body_started.elapsed().as_millis();
 
-    let committed_end_sesno = if job.intent == BatchIntent::ModelOnly {
+    let committed_end_sesno = if job.intent == BatchIntent::ModelOnly
+        || (result.batch.is_none() && result.model_phase.awaits_durable(&job.db_type))
+    {
         Some(file_latest_sesno)
     } else {
         result
@@ -183,35 +181,25 @@ pub(crate) async fn execute_frozen_batch(
             job,
             committed_end_sesno,
             file_latest_sesno,
-            frozen_source_token,
         );
         result.warnings.push(format!(
             "本批只应用到 sesno {committed_end_sesno}（文件最新 {file_latest_sesno}），余量已排回队列继续"
         ));
     }
 
-    let initialization_closed_task = result.initialization_closed_task;
+    let initialization_closed_task = result.model_phase == ModelPhase::ClosedByInitialization;
     let stopped_on_link_loss = link_loss_stopped_batch(
         initialization_closed_task,
         link_lost_stops_before,
         crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
     );
 
-    let work_round_complete = if job.intent == BatchIntent::ModelOnly {
-            result.status == ManualUpdateStatus::Success
-                && result
-                    .units
-                    .iter()
-                    .all(|unit| unit.status == UnitGenStatus::Generated)
-        } else {
-            batch_round_complete(
-                committed_end_sesno,
-                file_latest_sesno,
-                result.status,
-                &result.units,
-            )
-        };
-    let round_complete = work_round_complete;
+    let round_complete = batch_round_complete(
+        committed_end_sesno,
+        file_latest_sesno,
+        result.status,
+        &result.units,
+    );
     // 模型收尾（ADR-076 D2 / D5 / D6；增量路计划 D1–D3）：本任务单元清单里的根**全部拿到 durable
     // write-behind，栅栏立刻放行，两档走同一段代码。刷不进去有预算（[`DURABLE_FLUSH_BUDGET`]）：
     // Partial、水位不盖。任务只等，不替 worker 写（第二个写者在热库上实测撞冲突）。只有 DESI 才有模型可收。
@@ -221,7 +209,7 @@ pub(crate) async fn execute_frozen_batch(
     let mut model_outcome: Option<aios_increment::task_end::TaskModelOutcome> = None;
     let mut end_time: Option<String> = None;
     let mut flush_note = String::new();
-    let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type) {
+    let flush = if result.model_phase.awaits_durable(&job.db_type) {
         registry.set_stage(&job.task_id, "durable_pending");
         let flush_started = Instant::now();
         let flush = await_units_durable(registry, job, &result.units).await;
@@ -239,9 +227,11 @@ pub(crate) async fn execute_frozen_batch(
     } else {
         None
     };
-    if model_half_awaits_durable(initialization_closed_task, &job.db_type) {
-        retire_newly_abandoned_roots(mgr, &mut result).await;
-    }
+    let retired = if flush.is_some() {
+        retire_newly_abandoned_roots(mgr, &mut result).await
+    } else {
+        RetiredRoots::new()
+    };
     if let Some(flush) = flush.as_ref().filter(|_| round_complete) {
         end_time = result
             .batch
@@ -277,9 +267,9 @@ pub(crate) async fn execute_frozen_batch(
             .as_ref()
             .and_then(RoomRecomputeVerdict::library_generation);
         // 库级目录落款（ADR-079）：只有目录级联排的 / 整库重排的 ModelOnly 有资格说，随收尾那一笔
-        let catalogue_sessions = task_catalogue_stamps(job, &result.units);
+        let catalogue_sessions = task_catalogue_stamps(job, result.model_phase, &result.units);
         let room_generation = task_room_generation_stamp(
-            job,
+            result.model_phase,
             recomputed_library_generation,
             result.room_generation_at_start.as_deref(),
         );
@@ -332,7 +322,9 @@ pub(crate) async fn execute_frozen_batch(
             .batch
             .as_ref()
             .and_then(|batch| batch.model_base_sesno)
-            .or(job.model_start_sesno);
+            .or(job.model_start_sesno)
+            .or_else(|| (job.intent == BatchIntent::ApplyWindow && result.batch.is_none())
+                .then_some(file_latest_sesno));
         let task_link = &link;
         completion::finish(
             aios_increment::task_end::TaskEnd {
@@ -402,11 +394,12 @@ pub(crate) async fn execute_frozen_batch(
     drop(_task_in_flight);
     if let Some(consumed_generation) = result.consumed_handoff_generation
         && completion.can_clear_handoff()
-        && flush.as_ref().is_none_or(|f| f.all_acked())
+        && flush.as_ref().is_some_and(|f| f.all_acked())
         && handoff_units_settled_for_clear(
             result.status,
             result.batch.as_ref(),
             &result.units,
+            &retired,
         )
         && let Err(error) = crate::model::cross_db_handoff::clear_pending_up_to_on(
             env.db,
@@ -426,26 +419,28 @@ pub(crate) async fn execute_frozen_batch(
     result
 }
 
-/// 消费了 `cross_db_handoff` 的任务是否已把可重算的根全部结清：
-/// 全成功直接放行；若唯一未成功的是已判死的 `Refused` 根（旧模型已在收尾撤掉）且数据批未失败，
-/// 也放行清理，避免 `catch_up` 围绕同一批 `Generated + Refused` 根无限重入队。
+/// 只有本次任务成功撤掉旧模型的根才算结清。账本里的 Refused 只说明生成失败。
+type RetiredRoots = std::collections::BTreeSet<(u32, aios_core::RefnoEnum)>;
+
 fn handoff_units_settled_for_clear(
     status: ManualUpdateStatus,
     batch: Option<&DataBatchResult>,
     units: &[ModelUnitResult],
+    retired: &RetiredRoots,
 ) -> bool {
-    if status == ManualUpdateStatus::Success {
-        return true;
+    if batch.is_some_and(|b| b.status != BatchStatus::Applied) {
+        return false;
     }
-    status == ManualUpdateStatus::Partial
-        && batch.is_none_or(|b| b.status == BatchStatus::Applied)
-        && !units.is_empty()
-        && units.iter().all(|unit| {
-            unit.status == UnitGenStatus::Generated
-                || crate::model_domain::model_root_ledger::parse_root(&unit.root_refno)
-                    .and_then(|root| crate::model_domain::model_root_ledger::entry(unit.dbnum, root))
-                    .is_some_and(|entry| entry.is_refused())
-        })
+    let mut failures = units.iter().filter(|unit| unit.status == UnitGenStatus::Failed).peekable();
+    match status {
+        ManualUpdateStatus::Success => failures.peek().is_none(),
+        ManualUpdateStatus::Partial => failures.peek().is_some()
+            && failures.all(|unit| {
+                crate::model_domain::model_root_ledger::parse_root(&unit.root_refno)
+                    .is_some_and(|root| retired.contains(&(unit.dbnum, root)))
+            }),
+        _ => false,
+    }
 }
 
 /// 一个批次跟在汇总行后面上运行日志的告警原文条数上限；多的只报个数，全文在任务回执里。
@@ -579,7 +574,7 @@ pub(crate) async fn refresh_equip_derived(
     let scope = equip_model::EquipRefreshScope {
         deadline: Some(started + budget),
         library_scale: equip_model::library_scale_refresh(
-            whole_library_model_only(job),
+            result.model_phase == ModelPhase::WholeLibrary,
             roots.len(),
         ),
     };
@@ -743,45 +738,54 @@ pub(crate) async fn abandon_undurable_roots(
 }
 
 /// 本任务里失败、记完账是「已放弃」的根（ISSUE-029 判死），把它还留在库里与投影里的旧模型撤掉。
-pub(crate) async fn retire_newly_abandoned_roots(mgr: &AiosDBManager, result: &mut DataBatchTaskResult) {
+async fn retire_newly_abandoned_roots(
+    mgr: &AiosDBManager,
+    result: &mut DataBatchTaskResult,
+) -> RetiredRoots {
+    let service = crate::runtime_exec::on_demand_model::OnDemandModelService::new(mgr);
+    retire_refused_roots(&result.units, &mut result.warnings, |root| {
+        service.delete_model_subtree(root)
+    })
+    .await
+}
+
+async fn retire_refused_roots<Fut>(
+    units: &[ModelUnitResult],
+    warnings: &mut Vec<String>,
+    mut delete: impl FnMut(aios_core::RefnoEnum) -> Fut,
+) -> RetiredRoots
+where
+    Fut: std::future::Future<Output = anyhow::Result<()>>,
+{
     use crate::model_domain::model_root_ledger as ledger;
-    let mut abandoned: Vec<(u32, aios_core::RefnoEnum, ledger::RootEntry)> = Vec::new();
-    for unit in result
-        .units
-        .iter()
-        .filter(|unit| unit.status == UnitGenStatus::Failed)
-    {
+
+    let mut abandoned = std::collections::BTreeMap::new();
+    for unit in units.iter().filter(|unit| unit.status == UnitGenStatus::Failed) {
         let Some(root) = ledger::parse_root(&unit.root_refno) else {
             continue;
         };
-        let Some(entry) = ledger::entry(unit.dbnum, root).filter(|entry| entry.is_refused()) else {
-            continue;
-        };
-        if !abandoned
-            .iter()
-            .any(|(dbnum, seen, _)| *dbnum == unit.dbnum && *seen == root)
-        {
-            abandoned.push((unit.dbnum, root, entry));
+        if let Some(entry) = ledger::entry(unit.dbnum, root).filter(|entry| entry.is_refused()) {
+            abandoned.insert((unit.dbnum, root), entry);
         }
     }
-    for (dbnum, root, entry) in abandoned {
-        match crate::runtime_exec::on_demand_model::OnDemandModelService::new(mgr)
-            .delete_model_subtree(root)
-            .await
-        {
+    let mut retired = RetiredRoots::new();
+    for ((dbnum, root), entry) in abandoned {
+        match delete(root).await {
             Ok(()) => {
-                result.warnings.push(format!(
+                warnings.push(format!(
                     "dbnum={dbnum} 生成根 {root} 同一错误连败 {} 次已判死：旧模型已撤掉，修好之前这根没有模型：{}",
                     entry.failure_streak,
                     entry.error().unwrap_or_default()
                 ));
                 ledger::restore(dbnum, root, entry);
+                retired.insert((dbnum, root));
             }
-            Err(error) => result.warnings.push(format!(
-                "dbnum={dbnum} 生成根 {root} 已判死，但旧模型没撤掉（它下次再败时重撤，也可手动「清理模型」）: {error:#}"
+            Err(error) => warnings.push(format!(
+                "dbnum={dbnum} 生成根 {root} 已判死，但旧模型没撤掉，下次重试时再撤: {error:#}"
             )),
         }
     }
+    retired
 }
 
 /// 收尾段整库房间重算（[`run_room_only_recompute`]）的结论：两句话分开答——「算齐了没有」管
@@ -1209,13 +1213,13 @@ pub(crate) fn model_outcome_of(
 /// 开关关着（此刻取到 `None`）两路都 `Cleared`。
 /// [`required_room_generation`]: crate::model::db_adapter::required_room_generation
 pub(crate) fn task_room_generation_stamp(
-    job: &FrozenBatch,
+    phase: ModelPhase,
     recomputed_library_generation: Option<&str>,
     room_generation_at_start: Option<&str>,
 ) -> aios_increment::task_end::RoomGenerationStamp {
     let claim = match recomputed_library_generation {
         Some(generation) => LibraryRoomClaim::Recomputed(generation),
-        None if whole_library_model_only(job) => LibraryRoomClaim::Rebuilt {
+        None if phase == ModelPhase::WholeLibrary => LibraryRoomClaim::Rebuilt {
             started_at: room_generation_at_start,
         },
         None => LibraryRoomClaim::None,
@@ -1277,6 +1281,7 @@ pub(crate) fn whole_library_model_only(job: &FrozenBatch) -> bool {
 /// 普通增量窗口只重算被触到的根，说不了这句，给 `None`；初始化的落款由双 lane 编排自己盖。
 pub(crate) fn task_catalogue_stamps(
     job: &FrozenBatch,
+    phase: ModelPhase,
     units: &[ModelUnitResult],
 ) -> Option<std::collections::BTreeMap<u32, u32>> {
     let explicit_stamps = if !job.catalogue_stamps.is_empty() {
@@ -1292,7 +1297,7 @@ pub(crate) fn task_catalogue_stamps(
     } else {
         None
     };
-    if !whole_library_model_only(job) {
+    if phase != ModelPhase::WholeLibrary {
         return explicit_stamps.cloned();
     }
     let store = crate::model::memory_store::ModelMemoryStore::global();
@@ -1320,6 +1325,52 @@ pub(crate) fn task_catalogue_stamps(
     Some(stamps)
 }
 
+/// 已追平的数据窗保留附带的模型工作。截窗只在末段执行整库请求。
+fn model_replay_after_window(
+    job: &FrozenBatch,
+    batch: Option<&DataBatchResult>,
+    already_applied: bool,
+    initialized: bool,
+    enabled: bool,
+    target: i32,
+) -> Option<i32> {
+    if job.intent != BatchIntent::ApplyWindow || initialized || !enabled || target <= 0
+        || !job.db_type.eq_ignore_ascii_case("DESI")
+    {
+        return None;
+    }
+    match batch {
+        Some(data) if data.status == BatchStatus::Applied && data.end_sesno == target => {
+            // 0 明确要求整库。请求的正起点已被合并时，窄窗无法证明覆盖，也要补整库。
+            job.model_start_sesno.and_then(|floor| {
+                (floor <= 0 || data.model_base_sesno.is_none_or(|actual| actual > floor))
+                    .then_some(0)
+            })
+        }
+        None if already_applied => job.model_start_sesno.or_else(|| {
+            (!job.regen_roots.is_empty() || !job.catalogue_stamps.is_empty()).then_some(target)
+        }),
+        _ => None,
+    }
+}
+
+fn model_replay_work(
+    planned: Vec<ModelWorkItem>,
+    window_actions: Vec<ModelWorkItem>,
+) -> (Vec<ModelWorkItem>, Vec<ModelWorkItem>) {
+    let (roots, mut actions): (Vec<_>, Vec<_>) = planned
+        .into_iter()
+        .partition(|item| item.action == ModelWorkAction::RegenRoot);
+    if !window_actions.is_empty() {
+        actions.extend(window_actions);
+        actions.sort_by(|a, b| {
+            (a.action, &a.target_refno).cmp(&(b.action, &b.target_refno))
+        });
+        actions.dedup_by(|a, b| a.action == b.action && a.target_refno == b.target_refno);
+    }
+    (roots, actions)
+}
+
 pub(crate) async fn execute_model_only_body(
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
@@ -1328,6 +1379,7 @@ pub(crate) async fn execute_model_only_body(
     cand: FileCandidate,
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
+    window_actions: Vec<ModelWorkItem>,
 ) -> DataBatchTaskResult {
     // 没有「保留的初始化 run」可接管了（ADR-071 S5，d-300）：ModelOnly 任务一律按镜像里的
     let target = crate::model::source::SourceVersion {
@@ -1368,7 +1420,7 @@ pub(crate) async fn execute_model_only_body(
                 warnings: std::mem::take(warnings),
                 model_verdict: None,
                 model_caught_up_at: None,
-                initialization_closed_task: false,
+                model_phase: ModelPhase::Skipped,
                 room_recompute: None,
                 room_generation_at_start: None,
                 room_calculator: None,
@@ -1408,10 +1460,7 @@ pub(crate) async fn execute_model_only_body(
 
     registry.set_stage(&job.task_id, "pre_generation");
     let mut failed = false;
-    let (regen_items, side_actions): (Vec<_>, Vec<_>) = planned
-        .work_items
-        .into_iter()
-        .partition(|item| item.action == ModelWorkAction::RegenRoot);
+    let (regen_items, side_actions) = model_replay_work(planned.work_items, window_actions);
     let (derived_units, side_failures) = run_model_side_actions(env, mgr, &side_actions).await;
     if !side_failures.is_empty() {
         warnings.push(format!(
@@ -1526,7 +1575,11 @@ pub(crate) async fn execute_model_only_body(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
-        initialization_closed_task: false,
+        model_phase: if whole_library_model_only(job) {
+            ModelPhase::WholeLibrary
+        } else {
+            ModelPhase::Executed
+        },
         room_recompute,
         room_generation_at_start,
         // 收尾的定向房间重算复用这一台（H1）。
@@ -1794,12 +1847,6 @@ pub(crate) fn batch_round_complete(
             .all(|unit| unit.status == UnitGenStatus::Generated)
 }
 
-/// 本任务要不要等自己那批根的 durable ACK（2026-09-18 审核 P1）：模型半边只要可能跑过就等——
-/// DESI 库、且收尾没被初始化双 lane 编排接管。**不问追平**（[`batch_round_complete`]）：追平决定的是
-pub(crate) fn model_half_awaits_durable(initialization_closed_task: bool, db_type: &str) -> bool {
-    !initialization_closed_task && db_type.eq_ignore_ascii_case("DESI")
-}
-
 /// 这一批是不是断库停下的（T308）：执行体前后各读一次不清库出口的计数（[`link_lost_stops`]），多了就是。
 /// [`link_lost_stops`]: crate::versioned_db::baseline_ingest::link_lost_stops
 pub(crate) fn link_loss_stopped_batch(
@@ -1854,13 +1901,9 @@ pub(crate) fn requeue_window_remainder(
     job: &FrozenBatch,
     committed_end_sesno: i32,
     file_latest_sesno: i32,
-    frozen_source_token: Option<String>,
 ) {
     let found = window_remainder_batch(job, committed_end_sesno, file_latest_sesno);
-    let outcome = increment.enqueue(&found, false);
-    if let Some(token) = frozen_source_token {
-        increment.record_frozen_source(job.dbnum, false, token);
-    }
+    let outcome = increment.enqueue_remainder(&job.task_id, &found);
     increment.inherit_node_origin(job.dbnum);
     println!(
         "dbnum={} 截断窗口余量已排队：sesno {}..={}（task {}）",
@@ -1907,7 +1950,7 @@ pub(crate) fn failed_window_result(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
-        initialization_closed_task: false,
+        model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
@@ -1939,7 +1982,8 @@ pub(crate) async fn execute_frozen_batch_body(
     warnings: &mut Vec<String>,
 ) -> DataBatchTaskResult {
     let crate::runtime_exec::manual_update::DbnumExecOutcome {
-        batch,
+        already_applied,
+        mut batch,
         unit_tasks: mut new_units,
         warnings: exec_warnings,
         side_actions,
@@ -1951,6 +1995,7 @@ pub(crate) async fn execute_frozen_batch_body(
             env,
             project: &job.project,
             cand: &cand,
+            model_start_sesno: job.model_start_sesno,
             previous_observed_sesno: job.previous_observed_sesno,
             session_budget: effective_window_session_budget(job.dbnum, job.epoch_id),
             reinit_requested: job.reinit_requested || job.intent == BatchIntent::Reinitialize,
@@ -1976,9 +2021,35 @@ pub(crate) async fn execute_frozen_batch_body(
         );
     }
     let model_incremental = crate::options::model_incremental();
-    // ADR-065: discovery epochs only order scheduling. Once this dbnum task has
-    // committed its data window, its model work runs here before the task releases
-    // the dbnum slot. Reinitialization follows the same rule; the scheduler already
+    // ADR-065：发现轮次只决定先后，模型工作仍在本库任务内完成。
+    if let Some(floor) = model_replay_after_window(
+        job,
+        batch.as_ref(),
+        already_applied,
+        initialization.is_some(),
+        model_incremental,
+        cand.file_latest_sesno,
+    ) {
+        // 只有到达冻结右端后才转交给模型规划器。增量窗口的快速发布提示不能代替整根生成。
+        let model_job = FrozenBatch {
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(floor),
+            ..job.clone()
+        };
+        let mut result = execute_model_only_body(
+            env, mgr, registry, &model_job, cand, progress, warnings, side_actions,
+        )
+        .await;
+        if let Some(data) = &mut batch {
+            data.credential_advance = None;
+            data.model_base_sesno = Some(floor);
+            if result.status == ManualUpdateStatus::Failed {
+                result.status = ManualUpdateStatus::Partial;
+            }
+        }
+        result.batch = batch;
+        return result;
+    }
     let defer_model_phase = model_phase_is_deferred(model_incremental, applied);
     // 房间半边（开工前对齐常驻房间参照、冻本任务的房间计算器、查 durable 对齐欠账）只有模型半边用得着。
     // （`sys_meta_changes_never_create_model_work`），却按阶段序排在同一次 SAVEWORK 连带的设计库窗口前头：
@@ -2192,9 +2263,9 @@ pub(crate) async fn execute_frozen_batch_body(
         warnings: std::mem::take(warnings),
         model_verdict: None,
         model_caught_up_at: None,
-        initialization_closed_task,
+        model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
         room_recompute,
-        // 批次执行体没有整库重排那一路（`whole_library_model_only` 只认 ModelOnly），不用记。
+        // 整库请求已由模型执行体接管。
         room_generation_at_start: None,
         // 收尾的定向房间重算复用这一台（H1）。
         room_calculator: rooms.frozen().cloned(),

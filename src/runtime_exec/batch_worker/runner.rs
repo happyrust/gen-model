@@ -34,6 +34,31 @@ use super::{
     worker_liveness,
 };
 
+/// 由执行体记录本次实际走过的模型路径。空工作单也可能是已执行的窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPhase {
+    Skipped,
+    Executed,
+    WholeLibrary,
+    ClosedByInitialization,
+}
+
+impl ModelPhase {
+    pub(super) fn for_window(initialized: bool, deferred: bool) -> Self {
+        if initialized {
+            Self::ClosedByInitialization
+        } else if deferred {
+            Self::Skipped
+        } else {
+            Self::Executed
+        }
+    }
+
+    pub(super) fn awaits_durable(self, db_type: &str) -> bool {
+        matches!(self, Self::Executed | Self::WholeLibrary) && db_type.eq_ignore_ascii_case("DESI")
+    }
+}
+
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DataBatchTaskResult {
@@ -48,9 +73,9 @@ pub struct DataBatchTaskResult {
     /// 仅在模型已追平时出现，取自 `dbnum_watermark.model_settled_at`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_caught_up_at: Option<String>,
-    /// 初始化双 lane 编排（ADR-077）已在任务内直写模型、一笔收尾并收了写入标记：
+    /// 初始化自行收尾，未执行模型的任务只关闭写入标记。
     #[serde(skip)]
-    pub initialization_closed_task: bool,
+    pub(crate) model_phase: ModelPhase,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
@@ -502,7 +527,7 @@ pub(crate) async fn run_one_batch(
             warnings: vec![reason],
             model_verdict: None,
             model_caught_up_at: None,
-            initialization_closed_task: false,
+            model_phase: ModelPhase::Skipped,
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
@@ -536,7 +561,7 @@ pub(crate) async fn run_one_batch(
                                     )],
                                     model_verdict: None,
                                     model_caught_up_at: None,
-                                    initialization_closed_task: false,
+                                    model_phase: ModelPhase::Skipped,
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
@@ -643,7 +668,7 @@ pub(crate) async fn run_one_batch(
                         warnings: std::mem::take(&mut warnings),
                         model_verdict: None,
                         model_caught_up_at: None,
-                        initialization_closed_task: false,
+                        model_phase: ModelPhase::Skipped,
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
@@ -661,6 +686,7 @@ pub(crate) async fn run_one_batch(
         ManualUpdateStatus::Failed => TaskState::Failed,
     };
     let batch_status = result.batch.as_ref().map(|batch| batch.status.clone());
+    let applied_batch = result.batch.as_ref().filter(|batch| batch.status == BatchStatus::Applied);
     let mut failure_streak = None;
     let retriable = retriable_root_failures(&result.units);
     let booking = data_failure_booking(job.intent, state, batch_status, retriable);
@@ -735,22 +761,23 @@ pub(crate) async fn run_one_batch(
         }
         DataFailureBooking::Clear => {
             mgr.increment.reset_batch_failure(job.dbnum);
-            mgr.increment
-                .note_essential_applied(job.dbnum, observed_end_sesno);
+            // 截窗后文件右端可能还没提交。必备库进度与窗口去重使用同一份数据回执。
+            if let Some(batch) = applied_batch {
+                mgr.increment.note_essential_applied(job.dbnum, batch.end_sesno);
+            } else if result.status == ManualUpdateStatus::UpToDate && result.batch.is_none() {
+                mgr.increment.note_essential_applied(job.dbnum, observed_end_sesno);
+            }
         }
     }
     if job.intent == BatchIntent::ApplyWindow
-        && result
-            .batch
-            .as_ref()
-            .is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && let Some(batch) = applied_batch
         && job.start_sesno > 0
-        && observed_end_sesno >= job.start_sesno
+        && batch.end_sesno >= job.start_sesno
     {
         mgr.increment.note_completed_apply_window(
             job.dbnum,
             job.start_sesno.saturating_sub(1),
-            observed_end_sesno,
+            batch.end_sesno,
         );
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
@@ -758,11 +785,7 @@ pub(crate) async fn run_one_batch(
     let result_json = serde_json::to_value(&result).unwrap_or_default();
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
     mgr.increment.finish(job.dbnum);
-    if let Some(batch) = result
-        .batch
-        .as_ref()
-        .filter(|batch| batch.status == BatchStatus::Applied)
-    {
+    if let Some(batch) = applied_batch {
         if let Some((sync_start, sync_start_time, sync_end, sync_end_time)) =
             applied_window_sync_bounds(batch)
         {

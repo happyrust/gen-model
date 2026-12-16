@@ -218,60 +218,39 @@ pub async fn recompute_dbnum_room_edges(
     library_roots: Option<&[RefNo]>,
     root_scope: RootScope<'_>,
 ) -> anyhow::Result<RoomEdgeRecompute> {
-    let started = std::time::Instant::now();
-    let scope = ProjectionScope::Current;
-    // 定向：命中集合（打包 refno）+ 面板级语句（进最后一笔）；整库：`None`、空。
-    let (targeted, panel_statements): (Option<BTreeSet<i64>>, &str) = match root_scope {
-        RootScope::All => (None, ""),
-        RootScope::Targeted {
-            roots,
-            panel_statements,
-        } => (
-            Some(roots.iter().map(|root| packed_refno(*root)).collect()),
-            panel_statements,
-        ),
-    };
-    let projected: Vec<RefNo> = store
-        .roots(scope)
-        .into_iter()
-        .filter(|root| root.dbno() == dbnum && store.receipt(scope, *root).is_some())
-        .filter(|root| {
-            targeted
-                .as_ref()
-                .is_none_or(|targeted| targeted.contains(&packed_refno(*root)))
-        })
-        .collect();
-    let projected_set: BTreeSet<i64> = projected.iter().map(|root| packed_refno(*root)).collect();
-    // 点名的、不在投影里的根：去重、只认本库的、按 refno 序。整库点名的是 `library_target_roots` 的并集清单，定向点名的是命中集合。
-    let named_roots: &[RefNo] = match root_scope {
-        RootScope::All => library_roots.unwrap_or_default(),
-        RootScope::Targeted { roots, .. } => roots,
-    };
-    let mut durable: Vec<RefNo> = Vec::new();
-    let mut named = BTreeSet::new();
-    for root in named_roots {
-        if root.dbno() == dbnum
-            && !projected_set.contains(&packed_refno(*root))
-            && named.insert(packed_refno(*root))
-        {
-            durable.push(*root);
+    let (roots, panel_statements) = match root_scope {
+        RootScope::All => {
+            let mut roots = store.receipted_roots(ProjectionScope::Current, dbnum);
+            roots.extend_from_slice(library_roots.unwrap_or_default());
+            (roots, "")
         }
-    }
-    durable.sort_by_key(|root| packed_refno(*root));
-    let mut covered_roots: Vec<RefNo> = projected.iter().chain(durable.iter()).copied().collect();
-    covered_roots.sort_by_key(|root| packed_refno(*root));
+        RootScope::Targeted { roots, panel_statements } => (roots.to_vec(), panel_statements),
+    };
+    recompute_room_roots(target, store, dbnum, rooms, roots, panel_statements).await
+}
+
+/// 清单只决定要处理哪些根，逐根读取时才决定用哪一份几何。
+pub(crate) async fn recompute_room_roots(
+    target: PersistTarget<'_>,
+    store: &ModelMemoryStore,
+    dbnum: u32,
+    rooms: &crate::room::model::MemoryRoomCalculator,
+    mut roots: Vec<RefNo>,
+    panel_statements: &str,
+) -> anyhow::Result<RoomEdgeRecompute> {
+    let started = Instant::now();
+    // 从读取几何到重写房间边都不能跨过同库子树的墓碑。
+    let _publication = store.publication_lock(dbnum).read_owned().await;
+    let scope = ProjectionScope::Current;
+    roots.retain(|root| root.dbno() == dbnum);
+    roots.sort_by_key(|root| packed_refno(*root));
+    roots.dedup();
     let mut out = RoomEdgeRecompute {
-        roots: covered_roots.len(),
-        covered_roots,
-        projected_roots: projected.len(),
-        durable_roots: durable.len(),
         panel_statements: panel_statements.matches(";\n").count(),
         ..Default::default()
     };
     let mut pieces: Vec<(usize, String)> = Vec::new();
-    let mut recomputed = Vec::new();
-    // 投影里一条几何都没有的根（空根 / 几何全删了）：没有边可陈旧、什么都不写，ACK 的房间代号照样对齐到本台——
-    let mut empty_projected = Vec::new();
+    let mut refresh_acks = Vec::new();
     // 两种来源共用一段：算得出 → 渲成这一根的语句块（装块按构件数：一构件一句 DELETE、成员边一句
     // INSERT，不按几何条数）；算不出 → 进 `failed`，边原样留。
     fn recompute_root<G: crate::room::model::RoomInput>(
@@ -280,61 +259,61 @@ pub async fn recompute_dbnum_room_edges(
         records: &[G],
         out: &mut RoomEdgeRecompute,
         pieces: &mut Vec<(usize, String)>,
-        recomputed: &mut Vec<RefNo>,
-    ) {
+    ) -> bool {
+        if records.is_empty() {
+            return true;
+        }
         match rooms.calculate_for_root(records) {
             Ok(edges) => {
                 out.room_edges += edges.len();
                 pieces.push((records.len(), rooms.render_root_room_edges(records, &edges)));
-                recomputed.push(root);
+                out.recomputed += 1;
+                true
             }
-            Err(error) => out.failed.push((
-                root,
-                format!("room membership of root {root} could not be recomputed: {error:#}"),
-            )),
+            Err(error) => {
+                out.failed.push((
+                    root,
+                    format!("room membership of root {root} could not be recomputed: {error:#}"),
+                ));
+                false
+            }
         }
-    }
-    for root in &projected {
-        let records = store.records_of_root(scope, *root);
-        if records.is_empty() {
-            empty_projected.push(*root);
-            continue;
-        }
-        recompute_root(
-            rooms,
-            *root,
-            &records,
-            &mut out,
-            &mut pieces,
-            &mut recomputed,
-        );
     }
     let mut durable_read = Duration::ZERO;
-    for root in &durable {
-        let read_started = Instant::now();
-        let rows = crate::model::record_reader::durable_records_of_root(
-            target.db(),
-            refno_from_e3d(*root),
-        )
-        .await
-        .with_context(|| {
-            format!("reading the durable geometry of root {root} for the room recompute")
-        })?;
-        durable_read += read_started.elapsed();
-        let records = crate::room::model::durable_room_inputs(&rows);
-        out.durable_records += records.len();
-        if records.is_empty() {
-            continue;
+    for root in roots {
+        if let Some((receipt, records)) = store.root_snapshot(scope, root) {
+            out.projected_roots += 1;
+            if receipt.geometry_count != records.len() {
+                out.failed.push((root, format!(
+                    "incomplete room geometry: expected {}, got {}",
+                    receipt.geometry_count, records.len()
+                )));
+            } else if recompute_root(rooms, root, &records, &mut out, &mut pieces)
+                && let Some(ack) = store.publication_ack(scope, root).filter(|ack| ack.matches(&receipt))
+            {
+                refresh_acks.push((root, ack));
+            }
+        } else {
+            // 清单拍完后逐出的根也走冷读。没有回执不能证明是空根。
+            let read_started = Instant::now();
+            let rows = crate::model::record_reader::durable_records_of_root(
+                target.db(),
+                refno_from_e3d(root),
+            )
+            .await
+            .with_context(|| {
+                format!("reading the durable geometry of root {root} for the room recompute")
+            })?;
+            durable_read += read_started.elapsed();
+            let records = crate::room::model::durable_room_inputs(&rows);
+            out.durable_roots += 1;
+            out.durable_records += records.len();
+            recompute_root(rooms, root, &records, &mut out, &mut pieces);
         }
-        recompute_root(
-            rooms,
-            *root,
-            &records,
-            &mut out,
-            &mut pieces,
-            &mut recomputed,
-        );
+        // 覆盖统计按实际读取的根计，计算失败仍由 failed 阻止盖章。
+        out.covered_roots.push(root);
     }
+    out.roots = out.covered_roots.len();
     out.durable_read_ms = durable_read.as_millis();
     // 面板级处置（定向才有）作 epilogue 进**最后一笔**（F1，2026-09-19）：命中的每一根都重写之后才删面板级的边。
     // `durable_panel_members` 的证据）还在；装第一笔的话失败之后那些成员就没人找得到了（`Failed` 不盖，
@@ -344,17 +323,14 @@ pub async fn recompute_dbnum_room_edges(
         commit_publication_transaction(target.db(), statements, "room membership recompute").await?;
         out.commits += 1;
     }
-    // 只有投影里的根有进程内 ACK 可对齐；回读库的那些根没有 ACK，就绪由 D14 那一格作答。空根一并对齐（见上）。
-    for root in recomputed.iter().chain(&empty_projected) {
-        if let Some(mut ack) = store.publication_ack(scope, *root) {
-            ack.room_membership = true;
-            ack.room_generation = Some(rooms.resident_generation().to_string());
-            if store.record_publication_ack(scope, *root, ack) {
-                out.acks_refreshed += 1;
-            }
+    // 只更新参与计算的版本。提交期间重新发布的根由 record_publication_ack 再校验。
+    for (root, mut ack) in refresh_acks {
+        ack.room_membership = true;
+        ack.room_generation = Some(rooms.resident_generation().to_owned());
+        if store.record_publication_ack(scope, root, ack) {
+            out.acks_refreshed += 1;
         }
     }
-    out.recomputed = recomputed.len();
     out.elapsed_ms = started.elapsed().as_millis();
     Ok(out)
 }
