@@ -11,6 +11,7 @@
 
 mod aggregate;
 mod evidence;
+mod replay;
 pub mod runs;
 use runs::{Run, Ticket};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -565,6 +566,19 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
             run.scanned_roots += 1;
         }
     }
+    let mut replay = replay::Replay::default();
+    if let (Some(run), Some(handle)) = (
+        manual.as_mut(),
+        job.handle.as_ref().filter(|_| check_stored),
+    ) {
+        match handle.block_on(replay::verify(job, run, &inventory)) {
+            Ok(proof) => replay = proof,
+            Err(error) => {
+                log::warn!("房间源重放未完成 {error:#}");
+                run.library_rows(vec![json!({"kind":"source_unverified","status":"unknown","reason":"source_unverified"})])?;
+            }
+        }
+    }
     let mut batches = inventory.distribute();
     let shadow = manual.as_ref().map(|_| crate::room::audit::shadow::Shadow::new(calculator));
     for root in &job.roots {
@@ -582,6 +596,10 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
             }
         }
         let mut note = inventory.notes.remove(root);
+        if let Some(row)=replay.roots.remove(root) {
+            if row["empty"]==true && note.as_deref()==Some(aggregate::EMPTY) {note=None;}
+            extra.push(row);
+        }
         let mut batch = batches.remove(root).unwrap_or_default();
         let mut report = if let (Some(shadow), Some(run)) = (&shadow, manual.as_mut()) {
             let report = crate::room::audit::audit_inputs(calculator, &batch.inputs);
@@ -724,9 +742,23 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
         run.save()?;
         lock().active.insert(job.dbnum, run.clone());
         if check_stored {
-            run.library_rows(handle.block_on(crate::room::audit::storage::source_missing(
+            let mut sources=handle.block_on(crate::room::audit::storage::source_missing(
                 job.dbnum, &job.roots, &seen, calculator,
-            ))?)?;
+            ))?;
+            for row in &mut sources {
+                if let Some(reason)=row["element"].as_str().and_then(|id|replay.reasons.get(id)) {
+                    if row["noun"]==reason["noun"] {
+                        row["kind"]=json!("source_explained");
+                        row["status"]=json!("info");
+                        row["proof"]=reason.clone();
+                    }
+                }
+            }
+            if let Some(total)=replay.rows.iter_mut().find(|r|r["kind"]=="source_replay") {
+                total["without_instances"]=json!(sources.len());
+            }
+            run.library_rows(sources)?;
+            run.library_rows(replay.rows)?;
             run.library_rows(handle.block_on(crate::room::audit::storage::inventory(job.dbnum, calculator, &seen, &run.cancel))?)?;
         } else {
             run.library_rows(vec![])?;

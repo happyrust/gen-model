@@ -43,7 +43,7 @@ export const AUDIT_VIEWS: { key: AuditView; label: string; tip: string }[] = [
 ];
 
 const reasonLabels: Record<string, string> = {
-  budget_time: '积分时间耗尽', budget_depth: '细分深度上限', budget_cells: '单元数量上限',
+  source_unverified: '无法核对源模型与持久化实例', budget_time: '积分时间耗尽', budget_depth: '细分深度上限', budget_cells: '单元数量上限',
   budget_queue: '细分队列上限', invalid_interval: '区间无效', invalid_intersection: '求交失败',
   invalid_solid: '构件实体无效', invalid_room: '房间实体无效', missing_panel: '面板无可用几何',
   unconfirmed_contact: '零体积接触未定', uncertain_interval: '比例区间未定',
@@ -53,6 +53,20 @@ const reasonLabels: Record<string, string> = {
   query_unavailable: '查询不可用', protected_edge: '受保护的旧边', bounds_conflict: '记录盒冲突',
   stored_unchecked: '未检查存储', room_model_failed: '房间模型不可用'
 };
+
+/** 仅描述对应任务的 V2 结果。试算与源目录问题独立展示。 */
+export function v2Acceptance(run: ApiData): string {
+  if (run?.legacy_read_only || run?.status !== 'completed' || run.schema_version !== 3) return '';
+  if (run.v2_verdict === 'failed' || run.issues > 0) return 'V2 归属验收未通过';
+  const complete = run.confidence === 'complete' && run.v2_verdict === 'passed' && run.verdict !== 'failed' &&
+    run.unchecked === 0 && run.issues === 0 && run.failed_roots === 0 && run.observed_failures === 0 &&
+    run.provisional_changes === 0 && run.root_coverage === 1 && run.roots > 0 &&
+    run.processed === run.roots && run.scanned_roots === run.roots &&
+    run.evidence_counts?.root_replay === run.roots && run.evidence_counts?.source_replay === 1 &&
+    run.generation && run.watermark?.model_room_generation === run.generation &&
+    run.watermark.model_sesno > 0 && run.watermark.applied_sesno === run.watermark.model_sesno;
+  return complete ? 'V2 归属验收通过' : 'V2 归属验收未完成';
+}
 
 export function runCoverage(run: ApiData): string {
   const ratio = run.root_coverage;
@@ -100,6 +114,11 @@ export function auditHead(d: ApiData): AuditHead {
   const incomplete = d.queued || d.skipped_batches || d.last_error || d.missing_panels || d.unnumbered_room_panels ||
     dbList(d).some((x) => x.stored_unchecked_roots > 0 || x.failures_total > 0 || (x.expected_roots != null && x.roots !== x.expected_roots)) ||
     d.last_runs?.some((x: ApiData) => x.verdict !== 'passed') || d.verification_scope === 'diagnostic';
+  if (n === noRoom && !d.last_error && !d.skipped_batches && !d.queued && !d.missing_panels &&
+      !d.unnumbered_room_panels && d.last_runs?.length && d.last_runs.every((r: ApiData) => v2Acceptance(r) === 'V2 归属验收通过')) {
+    const note = n ? '当前诊断中有 ' + n + ' 个构件未匹配房间。' : '当前诊断未发现差异。';
+    return { text: note + '各库的验收范围与待复查项见下方整库报告。' + tail, tone: '', configured, restart, canRun: true };
+  }
   if (n && n === noRoom) return { text: `复核发现 ${n} 个构件未匹配房间，室外或管廊构件可能无需归属。${incomplete ? '部分结果待核对。' : ''}${skipped}${tail}`,
     tone: 'warn', configured, restart, canRun: true };
   if (!n && incomplete) return { text: '已核项未发现差异，尚未通过完整验收' + skipped + tail, tone: 'warn', configured, restart, canRun: true };

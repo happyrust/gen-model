@@ -44,7 +44,7 @@ const PANEL_DEGENERATE_SIN: f64 = 1e-7;
 /// 成员判据的版本。参与常驻房间代号（`ResidentRoomModel::input_version` 与
 /// `MemoryRoomCalculator::from_memory_panels`）的摘要：判据（本文件的判定口径、余量、闭合规则）
 /// 改了就改这里，代号随之换代，旧代的边与 ACK 全部作废、整库按新判据重算。
-pub(crate) const PREDICATE_VERSION: &str = "room-predicate-exact-mesh-v2.1";
+pub(crate) const PREDICATE_VERSION: &str = "room-predicate-exact-mesh-v2.2";
 
 /// 面板 `.mesh` → 判定用三角网。**全仓只有这一处定义**（常驻 [`crate::room::resident::build_tri_mesh`]
 /// 与库行那条路 `PanelMeshes::from_rows` 都经它），两条路对同一块面板建出的网格逐位相同。
@@ -80,6 +80,12 @@ impl std::fmt::Display for PanelMeshRefusal {
 
 /// [`panel_tri_mesh`] 带拒收原因的那一版。
 pub fn panel_tri_mesh_checked(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRefusal> {
+    // 优先保留精确闭壳。固定格距焊接会压掉尚有面积的窄面、合并两条不同的棱。
+    if let Ok(exact) = build_tri_mesh(mesh, matrix, true) {
+        if is_closed(&exact) {
+            return Ok(exact);
+        }
+    }
     let tri_mesh = weld_tri_mesh(mesh, matrix)?;
     if !is_closed(&tri_mesh) {
         return Err(PanelMeshRefusal::NotClosed);
@@ -94,6 +100,14 @@ pub fn element_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Option<TriMesh> {
 }
 
 fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRefusal> {
+    build_tri_mesh(mesh, matrix, false)
+}
+
+fn build_tri_mesh(
+    mesh: &PlantMesh,
+    matrix: Mat4,
+    exact: bool,
+) -> Result<TriMesh, PanelMeshRefusal> {
     if !matrix.is_finite() || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
         return Err(PanelMeshRefusal::Malformed);
     }
@@ -105,6 +119,9 @@ fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRef
         return Err(PanelMeshRefusal::Malformed);
     }
     let key_of = |p: &glam::Vec3| -> [i64; 3] {
+        if exact {
+            return p.to_array().map(|x| if x==0. {0} else {x.to_bits() as i64});
+        }
         [
             (p.x / PANEL_WELD_STEP_MM).round() as i64,
             (p.y / PANEL_WELD_STEP_MM).round() as i64,
@@ -128,7 +145,7 @@ fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRef
         let e2 = c - a;
         let cross = e1.cross(e2).length();
         let scale = e1.length() * e2.length();
-        if !(scale > 0.0) || cross <= PANEL_DEGENERATE_SIN * scale {
+        if !(scale > 0.0) || cross == 0. || (!exact && cross <= PANEL_DEGENERATE_SIN * scale) {
             continue;
         }
         let mut ids = [0u32; 3];
@@ -153,6 +170,17 @@ fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRef
         .collect();
     if points.iter().any(|p| !p.coords.magnitude().is_finite()) {
         return Err(PanelMeshRefusal::Malformed);
+    }
+    // 世界坐标舍入后可能有重合顶点。剔除折叠面后仍需通过整张网的闭合检查。
+    triangles.retain(|face| {
+        let [a, b, c] = face.map(|i| {
+            let p = points[i as usize];
+            DVec3::new(p.x as f64, p.y as f64, p.z as f64)
+        });
+        (b - a).cross(c - a).length_squared() > 0.
+    });
+    if triangles.is_empty() {
+        return Err(PanelMeshRefusal::NoTriangles);
     }
     Ok(TriMesh::with_flags(points, triangles, TriMeshFlags::MERGE_DUPLICATE_VERTICES))
 }
@@ -339,6 +367,48 @@ pub fn is_closed(mesh: &TriMesh) -> bool {
     !uses.is_empty() && uses.values().all(|&n| n % 2 == 0)
 }
 
+/// 单精度三角形相交可能把很长的斜面附近的间隙判成接触。
+/// 只在每个候选三角形对都有严格分离证据时否决，并继续检查双向包含。
+fn surfaces_may_touch(panel: &TriMesh, element: &TriMesh) -> bool {
+    let point = |p: Point<Real>| DVec3::new(p.x as f64, p.y as f64, p.z as f64);
+    let vertices = |mesh: &TriMesh, i: u32| {
+        let t = mesh.triangle(i);
+        [point(t.a), point(t.b), point(t.c)]
+    };
+    let apart = |[o, p, q]: [DVec3; 3], other: [DVec3; 3]| {
+        let n = (p - o).cross(q - o);
+        let d = other.map(|v| (v - o).dot(n));
+        let tol = 64.
+            * f64::EPSILON
+            * (p - o).length()
+            * (q - o).length()
+            * other.iter().map(|v| (*v - o).length()).fold(0., f64::max);
+        d.iter().all(|&x| x > tol) || d.iter().all(|&x| x < -tol)
+    };
+    // 对大网格复用既有空间树，只在盒子相交处进行双精度测试。
+    for i in 0..element.indices().len() {
+        let a = vertices(element, i as u32);
+        let bb = element.triangle(i as u32).local_aabb();
+        let mut hit = false;
+        let mut visit = |index: &u32| {
+            let b = vertices(panel, *index);
+            if !apart(a, b) && !apart(b, a) {
+                hit = true;
+                false
+            } else {
+                true
+            }
+        };
+        let mut visitor =
+            parry3d::query::visitors::BoundingVolumeIntersectionsVisitor::new(&bb, &mut visit);
+        panel.qbvh().traverse_depth_first(&mut visitor);
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 /// 表面相交 + 内部点判断。两张网都必须已经在世界坐标系里。
 pub fn relation_by_surfaces(panel: &TriMesh, element: &TriMesh) -> Relation {
     if !is_closed(panel) {
@@ -349,7 +419,8 @@ pub fn relation_by_surfaces(panel: &TriMesh, element: &TriMesh) -> Relation {
     }
     let identity = Isometry::identity();
     match parry3d::query::intersection_test(&identity, panel, &identity, element) {
-        Ok(true) => return Relation::Intersecting,
+        Ok(true) if surfaces_may_touch(panel,element) => return Relation::Intersecting,
+        Ok(true) => {},
         Ok(false) => {}
         Err(_) => return Relation::Undecidable("trimesh pair intersection unsupported".into()),
     }
@@ -789,6 +860,22 @@ mod tests {
             .expect("touching the surface is contact");
         assert_eq!(membership.relation, MemberRelation::Intersecting);
         assert_eq!(membership.inside_count, 0, "inside_count still counts the stored box");
+    }
+
+    #[test]
+    fn thin_closed_faces_survive_and_diagonal_gaps_are_not_contacts() {
+        let thin = panel(Vec3::ZERO, Vec3::new(0.003, 1., 1.));
+        assert_eq!(thin.indices().len(), 12);
+        assert!(is_closed(&thin));
+        let wall = box_mesh_for_test(Vec3::new(-20000., 0., 0.), Vec3::new(20000., 10., 3900.));
+        let place =
+            Mat4::from_translation(Vec3::new(6358.5, 21228.85, 0.)) * Mat4::from_rotation_z(-0.32);
+        let wall = panel_tri_mesh(&wall, place).unwrap();
+        let element = box_mesh_for_test(Vec3::new(0., -500., 1900.), Vec3::new(500., -0.4, 2100.));
+        let part = element_tri_mesh(&element, place).unwrap();
+        assert!(wall.local_aabb().intersects(part.local_aabb()));
+        assert!(!surfaces_may_touch(&wall, &part));
+        assert_eq!(relation_by_surfaces(&wall, &part), Relation::Disjoint);
     }
 
     #[test]

@@ -772,7 +772,10 @@ pub(crate) fn panel_deps_digest(
         })
         .collect();
     deps.sort();
+    // 版本键失效时，二次查找也必须区分生成器。否则会把旧网格重新写到新版本键。
     let mut digest = Sha256::new();
+    digest.update(crate::model::generator_identity::generator_fingerprint().as_bytes());
+    digest.update(b"\0");
     for token in deps {
         digest.update(token.as_bytes());
         digest.update(b"\n");

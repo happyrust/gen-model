@@ -20,6 +20,19 @@ pub(super) struct Inventory {
 }
 
 impl Inventory {
+    pub fn matches_instances(&self, counts: &BTreeMap<String, usize>) -> bool {
+        !self.incomplete
+            && self.elements.len() == counts.len()
+            && self
+                .elements
+                .iter()
+                .all(|(id, g)| !g.conflict && counts.get(id) == Some(&g.instances.len()))
+    }
+    pub fn matches_root(&self, root: RefNo, counts: &BTreeMap<String, usize>) -> bool {
+        self.roots
+            .get(&root)
+            .is_some_and(|(elements, _)| elements == counts)
+    }
     pub fn collect(&mut self, root: RefNo, mut rows: Vec<Geometry>, calc: &MemoryRoomCalculator) {
         if rows.is_empty() {
             self.notes.insert(root, EMPTY.into());

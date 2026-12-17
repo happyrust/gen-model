@@ -173,6 +173,58 @@ class ReviewTest(unittest.TestCase):
             self.export()
         self.assertEqual(path.read_bytes(), before)
 
+    def verified(self):
+        self.modern()
+        self.rows.remove(self.failed)
+        self.primary.update(v2_primary="2_3", provisional=False, status="review")
+        for pair in (self.pair, self.other):
+            pair.update(v2_member=True, interval=[pair["v3_fraction"]] * 2)
+        self.summary.update(schema_version=3, confidence="complete", verdict="review_required",
+                            provisional_changes=0, changed_primary=1, reason_counts={}, unchecked=0,
+                            predicate_version="room-predicate-exact-mesh-v2.2",
+                            oracle_version="winding-union-column-v6", v2_verdict="passed")
+        self.summary["evidence_counts"].pop("room_model_failed")
+        self.summary["evidence_counts"].update(root_replay=2, source_replay=1)
+        self.rows[0].update({k: self.summary[k] for k in MANIFEST_FIELDS})
+        for root in self.source["source_roots"]:
+            self.rows.append(dict(kind="root_replay", status="info", root=root, zone="1/9",
+                                  session=1, nodes=2, empty=False, line_only=0, elements={"1_3": 1}))
+        self.rows.append(dict(kind="source_replay", status="info", session=1, zones=1, nodes=4,
+                              instances=1, elements=1, roots=2, catalogue_gaps=0, without_instances=0))
+
+    def test_replay_binds_the_source_and_preserves_review(self):
+        self.verified()
+        report = self.export()
+        self.assertEqual((report["v2_verdict"], report["verdict"]), ("passed", "review_required"))
+        for row, patch in [(self.rows[-1], dict(instances=2)), (self.rows[-2], dict(elements={})),
+                           (self.rows[-1], dict(session=2)), (self.rows[-2], dict(empty=True)),
+                           (self.rows[-2], dict(root="1/4")),
+                           (self.pair, dict(interval=[0.3, 0.4])), (self.pair, dict(v2_member=False)),
+                           (self.other, dict(contact="touch_point")), (self.rows[-1], dict(catalogue_gaps=1))]:
+            with self.subTest(change=patch):
+                saved = copy.deepcopy(row)
+                row.update(patch)
+                with self.assertRaises(ValueError):
+                    self.export()
+                row.clear()
+                row.update(saved)
+        self.rows.pop()
+        del self.summary["evidence_counts"]["source_replay"]
+        with self.assertRaises(ValueError):
+            self.export()
+
+    def test_older_report_cannot_claim_new_acceptance(self):
+        self.modern()
+        self.summary["v2_verdict"] = "passed"
+        with self.assertRaises(ValueError):
+            self.export()
+
+    def test_wrong_watermark_cannot_claim_acceptance(self):
+        self.verified()
+        self.summary["watermark"]["model_room_generation"] = "old"
+        with self.assertRaises(ValueError):
+            self.export()
+
     def test_partial_run(self):
         self.summary["processed"] = 1
         with self.assertRaises(ValueError):

@@ -214,13 +214,28 @@ impl Run {
             )?;
         }
         for v in crate::room::audit::classify_elements(report, stored, missing) {
+            let outside = v.class == ElementClass::NoRoom
+                && stored.is_some()
+                && missing.is_empty()
+                && extra.iter().any(|r| {
+                    r["kind"] == "shadow_primary"
+                        && r["element"] == v.element
+                        && r["provisional"] == false
+                        && r["status"] == "review"
+                        && r["v2_primary"].is_null()
+                        && r["v3_primary"].is_null()
+                });
             let status = match v.class {
+                ElementClass::NoRoom if outside => "info",
                 ElementClass::Correct => continue,
                 ElementClass::NoRoom | ElementClass::Undecidable => "unknown",
                 _ => "fail",
             };
             let mut item = json!({"kind":v.class.key(),"status":status,"element":v.element,"detail":v.detail,
                 "sub":v.sub,"rooms":v.room_nums});
+            if outside {
+                item["kind"] = json!("outside_verified");
+            }
             if v.class == ElementClass::RoomModelFailed {
                 item["reason"] = json!("invalid_room");
                 evidence::mark_incomplete(&mut item);
@@ -254,14 +269,23 @@ pub fn detail(id: &str) -> anyhow::Result<Value> {
     }
     let mut v: Value = serde_json::from_slice(&std::fs::read(dir(id)?.join("summary.json"))?)?;
     anyhow::ensure!(v["run_id"] == id, "摘要编号不符");
-    if v.get("schema_version").is_none() {
+    if v["schema_version"] != evidence::SCHEMA_VERSION
+        || v["oracle_version"] != evidence::ORACLE_VERSION
+        || v["predicate_version"] != crate::room::predicate::PREDICATE_VERSION
+    {
         v["legacy_read_only"] = json!(true);
+        v.as_object_mut().unwrap().remove("v2_verdict");
+    } else if v["v2_verdict"] == "passed" {
+        // 磁盘上的摘要与明细可能在任务结束后被分别移动或截断。
+        // 再次对外展示通过之前，校验原始字节和逐项结论。
+        return checked(id, v).map(|report| report.summary);
     }
     if matches!(
         v["status"].as_str(),
         Some("queued" | "running" | "finalizing")
     ) {
         v["status"] = json!("interrupted");
+        v["v2_verdict"] = json!("incomplete");
         v["verdict"] = json!("incomplete");
         v["confidence"] = json!("incomplete");
     }
@@ -479,6 +503,29 @@ mod tests {
         let tail = findings(&id, 501, 500).unwrap();
         assert_eq!(tail["items"][2]["element"], 502);
         assert_eq!(tail["has_more"], false);
+    }
+
+    #[test]
+    fn a_summary_alone_cannot_restore_a_passing_verdict() {
+        let mut run = Run::new(42, 1, "g".into(), Value::Null);
+        run.begin().unwrap();
+        let id = &run.ticket.run_id;
+        let mut summary = run.summary();
+        summary["status"] = json!("completed");
+        summary["v2_verdict"] = json!("passed");
+        let path = dir(id).unwrap().join("summary.json");
+        std::fs::write(&path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        assert!(detail(id).is_err());
+        assert_eq!(history().unwrap()[0]["status"], "corrupt");
+        summary["status"] = json!("cancelled");
+        std::fs::write(&path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        assert!(detail(id).is_err());
+        summary["status"] = json!("completed");
+        summary["schema_version"] = json!(2);
+        std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        let old = detail(id).unwrap();
+        assert_eq!(old["legacy_read_only"], true);
+        assert!(old.get("v2_verdict").is_none());
     }
 
     #[test]

@@ -40,6 +40,16 @@ impl Group {
         })
     }
 
+    fn panels(meshes: Vec<PlantMesh>) -> Result<Self> {
+        let mut inputs = Vec::new();
+        for mesh in meshes {
+            for shell in separate_touching_shells(mesh)? {
+                inputs.push((shell, DMat4::IDENTITY));
+            }
+        }
+        Self::build(inputs)
+    }
+
     fn combine(inputs: Vec<(PlantMesh, DMat4)>) -> Result<Manifold> {
         let mut union: Option<Manifold> = None;
         for (mesh, m) in inputs {
@@ -77,6 +87,63 @@ impl Group {
     }
 }
 
+/// 只沿恰有两面共用的棱连通三角形。多壳共棱必须能拆回各自闭合、
+/// 同向且内部可分离的壳，才可作为并集，避免把内腔填实。
+fn separate_touching_shells(mesh: PlantMesh) -> Result<Vec<PlantMesh>> {
+    let mut edges = BTreeMap::<_, Vec<usize>>::new();
+    for (index, face) in mesh.indices.chunks_exact(3).enumerate() {
+        for i in 0..3 {
+            let (a, b) = (face[i], face[(i + 1) % 3]);
+            edges.entry((a.min(b), a.max(b))).or_default().push(index);
+        }
+    }
+    if edges.values().all(|v| v.len() <= 2) {
+        return Ok(vec![mesh]);
+    }
+    let mut neighbors = vec![Vec::new(); mesh.indices.len() / 3];
+    for faces in edges.values() {
+        if let [i, j] = faces[..] {
+            neighbors[i].push(j);
+            neighbors[j].push(i);
+        }
+    }
+    let mut seen = vec![false; neighbors.len()];
+    let mut shells = vec![];
+    let mut prior = Vec::<Solid>::new();
+    for i in 0..seen.len() {
+        if seen[i] {
+            continue;
+        }
+        let mut todo = vec![i];
+        let mut part = PlantMesh::default();
+        let mut ids = BTreeMap::new();
+        while let Some(face) = todo.pop() {
+            if std::mem::replace(&mut seen[face], true) {
+                continue;
+            }
+            for &id in &mesh.indices[face * 3..face * 3 + 3] {
+                let k = ids.entry(id).or_insert_with(|| {
+                    part.vertices.push(mesh.vertices[id as usize]);
+                    (part.vertices.len() - 1) as u32
+                });
+                part.indices.push(*k);
+            }
+            todo.extend(neighbors[face].iter().copied());
+        }
+        let solid = Solid::build(&part, DMat4::IDENTITY)?;
+        for other in &prior {
+            ensure!(
+                solid.signed.signum() == other.signed.signum()
+                    && oracle::interiors_separated(&solid, other),
+                "共棱闭壳的内部无法证明分离"
+            );
+        }
+        prior.push(solid);
+        shells.push(part);
+    }
+    Ok(shells)
+}
+
 #[derive(Default)]
 pub(crate) struct Shadow {
     rooms: BTreeMap<String, Group>,
@@ -95,7 +162,7 @@ impl Shadow {
             .map(|r| (r.room.to_string(), r.room_num.clone()))
             .collect();
         for (room, meshes) in calc.audit_room_meshes() {
-            match Group::build(meshes.into_iter().map(|m|(m,DMat4::IDENTITY)).collect()){
+            match Group::panels(meshes){
                 Ok(group)=>{result.rooms.insert(room,group);}
                 Err(e)=>result.errors.push(json!({"kind":"room_model_failed","reason":"invalid_room","status":"unknown","room":room,"detail":e.to_string()})),
             }
@@ -323,4 +390,32 @@ fn overlapping_instances_and_room_pieces_are_unioned() {
     let e = group(&[(0., 6.), (4., 10.)]);
     let room = group(&[(0., 3.), (2., 6.)]);
     assert!((e.fraction(&room).unwrap() - 0.6).abs() < 1e-7);
+}
+
+#[test]
+fn shared_edge_preserves_two_closed_shells_and_rejects_a_hole() {
+    use crate::room::model::box_mesh_for_test;
+    use glam::Vec3;
+    let mut first = box_mesh_for_test(Vec3::ZERO, Vec3::ONE);
+    let second = box_mesh_for_test(Vec3::new(1., 1., 0.), Vec3::new(2., 2., 1.));
+    let map: Vec<_> = second
+        .vertices
+        .iter()
+        .map(|v| {
+            if let Some(i) = first.vertices.iter().position(|p| p == v) {
+                i as u32
+            } else {
+                first.vertices.push(*v);
+                (first.vertices.len() - 1) as u32
+            }
+        })
+        .collect();
+    first
+        .indices
+        .extend(second.indices.iter().map(|&i| map[i as usize]));
+    let shells = separate_touching_shells(first.clone()).unwrap();
+    assert_eq!(shells.len(), 2);
+    assert!((Group::panels(vec![first.clone()]).unwrap().union.volume() - 2.).abs() < 1e-10);
+    first.indices.truncate(first.indices.len() - 3);
+    assert!(Group::panels(vec![first]).is_err());
 }
