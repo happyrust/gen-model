@@ -150,7 +150,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
         </button>
         <button
           v-if="!db.initActive && issueTotal > 0"
-          id="init-prog-retry"
+          id="init-prog-retry" v-show="ui.curView !== 'wizard'"
           type="button"
           class="btn-sm primary"
           @click="db.retryFailedInit()"

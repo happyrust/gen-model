@@ -1574,7 +1574,18 @@ fn rooms_ok(generation: &str, n: usize) -> proto::RoomsRead {
                 name: if i % 2 == 0 { format!("/1RX-RM01-R{}", 900 - i) } else { String::new() },
                 dbnum: if i % 3 == 2 { None } else { Some(7997) },
                 panel_count: i as u32,
+                panel_refnos: match i {
+                    0 => Some(vec![]),
+                    1 => Some(vec!["24381_300".into()]),
+                    _ => None,
+                },
+                missing_panel_refnos: (i == 1).then(|| vec!["24381_300".into()]),
                 member_count: if i % 4 == 3 { None } else { Some(10 * i as u64) },
+                member_counts_by_dbnum: match i {
+                    0 => Some(Default::default()),
+                    i if i % 4 == 3 => None,
+                    _ => Some([("8000".to_string(), 10 * i as u64)].into()),
+                },
             })
             .collect(),
         ..Default::default()
@@ -1649,6 +1660,12 @@ async fn rooms_01_first_read_sends_exactly_one_command_and_waits_for_the_result(
     let r = req.await.unwrap();
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("\"state\":\"ok\"") && !r.body.contains("\"read\""), "读取结果摊在顶层：{}", r.body);
+    let body: serde_json::Value = r.json();
+    assert_eq!(body["rooms"][0]["panel_refnos"], serde_json::json!([]));
+    assert_eq!(body["rooms"][1]["panel_refnos"], serde_json::json!(["24381_300"]));
+    assert!(body["rooms"][2].get("panel_refnos").is_none());
+    assert_eq!(body["rooms"][1]["missing_panel_refnos"], serde_json::json!(["24381_300"]));
+    assert!(body["rooms"][2].get("missing_panel_refnos").is_none());
     let list: proto::RoomList = r.json();
     assert_eq!((list.schema, list.agent_version.as_str(), list.seq), (proto::SCHEMA, deploy_agent::AGENT_VERSION, 1));
     assert!(list.at.is_some(), "带收到时刻");

@@ -279,8 +279,17 @@ pub struct RoomRow {
     /// 所在的库；后端答不出是 `null`。
     pub dbnum: Option<u32>,
     pub panel_count: u32,
+    /// 登记的边界面板编号。缺省表示后端没有提供完整清单。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_refnos: Option<Vec<String>>,
+    /// 同一代登记面板中没有可用几何的编号。缺省表示未知。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_panel_refnos: Option<Vec<String>>,
     /// 归属构件数（按库里的归属关系去重，不含管道分支本身和直管段）；不知道是 `null`，不是 0。
     pub member_count: Option<u64>,
+    /// 按成员所属设计库汇总。老后端或无法确定时不提供，确定没有构件时给空对象。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_counts_by_dbnum: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 /// 读一次房间清单的结果：代理的 `BackendEvent::Rooms` 直接带它，[`RoomList`] 把它摊在顶层。

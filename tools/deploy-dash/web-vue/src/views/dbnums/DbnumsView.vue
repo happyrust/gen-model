@@ -56,7 +56,7 @@ function onBodyChange(e: Event): void {
       <button id="btn-dbnum-rebuild" class="btn-sm" :class="{ hidden: db.gate.rebuildHidden }" @click="status.confirmRebuildRooms()">重新初始化房间模型…</button>
     </div>
     <p id="dbnum-room-note" class="card-note">{{ db.gate.note }}</p>
-    <InitProgressPanel />
+    <InitProgressPanel v-if="ui.curView !== 'wizard'" />
     <div class="table-scroll tall">
       <table class="data-table">
         <thead id="dbnums-head"><tr>

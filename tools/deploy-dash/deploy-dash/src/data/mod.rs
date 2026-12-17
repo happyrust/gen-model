@@ -100,6 +100,8 @@ pub enum Command {
     Doctor,
     Configure(ProjectForm),
     ListDbnums,
+    /// 模拟代理完成初始化后，同步内存中的库状态。
+    MarkDbnumsInitialized(Vec<u32>),
     /// 读一次房间清单：结果以 `UiEvent::Rooms` 回来，读不到也要回（带 `state` 和原因）——每个命令必有一个事件。
     ListRooms,
     /// 读一次 `rs-server` `/forward` 测试人员清单：结果以 `UiEvent::RsForwardUsers` 回来。

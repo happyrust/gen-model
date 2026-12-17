@@ -165,36 +165,13 @@ impl Settled {
     }
 }
 
-/// 归属强度全序（ADR-010 §5 前两键）：`inside_count` 降序 -> `center_dist` 升序。缺的一格算最弱：
-/// 老边没有强度字段，不能当 0 / 0.0 参与比较——`center_dist` 补 0.0 会让它在平局里排到最前（FR-008）。
-fn strength_cmp(a: (Option<u8>, Option<f32>), b: (Option<u8>, Option<f32>)) -> Ordering {
-    let inside = match (a.0, b.0) {
-        (Some(x), Some(y)) => y.cmp(&x),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    };
-    inside.then_with(|| match (a.1, b.1) {
-        (Some(x), Some(y)) => x.total_cmp(&y),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
-    })
-}
-
-fn edge_strength(edge: &Edge) -> (Option<u8>, Option<f32>) {
-    (edge.inside_count, edge.center_dist)
-}
-
-/// 主房间口径（与 `fn::room_relate_of` 同序）：体积比例降序为第一键（缺的算最弱），再接 [`strength_cmp`]。
 fn edge_cmp(a: &Edge, b: &Edge) -> Ordering {
-    let fraction = match (a.overlap_fraction, b.overlap_fraction) {
-        (Some(x), Some(y)) => y.total_cmp(&x),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+    let key = |e: &Edge| aios_database::room::strength::RoomStrength {
+        overlap_fraction: e.overlap_fraction,
+        inside_count: e.inside_count,
+        center_dist: e.center_dist,
     };
-    fraction.then_with(|| strength_cmp(edge_strength(a), edge_strength(b)))
+    key(a).strongest_first(key(b))
 }
 
 /// 与 `fn::room_code` 同构：前缀 = 房间名去掉首 `/` 后按 `-` 分割的首段；
@@ -240,7 +217,9 @@ fn merge_edges(self_refno: RefU64, edges: Vec<Edge>) -> Vec<Edge> {
                 let current = slot.get_mut();
                 // 平局保自身边：强度一样时「自己在房里」比「成员在房里」说得更直接。
                 let ord = edge_cmp(&edge, current)
-                    .then_with(|| (edge.holder != self_refno).cmp(&(current.holder != self_refno)));
+                    .then_with(|| (edge.holder != self_refno).cmp(&(current.holder != self_refno)))
+                    .then_with(|| edge.panel.0.cmp(&current.panel.0))
+                    .then_with(|| edge.holder.0.cmp(&current.holder.0));
                 if ord.is_lt() {
                     *current = edge;
                 }
@@ -309,6 +288,7 @@ fn parse_center_dist(value: Option<&Value>) -> Result<Option<f32>> {
     };
     value
         .as_f64()
+        .filter(|dist| *dist >= 0. && (*dist as f32).is_finite())
         .map(|dist| Some(dist as f32))
         .ok_or_else(|| anyhow!("center_dist 不是数：{value}"))
 }
@@ -346,7 +326,7 @@ fn edges_sql(pe_key: &str, refno_u64: u64) -> String {
         "LET $kids = (SELECT VALUE in FROM inst_relate WHERE anc CONTAINS {refno_u64}); \
          LET $targets = array::distinct(array::append($kids, {pe_key})); \
          SELECT in, room_num, inside_count, center_dist, relation, overlap_fraction, out \
-         FROM array::flatten(($targets)<-room_relate);"
+         FROM array::flatten(($targets)<-room_relate) WHERE out.deleted != true;"
     )
 }
 
@@ -727,6 +707,34 @@ pub async fn element_rooms(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn strength_cmp(a: (Option<u8>, Option<f32>), b: (Option<u8>, Option<f32>)) -> Ordering {
+        let key = |(inside_count, center_dist)| aios_database::room::strength::RoomStrength {
+            inside_count, center_dist, overlap_fraction: None,
+        };
+        key(a).strongest_first(key(b))
+    }
+    #[test]
+    fn snapshot_rank_replay() {
+        let Ok(path) = std::env::var("AIOS_ROOM_RANK_FIXTURE") else { return; };
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let mut edges = case["edges"].as_array().unwrap().clone();
+            for (i, e) in edges.iter_mut().enumerate() {
+                e["holder"] = case["element"].clone();
+                e["room_refno"] = serde_json::json!(format!("7000_{}", i + 1));
+                e["panel_refno"] = serde_json::json!(format!("7100_{}", i + 1));
+            }
+            for _ in 0..2 {
+                let reply = serde_json::json!({"calculation_status":"computed","memberships":edges});
+                let (merged, _) = read_through_reply_answer(refno(1), &reply).unwrap();
+                assert_eq!(merged[0].room_num, case["db_primary"], "{}",case["element"]);
+                edges.reverse();
+            }
+        }
+        println!("room rank replay {} cases, two orders", cases.len());
+    }
+
 
     fn refno(n: u64) -> RefU64 {
         RefU64(n)
@@ -752,6 +760,22 @@ mod tests {
     }
 
     /// 体积比例是第一键：比例大的胜过 `inside_count` 更大的；没有比例的排在有比例的后面。
+    #[test]
+    fn read_through_parser_retains_volume_and_order_while_merging() {
+        let mut edges = vec![
+            serde_json::json!({"room_refno":"7000_5","panel_refno":"7000_1","holder":"8000_1","room_num":"R101","inside_count":8,"center_dist":1,"overlap_fraction":0.2}),
+            serde_json::json!({"room_refno":"7000_6","panel_refno":"7000_2","holder":"8000_2","room_num":"R102","inside_count":3,"center_dist":2,"overlap_fraction":0.7,"relation":"intersecting"}),
+        ];
+        for _ in 0..2 {
+            let reply=serde_json::json!({"calculation_status":"computed","memberships":edges});
+            let (ordered,_)=read_through_reply_answer(refno(1),&reply).unwrap();
+            assert_eq!(ordered[0].room_num,"R102");
+            assert_eq!(ordered[0].relation.as_deref(),Some("intersecting"));
+            assert_eq!(ordered[0].overlap_fraction,Some(0.7));
+            edges.reverse();
+        }
+    }
+
     #[test]
     fn overlap_fraction_orders_before_inside_count() {
         let with = |panel: u64, room: u64, num: &str, inside: u8, fraction: Option<f64>| Edge {
@@ -843,7 +867,7 @@ mod tests {
         assert!(
             sql.contains(
                 "SELECT in, room_num, inside_count, center_dist, relation, overlap_fraction, out \
-                 FROM array::flatten(($targets)<-room_relate);"
+                 FROM array::flatten(($targets)<-room_relate) WHERE out.deleted != true;"
             ),
             "{sql}"
         );

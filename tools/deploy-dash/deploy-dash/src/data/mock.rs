@@ -155,6 +155,7 @@ struct Sim {
     root: String,
     ports: [u16; 4],
     configured: bool,
+    initialized_dbs: std::collections::HashSet<u32>,
     project: Option<ProjectInfo>,
     /// 场景自带的工程叫什么；`None` = 样例工程的名字。
     project_name: Option<String>,
@@ -410,6 +411,7 @@ impl Sim {
             root: opts.root,
             ports: opts.ports,
             configured: false,
+            initialized_dbs: Default::default(),
             project: None,
             project_name: None,
             svcs: [SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped()],
@@ -509,10 +511,12 @@ impl Sim {
             Command::RefreshNow => self.push_snapshot(),
             Command::Fixture(f) => self.apply_fixture(f),
             Command::InjectFault(f) => self.inject(f),
+            Command::MarkDbnumsInitialized(dbs) => self.initialized_dbs.extend(dbs),
             Command::ListDbnums => {
                 let rows = DBNUMS
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow {
+                    .map(|&(dbnum, initialized, name, file_size)| (dbnum, initialized || self.initialized_dbs.contains(&dbnum), name, file_size))
+                    .map(|(dbnum, initialized, name, file_size)| DbnumRow {
                         dbnum,
                         initialized,
                         db_type: "DESI".into(),

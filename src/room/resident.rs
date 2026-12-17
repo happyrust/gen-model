@@ -486,6 +486,10 @@ impl ResidentRoomModel {
                 has_neg: false,
             });
             entry.world_aabb.merge(&inst.world_aabb);
+            if !aabb_is_usable(&entry.world_aabb) {
+                invalid.insert(inst.refno);
+                continue;
+            }
             entry.has_neg |= inst.has_neg;
             for geo in &inst.insts {
                 entry.insts.push(ResidentInst {

@@ -1,7 +1,9 @@
 //! 房间计算器冻结、跨库/定向房间边重算与房间代号 ACK 对齐（ADR-073 D12 / D13）。
 //! 从 [`crate::model::db_adapter`] 剥离，使模型落库适配器聚焦几何记录持久化。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use aios_core::RefnoEnum;
+use crate::room::model::{ElementRoomEdge, RoomInput, merge_root_edges};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -226,7 +228,9 @@ pub async fn recompute_dbnum_room_edges(
         }
         RootScope::Targeted { roots, panel_statements } => (roots.to_vec(), panel_statements),
     };
-    recompute_room_roots(target, store, dbnum, rooms, roots, panel_statements).await
+    recompute_room_roots(
+        target, store, dbnum, rooms, roots, panel_statements, matches!(root_scope, RootScope::All),
+    ).await
 }
 
 /// 清单只决定要处理哪些根，逐根读取时才决定用哪一份几何。
@@ -237,6 +241,7 @@ pub(crate) async fn recompute_room_roots(
     rooms: &crate::room::model::MemoryRoomCalculator,
     mut roots: Vec<RefNo>,
     panel_statements: &str,
+    full: bool,
 ) -> anyhow::Result<RoomEdgeRecompute> {
     let started = Instant::now();
     // 从读取几何到重写房间边都不能跨过同库子树的墓碑。
@@ -249,28 +254,27 @@ pub(crate) async fn recompute_room_roots(
         panel_statements: panel_statements.matches(";\n").count(),
         ..Default::default()
     };
-    let mut pieces: Vec<(usize, String)> = Vec::new();
+    // 冷热根共用一批，只留构件标识和边，逐根释放实例与网格。
+    let mut batch = RoomBatch::default();
     let mut refresh_acks = Vec::new();
-    // 两种来源共用一段：算得出 → 渲成这一根的语句块（装块按构件数：一构件一句 DELETE、成员边一句
-    // INSERT，不按几何条数）；算不出 → 进 `failed`，边原样留。
-    fn recompute_root<G: crate::room::model::RoomInput>(
+    fn recompute_root<G: RoomInput>(
         rooms: &crate::room::model::MemoryRoomCalculator,
         root: RefNo,
         records: &[G],
         out: &mut RoomEdgeRecompute,
-        pieces: &mut Vec<(usize, String)>,
+        batch: &mut RoomBatch,
     ) -> bool {
         if records.is_empty() {
             return true;
         }
+        let elements = records.iter().map(RoomInput::element).collect::<BTreeSet<_>>();
         match rooms.calculate_for_root(records) {
             Ok(edges) => {
-                out.room_edges += edges.len();
-                pieces.push((records.len(), rooms.render_root_room_edges(records, &edges)));
-                out.recomputed += 1;
+                batch.add(root, elements, edges);
                 true
             }
             Err(error) => {
+                batch.protected.extend(elements);
                 out.failed.push((
                     root,
                     format!("room membership of root {root} could not be recomputed: {error:#}"),
@@ -284,11 +288,12 @@ pub(crate) async fn recompute_room_roots(
         if let Some((receipt, records)) = store.root_snapshot(scope, root) {
             out.projected_roots += 1;
             if receipt.geometry_count != records.len() {
+                batch.protected.extend(records.iter().map(RoomInput::element));
                 out.failed.push((root, format!(
                     "incomplete room geometry: expected {}, got {}",
                     receipt.geometry_count, records.len()
                 )));
-            } else if recompute_root(rooms, root, &records, &mut out, &mut pieces)
+            } else if recompute_root(rooms, root, &records, &mut out, &mut batch)
                 && let Some(ack) = store.publication_ack(scope, root).filter(|ack| ack.matches(&receipt))
             {
                 refresh_acks.push((root, ack));
@@ -308,16 +313,25 @@ pub(crate) async fn recompute_room_roots(
             let records = crate::room::model::durable_room_inputs(&rows);
             out.durable_roots += 1;
             out.durable_records += records.len();
-            recompute_root(rooms, root, &records, &mut out, &mut pieces);
+            recompute_root(rooms, root, &records, &mut out, &mut batch);
         }
         // 覆盖统计按实际读取的根计，计算失败仍由 failed 阻止盖章。
         out.covered_roots.push(root);
     }
     out.roots = out.covered_roots.len();
     out.durable_read_ms = durable_read.as_millis();
+    let (recomputed, pieces) = batch.render(rooms, &mut out);
+    out.recomputed = recomputed.len();
+    // 共享构件的其他根可能在归并时才发现未算齐，不能提前确认这些根。
+    let failed: BTreeSet<_> = out.failed.iter().map(|(root, _)| *root).collect();
+    let panel_statements = if out.failed.is_empty() { panel_statements } else { "" };
     // 面板级处置（定向才有）作 epilogue 进**最后一笔**（F1，2026-09-19）：命中的每一根都重写之后才删面板级的边。
     // `durable_panel_members` 的证据）还在；装第一笔的话失败之后那些成员就没人找得到了（`Failed` 不盖，
     let transactions = pack_publication_transactions("", &pieces, panel_statements, false);
+    if full && !transactions.is_empty() {
+        begin_full_recompute(target.db(), dbnum, rooms.resident_generation()).await?;
+        store.note_room_generation_stamped(dbnum, None);
+    }
     for statements in &transactions {
         out.max_transaction_bytes = out.max_transaction_bytes.max(statements.len());
         commit_publication_transaction(target.db(), statements, "room membership recompute").await?;
@@ -325,6 +339,9 @@ pub(crate) async fn recompute_room_roots(
     }
     // 只更新参与计算的版本。提交期间重新发布的根由 record_publication_ack 再校验。
     for (root, mut ack) in refresh_acks {
+        if failed.contains(&root) {
+            continue;
+        }
         ack.room_membership = true;
         ack.room_generation = Some(rooms.resident_generation().to_owned());
         if store.record_publication_ack(scope, root, ack) {
@@ -333,6 +350,60 @@ pub(crate) async fn recompute_room_roots(
     }
     out.elapsed_ms = started.elapsed().as_millis();
     Ok(out)
+}
+
+/// 不同根可能提供同一构件的不同摆放。先按构件收齐，再按面板取最强边。
+#[derive(Default)]
+struct RoomBatch {
+    roots: Vec<(RefNo, BTreeSet<RefnoEnum>)>,
+    edges: Vec<ElementRoomEdge>,
+    protected: BTreeSet<RefnoEnum>,
+}
+
+impl RoomBatch {
+    fn add(&mut self, root: RefNo, elements: BTreeSet<RefnoEnum>, edges: Vec<ElementRoomEdge>) {
+        self.roots.push((root, elements));
+        self.edges.extend(edges);
+    }
+
+    fn render(self, rooms: &crate::room::model::MemoryRoomCalculator, out: &mut RoomEdgeRecompute)
+        -> (Vec<RefNo>, Vec<(usize, String)>)
+    {
+        let mut by_element: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for edge in merge_root_edges(self.edges) {
+            by_element.entry(edge.member.refno).or_default().push(edge);
+        }
+        let mut written = BTreeSet::new();
+        let mut pieces = Vec::new();
+        let mut recomputed = Vec::new();
+        for (root, elements) in self.roots {
+            if elements.is_disjoint(&self.protected) {
+                recomputed.push(root);
+            } else {
+                out.failed.push((root, format!("共享构件所在根未算齐，保留旧边 {root}")));
+            }
+            let new: Vec<_> = elements.into_iter()
+                .filter(|id| !self.protected.contains(id) && written.insert(*id)).collect();
+            if new.is_empty() { continue; }
+            let edges: Vec<_> = new.iter().filter_map(|id| by_element.remove(id)).flatten().collect();
+            out.room_edges += edges.len();
+            pieces.push((new.len(), rooms.render_element_edges(new, &edges)));
+        }
+        (recomputed, pieces)
+    }
+}
+
+/// 写第一批前撤回整库承诺。中断或回退后冷根无法再借旧水位答就绪。
+async fn begin_full_recompute(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, dbnum: u32, generation: &str)
+    -> anyhow::Result<()>
+{
+    let generation = crate::store_ops::dbnum_state::escape_surql_str(generation);
+    db.query(format!(
+        "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = NONE, \
+         model_room_stray_generations = array::union(model_room_stray_generations ?? [], ['{generation}']);"
+    )).await?.check()?;
+    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    Ok(())
 }
 
 /// 定向重算成功盖章那一刻（`batch_worker::run_targeted_room_recompute`，F3 2026-09-19）：投影里本库 ACK 房间代号在准入链上
@@ -393,4 +464,83 @@ pub async fn refresh_room_reference_before_task(
         println!("dbnum={dbnum} {line}");
     }
     refresh
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use crate::room::model::{RoomPanelMap, RoomPanels, MemoryRoomCalculator, RoomMember, box_mesh_for_test};
+    use crate::room::predicate::MemberRelation;
+
+    fn calculator() -> MemoryRoomCalculator {
+        let panels = [RefnoEnum::from("7000_1"),RefnoEnum::from("7000_2")];
+        let map = RoomPanelMap{
+            rooms: panels.iter().enumerate().map(|(i,panel)|RoomPanels{
+                room:RefnoEnum::from(format!("7000_{}",10+i).as_str()),
+                room_num:format!("R{}",i+1),panels:vec![*panel]
+            }).collect(),
+            all_panels:panels.into_iter().collect(),
+        };
+        MemoryRoomCalculator::from_memory_panels(map,panels.into_iter().map(|id|(id,
+            box_mesh_for_test(glam::Vec3::ZERO,glam::Vec3::ONE),glam::Mat4::IDENTITY))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn shared_member_keeps_both_placements_and_protects_old_edges() -> anyhow::Result<()> {
+        let db=surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("room_shared").await?;
+        let rooms = calculator();
+        let element=RefnoEnum::from("24384_7");
+        let edge=|panel: &str, num: &str,f| ElementRoomEdge {
+            panel:panel.into(), room_num:num.to_owned(),
+            member:RoomMember{refno:element,inside_count:2,center_dist:3.,
+                overlap_fraction:Some(f),relation:Some(MemberRelation::Intersecting)}
+        };
+        for order in [[1,2],[2,1]] {
+            let mut batch=RoomBatch::default();
+            for i in order {
+                let edges=if i==1 {vec![edge("7000_1","R1",0.3)]} else {
+                    vec![edge("7000_2","R2",0.8),edge("7000_1","R1",0.6)]
+                };
+                batch.add(RefNo::new(24384,i),BTreeSet::from([element]),edges);
+            }
+            let mut out=RoomEdgeRecompute::default();
+            let (roots,pieces)=batch.render(&rooms,&mut out);
+            assert_eq!((roots.len(),pieces.len(),out.room_edges),(2,1,2));
+            commit_publication_transaction(&db,&pieces[0].1,"room test").await?;
+            let mut blocked=RoomBatch::default();
+            blocked.protected.insert(element);
+            blocked.add(RefNo::new(24384,1),BTreeSet::from([element]),vec![]);
+            let (roots,pieces)=blocked.render(&rooms,&mut out);
+            assert!(roots.is_empty() && pieces.is_empty() && out.failed.len()==1);
+            let mut values:Vec<f64>=db.query("SELECT VALUE overlap_fraction FROM room_relate;").await?.check()?.take(0)?;
+            values.sort_by(f64::total_cmp);
+            assert_eq!(values,[0.6,0.8]);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_batches_revoke_the_old_stamp_even_after_rollback() -> anyhow::Result<()> {
+        use crate::room::recompute::{plan_startup_room_check,StartupRoomCheckPlan};
+        use crate::room::resident::RoomUpdateRecord;
+        use crate::store_ops::dbnum_state::DbnumState;
+        let db=surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("room_interrupt").await?;
+        db.query("CREATE dbnum_watermark:8000 SET dbnum = 8000, model_room_generation = 'old', model_sesno = 24;").await?.check()?;
+        begin_full_recompute(&db,8000,"new").await?;
+        commit_publication_transaction(&db,"CREATE test_batch:one;","room test").await?;
+        assert!(commit_publication_transaction(&db,"THROW 'injected';","room test").await.is_err());
+        let mut r = db.query("SELECT model_room_generation, model_sesno, model_room_stray_generations FROM dbnum_watermark:8000;").await?.check()?;
+        let rows: Vec<serde_json::Value>=r.take(0)?;
+        assert!(rows[0]["model_room_generation"].is_null());
+        assert_eq!(rows[0]["model_sesno"],24);
+        assert_eq!(rows[0]["model_room_stray_generations"],serde_json::json!(["new"]));
+        let states=[DbnumState{dbnum:8000,model_room_stray_generations:vec!["new".into()],..Default::default()}];
+        let record=RoomUpdateRecord{room_updated_at:"t".into(),room_dbnum_sesnos:BTreeMap::new(),generation:"old".into()};
+        for generation in ["old","new"] {
+            assert!(matches!(plan_startup_room_check(&BTreeSet::new(),&states,Some(&record),generation),StartupRoomCheckPlan::NeedsFullInit));
+        }
+        Ok(())
+    }
 }
