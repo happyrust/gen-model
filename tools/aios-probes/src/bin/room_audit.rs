@@ -1,6 +1,6 @@
 //! 房间归属复核：整库生成一遍（进程内 `mem`，与 `e3d_persist_smoke` 同一条生成路），冻生产那台房间计算器，
 //! 逐件把生产判据的结论与判定器（`room::audit`：表面相交 + 体积求交）并排，统计生产判据错了多少。
-//! 只读：不落库、不写边。
+//! --snapshot 只读本机隔离快照，跳过建表、生成和边写入，使用标准整库复核报告。
 //! $env:AIOS_STORE_MODE="mem"; cargo run -p aios-probes --release --bin room_audit -- --dbnum 7997
 
 use std::collections::BTreeSet;
@@ -16,29 +16,34 @@ use aios_database::room::audit::{AuditClass, AuditRow, audit_records};
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    let mut snapshot = false;
     let mut dbnum = 7997u32;
     let mut out: Option<PathBuf> = None;
     let mut limit_roots: Option<usize> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--snapshot" => snapshot = true,
             "--dbnum" => dbnum = args.next().context("--dbnum 少了取值")?.parse().context("--dbnum 不是数字")?,
             "--out" => out = Some(args.next().context("--out 少了取值")?.into()),
             "--limit-roots" => {
-                limit_roots = Some(args.next().context("--limit-roots 少了取值")?.parse().context("--limit-roots 不是数字")?)
+                limit_roots = Some(
+                    args.next()
+                        .context("--limit-roots 少了取值")?
+                        .parse()
+                        .context("--limit-roots 不是数字")?,
+                )
             }
-            other => anyhow::bail!("认不得的参数 {other}；只有 --dbnum <n>、--out <dir>、--limit-roots <n>"),
+            other => anyhow::bail!("认不得的参数 {other}；只有 --snapshot、--dbnum <n>、--out <dir>、--limit-roots <n>"),
         }
     }
-    let out = out.unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../output")
-            .join(format!("room-audit-{dbnum}-{}", chrono::Local::now().format("%Y%m%d")))
-    });
-
     anyhow::ensure!(
-        matches!(aios_database::options::store_mode(), aios_database::options::StoreMode::Mem),
-        "复核只在进程内介质上跑：先设 AIOS_STORE_MODE=mem"
+        aios_database::options::store_mode().is_durable() == snapshot,
+        "快照复核需要 rocksdb 和 --snapshot，重新生成需要 mem"
+    );
+    anyhow::ensure!(
+        !snapshot || (limit_roots.is_none() && out.is_none()),
+        "快照只支持整库，使用标准复核目录"
     );
     anyhow::ensure!(
         aios_database::options::room_membership(),
@@ -47,22 +52,63 @@ async fn main() -> anyhow::Result<()> {
     );
     let started = Instant::now();
     let db_option = aios_core::get_db_option();
-    aios_core::SUL_DB.connect("mem://").await?;
-    aios_core::SUL_DB.use_ns(&db_option.surreal_ns).use_db(&db_option.project_name).await?;
-    aios_core::SUL_DB.query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL).await?.check()?;
+    if snapshot {
+        let port: u16 = std::env::var("ROOM_AUDIT_SNAPSHOT_PORT")?.parse()?;
+        let url = format!("ws://{}:{port}", std::net::Ipv4Addr::LOCALHOST);
+        aios_core::SUL_DB.connect(url.as_str()).await?;
+        aios_core::SUL_DB
+            .signin(surrealdb::opt::auth::Root {
+                username: &db_option.v_user,
+                password: &db_option.v_password,
+            })
+            .await?;
+    } else {
+        aios_core::SUL_DB.connect("mem://").await?;
+    }
+    aios_core::SUL_DB
+        .use_ns(&db_option.surreal_ns)
+        .use_db(&db_option.project_name)
+        .await?;
+    if !snapshot {
+        aios_core::SUL_DB
+            .query(aios_database::model::inst_relate::INST_RELATE_INDEX_SQL)
+            .await?
+            .check()?;
+    }
 
     // 与 `bootstrap` 启动段同一步：装常驻房间模型，再记结局（生命周期由它从「未评估」改成 Ready / Degraded）。
     let init = aios_database::room::resident::rebuild_resident_model(aios_database::room::load::RoomLoadPolicy::Reuse).await;
     aios_database::room::resident::record_startup_init(init.as_ref()).await;
     let init = init.context("装常驻房间模型")?;
     println!("ROOMS expected_dbnums={:?} 用时={:?}", init.expected_dbnums(), started.elapsed());
+    if snapshot {
+        use aios_database::room::audit_ledger::{runs::detail, start};
+        let ticket = start(dbnum).await?;
+        println!("RUN {} roots={}", ticket.run_id, ticket.roots);
+        loop {
+            let summary = detail(&ticket.run_id)?;
+            match summary["status"].as_str() {
+                Some("queued" | "running" | "finalizing") => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+                Some("completed") => {
+                    println!("{summary}");
+                    return Ok(());
+                }
+                _ => anyhow::bail!("整库复核中止 {summary}"),
+            }
+        }
+    }
+    let out = out.unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../output")
+            .join(format!("room-audit-{dbnum}-{}", chrono::Local::now().format("%Y%m%d")))
+    });
+
     let rooms_at = started.elapsed();
 
     // 与生产 `model_refresh` 同口径：开工冻一台计算器传进生成，bake 时就按生产房间关卡写边；复核用同一台。
     let calculator = std::sync::Arc::new(
-        aios_database::room::edge_recompute::frozen_room_calculator()?.with_context(|| {
-            format!("冻不出房间计算器：{}", aios_database::options::room_membership_off_reason())
-        })?,
+        aios_database::room::edge_recompute::frozen_room_calculator()?
+            .with_context(|| format!("冻不出房间计算器：{}", aios_database::options::room_membership_off_reason()))?,
     );
     let service = E3dModelService::from_current().await.context("打开生成服务")?;
     let mut roots = service
@@ -138,7 +184,10 @@ async fn main() -> anyhow::Result<()> {
     });
     std::fs::write(out.join("summary.json"), serde_json::to_string_pretty(&summary)?)?;
     let mut csv = std::io::BufWriter::new(std::fs::File::create(out.join("diffs.csv"))?);
-    writeln!(csv, "element,label,panel,piece,room_num,production,production_relation,production_fraction,relation,panel_closed,overlap_fraction,overlap_error,class")?;
+    writeln!(
+        csv,
+        "element,label,panel,piece,room_num,production,production_relation,production_fraction,relation,panel_closed,overlap_fraction,overlap_error,class"
+    )?;
     for row in audit.rows.iter().filter(|row| row.class != AuditClass::Agree) {
         writeln!(csv, "{}", csv_line(row))?;
     }

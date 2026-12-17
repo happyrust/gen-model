@@ -60726,7 +60726,7 @@ var ELEMENT_CLASSES = [
 	{
 		key: "wrong",
 		label: "计算错误",
-		tip: "漏判、误判或比例失真：生产判据和独立判定器对不上"
+		tip: "漏判、误判或比例失真：生产判据和网格复核结果对不上"
 	},
 	{
 		key: "stale_edge",
@@ -60740,12 +60740,12 @@ var ELEMENT_CLASSES = [
 	},
 	{
 		key: "no_room",
-		label: "房间号缺失",
+		label: "未匹配房间",
 		tip: "构件不在任何有号房间里。室外、管廊上的构件本来就没有房间；房间号为空或不合命名规则的房间也不算归属"
 	},
 	{
 		key: "correct",
-		label: "计算正确",
+		label: "已核项一致",
 		tip: "每块候选面板上生产判据与判定器都一致，且属于至少一个有号的房间"
 	}
 ];
@@ -60772,6 +60772,40 @@ var AUDIT_VIEWS = [
 		tip: "计算错误的明细：每个（构件, 面板）对一行，带生产判据和判定器的原话"
 	}
 ];
+var reasonLabels = {
+	budget_time: "积分时间耗尽",
+	budget_depth: "细分深度上限",
+	budget_cells: "单元数量上限",
+	budget_queue: "细分队列上限",
+	invalid_interval: "区间无效",
+	invalid_intersection: "求交失败",
+	invalid_solid: "构件实体无效",
+	invalid_room: "房间实体无效",
+	missing_panel: "面板无可用几何",
+	unconfirmed_contact: "零体积接触未定",
+	uncertain_interval: "比例区间未定",
+	incomplete_input: "输入不全",
+	shadow_primary: "主房间待核",
+	empty_root: "空根未获豁免",
+	read_failure: "读取失败",
+	source_without_instance: "源树候选无独立实例",
+	no_room: "未匹配房间",
+	undecidable: "几何未定",
+	unnumbered_panel: "无号面板",
+	unaccounted_edge: "来源未核实",
+	query_unavailable: "查询不可用",
+	protected_edge: "受保护的旧边",
+	bounds_conflict: "记录盒冲突",
+	stored_unchecked: "未检查存储",
+	room_model_failed: "房间模型不可用"
+};
+function runCoverage(run) {
+	const ratio = run.root_coverage;
+	return typeof ratio === "number" && Number.isFinite(ratio) && ratio >= 0 && ratio <= 1 ? (ratio * 100).toFixed(2) + "%" : "未知";
+}
+function runReasons(run) {
+	return Object.entries(run.reason_counts || {}).filter(([, value]) => Number(value) > 0).sort((a, b) => Number(b[1]) - Number(a[1])).map(([key, n]) => (reasonLabels[key] || key) + " " + n);
+}
 function auditHead(d) {
 	if (!d) return {
 		text: "正在读取复核结果…",
@@ -60821,22 +60855,22 @@ function auditHead(d) {
 	const n = Number(d.problems) || 0;
 	const skipped = d.skipped_batches ? `；队列满跳过 ${d.skipped_batches} 批` : "";
 	const noRoom = dbList(d).reduce((s, x) => s + (Number(x.classes && x.classes.no_room) || 0), 0);
-	const incomplete = !!(d.last_error || d.skipped_batches || d.queued) || dbList(d).some((x) => x.failures_total > 0 || x.stored_unchecked_roots > 0 || x.expected_roots != null && x.roots !== x.expected_roots);
+	const incomplete = d.queued || d.skipped_batches || d.last_error || d.missing_panels || d.unnumbered_room_panels || dbList(d).some((x) => x.stored_unchecked_roots > 0 || x.failures_total > 0 || x.expected_roots != null && x.roots !== x.expected_roots) || d.last_runs?.some((x) => x.verdict !== "passed") || d.verification_scope === "diagnostic";
 	if (n && n === noRoom) return {
-		text: `复核发现 ${n} 个构件无房间号，室外或管廊构件可能无需归属。${incomplete ? "部分结果待核对。" : ""}${skipped}${tail}`,
+		text: `复核发现 ${n} 个构件未匹配房间，室外或管廊构件可能无需归属。${incomplete ? "部分结果待核对。" : ""}${skipped}${tail}`,
 		tone: "warn",
 		configured,
 		restart,
 		canRun: true
 	};
 	if (!n && incomplete) return {
-		text: "复核尚不完整，请核对复核范围与失败记录" + skipped + tail,
+		text: "已核项未发现差异，尚未通过完整验收" + skipped + tail,
 		tone: "warn",
 		configured,
 		restart,
 		canRun: true
 	};
-	const only = noRoom ? `（其中房间号缺失 ${noRoom} 个）` : "";
+	const only = noRoom ? `（其中未匹配房间 ${noRoom} 个）` : "";
 	const unit = dbList(d).some((x) => x.classes) ? "个构件有问题" : "处问题";
 	return n ? {
 		text: `复核发现 ${n} ${unit}${only}${skipped}${tail}`,
@@ -61052,7 +61086,7 @@ function auditCsv(rows) {
 }
 function downloadText(filename, content) {
 	if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") return;
-	const href = URL.createObjectURL(new Blob([content], { type: "text/csv;charset=utf-8" }));
+	const href = URL.createObjectURL(new Blob([content], { type: filename.endsWith(".json") ? "application/json" : "text/csv;charset=utf-8" }));
 	const a = document.createElement("a");
 	a.href = href;
 	a.download = filename;
@@ -61141,10 +61175,73 @@ var useRoomAuditStore = defineStore("roomAudit", () => {
 	}
 	const runDbnum = (dbnum) => submit(dbnum);
 	const runAll = () => submit();
+	const history = ref([]);
+	const plan = ref(null);
+	const difference = ref(null);
+	const runsPath = "/v1/rooms/audit/runs";
 	watch(() => fleet.epoch, () => {
-		msg.value = "";
+		history.value = [];
+		plan.value = null;
+		difference.value = null;
 		data.value = null;
+		msg.value = "";
 	});
+	async function reportAction(action, id = "") {
+		if (busy.value) return;
+		const path = runsPath + "/" + id;
+		busy.value = true;
+		msg.value = "";
+		try {
+			if (action === "history") {
+				history.value = await api$1(runsPath);
+				if (!history.value.length) msg.value = "暂无整库复核报告";
+			} else if (action === "cancel") {
+				await api$1(path + "/cancel", { method: "POST" });
+				msg.value = "已请求取消，等待当前计算结束";
+			} else if (action === "plan") {
+				difference.value = null;
+				plan.value = await api$1(path + "/repair-plan");
+			} else if (action === "repair") {
+				if (plan.value?.run_id !== id || !plan.value.can_recompute || plan.value.repair) return;
+				const dbnum = plan.value.dbnum;
+				const epoch = fleet.epoch;
+				if (!await ui.askConfirm({
+					title: "重算整库房间关系",
+					body: `将写入库 ${dbnum} 的全部房间关系，成功后自动复验。确认继续？`,
+					danger: true,
+					okLabel: "确认重算"
+				}) || epoch !== fleet.epoch || plan.value?.run_id !== id) return;
+				plan.value.repair = await api$1(path + "/repair", {
+					method: "POST",
+					body: JSON.stringify({
+						dbnum,
+						confirm_run: id
+					})
+				});
+				msg.value = "已提交重算，可重新打开修复清单查看进度";
+			} else if (action === "diff") difference.value = await api$1(path + "/diff");
+			else {
+				const summary = await api$1(path);
+				const items = [];
+				for (;;) {
+					const page = await api$1(path + "/findings?limit=500&offset=" + items.length);
+					items.push(...page.items);
+					if (!page.has_more) break;
+					if (!page.items.length) throw new Error("明细分页中断，请重新读取报告");
+				}
+				if (summary.findings_rows != null && summary.findings_rows !== items.length) throw new Error("明细行数与摘要不符，已停止下载");
+				downloadText("房间复核-" + id + ".json", JSON.stringify({
+					summary,
+					items
+				}));
+			}
+		} catch (e) {
+			if (!isStale(e)) msg.value = "报告操作失败：" + why(e);
+		} finally {
+			busy.value = false;
+		}
+		if (action === "cancel" || action === "repair") await load();
+	}
 	function select(dbnum) {
 		selected.value = selected.value === dbnum ? null : dbnum;
 	}
@@ -61206,6 +61303,10 @@ var useRoomAuditStore = defineStore("roomAudit", () => {
 		unitRows,
 		expandedRows,
 		shown,
+		history,
+		plan,
+		difference,
+		reportAction,
 		load,
 		setEnabled,
 		runDbnum,
@@ -66391,7 +66492,7 @@ var _hoisted_3$3 = { class: "card-head-left" };
 var _hoisted_4$2 = { class: "card-tools" };
 var _hoisted_5$2 = {
 	class: "check",
-	"data-tip": "写进后端配置的 room_audit，重启后端后生效。每件构件约多 1.7 ms CPU，在后台单线程跑；结果只在内存里，重启清空"
+	"data-tip": "写进后端配置的 room_audit，重启后端后生效。自动复核结果保存在进程内，手动整库报告可在重启后查看"
 };
 var _hoisted_6$2 = ["checked", "disabled"];
 var _hoisted_7$2 = {
@@ -66404,144 +66505,183 @@ var _hoisted_9$2 = ["disabled"];
 var _hoisted_10$2 = ["disabled"];
 var _hoisted_11$2 = {
 	key: 0,
+	class: "card-note warn"
+};
+var _hoisted_12$2 = { key: 0 };
+var _hoisted_13$2 = { key: 0 };
+var _hoisted_14$2 = ["disabled", "onClick"];
+var _hoisted_15$2 = {
+	key: 2,
+	class: "warn"
+};
+var _hoisted_16$2 = ["disabled"];
+var _hoisted_17$2 = {
+	key: 0,
+	class: "warn"
+};
+var _hoisted_18$2 = { key: 1 };
+var _hoisted_19$2 = ["disabled", "onClick"];
+var _hoisted_20$2 = ["disabled", "onClick"];
+var _hoisted_21$2 = {
+	key: 1,
+	class: "card-note"
+};
+var _hoisted_22$2 = ["disabled"];
+var _hoisted_23$2 = { key: 1 };
+var _hoisted_24$2 = { key: 3 };
+var _hoisted_25$2 = {
+	key: 2,
 	id: "room-audit-msg",
 	class: "card-note"
 };
-var _hoisted_12$2 = {
-	key: 1,
+var _hoisted_26$2 = {
+	key: 3,
 	id: "room-audit-model",
 	class: "card-note warn"
 };
-var _hoisted_13$2 = {
+var _hoisted_27$2 = {
 	key: 0,
 	class: "cell-mono"
 };
-var _hoisted_14$2 = {
-	key: 2,
+var _hoisted_28$2 = {
+	key: 4,
 	class: "table-scroll"
 };
-var _hoisted_15$2 = {
+var _hoisted_29$2 = {
 	id: "room-audit-dbnums",
 	class: "data-table"
 };
-var _hoisted_16$2 = ["data-tip"];
-var _hoisted_17$2 = ["onClick"];
-var _hoisted_18$2 = { class: "cell-mono" };
-var _hoisted_19$2 = { class: "num cell-mono" };
-var _hoisted_20$2 = { class: "num" };
-var _hoisted_21$2 = ["data-tip"];
-var _hoisted_22$2 = ["onClick"];
-var _hoisted_23$2 = { class: "cell-mono cell-muted" };
-var _hoisted_24$2 = ["disabled", "onClick"];
-var _hoisted_25$2 = ["data-tip"];
-var _hoisted_26$2 = ["onClick"];
-var _hoisted_27$2 = { class: "cell-mono" };
-var _hoisted_28$2 = { class: "num" };
-var _hoisted_29$2 = { class: "num" };
-var _hoisted_30$2 = { class: "cell-mono cell-muted" };
-var _hoisted_31$2 = ["disabled", "onClick"];
-var _hoisted_32$2 = { class: "card-tools" };
-var _hoisted_33$2 = {
+var _hoisted_30$2 = ["data-tip"];
+var _hoisted_31$2 = ["onClick"];
+var _hoisted_32$2 = { class: "cell-mono" };
+var _hoisted_33$2 = { class: "num cell-mono" };
+var _hoisted_34$1 = { class: "num" };
+var _hoisted_35$1 = ["data-tip"];
+var _hoisted_36$1 = ["onClick"];
+var _hoisted_37$1 = { class: "cell-mono cell-muted" };
+var _hoisted_38$1 = ["disabled", "onClick"];
+var _hoisted_39$1 = ["data-tip"];
+var _hoisted_40$1 = ["onClick"];
+var _hoisted_41$1 = { class: "cell-mono" };
+var _hoisted_42$1 = { class: "num" };
+var _hoisted_43$1 = { class: "num" };
+var _hoisted_44$1 = { class: "cell-mono cell-muted" };
+var _hoisted_45$1 = ["disabled", "onClick"];
+var _hoisted_46$1 = { class: "card-tools" };
+var _hoisted_47$1 = {
 	key: 0,
 	id: "room-audit-views",
 	class: "seg-tabs",
 	role: "tablist"
 };
-var _hoisted_34$1 = [
+var _hoisted_48$1 = [
 	"aria-selected",
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_35$1 = {
+var _hoisted_49$1 = {
 	id: "room-audit-scope",
 	class: "card-note"
 };
-var _hoisted_36$1 = ["value"];
-var _hoisted_37$1 = ["value"];
-var _hoisted_38$1 = ["value"];
-var _hoisted_39$1 = {
+var _hoisted_50$1 = ["value"];
+var _hoisted_51$1 = ["value"];
+var _hoisted_52$1 = ["value"];
+var _hoisted_53$1 = {
 	key: 2,
 	class: "check",
 	"data-tip": "也列出构件全部计算正确的单元"
 };
-var _hoisted_40$1 = ["checked"];
-var _hoisted_41$1 = ["disabled"];
-var _hoisted_42$1 = {
+var _hoisted_54$1 = ["checked"];
+var _hoisted_55$1 = ["disabled"];
+var _hoisted_56$1 = {
 	key: 0,
 	class: "table-scroll"
 };
-var _hoisted_43$1 = {
+var _hoisted_57$1 = {
 	id: "room-audit-elements",
 	class: "data-table"
 };
-var _hoisted_44$1 = { class: "cell-mono" };
-var _hoisted_45$1 = { class: "cell-mono cell-muted" };
-var _hoisted_46$1 = { class: "cell-mono cell-muted" };
-var _hoisted_47$1 = {
+var _hoisted_58$1 = { class: "cell-mono" };
+var _hoisted_59$1 = { class: "cell-mono cell-muted" };
+var _hoisted_60$1 = { class: "cell-mono cell-muted" };
+var _hoisted_61$1 = {
 	key: 0,
 	class: "cell-muted"
 };
-var _hoisted_48$1 = { class: "cell-mono" };
-var _hoisted_49$1 = { key: 0 };
-var _hoisted_50$1 = {
+var _hoisted_62$1 = { class: "cell-mono" };
+var _hoisted_63$1 = { key: 0 };
+var _hoisted_64$1 = {
 	key: 1,
 	class: "table-scroll"
 };
-var _hoisted_51$1 = {
+var _hoisted_65$1 = {
 	id: "room-audit-units",
 	class: "data-table"
 };
-var _hoisted_52$1 = ["data-tip"];
-var _hoisted_53$1 = ["onClick"];
-var _hoisted_54$1 = { class: "cell-mono" };
-var _hoisted_55$1 = {
+var _hoisted_66$1 = ["data-tip"];
+var _hoisted_67$1 = ["onClick"];
+var _hoisted_68$1 = { class: "cell-mono" };
+var _hoisted_69$1 = {
 	key: 0,
 	class: "cell-mono cell-muted"
 };
-var _hoisted_56$1 = { class: "num" };
-var _hoisted_57$1 = ["data-tip"];
-var _hoisted_58$1 = { class: "cell-mono cell-muted" };
-var _hoisted_59$1 = {
+var _hoisted_70$1 = { class: "num" };
+var _hoisted_71$1 = ["data-tip"];
+var _hoisted_72$1 = { class: "cell-mono cell-muted" };
+var _hoisted_73$1 = {
 	key: 0,
 	class: "room-audit-unit-detail"
 };
-var _hoisted_60$1 = ["colspan"];
-var _hoisted_61$1 = {
+var _hoisted_74$1 = ["colspan"];
+var _hoisted_75$1 = {
 	key: 0,
 	class: "card-note warn"
 };
-var _hoisted_62$1 = { class: "data-table" };
-var _hoisted_63$1 = { class: "cell-mono cell-muted" };
-var _hoisted_64$1 = {
+var _hoisted_76$1 = { class: "data-table" };
+var _hoisted_77$1 = { class: "cell-mono cell-muted" };
+var _hoisted_78$1 = {
 	key: 0,
 	class: "cell-muted"
 };
-var _hoisted_65$1 = { class: "cell-mono" };
-var _hoisted_66$1 = { key: 0 };
-var _hoisted_67$1 = { key: 0 };
-var _hoisted_68$1 = ["colspan"];
-var _hoisted_69$1 = {
+var _hoisted_79$1 = { class: "cell-mono" };
+var _hoisted_80$1 = { key: 0 };
+var _hoisted_81$1 = { key: 0 };
+var _hoisted_82$1 = ["colspan"];
+var _hoisted_83$1 = {
 	key: 2,
 	class: "table-scroll"
 };
-var _hoisted_70$1 = {
+var _hoisted_84$1 = {
 	id: "room-audit-problems",
 	class: "data-table"
 };
-var _hoisted_71$1 = { class: "cell-mono" };
-var _hoisted_72$1 = { class: "cell-mono cell-muted" };
-var _hoisted_73$1 = { class: "cell-mono" };
-var _hoisted_74$1 = { class: "cell-mono cell-muted" };
-var _hoisted_75$1 = [
+var _hoisted_85$1 = { class: "cell-mono" };
+var _hoisted_86$1 = { class: "cell-mono cell-muted" };
+var _hoisted_87$1 = { class: "cell-mono" };
+var _hoisted_88$1 = { class: "cell-mono cell-muted" };
+var _hoisted_89$1 = [
 	"disabled",
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_76$1 = { key: 0 };
+var _hoisted_90$1 = { key: 0 };
 // src/views/rooms/RoomAuditPanel.vue
 var RoomAuditPanel_default = defineComponent({
 	__name: "RoomAuditPanel",
 	setup(__props) {
+		const runLabels = {
+			corrupt: "报告损坏",
+			finalizing: "全库对账中",
+			queued: "排队中",
+			running: "复核中",
+			completed: "已完成",
+			invalidated: "数据已变更",
+			failed: "执行失败",
+			cancelled: "已取消",
+			interrupted: "已中断",
+			incomplete: "未完整验证",
+			review_required: "需复查"
+		};
 		const ui = useUiStore();
 		const audit = useRoomAuditStore();
 		const rooms = useRoomsStore();
@@ -66570,7 +66710,7 @@ var RoomAuditPanel_default = defineComponent({
 		}
 		return (_ctx, _cache) => {
 			return openBlock(), createElementBlock("div", _hoisted_1$3, [
-				createBaseVNode("div", _hoisted_2$3, [createBaseVNode("div", _hoisted_3$3, [_cache[5] || (_cache[5] = createBaseVNode("h3", { class: "card-title" }, "计算复核", -1)), createBaseVNode("span", {
+				createBaseVNode("div", _hoisted_2$3, [createBaseVNode("div", _hoisted_3$3, [_cache[8] || (_cache[8] = createBaseVNode("h3", { class: "card-title" }, "计算复核", -1)), createBaseVNode("span", {
 					id: "room-audit-head",
 					class: normalizeClass(["rooms-note", unref(audit).head.tone || void 0])
 				}, toDisplayString(unref(audit).head.text), 3)]), createBaseVNode("div", _hoisted_4$2, [
@@ -66580,7 +66720,7 @@ var RoomAuditPanel_default = defineComponent({
 						checked: unref(audit).head.configured,
 						disabled: unref(audit).busy || unref(audit).data && unref(audit).data.reachable === false && unref(audit).data.configured === void 0,
 						onChange: onToggle
-					}, null, 40, _hoisted_6$2), _cache[6] || (_cache[6] = createBaseVNode("span", null, "开启房间计算复核", -1))]),
+					}, null, 40, _hoisted_6$2), _cache[9] || (_cache[9] = createBaseVNode("span", null, "开启房间计算复核", -1))]),
 					unref(audit).head.restart ? (openBlock(), createElementBlock("span", _hoisted_7$2, "需重启后端")) : createCommentVNode("", true),
 					withDirectives(createBaseVNode("input", {
 						id: "room-audit-run-dbnum",
@@ -66594,7 +66734,7 @@ var RoomAuditPanel_default = defineComponent({
 						disabled: !unref(audit).head.canRun || unref(audit).busy,
 						onKeyup: withKeys(onRunDb, ["enter"])
 					}, null, 40, _hoisted_8$2), [[vModelText, runDb.value]]),
-					_cache[7] || (_cache[7] = createBaseVNode("datalist", { id: "room-audit-dbnum-list" }, null, -1)),
+					_cache[10] || (_cache[10] = createBaseVNode("datalist", { id: "room-audit-dbnum-list" }, null, -1)),
 					createBaseVNode("button", {
 						id: "room-audit-run-one",
 						type: "button",
@@ -66622,33 +66762,98 @@ var RoomAuditPanel_default = defineComponent({
 						cls: "sm"
 					})])
 				])]),
-				unref(audit).msg ? (openBlock(), createElementBlock("p", _hoisted_11$2, toDisplayString(unref(audit).msg), 1)) : createCommentVNode("", true),
-				unref(audit).data && (unref(audit).data.missing_panels || unref(audit).data.unnumbered_room_panels) ? (openBlock(), createElementBlock("p", _hoisted_12$2, [
-					_cache[9] || (_cache[9] = createTextVNode(" 房间模型警告：", -1)),
+				unref(audit).data?.last_error ? (openBlock(), createElementBlock("p", _hoisted_11$2, toDisplayString(unref(audit).data.last_error), 1)) : createCommentVNode("", true),
+				(openBlock(true), createElementBlock(Fragment, null, renderList([...unref(audit).data?.active_runs || [], ...unref(audit).data?.last_runs || []], (run) => {
+					return openBlock(), createElementBlock("div", {
+						key: run.run_id,
+						class: "card-note"
+					}, [
+						createBaseVNode("strong", null, "库 " + toDisplayString(run.dbnum) + " · " + toDisplayString(runLabels[run.status] || run.status), 1),
+						createTextVNode(" · 已扫描 " + toDisplayString(run.scanned_roots ?? "未知") + "/" + toDisplayString(run.roots) + " · 已处理 " + toDisplayString(run.processed) + "/" + toDisplayString(run.roots) + " 个单元 · 有效覆盖 " + toDisplayString(unref(runCoverage)(run)) + " ", 1),
+						run.status === "completed" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("div", { class: normalizeClass({ warn: run.verdict !== "passed" }) }, toDisplayString(run.verdict === "failed" ? "发现问题" : runLabels[run.verdict] || run.verdict) + " · 确定问题 " + toDisplayString(run.issues) + " · 未核证据 " + toDisplayString(run.unchecked) + " · 失败单元 " + toDisplayString(run.failed_roots) + " · 主房间变化 " + toDisplayString(run.changed_primary) + " · 暂定变化 " + toDisplayString(run.provisional_changes ?? "未知"), 3), unref(runReasons)(run).length ? (openBlock(), createElementBlock("details", _hoisted_12$2, [
+							_cache[11] || (_cache[11] = createBaseVNode("summary", null, "未核原因（按证据条目统计）", -1)),
+							createBaseVNode("div", null, toDisplayString(unref(runReasons)(run).join(" · ")), 1),
+							run.observed_failures != null ? (openBlock(), createElementBlock("div", _hoisted_13$2, "原始失败记录 " + toDisplayString(run.observed_failures) + " 条，含输入不完整的记录", 1)) : createCommentVNode("", true)
+						])) : createCommentVNode("", true)], 64)) : createCommentVNode("", true),
+						["queued", "running"].includes(run.status) ? (openBlock(), createElementBlock("button", {
+							key: 1,
+							class: "btn-sm ghost",
+							disabled: unref(audit).busy,
+							onClick: ($event) => unref(audit).reportAction("cancel", run.run_id)
+						}, "取消复核", 8, _hoisted_14$2)) : createCommentVNode("", true),
+						run.error ? (openBlock(), createElementBlock("span", _hoisted_15$2, toDisplayString(run.error), 1)) : createCommentVNode("", true)
+					]);
+				}), 128)),
+				createBaseVNode("button", {
+					class: "btn-sm ghost",
+					disabled: unref(audit).busy,
+					onClick: _cache[3] || (_cache[3] = ($event) => unref(audit).reportAction("history"))
+				}, "读取历史报告", 8, _hoisted_16$2),
+				(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).history, (r) => {
+					return openBlock(), createElementBlock("div", {
+						key: r.run_id,
+						class: "card-note"
+					}, [createTextVNode(" 库 " + toDisplayString(r.dbnum) + " · " + toDisplayString(r.started_at_ms ? new Date(r.started_at_ms).toLocaleString() : r.run_id) + " · " + toDisplayString(runLabels[r.status] || r.status) + " ", 1), r.status === "completed" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
+						createBaseVNode("span", null, " · " + toDisplayString(r.verdict === "failed" ? "发现问题" : runLabels[r.verdict] || r.verdict) + " · 覆盖 " + toDisplayString(unref(runCoverage)(r)) + " · 暂定变化 " + toDisplayString(r.provisional_changes ?? "未知"), 1),
+						r.legacy_read_only ? (openBlock(), createElementBlock("span", _hoisted_17$2, " · 旧版报告仅供查阅")) : createCommentVNode("", true),
+						unref(runReasons)(r).length ? (openBlock(), createElementBlock("details", _hoisted_18$2, [createBaseVNode("summary", null, "未核证据 " + toDisplayString(r.unchecked) + " 条", 1), createTextVNode(toDisplayString(unref(runReasons)(r).join(" · ")), 1)])) : createCommentVNode("", true),
+						createBaseVNode("button", {
+							class: "btn-sm ghost",
+							disabled: unref(audit).busy,
+							onClick: ($event) => unref(audit).reportAction("download", r.run_id)
+						}, "完整 JSON", 8, _hoisted_19$2),
+						!r.legacy_read_only ? (openBlock(), createElementBlock("button", {
+							key: 2,
+							class: "btn-sm ghost",
+							disabled: unref(audit).busy,
+							onClick: ($event) => unref(audit).reportAction("plan", r.run_id)
+						}, "修复清单", 8, _hoisted_20$2)) : createCommentVNode("", true)
+					], 64)) : createCommentVNode("", true)]);
+				}), 128)),
+				unref(audit).plan ? (openBlock(), createElementBlock("div", _hoisted_21$2, [
+					createTextVNode(" 库 " + toDisplayString(unref(audit).plan.dbnum) + " · 过期关系构件 " + toDisplayString(unref(audit).plan.stale_elements.length) + " 个 · 其他记录 " + toDisplayString(unref(audit).plan.other_findings) + " 条 ", 1),
+					createBaseVNode("details", null, [_cache[12] || (_cache[12] = createBaseVNode("summary", null, "查看构件编号", -1)), createTextVNode(toDisplayString(unref(audit).plan.stale_elements.join("、")), 1)]),
+					unref(audit).plan.can_recompute && !unref(audit).plan.repair ? (openBlock(), createElementBlock("button", {
+						key: 0,
+						class: "btn-sm",
+						disabled: unref(audit).busy,
+						onClick: _cache[4] || (_cache[4] = ($event) => unref(audit).reportAction("repair", unref(audit).plan.run_id))
+					}, "重算整库关系并复验", 8, _hoisted_22$2)) : createCommentVNode("", true),
+					unref(audit).plan.repair ? (openBlock(), createElementBlock("span", _hoisted_23$2, toDisplayString(unref(audit).plan.repair.status) + " " + toDisplayString(unref(audit).plan.repair.detail || unref(audit).plan.repair.error), 1)) : createCommentVNode("", true),
+					unref(audit).plan.repair?.recheck ? (openBlock(), createElementBlock("button", {
+						key: 2,
+						class: "btn-sm",
+						onClick: _cache[5] || (_cache[5] = ($event) => unref(audit).reportAction("diff", unref(audit).plan.run_id))
+					}, "查看复验差异")) : createCommentVNode("", true),
+					unref(audit).difference ? (openBlock(), createElementBlock("p", _hoisted_24$2, "已解决 " + toDisplayString(unref(audit).difference.resolved.length) + " · 仍存在 " + toDisplayString(unref(audit).difference.remaining.length) + " · 新增 " + toDisplayString(unref(audit).difference.introduced.length) + " · 未验证 " + toDisplayString(unref(audit).difference.unverified.length), 1)) : createCommentVNode("", true)
+				])) : createCommentVNode("", true),
+				unref(audit).msg ? (openBlock(), createElementBlock("p", _hoisted_25$2, toDisplayString(unref(audit).msg), 1)) : createCommentVNode("", true),
+				unref(audit).data && (unref(audit).data.missing_panels || unref(audit).data.unnumbered_room_panels) ? (openBlock(), createElementBlock("p", _hoisted_26$2, [
+					_cache[14] || (_cache[14] = createTextVNode(" 房间模型警告：", -1)),
 					unref(audit).data.missing_panels ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [
 						createTextVNode(toDisplayString(unref(audit).data.missing_panels) + " 块面板没有可用几何（网格不闭合或生成失败，只记警告、不让房间功能降级）", 1),
-						unref(audit).data.missing_panel_ids && unref(audit).data.missing_panel_ids.length ? (openBlock(), createElementBlock("span", _hoisted_13$2, "（" + toDisplayString(unref(audit).data.missing_panel_ids.join("、")) + "）", 1)) : createCommentVNode("", true),
-						_cache[8] || (_cache[8] = createTextVNode("，挂在上面的构件归「房间模型生成失败」", -1))
+						unref(audit).data.missing_panel_ids && unref(audit).data.missing_panel_ids.length ? (openBlock(), createElementBlock("span", _hoisted_27$2, "（" + toDisplayString(unref(audit).data.missing_panel_ids.join("、")) + "）", 1)) : createCommentVNode("", true),
+						_cache[13] || (_cache[13] = createTextVNode("，挂在上面的构件归「房间模型生成失败」", -1))
 					], 64)) : createCommentVNode("", true),
 					unref(audit).data.missing_panels && unref(audit).data.unnumbered_room_panels ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode("；")], 64)) : createCommentVNode("", true),
 					unref(audit).data.unnumbered_room_panels ? (openBlock(), createElementBlock(Fragment, { key: 2 }, [createTextVNode(toDisplayString(unref(audit).data.unnumbered_room_panels) + " 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」", 1)], 64)) : createCommentVNode("", true)
 				])) : createCommentVNode("", true),
-				unref(audit).dbRows.length ? (openBlock(), createElementBlock("div", _hoisted_14$2, [createBaseVNode("table", _hoisted_15$2, [unref(audit).hasElements ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
-					_cache[10] || (_cache[10] = createBaseVNode("th", null, "库", -1)),
-					_cache[11] || (_cache[11] = createBaseVNode("th", {
+				unref(audit).dbRows.length ? (openBlock(), createElementBlock("div", _hoisted_28$2, [createBaseVNode("table", _hoisted_29$2, [unref(audit).hasElements ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[15] || (_cache[15] = createBaseVNode("th", null, "库", -1)),
+					_cache[16] || (_cache[16] = createBaseVNode("th", {
 						class: "num",
 						"data-tip": "已复核的生成根（最小交付单元）/ 点「复核整库」时库上应复核的"
 					}, "单元", -1)),
-					_cache[12] || (_cache[12] = createBaseVNode("th", { class: "num" }, "构件", -1)),
+					_cache[17] || (_cache[17] = createBaseVNode("th", { class: "num" }, "构件", -1)),
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(ELEMENT_CLASSES), (c) => {
 						return openBlock(), createElementBlock("th", {
 							key: c.key,
 							class: "num",
 							"data-tip": c.tip
-						}, toDisplayString(c.label), 9, _hoisted_16$2);
+						}, toDisplayString(c.label), 9, _hoisted_30$2);
 					}), 128)),
-					_cache[13] || (_cache[13] = createBaseVNode("th", null, "复核时刻", -1)),
-					_cache[14] || (_cache[14] = createBaseVNode("th", null, null, -1))
+					_cache[18] || (_cache[18] = createBaseVNode("th", null, "复核时刻", -1)),
+					_cache[19] || (_cache[19] = createBaseVNode("th", null, null, -1))
 				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).dbRows, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: r.dbnum,
@@ -66656,13 +66861,13 @@ var RoomAuditPanel_default = defineComponent({
 						"data-tip": "点一下只看这个库，再点一下回到全部库；点某一类的数字只看这一类",
 						onClick: ($event) => unref(audit).select(r.dbnum)
 					}, [
-						createBaseVNode("td", _hoisted_18$2, toDisplayString(r.dbnum), 1),
-						createBaseVNode("td", _hoisted_19$2, toDisplayString(r.rootsText), 1),
-						createBaseVNode("td", _hoisted_20$2, [createTextVNode(toDisplayString(r.elements), 1), r.storedUnchecked ? (openBlock(), createElementBlock("span", {
+						createBaseVNode("td", _hoisted_32$2, toDisplayString(r.dbnum), 1),
+						createBaseVNode("td", _hoisted_33$2, toDisplayString(r.rootsText), 1),
+						createBaseVNode("td", _hoisted_34$1, [createTextVNode(toDisplayString(r.elements), 1), r.storedUnchecked ? (openBlock(), createElementBlock("span", {
 							key: 0,
 							class: "cell-muted",
 							"data-tip": r.storedUnchecked + " 根没查库里存的边（mem 档或读库失败），这几根不会出「库里的边过期」"
-						}, " *", 8, _hoisted_21$2)) : createCommentVNode("", true)]),
+						}, " *", 8, _hoisted_35$1)) : createCommentVNode("", true)]),
 						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(ELEMENT_CLASSES), (c) => {
 							return openBlock(), createElementBlock("td", {
 								key: c.key,
@@ -66672,34 +66877,34 @@ var RoomAuditPanel_default = defineComponent({
 								type: "button",
 								class: "link-btn room-audit-pick",
 								onClick: withModifiers(($event) => pick(r.dbnum, c.key), ["stop"])
-							}, toDisplayString(r.classes[c.key]), 9, _hoisted_22$2)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(r.classes[c.key]), 1)], 64))], 2);
+							}, toDisplayString(r.classes[c.key]), 9, _hoisted_36$1)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createTextVNode(toDisplayString(r.classes[c.key]), 1)], 64))], 2);
 						}), 128)),
-						createBaseVNode("td", _hoisted_23$2, toDisplayString(r.at), 1),
+						createBaseVNode("td", _hoisted_37$1, toDisplayString(r.at), 1),
 						createBaseVNode("td", null, [createBaseVNode("button", {
 							type: "button",
 							class: "btn-sm",
 							disabled: !unref(audit).head.canRun || unref(audit).busy,
 							"data-tip": "把这个库库上全部生成根都复核一遍（重启前发布的也在内）",
 							onClick: withModifiers(($event) => unref(audit).runDbnum(r.dbnum), ["stop"])
-						}, "复核整库", 8, _hoisted_24$2)])
-					], 10, _hoisted_17$2);
+						}, "复核整库", 8, _hoisted_38$1)])
+					], 10, _hoisted_31$2);
 				}), 128))])], 64)) : (openBlock(), createElementBlock(Fragment, { key: 1 }, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
-					_cache[15] || (_cache[15] = createBaseVNode("th", null, "库", -1)),
-					_cache[16] || (_cache[16] = createBaseVNode("th", { class: "num" }, "复核对数", -1)),
-					_cache[17] || (_cache[17] = createBaseVNode("th", { class: "num" }, "一致", -1)),
+					_cache[20] || (_cache[20] = createBaseVNode("th", null, "库", -1)),
+					_cache[21] || (_cache[21] = createBaseVNode("th", { class: "num" }, "复核对数", -1)),
+					_cache[22] || (_cache[22] = createBaseVNode("th", { class: "num" }, "一致", -1)),
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
 						return openBlock(), createElementBlock("th", {
 							key: c.key,
 							class: "num",
 							"data-tip": c.tip
-						}, toDisplayString(c.label), 9, _hoisted_25$2);
+						}, toDisplayString(c.label), 9, _hoisted_39$1);
 					}), 128)),
-					_cache[18] || (_cache[18] = createBaseVNode("th", {
+					_cache[23] || (_cache[23] = createBaseVNode("th", {
 						class: "num",
 						"data-tip": "读不出网格、包围盒不可用等，这几件没复核"
 					}, "复核失败", -1)),
-					_cache[19] || (_cache[19] = createBaseVNode("th", null, "复核时刻", -1)),
-					_cache[20] || (_cache[20] = createBaseVNode("th", null, null, -1))
+					_cache[24] || (_cache[24] = createBaseVNode("th", null, "复核时刻", -1)),
+					_cache[25] || (_cache[25] = createBaseVNode("th", null, null, -1))
 				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).dbRows, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: r.dbnum,
@@ -66707,9 +66912,9 @@ var RoomAuditPanel_default = defineComponent({
 						"data-tip": "点一下只看这个库的问题，再点一下回到全部库",
 						onClick: ($event) => unref(audit).select(r.dbnum)
 					}, [
-						createBaseVNode("td", _hoisted_27$2, toDisplayString(r.dbnum), 1),
-						createBaseVNode("td", _hoisted_28$2, toDisplayString(r.pairs), 1),
-						createBaseVNode("td", _hoisted_29$2, toDisplayString(r.agree), 1),
+						createBaseVNode("td", _hoisted_41$1, toDisplayString(r.dbnum), 1),
+						createBaseVNode("td", _hoisted_42$1, toDisplayString(r.pairs), 1),
+						createBaseVNode("td", _hoisted_43$1, toDisplayString(r.agree), 1),
 						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
 							return openBlock(), createElementBlock("td", {
 								key: c.key,
@@ -66717,17 +66922,17 @@ var RoomAuditPanel_default = defineComponent({
 							}, toDisplayString(r.counts[c.key]), 3);
 						}), 128)),
 						createBaseVNode("td", { class: normalizeClass(["num", { "cell-muted": !r.failures }]) }, toDisplayString(r.failures), 3),
-						createBaseVNode("td", _hoisted_30$2, toDisplayString(r.at), 1),
+						createBaseVNode("td", _hoisted_44$1, toDisplayString(r.at), 1),
 						createBaseVNode("td", null, [createBaseVNode("button", {
 							type: "button",
 							class: "btn-sm",
 							disabled: !unref(audit).head.canRun || unref(audit).busy,
 							onClick: withModifiers(($event) => unref(audit).runDbnum(r.dbnum), ["stop"])
-						}, "复核整库", 8, _hoisted_31$2)])
-					], 10, _hoisted_26$2);
+						}, "复核整库", 8, _hoisted_45$1)])
+					], 10, _hoisted_40$1);
 				}), 128))])], 64))])])) : createCommentVNode("", true),
-				unref(audit).dbRows.length ? (openBlock(), createElementBlock(Fragment, { key: 3 }, [createBaseVNode("div", _hoisted_32$2, [
-					unref(audit).hasElements ? (openBlock(), createElementBlock("div", _hoisted_33$2, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_VIEWS), (v) => {
+				unref(audit).dbRows.length ? (openBlock(), createElementBlock(Fragment, { key: 5 }, [createBaseVNode("div", _hoisted_46$1, [
+					unref(audit).hasElements ? (openBlock(), createElementBlock("div", _hoisted_47$1, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_VIEWS), (v) => {
 						return openBlock(), createElementBlock("button", {
 							key: v.key,
 							type: "button",
@@ -66736,47 +66941,47 @@ var RoomAuditPanel_default = defineComponent({
 							"aria-selected": unref(audit).curView === v.key,
 							"data-tip": v.tip,
 							onClick: ($event) => unref(audit).setView(v.key)
-						}, toDisplayString(v.label), 11, _hoisted_34$1);
+						}, toDisplayString(v.label), 11, _hoisted_48$1);
 					}), 128))])) : createCommentVNode("", true),
-					createBaseVNode("span", _hoisted_35$1, toDisplayString(unref(audit).selected == null ? "全部库" : "库 " + unref(audit).selected) + " · " + toDisplayString(unref(audit).shown) + " 行（每库最多列 500 条）", 1),
+					createBaseVNode("span", _hoisted_49$1, toDisplayString(unref(audit).selected == null ? "全部库" : "库 " + unref(audit).selected) + " · " + toDisplayString(unref(audit).shown) + " 行（每库最多列 500 条）", 1),
 					unref(audit).selected != null ? (openBlock(), createElementBlock("button", {
 						key: 1,
 						id: "room-audit-all",
 						type: "button",
 						class: "link-btn",
-						onClick: _cache[3] || (_cache[3] = ($event) => unref(audit).select(unref(audit).selected))
+						onClick: _cache[6] || (_cache[6] = ($event) => unref(audit).select(unref(audit).selected))
 					}, "看全部库")) : createCommentVNode("", true),
 					createBaseVNode("select", {
 						id: "room-audit-class",
 						"aria-label": "按类别筛",
 						value: unref(audit).cls,
 						onChange: onClass
-					}, [_cache[22] || (_cache[22] = createBaseVNode("option", { value: "" }, "全部类别", -1)), unref(audit).curView === "pairs" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
+					}, [_cache[27] || (_cache[27] = createBaseVNode("option", { value: "" }, "全部类别", -1)), unref(audit).curView === "pairs" ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(AUDIT_CLASSES), (c) => {
 						return openBlock(), createElementBlock("option", {
 							key: c.key,
 							value: c.key
-						}, toDisplayString(c.label), 9, _hoisted_37$1);
-					}), 128)), _cache[21] || (_cache[21] = createBaseVNode("option", { value: "failure" }, "复核失败", -1))], 64)) : (openBlock(true), createElementBlock(Fragment, { key: 1 }, renderList(unref(PROBLEM_CLASSES), (c) => {
+						}, toDisplayString(c.label), 9, _hoisted_51$1);
+					}), 128)), _cache[26] || (_cache[26] = createBaseVNode("option", { value: "failure" }, "复核失败", -1))], 64)) : (openBlock(true), createElementBlock(Fragment, { key: 1 }, renderList(unref(PROBLEM_CLASSES), (c) => {
 						return openBlock(), createElementBlock("option", {
 							key: c.key,
 							value: c.key
-						}, toDisplayString(c.label), 9, _hoisted_38$1);
-					}), 128))], 40, _hoisted_36$1),
-					unref(audit).curView === "units" ? (openBlock(), createElementBlock("label", _hoisted_39$1, [createBaseVNode("input", {
+						}, toDisplayString(c.label), 9, _hoisted_52$1);
+					}), 128))], 40, _hoisted_50$1),
+					unref(audit).curView === "units" ? (openBlock(), createElementBlock("label", _hoisted_53$1, [createBaseVNode("input", {
 						id: "room-audit-show-all",
 						type: "checkbox",
 						checked: unref(audit).showAll,
 						onChange: onShowAll
-					}, null, 40, _hoisted_40$1), _cache[23] || (_cache[23] = createBaseVNode("span", null, "含全部正确的单元", -1))])) : createCommentVNode("", true),
+					}, null, 40, _hoisted_54$1), _cache[28] || (_cache[28] = createBaseVNode("span", null, "含已核项一致的单元", -1))])) : createCommentVNode("", true),
 					createBaseVNode("button", {
 						id: "room-audit-export",
 						type: "button",
 						class: "btn-sm",
 						disabled: !unref(audit).shown,
 						"data-tip": "把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开",
-						onClick: _cache[4] || (_cache[4] = ($event) => unref(audit).exportCsv())
-					}, "导出 CSV", 8, _hoisted_41$1)
-				]), unref(audit).curView === "elements" ? (openBlock(), createElementBlock("div", _hoisted_42$1, [createBaseVNode("table", _hoisted_43$1, [_cache[25] || (_cache[25] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+						onClick: _cache[7] || (_cache[7] = ($event) => unref(audit).exportCsv())
+					}, "导出 CSV", 8, _hoisted_55$1)
+				]), unref(audit).curView === "elements" ? (openBlock(), createElementBlock("div", _hoisted_56$1, [createBaseVNode("table", _hoisted_57$1, [_cache[30] || (_cache[30] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "库"),
 					createBaseVNode("th", null, "构件"),
 					createBaseVNode("th", null, "最小交付单元"),
@@ -66785,61 +66990,61 @@ var RoomAuditPanel_default = defineComponent({
 					createBaseVNode("th", null, "说明")
 				])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).elementRows, (p, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_44$1, toDisplayString(p.dbnum), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_45$1, toDisplayString(p.element), 1)]),
-						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.unit), 1), createBaseVNode("div", _hoisted_46$1, toDisplayString(p.root), 1)]),
-						createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_47$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
-						createBaseVNode("td", _hoisted_48$1, toDisplayString(p.rooms), 1),
+						createBaseVNode("td", _hoisted_58$1, toDisplayString(p.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_59$1, toDisplayString(p.element), 1)]),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.unit), 1), createBaseVNode("div", _hoisted_60$1, toDisplayString(p.root), 1)]),
+						createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_61$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_62$1, toDisplayString(p.rooms), 1),
 						createBaseVNode("td", null, toDisplayString(p.detail), 1)
 					]);
-				}), 128)), !unref(audit).elementRows.length ? (openBlock(), createElementBlock("tr", _hoisted_49$1, [..._cache[24] || (_cache[24] = [createBaseVNode("td", {
+				}), 128)), !unref(audit).elementRows.length ? (openBlock(), createElementBlock("tr", _hoisted_63$1, [..._cache[29] || (_cache[29] = [createBaseVNode("td", {
 					colspan: "6",
 					class: "empty-cell"
-				}, "没有问题", -1)])])) : createCommentVNode("", true)])])])) : unref(audit).curView === "units" ? (openBlock(), createElementBlock("div", _hoisted_50$1, [createBaseVNode("table", _hoisted_51$1, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
-					_cache[26] || (_cache[26] = createBaseVNode("th", null, "库", -1)),
-					_cache[27] || (_cache[27] = createBaseVNode("th", null, "最小交付单元", -1)),
-					_cache[28] || (_cache[28] = createBaseVNode("th", { class: "num" }, "构件", -1)),
-					_cache[29] || (_cache[29] = createBaseVNode("th", null, "最差类", -1)),
+				}, "没有问题", -1)])])) : createCommentVNode("", true)])])])) : unref(audit).curView === "units" ? (openBlock(), createElementBlock("div", _hoisted_64$1, [createBaseVNode("table", _hoisted_65$1, [createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					_cache[31] || (_cache[31] = createBaseVNode("th", null, "库", -1)),
+					_cache[32] || (_cache[32] = createBaseVNode("th", null, "最小交付单元", -1)),
+					_cache[33] || (_cache[33] = createBaseVNode("th", { class: "num" }, "构件", -1)),
+					_cache[34] || (_cache[34] = createBaseVNode("th", null, "最差类", -1)),
 					(openBlock(true), createElementBlock(Fragment, null, renderList(unref(PROBLEM_CLASSES), (c) => {
 						return openBlock(), createElementBlock("th", {
 							key: c.key,
 							class: "num",
 							"data-tip": c.tip
-						}, toDisplayString(c.label), 9, _hoisted_52$1);
+						}, toDisplayString(c.label), 9, _hoisted_66$1);
 					}), 128)),
-					_cache[30] || (_cache[30] = createBaseVNode("th", null, "复核时刻", -1))
+					_cache[35] || (_cache[35] = createBaseVNode("th", null, "复核时刻", -1))
 				])]), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).unitRows, (u) => {
 					return openBlock(), createElementBlock(Fragment, { key: u.dbnum + ":" + u.root }, [createBaseVNode("tr", {
 						class: normalizeClass(["room-audit-unit", { selected: unref(audit).expanded === u.root }]),
 						"data-tip": "点一下展开这个单元的问题构件",
 						onClick: ($event) => unref(audit).toggleUnit(u.root)
 					}, [
-						createBaseVNode("td", _hoisted_54$1, toDisplayString(u.dbnum), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(u.noun) + " " + toDisplayString(u.name || u.root), 1), u.name ? (openBlock(), createElementBlock("div", _hoisted_55$1, toDisplayString(u.root), 1)) : createCommentVNode("", true)]),
-						createBaseVNode("td", _hoisted_56$1, toDisplayString(u.elements), 1),
-						createBaseVNode("td", { "data-tip": u.note || void 0 }, toDisplayString(u.worstLabel), 9, _hoisted_57$1),
+						createBaseVNode("td", _hoisted_68$1, toDisplayString(u.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(u.noun) + " " + toDisplayString(u.name || u.root), 1), u.name ? (openBlock(), createElementBlock("div", _hoisted_69$1, toDisplayString(u.root), 1)) : createCommentVNode("", true)]),
+						createBaseVNode("td", _hoisted_70$1, toDisplayString(u.elements), 1),
+						createBaseVNode("td", { "data-tip": u.note || void 0 }, toDisplayString(u.worstLabel), 9, _hoisted_71$1),
 						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(PROBLEM_CLASSES), (c) => {
 							return openBlock(), createElementBlock("td", {
 								key: c.key,
 								class: normalizeClass(["num", { "cell-muted": !u.classes[c.key] }])
 							}, toDisplayString(u.classes[c.key]), 3);
 						}), 128)),
-						createBaseVNode("td", _hoisted_58$1, toDisplayString(u.at), 1)
-					], 10, _hoisted_53$1), unref(audit).expanded === u.root ? (openBlock(), createElementBlock("tr", _hoisted_59$1, [createBaseVNode("td", { colspan: 5 + unref(PROBLEM_CLASSES).length }, [u.note ? (openBlock(), createElementBlock("p", _hoisted_61$1, toDisplayString(u.note), 1)) : createCommentVNode("", true), createBaseVNode("table", _hoisted_62$1, [createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).expandedRows, (p, i) => {
+						createBaseVNode("td", _hoisted_72$1, toDisplayString(u.at), 1)
+					], 10, _hoisted_67$1), unref(audit).expanded === u.root ? (openBlock(), createElementBlock("tr", _hoisted_73$1, [createBaseVNode("td", { colspan: 5 + unref(PROBLEM_CLASSES).length }, [u.note ? (openBlock(), createElementBlock("p", _hoisted_75$1, toDisplayString(u.note), 1)) : createCommentVNode("", true), createBaseVNode("table", _hoisted_76$1, [createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).expandedRows, (p, i) => {
 						return openBlock(), createElementBlock("tr", { key: i }, [
-							createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_63$1, toDisplayString(p.element), 1)]),
-							createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_64$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
-							createBaseVNode("td", _hoisted_65$1, toDisplayString(p.rooms), 1),
+							createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_77$1, toDisplayString(p.element), 1)]),
+							createBaseVNode("td", null, [createTextVNode(toDisplayString(p.clsLabel), 1), p.sub ? (openBlock(), createElementBlock("div", _hoisted_78$1, toDisplayString(p.sub), 1)) : createCommentVNode("", true)]),
+							createBaseVNode("td", _hoisted_79$1, toDisplayString(p.rooms), 1),
 							createBaseVNode("td", null, toDisplayString(p.detail), 1)
 						]);
-					}), 128)), !unref(audit).expandedRows.length ? (openBlock(), createElementBlock("tr", _hoisted_66$1, [..._cache[31] || (_cache[31] = [createBaseVNode("td", {
+					}), 128)), !unref(audit).expandedRows.length ? (openBlock(), createElementBlock("tr", _hoisted_80$1, [..._cache[36] || (_cache[36] = [createBaseVNode("td", {
 						colspan: "4",
 						class: "empty-cell"
-					}, "这个单元没有列出的问题构件（全部正确，或超出每库 500 条的上限）", -1)])])) : createCommentVNode("", true)])])], 8, _hoisted_60$1)])) : createCommentVNode("", true)], 64);
-				}), 128)), !unref(audit).unitRows.length ? (openBlock(), createElementBlock("tr", _hoisted_67$1, [createBaseVNode("td", {
+					}, "这个单元没有列出的问题构件（已核项一致，或超出每库 500 条的上限）", -1)])])) : createCommentVNode("", true)])])], 8, _hoisted_74$1)])) : createCommentVNode("", true)], 64);
+				}), 128)), !unref(audit).unitRows.length ? (openBlock(), createElementBlock("tr", _hoisted_81$1, [createBaseVNode("td", {
 					colspan: 5 + unref(PROBLEM_CLASSES).length,
 					class: "empty-cell"
-				}, toDisplayString(unref(audit).showAll ? "没有复核过的单元" : "没有有问题的单元"), 9, _hoisted_68$1)])) : createCommentVNode("", true)])])])) : (openBlock(), createElementBlock("div", _hoisted_69$1, [createBaseVNode("table", _hoisted_70$1, [_cache[33] || (_cache[33] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				}, toDisplayString(unref(audit).showAll ? "没有复核过的单元" : "没有有问题的单元"), 9, _hoisted_82$1)])) : createCommentVNode("", true)])])])) : (openBlock(), createElementBlock("div", _hoisted_83$1, [createBaseVNode("table", _hoisted_84$1, [_cache[38] || (_cache[38] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "库"),
 					createBaseVNode("th", null, "构件"),
 					createBaseVNode("th", null, "房间号"),
@@ -66850,10 +67055,10 @@ var RoomAuditPanel_default = defineComponent({
 					createBaseVNode("th")
 				])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(audit).problems, (p, i) => {
 					return openBlock(), createElementBlock("tr", { key: i }, [
-						createBaseVNode("td", _hoisted_71$1, toDisplayString(p.dbnum), 1),
-						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_72$1, toDisplayString(p.element), 1)]),
-						createBaseVNode("td", _hoisted_73$1, toDisplayString(p.room), 1),
-						createBaseVNode("td", _hoisted_74$1, toDisplayString(p.panel), 1),
+						createBaseVNode("td", _hoisted_85$1, toDisplayString(p.dbnum), 1),
+						createBaseVNode("td", null, [createBaseVNode("div", null, toDisplayString(p.label), 1), createBaseVNode("div", _hoisted_86$1, toDisplayString(p.element), 1)]),
+						createBaseVNode("td", _hoisted_87$1, toDisplayString(p.room), 1),
+						createBaseVNode("td", _hoisted_88$1, toDisplayString(p.panel), 1),
 						createBaseVNode("td", null, toDisplayString(p.clsLabel), 1),
 						createBaseVNode("td", null, toDisplayString(p.production), 1),
 						createBaseVNode("td", null, toDisplayString(p.oracle), 1),
@@ -66863,9 +67068,9 @@ var RoomAuditPanel_default = defineComponent({
 							disabled: !p.roomRefno,
 							"data-tip": p.roomRefno ? "在 plant-ui 房间树里打开房间 " + p.room + "（" + p.roomRefno + "）" : "这一行没有房间编号（复核失败，或后端版本较旧）",
 							onClick: ($event) => unref(rooms).openPlantUiRoom(p.roomRefno)
-						}, "plant-ui", 8, _hoisted_75$1)])
+						}, "plant-ui", 8, _hoisted_89$1)])
 					]);
-				}), 128)), !unref(audit).problems.length ? (openBlock(), createElementBlock("tr", _hoisted_76$1, [..._cache[32] || (_cache[32] = [createBaseVNode("td", {
+				}), 128)), !unref(audit).problems.length ? (openBlock(), createElementBlock("tr", _hoisted_90$1, [..._cache[37] || (_cache[37] = [createBaseVNode("td", {
 					colspan: "8",
 					class: "empty-cell"
 				}, "没有问题", -1)])])) : createCommentVNode("", true)])])]))], 64)) : createCommentVNode("", true)

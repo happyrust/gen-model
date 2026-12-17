@@ -29,8 +29,10 @@ pub enum AabbVerdict {
 
 /// 包围盒本身是否可用。NaN / Inf 的盒子在库里真实存在，必须先挡掉。
 pub fn aabb_is_usable(aabb: &Aabb) -> bool {
-    let magnitude = aabb.extents().magnitude();
-    !magnitude.is_nan() && !magnitude.is_infinite()
+    // 平面、线段和点的盒允许等号。反向区间没有几何含义，极端坐标还可能让中心距离溢出。
+    (0..3).all(|axis| aabb.mins[axis] <= aabb.maxs[axis])
+        && aabb.extents().magnitude().is_finite()
+        && aabb.center().coords.magnitude().is_finite()
 }
 
 /// 面板顶点焊接的格距（mm）：同一角点经不同算路得到的坐标只差末几位，按这个格距归成一个顶点，
@@ -42,7 +44,7 @@ const PANEL_DEGENERATE_SIN: f64 = 1e-7;
 /// 成员判据的版本。参与常驻房间代号（`ResidentRoomModel::input_version` 与
 /// `MemoryRoomCalculator::from_memory_panels`）的摘要：判据（本文件的判定口径、余量、闭合规则）
 /// 改了就改这里，代号随之换代，旧代的边与 ACK 全部作废、整库按新判据重算。
-pub(crate) const PREDICATE_VERSION: &str = "room-predicate-exact-mesh-v2";
+pub(crate) const PREDICATE_VERSION: &str = "room-predicate-exact-mesh-v2.1";
 
 /// 面板 `.mesh` → 判定用三角网。**全仓只有这一处定义**（常驻 [`crate::room::resident::build_tri_mesh`]
 /// 与库行那条路 `PanelMeshes::from_rows` 都经它），两条路对同一块面板建出的网格逐位相同。
@@ -69,7 +71,7 @@ pub enum PanelMeshRefusal {
 impl std::fmt::Display for PanelMeshRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Malformed => "panel mesh indices are malformed",
+            Self::Malformed => "panel mesh has malformed indices or non-finite coordinates",
             Self::NoTriangles => "panel mesh has no non-degenerate triangle",
             Self::NotClosed => "panel mesh is not closed (an edge is shared by an odd number of triangles)",
         })
@@ -92,7 +94,7 @@ pub fn element_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Option<TriMesh> {
 }
 
 fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRefusal> {
-    if mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
+    if !matrix.is_finite() || mesh.indices.len() < 3 || mesh.indices.len() % 3 != 0 {
         return Err(PanelMeshRefusal::Malformed);
     }
     if mesh
@@ -118,6 +120,9 @@ fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRef
             mesh.vertices[tri[1] as usize],
             mesh.vertices[tri[2] as usize],
         ];
+        if corners.iter().any(|p| !p.is_finite()) {
+            return Err(PanelMeshRefusal::Malformed);
+        }
         let [a, b, c] = corners.map(|p| DVec3::new(p.x as f64, p.y as f64, p.z as f64));
         let e1 = b - a;
         let e2 = c - a;
@@ -146,6 +151,9 @@ fn weld_tri_mesh(mesh: &PlantMesh, matrix: Mat4) -> Result<TriMesh, PanelMeshRef
         .iter()
         .map(|p| matrix.transform_point3(*p).into())
         .collect();
+    if points.iter().any(|p| !p.coords.magnitude().is_finite()) {
+        return Err(PanelMeshRefusal::Malformed);
+    }
     Ok(TriMesh::with_flags(points, triangles, TriMeshFlags::MERGE_DUPLICATE_VERTICES))
 }
 
@@ -232,14 +240,20 @@ pub fn classify_by_aabb(panel: &TriMesh, aabb: &Aabb) -> AabbVerdict {
 
 /// 「面板表面碰没碰到包围盒」这一问把盒子各向外扩的余量（mm）。记录上的世界盒与焊接后的网格差在 f32 末几位，
 /// 只贴着面板表面的元素（体积比例 0）会被不扩的盒子判成「没碰到 → 整块在外」，而真实网格是相接的
-/// （ams 7997 复核里 5 条漏判）。只扩这一问：扩了只会让更多盒子去看真实网格，不会改任何结论；`inside_count` 照旧用原盒。
+/// （ams 7997 复核里 5 条漏判）。正反向粗筛和表面测试都从原盒出发，不能叠加余量。
 pub(crate) const BOX_SURFACE_MARGIN_MM: f32 = 1.0;
+
+/// 每次查询只扩查询侧，索引、角点计数和中心距离始终使用原盒。
+pub(crate) fn candidate_bounds(bounds: &Aabb) -> Aabb {
+    bounds.loosened(BOX_SURFACE_MARGIN_MM)
+}
 
 /// 面板表面有没有三角碰到元素包围盒（实心盒，外扩 [`BOX_SURFACE_MARGIN_MM`]）。没碰到时盒子整块在面板实体内或整块在外，
 /// 八个角点的计数才能当结论用；碰到了就必须看元素真实网格。
 fn box_meets_panel_surface(panel: &TriMesh, aabb: &Aabb) -> bool {
-    let center = aabb.center();
-    let cuboid = Cuboid::new(aabb.half_extents() + Vector::repeat(BOX_SURFACE_MARGIN_MM));
+    let query = candidate_bounds(aabb);
+    let center = query.center();
+    let cuboid = Cuboid::new(query.half_extents());
     parry3d::query::intersection_test(
         &Isometry::identity(),
         panel,
@@ -292,7 +306,7 @@ pub fn element_in_panel(panel: &TriMesh, aabb: &Aabb, shape: impl FnOnce() -> El
 pub enum Relation {
     /// 元素网格完全在房间实体内。
     Contained,
-    /// 两张网格的表面相交（穿过、部分在内、贴面都算）。
+    /// 两张网格的表面相交、接触，或两侧实体仅部分重叠。
     Intersecting,
     /// 房间完全在元素内。
     Encloses,
@@ -342,21 +356,27 @@ pub fn relation_by_surfaces(panel: &TriMesh, element: &TriMesh) -> Relation {
     // 表面不相交：每个连通分量要么整块在另一张网里面，要么整块在外面，所以**每块**取一个顶点即可定。
     // 只取一个顶点只对单块实体成立：一件由几块互不相连的实体组成、一块在房内一块在房外的元素会被判成分离。
     let seeds = component_seeds(element);
-    let inside = seeds.iter().filter(|seed| point_inside_panel(panel, seed)).count();
-    if inside == seeds.len() {
-        return Relation::Contained;
+    if seeds.is_empty() {
+        return Relation::Undecidable("element mesh has no triangles".into());
     }
-    if inside > 0 {
+    let inside = seeds.iter().filter(|seed| point_inside_panel(panel, seed)).count();
+    if inside > 0 && inside < seeds.len() {
         return Relation::Intersecting;
     }
-    if is_closed(element)
-        && component_seeds(panel)
-            .iter()
-            .all(|seed| point_inside_panel(element, seed))
-    {
-        return Relation::Encloses;
+    // 即便构件表面全部在房内，它也可能包着房间的内腔。反过来，构件可能只包住一部分房间闭壳。
+    // 开放构件只能按表面判定，不能拿它做反向射线奇偶测试。
+    if is_closed(element) {
+        let shells = component_seeds(panel);
+        let enclosed = shells.iter().filter(|seed| point_inside_panel(element, seed)).count();
+        if enclosed > 0 {
+            return if enclosed == shells.len() && inside == 0 {
+                Relation::Encloses
+            } else {
+                Relation::Intersecting
+            };
+        }
     }
-    Relation::Disjoint
+    if inside == seeds.len() { Relation::Contained } else { Relation::Disjoint }
 }
 
 /// 每个连通分量（按三角形共用顶点连通）取一个被三角形用到的顶点。
@@ -394,9 +414,13 @@ pub struct Overlap {
 }
 
 impl Overlap {
-    /// 元素有多大比例落在房间里（0–1）；元素体积为 0 时为 `None`。
+    /// 与复核共用边界，允许全包含时浮点求和的微小正误差。异常体积不能截断成正常比例。
     pub fn fraction(&self) -> Option<f64> {
-        (self.element_mm3 > 0.0).then(|| (self.intersection_mm3 / self.element_mm3).clamp(0.0, 1.0))
+        if !self.element_mm3.is_finite() || self.element_mm3 <= 0.0 || self.intersection_mm3 < 0.0 {
+            return None;
+        }
+        let fraction = self.intersection_mm3 / self.element_mm3;
+        (0.0..=1.0 + 1e-10).contains(&fraction).then(|| fraction.min(1.0))
     }
 }
 
@@ -408,17 +432,33 @@ pub fn overlap_by_volume(
     element_to_world: DMat4,
 ) -> anyhow::Result<Overlap> {
     use aios_mesh_tessellate::manifold_csg::plant_mesh_to_manifold;
+    for (mesh, transform) in [(panel, panel_to_world), (element, element_to_world)] {
+        anyhow::ensure!(
+            transform.is_finite()
+                && mesh.vertices.iter().all(|point| point.is_finite())
+                && mesh.indices.len() % 3 == 0
+                && mesh.indices.iter().all(|&i| (i as usize) < mesh.vertices.len()),
+            "invalid mesh for room intersection"
+        );
+    }
     let room = plant_mesh_to_manifold(panel, panel_to_world)?;
     room.status()
         .map_err(|error| anyhow!("room panel is not a valid solid: {error:?}"))?;
     let part = plant_mesh_to_manifold(element, element_to_world)?;
     part.status()
         .map_err(|error| anyhow!("element is not a valid solid: {error:?}"))?;
+    let (room_mm3, element_mm3) = (room.volume(), part.volume());
+    anyhow::ensure!(room_mm3.is_finite() && room_mm3 > 0.0, "invalid room volume: {room_mm3}");
+    anyhow::ensure!(element_mm3.is_finite() && element_mm3 > 0.0, "invalid element volume: {element_mm3}");
     let shared = room.intersection(&part);
-    Ok(Overlap {
-        intersection_mm3: shared.volume(),
-        element_mm3: part.volume(),
-    })
+    shared.status().map_err(|error| anyhow!("room intersection failed: {error:?}"))?;
+    let overlap = Overlap { intersection_mm3: shared.volume(), element_mm3 };
+    anyhow::ensure!(
+        overlap.fraction().is_some() && overlap.intersection_mm3 <= room_mm3 * (1.0 + 1e-10),
+        "invalid intersection volume: {} for room {room_mm3} and element {element_mm3}",
+        overlap.intersection_mm3
+    );
+    Ok(overlap)
 }
 
 /// 世界坐标的三角网折回 `PlantMesh`（配单位变换喂给体积求交）。
@@ -496,7 +536,11 @@ impl ElementShape {
             "invalid component mesh"
         );
         let transform = mesh_to_world.as_mat4();
-        let tri = element_tri_mesh(&mesh, transform);
+        let tri = match weld_tri_mesh(&mesh, transform) {
+            Ok(tri) => Some(tri),
+            Err(PanelMeshRefusal::NoTriangles) => None,
+            Err(error) => anyhow::bail!("invalid component mesh: {error}"),
+        };
         let points = if tri.is_none() {
             mesh.indices
                 .iter()
@@ -551,9 +595,8 @@ pub fn element_membership<F: FnOnce() -> anyhow::Result<ElementShape>>(
     aabb: &Aabb,
     element: &mut LazyElement<F>,
 ) -> anyhow::Result<Option<Membership>> {
-    let Some((verdict, inside_count)) = membership_by_aabb(panel, aabb) else {
-        return Ok(None);
-    };
+    let (verdict, inside_count) = membership_by_aabb(panel, aabb)
+        .ok_or_else(|| anyhow!("invalid room input bounds"))?;
     let shape = match verdict {
         AabbVerdict::Inside => {
             return Ok(Some(Membership {
@@ -568,6 +611,10 @@ pub fn element_membership<F: FnOnce() -> anyhow::Result<ElementShape>>(
     let relation = match &shape.tri {
         Some(tri) => relation_by_surfaces(panel, tri),
         None => {
+            anyhow::ensure!(
+                !shape.points.is_empty() && shape.points.iter().all(|p| p.coords.magnitude().is_finite()),
+                "invalid room input points"
+            );
             let inside = shape.points.iter().filter(|p| point_inside_panel(panel, p)).count();
             match inside {
                 0 => Relation::Disjoint,
@@ -644,6 +691,42 @@ mod tests {
             ElementShape::from_points(vec![Point::new(500.0, 500.0, 500.0)])
         }));
         assert_eq!(membership_by_aabb(&room, &broken), None);
+    }
+
+    #[test]
+    fn invalid_bounds_and_nonfinite_geometry_fail_instead_of_clearing_edges() {
+        let room = panel(Vec3::ZERO, Vec3::splat(1000.0));
+        for bounds in [
+            aabb(Vec3::new(10., 0., 0.), Vec3::ONE),
+            aabb(Vec3::ZERO, Vec3::splat(f32::INFINITY)),
+            aabb(Vec3::splat(f32::MAX), Vec3::splat(f32::MAX)),
+        ] {
+            let mut element = LazyElement::new(|| panic!("invalid input must not load a mesh"));
+            assert!(element_membership(&room, &bounds, &mut element).is_err());
+        }
+        let mut broken = box_mesh_for_test(Vec3::ZERO, Vec3::ONE);
+        broken.vertices[0].x = f32::NAN;
+        assert!(panel_tri_mesh(&broken, Mat4::IDENTITY).is_none());
+        assert!(ElementShape::from_mesh(broken, DMat4::IDENTITY).is_err());
+    }
+
+    #[test]
+    fn invalid_volumes_cannot_be_clamped_to_a_plausible_strength() {
+        for (element_mm3, intersection_mm3) in [
+            (0., 0.), (-1., 0.), (f64::NAN, 0.), (f64::INFINITY, 1.),
+            (1., -0.1), (1., 1.1), (1., f64::INFINITY), (1., f64::NAN),
+        ] {
+            assert_eq!(Overlap { element_mm3, intersection_mm3 }.fraction(), None);
+        }
+        assert_eq!(Overlap { element_mm3: 1., intersection_mm3: 1. + f64::EPSILON }.fraction(), Some(1.));
+        let room = box_mesh_for_test(Vec3::ZERO, Vec3::splat(10.));
+        let mut bad = box_mesh_for_test(Vec3::ONE, Vec3::splat(2.));
+        for face in bad.indices.chunks_exact_mut(3) {
+            face.swap(1, 2);
+        }
+        assert!(overlap_by_volume(&room, DMat4::IDENTITY, &bad, DMat4::IDENTITY).is_err());
+        bad.indices[0] = u32::MAX;
+        assert!(overlap_by_volume(&room, DMat4::IDENTITY, &bad, DMat4::IDENTITY).is_err());
     }
 
     #[test]

@@ -813,6 +813,7 @@ async fn model_half_inner(
     };
     let consume = async {
         let mut report = ModelHalfReport::default();
+        let mut room_history = crate::model::initial_persist::InitialRoomEdges::default();
         loop {
             // 等生成交出下一片的时间：这一格大，说明慢在生成；小而下面几格大，说明慢在渲染或写库。
             let waiting = crate::bench_probe::span("init.model.recv_wait");
@@ -845,11 +846,12 @@ async fn model_half_inner(
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");
-            let rendered = crate::model::initial_persist::render_slice(
+            let rendered = crate::model::initial_persist::render_slice_with_history(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
                 cap,
+                &mut room_history,
             );
             drop(render_probe);
             for transaction in rendered.transactions {

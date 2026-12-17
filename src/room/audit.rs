@@ -1,20 +1,15 @@
-//! 房间归属的独立复核判定器（只读）。
-//!
-//! 生产判据 [`crate::room::predicate`] 只看采样点：元素包围盒 8 个角点、再退到元素网格顶点。初始化、增量、重建三条路径
-//! 都走它，所以“增量 == 重建”的对拍只能证明三路一致，证明不了判据对。这里用两种与采样无关的方法回答
-//! “元素网格与房间实体到底是包含、相交、包住，还是不相交”，供复核工具与先红测试使用：
-//!
-//! - [`relation_by_surfaces`]：两张三角网的表面相交测试，加一次内部点射线奇偶判断；
-//! - [`overlap_by_volume`]：经 `e3d_model::csg` 求交，给出重叠体积，要求两侧都是合格的封闭实体。
+//! 只读复核。轻量路径重放生产计算并绕过包围盒快速判定，精确关系和 CSG 与生产共用。
+//! 不能据此证明基础几何算法正确。比例缺失或超出范围时不允许判为一致。
 
+mod oracle;
+pub(crate) mod shadow;
+pub(crate) mod storage;
 use aios_core::shape::pdms_shape::PlantMesh;
 use glam::DMat4;
 use parry3d::shape::TriMesh;
 
-pub use crate::room::predicate::{
-    MemberRelation, Overlap, Relation, is_closed, overlap_by_volume, relation_by_surfaces,
-};
 use crate::room::predicate::plant_mesh_of;
+pub use crate::room::predicate::{MemberRelation, Overlap, Relation, is_closed, overlap_by_volume, relation_by_surfaces};
 
 /// 生产判据对一对（元素，面板）的结论与判定器对不对得上。按**整块面板**定（一块面板可能有几片网格），
 /// 每片网格各一行，同面板的行同一个类。
@@ -32,6 +27,16 @@ pub enum AuditClass {
 }
 
 impl AuditClass {
+    pub(crate) fn severity(self) -> u8 {
+        match self {
+            Self::Agree => 0,
+            Self::Undecidable => 1,
+            Self::StrengthDistorted => 2,
+            Self::FalsePositive => 3,
+            Self::FalseNegative => 4,
+        }
+    }
+
     /// 对外（接口 / 面板）用的键。
     pub fn key(self) -> &'static str {
         match self {
@@ -102,7 +107,11 @@ pub struct ElementVerdict {
 }
 
 fn join(set: &std::collections::BTreeSet<String>) -> String {
-    if set.is_empty() { "无".to_string() } else { set.iter().cloned().collect::<Vec<_>>().join("、") }
+    if set.is_empty() {
+        "无".to_string()
+    } else {
+        set.iter().cloned().collect::<Vec<_>>().join("、")
+    }
 }
 
 /// 把一根的判定器报告折成逐构件的最终类。
@@ -148,18 +157,34 @@ pub fn classify_elements(
         }
         match row.class {
             AuditClass::FalseNegative | AuditClass::FalsePositive | AuditClass::StrengthDistorted => {
-                a.wrong.get_or_insert_with(|| (row.class, format!("面板 {}（房间 {}）", row.panel, row.room_num)));
+                let detail = format!("面板 {}（房间 {}）", row.panel, row.room_num);
+                if a.wrong
+                    .as_ref()
+                    .is_none_or(|(class, old)| row.class.severity() > class.severity() || (row.class == *class && detail < *old))
+                {
+                    a.wrong = Some((row.class, detail));
+                }
             }
             AuditClass::Undecidable => {
                 // 同一块面板几片网格共用一个类，只有真判不了的那片带原因。
                 if let Relation::Undecidable(reason) = &row.relation {
                     if !row.panel_closed {
-                        a.panel_failed.get_or_insert_with(|| format!("面板 {}（房间 {}）网格不闭合", row.panel, row.room_num));
+                        a.panel_failed
+                            .get_or_insert_with(|| format!("面板 {}（房间 {}）网格不闭合", row.panel, row.room_num));
                     } else if reason.contains("element mesh") {
                         a.element_bad.get_or_insert_with(|| reason.clone());
                     } else {
-                        a.undecidable.get_or_insert_with(|| format!("面板 {}（房间 {}）：{reason}", row.panel, row.room_num));
+                        a.undecidable
+                            .get_or_insert_with(|| format!("面板 {}（房间 {}）：{reason}", row.panel, row.room_num));
                     }
+                } else {
+                    a.undecidable.get_or_insert_with(|| {
+                        format!(
+                            "面板 {}：{}",
+                            row.panel,
+                            row.overlap_error.as_deref().unwrap_or("归属比例缺失或无效，无法验证")
+                        )
+                    });
                 }
             }
             AuditClass::Agree => {}
@@ -177,13 +202,23 @@ pub fn classify_elements(
             let (class, sub, detail) = if let Some(detail) = a.panel_failed {
                 (ElementClass::RoomModelFailed, None, detail)
             } else if !on_failed.is_empty() {
-                (ElementClass::RoomModelFailed, None, format!("库里挂在坏面板 {} 上（面板没几何，这条边受保护没重算）", join(&on_failed)))
+                (
+                    ElementClass::RoomModelFailed,
+                    None,
+                    format!("库里挂在坏面板 {} 上（面板没几何，这条边受保护没重算）", join(&on_failed)),
+                )
             } else if let Some(detail) = a.element_bad {
                 (ElementClass::ElementModelMissing, None, detail)
             } else if let Some((class, detail)) = a.wrong {
                 (ElementClass::Wrong, Some(class.key()), detail)
             } else if let Some(stored) = stored_panels.filter(|stored| *stored != a.production) {
-                (ElementClass::StaleEdge, None, format!("库里存的面板 {}；按当前房间模型应为 {}", join(&stored), join(&a.production)))
+                (
+                    ElementClass::StaleEdge,
+                    None,
+                    format!("库里存的面板 {}；按当前房间模型应为 {}", join(&stored), join(&a.production)),
+                )
+            } else if let Some(issues) = report.stored_issues.get(&element) {
+                (ElementClass::StaleEdge, Some("stored_fields"), join(issues))
             } else if let Some(detail) = a.undecidable {
                 (ElementClass::Undecidable, None, detail)
             } else if a.production.is_empty() {
@@ -191,7 +226,14 @@ pub fn classify_elements(
             } else {
                 (ElementClass::Correct, None, String::new())
             };
-            ElementVerdict { element, label: a.label, class, sub, room_nums: a.room_nums.into_iter().collect(), detail }
+            ElementVerdict {
+                element,
+                label: a.label,
+                class,
+                sub,
+                room_nums: a.room_nums.into_iter().collect(),
+                detail,
+            }
         })
         .collect()
 }
@@ -208,6 +250,7 @@ pub struct PieceVerdict {
 /// 生产对一块面板写的那条边（与同构件其它实例合并之前）。
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct ProductionEdge {
+    pub center_dist: f32,
     pub inside_count: u8,
     pub relation: Option<MemberRelation>,
     pub overlap_fraction: Option<f64>,
@@ -243,6 +286,7 @@ pub struct RecordFailure {
 
 #[derive(Debug, Default)]
 pub struct AuditReport {
+    pub stored_issues: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub records: usize,
     pub rows: Vec<AuditRow>,
     pub failures: Vec<RecordFailure>,
@@ -282,16 +326,32 @@ pub(crate) fn judge_piece(
     let (overlap_fraction, overlap_error) =
         match overlap_by_volume(&plant_mesh_of(panel), DMat4::IDENTITY, element_mesh, element_to_world) {
             Ok(overlap) => match overlap.fraction() {
+                Some(fraction) if relation == Relation::Disjoint && fraction > 0.0 => (
+                    Some(fraction),
+                    Some("表面判定分离，但布尔求交体积为正".into()),
+                ),
                 Some(fraction) => (Some(fraction), None),
-                None => (None, Some("element volume is zero".into())),
+                None => (None, Some("invalid intersection volume".into())),
             },
             Err(error) => (None, Some(format!("{error:#}"))),
         };
-    PieceVerdict { relation, closed: is_closed(panel), overlap_fraction, overlap_error }
+    PieceVerdict {
+        relation,
+        closed: is_closed(panel),
+        overlap_fraction,
+        overlap_error,
+    }
 }
 
 /// 整块面板的类：任一片是成员即成员；全部不相交才不相交；其余判不了。
 pub fn classify(production: Option<ProductionEdge>, pieces: &[PieceVerdict]) -> AuditClass {
+    // 分离必须由零交体积支持。任一片自相矛盾时，不能被其它片的最强比例掩盖。
+    if pieces.is_empty() || pieces.iter().any(|piece| {
+        piece.relation == Relation::Disjoint
+            && (!piece.closed || piece.overlap_error.is_some() || piece.overlap_fraction != Some(0.0))
+    }) {
+        return AuditClass::Undecidable;
+    }
     let member = if pieces.iter().any(|p| p.relation.is_member() == Some(true)) {
         Some(true)
     } else if pieces.iter().all(|p| p.relation.is_member() == Some(false)) {
@@ -299,24 +359,35 @@ pub fn classify(production: Option<ProductionEdge>, pieces: &[PieceVerdict]) -> 
     } else {
         None
     };
-    let fraction = pieces
-        .iter()
-        .map(|p| p.overlap_fraction)
-        .sum::<Option<f64>>()
-        .map(|sum| sum.min(1.0));
     match (member, production) {
         (None, _) => AuditClass::Undecidable,
         (Some(true), None) => AuditClass::FalseNegative,
         (Some(false), Some(_)) => AuditClass::FalsePositive,
-        (Some(true), Some(edge))
-            if edge
-                .overlap_fraction
-                .zip(fraction)
-                .is_some_and(|(stored, exact)| (stored - exact).abs() > 1e-3) =>
-        {
-            AuditClass::StrengthDistorted
+        (Some(false), None) => AuditClass::Agree,
+        (Some(true), Some(edge)) => {
+            // V2 对同一面板取最强片。房间并集是另一个指标，不能把各片比例相加。
+            let valid = |x: &f64| (0.0..=1.0).contains(x);
+            let Some(actual) = edge.overlap_fraction.filter(valid) else {
+                return AuditClass::Undecidable;
+            };
+            let mut strongest = 0.0_f64;
+            for piece in pieces {
+                if !piece.closed || piece.overlap_error.is_some() || piece.relation.is_member().is_none() {
+                    return AuditClass::Undecidable;
+                }
+                if piece.relation.is_member() == Some(true) {
+                    let Some(fraction) = piece.overlap_fraction.filter(valid) else {
+                        return AuditClass::Undecidable;
+                    };
+                    strongest = strongest.max(fraction);
+                }
+            }
+            if (actual - strongest).abs() > 1e-3 {
+                AuditClass::StrengthDistorted
+            } else {
+                AuditClass::Agree
+            }
         }
-        _ => AuditClass::Agree,
     }
 }
 
@@ -348,7 +419,7 @@ pub(crate) fn rows_for_panel(
 }
 
 /// 复核一批投影记录：逐件按生产粗筛取候选面板，生产判据与判定器并排出行。元素网格从计算器的网格目录读
-/// `{mesh_id}.mesh`，只在有候选面板时读。只读，不写边。
+/// `{mesh_id}.mesh`，以便独立重算世界盒。只读，不写边。
 pub fn audit_records(
     calculator: &crate::room::model::MemoryRoomCalculator,
     records: &[crate::model::memory_store::ProjectedGeometry],
@@ -385,7 +456,11 @@ pub(crate) fn audit_inputs<G: crate::room::model::RoomInput + Sync>(
                 })
         })
         .collect();
-    let mut report = AuditReport { records: records.len(), elements, ..Default::default() };
+    let mut report = AuditReport {
+        records: records.len(),
+        elements,
+        ..Default::default()
+    };
     for outcome in outcomes {
         match outcome {
             Ok(rows) => report.rows.extend(rows),
@@ -400,8 +475,7 @@ mod tests {
     use super::*;
     use crate::room::model::box_mesh_for_test;
     use crate::room::predicate::{
-        element_in_panel, element_tri_mesh, membership_by_aabb, panel_tri_mesh, point_inside_panel, AabbVerdict,
-        ElementShape,
+        AabbVerdict, ElementShape, element_in_panel, element_tri_mesh, membership_by_aabb, panel_tri_mesh, point_inside_panel,
     };
     use glam::{Mat4, Vec2, Vec3};
     use parry3d::math::{Point, Real};
@@ -462,7 +536,13 @@ mod tests {
             let j = (i + 1) % n;
             indices.extend([i, j, n + j, i, n + j, n + i]);
         }
-        let mut mesh = PlantMesh { indices, vertices, normals: Vec::new(), wire_vertices: Vec::new(), aabb: None };
+        let mut mesh = PlantMesh {
+            indices,
+            vertices,
+            normals: Vec::new(),
+            wire_vertices: Vec::new(),
+            aabb: None,
+        };
         mesh.aabb = mesh.cal_aabb();
         mesh
     }
@@ -480,8 +560,18 @@ mod tests {
         let cases = [
             (Vec3::splat(400.0), Vec3::splat(600.0), Relation::Contained, 1.0),
             (Vec3::splat(2000.0), Vec3::splat(2100.0), Relation::Disjoint, 0.0),
-            (Vec3::new(900.0, 400.0, 400.0), Vec3::new(1100.0, 600.0, 600.0), Relation::Intersecting, 0.5),
-            (Vec3::splat(-100.0), Vec3::splat(1100.0), Relation::Encloses, 1000.0_f64.powi(3) / 1200.0_f64.powi(3)),
+            (
+                Vec3::new(900.0, 400.0, 400.0),
+                Vec3::new(1100.0, 600.0, 600.0),
+                Relation::Intersecting,
+                0.5,
+            ),
+            (
+                Vec3::splat(-100.0),
+                Vec3::splat(1100.0),
+                Relation::Encloses,
+                1000.0_f64.powi(3) / 1200.0_f64.powi(3),
+            ),
         ];
         for (min, max, relation, fraction) in cases {
             let element_mesh = box_mesh_for_test(min, max);
@@ -499,7 +589,15 @@ mod tests {
         let panel = element_tri_mesh(&open, Mat4::IDENTITY).expect("open box still welds");
         let element = tri_mesh(&box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), Mat4::IDENTITY);
         assert!(matches!(relation_by_surfaces(&panel, &element), Relation::Undecidable(_)));
-        assert!(overlap_by_volume(&open, DMat4::IDENTITY, &box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)), DMat4::IDENTITY).is_err());
+        assert!(
+            overlap_by_volume(
+                &open,
+                DMat4::IDENTITY,
+                &box_mesh_for_test(Vec3::splat(400.0), Vec3::splat(600.0)),
+                DMat4::IDENTITY
+            )
+            .is_err()
+        );
     }
 
     /// 7997 上 `24381_110080`：元素由几块互不相连的实体组成，一块整块在房内、一块在房外，表面都不碰墙。
@@ -517,7 +615,11 @@ mod tests {
             parts.indices.extend(second.indices.iter().map(|i| i + offset));
             parts.aabb = parts.cal_aabb();
             let element = tri_mesh(&parts, Mat4::IDENTITY);
-            assert_eq!(relation_by_surfaces(&panel, &element), Relation::Intersecting, "outside_first={outside_first}");
+            assert_eq!(
+                relation_by_surfaces(&panel, &element),
+                Relation::Intersecting,
+                "outside_first={outside_first}"
+            );
             let got = overlap(&panel_mesh, &parts, Mat4::IDENTITY).fraction().unwrap();
             assert!((got - 0.5).abs() < 1e-6, "outside_first={outside_first}: fraction {got}");
         }
@@ -551,8 +653,7 @@ mod tests {
         let panel_mesh = room();
         let panel = tri_mesh(&panel_mesh, Mat4::IDENTITY);
         let bar_mesh = box_mesh_for_test(Vec3::new(-700.0, -50.0, -100.0), Vec3::new(700.0, 50.0, 100.0));
-        let placement = Mat4::from_translation(Vec3::new(200.0, 200.0, 500.0))
-            * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_4);
+        let placement = Mat4::from_translation(Vec3::new(200.0, 200.0, 500.0)) * Mat4::from_rotation_z(-std::f32::consts::FRAC_PI_4);
         let bar = tri_mesh(&bar_mesh, placement);
         assert_eq!(
             membership_by_aabb(&panel, bar.local_aabb()).map(|(verdict, _)| verdict),
@@ -562,15 +663,24 @@ mod tests {
         assert!(bar.vertices().iter().all(|v| !point_inside_panel(&panel, v)), "夹具：顶点全在房外");
         assert_eq!(relation_by_surfaces(&panel, &bar), Relation::Intersecting);
         assert!(overlap(&panel_mesh, &bar_mesh, placement).fraction().unwrap() > 0.0);
-        assert!(production_says(&panel, &bar), "F2: 顶点都在房外、杆身穿过房间的元素被判为不在房间里");
+        assert!(
+            production_says(&panel, &bar),
+            "F2: 顶点都在房外、杆身穿过房间的元素被判为不在房间里"
+        );
     }
 
     /// F3：U 形（凹）房间，盒子 8 个角点都在房内，但盒身跨过缺口。
     #[test]
     fn red_f3_eight_corners_inside_a_concave_room_is_not_full_containment() {
         let u_shape = [
-            Vec2::new(0.0, 0.0), Vec2::new(1000.0, 0.0), Vec2::new(1000.0, 1000.0), Vec2::new(600.0, 1000.0),
-            Vec2::new(600.0, 400.0), Vec2::new(400.0, 400.0), Vec2::new(400.0, 1000.0), Vec2::new(0.0, 1000.0),
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1000.0, 0.0),
+            Vec2::new(1000.0, 1000.0),
+            Vec2::new(600.0, 1000.0),
+            Vec2::new(600.0, 400.0),
+            Vec2::new(400.0, 400.0),
+            Vec2::new(400.0, 1000.0),
+            Vec2::new(0.0, 1000.0),
         ];
         let panel_mesh = prism(&u_shape, 0.0, 1000.0);
         let panel = tri_mesh(&panel_mesh, Mat4::IDENTITY);
@@ -596,4 +706,49 @@ mod tests {
             "F4: 不闭合的面板仍被建成判定网格，射线奇偶结论不可信"
         );
     }
+}
+
+#[test]
+fn a_disjoint_surface_with_positive_or_missing_volume_is_not_a_confirmed_negative() {
+    let disjoint = |fraction| PieceVerdict {
+        relation: Relation::Disjoint,
+        closed: true,
+        overlap_fraction: fraction,
+        overlap_error: None,
+    };
+    assert_eq!(classify(None, &[disjoint(Some(0.))]), AuditClass::Agree);
+    for fraction in [Some(0.125), Some(1e-12), None, Some(f64::NAN), Some(-0.1)] {
+        assert_eq!(classify(None, &[disjoint(fraction)]), AuditClass::Undecidable);
+    }
+    let member = PieceVerdict { relation: Relation::Intersecting, ..disjoint(Some(0.5)) };
+    let edge = ProductionEdge {
+        center_dist: 1.,
+        inside_count: 4,
+        relation: Some(MemberRelation::Intersecting),
+        overlap_fraction: Some(0.5),
+    };
+    assert_eq!(classify(Some(edge), &[member, disjoint(Some(0.125))]), AuditClass::Undecidable);
+}
+
+#[test]
+fn unavailable_or_invalid_fraction_never_agrees_and_v2_takes_strongest_piece() {
+    let piece = |fraction| PieceVerdict {
+        relation: Relation::Intersecting,
+        closed: true,
+        overlap_fraction: fraction,
+        overlap_error: None,
+    };
+    let edge = |fraction| {
+        Some(ProductionEdge {
+            center_dist: 1.,
+            inside_count: 0,
+            relation: Some(MemberRelation::Intersecting),
+            overlap_fraction: fraction,
+        })
+    };
+    for missing in [None, Some(f64::NAN), Some(-0.1), Some(1.1)] {
+        assert_eq!(classify(edge(missing), &[piece(Some(0.4))]), AuditClass::Undecidable);
+        assert_eq!(classify(edge(Some(0.4)), &[piece(missing)]), AuditClass::Undecidable);
+    }
+    assert_eq!(classify(edge(Some(0.4)), &[piece(Some(0.3)), piece(Some(0.4))]), AuditClass::Agree);
 }

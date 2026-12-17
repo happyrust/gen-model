@@ -1671,7 +1671,7 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
     let fold = body.find("model::durable_room_inputs(&rows)").expect("折成房间判定的输入");
     assert!(snapshot < read && read < fold, "逐根检查快照，缺失时回读库再折形状: {body}");
     assert_eq!(body.matches("rooms.calculate_for_root(").count(), 1, "两种来源走同一个判定入口（共用的那一段）: {body}");
-    assert_eq!(body.matches("rooms.render_root_room_edges(").count(), 1, "两种来源走同一套渲染: {body}");
+    assert_eq!(body.matches("batch.render(rooms, &mut out)").count(), 1, "冷热根聚合后只渲染一次: {body}");
 }
 
 #[test]
@@ -2100,4 +2100,19 @@ fn a_disabled_admission_reads_nothing_and_only_honours_explicit_triggers() {
         .into_request(std::slice::from_ref(&item), None)
         .expect("RoomOnly 单独触发");
     assert!(matches!(request.scope, RoomRecomputeScope::WholeLibrary));
+}
+
+#[tokio::test]
+async fn a_compound_tube_key_alone_is_model_evidence() -> anyhow::Result<()> {
+    use surrealdb::engine::any::{Any, connect};
+    assert!(has_model_rows_on(&surrealdb::Surreal::<Any>::init(), 8000).await.is_err());
+    let db = connect("mem://").await?;
+    db.use_ns("test").use_db("room_row_presence").await?;
+    assert!(!has_model_rows_on(&db, 8000).await?);
+    db.query("CREATE tubi_relate:[pe:⟨24384_1⟩, 7] SET dbnum = 8000;").await?.check()?;
+    assert!(has_model_rows_on(&db, 8000).await?);
+    assert!(!has_model_rows_on(&db, 7997).await?);
+    db.query("CREATE inst_relate:one SET dbnum = 7997;").await?.check()?;
+    assert!(has_model_rows_on(&db, 7997).await?);
+    Ok(())
 }
