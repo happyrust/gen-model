@@ -42,6 +42,31 @@ export const AUDIT_VIEWS: { key: AuditView; label: string; tip: string }[] = [
   { key: 'pairs', label: '按面板对', tip: '计算错误的明细：每个（构件, 面板）对一行，带生产判据和判定器的原话' }
 ];
 
+const reasonLabels: Record<string, string> = {
+  budget_time: '积分时间耗尽', budget_depth: '细分深度上限', budget_cells: '单元数量上限',
+  budget_queue: '细分队列上限', invalid_interval: '区间无效', invalid_intersection: '求交失败',
+  invalid_solid: '构件实体无效', invalid_room: '房间实体无效', missing_panel: '面板无可用几何',
+  unconfirmed_contact: '零体积接触未定', uncertain_interval: '比例区间未定',
+  incomplete_input: '输入不全', shadow_primary: '主房间待核', empty_root: '空根未获豁免',
+  read_failure: '读取失败', source_without_instance: '源树候选无独立实例', no_room: '未匹配房间',
+  undecidable: '几何未定', unnumbered_panel: '无号面板', unaccounted_edge: '来源未核实',
+  query_unavailable: '查询不可用', protected_edge: '受保护的旧边', bounds_conflict: '记录盒冲突',
+  stored_unchecked: '未检查存储', room_model_failed: '房间模型不可用'
+};
+
+export function runCoverage(run: ApiData): string {
+  const ratio = run.root_coverage;
+  return typeof ratio === 'number' && Number.isFinite(ratio) && ratio >= 0 && ratio <= 1
+    ? (ratio * 100).toFixed(2) + '%' : '未知';
+}
+
+export function runReasons(run: ApiData): string[] {
+  return Object.entries(run.reason_counts || {})
+    .filter(([, value]) => Number(value) > 0)
+    .sort((a, b) => Number(b[1]) - Number(a[1]))
+    .map(([key, n]) => (reasonLabels[key] || key) + ' ' + n);
+}
+
 export interface AuditHead {
   /** 一句话结论 */
   text: string;
@@ -445,7 +470,11 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
         for (;;) {
           const page = await api(path + '/findings?limit=500&offset=' + items.length);
           items.push(...page.items);
-          if (!page.has_more || !page.items.length) break;
+          if (!page.has_more) break;
+          if (!page.items.length) throw new Error('明细分页中断，请重新读取报告');
+        }
+        if (summary.findings_rows != null && summary.findings_rows !== items.length) {
+          throw new Error('明细行数与摘要不符，已停止下载');
         }
         downloadText('房间复核-' + id + '.json', JSON.stringify({ summary, items }));
       }

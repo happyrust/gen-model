@@ -159,7 +159,7 @@ async fn lookup_scoped(
     let mesh_dir = crate::options::meshes_dir();
     let version = definition.clone();
     // 一次点查只建一台计算器：建它要按常驻模型填整套面板索引，按根各建一台，持锁时间就随分支数涨。
-    let mut edges = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<_>> {
+    let edges = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<_>> {
         let calculator = MemoryRoomCalculator::new(model, mesh_dir)?;
         let mut edges = Vec::new();
         for (dbno, session, records) in &batches {
@@ -188,19 +188,7 @@ async fn lookup_scoped(
             rooms_stable,
         )?;
     }
-    edges.sort_by(|a, b| {
-        b.member
-            .inside_count
-            .cmp(&a.member.inside_count)
-            .then_with(|| a.member.center_dist.total_cmp(&b.member.center_dist))
-            .then_with(|| a.room_num.cmp(&b.room_num))
-    });
-    let memberships = edges.iter().map(|edge| json!({
-        "room_refno": rooms.map.rooms.iter().find(|room| room.panels.contains(&edge.panel)).map(|room| room.room.to_string()),
-        "panel_refno": edge.panel.to_string(), "room_num": edge.room_num,
-        "inside_count": edge.member.inside_count, "center_dist": edge.member.center_dist,
-        "holder": edge.member.refno.to_string(),
-    })).collect::<Vec<_>>();
+    let memberships = serialize_memberships(super::model::merge_root_edges(edges), &rooms.map);
     // 世代与会话是一个生成根的回执值；几根合算时没有单一的值，给 null。
     let (model_epoch, source_sesno) = match pinned.as_slice() {
         [(_, epoch, receipt, _)] => (json!(epoch), json!(receipt.source_sesno)),
@@ -215,10 +203,90 @@ async fn lookup_scoped(
     )
 }
 
+fn serialize_memberships(
+    mut edges: Vec<super::model::ElementRoomEdge>,
+    map: &super::model::RoomPanelMap,
+) -> Vec<Value> {
+    let owner = |edge: &super::model::ElementRoomEdge| {
+        super::model::resolve_panel_room(map, edge.panel, &edge.room_num)
+    };
+    edges.sort_by(|a,b| {
+        super::model::room_edge_strength_order(a,b)
+            .then_with(|| owner(a).cmp(&owner(b)))
+            .then_with(|| a.panel.cmp(&b.panel))
+            .then_with(|| a.member.refno.cmp(&b.member.refno))
+    });
+    edges.iter().map(|edge| json!({
+        "room_refno": owner(edge).map(|r|r.to_string()),
+        "panel_refno": edge.panel.to_string(), "room_num": edge.room_num,
+        "inside_count": edge.member.inside_count, "center_dist": edge.member.center_dist,
+        "relation": edge.member.relation, "overlap_fraction": edge.member.overlap_fraction,
+        "holder": edge.member.refno.to_string(),
+    })).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// `lookup_with_members` 的取件口径：问 BRAN 时它自己的直段（来源就是它）、阀门（子层）与阀门下的
+    #[test]
+    fn read_through_keeps_volume_and_relation_before_json_merge() {
+        use super::super::model::{RoomPanelMap,RoomPanels,RoomMember,ElementRoomEdge};
+        use super::super::predicate::MemberRelation;
+        let mut map = RoomPanelMap::default();
+        let mut rows = Vec::new();
+        for (panel,room,num,count,ratio) in [("7000_9","7000_5","R101",8,0.2),("7000_1","7000_6","R102",3,0.7)] {
+            let panel=RefnoEnum::from(panel);
+            map.rooms.push(RoomPanels{room: room.into(),room_num:num.into(),panels:vec![panel]});
+            rows.push(ElementRoomEdge{panel,room_num:num.into(),member: RoomMember{
+                refno:"8000_1".into(),center_dist:10.,inside_count:count,overlap_fraction:Some(ratio),
+                relation:Some(MemberRelation::Intersecting),
+            }});
+        }
+        for _ in 0..2 {
+            let values=serialize_memberships(rows.clone(), &map);
+            assert_eq!(values[0]["room_num"],"R102");
+            assert_eq!(values[0]["overlap_fraction"],0.7);
+            assert_eq!(values[0]["relation"],"intersecting");
+            assert_eq!(values[0]["holder"],"8000_1");
+            rows.reverse();
+        }
+    }
+
+    #[test]
+    fn snapshot_rank_replay() {
+        use super::super::model::{RoomPanelMap,RoomPanels,RoomMember,ElementRoomEdge};
+        use super::super::predicate::MemberRelation;
+        let Ok(path) = std::env::var("AIOS_ROOM_RANK_FIXTURE") else { return; };
+        let cases: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert!(!cases.is_empty());
+        let mut serialized = Vec::new();
+        for case in &cases {
+            let mut map = RoomPanelMap::default();
+            let mut rows = Vec::new();
+            for (i,e) in case["edges"].as_array().unwrap().iter().enumerate() {
+                let panel = RefnoEnum::from(format!("7100_{}",i+1).as_str());
+                let room = RefnoEnum::from(format!("7000_{}",i+1).as_str());
+                let num = e["room_num"].as_str().unwrap();
+                map.rooms.push(RoomPanels{room,room_num:num.into(),panels:vec![panel]});
+                rows.push(ElementRoomEdge{panel,room_num:num.into(),member: RoomMember{
+                    refno:RefnoEnum::from(case["element"].as_str().unwrap()),
+                    center_dist:e["center_dist"].as_f64().unwrap() as f32,
+                    inside_count:e["inside_count"].as_u64().unwrap() as u8,
+                    overlap_fraction:e["overlap_fraction"].as_f64(),
+                    relation:e["relation"].as_str().and_then(MemberRelation::from_wire),
+                }});
+            }
+            rows.reverse();
+            let values=serialize_memberships(rows, &map);
+            assert_eq!(values[0]["room_num"],case["db_primary"],"{}",case["element"]);
+            serialized.push(json!({"element":case["element"],"edges":values,"db_primary":case["db_primary"]}));
+        }
+        if let Ok(path) = std::env::var("AIOS_ROOM_RANK_OUTPUT") {
+            std::fs::write(path, serde_json::to_vec(&serialized).unwrap()).unwrap();
+        }
+        println!("room rank replay {} cases", cases.len());
+    }
+
     #[test]
     fn descendants_join_only_when_asked() {
         let pipe = RefNo::new(24383, 69999);

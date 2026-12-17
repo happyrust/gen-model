@@ -1,5 +1,5 @@
 use crate::room::predicate::{
-    ElementShape, LazyElement, MemberRelation, Membership, aabb_is_usable, center_distance,
+    ElementShape, LazyElement, MemberRelation, Membership, aabb_is_usable, candidate_bounds, center_distance,
     element_membership,
 };
 use crate::room::resident::ResidentRoomModel;
@@ -49,6 +49,16 @@ fn render_room_edge_row(
 }
 
 pub use aios_rule_check::{RoomPanelMap, RoomPanels};
+
+/// 单一登记直接采用，共用墙必须能由房号唯一消歧。
+pub(crate) fn resolve_panel_room(map: &RoomPanelMap, panel: RefnoEnum, number: &str) -> Option<RefnoEnum> {
+    let mut candidates = map.rooms.iter().filter(|r| r.panels.contains(&panel));
+    let first = candidates.next()?;
+    let Some(second) = candidates.next() else { return Some(first.room) };
+    let mut matching = [first, second].into_iter().chain(candidates).filter(|r| r.room_num == number);
+    let room = matching.next()?.room;
+    matching.next().is_none().then_some(room)
+}
 
 /// 房间命名规则按项目在编译期选定。
 /// 只在启用了某个 project 特性时才存在——无 project 构建下房间子系统的入口全部
@@ -349,11 +359,12 @@ pub struct RoomMember {
 /// 归属强度全序（主房间口径）：体积比例降序（没有比例的排在有比例的后面）→ `inside_count` 降序 →
 /// `center_dist` 升序。房间号那一级由按边排序的调用方接上（[`room_edge_strength_order`]）。
 pub(crate) fn member_strength_order(a: &RoomMember, b: &RoomMember) -> std::cmp::Ordering {
-    let fraction = |m: &RoomMember| m.overlap_fraction.unwrap_or(f64::NEG_INFINITY);
-    fraction(b)
-        .total_cmp(&fraction(a))
-        .then_with(|| b.inside_count.cmp(&a.inside_count))
-        .then_with(|| a.center_dist.total_cmp(&b.center_dist))
+    let strength = |m: &RoomMember| crate::room::strength::RoomStrength {
+        overlap_fraction: m.overlap_fraction,
+        inside_count: Some(m.inside_count),
+        center_dist: Some(m.center_dist),
+    };
+    strength(a).strongest_first(strength(b))
 }
 
 /// 一个构件的多条边按主房间口径排：强的在前，同强度按 `room_num` 升序，全序。
@@ -486,12 +497,13 @@ impl PanelMeshes {
     }
 }
 
-/// 候选筛选（纯函数）：与构件世界包围盒相交的面板块下标。
+/// 只扩构件查询盒，接触与否由原始网格决定。
 fn intersecting_panel_slots(panel_boxes: &[Aabb], element_aabb: &Aabb) -> Vec<usize> {
+    let query = candidate_bounds(element_aabb);
     panel_boxes
         .iter()
         .enumerate()
-        .filter(|(_, panel)| panel.intersects(element_aabb))
+        .filter(|(_, panel)| panel.intersects(&query))
         .map(|(slot, _)| slot)
         .collect()
 }
@@ -1516,6 +1528,7 @@ impl MemoryRoomCalculator {
                 )
             });
             entry.0.merge(&piece_aabb);
+            anyhow::ensure!(aabb_is_usable(&entry.0), "invalid merged room panel bounds: {panel}");
             entry.1.world_aabbs.push(piece_aabb);
             entry.1.tri_meshes.push(Arc::new(tri_mesh));
         }
@@ -1711,7 +1724,7 @@ impl MemoryRoomCalculator {
     }
 
     /// 冻结那一刻的房间 → 面板现状（谁是面板、面板属于哪间在册的房）。
-    fn room_panel_map(&self) -> &RoomPanelMap {
+    pub(crate) fn room_panel_map(&self) -> &RoomPanelMap {
         if let Some(model) = self.panels.resident.as_deref() {
             &model.map
         } else {
@@ -1750,10 +1763,18 @@ impl MemoryRoomCalculator {
         records: &[G],
         edges: &[ElementRoomEdge],
     ) -> String {
+        self.render_element_edges(records.iter().map(RoomInput::element), edges)
+    }
+
+    pub(crate) fn render_element_edges(
+        &self,
+        elements: impl IntoIterator<Item = RefnoEnum>,
+        edges: &[ElementRoomEdge],
+    ) -> String {
         let map = self.room_panel_map();
         let mut by_element = std::collections::BTreeMap::<RefnoEnum, Vec<ElementRoomEdge>>::new();
-        for record in records {
-            by_element.entry(record.element()).or_default();
+        for element in elements {
+            by_element.entry(element).or_default();
         }
         for edge in edges {
             by_element
@@ -1857,6 +1878,17 @@ impl MemoryRoomCalculator {
 
 /// 复核（只读，[`crate::room::audit`]）：一件几何对着生产粗筛的每片候选面板网格，生产判据怎么说、判定器怎么说。
 impl MemoryRoomCalculator {
+    pub(crate) fn audit_room_meshes(&self) -> std::collections::BTreeMap<String, Vec<PlantMesh>> {
+        let mut rooms = std::collections::BTreeMap::<String, Vec<PlantMesh>>::new();
+        for entry in &self.panels.entries {
+            let meshes = self.panels.meshes(entry);
+            rooms.entry(entry.room.to_string()).or_default().extend(
+                meshes.tri_meshes.iter().map(|tri| crate::room::predicate::plant_mesh_of(tri))
+            );
+        }
+        rooms
+    }
+
     pub(crate) fn mesh_dir(&self) -> &Path {
         self.panels.mesh_dir()
     }
@@ -1880,6 +1912,7 @@ impl MemoryRoomCalculator {
         let element_mesh = element_mesh()?;
         let mesh_to_world = record.mesh_to_world();
         let element_tri = crate::room::predicate::element_tri_mesh(&element_mesh, mesh_to_world.as_mat4());
+        anyhow::ensure!(element_tri.is_some(), "element mesh does not build a trimesh: {}", record.label());
         let mut slots = self.panels.candidate_slots(&bounds);
         if let Some(tri) = element_tri.as_ref() {
             for slot in self.panels.candidate_slots(tri.local_aabb()) {
@@ -1899,6 +1932,7 @@ impl MemoryRoomCalculator {
                 (
                     edge.panel,
                     crate::room::audit::ProductionEdge {
+                        center_dist: edge_member.center_dist,
                         inside_count: edge_member.inside_count,
                         relation: edge_member.relation,
                         overlap_fraction: edge_member.overlap_fraction,
@@ -1968,6 +2002,118 @@ mod audit_tests {
         assert!(row.panel_closed);
         assert!((row.overlap_fraction.unwrap() - 0.5).abs() < 1e-6, "{row:?}");
         assert_eq!(row.class, AuditClass::Agree);
+    }
+
+    fn audit_boxes(panels: Vec<PlantMesh>, mesh: PlantMesh, bounds: [[f32; 3]; 2])
+        -> anyhow::Result<Vec<crate::room::audit::AuditRow>>
+    {
+        let panel: RefnoEnum = "7000_1".into();
+        let map = RoomPanelMap {
+            rooms: vec![RoomPanels { room: "7000_2".into(), room_num: "R1".into(), panels: vec![panel] }],
+            all_panels: HashSet::from([panel]),
+        };
+        let calc = MemoryRoomCalculator::from_memory_panels(
+            map,
+            panels.into_iter().map(|mesh| (panel, mesh, Mat4::IDENTITY)),
+        )?;
+        let input = BakedRoomInput {
+            element: "8000_11".into(),
+            label: "audit-box".into(),
+            world_bounds: bounds,
+            mesh_id: "box".into(),
+            mesh_to_world: DMat4::IDENTITY,
+        };
+        calc.audit_record(&input, || Ok(mesh))
+    }
+
+    fn cube(min: f32, max: f32) -> PlantMesh {
+        box_mesh_for_test(Vec3::splat(min), Vec3::splat(max))
+    }
+
+    fn shells(mut first: PlantMesh, second: PlantMesh) -> PlantMesh {
+        let offset = first.vertices.len() as u32;
+        first.vertices.extend(second.vertices);
+        first.indices.extend(second.indices.into_iter().map(|i| i + offset));
+        first.aabb = first.cal_aabb();
+        first
+    }
+
+    #[test]
+    fn partial_enclosure_of_a_multi_shell_panel_counts_in_either_order() {
+        for panel in [shells(cube(1., 3.), cube(8., 10.)), shells(cube(8., 10.), cube(1., 3.))] {
+            let rows = audit_boxes(vec![panel.clone()], cube(0., 4.), [[0.; 3], [4.; 3]]).unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.relation, Relation::Intersecting);
+            let edge = row.production.expect("只包住一块闭壳也有归属");
+            assert_eq!(edge.relation, Some(MemberRelation::Intersecting));
+            assert!((edge.overlap_fraction.unwrap() - 0.125).abs() < 1e-9);
+            assert_eq!(row.class, AuditClass::Agree);
+
+            let both = audit_boxes(vec![panel], cube(0., 11.), [[0.; 3], [11.; 3]]).unwrap();
+            assert_eq!(both[0].relation, Relation::Encloses);
+            assert!((both[0].production.unwrap().overlap_fraction.unwrap() - 16. / 1331.).abs() < 1e-9);
+        }
+        let rows = audit_boxes(vec![cube(1., 3.), cube(8., 10.)], cube(0., 4.), [[0.; 3], [4.; 3]]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.class == AuditClass::Agree));
+        assert!((rows[0].production.unwrap().overlap_fraction.unwrap() - 0.125).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_element_spanning_a_void_is_not_fully_inside() {
+        let mut void = cube(4., 6.);
+        for triangle in void.indices.chunks_exact_mut(3) {
+            triangle.swap(1, 2);
+        }
+        let panel = shells(cube(0., 10.), void);
+        let rows = audit_boxes(vec![panel.clone()], cube(3., 7.), [[3.; 3], [7.; 3]]).unwrap();
+        let edge = rows[0].production.unwrap();
+        assert_eq!(edge.inside_count, 8);
+        assert_eq!(edge.relation, Some(MemberRelation::Intersecting));
+        assert!((edge.overlap_fraction.unwrap() - 0.875).abs() < 1e-9);
+        assert_eq!(rows[0].class, AuditClass::Agree);
+        let rows = audit_boxes(vec![panel], cube(4.5, 5.5), [[4.5; 3], [5.5; 3]]).unwrap();
+        assert!(rows[0].production.is_none());
+        assert_eq!(rows[0].relation, Relation::Disjoint);
+        assert_eq!(rows[0].overlap_fraction, Some(0.));
+        assert_eq!(rows[0].class, AuditClass::Agree);
+    }
+
+    #[test]
+    fn short_bounds_reach_exact_contact_test_and_real_gaps_do_not_create_edges() {
+        let bounds = [[1000.01, 400., 400.], [1100., 600., 600.]];
+        for x in [1000., 999.99, 1000.01] {
+            let mesh = box_mesh_for_test(Vec3::new(x, 400., 400.), Vec3::new(1100., 600., 600.));
+            let rows = audit_boxes(vec![cube(0., 1000.)], mesh, bounds).unwrap();
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.class, AuditClass::Agree, "{row:?}");
+            if x > 1000. {
+                assert!(row.production.is_none());
+                assert_eq!(row.relation, Relation::Disjoint);
+                continue;
+            }
+            let edge = row.production.expect("实际接触或穿入");
+            assert_eq!(edge.relation, Some(MemberRelation::Intersecting));
+            assert_eq!(edge.inside_count, 0);
+            assert_eq!(edge.center_dist, (1000.01_f32 + 1100.) * 0.5 - 500.);
+            let fraction = edge.overlap_fraction.unwrap();
+            assert!((fraction - ((1000. - x) / (1100. - x)) as f64).abs() < 1e-8);
+        }
+    }
+
+    #[test]
+    fn invalid_bounds_fail_instead_of_returning_empty_edges() {
+        for bounds in [
+            [[5., 0., 0.], [4., 1., 1.]],
+            [[0.; 3], [f32::INFINITY; 3]],
+            [[f32::NAN; 3], [0.; 3]],
+            [[f32::MAX; 3], [f32::MAX; 3]],
+        ] {
+            let error = audit_boxes(vec![cube(0., 10.)], cube(3., 7.), bounds).unwrap_err();
+            assert!(error.to_string().contains("invalid room input bounds"), "{error}");
+        }
     }
 
     /// 库里的世界盒偏到房外、真实网格却在房里：复核不能只信存的盒子，要按网格重算候选，判出漏判。
@@ -2464,6 +2610,8 @@ mod tests {
             intersecting_panel_slots(&panels, &box_of(100.0, 150.0)),
             vec![0, 2]
         );
+        assert_eq!(intersecting_panel_slots(&panels, &box_of(101.0, 150.0)), vec![0, 2]);
+        assert_eq!(intersecting_panel_slots(&panels, &box_of(101.01, 150.0)), vec![2]);
         assert!(intersecting_panel_slots(&panels, &box_of(400.0, 500.0)).is_empty());
         assert!(intersecting_panel_slots(&[], &box_of(0.0, 1.0)).is_empty());
     }

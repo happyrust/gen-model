@@ -261,7 +261,7 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub group_scosel: Option<bool>,
 
-    /// 房间计算复核（**默认关**）：开了以后每批生成完用同一台冻结的房间计算器跑独立判定器，
+    /// 房间计算复核（**默认关**）：开了以后每批生成完用同一台冻结的房间计算器复核网格与存储关系，
     /// 对不上的地方记进进程内复核账，部署面板「房间 · 计算复核」读它。详见 [`room_audit`]。
     #[serde(default)]
     pub room_audit: Option<bool>,

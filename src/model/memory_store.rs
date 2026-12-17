@@ -1285,6 +1285,22 @@ impl ModelMemoryStore {
             .unwrap_or_default()
     }
 
+    /// 只取本根没有覆盖的同构件摆放。它们只参与房间判定，不加入本根的模型发布。
+    pub(crate) fn other_room_placements(&self, records: &[ProjectedGeometry]) -> Vec<ProjectedGeometry> {
+        let scopes = self.read(LockLane::Current);
+        let Some(state) = scopes.get(&ScopeKey::Current) else { return Vec::new() };
+        let local: BTreeSet<_> = records.iter().map(|r| r.record_id.as_str()).collect();
+        let mut seen = BTreeSet::new();
+        records.iter()
+            .map(|r| (r.dbnum, packed_refno(r.source_refno)))
+            .filter(|key| seen.insert(*key))
+            .filter_map(|key| state.by_source.get(&key))
+            .flatten()
+            .filter(|key| !local.contains(key.as_str()))
+            .filter_map(|key| state.geometries.get(key).cloned())
+            .collect()
+    }
+
     /// Ref0 is not a dbnum. Resolve requested sources against the resident
     /// per-db indexes rather than guessing ownership or querying database geometry.
     pub fn room_records_for_members(

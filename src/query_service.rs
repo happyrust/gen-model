@@ -38,41 +38,7 @@ pub const QUERY_TOOL_NAMES: [&str; 11] = [
 
 static MODEL_DB: OnceCell<()> = OnceCell::const_new();
 
-/// `e3d.room.lookup` 读到的一条归属边。
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-struct RoomMembershipEdge {
-    panel: String,
-    room_num: String,
-    inside_count: u8,
-    center_dist: f32,
-}
-
-/// 一个构件挂在哪些面板上：直接读 `room_relate` 边（ADR-073 D1 / D4）。
-/// 房间归属由生成路径逐根写成 `panel -> room_relate -> element` 边、与该根的模型行同事务落库，
-/// 库上没有别的房间结果形态——结果目录 / 分片工件与旧结果表随房间流程退役，结果版本那一格
-/// 随第三枚水位退（D2）。排序为主房间口径：`overlap_fraction` 降序（缺的排最后）→ `inside_count` 降序 →
-/// `center_dist` 升序 → `room_num` 升序（ADR-010 §5 前加体积比例一键），多归属时首条即主房间。
-/// 边按**边目标**读（`$pe<-room_relate`，计划 `Iterate Edges`；与 `fn::room_relate_of` 同一写法，GitHub #66）：
-/// 此前按 `out = $pe` 过滤 `room_relate` 表，`out` 够不着 `unique_room_relate (in, out)` 的前缀，整表扫，夹具 15.7 万条边上
-/// 点查一个构件 694 ms，边目标 0.4 ms。边目标不依赖 `pe` 属性行（图键挂在顶点 id 下，`RELATE` / `INSERT RELATION` 写边时就有），
-/// 读透形态没有 `pe` 行也读得到；它依赖边是按关系写的——本仓两条写路（`room_model` 整间 / 逐根）都是 `INSERT RELATION`，
-async fn read_room_memberships(
-    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
-    member: &str,
-) -> anyhow::Result<Vec<RoomMembershipEdge>> {
-    let mut response = db
-        .query(
-            "LET $pe = type::thing('pe', $member);
-            SELECT record::id(in) AS panel, room_num, inside_count ?? 0 AS inside_count, \
-             center_dist ?? 0.0 AS center_dist, overlap_fraction ?? -1.0 AS overlap_fraction \
-             FROM $pe<-room_relate \
-             ORDER BY overlap_fraction DESC, inside_count DESC, center_dist ASC, room_num ASC;",
-        )
-        .bind(("member", member.to_owned()))
-        .await?
-        .check()?;
-    Ok(response.take(1)?)
-}
+use crate::room::memberships::read_room_memberships;
 
 /// `e3d.room.lookup` 的 `calculation_status`：空 `memberships` 到底是「算过、不属于任何房间」
 /// 还是「还没算」。就绪判据有两层，先问进程、再问库：
@@ -409,7 +375,7 @@ impl QueryService {
             return None;
         }
         match crate::store_ops::dbnum_state::read(dbnum).await {
-            Ok(Some(state)) => state.model_room_generation,
+            Ok(Some(state)) if state.model_room_stray_generations.is_empty() => state.model_room_generation,
             Ok(_) => None,
             Err(error) => {
                 log::debug!(
@@ -725,20 +691,25 @@ impl QueryService {
                     .parse::<RefU64>()
                     .map_err(|error| QueryError::new("PARSE_ERROR", error))?,
             );
-            let room_refno = resident.as_ref().and_then(|model| {
-                model
-                    .map
-                    .rooms
-                    .iter()
-                    .find(|room| room.panels.contains(&panel))
-                    .map(|room| room.room.to_string())
+            let owner = resident.as_ref().and_then(|model| {
+                crate::room::model::resolve_panel_room(&model.map, panel, &edge.room_num)
             });
-            memberships.push(json!({
-                "room_refno": room_refno,
-                "room_num": edge.room_num,
-                "panel_refno": panel.to_string(),
-            }));
+            memberships.push((owner, panel, edge));
         }
+        // 同强度同号时与读透和构件详情使用相同的数值标识次序。
+        memberships.sort_by(|(a_room, a_panel, a), (b_room, b_panel, b)| {
+            a.compare(b).then(a_room.cmp(b_room)).then(a_panel.cmp(b_panel))
+        });
+        let memberships = memberships.into_iter().map(|(room, panel, edge)| json!({
+            "room_refno": room.map(|id| id.to_string()),
+            "room_num": edge.room_num,
+            "panel_refno": panel.to_string(),
+            "inside_count": edge.inside_count,
+            "center_dist": edge.center_dist,
+            "relation": edge.relation,
+            "overlap_fraction": edge.overlap_fraction,
+            "holder": refno.to_string(),
+        })).collect::<Vec<_>>();
         let (published_version, stale, publication_status) =
             Self::room_derivation_status(dbnum).await?;
         let library_room_generation = Self::library_room_generation(dbnum).await;
@@ -1276,8 +1247,8 @@ mod tests {
             assert!(!production.contains(retired), "`{retired}` 已随房间流程退役");
         }
         assert!(
-            production.contains("FROM $pe<-room_relate")
-                && !production.contains("FROM room_relate WHERE out"),
+            include_str!("room/memberships.rs").contains("FROM $pe<-room_relate")
+                && !include_str!("room/memberships.rs").contains("FROM room_relate WHERE out"),
             "读口按边目标读边（Iterate Edges），不按 out 扫表；不依赖 kv-mem 里存在 pe 属性行（#66）"
         );
         let room = source
@@ -1449,23 +1420,29 @@ mod tests {
         assert_eq!(
             memberships,
             vec![
-                RoomMembershipEdge {
+                crate::room::memberships::RoomMembershipEdge {
                     panel: "24383_501".into(),
                     room_num: "R2".into(),
-                    inside_count: 0,
-                    center_dist: 99.0,
+                    inside_count: Some(0),
+                    center_dist: Some(99.0),
+                    relation: Some("intersecting".into()),
+                    overlap_fraction: Some(0.6),
                 },
-                RoomMembershipEdge {
+                crate::room::memberships::RoomMembershipEdge {
                     panel: "24383_502".into(),
                     room_num: "R3".into(),
-                    inside_count: 8,
-                    center_dist: 1.0,
+                    inside_count: Some(8),
+                    center_dist: Some(1.0),
+                    relation: Some("contained".into()),
+                    overlap_fraction: Some(0.4),
                 },
-                RoomMembershipEdge {
+                crate::room::memberships::RoomMembershipEdge {
                     panel: "24383_500".into(),
                     room_num: "R1".into(),
-                    inside_count: 8,
-                    center_dist: 12.5,
+                    inside_count: Some(8),
+                    center_dist: Some(12.5),
+                    relation: None,
+                    overlap_fraction: None,
                 },
             ]
         );

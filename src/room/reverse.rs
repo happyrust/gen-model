@@ -22,6 +22,7 @@ use surrealdb::{Surreal, engine::any::Any};
 
 use crate::model_domain::generation_root::refno_to_e3d;
 use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno};
+use crate::room::predicate::{aabb_is_usable, candidate_bounds};
 use crate::room::resident::PanelDelta;
 use crate::spatial::state::ensure_spatial_ready;
 
@@ -112,7 +113,7 @@ pub(crate) async fn affected_roots(
     if let Err(error) = ensure_spatial_ready() {
         return Ok(ReverseLookup::TreeUnavailable(format!("{error:#}")));
     }
-    let boxes = delta.query_boxes();
+    let boxes = reverse_query_boxes(delta)?;
     let leaving = delta.leaving_panels();
     let started = Instant::now();
     let member_hits = durable_panel_members(db, &leaving).await?;
@@ -149,6 +150,16 @@ pub(crate) async fn affected_roots(
         affected.durable_member_ms = member_ms;
     }
     Ok(lookup)
+}
+
+/// 只在反查入口扩一次。空间树、投影管身及库内管身使用同一批查询盒，代际比较仍用原盒。
+fn reverse_query_boxes(delta: &PanelDelta) -> anyhow::Result<Vec<Aabb>> {
+    let mut boxes = delta.query_boxes();
+    for bounds in &mut boxes {
+        anyhow::ensure!(aabb_is_usable(bounds), "invalid panel bounds in room reverse lookup");
+        *bounds = candidate_bounds(bounds);
+    }
+    Ok(boxes)
 }
 
 async fn tree_hits_if_ready(
@@ -215,7 +226,8 @@ pub(crate) async fn resolve(
         let source = packed_refno(record.source_refno);
         let tube_hit = record.tube.is_some() && {
             let aabb = Aabb::new(record.world_bounds[0].into(), record.world_bounds[1].into());
-            boxes.iter().any(|query| query.intersects(&aabb))
+            // 盒不可用时保守纳入，交给重算的输入校验报错，不能以无候选结案。
+            !boxes.is_empty() && (!aabb_is_usable(&aabb) || boxes.iter().any(|query| query.intersects(&aabb)))
         };
         if tube_hit {
             tube_hits.insert(source);
@@ -388,6 +400,7 @@ pub(crate) async fn durable_tube_hits(
     if boxes.is_empty() {
         return Ok(Vec::new());
     }
+    anyhow::ensure!(boxes.iter().all(aabb_is_usable), "invalid tube query bounds");
     let predicate = boxes
         .iter()
         .map(box_predicate)
@@ -746,6 +759,58 @@ mod tests {
             BTreeSet::from([packed(24381, 8), packed(24381, 10), packed(24381, 11)]),
             "两个盒都命中 11 只算一次；房间面板 7 与远处的 12 不进，结构板 8 进"
         );
+    }
+
+    #[tokio::test]
+    async fn reverse_query_includes_short_boxes_but_does_not_stack_margins() {
+        use crate::room::resident::{PanelBounds, PanelMove};
+        let mut delta = PanelDelta {
+            recalc: vec![PanelMove {
+                panel: refno(24381, 7),
+                old: None,
+                new: Some(PanelBounds([[0.; 3], [1000.; 3]])),
+            }],
+            ..PanelDelta::default()
+        };
+        let boxes = reverse_query_boxes(&delta).unwrap();
+        assert_eq!(delta.query_boxes(), vec![aabb(0., 1000.)]);
+        assert_eq!(boxes, vec![aabb(-1., 1001.)]);
+        let tree = AccelerationTree::load(vec![
+            RStarBoundingBox::new(aabb(1000.01, 1100.), refno(24381, 10), "BOX".into()),
+            RStarBoundingBox::new(aabb(1001., 1100.), refno(24381, 11), "BOX".into()),
+            RStarBoundingBox::new(aabb(1001.01, 1100.), refno(24381, 12), "BOX".into()),
+        ]);
+        assert_eq!(
+            tree_element_hits(&tree, &boxes, &BTreeSet::new()),
+            BTreeSet::from([packed(24381, 10), packed(24381, 11)])
+        );
+        // 投影管身与库内管身都接同一批盒，分别覆盖微小偏差、余量端点和余量外。
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("room_reverse_margin").await.unwrap();
+        let root = RefNo::new(24381, 1);
+        let mut upserts = Vec::new();
+        for (i, min) in [(0, 1000.01), (1, 1001.), (2, 1001.01)] {
+            let source = RefNo::new(24381, 20 + i);
+            upserts.push(record(
+                &format!("tube-{i}"), source, root, (min, 1100.), Some(tube(20 + i, 40 + i))
+            ));
+            db.query(format!(
+                "CREATE tubi_relate:⟨t{i}⟩ SET in=pe:⟨24381_{}⟩, anc=[{}], aabb_d={{mins:[{min},0,0],maxs:[1100,50,50]}};",
+                30 + i, packed_refno(root)
+            )).await.unwrap().check().unwrap();
+        }
+        let store = ModelMemoryStore::default();
+        store.commit(ProjectionScope::Current, vec![ProjectionCommit { upserts, ..Default::default() }]);
+        let ReverseLookup::Resolved(affected) = resolve(
+            &db, &store, 7997, &boxes, BTreeSet::new(), BTreeSet::new(), &[root],
+        ).await.unwrap() else {
+            panic!("本测试不依赖全局空间树")
+        };
+        assert_eq!(affected.tube_hits, 4);
+        assert_eq!(affected.roots, vec![root]);
+
+        delta.recalc[0].new = Some(PanelBounds([[2.; 3], [1.; 3]]));
+        assert!(reverse_query_boxes(&delta).is_err());
     }
 
     fn record(

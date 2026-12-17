@@ -2,12 +2,12 @@
 // 「房间 · 计算复核」：开关、每库七类计数、问题表（按构件 / 按最小交付单元 / 按面板对）。数据和动作都在 roomAuditStore。
 import { onMounted, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
-import { AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
+import { runCoverage, runReasons, AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 
 const runLabels: Record<string, string> = {
-  finalizing: '全库对账中', queued: '排队中', running: '复核中', completed: '已完成', invalidated: '数据已变更', failed: '执行失败',
+  corrupt: '报告损坏', finalizing: '全库对账中', queued: '排队中', running: '复核中', completed: '已完成', invalidated: '数据已变更', failed: '执行失败',
   cancelled: '已取消', interrupted: '已中断', incomplete: '未完整验证', review_required: '需复查'
 };
 const ui = useUiStore();
@@ -63,18 +63,34 @@ function pick(dbnum: number, key: string): void {
       </div>
     </div>
     <p v-if="audit.data?.last_error" class="card-note warn">{{ audit.data.last_error }}</p>
-    <p v-for="run in [...(audit.data?.active_runs || []), ...(audit.data?.last_runs || [])]" :key="run.run_id" class="card-note">
-      库 {{ run.dbnum }} · {{ runLabels[run.status] || run.status }} · 已处理 {{ run.processed }}/{{ run.roots }} 个单元
-      <span v-if="run.status === 'completed'"> · {{ run.verdict === 'failed' ? '发现问题' : runLabels[run.verdict] }} · 问题 {{ run.issues }} · 未验证 {{ run.unchecked }} · 失败单元 {{ run.failed_roots }} · 主房间变化 {{ run.changed_primary }}</span>
+    <div v-for="run in [...(audit.data?.active_runs || []), ...(audit.data?.last_runs || [])]" :key="run.run_id" class="card-note">
+      <strong>库 {{ run.dbnum }} · {{ runLabels[run.status] || run.status }}</strong>
+      · 已扫描 {{ run.scanned_roots ?? '未知' }}/{{ run.roots }} · 已处理 {{ run.processed }}/{{ run.roots }} 个单元
+      · 有效覆盖 {{ runCoverage(run) }}
+      <template v-if="run.status === 'completed'">
+        <div :class="{ warn: run.verdict !== 'passed' }">
+          {{ run.verdict === 'failed' ? '发现问题' : runLabels[run.verdict] || run.verdict }}
+          · 确定问题 {{ run.issues }} · 未核证据 {{ run.unchecked }} · 失败单元 {{ run.failed_roots }}
+          · 主房间变化 {{ run.changed_primary }} · 暂定变化 {{ run.provisional_changes ?? '未知' }}
+        </div>
+        <details v-if="runReasons(run).length">
+          <summary>未核原因（按证据条目统计）</summary>
+          <div>{{ runReasons(run).join(' · ') }}</div>
+          <div v-if="run.observed_failures != null">原始失败记录 {{ run.observed_failures }} 条，含输入不完整的记录</div>
+        </details>
+      </template>
       <button v-if="['queued', 'running'].includes(run.status)" class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('cancel', run.run_id)">取消复核</button>
       <span v-if="run.error" class="warn">{{ run.error }}</span>
-    </p>
+    </div>
     <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('history')">读取历史报告</button>
     <div v-for="r in audit.history" :key="r.run_id" class="card-note">
       库 {{ r.dbnum }} · {{ r.started_at_ms ? new Date(r.started_at_ms).toLocaleString() : r.run_id }} · {{ runLabels[r.status] || r.status }}
       <template v-if="r.status === 'completed'">
+        <span> · {{ r.verdict === 'failed' ? '发现问题' : runLabels[r.verdict] || r.verdict }} · 覆盖 {{ runCoverage(r) }} · 暂定变化 {{ r.provisional_changes ?? '未知' }}</span>
+        <span v-if="r.legacy_read_only" class="warn"> · 旧版报告仅供查阅</span>
+        <details v-if="runReasons(r).length"><summary>未核证据 {{ r.unchecked }} 条</summary>{{ runReasons(r).join(' · ') }}</details>
         <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('download', r.run_id)">完整 JSON</button>
-        <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('plan', r.run_id)">修复清单</button>
+        <button v-if="!r.legacy_read_only" class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('plan', r.run_id)">修复清单</button>
       </template>
     </div>
     <div v-if="audit.plan" class="card-note">
