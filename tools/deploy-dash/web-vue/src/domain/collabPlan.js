@@ -821,7 +821,12 @@ export async function collabPollActivate(step, plan, secrets, call, io) {
   for (;;) {
     const st = await call(statusReq);
     const data = collabUnwrap(st);
-    if (data && data.active) return { data: { activated_at: data.activated_at || '', active: true }, polled: true };
+    // 旧运行实例也可能 active。没有与本次写入匹配的回执时保留失败状态。
+    if (data && data.active) {
+      if (!step.expected_generation || data.running_generation !== step.expected_generation ||
+          data.config_generation !== step.expected_generation || data.pending_activation !== false) return null;
+      return { data: { activated_at: data.activated_at || '', active: true }, polled: true };
+    }
     if (Date.now() - t0 >= limit) return null;
     if (io && io.sleep) await io.sleep(gap);
     else await sleep(gap);
