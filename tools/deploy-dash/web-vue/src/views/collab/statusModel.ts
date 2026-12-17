@@ -32,7 +32,7 @@ export function collabBrokerFace({ collabSnap, collabFleet }: { collabSnap: Loos
   for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) links += 1;
   const bits = [];
   if (st && st.version) bits.push(String(st.version));
-  bits.push(running == null ? '状态未知' : running ? '在跑' : '没在跑');
+  bits.push(!running && links ? '成员已连接 · 托管状态未确认' : running == null ? '状态未知' : running ? '在跑' : '没在跑');
   if (entries.every(e => e.snap.status)) bits.push(links + ' 个连接');
   let up = '';
   if (st && st.started_at && running) {
@@ -42,7 +42,7 @@ export function collabBrokerFace({ collabSnap, collabFleet }: { collabSnap: Loos
   return {
     a: bits.join(' · '),
     b: [collabServerNameOf(collabFleet, b.server), host ? (host + ':' + port) : '', up].filter(Boolean).join(' · '),
-    state: running == null ? 'idle' : running ? 'ok' : 'bad'
+    state: !running && links ? 'idle' : running == null ? 'idle' : running ? 'ok' : 'bad'
   };
 }
 

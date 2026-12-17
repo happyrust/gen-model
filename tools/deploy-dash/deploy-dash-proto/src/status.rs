@@ -521,6 +521,8 @@ pub struct PrereqProgress {
 /// 近 24 小时做完的一个数据任务（Spec 041）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoneRow {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
     pub dbnum: u32,
     /// 整个任务成功。部分完成仍计入失败统计。
     pub ok: bool,

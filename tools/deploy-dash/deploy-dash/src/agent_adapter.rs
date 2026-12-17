@@ -372,6 +372,7 @@ fn backend_jobs(j: model::BackendJobs) -> agent::BackendJobs {
             .recent
             .into_iter()
             .map(|d| proto::DoneRow {
+                task_id: d.task_id,
                 dbnum: d.dbnum,
                 ok: d.ok,
                 data_applied: d.data_applied,

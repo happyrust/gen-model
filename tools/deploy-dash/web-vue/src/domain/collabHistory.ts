@@ -14,7 +14,7 @@ export const HISTORY_GROUPS: { key: string; label: string; kinds: string }[] = [
   { key: 'all', label: '全部', kinds: '' },
   { key: 'fail', label: '失败/死信', kinds: 'attempt_failed,dead,settle_failed' },
   { key: 'landed', label: '落地', kinds: 'landed,skipped,superseded' }
-  // 没有「发布」：后端的中继事件只记收件这一侧（enqueued…settle_failed），发布那一侧不落事件，按钮点了永远是空的
+
 ];
 
 /** 收件箱按状态筛（后端 /inbox?state= 认的几种） */
@@ -32,6 +32,8 @@ const KIND_WORD: Record<string, Word> = {
   retried: { cls: 'warn', text: '重新排队' },
   token_refreshed: { cls: 'off', text: '换了新的下载地址' },
   settle_failed: { cls: 'bad', text: '收尾没写成，成了死信（可重试）' },
+  rejected: { cls: 'warn', text: '拒收' },
+  publish_failed: { cls: 'bad', text: '发布失败' },
   published: { cls: 'ok', text: '已发布' },
   publish_skipped: { cls: 'off', text: '没有发布' },
   foreign_edit: { cls: 'warn', text: '本站改过的外库副本被覆盖' }

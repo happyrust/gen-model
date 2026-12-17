@@ -55,23 +55,24 @@ const v = computed(() => {
   };
   const banner = open.bucket.inconsistent && !issue ? String(open.bucket.maxRev) : '';
   const coverage = (count: number) => waiting ? '读取中…' : count ? '已读取 ' + count + ' / ' + n + ' 个成员' : '未读到成员数据';
-  const lag = collabLagTotals(peers);
+  const lag = collabLagTotals(entries);
   const box = collabInboxTotals(boxes);
   const b = latest.broker || {};
   const st = s.snap?.broker;
   const host = b.host || collabHost(b.server);
   const port = b.port || st?.port || 1883;
+  const external = !!st && !st.running && up > 0;
   const kpis = [
     { tone: conn.tone, label: '连通', value: known ? up + ' / ' + n : '—', unit: known ? '个成员' : '',
       foot: known && known === n ? '发布和订阅均已连接的成员' : coverage(known) },
-    { tone: lag.behind ? 'warn' : '', label: '对端滞后', value: peers.length ? lag.behind : '—', unit: peers.length ? '个库' : '',
-      foot: n && peers.length === n ? (lag.maxLag == null ? '最大滞后未知' : '最大滞后 ' + lag.maxLag + ' 个会话') : coverage(peers.length) },
+    { tone: lag.behind || lag.issue ? 'warn' : '', label: '对端滞后', value: lag.behind ?? '—', unit: lag.behind != null ? '个库' : '',
+      foot: !waiting && lag.issue ? [lag.issue, peers.length < n ? coverage(peers.length) : ''].filter(Boolean).join(' · ') : n && peers.length === n ? (lag.maxLag == null ? '最大滞后未知' : '最大滞后 ' + lag.maxLag + ' 个会话') : coverage(peers.length) },
     { tone: box.dead ? 'bad' : box.pending ? 'warn' : '', label: '收件箱', value: boxes.length ? box.dead || box.pending : '—',
       unit: !boxes.length ? '' : box.dead ? '条死信' : '待处理',
       foot: n && boxes.length === n ? (box.dead ? '待处理 ' + box.pending : '死信 0') + ' · 已完成 ' + box.done : coverage(boxes.length) },
-    { tone: st?.running == null ? '' : st.running ? 'ok' : 'bad', label: 'broker',
-      value: st?.running == null ? '—' : st.running ? '在跑' : '已停止', unit: '',
-      foot: waiting ? '读取中…' : st?.running == null ? '状态未知' : (st.version || (host ? host + ':' + port : '')) }
+    { tone: external || st?.running == null ? '' : st.running ? 'ok' : 'bad', label: 'broker',
+      value: external ? '独立连接' : st?.running == null ? '—' : st.running ? '在跑' : '已停止', unit: '',
+      foot: external ? '托管进程未运行，成员仍有连接' : waiting ? '读取中…' : st?.running == null ? '状态未知' : (st.version || (host ? host + ':' + port : '')) }
   ];
   // 拓扑（旧的 collabPaintTopo 前半段）：只在拓扑视图下算，布局和连线记进 s.topoCache（详情条和「重试死信」要用）
   let topoModel: Loose = null;

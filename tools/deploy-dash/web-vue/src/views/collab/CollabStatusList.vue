@@ -30,7 +30,7 @@ const rows = computed(() => {
       relay: entry.site ? relayWordAt(st) : { cls: 'warn', text: '未找到站点' },
       pub: collabConnWord(st && st.publisher).text as string,
       sub: collabConnWord(st && st.subscriber).text as string,
-      lag: collabLagText(entry.snap && entry.snap.peers) as string,
+      lag: collabLagText(entry.snap && entry.snap.peers, entry.expected) as string,
       deadN: st?.inbox?.dead != null || deadN ? deadN : null,
       preview: collabPreviewWord(s.doctor, entry),
       open: s.memberOpen === entry.key

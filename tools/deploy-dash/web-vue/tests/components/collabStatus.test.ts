@@ -55,7 +55,7 @@ function answer(s: Seen): unknown {
   }
   if (p === pre + '/collab/config') return { config: { group_id: 'scb' } };
   if (p === pre + '/collab/group') return { group: GROUP };
-  if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
+  if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [{ location: local ? 'site-b' : 'site-a', outcome: 'ok', stale: false, lag: [], behind_count: 0 }] };
   if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
   if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
   if (p === pre + '/collab/doctor') return { checks: [{ id: 'broker', status: 'ok', message: '正常' }], latency_ms: 12 };

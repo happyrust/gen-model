@@ -514,6 +514,7 @@ export function collabRetryPlan(plan, result, onlyMember) {
     revSame: true,
     plannedRev: plan && plan.plannedRev,
     activated_at: prev,
+    generations: result?.generations,
     continueMembers: false,
     failure: null,
     secrets: plan && plan.secrets
@@ -589,6 +590,7 @@ export function convergence(statuses, peers, n) {
     const s = st[i];
     const who = (s && s.location) || ('成员' + (i + 1));
     if (!s) { reasons.push(who + ' 没有状态'); continue; }
+    if (s.pending_activation) reasons.push(who + ' 新配置尚未应用');
     const pub = s.publisher && s.publisher.state;
     const sub = s.subscriber && s.subscriber.state;
     if (pub !== 'connected' || sub !== 'connected') reasons.push(who + ' 还没连上');
@@ -603,6 +605,7 @@ export function convergence(statuses, peers, n) {
 export function collabRelayWord(status) {
   if (status?.configured == null) return { cls: 'dis', text: '状态未知' };
   if (!status.configured) return { cls: 'dis', text: '未配置' };
+  if (status.pending_activation && status.intent !== 'stopped') return { cls: 'warn', text: '待应用' };
   if (status.active && status.intent === 'active') {
     const sides = [status.publisher?.state, status.subscriber?.state];
     if (sides.includes('disconnected')) return { cls: 'warn', text: '连接断开' };
@@ -620,6 +623,19 @@ export function collabConnWord(side) {
   if (side.state === 'connected') return { cls: 'ok', text: '已连接' };
   if (side.state === 'disconnected') return { cls: 'bad', text: '断开' };
   return { cls: 'off', text: '未运行' };
+}
+
+export function manifestIssue(peers, expected) {
+  if (!Array.isArray(peers?.items)) return '清单未知';
+  const items = peers.items;
+  if (!items.length || expected?.some(loc => !items.some(it => collabCodeKey(it?.location) === collabCodeKey(loc)))) return '缺少清单';
+  for (const item of items) {
+    if (!item || item.parse_error || !Array.isArray(item.lag)) return '清单解析失败';
+    if (item.outcome && item.outcome !== 'ok') return '清单被拒收';
+    if (item.stale) return '清单过期' + (item.age_secs == null ? '' : ' · ' + item.age_secs + ' 秒前');
+    if (item.lag.some(row => row?.status === 'no_local_watermark')) return '缺少本地水位';
+  }
+  return '';
 }
 
 export function collabLagSummary(peers) {
@@ -645,8 +661,10 @@ export function collabLagSummary(peers) {
   return { behind: behind, maxLag: maxLag };
 }
 
-export function collabLagText(peers) {
+export function collabLagText(peers, expected) {
   if (!Array.isArray(peers?.items)) return '—';
+  const issue = manifestIssue(peers, expected);
+  if (issue) return issue;
   const lag = collabLagSummary(peers);
   const max = lag.maxLag == null ? '—' : String(lag.maxLag);
   return String(lag.behind) + ' / ' + max;
@@ -813,6 +831,11 @@ export function collabCoverRequest(site, latest) {
   };
 }
 
+function applied(data, target) {
+  return !!target && data?.active === true && data.running_generation === target &&
+    data.config_generation === target && data.pending_activation === false;
+}
+
 export async function collabPollActivate(step, plan, secrets, call, io) {
   const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 120000;
   const gap = io && io.activateGapMs != null ? io.activateGapMs : 5000;
@@ -821,12 +844,9 @@ export async function collabPollActivate(step, plan, secrets, call, io) {
   for (;;) {
     const st = await call(statusReq);
     const data = collabUnwrap(st);
-    // 旧运行实例也可能 active。没有与本次写入匹配的回执时保留失败状态。
-    if (data && data.active) {
-      if (!step.expected_generation || data.running_generation !== step.expected_generation ||
-          data.config_generation !== step.expected_generation || data.pending_activation !== false) return null;
-      return { data: { activated_at: data.activated_at || '', active: true }, polled: true };
-    }
+    if (applied(data, step.expected_generation)) return { data, polled: true };
+    if (!step.expected_generation || data?.config_generation !== step.expected_generation) return null;
+    if (io?.alive && !io.alive()) return null;
     if (Date.now() - t0 >= limit) return null;
     if (io && io.sleep) await io.sleep(gap);
     else await sleep(gap);
@@ -879,6 +899,7 @@ export async function collabRunSteps(steps, plan, io) {
   const call = io && io.call;
   const secrets = (plan && plan.secrets) || {};
   const result = { ok: true, stopped: false, aborted: false, steps: [], members: {}, activated_at: {}, brokerError: null };
+  const generations = result.generations = { ...plan?.generations };
   const prevAt = (plan && plan.activated_at) || {};
   Object.keys(prevAt).forEach(k => { result.activated_at[k] = prevAt[k]; });
   ((plan && plan.members) || []).forEach(m => { result.members[collabMemberKey(m)] = { ok: true, failedOp: '', message: '' }; });
@@ -906,7 +927,11 @@ export async function collabRunSteps(steps, plan, io) {
         if (result.aborted || (key === '\0broker' && result.stopped)) return;
         const step = seq[i];
         try {
-          const res = await collabExecStep(step, plan, secrets, call, io);
+          const target = step.op === 'activate' && generations[key];
+          const res = await collabExecStep(target ? { ...step, expected_generation: target } : step, plan, secrets, call, io);
+          const receipt = collabUnwrap(res);
+          if (step.op === 'config' && receipt.config?.generation) generations[key] = receipt.config.generation;
+          if (target && !applied(receipt.status || receipt, target)) throw new Error('未确认目标配置已应用，请刷新核对后重试');
           result.steps.push({ op: step.op, phase: step.phase, member: step.member || '', ok: true });
           if (step.op === 'activate') {
             const data = collabUnwrap(res);
@@ -1053,7 +1078,9 @@ export function collabLagTotals(entries) {
   let maxLag = null;
   let numeric = false;
   for (let i = 0; i < entries.length; i++) {
-    const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
+    const issue = manifestIssue(entries[i].snap?.peers, entries[i].expected);
+    if (issue) return { behind: null, maxLag: null, issue };
+    const sum = collabLagSummary(entries[i].snap?.peers);
     behind += sum.behind;
     if (sum.maxLag != null) {
       numeric = true;
@@ -1191,7 +1218,8 @@ export function collabStatusEntries(collabSnap, open) {
     const site = sites.find(s => collabSameMember(s, member));
     const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
     const snap = rows.find(row => row.key === key);
-    return { member: member, site: site || null, key: key, snap: snap || {} };
+    const expected = latest.members.filter(m => m !== member).map(m => m.location);
+    return { expected, member: member, site: site || null, key: key, snap: snap || {} };
   });
 }
 

@@ -283,7 +283,9 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
       b.updated_at = String(f.started_at || '');
     }
     const memKey = b.key + '->' + toLoc;
-    const mem = prevMap[memKey];
+    const prev = prevMap[memKey];
+    const mem = prev && prev.id === String(f.inbox_id || '') && prev.attempt === (Number(f.attempt) || 1)
+      && prev.start === String(f.started_at || '') ? prev : null;
     let stage = String(f.stage || 'download');
     const rank = stageRank(mem?.stage);
     if (rank > stageRank(stage) && rank < stages.length) stage = mem.stage;
@@ -293,7 +295,6 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
     if (mem && mem.percent != null && pct != null && pct < mem.percent) {
       pct = mem.percent;
     }
-    nextMemory[memKey] = { stage: stage, percent: pct };
     b.byReceiver[toLoc] = {
       to: toLoc,
       inbox_id: String(f.inbox_id || ''),
@@ -361,7 +362,7 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
       if (rec.outcome === 'dead' || incState === 'failed') anyFailed = true;
       if (rec.outcome === 'retrying') anyRetrying = true;
       if (isFreshDone) anyRecentDone = true;
-      nextMemory[b.key + '->' + toLoc] = { stage: rec.stage, percent: rec.percent };
+      if (rec.inFlight) nextMemory[b.key + '->' + toLoc] = { stage: rec.stage, percent: rec.percent, attempt: rec.attempt, start: rec.started_at, id: rec.inbox_id };
       receivers.push(Object.assign({}, rec, {
         code: codeLabel(b.dbnum, b.sesno, b.file_name),
         incrementText: incWordOf(incState),

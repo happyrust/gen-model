@@ -1047,6 +1047,7 @@ impl RowProgress {
 /// 近 24 小时做完的一个数据任务。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DoneRow {
+    pub task_id: String,
     pub dbnum: u32,
     pub ok: bool,
     pub data_applied: Option<bool>,

@@ -283,7 +283,7 @@ export const useCollabStore = defineStore('collab', () => {
     return list;
   }
   // 旧的 collabProbeSite(server, row, stale)
-  async function probeSite(server: Loose, row: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeSite(server: Loose, row: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base;
     const token = fleet.getTokenForBase(base);
     const isDefault = !!(row && row.is_default);
@@ -307,7 +307,7 @@ export const useCollabStore = defineStore('collab', () => {
     if (stale()) return null;
     let backend = 'unknown';
     let status: Loose = null;
-    try {
+    if (!skipStatus) try {
       const res = await oldApi('/v1/collab/status', opt, base, token);
       status = collabUnwrap(res);
       backend = 'up';
@@ -316,10 +316,13 @@ export const useCollabStore = defineStore('collab', () => {
     }
     if (stale()) return null;
     let configGroupId = '';
+    let config: Loose = null;
     try {
       const res = await oldApi('/v1/collab/config', opt, base, token);
       const cfg = collabUnwrap(res);
       const c = cfg && cfg.config ? cfg.config : null;
+      config = c;
+      if (skipStatus) backend = cfg?.parse_error ? 'unknown' : 'up';
       if (c && c.group_id) configGroupId = String(c.group_id);
     } catch (_) { /* 没有协同配置就是没进组 */ }
     let group: Loose = null;
@@ -333,11 +336,11 @@ export const useCollabStore = defineStore('collab', () => {
     return {
       name: siteName, site: siteName, is_default: isDefault, siteKey: siteArg, code: code, state: (row && row.state) || '',
       ports: { backend: backendPort }, backend: backend, backendPort: backendPort,
-      configGroupId: configGroupId, group: group, parseError: parseError, status: status
+      config, configGroupId: configGroupId, group: group, parseError: parseError, status: status
     };
   }
   // 旧的 collabProbeServer(server, stale)
-  async function probeServer(server: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeServer(server: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base || '';
     const token = fleet.getTokenForBase(base);
     const quiet = { site: '', silentAuth: true };
@@ -367,7 +370,7 @@ export const useCollabStore = defineStore('collab', () => {
     const sites: Loose[] = [];
     for (let i = 0; i < rows.length; i++) {
       if (rows[i] && rows[i].state === 'missing') continue;
-      const one = await probeSite(out, rows[i], stale);
+      const one = await probeSite(out, rows[i], stale, skipStatus);
       if (stale()) return null;
       if (one && String(one.code || '').trim()) sites.push(one);
     }
@@ -390,14 +393,14 @@ export const useCollabStore = defineStore('collab', () => {
     if (!show && ui.curView === 'collab') ui.switchView('overview');
   }
   // 旧的 collabRefreshFleet()
-  async function refreshFleet(): Promise<void> {
+  async function refreshFleet(forStatus = false): Promise<void> {
     if (s.fleetBusy) return;
     s.fleetBusy = true;
     render();
     const epoch = s.epoch;
     try {
       const servers = serverList();
-      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch)));
+      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch, forStatus)));
       if (epoch !== s.epoch) return;
       s.fleet = probed.filter(Boolean);
       const found = collabCandidates(s.fleet);
@@ -640,7 +643,7 @@ export const useCollabStore = defineStore('collab', () => {
       catch (e) { inbox = null; }
       let activity: Loose = null;
       let activityDegraded = !hasActivityCap;
-      if (withActivity && hasActivityCap) {
+      if (withActivity && hasActivityCap && !document.hidden) {
         try {
           activity = collabUnwrap(await oldApi('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, fleet.getTokenForBase(base)));
         } catch (e) {
@@ -695,7 +698,7 @@ export const useCollabStore = defineStore('collab', () => {
       if (!pair[0] || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
       const now = Date.now();
       s.snap = { rows: pair[0], doctors: (s.snap && s.snap.doctors) || [], broker: pair[1], at: now };
-      if (!s.livePaused) updateLive(latest, pair[0], now);
+      if (!s.livePaused && !document.hidden) updateLive(latest, pair[0], now);
     } finally {
       if (seq === s.refreshSeq) {
         s.statusInFlight = false;
@@ -712,7 +715,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   async function refreshLiveOnly(): Promise<void> {
     const open = openBucket();
-    if (!open || s.busy || s.livePaused || s.statusInFlight || s.stage !== 'status' || (liveRequest && liveRequest === s.refreshSeq)) return;
+    if (document.hidden || !open || s.busy || s.livePaused || s.statusInFlight || s.stage !== 'status' || (liveRequest && liveRequest === s.refreshSeq)) return;
     const epoch = s.epoch;
     const seq = ++s.refreshSeq;
     liveRequest = seq;
@@ -1304,7 +1307,7 @@ export const useCollabStore = defineStore('collab', () => {
     const projectKey = ctx.project || '';
     const memberKey = ctx.member || '';
     if (act === 'refresh') { refreshFleet(); return; }
-    if (act === 'refresh-status') { if (!s.statusInFlight) refreshStatus(); return; }
+    if (act === 'refresh-status') { if (!s.statusInFlight && !s.fleetBusy) { await refreshFleet(true); if (s.stage === 'status') await refreshStatus(); } return; }
     if (act === 'open-wizard' || act === 'open-add' || act === 'open-edit' || act === 'open-status' || act === 'add' || act === 'edit') {
       const key = projectKey || s.groupKey;
       const project = collabProjectByKey(s.projects, key);
@@ -1382,19 +1385,26 @@ export const useCollabStore = defineStore('collab', () => {
     }
     if (act === 'live-filter') { s.liveOnlyActive = !s.liveOnlyActive; render(); return; }
     if (act === 'go-task') {
-      const taskId = ctx.taskId || '';
+      const dest = statusEntries(openBucket()).find(e => e.member.location === ctx.loc)?.site;
+      if (!dest || !ctx.taskId) { ui.toast('未找到接收站或任务，请刷新协同组', 'warn'); return; }
+      const base = collabApiBase(dest), site = collabSiteArg(dest);
+      const atReceiver = fleet.activeBase === base && fleet.curSite === site;
+      if (!atReceiver) fleet.switchTarget(base, undefined, site);
+      const epoch = fleet.epoch;
       ui.switchView('queue');
-      if (taskId) ui.toast('已切到增量任务（' + taskId + '）', 'info');
-      setTimeout(() => {
-        const runBox = document.getElementById('q-run');
-        const recBox = document.getElementById('q-recent');
-        const target = (runBox && runBox.textContent && taskId && runBox.textContent.indexOf(taskId) >= 0) ? runBox : (runBox && runBox.classList.contains('on') ? runBox : recBox);
-        if (target && target.scrollIntoView) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          target.classList.add('ct-flash-highlight');
-          setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
-        }
-      }, 60);
+      for (let i = 0; i < 40; i++) {
+        await sleep(200);
+        if (fleet.epoch !== epoch || fleet.activeBase !== base || fleet.curSite !== site || ui.curView !== 'queue') return;
+        const target = Array.from(document.querySelectorAll<HTMLElement>('[data-queue-task]')).find(el => el.dataset.queueTask === ctx.taskId);
+        if (!target) continue;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ behavior: reducedMotion() ? 'instant' : 'smooth', block: 'center' });
+        target.classList.add('ct-flash-highlight');
+        setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
+        ui.toast(ctx.loc + ' · 已定位任务 ' + ctx.taskId, 'info');
+        return;
+      }
+      ui.toast(ctx.loc + ' 的当前队列和最近记录中未找到任务 ' + ctx.taskId, 'warn');
       return;
     }
     if (act === 'member-open') {

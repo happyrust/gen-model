@@ -66,7 +66,7 @@ function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | 
   const dead = collabDeadItems(entry.snap);
   const deadN = collabDeadCount(entry);
   const dbs = (m.location_dbs || []).join(' ') || '只收不发';
-  const text = [dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · ');
+  const text = [dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers, entry.expected), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · ');
   if (!entry.site) return { title: m.location, text: '未找到站点，请检查服务器连接，返回工程列表刷新。', acts: null };
   const acts: Act[] = [
     { act: 'push-loc', label: '让 ' + m.location + ' 推送', kind: 'btn-sm', loc: m.location },

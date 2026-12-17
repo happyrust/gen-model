@@ -577,6 +577,7 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
             let ok = t.get("state").str() == Some("succeeded");
             let sesno = |key: &str| t.get(key).f64().map(|v| v as i64);
             Some(crate::model::DoneRow {
+                task_id: t.get("task_id").text(),
                 dbnum: t.get("dbnum").u64().unwrap_or(0) as u32,
                 ok,
                 data_applied: Some(data_window_applied(t)),
