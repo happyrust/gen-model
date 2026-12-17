@@ -155,6 +155,7 @@ describe('房间页画出来的标记', () => {
 });
 
 describe('房间页的入口', () => {
+  beforeAll(() => { vi.stubGlobal('fetch', async () => json({})); });
   afterAll(() => vi.unstubAllGlobals());
   it('房间页 页签排在「设计库」后面', async () => {
     localStorage.clear();

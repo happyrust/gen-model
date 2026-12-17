@@ -678,7 +678,8 @@ const LOG_TAIL_EVERY: Duration = Duration::from_millis(500);
 struct LogTailer {
     root: PathBuf,
     tails: [Option<Tail>; 4],
-    /// 头一遍读过了。头一遍从每个文件末尾 64 KiB 补读旧日志，它们什么时候写的不知道，时间留空；
+    /// 首次读取时旧日志不盖时间。后端启动时会集中打印房间面板警告，代理重启补读一轮缓冲区。
+    /// 其他服务仍从文件末尾 64 KiB 补读。
     /// 之后才出现的文件（服务起了、重起了）从头读，都是刚写的。
     primed: bool,
 }
@@ -699,9 +700,16 @@ impl LogTailer {
             let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             let len = meta.len();
+            let (backlog_bytes, max_lines) = (64 * 1024, 800);
+            #[cfg(feature = "remote")]
+            let (backlog_bytes, max_lines) = if backlog && svc == Svc::Backend {
+                (512 * 1024, deploy_dash_proto::LOG_RING_LINES)
+            } else {
+                (backlog_bytes, max_lines)
+            };
             let keep = matches!(&self.tails[i], Some(t) if t.path == path && t.offset <= len);
             if !keep {
-                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(64 * 1024) } else { 0 }, partial: Vec::new() });
+                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(backlog_bytes) } else { 0 }, partial: Vec::new() });
             }
             let Some(tail) = self.tails[i].as_mut() else { continue };
             if len <= tail.offset {
@@ -727,7 +735,7 @@ impl LogTailer {
                 .filter(|l| !l.trim().is_empty())
                 .map(|text| LogLine { time: time.clone(), source: LogSource::Svc(svc), level: guess_level(&text), text: text.into() })
                 .collect();
-            let skip = lines.len().saturating_sub(800);
+            let skip = lines.len().saturating_sub(max_lines);
             out.extend(lines.into_iter().skip(skip));
         }
         out
@@ -1080,7 +1088,7 @@ impl Worker {
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
                 self.notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关：开 = 后端处理文件变化，关 = 先攒着不处理。");
             }
-            Command::InjectFault(_) | Command::Fixture(_) => {}
+            Command::InjectFault(_) | Command::Fixture(_) | Command::MarkDbnumsInitialized(_) => {}
             // 直连没有服务守护：快照里不带，界面上不出开关和恢复
             Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => {}
         }
@@ -3043,6 +3051,32 @@ mod tests {
         let a = parse_backend_time(&j, &["at"]).unwrap();
         let b = parse_backend_time(&j, &["since", "started_at"]).unwrap();
         assert!(b > a);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn log_tailer_recovers_backend_room_warnings_on_agent_restart_within_ring_limit() {
+        let root = fresh_root("log-room-startup");
+        let dir = root.join("logs").join("backend");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("backend.log");
+        let warnings = "phase=room_preload_plan\ndbnum=5 panel=1_7 stage=mesh-warm reason=panel mesh is not closed\n";
+        let recent = format!("{}\n", "x".repeat(80)).repeat(1200);
+        std::fs::write(&log, format!("{warnings}{recent}")).unwrap();
+        let mut tailer = LogTailer::new(root.clone());
+        let first = tailer.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(first.len(), 1202);
+        assert!(first[0].text.contains("room_preload_plan"));
+        assert!(first[1].text.contains("panel=1_7"));
+        assert!(first.iter().all(|line| line.time.is_empty()));
+        assert!(tailer.read_new(&HashMap::new(), &"now".into()).is_empty());
+
+        std::fs::write(&log, format!("{warnings}{}", "line\n".repeat(deploy_dash_proto::LOG_RING_LINES))).unwrap();
+        let mut restarted = LogTailer::new(root.clone());
+        let capped = restarted.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(capped.len(), deploy_dash_proto::LOG_RING_LINES);
+        assert!(capped.iter().all(|line| line.text.as_str() == "line"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

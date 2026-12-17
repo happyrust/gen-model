@@ -1,4 +1,5 @@
 ALPHA LOG "{{LOG_PATH}}" OVER
+$P ISC-COPY-ALIVE
 VAR !project PROJECT CODE
 VAR !mdb MDB
 IF (!project EQ '{{SC_PROJECT}}' AND !mdb EQ '{{MDB_NAME}}') THEN

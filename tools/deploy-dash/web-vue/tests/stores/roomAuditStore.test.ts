@@ -1,4 +1,5 @@
 // roomAuditStore 的用例：「房间 · 计算复核」的一句话结论、每库计数、问题行筛选，以及开关和「复核整库」发出的请求。
+import { useUiStore } from '../../src/stores/uiStore';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditBadge, auditCsv, auditDbRows, auditElementCsv, auditElementRows, auditHead, auditProblemRows, auditUnitCsv, auditUnitRows, useRoomAuditStore } from '../../src/stores/roomAuditStore';
@@ -50,13 +51,13 @@ describe('一句话结论（auditHead）', () => {
     expect([off.canRun, manual.canRun, manual.text, down.canRun].join('|'))
       .toBe('true|true|复核发现 3 处问题（手动复核；自动复核未开启）|false');
   });
-  it('开着：有问题是红，全一致是绿，进行中可点复核，关掉待重启要说', () => {
+  it('开着：有问题是红，未覆盖时告警，进行中可点复核，关掉待重启要说', () => {
     const bad = auditHead(okData());
     const ok = auditHead(okData({ problems: 0, skipped_batches: 2 }));
     const run = auditHead(okData({ state: 'running', queued: 4 }));
-    const off = auditHead(okData({ configured: false, problems: 0 }));
+    const off = auditHead(okData({ configured: false, problems: 0, dbnums: [{ ...db7997, failures_total: 0, problems_total: 0 }] }));
     expect([bad.tone, bad.text, ok.tone, ok.text, run.text, run.canRun, off.restart, off.text].join('|'))
-      .toBe('bad|复核发现 3 处问题|ok|复核结果全部一致；队列满跳过 2 批|复核进行中，排队 4 批|true|true|复核结果全部一致（已关闭，重启后端后停止复核）');
+      .toBe('bad|复核发现 3 处问题|warn|已核项未发现差异，尚未通过完整验收；队列满跳过 2 批|复核进行中，排队 4 批|true|true|复核结果全部一致（已关闭，重启后端后停止复核）');
   });
 });
 
@@ -145,6 +146,37 @@ describe('开关与「复核整库」发出的请求', () => {
     await s.runDbnum(7997);
     expect(s.msg.startsWith('复核没有开始：')).toBe(true);
   });
+  it('准备大库时显示进度并防止重复提交，超时后只查状态，不断言任务未开始', async () => {
+    let finish!: () => void;
+    answer = (_, o) => o.method === 'POST'
+      ? new Promise(resolve => { finish = () => resolve(json({ message: '等待后端响应超时' }, 502)); })
+      : json(okData());
+    const s = useRoomAuditStore();
+    const pending = s.runDbnum(7997);
+    expect(s.busy).toBe(true);
+    expect(s.msg).toContain('正在准备');
+    void s.runAll();
+    void s.runDbnum(7997);
+    finish();
+    await pending;
+    expect(writes()).toHaveLength(1);
+    expect(s.msg).toContain('未确认');
+    expect(s.msg).not.toContain('没有开始');
+    expect(s.busy).toBe(false);
+    expect(sent.at(-1)?.url).toMatch(/rooms\/audit$/);
+  });
+  it('复核全部库的网络中断也不自动重发，仍能读到后台进度', async () => {
+    answer = (_, o) => {
+      if (o.method === 'POST') throw new TypeError('network');
+      return json(okData({ state: 'running' }));
+    };
+    const s = useRoomAuditStore();
+    await s.runAll();
+    expect(s.data.state).toBe('running');
+    expect(s.msg).not.toContain('没有开始');
+    expect(s.msg).toContain('未确认');
+    expect(writes()).toEqual(['POST /v1/rooms/audit/run {}']);
+  });
 });
 describe('构件七类与最小交付单元（新后端）', () => {
   const db: Data = {
@@ -174,7 +206,7 @@ describe('构件七类与最小交付单元（新后端）', () => {
   });
   it('构件行按类的先后排，可按类筛、按单元筛；单元没名字时显示 refno', () => {
     const rows = auditElementRows(data(), null, '');
-    expect(rows.map((r) => r.clsLabel).join(',')).toBe('房间模型生成失败,计算错误,库里的边过期,房间号缺失');
+    expect(rows.map((r) => r.clsLabel).join(',')).toBe('房间模型生成失败,计算错误,库里的边过期,未匹配房间');
     expect([rows[0].unit, rows[1].unit, rows[1].sub, rows[3].sub, rows[0].rooms, rows[1].rooms].join('|')).toBe('BRAN 17/1|BRAN /P/B1|漏判|不在房间内|A101|—');
     expect(auditElementRows(data(), 7997, 'stale_edge').map((r) => r.element).join()).toBe('17_7');
     expect([rows[2].label, rows[1].label].join('|')).toBe('/P-7/TUBI 2|/P-1');
@@ -182,13 +214,16 @@ describe('构件七类与最小交付单元（新后端）', () => {
   });
   it('单元行：最差类排前面，默认不列全部正确的单元，勾上才列；按类筛只要含这一类的', () => {
     expect(auditUnitRows(data(), null, '', false).map((u) => u.root).join()).toBe('17/1,17/3,17/2');
-    expect(auditUnitRows(data(), null, '', true).map((u) => `${u.root}:${u.worstLabel}`).join()).toBe('17/1:房间模型生成失败,17/3:库里的边过期,17/2:房间号缺失,17/4:计算正确');
+    expect(auditUnitRows(data(), null, '', true).map((u) => `${u.root}:${u.worstLabel}`).join()).toBe('17/1:房间模型生成失败,17/3:库里的边过期,17/2:未匹配房间,17/4:已核项一致');
     expect(auditUnitRows(data(), null, 'wrong', false).map((u) => u.root).join()).toBe('17/1');
   });
-  it('一句话结论按构件说，只有房间号缺失时是黄；角标不算房间号缺失', () => {
-    const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, classes: { no_room: 1, correct: 5 } }] });
+  it('一句话结论按构件说，只有未匹配房间时是黄；角标不算未匹配房间', () => {
+    const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, roots: 5, failures_total: 0, stored_unchecked_roots: 0,
+      problems_total: 0, classes: { no_room: 1, correct: 5 } }] });
+    expect(auditHead({ ...onlyNoRoom, last_error: 'private' }).text).toContain('部分结果待核对');
+    expect(auditHead({ ...onlyNoRoom, last_error: 'private' }).text).not.toContain('private');
     expect([auditHead(data()).text, auditHead(data()).tone, auditHead(onlyNoRoom).text, auditHead(onlyNoRoom).tone].join('|'))
-      .toBe('复核发现 4 个构件有问题（其中房间号缺失 1 个）|bad|复核发现 1 个构件有问题，都是房间号缺失|warn');
+      .toBe('复核发现 4 个构件有问题（其中未匹配房间 1 个）|bad|复核发现 1 个构件未匹配房间，室外或管廊构件可能无需归属。|warn');
     const b = auditBadge(data());
     expect([b && b.text, b && b.tip].join('|')).toBe('复核问题 3|房间计算复核：房间模型生成失败 1、计算错误 1、库里的边过期 1。点一下到房间页看明细');
     expect(auditBadge(data({ dbnums: [{ ...db, classes: { correct: 6 } }] }))).toBe(null);
@@ -200,7 +235,7 @@ describe('构件七类与最小交付单元（新后端）', () => {
     expect([el[0].slice(1), el[1], un[0].slice(1), un[1]].join('\n')).toBe([
       '库,最小交付单元,单元编号,类别,子类,构件,构件编号,房间号,说明',
       '7997,BRAN 17/1,17/1,房间模型生成失败,,/P-2,17_2,A101,库里挂在坏面板 20_9 上',
-      '库,单元编号,类型,名字,构件数,最差类,房间模型生成失败,构件模型缺失,计算错误,库里的边过期,判不了,房间号缺失,计算正确,复核时刻,说明',
+      '库,单元编号,类型,名字,构件数,最差类,房间模型生成失败,构件模型缺失,计算错误,库里的边过期,判不了,未匹配房间,已核项一致,复核时刻,说明',
       '7997,17/1,BRAN,/P/B1,3,房间模型生成失败,1,0,1,0,0,0,1,—,'
     ].join('\n'));
   });
@@ -224,5 +259,37 @@ describe('构件七类与最小交付单元（新后端）', () => {
     await s.load();
     s.setView('elements');
     expect(s.curView).toBe('pairs');
+  });
+});
+describe('整库任务与修复', () => {
+  it('只读诊断或未检查存储不能显示完整通过', () => {
+    for (const patch of [
+      { verification_scope: 'diagnostic' }, { queued: 1 }, { missing_panels: 1 }, { unnumbered_room_panels: 1 },
+      { dbnums: [{ stored_unchecked_roots: 1 }] }, { dbnums: [{ failures_total: 1 }] },
+      { dbnums: [{ roots: 0, expected_roots: 1 }] }, { last_runs: [{ verdict: 'incomplete' }] }
+    ]) {
+      expect(auditHead(okData({ problems: 0, dbnums: [], ...patch })).tone).toBe('warn');
+    }
+  });
+  it('人工确认必须对应同一份任务和同一数据库', async () => {
+    const s = useRoomAuditStore();
+    answer = (path) => json(path.endsWith('repair-plan')
+      ? { run_id: '123', dbnum: 7997, can_recompute: true, repair: null, stale_elements: ['9_1'] }
+      : { status: 'running' });
+    await s.reportAction('plan', '123');
+    const confirm = vi.spyOn(useUiStore(), 'askConfirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    try {
+      await s.reportAction('repair', '456');
+      await s.reportAction('repair', '123');
+      expect(sent.filter((r) => r.o.method === 'POST')).toHaveLength(0);
+      await s.reportAction('repair', '123');
+      await s.reportAction('repair', '123');
+      const writes = sent.filter((r) => r.o.method === 'POST');
+      expect(writes).toHaveLength(1);
+      expect(writes[0].url).toContain('/runs/123/repair');
+      expect(JSON.parse(String(writes[0].o.body))).toEqual({ dbnum: 7997, confirm_run: '123' });
+    } finally {
+      confirm.mockRestore();
+    }
   });
 });

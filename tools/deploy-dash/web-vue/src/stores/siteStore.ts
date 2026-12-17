@@ -58,6 +58,8 @@ export interface SiteGate {
 
 /** 正在跟的新建站点任务 */
 interface SiteRun {
+  /** 创建请求没有附带启动。重新接管他人的任务时不代为启动。 */
+  startAfterCheck?: boolean;
   base: string;
   tok: string | undefined;
   id: unknown;
@@ -72,6 +74,18 @@ interface SiteRun {
 /** 「E3D 版本」下拉框里原有的两项；那台服务器报了别的就追加（旧的 setSelectValueWithFallback） */
 const SITE_VERSIONS = ['e3d31', 'e3d210'];
 export const SITE_JOB_NOTE = '关掉这个窗口不影响新建，任务在那台服务器上接着做；再点「创建站点」可以回来看进度。';
+
+function autoInitProblem(cfg: ApiData): string {
+  const init = cfg?.init;
+  if (!init || !Array.isArray(init.dbnums) || typeof init.auto_new !== 'boolean') {
+    return '未能核对启动时的初始化范围。请检查面板服务版本和站点配置。';
+  }
+  if (init.auto_new || init.dbnums.length) {
+    return '启动会自动初始化' + (init.auto_new ? '所有新设计库' : '设计库 ' + init.dbnums.join('、'))
+      + '。请先在该站点的 stack.toml 中设置 auto_new = false 和 dbnums = []，再按向导选择设计库。';
+  }
+  return '';
+}
 
 const EMPTY_FORM: SiteFormValues = {
   targetHost: '', targetToken: '', e3dRoot: '', name: '', dir: '', code: '', version: 'e3d31', mdb: '', loopback: 'true',
@@ -102,6 +116,10 @@ export const useSiteStore = defineStore('site', () => {
   // 弹窗里会变的东西
   // =========================================================================
   const view = reactive({
+    guided: false,
+    loadingDefaults: false,
+    advanced: false,
+    review: '',
     /** 没放行：表单各栏不显示（.gated） */
     gated: false,
     /** 新建站点（.mode-new） */
@@ -159,6 +177,8 @@ export const useSiteStore = defineStore('site', () => {
   });
   /** 向导现在摆的是哪一种表单：'first' 首次配置，'new' 新建站点，'' 还没放行。走查场景读它（全局名 siteMode） */
   const siteMode = ref('');
+  const guidedStarted = ref(0);
+  let guidedEpoch = 0;
   // 打开向导、点「连接并读取」各判一次，记个序号：晚到的旧结果不再改界面
   let siteGateSeq = 0;
   // 这次打开向导后已经放行、开始写入的那台服务器（'' 是本页所在的这台），null 是还没有。
@@ -173,7 +193,9 @@ export const useSiteStore = defineStore('site', () => {
 
   const pageHost = location.host;
   const origin = location.origin;
-  const defIpFor = (base: string): string => defaultHostIp(base, fleet.agentInfo, location.hostname);
+  const defIpFor = (base: string): string => view.guided
+    ? defaultHostIp('', null, '')
+    : defaultHostIp(base, fleet.agentInfo, location.hostname);
   const badTarget = (t: { base: string; raw: string }): boolean => !!t.raw && !t.base && t.raw !== 'local' && t.raw !== 'current';
   const call = (path: string, opts: ApiOptions, base: string, tok?: string): Promise<ApiData> => api(path, opts, { base, token: tok });
 
@@ -181,6 +203,7 @@ export const useSiteStore = defineStore('site', () => {
   // 目标服务器与闸门
   // =========================================================================
   function getSiteTarget(): { base: string; tok: string; raw: string } {
+    if (view.guided) return { base: fleet.activeBase, tok: fleet.getActiveToken(), raw: '' };
     const f = readForm();
     const raw = f.targetHost.trim();
     let base: string = raw ? normalizeServerBase(raw) : fleet.activeBase;
@@ -282,7 +305,7 @@ export const useSiteStore = defineStore('site', () => {
 
   // rooms 是那台代理报的房间配置：undefined 是还没读到（照常可勾），null 是老代理不报（勾了也设不上，置灰）
   function setSiteRooms(rooms: ApiData | undefined): void {
-    writeForm({ roomEnabled: !rooms || rooms.enabled !== false });
+    writeForm({ roomEnabled: view.guided || !rooms || rooms.enabled !== false });
     view.roomOff = rooms === null;
     view.roomTip = rooms === null ? '那台服务器上的面板服务版本较旧，不能在这里设房间开关' : '';
   }
@@ -300,10 +323,10 @@ export const useSiteStore = defineStore('site', () => {
     for (const s of ((cfg && cfg.services) || [])) svcs[s.name] = s.port;
     writeForm({ e3dRoot: p.e3d_root || '', name: p.name || '', dir: p.dir || '', code: p.code || '' });
     setVersion(p.e3d_version, 'e3d31');
-    writeForm({ mdb: p.mdb || 'ALL', loopback: String(!!(cfg && cfg.listen && cfg.listen.loopback_only)) });
+    writeForm({ mdb: p.mdb || 'ALL', loopback: String(view.guided || !!cfg?.listen?.loopback_only) });
     const db = (cfg && cfg.database) || {};
     const defIp = defIpFor(getSiteTarget().base);
-    writeForm({ dbHost: db.host || defIp, dbUser: db.user || '', dbPass: '' });
+    writeForm({ dbHost: view.guided ? defIp : db.host || defIp, dbUser: db.user || '', dbPass: '' });
     view.placeholders = {
       dbHost: `默认本机 IP（如 ${defIp}）`,
       dbUser: '如 root',
@@ -320,9 +343,9 @@ export const useSiteStore = defineStore('site', () => {
     const d = dIn || {};
     writeForm({ e3dRoot: '', name: '', dir: '', code: '', dbHost: '', dbUser: '' });
     setVersion(d.e3d_version, 'e3d31');
-    writeForm({ mdb: d.mdb || 'ALL', loopback: String(!!d.loopback_only) });
+    writeForm({ mdb: d.mdb || 'ALL', loopback: String(view.guided || !!d.loopback_only) });
     const defIp = defIpFor(getSiteTarget().base);
-    writeForm({ dbHost: defIp !== '127.0.0.1' ? defIp : '', dbPass: '' });
+    writeForm({ dbHost: view.guided || defIp !== '127.0.0.1' ? defIp : '', dbPass: '' });
     view.placeholders = { dbHost: `留空默认本机 IP（如 ${defIp}）`, dbUser: '留空用发布包里的默认', dbPass: '留空用发布包里的默认' };
     const ports = d.ports || {};
     writeForm({ portDb: ports.database || '', portBe: ports.backend || '', portRs: ports.rs_server || '', portFe: ports.frontend || '' });
@@ -414,15 +437,41 @@ export const useSiteStore = defineStore('site', () => {
     }
   }
 
-  async function openSiteModal(): Promise<void> {
-    const base = fleet.activeBase, ep = fleet.epoch, seq = ++siteGateSeq;
+  const openSiteModal = () => showSiteModal(false);
+  const openGuidedSite = () => showSiteModal(true);
+
+  async function showSiteModal(guided: boolean): Promise<void> {
+    if (guided && fleet.activeBase) {
+      ui.toast('快速部署仅用于本机，请先回到当前面板。', 'info');
+      return;
+    }
+    if (view.createBusy && !siteRun) {
+      ui.toast('正在提交站点配置，请等待完成。', 'info');
+      return;
+    }
+    guidedEpoch = fleet.epoch;
+    view.loadingDefaults = guided;
+    view.guided = guided;
+    view.review = '';
+    view.advanced = false;
+    const seq = ++siteGateSeq;
+    try {
+      await loadSiteModal(guided, seq);
+    } finally {
+      if (seq === siteGateSeq) view.loadingDefaults = false;
+    }
+  }
+
+  async function loadSiteModal(guided: boolean, seq: number): Promise<void> {
+    const base = fleet.activeBase, ep = fleet.epoch;
     const status = useStatusStore();
     setMsg('form-msg', '');
     view.probeMsgCls = 'field-msg';
     view.probeMsgText = '';
     view.targetMsgCls = 'field-msg';
     view.targetMsgText = '';
-    writeForm({ targetHost: fleet.activeBase ? hostOf(fleet.activeBase) : '', targetToken: fleet.activeBase ? fleet.getActiveToken() : '' });
+    if (guided) writeForm(EMPTY_FORM);
+    else writeForm({ targetHost: fleet.activeBase ? hostOf(fleet.activeBase) : '', targetToken: fleet.activeBase ? fleet.getActiveToken() : '' });
     setSiteRooms(undefined);
     resetSitePicks();
     sitePassedBase = null;
@@ -434,7 +483,7 @@ export const useSiteStore = defineStore('site', () => {
     renderSiteGate(seen.reason === 'unknown' ? null : seen, base);
     if (seen.mode === 'new') fillSiteFormFromDefaults(null);
     if (seen.reason === 'unknown') view.targetMsgText = '正在确认这台服务器的配置状态…';
-    ui.showModal('site-modal');
+    ui.showModal('site-modal', guided ? '#site-e3d-root' : undefined);
     const { st, why, g } = await readSiteGate(base, undefined, false);
     if (base !== fleet.activeBase || ep !== fleet.epoch || seq !== siteGateSeq) return;
     view.targetMsgText = '';
@@ -446,6 +495,7 @@ export const useSiteStore = defineStore('site', () => {
       if (base !== fleet.activeBase || ep !== fleet.epoch || seq !== siteGateSeq) return;
       fillSiteFormFromDefaults(defs.d);
       renderSiteDefaults(defs.d, defs.why);
+      if (guided && !defs.d?.ports) view.advanced = true;
       resumeSiteJob(st, base, fleet.getTokenForBase(base));
       return;
     }
@@ -453,8 +503,17 @@ export const useSiteStore = defineStore('site', () => {
       const cfg = await call('/v1/config', { site: '' }, base);
       if (base !== fleet.activeBase || ep !== fleet.epoch || seq !== siteGateSeq) return;
       fillSiteFormFromConfig(cfg);
+      const problem = guided ? autoInitProblem(cfg) : '';
+      if (problem) {
+        setMsg('form-msg field-msg err', problem);
+        setCreateOff(true, '请先检查启动时的自动初始化设置');
+      }
       void loadSiteProjects();
     } catch (_) {
+      if (guided && ep === fleet.epoch && seq === siteGateSeq) {
+        setMsg('form-msg field-msg err', '读取配置失败，无法检查自动初始化范围。请检查连接后重新打开向导。');
+        setCreateOff(true, '请重新读取配置');
+      }
       // 配置没读到：表单留着发布包里的样子，人自己填
     }
   }
@@ -462,13 +521,19 @@ export const useSiteStore = defineStore('site', () => {
   // 关掉向导就不再跟新建任务的进度了：任务在那台服务器上接着做，再打开向导会接着跟
   function closeSiteModal(): void {
     siteRun = null;
+    siteGateSeq++;
+    if (view.guided) {
+      writeForm({ dbPass: '', targetToken: '' });
+      view.review = '';
+      view.loadingDefaults = false;
+    }
     ui.hideModal('site-modal');
   }
 
   function applySitePreset(mode: 'local' | 'net'): void {
     const defIp = defIpFor(getSiteTarget().base);
     if (mode === 'local') {
-      writeForm({ loopback: 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
+      writeForm({ loopback: view.guided ? 'true' : 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
     } else {
       writeForm({ loopback: 'false' });
       if (!readForm().dbHost.trim()) writeForm({ dbHost: defIp });
@@ -667,14 +732,14 @@ export const useSiteStore = defineStore('site', () => {
       loopback_only: f.loopback === 'true'
     };
     if (fresh) {
-      if (dbHost) svcs.database_host = dbHost;
+      if (dbHost || view.guided) svcs.database_host = dbHost || defIpFor(getSiteTarget().base);
       if (dbUser) svcs.database_user = dbUser;
     } else {
       svcs.database_host = dbHost || defIpFor(getSiteTarget().base);
       svcs.database_user = dbUser;
       svcs.stack_name = name || null;
     }
-    svcs.room_enabled = f.roomEnabled;
+    svcs.room_enabled = view.guided || f.roomEnabled;
     if (dbPass) svcs.database_password = dbPass;
     return svcs;
   }
@@ -682,6 +747,11 @@ export const useSiteStore = defineStore('site', () => {
   const jobIdOf = (r: ApiData): unknown => (r.job_id != null ? r.job_id : (r.job && r.job.id != null ? r.job.id : r.id));
 
   async function createAndStartSite(): Promise<void> {
+    if (view.createBusy || (view.guided && (view.createOff || view.loadingDefaults || view.busy))) return;
+    if (view.guided && guidedEpoch !== fleet.epoch) {
+      setMsg('form-msg field-msg err', '目标已切换，请关闭弹窗后重新配置。');
+      return;
+    }
     const jobs = useJobsStore();
     const { base, tok, raw } = getSiteTarget();
     if (badTarget({ base, raw })) {
@@ -703,29 +773,64 @@ export const useSiteStore = defineStore('site', () => {
     const guard = !fresh && base === fleet.activeBase && !fleet.curSite ? useConfigStore().guardCfg : null;
     const vErr: string = validateProjectAndPorts(proj, svcs, true, guard);
     if (vErr) {
+      if (view.guided) {
+        view.review = '';
+        view.advanced = true;
+      }
       setMsg('form-msg field-msg err', vErr);
       return;
     }
     const mErr = siteMdbProblem(proj.mdb);
     if (mErr) {
+      view.review = '';
       setFieldMsg('mdb', 'err', '✕ ' + mErr);
       setMsg('form-msg field-msg err', mErr);
       return;
     }
 
     const ep = fleet.epoch;
+    const seq = siteGateSeq;
     view.createBusy = true;
     try {
+      if (view.guided && !view.review) {
+        setMsg('form-msg', '正在检查工程目录…');
+        const dir = await call('/v1/fs/probe?path=' + encodeURIComponent(proj.e3d_root), { site: '' }, base, tok);
+        if (seq !== siteGateSeq || ep !== fleet.epoch) return;
+        if (!dir?.exists || !dir.is_dir || !dir.readable) {
+          setMsg('form-msg field-msg err', '目标服务器上找不到可读的 E3D 根目录，请检查路径和访问权限。');
+          return;
+        }
+        await loadSiteMdbs();
+        if (seq !== siteGateSeq || ep !== fleet.epoch) return;
+        const problem = siteMdbProblem(proj.mdb);
+        if (problem || !siteMdbs.length) {
+          setMsg('form-msg field-msg err', problem || view.mdbMsgText || '无法读取 MDB 清单，请检查工程目录和代理版本。');
+          return;
+        }
+        view.review = [
+          '目标服务器  ' + (base ? hostOf(base) : pageHost),
+          (fresh ? '新建站点  ' : '首次配置  ') + proj.name + '（工程代号 ' + proj.code + '）',
+          '工程目录  ' + proj.e3d_root + ' / ' + (proj.dir || proj.name),
+          'MDB  ' + proj.mdb + '  ·  ' + proj.e3d_version,
+          '访问范围  ' + (svcs.loopback_only ? '仅本机' : '全部网卡，请核对访问权限'),
+          '服务端口  数据库 ' + svcs.database + '  ·  后端 ' + svcs.backend + '  ·  rs-server ' + svcs.rs_server + '  ·  前端 ' + svcs.frontend,
+          '已启用房间计算。初始化完成后，到监控部署面板看房间、选库和打开模型。'
+        ].join('\n');
+        setMsg('form-msg', '');
+        return;
+      }
       // 放不放行、按哪一种做，只认这一刻从要写入的那台服务器取到的状态，不看面板缓存的，也不看打开向导时判过的
       const { st, why, g } = await readSiteGate(base, tok, true);
-      if (ep !== fleet.epoch) return;
+      if (ep !== fleet.epoch || seq !== siteGateSeq) return;
       if (!g.ok) {
+        view.review = '';
         siteGateSeq++;
         renderSiteGate(g, base, why);
         setMsg('form-msg', '');
         return;
       }
       if (g.mode !== siteMode.value) {
+        view.review = '';
         // 表单是按另一种情况摆的（换了目标没点「连接并读取」，或者那台服务器的情况变了）：不写，按它现在的情况重新读一遍
         await connectSiteTarget();
         if (ep !== fleet.epoch) return;
@@ -735,6 +840,14 @@ export const useSiteStore = defineStore('site', () => {
       if (g.mode === 'new') {
         await createNewSite({ base, tok }, proj, svcs, ep);
         return;
+      }
+      if (view.guided) {
+        const problem = autoInitProblem(await call('/v1/config', { site: '' }, base, tok));
+        if (ep !== fleet.epoch || seq !== siteGateSeq) return;
+        if (problem) {
+          setMsg('form-msg field-msg err', problem);
+          return;
+        }
       }
       const anyUp = (st.services || []).some(isLocalServiceRunning);
       if (anyUp) {
@@ -773,6 +886,12 @@ export const useSiteStore = defineStore('site', () => {
       if (ep !== fleet.epoch) return;
 
       view.msgText = '4/4 正在启动目标服务器全栈服务…';
+      if (view.guided) {
+        fleet.switchTarget(base, undefined, '');
+        closeSiteModal();
+        await enterGuidedSite(true);
+        return;
+      }
       await call('/v1/jobs', {
         method: 'POST', silentAuth: true, site: '',
         body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'create-site' })
@@ -792,33 +911,58 @@ export const useSiteStore = defineStore('site', () => {
     }
   }
 
+  // 新站点的初始化范围只能在登记后读取。核对新站点自己的配置，再走「一键启动」的存储版本检查。
+  async function enterGuidedSite(start: boolean): Promise<void> {
+    const ep = fleet.epoch;
+    if (ui.curView !== 'wizard') ui.switchView('wizard');
+    guidedStarted.value++;
+    if (start) {
+      try {
+        const cfg = await api('/v1/config');
+        if (ep !== fleet.epoch) return;
+        const problem = autoInitProblem(cfg);
+        if (problem) ui.toast('站点已创建，未启动。' + problem, 'bad');
+        else {
+          if (!fleet.agentInfo) await fleet.loadAgentInfo();
+          if (ep !== fleet.epoch) return;
+          if (fleet.agentInfo) await useStatusStore().startStack();
+          else ui.toast('站点已创建，无法读取代理能力，请检查连接后手动启动。', 'bad');
+        }
+      } catch (_) {
+        if (ep === fleet.epoch) ui.toast('站点已创建，未启动。请检查站点配置后重试启动。', 'bad');
+      }
+    }
+  }
+
   // =========================================================================
   // 新建站点（Spec 042）：在已经有站点的服务器上再建一个，跟着任务走到结束
   // =========================================================================
   // 先请那台服务器只核对、不新建（check_only）：站点名、文件夹、工程代号、端口、磁盘。哪一项不过就把它的话摆出来，
   // 这时那台机器上什么都没写。核对过了问一次，再真的提交，然后跟着任务走
   async function createNewSite(t: { base: string; tok: string }, proj: Record<string, string>, svcs: Record<string, unknown>, ep: number): Promise<void> {
+    const guided = view.guided;
+    const seq = siteGateSeq;
     const post = (extra: Record<string, unknown>) => call('/v1/sites', {
       method: 'POST', silentAuth: true, site: '',
-      body: JSON.stringify(Object.assign({ project: proj, services: svcs, start: true, note: 'create-site' }, extra))
+      body: JSON.stringify(Object.assign({ project: proj, services: svcs, start: !guided, note: 'create-site' }, extra))
     }, t.base, t.tok);
     let name = proj.name;
     let acc: ApiData = null;
     try {
       setMsg('form-msg', '正在请目标服务器核对站点名、工程代号、端口和磁盘空间…');
       const checked = await post({ check_only: true });
-      if (ep !== fleet.epoch) return;
+      if (ep !== fleet.epoch || seq !== siteGateSeq) return;
       setMsg('form-msg', '');
       name = String((checked && checked.site) || name);
       const ok = await ui.askConfirm({
         title: `在 ${t.base ? hostOf(t.base) : pageHost} 上新建站点「${name}」？`,
-        body: siteCreateSummary(checked, svcs),
+        body: siteCreateSummary(checked, svcs) + (guided ? '\n启动前会先核对新站点的自动初始化范围，配置冲突时保留新站点并暂停启动。' : ''),
         okLabel: '新建并启动'
       });
       if (!ok || ep !== fleet.epoch) return;
       setMsg('form-msg', '正在提交…');
       acc = await post({});
-      if (ep !== fleet.epoch) return;
+      if (ep !== fleet.epoch || seq !== siteGateSeq) return;
       if (!acc || (acc.job_id == null && !(acc.job && acc.job.id != null))) throw new Error('服务器未返回任务编号');
     } catch (e) {
       if (ep !== fleet.epoch) return;
@@ -827,6 +971,7 @@ export const useSiteStore = defineStore('site', () => {
     }
     setMsg('form-msg', '');
     await followSiteJob({
+      startAfterCheck: guided,
       base: t.base,
       tok: t.tok,
       id: acc.job_id != null ? acc.job_id : acc.job.id,
@@ -944,9 +1089,15 @@ export const useSiteStore = defineStore('site', () => {
       if (run !== siteRun || run.ep !== fleet.epoch) return;
     }
     siteRun = null;
-    if (run.base && run.base !== origin) fleet.saveServerEntry(run.base, run.tok);
-    fleet.switchTarget(run.base, run.tok, run.site);
-    ui.switchView('overview');
+    if (view.guided) {
+      fleet.switchTarget(run.base, undefined, run.site);
+      await enterGuidedSite(!!run.startAfterCheck);
+      if (fleet.activeBase !== run.base || fleet.curSite !== run.site) return;
+    } else {
+      if (run.base && run.base !== origin) fleet.saveServerEntry(run.base, run.tok);
+      fleet.switchTarget(run.base, run.tok, run.site);
+      ui.switchView('overview');
+    }
     const said = j.message || `站点「${run.site}」建好了`;
     if (!ports || loopback) {
       closeSiteModal();
@@ -983,7 +1134,7 @@ export const useSiteStore = defineStore('site', () => {
   };
 
   return {
-    view, siteMode, bindSiteForm, probe,
+    view, siteMode, bindSiteForm, probe, openGuidedSite, guidedStarted,
     getSiteTarget, siteGateNow, renderSiteGate, siteGateGoConfig, siteGateGoImport,
     connectSiteTarget, openSiteModal, closeSiteModal, applySitePreset, probeSitePath,
     loadSiteProjects, onSiteProjectEdited, pickSiteProject, loadSiteMdbs, syncSiteMdbPick, pickSiteMdb, siteMdbProblem, resetSitePicks,

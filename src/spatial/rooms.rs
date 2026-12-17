@@ -107,10 +107,16 @@ pub struct RoomListItem {
     pub panel_count: usize,
     /// 在册边界面板的 `a_b` 列表（供前端房间视图构建 RoomSolid 截断直管与绘制半透明房间体）。
     pub panel_refnos: Vec<String>,
+    /// 同一代常驻模型中缺少可用几何的登记面板。只随 member_counts=1 返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_panel_refnos: Option<Vec<String>>,
     /// 归属构件数，只在请求带 `member_counts=1` 时出现（外层 `None` = 没要，键不出现）；要了但这次数不出来为
     /// `null`（内层 `None`），不是 0。口径见 [`crate::spatial::room_counts`]。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub member_count: Option<Option<u64>>,
+    /// 按构件所在库分组。未请求统计、无统计结果或成员有无法路由的引用时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_counts_by_dbnum: Option<BTreeMap<u32, u64>>,
 }
 
 /// `member_counts.status` 的字面值。
@@ -161,6 +167,22 @@ pub struct RoomsResponse {
     pub rooms: Vec<RoomListItem>,
 }
 
+impl RoomsResponse {
+    /// 从生成清单时持有的同一份模型取缺口，避免读取另一个代次或依赖可选的复核账。
+    pub fn attach_panel_gaps(&mut self, missing: &[RefnoEnum]) {
+        let missing: HashSet<_> = missing.iter().map(ToString::to_string).collect();
+        for row in &mut self.rooms {
+            row.missing_panel_refnos = Some(
+                row.panel_refnos
+                    .iter()
+                    .filter(|id| missing.contains(*id))
+                    .cloned()
+                    .collect(),
+            );
+        }
+    }
+}
+
 /// 在册房间按 `room_num`、refno 排的清单（纯函数部分，单测直接喂 `RoomPanels`）。
 pub fn room_list_items(
     rooms: &[crate::room::model::RoomPanels],
@@ -181,7 +203,9 @@ pub fn room_list_items(
                     .iter()
                     .map(|panel| panel.refno().to_string())
                     .collect(),
+                missing_panel_refnos: None,
                 member_count: None,
+                member_counts_by_dbnum: None,
             }
         })
         .collect::<Vec<_>>();
@@ -879,6 +903,23 @@ mod tests {
             "答不出就是 null"
         );
         assert_eq!(items[2].panel_count, 2);
+    }
+
+    #[test]
+    fn panel_gaps_are_matched_by_panel_id_even_with_repeated_room_numbers() {
+        let mut response = RoomsResponse {
+            status: STATUS_READY,
+            reason: None,
+            definition_version: Some("v1".into()),
+            member_counts: None,
+            rooms: room_list_items(&rooms(), &TableAttrs::default()),
+        };
+        assert!(response.rooms.iter().all(|r| r.missing_panel_refnos.is_none()));
+        response.attach_panel_gaps(&[refno(21).into(), refno(10).into(), refno(90).into()]);
+        let rows = serde_json::to_value(response.rooms).unwrap();
+        assert_eq!(rows[0]["missing_panel_refnos"], serde_json::json!([refno(10).to_string()]));
+        assert_eq!(rows[1]["missing_panel_refnos"], serde_json::json!([]));
+        assert_eq!(rows[2]["missing_panel_refnos"], serde_json::json!([refno(21).to_string()]));
     }
 
     #[test]

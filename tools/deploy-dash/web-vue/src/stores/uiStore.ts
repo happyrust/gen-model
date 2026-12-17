@@ -7,7 +7,7 @@ import { focusables } from '../domain/core.js';
 import { copyText } from '../services/clipboard';
 import { SIDEBAR_KEY, THEME_KEY } from './storageKeys';
 
-export const VIEWS = ['overview', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'meta-rules', 'rule-check', 'config', 'jobs'] as const;
+export const VIEWS = ['overview', 'wizard', 'queue', 'dbnums', 'rooms', 'project', 'collab', 'data', 'meta-rules', 'rule-check', 'config', 'jobs'] as const;
 export type ViewName = (typeof VIEWS)[number];
 
 export type ToastKind = 'info' | 'ok' | 'warn' | 'bad';
@@ -50,6 +50,12 @@ export const useUiStore = defineStore('ui', () => {
   // 当前视图
   // =========================================================================
   const curView = ref<ViewName>('overview');
+  // 面板教学直接使用房间页和设计库页，由部署 store 统一刷新，避免进页时重复取数。
+  const panelGuide = ref(false);
+  function showPanelGuide(view: 'rooms' | 'dbnums'): void {
+    panelGuide.value = true;
+    curView.value = view;
+  }
   // 各视图的 store 在这里登记「进页时取数」。和旧实现一样，每次切到这一页都调，已经在这一页时再点一次也调
   const viewEnter = new Map<ViewName, () => void>();
   function onEnterView(name: ViewName, fn: () => void): void {
@@ -57,6 +63,7 @@ export const useUiStore = defineStore('ui', () => {
   }
   function switchView(name: string): void {
     const next: ViewName = (VIEWS as readonly string[]).includes(name) ? (name as ViewName) : 'overview';
+    panelGuide.value = false;
     curView.value = next;
     const enter = viewEnter.get(next);
     if (enter) enter();
@@ -456,7 +463,7 @@ export const useUiStore = defineStore('ui', () => {
   }
 
   return {
-    curView, switchView, onEnterView, openServiceConfig, onGotoConfigGroup,
+    curView, panelGuide, showPanelGuide, switchView, onEnterView, openServiceConfig, onGotoConfigGroup,
     dark, toggleTheme,
     sidebarCollapsed, toggleSidebar,
     now, tick,
