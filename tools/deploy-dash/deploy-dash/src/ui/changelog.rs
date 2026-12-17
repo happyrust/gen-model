@@ -64,12 +64,12 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.2.0"),
-    (CompFilter::Backend, "后端", "0.2.0"),
-    (CompFilter::Stack, "stack 入口", "0.5.9"),
+    (CompFilter::DeployDash, "监控面板", "0.2.2"),
+    (CompFilter::Backend, "后端", "0.2.2"),
+    (CompFilter::Stack, "stack 入口", "0.5.11"),
     (CompFilter::Frontend, "前端", "0.2.14"),
-    (CompFilter::PlantUi, "plant-ui", "0.1.21"),
-    (CompFilter::RsServer, "rs-server", "0.2.0"),
+    (CompFilter::PlantUi, "plant-ui", "0.1.22"),
+    (CompFilter::RsServer, "rs-server", "0.2.2"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
@@ -647,9 +647,10 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.2.0"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.9"));
-        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.21"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.2.2"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.11"));
+        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.22"));
+        assert_eq!(by_comp.get(&(CompFilter::RsServer as u8)), Some(&"0.2.2"));
     }
 
     #[test]

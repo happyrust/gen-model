@@ -73,25 +73,31 @@ pub async fn rooms_audit_get(State(_state): State<AppState>) -> Result<impl Into
 
 #[derive(Debug, serde::Deserialize)]
 pub struct RoomsAuditRunRequest {
-    pub dbnum: u32,
+    /// 不给就复核全部含房间的库。
+    #[serde(default)]
+    pub dbnum: Option<u32>,
 }
 
-/// POST /api/v1/rooms/audit/run — 「复核整库」：把内存投影里这个库的全部根交给后台复核，202 立即返回。
+/// POST /api/v1/rooms/audit/run — 手动复核已算完的房间归属：`{dbnum}` 复核一个库，不给 `dbnum` 复核全部含房间的库。
+/// 不受 `room_audit` 开关限制（开关只管生成过程中的自动复核），202 立即返回。
 pub async fn rooms_audit_run(
     State(_state): State<AppState>,
     Json(req): Json<RoomsAuditRunRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    if !aios_database::options::room_audit() {
-        return Err(ApiError::coded(
-            StatusCode::CONFLICT,
-            "disabled",
-            "房间计算复核没开：在 DbOption.toml 写 room_audit = true 并重启后端",
-        ));
-    }
-    let roots = aios_database::room::audit_ledger::submit_dbnum(req.dbnum)
-        .await
-        .map_err(|error| ApiError::coded(StatusCode::CONFLICT, "updating", format!("{error:#}")))?;
-    Ok((StatusCode::ACCEPTED, Json(json!({ "status": "accepted", "dbnum": req.dbnum, "roots": roots }))))
+    let conflict = |error: anyhow::Error| ApiError::coded(StatusCode::CONFLICT, "updating", format!("{error:#}"));
+    let body = match req.dbnum {
+        Some(dbnum) => {
+            let roots = aios_database::room::audit_ledger::submit_dbnum(dbnum).await.map_err(conflict)?;
+            json!({ "status": "accepted", "dbnum": dbnum, "dbnums": [dbnum], "roots": roots })
+        }
+        None => {
+            let submitted = aios_database::room::audit_ledger::submit_all().await.map_err(conflict)?;
+            let roots: usize = submitted.iter().map(|(_, n)| n).sum();
+            let dbnums: Vec<u32> = submitted.iter().map(|(dbnum, _)| *dbnum).collect();
+            json!({ "status": "accepted", "dbnum": null, "dbnums": dbnums, "roots": roots })
+        }
+    };
+    Ok((StatusCode::ACCEPTED, Json(body)))
 }
 
 /// POST /api/v1/rooms/rebuild — 「重新初始化房间模型」（Spec 036）。

@@ -788,10 +788,16 @@ impl ResidentRoomModel {
             affected.dedup();
             for panel in affected {
                 if demoted.insert(panel) {
-                    self.problems.push(format!(
+                    let line = format!(
                         "dbnum={} panel={panel} stage=mesh-warm geo_hash={geo_hash} reason={reason}",
                         self.file_of_panel(panel)
-                    ));
+                    );
+                    // 网格不闭合是模型本身的问题：面板照样进保护集，只记日志警告、不让房间降级。
+                    if reason.ends_with(&crate::room::predicate::PanelMeshRefusal::NotClosed.to_string()) {
+                        println!("[房间初始化] 警告：{line}");
+                    } else {
+                        self.problems.push(line);
+                    }
                 }
             }
         }

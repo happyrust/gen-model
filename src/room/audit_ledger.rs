@@ -219,12 +219,11 @@ impl Ledger {
                 })
             })
             .collect();
-        let state = if !enabled {
-            "disabled"
-        } else if self.running || self.queued > 0 {
+        // 开关关着也可能有手动复核的结果：在跑或有结果就照常报，什么都没有才是 disabled。
+        let state = if self.running || self.queued > 0 {
             "running"
         } else if self.dbnums.is_empty() {
-            "empty"
+            if enabled { "empty" } else { "disabled" }
         } else {
             "ok"
         };
@@ -536,7 +535,6 @@ pub async fn submit_dbnum(dbnum: u32) -> anyhow::Result<usize> {
     use crate::model_domain::generation_root::{
         configured_delivery_unit_types, enumerate_durable_generation_roots, refno_to_e3d,
     };
-    anyhow::ensure!(crate::options::room_audit(), "房间计算复核没开（DbOption.toml 的 room_audit）");
     let calculator = match crate::room::edge_recompute::TaskRoomCalculator::freeze() {
         crate::room::edge_recompute::TaskRoomCalculator::Frozen(calculator) => calculator,
         crate::room::edge_recompute::TaskRoomCalculator::Unavailable(reason) => anyhow::bail!(reason),
@@ -571,6 +569,20 @@ pub async fn submit_dbnum(dbnum: u32) -> anyhow::Result<usize> {
         enqueue(Job { calculator, dbnum, roots: roots.into_iter().collect(), handle: tokio::runtime::Handle::try_current().ok() });
     }
     Ok(n)
+}
+
+/// 手动复核全部库：常驻房间模型里含房间的库并上投影里出现过的库，逐库交 [`submit_dbnum`]。
+/// 与 `room_audit` 开关无关（开关只管生成过程中的自动复核）。返回每库交了多少根。
+pub async fn submit_all() -> anyhow::Result<Vec<(u32, usize)>> {
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+    let mut dbnums: BTreeSet<u32> = crate::room::resident::current_for_calculation()?.room_dbnums();
+    dbnums.extend(ModelMemoryStore::global().roots(ProjectionScope::Current).into_iter().map(|root| root.dbno()));
+    anyhow::ensure!(!dbnums.is_empty(), "没有含房间的库可复核");
+    let mut out = Vec::with_capacity(dbnums.len());
+    for dbnum in dbnums {
+        out.push((dbnum, submit_dbnum(dbnum).await?));
+    }
+    Ok(out)
 }
 
 /// `GET /api/v1/rooms/audit` 的答复体。
@@ -755,10 +767,11 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_switch_reports_disabled_even_with_old_entries() {
+    fn a_closed_switch_reports_disabled_only_when_empty_and_shows_manual_entries() {
+        assert_eq!(Ledger::default().snapshot(false)["state"], "disabled");
+        assert_eq!(Ledger::default().snapshot(true)["state"], "empty");
         let mut ledger = Ledger::default();
         ledger.record("g|v", 1, RefNo::new(1, 1), fold_plain(AuditReport::default(), 0));
-        assert_eq!(ledger.snapshot(false)["state"], "disabled");
-        assert_eq!(Ledger::default().snapshot(true)["state"], "empty");
+        assert_eq!(ledger.snapshot(false)["state"], "ok");
     }
 }

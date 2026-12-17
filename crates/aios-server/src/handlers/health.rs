@@ -284,6 +284,34 @@ pub(crate) fn requested_root_nouns(raw: Option<&str>) -> Result<Vec<String>, Api
     Ok(out)
 }
 
+/// GET /api/v1/tree/nouns — 当前 MDB 设计库里出现过的全部 noun 与元素数（按名升序），
+/// 供模型树类型筛选的下拉。读的是各库已建的类型索引，不遍历树。
+pub async fn tree_nouns(
+    State(state): State<AppState>,
+    Query(request): Query<ProjectReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    resolve_identity(&state, &request)?;
+    let service = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
+    let worker = service.clone();
+    let census = tokio::task::spawn_blocking(move || worker.noun_census())
+        .await
+        .map_err(|error| ApiError::from_domain(anyhow::anyhow!("tree nouns 任务异常结束: {error}")))?
+        .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
+    let nouns = census
+        .into_iter()
+        .map(|(noun, count)| json!({ "noun": noun, "count": count }))
+        .collect::<Vec<_>>();
+    Ok(Json(json!({
+        "project": service.project(),
+        "mdb": service.mdb(),
+        "nouns": nouns,
+    })))
+}
+
 /// GET /api/v1/tree/children?refno=a/b — exact stored member order.
 /// 逐成员解析元素记录是文件 I/O（大成员表更明显），放 `spawn_blocking`。
 pub async fn tree_children(

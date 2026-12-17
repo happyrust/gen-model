@@ -803,6 +803,7 @@ async fn serve_with_ready(
             get(draft::draft_sheet_thumbnail),
         )
         .route("/api/v1/tree/children", get(handlers::tree_children))
+        .route("/api/v1/tree/nouns", get(handlers::tree_nouns))
         .route("/api/v1/tree/ancestors", get(handlers::tree_ancestors))
         // 空间邻近查询（spec §4.13）：只读进程内 `GLOBAL_AABB_TREE`，十条都是 GET（`centerline` 只读库、
         // `surface-clearance` 只读库 + 磁盘网格、`rooms` 只读常驻房间模型，都不碰树；`nearby/tree` 与
@@ -1408,6 +1409,7 @@ mod tests {
         for route in [
             ".route(\"/api/v1/tree/roots\", get(handlers::tree_roots))",
             ".route(\"/api/v1/tree/children\", get(handlers::tree_children))",
+            ".route(\"/api/v1/tree/nouns\", get(handlers::tree_nouns))",
             ".route(\"/api/v1/tree/ancestors\", get(handlers::tree_ancestors))",
         ] {
             assert!(

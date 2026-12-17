@@ -17,7 +17,7 @@
 # 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.5.9'
+STACK_VERSION='0.5.11'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
@@ -399,27 +399,54 @@ join_puhua_host_port() {
     printf '%s:%s' "$ip" "$port"
 }
 
-# 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插在第一个 [节] 前面。
+# 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着）；
+# 没有时若给定 after_key 则插在其下一行，否则插在第一个 [节] 前面。
 # kind：string / int / bool / array（array 的值是空格隔开的整数）。
 toml_top_set() {
-    local file="$1" key="$2" kind="$3" value="$4"
-    awk -v key="$key" -v kind="$kind" -v value="$value" '
+    local file="$1" key="$2" kind="$3" value="$4" after_key="${5:-}"
+    awk -v key="$key" -v kind="$kind" -v value="$value" -v after_key="$after_key" '
         function literal(quote_numbers,    v) {
             if (kind == "bool") return value
             if (kind == "int") return quote_numbers ? "\"" value "\"" : value
             if (kind == "array") { v = value; gsub(/ +/, ", ", v); return "[" v "]" }
             v = value; gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\""
         }
-        !done && /^[ \t]*\[/ { print key " = " literal(0); done = 1 }
-        !done && match($0, "^[ \t]*" key "[ \t]*=[ \t]*") {
-            head = substr($0, 1, RLENGTH); old = substr($0, RLENGTH + 1); tail = ""
-            quoted = (old ~ /^["\047]/)
-            if (quoted) { q = substr(old, 1, 1); rest = substr(old, 2); at = index(rest, q); if (at > 0) { after = substr(rest, at + 1); if (after ~ /^[ \t]*#/) tail = after } }
-            else if (match(old, /[ \t]*#.*$/)) tail = substr(old, RSTART)
-            print head literal(quoted) tail; done = 1; next
+        {
+            lines[NR] = $0
+            if (first_sec == 0 && $0 ~ /^[ \t]*\[/) first_sec = NR
+            if (first_sec == 0) {
+                if (key_idx == 0 && match($0, "^[ \t]*" key "[ \t]*=[ \t]*")) {
+                    key_idx = NR
+                    head = substr($0, 1, RLENGTH); old = substr($0, RLENGTH + 1); tail = ""
+                    quoted = (old ~ /^["\047]/)
+                    if (quoted) { q = substr(old, 1, 1); rest = substr(old, 2); at = index(rest, q); if (at > 0) { after = substr(rest, at + 1); if (after ~ /^[ \t]*#/) tail = after } }
+                    else if (match(old, /[ \t]*#.*$/)) tail = substr(old, RSTART)
+                    replaced = head literal(quoted) tail
+                }
+                if (after_key != "" && after_idx == 0 && $0 ~ ("^[ \t]*" after_key "[ \t]*=")) {
+                    after_idx = NR
+                }
+            }
         }
-        { print }
-        END { if (!done) print key " = " literal(0) }' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
+        END {
+            inserted = (key_idx > 0)
+            for (i = 1; i <= NR; i++) {
+                if (i == key_idx) {
+                    print replaced
+                    continue
+                }
+                if (!inserted && after_idx == 0 && first_sec > 0 && i == first_sec) {
+                    print key " = " literal(0)
+                    inserted = 1
+                }
+                print lines[i]
+                if (!inserted && after_idx > 0 && i == after_idx) {
+                    print key " = " literal(0)
+                    inserted = 1
+                }
+            }
+            if (!inserted) print key " = " literal(0)
+        }' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
 }
 copy_if_changed() { local from="$1" to="$2"; if [[ ! -f "$to" ]] || ! cmp -s "$from" "$to"; then cp -p -- "$from" "$to"; fi; }
 
@@ -443,11 +470,11 @@ prepare_backend_files() {
         toml_top_set "$BACKEND_CONFIG" e3d_version string "$E3D_VERSION"
         toml_top_set "$BACKEND_CONFIG" v_ip string "$DB_HOST"
         toml_top_set "$BACKEND_CONFIG" v_port int "$DB_PORT"
-        toml_top_set "$BACKEND_CONFIG" store_mode string rocksdb
+        toml_top_set "$BACKEND_CONFIG" store_mode string rocksdb model_cache_mode
         toml_top_set "$BACKEND_CONFIG" http_api_addr string "$bind"
         toml_top_set "$BACKEND_CONFIG" server_release_ip string "$bind"
-        toml_top_set "$BACKEND_CONFIG" auto_initialize_new_dbnums bool "$INIT_AUTO_NEW"
-        toml_top_set "$BACKEND_CONFIG" node_generate_data_ingest bool "$INIT_ON_NODE"
+        toml_top_set "$BACKEND_CONFIG" auto_initialize_new_dbnums bool "$INIT_AUTO_NEW" watch_dbnums
+        toml_top_set "$BACKEND_CONFIG" node_generate_data_ingest bool "$INIT_ON_NODE" auto_initialize_new_dbnums
         if cfg_has backend.watch_dbnums; then toml_top_set "$BACKEND_CONFIG" watch_dbnums array "$(cfg backend.watch_dbnums)"; changed=$(( changed + 1 )); fi
         local key
         for key in "${!CFG[@]}"; do
@@ -470,7 +497,7 @@ prepare_backend_files() {
             fi
             changed=$(( changed + 1 ))
         fi
-        sed -i "1i # 由 stack.sh 从模板生成（$(date '+%Y-%m-%d %H:%M:%S')）。入口改过 $changed 个键，其余照模板。" "$BACKEND_CONFIG"
+        sed -i "1i # 由 stack.sh 从模板生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成；建议通过部署面板修改，手改后需重启服务。" "$BACKEND_CONFIG"
         chmod 600 "$BACKEND_CONFIG"
         say "  后端配置已从模板生成：$BACKEND_CONFIG（入口改了 $changed 个键，其余照模板）"
     fi
@@ -556,12 +583,20 @@ prepare_rs_server_files() {
     if [[ ! -f "$RS_CONFIG" ]]; then
         awk '
             NR == 1 && /^# 由 stack\./ { next }
+            /^[ \t]*#[ \t]*──.*（仅 aios-database 后端使用）/ { skip_be = 1; next }
+            skip_be && (/^[ \t]*#[ \t]*──/ || /^[ \t]*\[/) { skip_be = 0 }
+            skip_be { next }
             /^[ \t]*\[[ \t]*rvm_check[ \t]*\]/ { skip = 1; next }
             skip && /^[ \t]*\[/ { skip = 0 }
-            !skip { print }
+            !skip {
+                is_blank = ($0 ~ /^[ \t]*$/)
+                if (is_blank && prev_blank) next
+                print
+                prev_blank = is_blank
+            }
         ' "$BACKEND_CONFIG" >"$RS_CONFIG"
         toml_top_set "$RS_CONFIG" server_release_ip string "$bind"
-        toml_top_set "$RS_CONFIG" aios_database_url string "$BACKEND_URL"
+        toml_top_set "$RS_CONFIG" aios_database_url string "$BACKEND_URL" server_release_ip
         toml_top_set "$RS_CONFIG" ip string "$RS_MYSQL_IP"
         toml_top_set "$RS_CONFIG" user string "$RS_MYSQL_USER"
         toml_top_set "$RS_CONFIG" password string "$RS_MYSQL_PASS"
@@ -575,8 +610,8 @@ prepare_rs_server_files() {
         toml_top_set "$RS_CONFIG" puhua_database_password string "$RS_PUHUA_PASS"
         toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"
         [[ -n "$RS_MYSQL_PORT" ]] && toml_top_set "$RS_CONFIG" port string "$RS_MYSQL_PORT"
-        [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY"
-        sed -i "1i # rs-server 的配置。由 stack.sh 以后端的配置为底生成（$(date '+%Y-%m-%d %H:%M:%S')），只生成一次，以后不覆盖。" "$RS_CONFIG"
+        [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY" plat_url
+        sed -i "1i # rs-server 配置，由 stack.sh 基于后端配置生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成（已精简仅后端参数）。\n# 修改普华 / MySQL / 平台令牌建议走部署面板；手改本文件后需重启服务。" "$RS_CONFIG"
         chmod 600 "$RS_CONFIG"
         say "  rs-server 的配置已生成：$RS_CONFIG（库地址、账号、项目照后端那份）"
     fi

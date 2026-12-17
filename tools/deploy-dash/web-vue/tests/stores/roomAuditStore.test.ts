@@ -40,9 +40,16 @@ describe('一句话结论（auditHead）', () => {
     expect([
       auditHead(null).text,
       auditHead({ reachable: false, reason: '后端没在跑', configured: false }).text,
-      auditHead({ reachable: true, configured: false, enabled: false }).text.slice(0, 9),
+      auditHead({ reachable: true, configured: false, enabled: false }).text.slice(0, 13),
       auditHead({ reachable: true, configured: true, enabled: false }).restart
-    ].join('|')).toBe('正在读取复核结果…|后端没在跑|房间计算复核未开启|true');
+    ].join('|')).toBe('正在读取复核结果…|后端没在跑|计算过程中的自动复核未开启|true');
+  });
+  it('自动复核没开也能手动复核；手动复核出了结果照常显示', () => {
+    const off = auditHead({ reachable: true, configured: false, enabled: false, state: 'disabled' });
+    const manual = auditHead(okData({ configured: false, enabled: false }));
+    const down = auditHead({ reachable: false, reason: '后端没在跑', configured: false });
+    expect([off.canRun, manual.canRun, manual.text, down.canRun].join('|'))
+      .toBe('true|true|复核发现 3 处问题（手动复核；自动复核未开启）|false');
   });
   it('开着：有问题是红，未覆盖时告警，进行中可点复核，关掉待重启要说', () => {
     const bad = auditHead(okData());

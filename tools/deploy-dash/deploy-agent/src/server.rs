@@ -5142,10 +5142,12 @@ async fn h_rooms_audit_set(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
 
 #[derive(serde::Deserialize)]
 struct RoomsAuditRun {
-    dbnum: u32,
+    #[serde(default)]
+    dbnum: Option<u32>,
 }
 
-/// `POST /v1/rooms/audit/run` `{dbnum}`：让后端对这个库补跑整库复核（`POST /api/v1/rooms/audit/run`，202）。
+/// `POST /v1/rooms/audit/run` `{dbnum?}`：手动复核已算完的房间归属，给 `dbnum` 复核一个库、不给复核全部库
+/// （`POST /api/v1/rooms/audit/run`，202；不受 `room_audit` 开关限制）。
 async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
     let body: RoomsAuditRun = match parse_body(req) {
         Ok(v) => v,
@@ -5154,7 +5156,7 @@ async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
     let detail = serde_json::json!({ "dbnum": body.dbnum });
     if site.mock {
         sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
-        return json(202, &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "status": "accepted", "dbnum": body.dbnum, "roots": 12 }));
+        return json(202, &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "status": "accepted", "dbnum": body.dbnum, "dbnums": body.dbnum.map_or_else(|| vec![1112, 7999], |d| vec![d]), "roots": 12 }));
     }
     let (port, running) = backend_port_and_running(site);
     if !running {

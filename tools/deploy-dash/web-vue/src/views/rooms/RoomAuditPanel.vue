@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // 「房间 · 计算复核」：开关、每库七类计数、问题表（按构件 / 按最小交付单元 / 按面板对）。数据和动作都在 roomAuditStore。
-import { onMounted } from 'vue';
+import { onMounted, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useRoomsStore } from '../../stores/roomsStore';
@@ -16,6 +16,13 @@ const rooms = useRoomsStore();
 onMounted(() => {
   if (ui.curView === 'rooms') void audit.load();
 });
+
+/** 手动复核时选的库号（可从已复核过的库里挑，也可直接输入） */
+const runDb = ref('');
+function onRunDb(): void {
+  const n = Number(runDb.value);
+  if (Number.isInteger(n) && n > 0) void audit.runDbnum(n);
+}
 
 const PROBLEM_CLASSES = ELEMENT_CLASSES.filter((c) => c.key !== 'correct');
 
@@ -48,6 +55,10 @@ function pick(dbnum: number, key: string): void {
           <input id="room-audit-switch" type="checkbox" :checked="audit.head.configured" :disabled="audit.busy || (audit.data && audit.data.reachable === false && audit.data.configured === undefined)" @change="onToggle"><span>开启房间计算复核</span>
         </label>
         <span v-if="audit.head.restart" id="room-audit-restart" class="tag-pill">需重启后端</span>
+        <input id="room-audit-run-dbnum" v-model="runDb" type="number" min="1" list="room-audit-dbnum-list" placeholder="库号" aria-label="要复核的库号" style="width: 6em" :disabled="!audit.head.canRun || audit.busy" @keyup.enter="onRunDb">
+        <datalist id="room-audit-dbnum-list"></datalist>
+        <button id="room-audit-run-one" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy || !runDb" data-tip="手动复核这个库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="onRunDb">复核该库</button>
+        <button id="room-audit-run-all" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="手动复核全部含房间的库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="audit.runAll()">复核全部库</button>
         <button id="room-audit-refresh" class="btn-sm ghost icon-only" aria-label="重新读取复核结果" data-tip="重新读取" @click="audit.load()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
@@ -76,7 +87,7 @@ function pick(dbnum: number, key: string): void {
     </div>
     <p v-if="audit.msg" id="room-audit-msg" class="card-note">{{ audit.msg }}</p>
     <p v-if="audit.data && (audit.data.missing_panels || audit.data.unnumbered_room_panels)" id="room-audit-model" class="card-note warn">
-      房间模型：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（不闭合或生成失败）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「未匹配房间」</template>
+      房间模型警告：<template v-if="audit.data.missing_panels">{{ audit.data.missing_panels }} 块面板没有可用几何（网格不闭合或生成失败，只记警告、不让房间功能降级）<span v-if="audit.data.missing_panel_ids && audit.data.missing_panel_ids.length" class="cell-mono">（{{ audit.data.missing_panel_ids.join('、') }}）</span>，挂在上面的构件归「房间模型生成失败」</template><template v-if="audit.data.missing_panels && audit.data.unnumbered_room_panels">；</template><template v-if="audit.data.unnumbered_room_panels">{{ audit.data.unnumbered_room_panels }} 块面板所属房间没有房间号或房间号不合命名规则，不算归属，里面的构件会落到「房间号缺失」</template>
     </p>
 
     <!-- 每库一行：新后端按构件七类计数；老后端只有面板对计数 -->

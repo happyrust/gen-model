@@ -601,6 +601,46 @@ fn factory_template_drops_the_retired_room_membership_key() {
     }
 }
 
+/// 真实出厂模板与 rs-server 剥离「仅 aios-database 后端使用」分区后的视图，
+/// 都必须能完整反序列化为 `aios_core::options::DbOption`（防止整理模板时误删必填键）。
+#[test]
+fn factory_template_and_rs_server_stripped_view_deserialize_into_db_option() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/templates/DbOption.factory.toml");
+    let full = std::fs::read_to_string(path).expect("出厂模板可读");
+    let parsed_full: aios_core::options::DbOption =
+        toml::from_str(&full).expect("出厂模板必须完整满足 aios_core::options::DbOption 反序列化");
+    let parsed_ext: DbOptionExtFields =
+        toml::from_str(&full).expect("出厂模板必须完整满足 DbOptionExtFields 反序列化");
+    assert_eq!(parsed_full.v_port, 8009);
+    assert_eq!(parsed_ext.store_mode, None, "出厂模板不预写 store_mode（ADR-083）");
+
+    // 模拟 stack.ps1 / stack.sh 生成 rs-server DbOption.toml 时的分区剥离规则
+    let mut stripped = Vec::new();
+    let mut skip = false;
+    for line in full.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') && trimmed.contains("──") && trimmed.contains("（仅 aios-database 后端使用）") {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if (trimmed.starts_with('#') && trimmed.contains("──")) || trimmed.starts_with('[') {
+                skip = false;
+            } else {
+                continue;
+            }
+        }
+        stripped.push(line);
+    }
+    let rs_text = stripped.join("\n");
+    let parsed_rs: aios_core::options::DbOption =
+        toml::from_str(&rs_text).expect("剥离仅后端分区后仍须完整满足 aios_core::options::DbOption 反序列化");
+    assert_eq!(parsed_rs.v_port, 8009);
+    assert!(!rs_text.contains("model_design_reference_cascade"), "rs-server 视图不应再包含仅后端的模型级联开关");
+    assert!(!rs_text.contains("model_overlay_max_roots"), "rs-server 视图不应再包含仅后端的缓存上限");
+    assert!(!rs_text.contains("room_enabled"), "rs-server 视图不应再包含仅后端的房间开关");
+}
+
 /// 工程里没有房间的站点在 `DbOption.toml` 写 `room_enabled = false`：走「算不了房间」那条路，横幅点名是
 /// 站点配置关的、按关处理；退役键那句也念出实际按关跑。不写或写 `true` 的正常站点一句不出。
 #[test]

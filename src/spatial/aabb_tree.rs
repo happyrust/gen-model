@@ -195,7 +195,7 @@ fn decode_snapshot(
         "快照载荷哈希失配（文件 {} / 实算 {digest}）",
         snapshot.tree_sha256
     );
-    let tree: AccelerationTree = bincode::deserialize(&snapshot.tree_bytes)
+    let mut tree: AccelerationTree = bincode::deserialize(&snapshot.tree_bytes)
         .map_err(|e| anyhow::anyhow!("反序列化快照树载荷失败: {e}"))?;
     anyhow::ensure!(
         tree.size() as u64 == snapshot.entries,
@@ -203,7 +203,31 @@ fn decode_snapshot(
         snapshot.entries,
         tree.size()
     );
+    restore_snapshot_index(&mut tree);
     Ok((snapshot, tree))
+}
+
+fn restore_snapshot_index(tree: &mut AccelerationTree) {
+    if tree.is_empty() {
+        return;
+    }
+    // bincode 跳过反向索引。当前 aios_core 只在非空写操作时原地重建；
+    // 摘除一个已确认不存在的编号，不重新 bulk_load，以保留截断查询的遍历顺序。
+    let started = std::time::Instant::now();
+    let mut absent = 0u64;
+    for entry in tree.iter() {
+        if entry.refno.0 >= absent {
+            let Some(next) = entry.refno.0.checked_add(1) else {
+                let ids: HashSet<_> = tree.iter().map(|e| e.refno.0).collect();
+                absent = (0..=tree.size() as u64).find(|id| !ids.contains(id)).unwrap();
+                break;
+            };
+            absent = next;
+        }
+    }
+    let removed = tree.remove_by_refnos(&HashSet::from([aios_core::RefU64(absent)]));
+    debug_assert_eq!(removed, 0);
+    log::info!("空间树快照恢复反向索引：{} 条，耗时 {:?}", tree.size(), started.elapsed());
 }
 
 /// 最近一次发布/装载的快照头（/health 用）。快照是 17MB 量级的单文件，health 每次
@@ -1664,6 +1688,40 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_index_preserves_iteration_order_and_duplicate_boxes() {
+        let mut boxes = Vec::new();
+        for i in 0..128u64 {
+            let x = (i * 37 % 128) as f32;
+            boxes.push(RStarBoundingBox {
+                refno: aios_core::RefU64(if i == 127 { u64::MAX } else { i / 2 }),
+                noun: "BOX".to_string(),
+                aabb: parry3d::bounding_volume::Aabb::new(
+                    [x, 0., 0.].into(),
+                    [x + 1., 1., 1.].into(),
+                ),
+            });
+        }
+        let tree = AccelerationTree::load(boxes);
+        let mut restored: AccelerationTree =
+            bincode::deserialize(&bincode::serialize(&tree).unwrap()).unwrap();
+        assert!(matches!(
+            restored.entries_of(aios_core::RefU64(0)),
+            std::borrow::Cow::Owned(_)
+        ));
+        restore_snapshot_index(&mut restored);
+        assert!(restored.iter().eq(tree.iter()));
+        for id in (0..=64).chain([u64::MAX]) {
+            let refno = aios_core::RefU64(id);
+            let found = restored.entries_of(refno);
+            assert!(matches!(found, std::borrow::Cow::Borrowed(_)));
+            assert!(found.iter().eq(tree.iter().filter(|entry| entry.refno == refno)));
+        }
+        let mut empty = AccelerationTree::default();
+        restore_snapshot_index(&mut empty);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
     fn deserialized_tree_self_heals_its_refno_index() {
         fn bbox(seq: u64, min: f32, max: f32) -> RStarBoundingBox {
             RStarBoundingBox::new(
@@ -1725,6 +1783,12 @@ mod tests {
             "各库水位数对必须原样往返"
         );
         assert_eq!(restored.size(), 2, "树载荷必须完整还原");
+        for entry in tree.iter() {
+            assert!(matches!(
+                restored.entries_of(entry.refno),
+                std::borrow::Cow::Borrowed(_)
+            ), "快照首批查询不能逐个扫描整树");
+        }
 
         assert!(
             decode_snapshot(&bytes[..bytes.len() / 2], "AMS", "1516").is_err(),
