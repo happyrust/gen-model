@@ -175,15 +175,13 @@ fn park_blocker_before_enqueue(
             },
         );
     }
-    PhaseBlocker::new(
-        found.phase,
-        format!(
-            "dbnum={} 数据批次已失败（同右端第 {} 次），已暂停自动重试（新会话或人工执行恢复）",
-            found.dbnum, parked.streak
-        ),
-    )
-    .with_dbnum(found.dbnum)
-    .with_project(found.project.clone())
+    parked_dbnum_blocker(found.phase, found.dbnum, &found.project, parked.streak)
+}
+
+fn parked_dbnum_blocker(phase: DataPhase, dbnum: u32, project: &str, streak: u32) -> PhaseBlocker {
+    PhaseBlocker::new(phase, format!(
+        "dbnum={dbnum} 数据批次已失败（同右端第 {streak} 次），已暂停自动重试（新会话或人工执行恢复）"
+    )).scoped_to(dbnum).with_project(project.to_owned())
 }
 
 fn backoff_blocker_before_enqueue(
@@ -1249,16 +1247,7 @@ impl<'a> IncrementWatcher<'a> {
                         skip_lift_meta_dbnums.push(db_no);
                     } else {
                         phase_blockers.push(
-                            PhaseBlocker::new(
-                                phase,
-                                format!(
-                                    "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                     （新会话或人工执行恢复）",
-                                    parked.streak
-                                ),
-                            )
-                            .scoped_to(db_no)
-                            .with_project(project.clone()),
+                            parked_dbnum_blocker(phase, db_no, &project, parked.streak),
                         );
                     }
                     continue;
@@ -2264,16 +2253,7 @@ impl<'a> IncrementWatcher<'a> {
                     skip_lift_meta_dbnums.push(db_no);
                 } else {
                     phase_blockers.push(
-                        PhaseBlocker::new(
-                            phase,
-                            format!(
-                                "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                    （新会话或人工执行恢复）",
-                                parked.streak
-                            ),
-                        )
-                        .scoped_to(db_no)
-                        .with_project(project.clone()),
+                        parked_dbnum_blocker(phase, db_no, &project, parked.streak),
                     );
                 }
                 continue;

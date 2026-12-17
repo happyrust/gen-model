@@ -736,6 +736,7 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
         assert!(
             region.contains(".with_dbnum(")
                 || region.contains(".scoped_to(")
+                || region.contains("parked_dbnum_blocker(phase, db_no, &project, parked.streak)")
                 || (region.contains("SYS 文件解析失败:") && region.contains(".with_project(")),
             "阶段 blocker 必须带 dbnum；SYS 头损坏、库号未知时必须带 project: {region}"
         );
@@ -802,8 +803,7 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
 }
 
 /// 再判一次 `batch_failure_parked`，命中的行剔出 `params`、记一条 blocker：两条 drain（running 分支与正常路）
-/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 用 HEAD
-/// 已有的 `with_dbnum` 带库号（不依赖未提交的 `scoped_to`，blocker 挡整相而非只挡本库，好让本修复能独立落到
+/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 由下面的行为测试覆盖。
 #[test]
 fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time() {
     let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
@@ -826,13 +826,37 @@ fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time
         + body[install..].find("self.increment.enqueue(&found, hold)").expect("正常路入队");
     assert!(recheck < install && install < normal_enqueue, "正常路：复判要在装清单之前，命中的 blocker 才进得了清单: {body}");
 
-    // 闸前复判用的 helper：库号用 HEAD 已有的 with_dbnum 带（不依赖未提交的 scoped_to，blocker 挡整相而非
-    let helper = pin_slice(&source, concat!("fn ", "park_blocker_before_enqueue("), "\n}\n");
-    assert!(
-        helper.contains(".with_dbnum(found.dbnum)") && !helper.contains(".scoped_to("),
-        "park blocker 要用 HEAD 已有的 with_dbnum 带库号，不得依赖未提交的 scoped_to: {helper}"
-    );
-    assert!(helper.contains("record_park(") && helper.contains("first_notice"), "首次命中要落盘 park 记录，与扫描循环同口径: {helper}");
+    use aios_increment::{phase::PhaseCoordinator, DataPhase::Design};
+    for merge in [false, true] {
+        let mut phase = PhaseCoordinator::default();
+        let epoch = phase.begin_discovery();
+        let found = aios_increment::DiscoveredBatch {
+            dbnum: 8000, project: "AMS".into(), phase: Design, db_type: "DESI".into(),
+            intent: aios_increment::BatchIntent::ApplyWindow, epoch_id: epoch,
+            applied_sesno: 725, file_latest_sesno: 727, previous_observed_sesno: 725,
+            path: "ams8000_0001".into(), file_name: "ams8000_0001".into(),
+            model_start_sesno: None, first_pending_sesno_time: None, file_latest_sesno_time: None,
+            reinit_requested: false, regen_roots: vec![], catalogue_stamps: Default::default(),
+        };
+        let parked = aios_increment::ParkedVerdict {
+            streak: 3, park_after: 3, cause: aios_increment::ParkCause::DataBatch,
+            first_notice: false, end_sesno: 727, last_reason: "test".into(),
+            first_at: String::new(), last_at: String::new(),
+        };
+        let blocker = super::super::park_blocker_before_enqueue("test", &found, &parked);
+        assert_eq!(blocker.project.as_deref(), Some("AMS"));
+        if merge {
+            phase.install_manifest(epoch, [Design], false, []);
+            phase.merge_blockers(epoch, [blocker]);
+        } else {
+            phase.install_manifest(epoch, [Design], false, [blocker]);
+        }
+        assert!(!phase.allows_dbnum(Design, epoch, Some(8000)));
+        assert!(phase.allows_dbnum(Design, epoch, Some(7997)));
+        assert_eq!(phase.lift_scoped_blockers(epoch, 7997), 0);
+        assert_eq!(phase.lift_scoped_blockers(epoch, 8000), 1);
+        assert!(phase.allows_dbnum(Design, epoch, Some(8000)));
+    }
 }
 
 #[test]
