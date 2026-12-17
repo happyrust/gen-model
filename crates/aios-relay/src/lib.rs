@@ -12,6 +12,8 @@ mod db_index;
 mod events;
 pub use events::{Event, EventPage, EventQuery};
 mod health;
+mod management;
+pub use management::{ManagementGuard, ManagementRequest};
 mod inbound;
 mod outbound;
 mod protocol;
@@ -154,6 +156,7 @@ struct RelayCore {
     probe_cache: ProbeCacheHandle,
     resume: Arc<ResumeTracker>,
     lifecycle_lock: Mutex<()>,
+    management_lease: Mutex<Option<(String, Instant)>>,
     runtime: Mutex<Option<RelayRuntime>>,
 }
 
@@ -175,6 +178,8 @@ struct RelayRuntime {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayError {
+    PreconditionRequired,
+    StaleManagement,
     InvalidConfig(FieldError),
     InvalidBody(String),
     SecretRequired,
@@ -499,6 +504,7 @@ impl Relay {
                 probe_cache: ProbeCacheHandle::default(),
                 resume,
                 lifecycle_lock: Mutex::new(()),
+                management_lease: Mutex::new(None),
                 runtime: Mutex::new(None),
             }),
         }
@@ -548,6 +554,10 @@ impl Relay {
 
     pub async fn put_config(&self, input: PutConfigInput) -> Result<PutConfigOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.save_checked(input).await
+    }
+
+    async fn save_checked(&self, input: PutConfigInput) -> Result<PutConfigOutcome, RelayError> {
         let previous = match load_config(&self.core.paths) {
             LoadedConfig::Ready(config) => Some(config),
             LoadedConfig::Missing | LoadedConfig::Invalid(_) => None,
@@ -633,6 +643,10 @@ impl Relay {
 
     pub async fn delete_config(&self) -> Result<DeleteConfigOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.delete_checked().await
+    }
+
+    async fn delete_checked(&self) -> Result<DeleteConfigOutcome, RelayError> {
         if !self.core.paths.config.is_file() {
             return Err(RelayError::NotConfigured);
         }
@@ -646,6 +660,10 @@ impl Relay {
 
     pub async fn activate(&self) -> Result<ActivateOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.activate_checked().await
+    }
+
+    async fn activate_checked(&self) -> Result<ActivateOutcome, RelayError> {
         let config = match load_config(&self.core.paths) {
             LoadedConfig::Ready(config) => config,
             LoadedConfig::Missing => return Err(RelayError::NotConfigured),
@@ -851,6 +869,10 @@ impl Relay {
 
     pub async fn stop(&self) -> Result<StopOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.stop_checked().await
+    }
+
+    async fn stop_checked(&self) -> Result<StopOutcome, RelayError> {
         self.stop_inner().await;
         let stopped_at = self.core.clock.now_utc();
         config::store_state_at(&self.core.paths.state, Intent::Stopped, stopped_at)

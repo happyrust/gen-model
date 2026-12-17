@@ -59,9 +59,10 @@ fn live_project_roots() -> Vec<(String, PathBuf)> {
 
 pub fn router(ctx: CollabCtx) -> Router {
     let control = Router::new()
-        .route("/api/v1/collab/config", get(get_config).put(put_config).delete(delete_config))
-        .route("/api/v1/collab/activate", post(activate))
-        .route("/api/v1/collab/stop", post(stop))
+        .route("/api/v1/collab/config", get(get_config).put(put_config).delete(guard_required))
+        .route("/api/v1/collab/management", post(management))
+        .route("/api/v1/collab/activate", post(guard_required))
+        .route("/api/v1/collab/stop", post(guard_required))
         .route("/api/v1/collab/status", get(status))
         .route("/api/v1/collab/peers", get(peers))
         .route("/api/v1/collab/doctor", get(doctor))
@@ -102,6 +103,10 @@ async fn require_loopback(
 
 pub(crate) fn map_relay_error(error: RelayError) -> ApiError {
     match error {
+        RelayError::PreconditionRequired => ApiError::coded(StatusCode::PRECONDITION_REQUIRED,
+            "collab.precondition_required", "请更新管理端并重新读取站点配置后再操作"),
+        RelayError::StaleManagement => ApiError::coded(StatusCode::CONFLICT,
+            "collab.stale_management", "工程、成员配置或运行状态已经变化，请刷新后核对"),
         RelayError::InvalidConfig(field_err) => {
             ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_config", field_err.reason.clone())
                 .with_detail(detail_json(&field_err))
@@ -150,10 +155,11 @@ fn status_json(snap: &StatusSnapshot) -> Value {
 }
 
 async fn get_config(State(ctx): State<CollabCtx>) -> Json<Value> {
-    let snap = ctx.relay.get_config().await;
+    let (snap, guard) = ctx.relay.management_snapshot().await;
     let mut val = serde_json::to_value(snap).expect("GetConfigSnapshot serializes to JSON");
     if let Some(obj) = val.as_object_mut() {
         obj.insert("backend_project_name".into(), json!(ctx.backend_project_name));
+        obj.insert("write_guard".into(), json!(guard));
     }
     Json(val)
 }
@@ -163,28 +169,23 @@ async fn put_config(
     body: Result<Json<PutConfigInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<relay::PutConfigOutcome>, ApiError> {
     let Json(input) = body.map_err(|err| map_relay_error(RelayError::InvalidBody(err.to_string())))?;
+    if !input.check_only {
+        return Err(map_relay_error(RelayError::PreconditionRequired));
+    }
     let outcome = ctx.relay.put_config(input).await.map_err(map_relay_error)?;
     Ok(Json(outcome))
 }
 
-async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<relay::DeleteConfigOutcome>, ApiError> {
-    let outcome = ctx.relay.delete_config().await.map_err(map_relay_error)?;
-    Ok(Json(outcome))
+async fn guard_required() -> Result<Json<Value>, ApiError> {
+    Err(map_relay_error(RelayError::PreconditionRequired))
 }
 
-async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    let outcome = ctx.relay.activate().await.map_err(map_relay_error)?;
-    Ok(Json(json!({
-        "active": outcome.active,
-        "activated_at": outcome.activated_at,
-        "reused_subscriber": outcome.reused_subscriber,
-        "status": status_json(&outcome.status),
-    })))
-}
-
-async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<relay::StopOutcome>, ApiError> {
-    let outcome = ctx.relay.stop().await.map_err(map_relay_error)?;
-    Ok(Json(outcome))
+async fn management(
+    State(ctx): State<CollabCtx>,
+    body: Result<Json<relay::ManagementRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(input) = body.map_err(|_| map_relay_error(RelayError::PreconditionRequired))?;
+    ctx.relay.manage(input).await.map(Json).map_err(map_relay_error)
 }
 
 async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
@@ -440,6 +441,24 @@ mod tests {
     }
 
     async fn call(app: Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+        let data = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let action = match (method, uri) {
+            ("PUT", "/api/v1/collab/config") if data["check_only"] != true => "config",
+            ("DELETE", "/api/v1/collab/config") => "delete-config",
+            ("POST", "/api/v1/collab/activate") => "activate",
+            ("POST", "/api/v1/collab/stop") => "stop",
+            _ => return raw_call(app, method, uri, body).await,
+        };
+        let (code, cfg) = raw_call(app.clone(), "GET", "/api/v1/collab/config", "").await;
+        if code != StatusCode::OK { return (code, cfg); }
+        let request = json!({
+            "guard": cfg["write_guard"], "action": action,
+            "input": if action == "config" { data } else { Value::Null }
+        });
+        raw_call(app, "POST", "/api/v1/collab/management", &request.to_string()).await
+    }
+
+    async fn raw_call(app: Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
         let response = app
             .oneshot(
                 Request::builder()
@@ -506,6 +525,7 @@ mod tests {
     async fn control_routes_reject_non_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let routes = [
+            ("POST", "/api/v1/collab/management"),
             ("GET", "/api/v1/collab/config"),
             ("PUT", "/api/v1/collab/config"),
             ("DELETE", "/api/v1/collab/config"),
@@ -522,12 +542,72 @@ mod tests {
             ("POST", "/api/v1/collab/push"),
             ("POST", "/api/v1/collab/pull"),
         ];
-        assert_eq!(routes.len(), 15);
+        assert_eq!(routes.len(), 16);
         for (method, uri) in routes {
-            let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
+            let (status, body) = raw_call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} -> {body}");
             assert_eq!(body["code"], "collab.loopback_only");
         }
+    }
+
+    #[tokio::test]
+    async fn reserved_station_rejects_direct_mutation_until_its_owner_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let api = app(ctx.clone(), "127.0.0.1:9");
+        let (_, old) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let uri = "/api/v1/collab/management";
+        let id = "a".repeat(32);
+        let another = "b".repeat(32);
+        for (action, owner, result) in [
+            ("reserve", Some(&id), 200),
+            ("reserve", Some(&another), 409),
+            ("release", Some(&another), 409),
+            ("stop", None, 409),
+            ("check", Some(&id), 200),
+            ("release", Some(&id), 200),
+            ("check", Some(&id), 409),
+            ("check", None, 200),
+        ] {
+            let req = json!({"guard":old["write_guard"],"action":action,"operation_id":owner});
+            let (code, _) = raw_call(api.clone(), "POST", uri, &req.to_string()).await;
+            assert_eq!(code.as_u16(), result, "{action}");
+        }
+        assert!(!ctx.relay.paths().config.exists());
+        assert!(!ctx.relay.paths().state.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_management_and_unconditional_writes_leave_the_current_member_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let api = app(ctx.clone(), "127.0.0.1:9");
+        let body = sample_body("0123456789abcdef0123456789abcdef");
+        for (method, path) in [("PUT", "config"), ("DELETE", "config"), ("POST", "stop"), ("POST", "activate")] {
+            let (code, _) = raw_call(api.clone(), method, &format!("/api/v1/collab/{path}"), &body).await;
+            assert_eq!(code, StatusCode::PRECONDITION_REQUIRED);
+        }
+        assert!(!ctx.relay.paths().config.exists());
+        let (_, old) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let request = json!({"guard":old["write_guard"],"action":"config","input":serde_json::from_str::<Value>(&body).unwrap()});
+        let command = "/api/v1/collab/management";
+        let payload = request.to_string();
+        let (one, two) = tokio::join!(
+            raw_call(api.clone(), "POST", command, &payload),
+            raw_call(api.clone(), "POST", command, &payload)
+        );
+        assert!(matches!((one.0.as_u16(), two.0.as_u16()), (200,409) | (409,200)));
+        let (_, first) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let (code, _) = call(api.clone(), "PUT", "/api/v1/collab/config", &body).await;
+        assert_eq!(code, StatusCode::OK);
+        let current = std::fs::read(&ctx.relay.paths().config).unwrap();
+        for action in ["delete-config", "activate", "stop", "check"] {
+            let request = json!({"guard":first["write_guard"],"action":action});
+            let (code, _) = raw_call(api.clone(), "POST", command, &request.to_string()).await;
+            assert_eq!(code, StatusCode::CONFLICT);
+        }
+        assert_eq!(current, std::fs::read(&ctx.relay.paths().config).unwrap());
+        assert!(!ctx.relay.paths().state.exists());
     }
 
     #[tokio::test]
@@ -535,7 +615,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         ctx.relay.paths().ensure_dirs().unwrap();
-        std::fs::write(ctx.relay.paths().config.as_path(), "note = \"keep-me\"\n").unwrap();
+        let initial = sample_body("0123456789abcdef0123456789abcdef");
+        ctx.relay.put_config(serde_json::from_str(&initial).unwrap()).await.unwrap();
+        let path = &ctx.relay.paths().config;
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, format!("note = \"keep-me\"\n{text}")).unwrap();
         let secret = "SENTINEL-SECRET-0123456789abcdefEXTRA";
         let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1011,7 +1095,7 @@ mod tests {
     #[tokio::test]
     async fn activity_rejects_non_loopback() {
         let dir = tempfile::tempdir().unwrap();
-        let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), "GET", "/api/v1/collab/activity", "").await;
+        let (status, body) = raw_call(app(ctx_in(dir.path()), "10.30.230.42:9"), "GET", "/api/v1/collab/activity", "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["code"], "collab.loopback_only");
     }

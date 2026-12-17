@@ -243,7 +243,7 @@ pub(crate) struct Site {
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
     jobs: Mutex<JobTable>,
-    submit: tokio::sync::Mutex<()>,
+    pub(crate) submit: tokio::sync::Mutex<()>,
     pending_ports: Mutex<Option<[u16; 4]>>,
     stack_tail: Mutex<FileTail>,
     /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
@@ -510,7 +510,7 @@ impl Shared {
     }
 
     /// 安装根以外、文件夹还在的站点。
-    fn other_sites(&self) -> Vec<Arc<Site>> {
+    pub(crate) fn other_sites(&self) -> Vec<Arc<Site>> {
         read(&self.others).iter().filter_map(|o| o.site.clone()).collect()
     }
 
@@ -3067,6 +3067,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_COLLAB_ACTIVITY,
         // 同步记录（中继事件）：`GET /v1/collab/events`。每个站点都报，不进下面的 `default_only`。
         proto::CAP_COLLAB_EVENTS,
+        proto::CAP_COLLAB_MANAGEMENT,
         // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
         proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
