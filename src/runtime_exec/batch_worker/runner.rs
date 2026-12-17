@@ -517,8 +517,11 @@ pub(crate) async fn run_one_batch(
     );
 
     // 冻结点重扫：排队行上那个右端只是入队时观察到的预期上界，真正要应用的窗口
+    #[cfg(feature = "collab_relay")]
+    let source_guard = crate::relay::landing::read_source(&job.path).await;
     let enqueued_end_sesno = job.end_sesno;
     let mut observed_end_sesno = enqueued_end_sesno;
+    let mut replacement_task = None;
     let result = if let Some(reason) = injected_data_batch_failure(job.dbnum, observed_end_sesno) {
         // 解析前失败：`batch` 留空，后面按「没跑到数据步」记进连败账，水位不推。
         DataBatchTaskResult {
@@ -551,6 +554,7 @@ pub(crate) async fn run_one_batch(
                         match frozen.commit_token_json() {
                             Ok(token) => {
                                 mgr.increment.record_frozen_source(job.dbnum, true, token.clone());
+                                job.frozen_source_token = Some(token.clone());
                                 update_active_frozen_source_token(Some(token));
                             }
                             Err(error) => {
@@ -624,7 +628,8 @@ pub(crate) async fn run_one_batch(
                     } else {
                         "data_parse"
                     });
-                    execute_frozen_batch(
+                    let pinned = cand.frozen.clone();
+                    let mut result = execute_frozen_batch(
                         TaskEnv::process(),
                         mgr,
                         registry,
@@ -633,7 +638,22 @@ pub(crate) async fn run_one_batch(
                         &progress,
                         &mut warnings,
                     )
-                    .await
+                    .await;
+                    // 外部程序也能替换自有库。仅在本轮未成功且冻结文件确已换代时排接替任务。
+                    if matches!(result.status, ManualUpdateStatus::Failed | ManualUpdateStatus::Partial)
+                        && let Some(source) = pinned
+                        && let Err(error) = source.verify_path_identity()
+                    {
+                        match schedule_frozen_source_replacement(&mgr.increment, &job, &error).await {
+                            Ok(Some((task, message))) => {
+                                replacement_task = Some(task);
+                                result.warnings.push(message);
+                            }
+                            Ok(None) => {}
+                            Err(e) => result.warnings.push(format!("冻结源接替失败，保留原失败记录：{e:#}")),
+                        }
+                    }
+                    result
                 }
                 Err(error) => {
                     let replacement = schedule_frozen_source_replacement(
@@ -658,7 +678,10 @@ pub(crate) async fn run_one_batch(
                     );
                     warnings.push(format!("冻结批次重扫失败: {error:#}"));
                     match replacement {
-                        Ok(Some(message)) => warnings.push(message),
+                        Ok(Some((task, message))) => {
+                            replacement_task = Some(task);
+                            warnings.push(message);
+                        }
                         Ok(None) => {}
                         Err(replace_error) => warnings.push(format!(
                             "冻结源替代轮次建立失败，保留原轮次等待重试: {replace_error:#}"
@@ -685,7 +708,10 @@ pub(crate) async fn run_one_batch(
         .await
     };
 
+    #[cfg(feature = "collab_relay")]
+    drop(source_guard);
     let state = match result.status {
+        _ if replacement_task.is_some() => TaskState::Yielded,
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
         ManualUpdateStatus::Partial => TaskState::Partial,
         ManualUpdateStatus::Failed => TaskState::Failed,
@@ -787,7 +813,11 @@ pub(crate) async fn run_one_batch(
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
-    let result_json = serde_json::to_value(&result).unwrap_or_default();
+    let mut result_json = serde_json::to_value(&result).unwrap_or_default();
+    if let Some(next) = replacement_task {
+        println!("[增量] 冻结源已替换 dbnum={} task={task_id} 后继任务={next}", job.dbnum);
+        result_json["replacement_task_id"] = serde_json::json!(next);
+    }
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
     crate::runtime_exec::increment_host::rebuild::task_ended(job.dbnum, &task_id, None);
     mgr.increment.finish(job.dbnum);

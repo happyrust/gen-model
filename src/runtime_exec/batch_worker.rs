@@ -3764,15 +3764,19 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
     })
 }
 
-/// Replace only a previously frozen round. A first capture failure has no
-/// candidate is retired and a full-file reinitialization is queued behind the
+/// 仅同库、同类型、不同文件身份且已能重新冻结时才接替。接替任务在旧任务结束后派发。
 pub(crate) async fn schedule_frozen_source_replacement(
     increment: &IncrementHost,
     job: &FrozenBatch,
     cause: &anyhow::Error,
-) -> anyhow::Result<Option<String>> {
-    if job.frozen_source_token.is_none() {
+) -> anyhow::Result<Option<(String, String)>> {
+    let Some(token) = job.frozen_source_token.as_deref() else {
         return Ok(None);
+    };
+    let previous = aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)?;
+    check_frozen_identity(job, previous.dbnum() as u32, previous.db_type())?;
+    if !previous.matches_path(&job.path) {
+        anyhow::bail!("冻结令牌路径不属于本任务");
     }
     let replacement = aios_e3d_record::frozen_source::FrozenSource::capture(&job.path)
         .map_err(|error| {
@@ -3782,6 +3786,10 @@ pub(crate) async fn schedule_frozen_source_replacement(
             )
         })?;
     check_frozen_identity(job, replacement.dbnum() as u32, replacement.db_type())?;
+    if previous.verify_path_identity().is_ok() {
+        return Ok(None);
+    }
+    replacement.reopen_verified()?;
     let replacement_end = replacement.target_sesno() as i32;
     println!(
         "dbnum={} 旧冻结源不可读（{cause:#}），当前文件已形成新世代 sesno={replacement_end}，改排完整重建",
@@ -3816,10 +3824,10 @@ pub(crate) async fn schedule_frozen_source_replacement(
         catalogue_stamps: std::collections::BTreeMap::new(),
     };
     let outcome = increment.enqueue_replacement(&found, replacement.commit_token_json()?);
-    Ok(Some(format!(
+    Ok(Some((outcome.info.task_id.clone(), format!(
         "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {}）",
         job.dbnum, replacement_end, outcome.info.task_id
-    )))
+    ))))
 }
 
 #[cfg(test)]

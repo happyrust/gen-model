@@ -566,6 +566,21 @@ fn unchanged_window_carries_unsettled_generation_into_regen() {
 }
 
 #[test]
+fn old_unsettled_roots_are_cleaned_once_and_only_surviving_roots_are_retried() {
+    let roots = [1, 8].map(|id| root(id, "BRAN", GenerationRootKind::DeliveryUnit));
+    let old = [persisted(1, "BRAN"), persisted(2, "BRAN")];
+    let mut plan = plan_window_roots(&roots, &old, &impact(&[]));
+    let unsettled = [1, 2, 7].into_iter().map(r).collect();
+    for _ in 0..2 {
+        carry_unsettled_generation(&unsettled, &roots, &mut plan);
+    }
+    assert_eq!(plan.delete.iter().map(|item| item.refno).collect::<Vec<_>>(), vec![r(2), r(7)]);
+    assert_eq!(plan.regen.iter().filter(|item| item.root == r(1)).count(), 1);
+    assert!(plan.regen.iter().all(|item| item.root != r(2) && item.root != r(7)));
+    assert!(!plan.advance.contains(&r(1)));
+}
+
+#[test]
 fn transform_units_are_a_regen_subset_carrying_their_anchors() {
     use crate::model_domain::rigid_motion::TransformAnchor;
     let plan = WindowRootPlan {

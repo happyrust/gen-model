@@ -590,9 +590,13 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
     let swap_path = path.clone();
     let swap_incoming = incoming.clone();
     let swap_now = context.clock.now_utc();
-    let swapped =
-        tokio::task::spawn_blocking(move || swap_in_place(&swap_path, &swap_incoming, backup_keep, swap_now))
-            .await;
+    let swap_guard = super::landing::begin_swap(&path).await;
+    let swapped = tokio::task::spawn_blocking(move || {
+        // 取消外层 future 不能让仍在执行的文件替换提前释放写锁。
+        let _guard = swap_guard;
+        swap_in_place(&swap_path, &swap_incoming, backup_keep, swap_now)
+    })
+    .await;
     match swapped {
         Ok(Ok(backup)) => {
             if let Some(backup) = backup {
@@ -1114,7 +1118,8 @@ pub(crate) fn plan_reconcile(
     roots: &[(String, PathBuf)],
     local: &BTreeMap<String, LocalCopy>,
 ) -> Vec<InboxItem> {
-    let msg_id = format!("{}{}:{}", MANIFEST_MSG_PREFIX, manifest.location, manifest.generated_at);
+    // 同一个时钟刻度可以生成多份清单。区分升版和同会话修复，重复投递仍然幂等。
+    let manifest_id = format!("{}{}:{}", MANIFEST_MSG_PREFIX, manifest.location, manifest.generated_at);
     let mut items = Vec::new();
     for entry in &manifest.owned {
         if own_dbs.contains(&entry.dbnum) {
@@ -1148,7 +1153,7 @@ pub(crate) fn plan_reconcile(
             }
         };
         items.push(InboxItem {
-            msg_id: msg_id.clone(),
+            msg_id: format!("{manifest_id}:{}:{}", entry.sesno, entry.hash.trim().to_ascii_lowercase()),
             location: manifest.location.clone(),
             file_name: entry.file_name.clone(),
             dbnum: Some(entry.dbnum),

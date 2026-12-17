@@ -677,3 +677,31 @@ async fn activation_receipt_tracks_disk_and_runtime_with_a_frozen_clock() {
     site.relay.stop().await.unwrap();
     assert_eq!(site.relay.status().await.running_generation, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_session_reaches_peer_without_element_broadcast_or_clock_advance() {
+    let env = ClusterEnv::new(DateTime::from_timestamp(1_750_009_000, 0).unwrap());
+    let a = TestSite::new(&env, "site-a", "site-a", vec![6000], 9101);
+    let b = TestSite::new(&env, "site-b", "site-b", vec![], 9102);
+    let src = a.db_path("scb6000_0001");
+    let dst = b.db_path("scb6000_0001");
+    write_synthetic_e3d_db(&src, 6000, 7);
+    std::fs::copy(&src, &dst).unwrap();
+    a.configure_and_activate("scb-empty").await;
+    b.configure_and_activate("scb-empty").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    wait_until(Duration::from_secs(3), "基线清单送达", || async {
+        a.relay.status().await.manifest.is_some_and(|m| m.last_published_at.is_some())
+            && b.relay.peers().await.total > 0
+    }).await;
+    e3d_io::write::write_empty_session(&src, &SessionRequest { user: "e2e", comment: "empty", clock: None }).unwrap();
+    wait_until(Duration::from_secs(5), "空差异也要立即推清单", || async {
+        latest_sesno(&dst) == Some(8)
+    }).await;
+    assert_eq!(sha256_of(&src), sha256_of(&dst));
+    assert!(!a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "published"));
+    assert!(a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "publish_skipped"));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
