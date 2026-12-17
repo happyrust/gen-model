@@ -735,6 +735,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     initJob.value = null;
     initDismissed.value = false;
     selected.value = new Set();
+    allowDegraded.value = false;
     list.value = [];
     loaded.value = false;
   }

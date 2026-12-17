@@ -24,7 +24,7 @@ function roomLabel(room: GuideRoom) {
   return label(room.room_num) + ' (' + label(room.refno) + ')';
 }
 
-export function deploymentReport(flow: ReturnType<typeof useDeploymentStore>, now = new Date()): string {
+export function deploymentReport(flow: ReturnType<typeof useDeploymentStore> & { confirmed?: boolean }, now = new Date()): string {
   const { project, draft, panels, quality, preview, receipt } = flow;
   const confirmed = flow.confirmed && flow.opened && receipt.state === 'ready' && receipt.loaded > 0 &&
     !flow.issue && !flow.busy && !flow.loading && !!preview;

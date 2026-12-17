@@ -92,7 +92,7 @@ it('只提交所选未生成的设计库，取消确认不写入', async () => {
   expect(flow.draft.jobId).toBe('42');
   expect(flow.step).toBe(5);
 });
-it('打开预览不改变房间总数，轮询不重置确认，换房间后重新确认', async () => {
+it('打开预览不改变房间总数，轮询保留回执，换房间后清空回执', async () => {
   const { flow, status } = await setup();
   const replace = vi.fn();
   const tab = { location: { replace }, document: document.implementation.createHTMLDocument(''), opener: window };
@@ -106,14 +106,14 @@ it('打开预览不改变房间总数，轮询不重置确认，换房间后重�
   expect(Object.fromEntries(url.searchParams)).toEqual({ tab: 'room_tree', room: room.refno, show_room_model: '1', dbnums: '7997,8000', guide_id: expect.stringMatching(/^[a-f0-9]{32}$/) });
   expect(flow.opened).toBe(false);
   expect(flow.roomRows).toHaveLength(2);
-  flow.confirmed = true;
+  flow.receipt = { state: 'ready', loaded: 1, total: 1 };
   status.acceptSnapshot(snap());
   await flushPromises();
-  expect(flow.confirmed).toBe(true);
+  expect(flow.opened).toBe(true);
   flow.chosen = small.refno;
   await flushPromises();
   expect(flow.opened).toBe(false);
-  expect(flow.confirmed).toBe(false);
+  expect(flow.receipt.state).toBe('idle');
 });
 it.each([
   { state: 'ok', rooms: [room], owed_dbnums: null },
@@ -147,7 +147,7 @@ it('按站点恢复草稿，不缓存口令和验收结论', async () => {
   expect(readDraft('{invalid')).toEqual(readDraft(null));
 });
 
-it('区分未知、无面板、无匹配及抽查遗漏的库，拦截弹窗后不能完成', async () => {
+it('区分未知、无面板、无匹配及抽查遗漏的库，拦截弹窗后仍可关闭提示', async () => {
   const { flow, ui } = await setup();
   response = { state: 'ok', generation: 'v1', owed_dbnums: [], rooms: [
     small, { ...room, panel_count: 0 }, { ...room, refno: '17384_20', member_counts_by_dbnum: {} },
@@ -162,12 +162,12 @@ it('区分未知、无面板、无匹配及抽查遗漏的库，拦截弹窗后�
   vi.spyOn(window, 'open').mockReturnValue(null);
   flow.openPreview();
   expect(flow.receipt.state).toBe('blocked');
-  flow.confirmed = true;
   flow.finish();
-  expect(ui.curView).toBe('wizard');
+  expect(ui.curView).toBe('rooms');
+  expect(ui.panelGuide).toBe(false);
 });
 
-it('只接受当前预览的非空加载结果，完成后清空选择和任务', async () => {
+it('只接受当前预览的非空加载结果，离开时保留选库进度', async () => {
   const { flow, ui } = await setup();
   flow.draft.jobId = '22';
   flow.go(6);
@@ -188,12 +188,10 @@ it('只接受当前预览的非空加载结果，完成后清空选择和任务'
   port.onmessage({ data: { ...data, id } });
   expect(flow.opened).toBe(true);
   flow.finish();
-  expect(ui.curView).toBe('wizard');
-  flow.confirmed = true;
-  flow.finish();
   await flushPromises();
-  expect(ui.curView).toBe('overview');
-  expect(flow.draft).toEqual(readDraft(null));
+  expect(ui.curView).toBe('rooms');
+  expect(ui.panelGuide).toBe(false);
+  expect(flow.draft.selected).toEqual([7997, 8000]);
 });
 
 it('面板与房间关联独立排查，房号重复时按编号添加未选库并回到原房间，操作不提交任务', async () => {
@@ -243,16 +241,15 @@ it('未就绪面板必须属于登记清单，老版本和未知编号不猜测�
   expect(flow.canReport).toBe(false);
 });
 
-it('重新检查会清空旧回执，刷新缺口，不在旧数据上完成验收', async () => {
+it('重新检查会清空旧回执，刷新缺口，不显示旧数据', async () => {
   const { flow } = await setup();
   flow.go(6);
   await flushPromises();
   flow.receipt = { state: 'ready', loaded: 1, total: 1 };
-  flow.confirmed = true;
   response = { state: 'ok', generation: 'v1', owed_dbnums: [], rooms: [{ ...small, panel_count: 0 }] };
   const refresh = flow.refresh();
   expect(flow.canReport).toBe(false);
-  expect(flow.confirmed).toBe(false);
+  expect(flow.receipt.state).toBe('idle');
   await refresh;
   expect(flow.opened).toBe(false);
   expect(flow.diagnostics.groups.map(g => g.kind)).toEqual(['rules']);

@@ -65,7 +65,7 @@ watch([open, () => flow.loading, () => flow.roomRows, () => flow.repairEvidence]
         <div class="guide-heading">
           <strong>{{ group.title }} · {{ group.rows.length }} 间</strong>
           <button v-if="group.kind === 'rules'" class="btn-sm" :disabled="flow.busy" @click="emit('rules')">检查房间规则</button>
-          <button v-if="group.kind === 'empty'" class="btn-sm" :disabled="flow.busy" @click="flow.go(5)">核对设计库范围</button>
+          <button v-if="group.kind === 'empty'" class="btn-sm" :disabled="flow.busy" @click="flow.showPanel(5)">核对设计库范围</button>
           <button v-if="group.kind === 'geometry'" class="btn-sm" :disabled="flow.busy" @click="logs.focusLog('backend')">查看后端日志</button>
         </div>
         <p>{{ group.kind === 'rules' && depth ? depth : group.hint }}</p>
@@ -83,7 +83,7 @@ watch([open, () => flow.loading, () => flow.roomRows, () => flow.repairEvidence]
           </li>
         </ul>
       </section>
-      <p v-if="all.length">先排查面板，再核对归属。同一间房可能出现在多组。定位房间仅打开房间树，验收时还需单独预览模型。</p>
+      <p v-if="all.length">先排查面板，再核对归属。同一间房可能出现在多组。点「定位房间」可打开房间树，查看三维构件请用「打开 Plant UI 查看模型」。</p>
     </template>
   </details>
 </template>

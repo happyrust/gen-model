@@ -6,6 +6,7 @@ import { defineComponent, h, nextTick } from 'vue';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppTooltip from '../../src/components/common/AppTooltip.vue';
 import CreateSiteModal from '../../src/modals/CreateSiteModal.vue';
+import { defaultHostIp } from '../../src/domain/servers.js';
 import { useFleetStore } from '../../src/stores/fleetStore';
 import { useJobsStore } from '../../src/stores/jobsStore';
 import { useSiteStore } from '../../src/stores/siteStore';
@@ -92,6 +93,8 @@ describe('部署向导中的工程配置与核对', () => {
     await settle();
     expect(el<HTMLInputElement>('site-room-enabled').checked).toBe(true);
     expect(site.view.advanced).toBe(false);
+    expect(el<HTMLSelectElement>('site-loopback').value).toBe('true');
+    expect(el<HTMLInputElement>('site-db-host').value).toBe(defaultHostIp('', null, ''));
     el<HTMLInputElement>('site-db-pass').value = 'private-test-value';
     await site.createAndStartSite();
     expect(site.view.review).toContain('Sample');

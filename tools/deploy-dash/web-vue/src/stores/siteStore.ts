@@ -193,7 +193,9 @@ export const useSiteStore = defineStore('site', () => {
 
   const pageHost = location.host;
   const origin = location.origin;
-  const defIpFor = (base: string): string => defaultHostIp(base, fleet.agentInfo, location.hostname);
+  const defIpFor = (base: string): string => view.guided
+    ? defaultHostIp('', null, '')
+    : defaultHostIp(base, fleet.agentInfo, location.hostname);
   const badTarget = (t: { base: string; raw: string }): boolean => !!t.raw && !t.base && t.raw !== 'local' && t.raw !== 'current';
   const call = (path: string, opts: ApiOptions, base: string, tok?: string): Promise<ApiData> => api(path, opts, { base, token: tok });
 
@@ -321,10 +323,10 @@ export const useSiteStore = defineStore('site', () => {
     for (const s of ((cfg && cfg.services) || [])) svcs[s.name] = s.port;
     writeForm({ e3dRoot: p.e3d_root || '', name: p.name || '', dir: p.dir || '', code: p.code || '' });
     setVersion(p.e3d_version, 'e3d31');
-    writeForm({ mdb: p.mdb || 'ALL', loopback: String(!!(cfg && cfg.listen && cfg.listen.loopback_only)) });
+    writeForm({ mdb: p.mdb || 'ALL', loopback: String(view.guided || !!cfg?.listen?.loopback_only) });
     const db = (cfg && cfg.database) || {};
     const defIp = defIpFor(getSiteTarget().base);
-    writeForm({ dbHost: db.host || defIp, dbUser: db.user || '', dbPass: '' });
+    writeForm({ dbHost: view.guided ? defIp : db.host || defIp, dbUser: db.user || '', dbPass: '' });
     view.placeholders = {
       dbHost: `默认本机 IP（如 ${defIp}）`,
       dbUser: '如 root',
@@ -341,9 +343,9 @@ export const useSiteStore = defineStore('site', () => {
     const d = dIn || {};
     writeForm({ e3dRoot: '', name: '', dir: '', code: '', dbHost: '', dbUser: '' });
     setVersion(d.e3d_version, 'e3d31');
-    writeForm({ mdb: d.mdb || 'ALL', loopback: String(!!d.loopback_only) });
+    writeForm({ mdb: d.mdb || 'ALL', loopback: String(view.guided || !!d.loopback_only) });
     const defIp = defIpFor(getSiteTarget().base);
-    writeForm({ dbHost: defIp !== '127.0.0.1' ? defIp : '', dbPass: '' });
+    writeForm({ dbHost: view.guided || defIp !== '127.0.0.1' ? defIp : '', dbPass: '' });
     view.placeholders = { dbHost: `留空默认本机 IP（如 ${defIp}）`, dbUser: '留空用发布包里的默认', dbPass: '留空用发布包里的默认' };
     const ports = d.ports || {};
     writeForm({ portDb: ports.database || '', portBe: ports.backend || '', portRs: ports.rs_server || '', portFe: ports.frontend || '' });
@@ -439,6 +441,10 @@ export const useSiteStore = defineStore('site', () => {
   const openGuidedSite = () => showSiteModal(true);
 
   async function showSiteModal(guided: boolean): Promise<void> {
+    if (guided && fleet.activeBase) {
+      ui.toast('快速部署仅用于本机，请先回到当前面板。', 'info');
+      return;
+    }
     if (view.createBusy && !siteRun) {
       ui.toast('正在提交站点配置，请等待完成。', 'info');
       return;
@@ -527,7 +533,7 @@ export const useSiteStore = defineStore('site', () => {
   function applySitePreset(mode: 'local' | 'net'): void {
     const defIp = defIpFor(getSiteTarget().base);
     if (mode === 'local') {
-      writeForm({ loopback: 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
+      writeForm({ loopback: view.guided ? 'true' : 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
     } else {
       writeForm({ loopback: 'false' });
       if (!readForm().dbHost.trim()) writeForm({ dbHost: defIp });
@@ -726,7 +732,7 @@ export const useSiteStore = defineStore('site', () => {
       loopback_only: f.loopback === 'true'
     };
     if (fresh) {
-      if (dbHost) svcs.database_host = dbHost;
+      if (dbHost || view.guided) svcs.database_host = dbHost || defIpFor(getSiteTarget().base);
       if (dbUser) svcs.database_user = dbUser;
     } else {
       svcs.database_host = dbHost || defIpFor(getSiteTarget().base);
@@ -808,7 +814,7 @@ export const useSiteStore = defineStore('site', () => {
           'MDB  ' + proj.mdb + '  ·  ' + proj.e3d_version,
           '访问范围  ' + (svcs.loopback_only ? '仅本机' : '全部网卡，请核对访问权限'),
           '服务端口  数据库 ' + svcs.database + '  ·  后端 ' + svcs.backend + '  ·  rs-server ' + svcs.rs_server + '  ·  前端 ' + svcs.frontend,
-          '已启用房间计算，启动后再选择要生成模型的设计库。'
+          '已启用房间计算。初始化完成后，到监控部署面板看房间、选库和打开模型。'
         ].join('\n');
         setMsg('form-msg', '');
         return;

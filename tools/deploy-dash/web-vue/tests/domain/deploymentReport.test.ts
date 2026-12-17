@@ -1,8 +1,7 @@
 import { expect, it } from 'vitest';
 import { deploymentReport } from '../../src/domain/deploymentReport';
-import type { useDeploymentStore } from '../../src/stores/deploymentStore';
 
-type Flow = ReturnType<typeof useDeploymentStore>;
+type Flow = Parameters<typeof deploymentReport>[0];
 const clock = new Date('2026-12-17T02:05:30Z');
 const room = { refno: '234_1', room_num: 'R01', panel_count: 1, name: '' };
 

@@ -212,7 +212,7 @@ it('欠重算时不使用旧复核，跳过无效统计，切换回向导不复�
   expect(flow.repairEvidence?.audit).toContain('待重算');
   expect(sent.some(s => s.path.endsWith('/audit'))).toBe(false);
   expect(flow.issue).toContain('尚未重算');
-  ui.switchView('rooms');
+  ui.switchView('overview');
   await flushPromises();
   expect(flow.repairEvidence).toBeNull();
 });

@@ -78,7 +78,7 @@ function selectAll(e: Event): void {
       <button class="icon-btn" aria-label="关闭" @click="site.closeSiteModal()"><AppIcon name="x" /></button>
     </div>
     <div class="modal-body">
-      <p id="site-modal-desc" class="modal-desc" :class="{ hidden: v.descHidden }">{{ v.guided && !v.review && !v.busy ? '填写服务器上存放各个工程的上级目录，点击「检测目录」，再选择工程和 MDB。工程代号需填写数字。' : v.desc }}</p>
+      <p id="site-modal-desc" class="modal-desc" :class="{ hidden: v.descHidden }">{{ v.guided && !v.review && !v.busy ? '填写本机存放工程的上级目录，点「检测目录」。版本影响工程读取，MDB 决定可用的数据库集合，工程代号请填数字。' : v.desc }}</p>
       <div v-if="v.guided && v.review && !v.busy" class="site-review" role="status">{{ v.review }}</div>
       <div class="preset-row" :class="{ hidden: v.guided }">
         <button id="preset-local" type="button" class="btn-sm" @click="site.applySitePreset('local')">默认站点 · 本机 IP · 8009 / 8022 / 9098 / 3100</button>
@@ -115,6 +115,7 @@ function selectAll(e: Event): void {
         </div>
         <div id="site-mdb-msg" :class="v.mdbMsgCls" role="status">{{ v.mdbMsgText }}</div>
         <button v-if="v.guided" type="button" class="guided-advanced" :aria-expanded="v.advanced" @click="v.advanced = !v.advanced">{{ v.advanced ? '收起' : '展开' }}高级设置 · 网络、数据库及端口</button>
+        <p v-if="v.guided" class="guided-help">默认仅本机访问。后端和 rs-server 需要连接数据库。先核对数据库地址、端口和账号，再检查各服务端口是否重复或被占用。切换到全部网卡会扩大访问范围。</p>
         <label for="site-loopback">访问范围</label>
         <div class="select-wrap"><select id="site-loopback" ref="loopbackEl"><option value="true">只有本机（127.0.0.1）</option><option value="false">全部网卡（0.0.0.0，局域网和公网）</option></select></div>
         <label for="site-db-host">数据库 IP</label><input id="site-db-host" ref="dbHostEl" type="text" :placeholder="v.placeholders.dbHost">
@@ -127,6 +128,7 @@ function selectAll(e: Event): void {
           <input id="site-port-rs" ref="portRsEl" type="number" min="1" max="65535" aria-label="rs-server 端口" data-tip="rs-server 端口" placeholder="rs 9098">
           <input id="site-port-fe" ref="portFeEl" type="number" min="1" max="65535" aria-label="前端端口" data-tip="前端端口" placeholder="前端 3100">
         </div>
+        <div v-if="v.guided" class="guided-help">从左到右依次是数据库、模型后端、rs-server（Plant UI）、前端（plant3d-web）。更改端口后请从面板重新打开网页。</div>
         <label id="site-room-wrap" class="check" :aria-disabled="v.roomOff ? 'true' : undefined" :data-tip="v.roomTip || undefined"><input id="site-room-enabled" ref="roomEl" v-checked-attr="true" type="checkbox"><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
       </div>
       <div id="site-gate" class="cfg-alert site-gate" :class="{ hidden: v.gateHidden }" role="status">

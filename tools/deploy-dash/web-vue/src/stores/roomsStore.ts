@@ -263,6 +263,13 @@ export const useRoomsStore = defineStore('rooms', () => {
 
   /** 切换服务器：这一页的状态全部清掉（留着的旧清单、按库筛选、只看无构件、自动重读的记号），搜索词和排序留着 */
   function resetForTarget(): void {
+    configRooms.value = null;
+    ruleConfigEpoch = null;
+    for (const prefix of ['rm', 'cfg'] as const) {
+      const seq = panels[prefix].fill.seq + 1;
+      panels[prefix] = newPanel();
+      panels[prefix].fill.seq = seq;
+    }
     st.list = null;
     st.last = null;
     st.loading = false;
@@ -323,7 +330,7 @@ export const useRoomsStore = defineStore('rooms', () => {
     const read = readers[prefix];
     return read ? read() : { on: true, kw: '', noun: '', depth: '', extract: '', rule: '' };
   };
-  let ruleConfigLoading = false;
+  let ruleConfigEpoch: number | null = null;
   // 两套面板共用一个「正在预览」和一个「正在保存」：一边在做时另一边点了不重复发
   let previewingAny = false;
   let savingAny = false;
@@ -375,15 +382,16 @@ export const useRoomsStore = defineStore('rooms', () => {
 
   /** 房间页自己读一遍规则配置（房间清单页已有自己的错误提示，这里读不到不说） */
   async function loadRuleConfig(): Promise<void> {
-    if (ruleConfigLoading) return;
-    ruleConfigLoading = true;
+    const epoch = fleet.epoch;
+    if (ruleConfigEpoch === epoch) return;
+    ruleConfigEpoch = epoch;
     try {
       await guarded(async () => {
         const res = await api('/v1/config');
         if (res && res.rooms) takeConfigRooms(res.rooms);
       }, keepAsIs);
     } finally {
-      ruleConfigLoading = false;
+      if (ruleConfigEpoch === epoch) ruleConfigEpoch = null;
     }
   }
 

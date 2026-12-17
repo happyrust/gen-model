@@ -24,7 +24,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
   const db = useDbnumsStore();
   const rooms = useRoomsStore();
   const st = computed(() => status.lastStatus);
-  const active = computed(() => ui.curView === 'wizard');
+  const active = computed(() => ui.curView === 'wizard' || ui.panelGuide);
   const first = computed(() => st.value?.stack?.first_run === true);
   const connected = computed(() => !!st.value && !!status.ctx && !status.ctx.down);
   const project = computed(() => st.value?.project);
@@ -64,7 +64,6 @@ export const useDeploymentStore = defineStore('deployment', () => {
   const receipt = ref(idleReceipt());
   const opened = computed(() => receipt.value.state === 'ready');
   let cancelPreview: (() => void) | undefined;
-  const confirmed = ref(false);
   const loading = ref(false);
   const message = ref('');
   const services = computed<ApiData[]>(() => (st.value?.services || []).filter((s: ApiData) =>
@@ -87,11 +86,13 @@ export const useDeploymentStore = defineStore('deployment', () => {
     const r = rooms.peek();
     return { loading: r.loading, last: r.last, list: r.list };
   });
-  const roomRows = computed<GuideRoom[]>(() => {
+  const currentRooms = computed<GuideRoom[] | null>(() => {
     const { loading, last, list } = roomState.value;
-    if (loading || last?.state !== 'ok' || !list || roomsStale(list.generation, st.value?.backend?.room_generation)) return [];
+    if (loading || last?.state !== 'ok' || !list || roomsStale(list.generation, st.value?.backend?.room_generation)) return null;
     return list.rows;
   });
+  const roomRows = computed(() => currentRooms.value ?? []);
+  const roomCount = computed(() => currentRooms.value?.length ?? null);
   const roomIssue = computed(() => {
     const b = st.value?.backend;
     const r = roomState.value;
@@ -103,7 +104,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
     if (roomsStale(r.list.generation, b.room_generation)) return '房间清单已过期，请重新读取。';
     if (!roomRows.value.length) return '没有识别到房间，请核对工程、MDB 和房间规则。';
     if (!roomRows.value.some(r => r.panel_count)) return '未找到房间面板，请检查面板层级。';
-    return db.gateText;
+    return '';
   });
 
   const relatedJob = computed(() => !!draft.value.jobId && draft.value.jobId === String(db.initJob?.id));
@@ -173,7 +174,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
     const scope = [...new Set([...selected.value, ...ids])];
     if (!ids.length || scope.length === selected.value.length) return;
     if (scope.length > MAX_DBNUMS || ids.some(id => !db.design.some(d => d.dbnum === id))) {
-      message.value = '关联库不在设计库清单内或超出单次上限，请返回第 5 步核对。';
+      message.value = '关联库不在设计库清单内或超出单次上限，请返回设计库页核对。';
       return;
     }
     chosen.value = row.refno;
@@ -185,7 +186,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
     if (missing.value.length) return '请先完成所选库的模型生成。';
     const list = roomState.value.list;
     if (!Array.isArray(list?.owed) || !list.owed.every((n: number) => Number.isSafeInteger(n) && n > 0))
-      return '暂时无法确认房间归属是否已重算。请重新检查，确认后再验收。';
+      return '暂时无法确认房间归属是否已重算。请重新检查后再按房间打开模型。';
     if (list.owed.some((n: number) => selected.value.includes(n))) return '所选库的房间归属尚未重算，请完成重算并刷新。';
     if (!preview.value && quality.value.unknown.length) return list.countsReason || '部分房间统计未知，请重新检查分库构件统计或核对后端与代理版本。';
     if (!preview.value) return '没有同时包含面板和所选库构件的房间，请检查房间归属或返回更换设计库。';
@@ -193,9 +194,10 @@ export const useDeploymentStore = defineStore('deployment', () => {
     return links.plantUi ? '' : links.why || 'Plant UI 地址不可用，请检查服务。';
   });
   const issue = computed(() => {
+    if (fleet.activeBase) return '已切换到其他服务器。请回到本机面板再开始。';
     if (!connected.value || !key.value) return '等候服务器状态，请检查登录和连接。';
     if (step.value <= 2) return '';
-    return serviceIssue.value || (step.value >= 4 && roomIssue.value) ||
+    return serviceIssue.value || (step.value === 5 ? (missing.value.length ? db.gateText : '') : step.value >= 4 && roomIssue.value) ||
       (step.value >= 5 && scopeIssue.value) || (step.value === 6 && previewIssue.value) || '';
   });
 
@@ -214,7 +216,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
   }
   const memberIssue = computed(() => {
     if (step.value !== 6) return '';
-    if (scopeIssue.value || missing.value.length) return '请先在第 5 步核对所选库及模型生成进度。';
+    if (scopeIssue.value || missing.value.length) return '请先在设计库页核对所选库及模型生成进度。';
     const owed = roomState.value.list?.owed;
     if (!Array.isArray(owed) || !owed.every(id => Number.isSafeInteger(id) && id > 0)) return '归属重算状态未知，请刷新清单后复核。';
     if (owed.some(id => selected.value.includes(id))) return '所选库还有房间归属待重算，完成后请复查。';
@@ -313,7 +315,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
           if (ticket !== revision) return;
           await db.loadDbnums();
         }
-        if (ticket === revision) await rooms.loadRooms(true, readConfig);
+        if (ticket === revision) await rooms.loadRooms(true, readConfig && !rooms.configRooms);
       }
     } catch (e) {
       if (ticket === revision && !isStale(e)) configIssue.value = '读取启动配置失败，请检查权限后重试。';
@@ -324,12 +326,14 @@ export const useDeploymentStore = defineStore('deployment', () => {
 
   function go(n: number) {
     if (n < 1 || n > 6 || n > step.value + 1 || (n > step.value && (issue.value || busy.value || loading.value))) return;
-    if (n === 6 && missing.value.length) return;
+    if (!active.value || fleet.activeBase || (n === 6 && missing.value.length)) return;
     if (n === 3 && (first.value || draft.value.newSite)) return;
+    if (n === 4 || n === 5 || n === 6) { showPanel(n); return; }
+    if (ui.panelGuide) return;
     draft.value.step = n;
   }
   async function startServices() {
-    if (busy.value || serviceIssue.value === '' || first.value || !connected.value) return;
+    if (fleet.activeBase || busy.value || serviceIssue.value === '' || first.value || !connected.value) return;
     const ep = fleet.epoch;
     working.value = true;
     try {
@@ -339,7 +343,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
     } finally { working.value = false; }
   }
   async function generate() {
-    if (busy.value || issue.value || step.value !== 5 || !missing.value.length) return;
+    if (!active.value || busy.value || issue.value || step.value !== 5 || !missing.value.length) return;
     const scope = [...missing.value];
     const ep = fleet.epoch;
     const id = key.value;
@@ -359,7 +363,6 @@ export const useDeploymentStore = defineStore('deployment', () => {
     cancelPreview?.();
     cancelPreview = undefined;
     receipt.value = idleReceipt();
-    confirmed.value = false;
   }
   const previewUrl = computed(() => preview.value ? rooms.roomLink(preview.value.room.refno, preview.value.dbnums) : '');
   function openPreview() {
@@ -367,12 +370,26 @@ export const useDeploymentStore = defineStore('deployment', () => {
     clearPreview();
     cancelPreview = requestPreview(previewUrl.value, result => { receipt.value = result; });
   }
+  const ready = computed(() => !fleet.activeBase && !!key.value && !serviceIssue.value && !status.connView.wrapStale);
+  function enter() {
+    if (ui.panelGuide) return;
+    if (fleet.activeBase) fleet.switchTarget('');
+    ui.switchView('wizard');
+  }
+  function showPanel(n: 4 | 5 | 6) {
+    if (!active.value || fleet.activeBase || !key.value || first.value || (!ui.panelGuide && !ready.value)) return;
+    draft.value.step = n;
+    ui.showPanelGuide(n === 5 ? 'dbnums' : 'rooms');
+  }
   function finish() {
-    if (!active.value || step.value !== 6 || !confirmed.value || !opened.value || issue.value || busy.value || loading.value) return;
     clearPreview();
-    draft.value = readDraft(null);
-    ui.toast('已确认模型和房间总数，部署验收完成', 'ok');
-    ui.switchView('overview');
+    if (ui.panelGuide) {
+      if (ui.curView === 'dbnums') {
+        const current = new Set(db.design.map(d => d.dbnum));
+        db.selected = new Set(selected.value.filter(id => current.has(id)));
+      }
+      ui.panelGuide = false;
+    } else ui.switchView('overview');
   }
 
   function restore() {
@@ -387,6 +404,11 @@ export const useDeploymentStore = defineStore('deployment', () => {
     try { if (key.value) raw = localStorage.getItem(key.value); } catch { /* 存储不可用时仅保留本次会话 */ }
     draft.value = readDraft(raw);
     if (first.value) draft.value.step = Math.min(draft.value.step, 2);
+    if (!first.value && ready.value && step.value <= 3) draft.value.newSite = false;
+    if (startEpoch !== fleet.epoch && !first.value && step.value >= 4) {
+      if (ready.value) showPanel(step.value as 4 | 5 | 6);
+      else draft.value.step = 3;
+    }
     if (startEpoch === fleet.epoch && key.value && !first.value) {
       startEpoch = null;
       draft.value = { ...readDraft(null), step: 3 };
@@ -397,12 +419,16 @@ export const useDeploymentStore = defineStore('deployment', () => {
     startEpoch = fleet.epoch;
     if (key.value && !first.value) restore();
   });
-  watch([active, key, () => fleet.epoch], () => {
-    if (active.value) restore();
-    else revision++;
+  watch([active, key, () => fleet.epoch], ([on, current, ep], old) => {
+    if (on && (fleet.activeBase || (ui.panelGuide && old[0] && (old[1] !== current || old[2] !== ep)))) {
+      ui.switchView('overview');
+      return;
+    }
+    if (on) restore();
+    else { revision++; loading.value = false; }
   }, { immediate: true });
   watch([step, active, key, () => fleet.epoch], () => {
-    if (active.value && key.value) void refresh();
+    if (active.value && !fleet.activeBase && key.value) void refresh();
   }, { immediate: true });
   watch(draft, value => {
     if (!key.value) return;
@@ -447,8 +473,8 @@ export const useDeploymentStore = defineStore('deployment', () => {
   onScopeDispose(() => { revision++; cancelSync(); clearPreview(); });
   watch(() => [st.value?.backend?.room_generation, st.value?.backend?.room_status, roomBusy(st.value?.backend), st.value?.backend?.room_owed_dbnums, db.initActive].join('|'),
     () => { if (active.value && key.value && step.value >= 4 && !loading.value && !db.initActive && !roomBusy(st.value?.backend)) void refresh(); });
-  return { draft, step, first, connected, project, services, essential, busy, configIssue, issue, loading, message,
-    serviceIssue, roomRows, picked, missing, tasks, inQueue, relatedJob, previews, preview, chosen, opened, confirmed,
+  return { active, enter, ready, showPanel, draft, step, first, connected, project, services, essential, busy, configIssue, issue, loading, message,
+    serviceIssue, roomRows, roomCount, picked, missing, tasks, inQueue, relatedJob, previews, preview, chosen, opened,
     repairEvidence, repairLoading, repairComparison, inspectRepairs, recheckRepairs, libraryCoverage, resourceNotice,
     diagnostics, canReport, includeLinked, checks, recommendation, chooseScope, waitingCatalog, quality, panels, coverage, receipt, refresh, go, generate, startServices, openPreview, finish };
 });

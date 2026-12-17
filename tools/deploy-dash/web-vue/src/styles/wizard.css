@@ -27,7 +27,7 @@
 .guide fieldset { border:0; border-top:1px solid var(--line); padding:12px 0; margin:24px 0 0 }
 .guide legend { padding-right:12px; font-weight:600 }
 .guide label { cursor:pointer }
-.guide fieldset label, .guide-confirm { display:block; padding:8px 0 }
+.guide fieldset label { display:block; padding:8px 0 }
 .guide-svc { padding:8px 0; border-bottom:1px solid var(--line) }
 .guide-summary { justify-content:flex-start; gap:12px 28px; padding:14px 18px; background:var(--soft); margin:0 0 20px; border-radius:var(--radius) }
 .guide-summary b { font-size:18px; margin-left:5px; font-variant-numeric:tabular-nums }
@@ -80,3 +80,25 @@
 .guided-site:not(.show-advanced) > .guided-advanced ~ *,
 .guided-site > #site-room-wrap { display: none; }
 .site-review { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 2; font-variant-numeric: tabular-nums; }
+
+.guided-help { grid-column:1/-1; margin:2px 0; line-height:1.65; color:var(--ink2) }
+.panel-guide { padding:16px 20px; max-width:none; border-color:var(--accent-line) }
+.panel-guide .guide-heading { margin-bottom:8px }
+.panel-guide .guide-heading > strong { color:var(--accent-text); font-size:16px }
+.panel-guide .guide-summary { margin:0; padding:8px 12px; gap:6px 18px }
+.panel-guide p { margin:7px 0 }
+.panel-guide .guide-actions { align-items:center }
+.panel-guide #guide-room { min-width:0; flex:1 1 300px; margin:0 }
+.panel-guide .guide-quality { margin:8px 0 }
+.panel-guide .guide-quality summary,.guide-network summary { padding:6px 0 }
+.guide-network { margin-top:8px; border-top:1px solid var(--line); font-size:13px }
+.guide-network code { display:block; padding:9px; overflow-wrap:anywhere; background:var(--soft) }
+.guide-port { display:grid; grid-template-columns:180px minmax(0,1fr) auto; gap:12px; align-items:center; border-top:1px solid var(--line); padding:8px 0 }
+.guide-port small { font-weight:400; margin-left:4px }
+.guide-shortcuts { display:flex; flex-wrap:wrap; align-items:center; gap:6px 16px; padding-top:8px; border-top:1px solid var(--line); color:var(--ink2); font-size:12px }
+@container (max-width:740px) {
+  .guide-port { grid-template-columns:1fr auto; gap:6px }
+  .guide-port > span { grid-row:2; grid-column:1/-1 }
+  .panel-guide .guide-heading > .guide-actions { order:3; width:100% }
+  .panel-guide button { white-space:normal; height:auto; min-height:32px }
+}
