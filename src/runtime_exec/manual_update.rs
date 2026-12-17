@@ -2813,6 +2813,19 @@ impl<'a> ManualUpdateService<'a> {
 
         {
             let _activation = self.increment.epoch_activation_guard();
+            // 纯模型补算不占数据阶段计数。合到真实数据行时由队列保留原轮次。
+            let (to_enqueue, models): (Vec<_>, Vec<_>) = to_enqueue.into_iter()
+                .partition(|found| found.intent != BatchIntent::ModelOnly);
+            for found in models {
+                let _ = self.increment.enqueue(&found, false);
+                if crate::options::model_incremental() {
+                    let _ = self.increment.mark_startup_room(found.dbnum);
+                }
+            }
+            if to_enqueue.is_empty() {
+                self.increment.wake();
+                return Ok(targets);
+            }
             let active_rows = self.increment.snapshot();
             let has_running = active_rows.iter().any(|row| row.state == "running");
             if has_running {

@@ -625,6 +625,32 @@ impl Service {
     }
 
     /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn assert_deferred_model(&mut self, dbnum: u32, end: u32, base: u32) {
+        let start = Instant::now();
+        loop {
+            self.assert_alive("模型关闭重启");
+            let health = self.get("health").expect("读取健康状态");
+            let init = &health["initialization"];
+            assert_eq!(health["model_incremental"], false);
+            assert_ne!(init["model_ready"], true);
+            assert!(init["startup_data_wait_degraded"].is_null());
+            if init["data_ready"] == true && init["startup_reconcile_pending"] != true
+                && init["deferred_model_dbnums"].as_array().is_some_and(|v| v.iter().any(|x| *x == dbnum))
+            {
+                let row = self.dbnum_row(dbnum).unwrap();
+                assert_eq!(row["applied_sesno"], end);
+                assert_eq!(row["file_latest_sesno"], end);
+                assert_eq!(row["model_sesno"], base);
+                let logs = read_service_logs(&self.stdout_path);
+                assert!(!logs.contains("等待含房设计库落库超过上限"));
+                eprintln!("  [关闭模型] 数据已就绪，模型仍在 {base}，耗时 {:?}", start.elapsed());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "关闭模型启动受阻: {init}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     pub fn wait_queued_rollback(&mut self, dbnum: u32, back: u32) -> String {
         let start = Instant::now();
         loop {

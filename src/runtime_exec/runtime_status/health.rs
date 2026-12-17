@@ -524,6 +524,16 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
             "operations": {"status": "degraded", "reason": "mirror unavailable"},
         })
     };
+    let mut initialization_status = json!(increment.initialization_snapshot());
+    let mut deferred = Vec::new();
+    if !crate::options::model_incremental() {
+        deferred = increment.snapshot().into_iter()
+            .filter(|row| row.intent == "model_only" && row.state != "running")
+            .map(|row| row.dbnum).collect();
+        deferred.sort_unstable();
+        deferred.dedup();
+    }
+    initialization_status["deferred_model_dbnums"] = json!(deferred);
     json!({
         "status": if store_reachable {
             health_status(&degraded_sections, &blocking_conditions)
@@ -560,7 +570,7 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
         "model_incremental": crate::options::model_incremental(),
         "room_membership": crate::options::room_membership(),
         "auto_work_armed": increment.is_auto_work_armed(),
-        "initialization": increment.initialization_snapshot(),
+        "initialization": initialization_status,
         "worker_alive": worker_alive,
         "worker_idle_secs": worker_idle_secs,
         "active_dependency": increment.tasks().active_dependency_snapshot(),

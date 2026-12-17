@@ -167,6 +167,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   "initialization": {
     "status": "running", "epoch_id": 7, "current_phase": "catalogue",
     "data_ready": false, "model_ready": false, "model_in_flight": false,
+    "deferred_model_dbnums": [],
     "room_bootstrap": {
       "status":"initializing","dbnums_total":28,"dbnums_done":4,
       "roots_total":932,"roots_ready":601,"roots_failed":0,
@@ -231,6 +232,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
       开关关着、读透形态时没有判定，不记。只在进程内，重启清空。
 - `initialization`：ADR-025 的当前 epoch、严格数据阶段、数据/模型门、逐阶段计数、
   blocker 与被项目优先级遮蔽的 DICT/CATA。`data_ready=false` 时模型写保持待处理。
+- `initialization.deferred_model_dbnums` 在模型许可关闭时列出等待补算的独立模型任务所属库号。数据已就绪时列表仍可能非空。许可打开后，模型和房间是否就绪以对应状态为准。
 - `initialization.room_bootstrap`：算得了房间的进程（`room_membership=true`；2026-10-23 起不再是开关）的 kv-mem 冷启动屏障，状态为
   `idle|initializing|ready|partial|blocked`。只有 `ready` 才允许 `model_ready=true`；
   进度覆盖 MDB 全部可读 DESI，不受 `watch_dbnums` 限制。
