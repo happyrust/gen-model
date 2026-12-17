@@ -165,6 +165,30 @@ pub(crate) async fn note_equip_floor_miss(target: &str, noun: &str, reason: &str
     }
 }
 
+fn clear_deleted_floor_misses_sql() -> String {
+    format!(
+        "DELETE {TABLE} WHERE kind = '{EQUIP_FLOOR_MISS}' AND string::starts_with(target, 'pe:') \
+         AND type::thing('pe', string::slice(target, 3)).deleted = true RETURN BEFORE;"
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct RemovedFloorMiss {
+    target: String,
+}
+
+/// 软删后已断开父边，正常的设备和阀门枚举再也不会访问这些目标。
+pub(crate) async fn clear_deleted_floor_misses() -> anyhow::Result<()> {
+    let mut response = SUL_DB.query(clear_deleted_floor_misses_sql()).await?.check()?;
+    let removed: Vec<RemovedFloorMiss> = response.take(0)?;
+    if let Some(set) = known().as_mut() {
+        for row in removed {
+            set.remove(&known_key(EQUIP_FLOOR_MISS, &row.target));
+        }
+    }
+    Ok(())
+}
+
 /// 这台设备 / 阀门这一轮重新挂上了楼板边：销掉它的楼板未挂记录。
 /// 与 [`note_success`] 同一条纪律：先播种，只对**表里确实有行**的目标发 DELETE，
 /// 否则每轮几千台正常设备都要陪跑一条 DELETE。
@@ -326,6 +350,41 @@ mod tests {
         assert!(no_geom.contains("last_error = 'no_child_geometry'"), "{no_geom}");
         assert!(no_floor.contains("last_error = 'no_floor_below'"), "{no_floor}");
         assert_ne!(no_geom, no_floor);
+    }
+
+    #[tokio::test]
+    async fn deleted_floor_misses_require_a_tombstone_and_preserve_other_errors() -> anyhow::Result<()> {
+        let db = surrealdb::engine::any::connect("mem://").await?;
+        db.use_ns("test").use_db("deleted_floor_misses").await?;
+        db.query(
+            "CREATE pe:1_1 SET deleted = true; CREATE pe:1_2 SET deleted = false; \
+             CREATE pe:1_3 SET deleted = true; CREATE pe:1_4 SET noun = 'EQUI';",
+        )
+        .await?
+        .check()?;
+        for (target, noun) in [
+            ("pe:1_1", "EQUI"),
+            ("pe:1_2", "VALV"),
+            ("pe:1_3", "VALV"),
+            ("pe:1_4", "EQUI"),
+            ("pe:1_5", "EQUI"),
+            ("xx:1_1", "EQUI"),
+        ] {
+            db.query(render_equip_floor_miss_upsert(target, noun, "no_floor_below"))
+                .await?.check()?;
+        }
+        db.query(render_upsert(BOOL_POS, "pe:1_1", "g", "bad mesh")).await?.check()?;
+        let mut result = db.query(clear_deleted_floor_misses_sql()).await?.check()?;
+        let rows: Vec<RemovedFloorMiss> = result.take(0)?;
+        let removed: HashSet<_> = rows.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(removed, HashSet::from(["pe:1_1", "pe:1_3"]));
+        let mut again = db.query(clear_deleted_floor_misses_sql()).await?.check()?;
+        assert!(again.take::<Vec<RemovedFloorMiss>>(0)?.is_empty());
+        let mut result = db.query("SELECT kind, target FROM geom_error;").await?.check()?;
+        let rows: Vec<serde_json::Value> = result.take(0)?;
+        assert_eq!(rows.len(), 5);
+        assert!(rows.iter().any(|r| r["kind"] == BOOL_POS && r["target"] == "pe:1_1"));
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
