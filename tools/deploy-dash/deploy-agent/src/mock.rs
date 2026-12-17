@@ -420,6 +420,7 @@ fn mock_recent(failures: &[FailureState], now: SystemTime) -> Vec<proto::DoneRow
     let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| proto::DoneRow {
         dbnum,
         ok: true,
+        data_applied: Some(true),
         intent: intent.into(),
         start_sesno: Some(range.0),
         end_sesno: Some(range.1),

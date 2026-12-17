@@ -3015,6 +3015,10 @@ pub(crate) async fn run_unit_worklist(
         );
     }
 
+    // 只在会积满写批次的大工作单上跟踪。让出所有生成锁后才等写后台。
+    let mut pressure = crate::model::write_behind::GenerationPressure::default();
+    let pace = env.store_mode.is_durable()
+        && batchable.len() + singles.len() >= crate::model::write_behind::GENERATION_BACKLOG;
     if !batchable.is_empty() {
         // 与 durable drain 使用同一个 execution-group 上限。初始化可能一次规划数万根；
         let group_size = crate::options::model_regen_execution_group().max(1);
@@ -3099,6 +3103,7 @@ pub(crate) async fn run_unit_worklist(
             );
 
             // 没有 pending 行要收口了（ADR-072 D5）：成败直接进本任务的单元清单，失败根的
+            let group_start = results.len();
             for task in group {
                 let reported = failures.remove(&task.root_refno);
                 let evidence = if reported.is_some() && !whole_batch_failed {
@@ -3159,10 +3164,16 @@ pub(crate) async fn run_unit_worklist(
             }
             drop(guards);
             drop(locks);
+            if pace && (!batchable.as_slice().is_empty() || !singles.is_empty()) {
+                pressure
+                    .after_group(generated_roots(&results[group_start..]))
+                    .await;
+            }
         }
     }
 
-    for task in singles {
+    let mut singles = singles.into_iter();
+    while let Some(task) = singles.next() {
         let (result, failed) = run_single_unit(
             mgr,
             registry,
@@ -3175,7 +3186,18 @@ pub(crate) async fn run_unit_worklist(
         )
         .await;
         settlement_failed |= failed;
+        if pace && !singles.as_slice().is_empty() {
+            pressure
+                .after_group(generated_roots(std::slice::from_ref(&result)))
+                .await;
+        }
         results.push(result);
+    }
+    if !pressure.waited.is_zero() {
+        println!(
+            "模型生成节流 任务={task_id} 等待写库={}ms",
+            pressure.waited.as_millis()
+        );
     }
     // 回退单元的回执上填「原本判成 transform、执行期回退整根重算」的原因（B6）——完成的 Transform
     if !fallback_reason.is_empty() {

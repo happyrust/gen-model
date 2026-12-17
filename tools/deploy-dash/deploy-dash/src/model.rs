@@ -1044,6 +1044,7 @@ impl RowProgress {
 pub struct DoneRow {
     pub dbnum: u32,
     pub ok: bool,
+    pub data_applied: Option<bool>,
     pub intent: String,
     pub start_sesno: Option<i64>,
     pub end_sesno: Option<i64>,

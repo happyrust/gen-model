@@ -254,7 +254,7 @@ mod tests {
     use aios_e3d_record::ele_data::EleData;
     use crate::e3d_direct::ele_ops::{PersistElementChange, PersistElementState};
     use crate::runtime_exec::table_parity::{
-        apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
+        apply_all, changed_data_tables, fresh_mem_db, init_schema_on, member_epoch, snapshot_data_tables,
     };
     use aios_core::{NamedAttrValue, RefU64, RefU64Vec, RefnoEnum};
 
@@ -494,6 +494,7 @@ mod tests {
         .await
         .expect("first");
         let once = snapshot_data_tables(&db).await.expect("snapshot");
+        let first_epoch = member_epoch(&db).await;
         land_increment_window(
             &db,
             &option,
@@ -505,6 +506,7 @@ mod tests {
         .expect("second");
         let twice = snapshot_data_tables(&db).await.expect("snapshot");
         assert_eq!(twice, once);
+        assert!(member_epoch(&db).await > first_epoch, "同窗重放必须再次作废房间归属缓存");
     }
 
     #[tokio::test]

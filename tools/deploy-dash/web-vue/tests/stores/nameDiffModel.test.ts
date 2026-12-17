@@ -23,6 +23,8 @@ describe('哪些批次能按名称看', () => {
       { dbnum: 8001, ok: true, intent: '初始化', start_sesno: 1, end_sesno: 30 },
       { dbnum: 8002, ok: true, intent: '重新解析', start_sesno: 1, end_sesno: 12 },
       { dbnum: 8003, ok: true, intent: '增量', end_sesno: 9 },
+      { dbnum: 8003, ok: true, intent: '增量', start_sesno: 1, end_sesno: 9 },
+      { dbnum: 8003, ok: true, intent: '增量', start_sesno: 7, end_sesno: 6 },
       { dbnum: 8004, ok: false, intent: '增量', start_sesno: 5, end_sesno: 5 },
       null
     ]);
@@ -98,10 +100,10 @@ describe('标题、摘要、基准', () => {
 });
 
 describe('按类别筛的片', () => {
-  it('「全部」不写行数，其余写这一类的行数；没有结果时都不写', () => {
+  it('「变化及换号」不写行数，其余写这一类的行数；没有结果时都不写', () => {
     const text = (r: NameReport | null) => nameFilterChips(r).map((c) => `${c.filter || 'all'}:${c.label}${c.rows == null ? '' : ' ' + c.rows}`).join(' ');
     expect([text(report), text(null)].join(' | '))
-      .toBe('all:全部 added:新增 1 deleted:删除 1 modified:修改 1 unchanged:未修改 2 | all:全部 added:新增 deleted:删除 modified:修改 unchanged:未修改');
+      .toBe('all:变化及换号 added:新增 1 deleted:删除 1 modified:修改 1 unchanged:未修改 2 | all:变化及换号 added:新增 deleted:删除 modified:修改 unchanged:未修改');
   });
 
   it('类别的叫法和颜色：新增绿、删除红、修改黄、未修改不着色', () => {

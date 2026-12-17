@@ -67,7 +67,7 @@ mod tests {
 
     #[test]
     fn element_batch_rows_carry_the_member_bump_in_the_same_transaction() {
-        let source = include_str!("../store_ops/element_batch.rs");
+        let source = include_str!("element_batch.rs");
         let body = body_of(source, "fn render_items_with_edge_cap(", "\nconst OWNER_EDGE_INSERT_HEAD");
         assert!(!body.contains("render_room_member_epoch_bump()"), "正文不逐块带 bump，由事务级统一追加");
         let tx = body_of(source, "pub fn render_item_transactions_with_limits(", "\nfn render_unbumped_transactions(");

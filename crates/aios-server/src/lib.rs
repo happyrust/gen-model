@@ -728,6 +728,7 @@ async fn serve_with_ready(
             get(handlers::node_diff_summary),
         )
         // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
+        .route("/api/v1/increment-view", get(handlers::increment_view))
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))

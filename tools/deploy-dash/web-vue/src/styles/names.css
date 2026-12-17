@@ -24,3 +24,30 @@
 .qn-more{margin:0;padding:8px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--ink2)}
 .qn-more summary{cursor:pointer}
 .qn-more[open] summary{margin-bottom:8px}
+
+/* 增量筛选 */
+.iv{min-height:0;overflow:auto;padding:14px 16px;font-size:12px;line-height:1.6;color:inherit;}
+.iv-filters,.iv-summary,.iv-pager{display:flex;flex-wrap:wrap;align-items:end;gap:10px 14px;}
+.iv-filters{padding-bottom:10px;border-bottom:1px solid var(--line);}
+.iv-filters label{display:grid;gap:3px;}
+.iv-filters .iv-check{display:flex;align-items:center;min-height:30px;gap:6px;cursor:pointer;}
+.iv input:not([type=checkbox]),.iv select,.iv button{color:inherit;background:var(--raised);border:1px solid var(--line-strong);border-radius:5px;padding:4px 7px;font:inherit;min-height:30px;}
+.iv input[inputmode=numeric]{width:100px;}
+.iv button{cursor:pointer;}
+.iv button:disabled{opacity:.5;cursor:default;}
+.iv .iv-go{background:var(--primary-bg);color:var(--primary-ink);border-color:transparent;padding-inline:18px;}
+.iv p{margin:7px 0;}
+.iv-hint{color:var(--ink2);}
+.iv-summary{margin:14px 0 4px;align-items:center;font-variant-numeric:tabular-nums;}
+.iv-table{overflow:auto;margin-top:12px;max-height:max(260px,calc(100dvh - 452px));}
+.iv table{border-collapse:collapse;width:100%;text-align:left;}
+.iv th,.iv td{padding:7px 9px;border-bottom:1px solid var(--line);vertical-align:top;text-align:left;}
+.iv th{position:sticky;top:0;background:var(--soft);white-space:nowrap;}
+.iv td:first-child{white-space:nowrap;}
+.iv-reasons{white-space:pre-line;}
+.iv td:not(:first-child){overflow-wrap:anywhere;min-width:90px;}
+.iv .added{color:var(--ok-text);}
+.iv .modified{color:var(--accent-text);}
+.iv .deleted,.iv-error{color:var(--bad-text);}
+.iv-warn{color:var(--warn-text);}
+.iv-pager{justify-content:flex-end;align-items:center;margin-left:auto;}

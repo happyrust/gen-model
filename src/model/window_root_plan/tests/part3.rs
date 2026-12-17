@@ -459,3 +459,68 @@ async fn load_durable_model_entries_reads_inst_relate_and_tubi_relate_for_dbnum(
     );
     assert_eq!(tubi_roots, vec![r(10)]);
 }
+
+#[tokio::test]
+async fn durable_model_pages_keep_slot_keys_and_advance_past_unusable_rows() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("window_root_plan")
+        .use_db("paged_recovery")
+        .await
+        .unwrap();
+    db.query(
+        "DEFINE INDEX idx_inst_relate_dbnum ON inst_relate FIELDS dbnum;
+         DEFINE INDEX idx_tubi_relate_dbnum ON tubi_relate FIELDS dbnum;
+         CREATE inst_relate:a SET in = pe:⟨24384_30⟩, dbnum = 8000, anc = [101,102];
+         CREATE inst_relate:b SET in = pe:invalid, dbnum = 8000;
+         CREATE inst_relate:c SET in = pe:⟨24385_40⟩, dbnum = 8001;
+         CREATE inst_relate:d SET in = pe:⟨24384_20⟩, dbnum = 8000;
+         CREATE inst_relate:e SET in = NONE, dbnum = 8000;
+         CREATE inst_relate:f SET in = pe:⟨24384_10⟩, dbnum = 8000, anc = [103];
+         CREATE tubi_relate:[pe:⟨24384_10⟩, 0] SET in = pe:⟨24384_10⟩, dbnum = 8000;
+         CREATE tubi_relate:[pe:⟨24384_10⟩, 1] SET in = pe:⟨24384_10⟩, dbnum = 8000;
+         CREATE tubi_relate:[pe:⟨24384_10⟩, 2] SET in = pe:⟨24384_10⟩, dbnum = 8000;
+         CREATE tubi_relate:[pe:⟨24384_20⟩, 0] SET in = pe:⟨24384_20⟩, dbnum = 8000;
+         CREATE tubi_relate:[pe:⟨24385_30⟩, 0] SET in = pe:⟨24385_30⟩, dbnum = 8001;",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+
+    for page in [1, 2, 3, 4, 5] {
+        let (inst, tubes) = load_durable_model_entries_paged_on(&db, 8000, page).await.unwrap();
+        assert_eq!(inst, [(r(30), vec![101, 102]), (r(20), vec![]), (r(10), vec![103])]);
+        assert_eq!(tubes, [r(10), r(10), r(10), r(20)]);
+    }
+    assert_eq!(
+        load_durable_model_entries_paged_on(&db, 7000, 1).await.unwrap(),
+        (vec![], vec![])
+    );
+    assert!(load_durable_model_entries_paged_on(&db, 8000, 0).await.is_err());
+}
+
+#[tokio::test]
+async fn durable_model_pages_do_not_start_in_compound_index_order() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("window_root_plan")
+        .use_db("compound_recovery")
+        .await
+        .unwrap();
+    // 复合索引会先读到主键较大的行。单行一页时，光检查游标前进仍会静默漏掉前面的行。
+    db.query(
+        "DEFINE INDEX by_generic ON inst_relate FIELDS dbnum, generic;
+         DEFINE INDEX by_generic ON tubi_relate FIELDS dbnum, generic;
+         CREATE inst_relate:a SET in = pe:⟨24384_10⟩, dbnum = 8000, generic = 'Z';
+         CREATE inst_relate:b SET in = pe:⟨24384_20⟩, dbnum = 8000, generic = 'A';
+         CREATE tubi_relate:[pe:⟨24384_10⟩, 0] SET in = pe:⟨24384_10⟩, dbnum = 8000, generic = 'Z';
+         CREATE tubi_relate:[pe:⟨24384_20⟩, 0] SET in = pe:⟨24384_20⟩, dbnum = 8000, generic = 'A';",
+    )
+    .await
+    .unwrap()
+    .check()
+    .unwrap();
+
+    let (inst, tubes) = load_durable_model_entries_paged_on(&db, 8000, 1).await.unwrap();
+    assert_eq!(inst, [(r(10), vec![]), (r(20), vec![])]);
+    assert_eq!(tubes, [r(10), r(20)]);
+}

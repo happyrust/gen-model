@@ -1722,7 +1722,24 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "db-hex"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"]
+        | ["v1", "info"]
+        | ["v1", "status"]
+        | ["v1", "logs"]
+        | ["v1", "logs", _]
+        | ["v1", "notices"]
+        | ["v1", "dbnums"]
+        | ["v1", "db-hex"]
+        | ["v1", "rooms"]
+        | ["v1", "project"]
+        | ["v1", "project", "elements"]
+        | ["v1", "name-diff"]
+        | ["v1", "increment-view"]
+        | ["v1", "config"]
+        | ["v1", "fs", "probe"]
+        | ["v1", "e3d", "projects"]
+        | ["v1", "e3d", "mdbs"]
+        | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1822,7 +1839,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "project"]) => h_project(site).await,
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
-        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
+        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req, false).await,
+        ("GET", ["v1", "increment-view"]) => h_name_diff(site, &req, true).await,
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -3030,6 +3048,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        "increment_view",
         // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
         proto::CAP_RULE_CHECK,
         "config",
@@ -4217,13 +4236,24 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
 /// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
 /// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
 /// 读不到时看 `state` 与 `reason`（后端给了错误码的另带在 `code` 里）。
-async fn h_name_diff(site: &Site, req: &Request) -> Response {
+async fn h_name_diff(site: &Site, req: &Request, increment: bool) -> Response {
     use crate::name_diff;
-    let path = match name_diff::backend_path(|key| req.query(key)) {
+    let path = if increment {
+        name_diff::increment_path(|key| req.query(key))
+    } else {
+        name_diff::backend_path(|key| req.query(key))
+    };
+    let path = match path {
         Ok(path) => path,
         Err(why) => return err(400, code::BAD_REQUEST, why),
     };
     if site.mock {
+        if increment {
+            return json(
+                200,
+                &name_diff::mock_increment(AGENT_VERSION, |key| req.query(key)),
+            );
+        }
         return json(200, &name_diff::mock_view(AGENT_VERSION));
     }
     let unavailable = |state: &str, reason: String, code: String| name_diff::unavailable(AGENT_VERSION, state, reason, code);
@@ -4238,7 +4268,16 @@ async fn h_name_diff(site: &Site, req: &Request) -> Response {
         },
         Ok((404, body)) if project_meta::backend_message(&body).is_none() => json(
             200,
-            &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端".into(), String::new()),
+            &unavailable(
+                project_state::BACKEND_TOO_OLD,
+                if increment {
+                    "后端不支持增量筛选，请先升级模型服务"
+                } else {
+                    "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端"
+                }
+                .into(),
+                String::new(),
+            ),
         ),
         Ok((status, body)) => json(
             200,

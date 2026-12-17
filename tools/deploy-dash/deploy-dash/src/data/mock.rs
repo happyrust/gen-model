@@ -382,6 +382,7 @@ fn mock_recent(failures: &[FailureRow], now: SystemTime) -> Vec<DoneRow> {
     let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| DoneRow {
         dbnum,
         ok: true,
+        data_applied: Some(true),
         intent: intent.into(),
         start_sesno: Some(range.0),
         end_sesno: Some(range.1),

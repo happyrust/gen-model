@@ -21,6 +21,7 @@
 - 2026-12-04 只加（`schema` 仍是 1）：同步记录（中继事件）——能力名 `collab.events.v1`（3.2，每个站点都报）；`GET /v1/collab/events`（6.14，查询参数 `limit`、`kind`、`dbnum`、`peer`、`before`、`after` 原样转发，超时 10 秒，不记审计，应答 `data` 是 `{ events, oldest_id, limit }`）。没有夹具。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-109）：数据管理——新端点 `/v1/db/*`（6.15）；能力名 `db.v1`、`db.write.v1`（3.2）；错误码 `db_write_disabled`（403）；审计动作 `db.query`、`db.write`（第 7 节）；`agent.toml` 多 `db_write`（缺省 `true`）；夹具 `db-info.json`、`db-tables.json`、`db-table.json`、`db-records.json`、`db-count.json`、`db-record.json`、`db-query-request.json`、`db-query.json`、`db-query-parse-error.json`、`db-write-request.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-108）：新端点 `GET /v1/project`、`GET /v1/project/elements`（6.16）；任务种类 `reinit_meta`（5.1）；`caps` 多 `project`（3.2）；队列行的 `pause_release` 多一个取值 `manual_reinit`（人工点名的必备数据重新初始化，增量同步暂停时照样执行）；夹具多两份 `project-meta.json`、`project-elements.json`。
+- 2026-12-16 增加只读 `GET /v1/increment-view` 和能力 `increment_view`（6.20），复用 `NameDiffView` 外层结构，`schema` 仍是 1。
 - 2026-11-27 只加（`schema` 仍是 1）：新端点 `GET /v1/name-diff`（6.17，名称口径：同一个库里名称相同就是同一个构件，网页「增量任务」页的「按名称」一档用）；`caps` 多 `name_diff`（3.2）；夹具多一份 `name-diff.json`。
 - 2026-11-26 只加（`schema` 仍是 1，ADR-110）：状态的 `backend` 多三格可缺省的 `essential_verdict`、`essential_reason`、`essential_counts`（必备数据启动入库的结论，3.3）；队列行的 `pause_release` 多一个取值 `startup`（后端启动那一轮把必备数据库追到文件的最新会话，增量同步暂停时照样出队）。自动升级（6.8）换完文件、起服务以后的检查在 `essential_verdict = loading` 时接着等、`failed` 时不算通过。
 - 2026-12-01 只加（`schema` 仍是 1，元数据规则库迁移）：新增站点作用域端点组 `/v1/meta-rules/*`（及 `/v1/sites/<名字>/meta-rules/*`），代理转发至对应站点 `rs-server` 的 `/api/v1/meta-rules/*`（附带 `X-Internal-Rules-Token` 与 `X-Operator`）；其中 `PUT /v1/meta-rules/sets/<id>/import-excel` 请求体上限 16 MiB、`PUT /v1/meta-rules/sets/<id>/import-dn` 请求体上限 2 MiB、`PUT /v1/meta-rules/sets/<id>/import-dq-material` 请求体上限 8 MiB，免令牌模式下所有 `/v1/meta-rules/*` 均须令牌；第二阶段新增 `GET /v1/meta-rules/sets/<id>/dq-materials`、`PUT`/`DELETE /v1/meta-rules/sets/<id>/dq-materials/<item_id>` 与 `PUT /v1/meta-rules/sets/<id>/import-dq-material`。
@@ -121,6 +122,7 @@
 | `GET /v1/project` | 必备数据库的状态表（按需读，不进状态轮询）〔新增〕 | `ProjectMeta` | `project-meta.json` |
 | `GET /v1/project/elements?dbnum=&noun=&q=&start=&limit=` | 必备数据库在库里的元素一页（免令牌模式也要令牌）〔新增〕 | `MetaElementPage` | `project-elements.json` |
 | `GET /v1/name-diff?dbnum=&a=&b=&from=&refno=&category=&unchanged=&rows=&limit=&cursor=` | 名称口径的结果：一批增量、两个会话之间、或以上一次提资为基准（按需读，不进状态轮询）〔新增〕 | `NameDiffView` | `name-diff.json` |
+| `GET /v1/increment-view?dbnum=&site=&since=&until=&by_name=&by_unit=&ignore_coordinate_roundoff=&cursor=&limit=` | 按库、SITE、保存时间、名称和最小交付单元筛选增量 | `NameDiffView` | 模拟站点内置 |
 | `GET /v1/db-hex?dbnum=&extent=&page=&offset=&length=&reason=&failure_id=&view=` | 失败库的二进制 Hex 排查：按失败记录看失败时保存的字节，或读当前文件（按需读，免令牌模式也要令牌，6.18）〔新增〕 | 后端的 `DbHexDump` 原样转回 | — |
 | `GET /v1/rule-check/overview` | 规范校验只读概览：4 引擎规则目录与 `rule_check.toml` 查找/解析状态（6.19）〔新增〕 | `RuleCheckOverviewReply` | `rule-check-overview.json` |
 | `GET /v1/config` | 配置摘要（白名单字段） | `ConfigSummary` | `config.json` |
@@ -190,7 +192,7 @@
 
 `AgentInfo`：`agent`、`instance`（这次运行的标识，`<启动时刻>-<进程号>`；变了 = 代理重启过）、`name`、`root`、`stack_version`、`agent_started_at`、`listen`（实际在听的地址）、`caps`、`backend`（「真实服务（stack）」/「模拟数据」，同 `StackDriver::source_label`）、`mock`。
 
-`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`rule_check`（有 `GET /v1/rule-check/overview`，见 6.18）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），支持跨库迁移的另有 `db.migration.v1`（6.15.1），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
+`caps` 现有：`status.long_poll`、`status.summary`、`logs`、`logs.wait`、`notices`、`jobs`、`jobs.output`、`jobs.cancel`、`queue`、`dbnums`、`rooms`（有 `GET /v1/rooms`；给不给得出清单看那个端点答复里的 `state`，见 6.11）、`project`（有 `GET /v1/project`、`GET /v1/project/elements` 与任务 `reinit_meta`；后端给不给得出看答复里的 `state`，见 6.16）、`name_diff`（有 `GET /v1/name-diff`；后端给不给得出看答复里的 `state`，见 6.17）、`increment_view`（有 `GET /v1/increment-view`，见 6.20）、`rule_check`（有 `GET /v1/rule-check/overview`，见 6.18）、`config`、`config.project`、`config.services`、`services.versions`、`services.push`、`fs.probe`、`refresh`、`upgrade.v1`、`upgrade.skip_installed`（收升级清单时只要这次要换、盘上又没有的内容，现状里多给 `installed_sha256`、`release_json_sha256`，见 `docs/UPGRADE-DESIGN.md` 4.1、4.4）；当后端支持单服务停起时含 `jobs.stop_single`；mock 身份另有 `debug.fault`、`debug.fixture`；管得了多个站点的代理另有 `sites.v1`（6.12）；有服务守护的代理另有 `watchdog.v1`（6.13，每个站点都报）；有异地协同转发的代理另有 `collab.v1`（6.14，每个站点都报）；有协同实况转发的代理另有 `collab.activity.v1`（6.14，每个站点都报，不进只对默认站点开放的那一组）；托管 mosquitto 的代理另有 `broker.v1`（6.14，只在默认站点的 `/v1/info` 报，带着别的站点来问时拿掉）；有数据管理的代理另有 `db.v1`（6.15，每个站点都报），支持跨库迁移的另有 `db.migration.v1`（6.15.1），开着写模式的另有 `db.write.v1`（6.15，`agent.toml` 的 `db_write = false` 时不报）。老面板据此知道新代理多了什么。
 
 ### 3.3 `GET /v1/status?since=<seq>&summary=0|1`
 
@@ -916,6 +918,16 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - **鉴权与新旧混用**：与 `GET /v1/config` / `GET /v1/rooms` 同口径（令牌模式需 Bearer，免令牌模式 `--no-auth` 下对 `GET` 放行，支持 `/v1/sites/<名字>/rule-check/overview`）。老代理没有该端点（404）且 `/v1/info` 的 `caps` 不含 `rule_check`，新版网页据此跳过请求并提示代理版本较旧；老后端未开放个别目录接口时对应引擎记 `unsupported`，若后端尚不支持读取 `rule_check.toml`（`backend_supports_config = false`）界面不得误标本地配置「已生效」。
 
 ---
+
+### 6.20 增量筛选 `GET /v1/increment-view`
+
+供「增量任务 → 增量筛选」按需查询，能力为 `increment_view`。与 6.17 使用相同的鉴权、站点前缀、只读方法、320 秒后端超时和 `NameDiffView` 外层结构。代理不缓存结果，不加入状态轮询。
+
+- `jobs_summary.recent[].data_applied` 表示有同库、同窗口且状态为 `applied` 的数据回执。任务 `partial` 仍按原口径统计失败。筛选可选已入库的增量批次，略过首次导入、补模型、被合并或未应用的任务。旧代理缺少该字段时沿用 `ok`。
+- 代理要求 `dbnum` 为正整数，缺少或非法时返回 400。其余只转发 `site`、`since`、`until`、`by_name`、`by_unit`、`ignore_coordinate_roundoff`、`a`、`from`、`b`、`cursor`、`limit`，组合由后端校验。这里的 `site` 是设计库里的 SITE 节点，代理站点仍由路径指定。
+- `state=ok` 时 `report` 是 [模型服务 §4.19](../../../docs/specs/web-service-api.md) 的完整应答，使用 `items`、`total`、`next_cursor`。时间、批次和会话参数均省略时查看最近一次已应用保存。滚动翻页和切换勾选用实际的 `a`、`b`。
+- `ignore_coordinate_roundoff=true` 仅用于按名称查看。启用后 `report.hidden_coordinate_roundoff` 必须为非负整数，零表示没有可忽略的变化。缺少该字段时界面提示检查版本或取消勾选，避免误把旧服务的精确结果当作已筛选的结果。
+- 老后端没有路由时返回 `backend_too_old`。模型服务返回的会话、SITE 等业务错误保留 `reason`、`code`。不回退到其他对比接口。模拟站点固定保存时间，仅用于检查界面和请求传递。
 
 ## 7. 安全（服务端）
 

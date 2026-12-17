@@ -157,6 +157,31 @@ pub fn plan_units(
         .collect()
 }
 
+/// 同名多次重建时只保留已经选出的基准。重名、不同类型、仍在用的参考号都不能按旧记录排除。
+fn stale_predecessors(
+    ledger: &PublishedLedger,
+    plans: &[(CurrentUnit, Plan)],
+    current: &BTreeSet<Key>,
+    taken: &BTreeSet<Key>,
+) -> BTreeSet<Key> {
+    let identities: BTreeSet<_> = plans
+        .iter()
+        .filter(|(_, plan)| !matches!(plan, Plan::NeverPublished))
+        .map(|(unit, _)| (unit.name.as_str(), unit.noun.as_str()))
+        .collect();
+    ledger
+        .deletes
+        .iter()
+        .filter(|old| {
+            !current.contains(&old.refno)
+                && !taken.contains(&old.refno)
+                && ledger.versions.contains_key(&old.refno)
+                && identities.contains(&(old.name.as_str(), old.noun.as_str()))
+        })
+        .map(|old| old.refno)
+        .collect()
+}
+
 /// 已提资、还在待删除列表（交付删除记录）里、目标一侧不再是「有真实名字的单元」、也没有被谁接替的版本记录
 pub fn gone_records<'a>(
     ledger: &'a PublishedLedger,
@@ -270,13 +295,22 @@ pub fn name_diff_published(
 
     let selection = select_units(&index_b, &scope, &rules, &unit_types);
     let plans = plan_units(&selection.in_scope, ledger, &chain, target);
-    let taken_over: BTreeSet<Key> = plans
+    let mut taken_over: BTreeSet<Key> = plans
         .iter()
         .filter_map(|(_, plan)| match plan {
             Plan::Compare { superseded, .. } | Plan::Problem { superseded, .. } => *superseded,
             Plan::NeverPublished => None,
         })
         .collect();
+
+    let stale = stale_predecessors(ledger, &plans, &selection.all_keys, &taken_over);
+    taken_over.extend(stale.iter().copied());
+    if !stale.is_empty() {
+        warnings.push(format!(
+            "已排除 {} 条同名同类型的过时删除记录，未计入增量",
+            stale.len()
+        ));
+    }
 
     let mut groups: BTreeMap<u32, Group> = BTreeMap::new();
     let mut never = Group::default();
@@ -447,6 +481,7 @@ pub fn name_diff_published(
         rows,
         duplicates,
         same_name_elsewhere: Vec::new(),
+        stale_predecessors: stale.into_iter().map(key_text).collect(),
         skipped,
         truncated,
         next_cursor,

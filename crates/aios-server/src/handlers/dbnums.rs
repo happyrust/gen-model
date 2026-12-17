@@ -330,6 +330,117 @@ pub async fn datacenter_delete_tree(
     Ok(Json(tree))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct IncrementViewReq {
+    #[serde(flatten)]
+    identity: ProjectReq,
+    dbnum: u32,
+    site: Option<String>,
+    since: Option<chrono::DateTime<chrono::FixedOffset>>,
+    until: Option<chrono::DateTime<chrono::FixedOffset>>,
+    a: Option<u32>,
+    from: Option<u32>,
+    b: Option<u32>,
+    #[serde(default)]
+    by_name: bool,
+    #[serde(default)]
+    by_unit: bool,
+    #[serde(default)]
+    ignore_coordinate_roundoff: bool,
+    #[serde(default)]
+    cursor: usize,
+    limit: Option<usize>,
+}
+
+/// GET /api/v1/increment-view — 只读，目标不超过本库已应用会话。
+pub async fn increment_view(
+    State(state): State<AppState>,
+    Query(req): Query<IncrementViewReq>,
+) -> Result<Json<aios_database::history::increment_view::ViewReport>, ApiError> {
+    use aios_database::history::increment_view::{ViewQuery, increment_view};
+    resolve_identity(&state, &req.identity)?;
+    if req.dbnum == 0 {
+        return Err(ApiError::bad_request("DB 号必须是正整数"));
+    }
+    let applied =
+        aios_database::store_ops::dbnum_state::applied_sesno_on(&aios_core::SUL_DB, req.dbnum)
+            .await
+            .map_err(ApiError::from_domain)?;
+    let top = u32::try_from(applied)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                "DB_NOT_INGESTED",
+                "此库还没有已入库会话",
+            )
+        })?;
+    let query = ViewQuery {
+        dbnum: req.dbnum,
+        site: req.site,
+        since: req.since,
+        until: req.until,
+        a: req.a,
+        from: req.from,
+        b: req.b,
+        by_name: req.by_name,
+        by_unit: req.by_unit,
+        ignore_coordinate_roundoff: req.ignore_coordinate_roundoff,
+        cursor: req.cursor,
+        limit: req.limit,
+    };
+    let report = tokio::task::spawn_blocking(move || increment_view(query, top))
+        .await
+        .map_err(|e| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("增量查看失败 {e}"),
+            )
+        })?
+        .map_err(unit_versions_error)?;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+#[test]
+fn increment_view_parses_local_times_and_project_identity() {
+    let uri = "/api/v1/increment-view?project=P&mdb=ALL&namespace=N&dbnum=8000&site=%2FA%20B&since=2026-12-16T09%3A15%3A00%2B08%3A00&until=2026-12-16T02%3A00%3A00Z&by_name=true&by_unit=false&limit=100&cursor=200";
+    let Query(q) = Query::<IncrementViewReq>::try_from_uri(&uri.parse().unwrap()).unwrap();
+    assert_eq!(q.identity.project.as_deref(), Some("P"));
+    assert_eq!(q.identity.mdb.as_deref(), Some("ALL"));
+    assert_eq!(q.identity.namespace.as_deref(), Some("N"));
+    assert_eq!((q.dbnum, q.site.as_deref()), (8000, Some("/A B")));
+    assert_eq!((q.until.unwrap() - q.since.unwrap()).num_minutes(), 45);
+    assert_eq!(
+        (q.by_name, q.by_unit, q.limit, q.cursor),
+        (true, false, Some(100), 200)
+    );
+    let parse = |query: &str| {
+        Query::<IncrementViewReq>::try_from_uri(
+            &format!("/api/v1/increment-view?{query}").parse().unwrap(),
+        )
+    };
+    let Query(q) = parse("dbnum=8000&by_name=true&ignore_coordinate_roundoff=true").unwrap();
+    assert!(q.by_name && q.ignore_coordinate_roundoff);
+    let Query(q) = parse("dbnum=8000&from=24&b=25").unwrap();
+    assert!(!q.ignore_coordinate_roundoff);
+    assert_eq!(
+        (q.from, q.b, q.by_name, q.by_unit, q.cursor),
+        (Some(24), Some(25), false, false, 0)
+    );
+    for bad in [
+        "site=abc",
+        "dbnum=1&since=bad",
+        "dbnum=1&by_name=maybe",
+        "dbnum=1&ignore_coordinate_roundoff=1",
+        "dbnum=1&cursor=-1",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
+
 /// `GET /api/v1/name-diff` 的查询串（spec §4.17）。范围节点 `refno` 可重复、也可逗号分隔，从原始查询串里收。
 #[derive(Debug, Default, Deserialize)]
 pub struct NameDiffReq {

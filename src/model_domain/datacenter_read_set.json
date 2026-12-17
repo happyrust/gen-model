@@ -2,8 +2,8 @@
   "schema_version": 1,
   "source_repo": "happyrust/rs-server",
   "source_path": "data/datacenter_read_set.json",
-  "source_commit": "71f9ba327c519d00b0f19b8f54c677237f7814d6",
-  "aios_core_rev": "85bfd0d7d22c80922c86ae3dc30c01395fedc9b1",
+  "source_commit": "dec385c70c22330c3c843657ea0bc167a689577e",
+  "aios_core_rev": "f34be47fba4e662fea84510e4eb18cb2d76ad57f",
   "generator": "scripts/gen_datacenter_read_set.py",
   "scanned_sources": [
     "src/datacenter/code_book.rs",
@@ -35,6 +35,7 @@
     "src/datacenter/publish.rs",
     "src/datacenter/publish_deletes.rs",
     "src/datacenter/publish_state.rs",
+    "src/datacenter/puhua_conn.rs",
     "src/datacenter/query.rs",
     "src/datacenter/read_excel.rs",
     "src/datacenter/receipt_migration.rs",
@@ -42,7 +43,8 @@
     "src/datacenter/yk.rs",
     "src/datacenter/yk_fixing.rs",
     "src/handle_api/heat_dissipation.rs",
-    "src/metadata_surql/metadata.surql"
+    "src/metadata_surql/metadata.surql",
+    "src/metadata_web/trace.rs"
   ],
   "names": [
     "AEXCES",

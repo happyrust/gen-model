@@ -374,6 +374,7 @@ fn backend_jobs(j: model::BackendJobs) -> agent::BackendJobs {
             .map(|d| proto::DoneRow {
                 dbnum: d.dbnum,
                 ok: d.ok,
+                data_applied: d.data_applied,
                 intent: d.intent,
                 start_sesno: d.start_sesno,
                 end_sesno: d.end_sesno,

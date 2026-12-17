@@ -1352,6 +1352,56 @@ async fn reinit_meta_is_a_confirmed_job_and_project_elements_need_a_token() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 模拟站点经同一条 GET 路由验证换号合并，再切换为最小交付单元。仅用固定样例。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn increment_view_is_read_only_and_the_two_modes_are_independent() {
+    let root = temp_root("increment-view");
+    let h = start_mock(&root, FixtureName::RunningHealthy).await;
+    let addr = h.local_addr();
+    let info: proto::AgentInfo = get(addr, "/v1/info").await.json();
+    assert!(info.caps.iter().any(|cap| cap == "increment_view"));
+
+    for (by_name, by_unit, noun) in [
+        (false, false, "BOX"),
+        (true, false, "BOX"),
+        (true, true, "EQUI"),
+        (false, true, "EQUI"),
+    ] {
+        let path = format!(
+            "/v1/increment-view?dbnum=8000&site=%2FSITE-A&by_name={by_name}&by_unit={by_unit}"
+        );
+        let response = get(addr, &path).await;
+        assert_eq!(response.status, 200);
+        let view: proto::NameDiffView = response.json();
+        assert_eq!(view.state, proto::project_state::OK);
+        let report = view.report.unwrap();
+        assert_eq!(report["by_name"], by_name);
+        assert_eq!(report["by_unit"], by_unit);
+        assert_eq!(report["total"], if by_name { 1 } else { 3 });
+        assert_eq!(report["hidden_renumbered"], usize::from(by_name));
+        assert_eq!(report["items"][0]["noun"], noun);
+        assert_eq!(report["items"][0]["category"], "modified");
+        assert!(report.get("hidden_coordinate_roundoff").is_none());
+        if by_name {
+            let filtered: proto::NameDiffView =
+                get(addr, &format!("{path}&ignore_coordinate_roundoff=true")).await.json();
+            let verified = filtered.report.unwrap();
+            assert_eq!(verified["hidden_coordinate_roundoff"], 0);
+            assert_eq!(verified["items"], report["items"]);
+        }
+    }
+    let outside: proto::NameDiffView = get(addr, "/v1/increment-view?dbnum=8000&site=%2FOTHER")
+        .await
+        .json();
+    assert_eq!(outside.report.unwrap()["total"], 0);
+    for path in ["/v1/increment-view", "/v1/increment-view?dbnum=0"] {
+        assert_eq!(get(addr, path).await.status, 400);
+    }
+    assert_eq!(post(addr, "/v1/increment-view?dbnum=8000", "{}").await.status, 405);
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// 名称口径（`GET /v1/name-diff`，gen-model ADR-098）：`caps` 里有 `name_diff`；模拟站点给协议样例；
 /// 参数不对回 400（不去问后端）；只认 GET。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

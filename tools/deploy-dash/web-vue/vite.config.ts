@@ -7,6 +7,8 @@ const agentUrl = process.env.AGENT_URL || 'http://127.0.0.1:18691';
 
 export default defineConfig({
   plugins: [vue(), viteSingleFile({ removeViteModuleLoader: true })],
+  // 工作树可能通过目录联接共用依赖，保留相对模块名，避免单文件注释带入机器路径。
+  resolve: { preserveSymlinks: true },
   define: {
     // 只用 <script setup>，不带选项式 API 和线上调试工具
     __VUE_OPTIONS_API__: false,

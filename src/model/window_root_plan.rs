@@ -3513,39 +3513,75 @@ async fn load_durable_model_entries_on(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
     dbnum: u32,
 ) -> anyhow::Result<(Vec<(RefnoEnum, Vec<i64>)>, Vec<RefnoEnum>)> {
-    #[derive(serde::Deserialize)]
-    struct InstRow {
+    load_durable_model_entries_paged_on(db, dbnum, super::record_reader::DURABLE_READ_CHUNK).await
+}
+
+/// 整库恢复不能把所有祖先链装进一个 WS 帧。按关系行主键续读，管身的槽位也在主键里。
+/// 两张表分别发请求，任一页失败就放弃整次规划，不能用残缺的清单判定待清理的根。
+async fn load_durable_model_entries_paged_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+    page_size: usize,
+) -> anyhow::Result<(Vec<(RefnoEnum, Vec<i64>)>, Vec<RefnoEnum>)> {
+    use surrealdb::sql::Thing;
+
+    #[derive(Deserialize)]
+    struct Row {
+        id: Thing,
         refno: Option<String>,
         #[serde(default)]
         anc: Option<Vec<i64>>,
     }
-    let mut response = db
-        .query(format!(
-            "SELECT record::id(in) AS refno, anc FROM inst_relate WHERE dbnum = {dbnum} AND in != NONE;\n\
-             SELECT VALUE record::id(in) FROM tubi_relate WHERE dbnum = {dbnum} AND in != NONE;"
-        ))
-        .await
-        .with_context(|| format!("load durable model entries for dbnum {dbnum}"))?
-        .check()
-        .with_context(|| format!("load durable model entries statement for dbnum {dbnum}"))?;
-    let inst_rows_raw: Vec<InstRow> = response
-        .take(0)
-        .with_context(|| format!("decode inst_relate rows for dbnum {dbnum}"))?;
-    let tubi_rows_raw: Vec<Option<String>> = response
-        .take(1)
-        .with_context(|| format!("decode tubi_relate rows for dbnum {dbnum}"))?;
-    let inst_rows = inst_rows_raw
-        .into_iter()
-        .filter_map(|row| {
-            let refno = crate::model_domain::model_root_ledger::parse_root(row.refno.as_deref()?)?;
-            Some((refno, row.anc.unwrap_or_default()))
-        })
-        .collect();
-    let tubi_roots = tubi_rows_raw
-        .into_iter()
-        .flatten()
-        .filter_map(|raw| crate::model_domain::model_root_ledger::parse_root(&raw))
-        .collect();
+
+    anyhow::ensure!(page_size > 0, "durable model page size must be positive");
+    let mut inst_rows = Vec::new();
+    let mut tubi_roots = Vec::new();
+    for (table, columns) in [("inst_relate", ", anc"), ("tubi_relate", "")] {
+        let mut cursor: Option<Thing> = None;
+        loop {
+            // 首页只允许 dbnum 单列等值索引，缺索引时按主键扫描。若走 (dbnum, 类型)
+            // 之类的复合索引，首页可能从较大的 id 开始，按主键续读就会漏掉前面的行。
+            let from = match &cursor {
+                None => format!("{table} WITH INDEX idx_{table}_dbnum"),
+                Some(last) => format!("{last}>.."),
+            };
+            let mut response = db
+                .query(format!(
+                    "SELECT id, record::id(in) AS refno{columns} FROM {from} \
+                     WHERE dbnum = {dbnum} AND in != NONE LIMIT {page_size};"
+                ))
+                .await
+                .with_context(|| format!("load durable model entries for dbnum {dbnum} ({table})"))?
+                .check()
+                .with_context(|| format!("read {table} page for dbnum {dbnum}"))?;
+            let rows: Vec<Row> = response
+                .take(0)
+                .with_context(|| format!("decode {table} page for dbnum {dbnum}"))?;
+            let full = rows.len() == page_size;
+            for row in rows {
+                anyhow::ensure!(
+                    row.id.tb == table && cursor.as_ref().is_none_or(|last| row.id > *last),
+                    "{table} cursor did not advance for dbnum {dbnum}"
+                );
+                cursor = Some(row.id);
+                let Some(root) = row
+                    .refno
+                    .as_deref()
+                    .and_then(crate::model_domain::model_root_ledger::parse_root)
+                else {
+                    continue;
+                };
+                if table == "inst_relate" {
+                    inst_rows.push((root, row.anc.unwrap_or_default()));
+                } else {
+                    tubi_roots.push(root);
+                }
+            }
+            if !full {
+                break;
+            }
+        }
+    }
     Ok((inst_rows, tubi_roots))
 }
 

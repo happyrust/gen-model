@@ -17,7 +17,7 @@ use crate::runtime_exec::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHU
 use crate::model_domain::increment_tail::render_finalize_tail;
 use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::runtime_exec::table_parity::{
-    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
+    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, member_epoch, snapshot_data_tables,
 };
 use aios_increment::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
 
@@ -1369,8 +1369,10 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         run_steps(&db, &model_only[..killed_after]).await;
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
 
+        let before_rollback = member_epoch(&db).await;
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ModelOnly)
             .await.expect("rollback");
+        assert!(member_epoch(&db).await > before_rollback, "{context}: 回退必须作废房间归属缓存");
         assert!(!report.wiped, "{context}");
         assert_eq!(
             watermark_pair(&db).await,

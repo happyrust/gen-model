@@ -9,6 +9,7 @@ pub mod cancel;
 /// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
 pub mod element_versions;
 pub mod historical_model;
+pub mod increment_view;
 /// 节点两版之间的差异摘要：索引差分 + 模型影响，按最小交付单元分组，不生成几何。
 pub mod name_diff;
 pub mod name_diff_published;
