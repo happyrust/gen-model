@@ -145,7 +145,7 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
     let slots = crate::options::data_batch_workers();
     if slots > 1 {
         println!(
-            "数据批次 worker 已启动（并发在飞上限 {slots}，仅稳态 DESI 窗口共享、同 dbnum 串行；队列空时消化积压并收房间轮）"
+            "数据批次 worker 已启动（配置上限 {slots}，当前直写批次跨库串行，队列空时消化积压并收房间轮）"
         );
     } else {
         println!("数据批次 worker 已启动（单消费者，队列空时消化积压并收房间轮）");
@@ -261,9 +261,8 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// 把当前排队中的批次全部消费掉（FIFO，逐批冻结执行），返回执行条数。
-/// ADR-011 2026-08-09 修订：`DbOption.toml` 的 `data_batch_workers > 1` 时最多
-/// 同时在飞 N 个批次——仅限稳态 DESI 暂存窗口（见 [`batch_needs_exclusive_lane`]）；
-/// 同 dbnum 恒串行；独占批次保住 FIFO 位置（轮到它时先排空在飞、再单独跑）。
+/// `data_batch_workers` 只给出派发上限。当前所有直写批次独占执行通道，
+/// 跨库也须等前一批结束（见 [`batch_needs_exclusive_lane`]）。
 pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
     let increment = &mgr.increment;
     let active_epoch = increment.initialization_snapshot().epoch_id;
@@ -363,10 +362,9 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
     ran
 }
 
-/// 独占批次判定（ADR-011 2026-08-09 修订；ADR-056 / spec 035 D10-A）：数据批次
-/// ADR-011 的并发只论证过「稳态 DESI 暂存窗口」——并行的是解析 + 暂存 + 生成那段
-/// 而直写批次从来是串行的（分块事务直接落 `SUL_DB`，两个 dbnum 的尾事务与提交后
-/// [`DATA_COMMIT_SERIAL`] 下、在 live 上量过吞吐再改这里（spec 035 T210）。
+/// ADR-056 / spec 035 D10-A。ADR-011 只对旧的稳态 DESI 暂存窗口论证过并发。
+/// 当前分块事务直接写入共享库。放开并发前须验证跨库尾事务、索引及空间收敛的
+/// 隔离性和实际吞吐（T210）。只读候选探测可以在冻结之前并行。
 pub(crate) fn batch_needs_exclusive_lane(_db_type: &str, _start_sesno: i32) -> bool {
     true
 }

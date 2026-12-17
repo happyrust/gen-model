@@ -94,6 +94,49 @@ def budget_of(*samples):
     return {"case": "t", "samples": list(samples)}
 
 
+class QueueWaitTests(unittest.TestCase):
+    def test_one_sample_per_task_with_clipping_and_missing_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td)
+            (run / "logs").mkdir()
+            def task(name, start):
+                return {"task_id": name, "kind": "data_batch", "state": "succeeded",
+                        "dbnum": 8000, "start_sesno": start, "end_sesno": 12,
+                        "created_at": "1970-01-01T00:00:00.100+00:00",
+                        "started_at": "1970-01-01T00:00:03.300+00:00"}
+            history = run / "logs/task-history-test.jsonl"
+            history.write_text("".join(json.dumps(task(name, start)) + "\n"
+                                       for name, start in [("a", 10), ("b", 1)]), encoding="utf-8")
+            existing = MODULE.collect_queue_samples(run, None)
+            self.assertEqual([r["metric"] for r in existing], ["task_queue_ms"])
+            def snapshot(t, reason, rtt=0):
+                return json.dumps({"time": t, "rtt_ms": rtt, "rows": [
+                    {"id": "a", "state": "queued", "reason": reason, "ms": t},
+                    {"id": "b", "state": "queued", "reason": "room_resident"}]}) + "\n"
+            (run / "queue-samples.jsonl").write_text(
+                snapshot(0, "phase") + snapshot(300, "running_batch")
+                + snapshot(600, "running_batch") + snapshot(800, "running_batch")
+                + snapshot(2100, "queued") + snapshot(2400, "queued", 1200)
+                + snapshot(3000, "queued") + snapshot(3600, "queued"), encoding="utf-8")
+            samples = MODULE.collect_queue_samples(run, {8000})
+            stats = MODULE.summarize(samples)
+            self.assertEqual(stats["task_wait_running_batch_ms"]["n"], 1)
+            self.assertEqual(stats["task_wait_running_batch_ms"]["p95_ms"], 500)
+            self.assertEqual(stats["task_wait_phase_ms"]["p50_ms"], 200)
+            self.assertEqual(stats["task_wait_queued_ms"]["p99_ms"], 300)
+            self.assertEqual(stats["initial_wait_room_resident_ms"]["median_ms"], 1000)
+            for prefix in ("initial", "task"):
+                total = sum(r["value_ms"] for r in samples if r["metric"].startswith(prefix + "_wait_"))
+                self.assertEqual(total, 3200)
+                self.assertEqual(stats[prefix + "_wait_unsampled_ms"]["median_ms"], 2200)
+            self.assertEqual(MODULE.collect_queue_samples(run, {7997}), [])
+
+    def test_nearest_rank_uses_tasks_and_not_sampling_frequency(self):
+        values = [{"metric": "task_wait_running_batch_ms", "value_ms": i} for i in range(20, 0, -1)]
+        stats = MODULE.summarize(values)["task_wait_running_batch_ms"]
+        self.assertEqual([stats[f"p{q}_ms"] for q in (50, 95, 99)], [10, 19, 20])
+
+
 class CollectTests(unittest.TestCase):
     def test_samples_follow_the_metric_definitions(self):
         budget = collect_fixture()

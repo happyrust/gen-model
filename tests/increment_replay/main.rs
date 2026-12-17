@@ -38,6 +38,7 @@ use crate::case::{
     Case, Step, check_companions, companion_args, companion_of, fresh_init_step_problems,
     known_red_allowed, load_cases, unknown_keys, watch_list,
 };
+use crate::harness::continuous;
 use crate::harness::{
     Env, RoomRow, RoomTables, Service, data_batch_still_closing_for_intent,
     data_batch_still_closing_from_tasks, default_poll_env_enabled, derive_config,
@@ -300,7 +301,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
     problems
 }
 
-fn run_case(env: &Env, case: &Case) {
+fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
     let run_dir = repo().join("output/increment-replay").join(format!(
         "{}-{}",
         case.name,
@@ -462,7 +463,10 @@ fn run_case(env: &Env, case: &Case) {
 
     let mut service = Service::start(env, &run_dir, port, surreal_port, &service_env);
     service.wait_for_health("startup", "180 s 内 /health 没有起来");
-    service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
+    let samples = continuous_updates.then(|| continuous::sample(&service, &run_dir));
+    // 三库冷启动按独占通道串行，初次摄入和 6772 根生成须在发压前收敛。
+    let init_timeout = Duration::from_secs(if continuous_updates { 1200 } else { 600 });
+    service.wait_in_sync(case.dbnum, case.start, init_timeout, "init");
     for companion in &case.companions {
         if companion.non_desi {
             eprintln!(
@@ -474,7 +478,7 @@ fn run_case(env: &Env, case: &Case) {
         service.wait_in_sync(
             companion.dbnum,
             companion.start,
-            Duration::from_secs(600),
+            init_timeout,
             &format!("init 伙伴库 {}", companion.dbnum),
         );
     }
@@ -549,6 +553,7 @@ fn run_case(env: &Env, case: &Case) {
         .map(|companion| (companion.dbnum, companion.start))
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
+    let load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
     for step in &case.steps {
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
@@ -627,6 +632,9 @@ fn run_case(env: &Env, case: &Case) {
             }
         }
         if step.no_wait {
+            if continuous_updates {
+                std::thread::sleep(Duration::from_millis(750));
+            }
             continue;
         }
         let step_timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
@@ -838,6 +846,17 @@ fn run_case(env: &Env, case: &Case) {
                 tables,
             });
         }
+    }
+    if let Some(load) = load {
+        load.finish(&mut service);
+        let last = case.steps.last().expect("continuous steps");
+        service.wait_in_sync(case.dbnum, last.to, Duration::from_secs(60), "drained");
+        for (dbnum, to) in companion_at {
+            service.wait_in_sync(dbnum, to, Duration::from_secs(60), "drained");
+        }
+    }
+    if let Some(samples) = samples {
+        continuous::stop_samples(&service, samples);
     }
     if !case.rebuild_edges_equal.is_empty() || !case.rebuild_records_equal.is_empty() {
         assert_rebuild_parity(&mut service, case, "rebuild 对拍");
@@ -1051,7 +1070,7 @@ fn load_named_case(file: &str) -> Case {
     case
 }
 
-fn run_named(file: &str) {
+fn run_named(file: &str, continuous_updates: bool) {
     let env = environment().unwrap_or_else(|reason| {
         panic!(
             "无法运行回放用例 {file}：{reason}\n\
@@ -1072,7 +1091,7 @@ fn run_named(file: &str) {
         }
         Err(message) => panic!("{message}"),
     }
-    let case = load_named_case(file);
+    let mut case = load_named_case(file);
     if case.known_red && !known_red_allowed(&case.name) {
         eprintln!(
             "== 跳过用例 {}：规格已钉、产品未修（`known_red`）。要看真红：set AIOS_REPLAY_INCLUDE_KNOWN_RED=1，\
@@ -1081,7 +1100,11 @@ fn run_named(file: &str) {
         );
         return;
     }
-    run_case(&env, &case);
+    if continuous_updates {
+        // 预留 Windows 下 fresh 对拍目录与模型产物临时文件的路径长度。
+        case.name = case.name.replace("ams8000-stress-", "load-");
+    }
+    run_case(&env, &case, continuous_updates);
 }
 
 macro_rules! replay_cases {
@@ -1090,7 +1113,7 @@ macro_rules! replay_cases {
             #[test]
             #[ignore = "需要 AIOS_REPLAY_PROJECT_ROOT；本机用 -- --include-ignored --test-threads=1 运行"]
             fn $test() {
-                run_named($file);
+                run_named($file, false);
             }
         )*
         const DECLARED: &[&str] = &[$($file),*];

@@ -70,11 +70,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let permits = remote_io_permits();
-    let permit = permits.acquire_owned().await.expect("remote io gate closed");
-    let join = tokio::task::spawn_blocking(work);
-    let result = join.await;
-    drop(permit);
+    let result = run_remote_io(remote_io_permits(), work).await;
     match result {
         Ok(value) => value,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
@@ -86,12 +82,26 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let permits = remote_io_permits();
+    run_remote_io(remote_io_permits(), work)
+        .await
+        .map_err(|error| anyhow::anyhow!("远端 I/O 阻塞线程异常退出: {error}"))
+}
+
+async fn run_remote_io<T, F>(
+    permits: Arc<tokio::sync::Semaphore>,
+    work: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
     let permit = permits.acquire_owned().await.expect("remote io gate closed");
-    let join = tokio::task::spawn_blocking(work);
-    let result = join.await;
-    drop(permit);
-    result.map_err(|error| anyhow::anyhow!("远端 I/O 阻塞线程异常退出: {error}"))
+    // 丢弃等待者不会停止已提交的阻塞任务，许可随实际 I/O 一起结束。
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
 }
 
 /// What the dependency code (the CATA closure) reports while it works. The host registers the
@@ -213,4 +223,27 @@ pub(crate) fn root_named_in_fail_hook(spec: Option<&str>, root: &str) -> bool {
             .map(str::trim)
             .any(|name| !name.is_empty() && name == root)
     })
+}
+
+#[tokio::test]
+async fn cancelling_a_waiter_does_not_release_running_remote_io() {
+    let permits = Arc::new(tokio::sync::Semaphore::new(1));
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (resume, blocked) = std::sync::mpsc::channel();
+    let task = tokio::spawn(run_remote_io(permits.clone(), move || {
+        entered.send(()).unwrap();
+        blocked.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    }));
+    ready.await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_eq!(permits.available_permits(), 0);
+    resume.send(()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        run_remote_io(permits, || ()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
 }

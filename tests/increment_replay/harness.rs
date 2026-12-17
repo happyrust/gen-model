@@ -386,6 +386,8 @@ pub struct RoomRow {
 
 pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 
+pub(crate) mod continuous;
+
 pub struct Service {
     pub child: Child,
     surreal: Child,

@@ -842,11 +842,10 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
     let rolled_back = at("IngestReason::FileRolledBack");
     let rebuild = body.rfind("intent = BatchIntent::Reinitialize;").expect("人工执行的回退照旧转整库重建");
     assert!(rolled_back < rebuild, "节点来源的回退在改写成整库重建之前跳过");
-    let release = at("release_model_retry(&self.increment, dbnum)");
-    assert!(
-        body[..release].rfind("if source.is_manual()") > body[..release].rfind("has_data_backing("),
-        "「已是最新」里只对人工放模型侧的重试"
-    );
+    let verify = at("current_files::verified_on(");
+    assert!(body[..verify].contains("if source.is_manual() && !options.reinitialize"));
+    assert_eq!(body.matches("source.record_current(").count(), 2);
+    assert!(body.rfind("source.record_current(") > body.rfind("has_data_backing("));
     let parked = at("source.skips_parked(&self.increment, dbnum, cand.file_latest_sesno)");
     let window = at("window_times_rfc3339(");
     let reset = at("reset_batch_failure(dbnum)");

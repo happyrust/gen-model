@@ -26,6 +26,9 @@
 - `task_queue_ms`         排队段 = 任务 `started_at` − `created_at`（`logs/task-history-*.jsonl` 的账，INC-I04 排队半边）；
                           只取 `kind=data_batch` 且 `state=succeeded` 且增量窗（start_sesno > 1）的样本；被 supersede / 重排
                           过的任务这段可以很大，属正常，所以基线里 `"gate": false` 只记不判；
+- `initial_queue_ms` 与 `{initial,task}_wait_*_ms`  仅当连续触发回放写出 `queue-samples.jsonl` 时统计。
+                          初次摄入与增量分开。每个成功批次用相邻快照左端原因估计等待，间隔或往返超过一秒的
+                          区间归入 unsampled。分位数按每批一个值取最近秩。小样本的 P95 可能就是最大值。
 - `listener_ms`           落盘→检测段 = 任务 `created_at` − harness `steps.jsonl` 的 `applied_at`（INC-I04 前半，
                           锚键 dbnum+end_sesno；回放用例才产 steps.jsonl，没有就无样本——不算欠）。
 
@@ -121,8 +124,35 @@ def db_types(run_dir: Path) -> dict[int, str]:
     return types
 
 
+def queue_intervals(run_dir: Path) -> dict[str, list[tuple[int, int, str]]]:
+    """仅相邻快照间隔不超过一秒时，用左端的排队原因估算这段等待。"""
+    path = run_dir / "queue-samples.jsonl"
+    intervals: dict[str, list[tuple[int, int, str]]] = {}
+    if not path.is_file():
+        return intervals
+    previous = None
+    with path.open(encoding="utf-8-sig") as lines:
+        for line in lines:
+            if not line.strip():
+                continue
+            current = json.loads(line)
+            if previous is not None:
+                start, end = previous["time"], current["time"]
+                if end < start:
+                    raise ValueError("队列采样时间倒退，不能估算等待分段")
+                if (0 < end - start <= 1000 and previous.get("rtt_ms", 0) <= 1000
+                        and current.get("rtt_ms", 0) <= 1000):
+                    for row in previous["rows"]:
+                        if row["state"] == "queued" and row.get("reason"):
+                            intervals.setdefault(row["id"], []).append((start, end, row["reason"]))
+            previous = current
+    return intervals
+
+
 def collect_queue_samples(run_dir: Path, dbnums: set[int] | None) -> list[dict]:
     samples: list[dict] = []
+    intervals = queue_intervals(run_dir)
+    sampled = (run_dir / "queue-samples.jsonl").is_file()
     for path in task_history_logs(run_dir):
         with path.open(encoding="utf-8", errors="replace") as handle:
             for lineno, line in enumerate(handle, 1):
@@ -133,8 +163,10 @@ def collect_queue_samples(run_dir: Path, dbnums: set[int] | None) -> list[dict]:
                     entry = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if (entry.get("kind") != "data_batch" or entry.get("state") != "succeeded"
-                        or int(entry.get("start_sesno") or 0) <= 1):
+                if entry.get("kind") != "data_batch" or entry.get("state") != "succeeded":
+                    continue
+                initial = int(entry.get("start_sesno") or 0) <= 1
+                if initial and not sampled:
                     continue
                 if dbnums is not None and entry.get("dbnum") not in dbnums:
                     continue
@@ -143,14 +175,27 @@ def collect_queue_samples(run_dir: Path, dbnums: set[int] | None) -> list[dict]:
                     started = datetime.fromisoformat(entry["started_at"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                samples.append({
-                    "metric": "task_queue_ms",
-                    "value_ms": round((started - created).total_seconds() * 1000, 1),
-                    "task": entry.get("task_id"),
-                    "dbnum": entry.get("dbnum"),
+                task = entry.get("task_id")
+                fields = {
+                    "task": task, "dbnum": entry.get("dbnum"),
                     "window": f"{entry.get('start_sesno')}..={entry.get('end_sesno')}",
                     "at": f"{path.name}:{lineno}",
-                })
+                }
+                prefix = "initial" if initial else "task"
+                wait = round((started - created).total_seconds() * 1000, 1)
+                samples.append({**fields, "metric": f"{prefix}_queue_ms", "value_ms": wait})
+                if sampled:
+                    # 每个任务只贡献一个样本。无观测的部分单列，不把累计 queued_ms 当分段。
+                    lo, hi = created.timestamp() * 1000, started.timestamp() * 1000
+                    parts = {"running_batch": 0.0, "queued": 0.0, "phase": 0.0, "room_resident": 0.0, "other": 0.0}
+                    for start, end, reason in intervals.get(task, []):
+                        duration = max(0, min(hi, end) - max(lo, start))
+                        key = reason if reason in parts else "other"
+                        parts[key] += duration
+                    parts["unsampled"] = max(0, hi - lo - sum(parts.values()))
+                    for name, value in parts.items():
+                        samples.append({**fields, "metric": f"{prefix}_wait_{name}_ms",
+                                        "value_ms": round(value, 1)})
     return samples
 
 
@@ -290,7 +335,13 @@ def summarize(samples: list[dict]) -> dict:
     by_metric: dict[str, list[float]] = {}
     for sample in samples:
         by_metric.setdefault(sample["metric"], []).append(float(sample["value_ms"]))
-    return {metric: stats_of(values) for metric, values in sorted(by_metric.items())}
+    summary = {metric: stats_of(values) for metric, values in sorted(by_metric.items())}
+    for metric, values in by_metric.items():
+        if metric.endswith("_queue_ms") or metric.startswith(("task_wait_", "initial_wait_")):
+            ordered = sorted(values)
+            for p in (50, 95, 99):
+                summary[metric][f"p{p}_ms"] = ordered[(len(values) * p - 1) // 100]
+    return summary
 
 
 def check(budgets: list[dict], baseline: dict) -> tuple[list[str], list[str], list[str], list[str]]:

@@ -456,8 +456,9 @@ const SCRUB_EXPOSED_HEADERS: [header::HeaderName; 4] = [
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let retry_after = self.status == StatusCode::SERVICE_UNAVAILABLE
-            && RETRY_AFTER_CODES.contains(&self.code);
+        let retry_after = (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && RETRY_AFTER_CODES.contains(&self.code))
+            || (self.status == StatusCode::CONFLICT && self.code == "room_init_loading");
         let body = serde_json::json!({
             "code": self.code,
             "message": self.message,
@@ -1923,6 +1924,20 @@ mod tests {
         assert_eq!(error.status, StatusCode::NOT_FOUND);
         assert_eq!(error.code, "not_found");
         assert!(error.message.contains("dbnum 1"), "{}", error.message);
+    }
+
+    #[test]
+    fn only_loading_room_conflicts_suggest_a_retry() {
+        for code in ["room_init_loading", "room_init_degraded", "room_init_blocked"] {
+            let response = ApiError::coded(StatusCode::CONFLICT, code, "room").into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let retry = response.headers().get(axum::http::header::RETRY_AFTER);
+            if code == "room_init_loading" {
+                assert_eq!(retry, Some(&HeaderValue::from_static("2")));
+            } else {
+                assert!(retry.is_none());
+            }
+        }
     }
 
     #[test]

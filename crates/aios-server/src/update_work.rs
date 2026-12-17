@@ -1,14 +1,15 @@
 //! 同一个服务只服务一个 project / MDB / namespace。每个范围至多一轮在跑、
 //! 一轮待扫。扫描开始后的请求等下一轮，确保能看见发请求前最后一次保存。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::Duration;
 
 use futures::FutureExt;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 use crate::ApiError;
 
@@ -22,6 +23,8 @@ struct Slot<T> {
 
 struct Rounds<K, T> {
     slots: HashMap<K, Slot<T>>,
+    // 只保留空闲范围的下次启动时间。没有回执、定时器或活动名额。
+    recent: VecDeque<(K, Instant)>,
     started: u64,
     completed: u64,
     merged: u64,
@@ -29,18 +32,31 @@ struct Rounds<K, T> {
     failed: u64,
 }
 
-pub(crate) struct Group<K, T>(Mutex<Rounds<K, T>>);
+pub(crate) struct Group<K, T> {
+    rounds: Mutex<Rounds<K, T>>,
+    min_interval: Duration,
+}
 
 impl<K, T> Default for Group<K, T> {
     fn default() -> Self {
-        Self(Mutex::new(Rounds {
-            slots: HashMap::new(),
-            started: 0,
-            completed: 0,
-            merged: 0,
-            rejected: 0,
-            failed: 0,
-        }))
+        Self::new(Duration::ZERO)
+    }
+}
+
+impl<K, T> Group<K, T> {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            rounds: Mutex::new(Rounds {
+                slots: HashMap::new(),
+                recent: VecDeque::new(),
+                started: 0,
+                completed: 0,
+                merged: 0,
+                rejected: 0,
+                failed: 0,
+            }),
+            min_interval,
+        }
     }
 }
 
@@ -53,7 +69,7 @@ where
     T: Send + Sync + 'static,
 {
     fn lock(&self) -> std::sync::MutexGuard<'_, Rounds<K, T>> {
-        self.0
+        self.rounds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -86,10 +102,18 @@ where
             ));
         }
         let (tx, rx) = watch::channel(None);
+        let now = Instant::now();
+        work.recent.retain(|(_, until)| *until > now);
+        let mut ready_at = work
+            .recent
+            .iter()
+            .position(|(scope, _)| scope == &key)
+            .and_then(|index| work.recent.remove(index))
+            .map_or(now, |(_, until)| until);
         work.slots.insert(
             key.clone(),
             Slot {
-                since: Instant::now(),
+                since: now,
                 next: Some(tx),
             },
         );
@@ -99,32 +123,51 @@ where
         let group = self.clone();
         tokio::spawn(async move {
             loop {
+                // 只有实际收到请求才等。以启动时间为准，后来的请求不会延长窗口。
+                if ready_at > Instant::now() {
+                    tokio::time::sleep_until(ready_at).await;
+                }
                 let tx = {
                     let mut work = group.lock();
-                    let slot = work
-                        .slots
-                        .get_mut(&key)
-                        .expect("only the owner removes this slot");
-                    let Some(tx) = slot.next.take() else {
-                        work.slots.remove(&key);
-                        break;
-                    };
+                    let slot = work.slots.get_mut(&key).expect("active scope");
+                    let tx = slot.next.take().expect("pending request");
                     slot.since = Instant::now();
+                    ready_at = slot.since + group.min_interval;
                     work.started += 1;
                     tx
                 };
                 let result = std::panic::AssertUnwindSafe(async { run(key.clone()).await })
                     .catch_unwind()
                     .await;
+                let done = {
+                    let mut work = group.lock();
+                    if result.is_ok() {
+                        work.completed += 1;
+                    } else {
+                        work.failed += 1;
+                    }
+                    let done = work.slots[&key].next.is_none();
+                    if done {
+                        work.slots.remove(&key);
+                        if ready_at > Instant::now() {
+                            if work.recent.len() == MAX_SCOPES {
+                                work.recent.pop_front();
+                            }
+                            work.recent.push_back((key.clone(), ready_at));
+                        }
+                    }
+                    done
+                };
                 match result {
                     Ok(value) => {
-                        group.lock().completed += 1;
                         tx.send_replace(Some(Arc::new(value)));
                     }
                     Err(_) => {
-                        group.lock().failed += 1;
                         log::error!("增量更新任务异常退出，释放本轮等待者，保留后续请求");
                     }
+                }
+                if done {
+                    break;
                 }
             }
         });
@@ -154,12 +197,28 @@ pub(crate) struct ScanScope {
     pub(crate) allow_degraded_rooms: bool,
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub(crate) struct UpdateWork {
     pub(crate) scans: Arc<Group<ScanScope, Result<axum::body::Bytes, ApiError>>>,
     pub(crate) catalogue: Arc<Group<(), ()>>,
     pub(crate) generator: Arc<Group<(), ()>>,
     pub(crate) read_through: Arc<Group<(), ()>>,
+}
+
+// 快速追平的库也可能连续收到人工触发。限制重复扫描和两项后台核对的启动频率，
+// 不复用已完成的结果；慢轮次耗时超过间隔时，直接启动下一轮。
+const SCAN_INTERVAL: Duration = Duration::from_millis(400);
+const RECONCILE_INTERVAL: Duration = Duration::from_millis(750);
+
+impl Default for UpdateWork {
+    fn default() -> Self {
+        Self {
+            scans: Arc::new(Group::new(SCAN_INTERVAL)),
+            catalogue: Arc::new(Group::new(RECONCILE_INTERVAL)),
+            generator: Arc::new(Group::new(RECONCILE_INTERVAL)),
+            read_through: Arc::default(),
+        }
+    }
 }
 
 impl UpdateWork {
@@ -178,6 +237,80 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Notify;
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_gap_keeps_the_latest_save_without_sliding_the_deadline() {
+        let group = Arc::new(Group::new(SCAN_INTERVAL));
+        let version = Arc::new(AtomicUsize::new(1));
+        let run = {
+            let version = version.clone();
+            move |()| {
+                let current = version.load(Ordering::SeqCst);
+                async move { current }
+            }
+        };
+        let start = Instant::now();
+        let mut first = group.request((), run.clone()).unwrap();
+        first.changed().await.unwrap();
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(first.borrow().as_deref(), Some(&1));
+        assert_eq!(group.snapshot()["active_scopes"], 0);
+        let mut waiters = Vec::new();
+        for i in 2..=4 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            version.store(i, Ordering::SeqCst);
+            waiters.push(group.request((), run.clone()).unwrap());
+            tokio::task::yield_now().await;
+            assert_eq!(group.snapshot()["started"], 1);
+            assert_eq!(group.snapshot()["pending_rounds"], 1);
+        }
+        for mut rx in waiters {
+            rx.changed().await.unwrap();
+            assert_eq!(rx.borrow().as_deref(), Some(&4));
+        }
+        assert!(start.elapsed() >= SCAN_INTERVAL);
+        assert!(start.elapsed() <= SCAN_INTERVAL + Duration::from_millis(1));
+        assert_eq!(group.snapshot()["completed"], 2);
+        assert_eq!(group.snapshot()["merged"], 2);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(group.snapshot()["started"], 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recent_scopes_are_bounded_and_never_reserve_capacity() {
+        let group = Arc::new(Group::new(SCAN_INTERVAL));
+        let start = Instant::now();
+        for k in 0..3 * MAX_SCOPES {
+            let mut rx = group.request(k, |k| async move { k }).unwrap();
+            rx.changed().await.unwrap();
+            assert_eq!(rx.borrow().as_deref(), Some(&k));
+            assert_eq!(group.snapshot()["active_scopes"], 0);
+        }
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(group.lock().recent.len(), MAX_SCOPES);
+        for k in 0..MAX_SCOPES {
+            drop(group.request(k, |k| async move { k }).unwrap());
+        }
+        assert_eq!(group.snapshot()["active_scopes"], MAX_SCOPES);
+        tokio::task::yield_now().await;
+        assert_eq!(group.snapshot()["completed"], 4 * MAX_SCOPES);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_round_uses_up_the_interval_and_keeps_disconnected_follow_up() {
+        let group = Arc::new(Group::new(RECONCILE_INTERVAL));
+        let mut first = group
+            .request((), |()| async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            })
+            .unwrap();
+        tokio::task::yield_now().await;
+        drop(group.request((), |()| async {}).unwrap());
+        first.changed().await.unwrap();
+        assert_eq!(group.snapshot()["started"], 2);
+        assert_eq!(group.snapshot()["pending_rounds"], 0);
+    }
 
     #[tokio::test]
     async fn saves_during_a_scan_share_one_follow_up_even_if_the_first_client_leaves() {
