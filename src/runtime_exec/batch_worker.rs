@@ -128,6 +128,8 @@ pub(crate) async fn execute_frozen_batch(
     // 覆盖写入标记、执行体、durable 栅栏、收尾和可选的提交证据固定。
     let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     let verification = crate::increment_verification::freeze(env, job, warnings).await;
+    // 执行体会接管 cand。校核沿用本批冻结源，收尾时按实际提交的会话定位。
+    let frozen_source = verification.as_ref().and_then(|_| cand.frozen.clone());
     let scope = verification
         .as_ref()
         .map(|_| std::sync::Mutex::new(Default::default()));

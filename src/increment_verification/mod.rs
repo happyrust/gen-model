@@ -348,7 +348,7 @@ mod tests {
             end_sesno: 731,
             previous_observed_sesno: 725,
             frozen_source_token: None,
-            reinit_requested: false,
+            reinit_cause: None,
             regen_roots: vec![],
             catalogue_stamps: Default::default(),
         };
