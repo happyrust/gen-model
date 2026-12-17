@@ -4,7 +4,7 @@
 //! `GLOBAL_AABB_TREE`；这条是一对一精算、走磁盘网格，不碰空间树、不取空间串行锁。
 //! `inst_relate` 行的 `insts_flat[{geo_hash, transform}]` × `world_trans`，或布尔后整块
 //! `{booled_id}.mesh` × `world_trans`；隐式管身在 `tubi_relate`（`out` 就是网格键）。叶子集合
-//! 用 `anc CONTAINS <packed refno>` 一次取齐（自身 + 全部后代，`idx_*_anc` 索引）。
+//! 按 `anc` 查子树，按自身记录和直管的 `in` 补历史行，再按行键去重。
 //! **不走** `tessellate_libgm_param`：缺网格文件的叶子记 warning 跳过，一个都没有 → `NoModelMesh`。
 
 use std::collections::{HashMap, HashSet};
@@ -1391,18 +1391,18 @@ fn row_to_leaf(row: &serde_json::Value, tube: bool) -> Option<LeafRow> {
 /// 打包成 `anc` 数组里的那个整数（与 `model::memory_store::packed_refno` 同一口径）。
 fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
-/// 一个构件（含全部后代）在模型面上的叶子行：`inst_relate` + `tubi_relate` 各一句 `anc CONTAINS`，
-/// 旧数据没有 `anc` 时再按自身 id 补一行。
+/// 直管按 `anc` 和 `in` 分别走索引，缺会话号的历史管身也要校验摆放。
 pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<LeafRow>> {
     let packed = packed(refno);
     let self_key = refno.to_string();
+    let tube_fields = "type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
+                       world_trans_d AS wt, model_sesno";
     let sql = format!(
         "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
-         SELECT type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
-                world_trans_d AS wt, model_sesno \
-         FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
+         SELECT {tube_fields} FROM tubi_relate WHERE anc CONTAINS {packed};\n\
+         SELECT {tube_fields} FROM tubi_relate WHERE in = pe:⟨{self_key}⟩;\n\
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM type::thing('inst_relate', '{self_key}');"
@@ -1413,14 +1413,15 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
         .with_context(|| format!("查询 {refno} 的模型面叶子行失败"))?;
     let insts: Vec<serde_json::Value> = response.take(0).context("解析 inst_relate 叶子行失败")?;
     let tubes: Vec<serde_json::Value> = response.take(1).context("解析 tubi_relate 叶子行失败")?;
-    let own: Vec<serde_json::Value> = response.take(2).context("解析自身 inst_relate 行失败")?;
+    let own_tubes: Vec<serde_json::Value> = response.take(2).context("解析自身 tubi_relate 行失败")?;
+    let own: Vec<serde_json::Value> = response.take(3).context("解析自身 inst_relate 行失败")?;
 
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for (value, tube) in insts
         .iter()
         .map(|v| (v, false))
-        .chain(tubes.iter().map(|v| (v, true)))
+        .chain(tubes.iter().chain(&own_tubes).map(|v| (v, true)))
         .chain(own.iter().map(|v| (v, false)))
     {
         let Some(row) = row_to_leaf(value, tube) else {
@@ -1964,13 +1965,13 @@ pub async fn run(
     if source_rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.source.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     if target_rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.target.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     // 源是目标的后代（或反过来）时两侧叶子有重合：自对必回 0，先从祖先那一侧剔掉（见 split_shared_leaves）。
@@ -2187,7 +2188,7 @@ pub async fn run_point_to_surface(
     if rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.target.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     let target_refno = params.target;
