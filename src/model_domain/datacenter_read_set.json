@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_repo": "happyrust/rs-server",
   "source_path": "data/datacenter_read_set.json",
-  "source_commit": "dec385c70c22330c3c843657ea0bc167a689577e",
+  "source_commit": "a72863b4a8991300f088446552b049e7368e926e",
   "aios_core_rev": "f34be47fba4e662fea84510e4eb18cb2d76ad57f",
   "generator": "scripts/gen_datacenter_read_set.py",
   "scanned_sources": [
@@ -20,6 +20,7 @@
     "src/datacenter/gy_fixing.rs",
     "src/datacenter/hhg/equi.rs",
     "src/datacenter/hhg/excel.rs",
+    "src/datacenter/hhg/gy_excel.rs",
     "src/datacenter/hhg/mod.rs",
     "src/datacenter/hhg/yk_hh.rs",
     "src/datacenter/increment.rs",
@@ -44,7 +45,7 @@
     "src/datacenter/yk_fixing.rs",
     "src/handle_api/heat_dissipation.rs",
     "src/metadata_surql/metadata.surql",
-    "src/metadata_web/trace.rs"
+    "元数据安排.xlsx"
   ],
   "names": [
     "AEXCES",
@@ -77,6 +78,7 @@
     "POSS",
     "PSPE",
     "RADI",
+    "RADIU",
     "RTEX",
     "SPRE",
     "STEX",
@@ -99,10 +101,12 @@
     ":BoltStatis",
     ":CNPEdivco",
     ":CNPEspco",
+    ":DCONO",
     ":GuideVane",
     ":H-FLOWDIRECTION",
     ":H-Flow-volume",
     ":H-SECTCODE",
+    ":ISODDETAILPARAM",
     ":ItemCode",
     ":JGOBJBASE",
     ":KZDJ",
@@ -113,6 +117,7 @@
     ":QACLASS",
     ":ROOM",
     ":ROOM_NO",
+    ":SUPPNO",
     ":SUPP_ADLONGTH",
     ":Strengthen",
     ":ZBDJ",
@@ -266,6 +271,20 @@
       ]
     },
     {
+      "attribute": ":DCONO",
+      "nouns": [
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "元数据安排.xlsx"
+      ]
+    },
+    {
       "attribute": ":GuideVane",
       "nouns": [
         "BRAN",
@@ -323,6 +342,20 @@
       ]
     },
     {
+      "attribute": ":ISODDETAILPARAM",
+      "nouns": [
+        "ATTA"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "src/datacenter/gy_fixing.rs"
+      ]
+    },
+    {
       "attribute": ":ItemCode",
       "nouns": [
         "ATTA",
@@ -346,7 +379,8 @@
       "sources": [
         "src/datacenter/gy.rs",
         "src/datacenter/gy_excel.rs",
-        "src/datacenter/gy_fixing.rs"
+        "src/datacenter/gy_fixing.rs",
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -466,6 +500,7 @@
         "BRAN",
         "EQUI",
         "HANG",
+        "STRU",
         "SUPPO",
         "VALV"
       ],
@@ -476,7 +511,8 @@
       ],
       "sources": [
         "aios_core:resource/surreal/fn_query_room_code_hh.surql",
-        "src/datacenter/hhg/yk_hh.rs"
+        "src/datacenter/hhg/yk_hh.rs",
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -493,6 +529,20 @@
       ],
       "sources": [
         "src/datacenter/tf.rs"
+      ]
+    },
+    {
+      "attribute": ":SUPPNO",
+      "nouns": [
+        "STRU"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -906,7 +956,8 @@
       "sources": [
         "src/datacenter/dq_bran.rs",
         "src/datacenter/gy_fixing.rs",
-        "src/datacenter/tf.rs"
+        "src/datacenter/tf.rs",
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -1494,12 +1545,14 @@
         "src/datacenter/gy.rs",
         "src/datacenter/gy_fixing.rs",
         "src/datacenter/hhg/equi.rs",
+        "src/datacenter/hhg/gy_excel.rs",
         "src/datacenter/query.rs",
         "src/datacenter/read_excel.rs",
         "src/datacenter/tf.rs",
         "src/datacenter/yk.rs",
         "src/datacenter/yk_fixing.rs",
-        "src/handle_api/heat_dissipation.rs"
+        "src/handle_api/heat_dissipation.rs",
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -1647,6 +1700,21 @@
       ]
     },
     {
+      "attribute": "RADIU",
+      "nouns": [
+        "BEND",
+        "ELBO"
+      ],
+      "access": [
+        {
+          "kind": "direct"
+        }
+      ],
+      "sources": [
+        "元数据安排.xlsx"
+      ]
+    },
+    {
       "attribute": "RTEX",
       "nouns": [
         "DETA"
@@ -1695,6 +1763,7 @@
         "src/datacenter/dq_fixing.rs",
         "src/datacenter/gy.rs",
         "src/datacenter/gy_fixing.rs",
+        "src/datacenter/hhg/gy_excel.rs",
         "src/datacenter/hhg/yk_hh.rs",
         "src/datacenter/query.rs",
         "src/datacenter/read_excel.rs",
@@ -1771,7 +1840,10 @@
       "attribute": "TSPE",
       "nouns": [
         "ATTA",
+        "BEND",
         "BRAN",
+        "CAP",
+        "COUP",
         "ELBO",
         "FLAN",
         "GASK",
@@ -1788,7 +1860,8 @@
       ],
       "sources": [
         "src/datacenter/gy_fixing.rs",
-        "src/datacenter/read_excel.rs"
+        "src/datacenter/read_excel.rs",
+        "元数据安排.xlsx"
       ]
     },
     {
@@ -1835,8 +1908,7 @@
       ],
       "sources": [
         "aios_core:src/rs_surreal/graph.rs",
-        "src/datacenter/gy.rs",
-        "src/datacenter/yk.rs"
+        "src/datacenter/live.rs"
       ]
     },
     {

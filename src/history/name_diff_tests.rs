@@ -917,6 +917,41 @@ fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() 
 }
 
 #[test]
+fn hh_publishing_attributes_keep_their_delivery_unit_modified() {
+    use crate::model_domain::datacenter_read_set::datacenter_reads_attribute;
+
+    let metadata = PureMetadata::manifest();
+    let mut before = suite();
+    before.add(35, "BEND", Some(31), None, &[])
+        .add(36, "ATTA", Some(31), None, &[])
+        .add(40, "HANG", Some(2), Some("/HH-HANG"), &[])
+        .add(41, "STRU", Some(40), None, &[]);
+
+    for (key, attr, expected_unit) in [
+        (32, "RADIU", "/AIOS-SUITE-BRAN-S"),
+        (35, "RADIU", "/AIOS-SUITE-BRAN-S"),
+        (36, ":ISODDETAILPARAM", "/AIOS-SUITE-BRAN-S"),
+        (41, ":DCONO", "/HH-HANG"),
+        (41, ":SUPPNO", "/HH-HANG"),
+    ] {
+        let noun = &before.headers[&k(key)].noun;
+        assert!(datacenter_reads_attribute(attr), "HH 读取清单缺少 {attr}");
+        assert!(datacenter_read_set_file().entries.iter().any(|entry| {
+            entry.attribute == attr && entry.nouns.contains(noun)
+                && entry.access.contains(&DatacenterReadAccess::Direct)
+        }), "HH 读取清单缺少 {noun} 的 {attr} 直接读取规则");
+
+        let mut a = before.clone();
+        a.set(key, attr, "100");
+        let mut b = a.clone();
+        b.set(key, attr, "200");
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert_eq!(unit(&outcome, expected_unit).category, Category::Modified, "{noun}.{attr}");
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+}
+
+#[test]
 fn manifest_ancestor_reads_mark_unit_modified_on_pipe_rename_and_site_desc() {
     let metadata = PureMetadata::manifest();
     let a = suite();
