@@ -571,7 +571,8 @@ fn the_whole_library_eligibility_is_decided_in_one_place() {
         (BatchIntent::ModelOnly, None, true),
         (BatchIntent::ModelOnly, Some(0), true),
         (BatchIntent::ModelOnly, Some(20), false),
-        (BatchIntent::Reinitialize, Some(0), false),
+        (BatchIntent::Reinitialize, Some(0), true),
+        (BatchIntent::Reinitialize, None, false),
     ] {
         assert_eq!(intent.requests_full_model(floor), full);
     }
@@ -740,7 +741,22 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
         room_calculator: None,
         consumed_handoff_generation: None,
     };
-    let json = serde_json::to_value(receipt).expect("task receipt serializes");
+    let json = serde_json::to_value(&receipt).expect("task receipt serializes");
+    let mut receipt = receipt;
+    let handoff = runner::model_request_receipt(&mut receipt, None);
+    assert_eq!(handoff["model_request_outcome"], "handed_off");
+    assert_eq!(handoff["model_successor_task_id"], "next");
+    receipt.remainder_task_id = None;
+    let skipped = runner::model_request_receipt(&mut receipt, None);
+    assert_eq!(skipped["model_request_outcome"], "not_executed");
+    assert_eq!(receipt.status, ManualUpdateStatus::Partial);
+    receipt.status = ManualUpdateStatus::Success;
+    receipt.model_phase = ModelPhase::WholeLibrary;
+    let empty = runner::model_request_receipt(&mut receipt, Some(0));
+    assert_eq!(empty["model_request_outcome"], "covered");
+    let missing = runner::model_request_receipt(&mut receipt, Some(1));
+    assert_eq!(missing["model_request_outcome"], "partial");
+    assert_eq!(receipt.status, ManualUpdateStatus::Partial);
     assert_eq!(json["model_verdict"], "in_sync");
     assert_eq!(json["remainder_task_id"], "next");
     assert_eq!(json["model_caught_up_at"], "2026-09-05T17:01:43Z");

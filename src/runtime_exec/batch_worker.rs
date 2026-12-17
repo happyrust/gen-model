@@ -238,6 +238,18 @@ pub(crate) async fn execute_frozen_batch(
         crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
     );
 
+    // 根清单和回执不一致时先拦住模型水位，不能等写完水位才修改接口状态。
+    if job.has_model_request() && result.model_phase.awaits_durable(&job.db_type)
+        && let Some(planned) = registry.get(&job.task_id).and_then(|task| task.total_units)
+        && planned as usize != result.units.len()
+    {
+        if matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate) {
+            result.status = ManualUpdateStatus::Partial;
+        }
+        result.warnings.push(format!(
+            "冻结后计划 {planned} 根，仅收到 {} 条根回执，拒绝盖模型水位", result.units.len()
+        ));
+    }
     let round_complete = batch_round_complete(
         committed_end_sesno,
         file_latest_sesno,
@@ -367,7 +379,7 @@ pub(crate) async fn execute_frozen_batch(
             .as_ref()
             .and_then(|batch| batch.model_base_sesno)
             .or(job.model_start_sesno)
-            .or_else(|| (job.intent == BatchIntent::ApplyWindow && result.batch.is_none())
+            .or_else(|| (job.intent != BatchIntent::ModelOnly && result.batch.is_none())
                 .then_some(file_latest_sesno));
         let task_link = &link;
         completion::finish(
@@ -1372,7 +1384,7 @@ fn model_replay_after_window(
     enabled: bool,
     target: i32,
 ) -> Option<i32> {
-    if job.intent != BatchIntent::ApplyWindow || initialized || !enabled || target <= 0
+    if job.intent == BatchIntent::ModelOnly || initialized || !enabled || target <= 0
         || !job.db_type.eq_ignore_ascii_case("DESI")
     {
         return None;
@@ -1385,9 +1397,7 @@ fn model_replay_after_window(
                     .then_some(0)
             })
         }
-        None if already_applied => job.model_start_sesno.or_else(|| {
-            (!job.regen_roots.is_empty() || !job.catalogue_stamps.is_empty()).then_some(target)
-        }),
+        None if already_applied => job.model_request().map(|request| request.start_sesno),
         _ => None,
     }
 }
@@ -2025,6 +2035,13 @@ pub(crate) fn failed_window_result(
     }
 }
 
+fn initialization_covers_model(
+    init: &crate::runtime_exec::dbnum_initialize::InitializationOutcome,
+) -> bool {
+    init.model_stamped && init.model.as_ref().is_some_and(|outcome| outcome.all_roots_ok)
+        && init.units.iter().all(|unit| unit.status == UnitGenStatus::Generated)
+}
+
 /// 初始化收尾：任务行的总数 / 完成 / 失败按逐根回执清单对齐。只能对齐、不能逐个加一：初始化跑的时候
 /// 采样器已经把完成数抄进了任务行（`ingest_progress`），再加就是两遍。
 pub(crate) fn align_initialization_units(registry: &TaskRegistry, task_id: &str, units: &[ModelUnitResult]) {
@@ -2217,6 +2234,9 @@ pub(crate) async fn execute_frozen_batch_body(
             );
         }
         (Vec::new(), false)
+    } else if initialization.is_some() {
+        // 基线执行器已经生成整个目标库，包括合并的指定根。
+        (Vec::new(), false)
     } else if batch_regen_is_allowed(non_regen_failed) {
         let handoff_sesno = batch
             .as_ref()
@@ -2279,6 +2299,10 @@ pub(crate) async fn execute_frozen_batch_body(
     // 初始化的模型单元已经在编排里直写完成：逐根回执并进本任务的单元清单（面板 / 判决 / 聚合状态
     let initialization_closed_task = initialization.is_some();
     if let Some(init) = initialization.take() {
+        if (job.has_model_request() || init.model.is_some()) && !initialization_covers_model(&init) {
+            warnings.push("整库初始化未能确认模型全部完成并盖上水位，保留补算缺口".to_owned());
+            settlement_failed = true;
+        }
         align_initialization_units(registry, &job.task_id, &init.units);
         units.extend(init.units);
     }
@@ -3817,8 +3841,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
     })
 }
 
-/// Replace only a previously frozen round. A first capture failure has no
-/// candidate is retired and a full-file reinitialization is queued behind the
+/// 仅替代有冻结令牌的旧轮次。首次捕获失败仍由后续扫描重试。
 pub(crate) async fn schedule_frozen_source_replacement(
     increment: &IncrementHost,
     job: &FrozenBatch,
@@ -3856,7 +3879,7 @@ pub(crate) async fn schedule_frozen_source_replacement(
         phase: job.phase,
         epoch_id: job.epoch_id,
         intent: BatchIntent::Reinitialize,
-        model_start_sesno: Some(0),
+        model_start_sesno: job.model_start_sesno,
         path: job.path.clone(),
         file_name: job.file_name.clone(),
         applied_sesno: 0,
@@ -3865,14 +3888,14 @@ pub(crate) async fn schedule_frozen_source_replacement(
         first_pending_sesno_time,
         file_latest_sesno_time,
         reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: std::collections::BTreeMap::new(),
+        regen_roots: job.regen_roots.clone(),
+        catalogue_stamps: job.catalogue_stamps.clone(),
     };
     let outcome = increment.enqueue_replacement(&found, replacement.commit_token_json()?);
-    Ok(Some(format!(
-        "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {}）",
-        job.dbnum, replacement_end, outcome.info.task_id
-    )))
+    let successor = outcome.info.task_id;
+    anyhow::ensure!(!successor.is_empty() && successor != job.task_id, "冻结源替代没有独立承接任务");
+    super::increment_host::rebuild::task_ended(job.dbnum, &job.task_id, Some(&successor));
+    Ok(Some(successor))
 }
 
 #[cfg(test)]

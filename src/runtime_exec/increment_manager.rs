@@ -2524,7 +2524,7 @@ impl<'a> IncrementWatcher<'a> {
             phase: crate::runtime_exec::increment_host::DataPhase::of_db_type(db_type),
             epoch_id: 0,
             intent: crate::runtime_exec::increment_host::BatchIntent::Reinitialize,
-            model_start_sesno: Some(0),
+            model_start_sesno: None,
             path: path.to_path_buf(),
             file_name,
             applied_sesno: 0,

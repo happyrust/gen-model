@@ -198,6 +198,11 @@ pub struct Step {
     /// 持久收尾后、运行行释放前暂停派发，避免重试抢在下一步重启之前。
     #[serde(default)]
     pub pause_at_finish: bool,
+    /// 已追平时，在派发暂停期间回退、恢复原文件再提交整库重算。
+    #[serde(default)]
+    pub rollback_before_rebuild: Option<u32>,
+    #[serde(default)]
+    pub expect_rebuild_roots: Option<u32>,
     #[serde(default)]
     pub interrupt_model_rebuild: bool,
     /// 要求数据和文件到达目标会话，模型仍停在这个 sesno。

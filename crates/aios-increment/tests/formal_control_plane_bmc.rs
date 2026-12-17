@@ -320,7 +320,7 @@ impl ModelHarness {
                     } else {
                         BatchIntent::ApplyWindow
                     },
-                    model_start_sesno: if reinit { Some(0) } else { None },
+                    model_start_sesno: None,
                     path: PathBuf::from(format!("P/db{}", db.dbnum())),
                     file_name: format!("db{}", db.dbnum()),
                     applied_sesno: 0,
@@ -642,15 +642,14 @@ impl ModelHarness {
             }
         }
         if !matches!(action, Action::Finish(DbTarget::Desi))
-            && before_queue.iter().any(|r| r.dbnum == DESI_DB && r.model_start_sesno == Some(0)
-                && r.intent != "reinitialize")
+            && before_queue.iter().any(|r| r.dbnum == DESI_DB && r.model_start_sesno == Some(0))
             && !self.plane.snapshot().iter().any(|r| r.dbnum == DESI_DB
                 && r.model_start_sesno == Some(0))
         {
             return Err("WholeModelPreserved: request disappeared before completion".into());
         }
         // 每一步都核对仍未执行的模型范围。仅完成运行行可消耗该行的请求。
-        for row in before_queue.iter().filter(|row| row.dbnum == DESI_DB && row.intent != "reinitialize") {
+        for row in before_queue.iter().filter(|row| row.dbnum == DESI_DB) {
             let Some(floor) = row.model_start_sesno else { continue };
             if row.state == "running" && matches!(action, Action::Finish(DbTarget::Desi)) {
                 continue;
@@ -875,6 +874,7 @@ fn bmc_model_request_survives_data_coverage_and_stage_changes() {
         true, 7, 3000,
         |h| {
             let mut acts = vec![
+                Action::Enqueue { db: DbTarget::Desi, reinit: true, end_sesno: 2, use_current_epoch: false, hold: false },
                 Action::RequestModel { mixed: false, floor: None },
                 Action::RequestModel { mixed: false, floor: Some(1) },
                 Action::RequestModel { mixed: true, floor: Some(0) },

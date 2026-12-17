@@ -99,6 +99,35 @@ pub struct DataBatchTaskResult {
     pub consumed_handoff_generation: Option<u64>,
 }
 
+/// 计划数来自冻结目标的实际工作单。受理时的 expected_roots 只用于预估。
+pub(super) fn model_request_receipt(
+    result: &mut DataBatchTaskResult,
+    planned: Option<u32>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let successful = result.units.iter().filter(|u| u.status == UnitGenStatus::Generated).count();
+    let planned = planned.map(|n| n as usize).unwrap_or(result.units.len());
+    let mut fields = serde_json::Map::new();
+    fields.insert("model_roots_planned".into(), planned.into());
+    fields.insert("model_roots_succeeded".into(), successful.into());
+    let outcome = if let Some(next) = &result.remainder_task_id {
+        fields.insert("model_successor_task_id".into(), next.clone().into());
+        "handed_off"
+    } else {
+        let skipped = result.model_phase == ModelPhase::Skipped;
+        let complete = !skipped && successful == planned && planned == result.units.len();
+        let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
+        if success && !complete {
+            result.status = ManualUpdateStatus::Partial;
+            result.warnings.push(format!(
+                "模型请求未确认完成，计划 {planned} 根，成功 {successful} 根，执行阶段 {:?}", result.model_phase,
+            ));
+        }
+        if skipped { "not_executed" } else if success && complete { "covered" } else { "partial" }
+    };
+    fields.insert("model_request_outcome".into(), outcome.into());
+    fields
+}
+
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
 pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
     // 锚定进程启动时刻（/health 的 started_at；ADR-011 §4「队列是重建的」）。
@@ -652,13 +681,17 @@ pub(crate) async fn run_one_batch(
                         },
                     );
                     warnings.push(format!("冻结批次重扫失败: {error:#}"));
-                    match replacement {
-                        Ok(Some(message)) => warnings.push(message),
-                        Ok(None) => {}
-                        Err(replace_error) => warnings.push(format!(
-                            "冻结源替代轮次建立失败，保留原轮次等待重试: {replace_error:#}"
-                        )),
-                    }
+                    let successor = match replacement {
+                        Ok(Some(id)) => {
+                            warnings.push(format!("旧冻结源已被替代，完整重建由任务 {id} 接管"));
+                            Some(id)
+                        }
+                        Ok(None) => None,
+                        Err(replace_error) => {
+                            warnings.push(format!("冻结源替代轮次建立失败，等待重试: {replace_error:#}"));
+                            None
+                        }
+                    };
                     DataBatchTaskResult {
                         project: job.project.clone(),
                         status: ManualUpdateStatus::Failed,
@@ -667,7 +700,7 @@ pub(crate) async fn run_one_batch(
                         warnings: std::mem::take(&mut warnings),
                         model_verdict: None,
                         model_caught_up_at: None,
-                        remainder_task_id: None,
+                        remainder_task_id: successor,
                         model_phase: ModelPhase::Skipped,
                         room_recompute: None,
                         room_generation_at_start: None,
@@ -680,6 +713,11 @@ pub(crate) async fn run_one_batch(
         .await
     };
 
+    let mut result = result;
+    let coverage = job.has_model_request().then(|| {
+        let planned = registry.get(&task_id).and_then(|task| task.total_units);
+        model_request_receipt(&mut result, planned)
+    });
     let state = match result.status {
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
         ManualUpdateStatus::Partial => TaskState::Partial,
@@ -782,7 +820,12 @@ pub(crate) async fn run_one_batch(
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
-    let result_json = serde_json::to_value(&result).unwrap_or_default();
+    let mut result_json = serde_json::to_value(&result).unwrap_or_default();
+    if let Some(receipt) = coverage {
+        if let Some(fields) = result_json.as_object_mut() {
+            fields.extend(receipt);
+        }
+    }
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
     crate::runtime_exec::increment_host::rebuild::task_ended(job.dbnum, &task_id, None);
     mgr.increment.finish(job.dbnum);

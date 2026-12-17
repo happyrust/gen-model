@@ -625,6 +625,46 @@ impl Service {
     }
 
     /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn wait_queued_rollback(&mut self, dbnum: u32, back: u32) -> String {
+        let start = Instant::now();
+        loop {
+            let q = self.get("queue").expect("查询回退排队状态");
+            assert_eq!(q["paused"], true);
+            if let Some(row) = q["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["state"] == "queued" && r["intent"] == "reinitialize" && r["end_sesno"] == back
+            }) {
+                return row["task_id"].as_str().unwrap().to_owned();
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "未发现回退任务: {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn assert_recovered_rebuild(&mut self, task: &str, end: u32, expected: u32) {
+        let start = Instant::now();
+        loop {
+            let row = self.get(&format!("tasks/{task}")).expect("重算任务");
+            if !matches!(row["state"].as_str(), Some("queued" | "running" | "held")) {
+                assert_eq!(row["state"], "succeeded");
+                assert_eq!(row["end_sesno"], end);
+                assert_eq!(row["detail"]["model_request_kind"], "full");
+                let result = &row["result"];
+                assert_eq!(result["model_request_outcome"], "covered");
+                assert_eq!(result["model_roots_planned"], expected);
+                assert_eq!(result["model_roots_succeeded"], expected);
+                let units = result["units"].as_array().expect("生成明细");
+                let roots = units.iter().map(|u| u["root_refno"].as_str().unwrap()).collect::<BTreeSet<_>>();
+                assert_eq!(roots.len(), expected as usize);
+                let log = fs::read(&self.stdout_path).unwrap();
+                assert!(!String::from_utf8_lossy(&log[self.log_mark as usize..]).contains("已整库清空"));
+                eprintln!("  [回退解除] task={task} end={end} 成功根数={} 清库次数=0", roots.len());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(480), "重算超时: {task}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
     pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
         self.mark_log();
         let before = self.task_ids(dbnum);

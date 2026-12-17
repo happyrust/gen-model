@@ -2494,7 +2494,7 @@ impl<'a> ManualUpdateService<'a> {
                 // 圈后开了 epoch 再盖章。
                 epoch_id: 0,
                 intent,
-                model_start_sesno: (intent == BatchIntent::Reinitialize).then_some(0),
+                model_start_sesno: None,
                 path: cand.path.clone(),
                 file_name: cand.file_name.clone(),
                 applied_sesno: applied,

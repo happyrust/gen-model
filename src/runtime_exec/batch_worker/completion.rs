@@ -43,6 +43,7 @@ where
     match commit(end, "收尾那一笔").await {
         Ok(receipt) => {
             if receipt.blocked_by_data {
+                *status = ManualUpdateStatus::Partial;
                 warnings.push(format!(
                     "模型水位被数据水位闸挡下（applied_sesno < {target_sesno}），这一版 model_sesno 未盖 dbnum={dbnum}"
                 ));

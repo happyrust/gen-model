@@ -168,8 +168,11 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
         {
             problems.push(format!("{label}: expect_startup_model_base 需在清除故障或启用模型后冷启动，主库不动，起点低于目标且 expect_in_sync 包含主库目标"));
         }
-        if step.interrupt_model_rebuild && !step.hold_primary {
-            problems.push(format!("{label}: 模型中断测试需要主库保持在目标会话"));
+        if step.rollback_before_rebuild.is_some() != step.expect_rebuild_roots.is_some()
+            || step.rollback_before_rebuild.is_some_and(|back| back >= step.to || !step.hold_primary)
+            || (step.interrupt_model_rebuild && (!step.hold_primary || step.rollback_before_rebuild.is_some()))
+        {
+            problems.push(format!("{label}: 整库重算场景需要主库保持在目标会话且指定正确的回退与根数"));
         }
         if step.pause_at_finish && (step.merge_rebuild.is_none() || step.expect_model_sesno_stay.is_none()
             || !case.steps.get(index + 1).is_some_and(|next| {
@@ -658,6 +661,18 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         let previous_startup_tasks = step.expect_startup_model_base.map(|_| service.task_ids(case.dbnum));
         if let Some(enabled) = step.restart_model_stage {
             service.restart_model_stage(enabled);
+        }
+        if let Some(back) = step.rollback_before_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "回退前");
+            service.mark_log();
+            assert_eq!(service.post("queue/pause", serde_json::json!({}))["paused"], true);
+            replay_step(back, None, true);
+            let task = service.wait_queued_rollback(case.dbnum, back);
+            replay_step(step.to, None, false);
+            let receipt = service.post(&format!("dbnums/{}/model/rebuild", case.dbnum), serde_json::json!({}));
+            assert_eq!(receipt["task_id"], task);
+            assert_eq!(service.post("queue/resume", serde_json::json!({}))["paused"], false);
+            service.assert_recovered_rebuild(&task, step.to, step.expect_rebuild_roots.unwrap());
         }
         if step.interrupt_model_rebuild {
             service.wait_startup_settled(Duration::from_secs(600), "模型中断前");
@@ -1298,6 +1313,7 @@ replay_cases! {
     replay_ams8000_equi_data_fail_park => "ams8000-equi-data-fail-park.json",
     replay_ams8000_equi_fail_inject => "ams8000-equi-fail-inject.json",
     replay_ams8000_model_stage_restart => "ams8000-model-stage-restart.json",
+    replay_ams8000_rollback_recovered_merged_rebuild => "ams8000-rollback-recovered-merged-rebuild.json",
     replay_ams8000_interrupted_model_write => "ams8000-interrupted-model-write.json",
     replay_ams8000_interrupted_write => "ams8000-interrupted-write.json",
     replay_ams8000_merged_rebuild => "ams8000-merged-rebuild.json",

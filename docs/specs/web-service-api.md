@@ -791,7 +791,17 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 ```
 
 `state` = `new` 表示新任务，`merged` 表示承接到排队行或复用活动重建。数据库路径按库、源版本、目标会话和生成器区分在途重建。人工重建和生成器核对可复用同一目标。若任务被吸收或拆窗，后续相同请求会返回当前承接任务号，原回执可沿 §4.3 的任务链查询。
-`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window`，`model_start_sesno = 0` 表示整库重算。
+`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window` 或 `reinitialize`。`model_start_sesno = 0` 表示显式整库重算，重初始化原因单独记录在 `detail.reinit_trigger`。
+
+有显式模型请求的任务可带以下诊断字段。被吸收的任务只记录交接关系，生成根数量从实际执行任务查询。
+
+| 位置 | 含义 |
+|---|---|
+| `detail.model_request_kind` | `full` 整库、`incremental` 从正起点补算、`roots` 指定根或目录版本。整库和指定根合并后显示 `full`。 |
+| `result.model_request_outcome` | `covered` 已完整执行、`partial` 部分完成或未获提交确认、`not_executed` 未执行、`handed_off` 已交接。 |
+| `result.model_roots_planned`、`result.model_roots_succeeded` | 冻结后本任务的计划根数和生成成功根数。合法空工作单可为 0，水位拒盖时即使生成数齐全也不算完成。 |
+| `result.model_successor_task_id` | `handed_off` 时的承接任务。可沿此字段查询截窗余量、冻结吸收或源替代后的执行结果。 |
+
 模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。队列仅进程内有效，重启后需重新调用本端点。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，

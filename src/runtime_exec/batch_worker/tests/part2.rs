@@ -1904,6 +1904,14 @@ fn mixed_window_replays_only_on_a_proven_final_data_version() {
     }
     assert_eq!(replay(&job, None, false, false, true), None);
     assert_eq!(replay(&job, None, true, false, true), Some(0));
+    job.intent = BatchIntent::Reinitialize;
+    job.reinit_cause = Some(aios_increment::ReinitCause::Rollback);
+    assert_eq!(replay(&job, None, true, false, true), Some(0));
+    assert_eq!(replay(&job, Some(&applied), false, true, true), None);
+    assert_eq!(replay(&job, None, true, false, false), None);
+    job.model_start_sesno = None;
+    assert_eq!(replay(&job, None, true, false, true), None);
+    job.intent = BatchIntent::ApplyWindow;
     job.model_start_sesno = Some(12);
     applied.model_base_sesno = Some(25);
     assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
@@ -1964,4 +1972,18 @@ fn full_replay_uses_all_target_roots_and_keeps_window_side_actions_exactly_once(
     for unit in regen.iter().map(unit_task_from_regen_item) {
         assert!(unit.transform.is_none() && unit.unit_publish.is_none());
     }
+}
+
+#[test]
+fn initialization_needs_a_complete_model_and_a_durable_stamp_even_for_empty_roots() {
+    let mut init = crate::runtime_exec::dbnum_initialize::InitializationOutcome::default();
+    init.confirmed_empty = true;
+    assert!(!initialization_covers_model(&init));
+    init.model = Some(Default::default());
+    init.model_stamped = true;
+    assert!(!initialization_covers_model(&init));
+    init.model.as_mut().unwrap().all_roots_ok = true;
+    assert!(initialization_covers_model(&init));
+    init.model_stamped = false;
+    assert!(!initialization_covers_model(&init));
 }
