@@ -117,7 +117,7 @@ plant-ui 网页包（本机 plant-ui 检出的 `web/public`）共 19 个文件�
 实机结果（2026-11-15，沙箱栈：另一组端口，rs-server 按新发布包布局摆，库 7352）：
 
 1. 通过。`stack up` 先初始化，库版本对上后补起 rs-server；日志有「rs-server 的 plant-ui 网页包已更新…（发布包里给它的那份）」「✓ plant-ui 网页版由 rs-server 提供」，rs-server 自己的日志有「plant-ui 网页包：…\work\rs-server\web」，地址表是「plant-ui 网页版」「后端界面」两行。rs-server 的 `/config.json` 里数据库、模型接口都指本套，数据服务同源。
-2. 页面部分通过。无头 Edge 打开 rs-server 根路径：模型树出来、数据源就绪。登录和提资没测：沙箱里普华库连不上。
+2. 页面部分通过。无头 Edge 打开 rs-server 根路径：模型树出来、数据源就绪。登录和提资没测：沙箱里布置平台库连不上。
 3. 通过。起之前、起之后各一条黄字，rs-server 照常起。只删 `work\rs-server\web\pkg` 不够：起之前会从发布包那份拷回来，要连 `rs-server\web\pkg` 一起拿掉。网页包缺的时候，地址表和面板仍指 rs-server（第 9 节选了 A，不探测网页包），靠黄字说明。
 4. 通过（mock 代理）。`deploy-agent-dev --mock --fixture running_healthy` 加 `node tests/web-walk.js <调试端口> tests/walk-plantui.json --agent-port <端口> --mock-root <目录>`，6/6。
 5. 只验了动作：面板的单服务停、起脚本（照 `deploy-dash/src/data/stack.rs` 原样生成）在沙箱上停、起 rs-server 正常；桌面界面没看。

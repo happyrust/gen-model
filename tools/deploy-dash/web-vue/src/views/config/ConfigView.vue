@@ -234,21 +234,21 @@ onBeforeUnmount(() => {
         <section id="cfg-grp-rs_server" class="cfg-group" :class="{ flash: flashing === 'rs_server' }" data-cfg-grp="rs_server" aria-labelledby="cfg-grp-rs_server-t">
           <header class="cfg-group-head">
             <span class="svc-ico" data-cfg-ico="rs_server" aria-hidden="true"><SvcIcon name="rs_server" /></span>
-            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml</span></div>
+            <div class="cfg-group-ttl"><h3 id="cfg-grp-rs_server-t">rs-server</h3><span class="cfg-group-sub">rs-plant 服务（含 plant-ui 网页）端口及布置平台 / MySQL 接口，会写进 work/rs-server/DbOption.toml</span></div>
             <span id="cfg-state-rs_server" class="cfg-group-state"><span v-if="cfg.groupStates.rs_server" class="st-pill" :class="cfg.groupStates.rs_server.cls"><AppIcon v-if="cfg.groupStates.rs_server.icon" :name="cfg.groupStates.rs_server.icon" />{{ cfg.groupStates.rs_server.text }}</span></span>
             <button v-if="cfg.canHotApply" id="btn-cfg-apply-rs_server" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="rs_server" :disabled="cfg.saving" @click="cfg.applyConfig('rs_server')">应用本组</button>
           </header>
           <div class="form-grid">
             <label for="cfg-port-rs">rs-server 端口</label><input id="cfg-port-rs" type="number" min="1" max="65535" placeholder="如 9098">
           </div>
-          <div class="cfg-sub-title">普华接口与材料库</div>
+          <div class="cfg-sub-title">布置平台接口与材料库</div>
           <div class="form-grid">
-            <label for="cfg-rs-plat-url">普华平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
+            <label for="cfg-rs-plat-url">布置平台地址</label><input id="cfg-rs-plat-url" type="text" placeholder="如 http://10.0.0.10:8080">
             <label for="cfg-rs-plat-ukey">平台令牌 (plat_ukey)</label><input id="cfg-rs-plat-ukey" type="password" autocomplete="new-password" :placeholder="cfg.platUkeyPlaceholder">
-            <label for="cfg-rs-puhua-ip">普华材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="不带端口，如 10.0.0.10">
-            <label for="cfg-rs-puhua-port">普华材料库端口</label><input id="cfg-rs-puhua-port" type="number" min="1" max="65535" placeholder="如 3306">
-            <label for="cfg-rs-puhua-user">普华材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
-            <label for="cfg-rs-puhua-pass">普华材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
+            <label for="cfg-rs-puhua-ip">布置平台材料库地址</label><input id="cfg-rs-puhua-ip" type="text" placeholder="不带端口，如 10.0.0.10">
+            <label for="cfg-rs-puhua-port">布置平台材料库端口</label><input id="cfg-rs-puhua-port" type="number" min="1" max="65535" placeholder="如 3306">
+            <label for="cfg-rs-puhua-user">布置平台材料库用户名</label><input id="cfg-rs-puhua-user" type="text" placeholder="如 root">
+            <label for="cfg-rs-puhua-pass">布置平台材料库密码</label><input id="cfg-rs-puhua-pass" type="password" autocomplete="new-password" :placeholder="cfg.puhuaPassPlaceholder">
           </div>
           <div class="cfg-sub-title">MySQL 业务库（可选）</div>
           <div class="form-grid">

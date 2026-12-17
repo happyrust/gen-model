@@ -70,7 +70,7 @@ impl DashApp {
         let cur_major = self.rs_forward_major.clone();
         let cur_role = self.rs_forward_role.clone();
         let tester_tip = if !self.rs_users.reason.is_empty() {
-            format!("{}（{}）", tester_label, self.rs_users.reason)
+            format!("{}（{}）", tester_label, self.rs_users.display_reason())
         } else {
             "选择 rs-server /forward 跳转携带的测试人员".to_string()
         };

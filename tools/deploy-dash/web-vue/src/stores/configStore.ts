@@ -100,7 +100,7 @@ export const useConfigStore = defineStore('config', () => {
   const versions = ref<string[]>(DEFAULT_VERSIONS.slice());
   const passPlaceholder = ref('留空不修改（或按模板默认）');
   const platUkeyPlaceholder = ref('输入平台令牌 plat_ukey');
-  const puhuaPassPlaceholder = ref('输入普华材料库密码');
+  const puhuaPassPlaceholder = ref('输入布置平台材料库密码');
   const rsMysqlPassPlaceholder = ref('输入 MySQL 密码');
   /** 工程名锁着（GET …/config 的 project_name_locked === true）：输入框只读，下面说明原因 */
   const nameLocked = ref(false);
@@ -245,7 +245,7 @@ export const useConfigStore = defineStore('config', () => {
       };
       passPlaceholder.value = db.password_set ? '已设置（留空保留原密码）' : '输入数据库密码（如 root）';
       platUkeyPlaceholder.value = rs.plat_ukey_set ? '已设置（留空保留原令牌）' : '输入平台令牌 plat_ukey';
-      puhuaPassPlaceholder.value = rs.puhua_database_password_set ? '已设置（留空保留原密码）' : '输入普华材料库密码';
+      puhuaPassPlaceholder.value = rs.puhua_database_password_set ? '已设置（留空保留原密码）' : '输入布置平台材料库密码';
       rsMysqlPassPlaceholder.value = rs.mysql_password_set ? '已设置（留空保留原密码）' : '输入 MySQL 密码';
       guardCfg.value = res.guard || null;
       nameLocked.value = res.project_name_locked === true;

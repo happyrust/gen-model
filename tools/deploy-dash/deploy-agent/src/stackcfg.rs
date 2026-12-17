@@ -327,22 +327,22 @@ pub struct ServicesPortUpdate {
     /// 房间号命名正则（空串 `""` = 显式不校验）；不传 = 不改。
     #[serde(default)]
     pub room_name_rule: Option<String>,
-    /// 普华数据中心推送地址（空串 `""` = 清空）；不传 = 不改。
+    /// 布置平台数据中心推送地址（空串 `""` = 清空）；不传 = 不改。
     #[serde(default)]
     pub rs_plat_url: Option<String>,
-    /// 普华数据中心推送令牌（空串 `""` 或 None = 保留原令牌）；不传 = 不改。
+    /// 布置平台数据中心推送令牌（空串 `""` 或 None = 保留原令牌）；不传 = 不改。
     #[serde(default)]
     pub rs_plat_ukey: Option<String>,
-    /// 普华材料库 MySQL 地址（只填主机名或 IP；旧客户端仍可传 `host:port`，会被拆开）。
+    /// 布置平台材料库 MySQL 地址（只填主机名或 IP；旧客户端仍可传 `host:port`，会被拆开）。
     #[serde(default)]
     pub rs_puhua_database_ip: Option<String>,
-    /// 普华材料库 MySQL 端口（1..=65535；空串 `""` = 清空）。
+    /// 布置平台材料库 MySQL 端口（1..=65535；空串 `""` = 清空）。
     #[serde(default)]
     pub rs_puhua_database_port: Option<String>,
-    /// 普华材料库 MySQL 用户名（空串 `""` = 清空）。
+    /// 布置平台材料库 MySQL 用户名（空串 `""` = 清空）。
     #[serde(default)]
     pub rs_puhua_database_user: Option<String>,
-    /// 普华材料库 MySQL 密码（空串 `""` 或 None = 保留原密码）。
+    /// 布置平台材料库 MySQL 密码（空串 `""` 或 None = 保留原密码）。
     #[serde(default)]
     pub rs_puhua_database_password: Option<String>,
     /// MySQL 业务库地址（不带端口；空串 `""` = 清空）。
@@ -828,7 +828,7 @@ fn check_toml_host(field: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// stack.toml 的普华地址只放主机名；端口单列一栏。IPv6 字面量写成 `[::1]`。
+/// stack.toml 的布置平台地址只放主机名；端口单列一栏。IPv6 字面量写成 `[::1]`。
 fn check_puhua_host(field: &str, val: &str) -> Result<(), String> {
     check_toml_safe_str(field, val)?;
     if val.len() > 253 {
@@ -839,7 +839,7 @@ fn check_puhua_host(field: &str, val: &str) -> Result<(), String> {
     }
     let bracketed = val.starts_with('[') && val.ends_with(']');
     if !bracketed && val.contains(':') {
-        return Err(format!("{field} 请只填 IP 或主机名，端口请在「普华材料库端口」里填"));
+        return Err(format!("{field} 请只填 IP 或主机名，端口请在「布置平台材料库端口」里填"));
     }
     Ok(())
 }
@@ -894,7 +894,7 @@ fn check_plat_url(field: &str, raw: &str) -> Result<String, String> {
         return Err(format!("{field} 不能包含空白"));
     }
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err("普华平台地址（plat_url）须以 http:// 或 https:// 开头".into());
+        return Err("布置平台地址（plat_url）须以 http:// 或 https:// 开头".into());
     }
     Ok(trimmed.to_string())
 }
@@ -2133,7 +2133,7 @@ mod tests {
 
         let base = ServicesPortUpdate { database: 8009, backend: 8022, rs_server: 9098, frontend: 3100, ..Default::default() };
 
-        // 1. 写入普华接口与 MySQL 配置
+        // 1. 写入布置平台接口与 MySQL 配置
         let upd = ServicesPortUpdate {
             rs_plat_url: Some(" http://plat.example.invalid:8080/ ".into()),
             rs_plat_ukey: Some("secret\\ukey\"01".into()),

@@ -282,14 +282,14 @@ plant3d-web 模型树里的「PBS」页签，按标准 SSC 结构逐层列出厂
 
 | 功能 | 要配什么（都在 `work\rs-server\DbOption.toml` 里） | 没配时的样子 |
 |---|---|---|
-| 登录、从普华系统跳转登录 | MySQL 的普华库：`puhua_database_ip`、`puhua_database_port`、`puhua_database_user`、`puhua_database_password`（`puhua_database_ip` 只填地址，端口单列；写库时合成 `地址:端口`） | 登不上；`/get_user` 回 401 |
+| 登录、从布置平台跳转登录 | MySQL 的布置平台库：`puhua_database_ip`、`puhua_database_port`、`puhua_database_user`、`puhua_database_password`（`puhua_database_ip` 只填地址，端口单列；写库时合成 `地址:端口`） | 登不上；`/get_user` 回 401 |
 | 项目地址表 | MySQL 的全局项目库：`ip`、`port`、`user`、`password` | 回「无法连接到数据库」 |
 | 把元数据推给数据中心（各专业的「提资」推送） | `plat_url`（平台地址），再加一行 `plat_ukey = "平台令牌"` | 启动日志里写着「平台令牌: 未配置」 |
 | 接数据中心的回执和回调 | 对方平台要能访问到这台机器的 9098 端口 | |
 
 改完保存，`stack down` 再 `stack up`。这份配置里有账号口令，不要发给别人。
 
-包里的后端配置模板（`config\DbOption.factory.toml`）里，MySQL、普华库的账号和口令是空的。后端用不到它们；rs-server 要用，就照上表填在它自己的那份配置里。模板里只留着数据库（SurrealDB）的那一对出厂账号口令：入口起数据库时要用，而数据库只监听本机。
+包里的后端配置模板（`config\DbOption.factory.toml`）里，MySQL、布置平台库的账号和口令是空的。后端用不到它们；rs-server 要用，就照上表填在它自己的那份配置里。模板里只留着数据库（SurrealDB）的那一对出厂账号口令：入口起数据库时要用，而数据库只监听本机。
 
 后端界面里的 plant-ui 找 rs-server：入口在 `web\config.json` 里替它写好了 rs-server 的地址，缺省是 `http://<这台机器的名字>:9098`。别的机器解析不了这台机器的名字时，在 `stack.toml` 的 `[rs_server]` 里写 `public_url = "http://<这台机器的 IP>:9098"`，再「开始」一次。rs-server 根路径上的那份不用配：它的配置由 rs-server 按请求现算，页面和接口同源。
 

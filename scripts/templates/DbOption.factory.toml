@@ -32,11 +32,11 @@ v_port = 8009
 v_user = "root"
 v_password = "root"
 
-# ── 普华平台、材料库与 MySQL 业务库（仅 rs-server 使用） ─────────────────────
+# ── 布置平台、材料库与 MySQL 业务库（仅 rs-server 使用） ─────────────────────
 # aios-database 后端不连接 MySQL；以下参数由 rs-server 用于登录、提资查材料与推送数据中心。
-# 普华数据中心推送地址，如 "http://10.27.11.179:80"（留空不推送）
+# 布置平台数据中心推送地址，如 "http://10.27.11.179:80"（留空不推送）
 plat_url = ""
-# 普华材料库地址，格式为 "IP:端口"（如 "10.27.14.57:3306"；留空不连）
+# 布置平台材料库地址，格式为 "IP:端口"（如 "10.27.14.57:3306"；留空不连）
 puhua_database_ip = "localhost:3306"
 puhua_database_user = "root"
 puhua_database_password = "root"

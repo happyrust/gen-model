@@ -471,7 +471,7 @@ export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
         items: [
           '合入 ADR-110 必备数据启动入库状态展示与队列放行提示，修复日志脱敏误伤「密码本」字样的问题并支持日志一键复制。',
           '数据管理写模式审计补齐 PASS / PASEXT / LCKPSW 等 E3D 口令属性脱敏（#403），走查基线全面去除内网真实 IP（#404）。',
-          '面板配置页与代理支持读写 rs-server 的普华库与 MySQL 连接参数。'
+          '面板配置页与代理支持读写 rs-server 的布置平台库与 MySQL 连接参数。'
         ]
       },
       {

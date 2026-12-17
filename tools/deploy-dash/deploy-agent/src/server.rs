@@ -6113,7 +6113,7 @@ mod create_site_tests {
         };
         assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
-        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("布置平台密码是 ph-secret-val".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 
