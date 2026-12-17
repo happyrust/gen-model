@@ -1945,7 +1945,7 @@ pub async fn nearby_tree(
         .iter()
         .map(|candidate| candidate.entry.refno)
         .collect::<Vec<_>>();
-    let room_scope = crate::spatial::rooms::resolve_tree_scope_with_panels(
+    let mut room_scope = crate::spatial::rooms::resolve_tree_scope_with_panels(
         params.rooms.as_ref(),
         &candidates,
         attrs.as_ref(),
@@ -1964,7 +1964,8 @@ pub async fn nearby_tree(
                 attrs.as_ref(),
                 &room_scope.scope,
                 &options,
-            );
+            )
+            .with_room_model(room_scope.model.take().as_deref());
             (draft, room_scope)
         })
         .await?

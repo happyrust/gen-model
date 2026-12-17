@@ -2869,13 +2869,14 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 出处：plant3d-web ADR 0068 / `docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2；实现
 `fast_model::spatial_tree_view::assemble_tree` + `spatial_query::nearby_tree` + `handlers::spatial_nearby_tree`。查看范围和查看周边物项默认展示这棵树；模型树 ROOM 标签页浏览一间房走 §4.13.6 的同一棵。
 
-参数与 `nearby` **完全相同**（`refno | x,y,z`、`radius`、`shape`、`source_mode`、`nouns`、`keyword`、`include_self`、`include_negative`、
-`dbnums`、`rooms`、`spec_values`），过滤链也相同（`include_self → 负实体 → dbnums → rooms → nouns → spec_values → keyword`），三处不同：
+构件查询参数与 `nearby` 一致（`refno | x,y,z`、`radius`、`shape`、`source_mode`、`nouns`、`keyword`、`include_self`、`include_negative`、
+`dbnums`、`rooms`、`spec_values`），过滤链也相同（`include_self → 负实体 → dbnums → rooms → nouns → spec_values → keyword`）。树路由另有以下规则。
 
-- **`rooms=` 可选**。省略时，按范围内构件的房间归属自动分组，只返回命中的房间。没有归属的构件保留在
-  `refno = "unassigned"` 的「未归属房间」分组，不计入房间数。是否命中取决于构件的距离和归属，不单独测试房间几何。
+- **`rooms=` 可选**。省略时，按范围内构件的房间归属自动分组，默认只返回命中的房间。没有归属的构件保留在
+  `refno = "unassigned"` 的「未归属房间」分组，不计入房间数。默认根据构件距离和归属列出房间。
   如果房间服务不可用，全部命中仍可从未归属分组查看，`room_status.source = "unavailable"`，`warnings` 提示原因。
   显式传入房间时，只保留属于任一所选房间的构件，所选房间即使没有命中也返回空节点。
+- **`include_intersecting_rooms=1` 可选**。补充与查询范围相交的在册房间，即使没有命中构件或直管也可列出。只在两条树路由生效，详见下文。
 - **不分页、按 refno 去重**：`sort` / `page` / `per_page` 收下不生效；空间树里同一 refno 的多条条目在这里只算一条（距离取最近）。
 - 另两个可选参数只在叶子超上限后用：`unit=<单元 refno>`（`a/b` / `a_b`）/ `other_noun=<NOUN>`——只把这一组的叶子内联进来，树骨架照常给；
   这两项以及 §4.13.5 下述明细批次参数互斥，同时指定返回 400。
@@ -2885,7 +2886,8 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 - **树版本**。两条树路由均返回顶层字符串 `tree_revision`。它基于 `match_revision`，还覆盖房间定义版本、完整的房间归属、专业分组、
   交付单元类型、单元编号与名称、其他构件分组以及各组的全部构件，包括本批省略的明细。
   `tubes=1` 时还包括直管截断状态，以及每个已归组直管的身份、两端类型、距离、长度、包围盒、有效性和跨房放置。
-  相同数据下，改变 `unit`、`other_noun` 或 `leaf_page` 不改变两个版本。
+  开启相交查询后，`tree_revision` 还包括相交检测的完整性及每间房的相交标记。构件 `match_revision` 保持不变。
+  相同数据下，改变 `unit`、`other_noun` 或 `leaf_page` 不改变两个版本。补读每组或每批明细时沿用首次请求的相交选项。
   合并明细前，客户端应核对树版本。将树与构件列表或编号集合一起使用前，应核对命中版本。版本变化时丢弃待合并的结果并重新查询。
   旧版服务可能省略版本字段，缺失值无法证明两份结果一致。
 
@@ -2930,9 +2932,47 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   超过就整体省略（所有 `elements` 键不出现）、`leaves_inline = false`，客户端按 `unit=` / `other_noun=` 再取一组——那一次响应里只有
   被点到的单元 / noun 组带 `elements`，`inlined` 字段说明是哪一组（`unit:24381_1200` / `other_noun:PANE`），`leaves_inline` 仍为 `false`。
 - 同参数且命中版本相同时，树的 `total_count` 等于 `nearby/refnos?dedup_refno=true` 的 `total_count`，即使编号列表被截断也成立。
-  自动归房时，`room_status.rooms` 只列命中的真实房间，`matched` 为去重构件总数，含未归属构件。树响应不重复给 `filter_options` / `spec_groups` / `groups`。
+  自动归房时，`room_status.rooms` 列出结果中的真实房间（含开启相交检测后补充的房间），`matched` 为去重构件总数，含未归属构件。树响应不重复给 `filter_options` / `spec_groups` / `groups`。
 - 错误：显式选房时，不在册房间 400，房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
   （404 / 503 / 422 `identity_mismatch`）。
+
+**可选的房间相交查询**
+
+`include_intersecting_rooms` 默认关闭，关闭时省略下述两个新字段，保留原有树版本和节点选择规则。参数与 `tubes` 使用同一套布尔值解析，非法值返回 400。
+开启后，树保留原有归属路径，再按房间 Refno 合并相交结果。命中构件的房间即使自身未与范围相交也保留。指定 `rooms` 时只检测所选房间。
+类型、专业、库、关键词、负实体过滤及前端的加载、可见性条件只筛选构件和相关明细，不排除已确认相交的房间。
+
+服务端复用本次归属查询拿到的同一代常驻房间模型。先用面板世界包围盒筛选，再用已预热的闭合三角网判断是否接触或包含。相交检测不会触发模型生成或按需读取网格文件。
+多个房间共用面板时分别记入，房间由多个面板构成时任一实体相交即确认。测距以世界毫米为单位，边界相切也算相交。
+
+| 起点 | `shape=sphere` | `shape=cube` |
+| --- | --- | --- |
+| 坐标 | 点到房间实体的距离 ≤ 半径 | 以该点为中心、半边长为半径的盒与实体相交 |
+| 构件编号 | 构件及其子树的并集盒到实体的距离 ≤ 半径 | 并集盒各面外扩半径后与实体相交 |
+| 管道中心线 | 任一段到实体的距离 ≤ 半径 | 各段独立取包围盒并向外扩展半径，任一扩展盒与实体相交 |
+
+顶层 `room_intersections` 表示本次房间检测的完整性，与构件截断标志互相独立。
+
+| 值 | 含义 |
+| --- | --- |
+| `complete` | 在查询的房间范围内可以确定相交结果，包括确认没有相交房间。 |
+| `partial` | 缺少来源库、面板或可用网格等原因导致部分房间无法判断。仍返回已确认的房间，并在 `warnings` 中说明。 |
+| `unavailable` | 自动归房时房间模型不可用，仍返回构件并提示原因。显式指定不可用的房间仍按原规则返回 422。 |
+| 省略 | 未开启检测，或服务端版本不支持。不能据此断定无相交房间。 |
+
+只在确认与范围相交的房间上返回 `intersects_range: true`。下例为开启 `tubes=1` 时的响应片段。无构件、无直管、无专业的房间仍是有效结果。
+它不会增加构件数、直管数、明细放置数或编号集合。显式选房的零计数占位节点没有相交标记时，客户端不应将其计入相交房间。
+
+```json
+{
+  "room_intersections": "complete",
+  "total_count": 0, "total_tube_count": 0, "leaf_count": 0,
+  "rooms": [
+    { "refno": "7997_320", "room_num": "R320", "name": "/1RX-RM03-R320",
+      "intersects_range": true, "count": 0, "tube_count": 0, "specs": [] }
+  ]
+}
+```
 
 **`tubes=1`——BRAN 单元下列出直段（2026-09-22；plant3d-web 方案 B，ADR 0068 追记 ②；计划
 `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md`；实现 `spatial_tree_view::TreeDraft` + `spatial_tree_tubes`）**
@@ -2977,7 +3017,7 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   `include_self=false`，房间自己的面板不算成员。
   `radius` 在这里是**盒的外扩量**，缺省 0 = 只要与房间盒相交、上限同 `nearby`（100 000 mm）。
 - **不接受** `refno` / `x,y,z` / `source_mode` / `rooms`（都 400，范围与房间已由路径定死）；其余过滤（`nouns` / `keyword` /
-  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun` / `leaf_page`）、`tubes=1`（§4.13.5）透传。
+  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun` / `leaf_page`）、`tubes=1` 和 `include_intersecting_rooms=1`（§4.13.5）透传。相交检测只针对路径指定的这一间房。
 - 响应同 §4.13.5，含 `match_revision` 和 `tree_revision`。`rooms[]` 恒一条、`center.source = refno_aabb_center`。房间从没生成过面板模型（投影与树里都没有它的盒）→ 404
   `not_found`；不在册（名字不含房间关键词或房间号不合规）→ 400；房间体制不可用 → 422 `rooms_unavailable`。
 

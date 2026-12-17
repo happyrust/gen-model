@@ -22,6 +22,7 @@ use crate::spatial::query::{
     Revision, box_key, keyword_matches, match_revision, measure_box_in_range, parse_f32,
     response_warnings, sort_hits,
 };
+use crate::spatial::room_range::{Coverage, RoomIntersections};
 use crate::spatial::rooms::{RoomScope, RoomStatusJson};
 use crate::spatial::state::SpatialTreeState;
 use crate::spatial::tree_tubes::TubeRecord;
@@ -225,6 +226,8 @@ pub(crate) const TUBE_UNIT_NOUNS: &[&str] = &["BRAN"];
 /// 树路由的额外选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeOptions {
+    /// 只扩充房间节点。构件、直管和明细分页仍然由原查询决定。
+    pub include_intersecting_rooms: bool,
     pub leaf_cap: usize,
     pub only: Option<LeafSelector>,
     /// `tubes=1`（计划 §2.1；D6 缺省**关**）：BRAN 单元下补直段行（[`TreeTube`]）与各层 `tube_count`。关着时响应与不认识
@@ -235,7 +238,13 @@ pub struct TreeOptions {
 
 impl Default for TreeOptions {
     fn default() -> Self {
-        Self { leaf_cap: DEFAULT_LEAF_CAP, only: None, tubes: false, tube_root_cap: DEFAULT_TUBE_ROOT_CAP, }
+        Self {
+            include_intersecting_rooms: false,
+            leaf_cap: DEFAULT_LEAF_CAP,
+            only: None,
+            tubes: false,
+            tube_root_cap: DEFAULT_TUBE_ROOT_CAP,
+        }
     }
 }
 
@@ -380,6 +389,8 @@ pub struct TreeSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeRoom {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub intersects_range: bool,
     pub refno: String,
     pub room_num: String,
     pub name: Option<String>,
@@ -392,6 +403,8 @@ pub struct TreeRoom {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_intersections: Option<Coverage>,
     pub match_revision: String,
     pub tree_revision: String,
     pub center: CenterJson,
@@ -481,6 +494,7 @@ fn leaf_batch(
 /// 折树的第一段产物（计划 §2.2）：过滤 / 排 / 去重 / 单元 / 折入 `per_room` 都做完了，只差直段与出响应。
 /// [`TreeDraft::tube_roots`] 说要读哪些根。`tubes` 关着时 [`assemble_tree`] 直接 `finish(None)`，行为与拆分前逐字节相同。
 pub struct TreeDraft {
+    intersections: Option<RoomIntersections>,
     state: SpatialTreeState,
     center: Center,
     candidate_count: usize,
@@ -588,6 +602,7 @@ pub fn draft_tree(
     }
 
     TreeDraft {
+        intersections: None,
         state: scan.state,
         center: scan.center,
         candidate_count,
@@ -615,6 +630,21 @@ pub fn assemble_tree(
 }
 
 impl TreeDraft {
+    /// 只对主动要求的树扫描本次归属所用的房间模型。缺少模型也返回明确的覆盖状态。
+    pub(super) fn with_room_model(
+        mut self,
+        model: Option<&crate::room::resident::ResidentRoomModel>,
+    ) -> Self {
+        if self.options.include_intersecting_rooms {
+            self.intersections = Some(crate::spatial::room_range::intersecting_rooms(
+                model,
+                &self.center,
+                &self.params,
+            ));
+        }
+        self
+    }
+
     /// 每个 BRAN 单元出现在哪几间房、各在哪个专业下（第一个碰到的 `spec_value`）；`(距离, refno)` 用来排读根顺序。
     fn tube_unit_slots(&self) -> BTreeMap<RefU64, Vec<(usize, i64)>> {
         let mut slots: BTreeMap<RefU64, Vec<(usize, i64)>> = BTreeMap::new();
@@ -818,6 +848,7 @@ impl TreeDraft {
         };
         let total_tube_count = tube_hits.len();
         let Self {
+            intersections,
             state,
             center,
             candidate_count,
@@ -835,6 +866,12 @@ impl TreeDraft {
         revision.add((
             &match_revision, &scope.definition_version, unit_types, tubes_on, tubes_on && supplement.truncated,
         ));
+        let room_intersections = options.include_intersecting_rooms.then(|| {
+            intersections.as_ref().map_or(Coverage::Unavailable, |result| result.coverage)
+        });
+        if let Some(coverage) = room_intersections {
+            revision.add(("room-intersections-v1", coverage));
+        }
         let total_count = hits.len();
         let room_count = scope.rooms.len();
         let inline_all = leaf_count <= options.leaf_cap
@@ -886,8 +923,12 @@ impl TreeDraft {
         let mut rooms_out = Vec::with_capacity(room_count);
         for room_index in order {
             let room_ref = &scope.rooms[room_index];
-            if params.rooms.is_none() && per_room[room_index].is_empty() {
+            let intersects_range = intersections.as_ref().is_some_and(|r| r.rooms.contains(&room_ref.refno));
+            if params.rooms.is_none() && per_room[room_index].is_empty() && !intersects_range {
                 continue;
+            }
+            if room_intersections.is_some() {
+                revision.add(intersects_range);
             }
             let name = RefU64::from_str(&room_ref.refno).ok().and_then(|refno| attrs.name_of(refno));
             revision.add((&room_ref.refno, &room_ref.room_num, &name, per_room[room_index].len()));
@@ -995,6 +1036,7 @@ impl TreeDraft {
                 });
             }
             rooms_out.push(TreeRoom {
+                intersects_range,
                 refno: room_ref.refno.clone(),
                 room_num: room_ref.room_num.clone(),
                 name,
@@ -1014,6 +1056,9 @@ impl TreeDraft {
             if scope.library_alignment_current == Some(false) {
                 warnings.push("房间归属不是当前代，分组可能过期；未归属构件仍保留".to_string());
             }
+        }
+        if let Some(warning) = room_intersections.and_then(Coverage::warning) {
+            warnings.push(warning.to_string());
         }
         if tubes_on && supplement.truncated {
             warnings.push(format!(
@@ -1036,6 +1081,7 @@ impl TreeDraft {
             room_status.matched = total_count;
         }
         TreeResponse {
+            room_intersections,
             match_revision,
             tree_revision: revision.finish(),
             center: CenterJson::from(&center),
@@ -1286,6 +1332,98 @@ mod tests {
             .as_ref()
             .map(|leaves| leaves.iter().map(|leaf| leaf.refno.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn room_intersections_extend_only_the_tree_even_when_no_elements_match() {
+        let (tree, attrs, mut scope) = fixture();
+        scope.rooms.push(RoomRef {
+            refno: refno(53).to_string(),
+            room_num: "R3".into(),
+        });
+        scope.rooms.push(RoomRef {
+            refno: refno(54).to_string(),
+            room_num: "R4".into(),
+        });
+        scope.rooms.push(RoomRef {
+            refno: "unassigned".into(),
+            room_num: "未归属房间".into(),
+        });
+        scope.member_rooms.insert(refno(5), vec![4]);
+        let build = |enabled: bool, only, empty: bool| {
+            let mut params = origin_params("");
+            if empty {
+                params.nouns.insert("ABSENT".into());
+            }
+            let scan = scan_tree(
+                &tree,
+                SpatialTreeState::Ready,
+                &params,
+                None,
+                &ModelMemoryStore::default(),
+            )
+            .unwrap();
+            let options = TreeOptions {
+                only,
+                leaf_cap: 1,
+                include_intersecting_rooms: enabled,
+                ..Default::default()
+            };
+            let mut draft = draft_tree(scan, &params, &attrs, &scope, &options);
+            if enabled {
+                draft.intersections = Some(RoomIntersections {
+                    coverage: Coverage::Complete,
+                    rooms: [refno(51).to_string(), refno(53).to_string()].into(),
+                });
+            }
+            draft.finish(&attrs, &scope, &types(), None)
+        };
+        let base = build(false, None, false);
+        let plain = serde_json::to_value(&base).unwrap();
+        assert!(plain.get("room_intersections").is_none());
+        assert!(
+            plain["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("intersects_range").is_none())
+        );
+        assert_eq!(base.rooms.len(), 3);
+        let extended = build(true, None, false);
+        assert_eq!(extended.match_revision, base.match_revision);
+        assert_ne!(extended.tree_revision, base.tree_revision);
+        assert_eq!(extended.total_count, base.total_count);
+        assert_eq!(extended.leaf_count, base.leaf_count);
+        assert_eq!(extended.room_status.matched, base.room_status.matched);
+        assert_eq!(extended.room_status.rooms.len(), 3);
+        assert_eq!(extended.rooms.len(), 4);
+        let r3 = extended.rooms.iter().find(|r| r.room_num == "R3").unwrap();
+        assert!(r3.intersects_range && r3.count == 0 && r3.specs.is_empty());
+        assert_eq!(
+            extended.rooms.iter().filter(|r| r.intersects_range).count(),
+            2
+        );
+        for only in [
+            LeafSelector::Unit(refno(10)),
+            LeafSelector::Page(1.try_into().unwrap()),
+        ] {
+            let partial = build(true, Some(only), false);
+            assert_eq!(partial.tree_revision, extended.tree_revision);
+            assert_eq!(partial.match_revision, extended.match_revision);
+        }
+        let no_hits = build(true, None, true);
+        assert_eq!(no_hits.rooms.len(), 2);
+        assert!(
+            no_hits
+                .rooms
+                .iter()
+                .all(|r| r.intersects_range && r.specs.is_empty())
+        );
+        assert_eq!((no_hits.total_count, no_hits.leaf_count), (0, 0));
+        assert_eq!(
+            serde_json::to_value(&no_hits).unwrap()["room_intersections"],
+            "complete"
+        );
     }
 
     #[test]
