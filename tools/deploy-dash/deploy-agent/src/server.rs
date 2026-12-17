@@ -5263,7 +5263,8 @@ async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         return err(409, code::BACKEND_DOWN, "后端未运行，无法复核");
     }
     let payload = serde_json::json!({ "dbnum": body.dbnum }).to_string();
-    match send_backend_json("POST", port, "/api/v1/rooms/audit/run", &payload, Duration::from_secs(10)).await {
+    // 返回 202 前后端会先枚举各库的持久化生成根。大库准备可能超过普通状态查询的 10 秒。
+    match send_backend_json("POST", port, "/api/v1/rooms/audit/run", &payload, Duration::from_secs(120)).await {
         Ok((status, text)) if (200..300).contains(&status) => {
             sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
             match serde_json::from_str::<serde_json::Value>(&text) {

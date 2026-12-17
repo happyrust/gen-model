@@ -155,8 +155,8 @@ export const useRoomsStore = defineStore('rooms', () => {
    * 读一次清单。fresh = 让面板服务重新向后端读（刷新、重试、自动重读），否则它可以直接给一分钟内的那份。
    * 除了进页、刷新 / 重试、自动重读，没有别的地方读（FR-030）。顺带把规则配置也读一遍。
    */
-  async function loadRooms(fresh: boolean): Promise<void> {
-    void loadRuleConfig();
+  async function loadRooms(fresh: boolean, readConfig = true): Promise<void> {
+    if (readConfig) void loadRuleConfig();
     st.want = false;
     const info = fleet.agentInfo;
     // 面板服务太旧（能力表里没有 rooms）：不发请求，直接写那句话
@@ -192,7 +192,22 @@ export const useRoomsStore = defineStore('rooms', () => {
       let got: ApiData = null;
       try { got = roomsNorm(res, Date.now()); } catch (_) { got = null; }
       if (!got) roomsTake(st, { state: 'error', reason: '面板服务的答复读不懂' }, null);
-      else roomsTake(st, { state: got.state, reason: got.reason }, got.state === 'ok' ? got : null);
+      else {
+        if (got.state === 'ok' && Array.isArray(res.rooms)) {
+          // roomsNorm 保持原始顺序。逐行保留同一份清单的附加字段，避免按房间号合并。
+          got.rows.forEach((row: ApiData, i: number) => {
+            const { member_counts_by_dbnum: counts, panel_refnos: registered, missing_panel_refnos: gaps } = res.rooms[i];
+            if (counts && typeof counts === 'object' && !Array.isArray(counts)) row.member_counts_by_dbnum = counts;
+            if (!Array.isArray(registered) || registered.length !== row.panel_count ||
+              !registered.every(id => typeof id === 'string' && /^\d+_\d+$/.test(id))) return;
+            const ids = new Set(registered);
+            if (ids.size === registered.length) row.panel_refnos = registered;
+            if (ids.size === registered.length && Array.isArray(gaps) && gaps.every(id => ids.has(id)) &&
+              new Set(gaps).size === gaps.length) row.missing_panel_refnos = gaps;
+          });
+        }
+        roomsTake(st, { state: got.state, reason: got.reason }, got.state === 'ok' ? got : null);
+      }
       listed = !!got && got.state === 'ok';
     }
     // 读回来的清单和状态里的代号还对不上：自动再读一次（同一个代号只读这一次）
@@ -270,18 +285,29 @@ export const useRoomsStore = defineStore('rooms', () => {
   /** 这一页的内部记号，只读（测试和排查用） */
   const peek = (): Readonly<RoomsState> => st;
 
-  /** 在 plant-ui 房间树里打开（refno 空着就是打开房间树） */
-  function openPlantUiRoom(refno: string): void {
+  function roomLink(refno: string, dbnums?: number[]): string {
     const rawUrl: string = plantUiRoomUrl(refno, status.lastStatus, fleet.origin);
-    if (!rawUrl) {
-      ui.toast('plant-ui 服务未就绪，请先启动 rs-server 或后端', 'bad');
-      return;
-    }
+    if (!rawUrl) return '';
     const st = status.lastStatus;
     const rs = ((st && st.services) || []).find((s: ApiData) => s.name === 'rs_server');
     const viaRs = !!(rs && rs.enabled !== false && rs.state === 'ok' && st && st.urls && st.urls.rs_server);
-    const url: string = viaRs ? useRsForwardStore().resolveRsUrl(rawUrl) : rawUrl;
+    const target = new URL(rawUrl);
+    if (dbnums?.length && refno) {
+      target.searchParams.set('show_room_model', '1');
+      target.searchParams.set('dbnums', dbnums.join(','));
+    }
+    return viaRs ? useRsForwardStore().resolveRsUrl(target.href) : target.href;
+  }
+
+  /** 在 plant-ui 房间树里打开（refno 空着就是打开房间树） */
+  function openPlantUiRoom(refno: string, dbnums?: number[]): boolean {
+    const url = roomLink(refno, dbnums);
+    if (!url) {
+      ui.toast('plant-ui 服务未就绪，请先启动 rs-server 或后端', 'bad');
+      return false;
+    }
     window.open(url, '_blank', 'noopener,noreferrer');
+    return true;
   }
 
   // =========================================================================
@@ -507,7 +533,7 @@ export const useRoomsStore = defineStore('rooms', () => {
 
   return {
     term, setTerm, rulePanelHidden, view, libChoices, ver,
-    loadRooms, enterRooms, syncRoomsView, sortBy, setOnlyEmpty, toggleLib, clearLibs, resetForTarget, afterSwitch, openPlantUiRoom, peek,
+    loadRooms, enterRooms, syncRoomsView, sortBy, setOnlyEmpty, toggleLib, clearLibs, resetForTarget, afterSwitch, roomLink, openPlantUiRoom, peek,
     configRooms, panels, registerPanel, unregisterPanel, setOn, takeConfigRooms, loadRuleConfig, readRoomsForm,
     applyPreset, toggleRulePanel, hidePreview, previewRules, saveRulesOnly, saveAndReinit
   };

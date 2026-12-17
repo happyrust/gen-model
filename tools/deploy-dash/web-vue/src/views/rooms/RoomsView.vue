@@ -91,7 +91,7 @@ function openLibs(e: MouseEvent): void {
         <button id="rooms-refresh" class="btn-sm ghost icon-only" aria-label="重新读取房间清单" data-tip="重新读取" @click="rooms.loadRooms(true)"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
-    <RoomRulePanel prefix="rm" />
+    <RoomRulePanel v-if="ui.curView !== 'wizard'" prefix="rm" />
     <RoomAuditPanel />
     <div id="rooms-notes" class="rooms-notes" :class="{ hidden: !v.notes.length }">
       <div v-for="(n, i) in v.notes" :key="i" class="rooms-note" :class="n.tone || undefined">

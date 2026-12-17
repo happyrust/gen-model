@@ -657,6 +657,11 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 #rooms-filter{width:228px}
 /* 筛选一排固定占第二行：勾了库或打了字以后多出来的字不会把这一排挤到别处去 */
 #view-rooms .card-tools{flex:1 1 100%}
+#room-audit{display:block;min-width:0}
+#room-audit>.card-head{height:auto;min-width:0}
+#room-audit>.card-head .card-tools{min-width:0;gap:8px}
+#room-audit>.table-scroll{max-height:42vh;overflow:auto}
+#room-audit>.card-note{margin:8px 0;overflow-wrap:anywhere}
 #rooms-empty-wrap{margin-left:6px}
 #rooms-match{margin-left:8px}
 #rooms-refresh{margin-left:auto}

@@ -9,7 +9,7 @@
 //! 或关系里有解析不了的记录号 → `failed`。两种情况清单照给，每间房的 `member_count` 是 `null`，
 //! 原因写在 `member_counts.reason`——原因是固定的话，不带库的报错原文（里面可能有地址），原文只进日志。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
@@ -49,6 +49,7 @@ pub(crate) struct MemberRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RoomMemberCounts {
     pub counts: Vec<u64>,
+    pub by_dbnum: Vec<Option<BTreeMap<u32, u64>>>,
     pub excluded: MemberCountsExcluded,
 }
 
@@ -75,6 +76,7 @@ pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> Ro
     let mut seen: Vec<HashSet<RefU64>> = vec![HashSet::new(); rooms.len()];
     let mut counted = RoomMemberCounts {
         counts: vec![0; rooms.len()],
+        by_dbnum: vec![Some(BTreeMap::new()); rooms.len()],
         excluded: MemberCountsExcluded::default(),
     };
     for row in rows {
@@ -102,6 +104,15 @@ pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> Ro
                     counted.excluded.negative += 1;
                 } else {
                     counted.counts[room_index] += 1;
+                    // 总数已去重。库号取自成员而非房间，任一成员无法路由就不公布这间房的分库数。
+                    let breakdown = &mut counted.by_dbnum[room_index];
+                    if let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(row.member) {
+                        if let Some(by_dbnum) = breakdown {
+                            *by_dbnum.entry(dbnum).or_default() += 1;
+                        }
+                    } else {
+                        *breakdown = None;
+                    }
                 }
             } else {
                 counted.excluded.missing += 1;
@@ -189,23 +200,20 @@ pub(crate) fn apply_member_counts(
     owed_dbnums: Option<Vec<u32>>,
     elapsed_ms: u64,
 ) {
-    let (status, reason, counted) = match outcome {
+    let (status, reason, mut counted) = match outcome {
         CountOutcome::Ready(counted) => (MEMBER_COUNTS_READY, None, Some(counted)),
         CountOutcome::Unknown(reason) => (MEMBER_COUNTS_UNKNOWN, Some(reason), None),
         CountOutcome::Failed(reason) => (MEMBER_COUNTS_FAILED, Some(reason), None),
     };
-    let count_of: HashMap<String, u64> = counted
-        .as_ref()
-        .map(|counted| {
-            rooms
-                .iter()
-                .zip(&counted.counts)
-                .map(|(room, count)| (room.room.refno().to_string(), *count))
-                .collect()
-        })
-        .unwrap_or_default();
+    let indexes: HashMap<_, _> = rooms
+        .iter()
+        .enumerate()
+        .map(|(index, room)| (room.room.refno().to_string(), index))
+        .collect();
     for item in &mut response.rooms {
-        item.member_count = Some(count_of.get(&item.refno).copied());
+        let index = indexes.get(&item.refno).copied();
+        item.member_count = Some(index.and_then(|i| counted.as_ref()?.counts.get(i).copied()));
+        item.member_counts_by_dbnum = index.and_then(|i| counted.as_mut()?.by_dbnum.get_mut(i)?.take());
     }
     response.member_counts = Some(MemberCounts {
         status,
@@ -396,6 +404,36 @@ mod tests {
         );
         assert_eq!(counted.counts, vec![2, 0, 0]);
         assert_eq!(counted.excluded, nothing_excluded());
+    }
+
+    #[test]
+    fn breakdown_routes_unique_members_and_never_publishes_a_partial_map() {
+        let member = |panel, word, noun| MemberRow {
+            member: RefU64::from_two_nums(word, 1),
+            ..row(panel, 1, Some(noun))
+        };
+        let counted = count_room_members(&rooms(), &[
+            member(10, 16_191, "VALV"),
+            member(11, 16_191, "VALV"),
+            member(11, 24_383, "ELBO"),
+            member(11, 24_572, "EQUI"),
+            member(11, 32_575, TUBE_UNIT_NOUNS[0]),
+            member(20, 16_191, "VALV"),
+            member(20, 0, "EQUI"),
+        ]);
+        assert_eq!(counted.counts, vec![3, 2, 0]);
+        assert_eq!(counted.by_dbnum, vec![
+            Some(BTreeMap::from([(7999, 2), (8188, 1)])),
+            None,
+            Some(BTreeMap::new()),
+        ]);
+        let mut response = listed(&rooms());
+        apply_member_counts(&mut response, &rooms(), CountOutcome::Ready(counted), None, 0);
+        let json = serde_json::to_value(&response).unwrap();
+        let rows = &json["rooms"];
+        assert!(rows[0].get("member_counts_by_dbnum").is_none());
+        assert_eq!(rows[1]["member_counts_by_dbnum"], serde_json::json!({"7999": 2, "8188": 1}));
+        assert_eq!(rows[2]["member_counts_by_dbnum"], serde_json::json!({}));
     }
 
     #[test]
@@ -629,6 +667,7 @@ mod tests {
         );
         let counted = RoomMemberCounts {
             counts: vec![7, 3, 0],
+            by_dbnum: vec![Some(BTreeMap::from([(7997, 7)])), Some(BTreeMap::from([(8000, 3)])), Some(BTreeMap::new())],
             excluded: MemberCountsExcluded { tube_units: 4,..nothing_excluded() },
         };
         apply_member_counts(
@@ -646,6 +685,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("A101", Some(Some(3))), ("B202", Some(Some(7))), ("C303", Some(Some(0))),],
             "没有面板的房间是确定的 0"
+        );
+        assert_eq!(
+            response.rooms[0].member_counts_by_dbnum,
+            Some(BTreeMap::from([(8000, 3)]))
         );
         assert_eq!(
             response.member_counts,
@@ -691,7 +734,7 @@ mod tests {
         apply_member_counts(
             &mut response,
             counted_rooms,
-            CountOutcome::Ready(RoomMemberCounts { counts: vec![9], excluded: nothing_excluded(), }),
+            CountOutcome::Ready(RoomMemberCounts { counts: vec![9], ..Default::default() }),
             Some(Vec::new()),
             1,
         );
@@ -766,7 +809,7 @@ mod tests {
     }
 
     fn ready(n: u64) -> CountOutcome {
-        CountOutcome::Ready(RoomMemberCounts { counts: vec![n], excluded: nothing_excluded() })
+        CountOutcome::Ready(RoomMemberCounts { counts: vec![n], ..Default::default() })
     }
 
     fn key(version: &str, epoch: u64) -> Option<CountsCacheKey> {

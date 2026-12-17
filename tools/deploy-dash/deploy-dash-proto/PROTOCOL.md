@@ -471,7 +471,13 @@
 | `counts` | 构件数给没给出来：`ready` / `unknown` / `failed` / `unsupported`（后端太旧，不给构件数） |
 | `counts_reason` | 构件数给不出时的原因 |
 | `owed_dbnums` | 还欠着重算的库号；`null` = 不知道（不是「没有」） |
-| `rooms[]` | `{ refno, room_num, name, dbnum, panel_count, member_count }`：`dbnum` 不知道是 `null`，`member_count` 数不出来是 `null`（不用 0 冒充）。次序即后端给的次序，代理不重排 |
+| `rooms[]` | `{ refno, room_num, name, dbnum, panel_count, panel_refnos?, missing_panel_refnos?, member_count, member_counts_by_dbnum? }`：`dbnum` 不知道是 `null`，`member_count` 数不出来是 `null`（不用 0 冒充）。次序即后端给的次序，代理不重排 |
+
+`panel_refnos` 是按后端顺序排列的登记边界面板编号数组，如 `["24381_231","24381_232"]`。仅在编号格式有效、无重复且数量与 `panel_count` 一致时返回。旧后端未提供或清单不完整时省略该字段。空数组表示明确登记了零块面板。登记编号可用于关联同一代房间模型的面板诊断结果，不表示面板几何已就绪。
+
+可选字段 `missing_panel_refnos` 列出此房间登记面板中未取得可用几何的编号。后端使用同一份常驻模型生成清单与缺口。代理核对编号不重复且属于本行的 `panel_refnos`。空数组表示本房间没有未就绪面板。旧版本或数据异常时省略，客户端只显示已知缺口，不推断缺失编号。
+
+分库统计字段 `member_counts_by_dbnum` 仅在构件数已知且每个构件均可路由时提供，例如 `{"7997":12,"8000":3}`。键是构件所在库的十进制库号，按与 `member_count` 一致的去重和排除规则汇总。各项之和等于该房间的构件数，确定没有构件时给 `{}`。老版本或统计不可用时缺省，客户端不得将缺省解释成零，也不能按房间自身的 `dbnum` 推断构件所在库。项目房间总数仍取整份清单长度。
 
 `state`、`counts` 是字符串（常量在 `deploy_dash_proto::rooms_state` / `rooms_counts`）：不认识的取值客户端按「读不到房间清单：`reason`」处理，将来加新值不升 `schema`。`state` 不是 `ok` 时 `rooms` 是空数组、`counts` 是 `unknown`、`owed_dbnums` 是 `null`——**空数组不代表「没有房间」，要看 `state`**；`state = ok` 且 `rooms` 为空才是「没有符合规则的房间」。
 

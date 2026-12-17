@@ -1429,6 +1429,7 @@ impl Commander {
             Command::IncrementalUpdate(dbs) => {
                 self.job(JobKind::Update, JobKindName::IncrementalUpdate, proto::JobArgs { dbnums: Some(dbs), ..args() }, false)
             }
+            Command::MarkDbnumsInitialized(_) => {}
             Command::ListDbnums => {
                 self.out.sh.want_dbnums();
                 self.out.fetch_dbnums();

@@ -319,6 +319,7 @@ pub async fn spatial_rooms(
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
     if member_counts && let Some(model) = model {
+        response.attach_panel_gaps(&model.missing_panels);
         aios_database::spatial::room_counts::attach_member_counts(
             &mut response,
             &model.map.rooms,

@@ -219,7 +219,7 @@ export function formatInitReportText(job: ApiData): string {
   return lines.join('\n') + '\n';
 }
 
-function downloadBlobFile(filename: string, content: string, mime: string): void {
+export function downloadBlobFile(filename: string, content: string, mime: string): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
   const blob = new Blob([content], { type: mime });
   const href = URL.createObjectURL(blob);
@@ -257,7 +257,9 @@ export const useDbnumsStore = defineStore('dbnums', () => {
   const initDismissed = ref(false);
   const initFilter = ref<InitEntryFilter>('all');
   const initBusyAction = ref(false);
-  let initPollTimer: ReturnType<typeof setInterval> | null = null;
+  let initPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: { id: string; done: Promise<void> } | null = null;
+  let listReqSeq = 0;
   let restoredOnce = false;
   let initReqSeq = 0;
 
@@ -376,55 +378,52 @@ export const useDbnumsStore = defineStore('dbnums', () => {
 
   function stopInitPoll(): void {
     if (initPollTimer !== null) {
-      clearInterval(initPollTimer);
+      clearTimeout(initPollTimer);
       initPollTimer = null;
     }
   }
 
-  function ensureInitPoll(jobId: unknown): void {
-    stopInitPoll();
-    if (!jobId) return;
-    initPollTimer = setInterval(() => {
-      if (!initActive.value) {
-        stopInitPoll();
-        return;
-      }
-      void refreshInitJob(jobId);
-    }, 1500);
-  }
-
   async function refreshInitJob(jobId: unknown): Promise<void> {
     if (!jobId) return;
+    // 状态快照、向导和定时器共享同一份请求。慢响应也能落地，完成后才开始下一轮计时。
+    const id = String(jobId);
+    if (inFlight?.id === id) return inFlight.done;
+    stopInitPoll();
     const seq = ++initReqSeq;
     const prevActive = initActive.value;
-    await guarded(async () => {
-      const detail = await api('/v1/jobs/' + encodeURIComponent(String(jobId)));
+    const done = guarded(async () => {
+      const detail = await api('/v1/jobs/' + encodeURIComponent(id));
       if (seq !== initReqSeq) return;
       const job = detail && (detail.job || detail);
-      if (!job || job.kind !== 'init') return;
+      if (!job || job.kind !== 'init' || String(job.id) !== id) return;
       if (!job.init && !(job.result && job.result.init)) return;
       const prevId = initJob.value ? String(initJob.value.id) : null;
       initJob.value = job;
       if (prevId !== String(job.id)) {
         initDismissed.value = false;
       }
-      const nowActive = job.state === 'running' || job.state === 'queued';
-      if (nowActive) {
-        ensureInitPoll(job.id);
-      } else {
-        stopInitPoll();
-        if (prevActive) {
-          void loadDbnums();
-        }
-      }
-    }, keepAsIs);
+      if (prevActive && !initActive.value) void loadDbnums();
+    }, keepAsIs).finally(() => {
+      if (seq !== initReqSeq) return;
+      inFlight = null;
+      if (!initActive.value) return;
+      const current = initJob.value?.id;
+      initPollTimer = setTimeout(() => {
+        initPollTimer = null;
+        if (initActive.value && initJob.value?.id === current) void refreshInitJob(current);
+      }, 1500);
+    });
+    inFlight = { id, done };
+    await done;
   }
 
   async function restoreLatestInitJob(): Promise<void> {
     if (restoredOnce) return;
     restoredOnce = true;
+    const seq = initReqSeq;
     await guarded(async () => {
       const res = await api('/v1/jobs?limit=10');
+      if (seq !== initReqSeq || initJob.value) return;
       const items: ApiData[] = res.jobs || [];
       const latest = items.find((j) => j.kind === 'init' && (j.init || (j.result && j.result.init)));
       if (latest && latest.id != null) {
@@ -454,6 +453,8 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     if (lj && lj.kind === 'init') {
       restoredOnce = true;
       const cur = initJob.value;
+      // 新任务刚提交，快照可能仍只列出上一轮的结果。
+      if (initActive.value && String(cur?.id) !== String(lj.id)) return;
       if (!cur || String(cur.id) !== String(lj.id) || (cur.state !== lj.state)) {
         void refreshInitJob(lj.id);
       }
@@ -465,8 +466,10 @@ export const useDbnumsStore = defineStore('dbnums', () => {
   });
 
   async function loadDbnums(): Promise<void> {
+    const seq = ++listReqSeq;
     await guarded(async () => {
       const res = await api('/v1/dbnums');
+      if (seq !== listReqSeq) return;
       list.value = res.dbnums || [];
       err.value = '';
       loaded.value = true;
@@ -474,6 +477,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
       const have = new Set(list.value.map((d) => d.dbnum));
       for (const n of [...selected.value]) if (!have.has(n)) selected.value.delete(n);
     }, (e) => {
+      if (seq !== listReqSeq) return;
       const er = e as ApiError;
       // 没登录：已经弹了登录框，表里保持原样
       if (er && er.status === 401) return;
@@ -559,7 +563,6 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     }
     if (status.lastStatus) {
       void refreshInitJob(jid);
-      ensureInitPoll(jid);
     }
   }
 
@@ -592,6 +595,16 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     if (!ok || fleet.epoch !== ep) return;
     const res = await useJobsStore().runJob('init', initArgs(arr), true);
     if (res) seedInitJobFromAccepted(res, arr);
+  }
+
+  // 向导有自己的选择范围和确认框，提交后复用设计库页的任务跟踪。
+  async function startGuidedInit(arr: number[]): Promise<string> {
+    if (!arr.length || arr.length > MAX_DBNUMS || gateText.value || initActive.value) return '';
+    const ep = fleet.epoch;
+    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    if (!res || ep !== fleet.epoch || jobIdOf(res) == null) return '';
+    seedInitJobFromAccepted(res, arr);
+    return String(jobIdOf(res));
   }
 
   /** 「生成所选库的模型…」：勾选的库按勾的先后下一个初始化任务，做成以后回到概览 */
@@ -659,7 +672,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     initBusyAction.value = true;
     try {
       await useJobsStore().cancelJob(j.id);
-      await refreshInitJob(j.id);
+      if (ep === fleet.epoch && initJob.value?.id === j.id) await refreshInitJob(j.id);
     } finally {
       initBusyAction.value = false;
     }
@@ -680,7 +693,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     initBusyAction.value = true;
     try {
       await useJobsStore().skipInitDbnum(j.id, target);
-      await refreshInitJob(j.id);
+      if (ep === fleet.epoch && initJob.value?.id === j.id) await refreshInitJob(j.id);
     } finally {
       initBusyAction.value = false;
     }
@@ -716,6 +729,9 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     stopInitPoll();
     restoredOnce = false;
     initReqSeq++;
+    inFlight = null;
+    listReqSeq++;
+    err.value = '';
     initJob.value = null;
     initDismissed.value = false;
     selected.value = new Set();
@@ -735,7 +751,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     design, rows, gateText, gate, selCount, selText, selOver, runBtn, initAllBtn, allBox,
     initJob, initReport, initActive, initCollapsed, initFilter, initBusyAction, initPanelVisible,
     initIssueDbnums, initEntriesFiltered, initRunningQueueRow, initElapsedText,
-    loadDbnums, sortBy, toggle, toggleAll, triggerInitAll, triggerGenerate,
+    loadDbnums, sortBy, toggle, toggleAll, triggerInitAll, triggerGenerate, startGuidedInit,
     refreshInitJob, restoreLatestInitJob, retryFailedInit, cancelActiveInit, skipStalledInit,
     exportInitReport, dismissInitPanel,
     resetForTarget, afterSwitch

@@ -27,8 +27,13 @@ pub struct RoomRow {
     /// 所在库；答不出是 None。
     pub dbnum: Option<u32>,
     pub panel_count: u32,
+    /// 登记的边界面板编号。缺省表示后端没有提供完整清单。
+    pub panel_refnos: Option<Vec<String>>,
+    /// 同一代登记面板中没有可用几何的编号。缺省表示未知。
+    pub missing_panel_refnos: Option<Vec<String>>,
     /// 属于这间房的构件数；不知道是 None，不是 0。
     pub member_count: Option<u64>,
+    pub member_counts_by_dbnum: Option<std::collections::BTreeMap<String, u64>>,
 }
 
 /// 读一次房间清单的结果。读不到也是一个结果：`state` 说是哪一种，`reason` 给一句原因。
@@ -178,13 +183,25 @@ fn listed(json: &Json, reason: String) -> RoomsRead {
         let Some(panel_count) = whole(item.get("panel_count")).and_then(|v| u32::try_from(v).ok()) else {
             return RoomsRead::unavailable(state::ERROR, format!("后端给的清单第 {} 行没有面板数", i + 1));
         };
+        let member_count = whole(item.get("member_count"));
+        let registered = panel_refnos(item.get("panel_refnos"), Some(panel_count));
+        let missing = registered.as_ref().and_then(|ids| {
+            let gaps = panel_refnos(item.get("missing_panel_refnos"), None)?;
+            let known: std::collections::HashSet<_> = ids.iter().collect();
+            gaps.iter().all(|id| known.contains(id)).then_some(gaps)
+        });
         rooms.push(RoomRow {
             refno: refno.to_string(),
             room_num: item.get("room_num").text(),
             name: item.get("name").text(),
             dbnum: whole(item.get("dbnum")).and_then(|v| u32::try_from(v).ok()),
             panel_count,
-            member_count: whole(item.get("member_count")),
+            panel_refnos: registered,
+            missing_panel_refnos: missing,
+            member_count,
+            member_counts_by_dbnum: member_count.and_then(|total| {
+                breakdown(item.get("member_counts_by_dbnum"), total)
+            }),
         });
     }
     let block = json.get("member_counts");
@@ -205,6 +222,7 @@ fn listed(json: &Json, reason: String) -> RoomsRead {
         // 没数成就不留数。后端这时给的本来就是 null，这里再守一道：不认识的状态下带来的数不知道是什么意思
         for room in &mut rooms {
             room.member_count = None;
+            room.member_counts_by_dbnum = None;
         }
     }
     let owed_dbnums = match block.get("owed_dbnums") {
@@ -221,6 +239,41 @@ fn listed(json: &Json, reason: String) -> RoomsRead {
         owed_dbnums,
         rooms,
     }
+}
+
+/// 缺失或损坏的面板清单只影响逐块定位，保留房间和登记数量。
+fn panel_refnos(value: &Json, count: Option<u32>) -> Option<Vec<String>> {
+    let Json::Arr(ids) = value else { return None };
+    if count.is_some_and(|n| ids.len() != n as usize) {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut refs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let raw = id.str()?;
+        let (a, b) = raw.split_once('_')?;
+        if [a, b].iter().any(|part| part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit())) || !seen.insert(raw) {
+            return None;
+        }
+        refs.push(raw.to_string());
+    }
+    Some(refs)
+}
+
+/// 只有完整、无重复、与总数相符的分库数才能给向导选房间。字段缺失时仍能使用原来的清单。
+fn breakdown(value: &Json, total: u64) -> Option<std::collections::BTreeMap<String, u64>> {
+    let Json::Obj(entries) = value else { return None };
+    let mut result = std::collections::BTreeMap::new();
+    let mut remaining = total;
+    for (key, raw) in entries {
+        let dbnum = key.parse::<u32>().ok()?;
+        let count = whole(raw)?;
+        if dbnum == 0 || dbnum.to_string() != *key || result.insert(key.clone(), count).is_some() {
+            return None;
+        }
+        remaining = remaining.checked_sub(count)?;
+    }
+    (remaining == 0).then_some(result)
 }
 
 /// 非负整数。`null`、缺、小数、负数、不是数，都当作「没有」。
@@ -298,19 +351,62 @@ pub(crate) mod tests {
         read_from(Fetched::Answer { status, body }, T)
     }
 
-    /// 一份带构件数的正常应答，字段照后端的样子（含面板用不到的 `panel_refnos`、`elapsed_ms`、`excluded`）。
+    /// 一份带构件数的正常应答，字段照后端的样子（含边界面板编号及统计附加字段）。
     pub(crate) const READY: &str = r#"{
         "status": "ready", "definition_version": "g7",
         "member_counts": { "status": "ready", "elapsed_ms": 1234,
                            "excluded": { "tube_units": 1520, "negative": 0, "own_panels": 0, "missing": 0 },
                            "owed_dbnums": [7997, 8000] },
         "rooms": [
-            { "refno": "24381_100", "room_num": "R101", "name": "/1RX-RM01-R101", "dbnum": 7997, "panel_count": 6, "panel_refnos": ["24381_101"], "member_count": 482 },
+            { "refno": "24381_100", "room_num": "R101", "name": "/1RX-RM01-R101", "dbnum": 7997, "panel_count": 6, "panel_refnos": ["24381_101", "24381_102", "24381_103", "24381_104", "24381_105", "24381_106"], "member_count": 482 },
             { "refno": "24382_100", "room_num": "R101", "name": null, "dbnum": null, "panel_count": 0, "panel_refnos": [], "member_count": 0 },
             { "refno": "24381_230", "room_num": "R10", "name": "/1RX-RM01-R10", "dbnum": 7997, "panel_count": 2, "panel_refnos": ["24381_231", "24381_232"], "member_count": null },
             { "refno": "24381_355", "room_num": "R2", "name": "/1RX-RM01-R2", "dbnum": 7997, "panel_count": 1, "panel_refnos": ["24381_356"] }
         ]
     }"#;
+
+    #[test]
+    fn registered_panel_ids_are_optional_and_independent_of_member_counts() {
+        let read = answer(200, READY);
+        assert_eq!(read.rooms[1].panel_refnos, Some(Vec::new()));
+        assert_eq!(read.rooms[2].panel_refnos, Some(vec!["24381_231".into(), "24381_232".into()]));
+        let parse = |field: &str| {
+            let body = format!(r#"{{"status":"ready","rooms":[{{"refno":"1_1","panel_count":2{field}}}]}}"#);
+            answer(200, &body).rooms.remove(0)
+        };
+        let row = parse(r#", "panel_refnos":["2_8","1_3"]"#);
+        assert_eq!(row.panel_refnos, Some(vec!["2_8".into(), "1_3".into()]));
+        assert_eq!(parse("").panel_refnos, None);
+        assert_eq!(row.missing_panel_refnos, None);
+        let gaps = |ids: &str| parse(&format!(r#", "panel_refnos":["2_8","1_3"], "missing_panel_refnos":{ids}"#)).missing_panel_refnos;
+        assert_eq!(gaps(r#"["1_3"]"#), Some(vec!["1_3".into()]));
+        assert_eq!(gaps("[]"), Some(vec![]));
+        assert_eq!(gaps(r#"["2_8","2_8"]"#), None);
+        assert_eq!(gaps(r#"["2_9"]"#), None);
+        for ids in ["null", "[]", r#"["2_8"]"#, r#"["2_8",null]"#, r#"["2_8","2_8"]"#, r#"["2_8","1_a"]"#] {
+            let row = parse(&format!(r#", "panel_refnos":{ids}"#));
+            assert_eq!(row.panel_count, 2);
+            assert_eq!(row.panel_refnos, None);
+        }
+    }
+
+    #[test]
+    fn room_breakdown_is_optional_complete_and_independent_of_the_room_database() {
+        let parsed = |map: &str| {
+            let body = READY.replace(r#""member_count": 482"#, &format!(r#""member_count": 482, "member_counts_by_dbnum": {map}"#));
+            answer(200, &body).rooms.remove(0)
+        };
+        let row = parsed(r#"{"8000":480,"8012":2}"#);
+        assert_eq!(row.dbnum, Some(7997));
+        assert_eq!(row.member_counts_by_dbnum, Some([("8000".to_string(), 480), ("8012".to_string(), 2)].into()));
+        assert_eq!(answer(200, READY).rooms[0].member_counts_by_dbnum, None);
+        for map in [r#"{"8000":4}"#, r#"{"0":482}"#, r#"{"8000":1.5}"#, r#"{"8000":483}"#, "null"] {
+            let row = parsed(map);
+            assert_eq!(row.member_count, Some(482));
+            assert_eq!(row.member_counts_by_dbnum, None);
+        }
+        assert_eq!(breakdown(&Json::Obj(vec![]), 0), Some(Default::default()));
+    }
 
     #[test]
     fn a_ready_answer_becomes_the_list_with_counts() {

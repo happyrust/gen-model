@@ -6,6 +6,8 @@ import { defineComponent, h, nextTick } from 'vue';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import AppTooltip from '../../src/components/common/AppTooltip.vue';
 import CreateSiteModal from '../../src/modals/CreateSiteModal.vue';
+import { useFleetStore } from '../../src/stores/fleetStore';
+import { useJobsStore } from '../../src/stores/jobsStore';
 import { useSiteStore } from '../../src/stores/siteStore';
 import { useStatusStore } from '../../src/stores/statusStore';
 import { useUiStore } from '../../src/stores/uiStore';
@@ -67,6 +69,87 @@ const cfg = {
   services: [{ name: 'database', port: 8009 }, { name: 'backend', port: 8022 }, { name: 'rs_server', port: 9098 }, { name: 'frontend', port: 3100 }],
   listen: { loopback_only: false }, database: { host: '10.0.0.5', user: 'root', password_set: false }, rooms: null
 };
+
+describe('部署向导中的工程配置与核对', () => {
+  const guidedCfg = { ...cfg, init: { auto_new: false, dbnums: [] }, rooms: { enabled: false } };
+  const info = { schema: 1, caps: ['sites.v1'] };
+  const probe = { exists: true, readable: true, is_dir: true };
+  function reply(p: string) {
+    if (p === '/v1/status') return firstRun;
+    if (p === '/v1/config') return guidedCfg;
+    if (p === '/v1/info') return info;
+    if (p === '/v1/fs/probe') return probe;
+    if (p === '/v1/e3d/mdbs') return { mdbs: ['ALL'] };
+    return { job_id: 2 };
+  }
+  it('先只读核对、不展示口令，确认后启动，留在部署向导', async () => {
+    answer = reply;
+    const { ui, site, el, status } = open();
+    const start = vi.spyOn(status, 'startStack').mockResolvedValue();
+    vi.spyOn(useJobsStore(), 'waitJobDone').mockResolvedValue({});
+    ui.switchView('wizard');
+    await site.openGuidedSite();
+    await settle();
+    expect(el<HTMLInputElement>('site-room-enabled').checked).toBe(true);
+    expect(site.view.advanced).toBe(false);
+    el<HTMLInputElement>('site-db-pass').value = 'private-test-value';
+    await site.createAndStartSite();
+    expect(site.view.review).toContain('Sample');
+    expect(site.view.review).not.toContain('private-test-value');
+    expect(sent.every(s => s.startsWith('GET '))).toBe(true);
+    await site.createAndStartSite();
+    expect(sent).toContain('PUT /v1/config/project');
+    expect(start).toHaveBeenCalledOnce();
+    expect(ui.curView).toBe('wizard');
+    expect(site.guidedStarted).toBe(1);
+    expect(el<HTMLInputElement>('site-db-pass').value).toBe('');
+    expect(ui.isModalOpen('site-modal')).toBe(false);
+  });
+
+  it.each([{ auto_new: true, dbnums: [] }, { auto_new: false, dbnums: [8010] }])('自动初始化范围不为空时不改首次配置 %o', async init => {
+    answer = p => p === '/v1/config' ? { ...guidedCfg, init } : reply(p);
+    const { site } = open();
+    await site.openGuidedSite();
+    expect(site.view.createOff).toBe(true);
+    expect(site.view.msgText).toContain('自动初始化');
+    await site.createAndStartSite();
+    expect(sent.every(s => s.startsWith('GET '))).toBe(true);
+  });
+
+  it('额外站点先建后查新站点的配置，不读取已有站点的设置', async () => {
+    const { ui, site, el, status } = open();
+    const start = vi.spyOn(status, 'startStack').mockResolvedValue();
+    const creating: unknown[] = [];
+    ui.askConfirm = async () => true;
+    vi.stubGlobal('fetch', async (url: string, o: RequestInit) => {
+      const p = url.split('?')[0];
+      if (p === '/v1/status') return json(hasSite);
+      if (p === '/v1/sites/new-defaults') return json({ can_create: true, loopback_only: true, ports: { database: 8109, backend: 8122, rs_server: 9198, frontend: 3200 } });
+      if (p === '/v1/sites') {
+        if (o.method === 'POST') creating.push(JSON.parse(String(o.body)).start);
+        return json({ site: 'B', job_id: 7 });
+      }
+      if (p === '/v1/jobs/7') return json({ state: 'done', exit_code: 0 });
+      if (p.endsWith('/config')) {
+        sent.push(p);
+        return json({ ...guidedCfg, init: { auto_new: true, dbnums: [] } });
+      }
+      return json(reply(p));
+    });
+    await site.openGuidedSite();
+    el<HTMLInputElement>('site-e3d-root').value = cfg.project.e3d_root;
+    el<HTMLInputElement>('site-name').value = 'B';
+    el<HTMLInputElement>('site-code').value = '9003';
+    await site.createAndStartSite();
+    await site.createAndStartSite();
+    expect(creating).toEqual([false, false]);
+    expect(sent).toEqual(['/v1/sites/B/config']);
+    expect(start).not.toHaveBeenCalled();
+    expect(useFleetStore().curSite).toBe('B');
+    expect(site.guidedStarted).toBe(1);
+    expect(ui.curView).toBe('wizard');
+  });
+});
 
 describe('创建站点向导的弹窗', () => {
   it('常驻页面、缺省收着；role=dialog、aria-modal，标题由 aria-labelledby 指明', () => {

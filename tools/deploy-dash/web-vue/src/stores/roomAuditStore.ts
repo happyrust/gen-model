@@ -4,7 +4,7 @@
 import { defineStore } from 'pinia';
 import { computed, ref, watch } from 'vue';
 import { errWhy } from '../domain/status.js';
-import { api, isStale, type ApiData } from '../services/apiClient';
+import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
 import { toCsv } from './dataModel';
 import { useFleetStore } from './fleetStore';
 import { useUiStore } from './uiStore';
@@ -72,10 +72,15 @@ export function auditHead(d: ApiData): AuditHead {
   const n = Number(d.problems) || 0;
   const skipped = d.skipped_batches ? `；队列满跳过 ${d.skipped_batches} 批` : '';
   const noRoom = dbList(d).reduce((s, x) => s + (Number(x.classes && x.classes.no_room) || 0), 0);
-  const only = noRoom && noRoom === n ? '，都是房间号缺失' : noRoom ? `（其中房间号缺失 ${noRoom} 个）` : '';
+  const incomplete = !!(d.last_error || d.skipped_batches || d.queued) || dbList(d).some((x) =>
+    x.failures_total > 0 || x.stored_unchecked_roots > 0 || (x.expected_roots != null && x.roots !== x.expected_roots));
+  if (n && n === noRoom) return { text: `复核发现 ${n} 个构件无房间号，室外或管廊构件可能无需归属。${incomplete ? '部分结果待核对。' : ''}${skipped}${tail}`,
+    tone: 'warn', configured, restart, canRun: true };
+  if (!n && incomplete) return { text: '复核尚不完整，请核对复核范围与失败记录' + skipped + tail, tone: 'warn', configured, restart, canRun: true };
+  const only = noRoom ? `（其中房间号缺失 ${noRoom} 个）` : '';
   const unit = dbList(d).some((x) => x.classes) ? '个构件有问题' : '处问题';
   return n
-    ? { text: `复核发现 ${n} ${unit}${only}${skipped}${tail}`, tone: noRoom === n ? 'warn' : 'bad', configured, restart, canRun: true }
+    ? { text: `复核发现 ${n} ${unit}${only}${skipped}${tail}`, tone: 'bad', configured, restart, canRun: true }
     : { text: `复核结果全部一致${skipped}${tail}`, tone: 'ok', configured, restart, canRun: true };
 }
 
@@ -379,35 +384,31 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
     await load();
   }
 
-  async function runDbnum(dbnum: number): Promise<void> {
+  async function submit(dbnum?: number): Promise<void> {
+    if (busy.value) return;
     busy.value = true;
+    const scope = dbnum == null ? '全部库' : '库 ' + dbnum;
+    msg.value = '正在准备复核' + scope + '，大库可能需要一些时间。';
     try {
-      const r = await api('/v1/rooms/audit/run', { method: 'POST', body: JSON.stringify({ dbnum }) });
-      msg.value = `已开始复核库 ${dbnum}（${r && r.roots != null ? r.roots : '?'} 个生成根）`;
-    } catch (e) {
-      if (isStale(e)) return;
-      msg.value = '复核没有开始：' + why(e);
+      try {
+        const r = await api('/v1/rooms/audit/run', { method: 'POST', body: JSON.stringify({ dbnum }) });
+        const n = dbnum == null && Array.isArray(r?.dbnums) ? r.dbnums.length : 0;
+        msg.value = `已开始复核${scope}（${n ? n + ' 个库，' : ''}${r?.roots ?? '?'} 个生成根）`;
+      } catch (e) {
+        if (isStale(e)) return;
+        const status = (e as ApiError)?.status;
+        msg.value = status && status >= 400 && status < 500 && status !== 408
+          ? '复核没有开始：' + why(e)
+          : '尚未确认复核是否开始，请先刷新查看进度，避免重复提交。' + why(e);
+      }
+      await load();
     } finally {
       busy.value = false;
     }
-    await load();
   }
-
-  /** 手动复核全部含房间的库（已算完的房间归属，不依赖 room_audit 开关） */
-  async function runAll(): Promise<void> {
-    busy.value = true;
-    try {
-      const r = await api('/v1/rooms/audit/run', { method: 'POST', body: JSON.stringify({}) });
-      const dbs = r && Array.isArray(r.dbnums) ? r.dbnums : [];
-      msg.value = `已开始复核全部库（${dbs.length ? dbs.length + ' 个库，' : ''}${r && r.roots != null ? r.roots : '?'} 个生成根）`;
-    } catch (e) {
-      if (isStale(e)) return;
-      msg.value = '复核没有开始：' + why(e);
-    } finally {
-      busy.value = false;
-    }
-    await load();
-  }
+  const runDbnum = (dbnum: number) => submit(dbnum);
+  const runAll = () => submit();
+  watch(() => fleet.epoch, () => { msg.value = ''; data.value = null; });
 
   /** 点库那一行：只看这个库；再点一次回到全部库 */
   function select(dbnum: number): void {
