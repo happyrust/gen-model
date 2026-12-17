@@ -389,6 +389,20 @@ impl IncrementHost {
         })
     }
 
+    pub(crate) fn enqueue_recovery(&self, found: &DiscoveredBatch) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_recovery(found, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
+    pub(crate) fn enqueue_replacement(&self, found: &DiscoveredBatch, token: String) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_replacement(found, token, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
     pub(crate) fn enqueue_remainder(&self, task_id: &str, found: &DiscoveredBatch) -> EnqueueOutcome {
         let now = Local::now().to_rfc3339();
         self.run_ordered(|| {

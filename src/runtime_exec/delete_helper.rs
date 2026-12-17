@@ -251,7 +251,7 @@ fn render_room_membership_delete_transaction(pe_keys: &[String]) -> String {
     crate::e3d_direct::primitives::wrap_in_transaction(&[
         render_room_membership_delete(pe_keys),
         crate::spatial::aabb_tree::render_spatial_epoch_bump(),
-        crate::spatial::member_epoch::render_room_member_epoch_bump(),
+        crate::store_ops::member_epoch::render_room_member_epoch_bump(),
     ])
     .expect("删除事务至少包含边删除与 epoch bump")
 }
@@ -266,7 +266,7 @@ async fn delete_room_membership(refnos: &[RefnoEnum], chunk_size: usize) -> anyh
     // 房间归属版本号 +1。失败也 bump：宁可多作废一次构件数缓存，也不让删了一半的边被旧数掩住。
     let outcome = delete_room_membership_unbumped(refnos, chunk_size).await;
     let bumped = execute_surreal_checked(
-        &crate::spatial::member_epoch::render_room_member_epoch_bump(),
+        &crate::store_ops::member_epoch::render_room_member_epoch_bump(),
         "bump room member epoch after deleting room membership",
     )
     .await;

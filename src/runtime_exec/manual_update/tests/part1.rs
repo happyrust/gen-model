@@ -794,21 +794,21 @@ fn a_watermark_on_a_merged_session_asks_for_a_wipe() {
 }
 
 #[test]
-fn a_manual_reinitialize_wipes_only_when_the_fresh_verdict_has_no_anomaly() {
-    for requested in [false, true] {
+fn identity_conflicts_block_every_reinit_and_rollback_requires_a_fresh_verdict() {
+    use aios_increment::ReinitCause::*;
+    for cause in [None, Some(Manual), Some(Rollback), Some(InterruptedWrite), Some(SourceReplacement)] {
         assert_eq!(
-            reinit_wipe_decision(requested, Some("文件回退".to_owned()), true),
+            reinit_wipe_decision(cause, Some("文件回退".to_owned()), true),
             ReinitWipeDecision::Wipe("检测到回退（文件回退）".to_owned())
         );
-    }
-    for requested in [false, true] {
         assert_eq!(
-            reinit_wipe_decision(requested, Some("同号多文件".to_owned()), false),
+            reinit_wipe_decision(cause, Some("同号多文件".to_owned()), false),
             ReinitWipeDecision::Skip("同号多文件".to_owned())
         );
     }
-    assert_eq!(reinit_wipe_decision(true, None, false), ReinitWipeDecision::Wipe("人工重新解析".to_owned()));
-    assert_eq!(reinit_wipe_decision(false, None, false), ReinitWipeDecision::Proceed);
+    assert_eq!(reinit_wipe_decision(Some(Manual), None, false), ReinitWipeDecision::Wipe("人工重新解析".to_owned()));
+    assert_eq!(reinit_wipe_decision(Some(Rollback), None, false), ReinitWipeDecision::Proceed);
+    assert_eq!(reinit_wipe_decision(None, None, false), ReinitWipeDecision::Proceed);
 }
 
 /// （上面 `scan_paths_never_wipe` 已钉）；执行体的清库只经 [`reinit_wipe_decision`] 一处裁。

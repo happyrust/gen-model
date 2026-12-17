@@ -41,7 +41,14 @@ pub async fn reconcile_model_coverage_at_startup(increment: &IncrementHost) {
 /// `Reinitialize`。这里只分类和排队；整库清空留在 worker 冻结点执行。
 /// [`hydrate_watermark_mirror`](crate::store_ops::dbnum_state::hydrate_watermark_mirror)
 pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHost) -> Vec<String> {
-    let states = match crate::store_ops::write_state::writing_states().await {
+    schedule_unfinished_writes_on(&aios_core::SUL_DB, increment).await
+}
+
+pub(crate) async fn schedule_unfinished_writes_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    increment: &IncrementHost,
+) -> Vec<String> {
+    let states = match aios_increment::write_state::writing_states_on(db).await {
         Ok(states) => states,
         Err(error) => {
             return vec![format!(
@@ -52,8 +59,8 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
     if states.is_empty() {
         return Vec::new();
     }
-    // 排队要的是登记行里的项目 / 库类型 / 文件路径。读不到就只回退不排队——watcher 首扫
-    let registered = crate::store_ops::dbnum_state::list_registered()
+    // 读不到登记行时保留 writing，等 watcher 发现同库任务后在冻结点转为整库重建。
+    let registered = crate::store_ops::dbnum_state::list_registered_on(db)
         .await
         .map(|rows| {
             rows.into_iter()
@@ -123,7 +130,7 @@ fn schedule_reinitialize(
         regen_roots: Vec::new(),
         catalogue_stamps: BTreeMap::new(),
     };
-    let outcome = increment.enqueue(&found, false);
+    let outcome = increment.enqueue_recovery(&found);
     format!(
         "dbnum={} 已排整库重建 intent={} task={}",
         marker.dbnum, outcome.info.intent, outcome.info.task_id
@@ -323,7 +330,8 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         // 落款读不到时这一轮不按生成器排；开关关着只点名（`generator_stale_dbnums`）。
         let stamped_generator = stamped_generators
             .as_ref()
-            .map(|stamped| stamped.get(&dbnum).and_then(|stamped| stamped.as_deref()));
+            .and_then(|stamped| stamped.get(&dbnum))
+            .map(Option::as_deref);
         if let Some(stamped_generator) = stamped_generator
             && crate::runtime_exec::generator_reconcile::generator_stale(
                 state.model_sesno,

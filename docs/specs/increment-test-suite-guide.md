@@ -1,6 +1,6 @@
 # 模型增量更新 · 自动化测试套件导览
 
-> 状态快照：2026-12-06。登记表 96 条 = `has` 93 / `corpus` 2（INC-C07/E04，Paragon 语料）/ `wontfix` 1（INC-B07，已决关单）——`partial`/`todo` 双清零；`has` 守门拆账（按最高门互斥，`python scripts/increment_cases_report.py --summary`）：**CI 自动守门 76 / 本机影子根 15 / 本机真数据 1 / 仅手工证据 1 / 未解析 0**（可叠加命中：CI 76、影子根 30、真数据 1、手工/证据 10）。
+> 2026-12-17 核对了 96 条登记项。其中 93 条已有测试，2 条依赖 Paragon 语料（INC-C07、E04），1 条已决定关闭（INC-B07）。按最高验证层级互斥统计，CI 覆盖 76 条，本机影子工程覆盖 15 条，本机真实数据和手工证据各覆盖 1 条。用 `python scripts/increment_cases_report.py --summary` 复核。
 > 权威数据源：`tests/fixtures/increment_cases.json`（登记表本体）、`tests/increment_replay/cases/*.json`（L2 用例）、`tests/fixtures/increment_budget_baseline.json`（预算基线）。
 > 分层与裁判的原始定义：`docs/plans/2026-10-25-incremental-update-automated-test-suite-plan.md`；收口规格：`docs/plans/2026-11-16-increment-test-completion-spec.md`。
 
@@ -16,11 +16,12 @@ scripts\nightly-local.ps1          # lib + registry + pml 契约 + 全量 L2 回
 
 | 层 | 命令 | 前置 | 门禁 |
 |---|---|---|---|
-| L0 lib 单测 | `cargo test -p aios-database --no-default-features --features ws,gen_model,manifold,project_hd --lib` | 无 | PR/CI 必挡（另有 `aios-server --lib` 233、`aios-e3d-record --lib` 43、`aios-probes --bin db_session_fixture` 17 纳入 PR/CI；`aios-mesh-tessellate --lib` 纳入 Linux 发版包 workflow `ubuntu-stack-package.yml`） |
-| L0 登记表钉 | `cargo test -p aios-database --no-default-features --features ws,gen_model,manifold,project_hd --test increment_cases_registry` | 无 | PR/CI 必挡（11 钉：扫描 `src/` 与 `crates/*/src/`，校验状态域/函数存在/双表互查/棘轮；配合 `python scripts/increment_cases_report.py --summary`） |
-| L0 PML 契约 | `cargo test --locked --manifest-path pml_increment_contract/Cargo.toml` | 无 | PR/CI 必挡（17 + 9 = 26 测试，含跨清单 SSOT 对齐检查） |
-| L1 离线夹具 | `cargo test -p aios-database --no-default-features --features ws,gen_model,manifold,project_hd --test pipe26229_increment ... --test increment_c3_and_room_e2e --test refno_native_api_contract --test refno_native_guards --test merge_window_midpoint --test shared_read_view_invalidation` | 无 | PR/CI 必挡（含 `increment_edge_cases`、`increment_c3_and_room_e2e` 15 条及 4 项边界/原生句柄契约测试；CI job `offline-increment-regression`；`direct_index_contract` 依赖本机真 AMS 样本，需本机运行） |
-| L2 回放（CI 保编译/自测） | `cargo test -p aios-database --no-default-features --features ws,gen_model,manifold,project_hd --test increment_replay -- --test-threads=1` | 无 | PR/CI 必挡：默认显示 `34 passed; 14 ignored`（含 `DECLARED` 与 `cases/*.json`、`unknown_keys`、早退步自检、TH-1 守护恢复与子树查询单测） |
+| L0 数据库单测 | `cargo test --locked -p aios-database --lib -- --test-threads=1` | 默认特性 | Windows CI 另按 `project_hd` 和 `project_hh` 分别运行 |
+| L0 增量队列 | `cargo test --locked -p aios-increment --lib --test formal_control_plane_bmc --test stress_control_plane` | 无 | Windows CI 验证单测、有界状态检查与并发压力 |
+| L0 登记表 | `cargo test --locked -p aios-database --test increment_cases_registry` | 无 | 核对登记项、承载函数和用例清单 |
+| L0 PML 契约 | `cargo test --locked --manifest-path pml_increment_contract/Cargo.toml` | 无 | 核对跨清单约束 |
+| L1 离线夹具 | `cargo test --locked -p aios-database --test pipe26229_increment --test equi_increment --test hvac_bran_increment --test ctray_increment --test model_impact --test increment_edge_cases --test increment_c3_and_room_e2e` | 仓内夹具 | Windows CI 还会运行会话对、原生句柄、合并窗和读视图测试 |
+| L2 回放（CI 保编译/自测） | `cargo test --locked -p aios-database --test increment_replay -- --test-threads=1` | 无 | 检查夹具清单与声明一一对应、未知键、基线引用、早退步骤、文件恢复和删除前子树查询。真实回放单列为 `ignored`。 |
 | L2 回放（推荐整档入口） | `pwsh -NoProfile -File scripts/replay/Run-L2Replay.ps1` | 本机 `D:\AVEVA\Projects\E3D3.1` + 仓根 `DbOption.toml` | 自动独立 `CARGO_TARGET_DIR`、自动预构建 `aios-server` 与 `aios-probes`、造影子根并逐项反假绿判据 |
 | L2 单案直跑 | `pwsh -NoProfile -File scripts/replay/Run-L2Replay.ps1 -Case <name>` | 同上 | 开发用（亦兼容 `cargo test -p aios-database --test increment_replay replay_<case> -- --include-ignored --exact`；缺前置显式 `panic!`） |
 | 预算门 | `python scripts/increment_budget.py collect <run_dir> --check` | 跑过 L2 的运行目录 | 用例 JSON 里 `budget_gate:true` 的链自动挂 |
@@ -61,8 +62,9 @@ L4  语料/能力门                  ──► 有则跑、无如实未验
 
 ### 2.2 L2 回放 harness（`tests/increment_replay/`）
 
-每条 `cases/*.json` 用例在 `main.rs` 中通过 `replay_cases!` 宏展开为独立的 `#[test] #[ignore]` 函数（`replay_<case>`，共 14 条），每条一套独立进程，跑的是**真监听器/调度器/worker/水位/任务表**，不需要 E3D：
-- 默认 `cargo test -p aios-database --test increment_replay` 只跑离线自测（`34 passed; 14 ignored`，含 `declared_replay_cases_match_cases_directory` 钉死 `DECLARED` 与 `cases/*.json` 一一对应、`unknown_keys` 拒绝、早退步自检与二进制定位单测、TH-1 守护恢复与子树查询单测），14 条回放用例显式记为 `ignored`（不再假绿）；
+`main.rs` 中的 `replay_cases!` 将每份 `cases/*.json` 展开为独立的 `#[test] #[ignore]` 函数。每次回放启动独立进程，使用生产监听器、调度器、worker、水位和任务表。无需启动 E3D。
+- 默认 `cargo test --locked -p aios-database --test increment_replay` 只运行离线自测。真实回放需配置影子工程并显式选择 `--ignored`。不同回放会改写相同的影子库文件，在同一影子工程下须用 `--test-threads=1` 串行执行。
+- 回放拉起的 SurrealDB 与项目启动脚本一致，默认将 `SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE` 设为 `0`，保留调用者显式设置的非空值。性能预算读取原增量服务日志，在几何和空库对拍完成后判定。
 - 本机带 `--include-ignored` 实跑时，若缺少 `AIOS_REPLAY_PROJECT_ROOT` 或仓根 `DbOption.toml`，立即显式 `panic!` 暴露前置缺失。
 
 ```
@@ -89,12 +91,15 @@ main.rs::run_case
 | 组 | 字段 | 语义 |
 |---|---|---|
 | 步进 | `to` / `timeout_secs` / `no_wait` / `half` / `rollback` | 推到哪个会话、等不等水位、文件半边/回退写入 |
-| 并发/重启 | `race` / `restart` / `push_while_down` | 保存中途撞库、冷重启、停机时推文件（启动 reconcile 路径） |
-| 前置状态 | `seed`（SurrealQL 行注入） | 造回放链造不出的水位/落款（如被并会话水位、目录落后） |
-| 失败注入 | `fail_roots` / `clear_fail_injection` / `expect_batch_parked` / `expect_batch_failure_cleared` | 数据/生成必败、park 账、清账重跑 |
-| 水位/任务 | `task_state` / `expect_intent` / `expect_reinit_trigger` / `expect_model_sesno_stay` / `expect_in_sync` | 终态、回退重建 intent、水位不动、跨库水位 |
-| 模型断言 | `unit_count` / `unit_kinds` / `generate_prime` / `generate_already_available` / `generate_budget_ms` | 单元数与 kind、触根/未触根、点查预算 |
-| 几何/房间 | `geometry_moved` / `aabb_shift` / `rooms_unchanged` / `rooms_changed` / `room_edges` / `records_present` / `records_absent` / `records_equal_to_step` | AABB 平移、房号迁移、房间边对拍、库上行出现/消失/与历史相等 |
+| 并发和重启 | `race` / `restart` / `restart_model_stage` / `push_while_down` / `kill_on_log` | 并发保存、切换模型开关、停机期间写文件，或在指定日志出现时中断写入并验证重初始化 |
+| 重建合并 | `merge_rebuild` | 暂停派发，按 `model_first` 或 `data_first` 的顺序合并请求，核对任务号与模型起点后再恢复派发 |
+| 前置状态 | `seed` / `seed_model_sesno_while_down` | 在隔离库中预置落款或水位。后者先停服务并确认写入标记为 `finished`，再修改已追平的水位行 |
+| 失败注入 | `fail_roots` / `clear_fail_injection` / `expect_failed_roots` / `expect_batch_parked` / `expect_batch_failure_cleared` | 对比失败根及次数，核对停跑和恢复。DESI 首次数据失败就停跑，META 连败三次才停跑 |
+| 水位和任务 | `task_state` / `expect_intent` / `expect_reinit_trigger` / `expect_model_sesno_stay` / `expect_in_sync` | 查看终态、重建原因、模型是否停在指定水位，以及主库或 DESI 伙伴库是否追平 |
+| 启动恢复 | `expect_model_generator` / `expect_startup_model_base` | `initial` 指初始化后的库级指纹。清除故障或恢复模型开关后，配合 `hold_primary` 与 `expect_in_sync` 等待启动收尾，核对新模型任务的起点和成功终态。起点 0 表示整库。三水位可能在生成器复核前就已相等 |
+| 模型断言 | `unit_count` / `unit_kinds` / `generate_prime` / `generate_already_available` / `generate_budget_ms` | 核对单元数、动作类型、常驻状态和点查耗时 |
+| 几何和房间 | `geometry_moved` / `aabb_shift` / `rooms_unchanged` / `rooms_changed` / `room_edges` / `rooms_equal_fresh_init` | 核对包围盒平移、房号和房间边，按需与同一会话的全新初始化逐表比较 |
+| 持久记录 | `records_present` / `records_absent` / `stash_records` / `records_equal_to_step` / `records_translation` / `restart.cold_read_only` | 删除前保存子件，删除后直查残留。按根对比历史几何及预期平移。重启冷读时要求记录来自持久库 |
 | 目录域 | `expect_catalogue_stamp_only` / `expect_catalogue_out_of_scope_behind` | stamp_only 空任务、域外落后点名 |
 | 账本 | `history_root` / `plan_totals` / `warnings_contain` / `log_must_contain` / `log_must_not_contain` | 任务历史字段、计划 totals、任务 warnings、stdout 词钉 |
 | 多库 | `companions` / `companion_to` / `hold_primary` | 伙伴库同进程、伙伴水位、主库按住不动 |
@@ -114,26 +119,46 @@ main.rs::run_case
 | `generate_rebuild_ms` | 同上但有后台任务 | gate=false 只记 | — |
 | `room_topology_ms` | `[ams-phase] phase=room_topology elapsed_ms` 非 cached | gate=false 只记 | INC-I02 分解 |
 | `task_queue_ms` | 任务 `started_at − created_at` | gate=false 只记 | INC-I04 排队段 |
-| `listener_ms` | 任务 `created_at` − `steps.jsonl` 的 `applied_at` | gate=false 只记 | INC-I04 落盘→检测段 |
+| `listener_ms` | 任务创建减夹具退出后的 `applied_at` | 只记，供历史比较 | INC-I04 旧口径 |
+| `write_to_task_ms` | `created_at − written_at` | 只记 | INC-I04 写完到创建任务 |
+| `write_to_finish_ms` | `finished_at − written_at` | 只记，含排队 | INC-I04 任务结束 |
+| `write_to_sync_ms` | `result.model_caught_up_at − written_at` | 只记，含排队 | INC-I04 追平 |
+| `write_to_sync_no_queue_ms` | 上一项减同一任务的 `started_at − created_at` | `--local-i04` 逐窗 ≤ 5000 ms | INC-I04 追平扣排队 |
+
+**本地 5 秒验收**。在本地磁盘的影子工程设置 `$env:AIOS_REPLAY_CHECK_LOCAL_I04 = '1'` 后运行 L2。只有登记了 INC-I04 的移动、跨房间、两次删除用例加验。也可以用 `python scripts/increment_budget.py check <budget.json> --local-i04` 单查。普通预算检查继续适用于共享盘、显式关闭通知和旧夹具。监听配置见[自动发现库文件变化](web-service-api.md#自动发现库文件变化)。
+
+夹具在同步写入返回、回读文件之前记录 `written_at`。按同库任务创建前最近一次写入配对，要求回读的头会话与成功增量窗的末会话一致。半写、回退、重复记录和上次任务的旧追平时间不能补足样本。合并窗从最后一次写完计时。旧夹具缺少此时间时只保留旧指标。对至多两个元素的窗口，严格检查要求每个任务都有唯一的追平样本。正常排队、故障注入的等待仍计入含排队指标。采集终点是服务记录的模型追平时刻，不含前端刷新。
+
+定位慢窗时再看 `[窗口规划]` 中的 `root_cache_T`。它是 `roots_T` 的子项，含索引摘要、内存缓存、v2 副本序列化和入队。增量窗口不等待磁盘副本，单个写线程按顺序处理，最多另排一份。队列满或不可用时跳过这份副本，计入 `/health` 的 `root_set_cache.disk_queue_skipped`。初始化等待写入尝试完成。缓存未命中或校验不符时从源文件枚举，模型水位与生成器指纹不依赖缓存落盘。
 
 ## 3. 已覆盖的情况
 
-### 3.1 L2 回放链（14 条独立 `#[ignore]` 用例，全绿）
+### 3.1 L2 回放链（22 条独立用例）
+
+先核对业务断言和要求的全新初始化对拍，再从增量进程的原始日志检查耗时。性能预算沿用 `tests/fixtures/increment_budget_baseline.json`。
 
 | 用例 | 库 | 台账 | 登记项 | 演的是什么 |
 |---|---|---|---|---|
 | ams8000-equi-move-chain | 8000 | init→725，9 步 | B06 C03/04 D01/04 F02/03/04 G02 H01/04 I01/02/04/05 | 主力链：位移 transform、登录窗、回退→reinitialize、冷重启投影守恒、跨房位移、保存中途 race、任务历史/翻页/changes、预算门 |
-| ams8000-equi-room-cross | 8000 | init→731，4 步 | G01/02 I01/02/04/05 | 跨房位移 R224→{R124,R144,R413}→R224、链尾整库 rebuild 后房间边逐边相等（RI-12） |
+| ams8000-equi-room-cross | 8000 | init→731，4 步 | G01/02 I01/02/04/05 | 跨房位移 R224→{R124,R144,R411,R413}→R224、732 与全新初始化逐表对拍，链尾整库 rebuild 后房间边逐边相等（RI-12） |
 | ams8000-equi-rotate-chain | 8000 | init→735，2 步 | A06 C08 D01 G01 | 整根只转方位→kind=transform、转后与整库重建 records/边逐条相等、DBMDAT 尾窗零单元 |
-| ams8000-room-structure-chain | 8000 | init→1923，6 步 | G03 | 真 suite 会话：PANE 挪属/PAVE 局部位移/FRMW 改名（零模型单元）后三张房表与全新初始化逐行相等 |
-| ams8000-equi-fail-inject | 8000 | init→725，3 步 | F05 H05 | 727 注入生成必败→任务 partial、model_sesno 不推、728 清钩后模型侧重跑补上 |
+| ams8000-room-structure-chain | 8000 | init→1923，6 步 | G03 | 1925 和 1933 核对几何变化，1941 和 1945 核对结构板退出和恢复房间面板身份，四次都将三张房间表与空库初始化逐行比较 |
+| ams8000-equi-fail-inject | 8000 | init→725，3 步 | F05 H05 | 727 确认失败根与双水位分离，728 恢复后核对两根记录、世界坐标、包围盒、冷读及整库重建 |
+| ams8000-model-stage-restart | 8000 | init→725，4 步 | — | 正常空窗推进，停模型时只提交数据，重启后无新保存补齐 726→727，再推 728 并冷读 |
+| ams8000-interrupted-write | 8000 | init→725，1 步 | — | 冻结复核前终止服务，核对 writing、重初始化任务、finished 和几何 |
+| ams8000-merged-rebuild | 8000 | init→725，2 步 | — | 按两种顺序合并重建和数据窗，核对同一任务号、起点 0 和未变更根 |
+| ams8000-merged-rebuild-failure | 8000 | init→725，2 步 | — | 未移动根生成失败时保留旧指纹，清除故障后不再保存。等启动收尾，核对起点 0 的整库任务、恢复的指纹及两根几何 |
+| ams8000-same-dbnum-queue-merge | 8000 | init→725，6 步 | — | 连续两轮快速保存，同库并窗后与起始几何对拍 |
+| ams8000-stress-freeze-race-rollback-storm | 8000 | init→725，11 步 | — | 冻结时继续保存、回滚后突发保存，冷重启和重建对拍 |
+| ams8000-stress-multi-db-concurrent-burst | 8000+7997+7741 | init→725，6 步 | — | 三库同时保存并限制数据事务大小 |
+| ams8000-stress-room-structure-burst-merge | 8000 | init→1923，9 步 | — | 房间结构连续并窗，核对多次全新初始化和整库重建 |
 | ams8000-equi-data-fail-park | 8000 | init→725，2 步 | H02 | 数据批失败一次即记败并停止自动重跑（park），新会话清账追平 |
 | ams8000-two-db-park-isolation | 8000+7997 | init→725，3 步 | H03 | 主库 726 注败 park 期间伙伴库 443→444 照常追平（失败不连坐）；链尾 execute 勾 8000 → unselected=[7997] |
-| ams8000-catalogue-stamp-only | 8000 | init→725，0 步 | E02 | seed 目录库落款落后且无引用者 → 启动/周期/execute 三入口排 stamp_only 空任务并盖落款 |
-| ams8000-catalogue-out-of-scope | 8000 | init→725，0 步 | E03 | seed 域外库落款落后 → 周期拍安静、/health 点名 behind_out_of_scope_libraries |
-| ams7741-merge-window | 7741 | init→2，2 步 | T04 | 真 MERGE 链 {1,2,76..91}+seed 水位 75：数据/模型基锚滑到留存 2 折叠重报被并区间（18+2）、push_while_down 后启动窗降级落账 |
-| ams7997-plan-chain | 7997 | init→443，4 步 | I02 | 7997 小库四窗全过（R4 补齐每步 `unit_count=0` 与 `plan_totals` 语义断言），plan_ms 中位 1107 ≤1500（I02 修复后预算门全绿） |
-| db8000-two-delete | 8000 | init→24，2 步 | B01 I01/02/04/05 J01/02 | issue-019 父子跨会话删除净窗口=终态；链尾 /update/execute 回执形状 + /health 目录格 |
+| ams8000-catalogue-stamp-only | 8000 | init→725，0 步 | E02 | 启动复核后注入旧目录版本。检查周期复核仅排空任务、版本前移，下一轮不再排队 |
+| ams8000-catalogue-out-of-scope | 8000 | init→725，0 步 | E03 | 启动复核后预置监听范围外的旧版本。周期复核在健康接口标明该库，日志和队列保持不变 |
+| ams7741-merge-window | 7741 | init→2，3 步 | T04 | 真 MERGE 链 {1,2,76..91}+seed 水位 75：数据/模型基锚滑到留存 2 折叠重报被并区间（18+2）、push_while_down 后启动窗降级落账 |
+| ams7997-plan-chain | 7997 | init→443，4 步 | I02 | 6,772 个根的元数据窗口，核对零单元、规划统计和耗时预算 |
+| db8000-two-delete | 8000 | init→24，2 步 | B01 I01/02/04/05 J01/02 | 删除前保存子树成员，删除后按旧成员核对模型行与房间边，再检查人工执行和目录状态 |
 | amssys-sys-batch | 8191 SYST | init→1455，1 步 | I03 | 真 SYST 库 1455→1456 一窗一改 DBMDAT（R4 补齐 `unit_count=0` 与 `warnings_contain` 断言）：620/736ms ≤2000 入 sys_batch_ms 门；顺带钉住 meta 覆盖门早退 |
 | t4-whole-library-retry-limit | 8000 | init→725，2 步 | GH-170 | seed 整库重试上限场景（hold_primary + 注入） |
 
@@ -195,7 +220,9 @@ main.rs::run_case
 
 **H 组·失败与回退韧性（5）**：H01 保存中途被看见→failed→后继 supersedes；H02 数据批失败一次记败+停重跑；H03 一库失败不连坐另一库；H04 回退→reinitialize 后新世代续跑；H05 生成失败留待重试、水位不动。
 
-**I 组·性能预算（6，全部预算门在挂）**：I01 房间快照 ≤200ms/根；I02 plan 1 元素窗 ≤1s（双库挂门）；I03 SYS 批次 ≤2s（620/736ms 实测）；I04 SAVEWORK→in_sync ≤5s 三段分解（window_batch 挂门、queue/listener 只记）；I05 未触根 generate ≤100ms；I06 room.lookup 点查 ≤100ms（实测 p50 29ms）。
+**I 组·性能预算（6 项）**
+
+I01 房间快照目标为每根 200 ms，I02 单元素窗规划目标为 1 秒，I03 SYS 批次目标为 2 秒。I04 默认检查批次耗时，单独记录排队和监听时间。在本地启用 `AIOS_REPLAY_CHECK_LOCAL_I04=1` 后，移动、跨房间和两次删除用例还会逐个检查至多两个元素的窗口，要求写完至模型追平扣除排队后不超过 5 秒。I05 未触根 generate 和 I06 room.lookup 点查的目标均为 100 ms。各项的实际验收阈值见上方预算表和基线文件。
 
 **J 组·HTTP 面契约（3）**：J01 /update/execute 202 形状/unselected/warnings；J02 /health 目录核对格；J03 /dbnums 三水位相等即 in_sync、/tasks 字段集不缩。
 

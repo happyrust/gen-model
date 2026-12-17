@@ -9,7 +9,7 @@ use crate::batch_queue::{self, BatchIntent, BatchState, DataBatch, Enqueued, Nex
 use crate::effects::{
     AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, ControlEffect, ControlPlaneConfig,
     DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome, EnqueuedBatchInfo,
-    FrozenBatch, LinkGateState, NodeOrigin, QueueRow, RegenRoot, TaskRowCells,
+    FrozenBatch, LinkGateState, NodeOrigin, QueueRow, RegenRoot, ReinitCause, TaskRowCells,
 };
 use crate::essential::{
     self, Book, FailureSight, KnownLibrary, Observation, RowSight, Sights, StartupPoll,
@@ -30,10 +30,31 @@ pub fn initial_auto_work_armed(startup_autorun: bool, watch_scope_active: bool) 
 }
 
 pub fn reinit_trigger(intent: BatchIntent, reinit_requested: bool) -> Option<&'static str> {
-    match (intent, reinit_requested) {
-        (BatchIntent::Reinitialize, true) => Some("manual"),
-        (BatchIntent::Reinitialize, false) => Some("rollback"),
-        _ => None,
+    discovered_cause(intent, reinit_requested).map(ReinitCause::as_str)
+}
+
+fn discovered_cause(intent: BatchIntent, manual: bool) -> Option<ReinitCause> {
+    (intent == BatchIntent::Reinitialize).then_some(if manual {
+        ReinitCause::Manual
+    } else {
+        ReinitCause::Rollback
+    })
+}
+
+enum EnqueueSource {
+    Discovery,
+    Remainder,
+    InterruptedWrite,
+    SourceReplacement(String),
+}
+
+impl EnqueueSource {
+    fn cause(&self, found: &DiscoveredBatch) -> Option<ReinitCause> {
+        match self {
+            Self::Discovery | Self::Remainder => discovered_cause(found.intent, found.reinit_requested),
+            Self::InterruptedWrite => Some(ReinitCause::InterruptedWrite),
+            Self::SourceReplacement(_) => Some(ReinitCause::SourceReplacement),
+        }
     }
 }
 
@@ -60,6 +81,7 @@ struct RowMeta {
     path: PathBuf,
     file_name: String,
     frozen_source_token: Option<String>,
+    reinit_cause: Option<ReinitCause>,
     regen_roots: Vec<RegenRoot>,
     catalogue_stamps: BTreeMap<u32, u32>,
     node_origin: Option<NodeOrigin>,
@@ -69,6 +91,17 @@ struct RowMeta {
 }
 
 impl RowMeta {
+    fn merge_cause(&mut self, incoming: Option<ReinitCause>) {
+        // 人工请求与替代轮次都必须保留清库语义。启动恢复仅在旧标记仍在时生效。
+        use ReinitCause::*;
+        self.reinit_cause = match (self.reinit_cause, incoming) {
+            (Some(Manual), _) | (_, Some(Manual)) => Some(Manual),
+            (Some(SourceReplacement), _) | (_, Some(SourceReplacement)) => Some(SourceReplacement),
+            (Some(InterruptedWrite), _) | (_, Some(InterruptedWrite)) => Some(InterruptedWrite),
+            (prior, new) => prior.or(new),
+        };
+    }
+
     fn has_model_work(&self) -> bool {
         !self.regen_roots.is_empty() || !self.catalogue_stamps.is_empty()
     }
@@ -176,11 +209,11 @@ fn batch_detail(
     detail
 }
 
-fn row_source(meta: &RowMeta, batch: &DataBatch) -> &'static str {
+fn row_source(meta: &RowMeta) -> &'static str {
     if meta.node_origin.is_some() {
         "node_generate"
-    } else if let Some(trigger) = reinit_trigger(batch.intent, batch.reinit_requested) {
-        trigger
+    } else if let Some(cause) = meta.reinit_cause {
+        cause.as_str()
     } else if meta.rescan {
         "rescan"
     } else {
@@ -285,6 +318,46 @@ struct ControlPlaneInner {
 
 pub struct BatchControlPlane {
     inner: Mutex<ControlPlaneInner>,
+}
+
+impl ControlPlaneInner {
+    /// 在合并 queued 行之前匹配同一回退，避免重排或缩短无关的后继任务。
+    fn running_rollback(&self, found: &DiscoveredBatch) -> Option<EnqueueOutcome> {
+        let meta = self.meta.get(&(found.dbnum, true))?;
+        if meta.reinit_cause != Some(ReinitCause::Rollback)
+            || !meta.project.eq_ignore_ascii_case(&found.project)
+            || meta.path != found.path
+            || meta.file_name != found.file_name
+            || !found.regen_roots.is_empty()
+            || !found.catalogue_stamps.is_empty()
+        {
+            return None;
+        }
+        let row = self.queue.iter().find(|row| {
+            row.dbnum == found.dbnum
+                && row.state == BatchState::Running
+                && row.intent == BatchIntent::Reinitialize
+                && row.db_type.eq_ignore_ascii_case(&found.db_type)
+                && row.end_sesno == found.file_latest_sesno
+        })?;
+        Some(EnqueueOutcome {
+            outcome: Enqueued::AlreadyCovered,
+            entered_epoch: false,
+            info: EnqueuedBatchInfo {
+                task_id: meta.task_id.clone(),
+                dbnum: row.dbnum,
+                db_type: row.db_type.clone(),
+                phase: row.phase.as_str(),
+                epoch_id: row.epoch_id,
+                intent: row.intent.as_str(),
+                reinit_trigger: meta.reinit_cause.map(ReinitCause::as_str),
+                model_start_sesno: row.model_start_sesno,
+                position: 0,
+                start_sesno: row.start_sesno,
+                end_sesno: row.end_sesno,
+            },
+        })
+    }
 }
 
 pub struct DataWriteGuard<'a> {
@@ -696,7 +769,32 @@ impl BatchControlPlane {
         now_rfc3339: &str,
         new_task_id: impl FnMut() -> String,
     ) -> (EnqueueOutcome, Vec<ControlEffect>) {
-        self.enqueue_inner(found, hold, None, now_rfc3339, new_task_id)
+        self.enqueue_inner(found, hold, None, now_rfc3339, new_task_id, EnqueueSource::Discovery)
+    }
+
+    #[must_use]
+    pub fn enqueue_recovery(
+        &self,
+        found: &DiscoveredBatch,
+        now_rfc3339: &str,
+        new_task_id: impl FnMut() -> String,
+    ) -> (EnqueueOutcome, Vec<ControlEffect>) {
+        assert_eq!(found.intent, BatchIntent::Reinitialize);
+        self.enqueue_inner(found, false, None, now_rfc3339, new_task_id, EnqueueSource::InterruptedWrite)
+    }
+
+    #[must_use]
+    pub fn enqueue_replacement(
+        &self,
+        found: &DiscoveredBatch,
+        token: String,
+        now_rfc3339: &str,
+        new_task_id: impl FnMut() -> String,
+    ) -> (EnqueueOutcome, Vec<ControlEffect>) {
+        assert_eq!(found.intent, BatchIntent::Reinitialize);
+        self.enqueue_inner(
+            found, false, None, now_rfc3339, new_task_id, EnqueueSource::SourceReplacement(token),
+        )
     }
 
     /// 截窗与后继入队必须在同一把锁下完成，避免冻结右端把未提交的余量判作已覆盖。
@@ -708,7 +806,7 @@ impl BatchControlPlane {
         now_rfc3339: &str,
         new_task_id: impl FnMut() -> String,
     ) -> (EnqueueOutcome, Vec<ControlEffect>) {
-        self.enqueue_inner(found, false, Some(task_id), now_rfc3339, new_task_id)
+        self.enqueue_inner(found, false, Some(task_id), now_rfc3339, new_task_id, EnqueueSource::Remainder)
     }
 
     fn enqueue_inner(
@@ -718,7 +816,10 @@ impl BatchControlPlane {
         remainder_of: Option<&str>,
         now_rfc3339: &str,
         mut new_task_id: impl FnMut() -> String,
+        source_kind: EnqueueSource,
     ) -> (EnqueueOutcome, Vec<ControlEffect>) {
+        let remainder = matches!(source_kind, EnqueueSource::Remainder);
+        let cause = source_kind.cause(found);
         let mut effects = Vec::new();
         let (outcome, rewrites_detail, origin, trace_payload) = {
             let mut inner = self.lock();
@@ -750,6 +851,13 @@ impl BatchControlPlane {
                     ));
                 }
                 inner.phase.arm();
+            }
+
+            if !remainder && cause == Some(ReinitCause::Rollback)
+                && let Some(covered) = inner.running_rollback(found)
+            {
+                effects.push(ControlEffect::WakeWorkers);
+                return (covered, effects);
             }
 
             let prior_queued = inner
@@ -860,6 +968,7 @@ impl BatchControlPlane {
                     }
                 }
                 Some(row) => {
+                    let source = match source_kind { EnqueueSource::SourceReplacement(token) => Some(token), _ => None };
                     let merging = matches!(outcome, Enqueued::Merged | Enqueued::AlreadyCovered);
                     let existing = merging
                         .then(|| inner.meta.get(&(found.dbnum, false)).map(|m| m.task_id.clone()))
@@ -867,10 +976,11 @@ impl BatchControlPlane {
                     let task_id = match existing {
                         Some(task_id) => {
                             if let Some(meta) = inner.meta.get_mut(&(found.dbnum, false)) {
+                                meta.merge_cause(cause);
                                 // 余量合入较新的后继时保留它的文件身份。目标变化时旧令牌不能继续使用。
                                 if row.end_sesno == found.file_latest_sesno {
-                                    if meta.path != found.path || prior_queued.is_some_and(|(_, end)| end != row.end_sesno) {
-                                        meta.frozen_source_token = None;
+                                    if source.is_some() || meta.path != found.path || prior_queued.is_some_and(|(_, end)| end != row.end_sesno) {
+                                        meta.frozen_source_token = source;
                                     }
                                     meta.path = found.path.clone();
                                     meta.file_name = found.file_name.clone();
@@ -950,7 +1060,8 @@ impl BatchControlPlane {
                                     project: found.project.clone(),
                                     path: found.path.clone(),
                                     file_name: found.file_name.clone(),
-                                    frozen_source_token: None,
+                                    frozen_source_token: source,
+                                    reinit_cause: cause,
                                     regen_roots: found.regen_roots.clone(),
                                     catalogue_stamps: found.catalogue_stamps.clone(),
                                     node_origin: None,
@@ -971,7 +1082,8 @@ impl BatchControlPlane {
                         phase: row.phase.as_str(),
                         epoch_id: row.epoch_id,
                         intent: row.intent.as_str(),
-                        reinit_trigger: reinit_trigger(row.intent, row.reinit_requested),
+                        reinit_trigger: inner.meta.get(&(row.dbnum, false))
+                            .and_then(|meta| meta.reinit_cause).map(ReinitCause::as_str),
                         model_start_sesno: row.model_start_sesno,
                         position,
                         start_sesno: row.start_sesno,
@@ -1264,7 +1376,7 @@ impl BatchControlPlane {
                 end_sesno: row.end_sesno,
                 previous_observed_sesno: row.previous_observed_sesno,
                 frozen_source_token: row_meta.frozen_source_token,
-                reinit_requested: row.reinit_requested,
+                reinit_cause: row_meta.reinit_cause,
                 regen_roots: row_meta.regen_roots,
                 catalogue_stamps: row_meta.catalogue_stamps,
             },
@@ -1399,7 +1511,6 @@ impl BatchControlPlane {
         let running_intent = inner.queue[running_index].intent;
         let running_start = inner.queue[running_index].start_sesno;
         let mut running_model_start = inner.queue[running_index].model_start_sesno;
-        let running_reinit_requested = inner.queue[running_index].reinit_requested;
         let end_changed = inner.queue[running_index].end_sesno != end_sesno;
         if end_changed {
             inner.queue[running_index].end_sesno = end_sesno;
@@ -1501,9 +1612,9 @@ impl BatchControlPlane {
         let running_meta_snapshot = inner
             .meta
             .get(&(dbnum, true))
-            .map(|m| (m.task_id.clone(), m.node_origin.clone()));
+            .map(|m| (m.task_id.clone(), m.node_origin.clone(), m.reinit_cause));
         let mut effects = Vec::new();
-        if let Some((task_id, running_origin)) = running_meta_snapshot {
+        if let Some((task_id, running_origin, cause)) = running_meta_snapshot {
             if end_changed {
                 effects.push(ControlEffect::SetFrozenRange {
                     task_id: task_id.clone(),
@@ -1521,7 +1632,7 @@ impl BatchControlPlane {
                         running_intent.as_str(),
                         running_model_start,
                         end_sesno,
-                        reinit_trigger(running_intent, running_reinit_requested),
+                        cause.map(ReinitCause::as_str),
                         running_origin.as_ref(),
                     ),
                 });
@@ -1578,7 +1689,7 @@ impl BatchControlPlane {
             row.intent.as_str(),
             row.model_start_sesno,
             row.end_sesno,
-            reinit_trigger(row.intent, row.reinit_requested),
+            meta.reinit_cause.map(ReinitCause::as_str),
             Some(&origin),
         );
         (
@@ -1784,7 +1895,7 @@ impl BatchControlPlane {
             notes_by_id.insert(
                 meta.task_id.clone(),
                 RowNotes {
-                    source: row_source(meta, b),
+                    source: row_source(meta),
                     origin_refno: meta.node_origin.as_ref().map(|origin| origin.refno.clone()),
                     startup_essential: b.startup_essential,
                     startup_room: b.startup_room,
@@ -2171,11 +2282,8 @@ fn snapshot_from_inner(inner: &ControlPlaneInner) -> Vec<QueueRow> {
         .iter()
         .map(|b| {
             let running = b.state == BatchState::Running;
-            let task_id = inner
-                .meta
-                .get(&(b.dbnum, running))
-                .map(|m| m.task_id.clone())
-                .unwrap_or_default();
+            let meta = inner.meta.get(&(b.dbnum, running));
+            let task_id = meta.map(|m| m.task_id.clone()).unwrap_or_default();
             QueueRow {
                 task_id,
                 dbnum: b.dbnum,
@@ -2185,7 +2293,7 @@ fn snapshot_from_inner(inner: &ControlPlaneInner) -> Vec<QueueRow> {
                 blocked_by_phase: (!inner.phase.allows_dbnum(b.phase, b.epoch_id, Some(b.dbnum)))
                     .then_some(current_phase_fallback),
                 intent: b.intent.as_str(),
-                reinit_trigger: reinit_trigger(b.intent, b.reinit_requested),
+                reinit_trigger: meta.and_then(|m| m.reinit_cause).map(ReinitCause::as_str),
                 model_start_sesno: b.model_start_sesno,
                 state: match (running, b.held) {
                     (true, _) => "running",
@@ -3425,4 +3533,68 @@ mod tests {
         assert_eq!(emitted[0]["dbnum"], serde_json::json!(8000));
         assert_eq!(emitted[0]["pause_exempt"], serde_json::json!(true));
     }
+    #[test]
+    fn duplicate_rollback_reports_the_running_task_without_overwriting_its_successor() {
+        for target in [0, 726] {
+            for successor in [None, Some(BatchIntent::ApplyWindow), Some(BatchIntent::ModelOnly)] {
+                let cp = plane();
+                let mut id = next_id();
+                let mut rollback = DiscoveredBatch {
+                    intent: BatchIntent::Reinitialize,
+                    model_start_sesno: Some(0),
+                    previous_observed_sesno: 731,
+                    ..found(8000, 0, target)
+                };
+                let first = cp.enqueue(&rollback, false, "first", &mut id).0;
+                let running = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                cp.record_frozen_source(8000, true, "current".into());
+                let next = successor.map(|intent| {
+                    let mut request = found(8000, target, target + 2);
+                    request.intent = intent;
+                    if intent == BatchIntent::ModelOnly {
+                        request.model_start_sesno = Some(target);
+                        request.regen_roots.push(RegenRoot {
+                            refno: "24384/24776".into(),
+                            noun: "EQUI".into(),
+                        });
+                        request.catalogue_stamps.insert(7001, 12);
+                    }
+                    let queued = cp.enqueue(&request, true, "next", &mut id).0;
+                    cp.record_frozen_source(8000, false, "next".into());
+                    (queued, request)
+                });
+                rollback.epoch_id = 99;
+                let (receipt, effects) = cp.enqueue(&rollback, false, "again", &mut id);
+                assert_eq!(receipt.outcome, Enqueued::AlreadyCovered, "{target} {successor:?}");
+                assert_eq!(receipt.info.task_id, first.info.task_id);
+                assert_eq!(receipt.info.position, 0);
+                assert_eq!(receipt.info.start_sesno, running.start_sesno);
+                assert_eq!(receipt.info.end_sesno, target);
+                assert_eq!(receipt.info.epoch_id, running.epoch_id);
+                assert_eq!(receipt.info.reinit_trigger, Some("rollback"));
+                assert!(!receipt.entered_epoch);
+                assert!(effects.iter().all(|effect| matches!(
+                    effect, ControlEffect::WakeWorkers | ControlEffect::PrintLine(_)
+                )));
+                cp.finish(8000);
+                if let Some((queued, request)) = next {
+                    let rows = cp.snapshot();
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0].state, "held");
+                    assert_eq!(rows[0].epoch_id, request.epoch_id);
+                    let _ = cp.enqueue(&request, false, "release", &mut id);
+                    let job = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                    assert_eq!(job.task_id, queued.info.task_id);
+                    assert_eq!(job.intent, request.intent);
+                    assert_eq!(job.end_sesno, target + 2);
+                    assert_eq!(job.frozen_source_token.as_deref(), Some("next"));
+                    assert_eq!(job.regen_roots, request.regen_roots);
+                    assert_eq!(job.catalogue_stamps, request.catalogue_stamps);
+                } else {
+                    assert!(cp.snapshot().is_empty());
+                }
+            }
+        }
+    }
+
 }

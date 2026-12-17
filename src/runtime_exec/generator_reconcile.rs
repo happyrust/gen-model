@@ -34,13 +34,19 @@ pub(crate) use aios_increment::reconcile::{generator_recovery_plan, generator_st
 /// 水位行上的库级生成器落款：`dbnum → model_generator`。只选两列、不经水位镜像（镜像行没有这一格，读一次表就够）；
 /// 盖过模型水位的库才有意义，没盖过的不收。
 pub(crate) async fn stamped_generators() -> anyhow::Result<BTreeMap<u32, Option<String>>> {
+    stamped_generators_on(&aios_core::SUL_DB).await
+}
+
+async fn stamped_generators_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+) -> anyhow::Result<BTreeMap<u32, Option<String>>> {
     #[derive(serde::Deserialize)]
     struct Row {
         dbnum: u32,
         #[serde(default)]
         model_generator: Option<String>,
     }
-    let mut response = aios_core::SUL_DB
+    let mut response = db
         .query(
             "SELECT dbnum, model_generator FROM dbnum_watermark \
              WHERE dbnum != NONE AND model_sesno != NONE AND model_sesno > 0;",
@@ -195,9 +201,12 @@ pub async fn reconcile_generator_now(
         {
             continue;
         }
+        // 两次读取之间水位可能已清零。只有正水位行缺少指纹才表示旧生成器。
+        let Some(stamped_generator) = stamped.get(&dbnum) else {
+            continue;
+        };
         receipt.examined += 1;
-        let stamped_generator = stamped.get(&dbnum).and_then(|stamped| stamped.as_deref());
-        if !generator_stale(state.model_sesno, stamped_generator, current) {
+        if !generator_stale(state.model_sesno, stamped_generator.as_deref(), current) {
             continue;
         }
         receipt.stale.push(dbnum);
@@ -244,6 +253,22 @@ pub async fn reconcile_generator_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_reset_between_registry_and_stamp_reads_differs_from_a_legacy_missing_stamp() {
+        let db = crate::runtime_exec::table_parity::fresh_mem_db("generator", "reset").await.unwrap();
+        db.query("UPSERT dbnum_watermark:8000 SET dbnum = 8000, model_sesno = 725, model_generator = 'v1';
+                  UPSERT dbnum_watermark:7997 SET dbnum = 7997, model_sesno = 443;")
+            .await.unwrap().check().unwrap();
+        let before = stamped_generators_on(&db).await.unwrap();
+        assert_eq!(before[&8000].as_deref(), Some("v1"));
+        db.query("UPDATE dbnum_watermark:8000 SET model_sesno = 0;")
+            .await.unwrap().check().unwrap();
+        let after = stamped_generators_on(&db).await.unwrap();
+        assert!(!after.contains_key(&8000));
+        assert_eq!(after.get(&7997), Some(&None));
+        assert!(generator_stale(443, after[&7997].as_deref(), "v2"));
+    }
 
     #[test]
     fn a_library_is_stale_when_its_stamp_is_missing_or_differs_from_the_running_generator() {

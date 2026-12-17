@@ -541,8 +541,16 @@ fn test_window(dbnum: u32) -> FrozenBatch {
         phase: DataPhase::Design, epoch_id: 0, intent: BatchIntent::ApplyWindow,
         model_start_sesno: None, path: "test-desi".into(), file_name: "test-desi".into(),
         start_sesno: 42, end_sesno: 43, previous_observed_sesno: 41, frozen_source_token: None,
-        reinit_requested: false, regen_roots: vec![], catalogue_stamps: Default::default(),
+        reinit_cause: None, regen_roots: vec![], catalogue_stamps: Default::default(),
     }
+}
+
+#[test]
+fn a_frozen_file_must_still_belong_to_the_queued_database() {
+    let job = test_window(8000);
+    assert!(check_frozen_identity(&job, 8000, "desi").is_ok());
+    assert!(check_frozen_identity(&job, 8001, "DESI").is_err());
+    assert!(check_frozen_identity(&job, 8000, "CATA").is_err());
 }
 
 #[test]
@@ -1668,7 +1676,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         end_sesno: 10,
         previous_observed_sesno: 0,
         frozen_source_token: None,
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: vec![RegenRoot {
             refno: explicit_root.into(),
             noun: "EQUI".into(),
@@ -1874,7 +1882,7 @@ fn mixed_window_replays_only_on_a_proven_final_data_version() {
         end_sesno: 30,
         previous_observed_sesno: 25,
         frozen_source_token: None,
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: Vec::new(),
         catalogue_stamps: Default::default(),
     };

@@ -57,23 +57,8 @@ pub(crate) async fn execute_frozen_batch(
     // this already-frozen batch in place so the ordinary Reinitialize path
     // performs the wipe at the destructive-action boundary.
     let mut effective_job = job.clone();
-    match aios_increment::write_state::load_on(env.db, job.dbnum).await {
-        Ok(Some(marker)) if marker.is_writing() => {
-            effective_job.intent =
-                aios_increment::write_state::recovery_batch_intent(marker.intent);
-            effective_job.reinit_requested = false;
-            effective_job.model_start_sesno = None;
-            let note = format!(
-                "dbnum={} 上一次任务死在写库中途（intent={} {}→{}），本批转 Reinitialize 整库重建",
-                job.dbnum,
-                marker.intent.as_str(),
-                marker.start_sesno,
-                marker.end_sesno,
-            );
-            println!("{note}");
-            warnings.push(note);
-        }
-        Ok(_) => {}
+    let prior_marker = match aios_increment::write_state::load_on(env.db, job.dbnum).await {
+        Ok(marker) => marker,
         Err(error) => {
             let message = format!(
                 "dbnum={} 写入标记读取失败，本批不执行：无法证明库里没有未完成写入: {error:#}",
@@ -83,6 +68,15 @@ pub(crate) async fn execute_frozen_batch(
             warnings.push(message);
             return failed_window_result(job, warnings, "写入标记读取失败：本批不写库");
         }
+    };
+    effective_job.verify_write_state(prior_marker.as_ref());
+    if let Some(marker) = prior_marker.filter(|marker| marker.is_writing()) {
+        let note = format!(
+            "dbnum={} 上一次任务死在写库中途（intent={} {}→{}），本批转 Reinitialize 整库重建",
+            job.dbnum, marker.intent.as_str(), marker.start_sesno, marker.end_sesno,
+        );
+        println!("{note}");
+        warnings.push(note);
     }
     let job = &effective_job;
 
@@ -1908,8 +1902,7 @@ pub(crate) fn window_remainder_batch(
         previous_observed_sesno: job.previous_observed_sesno,
         first_pending_sesno_time: None,
         file_latest_sesno_time: None,
-        // 余量是同一条重建的续跑：人说过要清库的话跟着走（清库本身在首段已经做完，
-        reinit_requested: job.reinit_requested,
+        reinit_requested: job.reinit_cause == Some(aios_increment::ReinitCause::Manual),
         regen_roots: job.regen_roots.clone(),
         catalogue_stamps: job.catalogue_stamps.clone(),
     }
@@ -2029,7 +2022,7 @@ pub(crate) async fn execute_frozen_batch_body(
             model_start_sesno: job.model_start_sesno,
             previous_observed_sesno: job.previous_observed_sesno,
             session_budget: effective_window_session_budget(job.dbnum, job.epoch_id),
-            reinit_requested: job.reinit_requested || job.intent == BatchIntent::Reinitialize,
+            reinit_cause: job.reinit_cause,
             progress,
         })
         .await
@@ -3718,7 +3711,16 @@ pub(crate) fn progress_sink(registry: &'static TaskRegistry, task_id: &str) -> O
     }))
 }
 
-/// 冻结点重扫候选文件：路径 / 类型不变（F6 已在入队前把关），会话号与大小取现值。
+fn check_frozen_identity(job: &FrozenBatch, dbnum: u32, db_type: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        dbnum == job.dbnum && db_type.eq_ignore_ascii_case(&job.db_type),
+        "冻结文件身份不匹配：任务 dbnum/type={}/{}, 当前={dbnum}/{db_type}",
+        job.dbnum, job.db_type
+    );
+    Ok(())
+}
+
+/// 在登记写入标记之前核对实际打开的文件，防止入队后同路径换库。
 pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileCandidate> {
     // 冻结源只有一个来源——队列行自己带的令牌（`record_frozen_source`）。文件轮次那一行的
     // 兜底（`recover_collecting_file_round`）随 publish 阶段退了（ADR-072 D4）：没有令牌就按
@@ -3739,6 +3741,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
             })?
         }
     };
+    check_frozen_identity(job, frozen.dbnum() as u32, frozen.db_type())?;
     let file_latest_sesno = frozen.target_sesno() as i32;
     let file_name = job
         .path
@@ -3778,15 +3781,7 @@ pub(crate) async fn schedule_frozen_source_replacement(
                 job.path.display()
             )
         })?;
-    anyhow::ensure!(
-        replacement.dbnum() as u32 == job.dbnum
-            && replacement.db_type().eq_ignore_ascii_case(&job.db_type),
-        "替代文件身份不匹配：任务 dbnum/type={}/{}, 当前={}/{}",
-        job.dbnum,
-        job.db_type,
-        replacement.dbnum(),
-        replacement.db_type()
-    );
+    check_frozen_identity(job, replacement.dbnum() as u32, replacement.db_type())?;
     let replacement_end = replacement.target_sesno() as i32;
     println!(
         "dbnum={} 旧冻结源不可读（{cause:#}），当前文件已形成新世代 sesno={replacement_end}，改排完整重建",
@@ -3820,8 +3815,7 @@ pub(crate) async fn schedule_frozen_source_replacement(
         regen_roots: Vec::new(),
         catalogue_stamps: std::collections::BTreeMap::new(),
     };
-    let outcome = increment.enqueue(&found, false);
-    increment.record_frozen_source(job.dbnum, false, replacement.commit_token_json()?);
+    let outcome = increment.enqueue_replacement(&found, replacement.commit_token_json()?);
     Ok(Some(format!(
         "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {}）",
         job.dbnum, replacement_end, outcome.info.task_id

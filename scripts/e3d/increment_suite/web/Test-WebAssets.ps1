@@ -15,7 +15,7 @@
     正好 apply / restore 两条腿、宏文件在；表里写的节点名字是 setup 宏会建的（apply 之后才有的名字要在 apply 宏里找得到）。
     只读清单和宏的字面，不要 E3D、不要后端。判断在 _lib/WebCases.ps1，编排脚本（Invoke-SuiteWeb.ps1）用的是同一套。
 
-    -SelfTest：不查文件，拿用例表在内存里改坏几处（引用不存在的套件用例、少一个必填项、写一个 setup 不会建的名字……），
+    -SelfTest：在内存里检查后端监听配置和用例表的反例（引用不存在的套件用例、少一个必填项、写一个 setup 不会建的名字……），
     逐个看是不是判红、红在该红的那一条上；没改过的表要一条问题都没有。
 
     退出码：0 干净；1 有违反（逐条列出 文件:行号 [规则] 原文；用例表的问题列成 [case-table/代号]），或 -SelfTest 有一项没过；2 参数不对。
@@ -95,6 +95,29 @@ if ($SelfTest) {
         if (-not $ok -and -not $Quiet) { foreach ($p in $found) { Write-Host "        [$($p.code)] $($p.where)：$($p.text)" } }
     }
     Write-Host "用例表检查的自测：$($tests.Count) 项，没过 $failed 项"
+    # 只生成计划，不写运行配置，不启动服务。手动验收不能在页面点执行之前自动跟库。
+    . (Join-Path $PSScriptRoot '_lib\WebStack.ps1')
+    $settings = [pscustomobject]@{
+        base_config = Join-Path $PSScriptRoot '..\..\..\..\DbOption.toml'
+        run_dir = $PSScriptRoot
+        schema_root = $PSScriptRoot
+        api_port = 0
+        db_port = 0
+        watch = @(8000)
+        extra_env = @{}
+    }
+    $default = New-WebStackPlan -Settings $settings -ProjectRoot $PSScriptRoot
+    if ($default.server_env.Keys -match '^AIOS_WATCH_') { throw '普通模式须沿用产品监听策略' }
+    $otherSources = 'AIOS_WATCH_NATIVE_EVENTS', 'AIOS_WATCH_HEADER_PROBE_SECS', 'AIOS_WATCH_RECONCILE_SECS'
+    foreach ($key in $otherSources) { $settings.extra_env[$key] = '1' }
+    foreach ($period in 5, 86400) {
+        $plan = New-WebStackPlan -Settings $settings -ProjectRoot $PSScriptRoot -WatchPollSecs $period
+        if ($plan.server_env.AIOS_WATCH_POLL_SECS -ne [string]$period) { throw "没有按指定间隔 $period 秒轮询" }
+        foreach ($key in $otherSources) {
+            if ($plan.server_env[$key] -ne '0') { throw "指定间隔 $period 秒时未关闭 $key" }
+        }
+    }
+    Write-Host '默认监听、指定间隔和手动模式的配置检查通过'
     exit $(if ($failed) { 1 } else { 0 })
 }
 

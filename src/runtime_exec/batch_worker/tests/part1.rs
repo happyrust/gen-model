@@ -789,7 +789,7 @@ fn a_window_remainder_is_a_continuation_not_a_fresh_observation() {
         end_sesno: 90,
         previous_observed_sesno: 39,
         frozen_source_token: Some("round-token".into()),
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: Vec::new(),
         catalogue_stamps: std::collections::BTreeMap::new(),
     };
@@ -932,7 +932,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
             .unwrap_or_else(|| panic!("缺 {needle}\n{body}"))
     };
     let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
-    let recovery_intent = at("aios_increment::write_state::recovery_batch_intent(marker.intent)");
+    let recovery_intent = at("effective_job.verify_write_state(prior_marker.as_ref())");
     let mark = at("aios_increment::write_state::mark_writing_on(");
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
@@ -964,7 +964,7 @@ fn the_write_marker_window_never_overstates_the_start_sesno() {
         end_sesno: 63,
         previous_observed_sesno: 0,
         frozen_source_token: None,
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: Vec::new(),
         catalogue_stamps: std::collections::BTreeMap::new(),
     };

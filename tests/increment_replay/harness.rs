@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::assertions::{record_identity, refno_u64};
-use crate::case::{Case, ProjectSpec};
+use crate::case::{Case, ProjectSpec, RebuildOrder};
 
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -349,22 +349,16 @@ pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("回执不是 JSON：{line} ({e})"))
 }
 
-/// 步时刻落盘（INC-I04 落盘→检测段）：`replay-step` 子进程一退出（文件写完+回读校验过），
-/// 就把这一刻记进 `run_dir/steps.jsonl`。`increment_budget.py` 拿它与 task-history 的
-pub fn record_step_applied(
-    run_dir: &Path,
-    seq: u64,
-    dbnum: u32,
-    applied_sesno: u32,
-    half: Option<&str>,
-    rollback: bool,
-) {
+/// INC-I04 同时保留夹具写完和子进程退出两个时刻。旧夹具没有 written_at，留空。
+pub fn record_step_applied(run_dir: &Path, seq: u64, dbnum: u32, report: &Value) {
     let line = serde_json::json!({
         "seq": seq,
         "dbnum": dbnum,
-        "applied_sesno": applied_sesno,
-        "half": half,
-        "rollback": rollback,
+        "applied_sesno": report["to_sesno"],
+        "header_sesno_after": report["header_sesno_after"],
+        "half": report["half"],
+        "rollback": report["rollback"],
+        "written_at": report["written_at"],
         "applied_at": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
     });
     let path = run_dir.join("steps.jsonl");
@@ -389,7 +383,7 @@ pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 pub(crate) mod continuous;
 
 pub struct Service {
-    pub child: Child,
+    child: Child,
     surreal: Child,
     base: String,
     surreal_port: u16,
@@ -405,6 +399,9 @@ pub struct Service {
     extra_env: BTreeMap<String, String>,
     restarts: u32,
     log_mark: u64,
+    // 删除后 owner 链可能已经断开，后续步骤仍要能按旧成员编号查残留。
+    deletion_members: BTreeMap<String, BTreeSet<String>>,
+    pub initial_generator: Option<String>,
 }
 
 /// 把仓根 `resource/surreal/*`（普通文件）拷进 `<run_dir>/resource/surreal`，在 spawn 服务之前调。
@@ -466,7 +463,12 @@ fn stage_surreal_scripts(repo: &Path, run_dir: &Path) {
 
 fn spawn_surreal(surreal_exe: &Path, run_dir: &Path, surreal_port: u16, tag: &str) -> Child {
     let store = run_dir.join("store");
+    // 与项目启动脚本一致。避免每笔本地 RPC 都等待响应缓冲定时器。
+    const BUFFER: &str = "SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE";
+    let buffer = std::env::var_os(BUFFER).filter(|size| !size.is_empty())
+        .unwrap_or_else(|| "0".into());
     let mut surreal = Command::new(surreal_exe)
+        .env(BUFFER, buffer)
         .args(["start", "--user", "root", "--pass", "root", "--bind"])
         .arg(format!("127.0.0.1:{surreal_port}"))
         .arg(format!("rocksdb:{}", store.display()))
@@ -612,13 +614,98 @@ impl Service {
             extra_env: extra_env.clone(),
             restarts: 0,
             log_mark: 0,
+            deletion_members: BTreeMap::new(),
+            initial_generator: None,
         }
     }
 
-    /// 的水位都不动；复用 [`Self::restart`]，所以同样等 `/health` 起来才返回。`roots` 为 `None` 就是清掉变量。
+    pub fn model_generator(&self, dbnum: u32) -> Option<String> {
+        let rows = self.store_rows(&format!("SELECT model_generator FROM dbnum_watermark:{dbnum};"));
+        rows.first()?.get("model_generator")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
+    /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn restart_model_stage(&mut self, enabled: bool) {
+        self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
+        self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });
+        let health = self.get("health").expect("重启后缺少 /health");
+        assert_eq!(health["model_incremental"].as_bool(), Some(enabled));
+    }
+
+    pub fn assert_write_state(&self, dbnum: u32, end: u32, status: &str, intent: &str) {
+        let rows = self.store_rows(&format!(
+            "SELECT status, intent, end_sesno FROM dbnum_write_state:{dbnum};"
+        ));
+        assert_eq!(rows, [serde_json::json!({
+            "status": status, "intent": intent, "end_sesno": end,
+        })], "dbnum={dbnum} 写入标记");
+        eprintln!("  [写入标记] dbnum={dbnum} {intent} 到 {end}，状态 {status}");
+    }
+
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
         self.set_fail_roots(roots);
         self.restart(what);
+    }
+
+    pub fn seed_model_gap(&mut self, dbnum: u32, applied: u32, floor: u32) {
+        assert!(self.child.try_wait().unwrap().is_some(), "改水位前必须停服务");
+        let marks = self.store_rows(&format!(
+            "SELECT status, end_sesno FROM dbnum_write_state:{dbnum};"
+        ));
+        assert_eq!(marks, [serde_json::json!({"status": "finished", "end_sesno": applied})]);
+        let rows = self.store_rows(&format!(
+            "UPDATE dbnum_watermark:{dbnum} SET model_sesno = {floor} \
+             WHERE applied_sesno = {applied} AND model_sesno = {applied} RETURN AFTER;"
+        ));
+        assert_eq!(rows.len(), 1, "缺口注入前数据和模型都应已到 {applied}");
+        assert_eq!(rows[0]["model_sesno"], floor);
+        eprintln!("  [停机预置] dbnum={dbnum} finished 数据={applied} 模型={floor}");
+    }
+
+    pub fn replay_with_rebuild(
+        &mut self,
+        dbnum: u32,
+        to: u32,
+        order: RebuildOrder,
+        replay: impl FnOnce(),
+    ) {
+        let pause = self.post("queue/pause", serde_json::json!({}));
+        assert_eq!(pause["paused"], true);
+        let rebuild = |service: &Self| {
+            let receipt = service.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+            assert!(receipt["expected_roots"].as_u64().is_some_and(|count| count > 1), "{receipt}");
+            receipt["task_id"].as_str().expect("整库重建任务号").to_owned()
+        };
+        let model = (order == RebuildOrder::ModelFirst).then(|| rebuild(self));
+        replay();
+        let started = Instant::now();
+        loop {
+            self.assert_alive("等待数据窗口排队");
+            let queue = self.get("queue").expect("队列快照");
+            assert_eq!(queue["paused"], true);
+            let rows = queue["rows"].as_array().expect("queue.rows");
+            if let Some(data) = rows.iter().find(|row| {
+                row["dbnum"] == dbnum && row["state"] == "queued"
+                    && row["intent"] == "apply_window" && row["end_sesno"] == to
+            }) {
+                let task_id = model.unwrap_or_else(|| rebuild(self));
+                assert_eq!(data["task_id"], task_id, "窗口与重建应合并到同一任务");
+                let merged = self.get("queue").expect("合并后队列快照");
+                let rows: Vec<_> = merged["rows"].as_array().unwrap().iter()
+                    .filter(|row| row["dbnum"] == dbnum).collect();
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0]["task_id"], task_id);
+                assert_eq!(rows[0]["intent"], "apply_window");
+                assert_eq!(rows[0]["model_start_sesno"], 0, "整库重建请求丢失");
+                assert_eq!(rows[0]["end_sesno"], to);
+                eprintln!("  [合并] {order:?} task={task_id} dbnum={dbnum} 数据到 {to}，整库起点 0");
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(90), "未排入 {dbnum} → {to}，队列 {rows:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let resume = self.post("queue/resume", serde_json::json!({}));
+        assert_eq!(resume["paused"], false);
     }
 
     /// 让「停机 → 改环境变量 → 推文件 → 拉起」一次完成，避免服务先按旧文件冷启动抢跑。
@@ -644,6 +731,19 @@ impl Service {
         self.log_mark = fs::metadata(&self.stdout_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
+    }
+
+    pub fn assert_single_rollback(&self, dbnum: u32, end: u32, before: &BTreeSet<String>) {
+        let after = self.task_ids(dbnum);
+        let fresh: Vec<_> = after.difference(before).map(|id| {
+            self.get(&format!("tasks/{id}"))
+                .unwrap_or_else(|| panic!("回退任务 {id} 详情不可读"))
+        }).collect();
+        let bytes = fs::read(&self.stdout_path).expect("回退后读取服务日志");
+        let log = String::from_utf8_lossy(&bytes[self.log_mark as usize..]);
+        let id = single_rollback(&fresh, dbnum, end, &log)
+            .unwrap_or_else(|why| panic!("回退到 {dbnum}/{end} 断言失败：{why}"));
+        eprintln!("  [rollback] dbnum={dbnum} end={end} 一条新重建任务 {id}，按回退清库一次");
     }
 
     /// 等 `mark_log` 之后的日志里出现 `needle`；时限内没等到回 `None`（由调用方决定算不算失败）。
@@ -941,7 +1041,7 @@ impl Service {
 
     /// `/dbnums` 骨架只有 MDB 元素库，meta 库不在里面；它们的水位行只在
     /// `dbnum_watermark` 表里——同步判据读这个兜底（含 `db_type`，meta 判相用它）。
-    fn watermark_row(&self, dbnum: u32) -> Option<Value> {
+    pub(crate) fn watermark_row(&self, dbnum: u32) -> Option<Value> {
         self.store_rows(&format!(
             "SELECT dbnum, db_type, applied_sesno, file_latest_sesno, model_sesno \
              FROM ONLY dbnum_watermark:{dbnum};"
@@ -971,6 +1071,11 @@ impl Service {
         what: &str,
     ) -> Value {
         let started = Instant::now();
+        let row = self.watermark_row(dbnum).or_else(|| self.dbnum_row(dbnum))
+            .unwrap_or_else(|| panic!("[{what}] 找不到库 {dbnum} 的类型"));
+        let db_type = row.get("db_type").and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty()).unwrap_or_else(|| panic!("[{what}] 缺少 db_type"));
+        let expected = expected_park_streak(db_type);
         let mut last = String::from("（还没有 batch_failures）");
         loop {
             self.assert_alive(what);
@@ -982,7 +1087,8 @@ impl Service {
                 let streak = entry.get("streak").and_then(Value::as_u64).unwrap_or(0);
                 let end_sesno = entry.get("end_sesno").and_then(Value::as_i64);
                 last = format!("parked={parked} streak={streak} end_sesno={end_sesno:?}");
-                if parked && end_sesno == Some(end as i64) && streak >= 1 {
+                if parked && end_sesno == Some(end as i64) {
+                    assert_eq!(streak, expected, "[{what}] {db_type} 停跑次数错误，{last}");
                     eprintln!("  [{what}] {last}");
                     return entry;
                 }
@@ -1103,23 +1209,16 @@ impl Service {
 
     /// `/tasks` 最近 160 条里落在 `dbnum` 上的任务号（房间重建那一类不算）。
     pub fn task_ids(&self, dbnum: u32) -> BTreeSet<String> {
-        let Some(list) = self.get("tasks?limit=160") else {
-            return BTreeSet::new();
-        };
+        let list = self.get("tasks?limit=160").expect("无法获取断言前的任务快照");
         list.get("tasks")
             .and_then(Value::as_array)
-            .map(|tasks| {
-                tasks
-                    .iter()
-                    .filter(|task| {
-                        task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
-                            && task.get("kind").and_then(Value::as_str) != Some("room_rebuild")
-                    })
-                    .filter_map(|task| task.get("task_id").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
+            .expect("任务快照缺少 tasks 数组")
+            .iter()
+            .filter(|task| {
+                task["dbnum"] == dbnum && task["kind"] != "room_rebuild"
             })
-            .unwrap_or_default()
+            .map(|task| task["task_id"].as_str().expect("任务快照缺少 task_id").to_owned())
+            .collect()
     }
 
     fn has_unfinished_task_matching(&self, dbnum: Option<u32>) -> bool {
@@ -1128,7 +1227,7 @@ impl Service {
         };
         list.get("tasks")
             .and_then(Value::as_array)
-            .is_some_and(|tasks| {
+            .is_none_or(|tasks| {
                 tasks.iter().any(|task| {
                     let matches_dbnum = match dbnum {
                         Some(target) => task.get("dbnum").and_then(Value::as_u64) == Some(target as u64),
@@ -1338,6 +1437,22 @@ impl Service {
         })
     }
 
+    /// 启动复核结束后还会有新的周期扫描，不能依赖后续轮次的 model_ready。
+    pub fn wait_startup_reconcile(&mut self, timeout: Duration, what: &str) {
+        let started = Instant::now();
+        loop {
+            self.assert_alive(what);
+            if self.get("health").and_then(|health| {
+                health.pointer("/initialization/startup_reconcile_pending").and_then(Value::as_bool)
+            }) == Some(false) {
+                eprintln!("  [{what}] 启动复核已结束");
+                return;
+            }
+            assert!(started.elapsed() < timeout, "[{what}] 等待启动复核超时，日志 {}", self.stdout_path.display());
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
     /// `/health.catalogue_reconcile`（本进程最近一次目录版本核对）。
     fn catalogue_reconcile(&self) -> Option<Value> {
         let health = self.get("health")?;
@@ -1421,21 +1536,8 @@ impl Service {
             self.assert_alive(what);
             if let Some(snapshot) = self.catalogue_reconcile() {
                 let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
-                let stale = snapshot
-                    .get("stale_catalogue_dbnums")
-                    .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                let stamp_only = snapshot
-                    .pointer("/catalogue_cascade/stamp_only")
-                    .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                last = format!(
-                    "at={at} stale={stale} stamp_only={stamp_only} 全份 {}",
-                    serde_json::to_string(&snapshot).unwrap_or_default()
-                );
-                if at > since && stale == 0 && stamp_only == 0 {
+                last = snapshot.to_string();
+                if at > since && catalogue_reconcile_is_quiet(&snapshot) {
                     eprintln!("  [{what}] 下一拍安静：{last}");
                     return snapshot;
                 }
@@ -1690,7 +1792,7 @@ impl Service {
 
     /// 一个根名下**整棵子树**的构件（含根自身）。`inst_relate.anc` 只记直接祖先链，所以逐层下探——
     /// 不是一句 `anc CONTAINS` 就完事：2026-10-27 在 room-cross 的库里实测，EQUI `24384/24776` 的
-    /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R413），
+    /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R411 / R413），
     /// 且 `inst_relate` 是 `in = pe:<refno>, out = inst_info:<id>`，孩子 `pe` 必须读 `in`；
     /// 另同步走 `<-pe_owner`，确保被删构件即使 `inst_relate` 已清也能查到残留的子孙 `room_relate` 边。
     fn store_subtree_members(&self, root: &str) -> Vec<String> {
@@ -1724,6 +1826,21 @@ impl Service {
             );
         }
         members
+    }
+
+    pub fn remember_deletion_members(&mut self, roots: &[String]) {
+        for root in roots {
+            let members = self.store_subtree_members(root);
+            let known = self.deletion_members.entry(root.clone()).or_default();
+            known.extend(members);
+            eprintln!("  [删除前] {root} 已记录 {} 个成员（含根）", known.len());
+        }
+    }
+
+    pub fn previous_member_residue(&self, root: &str) -> Vec<Value> {
+        self.deletion_members.get(root)
+            .map(|members| self.store_rows(&previous_member_sql(members)))
+            .unwrap_or_default()
     }
 
     /// 整棵子树上的房间边集合，每条边写成 `构件|面板|房间号`（边逐构件按边目标读，走 `unique_room_relate`
@@ -1774,6 +1891,23 @@ pub(crate) fn normalize_pe_member_id(raw: &str) -> Option<String> {
     w1.trim().parse::<u64>().ok()?;
     w2.trim().parse::<u64>().ok()?;
     Some(format!("{}_{}", w1.trim(), w2.trim()))
+}
+
+pub(crate) fn previous_member_sql(members: &BTreeSet<String>) -> String {
+    assert!(!members.is_empty());
+    let keys = members.iter().map(|member| {
+        let key = normalize_pe_member_id(member).expect("必须是已核实的成员编号");
+        format!("type::thing('pe', '{key}')")
+    }).collect::<Vec<_>>().join(", ");
+    // 直接从边表按构件端匹配，不依赖 pe 顶点、祖先链、房间号仍然存在。
+    format!(
+        "SELECT VALUE <string>id FROM inst_relate WHERE in IN [{keys}];\n\
+         SELECT VALUE <string>id FROM room_relate WHERE out IN [{keys}];"
+    )
+}
+
+pub(crate) fn expected_park_streak(db_type: &str) -> u64 {
+    if is_meta_db_type(db_type) { 3 } else { 1 }
 }
 
 pub(crate) fn build_subtree_children_sql(frontier: &[String]) -> String {
@@ -1838,6 +1972,65 @@ pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
         db_type.trim().to_ascii_uppercase().as_str(),
         "SYST" | "DICT" | "COMM" | "MISC" | "GLB" | "GLOB"
     )
+}
+
+/// 没有过期目录时服务可省略整个反查结果。缺字段、读取失败或反查降级都不能证明已收敛。
+pub(crate) fn catalogue_reconcile_is_quiet(snapshot: &Value) -> bool {
+    snapshot["trigger"] == "periodic"
+        && snapshot["stale_catalogue_dbnums"].as_array().is_some_and(Vec::is_empty)
+        && snapshot["unreadable_catalogue_dbnums"] == 0
+        && snapshot["catalogue_cascade_degraded"] == false
+        && snapshot.get("catalogue_cascade").is_none_or(|cascade| {
+            cascade["stamp_only"].as_array().is_some_and(Vec::is_empty)
+                && cascade["roots"].as_object().is_some_and(|roots| roots.is_empty())
+        })
+}
+
+fn single_rollback<'a>(
+    fresh: &'a [Value], dbnum: u32, end: u32, log: &str,
+) -> Result<&'a str, String> {
+    // 同一右端可能有旧任务。只数本步提交之后的新重建，包括仍在排队的重复任务。
+    let jobs: Vec<_> = fresh.iter().filter(|task| {
+        task["dbnum"] == dbnum && task["kind"] == "data_batch"
+            && task_intent(task) == Some("reinitialize")
+    }).collect();
+    let [job] = jobs.as_slice() else {
+        return Err(format!("应有一条新重建任务，实际 {} 条", jobs.len()));
+    };
+    if job["end_sesno"] != end || job["state"] != "succeeded"
+        || job["detail"]["reinit_trigger"] != "rollback"
+    {
+        return Err(format!("任务 {} 右端、状态或来源不符", job["task_id"]));
+    }
+    let stage = format!("dbnum={dbnum} 执行阶段: ");
+    let wipes: Vec<_> = log.lines().filter(|line| {
+        line.contains(&stage) && line.contains("按 ADR-021 整库清空重建")
+    }).collect();
+    if wipes.len() != 1 || !wipes[0].contains("检测到回退") {
+        return Err(format!("应按回退清库一次，实际 {wipes:?}"));
+    }
+    job["task_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| "缺任务号".into())
+}
+
+#[test]
+fn rollback_requires_one_new_success_and_exactly_one_automatic_wipe() {
+    let ok = serde_json::json!({
+        "dbnum": 8000, "end_sesno": 726, "kind": "data_batch", "task_id": "first",
+        "state": "succeeded", "detail": {"intent":"reinitialize", "reinit_trigger":"rollback"}
+    });
+    let log = "dbnum=8000 执行阶段: 检测到回退（731 → 726），按 ADR-021 整库清空重建";
+    let mut duplicate = ok.clone();
+    duplicate["task_id"] = "second".into();
+    duplicate["state"] = "queued".into();
+    let check = |jobs: &[Value], text: &str| single_rollback(jobs, 8000, 726, text).map(str::to_owned);
+    let one = std::slice::from_ref(&ok);
+    assert_eq!(check(one, log).unwrap(), "first");
+    assert!(check(&[], log).is_err());
+    assert!(check(&[ok.clone(), duplicate], log).is_err());
+    assert!(check(one, "").is_err());
+    assert!(check(one, &format!("{log}\n{log}")).is_err());
+    assert!(check(one, &log.replace("检测到回退", "人工重新解析")).is_err());
+    assert!(check(one, &log.replace("8000", "7997")).is_err());
 }
 
 fn task_intent(task: &Value) -> Option<&str> {
@@ -1909,6 +2102,29 @@ pub(crate) fn latest_terminal_task_id_from_tasks(
 mod tests {
     use super::*;
 
+    #[test]
+    fn step_receipt_preserves_sync_time_header_and_legacy_fixture_support() {
+        let run = tempfile::tempdir().unwrap();
+        let stamp = "2026-12-17T01:02:03.123456700+08:00";
+        let mut report = serde_json::json!({
+            "to_sesno": 728, "header_sesno_after": 727, "half": "pages",
+            "rollback": false, "written_at": stamp
+        });
+        record_step_applied(run.path(), 1, 8000, &report);
+        report.as_object_mut().unwrap().remove("written_at");
+        record_step_applied(run.path(), 2, 7997, &report);
+        let lines = std::fs::read_to_string(run.path().join("steps.jsonl")).unwrap();
+        let steps: Vec<Value> = lines.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(steps[0]["written_at"], stamp);
+        assert_eq!(steps[0]["applied_sesno"], 728);
+        assert_eq!(steps[0]["header_sesno_after"], 727);
+        assert_eq!(steps[0]["half"], "pages");
+        assert_eq!(steps[1]["seq"], 2);
+        assert_eq!(steps[1]["dbnum"], 7997);
+        assert!(steps[1]["written_at"].is_null());
+        chrono::DateTime::parse_from_rfc3339(steps[1]["applied_at"].as_str().unwrap()).unwrap();
+    }
+
     fn minimal_case() -> Case {
         serde_json::from_value(serde_json::json!({
             "name": "plain",
@@ -1918,6 +2134,31 @@ mod tests {
             "steps": []
         }))
         .expect("minimal case")
+    }
+
+    #[test]
+    fn quiet_catalogue_requires_a_complete_read_and_no_pending_work() {
+        let quiet = serde_json::json!({
+            "trigger": "periodic", "stale_catalogue_dbnums": [],
+            "unreadable_catalogue_dbnums": 0, "catalogue_cascade_degraded": false
+        });
+        assert!(catalogue_reconcile_is_quiet(&quiet));
+        for field in quiet.as_object().unwrap().keys() {
+            let mut incomplete = quiet.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(!catalogue_reconcile_is_quiet(&incomplete), "{field}");
+        }
+        for change in [
+            serde_json::json!({"stale_catalogue_dbnums": [7000]}),
+            serde_json::json!({"unreadable_catalogue_dbnums": 1}),
+            serde_json::json!({"catalogue_cascade_degraded": true}),
+            serde_json::json!({"catalogue_cascade": {"stamp_only": [8000], "roots": {}}}),
+            serde_json::json!({"catalogue_cascade": {"stamp_only": [], "roots": {"8000": 1}}}),
+        ] {
+            let mut sample = quiet.clone();
+            sample.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(!catalogue_reconcile_is_quiet(&sample), "{sample}");
+        }
     }
 
     #[test]

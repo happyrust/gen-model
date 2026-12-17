@@ -137,6 +137,26 @@ impl AbsorbedQueuedMeta {
     }
 }
 
+/// 重建的来源独立于窗口范围。回退观察和启动时看到的旧标记都要在冻结点复核。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReinitCause {
+    Rollback,
+    Manual,
+    InterruptedWrite,
+    SourceReplacement,
+}
+
+impl ReinitCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Rollback => "rollback",
+            Self::Manual => "manual",
+            Self::InterruptedWrite => "interrupted_write",
+            Self::SourceReplacement => "source_replacement",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FrozenBatch {
     pub task_id: String,
@@ -153,12 +173,23 @@ pub struct FrozenBatch {
     pub end_sesno: i32,
     pub previous_observed_sesno: i32,
     pub frozen_source_token: Option<String>,
-    pub reinit_requested: bool,
+    pub reinit_cause: Option<ReinitCause>,
     pub regen_roots: Vec<RegenRoot>,
     pub catalogue_stamps: BTreeMap<u32, u32>,
 }
 
 impl FrozenBatch {
+    /// 使用本轮写入标记落下之前读到的状态。较早的同库任务可能已修复启动时的脏库。
+    pub fn verify_write_state(&mut self, marker: Option<&crate::write_state::WriteState>) {
+        if let Some(marker) = marker.filter(|state| state.is_writing()) {
+            self.intent = crate::write_state::recovery_batch_intent(marker.intent);
+            self.reinit_cause = Some(ReinitCause::InterruptedWrite);
+            self.model_start_sesno = None;
+        } else if self.reinit_cause == Some(ReinitCause::InterruptedWrite) {
+            self.reinit_cause = None;
+        }
+    }
+
     pub fn requests_full_model(&self) -> bool {
         self.intent.requests_full_model(self.model_start_sesno)
     }

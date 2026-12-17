@@ -887,34 +887,34 @@ fn persisted_root_set_cache_round_trips_validates_shape_and_prunes() {
     ];
 
     for ses in [440_u32, 441, 442, 443, 444] {
-        save_persisted_root_set_in_dir(&cache_dir, dbnum, &db_file, ses, &unit_types, &index, &roots);
+        save_persisted_root_set_in_dir(&cache_dir, dbnum, &db_file, ses, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index), &roots);
     }
 
     // Pruned to 4 files (440 dropped, 441..=444 retained).
     assert!(!root_set_disk_path(&cache_dir, dbnum, 440).exists());
     assert!(root_set_disk_path(&cache_dir, dbnum, 444).exists());
 
-    let loaded = load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+    let loaded = load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index))
         .expect("must load matching persisted root set");
     assert_eq!(loaded.as_ref(), &roots);
 
     // Appending newer session bytes to the same file keeps historical session valid.
     std::fs::write(&db_file, b"seed-bytes-v1-plus-new-session").expect("append mock db");
     let loaded_after_append =
-        load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+        load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index))
             .expect("append-only session growth must keep cached historical sesno");
     assert_eq!(loaded_after_append.as_ref(), &roots);
 
     // Mismatched unit_types, owners_len, locations digest, or shrunken file must miss fail-closed.
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &["EQUI".into()], &index).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &["EQUI".into()], &crate::model::root_set_cache::RootIndexKey::from(&index)).is_none());
     let mut wider = index.clone();
     wider.owners = Arc::new(BTreeMap::from([((1, 10), RefNo::new(16189, 0)), ((1, 11), RefNo::new(16189, 0))]));
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &wider).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&wider)).is_none());
     let mut rewritten = index.clone();
     rewritten.locations = Arc::new(BTreeMap::from([((1, 10), (99, 12))]));
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &rewritten).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&rewritten)).is_none());
     std::fs::write(&db_file, b"short").expect("truncate file");
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index)).is_none());
 }
 
 /// （C2 / C8 / P4）的目标根时，`impact.touched.difference(&direct)` 会把它漏掉；`WindowRootSources::rigid_motion`

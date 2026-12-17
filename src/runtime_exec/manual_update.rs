@@ -354,7 +354,7 @@ pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) model_start_sesno: Option<i32>,
     pub(crate) previous_observed_sesno: i32,
     pub(crate) session_budget: Option<usize>,
-    pub(crate) reinit_requested: bool,
+    pub(crate) reinit_cause: Option<aios_increment::ReinitCause>,
     pub(crate) progress: &'a Option<ManualUpdateProgress>,
 }
 
@@ -2875,7 +2875,7 @@ impl<'a> ManualUpdateService<'a> {
             model_start_sesno,
             previous_observed_sesno,
             session_budget,
-            reinit_requested,
+            reinit_cause,
             progress,
         } = request;
         let dbnum = cand.db_num;
@@ -2985,13 +2985,10 @@ impl<'a> ManualUpdateService<'a> {
         )
         .map(|recovery| recovery.model_start_sesno);
         let mut reinitialized = false;
-        // 回退默认整库重建（ADR-021）：执行侧以冻结点的**新鲜裁决**为准（入队
-        // 下面现成的 needs_initial_load 分支——基线在同一个批次槽位里完成，
-        // （`reinit_requested`，随 `Reinitialize` 行从入队一路带到这里）且冻结点复核
-        // 收在纯函数 [`reinit_wipe_decision`] 里，测试钉着。
+        // ADR-021：扫描时看到的回退可能已被前一批修复。执行时按新鲜裁决和重建来源决定。
         let mut chain_sesnos: Option<Vec<u32>> = None;
         let wipe_reason = match reinit_wipe_decision(
-            reinit_requested,
+            reinit_cause,
             verdict.block_reason(),
             verdict
                 .anomaly
