@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 /// 代理有 `/v1/collab/*`（含组定义）。每个站点的 `/v1/info` 都报。有它不代表后端支持。
 pub const CAP_COLLAB: &str = "collab.v1";
+/// 组变更须先预留并在执行端复核。仍需核对成员后端返回的 write_guard。
+pub const CAP_COLLAB_MANAGEMENT: &str = "collab.management.v1";
 /// 代理有 `GET /v1/collab/activity`。每个站点的 `/v1/info` 都报，不进只对默认站点开放的那一组。有它不代表后端支持。
 pub const CAP_COLLAB_ACTIVITY: &str = "collab.activity.v1";
 /// `GET /v1/collab/activity`（带站点是 `/v1/sites/<名字>/collab/activity`）。查询串原样转发。

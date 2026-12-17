@@ -571,16 +571,15 @@ fn a_pending_watch_sweep_always_reports_when_it_becomes_due() {
 }
 
 #[test]
-fn the_poll_watcher_callback_never_waits_on_the_event_loop() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let after = src.split_once(concat!("pub async fn ", "async_watch(")).expect("async_watch 未找到").1;
-    let callback = pin_slice(after, concat!("PollWatcher::", "new("), "Config::default()");
-    assert!(
-        !callback.contains(concat!("block_", "on(")),
-        "PollWatcher 回调不得阻塞：它在 notify 的锁内同步执行，等待会与重挂分支的 \
-         PollWatcher::watch() 形成死锁"
-    );
-    assert!(callback.contains(concat!("try_", "send(())")), "回调只能非阻塞置位；容量满就丢那一位脏，变化本身由脏位与水位兜底");
+fn both_watchers_use_the_non_blocking_callback() {
+    let watch = include_str!("../../increment_manager.rs");
+    let poll = pin_slice(watch, concat!("PollWatcher::", "new("), "Config::default()");
+    let native = include_str!("../watch_helpers.rs")
+        .split_once("RecommendedWatcher::new(").unwrap().1;
+    for callback in [poll, native.split_once("Config::default()").unwrap().0] {
+        assert!(callback.contains("handle_watch_event("));
+        assert!(!callback.contains("block_on("));
+    }
 }
 
 /// 对象还在栈上，poll 线程死透了发送端也不会被丢弃——那个 `None` 分支于是永远
@@ -1169,7 +1168,7 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
 }
 
 #[test]
-fn native_events_env_flag_defaults_off_unless_explicitly_enabled() {
+fn native_events_explicit_bool_parser_stays_fail_closed() {
     assert!(!super::super::parse_native_events_flag(None));
     assert!(!super::super::parse_native_events_flag(Some("")));
     assert!(!super::super::parse_native_events_flag(Some("   ")));
@@ -1202,10 +1201,121 @@ fn settle_ms_and_header_probe_secs_parse_with_safe_defaults_and_bounds() {
     assert_eq!(super::super::parse_header_probe_secs(Some("7"), false, false), 7);
 }
 
+#[tokio::test]
+async fn native_policy_auto_selects_existing_local_dirs_and_honours_explicit_flags() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("ams000");
+    std::fs::create_dir(&local).unwrap();
+    let file = temp.path().join("ams8000_0001");
+    std::fs::write(&file, []).unwrap();
+    let dirs = vec![local.clone(), temp.path().join("missing"), file];
+    for raw in [None, Some("auto"), Some(" AuTo ")] {
+        assert_eq!(NativePolicy::parse(raw), NativePolicy::Local);
+    }
+    for raw in ["", "off", "0", "false", "unknown"] {
+        let policy = NativePolicy::parse(Some(raw));
+        assert_eq!(policy, NativePolicy::Off);
+        assert!(policy.targets(&dirs).await.is_empty());
+    }
+    let force = NativePolicy::parse(Some("ON"));
+    assert_eq!(force, NativePolicy::All);
+    assert_eq!(force.targets(&dirs).await, dirs);
+    let chosen = NativePolicy::Local.targets(&dirs).await;
+    assert!(!chosen.contains(&dirs[1]));
+    assert!(!chosen.contains(&dirs[2]));
+    #[cfg(windows)]
+    {
+        assert_eq!(chosen, [local.clone()]);
+        let network = [PathBuf::from(r"\\host\share\ams000"), PathBuf::from(r"\\?\UNC\host\share\ams000")];
+        assert!(NativePolicy::Local.targets(&network).await.is_empty());
+    }
+    std::fs::remove_dir(&local).unwrap();
+    assert!(NativePolicy::Local.targets(&dirs).await.is_empty());
+    std::fs::create_dir(&local).unwrap();
+    assert_eq!(NativePolicy::Local.targets(&dirs).await, chosen);
+}
+
 #[test]
-fn the_native_watcher_callback_is_also_non_blocking() {
+fn only_local_batches_take_the_short_gap_including_when_a_share_joins_during_settle() {
+    use std::time::Duration;
+    let dirs = [PathBuf::from("local/ams000")];
+    let pacing = SweepPacing::new(NativePolicy::Local, &dirs, None);
+    let mut pending = WatchPendingNotes::default();
+    let mut gate = WatchSweepGate::default();
+    let first = Instant::now();
+    let short = Duration::from_secs(1);
+    let normal = Duration::from_secs(5);
+    let paths = [dirs[0].join("ams8000_0001")];
+    pending.note_paths(&paths);
+    assert_eq!(pacing.gap(&pending), short);
+    assert_eq!(SweepPacing::new(NativePolicy::All, &dirs, None).gap(&pending), normal);
+    assert_eq!(SweepPacing::new(NativePolicy::Off, &dirs, None).gap(&pending), normal);
+    gate.mark_dirty();
+    assert!(gate.take_due(first, pacing.gap(&pending)));
+    gate.mark_dirty();
+    assert_eq!(gate.wait_until_due(first + short, pacing.gap(&pending)), Some(Duration::ZERO));
+    pending.note_paths(&[PathBuf::from("share/acp000/acp7000_0001")]);
+    assert_eq!(pacing.gap(&pending), normal);
+    assert!(!gate.take_due(first + short, pacing.gap(&pending)));
+    assert!(gate.take_due(first + normal, pacing.gap(&pending)));
+    assert_eq!(pending.paths.len(), 2);
+    for secs in [0, 2, 11] {
+        assert_eq!(SweepPacing::new(NativePolicy::Local, &dirs, Some(secs)).gap(&pending), Duration::from_secs(secs));
+    }
+    pending.paths.clear();
+    pending.note_paths(&paths);
+    pending.rescan = true;
+    assert_eq!(pacing.gap(&pending), normal);
+}
+
+#[test]
+fn watch_burst_overflow_across_callback_and_settle_is_not_silent() {
+    let paths: Vec<_> = (0..=WatchPendingNotes::MAX_PATHS)
+        .map(|n| PathBuf::from(format!("ams{n}_0001")))
+        .collect();
+    let mut notes = WatchPendingNotes::default();
+    notes.note_paths(&paths[..WatchPendingNotes::MAX_PATHS]);
+    notes.note_paths(&paths[..2]);
+    assert!(!notes.rescan, "重复事件不溢出");
+    let mut later = WatchPendingNotes::default();
+    later.note_paths(&paths[WatchPendingNotes::MAX_PATHS..]);
+    notes.merge(later, &HashSet::new());
+    assert!(notes.rescan);
+    assert_eq!(notes.paths.len(), WatchPendingNotes::MAX_PATHS);
+    let mut burst = WatchPendingNotes::default();
+    burst.note_paths(&paths);
+    let mut next = WatchPendingNotes::default();
+    next.merge(burst, &HashSet::new());
+    assert!(next.rescan);
+    let _ = std::mem::take(&mut next);
+    assert!(!next.has_changes());
+}
+
+#[test]
+fn native_rescan_without_paths_wakes_consumer_and_write_close_preserves_last_save() {
+    use notify::{Event, EventKind, event::{AccessKind, AccessMode, Flag}};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let notes = std::sync::Mutex::new(WatchPendingNotes::default());
+    handle_watch_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), &notes, &tx, None);
+    assert_eq!(rx.try_recv(), Ok(()));
+    let overflow = drain_watch_signals_and_notes(&mut rx, &notes);
+    assert!(overflow.rescan && overflow.has_changes() && overflow.paths.is_empty());
+    let path = PathBuf::from("ams8000_0001");
+    let close = |mode| Event::new(EventKind::Access(AccessKind::Close(mode))).add_path(path.clone());
+    handle_watch_event(Ok(close(AccessMode::Read)), &notes, &tx, None);
+    assert!(rx.try_recv().is_err());
+    handle_watch_event(Ok(close(AccessMode::Write)), &notes, &tx, None);
+    handle_watch_event(Ok(close(AccessMode::Write)), &notes, &tx, None);
+    assert_eq!(rx.try_recv(), Ok(()));
+    let saved = drain_watch_signals_and_notes(&mut rx, &notes);
+    assert_eq!(saved.paths, BTreeSet::from([path]));
+    assert!(!saved.rescan);
+}
+
+#[test]
+fn the_shared_watcher_callback_is_non_blocking() {
     let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&src, concat!("fn ", "handle_native_watch_event("), concat!("fn ", "build_native_watcher("));
+    let body = pin_slice(&src, concat!("fn ", "handle_watch_event("), concat!("fn ", "build_native_watcher("));
     assert!(!body.contains(concat!("block_", "on(")), "原生 watcher 回调不得阻塞");
     assert!(body.contains(concat!("try_", "send(())")), "原生 watcher 回调只能非阻塞 try_send(())");
     assert!(body.contains("is_candidate_db_file("), "原生 watcher 回调必须共用候选库文件门控");
@@ -1246,7 +1356,7 @@ async fn build_native_watcher_filters_non_candidates_and_fires_on_candidate_writ
 }
 
 #[test]
-fn handle_native_watch_event_ignores_watched_directory_self_events() {
+fn handle_watch_event_ignores_watched_directory_self_events() {
     use notify::{ Event, EventKind, event::{MetadataKind, ModifyKind}, };
     use std::sync::RwLock;
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1258,14 +1368,14 @@ fn handle_native_watch_event_ignores_watched_directory_self_events() {
 
     // Event containing ONLY the watched directory `ams000` must not enqueue or signal.
     let dir_only_event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(ams_dir.clone());
-    super::super::handle_native_watch_event(Ok(dir_only_event), &notes, &signal_tx, Some(&watched_keys));
+    super::super::handle_watch_event(Ok(dir_only_event), &notes, &signal_tx, Some(&watched_keys));
     assert!(notes.lock().unwrap().paths.is_empty());
     assert!(signal_rx.try_recv().is_err());
 
     // Event containing both `ams000` and `ams7998_0001` must keep only `ams7998_0001`.
     let mixed_event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
         .add_path(ams_dir).add_path(db_file.clone());
-    super::super::handle_native_watch_event(Ok(mixed_event), &notes, &signal_tx, Some(&watched_keys));
+    super::super::handle_watch_event(Ok(mixed_event), &notes, &signal_tx, Some(&watched_keys));
     let drained = super::super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
     assert_eq!(drained.paths, BTreeSet::from([db_file]));
 }
@@ -1283,15 +1393,31 @@ fn native_watch_skips_a_file_while_its_landing_window_is_open() {
     let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
     let notes = std::sync::Mutex::new(super::super::WatchPendingNotes::default());
     let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(file.clone());
-    super::super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+    super::super::handle_watch_event(Ok(event), &notes, &signal_tx, None);
     assert!(notes.lock().unwrap().paths.is_empty(), "落盘窗口内不入队");
     assert!(signal_rx.try_recv().is_err());
     drop(guard);
     assert!(!crate::relay::landing::is_active(&file));
     let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(file.clone());
-    super::super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+    super::super::handle_watch_event(Ok(event), &notes, &signal_tx, None);
     let drained = super::super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
     assert_eq!(drained.paths, std::collections::BTreeSet::from([file]));
+}
+
+#[test]
+fn a_full_watcher_buffer_marks_only_distinct_overflow_and_clears_on_take() {
+    use super::super::WatchPendingNotes;
+    let paths: Vec<_> = (0..1000).map(|i| std::path::PathBuf::from(format!("ams{i}_0001"))).collect();
+    let mut pending = WatchPendingNotes::default();
+    pending.note_paths(&paths[..64]);
+    pending.note_paths(&paths[..64]);
+    assert!(!pending.rescan);
+    pending.note_paths(&paths[64..65]);
+    assert!(std::mem::take(&mut pending).rescan);
+    assert!(!pending.rescan);
+    pending.note_paths(&paths);
+    assert!(pending.rescan);
+    assert_eq!(pending.paths.len(), WatchPendingNotes::MAX_PATHS);
 }
 
 #[test]

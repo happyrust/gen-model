@@ -1883,8 +1883,10 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
             .recent
             .iter()
             .map(|d| crate::model::DoneRow {
+                task_id: d.task_id.clone(),
                 dbnum: d.dbnum,
                 ok: d.ok,
+                data_applied: d.data_applied,
                 intent: d.intent.clone(),
                 start_sesno: d.start_sesno,
                 end_sesno: d.end_sesno,

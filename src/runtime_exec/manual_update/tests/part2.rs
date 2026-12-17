@@ -1180,7 +1180,10 @@ fn collect_unit_tasks_carries_the_rigid_motion_hint() {
         Some(UnitPublishHint { source_start_sesno: 41, no_model_only: false, }),
         "名单之外的根照旧带基线 S"
     );
-    assert!(of(5).transform.is_some(), "transform 提示不看这张名单");
+    assert!(of(5).transform.is_some(), "未命中级联的根保留刚体提示");
+    let forced = collect_unit_tasks(std::slice::from_ref(&equi), &hint, 7997, 42,
+        Some(41), &[], &[r(5).to_pdms_str()]);
+    assert!(forced[0].transform.is_none() && forced[0].unit_publish.is_none());
     let both = collect_unit_tasks(&[equi, bran], &hint, 7997, 42, Some(41), &[r(6).to_pdms_str()], &[r(6).to_pdms_str()]);
     assert!(
         both.iter()

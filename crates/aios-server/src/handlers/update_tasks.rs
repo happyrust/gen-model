@@ -1,12 +1,13 @@
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, update_work::ScanScope};
 use super::*;
 
 /// POST /api/v1/update/preview — 映射 `preview_manual_update`（spec §4.2）。
@@ -66,15 +67,19 @@ pub async fn update_execute(
         state.increment.arm_auto_work();
         let attributes = state.element_attributes.clone();
         let increment = state.increment.clone();
-        tokio::spawn(async move {
-            aios_database::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(
-                &increment,
-            )
-            .await;
-            if let Err(error) = attributes.refresh_cached().await {
-                log::warn!("manual read-through cache refresh degraded: {error:#}");
+        state.update_work.read_through.request((), move |()| {
+            let attributes = attributes.clone();
+            let increment = increment.clone();
+            async move {
+                aios_database::runtime_exec::startup_reconcile::reconcile_model_coverage_at_startup(
+                    &increment,
+                )
+                .await;
+                if let Err(error) = attributes.refresh_cached().await {
+                    log::warn!("manual read-through cache refresh degraded: {error:#}");
+                }
             }
-        });
+        })?;
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -86,14 +91,45 @@ pub async fn update_execute(
                 "status": "model_refresh_queued",
                 "applied_sesno_changed": false
             })),
-        ));
+        ).into_response());
     }
+    let scope = ScanScope {
+        dbnums: req.dbnums.map(|mut dbnums| {
+            dbnums.sort_unstable();
+            dbnums.dedup();
+            dbnums
+        }),
+        watch: state.increment.watch_dbnums(),
+        debug: state.increment.debug_dbnums(),
+        allow_degraded_rooms: req.allow_degraded_rooms,
+    };
+    let scans = state.update_work.scans.clone();
+    let mut rx = scans.request(scope, move |scope| execute_scan(state.clone(), scope))?;
+    rx.changed().await.map_err(|_| {
+        ApiError::service_unavailable("update_scans_busy", "更新扫描中断，请稍后重试")
+    })?;
+    let result = rx.borrow().clone().expect("a completed scan publishes its receipt");
+    Ok(accepted_scan(result.as_ref().clone()?))
+}
+
+// 每轮只序列化一次。Bytes 的克隆共享底层缓冲，等待者无需逐个复制所有库的回执。
+fn accepted_scan(body: Bytes) -> axum::response::Response {
+    (
+        StatusCode::ACCEPTED,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body,
+    ).into_response()
+}
+
+async fn execute_scan(state: AppState, scope: ScanScope) -> Result<Bytes, ApiError> {
+    check_room_init_gate(&state.increment, scope.allow_degraded_rooms)?;
+    let identity = &state.identity;
     let mut receipt =
         aios_database::runtime_exec::manual_update::ManualUpdateService::new(&state.mgr)
             .enqueue_manual_update(
                 &identity.project,
                 Some(&identity.mdb),
-                req.dbnums.as_deref(),
+                scope.dbnums.as_deref(),
             )
             .await;
     // `/update/execute` is an explicit operator trigger, not a passive startup
@@ -109,39 +145,51 @@ pub async fn update_execute(
     )
     .await;
     // 摄入形态下目录库不进数据批次（ADR-058 D1），上面那次扫描对「目录换了版」一声不响；
-    let increment_for_cat = state.increment.clone();
-    tokio::spawn(async move {
-        aios_database::model::coverage::reconcile_catalogue_versions_now(
-            &increment_for_cat,
-            "update-execute",
-        )
-        .await;
-    });
+    let increment = state.increment.clone();
+    state.update_work.catalogue.request((), move |()| {
+        let increment = increment.clone();
+        async move {
+            aios_database::model::coverage::reconcile_catalogue_versions_now(
+                &increment, "update-execute",
+            ).await;
+        }
+    })?;
+    let increment = state.increment.clone();
+    state.update_work.generator.request((), move |()| {
+        let increment = increment.clone();
+        async move {
+            aios_database::runtime_exec::generator_reconcile::reconcile_generator_now(
+                &increment, "update-execute",
+            ).await;
+        }
+    })?;
+    // 保留 INC-J01 的兼容提示。并发触发共享后台核对，回执数量不能用于推算执行次数。
     receipt.warnings.push(
-        "目录版本核对已随本次执行另起任务（目录库不进数据批次，前移只触发模型面重算引用它的根）：\
-         结果见 /health.catalogue_reconcile"
-            .to_string(),
+        "目录版本核对已随本次执行另起任务（并发请求可合并），结果见 /health.catalogue_reconcile".to_owned(),
     );
-    // GitHub #73：生成器身份核对与目录核对对称——显式执行时也核一次「这个库的几何是哪一版生成器算的」，
-    let increment_for_gen = state.increment.clone();
-    tokio::spawn(async move {
-        aios_database::runtime_exec::generator_reconcile::reconcile_generator_now(
-            &increment_for_gen,
-            "update-execute",
-        )
-        .await;
-    });
     receipt.warnings.push(
-        "生成器身份核对已随本次执行另起任务（库级生成器落款与本进程不一致的库整库重排）：\
-         结果见 /health.generator_reconcile"
-            .to_string(),
+        "生成器身份核对已随本次执行另起任务（并发请求可合并），结果见 /health.generator_reconcile".to_owned(),
     );
     receipt.project.clone_from(&identity.project);
     receipt.mdb.clone_from(&identity.mdb);
     receipt.namespace.clone_from(&identity.namespace);
-    serde_json::to_value(&receipt)
-        .map(|value| (StatusCode::ACCEPTED, Json(value)))
+    serde_json::to_vec(&receipt)
+        .map(Bytes::from)
         .map_err(|e| ApiError::from_domain(e.into()))
+}
+
+#[tokio::test]
+async fn concurrent_scan_receipts_share_the_json_bytes_and_preserve_the_http_contract() {
+    let receipt = json!({"enqueued": [{"dbnum": 8000}], "warnings": ["已受理"]});
+    let payload = Bytes::from(serde_json::to_vec(&receipt).unwrap());
+    for _ in 0..2 {
+        let response = accepted_scan(payload.clone());
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ptr(), payload.as_ptr());
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&body).unwrap(), receipt);
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]

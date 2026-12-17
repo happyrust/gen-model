@@ -232,6 +232,7 @@ pub struct RelayConfig {
     pub backup_keep: usize,
     pub inbox_max_attempts: u32,
     pub updated_at: Option<String>,
+    pub generation: Option<uuid::Uuid>,
 }
 
 impl Default for RelayConfig {
@@ -255,6 +256,7 @@ impl Default for RelayConfig {
             backup_keep: 2,
             inbox_max_attempts: 12,
             updated_at: None,
+            generation: None,
         }
     }
 }
@@ -280,6 +282,7 @@ impl RelayConfig {
             backup_keep: 2,
             inbox_max_attempts: 12,
             updated_at: None,
+            generation: None,
         }
     }
 
@@ -303,6 +306,8 @@ impl RelayConfig {
     pub fn same_except_stamp(&self, other: &Self) -> bool {
         let mut left = self.clone();
         let mut right = other.clone();
+        left.generation = None;
+        right.generation = None;
         left.updated_at = None;
         right.updated_at = None;
         left == right
@@ -409,6 +414,11 @@ pub fn write_relay_toml(paths: &RelayPaths, config: &RelayConfig) -> Result<(), 
     ] {
         document[key] = item;
     }
+    if let Some(id) = config.generation {
+        document["generation"] = toml_edit::value(id.to_string());
+    } else {
+        document.remove("generation");
+    }
     if paths.config.is_file() {
         let backup = paths.config.with_extension("toml.bak");
         std::fs::copy(&paths.config, &backup).map_err(|e| (false, format!("写备份失败：{e}")))?;
@@ -494,6 +504,12 @@ pub fn from_toml(value: &toml::Value) -> Result<RelayConfig, Vec<FieldError>> {
             Some(max) if (1..=100).contains(&max) => config.inbox_max_attempts = max as u32,
             Some(max) => errors.push(FieldError::new("inbox_max_attempts", format!("必须在 1–100，读到 {max}"))),
             None => errors.push(FieldError::new("inbox_max_attempts", "必须是整数")),
+        }
+    }
+    if let Some(id) = value.get("generation") {
+        config.generation = id.as_str().and_then(|s| s.parse().ok());
+        if config.generation.is_none() {
+            errors.push(FieldError::new("generation", "配置代次不是合法的 UUID"));
         }
     }
     if let Some(updated) = value.get("updated_at") {

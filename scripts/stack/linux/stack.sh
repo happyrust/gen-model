@@ -388,7 +388,7 @@ toml_top_get() {
             if (v ~ /^"/) { v = substr(v, 2); sub(/".*$/, "", v) } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
             print v; exit } }' "$1"
 }
-# stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# stack.toml 里布置平台库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
 # 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
 join_puhua_host_port() {
     local ip="$1" port="$2" tail n
@@ -618,7 +618,7 @@ prepare_rs_server_files() {
         toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"
         [[ -n "$RS_MYSQL_PORT" ]] && toml_top_set "$RS_CONFIG" port string "$RS_MYSQL_PORT"
         [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY" plat_url
-        sed -i "1i # rs-server 配置，由 stack.sh 基于后端配置生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成（已精简仅后端参数）。\n# 修改普华 / MySQL / 平台令牌建议走部署面板；手改本文件后需重启服务。" "$RS_CONFIG"
+        sed -i "1i # rs-server 配置，由 stack.sh 基于后端配置生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成（已精简仅后端参数）。\n# 修改布置平台 / MySQL / 平台令牌建议走部署面板；手改本文件后需重启服务。" "$RS_CONFIG"
         chmod 600 "$RS_CONFIG"
         say "  rs-server 的配置已生成：$RS_CONFIG（库地址、账号、项目照后端那份）"
     fi

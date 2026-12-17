@@ -11,6 +11,7 @@ pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 pub mod handlers;
+mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 /// 一次取一批网格（`POST /api/v1/meshes/batch`，spec §4.11.4）：一个键一帧的二进制流。
@@ -196,6 +197,7 @@ impl ServiceIdentity {
 /// 各 handler 共享的服务状态。
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) update_work: update_work::UpdateWork,
     pub mgr: Arc<AiosDBManager>,
     pub increment: Arc<aios_database::runtime_exec::increment_host::IncrementHost>,
     pub tasks: &'static TaskRegistry,
@@ -222,7 +224,7 @@ impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
 }
 
 /// 统一错误响应：`{ "code": ..., "message": ..., "detail": null }`（spec §3）。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
@@ -437,7 +439,8 @@ fn dependency_unavailable(
 }
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
-const RETRY_AFTER_CODES: [&str; 4] = [
+const RETRY_AFTER_CODES: [&str; 5] = [
+    "update_scans_busy",
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
@@ -454,8 +457,9 @@ const SCRUB_EXPOSED_HEADERS: [header::HeaderName; 4] = [
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let retry_after = self.status == StatusCode::SERVICE_UNAVAILABLE
-            && RETRY_AFTER_CODES.contains(&self.code);
+        let retry_after = (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && RETRY_AFTER_CODES.contains(&self.code))
+            || (self.status == StatusCode::CONFLICT && self.code == "room_init_loading");
         let body = serde_json::json!({
             "code": self.code,
             "message": self.message,
@@ -610,6 +614,7 @@ async fn serve_with_ready(
     let tasks = increment.tasks();
     let draft_project = draft::DraftProjectProvider::new(identity.project.clone(), identity.mdb.clone());
     let state = AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
@@ -730,6 +735,7 @@ async fn serve_with_ready(
             get(handlers::node_diff_summary),
         )
         // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
+        .route("/api/v1/increment-view", get(handlers::increment_view))
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))
@@ -1920,6 +1926,20 @@ mod tests {
         assert_eq!(error.status, StatusCode::NOT_FOUND);
         assert_eq!(error.code, "not_found");
         assert!(error.message.contains("dbnum 1"), "{}", error.message);
+    }
+
+    #[test]
+    fn only_loading_room_conflicts_suggest_a_retry() {
+        for code in ["room_init_loading", "room_init_degraded", "room_init_blocked"] {
+            let response = ApiError::coded(StatusCode::CONFLICT, code, "room").into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let retry = response.headers().get(axum::http::header::RETRY_AFTER);
+            if code == "room_init_loading" {
+                assert_eq!(retry, Some(&HeaderValue::from_static("2")));
+            } else {
+                assert!(retry.is_none());
+            }
+        }
     }
 
     #[test]

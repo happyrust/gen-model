@@ -14,7 +14,7 @@ export const HISTORY_GROUPS: { key: string; label: string; kinds: string }[] = [
   { key: 'all', label: '全部', kinds: '' },
   { key: 'fail', label: '失败/死信', kinds: 'attempt_failed,dead,settle_failed' },
   { key: 'landed', label: '落地', kinds: 'landed,skipped,superseded' }
-  // 没有「发布」：后端的中继事件只记收件这一侧（enqueued…settle_failed），发布那一侧不落事件，按钮点了永远是空的
+
 ];
 
 /** 收件箱按状态筛（后端 /inbox?state= 认的几种） */
@@ -32,6 +32,8 @@ const KIND_WORD: Record<string, Word> = {
   retried: { cls: 'warn', text: '重新排队' },
   token_refreshed: { cls: 'off', text: '换了新的下载地址' },
   settle_failed: { cls: 'bad', text: '收尾没写成，成了死信（可重试）' },
+  rejected: { cls: 'warn', text: '拒收' },
+  publish_failed: { cls: 'bad', text: '发布失败' },
   published: { cls: 'ok', text: '已发布' },
   publish_skipped: { cls: 'off', text: '没有发布' },
   foreign_edit: { cls: 'warn', text: '本站改过的外库副本被覆盖' }
@@ -103,14 +105,18 @@ export function opOutcome(title: string, result: Loose, plan: Loose, steps: Loos
   ((plan && plan.members) || []).forEach((m: Loose) => {
     const key = collabMemberKey(m);
     if (!keys.has(key)) return;
-    const info = (result.members || {})[key] || { ok: true };
+    const info = (result.members || {})[key] || { ok: false, skipped: true };
     const done = (result.steps || []).filter((x: Loose) => x.member === key).slice(-1)[0];
     const mine = (steps || []).filter((x: Loose) => x.member === key).slice(-1)[0];
-    if (!info.ok) failed.push(key);
+    if (!info.ok && !info.skipped) failed.push(key);
     rows.push({
-      key, name: m.location || m.site || '', cls: info.ok ? 'ok' : 'bad', word: info.ok ? '完成' : '失败',
-      step: collabOpLabel(info.ok ? (done || mine).op : (info.failedOp || mine.op)), message: info.ok ? '' : String(info.message || '没做成')
+      key, name: m.location || m.site || '', cls: info.skipped ? 'dis' : info.ok ? 'ok' : 'bad', word: info.skipped ? '未执行' : info.ok ? '完成' : '失败',
+      step: collabOpLabel(info.ok ? (done || mine).op : (info.failedOp || mine.op)), message: info.skipped ? '前序步骤未通过' : info.ok ? '' : String(info.message || '没做成')
     });
   });
+  if (result.brokerError) rows.push({ key: 'broker', name: '中继', cls: 'bad', word: '失败',
+    step: collabOpLabel(result.brokerError.op), message: result.brokerError.message });
+  if (result.releasePending?.length) rows.push({ key: 'release', name: '站点预留', cls: 'warn', word: '待释放',
+    step: '自动释放', message: result.releasePending.join('、') + ' 未确认释放，预留最长 5 分钟' });
   return { title, rows, failed };
 }

@@ -47,15 +47,15 @@ function answer(s: Seen): unknown {
   const p = s.path;
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
   if (s.method !== 'GET') return {};
-  if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1'] };
-  if (p.startsWith('/v1/broker/status')) return { installed: true, running: true, port_owner: null, version: 'mosquitto 2.0' };
+  if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'collab.management.v1', 'broker.v1'] : ['collab.v1', 'collab.management.v1', 'collab.activity.v1'] };
+  if (p.startsWith('/v1/broker/status')) return { write_guard: { protocol: 1, version: 'original' }, port: 1883, accounts: [{ group_id: 'scb', username: 'collab-scb' }], installed: true, running: true, port_owner: null, version: 'mosquitto 2.0' };
   if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
   if (p === pre + '/collab/status') {
     return { location: local ? 'site-a' : 'site-b', configured: true, active: true, intent: 'active', inbox: { dead: 0, done: 3, pending: 0 }, publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
   }
-  if (p === pre + '/collab/config') return { config: { group_id: 'scb' } };
+  if (p === pre + '/collab/config') return { backend_project_code: 'SCB', write_guard: { protocol: 1, project_code: 'SCB' }, config: { group_id: 'scb', project_code: 'SCB', ...GROUP.members[local ? 0 : 1], broker: { ...GROUP.broker, host: GROUP.members[local ? 0 : 1].broker_host } } };
   if (p === pre + '/collab/group') return { group: GROUP };
-  if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
+  if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [{ location: local ? 'site-b' : 'site-a', outcome: 'ok', stale: false, lag: [], behind_count: 0 }] };
   if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
   if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
   if (p === pre + '/collab/doctor') return { checks: [{ id: 'broker', status: 'ok', message: '正常' }], latency_ms: 12 };
@@ -151,7 +151,7 @@ describe('组状态的列表', () => {
     ]);
     expect(w.find('[data-collab-recent] .empty-cell').text()).toBe('最近没有同步记录');
     expect(w.findAll('[data-collab-define] .ct-define-row').map((r) => r.text())).toEqual([
-      'broker甲 · ' + HOST + ':1883 · collab-scb', '密钥本页没有上次的密钥。轮换会重新生成，只写不回显', expect.stringMatching(/^最近修改.* · web-dashboard$/)
+      '已保存配置2 / 2 符合组定义', '运行配置0 / 2 代次一致，2 站无代次记录', '中继甲 · ' + HOST + ':1883 · collab-scb', '密钥本页没有上次的密钥。轮换会重新生成，只写不回显', expect.stringMatching(/^最近修改.* · web-dashboard$/)
     ]);
     expect(w.find('[data-collab-define] .ct-card-head').text()).toBe('组定义rev 2一致');
   });
@@ -186,7 +186,7 @@ describe('组状态的列表', () => {
     c.s.snap.broker = null;
     c.render();
     await nextTick();
-    expect(w.findAll('.ct-kpi-val').map(v => v.text())).toEqual(['—', '—', '—', '—']);
+    expect(w.findAll('.ct-kpi-val').map(v => v.text())).toEqual(['—', '—', '—', '待确认']);
     expect(w.find('tr.ct-row').findAll('td').slice(3, 6).map(v => v.text())).toEqual(['—', '—', '未预检']);
     expect(btn(w, '全组启停')!.attributes('aria-disabled')).toBe('true');
     const refresh = btn(w, '刷新')!;
@@ -276,7 +276,7 @@ describe('组状态的拓扑实况', () => {
     expect(host.attributes('data-mode')).toBe('canvas');
     expect(host.findAll('[data-collab-topo-nodes] > [data-node-key]').map((n) => n.attributes('data-node-key'))).toEqual(['broker', 'site-a', 'site-b']);
     expect(host.findAll('g[data-edge-key]').map((g) => g.attributes('data-edge-key')).sort()).toEqual(['dl:site-a->site-b', 'dl:site-b->site-a', 'mqtt:site-a', 'mqtt:site-b']);
-    expect(host.find('[data-node-key="broker"] [data-slot="a"]').text()).toBe('mosquitto 2.0 · 在跑 · 2 个连接');
+    expect(host.find('[data-node-key="broker"] [data-slot="a"]').text()).toBe('在跑 · mosquitto 2.0 · 2 个连接');
     expect(w.find('[data-collab-recent] .ct-card-title').text()).toBe('正在同步');
     expect(w.find('[data-collab-topo-live] .ct-live-badge').text()).toBe('实况 · 每 2 秒');
     await btn(w, '暂停实况')!.trigger('click');
@@ -351,7 +351,7 @@ describe('组状态的拓扑实况', () => {
     expect(w.find('g[data-edge-key="dl:site-a->site-b"]').classes().includes('ct-edge-on')).toBe(true);
     await w.find('[data-node-key="broker"]').trigger('click');
     await flush();
-    expect(detail.find('.ct-detail-text').text()).toMatch(/^broker mosquitto 2\.0 · 在跑 · 2 个连接 · 甲 · .*:1883 · 账号 collab-scb$/);
+    expect(detail.find('.ct-detail-text').text()).toMatch(/^broker 在跑 · mosquitto 2\.0 · 2 个连接 · 甲 · .*:1883 · 账号 collab-scb$/);
     expect(detail.find('.ct-detail-acts').exists()).toBe(false);
     await w.find('[data-node-key="broker"]').trigger('click');
     await flush();

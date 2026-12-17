@@ -330,6 +330,117 @@ pub async fn datacenter_delete_tree(
     Ok(Json(tree))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct IncrementViewReq {
+    #[serde(flatten)]
+    identity: ProjectReq,
+    dbnum: u32,
+    site: Option<String>,
+    since: Option<chrono::DateTime<chrono::FixedOffset>>,
+    until: Option<chrono::DateTime<chrono::FixedOffset>>,
+    a: Option<u32>,
+    from: Option<u32>,
+    b: Option<u32>,
+    #[serde(default)]
+    by_name: bool,
+    #[serde(default)]
+    by_unit: bool,
+    #[serde(default)]
+    ignore_coordinate_roundoff: bool,
+    #[serde(default)]
+    cursor: usize,
+    limit: Option<usize>,
+}
+
+/// GET /api/v1/increment-view — 只读，目标不超过本库已应用会话。
+pub async fn increment_view(
+    State(state): State<AppState>,
+    Query(req): Query<IncrementViewReq>,
+) -> Result<Json<aios_database::history::increment_view::ViewReport>, ApiError> {
+    use aios_database::history::increment_view::{ViewQuery, increment_view};
+    resolve_identity(&state, &req.identity)?;
+    if req.dbnum == 0 {
+        return Err(ApiError::bad_request("DB 号必须是正整数"));
+    }
+    let applied =
+        aios_database::store_ops::dbnum_state::applied_sesno_on(&aios_core::SUL_DB, req.dbnum)
+            .await
+            .map_err(ApiError::from_domain)?;
+    let top = u32::try_from(applied)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                "DB_NOT_INGESTED",
+                "此库还没有已入库会话",
+            )
+        })?;
+    let query = ViewQuery {
+        dbnum: req.dbnum,
+        site: req.site,
+        since: req.since,
+        until: req.until,
+        a: req.a,
+        from: req.from,
+        b: req.b,
+        by_name: req.by_name,
+        by_unit: req.by_unit,
+        ignore_coordinate_roundoff: req.ignore_coordinate_roundoff,
+        cursor: req.cursor,
+        limit: req.limit,
+    };
+    let report = tokio::task::spawn_blocking(move || increment_view(query, top))
+        .await
+        .map_err(|e| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("增量查看失败 {e}"),
+            )
+        })?
+        .map_err(unit_versions_error)?;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+#[test]
+fn increment_view_parses_local_times_and_project_identity() {
+    let uri = "/api/v1/increment-view?project=P&mdb=ALL&namespace=N&dbnum=8000&site=%2FA%20B&since=2026-12-16T09%3A15%3A00%2B08%3A00&until=2026-12-16T02%3A00%3A00Z&by_name=true&by_unit=false&limit=100&cursor=200";
+    let Query(q) = Query::<IncrementViewReq>::try_from_uri(&uri.parse().unwrap()).unwrap();
+    assert_eq!(q.identity.project.as_deref(), Some("P"));
+    assert_eq!(q.identity.mdb.as_deref(), Some("ALL"));
+    assert_eq!(q.identity.namespace.as_deref(), Some("N"));
+    assert_eq!((q.dbnum, q.site.as_deref()), (8000, Some("/A B")));
+    assert_eq!((q.until.unwrap() - q.since.unwrap()).num_minutes(), 45);
+    assert_eq!(
+        (q.by_name, q.by_unit, q.limit, q.cursor),
+        (true, false, Some(100), 200)
+    );
+    let parse = |query: &str| {
+        Query::<IncrementViewReq>::try_from_uri(
+            &format!("/api/v1/increment-view?{query}").parse().unwrap(),
+        )
+    };
+    let Query(q) = parse("dbnum=8000&by_name=true&ignore_coordinate_roundoff=true").unwrap();
+    assert!(q.by_name && q.ignore_coordinate_roundoff);
+    let Query(q) = parse("dbnum=8000&from=24&b=25").unwrap();
+    assert!(!q.ignore_coordinate_roundoff);
+    assert_eq!(
+        (q.from, q.b, q.by_name, q.by_unit, q.cursor),
+        (Some(24), Some(25), false, false, 0)
+    );
+    for bad in [
+        "site=abc",
+        "dbnum=1&since=bad",
+        "dbnum=1&by_name=maybe",
+        "dbnum=1&ignore_coordinate_roundoff=1",
+        "dbnum=1&cursor=-1",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
+
 /// `GET /api/v1/name-diff` 的查询串（spec §4.17）。范围节点 `refno` 可重复、也可逗号分隔，从原始查询串里收。
 #[derive(Debug, Default, Deserialize)]
 pub struct NameDiffReq {
@@ -788,12 +899,90 @@ pub async fn dbnum_prune_above_preview(
 
 /// GET /api/v1/queue — 队列快照：`{ paused, rows }`（rollout 服务端第 6 项）。
 /// 行按队列序（运行中在前），字段与任务行经 task_id 对得上；`paused` 是界面上
-pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Default, Deserialize)]
+pub(crate) struct QueueQuery {
+    #[serde(default)]
+    pub compact: bool,
+}
+
+fn age_ms(now: i64, timestamp: &Value) -> Option<i64> {
+    let then = chrono::DateTime::parse_from_rfc3339(timestamp.as_str()?).ok()?;
+    Some(now.saturating_sub(then.timestamp_millis()).max(0))
+}
+
+/// 只解释当前快照，不把等待独占执行、暂停和前置条件未满足算成 worker 停滞。
+fn queue_wait_summary(
+    rows: &mut [Value],
+    paused: bool,
+    data_enabled: bool,
+    model_enabled: bool,
+    now: i64,
+) -> Value {
+    let running = rows.iter().find(|r| r["state"] == "running")
+        .and_then(|r| r["task_id"].as_str()).map(str::to_owned);
+    let mut oldest = None;
+    let mut queued = 0;
+    let mut waiting_for_worker = 0;
+    for row in rows {
+        if row["state"] == "running" {
+            if let Some(ms) = age_ms(now, &row["stage_last_progress_at"]) {
+                row["stage_idle_ms"] = ms.into();
+            }
+            continue;
+        }
+        if row["state"] == "held" {
+            row["wait_reason"] = "held".into();
+            continue;
+        }
+        queued += 1;
+        if let Some(ms) = age_ms(now, &row["created_at"]) {
+            row["queued_ms"] = ms.into();
+            oldest = Some(ms.max(oldest.unwrap_or(0)));
+        }
+        let reason = if !data_enabled {
+            "data_disabled"
+        } else if !model_enabled && row["intent"] == "model_only" {
+            "model_disabled"
+        } else if paused && row.get("pause_release").is_none() {
+            "paused"
+        } else if row.get("waiting_on_link").is_some() {
+            "link"
+        } else if let Some(gate) = row["waiting_on_gate"].as_str() {
+            gate
+        } else if row["blocked_by_phase"].is_string() {
+            "phase"
+        } else if running.is_some() {
+            waiting_for_worker += 1;
+            "running_batch"
+        } else {
+            "queued"
+        };
+        let reason = Value::from(reason);
+        row["wait_reason"] = reason;
+    }
+    json!({
+        "queued": queued,
+        "oldest_queued_ms": oldest,
+        "running_task_id": running,
+        "waiting_for_worker": waiting_for_worker,
+    })
+}
+
+pub async fn queue_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<QueueQuery>,
+) -> Json<serde_json::Value> {
     let initialization = state.increment.initialization_snapshot();
-    Json(json!({
-        "paused": state.increment.is_paused(),
-        // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
-        "rows": state.increment.panel_rows(),
+    let paused = state.increment.is_paused();
+    let (mut rows, dependencies) = state.increment.panel_snapshot(query.compact);
+    let wait = queue_wait_summary(
+        &mut rows, paused, aios_database::options::data_incremental(),
+        aios_database::options::model_incremental(), chrono::Utc::now().timestamp_millis(),
+    );
+    let mut snapshot = json!({
+        "paused": paused,
+        "wait": wait,
+        "update_work": state.update_work.snapshot(),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
@@ -801,7 +990,33 @@ pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::V
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
         "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::queue_block(&state.increment),
-    }))
+    });
+    snapshot["rows"] = Value::Array(rows);
+    if query.compact {
+        snapshot["waiting_on_by_phase"] = json!(dependencies);
+    }
+    Json(snapshot)
+}
+
+#[test]
+fn queue_waits_explain_an_exclusive_batch_without_calling_it_stalled() {
+    let mut rows = [
+        json!({"state": "running", "task_id": "long", "stage_last_progress_at": "1970-01-01T00:01:30Z"}),
+        json!({"state": "queued", "created_at": "1970-01-01T00:00:01Z"}),
+        json!({"state": "queued", "waiting_on_gate": "room_resident", "blocked_by_phase": "design"}),
+        json!({"state": "queued", "blocked_by_phase": "meta"}),
+        json!({"state": "held", "created_at": "1970-01-01T00:00:00Z"}),
+    ];
+    let summary = queue_wait_summary(&mut rows, false, true, true, 120_000);
+    assert_eq!(summary["running_task_id"], "long");
+    assert_eq!(summary["waiting_for_worker"], 1);
+    assert_eq!(summary["oldest_queued_ms"], 119_000);
+    assert_eq!(summary["queued"], 3);
+    assert_eq!(rows[0]["stage_idle_ms"], 30_000);
+    assert_eq!(rows[1]["wait_reason"], "running_batch");
+    assert_eq!(rows[2]["wait_reason"], "room_resident");
+    assert_eq!(rows[3]["wait_reason"], "phase");
+    assert_eq!(rows[4]["wait_reason"], "held");
 }
 
 /// POST /api/v1/queue/pause — 暂停出队（ADR-011 §9）。

@@ -83,7 +83,7 @@ const IMPACT_RS_PORT: ImpactSpec = ImpactSpec {
 };
 const IMPACT_RS_PLAT_URL: ImpactSpec = ImpactSpec {
     key: "rs_server.plat_url",
-    label: "普华平台地址",
+    label: "布置平台地址",
     group: "rs_server",
     services: &[SvcName::RsServer],
 };
@@ -95,25 +95,25 @@ const IMPACT_RS_PLAT_UKEY: ImpactSpec = ImpactSpec {
 };
 const IMPACT_RS_PUHUA_IP: ImpactSpec = ImpactSpec {
     key: "rs_server.puhua_database_ip",
-    label: "普华材料库地址",
+    label: "布置平台材料库地址",
     group: "rs_server",
     services: &[SvcName::RsServer],
 };
 const IMPACT_RS_PUHUA_PORT: ImpactSpec = ImpactSpec {
     key: "rs_server.puhua_database_port",
-    label: "普华材料库端口",
+    label: "布置平台材料库端口",
     group: "rs_server",
     services: &[SvcName::RsServer],
 };
 const IMPACT_RS_PUHUA_USER: ImpactSpec = ImpactSpec {
     key: "rs_server.puhua_database_user",
-    label: "普华材料库用户名",
+    label: "布置平台材料库用户名",
     group: "rs_server",
     services: &[SvcName::RsServer],
 };
 const IMPACT_RS_PUHUA_PASS: ImpactSpec = ImpactSpec {
     key: "rs_server.puhua_database_password",
-    label: "普华材料库密码",
+    label: "布置平台材料库密码",
     group: "rs_server",
     services: &[SvcName::RsServer],
 };

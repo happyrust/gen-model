@@ -464,7 +464,7 @@ async fn scenario_5_duplicate_location_conflict_raised_and_cleared_on_rename() {
     let t0 = DateTime::<Utc>::from_timestamp(1_750_004_000, 0).unwrap();
     let env = ClusterEnv::new(t0);
     let site_a = TestSite::new(&env, "site-a", "site-dup", vec![6000], 9501);
-    let mut site_b = TestSite::new(&env, "site-b", "site-dup", vec![6001], 9502);
+    let mut site_b = TestSite::new(&env, "site-b", "SITE-DUP", vec![6001], 9502);
 
     write_synthetic_e3d_db(&site_a.db_path("scb6000_0001"), 6000, 7);
     write_synthetic_e3d_db(&site_b.db_path("scb6001_0001"), 6001, 7);
@@ -487,6 +487,9 @@ async fn scenario_5_duplicate_location_conflict_raised_and_cleared_on_rename() {
     })
     .await;
 
+    site_a.relay.push().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(site_a.relay.status().await.conflicts.iter().any(|c| c.kind == "duplicate_location"));
     site_b.location = "site-b".to_string();
     site_b.configure_and_activate("scb-s5").await;
     site_a.relay.push().await.unwrap();
@@ -613,4 +616,92 @@ fn scenario_7_restart_auto_resumes_when_state_intent_is_active() {
         relay2.stop().await.unwrap();
         handle.abort();
     });
+}
+
+#[tokio::test]
+async fn rotation_preserves_member_options() {
+    let t0 = DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap();
+    let env = ClusterEnv::new(t0);
+    let site = TestSite::new(&env, "alpha", "A", vec![101], 8101);
+    let mut first = site.put_config_input("rotation");
+    first.detect_interval_secs = Some(15);
+    first.manifest_interval_secs = Some(60);
+    first.backup_keep = Some(7);
+    first.inbox_max_attempts = Some(5);
+    site.relay.put_config(first).await.unwrap();
+    let mut next = site.put_config_input("rotation");
+    next.shared_secret = Some(TEST_SECRET.chars().rev().collect());
+    next.detect_interval_secs = None;
+    next.manifest_interval_secs = None;
+    next.backup_keep = None;
+    next.inbox_max_attempts = None;
+    next.require_signature = None;
+    next.readonly_copies = None;
+    let c = site.relay.put_config(next).await.unwrap().config;
+    assert_eq!((c.detect_interval_secs, c.manifest_interval_secs, c.backup_keep, c.inbox_max_attempts), (15, 60, 7, 5));
+    assert!(c.require_signature && c.readonly_copies);
+}
+
+#[tokio::test]
+async fn activation_receipt_tracks_disk_and_runtime_with_a_frozen_clock() {
+    let env = ClusterEnv::new(DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap());
+    let site = TestSite::new(&env, "alpha", "A", vec![101], 8101);
+    let ready = site.configure_and_activate("receipt").await.status;
+    let old = ready.running_generation.unwrap();
+    assert_eq!(ready.config_generation, Some(old));
+    assert!(!ready.pending_activation);
+    let mut change = site.put_config_input("receipt");
+    change.shared_secret = Some(uuid::Uuid::new_v4().simple().to_string());
+    change.check_only = true;
+    assert!(!site.relay.put_config(change.clone()).await.unwrap().saved);
+    assert_eq!(site.relay.status().await.config_generation, Some(old));
+    change.check_only = false;
+    let saved = site.relay.put_config(change.clone()).await.unwrap();
+    assert!(saved.pending_activation);
+    let new = saved.config.generation.unwrap();
+    assert_ne!(old, new);
+    let stale = site.relay.status().await;
+    assert!(stale.active && stale.pending_activation);
+    assert_eq!(stale.running_generation, Some(old));
+    assert_eq!(stale.config_generation, Some(new));
+    assert_eq!(site.relay.get_config().await.config.unwrap().generation, Some(new));
+    change.location_dbs = vec![102];
+    let target = site.relay.put_config(change).await.unwrap().config;
+    assert_eq!(target.updated_at, saved.config.updated_at);
+    assert_ne!(target.generation, Some(new));
+    assert_eq!(site.relay.status().await.location_dbs, Some(vec![101]));
+    let current = site.relay.activate().await.unwrap().status;
+    assert_eq!(current.location_dbs, Some(vec![102]));
+    assert_eq!(current.running_generation, target.generation);
+    assert!(!current.pending_activation);
+    site.relay.stop().await.unwrap();
+    assert_eq!(site.relay.status().await.running_generation, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_session_reaches_peer_without_element_broadcast_or_clock_advance() {
+    let env = ClusterEnv::new(DateTime::from_timestamp(1_750_009_000, 0).unwrap());
+    let a = TestSite::new(&env, "site-a", "site-a", vec![6000], 9101);
+    let b = TestSite::new(&env, "site-b", "site-b", vec![], 9102);
+    let src = a.db_path("scb6000_0001");
+    let dst = b.db_path("scb6000_0001");
+    write_synthetic_e3d_db(&src, 6000, 7);
+    std::fs::copy(&src, &dst).unwrap();
+    a.configure_and_activate("scb-empty").await;
+    b.configure_and_activate("scb-empty").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    wait_until(Duration::from_secs(3), "基线清单送达", || async {
+        a.relay.status().await.manifest.is_some_and(|m| m.last_published_at.is_some())
+            && b.relay.peers().await.total > 0
+    }).await;
+    e3d_io::write::write_empty_session(&src, &SessionRequest { user: "e2e", comment: "empty", clock: None }).unwrap();
+    wait_until(Duration::from_secs(5), "空差异也要立即推清单", || async {
+        latest_sesno(&dst) == Some(8)
+    }).await;
+    assert_eq!(sha256_of(&src), sha256_of(&dst));
+    assert!(!a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "published"));
+    assert!(a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "publish_skipped"));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
 }

@@ -13,6 +13,7 @@ pub mod query;
 pub mod tube_index;
 pub mod discipline;
 pub mod rooms;
+pub mod room_range;
 /// `spatial/rooms?member_counts=1`：每间在册房间的归属构件数（Spec 038）。
 pub mod room_counts;
 pub(crate) mod member_epoch;

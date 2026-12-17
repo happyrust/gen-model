@@ -7,7 +7,7 @@ import { errWhy } from '../domain/status.js';
 import { api, isStale, type ApiData, type ApiError } from '../services/apiClient';
 import { useFleetStore } from './fleetStore';
 import {
-  NAME_AGENT_OLD, nameBaselineText, nameBatches, nameDiffPath, nameExtras, nameFilterChips, nameManualQuery, namePager, nameQueryTitle,
+  NAME_AGENT_OLD, NAME_UNIT_ROWS, nameBaselineText, nameBatches, nameDiffPath, nameExtras, nameFilterChips, nameManualQuery, namePager, nameQueryTitle,
   nameRowMatches, nameRulesText, nameSummary, nameUnavailable, nameUnitList,
   type NameBatch, type NameFilter, type NameNote, type NameQuery, type NameReport, type NameRow
 } from './nameDiffModel';
@@ -89,7 +89,11 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   const rulesText = computed(() => nameRulesText(report.value));
   const chips = computed(() => nameFilterChips(report.value));
   const pager = computed(() => namePager(page.value, rawRows.value.length, report.value));
-  const units = computed(() => nameUnitList(report.value));
+  const unitLimit = ref(NAME_UNIT_ROWS);
+  const units = computed(() => nameUnitList(report.value, unitLimit.value));
+  function moreUnits() {
+    unitLimit.value += NAME_UNIT_ROWS;
+  }
   const extras = computed(() => nameExtras(report.value));
   const detailRow = computed<NameRow | null>(() => rows.value.find((r) => nameRowKey(r) === detail.value) || null);
 
@@ -144,6 +148,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
       report.value = null;
       note.value = nameUnavailable(res);
     } else {
+      unitLimit.value = NAME_UNIT_ROWS;
       report.value = res.report as NameReport;
     }
   }
@@ -233,7 +238,7 @@ export const useNameDiffStore = defineStore('nameDiff', () => {
   return {
     mode, on, setMode,
     batches, query, picked, filter, search, renumberedOnly, localFiltered, cursors, detail, formDb, formA, formB, formErr,
-    report, note, loading, rawRows, rows, page, title, summary, baselineText, rulesText, chips, pager, units, extras, detailRow, emptyText,
+    report, note, loading, rawRows, rows, page, title, summary, baselineText, rulesText, chips, pager, units, moreUnits, extras, detailRow, emptyText,
     load, pickBatch, runManual, setFilter, setSearch, toggleRenumbered, clearLocalFilter, goPage, showRow, resetForTarget
   };
 });

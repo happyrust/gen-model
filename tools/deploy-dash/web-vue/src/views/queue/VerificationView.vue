@@ -24,7 +24,7 @@ function filter() { v.close(); void v.load(false, 0); }
 </script>
 
 <template>
-  <div class="iv">
+  <div class="rvm-verify">
     <section class="panel-card" aria-label="实时校核设置">
       <div class="card-head">
         <div class="card-head-left">
@@ -34,13 +34,13 @@ function filter() { v.close(); void v.load(false, 0); }
         </div>
         <button type="button" class="btn-sm ghost" :disabled="v.busy || v.reading" @click="v.load(true)">刷新</button>
       </div>
-      <form v-if="v.policy" class="iv-tools" @submit.prevent="v.save(true)">
+      <form v-if="v.policy" class="rvm-verify-tools" @submit.prevent="v.save(true)">
         <label>验证库号 <input v-model="v.dbs" placeholder="多个库号用逗号分隔" aria-label="验证库号" :disabled="v.busy || v.disabled"></label>
         <button type="submit" class="btn-sm primary" :disabled="v.busy || v.disabled">{{ v.policy.enabled ? '保存范围' : '开启校核' }}</button>
         <button v-if="v.policy.enabled" type="button" class="btn-sm ghost" :disabled="v.busy" @click="v.save(false)">关闭校核</button>
         <span role="status" class="q-note">{{ v.message || '下一个批次生效，已登记的任务继续运行' }}</span>
       </form>
-      <div v-if="v.settings && (v.settings.preflight || v.disabled)" class="iv-notice" role="status">
+      <div v-if="v.settings && (v.settings.preflight || v.disabled)" class="rvm-verify-notice" role="status">
         {{ !v.settings.durable ? '需要持久化 RocksDB，当前无法启用校核。' : v.settings.data_face !== 'ingest' ? '需要开启数据入库，当前无法验证持久化记录。' : v.settings.preflight || '服务未启用 RVM 校核能力' }}
       </div>
       <details v-if="v.policy" class="qn-more">
@@ -49,13 +49,13 @@ function filter() { v.close(); void v.load(false, 0); }
         双向表面距离 P95 {{ v.policy.surface_p95_mm }} mm · 最大 {{ v.policy.surface_max_mm }} mm
       </details>
     </section>
-    <div v-if="v.error" class="iv-notice iv-error" role="alert">{{ v.error }} <button type="button" class="link-btn" @click="v.load(true)">重新读取</button></div>
+    <div v-if="v.error" class="rvm-verify-notice rvm-verify-error" role="alert">{{ v.error }} <button type="button" class="link-btn" @click="v.load(true)">重新读取</button></div>
     <section class="panel-card" aria-label="模型增量正确性核对表">
       <div class="card-head">
         <div class="card-head-left"><h3 class="card-title">模型增量正确性核对表</h3><span class="card-note">{{ v.total }} 个批次</span></div>
         <span class="card-note">前台每 3 秒刷新 · 差异数 / 已核对数 · 缺证单列</span>
       </div>
-      <form class="iv-tools" @submit.prevent="filter">
+      <form class="rvm-verify-tools" @submit.prevent="filter">
         <input v-model="v.query.dbnum" type="number" min="1" placeholder="库号" aria-label="筛选库号">
         <input v-model="v.query.sesno" type="number" min="1" placeholder="会话号" aria-label="筛选会话">
         <input v-model="v.query.task_id" placeholder="任务号" aria-label="筛选任务号">
@@ -64,7 +64,7 @@ function filter() { v.close(); void v.load(false, 0); }
         <button class="btn-sm" type="submit">筛选</button>
       </form>
       <div class="table-scroll">
-        <table class="data-table iv-batches">
+        <table class="data-table rvm-verify-batches">
           <thead><tr><th>提交时间</th><th>库号 · 会话</th><th>校核状态</th><th>覆盖对象</th><th>几何</th><th>属性</th><th>落库</th><th>耗时</th><th>执行</th></tr></thead>
           <tbody>
             <tr v-for="r in v.jobs" :key="r.job_key" class="pick" :class="{ selected: r.job_key === v.key }" @click="v.open(r.job_key)">
@@ -94,7 +94,7 @@ function filter() { v.close(); void v.load(false, 0); }
         </div>
         <button type="button" class="btn-sm ghost" @click="v.close()">收起</button>
       </div>
-      <div class="iv-tools">
+      <div class="rvm-verify-tools">
         <select :value="v.attempt" aria-label="执行历史" @change="changeAttempt">
           <option :value="0">最新 · {{ states[v.detail.job.status] }}</option>
           <option v-for="r in v.detail.attempts" :key="r.attempt" :value="r.attempt">第 {{ r.attempt }} 次 · {{ states[r.status] }}</option>
@@ -104,8 +104,8 @@ function filter() { v.close(); void v.load(false, 0); }
         <button class="btn-sm ghost" :disabled="v.busy || !v.selected?.report_hash" @click="v.exportFile('csv')">差异 CSV</button>
         <button class="btn-sm ghost" :disabled="v.busy || !v.selected?.report_hash" @click="v.exportFile('samples')">回归样本</button>
       </div>
-      <div v-if="v.selected?.note || (!v.selected && v.detail.job.note)" class="iv-notice">{{ v.selected?.note || v.detail.job.note }}</div>
-      <div v-if="v.detail.manifest" class="iv-meta">
+      <div v-if="v.selected?.note || (!v.selected && v.detail.job.note)" class="rvm-verify-notice">{{ v.selected?.note || v.detail.job.note }}</div>
+      <div v-if="v.detail.manifest" class="rvm-verify-meta">
         <span v-if="v.selected" class="chip" :class="tone(v.selected.status)">第 {{ v.selected.attempt }} 次 · {{ states[v.selected.status] }}</span>
         <span>模型基线 {{ v.detail.manifest.base }}</span><span>合并会话 {{ v.detail.manifest.sessions.join('、') || '—' }}</span>
         <span v-if="v.detail.manifest.net_changed != null">净变更 {{ v.detail.manifest.net_changed }} 个</span>
@@ -115,13 +115,13 @@ function filter() { v.close(); void v.load(false, 0); }
         <span>配置版本 {{ v.detail.manifest.policy.revision }}</span><span>{{ v.detail.manifest.rules }}</span>
         <span v-if="v.selected">完成于 {{ time(v.selected.finished_ms) }}</span>
       </div>
-      <div v-if="v.selected?.summary" class="iv-meta" aria-label="所选执行结果">
+      <div v-if="v.selected?.summary" class="rvm-verify-meta" aria-label="所选执行结果">
         <span>第 {{ v.selected.attempt }} 次 · 差异 / 已核对</span>
         <span>几何 {{ counts(v.selected.summary.geometry) }}</span>
         <span>属性 {{ counts(v.selected.summary.attributes) }}</span>
         <span>落库 {{ counts(v.selected.summary.storage) }}</span>
       </div>
-      <form class="iv-tools" @submit.prevent="v.open(v.key, v.attempt)">
+      <form class="rvm-verify-tools" @submit.prevent="v.open(v.key, v.attempt)">
         <select v-model="v.filters.gap" aria-label="核对结果"><option value="">全部结果</option><option value="false">只看差异</option><option value="true">只看缺证</option></select>
         <select v-model="v.filters.category" aria-label="核对类别"><option value="">全部类别</option><option v-for="(label, id) in categories" :key="id" :value="id">{{ label }}</option></select>
         <select v-model="v.filters.diagnosis" aria-label="归因"><option value="">全部归因</option><option v-for="(label, id) in diagnosis" :key="id" :value="id">{{ label }}</option></select>
@@ -131,7 +131,7 @@ function filter() { v.close(); void v.load(false, 0); }
         <button class="btn-sm">筛选明细</button><span class="q-note">{{ v.detail.total }} 条</span>
       </form>
       <div class="table-scroll">
-        <table class="data-table iv-detail">
+        <table class="data-table rvm-verify-detail">
           <thead><tr><th>对象</th><th>类别 · 字段</th><th>参考值</th><th>实际值</th><th>隔离重算</th><th>原因</th><th>归因</th></tr></thead>
           <tbody>
             <tr v-for="(r, i) in v.detail.items" :key="i">

@@ -12,14 +12,14 @@ import { defineStore } from 'pinia';
 import { markRaw, ref } from 'vue';
 import { sleep } from '../domain/core.js';
 import {
-  collabAllGroups, collabApiBase, collabBroadcastSteps, collabBrokerBase, collabBuildGroup, collabCandidates, collabClassifyBackend,
-  collabCodeKey, collabCoverRequest, collabDeadItems, collabDissolveMatch, collabDissolveSteps, collabDraftMember,
+  collabAllGroups, collabApiBase, collabBroadcastSteps, collabBrokerBase, collabGroupSig, collabCandidates, collabClassifyBackend,
+  collabCodeKey, collabDeadItems, collabDissolveMatch, collabDissolveSteps, collabDraftMember,
   collabEntryVisible, collabErrMessage, collabFillHosts, collabFirewallText, collabGenerateSecrets, collabGroupIdConflict,
   collabGroupOf, collabIdOk, collabIntendGroupId, collabMakeDraft, collabMemberBlock, collabMemberByKey, collabMemberKey,
   collabOpLabel, collabOpenBucket, collabPlanFromDraft, collabPollDue, collabPrecheck, collabProjectByKey, collabRemoveSteps,
   collabRetryPlan, collabRunDeploy, collabRunSteps, collabSameMember, collabSelectedEdge, collabServerCapsOf,
   collabServerNameOf, collabSiteArg, collabStatusEntries, collabStatusPlan, collabSummaryText, collabUnwrap, collabUsername,
-  collabWithoutMember, convergence, planSteps, validateCollabPlan
+  convergence, validateCollabPlan
 } from '../domain/collabPlan.js';
 import { EVENTS_CAP, HISTORY_LIMIT, eventsMissing, eventsPath, inboxPath, mergeAfter, opOutcome } from '../domain/collabHistory';
 import { liveEvents, liveMerge, livePollMs } from '../domain/collabLive.js';
@@ -175,6 +175,8 @@ export const useCollabStore = defineStore('collab', () => {
     setOpForm: (v) => { opMem = { ...opMem, ...v }; }
   };
   let dom: CollabDom = noDom;
+  let confirmedPlan: Loose = null;
+  let retryOperation: (() => Promise<void>) | null = null;
   function bindCollabDom(io: CollabDom | null): void {
     dom = io || noDom;
   }
@@ -283,7 +285,7 @@ export const useCollabStore = defineStore('collab', () => {
     return list;
   }
   // 旧的 collabProbeSite(server, row, stale)
-  async function probeSite(server: Loose, row: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeSite(server: Loose, row: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base;
     const token = fleet.getTokenForBase(base);
     const isDefault = !!(row && row.is_default);
@@ -307,7 +309,7 @@ export const useCollabStore = defineStore('collab', () => {
     if (stale()) return null;
     let backend = 'unknown';
     let status: Loose = null;
-    try {
+    if (!skipStatus) try {
       const res = await oldApi('/v1/collab/status', opt, base, token);
       status = collabUnwrap(res);
       backend = 'up';
@@ -316,28 +318,43 @@ export const useCollabStore = defineStore('collab', () => {
     }
     if (stale()) return null;
     let configGroupId = '';
+    let config: Loose = null;
+    let writeGuard: Loose = null;
+    let managementIssue = '没有读到协同配置，请刷新后重试';
     try {
       const res = await oldApi('/v1/collab/config', opt, base, token);
       const cfg = collabUnwrap(res);
       const c = cfg && cfg.config ? cfg.config : null;
+      config = c;
+      writeGuard = cfg.write_guard;
+      managementIssue = !server.caps.includes('collab.management.v1') ? '请升级站点代理'
+        : cfg.parse_error ? '协同配置解析失败'
+        : !writeGuard || writeGuard.protocol !== 1 ? '请升级协同后端或核对运行配置'
+        : cfg.backend_project_code !== writeGuard.project_code || collabCodeKey(cfg.backend_project_code) !== collabCodeKey(code) ? '工程代号不匹配'
+        : res.site && siteName && res.site !== siteName ? '站点标识不匹配' : '';
+      if (res.site) siteName = res.site;
+      if (skipStatus) backend = cfg?.parse_error ? 'unknown' : 'up';
       if (c && c.group_id) configGroupId = String(c.group_id);
     } catch (_) { /* 没有协同配置就是没进组 */ }
     let group: Loose = null;
     let parseError = false;
     try {
       const res = await oldApi('/v1/collab/group', opt, base, token);
-      if (res && res.parse_error) parseError = true;
+      const data = collabUnwrap(res);
+      parseError = !!data.parse_error || !Object.hasOwn(data, 'group') || !!(res.site && res.site !== siteName);
       group = collabGroupOf(res);
-    } catch (_) { /* 没有组定义 */ }
+    } catch (_) { parseError = true; }
+    if (parseError) managementIssue = '无法核实组定义';
+    if (row.read_only) managementIssue = '站点为只读';
     if (stale()) return null;
     return {
       name: siteName, site: siteName, is_default: isDefault, siteKey: siteArg, code: code, state: (row && row.state) || '',
       ports: { backend: backendPort }, backend: backend, backendPort: backendPort,
-      configGroupId: configGroupId, group: group, parseError: parseError, status: status
+      config, writeGuard, managementIssue, configGroupId: configGroupId, group: group, parseError: parseError, status: status
     };
   }
   // 旧的 collabProbeServer(server, stale)
-  async function probeServer(server: Loose, stale: () => boolean): Promise<Loose> {
+  async function probeServer(server: Loose, stale: () => boolean, skipStatus = false): Promise<Loose> {
     const base = server.base || '';
     const token = fleet.getTokenForBase(base);
     const quiet = { site: '', silentAuth: true };
@@ -367,7 +384,7 @@ export const useCollabStore = defineStore('collab', () => {
     const sites: Loose[] = [];
     for (let i = 0; i < rows.length; i++) {
       if (rows[i] && rows[i].state === 'missing') continue;
-      const one = await probeSite(out, rows[i], stale);
+      const one = await probeSite(out, rows[i], stale, skipStatus);
       if (stale()) return null;
       if (one && String(one.code || '').trim()) sites.push(one);
     }
@@ -390,14 +407,14 @@ export const useCollabStore = defineStore('collab', () => {
     if (!show && ui.curView === 'collab') ui.switchView('overview');
   }
   // 旧的 collabRefreshFleet()
-  async function refreshFleet(): Promise<void> {
+  async function refreshFleet(forStatus = false): Promise<void> {
     if (s.fleetBusy) return;
     s.fleetBusy = true;
     render();
     const epoch = s.epoch;
     try {
       const servers = serverList();
-      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch)));
+      const probed = await Promise.all(servers.map((sv) => probeServer(sv, () => epoch !== s.epoch, forStatus)));
       if (epoch !== s.epoch) return;
       s.fleet = probed.filter(Boolean);
       const found = collabCandidates(s.fleet);
@@ -544,8 +561,7 @@ export const useCollabStore = defineStore('collab', () => {
     render();
     let result: Loose = null;
     try {
-      const singleRotate = plan && plan.mode === 'rotate' && Array.isArray(plan.members) && plan.members.length === 1;
-      result = singleRotate ? await collabRunSteps(planSteps(plan), plan, io(epoch)) : await collabRunDeploy(plan, io(epoch));
+      result = await collabRunDeploy(plan, io(epoch));
     } catch (e) {
       result = { ok: false, error: collabErrMessage(e) };
     } finally {
@@ -556,23 +572,24 @@ export const useCollabStore = defineStore('collab', () => {
     s.live = '';
     render();
     if (result && result.ok && !result.stopped) {
-      if ((plan.members || []).length >= 2) await waitConverge(plan, epoch);
-      else s.converge = { ok: true, reasons: [] };
+      await waitConverge(plan, epoch);
     }
     if (epoch === s.epoch) render();
   }
   // 旧的 collabConfirmDeploy()
   async function confirmDeploy(): Promise<void> {
     if (!s.precheckRows || !s.precheckRows.ok || !secrets) return;
-    const plan = planFromDraft();
+    const plan = s.draft?._plan;
+    const before = s.epoch;
+    if (!plan) return;
     const ok = await ui.askConfirm({
       title: '下发并激活？',
       body: '将向 ' + plan.members.length + ' 个成员写入协同配置并激活。' + (plan.forceRotate ? '将同时轮换全组密钥和中继口令。' : '口令和共享密钥不写进组定义。'),
       okLabel: '下发并激活'
     });
-    if (!ok) return;
+    if (!ok || s.busy || before !== s.epoch || plan !== s.draft?._plan) return;
     s.draft.plannedRev = plan.plannedRev;
-    await startDeploy(planFromDraft());
+    await startDeploy(plan);
   }
   // 旧的 collabRetryFrom(act, memberKey)
   function retryFrom(act: string, memberKey: string): void {
@@ -591,7 +608,14 @@ export const useCollabStore = defineStore('collab', () => {
       const rows = await readSnap(plan, epoch);
       if (!rows || epoch !== s.epoch) return;
       s.snap = { rows: rows, doctors: [] };
-      const got = convergence(rows.map((r: Loose) => r.status), rows.map((r: Loose) => r.peers), rows.length);
+      const got = convergence(rows.map((r: Loose) => r.status), rows.map((r: Loose) => r.peers), rows.length, rows.map((r: Loose) => r.location));
+      for (const row of rows) {
+        const generation = s.result?.generations?.[row.key];
+        if (generation && (!row.status?.active || row.status?.running_generation !== generation || row.status?.config_generation !== generation)) {
+          got.ok = false;
+          got.reasons.push(row.location + ' 尚未确认目标配置');
+        }
+      }
       s.converge = got;
       render();
       if (got.ok) return;
@@ -640,7 +664,7 @@ export const useCollabStore = defineStore('collab', () => {
       catch (e) { inbox = null; }
       let activity: Loose = null;
       let activityDegraded = !hasActivityCap;
-      if (withActivity && hasActivityCap) {
+      if (withActivity && hasActivityCap && !document.hidden) {
         try {
           activity = collabUnwrap(await oldApi('/v1/collab/activity?recent=20', { site: site, silentAuth: true }, base, fleet.getTokenForBase(base)));
         } catch (e) {
@@ -675,7 +699,10 @@ export const useCollabStore = defineStore('collab', () => {
     if (!s.fleet?.some(server => server.origin && server.origin === bucket.latest.broker?.server)) return '未找到中继服务器，请核对服务器列表和组定义。';
     if (bucket.behind?.some((r: Loose) => r.rev === bucket.maxRev)) return '相同版本的组定义内容不同，请核对各站点后再操作。';
     const missing = membersOf({ project, bucket }).filter(m => m.missing);
-    return missing.length ? '未找到站点 ' + missing.map(m => m.location).join('、') + '。请检查服务器连接，返回工程列表刷新。' : '';
+    if (missing.length) return '未找到站点 ' + missing.map(m => m.location).join('、') + '。请检查服务器连接，返回工程列表刷新。';
+    const invalid = membersOf({ project, bucket }).filter(m => m.managementIssue || !m.group || !m.config);
+    if (invalid.length) return '组管理只读。' + invalid.map(m => m.location + ' · ' + (m.managementIssue || '未读到组定义或已保存配置')).join('，') + '。现有同步保持运行。';
+    return '';
   }
   function memberSite(key: string): Loose {
     return statusEntries(openBucket()).find(e => e.key === key)?.site;
@@ -695,7 +722,7 @@ export const useCollabStore = defineStore('collab', () => {
       if (!pair[0] || epoch !== s.epoch || seq !== s.refreshSeq || s.stage !== 'status') return;
       const now = Date.now();
       s.snap = { rows: pair[0], doctors: (s.snap && s.snap.doctors) || [], broker: pair[1], at: now };
-      if (!s.livePaused) updateLive(latest, pair[0], now);
+      if (!s.livePaused && !document.hidden) updateLive(latest, pair[0], now);
     } finally {
       if (seq === s.refreshSeq) {
         s.statusInFlight = false;
@@ -712,7 +739,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   async function refreshLiveOnly(): Promise<void> {
     const open = openBucket();
-    if (!open || s.busy || s.livePaused || s.statusInFlight || s.stage !== 'status' || (liveRequest && liveRequest === s.refreshSeq)) return;
+    if (document.hidden || !open || s.busy || s.livePaused || s.statusInFlight || s.stage !== 'status' || (liveRequest && liveRequest === s.refreshSeq)) return;
     const epoch = s.epoch;
     const seq = ++s.refreshSeq;
     liveRequest = seq;
@@ -843,6 +870,8 @@ export const useCollabStore = defineStore('collab', () => {
     s.stage = 'status';
     s.groupKey = project.key;
     s.draft = null;
+    secrets = null;
+    retryOperation = null;
     s.doctor = null;
     s.memberOpen = '';
     s.topoSel = '';
@@ -918,60 +947,92 @@ export const useCollabStore = defineStore('collab', () => {
   async function broadcast(act: string, only?: string[]): Promise<void> {
     const plan = statusPlan();
     if (!plan) return;
+    const before = s.epoch;
+    plan.mode = act;
     const op = act === 'start' ? 'activate' : act;
     if (act === 'stop') {
       const ok = await ui.askConfirm({ title: '停止全组？', body: '每个成员的中继都会停。组定义还在，可以再启动。', okLabel: '停止', danger: true });
-      if (!ok) return;
+      if (!ok || before !== s.epoch || s.busy) return;
     }
     let steps: Loose[] = collabBroadcastSteps(plan, op);
     if (only) steps = steps.filter((x: Loose) => x && x.member && only.indexOf(x.member) >= 0);
     const result = await runOpList(steps, plan);
     if (!result) return;
     const label = collabOpLabel(op);
+    retryOperation = null;
     s.opResult = result.ok ? null : Object.assign(opOutcome(label + '：有成员没做成', result, plan, steps), { act });
     ui.toast(result.ok ? (label + '已发给每个成员') : '有成员没做成', result.ok ? 'ok' : 'bad');
     render();
+    if (act === 'start' || act === 'stop') await refreshFleet(true);
     refreshStatus();
   }
   // 旧的 collabRemove(memberKey, rotateAfter)
-  async function remove(memberKey: string, rotateAfter: boolean): Promise<void> {
-    const plan = statusPlan();
-    if (!plan || !memberKey) return;
-    const reduced = collabWithoutMember(plan, memberKey);
-    const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
-    const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: secrets });
-    const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
-    if (!result) return;
-    ui.toast(result.ok ? '已移出' : '移出没全部做成', result.ok ? 'ok' : 'bad');
-    if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
-      await rotate(true, Object.assign({}, reduced, { groupDoc: doc, plannedRev: doc.rev }));
-      return;
-    }
-    if (result.ok) ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: function () { rotate(); }, sticky: true });
-    s.epoch += 1;
-    await refreshFleet();
-    if (s.stage === 'status') refreshStatus();
+  function rememberFailure(title: string, result: Loose, plan: Loose, steps: Loose[], retry: () => Promise<void>): void {
+    retryOperation = result.preflightError ? null : retry;
+    s.opResult = { ...opOutcome(title, result, plan, steps), resumable: !!retryOperation, act: '' };
+    render();
   }
-  // 旧的 collabDissolve()：输入的组标识要和这一组的对得上
-  async function dissolve(): Promise<void> {
-    const open = openBucket();
-    const plan = statusPlan();
-    if (!open || !plan) return;
-    if (!collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id)) {
-      ui.toast('输入的组标识和「' + open.bucket.group_id + '」不一致', 'warn');
+  async function remove(memberKey: string, rotateAfter: boolean, plan = statusPlan()): Promise<void> {
+    if (!plan || !memberKey || !collabMemberByKey(plan, memberKey)) return;
+    if (plan.members.length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
       return;
     }
-    const result = await runOpList(collabDissolveSteps(plan), plan);
+    if (plan.mode !== 'remove') {
+      const old = plan.groupDoc;
+      plan = { ...plan, mode: 'remove', groupDoc: { ...old, updated_at: new Date().toISOString(), updated_by: 'web-dashboard',
+        rev: old.rev + 1, members: old.members.filter((m: Loose) => collabMemberKey(m) !== memberKey) } };
+    }
+    const steps = collabRemoveSteps(plan, memberKey);
+    const result = await runOpList(steps, plan);
     if (!result) return;
-    ui.toast(result.ok ? '组已解散' : '解散没全部做成', result.ok ? 'ok' : 'bad');
+    if (!result.ok) {
+      rememberFailure('移出未完成', result, plan, steps, () => remove(memberKey, rotateAfter, plan));
+      return;
+    }
+    s.opResult = null;
+    retryOperation = null;
+    ui.toast('已移出', 'ok');
+    const epoch = ++s.epoch;
+    await refreshFleet(true);
+    if (epoch !== s.epoch || s.stage !== 'status') return;
+    if (rotateAfter) {
+      const current = statusPlan();
+      if (!current || current.groupDoc.rev !== plan.groupDoc.rev || collabGroupSig(current.groupDoc) !== collabGroupSig(plan.groupDoc) ||
+          current.members.some((m: Loose) => collabMemberKey(m) === memberKey || m.managementIssue || m.group?.rev !== plan.groupDoc.rev)) {
+        ui.toast('已移出，剩余成员的版本未核实。请刷新后再轮换密钥。', 'warn');
+        return;
+      }
+      await rotate(true, current);
+      return;
+    }
+    ui.toast('建议轮换密钥。', 'warn', { actionLabel: '轮换密钥', onAction: () => { rotate(); }, sticky: true });
+    refreshStatus();
+  }
+  async function dissolve(plan = confirmedPlan, typed = dom.opForm().dissolve): Promise<void> {
+    if (!plan || !collabDissolveMatch(typed, plan.group_id)) {
+      ui.toast('输入的组标识与待解散的组不一致', 'warn');
+      return;
+    }
+    plan.mode = 'dissolve';
+    plan.confirm = typed.trim();
+    const steps = collabDissolveSteps(plan);
+    const result = await runOpList(steps, plan);
+    if (!result) return;
+    if (!result.ok) {
+      rememberFailure('解散未完成', result, plan, steps, () => dissolve(plan, typed));
+      return;
+    }
+    ui.toast('组已解散', 'ok');
+    retryOperation = null;
+    s.opResult = null;
     secrets = null;
     s.stage = 'list';
     s.memberOpen = '';
     s.topoSel = '';
     s.epoch += 1;
-    refreshFleet();
+    await refreshFleet();
   }
-  // 旧的 collabRetryInbox(memberKey, ids)：把死信放回队列
   async function retryInbox(memberKey: string, ids: string[]): Promise<void> {
     if (s.busy || !statusPlan()) return;
     const m = memberSite(memberKey);
@@ -1151,6 +1212,9 @@ export const useCollabStore = defineStore('collab', () => {
     const open = openBucket();
     if (!open || groupIssue(open.project)) return;
     const latest = open.bucket.latest;
+    const plan = statusPlan();
+    if (!plan) return;
+    plan.mode = 'cover';
     const sites = membersOf(open).filter(m => !m.parseError && m.groupRev != null && m.groupRev < open.bucket.maxRev && collabCodeKey(m.group?.group_id) === open.bucket.key);
     if (!sites.length) { ui.toast('没有可安全覆盖的旧版本，请核对各站点。', 'warn'); return; }
     const before = s.epoch;
@@ -1160,19 +1224,15 @@ export const useCollabStore = defineStore('collab', () => {
       okLabel: '确认覆盖'
     });
     if (!ok || before !== s.epoch || s.busy) return;
-    const epoch = ++s.epoch;
-    s.busy = true;
-    render();
-    let bad = 0;
-    for (let i = 0; i < sites.length; i++) {
-      if (epoch !== s.epoch) return;
-      try { await send(collabCoverRequest(sites[i], latest)); }
-      catch (e) { bad += 1; ui.toast(collabErrMessage(e), 'bad'); }
+    const steps = sites.map(site => ({ phase: 'member', op: 'group', member: collabMemberKey(site), wave: 0 }));
+    const result = await runOpList(steps, plan);
+    if (!result) return;
+    if (!result.ok) {
+      ui.toast(result.preflightError?.message || '组定义更新未完成，请刷新核对', 'warn');
+      return;
     }
-    s.busy = false;
-    if (epoch !== s.epoch) return;
-    ui.toast(bad ? bad + ' 个站点更新失败' : '已更新组定义', bad ? 'warn' : 'ok');
-    await refreshFleet();
+    ui.toast('已更新组定义', 'ok');
+    await refreshFleet(true);
     if (s.stage === 'status') refreshStatus();
   }
   // 旧的 collabCopyFw()：复制放行中继端口的防火墙命令。和旧实现一样只用 navigator.clipboard，不行就让人自己复制
@@ -1196,8 +1256,7 @@ export const useCollabStore = defineStore('collab', () => {
   function opOkOn(): boolean {
     let on = s.opKind === 'remove' || s.opKind === 'rotate';
     if (s.opKind === 'dissolve') {
-      const open = openBucket();
-      on = !!(open && collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id));
+      on = !!(confirmedPlan && collabDissolveMatch(dom.opForm().dissolve, confirmedPlan.group_id));
     }
     return on;
   }
@@ -1207,6 +1266,7 @@ export const useCollabStore = defineStore('collab', () => {
   }
   // 旧的 collabOpCancel()
   function opCancel(): void {
+    confirmedPlan = null;
     s.opKind = '';
     ui.hideModal('collab-op-modal');
   }
@@ -1219,13 +1279,15 @@ export const useCollabStore = defineStore('collab', () => {
     const b = latest.broker || {};
     const who = collabServerNameOf(s.fleet, b.server) || '中继';
     const user = b.username || collabUsername(latest.group_id || open.bucket.group_id);
+    confirmedPlan = statusPlan();
+    if (!confirmedPlan) return;
     s.opKind = 'dissolve';
     s.opMember = '';
     s.op.heading = '解散协同组 ' + (latest.group_id || open.bucket.group_id || '') + '？';
     s.op.dissolveLabel = '输入组标识 ' + (latest.group_id || open.bucket.group_id || '') + ' 确认';
     s.op.dissolveSteps = [
       n + ' 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
-      'broker ' + who + '：删除账号 ' + user + '（broker 本身继续跑，其他组不受影响）',
+      '核对 ' + who + ' 的账号归属，最后删除 ' + user + '。仅剩此账号时中继将停止。',
       '保留：各站的台账和压缩包，再加入时接着用'
     ];
     dom.setOpForm({ dissolve: '' });
@@ -1239,7 +1301,12 @@ export const useCollabStore = defineStore('collab', () => {
     const plan = statusPlan();
     const who = plan && collabMemberByKey(plan, memberKey);
     if (!who) return;
+    if ((plan.members || []).length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
+      return;
+    }
     const left = Math.max(0, ((plan.members || []).length) - 1);
+    confirmedPlan = plan;
     s.opKind = 'remove';
     s.opMember = memberKey;
     s.op.heading = '移出成员 ' + (who.location || '') + '？';
@@ -1260,13 +1327,14 @@ export const useCollabStore = defineStore('collab', () => {
     if (!plan) return;
     const n = (plan.members || []).length;
     const who = collabServerNameOf(s.fleet, plan.broker && (plan.broker.origin || plan.broker.server)) || '中继';
+    confirmedPlan = plan;
     s.opKind = 'rotate';
     s.opMember = '';
     s.op.heading = '轮换全组密钥？';
     s.op.rotateSteps = [
       '重新生成共享密钥和 broker 口令（只在本页内存）',
       'broker ' + who + '：更新账号的口令并重启',
-      n + ' 个成员逐个写新配置并重新激活'
+      '复核全部站点后，向 ' + n + ' 个成员写入配置并核对运行代次'
     ];
     s.op.okClass = 'primary';
     s.op.okLabel = '开始轮换';
@@ -1278,11 +1346,13 @@ export const useCollabStore = defineStore('collab', () => {
     if (!opOkOn() || s.busy) return;
     const kind = s.opKind;
     const member = s.opMember;
-    const rotateAfter = !!dom.opForm().removeRotate;
+    const form = dom.opForm();
+    const plan = confirmedPlan;
     opCancel();
-    if (kind === 'dissolve') await dissolve();
-    else if (kind === 'remove') await remove(member, rotateAfter);
-    else if (kind === 'rotate') await rotate(true);
+    if (!plan) return;
+    if (kind === 'dissolve') await dissolve(plan, form.dissolve);
+    else if (kind === 'remove') await remove(member, !!form.removeRotate, plan);
+    else if (kind === 'rotate') await rotate(true, plan);
   }
 
   // =========================================================================
@@ -1296,7 +1366,7 @@ export const useCollabStore = defineStore('collab', () => {
     const projectKey = ctx.project || '';
     const memberKey = ctx.member || '';
     if (act === 'refresh') { refreshFleet(); return; }
-    if (act === 'refresh-status') { if (!s.statusInFlight) refreshStatus(); return; }
+    if (act === 'refresh-status') { if (!s.statusInFlight && !s.fleetBusy) { await refreshFleet(true); if (s.stage === 'status') await refreshStatus(); } return; }
     if (act === 'open-wizard' || act === 'open-add' || act === 'open-edit' || act === 'open-status' || act === 'add' || act === 'edit') {
       const key = projectKey || s.groupKey;
       const project = collabProjectByKey(s.projects, key);
@@ -1321,6 +1391,8 @@ export const useCollabStore = defineStore('collab', () => {
       const afterDeploy = s.stage === 'progress';
       clearReplayTimers();
       s.stage = 'list';
+      confirmedPlan = null;
+      retryOperation = null;
       s.draft = null;
       secrets = null;
       s.memberOpen = '';
@@ -1374,19 +1446,26 @@ export const useCollabStore = defineStore('collab', () => {
     }
     if (act === 'live-filter') { s.liveOnlyActive = !s.liveOnlyActive; render(); return; }
     if (act === 'go-task') {
-      const taskId = ctx.taskId || '';
+      const dest = statusEntries(openBucket()).find(e => e.member.location === ctx.loc)?.site;
+      if (!dest || !ctx.taskId) { ui.toast('未找到接收站或任务，请刷新协同组', 'warn'); return; }
+      const base = collabApiBase(dest), site = collabSiteArg(dest);
+      const atReceiver = fleet.activeBase === base && fleet.curSite === site;
+      if (!atReceiver) fleet.switchTarget(base, undefined, site);
+      const epoch = fleet.epoch;
       ui.switchView('queue');
-      if (taskId) ui.toast('已切到增量任务（' + taskId + '）', 'info');
-      setTimeout(() => {
-        const runBox = document.getElementById('q-run');
-        const recBox = document.getElementById('q-recent');
-        const target = (runBox && runBox.textContent && taskId && runBox.textContent.indexOf(taskId) >= 0) ? runBox : (runBox && runBox.classList.contains('on') ? runBox : recBox);
-        if (target && target.scrollIntoView) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          target.classList.add('ct-flash-highlight');
-          setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
-        }
-      }, 60);
+      for (let i = 0; i < 40; i++) {
+        await sleep(200);
+        if (fleet.epoch !== epoch || fleet.activeBase !== base || fleet.curSite !== site || ui.curView !== 'queue') return;
+        const target = Array.from(document.querySelectorAll<HTMLElement>('[data-queue-task]')).find(el => el.dataset.queueTask === ctx.taskId);
+        if (!target) continue;
+        target.focus({ preventScroll: true });
+        target.scrollIntoView?.({ behavior: reducedMotion() ? 'instant' : 'smooth', block: 'center' });
+        target.classList.add('ct-flash-highlight');
+        setTimeout(() => target.classList.remove('ct-flash-highlight'), 1800);
+        ui.toast(ctx.loc + ' · 已定位任务 ' + ctx.taskId, 'info');
+        return;
+      }
+      ui.toast(ctx.loc + ' 的当前队列和最近记录中未找到任务 ' + ctx.taskId, 'warn');
       return;
     }
     if (act === 'member-open') {
@@ -1428,10 +1507,11 @@ export const useCollabStore = defineStore('collab', () => {
         return;
       }
     }
-    if (act === 'op-result-close') { s.opResult = null; render(); return; }
+    if (act === 'op-result-close') { retryOperation = null; s.opResult = null; render(); return; }
     if (act === 'op-retry-failed') {
       const r = s.opResult;
-      if (r && r.failed && r.failed.length) broadcast(r.act, r.failed.slice());
+      if (r?.resumable && retryOperation) await retryOperation();
+      else if (r?.act && r.failed?.length) await broadcast(r.act, r.failed.slice());
       return;
     }
     if (act === 'retry-inbox') { retryInbox(memberKey, [ctx.inboxId || '']); return; }

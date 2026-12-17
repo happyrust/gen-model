@@ -1475,7 +1475,7 @@ function Remove-BackendOnlyDbOptionSections($Lines) {
     foreach ($line in $kept) { $Lines.Add($line) }
 }
 
-# stack.toml 里普华库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# stack.toml 里布置平台库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
 # 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
 function Join-PuhuaHostPort([string]$Ip, [string]$Port) {
     $h = ([string]$Ip).Trim()
@@ -2020,12 +2020,12 @@ function Initialize-RsServerFiles($Cfg) {
             $after = if ($afterMap.ContainsKey($key)) { $afterMap[$key] } else { '' }
             Set-TomlTopLevelKey $lines $key $keys[$key] $after
         }
-        $lines.Insert(0, '# 修改普华 / MySQL / 平台令牌建议走部署面板；手改本文件后需执行 stack down 再 stack up。')
+        $lines.Insert(0, '# 修改布置平台 / MySQL / 平台令牌建议走部署面板；手改本文件后需执行 stack down 再 stack up。')
         $lines.Insert(0, "# rs-server 配置，由 stack.ps1 基于后端配置生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），仅首次生成（已精简仅后端参数）。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
         $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabasePort -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
         if ($hasRsExt) {
-            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的普华 / MySQL 接口设置）"
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的布置平台 / MySQL 接口设置）"
         } else {
             Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
         }

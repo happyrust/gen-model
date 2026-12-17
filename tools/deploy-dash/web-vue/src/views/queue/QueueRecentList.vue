@@ -47,6 +47,7 @@ const v = computed(() => {
   const timedPos = list.filter((d) => typeof d.ms === 'number' && isFinite(d.ms) && d.ms > 0);
   const maxPos = timedPos.length ? Math.max(...timedPos.map((d) => d.ms), 1) : 0;
   const rows = list.map((d) => ({
+    task: d.task_id,
     ok: !!d.ok,
     dbnum: d.dbnum,
     what: whatOf(d),
@@ -62,6 +63,6 @@ const v = computed(() => {
   <div v-if="!v" class="q-empty">{{ counted ? '近 24 小时没有做完的任务' : '还没读到后端的任务列表' }}</div>
   <template v-else>
     <div v-if="v.summary" class="q-recent-summary"><span class="q-recent-stat">{{ v.summary.stat }}</span><span class="q-recent-bars" aria-label="最近批次耗时对比"><span v-for="(t, i) in v.summary.ticks" :key="i" class="q-recent-tick" :class="t.cls" :style="{ height: t.h + '%' }" tabindex="0" :data-tip="t.tip"></span></span></div>
-    <div v-for="(r, i) in v.rows" :key="i" class="q-recent-row" :class="r.ok ? 'ok' : 'bad'"><AppIcon :name="r.ok ? 'check' : 'x'" cls="sm" /><span class="q-recent-main"><b>{{ r.dbnum }}</b>{{ r.what ? '　' + r.what : '' }}</span><span class="q-recent-meta">{{ r.meta }}</span><span v-if="r.note" class="q-recent-note">{{ r.note }}</span><span v-if="r.bar > 0" class="q-recent-bar"><span class="q-recent-bar-fill" :style="{ width: r.bar + '%' }"></span></span></div>
+    <div v-for="(r, i) in v.rows" :key="i" class="q-recent-row" :data-queue-task="r.task" :data-tip="r.task" tabindex="-1" :class="r.ok ? 'ok' : 'bad'"><AppIcon :name="r.ok ? 'check' : 'x'" cls="sm" /><span class="q-recent-main"><b>{{ r.dbnum }}</b>{{ r.what ? '　' + r.what : '' }}</span><span class="q-recent-meta">{{ r.meta }}</span><span v-if="r.note" class="q-recent-note">{{ r.note }}</span><span v-if="r.bar > 0" class="q-recent-bar"><span class="q-recent-bar-fill" :style="{ width: r.bar + '%' }"></span></span></div>
   </template>
 </template>

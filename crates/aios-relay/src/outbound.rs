@@ -392,7 +392,8 @@ pub struct PublishSnapshot {
 
 impl PublishState {
     pub fn due(&self, interval_secs: u64, force: bool, now: DateTime<Utc>) -> bool {
-        if force {
+        // 强制发布失败时，下一次成功扫描仍需重试，不能等到下一个定时周期。
+        if force || self.last_error.is_some() {
             return true;
         }
         match self.last_published_at {
@@ -593,6 +594,11 @@ pub(crate) struct CycleReport {
 }
 
 impl CycleReport {
+    fn needs_manifest(&self) -> bool {
+        // 空差异同样会推进文件水位。对端没有元素广播可用，依靠清单获知新会话。
+        self.broadcast > 0 || self.empty_diff > 0
+    }
+
     fn is_quiet(&self) -> bool {
         self.baseline + self.debounced + self.broadcast + self.empty_diff + self.problems == 0
     }
@@ -668,9 +674,15 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
             return Ok(());
         }
         let interval = config.detect_interval_secs.max(1);
-        let sleep_dur = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
+        let regular_wait = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
         let outcome = run_cycle(&config, &paths, &probe_cache, &project_roots, &files, &publisher, &mut state).await;
-        let broadcast_now = outcome.as_ref().map(|report| report.broadcast > 0).unwrap_or(false);
+        // 新指纹仍须由下一轮独立扫描确认。只有待确认的轮次缩短等待。
+        let sleep_dur = if outcome.as_ref().is_ok_and(|report| report.debounced != 0) {
+            regular_wait.min(Duration::from_secs(2))
+        } else {
+            regular_wait
+        };
+        let watermark_changed = outcome.as_ref().is_ok_and(CycleReport::needs_manifest);
         match &outcome {
             Ok(report) if report.is_quiet() => log::debug!(
                 "relay-sync 本轮无事: candidates={} unchanged={}",
@@ -700,7 +712,7 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
                 &paths,
                 &project_roots,
                 &mut manifest_state,
-                broadcast_now || push_requested,
+                watermark_changed || push_requested,
                 clock.now_utc(),
             )
             .await;
@@ -1118,6 +1130,24 @@ mod tests {
             left,
             vec!["scb6000_0001.cba", "scb6000_0001.s32.cba", "scb6000_0001.s33.cba", "scb6001_0001.s9.cba"],
         );
+    }
+
+    #[test]
+    fn confirmed_empty_diff_pushes_manifest_and_failed_push_retries() {
+        let now = Utc::now();
+        let mut state = PublishState { last_published_at: Some(now), ..Default::default() };
+        let mut report = CycleReport { debounced: 1, unchanged: 2, ..Default::default() };
+        assert!(!state.due(300, report.needs_manifest(), now));
+        report.empty_diff = 1;
+        assert_eq!(report.broadcast, 0);
+        assert!(state.due(300, report.needs_manifest(), now));
+        state.last_error = Some("build failed".into());
+        assert!(state.due(300, false, now));
+        state.last_error = None;
+        assert!(!state.due(300, false, now));
+        report.empty_diff = 0;
+        report.broadcast = 1;
+        assert!(report.needs_manifest());
     }
 
     #[test]

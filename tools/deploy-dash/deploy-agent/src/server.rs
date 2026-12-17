@@ -245,7 +245,7 @@ pub(crate) struct Site {
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
     jobs: Mutex<JobTable>,
-    submit: tokio::sync::Mutex<()>,
+    pub(crate) submit: tokio::sync::Mutex<()>,
     pending_ports: Mutex<Option<[u16; 4]>>,
     stack_tail: Mutex<FileTail>,
     /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
@@ -514,7 +514,7 @@ impl Shared {
     }
 
     /// 安装根以外、文件夹还在的站点。
-    fn other_sites(&self) -> Vec<Arc<Site>> {
+    pub(crate) fn other_sites(&self) -> Vec<Arc<Site>> {
         read(&self.others).iter().filter_map(|o| o.site.clone()).collect()
     }
 
@@ -1730,7 +1730,24 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "db-hex"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"]
+        | ["v1", "info"]
+        | ["v1", "status"]
+        | ["v1", "logs"]
+        | ["v1", "logs", _]
+        | ["v1", "notices"]
+        | ["v1", "dbnums"]
+        | ["v1", "db-hex"]
+        | ["v1", "rooms"]
+        | ["v1", "project"]
+        | ["v1", "project", "elements"]
+        | ["v1", "name-diff"]
+        | ["v1", "increment-view"]
+        | ["v1", "config"]
+        | ["v1", "fs", "probe"]
+        | ["v1", "e3d", "projects"]
+        | ["v1", "e3d", "mdbs"]
+        | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1830,7 +1847,8 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "project"]) => h_project(site).await,
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
-        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
+        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req, false).await,
+        ("GET", ["v1", "increment-view"]) => h_name_diff(site, &req, true).await,
         ("GET" | "POST" | "PUT", ["v1", "increment-verifications", tail @ ..]) => {
             increment_verifications::handle(sh, site, &req, tail).await
         }
@@ -3041,6 +3059,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        "increment_view",
         "increment_verifications",
         // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
         proto::CAP_RULE_CHECK,
@@ -3060,6 +3079,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_COLLAB_ACTIVITY,
         // 同步记录（中继事件）：`GET /v1/collab/events`。每个站点都报，不进下面的 `default_only`。
         proto::CAP_COLLAB_EVENTS,
+        proto::CAP_COLLAB_MANAGEMENT,
         // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
         proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
@@ -4229,13 +4249,24 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
 /// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
 /// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
 /// 读不到时看 `state` 与 `reason`（后端给了错误码的另带在 `code` 里）。
-async fn h_name_diff(site: &Site, req: &Request) -> Response {
+async fn h_name_diff(site: &Site, req: &Request, increment: bool) -> Response {
     use crate::name_diff;
-    let path = match name_diff::backend_path(|key| req.query(key)) {
+    let path = if increment {
+        name_diff::increment_path(|key| req.query(key))
+    } else {
+        name_diff::backend_path(|key| req.query(key))
+    };
+    let path = match path {
         Ok(path) => path,
         Err(why) => return err(400, code::BAD_REQUEST, why),
     };
     if site.mock {
+        if increment {
+            return json(
+                200,
+                &name_diff::mock_increment(AGENT_VERSION, |key| req.query(key)),
+            );
+        }
         return json(200, &name_diff::mock_view(AGENT_VERSION));
     }
     let unavailable = |state: &str, reason: String, code: String| name_diff::unavailable(AGENT_VERSION, state, reason, code);
@@ -4250,7 +4281,16 @@ async fn h_name_diff(site: &Site, req: &Request) -> Response {
         },
         Ok((404, body)) if project_meta::backend_message(&body).is_none() => json(
             200,
-            &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端".into(), String::new()),
+            &unavailable(
+                project_state::BACKEND_TOO_OLD,
+                if increment {
+                    "后端不支持增量筛选，请先升级模型服务"
+                } else {
+                    "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端"
+                }
+                .into(),
+                String::new(),
+            ),
         ),
         Ok((status, body)) => json(
             200,
@@ -6125,7 +6165,7 @@ mod create_site_tests {
         };
         assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
-        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("布置平台密码是 ph-secret-val".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 

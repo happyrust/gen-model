@@ -948,23 +948,17 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
     startup_step_done("watermark-seed", stage, "");
     let stage = startup_step_begin(
         "write-marker-rollback",
-        "写入标记回退：崩溃在写库中途的库退回 S 并排重跑",
+        "扫描未完成的写入标记，按库安排重新初始化",
     );
-    let rollbacks =
+    let diagnostics =
         crate::runtime_exec::startup_reconcile::schedule_unfinished_writes_for_reinitialize(
             &increment,
         )
         .await;
-    if !rollbacks.is_empty() {
-        for line in &rollbacks {
-            println!("{line}");
-        }
+    for line in diagnostics {
+        println!("{line}");
     }
-    startup_step_done(
-        "write-marker-rollback",
-        stage,
-        &format!("rollbacks={}", rollbacks.len()),
-    );
+    startup_step_done("write-marker-rollback", stage, "");
 
     let stage = startup_step_begin("watermark-mirror", "水位内存镜像水化");
     crate::store_ops::dbnum_state::enable_watermark_mirror();

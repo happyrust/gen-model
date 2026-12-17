@@ -380,8 +380,10 @@ fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> RowPro
 /// 近 24 小时做完的：失败的照 `failures` 写，再加两条成功的；新的在前。
 fn mock_recent(failures: &[FailureRow], now: SystemTime) -> Vec<DoneRow> {
     let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| DoneRow {
+        task_id: String::new(),
         dbnum,
         ok: true,
+        data_applied: Some(true),
         intent: intent.into(),
         start_sesno: Some(range.0),
         end_sesno: Some(range.1),

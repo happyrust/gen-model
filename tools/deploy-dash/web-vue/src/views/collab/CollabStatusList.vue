@@ -30,7 +30,7 @@ const rows = computed(() => {
       relay: entry.site ? relayWordAt(st) : { cls: 'warn', text: '未找到站点' },
       pub: collabConnWord(st && st.publisher).text as string,
       sub: collabConnWord(st && st.subscriber).text as string,
-      lag: collabLagText(entry.snap && entry.snap.peers) as string,
+      lag: collabLagText(entry.snap && entry.snap.peers, entry.expected) as string,
       deadN: st?.inbox?.dead != null || deadN ? deadN : null,
       preview: collabPreviewWord(s.doctor, entry),
       open: s.memberOpen === entry.key
@@ -48,7 +48,7 @@ const rows = computed(() => {
         <tbody>
           <template v-for="(r, i) in rows" :key="r.key">
             <tr class="ct-row" :class="{ 'ct-selected': r.open }" :data-member="r.key" data-collab-act="member-open">
-              <td><b>{{ r.where }}{{ r.site ? ' · ' + r.site : '' }}</b><div class="ct-member-loc">{{ r.loc }}</div></td>
+              <td><b>{{ r.where }}{{ r.site && r.site !== r.where ? ' · ' + r.site : '' }}</b><div class="ct-member-loc">{{ r.loc }}</div></td>
               <td data-label="自有库" class="cell-mono">{{ r.dbs || '只收不发' }}</td>
               <td data-label="中继"><CollabPill :tone="r.relay.cls" :text="r.relay.text" /><div class="card-note">发 {{ r.pub }} · 订 {{ r.sub }}</div></td>
               <td data-label="对端滞后" class="num">{{ r.lag }}</td>

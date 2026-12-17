@@ -261,15 +261,15 @@ function hasControlChar(s) {
   return false;
 }
 
-/** 校验 rs-server 的普华接口与 MySQL 可选配置；合法返回空串，否则返回中文错误提示 */
+/** 校验 rs-server 的布置平台接口与 MySQL 可选配置；合法返回空串，否则返回中文错误提示 */
 export function validateRsServerConfig(svcs) {
   if (!svcs) return '';
   if (svcs.rs_plat_url != null && svcs.rs_plat_url !== '') {
     const u = String(svcs.rs_plat_url).trim();
     if (u) {
-      if (u.length > 260) return '普华平台地址不能超过 260 个字符';
-      if (hasControlChar(u) || /\s/.test(u) || /["\\]/.test(u)) return '普华平台地址不能包含空白、引号、反斜杠或控制字符';
-      if (!/^https?:\/\//i.test(u)) return '普华平台地址（plat_url）须以 http:// 或 https:// 开头';
+      if (u.length > 260) return '布置平台地址不能超过 260 个字符';
+      if (hasControlChar(u) || /\s/.test(u) || /["\\]/.test(u)) return '布置平台地址不能包含空白、引号、反斜杠或控制字符';
+      if (!/^https?:\/\//i.test(u)) return '布置平台地址（plat_url）须以 http:// 或 https:// 开头';
     }
   }
   if (svcs.rs_plat_ukey != null && svcs.rs_plat_ukey !== '') {
@@ -277,42 +277,22 @@ export function validateRsServerConfig(svcs) {
     if (k.length > 1024) return '平台令牌（plat_ukey）不能超过 1024 个字符';
     if (hasControlChar(k)) return '平台令牌（plat_ukey）不能包含控制字符';
   }
-  if (svcs.rs_puhua_database_ip != null && svcs.rs_puhua_database_ip !== '') {
-    const ip = String(svcs.rs_puhua_database_ip).trim();
-    if (ip) {
-      if (ip.length > 253) return '普华材料库地址不能超过 253 个字符';
-      if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return '普华材料库地址不能包含空白、引号、斜杠或控制字符';
-      const bracketed = ip.startsWith('[') && ip.endsWith(']');
-      if (!bracketed && ip.includes(':')) return '普华材料库地址请只填 IP 或主机名，端口请在「普华材料库端口」里填';
-    }
-  }
-  if (svcs.rs_puhua_database_port != null && svcs.rs_puhua_database_port !== '') {
-    const pp = String(svcs.rs_puhua_database_port).trim();
-    if (pp) {
-      if (!/^\d+$/.test(pp)) return '普华材料库端口必须是 1 到 65535 之间的整数';
-      const n = Number(pp);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) return '普华材料库端口必须是 1 到 65535 之间的整数';
-    }
-  }
-  if (svcs.rs_mysql_ip != null && svcs.rs_mysql_ip !== '') {
-    const mip = String(svcs.rs_mysql_ip).trim();
-    if (mip) {
-      if (mip.length > 253) return 'MySQL 业务库地址不能超过 253 个字符';
-      if (hasControlChar(mip) || /[\s"\\/]/.test(mip)) return 'MySQL 业务库地址不能包含空白、引号、斜杠或控制字符';
-      if ((mip.match(/:/g) || []).length === 1) return 'MySQL 业务库地址请只填 IP 或主机名，端口请在「MySQL 端口」里填';
-    }
-  }
-  if (svcs.rs_mysql_port != null && svcs.rs_mysql_port !== '') {
-    const mp = String(svcs.rs_mysql_port).trim();
-    if (mp) {
-      if (!/^\d+$/.test(mp)) return 'MySQL 业务库端口必须是 1 到 65535 之间的整数';
-      const n = Number(mp);
-      if (!Number.isInteger(n) || n < 1 || n > 65535) return 'MySQL 业务库端口必须是 1 到 65535 之间的整数';
-    }
+  for (const [label, host, port, mysql] of [
+    ['布置平台材料库', svcs.rs_puhua_database_ip, svcs.rs_puhua_database_port, false],
+    ['MySQL 业务库', svcs.rs_mysql_ip, svcs.rs_mysql_port, true]
+  ]) {
+    const ip = String(host ?? '').trim();
+    if (ip.length > 253) return `${label}地址不能超过 253 个字符`;
+    if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return `${label}地址不能包含空白、引号、斜杠或控制字符`;
+    // 材料库要求 IPv6 加方括号，MySQL 业务库也接受裸 IPv6。
+    const hasPort = mysql ? (ip.match(/:/g) || []).length === 1 : ip.includes(':') && !(ip.startsWith('[') && ip.endsWith(']'));
+    if (hasPort) return `${label}地址请只填 IP 或主机名，端口请在「${mysql ? 'MySQL ' : label}端口」里填`;
+    const p = String(port ?? '').trim();
+    if (p && (!/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535)) return `${label}端口必须是 1 到 65535 之间的整数`;
   }
   for (const [label, val] of [
-    ['普华材料库用户名', svcs.rs_puhua_database_user],
-    ['普华材料库密码', svcs.rs_puhua_database_password],
+    ['布置平台材料库用户名', svcs.rs_puhua_database_user],
+    ['布置平台材料库密码', svcs.rs_puhua_database_password],
     ['MySQL 用户名', svcs.rs_mysql_user],
     ['MySQL 密码', svcs.rs_mysql_password]
   ]) {

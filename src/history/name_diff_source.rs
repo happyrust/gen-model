@@ -81,7 +81,12 @@ pub fn side_index(
     }
     let (index, bad) = scan_side(file, sesno)?;
     if bad > 0 {
-        warnings.push(format!("会话 {sesno} 的名称表里有 {bad} 个元素读不出，涉及它们的内容按修改处理"));
+        let warning = format!("会话 {sesno} 的名称表里有 {bad} 个元素读不出，涉及它们的内容按修改处理");
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+        // 局部读取失败可能只是暂时的。下次请求重新扫描，不能把缺元素的表当成一次完整命中。
+        return Ok(Arc::new(index));
     }
     let index = Arc::new(index);
     let mut guard = cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -388,6 +393,9 @@ pub struct NameDiffReport {
     pub rows: Vec<NameRow>,
     pub duplicates: Vec<Duplicate>,
     pub same_name_elsewhere: Vec<SameNameElsewhere>,
+    /// 同库同类型已有明确接替单元，旧参考号不再作为独立删除基准。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stale_predecessors: Vec<String>,
     pub skipped: Skipped,
     pub truncated: bool,
     pub next_cursor: Option<String>,
@@ -672,6 +680,7 @@ pub fn name_diff_sessions(
         rows,
         duplicates,
         same_name_elsewhere: Vec::new(),
+        stale_predecessors: Vec::new(),
         skipped,
         truncated,
         next_cursor,
@@ -717,6 +726,7 @@ mod tests {
             unit_scope: None,
             changes: Vec::new(),
             changes_truncated: false,
+            local_changes: 0,
             renamed_from: None,
             renamed_to: None,
             moved_from: None,

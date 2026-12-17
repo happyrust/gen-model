@@ -326,3 +326,104 @@ fn reconcile_keeps_one_row_per_name_with_the_most_significant_category() {
         assert_eq!(rows[0].category, Category::Modified);
     }
 }
+
+#[test]
+fn stale_deletes_do_not_override_current_or_latest_successor_baseline() {
+    let ledger = PublishedLedger {
+        versions: HashMap::from([
+            version(1, Some(104), None),
+            version(2, Some(100), None),
+            version(3, Some(102), None),
+            version(4, Some(101), None),
+            version(5, Some(100), None),
+            version(6, Some(100), None),
+        ]),
+        deletes: vec![
+            deleted(2, "/A", "EQUI", "deleted"),
+            deleted(3, "/B", "EQUI", "deleted"),
+            deleted(4, "/B", "EQUI", "deleted"),
+            deleted(5, "/A", "BRAN", "deleted"),
+            deleted(6, "/GONE", "EQUI", "deleted"),
+        ],
+    };
+    let plans = plan_units(
+        &[unit(1, "EQUI", "/A"), unit(7, "EQUI", "/B")],
+        &ledger,
+        &CHAIN,
+        TARGET,
+    );
+    assert!(matches!(
+        plans[0].1,
+        Plan::Compare {
+            sesno: 104,
+            superseded: None,
+            ..
+        }
+    ));
+    assert!(
+        matches!(plans[1].1, Plan::Compare { sesno:102, superseded:Some(key), .. } if key == k(3))
+    );
+    let current = BTreeSet::from([k(1), k(7)]);
+    let mut taken = BTreeSet::from([k(3)]);
+    let stale = stale_predecessors(&ledger, &plans, &current, &taken);
+    assert_eq!(stale, BTreeSet::from([k(2), k(4)]));
+    taken.extend(stale);
+    let gone: Vec<_> = gone_records(&ledger, &current, &taken)
+        .into_iter()
+        .map(|v| v.refno)
+        .collect();
+    assert_eq!(gone, vec![k(5), k(6)]);
+}
+
+#[test]
+fn renamed_predecessor_is_live_and_can_still_supply_the_old_names_baseline() {
+    let ledger = PublishedLedger {
+        versions: HashMap::from([
+            version(10, Some(103), None),
+            version(11, Some(101), None),
+            version(12, Some(100), None),
+        ]),
+        deletes: vec![
+            deleted(10, "/A", "EQUI", "renamed"),
+            deleted(11, "/A", "EQUI", "renamed"),
+            deleted(12, "/A", "EQUI", "deleted"),
+        ],
+    };
+    // 10、11 都曾让出 /A，现用各自的新名；12 已删除。40 沿用 /A。
+    let plans = plan_units(
+        &[
+            unit(10, "EQUI", "/B"),
+            unit(11, "EQUI", "/C"),
+            unit(40, "EQUI", "/A"),
+        ],
+        &ledger,
+        &CHAIN,
+        TARGET,
+    );
+    assert!(matches!(
+        plans[0].1,
+        Plan::Compare {
+            sesno: 103,
+            superseded: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        plans[1].1,
+        Plan::Compare {
+            sesno: 101,
+            superseded: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        plans[2].1,
+        Plan::Compare { sesno: 103, superseded: Some(old), .. } if old == k(10)
+    ));
+    let current = BTreeSet::from([k(10), k(11), k(40)]);
+    let taken = BTreeSet::from([k(10)]);
+    assert_eq!(
+        stale_predecessors(&ledger, &plans, &current, &taken),
+        BTreeSet::from([k(12)])
+    );
+}

@@ -32,7 +32,7 @@ pub use effects::{
     AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, BlockedDbnum, ControlEffect,
     ControlPlaneConfig, DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome,
     EnqueuedBatchInfo, FrozenBatch, LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt,
-    ModelRetryReleased, NodeOrigin, QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells,
+    ModelRetryReleased, NodeOrigin, QueueRow, RegenRoot, ReinitCause, ShadowedCandidate, TaskRowCells,
 };
 pub use failure::{
     BackoffVerdict, BatchFailurePeek, DATA_BATCH_PARK_AFTER, DataBatchOutcome, DataFailureBooking,

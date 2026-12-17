@@ -18,8 +18,8 @@ const DIST = path.join(WEB_VUE, 'dist');
 const DEST = path.join(DEPLOY_DASH, 'deploy-agent', 'src', 'dashboard.html');
 // 体积预算：原先是旧页面 867,703 字节的 1.5 倍（1.3 MB）。数据管理页引入 CodeMirror（ADR-109，不压缩约 0.94 MB），
 // 按用户 2026-11-26 的决定放宽到 2.4 MB；接入电气大宗材料页签及 CRUD 后微调至 2.45 MB；与「按名称」及更新日志弹窗合并后微调至 2.48 MB；接入 rs-server 测试人员选择与跳转后微调至 2.50 MB；合并规范规则监控与治理页（#511 + #526）后放宽至 2.58 MB。
-// 增量任务页的 RVM 批次表、校核设置与差异明细沿用未压缩的单文件发布。
-const MAX_BYTES = 2_620_000;
+// 增量筛选的保存窗口、SITE 选择、两种查看口径和分页增加约 20 KB。
+const MAX_BYTES = 2_600_000;
 
 const args = new Set(process.argv.slice(2));
 const fail = [];

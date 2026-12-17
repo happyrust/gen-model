@@ -50,14 +50,14 @@ function answer(s: Seen): unknown {
   const p = s.path;
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
   if (s.method === 'GET') {
-    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1'] };
-    if (p.startsWith('/v1/broker/status')) return { installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
+    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'collab.management.v1', 'broker.v1'] : ['collab.v1', 'collab.management.v1', 'collab.activity.v1'] };
+    if (p.startsWith('/v1/broker/status')) return { write_guard: { protocol: 1, version: 'original' }, port: 1883, accounts: [{ group_id: 'scb', username: 'collab-scb' }], installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
     if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
     if (p === pre + '/collab/status') {
       return { location: local ? 'site-a' : 'site-b', configured: grouped, active: grouped, intent: grouped ? 'active' : 'never', publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
     }
-    if (p === pre + '/collab/config') return grouped ? { config: { group_id: 'scb' } } : {};
-    if (p === pre + '/collab/group') return grouped ? { group: GROUP } : {};
+    if (p === pre + '/collab/config') return { backend_project_code: 'SCB', write_guard: { protocol: 1, project_code: 'SCB' }, config: grouped ? { group_id: 'scb', detect_interval_secs: 15, manifest_interval_secs: 60, backup_keep: 7, inbox_max_attempts: 5 } : null };
+    if (p === pre + '/collab/group') return { group: grouped ? GROUP : null };
     if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
     if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
     if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
@@ -349,7 +349,7 @@ describe('组网向导', () => {
     const { c, w } = show(CollabView);
     override = x => {
       if (x.who !== OTHER) return;
-      if (x.path === '/v1/info') return { name: '乙', caps: ['collab.v1', 'broker.v1'] };
+      if (x.path === '/v1/info') return { name: '乙', caps: ['collab.v1', 'collab.management.v1', 'broker.v1'] };
       if (x.path.startsWith('/v1/broker/status')) return { installed: true, firewall: { command: '另一台主机的命令' } };
     };
     await c.refreshFleet();
@@ -447,7 +447,7 @@ describe('操作弹窗', () => {
     expect(['dissolve', 'remove', 'rotate'].map((k) => document.getElementById('collab-op-' + k)!.classList.contains('hidden')).join()).toBe('false,true,true');
     expect([...document.querySelectorAll('#collab-dissolve-steps li')].map((li) => li.textContent)).toEqual([
       '2 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
-      'broker 甲：删除账号 collab-scb（broker 本身继续跑，其他组不受影响）',
+      '核对 甲 的账号归属，最后删除 collab-scb。仅剩此账号时中继将停止。',
       '保留：各站的台账和压缩包，再加入时接着用'
     ]);
     expect([okBtn().textContent, okBtn().className, okBtn().disabled, okBtn().getAttribute('aria-disabled')].join()).toBe('解散组,danger-solid,true,true');

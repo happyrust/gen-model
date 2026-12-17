@@ -2,7 +2,8 @@
 //! 一份几何是谁算出来的 = vendor 三家的构建身份（e3d-model，以及它读库、求目录 PML 所经的 e3d-io、e3d-attlib；
 //! 各自是 crate 版本 + 提交号 / 源码哈希，`build.rs` 注入，见 [`crate::build_info::E3D_MODEL_BUILD_ID`] 等）+ 本仓版本
 //!   单元级发布（`same_target_outside_the_design_window`）都比它，变了就整根重算；
-//! - 水位行的库级落款 `dbnum_watermark.model_generator`（任务收尾随 `model_sesno` 同盖）：启动 / `update/execute`
+//! - 整库模型提交成功时更新 `dbnum_watermark.model_generator`。正水位差分保留原落款，
+//!   以便启动或 `update/execute` 检出未按当前生成器重建的库。
 //! 2026-10-27 之前指纹的 `e3d-model:` 槽填的是本仓自己的 `CARGO_PKG_VERSION`：只换 vendor 不动本仓版本号时
 //! 指纹一字不变，e3d-model 的几何修复对「源没变」的根一项都落不下去。换成这一版后旧回执的指纹全部对不上：
 //! 2026-11-07 起再加 `e3d-io:`、`e3d-attlib:` 两段：只改 e3d-io 的几何修复（目录 PML 的 POD、操作码 1012）

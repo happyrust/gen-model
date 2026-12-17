@@ -1847,6 +1847,52 @@ fn reinitialize_scope_never_gates_sys_meta() {
     );
 }
 
+#[test]
+fn spatial_room_intersections_are_opt_in_and_independent_of_leaf_selection() {
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/nearby/tree?x=0&y=0&z=0&radius=30&{args}")
+            .parse()
+            .unwrap();
+        let req = Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0;
+        tree_options(&req.leaves)
+    };
+    for args in [
+        "",
+        "include_intersecting_rooms=0",
+        "include_intersecting_rooms=false",
+    ] {
+        assert!(!parse(args).unwrap().include_intersecting_rooms);
+    }
+    for args in ["unit=7997_2", "other_noun=PANE", "leaf_page=1"] {
+        let options = parse(&format!("include_intersecting_rooms=1&tubes=1&{args}")).unwrap();
+        assert!(options.include_intersecting_rooms && options.tubes && options.only.is_some());
+    }
+    let error = parse("include_intersecting_rooms=maybe").unwrap_err();
+    assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
+    use aios_database::spatial::tree_view::{LeafSelector, room_tree_params};
+
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/rooms/7997_1/tree?{args}").parse().unwrap();
+        Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0
+    };
+    let request = parse("leaf_page=2&tubes=1&radius=15&include_intersecting_rooms=1");
+    let options = tree_options(&request.leaves).unwrap();
+    assert_eq!(options.only, Some(LeafSelector::Page(2.try_into().unwrap())));
+    assert!(options.tubes && options.include_intersecting_rooms);
+    let room = RefU64::from_two_nums(7997, 1);
+    let params = room_tree_params(room, &request.query).unwrap();
+    assert_eq!(params.target, query::Target::Refno(room));
+    assert_eq!(params.radius, 15.0);
+    for args in ["leaf_page=0", "leaf_page=1&unit=7997_2", "leaf_page=1&other_noun=PANE"] {
+        let error = tree_options(&parse(args).leaves).unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 #[tokio::test]
 async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
     use aios_database::spatial::state::SpatialTreeState;
@@ -2214,6 +2260,7 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
             .with_increment(increment.clone()),
     );
     AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
@@ -2269,7 +2316,12 @@ async fn health_handler_exposes_core_contract_fields() {
 async fn queue_snapshot_handler_exposes_barrier_and_blocker() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let state = test_app_state(dir.path());
-    let Json(body) = queue_snapshot(State(state)).await;
+    let Json(body) = queue_snapshot(State(state.clone()), Query(QueueQuery::default())).await;
+    assert!(body["wait"]["queued"].is_number());
+    assert!(body["update_work"]["scans"]["active_scopes"].is_number());
+    assert!(body.get("waiting_on_by_phase").is_none());
+    let Json(compact) = queue_snapshot(State(state), Query(QueueQuery { compact: true })).await;
+    assert!(compact["waiting_on_by_phase"].is_object());
 
     assert!(body["paused"].is_boolean());
     assert!(body["rows"].is_array());

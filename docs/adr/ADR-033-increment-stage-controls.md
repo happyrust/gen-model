@@ -13,7 +13,7 @@
 1. 配置增加 `data_incremental`、`model_incremental`，与既有 `room_incremental` 组成三个独立执行许可，默认均为 `true`。环境变量 `AIOS_DATA_INCREMENTAL`、`AIOS_MODEL_INCREMENTAL`、`AIOS_ROOM_INCREMENTAL` 可覆盖配置。
 2. 三个许可控制的是**消费阶段**，不是删除工作：
    - 数据关闭：扫描和入队仍执行，worker 不领取数据批次；
-   - 模型关闭：数据批次仍可提交，`applied_sesno` 仍只承诺数据已落库，模型计划保留在 durable pending，worker 不消费模型积压；
+   - 模型关闭时仍可提交数据，只推进 `applied_sesno`。跳过建模的窗口不能推进 `model_sesno`。实际完成模型判定且没有几何工作的空窗仍可按连续性规则提交。
    - 房间关闭：不消费房间目标，既有房间增量开关的补偿与重启回补语义保持不变。
 3. 顺序依赖由既有队列和初始化门保证。下游开启不允许越过未完成的上游数据批次；关闭模型时也不把房间阶段标记为可执行。
 4. `/api/v1/health` 必须同时暴露三个最终生效值。进程启动/首次遇到关闭阶段时必须打印有声提示。
@@ -21,4 +21,6 @@
 
 ## 结果
 
-调试数据水位时可配置 `data_incremental=true`、`model_incremental=false`、`room_incremental=false`。数据成功提交后水位推进，模型与房间副作用不执行；恢复开关并重启后，durable 模型积压可继续消费。
+调试数据水位时可配置 `data_incremental=true`、`model_incremental=false`、`room_incremental=false`。混合请求拆开派发时，数据任务使用新任务号。原任务号、显式重算根、模型起点和目录版本留给进程内的模型任务。后续数据提交或冻结范围扩大也不能替它确认完成。
+
+重启时依据持久化的双水位、生成器指纹和目录版本重新核对缺口（ADR-079、ADR-092、ADR-093）。队列本身只在进程内保存。若一次手动重算没有留下可识别的缺口或未完成写入标记，重启不会恢复这条排队请求。

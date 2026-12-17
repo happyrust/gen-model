@@ -243,19 +243,28 @@ mod imp {
         dir.join(format!("{clean}.lock"))
     }
 
+    // macOS 上并行启动的子进程可能短暂继承文件描述符。主动解锁，不依赖最后一个副本关闭。
+    impl Drop for InstanceGuard {
+        fn drop(&mut self) {
+            for file in self._files.iter().rev() {
+                let _ = file.unlock();
+            }
+        }
+    }
+
     pub fn acquire(names: &InstanceNames) -> std::io::Result<Option<InstanceGuard>> {
         let dir = std::env::temp_dir().join("aios-deploy-dash-locks");
         std::fs::create_dir_all(&dir)?;
-        let mut files = Vec::with_capacity(2);
+        let mut guard = InstanceGuard { _files: Vec::with_capacity(2), note: None };
         for name in [&names.global, &names.local] {
             let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path(&dir, name))?;
             match file.try_lock() {
-                Ok(()) => files.push(file),
+                Ok(()) => guard._files.push(file),
                 Err(TryLockError::WouldBlock) => return Ok(None),
                 Err(TryLockError::Error(e)) => return Err(e),
             }
         }
-        Ok(Some(InstanceGuard { _files: files, note: None }))
+        Ok(Some(guard))
     }
 
     /// `stack.sh` 起停时在这个文件上拿着一把独占的 flock。这里只读打开、试着拿同一把锁，拿到马上放掉；

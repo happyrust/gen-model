@@ -577,8 +577,10 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
             let ok = t.get("state").str() == Some("succeeded");
             let sesno = |key: &str| t.get(key).f64().map(|v| v as i64);
             Some(crate::model::DoneRow {
+                task_id: t.get("task_id").text(),
                 dbnum: t.get("dbnum").u64().unwrap_or(0) as u32,
                 ok,
+                data_applied: Some(data_window_applied(t)),
                 intent: intent_label(&t.at(&["detail", "intent"]).text()),
                 start_sesno: sesno("start_sesno"),
                 end_sesno: sesno("end_sesno"),
@@ -593,6 +595,20 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
     let counts = (done.len() as u32 - failed, failed);
     done.truncate(RECENT_MAX);
     (done, counts)
+}
+
+/// 入库回执与任务的窗口必须一致。部分模型失败不撤销已应用的数据。
+fn data_window_applied(task: &Json) -> bool {
+    let result = task.get("result");
+    let batch = result.get("batch");
+    matches!(task.get("state").str(), Some("succeeded" | "partial"))
+        && result.get("absorbed").bool() != Some(true)
+        && result.get("status").str() != Some("absorbed_by_running")
+        && batch.get("status").str() == Some("applied")
+        && ["dbnum", "start_sesno", "end_sesno"].iter().all(|key| {
+            let value = task.get(key).u64();
+            value.is_some() && value == batch.get(key).u64()
+        })
 }
 
 /// 失败走 [`failure_note`]。`partial` 常常没有 `result` 里的失败句，但进度上有「失败 N 根」：
@@ -1226,6 +1242,30 @@ mod tests {
         let (rows, counts) = recent_tasks(no_id.get("tasks").arr(), now);
         assert_eq!(counts, (2, 0));
         assert_eq!(rows.iter().map(|r| r.dbnum).collect::<Vec<_>>(), vec![7997, 8000]);
+    }
+
+    #[test]
+    fn recent_tasks_preserve_applied_windows_without_changing_partial_failures() {
+        let now = crate::data::parse_iso("2026-12-01T16:00:00+08:00").unwrap();
+        let body = r#"{"kind":"data_batch","state":"partial","dbnum":7352,"start_sesno":58,"end_sesno":59,
+            "finished_at":"2026-12-01T15:59:00+08:00","detail":{"intent":"apply_window"},
+            "result":{"status":"partial","batch":{"status":"applied","dbnum":7352,"start_sesno":58,"end_sesno":59}}}"#;
+        let (rows, counts) = recent_tasks(&[Json::parse(body).unwrap()], now);
+        assert_eq!(counts, (0, 1));
+        assert!(!rows[0].ok);
+        assert_eq!(rows[0].data_applied, Some(true));
+        for bad in [
+            body.replace("applied", "skipped"),
+            body.replace("partial", "failed"),
+            body.replace("partial", "absorbed_by_running"),
+            body.replace(r#""result":{"#, r#""result":{"absorbed":true,"#),
+            body.replacen("7352", "7333", 1),
+            body.replacen(":58", ":57", 1),
+            body.replacen(":59,", ":60,", 1),
+            body.replace(r#""batch":"#, r#""other":"#),
+        ] {
+            assert!(!data_window_applied(&Json::parse(&bad).unwrap()), "{bad}");
+        }
     }
 
     /// 失败原因的取法与后端一致：没有批次消息时先看没生成成的根，再看告警的最后一条。

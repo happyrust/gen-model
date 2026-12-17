@@ -818,7 +818,7 @@ fn stress_randomized_deterministic_model_fuzz() {
         }
     }
     assert_control_plane_invariants(&plane);
-    assert!(plane.snapshot().is_empty(), "fuzzed queue must drain completely");
+    assert!(plane.snapshot().is_empty(), "fuzzed queue must drain completely: {:?}", plane.snapshot());
 
     println!(
         "[stress_randomized_deterministic_model_fuzz] steps=10000 drained={drained} elapsed_ms={}",

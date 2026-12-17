@@ -346,7 +346,7 @@ pub(crate) fn pack_publication_transactions(
     }
     // 每笔发布都可能写 `room_relate`（落库带本根房间边、成员边重算），房间归属版本号逐笔都带。
     for statements in &mut transactions {
-        statements.push_str(&crate::spatial::member_epoch::render_room_member_epoch_bump());
+        statements.push_str(&crate::store_ops::member_epoch::render_room_member_epoch_bump());
         statements.push('\n');
     }
     transactions

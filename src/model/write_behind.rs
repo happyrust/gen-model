@@ -537,6 +537,75 @@ pub async fn flush_roots(
     outcomes
 }
 
+/// 大工作单生成得比写库快时，在生成组之间等后台腾出容量。只看本次重生成的根，
+/// 不改队列、重试次数或落盘判决。最终仍由任务收尾检查全部回执。
+#[derive(Default)]
+pub(crate) struct GenerationPressure {
+    roots: BTreeSet<(u32, i64)>,
+    timed_out: bool,
+    pub(crate) waited: Duration,
+}
+
+pub(crate) const GENERATION_BACKLOG: usize = 4 * ROOTS_PER_FLUSH;
+
+impl GenerationPressure {
+    pub(crate) async fn after_group(&mut self, roots: impl IntoIterator<Item = RefNo>) {
+        self.after_group_on(ModelWriteBehind::global(), roots, GENERATION_BACKLOG)
+            .await;
+    }
+
+    async fn after_group_on(
+        &mut self,
+        controller: &'static ModelWriteBehind,
+        roots: impl IntoIterator<Item = RefNo>,
+        limit: usize,
+    ) {
+        if self.timed_out {
+            return;
+        }
+        self.roots
+            .extend(roots.into_iter().map(|root| (root.dbno(), packed_refno(root))));
+        let started = Instant::now();
+        let deadline = started + PERSIST_BATCH_TIMEOUT;
+        while self.roots.len() >= limit {
+            let notified = controller.durable.notified();
+            {
+                let state = controller.state();
+                if !state.accepting {
+                    return;
+                }
+                // 已失败或正在重试的根留给最终栅栏，不能在这里等退避期。
+                self.roots.retain(|key| {
+                    state.pending.get(key).is_some_and(|entry| {
+                        entry.attempts == 0
+                            && matches!(entry.status, PendingStatus::Pending | PendingStatus::Persisting)
+                    })
+                });
+            }
+            if self.roots.len() < limit {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // 后台停滞时，同一工作单只等一次超时，后续生成组不再重复等。
+                self.timed_out = true;
+                log::warn!(
+                    "模型生成等待写库满 {PERSIST_BATCH_TIMEOUT:?}，还有 {} 个根，继续生成并在任务收尾核对",
+                    self.roots.len()
+                );
+                break;
+            }
+            let _ = controller.ensure_worker();
+            let waiting = Instant::now();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(WORKER_CHECK_INTERVAL) => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+            self.waited += waiting.elapsed();
+        }
+    }
+}
+
 /// 同 [`await_roots_durable`]，每次醒来多喊一声 `on_progress(已 ACK, 共几根)`——给任务登记表
 pub(crate) async fn await_roots_durable_with_progress(
     dbnum: u32,
@@ -2200,6 +2269,148 @@ mod tests {
         assert!(outcome.blocked.is_empty());
         assert_eq!(adapter.calls.load(Ordering::SeqCst), 5, "the sixth, late ACK was never asked for before the verdict");
         assert!(store.root_needs_persist(root));
+        controller.stop_now();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_waits_for_its_own_backlog_and_resumes_before_the_final_fence() {
+        let a = RefNo::new(7997, 901);
+        let b = RefNo::new(7997, 902);
+        let other = RefNo::new(7998, 901);
+        let adapter = blocking_persistence(vec![acked(a, "a")]);
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter.clone())));
+        controller.publish_commits(vec![commit(a, "a")]).unwrap();
+        wait_until(|| adapter.calls.load(Ordering::SeqCst) == 1).await;
+        controller
+            .publish_commits(vec![commit(b, "b"), commit(other, "other")])
+            .unwrap();
+        let mut pressure = GenerationPressure::default();
+        pressure.after_group_on(controller, [a, a], 2).await;
+        assert!(pressure.waited.is_zero(), "duplicate roots count once");
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            adapter.release.notify_one();
+        };
+        tokio::join!(pressure.after_group_on(controller, [b], 2), release);
+        assert_eq!(pressure.waited, Duration::from_secs(1));
+        assert!(!store.root_needs_persist(a));
+        assert!(store.root_needs_persist(b));
+        assert!(store.root_needs_persist(other));
+        controller.stop_now();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_does_not_wait_for_backoff_or_hide_failures_from_the_fence() {
+        let a = RefNo::new(7997, 903);
+        let b = RefNo::new(7997, 904);
+        let mut outcome = failed(a, PersistFailureKind::Blocked, "blocked");
+        outcome.failures.extend(failed(b, PersistFailureKind::Retryable, "busy").failures);
+        let adapter = Arc::new(ScriptedPersistence::new(vec![outcome]));
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
+        controller.publish_commits(vec![commit(a, "a"), commit(b, "b")]).unwrap();
+        let mut pressure = GenerationPressure::default();
+        let start = Instant::now();
+        pressure.after_group_on(controller, [a, b], 1).await;
+        assert!(start.elapsed().is_zero());
+        let verdict = controller.await_roots(7997, &[a, b], budget(1, 600)).await;
+        assert_eq!(verdict.blocked, [(a, "blocked".to_owned())]);
+        assert_eq!(verdict.exhausted, [(b, "1 attempts used up: busy".to_owned())]);
+        assert!(verdict.acked.is_empty());
+        assert_eq!(snapshot_for(controller).pending_unique_roots, 2);
+        controller.stop_now();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_pacing_keeps_a_slow_healthy_writer_inside_the_final_budget() {
+        // 每批都在单批期限内，六批合计 660 秒，超过一次收尾的 600 秒。
+        struct SlowWriter;
+        impl PersistencePort for SlowWriter {
+            fn persist<'a>(
+                &'a self,
+                _store: &'static ModelMemoryStore,
+                _dbnum: u32,
+                roots: Vec<RefNo>,
+            ) -> PortFuture<'a, DurableBatchResult> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(110)).await;
+                    DurableBatchResult {
+                        acknowledged: roots.into_iter().map(|root| ack(root, "slow")).collect(),
+                        ..Default::default()
+                    }
+                })
+            }
+        }
+
+        let roots: Vec<_> = (1..=6 * ROOTS_PER_FLUSH)
+            .map(|n| RefNo::new(7997, n as u32))
+            .collect();
+        for paced in [false, true] {
+            let store = Box::leak(Box::new(ModelMemoryStore::default()));
+            let controller = Box::leak(Box::new(ModelWriteBehind::new(store, Arc::new(SlowWriter))));
+            let mut pressure = GenerationPressure::default();
+            let mut groups = roots.chunks(ROOTS_PER_FLUSH).peekable();
+            while let Some(group) = groups.next() {
+                controller
+                    .publish_commits(group.iter().map(|&root| commit(root, "slow")).collect())
+                    .unwrap();
+                if paced && groups.peek().is_some() {
+                    pressure
+                        .after_group_on(controller, group.iter().copied(), GENERATION_BACKLOG)
+                        .await;
+                }
+            }
+            let outcome = controller.await_roots(7997, &roots, budget(5, 600)).await;
+            assert!(outcome.blocked.is_empty());
+            assert_eq!(snapshot_for(controller).persist_retries, 0);
+            if paced {
+                assert!(!pressure.timed_out && !pressure.waited.is_zero());
+                assert_eq!(outcome.acked.len(), roots.len());
+                assert!(outcome.all_acked());
+                assert_eq!(snapshot_for(controller).pending_unique_roots, 0);
+            } else {
+                assert_eq!(outcome.acked.len(), 5 * ROOTS_PER_FLUSH);
+                assert_eq!(outcome.exhausted.len(), ROOTS_PER_FLUSH);
+            }
+            controller.stop_now();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_stall_times_out_once_without_abandoning_unstarted_roots() {
+        let a = RefNo::new(7997, 905);
+        let b = RefNo::new(7997, 906);
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(
+            store,
+            Arc::new(ScriptedPersistence::new(vec![])),
+        )));
+        *controller.worker.lock().unwrap() = Some(tokio::spawn(std::future::pending()));
+        controller.publish_commits(vec![commit(a, "a"), commit(b, "b")]).unwrap();
+        let mut pressure = GenerationPressure::default();
+        let start = Instant::now();
+        pressure.after_group_on(controller, [a], 1).await;
+        assert!(pressure.timed_out);
+        pressure.after_group_on(controller, [b], 1).await;
+        assert_eq!(start.elapsed(), PERSIST_BATCH_TIMEOUT);
+        assert_eq!(snapshot_for(controller).pending_unique_roots, 2);
+        assert_eq!(snapshot_for(controller).persist_attempts, 0);
+        controller.stop_now();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn generation_recovers_a_worker_that_exits_while_under_pressure() {
+        let root = RefNo::new(7997, 907);
+        let adapter = Arc::new(PanickingPersistence { calls: AtomicUsize::new(0), root });
+        let store = Box::leak(Box::new(ModelMemoryStore::default()));
+        let controller = Box::leak(Box::new(ModelWriteBehind::new(store, adapter)));
+        controller.publish_commits(vec![commit(root, "panic")]).unwrap();
+        let mut pressure = GenerationPressure::default();
+        pressure.after_group_on(controller, [root], 1).await;
+        assert_eq!(pressure.waited, WORKER_CHECK_INTERVAL);
+        assert_eq!(snapshot_for(controller).worker_restarts, 1);
+        assert!(!store.root_needs_persist(root));
         controller.stop_now();
     }
 

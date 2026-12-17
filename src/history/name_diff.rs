@@ -504,6 +504,9 @@ pub struct NameRow {
     pub unit_scope: Option<UnitScope>,
     pub changes: Vec<Change>,
     pub changes_truncated: bool,
+    /// 完整读取时，开头来自自身和无名成员的变化数。后续上级或引用变化不得按本地坐标处理。
+    #[serde(skip)]
+    pub(crate) local_changes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub renamed_from: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -584,9 +587,13 @@ pub struct DiffOutcome {
     /// 范围内每个有真实名字的单元（名称序）。
     pub units: Vec<UnitSummary>,
     pub duplicates: Vec<Duplicate>,
+    /// 重名导致强制保留的单元。增量筛选不能从截断的展示摘要推测这一原因。
+    pub duplicate_units: BTreeSet<(String, String)>,
     pub skipped: Skipped,
     /// 逐个比过内容的名称数（其余没动过、直接记未修改）。
     pub compared: usize,
+    /// 临时读错的保守结果可以展示，不能复用到下一次增量查看。
+    pub incomplete: bool,
     pub warnings: Vec<String>,
 }
 
@@ -610,6 +617,14 @@ enum Node {
 }
 
 impl Node {
+    fn unreadable(&self) -> bool {
+        match self {
+            Node::Unreadable(_) => true,
+            Node::Unnamed { members, .. } => members.iter().any(Node::unreadable),
+            Node::Named { .. } => false,
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Node::Named { noun, name } => format!("{noun} {name}"),
@@ -1084,11 +1099,12 @@ impl Reader<'_, '_> {
 struct ChangeLog {
     changes: Vec<Change>,
     truncated: bool,
+    incomplete: bool,
 }
 
 impl ChangeLog {
     fn new() -> Self {
-        Self { changes: Vec::new(), truncated: false, }
+        Self { changes: Vec::new(), truncated: false, incomplete: false }
     }
 
     fn push(&mut self, change: Change) {
@@ -1794,6 +1810,7 @@ fn reader<'a, 'b>(input: &'a DiffInput, ctx: &'a SideCtx<'a, 'b>) -> Reader<'a, 
 
 struct PairJudgement {
     category: Category,
+    local_changes: usize,
     log: ChangeLog,
     moved_from: Option<MovedFrom>,
     moved_from_unit: Option<(String, String)>,
@@ -1825,6 +1842,7 @@ fn anchor_label(ctx: &SideCtx, key: Option<Key>) -> String {
 fn judge_pair(input: &DiffInput, a: &SideCtx, b: &SideCtx, a_key: Key, b_key: Key) -> PairJudgement {
     let mut log = ChangeLog::new();
     let unreadable = |log: &mut ChangeLog, reason: String| {
+        log.incomplete = true;
         log.push(Change {
             kind: ChangeKind::Attr,
             attr: None,
@@ -1838,10 +1856,18 @@ fn judge_pair(input: &DiffInput, a: &SideCtx, b: &SideCtx, a_key: Key, b_key: Ke
     match (read_a.content(a_key), read_b.content(b_key)) {
         (Ok(before), Ok(after)) => {
             diff_attrs(&before.attrs, &after.attrs, None, "", &mut log);
+            if before.members.iter().chain(&after.members).any(Node::unreadable) {
+                log.incomplete = true;
+                // 两端相同的读错信息并不能证明成员内容相同。
+                if before.members == after.members {
+                    unreadable(&mut log, "成员读取不完整".to_owned());
+                }
+            }
             diff_members(&before.members, &after.members, None, "", &mut log);
         }
         (before, after) => unreadable(&mut log, before.err().or(after.err()).unwrap_or_default()),
     }
+    let local_changes = log.changes.len();
     if !input.metadata.via_ref_reads.is_empty() {
         match (read_a.via_ref_reads(a_key), read_b.via_ref_reads(b_key)) {
             (Ok(before), Ok(after)) => diff_via_ref_reads(&before, &after, &mut log),
@@ -1893,6 +1919,7 @@ fn judge_pair(input: &DiffInput, a: &SideCtx, b: &SideCtx, a_key: Key, b_key: Ke
     }
 
     PairJudgement {
+        local_changes: if log.incomplete || log.truncated { 0 } else { local_changes },
         category: if log.is_empty() {
             Category::Unchanged
         } else {
@@ -1917,6 +1944,7 @@ fn base_row(name: &str, noun: &str, category: Category) -> NameRow {
         unit_scope: None,
         changes: Vec::new(),
         changes_truncated: false,
+        local_changes: 0,
         renamed_from: None,
         renamed_to: None,
         moved_from: None,
@@ -1953,17 +1981,21 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
     let scope: BTreeSet<Key> = input.scope.iter().copied().collect();
     let mut outcome = DiffOutcome::default();
 
-    // 范围内的名称；重名的不配对，所在单元按修改处理。
+    // 范围内的名称。重名的不配对，所在单元按修改处理。
     let mut in_scope: BTreeSet<String> = BTreeSet::new();
     let mut duplicate_names: BTreeSet<String> = BTreeSet::new();
     let mut forced_units: BTreeSet<(String, String)> = BTreeSet::new();
-    for (ctx, label) in [(&a, "base"), (&b, "target")] {
+    for ctx in [&a, &b] {
         for (name, keys) in &ctx.names.by_name {
-            if !keys.iter().any(|key| ctx.in_scope(*key, &scope)) {
-                continue;
+            if keys.iter().any(|key| ctx.in_scope(*key, &scope)) {
+                in_scope.insert(name.clone());
             }
-            in_scope.insert(name.clone());
-            if keys.len() > 1 {
+        }
+    }
+    // 按任一侧入选，再核对两侧全库唯一性。另一侧全移出 SITE 且重名时，不能把配对失败当成删除。
+    for name in &in_scope {
+        for (ctx, label) in [(&a, "base"), (&b, "target")] {
+            if let Some(keys) = ctx.names.by_name.get(name).filter(|keys| keys.len() > 1) {
                 duplicate_names.insert(name.clone());
                 outcome.duplicates.push(Duplicate {
                     name: name.clone(),
@@ -1982,7 +2014,20 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
     // 动过的名称：候选上卷到的有名构件；候选的属主一侧也上卷一次（有名成员增删、改名、换号会改变
     // 两侧参考号对不上的名称在配对时另算。找引用方做不完时不留候选（`None`）：范围里每个名称都比内容。
     let touched: Option<BTreeSet<String>> = input.candidates.and_then(|candidates| {
+        // 引用方查不全时会全比。先判断这一点，避免先把整库候选逐个上卷又全部丢弃。
         let mut touched = BTreeSet::new();
+        if candidates.len() > referrer_cap {
+            let mut seen = std::collections::HashSet::new();
+            if candidates.iter().any(|&key| seen.insert(key) && seen.len() > referrer_cap) {
+                outcome.warnings.push(format!(
+                    "索引差分候选超过一次找引用方的上限 {referrer_cap}：这一次范围里每个名称都逐个比内容"
+                ));
+                return None;
+            }
+        }
+        if !touch_referrers(input, &a, &b, candidates, referrer_cap, &mut touched, &mut outcome.warnings) {
+            return None;
+        }
         for candidate in candidates {
             for ctx in [&a, &b] {
                 let Some(header) = ctx.header(*candidate) else {
@@ -2022,8 +2067,7 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                 }
             }
         }
-        touch_referrers(input, &a, &b, candidates, referrer_cap, &mut touched, &mut outcome.warnings)
-        .then_some(touched)
+        Some(touched)
     });
 
     // 改名：同一个元素两侧的真实名字不同，而且旧名称在目标一侧已经没有了。
@@ -2079,7 +2123,9 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
                 if is_touched {
                     outcome.compared += 1;
                     let judgement = judge_pair(input, &a, &b, a_key, b_key);
+                    outcome.incomplete |= judgement.log.incomplete;
                     row.category = judgement.category;
+                    row.local_changes = judgement.local_changes;
                     row.changes = judgement.log.changes;
                     row.changes_truncated = judgement.log.truncated;
                     row.moved_from = judgement.moved_from;
@@ -2116,6 +2162,7 @@ pub(crate) fn diff_by_name_capped(input: &DiffInput, referrer_cap: usize) -> Dif
     outcome.skipped = skipped_in_scope(input.b.index, input.scope, input.rules, input.unit_types);
 
     outcome.units = summarize_units(&outcome.rows, &forced_units, input.unit_types);
+    outcome.duplicate_units = forced_units;
     outcome
 }
 
@@ -2147,16 +2194,38 @@ pub fn summarize_units(
     unit_types: &[String],
 ) -> Vec<UnitSummary> {
     let mut by_unit: BTreeMap<(String, String), (RowCounts, bool)> = BTreeMap::new();
+    let mut member_reasons: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for row in rows {
         if let Some(identity) = &row.unit_identity {
             let entry = by_unit.entry(identity.clone()).or_default();
             entry.0.bump(row.category);
             if row.category != Category::Unchanged {
                 entry.1 = true;
+                if identity.0 != row.name || identity.1 != row.noun {
+                    let reasons = member_reasons.entry(identity.clone()).or_default();
+                    if reasons.len() <= MAX_UNIT_CHANGES {
+                        let action = match row.category {
+                            Category::Added => "新增",
+                            Category::Deleted => "删除",
+                            _ if row.moved_from_unit.is_some() => "移入",
+                            _ => "修改",
+                        };
+                        let detail = row
+                            .changes
+                            .first()
+                            .map(|c| format!(" · {}", c.text))
+                            .unwrap_or_default();
+                        reasons.push(format!("{action}成员 {}{detail}", row.name));
+                    }
+                }
             }
         }
         if let Some(identity) = &row.moved_from_unit {
             by_unit.entry(identity.clone()).or_default().1 = true;
+            let reasons = member_reasons.entry(identity.clone()).or_default();
+            if reasons.len() <= MAX_UNIT_CHANGES {
+                reasons.push(format!("移出成员 {}", row.name));
+            }
         }
     }
     let mut out = Vec::new();
@@ -2174,6 +2243,36 @@ pub fn summarize_units(
             _ if dirty || forced.contains(&identity) => Category::Modified,
             _ => Category::Unchanged,
         };
+        let mut changes: Vec<_> = row
+            .changes
+            .iter()
+            .map(|change| change.text.clone())
+            .chain(
+                row.renamed_from
+                    .as_ref()
+                    .map(|name| format!("由 {name} 改名")),
+            )
+            .chain(
+                row.renamed_to
+                    .as_ref()
+                    .map(|name| format!("已改名为 {name}")),
+            )
+            .chain(
+                row.noun_changed
+                    .then(|| "同名构件类型改变，旧类型删除、新类型新增".to_string()),
+            )
+            .chain(member_reasons.remove(&identity).into_iter().flatten())
+            .chain(
+                forced
+                    .contains(&identity)
+                    .then(|| "包含重名构件，无法唯一配对".to_string()),
+            )
+            .take(MAX_UNIT_CHANGES + 1)
+            .collect();
+        if row.changes_truncated || changes.len() > MAX_UNIT_CHANGES {
+            changes.truncate(MAX_UNIT_CHANGES - 1);
+            changes.push("另有变化未展开".into());
+        }
         out.push(UnitSummary {
             refno: row
                 .new_refno
@@ -2193,12 +2292,7 @@ pub fn summarize_units(
             baseline_source: None,
             baseline_problem: None,
             superseded_refno: None,
-            changes: row
-                .changes
-                .iter()
-                .take(MAX_UNIT_CHANGES)
-                .map(|change| change.text.clone())
-                .collect(),
+            changes,
             row_counts: counts,
         });
     }

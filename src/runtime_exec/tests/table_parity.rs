@@ -11,12 +11,12 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::{Any, connect};
 
 /// 中途 diff 时排除的控制面表（I1 豁免面）。
-/// 房间归属版本随每笔写事务递增，重放次数和分块方式会影响它，业务行仍要逐表相等。
+/// 房间归属版本按提交次数递增，重放和回退时单独检查失效，业务终态不比较次数和时间。
 pub const CONTROL_PLANE_TABLES: [&str; 5] = [
+    "room_member_epoch",
     "dbnum_watermark",
     "dbnum_write_state",
     "queue_control",
-    "room_member_epoch",
     aios_core::model_storage::STORAGE_VERSION_TABLE,
 ];
 
@@ -91,6 +91,29 @@ pub async fn snapshot_data_tables(db: &Surreal<Any>) -> anyhow::Result<BTreeMap<
     Ok(out)
 }
 
+/// 读取当前测试实例的房间归属版本，检查库内只有一条有效记录。
+pub async fn member_epoch(db: &Surreal<Any>) -> u64 {
+    #[derive(serde::Deserialize)]
+    struct Stamp {
+        singleton: bool,
+        value: u64,
+        updated_at: String,
+    }
+    let stamps: Vec<Stamp> = db
+        .query("SELECT id = room_member_epoch:current AS singleton, `value`, <string> updated_at AS updated_at FROM room_member_epoch")
+        .await
+        .expect("query member epoch")
+        .check()
+        .expect("member epoch statement")
+        .take(0)
+        .expect("decode member epoch");
+    assert_eq!(stamps.len(), 1, "房间归属版本必须只有一条记录");
+    let stamp = &stamps[0];
+    assert!(stamp.singleton && stamp.value > 0);
+    chrono::DateTime::parse_from_rfc3339(&stamp.updated_at).expect("valid member epoch timestamp");
+    stamp.value
+}
+
 /// 全部表（含控制面）的逐表快照，拼成一段可直接 `assert_eq!` 的文本。
 pub async fn snapshot_tables(db: &Surreal<Any>) -> anyhow::Result<String> {
     let mut out = String::new();
@@ -146,18 +169,19 @@ mod tests {
             &db,
             &[
                 "UPSERT pe:p1 CONTENT { noun: 'BOX', deleted: false };".into(),
-                "UPSERT dbnum_watermark:7997 SET dbnum = 7997, applied_sesno = 41;".into(),
                 crate::store_ops::member_epoch::render_room_member_epoch_bump(),
+                "UPSERT dbnum_watermark:7997 SET dbnum = 7997, applied_sesno = 41;".into(),
             ],
         )
         .await.expect("fixture");
         let data = snapshot_data_tables(&db).await.expect("data snapshot");
         assert!(data.contains_key("pe"));
-        assert!(!data.contains_key("dbnum_watermark"), "控制面表不进数据面快照: {data:?}");
         assert!(!data.contains_key("room_member_epoch"));
+        assert_eq!(member_epoch(&db).await, 1);
+        assert!(!data.contains_key("dbnum_watermark"), "控制面表不进数据面快照: {data:?}");
         let full = snapshot_tables(&db).await.expect("full snapshot");
-        assert!(full.contains("== room_member_epoch =="));
         assert!(full.contains("== dbnum_watermark ==") && full.contains("applied_sesno"));
         assert!(full.contains("== pe =="));
+        assert!(full.contains("== room_member_epoch =="));
     }
 }

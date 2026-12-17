@@ -279,7 +279,7 @@ Test '数据库配置写入：stack.toml 的 host / user / password 会写进后
     Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
 }
 
-Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
+Test 'rs-server 接口配置写入：stack.toml 的布置平台与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot ''
     $extra = @"

@@ -652,6 +652,10 @@ fn a_manual_execute_on_an_up_to_date_library_releases_its_model_side_retry() {
         .is_some()
     };
     assert_eq!(release_model_retry(&increment, dbnum), None, "没有账的库：什么都不发生");
+    increment.record_batch_failure(dbnum, 1139, "data", ParkCause::DataBatch, DataPhase::Design);
+    assert_eq!(release_model_retry(&increment, dbnum), None);
+    assert!(increment.batch_failure_parked(dbnum, 1139).is_some());
+    increment.reset_batch_failure(dbnum);
     assert!(catch_up_enqueues(dbnum));
     let root = |id: u32| ledger::parse_root(&format!("24384/{id}")).expect("refno");
     for dbnum in [dbnum, untouched] {
@@ -790,21 +794,21 @@ fn a_watermark_on_a_merged_session_asks_for_a_wipe() {
 }
 
 #[test]
-fn a_manual_reinitialize_wipes_only_when_the_fresh_verdict_has_no_anomaly() {
-    for requested in [false, true] {
+fn identity_conflicts_block_every_reinit_and_rollback_requires_a_fresh_verdict() {
+    use aios_increment::ReinitCause::*;
+    for cause in [None, Some(Manual), Some(Rollback), Some(InterruptedWrite), Some(SourceReplacement)] {
         assert_eq!(
-            reinit_wipe_decision(requested, Some("文件回退".to_owned()), true),
+            reinit_wipe_decision(cause, Some("文件回退".to_owned()), true),
             ReinitWipeDecision::Wipe("检测到回退（文件回退）".to_owned())
         );
-    }
-    for requested in [false, true] {
         assert_eq!(
-            reinit_wipe_decision(requested, Some("同号多文件".to_owned()), false),
+            reinit_wipe_decision(cause, Some("同号多文件".to_owned()), false),
             ReinitWipeDecision::Skip("同号多文件".to_owned())
         );
     }
-    assert_eq!(reinit_wipe_decision(true, None, false), ReinitWipeDecision::Wipe("人工重新解析".to_owned()));
-    assert_eq!(reinit_wipe_decision(false, None, false), ReinitWipeDecision::Proceed);
+    assert_eq!(reinit_wipe_decision(Some(Manual), None, false), ReinitWipeDecision::Wipe("人工重新解析".to_owned()));
+    assert_eq!(reinit_wipe_decision(Some(Rollback), None, false), ReinitWipeDecision::Proceed);
+    assert_eq!(reinit_wipe_decision(None, None, false), ReinitWipeDecision::Proceed);
 }
 
 /// （上面 `scan_paths_never_wipe` 已钉）；执行体的清库只经 [`reinit_wipe_decision`] 一处裁。
@@ -838,16 +842,18 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
     let rolled_back = at("IngestReason::FileRolledBack");
     let rebuild = body.rfind("intent = BatchIntent::Reinitialize;").expect("人工执行的回退照旧转整库重建");
     assert!(rolled_back < rebuild, "节点来源的回退在改写成整库重建之前跳过");
-    let release = at("release_model_retry(&self.increment, dbnum)");
-    assert!(
-        body[..release].rfind("if source.is_manual()") > body[..release].rfind("has_data_backing("),
-        "「已是最新」里只对人工放模型侧的重试"
-    );
+    let verify = at("current_files::verified_on(");
+    assert!(body[..verify].contains("if source.is_manual() && !options.reinitialize"));
+    assert_eq!(body.matches("source.record_current(").count(), 2);
+    assert!(body.rfind("source.record_current(") > body.rfind("has_data_backing("));
     let parked = at("source.skips_parked(&self.increment, dbnum, cand.file_latest_sesno)");
     let window = at("window_times_rfc3339(");
     let reset = at("reset_batch_failure(dbnum)");
     assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
-    assert!(body[window..reset].contains("if source.is_manual()"), "失败账只对人工清");
+    let enqueue = at("self.increment.enqueue(&found, false)");
+    assert!(enqueue < reset);
+    assert!(body[enqueue..reset].contains("if source.is_manual() && outcome.info.position > 0"),
+        "只有排上了新任务的人工请求能清掉失败账");
     let early = at("source.enqueues_nothing(&to_enqueue)");
     let gate = at("epoch_activation_guard();");
     assert!(body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate, "全排或不排的早退在收集完之后、活动闸之前");

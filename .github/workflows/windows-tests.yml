@@ -381,10 +381,13 @@ jobs:
           --features project_hd
           -- --nocapture
 
-      # L2 回放 harness（TH-5 / R1）：CI 只保编译与离线自测——14 条回放链已拆为独立 #[ignore]
-      # 用例，无 AIOS_REPLAY_PROJECT_ROOT 且不带 --include-ignored 时输出 `12 passed; 0 failed; 14 ignored`
-      # （含 DECLARED 与 cases/*.json 双向一致性钉，不再假绿）。
-      # 这一步让 tests/increment_replay/ 的改动在 PR 上先过编译，不再只在本机才暴露。
+      # 真实回放需要影子工程，CI 运行离线断言及 DECLARED 与 cases/*.json 的双向核对。
+      - name: Verify incremental queue, bounded schedules and stress tests
+        shell: pwsh
+        run: >-
+          cargo test --locked -p aios-increment --lib
+          --test formal_control_plane_bmc --test stress_control_plane
+
       - name: Compile and self-test the increment replay harness
         shell: pwsh
         run: >-
@@ -454,6 +457,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Test-PortableRvm.ps1 failed ($LASTEXITCODE)" }
           pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1
           if ($LASTEXITCODE -ne 0) { throw "Test-AmsIncrementCoverage.ps1 failed ($LASTEXITCODE)" }
+          pwsh -NoProfile -File scripts/e3d/increment_suite/web/Test-WebAssets.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw "Web replay self-test failed ($LASTEXITCODE)" }
           python -m unittest tests/python/test_increment_budget.py tests/python/test_portable_increment.py tests/python/test_repo_invariants.py
           if ($LASTEXITCODE -ne 0) { throw "Python offline increment unit tests failed ($LASTEXITCODE)" }
           python scripts/e3d/increment_suite/tools/migrate_portable_batch2.py --check

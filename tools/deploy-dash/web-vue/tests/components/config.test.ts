@@ -57,7 +57,12 @@ describe('设置页的分组和设置项', () => {
       expect(w.find(`[data-cfg-goto="${g}"]`).exists() && w.find(`#cfg-grp-${g}`).exists()).toBe(true);
     });
   }
-  // 原有的设置项一个不少，只是挪进了分组；新增的 rs-server 普华与 MySQL 项也在组里
+  it('rs-server 设置显示布置平台地址、材料库字段和密码提示', () => {
+    expect(w.get('label[for="cfg-rs-plat-url"]').text()).toBe('布置平台地址');
+    expect(w.get('label[for="cfg-rs-puhua-user"]').text()).toBe('布置平台材料库用户名');
+    expect(w.get('#cfg-rs-puhua-pass').attributes('placeholder')).toBe('输入布置平台材料库密码');
+  });
+  // 原有的设置项一个不少，只是挪进了分组；新增的 rs-server 布置平台与 MySQL 项也在组里
   for (const id of [
     'cfg-e3d-root', 'cfg-name', 'cfg-dir', 'cfg-code', 'cfg-version', 'cfg-mdb',
     'cfg-db-host', 'cfg-port-db', 'cfg-db-user', 'cfg-db-pass', 'cfg-port-be',

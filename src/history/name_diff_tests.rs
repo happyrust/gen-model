@@ -154,7 +154,12 @@ pub(crate) fn suite() -> World {
     w
 }
 
-fn run_with(a: &World, b: &World, candidates: Option<&[Key]>, scope: &[Key]) -> DiffOutcome {
+pub(crate) fn run_with(
+    a: &World,
+    b: &World,
+    candidates: Option<&[Key]>,
+    scope: &[Key],
+) -> DiffOutcome {
     run_full(a, b, candidates, scope, &NoForeignNames)
 }
 
@@ -492,6 +497,8 @@ fn moving_a_named_member_to_another_unit_marks_both_units() {
     let outcome = run(&a, &b);
     let boxed = row(&outcome, "/AIOS-SUITE-BOX-A1");
     assert_eq!(boxed.category, Category::Modified);
+    assert!(unit(&outcome, "/AIOS-SUITE-EQ-A").changes.iter().any(|s| s.contains("移出成员")));
+    assert!(unit(&outcome, "/AIOS-SUITE-EQ-B").changes.iter().any(|s| s.contains("移入成员")));
     assert_eq!(boxed.changes.last().map(|change| change.kind), Some(ChangeKind::Moved));
     let moved = boxed.moved_from.as_ref().expect("moved_from");
     assert_eq!(moved.owner.as_deref(), Some("/AIOS-SUITE-EQ-A"));
@@ -675,7 +682,12 @@ fn unreadable_content_is_modified() {
     let mut b = suite();
     b.attrs.remove(&k(32));
     let outcome = run(&a, &b);
+    assert!(outcome.incomplete);
     assert_eq!(row(&outcome, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    let both = run(&b, &b);
+    assert!(both.incomplete);
+    assert_eq!(row(&both, "/AIOS-SUITE-BRAN-S").category, Category::Modified);
+    assert!(!run(&a, &a).incomplete);
 }
 
 #[test]
@@ -844,7 +856,7 @@ fn long_values_in_change_summaries_are_clipped() {
     assert_eq!(equi.changes[0].from, None);
 }
 
-fn run_with_metadata(a: &World, b: &World, candidates: Option<&[Key]>, metadata: &PureMetadata) -> DiffOutcome {
+pub(crate) fn run_with_metadata(a: &World, b: &World, candidates: Option<&[Key]>, metadata: &PureMetadata) -> DiffOutcome {
     let (ia, ib) = (a.index(100), b.index(101));
     let types = unit_types();
     let rules = NameRules::default();
@@ -900,6 +912,41 @@ fn case6_func_only_is_unchanged_and_desc_tspe_uda_are_modified_under_manifest() 
         let outcome = run_with_metadata(&a, &b, None, &metadata);
         assert_eq!(row(&outcome, unit_name).category, Category::Modified, "{attr} change must mark {unit_name} modified");
         assert_eq!(unit(&outcome, unit_name).category, Category::Modified);
+        assert_manifest_modes_agree(&a, &b, &metadata);
+    }
+}
+
+#[test]
+fn hh_publishing_attributes_keep_their_delivery_unit_modified() {
+    use crate::model_domain::datacenter_read_set::datacenter_reads_attribute;
+
+    let metadata = PureMetadata::manifest();
+    let mut before = suite();
+    before.add(35, "BEND", Some(31), None, &[])
+        .add(36, "ATTA", Some(31), None, &[])
+        .add(40, "HANG", Some(2), Some("/HH-HANG"), &[])
+        .add(41, "STRU", Some(40), None, &[]);
+
+    for (key, attr, expected_unit) in [
+        (32, "RADIU", "/AIOS-SUITE-BRAN-S"),
+        (35, "RADIU", "/AIOS-SUITE-BRAN-S"),
+        (36, ":ISODDETAILPARAM", "/AIOS-SUITE-BRAN-S"),
+        (41, ":DCONO", "/HH-HANG"),
+        (41, ":SUPPNO", "/HH-HANG"),
+    ] {
+        let noun = &before.headers[&k(key)].noun;
+        assert!(datacenter_reads_attribute(attr), "HH 读取清单缺少 {attr}");
+        assert!(datacenter_read_set_file().entries.iter().any(|entry| {
+            entry.attribute == attr && entry.nouns.contains(noun)
+                && entry.access.contains(&DatacenterReadAccess::Direct)
+        }), "HH 读取清单缺少 {noun} 的 {attr} 直接读取规则");
+
+        let mut a = before.clone();
+        a.set(key, attr, "100");
+        let mut b = a.clone();
+        b.set(key, attr, "200");
+        let outcome = run_with_metadata(&a, &b, None, &metadata);
+        assert_eq!(unit(&outcome, expected_unit).category, Category::Modified, "{noun}.{attr}");
         assert_manifest_modes_agree(&a, &b, &metadata);
     }
 }

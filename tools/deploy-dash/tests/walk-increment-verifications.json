@@ -41,25 +41,25 @@
   {
     "op": "expect",
     "label": "显示模拟批次和三类校核状态",
-    "js": "window.waitForAudit(() => document.querySelector('.iv-batches')?.textContent.includes('有差异') && document.querySelector('.iv-batches')?.textContent.includes('8000'))"
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-batches')?.textContent.includes('有差异') && document.querySelector('.rvm-verify-batches')?.textContent.includes('8000'))"
   },
   {
     "op": "click",
-    "sel": ".iv-tools button.primary"
+    "sel": ".rvm-verify-tools button.primary"
   },
   {
     "op": "expect",
     "label": "开启后提示下一批生效",
-    "js": "window.waitForAudit(() => document.querySelector('.iv')?.textContent.includes('下一个增量批次生效'))"
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify')?.textContent.includes('下一个增量批次生效'))"
   },
   {
     "op": "click",
-    "sel": ".iv-batches button"
+    "sel": ".rvm-verify-batches button"
   },
   {
     "op": "expect",
     "label": "模拟位置差异和诊断列",
-    "js": "window.waitForAudit(() => ['1900','1400','增量更新','世界位置不一致'].every(t=>document.querySelector('.iv-detail')?.textContent.includes(t)))"
+    "js": "window.waitForAudit(() => ['1900','1400','增量更新','世界位置不一致'].every(t=>document.querySelector('.rvm-verify-detail')?.textContent.includes(t)))"
   },
   {
     "op": "eval",
@@ -68,7 +68,7 @@
   {
     "op": "expect",
     "label": "只看缺证时不混入明确差异",
-    "js": "window.waitForAudit(() => document.querySelector('.iv-detail')?.textContent.includes('没有符合条件的差异明细'))"
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-detail')?.textContent.includes('没有符合条件的差异明细'))"
   },
   {
     "op": "eval",
@@ -77,7 +77,7 @@
   {
     "op": "expect",
     "label": "只看差异并显示当前轮次的统计",
-    "js": "window.waitForAudit(() => document.querySelector('.iv-detail')?.textContent.includes('世界位置不一致') && document.querySelector('[aria-label=\"所选执行结果\"]')?.textContent.includes('第 1 次'))"
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify-detail')?.textContent.includes('世界位置不一致') && document.querySelector('[aria-label=\"所选执行结果\"]')?.textContent.includes('第 1 次'))"
   },
   {
     "op": "shot",
@@ -89,7 +89,7 @@
   },
   {
     "op": "click",
-    "sel": ".iv section:last-child .iv-tools button"
+    "sel": ".rvm-verify section:last-child .rvm-verify-tools button"
   },
   {
     "op": "expect",
@@ -98,12 +98,12 @@
   },
   {
     "op": "click",
-    "sel": ".iv-tools button.ghost"
+    "sel": ".rvm-verify-tools button.ghost"
   },
   {
     "op": "expect",
     "label": "已关闭仍可读取历史",
-    "js": "window.waitForAudit(() => document.querySelector('.iv')?.textContent.includes('已关闭') && !!document.querySelector('.iv-detail'))"
+    "js": "window.waitForAudit(() => document.querySelector('.rvm-verify')?.textContent.includes('已关闭') && !!document.querySelector('.rvm-verify-detail'))"
   },
   {
     "op": "noexceptions",

@@ -365,6 +365,29 @@ fn chasing_roots_are_carried_into_regen_and_removed_from_advance_and_lazy() {
 }
 
 #[test]
+fn recovery_does_not_resurrect_a_failed_root_deleted_at_the_target() {
+    let item = |dbnum, action| ModelWorkItem {
+        dbnum, action, db_type: "DESI".into(), source_end_sesno: 43,
+        target_refno: r(7).to_pdms_str(), noun: "EQUI".into(),
+    };
+    let retry = item(8000, ModelWorkAction::RegenRoot);
+    let removed = item(8000, ModelWorkAction::DeleteCleanup);
+    let other = item(7997, ModelWorkAction::RegenRoot);
+    for reverse in [true, false] {
+        let mut items = vec![
+            retry.clone(), removed.clone(), other.clone(), removed.clone(),
+            item(8000, ModelWorkAction::Transform),
+        ];
+        if reverse { items.reverse(); }
+        normalize_recovery_items(&mut items);
+        assert_eq!(items, vec![other.clone(), removed.clone()]);
+    }
+    let mut same_session = vec![retry.clone(), retry.clone()];
+    normalize_recovery_items(&mut same_session);
+    assert_eq!(same_session, [retry]);
+}
+
+#[test]
 fn the_startup_window_base_is_the_model_watermark() {
     assert_eq!(startup_window_base(None, 30), None, "从没盖过章：整库重排");
     assert_eq!(startup_window_base(Some(0), 30), None, "清零过：整库重排");
@@ -540,6 +563,21 @@ fn unchanged_window_carries_unsettled_generation_into_regen() {
     carry_unsettled_generation(&BTreeSet::new(), &roots, &mut untouched);
     assert!(untouched.regen.is_empty());
     assert_eq!(untouched.advance, vec![r(1), r(2), r(3), r(4), r(6)]);
+}
+
+#[test]
+fn old_unsettled_roots_are_cleaned_once_and_only_surviving_roots_are_retried() {
+    let roots = [1, 8].map(|id| root(id, "BRAN", GenerationRootKind::DeliveryUnit));
+    let old = [persisted(1, "BRAN"), persisted(2, "BRAN")];
+    let mut plan = plan_window_roots(&roots, &old, &impact(&[]));
+    let unsettled = [1, 2, 7].into_iter().map(r).collect();
+    for _ in 0..2 {
+        carry_unsettled_generation(&unsettled, &roots, &mut plan);
+    }
+    assert_eq!(plan.delete.iter().map(|item| item.refno).collect::<Vec<_>>(), vec![r(2), r(7)]);
+    assert_eq!(plan.regen.iter().filter(|item| item.root == r(1)).count(), 1);
+    assert!(plan.regen.iter().all(|item| item.root != r(2) && item.root != r(7)));
+    assert!(!plan.advance.contains(&r(1)));
 }
 
 #[test]
@@ -864,34 +902,34 @@ fn persisted_root_set_cache_round_trips_validates_shape_and_prunes() {
     ];
 
     for ses in [440_u32, 441, 442, 443, 444] {
-        save_persisted_root_set_in_dir(&cache_dir, dbnum, &db_file, ses, &unit_types, &index, &roots);
+        save_persisted_root_set_in_dir(&cache_dir, dbnum, &db_file, ses, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index), &roots);
     }
 
     // Pruned to 4 files (440 dropped, 441..=444 retained).
     assert!(!root_set_disk_path(&cache_dir, dbnum, 440).exists());
     assert!(root_set_disk_path(&cache_dir, dbnum, 444).exists());
 
-    let loaded = load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+    let loaded = load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index))
         .expect("must load matching persisted root set");
     assert_eq!(loaded.as_ref(), &roots);
 
     // Appending newer session bytes to the same file keeps historical session valid.
     std::fs::write(&db_file, b"seed-bytes-v1-plus-new-session").expect("append mock db");
     let loaded_after_append =
-        load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index)
+        load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index))
             .expect("append-only session growth must keep cached historical sesno");
     assert_eq!(loaded_after_append.as_ref(), &roots);
 
     // Mismatched unit_types, owners_len, locations digest, or shrunken file must miss fail-closed.
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &["EQUI".into()], &index).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &["EQUI".into()], &crate::model::root_set_cache::RootIndexKey::from(&index)).is_none());
     let mut wider = index.clone();
     wider.owners = Arc::new(BTreeMap::from([((1, 10), RefNo::new(16189, 0)), ((1, 11), RefNo::new(16189, 0))]));
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &wider).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&wider)).is_none());
     let mut rewritten = index.clone();
     rewritten.locations = Arc::new(BTreeMap::from([((1, 10), (99, 12))]));
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &rewritten).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&rewritten)).is_none());
     std::fs::write(&db_file, b"short").expect("truncate file");
-    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &index).is_none());
+    assert!(load_persisted_root_set_from_dir(&cache_dir, dbnum, &db_file, 443, &unit_types, &crate::model::root_set_cache::RootIndexKey::from(&index)).is_none());
 }
 
 /// （C2 / C8 / P4）的目标根时，`impact.touched.difference(&direct)` 会把它漏掉；`WindowRootSources::rigid_motion`
@@ -1304,13 +1342,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     );
     assert!(build.contains("out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;"), "名单原样搬进计划");
     assert_eq!(planner.matches(".unit_publish_cascade_target_roots =").count(), 1, "级联目标根的名单只在搬进计划时赋一次");
-    // 按去掉空白的文本钉（这一句怎么折行由 rustfmt 定）：先把名单上的根的基线摘掉，再到那一处构造提示。
-    let squeezed: String = hints.split_whitespace().collect();
-    let withhold = squeezed.find("unit_publish_base_sesno.filter(|_|").expect("级联目标根按「没有基线」算");
-    assert!(squeezed.contains("!cascade_target_roots.iter().any(|root|root==&unit.root_refno)"), "摘基线看的是计划带来的级联目标根名单");
-    let construct = squeezed
-        .find("unit_publish:unit_publish_base_sesno.map(|source_start_sesno|UnitPublishHint{").expect("构造提示的那一处");
-    assert!(withhold < construct, "摘基线在构造提示之前");
+    // 直接比较基线相同、只有级联名单不同的任务结果。
     let withheld = crate::runtime_exec::manual_update::collect_unit_tasks(
         std::slice::from_ref(&unit),
         &[],

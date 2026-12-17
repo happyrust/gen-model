@@ -45,7 +45,7 @@ const v = computed(() => {
       return {
         route: it.from + ' → ' + rec.to,
         note,
-        taskId,
+        loc: rec.to, taskId,
         steps: (rec.steps || []).map((st: Loose) => ({ cls: stepCls(st.state), label: String(st.label) })),
         percent: rec.inFlight && rec.percent != null ? Math.max(0, Math.min(100, rec.percent)) : null
       };
@@ -67,6 +67,6 @@ const v = computed(() => {
   <div class="ct-card-head"><h3 class="ct-card-title">正在同步</h3><button type="button" class="btn-sm" :class="{ active: v.onlyActive }" data-collab-act="live-filter" :aria-pressed="v.onlyActive ? 'true' : 'false'">只看进行中</button></div>
   <p v-if="!v.cards.length" class="empty-cell">{{ v.unknown ? '实况数据不完整' : v.onlyActive ? '当前没有正在同步的批次' : '最近没有同步记录' }}</p>
   <div v-else class="ct-sync-list">
-    <div v-for="(c, i) in v.cards" :key="i" class="ct-sync-item"><div class="ct-sync-head"><b>{{ c.label }}</b><CollabPill :tone="c.pill.tone" :text="c.pill.text" /></div><div class="card-note">{{ c.meta }}</div><div v-for="(rec, j) in c.recs" :key="j" class="ct-sync-rec"><div class="ct-sync-rec-top"><span class="cell-mono">{{ rec.route }}</span><span class="ct-sync-note">{{ rec.note }}<button v-if="rec.taskId" type="button" class="btn-link" data-collab-act="go-task" :data-task-id="rec.taskId">增量任务 →</button></span></div><div class="ct-steps"><span v-for="(st, k) in rec.steps" :key="k" :class="st.cls">{{ st.label }}</span></div><div v-if="rec.percent != null" class="ct-prog"><div class="ct-prog-fill" :style="{ width: rec.percent + '%' }"></div></div></div></div>
+    <div v-for="(c, i) in v.cards" :key="i" class="ct-sync-item"><div class="ct-sync-head"><b>{{ c.label }}</b><CollabPill :tone="c.pill.tone" :text="c.pill.text" /></div><div class="card-note">{{ c.meta }}</div><div v-for="(rec, j) in c.recs" :key="j" class="ct-sync-rec"><div class="ct-sync-rec-top"><span class="cell-mono">{{ rec.route }}</span><span class="ct-sync-note">{{ rec.note }}<button v-if="rec.taskId" type="button" class="btn-link" data-collab-act="go-task" :data-task-id="rec.taskId" :data-loc="rec.loc">增量任务 →</button></span></div><div class="ct-steps"><span v-for="(st, k) in rec.steps" :key="k" :class="st.cls">{{ st.label }}</span></div><div v-if="rec.percent != null" class="ct-prog"><div class="ct-prog-fill" :style="{ width: rec.percent + '%' }"></div></div></div></div>
   </div>
 </template>

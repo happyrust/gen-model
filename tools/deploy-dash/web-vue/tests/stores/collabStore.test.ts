@@ -7,7 +7,7 @@ import path from 'node:path';
 import { createPinia, setActivePinia } from 'pinia';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { liveEvents, liveMerge } from '../../src/domain/collabLive.js';
-import { collabExecStep, collabMemberKey, collabRetryPlan, planSteps } from '../../src/domain/collabPlan.js';
+import { collabMemberKey, collabRetryPlan, planSteps } from '../../src/domain/collabPlan.js';
 import { useCollabStore, type CollabDom, type CollabOpForm } from '../../src/stores/collabStore';
 import { COLLAB_VIEW_KEY } from '../../src/stores/storageKeys';
 import { useUiStore } from '../../src/stores/uiStore';
@@ -40,6 +40,12 @@ interface Seen { who: string; method: string; path: string; body: string }
 let seen: Seen[] = [];
 /** 两个站点是不是已经在组里 */
 let grouped = false;
+let currentGroups = new Map<string, typeof GROUP | null>();
+const operation = (x: Seen) => x.path.endsWith('/management') ? JSON.parse(x.body) : {};
+const actionOf = (x: Seen) => operation(x).action;
+const applied = (who: string) => seen.filter(x => x.who === who && operation(x).phase === 'apply');
+const actions = (who: string) => applied(who).map(x => actionOf(x) || 'broker.' + operation(x).kind);
+const runStatus = { active: true, pending_activation: false, running_generation: 'new', config_generation: 'new' };
 /** 个别用例改某个请求的答复；返回 undefined 就按缺省的答，抛错就是服务器报错 */
 let override: (s: Seen) => unknown = () => undefined;
 
@@ -48,19 +54,30 @@ function answer(s: Seen): unknown {
   const local = s.who === '本机';
   const p = s.path;
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
+  if (p.endsWith('/management')) {
+    const { phase, action, plan, group_id, port, kind } = operation(s);
+    if (p === '/v1/broker/management') return { verified: true, username: 'collab-' + group_id, running: true, desired: 'running', reloaded: true, removed: kind === 'dissolve', port };
+    if (phase === 'prepare') return { prepared: true, completed: [], generation: currentGroups.has(s.who) || grouped ? 'new' : null };
+    if (phase === 'verify') return { verified: true };
+    if (phase === 'release') return { reserved: false };
+    if (action === 'group' || action === 'delete-group') currentGroups.set(s.who, action === 'group' ? plan.target : null);
+    return { completed: plan.actions.slice(0, plan.actions.indexOf(action) + 1), saved: true,
+      config: { generation: 'new' }, status: runStatus, activated_at: GROUP.updated_at };
+  }
+  const current = currentGroups.has(s.who) ? currentGroups.get(s.who) : grouped ? GROUP : null;
   if (s.method === 'GET') {
-    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1'] };
-    if (p.startsWith('/v1/broker/status')) return { installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
+    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'collab.management.v1', 'broker.v1'] : ['collab.v1', 'collab.management.v1', 'collab.activity.v1'] };
+    if (p.startsWith('/v1/broker/status')) return { write_guard: { protocol: 1, version: 'original' }, port: 1883, accounts: [{ group_id: 'scb', username: 'collab-scb' }], installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
     if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
     if (p === pre + '/collab/status') {
       return {
-        location: local ? 'site-a' : 'site-b', configured: grouped, active: grouped, intent: grouped ? 'active' : 'never',
+        location: current?.members.find(m => m.site === (local ? SITE_A : SITE_B).name)?.location || (local ? 'site-a' : 'site-b'), configured: !!current, ...runStatus, intent: grouped ? 'active' : 'never',
         publisher: { state: 'connected' }, subscriber: { state: 'connected' }
       };
     }
-    if (p === pre + '/collab/config') return grouped ? { config: { group_id: 'scb' } } : {};
-    if (p === pre + '/collab/group') return grouped ? { group: GROUP } : {};
-    if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
+    if (p === pre + '/collab/config') return { backend_project_code: 'SCB', write_guard: { protocol: 1, project_code: 'SCB' }, config: grouped ? { group_id: 'scb', detect_interval_secs: 15, manifest_interval_secs: 60, backup_keep: 7, inbox_max_attempts: 5 } : null };
+    if (p === pre + '/collab/group') return { group: current };
+    if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: (current?.members || GROUP.members).filter(m => m.site !== (local ? SITE_A : SITE_B).name).map(m => ({ location: m.location, lag: [], outcome: 'ok', stale: false })) };
     if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
     if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
     if (p === pre + '/collab/doctor') return { checks: [{ name: 'broker', status: 'ok' }], latency_ms: 12 };
@@ -113,6 +130,7 @@ function setup(prepare?: () => void) {
 beforeEach(() => {
   seen = [];
   grouped = false;
+  currentGroups = new Map();
   override = () => undefined;
   vi.stubGlobal('fetch', async (url: string, o: RequestInit = {}) => {
     const m = /^https?:\/\/[^/]+/.exec(url);
@@ -275,18 +293,18 @@ describe('向导：选成员和中继 → 分库与地址 → 预检 → 下发 
     await c.onAct('deploy');
     await flush();
     expect(asked).toEqual(['下发并激活？']);
-    expect(writesOf('本机')).toEqual([
-      'PUT /v1/broker/accounts', 'POST /v1/broker/start',
-      'PUT /v1/collab/config', 'PUT /v1/collab/group', 'POST /v1/collab/test-broker', 'POST /v1/collab/activate'
-    ]);
-    expect(writesOf(OTHER)).toEqual([
-      'PUT /v1/sites/PLANT-B/collab/config', 'PUT /v1/sites/PLANT-B/collab/group', 'POST /v1/sites/PLANT-B/collab/test-broker', 'POST /v1/sites/PLANT-B/collab/activate'
-    ]);
+    expect(actions('本机')).toEqual(['broker.create', 'config', 'group', 'activate']);
+    expect(actions(OTHER)).toEqual(['config', 'group', 'activate']);
+    const calls = seen.filter(r => r.path.endsWith('/management'));
+    expect(calls.slice(0, 6).map(r => operation(r).phase)).toEqual(['prepare', 'prepare', 'verify', 'verify', 'verify', 'apply']);
+    expect(calls.slice(-2).map(r => operation(r).phase)).toEqual(['release', 'release']);
+    expect(new Set(calls.map(r => operation(r).operation_id)).size).toBe(1);
+    expect(seen.filter(r => r.path.endsWith('/test-broker'))).toHaveLength(2);
     expect(c.s.stage + '|' + c.s.result.ok + '|' + c.s.converge.ok).toBe('progress|true|true');
     expect(c.summaryText()).toBe('下发做完了');
     // 组定义写的是两个成员各自的 location 和库号，第一版
-    const doc = JSON.parse(seen.find((x) => x.who === '本机' && x.path === '/v1/collab/group')!.body);
-    expect(doc.group.rev + '|' + doc.group.members.map((m: { location_dbs: number[] }) => m.location_dbs.join(',')).join(' ')).toBe('1|7997 1112');
+    const doc = operation(seen.find(x => actionOf(x) === 'group')!).plan;
+    expect(doc.target.rev + '|' + doc.target.members.map((m: { location_dbs: number[] }) => m.location_dbs.join(',')).join(' ')).toBe('1|7997 1112');
   });
   it('共享密钥和 Broker 口令只在本页内存：下发以后两份浏览器存储和组定义里都没有，回列表就丢掉', async () => {
     const { c, ui } = setup();
@@ -298,12 +316,12 @@ describe('向导：选成员和中继 → 分库与地址 → 预检 → 下发 
     c.next();
     await flush();
     await c.confirmDeploy();
-    const pw: string = JSON.parse(seen.find((x) => x.path === '/v1/broker/accounts')!.body).password;
-    const shared: string = JSON.parse(seen.find((x) => x.method === 'PUT' && x.path === '/v1/collab/config')!.body).shared_secret;
+    const pw: string = operation(applied('本机')[0]).password;
+    const shared: string = operation(seen.find(x => actionOf(x) === 'config')!).input.shared_secret;
     expect(/^[0-9a-f]{48}$/.test(pw) && /^[0-9a-f]{64}$/.test(shared)).toBe(true);
     const dump = storageDump();
     expect(dump.includes(pw) || dump.includes(shared)).toBe(false);
-    const groups = seen.filter((x) => x.path.endsWith('/collab/group') && x.method === 'PUT').map((x) => x.body).join('\n');
+    const groups = seen.filter(x => x.path.endsWith('/collab/management')).map(x => JSON.stringify(operation(x).plan)).join('\n');
     expect(groups.includes(pw) || groups.includes(shared)).toBe(false);
     await c.onAct('back-list');
     expect(c.s.stage + '|' + c.hasSecrets() + '|' + c.s.draft).toBe('list|false|null');
@@ -565,7 +583,7 @@ describe('组上的操作和操作弹窗', () => {
     expect(c.s.opKind + '|' + c.s.op.heading + '|' + c.s.op.okLabel + '|' + c.s.op.okClass).toBe('dissolve|解散协同组 scb？|解散组|danger-solid');
     expect(c.s.op.dissolveSteps).toEqual([
       '2 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
-      'broker 甲：删除账号 collab-scb（broker 本身继续跑，其他组不受影响）',
+      '核对 甲 的账号归属，最后删除 collab-scb。仅剩此账号时中继将停止。',
       '保留：各站的台账和压缩包，再加入时接着用'
     ]);
     expect(c.opOkOn()).toBe(false);
@@ -577,8 +595,9 @@ describe('组上的操作和操作弹窗', () => {
     expect(c.opOkOn()).toBe(true);
     await c.opOk();
     expect(ui.isModalOpen('collab-op-modal')).toBe(false);
-    expect(writesOf('本机')).toEqual(['POST /v1/collab/stop', 'DELETE /v1/collab/config', 'DELETE /v1/collab/group', 'DELETE /v1/broker/accounts']);
-    expect(writesOf(OTHER)).toEqual(['POST /v1/sites/PLANT-B/collab/stop', 'DELETE /v1/sites/PLANT-B/collab/config', 'DELETE /v1/sites/PLANT-B/collab/group']);
+    expect(actions('本机')).toEqual(['stop', 'delete-config', 'delete-group', 'broker.dissolve']);
+    expect(operation(applied('本机')[0]).plan.confirm).toBe('scb');
+    expect(actions(OTHER)).toEqual(['stop', 'delete-config', 'delete-group']);
     expect(toasts).toContain('ok:组已解散');
     expect(c.s.stage + '|' + c.hasSecrets()).toBe('list|false');
   });
@@ -591,10 +610,10 @@ describe('组上的操作和操作弹窗', () => {
     expect(page.op.removeRotate + '|' + c.opOkOn()).toBe('true|true');
     await c.opOk();
     await flush();
-    expect(writesOf(OTHER)).toEqual(['POST /v1/sites/PLANT-B/collab/stop', 'DELETE /v1/sites/PLANT-B/collab/config', 'DELETE /v1/sites/PLANT-B/collab/group']);
-    expect(writesOf('本机')).toEqual(['PUT /v1/collab/group', 'PUT /v1/broker/accounts', 'PUT /v1/collab/config', 'POST /v1/collab/activate']);
-    const doc = JSON.parse(seen.find((x) => x.who === '本机' && x.path === '/v1/collab/group')!.body);
-    expect(doc.group.rev + '|' + doc.group.members.map((m: { location: string }) => m.location).join(',') + '|' + doc.expect_rev).toBe('3|site-a|2');
+    expect(actions(OTHER)).toEqual(['stop', 'delete-config', 'delete-group']);
+    expect(actions('本机')).toEqual(['group', 'broker.rotate', 'config', 'activate']);
+    const doc = operation(seen.find(x => actionOf(x) === 'group')!).plan;
+    expect(doc.target.rev + '|' + doc.target.members.map((m: { location: string }) => m.location).join(',') + '|' + doc.expected.group.rev).toBe('3|site-a|2');
     expect(toasts[0]).toBe('ok:已移出');
   });
   it('移出后轮换密钥绝不把新密钥发给刚移出的成员，也不读取向导残留的草稿计划', async () => {
@@ -616,17 +635,9 @@ describe('组上的操作和操作弹窗', () => {
     await c.onAct('remove', { member: KEY_B });
     await c.opOk();
     await flush();
-    expect(writesOf(OTHER)).toEqual([
-      'POST /v1/sites/PLANT-B/collab/stop',
-      'DELETE /v1/sites/PLANT-B/collab/config',
-      'DELETE /v1/sites/PLANT-B/collab/group',
-    ]);
-    expect(writesOf('本机')).toEqual([
-      'PUT /v1/collab/group',
-      'PUT /v1/broker/accounts',
-      'PUT /v1/collab/config',
-      'POST /v1/collab/activate',
-    ]);
+    expect(actions(OTHER)).toEqual(['stop', 'delete-config', 'delete-group']);
+    expect(actions('本机')).toEqual(['group', 'broker.rotate', 'config', 'activate']);
+    expect(operation(applied('本机')[0]).plan.target.members).toEqual([GROUP.members[0]]);
   });
   it('移出时不勾「移出后轮换」：移完弹一条常驻提示建议轮换，重读列表', async () => {
     const { c, toasts, page } = await toStatus();
@@ -635,7 +646,7 @@ describe('组上的操作和操作弹窗', () => {
     await c.opOk();
     await flush();
     expect(toasts.slice(0, 2)).toEqual(['ok:已移出', 'warn:建议轮换密钥。']);
-    expect(writesOf('本机')).toEqual(['PUT /v1/collab/group']);
+    expect(actions('本机')).toEqual(['group']);
     expect(readsOf('本机')).toContain('/v1/sites');
   });
   it('轮换：先弹窗说清楚要做什么，确定后重新生成密钥，写中继账号，再每个成员写配置并激活', async () => {
@@ -643,19 +654,20 @@ describe('组上的操作和操作弹窗', () => {
     await c.onAct('rotate');
     expect(ui.isModalOpen('collab-op-modal')).toBe(true);
     expect(c.s.op.heading + '|' + c.s.op.okLabel + '|' + c.s.op.okClass).toBe('轮换全组密钥？|开始轮换|primary');
-    expect(c.s.op.rotateSteps).toEqual(['重新生成共享密钥和 broker 口令（只在本页内存）', 'broker 甲：更新账号的口令并重启', '2 个成员逐个写新配置并重新激活']);
+    expect(c.s.op.rotateSteps).toEqual(['重新生成共享密钥和 broker 口令（只在本页内存）', 'broker 甲：更新账号的口令并重启', '复核全部站点后，向 2 个成员写入配置并核对运行代次']);
     expect(seen.length).toBe(0);
     await c.opOk();
     await flush();
-    expect(writesOf('本机')).toEqual(['PUT /v1/broker/accounts', 'PUT /v1/collab/config', 'POST /v1/collab/activate']);
-    expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/config', 'POST /v1/sites/PLANT-B/collab/activate']);
+    expect(actions('本机')).toEqual(['broker.rotate', 'config', 'activate']);
+    expect(operation(applied('本机')[1]).input).toMatchObject({ detect_interval_secs: 15, manifest_interval_secs: 60, backup_keep: 7, inbox_max_attempts: 5 });
+    expect(actions(OTHER)).toEqual(['config', 'activate']);
     expect(c.hasSecrets()).toBe(true);
-    expect(storageDump().includes(JSON.parse(seen.find((x) => x.path === '/v1/broker/accounts')!.body).password)).toBe(false);
+    expect(storageDump().includes(operation(applied('本机')[0]).password)).toBe(false);
   });
   it('轮换失败保留全部进度，单站重试只给失败站写配置和激活，不重写组定义', async () => {
     const { c } = await toStatus();
     override = req => {
-      if (req.who === OTHER && req.method === 'PUT' && req.path.endsWith('/config')) throw new Error('暂时无法写入');
+      if (req.who === OTHER && actionOf(req) === 'config') throw new Error('暂时无法写入');
     };
     await c.rotate(true);
     expect(c.s.draft._plan.members.map(collabMemberKey)).toEqual([KEY_A, KEY_B]);
@@ -664,15 +676,15 @@ describe('组上的操作和操作弹窗', () => {
     seen = [];
     c.retryFrom('retry-member', KEY_B);
     await flush();
-    expect(writesOf('本机')).toEqual([]);
-    expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/config', 'POST /v1/sites/PLANT-B/collab/activate']);
+    expect(actions('本机')).toEqual([]);
+    expect(actions(OTHER)).toEqual(['config', 'activate']);
     expect(c.s.result.ok).toBe(true);
     expect(c.s.result.activated_at[KEY_A]).toBeTruthy();
   });
   it('同时两台失败，单站重试后仍保留另一台的失败状态，全部成功才确认连接', async () => {
     const { c } = await toStatus();
     override = req => {
-      if (req.path.endsWith('/activate')) throw new Error('激活失败');
+      if (actionOf(req) === 'activate') throw new Error('激活失败');
     };
     await c.rotate(true);
     expect(c.s.result.ok).toBe(false);
@@ -683,8 +695,8 @@ describe('组上的操作和操作弹窗', () => {
     expect(c.s.result.ok).toBe(false);
     expect(c.s.result.members[KEY_B].failedOp).toBe('activate');
     expect(c.s.converge).toBeNull();
-    expect(writesOf('本机')).toEqual(['POST /v1/collab/activate']);
-    expect(writesOf(OTHER)).toEqual([]);
+    expect(actions('本机')).toEqual(['activate']);
+    expect(actions(OTHER)).toEqual([]);
     c.retryFrom('retry-member', KEY_B);
     await flush();
     expect(c.s.result.ok).toBe(true);
@@ -703,32 +715,45 @@ describe('组上的操作和操作弹窗', () => {
     expect(retryOps('add', KEY_B, false, 'group')).toEqual(['group', 'test-broker', 'activate']);
     expect(retryOps('rotate', KEY_B, false, 'activate')).toEqual(['activate']);
   });
-  it('重试组定义只跳过相同结果，在冲突、删除或解析失败时停止写入', async () => {
-    const member = { ...GROUP.members[1], origin: OTHER, groupRev: GROUP.rev - 1 };
-    const plan = { mode: 'retry', plannedRev: GROUP.rev, groupDoc: GROUP, members: [member] };
-    const step = { phase: 'member', op: 'group', member: KEY_B };
-    for (const actual of [
-      { group: { ...GROUP, members: GROUP.members.slice(1) } },
-      { group: { ...GROUP, rev: GROUP.rev + 1 } },
-      { group: { ...GROUP, group_id: 'other', rev: 1 } },
-      { group: { ...GROUP, project_code: 'other', rev: 1 } },
-      { group: { ...GROUP, rev: 0 } },
-      { group: null, parse_error: 'invalid' },
-      { group: null }
-    ]) {
-      const call = vi.fn(async () => actual);
-      await expect(collabExecStep(step, plan, {}, call)).rejects.toThrow(/组定义/);
-      expect(call).toHaveBeenCalledTimes(1);
-    }
-    const same = vi.fn(async () => ({ group: { ...GROUP, members: GROUP.members.slice().reverse() } }));
-    await collabExecStep(step, plan, {}, same);
-    expect(same).toHaveBeenCalledTimes(1);
-    const older = vi.fn(async () => ({ group: { ...GROUP, rev: 1 } }));
-    await collabExecStep(step, plan, {}, older);
-    expect(older).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'PUT', body: expect.objectContaining({ expect_rev: 1 }) }));
-    const create = vi.fn(async () => ({ group: null }));
-    await collabExecStep(step, { ...plan, members: [{ ...member, groupRev: null }] }, {}, create);
-    expect(create).toHaveBeenCalledTimes(2);
+  it('二次复核发现成员转组，任何站点都不执行写入，原确认计划保持不变', async () => {
+    const { c, page } = await toStatus();
+    c.opOpenDissolve();
+    page.op.dissolve = GROUP.group_id;
+    override = x => {
+      if (x.who === OTHER && operation(x).phase === 'verify') throw Object.assign(new Error('已转组'), { status: 409 });
+    };
+    await c.opOk();
+    expect(seen.some(x => operation(x).phase === 'apply')).toBe(false);
+    expect(seen.filter(x => operation(x).phase === 'release')).toHaveLength(2);
+    expect(c.s.stage).toBe('status');
+    expect(c.s.opResult.rows.map((r: { word: string }) => r.word)).toEqual(['未执行', '失败']);
+  });
+  it('未收到清理账号回执时保留操作结果，重试沿用原操作号并跳过已删除成员', async () => {
+    const { c, page } = await toStatus();
+    c.opOpenDissolve();
+    page.op.dissolve = GROUP.group_id;
+    override = x => {
+      if (x.path.endsWith('/broker/management') && operation(x).phase === 'apply') throw new Error('清理中断');
+    };
+    await c.opOk();
+    const id = operation(applied(OTHER)[0]).operation_id;
+    expect(c.s.opResult.rows.at(-1).message).toContain('清理中断');
+    seen = [];
+    override = x => operation(x).phase === 'prepare' ? { prepared: true, completed: operation(x).plan.actions } : undefined;
+    await c.onAct('op-retry-failed');
+    expect(actions('本机')).toEqual(['broker.dissolve']);
+    expect(actions(OTHER)).toEqual([]);
+    expect(operation(applied('本机')[0]).operation_id).toBe(id);
+    expect(c.s.stage).toBe('list');
+  });
+  it('中继未启动时不下发也不显示就绪', async () => {
+    const { c } = await toStatus();
+    override = x => x.path.endsWith('/broker/management') ? { verified: true, username: GROUP.broker.username, running: false, desired: 'stopped' } : undefined;
+    await c.rotate(true);
+    expect(actions('本机')).toEqual(['broker.rotate']);
+    expect(actions(OTHER)).toEqual([]);
+    expect(c.s.result.brokerReady).toBe(false);
+    expect(c.s.result.members[KEY_B].skipped).toBe(true);
   });
   it('只覆盖用户确认的旧版组定义，携带该站原始版本号', async () => {
     const { c, ui } = await toStatus();
@@ -739,9 +764,9 @@ describe('组上的操作和操作弹窗', () => {
     expect(writesOf(OTHER)).toEqual([]);
     ui.askConfirm = async o => !!o && typeof o === 'object' && !!o.body?.includes('site-b');
     await c.cover();
-    expect(writesOf('本机')).toEqual([]);
-    expect(writesOf(OTHER)).toEqual(['PUT /v1/sites/PLANT-B/collab/group']);
-    expect(JSON.parse(seen.find(req => req.method === 'PUT')!.body).expect_rev).toBe(1);
+    expect(actions('本机')).toEqual([]);
+    expect(actions(OTHER)).toEqual(['group']);
+    expect(operation(applied(OTHER)[0]).plan.expected.group.rev).toBe(1);
   });
   it('同版本内容冲突或找不到中继时禁止覆盖和改写组定义', async () => {
     const { c } = await toStatus();
@@ -764,15 +789,15 @@ describe('组上的操作和操作弹窗', () => {
     await c.onAct('stop');
     await flush();
     expect(asked).toEqual(['停止全组？']);
-    expect(writesOf('本机')).toEqual(['POST /v1/collab/stop']);
-    expect(writesOf(OTHER)).toEqual(['POST /v1/sites/PLANT-B/collab/stop']);
+    expect(actions('本机')).toEqual(['stop']);
+    expect(actions(OTHER)).toEqual(['stop']);
     expect(toasts).toContain('ok:停止已发给每个成员');
     expect(readsOf(OTHER)).toContain('/v1/sites/PLANT-B/collab/status');
     seen = [];
     await c.onAct('start');
     await flush();
     expect(asked.length).toBe(1);
-    expect(writesOf('本机').concat(writesOf(OTHER))).toEqual(['POST /v1/collab/activate', 'POST /v1/sites/PLANT-B/collab/activate']);
+    expect(actions('本机').concat(actions(OTHER))).toEqual(['activate', 'activate']);
     expect(toasts).toContain('ok:激活已发给每个成员');
   });
   it('重试死信：逐条放回队列；有的没做成只给一句总结（几条没能重试和原因）', async () => {

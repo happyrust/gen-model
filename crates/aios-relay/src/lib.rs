@@ -9,7 +9,11 @@ mod clock;
 mod config;
 mod conflicts;
 mod db_index;
+mod events;
+pub use events::{Event, EventPage, EventQuery};
 mod health;
+mod management;
+pub use management::{ManagementGuard, ManagementRequest};
 mod inbound;
 mod outbound;
 mod protocol;
@@ -152,6 +156,7 @@ struct RelayCore {
     probe_cache: ProbeCacheHandle,
     resume: Arc<ResumeTracker>,
     lifecycle_lock: Mutex<()>,
+    management_lease: Mutex<Option<(String, Instant)>>,
     runtime: Mutex<Option<RelayRuntime>>,
 }
 
@@ -173,6 +178,8 @@ struct RelayRuntime {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayError {
+    PreconditionRequired,
+    StaleManagement,
     InvalidConfig(FieldError),
     InvalidBody(String),
     SecretRequired,
@@ -211,6 +218,7 @@ pub struct RelayConfigView {
     pub backup_keep: usize,
     pub inbox_max_attempts: u32,
     pub updated_at: Option<String>,
+    pub generation: Option<uuid::Uuid>,
 }
 
 impl From<&RelayConfig> for RelayConfigView {
@@ -236,6 +244,7 @@ impl From<&RelayConfig> for RelayConfigView {
             backup_keep: config.backup_keep,
             inbox_max_attempts: config.inbox_max_attempts,
             updated_at: config.updated_at.clone(),
+            generation: config.generation,
         }
     }
 }
@@ -384,6 +393,9 @@ impl From<ResumeSnapshot> for ResumeStatusView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusSnapshot {
+    pub config_generation: Option<uuid::Uuid>,
+    pub running_generation: Option<uuid::Uuid>,
+    pub pending_activation: bool,
     pub configured: bool,
     pub active: bool,
     pub intent: &'static str,
@@ -492,6 +504,7 @@ impl Relay {
                 probe_cache: ProbeCacheHandle::default(),
                 resume,
                 lifecycle_lock: Mutex::new(()),
+                management_lease: Mutex::new(None),
                 runtime: Mutex::new(None),
             }),
         }
@@ -541,6 +554,10 @@ impl Relay {
 
     pub async fn put_config(&self, input: PutConfigInput) -> Result<PutConfigOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.save_checked(input).await
+    }
+
+    async fn save_checked(&self, input: PutConfigInput) -> Result<PutConfigOutcome, RelayError> {
         let previous = match load_config(&self.core.paths) {
             LoadedConfig::Ready(config) => Some(config),
             LoadedConfig::Missing | LoadedConfig::Invalid(_) => None,
@@ -553,6 +570,11 @@ impl Relay {
             input.shared_secret,
             previous.as_ref().map(|c| c.shared_secret.as_str()),
         )?;
+        let member = previous.as_ref().filter(|c| {
+            c.group_id == input.group_id
+                && c.project_code == input.project_code
+                && c.location.eq_ignore_ascii_case(&input.location)
+        });
         let mut candidate = RelayConfig {
             schema: 1,
             group_id: input.group_id,
@@ -565,12 +587,13 @@ impl Relay {
             broker_password: password,
             shared_secret,
             advertise_base: input.advertise_base,
-            manifest_interval_secs: input.manifest_interval_secs.unwrap_or(300),
-            detect_interval_secs: input.detect_interval_secs.unwrap_or(30),
-            require_signature: input.require_signature.unwrap_or(true),
-            readonly_copies: input.readonly_copies.unwrap_or(true),
-            backup_keep: input.backup_keep.unwrap_or(2) as usize,
-            inbox_max_attempts: input.inbox_max_attempts.unwrap_or(12),
+            manifest_interval_secs: input.manifest_interval_secs.or_else(|| member.map(|c| c.manifest_interval_secs)).unwrap_or(300),
+            detect_interval_secs: input.detect_interval_secs.or_else(|| member.map(|c| c.detect_interval_secs)).unwrap_or(30),
+            require_signature: input.require_signature.or_else(|| member.map(|c| c.require_signature)).unwrap_or(true),
+            readonly_copies: input.readonly_copies.or_else(|| member.map(|c| c.readonly_copies)).unwrap_or(true),
+            backup_keep: input.backup_keep.map(|n| n as usize).or_else(|| member.map(|c| c.backup_keep)).unwrap_or(2),
+            inbox_max_attempts: input.inbox_max_attempts.or_else(|| member.map(|c| c.inbox_max_attempts)).unwrap_or(12),
+            generation: previous.as_ref().and_then(|c| c.generation),
             updated_at: previous.as_ref().and_then(|c| c.updated_at.clone()),
         };
         if let Some(error) = config::validate(&candidate).into_iter().next() {
@@ -583,6 +606,7 @@ impl Relay {
         }
         let saved = !input.check_only;
         if saved {
+            candidate.generation = Some(uuid::Uuid::new_v4());
             candidate.updated_at = Some(self.core.clock.now_utc().to_rfc3339());
             config::write_relay_toml(&self.core.paths, &candidate).map_err(|(is_invalid, msg)| {
                 if is_invalid {
@@ -608,7 +632,7 @@ impl Relay {
         };
         let pending_activation = running_config
             .as_ref()
-            .is_some_and(|running| (saved || previous.is_some()) && !running.same_except_stamp(compared));
+            .is_some_and(|running| (saved || previous.is_some()) && running.as_ref() != compared);
         Ok(PutConfigOutcome {
             saved,
             active,
@@ -619,6 +643,10 @@ impl Relay {
 
     pub async fn delete_config(&self) -> Result<DeleteConfigOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.delete_checked().await
+    }
+
+    async fn delete_checked(&self) -> Result<DeleteConfigOutcome, RelayError> {
         if !self.core.paths.config.is_file() {
             return Err(RelayError::NotConfigured);
         }
@@ -632,6 +660,10 @@ impl Relay {
 
     pub async fn activate(&self) -> Result<ActivateOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.activate_checked().await
+    }
+
+    async fn activate_checked(&self) -> Result<ActivateOutcome, RelayError> {
         let config = match load_config(&self.core.paths) {
             LoadedConfig::Ready(config) => config,
             LoadedConfig::Missing => return Err(RelayError::NotConfigured),
@@ -837,6 +869,10 @@ impl Relay {
 
     pub async fn stop(&self) -> Result<StopOutcome, RelayError> {
         let _guard = self.lock_lifecycle().await;
+        self.stop_checked().await
+    }
+
+    async fn stop_checked(&self) -> Result<StopOutcome, RelayError> {
         self.stop_inner().await;
         let stopped_at = self.core.clock.now_utc();
         config::store_state_at(&self.core.paths.state, Intent::Stopped, stopped_at)
@@ -915,6 +951,9 @@ impl Relay {
         let resume_snap = self.core.resume.snapshot();
         let publish = self.core.manifest.publish_snapshot();
         StatusSnapshot {
+            config_generation: file_config.and_then(|c| c.generation),
+            running_generation: view.config.as_ref().and_then(|c| c.generation),
+            pending_activation: file_config != view.config.as_deref(),
             configured,
             active: view.active,
             intent,

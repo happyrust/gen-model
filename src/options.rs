@@ -2416,7 +2416,7 @@ pub const MODEL_REBUILD_ON_GENERATOR_CHANGE_ENV: &str = "AIOS_MODEL_REBUILD_ON_G
 /// 生成器变了就整库重排（`DbOption.toml` 的 `model_rebuild_on_generator_change`，**默认 true**，GitHub #73，
 /// 2026-10-27）。
 /// 开着时启动复核（`startup_reconcile`）与 `update/execute`（`generator_reconcile::reconcile_generator_now`）把水位行的
-/// 库级生成器落款（`dbnum_watermark.model_generator`，任务收尾随 `model_sesno` 同盖）与本进程的生成器指纹
+/// 库级生成器落款（`dbnum_watermark.model_generator`，整库建模成功后更新）与本进程的生成器指纹
 /// （`model::generator_identity`：e3d-model vendor 构建身份 + 本仓版本 + 画法规则标签）比：不一致（含旧行没有
 /// 落款）的 DESI 库各排一条 `ModelOnly` 起点 0——与 `POST /api/v1/dbnums/{dbnum}/model/rebuild` 同一条任务，由 worker
 /// 照常跑。关着时只在 `/health` 点名（`initialization.startup.reconcile.generator_stale_dbnums`、

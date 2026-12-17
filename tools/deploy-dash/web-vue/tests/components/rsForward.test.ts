@@ -49,6 +49,18 @@ afterEach(() => {
 });
 
 describe('rs-forward UI controls', () => {
+  it('人员来源和旧版服务的回退提示都显示布置平台', async () => {
+    const { pinia, rsForward } = setupStatus();
+    rsForward.source = 'puhua';
+    const w = mount(HeroStatusRow, { global: { plugins: [pinia] } });
+    const tip = () => w.get('.rs-forward-user-wrap').attributes('data-tip');
+    expect(tip()).toContain('来源：布置平台人员库');
+    rsForward.fallbackReason = '未连接\u666e\u534e人员库，已回退 PDMS 用户列表';
+    await nextTick();
+    expect(tip()).toContain('未连接布置平台人员库，已回退 PDMS 用户列表');
+    w.unmount();
+  });
+
   it('HeroStatusRow renders selectors when rs-server is enabled and rewrites #link-api href', async () => {
     const { pinia, rsForward } = setupStatus('ok', true);
     const w = mount(HeroStatusRow, { global: { plugins: [pinia] } });

@@ -667,7 +667,7 @@ v_password = "secret"
 surreal_ns = 1516
 project_name = "AvevaMarineSample"
 
-# ── 4. 普华平台、材料库与 MySQL 业务库（仅 rs-server 使用） ──
+# ── 4. 布置平台、材料库与 MySQL 业务库（仅 rs-server 使用） ──
 plat_url = ""
 
 # ── 5. 房间、增量监听与初始化（仅 aios-database 后端使用） ──
@@ -695,7 +695,7 @@ prepare_rs_server_files >/dev/null
 rs_cfg_txt=$(cat "$RS_CONFIG")
 contains 'rs-server 配置：监听端口写入 server_release_ip' 'server_release_ip = "127.0.0.1:29098"' "$rs_cfg_txt"
 contains 'rs-server 配置：写入后端地址 aios_database_url' 'aios_database_url = "http://127.0.0.1:28022"' "$rs_cfg_txt"
-contains 'rs-server 配置：写入普华与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入布置平台与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
 check 'rs-server 配置：剥离后端专属 [rvm_check] 节' 0 "$(grep -c '^\[rvm_check\]' "$RS_CONFIG" || true)"
 check 'rs-server 配置：剥离仅后端使用的分区键' 0 "$(grep -c '^model_overlay_max_roots' "$RS_CONFIG" || true)"
 contains 'rs-server 配置：保留兼容必填区' 'enable_log = false' "$rs_cfg_txt"
