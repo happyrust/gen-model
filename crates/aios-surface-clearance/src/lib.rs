@@ -3485,3 +3485,6 @@ mod tests {
         assert_eq!(hit.distance, 0.0);
     }
 }
+
+#[cfg(test)]
+mod placement_tests;
