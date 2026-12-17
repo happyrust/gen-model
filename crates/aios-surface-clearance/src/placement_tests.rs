@@ -192,3 +192,25 @@ async fn flat_instances_distinguish_omitted_and_invalid_local_transforms() {
         .await;
     assert_unavailable(f.measure().await, "world_trans_d", "fitting");
 }
+
+#[tokio::test]
+async fn tube_without_a_session_cannot_disappear_from_a_measured_branch() {
+    let f = Fixture::new().await;
+    f.update("UPDATE tubi_relate:source UNSET model_sesno;")
+        .await;
+    assert_unavailable(f.measure().await, "world_trans_d", "tubi_relate:source");
+}
+
+#[tokio::test]
+async fn owner_lookup_recovers_tubes_missing_ancestry_without_duplicating_them() {
+    let f = Fixture::new().await;
+    f.position_tube(184).await;
+    f.update("UPDATE tubi_relate:source UNSET anc;").await;
+    let result = f.measure().await.unwrap();
+    assert_eq!(result.source.leaf_count, 2);
+    assert_eq!(result.target.leaf_count, 1);
+    assert_eq!(result.result.unwrap().distance_mm, 184.0);
+    f.update("UPDATE tubi_relate:source UNSET world_trans_d;")
+        .await;
+    assert_unavailable(f.measure().await, "world_trans_d", "tubi_relate:source");
+}
