@@ -142,6 +142,7 @@ fn mem_env(db: &surrealdb::Surreal<surrealdb::engine::any::Any>, data_face: crat
         std::sync::OnceLock::new();
     TaskEnv {
         db,
+        verification_scope: None,
         store_mode: crate::options::StoreMode::Mem,
         data_face,
         persist: PersistTarget::new(db, PersistMedium::Mem),

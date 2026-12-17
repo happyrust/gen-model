@@ -26,6 +26,8 @@ use crate::audit::{self, AuditEntry, AuditLog};
 use crate::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, EventStream, SiteSeed};
 use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
+#[path = "increment_verifications.rs"]
+mod increment_verifications;
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
 use crate::state::{self, Extras, Snap};
@@ -250,6 +252,7 @@ pub(crate) struct Site {
     watchdog: Mutex<Watchdog>,
     /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
     watchdog_save: tokio::sync::Mutex<()>,
+    verification_mock: Mutex<increment_verifications::Mock>,
     /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
@@ -285,6 +288,7 @@ impl Site {
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
+            verification_mock: Mutex::new(Default::default()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
             migrations: Default::default(),
@@ -1718,6 +1722,10 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         return Some(allow);
     }
     Some(match segs {
+        ["v1", "increment-verifications", "settings"] => "GET, PUT",
+        ["v1", "increment-verifications"] | ["v1", "increment-verifications", _]
+        | ["v1", "increment-verifications", _, "report" | "samples"] => "GET",
+        ["v1", "increment-verifications", _, "retry"] => "POST",
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
@@ -1823,6 +1831,9 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
         ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
+        ("GET" | "POST" | "PUT", ["v1", "increment-verifications", tail @ ..]) => {
+            increment_verifications::handle(sh, site, &req, tail).await
+        }
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -3030,6 +3041,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        "increment_verifications",
         // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
         proto::CAP_RULE_CHECK,
         "config",

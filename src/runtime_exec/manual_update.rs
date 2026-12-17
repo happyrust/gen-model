@@ -3417,6 +3417,10 @@ impl<'a> ManualUpdateService<'a> {
                     fill_batch_session_times(&mut batch, project, &cand.path, merged);
                 }
                 batch.set_change_counts(&success.range_eles);
+                if let Some(scope) = env.verification_scope {
+                    let mut scope = scope.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    scope.record_window(&success.range_eles, &success.model_plan);
+                }
                 // 凭证前移的账只在成功路径上有（ADR-079：逐根凭证行退役，只剩这一格
                 // 回执）。规划器没给名单也没退化原因时是 `None`，回执上整格不出现。
                 batch.credential_advance = success.credential_advance.clone();

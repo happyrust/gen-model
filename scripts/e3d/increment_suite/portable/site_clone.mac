@@ -1,0 +1,36 @@
+ALPHA LOG "{{LOG_PATH}}" OVER
+VAR !project PROJECT CODE
+VAR !mdb MDB
+IF (!project EQ '{{SC_PROJECT}}' AND !mdb EQ '{{MDB_NAME}}') THEN
+  !src = object DBREF('={{SC_SOURCE}}')
+  !dest = object DBREF('={{WORLD_REFNO}}')
+  VAR !hits COLLECT ALL SITE WITH (NAME EQ '{{RUN_PREFIX}}')
+  IF (!src.TYPE EQ 'SITE' AND !src.OWNER.REFNO.STRING() EQ '={{SC_OWNER}}' AND !hits.SIZE() EQ 0) THEN
+    IF (!dest.TYPE EQ 'WORL' AND !dest.DBWRITE AND !dest.REFNO.STRING() EQ '={{WORLD_REFNO}}') THEN
+      !!CE = !dest
+      IF (!!CE.REFNO.STRING() EQ '={{WORLD_REFNO}}') THEN
+        NEW SITE {{RUN_PREFIX}}
+        IF (!!CE.TYPE EQ 'SITE' AND !!CE.NAME EQ '{{RUN_PREFIX}}' AND !!CE.OWNER EQ !dest) THEN
+          !created = !!CE
+          !copied = TRUE
+          COPY ={{SC_SOURCE}}
+          HANDLE ANY
+            !copied = FALSE
+          ENDHANDLE
+          VAR !children COLLECT ALL FOR CE
+          !!CE = !src
+          VAR !original COLLECT ALL FOR CE
+          !!CE = !created
+          IF (!copied AND !children.SIZE() EQ !original.SIZE() AND !!CE EQ !created AND !!CE.OWNER EQ !dest AND !!CE.NAME EQ '{{RUN_PREFIX}}' AND !!CE NEQ !src) THEN
+            $P ISC-NEW-SITE
+            Q REF
+            Q NAME
+            SAVEWORK 'SITE copy for increment verification'
+            $P ISC-COPY-DONE
+          ENDIF
+        ENDIF
+      ENDIF
+    ENDIF
+  ENDIF
+ENDIF
+ALPHA LOG END

@@ -148,7 +148,7 @@ fn tube_identity(seen: &mut TubeSeen, inst: &GeomInstQuery, meta: TubeColumns) -
 /// `24381/101405` 14.2 MB 都失败，7.4 MB 的 `23711/1` 正常）。5000 条一页实测 0.65 s / 2.11 MB。
 pub(super) const DURABLE_READ_CHUNK: usize = 5000;
 
-pub(super) async fn durable_model_records_of_root(
+pub(crate) async fn durable_model_records_of_root(
     db: &Surreal<Any>,
     root: RefnoEnum,
 ) -> anyhow::Result<Vec<ModelRecord>> {
@@ -826,7 +826,7 @@ pub(crate) async fn durable_tube_rows_of_branches(
     Ok(rows)
 }
 
-fn projection_record_to_query(record: ProjectedGeometry, root: e3d_io::refno::RefNo) -> GeomInstQuery {
+pub(crate) fn projection_record_to_query(record: ProjectedGeometry, root: e3d_io::refno::RefNo) -> GeomInstQuery {
     use crate::model::types::persisted_transform;
     // Durable inst_relate encodes every non-tube Baked projection with a
     // booled_id; canonical rows and tubi_relate rows do not have one.

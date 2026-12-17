@@ -10,6 +10,7 @@ $script:PortableAllowedPhases = @(
 )
 
 $script:PortableAllowedPlaceholders = @(
+    'SC_SOURCE', 'SC_OWNER', 'SC_COPY', 'SC_MEMBER', 'SC_PARENT', 'SC_PROJECT', 'SC_EXTRA',
     'LOG_PATH', 'WORLD_REFNO', 'WORLD_REFNO_2', 'RUN_PREFIX', 'RUN_PREFIX_LOWER', 'RUN_PREFIX_STEM', 'SITE_ORIGIN',
     'DB_TEAM', 'DB_NAME', 'DB_NO', 'DB_TEAM_2', 'DB_NAME_2', 'DB_NO_2', 'MDB_NAME', 'TARGET_DB', 'TARGET_DB_2'
 )

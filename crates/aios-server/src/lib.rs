@@ -39,6 +39,7 @@ pub mod review;
 /// 客户端不再自己拼 `room_relate` 图查询。
 pub(crate) mod room_membership_api;
 mod rvm_check;
+mod increment_verifications;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
@@ -637,6 +638,7 @@ async fn serve_with_ready(
     ));
 
     let app = Router::new()
+        .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
         .route("/api/v1/update/preview", post(handlers::update_preview))
         .route("/api/v1/update/execute", post(handlers::update_execute))

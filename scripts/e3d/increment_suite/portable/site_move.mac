@@ -1,0 +1,32 @@
+ALPHA LOG "{{LOG_PATH}}" OVER
+VAR !project PROJECT CODE
+VAR !mdb MDB
+IF (!project EQ '{{SC_PROJECT}}' AND !mdb EQ '{{MDB_NAME}}') THEN
+  !site = object DBREF('={{SC_COPY}}')
+  IF (!site.TYPE EQ 'SITE' AND !site.NAME EQ '{{RUN_PREFIX}}' AND !site.DBWRITE) THEN
+    IF (!site.OWNER.REFNO.STRING() EQ '={{WORLD_REFNO}}' AND !site.REFNO.STRING() NEQ '={{SC_SOURCE}}') THEN
+      !!CE = !site
+      VAR !members COLLECT ALL EQUI FOR CE
+      DO !member VALUES !members
+        !item = !member.dbref()
+        IF (!item.REFNO.STRING() EQ '={{SC_MEMBER}}' AND !item.OWNER.REFNO.STRING() EQ '={{SC_PARENT}}') THEN
+          IF (!item.TYPE EQ 'EQUI' AND !item.DBWRITE AND NOT !item.LOCK) THEN
+            !!CE = !item
+            IF (!!CE EQ !item) THEN
+              $P ISC-BEFORE
+              Q REF
+              Q POS WRT /*
+              BY U 500mm WRT /*
+              $P ISC-AFTER
+              Q REF
+              Q POS WRT /*
+              SAVEWORK 'Move copied equipment up 500mm'
+              $P ISC-MOVE-DONE
+            ENDIF
+          ENDIF
+        ENDIF
+      ENDDO
+    ENDIF
+  ENDIF
+ENDIF
+ALPHA LOG END

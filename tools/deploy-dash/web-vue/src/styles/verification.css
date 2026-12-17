@@ -1,0 +1,21 @@
+/* 增量校核 */
+.iv{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.iv .card-head,.iv .card-head-left,.iv-tools,.iv-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.iv-tools,.iv-meta{padding:10px 16px}
+.iv-tools label{display:flex;align-items:center;gap:8px;font-size:13px}
+.iv-tools input,.iv-tools select{height:30px;font-size:12px;max-width:180px}
+.iv-tools input[type=number]{width:100px}
+.iv-tools input:not([type]){width:128px}
+.iv-tools label input:not([type]){width:180px}
+.iv-notice{margin:4px 16px 12px;padding:9px 12px;border-radius:var(--radius);color:var(--warn-ink);background:var(--warn-bg);font-size:13px;overflow-wrap:anywhere}
+.iv-error{margin:0;color:var(--bad-ink);background:var(--bad-bg)}
+.iv-meta{background:var(--soft);color:var(--ink2);font-size:12px;gap:6px 18px;overflow-wrap:anywhere}
+.iv-batches td,.iv-batches th{white-space:nowrap;font-variant-numeric:tabular-nums}
+.iv .chip.ok{color:var(--ok-ink);background:var(--ok-bg)}
+.iv .chip.bad{color:var(--bad-ink);background:var(--bad-bg)}
+.iv .chip.warn{color:var(--warn-ink);background:var(--warn-bg)}
+.iv-detail td{min-width:106px;max-width:265px;white-space:normal;overflow-wrap:anywhere;padding-block:9px}
+.iv-detail td:nth-child(n+3):nth-child(-n+5){font:12px/1.55 var(--mono);white-space:pre-wrap}
+.iv .table-scroll{max-height:46vh}
+.iv .card-note{overflow-wrap:anywhere}
+@media(max-width:720px){.iv-tools,.iv-meta{padding:10px}.iv-tools input,.iv-tools select{min-width:90px;flex:1}.iv .table-scroll{max-height:55vh}}

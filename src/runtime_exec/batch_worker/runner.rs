@@ -121,6 +121,7 @@ pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
 }
 
 pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
+    crate::increment_verification::Service::of(aios_core::get_db_option()).start();
     let increment = mgr.increment.clone();
     let registry = TaskRegistry::global();
     if let Err(error) = increment.restore_persisted_pause().await {

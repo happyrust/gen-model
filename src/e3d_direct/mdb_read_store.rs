@@ -417,7 +417,7 @@ impl MdbReadProvider {
     }
 }
 
-fn view_check_pool() -> &'static rayon::ThreadPool {
+pub(crate) fn view_check_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let threads = std::env::var("AIOS_REMOTE_IO_PERMITS")

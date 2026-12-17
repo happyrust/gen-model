@@ -324,6 +324,9 @@ pub fn worker_liveness() -> (bool, Option<i64>) {
 #[derive(Clone, Copy)]
 pub(crate) struct TaskEnv<'a> {
     pub(crate) db: &'a Surreal<Any>,
+    /// Only populated for admitted DESI tasks. The planner records its unabridged
+    /// work list here before execution can drop failed, deleted or deferred units.
+    pub(crate) verification_scope: Option<&'a std::sync::Mutex<crate::increment_verification::Scope>>,
     pub(crate) store_mode: crate::options::StoreMode,
     pub(crate) data_face: crate::options::DataFace,
     pub(crate) persist: crate::model::db_adapter::PersistTarget<'a>,
@@ -335,6 +338,7 @@ impl TaskEnv<'static> {
     pub(crate) fn process() -> Self {
         Self {
             db: &aios_core::SUL_DB,
+            verification_scope: None,
             store_mode: crate::options::store_mode(),
             data_face: crate::options::data_face(),
             persist: crate::model::db_adapter::PersistTarget::process(),

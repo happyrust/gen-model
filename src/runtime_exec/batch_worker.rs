@@ -30,6 +30,7 @@ use crate::runtime_exec::manual_update::{
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
+use crate::runtime_exec::task_end::commit_batch_end_on as commit_task_end_on;
 
 mod completion;
 use completion::TaskCompletion;
@@ -130,8 +131,16 @@ pub(crate) async fn execute_frozen_batch(
     // ── 开工写点（ADR-072 D1，计划 §4.2-1）：冻结点之后、第一笔写库之前 ──────────────
     // 一律改成 Reinitialize，并由普通整库重建路径在破坏性边界清库。这里覆盖成本次标记，
     let (write_intent, write_start_sesno) = write_marker_window(job);
-    // 持到函数返回：写入标记、执行体、durable 栅栏、收尾那一笔都要在它里面。
+    // 覆盖写入标记、执行体、durable 栅栏、收尾和可选的提交证据固定。
     let _task_in_flight = lock_dbnum_task(job.dbnum).await;
+    let verification = crate::increment_verification::freeze(env, job, warnings).await;
+    let scope = verification
+        .as_ref()
+        .map(|_| std::sync::Mutex::new(Default::default()));
+    let env = TaskEnv {
+        verification_scope: scope.as_ref(),
+        ..env
+    };
     registry.set_stage(&job.task_id, "write_marker");
     if let Err(error) = aios_increment::write_state::mark_writing_on(
         env.db,
@@ -302,6 +311,7 @@ pub(crate) async fn execute_frozen_batch(
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
     // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
     let link = crate::sul_db_link::LinkHandle::process();
+    let mut verification_job = None;
     let completion = if stopped_on_link_loss {
         registry.set_stage(&job.task_id, "task_end");
         let why = result
@@ -326,7 +336,17 @@ pub(crate) async fn execute_frozen_batch(
             .or_else(|| (job.intent == BatchIntent::ApplyWindow && result.batch.is_none())
                 .then_some(file_latest_sesno));
         let task_link = &link;
-        completion::finish(
+        let outbox = verification.and_then(|mut frozen| {
+            if let Some(scope) = env.verification_scope {
+                let mut scope = scope
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                frozen.include(std::mem::take(&mut *scope));
+            }
+            frozen.outbox(job, frozen_source.as_ref(), committed_end_sesno, &result)
+        });
+        let mut first = true;
+        let finished = completion::finish(
             aios_increment::task_end::TaskEnd {
                 dbnum: job.dbnum,
                 target_sesno: file_latest_sesno,
@@ -337,16 +357,24 @@ pub(crate) async fn execute_frozen_batch(
             },
             &mut result.status,
             &mut result.warnings,
-            |end, step| async move {
-                crate::sul_db_link::on_link(
-                    task_link,
-                    &format!("dbnum={} {step}", end.dbnum),
-                    crate::runtime_exec::task_end::commit_task_end_on(env.db, &end),
-                )
-                .await
+            |end, step| {
+                // The marker-only fallback must never publish a verification ticket.
+                let publish = outbox.as_ref().filter(|_| std::mem::take(&mut first));
+                async move {
+                    crate::sul_db_link::on_link(
+                        task_link,
+                        &format!("dbnum={} {step}", end.dbnum),
+                        commit_task_end_on(env.db, &end, publish),
+                    )
+                    .await
+                }
             },
         )
-        .await
+        .await;
+        if finished == TaskCompletion::Committed {
+            verification_job = outbox;
+        }
+        finished
     } else {
         // 初始化已在双写道汇合处提交水位和标记（ADR-077）。
         TaskCompletion::Committed
@@ -391,7 +419,11 @@ pub(crate) async fn execute_frozen_batch(
     for line in batch_warning_lines(job.dbnum, &result.warnings) {
         println!("{line}");
     }
-    drop(_task_in_flight);
+    if let Some(ticket) = verification_job {
+        crate::increment_verification::capture_committed(env.db.clone(), ticket, _task_in_flight);
+    } else {
+        drop(_task_in_flight);
+    }
     if let Some(consumed_generation) = result.consumed_handoff_generation
         && completion.can_clear_handoff()
         && flush.as_ref().is_some_and(|f| f.all_acked())
@@ -1428,6 +1460,12 @@ pub(crate) async fn execute_model_only_body(
             };
         }
     };
+    if let Some(scope) = env.verification_scope {
+        scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_work(&planned.work_items, &planned.cross_db_elements);
+    }
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
             crate::model::cross_db_handoff::hand_off(

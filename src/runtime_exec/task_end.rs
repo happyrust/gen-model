@@ -25,15 +25,40 @@ pub(crate) async fn commit_task_end_on(
     db: &Surreal<Any>,
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
+    commit_batch_end_on(db, end, None).await
+}
+
+pub(crate) async fn commit_batch_end_on(
+    db: &Surreal<Any>,
+    end: &TaskEnd,
+    verification: Option<&aios_increment::task_end::VerificationOutbox>,
+) -> anyhow::Result<TaskEndReceipt> {
     let token = active_source_token(end);
-    let receipt = aios_increment::task_end::commit_task_end_on(
-        db,
-        end,
-        crate::model::generator_identity::generator_fingerprint(),
-        crate::options::data_tx_limits().max_bytes,
-        token.as_deref(),
-    )
-    .await?;
+    let generator = crate::model::generator_identity::generator_fingerprint();
+    let limit = crate::options::data_tx_limits().max_bytes;
+    let receipt = match verification {
+        Some(job) => {
+            aios_increment::task_end::commit_with_verification_on(
+                db,
+                end,
+                generator,
+                limit,
+                token.as_deref(),
+                job,
+            )
+            .await?
+        }
+        None => {
+            aios_increment::task_end::commit_task_end_on(
+                db,
+                end,
+                generator,
+                limit,
+                token.as_deref(),
+            )
+            .await?
+        }
+    };
 
     dbnum_state::invalidate_mirrored_on(db, end.dbnum);
 

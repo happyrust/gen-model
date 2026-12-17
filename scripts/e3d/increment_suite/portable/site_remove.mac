@@ -1,0 +1,30 @@
+ALPHA LOG "{{LOG_PATH}}" OVER
+VAR !project PROJECT CODE
+VAR !mdb MDB
+IF (!project EQ '{{SC_PROJECT}}' AND !mdb EQ '{{MDB_NAME}}') THEN
+  !site = object DBREF('={{SC_COPY}}')
+  IF (!site.TYPE EQ 'SITE' AND !site.NAME EQ '{{RUN_PREFIX}}' AND !site.DBWRITE) THEN
+    IF (!site.OWNER.REFNO.STRING() EQ '={{WORLD_REFNO}}' AND !site.REFNO.STRING() NEQ '={{SC_SOURCE}}') THEN
+      !!CE = !site
+      VAR !members COLLECT ALL BOX FOR CE
+      DO !member VALUES !members
+        !item = !member.dbref()
+        IF (!item.REFNO.STRING() EQ '={{SC_MEMBER}}' AND !item.OWNER.REFNO.STRING() EQ '={{SC_PARENT}}') THEN
+          IF (!item.TYPE EQ 'BOX' AND !item.DBWRITE AND NOT !item.LOCK) THEN
+            !!CE = !item
+            IF (!!CE EQ !item) THEN
+              $P ISC-BEFORE
+              Q REF
+              IF (!!CE.NAME EQ '{{RUN_PREFIX}}-NEW' AND !!CE.OWNER.TYPE EQ 'EQUI') THEN
+                DELETE BOX
+                SAVEWORK 'Remove verification BOX in copied SITE'
+                $P ISC-REMOVE-DONE
+              ENDIF
+            ENDIF
+          ENDIF
+        ENDIF
+      ENDDO
+    ENDIF
+  ENDIF
+ENDIF
+ALPHA LOG END
