@@ -19,6 +19,7 @@ DEFINE INDEX IF NOT EXISTS idx_rule_check_runs_created_at ON TABLE rule_check_ru
 DEFINE INDEX IF NOT EXISTS idx_rule_check_runs_status ON TABLE rule_check_runs FIELDS status;
 
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_id ON TABLE rule_check_findings FIELDS run_id;
+DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_seq ON TABLE rule_check_findings FIELDS run_id, seq;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_rule ON TABLE rule_check_findings FIELDS run_id, rule_id;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_run_engine ON TABLE rule_check_findings FIELDS run_id, engine;
 DEFINE INDEX IF NOT EXISTS idx_rule_check_findings_fingerprint ON TABLE rule_check_findings FIELDS fingerprint;
