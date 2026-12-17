@@ -49,7 +49,7 @@ Advance `sync_commit` only after the Rust checker and both protocol models have 
 
 ## Scope, Bounds & Exclusions
 
-- **Rust BMC bounds**: 2 representative databases (`8191` `SYST`/`Meta`, `7997` `DESI`/`Design`), `epoch_id <= 2`, `sesno` in `{1, 2}`, BFS depths 5–7 with per-test state caps (1,500–3,000 distinct canonical states).
+- **Rust BMC bounds**: 2 representative databases (`8191` `SYST`/`Meta`, `7997` `DESI`/`Design`), `epoch_id <= 2`, `sesno` in `{1, 2}`, BFS depth limits 5–8 with per-test state caps (1,500–5,000 distinct canonical states).
 - The phase model bounds `MaxEpoch` to 2, with one Meta unit and one Design unit. TLC explores 94 states and 270 steps.
 - Reinitialization preserves the explicit floor. The queue model uses one Design database, one fixed target and floors representing full, incremental and no explicit request. TLC explores 90 states and 482 steps. It checks dispatch eligibility and request retention. It makes no fairness or eventual completion guarantee.
 - The two phases abstract away the Catalogue phase. Watch filters, retry timers, the contents of explicit root and catalogue payloads, source files, async I/O and process restarts require other tests. Use the control-plane unit tests for payloads and the isolated increment replays for service behavior.

@@ -3305,48 +3305,29 @@ impl<'a> IncrementWatcher<'a> {
         poll_dirs: &[PathBuf],
         state: &mut HeaderProbeState,
     ) -> Vec<PathBuf> {
-        let (initialized, targets) = {
-            let reg = LAST_PROBE_CANDIDATES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                reg.initialized,
-                select_header_probe_targets(
-                    &self.increment,
-                    &reg.entries,
-                    poll_dirs,
-                    MAX_HEADER_PROBE_PATHS,
-                ),
-            )
-        };
-        let targets = if !initialized && !poll_dirs.is_empty() {
-            // 枚举失败就按空候选跳过这一轮探针：探针只影响「哪些文件先读头」，
+        let initialized = LAST_PROBE_CANDIDATES.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).initialized;
+        if !initialized && !poll_dirs.is_empty() {
             match collect_dir_sweep_facts(poll_dirs, "header-probe").await {
-                Ok(dir_facts) => {
-                    seed_probe_candidates_from_facts(&self.increment, &dir_facts);
-                    let reg = LAST_PROBE_CANDIDATES
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    select_header_probe_targets(
-                        &self.increment,
-                        &reg.entries,
-                        poll_dirs,
-                        MAX_HEADER_PROBE_PATHS,
-                    )
-                }
+                Ok(dir_facts) => seed_probe_candidates_from_facts(&self.increment, &dir_facts),
                 Err(error) => {
                     log::warn!("[header-probe] 目录枚举失败，本轮探针按空候选跳过: {error:#}");
-                    Vec::new()
+                    return Vec::new();
                 }
             }
-        } else {
-            targets
+        }
+        let targets = {
+            let reg = LAST_PROBE_CANDIDATES.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            select_header_probe_targets(state, &self.increment, &reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS)
         };
         if targets.is_empty() {
             return Vec::new();
         }
         let mut paths = Vec::with_capacity(targets.len());
+        let mut revisions = std::collections::HashMap::new();
         for (path, known_sesno, rev) in targets {
+            revisions.insert(path.clone(), rev);
             if let Some(sesno) = known_sesno {
                 state.sync_from_cached(&path, sesno, rev);
             }
@@ -3356,7 +3337,12 @@ impl<'a> IncrementWatcher<'a> {
             .await
             .into_iter()
             .collect();
-        state.apply_probe_results(results)
+        let reg = LAST_PROBE_CANDIDATES.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = results.into_iter().filter(|(path, _)| {
+            reg.entries.get(path).is_some_and(|candidate| revisions.get(path) == Some(&candidate.rev))
+        }).collect();
+        state.apply_probe_results(current)
     }
 
     /// 开始异步监控数据文件夹

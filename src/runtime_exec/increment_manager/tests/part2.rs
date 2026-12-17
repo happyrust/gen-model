@@ -1517,7 +1517,9 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
             rev: 1,
         },
     );
+    let mut state = super::super::HeaderProbeState::default();
     let picked = super::super::select_header_probe_targets(
+        &mut state,
         &increment,
         &candidates,
         &[hot_dir.clone()],
@@ -1542,8 +1544,62 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
         );
     }
     increment.set_watch_policy(Vec::new(), Origin::Config);
-    let capped = super::super::select_header_probe_targets(&increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
+    let capped = super::super::select_header_probe_targets(&mut state, &increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
     assert_eq!(capped.len(), super::super::MAX_HEADER_PROBE_PATHS);
+}
+
+#[test]
+fn probe_rotates_across_tiers_and_survives_failures_and_directory_changes() {
+    use crate::runtime_exec::increment_host::IncrementHost;
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = IncrementHost::for_tests();
+    let dirs = [PathBuf::from("/share/ams000")];
+    for count in [10usize, 32, 41, 100, 1000] {
+        let mut state = HeaderProbeState::default();
+        let mut candidates: BTreeMap<_, _> = (0..count).map(|i| {
+            (dirs[0].join(format!("db{i}")), CachedProbeCandidate {
+                db_type: if i + 1 == count { "SYST" } else { "DESI" }.into(),
+                db_no: 7000 + i as u32, in_scope: true, sesno: Some(1), rev: 1,
+            })
+        }).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count.div_ceil(32) {
+            let batch = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+            assert_eq!(batch.len(), count.min(32));
+            assert_eq!(batch.iter().map(|r| &r.0).collect::<std::collections::HashSet<_>>().len(), batch.len());
+            for (path, _, rev) in batch {
+                seen.insert(path.clone());
+                state.sync_from_cached(&path, 1, rev);
+                state.apply_probe_results(vec![(path, Err("offline".into()))]);
+            }
+        }
+        assert_eq!(seen.len(), count);
+        // 从任意相位连续取多轮。每个库每两次被选中的间隔均受预算约束。
+        let mut last = BTreeMap::new();
+        let mut max_gap = 0;
+        for round in 0..(3 * count.div_ceil(32)) {
+            for (path, _, _) in select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32) {
+                if let Some(prev) = last.insert(path, round) {
+                    max_gap = max_gap.max(round - prev);
+                }
+            }
+        }
+        assert_eq!(last.len(), count);
+        assert_eq!(max_gap, count.div_ceil(32));
+        eprintln!("[header-probe] candidates={count} max_gap_rounds={max_gap}");
+        let old = dirs[0].join("db0");
+        let new = dirs[0].join("replaced");
+        let mut v = candidates.remove(&old).unwrap();
+        v.rev = 2;
+        candidates.insert(new.clone(), v);
+        let next = (0..count.div_ceil(32)).flat_map(|_| {
+            select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32)
+        }).collect::<Vec<_>>();
+        assert!(next.iter().any(|r| r.0 == new && r.2 == 2));
+        assert!(!state.last_sesnos.contains_key(&old));
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
 }
 
 #[tokio::test]
