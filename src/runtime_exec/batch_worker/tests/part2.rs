@@ -630,7 +630,7 @@ fn steady_state_batches_take_the_direct_path() {
     );
     let preflight = executor.find("desi_finalize_preflight_on(env.db)").expect("DESI 收口预检仍在执行入口");
     let body = executor
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用");
     assert!(preflight < body, "预检必须先于执行体: {executor}");
 }
 
@@ -1107,7 +1107,7 @@ fn issue16_preflight_and_stall_visibility_are_pinned() {
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let preflight_at = body.find("desi_finalize_preflight_on(").expect("DESI 批次执行前必须预检收口硬前置");
     let execute_at = body
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用必须存在");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用必须存在");
     assert!(preflight_at < execute_at, "预检必须先于执行体");
     let preflight_block = &body[preflight_at..execute_at];
     assert!(

@@ -842,7 +842,7 @@ fn the_session_budget_is_wired_into_execute_and_remainder_requeue() {
     );
     let executor = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let body_call = executor
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用");
     let tail = &executor[body_call..];
     let applied_only = tail.find(".filter(|batch| batch.status == BatchStatus::Applied)").expect("余量判定只看已应用的数据批次");
     let caught_up = tail.find("committed_end_sesno < file_latest_sesno").expect("提交后必须判断追平与否");
@@ -934,7 +934,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
     let recovery_intent = at("effective_job.verify_write_state(prior_marker.as_ref())");
     let mark = at("aios_increment::write_state::mark_writing_on(");
-    let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
+    let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
     assert!(!body.contains("rollback_if_writing") && !body.contains("rollback_to_watermark"), "执行体不得再走按会话局部回滚: {body}");

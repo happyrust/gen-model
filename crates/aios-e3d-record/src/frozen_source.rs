@@ -369,10 +369,29 @@ impl FrozenSource {
         Ok(())
     }
 
-    /// 冻结世代的整条会话链（旧 → 新），用来取窗口内的会话清单。
-    pub fn session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
+    /// 从同一视图读取描述符、会话链和冻结目标两页。后续追加不进入本批的裁决。
+    pub fn verified_session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
         self.verify_path_identity()?;
-        session_chain(&self.path)
+        let mut view = DbView::open(&self.path)?;
+        let header = DbFileHeader::from_parts(view.descriptor(), view.session(), self.opened_len);
+        anyhow::ensure!(header.dbnum == self.dbnum && header.db_type == self.db_type,
+            "冻结会话链的库号或类型已改变");
+        anyhow::ensure!(header.latest_sesno() >= self.target_sesno, "冻结目标会话已回退");
+        let mut pages = view.walk_sessions()?;
+        let target = pages.iter().find(|page| page.sesno == self.target_sesno)
+            .context("当前会话链缺少冻结目标")?;
+        let anchor = view_anchor(&mut view, target.page, target.index_root)?;
+        anyhow::ensure!(anchor == self.anchor, "冻结目标的 session/index anchor 已改变");
+        let metadata = File::open(&self.path)?.metadata()?;
+        anyhow::ensure!(StableFileId::from_metadata(&metadata)? == self.file_id
+            && metadata.len() >= self.opened_len, "读取会话链时冻结文件被替换或截断");
+        pages.reverse();
+        Ok(pages.iter().filter(|page| page.sesno <= self.target_sesno)
+            .map(SessionStamp::from_page).collect())
+    }
+
+    pub fn session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
+        self.verified_session_chain()
     }
 
     /// 模型输入文件的身份摘要（ADR-089 D2）：稳定文件 id + dbnum / 库类型 + 目标会话 + 该会话 session page /
@@ -465,6 +484,10 @@ fn target_anchor(path: &Path, target_sesno: u32) -> anyhow::Result<TargetAnchorV
         })?;
     let session_page = view.session().page;
     let index_root = view.session().index_root;
+    view_anchor(&mut view, session_page, index_root)
+}
+
+fn view_anchor(view: &mut DbView, session_page: PageId, index_root: PageId) -> anyhow::Result<TargetAnchorV1> {
     let session_bytes = view.pages_mut().get(session_page)?.to_vec();
     let index_bytes = view.pages_mut().get(index_root)?.to_vec();
     Ok(TargetAnchorV1 {
@@ -495,6 +518,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gen-model-frozen-source-{case}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn put_be(page: &mut [u8], offset: usize, value: u32) {
+        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    fn synthetic_db(dbnum: u32, sesno: u32) -> Vec<u8> {
+        const WORDS: u32 = 64;
+        const PAGE_BYTES: usize = WORDS as usize * 4;
+        let w0 = 0x3f40; // 测试夹具 DBNUM 8000 的首个 extent
+        let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+        put_be(&mut pages[0], 0x04, 2);
+        put_be(&mut pages[0], 0x08, dbnum);
+        put_be(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+        put_be(&mut pages[0], 0x28, 1);
+        put_be(&mut pages[0], 0x2C, 1);
+        put_be(&mut pages[0], 0x30, 1);
+        put_be(&mut pages[0], 0x34, WORDS);
+        put_be(&mut pages[0], 0x38, w0);
+        put_be(&mut pages[1], 0x00, 3);
+        put_be(&mut pages[1], 0x04, u32::MAX);
+        put_be(&mut pages[1], 0x0C, sesno);
+        put_be(&mut pages[1], 0x1C, 2);
+        put_be(&mut pages[1], 0x20, 1);
+        put_be(&mut pages[2], 0x00, 5);
+        put_be(&mut pages[3], 0x00, 7);
+        pages.concat()
+    }
+
+    #[test]
+    fn verified_chain_rejects_replacement_truncation_and_anchor_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ams8000_0001");
+        let bytes = synthetic_db(8000, 727);
+        fs::write(&path, &bytes).unwrap();
+        let source = FrozenSource::capture(&path).unwrap();
+        assert_eq!(source.verified_session_chain().unwrap().last().unwrap().sesno, 727);
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 256]).unwrap();
+        assert!(source.verified_session_chain().is_ok());
+        for offset in [256 + 230, 512 + 224] {
+            let mut changed = bytes.clone();
+            changed[offset] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            assert!(source.verified_session_chain().is_err(), "锚点漂移 offset={offset}");
+        }
+        fs::write(&path, &bytes[..768]).unwrap();
+        assert!(source.verified_session_chain().is_err());
+        fs::write(&path, synthetic_db(8000, 726)).unwrap();
+        assert!(source.verified_session_chain().is_err());
+        fs::rename(&path, temp.path().join("old")).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(source.verified_session_chain().is_err());
     }
 
     #[test]

@@ -346,6 +346,15 @@ pub(crate) fn window_model_floor(
     }
 }
 
+/// 在开工标记之前固定清库依据。执行体不得按路径再取另一份会话链。
+pub(crate) struct DbnumPreflight {
+    obs: FileObservation,
+    verdict: dbnum_state::ScanVerdict,
+    recovery_floor: Option<i32>,
+    chain_sesnos: Vec<u32>,
+    wipe_reason: Option<String>,
+}
+
 /// 单库冻结批次执行输入请求。
 pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) env: TaskEnv<'a>,
@@ -354,7 +363,7 @@ pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) model_start_sesno: Option<i32>,
     pub(crate) previous_observed_sesno: i32,
     pub(crate) session_budget: Option<usize>,
-    pub(crate) reinit_cause: Option<aios_increment::ReinitCause>,
+    pub(crate) preflight: DbnumPreflight,
     pub(crate) progress: &'a Option<ManualUpdateProgress>,
 }
 
@@ -860,8 +869,12 @@ impl<'a> ManualUpdateService<'a> {
         let (mut count, root_count) = baseline_counts_on(env.db, dbnum).await?;
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
-            let wiped =
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
+            let frozen = crate::versioned_db::baseline_ingest::frozen_source_for(
+                file_path, dbnum, db_type, Some(u32::try_from(file_latest_sesno)?),
+            )?;
+            let wiped = crate::runtime_exec::fast_delete::wipe_frozen_dbnum_for_reinit_on(
+                env.db, dbnum, &frozen,
+            ).await?;
             println!(
                 "dbnum={dbnum} 清理未提交基线残留 PE={}，从水位 0 重新解析",
                 wiped.pe_rows
@@ -1959,8 +1972,9 @@ impl<'a> ManualUpdateService<'a> {
                         let base_sesno = pending_range.start().saturating_sub(1) as u32;
                         // MERGE CHANGES（INC-T04）：左端可能是被并掉、链上不再留存的会话。这样的库
                         // 执行时会判整库重建（`merged_watermark_wipe_reason`，审核 N1），不走增量窗口。
-                        let chain =
-                            aios_e3d_record::db_file_header::session_chain(&cand.path);
+                        let chain = aios_e3d_record::frozen_source::FrozenSource::capture_at(
+                            &cand.path, cand.file_latest_sesno as u32,
+                        ).and_then(|source| source.verified_session_chain());
                         match &chain {
                             Ok(chain) => {
                                 let sesnos: Vec<u32> =
@@ -2867,6 +2881,93 @@ impl<'a> ManualUpdateService<'a> {
         println!("dbnum={dbnum} 执行阶段: {line}");
     }
 
+    pub(crate) async fn preflight_one_dbnum(
+        env: TaskEnv<'_>,
+        project: &str,
+        cand: &FileCandidate,
+        reinit_cause: Option<aios_increment::ReinitCause>,
+    ) -> anyhow::Result<DbnumPreflight> {
+        let dbnum = cand.db_num;
+        Self::stage(dbnum, "identity_check", "复核文件身份与水位");
+        let obs = FileObservation {
+            dbnum,
+            project: project.to_string(),
+            db_type: cand.db_type.clone(),
+            file_name: cand.file_name.clone(),
+            file_path: cand.path.display().to_string(),
+            file_size: cand.file_size,
+            file_latest_sesno: cand.file_latest_sesno,
+            file_modified_at: cand.file_modified_at.clone(),
+        };
+        let verdict = dbnum_state::classify_scan_on(env.db, &obs).await?;
+        let applied = verdict.applied_sesno();
+        let recovery_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
+            applied,
+            verdict
+                .prior
+                .as_ref()
+                .map(|state| state.model_sesno)
+                .unwrap_or(0),
+        )
+        .map(|recovery| recovery.model_start_sesno);
+        let decision = reinit_wipe_decision(
+            reinit_cause, verdict.block_reason(),
+            verdict.anomaly.as_ref().is_some_and(FileAnomaly::requires_reinit),
+        );
+        if let ReinitWipeDecision::Skip(reason) = &decision {
+            anyhow::bail!("库身份复核未通过: {reason}");
+        }
+        let frozen = cand.frozen.clone().ok_or_else(|| anyhow::anyhow!("缺少冻结源"))?;
+        anyhow::ensure!(frozen.dbnum() as u32 == dbnum && frozen.db_type() == cand.db_type
+            && frozen.target_sesno() as i32 == cand.file_latest_sesno && frozen.matches_path(&cand.path),
+            "冻结源与候选库不匹配");
+        let started = std::time::Instant::now();
+        let chain_sesnos = crate::runtime_exec::increment_manager::remote_io(move || {
+            frozen.verified_session_chain()
+                .map(|chain| chain.into_iter().map(|stamp| stamp.sesno).collect::<Vec<_>>())
+        }).await?;
+        println!(
+            "[增量] dbnum={dbnum} 冻结会话链核验 target={} sessions={} elapsed_us={}",
+            cand.file_latest_sesno, chain_sesnos.len(), started.elapsed().as_micros(),
+        );
+        let wipe_reason = match decision {
+            ReinitWipeDecision::Proceed if applied == 0 && cand.file_latest_sesno > 0
+                && dbnum_has_any_pe_row_on(env.db, dbnum).await? =>
+            {
+                Some("清理未提交基线残留".to_owned())
+            }
+            ReinitWipeDecision::Wipe(reason) => Some(reason),
+            ReinitWipeDecision::Proceed => merged_watermark_wipe_reason(
+                &chain_sesnos, i64::from(applied), recovery_floor.map(i64::from),
+                i64::from(cand.file_latest_sesno),
+            ),
+            ReinitWipeDecision::Skip(_) => unreachable!("已拒绝身份冲突"),
+        };
+        Ok(DbnumPreflight { obs, verdict, recovery_floor, chain_sesnos, wipe_reason })
+    }
+
+    /// 有清库决定时，由清库入口在最后一次核验后开工。失败直接上抛给 worker，
+    /// 不能让正常收尾覆盖上一轮仍未完成的写入标记。
+    pub(crate) async fn begin_reinitialization(
+        env: TaskEnv<'_>,
+        cand: &FileCandidate,
+        checked: &DbnumPreflight,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(reason) = &checked.wipe_reason else {
+            return Ok(None);
+        };
+        let dbnum = cand.db_num;
+        Self::stage(dbnum, "wipe_reinit", &format!("{reason}，按 ADR-021 整库清空重建"));
+        let source = cand.frozen.as_ref().ok_or_else(|| anyhow::anyhow!("缺少冻结源"))?;
+        let report = crate::runtime_exec::fast_delete::wipe_frozen_dbnum_for_reinit_on(
+            env.db, dbnum, source,
+        ).await?;
+        Ok(Some(format!(
+            "dbnum={dbnum} {reason}：已整库清空 {} 行 PE（含派生行、统计与队列残留，{}ms），水位已清零，按首次导入重新解析当前文件",
+            report.pe_rows, report.elapsed_ms
+        )))
+    }
+
     pub(crate) async fn execute_one_dbnum(&self, request: DbnumExecRequest<'_>) -> DbnumExecOutcome {
         let DbnumExecRequest {
             env,
@@ -2875,7 +2976,7 @@ impl<'a> ManualUpdateService<'a> {
             model_start_sesno,
             previous_observed_sesno,
             session_budget,
-            reinit_cause,
+            preflight,
             progress,
         } = request;
         let dbnum = cand.db_num;
@@ -2898,178 +2999,13 @@ impl<'a> ManualUpdateService<'a> {
             side_actions,
             initialization,
         };
-        let obs = FileObservation {
-            dbnum,
-            project: project.to_string(),
-            db_type: cand.db_type.clone(),
-            file_name: cand.file_name.clone(),
-            file_path: cand.path.display().to_string(),
-            file_size: cand.file_size,
-            file_latest_sesno: cand.file_latest_sesno,
-            file_modified_at: cand.file_modified_at.clone(),
-        };
-        let skipped = |message: String, warnings: Vec<String>| -> DbnumExecOutcome {
-            DbnumExecOutcome {
-                already_applied: false,
-                batch: Some(DataBatchResult {
-                    dbnum,
-                    db_type: cand.db_type.clone(),
-                    file_path: cand.path.display().to_string(),
-                    start_sesno: 0,
-                    end_sesno: 0,
-                    start_sesno_time: None,
-                    end_sesno_time: None,
-                    status: BatchStatus::Skipped,
-                    message: Some(message),
-                    merged_sesnos: Vec::new(),
-                    merged_sesno_times: Vec::new(),
-                    changed_elements: 0,
-                    added_elements: 0,
-                    modified_elements: 0,
-                    deleted_elements: 0,
-                    credential_advance: None,
-                    model_base_sesno: None,
-                }),
-                unit_tasks: Vec::new(),
-                warnings,
-                side_actions: Vec::new(),
-                initialization: None,
-            }
-        };
-
-        // 执行侧的复核：入队与执行之间隔着一整个队列，期间文件可能被换掉。判据与
-        Self::stage(dbnum, "identity_check", "复核文件身份与水位");
-        let verdict = match dbnum_state::classify_scan_on(env.db, &obs).await {
-            Ok(verdict) => verdict,
-            Err(error) => {
-                return finish(
-                    Some(DataBatchResult {
-                        dbnum,
-                        db_type: cand.db_type.clone(),
-                        file_path: cand.path.display().to_string(),
-                        start_sesno: 0,
-                        end_sesno: 0,
-                        start_sesno_time: None,
-                        end_sesno_time: None,
-                        status: BatchStatus::Failed,
-                        message: Some(format!("读取 DBNUM 状态失败，本批次未执行: {error:#}")),
-                        merged_sesnos: Vec::new(),
-                        merged_sesno_times: Vec::new(),
-                        changed_elements: 0,
-                        added_elements: 0,
-                        modified_elements: 0,
-                        deleted_elements: 0,
-                        credential_advance: None,
-                        model_base_sesno: None,
-                    }),
-                    Vec::new(),
-                    warnings,
-                    side_actions,
-                    initialization,
-                );
-            }
-        };
-        println!("dbnum={dbnum} 阶段完成: 文件身份复核");
-        if let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
+        let DbnumPreflight { obs, verdict, recovery_floor, chain_sesnos, wipe_reason } = preflight;
+        let reinitialized = wipe_reason.is_some();
+        let applied = if reinitialized { 0 } else { verdict.applied_sesno() };
+        // 回退到一份没有任何会话的文件仍然需要完成清库，但清完没有基线或增量可收集。
+        if !reinitialized && let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
             warnings.push(format!("dbnum={dbnum}: 记录扫描观察失败: {e}"));
         }
-        let mut applied = verdict.applied_sesno();
-        // 这一窗的模型左端（ADR-058 D4 修订 / ADR-079）：模型水位落后于数据水位时，
-        let recovery_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
-            applied,
-            verdict
-                .prior
-                .as_ref()
-                .map(|state| state.model_sesno)
-                .unwrap_or(0),
-        )
-        .map(|recovery| recovery.model_start_sesno);
-        let mut reinitialized = false;
-        // ADR-021：扫描时看到的回退可能已被前一批修复。执行时按新鲜裁决和重建来源决定。
-        let mut chain_sesnos: Option<Vec<u32>> = None;
-        let wipe_reason = match reinit_wipe_decision(
-            reinit_cause,
-            verdict.block_reason(),
-            verdict
-                .anomaly
-                .as_ref()
-                .is_some_and(FileAnomaly::requires_reinit),
-        ) {
-            ReinitWipeDecision::Skip(reason) => return skipped(reason, warnings),
-            ReinitWipeDecision::Wipe(reason) => Some(reason),
-            // 没有异常、也没人要求重新解析：再看水位会话还在不在链上（审核 N1）。
-            // 读不出会话链就不判，后面开窗读的是同一份链，自己会报错。
-            ReinitWipeDecision::Proceed => {
-                let chain_path = cand.path.clone();
-                let chain = crate::runtime_exec::increment_manager::remote_io(move || {
-                    aios_e3d_record::db_file_header::session_chain(&chain_path)
-                })
-                .await;
-                chain_sesnos = chain
-                    .ok()
-                    .map(|chain| chain.iter().map(|stamp| stamp.sesno).collect());
-                chain_sesnos.as_deref().and_then(|sesnos| {
-                    merged_watermark_wipe_reason(
-                        sesnos,
-                        i64::from(applied),
-                        recovery_floor.map(i64::from),
-                        i64::from(cand.file_latest_sesno),
-                    )
-                })
-            }
-        };
-        if let Some(reason) = wipe_reason {
-            Self::stage(
-                dbnum,
-                "wipe_reinit",
-                &format!("{reason}，按 ADR-021 整库清空重建"),
-            );
-            let wiped =
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await;
-            match wiped {
-                Ok(report) => {
-                    let note = format!(
-                        "dbnum={dbnum} {reason}：已整库清空 {} 行 PE（含派生行、统计与队列残留，\
-                         {}ms），水位已清零，按首次导入重新解析当前文件",
-                        report.pe_rows, report.elapsed_ms
-                    );
-                    println!("{note}");
-                    warnings.push(note);
-                    applied = 0;
-                    reinitialized = true;
-                }
-                Err(error) => {
-                    return finish(
-                        Some(DataBatchResult {
-                            dbnum,
-                            db_type: cand.db_type.clone(),
-                            file_path: cand.path.display().to_string(),
-                            start_sesno: 0,
-                            end_sesno: 0,
-                            start_sesno_time: None,
-                            end_sesno_time: None,
-                            status: BatchStatus::Failed,
-                            message: Some(format!(
-                                "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
-                            )),
-                            merged_sesnos: Vec::new(),
-                            merged_sesno_times: Vec::new(),
-                            changed_elements: 0,
-                            added_elements: 0,
-                            modified_elements: 0,
-                            deleted_elements: 0,
-                            credential_advance: None,
-                            model_base_sesno: None,
-                        }),
-                        Vec::new(),
-                        warnings,
-                        side_actions,
-                        initialization,
-                    );
-                }
-            }
-        }
-        // 回退到一份没有任何会话的文件仍然需要完成清库，但清完没有基线或增量可收集。
         if reinitialized && cand.file_latest_sesno == 0 {
             return finish(
                 Some(DataBatchResult {
@@ -3330,21 +3266,14 @@ impl<'a> ManualUpdateService<'a> {
         // Collect the window ONCE and hand it to the pipeline so the file is not
         let (start_sesno_time, end_sesno_time) =
             window_times_rfc3339(project, &cand.path, start_sesno, end_sesno);
-        let model_floor = window_model_floor(recovery_floor, model_start_sesno, chain_sesnos.as_deref());
-        let resolved_model_base_sesno = chain_sesnos
-            .as_deref()
-            .and_then(|chain| {
-                crate::runtime_exec::increment_pipeline::model_plan_base_on_chain(
-                    chain,
-                    *plan.range.start(),
-                    model_floor,
-                )
-                .ok()
-            })
-            .unwrap_or_else(|| {
+        let model_floor = window_model_floor(recovery_floor, model_start_sesno, Some(&chain_sesnos));
+        let resolved_model_base_sesno =
+            crate::runtime_exec::increment_pipeline::model_plan_base_on_chain(
+                &chain_sesnos, *plan.range.start(), model_floor,
+            )
+            .unwrap_or_else(|_| {
                 crate::runtime_exec::increment_pipeline::model_plan_base_sesno(
-                    *plan.range.start(),
-                    model_floor,
+                    *plan.range.start(), model_floor,
                 )
             });
         let mut batch = DataBatchResult {

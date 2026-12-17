@@ -541,12 +541,7 @@ pub(crate) async fn run_one_batch(
         ACTIVE_DATA_TASK
         .scope(active_context, async {
             match refresh_candidate(&job).await {
-                Ok(mut cand) => {
-                    // A recovery Task is pinned to the applied/model gap observed when it
-                    // was queued. A later SAVEWORK becomes (or merges into) an ApplyWindow;
-                    if job.intent == BatchIntent::ModelOnly {
-                        cand.file_latest_sesno = job.end_sesno;
-                    }
+                Ok(cand) => {
                     if let Some(frozen) = cand.frozen.as_ref() {
                         match frozen.commit_token_json() {
                             Ok(token) => {

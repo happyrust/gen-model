@@ -56,6 +56,7 @@ pub(crate) async fn execute_frozen_batch(
     // ADR-073 D3: a leftover marker does not trigger sesno rollback. Convert
     // this already-frozen batch in place so the ordinary Reinitialize path
     // performs the wipe at the destructive-action boundary.
+    let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     let mut effective_job = job.clone();
     let prior_marker = match aios_increment::write_state::load_on(env.db, job.dbnum).await {
         Ok(marker) => marker,
@@ -121,13 +122,44 @@ pub(crate) async fn execute_frozen_batch(
     // 会话预算可能把本批截短，而 `cand` 随后被移进执行体：右端在这里留一份，
     let file_latest_sesno = cand.file_latest_sesno;
 
-    // ── 开工写点（ADR-072 D1，计划 §4.2-1）：冻结点之后、第一笔写库之前 ──────────────
-    // 一律改成 Reinitialize，并由普通整库重建路径在破坏性边界清库。这里覆盖成本次标记，
+    // 普通任务在预检后开工。清库任务要等到持有两把写锁、圈定删除范围后才开工。
     let (write_intent, write_start_sesno) = write_marker_window(job);
-    // 持到函数返回：写入标记、执行体、durable 栅栏、收尾那一笔都要在它里面。
-    let _task_in_flight = lock_dbnum_task(job.dbnum).await;
+    let preflight = if job.intent == BatchIntent::ModelOnly {
+        None
+    } else {
+        match crate::runtime_exec::manual_update::ManualUpdateService::preflight_one_dbnum(
+            env, &job.project, &cand, job.reinit_cause,
+        ).await {
+            Ok(checked) => Some(checked),
+            Err(error) => {
+                let message = format!("dbnum={} 冻结源或水位预检失败，未开工: {error:#}", job.dbnum);
+                warnings.push(message.clone());
+                return failed_window_result(job, warnings, &message);
+            }
+        }
+    };
     registry.set_stage(&job.task_id, "write_marker");
-    if let Err(error) = aios_increment::write_state::mark_writing_on(
+    let reinitialized = if let Some(checked) = &preflight {
+        let _data_write = mgr.increment.begin_data_write(job.dbnum);
+        match crate::runtime_exec::manual_update::ManualUpdateService::begin_reinitialization(
+            env, &cand, checked,
+        ).await {
+            Ok(Some(note)) => {
+                println!("{note}");
+                warnings.push(note);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                let message = format!("dbnum={} 重初始化清库未完成: {error:#}", job.dbnum);
+                warnings.push(message.clone());
+                return failed_window_result(job, warnings, &message);
+            }
+        }
+    } else {
+        false
+    };
+    if !reinitialized && let Err(error) = aios_increment::write_state::mark_writing_on(
         env.db,
         job.dbnum,
         write_start_sesno,
@@ -157,10 +189,14 @@ pub(crate) async fn execute_frozen_batch(
     let mut result = if job.intent == BatchIntent::ModelOnly {
         execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new()).await
     } else {
-        execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await
+        execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings, preflight.expect("数据批次已预检")).await
     };
     let body_ms = body_started.elapsed().as_millis();
 
+    if reinitialized && result.batch.as_ref().is_none_or(|b| b.status != BatchStatus::Applied) {
+        result.warnings.push("清库后基线未提交，跳过普通收尾，保留恢复标记".to_owned());
+        return result;
+    }
     let committed_end_sesno = if job.intent == BatchIntent::ModelOnly
         || (result.batch.is_none() && result.model_phase.awaits_durable(&job.db_type))
     {
@@ -2011,6 +2047,7 @@ pub(crate) async fn execute_frozen_batch_body(
     cand: FileCandidate,
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
+    preflight: crate::runtime_exec::manual_update::DbnumPreflight,
 ) -> DataBatchTaskResult {
     let crate::runtime_exec::manual_update::DbnumExecOutcome {
         already_applied,
@@ -2029,7 +2066,7 @@ pub(crate) async fn execute_frozen_batch_body(
             model_start_sesno: job.model_start_sesno,
             previous_observed_sesno: job.previous_observed_sesno,
             session_budget: effective_window_session_budget(job.dbnum, job.epoch_id),
-            reinit_cause: job.reinit_cause,
+            preflight,
             progress,
         })
         .await
@@ -3749,7 +3786,16 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
         }
     };
     check_frozen_identity(job, frozen.dbnum() as u32, frozen.db_type())?;
-    let file_latest_sesno = frozen.target_sesno() as i32;
+    // 同库新 SAVEWORK 留给数据窗。模型补算的令牌和候选必须指向同一目标，
+    // 即使随后因遗留 writing 转成中断恢复也不能借用更晚的会话。
+    let frozen = if job.intent == BatchIntent::ModelOnly
+        && i32::try_from(frozen.target_sesno())? != job.end_sesno
+    {
+        frozen.reopen_verified_at(u32::try_from(job.end_sesno)?)?
+    } else {
+        frozen
+    };
+    let file_latest_sesno = i32::try_from(frozen.target_sesno())?;
     let file_name = job
         .path
         .file_name()
