@@ -69,8 +69,9 @@ struct TubeBoxRow {
 }
 
 /// 整表扫一遍：周边查询要的是「哪根管的直管段在附近」，不分库。
-const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, aabb_d AS world_aabb FROM tubi_relate \
-     WHERE aabb_d != NONE AND (invalid ?? false) = false;";
+// 老项目把世界盒存在 aabb 指向的记录里。混合升级期间逐段优先用内联盒，避免漏掉旧段。
+const TUBE_BOXES_SQL: &str = "SELECT record::id(in) AS container, (aabb_d ?? aabb.d) AS world_aabb FROM tubi_relate \
+     WHERE (invalid ?? false) = false AND (aabb_d ?? aabb.d) != NONE;";
 
 pub async fn read_from(db: &Surreal<Any>) -> anyhow::Result<HashMap<RefU64, Aabb>> {
     let mut response = db.query(TUBE_BOXES_SQL).await?.check()?;
@@ -140,7 +141,9 @@ mod tests {
         db.use_ns("test").use_db("tube_index").await.unwrap();
         db.query(format!(
             r#"
+          CREATE aabb:legacy SET d={{mins:[-200,0,0],maxs:[-100,10,10]}};
           INSERT RELATION INTO tubi_relate [
+            {{id:tubi_relate:[pe:⟨{a}⟩,3],in:pe:⟨{a}⟩,out:inst_geo:m,aabb:aabb:legacy}},
             {{id:tubi_relate:[pe:⟨{a}⟩,0],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[0,0,0],maxs:[100,10,10]}}}},
             {{id:tubi_relate:[pe:⟨{a}⟩,1],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[200,0,0],maxs:[300,10,10]}},invalid:false}},
             {{id:tubi_relate:[pe:⟨{a}⟩,2],in:pe:⟨{a}⟩,out:inst_geo:m,aabb_d:{{mins:[5000,0,0],maxs:[6000,10,10]}},invalid:true}},
@@ -154,6 +157,10 @@ mod tests {
         let index = read_from(&db).await.unwrap();
         assert_eq!(index.keys().copied().collect::<Vec<_>>(), [id(1)], "没有盒的行不进索引");
         let aabb = index[&id(1)];
-        assert_eq!((aabb.mins.x, aabb.maxs.x), (0.0, 300.0), "invalid 段不并进来");
+        assert_eq!(
+            (aabb.mins.x, aabb.maxs.x),
+            (-200.0, 300.0),
+            "混合内联盒与旧引用盒，排除 invalid 段"
+        );
     }
 }

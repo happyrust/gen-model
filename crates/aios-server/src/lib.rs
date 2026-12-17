@@ -862,6 +862,7 @@ async fn serve_with_ready(
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        .route("/api/v1/rule-check/quick-run", post(handlers::rule_check_quick_run))
         // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
         .route(
             "/api/v1/rule-check/bran/chain",
@@ -914,6 +915,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rule-check/runs/{run_id}",
             get(handlers::rule_check_get_run),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}/report",
+            get(handlers::rule_check_report),
         )
         .route(
             "/api/v1/rule-check/runs/{run_id}/findings",
@@ -1029,7 +1034,11 @@ async fn serve_with_ready(
         .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         .merge(match &review_persistence {
-            review::db::ReviewPersistence::Ready { .. } => review::router().nest_service(
+            review::db::ReviewPersistence::Ready { .. } => review::router().layer(axum::Extension(review::integration::RuleModelIdentity {
+                project: state.identity.project.clone(),
+                mdb: state.identity.mdb.clone(),
+                namespace: state.identity.namespace.clone(),
+            })).nest_service(
                 REVIEW_ATTACHMENTS_URL_PREFIX,
                 review_attachments_service(&review_attachments_dir),
             ),

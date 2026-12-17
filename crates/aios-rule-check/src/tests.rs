@@ -1430,7 +1430,15 @@ fn finding(refno: u64, threshold_mm: f64, candidates: Vec<Candidate>) -> Finding
 }
 
 fn raw_of(id: &str, findings: Vec<Finding>) -> RawRuleResult {
-    RawRuleResult { rule: *rule_by_id(id), source_items: findings.len(), target_items: 0, findings, }
+    RawRuleResult {
+        reused_sources: 0,
+        measured_sources: findings.len(),
+        unmeasured: 0,
+        rule: *rule_by_id(id),
+        source_items: findings.len(),
+        target_items: 0,
+        findings,
+    }
 }
 
 fn exact_of(pairs: &[(u64, u64, precise::ExactOutcome)]) -> precise::ExactMap {
@@ -1700,6 +1708,22 @@ fn same_pipe_branch_fitting_junction_touching_is_exempt_while_parallel_run_still
         bbox(2, "TUBE", [15.0, 0.0, 0.0], [35.0, 20.0, 20.0]),
     ]);
     let raw_precise = evaluate_raw(rule, &entries_overlap_aabb, &HashMap::new(), &HashMap::new(), &stub, true);
+    for outcome in [precise::ExactOutcome::Unavailable, precise::ExactOutcome::Capped] {
+        let map = [(
+            precise::canonical_pair(
+                precise::Side::of(RefU64(1), "TEE"),
+                precise::Side::of(RefU64(2), "TUBE"),
+            ),
+            outcome,
+        )]
+        .into_iter()
+        .collect();
+        let pending = finalize(raw_precise.clone(), Some(&map));
+        assert_eq!(pending.precise.unwrap().cleared, 0);
+        assert_eq!(pending.assessment.verdict, coverage::Verdict::Partial);
+        assert_eq!(pending.pending_reviews.len(), 1);
+        assert_eq!(pending.violation_total, 0);
+    }
     let exact_parallel: precise::ExactMap = [(
         precise::canonical_pair(precise::Side::of(RefU64(1), "TEE"), precise::Side::of(RefU64(2), "TUBE")),
         precise::ExactOutcome::distance(30.0),
@@ -2401,4 +2425,115 @@ async fn load_spatial_snapshot_and_run_with_host_use_injected_host_without_globa
     assert!(err_snap.tube_read_failed);
     assert_eq!(err_snap.tree_state, "uninitialized");
     assert!(err_snap.warnings.iter().any(|w| w.contains("injected tube failure")));
+}
+
+#[test]
+fn required_wall_can_be_outside_the_old_probe() {
+    let rule = rule_by_id("hvac-007");
+    let damper = bbox(1, "DAMP", [0., 0., 0.], [50., 50., 50.]);
+    let absent = evaluate(rule, std::slice::from_ref(&damper), &HashMap::new(), &attrs());
+    assert_eq!(absent.assessment.verdict, coverage::Verdict::Uncheckable);
+    assert_eq!(absent.assessment.coverage.checked, 0);
+    for gap in [175.0f32, 200., 225., 230., 231., 725., 726., 800., 5000.] {
+        let entries = [
+            damper.clone(),
+            bbox(2, "WALL", [gap + 50., -50., 0.], [gap + 100., 100., 1000.]),
+        ];
+        let result = evaluate(rule, &entries, &HashMap::new(), &attrs());
+        assert_eq!(
+            result.violation_total,
+            usize::from(![175., 225., 230.].contains(&gap)),
+            "gap={gap}"
+        );
+    }
+}
+
+#[test]
+fn ordered_supports_keep_gaps() {
+    use crate::test_support::item;
+    let entries: Vec<_> = [(1u64, 0.0f32), (3, 4000.), (4, 6000.)]
+        .into_iter()
+        .map(|(id, x)| item(id, "SUPP", [x, 0., 0.], [x + 50., 50., 50.]))
+        .collect();
+    let order = [RefU64(1), RefU64(2), RefU64(3), RefU64(4)];
+    let response = attr_rules::evaluate_attrs(
+        &room::RoomSemantics::default(),
+        &entries,
+        Some(&["hvac-006".into()]),
+        Some(&order),
+        &attrs(),
+        &attr_rules::AttrRuleConfig::default(),
+    );
+    assert_eq!(response.results[0].checked_items, 1);
+    assert_eq!(response.results[0].assessment.coverage.unchecked, 2);
+    assert_eq!(response.results[0].assessment.verdict, coverage::Verdict::Partial);
+    assert_eq!(response.results[0].violation_total, 0);
+}
+
+#[test]
+fn formal_results_keep_every_finding_and_use_pack_requirements() {
+    let mut rule = *rule_by_id("layout-001");
+    rule.threshold_mm = 150.;
+    let mut entries = vec![bbox(2000, "WALL", [130., 0., 0.], [150., 10., 10.])];
+    for id in 1..=501 {
+        entries.push(bbox(id, "TUBE", [0., 0., 0.], [10., 10., 10.]));
+    }
+    let raw = evaluate_raw(&rule, &entries, &HashMap::new(), &HashMap::new(), &attrs(), false);
+    let quick = finalize(raw.clone(), None);
+    let report = finalize_with_limit(raw, None, usize::MAX);
+    assert_eq!(quick.violation_total, 501);
+    assert_eq!(quick.violations.len(), 500);
+    assert!(quick.truncated);
+    assert!(!report.truncated);
+    assert_eq!(report.violations.len(), 501);
+    assert_eq!(report.assessment.effective_requirement, "≥150 mm");
+    let rows = store::normalize_spatial_results("rc-test", &[report], &mut 0);
+    assert_eq!(rows.len(), 501);
+    assert!(
+        rows.iter()
+            .all(|f| f.detail.contains("150 mm") && !f.detail.contains("100 mm"))
+    );
+}
+
+#[test]
+fn mutual_rule_ties_are_independent_of_source_and_target_enumeration() {
+    let mut raw = raw_of(
+        "layout-005",
+        vec![
+            finding(1, 100., vec![cand(2, "ELBO", 0.), cand(3, "ELBO", 0.)]),
+            finding(2, 100., vec![cand(1, "ELBO", 0.), cand(3, "ELBO", 0.)]),
+            finding(3, 100., vec![cand(2, "ELBO", 0.), cand(1, "ELBO", 0.)]),
+        ],
+    );
+    let exact = precise::ExactMap::new();
+    for mode in [None, Some(&exact)] {
+        let expected = finalize(raw.clone(), mode);
+        raw.findings.reverse();
+        for f in &mut raw.findings {
+            f.candidates.reverse();
+        }
+        let observed = finalize(raw.clone(), mode);
+        assert_eq!(
+            serde_json::to_value(expected).unwrap(),
+            serde_json::to_value(observed).unwrap()
+        );
+    }
+}
+
+#[test]
+fn nearest_wall_search_cost_by_distance() {
+    let rule = rule_by_id("hvac-007");
+    let source = bbox(10, "DAMP", [0., 0., 0.], [50., 50., 50.]);
+    let stub = attrs();
+    let tubes = HashMap::new();
+    for gap in [725.0f32, 726.0, 5000.0] {
+        let wall = bbox(20, "WALL", [gap+50., 0., 0.], [gap+100., 100., 1000.]);
+        let entries = [source.clone(), wall];
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            let row = evaluate(rule, &entries, &tubes, &stub);
+            assert_eq!(row.violations[0].measured_mm, gap);
+        }
+        eprintln!("nearest wall gap={gap}mm 1000 evaluations {:?}", started.elapsed());
+    }
 }

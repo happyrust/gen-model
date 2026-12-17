@@ -57,6 +57,9 @@ where
 /// 契约以现状为准）。
 #[derive(Debug, Deserialize)]
 pub struct AuxDataRequest {
+    pub task_id: Option<String>,
+    pub rule_run_id: Option<String>,
+    pub history_run_id: Option<String>,
     pub project_id: String,
     pub model_refnos: Vec<String>,
     pub major: String,
@@ -70,6 +73,8 @@ pub struct AuxDataRequest {
 /// `POST /api/review/aux-data` 响应（前端 `reviewApi.ts::AuxDataResponse`）。
 #[derive(Debug, Serialize)]
 pub struct AuxDataResponse {
+    pub rules_total: usize,
+    pub rule_source: RuleSource,
     pub code: i32,
     pub message: String,
     pub page: i32,
@@ -130,6 +135,8 @@ pub struct VerificationItem {}
 /// 规则校验违规项（PMS / 校审面板 `aux-data.data.rules`，GitHub #513 M2-4）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleItem {
+    #[serde(default)]
+    pub effective_requirement: String,
     pub fingerprint: String,
     pub run_id: String,
     pub seq: i64,
@@ -199,71 +206,366 @@ fn finding_matches_refnos(finding: &CheckRunFinding, wanted: &HashSet<String>) -
         .any(|r| wanted.contains(&normalize_refno_key(r)))
 }
 
-/// 从指定 SurrealDB 读取最近一次已完成 CheckRun 的违规项，按 `model_refnos` 过滤并叠加豁免库：
-/// - 仅在正式 `Completed` 运行下持久化 `auto_stale`，避免 `Degraded` 降级运行误伤有效豁免；
-pub async fn query_rule_items_on(
-    db: &Surreal<Any>,
+#[derive(Clone, Debug)]
+pub struct RuleModelIdentity {
+    pub project: String,
+    pub mdb: String,
+    pub namespace: String,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct RuleSource {
+    pub status: String,
+    pub run_id: Option<String>,
+    pub rule_pack_revision: Option<u64>,
+    pub verdict: Option<aios_rule_check::coverage::Verdict>,
+    pub reason: Option<String>,
+    pub newer_incomplete: bool,
+    pub history: Vec<HistoryEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryEntry {
+    run_id: String,
+    created_at: String,
+    status: CheckRunStatus,
+    rule_pack_revision: u64,
+    scope_complete: bool,
+    model_current: bool,
+    pack_current: bool,
+}
+
+impl RuleSource {
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            status: "unavailable".into(),
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TaskBinding {
+    id: surrealdb::sql::Thing,
+    rule_run_id: Option<String>,
+    rule_seq: Option<i64>,
+    rule_fingerprint: Option<String>,
+    components: Option<Vec<crate::common::ReviewComponent>>,
+}
+
+async fn resolve_binding(db: &Surreal<Any>, request: &AuxDataRequest) -> anyhow::Result<Option<TaskBinding>> {
+    let mut res = db.query(
+        "SELECT VALUE form_id FROM review_forms WHERE form_id = $form AND project_id = $project AND deleted != true LIMIT 1;
+         SELECT id, rule_run_id, rule_seq, rule_fingerprint, components FROM review_tasks WHERE form_id = $form AND deleted != true;
+         SELECT VALUE model_refno FROM review_form_model WHERE form_id = $form;"
+    ).bind(("project",request.project_id.clone())).bind(("form",request.form_id.clone())).await?.check()?;
+    let forms: Vec<String> = res.take(0)?;
+    let tasks: Vec<TaskBinding> = res.take(1)?;
+    let refs: Vec<String> = res.take(2)?;
+    if forms.is_empty() || request.model_refnos.is_empty() {
+        return Ok(None);
+    }
+    let mut selected = tasks
+        .into_iter()
+        .filter(|task| request.task_id.as_ref().is_none_or(|id| task.id.id.to_raw() == *id));
+    let Some(task) = selected.next() else { return Ok(None) };
+    if selected.next().is_some() {
+        return Ok(None);
+    }
+    let mut allowed: HashSet<_> = task
+        .components
+        .iter()
+        .flatten()
+        .map(|c| normalize_refno_key(&c.ref_no))
+        .collect();
+    if allowed.is_empty() {
+        allowed.extend(refs.iter().map(|r| normalize_refno_key(r)));
+    }
+    if request
+        .model_refnos
+        .iter()
+        .any(|id| id.trim().is_empty() || !allowed.contains(&normalize_refno_key(id)))
+    {
+        return Ok(None);
+    }
+    Ok(Some(task))
+}
+
+fn complete_scope(run: &aios_rule_check::store::CheckRunRecord) -> bool {
+    let summary = &run.summary;
+    run.durable
+        && run.status == CheckRunStatus::Completed
+        && summary.automatic_scope
+        && run.readiness_status == aios_rule_check::ReadinessStatus::Passed
+        && aios_rule_check::orchestrator::ALL_ENGINES
+            .iter()
+            .all(|engine| run.engines.iter().any(|e| e == engine))
+        && summary.rules_run == summary.rule_results.len()
+        && summary
+            .rule_results
+            .iter()
+            .any(|row| row.assessment.coverage.checked > 0)
+        && run.scope.is_none()
+        && run.attr_refnos.is_none()
+        && run.bran_refno.is_none()
+        && run.rules.is_none()
+        && summary.details_complete
+        && !summary.rule_results.is_empty()
+        && summary.pending_count == 0
+        && summary.degraded_reasons.is_empty()
+        && summary
+            .rule_results
+            .iter()
+            .all(|r| !r.assessment.coverage.incomplete() && !r.truncated)
+}
+
+async fn select_rule_run(
+    store: &RuleCheckStore,
+    identity: &RuleModelIdentity,
+    task: &TaskBinding,
+    request: &AuxDataRequest,
+    watermarks: &[aios_rule_check::DbnumWatermarkSnapshot],
+) -> anyhow::Result<RuleSource> {
+    let mut result = RuleSource::default();
+    // 绑定和历史只核对原始证据，当前规则包不可读时仍允许追溯。
+    let pack = store.get_active_rule_pack(&identity.project).await.ok();
+    let matches_pack = |run: &aios_rule_check::store::CheckRunRecord| {
+        pack.as_ref().is_some_and(|p| {
+            run.rule_pack_revision == p.revision && run.rule_pack_checksum.as_deref() == Some(p.checksum.as_str())
+        })
+    };
+    if request.history_run_id.is_none()
+        && task.rule_run_id.is_none()
+        && (task.rule_seq.is_some() || task.rule_fingerprint.is_some())
+    {
+        return Ok(RuleSource::unavailable("原问题批次绑定缺失，请核实任务来源"));
+    }
+    let scope = (&*identity.project, &*identity.mdb, &*identity.namespace);
+    let mut offset = 0;
+    let mut automatic = None;
+    loop {
+        let page = store.list_scoped_runs(Some(scope), 50, offset).await?;
+        if page.items.is_empty() {
+            break;
+        }
+        offset += page.items.len();
+        for run in page.items {
+            if !run.durable || !matches!(run.status, CheckRunStatus::Completed | CheckRunStatus::Degraded) {
+                continue;
+            }
+            let model_current = run.matches_watermarks(watermarks);
+            let pack_current = matches_pack(&run);
+            let scope_complete = complete_scope(&run);
+            if result.history.len() < 20 {
+                result.history.push(HistoryEntry {
+                    run_id: run.run_id.clone(),
+                    created_at: run.created_at.clone(),
+                    status: run.status,
+                    rule_pack_revision: run.rule_pack_revision,
+                    scope_complete,
+                    model_current,
+                    pack_current,
+                });
+            }
+            if automatic.is_none() {
+                if scope_complete && model_current && pack_current {
+                    automatic = Some(run);
+                } else {
+                    result.newer_incomplete = true;
+                }
+            }
+        }
+        if offset >= page.total
+            || (result.history.len() >= 20
+                && (automatic.is_some() || task.rule_run_id.is_some() || request.history_run_id.is_some()))
+        {
+            break;
+        }
+    }
+    let (run, status) = if let Some(id) = request.history_run_id.as_ref() {
+        (store.get_run(id).await?, "history")
+    } else if let Some(id) = task.rule_run_id.as_ref() {
+        (store.get_run(id).await?, "bound")
+    } else if let Some(pinned) = request.rule_run_id.as_deref() {
+        let selected = store
+            .get_run(pinned)
+            .await?
+            .filter(|r| complete_scope(r) && r.matches_watermarks(watermarks) && matches_pack(r));
+        (selected, "matched")
+    } else {
+        (automatic, "matched")
+    };
+    let Some(run) = run.filter(|r| {
+        r.belongs_to(scope.0, scope.1, scope.2)
+            && r.durable
+            && matches!(r.status, CheckRunStatus::Completed | CheckRunStatus::Degraded)
+    }) else {
+        result.status = "unavailable".into();
+        result.reason = Some(
+            if status == "bound" {
+                "原校验批次已失效，无法核验来源"
+            } else {
+                "暂无匹配的完整批次，请重新执行正式校验"
+            }
+            .into(),
+        );
+        return Ok(result);
+    };
+    if request.rule_run_id.as_ref().is_some_and(|id| *id != run.run_id) {
+        result.status = "unavailable".into();
+        result.reason = Some("校验批次已变化，请重新查询".into());
+        return Ok(result);
+    }
+    if status == "bound" {
+        let original = store
+            .get_finding_by_seq(&run.run_id, task.rule_seq.unwrap_or(-1))
+            .await?;
+        let wanted = request.model_refnos.iter().map(|id| normalize_refno_key(id)).collect();
+        if !original.is_some_and(|f| {
+            f.kind == "violation"
+                && Some(&f.fingerprint) == task.rule_fingerprint.as_ref()
+                && finding_matches_refnos(&f, &wanted)
+        }) {
+            result.status = "unavailable".into();
+            result.reason = Some("原问题序号或指纹不匹配，无法核验来源".into());
+            return Ok(result);
+        }
+    }
+    if status != "matched" {
+        let mut notes = Vec::new();
+        if !run.summary.details_complete || run.status == CheckRunStatus::Degraded {
+            notes.push("批次覆盖不完整或历史覆盖未知");
+        }
+        if !run.matches_watermarks(watermarks) {
+            notes.push("模型版本不同或未知");
+        }
+        if !matches_pack(&run) {
+            notes.push("规则包已变化或未知");
+        }
+        if !notes.is_empty() {
+            result.reason = Some(notes.join("，"));
+        }
+    }
+    result.status = status.into();
+    result.run_id = Some(run.run_id);
+    result.rule_pack_revision = Some(run.rule_pack_revision);
+    if run.summary.details_complete {
+        result.verdict = Some(run.summary.verdict);
+    }
+    Ok(result)
+}
+
+async fn read_rule_page(
+    store: &RuleCheckStore,
+    run_id: &str,
     model_refnos: &[String],
     limit: i32,
     offset: i32,
+    bound_seq: Option<i64>,
 ) -> anyhow::Result<(Vec<RuleItem>, usize)> {
-    let store = RuleCheckStore::new(db.clone());
-    let Some(latest_run) = store.latest_finished_run().await? else {
-        return Ok((Vec::new(), 0));
-    };
-    let all_findings = store.list_all_findings_for_run(&latest_run.run_id).await?;
-    if all_findings.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
     let wanted: HashSet<String> = model_refnos
         .iter()
         .map(|r| normalize_refno_key(r))
         .filter(|r| !r.is_empty())
         .collect();
-    let matched: Vec<CheckRunFinding> = all_findings
-        .into_iter()
-        .filter(|f| finding_matches_refnos(f, &wanted))
-        .collect();
-    if matched.is_empty() {
+    if wanted.is_empty() {
         return Ok((Vec::new(), 0));
     }
-
-    let persist_auto_stale = latest_run.status == CheckRunStatus::Completed;
-    let waiver_evals = store
-        .reconcile_waivers_for_findings(&matched, Utc::now(), persist_auto_stale)
-        .await?;
+    let Some(run) = store.get_run(run_id).await? else {
+        anyhow::bail!("校验批次不存在")
+    };
     let mut active = Vec::new();
-    for f in matched {
-        let eval = waiver_evals.get(&f.fingerprint);
-        if eval.is_some_and(|e| e.suppressed) {
-            continue;
+    let mut total = 0;
+    let mut cursor = 0;
+    let now = Utc::now();
+    loop {
+        let (items, last) = if let Some(seq) = bound_seq {
+            let finding = store
+                .get_finding_by_seq(run_id, seq)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("绑定问题已失效"))?;
+            (vec![finding], true)
+        } else {
+            let page = store
+                .run_page(
+                    &run,
+                    &aios_rule_check::store::FindingFilter {
+                        limit: 500,
+                        offset: cursor,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            anyhow::ensure!(!page.items.is_empty() || cursor >= page.total, "明细分页不完整");
+            cursor += page.items.len();
+            (page.items, cursor >= page.total)
+        };
+        let matched: Vec<_> = items
+            .into_iter()
+            .filter(|f| f.kind == "violation" && finding_matches_refnos(f, &wanted))
+            .collect();
+        let waivers = store.reconcile_waivers_for_findings(&matched, now, false).await?;
+        for f in matched {
+            let eval = waivers.get(&f.fingerprint);
+            if eval.is_some_and(|e| e.suppressed) && bound_seq.is_none() {
+                continue;
+            }
+            total += 1;
+            if total <= offset.max(0) as usize || active.len() >= limit.clamp(0, 500) as usize {
+                continue;
+            }
+            let geom_hash = compute_finding_geom_hash(&f);
+            active.push(RuleItem {
+                effective_requirement: f.effective_requirement,
+                fingerprint: f.fingerprint,
+                run_id: f.run_id,
+                seq: f.seq,
+                engine: f.engine,
+                rule_id: f.rule_id,
+                discipline: f.discipline,
+                severity: f.severity,
+                source_refno: f.source_refno,
+                target_refno: f.target_refno,
+                measured_mm: f.measured_mm,
+                threshold_mm: f.threshold_mm,
+                detail: f.detail,
+                geom_hash,
+                waiver_status: eval.map(|e| e.status),
+                witness: f.witness,
+            });
         }
-        let geom_hash = compute_finding_geom_hash(&f);
-        active.push(RuleItem {
-            fingerprint: f.fingerprint,
-            run_id: f.run_id,
-            seq: f.seq,
-            engine: f.engine,
-            rule_id: f.rule_id,
-            discipline: f.discipline,
-            severity: f.severity,
-            source_refno: f.source_refno,
-            target_refno: f.target_refno,
-            measured_mm: f.measured_mm,
-            threshold_mm: f.threshold_mm,
-            detail: f.detail,
-            geom_hash,
-            waiver_status: eval.map(|e| e.status),
-            witness: f.witness,
-        });
+        if last {
+            break;
+        }
     }
-    let total_active = active.len();
-    if limit <= 0 {
-        return Ok((Vec::new(), total_active));
-    }
-    let start = offset.max(0) as usize;
-    let take = (limit as usize).min(500);
-    Ok((active.into_iter().skip(start).take(take).collect(), total_active))
+    Ok((active, total))
+}
+
+async fn query_for_review(
+    db: &Surreal<Any>,
+    identity: &RuleModelIdentity,
+    request: &AuxDataRequest,
+    offset: i32,
+) -> anyhow::Result<(Vec<RuleItem>, usize, RuleSource)> {
+    let Some(task) = resolve_binding(db, request).await? else {
+        return Ok((
+            Vec::new(),
+            0,
+            RuleSource::unavailable("无法核实项目、单据、任务或构件范围"),
+        ));
+    };
+    let store = RuleCheckStore::new(db.clone());
+    let watermarks = aios_rule_check::readiness::snapshot_dbnum_watermarks()
+        .await
+        .unwrap_or_default();
+    let source = select_rule_run(&store, identity, &task, request, &watermarks).await?;
+    let Some(id) = &source.run_id else {
+        return Ok((Vec::new(), 0, source));
+    };
+    let seq = if source.status == "bound" { task.rule_seq } else { None };
+    let (rows, total) = read_rule_page(&store, id, &request.model_refnos, request.page_size, offset, seq).await?;
+    Ok((rows, total, source))
 }
 
 /// 将单条规则违规项转为三维校审任务（`review_forms` + `review_tasks` + `review_form_model` +
@@ -606,6 +908,7 @@ fn check_aux_auth(headers: &HeaderMap) -> Result<(), StatusCode> {
 
 /// `POST /api/review/aux-data` —— 外部模型中心 / PMS 查询辅助校审数据（碰撞 / 质量 / 二三维 / 规则）。
 async fn get_aux_data(
+    identity: Option<axum::Extension<RuleModelIdentity>>,
     headers: HeaderMap,
     Json(request): Json<AuxDataRequest>,
 ) -> Result<Json<AuxDataResponse>, StatusCode> {
@@ -632,31 +935,22 @@ async fn get_aux_data(
         CollisionQueryOutcome::Rows(rows) => (rows, None),
         CollisionQueryOutcome::Unavailable { reason } => (Vec::new(), Some(reason.to_string())),
     };
-    let (rules, rules_total) = match crate::db::ReviewStore::current().db().await {
-        Ok(db) => {
-            match query_rule_items_on(
-                &db,
-                &request.model_refnos,
-                request.page_size,
-                offset,
-            )
-            .await
-            {
-                Ok(pair) => pair,
-                Err(error) => {
-                    warn!("[REVIEW.integration] aux-data rule-check lookup skipped: {error:#}");
-                    (Vec::new(), 0)
-                }
-            }
-        }
-        Err(error) => {
-            warn!("[REVIEW.integration] aux-data rule-check lookup skipped: {error:#}");
-            (Vec::new(), 0)
-        }
-    };
+    let lookup = async {
+        let identity = identity
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("model identity unavailable"))?;
+        let db = crate::db::ReviewStore::current().db().await?;
+        query_for_review(&db, &identity.0, &request, offset).await
+    }
+    .await;
+    let (rules, rules_total, rule_source) = lookup.unwrap_or_else(|error| {
+        warn!("[REVIEW.integration] rule query failed: {error:#}");
+        (Vec::new(), 0, RuleSource::unavailable("规则查询失败，请稍后重试"))
+    });
     let total = (collision.len() + rules_total) as i32;
 
     Ok(Json(AuxDataResponse {
+        rules_total, rule_source,
         code: 200,
         message: "ok".to_string(),
         page: request.page,
@@ -798,6 +1092,8 @@ mod tests {
                 "page",
                 "page_size",
                 "reason",
+                "rule_source",
+                "rules_total",
                 "total"
             ]
         );
@@ -903,6 +1199,7 @@ mod tests {
             ]
         );
         let aux = serde_json::to_value(AuxDataResponse {
+            rules_total: 0, rule_source: RuleSource::default(),
             code: 200,
             message: "ok".into(),
             page: 1,
@@ -914,7 +1211,7 @@ mod tests {
         .expect("serialize");
         assert_eq!(
             sorted_keys(&aux),
-            ["code", "data", "message", "page", "page_size", "total"]
+            ["code", "data", "message", "page", "page_size", "rule_source", "rules_total", "total"]
         );
         let collision = serde_json::to_value(CollisionDataResponse {
             success: true,
@@ -986,6 +1283,7 @@ mod tests {
             .check()
             .unwrap();
         let run = CheckRunRecord {
+            bran_refno: None, attr_refnos: None,
             run_id: "rc-handoff-1".to_string(),
             project: "AMS".to_string(),
             mdb: "/ALL".to_string(),
@@ -1014,6 +1312,8 @@ mod tests {
         rc_store.create_run(&run).await.unwrap();
 
         let finding = CheckRunFinding {
+            exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
+            kind: "violation".into(), effective_requirement: String::new(), reason: None,
             run_id: "rc-handoff-1".to_string(),
             seq: 0,
             engine: "spatial".to_string(),
@@ -1044,7 +1344,7 @@ mod tests {
             .unwrap();
 
         // 1. aux-data 规则查询命中 refno=7997_100，并校验分页 total 与 limit=0 口径
-        let (items, total_active) = query_rule_items_on(&db, &["7997_100".to_string()], 20, 0)
+        let (items, total_active) = read_rule_page(&rc_store, &run.run_id, &["7997_100".to_string()], 20, 0, None)
             .await
             .unwrap();
         assert_eq!(total_active, 1);
@@ -1052,7 +1352,7 @@ mod tests {
         assert_eq!(items[0].fingerprint, finding.fingerprint);
         assert!(items[0].witness.is_some());
 
-        let (zero_items, zero_total) = query_rule_items_on(&db, &["7997_100".to_string()], 0, 0)
+        let (zero_items, zero_total) = read_rule_page(&rc_store, &run.run_id, &["7997_100".to_string()], 0, 0, None)
             .await
             .unwrap();
         assert!(zero_items.is_empty());
@@ -1080,6 +1380,131 @@ mod tests {
         assert!(handoff.record_id.starts_with("slot-"));
         assert_eq!(handoff.waiver_status, Some(WaiverStatus::UnderReview));
         assert!(handoff.viewpoint.witness_line.is_some());
+        let request = AuxDataRequest {
+            project_id: "2410".into(),
+            form_id: handoff.form_id.clone(),
+            task_id: Some(handoff.task_id.clone()),
+            rule_run_id: None,
+            history_run_id: None,
+            model_refnos: vec!["7997_100".into()],
+            major: "BZ".into(),
+            requester_id: "u-001".into(),
+            page: 1,
+            page_size: 100,
+            new_search: None,
+        };
+        let binding = resolve_binding(&db, &request)
+            .await
+            .unwrap()
+            .expect("bound review task");
+        let identity = RuleModelIdentity {
+            project: run.project.clone(),
+            mdb: run.mdb.clone(),
+            namespace: run.namespace.clone(),
+        };
+        let latest = CheckRunRecord {
+            run_id: "rc-unrelated".into(),
+            status: CheckRunStatus::Degraded,
+            created_at: "2026-12-04T09:00:06Z".into(),
+            ..run.clone()
+        };
+        rc_store.create_run(&latest).await.unwrap();
+        let selected = select_rule_run(&rc_store, &identity, &binding, &request, &[])
+            .await
+            .unwrap();
+        assert_eq!(selected.status, "bound");
+        assert_eq!(selected.run_id.as_deref(), Some(run.run_id.as_str()));
+        let mut unbound = binding;
+        unbound.rule_fingerprint = Some("wrong".into());
+        assert_eq!(
+            select_rule_run(&rc_store, &identity, &unbound, &request, &[])
+                .await
+                .unwrap()
+                .status,
+            "unavailable"
+        );
+        unbound.rule_run_id = None;
+        unbound.rule_seq = None;
+        unbound.rule_fingerprint = None;
+        let mut full = run.clone();
+        full.run_id = "rc-full".into();
+        full.rule_pack_checksum = Some(aios_rule_check::governance::RulePackRecord::builtin_default("AMS").checksum);
+        full.engines = aios_rule_check::orchestrator::ALL_ENGINES
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        full.summary.automatic_scope = true;
+        full.summary.rules_run = 1;
+        full.summary.details_complete = true;
+        full.summary.rule_results.push(aios_rule_check::coverage::RuleReport {
+            assessment: aios_rule_check::coverage::Assessment::new(
+                aios_rule_check::coverage::Coverage::checked("source", 1),
+                "≥100 mm",
+                0,
+                0,
+            ),
+            ..Default::default()
+        });
+        full.watermarks = vec![aios_rule_check::DbnumWatermarkSnapshot {
+            dbnum: 7997,
+            owner_project: "AMS".into(),
+            db_type: "DESI".into(),
+            initialized: true,
+            applied_sesno: 12,
+            model_sesno: 12,
+            file_latest_sesno: 12,
+            write_status: None,
+        }];
+        rc_store.create_run(&full).await.unwrap();
+        let mut local = full.clone();
+        local.engines = vec!["spatial".into()];
+        assert!(!complete_scope(&local));
+        local = full.clone();
+        local.summary.rule_results[0].assessment.coverage.pending = 1;
+        assert!(!complete_scope(&local));
+        let current = select_rule_run(&rc_store, &identity, &unbound, &request, &full.watermarks)
+            .await
+            .unwrap();
+        assert_eq!(current.run_id.as_deref(), Some("rc-full"));
+        assert!(current.newer_incomplete);
+        assert_eq!(
+            select_rule_run(&rc_store, &identity, &unbound, &request, &[])
+                .await
+                .unwrap()
+                .status,
+            "unavailable"
+        );
+        rc_store
+            .create_run(&CheckRunRecord {
+                run_id: "rc-newer".into(),
+                created_at: "2026-12-05T09:00:06Z".into(),
+                ..full.clone()
+            })
+            .await
+            .unwrap();
+        let mut wrong = request;
+        wrong.rule_run_id = Some("rc-full".into());
+        assert_eq!(
+            select_rule_run(&rc_store, &identity, &unbound, &wrong, &full.watermarks)
+                .await
+                .unwrap()
+                .run_id
+                .as_deref(),
+            Some("rc-full")
+        );
+        wrong.rule_run_id = Some("rc-unrelated".into());
+        assert_eq!(
+            select_rule_run(&rc_store, &identity, &unbound, &wrong, &full.watermarks)
+                .await
+                .unwrap()
+                .status,
+            "unavailable"
+        );
+        wrong.project_id = "other".into();
+        assert!(resolve_binding(&db, &wrong).await.unwrap().is_none());
+        wrong.project_id = "2410".into();
+        wrong.model_refnos = vec!["1/999".into()];
+        assert!(resolve_binding(&db, &wrong).await.unwrap().is_none());
 
         // P0-1 & P0-2 & P1-6 实跑防回归：以生产 TaskRow / ReviewRecordRow 反序列化，并核验 review_forms 主单
         let mut task_resp = db
@@ -1139,7 +1564,7 @@ mod tests {
             .await
             .unwrap();
         let (after_accept, after_total) =
-            query_rule_items_on(&db, &["7997_100".to_string()], 20, 0)
+            read_rule_page(&rc_store, &run.run_id, &["7997_100".to_string()], 20, 0, None)
                 .await
                 .unwrap();
         assert!(
