@@ -522,11 +522,13 @@ dependencies = [
  "hyper 1.6.0",
  "hyper-util",
  "indexmap 2.14.0",
+ "libc",
  "log",
  "matrixmultiply",
  "memchr",
  "mime_guess",
  "miniz_oxide",
+ "mio",
  "num-bigint",
  "num-complex",
  "num-integer",
@@ -579,7 +581,7 @@ dependencies = [
 [[package]]
 name = "aios_core"
 version = "0.2.2"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=f34be47fba4e662fea84510e4eb18cb2d76ad57f#f34be47fba4e662fea84510e4eb18cb2d76ad57f"
+source = "git+https://github.com/happyrust/old-aios-core.git?rev=f5886db927ac2e8c98e3ff1287cccfea4a9787d0#f5886db927ac2e8c98e3ff1287cccfea4a9787d0"
 dependencies = [
  "anyhow",
  "approx 0.5.1",

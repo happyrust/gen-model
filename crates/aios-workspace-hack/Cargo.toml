@@ -84,6 +84,12 @@ uuid = { version = "=1.24.0", features = ["rng", "serde", "sha1", "std", "v4", "
 winapi = { version = "=0.3.9", default-features = false, features = ["cfg", "consoleapi", "errhandlingapi", "evntrace", "fileapi", "handleapi", "in6addr", "inaddr", "knownfolders", "minwinbase", "ntsecapi", "objbase", "processenv", "shlobj", "winbase", "windef", "winerror", "winioctl"] }
 zip = { version = "=4.0.0", default-features = false, features = ["_deflate-any", "deflate", "deflate-flate2", "deflate-flate2-zlib-rs", "deflate-zopfli"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "=0.2.189", features = ["extra_traits", "std"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mio = { version = "=1.2.2", features = ["log", "net", "os-ext", "os-poll"] }
+
 [build-dependencies]
 mime_guess = { version = "=2.0.5", features = ["rev-mappings"] }
 petgraph = { version = "=0.6.5", features = ["graphmap", "matrix_graph", "serde", "serde-1", "serde_derive", "stable_graph"] }
