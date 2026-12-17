@@ -731,9 +731,9 @@ mod tests {
     /// 仓库已有的会话归档含整个 SITE 同名重建。这里选到分钟边界，和三端实际输入一致。
     #[test]
     fn rebuilt_site_hides_only_unchanged_pairs_and_keeps_resized_member_under_its_unit() {
-        use chrono::{Local, TimeZone};
         use crate::e3d_direct::direct_store::DbPin;
         use crate::model_domain::cata_closure::InMemoryCataLocator;
+        use chrono::{Local, TimeZone};
         use std::fs::File;
         use std::path::Path;
 
@@ -767,7 +767,7 @@ mod tests {
             temp.path().to_owned(),
         )
         .unwrap();
-        // 会话页只存本地钟面时间，查询边界与 SessionStamp::local_time 使用同一时区。
+        // 查询边界与 SessionStamp::local_time 一样，按本地时区解释会话页的 DATE 字段。
         let query = |by_name, by_unit| ViewQuery {
             dbnum: 8000,
             site: Some("/AIOS-SUITE-8000".into()),
