@@ -464,7 +464,7 @@ async fn scenario_5_duplicate_location_conflict_raised_and_cleared_on_rename() {
     let t0 = DateTime::<Utc>::from_timestamp(1_750_004_000, 0).unwrap();
     let env = ClusterEnv::new(t0);
     let site_a = TestSite::new(&env, "site-a", "site-dup", vec![6000], 9501);
-    let mut site_b = TestSite::new(&env, "site-b", "site-dup", vec![6001], 9502);
+    let mut site_b = TestSite::new(&env, "site-b", "SITE-DUP", vec![6001], 9502);
 
     write_synthetic_e3d_db(&site_a.db_path("scb6000_0001"), 6000, 7);
     write_synthetic_e3d_db(&site_b.db_path("scb6001_0001"), 6001, 7);
@@ -487,6 +487,9 @@ async fn scenario_5_duplicate_location_conflict_raised_and_cleared_on_rename() {
     })
     .await;
 
+    site_a.relay.push().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(site_a.relay.status().await.conflicts.iter().any(|c| c.kind == "duplicate_location"));
     site_b.location = "site-b".to_string();
     site_b.configure_and_activate("scb-s5").await;
     site_a.relay.push().await.unwrap();
@@ -637,4 +640,40 @@ async fn rotation_preserves_member_options() {
     let c = site.relay.put_config(next).await.unwrap().config;
     assert_eq!((c.detect_interval_secs, c.manifest_interval_secs, c.backup_keep, c.inbox_max_attempts), (15, 60, 7, 5));
     assert!(c.require_signature && c.readonly_copies);
+}
+
+#[tokio::test]
+async fn activation_receipt_tracks_disk_and_runtime_with_a_frozen_clock() {
+    let env = ClusterEnv::new(DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap());
+    let site = TestSite::new(&env, "alpha", "A", vec![101], 8101);
+    let ready = site.configure_and_activate("receipt").await.status;
+    let old = ready.running_generation.unwrap();
+    assert_eq!(ready.config_generation, Some(old));
+    assert!(!ready.pending_activation);
+    let mut change = site.put_config_input("receipt");
+    change.shared_secret = Some(uuid::Uuid::new_v4().simple().to_string());
+    change.check_only = true;
+    assert!(!site.relay.put_config(change.clone()).await.unwrap().saved);
+    assert_eq!(site.relay.status().await.config_generation, Some(old));
+    change.check_only = false;
+    let saved = site.relay.put_config(change.clone()).await.unwrap();
+    assert!(saved.pending_activation);
+    let new = saved.config.generation.unwrap();
+    assert_ne!(old, new);
+    let stale = site.relay.status().await;
+    assert!(stale.active && stale.pending_activation);
+    assert_eq!(stale.running_generation, Some(old));
+    assert_eq!(stale.config_generation, Some(new));
+    assert_eq!(site.relay.get_config().await.config.unwrap().generation, Some(new));
+    change.location_dbs = vec![102];
+    let target = site.relay.put_config(change).await.unwrap().config;
+    assert_eq!(target.updated_at, saved.config.updated_at);
+    assert_ne!(target.generation, Some(new));
+    assert_eq!(site.relay.status().await.location_dbs, Some(vec![101]));
+    let current = site.relay.activate().await.unwrap().status;
+    assert_eq!(current.location_dbs, Some(vec![102]));
+    assert_eq!(current.running_generation, target.generation);
+    assert!(!current.pending_activation);
+    site.relay.stop().await.unwrap();
+    assert_eq!(site.relay.status().await.running_generation, None);
 }

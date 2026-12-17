@@ -668,8 +668,14 @@ pub(crate) async fn run_relay_watch(options: RelaySyncOptions) -> anyhow::Result
             return Ok(());
         }
         let interval = config.detect_interval_secs.max(1);
-        let sleep_dur = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
+        let regular_wait = detect_interval_override.unwrap_or_else(|| Duration::from_secs(interval));
         let outcome = run_cycle(&config, &paths, &probe_cache, &project_roots, &files, &publisher, &mut state).await;
+        // 新指纹仍须由下一轮独立扫描确认。只有待确认的轮次缩短等待。
+        let sleep_dur = if outcome.as_ref().is_ok_and(|report| report.debounced != 0) {
+            regular_wait.min(Duration::from_secs(2))
+        } else {
+            regular_wait
+        };
         let broadcast_now = outcome.as_ref().map(|report| report.broadcast > 0).unwrap_or(false);
         match &outcome {
             Ok(report) if report.is_quiet() => log::debug!(

@@ -68,6 +68,7 @@ pub fn router(ctx: CollabCtx) -> Router {
         .route("/api/v1/collab/test-broker", post(test_broker))
         .route("/api/v1/collab/inbox", get(inbox_list))
         .route("/api/v1/collab/activity", get(activity))
+        .route("/api/v1/collab/events", get(events))
         .route("/api/v1/collab/inbox/{id}/retry", post(inbox_retry))
         .route("/api/v1/collab/push", post(push))
         .route("/api/v1/collab/pull", post(pull))
@@ -236,6 +237,14 @@ async fn inbox_retry(State(ctx): State<CollabCtx>, AxumPath(id): AxumPath<String
 #[derive(Debug, Deserialize)]
 struct ActivityQuery {
     recent: Option<u32>,
+}
+
+async fn events(
+    State(ctx): State<CollabCtx>,
+    query: Result<Query<relay::EventQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<relay::EventPage>, ApiError> {
+    let Query(q) = query.map_err(|_| ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_param", "无效的事件查询"))?;
+    ctx.relay.events(q).await.map(Json).map_err(map_relay_error)
 }
 
 async fn activity(State(ctx): State<CollabCtx>, Query(query): Query<ActivityQuery>) -> Result<Json<Value>, ApiError> {
@@ -508,11 +517,12 @@ mod tests {
             ("POST", "/api/v1/collab/test-broker"),
             ("GET", "/api/v1/collab/inbox"),
             ("GET", "/api/v1/collab/activity"),
+            ("GET", "/api/v1/collab/events"),
             ("POST", "/api/v1/collab/inbox/nope/retry"),
             ("POST", "/api/v1/collab/push"),
             ("POST", "/api/v1/collab/pull"),
         ];
-        assert_eq!(routes.len(), 14);
+        assert_eq!(routes.len(), 15);
         for (method, uri) in routes {
             let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} -> {body}");
@@ -1016,6 +1026,20 @@ mod tests {
             assert_eq!(body["code"], "collab.invalid_param");
             assert_eq!(body["detail"]["param"], "recent");
         }
+    }
+
+    #[tokio::test]
+    async fn events_are_read_only_with_strict_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        for bad in ["limit=501", "limit=0", "after=-1", "before=1&after=0", "dbnum=x"] {
+            let (code, _) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", &format!("/api/v1/collab/events?{bad}"), "").await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+        let (code, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/events?after=0", "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, json!({"events": [], "limit": 100, "oldest_id": null}));
+        assert!(!ctx.relay.paths().sqlite.exists());
     }
 
     #[tokio::test]

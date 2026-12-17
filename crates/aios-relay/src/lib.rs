@@ -9,6 +9,8 @@ mod clock;
 mod config;
 mod conflicts;
 mod db_index;
+mod events;
+pub use events::{Event, EventPage, EventQuery};
 mod health;
 mod inbound;
 mod outbound;
@@ -211,6 +213,7 @@ pub struct RelayConfigView {
     pub backup_keep: usize,
     pub inbox_max_attempts: u32,
     pub updated_at: Option<String>,
+    pub generation: Option<uuid::Uuid>,
 }
 
 impl From<&RelayConfig> for RelayConfigView {
@@ -236,6 +239,7 @@ impl From<&RelayConfig> for RelayConfigView {
             backup_keep: config.backup_keep,
             inbox_max_attempts: config.inbox_max_attempts,
             updated_at: config.updated_at.clone(),
+            generation: config.generation,
         }
     }
 }
@@ -384,6 +388,9 @@ impl From<ResumeSnapshot> for ResumeStatusView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusSnapshot {
+    pub config_generation: Option<uuid::Uuid>,
+    pub running_generation: Option<uuid::Uuid>,
+    pub pending_activation: bool,
     pub configured: bool,
     pub active: bool,
     pub intent: &'static str,
@@ -576,6 +583,7 @@ impl Relay {
             readonly_copies: input.readonly_copies.or_else(|| member.map(|c| c.readonly_copies)).unwrap_or(true),
             backup_keep: input.backup_keep.map(|n| n as usize).or_else(|| member.map(|c| c.backup_keep)).unwrap_or(2),
             inbox_max_attempts: input.inbox_max_attempts.or_else(|| member.map(|c| c.inbox_max_attempts)).unwrap_or(12),
+            generation: previous.as_ref().and_then(|c| c.generation),
             updated_at: previous.as_ref().and_then(|c| c.updated_at.clone()),
         };
         if let Some(error) = config::validate(&candidate).into_iter().next() {
@@ -588,6 +596,7 @@ impl Relay {
         }
         let saved = !input.check_only;
         if saved {
+            candidate.generation = Some(uuid::Uuid::new_v4());
             candidate.updated_at = Some(self.core.clock.now_utc().to_rfc3339());
             config::write_relay_toml(&self.core.paths, &candidate).map_err(|(is_invalid, msg)| {
                 if is_invalid {
@@ -613,7 +622,7 @@ impl Relay {
         };
         let pending_activation = running_config
             .as_ref()
-            .is_some_and(|running| (saved || previous.is_some()) && !running.same_except_stamp(compared));
+            .is_some_and(|running| (saved || previous.is_some()) && running.as_ref() != compared);
         Ok(PutConfigOutcome {
             saved,
             active,
@@ -920,6 +929,9 @@ impl Relay {
         let resume_snap = self.core.resume.snapshot();
         let publish = self.core.manifest.publish_snapshot();
         StatusSnapshot {
+            config_generation: file_config.and_then(|c| c.generation),
+            running_generation: view.config.as_ref().and_then(|c| c.generation),
+            pending_activation: file_config != view.config.as_deref(),
             configured,
             active: view.active,
             intent,

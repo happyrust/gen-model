@@ -1,4 +1,4 @@
-//! 中继唯一 SQLite 持久层（ADR-105）：集中持有全部 9 张在用表 DDL、WAL PRAGMA、连接与事务。
+//! 中继唯一 SQLite 持久层（ADR-105）：集中持有全部在用表 DDL、WAL PRAGMA、连接与事务。
 //! 只读查询在库文件尚未创建时不建库不建表；读写侧在文件被删除或表缺失时自动重建。
 
 use std::collections::{BTreeMap, HashMap};
@@ -124,6 +124,37 @@ CREATE TABLE IF NOT EXISTS ref0_owner (
     PRIMARY KEY (dbnum, ref0)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS unique_ref0_owner_ref0 ON ref0_owner(ref0);
+
+CREATE TABLE IF NOT EXISTS relay_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL, kind TEXT NOT NULL, peer TEXT NOT NULL,
+    dbnum INTEGER, sesno INTEGER, attempt INTEGER
+);
+CREATE INDEX IF NOT EXISTS relay_events_by_db ON relay_events(dbnum,id);
+CREATE INDEX IF NOT EXISTS relay_events_by_peer ON relay_events(peer COLLATE NOCASE,id);
+CREATE TRIGGER IF NOT EXISTS relay_event_enqueue AFTER INSERT ON relay_inbox BEGIN
+    INSERT INTO relay_events(ts,kind,peer,dbnum,sesno)
+    VALUES(NEW.created_at,'enqueued',NEW.location,NEW.dbnum,NEW.declared_sesno);
+END;
+CREATE TRIGGER IF NOT EXISTS relay_event_inbox AFTER UPDATE ON relay_inbox
+WHEN NEW.state IN ('done','dead','superseded','pending') BEGIN
+    INSERT INTO relay_events(ts,kind,peer,dbnum,sesno,attempt)
+    VALUES(NEW.updated_at,CASE
+        WHEN NEW.state='done' AND NEW.last_status='skipped' THEN 'skipped'
+        WHEN NEW.state='done' THEN 'landed'
+        WHEN NEW.state='dead' AND NEW.last_status='settle_failed' THEN 'settle_failed'
+        WHEN NEW.state='dead' THEN 'dead'
+        WHEN NEW.state='superseded' THEN 'superseded'
+        WHEN NEW.msg_id<>OLD.msg_id THEN 'token_refreshed'
+        WHEN NEW.attempts>OLD.attempts THEN 'attempt_failed'
+        ELSE 'retried' END,
+        NEW.location,NEW.dbnum,NEW.declared_sesno,
+        CASE WHEN NEW.state='done' THEN OLD.attempts+1 ELSE NULLIF(NEW.attempts,0) END);
+END;
+CREATE TRIGGER IF NOT EXISTS relay_event_prune AFTER INSERT ON relay_events
+WHEN NEW.id % 256 = 0 BEGIN
+    DELETE FROM relay_events WHERE id <= NEW.id - 50000;
+END;
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -630,6 +661,34 @@ impl RelayStore {
         })
     }
 
+    pub fn events_ro(&self, q: crate::EventQuery, limit: u32) -> rusqlite::Result<crate::EventPage> {
+        let empty = || crate::EventPage { events: vec![], oldest_id: None, limit };
+        self.with_ro(empty(), |conn| {
+            if !table_exists(conn, "relay_events") { return Ok(empty()); }
+            let tx = conn.unchecked_transaction()?;
+            let filter = "WHERE (?1 IS NULL OR dbnum=?1) AND (?2 IS NULL OR peer=?2 COLLATE NOCASE)
+                AND (?3 IS NULL OR instr(','||?3||',', ','||kind||',')>0)";
+            let oldest_id = tx.query_row(&format!("SELECT MIN(id) FROM relay_events {filter}"),
+                params![q.dbnum, q.peer, q.kind], |r| r.get(0))?;
+            let order = if q.after.is_some() { "ASC" } else { "DESC" };
+            let sql = format!("SELECT id,ts,kind,peer,dbnum,sesno,attempt FROM relay_events {filter}
+                AND id < ?4 AND id > ?5 ORDER BY id {order} LIMIT ?6");
+            let events = tx.prepare(&sql)?.query_map(
+                params![q.dbnum, q.peer, q.kind, q.before.unwrap_or(i64::MAX), q.after.unwrap_or(0), limit],
+                |r| {
+                    let peer: String = r.get(3)?;
+                    Ok(crate::Event {
+                        id: r.get(0)?, ts: r.get(1)?, kind: r.get(2)?,
+                        peer: if super::config::is_ident(&peer) { peer } else { String::new() },
+                        dbnum: r.get(4)?, sesno: r.get(5)?, attempt: r.get(6)?,
+                    })
+                },
+            )?.collect::<rusqlite::Result<Vec<_>>>()?;
+            tx.commit()?;
+            Ok(crate::EventPage { events, oldest_id, limit })
+        })
+    }
+
     pub fn inbox_counts_ro(&self) -> rusqlite::Result<InboxCounts> {
         self.with_ro(InboxCounts::default(), |conn| {
             if !table_exists(conn, "relay_inbox") {
@@ -993,6 +1052,17 @@ fn insert_ledger_row(conn: &Connection, row: &LedgerRow) -> rusqlite::Result<()>
             created_at,
         ],
     )?;
+    let event = match (row.direction, row.verify_status) {
+        (Direction::Outbound, VerifyStatus::Ok) => Some("published"),
+        (Direction::Outbound, VerifyStatus::Skipped) => Some("publish_skipped"),
+        (Direction::Outbound, _) => Some("publish_failed"),
+        (Direction::Inbound, VerifyStatus::Rejected) => Some("rejected"),
+        _ => None,
+    };
+    if let Some(kind) = event {
+        conn.execute("INSERT INTO relay_events(ts,kind,peer,dbnum,sesno) VALUES(?1,?2,?3,?4,?5)",
+            params![created_at, kind, row.location, dbnum_from_file_name(&row.file_name), row.sesno_to])?;
+    }
     if !changes.is_empty() {
         let mut stmt = conn.prepare_cached(
             "INSERT OR IGNORE INTO e3d_sync_changes (ledger_id, refno, kind) VALUES (?1, ?2, ?3)",
@@ -1495,6 +1565,27 @@ fn db_file_count_in(conn: &Connection) -> rusqlite::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_filters_and_cursor_replay_are_stable_and_do_not_log_payloads() {
+        use crate::EventQuery;
+        let store = RelayStore::in_memory().unwrap();
+        let mut row = LedgerRow::new("opaque", Direction::Outbound, "Alpha", "ams8000_0001", VerifyStatus::Ok);
+        row.verify_detail = Some("never-disclose".into());
+        store.record_ledger_blocking(&[row.clone(), row.clone()]).unwrap();
+        row.verify_status = VerifyStatus::PublishFailed;
+        store.record_ledger_blocking(&[row]).unwrap();
+        let query = || EventQuery { dbnum: Some(8000), peer: Some("alpha".into()), kind: Some("published,publish_failed".into()), ..Default::default() };
+        let page = store.events_ro(query(), 2).unwrap();
+        assert_eq!(page.oldest_id, Some(1));
+        assert_eq!(page.events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![3,2]);
+        assert!(!serde_json::to_string(&page).unwrap().contains("never-disclose"));
+        let older = store.events_ro(EventQuery { before: Some(2), ..query() }, 2).unwrap();
+        assert_eq!(older.events[0].id, 1);
+        let newer = store.events_ro(EventQuery { after: Some(1), ..query() }, 2).unwrap();
+        assert_eq!(newer.events.iter().map(|e| e.id).collect::<Vec<_>>(), vec![2,3]);
+        assert!(store.events_ro(EventQuery { peer: Some("b".into()), ..query() }, 2).unwrap().events.is_empty());
+    }
 
     #[test]
     fn schema_and_rows_round_trip_in_memory() {

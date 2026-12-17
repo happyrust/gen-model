@@ -889,8 +889,6 @@ pub(crate) async fn handle_sync_publish(context: &RelayContext, payload: &[u8]) 
                 &sync_message.file_server_host,
                 "sync_on_own_location",
             );
-        } else if !ours_host.is_empty() {
-            context.conflicts.clear_duplicate_location(&sync_message.location);
         }
         return;
     }
@@ -956,15 +954,31 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
         log::debug!("relay-manifest 忽略本站留在旧 location={} 上的清单", manifest.location);
         return;
     }
-    if own_echo && hosts_differ(&manifest.file_server_host, &our_host) {
+    if own_echo && !group_bad && sig_rejected.is_none() && hosts_differ(&manifest.file_server_host, &our_host) {
+        // 重连可能按任意顺序收到旧保留主题和已更名站点的新清单。
+        let store = context.store.clone();
+        let host = manifest.file_server_host.clone();
+        let group = manifest.group_id.clone();
+        let location = manifest.location.clone();
+        let ts = DateTime::parse_from_rfc3339(&manifest.generated_at).ok();
+        let newer = tokio::task::spawn_blocking(move || {
+            store.list_peers_ro().unwrap_or_default().iter().any(|p| {
+                p.outcome == "ok" && serde_json::from_str::<Manifest>(&p.manifest).is_ok_and(|m| {
+                    same_ident(&m.group_id, &group) && !same_ident(&m.location, &location)
+                        && same_host(&m.file_server_host, &host)
+                        && ts.is_some() && DateTime::parse_from_rfc3339(&m.generated_at).ok() > ts
+                })
+            })
+        }).await.unwrap_or(false);
+        if newer { return; }
         context.conflicts.record_duplicate_location(
             &manifest.location,
             &our_host,
             &manifest.file_server_host,
             "manifest_on_own_topic",
         );
-    } else if own_echo && self_host && !group_bad && sig_rejected.is_none() {
-        context.conflicts.clear_duplicate_location(&manifest.location);
+    } else if !own_echo && !group_bad && sig_rejected.is_none() && !self_host {
+        context.conflicts.peer_renamed(&context.config.location, &manifest.file_server_host);
     }
     if own_echo && !group_bad {
         return;
@@ -1111,10 +1125,10 @@ pub(crate) fn plan_reconcile(
         {
             let needs_repair = match local.get(&entry.file_name) {
                 Some(copy) if !copy.present => true,
-                Some(copy) if *have == entry.sesno => copy
+                Some(copy) if *have == entry.sesno && !entry.hash.trim().is_empty() => copy
                     .hash
                     .as_deref()
-                    .is_some_and(|hash| !hash.eq_ignore_ascii_case(entry.hash.trim())),
+                    .is_some_and(|hash| !hash.is_empty() && !hash.eq_ignore_ascii_case(entry.hash.trim())),
                 _ => false,
             };
             if !needs_repair {
@@ -2153,10 +2167,12 @@ mod tests {
         assert!(warns("dbnums_overlap", "stkp"));
         handle_incoming_manifest(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
         assert!(!warns("dbnums_overlap", "stkp"));
-        handle_incoming_manifest(&context, &topic("stkb"), &wire("stkb", peer_host, &[6002])).await;
-        assert!(warns("duplicate_location", "stkb"));
+        handle_incoming_manifest(&context, &topic("STKB"), &wire("STKB", peer_host, &[6002])).await;
+        assert!(warns("duplicate_location", "STKB"));
         handle_incoming_manifest(&context, &topic("stkb"), &wire("stkb", &our_host, &[6003])).await;
-        assert!(!warns("duplicate_location", "stkb"));
+        assert!(warns("duplicate_location", "STKB"), "本站回声不能证明对端已更名");
+        handle_incoming_manifest(&context, &topic("stkp"), &wire("stkp", peer_host, &[6002])).await;
+        assert!(conflicts.as_warnings().is_empty());
     }
 
     #[test]
