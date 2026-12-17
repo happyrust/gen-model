@@ -663,6 +663,28 @@ impl ResidentRoomModel {
         self.panels.get(&panel)
     }
 
+    /// 空间范围查询只借用本代已预热的闭合网格。拿不到整块面板时交给调用方标记缺口，
+    /// 不读文件、不触发模型生成。几何判断在缓存锁外进行。
+    pub(crate) fn cached_panel_meshes(&self, panel: &ResidentPanel) -> Option<Vec<Arc<TriMesh>>> {
+        if panel.insts.is_empty() {
+            return None;
+        }
+        let meshes = self
+            .meshes
+            .inner
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        panel
+            .insts
+            .iter()
+            .map(|inst| {
+                meshes
+                    .get(&MeshKey::new(&inst.geo_hash, inst.matrix))
+                    .cloned()
+            })
+            .collect()
+    }
+
     /// 一块面板的世界坐标三角网，经共享缓存。失败逐条留着：调用方要按面板汇总
     pub(crate) fn panel_tri_meshes(
         &self,

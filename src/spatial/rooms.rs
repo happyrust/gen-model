@@ -8,7 +8,7 @@
 //! 归属不是当前代 / 没算过的候选**照常答**（Q13）：`room_status` 说清来源与缺口，不 409。
 //! 本来就不在任何一间房里），只记进 `room_status.unresolved`，不出警告。
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use aios_core::{RefU64, RefnoEnum};
@@ -312,25 +312,29 @@ fn push_room_index(rooms_of: &mut HashMap<RefU64, Vec<usize>>, member: RefU64, r
     }
 }
 
-/// 请求点到的房间 → 在册房间与它们的面板（面板 → 房间下标）。不在册的 refno → 400。
+/// 自动归房和显式选房都按 Refno 排序，保持面板下标稳定。整表只遍历一次。
 fn select_rooms(
     model: &ResidentRoomModel,
-    requested: &BTreeSet<RefU64>,
+    requested: Option<&BTreeSet<RefU64>>,
 ) -> Result<(Vec<RoomRef>, PanelRooms), SpatialQueryError> {
-    let mut rooms = Vec::with_capacity(requested.len());
+    let mut selected = BTreeMap::new();
+    for room in &model.map.rooms {
+        let refno = room.room.refno();
+        if requested.is_none_or(|ids| ids.contains(&refno)) {
+            selected.entry(refno).or_insert(room);
+        }
+    }
+    if let Some(ids) = requested
+        && let Some(missing) = ids.iter().find(|id| !selected.contains_key(*id))
+    {
+        return Err(SpatialQueryError::BadRequest(format!(
+            "rooms 里的 {} 不是在册房间（名字不含房间关键词或房间号不合规），可先 GET /api/v1/spatial/rooms 看清单",
+            RefnoEnum::from(*missing).to_pdms_str()
+        )));
+    }
+    let mut rooms = Vec::with_capacity(selected.len());
     let mut panels: PanelRooms = HashMap::new();
-    for refno in requested {
-        let Some(room) = model
-            .map
-            .rooms
-            .iter()
-            .find(|room| room.room.refno() == *refno)
-        else {
-            return Err(SpatialQueryError::BadRequest(format!(
-                "rooms 里的 {} 不是在册房间（名字不含房间关键词或房间号不合规），可先 GET /api/v1/spatial/rooms 看清单",
-                RefnoEnum::from(*refno).to_pdms_str()
-            )));
-        };
+    for (refno, room) in selected {
         let room_index = rooms.len();
         rooms.push(RoomRef {
             refno: refno.to_string(),
@@ -586,12 +590,13 @@ pub fn ensure_rooms_registered(requested: &BTreeSet<RefU64>) -> Result<(), Spati
             reason: availability.reason,
         });
     };
-    select_rooms(&model, requested).map(|_| ())
+    select_rooms(&model, Some(requested)).map(|_| ())
 }
 
 /// 自动归房按候选反查时，直管两端可能在范围外。沿用同一次查询的面板下标补齐它们。
 pub(crate) struct TreeRoomScope {
     pub scope: RoomScope,
+    pub(super) model: Option<Arc<ResidentRoomModel>>,
     endpoint_panels: Option<PanelRooms>,
 }
 
@@ -636,17 +641,14 @@ pub(crate) async fn resolve_tree_scope_with_panels(
     attrs: &dyn ElementAttributes,
 ) -> Result<TreeRoomScope, SpatialQueryError> {
     if let Some(rooms) = requested {
-        return Ok(TreeRoomScope {
-            scope: resolve_room_scope(rooms, candidates, attrs).await?,
-            endpoint_panels: None,
-        });
+        return registered_tree_scope(rooms, candidates, attrs).await;
     }
     let candidates = dedup(candidates);
     let mut result = if let Some(model) = rooms_availability().model {
-        let rooms = model.map.rooms.iter().map(|room| room.room.refno()).collect();
-        resolve_registered_scope(model, &rooms, candidates.clone(), attrs, true).await?
+        resolve_registered_scope(model, None, candidates.clone(), attrs).await?
     } else {
         TreeRoomScope {
+            model: None,
             scope: RoomScope {
                 rooms: Vec::new(),
                 members: HashSet::new(),
@@ -681,6 +683,14 @@ pub async fn resolve_room_scope(
     candidates: &[RefU64],
     attrs: &dyn ElementAttributes,
 ) -> Result<RoomScope, SpatialQueryError> {
+    Ok(registered_tree_scope(requested, candidates, attrs).await?.scope)
+}
+
+async fn registered_tree_scope(
+    requested: &BTreeSet<RefU64>,
+    candidates: &[RefU64],
+    attrs: &dyn ElementAttributes,
+) -> Result<TreeRoomScope, SpatialQueryError> {
     let availability = rooms_availability();
     let Some(model) = availability.model else {
         return Err(SpatialQueryError::RoomsUnavailable {
@@ -688,17 +698,14 @@ pub async fn resolve_room_scope(
             reason: availability.reason,
         });
     };
-    Ok(resolve_registered_scope(model, requested, dedup(candidates), attrs, false)
-        .await?
-        .scope)
+    resolve_registered_scope(model, Some(requested), dedup(candidates), attrs).await
 }
 
 async fn resolve_registered_scope(
     model: Arc<ResidentRoomModel>,
-    requested: &BTreeSet<RefU64>,
+    requested: Option<&BTreeSet<RefU64>>,
     candidates: Vec<RefU64>,
     attrs: &dyn ElementAttributes,
-    auto_group: bool,
 ) -> Result<TreeRoomScope, SpatialQueryError> {
     let (rooms, panels) = select_rooms(&model, requested)?;
     let definition_version = Some(model.input_version());
@@ -708,6 +715,7 @@ async fn resolve_registered_scope(
     let members = if candidates.is_empty() {
         Members { set: HashSet::new(), rooms_of: HashMap::new(), unresolved: 0 }
     } else if read_through {
+        let model = Arc::clone(&model);
         tokio::task::spawn_blocking(move || {
             resolve_members_in_memory(model, &panels, &candidates)
         })
@@ -717,7 +725,7 @@ async fn resolve_registered_scope(
         })?
         .map_err(SpatialQueryError::Internal)?
     } else {
-        let members = if auto_group && candidates.len() <= MEMBER_LOOKUP_LIMIT {
+        let members = if requested.is_none() && candidates.len() <= MEMBER_LOOKUP_LIMIT {
             let rooms_of = candidate_rooms(&aios_core::SUL_DB, &panels, &candidates)
                 .await
                 .map_err(SpatialQueryError::Internal)?;
@@ -734,6 +742,7 @@ async fn resolve_registered_scope(
         members
     };
     Ok(TreeRoomScope {
+        model: Some(model),
         scope: RoomScope {
             rooms,
             members: members.set,
@@ -887,7 +896,7 @@ mod tests {
             &[],
             Arc::<crate::room::resident::MeshCache>::default(),
         );
-        let (picked, panels) = select_rooms(&model, &BTreeSet::from([refno(1), refno(2)]))
+        let (picked, panels) = select_rooms(&model, Some(&BTreeSet::from([refno(1), refno(2)])))
             .expect("both rooms are registered");
         assert_eq!(
             picked
@@ -900,8 +909,12 @@ mod tests {
         assert_eq!(panels.len(), 3);
         assert_eq!(panels[&RefnoEnum::from(refno(10))], vec![0], "A101 的面板指回第 0 间");
         assert_eq!(panels[&RefnoEnum::from(refno(21))], vec![1], "B202 的面板指回第 1 间");
-        let error =
-            select_rooms(&model, &BTreeSet::from([refno(99)])).expect_err("unregistered room");
+        let (all, all_panels) = select_rooms(&model, None).unwrap();
+        assert_eq!(&all[..2], &picked);
+        assert_eq!(all[2].refno, refno(3).to_string(), "同号不同 Refno 的房间都要保留");
+        assert_eq!(all_panels, panels);
+        let error = select_rooms(&model, Some(&BTreeSet::from([refno(99)])))
+            .expect_err("unregistered room");
         assert!(
             matches!(error, SpatialQueryError::BadRequest(message) if message.contains("不是在册房间"))
         );
@@ -1097,6 +1110,7 @@ mod tests {
         let all = resolve_members_durable(&db, &panels).await.unwrap().rooms_of;
         assert_eq!(all.len(), 3);
         let mut result = TreeRoomScope {
+            model: None,
             scope: room_scope_with_member_rooms(Vec::new(), got, 0),
             endpoint_panels: Some(panels),
         };

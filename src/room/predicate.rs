@@ -233,7 +233,7 @@ pub fn classify_by_aabb(panel: &TriMesh, aabb: &Aabb) -> AabbVerdict {
 /// 「面板表面碰没碰到包围盒」这一问把盒子各向外扩的余量（mm）。记录上的世界盒与焊接后的网格差在 f32 末几位，
 /// 只贴着面板表面的元素（体积比例 0）会被不扩的盒子判成「没碰到 → 整块在外」，而真实网格是相接的
 /// （ams 7997 复核里 5 条漏判）。只扩这一问：扩了只会让更多盒子去看真实网格，不会改任何结论；`inside_count` 照旧用原盒。
-const BOX_SURFACE_MARGIN_MM: f32 = 1.0;
+pub(crate) const BOX_SURFACE_MARGIN_MM: f32 = 1.0;
 
 /// 面板表面有没有三角碰到元素包围盒（实心盒，外扩 [`BOX_SURFACE_MARGIN_MM`]）。没碰到时盒子整块在面板实体内或整块在外，
 /// 八个角点的计数才能当结论用；碰到了就必须看元素真实网格。

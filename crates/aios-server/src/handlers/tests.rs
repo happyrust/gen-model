@@ -1848,6 +1848,30 @@ fn reinitialize_scope_never_gates_sys_meta() {
 }
 
 #[test]
+fn spatial_room_intersections_are_opt_in_and_independent_of_leaf_selection() {
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/nearby/tree?x=0&y=0&z=0&radius=30&{args}")
+            .parse()
+            .unwrap();
+        let req = Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0;
+        tree_options(&req.leaves)
+    };
+    for args in [
+        "",
+        "include_intersecting_rooms=0",
+        "include_intersecting_rooms=false",
+    ] {
+        assert!(!parse(args).unwrap().include_intersecting_rooms);
+    }
+    for args in ["unit=7997_2", "other_noun=PANE", "leaf_page=1"] {
+        let options = parse(&format!("include_intersecting_rooms=1&tubes=1&{args}")).unwrap();
+        assert!(options.include_intersecting_rooms && options.tubes && options.only.is_some());
+    }
+    let error = parse("include_intersecting_rooms=maybe").unwrap_err();
+    assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
     use aios_database::spatial::tree_view::{LeafSelector, room_tree_params};
 
@@ -1855,10 +1879,10 @@ fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
         let uri = format!("/api/v1/spatial/rooms/7997_1/tree?{args}").parse().unwrap();
         Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0
     };
-    let request = parse("leaf_page=2&tubes=1&radius=15");
+    let request = parse("leaf_page=2&tubes=1&radius=15&include_intersecting_rooms=1");
     let options = tree_options(&request.leaves).unwrap();
     assert_eq!(options.only, Some(LeafSelector::Page(2.try_into().unwrap())));
-    assert!(options.tubes);
+    assert!(options.tubes && options.include_intersecting_rooms);
     let room = RefU64::from_two_nums(7997, 1);
     let params = room_tree_params(room, &request.query).unwrap();
     assert_eq!(params.target, query::Target::Refno(room));
