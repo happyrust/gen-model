@@ -147,7 +147,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
         }
         stashed.insert(case.start, init.stash_records.iter().map(String::as_str).collect());
     }
-    for step in &case.steps {
+    for (index, step) in case.steps.iter().enumerate() {
         let label = format!("用例 {} 步 → {}", case.name, step.to);
         if let Some(floor) = step.seed_model_sesno_while_down
             && (!step.hold_primary || step.fail_roots.is_empty() || step.push_while_down
@@ -167,6 +167,16 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
                 || base >= step.to || step.expect_in_sync.get(&case.dbnum) != Some(&step.to))
         {
             problems.push(format!("{label}: expect_startup_model_base 需在清除故障或启用模型后冷启动，主库不动，起点低于目标且 expect_in_sync 包含主库目标"));
+        }
+        if step.interrupt_model_rebuild && !step.hold_primary {
+            problems.push(format!("{label}: 模型中断测试需要主库保持在目标会话"));
+        }
+        if step.pause_at_finish && (step.merge_rebuild.is_none() || step.expect_model_sesno_stay.is_none()
+            || !case.steps.get(index + 1).is_some_and(|next| {
+                next.hold_primary && next.clear_fail_injection && next.expect_startup_model_base == Some(0)
+            }))
+        {
+            problems.push(format!("{label}: pause_at_finish 需要合并重算、水位断言和紧随其后的整库恢复步"));
         }
         if step.merge_rebuild.is_some() && (step.hold_primary || step.no_wait || step.push_while_down
             || step.half.is_some() || step.race.is_some() || step.kill_on_log.is_some()
@@ -638,6 +648,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
     let load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
+    let mut paused_at_finish = false;
     for step in &case.steps {
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
@@ -647,6 +658,10 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         let previous_startup_tasks = step.expect_startup_model_base.map(|_| service.task_ids(case.dbnum));
         if let Some(enabled) = step.restart_model_stage {
             service.restart_model_stage(enabled);
+        }
+        if step.interrupt_model_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "模型中断前");
+            service.interrupt_model_write(case.dbnum, step.to);
         }
         let fail_roots_change: Option<(Option<String>, &str)> = if !step.fail_roots.is_empty() {
             Some((Some(step.fail_roots.join(",")), "失败注入"))
@@ -665,7 +680,13 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                     service.set_fail_roots(roots.clone());
                     service.start_again(what);
                 } else {
-                    service.restart_with_fail_roots(roots.clone(), what);
+                    if paused_at_finish {
+                        assert!(step.clear_fail_injection, "收尾暂停后必须清除故障并重启");
+                        service.restart_after_paused_failure(what);
+                        paused_at_finish = false;
+                    } else {
+                        service.restart_with_fail_roots(roots.clone(), what);
+                    }
                 }
             }
         }
@@ -716,9 +737,23 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
                 service.start_again(what);
             } else if let Some(order) = step.merge_rebuild {
+                service.mark_log();
                 service.replay_with_rebuild(case.dbnum, step.to, order, || {
                     replay_step(step.to, None, false);
                 });
+                if step.pause_at_finish {
+                    let needle = format!("dbnum {} 右端 {} 收尾后按 AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH", case.dbnum, step.to);
+                    let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+                    service.wait_for_log_after_mark(&needle, timeout, "等待原任务持久收尾")
+                        .expect("未进入收尾钩，不能验证正常恢复");
+                    let paused = service.post("queue/pause", serde_json::json!({}));
+                    assert_eq!(paused["paused"], true);
+                    let queue = service.get("queue").expect("暂停后读取运行行");
+                    assert!(queue["rows"].as_array().unwrap().iter().any(|row|
+                        row["dbnum"] == case.dbnum && row["state"] == "running"
+                            && row["intent"] == "apply_window" && row["end_sesno"] == step.to
+                    ), "暂停时原任务已离开运行槽: {queue}");
+                }
             } else {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
             }
@@ -733,6 +768,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                         )
                     });
                 eprintln!("  [kill_on_log] {line}");
+                service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
                 service.stop("一窗做到一半杀进程");
                 service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
                 service.start_again("未完成写入恢复");
@@ -860,6 +896,15 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                 step.to,
             );
             assert_step(&mut service, case, step, &what);
+            if step.pause_at_finish {
+                let queue = service.get("queue").expect("读取暂停队列");
+                assert_eq!(queue["paused"], true);
+                assert!(!queue["rows"].as_array().unwrap().iter().any(|row|
+                    row["dbnum"] == case.dbnum && row["state"] == "running"
+                ), "后继任务已抢跑: {queue}");
+                service.assert_write_state(case.dbnum, step.to, "finished", "apply_window");
+                paused_at_finish = true;
+            }
             continue;
         }
         if step.expect_batch_parked {
@@ -1253,6 +1298,7 @@ replay_cases! {
     replay_ams8000_equi_data_fail_park => "ams8000-equi-data-fail-park.json",
     replay_ams8000_equi_fail_inject => "ams8000-equi-fail-inject.json",
     replay_ams8000_model_stage_restart => "ams8000-model-stage-restart.json",
+    replay_ams8000_interrupted_model_write => "ams8000-interrupted-model-write.json",
     replay_ams8000_interrupted_write => "ams8000-interrupted-write.json",
     replay_ams8000_merged_rebuild => "ams8000-merged-rebuild.json",
     replay_ams8000_merged_rebuild_failure => "ams8000-merged-rebuild-failure.json",

@@ -7,6 +7,7 @@
   "start": 725,
   "service_env": {
     "AIOS_MODEL_REBUILD_ON_GENERATOR_CHANGE": "1",
+    "AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH": "8000/727:15000",
     "AIOS_WATCH_RECONCILE_SECS": "2",
     "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
     "AIOS_WATCH_POLL_SECS": "1"
@@ -23,6 +24,7 @@
       "fail_roots": ["24384/23257"],
       "seed": ["UPDATE dbnum_watermark:8000 SET model_generator = 'replay-old';"],
       "merge_rebuild": "model_first",
+      "pause_at_finish": true,
       "expect_intent": "apply_window",
       "expect_failed_roots": ["24384/23257"],
       "expect_model_generator": "replay-old",

@@ -195,6 +195,11 @@ pub struct Step {
     /// 暂停派发，在同一队列中按指定次序合入整库重建和数据窗，再恢复派发。
     #[serde(default)]
     pub merge_rebuild: Option<RebuildOrder>,
+    /// 持久收尾后、运行行释放前暂停派发，避免重试抢在下一步重启之前。
+    #[serde(default)]
+    pub pause_at_finish: bool,
+    #[serde(default)]
+    pub interrupt_model_rebuild: bool,
     /// 要求数据和文件到达目标会话，模型仍停在这个 sesno。
     #[serde(default)]
     pub expect_model_sesno_stay: Option<u32>,

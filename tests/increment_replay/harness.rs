@@ -625,6 +625,25 @@ impl Service {
     }
 
     /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
+        self.mark_log();
+        let before = self.task_ids(dbnum);
+        self.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+        let hook = format!("[测试钩] dbnum={dbnum} model_only writing 已落库 end={end}");
+        self.wait_for_log_after_mark(&hook, Duration::from_secs(180), "模型中断").expect("模型写入钩未到达");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.stop("终止模型写入");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.extra_env.remove("AIOS_TEST_INTERRUPT_MODEL_WRITE");
+        self.start_again("中断后恢复");
+        self.wait_startup_settled(Duration::from_secs(600), "中断后恢复");
+        let task = self.latest_terminal_task_for_intent(dbnum, end, Some("reinitialize")).expect("缺少重初始化");
+        assert!(!before.contains(task["task_id"].as_str().unwrap()));
+        assert_eq!(task["detail"]["reinit_trigger"], "interrupted_write");
+        assert_eq!(task["state"], "succeeded");
+        self.assert_write_state(dbnum, end, "finished", "initialize");
+    }
+
     pub fn restart_model_stage(&mut self, enabled: bool) {
         self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
         self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });
@@ -640,6 +659,18 @@ impl Service {
             "status": status, "intent": intent, "end_sesno": end,
         })], "dbnum={dbnum} 写入标记");
         eprintln!("  [写入标记] dbnum={dbnum} {intent} 到 {end}，状态 {status}");
+    }
+
+    /// 暂停标志会持久化。原进程退出前不放行后继，恢复只在新进程启动后发生。
+    pub fn restart_after_paused_failure(&mut self, what: &str) {
+        self.stop(what);
+        self.set_fail_roots(None);
+        self.extra_env.remove("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH");
+        self.start_again(what);
+        let paused = self.get("queue").expect("重启后查询暂停状态");
+        assert_eq!(paused["paused"], true, "未恢复测试设置的暂停标志");
+        assert_eq!(self.post("queue/resume", serde_json::json!({}))["paused"], false);
+        eprintln!("  [{what}] 新进程确认重启前暂停，已恢复派发");
     }
 
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {

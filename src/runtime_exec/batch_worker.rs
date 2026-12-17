@@ -144,6 +144,13 @@ pub(crate) async fn execute_frozen_batch(
         warnings.push(message);
         return failed_window_result(job, warnings, "写入标记未落：本批不写库");
     }
+    if job.intent == BatchIntent::ModelOnly
+        && let Some(target) = crate::runtime_exec::model_refresh::test_hook_var("AIOS_TEST_INTERRUPT_MODEL_WRITE")
+        && target == format!("{}/{}", job.dbnum, file_latest_sesno)
+    {
+        println!("[测试钩] dbnum={} model_only writing 已落库 end={file_latest_sesno}", job.dbnum);
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
     // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
     let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
