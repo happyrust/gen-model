@@ -126,14 +126,14 @@ fn default_database_host() -> String {
     "127.0.0.1".into()
 }
 
-/// `rs-server` 的普华数据中心接口与 MySQL 业务库配置摘要（绝不回传明文密码或令牌）。
+/// `rs-server` 的布置平台数据中心接口与 MySQL 业务库配置摘要（绝不回传明文密码或令牌）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RsServerConfigSummary {
     #[serde(default)]
     pub plat_url: String,
     #[serde(default)]
     pub plat_ukey_set: bool,
-    /// 普华材料库地址（只填主机名或 IP，端口在 `puhua_database_port`）
+    /// 布置平台材料库地址（只填主机名或 IP，端口在 `puhua_database_port`）
     #[serde(default)]
     pub puhua_database_ip: String,
     #[serde(default)]

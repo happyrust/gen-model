@@ -38,6 +38,11 @@ pub struct RsForwardUsersRead {
 }
 
 impl RsForwardUsersRead {
+    /// 兼容旧版 rs-server 返回的人员库提示，保留原始应答和人员信息。
+    pub fn display_reason(&self) -> String {
+        self.reason.replace("\u{666e}\u{534e}平台", "布置平台").replace("\u{666e}\u{534e}", "布置平台")
+    }
+
     pub fn ok(source: impl Into<String>, users: Vec<RsForwardUser>, reason: impl Into<String>) -> Self {
         Self { state: "ok".into(), source: source.into(), users, reason: reason.into() }
     }
@@ -1221,6 +1226,14 @@ impl HistorySeed {
     pub fn empty() -> Self {
         Self { states: Default::default(), cpu: Default::default(), mem: Default::default(), disk: Vec::new(), commit: Vec::new(), queue: Vec::new() }
     }
+}
+
+#[test]
+fn rs_forward_display_reason_keeps_fallback_details() {
+    let read = RsForwardUsersRead::ok("pdms", vec![], "未连接\u{666e}\u{534e}人员库，已回退 PDMS 用户列表");
+    assert_eq!(read.display_reason(), "未连接布置平台人员库，已回退 PDMS 用户列表");
+    let err = RsForwardUsersRead::unavailable("error", "\u{666e}\u{534e}平台连接超时");
+    assert_eq!(err.display_reason(), "布置平台连接超时");
 }
 
 #[cfg(test)]

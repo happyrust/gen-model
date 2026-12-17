@@ -7728,13 +7728,16 @@ async function collabPollActivate(step, plan, secrets, call, io) {
 	}, plan, secrets);
 	for (;;) {
 		const data = collabUnwrap(await call(statusReq));
-		if (data && data.active) return {
-			data: {
-				activated_at: data.activated_at || "",
-				active: true
-			},
-			polled: true
-		};
+		if (data && data.active) {
+			if (!step.expected_generation || data.running_generation !== step.expected_generation || data.config_generation !== step.expected_generation || data.pending_activation !== false) return null;
+			return {
+				data: {
+					activated_at: data.activated_at || "",
+					active: true
+				},
+				polled: true
+			};
+		}
 		if (Date.now() - t0 >= limit) return null;
 		if (io && io.sleep) await io.sleep(gap);
 		else await sleep$1(gap);
@@ -14458,9 +14461,9 @@ function validateRsServerConfig(svcs) {
 	if (svcs.rs_plat_url != null && svcs.rs_plat_url !== "") {
 		const u = String(svcs.rs_plat_url).trim();
 		if (u) {
-			if (u.length > 260) return "普华平台地址不能超过 260 个字符";
-			if (hasControlChar(u) || /\s/.test(u) || /["\\]/.test(u)) return "普华平台地址不能包含空白、引号、反斜杠或控制字符";
-			if (!/^https?:\/\//i.test(u)) return "普华平台地址（plat_url）须以 http:// 或 https:// 开头";
+			if (u.length > 260) return "布置平台地址不能超过 260 个字符";
+			if (hasControlChar(u) || /\s/.test(u) || /["\\]/.test(u)) return "布置平台地址不能包含空白、引号、反斜杠或控制字符";
+			if (!/^https?:\/\//i.test(u)) return "布置平台地址（plat_url）须以 http:// 或 https:// 开头";
 		}
 	}
 	if (svcs.rs_plat_ukey != null && svcs.rs_plat_ukey !== "") {
@@ -14468,41 +14471,27 @@ function validateRsServerConfig(svcs) {
 		if (k.length > 1024) return "平台令牌（plat_ukey）不能超过 1024 个字符";
 		if (hasControlChar(k)) return "平台令牌（plat_ukey）不能包含控制字符";
 	}
-	if (svcs.rs_puhua_database_ip != null && svcs.rs_puhua_database_ip !== "") {
-		const ip = String(svcs.rs_puhua_database_ip).trim();
-		if (ip) {
-			if (ip.length > 253) return "普华材料库地址不能超过 253 个字符";
-			if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return "普华材料库地址不能包含空白、引号、斜杠或控制字符";
-			if (!(ip.startsWith("[") && ip.endsWith("]")) && ip.includes(":")) return "普华材料库地址请只填 IP 或主机名，端口请在「普华材料库端口」里填";
-		}
-	}
-	if (svcs.rs_puhua_database_port != null && svcs.rs_puhua_database_port !== "") {
-		const pp = String(svcs.rs_puhua_database_port).trim();
-		if (pp) {
-			if (!/^\d+$/.test(pp)) return "普华材料库端口必须是 1 到 65535 之间的整数";
-			const n = Number(pp);
-			if (!Number.isInteger(n) || n < 1 || n > 65535) return "普华材料库端口必须是 1 到 65535 之间的整数";
-		}
-	}
-	if (svcs.rs_mysql_ip != null && svcs.rs_mysql_ip !== "") {
-		const mip = String(svcs.rs_mysql_ip).trim();
-		if (mip) {
-			if (mip.length > 253) return "MySQL 业务库地址不能超过 253 个字符";
-			if (hasControlChar(mip) || /[\s"\\/]/.test(mip)) return "MySQL 业务库地址不能包含空白、引号、斜杠或控制字符";
-			if ((mip.match(/:/g) || []).length === 1) return "MySQL 业务库地址请只填 IP 或主机名，端口请在「MySQL 端口」里填";
-		}
-	}
-	if (svcs.rs_mysql_port != null && svcs.rs_mysql_port !== "") {
-		const mp = String(svcs.rs_mysql_port).trim();
-		if (mp) {
-			if (!/^\d+$/.test(mp)) return "MySQL 业务库端口必须是 1 到 65535 之间的整数";
-			const n = Number(mp);
-			if (!Number.isInteger(n) || n < 1 || n > 65535) return "MySQL 业务库端口必须是 1 到 65535 之间的整数";
-		}
+	for (const [label, host, port, mysql] of [[
+		"布置平台材料库",
+		svcs.rs_puhua_database_ip,
+		svcs.rs_puhua_database_port,
+		false
+	], [
+		"MySQL 业务库",
+		svcs.rs_mysql_ip,
+		svcs.rs_mysql_port,
+		true
+	]]) {
+		const ip = String(host ?? "").trim();
+		if (ip.length > 253) return `${label}地址不能超过 253 个字符`;
+		if (hasControlChar(ip) || /[\s"\\/]/.test(ip)) return `${label}地址不能包含空白、引号、斜杠或控制字符`;
+		if (mysql ? (ip.match(/:/g) || []).length === 1 : ip.includes(":") && !(ip.startsWith("[") && ip.endsWith("]"))) return `${label}地址请只填 IP 或主机名，端口请在「${mysql ? "MySQL " : label}端口」里填`;
+		const p = String(port ?? "").trim();
+		if (p && (!/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535)) return `${label}端口必须是 1 到 65535 之间的整数`;
 	}
 	for (const [label, val] of [
-		["普华材料库用户名", svcs.rs_puhua_database_user],
-		["普华材料库密码", svcs.rs_puhua_database_password],
+		["布置平台材料库用户名", svcs.rs_puhua_database_user],
+		["布置平台材料库密码", svcs.rs_puhua_database_password],
 		["MySQL 用户名", svcs.rs_mysql_user],
 		["MySQL 密码", svcs.rs_mysql_password]
 	]) {
@@ -16685,7 +16674,7 @@ var useConfigStore = defineStore("config", () => {
 	const versions = ref(DEFAULT_VERSIONS.slice());
 	const passPlaceholder = ref("留空不修改（或按模板默认）");
 	const platUkeyPlaceholder = ref("输入平台令牌 plat_ukey");
-	const puhuaPassPlaceholder = ref("输入普华材料库密码");
+	const puhuaPassPlaceholder = ref("输入布置平台材料库密码");
 	const rsMysqlPassPlaceholder = ref("输入 MySQL 密码");
 	const nameLocked = ref(false);
 	const nameNote = computed$2(() => nameLocked.value ? NAME_LOCK_NOTE : "");
@@ -16840,7 +16829,7 @@ var useConfigStore = defineStore("config", () => {
 			};
 			passPlaceholder.value = db.password_set ? "已设置（留空保留原密码）" : "输入数据库密码（如 root）";
 			platUkeyPlaceholder.value = rs.plat_ukey_set ? "已设置（留空保留原令牌）" : "输入平台令牌 plat_ukey";
-			puhuaPassPlaceholder.value = rs.puhua_database_password_set ? "已设置（留空保留原密码）" : "输入普华材料库密码";
+			puhuaPassPlaceholder.value = rs.puhua_database_password_set ? "已设置（留空保留原密码）" : "输入布置平台材料库密码";
 			rsMysqlPassPlaceholder.value = rs.mysql_password_set ? "已设置（留空保留原密码）" : "输入 MySQL 密码";
 			guardCfg.value = res.guard || null;
 			nameLocked.value = res.project_name_locked === true;
@@ -18746,9 +18735,9 @@ var HeroStatusRow_default = defineComponent({
 			const rsOk = rs.state === "ok";
 			const hasUser = !!rsForward.selectedUser;
 			const parts = [];
-			if (rsForward.error) parts.push(rsForward.error);
-			else if (rsForward.fallbackReason) parts.push(rsForward.fallbackReason);
-			else if (rsForward.source) parts.push(`来源：${rsForward.source === "puhua" ? "普华人员库" : "PDMS USER"}（共 ${rsForward.users.length} 人）`);
+			const reason = rsForward.error || rsForward.fallbackReason;
+			if (reason) parts.push(reason.replace(/\u666e\u534e(?:平台)?/g, "布置平台"));
+			else if (rsForward.source) parts.push(`来源：${rsForward.source === "puhua" ? "布置平台人员库" : "PDMS USER"}（共 ${rsForward.users.length} 人）`);
 			else if (rsForward.loading) parts.push("正在加载测试人员…");
 			else if (!rsOk) parts.push("rs-server 未就绪，起好后自动拉取人员列表");
 			if (rsForward.selectedUser) parts.push(`跳转携带：${formatRsForwardUserLabel(rsForward.selectedUser)} · ${rsForward.major} · ${rsForward.role}`);
@@ -21041,6 +21030,10 @@ var useCollabStore = defineStore("collab", () => {
 	async function remove(memberKey, rotateAfter) {
 		const plan = statusPlan();
 		if (!plan || !memberKey) return;
+		if ((plan.members || []).length <= 1) {
+			ui.toast("最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。", "warn");
+			return;
+		}
 		const reduced = collabWithoutMember(plan, memberKey);
 		const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
 		const runPlan = Object.assign({}, plan, {
@@ -21389,6 +21382,10 @@ var useCollabStore = defineStore("collab", () => {
 		const plan = statusPlan();
 		const who = plan && collabMemberByKey(plan, memberKey);
 		if (!who) return;
+		if ((plan.members || []).length <= 1) {
+			ui.toast("最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。", "warn");
+			return;
+		}
 		const left = Math.max(0, (plan.members || []).length - 1);
 		s.opKind = "remove";
 		s.opMember = memberKey;
@@ -22604,7 +22601,7 @@ var CHANGELOG_RELEASES = [
 				items: [
 					"合入 ADR-110 必备数据启动入库状态展示与队列放行提示，修复日志脱敏误伤「密码本」字样的问题并支持日志一键复制。",
 					"数据管理写模式审计补齐 PASS / PASEXT / LCKPSW 等 E3D 口令属性脱敏（#403），走查基线全面去除内网真实 IP（#404）。",
-					"面板配置页与代理支持读写 rs-server 的普华库与 MySQL 连接参数。"
+					"面板配置页与代理支持读写 rs-server 的布置平台库与 MySQL 连接参数。"
 				]
 			},
 			{
@@ -34276,7 +34273,7 @@ var ConfigView_default = defineComponent({
 					}, [
 						createBaseVNode("header", _hoisted_37$7, [
 							createBaseVNode("span", _hoisted_38$7, [createVNode(SvcIcon_default, { name: "rs_server" })]),
-							_cache[32] || (_cache[32] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及普华 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
+							_cache[32] || (_cache[32] = createBaseVNode("div", { class: "cfg-group-ttl" }, [createBaseVNode("h3", { id: "cfg-grp-rs_server-t" }, "rs-server"), createBaseVNode("span", { class: "cfg-group-sub" }, "rs-plant 服务（含 plant-ui 网页）端口及布置平台 / MySQL 接口，会写进 work/rs-server/DbOption.toml")], -1)),
 							createBaseVNode("span", _hoisted_39$7, [unref(cfg).groupStates.rs_server ? (openBlock(), createElementBlock("span", {
 								key: 0,
 								class: normalizeClass(["st-pill", unref(cfg).groupStates.rs_server.cls])
@@ -34301,9 +34298,9 @@ var ConfigView_default = defineComponent({
 							max: "65535",
 							placeholder: "如 9098"
 						})], -1)),
-						_cache[39] || (_cache[39] = createBaseVNode("div", { class: "cfg-sub-title" }, "普华接口与材料库", -1)),
+						_cache[39] || (_cache[39] = createBaseVNode("div", { class: "cfg-sub-title" }, "布置平台接口与材料库", -1)),
 						createBaseVNode("div", _hoisted_41$7, [
-							_cache[33] || (_cache[33] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "普华平台地址", -1)),
+							_cache[33] || (_cache[33] = createBaseVNode("label", { for: "cfg-rs-plat-url" }, "布置平台地址", -1)),
 							_cache[34] || (_cache[34] = createBaseVNode("input", {
 								id: "cfg-rs-plat-url",
 								type: "text",
@@ -34316,7 +34313,7 @@ var ConfigView_default = defineComponent({
 								autocomplete: "new-password",
 								placeholder: unref(cfg).platUkeyPlaceholder
 							}, null, 8, _hoisted_42$7),
-							_cache[36] || (_cache[36] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">普华材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.10\"><label for=\"cfg-rs-puhua-port\">普华材料库端口</label><input id=\"cfg-rs-puhua-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-puhua-user\">普华材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">普华材料库密码</label>", 7)),
+							_cache[36] || (_cache[36] = createStaticVNode("<label for=\"cfg-rs-puhua-ip\">布置平台材料库地址</label><input id=\"cfg-rs-puhua-ip\" type=\"text\" placeholder=\"不带端口，如 10.0.0.10\"><label for=\"cfg-rs-puhua-port\">布置平台材料库端口</label><input id=\"cfg-rs-puhua-port\" type=\"number\" min=\"1\" max=\"65535\" placeholder=\"如 3306\"><label for=\"cfg-rs-puhua-user\">布置平台材料库用户名</label><input id=\"cfg-rs-puhua-user\" type=\"text\" placeholder=\"如 root\"><label for=\"cfg-rs-puhua-pass\">布置平台材料库密码</label>", 7)),
 							createBaseVNode("input", {
 								id: "cfg-rs-puhua-pass",
 								type: "password",

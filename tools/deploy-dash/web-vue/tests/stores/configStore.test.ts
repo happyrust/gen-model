@@ -544,7 +544,7 @@ describe('设置页（Spec 042）：保存前对照别的站点的端口', () =>
   });
 });
 
-describe('rs-server 普华接口与 MySQL 配置读写与校验', () => {
+describe('rs-server 布置平台接口与 MySQL 配置读写与校验', () => {
   it('loadConfig 回填 rs_server 非密字段，清空密钥并更新占位提示', async () => {
     const { cfg } = open();
     script['GET /v1/config'] = {
