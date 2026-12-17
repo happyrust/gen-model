@@ -614,3 +614,27 @@ fn scenario_7_restart_auto_resumes_when_state_intent_is_active() {
         handle.abort();
     });
 }
+
+#[tokio::test]
+async fn rotation_preserves_member_options() {
+    let t0 = DateTime::<Utc>::from_timestamp(1_750_000_000, 0).unwrap();
+    let env = ClusterEnv::new(t0);
+    let site = TestSite::new(&env, "alpha", "A", vec![101], 8101);
+    let mut first = site.put_config_input("rotation");
+    first.detect_interval_secs = Some(15);
+    first.manifest_interval_secs = Some(60);
+    first.backup_keep = Some(7);
+    first.inbox_max_attempts = Some(5);
+    site.relay.put_config(first).await.unwrap();
+    let mut next = site.put_config_input("rotation");
+    next.shared_secret = Some(TEST_SECRET.chars().rev().collect());
+    next.detect_interval_secs = None;
+    next.manifest_interval_secs = None;
+    next.backup_keep = None;
+    next.inbox_max_attempts = None;
+    next.require_signature = None;
+    next.readonly_copies = None;
+    let c = site.relay.put_config(next).await.unwrap().config;
+    assert_eq!((c.detect_interval_secs, c.manifest_interval_secs, c.backup_keep, c.inbox_max_attempts), (15, 60, 7, 5));
+    assert!(c.require_signature && c.readonly_copies);
+}

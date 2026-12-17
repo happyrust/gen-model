@@ -937,6 +937,10 @@ export const useCollabStore = defineStore('collab', () => {
   async function remove(memberKey: string, rotateAfter: boolean): Promise<void> {
     const plan = statusPlan();
     if (!plan || !memberKey) return;
+    if ((plan.members || []).length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
+      return;
+    }
     const reduced = collabWithoutMember(plan, memberKey);
     const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
     const runPlan = Object.assign({}, plan, { groupDoc: doc, plannedRev: doc.rev, secrets: secrets });
@@ -1239,6 +1243,10 @@ export const useCollabStore = defineStore('collab', () => {
     const plan = statusPlan();
     const who = plan && collabMemberByKey(plan, memberKey);
     if (!who) return;
+    if ((plan.members || []).length <= 1) {
+      ui.toast('最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。', 'warn');
+      return;
+    }
     const left = Math.max(0, ((plan.members || []).length) - 1);
     s.opKind = 'remove';
     s.opMember = memberKey;

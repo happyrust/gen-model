@@ -553,6 +553,11 @@ impl Relay {
             input.shared_secret,
             previous.as_ref().map(|c| c.shared_secret.as_str()),
         )?;
+        let member = previous.as_ref().filter(|c| {
+            c.group_id == input.group_id
+                && c.project_code == input.project_code
+                && c.location.eq_ignore_ascii_case(&input.location)
+        });
         let mut candidate = RelayConfig {
             schema: 1,
             group_id: input.group_id,
@@ -565,12 +570,12 @@ impl Relay {
             broker_password: password,
             shared_secret,
             advertise_base: input.advertise_base,
-            manifest_interval_secs: input.manifest_interval_secs.unwrap_or(300),
-            detect_interval_secs: input.detect_interval_secs.unwrap_or(30),
-            require_signature: input.require_signature.unwrap_or(true),
-            readonly_copies: input.readonly_copies.unwrap_or(true),
-            backup_keep: input.backup_keep.unwrap_or(2) as usize,
-            inbox_max_attempts: input.inbox_max_attempts.unwrap_or(12),
+            manifest_interval_secs: input.manifest_interval_secs.or_else(|| member.map(|c| c.manifest_interval_secs)).unwrap_or(300),
+            detect_interval_secs: input.detect_interval_secs.or_else(|| member.map(|c| c.detect_interval_secs)).unwrap_or(30),
+            require_signature: input.require_signature.or_else(|| member.map(|c| c.require_signature)).unwrap_or(true),
+            readonly_copies: input.readonly_copies.or_else(|| member.map(|c| c.readonly_copies)).unwrap_or(true),
+            backup_keep: input.backup_keep.map(|n| n as usize).or_else(|| member.map(|c| c.backup_keep)).unwrap_or(2),
+            inbox_max_attempts: input.inbox_max_attempts.or_else(|| member.map(|c| c.inbox_max_attempts)).unwrap_or(12),
             updated_at: previous.as_ref().and_then(|c| c.updated_at.clone()),
         };
         if let Some(error) = config::validate(&candidate).into_iter().next() {
