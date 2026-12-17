@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::io::BufRead;
 
-pub(super) const SCHEMA_VERSION: u32 = 2;
-pub(super) const ORACLE_VERSION: &str = "winding-union-local-cut-v5";
+pub(super) const SCHEMA_VERSION: u32 = 3;
+pub(super) const ORACLE_VERSION: &str = "winding-union-column-v6";
 
 pub(super) fn manifest(summary: &Value) -> Value {
     let mut row = json!({"kind":"manifest","status":"info"});
@@ -96,6 +96,30 @@ pub(super) fn set_verdict(data: &mut Value) {
         && data["processed"].as_u64().is_some_and(|n| n > 0)
         && data["processed"] == data["roots"]
         && data["scanned_roots"] == data["roots"];
+    let counts = &data["evidence_counts"];
+    let verified = complete
+        && data["observed_failures"] == 0
+        && data["issues"] == 0
+        && data["provisional_changes"] == 0
+        && data["watermark"]["model_sesno"]
+            .as_u64()
+            .is_some_and(|n| n > 0)
+        && data["watermark"]["model_sesno"] == data["watermark"]["applied_sesno"]
+        && data["watermark"]["model_room_generation"] == data["generation"]
+        && data["distinct_elements"].as_u64().is_some_and(|n| n > 0)
+        && counts["source_replay"] == 1
+        && counts["root_replay"] == data["roots"]
+        && counts["shadow_primary"] == data["distinct_elements"]
+        && counts["room_union"].as_u64().is_some_and(|n| n > 0)
+        && counts.get("pair").is_none()
+        && counts.get("stored_fields").is_none();
+    data["v2_verdict"] = json!(if verified {
+        "passed"
+    } else if data["issues"].as_u64().is_some_and(|n| n > 0) {
+        "failed"
+    } else {
+        "incomplete"
+    });
     data["confidence"] = json!(if complete { "complete" } else { "incomplete" });
     data["verdict"] = json!(if data["issues"].as_u64().is_some_and(|n| n > 0) {
         "failed"
@@ -233,6 +257,23 @@ impl Candidates {
                 ),
             "接触类型无效"
         );
+        if matches!(status, "agree" | "review") {
+            let [lo, hi]: [f64; 2] = serde_json::from_value(row["interval"].clone())?;
+            let value = row["v3_fraction"].as_f64().context("候选无交叠比例")?;
+            ensure!(
+                lo >= 0.
+                    && hi <= 1.
+                    && lo <= hi
+                    && (value - lo).abs() <= 0.001
+                    && (value - hi).abs() <= 0.001
+                    && (lo > 0. || hi == 0.)
+                    && (lo > 0.) == (value > 0.)
+                    && row["v2_member"] == (lo > 0. || !contact.is_null())
+                    && (status == "review") == !contact.is_null()
+                    && (contact.is_null() || hi == 0.),
+                "独立区间、接触或归属与结论不符"
+            );
+        }
         if let Some(f) = row.get("v3_fraction") {
             let f = f.as_f64().context("无效比例")?;
             ensure!((0.0..=1.0).contains(&f), "比例越界");
@@ -314,6 +355,12 @@ struct Validator {
     evaluated: BTreeSet<String>,
     without_instances: BTreeSet<String>,
     invalid_rooms: BTreeSet<String>,
+    replay: BTreeMap<RefNo, Elements>,
+    zones: BTreeSet<RefNo>,
+    replay_summary: Option<Value>,
+    outside: BTreeSet<String>,
+    no_member: BTreeSet<String>,
+    gaps: BTreeSet<String>,
     complete_primaries: bool,
     unmarked_inputs: bool,
 }
@@ -446,9 +493,25 @@ impl Validator {
                     );
                 } else {
                     let ids = candidates.unwrap_or_default().verify(row)?;
+                    if row["status"] == "review"
+                        && row["v2_primary"].is_null()
+                        && row["v3_primary"].is_null()
+                    {
+                        self.no_member.insert(e.to_owned());
+                    }
                     self.complete_primaries |= row["status"] == "review";
                     self.checked.scope.candidates.insert(e.to_owned(), ids);
                 }
+            }
+            "outside_verified" => {
+                ensure!(
+                    self.classes.insert(e.to_owned())
+                        && self.outside.insert(e.to_owned())
+                        && row["status"] == "info"
+                        && row["sub"] == "outside"
+                        && row["rooms"] == json!([]),
+                    "未匹配构件的证据不符"
+                );
             }
             "pair" | "stored_fields" => ensure!(row.get("status").is_none(), "附属明细状态错误"),
             "primary_query_mismatch" => ensure!(row["status"] == "fail", "查询明细状态错误"),
@@ -482,6 +545,62 @@ impl Validator {
         } else {
             match kind {
                 "root_inventory" => self.root(row)?,
+                "root_replay" => {
+                    let id = root_id(field(row, "root")?, self.dbnum)?;
+                    let zone = root_id(field(row, "zone")?, self.dbnum)?;
+                    let elements: Elements = serde_json::from_value(row["elements"].clone())?;
+                    let nodes = row["nodes"].as_u64().context("重放缺少节点数")?;
+                    ensure!(
+                        row["status"] == "info"
+                            && nodes > 0
+                            && row["line_only"].as_u64().is_some_and(|n| n <= nodes)
+                            && row["session"] == self.checked.summary["watermark"]["model_sesno"]
+                            && row["empty"] == elements.is_empty()
+                            && self.replay.insert(id, elements).is_none(),
+                        "重复或无效根重放"
+                    );
+                    self.zones.insert(zone);
+                }
+                "source_replay" => {
+                    ensure!(
+                        self.replay_summary.is_none()
+                            && row["status"] == "info"
+                            && row["session"] == self.checked.summary["watermark"]["model_sesno"],
+                        "重复或无效源重放"
+                    );
+                    self.replay_summary = Some(row.clone());
+                }
+                "catalogue_gap" => {
+                    root_id(field(row, "zone")?, self.dbnum)?;
+                    field(row, "detail")?;
+                    field(row, "noun")?;
+                    ensure!(
+                        row["status"] == "review"
+                            && self.gaps.insert(field(row, "element")?.to_owned()),
+                        "重复或无效目录缺口"
+                    );
+                }
+                "source_explained" => {
+                    let proof = &row["proof"];
+                    root_id(field(proof, "zone")?, self.dbnum)?;
+                    field(proof, "detail")?;
+                    ensure!(
+                        row["status"] == "info"
+                            && field(row, "noun")? == field(proof, "noun")?
+                            && proof["session"] == self.checked.summary["watermark"]["model_sesno"]
+                            && matches!(
+                                field(proof, "basis")?,
+                                "consumed" | "non_solid" | "line_only" | "no_visible_solid"
+                            )
+                            && self
+                                .without_instances
+                                .insert(field(row, "element")?.to_owned()),
+                        "非独立节点证据不符"
+                    );
+                }
+                "source_unverified" => ensure!(row["status"] == "unknown", "源未验证"),
+                "outside_verified" => self.element(row, kind)?,
+
                 "instance_sources" => self.source(row)?,
                 "empty_root" | "read_failure" => {
                     let root = root_id(field(row, "root")?, self.dbnum)?;
@@ -599,10 +718,53 @@ impl Validator {
         );
         let shared = self.sources.values().filter(|s| s.roots.len() > 1).count();
         ensure!(summary["shared_elements"] == shared, "共享构件数不符");
+        if let Some(proof) = &self.replay_summary {
+            let instances = self
+                .checked
+                .scope
+                .instances
+                .values()
+                .try_fold(0u64, |a, n| a.checked_add(*n))
+                .context("实例数溢出")?;
+            ensure!(
+                self.replay.keys().eq(roots.keys())
+                    && proof["roots"] == count
+                    && proof["instances"] == instances
+                    && proof["elements"] == self.sources.len()
+                    && proof["catalogue_gaps"] == self.gaps.len()
+                    && proof["zones"]
+                        .as_u64()
+                        .is_some_and(|n| n >= self.zones.len() as u64)
+                    && proof["nodes"].as_u64().is_some_and(|n| n >= count as u64)
+                    && proof["without_instances"] == self.without_instances.len()
+                    && self.gaps.is_disjoint(&self.conclusions),
+                "源重放清单或数量不符"
+            );
+        } else {
+            ensure!(
+                self.replay.is_empty()
+                    && self.gaps.is_empty()
+                    && !self.counts.evidence_counts.contains_key("source_explained"),
+                "缺少源重放总账"
+            );
+        }
+        ensure!(self.outside.is_subset(&self.no_member), "未匹配与候选矛盾");
+        if summary["v2_verdict"] == "passed" {
+            ensure!(
+                self.outside == self.no_member && self.classes == self.outside,
+                "未匹配构件清单不全"
+            );
+        }
         for (id, (elements, excluded)) in roots {
+            if let Some(replayed) = self.replay.get(id) {
+                ensure!(replayed == elements, "源重放与持久化根清单不符");
+            }
             if elements.is_empty() && *excluded == 0 {
-                ensure!(self.notes.contains(id), "未声明空根 {id}");
-                self.read_failed |= !self.empty.contains(id);
+                ensure!(
+                    self.notes.contains(id) || self.replay.contains_key(id),
+                    "未声明空根 {id}"
+                );
+                self.read_failed |= self.notes.contains(id) && !self.empty.contains(id);
             } else {
                 ensure!(!self.empty.contains(id), "空根存在记录 {id}");
             }
@@ -631,7 +793,8 @@ impl Validator {
         let mut derived = summary.clone();
         set_verdict(&mut derived);
         ensure!(
-            summary["verdict"] == derived["verdict"]
+            summary["v2_verdict"] == derived["v2_verdict"]
+                && summary["verdict"] == derived["verdict"]
                 && summary["confidence"] == derived["confidence"],
             "结论或可信度与明细不符"
         );
@@ -695,8 +858,8 @@ mod tests {
         let mut rows = vec![
             manifest(&summary),
             json!({"kind":"instance_sources","status":"info","source_roots":["42/1"],"records":2,"instances":1,"bounds_conflict":false}),
-            json!({"kind":"room_union","room":"10_2","v2_member":true,"contact":null,"v3_fraction":0.5,"status":"agree"}),
-            json!({"kind":"room_union","room":"10_3","v2_member":true,"contact":null,"v3_fraction":0.5,"status":"agree"}),
+            json!({"kind":"room_union","room":"10_2","v2_member":true,"contact":null,"v3_fraction":0.5,"interval":[0.5,0.5],"status":"agree"}),
+            json!({"kind":"room_union","room":"10_3","v2_member":true,"contact":null,"v3_fraction":0.5,"interval":[0.5,0.5],"status":"agree"}),
             json!({"kind":"shadow_primary","status":"review","v2_primary":"10_3","v3_primary":"10_2","changed":true,
                    "provisional":false,"candidates":2,"candidate_rooms":["10_2","10_3"],"ranked":[["10_2",0.5,5,2.0,"A"],["10_3",0.5,5,2.0,"B"]]}),
             json!({"kind":"stale_edge","status":"fail"}),
@@ -725,6 +888,39 @@ mod tests {
         summary["findings_sha256"] = json!(hex::encode(Sha256::digest(&bytes)));
         set_verdict(&mut summary);
         (summary, bytes)
+    }
+
+    #[test]
+    fn acceptance_requires_the_replayed_scope_and_independent_fractions() {
+        let (s, mut rows) = example();
+        rows.remove(5);
+        rows.push(json!({"kind":"root_replay","status":"info","root":"42/1","zone":"42/9","session":7,"nodes":2,"empty":false,"line_only":0,"elements":{"42_2":2}}));
+        rows.push(json!({"kind":"source_replay","status":"info","session":7,"roots":1,"zones":1,"nodes":3,"elements":1,"instances":1,"catalogue_gaps":0,"without_instances":0}));
+        let (summary, bytes) = seal(s.clone(), &rows);
+        assert_eq!(summary["v2_verdict"], "passed");
+        assert_eq!(summary["verdict"], "review_required");
+        check(summary, bytes.as_slice()).unwrap();
+        for (i, key, value) in [
+            (6, "root", json!("42/4")),
+            (6, "session", json!(8)),
+            (6, "elements", json!({"42_2":3})),
+            (6, "empty", json!(true)),
+            (7, "instances", json!(3)),
+            (7, "without_instances", json!(1)),
+            (7, "catalogue_gaps", json!(2)),
+            (2, "interval", json!([0.7, 0.8])),
+            (2, "v2_member", json!(false)),
+            (3, "contact", json!("touch_face")),
+        ] {
+            let mut bad = rows.clone();
+            bad[i][key] = value;
+            let (summary, bytes) = seal(s.clone(), &bad);
+            assert!(check(summary, bytes.as_slice()).is_err(), "{key}");
+        }
+        rows.pop();
+        let (summary, bytes) = seal(s, &rows);
+        assert_ne!(summary["v2_verdict"], "passed");
+        assert!(check(summary, bytes.as_slice()).is_err());
     }
 
     #[test]

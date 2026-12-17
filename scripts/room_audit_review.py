@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MANIFEST_FIELDS = ("run_id", "dbnum", "roots", "mode", "schema_version", "generation",
                    "watermark", "predicate_version", "oracle_version")
 CLASSES = {"wrong", "stale_edge", "room_model_failed", "element_model_missing",
@@ -103,6 +103,14 @@ def validate_primary(row, pairs, legacy):
 class Evidence:
     def __init__(self, summary):
         self.summary = summary
+        self.current = summary.get("schema_version") == SCHEMA_VERSION
+        self.replayed, self.replay_summary = {}, None
+        self.zones, self.gaps, self.outside, self.no_member = set(), set(), set(), set()
+        if self.current:
+            require(summary["predicate_version"] == "room-predicate-exact-mesh-v2.2" and
+                    summary["oracle_version"] == "winding-union-column-v6", "验收版本不符")
+        else:
+            require("v2_verdict" not in summary, "旧报告不能签发 V2 验收")
         self.legacy = "schema_version" not in summary
         require(summary["status"] == "completed" and summary.get("error") is None
                 and count(summary["processed"]) == count(summary["scanned_roots"])
@@ -113,7 +121,7 @@ class Evidence:
             require("findings_sha256" not in summary and "findings_rows" not in summary,
                     "报告缺少格式版本")
         else:
-            require(count(summary["schema_version"]) == SCHEMA_VERSION
+            require(count(summary["schema_version"]) in (2, SCHEMA_VERSION)
                     and summary["mode"] == "manual" and count(summary["dbnum"]) > 0
                     and text(summary["generation"]) and text(summary["predicate_version"])
                     and text(summary["oracle_version"]), "报告版本或范围无效")
@@ -172,6 +180,15 @@ class Evidence:
             require(0 <= number(row["v3_fraction"]) <= 1, f"{key} 试算比例越界")
         else:
             require(status == "unknown", f"{key} 候选缺少比例")
+        if self.current and status in ("agree", "review"):
+            lo, hi = map(number, row["interval"])
+            value = number(row["v3_fraction"])
+            contact = row["contact"] is not None
+            require(0 <= lo <= hi <= 1 and abs(lo-value) <= 0.001 and abs(hi-value) <= 0.001
+                    and (lo > 0 or hi == 0) and (lo > 0) == (value > 0)
+                    and row["v2_member"] == (lo > 0 or contact)
+                    and (status == "review") == contact and (not contact or hi == 0),
+                    "独立积分、接触或归属不符")
         if status == "unknown":
             self.unknown_rooms[room] += 1
             if not self.legacy:
@@ -198,6 +215,8 @@ class Evidence:
                 require(not pairs and row["status"] == "unknown", f"{key} 无效实体仍有候选")
             else:
                 validate_primary(row, pairs, self.legacy)
+                if row["status"] == "review" and row["v2_primary"] is None and row["v3_primary"] is None:
+                    self.no_member.add(key)
                 if row["changed"]:
                     self.changes[key] = row
                 if row["status"] == "review":
@@ -216,7 +235,45 @@ class Evidence:
             manifest = {k: self.summary[k] for k in MANIFEST_FIELDS}
             require(row == dict(manifest, kind="manifest", status="info"), "明细任务、版本或水位不符")
             return False
-        if kind == "root_inventory" and not self.legacy:
+        if self.current and kind == "root_replay":
+            root = row["root"]
+            root_key(root)
+            root_key(row["zone"])
+            self.zones.add(row["zone"])
+            elements = row["elements"]
+            require(root not in self.replayed and status == "info"
+                    and count(row["session"]) == self.summary["watermark"]["model_sesno"]
+                    and count(row["nodes"]) > 0 and count(row["line_only"]) <= row["nodes"]
+                    and isinstance(elements, dict) and all(text(k) and count(n) > 0 for k, n in elements.items())
+                    and row["empty"] is (not elements), "根重放凭据错误")
+            self.replayed[root] = elements
+        elif self.current and kind == "source_replay":
+            require(self.replay_summary is None and status == "info" and
+                    count(row["session"]) == self.summary["watermark"]["model_sesno"], "源重放会话错误")
+            self.replay_summary = row
+        elif self.current and kind == "catalogue_gap":
+            root_key(row["zone"])
+            key = text(row["element"])
+            require(status == "review" and text(row["noun"]) and text(row["detail"])
+                    and key not in self.gaps, "目录缺口记录无效")
+            self.gaps.add(key)
+        elif self.current and kind == "source_explained":
+            key, proof = text(row["element"]), row["proof"]
+            root_key(proof["zone"])
+            require(status == "info" and key not in self.without_instances and text(row["noun"]) == proof["noun"]
+                    and count(proof["session"]) == self.summary["watermark"]["model_sesno"]
+                    and proof["basis"] in ("consumed", "non_solid", "line_only", "no_visible_solid")
+                    and text(proof["detail"]), "非独立来源记录无效")
+            self.without_instances.add(key)
+        elif self.current and kind == "source_unverified":
+            require(status == "unknown", "未重放来源状态错误")
+        elif self.current and kind == "outside_verified":
+            key = self.element(row)
+            require(status == "info" and row["sub"] == "outside" and row["rooms"] == []
+                    and key not in self.classes, "未匹配构件证据无效")
+            self.classes.add(key)
+            self.outside.add(key)
+        elif kind == "root_inventory" and not self.legacy:
             self.root(row)
         elif kind == "instance_sources":
             self.source(row)
@@ -298,10 +355,21 @@ class Evidence:
             require(len(self.roots) == s["roots"] and self.failed <= self.roots.keys()
                     and self.evaluated == self.elements.keys()
                     and self.sources.keys() == self.elements.keys(), "根或来源清单不完整")
+            if self.replay_summary:
+                proof = self.replay_summary
+                require(self.replayed == {k: v[0] for k, v in self.roots.items()}
+                        and count(proof["zones"]) >= len(self.zones) and count(proof["nodes"]) >= len(self.roots)
+                        and count(proof["roots"]) == len(self.roots) and count(proof["elements"]) == len(self.sources)
+                        and count(proof["instances"]) == sum(v["instances"] for v in self.sources.values())
+                        and count(proof["catalogue_gaps"]) == len(self.gaps) and self.gaps.isdisjoint(self.elements)
+                        and count(proof["without_instances"]) == len(self.without_instances), "源重放清单不符")
+            else:
+                require(not self.replayed and not self.gaps and not self.kinds["source_explained"], "缺少源重放总账")
+            require(self.outside <= self.no_member, "构件未匹配与候选矛盾")
             by_element = defaultdict(dict)
             for root, (elements, excluded) in self.roots.items():
                 if not elements and not excluded:
-                    require(root in self.notes and (root in self.empty or not self.unmarked),
+                    require(root in self.replayed or (root in self.notes and (root in self.empty or not self.unmarked)),
                             "空根或读取失败未标记")
                 else:
                     require(root not in self.empty, "空根存在记录")
@@ -332,6 +400,16 @@ class Evidence:
         verdict = "failed" if self.issues else ("review_required" if complete else "incomplete")
         require(s["verdict"] == verdict and (self.legacy or s["confidence"] == confidence),
                 "摘要结论或可信度不符")
+        if self.current:
+            verified = (complete and not self.observed_failures and not self.issues and not provisional
+                        and watermark["model_sesno"] == watermark["applied_sesno"] > 0
+                        and watermark.get("model_room_generation") == s["generation"]
+                        and self.elements and self.replay_summary and self.kinds["shadow_primary"] == len(self.elements)
+                        and self.kinds["room_union"] and not self.kinds["pair"] and not self.kinds["stored_fields"])
+            expected = "failed" if self.issues else ("passed" if verified else "incomplete")
+            require(s["v2_verdict"] == expected, "V2 验收结论不符")
+            require(not verified or self.outside == self.no_member == self.classes, "未匹配构件清单不全")
+            observed.update(v2_verdict=expected)
         return dict(observed, run_id=s["run_id"], verdict=verdict, schema_version=s.get("schema_version"),
                     legacy_read_only=self.legacy, confidence="legacy_read_only" if self.legacy else confidence,
                     findings_rows=self.rows, findings_sha256=self.digest.hexdigest(),
@@ -357,11 +435,13 @@ class Evidence:
                 causes[cause] += 1
                 writer.writerow([safe_cell(key), safe_cell(" ".join(roots)), safe_cell(row["v2_primary"]), safe_cell(row["v3_primary"]),
                                  fraction, "无法验证" if row["provisional"] else "待复查", cause,
-                                 "旧格式，仅供查阅" if self.legacy else f"v{SCHEMA_VERSION}"])
+                                 "旧格式，仅供查阅" if self.legacy else "v" + str(self.summary["schema_version"])])
         return causes
 
 
 GAP_ACTIONS = {
+    "catalogue_gap": ("源目录引用不完整，未产生独立实体", "核对源目录和绑定会话"),
+    "source_unverified": ("未确认源模型重放结果", "核对源文件及会话"),
     "missing_panel": ("房间没有可用的面板几何，旧边受保护", "检查原面板闭合及预热日志"),
     "room_model_failed": ("房间实体不可验证", "核对拓扑、绕序和闭壳"),
     "invalid_solid": ("构件不能参加整件排名", "检查构件网格、变换与并集"),

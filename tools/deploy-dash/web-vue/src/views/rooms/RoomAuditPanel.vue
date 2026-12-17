@@ -2,7 +2,7 @@
 // 「房间 · 计算复核」：开关、每库七类计数、问题表（按构件 / 按最小交付单元 / 按面板对）。数据和动作都在 roomAuditStore。
 import { onMounted, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
-import { runCoverage, runReasons, AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
+import { v2Acceptance, runCoverage, runReasons, AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 
@@ -68,10 +68,15 @@ function pick(dbnum: number, key: string): void {
       · 已扫描 {{ run.scanned_roots ?? '未知' }}/{{ run.roots }} · 已处理 {{ run.processed }}/{{ run.roots }} 个单元
       · 有效覆盖 {{ runCoverage(run) }}
       <template v-if="run.status === 'completed'">
+        <div v-if="v2Acceptance(run)">
+          <strong>{{ v2Acceptance(run) }}</strong> · 已核实未匹配 {{ run.evidence_counts?.outside_verified ?? 0 }} 件
+          · 源目录断链 {{ run.evidence_counts?.catalogue_gap ?? 0 }} 项
+          · 同号房间 {{ run.evidence_counts?.shared_room_number ?? 0 }} 组
+        </div>
         <div :class="{ warn: run.verdict !== 'passed' }">
           {{ run.verdict === 'failed' ? '发现问题' : runLabels[run.verdict] || run.verdict }}
           · 确定问题 {{ run.issues }} · 未核证据 {{ run.unchecked }} · 失败单元 {{ run.failed_roots }}
-          · 主房间变化 {{ run.changed_primary }} · 暂定变化 {{ run.provisional_changes ?? '未知' }}
+          · V3 试算主房间变化 {{ run.changed_primary }} · 暂定变化 {{ run.provisional_changes ?? '未知' }}
         </div>
         <details v-if="runReasons(run).length">
           <summary>未核原因（按证据条目统计）</summary>
@@ -86,6 +91,7 @@ function pick(dbnum: number, key: string): void {
     <div v-for="r in audit.history" :key="r.run_id" class="card-note">
       库 {{ r.dbnum }} · {{ r.started_at_ms ? new Date(r.started_at_ms).toLocaleString() : r.run_id }} · {{ runLabels[r.status] || r.status }}
       <template v-if="r.status === 'completed'">
+        <span v-if="v2Acceptance(r)"> · {{ v2Acceptance(r) }} · V3 试算变化 {{ r.changed_primary }} · 源目录断链 {{ r.evidence_counts?.catalogue_gap ?? 0 }}</span>
         <span> · {{ r.verdict === 'failed' ? '发现问题' : runLabels[r.verdict] || r.verdict }} · 覆盖 {{ runCoverage(r) }} · 暂定变化 {{ r.provisional_changes ?? '未知' }}</span>
         <span v-if="r.legacy_read_only" class="warn"> · 旧版报告仅供查阅</span>
         <details v-if="runReasons(r).length"><summary>未核证据 {{ r.unchecked }} 条</summary>{{ runReasons(r).join(' · ') }}</details>

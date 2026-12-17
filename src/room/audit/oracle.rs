@@ -1,5 +1,6 @@
 //! 独立体积区间。仅依赖顶点、三角形索引和变换，不调用生产空间索引、射线或布尔内核。
 mod clip;
+mod column;
 mod prism;
 mod surface;
 use aios_core::shape::pdms_shape::PlantMesh;
@@ -208,7 +209,23 @@ pub fn contact(parts: &[Solid], room: &[Solid]) -> Option<&'static str> {
     }
 }
 
-// 只在包围盒开内部两两分离时才可把并集体积化为加法。
+/// 以包围盒或全壳支撑面证明开内部不交。
+pub(super) fn interiors_separated(a: &Solid, b: &Solid) -> bool {
+    if !a.bounds.0.cmplt(b.bounds.1).all() || !b.bounds.0.cmplt(a.bounds.1).all() {
+        return true;
+    }
+    // 局部平面在整个壳的支撑侧才可采用，凹壳的单个三角形不能代表整个壳。
+    fn support(a: &Solid, b: &Solid) -> bool {
+        a.triangles.iter().any(|&([o, p, q], _)| {
+            let n = (p - o).cross(q - o) * a.signed.signum();
+            let side = |v: V| n.dot(v - o);
+            a.triangles.iter().flat_map(|t| t.0).all(|v| side(v) <= 0.)
+                && b.triangles.iter().flat_map(|t| t.0).all(|v| side(v) >= 0.)
+        })
+    }
+    support(a, b) || support(b, a)
+}
+
 fn additive(parts: &[Solid]) -> bool {
     (2..=128).contains(&parts.len())
         && parts.iter().enumerate().all(|(i, a)| {
@@ -274,6 +291,11 @@ pub fn interval(parts: &[Solid], room: &[Solid], deadline: Instant) -> Result<(f
             return Ok((0., 0.));
         }
         if let Some(f) = surface::fraction(parts, room, deadline) {
+            return Ok((f, f));
+        }
+        // 凹面很多时，裁剪整间房的每个四面体比在共同投影内积分昂贵。
+        // 先按投影过滤，保留裁剪作为两个投影无法互证时的后备路径。
+        if let Some(f) = column::fraction(parts, room, deadline) {
             return Ok((f, f));
         }
         if let [part] = parts {
