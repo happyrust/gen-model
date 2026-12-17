@@ -2499,7 +2499,7 @@ mod cache_tests {
         assert!(collect_warning < plan, "口径 warning 必须先于计划 I/O: {one}");
     }
 
-    /// ——崩溃由写入标记回退（`write_state::rollback_to_watermark`）+ 从头重算 S→T 接手，
+    /// 未完成的写入由 worker 在冻结点转为整库重建（ADR-073 D3），窗口内无需另设重放分支。
     #[test]
     fn the_window_has_exactly_one_source_and_no_replay_branch() {
         let source = include_str!("increment_pipeline.rs");

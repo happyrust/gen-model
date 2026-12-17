@@ -249,27 +249,23 @@ pub(crate) const QUERY_BATCH_SIZE: usize = 20;
 /// 只认监控目录的**直属**文件。
 pub(crate) const INGEST_MAX_DEPTH: usize = 1;
 
-/// PollWatcher 子集观察轮的默认间隔（秒），`AIOS_WATCH_POLL_SECS` 覆盖。
-/// poll 线程是**整轮 rescan 跑完之后**才 `recv_timeout(interval)`（`poll.rs` 里那句
-/// TODO 说的正是 v7 曾想从 delay 里减掉扫描耗时、至今没减）。所以真实周期是
-/// 而每条候选事件今天都会换来一轮完整清单重扫。一次 SAVEWORK 碰 K 个库文件就是
+/// PollWatcher 每次扫描后再等这段时间，独立于本地原生事件。
 pub(crate) const DEFAULT_WATCH_POLL_SECS: u64 = 30;
 
 /// 周期对账整面重扫的默认间隔（秒），`AIOS_WATCH_RECONCILE_SECS` 覆盖，0 = 关闭。
 pub(crate) const DEFAULT_WATCH_RECONCILE_SECS: u64 = 300;
 
-/// 两轮 watch 触发的完整重扫之间的最小间隔（秒），`AIOS_WATCH_MIN_SWEEP_GAP_SECS`
+/// 共享目录、整面重扫和显式开关沿用的最小间隔（秒）。
 pub(crate) const DEFAULT_WATCH_MIN_SWEEP_GAP_SECS: u64 = 5;
 
-/// watch 事件触发完整重扫的限频闸：首事件立刻开一轮，闸内的后续变化攒成一位脏，
-/// 事件之间没有任何合并，而每条候选事件今天都换来一轮完整清单重扫。一次 SAVEWORK
+/// 首事件立刻开一轮，间隔内的后续变化合并到下一轮。
 #[derive(Debug, Default)]
 pub(crate) struct WatchSweepGate {
     pub(crate) dirty: bool,
     pub(crate) last_run: Option<Instant>,
 }
 
-/// 回调攒给事件循环的东西：变化过的候选路径与监控器自身报的错，**只用于日志**。
+/// 回调和事件循环共用有界路径集合，超出容量时整面核对。
 /// 为什么不在回调里直接 `println!`：回调是在 notify 的两把锁内同步执行的，而
 /// `println!` 要拿 stdout 锁——输出被重定向到一个没人读的管道时它会阻塞，于是又凑
 /// 出与旧 `block_on(send)` 同一类的死锁。这里换成一段没有任何 I/O 的短临界区。
@@ -277,6 +273,7 @@ pub(crate) struct WatchSweepGate {
 pub(crate) struct WatchPendingNotes {
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) errors: Vec<String>,
+    pub(crate) rescan: bool,
 }
 
 impl WatchPendingNotes {
@@ -285,11 +282,24 @@ impl WatchPendingNotes {
 
     pub(crate) fn note_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         for path in paths {
-            if self.paths.len() >= Self::MAX_PATHS {
+            if self.paths.len() >= Self::MAX_PATHS && !self.paths.contains(path) {
+                self.rescan = true;
                 break;
             }
             self.paths.insert(path.clone());
         }
+    }
+
+    pub(crate) fn merge(&mut self, incoming: Self, watched: &HashSet<String>) {
+        for error in incoming.errors {
+            println!("文件监控错误: {error}");
+        }
+        self.rescan |= incoming.rescan;
+        self.note_paths(incoming.paths.iter().filter(|path| !is_watched_dir_path(path, watched)));
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        self.rescan || !self.paths.is_empty()
     }
 
     pub(crate) fn note_error(&mut self, error: String) {
@@ -344,10 +354,6 @@ pub(crate) use aios_increment::discovery::{
 /// 主动库头探测单轮最多探测的文件数（按活跃度排序截断，避免无边界 SMB 读）。
 pub(crate) const MAX_HEADER_PROBE_PATHS: usize = 32;
 
-pub(crate) fn native_events_enabled() -> bool {
-    parse_native_events_flag(std::env::var("AIOS_WATCH_NATIVE_EVENTS").ok().as_deref())
-}
-
 pub(crate) fn watch_settle_duration() -> std::time::Duration {
     std::time::Duration::from_millis(parse_watch_settle_ms(
         std::env::var("AIOS_WATCH_SETTLE_MS").ok().as_deref(),
@@ -392,29 +398,34 @@ pub(crate) fn landing_window_blocks(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn handle_native_watch_event(
+pub(crate) fn handle_watch_event(
     res: notify::Result<notify::Event>,
     notes: &std::sync::Mutex<WatchPendingNotes>,
     signal_tx: &tokio::sync::mpsc::Sender<()>,
     watched_dir_keys: Option<&std::sync::RwLock<HashSet<String>>>,
 ) {
-    let mut pending = notes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Linux 监控目录在读库时也会发打开/关闭事件，先过滤再拿锁。
+    let pending = || notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let event = match res {
         Ok(event) => event,
         Err(error) => {
-            pending.note_error(format!("{error:?}"));
-            drop(pending);
+            pending().note_error(format!("{error:?}"));
             let _ = signal_tx.try_send(());
             return;
         }
     };
+    // 例如 inotify 队列溢出，事件可能没有任何路径。
+    if event.need_rescan() {
+        pending().rescan = true;
+        let _ = signal_tx.try_send(());
+        return;
+    }
     let data_changed = matches!(
         event.kind,
         notify::EventKind::Create(_)
             | notify::EventKind::Modify(_)
             | notify::EventKind::Remove(_)
+            | notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write))
     );
     if !data_changed {
         return;
@@ -430,8 +441,8 @@ pub(crate) fn handle_native_watch_event(
     let Some(first) = candidates.next() else {
         return;
     };
-    pending.note_paths(std::iter::once(first).chain(candidates));
-    drop(pending);
+    pending().note_paths(std::iter::once(first).chain(candidates));
+    // 通道满说明已有待处理信号，路径已合并到 notes。
     let _ = signal_tx.try_send(());
 }
 
@@ -449,7 +460,7 @@ pub(crate) fn build_native_watcher_with_watched_dirs(
 ) -> notify::Result<RecommendedWatcher> {
     RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
-            handle_native_watch_event(res, &notes, &signal_tx, watched_dir_keys.as_deref());
+            handle_watch_event(res, &notes, &signal_tx, watched_dir_keys.as_deref());
         },
         Config::default(),
     )

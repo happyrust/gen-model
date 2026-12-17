@@ -43,9 +43,7 @@ pub(crate) struct AffectedRoots {
     pub tree_hits: usize,
     /// 命中的隐式管身来源元素（投影 + 库行，按来源去重、含跨库的）。
     pub tube_hits: usize,
-    /// 库上此刻算在「离开的」面板名下的成员（[`durable_panel_members`]：`recalc` 里动了 / 恢复了的与 `removed` 不在册了的，
-    /// 它们 `{panel}->room_relate` 的 `out` 端，去重、含跨库的）——「离开的成员」的精确集合（L1-P，2026-09-19），不靠旧盒、
-    /// 也不怕重启丢盒。
+    /// 库上离开面板的成员，以及退出房间定义、现在也需要判定归属的结构板。
     pub member_hits: usize,
     /// 命中却不属本库的元素总数（= `foreign` 里元素的总数）。
     pub cross_library: usize,
@@ -115,7 +113,8 @@ pub(crate) async fn affected_roots(
     let boxes = delta.query_boxes();
     let leaving = delta.leaving_panels();
     let started = Instant::now();
-    let member_hits = durable_panel_members(db, &leaving).await?;
+    let mut member_hits = durable_panel_members(db, &leaving).await?;
+    include_former_panels(&mut member_hits, delta, room_panels);
     let member_ms = elapsed_ms(started);
     if boxes.is_empty() && member_hits.is_empty() {
         return Ok(ReverseLookup::Resolved(AffectedRoots {
@@ -149,6 +148,20 @@ pub(crate) async fn affected_roots(
         affected.durable_member_ms = member_ms;
     }
     Ok(lookup)
+}
+
+/// 房间面板退出房间定义后，自身重新成为普通构件。它没有新盒，也从来
+/// 不是自己的成员，须单独折回生成根。跨多段换代以最终计算器为准。
+fn include_former_panels(
+    hits: &mut BTreeSet<i64>,
+    delta: &PanelDelta,
+    room_panels: &HashSet<RefnoEnum>,
+) {
+    for panel in &delta.removed {
+        if !room_panels.contains(panel) {
+            hits.insert(packed_refno(refno_to_e3d(*panel)));
+        }
+    }
 }
 
 async fn tree_hits_if_ready(
@@ -707,6 +720,22 @@ mod tests {
 
     fn refno(word0: u32, word1: u32) -> RefnoEnum {
         RefnoEnum::from(RefU64::from_two_nums(word0, word1))
+    }
+
+    #[test]
+    fn a_former_panel_needs_membership_even_without_a_box_or_previous_members() {
+        let former = refno(24381, 7);
+        let restored = refno(24381, 8);
+        let delta = PanelDelta {
+            removed: vec![former, restored],
+            ..PanelDelta::default()
+        };
+        let mut hits = BTreeSet::new();
+        assert!(delta.query_boxes().is_empty());
+        for _ in 0..2 {
+            include_former_panels(&mut hits, &delta, &HashSet::from([restored]));
+        }
+        assert_eq!(hits, BTreeSet::from([packed(24381, 7)]));
     }
 
     #[test]

@@ -12,10 +12,12 @@ use surrealdb::engine::any::{Any, connect};
 
 /// 中途 diff 时排除的控制面表（I1 豁免面）。
 /// Ref0 统计的两张表（`dbnum_info_table` / `dbnum_stats_state`）随 ADR-071 D6 退役，都不再列在
-pub const CONTROL_PLANE_TABLES: [&str; 4] = [
+pub const CONTROL_PLANE_TABLES: [&str; 5] = [
     "dbnum_watermark",
     "dbnum_write_state",
     "queue_control",
+    // 成员版本按提交递增，拆批、重试和回滚会改变次数与时间。业务行仍逐表对拍。
+    "room_member_epoch",
     aios_core::model_storage::STORAGE_VERSION_TABLE,
 ];
 
@@ -77,6 +79,13 @@ async fn rows_text(db: &Surreal<Any>, table: &str) -> anyhow::Result<String> {
     Ok(serde_json::to_string(&rows)?)
 }
 
+pub async fn member_epoch(db: &Surreal<Any>) -> u64 {
+    let mut response = db.query("SELECT VALUE `value` FROM room_member_epoch:current")
+        .await.unwrap().check().unwrap();
+    let rows: Vec<u64> = response.take(0).unwrap();
+    rows.first().copied().unwrap_or(0)
+}
+
 /// 数据面逐表快照：排除 [`CONTROL_PLANE_TABLES`] 后，表名 → 该表全部行的序列化文本。
 pub async fn snapshot_data_tables(db: &Surreal<Any>) -> anyhow::Result<BTreeMap<String, String>> {
     let mut out = BTreeMap::new();
@@ -115,6 +124,34 @@ pub fn changed_data_tables(before: &BTreeMap<String, String>, after: &BTreeMap<S
         .collect()
 }
 
+/// 比较本身仍使用完整快照。只在失败时反序列化差异表，报告首个不一致的键。
+pub fn first_changed_key(
+    changed: &BTreeSet<String>,
+    before: &BTreeMap<String, String>,
+    after: &BTreeMap<String, String>,
+) -> String {
+    let Some(table) = changed.first() else { return "无差异".into() };
+    let parse = |snapshot: &BTreeMap<String, String>| {
+        snapshot.get(table).and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+    };
+    let (a, b) = (parse(before), parse(after));
+    let rows = |value: &Option<serde_json::Value>| {
+        value.as_ref().and_then(|value| value["Array"].as_array()).map_or(0, Vec::len)
+    };
+    for index in 0..rows(&a).max(rows(&b)) {
+        let left = a.as_ref().and_then(|v| v["Array"].get(index));
+        let right = b.as_ref().and_then(|v| v["Array"].get(index));
+        if left != right {
+            let key = |row: Option<&serde_json::Value>| {
+                row.and_then(|v| v.pointer("/Object/id"))
+                    .map(ToString::to_string).unwrap_or_else(|| "缺行或无键".into())
+            };
+            return format!("{table} 第 {} 行，期望 {}，实际 {}", index + 1, key(left), key(right));
+        }
+    }
+    format!("{table} 表结构或存在性不同")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,9 +188,34 @@ mod tests {
         .await.expect("fixture");
         let data = snapshot_data_tables(&db).await.expect("data snapshot");
         assert!(data.contains_key("pe"));
+        apply_all(&db, &["UPDATE pe:p1 SET deleted = true;".into()]).await.unwrap();
+        let changed = snapshot_data_tables(&db).await.unwrap();
+        let key = first_changed_key(&changed_data_tables(&data, &changed), &data, &changed);
+        assert!(key.contains("pe 第 1 行") && key.contains("p1"), "{key}");
         assert!(!data.contains_key("dbnum_watermark"), "控制面表不进数据面快照: {data:?}");
         let full = snapshot_tables(&db).await.expect("full snapshot");
         assert!(full.contains("== dbnum_watermark ==") && full.contains("applied_sesno"));
         assert!(full.contains("== pe =="));
+    }
+
+    #[tokio::test]
+    async fn member_epoch_tracks_commits_separately_from_room_edges() {
+        let db = fresh_mem_db("table_parity", "member_epoch").await.unwrap();
+        let bump = crate::store_ops::member_epoch::render_room_member_epoch_bump();
+        apply_all(&db, std::slice::from_ref(&bump)).await.unwrap();
+        assert_eq!(member_epoch(&db).await, 1);
+        let before = snapshot_data_tables(&db).await.unwrap();
+        db.query(format!("BEGIN TRANSACTION; {bump} CANCEL TRANSACTION;")).await.unwrap();
+        assert_eq!(member_epoch(&db).await, 1, "取消的事务不能改变版本");
+        apply_all(&db, &[bump]).await.unwrap();
+        assert_eq!(member_epoch(&db).await, 2);
+        assert_eq!(snapshot_data_tables(&db).await.unwrap(), before);
+        assert!(snapshot_tables(&db).await.unwrap().contains("== room_member_epoch =="));
+        apply_all(&db, &["RELATE pe:panel->room_relate->pe:child SET room_num = 'R301';".into()])
+            .await.unwrap();
+        let with_edge = snapshot_data_tables(&db).await.unwrap();
+        let changed = changed_data_tables(&before, &with_edge);
+        assert!(changed.contains("room_relate"));
+        assert!(first_changed_key(&changed, &before, &with_edge).contains("room_relate 第 1 行"));
     }
 }

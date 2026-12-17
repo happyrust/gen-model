@@ -3,6 +3,7 @@ mod read_via;
 pub mod tree_idx;
 pub mod pe_hierarchy;
 pub mod element_batch;
+pub(crate) mod member_epoch;
 pub mod persist_writer;
 mod write_budget;
 pub mod dbnum_state;

@@ -55,6 +55,8 @@ enum Action {
         use_current_epoch: bool,
         hold: bool,
     },
+    RequestModel { mixed: bool, floor: Option<i32> },
+    DispatchDataOnly,
     AdoptStaleRows,
     TogglePause,
     TagNodeOrigin(DbTarget),
@@ -107,6 +109,8 @@ impl Action {
                 if reinit { "Reinitialize" } else { "ApplyWindow" }
             ),
             Self::AdoptStaleRows => "adopt_stale_rows(active_epoch)".to_owned(),
+            Self::RequestModel { mixed, floor } => format!("request_model(mixed={mixed}, floor={floor:?})"),
+            Self::DispatchDataOnly => "next_dispatch(model_enabled=false)".to_owned(),
             Self::TogglePause => "toggle_pause()".to_owned(),
             Self::TagNodeOrigin(db) => format!("tag_node_origin({})", db.dbnum()),
             Self::NextDispatch { link_open } => {
@@ -149,6 +153,7 @@ struct CanonicalQueueRow {
     phase: &'static str,
     epoch_id: u64,
     intent: &'static str,
+    model_start_sesno: Option<i32>,
     state: &'static str,
     start_sesno: i32,
     end_sesno: i32,
@@ -216,6 +221,7 @@ impl ModelHarness {
                 phase: r.phase,
                 epoch_id: r.epoch_id,
                 intent: r.intent,
+                model_start_sesno: r.model_start_sesno,
                 state: r.state,
                 start_sesno: r.start_sesno,
                 end_sesno: r.end_sesno,
@@ -329,6 +335,49 @@ impl ModelHarness {
                         .enqueue(&found, hold, "2026-12-07T00:00:00Z", || {
                             self.next_task_id()
                         });
+            }
+            Action::RequestModel { mixed, floor } => {
+                let found = DiscoveredBatch {
+                    project: "P".to_owned(),
+                    dbnum: DESI_DB,
+                    db_type: "DESI".to_owned(),
+                    phase: DataPhase::Design,
+                    epoch_id: 0,
+                    intent: if mixed { BatchIntent::ApplyWindow } else { BatchIntent::ModelOnly },
+                    model_start_sesno: floor,
+                    path: PathBuf::from(format!("P/db{DESI_DB}")),
+                    file_name: format!("db{DESI_DB}"),
+                    applied_sesno: if mixed { 1 } else { 2 },
+                    file_latest_sesno: 2,
+                    previous_observed_sesno: 1,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                    reinit_requested: false,
+                    regen_roots: Vec::new(),
+                    catalogue_stamps: Default::default(),
+                };
+                let _ = self.plane.enqueue(&found, false, "t", || self.next_task_id());
+                let required = floor.unwrap_or(0);
+                if !self.plane.snapshot().iter().any(|row| {
+                    row.dbnum == DESI_DB && row.end_sesno >= 2
+                        && row.model_start_sesno.is_some_and(|start| start <= required)
+                }) {
+                    return Err(format!("ModelRequestPreserved: missing floor {required} at 2"));
+                }
+            }
+            Action::DispatchDataOnly => {
+                let (outcome, _) = self.plane.next_dispatch_with_model_stage(
+                    true, &LinkGateState::Open, |_| false, false, || self.next_task_id(),
+                );
+                if let DispatchOutcome::Frozen { job, .. } = outcome {
+                    if job.has_model_request() {
+                        return Err("ModelGate: dispatched model work while disabled".to_owned());
+                    }
+                } else if before_queue.iter().all(|row| row.state != "running")
+                    && before_queue.iter().any(|row| row.intent == "apply_window")
+                {
+                    return Err("ModelGate: blocked a runnable data window".to_owned());
+                }
             }
             Action::AdoptStaleRows => {
                 let _ = self.plane.adopt_stale_rows(before_init.epoch_id);
@@ -546,6 +595,19 @@ impl ModelHarness {
                         });
             }
         }
+        // 每一步都核对仍未执行的模型范围。仅完成运行行可消耗该行的请求。
+        for row in before_queue.iter().filter(|row| row.dbnum == DESI_DB && row.intent != "reinitialize") {
+            let Some(floor) = row.model_start_sesno else { continue };
+            if row.state == "running" && matches!(action, Action::Finish(DbTarget::Desi)) {
+                continue;
+            }
+            if !self.plane.snapshot().iter().any(|next| {
+                next.dbnum == row.dbnum && next.end_sesno >= row.end_sesno
+                    && next.model_start_sesno.is_some_and(|start| start <= floor)
+            }) {
+                return Err(format!("ModelRequestPreserved: lost model range {floor}..{}", row.end_sesno));
+            }
+        }
         Ok(())
     }
 }
@@ -555,7 +617,7 @@ fn check_two_row_cap(harness: &ModelHarness) -> Result<(), String> {
     for db in [META_DB, DESI_DB] {
         let queued = snap
             .iter()
-            .filter(|r| r.dbnum == db && r.state == "queued")
+            .filter(|r| r.dbnum == db && r.state != "running")
             .count();
         let running = snap
             .iter()
@@ -715,6 +777,36 @@ fn bmc_phase_barrier_and_epoch_isolation() {
             acts.push(Action::ReleaseRoomResidentGate);
             acts.push(Action::BeginFullModel);
             acts.push(Action::EndFullModel);
+            acts
+        },
+        check_two_row_cap,
+    );
+}
+
+#[test]
+fn bmc_model_request_survives_data_coverage_and_stage_changes() {
+    run_bmc(
+        "bmc_model_request_survives_data_coverage_and_stage_changes",
+        true, 7, 3000,
+        |h| {
+            let mut acts = vec![
+                Action::RequestModel { mixed: false, floor: None },
+                Action::RequestModel { mixed: false, floor: Some(1) },
+                Action::RequestModel { mixed: true, floor: Some(0) },
+                Action::RequestModel { mixed: true, floor: Some(1) },
+                Action::NextDispatch { link_open: true },
+                Action::DispatchDataOnly,
+                Action::RetireCoveredWindow(DbTarget::Desi),
+            ];
+            for end_sesno in [1, 2] {
+                acts.push(Action::Enqueue {
+                    db: DbTarget::Desi, reinit: false, end_sesno, use_current_epoch: false, hold: false,
+                });
+            }
+            if h.plane.snapshot().iter().any(|r| r.state == "running") {
+                acts.push(Action::RecordFrozenEnd { db: DbTarget::Desi, new_end: 2 });
+                acts.push(Action::Finish(DbTarget::Desi));
+            }
             acts
         },
         check_two_row_cap,

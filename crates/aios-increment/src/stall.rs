@@ -26,6 +26,7 @@ pub struct StallGateContext {
     pub paused: bool,
     pub auto_work_armed: bool,
     pub data_incremental: bool,
+    pub model_incremental: bool,
     pub link_open: bool,
     pub worker_alive: bool,
     pub worker_idle_secs: Option<u64>,
@@ -58,6 +59,7 @@ pub fn classify(
     }
     if row.state == "held"
         || !gate.data_incremental
+        || (!gate.model_incremental && row.intent == "model_only")
         || !gate.auto_work_armed
         || (gate.paused && !pause_exempt)
         || !gate.link_open
@@ -149,6 +151,7 @@ impl StallWatchState {
                 "pause_exempt": pause_exempt,
                 "auto_work_armed": gate.auto_work_armed,
                 "data_incremental": gate.data_incremental,
+                "model_incremental": gate.model_incremental,
                 "link_open": gate.link_open,
                 "blocked_by_phase": row.blocked_by_phase,
                 "worker_alive": gate.worker_alive,
@@ -190,6 +193,7 @@ mod tests {
             paused: false,
             auto_work_armed: true,
             data_incremental: true,
+            model_incremental: true,
             link_open: true,
             worker_alive: true,
             worker_idle_secs: Some(5),
@@ -204,6 +208,10 @@ mod tests {
         assert!(classify(&row("held", None), open, false, false).is_empty());
         assert!(classify(&row("queued", None), StallGateContext { auto_work_armed: false, ..open }, false, false).is_empty());
         assert!(classify(&row("queued", None), StallGateContext { data_incremental: false, ..open }, false, false).is_empty());
+        let disabled = StallGateContext { model_incremental: false, ..open };
+        let model = QueueRow { intent: "model_only", ..row("queued", None) };
+        assert!(classify(&model, disabled, false, false).is_empty());
+        assert!(!classify(&row("queued", None), disabled, false, false).is_empty());
         assert!(classify(&row("queued", None), StallGateContext { link_open: false, ..open }, false, false).is_empty());
         assert!(classify(&row("queued", None), open, false, true).is_empty());
         assert!(classify(&row("queued", Some("catalogue")), open, false, true).is_empty());

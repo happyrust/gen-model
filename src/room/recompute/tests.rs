@@ -891,9 +891,9 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     );
     // 规划失败的早退（模型半边没跑）仍是 `None`；跑完的那一份回执必须接住上面那句的结果。
     assert_eq!(model_only.matches("room_recompute: None").count(), 1, "只有规划失败的早退才硬编码不重算: {model_only}");
-    assert!(model_only.contains("whole_library_model_only(job)"), "整库重排（起点 0）每一根都刚算过，不再空转一遍: {model_only}");
+    assert!(model_only.contains("job.requests_full_model()"), "整库重排（起点 0）每一根都刚算过，不再空转一遍: {model_only}");
     let tail = worker
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_execution.awaits_durable(&job.db_type)")
         .expect("DESI durable 栅栏")
         .1
         .split_once("registry.set_stage(&job.task_id, \"task_end\")")

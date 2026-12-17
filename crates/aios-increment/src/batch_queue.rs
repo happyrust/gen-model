@@ -14,6 +14,16 @@ pub enum BatchIntent {
 }
 
 impl BatchIntent {
+    /// 只有显式合入的模型请求能把普通数据窗提升为整库重算。
+    /// 模型水位表中尚未建模的 0 不在这里参与判断。
+    pub fn requests_full_model(self, model_start_sesno: Option<i32>) -> bool {
+        match self {
+            Self::ModelOnly => model_start_sesno.is_none_or(|floor| floor <= 0),
+            Self::ApplyWindow => model_start_sesno.is_some_and(|floor| floor <= 0),
+            Self::Reinitialize => false,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ApplyWindow => "apply_window",
@@ -68,6 +78,12 @@ pub fn enqueue(
     phase: DataPhase,
     epoch_id: u64,
 ) -> Enqueued {
+    // 转成 ApplyWindow 后 None 只表示普通数据窗，先把旧式 ModelOnly 的 None 规范化。
+    let model_start_sesno = if intent.requests_full_model(model_start_sesno) {
+        Some(0)
+    } else {
+        model_start_sesno
+    };
     let reinit_requested = reinit_requested && intent == BatchIntent::Reinitialize;
     let running_end = queue
         .iter()
@@ -121,6 +137,9 @@ pub fn enqueue(
                 .max(running_end.map_or(i32::MIN, |end| end.saturating_add(1)));
             let next_end = queued.end_sesno.max(file_latest_sesno);
             if !covers(next_start, next_end) {
+                if let Some(floor) = queued.model_start_sesno {
+                    queued.start_sesno = floor.saturating_add(1).min(queued.end_sesno);
+                }
                 return if previous_model_start != queued.model_start_sesno {
                     Enqueued::Merged
                 } else {
@@ -150,7 +169,9 @@ pub fn enqueue(
                     Enqueued::AlreadyCovered
                 };
             }
-            return if previous_model_start != queued.model_start_sesno {
+            let extended = file_latest_sesno > queued.end_sesno;
+            queued.end_sesno = queued.end_sesno.max(file_latest_sesno);
+            return if extended || previous_model_start != queued.model_start_sesno {
                 Enqueued::Merged
             } else {
                 Enqueued::AlreadyCovered
@@ -167,6 +188,15 @@ pub fn enqueue(
         };
     }
 
+    // 数据窗已经在运行或已提交时，显式的模型范围仍须排在它后面。
+    let intent = if intent == BatchIntent::ApplyWindow
+        && model_start_sesno.is_some()
+        && running_end.unwrap_or(applied_sesno) >= file_latest_sesno
+    {
+        BatchIntent::ModelOnly
+    } else {
+        intent
+    };
     let effective_end_sesno = if intent == BatchIntent::ModelOnly {
         running_end
             .map(|end| end.max(file_latest_sesno))
@@ -181,8 +211,8 @@ pub fn enqueue(
             Enqueued::BehindRunning,
         ),
         (None, BatchIntent::Reinitialize) => (reinitialize_start(file_latest_sesno), Enqueued::New),
-        (Some(end), BatchIntent::ApplyWindow) => (end + 1, Enqueued::BehindRunning),
-        (None, BatchIntent::ApplyWindow) => (applied_sesno + 1, Enqueued::New),
+        (Some(end), BatchIntent::ApplyWindow) => (end.saturating_add(1), Enqueued::BehindRunning),
+        (None, BatchIntent::ApplyWindow) => (applied_sesno.saturating_add(1), Enqueued::New),
         (Some(_), BatchIntent::ModelOnly) => (
             model_start_sesno.unwrap_or(applied_sesno).saturating_add(1),
             Enqueued::BehindRunning,

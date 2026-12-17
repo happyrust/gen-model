@@ -121,6 +121,9 @@ fn default_anchor_message() -> String { "anchor 已改变".to_string() }
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Restart {
     pub records_equal: Vec<String>,
+    /// 只做冷读，保留重启后的原始行供后续整库对拍。
+    #[serde(default)]
+    pub cold_read_only: bool,
     #[serde(default = "default_restart_tolerance")]
     pub tolerance: f64,
     #[serde(default = "default_reprime_tolerance")]
@@ -130,6 +133,13 @@ pub struct Restart {
 fn default_restart_tolerance() -> f64 { 1e-3 }
 
 fn default_reprime_tolerance() -> f64 { 0.5 }
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuildOrder {
+    ModelFirst,
+    DataFirst,
+}
 
 #[derive(Debug, Deserialize, Serialize, Default)]
 pub struct Step {
@@ -143,6 +153,9 @@ pub struct Step {
     pub stash_records: Vec<String>,
     #[serde(default)]
     pub records_equal_to_step: Option<u32>,
+    /// 对指定根的基线记录先施加世界坐标平移，其他存下的根仍须逐行相等。
+    #[serde(default)]
+    pub records_translation: BTreeMap<String, [f64; 3]>,
     #[serde(default = "default_reprime_tolerance")]
     pub records_equal_tolerance: f64,
     /// 这一步的任务 `intent`（如 `reinitialize`）与 `reinit_trigger`（如 `rollback`）。
@@ -173,9 +186,27 @@ pub struct Step {
     pub fail_roots: Vec<String>,
     #[serde(default)]
     pub clear_fail_injection: bool,
-    /// `model_sesno` 仍停在这个 sesno（生成失败不推模型水位，INC-F05）。`applied_sesno` 与 `file_latest_sesno`
+    /// 在故障注入重启的停机间隙设置模型水位，避免启动核对抢先消费缺口。
+    #[serde(default)]
+    pub seed_model_sesno_while_down: Option<u32>,
+    /// 带指定的模型阶段许可重启，并核对服务实际采用的开关。配合 hold_primary 可不再保存。
+    #[serde(default)]
+    pub restart_model_stage: Option<bool>,
+    /// 暂停派发，在同一队列中按指定次序合入整库重建和数据窗，再恢复派发。
+    #[serde(default)]
+    pub merge_rebuild: Option<RebuildOrder>,
+    /// 要求数据和文件到达目标会话，模型仍停在这个 sesno。
     #[serde(default)]
     pub expect_model_sesno_stay: Option<u32>,
+    /// 直接读取水位行。initial 指本次服务初始化完成后、注入旧指纹之前的值。
+    #[serde(default)]
+    pub expect_model_generator: Option<String>,
+    /// 等本次冷启动收尾，核对最后一次 ModelOnly 的实际起点和终态。0 为整库。
+    #[serde(default)]
+    pub expect_startup_model_base: Option<u32>,
+    /// 与任务回执中的失败根逐一比较，包括重复次数。
+    #[serde(default)]
+    pub expect_failed_roots: Option<Vec<String>>,
     /// 服务要带 `AIOS_TEST_FAIL_DATA_ENDS="<dbnum>:<to>"`，并把对账 / 限频 / 轮询间隔调短，
     /// 否则「本轮不自动重跑」要等到下一轮对账。判：`/health` 的 `batch_failures[dbnum]` 已 `parked` 且
     /// `applied_sesno` 仍停在 `to` 之前。

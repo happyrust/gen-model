@@ -74,7 +74,7 @@ pub async fn clear_room_rebuild_edges_on(
          RETURN {{ room_relate: $room_relate, room_panel_relate: $room_panel_relate, room_panel_anchor: $room_panel_anchor, alignment_rows: $alignment_rows }}; \
          COMMIT TRANSACTION;",
         receipt = reinit::receipt_assignment(running_receipt),
-        bump = crate::spatial::member_epoch::render_room_member_epoch_bump(),
+        bump = crate::store_ops::member_epoch::render_room_member_epoch_bump(),
     );
     let mut response = {
         let mut attempt = 0usize;

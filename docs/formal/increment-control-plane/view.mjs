@@ -18,7 +18,7 @@ export const group = (v) => {
 
 export const state = (v) => {
   if (v.epoch === 0) return "启动前空闲";
-  if (v.desiRowState === "retired" && !v.dataReady) return "队列已收口但阶段未同步";
+  if (v.desiRowState === "retired" && !v.dataReady && v.metaPending > 0) return "设计窗已覆盖，等待元数据";
   if (v.status === "blocked") {
     return v.metaPending > 0 ? "Meta未完却标为Design阻断" : "Design阶段阻断";
   }

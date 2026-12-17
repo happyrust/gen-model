@@ -300,7 +300,8 @@ pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) cand: &'a FileCandidate,
     pub(crate) previous_observed_sesno: i32,
     pub(crate) session_budget: Option<usize>,
-    pub(crate) reinit_requested: bool,
+    pub(crate) requested_model_floor: Option<i32>,
+    pub(crate) reinit_cause: Option<aios_increment::ReinitCause>,
     pub(crate) progress: &'a Option<ManualUpdateProgress>,
 }
 
@@ -2802,7 +2803,8 @@ impl<'a> ManualUpdateService<'a> {
             cand,
             previous_observed_sesno,
             session_budget,
-            reinit_requested,
+            requested_model_floor,
+            reinit_cause,
             progress,
         } = request;
         let dbnum = cand.db_num;
@@ -2910,13 +2912,10 @@ impl<'a> ManualUpdateService<'a> {
         )
         .map(|recovery| recovery.model_start_sesno);
         let mut reinitialized = false;
-        // 回退默认整库重建（ADR-021）：执行侧以冻结点的**新鲜裁决**为准（入队
-        // 下面现成的 needs_initial_load 分支——基线在同一个批次槽位里完成，
-        // （`reinit_requested`，随 `Reinitialize` 行从入队一路带到这里）且冻结点复核
-        // 收在纯函数 [`reinit_wipe_decision`] 里，测试钉着。
+        // ADR-021：扫描时看到的回退可能已被前一批修复。执行时按新鲜裁决和重建来源决定。
         let mut chain_sesnos: Option<Vec<u32>> = None;
         let wipe_reason = match reinit_wipe_decision(
-            reinit_requested,
+            reinit_cause,
             verdict.block_reason(),
             verdict
                 .anomaly
@@ -3252,9 +3251,16 @@ impl<'a> ManualUpdateService<'a> {
             },
         );
 
-        // Collect the window ONCE and hand it to the pipeline so the file is not
+        // 同一次采集交给执行管线，避免重复读取文件。
         let (start_sesno_time, end_sesno_time) =
             window_times_rfc3339(project, &cand.path, start_sesno, end_sesno);
+        // 合入的正水位补偿可以把模型窗拉宽。整库请求由执行器按目标端枚举，
+        // 不能把它的 0 当作真实的文件会话，也不能改变源文件回退判据。
+        let model_floor = model_floor
+            .into_iter()
+            .chain(requested_model_floor)
+            .filter(|floor| *floor > 0)
+            .min();
         let resolved_model_base_sesno = chain_sesnos
             .as_deref()
             .and_then(|chain| {
@@ -3376,11 +3382,11 @@ impl<'a> ManualUpdateService<'a> {
             batch.message = Some(err.error.clone());
         } else {
             batch.status = BatchStatus::Applied;
-            // A crash replay may deliberately apply the older durable attempt
+            // 回执以管线实际应用的会话范围为准。
             if let Some(success) = incr.successes.first() {
                 let merged =
                     sessions_merged_after(&success.session_sesnos, previous_observed_sesno);
-                // 报的窗口一旦不是收集时那个，时刻必须跟着重读：重放把窗口挪回
+                // 若管线调整了窗口或合并清单，需重新读取对应时刻。
                 if success.start_sesno != batch.start_sesno
                     || success.end_sesno != batch.end_sesno
                     || merged != batch.merged_sesnos

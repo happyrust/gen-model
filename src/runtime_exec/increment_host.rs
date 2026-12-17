@@ -381,6 +381,27 @@ impl IncrementHost {
         })
     }
 
+    pub(crate) fn enqueue_recovery(&self, found: &DiscoveredBatch) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_recovery(found, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
+    pub(crate) fn enqueue_replacement(&self, found: &DiscoveredBatch, token: String) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_replacement(found, token, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
+    pub(crate) fn enqueue_remainder(&self, found: &DiscoveredBatch) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_remainder(found, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
     pub fn mark_startup_essential(&self, dbnum: u32) -> bool {
         let (marked, effects) = self.plane.mark_startup_essential(dbnum);
         self.apply_effects(effects);
@@ -408,8 +429,13 @@ impl IncrementHost {
         let _activation = self.epoch_activation_guard();
         let link_state = self.link_gate_state();
         self.run_ordered(|| {
-            self.plane
-                .next_dispatch(in_flight_empty, &link_state, is_exclusive)
+            self.plane.next_dispatch_with_model_stage(
+                in_flight_empty,
+                &link_state,
+                is_exclusive,
+                crate::options::model_incremental(),
+                || TaskRegistry::new_task_id("db"),
+            )
         })
     }
 
@@ -1126,6 +1152,7 @@ impl IncrementHost {
             &row_contexts,
             &link,
             data_incremental,
+            crate::options::model_incremental(),
             worker_alive,
             worker_idle_secs.map(|s| s.max(0) as u64),
             now_secs,

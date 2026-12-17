@@ -726,7 +726,12 @@ async fn dual_pointer_scan_pagination_agrees() {
     };
 
     // 种子：4 个 dbnum 段 × 10 行 current；穿插三类必须被排除的行——版本化历史行
-    let mut seed = String::new();
+    // 与生产写入和扫描使用同一套扁平指针字段，历史嵌套格式不能进入当前空间树。
+    let mut seed = String::from(
+        "UPSERT pe:8000_97 SET noun = 'BOX', deleted = false;\n\
+         INSERT RELATION INTO inst_relate { id: inst_relate:8000_97, in: pe:8000_97, out: inst_info:8000_97, \
+         world_trans: { d: { t: 1 } }, aabb: { d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } } };\n"
+    );
     let mut expected: Vec<String> = Vec::new();
     for dbnum in [7997u32, 8000, 16777, 24381] {
         for elem in 1..=10u32 {
@@ -734,7 +739,7 @@ async fn dual_pointer_scan_pagination_agrees() {
             seed.push_str(&format!(
                 "UPSERT pe:{id} SET noun = 'BOX', deleted = false;\n\
                  INSERT RELATION INTO inst_relate {{ id: inst_relate:{id}, in: pe:{id}, out: inst_info:{id}, \
-                 world_trans: {{ d: {{ t: 1 }} }}, aabb: {{ d: {{ mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] }} }} }};\n"
+                 world_trans_d: {{ t: 1 }}, aabb_d: {{ mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] }} }};\n"
             ));
             expected.push(id);
         }
@@ -742,18 +747,18 @@ async fn dual_pointer_scan_pagination_agrees() {
     // 版本化历史行（数组 id，fn::backup_data 遗产形制）：字段齐全也不许进扫描。
     seed.push_str(
         "INSERT RELATION INTO inst_relate { id: inst_relate:['7997_1', 5], in: pe:7997_1, out: inst_info:7997_1, \
-         world_trans: { d: { t: 1 } }, aabb: { d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } } };\n",
+         world_trans_d: { t: 1 }, aabb_d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } };\n",
     );
     // 软删元素：inst_relate 行还在（DeleteCleanup 未跑），必须被 in.deleted 谓词排除。
     seed.push_str(
         "UPSERT pe:8000_99 SET noun = 'BOX', deleted = true;\n\
          INSERT RELATION INTO inst_relate { id: inst_relate:8000_99, in: pe:8000_99, out: inst_info:8000_99, \
-         world_trans: { d: { t: 1 } }, aabb: { d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } } };\n",
+         world_trans_d: { t: 1 }, aabb_d: { mins: [0.0, 0.0, 0.0], maxs: [1.0, 1.0, 1.0] } };\n",
     );
     seed.push_str(
         "UPSERT pe:8000_98 SET noun = 'BOX', deleted = false;\n\
          INSERT RELATION INTO inst_relate { id: inst_relate:8000_98, in: pe:8000_98, out: inst_info:8000_98, \
-         world_trans: { d: { t: 1 } } };\n",
+         world_trans_d: { t: 1 } };\n",
     );
     assert_dual_same("pointer_scan", &mem, &fork, &[seed.as_str()]).await;
 

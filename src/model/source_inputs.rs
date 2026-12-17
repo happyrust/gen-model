@@ -479,28 +479,27 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
         Some(value) => ReadOnlyEngine::open_at(path, value),
         None => ReadOnlyEngine::open(path),
     }?;
-    let mut indexed = BTreeSet::new();
-    let mut owners = BTreeMap::new();
-    let mut locations = BTreeMap::new();
-    let mut noun_hashes = HashMap::new();
-    for element in engine.scan_elements(ScanTier::Header)? {
+    // ElementScan 已按 RefNo 排序。批量构建两张有序表，避免逐元素重复查找插入位置。
+    let scan = engine.scan_elements(ScanTier::Header)?;
+    let count = scan.remaining();
+    let mut owners = Vec::with_capacity(count);
+    let mut locations = Vec::with_capacity(count);
+    let mut noun_hashes = HashMap::with_capacity(count);
+    for element in scan {
         let element = element?;
-        indexed.insert((element.refno.word0, element.refno.word1));
-        owners.insert((element.refno.word0, element.refno.word1), element.owner);
-        locations.insert(
-            (element.refno.word0, element.refno.word1),
-            (element.page_no, element.offset_words),
-        );
-        noun_hashes.insert(
-            (element.refno.word0, element.refno.word1),
-            element.noun_hash,
-        );
+        let key = (element.refno.word0, element.refno.word1);
+        owners.push((key, element.owner));
+        locations.push((key, (element.page_no, element.offset_words)));
+        noun_hashes.insert(key, element.noun_hash);
     }
+    let owners: BTreeMap<_, _> = owners.into_iter().collect();
+    let locations = locations.into_iter().collect();
     let roots = owners
         .iter()
         .filter_map(|(&(word0, word1), &owner)| {
             let refno = RefNo::new(word0, word1);
-            (owner == refno || !owner.is_valid() || !indexed.contains(&(owner.word0, owner.word1)))
+            // 每个元素都已写入 noun_hashes，只用键判断父件存在性，仍按 owners 有序输出。
+            (owner == refno || !owner.is_valid() || !noun_hashes.contains_key(&(owner.word0, owner.word1)))
                 .then_some(refno)
         })
         .collect();
@@ -512,6 +511,49 @@ pub(crate) fn scan_index(path: &Path, sesno: Option<u32>) -> anyhow::Result<Sour
         locations: Arc::new(locations),
         noun_hashes: Arc::new(noun_hashes),
     })
+}
+
+#[test]
+fn recorded_index_matches_pinned_headers_and_root_order() -> anyhow::Result<()> {
+    use e3d_io::engine::ScanTier;
+
+    let archive = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/sessions/ams7997-plan-chain/db7997-sesno443-447.zip");
+    let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("ams7997_0001");
+    std::io::copy(
+        &mut zip.by_name("final/ams7997_0001")?,
+        &mut std::fs::File::create_new(&file)?,
+    )?;
+
+    // 在终稿里读历史会话。独立按文件头和属主关系校验全部字段和有序根，不能读到最新会话。
+    let index = scan_index(&file, Some(444))?;
+    let mut engine = ReadOnlyEngine::open_at(&file, 444)?;
+    let headers = engine.scan_elements(ScanTier::Header)?;
+    let count = headers.remaining();
+    assert_eq!(count, 170_085);
+    assert_eq!(index.owners.len(), count);
+    assert_eq!(index.locations.len(), count);
+    assert_eq!(index.noun_hashes.len(), count);
+    let mut roots = Vec::new();
+    for header in headers {
+        let element = header?;
+        let key = (element.refno.word0, element.refno.word1);
+        let owner = element.owner;
+        assert_eq!(index.owners[&key], owner);
+        assert_eq!(index.locations[&key], (element.page_no, element.offset_words));
+        assert_eq!(index.noun_hashes[&key], element.noun_hash);
+        if owner == element.refno
+            || !owner.is_valid()
+            || !index.owners.contains_key(&(owner.word0, owner.word1))
+        {
+            roots.push(element.refno);
+        }
+    }
+    roots.sort_unstable_by_key(|r| (r.word0, r.word1));
+    assert_eq!(index.roots, roots);
+    Ok(())
 }
 
 pub(crate) fn scan_index_cached(path: &Path, sesno: Option<u32>) -> anyhow::Result<SourceIndex> {

@@ -427,6 +427,15 @@ pub fn check_file_against_state(
             new_path: observed_path.to_string(),
         });
     }
+    // 换库类型是身份冲突，即使新文件会话号较小，也不能按回退清库。
+    if let Some(stored_db_type) = stored_db_type
+        && stored_db_type != observed_db_type
+    {
+        return Some(FileAnomaly::TypeChanged {
+            stored_db_type: stored_db_type.to_string(),
+            observed_db_type: observed_db_type.to_string(),
+        });
+    }
     if observed_file_latest_sesno < applied_sesno {
         return Some(FileAnomaly::Rollback {
             file_latest_sesno: observed_file_latest_sesno,
@@ -435,19 +444,13 @@ pub fn check_file_against_state(
             applied_sesno_time: None,
         });
     }
-    if let (Some(stored_path), Some(stored_db_type)) = (stored_path, stored_db_type) {
-        if stored_db_type != observed_db_type {
-            return Some(FileAnomaly::TypeChanged {
-                stored_db_type: stored_db_type.to_string(),
-                observed_db_type: observed_db_type.to_string(),
-            });
-        }
-        if stored_db_type == observed_db_type && stored_path != observed_path {
-            return Some(FileAnomaly::PathMigrated {
-                old_path: stored_path.to_string(),
-                new_path: observed_path.to_string(),
-            });
-        }
+    if let (Some(stored_path), Some(_)) = (stored_path, stored_db_type)
+        && stored_path != observed_path
+    {
+        return Some(FileAnomaly::PathMigrated {
+            old_path: stored_path.to_string(),
+            new_path: observed_path.to_string(),
+        });
     }
     None
 }
@@ -1509,6 +1512,16 @@ mod tests {
             check(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001", 80),
             name_changed(r"D:\ams000\ams8000_0001", r"D:\ams000\zdj8000_0001")
         );
+    }
+
+    #[test]
+    fn a_type_change_blocks_even_when_the_new_file_rolled_back() {
+        for path in [Some("/p/db8000"), None] {
+            let anomaly = check_file_against_state(
+                Some("DESI"), path, 731, "CATA", "/p/db8000", 726,
+            );
+            assert!(matches!(anomaly, Some(FileAnomaly::TypeChanged { .. })), "{anomaly:?}");
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ use super::{
     failure_reason, idle_round, ledger_failure_sentence, progress_sink, refresh_candidate,
     render_batch_finished_line, render_batch_steps_line, render_failure_reason_lines,
     rescan_for_phase_or_scope, schedule_frozen_source_replacement, set_active_task_stage,
-    update_active_end_sesno, update_active_frozen_source_token, whole_library_model_only,
+    update_active_end_sesno, update_active_frozen_source_token,
     worker_liveness,
 };
 
@@ -48,16 +48,15 @@ pub struct DataBatchTaskResult {
     /// 仅在模型已追平时出现，取自 `dbnum_watermark.model_settled_at`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_caught_up_at: Option<String>,
-    /// 初始化双 lane 编排（ADR-077）已在任务内直写模型、一笔收尾并收了写入标记：
+    /// 执行体传给收尾的模型处理结果，不写入任务回执。
     #[serde(skip)]
-    pub initialization_closed_task: bool,
+    pub(super) model_execution: super::ModelExecution,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
     pub room_recompute: Option<crate::room::recompute::RoomRecomputeRequest>,
-    /// 模型半边开工前对齐（ADR-073 D12）**之后**记下的常驻房间代号——整库重排的 ModelOnly 收尾盖
-    /// `model_room_generation` 时拿它与此刻比（审核 P2-3）：不等 = 任务中途换过代，各批根的边不是同一代
-    /// 算的，那一格 `Untouched`。只有 ModelOnly 执行体填；取不到（开关关 / `Blocked`）是 `None`。不进回执。
+    /// 整库重排（含合入数据窗口的请求）开工时记下的常驻房间代号。
+    /// 任务中途换代时，本批不能确认全库房间边已对齐。开关关闭或阻断时为 None。
     #[serde(skip)]
     pub room_generation_at_start: Option<String>,
     /// 本任务开工冻的那台房间计算器（一任务一台，ADR-073 D12 B/T1）：收尾的**定向**房间重算用它算、盖它的代号
@@ -502,7 +501,7 @@ pub(crate) async fn run_one_batch(
             warnings: vec![reason],
             model_verdict: None,
             model_caught_up_at: None,
-            initialization_closed_task: false,
+            model_execution: super::ModelExecution::Skipped,
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
@@ -536,7 +535,7 @@ pub(crate) async fn run_one_batch(
                                     )],
                                     model_verdict: None,
                                     model_caught_up_at: None,
-                                    initialization_closed_task: false,
+                                    model_execution: super::ModelExecution::Skipped,
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
@@ -643,7 +642,7 @@ pub(crate) async fn run_one_batch(
                         warnings: std::mem::take(&mut warnings),
                         model_verdict: None,
                         model_caught_up_at: None,
-                        initialization_closed_task: false,
+                        model_execution: super::ModelExecution::Skipped,
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
@@ -670,7 +669,7 @@ pub(crate) async fn run_one_batch(
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
     let whole_library_run = (booking == DataFailureBooking::Untouched
-        && whole_library_model_only(&job))
+        && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
             .note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure)
@@ -740,17 +739,14 @@ pub(crate) async fn run_one_batch(
         }
     }
     if job.intent == BatchIntent::ApplyWindow
-        && result
-            .batch
-            .as_ref()
-            .is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && let Some(applied) = result.batch.as_ref().filter(|batch| batch.status == BatchStatus::Applied)
         && job.start_sesno > 0
-        && observed_end_sesno >= job.start_sesno
+        && applied.end_sesno >= job.start_sesno
     {
         mgr.increment.note_completed_apply_window(
             job.dbnum,
             job.start_sesno.saturating_sub(1),
-            observed_end_sesno,
+            applied.end_sesno,
         );
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
@@ -871,9 +867,8 @@ pub(crate) async fn run_one_batch(
 
 pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag, parse_explicit_flag};
 
-/// 本次任务写在写入标记上的 `(intent, S)`（ADR-072 §4.1）。
-/// - `ApplyWindow`：入队时的水位，即闭区间左端 − 1（[`DataBatch::start_sesno`](crate::runtime_exec::increment_host::DataBatch::start_sesno)
-/// - `Reinitialize`：0——整库重建没有「S 版本」可退，回退就是整库清空。
+/// 本次任务记录的意图和起点，供中断诊断。任何未完成写入都触发整库重建（ADR-073 D3）。
+/// 数据窗口记录闭区间左端减一，模型任务记录请求起点，重初始化记录零。
 pub(crate) fn write_marker_window(
     job: &FrozenBatch,
 ) -> (aios_increment::write_state::WriteIntent, i32) {

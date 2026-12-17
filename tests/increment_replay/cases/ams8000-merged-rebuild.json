@@ -1,0 +1,48 @@
+{
+  "name": "ams8000-merged-rebuild",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "_doc": "让整库重建与同库增量分别按两种顺序入队并在派发前合并。检查 727 上移、730 归位，两次均对未移动的根重算。",
+  "steps": [
+    {
+      "to": 727,
+      "merge_rebuild": "model_first",
+      "expect_intent": "apply_window",
+      "task_state": "succeeded",
+      "timeout_secs": 480,
+      "unit_kinds": {
+        "24384/24776": "regen",
+        "24384/23257": "regen"
+      },
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [0, 0, 500]
+      }
+    },
+    {
+      "to": 730,
+      "merge_rebuild": "data_first",
+      "expect_intent": "apply_window",
+      "task_state": "succeeded",
+      "timeout_secs": 480,
+      "unit_kinds": {
+        "24384/24776": "regen",
+        "24384/23257": "regen"
+      },
+      "records_equal_to_step": 725
+    }
+  ]
+}

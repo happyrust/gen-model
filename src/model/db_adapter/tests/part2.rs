@@ -134,10 +134,12 @@ fn recalc_panel_topology_statements_follow_the_calculators_registered_view() {
         [refno_from_e3d(PANEL_R2), unregistered, refno_from_e3d(PANEL_R1), refno_from_e3d(PANEL_R2),],
     );
     let statements: Vec<&str> = sql.split(";\n").filter(|s| !s.is_empty()).collect();
-    assert_eq!(statements.len(), 5, "R1 删 + 插、R2 删 + 插（只一次）、777 只删: {sql}");
+    assert_eq!(statements.len(), 6, "清理原成员身份、R1 和 R2 各删插一次、777 只清拓扑: {sql}");
     assert!(sql.ends_with(";\n"), "{sql}");
     let r1 = refno_from_e3d(PANEL_R1).to_pe_key();
     let r2 = refno_from_e3d(PANEL_R2).to_pe_key();
+    assert_eq!(statements[0], format!("DELETE {r1}<-room_relate, {r2}<-room_relate"));
+    let statements = &statements[1..];
     assert_eq!(statements[0], format!("DELETE {r1}<-room_panel_relate"), "按面板 refno 序、先删");
     assert!(
         statements[1].starts_with("INSERT RELATION INTO room_panel_relate [")
@@ -167,7 +169,8 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
     let r1 = refno_from_e3d(PANEL_R1).to_pe_key();
     let r2 = refno_from_e3d(PANEL_R2).to_pe_key();
     db.query(format!(
-        "INSERT RELATION INTO room_panel_relate [{{ id: room_panel_relate:stale_999_600, in: pe:⟨24383_999⟩, out: {r2}, room_num: 'OLD' }}];\n\
+        "INSERT RELATION INTO room_relate [{{ id: room_relate:was_member, in: {r1}, out: {r2}, room_num: 'R1', inside_count: 0, center_dist: 1.0 }}];\n\
+         INSERT RELATION INTO room_panel_relate [{{ id: room_panel_relate:stale_999_600, in: pe:⟨24383_999⟩, out: {r2}, room_num: 'OLD' }}];\n\
          INSERT RELATION INTO room_panel_relate [{{ id: room_panel_relate:live_501_500, in: pe:⟨24383_501⟩, out: {r1}, room_num: 'R1' }}];"
     ))
     .await.expect("seed topology edges").check().expect("seed statements");
@@ -215,17 +218,42 @@ async fn a_targeted_recompute_writes_the_recalc_panels_own_topology_edge() {
             RootScope::Targeted { roots: &[ROOM_ROOT_A], panel_statements: &panel_statements, },
         )
         .await.expect("targeted recompute of A");
-        assert_eq!((report.recomputed, report.panel_statements, report.commits), (1, 2, 1), "第 {pass} 遍: {report:?}");
+        assert_eq!((report.recomputed, report.panel_statements, report.commits), (1, 3, 1), "第 {pass} 遍: {report:?}");
         assert_eq!(
             room_edges(&db).await,
             vec!["pe:24383_500->pe:24383_10".to_string(), "pe:24383_600->pe:24383_10".to_string(),],
-            "第 {pass} 遍：A 在 R1 / R2 重叠段，成员边照常"
+            "第 {pass} 遍：A 在 R1 / R2 重叠段，R2 恢复面板身份后不能仍是 R1 的成员"
         );
         assert_eq!(
             topology(&db).await,
             vec!["pe:24383_501->pe:24383_500 R1".to_string(), "pe:24383_601->pe:24383_600 R2".to_string(),],
             "第 {pass} 遍：999 → R2 删掉、601 → R2 写上、501 → R1 不动"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_panel_role_change_preserves_protected_and_unrelated_memberships() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = room_calculator_with(dir.path(), 0., Some(BARE_PANEL_R3));
+    let db = surreal_mem().await;
+    db.query(
+        "INSERT RELATION INTO room_relate [
+            { id: room_relate:stale, in: pe:⟨24383_500⟩, out: pe:⟨24383_600⟩ },
+            { id: room_relate:protected, in: pe:⟨24383_700⟩, out: pe:⟨24383_600⟩ },
+            { id: room_relate:ordinary, in: pe:⟨24383_500⟩, out: pe:⟨24383_777⟩ }
+         ];"
+    ).await.unwrap().check().unwrap();
+    let statements = render_recalc_panel_topology_statements(
+        &rooms,
+        [refno_from_e3d(PANEL_R2), refno_from_e3d(RefNo::new(24383, 777))],
+    );
+    for _ in 0..2 {
+        db.query(&statements).await.unwrap().check().unwrap();
+        assert_eq!(room_edges(&db).await, [
+            "pe:24383_500->pe:24383_777",
+            "pe:24383_700->pe:24383_600",
+        ]);
     }
 }
 

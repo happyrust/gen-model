@@ -17,7 +17,8 @@ use crate::runtime_exec::increment_pipeline::{ IncrementPipeline, PERSIST_TX_CHU
 use crate::model_domain::increment_tail::render_finalize_tail;
 use crate::model_domain::model_update_plan::ModelUpdatePlan;
 use crate::runtime_exec::table_parity::{
-    apply_all, changed_data_tables, fresh_mem_db, init_schema_on, snapshot_data_tables,
+    apply_all, changed_data_tables, first_changed_key, fresh_mem_db, init_schema_on, member_epoch,
+    snapshot_data_tables,
 };
 use aios_increment::write_state::{WRITE_STATE_TABLE, WriteIntent, render_mark_writing};
 
@@ -261,8 +262,8 @@ async fn direct_window_replay_converges_from_every_crash_point() {
             let changed = changed_data_tables(&expected, &replayed);
             assert!(
                 changed.is_empty(),
-                "chunk={chunk} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}\n\
-                 expected={expected:#?}\nreplayed={replayed:#?}"
+                "chunk={chunk} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}，首个差异 {}",
+                first_changed_key(&changed, &expected, &replayed),
             );
             assert_eq!(watermark(&db).await, Some(END_SESNO));
             assert_eq!(
@@ -510,6 +511,8 @@ async fn production_window_replay_converges_from_every_crash_point() {
         let clean = seeded_db(&format!("prod_clean_{elements}")).await;
         run_batches(&clean, &batches).await;
         finalize(&clean).await;
+        let clean_epoch = member_epoch(&clean).await;
+        assert_eq!(clean_epoch, batches.len() as u64, "每笔生产事务都要使成员缓存失效");
         let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
         assert_eq!(watermark(&clean).await, Some(END_SESNO));
         for crashed_after in 0..=batches.len() {
@@ -521,14 +524,20 @@ async fn production_window_replay_converges_from_every_crash_point() {
                 "elements={elements} crash_after={crashed_after}: 尾事务之前水位不得动"
             );
             assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
+            let interrupted_epoch = member_epoch(&db).await;
             run_batches(&db, &batches).await;
             finalize(&db).await;
+            assert_eq!(
+                member_epoch(&db).await,
+                interrupted_epoch + clean_epoch,
+                "每次完整重放必须产生相同的成员版本增量"
+            );
             let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
             let changed = changed_data_tables(&expected, &replayed);
             assert!(
                 changed.is_empty(),
-                "elements={elements} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}\n\
-             expected={expected:#?}\nreplayed={replayed:#?}"
+                "elements={elements} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}，首个差异 {}",
+                first_changed_key(&changed, &expected, &replayed),
             );
             assert_eq!(watermark(&db).await, Some(END_SESNO));
             assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"));
@@ -593,8 +602,8 @@ async fn a_rolled_back_window_reruns_into_the_same_state_as_one_clean_pass() {
             );
             assert!(
                 changed.is_empty(),
-                "elements={elements} crash_after={crashed_after}: 回退重跑终态与一次成功不一致，\
-                 差异表 {changed:?}\nexpected={expected:#?}\nreplayed={replayed:#?}"
+                "elements={elements} crash_after={crashed_after}: 回退重跑终态与一次成功不一致，差异表 {changed:?}，首个差异 {}",
+                first_changed_key(&changed, &expected, &replayed),
             );
             assert_eq!(watermark(&db).await, Some(END_SESNO));
         }
@@ -658,7 +667,11 @@ async fn a_modified_element_keeps_the_membership_edge_its_unchanged_owner_owns()
     let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
     let mut changed = changed_data_tables(&expected, &replayed);
     changed.remove("spatial_epoch");
-    assert!(changed.is_empty(), "回退重跑之后逐表仍须与一次成功相等，差异表 {changed:?}");
+    assert!(
+        changed.is_empty(),
+        "回退重跑之后逐表仍须与一次成功相等，差异表 {changed:?}，首个差异 {}",
+        first_changed_key(&changed, &expected, &replayed),
+    );
 }
 
 /// 回退把三枚水位一起退回 S（ADR-072 D3「崩溃不分面」），模型面 / 房间面的行按谓词一起走，
@@ -1035,7 +1048,12 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
         finalize(&clean).await;
         let expected = snapshot_data_tables(&clean).await.expect("clean snapshot");
         let one_pass = snapshot_data_tables(&db).await.expect("production snapshot");
-        assert!(changed_data_tables(&expected, &one_pass).is_empty(), "{label}: 元素上限只改切块、不改终态");
+        let changed = changed_data_tables(&expected, &one_pass);
+        assert!(
+            changed.is_empty(),
+            "{label}: 元素上限只改切块、不改终态，差异表 {changed:?}，首个差异 {}",
+            first_changed_key(&changed, &expected, &one_pass),
+        );
         for crashed_after in 0..=small.len() {
             let db = subtree_db(&case, &format!("crash_{crashed_after}")).await;
             run_batches(&db, &small[..crashed_after]).await;
@@ -1044,7 +1062,11 @@ async fn a_deleted_subtree_tombstones_every_member_and_leaves_no_rows_or_edges()
             finalize(&db).await;
             let replayed = snapshot_data_tables(&db).await.expect("replayed snapshot");
             let changed = changed_data_tables(&expected, &replayed);
-            assert!(changed.is_empty(), "{label} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}");
+            assert!(
+                changed.is_empty(),
+                "{label} crash_after={crashed_after}: 重放终态与一次成功不一致，差异表 {changed:?}，首个差异 {}",
+                first_changed_key(&changed, &expected, &replayed),
+            );
         }
     }
 }
@@ -1235,8 +1257,8 @@ async fn assert_converged(
     );
     assert!(
         changed.is_empty(),
-        "{context}: 回退重跑终态与一次成功不一致，差异表 {changed:?}\n\
-         expected={expected:#?}\nreplayed={replayed:#?}"
+        "{context}: 回退重跑终态与一次成功不一致，差异表 {changed:?}，首个差异 {}",
+        first_changed_key(&changed, expected, &replayed),
     );
     assert_eq!(
         watermark_pair(db).await,
@@ -1257,10 +1279,9 @@ async fn assert_converged(
     assert!(marker.finished_at.is_some(), "{context}: 收尾时刻必须留下");
 }
 
-/// ApplyWindow：数据第 k 块 / 尾事务后 / 模型第 k 块 / 房间提交前 / `task_end` 前，每一处 kill 一次
-/// → 重启见 `writing` → `rollback_to_watermark(S, ApplyWindow)` → 重跑 → 逐表与一次成功相等。
+/// 单独验证局部回滚辅助函数。生产启动见 writing 走下方整库恢复测试。
 #[tokio::test(flavor = "multi_thread")]
-async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_the_clean_state() {
+async fn apply_window_rollback_helper_restores_s_at_each_interruption() {
     use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
@@ -1295,7 +1316,7 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
         run_steps(&db, &steps[..killed_after]).await;
         assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}: 崩溃残留必须是 writing");
 
-        // 重启的水化段。
+        // 直接调用回滚工具，独立于启动恢复策略。
         let report = rollback_to_watermark_on(&db, DBNUM, BASE_SESNO, WriteIntent::ApplyWindow)
             .await.expect("rollback to watermark");
         assert!(!report.wiped, "{context}");
@@ -1328,10 +1349,9 @@ async fn an_apply_window_task_killed_at_any_step_rolls_back_to_s_and_reruns_to_t
     }
 }
 
-/// ModelOnly：数据已经在 T、模型停在 S 的库上跑一个只写模型的任务，在模型第 k 块 kill。
-/// 整库房间边，`model_sesno` 退到 S、`applied_sesno` 原地不动；重跑就是同意图的
+/// 单独验证 ModelOnly 局部回滚辅助函数保留数据面。
 #[tokio::test(flavor = "multi_thread")]
-async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_watermark_and_reruns() {
+async fn model_only_rollback_helper_keeps_the_applied_data() {
     use crate::runtime_exec::fast_delete::rollback_to_watermark_on;
 
     let f = fixture();
@@ -1401,6 +1421,103 @@ async fn a_model_only_task_killed_in_a_model_block_rolls_back_to_the_model_water
         .await.expect("re-mark writing");
         run_steps(&db, &model_only).await;
         assert_converged(&db, &expected, BASE_SESNO, WriteIntent::ModelOnly, &context).await;
+    }
+}
+
+/// ADR-073 D3 的启动扫描、入队、冻结、清库和重新初始化。与辅助函数测试不同，
+/// 这里没有人为选取回退水位，也没有用局部回滚替代生产清库。
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_recovers_interrupted_writes_by_reinitializing_only_the_affected_dbnum() {
+    use crate::runtime_exec::{
+        batch_worker::write_marker_window,
+        fast_delete::wipe_dbnum_for_reinit_on,
+        increment_host::{BatchIntent, IncrementHost},
+        startup_reconcile::schedule_unfinished_writes_on,
+    };
+    use aios_increment::discovery::{reinit_wipe_decision, ReinitWipeDecision};
+    use aios_increment::write_state::{load_on, mark_writing_on, writing_states_on};
+
+    async fn add_control(db: &Surreal<Any>) {
+        db.query(format!(
+            "UPSERT dbnum_watermark:{DBNUM} SET dbnum={DBNUM}, owner_project='P', db_type='DESI',
+                file_name='db7981', file_path='P/db7981', file_size=1, file_latest_sesno={END_SESNO};
+             UPSERT dbnum_watermark:7982 SET dbnum=7982, applied_sesno=88, model_sesno=87;
+             UPSERT dbnum_write_state:7982 SET dbnum=7982, status='finished', intent='apply_window',
+                start_sesno=87, end_sesno=88;
+             UPSERT pe:24366_1 SET dbnum=7982, noun='EQUI', sesno=88;"
+        )).await.unwrap().check().unwrap();
+    }
+    let f = fixture();
+    let baseline = initialization_steps(&f);
+    let clean = fresh_mem_db("replay_parity", "clean_reinit").await.unwrap();
+    init_schema_on(&clean).await.unwrap();
+    add_control(&clean).await;
+    mark_writing_on(&clean, DBNUM, 0, END_SESNO, WriteIntent::Initialize).await.unwrap();
+    run_steps(&clean, &baseline).await;
+    let expected = snapshot_data_tables(&clean).await.unwrap();
+    let original = apply_window_steps(&f);
+    let data_end = original.iter().position(|s| matches!(s, Step::DataTail { .. })).unwrap() + 1;
+    for (intent, after) in [
+        (WriteIntent::ApplyWindow, 0),
+        (WriteIntent::ApplyWindow, 1),
+        (WriteIntent::ApplyWindow, data_end),
+        (WriteIntent::ApplyWindow, original.len() - 1),
+        (WriteIntent::ModelOnly, data_end + 1),
+        (WriteIntent::ModelOnly, original.len() - 1),
+        (WriteIntent::RoomOnly, original.len() - 1),
+        (WriteIntent::Initialize, 1),
+        (WriteIntent::Reinitialize, baseline.len() - 1),
+    ] {
+        let context = format!("restart_{}_{after}", intent.as_str());
+        let db = if matches!(intent, WriteIntent::Initialize | WriteIntent::Reinitialize) {
+            let db = fresh_mem_db("replay_parity", &context).await.unwrap();
+            init_schema_on(&db).await.unwrap();
+            mark_writing_on(&db, DBNUM, 0, END_SESNO, intent).await.unwrap();
+            run_steps(&db, &baseline[..after]).await;
+            db
+        } else {
+            let db = seeded_db(&context).await;
+            if intent == WriteIntent::ApplyWindow {
+                run_steps(&db, &original[..after]).await;
+            } else {
+                run_steps(&db, &original[..data_end]).await;
+                mark_writing_on(&db, DBNUM, BASE_SESNO, END_SESNO, intent).await.unwrap();
+                run_steps(&db, &original[data_end..after]).await;
+            }
+            db
+        };
+        add_control(&db).await;
+        let host = IncrementHost::for_tests();
+        let lines = schedule_unfinished_writes_on(&db, &host).await;
+        let mut job = host.freeze_next().unwrap_or_else(|| panic!("{context}: {lines:?}"));
+        assert_eq!((job.dbnum, job.intent), (DBNUM, BatchIntent::Reinitialize), "{context}");
+        assert_eq!(job.reinit_cause, Some(aios_increment::ReinitCause::InterruptedWrite));
+        assert_eq!(job.end_sesno, END_SESNO);
+        let marker = load_on(&db, DBNUM).await.unwrap().unwrap();
+        assert!(marker.is_writing() && marker.intent == intent);
+        job.verify_write_state(Some(&marker));
+        let (write_intent, start) = write_marker_window(&job);
+        assert_eq!((write_intent, start), (WriteIntent::Reinitialize, 0));
+        mark_writing_on(&db, DBNUM, start, job.end_sesno, write_intent).await.unwrap();
+        assert_eq!(
+            reinit_wipe_decision(job.reinit_cause, None, false),
+            ReinitWipeDecision::Wipe("上次写入未完成".into())
+        );
+        let before = member_epoch(&db).await;
+        wipe_dbnum_for_reinit_on(&db, job.dbnum).await.unwrap();
+        assert!(member_epoch(&db).await > before, "{context}");
+        assert_eq!(watermark(&db).await, Some(0), "{context}");
+        assert_eq!(write_state_status(&db).await.as_deref(), Some("writing"), "{context}");
+        // 与 baseline_ingest 一致，清库后由初始化写入者接管标记。
+        mark_writing_on(&db, DBNUM, 0, END_SESNO, WriteIntent::Initialize).await.unwrap();
+        run_steps(&db, &baseline).await;
+        host.finish(DBNUM);
+        assert_converged(&db, &expected, 0, WriteIntent::Initialize, &context).await;
+        assert!(writing_states_on(&db).await.unwrap().is_empty());
+        assert!(schedule_unfinished_writes_on(&db, &host).await.is_empty());
+        assert!(host.snapshot().is_empty());
+        assert_eq!(ids(&db, "SELECT VALUE <string>model_sesno FROM dbnum_watermark:7982;".into()).await, ["87"]);
+        assert_eq!(load_on(&db, 7982).await.unwrap().unwrap().status, "finished");
     }
 }
 

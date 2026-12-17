@@ -188,7 +188,12 @@ pub(crate) fn render_recalc_panel_topology_statements(
     let mut panels: Vec<aios_core::RefnoEnum> = recalc_panels.into_iter().collect();
     panels.sort();
     panels.dedup();
-    let mut out = String::new();
+    // FRMW 改名后，原来的结构板可能重新成为房间面板。空间反查会跳过它，
+    // 即使它的生成根没被命中也要清除旧的成员入边。多段换代只认最终计算器。
+    let excluded: Vec<_> = panels.iter().copied()
+        .filter(|panel| rooms.room_panels().contains(panel))
+        .collect();
+    let mut out = rooms.render_membership_reset(&excluded);
     for panel in panels {
         for statement in rooms.render_panel_topology_statements(panel) {
             out.push_str(statement.trim_end().trim_end_matches(';'));

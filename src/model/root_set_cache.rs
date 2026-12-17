@@ -2,7 +2,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
@@ -15,10 +16,26 @@ use crate::model_domain::generation_root::{
 struct CachedRootSet {
     sesno: u32,
     unit_types: Vec<String>,
+    index: RootIndexKey,
+    roots: Arc<Vec<GenerationRoot>>,
+}
+
+// 同一个不可变索引在每次查找或写入中只计算一次摘要，内存与磁盘校验使用同一份键。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct RootIndexKey {
     owners_len: usize,
     worl_roots: Vec<(u32, u32)>,
     index_digest: u64,
-    roots: Arc<Vec<GenerationRoot>>,
+}
+
+impl From<&SourceIndex> for RootIndexKey {
+    fn from(index: &SourceIndex) -> Self {
+        Self {
+            owners_len: index.owners.len(),
+            worl_roots: worl_keys(index),
+            index_digest: source_index_digest(index),
+        }
+    }
 }
 
 const ROOT_SET_CACHE_PER_FILE_CAP: usize = 4;
@@ -41,9 +58,8 @@ struct PersistedRootSetEnvelope {
     min_file_len: u64,
     sesno: u32,
     unit_types: Vec<String>,
-    owners_len: usize,
-    worl_roots: Vec<(u32, u32)>,
-    index_digest: u64,
+    #[serde(flatten)]
+    index: RootIndexKey,
     roots: Vec<PersistedCachedRoot>,
 }
 
@@ -105,7 +121,7 @@ impl Entry {
     fn new(dbnum: u32, file: PathBuf, value: CachedRootSet) -> Self {
         let bytes = size_of::<Self>()
             + file.capacity()
-            + value.worl_roots.capacity() * size_of::<(u32, u32)>()
+            + value.index.worl_roots.capacity() * size_of::<(u32, u32)>()
             + value.unit_types.capacity() * size_of::<String>()
             + value.unit_types.iter().map(String::capacity).sum::<usize>()
             + size_of::<Vec<GenerationRoot>>()
@@ -136,6 +152,7 @@ pub(crate) struct RootCacheStats {
     pub approx_bytes: usize,
     pub evictions: u64,
     pub skipped: u64,
+    pub disk_queue_skipped: u64,
 }
 
 struct RootCache {
@@ -294,13 +311,7 @@ fn runtime_root_set_cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from("assets").join("root_set_cache"))
 }
 
-#[cfg(test)]
 pub(crate) fn root_set_disk_path(dir: &Path, dbnum: u32, sesno: u32) -> PathBuf {
-    dir.join(format!("db_{dbnum}_s{sesno}.json"))
-}
-
-#[cfg(not(test))]
-fn root_set_disk_path(dir: &Path, dbnum: u32, sesno: u32) -> PathBuf {
     dir.join(format!("db_{dbnum}_s{sesno}.json"))
 }
 
@@ -310,22 +321,19 @@ pub(crate) fn load_persisted_root_set_from_dir(
     file: &Path,
     sesno: u32,
     unit_types: &[String],
-    index: &SourceIndex,
+    index: &RootIndexKey,
 ) -> Option<Arc<Vec<GenerationRoot>>> {
     let path = root_set_disk_path(dir, dbnum, sesno);
     let raw = std::fs::read(&path).ok()?;
     let env: PersistedRootSetEnvelope = serde_json::from_slice(&raw).ok()?;
     let file_len = root_set_file_len(file);
-    let index_digest = source_index_digest(index);
     if env.format_version != ROOT_SET_CACHE_DISK_FORMAT_VERSION
         || env.dbnum != dbnum
         || env.sesno != sesno
         || env.file_name != root_set_file_name(file)
         || (env.min_file_len > 0 && file_len < env.min_file_len)
         || env.unit_types != unit_types
-        || env.owners_len != index.owners.len()
-        || env.worl_roots != worl_keys(index)
-        || env.index_digest != index_digest
+        || env.index != *index
     {
         return None;
     }
@@ -346,81 +354,156 @@ pub(crate) fn load_persisted_root_set_from_dir(
     Some(Arc::new(roots))
 }
 
+// 冻结会话、文件长度和索引时就生成 v2 字节。后台只拿字节，不持有生成输入或根集，
+// 也不能在文件已经回退/增长后重读它的长度来给旧根集盖章。
+struct RootSetWrite {
+    dir: PathBuf,
+    dbnum: u32,
+    sesno: u32,
+    bytes: Vec<u8>,
+}
+
+impl RootSetWrite {
+    fn prepare(
+        dir: &Path,
+        dbnum: u32,
+        file: &Path,
+        sesno: u32,
+        unit_types: &[String],
+        index: &RootIndexKey,
+        roots: &[GenerationRoot],
+    ) -> Option<Self> {
+        let env = PersistedRootSetEnvelope {
+            format_version: ROOT_SET_CACHE_DISK_FORMAT_VERSION,
+            dbnum,
+            file_name: root_set_file_name(file),
+            min_file_len: std::fs::metadata(file).ok()?.len(),
+            sesno,
+            unit_types: unit_types.to_vec(),
+            index: index.clone(),
+            roots: roots
+                .iter()
+                .map(|r| {
+                    let e = refno_to_e3d(r.root);
+                    PersistedCachedRoot {
+                        w0: e.word0,
+                        w1: e.word1,
+                        noun: r.noun.clone(),
+                        name: r.name.clone(),
+                        is_delivery: matches!(r.kind, GenerationRootKind::DeliveryUnit),
+                    }
+                })
+                .collect(),
+        };
+        Some(Self {
+            dir: dir.to_owned(),
+            dbnum,
+            sesno,
+            bytes: serde_json::to_vec(&env).ok()?,
+        })
+    }
+
+    fn persist(self) {
+        self.persist_with(|tmp, dst| std::fs::rename(tmp, dst));
+    }
+
+    fn persist_with(self, replace: impl FnOnce(&Path, &Path) -> std::io::Result<()>) {
+        let Self {
+            dir,
+            dbnum,
+            sesno,
+            bytes,
+        } = self;
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let dst = root_set_disk_path(&dir, dbnum, sesno);
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(
+            "db_{dbnum}_s{sesno}.tmp-{}-{seq}",
+            std::process::id()
+        ));
+        // 同目录原子替换。失败只丢这次写入，不能先删除有效的旧副本，也不应提前淘汰。
+        if std::fs::write(&tmp, &bytes)
+            .and_then(|_| replace(&tmp, &dst))
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+
+        let prefix = format!("db_{dbnum}_s");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut sessions: Vec<(u32, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let rest = name.strip_prefix(&prefix)?.strip_suffix(".json")?;
+                Some((rest.parse().ok()?, e.path()))
+            })
+            .collect();
+        if sessions.len() > ROOT_SET_CACHE_PER_FILE_CAP {
+            sessions.sort_unstable_by_key(|(s, _)| std::cmp::Reverse(*s));
+            for (_, old_path) in sessions.into_iter().skip(ROOT_SET_CACHE_PER_FILE_CAP) {
+                let _ = std::fs::remove_file(old_path);
+            }
+        }
+    }
+}
+
+// 同一个写线程按入队顺序发布。最多一份在写、一份排队。初始化依赖首窗能冷读，
+// 增量则已发布到内存：队列满或进程退出时可以放弃磁盘副本，未命中时从源文件全枚举。
+type DiskRequest = (RootSetWrite, Option<mpsc::Sender<()>>);
+struct RootSetWriter(mpsc::SyncSender<DiskRequest>);
+
+impl RootSetWriter {
+    fn start(mut publish: impl FnMut(RootSetWrite) + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<DiskRequest>(1);
+        // 启动失败时接收端被释放，所有请求直接返回，不能拖住模型任务。
+        let _ = std::thread::Builder::new()
+            .name("root-set-cache".into())
+            .spawn(move || {
+                for (job, done) in rx {
+                    publish(job);
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            });
+        Self(tx)
+    }
+
+    fn try_write(&self, job: RootSetWrite) -> bool {
+        self.0.try_send((job, None)).is_ok()
+    }
+
+    fn write_and_wait(&self, job: RootSetWrite) {
+        let (done, result) = mpsc::channel();
+        if self.0.send((job, Some(done))).is_ok() {
+            let _ = result.recv();
+        }
+    }
+}
+
+fn disk_writer() -> &'static RootSetWriter {
+    static WRITER: OnceLock<RootSetWriter> = OnceLock::new();
+    WRITER.get_or_init(|| RootSetWriter::start(RootSetWrite::persist))
+}
+
 pub(crate) fn save_persisted_root_set_in_dir(
     dir: &Path,
     dbnum: u32,
     file: &Path,
     sesno: u32,
     unit_types: &[String],
-    index: &SourceIndex,
+    index: &RootIndexKey,
     roots: &[GenerationRoot],
 ) {
-    if std::fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let env = PersistedRootSetEnvelope {
-        format_version: ROOT_SET_CACHE_DISK_FORMAT_VERSION,
-        dbnum,
-        file_name: root_set_file_name(file),
-        min_file_len: root_set_file_len(file),
-        sesno,
-        unit_types: unit_types.to_vec(),
-        owners_len: index.owners.len(),
-        worl_roots: worl_keys(index),
-        index_digest: source_index_digest(index),
-        roots: roots
-            .iter()
-            .map(|r| {
-                let e = refno_to_e3d(r.root);
-                PersistedCachedRoot {
-                    w0: e.word0,
-                    w1: e.word1,
-                    noun: r.noun.clone(),
-                    name: r.name.clone(),
-                    is_delivery: matches!(r.kind, GenerationRootKind::DeliveryUnit),
-                }
-            })
-            .collect(),
-    };
-    let Ok(bytes) = serde_json::to_vec(&env) else {
-        return;
-    };
-    let dst = root_set_disk_path(dir, dbnum, sesno);
-    static ROOT_SET_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = ROOT_SET_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(
-        "db_{dbnum}_s{sesno}.tmp-{}-{seq}",
-        std::process::id()
-    ));
-    if std::fs::write(&tmp, &bytes).is_ok() {
-        if std::fs::rename(&tmp, &dst).is_err() {
-            let _ = std::fs::remove_file(&dst);
-            let _ = std::fs::rename(&tmp, &dst);
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-
-    let prefix = format!("db_{dbnum}_s");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut ses_files: Vec<(u32, PathBuf)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?.strip_suffix(".json")?;
-            let s = rest.parse::<u32>().ok()?;
-            Some((s, e.path()))
-        })
-        .collect();
-    if ses_files.len() > ROOT_SET_CACHE_PER_FILE_CAP {
-        ses_files.sort_by_key(|(s, _)| *s);
-        let to_drop = ses_files.len() - ROOT_SET_CACHE_PER_FILE_CAP;
-        for (_, old_path) in ses_files.into_iter().take(to_drop) {
-            if old_path != dst {
-                let _ = std::fs::remove_file(old_path);
-            }
-        }
+    if let Some(job) = RootSetWrite::prepare(dir, dbnum, file, sesno, unit_types, index, roots) {
+        disk_writer().write_and_wait(job);
     }
 }
 
@@ -461,26 +544,20 @@ pub(crate) fn cached_root_set(
     if !root_set_reuse_enabled() {
         return None;
     }
-    let owners_len = index.owners.len();
-    let worl = worl_keys(index);
-    let index_digest = source_index_digest(index);
+    let index = RootIndexKey::from(index);
     let key = root_set_file_key(file);
     let hit = root_set_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .lookup(dbnum, &key, |cached| {
-            cached.sesno == sesno
-                && cached.unit_types == unit_types
-                && cached.owners_len == owners_len
-                && cached.worl_roots == worl
-                && cached.index_digest == index_digest
+            cached.sesno == sesno && cached.unit_types == unit_types && cached.index == index
         });
     if hit.is_some() {
         return hit;
     }
     if let Some(dir) = runtime_root_set_cache_dir() {
         if let Some(roots) =
-            load_persisted_root_set_from_dir(&dir, dbnum, file, sesno, unit_types, index)
+            load_persisted_root_set_from_dir(&dir, dbnum, file, sesno, unit_types, &index)
         {
             push_cached_root_set_in_mem(
                 dbnum,
@@ -488,9 +565,7 @@ pub(crate) fn cached_root_set(
                 CachedRootSet {
                     sesno,
                     unit_types: unit_types.to_vec(),
-                    owners_len,
-                    worl_roots: worl,
-                    index_digest,
+                    index,
                     roots: roots.clone(),
                 },
             );
@@ -511,21 +586,27 @@ pub(crate) fn remember_root_set(
     if !root_set_reuse_enabled() {
         return;
     }
-    let index_digest = source_index_digest(index);
+    let index = RootIndexKey::from(index);
     push_cached_root_set_in_mem(
         dbnum,
         file,
         CachedRootSet {
             sesno,
             unit_types: unit_types.to_vec(),
-            owners_len: index.owners.len(),
-            worl_roots: worl_keys(index),
-            index_digest,
+            index: index.clone(),
             roots: roots.clone(),
         },
     );
-    if let Some(dir) = runtime_root_set_cache_dir() {
-        save_persisted_root_set_in_dir(&dir, dbnum, file, sesno, unit_types, index, &roots);
+    if let Some(dir) = runtime_root_set_cache_dir()
+        && let Some(job) =
+            RootSetWrite::prepare(&dir, dbnum, file, sesno, unit_types, &index, &roots)
+        && !disk_writer().try_write(job)
+    {
+        root_set_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .stats
+            .disk_queue_skipped += 1;
     }
 }
 
@@ -540,12 +621,86 @@ pub(crate) fn persist_initial_roots(
     if root_set_reuse_enabled()
         && let Some(dir) = runtime_root_set_cache_dir()
     {
-        save_persisted_root_set_in_dir(&dir, dbnum, file, sesno, unit_types, index, roots);
+        save_persisted_root_set_in_dir(
+            &dir,
+            dbnum,
+            file,
+            sesno,
+            unit_types,
+            &RootIndexKey::from(index),
+            roots,
+        );
     }
 }
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn stalled_disk_keeps_only_one_pending_window_and_initialization_waits_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = root_set_disk_path(dir.path(), 8, 5);
+        let job = |n| RootSetWrite {
+            dir: dir.path().to_owned(),
+            dbnum: 8,
+            sesno: 5,
+            bytes: vec![n],
+        };
+        let (started, running) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let timeout = std::time::Duration::from_secs(10);
+        let writer = RootSetWriter::start(move |write| {
+            started.send(write.bytes[0]).unwrap();
+            if write.bytes == [1] {
+                gate.recv_timeout(timeout).unwrap();
+            }
+            write.persist();
+        });
+        assert!(writer.try_write(job(1)));
+        assert_eq!(running.recv_timeout(timeout).unwrap(), 1);
+        assert!(writer.try_write(job(2)));
+        assert!(!writer.try_write(job(3)));
+        assert!(!dest.exists());
+        release.send(()).unwrap();
+        writer.write_and_wait(job(4));
+        assert_eq!(running.try_iter().collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(std::fs::read(dest).unwrap(), [4]);
+    }
+
+    #[test]
+    fn queued_bytes_keep_the_original_file_length_and_reject_a_truncated_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("design");
+        let index = entry(8, 5).value.index;
+        std::fs::write(&file, b"0123456789").unwrap();
+        let job = RootSetWrite::prepare(dir.path(), 8, &file, 5, &[], &index, &[]).unwrap();
+        std::fs::write(&file, b"012").unwrap();
+        job.persist();
+        let load = || load_persisted_root_set_from_dir(dir.path(), 8, &file, 5, &[], &index);
+        assert!(load().is_none());
+        std::fs::write(&file, b"0123456789").unwrap();
+        assert!(load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn failed_replacement_preserves_the_prior_cache_and_skips_pruning() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("design");
+        std::fs::write(&file, b"source").unwrap();
+        let index = entry(8, 5).value.index;
+        let job = RootSetWrite::prepare(dir.path(), 8, &file, 5, &[], &index, &[]).unwrap();
+        let path = root_set_disk_path(dir.path(), 8, 5);
+        std::fs::write(&path, b"previous").unwrap();
+        let old = root_set_disk_path(dir.path(), 8, 1);
+        for sesno in 1..5 {
+            std::fs::write(root_set_disk_path(dir.path(), 8, sesno), b"old").unwrap();
+        }
+        job.persist_with(|_, _| Err(std::io::ErrorKind::PermissionDenied.into()));
+        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+        assert!(old.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 6);
+    }
+
     fn entry(dbnum: u32, session: u32) -> Entry {
         Entry::new(
             dbnum,
@@ -553,9 +708,11 @@ mod budget_tests {
             CachedRootSet {
                 sesno: session,
                 unit_types: vec![],
-                owners_len: 0,
-                worl_roots: vec![],
-                index_digest: 0,
+                index: RootIndexKey {
+                    owners_len: 0,
+                    worl_roots: vec![],
+                    index_digest: 0,
+                },
                 roots: Arc::new(vec![]),
             },
         )

@@ -279,7 +279,7 @@ const MODEL_FACE_TABLES: &[&str] = &["inst_relate", "inst_info", "tubi_relate"];
 /// 重放的 `INSERT … ON DUPLICATE KEY UPDATE`（`element_batch::PE_REPLACE_ASSIGNMENTS`，
 /// `DELETE /dbnums/{dbnum}/data/above/{watermark}`。文件被换回旧版本那一档不走这条路——
 /// 它是 `Reinitialize`，整库 wipe。
-/// （`direct_window_replay_parity::a_model_only_task_killed_in_a_model_block_…` 钉的正是这一处）
+/// （`direct_window_replay_parity::model_only_rollback_helper_keeps_the_applied_data` 验证这一处）
 /// ——所以只退模型面 + 房间边、`model_sesno` 退到 S，`applied_sesno` / `sesno` 不动；
 /// `Initialize` / `Reinitialize` 不走这里（整库 wipe）。
 pub(crate) fn render_rollback(
@@ -355,7 +355,7 @@ pub(crate) fn render_rollback(
         // 回退删掉了 inst_relate / room_relate 行：epoch 不递增的话，重启会按指纹相等
         // 复用一棵还留着被删构件包围盒的树（ADR-010 D4 的幽灵形态）。
         crate::spatial::aabb_tree::render_spatial_epoch_bump(),
-        crate::spatial::member_epoch::render_room_member_epoch_bump(),
+        crate::store_ops::member_epoch::render_room_member_epoch_bump(),
         // 标记行最后删——它是回退的提交点：删除半途失败时 `writing` 还在，下一轮重放。
         aios_increment::write_state::render_clear(dbnum),
     ];
@@ -1420,7 +1420,7 @@ pub(crate) async fn wipe_dbnum_rows_on(
     let bumped = execute_phase(
         db,
         "bump room member epoch after wipe",
-        &[crate::spatial::member_epoch::render_room_member_epoch_bump()],
+        &[crate::store_ops::member_epoch::render_room_member_epoch_bump()],
     )
     .await;
     phases?;

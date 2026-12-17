@@ -1761,20 +1761,8 @@ impl MemoryRoomCalculator {
                 .or_default()
                 .push(edge.clone());
         }
-        let mut out = String::new();
-        let protected = self.missing_panels();
-        let guard = if by_element.is_empty() || protected.is_empty() {
-            None
-        } else {
-            out.push_str(&render_protected_panels_binding(protected));
-            out.push_str(";\n");
-            Some(ROOM_PROTECTED_PANELS_VAR)
-        };
-        if !by_element.is_empty() {
-            let elements = by_element.keys().copied().collect::<Vec<_>>();
-            out.push_str(&render_room_relate_delete(&elements, guard));
-            out.push_str(";\n");
-        }
+        let elements = by_element.keys().copied().collect::<Vec<_>>();
+        let mut out = self.render_membership_reset(&elements);
         for (element, edges) in &by_element {
             let mut statements = Vec::from_iter(render_room_relate_insert(*element, edges));
             if map.all_panels.contains(element) {
@@ -1788,6 +1776,25 @@ impl MemoryRoomCalculator {
                 out.push_str(";\n");
             }
         }
+        out
+    }
+
+    /// 逐根发布和定向面板换代都先清除旧成员入边，保留缺几何面板名下的边（ADR-073 D9）。
+    pub(crate) fn render_membership_reset(&self, elements: &[RefnoEnum]) -> String {
+        if elements.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let protected = self.missing_panels();
+        let guard = if protected.is_empty() {
+            None
+        } else {
+            out.push_str(&render_protected_panels_binding(protected));
+            out.push_str(";\n");
+            Some(ROOM_PROTECTED_PANELS_VAR)
+        };
+        out.push_str(&render_room_relate_delete(elements, guard));
+        out.push_str(";\n");
         out
     }
 

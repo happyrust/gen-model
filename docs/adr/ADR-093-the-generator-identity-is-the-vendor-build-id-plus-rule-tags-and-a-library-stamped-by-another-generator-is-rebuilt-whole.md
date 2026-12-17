@@ -16,7 +16,7 @@
 
 **D2　生成器指纹只有一个来源。** `fast_model/generator_identity.rs::generator_fingerprint()`（`:25-35`）= `e3d-model:<E3D_MODEL_BUILD_ID>;aios-database:<CARGO_PKG_VERSION>;<RULE_TAGS>`，进程内 `OnceLock` 一份。`RULE_TAGS`（`:21`）是手写的画法规则标签串（某条画法改了口径就追加 / 升版一个 `-vN`），不许带空格（要原样进 SurrealQL 字符串）。逐根回执（`e3d_model_service.rs:3419-3422`）与库级落款（D3）写的都是这一串；别处不许再拼第二份。
 
-**D3　水位行加库级落款 `model_generator`，随 `model_sesno` 同一笔、同一条件盖。** `task_end::render_watermark_update`（`src/data_interface/task_end.rs:165-170`）在 `model_sesno = math::max([model_sesno ?: 0, T])` 之后、同一句 `UPDATE` 里追加 `model_generator = '<指纹>'`；模型没成（`all_roots_ok = false`）一个字不写。ADR-092 D2 落地后，连续性闸拒绝时模型格不写，落款也随之不写。
+**D3　整库模型提交成功后才更新库级落款 `model_generator`。** `crates/aios-increment/src/task_end.rs` 的 `render_watermark_update` 在整库基线或整库重算成功时，用同一条 `UPDATE` 写入模型水位和生成器指纹。起点为正的差分只覆盖部分根，即便水位追平，也保留原来的指纹或缺失状态，便于下次核对发现其他根仍需重算。跳过生成、整库生成未完成或连续性检查未通过，都不能确认新的指纹。整库请求与同库数据窗合并后仍按起点 0 处理，在最终目标会话重新枚举所有有效根。
 
 **D4　启动与 `update/execute` 比落款，不一致就整库排 `ModelOnly` 起点 0。** 判据是纯函数 `generator_reconcile::generator_stale(model_sesno, stamped, current) = model_sesno > 0 && stamped != Some(current)`（`src/data_interface/generator_reconcile.rs:29-31`）——**旧行没有这一列（`None`）也算不一致**，那正是换过 vendor 却从没按新口径整库算过的库；没盖过模型水位的库（`model_sesno ≤ 0`）归水位核对，不归这里。两个入口：
 
@@ -42,7 +42,7 @@
 ## 实施约束
 
 1. 指纹来源唯一：`rg -n "CARGO_PKG_VERSION" src/fast_model` 除 `generator_identity.rs` 外零命中；`the_fingerprint_carries_the_vendor_build_identity_and_the_rule_tags` 钉住三段与 `E3D_MODEL_BUILD_ID != "unknown"`（没有 vendor 目录的树本就编不过，红了说明 `build.rs` 找错目录）。
-2. 落款与模型格同一句 `UPDATE`、同一条件：`the_model_stamp_carries_the_generator_fingerprint`（`task_end.rs:1126-1143`）钉「落款在水位之后、同一句」与「模型没成不盖落款」。`model_generator` 的值是 `;` 分隔的清单，数语句不许裸数 `';'`（`task_end.rs:1328-1329`）。
+2. `the_model_stamp_carries_the_generator_fingerprint` 检查整库落款与模型水位写在同一句 `UPDATE` 中。`a_narrow_window_cannot_certify_unvisited_roots_for_a_new_generator` 用内存数据库验证差分和整库失败都保留缺失、旧版或当前的落款，整库成功才确认新版本。
 3. 核对只排任务、不动库：`the_reconcile_only_enqueues_model_only_tasks_and_never_mutates_the_database` 钉生产段含 `BatchIntent::ModelOnly` / `model_start_sesno: Some(0)`、不含 `UPDATE dbnum_watermark` / `DELETE` / `wipe_dbnum` / `REMOVE`。
 4. 判据与判决各一条单测：`a_library_is_stale_when_its_stamp_is_missing_or_differs_from_the_running_generator`、`a_changed_generator_rebuilds_the_whole_library_unless_the_switch_is_off`；开关默认 `rebuild_on_generator_change_is_on_by_default_and_can_be_shut`（`options.rs:3549-3557`）。
 5. 新加画法规则：改 `RULE_TAGS` 末尾追加 / 升版标签，不改其它段；changelog 一条写明哪条画法、影响哪类根。

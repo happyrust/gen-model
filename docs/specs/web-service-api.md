@@ -54,6 +54,20 @@
 - memory-routed 整库 ensure 是独立的进程内异步任务：冻结一次源文件与根集合，只写
   `ModelMemoryStore`，不进入数据批次队列、不推进任何水位。
 
+### 自动发现库文件变化
+
+服务启动后检查日志中的 `RecommendedWatcher 策略`、原生挂载数和轮询目录数。原生通知用于提前发现候选文件，水位、执行范围、暂停、去重和合并仍由原来的增量流程判断。手动提交与自动发现使用同一队列。
+
+| `AIOS_WATCH_NATIVE_EVENTS` | 原生监听范围 | 默认最小间隔 |
+|---|---|---|
+| 未设置或 `auto` | 仅已识别的本地目录 | 本地批次 1 秒，混合、远端和溢出批次 5 秒 |
+| `1`、`true`、`on`、`yes` | 尝试监听全部轮询目录，包括共享目录 | 5 秒 |
+| `0`、`false`、`off`、`no`、空串或未知值 | 关闭原生监听 | 5 秒 |
+
+Windows 检查原路径与解析后路径的盘符，两者均为固定盘才自动启用。UNC、映射网络盘和无法确认的路径保留轮询。Linux 对照进程挂载表与目录设备号，仅自动启用 ext2/3/4、XFS、Btrfs、F2FS、tmpfs。其他平台和无法识别的挂载均保留轮询。
+
+默认保留 30 秒轮询（`AIOS_WATCH_POLL_SECS`）和 300 秒周期对账（`AIOS_WATCH_RECONCILE_SECS`），原生挂载失败不会关闭它们。重挂时重新判断目录类型。显式配置的 `AIOS_WATCH_MIN_SWEEP_GAP_SECS` 优先，0 表示不限频。一次保存默认等待 350 毫秒合并事件（`AIOS_WATCH_SETTLE_MS`）。多次通知按路径去重，超过 64 个不同候选文件或收到系统重扫提示就转整面核对。共享目录上的远端写入可能没有系统通知，请保留轮询和对账。
+
 ## 3. 通用约定
 
 - Base path：`/api/v1`，请求/响应均为 `application/json; charset=utf-8`。
@@ -359,8 +373,9 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 `unknown` = 构建时找不到 vendor 目录），部署后核「换了哪一版 vendor」看它；它也是模型回执里生成器指纹的
 `e3d-model:` 段。`/health.generator_reconcile`（同日）是运行期生成器身份核对的最近一次回执（`/update/execute`
 触发；启动那一次在 `initialization.startup.reconcile.generator_stale_dbnums`）：`stale` 是库级生成器落款
-（`dbnum_watermark.model_generator`）与本进程不一致的库，`enqueued` 是已排整库重排（`ModelOnly` 起点 0）的那几个；
-开关 `model_rebuild_on_generator_change`（默认开）关着时只点名。`null` = 本进程还没跑过。
+（`dbnum_watermark.model_generator`）与本进程不一致的库，`enqueued` 记录已要求整库重排的库。
+整库重排可以单独执行，也可以合入同库数据窗口。只有整库模型成功提交才会更新生成器指纹。
+关闭 `model_rebuild_on_generator_change`（默认开启）时只点名。`null` 表示本进程还没跑过。
 - 错误：500（项目目录不存在等）。`sync_live=true` 时同样可用（ADR-011 §12 合流：
   预览与数据批次并发时「待应用」可能偏大——正在被应用的会话也会算进去，界面按
   队列快照里的运行中批次数标注「N 个库正在应用，数字可能偏大」。
@@ -404,7 +419,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 ```
 
 - 语义：手动触发**不插队**（ADR-011 §6）——对已在队里的库只是并入会话（`merged`），
-  它剩下的唯一新意义是「别等下一个 30s 轮询」。阻断与排除的库压根不入队（`blocked`）。
+  可以立即核对文件，无需等下一次自动发现。阻断与排除的库不入队（`blocked`）。
   `sync_live=true` 时同样可用（422 已退役）。
 - 库连接没落定时（2026-11-20，Spec 043 FR-022）：入队照旧，但派发门关着（§4.8「派发门」），这次排上的行不会
   马上出队。回执 `warnings` 里多一句在等什么：「库连接已断（自 HH:MM:SS），恢复后开工」/「库连接刚恢复，
@@ -762,9 +777,13 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 {"task_id":"model-rebuild-7997-...","dbnum":7997,"expected_roots":2720,"state":"new"}
 ```
 
-`state` = `new`（新排一行）或 `merged`（并进该库已排队的行，名单取并集）。相同 dbnum 已有活动重建时
-返回同一 `task_id`。任务调用权威生成根同步并把全部根投入既有模型协调器，不直调整库生成函数；
-不预删旧模型、不改变水位。重建期间同库 `/model/ensure` 返回 409。任务仅进程内有效，重启后需重新调用本端点。
+在 `Database` 路由，`state = new` 表示新排任务，`merged` 表示并入同库排队行或排在运行任务之后。
+同库已有活动重建时返回同一 `task_id`。`expected_roots` 是请求时的预计数量，实际清单以执行时的目标会话为准。
+
+任务以模型起点 `0` 请求整库重排，可以合入 `apply_window`。数据窗口受预算拆分时，在最后一段按目标会话枚举整库。
+模型阶段关闭时可先提交数据，重建请求保留原任务号等待消费。排队本身不清空旧模型或改写水位。
+成功收尾时按实际完成范围更新模型水位和生成器指纹。重建期间同库 `/model/ensure` 返回 409。
+排队请求只保存在进程内。若重启时没有水位缺口、版本变化或未完成写入等可识别信号，需重新提交手动请求。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不触发任何架构升级。
@@ -1439,22 +1458,20 @@ plant-ui 的单根调用零影响。
   "blocked": false, "excluded": false, "excluded_reason": null, "excluded_detail": null }
 ```
 
-- `write_state`（2026-09-10，ADR-072 D1）：**这个库有没有一次没写完的任务**。它不回答
-  「欠什么」——欠什么仍由两枚水位回答。一库一行（`dbnum_write_state:{dbnum}`），任务第一笔
-  写库之前置 `writing{S,T}`，任务收尾那一笔与两枚水位同事务置 `finished`（行留着，不删）。
+- `write_state`（ADR-072 D1、ADR-073 D3）记录每个库最近一次写入任务的状态。
+  每库一行（`dbnum_write_state:{dbnum}`）。任务第一笔写库前置为 `writing`，收尾时与水位在同一事务中置为 `finished`。
+  任何意图留下的未完成写入都触发该库重新初始化。
 
   | 字段 | 类型 | 取值 / 含义 |
   |---|---|---|
-  | `status` | string \| null | `writing`（正在写库，或上一次死在写库中途）\| `finished`（那一次任务的写库结束了）\| `null`（这个库从没被任务写过；等价于整格缺失，见下） |
-  | `start_sesno` | int ≥ 0 | 本次任务的起点 **S**。崩溃后回退删的是 `sesno > S` 的痕迹、两枚水位退回它。初始化 / 重初始化恒 `0`；`apply_window` 是任务开工时的 `applied_sesno`；`model_only` 是起点 `model_sesno` |
-  | `end_sesno` | int ≥ 0 | 目标 **T**。回退之后按 `S→T` 重排 |
-  | `intent` | string | `initialize` \| `apply_window` \| `model_only` \| `reinitialize`。决定回退走哪条清理路：前者与 `reinitialize` 整库清空重排，其余按 sesno 谓词删。`room_only` 随房间流程退役（§4.7.2），不再作为取值出现 |
+  | `status` | string \| null | `writing`（正在写入或上次写入中断）\| `finished`（本次写入结束）\| `null`（当前无标记） |
+  | `start_sesno` | int ≥ 0 | 本次任务的起点 **S**，供诊断。初始化和重初始化为 `0`，`apply_window` 为数据窗口左端减一，`model_only` 为请求的模型起点 |
+  | `end_sesno` | int ≥ 0 | 本次任务的目标 **T**。恢复时重新核对源文件 |
+  | `intent` | string | `initialize` \| `apply_window` \| `model_only` \| `reinitialize`。记录发生中断的任务类型，恢复统一走 `Reinitialize` |
   | `started_at` | RFC3339 \| null | 置 `writing` 的时刻 |
   | `finished_at` | RFC3339 \| null | 置 `finished` 的时刻；`status = writing` 时恒 `null` |
 
-  **整格缺失 / `status: null` 是同一件事**：这个库从没被任务写过，或上一次回退把标记行删掉了、
-  下一次任务还没开工。两种形态客户端都要认，处置一样——那一栏留空，**别退回 `finished` 再据此
-  画绿灯**。
+  整格缺失和 `status: null` 都表示当前没有可用标记，界面留空。只有明确的 `finished` 才表示写入已结束。
 
 - `room_alignment`（2026-09-16，ADR-073 D14）：**这个库的房间边整库对齐到哪一代常驻房间模型**。
   它是「`e3d.room.lookup` 为什么对这个库回 `not_computed`」的唯一出处：进程内没有该根的发布 ACK 时
@@ -1468,22 +1485,20 @@ plant-ui 的单根调用零影响。
   | `current` | bool | 两者同一代且形态落盘。为真时 `e3d.room.lookup` 对这个库的根答得出 `ready_empty` / `ready_nonempty`，哪怕进程内一条 ACK 都没有；为假时那一层不成立，只能靠本进程刚发布过的根 |
 
   **它不是第三枚水位**：没有自己的推进规则，只随 `model_sesno` 由能替整库说话的任务同一笔盖
-  （初始化 / 整库重排的 ModelOnly / 跑过整库房间重算的任务），算不了房间的进程（`room_membership=false`）盖水位时清空。
+  （初始化 / 整库模型重排，含合并到数据窗口的请求 / 跑过整库房间重算的任务），算不了房间的进程（`room_membership=false`）盖水位时清空。
   `current: false` 而两枚水位相等是正常状态，不是告警——该库的下一个 dbnum 任务会按这一格欠着
   跑一次整库房间重算（不在投影里的根回读库上几何，2026-09-17）并把它盖上；不想等就给该库跑一次
   `POST /api/v1/dbnums/{dbnum}/model/rebuild` 或重初始化。
 
-  `status` 与两枚水位的分工要分清：`finished` 只说「本任务的写库结束了」，**不说这个库追平了**
-  ——欠什么仍由 `applied_sesno` / `model_sesno` 回答。一个模型失败的任务照样以
-  `finished` 收尾（`model_sesno` 不动），那不是矛盾。反过来 `writing` 也不表示数据坏了：它只说
-  「这一次写库还没结束」，启动水化段或该库下一次任务开工前会把它回退到 `start_sesno` 再从
-  `start_sesno → end_sesno` 重跑。
+  `finished` 表示该次写入已收尾。模型阶段失败或被跳过时，数据水位可以前进，模型水位保持原值。
+  是否追平仍需检查 `applied_sesno` 和 `model_sesno`。
 
-  界面读法：`status = writing` 且这个库**不在** `/queue` 的运行行里 = 上一次死在写库中途。
-  回退期间这一行会短暂缺失、两枚水位往回走、`state_revision` 已经前进——那不是异常，是回退在进行。
+  看到 `writing` 时结合 `/queue` 的运行行判断。没有对应的运行任务时，可能有写入中断。
+  启动扫描按库排入 `Reinitialize`，保留标记直到 worker 接管。缺少登记信息不能立即排队时，
+  下一次同库任务也会在冻结点转为 `Reinitialize`。worker 只清理受影响的库，再从头初始化。
 
-  字段真值以 `src/data_interface/write_state.rs` 的 `WriteState` 为准（`dbnum` 那一格是行主键，
-  不重复出到 JSON 里；库里还有一个 `updated_at` 是写入时刻的运维痕迹，不进契约）。
+  标记定义见 `crates/aios-increment/src/write_state.rs` 的 `WriteState`。行主键 `dbnum` 与运维字段
+  `updated_at` 不重复出现在本格 JSON 中。
 - `model_verdict` 是双水位的唯一判决：`in_sync` 表示 `model_sesno == applied_sesno`
   且没有根仍在追赶；`lagging` 表示数据与模型暂时不同步；`not_judged` 表示当前形态
   没有可比较的两枚水位。读透形态的 reason 为 `read-through`，这是中性状态。
@@ -1632,7 +1647,7 @@ ready 判据有两层，先进程后库上（ADR-073 D14，2026-09-16）：
    这根没欠着。落盘形态（`AIOS_STORE_MODE=rocksdb`）才有这一层；进程内嵌 `mem://` 活不过重启，仍只认第 1 层。
 
 两层用的是同一个代号，所以房间 / 面板真变过时两层一起作废 → `not_computed`。库上那一格由能替**整库**
-说话的任务（初始化 / 整库重排的 ModelOnly / 跑过整库房间重算的任务）随 `model_sesno` 同盖，
+说话的任务（初始化 / 整库模型重排，含合并到数据窗口的请求 / 跑过整库房间重算的任务）随 `model_sesno` 同盖，
 算不了房间的进程（`room_membership=false`）盖水位时清空；普通增量窗口不动它。**它不是第三枚水位**，`DbnumStatus`
 的水位仍是两枚。
 
@@ -1865,8 +1880,8 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 | `epoch_id` | number | 初始化纪元 |
 | `blocked_by_phase` | string \| null | 这行在等哪一相；不等时为 `null`（不省略） |
 | `intent` | string | 取值同 §4.3（如 `apply_window` / `reinitialize`） |
-| `reinit_trigger` | string，可缺席 | 只有 `intent = "reinitialize"` 的行才有：`manual`（人工重新解析）/ `rollback`（回退检出）；其余行不序列化（`batch_scheduler.rs:154-162`，契约 C4） |
-| `model_start_sesno` | number \| null | 这条任务须从哪一枚模型完成水位起恢复；意图合并时独立于数据窗口（`batch_queue.rs:44-46`）；没有时为 `null`（不省略） |
+| `reinit_trigger` | string，可缺席 | 仅 `reinitialize` 行有此字段。`manual` 表示人工请求，`rollback` 是自动重初始化的兼容值，包含源文件回退和未完成写入恢复。可结合任务告警区分原因 |
+| `model_start_sesno` | number \| null | 合并时独立保留的模型请求起点。`0` 表示整库模型重排，正数表示从该水位追赶，普通数据窗口无额外模型请求时为 `null` |
 | `state` | string | `running` / `queued` / `held`，见上 |
 | `start_sesno` / `end_sesno` | number | 数据窗口两端 |
 
@@ -3838,22 +3853,12 @@ tokio/serde/serde_json 均已存在，无其他新增。
 4. **任务历史持久化**：仅内存分层保留最多 1000 条（durable 语义由水位 + pending 表承担；pending 表已退役（ADR-072 D5），
    现由应用 / 模型水位与写入状态承担，`task_registry.rs:7-8`），不做持久化（2026-10-24 起终态行另落盘，见 §4.4）。
 
-## 10. 给 plant-ui 的一句话（ADR-072，2026-09-10）
+## 10. plant-ui 如何展示写入恢复（ADR-072、ADR-073 D3）
 
-**`DbnumStatus` 多一格可选的 `write_state`，此外全是减法：文件轮次 / pending / drain / publish
-那一族格不再出现，消失的格就别画。**
-
-展开成三句：
-
-1. `write_state` 是**可选**的（`DbnumStatus.write_state?: WriteState`）：整格缺失 = 这个库
-   从没被任务写过，或上一次回退刚把标记删掉、下一次任务还没开工。缺失时那一栏留空，
-   别退回 `finished` 再据此画绿灯。字段清单见 §4.7。
-2. 画法：`finished` 是常态（安静，不必出声）；`writing` 且该库在 `/queue` 的运行行里 =
-   正在写库；`writing` 而队列里没有它 = 上一次死在写库中途，下一次启动或该库下一次任务
-   开工会回退到 `start_sesno` 再从 `start_sesno → end_sesno` 重跑——这一档值得在库那一行
-   出声，它是「为什么这个库的水位会往回走」的唯一出处。
-3. 回退进行中那几秒，`write_state` 整格会短暂消失、两枚水位往回走、`state_revision` 前进。
-   **水位回退不是异常**，别按数据丢失报警；跨仓同步一句即可，不阻本仓落地。
+1. `DbnumStatus.write_state` 缺失或 `status: null` 时留空。字段清单见 §4.7。
+2. `finished` 表示本次写入结束。用双水位和 `model_verdict` 判断模型进度。
+3. `writing` 且同库有运行任务时显示正在写入。没有对应运行任务时提示可能有未完成写入，
+   结合队列和任务告警展示整库重初始化进度。原任务的起点与终点仅供诊断。
 
 ## 11. 给前端的一句话（房间流程退役，2026-09-11 修订）
 

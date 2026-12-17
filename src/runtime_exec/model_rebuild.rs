@@ -12,11 +12,11 @@ use crate::runtime_exec::db_manager_host::AiosDBManager;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelRebuildReceipt {
-    /// 排进队列的那条 ModelOnly 任务（`/tasks/{task_id}`）。
+    /// 接收整库请求的任务（可与同库数据窗合并）。
     pub task_id: String,
     pub dbnum: u32,
     pub expected_roots: usize,
-    /// 队列上的处置：`new` = 新排了一行；`merged` = 并进了该库已排队的行（名单取并集）。
+    /// `new` 表示新增队列行，`merged` 表示排在运行任务之后或并入同库排队行。
     pub state: &'static str,
 }
 
@@ -89,8 +89,7 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         return Ok(receipt);
     }
 
-    // 权威根清单来自文件最新会话的 `DbSet@T`（与增量窗口、启动恢复同一枚举）。名单仍随身带：并进一条
-    // 「从没追平过」那一档自己枚举，两份名单按 `(dbnum, root)` 去重合一。
+    // 当前枚举只用于回执的预计根数。队列保存整库起点 0，执行时按冻结的目标会话重新枚举。
     let version = tokio::task::spawn_blocking(move || {
         crate::model::source::latest_source_version(dbnum)
     })
@@ -109,7 +108,6 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         phase: crate::runtime_exec::increment_host::DataPhase::Design,
         epoch_id: 0,
         intent: crate::runtime_exec::increment_host::BatchIntent::ModelOnly,
-        // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
         model_start_sesno: Some(0),
         file_name: version
             .file
@@ -137,8 +135,9 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         },
     };
     println!(
-        "整库模型重建已排 ModelOnly 任务 dbnum={dbnum} roots={} target={latest} outcome={:?} task={}",
+        "整库模型重建已排队 dbnum={dbnum} roots={} target={latest} intent={} outcome={:?} task={}",
         roots.len(),
+        outcome.info.intent,
         outcome.outcome,
         outcome.info.task_id
     );

@@ -474,7 +474,7 @@ fn the_stages_after_the_durable_fence_report_themselves_and_equip_derived_has_a_
         helper.contains("\"equip_derived\",") && helper.contains("beat();"),
         "每算完一个目标喊一次进度、打一次心跳"
     );
-    assert!(helper.contains("whole_library_model_only(job)"), "整库 ModelOnly 按整库口径算");
+    assert!(helper.contains("job.requests_full_model()"), "整库任务按整库口径算");
     assert!(helper.contains("note_equip_derived_run(run)"), "每一轮都记进 /health.equip_derived");
 }
 
@@ -485,7 +485,169 @@ fn only_fresh_parseable_units_join_the_batch() {
     assert!(!unit_joins_regen_batch(&unit_task(0, "not-a-refno")));
 }
 
-/// 刚体前移提示由带着它们的那一条补上；输出按 `(dbnum, root)` 升序。
+#[test]
+fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
+    use crate::model::cross_db_handoff::FoldedRoots;
+    use crate::model_domain::rigid_motion::TransformUnit;
+    use crate::runtime_exec::manual_update::UnitPublishHint;
+    use aios_increment::RegenRoot;
+
+    let root = "16777216/5";
+    let plain = unit_task(0, root);
+    let hinted = UnitTask {
+        transform: Some(TransformUnit {
+            root_refno: root.into(), noun: "BRAN".into(), source_start_sesno: 41, anchors: vec![],
+        }),
+        unit_publish: Some(UnitPublishHint { source_start_sesno: 41, no_model_only: true }),
+        old_owner: Some("16777216/1".into()),
+        ..plain.clone()
+    };
+    let peer = UnitTask { dbnum: 8192, ..hinted.clone() };
+    let explicit = RegenRoot { refno: root.into(), noun: "BRAN".into() };
+    let delete = ModelWorkItem {
+        dbnum: plain.dbnum, db_type: "DESI".into(), source_end_sesno: 42,
+        action: ModelWorkAction::DeleteCleanup, target_refno: root.into(), noun: "BRAN".into(),
+    };
+    for origin in ["ordinary", "explicit", "cascade", "handoff"] {
+        let mut job = test_window(plain.dbnum);
+        let mut cascade = Vec::new();
+        let mut handoff = FoldedRoots::default();
+        match origin {
+            "explicit" => job.regen_roots.push(explicit.clone()),
+            "cascade" => cascade.push(plain.clone()),
+            "handoff" => handoff.roots.push(explicit.clone()),
+            _ => {}
+        }
+        for reversed in [false, true] {
+            let mut units = vec![plain.clone(), hinted.clone(), peer.clone()];
+            if reversed { units.reverse(); }
+            let run = |actions: &[ModelWorkItem]| task_worklist(
+                &job, 42, units.clone(), cascade.clone(), actions, Some(handoff.clone()), &mut vec![],
+            );
+            let work = run(&[]);
+            assert_eq!(work.len(), 2);
+            assert_eq!(work[0].old_owner, hinted.old_owner);
+            assert_eq!(work[0].transform.is_some(), origin == "ordinary", "{origin}");
+            assert_eq!(work[0].unit_publish.is_some(), origin == "ordinary", "{origin}");
+            assert_eq!(work[1], peer);
+            assert_eq!(run(std::slice::from_ref(&delete)), vec![peer.clone()], "{origin}");
+        }
+    }
+}
+
+fn test_window(dbnum: u32) -> FrozenBatch {
+    FrozenBatch {
+        task_id: "test-window".into(), project: "P".into(), dbnum, db_type: "DESI".into(),
+        phase: DataPhase::Design, epoch_id: 0, intent: BatchIntent::ApplyWindow,
+        model_start_sesno: None, path: "test-desi".into(), file_name: "test-desi".into(),
+        start_sesno: 42, end_sesno: 43, previous_observed_sesno: 41, frozen_source_token: None,
+        reinit_cause: None, regen_roots: vec![], catalogue_stamps: Default::default(),
+    }
+}
+
+#[test]
+fn a_frozen_file_must_still_belong_to_the_queued_database() {
+    let job = test_window(8000);
+    assert!(check_frozen_identity(&job, 8000, "desi").is_ok());
+    assert!(check_frozen_identity(&job, 8001, "DESI").is_err());
+    assert!(check_frozen_identity(&job, 8000, "CATA").is_err());
+}
+
+#[tokio::test]
+async fn a_root_only_replan_cannot_close_a_gap_or_certify_a_new_generator() {
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd};
+    use crate::runtime_exec::table_parity::fresh_mem_db;
+
+    let db = fresh_mem_db("model_stage", "root_only").await.unwrap();
+    let mut job = test_window(7997);
+    for (watermark, catalogue_only) in [(41, false), (43, true)] {
+        job.regen_roots.clear();
+        if catalogue_only {
+            job.catalogue_stamps.insert(500, 18);
+        } else {
+            job.regen_roots.push(aios_increment::RegenRoot {
+                refno: "24381/10".into(),
+                noun: "EQUI".into(),
+            });
+        }
+        assert!(should_replan_model(&job, None, 43));
+        db.query(format!(
+            "UPSERT dbnum_watermark:7997 SET applied_sesno=43, model_sesno={watermark}, model_generator='previous';
+             UPSERT dbnum_write_state:7997 SET status='writing';"
+        )).await.unwrap().check().unwrap();
+        let end = TaskEnd {
+            dbnum: 7997,
+            target_sesno: 43,
+            target_time: None,
+            data: None,
+            model: Some(model_outcome_of(
+                &Default::default(), None, RoomGenerationStamp::Untouched,
+            )),
+            model_base_sesno: model_replan_base(&job, 43),
+        };
+        crate::runtime_exec::task_end::commit_task_end_on(&db, &end).await.unwrap();
+        let mut result = db.query(
+            "SELECT VALUE model_sesno FROM dbnum_watermark:7997;
+             SELECT VALUE model_generator FROM dbnum_watermark:7997;"
+        ).await.unwrap().check().unwrap();
+        let watermarks: Vec<i32> = result.take(0).unwrap();
+        let generators: Vec<String> = result.take(1).unwrap();
+        assert_eq!(watermarks, [watermark]);
+        assert_eq!(generators, ["previous"]);
+    }
+    job.model_start_sesno = Some(41);
+    assert_eq!(model_replan_base(&job, 43), Some(41));
+    job.model_start_sesno = Some(0);
+    assert_eq!(model_replan_base(&job, 43), None);
+    job.intent = BatchIntent::ModelOnly;
+    job.model_start_sesno = None;
+    assert_eq!(model_replan_base(&job, 43), None);
+}
+
+#[test]
+fn merged_rebuild_waits_for_final_data_and_includes_untouched_roots() {
+    use aios_increment::RegenRoot;
+    let mut job = test_window(7997);
+    let mut data = batch(BatchStatus::Applied, "");
+    data.end_sesno = 43;
+    data.model_base_sesno = Some(0);
+    assert!(!should_replan_model(&job, Some(&data), 43), "水位 0 不等于整库请求");
+    assert!(!should_replan_model(&job, None, 43));
+    job.model_start_sesno = Some(41);
+    assert!(!should_replan_model(&job, Some(&data), 43));
+    assert!(should_replan_model(&job, None, 43), "数据已追平仍要补模型");
+    job.model_start_sesno = Some(0);
+    assert!(should_replan_model(&job, None, 43));
+    assert!(should_replan_model(&job, Some(&data), 43));
+    assert!(!should_replan_model(&job, Some(&data), 44), "预算截断");
+    for status in [BatchStatus::Skipped, BatchStatus::Failed] {
+        data.status = status;
+        assert!(!should_replan_model(&job, Some(&data), 43));
+    }
+    let item = |action, root: &str| ModelWorkItem {
+        dbnum: 7997, db_type: "DESI".into(), source_end_sesno: 43, action,
+        target_refno: root.into(), noun: "EQUI".into(),
+    };
+    let a = "24381/10";
+    let b = "24381/20";
+    let gone = "24381/30";
+    let deleted = item(ModelWorkAction::DeleteCleanup, gone);
+    let post = item(ModelWorkAction::PostRegenAabb, a);
+    let (roots, side) = merge_rebuild_actions(
+        vec![item(ModelWorkAction::RegenRoot, a), item(ModelWorkAction::RegenRoot, b), deleted.clone()],
+        vec![
+            item(ModelWorkAction::Transform, a), item(ModelWorkAction::Transform, gone),
+            item(ModelWorkAction::DeleteCleanup, b), deleted.clone(), post.clone(),
+        ],
+    );
+    assert_eq!(side, [deleted, post]);
+    job.regen_roots.push(RegenRoot { refno: gone.into(), noun: "EQUI".into() });
+    let units = task_worklist(&job, 43, roots.iter().map(unit_task_from_regen_item).collect(),
+        vec![], &side, None, &mut vec![]);
+    assert_eq!(units.iter().map(|u| u.root_refno.as_str()).collect::<Vec<_>>(), [a, b]);
+}
+
+/// 普通合并保留更丰富的提示，输出按 `(dbnum, root)` 升序。
 #[test]
 fn the_worklist_merges_units_by_root_and_keeps_the_richest_state() {
     let planner = UnitTask { source_end_sesno: 40,..unit_task(0, "16777216/5") };
@@ -908,7 +1070,7 @@ fn node_rows_keep_moving_under_pause() {
     assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
     assert!(!idle.contains("take_rescan_requested"), "重扫只在共用函数里写一份: {idle}");
     let requeue = pin_slice(&source, "fn requeue_window_remainder(", "\npub(crate) fn failed_window_result(");
-    let enqueue = requeue.find(".enqueue(&found, false)").expect("余量入队");
+    let enqueue = requeue.find(".enqueue_remainder(&found)").expect("余量入队");
     let inherit = requeue.find("inherit_node_origin(job.dbnum)").expect("余量行继承标记");
     assert!(enqueue < inherit, "先排回余量，再把标记带给它");
 }
@@ -1386,7 +1548,7 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
         .split_once("async fn execute_model_only_body(")
         .expect("execute_model_only_body")
         .1
-        .split_once("fn explicit_regen_units(")
+        .split_once("fn task_worklist(")
         .expect("model_only end")
         .0;
     assert!(
@@ -1542,7 +1704,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         end_sesno: 10,
         previous_observed_sesno: 0,
         frozen_source_token: None,
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: vec![RegenRoot {
             refno: explicit_root.into(),
             noun: "EQUI".into(),

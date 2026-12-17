@@ -221,6 +221,8 @@ pub(crate) fn offline_manager_for_tests() -> AiosDBManager {
     }
 }
 
+mod native_scope;
+use native_scope::{NativePolicy, SweepPacing};
 mod watch_helpers;
 pub use watch_helpers::{
     IncrementInfo, PROJECT_RUNTIME_SYS_TYPES, is_candidate_db_file, is_pdms_db_file_name,
@@ -1596,15 +1598,15 @@ impl<'a> IncrementWatcher<'a> {
         &self,
         origin: &str,
         changed: &BTreeSet<PathBuf>,
+        watched_dir_keys: &HashSet<String>,
     ) -> anyhow::Result<DirtySweepVerdict> {
-        let watched_dir_keys = watched_dir_key_set(&self.watch_dirs());
         // 黑名单 + AVEVA 库命名白名单，与整扫、watcher 回调共用同一谓词——事件
         // 报来的非候选文件（临时文件、副本改名途中）与被监控目录本身（如 *000）不进快道，也不值得升格。
         let paths: Vec<PathBuf> = changed
             .iter()
             .filter(|path| {
                 is_candidate_db_file(path.as_path())
-                    && !is_watched_dir_path(path.as_path(), &watched_dir_keys)
+                    && !is_watched_dir_path(path.as_path(), watched_dir_keys)
             })
             .cloned()
             .collect();
@@ -2792,6 +2794,9 @@ impl<'a> IncrementWatcher<'a> {
         // 此刻再把扫描时拍到的旧 ApplyWindow 入队只会跑出一笔 0 变更空任务覆盖前序任务的真实回执（如 partial）。
         params.retain(|_path, found| {
             if found.intent == BatchIntent::ApplyWindow
+                && found.model_start_sesno.is_none()
+                && found.regen_roots.is_empty()
+                && found.catalogue_stamps.is_empty()
                 && let Some(applied_after) = self.increment.apply_window_already_completed(
                     found.dbnum,
                     found.applied_sesno,
@@ -2835,9 +2840,10 @@ impl<'a> IncrementWatcher<'a> {
             for (_path, mut found) in params.drain(..) {
                 found.epoch_id = active_epoch;
                 let outcome = self.increment.enqueue(&found, hold);
-                let must =
-                    startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
-                let room_must = self.increment.is_queued_startup_room(found.dbnum);
+                let must = outcome.info.position > 0
+                    && startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
+                let room_must = outcome.info.position > 0
+                    && self.increment.is_queued_startup_room(found.dbnum);
                 startup_marked |= must || room_must;
                 let verb = match outcome.outcome {
                     Enqueued::New => "新排",
@@ -2949,9 +2955,10 @@ impl<'a> IncrementWatcher<'a> {
         for (_path, mut found) in params.drain(..) {
             found.epoch_id = epoch_id;
             let outcome = self.increment.enqueue(&found, hold);
-            let must =
-                startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
-            let room_must = self.increment.is_queued_startup_room(found.dbnum);
+            let must = outcome.info.position > 0
+                && startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
+            let room_must = outcome.info.position > 0
+                && self.increment.is_queued_startup_room(found.dbnum);
             startup_marked |= must || room_must;
             let verb = match outcome.outcome {
                 Enqueued::New => "新排",
@@ -3296,23 +3303,7 @@ impl<'a> IncrementWatcher<'a> {
         }
     }
 
-    async fn sync_native_watch_dirs(
-        &self,
-        native_watcher: &mut RecommendedWatcher,
-        native_mounted: &mut MountState,
-    ) {
-        let dirs = self.poll_watch_dirs();
-        let mut probe_dirs = dirs.clone();
-        probe_dirs.extend(native_mounted.lost_dirs().iter().cloned());
-        let reachable = probe_existing_dirs(probe_dirs).await;
-        self.sync_native_watch_dirs_for_with(
-            native_watcher,
-            native_mounted,
-            &dirs,
-            |dir| reachable.contains(dir),
-        );
-    }
-
+    #[cfg(test)]
     fn sync_native_watch_dirs_for(
         &self,
         native_watcher: &mut RecommendedWatcher,
@@ -3433,67 +3424,30 @@ impl<'a> IncrementWatcher<'a> {
 
     /// 开始异步监控数据文件夹
     pub async fn async_watch(&self) -> notify::Result<()> {
-        // 混合监控策略：
-        //    RecommendedWatcher（Windows SMB ReadDirectoryChangesW 实测 ~40-100ms），
+        // 原生通知只负责提示变化，PollWatcher 和周期对账独立运行。
         let poll_secs = std::env::var("AIOS_WATCH_POLL_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .filter(|&s| s > 0)
             .unwrap_or(DEFAULT_WATCH_POLL_SECS);
 
-        // 两轮 watch 重扫之间的最小间隔，见 `DEFAULT_WATCH_MIN_SWEEP_GAP_SECS`。
-        let min_sweep_gap = std::time::Duration::from_secs(
-            std::env::var("AIOS_WATCH_MIN_SWEEP_GAP_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(DEFAULT_WATCH_MIN_SWEEP_GAP_SECS),
-        );
+        let gap_override = std::env::var("AIOS_WATCH_MIN_SWEEP_GAP_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
 
         let settle_duration = watch_settle_duration();
 
-        // 创建定时轮询文件监控器（PollWatcher）。
-        // `futures::executor::block_on(tx.send(res))` 打进一个容量 1 的 futures
+        // 回调只置位，不能在 notify 的锁内等事件循环。
         let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
         let notes = Arc::new(std::sync::Mutex::new(WatchPendingNotes::default()));
-        let native_signal_tx = signal_tx.clone();
+        let native_signal_tx = signal_tx.downgrade();
         let callback_notes = Arc::clone(&notes);
+        let sweep_dirs = self.watch_dirs();
+        let mut watched_keys = watched_dir_key_set(&sweep_dirs);
+        let watched_dir_keys = Arc::new(std::sync::RwLock::new(watched_keys.clone()));
+        let poll_keys = Arc::clone(&watched_dir_keys);
         let mut watcher = PollWatcher::new(
-            move |res: notify::Result<notify::Event>| {
-                let mut pending = callback_notes
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let event = match res {
-                    Ok(event) => event,
-                    Err(error) => {
-                        pending.note_error(format!("{error:?}"));
-                        drop(pending);
-                        let _ = signal_tx.try_send(());
-                        return;
-                    }
-                };
-                // 过滤事件类型，只处理增/改/删这类内容相关事件。
-                let data_changed = matches!(
-                    event.kind,
-                    notify::EventKind::Create(_)
-                        | notify::EventKind::Modify(_)
-                        | notify::EventKind::Remove(_)
-                );
-                if !data_changed {
-                    return;
-                }
-                // 预过滤：只留候选库文件（黑名单 + AVEVA 库命名白名单，
-                // 与启动重扫、重复 dbnum 复查、手动扫描共用 `is_candidate_db_file`）。
-                let mut candidates = event.paths
-                    .iter()
-                    .filter(|path| is_candidate_db_file(path) && !landing_window_blocks(path));
-                let Some(first) = candidates.next() else {
-                    return;
-                };
-                pending.note_paths(std::iter::once(first).chain(candidates));
-                drop(pending);
-                // 满了说明事件循环还欠着一轮没跑，那一位脏已经记下了，丢弃即可。
-                let _ = signal_tx.try_send(());
-            },
+            move |res| handle_watch_event(res, &callback_notes, &signal_tx, Some(&poll_keys)),
             Config::default().with_poll_interval(std::time::Duration::from_secs(poll_secs)),
         )?;
         println!(
@@ -3508,7 +3462,6 @@ impl<'a> IncrementWatcher<'a> {
             .unwrap_or(60);
         let mut mounted = MountState::new();
         let watch_dirs = self.poll_watch_dirs();
-        let sweep_dirs = self.watch_dirs();
         if watch_dirs.len() != sweep_dirs.len() {
             println!(
                 "[watch] PollWatcher 监控面收窄到 {}/{} 个目录（AIOS_WATCH_HOT_DIRS）；\
@@ -3557,63 +3510,41 @@ impl<'a> IncrementWatcher<'a> {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(DEFAULT_WATCH_RECONCILE_SECS);
 
-        // 伴生原生 OS 文件监控器（RecommendedWatcher）：挂载失败只告警降级，绝不阻断 async_watch。
-        let native_enabled = native_events_enabled();
-        let native_watched_dir_keys = Arc::new(std::sync::RwLock::new(watched_dir_key_set(
-            &self.watch_dirs(),
-        )));
-        let mut native_mounted = MountState::new();
-        let mut native_watcher = if native_enabled {
-            match build_native_watcher_with_watched_dirs(
-                native_signal_tx,
+        let native_flag = std::env::var_os("AIOS_WATCH_NATIVE_EVENTS");
+        let policy = NativePolicy::parse(native_flag.as_deref().map(|s| s.to_str().unwrap_or("")));
+        let make_native = || {
+            build_native_watcher_with_watched_dirs(
+                native_signal_tx.upgrade()?,
                 Arc::clone(&notes),
-                Some(Arc::clone(&native_watched_dir_keys)),
-            ) {
-                Ok(mut nw) => {
-                    let native_failures = native_mounted.mount(&mut nw, &watch_dirs);
-                    if !native_failures.is_empty() {
-                        log::warn!(
-                            "[watch] RecommendedWatcher 部分目录挂载失败（继续由 PollWatcher + reconcile 兜底）: {}",
-                            native_failures.join("；")
-                        );
-                    }
-                    Some(nw)
-                }
-                Err(error) => {
-                    log::warn!(
-                        "[watch] RecommendedWatcher 初始化失败，仅使用 PollWatcher + reconcile 兜底: {error:?}"
-                    );
-                    eprintln!(
-                        "[watch] RecommendedWatcher 初始化失败，仅使用 PollWatcher + reconcile 兜底: {error:?}"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
+                Some(Arc::clone(&watched_dir_keys)),
+            )
+            .map_err(|error| {
+                log::warn!("[watch] 原生监听初始化失败，继续轮询和对账: {error}");
+            })
+            .ok()
         };
-
-        let native_failed = native_enabled
+        let native_dirs = policy.targets(&watch_dirs).await;
+        let mut native_mounted = MountState::new();
+        let mut native_watcher = (!native_dirs.is_empty()).then(make_native).flatten();
+        if let Some(nw) = native_watcher.as_mut() {
+            let failures = native_mounted.mount(nw, &native_dirs);
+            if !failures.is_empty() {
+                log::warn!("[watch] 原生监听部分目录挂载失败，继续轮询和对账: {}", failures.join("；"));
+            }
+        }
+        let mut pacing = SweepPacing::new(policy, &native_dirs, gap_override);
+        // 只有显式要求全目录原生监听时才沿用原来的全失效库头探测。
+        // 本地事件挂载失败不能在混合工程里额外打开共享盘的库头探测。
+        let native_failed = policy == NativePolicy::All
             && !watch_dirs.is_empty()
-            && (native_watcher.is_none() || native_mounted.is_empty());
+            && native_mounted.is_empty();
         let header_probe_secs = resolve_header_probe_secs(native_failed, self.increment.watch_active());
 
-        if !native_enabled {
-            println!(
-                "[watch] AIOS_WATCH_NATIVE_EVENTS 已禁用；仅使用 PollWatcher（间隔 {poll_secs}s）+ reconcile（间隔 {reconcile_secs}s）"
-            );
-        } else if native_watcher.is_some() {
-            println!(
-                "[watch] RecommendedWatcher 原生事件已挂载 {}/{} 个目录（亚秒级变更检测，settle={}ms），并保留 PollWatcher（{poll_secs}s）+ reconcile（{reconcile_secs}s）兜底",
-                native_mounted.len(),
-                watch_dirs.len(),
-                settle_duration.as_millis()
-            );
-        } else {
-            println!(
-                "[watch] RecommendedWatcher 不可用，已降级为 PollWatcher（{poll_secs}s）+ reconcile（{reconcile_secs}s）兜底"
-            );
-        }
+        println!(
+            "[watch] RecommendedWatcher 策略={policy:?} 挂载={}/{} 轮询目录={} settle={}ms gap={}；保留 PollWatcher（{poll_secs}s）+ reconcile（{reconcile_secs}s）",
+            native_mounted.len(), native_dirs.len(), watch_dirs.len(), settle_duration.as_millis(),
+            gap_override.map_or_else(|| "默认".to_string(), |secs| format!("{secs}s"))
+        );
         if header_probe_secs > 0 {
             println!(
                 "[watch] 主动库头探测已启用（AIOS_WATCH_HEADER_PROBE_SECS={header_probe_secs}s，最多探测 {MAX_HEADER_PROBE_PATHS} 个活跃库头以绕过 SMB 元数据缓存）"
@@ -3649,34 +3580,20 @@ impl<'a> IncrementWatcher<'a> {
         let mut header_probe_state = HeaderProbeState::default();
 
         let mut gate = WatchSweepGate::default();
-        // 攒到本轮重扫为止的变化路径：文件事件快道只核对这几份（整面重扫留给出
-        let mut changed_paths = BTreeSet::new();
+        let mut changes = WatchPendingNotes::default();
         loop {
             // 欠着一轮时排一个到期唤醒，否则最后那次变化会挂在脏位上等下一条事件。
-            let gate_wait = gate.wait_until_due(Instant::now(), min_sweep_gap);
+            let gate_wait = gate.wait_until_due(Instant::now(), pacing.gap(&changes));
             tokio::select! {
                 incoming = signal_rx.recv() => match incoming {
                     Some(()) => {
                         let pending = std::mem::take(
                             &mut *notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()),
                         );
-                        for error in pending.errors {
-                            println!("文件监控错误: {error}");
-                        }
-                        if pending.paths.is_empty() {
-                            // 只有监控器报错、没有候选变化：喊出来就够了，不必重扫。
+                        changes.merge(pending, &watched_keys);
+                        if !changes.has_changes() {
                             continue;
                         }
-                        let watched_keys = watched_dir_key_set(&self.watch_dirs());
-                        let candidate_paths: Vec<PathBuf> = pending
-                            .paths
-                            .into_iter()
-                            .filter(|path| !is_watched_dir_path(path, &watched_keys))
-                            .collect();
-                        if candidate_paths.is_empty() {
-                            continue;
-                        }
-                        changed_paths.extend(candidate_paths);
                         gate.mark_dirty();
                     }
                     None => break,
@@ -3684,11 +3601,20 @@ impl<'a> IncrementWatcher<'a> {
                 _ = tokio::time::sleep(gate_wait.unwrap_or_default()), if gate_wait.is_some() => {}
                 _ = remount_tick.tick(), if remount_secs > 0 => {
                     self.remount_watch_dirs(&mut watcher, &mut mounted).await;
-                    if let Ok(mut keys) = native_watched_dir_keys.write() {
-                        *keys = watched_dir_key_set(&self.watch_dirs());
+                    watched_keys = watched_dir_key_set(&self.watch_dirs());
+                    if let Ok(mut keys) = watched_dir_keys.write() {
+                        keys.clone_from(&watched_keys);
+                    }
+                    let dirs = self.poll_watch_dirs();
+                    let selected = policy.targets(&dirs).await;
+                    pacing = SweepPacing::new(policy, &selected, gap_override);
+                    if native_watcher.is_none() && !selected.is_empty() {
+                        native_watcher = make_native();
                     }
                     if let Some(ref mut nw) = native_watcher {
-                        self.sync_native_watch_dirs(nw, &mut native_mounted).await;
+                        let reachable = probe_existing_dirs(selected).await;
+                        // 用完整轮询清单摘除已切到共享盘的目录，仅补挂仍符合策略的目录。
+                        self.sync_native_watch_dirs_for_with(nw, &mut native_mounted, &dirs, |dir| reachable.contains(dir));
                     }
                     continue;
                 }
@@ -3704,7 +3630,7 @@ impl<'a> IncrementWatcher<'a> {
                         "[watch] 主动库头探测发现 {} 份库文件 latest_sesno 变化: {probed:?}",
                         probed.len()
                     );
-                    changed_paths.extend(probed);
+                    changes.note_paths(&probed);
                     gate.mark_dirty();
                 }
                 _ = reconcile_tick.tick(), if reconcile_secs > 0 => {
@@ -3713,8 +3639,8 @@ impl<'a> IncrementWatcher<'a> {
                     if let Err(error) = watcher.poll() {
                         // 每拍都喊：这是永久性故障，不是可以说一次就算的噪音。
                         let msg = format!(
-                            "[reconcile] PollWatcher 轮询线程已消失，文件事件路径彻底失效，\
-                             增量发现退化成每 {reconcile_secs}s 一次的对账；重启服务恢复: {error}"
+                            "[reconcile] PollWatcher 轮询线程已消失，仍每 {reconcile_secs}s 对账，\
+                             请重启服务恢复轮询: {error}"
                         );
                         log::error!("{msg}");
                         eprintln!("{msg}");
@@ -3735,7 +3661,8 @@ impl<'a> IncrementWatcher<'a> {
             }
 
             // 限频（见 `WatchSweepGate`）：闸没开就继续等，脏位留着不丢。
-            if !gate.take_due(Instant::now(), min_sweep_gap) {
+            let started = Instant::now();
+            if gate.wait_until_due(started, pacing.gap(&changes)) != Some(std::time::Duration::ZERO) {
                 continue;
             }
 
@@ -3745,27 +3672,23 @@ impl<'a> IncrementWatcher<'a> {
                 tokio::time::sleep(settle_duration).await;
             }
             let settled = drain_watch_signals_and_notes(&mut signal_rx, &notes);
-            for error in settled.errors {
-                println!("文件监控错误: {error}");
-            }
-            let watched_keys = watched_dir_key_set(&self.watch_dirs());
-            changed_paths.extend(
-                settled
-                    .paths
-                    .into_iter()
-                    .filter(|path| !is_watched_dir_path(path, &watched_keys)),
-            );
-            let dirty = std::mem::take(&mut changed_paths);
-            if dirty.is_empty() {
+            changes.merge(settled, &watched_keys);
+            // 落定期间可能混入远端路径或溢出，重新核算间隔再消费，仍只跑一轮。
+            if !gate.take_due(started, pacing.gap(&changes)) {
                 continue;
             }
-            println!(
-                "候选库文件发生变化，快道逐文件核对（{} 份）: {dirty:?}",
-                dirty.len()
-            );
-            self.increment.arm_auto_work();
-            self.increment.arm_phase();
-            match self.sweep_changed_files("watch", &dirty).await {
+            let dirty = std::mem::take(&mut changes);
+            if !dirty.paths.is_empty() {
+                self.increment.arm_auto_work();
+                self.increment.arm_phase();
+            }
+            let verdict = if dirty.rescan {
+                Ok(DirtySweepVerdict::Escalate("文件事件溢出或监控器请求重新扫描".into()))
+            } else {
+                println!("候选库文件发生变化，快道逐文件核对（{} 份）: {:?}", dirty.paths.len(), dirty.paths);
+                self.sweep_changed_files("watch", &dirty.paths, &watched_keys).await
+            };
+            match verdict {
                 Ok(DirtySweepVerdict::Done) => {}
                 Ok(DirtySweepVerdict::Escalate(reason)) => {
                     println!("[watch] 快道升格为整面重扫: {reason}");

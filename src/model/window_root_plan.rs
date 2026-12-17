@@ -717,8 +717,9 @@ pub(crate) struct WindowSourceTimings {
     /// `roots_S` 怎么来的（`cached` / `full`）、`roots_T` 怎么来的（`incremental` / `incremental+parity` /
     pub roots_s_mode: &'static str,
     pub roots_t_mode: &'static str,
-    /// 对拍用的那一遍全枚举（只在 `incremental+parity` / `parity-mismatch` 时非零），已计在 `roots_t` 里；减掉它就是增量枚举本身的费用。
+    /// `roots_t` 包含全枚举对拍、内存缓存和磁盘副本入队。后台实际写盘不在规划关键路径上。
     pub parity: Duration,
+    pub root_cache_t: Duration,
     /// 三条级联里**问不出会话 / 开不了库**的成员数（GitHub #159）。此前这些失败被 `.ok()` 吞掉，
     pub unreadable_members: usize,
     /// 三条级联里因此判不了、整窗退化的**库**数（同一库多个成员只算一次）。
@@ -730,7 +731,7 @@ impl WindowSourceTimings {
     pub(crate) fn line(&self) -> String {
         format!(
             "ledger={}ms closure={}ms xgeom={}ms index_S={}ms roots_S={}ms[{}] index_T={}ms roots_T={}ms[{} parity={}ms] \
-             nested={}ms changes={}ms rigid={}ms cascades={}ms(s={} c={} d={}) removed={}ms cache={}ms \
+             root_cache_T={}ms nested={}ms changes={}ms rigid={}ms cascades={}ms(s={} c={} d={}) removed={}ms cache={}ms \
              unreadable=[m{} d{}]",
             self.ledger.as_millis(),
             self.closure.as_millis(),
@@ -742,6 +743,7 @@ impl WindowSourceTimings {
             self.roots_t.as_millis(),
             self.roots_t_mode,
             self.parity.as_millis(),
+            self.root_cache_t.as_millis(),
             self.nested.as_millis(),
             self.changes.as_millis(),
             self.rigid.as_millis(),
@@ -2027,13 +2029,18 @@ impl WindowRootSources {
         let (xgeometry_observed, xgeometry_unreadable) =
             observe_xgeometry_candidates(&plan, base, target);
         timings.xgeometry = lap(&mut tick);
-        // `roots_S`：左端文件上的根集（ADR-079）。左端是模型水位，它承诺 S 时刻的每个根都已发布，
+        // S 端缓存的索引校验只依赖 S。与 T 端扫描并行，未命中再从 DbSet@S 枚举。
         let (base_index, index_t_pair) = rayon::join(
             || {
                 let started = Instant::now();
                 scan_index_cached(file, Some(base_sesno))
                     .with_context(|| format!("scan index of {} at {base_sesno}", file.display()))
-                    .map(|index| (index, started.elapsed()))
+                    .map(|index| {
+                        let scan = started.elapsed();
+                        let lookup = Instant::now();
+                        let cached = cached_root_set(index.dbnum, file, base_sesno, unit_types, &index);
+                        (index, scan, cached, lookup.elapsed())
+                    })
             },
             || {
                 let started = Instant::now();
@@ -2042,7 +2049,7 @@ impl WindowRootSources {
                     .map(|index| (index, started.elapsed()))
             },
         );
-        let (base_index_inner, index_s_elapsed) = base_index?;
+        let (base_index_inner, index_s_elapsed, cached_base_roots, lookup_elapsed) = base_index?;
         let (index_inner, index_t_elapsed) = index_t_pair?;
         let base_index = Arc::new(base_index_inner);
         timings.index_s = index_s_elapsed;
@@ -2052,7 +2059,7 @@ impl WindowRootSources {
         // GitHub #68 第 1 步：上一窗在同一文件上枚举过的 `roots_T`（会话 == S、口径与索引形状都对得上）就是这一窗的
         // `roots_S`；认不出来照旧在 `DbSet@S` 上全枚举。
         let roots_s_full: Arc<Vec<GenerationRoot>> =
-            match cached_root_set(base_index.dbnum, file, base_sesno, unit_types, &base_index) {
+            match cached_base_roots {
                 Some(cached) => {
                     timings.roots_s_mode = "cached";
                     cached
@@ -2081,7 +2088,7 @@ impl WindowRootSources {
             .iter()
             .map(PersistedRoot::from)
             .collect::<Vec<_>>();
-        timings.roots_s = lap(&mut tick);
+        timings.roots_s = lookup_elapsed + lap(&mut tick);
         let index = Arc::new(index_inner);
         // GitHub #68 第 2 步：T 端只重枚举账本触到的顶层子树，其余沿用 S 端根集；debug 构建 / 开了对拍时同时跑
         let full_target_roots = || {
@@ -2159,6 +2166,7 @@ impl WindowRootSources {
                 full_target_roots()?
             }
         };
+        let remember_started = Instant::now();
         remember_root_set(
             index.dbnum,
             file,
@@ -2167,6 +2175,7 @@ impl WindowRootSources {
             &index,
             Arc::new(roots_t.clone()),
         );
+        timings.root_cache_t = remember_started.elapsed();
         timings.roots_t = lap(&mut tick);
         let (nested_roots, duplicate_coverage_elements) =
             nested_root_observation(&roots_t, index.owners.as_ref());
@@ -3312,8 +3321,8 @@ pub(crate) async fn build_model_update_plan_from_window(
     Ok(out)
 }
 
-/// A later data window must carry unfinished generation to its own target even
-/// update this intent: a root that failed (or was left half-published) in an
+/// 失败根有可能在 S 之后才创建又删除，连 S 端根清单里也没有。
+/// 按 T 端的根清单裁决，仍在的补算，消失的只清理一次。
 pub(crate) fn carry_unsettled_generation(
     unsettled: &BTreeSet<RefnoEnum>,
     roots_t: &[GenerationRoot],
@@ -3322,11 +3331,19 @@ pub(crate) fn carry_unsettled_generation(
     if unsettled.is_empty() {
         return;
     }
+    let mut missing = unsettled.clone();
     for root in roots_t {
-        if unsettled.contains(&root.root) && !plan.regen.iter().any(|item| item.root == root.root) {
+        if missing.remove(&root.root) && !plan.regen.iter().any(|item| item.root == root.root) {
             plan.regen.push(root.clone());
         }
     }
+    for deleted in &plan.delete {
+        missing.remove(&deleted.refno);
+    }
+    plan.delete.extend(missing.into_iter().map(|refno| PersistedRoot {
+        refno,
+        noun: String::new(),
+    }));
     plan.advance.retain(|root| !unsettled.contains(root));
     plan.lazy.retain(|root| !unsettled.contains(&root.root));
 }
@@ -3411,7 +3428,7 @@ pub struct StartupWindowReport {
     pub target_sesno: u32,
     /// `roots_S` 的根数（`DbSet@S` 枚举；没开窗时为 0）。
     pub roots_s: usize,
-    /// 账本里还欠着、被无条件重排的根数。
+    /// 开工时账本里还欠着的根数。目标端已删除的根只清理。
     pub unsettled: usize,
     /// 交回任务的工作项数（`work_items.len()`）。
     pub enqueued: usize,
@@ -3647,8 +3664,8 @@ pub async fn reconcile_startup_window(
         noun: noun.to_string(),
     };
 
-    // 账本里还欠着的根：本进程里失败过、还没成的，无条件重排。
-    let chasing = crate::model_domain::model_root_ledger::chasing_entries(dbnum);
+    // 按目标会话的存活性决定失败根要补算还是清理。
+    let chasing = crate::model_domain::model_root_ledger::chasing_roots(dbnum);
     report.unsettled = chasing.len();
 
     let base_sesno = startup_window_base(model_sesno, target_sesno);
@@ -3686,7 +3703,7 @@ pub async fn reconcile_startup_window(
                 .into_iter()
                 .filter(|root| root.dbno() == dbnum)
                 .collect();
-        let chasing_roots: Vec<RefnoEnum> = chasing.iter().map(|(refno, _)| *refno).collect();
+        let chasing_roots: Vec<RefnoEnum> = chasing.iter().copied().collect();
         let (durable_inst_rows, durable_tubi_roots) =
             if crate::options::data_face().is_read_through() {
                 (Vec::new(), Vec::new())
@@ -3714,17 +3731,16 @@ pub async fn reconcile_startup_window(
             noun: String::new(),
         }));
         items
+    } else if window.is_none() && !chasing.is_empty() {
+        // 同会话补偿没有差分清单，只有账本非空时才需要读 T 端。
+        let target_roots = enumerate_target_roots(dbnum, target_sesno).await?;
+        let mut plan = WindowRootPlan::default();
+        carry_unsettled_generation(&chasing, &target_roots, &mut plan);
+        plan.work_items(dbnum, db_type, target_sesno as i32)
     } else {
-        chasing
-            .iter()
-            .map(|(refno, entry)| regen_item(*refno, &entry.noun))
-            .collect()
+        // 差分窗口已经在 carry_unsettled_generation 中处理未结根。
+        Vec::new()
     };
-    let forced: BTreeSet<String> = work_items
-        .iter()
-        .filter(|item| item.action == ModelWorkAction::RegenRoot)
-        .map(|item| item.target_refno.clone())
-        .collect();
 
     let mut lazy_roots = None;
     if let Some(plan) = window {
@@ -3734,12 +3750,7 @@ pub async fn reconcile_startup_window(
         report.degraded = plan.credential_advance_degraded.clone();
         lazy_roots = plan.lazy_roots;
         report.roots_s = plan.base_roots.unwrap_or_default() as usize;
-        // 被强排的根即便落在 advance 名单上也不算「免了」：两份名单当面不打架。
-        report.advanced = plan
-            .credential_advance
-            .iter()
-            .filter(|root| !forced.contains(*root))
-            .count();
+        report.advanced = plan.credential_advance.len();
         report.cross_db_elements = plan.cross_db_elements;
         work_items.extend(plan.work_items);
     }
@@ -3757,15 +3768,25 @@ pub async fn reconcile_startup_window(
             .check()?;
     }
 
-    work_items.sort_by(|a, b| {
-        (a.action, a.target_refno.as_str()).cmp(&(b.action, b.target_refno.as_str()))
-    });
-    work_items.dedup_by(|a, b| a.action == b.action && a.target_refno == b.target_refno);
+    normalize_recovery_items(&mut work_items);
     report.enqueued = work_items.len();
     // 工作项直接交给调用方的 ModelOnly 任务执行（ADR-072 D5）：没有 pending 行、也没有
     report.work_items = work_items;
     // Coverage advances only in the owning Task completion transaction.
     Ok(report)
+}
+
+pub(crate) fn normalize_recovery_items(items: &mut Vec<ModelWorkItem>) {
+    let mut deleted = std::collections::BTreeMap::<u32, BTreeSet<String>>::new();
+    for item in items.iter().filter(|item| item.action == ModelWorkAction::DeleteCleanup) {
+        deleted.entry(item.dbnum).or_default().insert(item.target_refno.clone());
+    }
+    items.retain(|item| !matches!(item.action, ModelWorkAction::RegenRoot | ModelWorkAction::Transform)
+        || !deleted.get(&item.dbnum).is_some_and(|roots| roots.contains(item.target_refno.as_str())));
+    items.sort_by(|a, b| {
+        (a.action, a.dbnum, a.target_refno.as_str()).cmp(&(b.action, b.dbnum, b.target_refno.as_str()))
+    });
+    items.dedup_by(|a, b| a.dbnum == b.dbnum && a.action == b.action && a.target_refno == b.target_refno);
 }
 
 #[cfg(test)]

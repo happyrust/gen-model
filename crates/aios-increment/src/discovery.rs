@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dbnum_state::{DbnumState, FileAnomaly, ScanVerdict};
+use crate::effects::ReinitCause;
 use crate::phase::{DataPhase, collapse_extract_families};
 
 pub const PROJECT_RUNTIME_SYS_TYPES: [&str; 5] = ["SYST", "COMM", "MISC", "GLB", "GLOB"];
@@ -133,7 +134,7 @@ pub fn parse_native_events_flag(raw: Option<&str>) -> bool {
         "0" | "false" | "no" | "off" => false,
         _ => {
             log::warn!(
-                "[watch] 无法识别 AIOS_WATCH_NATIVE_EVENTS={trimmed:?}，保持默认关闭"
+                "[watch] 无法识别 AIOS_WATCH_NATIVE_EVENTS={trimmed:?}，禁用原生通知"
             );
             false
         }
@@ -290,7 +291,7 @@ pub enum ReinitWipeDecision {
 }
 
 pub fn reinit_wipe_decision(
-    reinit_requested: bool,
+    cause: Option<ReinitCause>,
     block_reason: Option<String>,
     requires_reinit: bool,
 ) -> ReinitWipeDecision {
@@ -299,8 +300,16 @@ pub fn reinit_wipe_decision(
             ReinitWipeDecision::Wipe(format!("检测到回退（{reason}）"))
         }
         Some(reason) => ReinitWipeDecision::Skip(reason),
-        None if reinit_requested => ReinitWipeDecision::Wipe("人工重新解析".to_owned()),
-        None => ReinitWipeDecision::Proceed,
+        None => match cause {
+            Some(ReinitCause::Manual) => ReinitWipeDecision::Wipe("人工重新解析".to_owned()),
+            Some(ReinitCause::InterruptedWrite) => {
+                ReinitWipeDecision::Wipe("上次写入未完成".to_owned())
+            }
+            Some(ReinitCause::SourceReplacement) => {
+                ReinitWipeDecision::Wipe("旧冻结源已被替代".to_owned())
+            }
+            Some(ReinitCause::Rollback) | None => ReinitWipeDecision::Proceed,
+        },
     }
 }
 
@@ -502,15 +511,15 @@ mod tests {
         );
 
         assert_eq!(
-            reinit_wipe_decision(true, None, false),
+            reinit_wipe_decision(Some(ReinitCause::Manual), None, false),
             ReinitWipeDecision::Wipe("人工重新解析".to_owned())
         );
         assert_eq!(
-            reinit_wipe_decision(false, None, false),
+            reinit_wipe_decision(None, None, false),
             ReinitWipeDecision::Proceed
         );
         assert_eq!(
-            reinit_wipe_decision(true, Some("类型变更".into()), false),
+            reinit_wipe_decision(Some(ReinitCause::Manual), Some("类型变更".into()), false),
             ReinitWipeDecision::Skip("类型变更".into())
         );
     }
