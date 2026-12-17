@@ -17,6 +17,7 @@ import { useRoomsStore } from './roomsStore';
 import { useStatusStore } from './statusStore';
 import { useStorageVersionGateStore } from './storageVersionGate';
 import { useUiStore } from './uiStore';
+import { captureTarget, confirmForTarget, isTargetCurrent, targetApi, type OperationTarget } from './operationTarget';
 
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
 export const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
@@ -354,32 +355,38 @@ export const useConfigStore = defineStore('config', () => {
       setMsg('form-msg field-msg err', vErr);
       return;
     }
-    const ok = await ui.askConfirm({
+    const t = captureTarget();
+    const ok = await confirmForTarget(t, {
       title: '保存全部设置？',
       body: '会把各服务分组里的设置一起写入 stack.toml 并运行自检（要求本机服务当前已停止）。',
       okLabel: '保存设置'
     });
-    if (!ok || saving.value) return;
+    if (!ok || saving.value || !isTargetCurrent(t)) return;
     saving.value = true;
     let portsSaved = false;
+    const { site, target } = targetApi(t);
     try {
       const clash = await sitePortsClashNow(svcs);
+      if (!isTargetCurrent(t)) return;
       if (clash) {
         setMsg('form-msg field-msg err', clash);
         return;
       }
       setMsg('form-msg', '1/2 正在保存服务端口与数据库设置…');
-      await api('/v1/config/services', { method: 'PUT', body: JSON.stringify(svcs) });
+      await api('/v1/config/services', { method: 'PUT', body: JSON.stringify(svcs), site }, target);
+      if (!isTargetCurrent(t)) return;
       portsSaved = true;
       msgText.value = '2/2 正在保存工程参数并自检…';
-      const res = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' })) });
+      const res = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' })), site }, target);
+      if (!isTargetCurrent(t)) return;
       const jid = jobIdOf(res);
-      if (jid) await useJobsStore().waitJobDone(jid, 60000);
+      if (jid) await useJobsStore().waitJobDone(jid, 60000, site, target);
+      if (!isTargetCurrent(t)) return;
       setMsg('form-msg field-msg ok', roomsForm.changed ? '设置已保存并同步到底层配置；房间设置在后端下次启动时生效' : '设置已保存并同步到底层配置');
       void status.refreshNow();
       void loadConfig(true);
     } catch (e) {
-      if (isStale(e)) return;
+      if (isStale(e) || !isTargetCurrent(t)) return;
       setMsg('form-msg field-msg err', '保存失败: ' + (e as Error).message + saveClashNote(e, portsSaved, false));
     } finally {
       saving.value = false;
@@ -399,55 +406,62 @@ export const useConfigStore = defineStore('config', () => {
       setMsg('form-msg field-msg err', vErr);
       return;
     }
-    const ok = await ui.askConfirm({
+    const t = captureTarget();
+    const ok = await confirmForTarget(t, {
       title: '保存并重新部署？',
       body: '会先停止所有在运行的本机服务，写入端口和工程配置并自检，然后重新启动全套服务。',
       okLabel: '保存并重新部署',
       danger: true
     });
-    if (!ok || saving.value) return;
+    if (!ok || saving.value || !isTargetCurrent(t)) return;
     saving.value = true;
     let stopped = false;
     let portsSaved = false;
+    const { site, target } = targetApi(t);
     try {
       const clash = await sitePortsClashNow(svcs);
+      if (!isTargetCurrent(t)) return;
       if (clash) {
         setMsg('form-msg field-msg err', clash);
         return;
       }
-      const st = await api('/v1/status');
+      const st = await api('/v1/status', { site }, target);
+      if (!isTargetCurrent(t)) return;
       const anyUp = (st.services || []).some(isLocalServiceRunning);
       if (anyUp) {
         setMsg('form-msg', '1/4 正在停止运行中的服务…');
-        const dj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'down', args: { force: false }, confirm: true, note: 'web-redeploy' }) });
-        await jobs.waitJobDone(jobIdOf(dj), 90000);
+        const dj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'down', args: { force: false }, confirm: true, note: 'web-redeploy' }), site }, target);
+        await jobs.waitJobDone(jobIdOf(dj), 90000, site, target);
+        if (!isTargetCurrent(t)) return;
         stopped = true;
       }
       setMsg('form-msg', '2/4 正在保存服务端口并同步底层配置…');
-      await api('/v1/config/services', { method: 'PUT', body: JSON.stringify(svcs) });
+      await api('/v1/config/services', { method: 'PUT', body: JSON.stringify(svcs), site }, target);
+      if (!isTargetCurrent(t)) return;
       portsSaved = true;
       msgText.value = '3/4 正在保存工程参数并自检…';
-      const cj = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' })) });
-      await jobs.waitJobDone(jobIdOf(cj), 90000);
+      const cj = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' })), site }, target);
+      await jobs.waitJobDone(jobIdOf(cj), 90000, site, target);
+      if (!isTargetCurrent(t)) return;
       const gate = useStorageVersionGateStore();
       if (gate.isSupported()) {
-        const ep = fleet.epoch;
         msgText.value = '4/4 正在核对数据库存储版本…';
         const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '重新部署', ensureDatabaseFirst: true, refreshStatusFirst: true });
-        if (fleet.epoch !== ep) return;
+        if (!isTargetCurrent(t)) return;
         if (!ok) {
           setMsg('form-msg field-msg err', '已取消启动全栈服务，配置已保存');
           return;
         }
       }
       msgText.value = '4/4 正在重新启动全栈服务…';
-      const uj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'web-redeploy' }) });
+      if (!isTargetCurrent(t)) return;
+      const uj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'web-redeploy' }), site }, target);
       const uid = jobIdOf(uj);
       if (uid != null) jobs.myJobs.add(String(uid));
       setMsg('form-msg field-msg ok', '已触发重新部署启动，请查看概览状态');
       ui.switchView('overview');
     } catch (e) {
-      if (isStale(e)) return;
+      if (isStale(e) || !isTargetCurrent(t)) return;
       setMsg('form-msg field-msg err', '重新部署失败: ' + (e as Error).message + saveClashNote(e, portsSaved, stopped));
     } finally {
       saving.value = false;
@@ -514,24 +528,27 @@ export const useConfigStore = defineStore('config', () => {
     return { payload, clashProbe, err: '' };
   }
 
-  async function runApplyAndWait(payload: Record<string, unknown>, force: boolean, restartTitles: string, note: string): Promise<ApiData> {
+  async function runApplyAndWait(t: OperationTarget, payload: Record<string, unknown>, force: boolean, restartTitles: string, note: string): Promise<ApiData> {
     const jobs = useJobsStore();
+    const { site, target } = targetApi(t);
     const res = await api('/v1/config/apply', {
       method: 'POST',
-      body: JSON.stringify(Object.assign({}, payload, { dry_run: false, confirm: true, force, note }))
-    });
+      body: JSON.stringify(Object.assign({}, payload, { dry_run: false, confirm: true, force, note })),
+      site
+    }, target);
     const jid = jobIdOf(res);
     if (jid != null) {
       jobs.myJobs.add(String(jid));
       setMsg('form-msg', restartTitles ? `正在保存设置并重启：${restartTitles}…` : '正在应用设置…');
-      await jobs.waitJobDone(jid, 180000);
+      await jobs.waitJobDone(jid, 180000, site, target);
     }
     return res;
   }
 
   async function applyConfig(scope: ConfigApplyScope = 'all'): Promise<void> {
     if (saving.value) return;
-    const ep = fleet.epoch;
+    const t = captureTarget();
+    const { site, target } = targetApi(t);
     const built = buildApplyPayload(scope);
     if (built.err) {
       setMsg('form-msg field-msg err', built.err);
@@ -541,7 +558,7 @@ export const useConfigStore = defineStore('config', () => {
     try {
       if (built.clashProbe) {
         const clash = await sitePortsClashNow(built.clashProbe);
-        if (fleet.epoch !== ep) return;
+        if (!isTargetCurrent(t)) return;
         if (clash) {
           setMsg('form-msg field-msg err', clash);
           return;
@@ -550,9 +567,10 @@ export const useConfigStore = defineStore('config', () => {
       setMsg('form-msg', '正在分析配置变更影响范围…');
       const preview = await api('/v1/config/apply', {
         method: 'POST',
-        body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true }))
-      });
-      if (fleet.epoch !== ep) return;
+        body: JSON.stringify(Object.assign({}, built.payload, { dry_run: true })),
+        site
+      }, target);
+      if (!isTargetCurrent(t)) return;
       if (preview.mode === 'no_change') {
         setMsg('form-msg', preview.message || '设置没有变化，无需保存或重启');
         return;
@@ -568,39 +586,39 @@ export const useConfigStore = defineStore('config', () => {
       const restartLine = restartList.length
         ? `仅重启受影响服务：${restartTitles}${keepList.length ? `；保持运行不中断：${keepTitles}` : ''}`
         : '无需重启任何服务（直接保存或热更新生效）';
-      const ok = await ui.askConfirm({
+      const ok = await confirmForTarget(t, {
         title: restartList.length ? '应用设置并重启受影响服务？' : '应用设置？',
         body: `变更设置：${changesText || '已选分组设置'}\n${restartLine}`,
         okLabel: '确认应用',
         danger: restartList.length > 0
       });
-      if (!ok || fleet.epoch !== ep) return;
+      if (!ok || !isTargetCurrent(t)) return;
 
       const note = scope === 'all' ? 'web-hot-apply' : `web-hot-apply-${scope}`;
       let applied: ApiData;
       try {
-        applied = await runApplyAndWait(built.payload, false, restartTitles, note);
-        if (fleet.epoch !== ep) return;
+        applied = await runApplyAndWait(t, built.payload, false, restartTitles, note);
+        if (!isTargetCurrent(t)) return;
       } catch (e) {
-        if (isStale(e) || fleet.epoch !== ep) return;
+        if (isStale(e) || !isTargetCurrent(t)) return;
         const job = (e as Error & { job?: ApiData }).job;
         if (job && job.exit_code === 6) {
           const busyDetail = Array.isArray(job.busy_reasons) && job.busy_reasons.length
             ? job.busy_reasons.join('；')
             : String(job.message || (e as Error).message || '后端接口无应答或正在忙');
-          const forceOk = await ui.askConfirm({
+          const forceOk = await confirmForTarget(t, {
             title: '后端正在忙，是否强制重启？',
             body: `受影响服务暂未停止：${busyDetail}\n是否强制停止并重启 ${restartTitles}？`,
             okLabel: '强制重启',
             danger: true
           });
-          if (fleet.epoch !== ep) return;
+          if (!isTargetCurrent(t)) return;
           if (!forceOk) {
             setMsg('form-msg field-msg err', '已取消强制重启：' + (e as Error).message);
             return;
           }
-          applied = await runApplyAndWait(built.payload, true, restartTitles, note);
-          if (fleet.epoch !== ep) return;
+          applied = await runApplyAndWait(t, built.payload, true, restartTitles, note);
+          if (!isTargetCurrent(t)) return;
         } else {
           throw e;
         }
@@ -614,7 +632,7 @@ export const useConfigStore = defineStore('config', () => {
       void status.refreshNow();
       void loadConfig(true);
     } catch (e) {
-      if (isStale(e) || fleet.epoch !== ep) return;
+      if (isStale(e) || !isTargetCurrent(t)) return;
       setMsg('form-msg field-msg err', '应用失败: ' + (e as Error).message);
     } finally {
       saving.value = false;

@@ -262,9 +262,10 @@ describe('任务盯守、任务记录、任务输出', () => {
 
   it('全部停止没执行（后端正忙，退出码 6）：自己下的问要不要强行停止，列出后端在做什么；确认后带着强行再下一次', async () => {
     const { ui } = open();
+    useStatusStore().decide = () => ({ allowed: true, requiresConfirm: true, cancelInitFirst: false });
     route = (_m, url) => (url === '/v1/jobs/31' ? json({ busy_reasons: ['库 7997 正在写入', '房间模型在重算'] }) : json({ job_id: 32 }));
     await finish({ id: 31, kind: 'down', state: 'done', exit_code: 6, message: '后端正在忙，什么都没停' }, true);
-    const asked = [ui.isModalOpen('confirm-modal'), ui.confirmBox.title, ui.confirmBox.okLabel, ui.confirmBox.danger, ui.confirmBox.body.split('\n\n')[0].replace(/\n/g, '↵')].join(':');
+    const asked = [ui.isModalOpen('confirm-modal'), ui.confirmBox.title, ui.confirmBox.okLabel, ui.confirmBox.danger, ui.confirmBox.body.split('\n\n')[1].replace(/\n/g, '↵')].join(':');
     ui.settleConfirm(true);
     await settle();
     expect([asked, posted(), said()].join(' | ')).toBe('true:后端正在忙，强行停止？:强行停止:true:正在进行：↵• 库 7997 正在写入↵• 房间模型在重算 | down {"force":true} true | ');
@@ -272,6 +273,7 @@ describe('任务盯守、任务记录、任务输出', () => {
 
   it('停止一个服务没执行：确认后强行停的还是那一个服务；不确认就不停；等人回答的时候换了目标也不停', async () => {
     const { ui } = open();
+    useStatusStore().decide = () => ({ allowed: true, requiresConfirm: true, cancelInitFirst: false });
     const j = (id: number) => ({ id, kind: 'stop', args: { service: 'backend' }, state: 'done', exit_code: 6 });
     await finish(j(41), true);
     ui.settleConfirm(true);

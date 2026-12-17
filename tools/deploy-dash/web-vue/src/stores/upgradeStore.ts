@@ -29,6 +29,8 @@ import { guarded } from './guarded';
 import { useStatusStore } from './statusStore';
 import { CMP_SERVER_KEY } from './storageKeys';
 import { useUiStore } from './uiStore';
+import { captureTarget, confirmForTarget, isTargetCurrent } from './operationTarget';
+import type { OperationKind } from './operationPolicy';
 
 /** 和另一台服务器对比的结果。base 为 null：现在不对比；'' 是拿本页所在的那台来比 */
 export interface PeerCompare {
@@ -591,11 +593,12 @@ export const useUpgradeStore = defineStore('upgrade', () => {
 
       const canRb = !!(inv && inv.can_rollback);
       view.rbHidden = !canRb;
-      view.rbDisabled = !canRb || upgradeBusy.value;
-      view.rbTip = canRb ? '整包回滚到上一次成功提交的版本备份' : '暂无可回滚的整包备份';
+      const rbWhy = opBlock('rollback');
+      view.rbDisabled = !canRb || upgradeBusy.value || !!rbWhy;
+      view.rbTip = !canRb ? '暂无可回滚的整包备份' : (rbWhy || '整包回滚到上一次成功提交的版本备份');
 
       view.stageHidden = true;
-      view.applyDisabled = !sel || !(inv && inv.managed) || upgradeBusy.value;
+      view.applyDisabled = !sel || !(inv && inv.managed) || upgradeBusy.value || !!opBlock('upgrade');
       view.applyText = '推送整包并升级…';
       renderUpgradeKeyStatus();
       return;
@@ -719,12 +722,13 @@ export const useUpgradeStore = defineStore('upgrade', () => {
 
     const hasBackup = !!(vEntry && vEntry.backup && vEntry.backup.exists);
     view.rbHidden = !hasBackup;
-    view.rbDisabled = !hasBackup || upgradeBusy.value;
-    view.rbTip = hasBackup ? `回滚到备份 (${vEntry.backup.saved_at || ''})` : '当前暂无可回滚备份';
+    const svcRbWhy = opBlock('rollback');
+    view.rbDisabled = !hasBackup || upgradeBusy.value || !!svcRbWhy;
+    view.rbTip = svcRbWhy && hasBackup ? svcRbWhy : hasBackup ? `回滚到备份 (${vEntry.backup.saved_at || ''})` : '当前暂无可回滚备份';
 
     const canApply = !!(localCmp || staged);
     view.stageDisabled = !localCmp || upgradeBusy.value;
-    view.applyDisabled = !canApply || upgradeBusy.value;
+    view.applyDisabled = !canApply || upgradeBusy.value || !!opBlock('upgrade');
 
     renderUpgradeKeyStatus();
   }
@@ -1381,8 +1385,21 @@ export const useUpgradeStore = defineStore('upgrade', () => {
     }
   }
 
+  /** 升级弹窗按钮与执行函数共用 status.decide；不允许时返回原因 */
+  function opBlock(kind: OperationKind): string {
+    const d = status.decide(kind);
+    return d.allowed ? '' : (d.message || '现在不能操作');
+  }
+  function gateUpgradeOp(kind: OperationKind): boolean {
+    const why = opBlock(kind);
+    if (why) ui.toast(why, 'bad');
+    return !why;
+  }
+
   async function executeReleaseUpgrade(): Promise<void> {
-    const base = fleet.activeBase, ep = fleet.epoch;
+    if (!gateUpgradeOp('upgrade')) return;
+    const t = captureTarget();
+    const base = t.base, ep = t.epoch;
     const sel = releaseSelection;
     if (!sel) {
       ui.toast('请先选择包含 release.json 的整包发布目录', 'bad');
@@ -1393,13 +1410,13 @@ export const useUpgradeStore = defineStore('upgrade', () => {
     const srvAgentKind = inv && inv.agent_exe ? inv.agent_exe.kind : 'headless';
     const effectiveAgent = opts.incAgent && sel.agent && sel.agent.kind === srvAgentKind ? sel.agent : null;
 
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: `整包升级到 ${sel.release.version}？`,
       body: '会开启升级会话、按内容去重传输缺失分片，并在服务端安全暂停增量队列、替换文件与健康检查（失败自动回滚）。',
       okLabel: '开始整包升级',
       danger: true
     });
-    if (!ok || stale(base, ep)) return;
+    if (!ok || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp('upgrade')) return;
 
     setUpgradeBusy(true, '正在开启整包升级会话…');
     try {
@@ -1474,14 +1491,16 @@ export const useUpgradeStore = defineStore('upgrade', () => {
   }
 
   async function executeReleaseRollback(): Promise<void> {
-    const base = fleet.activeBase, ep = fleet.epoch;
-    const ok = await ui.askConfirm({
+    if (!gateUpgradeOp('rollback')) return;
+    const t = captureTarget();
+    const base = t.base, ep = t.epoch;
+    const ok = await confirmForTarget(t, {
       title: '回滚最近一次整包升级？',
       body: '会按上一次整包升级日志反向还原全部已替换文件及 release.json，并恢复服务状态。',
       okLabel: '执行整包回滚',
       danger: true
     });
-    if (!ok || stale(base, ep)) return;
+    if (!ok || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp('rollback')) return;
 
     setUpgradeBusy(true, '正在执行整包回滚…');
     setUploadProgress(50, '正在停止服务并还原上一版整包备份…');
@@ -1515,7 +1534,9 @@ export const useUpgradeStore = defineStore('upgrade', () => {
       await executeReleaseUpgrade();
       return;
     }
-    const svc = upgradeModalSvc.value, base = fleet.activeBase, ep = fleet.epoch;
+    if (!gateUpgradeOp('upgrade')) return;
+    const t = captureTarget();
+    const svc = upgradeModalSvc.value, base = t.base, ep = t.epoch;
     const { forceStop: force, autoStart } = form.read();
     const hasLocal = !!localComparisons.value[svc];
     const hasStaged = !!(svcVersions.value[svc] && svcVersions.value[svc].staged);
@@ -1524,12 +1545,12 @@ export const useUpgradeStore = defineStore('upgrade', () => {
       return;
     }
     const name = upSvcName(svc);
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: `推送并升级 ${name}？`,
       body: '流程：推送新版本 → 停止服务 → 备份当前版本 → 原子替换 → 启动并健康检查。\n启动失败会自动回滚。',
       okLabel: '推送并升级'
     });
-    if (!ok || stale(base, ep)) return;
+    if (!ok || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp('upgrade')) return;
 
     setUpgradeBusy(true, '准备升级 ' + name + '…');
     try {
@@ -1567,11 +1588,13 @@ export const useUpgradeStore = defineStore('upgrade', () => {
       await executeReleaseRollback();
       return;
     }
-    const svc = upgradeModalSvc.value, base = fleet.activeBase, ep = fleet.epoch;
+    if (!gateUpgradeOp('rollback')) return;
+    const t = captureTarget();
+    const svc = upgradeModalSvc.value, base = t.base, ep = t.epoch;
     const { forceStop: force, autoStart } = form.read();
     const name = upSvcName(svc);
-    const ok = await ui.askConfirm({ title: `回滚 ${name}？`, body: '会换回最近一次升级前的备份。', okLabel: '回滚', danger: true });
-    if (!ok || stale(base, ep)) return;
+    const ok = await confirmForTarget(t, { title: `回滚 ${name}？`, body: '会换回最近一次升级前的备份。', okLabel: '回滚', danger: true });
+    if (!ok || stale(base, ep) || !isTargetCurrent(t) || !gateUpgradeOp('rollback')) return;
 
     setUpgradeBusy(true, `正在回滚 ${name}…`);
     setUploadProgress(0, `正在停止并恢复 ${name} 备份…`);

@@ -393,7 +393,7 @@ describe('服务菜单', () => {
     const busy = menu((s) => seed(s.status, { urls, services: [{ ...backend, state: 'ok', pid: 7 }], job: { id: 3, kind: 'up', state: 'running' } }));
     const real = menu((s) => { seed(s.status, { urls, services: [{ ...backend, state: 'ok', pid: 7 }] }); s.fleet.agentInfo = { schema: 1, backend: '真实 stack', caps: [] }; });
     expect([item(busy, 'restart').attributes('data-tip'), item(busy, 'stop').attributes('aria-disabled'), item(busy, 'log').attributes('aria-disabled'), item(busy, 'upgrade').attributes('aria-disabled'),
-      item(real, 'restart').attributes('aria-disabled'), /不支持单独停止或重启/.test(item(real, 'stop').attributes('data-tip') || '')].join(' | ')).toBe('有任务正在运行 | true |  |  | true | true');
+      item(real, 'restart').attributes('aria-disabled'), /不支持单独停止或重启/.test(item(real, 'stop').attributes('data-tip') || '')].join(' | ')).toBe('正在跑：一键启动 | true |  |  | true | true');
   });
   it('点菜单项：看日志换日志来源，启动下任务，设置切到设置页，版本与升级打开弹窗、停在这个服务', async () => {
     const { w, log, ui, upgrade } = show(ServiceRowMenu, (s) => seed(s.status, { urls, services: [backend] }), { name: 'backend' });

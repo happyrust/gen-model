@@ -644,10 +644,13 @@ describe('服务动作与增量同步开关', () => {
     const body = ui.confirmBox.body;
     ui.settleConfirm(true);
     await asking;
-    expect(body + ' | ' + jobsSent()).toBe('会停掉 后端、数据库。停着的时候网页和接口都打不开。\n后端还有 2 个任务在跑，会被打断。 | down {"force":false} true');
+    expect(body.replace(/^服务器 [^\n]* · 站点 默认站点\n\n/, '') + ' | ' + body.startsWith('服务器 ') + ' | ' + jobsSent()).toBe('会停掉 后端、数据库。停着的时候网页和接口都打不开。\n后端还有 2 个任务在跑，会被打断。 | true | down {"force":false} true');
   });
-  it('重新初始化房间模型：先问一句，取消就不发；确认后下任务', async () => {
+  it('重新初始化房间模型：先问一句，取消就不发；确认后下任务；拿不到状态时不问也不发', async () => {
     const { status, ui } = open();
+    await status.confirmRebuildRooms();
+    const deniedOpen = ui.isModalOpen('confirm-modal');
+    seed({ services: [backend({ state: 'ok', pid: 7 })] });
     const no = status.confirmRebuildRooms();
     await settle();
     const asked = ui.confirmBox.title + ':' + ui.confirmBox.okLabel;
@@ -657,7 +660,7 @@ describe('服务动作与增量同步开关', () => {
     await settle();
     ui.settleConfirm(true);
     await yes;
-    expect(asked + ' | ' + jobsSent()).toBe('重新初始化房间模型？:重新初始化 | rebuild_rooms {} true');
+    expect(deniedOpen + ' | ' + asked + ' | ' + jobsSent()).toBe('false | 重新初始化房间模型？:重新初始化 | rebuild_rooms {} true');
   });
   it('启动一个服务：直接下任务；从别的机器上打开的面板启动 rs-server，不开等待页，只记下为什么没自动打开', async () => {
     const { status } = open();

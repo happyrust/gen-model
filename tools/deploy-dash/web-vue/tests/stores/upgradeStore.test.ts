@@ -59,7 +59,9 @@ function setup(prepare?: () => void) {
   const ui = useUiStore();
   const asked: string[] = [];
   ui.askConfirm = async (o) => { asked.push(typeof o === 'string' ? o : (o && o.title) || ''); return true; };
-  return { up, form, ui, asked, fleet: useFleetStore(), status: useStatusStore() };
+  const status = useStatusStore();
+  status.decide = () => ({ allowed: true, requiresConfirm: true, cancelInitFirst: false });
+  return { up, form, ui, asked, fleet: useFleetStore(), status };
 }
 
 beforeEach(() => {

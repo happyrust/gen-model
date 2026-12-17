@@ -4,6 +4,7 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { defineComponent, h, nextTick } from 'vue';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { freshen } from '../helpers/freshStatus';
 import AppToast from '../../src/components/common/AppToast.vue';
 import ConfirmModal from '../../src/components/common/ConfirmModal.vue';
 import StorageVersionModal from '../../src/modals/StorageVersionModal.vue';
@@ -72,7 +73,7 @@ function setupPage(caps: string[] = ['db.storage_version.v1']) {
       { name: 'database', title: '数据库', enabled: true, state: 'ok', pid: 10 },
       { name: 'backend', title: '后端', enabled: true, state: 'stopped', pid: 0 }
     ]
-  };
+  }; freshen(status);
   uninstall = ui.installGlobalListeners();
   const Page = defineComponent({
     setup: () => () => [h('button', { id: 'opener' }, '启动'), h(StorageVersionModal), h(ConfirmModal), h(AppToast)]
@@ -290,7 +291,7 @@ describe('StorageVersionModal 与启动门禁', () => {
         { name: 'database', title: '数据库', enabled: true, state: 'ok', pid: 10 },
         { name: 'backend', title: '后端', enabled: true, state: 'bad', pid: 0 }
       ]
-    };
+    }; freshen(status);
     answer = (m, url) => {
       if (url === '/v1/db/storage-version') {
         return json({ state: 'ok', reason: '', status: 'mismatch', stored: 2, expected: 1, addr: '127.0.0.1:8009', ns: '1516', db: 'AMS' });
@@ -318,7 +319,7 @@ describe('StorageVersionModal 与启动门禁', () => {
         { name: 'database', title: '数据库', enabled: true, state: 'stopped', pid: 0 },
         { name: 'backend', title: '后端', enabled: true, state: 'stopped', pid: 0 }
       ]
-    };
+    }; freshen(status);
     let releaseCheck!: (v: ReturnType<typeof json>) => void;
     answer = (m, url, body) => {
       if (m === 'POST' && url === '/v1/jobs' && body && body.kind === 'start') return json({ job_id: 101 });
@@ -395,7 +396,7 @@ describe('StorageVersionModal 与启动门禁', () => {
         { name: 'database', title: '数据库', enabled: true, state: 'stopped', pid: 0 },
         { name: 'backend', title: '后端', enabled: true, state: 'stopped', pid: 0 }
       ]
-    };
+    }; freshen(status);
     answer = (m, url, body) => {
       if (m === 'POST' && url === '/v1/jobs' && body && body.kind === 'start') return json({ job_id: 103 });
       if (m === 'GET' && url === '/v1/jobs/103') return json({ job: { id: 103, kind: 'start', state: 'done', exit_code: 1, message: '端口 8009 被占用' } });

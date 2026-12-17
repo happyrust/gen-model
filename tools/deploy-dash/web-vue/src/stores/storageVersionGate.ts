@@ -11,6 +11,7 @@ import { useFleetStore } from './fleetStore';
 import { useJobsStore } from './jobsStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
+import { captureTarget, isTargetCurrent, type OperationTarget } from './operationTarget';
 
 export type StorageVersionStatus = 'matched' | 'missing' | 'mismatch' | 'unavailable' | 'unknown';
 
@@ -60,7 +61,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
   const errMsg = ref('');
   const triggerLabel = ref('');
 
-  let openEpoch = -1;
+  let openTarget: OperationTarget | null = null;
   let inFlight = false;
   let modalToken = 0;
   let activeModalToken = 0;
@@ -85,14 +86,14 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
     return Array.isArray(caps) && caps.includes(CAP_STORAGE_VERSION);
   }
 
-  async function ensureDatabaseRunning(ep: number, refreshStatusFirst = false): Promise<{ ok: boolean; startedHere: boolean }> {
+  async function ensureDatabaseRunning(t: OperationTarget, refreshStatusFirst = false): Promise<{ ok: boolean; startedHere: boolean }> {
     let services: ApiData[] = [];
     if (!refreshStatusFirst && status.lastStatus && Array.isArray(status.lastStatus.services)) {
       services.push(...status.lastStatus.services);
     } else {
       try {
         const st = await api('/v1/status');
-        if (fleet.epoch !== ep) return { ok: false, startedHere: false };
+        if (!isTargetCurrent(t)) return { ok: false, startedHere: false };
         if (st && Array.isArray(st.services)) services.push(...st.services);
       } catch (e) {
         if (isStale(e)) return { ok: false, startedHere: false };
@@ -108,7 +109,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
         method: 'POST',
         body: JSON.stringify({ kind: 'start', args: { service: 'database' }, confirm: false, note: 'storage-version-preflight' })
       });
-      if (fleet.epoch !== ep) return { ok: false, startedHere: false };
+      if (!isTargetCurrent(t)) return { ok: false, startedHere: false };
       const id = jobIdOf(startRes);
       if (id == null) {
         ui.toast('数据库未能启动，已中止启动后端', 'bad');
@@ -116,7 +117,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
       }
       jobs.myJobs.add(String(id));
       await jobs.waitJobDone(id, 60000);
-      if (fleet.epoch !== ep) return { ok: false, startedHere: false };
+      if (!isTargetCurrent(t)) return { ok: false, startedHere: false };
       return { ok: true, startedHere: true };
     } catch (e) {
       if (isStale(e)) return { ok: false, startedHere: false };
@@ -132,24 +133,24 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
     }
   }
 
-  async function fetchCheckWithRetry(waitDbReady: boolean, ep: number): Promise<DbStorageVersionCheck> {
+  async function fetchCheckWithRetry(waitDbReady: boolean, t: OperationTarget): Promise<DbStorageVersionCheck> {
     const attempts = waitDbReady ? 4 : 1;
     let res = (await api('/v1/db/storage-version')) as DbStorageVersionCheck;
     for (let i = 1; i < attempts && res.status === 'unavailable' && res.state === 'db_down'; i++) {
       await sleep(400);
-      if (fleet.epoch !== ep) break;
+      if (!isTargetCurrent(t)) break;
       res = (await api('/v1/db/storage-version')) as DbStorageVersionCheck;
     }
     return res;
   }
 
-  function promptMismatch(res: DbStorageVersionCheck, label: string, ep: number): Promise<boolean> {
+  function promptMismatch(res: DbStorageVersionCheck, label: string, t: OperationTarget): Promise<boolean> {
     if (pendingResolve) settle(false);
     check.value = res;
     triggerLabel.value = label;
     errMsg.value = '';
     busy.value = false;
-    openEpoch = ep;
+    openTarget = t;
     activeModalToken = ++modalToken;
     return new Promise((resolve) => {
       pendingResolve = resolve;
@@ -162,18 +163,18 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
     if (inFlight) return false;
     inFlight = true;
     try {
-      const ep = fleet.epoch;
+      const t = captureTarget();
 
       let startedHere = false;
       if (opts.ensureDatabaseFirst) {
-        const dbReady = await ensureDatabaseRunning(ep, !!opts.refreshStatusFirst);
+        const dbReady = await ensureDatabaseRunning(t, !!opts.refreshStatusFirst);
         if (!dbReady.ok) return false;
         startedHere = dbReady.startedHere;
       }
 
       let res: DbStorageVersionCheck;
       try {
-        res = await fetchCheckWithRetry(startedHere, ep);
+        res = await fetchCheckWithRetry(startedHere, t);
       } catch (e) {
         if (isStale(e)) return false;
         const err = e as ApiError;
@@ -182,7 +183,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
         ui.toast('读取数据库存储版本失败：' + errWhy(err, fleet.activeBase, fleet.pageHost) + '，将继续常规启动流程', 'info');
         return true;
       }
-      if (fleet.epoch !== ep) return false;
+      if (!isTargetCurrent(t)) return false;
 
       if (res.status === 'matched') return true;
 
@@ -192,7 +193,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
             method: 'POST',
             body: JSON.stringify({ force: false, confirm: false })
           })) as DbStorageVersionStampResult;
-          if (fleet.epoch !== ep) return false;
+          if (!isTargetCurrent(t)) return false;
           if (stamped.state === 'ok') return true;
           ui.toast(stamped.reason || '初始化写入数据库存储版本失败', 'bad');
           return false;
@@ -207,8 +208,8 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
           if (err && err.status === 409 && err.code === 'version_mismatch') {
             try {
               const latest = (await api('/v1/db/storage-version')) as DbStorageVersionCheck;
-              if (fleet.epoch !== ep) return false;
-              if (latest.status === 'mismatch') return await promptMismatch(latest, opts.triggerLabel, ep);
+              if (!isTargetCurrent(t)) return false;
+              if (latest.status === 'mismatch') return await promptMismatch(latest, opts.triggerLabel, t);
               if (latest.status === 'matched') return true;
             } catch (reErr) {
               if (isStale(reErr)) return false;
@@ -220,7 +221,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
       }
 
       if (res.status === 'mismatch') {
-        return await promptMismatch(res, opts.triggerLabel, ep);
+        return await promptMismatch(res, opts.triggerLabel, t);
       }
 
       if (res.reason) {
@@ -234,7 +235,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
 
   async function forceWriteAndContinue(): Promise<void> {
     if (busy.value) return;
-    const ep = openEpoch;
+    const t = openTarget;
     const tok = activeModalToken;
     busy.value = true;
     errMsg.value = '';
@@ -243,7 +244,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
         method: 'POST',
         body: JSON.stringify({ force: true, confirm: true })
       })) as DbStorageVersionStampResult;
-      if (fleet.epoch !== ep || tok !== activeModalToken) {
+      if (!t || !isTargetCurrent(t) || tok !== activeModalToken) {
         return;
       }
       if (res.state !== 'ok') {
@@ -254,7 +255,7 @@ export const useStorageVersionGateStore = defineStore('storageVersionGate', () =
       ui.toast(`已强制将数据库存储版本写入为 v${res.current}，正在继续${triggerLabel.value || '启动'}`, 'ok');
       settle(true);
     } catch (e) {
-      if (fleet.epoch !== ep || tok !== activeModalToken) return;
+      if (!t || !isTargetCurrent(t) || tok !== activeModalToken) return;
       if (isStale(e)) {
         settle(false);
         return;

@@ -14,6 +14,7 @@ import { useRsForwardStore } from './rsForwardStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore, type ToastOptions } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
+import { captureTarget, confirmForTarget, isTargetCurrent, type OperationTarget } from './operationTarget';
 
 /** 最近一次自检说「现在不能启动」：首屏和标签上提醒，直到有一次启动成功或新的自检通过 */
 export interface DoctorFinding {
@@ -112,9 +113,13 @@ export const useJobsStore = defineStore('jobs', () => {
    * 下一个任务（POST /v1/jobs）。成功返回代理的答复；没做成返回 null，原因用消息条说明。
    * 等答复的时候换了服务器或站点：返回 null，什么都不说。
    */
-  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean): Promise<ApiData | null> {
+  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean, t?: OperationTarget): Promise<ApiData | null> {
+    if (t && !isTargetCurrent(t)) return null;
     try {
-      const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) });
+      const body = JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' });
+      const res = t
+        ? await api('/v1/jobs', { method: 'POST', body, site: t.site }, { base: t.base, bind: true })
+        : await api('/v1/jobs', { method: 'POST', body });
       const id = jobIdOf(res);
       if (id != null) myJobs.add(String(id));
       return res;
@@ -176,8 +181,14 @@ export const useJobsStore = defineStore('jobs', () => {
   }
 
   /** 停止没执行（退出码 6）：后端正忙着。自己下的任务问一句要不要强行停止，别人下的只说一声 */
+  function gateBusyStop(isSingle: boolean, svcName: string): boolean {
+    const d = isSingle && svcName ? status.decide('stop', svcName) : status.decide('down');
+    if (!d.allowed && d.message) ui.toast(d.message, 'bad');
+    return d.allowed;
+  }
+
   async function handleBusyStopJob(j: ApiData, mine: boolean): Promise<void> {
-    const ep = fleet.epoch;
+    const t = captureTarget();
     // 读不到详情就不列原因，照样问
     const full = await guarded<ApiData | null>(() => api('/v1/jobs/' + encodeURIComponent(j.id)), () => null);
     if (full === undefined) return;
@@ -187,16 +198,18 @@ export const useJobsStore = defineStore('jobs', () => {
     const targetLabel = isSingle ? `停止 ${svcLabel(svcName, status.lastStatus).label}` : '全部停止';
     const reasonText = reasons.length ? ('正在进行：\n' + reasons.map((r) => '• ' + r).join('\n') + '\n\n') : '';
     if (mine) {
-      const ok = await ui.askConfirm({
+      if (!gateBusyStop(isSingle, svcName)) return;
+      const ok = await confirmForTarget(t, {
         title: '后端正在忙，强行停止？',
         body: `${reasonText}手上的活会停在半截，下次启动需重做；若正在写库版本记录，强制停止可能导致 rs-server 无法启动。`,
         okLabel: '强行停止',
         danger: true
       });
       // 等人回答的时候换了服务器或站点：不再停
-      if (fleet.epoch !== ep || !ok) return;
-      if (isSingle && svcName) await runJob('stop', { service: svcName, force: true }, true);
-      else await runJob('down', { force: true }, true);
+      if (!ok || !isTargetCurrent(t)) return;
+      if (!gateBusyStop(isSingle, svcName)) return;
+      if (isSingle && svcName) await runJob('stop', { service: svcName, force: true }, true, t);
+      else await runJob('down', { force: true }, true, t);
     } else {
       const summary = reasons.length ? '：' + reasons.join('；') : '';
       ui.toast(`${targetLabel}未执行（后端正在忙${summary}）`, 'bad', { actionLabel: '看输出', onAction: () => showJob(j.id) });
@@ -385,9 +398,12 @@ export const useJobsStore = defineStore('jobs', () => {
   }
 
   /** 取消正在运行的任务（POST /v1/jobs/<id>/cancel） */
-  async function cancelJob(id: string | number): Promise<boolean> {
+  async function cancelJob(id: string | number, t?: OperationTarget): Promise<boolean> {
+    if (t && !isTargetCurrent(t)) return false;
     try {
-      await api(`/v1/jobs/${encodeURIComponent(String(id))}/cancel`, { method: 'POST', body: '{}' });
+      const path = '/v1/jobs/' + encodeURIComponent(String(id)) + '/cancel';
+      if (t) await api(path, { method: 'POST', body: '{}', site: t.site }, { base: t.base, bind: true });
+      else await api(path, { method: 'POST', body: '{}' });
       ui.toast('已请求取消剩余任务（已入队或已完成的不受影响）', 'info');
       return true;
     } catch (e) {

@@ -9,7 +9,7 @@ import { useStorageVersionGateStore } from './storageVersionGate';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtAgo, fmtClock, fmtDateTime, parseTs, safeUrl, sleep } from '../domain/core.js';
 import {
-  HIST_STEP, HIST_WIN, STALE_MS, STATUS_TIMEOUT, actErrText, activeJob, canStopSingleService, connErrText, connState, deriveOverall, deriveProblems,
+  HIST_STEP, HIST_WIN, STALE_MS, STATUS_TIMEOUT, actErrText, activeJob, canStopSingleService, cancellableInit, connErrText, connState, deriveOverall, deriveProblems,
   diskTrend, enabledSvcs, hasProc, hasWatchdogCap, histKey, histNote, histParse, histPoint, jobIdOf, jobLabel, newConn, noteStateSince,
   plantUiAutoOpenBlocker, rsServerDownReason, serviceWebUrl, singleStopDisabledTip, siteGone, siteGoneWhy, siteInfo, svcLabel, waitingMs
 } from '../domain/status.js';
@@ -23,6 +23,8 @@ import { useRsForwardStore } from './rsForwardStore';
 import { HIST_KEY_PREFIX } from './storageKeys';
 import { useUiStore } from './uiStore';
 import { useUpgradeStore } from './upgradeStore';
+import { captureTarget, confirmForTarget, isTargetCurrent, targetApi, type OperationTarget } from './operationTarget';
+import { decideOperation, type OperationDecision, type OperationKind, type PolicyInput } from './operationPolicy';
 
 export interface Conn {
   /** 从什么时候开始连的 */
@@ -105,6 +107,8 @@ export interface StatusCtx {
   extLock: ApiData | null;
   busyTip: string;
   busy: boolean;
+  /** 忙是因为一个能取消的生成模型：启停按钮照样能点，点了先取消它 */
+  initCancel: boolean;
   /** 服务守护的状态；代理不会守护时是 null */
   wd: ApiData | null;
   /** 后端健康快照（st.backend）；老快照或测试不给时按 lastStatus.backend 兜底 */
@@ -279,7 +283,7 @@ export const useStatusStore = defineStore('status', () => {
     const busyTip = job ? `正在跑：${jobLabel(job)}`
       : extLock ? `另一个 ${extLock.command || '命令'} 在跑（进程号 ${extLock.pid || '—'}${extLock.since ? '，起于 ' + fmtDateTime(extLock.since) : ''}）` : '';
     const wd = hasWatchdogCap(fleet.agentInfo) && st.watchdog ? st.watchdog : null;
-    return { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), wd, bh: st.backend || null };
+    return { cs, down, o, problems, trend, job, extLock, busyTip, busy: !!(job || extLock), initCancel: cancellableInit(job), wd, bh: st.backend || null };
   });
 
   /** 当前站点好不好（和结论栏同一个判定）。拿不到状态、或还没读到时是 null，侧栏改用巡检探测到的 */
@@ -510,32 +514,114 @@ export const useStatusStore = defineStore('status', () => {
     return tab;
   }
 
-  /** 一键启动整套服务（新代理下先确保数据库就绪并完成 storage_version:current 预检）。 */
-  async function startStack(): Promise<void> {
-    const jobs = useJobsStore();
-    const gate = useStorageVersionGateStore();
-    if (!gate.isSupported()) {
-      await jobs.runJob('up', {}, false);
-      return;
-    }
-    const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '一键启动', ensureDatabaseFirst: true });
-    if (!ok) return;
-    await jobs.runJob('up', {}, false);
+  const INIT_CANCEL_WAIT_MS = 60000;
+  type PreResult = { go: boolean; asked: boolean };
+  const STOPPED: PreResult = { go: false, asked: true };
+
+  /** \u540C\u4E00\u4EFD\u5224\u65AD\uFF1A\u6309\u94AE\u7F6E\u7070\u4E0E\u6267\u884C\u51FD\u6570\u90FD\u4ECE\u8FD9\u91CC\u53D6\u3002\u5728 computed \u91CC\u8C03\u7528\u5373\u968F\u8FDE\u63A5\u3001\u91C7\u6837\u3001\u4EFB\u52A1\u53D8\u5316\u91CD\u7B97 */
+  function policyInput(): PolicyInput {
+    void ui.now;
+    const st = lastStatus.value;
+    return { conn: connNow.value, sampleExpired: !st || sampleExpired(Date.now()), status: st, agentInfo: fleet.agentInfo };
+  }
+  function decide(kind: OperationKind, svc?: string): OperationDecision {
+    return decideOperation(kind, policyInput(), svc);
+  }
+  /** \u6267\u884C\u524D\u518D\u5224\u4E00\u6B21\uFF1B\u4E0D\u5141\u8BB8\u5C31\u8BF4\u660E\u539F\u56E0\u5E76\u8FD4\u56DE null */
+  function gateOp(kind: OperationKind, svc?: string): OperationDecision | null {
+    const dec = decide(kind, svc);
+    if (dec.allowed) return dec;
+    if (dec.message) ui.toast(dec.message, 'bad');
+    return null;
   }
 
-  /** 启动一个服务。单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮） */
+  /**
+   * \u6D3B\u52A8\u4EFB\u52A1\u662F\u80FD\u53D6\u6D88\u7684\u751F\u6210\u6A21\u578B\u65F6\uFF1A\u5728\u76EE\u6807\u4E0A\u786E\u8BA4\u3001\u53D6\u6D88\u3001\u6BCF\u79D2\u67E5\u4E00\u6B21\u76F4\u5230\u5B83\u7ED3\u675F\uFF08\u6700\u591A 60 \u79D2\uFF09\uFF0C\u518D\u91CD\u65B0\u53D6\u72B6\u6001\u786E\u8BA4\u6CA1\u6709\u63D2\u8FDB\u65B0\u4EFB\u52A1\u3002
+   * \u4EE3\u7406\u5728\u6709\u6D3B\u52A8\u4EFB\u52A1\u65F6\u4F1A\u4EE5 409 \u62D2\u6536\u65B0\u4EFB\u52A1\uFF0C\u6240\u4EE5\u5FC5\u987B\u7B49\u5B83\u771F\u6B63\u505C\u4E0B\u624D\u80FD\u63D0\u4EA4\u542F\u505C\u3002\u53D6\u6D88\u5931\u8D25\u3001\u72B6\u6001\u4E0D\u786E\u5B9A\u3001\u8D85\u65F6\u6216\u76EE\u6807\u53D8\u5316\u90FD\u4E2D\u6B62\u3002
+   * asked\uFF1A\u5DF2\u7ECF\u5F39\u8FC7\u786E\u8BA4\u6846\uFF0C\u8C03\u7528\u5904\u4E0D\u518D\u95EE\u3002
+   */
+  async function cancelInitBefore(
+    t: OperationTarget, action: string, extra = '', text?: { title?: string; body?: string; okLabel?: string }
+  ): Promise<PreResult> {
+    const job = activeJob(lastStatus.value);
+    if (!cancellableInit(job)) return { go: true, asked: false };
+    const jobId = job.id;
+    const ok = await confirmForTarget(t, {
+      title: (text && text.title) || '\u5148\u53D6\u6D88\u751F\u6210\u6A21\u578B\uFF0C\u518D' + action + '\uFF1F',
+      targetExtra: '\u751F\u6210\u6A21\u578B\u4EFB\u52A1 #' + jobId,
+      body: (text && text.body) || ('\u5DF2\u5B8C\u6210\u7684\u5E93\u5C06\u4FDD\u7559\uFF0C\u672A\u6267\u884C\u7684\u5E93\u5C06\u6807\u8BB0\u4E3A\u53D6\u6D88\u3002' + (extra ? '\n' + extra : '')),
+      okLabel: (text && text.okLabel) || '\u53D6\u6D88\u751F\u6210\u6A21\u578B\u5E76' + action,
+      danger: true
+    });
+    if (!ok || !isTargetCurrent(t)) return STOPPED;
+    if (!(await useJobsStore().cancelJob(jobId, t))) return STOPPED;
+    const abort = (why: string): PreResult => {
+      if (isTargetCurrent(t)) ui.toast(why + '\uFF0C' + action + '\u5DF2\u4E2D\u6B62', 'bad');
+      return STOPPED;
+    };
+    const { site, target } = targetApi(t);
+    const end = Date.now() + INIT_CANCEL_WAIT_MS;
+    while (Date.now() < end) {
+      if (!isTargetCurrent(t)) return STOPPED;
+      let j: ApiData = null;
+      try {
+        const res = await api('/v1/jobs/' + encodeURIComponent(String(jobId)), { site }, target);
+        j = (res && res.job) || res;
+      } catch (e) {
+        if (isStale(e) || !isTargetCurrent(t)) return STOPPED;
+        return abort('\u67E5\u4E0D\u5230\u751F\u6210\u6A21\u578B\uFF08\u4EFB\u52A1 #' + jobId + '\uFF09\u7684\u72B6\u6001');
+      }
+      if (!isTargetCurrent(t)) return STOPPED;
+      if (j && j.state && j.state !== 'running' && j.state !== 'queued') {
+        let st: ApiData;
+        try {
+          st = await api('/v1/status', { site }, target);
+        } catch (e) {
+          if (isStale(e) || !isTargetCurrent(t)) return STOPPED;
+          return abort('\u53D6\u6D88\u540E\u8BFB\u4E0D\u5230\u670D\u52A1\u72B6\u6001');
+        }
+        if (!isTargetCurrent(t)) return STOPPED;
+        if (!st || st.schema !== 1 || !Array.isArray(st.services)) return abort('\u53D6\u6D88\u540E\u670D\u52A1\u72B6\u6001\u4E0D\u786E\u5B9A');
+        const next = activeJob(st);
+        if (next) return abort('\u53C8\u6709\u4EFB\u52A1\u5728\u8DD1\uFF08' + jobLabel(next) + '\uFF09');
+        if (st.lock && st.lock.held) return abort('\u53E6\u4E00\u4E2A ' + (st.lock.command || '\u547D\u4EE4') + ' \u5360\u7740\u542F\u505C');
+        return { go: true, asked: true };
+      }
+      await sleep(1000);
+    }
+    return abort('\u751F\u6210\u6A21\u578B\uFF08\u4EFB\u52A1 #' + jobId + '\uFF09' + INIT_CANCEL_WAIT_MS / 1000 + ' \u79D2\u5185\u6CA1\u6709\u505C\u4E0B');
+  }
+
+  /** \u4E00\u952E\u542F\u52A8\u6574\u5957\u670D\u52A1\uFF08\u65B0\u4EE3\u7406\u4E0B\u5148\u786E\u4FDD\u6570\u636E\u5E93\u5C31\u7EEA\u5E76\u5B8C\u6210 storage_version:current \u9884\u68C0\uFF09\u3002 */
+  async function startStack(): Promise<void> {
+    if (!gateOp('up')) return;
+    const t = captureTarget();
+    if (!(await cancelInitBefore(t, '\u4E00\u952E\u542F\u52A8')).go) return;
+    const jobs = useJobsStore();
+    const gate = useStorageVersionGateStore();
+    if (gate.isSupported()) {
+      const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '\u4E00\u952E\u542F\u52A8', ensureDatabaseFirst: true });
+      if (!ok || !isTargetCurrent(t)) return;
+    }
+    await jobs.runJob('up', {}, false, t);
+  }
+
+  /** \u542F\u52A8\u4E00\u4E2A\u670D\u52A1\u3002\u5355\u51FB\u300C\u542F\u52A8 rs-server\u300D\uFF1A\u8D77\u597D\u540E\u66FF\u4EBA\u6253\u5F00 plant-ui\uFF08\u5168\u90E8\u542F\u52A8\u3001\u91CD\u542F\u7167\u65E7\u53EA\u5728\u63D0\u793A\u91CC\u7ED9\u6309\u94AE\uFF09 */
   async function startSingleService(svc: string): Promise<void> {
+    if (!gateOp('start', svc)) return;
+    const t = captureTarget();
+    if (!(await cancelInitBefore(t, '\u542F\u52A8 ' + svcLabel(svc, lastStatus.value).label)).go) return;
     const jobs = useJobsStore();
     if (svc === 'backend') {
       const gate = useStorageVersionGateStore();
       if (gate.isSupported()) {
-        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '启动后端', ensureDatabaseFirst: false });
-        if (!ok) return;
+        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '\u542F\u52A8\u540E\u7AEF', ensureDatabaseFirst: false });
+        if (!ok || !isTargetCurrent(t)) return;
       }
     }
-    const blocker: string | null = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, fleet.activeBase) : null;
+    const blocker: string | null = svc === 'rs_server' ? plantUiAutoOpenBlocker(location.hostname, t.base) : null;
     const tab = blocker === '' ? openPlantUiWaitingTab() : null;
-    const id = jobIdOf(await jobs.runJob('start', { service: svc }, false));
+    const id = jobIdOf(await jobs.runJob('start', { service: svc }, false, t));
     if (id == null) {
       if (tab) tab.close();
     } else if (tab || blocker) {
@@ -544,69 +630,80 @@ export const useStatusStore = defineStore('status', () => {
   }
 
   async function stopSingleService(svc: string): Promise<void> {
-    if (!canStopSingleService(fleet.agentInfo)) {
-      ui.toast(singleStopDisabledTip(fleet.agentInfo), 'bad');
-      return;
-    }
+    const dec = gateOp('stop', svc);
+    if (!dec) return;
+    const t = captureTarget();
     const { label } = svcLabel(svc, lastStatus.value);
-    const ok = await ui.askConfirm({
-      title: `停止 ${label}？`,
-      body: '停着的时候它的端口打不开，依赖它的上层服务也会一起停。',
-      okLabel: '停止',
-      danger: true
-    });
-    if (!ok) return;
-    await useJobsStore().runJob('stop', { service: svc, force: false }, true);
+    if (dec.cancelInitFirst) {
+      const pre = await cancelInitBefore(t, '\u505C\u6B62 ' + label, '', {
+        title: '\u5148\u53D6\u6D88\u751F\u6210\u6A21\u578B\uFF0C\u518D\u505C\u6B62' + label + '\uFF1F',
+        body: '\u5DF2\u5B8C\u6210\u7684\u5E93\u5C06\u4FDD\u7559\uFF0C\u672A\u6267\u884C\u7684\u5E93\u5C06\u6807\u8BB0\u4E3A\u53D6\u6D88\u3002' + label + '\u505C\u6B62\u540E\uFF0C\u4F9D\u8D56\u5B83\u7684\u670D\u52A1\u4E5F\u53EF\u80FD\u4E2D\u65AD\u3002',
+        okLabel: '\u53D6\u6D88\u751F\u6210\u6A21\u578B\u5E76\u505C\u6B62'
+      });
+      if (!pre.go) return;
+    } else {
+      const ok = await confirmForTarget(t, {
+        title: '\u505C\u6B62 ' + label + '\uFF1F',
+        body: '\u505C\u7740\u7684\u65F6\u5019\u5B83\u7684\u7AEF\u53E3\u6253\u4E0D\u5F00\uFF0C\u4F9D\u8D56\u5B83\u7684\u4E0A\u5C42\u670D\u52A1\u4E5F\u4F1A\u4E00\u8D77\u505C\u3002',
+        okLabel: '\u505C\u6B62',
+        danger: true
+      });
+      if (!ok) return;
+    }
+    await useJobsStore().runJob('stop', { service: svc, force: false }, true, t);
   }
 
-  /** 好好跑着的服务重启前问一句；已经坏了或停着的直接重启，不问 */
+  /** \u597D\u597D\u8DD1\u7740\u7684\u670D\u52A1\u91CD\u542F\u524D\u95EE\u4E00\u53E5\uFF1B\u5DF2\u7ECF\u574F\u4E86\u6216\u505C\u7740\u7684\u76F4\u63A5\u91CD\u542F\uFF0C\u4E0D\u95EE */
   async function restartSingleService(svc: string): Promise<void> {
+    if (!gateOp('restart', svc)) return;
+    const t = captureTarget();
     const { s, label } = svcLabel(svc, lastStatus.value);
-    const running = !!s && hasProc(s);
-    if (running && !canStopSingleService(fleet.agentInfo)) {
-      ui.toast(singleStopDisabledTip(fleet.agentInfo), 'bad');
-      return;
-    }
+    const pre = await cancelInitBefore(t, '\u91CD\u542F ' + label);
+    if (!pre.go) return;
     const healthy = !!s && (s.state === 'ok' || s.state === 'waiting');
-    if (healthy) {
-      const ok = await ui.askConfirm({ title: `重启 ${label}？`, body: '重启期间这个服务会短暂中断。', okLabel: '重启' });
+    if (healthy && !pre.asked) {
+      const ok = await confirmForTarget(t, { title: '\u91CD\u542F ' + label + '\uFF1F', body: '\u91CD\u542F\u671F\u95F4\u8FD9\u4E2A\u670D\u52A1\u4F1A\u77ED\u6682\u4E2D\u65AD\u3002', okLabel: '\u91CD\u542F' });
       if (!ok) return;
     }
     if (svc === 'backend') {
       const gate = useStorageVersionGateStore();
       if (gate.isSupported()) {
-        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '重启后端', ensureDatabaseFirst: false });
-        if (!ok) return;
+        const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '\u91CD\u542F\u540E\u7AEF', ensureDatabaseFirst: false });
+        if (!ok || !isTargetCurrent(t)) return;
       }
     }
     const confirm = s ? hasProc(s) : true;
-    await useJobsStore().runJob('restart', { service: svc }, confirm);
+    await useJobsStore().runJob('restart', { service: svc }, confirm, t);
   }
 
   async function confirmRebuildRooms(): Promise<void> {
-    const ok = await ui.askConfirm({
-      title: '重新初始化房间模型？',
-      body: '会删掉全部房间数据和房间缓存（含已经生成过模型的库），再从设计文件全部重新生成：重新读取每个库的房间数据、重新生成面板、预热网格、逐库重算房间关系。\n不再读缓存，比以前慢；进行期间不能生成模型，做完才能继续。清理之后如果失败或被中断，房间数据是缺的，要再执行一次（后端重启时也会自动补齐）。',
-      okLabel: '重新初始化',
+    if (!gateOp('rebuild_rooms')) return;
+    const t = captureTarget();
+    const ok = await confirmForTarget(t, {
+      title: '\u91CD\u65B0\u521D\u59CB\u5316\u623F\u95F4\u6A21\u578B\uFF1F',
+      body: '\u4F1A\u5220\u6389\u5168\u90E8\u623F\u95F4\u6570\u636E\u548C\u623F\u95F4\u7F13\u5B58\uFF08\u542B\u5DF2\u7ECF\u751F\u6210\u8FC7\u6A21\u578B\u7684\u5E93\uFF09\uFF0C\u518D\u4ECE\u8BBE\u8BA1\u6587\u4EF6\u5168\u90E8\u91CD\u65B0\u751F\u6210\uFF1A\u91CD\u65B0\u8BFB\u53D6\u6BCF\u4E2A\u5E93\u7684\u623F\u95F4\u6570\u636E\u3001\u91CD\u65B0\u751F\u6210\u9762\u677F\u3001\u9884\u70ED\u7F51\u683C\u3001\u9010\u5E93\u91CD\u7B97\u623F\u95F4\u5173\u7CFB\u3002\n\u4E0D\u518D\u8BFB\u7F13\u5B58\uFF0C\u6BD4\u4EE5\u524D\u6162\uFF1B\u8FDB\u884C\u671F\u95F4\u4E0D\u80FD\u751F\u6210\u6A21\u578B\uFF0C\u505A\u5B8C\u624D\u80FD\u7EE7\u7EED\u3002\u6E05\u7406\u4E4B\u540E\u5982\u679C\u5931\u8D25\u6216\u88AB\u4E2D\u65AD\uFF0C\u623F\u95F4\u6570\u636E\u662F\u7F3A\u7684\uFF0C\u8981\u518D\u6267\u884C\u4E00\u6B21\uFF08\u540E\u7AEF\u91CD\u542F\u65F6\u4E5F\u4F1A\u81EA\u52A8\u8865\u9F50\uFF09\u3002',
+      okLabel: '\u91CD\u65B0\u521D\u59CB\u5316',
       danger: true
     });
     if (!ok) return;
-    await useJobsStore().runJob('rebuild_rooms', {}, true);
+    await useJobsStore().runJob('rebuild_rooms', {}, true, t);
   }
 
   async function confirmDown(): Promise<void> {
+    if (!gateOp('down')) return;
+    const t = captureTarget();
     const st = lastStatus.value;
     const running: string[] = st ? enabledSvcs(st).filter(hasProc).map((s: ApiData) => s.title || s.name) : [];
     const nJobs = st && st.jobs_summary ? (st.jobs_summary.running || 0) : 0;
-    const ok = await ui.askConfirm({
-      title: '全部停止？',
-      body: (running.length ? `会停掉 ${running.join('、')}。` : '会停掉所有服务。') + '停着的时候网页和接口都打不开。'
-        + (nJobs > 0 ? `\n后端还有 ${nJobs} 个任务在跑，会被打断。` : ''),
-      okLabel: '全部停止',
-      danger: true
-    });
-    if (!ok) return;
-    await useJobsStore().runJob('down', { force: false }, true);
+    const body = (running.length ? '\u4F1A\u505C\u6389 ' + running.join('\u3001') + '\u3002' : '\u4F1A\u505C\u6389\u6240\u6709\u670D\u52A1\u3002') + '\u505C\u7740\u7684\u65F6\u5019\u7F51\u9875\u548C\u63A5\u53E3\u90FD\u6253\u4E0D\u5F00\u3002'
+      + (nJobs > 0 ? '\n\u540E\u7AEF\u8FD8\u6709 ' + nJobs + ' \u4E2A\u4EFB\u52A1\u5728\u8DD1\uFF0C\u4F1A\u88AB\u6253\u65AD\u3002' : '');
+    const pre = await cancelInitBefore(t, '\u5168\u90E8\u505C\u6B62', body);
+    if (!pre.go) return;
+    if (!pre.asked) {
+      const ok = await confirmForTarget(t, { title: '\u5168\u90E8\u505C\u6B62\uFF1F', body, okLabel: '\u5168\u90E8\u505C\u6B62', danger: true });
+      if (!ok) return;
+    }
+    await useJobsStore().runJob('down', { force: false }, true, t);
   }
 
   /** 右上角「打开网页」：打开前端 */
@@ -696,6 +793,6 @@ export const useStatusStore = defineStore('status', () => {
     acceptSnapshot, restartStatusPoll, tick, refreshNow, retryNow, resetAfterLogin,
     toggleQueue, toggleWatchdog, resumeWatchdog, startStack, startSingleService, stopSingleService, restartSingleService,
     confirmRebuildRooms, confirmDown, openFrontend, openServiceWeb, openServiceConfig, runAct,
-    targetHooks
+    decide, targetHooks
   };
 });

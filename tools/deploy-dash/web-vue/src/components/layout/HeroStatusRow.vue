@@ -66,6 +66,10 @@ const fix = computed(() => {
     act = top.value.act;
     // 有任务在跑时不能再动手；只是打开一个网页的不受这个限制
     if (c.busy && !act.href) { off = true; tip = c.busyTip; }
+    else if (act.kind === 'restart-service' || act.kind === 'rebuild-rooms') {
+      const dec = status.decide(act.kind === 'rebuild-rooms' ? 'rebuild_rooms' : 'restart', act.svc);
+      if (!dec.allowed) { off = true; tip = dec.message || ''; }
+    }
   }
   if (!act) return null;
   const href: string = act.href ? safeUrl(act.href, fleet.origin) : '';
@@ -90,7 +94,7 @@ const btns = computed(() => {
   const anyProc: boolean = enabledSvcs(st).some(hasProc);
   let upOff = false, upTip = '', downOff = false, downTip = '', docOff = false, docTip = '';
   if (c.down) { upOff = downOff = docOff = true; upTip = downTip = docTip = '现在拿不到状态'; }
-  else if (c.busy) {
+  else if (c.busy && !c.initCancel) {
     upOff = downOff = docOff = true; upTip = downTip = docTip = c.busyTip;
     if (key === 'starting' && c.job) downTip = '启动任务不能中途取消';
   }
@@ -99,6 +103,15 @@ const btns = computed(() => {
   else if (key === 'stopped') { downOff = true; downTip = '已经都停了'; }
   else if (key === 'ok') { upOff = true; upTip = '都在运行'; }
   else { downOff = !anyProc; downTip = anyProc ? '' : '已经都停了'; }
+  if (c.initCancel && !c.down) {
+    docOff = true; docTip = c.busyTip;
+    const why = `会先取消${c.busyTip.replace(/^正在跑：/, '正在跑的')}`;
+    if (!upOff) upTip = why;
+    if (!downOff) downTip = why;
+  }
+  const dUp = status.decide('up'), dDown = status.decide('down');
+  if (!dUp.allowed && !upOff) { upOff = true; upTip = dUp.message || ''; }
+  if (!dDown.allowed && !downOff) { downOff = true; downTip = dDown.message || ''; }
   const fe = (st.services || []).find((s: { name: string }) => s.name === 'frontend');
   const feOk = !!(fe && fe.state === 'ok') && !c.down;
   return {

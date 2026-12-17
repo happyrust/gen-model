@@ -12,6 +12,7 @@ import { guarded, keepAsIs } from './guarded';
 import { useJobsStore } from './jobsStore';
 import { useStatusStore } from './statusStore';
 import { useUiStore } from './uiStore';
+import { captureTarget, confirmForTarget, isTargetCurrent } from './operationTarget';
 
 /** 单次初始化或生成最多带多少个库（和代理那边的上限一样） */
 export const MAX_DBNUMS = 2000;
@@ -582,15 +583,15 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     const g = gateText.value;
     if (g) { gateToast(g); return; }
     const doneCount = all.length - arr.length;
-    const ep = fleet.epoch;
+    const t = captureTarget();
     const skipNote = doneCount > 0 ? `（已跳过 ${doneCount} 个已生成的库）` : '';
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: `一键初始化全部 ${arr.length} 个设计库？`,
       body: `将以下全部未初始化设计库排入初始化队列${skipNote}：\n库号：` + arr.slice(0, 40).join('、') + (arr.length > 40 ? ` 等 ${arr.length} 个` : '') + '\n生成模型时会自动计算房间关系。',
       okLabel: '全部入队初始化'
     });
-    if (!ok || fleet.epoch !== ep) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    if (!ok || !isTargetCurrent(t)) return;
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, t);
     if (res) seedInitJobFromAccepted(res, arr);
   }
 
@@ -608,15 +609,15 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     const g = gateText.value;
     if (g) { gateToast(g); return; }
     // 确认框里的库号按库号排，请求里的还是勾的先后
-    const ep = fleet.epoch;
+    const t = captureTarget();
     const shown = arr.slice().sort((a, b) => a - b);
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: `生成 ${arr.length} 个库的模型？`,
       body: '库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : '') + '\n生成模型时会自动计算房间关系。',
       okLabel: '开始生成'
     });
-    if (!ok || fleet.epoch !== ep) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    if (!ok || !isTargetCurrent(t)) return;
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, t);
     if (res) {
       seedInitJobFromAccepted(res, arr);
       ui.switchView('overview');
@@ -632,15 +633,15 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     }
     const g = gateText.value;
     if (g) { gateToast(g); return; }
-    const ep = fleet.epoch;
+    const t = captureTarget();
     const shown = arr.slice().sort((a, b) => a - b);
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: `仅重试 ${arr.length} 个异常设计库？`,
       body: '将重新初始化以下失败或跳过的库：\n库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
       okLabel: '仅重试异常库'
     });
-    if (!ok || fleet.epoch !== ep) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    if (!ok || !isTargetCurrent(t)) return;
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, t);
     if (res) seedInitJobFromAccepted(res, arr);
   }
 
@@ -648,17 +649,17 @@ export const useDbnumsStore = defineStore('dbnums', () => {
   async function cancelActiveInit(): Promise<void> {
     const j = initJob.value;
     if (!j || !initActive.value || initBusyAction.value) return;
-    const ep = fleet.epoch;
-    const ok = await ui.askConfirm({
+    const t = captureTarget();
+    const ok = await confirmForTarget(t, {
       title: '取消剩余未执行的初始化库？',
       body: '已完成的库保留不变；当前正在后端写库的批次不强杀，只停止继续提交剩余未执行的设计库。',
       okLabel: '取消剩余库',
       danger: true
     });
-    if (!ok || fleet.epoch !== ep) return;
+    if (!ok || !isTargetCurrent(t)) return;
     initBusyAction.value = true;
     try {
-      await useJobsStore().cancelJob(j.id);
+      await useJobsStore().cancelJob(j.id, t);
       await refreshInitJob(j.id);
     } finally {
       initBusyAction.value = false;
@@ -669,14 +670,14 @@ export const useDbnumsStore = defineStore('dbnums', () => {
   async function skipStalledInit(dbnum?: number): Promise<void> {
     const j = initJob.value;
     if (!j || !initActive.value || initBusyAction.value) return;
-    const ep = fleet.epoch;
+    const t = captureTarget();
     const target = dbnum ?? (initReport.value && initReport.value.current_dbnum) ?? undefined;
-    const ok = await ui.askConfirm({
+    const ok = await confirmForTarget(t, {
       title: target != null ? `跳过等待库 ${target}？` : '跳过当前正在等待的库？',
       body: '跳过后将把该库记为「人工跳过」，立即推进下一个设计库；已在后端运行的任务不会强杀。',
       okLabel: '跳过并继续'
     });
-    if (!ok || fleet.epoch !== ep) return;
+    if (!ok || !isTargetCurrent(t)) return;
     initBusyAction.value = true;
     try {
       await useJobsStore().skipInitDbnum(j.id, target);
