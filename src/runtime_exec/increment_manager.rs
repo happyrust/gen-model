@@ -1631,25 +1631,17 @@ impl<'a> IncrementWatcher<'a> {
             ));
         };
 
-        // (a) 逐文件预取（remote_io）：单次 metadata（同时剔除目录）+ 戳缓存 60 字节基础头（不先调 latest_sesno）。
-        let mut fetched: Vec<FetchedChangedFile> = {
-            let handles = paths
-                .iter()
-                .map(|path| {
-                    let path = path.clone();
-                    remote_io(move || {
-                        prefetch_changed_file_with(path, |p| try_parse_db_basic_info(p))
-                    })
-                })
-                .collect::<Vec<_>>();
-            futures::future::join_all(handles)
-                .await
-                .into_iter()
-                .flatten()
-                .collect()
-        };
-        // (b) 先用归属项目 + 范围/类型分类过滤；只为真正需要核对的文件经 `File::open`
-        let sesno_targets: Vec<(usize, PathBuf, ChangedFileDisposition)> = fetched
+        use crate::runtime_exec::candidate_probe::try_probe_in_batches;
+
+        // 先取元数据与基础头，范围外的文件不读会话页。
+        let mut fetched: Vec<FetchedChangedFile> = try_probe_in_batches(paths, |path| {
+            prefetch_changed_file_with(path, |p| try_parse_db_basic_info(p))
+        })
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut targets: Vec<_> = fetched
             .iter()
             .enumerate()
             .filter_map(|(idx, item)| {
@@ -1669,83 +1661,48 @@ impl<'a> IncrementWatcher<'a> {
                         | ChangedFileDisposition::InScopeSysMeta
                         | ChangedFileDisposition::DesignInScope
                 )
-                .then(|| (idx, item.path.clone(), disposition))
+                .then(|| (idx, disposition, item.path.clone(), item.file_size, item.modified_ms))
             })
             .collect();
-        if !sesno_targets.is_empty() {
-            let sesno_handles = sesno_targets
-                .iter()
-                .map(|(idx, path, disposition)| {
-                    let idx = *idx;
-                    let path = path.clone();
-                    let disposition = *disposition;
-                    let (fallback_size, fallback_modified_ms) = fetched
-                        .get(idx)
-                        .map_or((0, None), |item| (item.file_size, item.modified_ms));
-                    remote_io(move || {
-                        let refreshed = resolve_changed_file_header_and_sesno_with(
-                            &path,
-                            fallback_size,
-                            fallback_modified_ms,
-                            |p| {
-                                db_file_header::read_basic_and_latest_sesno(p)
-                                    .map_err(|e| format!("{e:#}"))
-                            },
-                            |p| try_parse_db_basic_info(p),
-                        );
-                        (idx, disposition, refreshed)
-                    })
-                })
-                .collect::<Vec<_>>();
-            let mut sys_meta_retries = Vec::new();
-            for (idx, disposition, refreshed) in futures::future::join_all(sesno_handles).await {
-                if disposition == ChangedFileDisposition::InScopeSysMeta
+        // SYS meta 保存期间会话页可能短暂被锁。只重读失败的 SYS meta，最多一次。
+        for attempt in 0..2 {
+            if targets.is_empty() {
+                break;
+            }
+            if attempt == 1 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let results = try_probe_in_batches(targets, |(idx, disposition, path, size, modified)| {
+                let refreshed = resolve_changed_file_header_and_sesno_with(
+                    &path,
+                    size,
+                    modified,
+                    |p| db_file_header::read_basic_and_latest_sesno(p).map_err(|e| format!("{e:#}")),
+                    |p| try_parse_db_basic_info(p),
+                );
+                (idx, disposition, refreshed)
+            })
+            .await?;
+            targets = Vec::new();
+            for (idx, disposition, refreshed) in results {
+                let item = &mut fetched[idx];
+                if attempt == 0
+                    && disposition == ChangedFileDisposition::InScopeSysMeta
                     && refreshed.sesno.is_err()
                     && refreshed.info.is_some()
                 {
-                    sys_meta_retries.push(idx);
+                    targets.push((
+                        idx,
+                        disposition,
+                        item.path.clone(),
+                        refreshed.file_size,
+                        refreshed.modified_ms,
+                    ));
                 }
-                if let Some(item) = fetched.get_mut(idx) {
-                    item.info = refreshed.info;
-                    item.file_size = refreshed.file_size;
-                    item.modified_ms = refreshed.modified_ms;
-                    item.sesno = Some(refreshed.sesno);
-                }
-            }
-            // E3D `des.exe` 退出/保存时可能短暂触碰/锁住 `amscom`（COMM:8190），若头可读而
-            // 会话页瞬时读败，等 150ms 后复核一次，避免无会话变化时误触发 5 目录整面重扫。
-            if !sys_meta_retries.is_empty() {
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                let retry_handles = sys_meta_retries
-                    .into_iter()
-                    .filter_map(|idx| {
-                        let item = fetched.get(idx)?;
-                        let path = item.path.clone();
-                        let fallback_size = item.file_size;
-                        let fallback_modified_ms = item.modified_ms;
-                        Some(remote_io(move || {
-                            let refreshed = resolve_changed_file_header_and_sesno_with(
-                                &path,
-                                fallback_size,
-                                fallback_modified_ms,
-                                |p| {
-                                    db_file_header::read_basic_and_latest_sesno(p)
-                                        .map_err(|e| format!("{e:#}"))
-                                },
-                                |p| try_parse_db_basic_info(p),
-                            );
-                            (idx, refreshed)
-                        }))
-                    })
-                    .collect::<Vec<_>>();
-                for (idx, refreshed) in futures::future::join_all(retry_handles).await {
-                    if let Some(item) = fetched.get_mut(idx) {
-                        item.info = refreshed.info;
-                        item.file_size = refreshed.file_size;
-                        item.modified_ms = refreshed.modified_ms;
-                        item.sesno = Some(refreshed.sesno);
-                    }
-                }
+                item.info = refreshed.info;
+                item.file_size = refreshed.file_size;
+                item.modified_ms = refreshed.modified_ms;
+                item.sesno = Some(refreshed.sesno);
             }
         }
         let probe_updates: Vec<(PathBuf, u32)> = fetched

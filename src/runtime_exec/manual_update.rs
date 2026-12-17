@@ -31,7 +31,8 @@ use crate::store_ops::dbnum_state::{
     self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
-use crate::e3d_direct::primitives::pe_thing_to_refno;
+use crate::e3d_direct::primitives::{pe_thing_to_refno, remote_io};
+use crate::runtime_exec::candidate_probe::probe_in_batches;
 use crate::runtime_exec::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
@@ -51,6 +52,7 @@ use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
+mod current_files;
 mod rollup;
 mod types;
 pub use rollup::{DeliveryUnitSummary, IncomingKind, NetChange, NetChangeDetail, NetOp, OwnerNode, OwnershipSnapshot, ResolvedUnit, ReverseIndexRebuildReport, ReverseRefEdges, SiteSummary, ZoneSummary, assemble_ref_reversal, build_owner_overlay, build_reverse_index_statements, build_site_rollup, build_unit_rollup, build_zone_rollup, collect_reverse_index_rows, extract_reverse_ref_edges, fold_net_op, merge_net_change_details, merge_net_change_details_with, merge_net_changes, propagate_deletes_to_descendants, rebuild_reverse_index, reference_cascade_targets, repair_reverse_index_for, resolve_change_unit, resolve_delivery_unit, under_xgeometry, xgeometry_gates};
@@ -214,6 +216,28 @@ impl EnqueueSource<'_> {
     pub(crate) fn refuse(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
         if let Self::Node(ledger) = self {
             ledger.refuse(dbnum, reason, detail);
+        }
+    }
+
+    /// 有数据支撑的正水位已经追平。人工执行仍可解除模型侧的失败退避。
+    fn record_current(
+        &mut self,
+        increment: &IncrementHost,
+        receipt: &mut ManualEnqueueReceipt,
+        dbnum: u32,
+        applied: i32,
+    ) {
+        receipt.up_to_date += 1;
+        if self.is_manual() {
+            receipt
+                .model_retry_released
+                .extend(release_model_retry(increment, dbnum));
+        } else {
+            self.skip(
+                dbnum,
+                IngestReason::UpToDateRowsMissing,
+                format!("数据版本 {applied}"),
+            );
         }
     }
 
@@ -1612,7 +1636,7 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         // 目录枚举挪到 blocking 池（跳过目录与非候选库文件名后再并发读头）。
-        let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
+        let (walk_warnings, candidate_entries) = match crate::e3d_direct::primitives::try_remote_io(move || {
             let mut walk_warnings = Vec::new();
             let mut entries = Vec::new();
             for enum_dir in crate::runtime_exec::candidate_probe::enumerate_candidate_dirs_with(
@@ -1645,24 +1669,11 @@ impl<'a> ManualUpdateService<'a> {
         warnings.extend(walk_warnings);
 
         // 第一趟并发（remote_io）：metadata + 60 字节基础头；仅对范围内或 CATA 文件再读最新会话号。
-        let header_handles = candidate_entries
-            .into_iter()
-            .map(|(path, file_name)| {
-                crate::runtime_exec::increment_manager::remote_io(move || {
-                    let probe = read_candidate_header_cached(&path);
-                    (
-                        path,
-                        file_name,
-                        probe.file_size,
-                        probe.stamp,
-                        probe.file_modified_at,
-                        probe.info,
-                        probe.warning,
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        let header_results = futures::future::join_all(header_handles).await;
+        let header_results = probe_in_batches(candidate_entries, |(path, file_name)| {
+            let probe = read_candidate_header_cached(&path);
+            (path, file_name, probe)
+        })
+        .await;
 
         struct ScannedHeaderEntry {
             path: PathBuf,
@@ -1676,12 +1687,12 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         let mut need_sesno = Vec::new();
-        for (path, file_name, file_size, stamp, file_modified_at, info, warn) in header_results {
-            if let Some(w) = warn {
+        for (path, file_name, probe) in header_results {
+            if let Some(w) = probe.warning {
                 warnings.push(w);
                 continue;
             }
-            let Some(DbBasicInfo { db_type, db_no, .. }) = info else {
+            let Some(DbBasicInfo { db_type, db_no, .. }) = probe.info else {
                 continue;
             };
             let in_scope = self.in_scope(scope, project, &db_type, db_no);
@@ -1691,9 +1702,9 @@ impl<'a> ManualUpdateService<'a> {
             need_sesno.push(ScannedHeaderEntry {
                 path,
                 file_name,
-                file_size,
-                stamp,
-                file_modified_at,
+                file_size: probe.file_size,
+                stamp: probe.stamp,
+                file_modified_at: probe.file_modified_at,
                 db_type,
                 db_no,
                 in_scope,
@@ -1701,17 +1712,11 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         // 第二趟并发（remote_io）：只为入围库与范围外 CATA 读最新会话号。
-        let sesno_handles = need_sesno
-            .into_iter()
-            .map(|entry| {
-                crate::runtime_exec::increment_manager::remote_io(move || {
-                    let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp)
-                        .map(|(sesno, _)| sesno);
-                    (entry, sesno)
-                })
-            })
-            .collect::<Vec<_>>();
-        let sesno_results = futures::future::join_all(sesno_handles).await;
+        let sesno_results = probe_in_batches(need_sesno, |entry| {
+            let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp).map(|(n, _)| n);
+            (entry, sesno)
+        })
+        .await;
 
         for (entry, sesno_res) in sesno_results {
             if !entry.in_scope {
@@ -2147,7 +2152,8 @@ impl<'a> ManualUpdateService<'a> {
             receipt.warnings.push(warning);
             return receipt;
         };
-        if !project_dir.exists() {
+        let check_dir = project_dir.clone();
+        if !remote_io(move || check_dir.exists()).await {
             let warning = format!("项目目录不存在: {}", project_dir.display());
             source.refuse_all(IngestReason::NoCandidateFile, &warning);
             receipt.warnings.push(warning);
@@ -2233,6 +2239,28 @@ impl<'a> ManualUpdateService<'a> {
 
         let mut dbnums: Vec<u32> = by_dbnum.keys().copied().collect();
         dbnums.sort_unstable();
+        // 每页马上处理已核验的库，避免前一个慢库把同页的结论拖到清库之后。
+        if source.is_manual() && !options.reinitialize {
+            let mut remaining = Vec::new();
+            for page in dbnums.chunks(current_files::PAGE) {
+                let _state_guard = dbnum_state::DBNUM_STATE_WRITE_GATE.read().await;
+                let current =
+                    current_files::verified_on(&SUL_DB, &by_dbnum, page, selection.as_ref()).await;
+                for &dbnum in page {
+                    if current.contains(&dbnum) && !self.increment.is_batch_running(dbnum) {
+                        source.record_current(
+                            self.increment,
+                            &mut receipt,
+                            dbnum,
+                            by_dbnum[&dbnum][0].file_latest_sesno,
+                        );
+                    } else {
+                        remaining.push(dbnum);
+                    }
+                }
+            }
+            dbnums = remaining;
+        }
         for dbnum in dbnums {
             let candidates = &by_dbnum[&dbnum];
             // ADR-020：未勾选的库不扫描、不入队、水位不动——连观察落库与同号多文件
@@ -2407,20 +2435,7 @@ impl<'a> ManualUpdateService<'a> {
                             verdict.confirmed_empty_baseline_sesno(),
                         ) =>
                     {
-                        receipt.up_to_date += 1;
-                        // 人工执行是显式的重试指令，「已是最新」也不例外（2026-11-12）：模型侧停下来的库
-                        // （失败账、整库重排的次数、失败根的退避），见 `release_model_retry`；模型补算的重排在
-                        // 入队之后由调用方做。没有这种账的库回 `None`，回执照旧。
-                        if source.is_manual() {
-                            receipt
-                                .model_retry_released
-                                .extend(release_model_retry(&self.increment, dbnum));
-                        }
-                        source.skip(
-                            dbnum,
-                            IngestReason::UpToDateRowsMissing,
-                            format!("数据版本 {applied}"),
-                        );
+                        source.record_current(self.increment, &mut receipt, dbnum, applied);
                         continue;
                     }
                     Ok(_) => {
@@ -2479,6 +2494,7 @@ impl<'a> ManualUpdateService<'a> {
             });
             manifest_phases.push(DataPhase::of_db_type(&cand.db_type));
         }
+        receipt.model_retry_released.sort_by_key(|retry| retry.dbnum);
         if source.enqueues_nothing(&to_enqueue) {
             return receipt;
         }

@@ -34,6 +34,7 @@ use crate::runtime_exec::increment_host::{
 };
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
+use crate::runtime_exec::candidate_probe::{probe_in_batches, try_probe_in_batches};
 use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
@@ -1197,7 +1198,7 @@ pub(crate) fn take_test_header_read_panic(path: &Path) -> bool {
 }
 
 /// 枚举监控目录、收集候选文件并**并发**读基础头与文件大小——整个收集是同步文件 I/O，
-/// 在 blocking 池里做；逐文件读头与一次 `metadata()` 用 join_all 并发（排序在内存中
+/// 在 blocking 池里做；分组并发读头，每个文件只查一次元数据（排序在内存中
 /// 按文件大小降序，大文件优先，不在 `WalkDir::sort_by` 期间重复调 `metadata()`）。
 pub(crate) async fn collect_dir_sweep_facts(
     watch_dirs: &[PathBuf],
@@ -1205,7 +1206,7 @@ pub(crate) async fn collect_dir_sweep_facts(
 ) -> anyhow::Result<Vec<DirSweepFacts>> {
     let dirs = watch_dirs.to_vec();
     let origin_owned = origin.to_string();
-    let mut facts = match tokio::task::spawn_blocking(move || {
+    let mut facts = match try_remote_io(move || {
         #[cfg(test)]
         if take_test_dir_sweep_panic(&dirs) {
             panic!("injected blocking dir enumeration panic for test");
@@ -1253,48 +1254,43 @@ pub(crate) async fn collect_dir_sweep_facts(
             anyhow::bail!("目录枚举线程异常退出（{origin}）: {error}");
         }
     };
-    // 并发读头 + 单次 metadata：每个文件一个 try_remote_io future（permit 排队 + blocking 执行），
-    // SMB 并发度由闸封顶；任一阻塞读头线程异常退出时整轮返回错误，不降级成空清单。
-    let mut handles = Vec::new();
-    for dir in &facts {
-        for candidate in &dir.candidates {
-            let path = candidate.path.clone();
-            handles.push(try_remote_io(move || {
-                #[cfg(test)]
-                if take_test_header_read_panic(&path) {
-                    panic!("injected blocking header read panic for test");
-                }
-                // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 10s 元数据缓存跳过；
-                let info = try_parse_db_basic_info(&path);
-                let (file_size, modified, modified_ms) = if info.is_some() {
-                    fs::metadata(&path)
-                        .map(|m| {
-                            (
-                                m.len(),
-                                m.modified().ok(),
-                                crate::model_domain::cata_closure::metadata_modified_ms(&m),
-                            )
-                        })
-                        .unwrap_or((0, None, None))
-                } else {
-                    (0, None, None)
-                };
-                record_candidate_basic_info(&path, file_size, modified, info.as_ref());
-                (file_size, modified_ms, info)
-            }));
+    // 并发读头 + 单次 metadata。线程异常必须上报整轮失败，不能装入部分清单。
+    let paths = facts
+        .iter()
+        .flat_map(|dir| dir.candidates.iter().map(|candidate| candidate.path.clone()))
+        .collect();
+    let headers = try_probe_in_batches(paths, |path| {
+        #[cfg(test)]
+        if take_test_header_read_panic(&path) {
+            panic!("injected blocking header read panic for test");
         }
-    }
-    let mut results = futures::future::join_all(handles).await.into_iter();
+        // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 元数据缓存跳过。
+        let info = try_parse_db_basic_info(&path);
+        let (file_size, modified, modified_ms) = if info.is_some() {
+            fs::metadata(&path)
+                .map(|m| {
+                    (
+                        m.len(),
+                        m.modified().ok(),
+                        crate::model_domain::cata_closure::metadata_modified_ms(&m),
+                    )
+                })
+                .unwrap_or((0, None, None))
+        } else {
+            (0, None, None)
+        };
+        record_candidate_basic_info(&path, file_size, modified, info.as_ref());
+        (file_size, modified_ms, info)
+    })
+    .await
+    .with_context(|| format!("目录文件头读取线程异常退出（{origin}）"))?;
+    let mut results = headers.into_iter();
     for dir in &mut facts {
         for candidate in &mut dir.candidates {
-            if let Some(res) = results.next() {
-                let (file_size, modified_ms, info) = res.map_err(|error| {
-                    anyhow::anyhow!("目录文件头读取线程异常退出（{origin}）: {error:#}")
-                })?;
-                candidate.file_size = file_size;
-                candidate.modified_ms = modified_ms;
-                candidate.info = info;
-            }
+            let (file_size, modified_ms, info) = results.next().context("目录文件头结果不完整")?;
+            candidate.file_size = file_size;
+            candidate.modified_ms = modified_ms;
+            candidate.info = info;
         }
         // 大文件优先，与原遍历序一致，且在内存中排序、零额外 stat。
         dir.candidates.sort_by(|a, b| b.file_size.cmp(&a.file_size));
@@ -1307,21 +1303,13 @@ pub(crate) async fn collect_dir_sweep_facts(
 pub(crate) type PrefetchedSesnos = HashMap<PathBuf, Result<u32, String>>;
 
 pub(crate) async fn prefetch_latest_sesnos(paths: Vec<PathBuf>) -> PrefetchedSesnos {
-    let handles = paths
-        .into_iter()
-        .map(|path| {
-            remote_io(move || {
-                (
-                    path.clone(),
-                    db_file_header::latest_sesno(&path).map_err(|e| format!("{e:#}")),
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .collect()
+    probe_in_batches(paths, |path| {
+        let result = db_file_header::latest_sesno(&path).map_err(|e| format!("{e:#}"));
+        (path, result)
+    })
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// 取预取的会话号；预取漏了的路径（理论上不该有）回落到现场读，语义与原写法一致。

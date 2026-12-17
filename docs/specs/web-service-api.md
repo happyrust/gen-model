@@ -378,10 +378,13 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   失败，不伪造空窗口。
 
 ### 4.3 `POST /api/v1/update/execute` — 扫描 + 入队（ADR-011 合流后）
+- 房间加载期间返回 `409 room_init_loading` 和 `Retry-After: 2`，调用方可等待后限时重试。入口和合并后的扫描启动前都会检查，后者可能已计入扫描轮数。该响应不代表受理。`room_init_blocked` 和 `room_init_degraded` 不应自动重试。
 - 每个服务实例按 `dbnums` 去重排序后的集合、监听范围、调试范围及 `allow_degraded_rooms` 合并请求。省略 `dbnums` 与显式空数组分开处理。项目、MDB 和命名空间在合并前校验。
 - 每个范围最多同时有一轮扫描和一轮待复扫。扫描已开始时到达的请求等待下一轮，以覆盖请求前的保存。同轮客户端收到相同回执，不能把多份回执里的 `enqueued` 数量相加。断开连接不取消已受理的工作。
+- 同一范围首次请求立即启动。重复请求按上次启动时间合并，扫描间隔为 400 毫秒，目录和生成器后台核对分别为 750 毫秒。后来请求不延后截止时间。若上一轮已超过间隔，待处理的下一轮可立即启动。没有请求时不补跑，读透刷新不加间隔。每组最多记住 8 个已空闲范围的下次启动时间，淘汰后可立即启动。不会沿用上次扫描的结果。
 - 最多同时处理 8 个不同范围。满载时同范围仍可合并，新范围收到 `503 update_scans_busy` 和 `Retry-After: 2`。扫描异常中断也返回该错误，重试前可查队列及任务号。
 - `202` 表示已受理。摄入模式的目录核对与生成器核对、读透模式的模型和缓存刷新分别合并并在后台执行。`GET /health` 与 `GET /queue` 的 `update_work` 均给出 `scans`、`catalogue`、`generator` 和 `read_through` 四组计数。`active_scopes` 为占用的范围数，`pending_rounds` 为待启动轮数，`oldest_ms` 为最长活动轮年龄。`started`、`completed`、`merged`、`rejected`、`failed` 为进程内累计值，`failed` 统计异常退出。业务核对结果另见 `catalogue_reconcile` 和 `generator_reconcile`。
+- 普通人工更新分组读取文件，按页核对已选库。候选唯一、文件身份与大小和修改时间一致、正的文件水位与显式应用水位相等，且有实际数据或同水位的空基线凭据时，未运行的库可跳过重复观察写入。此时不刷新 `scanned_at`、`updated_at` 或 `state_revision`。核验出错、资料不全或检测到变化时仍逐库裁决。重新解析和节点触发沿用各自的完整流程。
 - 空扫描及局部扫描保留当前轮次，已追平的库只放行模型重试，保留在跑批次的失败记录。人工数据重试必须实际排上后继，才解除该库的失败阻断。
 
 - 映射：`AiosDBManager::enqueue_manual_update(project, mdb, dbnums)`；执行由进程内唯一的数据批次
@@ -1832,6 +1835,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 ### 4.8 `GET /api/v1/queue`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`（ADR-011 §9）
 - 默认保留逐行 `waiting_on`。大队列可用 `GET /api/v1/queue?compact=true`，每个阶段只输出一次依赖数组，按 `waiting_on_by_phase[row.waiting_on_phase]` 读取。行上 `waiting_on_count` 是库数，空依赖省略。
 - `wait.queued` 统计排队行，排除挂起和运行中。`oldest_queued_ms` 取最早排队行的年龄，没有可用时间时为 `null`。`running_task_id` 指向当前执行任务，`waiting_for_worker` 统计其他门已放行但前面还有执行中批次的行数。直写阶段保持独占。
+- `/health.worker_idle_secs` 表示距最近一次 worker 推进的秒数。初始化期间，数据、目录依赖和模型实际完成数增长时也会更新心跳。仅采样、补齐总数或重复上报不算推进。判断长批次是否停滞时，结合当前任务的阶段、完成数和最后进展时间。
 - `queued_ms` 从 `created_at` 计算，含暂停和前置等待。`wait_reason` 可能为 `held`、`data_disabled`、`model_disabled`、`paused`、`link`、`room_resident`、`full_model`、`phase`、`running_batch` 或 `queued`。`waiting_on_gate` 标出常驻房间或全模型工作。运行行可查 `stage_started_at`、`stage_last_progress_at` 和 `stage_idle_ms`，耗时取决于阶段更新进度的频率。
 
 - `GET /queue` → `{ "paused": false, "epoch_id": 7, "blocked_by_phase": "catalogue",
