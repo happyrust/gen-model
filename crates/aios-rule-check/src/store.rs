@@ -28,7 +28,7 @@ pub const RULE_CHECK_SCHEMA_SURQL: &str =
     include_str!("../../../rs_surreal/rule_check/rule_check_tables.surql");
 
 /// 批量写 `rule_check_findings` 时的单批条数，控制单事务大小。
-pub const FINDINGS_INSERT_CHUNK_SIZE: usize = 200;
+pub const FINDINGS_INSERT_CHUNK_SIZE: usize = 500;
 /// 分页上限保护。
 pub const MAX_PAGE_LIMIT: usize = 500;
 pub const DEFAULT_PAGE_LIMIT: usize = 100;
@@ -129,6 +129,21 @@ impl From<WitnessJson> for StoredWitnessJson {
 /// CheckRun 汇总统计（随主记录一起持久化，避免列表页扫 `rule_check_findings`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRunSummary {
+    #[serde(default)]
+    pub verdict: crate::coverage::Verdict,
+    #[serde(default)]
+    pub rule_results: Vec<crate::coverage::RuleReport>,
+    #[serde(default)]
+    pub details_complete: bool,
+    /// 批次明细按 (run_id, seq) 可直接读取。老批次保留原分页查询。
+    #[serde(default)]
+    pub indexed_findings: bool,
+    #[serde(default)]
+    pub persistence_ms: u64,
+    #[serde(default)]
+    pub pending_count: usize,
+    #[serde(default)]
+    pub automatic_scope: bool,
     pub total_findings: usize,
     pub rules_run: usize,
     #[serde(default)]
@@ -165,6 +180,10 @@ pub struct DeltaRunStats {
 /// `rule_check_runs` 表的完整持久化记录。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckRunRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bran_refno: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attr_refnos: Option<Vec<String>>,
     pub run_id: String,
     pub project: String,
     pub mdb: String,
@@ -208,6 +227,20 @@ pub struct CheckRunRecord {
 /// `rule_check_findings` 表的统一违规记录（覆盖 spatial / bran / rooms / attrs 四引擎）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckRunFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_surface_mm: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight_color: Option<String>,
+    #[serde(default)]
+    pub copy_named: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin_mm: Option<f64>,
+    #[serde(default = "violation_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub effective_requirement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     pub run_id: String,
     pub seq: i64,
     pub engine: String,
@@ -236,9 +269,45 @@ pub struct CheckRunFinding {
     pub witness: Option<StoredWitnessJson>,
 }
 
+fn finding_key(run_id: &str, seq: i64) -> String {
+    format!("{run_id}:{seq}")
+}
+
+fn violation_kind() -> String {
+    "violation".into()
+}
+
+impl CheckRunRecord {
+    pub fn belongs_to(&self, project: &str, mdb: &str, namespace: &str) -> bool {
+        self.project == project && self.mdb == mdb && self.namespace == namespace
+    }
+
+    pub fn matches_watermarks(&self, current: &[DbnumWatermarkSnapshot]) -> bool {
+        if current.is_empty() || current.len() != self.watermarks.len() {
+            return false;
+        }
+        let before: BTreeMap<_, _> = self.watermarks.iter().map(|w| (w.dbnum, w)).collect();
+        before.len() == current.len()
+            && current
+                .iter()
+                .map(|w| w.dbnum)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                == current.len()
+            && current.iter().all(|w| {
+                !w.is_writing()
+                    && !w.has_invalid_watermark()
+                    && !w.has_model_debt()
+                    && (!w.is_design_db() || w.initialized)
+                    && before.get(&w.dbnum).copied() == Some(w)
+            })
+    }
+}
+
 /// 违规项分页查询过滤条件。
 #[derive(Debug, Clone, Default)]
 pub struct FindingFilter {
+    pub kind: Option<String>,
     pub engine: Option<String>,
     pub rule_id: Option<String>,
     pub discipline: Option<String>,
@@ -424,11 +493,7 @@ fn attr_base_digest(rule_id: &str, v: &AttrViolationJson) -> [u8; 32] {
 }
 
 /// 将空间净距引擎结果归一化为 [`CheckRunFinding`] 列表。
-pub fn normalize_spatial_results(
-    run_id: &str,
-    results: &[RuleResultJson],
-    next_seq: &mut i64,
-) -> Vec<CheckRunFinding> {
+pub fn normalize_spatial_results(run_id: &str, results: &[RuleResultJson], next_seq: &mut i64) -> Vec<CheckRunFinding> {
     let mut out = Vec::new();
     for rule in results {
         let fps = assign_salted_fingerprints(
@@ -456,10 +521,14 @@ pub fn normalize_spatial_results(
                 tgt,
                 v.target.noun,
                 v.measured_mm,
-                rule.requirement,
+                rule.assessment.effective_requirement,
                 v.accuracy
             );
             out.push(CheckRunFinding {
+                exact_surface_mm: v.exact_surface_mm, highlight_color: None, copy_named: v.copy_named, margin_mm: Some(f64::from(v.margin_mm)),
+                kind: violation_kind(),
+                effective_requirement: rule.assessment.effective_requirement.clone(),
+                reason: None,
                 run_id: run_id.to_string(),
                 seq,
                 engine: "spatial".to_string(),
@@ -479,6 +548,28 @@ pub fn normalize_spatial_results(
                 detail,
                 witness: v.witness.map(StoredWitnessJson::from),
             });
+        }
+        for item in &rule.pending_reviews {
+            let mut h = Sha256::new();
+            for value in ["pending_review", rule.id, &item.source_refno, &item.target_refno] {
+                update_len_str(&mut h, value);
+            }
+            out.push(CheckRunFinding {
+                exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
+                kind: "pending_review".into(),
+                effective_requirement: rule.assessment.effective_requirement.clone(),
+                reason: Some(item.reason.into()),
+                run_id: run_id.into(), seq: *next_seq, engine: "spatial".into(),
+                rule_id: rule.id.into(), issue: rule.issue, discipline: rule.discipline.into(),
+                severity: "pending_review".into(), fingerprint: format!("pending:{}", format_v1_digest(&h.finalize().into())),
+                source_refno: item.source_refno.clone(), target_refno: Some(item.target_refno.clone()),
+                room_num: None, branch_refno: None,
+                highlight_refnos: vec![item.source_refno.clone(), item.target_refno.clone()],
+                measured_mm: Some(f64::from(item.measured_mm)), threshold_mm: None,
+                accuracy: "aabb".into(), detail: format!("同管接头包围盒距离 {:.1} mm，{}，待复核", item.measured_mm,
+                    if item.reason == "precise_capped" { "超过精算上限" } else { "缺少可用网格" }), witness: None,
+            });
+            *next_seq += 1;
         }
     }
     out
@@ -513,6 +604,10 @@ pub fn normalize_bran_results(
             let seq = *next_seq;
             *next_seq += 1;
             out.push(CheckRunFinding {
+                exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: Some(f64::from(v.margin_mm)),
+                kind: violation_kind(),
+                effective_requirement: rule.assessment.effective_requirement.clone(),
+                reason: None,
                 run_id: run_id.to_string(),
                 seq,
                 engine: "bran".to_string(),
@@ -570,6 +665,10 @@ pub fn normalize_room_results(
                 .unwrap_or_else(|| v.room_num.clone());
             let tgt = v.target_refnos.first().cloned();
             out.push(CheckRunFinding {
+                exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
+                kind: violation_kind(),
+                effective_requirement: rule.assessment.effective_requirement.clone(),
+                reason: None,
                 run_id: run_id.to_string(),
                 seq,
                 engine: "rooms".to_string(),
@@ -632,6 +731,10 @@ pub fn normalize_attr_results(
             let seq = *next_seq;
             *next_seq += 1;
             out.push(CheckRunFinding {
+                exact_surface_mm: None, highlight_color: v.highlight_color.map(str::to_owned), copy_named: false, margin_mm: None,
+                kind: violation_kind(),
+                effective_requirement: rule.assessment.effective_requirement.clone(),
+                reason: None,
                 run_id: run_id.to_string(),
                 seq,
                 engine: "attrs".to_string(),
@@ -663,12 +766,13 @@ pub fn summarize_findings(
     degraded_reasons: Vec<String>,
 ) -> CheckRunSummary {
     let mut summary = CheckRunSummary {
-        total_findings: findings.len(),
+        total_findings: findings.iter().filter(|f| f.kind == "violation").count(),
+        pending_count: findings.iter().filter(|f| f.kind == "pending_review").count(),
         rules_run,
         degraded_reasons,
         ..Default::default()
     };
-    for f in findings {
+    for f in findings.iter().filter(|f| f.kind == "violation") {
         *summary.by_engine.entry(f.engine.clone()).or_default() += 1;
         *summary.by_discipline.entry(f.discipline.clone()).or_default() += 1;
         *summary.by_severity.entry(f.severity.clone()).or_default() += 1;
@@ -680,13 +784,13 @@ pub fn summarize_findings(
 // SurrealDB CRUD（均提供 `*_on` 供 `mem://` 单测实跑）
 
 const RUN_PROJECTION: &str = "run_id, project, mdb, namespace, status, durable, engines, rules, \
-    scope, precise, respect_scope, readiness_status, watermarks, summary, warnings, error, \
+    scope, bran_refno, attr_refnos, precise, respect_scope, readiness_status, watermarks, summary, warnings, error, \
     rule_pack_revision, rule_pack_checksum, parent_run_id, delta_stats, created_at, started_at, \
     finished_at, elapsed_ms";
 
 const FINDING_PROJECTION: &str = "run_id, seq, engine, rule_id, issue, discipline, severity, \
     fingerprint, source_refno, target_refno, room_num, branch_refno, highlight_refnos, \
-    measured_mm, threshold_mm, accuracy, detail, witness";
+    measured_mm, threshold_mm, accuracy, detail, witness, kind, effective_requirement, reason, exact_surface_mm, highlight_color, copy_named, margin_mm";
 
 fn bind_finding_filter<'a>(
     mut q: surrealdb::method::Query<'a, Any>,
@@ -694,6 +798,9 @@ fn bind_finding_filter<'a>(
     filter: &FindingFilter,
 ) -> surrealdb::method::Query<'a, Any> {
     q = q.bind(("run_id", run_id.to_string()));
+    if let Some(kind) = &filter.kind {
+        q = q.bind(("kind", kind.clone()));
+    }
     if let Some(engine) = &filter.engine {
         q = q.bind(("engine", engine.clone()));
     }
@@ -779,26 +886,50 @@ impl RuleCheckStore {
     }
 
     pub async fn list_runs(&self, limit: usize, offset: usize) -> Result<RunPage> {
+        self.list_scoped_runs(None, limit, offset).await
+    }
+
+    pub async fn list_scoped_runs(
+        &self,
+        identity: Option<(&str, &str, &str)>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<RunPage> {
         let db = self.conn().await?;
+        let filter = if identity.is_some() {
+            " WHERE project = $project AND mdb = $mdb AND namespace = $namespace"
+        } else {
+            ""
+        };
+        fn bind<'a>(
+            q: surrealdb::method::Query<'a, Any>,
+            identity: Option<(&str, &str, &str)>,
+        ) -> surrealdb::method::Query<'a, Any> {
+            match identity {
+                Some((project, mdb, namespace)) => q
+                    .bind(("project", project.to_owned()))
+                    .bind(("mdb", mdb.to_owned()))
+                    .bind(("namespace", namespace.to_owned())),
+                None => q,
+            }
+        }
         let lim = if limit == 0 {
             DEFAULT_PAGE_LIMIT
         } else {
             limit.min(MAX_PAGE_LIMIT)
         };
-        let count_sql = "RETURN array::len((SELECT VALUE id FROM rule_check_runs));";
+        let count_sql = format!("RETURN array::len((SELECT VALUE id FROM rule_check_runs{filter}));");
         let Ok(offset_i64) = i64::try_from(offset) else {
-            let mut resp = db
-                .query(count_sql).await.context("count rule_check_runs")?.check().context("check count rule_check_runs")?;
+            let mut resp = bind(db.query(count_sql), identity).await.context("count rule_check_runs")?.check().context("check count rule_check_runs")?;
             let total: usize = resp.take::<Option<usize>>(0).context("decode rule_check_runs total")?.unwrap_or(0);
             return Ok(RunPage { total, limit: lim, offset, items: Vec::new(), });
         };
         let page_sql = format!(
             "SELECT * FROM (\
-                SELECT id, {RUN_PROJECTION} FROM rule_check_runs\
+                SELECT id, {RUN_PROJECTION} FROM rule_check_runs{filter}\
              ) ORDER BY created_at DESC, id DESC LIMIT $limit START $offset;"
         );
-        let mut response = db
-            .query(format!("{count_sql}\n{page_sql}"))
+        let mut response = bind(db.query(format!("{count_sql}\n{page_sql}")), identity)
             .bind(("limit", lim as i64))
             .bind(("offset", offset_i64))
             .await.context("list rule_check_runs")?.check().context("check list rule_check_runs")?;
@@ -812,21 +943,117 @@ impl RuleCheckStore {
             return Ok(());
         }
         let db = self.conn().await?;
-        for chunk in findings.chunks(FINDINGS_INSERT_CHUNK_SIZE) {
-            let batch: Vec<CheckRunFinding> = chunk.to_vec();
-            db.query("INSERT INTO rule_check_findings $rows;")
-                .bind(("rows", batch))
-                .await
-                .context("insert rule_check_findings chunk")?.check().context("check insert rule_check_findings chunk")?;
+        #[derive(Serialize)]
+        struct StoredRow {
+            id: String,
+            #[serde(flatten)]
+            finding: CheckRunFinding,
+        }
+        // 每个事务只写独立的主键。发生错误也等待在途写入结束，清理后不会再出现迟到的明细。
+        for group in findings.chunks(FINDINGS_INSERT_CHUNK_SIZE * 4) {
+            let mut writes = tokio::task::JoinSet::new();
+            for chunk in group.chunks(FINDINGS_INSERT_CHUNK_SIZE) {
+                let db = db.clone();
+                let chunk = chunk.to_vec();
+                writes.spawn(async move {
+                    let mut expected = chunk.iter().map(|row| row.seq).collect::<Vec<_>>();
+                    let rows = chunk
+                        .into_iter()
+                        .map(|finding| StoredRow {
+                            id: finding_key(&finding.run_id, finding.seq),
+                            finding,
+                        })
+                        .collect::<Vec<_>>();
+                    let mut response = db
+                        .query("INSERT INTO rule_check_findings $rows RETURN VALUE seq;")
+                        .bind(("rows", rows))
+                        .await
+                        .context("insert rule_check_findings chunk")?
+                        .check()?;
+                    let mut saved: Vec<i64> = response.take(0).context("read finding receipts")?;
+                    saved.sort_unstable();
+                    expected.sort_unstable();
+                    anyhow::ensure!(saved == expected, "明细写入回执与提交的序号不一致");
+                    anyhow::Ok(())
+                });
+            }
+            let mut result = Ok(());
+            while let Some(receipt) = writes.join_next().await {
+                result = result.and(receipt.map_err(anyhow::Error::from).and_then(|r| r));
+            }
+            result?;
         }
         Ok(())
+    }
+
+    pub async fn count_findings(&self, run_id: &str) -> Result<usize> {
+        let mut res = self
+            .conn()
+            .await?
+            .query("RETURN array::len((SELECT VALUE id FROM rule_check_findings WHERE run_id = $run_id));")
+            .bind(("run_id", run_id.to_owned()))
+            .await?
+            .check()?;
+        Ok(res.take::<Option<usize>>(0)?.unwrap_or(0))
+    }
+
+    /// 已发布的全量结果不可变。只读当前页的记录，避免在每页重新排序整个批次。
+    pub async fn run_page(&self, run: &CheckRunRecord, filter: &FindingFilter) -> Result<FindingPage> {
+        let summary = &run.summary;
+        if !summary.indexed_findings
+            || !summary.details_complete
+            || filter.engine.is_some()
+            || filter.rule_id.is_some()
+            || filter.discipline.is_some()
+            || filter.severity.is_some()
+            || filter.kind.is_some()
+        {
+            return self.query_findings(&run.run_id, filter).await;
+        }
+        let total = summary.total_findings + summary.pending_count;
+        let limit = filter.normalized_limit();
+        let offset = filter.offset;
+        let end = offset.saturating_add(limit).min(total);
+        let mut items: Vec<CheckRunFinding> = Vec::new();
+        if offset < end {
+            let ids: Vec<surrealdb::sql::Thing> = (offset..end)
+                .map(|seq| {
+                    surrealdb::sql::Thing::from(("rule_check_findings", finding_key(&run.run_id, seq as i64).as_str()))
+                })
+                .collect();
+            let mut response = self
+                .conn()
+                .await?
+                .query("SELECT * OMIT id FROM $ids;")
+                .bind(("ids", ids))
+                .await
+                .context("read findings by sequence")?
+                .check()?;
+            items = response.take(0)?;
+            items.sort_unstable_by_key(|row| row.seq);
+            anyhow::ensure!(
+                items.len() == end - offset
+                    && items
+                        .iter()
+                        .enumerate()
+                        .all(|(i, row)| row.run_id == run.run_id && row.seq == (offset + i) as i64),
+                "校验明细缺失或序号不连续"
+            );
+        }
+        Ok(FindingPage {
+            run_id: run.run_id.clone(),
+            total,
+            limit,
+            offset,
+            items,
+        })
     }
 
     pub async fn get_finding_by_seq(&self, run_id: &str, seq: i64) -> Result<Option<CheckRunFinding>> {
         let db = self.conn().await?;
         let sql = format!(
             "SELECT {FINDING_PROJECTION} FROM rule_check_findings \
-             WHERE run_id = $run_id AND seq = $seq LIMIT 1;"
+             WHERE run_id = $run_id AND seq = $seq LIMIT 2;"
         );
         let mut resp = db
             .query(sql)
@@ -835,6 +1062,7 @@ impl RuleCheckStore {
             .await
             .context("select single rule_check_finding")?.check().context("check select single rule_check_finding")?;
         let rows: Vec<CheckRunFinding> = resp.take(0).context("decode CheckRunFinding")?;
+        anyhow::ensure!(rows.len() <= 1, "历史批次中存在重复的明细序号");
         Ok(rows.into_iter().next())
     }
 
@@ -916,6 +1144,13 @@ impl RuleCheckStore {
         let db = self.conn().await?;
         let limit = filter.normalized_limit();
         let mut clauses = vec!["run_id = $run_id"];
+        if let Some(kind) = &filter.kind {
+            clauses.push(if kind == "violation" {
+                "(kind = $kind OR kind = NONE)"
+            } else {
+                "kind = $kind"
+            });
+        }
         if filter.engine.is_some() {
             clauses.push("engine = $engine");
         }
@@ -1011,6 +1246,7 @@ mod tests {
 
     fn sample_run(run_id: &str, created_at: &str, status: CheckRunStatus) -> CheckRunRecord {
         CheckRunRecord {
+            bran_refno: None, attr_refnos: None,
             run_id: run_id.to_string(),
             project: "AMS".to_string(),
             mdb: "/ALL".to_string(),
@@ -1048,6 +1284,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_run_pages_roundtrip_coverage_and_isolate_other_projects() {
+        let store = fresh_mem_store("coverage").await;
+        let mut run = sample_run("rc-current", "2026-12-04T08:00:00Z", CheckRunStatus::Completed);
+        run.summary.details_complete = true;
+        run.summary.rule_results.push(crate::coverage::RuleReport {
+            engine: "bran".into(),
+            rule_id: "hyd-007".into(),
+            assessment: crate::coverage::Assessment::new(crate::coverage::Coverage::checked("bran", 10), "test", 0, 0),
+            ..Default::default()
+        });
+        store.create_run(&run).await.unwrap();
+        store
+            .create_run(&CheckRunRecord {
+                project: "Other".into(),
+                run_id: "rc-foreign".into(),
+                ..run.clone()
+            })
+            .await
+            .unwrap();
+        let page = store
+            .list_scoped_runs(Some(("AMS", "/ALL", "1516")), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].run_id, run.run_id);
+        assert_eq!(page.items[0].summary, run.summary);
+        let mut legacy = serde_json::to_value(&run).unwrap();
+        legacy["summary"] = serde_json::json!({"total_findings":0,"rules_run":1});
+        let old: CheckRunRecord = serde_json::from_value(legacy).unwrap();
+        assert!(!old.summary.details_complete);
+        assert_ne!(old.summary.verdict, crate::coverage::Verdict::Passed);
+    }
+
+    #[tokio::test]
     async fn schema_applies_idempotently_and_enforces_unique_run_id() {
         let store = fresh_mem_store("schema_unique").await;
         store.apply_schema().await.expect("idempotent schema re-apply");
@@ -1057,14 +1327,12 @@ mod tests {
         assert!(dup.is_err(), "UNIQUE index idx_rule_check_runs_run_id must reject duplicate run_id");
     }
 
-    #[tokio::test]
-    async fn findings_batch_insert_filtered_pagination_and_total_count_work_on_surreal_2_1_4() {
-        let store = fresh_mem_store("findings_page").await;
-        let run = sample_run("rc-page", "2026-12-04T08:01:00Z", CheckRunStatus::Running);
-        store.create_run(&run).await.unwrap();
-        let findings: Vec<CheckRunFinding> = (0..7)
+    fn sample_findings(run_id: &str, n: i64) -> Vec<CheckRunFinding> {
+        (0..n)
             .map(|i| CheckRunFinding {
-                run_id: "rc-page".to_string(),
+                exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
+                kind: "violation".into(), effective_requirement: String::new(), reason: None,
+                run_id: run_id.to_string(),
                 seq: i,
                 engine: if i % 2 == 0 { "spatial" } else { "bran" }.to_string(),
                 rule_id: if i % 2 == 0 { "layout-001" } else { "hyd-007" }.to_string(),
@@ -1096,8 +1364,150 @@ mod tests {
                     None
                 },
             })
-            .collect();
+            .collect()
+    }
+
+    // 本地验收使用独立命名空间和唯一数据库，不接触项目数据。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires an isolated SurrealDB RocksDB instance"]
+    async fn persistent_five_thousand_benchmark() {
+        use surrealdb::opt::auth::Root;
+        let endpoint = std::env::var("RULE_BENCH_ENDPOINT").unwrap();
+        let username = std::env::var("RULE_BENCH_USER").unwrap();
+        let password = std::env::var("RULE_BENCH_PASSWORD").unwrap();
+        let db = connect(endpoint).await.unwrap();
+        db.signin(Root {
+            username: &username,
+            password: &password,
+        })
+        .await
+        .unwrap();
+        let name = format!("bench_{}", chrono::Utc::now().timestamp_micros());
+        db.use_ns("rule_check_benchmark").use_db(&name).await.unwrap();
+        let store = RuleCheckStore::new(db);
+        store.apply_schema().await.unwrap();
+        let rows = sample_findings(&name, 5000);
+        let mut run = sample_run(&name, "2026-12-04T08:00:00Z", CheckRunStatus::Running);
+        store.create_run(&run).await.unwrap();
+        let start = std::time::Instant::now();
+        store.insert_findings_batch(&rows).await.unwrap();
+        assert_eq!(store.count_findings(&name).await.unwrap(), rows.len());
+        run.status = CheckRunStatus::Completed;
+        run.summary.total_findings = rows.len();
+        run.summary.details_complete = true;
+        run.summary.indexed_findings = true;
+        assert!(store.update_run_if_active(&run).await.unwrap());
+        let saved = start.elapsed();
+        let mut times = Vec::new();
+        for offset in (0..5000).step_by(200) {
+            let start = std::time::Instant::now();
+            let current = store.get_run(&name).await.unwrap().unwrap();
+            let page = store
+                .run_page(
+                    &current,
+                    &FindingFilter {
+                        limit: 200,
+                        offset,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            times.push(start.elapsed());
+            assert_eq!(page.items, rows[offset..offset + 200]);
+        }
+        times.sort_unstable();
+        eprintln!(
+            "5000 rows persisted and verified {saved:?}, 25 pages P95 {:?}",
+            times[23]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn five_thousand_findings_survive_paging_and_detect_partial_writes() {
+        let store = fresh_mem_store("bulk").await;
+        let mut run = sample_run("bulk", "2026-12-04T08:00:00Z", CheckRunStatus::Completed);
+        let rows = sample_findings(&run.run_id, 5000);
+        let start = std::time::Instant::now();
+        store.insert_findings_batch(&rows).await.unwrap();
+        assert_eq!(store.count_findings(&run.run_id).await.unwrap(), rows.len());
+        eprintln!("5000 stored and verified in {:?}", start.elapsed());
+        run.summary.total_findings = rows.len();
+        run.summary.details_complete = true;
+        run.summary.indexed_findings = true;
+        for offset in (0..rows.len()).step_by(200) {
+            let page = store
+                .run_page(
+                    &run,
+                    &FindingFilter {
+                        offset,
+                        limit: 200,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(page.items, rows[offset..offset + 200]);
+            assert_eq!(page.total, rows.len());
+        }
+        store.delete_findings_for_run(&run.run_id).await.unwrap();
+        assert!(store.run_page(&run, &FindingFilter::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn write_error_is_not_reported_as_a_complete_batch() {
+        let store = fresh_mem_store("aborted_batch").await;
+        let run = sample_run("abort", "2026-12-04T08:00:00Z", CheckRunStatus::Running);
+        store.create_run(&run).await.unwrap();
+        let rows = sample_findings("abort", 510);
+        store.insert_findings_batch(&rows[509..]).await.unwrap();
+        assert!(store.insert_findings_batch(&rows).await.is_err());
+        store.delete_findings_for_run("abort").await.unwrap();
+        assert_eq!(store.count_findings("abort").await.unwrap(), 0);
+        let (cancelled, changed) = store
+            .mark_cancelled_if_active("abort", "2026-12-04T08:00:01Z", "test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(changed);
+        assert!(!cancelled.summary.details_complete);
+        let mut late = run;
+        late.status = CheckRunStatus::Completed;
+        late.summary.details_complete = true;
+        assert!(!store.update_run_if_active(&late).await.unwrap());
+        assert_eq!(
+            store.get_run("abort").await.unwrap().unwrap().status,
+            CheckRunStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn findings_batch_insert_filtered_pagination_and_total_count_work_on_surreal_2_1_4() {
+        let store = fresh_mem_store("findings_page").await;
+        let run = sample_run("rc-page", "2026-12-04T08:01:00Z", CheckRunStatus::Running);
+        store.create_run(&run).await.unwrap();
+        let findings = sample_findings("rc-page", 7);
         store.insert_findings_batch(&findings).await.unwrap();
+        let mut indexed = run.clone();
+        indexed.summary.total_findings = 7;
+        indexed.summary.details_complete = true;
+        indexed.summary.indexed_findings = true;
+        let page = store
+            .run_page(
+                &indexed,
+                &FindingFilter {
+                    limit: 4,
+                    offset: 4,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items, findings[4..]);
+        assert_eq!(store.count_findings(&run.run_id).await.unwrap(), 7);
+        assert!(store.insert_findings_batch(&findings[..1]).await.is_err());
+        indexed.summary.total_findings = 8;
+        assert!(store.run_page(&indexed, &FindingFilter::default()).await.is_err());
         let p1 = store
             .query_findings(
                 "rc-page",
@@ -1199,6 +1609,8 @@ mod tests {
         assert_eq!(spatial_base_digest("layout-001", &v1), spatial_base_digest("layout-001", &v2_swapped));
         // 同规则内两条碰撞时自动加盐区分，且全部符合 v1:<24-hex>
         let rr = RuleResultJson {
+            assessment: Default::default(),
+            pending_reviews: Vec::new(),
             id: "layout-001",
             issue: 178,
             discipline: "布置",
@@ -1226,6 +1638,7 @@ mod tests {
     #[test]
     fn room_and_attr_fingerprint_tie_breakers_are_invariant_to_detail_drift() {
         let r1 = RoomRuleResultJson {
+            assessment: Default::default(),
             id: "elec-b22",
             issue: 250,
             discipline: "电气",
@@ -1261,6 +1674,7 @@ mod tests {
             ],
         };
         let r1_drifted = RoomRuleResultJson {
+            assessment: Default::default(),
             id: "elec-b22",
             issue: 250,
             discipline: "电气",
@@ -1305,6 +1719,7 @@ mod tests {
 
         // Attr elec-013 ignores target_refno and detail drift
         let attr_a = AttrRuleResultJson {
+            assessment: Default::default(),
             id: "elec-013",
             issue: 241,
             discipline: "电气",
@@ -1326,6 +1741,7 @@ mod tests {
             }],
         };
         let attr_b = AttrRuleResultJson {
+            assessment: Default::default(),
             id: "elec-013",
             issue: 241,
             discipline: "电气",

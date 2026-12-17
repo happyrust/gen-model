@@ -270,6 +270,8 @@ pub struct RoomViolationJson {
 
 #[derive(Debug, Serialize)]
 pub struct RoomRuleResultJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -879,6 +881,17 @@ pub fn evaluate_rooms(
     ids: Option<&[String]>,
     attrs: &dyn ElementAttributes,
     config: &RoomRuleConfig,
+) -> RoomRuleCheckResponse {
+    evaluate_rooms_limited(semantics, entries, ids, attrs, config, MAX_VIOLATIONS_PER_RULE)
+}
+
+pub(crate) fn evaluate_rooms_limited(
+    semantics: &RoomSemantics,
+    entries: &[RoomItem],
+    ids: Option<&[String]>,
+    attrs: &dyn ElementAttributes,
+    config: &RoomRuleConfig,
+    limit: usize,
 ) -> RoomRuleCheckResponse {
     let t0 = Instant::now();
     let (rules, unknown) = select_room_rules(ids);
@@ -1788,9 +1801,14 @@ pub fn evaluate_rooms(
         }
         violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
         let violation_total = violations.len();
-        let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-        violations.truncate(MAX_VIOLATIONS_PER_RULE);
+        let truncated = violation_total > limit;
+        violations.truncate(limit);
+        let mut coverage = crate::coverage::Coverage::checked("room", rooms_checked);
+        coverage.miss("missing_room_bounds", diagnostics.rooms_total.saturating_sub(diagnostics.rooms_with_bounds));
+        coverage.not_applicable = diagnostics.rooms_with_bounds.saturating_sub(rooms_checked);
+        if diagnostics.rooms_total == 0 { coverage.reason("room_semantics_empty", 1); }
         results.push(RoomRuleResultJson {
+            assessment: crate::coverage::Assessment::new(coverage, rule.requirement, violation_total, violations.len()),
             id: rule.id,
             issue: rule.issue,
             discipline: rule.discipline,
@@ -1829,6 +1847,15 @@ pub async fn run_with_host(
     ids: Option<Vec<String>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> anyhow::Result<RoomRuleCheckResponse> {
+    run_with_host_limited(host, ids, attrs, MAX_VIOLATIONS_PER_RULE).await
+}
+
+pub(crate) async fn run_with_host_limited(
+    host: &dyn crate::host::RuleCheckHost,
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    limit: usize,
+) -> anyhow::Result<RoomRuleCheckResponse> {
     let t0 = Instant::now();
     let semantics = room::load_with_host(host).await?;
     let (entries, tree_state, ready) = {
@@ -1856,7 +1883,7 @@ pub async fn run_with_host(
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
         append_equipment_items(&mut entries, attrs.as_ref());
-        evaluate_rooms(&semantics, &entries, ids.as_deref(), attrs.as_ref(), &config)
+        evaluate_rooms_limited(&semantics, &entries, ids.as_deref(), attrs.as_ref(), &config, limit)
     })
     .await
     .map_err(|join| anyhow::anyhow!("房间规则评测任务异常结束: {join}"))?;
@@ -1865,6 +1892,7 @@ pub async fn run_with_host(
     }
     response.tree_state = tree_state.clone();
     if !ready {
+        for row in &mut response.results { row.assessment.unavailable("tree_not_ready", row.violation_total); }
         response.warnings.push(format!("空间树未就绪（{tree_state}），房间规则结果为空"));
     }
     response.elapsed_ms = t0.elapsed().as_millis();
