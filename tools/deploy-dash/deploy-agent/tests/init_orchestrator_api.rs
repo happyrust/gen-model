@@ -192,9 +192,7 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                         }
                         let mut g = st.lock().unwrap();
-                        if !req_proj.is_empty() {
-                            g.execute_projects.push(req_proj);
-                        }
+                        g.execute_projects.push(req_proj);
                         let mut enqueued = Vec::new();
                         let mut blocked = Vec::new();
                         let warnings = g.extra_warnings.clone();
@@ -269,6 +267,7 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
 struct LocalInitTestBackend {
     backend_port: u16,
     queue_paused: bool,
+    project_name: String,
     project_dir: String,
     pending_initial_pause: std::sync::atomic::AtomicBool,
 }
@@ -308,7 +307,7 @@ impl AgentBackend for LocalInitTestBackend {
             name: "TEST".into(),
             root: "D:\\test".into(),
             project: Some(ProjectInfo {
-                name: "TestProj".into(),
+                name: self.project_name.clone(),
                 dir: self.project_dir.clone(),
                 code: "TST".into(),
                 mdb: "ALL".into(),
@@ -349,6 +348,7 @@ async fn start_test_agent_with(
     root: &PathBuf,
     backend_port: u16,
     queue_paused: bool,
+    project_name: &str,
     project_dir: &str,
     pending_initial_pause: bool,
     tuning: InitRunnerTuning,
@@ -363,6 +363,7 @@ async fn start_test_agent_with(
     let backend = LocalInitTestBackend {
         backend_port,
         queue_paused,
+        project_name: project_name.into(),
         project_dir: project_dir.to_string(),
         pending_initial_pause: std::sync::atomic::AtomicBool::new(pending_initial_pause),
     };
@@ -378,7 +379,7 @@ async fn start_test_agent_with(
 }
 
 async fn start_test_agent(root: &PathBuf, backend_port: u16, queue_paused: bool, tuning: InitRunnerTuning) -> AgentHandle {
-    start_test_agent_with(root, backend_port, queue_paused, "", false, tuning).await
+    start_test_agent_with(root, backend_port, queue_paused, "TestProj", "", false, tuning).await
 }
 
 async fn wait_job_done(addr: SocketAddr, id: u64) -> proto::JobDetail {
@@ -634,7 +635,7 @@ async fn cancel_stops_remaining_without_enqueuing_and_restores_pause() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty_blockers() {
+async fn review_regressions_project_name_initial_pause_yielded_404_skip_and_empty_blockers() {
     let root = temp_root("review-reg");
     let st = Arc::new(Mutex::new(FakeBackendState::new(false, vec![70, 7009, 7010, 7011, 7012, 7013, 7099])));
     {
@@ -701,7 +702,7 @@ async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty
         stall_threshold: Duration::from_secs(10),
         disconnect_abort: Duration::from_secs(5),
     };
-    let h = start_test_agent_with(&root, backend_port, false, "REAL_PROJECT_DIR", true, tuning).await;
+    let h = start_test_agent_with(&root, backend_port, false, "TestProj", "REAL_PROJECT_DIR", true, tuning).await;
     let addr = h.local_addr();
 
     let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[70,7009,7010,7011,7012,7013,7099]},"confirm":true}"#).await;
@@ -737,10 +738,34 @@ async fn review_regressions_project_dir_initial_pause_yielded_404_skip_and_empty
 
     {
         let g = st.lock().unwrap();
-        assert!(g.execute_projects.iter().all(|p| p == "REAL_PROJECT_DIR"), "H1: 必须使用 project.dir={:?}", g.execute_projects);
+        assert!(!g.execute_projects.is_empty());
+        assert!(g.execute_projects.iter().all(|p| p == "TestProj"), "初始化请求应使用 project.name，实际为 {:?}", g.execute_projects);
         assert_eq!(g.pause_calls, 1, "H2: 接管 pending_initial_pause 后整轮结束须暂停队列 1 次");
     }
 
+    h.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_uses_project_dir_when_project_name_is_blank() {
+    let root = temp_root("project-dir-fallback");
+    let st = Arc::new(Mutex::new(FakeBackendState::new(false, vec![7100])));
+    st.lock().unwrap().tasks.insert("task-7100".into(), VecDeque::from([json!({ "state": "succeeded" })]));
+    let backend_port = spawn_fake_backend(st.clone()).await;
+    let tuning = InitRunnerTuning {
+        poll_interval: Duration::from_millis(15),
+        stall_threshold: Duration::from_secs(10),
+        disconnect_abort: Duration::from_secs(5),
+    };
+    let h = start_test_agent_with(&root, backend_port, false, "  ", "  AMS_DIR  ", false, tuning).await;
+    let addr = h.local_addr();
+    let r = post(addr, "/v1/jobs", r#"{"kind":"init","args":{"dbnums":[7100]},"confirm":true}"#).await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let detail = wait_job_done(addr, r.json::<proto::JobAccepted>().job_id).await;
+    assert_eq!(detail.job.state, JobState::Done);
+    assert_eq!(detail.job.init.unwrap().entries[0].state, InitDbState::Succeeded);
+    assert_eq!(st.lock().unwrap().execute_projects, ["AMS_DIR"]);
     h.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
 }

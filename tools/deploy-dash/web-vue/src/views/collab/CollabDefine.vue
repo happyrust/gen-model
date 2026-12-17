@@ -4,9 +4,10 @@ import { computed } from 'vue';
 import { collabHost, collabServerNameOf, collabUsername } from '../../domain/collabPlan.js';
 import { fmtDateTime } from '../../domain/core.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
+import CollabBtn from './CollabBtn.vue';
 import CollabPill from './CollabPill.vue';
 
-const props = defineProps<{ open: CollabData }>();
+const props = defineProps<{ open: CollabData; disabled: boolean }>();
 const collab = useCollabStore();
 
 const v = computed(() => {
@@ -22,7 +23,7 @@ const v = computed(() => {
   const user = b.username || collabUsername(latest.group_id);
   return {
     rev: String(rev),
-    bad,
+    bad, incomplete: !!collab.groupIssue(open.project) || collab.statusEntries(open).some(e => !e.site?.group || e.site.parseError),
     broker: [who, host && (host + ':' + port), user].filter(Boolean).join(' · '),
     secret: collab.hasSecrets() ? '已设置，只写不回显' : '本页没有上次的密钥。轮换会重新生成，只写不回显',
     when: latest.updated_at ? (fmtDateTime(latest.updated_at) + (latest.updated_by ? (' · ' + latest.updated_by) : '')) : '—'
@@ -31,9 +32,13 @@ const v = computed(() => {
 </script>
 
 <template>
-  <div class="ct-card-head"><h3 class="ct-card-title">组定义</h3><span class="card-note">rev {{ v.rev }}</span><CollabPill :tone="v.bad ? 'warn' : 'ok'" :text="v.bad ? '不一致' : '一致'" /></div>
+  <div class="ct-card-head"><h3 class="ct-card-title">组定义</h3><span class="card-note">rev {{ v.rev }}</span><CollabPill :tone="v.bad || v.incomplete ? 'warn' : 'ok'" :text="v.bad ? '不一致' : v.incomplete ? '未核实' : '一致'" /></div>
   <div class="ct-define-row"><span>broker</span><span>{{ v.broker }}</span></div>
   <div class="ct-define-row"><span>密钥</span><span>{{ v.secret }}</span></div>
   <div class="ct-define-row"><span>最近修改</span><span>{{ v.when }}</span></div>
-  <div class="ct-define-acts"><button type="button" class="btn-sm" data-collab-act="edit">改分库 / 地址…</button><button type="button" class="btn-sm" data-collab-act="rotate">轮换密钥…</button><button type="button" class="danger btn-sm" data-collab-act="dissolve">解散组…</button></div>
+  <div class="ct-define-acts">
+    <CollabBtn act="edit" kind="btn-sm" label="改分库 / 地址…" :off="disabled" />
+    <CollabBtn act="rotate" kind="btn-sm" label="轮换密钥…" :off="disabled" />
+    <CollabBtn act="dissolve" kind="danger btn-sm" label="解散组…" :off="disabled" />
+  </div>
 </template>

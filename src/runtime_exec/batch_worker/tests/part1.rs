@@ -141,6 +141,49 @@ use crate::runtime_exec::task_end::{render_task_end_tail};
     assert!(sql.contains("WHERE (applied_sesno ?: 0) >= 26"), "前移仍受数据水位闸约束（M2）: {sql}");
 }
 
+#[tokio::test]
+async fn disabled_window_keeps_a_model_gap_but_an_executed_empty_window_can_settle() {
+    use aios_increment::reconcile::startup_model_recovery_plan;
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd};
+    use crate::runtime_exec::table_parity::fresh_mem_db;
+
+    let db = fresh_mem_db("model_stage", "window").await.unwrap();
+    for enabled in [false, true] {
+        db.query("UPSERT dbnum_watermark:8000 SET applied_sesno=727, model_sesno=726, model_generator='previous';
+                  UPSERT dbnum_write_state:8000 SET status='writing';")
+            .await.unwrap().check().unwrap();
+        let deferred = model_phase_is_deferred(enabled, true);
+        let complete = batch_round_complete(Some(727), 727, ManualUpdateStatus::Success, &[]);
+        let execution = ModelPhase::for_window(false, deferred);
+        let model = (complete && execution.awaits_durable("DESI")).then(|| {
+            model_outcome_of(&Default::default(), None, RoomGenerationStamp::Untouched)
+        });
+        let end = TaskEnd {
+            dbnum: 8000, target_sesno: 727, target_time: None, data: None,
+            model, model_base_sesno: Some(726),
+        };
+        let receipt = crate::runtime_exec::task_end::commit_task_end_on(&db, &end).await.unwrap();
+        let mut result = db.query("SELECT VALUE applied_sesno FROM dbnum_watermark:8000;
+            SELECT VALUE model_sesno FROM dbnum_watermark:8000;
+            SELECT VALUE status FROM dbnum_write_state:8000;
+            SELECT VALUE model_generator FROM dbnum_watermark:8000;")
+            .await.unwrap().check().unwrap();
+        let applied: Vec<i32> = result.take(0).unwrap();
+        let watermarks: Vec<i32> = result.take(1).unwrap();
+        let markers: Vec<String> = result.take(2).unwrap();
+        assert_eq!(applied, [727]);
+        assert_eq!(markers, ["finished"]);
+        assert_eq!(watermarks, [if enabled {727} else {726}], "deferred={deferred}");
+        assert_eq!(receipt.model_sesno, enabled.then_some(727));
+        assert_eq!(startup_model_recovery_plan(applied[0], watermarks[0])
+            .map(|plan| plan.model_start_sesno), (!enabled).then_some(726));
+        if !enabled {
+            let generator: Vec<String> = result.take(3).unwrap();
+            assert_eq!(generator, ["previous"]);
+        }
+    }
+}
+
 #[test]
 fn room_membership_off_does_not_block_desi_model_settlement() {
     assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &[]), "房间开关关闭不改变模型任务自己的完成判据");
@@ -156,7 +199,7 @@ fn room_membership_off_does_not_block_desi_model_settlement() {
 fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let tail = source
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_phase.awaits_durable(&job.db_type)")
         .expect("DESI durable barrier")
         .1
         .split_once("// 最终任务回执的双水位判决")
@@ -179,14 +222,20 @@ fn the_task_stamps_model_sesno_only_after_its_roots_are_durable() {
 }
 
 /// 从前栅栏整个躲在 `round_complete` 后面——write-behind 里判死的根没人放弃、不逐出投影、不进账本，
-/// 谓词那一半：DESI 且收尾没被初始化编排接管就等，与追平、任务状态、单元清单都无关。
+/// 运行过模型阶段的 DESI 任务即使被截窗也等，跳过与初始化自收尾均不等。
 #[test]
 fn the_durable_barrier_applies_whenever_the_model_half_ran_not_only_on_catch_up() {
-    assert!(model_half_awaits_durable(false, "DESI"));
-    assert!(model_half_awaits_durable(false, "desi"));
-    assert!(!model_half_awaits_durable(true, "DESI"), "初始化双 lane 编排自己收尾，这里不再等");
+    assert!(!ModelPhase::Skipped.awaits_durable("DESI"));
+    assert!(ModelPhase::Executed.awaits_durable("DESI"));
+    assert!(ModelPhase::Executed.awaits_durable("desi"));
+    assert!(!ModelPhase::ClosedByInitialization.awaits_durable("DESI"), "初始化双 lane 编排自己收尾，这里不再等");
+    for deferred in [true, false] {
+        let init = ModelPhase::for_window(true, deferred);
+        assert_eq!(init, ModelPhase::ClosedByInitialization);
+        assert!(!init.awaits_durable("DESI"));
+    }
     for other in ["CATA", "SYST", "DICT", "PROP", ""] {
-        assert!(!model_half_awaits_durable(false, other), "{other:?} 没有模型半边可等");
+        assert!(!ModelPhase::Executed.awaits_durable(other), "{other:?} 没有模型半边可等");
     }
 }
 
@@ -201,9 +250,9 @@ fn the_durable_barrier_is_outside_the_catch_up_gate_and_the_stamp_is_inside() {
         .split_once("// 最终任务回执的双水位判决")
         .expect("W1 marker").0;
     let (before_barrier, from_barrier) = body
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_phase.awaits_durable(&job.db_type)")
         .expect("the barrier is gated by the pure predicate");
-    assert!(before_barrier.contains("let round_complete = work_round_complete;"), "追平判据算在栅栏之前，栅栏却不拿它当条件: {before_barrier}");
+    assert!(before_barrier.contains("let round_complete = batch_round_complete("), "追平判据算在栅栏之前，栅栏却不拿它当条件: {before_barrier}");
     let (barrier, after_barrier) = from_barrier
         .split_once("if let Some(flush) = flush.as_ref().filter(|_| round_complete)")
         .expect("the stamp block is gated by round_complete");
@@ -511,18 +560,28 @@ fn stuck_hits_whose_whole_ancestor_chain_still_exists_are_out_of_scope_and_ignor
     );
 }
 
-/// 资格判定只有一处：库级目录落款与 durable 侧房间就绪承诺共用 [`whole_library_model_only`]，
+/// 目录与房间落款必须看实际执行的模型范围。
 #[test]
 fn the_whole_library_eligibility_is_decided_in_one_place() {
     let source = worker_production();
-    assert_eq!(source.matches("model_start_sesno.is_none_or").count(), 1, "「起点为 0 的 ModelOnly」这句判据只许有一处定义");
+    for (intent, floor, full) in [
+        (BatchIntent::ApplyWindow, None, false),
+        (BatchIntent::ApplyWindow, Some(0), true),
+        (BatchIntent::ApplyWindow, Some(20), false),
+        (BatchIntent::ModelOnly, None, true),
+        (BatchIntent::ModelOnly, Some(0), true),
+        (BatchIntent::ModelOnly, Some(20), false),
+        (BatchIntent::Reinitialize, Some(0), false),
+    ] {
+        assert_eq!(intent.requests_full_model(floor), full);
+    }
     for caller in ["fn task_catalogue_stamps", "fn task_room_generation_stamp"] {
         let body = source
             .split_once(caller)
             .unwrap_or_else(|| panic!("{caller} exists"))
             .1;
         let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
-        assert!(body.contains("whole_library_model_only"), "{caller} 要走同一句资格判定：{body}");
+        assert!(body.contains("ModelPhase::WholeLibrary"), "{caller} 要看实际执行范围：{body}");
     }
 }
 
@@ -552,11 +611,13 @@ fn an_abandoned_root_loses_its_stale_model_in_the_window_it_dies() {
     let end = task.find("commit_task_end_on(").expect("收尾那一笔");
     assert!(abandon < retire && retire < end);
     let guard = task[..retire]
-        .rfind("if model_half_awaits_durable(initialization_closed_task, &job.db_type) {").expect("只在模型半边跑过的任务里撤");
+        .rfind("if flush.is_some() {").expect("只在模型半边跑过的任务里撤");
     assert!(abandon < guard);
-    let helper = pin_slice(&source, "async fn retire_newly_abandoned_roots(", "\n}\n");
+    let retire = pin_slice(&source, "async fn retire_newly_abandoned_roots(", "\n}\n");
+    assert!(retire.contains("service.delete_model_subtree(root)"));
+    let helper = pin_slice(&source, "async fn retire_refused_roots<Fut>(", "\n}\n");
     let refused = helper.find("is_refused()").expect("只撤判死的");
-    let delete = helper.find("delete_model_subtree(root)").expect("「清理模型」那一条撤法");
+    let delete = helper.find("delete(root).await").expect("调用清理模型");
     let restore = helper.find("ledger::restore(dbnum, root, entry)").expect("撤完记回已放弃");
     assert!(refused < delete && delete < restore, "{helper}");
 }
@@ -672,7 +733,8 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
         warnings: Vec::new(),
         model_verdict: Some("in_sync".into()),
         model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
-        initialization_closed_task: false,
+        remainder_task_id: Some("next".into()),
+        model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
@@ -680,6 +742,7 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
     };
     let json = serde_json::to_value(receipt).expect("task receipt serializes");
     assert_eq!(json["model_verdict"], "in_sync");
+    assert_eq!(json["remainder_task_id"], "next");
     assert_eq!(json["model_caught_up_at"], "2026-09-05T17:01:43Z");
     assert!(json.get("room_calculator").is_none() && json.get("room_recompute").is_none(), "执行体内部的接力（计算器、重算请求）不进回执: {json}");
 }
@@ -739,6 +802,33 @@ fn a_window_remainder_is_a_continuation_not_a_fresh_observation() {
         (job.dbnum, job.epoch_id, job.intent, job.phase),
         "身份字段全部取自冻结批次"
     );
+
+    let host = IncrementHost::new(
+        crate::runtime_exec::increment_host::ControlPlaneConfig {
+            startup_autorun: true,
+            ..Default::default()
+        },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    );
+    let mut first = window_remainder_batch(&job, 39, 90);
+    first.epoch_id = 0;
+    let _ = host.enqueue(&first, false);
+    let running = host.freeze_next().expect("first slice");
+    host.record_batch_failure(
+        running.dbnum, 90, "still running",
+        crate::runtime_exec::increment_host::ParkCause::ModelOnly, running.phase,
+    );
+    assert!(crate::runtime_exec::manual_update::release_model_retry(&host, running.dbnum).is_none());
+    assert!(host.peek_batch_failure(running.dbnum, 90).is_some());
+    host.reset_batch_failure(running.dbnum);
+    let next = requeue_window_remainder(&host, &running, 60, 90).expect("successor");
+    assert_ne!(running.task_id, next);
+    host.finish(running.dbnum);
+    let resumed = host.freeze_next().expect("second slice");
+    assert_eq!(resumed.task_id, next);
+    assert_eq!((resumed.start_sesno, resumed.end_sesno), (61, 90));
+    host.finish(resumed.dbnum);
 }
 
 /// ① 预算必须经 `effective_window_session_budget` 流进 `execute_one_dbnum`——
@@ -803,8 +893,8 @@ fn model_stage_gate_covers_batch_and_idle_consumers() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let execute = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
     assert!(
-        execute.contains("let defer_model_phase = model_phase_is_deferred(model_incremental, applied);"),
-        "模型阶段只由开关与本 Task 的数据提交结果控制"
+        execute.contains("model_phase_is_deferred(model_incremental, applied) || truncated_rebuild"),
+        "整库重算还必须等到最后一段"
     );
     assert!(!execute.contains("job.epoch_id > 0"));
     // 「水位已推进」；模型计划不再落库（ADR-072 D5），所以也不许再说「durable 落定」
@@ -845,7 +935,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     let recovery_intent = at("aios_increment::write_state::recovery_batch_intent(marker.intent)");
     let mark = at("aios_increment::write_state::mark_writing_on(");
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
-    let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings)");
+    let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
     assert!(!body.contains("rollback_if_writing") && !body.contains("rollback_to_watermark"), "执行体不得再走按会话局部回滚: {body}");
     assert!(mark < body_call && mark < model_only, "标记必须早于任何执行体（第一笔写库）: {body}");
@@ -1268,7 +1358,7 @@ fn run_one_batch_books_data_failures_through_the_booking_verdict() {
     let verdict = pin_slice(&body, "let booking = data_failure_booking(", "match booking {");
     assert!(
         verdict.contains("booking == DataFailureBooking::Untouched")
-            && verdict.contains("&& whole_library_model_only(&job))")
+            && verdict.contains("job.intent == BatchIntent::ModelOnly && job.requests_full_model()")
             && verdict.contains(".note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure)")
             && verdict.contains(
                 "let (booking, park_cause) = capped_booking(booking, job.intent, whole_library_run.as_ref());"

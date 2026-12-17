@@ -891,9 +891,9 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
     );
     // 规划失败的早退（模型半边没跑）仍是 `None`；跑完的那一份回执必须接住上面那句的结果。
     assert_eq!(model_only.matches("room_recompute: None").count(), 1, "只有规划失败的早退才硬编码不重算: {model_only}");
-    assert!(model_only.contains("whole_library_model_only(job)"), "整库重排（起点 0）每一根都刚算过，不再空转一遍: {model_only}");
+    assert!(model_only.contains("job.requests_full_model()"), "整库重排（起点 0）每一根都刚算过，不再空转一遍: {model_only}");
     let tail = worker
-        .split_once("let flush = if model_half_awaits_durable(initialization_closed_task, &job.db_type)")
+        .split_once("let flush = if result.model_phase.awaits_durable(&job.db_type)")
         .expect("DESI durable 栅栏")
         .1
         .split_once("registry.set_stage(&job.task_id, \"task_end\")")
@@ -1580,7 +1580,7 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
     );
     let adapter = function_body(
         include_str!("../edge_recompute.rs"),
-        "pub async fn recompute_dbnum_room_edges(",
+        "pub(crate) async fn recompute_room_roots(",
     );
     assert!(
         adapter
@@ -1664,10 +1664,12 @@ fn the_library_recompute_reads_back_the_durable_geometry_of_roots_outside_the_pr
         .or_else(|| body.find("\n}\n"))
         .expect("end")];
     assert!(body.contains("library_roots: Option<&[RefNo]>"), "点名的根清单进签名: {body}");
-    assert!(body.contains("!projected_set.contains(&packed_refno(*root))"), "投影里有回执的根不回读: {body}");
+    assert!(body.contains("store.receipted_roots(") && body.contains("recompute_room_roots("));
+    let body = function_body(adapter, "pub(crate) async fn recompute_room_roots(");
+    let snapshot = body.find("store.root_snapshot(scope, root)").expect("逐根同时读取回执与几何");
     let read = body.find("record_reader::durable_records_of_root(").expect("回读库上几何");
     let fold = body.find("model::durable_room_inputs(&rows)").expect("折成房间判定的输入");
-    assert!(read < fold, "先读库、再折形状: {body}");
+    assert!(snapshot < read && read < fold, "逐根检查快照，缺失时回读库再折形状: {body}");
     assert_eq!(body.matches("rooms.calculate_for_root(").count(), 1, "两种来源走同一个判定入口（共用的那一段）: {body}");
     assert_eq!(body.matches("rooms.render_root_room_edges(").count(), 1, "两种来源走同一套渲染: {body}");
 }

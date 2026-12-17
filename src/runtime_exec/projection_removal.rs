@@ -2,7 +2,7 @@
 //! 「只写内存」与读透删请求的子树、墓碑进 spool 或不留；摄入形态按覆盖请求的生成根整根删、墓碑
 //! 直接写库。整库清理（`fast_delete`）的投影那一半走 [`clear_dbnum`]。
 //! [`remove_subtree`] 的锁序在这里定死：先对覆盖范围的生成根逐个 try-lock（排序去重；被占回「正在后台
-//! 生成」、一行不删），再按库号升序拿生成锁，拿齐之后才结算受影响的根、落墓碑、发删除。根锁必须
+//! 生成」、一行不删），再按库号升序拿生成锁、发布独占锁，拿齐之后才结算受影响的根、落墓碑、发删除。
 //! [`clear_dbnum`] 不拿锁：整库清理各入口的锁序与「收键 → 删库行 → 删几何」都在 `fast_delete` 里。
 
 use aios_core::RefnoEnum;
@@ -81,13 +81,19 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     dbnums.dedup();
     let mut generation_guards = Vec::with_capacity(dbnums.len());
     let generation_probe = crate::bench_probe::stage("remove.db_generation_lock");
-    for dbnum in dbnums {
+    for &dbnum in &dbnums {
         generation_guards
             .push(crate::model::service::lock_db_generation(dbnum).await);
     }
     drop(generation_probe);
 
     let store = ModelMemoryStore::global();
+    // 旧写先落完再删；排在墓碑后面的写入只能读到退役后的投影。
+    // write-behind 不拿根锁和生成锁，空间串行锁在发布锁之后拿。
+    let mut publication_guards = Vec::with_capacity(dbnums.len());
+    for dbnum in dbnums {
+        publication_guards.push(store.publication_lock(dbnum).write_owned().await);
+    }
     let scope = ProjectionScope::Current;
     let closure_probe = crate::bench_probe::stage("remove.subtree_closure");
     let closure = store.subtree_closure(scope, &nodes);
@@ -691,6 +697,27 @@ fn spool_dbnum_tombstones(store: &ModelMemoryStore, dbnum: u32) -> anyhow::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subtree_retirement_waits_for_ongoing_publication() {
+        let root = RefNo::new(24380, 981321);
+        let store = ModelMemoryStore::global();
+        let lock = store.publication_lock(root.dbno());
+        let writer = lock.read().await;
+        let removal = remove_subtree(RemovalRequest {
+            subtrees: vec![crate::model_domain::generation_root::refno_from_e3d(root)],
+            lock_roots: vec![],
+            tombstone: TombstoneSink::None,
+        });
+        tokio::pin!(removal);
+        assert!(futures::poll!(&mut removal).is_pending());
+        // 独占请求已入队，同库后来的发布也要等退役完成。
+        assert!(lock.try_read().is_err());
+        drop(writer);
+        let removed = removal.await.unwrap();
+        assert_eq!(removed.report.removed_records, 0);
+        assert!(lock.try_read().is_ok());
+    }
 
     async fn mem_db() -> surrealdb::Surreal<surrealdb::engine::any::Any> {
         let db = surrealdb::engine::any::connect("mem://")

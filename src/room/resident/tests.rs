@@ -186,6 +186,89 @@ fn box_mesh() -> PlantMesh {
 }
 
 #[test]
+fn range_queries_only_use_warm_panels_and_honor_registration_selection_and_shared_panels() {
+    use crate::spatial::query::{Center, CenterSource, RawSpatialQuery, SpatialQueryParams};
+    use crate::spatial::room_range::{Coverage, intersecting_rooms};
+    use std::collections::HashSet;
+    let model = model_of(
+        vec![
+            group(5, "/1RX-RM03-R301", &[7, 8]),
+            group(6, "/1RX-RM03-R302", &[7]),
+            group(9, "/1RX-RM03-R303", &[10]),
+        ],
+        vec![
+            inst(7, "box", 20.0, (20.0, 21.0)),
+            inst(7, "box", 60.0, (60.0, 61.0)),
+            inst(10, "box", 90.0, (90.01, 91.0)),
+        ],
+        Arc::default(),
+    );
+    let query = |point: f32, rooms: Option<&str>| {
+        let params = SpatialQueryParams::parse(&RawSpatialQuery {
+            x: Some("0".into()),
+            y: Some("0".into()),
+            z: Some("0".into()),
+            radius: Some("1".into()),
+            rooms: rooms.map(str::to_string),
+            ..Default::default()
+        })
+        .unwrap();
+        let center = Center {
+            point: Point::new(point, point, point),
+            source: CenterSource::Position,
+            target_box: None,
+            leaf_boxes: Vec::new(),
+            subtree: Default::default(),
+            centerline: None,
+        };
+        intersecting_rooms(Some(&model), &center, &params)
+    };
+    let cold = query(60.5, None);
+    assert_eq!(cold.coverage, Coverage::Partial);
+    assert!(cold.rooms.is_empty());
+    assert_eq!(model.meshes.len(), 0);
+    let dir = tempfile::tempdir().unwrap();
+    box_mesh()
+        .ser_to_file(&dir.path().join("box.mesh"))
+        .unwrap();
+    for panel in [7, 10] {
+        model.panel_tri_meshes(r(panel), dir.path()).unwrap();
+    }
+    drop(dir);
+    let both = query(60.5, None);
+    assert_eq!(
+        both.rooms,
+        HashSet::from([r(5).refno().to_string(), r(6).refno().to_string()])
+    );
+    assert_eq!(
+        both.coverage,
+        Coverage::Complete,
+        "已经确定相交的房间无需额外检查缺失的面板"
+    );
+    let gap = query(41.0, None);
+    assert!(gap.rooms.is_empty(), "两个面板实例之间的空隙不能当成房间");
+    assert_eq!(
+        gap.coverage,
+        Coverage::Partial,
+        "另一块缺失面板仍可能覆盖这个位置"
+    );
+    let one = query(20.0, Some("24384_6"));
+    assert_eq!(one.rooms, HashSet::from([r(6).refno().to_string()]));
+    assert_eq!(one.coverage, Coverage::Complete);
+    let outside = query(20.0, Some("24384_9"));
+    assert!(outside.rooms.is_empty());
+    assert_eq!(outside.coverage, Coverage::Complete);
+    let near = query(89.425, Some("24384_9"));
+    assert_eq!(near.rooms, HashSet::from([r(9).refno().to_string()]));
+    let far = query(89.4, Some("24384_9"));
+    assert!(
+        far.rooms.is_empty(),
+        "粗筛余量不应令实际距离超过请求半径的房间命中"
+    );
+    assert_eq!(model.meshes.len(), 3);
+}
+
+#[test]
 fn tri_meshes_are_shared_across_generations_by_geo_hash_and_world_matrix() {
     let dir = tempfile::tempdir().unwrap();
     box_mesh().ser_to_file(&dir.path().join("box.mesh")).unwrap();

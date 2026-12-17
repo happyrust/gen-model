@@ -2573,14 +2573,14 @@ mod tests {
         assert!(agent.seen().iter().filter(|s| s.route() == "/v1/status").all(|s| s.query("summary") == Some("1")), "后台只问摘要");
     }
 
-    /// 主机写成 127.0.0.2（也是本机回环，不出网卡）：走的是 `http::request_to`，不再只认 127.0.0.1；`http://` 前缀去掉。
+    /// 用另一个回环主机名走 `http::request_to`，同时检查会去掉协议前缀。
     #[test]
     fn other_loopback_hosts_work() {
-        let agent = FakeAgent::start_on("127.0.0.2", steady(sample_status(5)));
-        let (mut c, rx) = start(AgentClientOptions::new("服务器乙", "http://127.0.0.2/", agent.port, Token::new(TEST_TOKEN)));
+        let agent = FakeAgent::start_on(&crate::http::TEST_BIND.to_string(), steady(sample_status(5)));
+        let (mut c, rx) = start(AgentClientOptions::new("服务器乙", format!("http://{}/", crate::http::TEST_HOST), agent.port, Token::new(TEST_TOKEN)));
         let evs = collect(&rx, 5.0, |e| matches!(e, UiEvent::Snapshot(_)));
         c.shutdown(true);
-        assert!(matches!(evs.last(), Some(UiEvent::Snapshot(s)) if s.services.len() == 4), "127.0.0.2 上的代理连得上");
+        assert!(matches!(evs.last(), Some(UiEvent::Snapshot(s)) if s.services.len() == 4), "指定回环主机上的代理连得上");
         assert!(notices(&evs).contains(&(NoticeKind::Info, "已连上 服务器乙".to_string())));
     }
 

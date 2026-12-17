@@ -1290,6 +1290,7 @@ mod win {
 
 #[cfg(not(windows))]
 mod win {
+    #[cfg(not(target_os = "macos"))]
     use std::collections::HashSet;
 
     pub struct ProcInfo {
@@ -1340,6 +1341,15 @@ mod win {
         ok
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn listener_on(port: u16) -> Option<crate::proto::PortOwner> {
+        if port == 0 {
+            return None;
+        }
+        crate::sys::macos::tcp_listeners(Some(port)).remove(&port)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn listener_on(port: u16) -> Option<crate::proto::PortOwner> {
         if port == 0 {
             return None;

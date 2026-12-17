@@ -899,12 +899,90 @@ pub async fn dbnum_prune_above_preview(
 
 /// GET /api/v1/queue — 队列快照：`{ paused, rows }`（rollout 服务端第 6 项）。
 /// 行按队列序（运行中在前），字段与任务行经 task_id 对得上；`paused` 是界面上
-pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Default, Deserialize)]
+pub(crate) struct QueueQuery {
+    #[serde(default)]
+    pub compact: bool,
+}
+
+fn age_ms(now: i64, timestamp: &Value) -> Option<i64> {
+    let then = chrono::DateTime::parse_from_rfc3339(timestamp.as_str()?).ok()?;
+    Some(now.saturating_sub(then.timestamp_millis()).max(0))
+}
+
+/// 只解释当前快照，不把等待独占执行、暂停和前置条件未满足算成 worker 停滞。
+fn queue_wait_summary(
+    rows: &mut [Value],
+    paused: bool,
+    data_enabled: bool,
+    model_enabled: bool,
+    now: i64,
+) -> Value {
+    let running = rows.iter().find(|r| r["state"] == "running")
+        .and_then(|r| r["task_id"].as_str()).map(str::to_owned);
+    let mut oldest = None;
+    let mut queued = 0;
+    let mut waiting_for_worker = 0;
+    for row in rows {
+        if row["state"] == "running" {
+            if let Some(ms) = age_ms(now, &row["stage_last_progress_at"]) {
+                row["stage_idle_ms"] = ms.into();
+            }
+            continue;
+        }
+        if row["state"] == "held" {
+            row["wait_reason"] = "held".into();
+            continue;
+        }
+        queued += 1;
+        if let Some(ms) = age_ms(now, &row["created_at"]) {
+            row["queued_ms"] = ms.into();
+            oldest = Some(ms.max(oldest.unwrap_or(0)));
+        }
+        let reason = if !data_enabled {
+            "data_disabled"
+        } else if !model_enabled && row["intent"] == "model_only" {
+            "model_disabled"
+        } else if paused && row.get("pause_release").is_none() {
+            "paused"
+        } else if row.get("waiting_on_link").is_some() {
+            "link"
+        } else if let Some(gate) = row["waiting_on_gate"].as_str() {
+            gate
+        } else if row["blocked_by_phase"].is_string() {
+            "phase"
+        } else if running.is_some() {
+            waiting_for_worker += 1;
+            "running_batch"
+        } else {
+            "queued"
+        };
+        let reason = Value::from(reason);
+        row["wait_reason"] = reason;
+    }
+    json!({
+        "queued": queued,
+        "oldest_queued_ms": oldest,
+        "running_task_id": running,
+        "waiting_for_worker": waiting_for_worker,
+    })
+}
+
+pub async fn queue_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<QueueQuery>,
+) -> Json<serde_json::Value> {
     let initialization = state.increment.initialization_snapshot();
-    Json(json!({
-        "paused": state.increment.is_paused(),
-        // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
-        "rows": state.increment.panel_rows(),
+    let paused = state.increment.is_paused();
+    let (mut rows, dependencies) = state.increment.panel_snapshot(query.compact);
+    let wait = queue_wait_summary(
+        &mut rows, paused, aios_database::options::data_incremental(),
+        aios_database::options::model_incremental(), chrono::Utc::now().timestamp_millis(),
+    );
+    let mut snapshot = json!({
+        "paused": paused,
+        "wait": wait,
+        "update_work": state.update_work.snapshot(),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
@@ -912,7 +990,33 @@ pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::V
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
         "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::queue_block(&state.increment),
-    }))
+    });
+    snapshot["rows"] = Value::Array(rows);
+    if query.compact {
+        snapshot["waiting_on_by_phase"] = json!(dependencies);
+    }
+    Json(snapshot)
+}
+
+#[test]
+fn queue_waits_explain_an_exclusive_batch_without_calling_it_stalled() {
+    let mut rows = [
+        json!({"state": "running", "task_id": "long", "stage_last_progress_at": "1970-01-01T00:01:30Z"}),
+        json!({"state": "queued", "created_at": "1970-01-01T00:00:01Z"}),
+        json!({"state": "queued", "waiting_on_gate": "room_resident", "blocked_by_phase": "design"}),
+        json!({"state": "queued", "blocked_by_phase": "meta"}),
+        json!({"state": "held", "created_at": "1970-01-01T00:00:00Z"}),
+    ];
+    let summary = queue_wait_summary(&mut rows, false, true, true, 120_000);
+    assert_eq!(summary["running_task_id"], "long");
+    assert_eq!(summary["waiting_for_worker"], 1);
+    assert_eq!(summary["oldest_queued_ms"], 119_000);
+    assert_eq!(summary["queued"], 3);
+    assert_eq!(rows[0]["stage_idle_ms"], 30_000);
+    assert_eq!(rows[1]["wait_reason"], "running_batch");
+    assert_eq!(rows[2]["wait_reason"], "room_resident");
+    assert_eq!(rows[3]["wait_reason"], "phase");
+    assert_eq!(rows[4]["wait_reason"], "held");
 }
 
 /// POST /api/v1/queue/pause — 暂停出队（ADR-011 §9）。

@@ -269,12 +269,13 @@ pub(crate) struct WatchSweepGate {
     pub(crate) last_run: Option<Instant>,
 }
 
-/// 回调攒给事件循环的东西：变化过的候选路径与监控器自身报的错，**只用于日志**。
+/// 回调向事件循环报告快道候选路径，超过上限则由下一轮整扫覆盖。
 /// 为什么不在回调里直接 `println!`：回调是在 notify 的两把锁内同步执行的，而
 /// `println!` 要拿 stdout 锁——输出被重定向到一个没人读的管道时它会阻塞，于是又凑
 /// 出与旧 `block_on(send)` 同一类的死锁。这里换成一段没有任何 I/O 的短临界区。
 #[derive(Debug, Default)]
 pub(crate) struct WatchPendingNotes {
+    pub(crate) overflowed: bool,
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) errors: Vec<String>,
 }
@@ -285,7 +286,11 @@ impl WatchPendingNotes {
 
     pub(crate) fn note_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         for path in paths {
-            if self.paths.len() >= Self::MAX_PATHS {
+            if self.overflowed {
+                break;
+            }
+            if self.paths.len() >= Self::MAX_PATHS && !self.paths.contains(path) {
+                self.overflowed = true;
                 break;
             }
             self.paths.insert(path.clone());

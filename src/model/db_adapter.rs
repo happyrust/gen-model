@@ -217,6 +217,7 @@ pub async fn persist_root_on(
     store: &ModelMemoryStore,
     root: RefNo,
 ) -> anyhow::Result<PersistedRows> {
+    let _publication = store.publication_lock(root.dbno()).read_owned().await;
     persist_root_impl(target, store, root).await
 }
 
@@ -345,7 +346,7 @@ pub(crate) fn pack_publication_transactions(
     }
     // 每笔发布都可能写 `room_relate`（落库带本根房间边、成员边重算），房间归属版本号逐笔都带。
     for statements in &mut transactions {
-        statements.push_str(&crate::store_ops::member_epoch::render_room_member_epoch_bump());
+        statements.push_str(&crate::spatial::member_epoch::render_room_member_epoch_bump());
         statements.push('\n');
     }
     transactions
@@ -716,6 +717,8 @@ pub(crate) async fn persist_roots_batched_unacked(
     roots: &[RefNo],
     rooms: Option<&crate::room::model::MemoryRoomCalculator>,
 ) -> anyhow::Result<BatchedPersist> {
+    // 后台任务可能早已出队，必须在这把锁内重新取投影，直至最后一笔写入完成。
+    let _publication = store.publication_lock(dbnum).read_owned().await;
     persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await
 }
 

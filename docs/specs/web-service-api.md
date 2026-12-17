@@ -16,7 +16,7 @@
 > **修订注记（2026-07-27，ADR-011 合流落地）**：手动与自动已合流到一条数据批次队列，
 > 本文以下与实现不符的点以 ADR-011 与 `plant-ui/docs/plans/task-queue-rollout.md`
 > 第九节为准，全文修订随服务端 5–9 项（暂停端点 / health / dbnums 扩展）一并做：
-> ① `/update/execute` 不再 409/422，一律 202 返回入队回执
+> ① `/update/execute` 受理成功返回 202，过载重试见 §4.3。入队回执为
 > `{scanned, enqueued:[{task_id,dbnum,position,…}], merged, already_covered, blocked, up_to_date, warnings}`；
 > ② `TaskState` 新增 `queued`，kind 由 `manual_update` 改为 `data_batch` / `room_recalc`（`room_recalc` 其后已退役，ADR-073 D1，见 §6），
 > `TaskEntry` 增加 `dbnum / db_type / start_sesno / end_sesno / started_at / units_done / total_units`；
@@ -73,6 +73,7 @@
 | 409 | `ref0_affiliation_conflict` | 同一 Ref0 同时归属多个 dbnum；需修正项目文件 |
 | 503 | `ref0_affiliation_unavailable` | 合法 Ref0 当前无法解析到所属 dbnum；模型任务保留待重试 |
 | 503 | `model_dependency_unavailable` | 数据库查询、项目文件读取或 locator 临时不可用；可重试 |
+| 503 | `update_scans_busy` | 8 个不同的更新范围已占满扫描名额，或扫描意外中断。按 `Retry-After: 2` 重试，见 §4.3 |
 | 503 | `dependency_db_initializing` | 依赖库（典型是 CATA）还在入库：队列里有它的行，或数据面尚未收敛。`detail { dbnum, ingest }`，带 `Retry-After: 2` |
 | 503 | `dependency_db_unreadable` | 依赖库的文件开不开 / 读不动（占用、损坏、权限）。`detail { dbnum }`，带 `Retry-After: 2` |
 | 422 | `dependency_file_missing` | 数据面已收敛、队列里也没有它：这个 dbnum 在项目里就是没有文件。**重试无用**，去 MDB 补这个库或修路径。`detail { dbnum, ingest }` |
@@ -90,7 +91,7 @@
   就是承诺一个并不存在的重试时刻。
 
 > 旧的通用 409 `conflict` 与「`sync_live=true` 拒手动」的 422 随 ADR-011 §12 退役：数据批次
-> 由派发器统一出队（默认单 worker 串行，ADR-011 2026-08-09 修订），执行请求一律 202 入队
+> 由派发器统一出队（默认单 worker 串行，ADR-011 2026-08-09 修订），受理成功返回 202，扫描范围超限时返回 503
 > （见 §4.3）。`model/generate`（旧名 `model/ensure`，§4.5）的
 > 422 `container` / `precondition` 以及归属不变量被破坏时的
 > `409 ref0_affiliation_conflict` 不受影响。
@@ -377,6 +378,12 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   失败，不伪造空窗口。
 
 ### 4.3 `POST /api/v1/update/execute` — 扫描 + 入队（ADR-011 合流后）
+- 每个服务实例按 `dbnums` 去重排序后的集合、监听范围、调试范围及 `allow_degraded_rooms` 合并请求。省略 `dbnums` 与显式空数组分开处理。项目、MDB 和命名空间在合并前校验。
+- 每个范围最多同时有一轮扫描和一轮待复扫。扫描已开始时到达的请求等待下一轮，以覆盖请求前的保存。同轮客户端收到相同回执，不能把多份回执里的 `enqueued` 数量相加。断开连接不取消已受理的工作。
+- 最多同时处理 8 个不同范围。满载时同范围仍可合并，新范围收到 `503 update_scans_busy` 和 `Retry-After: 2`。扫描异常中断也返回该错误，重试前可查队列及任务号。
+- `202` 表示已受理。摄入模式的目录核对与生成器核对、读透模式的模型和缓存刷新分别合并并在后台执行。`GET /health` 与 `GET /queue` 的 `update_work` 均给出 `scans`、`catalogue`、`generator` 和 `read_through` 四组计数。`active_scopes` 为占用的范围数，`pending_rounds` 为待启动轮数，`oldest_ms` 为最长活动轮年龄。`started`、`completed`、`merged`、`rejected`、`failed` 为进程内累计值，`failed` 统计异常退出。业务核对结果另见 `catalogue_reconcile` 和 `generator_reconcile`。
+- 空扫描及局部扫描保留当前轮次，已追平的库只放行模型重试，保留在跑批次的失败记录。人工数据重试必须实际排上后继，才解除该库的失败阻断。
+
 - 映射：`AiosDBManager::enqueue_manual_update(project, mdb, dbnums)`；执行由进程内唯一的数据批次
   派发器从队列取走并派给 worker（`batch_worker`，至多 `data_batch_workers` 个在飞、默认 1
   ——ADR-011 2026-08-09 修订；与 `async_watch` 自动发现共用同一条队列与冻结语义）。
@@ -412,11 +419,11 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   （`enqueued`、`merged`、`already_covered` 都空）时不说。
 - **人工执行是通用的「再试一次」（2026-11-12，用户定）**：数据已是最新的库（算在 `up_to_date` 里）若模型侧欠着重试——
   停在失败账上（§4.8.1，多半是 `model_only` / `whole_library_retry_limit`）、整库重排的次数在数、或有失败的根还在退避期——
-  本次执行把这三样清掉，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
+  该库没有在跑批次且没有数据失败账时，本次执行清除以上模型重试限制，并当场按稳态补偿的同一判据把它的模型补算重新排队，不等下一拍周期对账（默认 300 s）。
   清的只是**重试资格**：不碰数据、不碰模型，已放弃（判死）的根不动，没被勾选的库（`unselected`）不清。
   此前「已是最新」在清账之前就早退，模型侧停下来的库人工执行解不开，只能整库重排、保存新会话或重启。
   - 回执 `model_retry_released[]` 逐库列出清了什么：`{ dbnum, cause, streak, parked, whole_library_failed_runs, backoff_cleared_roots }`
-    ——`cause` 是清掉的失败账的原因（`data_batch` / `model_only` / `whole_library_retry_limit`；`null` = 这个库没停，清的只是次数或退避），
+    ——`cause` 是清掉的失败账的原因（`model_only` / `whole_library_retry_limit`；`null` = 这个库没停，清的只是次数或退避），
     `streak` / `parked` 是清账前 `/health.batch_failures.<dbnum>` 的那两格，`whole_library_failed_runs` 是清账前
     `/health.whole_library_retries.<dbnum>.failed_runs`，`backoff_cleared_roots` 是清掉退避、这就可以重算的失败根数（连败数不动：
     再败，退避接着上一档翻倍，同错连败照样数到判死线）。没有这种库时为 `[]`，行为与此前完全一致。
@@ -447,11 +454,13 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   202 回执、排队中合并、运行中冻结全部照旧——过滤只决定谁入队。
 - 每个数据批次是一条 `kind = "data_batch"` 的任务：`queued -> running -> succeeded|partial|failed`；
   进度经 WebSocket 推送（第 5 节），终态 result 为 `{ project, status, batch: DataBatchResult,
-  units: [ModelUnitResult], warnings, model_verdict?, model_caught_up_at? }`（一行任务一个批次，
+  units: [ModelUnitResult], warnings, model_verdict?, model_caught_up_at?, remainder_task_id? }`（一行任务一个批次，
   「一次运行」的复数形态随 ADR-011 退役）。双水位字段在任务收尾那一笔之后读取（ADR-072 D4
   之前是「模型与文件轮次发布之后」——文件轮次退役了）；`model_caught_up_at` 只在
   `model_verdict = in_sync` 时出现，取自水位行的 `model_settled_at`。回执里文件轮次 /
   pending / drain / publish 那一族格随 ADR-072 一并消失，逐条见 §4.7.1。
+- 被冻结任务吸收的排队行以 `result.status = absorbed_by_running` 结束。沿 `result.absorbed_by_task_id` 查询执行结果。预算拆窗时，`detail.frozen_target_sesno` 保留冻结时的目标，已应用的 `end_sesno` 和 `result.batch.end_sesno` 记录本段实际提交的右端。沿 `result.remainder_task_id` 跟踪余量，承接失败会出现在承接任务上。未确认余量受理时当前任务返回部分成功或失败并附告警。
+
 - **已退役（ADR-072 D5）**：pending 表退役后不再创建 `model_drain` 新行，常量仅供兼容既有事件 / 测试（`src/data_interface/task_registry.rs:20-21`）；
   模型随数据任务同步生成（§4.7.1）。以下原描述仅供追溯——模型持久工作由正式消费者 `kind = "model_drain"`（已退役）分页认领（每页至多 16 根）。状态为
   `running -> succeeded|partial|failed|yielded`；`yielded` 表示初始化门或数据优先级要求让位，
@@ -473,6 +482,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   在同库下一条数据批次排进来 / 扩窗到盖住它的 `end_sesno` 时，两行互指：失败行 `"superseded_by": "<task_id>"`，后继行
   `"supersedes": ["<task_id>", ...]`。只在服务端自己排出后继时写，不按时间猜；一条失败批次只被认领一次；
   `partial`（数据已应用、单元失败）不进链。两格缺席不序列化，老客户端不认也不坏。
+  失败行可能先于后继入队落盘。重启或注册表淘汰后，列表和详情会用归档内同项目、同库后继行的
+  `supersedes` 补回缺失的 `superseded_by`，即使后继不在当前页。后继尚未归档或已超出归档范围时，无法据此补回。
 - 单元的房间前后（2026-10-24）：`result.units[]` 每条可带 `rooms_before` / `rooms_after`，形状
   `[{"room_num":"R113","panel_refno":"24381_1204","members":2}]`——这根（根 + 子树全部构件）开工前 / **durable ACK + 房间重算之后**按
   房间 × 面板有几个构件被判在里面（读 `room_relate` 边，开工前那一份在落库事务删边之前拍；「后」那一份在任务等到 durable ACK、
@@ -762,9 +773,9 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 {"task_id":"model-rebuild-7997-...","dbnum":7997,"expected_roots":2720,"state":"new"}
 ```
 
-`state` = `new`（新排一行）或 `merged`（并进该库已排队的行，名单取并集）。相同 dbnum 已有活动重建时
-返回同一 `task_id`。任务调用权威生成根同步并把全部根投入既有模型协调器，不直调整库生成函数；
-不预删旧模型、不改变水位。重建期间同库 `/model/ensure` 返回 409。任务仅进程内有效，重启后需重新调用本端点。
+`state` = `new` 表示新任务，`merged` 表示承接到排队行或复用活动重建。数据库路径按库、源版本、目标会话和生成器区分在途重建。人工重建和生成器核对可复用同一目标。若任务被吸收或拆窗，后续相同请求会返回当前承接任务号，原回执可沿 §4.3 的任务链查询。
+`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window`，`model_start_sesno = 0` 表示整库重算。
+模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。队列仅进程内有效，重启后需重新调用本端点。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不触发任何架构升级。
@@ -1819,6 +1830,10 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
   库类型取登记行，登记表里没有这个库时只能按库号判（配了监听名单、名单外的库 400，原因原文不变）。没配监听名单时与此前逐位相同。
 
 ### 4.8 `GET /api/v1/queue`、`POST /api/v1/queue/pause`、`POST /api/v1/queue/resume`（ADR-011 §9）
+- 默认保留逐行 `waiting_on`。大队列可用 `GET /api/v1/queue?compact=true`，每个阶段只输出一次依赖数组，按 `waiting_on_by_phase[row.waiting_on_phase]` 读取。行上 `waiting_on_count` 是库数，空依赖省略。
+- `wait.queued` 统计排队行，排除挂起和运行中。`oldest_queued_ms` 取最早排队行的年龄，没有可用时间时为 `null`。`running_task_id` 指向当前执行任务，`waiting_for_worker` 统计其他门已放行但前面还有执行中批次的行数。直写阶段保持独占。
+- `queued_ms` 从 `created_at` 计算，含暂停和前置等待。`wait_reason` 可能为 `held`、`data_disabled`、`model_disabled`、`paused`、`link`、`room_resident`、`full_model`、`phase`、`running_batch` 或 `queued`。`waiting_on_gate` 标出常驻房间或全模型工作。运行行可查 `stage_started_at`、`stage_last_progress_at` 和 `stage_idle_ms`，耗时取决于阶段更新进度的频率。
+
 - `GET /queue` → `{ "paused": false, "epoch_id": 7, "blocked_by_phase": "catalogue",
   "blockers": [], "shadowed": [], "rows": [{ "task_id": "db-…", "dbnum": 7997,
   "db_type": "DESI", "phase": "design", "epoch_id": 7,
@@ -1910,8 +1925,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 
 出处：`src/data_interface/batch_worker.rs:47-51`、`:412-434`、`:548-573`；`/health` 在 `handlers.rs:1000` / `:1189` 带出。
 
-- 数据批次**不自动重试**：`DATA_BATCH_PARK_AFTER = 1`（`batch_worker.rs:51`），失败一次即 park。新会话（文件右端 `end_sesno` 前进）、
-  人工执行（`POST /api/v1/update/execute`）或重启进程（账本在进程内）才清账；清账不治病因，先修 §4.8.2 里那句 `reason`。
+- 数据批次失败一次即停跑（`DATA_BATCH_PARK_AFTER = 1`）。请先处理 §4.8.2 中 `reason` 记录的原因。更高版本到达或人工执行成功登记重试窗口后可继续。重启会清空进程内账本。
 - **停法只有这一套，进来的原因有三种**（`cause`，`batch_worker::ParkCause`）：
   - `data_batch`：数据窗口没收口；
   - `model_only`：`ModelOnly` 失败，且没有一根还会按退避重试——失败的根都已判死（同一错误连败 5 次），或败在没有逐根的账可托付的地方。
@@ -1922,12 +1936,9 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
     就停下等人。没到上限时的次数在 `/health.whole_library_retries`（下）。
   - 三种谁先到谁算。缺省上限 3 小于判死线 5，所以从没盖过水位的库上先到的是第三种；盖过水位的库重试只重算欠账的根，
     不数第三种。
-- 解除按原因给（`unblock`）。三种原因现在是同样三条路——新会话、人工执行、重启——差别只在人工那一条的措辞：
-  `data_batch` 的库还有窗口可跑，`update/execute` 清账并重跑窗口；后两种的库数据多半已经追平，`update/execute` 在「已是最新」
-  那里同样清账、清失败根的退避，并当场重排模型补算（**2026-11-12 起**，回执 `model_retry_released`，§4.3；此前它在清账之前
-  早退，这两种原因的人工那一条只有整库重排），措辞是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，
-  模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」。
-  `model/rebuild` 仍可用：它从头重算全库，排的任务不过 park 那道闸；成了账就清，不成仍停着。
+- 数据窗口失败时，选中该库调用 `POST /api/v1/update/execute`。只有实际排上后继数据窗口，才可通过人工重试解除该库阻断。空选择、仅选其他库或没有后继时，原有阻断保留。
+- 模型失败时，修复原因后选中该库执行更新。数据已追平、同库没有在跑批次且无数据失败账时，才可释放模型重试和退避。请核对 `model_retry_released` 和 `warnings`，详见 §4.3。
+- 需要重算全库模型时可调用 `POST /api/v1/dbnums/{dbnum}/model/rebuild`。排队后仍受系统库、房间、全模型及适用的失败阻断约束，受理本身不会解除这些阻断。
 - 账为空时整格为 `null`；否则按 dbnum（字符串键）一项（这里的每一项都是「已经停了」的库）：
 
 | 字段 | 类型 | 说明 |
@@ -1943,7 +1954,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 ```json
 "batch_failures": {
   "7997": { "streak": 1, "parked": true, "cause": "data_batch",
-            "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
+            "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（选中该库，排上重试窗口后清账）", "重启进程（账本在进程内）"],
             "end_sesno": 92, "reason": "读取增量数据失败: …",
             "first_at": "2026-10-27T10:15:00+08:00", "last_at": "2026-10-27T10:15:00+08:00" }
 }
@@ -2028,7 +2039,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
 | `last_reason` | string | 失败账上的那一句（同 §4.8.1 的 `reason`：只跑模型的任务有失败的根时是根摘要，其余是 `warnings.last()`）；权威那句在同 dbnum 的 `batch_failure` 记录里 |
 | `first_at` / `last_at` | string | |
 | `auto_retry` | bool | 恒 `false` |
-| `unblock` | array | 三条解法，按 `cause` 给。`data_batch`：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（显式重试，立即清零）」/「重启进程（账本在进程内）」；`model_only` 与 `whole_library_retry_limit`：人工那一条是「修好原因后 POST /api/v1/update/execute（显式重试：清账、清失败根的退避，模型补算立即重排，从头再数；不成仍会停下。要把全库从头重算一遍用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」（2026-11-12 起；此前的记录里这一条是整库重排） |
+| `unblock` | array | 三条解法，按 `cause` 给。`data_batch`：「文件长出新会话（右端 sesno 前进）」/「POST /api/v1/update/execute（选中该库，排上重试窗口后清账）」/「重启进程（账本在进程内）」；`model_only` 与 `whole_library_retry_limit`：人工那一条是「修好原因后 POST /api/v1/update/execute（选中已追平且无在跑批次或数据失败账的库，清除模型重试限制并尝试补算。整库重算用 POST /api/v1/dbnums/{dbnum}/model/rebuild）」（2026-11-12 起；此前的记录里这一条是整库重排） |
 | `unblock_note` | string | 「三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。」 |
 
 ```json
@@ -2036,7 +2047,7 @@ SYST / COMM / MISC / GLB / GLOB / DICT），名单取登记表里 Meta 类型的
     { "event": "batch_park", "at": "2026-10-27T10:15:01+08:00", "dbnum": 7997, "db_type": "DESI", "project": "HD",
       "phase": "design", "streak": 1, "max_attempts": 1, "cause": "data_batch", "end_sesno": 92, "file_path": "...",
       "last_reason": "读取增量数据失败: …", "first_at": "...", "last_at": "...", "auto_retry": false,
-      "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（显式重试，立即清零）", "重启进程（账本在进程内）"],
+      "unblock": ["文件长出新会话（右端 sesno 前进）", "POST /api/v1/update/execute（选中该库，排上重试窗口后清账）", "重启进程（账本在进程内）"],
       "unblock_note": "三条路清的是重试账不是病因；先修 batch_failure 记录里那句 reason，否则解开后仍会再 park 一次。" },
     { "event": "batch_failure", "at": "2026-10-27T10:15:00+08:00", "task_id": "db-20261027-101500-000041",
       "project": "HD", "dbnum": 7997, "db_type": "DESI", "phase": "design", "epoch_id": 7, "state": "failed",
@@ -2544,14 +2555,23 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 | `dbnums` | 逗号分隔 u32，限定库；给了它时答不出库号的条目一律剔除 |
 | `rooms` | 逗号分隔的**房间 refno**（`a/b` / `a_b`，2026-09-20）：只保留房间归属含**任一**所选房间的候选（横跨两间房的构件两边都算；材料表取的「主归属」不在这里用）。不在册的房间 → 400 `bad_request`（消息指去 `/spatial/rooms` 看清单）；房间体制此刻答不出来（本进程算不了房间 / 模型未就绪 / 非 hd·hh 构建）→ 422 `precondition`，`detail.reason = rooms_unavailable`、`detail.status` 同 §4.13.4 的 `status`。成员集怎么解见下文「房间归属」 |
 | `spec_values` | 逗号分隔的专业值整数（2026-09-20；0 = 其他）：只保留派生专业在其中的候选。专业怎么派生见下文「所属专业」 |
+| `dedup_refno` | 默认 `false`，按索引条目返回。设为 `true` 时，`nearby` 和 `nearby/refnos` 按构件计数，同一 Refno 保留满足筛选条件且距离最近的盒，再排序、分组、分页或截断。筛选选项按构件计，`candidate_count` 仍表示原始候选条数。房间树始终按构件去重 |
 | `page` / `per_page` | `page` 从 1 起；`per_page` 默认 500、夹在 `1..=1000`（超出钳位，不报错） |
 | `source_mode` | `aabb`（默认：源 = 目标含子树的并集盒）\| `bran_centerline`（源 = 这条 BRAN 的真实中心线走廊，见 §4.13.1）；大小写不敏感；只能与 `refno` 搭配，与 `x,y,z` 同给 400 |
 
-- **中心**：点模式 `center.source = "position"`。refno 模式先在 `ModelMemoryStore` 里并「来源是目标或祖先链含目标、`mesh_id`
-  非空、盒可用」的记录（与 `/api/v1/query` 的 `model.spatial.bounds` subtree 口径逐字相同），投影里没有再看树上该 refno 自己的
-  条目（`AccelerationTree::entries_of`，只读、不触发索引重建），两处都没有 → **404 `not_found`**（消息「…还没生成过模型」；
-  客户端提示先显示该构件，接口内**不**隐式 `ensure`——把生成塞进查询会让一次 GET 挂 120 s，计划 §5-3 按 (a)）。
-  解出来的是目标含子树的并集盒，`center.source = "refno_aabb_center"`。
+- **中心**。点查询直接使用世界坐标，`center.source = "position"`。Refno 查询以目标及其子树的有效几何并集盒为范围，
+  `center.source = "refno_aabb_center"`。`include_self=false` 排除目标和贡献几何的子树成员。
+  在册房间优先使用常驻面板的并集盒，排除全部在册面板。完整投影按目标或上级生成根的当前回执读取，限定在目标子树内。
+  缺少完整回执时，即使目标自身有索引盒，服务端也会在空间树读锁外按 `/model/records` 的路由读取已有模型记录。
+  缺少完整回执且未读到有效记录时，依次尝试局部投影和目标索引盒。此时 `warnings` 会提示子树完整性无法确认，距离与自身排除可能有误。
+  完整回执已确认子树没有有效几何，或所有来源都没有可用几何时，返回 **404 `not_found`**。
+  查询不触发生成。BRAN 中心线的范围与排除规则见 §4.13.1。
+- **命中版本**。`nearby` 和 `nearby/refnos` 仅在 `dedup_refno=true` 时返回顶层字符串 `match_revision`。
+  `nearby/tree` 和 `rooms/{refno}/tree` 始终返回该字段。同一项目中，查询起点、有效过滤条件和去重命中相同的请求可跨接口比较。
+  服务端按距离、库号、Refno 的固定顺序计算摘要，覆盖起点几何、半径、形状、过滤条件、候选是否截断，以及每个命中的
+  Refno、noun、专业、库号、距离和最近盒。等距的多个盒按坐标确定唯一结果。版本在分页和 `result_cap` 截断前计算。
+  `sort`、`page`、`per_page`、树的明细选择器和 `tubes` 不影响命中版本。
+  客户端只比较版本字符串是否相等。版本不锁定数据，也不能代替 `truncated_candidates` 或 `truncated_results` 检查。
 - **距离口径**（与前端本地扫描 `aabbMinDistanceToPoint` 同口径，两条纯函数有单测钉住）：点模式是候选盒到点的最小表面距离
   （盒内为 0；sphere 走 rstar `locate_within_distance(p, r²)`，即 `sqrt(distance_2)`；cube 是与 `center ± r` 的盒相交）；
   refno 模式是候选盒到目标并集盒的最小表面距离（逐轴 `max(0, a.min − b.max, b.min − a.max)` 的欧氏范数；sphere 再按 `≤ r`
@@ -2847,20 +2867,33 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 #### 4.13.5 `GET /api/v1/spatial/nearby/tree` — 同参的一次查询折成房间层级树（2026-09-20）
 
 出处：plant3d-web ADR 0068 / `docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2；实现
-`fast_model::spatial_tree_view::assemble_tree` + `spatial_query::nearby_tree` + `handlers::spatial_nearby_tree`。抽屉选了房间之后结果区不再
-平铺分组、改画这棵树；模型树 ROOM 标签页浏览一间房走 §4.13.6 的同一棵。
+`fast_model::spatial_tree_view::assemble_tree` + `spatial_query::nearby_tree` + `handlers::spatial_nearby_tree`。查看范围和查看周边物项默认展示这棵树；模型树 ROOM 标签页浏览一间房走 §4.13.6 的同一棵。
 
-参数与 `nearby` **完全相同**（`refno | x,y,z`、`radius`、`shape`、`source_mode`、`nouns`、`keyword`、`include_self`、`include_negative`、
-`dbnums`、`rooms`、`spec_values`），过滤链也相同（`include_self → 负实体 → dbnums → rooms → nouns → spec_values → keyword`），三处不同：
+构件查询参数与 `nearby` 一致（`refno | x,y,z`、`radius`、`shape`、`source_mode`、`nouns`、`keyword`、`include_self`、`include_negative`、
+`dbnums`、`rooms`、`spec_values`），过滤链也相同（`include_self → 负实体 → dbnums → rooms → nouns → spec_values → keyword`）。树路由另有以下规则。
 
-- **`rooms=` 必填**：树以所选房间为根，没给 → 400 `bad_request`「nearby/tree 需要 rooms=」。不按房间过滤请用 `nearby`——没选房间的命中
-  要对全部候选反查归属才有根可挂，那是另一笔账（ADR 0067 Q7 不给房间 facet 的同一理由），先不给。
+- **`rooms=` 可选**。省略时，按范围内构件的房间归属自动分组，默认只返回命中的房间。没有归属的构件保留在
+  `refno = "unassigned"` 的「未归属房间」分组，不计入房间数。默认根据构件距离和归属列出房间。
+  如果房间服务不可用，全部命中仍可从未归属分组查看，`room_status.source = "unavailable"`，`warnings` 提示原因。
+  显式传入房间时，只保留属于任一所选房间的构件，所选房间即使没有命中也返回空节点。
+- **`include_intersecting_rooms=1` 可选**。补充与查询范围相交的在册房间，即使没有命中构件或直管也可列出。只在两条树路由生效，详见下文。
 - **不分页、按 refno 去重**：`sort` / `page` / `per_page` 收下不生效；空间树里同一 refno 的多条条目在这里只算一条（距离取最近）。
 - 另两个可选参数只在叶子超上限后用：`unit=<单元 refno>`（`a/b` / `a_b`）/ `other_noun=<NOUN>`——只把这一组的叶子内联进来，树骨架照常给；
-  两个同时给 400。
+  这两项以及 §4.13.5 下述明细批次参数互斥，同时指定返回 400。
+- 场景过滤需要全树明细时可指定 `leaf_page=1`。首批从 1 开始，非法值返回 400。小树仍一次返回全部明细。
+  超过上限时，每批保留完整树结构和相同计数，返回 `leaf_pages`（总批数） 和 `inlined = "leaf_page:N"`。按单元 Refno 或其他构件类型整组分批，
+  同一组的所有房间、专业、构件及直管只在同一批带明细。单组超过上限时独占一批。超出总批数的请求只返回结构和计数。
+- **树版本**。两条树路由均返回顶层字符串 `tree_revision`。它基于 `match_revision`，还覆盖房间定义版本、完整的房间归属、专业分组、
+  交付单元类型、单元编号与名称、其他构件分组以及各组的全部构件，包括本批省略的明细。
+  `tubes=1` 时还包括直管截断状态，以及每个已归组直管的身份、两端类型、距离、长度、包围盒、有效性和跨房放置。
+  开启相交查询后，`tree_revision` 还包括相交检测的完整性及每间房的相交标记。构件 `match_revision` 保持不变。
+  相同数据下，改变 `unit`、`other_noun` 或 `leaf_page` 不改变两个版本。补读每组或每批明细时沿用首次请求的相交选项。
+  合并明细前，客户端应核对树版本。将树与构件列表或编号集合一起使用前，应核对命中版本。版本变化时丢弃待合并的结果并重新查询。
+  旧版服务可能省略版本字段，缺失值无法证明两份结果一致。
 
 ```json
 { "center": { "x": 1.0, "y": 2.0, "z": 3.0, "source": "refno_aabb_center" }, "radius": 3000, "shape": "sphere",
+  "match_revision": "…", "tree_revision": "…",
   "total_count": 1055,
   "candidate_count": 3940, "truncated_candidates": false, "candidate_cap": 200000,
   "leaves_inline": true, "leaf_cap": 5000, "leaf_count": 1061,
@@ -2893,15 +2926,53 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   换代整体清空，锁只罩查表 / 写回不罩记录读）。`units[].name` 是单元的 `NAME`（爬链时顺手拿到，不另读），没有为 `null`；叶子**不带名字**。
 - **计数**：所有 `count` 都是该节点下按 refno 去重的构件数；`total_count` 是全树去重数。**横跨多间所选房间的构件在每间房下都出现**
   （任一归属，ADR 0067 Q2 的同一口径），只在 `total_count` 里算一次，叶子上带 `shared_rooms`（所属的所选房间数，≥ 2 才出现），
-  所以 `Σ rooms[].count ≥ total_count`。构件属于哪几间房来自 `rooms=` 解算时的 `面板 → 构件` 边（读透形态现算；落盘形态读
+  所以 `Σ rooms[].count ≥ total_count`。构件属于哪几间房来自本次查询的 `面板 → 构件` 边（读透形态现算；落盘形态读
   `room_relate` 的 `in`）——`RoomScope::member_rooms`，`nearby` 的响应一字不变。
 - **叶子**：`leaf_count` 是叶子放置数（跨房构件每间房各算一次）；≤ `leaf_cap`（5000）时全部 `elements` 内联、`leaves_inline = true`；
   超过就整体省略（所有 `elements` 键不出现）、`leaves_inline = false`，客户端按 `unit=` / `other_noun=` 再取一组——那一次响应里只有
   被点到的单元 / noun 组带 `elements`，`inlined` 字段说明是哪一组（`unit:24381_1200` / `other_noun:PANE`），`leaves_inline` 仍为 `false`。
-- 与 `nearby` / `nearby/refnos` 的关系：同参数下 `total_count` = `nearby/refnos` 的 `refnos` 去重数；`room_status` / `warnings` 同一份；
-  不再重复给 `filter_options` / `spec_groups` / `groups`。
-- 错误：`rooms=` 缺失 400；不在册房间 400；房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
+- 同参数且命中版本相同时，树的 `total_count` 等于 `nearby/refnos?dedup_refno=true` 的 `total_count`，即使编号列表被截断也成立。
+  自动归房时，`room_status.rooms` 列出结果中的真实房间（含开启相交检测后补充的房间），`matched` 为去重构件总数，含未归属构件。树响应不重复给 `filter_options` / `spec_groups` / `groups`。
+- 错误：显式选房时，不在册房间 400，房间体制不可用 422 `rooms_unavailable`（`detail.status` 同 §4.13.4）；其余同 `nearby`
   （404 / 503 / 422 `identity_mismatch`）。
+
+**可选的房间相交查询**
+
+`include_intersecting_rooms` 默认关闭，关闭时省略下述两个新字段，保留原有树版本和节点选择规则。参数与 `tubes` 使用同一套布尔值解析，非法值返回 400。
+开启后，树保留原有归属路径，再按房间 Refno 合并相交结果。命中构件的房间即使自身未与范围相交也保留。指定 `rooms` 时只检测所选房间。
+类型、专业、库、关键词、负实体过滤及前端的加载、可见性条件只筛选构件和相关明细，不排除已确认相交的房间。
+
+服务端复用本次归属查询拿到的同一代常驻房间模型。先用面板世界包围盒筛选，再用已预热的闭合三角网判断是否接触或包含。相交检测不会触发模型生成或按需读取网格文件。
+多个房间共用面板时分别记入，房间由多个面板构成时任一实体相交即确认。测距以世界毫米为单位，边界相切也算相交。
+
+| 起点 | `shape=sphere` | `shape=cube` |
+| --- | --- | --- |
+| 坐标 | 点到房间实体的距离 ≤ 半径 | 以该点为中心、半边长为半径的盒与实体相交 |
+| 构件编号 | 构件及其子树的并集盒到实体的距离 ≤ 半径 | 并集盒各面外扩半径后与实体相交 |
+| 管道中心线 | 任一段到实体的距离 ≤ 半径 | 各段独立取包围盒并向外扩展半径，任一扩展盒与实体相交 |
+
+顶层 `room_intersections` 表示本次房间检测的完整性，与构件截断标志互相独立。
+
+| 值 | 含义 |
+| --- | --- |
+| `complete` | 在查询的房间范围内可以确定相交结果，包括确认没有相交房间。 |
+| `partial` | 缺少来源库、面板或可用网格等原因导致部分房间无法判断。仍返回已确认的房间，并在 `warnings` 中说明。 |
+| `unavailable` | 自动归房时房间模型不可用，仍返回构件并提示原因。显式指定不可用的房间仍按原规则返回 422。 |
+| 省略 | 未开启检测，或服务端版本不支持。不能据此断定无相交房间。 |
+
+只在确认与范围相交的房间上返回 `intersects_range: true`。下例为开启 `tubes=1` 时的响应片段。无构件、无直管、无专业的房间仍是有效结果。
+它不会增加构件数、直管数、明细放置数或编号集合。显式选房的零计数占位节点没有相交标记时，客户端不应将其计入相交房间。
+
+```json
+{
+  "room_intersections": "complete",
+  "total_count": 0, "total_tube_count": 0, "leaf_count": 0,
+  "rooms": [
+    { "refno": "7997_320", "room_num": "R320", "name": "/1RX-RM03-R320",
+      "intersects_range": true, "count": 0, "tube_count": 0, "specs": [] }
+  ]
+}
+```
 
 **`tubes=1`——BRAN 单元下列出直段（2026-09-22；plant3d-web 方案 B，ADR 0068 追记 ②；计划
 `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md`；实现 `spatial_tree_view::TreeDraft` + `spatial_tree_tubes`）**
@@ -2942,12 +3013,12 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
 出处同 §4.13.5（计划 §4.5，给模型树 ROOM 标签页在 gen-model-v1 源下浏览一间房）；实现 `spatial_tree_view::room_tree_params` +
 `handlers::spatial_room_tree`，之后与 §4.13.5 同一条流水线。
 
-- **范围就是这间房**：目标 = 路径里的房间（`a_b`；同 `nearby?refno=` 的口径，它的并集盒来自投影里祖先链含它的记录——也就是它名下的
-  面板——投影没有再看树上它自己的条目），`shape=cube`，`rooms=` 它自己，`include_self=false`（房间自己的面板不算成员）。
+- **范围就是这间房**。路径指定房间（`a_b`），按 §4.13 的规则取面板并集盒，固定使用 `shape=cube`、`rooms=<房间 Refno>` 和
+  `include_self=false`，房间自己的面板不算成员。
   `radius` 在这里是**盒的外扩量**，缺省 0 = 只要与房间盒相交、上限同 `nearby`（100 000 mm）。
 - **不接受** `refno` / `x,y,z` / `source_mode` / `rooms`（都 400，范围与房间已由路径定死）；其余过滤（`nouns` / `keyword` /
-  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun`）、`tubes=1`（§4.13.5，2026-09-22）透传。
-- 响应同 §4.13.5，`rooms[]` 恒一条、`center.source = refno_aabb_center`。房间从没生成过面板模型（投影与树里都没有它的盒）→ 404
+  `include_negative` / `dbnums` / `spec_values`）与叶子选择器（`unit` / `other_noun` / `leaf_page`）、`tubes=1` 和 `include_intersecting_rooms=1`（§4.13.5）透传。相交检测只针对路径指定的这一间房。
+- 响应同 §4.13.5，含 `match_revision` 和 `tree_revision`。`rooms[]` 恒一条、`center.source = refno_aabb_center`。房间从没生成过面板模型（投影与树里都没有它的盒）→ 404
   `not_found`；不在册（名字不含房间关键词或房间号不合规）→ 400；房间体制不可用 → 422 `rooms_unavailable`。
 
 #### 4.13.7 `GET /api/v1/spatial/nearby/branches` — 一条 BRAN 周边的 BRAN 根：候选折成所属管道 + 当前投影的隐式管身（2026-10-22）
@@ -2990,7 +3061,7 @@ query 参数（`?project=&mdb=&namespace=` 身份门同 §4.10）：
   模块文档把「隐式管身不进空间树」的出处写成 ADR-072（那条 ADR 讲的是发布阶段退役与写入标记），应指向本节 §4.13「覆盖面」（计划 2026-09-13 §5-5）；
   `mod.rs` 的只读 GET 钉 2026-10-22 补上这条。
 
-错误一览（十条路由）：400 `bad_request`（参数；`nearby/branches` 还包括源不是 BRAN、或带了它不接受的过滤格）、404 `not_found`（refno 模式中心在投影与树里都没有盒；中心线模式 `branch_query`
+错误一览（十条路由）：400 `bad_request`（参数；`nearby/branches` 还包括源不是 BRAN、或带了它不接受的过滤格）、404 `not_found`（refno 模式中心在投影、空间树、在册面板及可读模型记录中均无有效盒；中心线模式 `branch_query`
 找不到这条 refno）、422 `precondition`（中心线模式源不是 BRAN / 路由容器，或一段都拼不出）、422 `identity_mismatch`（§3）、
 503 `spatial_not_ready`（上文，唯一带 `Retry-After` 与非空 `detail` 的一档；`centerline` 不碰树、没有这一档）；其余暂时故障
 （`DirectTreeService` 取不到、MBD 服务不可用等）按 §3 统一信封 500。

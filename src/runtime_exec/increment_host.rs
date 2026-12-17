@@ -1,3 +1,5 @@
+pub(crate) mod rebuild;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -192,7 +194,8 @@ impl IncrementHost {
     }
 
     pub fn wake(&self) {
-        self.notify.notify_waiters();
+        // 单个派发循环，保留一次尚未消费的唤醒，覆盖排空到开始等待之间的入队。
+        self.notify.notify_one();
     }
 
     pub async fn wait_for_work(&self, timeout: Duration) {
@@ -308,6 +311,11 @@ impl IncrementHost {
                         self.tasks
                             .finish_in_memory(&task_id, TaskState::Succeeded, result.clone())
                     {
+                        if let Some(dbnum) = entry.dbnum {
+                            rebuild::task_ended(
+                                dbnum, &task_id, result.get("absorbed_by_task_id").and_then(Value::as_str),
+                            );
+                        }
                         deferred.history_entries.push(entry);
                         if let Some(payload) = drain_payload {
                             deferred
@@ -363,7 +371,7 @@ impl IncrementHost {
                         }),
                     );
                 }
-                ControlEffect::WakeWorkers => self.notify.notify_waiters(),
+                ControlEffect::WakeWorkers => self.wake(),
                 ControlEffect::LogInfo(msg) => log::info!("{msg}"),
                 ControlEffect::LogWarn(msg) => log::warn!("{msg}"),
                 ControlEffect::LogError(msg) => log::error!("{msg}"),
@@ -378,6 +386,13 @@ impl IncrementHost {
         self.run_ordered(|| {
             self.plane
                 .enqueue(found, hold, &now, || TaskRegistry::new_task_id("db"))
+        })
+    }
+
+    pub(crate) fn enqueue_remainder(&self, task_id: &str, found: &DiscoveredBatch) -> EnqueueOutcome {
+        let now = Local::now().to_rfc3339();
+        self.run_ordered(|| {
+            self.plane.enqueue_remainder(task_id, found, &now, || TaskRegistry::new_task_id("db"))
         })
     }
 
@@ -408,8 +423,13 @@ impl IncrementHost {
         let _activation = self.epoch_activation_guard();
         let link_state = self.link_gate_state();
         self.run_ordered(|| {
-            self.plane
-                .next_dispatch(in_flight_empty, &link_state, is_exclusive)
+            self.plane.next_dispatch_with_model_stage(
+                in_flight_empty,
+                &link_state,
+                is_exclusive,
+                crate::options::model_incremental(),
+                || TaskRegistry::new_task_id("db"),
+            )
         })
     }
 
@@ -481,6 +501,13 @@ impl IncrementHost {
     }
 
     pub fn panel_rows(&self) -> Vec<Value> {
+        self.panel_snapshot(false).0
+    }
+
+    pub fn panel_snapshot(
+        &self,
+        compact: bool,
+    ) -> (Vec<Value>, std::collections::BTreeMap<&'static str, Vec<u32>>) {
         let rows = self.plane.snapshot();
         let mut task_cells = HashMap::new();
         for row in &rows {
@@ -492,6 +519,9 @@ impl IncrementHost {
                     row.task_id.clone(),
                     TaskRowCells {
                         stage: task.current_stage,
+                        created_at: Some(task.created_at),
+                        stage_started_at: task.stage_started_at,
+                        stage_last_progress_at: task.stage_last_progress_at,
                         started_at: task.started_at,
                         data_progress: task
                             .data_progress
@@ -506,7 +536,7 @@ impl IncrementHost {
                 );
             }
         }
-        self.plane.panel_rows(&task_cells, &self.link_gate_state())
+        self.plane.panel_snapshot(&task_cells, &self.link_gate_state(), compact)
     }
 
     pub fn adopt_rows(
@@ -853,6 +883,14 @@ impl IncrementHost {
         self.plane.data_ready()
     }
 
+    pub(crate) fn is_batch_running(&self, dbnum: u32) -> bool {
+        self.plane.is_batch_running(dbnum)
+    }
+
+    pub(crate) fn lift_model_retry_blockers(&self, dbnum: u32) -> usize {
+        self.plane.lift_model_retry_blockers(dbnum)
+    }
+
     pub(crate) fn running_data_dbnums(&self) -> BTreeSet<u32> {
         self.plane.running_data_dbnums()
     }
@@ -913,6 +951,8 @@ impl IncrementHost {
 
     // ── Lifecycle, phase & batch state transitions ────────────────────────────────────────
     pub fn finish(&self, dbnum: u32) {
+        // 不在人工或自动扫描登记后继和更新阶段计数之间重算屏障。
+        let _activation = self.epoch_activation_guard();
         self.plane.finish(dbnum);
     }
 
@@ -1126,6 +1166,7 @@ impl IncrementHost {
             &row_contexts,
             &link,
             data_incremental,
+            crate::options::model_incremental(),
             worker_alive,
             worker_idle_secs.map(|s| s.max(0) as u64),
             now_secs,
@@ -1158,8 +1199,8 @@ impl crate::model::batch_queue::BatchQueue for IncrementHost {
         self.plane.snapshot()
     }
 
-    fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
-        self.plane.batch_failure_parked(dbnum, file_latest_sesno)
+    fn is_batch_failure_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32) -> bool {
+        IncrementHost::is_batch_failure_blocked_for_end(self, dbnum, file_latest_sesno)
     }
 
     fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {
@@ -1335,6 +1376,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn an_early_worker_wake_is_retained_and_repeated_wakes_coalesce() {
+        let host = IncrementHost::new(
+            ControlPlaneConfig::default(),
+            LinkHandle::always_open_for_tests(),
+            Box::leak(Box::new(TaskRegistry::default())),
+        );
+        host.wake();
+        host.apply_effects(vec![ControlEffect::WakeWorkers]);
+        let wait = || tokio::time::timeout(
+            Duration::from_millis(100), host.wait_for_work(Duration::from_secs(30)),
+        );
+        assert!(wait().await.is_ok());
+        assert!(wait().await.is_err(), "重复通知只保留一张票");
+    }
+
     #[test]
     fn offline_record_is_one_reopenable_json_line() {
         let dir = std::env::temp_dir().join(format!(
@@ -1430,6 +1487,10 @@ mod tests {
             Some(&json!("absorbed_by_running"))
         );
 
+        assert_eq!(
+            queued_entry.result.as_ref().unwrap()["absorbed_by_task_id"],
+            running.task_id
+        );
         let running_entry = registry.get(&running.task_id).expect("running task");
         let detail = running_entry.detail.expect("running detail");
         assert_eq!(detail["frozen_target_sesno"], 730);

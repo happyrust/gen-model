@@ -99,10 +99,14 @@ fn render_watermark_update(end: &TaskEnd, generator_fingerprint: &str) -> String
                 format!("math::max([model_sesno ?: 0, {target_sesno}])"),
             ));
             sets.push(gate("model_settled_at", "time::now()".to_owned()));
-            sets.push(gate(
-                "model_generator",
-                format!("'{}'", escape_surql_str(generator_fingerprint)),
-            ));
+            // 正水位差分没有访问全库。保留缺失或过期的落款，供 ADR-093 的
+            // 启动 / 手动核对发现；只有整库提交才能替换它。
+            if base == 0 {
+                sets.push(format!(
+                    "model_generator = '{}'",
+                    escape_surql_str(generator_fingerprint)
+                ));
+            }
             if let Some(stamps) = model
                 .catalogue_sessions
                 .as_ref()
@@ -991,10 +995,7 @@ mod tests {
             sql.contains(&format!("model_settled_at = IF {gate} THEN time::now()")),
             "{sql}"
         );
-        assert!(
-            sql.contains(&format!("model_generator = IF {gate} THEN '")),
-            "{sql}"
-        );
+        assert!(!sql.contains("model_generator ="), "{sql}");
         assert!(sql.contains("WHERE (applied_sesno ?: 0) >= 26"), "{sql}");
         assert!(sql.contains("model_dead_roots = 0"), "{sql}");
         assert!(sql.contains("model_roots_observed_at = 26"), "{sql}");
@@ -1009,6 +1010,28 @@ mod tests {
                 "base={base:?}: {sql}"
             );
             assert!(!sql.contains("IF 0 <="), "base={base:?}: {sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_narrow_window_cannot_certify_unvisited_roots_for_a_new_generator() {
+        let db = database().await;
+        for previous in [None, Some("prior"), Some(TEST_GENERATOR)] {
+            db.query("UPSERT dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=20, model_generator=$previous;")
+                .bind(("previous", previous)).await.unwrap().check().unwrap();
+            let mut task = end();
+            task.model_base_sesno = Some(20);
+            commit_tail(&db, &task).await.unwrap();
+            let row = watermark(&db, 8000).await;
+            assert_eq!(row.model_sesno, Some(26));
+            assert_eq!(row.model_generator.as_deref(), previous);
+            task.model_base_sesno = Some(0);
+            task.model.as_mut().unwrap().all_roots_ok = false;
+            commit_tail(&db, &task).await.unwrap();
+            assert_eq!(watermark(&db, 8000).await.model_generator.as_deref(), previous);
+            task.model.as_mut().unwrap().all_roots_ok = true;
+            commit_tail(&db, &task).await.unwrap();
+            assert_eq!(watermark(&db, 8000).await.model_generator.as_deref(), Some(TEST_GENERATOR));
         }
     }
 

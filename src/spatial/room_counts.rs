@@ -230,7 +230,7 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
             return CountOutcome::Unknown(REASON_READ_THROUGH.to_string());
         }
         // 版本号必须在取数之前读：取数期间落库的写入会推进它，记下的键因此只会偏旧、不会把旧数据记在新键下。
-        let stamp = match crate::store_ops::member_epoch::read_room_member_epoch_stamp().await {
+        let stamp = match crate::spatial::member_epoch::read_room_member_epoch_stamp().await {
             Ok(stamp) => Some(stamp),
             Err(error) => {
                 log::warn!("数房间构件数：读房间归属版本号失败，这次不用缓存: {error:#}");

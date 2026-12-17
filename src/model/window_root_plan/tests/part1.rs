@@ -365,6 +365,29 @@ fn chasing_roots_are_carried_into_regen_and_removed_from_advance_and_lazy() {
 }
 
 #[test]
+fn recovery_does_not_resurrect_a_failed_root_deleted_at_the_target() {
+    let item = |dbnum, action| ModelWorkItem {
+        dbnum, action, db_type: "DESI".into(), source_end_sesno: 43,
+        target_refno: r(7).to_pdms_str(), noun: "EQUI".into(),
+    };
+    let retry = item(8000, ModelWorkAction::RegenRoot);
+    let removed = item(8000, ModelWorkAction::DeleteCleanup);
+    let other = item(7997, ModelWorkAction::RegenRoot);
+    for reverse in [true, false] {
+        let mut items = vec![
+            retry.clone(), removed.clone(), other.clone(), removed.clone(),
+            item(8000, ModelWorkAction::Transform),
+        ];
+        if reverse { items.reverse(); }
+        normalize_recovery_items(&mut items);
+        assert_eq!(items, vec![other.clone(), removed.clone()]);
+    }
+    let mut same_session = vec![retry.clone(), retry.clone()];
+    normalize_recovery_items(&mut same_session);
+    assert_eq!(same_session, [retry]);
+}
+
+#[test]
 fn the_startup_window_base_is_the_model_watermark() {
     assert_eq!(startup_window_base(None, 30), None, "从没盖过章：整库重排");
     assert_eq!(startup_window_base(Some(0), 30), None, "清零过：整库重排");
@@ -1304,13 +1327,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
     );
     assert!(build.contains("out.unit_publish_cascade_target_roots = unit_publish_cascade_target_roots;"), "名单原样搬进计划");
     assert_eq!(planner.matches(".unit_publish_cascade_target_roots =").count(), 1, "级联目标根的名单只在搬进计划时赋一次");
-    // 按去掉空白的文本钉（这一句怎么折行由 rustfmt 定）：先把名单上的根的基线摘掉，再到那一处构造提示。
-    let squeezed: String = hints.split_whitespace().collect();
-    let withhold = squeezed.find("unit_publish_base_sesno.filter(|_|").expect("级联目标根按「没有基线」算");
-    assert!(squeezed.contains("!cascade_target_roots.iter().any(|root|root==&unit.root_refno)"), "摘基线看的是计划带来的级联目标根名单");
-    let construct = squeezed
-        .find("unit_publish:unit_publish_base_sesno.map(|source_start_sesno|UnitPublishHint{").expect("构造提示的那一处");
-    assert!(withhold < construct, "摘基线在构造提示之前");
+    // 直接比较基线相同、只有级联名单不同的任务结果。
     let withheld = crate::runtime_exec::manual_update::collect_unit_tasks(
         std::slice::from_ref(&unit),
         &[],

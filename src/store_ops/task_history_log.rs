@@ -93,10 +93,63 @@ impl Archived {
     }
 }
 
+// 失败行可能在后继入队前就已经写完。只索引归档行明确声明的补排关系，
+// 即使后继不在当前页，也能从失败任务号直接找到它。与归档共用一把锁和淘汰边界。
+#[derive(Default)]
+struct ArchiveCache {
+    rows: VecDeque<Archived>,
+    successors: HashMap<String, Successor>,
+}
+
+struct Successor {
+    task_id: String,
+    project: String,
+    dbnum: u64,
+}
+
+impl ArchiveCache {
+    fn index(&mut self, row: &Value) {
+        let Some(ids) = row["supersedes"].as_array() else { return };
+        let (Some(task_id), Some(project), Some(dbnum)) = (
+            row["task_id"].as_str(), row["project"].as_str(), row["dbnum"].as_u64(),
+        ) else { return };
+        if row["kind"] != TASK_KIND_DATA_BATCH { return; }
+        for old in ids.iter().filter_map(Value::as_str).filter(|old| *old != task_id) {
+            self.successors.entry(old.to_owned()).or_insert_with(|| Successor {
+                task_id: task_id.to_owned(), project: project.to_owned(), dbnum,
+            });
+        }
+    }
+
+    fn remove(&mut self, position: usize) {
+        let Some(entry) = self.rows.remove(position) else { return };
+        if let Some(ids) = entry.row["supersedes"].as_array() {
+            for old in ids.iter().filter_map(Value::as_str) {
+                if self.successors.get(old).is_some_and(|s| entry.row["task_id"] == s.task_id) {
+                    self.successors.remove(old);
+                }
+            }
+        }
+    }
+
+    fn snapshot(&self, entry: &Archived) -> Archived {
+        let mut copy = entry.clone();
+        let row = &mut copy.row;
+        if row["kind"] == TASK_KIND_DATA_BATCH && row["state"] == "failed"
+            && row["superseded_by"].is_null() && row["result"]["batch"]["status"] != "applied"
+            && let Some(next) = row["task_id"].as_str().and_then(|id| self.successors.get(id))
+            && row["project"] == next.project && row["dbnum"] == next.dbnum
+        {
+            row["superseded_by"] = Value::String(next.task_id.clone());
+        }
+        copy
+    }
+}
+
 /// 进程内归档：按 `created_at` 倒序（最新在前）。
 pub struct TaskHistory {
     directory: PathBuf,
-    cache: Mutex<VecDeque<Archived>>,
+    cache: Mutex<ArchiveCache>,
 }
 
 static HISTORY: OnceLock<TaskHistory> = OnceLock::new();
@@ -123,10 +176,15 @@ impl TaskHistory {
                 cache.len()
             );
         }
-        Self { directory: directory.to_path_buf(), cache: Mutex::new(cache), }
+        let mut indexed = ArchiveCache::default();
+        for entry in cache.iter().rev() {
+            indexed.index(&entry.row);
+        }
+        indexed.rows = cache;
+        Self { directory: directory.to_path_buf(), cache: Mutex::new(indexed) }
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, VecDeque<Archived>> {
+    fn cache(&self) -> std::sync::MutexGuard<'_, ArchiveCache> {
         self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -149,11 +207,19 @@ impl TaskHistory {
         let archived = Archived::new(value, location);
         let units = archived.units.clone();
         let mut cache = self.cache();
-        cache.retain(|entry| entry.row["task_id"] != task_id);
+        if let Some(position) = cache.rows.iter().position(|entry| entry.row["task_id"] == task_id) {
+            cache.remove(position);
+        }
         let at = created_at_of(&archived.row);
-        let position = cache.iter().position(|entry| created_at_of(&entry.row) < at).unwrap_or(cache.len());
-        cache.insert(position, archived);
-        cache.truncate(MAX_CACHED);
+        let position = cache.rows.iter().position(|entry| created_at_of(&entry.row) < at)
+            .unwrap_or(cache.rows.len());
+        if position < MAX_CACHED {
+            if cache.rows.len() == MAX_CACHED {
+                cache.remove(MAX_CACHED - 1);
+            }
+            cache.index(&archived.row);
+            cache.rows.insert(position, archived);
+        }
         units
     }
 
@@ -166,28 +232,33 @@ impl TaskHistory {
         before: Option<&str>,
         limit: usize,
     ) -> Vec<Value> {
-        let selected: Vec<_> = self.cache().iter().filter(|entry| {
+        let cache = self.cache();
+        let selected: Vec<_> = cache.rows.iter().filter(|entry| {
             let row = &entry.row;
             before.is_none_or(|before| created_at_of(row) < before)
                 && state.is_none_or(|s| row["state"] == s)
                 && kind.is_none_or(|k| row["kind"] == k)
                 && row["task_id"].as_str().is_none_or(|id| !exclude.contains(id))
-        }).take(limit).cloned().collect();
+        }).take(limit).map(|entry| cache.snapshot(entry)).collect();
+        drop(cache);
         selected.into_iter().map(Archived::into_value).collect()
     }
 
     pub fn get(&self, task_id: &str) -> Option<Value> {
-        let found = self.cache().iter().find(|entry| entry.row["task_id"] == task_id).cloned();
+        let cache = self.cache();
+        let found = cache.rows.iter().find(|entry| entry.row["task_id"] == task_id)
+            .map(|entry| cache.snapshot(entry));
+        drop(cache);
         found.map(Archived::into_value)
     }
 
     pub fn created_at(&self, task_id: &str) -> Option<String> {
-        self.cache().iter().find(|entry| entry.row["task_id"] == task_id)
+        self.cache().rows.iter().find(|entry| entry.row["task_id"] == task_id)
             .and_then(|entry| entry.row["created_at"].as_str().map(str::to_owned))
     }
 
     /// 归档里有几条（单测与 `/health` 用）。
-    pub fn len(&self) -> usize { self.cache().len() }
+    pub fn len(&self) -> usize { self.cache().rows.len() }
 
     pub fn is_empty(&self) -> bool { self.len() == 0 }
 }
@@ -335,6 +406,89 @@ mod tests {
     }
 
     #[test]
+    fn archived_failures_follow_explicit_successors_across_pages_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = TaskHistory::open(dir.path());
+        let batch = |id: &str, state: &str, supersedes: &[&str]| serde_json::json!({
+            "task_id": id, "kind": TASK_KIND_DATA_BATCH, "project": "P", "dbnum": 8000,
+            "created_at": id, "state": state, "supersedes": supersedes,
+            "result": { "units": [id] }
+        });
+        // 后继先写完，前驱才落盘。归档和分页都不能依赖文件中的先后次序。
+        history.record_value("c", batch("c", "succeeded", &["b"]));
+        history.record_value("a", batch("a", "failed", &[]));
+        history.record_value("b", batch("b", "failed", &["a"]));
+        for archive in [history, TaskHistory::open(dir.path())] {
+            let first = archive.get("a").unwrap();
+            assert_eq!(first["superseded_by"], "b");
+            assert_eq!(first["result"]["units"][0], "a");
+            assert_eq!(archive.get("b").unwrap()["superseded_by"], "c");
+            let exclude = HashSet::from(["c".to_owned()]);
+            let page = archive.page(&exclude, Some("failed"), None, None, 1);
+            assert_eq!(page[0]["superseded_by"], "c");
+            assert_eq!(archive.page(&exclude, None, None, Some("b"), 1), [first]);
+            assert_eq!(archive.len(), 3);
+        }
+    }
+
+    #[test]
+    fn archived_links_respect_scope_applied_data_and_existing_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = TaskHistory::open(dir.path());
+        for (id, extra) in [
+            ("other-db", serde_json::json!({"dbnum": 7997})),
+            ("other-project", serde_json::json!({"project": "Q"})),
+            ("applied", serde_json::json!({"result": {"batch": {"status": "applied"}}})),
+            ("claimed", serde_json::json!({"superseded_by": "original"})),
+            ("unrelated", serde_json::json!({})),
+            ("valid", serde_json::json!({})),
+        ] {
+            let mut row = serde_json::json!({
+                "task_id": id, "kind": TASK_KIND_DATA_BATCH, "state": "failed",
+                "project": "P", "dbnum": 8000
+            });
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            history.record_value(id, row);
+        }
+        history.record_value("next", serde_json::json!({
+            "task_id": "next", "kind": TASK_KIND_DATA_BATCH, "state": "succeeded",
+            "project": "P", "dbnum": 8000,
+            "supersedes": ["other-db", "other-project", "applied", "claimed", "valid"]
+        }));
+        for id in ["other-db", "other-project", "applied", "unrelated"] {
+            assert!(history.get(id).unwrap().get("superseded_by").is_none(), "{id}");
+        }
+        assert_eq!(history.get("claimed").unwrap()["superseded_by"], "original");
+        assert_eq!(history.get("valid").unwrap()["superseded_by"], "next");
+    }
+
+    #[test]
+    fn replacing_or_evicting_a_successor_retires_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = TaskHistory::open(dir.path());
+        let record = |id: &str, old: &str| history.record_value(id, serde_json::json!({
+            "task_id": id, "kind": TASK_KIND_DATA_BATCH, "project": "P", "dbnum": 8000,
+            "created_at": id, "state": "succeeded", "supersedes": [old]
+        }));
+        record("b", "old");
+        record("b", "a");
+        assert_eq!(history.len(), 1);
+        assert!(!history.cache().successors.contains_key("old"));
+        assert_eq!(history.cache().successors["a"].task_id, "b");
+        // 让 b 成为最老一条，插入更新的任务后验证容量淘汰。
+        history.cache().rows.resize_with(MAX_CACHED, || {
+            Archived::new(serde_json::json!({"created_at": "c"}), None)
+        });
+        history.cache().rows.rotate_left(1);
+        record("d", "c");
+        assert_eq!(history.len(), MAX_CACHED);
+        assert!(!history.cache().successors.contains_key("a"));
+        assert_eq!(history.cache().successors["c"].task_id, "d");
+        record("a", "discarded");
+        assert!(!history.cache().successors.contains_key("discarded"));
+    }
+
+    #[test]
     fn preload_caps_a_single_large_day_and_reads_the_last_duplicate() {
         let dir = temp_dir("large-day");
         fs::create_dir_all(&dir).unwrap();
@@ -354,7 +508,7 @@ mod tests {
         let history = TaskHistory::open(&dir);
         assert_eq!(history.len(), MAX_CACHED);
         assert!(history.get("db-0").is_none());
-        assert!(history.cache().iter().all(|e| e.row["result"]["units"].is_null()));
+        assert!(history.cache().rows.iter().all(|e| e.row["result"]["units"].is_null()));
         assert_eq!(history.get("db-2").unwrap()["result"]["units"][0], "last");
         fs::remove_dir_all(dir).unwrap();
     }

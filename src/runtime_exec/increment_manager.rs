@@ -2792,6 +2792,9 @@ impl<'a> IncrementWatcher<'a> {
         // 此刻再把扫描时拍到的旧 ApplyWindow 入队只会跑出一笔 0 变更空任务覆盖前序任务的真实回执（如 partial）。
         params.retain(|_path, found| {
             if found.intent == BatchIntent::ApplyWindow
+                && found.model_start_sesno.is_none()
+                && found.regen_roots.is_empty()
+                && found.catalogue_stamps.is_empty()
                 && let Some(applied_after) = self.increment.apply_window_already_completed(
                     found.dbnum,
                     found.applied_sesno,
@@ -3651,6 +3654,7 @@ impl<'a> IncrementWatcher<'a> {
         let mut gate = WatchSweepGate::default();
         // 攒到本轮重扫为止的变化路径：文件事件快道只核对这几份（整面重扫留给出
         let mut changed_paths = BTreeSet::new();
+        let mut full_sweep_pending = false;
         loop {
             // 欠着一轮时排一个到期唤醒，否则最后那次变化会挂在脏位上等下一条事件。
             let gate_wait = gate.wait_until_due(Instant::now(), min_sweep_gap);
@@ -3663,7 +3667,8 @@ impl<'a> IncrementWatcher<'a> {
                         for error in pending.errors {
                             println!("文件监控错误: {error}");
                         }
-                        if pending.paths.is_empty() {
+                        full_sweep_pending |= pending.overflowed;
+                        if pending.paths.is_empty() && !full_sweep_pending {
                             // 只有监控器报错、没有候选变化：喊出来就够了，不必重扫。
                             continue;
                         }
@@ -3673,10 +3678,12 @@ impl<'a> IncrementWatcher<'a> {
                             .into_iter()
                             .filter(|path| !is_watched_dir_path(path, &watched_keys))
                             .collect();
-                        if candidate_paths.is_empty() {
+                        if candidate_paths.is_empty() && !full_sweep_pending {
                             continue;
                         }
-                        changed_paths.extend(candidate_paths);
+                        if !full_sweep_pending {
+                            changed_paths.extend(candidate_paths);
+                        }
                         gate.mark_dirty();
                     }
                     None => break,
@@ -3756,16 +3763,21 @@ impl<'a> IncrementWatcher<'a> {
                     .filter(|path| !is_watched_dir_path(path, &watched_keys)),
             );
             let dirty = std::mem::take(&mut changed_paths);
-            if dirty.is_empty() {
+            let overflowed = std::mem::take(&mut full_sweep_pending) || settled.overflowed;
+            if dirty.is_empty() && !overflowed {
                 continue;
             }
-            println!(
-                "候选库文件发生变化，快道逐文件核对（{} 份）: {dirty:?}",
-                dirty.len()
-            );
             self.increment.arm_auto_work();
             self.increment.arm_phase();
-            match self.sweep_changed_files("watch", &dirty).await {
+            let verdict = if overflowed {
+                Ok(DirtySweepVerdict::Escalate(format!(
+                    "文件通知超过 {} 个不同路径，按监听范围完整核对", WatchPendingNotes::MAX_PATHS
+                )))
+            } else {
+                println!("候选库文件发生变化，快道逐文件核对（{} 份）: {dirty:?}", dirty.len());
+                self.sweep_changed_files("watch", &dirty).await
+            };
+            match verdict {
                 Ok(DirtySweepVerdict::Done) => {}
                 Ok(DirtySweepVerdict::Escalate(reason)) => {
                     println!("[watch] 快道升格为整面重扫: {reason}");

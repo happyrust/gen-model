@@ -361,6 +361,8 @@ pub async fn spatial_nearby_refnos(
 pub struct RawLeafSelector {
     pub unit: Option<String>,
     pub other_noun: Option<String>,
+    pub leaf_page: Option<String>,
+    pub include_intersecting_rooms: Option<String>,
     pub tubes: Option<String>,
 }
 
@@ -379,11 +381,22 @@ pub(crate) fn tree_options(
     raw: &RawLeafSelector,
 ) -> Result<aios_database::spatial::tree_view::TreeOptions, SpatialApiError> {
     use aios_database::spatial::tree_view::{LeafSelector, TreeOptions};
-    let only = LeafSelector::parse(raw.unit.as_deref(), raw.other_noun.as_deref())
-        .map_err(ApiError::bad_request)?;
+    let only = LeafSelector::parse_request(
+        raw.unit.as_deref(),
+        raw.other_noun.as_deref(),
+        raw.leaf_page.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
     let tubes = aios_surface_clearance::parse_flag("tubes", raw.tubes.as_deref(), false)
         .map_err(ApiError::bad_request)?;
+    let include_intersecting_rooms = aios_surface_clearance::parse_flag(
+        "include_intersecting_rooms",
+        raw.include_intersecting_rooms.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
     Ok(TreeOptions {
+        include_intersecting_rooms,
         only,
         tubes,
         ..TreeOptions::default()
@@ -391,7 +404,8 @@ pub(crate) fn tree_options(
 }
 
 /// GET /api/v1/spatial/nearby/tree — 同 `nearby` 的一次查询折成房间层级树（spec §4.13.5；plant3d-web ADR 0068）：
-/// `rooms=` 必填，命中不分页、按 refno 去重，折成 房间 → 专业 → 最小交付单元类型 → 单元 → 构件；`sort` / `page` /
+/// `include_intersecting_rooms=1` 时补充与范围相交的房间，无需命中构件。
+/// `rooms=` 可选，省略时自动归房。命中不分页、按 refno 去重，折成 房间 → 专业 → 最小交付单元类型 → 单元 → 构件；`sort` / `page` /
 /// `per_page` 收下不生效。后半程（过滤 + 派生专业 / 单元根 + 折树）与 `nearby` 一样在阻塞线程上跑；`tubes=1` 时中间多一步
 /// 按树里出现的 BRAN 单元读直段（spec §4.13.5「`tubes=1`」，2026-09-22），缺省关、关着时响应逐字节不变。
 pub async fn spatial_nearby_tree(

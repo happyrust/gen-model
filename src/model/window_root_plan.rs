@@ -3411,7 +3411,7 @@ pub struct StartupWindowReport {
     pub target_sesno: u32,
     /// `roots_S` 的根数（`DbSet@S` 枚举；没开窗时为 0）。
     pub roots_s: usize,
-    /// 账本里还欠着、被无条件重排的根数。
+    /// 开工时账本里还欠着的根数。目标端已删除的根只清理。
     pub unsettled: usize,
     /// 交回任务的工作项数（`work_items.len()`）。
     pub enqueued: usize,
@@ -3683,7 +3683,7 @@ pub async fn reconcile_startup_window(
         noun: noun.to_string(),
     };
 
-    // 账本里还欠着的根：本进程里失败过、还没成的，无条件重排。
+    // 按目标会话的存活性决定失败根要补算还是清理。
     let chasing = crate::model_domain::model_root_ledger::chasing_entries(dbnum);
     report.unsettled = chasing.len();
 
@@ -3750,6 +3750,10 @@ pub async fn reconcile_startup_window(
             noun: String::new(),
         }));
         items
+    } else if window.is_some() {
+        // 开窗时 carry_unsettled_generation 已按 T 端存活性挑过未结根。
+        // 再从账本无条件补一次，会把已删除的根同时排成重算与清理。
+        Vec::new()
     } else {
         chasing
             .iter()
@@ -3793,15 +3797,25 @@ pub async fn reconcile_startup_window(
             .check()?;
     }
 
-    work_items.sort_by(|a, b| {
-        (a.action, a.target_refno.as_str()).cmp(&(b.action, b.target_refno.as_str()))
-    });
-    work_items.dedup_by(|a, b| a.action == b.action && a.target_refno == b.target_refno);
+    normalize_recovery_items(&mut work_items);
     report.enqueued = work_items.len();
     // 工作项直接交给调用方的 ModelOnly 任务执行（ADR-072 D5）：没有 pending 行、也没有
     report.work_items = work_items;
     // Coverage advances only in the owning Task completion transaction.
     Ok(report)
+}
+
+pub(crate) fn normalize_recovery_items(items: &mut Vec<ModelWorkItem>) {
+    let mut deleted = std::collections::BTreeMap::<u32, BTreeSet<String>>::new();
+    for item in items.iter().filter(|item| item.action == ModelWorkAction::DeleteCleanup) {
+        deleted.entry(item.dbnum).or_default().insert(item.target_refno.clone());
+    }
+    items.retain(|item| !matches!(item.action, ModelWorkAction::RegenRoot | ModelWorkAction::Transform)
+        || !deleted.get(&item.dbnum).is_some_and(|roots| roots.contains(item.target_refno.as_str())));
+    items.sort_by(|a, b| {
+        (a.action, a.dbnum, a.target_refno.as_str()).cmp(&(b.action, b.dbnum, b.target_refno.as_str()))
+    });
+    items.dedup_by(|a, b| a.dbnum == b.dbnum && a.action == b.action && a.target_refno == b.target_refno);
 }
 
 #[cfg(test)]

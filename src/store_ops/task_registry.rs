@@ -875,20 +875,19 @@ impl TaskRegistry {
     fn evict_one(inner: &mut IndexMap<String, TaskEntry>) {
         // 规则 2：先剔「同 dbnum 存在更新终态」的旧终态，最老优先。
         // IndexMap 迭代序即插入序（时间序），第一个命中的就是最老的。
-        let superseded = inner
-            .values()
-            .filter(|t| t.state.is_terminal())
-            .find(|t| {
-                t.dbnum.is_some_and(|dbnum| {
-                    inner.values().any(|other| {
-                        other.task_id != t.task_id
-                            && other.state.is_terminal()
-                            && other.dbnum == Some(dbnum)
-                            && other.created_at > t.created_at
-                    })
-                })
-            })
-            .map(|t| t.task_id.clone());
+        // 用一次扫描建立各库最新时间，避免不同库各有一条终态时逐行嵌套遍历。
+        let mut latest = std::collections::HashMap::<u32, &str>::new();
+        for task in inner.values().filter(|task| task.state.is_terminal()) {
+            if let Some(dbnum) = task.dbnum {
+                let time = task.created_at.as_str();
+                let last = latest.entry(dbnum).or_insert(time);
+                *last = (*last).max(time);
+            }
+        }
+        let superseded = inner.values().find(|task| {
+            task.state.is_terminal() && task.dbnum.and_then(|db| latest.get(&db))
+                .is_some_and(|last| *last > task.created_at.as_str())
+        }).map(|task| task.task_id.clone());
         let victim = superseded.or_else(|| {
             // 规则 3：没有可让位的旧终态时，全局最老的终态先走。
             inner
@@ -970,7 +969,8 @@ impl TaskRegistry {
                     entry.start_sesno = Some(start_sesno);
                     entry.start_sesno_time = start_sesno_time;
                 }
-                if end_sesno > 0 && entry.end_sesno.is_none_or(|cur| end_sesno > cur) {
+                // 会话预算能截短冻结窗口，终态只能报告真正提交的右端。
+                if end_sesno > 0 && entry.end_sesno != Some(end_sesno) {
                     entry.end_sesno = Some(end_sesno);
                     entry.end_sesno_time = end_sesno_time;
                 }
@@ -1133,7 +1133,12 @@ impl TaskRegistry {
         entry.stored_units = None;
         let finished_payload = (entry.kind == TASK_KIND_MODEL_DRAIN)
             .then(|| model_drain_finished_payload(entry));
-        Some((entry.clone(), finished_payload))
+        let finished = entry.clone();
+        // 活动任务允许超过软上限，每结束一条就归还一个超额位置。
+        if inner.len() > MAX_TASKS && state.is_terminal() {
+            Self::evict_one(&mut inner);
+        }
+        Some((finished, finished_payload))
     }
 
     pub fn record_finished_entry(&self, entry: &TaskEntry) {
@@ -1656,6 +1661,19 @@ mod tests {
     }
 
     #[test]
+    fn excess_active_rows_are_reclaimed_as_they_finish() {
+        let registry = TaskRegistry::default();
+        fill_to_capacity_with_queued(&registry, MAX_TASKS + 3);
+        assert_eq!(registry.entries().len(), MAX_TASKS + 3);
+        for id in ["q-0", "q-1", "q-2"] {
+            registry.mark_started(id);
+            registry.finish(id, TaskState::Succeeded, serde_json::json!({}));
+        }
+        assert_eq!(registry.entries().len(), MAX_TASKS);
+        assert_eq!(registry.get("q-3").unwrap().state, TaskState::Queued);
+    }
+
+    #[test]
     fn each_dbnum_keeps_its_latest_terminal_entry() {
         let registry = TaskRegistry::default();
         // 同一个 dbnum 两条终态 + 其它 dbnum 各一条，垫到满容。
@@ -1993,6 +2011,17 @@ mod tests {
             drain_events_for(&mut rx, task_id).is_empty(),
             "数据批次的 task_started / task_finished 由 batch_worker 在调用点发；注册表再发就是同一收口两条事件"
         );
+    }
+
+    #[test]
+    fn a_truncated_batch_reports_the_committed_right_edge() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "slice", 8000, 726, 728);
+        registry.mark_started("slice");
+        registry.sync_applied_window("slice", 726, None, 726, None);
+        let task = registry.get("slice").unwrap();
+        assert_eq!(task.end_sesno, Some(726));
+        assert_eq!(task.end_sesno_time, None);
     }
 
     #[test]

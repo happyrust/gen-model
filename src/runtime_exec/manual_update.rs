@@ -88,7 +88,19 @@ pub(crate) fn release_model_retry(
     increment: &IncrementHost,
     dbnum: u32,
 ) -> Option<ModelRetryReleased> {
+    // 已追平的数据不构成对失败数据窗口的重试。派发、失败阻断和收尾均经过同一把闸。
+    let _activation = increment.epoch_activation_guard();
+    if increment.is_batch_running(dbnum)
+        || increment.peek_batch_failure(dbnum, 0).is_some_and(|entry| {
+            entry.cause == crate::runtime_exec::increment_host::ParkCause::DataBatch
+        })
+    {
+        return None;
+    }
     let failure = increment.release_batch_failure(dbnum);
+    if failure.is_some_and(|entry| entry.cause.is_some()) {
+        increment.lift_model_retry_blockers(dbnum);
+    }
     let backoff_cleared_roots = crate::model_domain::model_root_ledger::clear_backoff(dbnum);
     if failure.is_none() && backoff_cleared_roots == 0 {
         return None;
@@ -293,11 +305,29 @@ pub(crate) fn reported_file_facts(
     }
 }
 
+/// 普通增量的 0 仍按数据基线开窗。显式整库请求由任务在数据追平后单独规划。
+pub(crate) fn window_model_floor(
+    recovery: Option<i32>,
+    requested: Option<i32>,
+    chain: Option<&[u32]>,
+) -> Option<i32> {
+    // 请求中的旧会话可能已被合并。这时按原基线应用数据，执行体在末段补整库模型。
+    let retained = requested.filter(|floor| {
+        *floor > 0 && chain.is_some_and(|sessions| sessions.contains(&(*floor as u32)))
+    });
+    match (recovery, retained) {
+        (Some(left), Some(right)) if left > 0 => Some(left.min(right)),
+        (_, Some(right)) => Some(right),
+        (left, None) => left,
+    }
+}
+
 /// 单库冻结批次执行输入请求。
 pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) env: TaskEnv<'a>,
     pub(crate) project: &'a str,
     pub(crate) cand: &'a FileCandidate,
+    pub(crate) model_start_sesno: Option<i32>,
     pub(crate) previous_observed_sesno: i32,
     pub(crate) session_budget: Option<usize>,
     pub(crate) reinit_requested: bool,
@@ -306,6 +336,8 @@ pub(crate) struct DbnumExecRequest<'a> {
 
 /// 单库冻结批次执行结果汇总。
 pub(crate) struct DbnumExecOutcome {
+    /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
+    pub(crate) already_applied: bool,
     pub(crate) batch: Option<DataBatchResult>,
     pub(crate) unit_tasks: Vec<UnitTask>,
     pub(crate) warnings: Vec<String>,
@@ -2425,10 +2457,6 @@ impl<'a> ManualUpdateService<'a> {
                 },
                 cand.file_latest_sesno,
             );
-            // 人工执行是显式的重试指令：清掉该库的连败账（batch_worker 的
-            if source.is_manual() {
-                self.increment.reset_batch_failure(dbnum);
-            }
             to_enqueue.push(DiscoveredBatch {
                 project: cand.project.clone(),
                 dbnum,
@@ -2477,17 +2505,45 @@ impl<'a> ManualUpdateService<'a> {
             // 开 epoch → 装清单 → 入队 → 收养，一把活动闸、没有 `.await`：与启动 / 周期重扫
             // 互斥，两边谁也插不进对方中间；先装清单再入队与 increment_manager 同序。
             let _activation = self.increment.epoch_activation_guard();
-            let epoch_id = self.increment.begin_discovery();
-            self.increment
-                .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
-            self.increment.set_phase_totals(epoch_id, manifest_totals);
-            self.increment.set_shadowed(epoch_id, shadowed);
+            // 局部选择、无变化和在飞批次都不能用一份不完整的清单取代当前轮次。
+            let active = self.increment.initialization_snapshot();
+            let extend = active.epoch_id != 0
+                && (selected_dbnums.is_some() || to_enqueue.is_empty()
+                    || active.model_in_flight || !self.increment.running_data_dbnums().is_empty());
+            let epoch_id = if extend {
+                self.increment.merge_blockers(active.epoch_id, phase_blockers);
+                self.increment.merge_shadowed(active.epoch_id, shadowed);
+                active.epoch_id
+            } else {
+                let epoch_id = self.increment.begin_discovery();
+                self.increment
+                    .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
+                self.increment.set_phase_totals(epoch_id, manifest_totals);
+                self.increment.set_shadowed(epoch_id, shadowed);
+                epoch_id
+            };
             for mut found in to_enqueue {
                 found.epoch_id = epoch_id;
                 let dbnum = found.dbnum;
                 // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
                 // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
                 let outcome = self.increment.enqueue(&found, false);
+                if extend && outcome.entered_epoch {
+                    self.increment.adopt_rows(epoch_id, [crate::runtime_exec::increment_host::AdoptedRow {
+                        dbnum,
+                        task_id: outcome.info.task_id.clone(),
+                        phase: found.phase,
+                        held: false,
+                        from_epoch: epoch_id,
+                    }]);
+                }
+                // 只有确有后继行的显式重试才可清除该库的失败账。
+                if source.is_manual() && outcome.info.position > 0 {
+                    self.increment.reset_batch_failure(dbnum);
+                    if extend {
+                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
+                    }
+                }
                 // `previous_observed_sesno` 是 `merged_sesnos` 的基线，入队时冻结、随
                 // 队列行传给 worker，此后只活在内存里。2026-08-17 的九场景全红就是栽在
                 self.increment.debug_trace(TracePoint::Enqueue, dbnum, || {
@@ -2800,6 +2856,7 @@ impl<'a> ManualUpdateService<'a> {
             env,
             project,
             cand,
+            model_start_sesno,
             previous_observed_sesno,
             session_budget,
             reinit_requested,
@@ -2818,6 +2875,7 @@ impl<'a> ManualUpdateService<'a> {
                       initialization: Option<
             crate::runtime_exec::dbnum_initialize::InitializationOutcome,
         >| DbnumExecOutcome {
+            already_applied: false,
             batch,
             unit_tasks,
             warnings,
@@ -2836,6 +2894,7 @@ impl<'a> ManualUpdateService<'a> {
         };
         let skipped = |message: String, warnings: Vec<String>| -> DbnumExecOutcome {
             DbnumExecOutcome {
+                already_applied: false,
                 batch: Some(DataBatchResult {
                     dbnum,
                     db_type: cand.db_type.clone(),
@@ -2900,7 +2959,7 @@ impl<'a> ManualUpdateService<'a> {
         }
         let mut applied = verdict.applied_sesno();
         // 这一窗的模型左端（ADR-058 D4 修订 / ADR-079）：模型水位落后于数据水位时，
-        let model_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
+        let recovery_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
             applied,
             verdict
                 .prior
@@ -2940,7 +2999,7 @@ impl<'a> ManualUpdateService<'a> {
                     merged_watermark_wipe_reason(
                         sesnos,
                         i64::from(applied),
-                        model_floor.map(i64::from),
+                        recovery_floor.map(i64::from),
                         i64::from(cand.file_latest_sesno),
                     )
                 })
@@ -3202,7 +3261,10 @@ impl<'a> ManualUpdateService<'a> {
         {
             Ok(Some(plan)) => plan,
             Ok(None) => {
-                return finish(None, Vec::new(), warnings, side_actions, initialization);
+                return DbnumExecOutcome {
+                    already_applied: applied > 0 && applied == cand.file_latest_sesno,
+                    ..finish(None, Vec::new(), warnings, side_actions, initialization)
+                };
             }
             Err(e) => {
                 return finish(
@@ -3255,6 +3317,7 @@ impl<'a> ManualUpdateService<'a> {
         // Collect the window ONCE and hand it to the pipeline so the file is not
         let (start_sesno_time, end_sesno_time) =
             window_times_rfc3339(project, &cand.path, start_sesno, end_sesno);
+        let model_floor = window_model_floor(recovery_floor, model_start_sesno, chain_sesnos.as_deref());
         let resolved_model_base_sesno = chain_sesnos
             .as_deref()
             .and_then(|chain| {

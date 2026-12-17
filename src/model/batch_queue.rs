@@ -1,7 +1,7 @@
 //! The increment host as the model domains see it. The host lives in `runtime_exec`; the modules here
 //! that queue work (cross-library hand-off, catalogue reconcile) take this instead of the host.
 
-use aios_increment::{DiscoveredBatch, EnqueueOutcome, ParkedVerdict, QueueRow, WatchPolicy};
+use aios_increment::{DiscoveredBatch, EnqueueOutcome, QueueRow, WatchPolicy};
 
 pub trait BatchQueue: Send + Sync {
     fn watch_admits(&self, dbnum: u32) -> bool;
@@ -14,7 +14,7 @@ pub trait BatchQueue: Send + Sync {
 
     fn snapshot(&self) -> Vec<QueueRow>;
 
-    fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict>;
+    fn is_batch_failure_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32) -> bool;
 
     /// Queue a discovered batch the way the host does it (its ordering, task id and clock).
     fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome;
@@ -41,8 +41,8 @@ impl<T: BatchQueue + ?Sized> BatchQueue for std::sync::Arc<T> {
         (**self).snapshot()
     }
 
-    fn batch_failure_parked(&self, dbnum: u32, file_latest_sesno: i32) -> Option<ParkedVerdict> {
-        (**self).batch_failure_parked(dbnum, file_latest_sesno)
+    fn is_batch_failure_blocked_for_end(&self, dbnum: u32, file_latest_sesno: i32) -> bool {
+        (**self).is_batch_failure_blocked_for_end(dbnum, file_latest_sesno)
     }
 
     fn enqueue(&self, found: &DiscoveredBatch, hold: bool) -> EnqueueOutcome {

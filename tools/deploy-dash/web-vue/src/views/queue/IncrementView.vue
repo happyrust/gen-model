@@ -112,7 +112,7 @@ async function load(cursor = 0, pinned?: Pick<Report, 'a' | 'b'>) {
   clear();
   windowPair = pinned;
   if (!/^[1-9][0-9]*$/.test(db.value.trim()) || Number(db.value) > 0xffffffff) {
-    error.value = '请选择或输入有效的 DB 号';
+    error.value = '请填写有效 DB 号';
     return;
   }
   const query: Query = { dbnum: Number(db.value), by_name: byName.value, by_unit: byUnit.value, limit, cursor };
@@ -123,7 +123,7 @@ async function load(cursor = 0, pinned?: Pick<Report, 'a' | 'b'>) {
     query.b = pinned.b;
   } else if (batch.value) {
     if (manualWindow.value && !batchOptions.value.some(b => b.key === batch.value?.key)) {
-      error.value = '所选批次已移出列表，请重新选择';
+      error.value = '批次已移出，请重选';
       return;
     }
     query.from = batch.value.from;
@@ -156,14 +156,14 @@ async function load(cursor = 0, pinned?: Pick<Report, 'a' | 'b'>) {
       || (query.a != null && data.a !== query.a) || (query.b != null && data.b !== query.b)
       || (query.from != null && !(data.a != null && data.a > 0 && data.a < Number(query.from)))
       || !Array.isArray(data.items) || !Array.isArray(data.sites) || !Array.isArray(data.warnings)) {
-      throw new Error('结果与筛选条件不一致，请重新查询或检查服务版本');
+      throw new Error('筛选条件不一致，请重查');
     }
     result.value = data;
     windowPair = { a: data.a, b: data.b };
     sites.value = data.sites;
     page.value = cursor;
   } catch (e) {
-    if (request === serial) error.value = e instanceof Error ? e.message : '无法读取增量，请检查服务版本和连接';
+    if (request === serial) error.value = e instanceof Error ? e.message : '读取失败，请检查版本和连接';
   } finally {
     if (request === serial) busy.value = false;
   }
@@ -198,10 +198,10 @@ async function load(cursor = 0, pinned?: Pick<Report, 'a' | 'b'>) {
       <label>结束时间（不含）<input v-model="until" type="datetime-local" @input="changeTime"></label>
       <label class="iv-check"><input v-model="byName" type="checkbox">按名称</label>
       <label class="iv-check"><input v-model="byUnit" :disabled="byName" type="checkbox">按最小交付单元查看</label>
-      <label v-if="byName" class="iv-check" data-tip="仅隐藏坐标末位差异，保留尺寸和方向变化"><input v-model="ignoreRoundoff" type="checkbox" @change="load(0, windowPair)">忽略坐标尾差</label>
+      <label v-if="byName" class="iv-check" data-tip="只忽略坐标末位差异"><input v-model="ignoreRoundoff" type="checkbox" @change="load(0, windowPair)">忽略坐标尾差</label>
       <button class="iv-go" :disabled="busy" type="submit">查询</button>
     </form>
-    <p class="iv-hint">{{ byName ? '按名称只列变化单元，隐藏纯换号。' : byUnit ? '按参考号汇总到最近的交付单元。' : '每个变化构件一行。' }}两端 SITE 均可命中，时间按本地时区填写。</p>
+    <p class="iv-hint">{{ byName ? '按名称只列变化单元，隐藏纯换号。' : byUnit ? '按参考号汇总单元。' : '每个变化构件一行。' }}两端 SITE 均可匹配，使用本地时间。</p>
     <p v-if="busy" role="status">正在读取历史会话并比较…</p>
     <p v-else-if="error" class="iv-error" role="alert">{{ error }}</p>
     <template v-else-if="result">

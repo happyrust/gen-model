@@ -1,12 +1,11 @@
 //! 房间层级树（plant3d-web ADR 0068；计划
 //! `plant3d-web/docs/plans/2026-09-20-spatial-room-hierarchy-tree-plan.md` §4.1 / §4.2）：
 //! - `GET /api/v1/spatial/nearby/tree`（[`crate::spatial::query::nearby_tree`]）：同 `nearby` 的一次查询，
-//!   `rooms=` 必填，命中不分页、按 refno 去重后折成 **房间 → 专业 → 最小交付单元类型 → 单元 → 构件**，
+//!   未选择房间时自动归房，命中不分页、按 refno 去重后折成 **房间 → 专业 → 最小交付单元类型 → 单元 → 构件**，
 //!   不属于任何单元的构件归专业下的「其他构件」按 noun 分；
 //! - `GET /api/v1/spatial/rooms/{refno}/tree`（[`room_tree_params`]）：以房间自身的包围盒为范围、`rooms=` 它自己的同一棵树，
-//! 两层新信息都在服务端补：**构件属于哪几间所选房间**来自 `rooms=` 解算时顺手保留的 `RoomScope::member_rooms`
-//! `total_count` 只算一次，叶子上带 `shared_rooms`。叶子随树内联（refno / noun / 距离，不带名字），叶子放置数超过
-//! **直段**（`tubes=1`，plant3d-web 方案 B，2026-09-22；计划 `docs/plans/2026-09-22-room-tree-tube-segments-backend-dev-plan.md`）：
+//! 房间归属由本次查询解算，跨房构件在各房间分别列出，全局按 Refno 去重。
+//! 构件与可选直段共用明细预算，超过上限后可展开单组，或按完整单元分批读取。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
@@ -18,10 +17,12 @@ use serde::Serialize;
 use crate::model_domain::generation_root::{is_coarse_hierarchy_noun, is_delivery_unit_noun};
 use crate::spatial::discipline::Lineage;
 use crate::spatial::query::{
-    BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Filtered, Hit,
-    MAX_RADIUS_MM, RawSpatialQuery, Scan, SortBy, SpatialQueryParams, filter_candidates,
-    keyword_matches, measure_box_in_range, parse_f32, response_warnings, sort_hits,
+    BoxJson, CANDIDATE_CAP, COVERAGE, Center, CenterJson, ElementAttributes, Hit,
+    MAX_RADIUS_MM, RawSpatialQuery, Scan, SortBy, SpatialQueryParams, filter_hits,
+    Revision, box_key, keyword_matches, match_revision, measure_box_in_range, parse_f32,
+    response_warnings, sort_hits,
 };
+use crate::spatial::room_range::{Coverage, RoomIntersections};
 use crate::spatial::rooms::{RoomScope, RoomStatusJson};
 use crate::spatial::state::SpatialTreeState;
 use crate::spatial::tree_tubes::TubeRecord;
@@ -163,11 +164,12 @@ pub fn unit_root_of_shared(lineage: &dyn Lineage, epoch: u64, refno: RefU64) -> 
 
 // 参数
 
-/// 叶子超上限之后「只取这一组」的选择器：`unit=<单元 refno>` 或 `other_noun=<NOUN>`。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 叶子超上限后，按单组或按批次取回明细。单组支持 `unit=<单元 refno>` 或 `other_noun=<NOUN>`。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LeafSelector {
     Unit(RefU64),
     OtherNoun(String),
+    Page(std::num::NonZeroUsize),
 }
 
 impl LeafSelector {
@@ -187,8 +189,26 @@ impl LeafSelector {
         }
     }
 
+    pub fn parse_request(
+        unit: Option<&str>,
+        other_noun: Option<&str>,
+        leaf_page: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let selected = Self::parse(unit, other_noun)?;
+        let Some(page) = leaf_page.map(str::trim).filter(|text| !text.is_empty()) else {
+            return Ok(selected);
+        };
+        if selected.is_some() {
+            return Err("leaf_page 不能与 unit 或 other_noun 同时使用".into());
+        }
+        page.parse()
+            .map(|page| Some(Self::Page(page)))
+            .map_err(|_| "leaf_page 必须为正整数".into())
+    }
+
     fn label(&self) -> String {
         match self {
+            Self::Page(page) => format!("leaf_page:{page}"),
             Self::Unit(refno) => format!("unit:{refno}"),
             Self::OtherNoun(noun) => format!("other_noun:{noun}"),
         }
@@ -206,6 +226,8 @@ pub(crate) const TUBE_UNIT_NOUNS: &[&str] = &["BRAN"];
 /// 树路由的额外选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeOptions {
+    /// 只扩充房间节点。构件、直管和明细分页仍然由原查询决定。
+    pub include_intersecting_rooms: bool,
     pub leaf_cap: usize,
     pub only: Option<LeafSelector>,
     /// `tubes=1`（计划 §2.1；D6 缺省**关**）：BRAN 单元下补直段行（[`TreeTube`]）与各层 `tube_count`。关着时响应与不认识
@@ -216,7 +238,13 @@ pub struct TreeOptions {
 
 impl Default for TreeOptions {
     fn default() -> Self {
-        Self { leaf_cap: DEFAULT_LEAF_CAP, only: None, tubes: false, tube_root_cap: DEFAULT_TUBE_ROOT_CAP, }
+        Self {
+            include_intersecting_rooms: false,
+            leaf_cap: DEFAULT_LEAF_CAP,
+            only: None,
+            tubes: false,
+            tube_root_cap: DEFAULT_TUBE_ROOT_CAP,
+        }
     }
 }
 
@@ -361,6 +389,8 @@ pub struct TreeSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeRoom {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub intersects_range: bool,
     pub refno: String,
     pub room_num: String,
     pub name: Option<String>,
@@ -373,6 +403,10 @@ pub struct TreeRoom {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_intersections: Option<Coverage>,
+    pub match_revision: String,
+    pub tree_revision: String,
     pub center: CenterJson,
     pub radius: f32,
     pub shape: &'static str,
@@ -392,7 +426,10 @@ pub struct TreeResponse {
     pub leaf_cap: usize,
     /// 叶子放置数（跨房构件每间房各算一次）。
     pub leaf_count: usize,
-    /// 只按选择器内联了一组时是哪一组（`unit:a_b` / `other_noun:PANE`）。
+    /// 只在请求了 leaf_page 且叶子超过内联上限时返回。完整单元与 noun 组不跨批。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leaf_pages: Option<usize>,
+    /// 按选择器内联的一组或一批（`unit:a_b` / `other_noun:PANE`）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inlined: Option<String>,
     pub delivery_unit_types: Vec<String>,
@@ -422,9 +459,42 @@ struct SpecAcc {
     others: BTreeMap<String, Vec<usize>>,
 }
 
+/// 客户端需要按场景加载状态过滤时，批量读取明细。用与单组展开相同的身份跨房、
+/// 跨专业合并，按稳定顺序分批。单独一组就超过预算时占一批，与单组展开的边界一致。
+fn leaf_batch(
+    per_room: &[BTreeMap<i64, SpecAcc>],
+    cap: usize,
+    requested: usize,
+) -> (usize, HashSet<LeafSelector>) {
+    let mut sizes = BTreeMap::<LeafSelector, usize>::new();
+    for spec in per_room.iter().flat_map(|room| room.values()) {
+        for (refno, unit) in spec.units.values().flatten() {
+            *sizes.entry(LeafSelector::Unit(*refno)).or_default() +=
+                unit.members.len() + unit.tubes.len();
+        }
+        for (noun, members) in &spec.others {
+            *sizes.entry(LeafSelector::OtherNoun(noun.clone())).or_default() += members.len();
+        }
+    }
+    let mut selected = HashSet::new();
+    let (mut page, mut used) = (1, 0);
+    for (key, size) in sizes {
+        if used > 0 && used + size > cap {
+            page += 1;
+            used = 0;
+        }
+        used += size;
+        if page == requested {
+            selected.insert(key);
+        }
+    }
+    (page, selected)
+}
+
 /// 折树的第一段产物（计划 §2.2）：过滤 / 排 / 去重 / 单元 / 折入 `per_room` 都做完了，只差直段与出响应。
 /// [`TreeDraft::tube_roots`] 说要读哪些根。`tubes` 关着时 [`assemble_tree`] 直接 `finish(None)`，行为与拆分前逐字节相同。
 pub struct TreeDraft {
+    intersections: Option<RoomIntersections>,
     state: SpatialTreeState,
     center: Center,
     candidate_count: usize,
@@ -469,7 +539,7 @@ struct TubeHit {
 }
 
 /// 锁外的后半程第一段：与 `nearby` 同一条过滤链 → 按距离排、按 refno 去重 → 每条命中解「属于哪几间房」「属于哪个单元」→ 折入
-/// 房间 → 专业 → 单元类型 → 单元 / 其他构件的累加器。`scope` 是 `rooms=` 解出来的成员集（树路由要求必给）。
+/// 房间 → 专业 → 单元类型 → 单元 / 其他构件的累加器。`scope` 包含自动归房或显式选房的成员集。
 pub fn draft_tree(
     scan: Scan,
     params: &SpatialQueryParams,
@@ -486,16 +556,16 @@ pub fn draft_tree(
     } else {
         HashSet::new()
     };
-    let Filtered { mut hits, .. } = filter_candidates(
+    let mut params = params.clone();
+    params.dedup_refno = true;
+    let mut hits = filter_hits(
         scan.candidates,
-        params,
+        &params,
         &scan.center,
         attrs,
         params.rooms.as_ref().map(|_| scope),
     );
     sort_hits(&mut hits, SortBy::Distance);
-    let mut seen = HashSet::new();
-    hits.retain(|hit| seen.insert(hit.refno));
 
     let room_count = scope.rooms.len();
     let all_rooms: Vec<usize> = (0..room_count).collect();
@@ -532,11 +602,12 @@ pub fn draft_tree(
     }
 
     TreeDraft {
+        intersections: None,
         state: scan.state,
         center: scan.center,
         candidate_count,
         truncated_candidates: scan.truncated_candidates,
-        params: params.clone(),
+        params,
         options: options.clone(),
         hits,
         candidate_refnos,
@@ -559,6 +630,21 @@ pub fn assemble_tree(
 }
 
 impl TreeDraft {
+    /// 只对主动要求的树扫描本次归属所用的房间模型。缺少模型也返回明确的覆盖状态。
+    pub(super) fn with_room_model(
+        mut self,
+        model: Option<&crate::room::resident::ResidentRoomModel>,
+    ) -> Self {
+        if self.options.include_intersecting_rooms {
+            self.intersections = Some(crate::spatial::room_range::intersecting_rooms(
+                model,
+                &self.center,
+                &self.params,
+            ));
+        }
+        self
+    }
+
     /// 每个 BRAN 单元出现在哪几间房、各在哪个专业下（第一个碰到的 `spec_value`）；`(距离, refno)` 用来排读根顺序。
     fn tube_unit_slots(&self) -> BTreeMap<RefU64, Vec<(usize, i64)>> {
         let mut slots: BTreeMap<RefU64, Vec<(usize, i64)>> = BTreeMap::new();
@@ -762,6 +848,7 @@ impl TreeDraft {
         };
         let total_tube_count = tube_hits.len();
         let Self {
+            intersections,
             state,
             center,
             candidate_count,
@@ -774,10 +861,31 @@ impl TreeDraft {
             leaf_count,
             per_room,
         } = self;
+        let match_revision = match_revision(&params, &center, &hits, truncated_candidates);
+        let mut revision = Revision::new(b"spatial-tree-v1");
+        revision.add((
+            &match_revision, &scope.definition_version, unit_types, tubes_on, tubes_on && supplement.truncated,
+        ));
+        let room_intersections = options.include_intersecting_rooms.then(|| {
+            intersections.as_ref().map_or(Coverage::Unavailable, |result| result.coverage)
+        });
+        if let Some(coverage) = room_intersections {
+            revision.add(("room-intersections-v1", coverage));
+        }
         let total_count = hits.len();
         let room_count = scope.rooms.len();
-        let inline_all = options.only.is_none() && leaf_count <= options.leaf_cap;
-        let inline_for = |selected: bool| inline_all || (options.only.is_some() && selected);
+        let inline_all = leaf_count <= options.leaf_cap
+            && matches!(options.only, None | Some(LeafSelector::Page(_)));
+        let batch = match &options.only {
+            Some(LeafSelector::Page(page)) if !inline_all => {
+                Some(leaf_batch(&per_room, options.leaf_cap, page.get()))
+            }
+            _ => None,
+        };
+        let inline_for = |key: &LeafSelector| {
+            inline_all || options.only.as_ref() == Some(key)
+                || batch.as_ref().is_some_and(|(_, keys)| keys.contains(key))
+        };
         let leaf = |index: usize| TreeLeaf {
             refno: hits[index].refno.to_string(),
             noun: hits[index].noun.trim().to_ascii_uppercase(),
@@ -815,27 +923,45 @@ impl TreeDraft {
         let mut rooms_out = Vec::with_capacity(room_count);
         for room_index in order {
             let room_ref = &scope.rooms[room_index];
+            let intersects_range = intersections.as_ref().is_some_and(|r| r.rooms.contains(&room_ref.refno));
+            if params.rooms.is_none() && per_room[room_index].is_empty() && !intersects_range {
+                continue;
+            }
+            if room_intersections.is_some() {
+                revision.add(intersects_range);
+            }
+            let name = RefU64::from_str(&room_ref.refno).ok().and_then(|refno| attrs.name_of(refno));
+            revision.add((&room_ref.refno, &room_ref.room_num, &name, per_room[room_index].len()));
             let mut specs_out = Vec::new();
             let mut room_total = 0usize;
             let mut room_tubes = 0usize;
             for (spec_value, acc) in &per_room[room_index] {
+                revision.add((spec_value, acc.units.len(), acc.others.len()));
                 let mut unit_types_out = acc
                     .units
                     .iter()
                     .map(|(noun, units)| {
+                        revision.add((noun, units.len()));
                         let mut units_out = units
                             .iter()
                             .map(|(refno, unit)| {
-                                let selected =
-                                    matches!(&options.only, Some(LeafSelector::Unit(picked)) if picked == refno);
+                                // members 是命中版本中稳定的全量下标，选择器只控制响应内联。
+                                let name = unit.root.as_ref().map(|root| &root.name).filter(|name| !name.is_empty());
+                                revision.add((refno.0, name, &unit.members, unit.tubes.len()));
+                                for index in &unit.tubes {
+                                    let hit = &tube_hits[*index];
+                                    let record = &hit.record;
+                                    revision.add((
+                                        record.bran.0, record.from.0, record.to.0, record.ordinal,
+                                        &hit.from_noun, &hit.to_noun, hit.distance, record.length,
+                                        box_key(&record.aabb), record.invalid, hit.rooms.len(),
+                                    ));
+                                }
+                                let selected = inline_for(&LeafSelector::Unit(*refno));
                                 TreeUnit {
                                     refno: refno.to_string(),
                                     noun: noun.clone(),
-                                    name: unit
-                                        .root
-                                        .as_ref()
-                                        .map(|root| root.name.clone())
-                                        .filter(|name| !name.is_empty()),
+                                    name: name.cloned(),
                                     count: unit.members.len(),
                                     tube_count: tubes_on.then_some(unit.tubes.len()),
                                     min_distance: unit
@@ -843,9 +969,9 @@ impl TreeDraft {
                                         .first()
                                         .map(|first| hits[*first].distance)
                                         .unwrap_or(0.0),
-                                    elements: inline_for(selected)
+                                    elements: selected
                                         .then(|| unit.members.iter().map(|member| leaf(*member)).collect()),
-                                    tubes: (tubes_on && inline_for(selected))
+                                    tubes: (tubes_on && selected)
                                         .then(|| unit.tubes.iter().map(|index| tube(*index)).collect()),
                                 }
                             })
@@ -877,13 +1003,13 @@ impl TreeDraft {
                     .others
                     .iter()
                     .map(|(noun, members)| {
-                        let selected =
-                            matches!(&options.only, Some(LeafSelector::OtherNoun(picked)) if picked == noun);
+                        revision.add((noun, members));
+                        let selected = inline_all || inline_for(&LeafSelector::OtherNoun(noun.clone()));
                         TreeOtherNoun {
                             noun: noun.clone(),
                             count: members.len(),
                             min_distance: members.first().map(|first| hits[*first].distance).unwrap_or(0.0),
-                            elements: inline_for(selected)
+                            elements: selected
                                 .then(|| members.iter().map(|member| leaf(*member)).collect()),
                         }
                     })
@@ -909,15 +1035,11 @@ impl TreeDraft {
                     others: TreeOthers { count: others_count, by_noun, },
                 });
             }
-            if params.rooms.is_none() && room_total == 0 && room_tubes == 0 {
-                continue;
-            }
             rooms_out.push(TreeRoom {
+                intersects_range,
                 refno: room_ref.refno.clone(),
                 room_num: room_ref.room_num.clone(),
-                name: RefU64::from_str(&room_ref.refno)
-                    .ok()
-                    .and_then(|refno| attrs.name_of(refno)),
+                name,
                 count: room_total,
                 tube_count: tubes_on.then_some(room_tubes),
                 specs: specs_out,
@@ -934,6 +1056,9 @@ impl TreeDraft {
             if scope.library_alignment_current == Some(false) {
                 warnings.push("房间归属不是当前代，分组可能过期；未归属构件仍保留".to_string());
             }
+        }
+        if let Some(warning) = room_intersections.and_then(Coverage::warning) {
+            warnings.push(warning.to_string());
         }
         if tubes_on && supplement.truncated {
             warnings.push(format!(
@@ -956,6 +1081,9 @@ impl TreeDraft {
             room_status.matched = total_count;
         }
         TreeResponse {
+            room_intersections,
+            match_revision,
+            tree_revision: revision.finish(),
             center: CenterJson::from(&center),
             radius: params.radius,
             shape: params.shape.as_str(),
@@ -968,7 +1096,8 @@ impl TreeDraft {
             leaves_inline: inline_all,
             leaf_cap: options.leaf_cap,
             leaf_count,
-            inlined: options.only.as_ref().map(LeafSelector::label),
+            leaf_pages: batch.map(|(pages, _)| pages),
+            inlined: options.only.as_ref().filter(|_| !inline_all).map(LeafSelector::label),
             delivery_unit_types: unit_types.to_vec(),
             rooms: rooms_out,
             room_status,
@@ -1203,6 +1332,98 @@ mod tests {
             .as_ref()
             .map(|leaves| leaves.iter().map(|leaf| leaf.refno.clone()).collect())
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn room_intersections_extend_only_the_tree_even_when_no_elements_match() {
+        let (tree, attrs, mut scope) = fixture();
+        scope.rooms.push(RoomRef {
+            refno: refno(53).to_string(),
+            room_num: "R3".into(),
+        });
+        scope.rooms.push(RoomRef {
+            refno: refno(54).to_string(),
+            room_num: "R4".into(),
+        });
+        scope.rooms.push(RoomRef {
+            refno: "unassigned".into(),
+            room_num: "未归属房间".into(),
+        });
+        scope.member_rooms.insert(refno(5), vec![4]);
+        let build = |enabled: bool, only, empty: bool| {
+            let mut params = origin_params("");
+            if empty {
+                params.nouns.insert("ABSENT".into());
+            }
+            let scan = scan_tree(
+                &tree,
+                SpatialTreeState::Ready,
+                &params,
+                None,
+                &ModelMemoryStore::default(),
+            )
+            .unwrap();
+            let options = TreeOptions {
+                only,
+                leaf_cap: 1,
+                include_intersecting_rooms: enabled,
+                ..Default::default()
+            };
+            let mut draft = draft_tree(scan, &params, &attrs, &scope, &options);
+            if enabled {
+                draft.intersections = Some(RoomIntersections {
+                    coverage: Coverage::Complete,
+                    rooms: [refno(51).to_string(), refno(53).to_string()].into(),
+                });
+            }
+            draft.finish(&attrs, &scope, &types(), None)
+        };
+        let base = build(false, None, false);
+        let plain = serde_json::to_value(&base).unwrap();
+        assert!(plain.get("room_intersections").is_none());
+        assert!(
+            plain["rooms"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r.get("intersects_range").is_none())
+        );
+        assert_eq!(base.rooms.len(), 3);
+        let extended = build(true, None, false);
+        assert_eq!(extended.match_revision, base.match_revision);
+        assert_ne!(extended.tree_revision, base.tree_revision);
+        assert_eq!(extended.total_count, base.total_count);
+        assert_eq!(extended.leaf_count, base.leaf_count);
+        assert_eq!(extended.room_status.matched, base.room_status.matched);
+        assert_eq!(extended.room_status.rooms.len(), 3);
+        assert_eq!(extended.rooms.len(), 4);
+        let r3 = extended.rooms.iter().find(|r| r.room_num == "R3").unwrap();
+        assert!(r3.intersects_range && r3.count == 0 && r3.specs.is_empty());
+        assert_eq!(
+            extended.rooms.iter().filter(|r| r.intersects_range).count(),
+            2
+        );
+        for only in [
+            LeafSelector::Unit(refno(10)),
+            LeafSelector::Page(1.try_into().unwrap()),
+        ] {
+            let partial = build(true, Some(only), false);
+            assert_eq!(partial.tree_revision, extended.tree_revision);
+            assert_eq!(partial.match_revision, extended.match_revision);
+        }
+        let no_hits = build(true, None, true);
+        assert_eq!(no_hits.rooms.len(), 2);
+        assert!(
+            no_hits
+                .rooms
+                .iter()
+                .all(|r| r.intersects_range && r.specs.is_empty())
+        );
+        assert_eq!((no_hits.total_count, no_hits.leaf_count), (0, 0));
+        assert_eq!(
+            serde_json::to_value(&no_hits).unwrap()["room_intersections"],
+            "complete"
+        );
     }
 
     #[test]
@@ -1540,6 +1761,120 @@ mod tests {
     }
 
     #[test]
+    fn spatial_revisions_cover_the_same_matches_and_all_hidden_details() {
+        use crate::spatial::query::{assemble_nearby, assemble_nearby_refnos};
+        let (tree, attrs, scope) = fixture();
+        let params = origin_params(&format!("{},{}", refno(51), refno(52)));
+        let scan = scan_tree(&tree, SpatialTreeState::Ready, &params, None, &ModelMemoryStore::default()).unwrap();
+        let legacy = assemble_nearby(scan.clone(), &params, &attrs, Some(&scope));
+        let legacy_ids = assemble_nearby_refnos(scan.clone(), &params, &attrs, Some(&scope));
+        assert!(serde_json::to_value(legacy).unwrap().get("match_revision").is_none());
+        assert!(serde_json::to_value(legacy_ids).unwrap().get("match_revision").is_none());
+
+        let mut list = params.clone();
+        list.dedup_refno = true;
+        list.per_page = 1;
+        list.page = 2;
+        list.sort = SortBy::Name;
+        let page = assemble_nearby(scan.clone(), &list, &attrs, Some(&scope));
+        let ids = assemble_nearby_refnos(scan.clone(), &list, &attrs, Some(&scope));
+        let page = serde_json::to_value(page).unwrap();
+        let ids = serde_json::to_value(ids).unwrap();
+        let matches = page["match_revision"].as_str().expect("去重列表要返回命中版本");
+        assert!(!matches.is_empty());
+        assert_eq!(matches, ids["match_revision"]);
+
+        let fetch = |only, scope: &RoomScope, attrs: &TableAttrs, tubes| {
+            let options = tubes_on(TreeOptions { only, leaf_cap: 1, ..Default::default() });
+            let tree = draft_tree(scan.clone(), &params, attrs, scope, &options)
+                .finish(attrs, scope, &types(), Some(tubes));
+            let json = serde_json::to_value(tree).unwrap();
+            assert_eq!(matches, json["match_revision"]);
+            json["tree_revision"].as_str().expect("树要返回完整明细版本").to_owned()
+        };
+        let base = fetch(None, &scope, &attrs, supplement());
+        assert!(!base.is_empty());
+        for only in [
+            LeafSelector::Unit(refno(10)),
+            LeafSelector::OtherNoun("PANE".into()),
+            LeafSelector::Page(2.try_into().unwrap()),
+        ] {
+            assert_eq!(base, fetch(Some(only), &scope, &attrs, supplement()));
+        }
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap().reverse();
+        assert_eq!(base, fetch(None, &scope, &attrs, tubes));
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap()[0].ordinal += 1;
+        assert_ne!(base, fetch(None, &scope, &attrs, tubes));
+        let mut tubes = supplement();
+        tubes.by_root.get_mut(&refno(10)).unwrap()[0].length += 1.0;
+        assert_ne!(base, fetch(None, &scope, &attrs, tubes));
+        let mut refreshed = scope.clone();
+        refreshed.definition_version = Some("new-room-definition".into());
+        assert_ne!(base, fetch(None, &refreshed, &attrs, supplement()));
+        let mut moved = scope.clone();
+        moved.member_rooms.insert(refno(1), vec![1]);
+        assert_ne!(base, fetch(None, &moved, &attrs, supplement()));
+        let mut renamed = attrs;
+        renamed.units.insert(refno(3), unit(21, "EQUI", "/E21"));
+        assert_ne!(base, fetch(None, &scope, &renamed, supplement()));
+    }
+
+    #[test]
+    fn leaf_pages_cover_every_placement_once_with_units_and_tubes_kept_together() {
+        assert!(LeafSelector::parse_request(None, None, Some("0")).is_err());
+        assert!(LeafSelector::parse_request(None, None, Some("-1")).is_err());
+        assert!(LeafSelector::parse_request(None, Some("PANE"), Some("2")).is_err());
+        assert!(LeafSelector::parse_request(Some("1/1"), None, Some("2")).is_err());
+        let fetch = |page: usize, leaf_cap| {
+            let only = LeafSelector::parse_request(None, None, Some(&page.to_string())).unwrap();
+            tube_tree_of(&tubes_on(TreeOptions { leaf_cap, only, ..TreeOptions::default() })).0
+        };
+        let full = tube_tree_of(&tubes_on(TreeOptions { leaf_cap: 14, ..TreeOptions::default() })).0;
+        assert_eq!(fetch(1, 14), full, "小树仍然直接内联");
+        for cap in [1, 3, 7, 10] {
+            let pages = fetch(1, cap).leaf_pages.unwrap();
+            let mut seen = HashMap::new();
+            let mut total = 0;
+            for n in 1..=pages {
+                let partial = fetch(n, cap);
+                assert_eq!(partial.match_revision, full.match_revision);
+                assert_eq!(partial.tree_revision, full.tree_revision);
+                assert_eq!(partial.total_count, full.total_count);
+                assert_eq!(partial.total_tube_count, full.total_tube_count);
+                assert_eq!(partial.inlined, Some(format!("leaf_page:{n}")));
+                assert_eq!(partial.leaf_pages, Some(pages));
+                let mut rows = 0;
+                let mut groups = HashSet::new();
+                for spec in partial.rooms.iter().flat_map(|room| &room.specs) {
+                    for unit in spec.unit_types.iter().flat_map(|group| &group.units) {
+                        assert_eq!(unit.elements.is_some(), unit.tubes.is_some());
+                        if let Some(leaves) = &unit.elements {
+                            assert_eq!(leaves.len(), unit.count);
+                            groups.insert(unit.refno.clone());
+                            rows += leaves.len() + unit.tubes.as_ref().unwrap().len();
+                        }
+                    }
+                    for group in &spec.others.by_noun {
+                        if let Some(leaves) = &group.elements {
+                            assert_eq!(leaves.len(), group.count);
+                            groups.insert(group.noun.clone());
+                            rows += leaves.len();
+                        }
+                    }
+                }
+                assert!(rows > 0 && (rows <= cap || groups.len() == 1));
+                for group in groups {
+                    assert!(seen.insert(group, n).is_none(), "同一单元不能跨批");
+                }
+                total += rows;
+            }
+            assert_eq!(total, full.leaf_count);
+        }
+    }
+
+    #[test]
     fn tube_rows_share_the_leaf_cap_and_the_unit_selector() {
         let (capped, _) = tube_tree_of(&tubes_on(TreeOptions { leaf_cap: 10,..TreeOptions::default() }));
         assert!(!capped.leaves_inline, "7 + 7 > 10");
@@ -1684,6 +2019,43 @@ mod tests {
         assert_eq!(excluded.total_tube_count, Some(2), "BRAN 11 的 f / g 照列");
         let included = run(&query("true"));
         assert_eq!(included.total_tube_count, Some(2 + 4), "include_self=true 才连它自己的直段一起列");
+    }
+
+    #[test]
+    fn room_path_and_equivalent_explicit_queries_share_revisions() {
+        use crate::spatial::query::{assemble_nearby, assemble_nearby_refnos};
+        let room = refno(51);
+        let path = room_tree_params(room, &RawSpatialQuery {
+            radius: Some("25".into()), ..Default::default()
+        }).unwrap();
+        let query = SpatialQueryParams::parse(&RawSpatialQuery {
+            refno: Some(RefnoEnum::from(room).to_pdms_str()),
+            rooms: Some(room.to_string()),
+            radius: Some("25.0".into()),
+            shape: Some("CUBE".into()),
+            dedup_refno: Some("true".into()),
+            ..Default::default()
+        }).unwrap();
+        let tree = AccelerationTree::load(vec![
+            entry(51, "FRMW", [0.0; 3], [1.0; 3]),
+            entry(1, "VALV", [2.0; 3], [3.0; 3]),
+        ]);
+        let scope = room_scope_with_member_rooms(
+            vec![RoomRef { refno: room.to_string(), room_num: "R1".into() }],
+            [(refno(1), vec![0])], 0,
+        );
+        let attrs = TableAttrs::default();
+        let scan = |params| scan_tree(&tree, SpatialTreeState::Ready, params, None, &ModelMemoryStore::default()).unwrap();
+        let fetch = |params| assemble_tree(scan(params), params, &attrs, &scope, &types(), &TreeOptions::default());
+        let by_path = fetch(&path);
+        let by_query = fetch(&query);
+        assert_eq!(by_path.total_count, 1);
+        assert_eq!(by_path.match_revision, by_query.match_revision);
+        assert_eq!(by_path.tree_revision, by_query.tree_revision);
+        let list = assemble_nearby(scan(&query), &query, &attrs, Some(&scope));
+        let ids = assemble_nearby_refnos(scan(&query), &query, &attrs, Some(&scope));
+        assert_eq!(list.match_revision, ids.match_revision);
+        assert_eq!(list.match_revision, Some(by_path.match_revision));
     }
 
     #[test]
