@@ -3,7 +3,7 @@
 //! 供 `GET /api/v1/rooms/audit` 与部署面板读。
 //!
 //! - 不改房间边、不影响生成成败；自动快照只在进程内，手动报告按轮保存。
-//! - 复核在**一条专用后台线程**上跑（判定器内部的 rayon 并行限在一台单线程池里），不抢生成的线程池。
+//! - 复核用专用线程池。自动复核串行，手动复核遵守几何并发额度，最多使用 4 个线程。
 //! - 投影里没有的根（重启前发布的）经 `durable_records_of_root` 从库上读回几何；持久档再读一次这一根构件的
 //!   `room_relate`，与当前计算对比出「库里的边过期」。库读借提交方的 tokio 运行时（`Handle::block_on`）。
 //! - 队列有上限 [`QUEUE_CAP`]；满了这一批不复核，只记进 `skipped_batches`，面板照实显示。
@@ -420,7 +420,7 @@ fn sender() -> &'static SyncSender<Job> {
                     .build()
                     .expect("room audit pool");
                 let manual_pool = rayon::ThreadPoolBuilder::new()
-                    .num_threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(4)))
+                    .num_threads(crate::store_ops::concurrency::resident_workers(4))
                     .thread_name(|i| format!("room-manual-{i}"))
                     .build()
                     .ok();
