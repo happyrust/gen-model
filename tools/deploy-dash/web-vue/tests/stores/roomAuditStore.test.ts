@@ -54,9 +54,9 @@ describe('一句话结论（auditHead）', () => {
     const bad = auditHead(okData());
     const ok = auditHead(okData({ problems: 0, skipped_batches: 2 }));
     const run = auditHead(okData({ state: 'running', queued: 4 }));
-    const off = auditHead(okData({ configured: false, problems: 0 }));
+    const off = auditHead(okData({ configured: false, problems: 0, dbnums: [{ ...db7997, failures_total: 0, problems_total: 0 }] }));
     expect([bad.tone, bad.text, ok.tone, ok.text, run.text, run.canRun, off.restart, off.text].join('|'))
-      .toBe('bad|复核发现 3 处问题|ok|复核结果全部一致；队列满跳过 2 批|复核进行中，排队 4 批|true|true|复核结果全部一致（已关闭，重启后端后停止复核）');
+      .toBe('bad|复核发现 3 处问题|warn|复核尚不完整，请核对复核范围与失败记录；队列满跳过 2 批|复核进行中，排队 4 批|true|true|复核结果全部一致（已关闭，重启后端后停止复核）');
   });
 });
 
@@ -145,6 +145,37 @@ describe('开关与「复核整库」发出的请求', () => {
     await s.runDbnum(7997);
     expect(s.msg.startsWith('复核没有开始：')).toBe(true);
   });
+  it('准备大库时显示进度并防止重复提交，超时后只查状态，不断言任务未开始', async () => {
+    let finish!: () => void;
+    answer = (_, o) => o.method === 'POST'
+      ? new Promise(resolve => { finish = () => resolve(json({ message: '等待后端响应超时' }, 502)); })
+      : json(okData());
+    const s = useRoomAuditStore();
+    const pending = s.runDbnum(7997);
+    expect(s.busy).toBe(true);
+    expect(s.msg).toContain('正在准备');
+    void s.runAll();
+    void s.runDbnum(7997);
+    finish();
+    await pending;
+    expect(writes()).toHaveLength(1);
+    expect(s.msg).toContain('未确认');
+    expect(s.msg).not.toContain('没有开始');
+    expect(s.busy).toBe(false);
+    expect(sent.at(-1)?.url).toMatch(/rooms\/audit$/);
+  });
+  it('复核全部库的网络中断也不自动重发，仍能读到后台进度', async () => {
+    answer = (_, o) => {
+      if (o.method === 'POST') throw new TypeError('network');
+      return json(okData({ state: 'running' }));
+    };
+    const s = useRoomAuditStore();
+    await s.runAll();
+    expect(s.data.state).toBe('running');
+    expect(s.msg).not.toContain('没有开始');
+    expect(s.msg).toContain('未确认');
+    expect(writes()).toEqual(['POST /v1/rooms/audit/run {}']);
+  });
 });
 describe('构件七类与最小交付单元（新后端）', () => {
   const db: Data = {
@@ -186,9 +217,12 @@ describe('构件七类与最小交付单元（新后端）', () => {
     expect(auditUnitRows(data(), null, 'wrong', false).map((u) => u.root).join()).toBe('17/1');
   });
   it('一句话结论按构件说，只有房间号缺失时是黄；角标不算房间号缺失', () => {
-    const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, classes: { no_room: 1, correct: 5 } }] });
+    const onlyNoRoom = data({ problems: 1, dbnums: [{ ...db, roots: 5, failures_total: 0, stored_unchecked_roots: 0,
+      problems_total: 0, classes: { no_room: 1, correct: 5 } }] });
+    expect(auditHead({ ...onlyNoRoom, last_error: 'private' }).text).toContain('部分结果待核对');
+    expect(auditHead({ ...onlyNoRoom, last_error: 'private' }).text).not.toContain('private');
     expect([auditHead(data()).text, auditHead(data()).tone, auditHead(onlyNoRoom).text, auditHead(onlyNoRoom).tone].join('|'))
-      .toBe('复核发现 4 个构件有问题（其中房间号缺失 1 个）|bad|复核发现 1 个构件有问题，都是房间号缺失|warn');
+      .toBe('复核发现 4 个构件有问题（其中房间号缺失 1 个）|bad|复核发现 1 个构件无房间号，室外或管廊构件可能无需归属。|warn');
     const b = auditBadge(data());
     expect([b && b.text, b && b.tip].join('|')).toBe('复核问题 3|房间计算复核：房间模型生成失败 1、计算错误 1、库里的边过期 1。点一下到房间页看明细');
     expect(auditBadge(data({ dbnums: [{ ...db, classes: { correct: 6 } }] }))).toBe(null);

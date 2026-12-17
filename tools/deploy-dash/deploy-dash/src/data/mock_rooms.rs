@@ -30,6 +30,15 @@ const MAX_ROWS: usize = 20_000;
 /// 造出来的行落在这几个库里（都在模拟的设计库清单上）。
 const LIBS: [u32; 4] = [7997, 8000, 8012, 1112];
 
+/// 模拟两个构件来源库，允许房间本身在别的库。
+fn mock_breakdown(count: u64) -> std::collections::BTreeMap<String, u64> {
+    [(7997, count - count / 2), (8000, count / 2)]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(dbnum, n)| (dbnum.to_string(), n))
+        .collect()
+}
+
 /// 清单的行：`None` 是写死的那 12 行，`Some(n)` 是造出来的 n 行。
 pub fn rows(n: Option<usize>) -> Vec<RoomRow> {
     match n {
@@ -41,7 +50,10 @@ pub fn rows(n: Option<usize>) -> Vec<RoomRow> {
                 name: name.to_string(),
                 dbnum,
                 panel_count,
+                panel_refnos: None,
+                missing_panel_refnos: None,
                 member_count,
+                member_counts_by_dbnum: member_count.map(mock_breakdown),
             })
             .collect(),
         Some(n) => (0..n.min(MAX_ROWS)).map(made_row).collect(),
@@ -67,7 +79,10 @@ fn made_row(i: usize) -> RoomRow {
         dbnum: (i % 17 != 16).then(|| LIBS[i % 4]),
         room_num,
         panel_count,
+        panel_refnos: None,
+        missing_panel_refnos: None,
         member_count,
+        member_counts_by_dbnum: member_count.map(mock_breakdown),
     }
 }
 
@@ -195,6 +210,7 @@ pub fn answer(spec: &Spec, read_no: u32, now: Now<'_>) -> RoomsRead {
         // 没数成就不留数：每间房都是「不知道」，不是 0
         for room in &mut rooms {
             room.member_count = None;
+            room.member_counts_by_dbnum = None;
         }
     }
     RoomsRead {
@@ -326,7 +342,7 @@ mod tests {
             let read = answer(&Spec::parse(text), 1, READY);
             assert_eq!((read.state.as_str(), read.counts.as_str(), read.rooms.len()), ("ok", counts_state, 12));
             assert!(!read.counts_reason.is_empty(), "{text}：要说为什么没有构件数");
-            assert!(read.rooms.iter().all(|r| r.member_count.is_none()), "{text}");
+            assert!(read.rooms.iter().all(|r| r.member_count.is_none() && r.member_counts_by_dbnum.is_none()), "{text}");
             assert_eq!(read.owed_dbnums, owed, "{text}");
         }
 

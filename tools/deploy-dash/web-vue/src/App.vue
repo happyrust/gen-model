@@ -33,12 +33,16 @@ import JobsView from './views/jobs/JobsView.vue';
 import CopyFromSiteModal from './views/meta-rules/CopyFromSiteModal.vue';
 import ImportExcelModal from './views/meta-rules/ImportExcelModal.vue';
 import MetaRulesView from './views/meta-rules/MetaRulesView.vue';
+import DeploymentWizard from './views/wizard/DeploymentWizard.vue';
 import OverviewView from './views/overview/OverviewView.vue';
 import ProjectView from './views/project/ProjectView.vue';
 import QueueView from './views/queue/QueueView.vue';
 import RoomsView from './views/rooms/RoomsView.vue';
 import RuleCheckView from './views/rule-check/RuleCheckView.vue';
 
+import { useUiStore } from './stores/uiStore';
+
+const ui = useUiStore();
 const status = useStatusStore();
 onMounted(bootApp);
 </script>
@@ -50,7 +54,12 @@ onMounted(bootApp);
     <FleetSidebar />
     <main id="main-col" class="main-col">
       <div id="wrap" class="wrap" :class="{ 'is-stale': status.connView.wrapStale, 'is-error': status.connView.wrapError }">
-        <HeroStatusRow />
+        <HeroStatusRow v-if="ui.curView !== 'wizard'" />
+        <section v-if="ui.curView === 'overview' && status.lastStatus?.stack?.first_run" class="panel-card guide-welcome">
+          <div><strong>首次部署工程</strong><p>从选择工程目录开始，分六步在 Plant UI 中查看模型和房间总数。</p></div>
+          <button class="primary" @click="ui.switchView('wizard')">开始部署 →</button>
+        </section>
+        <DeploymentWizard v-if="ui.curView === 'wizard'" />
         <JobBanner />
         <OverviewView />
         <QueueView />

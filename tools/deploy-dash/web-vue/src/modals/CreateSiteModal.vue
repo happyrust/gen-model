@@ -74,16 +74,17 @@ function selectAll(e: Event): void {
 <template>
   <ModalFrame id="site-modal" labelledby="site-modal-title" size="modal-lg" :class="{ gated: v.gated, 'mode-new': v.modeNew, busy: v.busy }" @close="site.closeSiteModal()">
     <div class="modal-head">
-      <h2 id="site-modal-title">{{ v.heading }}</h2>
+      <h2 id="site-modal-title">{{ v.guided ? (v.review || v.busy ? '③ 确认并启动站点' : '② 配置工程') : v.heading }}</h2>
       <button class="icon-btn" aria-label="关闭" @click="site.closeSiteModal()"><AppIcon name="x" /></button>
     </div>
     <div class="modal-body">
-      <p id="site-modal-desc" class="modal-desc" :class="{ hidden: v.descHidden }">{{ v.desc }}</p>
-      <div class="preset-row">
+      <p id="site-modal-desc" class="modal-desc" :class="{ hidden: v.descHidden }">{{ v.guided && !v.review && !v.busy ? '填写服务器上存放各个工程的上级目录，点击「检测目录」，再选择工程和 MDB。工程代号需填写数字。' : v.desc }}</p>
+      <div v-if="v.guided && v.review && !v.busy" class="site-review" role="status">{{ v.review }}</div>
+      <div class="preset-row" :class="{ hidden: v.guided }">
         <button id="preset-local" type="button" class="btn-sm" @click="site.applySitePreset('local')">默认站点 · 本机 IP · 8009 / 8022 / 9098 / 3100</button>
         <button id="preset-net" type="button" class="btn-sm" @click="site.applySitePreset('net')">网络站点 · 0.0.0.0 · 允许外部访问</button>
       </div>
-      <div class="form-grid">
+      <div class="form-grid" :inert="v.guided && (v.createBusy || v.loadingDefaults)" :class="{ hidden: !!v.review, 'guided-site': v.guided, 'show-advanced': v.advanced }">
         <label for="site-target-host">目标服务器</label>
         <div class="field-row">
           <input id="site-target-host" ref="targetHostEl" type="text" placeholder="留空就是当前面板；或填 IP，如 192.168.1.20:8600">
@@ -113,6 +114,7 @@ function selectAll(e: Event): void {
           <div id="site-mdb-pick-wrap" class="select-wrap pick-wrap" :class="{ hidden: v.mdbPick.hidden }"><select id="site-mdb-pick" v-select-value="v.mdbPick.value" aria-label="从工程的系统库里选 MDB" @change="site.pickSiteMdb(pickVal($event))"><option v-for="[val, label] in v.mdbPick.items" :key="val" :value="val">{{ label }}</option></select></div>
         </div>
         <div id="site-mdb-msg" :class="v.mdbMsgCls" role="status">{{ v.mdbMsgText }}</div>
+        <button v-if="v.guided" type="button" class="guided-advanced" :aria-expanded="v.advanced" @click="v.advanced = !v.advanced">{{ v.advanced ? '收起' : '展开' }}高级设置 · 网络、数据库及端口</button>
         <label for="site-loopback">访问范围</label>
         <div class="select-wrap"><select id="site-loopback" ref="loopbackEl"><option value="true">只有本机（127.0.0.1）</option><option value="false">全部网卡（0.0.0.0，局域网和公网）</option></select></div>
         <label for="site-db-host">数据库 IP</label><input id="site-db-host" ref="dbHostEl" type="text" :placeholder="v.placeholders.dbHost">
@@ -153,9 +155,10 @@ function selectAll(e: Event): void {
       <div id="site-msg" :class="v.msgCls" role="status">{{ v.msgText }}</div>
     </div>
     <div class="modal-foot">
+      <button v-if="v.guided && v.review && !v.busy" type="button" :disabled="v.createBusy" @click="v.review = ''">上一步</button>
       <button id="btn-cancel-site-job" :class="{ hidden: v.cancelJobHidden }" :aria-disabled="v.cancelOff ? 'true' : undefined" :data-tip="v.cancelTip || undefined" @click="site.cancelSiteCreate()">取消新建</button>
       <button id="btn-close-site" :class="{ hidden: v.closeHidden }" @click="site.closeSiteModal()">{{ v.closeText }}</button>
-      <button id="btn-create-site" class="primary" :class="{ hidden: v.createHidden }" :disabled="v.createBusy" :aria-disabled="v.createOff ? 'true' : undefined" :data-tip="v.createTip || undefined" @click="site.createAndStartSite()">{{ v.createText }}</button>
+      <button id="btn-create-site" class="primary" :class="{ hidden: v.createHidden }" :disabled="v.createBusy || v.loadingDefaults" :aria-disabled="v.createOff ? 'true' : undefined" :data-tip="v.createTip || undefined" @click="site.createAndStartSite()">{{ v.guided && !v.review ? '下一步 · 核对配置' : v.createText }}</button>
       <button id="btn-site-done" ref="doneBtn" class="primary" :class="{ hidden: v.siteDoneHidden }" @click="site.closeSiteModal()">完成</button>
     </div>
   </ModalFrame>

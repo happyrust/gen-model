@@ -18,6 +18,7 @@ import './styles/hex.css';
 import './styles/rule-check.css';
 import './styles/init-progress.css';
 import './styles/verification.css';
+import './styles/wizard.css';
 
 const app = createApp(App);
 app.use(createPinia());
