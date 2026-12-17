@@ -105,14 +105,18 @@ export function opOutcome(title: string, result: Loose, plan: Loose, steps: Loos
   ((plan && plan.members) || []).forEach((m: Loose) => {
     const key = collabMemberKey(m);
     if (!keys.has(key)) return;
-    const info = (result.members || {})[key] || { ok: true };
+    const info = (result.members || {})[key] || { ok: false, skipped: true };
     const done = (result.steps || []).filter((x: Loose) => x.member === key).slice(-1)[0];
     const mine = (steps || []).filter((x: Loose) => x.member === key).slice(-1)[0];
-    if (!info.ok) failed.push(key);
+    if (!info.ok && !info.skipped) failed.push(key);
     rows.push({
-      key, name: m.location || m.site || '', cls: info.ok ? 'ok' : 'bad', word: info.ok ? '完成' : '失败',
-      step: collabOpLabel(info.ok ? (done || mine).op : (info.failedOp || mine.op)), message: info.ok ? '' : String(info.message || '没做成')
+      key, name: m.location || m.site || '', cls: info.skipped ? 'dis' : info.ok ? 'ok' : 'bad', word: info.skipped ? '未执行' : info.ok ? '完成' : '失败',
+      step: collabOpLabel(info.ok ? (done || mine).op : (info.failedOp || mine.op)), message: info.skipped ? '前序步骤未通过' : info.ok ? '' : String(info.message || '没做成')
     });
   });
+  if (result.brokerError) rows.push({ key: 'broker', name: '中继', cls: 'bad', word: '失败',
+    step: collabOpLabel(result.brokerError.op), message: result.brokerError.message });
+  if (result.releasePending?.length) rows.push({ key: 'release', name: '站点预留', cls: 'warn', word: '待释放',
+    step: '自动释放', message: result.releasePending.join('、') + ' 未确认释放，预留最长 5 分钟' });
   return { title, rows, failed };
 }

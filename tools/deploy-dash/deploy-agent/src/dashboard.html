@@ -6928,6 +6928,9 @@ function collabCandidateSite(server, site, code) {
 		backend: site && site.backend || "unknown",
 		backendPort,
 		configGroupId,
+		writeGuard: site?.writeGuard,
+		config: site?.config,
+		managementIssue: site?.managementIssue,
 		group,
 		groupRev: group && group.rev != null ? Number(group.rev) : null,
 		parseError: !!(site && site.parseError),
@@ -7087,6 +7090,7 @@ function collabBrokerChoices(servers) {
 }
 function collabMemberBlock(site, groupId) {
 	const backend = site && site.backend;
+	if (site?.managementIssue) return site.managementIssue;
 	if (backend === "down") return "后端没在跑";
 	if (backend === "unsupported") return "后端版本不支持异地协同";
 	if (backend === "unknown") return "没读到后端是否支持";
@@ -7158,17 +7162,6 @@ function collabBuildGroup(plan, revInfo, now) {
 		}))
 	};
 }
-function collabStripSecrets(value) {
-	if (Array.isArray(value)) return value.map(collabStripSecrets);
-	if (!value || typeof value !== "object") return value;
-	const out = {};
-	const keys = Object.keys(value);
-	for (let i = 0; i < keys.length; i++) {
-		if (keys[i] === "password" || keys[i] === "shared_secret" || keys[i] === "token") continue;
-		out[keys[i]] = collabStripSecrets(value[keys[i]]);
-	}
-	return out;
-}
 function collabMemberBody(plan, member, secrets, checkOnly) {
 	const p = plan || {};
 	const m = member || {};
@@ -7186,6 +7179,14 @@ function collabMemberBody(plan, member, secrets, checkOnly) {
 		advertise_base: m.advertise_base,
 		check_only: !!checkOnly
 	};
+	for (const key of [
+		"detect_interval_secs",
+		"manifest_interval_secs",
+		"backup_keep",
+		"inbox_max_attempts",
+		"require_signature",
+		"readonly_copies"
+	]) if (m.config?.[key] != null) body[key] = m.config[key];
 	if (s.broker_password != null) body.broker.password = s.broker_password;
 	if (s.shared_secret != null) body.shared_secret = s.shared_secret;
 	return body;
@@ -7256,11 +7257,7 @@ function planSteps(plan) {
 	};
 	const fail = mode === "retry" ? p.failure : null;
 	const original = p.retryMode || mode;
-	if (fail?.phase === "broker") pushBroker(fail.op === "broker.start" || original !== "create" && original !== "retry" ? [fail.op] : ["broker.account", "broker.start"]);
-	else if (!fail) {
-		if (original === "create") pushBroker(["broker.account", "broker.start"]);
-		else if (original === "rotate" || !p.secrets || p.forceRotate) pushBroker(["broker.account"]);
-	}
+	if (fail?.phase === "broker" || !fail && (original === "create" || original === "rotate" || !p.secrets || p.forceRotate)) pushBroker(["broker.account"]);
 	for (const m of members) {
 		if (fail?.phase === "broker" && p.continueMembers === false) continue;
 		if (fail?.phase === "member" && collabMemberKey(m) !== fail.member) continue;
@@ -7294,6 +7291,11 @@ function collabRetryPlan(plan, result, onlyMember) {
 		secrets: plan && plan.secrets
 	};
 	if (result?.brokerError?.op === "validate") return null;
+	if (result?.preflightError) return {
+		...plan,
+		mode: next.retryMode,
+		failure: null
+	};
 	if (result && result.brokerError && !onlyMember) {
 		next.failure = {
 			phase: "broker",
@@ -7316,6 +7318,7 @@ function collabRetryPlan(plan, result, onlyMember) {
 		op: members[key].failedOp
 	};
 	const prevSteps = result && result.steps || [];
+	next.brokerReady = result?.brokerReady;
 	const prevMembers = result && result.members || {};
 	next.priorSteps = prevSteps.filter((s) => s?.member && s.ok !== false);
 	next.priorMembers = {};
@@ -7389,14 +7392,7 @@ function collabBroadcastSteps(plan, op) {
 		seq: 0
 	}));
 }
-function collabWithoutMember(plan, memberKey) {
-	const members = (plan.members || []).filter((m) => collabMemberKey(m) !== memberKey);
-	return Object.assign({}, plan, {
-		members,
-		plannedRev: collabPlanRev(members)
-	});
-}
-function convergence(statuses, peers, n) {
+function convergence(statuses, peers, n, locations) {
 	const want = Number(n) || 0;
 	const st = Array.isArray(statuses) ? statuses : [];
 	const ps = Array.isArray(peers) ? peers : [];
@@ -7418,8 +7414,15 @@ function convergence(statuses, peers, n) {
 			reasons.push(who + " 没有对端清单");
 			continue;
 		}
-		if (Number(peer.total) !== want - 1) reasons.push(who + " 的对端数不是 " + (want - 1));
-		if (!Array.isArray(peer.warnings) || peer.warnings.length) reasons.push(who + " 还有冲突警告");
+		const expected = locations?.filter((_, index) => index !== i);
+		if (expected) {
+			if (!s.active || collabCodeKey(s.location) !== collabCodeKey(locations[i])) reasons.push(who + " 的运行身份未确认");
+			if (expected.length) {
+				const issue = manifestIssue(peer, expected);
+				if (issue) reasons.push(who + " " + issue);
+			}
+		} else if (Number(peer.total) !== want - 1) reasons.push(who + " 的对端数不是 " + (want - 1));
+		if (!Array.isArray(peer.warnings) || peer.warnings.some((w) => w.kind !== "stale" || !locations || locations.some((loc) => collabCodeKey(loc) === collabCodeKey(w.location)))) reasons.push(who + " 还有冲突警告");
 	}
 	return {
 		ok: reasons.length === 0,
@@ -7491,7 +7494,8 @@ function collabConnWord(side) {
 }
 function manifestIssue(peers, expected) {
 	if (!Array.isArray(peers?.items)) return "清单未知";
-	const items = peers.items;
+	const items = expected ? peers.items.filter((it) => expected.some((loc) => collabCodeKey(loc) === collabCodeKey(it?.location))) : peers.items;
+	if (expected?.length === 0) return "无对端";
 	if (!items.length || expected?.some((loc) => !items.some((it) => collabCodeKey(it?.location) === collabCodeKey(loc)))) return "缺少清单";
 	for (const item of items) {
 		if (!item || item.parse_error || !Array.isArray(item.lag)) return "清单解析失败";
@@ -7528,15 +7532,13 @@ function collabLagSummary(peers) {
 }
 function collabLagText(peers, expected) {
 	if (!Array.isArray(peers?.items)) return "—";
-	const issue = manifestIssue(peers, expected);
-	if (issue) return issue;
-	const lag = collabLagSummary(peers);
+	const lag = collabLagTotals([{
+		snap: { peers },
+		expected
+	}]);
+	if (lag.issue) return (lag.behind ? "已知 " + lag.behind + " 个库 · " : "") + lag.issue;
 	const max = lag.maxLag == null ? "—" : String(lag.maxLag);
 	return String(lag.behind) + " / " + max;
-}
-function collabAccountNeedsStart(res) {
-	const st = collabUnwrap(res);
-	return !!(st && (st.reloaded === false || st.running === false));
 }
 function collabApplyPrior(result, plan) {
 	if (!result) return result;
@@ -7594,6 +7596,10 @@ function collabOpLabel(op) {
 		"broker.start": "启动中继",
 		"broker.delete-account": "删除中继账号",
 		"broker.status": "看中继状态",
+		prepare: "预留站点",
+		verify: "复核组版本和配置",
+		release: "释放站点",
+		"broker.verify": "核对账号归属",
 		config: "下发成员配置",
 		group: "写入组定义",
 		"test-broker": "探测中继",
@@ -7621,120 +7627,90 @@ function collabSameMember(site, member) {
 	if (!ss || !ms || ss !== ms) return false;
 	return collabCodeKey(site.site || site.name) === collabCodeKey(member.site);
 }
-function collabStepRequest(step, plan, secrets) {
-	const op = step.op;
-	const p = plan || {};
-	if (op === "broker.account") return {
-		op,
-		method: "PUT",
-		path: "/v1/broker/accounts",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: {
-			group_id: p.group_id,
-			password: secrets && secrets.broker_password
-		}
-	};
-	if (op === "broker.start") return {
-		op,
-		method: "POST",
-		path: "/v1/broker/start",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: {
-			port: Number(p.broker && p.broker.port || 1883),
-			bind: "0.0.0.0"
-		}
-	};
-	if (op === "broker.delete-account") return {
-		op,
-		method: "DELETE",
-		path: "/v1/broker/accounts",
-		site: "",
-		base: collabApiBase(p.broker),
-		body: { group_id: p.group_id }
-	};
-	if (op === "broker.status") {
-		const port = Number(p.broker && p.broker.port || 1883);
-		return {
-			op,
-			method: "GET",
-			path: "/v1/broker/status?port=" + encodeURIComponent(String(port)),
-			site: "",
-			base: collabApiBase(p.broker)
-		};
-	}
-	const m = collabMemberByKey(p, step.member) || {};
-	const common = {
+function memberRequest(m, op, body) {
+	return {
 		op,
 		site: collabSiteArg(m),
 		base: collabApiBase(m),
-		member: step.member
+		member: collabMemberKey(m),
+		method: body === void 0 ? "GET" : "POST",
+		path: "/v1/collab/" + op,
+		body
 	};
-	if (op === "config") return Object.assign(common, {
-		method: "PUT",
-		path: "/v1/collab/config",
-		body: collabMemberBody(p, m, secrets, false)
-	});
-	if (op === "group") {
-		const rev = p.plannedRev != null ? p.plannedRev : collabPlanRev(p.members);
-		const group = collabStripSecrets(p.groupDoc || collabBuildGroup(p, { rev }, p.updated_at || ""));
-		const expect = m.groupRev == null || m.groupRev === "" ? null : Number(m.groupRev);
-		return Object.assign(common, {
-			method: "PUT",
-			path: "/v1/collab/group",
-			body: {
-				group,
-				expect_rev: expect
-			}
-		});
-	}
-	if (op === "test-broker") return Object.assign(common, {
-		method: "POST",
-		path: "/v1/collab/test-broker",
-		body: {
-			host: m.broker_host,
-			port: Number(p.broker && p.broker.port || 1883),
-			username: collabUsername(p.group_id),
-			password: secrets && secrets.broker_password,
-			group_id: p.group_id
-		}
-	});
-	if (op === "activate" || op === "stop" || op === "push" || op === "pull") return Object.assign(common, {
-		method: "POST",
-		path: op === "activate" ? "/v1/collab/activate" : op === "stop" ? "/v1/collab/stop" : op === "push" ? "/v1/collab/push" : "/v1/collab/pull",
-		body: {}
-	});
-	if (op === "delete-config") return Object.assign(common, {
-		method: "DELETE",
-		path: "/v1/collab/config"
-	});
-	if (op === "delete-group") return Object.assign(common, {
-		method: "DELETE",
-		path: "/v1/collab/group"
-	});
-	if (op === "status" || op === "peers" || op === "doctor") return Object.assign(common, {
-		method: "GET",
-		path: op === "status" ? "/v1/collab/status" : op === "peers" ? "/v1/collab/peers" : "/v1/collab/doctor"
-	});
-	return Object.assign(common, {
-		method: "GET",
-		path: "/v1/collab/status"
-	});
 }
-function collabCoverRequest(site, latest) {
-	const expect = site && site.group && site.group.rev != null && !site.parseError ? Number(site.group.rev) : null;
+function operationFor(plan, steps) {
+	const kind = plan.retryMode || plan.mode;
+	const operationId = collabHex(16, (bytes) => crypto.getRandomValues(bytes));
+	const target = plan.groupDoc || collabBuildGroup(plan, { rev: plan.plannedRev }, plan.updated_at);
+	const stations = {};
+	const original = plan.members.find((x) => x.group)?.group;
+	for (const m of plan.members) {
+		const key = collabMemberKey(m);
+		const actions = steps.filter((x) => x.member === key && x.op !== "test-broker").map((x) => x.op);
+		if (m.managementIssue || m.writeGuard?.protocol !== 1 || !m.site || !m.origin || stations[key]) throw new Error(m.managementIssue || "无法核实站点身份和管理版本，请刷新后重试");
+		if (kind !== "cover" && m.group && (m.group.rev !== original.rev || collabGroupSig(m.group) !== collabGroupSig(original))) throw new Error("各站点的组定义不一致，请先核对组版本");
+		stations[key] = {
+			site: m.site,
+			project_code: plan.project_code,
+			group_id: plan.group_id,
+			location: m.location,
+			kind,
+			actions,
+			expected: {
+				group: m.group || null,
+				write_guard: m.writeGuard
+			},
+			target: kind === "dissolve" ? null : [
+				"rotate",
+				"start",
+				"stop"
+			].includes(kind) ? m.group : target,
+			confirm: kind === "dissolve" ? plan.confirm : null
+		};
+	}
+	const broker = steps.some((x) => x.phase === "broker") ? {
+		operation_id: operationId,
+		project_code: plan.project_code,
+		group_id: plan.group_id,
+		kind,
+		port: Number(plan.broker?.port),
+		expected: plan.broker?.state?.write_guard,
+		ensure_running: kind !== "dissolve"
+	} : null;
+	if (broker && (broker.expected?.protocol !== 1 || !plan.broker.origin)) throw new Error("无法核实中继管理版本，已保留原账号");
+	return JSON.parse(JSON.stringify({
+		id: operationId,
+		stations,
+		broker
+	}));
+}
+function managementRequest(plan, m, phase, action, input = null) {
+	const op = plan.operation;
+	const req = memberRequest(m, "management", {
+		operation_id: op.id,
+		phase,
+		plan: op.stations[collabMemberKey(m)],
+		action,
+		input
+	});
+	req.op = action || phase;
+	return req;
+}
+function brokerRequest(plan, phase) {
+	const b = plan.operation.broker;
+	const remove = b.kind === "dissolve";
+	const body = {
+		...b,
+		phase
+	};
+	if (phase === "apply" && !remove) body.password = plan.secrets?.broker_password;
 	return {
-		op: "group",
-		method: "PUT",
-		path: "/v1/collab/group",
-		site: collabSiteArg(site),
-		base: collabApiBase(site),
-		member: collabMemberKey(site),
-		body: {
-			group: collabStripSecrets(latest),
-			expect_rev: expect
-		}
+		method: "POST",
+		path: "/v1/broker/management",
+		base: collabApiBase(plan.broker),
+		site: "",
+		op: phase === "verify" ? "broker.verify" : remove ? "broker.delete-account" : "broker.account",
+		body
 	};
 }
 function applied(data, target) {
@@ -7744,11 +7720,7 @@ async function collabPollActivate(step, plan, secrets, call, io) {
 	const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 12e4;
 	const gap = io && io.activateGapMs != null ? io.activateGapMs : 5e3;
 	const t0 = Date.now();
-	const statusReq = collabStepRequest({
-		op: "status",
-		phase: "member",
-		member: step.member
-	}, plan, secrets);
+	const statusReq = memberRequest(collabMemberByKey(plan, step.member), "status");
 	for (;;) {
 		const data = collabUnwrap(await call(statusReq));
 		if (applied(data, step.expected_generation)) return {
@@ -7762,188 +7734,179 @@ async function collabPollActivate(step, plan, secrets, call, io) {
 		else await sleep$1(gap);
 	}
 }
-async function collabExecStep(step, plan, secrets, call, io) {
-	if (!step || step.op === "converge") return {};
-	if (io && io.alive && io.alive() === false) {
-		const err = new Error("已离开这一页");
-		err.aborted = true;
-		throw err;
+async function execute(step, plan, io, result, completed) {
+	const { op, member: key } = step;
+	if (io.alive && !io.alive()) throw Object.assign(new Error("操作已取消"), { aborted: true });
+	if (step.phase === "broker") {
+		const b = collabUnwrap(await io.call(brokerRequest(plan, "apply")));
+		if (b.verified !== true || b.username !== collabUsername(plan.group_id)) throw new Error("未收到托管账号回执");
+		if (op === "broker.delete-account") {
+			if (!b.removed) throw new Error("账号清理未完成，请重试");
+		} else {
+			if (!b.running || b.desired !== "running" || b.port !== Number(plan.broker.port) || !(b.reloaded || b.started)) throw new Error("未确认中继已经载入账号并运行，请核对中继状态");
+			result.brokerReady = true;
+		}
+		return;
 	}
-	const req = collabStepRequest(step, plan, secrets);
-	if (step.op === "group" && plan && plan.mode === "retry") {
-		const got = await call({
-			op: "group-get",
-			method: "GET",
-			path: "/v1/collab/group",
-			site: req.site,
-			base: req.base,
-			member: req.member
-		});
-		const g = collabGroupOf(got);
-		const { group, expect_rev } = req.body;
-		if (g && g.rev === group.rev && collabGroupSig(g) === collabGroupSig(group)) return got;
-		if (got?.parse_error || got?.data?.parse_error || (g?.rev ?? null) !== expect_rev || g && (g.rev >= group.rev || collabCodeKey(g.group_id) !== collabCodeKey(group.group_id) || collabCodeKey(g.project_code) !== collabCodeKey(group.project_code))) throw new Error("组定义已变化或无法核实，请返回工程列表刷新后核对。");
+	const m = collabMemberByKey(plan, key);
+	if (!m) throw new Error("找不到成员");
+	if (op === "push" || op === "pull") return io.call(memberRequest(m, op, {}));
+	if (op === "test-broker") {
+		if (completed?.includes("activate")) return;
+		const data = collabUnwrap(await io.call(memberRequest(m, op, {
+			host: m.broker_host,
+			port: Number(plan.broker.port),
+			username: collabUsername(plan.group_id),
+			password: plan.secrets?.broker_password,
+			group_id: plan.group_id
+		})));
+		if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || "中继探测没通过");
+		return;
 	}
-	try {
-		const res = await call(req);
-		if (step.op === "broker.start") {
-			const st = collabUnwrap(res);
-			if (st && st.running === false) throw new Error(st.last_error || "中继没启动");
+	const generation = result.generations[key];
+	let receipt;
+	if (completed?.includes(op)) {
+		if (op !== "activate") return;
+		receipt = { replayed: true };
+	} else {
+		const input = op === "config" ? collabMemberBody(plan, m, plan.secrets, false) : null;
+		try {
+			receipt = collabUnwrap(await io.call(managementRequest(plan, m, "apply", op, input)));
+			if (!receipt.completed?.includes(op)) throw new Error("未收到该步骤的执行回执");
+		} catch (e) {
+			if (op !== "activate" || !collabActivateUncertain(e)) throw e;
+			const polled = await collabPollActivate({
+				...step,
+				expected_generation: generation
+			}, plan, null, io.call, io);
+			if (!polled) throw e;
+			receipt = polled.data;
 		}
-		if (step.op === "test-broker") {
-			const data = collabUnwrap(res);
-			if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || "中继探测没通过");
-		}
-		return res;
-	} catch (e) {
-		if (e && e.aborted) throw e;
-		if ((step.op === "delete-config" || step.op === "delete-group" || step.op === "broker.delete-account") && e && e.status === 404) return { removed: false };
-		if (step.op === "activate" && collabActivateUncertain(e)) {
-			const polled = await collabPollActivate(step, plan, secrets, call, io);
-			if (polled) return polled;
-		}
-		throw e;
+	}
+	if (op === "config") {
+		if (!receipt.config?.generation || !(receipt.saved || receipt.replayed)) throw new Error("未收到保存后的配置代次");
+		result.generations[key] = receipt.config.generation;
+	}
+	if (op === "activate") {
+		const status = receipt.replayed ? collabUnwrap(await io.call(memberRequest(m, "status"))) : receipt.status || receipt;
+		if (generation ? !applied(status, generation) : !(status.active && !status.pending_activation && !status.config_generation && !status.running_generation)) throw new Error("未确认目标配置已应用，请刷新核对后重试");
+		result.activated_at[key] = receipt.activated_at || status.activated_at;
 	}
 }
 async function collabRunSteps(steps, plan, io) {
-	const call = io && io.call;
-	const secrets = plan && plan.secrets || {};
+	const rows = steps.filter((s) => s.op !== "converge");
+	const managed = rows.some((s) => !["push", "pull"].includes(s.op));
 	const result = {
-		ok: true,
+		ok: false,
 		stopped: false,
 		aborted: false,
 		steps: [],
 		members: {},
-		activated_at: {},
-		brokerError: null
+		activated_at: { ...plan.activated_at },
+		generations: { ...plan.generations },
+		brokerError: null,
+		brokerReady: !!plan.brokerReady
 	};
-	const generations = result.generations = { ...plan?.generations };
-	const prevAt = plan && plan.activated_at || {};
-	Object.keys(prevAt).forEach((k) => {
-		result.activated_at[k] = prevAt[k];
-	});
-	(plan && plan.members || []).forEach((m) => {
-		result.members[collabMemberKey(m)] = {
-			ok: true,
-			failedOp: "",
-			message: ""
-		};
-	});
-	const waves = [];
-	(steps || []).forEach((step) => {
-		if (!step || step.op === "converge") return;
-		const w = step.wave || 0;
-		while (waves.length <= w) waves.push([]);
-		waves[w].push(step);
-	});
-	for (let w = 0; w < waves.length; w++) {
-		const list = waves[w];
-		if (!list || !list.length) continue;
-		const grouped = new Map();
-		const order = [];
-		for (let i = 0; i < list.length; i++) {
-			const step = list[i];
-			const key = step.phase === "broker" ? "\0broker" : step.member;
-			if (!grouped.has(key)) {
-				grouped.set(key, []);
-				order.push(key);
+	const reservations = [];
+	const completed = {};
+	for (const step of rows) if (step.member) result.members[step.member] = {
+		ok: false,
+		skipped: true
+	};
+	let stage = "validate";
+	let current;
+	try {
+		if (managed) {
+			plan.operation ??= operationFor(plan, rows);
+			for (const phase of ["prepare", "verify"]) {
+				stage = phase;
+				for (const m of plan.members) {
+					if (io.alive && !io.alive()) throw new Error("操作已取消");
+					current = m;
+					const key = collabMemberKey(m);
+					if (phase === "prepare") reservations.push(m);
+					const data = collabUnwrap(await io.call(managementRequest(plan, m, phase)));
+					if (phase === "prepare") {
+						const actions = plan.operation.stations[key].actions;
+						if (!data.prepared || !Array.isArray(data.completed) || data.completed.some((a, i) => a !== actions[i]) || data.completed.includes("config") && !data.completed.includes("delete-config") && !data.generation) throw new Error("站点未确认原计划或配置代次");
+						completed[key] = data.completed;
+						if (data.generation) result.generations[key] = data.generation;
+					} else if (!data.verified) throw new Error("组版本或配置未通过复核");
+				}
 			}
-			grouped.get(key).push(step);
+			if (plan.operation.broker) {
+				current = null;
+				stage = "broker.verify";
+				if (!collabUnwrap(await io.call(brokerRequest(plan, "verify"))).verified) throw new Error("中继未确认账号归属");
+			}
 		}
-		await Promise.all(order.map(async (key) => {
-			const seq = grouped.get(key);
-			for (let i = 0; i < seq.length; i++) {
-				if (result.aborted || key === "\0broker" && result.stopped) return;
-				const step = seq[i];
-				try {
-					const target = step.op === "activate" && generations[key];
-					const res = await collabExecStep(target ? {
-						...step,
-						expected_generation: target
-					} : step, plan, secrets, call, io);
-					const receipt = collabUnwrap(res);
-					if (step.op === "config" && receipt.config?.generation) generations[key] = receipt.config.generation;
-					if (target && !applied(receipt.status || receipt, target)) throw new Error("未确认目标配置已应用，请刷新核对后重试");
+		result.ok = true;
+		for (const wave of [...new Set(rows.map((s) => s.wave || 0))].sort((a, b) => a - b)) {
+			const batch = rows.filter((s) => (s.wave || 0) === wave);
+			await Promise.all([...new Set(batch.map((s) => s.member))].map(async (key) => {
+				for (const step of batch.filter((s) => s.member === key)) try {
+					await execute(step, plan, io, result, completed[key]);
 					result.steps.push({
-						op: step.op,
-						phase: step.phase,
-						member: step.member || "",
+						...step,
 						ok: true
 					});
-					if (step.op === "activate") {
-						const data = collabUnwrap(res);
-						if (data && data.activated_at) result.activated_at[key] = data.activated_at;
-					}
-					if (step.op === "broker.account" && (plan.mode === "rotate" || plan.retryMode === "rotate") && collabAccountNeedsStart(res)) try {
-						await collabExecStep({
-							op: "broker.start",
-							phase: "broker",
-							member: ""
-						}, plan, secrets, call, io);
-						result.steps.push({
-							op: "broker.start",
-							phase: "broker",
-							member: "",
-							ok: true
-						});
-					} catch (e2) {
-						if (e2 && e2.aborted) {
-							result.aborted = true;
-							result.ok = false;
-							return;
-						}
-						result.ok = false;
-						result.steps.push({
-							op: "broker.start",
-							phase: "broker",
-							member: "",
-							ok: false,
-							message: collabErrMessage(e2)
-						});
-						result.stopped = true;
-						result.brokerError = {
-							op: "broker.start",
-							message: collabErrMessage(e2)
-						};
-						return;
-					}
+					if (key) result.members[key] = { ok: true };
 				} catch (e) {
-					if (e && e.aborted) {
-						result.aborted = true;
-						result.ok = false;
-						return;
-					}
+					const message = collabErrMessage(e);
 					result.ok = false;
+					result.aborted ||= !!e.aborted;
 					result.steps.push({
-						op: step.op,
-						phase: step.phase,
-						member: step.member || "",
+						...step,
 						ok: false,
-						message: collabErrMessage(e)
+						message
 					});
-					if (key === "\0broker") {
+					if (key) result.members[key] = {
+						ok: false,
+						failedOp: step.op,
+						message
+					};
+					else {
 						result.stopped = true;
 						result.brokerError = {
 							op: step.op,
-							message: collabErrMessage(e)
+							message
 						};
-						return;
 					}
-					if (result.members[key]) result.members[key] = {
-						ok: false,
-						failedOp: step.op,
-						message: collabErrMessage(e)
-					};
 					return;
 				}
-			}
+			}));
+			if (!result.ok) break;
+		}
+		return collabApplyPrior(result, plan);
+	} catch (e) {
+		const message = collabErrMessage(e);
+		result.ok = false;
+		result.stopped = true;
+		result.preflightError = {
+			op: stage,
+			message,
+			member: current && collabMemberKey(current)
+		};
+		if (current) result.members[collabMemberKey(current)] = {
+			ok: false,
+			failedOp: stage,
+			message
+		};
+		else result.brokerError = {
+			op: stage,
+			message
+		};
+		return collabApplyPrior(result, plan);
+	} finally {
+		const releases = await Promise.allSettled(reservations.map(async (m) => {
+			if (collabUnwrap(await io.call(managementRequest(plan, m, "release"))).reserved !== false) throw new Error("未确认释放");
 		}));
-		if (result.stopped || result.aborted || !result.ok) return collabApplyPrior(result, plan);
+		result.releasePending = reservations.filter((_, i) => releases[i].status === "rejected").map((m) => m.location);
 	}
-	return collabApplyPrior(result, plan);
 }
 async function collabRunDeploy(plan, io) {
-	if ((plan && plan.mode) !== "retry") {
+	const mode = plan && plan.mode;
+	if (mode !== "retry" && !(mode === "rotate" && plan.members?.length === 1)) {
 		const check = validateCollabPlan(plan);
 		if (!check.ok) return {
 			ok: false,
@@ -7965,11 +7928,16 @@ async function collabPrecheck(plan, secrets, call) {
 	let brokerOk = false;
 	let brokerMsg = "";
 	try {
-		const ready = collabBrokerReady(collabUnwrap(await call(collabStepRequest({
+		const res = await call({
 			op: "broker.status",
-			phase: "broker",
-			member: ""
-		}, plan, secrets))));
+			method: "GET",
+			base: collabApiBase(plan.broker),
+			site: "",
+			path: "/v1/broker/status?port=" + encodeURIComponent(String(plan.broker.port))
+		});
+		const ready = collabBrokerReady(collabUnwrap(res));
+		if (ready.ok && collabUnwrap(res).write_guard?.protocol !== 1) throw new Error("请先升级中继代理");
+		if (ready.ok) plan.broker.state = collabUnwrap(res);
 		brokerOk = ready.ok;
 		brokerMsg = ready.message;
 	} catch (e) {
@@ -7982,12 +7950,14 @@ async function collabPrecheck(plan, secrets, call) {
 	});
 	const memberRows = await Promise.all((plan && plan.members || []).map(async (m) => {
 		const key = collabMemberKey(m);
-		const req = collabStepRequest({
-			op: "config",
+		if (m.managementIssue || !m.writeGuard) return {
+			kind: "member",
 			member: key,
-			phase: "member"
-		}, plan, secrets);
-		req.body = collabMemberBody(plan, m, secrets, true);
+			ok: false,
+			message: m.managementIssue || "缺少配置版本"
+		};
+		const req = memberRequest(m, "config", collabMemberBody(plan, m, secrets, true));
+		req.method = "PUT";
 		try {
 			await call(req);
 			return {
@@ -8064,26 +8034,39 @@ function collabInboxTotals(entries) {
 	};
 }
 function collabLagTotals(entries) {
-	let behind = 0;
-	let maxLag = null;
-	let numeric = false;
-	for (let i = 0; i < entries.length; i++) {
-		const issue = manifestIssue(entries[i].snap?.peers, entries[i].expected);
-		if (issue) return {
-			behind: null,
-			maxLag: null,
-			issue
-		};
-		const sum = collabLagSummary(entries[i].snap?.peers);
-		behind += sum.behind;
-		if (sum.maxLag != null) {
-			numeric = true;
-			if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
+	const valid = [];
+	let issue = "";
+	let total = 0;
+	for (const { snap, expected } of entries) {
+		const peers = snap?.peers;
+		const targets = expected || (peers?.items || []).map((it) => it?.location);
+		if (!targets.length && !expected) {
+			issue ||= manifestIssue(peers);
+			total++;
+		}
+		for (const target of targets) {
+			total++;
+			const items = peers?.items?.filter((it) => collabCodeKey(it?.location) === collabCodeKey(target));
+			const reason = manifestIssue({ items }, [target]);
+			if (reason || items.length !== 1) issue ||= reason || "清单重复";
+			else valid.push(items[0]);
 		}
 	}
+	if (!total) return {
+		behind: null,
+		maxLag: null,
+		issue: "无对端",
+		valid: 0,
+		total
+	};
+	const sum = collabLagSummary({ items: valid });
 	return {
-		behind,
-		maxLag: numeric ? maxLag : behind > 0 ? null : 0
+		...sum,
+		behind: issue && !sum.behind ? null : sum.behind,
+		maxLag: issue ? null : sum.maxLag,
+		issue,
+		valid: valid.length,
+		total
 	};
 }
 function collabClock(s) {
@@ -8178,6 +8161,7 @@ function collabDraftBroker(collabDraft, collabFleet) {
 		base: found ? found.base : origin,
 		host: collabHost(origin),
 		port: Number(collabDraft && collabDraft.brokerPort || 1883),
+		state: found?.broker,
 		name: found ? found.name || "" : ""
 	};
 }
@@ -8248,6 +8232,10 @@ function collabPlanFromDraft({ collabDraft, collabFleet, collabSecrets }) {
 		broker_host: String(m.broker_host || "").trim(),
 		advertise_base: String(m.advertise_base || "").trim(),
 		groupRev: m.groupRev,
+		group: m.group,
+		writeGuard: m.writeGuard,
+		config: m.config,
+		managementIssue: m.managementIssue,
 		existing: !!m.locked,
 		joined_at: m.joined_at || now,
 		backendPort: m.backendPort,
@@ -8296,6 +8284,10 @@ function collabMakeDraft(project, mode, collabSecrets) {
 			backendPort: s.backendPort,
 			configGroupId: s.configGroupId,
 			groupRev: s.groupRev,
+			group: s.group,
+			writeGuard: s.writeGuard,
+			config: s.config,
+			managementIssue: s.managementIssue,
 			location: prev && prev.location || defaultLocation({
 				name: s.serverName,
 				origin: s.origin
@@ -8359,7 +8351,13 @@ function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, collabS
 			broker_host: member.broker_host,
 			advertise_base: member.advertise_base,
 			code: latest.project_code,
-			groupRev: site.groupRev ?? latest.rev,
+			groupRev: site.groupRev,
+			group: site.group,
+			writeGuard: site.writeGuard,
+			config: site.config,
+			managementIssue: site.managementIssue,
+			joined_at: member.joined_at,
+			agent_url: member.agent_url,
 			serverName: site.serverName
 		};
 	});
@@ -8368,7 +8366,9 @@ function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, collabS
 		mode: "create",
 		group_id: latest.group_id,
 		project_code: latest.project_code,
+		groupDoc: latest,
 		broker: {
+			state: collabFleet.find((s) => s.origin === latest.broker?.server)?.broker,
 			origin: latest.broker && latest.broker.server || "",
 			base: collabBrokerBase({
 				collabFleet,
@@ -16000,13 +16000,13 @@ var _hoisted_4$87 = {
 };
 var _hoisted_5$78 = ["data-project"];
 var _hoisted_6$70 = ["data-tip"];
-var _hoisted_7$68 = ["aria-label"];
-var _hoisted_8$66 = { class: "project-name" };
+var _hoisted_7$69 = ["aria-label"];
+var _hoisted_8$67 = { class: "project-name" };
 var _hoisted_9$61 = {
 	key: 0,
 	class: "project-code"
 };
-var _hoisted_10$59 = { class: "project-count" };
+var _hoisted_10$60 = { class: "project-count" };
 var _hoisted_11$53 = ["aria-label"];
 var _hoisted_12$52 = [
 	"data-base",
@@ -16032,12 +16032,12 @@ var _hoisted_17$40 = [
 	"aria-label",
 	"onClick"
 ];
-var _hoisted_18$36 = [
+var _hoisted_18$37 = [
 	"data-del",
 	"aria-label",
 	"onClick"
 ];
-var _hoisted_19$33 = [
+var _hoisted_19$32 = [
 	"data-base",
 	"data-site",
 	"aria-current",
@@ -16045,8 +16045,8 @@ var _hoisted_19$33 = [
 	"data-tip",
 	"onClick"
 ];
-var _hoisted_20$31 = { class: "site-text" };
-var _hoisted_21$31 = { class: "site-line" };
+var _hoisted_20$30 = { class: "site-text" };
+var _hoisted_21$30 = { class: "site-line" };
 var _hoisted_22$28 = { class: "site-name" };
 var _hoisted_23$27 = {
 	key: 0,
@@ -16290,10 +16290,10 @@ var FleetSidebar_default = defineComponent({
 								class: normalizeClass(["project-mark", g.netTone]),
 								role: "img",
 								"aria-label": g.netTip
-							}, [createVNode(NetIcon)], 10, _hoisted_7$68),
-							createBaseVNode("span", _hoisted_8$66, toDisplayString(g.title), 1),
+							}, [createVNode(NetIcon)], 10, _hoisted_7$69),
+							createBaseVNode("span", _hoisted_8$67, toDisplayString(g.title), 1),
 							g.code ? (openBlock(), createElementBlock("span", _hoisted_9$61, toDisplayString(g.code), 1)) : createCommentVNode("", true),
-							createBaseVNode("span", _hoisted_10$59, toDisplayString(g.sites.length), 1)
+							createBaseVNode("span", _hoisted_10$60, toDisplayString(g.sites.length), 1)
 						], 8, _hoisted_6$70), createBaseVNode("div", {
 							class: "site-kids",
 							role: "group",
@@ -16369,7 +16369,7 @@ var FleetSidebar_default = defineComponent({
 								}, [createVNode(AppIcon_default, {
 									name: "x",
 									cls: "sm"
-								})], 8, _hoisted_18$36)
+								})], 8, _hoisted_18$37)
 							], 64))]);
 						}), 128))], 8, _hoisted_11$53)], 8, _hoisted_5$78);
 					}), 128)),
@@ -16386,7 +16386,7 @@ var FleetSidebar_default = defineComponent({
 							"aria-disabled": n.gone ? "true" : void 0,
 							"data-tip": n.tip,
 							onClick: ($event) => pickSite(n.base, n.siteKey, n.gone)
-						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", toneOf(n.health)]) }, [createVNode(SiteMark, { health: n.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_20$31, [createBaseVNode("span", _hoisted_21$31, [
+						}, [createBaseVNode("span", { class: normalizeClass(["site-mark", toneOf(n.health)]) }, [createVNode(SiteMark, { health: n.health }, null, 8, ["health"])], 2), createBaseVNode("span", _hoisted_20$30, [createBaseVNode("span", _hoisted_21$30, [
 							createBaseVNode("span", _hoisted_22$28, toDisplayString(n.title), 1),
 							n.defaultTag ? (openBlock(), createElementBlock("span", _hoisted_23$27, "默认")) : createCommentVNode("", true),
 							createBaseVNode("span", { class: normalizeClass(["site-word", wordClsOf(n.health)]) }, toDisplayString(n.word), 3),
@@ -16396,7 +16396,7 @@ var FleetSidebar_default = defineComponent({
 								"aria-label": n.netTip,
 								"data-tip": n.netTip
 							}, [createVNode(NetIcon)], 10, _hoisted_24$27)
-						]), createBaseVNode("span", _hoisted_25$27, toDisplayString(n.serverLabel === n.addr ? n.addr : n.serverLabel + " · " + n.addr), 1)])], 8, _hoisted_19$33), n.isCurrentServer ? (openBlock(), createElementBlock("button", {
+						]), createBaseVNode("span", _hoisted_25$27, toDisplayString(n.serverLabel === n.addr ? n.addr : n.serverLabel + " · " + n.addr), 1)])], 8, _hoisted_19$32), n.isCurrentServer ? (openBlock(), createElementBlock("button", {
 							key: 0,
 							type: "button",
 							class: "site-share only",
@@ -18439,10 +18439,10 @@ var _hoisted_6$69 = {
 	id: "hero-count",
 	class: "hero-count"
 };
-var _hoisted_7$67 = ["data-tip"];
-var _hoisted_8$65 = ["aria-disabled", "data-tip"];
+var _hoisted_7$68 = ["data-tip"];
+var _hoisted_8$66 = ["aria-disabled", "data-tip"];
 var _hoisted_9$60 = { class: "hero-actions" };
-var _hoisted_10$58 = ["data-tip"];
+var _hoisted_10$59 = ["data-tip"];
 var _hoisted_11$52 = { id: "conn-text" };
 var _hoisted_12$51 = ["aria-disabled", "data-tip"];
 var _hoisted_13$47 = ["aria-disabled", "data-tip"];
@@ -18453,17 +18453,17 @@ var _hoisted_16$41 = {
 	class: "pa-text"
 };
 var _hoisted_17$39 = { class: "sub-row" };
-var _hoisted_18$35 = { class: "sub-left" };
-var _hoisted_19$32 = [
+var _hoisted_18$36 = { class: "sub-left" };
+var _hoisted_19$31 = [
 	"aria-checked",
 	"aria-disabled",
 	"data-tip"
 ];
-var _hoisted_20$30 = {
+var _hoisted_20$29 = {
 	id: "queue-desc",
 	class: "toggle-desc"
 };
-var _hoisted_21$30 = {
+var _hoisted_21$29 = {
 	id: "hero-chips",
 	class: "chips"
 };
@@ -18808,7 +18808,7 @@ var HeroStatusRow_default = defineComponent({
 						id: "hero-problem",
 						class: normalizeClass(["hero-problem", [top.value ? top.value.sev : "", { hidden: !top.value || !top.value.text }]]),
 						"data-tip": top.value && top.value.sub || void 0
-					}, toDisplayString(top.value ? top.value.text : ""), 11, _hoisted_7$67),
+					}, toDisplayString(top.value ? top.value.text : ""), 11, _hoisted_7$68),
 					createBaseVNode("button", {
 						id: "hero-fix-btn",
 						class: normalizeClass(["primary", { hidden: !fix.value }]),
@@ -18819,7 +18819,7 @@ var HeroStatusRow_default = defineComponent({
 						key: 0,
 						name: "ext",
 						cls: "sm"
-					})) : createCommentVNode("", true)], 64)) : createCommentVNode("", true)], 10, _hoisted_8$65),
+					})) : createCommentVNode("", true)], 64)) : createCommentVNode("", true)], 10, _hoisted_8$66),
 					createBaseVNode("button", {
 						id: "hero-more",
 						class: normalizeClass(["link-btn", { hidden: !(moreN.value > 0) }]),
@@ -18836,7 +18836,7 @@ var HeroStatusRow_default = defineComponent({
 					}, [createBaseVNode("span", {
 						id: "conn-dot",
 						class: normalizeClass(["dot", unref(status).connView.dotCls])
-					}, null, 2), createBaseVNode("span", _hoisted_11$52, toDisplayString(unref(status).connView.text), 1)], 10, _hoisted_10$58),
+					}, null, 2), createBaseVNode("span", _hoisted_11$52, toDisplayString(unref(status).connView.text), 1)], 10, _hoisted_10$59),
 					createBaseVNode("button", {
 						id: "btn-open-web",
 						"aria-disabled": btns.value.web.off ? "true" : void 0,
@@ -18892,7 +18892,7 @@ var HeroStatusRow_default = defineComponent({
 						onClick: _cache[5] || (_cache[5] = ($event) => unref(status).retryNow())
 					}, toDisplayString(unref(status).connView.alertBtn), 1)
 				], 2),
-				createBaseVNode("div", _hoisted_17$39, [createBaseVNode("div", _hoisted_18$35, [
+				createBaseVNode("div", _hoisted_17$39, [createBaseVNode("div", _hoisted_18$36, [
 					createBaseVNode("button", {
 						id: "queue-toggle",
 						type: "button",
@@ -18908,10 +18908,10 @@ var HeroStatusRow_default = defineComponent({
 							class: normalizeClass(["switch", { on: queue.value.on }])
 						}, null, 2),
 						_cache[13] || (_cache[13] = createBaseVNode("span", null, "增量同步", -1)),
-						createBaseVNode("span", _hoisted_20$30, toDisplayString(queue.value.desc), 1)
-					], 8, _hoisted_19$32),
+						createBaseVNode("span", _hoisted_20$29, toDisplayString(queue.value.desc), 1)
+					], 8, _hoisted_19$31),
 					createBaseVNode("button", { onClick: _cache[7] || (_cache[7] = ($event) => unref(ui).switchView("dbnums")) }, "生成模型…"),
-					createBaseVNode("span", _hoisted_21$30, [
+					createBaseVNode("span", _hoisted_21$29, [
 						chips.value.drift ? (openBlock(), createElementBlock("button", {
 							key: chips.value.sig + "/drift",
 							type: "button",
@@ -19265,18 +19265,37 @@ function opOutcome(title, result, plan, steps) {
 	(plan && plan.members || []).forEach((m) => {
 		const key = collabMemberKey(m);
 		if (!keys.has(key)) return;
-		const info = (result.members || {})[key] || { ok: true };
+		const info = (result.members || {})[key] || {
+			ok: false,
+			skipped: true
+		};
 		const done = (result.steps || []).filter((x) => x.member === key).slice(-1)[0];
 		const mine = (steps || []).filter((x) => x.member === key).slice(-1)[0];
-		if (!info.ok) failed.push(key);
+		if (!info.ok && !info.skipped) failed.push(key);
 		rows.push({
 			key,
 			name: m.location || m.site || "",
-			cls: info.ok ? "ok" : "bad",
-			word: info.ok ? "完成" : "失败",
+			cls: info.skipped ? "dis" : info.ok ? "ok" : "bad",
+			word: info.skipped ? "未执行" : info.ok ? "完成" : "失败",
 			step: collabOpLabel(info.ok ? (done || mine).op : info.failedOp || mine.op),
-			message: info.ok ? "" : String(info.message || "没做成")
+			message: info.skipped ? "前序步骤未通过" : info.ok ? "" : String(info.message || "没做成")
 		});
+	});
+	if (result.brokerError) rows.push({
+		key: "broker",
+		name: "中继",
+		cls: "bad",
+		word: "失败",
+		step: collabOpLabel(result.brokerError.op),
+		message: result.brokerError.message
+	});
+	if (result.releasePending?.length) rows.push({
+		key: "release",
+		name: "站点预留",
+		cls: "warn",
+		word: "待释放",
+		step: "自动释放",
+		message: result.releasePending.join("、") + " 未确认释放，预留最长 5 分钟"
 	});
 	return {
 		title,
@@ -20126,6 +20145,8 @@ var useCollabStore = defineStore("collab", () => {
 		}
 	};
 	let dom = noDom;
+	let confirmedPlan = null;
+	let retryOperation = null;
 	function bindCollabDom(io) {
 		dom = io || noDom;
 	}
@@ -20288,10 +20309,16 @@ var useCollabStore = defineStore("collab", () => {
 		if (stale()) return null;
 		let configGroupId = "";
 		let config = null;
+		let writeGuard = null;
+		let managementIssue = "没有读到协同配置，请刷新后重试";
 		try {
-			const cfg = collabUnwrap(await oldApi("/v1/collab/config", opt, base, token));
+			const res = await oldApi("/v1/collab/config", opt, base, token);
+			const cfg = collabUnwrap(res);
 			const c = cfg && cfg.config ? cfg.config : null;
 			config = c;
+			writeGuard = cfg.write_guard;
+			managementIssue = !server.caps.includes("collab.management.v1") ? "请升级站点代理" : cfg.parse_error ? "协同配置解析失败" : !writeGuard || writeGuard.protocol !== 1 ? "请升级协同后端或核对运行配置" : cfg.backend_project_code !== writeGuard.project_code || collabCodeKey(cfg.backend_project_code) !== collabCodeKey(code) ? "工程代号不匹配" : res.site && siteName && res.site !== siteName ? "站点标识不匹配" : "";
+			if (res.site) siteName = res.site;
 			if (skipStatus) backend = cfg?.parse_error ? "unknown" : "up";
 			if (c && c.group_id) configGroupId = String(c.group_id);
 		} catch (_) {}
@@ -20299,9 +20326,14 @@ var useCollabStore = defineStore("collab", () => {
 		let parseError = false;
 		try {
 			const res = await oldApi("/v1/collab/group", opt, base, token);
-			if (res && res.parse_error) parseError = true;
+			const data = collabUnwrap(res);
+			parseError = !!data.parse_error || !Object.hasOwn(data, "group") || !!(res.site && res.site !== siteName);
 			group = collabGroupOf(res);
-		} catch (_) {}
+		} catch (_) {
+			parseError = true;
+		}
+		if (parseError) managementIssue = "无法核实组定义";
+		if (row.read_only) managementIssue = "站点为只读";
 		if (stale()) return null;
 		return {
 			name: siteName,
@@ -20314,6 +20346,8 @@ var useCollabStore = defineStore("collab", () => {
 			backend,
 			backendPort,
 			config,
+			writeGuard,
+			managementIssue,
 			configGroupId,
 			group,
 			parseError,
@@ -20578,7 +20612,7 @@ var useCollabStore = defineStore("collab", () => {
 		render();
 		let result = null;
 		try {
-			result = plan && plan.mode === "rotate" && Array.isArray(plan.members) && plan.members.length === 1 ? await collabRunSteps(planSteps(plan), plan, io(epoch)) : await collabRunDeploy(plan, io(epoch));
+			result = await collabRunDeploy(plan, io(epoch));
 		} catch (e) {
 			result = {
 				ok: false,
@@ -20591,25 +20625,21 @@ var useCollabStore = defineStore("collab", () => {
 		s.result = result;
 		s.live = "";
 		render();
-		if (result && result.ok && !result.stopped) {
-			if ((plan.members || []).length >= 2) await waitConverge(plan, epoch);
-			else s.converge = {
-				ok: true,
-				reasons: []
-			};
-		}
+		if (result && result.ok && !result.stopped) await waitConverge(plan, epoch);
 		if (epoch === s.epoch) render();
 	}
 	async function confirmDeploy() {
 		if (!s.precheckRows || !s.precheckRows.ok || !secrets) return;
-		const plan = planFromDraft();
+		const plan = s.draft?._plan;
+		const before = s.epoch;
+		if (!plan) return;
 		if (!await ui.askConfirm({
 			title: "下发并激活？",
 			body: "将向 " + plan.members.length + " 个成员写入协同配置并激活。" + (plan.forceRotate ? "将同时轮换全组密钥和中继口令。" : "口令和共享密钥不写进组定义。"),
 			okLabel: "下发并激活"
-		})) return;
+		}) || s.busy || before !== s.epoch || plan !== s.draft?._plan) return;
 		s.draft.plannedRev = plan.plannedRev;
-		await startDeploy(planFromDraft());
+		await startDeploy(plan);
 	}
 	function retryFrom(act, memberKey) {
 		const plan = s.draft && s.draft._plan;
@@ -20635,7 +20665,14 @@ var useCollabStore = defineStore("collab", () => {
 				rows,
 				doctors: []
 			};
-			const got = convergence(rows.map((r) => r.status), rows.map((r) => r.peers), rows.length);
+			const got = convergence(rows.map((r) => r.status), rows.map((r) => r.peers), rows.length, rows.map((r) => r.location));
+			for (const row of rows) {
+				const generation = s.result?.generations?.[row.key];
+				if (generation && (!row.status?.active || row.status?.running_generation !== generation || row.status?.config_generation !== generation)) {
+					got.ok = false;
+					got.reasons.push(row.location + " 尚未确认目标配置");
+				}
+			}
 			s.converge = got;
 			render();
 			if (got.ok) return;
@@ -20759,7 +20796,13 @@ var useCollabStore = defineStore("collab", () => {
 			project,
 			bucket
 		}).filter((m) => m.missing);
-		return missing.length ? "未找到站点 " + missing.map((m) => m.location).join("、") + "。请检查服务器连接，返回工程列表刷新。" : "";
+		if (missing.length) return "未找到站点 " + missing.map((m) => m.location).join("、") + "。请检查服务器连接，返回工程列表刷新。";
+		const invalid = membersOf({
+			project,
+			bucket
+		}).filter((m) => m.managementIssue || !m.group || !m.config);
+		if (invalid.length) return "组管理只读。" + invalid.map((m) => m.location + " · " + (m.managementIssue || "未读到组定义或已保存配置")).join("，") + "。现有同步保持运行。";
+		return "";
 	}
 	function memberSite(key) {
 		return statusEntries(openBucket()).find((e) => e.key === key)?.site;
@@ -20963,6 +21006,8 @@ var useCollabStore = defineStore("collab", () => {
 		s.stage = "status";
 		s.groupKey = project.key;
 		s.draft = null;
+		secrets = null;
+		retryOperation = null;
 		s.doctor = null;
 		s.memberOpen = "";
 		s.topoSel = "";
@@ -21054,6 +21099,8 @@ var useCollabStore = defineStore("collab", () => {
 	async function broadcast(act, only) {
 		const plan = statusPlan();
 		if (!plan) return;
+		const before = s.epoch;
+		plan.mode = act;
 		const op = act === "start" ? "activate" : act;
 		if (act === "stop") {
 			if (!await ui.askConfirm({
@@ -21061,70 +21108,103 @@ var useCollabStore = defineStore("collab", () => {
 				body: "每个成员的中继都会停。组定义还在，可以再启动。",
 				okLabel: "停止",
 				danger: true
-			})) return;
+			}) || before !== s.epoch || s.busy) return;
 		}
 		let steps = collabBroadcastSteps(plan, op);
 		if (only) steps = steps.filter((x) => x && x.member && only.indexOf(x.member) >= 0);
 		const result = await runOpList(steps, plan);
 		if (!result) return;
 		const label = collabOpLabel(op);
+		retryOperation = null;
 		s.opResult = result.ok ? null : Object.assign(opOutcome(label + "：有成员没做成", result, plan, steps), { act });
 		ui.toast(result.ok ? label + "已发给每个成员" : "有成员没做成", result.ok ? "ok" : "bad");
 		render();
+		if (act === "start" || act === "stop") await refreshFleet(true);
 		refreshStatus();
 	}
-	async function remove(memberKey, rotateAfter) {
-		const plan = statusPlan();
-		if (!plan || !memberKey) return;
-		if ((plan.members || []).length <= 1) {
+	function rememberFailure(title, result, plan, steps, retry) {
+		retryOperation = result.preflightError ? null : retry;
+		s.opResult = {
+			...opOutcome(title, result, plan, steps),
+			resumable: !!retryOperation,
+			act: ""
+		};
+		render();
+	}
+	async function remove(memberKey, rotateAfter, plan = statusPlan()) {
+		if (!plan || !memberKey || !collabMemberByKey(plan, memberKey)) return;
+		if (plan.members.length <= 1) {
 			ui.toast("最后一个成员不能单独移出。请使用解散协同组并输入组标识确认。", "warn");
 			return;
 		}
-		const reduced = collabWithoutMember(plan, memberKey);
-		const doc = collabBuildGroup(reduced, { rev: reduced.plannedRev }, new Date().toISOString());
-		const runPlan = Object.assign({}, plan, {
-			groupDoc: doc,
-			plannedRev: doc.rev,
-			secrets
-		});
-		const result = await runOpList(collabRemoveSteps(plan, memberKey), runPlan);
+		if (plan.mode !== "remove") {
+			const old = plan.groupDoc;
+			plan = {
+				...plan,
+				mode: "remove",
+				groupDoc: {
+					...old,
+					updated_at: new Date().toISOString(),
+					updated_by: "web-dashboard",
+					rev: old.rev + 1,
+					members: old.members.filter((m) => collabMemberKey(m) !== memberKey)
+				}
+			};
+		}
+		const steps = collabRemoveSteps(plan, memberKey);
+		const result = await runOpList(steps, plan);
 		if (!result) return;
-		ui.toast(result.ok ? "已移出" : "移出没全部做成", result.ok ? "ok" : "bad");
-		if (result.ok && rotateAfter && (reduced.members || []).length > 0) {
-			await rotate(true, Object.assign({}, reduced, {
-				groupDoc: doc,
-				plannedRev: doc.rev
-			}));
+		if (!result.ok) {
+			rememberFailure("移出未完成", result, plan, steps, () => remove(memberKey, rotateAfter, plan));
 			return;
 		}
-		if (result.ok) ui.toast("建议轮换密钥。", "warn", {
+		s.opResult = null;
+		retryOperation = null;
+		ui.toast("已移出", "ok");
+		const epoch = ++s.epoch;
+		await refreshFleet(true);
+		if (epoch !== s.epoch || s.stage !== "status") return;
+		if (rotateAfter) {
+			const current = statusPlan();
+			if (!current || current.groupDoc.rev !== plan.groupDoc.rev || collabGroupSig(current.groupDoc) !== collabGroupSig(plan.groupDoc) || current.members.some((m) => collabMemberKey(m) === memberKey || m.managementIssue || m.group?.rev !== plan.groupDoc.rev)) {
+				ui.toast("已移出，剩余成员的版本未核实。请刷新后再轮换密钥。", "warn");
+				return;
+			}
+			await rotate(true, current);
+			return;
+		}
+		ui.toast("建议轮换密钥。", "warn", {
 			actionLabel: "轮换密钥",
-			onAction: function() {
+			onAction: () => {
 				rotate();
 			},
 			sticky: true
 		});
-		s.epoch += 1;
-		await refreshFleet();
-		if (s.stage === "status") refreshStatus();
+		refreshStatus();
 	}
-	async function dissolve() {
-		const open = openBucket();
-		const plan = statusPlan();
-		if (!open || !plan) return;
-		if (!collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id)) {
-			ui.toast("输入的组标识和「" + open.bucket.group_id + "」不一致", "warn");
+	async function dissolve(plan = confirmedPlan, typed = dom.opForm().dissolve) {
+		if (!plan || !collabDissolveMatch(typed, plan.group_id)) {
+			ui.toast("输入的组标识与待解散的组不一致", "warn");
 			return;
 		}
-		const result = await runOpList(collabDissolveSteps(plan), plan);
+		plan.mode = "dissolve";
+		plan.confirm = typed.trim();
+		const steps = collabDissolveSteps(plan);
+		const result = await runOpList(steps, plan);
 		if (!result) return;
-		ui.toast(result.ok ? "组已解散" : "解散没全部做成", result.ok ? "ok" : "bad");
+		if (!result.ok) {
+			rememberFailure("解散未完成", result, plan, steps, () => dissolve(plan, typed));
+			return;
+		}
+		ui.toast("组已解散", "ok");
+		retryOperation = null;
+		s.opResult = null;
 		secrets = null;
 		s.stage = "list";
 		s.memberOpen = "";
 		s.topoSel = "";
 		s.epoch += 1;
-		refreshFleet();
+		await refreshFleet();
 	}
 	async function retryInbox(memberKey, ids) {
 		if (s.busy || !statusPlan()) return;
@@ -21343,7 +21423,10 @@ var useCollabStore = defineStore("collab", () => {
 	async function cover() {
 		const open = openBucket();
 		if (!open || groupIssue(open.project)) return;
-		const latest = open.bucket.latest;
+		open.bucket.latest;
+		const plan = statusPlan();
+		if (!plan) return;
+		plan.mode = "cover";
 		const sites = membersOf(open).filter((m) => !m.parseError && m.groupRev != null && m.groupRev < open.bucket.maxRev && collabCodeKey(m.group?.group_id) === open.bucket.key);
 		if (!sites.length) {
 			ui.toast("没有可安全覆盖的旧版本，请核对各站点。", "warn");
@@ -21355,23 +21438,19 @@ var useCollabStore = defineStore("collab", () => {
 			body: "将 " + sites.map((m) => m.location).join("、") + " 的组定义更新到 rev " + open.bucket.maxRev + "。保留其他站点的定义。",
 			okLabel: "确认覆盖"
 		}) || before !== s.epoch || s.busy) return;
-		const epoch = ++s.epoch;
-		s.busy = true;
-		render();
-		let bad = 0;
-		for (let i = 0; i < sites.length; i++) {
-			if (epoch !== s.epoch) return;
-			try {
-				await send(collabCoverRequest(sites[i], latest));
-			} catch (e) {
-				bad += 1;
-				ui.toast(collabErrMessage(e), "bad");
-			}
+		const result = await runOpList(sites.map((site) => ({
+			phase: "member",
+			op: "group",
+			member: collabMemberKey(site),
+			wave: 0
+		})), plan);
+		if (!result) return;
+		if (!result.ok) {
+			ui.toast(result.preflightError?.message || "组定义更新未完成，请刷新核对", "warn");
+			return;
 		}
-		s.busy = false;
-		if (epoch !== s.epoch) return;
-		ui.toast(bad ? bad + " 个站点更新失败" : "已更新组定义", bad ? "warn" : "ok");
-		await refreshFleet();
+		ui.toast("已更新组定义", "ok");
+		await refreshFleet(true);
 		if (s.stage === "status") refreshStatus();
 	}
 	async function copyFw() {
@@ -21388,16 +21467,14 @@ var useCollabStore = defineStore("collab", () => {
 	}
 	function opOkOn() {
 		let on = s.opKind === "remove" || s.opKind === "rotate";
-		if (s.opKind === "dissolve") {
-			const open = openBucket();
-			on = !!(open && collabDissolveMatch(dom.opForm().dissolve, open.bucket.group_id));
-		}
+		if (s.opKind === "dissolve") on = !!(confirmedPlan && collabDissolveMatch(dom.opForm().dissolve, confirmedPlan.group_id));
 		return on;
 	}
 	function opSync() {
 		render();
 	}
 	function opCancel() {
+		confirmedPlan = null;
 		s.opKind = "";
 		ui.hideModal("collab-op-modal");
 	}
@@ -21409,13 +21486,15 @@ var useCollabStore = defineStore("collab", () => {
 		const b = latest.broker || {};
 		const who = collabServerNameOf(s.fleet, b.server) || "中继";
 		const user = b.username || collabUsername(latest.group_id || open.bucket.group_id);
+		confirmedPlan = statusPlan();
+		if (!confirmedPlan) return;
 		s.opKind = "dissolve";
 		s.opMember = "";
 		s.op.heading = "解散协同组 " + (latest.group_id || open.bucket.group_id || "") + "？";
 		s.op.dissolveLabel = "输入组标识 " + (latest.group_id || open.bucket.group_id || "") + " 确认";
 		s.op.dissolveSteps = [
 			n + " 个成员依次：停止中继 → 删除协同配置 → 删除组定义",
-			"broker " + who + "：删除账号 " + user + "（broker 本身继续跑，其他组不受影响）",
+			"核对 " + who + " 的账号归属，最后删除 " + user + "。仅剩此账号时中继将停止。",
 			"保留：各站的台账和压缩包，再加入时接着用"
 		];
 		dom.setOpForm({ dissolve: "" });
@@ -21433,6 +21512,7 @@ var useCollabStore = defineStore("collab", () => {
 			return;
 		}
 		const left = Math.max(0, (plan.members || []).length - 1);
+		confirmedPlan = plan;
 		s.opKind = "remove";
 		s.opMember = memberKey;
 		s.op.heading = "移出成员 " + (who.location || "") + "？";
@@ -21452,13 +21532,14 @@ var useCollabStore = defineStore("collab", () => {
 		if (!plan) return;
 		const n = (plan.members || []).length;
 		const who = collabServerNameOf(s.fleet, plan.broker && (plan.broker.origin || plan.broker.server)) || "中继";
+		confirmedPlan = plan;
 		s.opKind = "rotate";
 		s.opMember = "";
 		s.op.heading = "轮换全组密钥？";
 		s.op.rotateSteps = [
 			"重新生成共享密钥和 broker 口令（只在本页内存）",
 			"broker " + who + "：更新账号的口令并重启",
-			n + " 个成员逐个写新配置并重新激活"
+			"复核全部站点后，向 " + n + " 个成员写入配置并核对运行代次"
 		];
 		s.op.okClass = "primary";
 		s.op.okLabel = "开始轮换";
@@ -21469,11 +21550,13 @@ var useCollabStore = defineStore("collab", () => {
 		if (!opOkOn() || s.busy) return;
 		const kind = s.opKind;
 		const member = s.opMember;
-		const rotateAfter = !!dom.opForm().removeRotate;
+		const form = dom.opForm();
+		const plan = confirmedPlan;
 		opCancel();
-		if (kind === "dissolve") await dissolve();
-		else if (kind === "remove") await remove(member, rotateAfter);
-		else if (kind === "rotate") await rotate(true);
+		if (!plan) return;
+		if (kind === "dissolve") await dissolve(plan, form.dissolve);
+		else if (kind === "remove") await remove(member, !!form.removeRotate, plan);
+		else if (kind === "rotate") await rotate(true, plan);
 	}
 	async function onAct(act, ctx = {}) {
 		const viewOnly = act === "back-list" || act === "view-list" || act === "view-topo" || act === "member-open" || act === "topo-edge" || act === "topo-node" || act === "op-result-close" || act.indexOf("history") === 0 && act !== "history-retry";
@@ -21520,6 +21603,8 @@ var useCollabStore = defineStore("collab", () => {
 			const afterDeploy = s.stage === "progress";
 			clearReplayTimers();
 			s.stage = "list";
+			confirmedPlan = null;
+			retryOperation = null;
 			s.draft = null;
 			secrets = null;
 			s.memberOpen = "";
@@ -21669,13 +21754,15 @@ var useCollabStore = defineStore("collab", () => {
 			}
 		}
 		if (act === "op-result-close") {
+			retryOperation = null;
 			s.opResult = null;
 			render();
 			return;
 		}
 		if (act === "op-retry-failed") {
 			const r = s.opResult;
-			if (r && r.failed && r.failed.length) broadcast(r.act, r.failed.slice());
+			if (r?.resumable && retryOperation) await retryOperation();
+			else if (r?.act && r.failed?.length) await broadcast(r.act, r.failed.slice());
 			return;
 		}
 		if (act === "retry-inbox") {
@@ -21907,10 +21994,10 @@ var _hoisted_5$76 = {
 	"aria-label": "页面"
 };
 var _hoisted_6$68 = ["aria-current"];
-var _hoisted_7$66 = ["aria-current"];
-var _hoisted_8$64 = ["aria-current"];
+var _hoisted_7$67 = ["aria-current"];
+var _hoisted_8$65 = ["aria-current"];
 var _hoisted_9$59 = ["aria-current"];
-var _hoisted_10$57 = ["aria-current"];
+var _hoisted_10$58 = ["aria-current"];
 var _hoisted_11$51 = ["aria-current"];
 var _hoisted_12$50 = ["aria-current"];
 var _hoisted_13$46 = ["aria-current"];
@@ -21918,10 +22005,10 @@ var _hoisted_14$45 = ["aria-current"];
 var _hoisted_15$41 = ["aria-current"];
 var _hoisted_16$40 = ["aria-current"];
 var _hoisted_17$38 = { class: "top-right" };
-var _hoisted_18$34 = ["data-tip"];
-var _hoisted_19$31 = { value: "" };
-var _hoisted_20$29 = ["value"];
-var _hoisted_21$29 = ["data-tip"];
+var _hoisted_18$35 = ["data-tip"];
+var _hoisted_19$30 = { value: "" };
+var _hoisted_20$28 = ["value"];
+var _hoisted_21$28 = ["data-tip"];
 var _hoisted_22$26 = ["value", "disabled"];
 var _hoisted_23$25 = ["data-tip"];
 var _hoisted_24$25 = {
@@ -22023,13 +22110,13 @@ var TopHeader_default = defineComponent({
 					}, [_cache[17] || (_cache[17] = createTextVNode("增量任务", -1)), createBaseVNode("span", {
 						id: "q-tab-badge",
 						class: normalizeClass(["tab-badge", { hidden: !qBadge.value }])
-					}, toDisplayString(qBadge.value ? String(qBadge.value) : ""), 3)], 10, _hoisted_7$66),
+					}, toDisplayString(qBadge.value ? String(qBadge.value) : ""), 3)], 10, _hoisted_7$67),
 					createBaseVNode("button", {
 						class: normalizeClass(["seg-btn", { active: unref(ui).curView === "dbnums" }]),
 						"data-view": "dbnums",
 						"aria-current": unref(ui).curView === "dbnums" ? "page" : void 0,
 						onClick: _cache[2] || (_cache[2] = ($event) => unref(ui).switchView("dbnums"))
-					}, "设计库", 10, _hoisted_8$64),
+					}, "设计库", 10, _hoisted_8$65),
 					createBaseVNode("button", {
 						class: normalizeClass(["seg-btn", { active: unref(ui).curView === "rooms" }]),
 						"data-view": "rooms",
@@ -22041,7 +22128,7 @@ var TopHeader_default = defineComponent({
 						"data-view": "project",
 						"aria-current": unref(ui).curView === "project" ? "page" : void 0,
 						onClick: _cache[4] || (_cache[4] = ($event) => unref(ui).switchView("project"))
-					}, "项目管理", 10, _hoisted_10$57),
+					}, "项目管理", 10, _hoisted_10$58),
 					createBaseVNode("button", {
 						id: "tab-collab",
 						class: normalizeClass(["seg-btn", {
@@ -22095,16 +22182,16 @@ var TopHeader_default = defineComponent({
 						"aria-label": "当前管理的服务器",
 						onChange: onServerChange
 					}, [
-						createBaseVNode("option", _hoisted_19$31, "当前面板 (" + toDisplayString(unref(fleet).pageHost) + ")", 1),
+						createBaseVNode("option", _hoisted_19$30, "当前面板 (" + toDisplayString(unref(fleet).pageHost) + ")", 1),
 						(openBlock(true), createElementBlock(Fragment, null, renderList(unref(fleet).serverChoices, (s) => {
 							return openBlock(), createElementBlock("option", {
 								key: s.base,
 								value: s.base
-							}, toDisplayString(s.label), 9, _hoisted_20$29);
+							}, toDisplayString(s.label), 9, _hoisted_20$28);
 						}), 128)),
 						_cache[18] || (_cache[18] = createBaseVNode("option", { value: "__add__" }, "+ 指定服务器 IP…", -1)),
 						_cache[19] || (_cache[19] = createBaseVNode("option", { value: "__import__" }, "+ 粘贴分享链接导入…", -1))
-					], 32)), [[unref(vSelectValue), unref(fleet).activeBase]])], 8, _hoisted_18$34),
+					], 32)), [[unref(vSelectValue), unref(fleet).activeBase]])], 8, _hoisted_18$35),
 					createBaseVNode("div", {
 						id: "site-select-wrap",
 						class: normalizeClass(["select-wrap site-select-wrap", { hidden: !siteSelectOn.value }]),
@@ -22119,7 +22206,7 @@ var TopHeader_default = defineComponent({
 							value: o.value,
 							disabled: o.gone
 						}, toDisplayString(o.label), 9, _hoisted_22$26);
-					}), 128))], 32)), [[unref(vSelectValue), unref(fleet).curSite]])], 10, _hoisted_21$29),
+					}), 128))], 32)), [[unref(vSelectValue), unref(fleet).curSite]])], 10, _hoisted_21$28),
 					createBaseVNode("button", {
 						"aria-label": "创建站点",
 						"data-tip": "创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个",
@@ -22178,16 +22265,16 @@ var _hoisted_5$75 = {
 	for: "collab-dissolve-input"
 };
 var _hoisted_6$67 = { id: "collab-dissolve-label" };
-var _hoisted_7$65 = {
+var _hoisted_7$66 = {
 	id: "collab-remove-steps",
 	class: "ct-op-steps"
 };
-var _hoisted_8$63 = {
+var _hoisted_8$64 = {
 	id: "collab-rotate-steps",
 	class: "ct-op-steps"
 };
 var _hoisted_9$58 = { class: "modal-foot" };
-var _hoisted_10$56 = ["disabled", "aria-disabled"];
+var _hoisted_10$57 = ["disabled", "aria-disabled"];
 // src/modals/CollabOpModal.vue
 var CollabOpModal_default = defineComponent({
 	__name: "CollabOpModal",
@@ -22238,7 +22325,7 @@ var CollabOpModal_default = defineComponent({
 							id: "collab-op-remove",
 							class: normalizeClass({ hidden: v.value.kind !== "remove" })
 						}, [
-							createBaseVNode("ul", _hoisted_7$65, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.op.removeSteps, (t, i) => {
+							createBaseVNode("ul", _hoisted_7$66, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.op.removeSteps, (t, i) => {
 								return openBlock(), createElementBlock("li", { key: i }, toDisplayString(t), 1);
 							}), 128))]),
 							_cache[9] || (_cache[9] = createBaseVNode("label", {
@@ -22253,7 +22340,7 @@ var CollabOpModal_default = defineComponent({
 						createBaseVNode("div", {
 							id: "collab-op-rotate",
 							class: normalizeClass({ hidden: v.value.kind !== "rotate" })
-						}, [createBaseVNode("ul", _hoisted_8$63, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.op.rotateSteps, (t, i) => {
+						}, [createBaseVNode("ul", _hoisted_8$64, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.op.rotateSteps, (t, i) => {
 							return openBlock(), createElementBlock("li", { key: i }, toDisplayString(t), 1);
 						}), 128))]), _cache[11] || (_cache[11] = createBaseVNode("p", { class: "ct-op-warn" }, "轮换期间大约十几秒会有验签失败，收敛后恢复。密钥只留在本页内存，不回显。", -1))], 2)
 					]),
@@ -22268,7 +22355,7 @@ var CollabOpModal_default = defineComponent({
 						disabled: !v.value.okOn,
 						"aria-disabled": v.value.okOn ? void 0 : "true",
 						onClick: _cache[1] || (_cache[1] = ($event) => unref(collab).opOk())
-					}, toDisplayString(v.value.op.okLabel), 11, _hoisted_10$56)])
+					}, toDisplayString(v.value.op.okLabel), 11, _hoisted_10$57)])
 				]),
 				_: 1
 			});
@@ -22805,10 +22892,10 @@ var _hoisted_3$81 = {
 var _hoisted_4$79 = { class: "cl-live-head" };
 var _hoisted_5$74 = { class: "cl-live-sub" };
 var _hoisted_6$66 = { class: "cl-live-grid" };
-var _hoisted_7$64 = { class: "cl-chip-name" };
-var _hoisted_8$62 = { class: "cl-chip-ver" };
+var _hoisted_7$65 = { class: "cl-chip-name" };
+var _hoisted_8$63 = { class: "cl-chip-ver" };
 var _hoisted_9$57 = { class: "cl-chip-target" };
-var _hoisted_10$55 = { class: "cl-toolbar" };
+var _hoisted_10$56 = { class: "cl-toolbar" };
 var _hoisted_11$50 = {
 	class: "cl-tabs",
 	role: "tablist",
@@ -22835,10 +22922,10 @@ var _hoisted_16$39 = {
 	class: "cl-list"
 };
 var _hoisted_17$37 = { class: "cl-release-head" };
-var _hoisted_18$33 = { class: "cl-release-title" };
-var _hoisted_19$30 = { class: "cl-release-meta" };
-var _hoisted_20$28 = { class: "tag-pill" };
-var _hoisted_21$28 = { class: "cl-comp-head" };
+var _hoisted_18$34 = { class: "cl-release-title" };
+var _hoisted_19$29 = { class: "cl-release-meta" };
+var _hoisted_20$27 = { class: "tag-pill" };
+var _hoisted_21$27 = { class: "cl-comp-head" };
 var _hoisted_22$25 = { class: "cl-comp-name" };
 var _hoisted_23$24 = { class: "st-pill ok" };
 var _hoisted_24$24 = { class: "cl-items" };
@@ -22878,9 +22965,9 @@ var ChangelogModal_default = defineComponent({
 							return openBlock(), createElementBlock("div", {
 								key: b.comp,
 								class: normalizeClass(["cl-live-chip", { "is-match": b.upToDate }])
-							}, [createBaseVNode("span", _hoisted_7$64, toDisplayString(b.label), 1), createBaseVNode("span", _hoisted_8$62, [createBaseVNode("strong", null, toDisplayString(b.current), 1), createBaseVNode("span", _hoisted_9$57, "最新 " + toDisplayString(b.latest), 1)])], 2);
+							}, [createBaseVNode("span", _hoisted_7$65, toDisplayString(b.label), 1), createBaseVNode("span", _hoisted_8$63, [createBaseVNode("strong", null, toDisplayString(b.current), 1), createBaseVNode("span", _hoisted_9$57, "最新 " + toDisplayString(b.latest), 1)])], 2);
 						}), 128))])]),
-						createBaseVNode("div", _hoisted_10$55, [createBaseVNode("div", _hoisted_11$50, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(CHANGELOG_TABS), (tab) => {
+						createBaseVNode("div", _hoisted_10$56, [createBaseVNode("div", _hoisted_11$50, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(CHANGELOG_TABS), (tab) => {
 							return openBlock(), createElementBlock("button", {
 								key: tab.id,
 								type: "button",
@@ -22900,11 +22987,11 @@ var ChangelogModal_default = defineComponent({
 							return openBlock(), createElementBlock("section", {
 								key: rel.id,
 								class: "cl-release-card"
-							}, [createBaseVNode("div", _hoisted_17$37, [createBaseVNode("div", null, [createBaseVNode("div", _hoisted_18$33, toDisplayString(rel.headline), 1), createBaseVNode("div", _hoisted_19$30, toDisplayString(rel.date), 1)]), createBaseVNode("span", _hoisted_20$28, toDisplayString(rel.tag), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(rel.sections, (sec) => {
+							}, [createBaseVNode("div", _hoisted_17$37, [createBaseVNode("div", null, [createBaseVNode("div", _hoisted_18$34, toDisplayString(rel.headline), 1), createBaseVNode("div", _hoisted_19$29, toDisplayString(rel.date), 1)]), createBaseVNode("span", _hoisted_20$27, toDisplayString(rel.tag), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(rel.sections, (sec) => {
 								return openBlock(), createElementBlock("div", {
 									key: rel.id + ":" + sec.comp,
 									class: "cl-comp-group"
-								}, [createBaseVNode("div", _hoisted_21$28, [createBaseVNode("span", _hoisted_22$25, toDisplayString(sec.compLabel), 1), createBaseVNode("span", _hoisted_23$24, "v" + toDisplayString(sec.version), 1)]), createBaseVNode("ul", _hoisted_24$24, [(openBlock(true), createElementBlock(Fragment, null, renderList(sec.items, (item, idx) => {
+								}, [createBaseVNode("div", _hoisted_21$27, [createBaseVNode("span", _hoisted_22$25, toDisplayString(sec.compLabel), 1), createBaseVNode("span", _hoisted_23$24, "v" + toDisplayString(sec.version), 1)]), createBaseVNode("ul", _hoisted_24$24, [(openBlock(true), createElementBlock(Fragment, null, renderList(sec.items, (item, idx) => {
 									return openBlock(), createElementBlock("li", { key: idx }, toDisplayString(item), 1);
 								}), 128))])]);
 							}), 128))]);
@@ -22932,10 +23019,10 @@ var _hoisted_3$80 = { class: "modal-body" };
 var _hoisted_4$78 = { class: "preset-row" };
 var _hoisted_5$73 = { class: "form-grid" };
 var _hoisted_6$65 = { class: "field-row" };
-var _hoisted_7$63 = { class: "field-row" };
-var _hoisted_8$61 = { class: "field-row" };
+var _hoisted_7$64 = { class: "field-row" };
+var _hoisted_8$62 = { class: "field-row" };
 var _hoisted_9$56 = ["value"];
-var _hoisted_10$54 = {
+var _hoisted_10$55 = {
 	id: "site-name-msg",
 	class: "field-msg"
 };
@@ -22946,14 +23033,14 @@ var _hoisted_14$43 = ["value"];
 var _hoisted_15$39 = { class: "select-wrap" };
 var _hoisted_16$38 = ["placeholder"];
 var _hoisted_17$36 = ["placeholder"];
-var _hoisted_18$32 = ["placeholder"];
-var _hoisted_19$29 = {
+var _hoisted_18$33 = ["placeholder"];
+var _hoisted_19$28 = {
 	class: "port-grid",
 	role: "group",
 	"aria-labelledby": "site-ports-label"
 };
-var _hoisted_20$27 = ["aria-disabled", "data-tip"];
-var _hoisted_21$27 = { class: "site-gate-main" };
+var _hoisted_20$26 = ["aria-disabled", "data-tip"];
+var _hoisted_21$26 = { class: "site-gate-main" };
 var _hoisted_22$24 = { id: "site-gate-title" };
 var _hoisted_23$23 = { id: "site-gate-text" };
 var _hoisted_24$23 = { class: "site-gate-acts" };
@@ -23117,7 +23204,7 @@ var CreateSiteModal_default = defineComponent({
 								role: "status"
 							}, toDisplayString(unref(v).targetMsgText), 3),
 							_cache[23] || (_cache[23] = createBaseVNode("label", { for: "site-e3d-root" }, "E3D 根目录", -1)),
-							createBaseVNode("div", _hoisted_7$63, [createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_7$64, [createBaseVNode("input", {
 								id: "site-e3d-root",
 								ref_key: "e3dRootEl",
 								ref: e3dRootEl,
@@ -23134,7 +23221,7 @@ var CreateSiteModal_default = defineComponent({
 								role: "status"
 							}, toDisplayString(unref(v).probeMsgText), 3),
 							_cache[24] || (_cache[24] = createBaseVNode("label", { for: "site-name" }, "工程名称", -1)),
-							createBaseVNode("div", _hoisted_8$61, [createBaseVNode("input", {
+							createBaseVNode("div", _hoisted_8$62, [createBaseVNode("input", {
 								id: "site-name",
 								ref_key: "nameEl",
 								ref: nameEl,
@@ -23154,7 +23241,7 @@ var CreateSiteModal_default = defineComponent({
 									value: val
 								}, toDisplayString(label), 9, _hoisted_9$56);
 							}), 128))], 32)), [[unref(vSelectValue), unref(v).namePick.value]])], 2)]),
-							createBaseVNode("div", _hoisted_10$54, toDisplayString(unref(v).nameMsg), 1),
+							createBaseVNode("div", _hoisted_10$55, toDisplayString(unref(v).nameMsg), 1),
 							_cache[25] || (_cache[25] = createBaseVNode("label", { for: "site-dir" }, "工程子目录（可选）", -1)),
 							createBaseVNode("input", {
 								id: "site-dir",
@@ -23239,9 +23326,9 @@ var CreateSiteModal_default = defineComponent({
 								type: "password",
 								autocomplete: "new-password",
 								placeholder: unref(v).placeholders.dbPass
-							}, null, 8, _hoisted_18$32),
+							}, null, 8, _hoisted_18$33),
 							_cache[33] || (_cache[33] = createBaseVNode("label", { id: "site-ports-label" }, "服务端口", -1)),
-							createBaseVNode("div", _hoisted_19$29, [
+							createBaseVNode("div", _hoisted_19$28, [
 								createBaseVNode("input", {
 									id: "site-port-db",
 									ref_key: "portDbEl",
@@ -23297,7 +23384,7 @@ var CreateSiteModal_default = defineComponent({
 								ref_key: "roomEl",
 								ref: roomEl,
 								type: "checkbox"
-							}, null, 512), [[unref(vCheckedAttr), true]]), _cache[20] || (_cache[20] = createBaseVNode("span", null, "本站点有房间（没有房间的站点不勾，后端就不建房间模型）", -1))], 8, _hoisted_20$27)
+							}, null, 512), [[unref(vCheckedAttr), true]]), _cache[20] || (_cache[20] = createBaseVNode("span", null, "本站点有房间（没有房间的站点不勾，后端就不建房间模型）", -1))], 8, _hoisted_20$26)
 						]),
 						createBaseVNode("div", {
 							id: "site-gate",
@@ -23306,7 +23393,7 @@ var CreateSiteModal_default = defineComponent({
 						}, [createVNode(AppIcon_default, {
 							name: "alert",
 							cls: "sm"
-						}), createBaseVNode("div", _hoisted_21$27, [
+						}), createBaseVNode("div", _hoisted_21$26, [
 							createBaseVNode("strong", _hoisted_22$24, toDisplayString(unref(v).gateTitle), 1),
 							createBaseVNode("span", _hoisted_23$23, toDisplayString(unref(v).gateText), 1),
 							createBaseVNode("div", _hoisted_24$23, [createBaseVNode("button", {
@@ -24371,13 +24458,13 @@ var _hoisted_6$64 = {
 	key: 1,
 	class: "card-note"
 };
-var _hoisted_7$62 = {
+var _hoisted_7$63 = {
 	key: 2,
 	class: "card-note"
 };
-var _hoisted_8$60 = { class: "db-ask-list" };
+var _hoisted_8$61 = { class: "db-ask-list" };
 var _hoisted_9$55 = { class: "db-code" };
-var _hoisted_10$53 = { class: "modal-foot" };
+var _hoisted_10$54 = { class: "modal-foot" };
 // src/modals/DbWriteModal.vue
 var DbWriteModal_default = defineComponent({
 	__name: "DbWriteModal",
@@ -24401,12 +24488,12 @@ var DbWriteModal_default = defineComponent({
 							createTextVNode(" 账号在这里执行：" + toDisplayString(unref(data).ask.target), 1)
 						]),
 						unref(data).ask.warn ? (openBlock(), createElementBlock("p", _hoisted_5$72, toDisplayString(unref(data).ask.warn), 1)) : createCommentVNode("", true),
-						unref(data).ask.migration ? (openBlock(), createElementBlock("p", _hoisted_6$64, "将迁移 " + toDisplayString(unref(data).ask.statements.length) + " 张表，表名和操作会记入审计。", 1)) : (openBlock(), createElementBlock("p", _hoisted_7$62, "将要执行 " + toDisplayString(unref(data).ask.statements.length) + " 条语句（会记进审计）：", 1)),
-						createBaseVNode("ol", _hoisted_8$60, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(data).ask.statements, (s, i) => {
+						unref(data).ask.migration ? (openBlock(), createElementBlock("p", _hoisted_6$64, "将迁移 " + toDisplayString(unref(data).ask.statements.length) + " 张表，表名和操作会记入审计。", 1)) : (openBlock(), createElementBlock("p", _hoisted_7$63, "将要执行 " + toDisplayString(unref(data).ask.statements.length) + " 条语句（会记进审计）：", 1)),
+						createBaseVNode("ol", _hoisted_8$61, [(openBlock(true), createElementBlock(Fragment, null, renderList(unref(data).ask.statements, (s, i) => {
 							return openBlock(), createElementBlock("li", { key: i }, [createBaseVNode("pre", _hoisted_9$55, toDisplayString(s), 1)]);
 						}), 128))])
 					]),
-					createBaseVNode("div", _hoisted_10$53, [createBaseVNode("button", {
+					createBaseVNode("div", _hoisted_10$54, [createBaseVNode("button", {
 						id: "db-write-cancel",
 						onClick: _cache[0] || (_cache[0] = ($event) => unref(data).settleAsk(false))
 					}, "取消"), createBaseVNode("button", {
@@ -24427,10 +24514,10 @@ var _hoisted_3$78 = { class: "modal-body" };
 var _hoisted_4$76 = ["data-imp-idx"];
 var _hoisted_5$71 = { class: "share-row-main" };
 var _hoisted_6$63 = { class: "share-row-title" };
-var _hoisted_7$61 = { class: "share-tok-tag" };
-var _hoisted_8$59 = { class: "share-row-sub" };
+var _hoisted_7$62 = { class: "share-tok-tag" };
+var _hoisted_8$60 = { class: "share-row-sub" };
 var _hoisted_9$54 = { class: "share-row-tags" };
-var _hoisted_10$52 = ["id"];
+var _hoisted_10$53 = ["id"];
 var _hoisted_11$48 = { class: "modal-foot" };
 var _hoisted_12$47 = { class: "grow" };
 var _hoisted_13$43 = { class: "check" };
@@ -24518,13 +24605,13 @@ var ImportSitesModal_default = defineComponent({
 								createBaseVNode("span", _hoisted_6$63, [
 									createBaseVNode("span", null, toDisplayString(it.name || unref(hostOf)(it.base)), 1),
 									createBaseVNode("span", { class: normalizeClass(["st-pill", it.pillCls]) }, toDisplayString(it.actionLabel), 3),
-									createBaseVNode("span", _hoisted_7$61, toDisplayString(unref(maskTokenPreview)(it.token)), 1)
+									createBaseVNode("span", _hoisted_7$62, toDisplayString(unref(maskTokenPreview)(it.token)), 1)
 								]),
-								createBaseVNode("span", _hoisted_8$59, toDisplayString(it.base) + toDisplayString(it.note ? " · " + it.note : ""), 1),
+								createBaseVNode("span", _hoisted_8$60, toDisplayString(it.base) + toDisplayString(it.note ? " · " + it.note : ""), 1),
 								createBaseVNode("span", _hoisted_9$54, [createBaseVNode("span", {
 									id: "imp-probe-" + idx,
 									class: normalizeClass(["share-probe", it.probeTone])
-								}, toDisplayString(it.probeText || "正在检测连通…"), 11, _hoisted_10$52)])
+								}, toDisplayString(it.probeText || "正在检测连通…"), 11, _hoisted_10$53)])
 							])]);
 						}), 128))], 34)
 					]),
@@ -24570,10 +24657,10 @@ var _hoisted_6$62 = {
 	class: "field-msg err",
 	role: "alert"
 };
-var _hoisted_7$60 = { class: "modal-foot" };
-var _hoisted_8$58 = { class: "grow" };
+var _hoisted_7$61 = { class: "modal-foot" };
+var _hoisted_8$59 = { class: "grow" };
 var _hoisted_9$53 = ["disabled"];
-var _hoisted_10$51 = ["disabled"];
+var _hoisted_10$52 = ["disabled"];
 // src/modals/ServerConnectModal.vue
 var ServerConnectModal_default = defineComponent({
 	__name: "ServerConnectModal",
@@ -24679,8 +24766,8 @@ var ServerConnectModal_default = defineComponent({
 						createBaseVNode("code", null, "admin"),
 						createTextVNode("。")
 					], -1))]),
-					createBaseVNode("div", _hoisted_7$60, [
-						createBaseVNode("div", _hoisted_8$58, [createBaseVNode("button", {
+					createBaseVNode("div", _hoisted_7$61, [
+						createBaseVNode("div", _hoisted_8$59, [createBaseVNode("button", {
 							id: "btn-server-test",
 							type: "button",
 							disabled: unref(f).testBusy,
@@ -24696,7 +24783,7 @@ var ServerConnectModal_default = defineComponent({
 							class: "primary",
 							disabled: unref(f).submitBusy,
 							onClick: submit
-						}, toDisplayString(unref(f).submitLabel), 9, _hoisted_10$51)
+						}, toDisplayString(unref(f).submitLabel), 9, _hoisted_10$52)
 					])
 				]),
 				_: 1
@@ -24711,13 +24798,13 @@ var _hoisted_3$76 = { class: "share-sel-bar" };
 var _hoisted_4$74 = ["data-share-key"];
 var _hoisted_5$69 = { class: "share-row-main" };
 var _hoisted_6$61 = { class: "share-row-title" };
-var _hoisted_7$59 = {
+var _hoisted_7$60 = {
 	key: 0,
 	class: "st-pill"
 };
-var _hoisted_8$57 = { class: "share-tok-tag" };
+var _hoisted_8$58 = { class: "share-tok-tag" };
 var _hoisted_9$52 = { class: "share-row-sub" };
-var _hoisted_10$50 = ["data-lan-host"];
+var _hoisted_10$51 = ["data-lan-host"];
 var _hoisted_11$47 = { key: 1 };
 var _hoisted_12$46 = { class: "check" };
 var _hoisted_13$42 = { class: "form-grid" };
@@ -24725,7 +24812,7 @@ var _hoisted_14$41 = { class: "share-out-row" };
 var _hoisted_15$38 = ["value"];
 var _hoisted_16$37 = { class: "modal-foot" };
 var _hoisted_17$35 = ["disabled"];
-var _hoisted_18$31 = ["disabled"];
+var _hoisted_18$32 = ["disabled"];
 // src/modals/ShareSitesModal.vue
 var ShareSitesModal_default = defineComponent({
 	__name: "ShareSitesModal",
@@ -24804,8 +24891,8 @@ var ShareSitesModal_default = defineComponent({
 								"data-share-key": r.key
 							}, null, 8, _hoisted_4$74), [[unref(vCheckedAttr), r.checked0]]), createBaseVNode("span", _hoisted_5$69, [createBaseVNode("span", _hoisted_6$61, [
 								createBaseVNode("span", null, toDisplayString(r.title), 1),
-								r.isSelf ? (openBlock(), createElementBlock("span", _hoisted_7$59, "本机当前面板")) : createCommentVNode("", true),
-								createBaseVNode("span", _hoisted_8$57, toDisplayString(r.mask), 1)
+								r.isSelf ? (openBlock(), createElementBlock("span", _hoisted_7$60, "本机当前面板")) : createCommentVNode("", true),
+								createBaseVNode("span", _hoisted_8$58, toDisplayString(r.mask), 1)
 							]), createBaseVNode("span", _hoisted_9$52, toDisplayString(r.base), 1)])]);
 						}), 128))], 32),
 						createBaseVNode("div", {
@@ -24831,7 +24918,7 @@ var ShareSitesModal_default = defineComponent({
 									type: "button",
 									class: "chip",
 									"data-lan-host": hp
-								}, toDisplayString(hp), 9, _hoisted_10$50);
+								}, toDisplayString(hp), 9, _hoisted_10$51);
 							}), 128))], 64)) : (openBlock(), createElementBlock("span", _hoisted_11$47, [
 								_cache[14] || (_cache[14] = createTextVNode("请填入客户机可访问本机的局域网 IP（如 ", -1)),
 								createBaseVNode("code", null, "192.168.x.x:" + toDisplayString(unref(s).port), 1),
@@ -24909,7 +24996,7 @@ var ShareSitesModal_default = defineComponent({
 						}, [createVNode(AppIcon_default, {
 							name: "copy",
 							cls: "sm"
-						}), _cache[22] || (_cache[22] = createTextVNode("复制客户机导入链接", -1))], 8, _hoisted_18$31)
+						}), _cache[22] || (_cache[22] = createTextVNode("复制客户机导入链接", -1))], 8, _hoisted_18$32)
 					])
 				]),
 				_: 1
@@ -24927,10 +25014,10 @@ var _hoisted_5$68 = {
 	class: "cmp-kv"
 };
 var _hoisted_6$60 = { class: "v" };
-var _hoisted_7$58 = { class: "v is-warn" };
-var _hoisted_8$56 = { class: "v is-same" };
+var _hoisted_7$59 = { class: "v is-warn" };
+var _hoisted_8$57 = { class: "v is-same" };
 var _hoisted_9$51 = { class: "v is-warn" };
-var _hoisted_10$49 = { class: "v" };
+var _hoisted_10$50 = { class: "v" };
 var _hoisted_11$46 = { class: "v" };
 var _hoisted_12$45 = { class: "v" };
 var _hoisted_13$41 = {
@@ -24975,11 +25062,11 @@ var StorageVersionModal_default = defineComponent({
 							_cache[14] || (_cache[14] = createBaseVNode("span", { class: "k" }, "数据库", -1)),
 							createBaseVNode("span", _hoisted_6$60, toDisplayString(unref(gate).check.addr || "—") + "（" + toDisplayString(unref(gate).check.ns || "—") + " / " + toDisplayString(unref(gate).check.db || "—") + "）", 1),
 							_cache[15] || (_cache[15] = createBaseVNode("span", { class: "k" }, "库中版本", -1)),
-							createBaseVNode("span", _hoisted_7$58, toDisplayString(unref(gate).check.stored == null ? "未记录" : `v${unref(gate).check.stored}`), 1),
+							createBaseVNode("span", _hoisted_7$59, toDisplayString(unref(gate).check.stored == null ? "未记录" : `v${unref(gate).check.stored}`), 1),
 							_cache[16] || (_cache[16] = createBaseVNode("span", { class: "k" }, "后端期望", -1)),
-							createBaseVNode("span", _hoisted_8$56, "v" + toDisplayString(unref(gate).check.expected), 1),
+							createBaseVNode("span", _hoisted_8$57, "v" + toDisplayString(unref(gate).check.expected), 1),
 							unref(gate).check.reason ? (openBlock(), createElementBlock(Fragment, { key: 0 }, [_cache[10] || (_cache[10] = createBaseVNode("span", { class: "k" }, "检测说明", -1)), createBaseVNode("span", _hoisted_9$51, toDisplayString(unref(gate).check.reason), 1)], 64)) : createCommentVNode("", true),
-							unref(gate).check.schema_version != null ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [_cache[11] || (_cache[11] = createBaseVNode("span", { class: "k" }, "表结构版", -1)), createBaseVNode("span", _hoisted_10$49, "v" + toDisplayString(unref(gate).check.schema_version), 1)], 64)) : createCommentVNode("", true),
+							unref(gate).check.schema_version != null ? (openBlock(), createElementBlock(Fragment, { key: 1 }, [_cache[11] || (_cache[11] = createBaseVNode("span", { class: "k" }, "表结构版", -1)), createBaseVNode("span", _hoisted_10$50, "v" + toDisplayString(unref(gate).check.schema_version), 1)], 64)) : createCommentVNode("", true),
 							unref(gate).check.shape ? (openBlock(), createElementBlock(Fragment, { key: 2 }, [_cache[12] || (_cache[12] = createBaseVNode("span", { class: "k" }, "库内口径", -1)), createBaseVNode("span", _hoisted_11$46, toDisplayString(unref(gate).check.shape), 1)], 64)) : createCommentVNode("", true),
 							unref(gate).check.rebuild ? (openBlock(), createElementBlock(Fragment, { key: 3 }, [_cache[13] || (_cache[13] = createBaseVNode("span", { class: "k" }, "升级说明", -1)), createBaseVNode("span", _hoisted_12$45, toDisplayString(unref(gate).check.rebuild), 1)], 64)) : createCommentVNode("", true)
 						])) : createCommentVNode("", true),
@@ -28484,13 +28571,13 @@ var _hoisted_5$66 = {
 	"aria-hidden": "true"
 };
 var _hoisted_6$59 = { class: "modal-body" };
-var _hoisted_7$57 = {
+var _hoisted_7$58 = {
 	id: "up-srv-bar",
 	class: "up-srv-bar"
 };
-var _hoisted_8$55 = { class: "up-srv-item" };
+var _hoisted_8$56 = { class: "up-srv-item" };
 var _hoisted_9$50 = ["data-tip"];
-var _hoisted_10$48 = { value: "" };
+var _hoisted_10$49 = { value: "" };
 var _hoisted_11$45 = ["value"];
 var _hoisted_12$44 = ["data-tip"];
 var _hoisted_13$40 = ["value"];
@@ -28501,13 +28588,13 @@ var _hoisted_14$39 = {
 var _hoisted_15$36 = { class: "up-key-row" };
 var _hoisted_16$35 = { class: "cmp-grid" };
 var _hoisted_17$33 = { class: "cmp-card" };
-var _hoisted_18$30 = { id: "up-cur-title" };
-var _hoisted_19$28 = {
+var _hoisted_18$31 = { id: "up-cur-title" };
+var _hoisted_19$27 = {
 	id: "up-cur-tag",
 	class: "tag-pill"
 };
-var _hoisted_20$26 = { class: "cmp-kv" };
-var _hoisted_21$26 = {
+var _hoisted_20$25 = { class: "cmp-kv" };
+var _hoisted_21$25 = {
 	id: "up-cur-ver",
 	class: "v"
 };
@@ -28675,7 +28762,7 @@ var UpgradeModal_default = defineComponent({
 						onClick: _cache[0] || (_cache[0] = ($event) => unref(up).closeUpgradeModal())
 					}, [createVNode(AppIcon_default, { name: "x" })])])]),
 					createBaseVNode("div", _hoisted_6$59, [
-						createBaseVNode("div", _hoisted_7$57, [createBaseVNode("div", _hoisted_8$55, [_cache[20] || (_cache[20] = createBaseVNode("label", { for: "up-target-srv-select" }, "目标服务器（待升级）", -1)), createBaseVNode("div", {
+						createBaseVNode("div", _hoisted_7$58, [createBaseVNode("div", _hoisted_8$56, [_cache[20] || (_cache[20] = createBaseVNode("label", { for: "up-target-srv-select" }, "目标服务器（待升级）", -1)), createBaseVNode("div", {
 							class: "select-wrap cmp-srv-wrap",
 							"data-tip": serverTip.value
 						}, [withDirectives((openBlock(), createElementBlock("select", {
@@ -28683,7 +28770,7 @@ var UpgradeModal_default = defineComponent({
 							"aria-label": "当前要升级的目标服务器",
 							onChange: onTargetChange
 						}, [
-							createBaseVNode("option", _hoisted_10$48, "当前面板 (" + toDisplayString(unref(fleet).pageHost) + ")", 1),
+							createBaseVNode("option", _hoisted_10$49, "当前面板 (" + toDisplayString(unref(fleet).pageHost) + ")", 1),
 							(openBlock(true), createElementBlock(Fragment, null, renderList(unref(fleet).serverChoices, (s) => {
 								return openBlock(), createElementBlock("option", {
 									key: s.base,
@@ -28737,9 +28824,9 @@ var UpgradeModal_default = defineComponent({
 							class: normalizeClass(unref(v).keyCls),
 							role: "status"
 						}, toDisplayString(unref(v).keyText), 3)]),
-						createBaseVNode("div", _hoisted_16$35, [createBaseVNode("div", _hoisted_17$33, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$30, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$28, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$26, [
+						createBaseVNode("div", _hoisted_16$35, [createBaseVNode("div", _hoisted_17$33, [createBaseVNode("h4", null, [createBaseVNode("span", _hoisted_18$31, toDisplayString(unref(v).curTitle), 1), createBaseVNode("span", _hoisted_19$27, toDisplayString(unref(v).curTag), 1)]), createBaseVNode("div", _hoisted_20$25, [
 							_cache[23] || (_cache[23] = createBaseVNode("span", { class: "k" }, "版本号", -1)),
-							createBaseVNode("span", _hoisted_21$26, toDisplayString(unref(v).curVer), 1),
+							createBaseVNode("span", _hoisted_21$25, toDisplayString(unref(v).curVer), 1),
 							_cache[24] || (_cache[24] = createBaseVNode("span", { class: "k" }, "构建 / Commit", -1)),
 							createBaseVNode("span", _hoisted_22$23, toDisplayString(unref(v).curBuild), 1),
 							_cache[25] || (_cache[25] = createBaseVNode("span", { class: "k" }, "目标路径", -1)),
@@ -28973,10 +29060,10 @@ var _hoisted_4$70 = {
 };
 var _hoisted_5$65 = { class: "modal-head-tools" };
 var _hoisted_6$58 = ["aria-pressed"];
-var _hoisted_7$56 = ["disabled"];
-var _hoisted_8$54 = { class: "modal-body hex-body" };
+var _hoisted_7$57 = ["disabled"];
+var _hoisted_8$55 = { class: "modal-body hex-body" };
 var _hoisted_9$49 = { class: "hex-toolbar" };
-var _hoisted_10$47 = { class: "hex-toolbar-group" };
+var _hoisted_10$48 = { class: "hex-toolbar-group" };
 var _hoisted_11$44 = ["disabled"];
 var _hoisted_12$43 = ["disabled"];
 var _hoisted_13$39 = {
@@ -28987,10 +29074,10 @@ var _hoisted_14$38 = ["aria-pressed"];
 var _hoisted_15$35 = ["aria-pressed"];
 var _hoisted_16$34 = { class: "hex-toolbar-group" };
 var _hoisted_17$32 = { class: "hex-lbl" };
-var _hoisted_18$29 = { class: "hex-lbl" };
-var _hoisted_19$27 = { class: "hex-lbl" };
-var _hoisted_20$25 = { class: "hex-lbl" };
-var _hoisted_21$25 = ["value"];
+var _hoisted_18$30 = { class: "hex-lbl" };
+var _hoisted_19$26 = { class: "hex-lbl" };
+var _hoisted_20$24 = { class: "hex-lbl" };
+var _hoisted_21$24 = ["value"];
 var _hoisted_22$22 = ["value"];
 var _hoisted_23$21 = {
 	key: 0,
@@ -29135,16 +29222,16 @@ var BinaryHexModal_default = defineComponent({
 							"data-act": "hex-copy-report",
 							disabled: !unref(hex).dump,
 							onClick: _cache[1] || (_cache[1] = ($event) => unref(hex).copyReport())
-						}, " 复制完整诊断 ", 8, _hoisted_7$56),
+						}, " 复制完整诊断 ", 8, _hoisted_7$57),
 						createBaseVNode("button", {
 							class: "icon-btn",
 							"aria-label": "关闭",
 							onClick: _cache[2] || (_cache[2] = ($event) => unref(hex).closeHex())
 						}, [createVNode(AppIcon_default, { name: "x" })])
 					])]),
-					createBaseVNode("div", _hoisted_8$54, [
+					createBaseVNode("div", _hoisted_8$55, [
 						createBaseVNode("div", _hoisted_9$49, [
-							createBaseVNode("div", _hoisted_10$47, [
+							createBaseVNode("div", _hoisted_10$48, [
 								createBaseVNode("button", {
 									type: "button",
 									class: "btn-sm",
@@ -29197,7 +29284,7 @@ var BinaryHexModal_default = defineComponent({
 									max: "65535",
 									class: "hex-inp sm"
 								}, null, 512), [[vModelText, unref(hex).extentInput]])]),
-								createBaseVNode("label", _hoisted_18$29, [_cache[21] || (_cache[21] = createTextVNode("Page ", -1)), withDirectives(createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_18$30, [_cache[21] || (_cache[21] = createTextVNode("Page ", -1)), withDirectives(createBaseVNode("input", {
 									"onUpdate:modelValue": _cache[10] || (_cache[10] = ($event) => unref(hex).pageInput = $event),
 									type: "number",
 									min: "0",
@@ -29209,7 +29296,7 @@ var BinaryHexModal_default = defineComponent({
 									"data-act": "hex-go-page",
 									onClick: _cache[11] || (_cache[11] = ($event) => unref(hex).jumpPage())
 								}, "按页跳"),
-								createBaseVNode("label", _hoisted_19$27, [_cache[22] || (_cache[22] = createTextVNode("Offset ", -1)), withDirectives(createBaseVNode("input", {
+								createBaseVNode("label", _hoisted_19$26, [_cache[22] || (_cache[22] = createTextVNode("Offset ", -1)), withDirectives(createBaseVNode("input", {
 									"onUpdate:modelValue": _cache[12] || (_cache[12] = ($event) => unref(hex).offsetInput = $event),
 									type: "text",
 									placeholder: "0x17800",
@@ -29221,7 +29308,7 @@ var BinaryHexModal_default = defineComponent({
 									"data-act": "hex-go-offset",
 									onClick: _cache[13] || (_cache[13] = ($event) => unref(hex).jumpOffset())
 								}, "按偏移跳"),
-								createBaseVNode("label", _hoisted_20$25, [_cache[23] || (_cache[23] = createTextVNode(" 长度 ", -1)), createBaseVNode("select", {
+								createBaseVNode("label", _hoisted_20$24, [_cache[23] || (_cache[23] = createTextVNode(" 长度 ", -1)), createBaseVNode("select", {
 									class: "hex-inp md",
 									value: unref(hex).length,
 									onChange: _cache[14] || (_cache[14] = ($event) => unref(hex).setLength(Number($event.target.value)))
@@ -29230,7 +29317,7 @@ var BinaryHexModal_default = defineComponent({
 										key: n,
 										value: n
 									}, toDisplayString(n) + " B", 9, _hoisted_22$22);
-								}), 64))], 40, _hoisted_21$25)])
+								}), 64))], 40, _hoisted_21$24)])
 							])
 						]),
 						unref(hex).needLogin ? (openBlock(), createElementBlock("div", _hoisted_23$21, [_cache[24] || (_cache[24] = createBaseVNode("span", null, "读取数据库原始二进制需要登录验证。", -1)), createBaseVNode("button", {
@@ -29343,10 +29430,10 @@ var _hoisted_3$71 = { class: "ct-top-left" };
 var _hoisted_4$69 = { class: "ct-guide-tabs" };
 var _hoisted_5$64 = ["data-step", "aria-current"];
 var _hoisted_6$57 = { class: "ct-guide-num" };
-var _hoisted_7$55 = { class: "ct-guide-body" };
-var _hoisted_8$53 = { class: "ct-guide-left" };
+var _hoisted_7$56 = { class: "ct-guide-body" };
+var _hoisted_8$54 = { class: "ct-guide-left" };
 var _hoisted_9$48 = { class: "ct-guide-title" };
-var _hoisted_10$46 = { class: "card-note" };
+var _hoisted_10$47 = { class: "card-note" };
 var _hoisted_11$43 = { class: "ct-guide-points" };
 var _hoisted_12$42 = { class: "ct-guide-foot" };
 var _hoisted_13$38 = {
@@ -29364,7 +29451,7 @@ var _hoisted_14$37 = {
 var _hoisted_15$34 = ["data-collab-act", "data-collab-project"];
 var _hoisted_16$33 = { class: "ct-guide-right" };
 var _hoisted_17$31 = { class: "ct-card-head" };
-var _hoisted_18$28 = { class: "ct-card-title" };
+var _hoisted_18$29 = { class: "ct-card-title" };
 // src/views/collab/CollabGuideCard.vue
 var CollabGuideCard_default = defineComponent({
 	__name: "CollabGuideCard",
@@ -29412,9 +29499,9 @@ var CollabGuideCard_default = defineComponent({
 						"aria-current": t.cur ? "step" : void 0
 					}, [createBaseVNode("span", _hoisted_6$57, toDisplayString(t.index + 1), 1), createTextVNode(toDisplayString(t.text), 1)], 10, _hoisted_5$64);
 				}), 128))]),
-				createBaseVNode("div", _hoisted_7$55, [createBaseVNode("div", _hoisted_8$53, [
+				createBaseVNode("div", _hoisted_7$56, [createBaseVNode("div", _hoisted_8$54, [
 					createBaseVNode("div", _hoisted_9$48, toDisplayString(g.value.cur.title), 1),
-					createBaseVNode("p", _hoisted_10$46, toDisplayString(g.value.cur.summary), 1),
+					createBaseVNode("p", _hoisted_10$47, toDisplayString(g.value.cur.summary), 1),
 					createBaseVNode("ul", _hoisted_11$43, [(openBlock(true), createElementBlock(Fragment, null, renderList(g.value.cur.points, (pt, i) => {
 						return openBlock(), createElementBlock("li", { key: i }, toDisplayString(pt), 1);
 					}), 128))]),
@@ -29429,7 +29516,7 @@ var CollabGuideCard_default = defineComponent({
 							"data-collab-project": g.value.cur.targetKey
 						}, toDisplayString(g.value.cur.actLabel), 9, _hoisted_15$34)) : createCommentVNode("", true)
 					])
-				]), createBaseVNode("div", _hoisted_16$33, [createBaseVNode("div", _hoisted_17$31, [createBaseVNode("h3", _hoisted_18$28, toDisplayString(g.value.cur.exampleTitle), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(g.value.cur.exampleRows, (r, i) => {
+				]), createBaseVNode("div", _hoisted_16$33, [createBaseVNode("div", _hoisted_17$31, [createBaseVNode("h3", _hoisted_18$29, toDisplayString(g.value.cur.exampleTitle), 1)]), (openBlock(true), createElementBlock(Fragment, null, renderList(g.value.cur.exampleRows, (r, i) => {
 					return openBlock(), createElementBlock("div", {
 						key: i,
 						class: "ct-define-row"
@@ -29496,13 +29583,13 @@ var _hoisted_6$56 = {
 	key: 3,
 	class: "ct-main"
 };
-var _hoisted_7$54 = { class: "collab-stack" };
-var _hoisted_8$52 = {
+var _hoisted_7$55 = { class: "collab-stack" };
+var _hoisted_8$53 = {
 	key: 0,
 	class: "ct-card"
 };
 var _hoisted_9$47 = ["data-collab-project"];
-var _hoisted_10$45 = { class: "ct-group-head" };
+var _hoisted_10$46 = { class: "ct-group-head" };
 var _hoisted_11$42 = { class: "ct-gid" };
 var _hoisted_12$41 = { class: "card-note" };
 var _hoisted_13$37 = { class: "collab-acts" };
@@ -29516,10 +29603,10 @@ var _hoisted_15$33 = {
 };
 var _hoisted_16$32 = { class: "ct-card" };
 var _hoisted_17$30 = { class: "ct-card-head" };
-var _hoisted_18$27 = { class: "table-scroll ct-project-table" };
-var _hoisted_19$26 = { class: "data-table" };
-var _hoisted_20$24 = ["data-collab-project"];
-var _hoisted_21$24 = { class: "cell-mono" };
+var _hoisted_18$28 = { class: "table-scroll ct-project-table" };
+var _hoisted_19$25 = { class: "data-table" };
+var _hoisted_20$23 = ["data-collab-project"];
+var _hoisted_21$23 = { class: "cell-mono" };
 var _hoisted_22$21 = { class: "card-note" };
 var _hoisted_23$20 = { class: "ct-side" };
 var _hoisted_24$20 = { class: "ct-card" };
@@ -29652,13 +29739,13 @@ var CollabOverview_default = defineComponent({
 					return openBlock(), createBlock(CollabKpi_default, mergeProps({ key: k.label }, { ref_for: true }, k), null, 16);
 				}), 128))])) : createCommentVNode("", true),
 				createVNode(CollabGuideCard_default),
-				!v.value.rows.length ? (openBlock(), createElementBlock("p", _hoisted_5$63, "没有读到带工程代号的站点。请连接站点并检查工程代号。")) : (openBlock(), createElementBlock("div", _hoisted_6$56, [createBaseVNode("div", _hoisted_7$54, [v.value.groups.length ? (openBlock(), createElementBlock("section", _hoisted_8$52, [_cache[0] || (_cache[0] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "协同组"), createBaseVNode("span", { class: "card-note" }, "每分钟刷新")], -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(v.value.groups, (g) => {
+				!v.value.rows.length ? (openBlock(), createElementBlock("p", _hoisted_5$63, "没有读到带工程代号的站点。请连接站点并检查工程代号。")) : (openBlock(), createElementBlock("div", _hoisted_6$56, [createBaseVNode("div", _hoisted_7$55, [v.value.groups.length ? (openBlock(), createElementBlock("section", _hoisted_8$53, [_cache[0] || (_cache[0] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "协同组"), createBaseVNode("span", { class: "card-note" }, "每分钟刷新")], -1)), (openBlock(true), createElementBlock(Fragment, null, renderList(v.value.groups, (g) => {
 					return openBlock(), createElementBlock("div", {
 						key: g.key,
 						class: "ct-group-card",
 						"data-collab-project": g.key
 					}, [
-						createBaseVNode("div", _hoisted_10$45, [
+						createBaseVNode("div", _hoisted_10$46, [
 							createBaseVNode("h4", _hoisted_11$42, toDisplayString(g.gid), 1),
 							createBaseVNode("span", _hoisted_12$41, "工程 " + toDisplayString(g.code), 1),
 							createVNode(CollabPill_default, mergeProps({ ref_for: true }, g.pill), null, 16),
@@ -29698,7 +29785,7 @@ var CollabOverview_default = defineComponent({
 					act: "guide-import",
 					label: "连接 / 导入站点…",
 					kind: "btn-sm"
-				})]), createBaseVNode("div", _hoisted_18$27, [createBaseVNode("table", _hoisted_19$26, [_cache[2] || (_cache[2] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				})]), createBaseVNode("div", _hoisted_18$28, [createBaseVNode("table", _hoisted_19$25, [_cache[2] || (_cache[2] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "工程代号"),
 					createBaseVNode("th", null, "站点"),
 					createBaseVNode("th", null, "组网状态"),
@@ -29708,7 +29795,7 @@ var CollabOverview_default = defineComponent({
 						key: r.key,
 						"data-collab-project": r.key
 					}, [
-						createBaseVNode("td", _hoisted_21$24, toDisplayString(r.code), 1),
+						createBaseVNode("td", _hoisted_21$23, toDisplayString(r.code), 1),
 						createBaseVNode("td", null, [createTextVNode(toDisplayString(r.n), 1), createBaseVNode("div", _hoisted_22$21, toDisplayString(r.names), 1)]),
 						createBaseVNode("td", null, toDisplayString(r.group), 1),
 						createBaseVNode("td", null, [r.grouped ? (openBlock(), createBlock(CollabBtn_default, {
@@ -29728,7 +29815,7 @@ var CollabOverview_default = defineComponent({
 							"off",
 							"tip"
 						]))])
-					], 8, _hoisted_20$24);
+					], 8, _hoisted_20$23);
 				}), 128))])])])])]), createBaseVNode("div", _hoisted_23$20, [createBaseVNode("section", _hoisted_24$20, [
 					_cache[4] || (_cache[4] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "broker 主机")], -1)),
 					(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.brokers, (b) => {
@@ -30207,7 +30294,12 @@ var _hoisted_2$69 = { class: "card-note" };
 var _hoisted_3$68 = { class: "ct-define-row" };
 var _hoisted_4$66 = { class: "ct-define-row" };
 var _hoisted_5$62 = { class: "ct-define-row" };
-var _hoisted_6$55 = { class: "ct-define-acts" };
+var _hoisted_6$55 = {
+	class: "ct-define-row",
+	"data-collab-secret-note": ""
+};
+var _hoisted_7$54 = { class: "ct-define-row" };
+var _hoisted_8$52 = { class: "ct-define-acts" };
 // src/views/collab/CollabDefine.vue
 var CollabDefine_default = defineComponent({
 	__name: "CollabDefine",
@@ -30229,7 +30321,20 @@ var CollabDefine_default = defineComponent({
 			const host = b.host || collabHost(b.server) || "";
 			const who = collabServerNameOf(collab.s.fleet, b.server);
 			const user = b.username || collabUsername(latest.group_id);
+			const entries = collab.statusEntries(open);
+			const saved = entries.filter(({ member: m, site }) => {
+				const c = site?.config;
+				const list = (v) => [...v || []].sort((x, y) => x - y).join(",");
+				return c && c.group_id === latest.group_id && c.project_code === latest.project_code && c.location === m.location && list(c.location_dbs) === list(m.location_dbs) && c.broker?.host === m.broker_host && c.broker?.port === b.port && c.broker?.username === b.username && c.advertise_base === m.advertise_base;
+			});
+			const applied = saved.filter(({ site, snap }) => {
+				const st = snap.status;
+				return st?.active && !st.pending_activation && st.running_generation && st.running_generation === st.config_generation && st.config_generation === site.config.generation;
+			});
+			const legacy = saved.filter(({ site, snap }) => snap.status?.active && !snap.status?.pending_activation && !site.config.generation && !snap.status?.running_generation && !snap.status?.config_generation);
 			return {
+				saved: saved.length + " / " + entries.length + " 符合组定义",
+				applied: applied.length + " / " + entries.length + " 代次一致" + (legacy.length ? "，" + legacy.length + " 站无代次记录" : ""),
 				rev: String(rev),
 				bad,
 				incomplete: !!collab.groupIssue(open.project) || collab.statusEntries(open).some((e) => !e.site?.group || e.site.parseError),
@@ -30252,10 +30357,12 @@ var CollabDefine_default = defineComponent({
 						text: v.value.bad ? "不一致" : v.value.incomplete ? "未核实" : "一致"
 					}, null, 8, ["tone", "text"])
 				]),
-				createBaseVNode("div", _hoisted_3$68, [_cache[1] || (_cache[1] = createBaseVNode("span", null, "broker", -1)), createBaseVNode("span", null, toDisplayString(v.value.broker), 1)]),
-				createBaseVNode("div", _hoisted_4$66, [_cache[2] || (_cache[2] = createBaseVNode("span", null, "密钥", -1)), createBaseVNode("span", null, toDisplayString(v.value.secret), 1)]),
-				createBaseVNode("div", _hoisted_5$62, [_cache[3] || (_cache[3] = createBaseVNode("span", null, "最近修改", -1)), createBaseVNode("span", null, toDisplayString(v.value.when), 1)]),
-				createBaseVNode("div", _hoisted_6$55, [
+				createBaseVNode("div", _hoisted_3$68, [_cache[1] || (_cache[1] = createBaseVNode("span", null, "已保存配置", -1)), createBaseVNode("span", null, toDisplayString(v.value.saved), 1)]),
+				createBaseVNode("div", _hoisted_4$66, [_cache[2] || (_cache[2] = createBaseVNode("span", null, "运行配置", -1)), createBaseVNode("span", null, toDisplayString(v.value.applied), 1)]),
+				createBaseVNode("div", _hoisted_5$62, [_cache[3] || (_cache[3] = createBaseVNode("span", null, "中继", -1)), createBaseVNode("span", null, toDisplayString(v.value.broker), 1)]),
+				createBaseVNode("div", _hoisted_6$55, [_cache[4] || (_cache[4] = createBaseVNode("span", null, "密钥", -1)), createBaseVNode("span", null, toDisplayString(v.value.secret), 1)]),
+				createBaseVNode("div", _hoisted_7$54, [_cache[5] || (_cache[5] = createBaseVNode("span", null, "最近修改", -1)), createBaseVNode("span", null, toDisplayString(v.value.when), 1)]),
+				createBaseVNode("div", _hoisted_8$52, [
 					createVNode(CollabBtn_default, {
 						act: "edit",
 						kind: "btn-sm",
@@ -30300,7 +30407,7 @@ var _hoisted_8$51 = {
 	"aria-label": "事件类"
 };
 var _hoisted_9$46 = ["data-step", "aria-pressed"];
-var _hoisted_10$44 = ["value"];
+var _hoisted_10$45 = ["value"];
 var _hoisted_11$41 = ["value"];
 var _hoisted_12$40 = ["value"];
 var _hoisted_13$36 = ["value"];
@@ -30319,10 +30426,10 @@ var _hoisted_16$31 = {
 	class: "empty-cell"
 };
 var _hoisted_17$29 = ["aria-label"];
-var _hoisted_18$26 = { class: "data-table" };
-var _hoisted_19$25 = { class: "cell-mono" };
-var _hoisted_20$23 = { "data-label": "对端" };
-var _hoisted_21$23 = { key: 0 };
+var _hoisted_18$27 = { class: "data-table" };
+var _hoisted_19$24 = { class: "cell-mono" };
+var _hoisted_20$22 = { "data-label": "对端" };
+var _hoisted_21$22 = { key: 0 };
 var _hoisted_22$20 = { class: "ct-history-detail" };
 var _hoisted_23$19 = {
 	key: 3,
@@ -30482,7 +30589,7 @@ var CollabHistory_default = defineComponent({
 								key: d,
 								value: d
 							}, "库 " + toDisplayString(d), 9, _hoisted_11$41);
-						}), 128))], 8, _hoisted_10$44),
+						}), 128))], 8, _hoisted_10$45),
 						createBaseVNode("select", {
 							"data-collab-field": "history-peer",
 							"aria-label": "对端",
@@ -30501,7 +30608,7 @@ var CollabHistory_default = defineComponent({
 						tabindex: "0",
 						role: "region",
 						"aria-label": x.value.name + "的同步事件"
-					}, [createBaseVNode("table", _hoisted_18$26, [_cache[6] || (_cache[6] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+					}, [createBaseVNode("table", _hoisted_18$27, [_cache[6] || (_cache[6] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 						createBaseVNode("th", null, "时间"),
 						createBaseVNode("th", null, "事件"),
 						createBaseVNode("th", null, "对端"),
@@ -30511,16 +30618,16 @@ var CollabHistory_default = defineComponent({
 						createBaseVNode("th", null, "说明")
 					])], -1)), createBaseVNode("tbody", null, [(openBlock(true), createElementBlock(Fragment, null, renderList(x.value.rows, (r) => {
 						return openBlock(), createElementBlock("tr", { key: r.id }, [
-							createBaseVNode("td", _hoisted_19$25, toDisplayString(r.clock), 1),
+							createBaseVNode("td", _hoisted_19$24, toDisplayString(r.clock), 1),
 							createBaseVNode("td", null, [createVNode(CollabPill_default, {
 								tone: r.word.cls,
 								text: r.word.text
 							}, null, 8, ["tone", "text"])]),
-							createBaseVNode("td", _hoisted_20$23, toDisplayString(r.peer), 1),
+							createBaseVNode("td", _hoisted_20$22, toDisplayString(r.peer), 1),
 							createBaseVNode("td", null, toDisplayString(r.db), 1),
 							createBaseVNode("td", null, toDisplayString(r.ses), 1),
 							createBaseVNode("td", null, toDisplayString(r.attempt), 1),
-							createBaseVNode("td", null, [createTextVNode(toDisplayString(r.message), 1), r.detail ? (openBlock(), createElementBlock("details", _hoisted_21$23, [_cache[5] || (_cache[5] = createBaseVNode("summary", null, "详情", -1)), createBaseVNode("pre", _hoisted_22$20, toDisplayString(r.detail), 1)])) : createCommentVNode("", true)])
+							createBaseVNode("td", null, [createTextVNode(toDisplayString(r.message), 1), r.detail ? (openBlock(), createElementBlock("details", _hoisted_21$22, [_cache[5] || (_cache[5] = createBaseVNode("summary", null, "详情", -1)), createBaseVNode("pre", _hoisted_22$20, toDisplayString(r.detail), 1)])) : createCommentVNode("", true)])
 						]);
 					}), 128))])])], 8, _hoisted_17$29)),
 					x.value.more && !x.value.error ? (openBlock(), createElementBlock("div", _hoisted_23$19, [createBaseVNode("button", {
@@ -30601,7 +30708,7 @@ var CollabOpResult_default = defineComponent({
 			return {
 				title: o.title,
 				rows: o.rows || [],
-				canRetry: !!(o.failed && o.failed.length),
+				canRetry: !!(o.resumable || o.act && o.failed?.length),
 				dis: collab.s.busy
 			};
 		});
@@ -30712,7 +30819,7 @@ var _hoisted_6$51 = { class: "card-note" };
 var _hoisted_7$50 = { class: "ct-sync-rec-top" };
 var _hoisted_8$49 = { class: "cell-mono" };
 var _hoisted_9$45 = { class: "ct-sync-note" };
-var _hoisted_10$43 = ["data-task-id", "data-loc"];
+var _hoisted_10$44 = ["data-task-id", "data-loc"];
 var _hoisted_11$40 = { class: "ct-steps" };
 var _hoisted_12$39 = {
 	key: 0,
@@ -30818,7 +30925,7 @@ var CollabLiveSide_default = defineComponent({
 								"data-collab-act": "go-task",
 								"data-task-id": rec.taskId,
 								"data-loc": rec.loc
-							}, "增量任务 →", 8, _hoisted_10$43)) : createCommentVNode("", true)])]),
+							}, "增量任务 →", 8, _hoisted_10$44)) : createCommentVNode("", true)])]),
 							createBaseVNode("div", _hoisted_11$40, [(openBlock(true), createElementBlock(Fragment, null, renderList(rec.steps, (st, k) => {
 								return openBlock(), createElementBlock("span", {
 									key: k,
@@ -31014,7 +31121,15 @@ var _hoisted_5$55 = { class: "ct-detail-acts" };
 var _hoisted_6$49 = ["data-member", "aria-disabled"];
 var _hoisted_7$48 = ["data-member", "aria-disabled"];
 var _hoisted_8$47 = ["data-member"];
-var _hoisted_9$43 = ["aria-disabled", "data-member"];
+var _hoisted_9$43 = [
+	"aria-disabled",
+	"disabled",
+	"data-member"
+];
+var _hoisted_10$43 = {
+	key: 3,
+	class: "card-note"
+};
 // src/views/collab/CollabExpand.vue
 var CollabExpand_default = defineComponent({
 	__name: "CollabExpand",
@@ -31047,7 +31162,8 @@ var CollabExpand_default = defineComponent({
 				deadText,
 				froms: froms.slice(0, 3),
 				doctorHere: !!(collab.s.doctor && collab.s.doctor.key === entry.key),
-				dis: collab.s.busy || !!collab.groupIssue(collab.openBucket().project),
+				last: collab.openBucket().bucket.latest.members.length <= 1,
+				dis: collab.openBucket().bucket.inconsistent || collab.s.busy || !!collab.groupIssue(collab.openBucket().project),
 				retryOff: !dead.some((item) => item.id),
 				busy: collab.s.busy
 			};
@@ -31090,10 +31206,12 @@ var CollabExpand_default = defineComponent({
 						type: "button",
 						class: "danger btn-sm",
 						"data-collab-act": "remove",
-						"aria-disabled": x.value.dis || void 0,
+						"aria-disabled": x.value.dis || x.value.last || void 0,
+						disabled: x.value.last,
 						"data-member": x.value.key
 					}, "移出这个成员…", 8, _hoisted_9$43)
-				])
+				]),
+				x.value.last ? (openBlock(), createElementBlock("p", _hoisted_10$43, "仅剩一名成员。如需退出，请在组定义中选择「解散组」并输入组标识。")) : createCommentVNode("", true)
 			], 64);
 		};
 	}
@@ -31129,20 +31247,51 @@ function collabPreviewWord(doc, entry) {
 		text: bits.filter(Boolean).join(" · ")
 	};
 }
+function brokerPresentation(group, st, links) {
+	const b = group?.broker;
+	const account = st?.accounts?.find((x) => x.group_id === group?.group_id && x.username === b?.username);
+	const managed = !!account && b?.port === st.port && !st.port_owner;
+	if (!managed) {
+		const reason = st?.port_owner ? "端口由其他进程占用" : st && !account ? "未找到托管账号" : st?.port && st.port !== b?.port ? "托管中继端口不同" : "未读到托管状态";
+		return {
+			managed,
+			tone: "",
+			text: links ? "独立连接" : "待确认",
+			detail: reason + (links ? "，成员已连接" : "")
+		};
+	}
+	if (st.running) return {
+		managed,
+		tone: "ok",
+		text: "在跑",
+		detail: st.version || "已确认托管进程"
+	};
+	if (st.desired === "running" || st.last_error) return {
+		managed,
+		tone: "bad",
+		text: "启动异常",
+		detail: "请检查中继服务"
+	};
+	return {
+		managed,
+		tone: "off",
+		text: "已停止",
+		detail: "托管中继已停止"
+	};
+}
 function collabBrokerFace({ collabSnap, collabFleet }, open, entries) {
-	const b = (open.bucket.latest || {}).broker || {};
+	const latest = open.bucket.latest || {};
+	const b = latest.broker || {};
 	const st = collabSnap && collabSnap.broker;
 	const port = b.port || st && st.port || 1883;
 	const host = b.host || collabHost(b.server) || "";
-	const running = st?.running;
 	let links = 0;
 	for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) links += 1;
-	const bits = [];
-	if (st && st.version) bits.push(String(st.version));
-	bits.push(!running && links ? "成员已连接 · 托管状态未确认" : running == null ? "状态未知" : running ? "在跑" : "没在跑");
+	const face = brokerPresentation(latest, st, links);
+	const bits = [face.text, face.detail];
 	if (entries.every((e) => e.snap.status)) bits.push(links + " 个连接");
 	let up = "";
-	if (st && st.started_at && running) {
+	if (face.managed && st?.started_at && st.running) {
 		const t = parseTs(st.started_at);
 		if (!isNaN(t)) up = "已运行 " + fmtDur(Date.now() - t);
 	}
@@ -31153,7 +31302,7 @@ function collabBrokerFace({ collabSnap, collabFleet }, open, entries) {
 			host ? host + ":" + port : "",
 			up
 		].filter(Boolean).join(" · "),
-		state: !running && links ? "idle" : running == null ? "idle" : running ? "ok" : "bad"
+		state: face.managed ? st.running ? "ok" : "bad" : "idle"
 	};
 }
 function collabTopoFaces({ collabLiveState, collabFleet }, entries) {
@@ -31175,7 +31324,7 @@ function collabTopoFaces({ collabLiveState, collabFleet }, entries) {
 		else if (relay.cls === "ok") state = collabLinkUp(entry.snap) ? "ok" : "warn";
 		else if (relay.cls === "warn" || relay.cls === "off") state = "warn";
 		faces[m.location] = {
-			name: (where ? where + " · " : "") + (m.site || ""),
+			name: (where && where !== m.site ? where + " · " : "") + (m.site || ""),
 			loc: m.location || "",
 			dbs: dbs || "只收不发",
 			meta: relay.text + (deadN ? " · 死信 " + deadN : ""),
@@ -31274,7 +31423,7 @@ var CollabStatusList_default = defineComponent({
 					"data-member": r.key,
 					"data-collab-act": "member-open"
 				}, [
-					createBaseVNode("td", null, [createBaseVNode("b", null, toDisplayString(r.where) + toDisplayString(r.site ? " · " + r.site : ""), 1), createBaseVNode("div", _hoisted_5$54, toDisplayString(r.loc), 1)]),
+					createBaseVNode("td", null, [createBaseVNode("b", null, toDisplayString(r.where) + toDisplayString(r.site && r.site !== r.where ? " · " + r.site : ""), 1), createBaseVNode("div", _hoisted_5$54, toDisplayString(r.loc), 1)]),
 					createBaseVNode("td", _hoisted_6$48, toDisplayString(r.dbs || "只收不发"), 1),
 					createBaseVNode("td", _hoisted_7$47, [createVNode(CollabPill_default, {
 						tone: r.relay.cls,
@@ -31743,8 +31892,11 @@ var CollabTopoDetail_default = defineComponent({
 			const sub = collabConnWord(st && st.subscriber);
 			const dead = collabDeadItems(entry.snap);
 			const deadN = collabDeadCount(entry);
+			const dbs = (m.location_dbs || []).join(" ") || "只收不发";
+			const last = props.entries.length <= 1;
 			const text = [
-				(m.location_dbs || []).join(" ") || "只收不发",
+				last ? "仅剩一名成员，退出请在组定义中选择「解散组」" : "",
+				dbs,
 				relay.text,
 				"发布 " + pub.text,
 				"订阅 " + sub.text,
@@ -31787,7 +31939,8 @@ var CollabTopoDetail_default = defineComponent({
 					act: "remove",
 					label: "移出这个成员…",
 					kind: "danger btn-sm",
-					member: entry.key
+					member: entry.key,
+					off: last || props.open.bucket.inconsistent
 				}
 			];
 			if (!m.location_dbs?.length) acts.shift();
@@ -31886,19 +32039,19 @@ var _hoisted_14$33 = {
 	class: "ct-kpis"
 };
 var _hoisted_15$30 = {
-	key: 2,
+	key: 1,
 	class: "ct-main"
 };
 var _hoisted_16$30 = { class: "ct-card ct-members" };
 var _hoisted_17$28 = { "data-collab-member-head": "" };
-var _hoisted_18$25 = { class: "ct-card-head" };
-var _hoisted_19$24 = {
+var _hoisted_18$26 = { class: "ct-card-head" };
+var _hoisted_19$23 = {
 	class: "seg-tabs",
 	role: "group",
 	"aria-label": "成员视图"
 };
-var _hoisted_20$22 = ["aria-pressed"];
-var _hoisted_21$22 = ["aria-pressed"];
+var _hoisted_20$21 = ["aria-pressed"];
+var _hoisted_21$21 = ["aria-pressed"];
 var _hoisted_22$19 = {
 	"data-collab-topo-detail": "",
 	class: "ct-detail"
@@ -31961,7 +32114,7 @@ var CollabStatus_default = defineComponent({
 				conn,
 				issue,
 				stamp: s.snap?.at ? "更新于 " + fmtClock(s.snap.at) + " · 每 10 秒" : "正在读取成员状态…",
-				dis: s.busy || !!issue,
+				dis: s.busy || !!issue || !!open.bucket.inconsistent,
 				refreshing: s.statusInFlight || s.busy,
 				uncertain: !n || known !== n,
 				quiet: collabAllQuiet(entries)
@@ -31970,11 +32123,7 @@ var CollabStatus_default = defineComponent({
 			const coverage = (count) => waiting ? "读取中…" : count ? "已读取 " + count + " / " + n + " 个成员" : "未读到成员数据";
 			const lag = collabLagTotals(entries);
 			const box = collabInboxTotals(boxes);
-			const b = latest.broker || {};
-			const st = s.snap?.broker;
-			const host = b.host || collabHost(b.server);
-			const port = b.port || st?.port || 1883;
-			const external = !!st && !st.running && up > 0;
+			const broker = brokerPresentation(latest, s.snap?.broker, up);
 			const kpis = [
 				{
 					tone: conn.tone,
@@ -31986,9 +32135,9 @@ var CollabStatus_default = defineComponent({
 				{
 					tone: lag.behind || lag.issue ? "warn" : "",
 					label: "对端滞后",
-					value: lag.behind ?? "—",
+					value: lag.issue && lag.behind ? "至少 " + lag.behind : lag.behind ?? "—",
 					unit: lag.behind != null ? "个库" : "",
-					foot: !waiting && lag.issue ? [lag.issue, peers.length < n ? coverage(peers.length) : ""].filter(Boolean).join(" · ") : n && peers.length === n ? lag.maxLag == null ? "最大滞后未知" : "最大滞后 " + lag.maxLag + " 个会话" : coverage(peers.length)
+					foot: !waiting && lag.issue ? [lag.issue, lag.total ? "已核实 " + lag.valid + " / " + lag.total + " 份清单" : ""].filter(Boolean).join(" · ") : n && peers.length === n ? lag.maxLag == null ? "最大滞后未知" : "最大滞后 " + lag.maxLag + " 个会话" : coverage(peers.length)
 				},
 				{
 					tone: box.dead ? "bad" : box.pending ? "warn" : "",
@@ -31998,11 +32147,11 @@ var CollabStatus_default = defineComponent({
 					foot: n && boxes.length === n ? (box.dead ? "待处理 " + box.pending : "死信 0") + " · 已完成 " + box.done : coverage(boxes.length)
 				},
 				{
-					tone: external || st?.running == null ? "" : st.running ? "ok" : "bad",
+					tone: broker.tone,
 					label: "broker",
-					value: external ? "独立连接" : st?.running == null ? "—" : st.running ? "在跑" : "已停止",
+					value: waiting ? "—" : broker.text,
 					unit: "",
-					foot: external ? "托管进程未运行，成员仍有连接" : waiting ? "读取中…" : st?.running == null ? "状态未知" : st.version || (host ? host + ":" + port : "")
+					foot: waiting ? "读取中…" : broker.detail
 				}
 			];
 			let topoModel = null;
@@ -32127,22 +32276,22 @@ var CollabStatus_default = defineComponent({
 					label: "覆盖旧版本…",
 					off: unref(s).busy
 				}, null, 8, ["off"])], 64))])) : createCommentVNode("", true),
-				v.value.open ? (openBlock(), createBlock(CollabOpResult_default, { key: 1 })) : createCommentVNode("", true),
+				createVNode(CollabOpResult_default),
 				createBaseVNode("div", _hoisted_13$34, [v.value.open && v.value.kpis ? (openBlock(), createElementBlock("div", _hoisted_14$33, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.kpis, (k) => {
 					return openBlock(), createBlock(CollabKpi_default, mergeProps({ key: k.label }, { ref_for: true }, k), null, 16);
 				}), 128))])) : createCommentVNode("", true)]),
 				v.value.top ? (openBlock(), createElementBlock("div", _hoisted_15$30, [createBaseVNode("section", _hoisted_16$30, [
-					createBaseVNode("div", _hoisted_17$28, [createBaseVNode("div", _hoisted_18$25, [_cache[2] || (_cache[2] = createBaseVNode("h3", { class: "ct-card-title" }, "成员", -1)), createBaseVNode("div", _hoisted_19$24, [createBaseVNode("button", {
+					createBaseVNode("div", _hoisted_17$28, [createBaseVNode("div", _hoisted_18$26, [_cache[2] || (_cache[2] = createBaseVNode("h3", { class: "ct-card-title" }, "成员", -1)), createBaseVNode("div", _hoisted_19$23, [createBaseVNode("button", {
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: !v.value.topo }]),
 						"data-collab-act": "view-list",
 						"aria-pressed": v.value.topo ? "false" : "true"
-					}, "列表", 10, _hoisted_20$22), createBaseVNode("button", {
+					}, "列表", 10, _hoisted_20$21), createBaseVNode("button", {
 						type: "button",
 						class: normalizeClass(["seg-btn", { active: v.value.topo }]),
 						"data-collab-act": "view-topo",
 						"aria-pressed": v.value.topo ? "true" : "false"
-					}, "拓扑", 10, _hoisted_21$22)])])]),
+					}, "拓扑", 10, _hoisted_21$21)])])]),
 					createBaseVNode("div", {
 						"data-collab-list": "",
 						class: normalizeClass({ hidden: v.value.topo })
@@ -32179,7 +32328,7 @@ var CollabStatus_default = defineComponent({
 					open: v.value.open,
 					disabled: v.value.top.dis
 				}, null, 8, ["open", "disabled"])])])])) : createCommentVNode("", true),
-				v.value.open ? (openBlock(), createBlock(CollabHistory_default, { key: 3 })) : createCommentVNode("", true)
+				v.value.open ? (openBlock(), createBlock(CollabHistory_default, { key: 2 })) : createCommentVNode("", true)
 			]);
 		};
 	}
@@ -32486,13 +32635,13 @@ var _hoisted_14$32 = ["data-member"];
 var _hoisted_15$29 = { class: "ct-field" };
 var _hoisted_16$29 = ["data-member"];
 var _hoisted_17$27 = ["data-collab-dbs", "data-stamp"];
-var _hoisted_18$24 = ["data-collab-member-err"];
-var _hoisted_19$23 = { class: "ct-side" };
-var _hoisted_20$21 = {
+var _hoisted_18$25 = ["data-collab-member-err"];
+var _hoisted_19$22 = { class: "ct-side" };
+var _hoisted_20$20 = {
 	class: "ct-card",
 	"data-collab-assign-check": ""
 };
-var _hoisted_21$21 = { class: "ct-card" };
+var _hoisted_21$20 = { class: "ct-card" };
 var _hoisted_22$18 = { class: "ct-topo" };
 // src/views/collab/CollabAssign.vue
 var CollabAssign_default = defineComponent({
@@ -32610,9 +32759,9 @@ var CollabAssign_default = defineComponent({
 						role: "status",
 						class: normalizeClass(["field-msg", { err: !!live.value.issues[c.key] }]),
 						"data-collab-member-err": c.key
-					}, toDisplayString(live.value.issues[c.key]), 11, _hoisted_18$24)
+					}, toDisplayString(live.value.issues[c.key]), 11, _hoisted_18$25)
 				])]);
-			}), 128))]), createBaseVNode("div", _hoisted_19$23, [createBaseVNode("section", _hoisted_20$21, [createVNode(CollabCheckBox_default)]), createBaseVNode("section", _hoisted_21$21, [
+			}), 128))]), createBaseVNode("div", _hoisted_19$22, [createBaseVNode("section", _hoisted_20$20, [createVNode(CollabCheckBox_default)]), createBaseVNode("section", _hoisted_21$20, [
 				_cache[3] || (_cache[3] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "拓扑预览")], -1)),
 				createBaseVNode("div", _hoisted_22$18, [createBaseVNode("div", {
 					ref_key: "topoHost",
@@ -32864,17 +33013,14 @@ var _hoisted_10$37 = { class: "ct-card-head" };
 var _hoisted_11$34 = { class: "table-scroll" };
 var _hoisted_12$33 = { class: "data-table" };
 var _hoisted_13$31 = { class: "ct-side" };
-var _hoisted_14$30 = { class: "ct-card" };
-var _hoisted_15$27 = { class: "ct-pad" };
-var _hoisted_16$27 = { class: "ct-op-steps" };
-var _hoisted_17$26 = {
+var _hoisted_14$30 = {
 	key: 0,
 	class: "ct-card"
 };
-var _hoisted_18$23 = { class: "ct-card-head" };
-var _hoisted_19$22 = { class: "ct-pad" };
-var _hoisted_20$20 = { class: "collab-fw" };
-var _hoisted_21$20 = ["textContent"];
+var _hoisted_15$27 = { class: "ct-card-head" };
+var _hoisted_16$27 = { class: "ct-pad" };
+var _hoisted_17$26 = { class: "collab-fw" };
+var _hoisted_18$24 = ["textContent"];
 // src/views/collab/CollabPrecheck.vue
 var CollabPrecheck_default = defineComponent({
 	__name: "CollabPrecheck",
@@ -32938,20 +33084,16 @@ var CollabPrecheck_default = defineComponent({
 						createBaseVNode("td", null, toDisplayString(r.message), 1)
 					]);
 				}), 128))])])])]))
-			]), createBaseVNode("div", _hoisted_13$31, [createBaseVNode("section", _hoisted_14$30, [_cache[8] || (_cache[8] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "下发步骤")], -1)), createBaseVNode("div", _hoisted_15$27, [createBaseVNode("ol", _hoisted_16$27, [
-				createBaseVNode("li", null, "在 broker 创建或更新账号 " + toDisplayString(v.value.user) + " 并启动", 1),
-				_cache[6] || (_cache[6] = createBaseVNode("li", null, "并发向各成员写配置、写组定义、测 broker、激活", -1)),
-				_cache[7] || (_cache[7] = createBaseVNode("li", null, "轮询等待全组连通与对端收敛（最多 120 秒）", -1))
-			])])]), v.value.fw ? (openBlock(), createElementBlock("section", _hoisted_17$26, [createBaseVNode("div", _hoisted_18$23, [_cache[9] || (_cache[9] = createBaseVNode("h3", { class: "ct-card-title" }, "需放行的端口", -1)), createVNode(CollabBtn_default, {
+			]), createBaseVNode("div", _hoisted_13$31, [_cache[7] || (_cache[7] = createStaticVNode("<section class=\"ct-card\"><div class=\"ct-card-head\"><h3 class=\"ct-card-title\">下发步骤</h3></div><div class=\"ct-pad\"><ol class=\"ct-op-steps\"><li>预留所有站点，核对工程、组版本及配置</li><li>核对中继账号，按计划写入配置和组定义，再激活并检查运行代次</li><li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></div></section>", 1)), v.value.fw ? (openBlock(), createElementBlock("section", _hoisted_14$30, [createBaseVNode("div", _hoisted_15$27, [_cache[6] || (_cache[6] = createBaseVNode("h3", { class: "ct-card-title" }, "需放行的端口", -1)), createVNode(CollabBtn_default, {
 				act: "copy-fw",
 				label: "复制命令",
 				kind: "btn-sm"
-			})]), createBaseVNode("div", _hoisted_19$22, [createBaseVNode("div", _hoisted_20$20, [createBaseVNode("textarea", {
+			})]), createBaseVNode("div", _hoisted_16$27, [createBaseVNode("div", _hoisted_17$26, [createBaseVNode("textarea", {
 				readonly: "",
 				rows: "2",
 				"aria-label": "中继防火墙命令",
 				textContent: toDisplayString(v.value.fw)
-			}, null, 8, _hoisted_21$20)])])])) : createCommentVNode("", true)])])]);
+			}, null, 8, _hoisted_18$24)])])])) : createCommentVNode("", true)])])]);
 		};
 	}
 });
@@ -32968,24 +33110,29 @@ var _hoisted_3$50 = {
 };
 var _hoisted_4$49 = {
 	key: 1,
+	class: "card-note",
+	role: "status"
+};
+var _hoisted_5$47 = {
+	key: 2,
 	class: "collab-check"
 };
-var _hoisted_5$47 = { class: "ct-main" };
-var _hoisted_6$41 = { class: "ct-card" };
-var _hoisted_7$41 = { class: "table-scroll ct-progress" };
-var _hoisted_8$40 = { class: "data-table" };
-var _hoisted_9$36 = { key: 0 };
-var _hoisted_10$36 = { class: "ct-op-bad" };
-var _hoisted_11$33 = { key: 1 };
-var _hoisted_12$32 = ["data-member"];
-var _hoisted_13$30 = { class: "ct-steps" };
-var _hoisted_14$29 = {
+var _hoisted_6$41 = { class: "ct-main" };
+var _hoisted_7$41 = { class: "ct-card" };
+var _hoisted_8$40 = { class: "table-scroll ct-progress" };
+var _hoisted_9$36 = { class: "data-table" };
+var _hoisted_10$36 = { key: 0 };
+var _hoisted_11$33 = { class: "ct-op-bad" };
+var _hoisted_12$32 = { key: 1 };
+var _hoisted_13$30 = ["data-member"];
+var _hoisted_14$29 = { class: "ct-steps" };
+var _hoisted_15$26 = {
 	key: 0,
 	class: "ct-op-bad"
 };
-var _hoisted_15$26 = { class: "ct-side" };
-var _hoisted_16$26 = { class: "ct-card" };
-var _hoisted_17$25 = {
+var _hoisted_16$26 = { class: "ct-side" };
+var _hoisted_17$25 = { class: "ct-card" };
+var _hoisted_18$23 = {
 	key: 1,
 	class: "card-note ct-foot-note"
 };
@@ -33014,14 +33161,15 @@ var CollabProgress_default = defineComponent({
 			const rows = members.map((m) => {
 				const key = collabMemberKey(m);
 				const info = (result.members || {})[key] || {
-					ok: true,
+					ok: false,
+					skipped: true,
 					message: ""
 				};
 				const mSteps = (result.steps || []).filter((x) => x.member === key);
 				const last = mSteps.slice(-1)[0];
 				const activated = !!(result.activated_at && result.activated_at[key]);
-				const word = info.ok ? last ? "完成" : activated ? "已激活" : "未开始" : "失败";
-				const cls = info.ok ? last || activated ? "ok" : "dis" : "bad";
+				const word = info.skipped ? "未执行" : info.ok ? last ? "完成" : activated ? "已激活" : "未开始" : "失败";
+				const cls = info.skipped ? "dis" : info.ok ? last || activated ? "ok" : "dis" : "bad";
 				const stepLabel = collabOpLabel(info.failedOp || last?.op);
 				const pipe = collabMemberOps(plan, m).map((op) => {
 					const done = mSteps.some((x) => x.op === op && x.ok !== false) || op === "activate" && activated && info.ok;
@@ -33031,7 +33179,7 @@ var CollabProgress_default = defineComponent({
 						label: collabOpLabel(op)
 					};
 				});
-				const retry = !info.ok ? hasKey ? {
+				const retry = !info.ok && !info.skipped && !result.preflightError ? hasKey ? {
 					act: "retry-member",
 					label: "重试这一台"
 				} : {
@@ -33058,10 +33206,16 @@ var CollabProgress_default = defineComponent({
 				warn: false,
 				text: members.length < 2 ? "密钥已轮换，剩余成员已激活。" : "各成员的两条连接都已连上，对端也齐了。"
 			};
+			else if (result.preflightError) banner = {
+				warn: true,
+				text: "复核未通过，本次未执行变更。" + result.preflightError.message + "。请返回列表刷新核对。"
+			};
 			else if (!result.ok) banner = {
 				warn: true,
 				text: "下发未完成，请检查失败的步骤。"
 			};
+			const brokerState = result.brokerReady ? "已确认账号生效并运行" : result.ok ? "本次沿用原账号" : "未确认运行状态";
+			const release = result.releasePending?.length ? result.releasePending.join("、") + " 未确认释放，站点预留最长 5 分钟。" : "";
 			const doctors = (s.snap && s.snap.doctors || []).map((d) => ({
 				tone: d.status === "fail" ? "bad" : "warn",
 				status: String(d.status),
@@ -33070,7 +33224,7 @@ var CollabProgress_default = defineComponent({
 			const evi = (s.snap && s.snap.rows || []).map((r) => {
 				const st = r && r.status;
 				const up = !!(st && st.publisher && st.publisher.state === "connected" && st.subscriber && st.subscriber.state === "connected");
-				const peerN = r?.peers?.total ?? "—";
+				const peerN = r?.peers?.items?.filter((item) => item.outcome === "ok" && !item.stale && members.some((m) => m.location === item.location && m.location !== r.location)).length ?? "—";
 				return {
 					loc: r?.location,
 					text: up ? "已连上 · 对端 " + peerN : st ? "未连上" : "状态未知"
@@ -33081,12 +33235,16 @@ var CollabProgress_default = defineComponent({
 				empty: "",
 				busy: s.busy,
 				broker,
+				brokerState,
+				release,
+				ready: result.brokerReady,
+				preflight: result.preflightError,
 				hasKey,
 				rows,
 				banner,
 				doctors,
 				evi,
-				waiting: result.ok && members.length > 1
+				waiting: result.ok
 			};
 		});
 		return (_ctx, _cache) => {
@@ -33099,27 +33257,28 @@ var CollabProgress_default = defineComponent({
 					class: normalizeClass(["collab-banner", { "collab-banner-warn": v.value.banner.warn }]),
 					role: "status"
 				}, toDisplayString(v.value.banner.text), 3)) : createCommentVNode("", true),
-				v.value.doctors && v.value.doctors.length ? (openBlock(), createElementBlock("ul", _hoisted_4$49, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.doctors, (d, i) => {
+				v.value.release ? (openBlock(), createElementBlock("p", _hoisted_4$49, toDisplayString(v.value.release), 1)) : createCommentVNode("", true),
+				v.value.doctors && v.value.doctors.length ? (openBlock(), createElementBlock("ul", _hoisted_5$47, [(openBlock(true), createElementBlock(Fragment, null, renderList(v.value.doctors, (d, i) => {
 					return openBlock(), createElementBlock("li", { key: i }, [createVNode(CollabPill_default, {
 						tone: d.tone,
 						text: d.status
 					}, null, 8, ["tone", "text"]), createTextVNode(" " + toDisplayString(d.text), 1)]);
 				}), 128))])) : createCommentVNode("", true),
-				createBaseVNode("div", _hoisted_5$47, [createBaseVNode("section", _hoisted_6$41, [_cache[6] || (_cache[6] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "下发进度")], -1)), createBaseVNode("div", _hoisted_7$41, [createBaseVNode("table", _hoisted_8$40, [_cache[5] || (_cache[5] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
+				createBaseVNode("div", _hoisted_6$41, [createBaseVNode("section", _hoisted_7$41, [_cache[5] || (_cache[5] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "下发进度")], -1)), createBaseVNode("div", _hoisted_8$40, [createBaseVNode("table", _hoisted_9$36, [_cache[4] || (_cache[4] = createBaseVNode("thead", null, [createBaseVNode("tr", null, [
 					createBaseVNode("th", null, "成员"),
 					createBaseVNode("th", null, "结果"),
 					createBaseVNode("th", null, "步骤"),
 					createBaseVNode("th", null, "说明"),
 					createBaseVNode("th", { "aria-label": "操作" })
-				])], -1)), createBaseVNode("tbody", null, [v.value.broker ? (openBlock(), createElementBlock("tr", _hoisted_9$36, [
+				])], -1)), createBaseVNode("tbody", null, [v.value.broker ? (openBlock(), createElementBlock("tr", _hoisted_10$36, [
 					_cache[0] || (_cache[0] = createBaseVNode("td", null, "中继", -1)),
 					createBaseVNode("td", null, [createVNode(CollabPill_default, {
 						tone: "bad",
 						text: "失败"
 					})]),
 					createBaseVNode("td", null, toDisplayString(unref(collabOpLabel)(v.value.broker.op)), 1),
-					createBaseVNode("td", _hoisted_10$36, toDisplayString(v.value.broker.message), 1),
-					createBaseVNode("td", null, [v.value.broker.op !== "validate" ? (openBlock(), createBlock(CollabBtn_default, {
+					createBaseVNode("td", _hoisted_11$33, toDisplayString(v.value.broker.message), 1),
+					createBaseVNode("td", null, [!v.value.preflight && v.value.broker.op !== "validate" ? (openBlock(), createBlock(CollabBtn_default, {
 						key: 0,
 						act: v.value.hasKey ? "retry-broker" : "rotate",
 						label: v.value.hasKey ? "重试中继" : "轮换并重试",
@@ -33130,15 +33289,15 @@ var CollabProgress_default = defineComponent({
 						"label",
 						"off"
 					])) : createCommentVNode("", true)])
-				])) : (openBlock(), createElementBlock("tr", _hoisted_11$33, [
+				])) : (openBlock(), createElementBlock("tr", _hoisted_12$32, [
 					_cache[1] || (_cache[1] = createBaseVNode("td", null, "中继", -1)),
 					createBaseVNode("td", null, [createVNode(CollabPill_default, {
-						tone: "ok",
-						text: "完成"
-					})]),
+						tone: v.value.ready ? "ok" : "dis",
+						text: v.value.ready ? "完成" : "未变更"
+					}, null, 8, ["tone", "text"])]),
 					_cache[2] || (_cache[2] = createBaseVNode("td", null, "中继配置", -1)),
-					_cache[3] || (_cache[3] = createBaseVNode("td", null, "已就绪", -1)),
-					_cache[4] || (_cache[4] = createBaseVNode("td", null, null, -1))
+					createBaseVNode("td", null, toDisplayString(v.value.brokerState), 1),
+					_cache[3] || (_cache[3] = createBaseVNode("td", null, null, -1))
 				])), (openBlock(true), createElementBlock(Fragment, null, renderList(v.value.rows, (r) => {
 					return openBlock(), createElementBlock("tr", {
 						key: r.key,
@@ -33149,13 +33308,13 @@ var CollabProgress_default = defineComponent({
 							tone: r.cls,
 							text: r.word
 						}, null, 8, ["tone", "text"])]),
-						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_13$30, [(openBlock(true), createElementBlock(Fragment, null, renderList(r.pipe, (p) => {
+						createBaseVNode("td", null, [createBaseVNode("div", _hoisted_14$29, [(openBlock(true), createElementBlock(Fragment, null, renderList(r.pipe, (p) => {
 							return openBlock(), createElementBlock("span", {
 								key: p.op,
 								class: normalizeClass(p.cls)
 							}, toDisplayString(p.label), 3);
 						}), 128))])]),
-						createBaseVNode("td", null, [r.message ? (openBlock(), createElementBlock("div", _hoisted_14$29, toDisplayString(r.stepLabel) + " · " + toDisplayString(r.message), 1)) : createCommentVNode("", true)]),
+						createBaseVNode("td", null, [r.message ? (openBlock(), createElementBlock("div", _hoisted_15$26, toDisplayString(r.stepLabel) + " · " + toDisplayString(r.message), 1)) : createCommentVNode("", true)]),
 						createBaseVNode("td", null, [r.retry ? (openBlock(), createBlock(CollabBtn_default, {
 							key: 0,
 							act: r.retry.act,
@@ -33167,16 +33326,16 @@ var CollabProgress_default = defineComponent({
 							"label",
 							"off"
 						])) : createCommentVNode("", true)])
-					], 8, _hoisted_12$32);
-				}), 128))])])])]), createBaseVNode("div", _hoisted_15$26, [createBaseVNode("section", _hoisted_16$26, [
-					_cache[7] || (_cache[7] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "连接确认")], -1)),
+					], 8, _hoisted_13$30);
+				}), 128))])])])]), createBaseVNode("div", _hoisted_16$26, [createBaseVNode("section", _hoisted_17$25, [
+					_cache[6] || (_cache[6] = createBaseVNode("div", { class: "ct-card-head" }, [createBaseVNode("h3", { class: "ct-card-title" }, "连接确认")], -1)),
 					v.value.evi && v.value.evi.length ? (openBlock(true), createElementBlock(Fragment, { key: 0 }, renderList(v.value.evi, (e, i) => {
 						return openBlock(), createElementBlock("div", {
 							key: i,
 							class: "ct-define-row"
 						}, [createBaseVNode("span", null, toDisplayString(e.loc), 1), createBaseVNode("span", null, toDisplayString(e.text), 1)]);
-					}), 128)) : v.value.waiting ? (openBlock(), createElementBlock("p", _hoisted_17$25, "正在等待连接状态…")) : createCommentVNode("", true),
-					_cache[8] || (_cache[8] = createBaseVNode("p", { class: "card-note ct-foot-note" }, "刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。", -1))
+					}), 128)) : v.value.waiting ? (openBlock(), createElementBlock("p", _hoisted_18$23, "正在等待连接状态…")) : createCommentVNode("", true),
+					_cache[7] || (_cache[7] = createBaseVNode("p", { class: "card-note ct-foot-note" }, "刷新页面会丢失本页内存里的临时密钥，之后重试需走全组轮换。", -1))
 				])])])
 			], 64))]);
 		};

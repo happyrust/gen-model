@@ -34,7 +34,8 @@ const x = computed(() => {
     deadText,
     froms: froms.slice(0, 3),
     doctorHere: !!(collab.s.doctor && collab.s.doctor.key === entry.key),
-    dis: collab.s.busy || !!collab.groupIssue(collab.openBucket().project),
+    last: collab.openBucket().bucket.latest.members.length <= 1,
+    dis: collab.openBucket().bucket.inconsistent || collab.s.busy || !!collab.groupIssue(collab.openBucket().project),
     retryOff: !dead.some((item: Loose) => item.id),
     busy: collab.s.busy
   };
@@ -45,5 +46,6 @@ const x = computed(() => {
   <div v-if="x.deadN" class="ct-dead"><div class="ct-dead-text">{{ x.deadText }}</div><button v-for="f in x.froms" :key="f" type="button" class="btn-sm" data-collab-act="push-loc" :aria-disabled="x.dis || undefined" :data-loc="f">让 {{ f }} 推送</button></div>
   <CollabDoctor v-if="x.doctorHere" />
   <p v-else class="card-note">点「重新预检」看这一台的检查项。</p>
-  <div class="ct-detail-acts"><button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" :data-member="x.key" :aria-disabled="x.retryOff || x.dis || undefined">重试死信</button><button type="button" class="btn-sm" data-collab-act="doctor" :data-member="x.key" :aria-disabled="x.busy || undefined">重新预检</button><button type="button" class="btn-sm" data-collab-act="history" :data-member="x.key">查看同步记录</button><button type="button" class="danger btn-sm" data-collab-act="remove" :aria-disabled="x.dis || undefined" :data-member="x.key">移出这个成员…</button></div>
+  <div class="ct-detail-acts"><button type="button" class="primary btn-sm" data-collab-act="retry-member-dead" :data-member="x.key" :aria-disabled="x.retryOff || x.dis || undefined">重试死信</button><button type="button" class="btn-sm" data-collab-act="doctor" :data-member="x.key" :aria-disabled="x.busy || undefined">重新预检</button><button type="button" class="btn-sm" data-collab-act="history" :data-member="x.key">查看同步记录</button><button type="button" class="danger btn-sm" data-collab-act="remove" :aria-disabled="x.dis || x.last || undefined" :disabled="x.last" :data-member="x.key">移出这个成员…</button></div>
+  <p v-if="x.last" class="card-note">仅剩一名成员。如需退出，请在组定义中选择「解散组」并输入组标识。</p>
 </template>

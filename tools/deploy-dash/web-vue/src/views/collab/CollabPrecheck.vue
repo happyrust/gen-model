@@ -64,7 +64,7 @@ const v = computed(() => {
       <div class="ct-side">
         <section class="ct-card">
           <div class="ct-card-head"><h3 class="ct-card-title">下发步骤</h3></div>
-          <div class="ct-pad"><ol class="ct-op-steps"><li>在 broker 创建或更新账号 {{ v.user }} 并启动</li><li>并发向各成员写配置、写组定义、测 broker、激活</li><li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></div>
+          <div class="ct-pad"><ol class="ct-op-steps"><li>预留所有站点，核对工程、组版本及配置</li><li>核对中继账号，按计划写入配置和组定义，再激活并检查运行代次</li><li>轮询等待全组连通与对端收敛（最多 120 秒）</li></ol></div>
         </section>
         <section v-if="v.fw" class="ct-card">
           <div class="ct-card-head"><h3 class="ct-card-title">需放行的端口</h3><CollabBtn act="copy-fw" label="复制命令" kind="btn-sm" /></div>

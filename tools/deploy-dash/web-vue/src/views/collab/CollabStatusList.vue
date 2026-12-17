@@ -48,7 +48,7 @@ const rows = computed(() => {
         <tbody>
           <template v-for="(r, i) in rows" :key="r.key">
             <tr class="ct-row" :class="{ 'ct-selected': r.open }" :data-member="r.key" data-collab-act="member-open">
-              <td><b>{{ r.where }}{{ r.site ? ' · ' + r.site : '' }}</b><div class="ct-member-loc">{{ r.loc }}</div></td>
+              <td><b>{{ r.where }}{{ r.site && r.site !== r.where ? ' · ' + r.site : '' }}</b><div class="ct-member-loc">{{ r.loc }}</div></td>
               <td data-label="自有库" class="cell-mono">{{ r.dbs || '只收不发' }}</td>
               <td data-label="中继"><CollabPill :tone="r.relay.cls" :text="r.relay.text" /><div class="card-note">发 {{ r.pub }} · 订 {{ r.sub }}</div></td>
               <td data-label="对端滞后" class="num">{{ r.lag }}</td>

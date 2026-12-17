@@ -2,7 +2,7 @@
 // 组状态和拓扑共用同一份成员快照。每次实况更新只替换活动数据。
 import { computed, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
-import { collabAllQuiet, collabHost, collabInboxTotals, collabLagTotals, collabLinkUp } from '../../domain/collabPlan.js';
+import { collabAllQuiet, collabInboxTotals, collabLagTotals, collabLinkUp } from '../../domain/collabPlan.js';
 import { topoEdgeState, topoEdges, topoLayout } from '../../domain/collabTopo.js';
 import { fmtClock } from '../../domain/core.js';
 import { useCollabStore, type CollabData } from '../../stores/collabStore';
@@ -18,7 +18,7 @@ import CollabRecent from './CollabRecent.vue';
 import CollabStatusList from './CollabStatusList.vue';
 import CollabTopoCanvas from './CollabTopoCanvas.vue';
 import CollabTopoDetail from './CollabTopoDetail.vue';
-import { collabBrokerFace, collabTopoFaces } from './statusModel';
+import { brokerPresentation, collabBrokerFace, collabTopoFaces } from './statusModel';
 
 type Loose = CollabData;
 const collab = useCollabStore();
@@ -48,7 +48,7 @@ const v = computed(() => {
     code: latest.project_code,
     n, conn, issue,
     stamp: s.snap?.at ? '更新于 ' + fmtClock(s.snap.at) + ' · 每 10 秒' : '正在读取成员状态…',
-    dis: s.busy || !!issue,
+    dis: s.busy || !!issue || !!open.bucket.inconsistent,
     refreshing: s.statusInFlight || s.busy,
     uncertain: !n || known !== n,
     quiet: collabAllQuiet(entries)
@@ -57,22 +57,17 @@ const v = computed(() => {
   const coverage = (count: number) => waiting ? '读取中…' : count ? '已读取 ' + count + ' / ' + n + ' 个成员' : '未读到成员数据';
   const lag = collabLagTotals(entries);
   const box = collabInboxTotals(boxes);
-  const b = latest.broker || {};
-  const st = s.snap?.broker;
-  const host = b.host || collabHost(b.server);
-  const port = b.port || st?.port || 1883;
-  const external = !!st && !st.running && up > 0;
+  const broker = brokerPresentation(latest, s.snap?.broker, up);
   const kpis = [
     { tone: conn.tone, label: '连通', value: known ? up + ' / ' + n : '—', unit: known ? '个成员' : '',
       foot: known && known === n ? '发布和订阅均已连接的成员' : coverage(known) },
-    { tone: lag.behind || lag.issue ? 'warn' : '', label: '对端滞后', value: lag.behind ?? '—', unit: lag.behind != null ? '个库' : '',
-      foot: !waiting && lag.issue ? [lag.issue, peers.length < n ? coverage(peers.length) : ''].filter(Boolean).join(' · ') : n && peers.length === n ? (lag.maxLag == null ? '最大滞后未知' : '最大滞后 ' + lag.maxLag + ' 个会话') : coverage(peers.length) },
+    { tone: lag.behind || lag.issue ? 'warn' : '', label: '对端滞后', value: lag.issue && lag.behind ? '至少 ' + lag.behind : lag.behind ?? '—', unit: lag.behind != null ? '个库' : '',
+      foot: !waiting && lag.issue ? [lag.issue, lag.total ? '已核实 ' + lag.valid + ' / ' + lag.total + ' 份清单' : ''].filter(Boolean).join(' · ') : n && peers.length === n ? (lag.maxLag == null ? '最大滞后未知' : '最大滞后 ' + lag.maxLag + ' 个会话') : coverage(peers.length) },
     { tone: box.dead ? 'bad' : box.pending ? 'warn' : '', label: '收件箱', value: boxes.length ? box.dead || box.pending : '—',
       unit: !boxes.length ? '' : box.dead ? '条死信' : '待处理',
       foot: n && boxes.length === n ? (box.dead ? '待处理 ' + box.pending : '死信 0') + ' · 已完成 ' + box.done : coverage(boxes.length) },
-    { tone: external || st?.running == null ? '' : st.running ? 'ok' : 'bad', label: 'broker',
-      value: external ? '独立连接' : st?.running == null ? '—' : st.running ? '在跑' : '已停止', unit: '',
-      foot: external ? '托管进程未运行，成员仍有连接' : waiting ? '读取中…' : st?.running == null ? '状态未知' : (st.version || (host ? host + ':' + port : '')) }
+    { tone: broker.tone, label: 'broker', value: waiting ? '—' : broker.text, unit: '',
+      foot: waiting ? '读取中…' : broker.detail }
   ];
   // 拓扑（旧的 collabPaintTopo 前半段）：只在拓扑视图下算，布局和连线记进 s.topoCache（详情条和「重试死信」要用）
   let topoModel: Loose = null;
@@ -141,7 +136,7 @@ const v = computed(() => {
       <template v-if="v.top?.issue">{{ v.top.issue }}</template>
       <template v-else>组定义不一致，最新版本为 rev {{ v.banner }}。<CollabBtn act="cover" kind="btn-sm" label="覆盖旧版本…" :off="s.busy" /></template>
     </div>
-    <CollabOpResult v-if="v.open" />
+    <CollabOpResult />
     <div data-collab-status-kpis><div v-if="v.open && v.kpis" class="ct-kpis"><CollabKpi v-for="k in v.kpis" :key="k.label" v-bind="k" /></div></div>
     <div v-if="v.top" class="ct-main">
       <section class="ct-card ct-members">

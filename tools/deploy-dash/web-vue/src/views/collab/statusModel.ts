@@ -20,6 +20,20 @@ export function collabPreviewWord(doc: Loose, entry: Loose): { cls: string; text
   return { cls: fail ? 'bad' : 'warn', text: bits.filter(Boolean).join(' · ') };
 }
 
+export function brokerPresentation(group: Loose, st: Loose, links: number) {
+  const b = group?.broker;
+  const account = st?.accounts?.find((x: Loose) => x.group_id === group?.group_id && x.username === b?.username);
+  const managed = !!account && b?.port === st.port && !st.port_owner;
+  if (!managed) {
+    const reason = st?.port_owner ? '端口由其他进程占用' : st && !account ? '未找到托管账号' :
+      st?.port && st.port !== b?.port ? '托管中继端口不同' : '未读到托管状态';
+    return { managed, tone: '', text: links ? '独立连接' : '待确认', detail: reason + (links ? '，成员已连接' : '') };
+  }
+  if (st.running) return { managed, tone: 'ok', text: '在跑', detail: st.version || '已确认托管进程' };
+  if (st.desired === 'running' || st.last_error) return { managed, tone: 'bad', text: '启动异常', detail: '请检查中继服务' };
+  return { managed, tone: 'off', text: '已停止', detail: '托管中继已停止' };
+}
+
 // 旧的 collabBrokerFace(open, entries)：拓扑里 broker 卡片上的两行字和颜色
 export function collabBrokerFace({ collabSnap, collabFleet }: { collabSnap: Loose; collabFleet: Loose }, open: Loose, entries: Loose[]): { a: string; b: string; state: string } {
   const latest = open.bucket.latest || {};
@@ -27,22 +41,21 @@ export function collabBrokerFace({ collabSnap, collabFleet }: { collabSnap: Loos
   const st = collabSnap && collabSnap.broker;
   const port = b.port || (st && st.port) || 1883;
   const host = b.host || collabHost(b.server) || '';
-  const running = st?.running;
+
   let links = 0;
   for (let i = 0; i < entries.length; i++) if (collabLinkUp(entries[i].snap)) links += 1;
-  const bits = [];
-  if (st && st.version) bits.push(String(st.version));
-  bits.push(!running && links ? '成员已连接 · 托管状态未确认' : running == null ? '状态未知' : running ? '在跑' : '没在跑');
+  const face = brokerPresentation(latest, st, links);
+  const bits = [face.text, face.detail];
   if (entries.every(e => e.snap.status)) bits.push(links + ' 个连接');
   let up = '';
-  if (st && st.started_at && running) {
+  if (face.managed && st?.started_at && st.running) {
     const t = parseTs(st.started_at);
     if (!isNaN(t)) up = '已运行 ' + fmtDur(Date.now() - t);
   }
   return {
     a: bits.join(' · '),
     b: [collabServerNameOf(collabFleet, b.server), host ? (host + ':' + port) : '', up].filter(Boolean).join(' · '),
-    state: !running && links ? 'idle' : running == null ? 'idle' : running ? 'ok' : 'bad'
+    state: face.managed ? st.running ? 'ok' : 'bad' : 'idle'
   };
 }
 
@@ -63,7 +76,7 @@ export function collabTopoFaces({ collabLiveState, collabFleet }: { collabLiveSt
     else if (relay.cls === 'ok') state = collabLinkUp(entry.snap) ? 'ok' : 'warn';
     else if (relay.cls === 'warn' || relay.cls === 'off') state = 'warn';
     faces[m.location] = {
-      name: (where ? where + ' · ' : '') + (m.site || ''),
+      name: (where && where !== m.site ? where + ' · ' : '') + (m.site || ''),
       loc: m.location || '',
       dbs: dbs || '只收不发',
       meta: relay.text + (deadN ? (' · 死信 ' + deadN) : ''),
