@@ -130,7 +130,15 @@ pub fn run(root: &Path, args: &[&str], on_line: impl FnMut(&str)) -> anyhow::Res
     run_with_timeout(root, args, timeout_for_args(args), on_line)
 }
 
-pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
+pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
+    run_inner(root,args,timeout,false,on_line)
+}
+
+pub(crate) fn run_maintenance(root:&Path, args:&[&str], on_line:impl FnMut(&str))->anyhow::Result<StackRun>{
+    run_inner(root,args,timeout_for_args(args),true,on_line)
+}
+
+fn run_inner(root: &Path, args: &[&str], timeout: Duration, maintenance:bool, mut on_line: impl FnMut(&str)) -> anyhow::Result<StackRun> {
     let script = script_of(root);
     if !script.is_file() {
         anyhow::bail!("包里没有 {ENTRY_SCRIPT}（{}）", script.display());
@@ -139,6 +147,10 @@ pub fn run_with_timeout(root: &Path, args: &[&str], timeout: Duration, mut on_li
     let (ps, before_script) = runner();
     let build = |flags: u32| {
         let mut c = Command::new(&ps);
+        // 只有升级驱动的维护停机跳过人工取消。用户命令与内存保护不带此标记。
+        if maintenance && args.first()==Some(&"down") {
+            c.env("AIOS_STACK_MAINTENANCE","1");
+        }
         c.args(before_script)
             .arg(&script)
             .args(args)

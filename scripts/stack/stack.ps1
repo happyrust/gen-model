@@ -1169,6 +1169,55 @@ function Test-Prop($Object, [string]$Name) {
 
 # ─────────────────────────── 状态文件 ───────────────────────────
 
+# deploy-dash boot-control.v1
+# 所有写入都与进程操作共用 stack.lock。停止意图在本次 Windows 启动内有效。
+function Get-StackBootTime {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop
+    return ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()
+}
+
+function Read-StackBootControl($Cfg, [long]$Boot) {
+    $file = Join-Path $Cfg.RunDir 'gui\boot-control.json'
+    if ([IO.File]::Exists($file)) {
+        $old = ConvertFrom-JsonSafe ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8))
+        if (!$old -or $old.v -ne 1 -or !$old.boot -or $null -eq $old.stopped -or $null -eq $old.seq) {
+            Stop-Stack 'boot-control.json 读不懂，先核实停机记录' 20
+        }
+        if ([long]$old.boot -eq $Boot) { return $old }
+    }
+    return [pscustomobject]@{v=1; boot=$Boot; seq=0; stopped=@()}
+}
+
+function Set-StackBootStop($Cfg, [string[]]$Names, [switch]$Clear) {
+    $file = Join-Path $Cfg.RunDir 'gui\boot-control.json'
+    if ($Clear -and ![IO.File]::Exists($file)) { return }
+    $record = Read-StackBootControl $Cfg (Get-StackBootTime)
+    $next = @($record.stopped | Where-Object { $_ -and $_ -notin $Names })
+    if (!$Clear) { $next += $Names }
+    $record.stopped = @($next)
+    $record.seq = [long]$record.seq + 1
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+    $tmp = "$file.tmp"
+    $bytes = $script:Utf8NoBom.GetBytes(($record | ConvertTo-Json -Depth 4 -Compress))
+    $stream = [IO.File]::Open($tmp, 'Create', 'Write', 'None')
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp,$file,[NullString]::Value) }
+    else { [IO.File]::Move($tmp,$file) }
+}
+
+function Test-StackRecovery($Cfg, $State, [string]$Name, [long]$Boot, [long]$Deadline) {
+    if ($Name -notin (Get-ServiceNames $Cfg)) { Stop-Stack '已禁用或数据库不由本站管理' 20 }
+    if (!$Boot -and !$State.ContainsKey($Name)) { Stop-Stack '记录已撤销，取消守护任务' 20 }
+    $nowBoot = Get-StackBootTime
+    if ($Boot -and ($nowBoot -ne $Boot -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $Deadline)) {
+        Stop-Stack '恢复轮次已结束' 20
+    }
+    $ctl = Read-StackBootControl $Cfg $nowBoot
+    if ($Name -in $ctl.stopped) { Stop-Stack '本轮已手动停止，取消恢复' 20 }
+    if ($Name -ne 'database' -and 'database' -in $ctl.stopped -and (Test-IsManagedDatabase $Cfg)) { Stop-Stack '数据库已停止' 20 }
+    if ($Name -in 'rs_server','frontend' -and 'backend' -in $ctl.stopped) { Stop-Stack '后端已停止' 20 }
+}
+
 function Read-StackState($Cfg) {
     $state = @{}
     if (-not (Test-Path -LiteralPath $Cfg.StateFile)) { return $state }
@@ -3571,6 +3620,7 @@ function Start-StackService($Cfg, $State, [string]$Name, [int]$Index, [int]$Tota
         adopted = ''
     }
     Save-StackState $Cfg $State
+    Set-StackBootStop $Cfg @($Name) -Clear
     Say "  已起：进程 $($found.ProcessId)，输出写到 $log"
 }
 
@@ -4340,8 +4390,7 @@ function Invoke-Up($Cfg) {
         }
         if ($state.ContainsKey($name)) {
             Say "  上次起的那个不在了（$($info.Reason)）。重新起。" 'Yellow'
-            $state.Remove($name)
-            Save-StackState $Cfg $state
+            # 旧 PID 仍表示该项先前由本站管理。新进程登记成功后再原子替换。
         }
         $owners = Get-PortOwners $port -Fresh
         if ($owners.Count -gt 0) {
@@ -4615,6 +4664,7 @@ function Invoke-Down($Cfg, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
             }
         }
     }
+    if (-not $OnlyTell -and $env:AIOS_STACK_MAINTENANCE -ne '1') { Set-StackBootStop $Cfg $script:AllServiceNames }
     $order = @($script:AllServiceNames)
     [array]::Reverse($order)
     foreach ($name in $order) {
