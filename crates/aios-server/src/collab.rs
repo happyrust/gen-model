@@ -250,7 +250,52 @@ async fn events(
 
 async fn activity(State(ctx): State<CollabCtx>, Query(query): Query<ActivityQuery>) -> Result<Json<Value>, ApiError> {
     let snap = ctx.relay.activity(query.recent).await.map_err(map_relay_error)?;
-    Ok(Json(activity_json(snap)))
+    let files: Vec<_> = snap
+        .landed
+        .iter()
+        .filter_map(|it| Some((it.dbnum?, it.file_name.clone())))
+        .collect();
+    let mut body = activity_json(snap);
+    if !files.is_empty() {
+        let observe = async {
+            let nums = files.iter().map(|(n, _)| *n).collect();
+            let (sessions, observed, tree) = tokio::join!(
+                ctx.relay.file_sessions(files),
+                aios_database::runtime_exec::dbnum_consistency::observations_for_all(&aios_core::SUL_DB, &nums),
+                aios_database::spatial::aabb_tree::spatial_tree_status()
+            );
+            let drift = tree["drift"].as_bool();
+            if let Ok(observed) = observed
+                && let Some(rows) = body["landed"].as_array_mut()
+            {
+                for item in rows {
+                    let Some(num) = item["dbnum"].as_u64().map(|n| n as u32) else {
+                        continue;
+                    };
+                    let Some(obs) = observed.get(&num) else { continue };
+                    let v = obs.verdict.columns();
+                    let file = sessions.get(&num).copied();
+                    let aligned = obs.initialized
+                        && obs.verdict.is_in_sync()
+                        && item["outcome"] == "landed"
+                        && item["sesno"]
+                            .as_u64()
+                            .is_some_and(|sn| file.is_some_and(|v| u64::from(v) >= sn))
+                        && v.model_sesno == obs.applied_sesno
+                        && file.is_some_and(|sn| sn > 0 && i64::from(sn) == i64::from(obs.applied_sesno))
+                        && v.model_chasing_roots == 0
+                        && v.model_dead_roots == 0
+                        && tree["ready"] == true
+                        && drift == Some(false);
+                    item["water"] = json!({"file":file,"applied":obs.applied_sesno,"model":v.model_sesno,
+                        "chasing":v.model_chasing_roots,"dead":v.model_dead_roots,"drift":drift,"caught_up":aligned});
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1300), observe).await;
+    }
+    body["capabilities"] = json!(["collab.evidence.v1", "collab.recovery.v1"]);
+    Ok(Json(body))
 }
 
 fn activity_json(snap: ActivitySnapshot) -> Value {
@@ -337,14 +382,14 @@ fn match_increment(
             .filter(|task| parse_ts(&task.created_at).is_some_and(|created| created >= finished))
             .collect();
         if let Some(task) = earliest(&later) {
-            return increment_found(task);
+            return json!({"state":"unknown","basis":"time_candidate","candidate_task_id":task.task_id,"task_id":Value::Null});
         }
         let age = now.signed_duration_since(finished).num_seconds();
         if (0..60).contains(&age) {
-            return json!({ "state": "waiting", "task_id": Value::Null });
+            return json!({ "state": "waiting", "task_id": Value::Null, "basis":"unmatched" });
         }
     }
-    json!({ "state": "unknown", "task_id": Value::Null })
+    json!({ "state": "unknown", "task_id": Value::Null, "basis":"unmatched" })
 }
 
 fn covers(task: &TaskEntry, sesno: u32) -> bool {
@@ -379,7 +424,7 @@ fn parse_ts(text: &str) -> Option<DateTime<Utc>> {
 }
 
 fn increment_found(task: &TaskEntry) -> Value {
-    json!({ "state": increment_label(task.state), "task_id": task.task_id })
+    json!({ "state": increment_label(task.state), "task_id": task.task_id, "basis":"session_range", "start_sesno":task.start_sesno,"end_sesno":task.end_sesno })
 }
 
 fn increment_label(state: TaskState) -> &'static str {
@@ -1144,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn dbnum_reads_the_first_number_and_increment_matching_follows_the_spec() {
+    fn increment_requires_coverage_and_time_only_is_a_candidate() {
         assert_eq!(relay::dbnum_from_file_name("scb6000_0001"), Some(6000));
         assert_eq!(relay::dbnum_from_file_name("ams7998_0001"), Some(7998));
         assert_eq!(relay::dbnum_from_file_name("plain"), None);
@@ -1172,11 +1217,16 @@ mod tests {
         assert_eq!(ranged["state"], "done");
         assert_eq!(ranged["task_id"], "t-late");
         let fallback = match_increment(6000, Some(50), "2026-11-23T00:00:00+00:00", &tasks, now);
-        assert_eq!(fallback["state"], "failed");
-        assert_eq!(fallback["task_id"], "t-early");
+        assert_eq!(fallback["state"], "unknown");
+        assert!(fallback["task_id"].is_null());
+        assert_eq!(fallback["candidate_task_id"], "t-early");
         let only_late = match_increment(6000, Some(50), "2026-11-24T00:04:00+00:00", &tasks, now);
-        assert_eq!(only_late["task_id"], "t-late");
-        let at_one_minute = DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00").unwrap().with_timezone(&Utc);
+        assert!(only_late["task_id"].is_null());
+        assert_eq!(only_late["basis"], "time_candidate");
+        assert_eq!(only_late["candidate_task_id"], "t-late");
+        let at_one_minute = DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
         let waiting = match_increment(1, Some(1), "2026-11-24T00:00:01+00:00", &[], at_one_minute);
         assert_eq!(waiting["state"], "waiting");
         assert!(waiting["task_id"].is_null());

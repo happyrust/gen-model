@@ -94,13 +94,13 @@ pub struct InboxRow {
     pub last_status: Option<String>,
     pub created_at: String,
     pub updated_at: String,
-    pub started_at:Option<String>,
-    pub finished_at:Option<String>,
-    pub settled_at:Option<String>,
-    pub settle_attempts:u32,
-    pub group_id:Option<String>,
-    pub project_code:Option<String>,
-    pub receiver:Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub settled_at: Option<String>,
+    pub settle_attempts: u32,
+    pub group_id: Option<String>,
+    pub project_code: Option<String>,
+    pub receiver: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +112,7 @@ pub enum EnqueueOutcome {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct InboxCounts {
+    pub unavailable: bool,
     pub pending: usize,
     pub running: usize,
     pub retrying: usize,
@@ -126,13 +127,16 @@ pub fn backoff_secs(attempts: u32) -> u64 {
     pow.saturating_mul(BACKOFF_BASE_SECS).min(BACKOFF_MAX_SECS)
 }
 
-async fn enqueue_current(context:&RelayContext, items:Vec<InboxItem>)->Vec<EnqueueOutcome>{
-    let store=context.store.clone();
-    let activation=context.activation.clone();
-    let now=context.clock.now_utc();
-    match tokio::task::spawn_blocking(move||store.enqueue_scoped(&items,now,&activation)).await{
-        Ok(Ok(v))=>v,
-        _=>{log::warn!("协同组已切换或收件写入失败，等待新清单");vec![]}
+async fn enqueue_current(context: &RelayContext, items: Vec<InboxItem>) -> Vec<EnqueueOutcome> {
+    let store = context.store.clone();
+    let activation = context.activation.clone();
+    let now = context.clock.now_utc();
+    match tokio::task::spawn_blocking(move || store.enqueue_scoped(&items, now, &activation)).await {
+        Ok(Ok(v)) => v,
+        _ => {
+            log::warn!("协同组已切换或收件写入失败，等待新清单");
+            vec![]
+        }
     }
 }
 
@@ -161,9 +165,15 @@ pub async fn counts_at(sqlite_path: PathBuf) -> InboxCounts {
         Ok(Ok(counts)) => counts,
         Ok(Err(error)) => {
             log::debug!("[relay-inbox] 读计数失败: {error}");
-            InboxCounts::default()
+            InboxCounts {
+                unavailable: true,
+                ..InboxCounts::default()
+            }
         }
-        Err(_) => InboxCounts::default(),
+        Err(_) => InboxCounts {
+            unavailable: true,
+            ..InboxCounts::default()
+        },
     }
 }
 
@@ -263,59 +273,88 @@ pub(crate) async fn run_worker(
         };
         let sqlite = context.paths.sqlite.clone();
         let _guard = context.activity.begin(&row);
-        let outcome = if row.state==InboxState::SettlementPending {
-            recover_swap(&context,&row).await
+        let outcome = if row.state == InboxState::SettlementPending {
+            recover_swap(&context, &row).await
         } else {
             land_inbox_item(&context, &row, backup_keep).await
         };
-        let finished=context.clock.now_utc();
-        if matches!(outcome,LandOutcome::Landed{..}) {
-            let _=context.store.mark_landed(&row.id,finished);
+        let finished = context.clock.now_utc();
+        if matches!(outcome, LandOutcome::Landed { .. }) {
+            let _ = context.store.mark_landed(&row.id, finished);
         }
-        let id=row.id.clone();
-        let target=context.files.path_of(&row.file_name).or_else(||row.target_path.as_ref().map(PathBuf::from));
-        if let LandOutcome::NeedsRepair(reason)=&outcome {
-            if let Err(error)=context.store.postpone_settlement(&id,reason,finished) {
+        let id = row.id.clone();
+        let target = context
+            .files
+            .path_of(&row.file_name)
+            .or_else(|| row.target_path.as_ref().map(PathBuf::from));
+        if let LandOutcome::NeedsRepair(reason) = &outcome {
+            if let Err(error) = context.store.postpone_settlement(&id, reason, finished) {
                 log::warn!("收件恢复失败 {id}: {error}");
             }
-            if sleep_or_stop(&mut stop_rx,Duration::from_millis(300)).await {return;}
+            if sleep_or_stop(&mut stop_rx, Duration::from_millis(300)).await {
+                return;
+            }
             continue;
         }
-        let landed=matches!(outcome, LandOutcome::Landed { .. });
-        let mut retries=0;
+        let landed = matches!(outcome, LandOutcome::Landed { .. });
+        let mut retries = 0;
         loop {
-            if settle_result(sqlite.clone(),row.clone(),outcome.clone(),max_attempts,finished,context.clock.now_utc()).await {
+            if settle_result(
+                sqlite.clone(),
+                row.clone(),
+                outcome.clone(),
+                max_attempts,
+                finished,
+                context.clock.now_utc(),
+            )
+            .await
+            {
                 if landed {
-                    landed_since_idle=true;
+                    landed_since_idle = true;
                     context.manifest.note_held_changed();
-                    if let Some(target)=target.as_ref() {
-                        prune_ordered(&context.store,target,backup_keep);
+                    if let Some(target) = target.as_ref() {
+                        prune_ordered(&context.store, target, backup_keep);
                     }
                 }
                 break;
             }
-            retries+=1;
-            if let Ok(Some(_))=context.store.pending_swap(&id) {
-                let _=context.store.postpone_settlement(&id,"台账结算失败，正在核对副本",context.clock.now_utc());
+            retries += 1;
+            if let Ok(Some(_)) = context.store.pending_swap(&id) {
+                let _ =
+                    context
+                        .store
+                        .postpone_settlement(&id, "台账结算失败，正在核对副本", context.clock.now_utc());
                 break;
             }
-            if sleep_or_stop(&mut stop_rx,Duration::from_secs(1u64 << retries.min(5))).await {return;}
+            if sleep_or_stop(&mut stop_rx, Duration::from_secs(1u64 << retries.min(5))).await {
+                return;
+            }
         }
     }
 }
 
 #[cfg(test)]
-async fn settle_at(sqlite:PathBuf,row:InboxRow,outcome:LandOutcome,attempts:u32,now:DateTime<Utc>){
-    assert!(settle_result(sqlite,row,outcome,attempts,now,now).await);
+async fn settle_at(sqlite: PathBuf, row: InboxRow, outcome: LandOutcome, attempts: u32, now: DateTime<Utc>) {
+    assert!(settle_result(sqlite, row, outcome, attempts, now, now).await);
 }
 
 async fn settle_result(
-    sqlite_path:PathBuf, row:InboxRow, outcome:LandOutcome, max_attempts:u32, now:DateTime<Utc>, settled:DateTime<Utc>
-)->bool {
-    let receipt=match &outcome {
-        LandOutcome::Landed{sesno_seen:Some(sn),..}=>row.dbnum.map(|n|(n,row.file_name.clone(),*sn)),
-        LandOutcome::Skipped{reason} if reason.starts_with("already_current:")=>row.dbnum.zip(row.declared_sesno).map(|(n,s)|(n,row.file_name.clone(),s)),
-        _=>None
+    sqlite_path: PathBuf,
+    row: InboxRow,
+    outcome: LandOutcome,
+    max_attempts: u32,
+    now: DateTime<Utc>,
+    settled: DateTime<Utc>,
+) -> bool {
+    let receipt = match &outcome {
+        LandOutcome::Landed {
+            sesno_seen: Some(sn), ..
+        } => row.dbnum.map(|n| (n, row.file_name.clone(), *sn)),
+        LandOutcome::Skipped { reason } if reason.starts_with("already_current:") => row
+            .dbnum
+            .zip(row.declared_sesno)
+            .map(|(n, s)| (n, row.file_name.clone(), s)),
+        _ => None,
     };
     let make_row = |status: VerifyStatus, detail: Option<String>, sesno_seen: Option<u32>| {
         let mut ledger_row = LedgerRow::new(
@@ -334,8 +373,12 @@ async fn settle_result(
     };
 
     let (ledger_rows, inbox_update) = match outcome {
-        LandOutcome::NeedsRepair(_)=>return false,
-        LandOutcome::Landed { status, detail, sesno_seen } => {
+        LandOutcome::NeedsRepair(_) => return false,
+        LandOutcome::Landed {
+            status,
+            detail,
+            sesno_seen,
+        } => {
             log::info!(
                 "[relay-inbox] {} 落盘完成 ({}) sesno={:?} 第 {} 次尝试",
                 row.file_name,
@@ -395,7 +438,14 @@ async fn settle_result(
     let id_for_log = row.id.clone();
     let row_id = row.id;
     match tokio::task::spawn_blocking(move || {
-        RelayStore::new(&sqlite_path).settle_inbox_and_ledger(&row_id, &ledger_rows, &inbox_update, now,receipt.as_ref().map(|(n,f,s)|(*n,f.as_str(),*s)),settled)
+        RelayStore::new(&sqlite_path).settle_inbox_and_ledger(
+            &row_id,
+            &ledger_rows,
+            &inbox_update,
+            now,
+            receipt.as_ref().map(|(n, f, s)| (*n, f.as_str(), *s)),
+            settled,
+        )
     })
     .await
     {
@@ -485,8 +535,10 @@ pub(crate) enum LandOutcome {
 }
 
 pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, _backup_keep: usize) -> LandOutcome {
-    if !context.activation.is_empty() && !context.store.authorized(&row.id,&context.activation) {
-        return LandOutcome::Skipped{reason:"inactive_membership".into()};
+    if !context.activation.is_empty() && !context.store.authorized(&row.id, &context.activation) {
+        return LandOutcome::Skipped {
+            reason: "inactive_membership".into(),
+        };
     }
     let indexed = context.files.path_of(&row.file_name);
     let (path, is_new_file) = match (indexed, row.target_path.as_deref()) {
@@ -589,7 +641,13 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, _bac
                 if actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected.trim())) {
                     context.manifest.note_held_changed();
                     if context.config.readonly_copies {
-                        if !set_readonly(&path,true) {return LandOutcome::Retry{status:VerifyStatus::CloneFailed,error:"副本只读保护失败".into(),sesno_seen:Some(local)};}
+                        if !set_readonly(&path, true) {
+                            return LandOutcome::Retry {
+                                status: VerifyStatus::CloneFailed,
+                                error: "副本只读保护失败".into(),
+                                sesno_seen: Some(local),
+                            };
+                        }
                     }
                     return LandOutcome::Skipped {
                         reason: format!("already_current: 本地 sesno={local} 且 hash 一致，无需下载"),
@@ -658,32 +716,77 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, _bac
     let swap_incoming = incoming.clone();
     let swap_now = context.clock.now_utc();
     let swap_guard = super::landing::begin_swap(&path).await;
-    if !context.activation.is_empty() && !context.store.authorized(&row.id,&context.activation) {
-        let _=tokio::fs::remove_file(&incoming).await;
-        return LandOutcome::Skipped{reason:"inactive_membership".into()};
+    if !context.activation.is_empty() && !context.store.authorized(&row.id, &context.activation) {
+        let _ = tokio::fs::remove_file(&incoming).await;
+        return LandOutcome::Skipped {
+            reason: "inactive_membership".into(),
+        };
     }
-    if path.is_symlink() || incoming.is_symlink() || context.files.dbnum_of(&path).or(row.dbnum).is_none_or(|n|context.config.location_dbs.contains(&n)){
-        return LandOutcome::Skipped {reason:"无法确认外库身份".into()};
+    if path.is_symlink()
+        || incoming.is_symlink()
+        || context
+            .files
+            .dbnum_of(&path)
+            .or(row.dbnum)
+            .is_none_or(|n| context.config.location_dbs.contains(&n))
+    {
+        return LandOutcome::Skipped {
+            reason: "无法确认外库身份".into(),
+        };
     }
-    let previous=path.exists().then(||backup_path(&path,verify::latest_sesno_of(&path),swap_now));
-    let hash=match row.declared_hash.clone().filter(|h|!h.is_empty()).or_else(||verify::blake2b512_file_hex(&incoming).ok()){
-        Some(v)=>v,
-        None=>return LandOutcome::Retry{status:VerifyStatus::CloneFailed,error:"无法核对换入文件".into(),sesno_seen:None},
+    let previous = path
+        .exists()
+        .then(|| backup_path(&path, verify::latest_sesno_of(&path), swap_now));
+    let hash = match row
+        .declared_hash
+        .clone()
+        .filter(|h| !h.is_empty())
+        .or_else(|| verify::blake2b512_file_hex(&incoming).ok())
+    {
+        Some(v) => v,
+        None => {
+            return LandOutcome::Retry {
+                status: VerifyStatus::CloneFailed,
+                error: "无法核对换入文件".into(),
+                sesno_seen: None,
+            };
+        }
     };
-    let Some(sn)=verdict.sesno_seen else {return LandOutcome::Retry{status:VerifyStatus::OpenFailed,error:"缺少已核对的会话".into(),sesno_seen:None};};
-    if let Err(e)=context.store.journal_swap(&row.id,&context.activation,&path,previous.as_deref(),&hash,sn,swap_now){
-        let _=tokio::fs::remove_file(&incoming).await;
-        return LandOutcome::Retry{status:VerifyStatus::CloneFailed,error:format!("无法登记换入记录: {e}"),sesno_seen:Some(sn)};
+    let Some(sn) = verdict.sesno_seen else {
+        return LandOutcome::Retry {
+            status: VerifyStatus::OpenFailed,
+            error: "缺少已核对的会话".into(),
+            sesno_seen: None,
+        };
+    };
+    if let Err(e) = context.store.journal_swap(
+        &row.id,
+        &context.activation,
+        &path,
+        previous.as_deref(),
+        &hash,
+        sn,
+        swap_now,
+    ) {
+        let _ = tokio::fs::remove_file(&incoming).await;
+        return LandOutcome::Retry {
+            status: VerifyStatus::CloneFailed,
+            error: format!("无法登记换入记录: {e}"),
+            sesno_seen: Some(sn),
+        };
     }
-    let readonly=context.config.readonly_copies;
-    let swapped=tokio::task::spawn_blocking(move||{
-        let _guard=swap_guard;
-        apply_swap(&swap_path,&swap_incoming,previous.as_deref(),readonly)
-    }).await;
-    if !matches!(swapped,Ok(Ok(()))) {
+    let readonly = context.config.readonly_copies;
+    let swapped = tokio::task::spawn_blocking(move || {
+        let _guard = swap_guard;
+        apply_swap(&swap_path, &swap_incoming, previous.as_deref(), readonly)
+    })
+    .await;
+    if !matches!(swapped, Ok(Ok(()))) {
         return LandOutcome::NeedsRepair("换入或保护未完成，保留原文件和备份待核对".into());
     }
-    if is_new_file {context.files.insert(&row.file_name,&path,row.dbnum);}
+    if is_new_file {
+        context.files.insert(&row.file_name, &path, row.dbnum);
+    }
     match verdict.verify_status {
         VerifyStatus::Ok => log::info!(
             "MQTT 收包校验通过 {}: sesno={}",
@@ -727,97 +830,164 @@ async fn clone_to_incoming(
     transfer.download_to_file(url, seed_opt, incoming, progress).await
 }
 
-async fn recover_swap(context:&RelayContext,row:&InboxRow)->LandOutcome {
-    let Ok(Some((path,previous,hash,sn)))=context.store.pending_swap(&row.id) else {
+async fn recover_swap(context: &RelayContext, row: &InboxRow) -> LandOutcome {
+    let Ok(Some((path, previous, hash, sn))) = context.store.pending_swap(&row.id) else {
         return LandOutcome::NeedsRepair("无法读取换入记录".into());
     };
-    let _guard=super::landing::begin_swap(&path).await;
-    if path.is_symlink() || incoming_path(&path).is_symlink() || previous.as_ref().is_some_and(|b|b.is_symlink() || b.parent()!=path.parent()) {
+    let _guard = super::landing::begin_swap(&path).await;
+    if path
+        .file_name()
+        .is_none_or(|n| n != std::ffi::OsStr::new(&row.file_name))
+        || path.is_symlink()
+        || incoming_path(&path).is_symlink()
+        || previous
+            .as_ref()
+            .is_some_and(|b| b.is_symlink() || b.parent() != path.parent())
+    {
         return LandOutcome::NeedsRepair("换入路径异常，请核对文件".into());
     }
-    if !context.store.authorized(&row.id,&context.activation) ||
-        !context.project_roots.iter().any(|(_,root)|path.starts_with(root)) ||
-        context.files.dbnum_of(&path).or(row.dbnum).is_none_or(|n|context.config.location_dbs.contains(&n)) {
+    if !context.store.authorized(&row.id, &context.activation)
+        || !context.project_roots.iter().any(|(_, root)| path.starts_with(root))
+        || context
+            .files
+            .dbnum_of(&path)
+            .or(row.dbnum)
+            .is_none_or(|n| context.config.location_dbs.contains(&n))
+    {
         return LandOutcome::NeedsRepair("换入归属需要核对".into());
     }
-    let matches=|file:&Path|verify::latest_sesno_of(file)==Some(sn) && verify::blake2b512_file_hex(file).is_ok_and(|v|v.eq_ignore_ascii_case(&hash));
+    let matches = |file: &Path| {
+        verify::latest_sesno_of(file) == Some(sn)
+            && verify::blake2b512_file_hex(file).is_ok_and(|v| v.eq_ignore_ascii_case(&hash))
+    };
     if !matches(&path) {
-        let incoming=incoming_path(&path);
-        if matches(&incoming) && (previous.as_ref().is_some_and(|b|!b.exists()) || !path.exists()) {
-            if apply_swap(&path,&incoming,previous.as_deref(),context.config.readonly_copies).is_err() {
+        let incoming = incoming_path(&path);
+        if matches(&incoming) && (previous.as_ref().is_some_and(|b| !b.exists()) || !path.exists()) {
+            if apply_swap(&path, &incoming, previous.as_deref(), context.config.readonly_copies).is_err() {
                 return LandOutcome::NeedsRepair("换入重试失败，保留现场".into());
             }
         } else {
-            if !path.exists() && let Some(b)=previous.as_ref() && b.is_file() {
-                if std::fs::rename(b,&path).is_err(){return LandOutcome::NeedsRepair("备份恢复失败，请核对文件".into());}
+            if !path.exists()
+                && let Some(b) = previous.as_ref()
+                && b.is_file()
+            {
+                if std::fs::rename(b, &path).is_err() {
+                    return LandOutcome::NeedsRepair("备份恢复失败，请核对文件".into());
+                }
             }
             return LandOutcome::NeedsRepair("副本与换入记录不一致，请核对文件".into());
         }
     }
-    if context.config.readonly_copies && !set_readonly(&path,true){
+    if context.config.readonly_copies && !set_readonly(&path, true) {
         return LandOutcome::NeedsRepair("副本只读保护失败".into());
     }
-    context.files.insert(&row.file_name,&path,row.dbnum);
-    LandOutcome::Landed{status:VerifyStatus::Ok,detail:Some("已核对换入文件并恢复结算".into()),sesno_seen:Some(sn)}
+    context.files.insert(&row.file_name, &path, row.dbnum);
+    LandOutcome::Landed {
+        status: VerifyStatus::Ok,
+        detail: Some("已核对换入文件并恢复结算".into()),
+        sesno_seen: Some(sn),
+    }
 }
 
-fn apply_swap(path:&Path,incoming:&Path,previous:Option<&Path>,readonly:bool)->std::io::Result<()>{
-    let _window=super::landing::WindowGuard::open(path);
-    if readonly && incoming.is_file() && !set_readonly(incoming,true) {
+fn apply_swap(path: &Path, incoming: &Path, previous: Option<&Path>, readonly: bool) -> std::io::Result<()> {
+    let _window = super::landing::WindowGuard::open(path);
+    if readonly && incoming.is_file() && !set_readonly(incoming, true) {
         return Err(std::io::Error::other("无法预设只读属性"));
     }
-    if path.exists(){
-        let backup=previous.ok_or_else(||std::io::Error::other("目标文件在换入前发生变化"))?;
-        if backup.exists(){return Err(std::io::Error::other("禁止覆盖已有备份"));}
-        std::fs::rename(path,backup)?;
+    if path.exists() {
+        let backup = previous.ok_or_else(|| std::io::Error::other("目标文件在换入前发生变化"))?;
+        if backup.exists() {
+            return Err(std::io::Error::other("禁止覆盖已有备份"));
+        }
+        std::fs::rename(path, backup)?;
     }
-    if let Err(err)=std::fs::rename(incoming,path){
-        if let Some(b)=previous && b.exists(){std::fs::rename(b,path)?;}
+    if let Err(err) = std::fs::rename(incoming, path) {
+        if let Some(b) = previous
+            && b.exists()
+        {
+            std::fs::rename(b, path)?;
+        }
         return Err(err);
     }
-    if readonly && !set_readonly(path,true){return Err(std::io::Error::other("副本只读保护失败"));}
+    if readonly && !set_readonly(path, true) {
+        return Err(std::io::Error::other("副本只读保护失败"));
+    }
     Ok(())
 }
 
-fn prune_ordered(store:&RelayStore,path:&Path,keep:usize){
-    let Ok(ordered)=store.backup_order(path) else{return};
-    let Some(dir)=path.parent()else{return};
-    let prefix=format!("{}.bak.",path.file_name().unwrap_or_default().to_string_lossy());
-    let mut files=vec![];
-    for old in ordered{
-        if old.parent()!=Some(dir)|| !old.file_name().unwrap_or_default().to_string_lossy().starts_with(&prefix){continue;}
-        if old.is_file(){files.push(old);}else{store.forget_backup(&old);}
+fn prune_ordered(store: &RelayStore, path: &Path, keep: usize) {
+    let Ok(ordered) = store.backup_order(path) else { return };
+    let Some(dir) = path.parent() else { return };
+    let prefix = format!("{}.bak.", path.file_name().unwrap_or_default().to_string_lossy());
+    let mut files = vec![];
+    for old in ordered {
+        if old.parent() != Some(dir)
+            || !old
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .starts_with(&prefix)
+        {
+            continue;
+        }
+        if old.is_file() {
+            files.push(old);
+        } else {
+            store.forget_backup(&old);
+        }
     }
-    let mut legacy=vec![];
-    if let Ok(entries)=std::fs::read_dir(dir){
-        for e in entries.flatten(){
-            if e.file_name().to_string_lossy().starts_with(&prefix)&&!files.contains(&e.path())&&e.file_type().is_ok_and(|t|t.is_file()){
+    let mut legacy = vec![];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with(&prefix)
+                && !files.contains(&e.path())
+                && e.file_type().is_ok_and(|t| t.is_file())
+            {
                 legacy.push(e.path());
             }
         }
     }
-    legacy.sort_by_key(|p|std::cmp::Reverse(verify::latest_sesno_of(p)));
+    legacy.sort_by_key(|p| std::cmp::Reverse(verify::latest_sesno_of(p)));
     files.extend(legacy);
-    for old in files.into_iter().skip(keep){
-        if old.is_symlink(){continue;}
+    for old in files.into_iter().skip(keep) {
+        if old.is_symlink() {
+            continue;
+        }
         if old.is_file() {
             #[cfg(windows)]
-            set_readonly(&old,false);
-            if std::fs::remove_file(&old).is_err(){log::warn!("协同旧备份清理失败");continue;}
+            set_readonly(&old, false);
+            if std::fs::remove_file(&old).is_err() {
+                log::warn!("协同旧备份清理失败");
+                continue;
+            }
         }
         store.forget_backup(&old);
     }
 }
 
 #[cfg(test)]
-pub(crate) fn swap_in_place(path:&Path,incoming:&Path,keep:usize,now:DateTime<Utc>)->std::io::Result<Option<PathBuf>>{
-    let backup=path.exists().then(||backup_path(path,verify::latest_sesno_of(path),now));
-    apply_swap(path,incoming,backup.as_deref(),false)?;
-    let store=RelayStore::in_memory().unwrap();
-    if let Some(b)=&backup{
-        store.test_with_rw(|db|db.execute("INSERT INTO relay_backup_order(path,target) VALUES(?1,?2)",rusqlite::params![b.to_string_lossy(),path.to_string_lossy()])).unwrap();
+pub(crate) fn swap_in_place(
+    path: &Path,
+    incoming: &Path,
+    keep: usize,
+    now: DateTime<Utc>,
+) -> std::io::Result<Option<PathBuf>> {
+    let backup = path
+        .exists()
+        .then(|| backup_path(path, verify::latest_sesno_of(path), now));
+    apply_swap(path, incoming, backup.as_deref(), false)?;
+    let store = RelayStore::in_memory().unwrap();
+    if let Some(b) = &backup {
+        store
+            .test_with_rw(|db| {
+                db.execute(
+                    "INSERT INTO relay_backup_order(path,target) VALUES(?1,?2)",
+                    rusqlite::params![b.to_string_lossy(), path.to_string_lossy()],
+                )
+            })
+            .unwrap();
     }
-    prune_ordered(&store,path,keep);
+    prune_ordered(&store, path, keep);
     Ok(backup)
 }
 
@@ -828,19 +998,27 @@ fn backup_path(path: &Path, sesno: Option<u32>, now: DateTime<Utc>) -> PathBuf {
         None => path.with_file_name(format!("{base}.bak.{}", now.timestamp())),
     };
     if candidate.exists() {
-        path.with_file_name(format!("{base}.bak.{}.{}",now.timestamp_millis(),uuid::Uuid::new_v4()))
+        path.with_file_name(format!(
+            "{base}.bak.{}.{}",
+            now.timestamp_millis(),
+            uuid::Uuid::new_v4()
+        ))
     } else {
         candidate
     }
 }
 
-pub(crate) fn set_readonly(path:&Path,readonly:bool)->bool{
-    let Ok(meta)=std::fs::metadata(path) else{return false};
-    let mut perm=meta.permissions();
-    if perm.readonly()==readonly{return true;}
+pub(crate) fn set_readonly(path: &Path, readonly: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let mut perm = meta.permissions();
+    if perm.readonly() == readonly {
+        return true;
+    }
     #[allow(clippy::permissions_set_readonly_false)]
     perm.set_readonly(readonly);
-    std::fs::set_permissions(path,perm).is_ok() && is_readonly(path)==readonly
+    std::fs::set_permissions(path, perm).is_ok() && is_readonly(path) == readonly
 }
 
 pub(crate) fn is_readonly(path: &Path) -> bool {
@@ -1284,7 +1462,11 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             .await
             .unwrap_or_default()
     };
-    if context.store.reconcile_sessions(&context.activation,manifest,context.clock.now_utc()).is_err() {
+    if context
+        .store
+        .reconcile_sessions(&context.activation, manifest, context.clock.now_utc())
+        .is_err()
+    {
         log::warn!("无法核对历史收件，等待下一次清单");
         return 0;
     }
@@ -1361,9 +1543,17 @@ pub(crate) async fn pull_all(context: &RelayContext) -> (usize, usize) {
         let Ok(manifest) = serde_json::from_str::<Manifest>(&peer.manifest) else {
             continue;
         };
-        if !same_ident(&manifest.group_id, &context.config.group_id) || protocol::verify_inbound_envelope(
-            peer.manifest.as_bytes(),None,&manifest.group_id,&context.config.group_id,
-            context.config.shared_secret_opt(),context.config.require_signature).is_some() {
+        if !same_ident(&manifest.group_id, &context.config.group_id)
+            || protocol::verify_inbound_envelope(
+                peer.manifest.as_bytes(),
+                None,
+                &manifest.group_id,
+                &context.config.group_id,
+                context.config.shared_secret_opt(),
+                context.config.require_signature,
+            )
+            .is_some()
+        {
             continue;
         }
         considered += 1;
@@ -1808,7 +1998,14 @@ mod tests {
         let retried = store.claim_next_inbox(ts(6)).unwrap().unwrap();
         assert_eq!(retried.attempts, 0);
         store
-            .settle_inbox_and_ledger(&id, &[], &InboxSettlement::Complete { status: "ok" }, ts(7), None, ts(7))
+            .settle_inbox_and_ledger(
+                &id,
+                &[],
+                &InboxSettlement::Complete { status: "ok" },
+                ts(7),
+                None,
+                ts(7),
+            )
             .unwrap();
         let counts = store.inbox_counts_ro().unwrap();
         assert_eq!((counts.pending, counts.running, counts.done), (0, 0, 1));
@@ -1830,7 +2027,14 @@ mod tests {
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(1)).unwrap(), (1, 0));
         assert_eq!(store.claim_next_inbox(ts(1)).unwrap().map(|r| r.id), Some(id.clone()));
         store
-            .settle_inbox_and_ledger(&id, &[], &InboxSettlement::Complete { status: "ok" }, ts(2), None, ts(2))
+            .settle_inbox_and_ledger(
+                &id,
+                &[],
+                &InboxSettlement::Complete { status: "ok" },
+                ts(2),
+                None,
+                ts(2),
+            )
             .unwrap();
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(3)).unwrap(), (0, 0));
         assert_eq!(store.recover_running_and_prune_inbox(7, ts(8 * 86_400)).unwrap(), (0, 1));
@@ -1985,7 +2189,13 @@ mod tests {
         let config = Arc::new(RelayConfig::for_test("scb-main", "site-a"));
         let context = RelayContext::for_test(config, RelayPaths::under(dir.path().join("relay")), vec![("SCB".into(), root_dir)]);
         let row = InboxRow {
-            started_at:None, finished_at:None, settled_at:None, settle_attempts:0, group_id:None, receiver:None, project_code:None,
+            started_at: None,
+            finished_at: None,
+            settled_at: None,
+            settle_attempts: 0,
+            group_id: None,
+            receiver: None,
+            project_code: None,
             id: "id-1".into(),
             msg_id: "manifest:site-b:t".into(),
             location: "site-b".into(),
@@ -2111,7 +2321,13 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/scb6000_0001.s113.cba");
         let tracker = ActivityTracker::default();
         let row = InboxRow {
-            started_at:None, finished_at:None, settled_at:None, settle_attempts:0, group_id:None, receiver:None, project_code:None,
+            started_at: None,
+            finished_at: None,
+            settled_at: None,
+            settle_attempts: 0,
+            group_id: None,
+            receiver: None,
+            project_code: None,
             id: "sc3-progress".into(),
             msg_id: "m-sc3".into(),
             location: "yi-scb".into(),

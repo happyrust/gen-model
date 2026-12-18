@@ -61,7 +61,12 @@ impl TestSite {
             Arc::new(move || vec![("SCB".to_string(), roots_root.clone())]),
             env.clock.clone(),
             env.broker.clone() as Arc<dyn MqttBus>,
-            Arc::new(TimeTransfer { inner: env.transfer.clone(), clock: env.clock.clone(), name: name.to_string(), hits: std::sync::atomic::AtomicU32::new(0) }) as Arc<dyn ArchiveTransfer>,
+            Arc::new(TimeTransfer {
+                inner: env.transfer.clone(),
+                clock: env.clock.clone(),
+                name: name.to_string(),
+                hits: std::sync::atomic::AtomicU32::new(0),
+            }) as Arc<dyn ArchiveTransfer>,
         );
         init.poll_interval = Duration::from_millis(20);
         init.detect_interval_override = Some(Duration::from_millis(25));
@@ -732,9 +737,7 @@ impl ArchiveTransfer for TimeTransfer {
                     self.clock.advance(Duration::from_secs(70));
                 }
             }
-            self.inner
-                .download_to_file(url, seed, incoming, progress)
-                .await
+            self.inner.download_to_file(url, seed, incoming, progress).await
         })
     }
 }
@@ -885,25 +888,15 @@ async fn timestamps_and_backoff_start_at_transfer_completion() {
         tokio::time::sleep(Duration::from_millis(350)).await;
         let act = b.relay.activity(Some(20)).await.unwrap();
         let r = act.landed.iter().find(|x| x.sesno == Some(8)).unwrap();
-        let finish = DateTime::parse_from_rfc3339(&r.finished_at)
-            .unwrap()
-            .timestamp()
-            - t0.timestamp();
+        let finish = DateTime::parse_from_rfc3339(&r.finished_at).unwrap().timestamp() - t0.timestamp();
         let current = aios_relay::Clock::now_utc(&*env.clock).timestamp() - t0.timestamp();
         let rows = b.relay.list_inbox(None, None).await.unwrap();
-        let item = rows
-            .items
-            .iter()
-            .find(|r| r.declared_sesno == Some(8))
-            .unwrap();
+        let item = rows.items.iter().find(|r| r.declared_sesno == Some(8)).unwrap();
         assert_eq!(finish, current);
         if label == "slowfail" {
             assert_eq!(item.attempts, 1);
             assert_eq!(
-                DateTime::parse_from_rfc3339(&item.next_retry_at)
-                    .unwrap()
-                    .timestamp()
-                    - t0.timestamp(),
+                DateTime::parse_from_rfc3339(&item.next_retry_at).unwrap().timestamp() - t0.timestamp(),
                 14
             );
         } else {
@@ -971,24 +964,31 @@ async fn repeated_saves_preserve_the_previous_two_sessions() {
     for sn in 8..=207 {
         let old = sha256_of(&dst);
         env.clock.advance(Duration::from_secs(1));
-        assert_eq!(append_element_session(&src, 6000, sn+100), sn);
+        assert_eq!(append_element_session(&src, 6000, sn + 100), sn);
         wait_until(Duration::from_secs(8), "换入并完成结算", || async {
             latest_sesno(&dst) == Some(sn)
-             && b.relay.activity(Some(10)).await.unwrap().landed.iter()
-               .any(|r| r.sesno == Some(sn) && r.outcome == "landed")
-        }).await;
-        assert_eq!(sha256_of(&src),sha256_of(&dst));
+                && b.relay
+                    .activity(Some(10))
+                    .await
+                    .unwrap()
+                    .landed
+                    .iter()
+                    .any(|r| r.sesno == Some(sn) && r.outcome == "landed")
+        })
+        .await;
+        assert_eq!(sha256_of(&src), sha256_of(&dst));
         assert!(std::fs::metadata(&dst).unwrap().permissions().readonly());
-        let backup = b.db_path(&format!("{name}.bak.s{}",sn-1));
-        assert_eq!(sha256_of(&backup),old);
+        let backup = b.db_path(&format!("{name}.bak.s{}", sn - 1));
+        assert_eq!(sha256_of(&backup), old);
         assert!(!b.db_path(&format!("{name}.incoming")).exists());
-        if sn>9 {
+        if sn > 9 {
             wait_until(Duration::from_secs(2), "备份清理", || async {
-                !b.db_path(&format!("{name}.bak.s{}",sn-3)).exists()
-            }).await;
+                !b.db_path(&format!("{name}.bak.s{}", sn - 3)).exists()
+            })
+            .await;
         }
     }
-    assert_eq!(b.relay.status().await.inbox.dead,0);
+    assert_eq!(b.relay.status().await.inbox.dead, 0);
     a.relay.stop().await.unwrap();
     b.relay.stop().await.unwrap();
 }

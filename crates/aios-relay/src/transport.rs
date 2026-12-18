@@ -251,22 +251,31 @@ struct RumqttcPublisher {
     event_loop: tokio::task::JoinHandle<()>,
 }
 
-type PublishReceipt=tokio::sync::oneshot::Sender<anyhow::Result<()>>;
+type PublishReceipt = tokio::sync::oneshot::Sender<anyhow::Result<()>>;
 struct PublishRequest {
-    topic:String,
-    retain:bool,
-    bytes:Vec<u8>,
-    receipt:PublishReceipt,
+    topic: String,
+    retain: bool,
+    bytes: Vec<u8>,
+    receipt: PublishReceipt,
 }
 
 impl MqttPublishPort for RumqttcPublisher {
     fn publish(&self, topic: String, retain: bool, bytes: Vec<u8>) -> BoxFuture<'_, anyhow::Result<()>> {
         Box::pin(async move {
-            let (receipt, response)=tokio::sync::oneshot::channel();
-            self.queue.send(PublishRequest{topic,retain,bytes,receipt}).await.map_err(|_|anyhow::anyhow!("发布连接已停止"))?;
-            tokio::time::timeout(Duration::from_secs(20), response).await
-                .map_err(|_|anyhow::anyhow!("等待 MQTT PUBCOMP 超时"))?
-                .map_err(|_|anyhow::anyhow!("发布未确认"))?
+            let (receipt, response) = tokio::sync::oneshot::channel();
+            self.queue
+                .send(PublishRequest {
+                    topic,
+                    retain,
+                    bytes,
+                    receipt,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("发布连接已停止"))?;
+            tokio::time::timeout(Duration::from_secs(20), response)
+                .await
+                .map_err(|_| anyhow::anyhow!("等待 MQTT PUBCOMP 超时"))?
+                .map_err(|_| anyhow::anyhow!("发布未确认"))?
         })
     }
 }
@@ -346,11 +355,11 @@ impl MqttBus for RumqttcBus {
         reporter: Option<ConnReporter>,
     ) -> Box<dyn MqttPublishPort> {
         let mut mqtt = new_mqtt_inst_for(identity, "pub", clean_session);
-        let identity_owned=identity.clone();
-        let (queue,mut messages)=mpsc::channel::<PublishRequest>(32);
-        let event_loop=tokio::spawn(async move {
+        let identity_owned = identity.clone();
+        let (queue, mut messages) = mpsc::channel::<PublishRequest>(32);
+        let event_loop = tokio::spawn(async move {
             // 每个发布连接串行握手。重发时只接收当前报文的 PUBCOMP。
-            let mut pending: Option<(Option<u16>,PublishReceipt)>=None;
+            let mut pending: Option<(Option<u16>, PublishReceipt)> = None;
             loop {
                 tokio::select! {
                     request=messages.recv(), if pending.is_none()=>{
@@ -380,9 +389,9 @@ impl MqttBus for RumqttcBus {
                     },
                     _=tokio::time::sleep(Duration::from_millis(500)),if pending.is_some()=>{}
                 }
-                if pending.as_ref().is_some_and(|(_,tx)|tx.is_closed()){
-                    pending=None;
-                    mqtt=new_mqtt_inst_for(&identity_owned,"pub",clean_session);
+                if pending.as_ref().is_some_and(|(_, tx)| tx.is_closed()) {
+                    pending = None;
+                    mqtt = new_mqtt_inst_for(&identity_owned, "pub", clean_session);
                 }
             }
         });
@@ -792,51 +801,68 @@ mod tests {
 #[cfg(test)]
 mod delivery_receipt_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt,AsyncWriteExt};
-    use tokio::net::{TcpListener,TcpStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
-    async fn packet(tcp:&mut TcpStream)->(u8,Vec<u8>){
-        let head=tcp.read_u8().await.unwrap();
-        let mut length=0;
-        for shift in [0,7,14,21] {
-            let byte=tcp.read_u8().await.unwrap();
-            length|=((byte&127) as usize)<<shift;
-            if byte<128 {break;}
+    async fn packet(tcp: &mut TcpStream) -> (u8, Vec<u8>) {
+        let head = tcp.read_u8().await.unwrap();
+        let mut length = 0;
+        for shift in [0, 7, 14, 21] {
+            let byte = tcp.read_u8().await.unwrap();
+            length |= ((byte & 127) as usize) << shift;
+            if byte < 128 {
+                break;
+            }
         }
-        assert!(length<1024);
-        let mut body=vec![0;length];tcp.read_exact(&mut body).await.unwrap();
-        (head,body)
+        assert!(length < 1024);
+        let mut body = vec![0; length];
+        tcp.read_exact(&mut body).await.unwrap();
+        (head, body)
     }
 
     #[tokio::test]
     async fn delivery_waits_for_pubcomp_and_rejects_disconnected_attempt() {
-        let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,0)).await.unwrap();
-        let mut identity=MqttIdentity::from_config(&crate::RelayConfig::for_test("test","sender"));
-        identity.host=listener.local_addr().unwrap().ip().to_string();
-        identity.port=listener.local_addr().unwrap().port();
-        let publisher=RumqttcBus.open_publisher(&identity,true,None);
-        for disconnect in [true,false] {
-            let send=publisher.publish("normal".to_string(),true,vec![42]);
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut identity = MqttIdentity::from_config(&crate::RelayConfig::for_test("test", "sender"));
+        identity.host = listener.local_addr().unwrap().ip().to_string();
+        identity.port = listener.local_addr().unwrap().port();
+        let publisher = RumqttcBus.open_publisher(&identity, true, None);
+        for disconnect in [true, false] {
+            let send = publisher.publish("normal".to_string(), true, vec![42]);
             tokio::pin!(send);
-            let op=async {
-                let (mut conn,_)=listener.accept().await.unwrap();
-                assert_eq!(packet(&mut conn).await.0,16);
-                conn.write_all(&[32,2,0,0]).await.unwrap();
-                let (kind,body)=packet(&mut conn).await;
-                assert_eq!(kind>>4,3);
-                let index=u16::from_be_bytes([body[0],body[1]]) as usize + 2;
-                let (hi,lo)=(body[index],body[index+1]);
-                conn.write_all(&[80,2,hi,lo]).await.unwrap();
-                assert_eq!(packet(&mut conn).await,(98,vec![hi,lo]));
-                (conn,hi,lo)
+            let op = async {
+                let (mut conn, _) = listener.accept().await.unwrap();
+                assert_eq!(packet(&mut conn).await.0, 16);
+                conn.write_all(&[32, 2, 0, 0]).await.unwrap();
+                let (kind, body) = packet(&mut conn).await;
+                assert_eq!(kind >> 4, 3);
+                let index = u16::from_be_bytes([body[0], body[1]]) as usize + 2;
+                let (hi, lo) = (body[index], body[index + 1]);
+                conn.write_all(&[80, 2, hi, lo]).await.unwrap();
+                assert_eq!(packet(&mut conn).await, (98, vec![hi, lo]));
+                (conn, hi, lo)
             };
-            let (mut conn,hi,lo)=tokio::select!{
+            let (mut conn, hi, lo) = tokio::select! {
                 r=&mut send=>panic!("发布在确认前结束 {r:?}"),
                 r=tokio::time::timeout(Duration::from_secs(6),op)=>r.unwrap(),
             };
-            assert!(tokio::time::timeout(Duration::from_millis(70),&mut send).await.is_err());
-            if disconnect {drop(conn);}else{conn.write_all(&[112,2,hi,lo]).await.unwrap();}
-            assert_eq!(tokio::time::timeout(Duration::from_secs(4),send).await.unwrap().is_err(),disconnect);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(70), &mut send)
+                    .await
+                    .is_err()
+            );
+            if disconnect {
+                drop(conn);
+            } else {
+                conn.write_all(&[112, 2, hi, lo]).await.unwrap();
+            }
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(4), send)
+                    .await
+                    .unwrap()
+                    .is_err(),
+                disconnect
+            );
         }
     }
 }

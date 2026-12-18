@@ -652,7 +652,10 @@ impl Relay {
         }
         let was_active = self.is_active().await;
         self.stop_inner().await;
-        self.core.store.retire_member().map_err(|e|RelayError::Internal(e.to_string()))?;
+        self.core
+            .store
+            .retire_member()
+            .map_err(|e| RelayError::Internal(e.to_string()))?;
         remove_file_if_present(&self.core.paths.config, "relay.toml")?;
         remove_file_if_present(&self.core.paths.state, "state.json")?;
         log::info!("collab: 已退出协同 was_active={was_active}");
@@ -733,21 +736,33 @@ impl Relay {
             if config.shared_secret_opt().is_some() { "开" } else { "关" }
         );
         let mut guard = self.core.runtime.lock().await;
-        let previous=guard.take();
-        let mut subscriber=None;
-        if let Some(old)=previous {
-            let _=old.worker_stop_tx.send(true);
+        let previous = guard.take();
+        let mut subscriber = None;
+        if let Some(old) = previous {
+            let _ = old.worker_stop_tx.send(true);
             tokio::join!(shutdown_task(old.watch_handle), drain_worker(old.inbox_handle));
-            if !old.subscribe_handle.is_finished() && old.identity==MqttIdentity::from_config(&config) && old.config.shared_secret_opt()==config.shared_secret_opt() {
-                subscriber=Some((old.shared,old.subscribe_handle,old.sub_stop_tx,old.subscriber_health,old.sub_health));
+            if !old.subscribe_handle.is_finished()
+                && old.identity == MqttIdentity::from_config(&config)
+                && old.config.shared_secret_opt() == config.shared_secret_opt()
+            {
+                subscriber = Some((
+                    old.shared,
+                    old.subscribe_handle,
+                    old.sub_stop_tx,
+                    old.subscriber_health,
+                    old.sub_health,
+                ));
             } else {
-                let _=old.sub_stop_tx.send(true);
+                let _ = old.sub_stop_tx.send(true);
                 shutdown_task(old.subscribe_handle).await;
             }
         }
-        let activation=uuid::Uuid::new_v4().to_string();
-        if let Err(err)=self.core.store.bind_member(&config,&activation) {
-            if let Some((_,h,stop,_,_))=subscriber {let _=stop.send(true);shutdown_task(h).await;}
+        let activation = uuid::Uuid::new_v4().to_string();
+        if let Err(err) = self.core.store.bind_member(&config, &activation) {
+            if let Some((_, h, stop, _, _)) = subscriber {
+                let _ = stop.send(true);
+                shutdown_task(h).await;
+            }
             return Err(err.into());
         }
         inbound::housekeeping_at(self.core.paths.sqlite.clone(), self.core.clock.now_utc()).await;
@@ -768,13 +783,19 @@ impl Relay {
         let identity = context.identity();
         let activated_at = self.core.clock.now_utc();
 
-        let (shared,subscribe_handle,sub_stop_tx,subscriber_health,sub_health,reused_subscriber)=
-            if let Some((shared,h,tx,ch,sh))=subscriber {
+        let (shared, subscribe_handle, sub_stop_tx, subscriber_health, sub_health, reused_subscriber) =
+            if let Some((shared, h, tx, ch, sh)) = subscriber {
                 shared.replace(Arc::clone(&context));
-                (shared,h,tx,ch,sh,true)
+                (shared, h, tx, ch, sh, true)
             } else {
-                let (shared,h,tx,ch,sh)=spawn_subscriber(Arc::clone(&self.core.mqtt_bus),Arc::clone(&context),activated_at,&self.core.conflicts,Arc::clone(&self.core.clock));
-                (shared,h,tx,ch,sh,false)
+                let (shared, h, tx, ch, sh) = spawn_subscriber(
+                    Arc::clone(&self.core.mqtt_bus),
+                    Arc::clone(&context),
+                    activated_at,
+                    &self.core.conflicts,
+                    Arc::clone(&self.core.clock),
+                );
+                (shared, h, tx, ch, sh, false)
             };
         self.core.conflicts.clear();
         let publisher_health =
@@ -1239,7 +1260,9 @@ impl Relay {
             Some(_) => {
                 return Err(RelayError::InvalidParam {
                     param: "state",
-                    message: "state 只能是 pending、running、done、dead、superseded、quarantined、settlement_pending".into(),
+                    message:
+                        "state 只能是 pending、running、done、dead、superseded、quarantined、settlement_pending"
+                            .into(),
                 });
             }
         };
@@ -1272,19 +1295,28 @@ impl Relay {
     }
 
     /// 只读本轮活动涉及的文件头，避免把队列中的预期会话当成文件实况。
-    pub async fn file_sessions(&self, requested: Vec<(u32,String)>) -> std::collections::BTreeMap<u32,u32> {
-        let Some(ctx)=self.core.runtime.lock().await.as_ref().map(|r|r.shared.current()) else {return Default::default()};
-        tokio::task::spawn_blocking(move||{
-            let mut out=std::collections::BTreeMap::new();
-            for (dbnum,name) in requested {
-                if out.contains_key(&dbnum){continue;}
-                if let Some(path)=ctx.files.path_of(&name)
-                    && ctx.files.dbnum_of(&path)==Some(dbnum)
+    pub async fn file_sessions(&self, requested: Vec<(u32, String)>) -> std::collections::BTreeMap<u32, u32> {
+        let Some(ctx) = self.core.runtime.lock().await.as_ref().map(|r| r.shared.current()) else {
+            return Default::default();
+        };
+        tokio::task::spawn_blocking(move || {
+            let mut out = std::collections::BTreeMap::new();
+            for (dbnum, name) in requested {
+                if out.contains_key(&dbnum) {
+                    continue;
+                }
+                if let Some(path) = ctx.files.path_of(&name)
+                    && ctx.files.dbnum_of(&path) == Some(dbnum)
                     && !landing::is_active(&path)
-                    && let Some(sn)=verify::latest_sesno_of(&path) {out.insert(dbnum,sn);}
+                    && let Some(sn) = verify::latest_sesno_of(&path)
+                {
+                    out.insert(dbnum, sn);
+                }
             }
             out
-        }).await.unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     }
 
     pub async fn activity(&self, recent: Option<u32>) -> Result<ActivitySnapshot, RelayError> {
@@ -1388,7 +1420,9 @@ fn spawn_subscriber(
 }
 
 // 文件换入可能仍在阻塞线程执行，退出前等它完整收尾。
-async fn drain_worker(handle:JoinHandle<()>) { let _=handle.await; }
+async fn drain_worker(handle: JoinHandle<()>) {
+    let _ = handle.await;
+}
 
 async fn shutdown_task(mut handle: JoinHandle<()>) {
     if tokio::time::timeout(Duration::from_secs(3), &mut handle)
