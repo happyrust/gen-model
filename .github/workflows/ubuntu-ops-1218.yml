@@ -10,32 +10,22 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 4a53638b18f98d1e655ba83825095a1a5e4d4658
           persist-credentials: false
-          sparse-checkout: |
-            .github/workflows
-            scripts/templates
+          sparse-checkout: .github/workflows
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: Download sealed Ubuntu build
-        uses: actions/download-artifact@v4
-        with:
-          name: ubuntu-stack-package-18
-          github-token: ${{ github.token }}
-          run-id: 50244322651
-          path: encrypted
-      - name: assemble
+      - name: repack
         id: remote
         env:
-          WRAPPED: ${{ secrets.UBUNTU_PACKAGE_WRAP_4A53638 }}
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >assemble.sh <<'END_FILE'
+          cat >repack.sh <<'END_FILE'
           set -euo pipefail
           umask 077
           cd /opt/plant-monitor-20261218-4a53638b1
@@ -136,7 +126,7 @@ jobs:
           component(doc,'stack')['commit']='60a3c9a655de966f5d7c7ded6e34b20312831190'
           component(doc,'stack')['source']='Linux stack initialization fix from c2b0d419b applied to 4a53638b1'
           check(sha(dest/'stack.sh')=='17102ee949cb9b2959355a836e2a508aff4cc9edfc78d8509ea7c9bd241a0280','stack checksum')
-          for k,commit in [('backend',source),('deploy-agent',source),('plant-ui','b66bd8ff76ec295603fc5024391d6bcb3534ca44'),('plant3d-web','4eafc799b0682965315fcb8d5643264706d732b3')]:
+          for k,commit in [('backend',source),('deploy-agent',source),('plant-ui','b66bd8ff76ec295603fc5024391d6bcb3534ca44'),('plant3d-web','653c9b96515874cc65ad864ea490875f7d684e48')]:
            part=component(doc,k)
            check(commit.startswith(part.get('commit','')), 'unexpected revision '+k+' '+part.get('commit',''))
            part['commit']=commit
@@ -223,17 +213,10 @@ jobs:
           shutil.rmtree(dest)
           END_FILE
 
-          cdroot=/opt/plant-monitor-20261218-4a53638b1/stage
-          echo "$WRAPPED" | base64 -d > wrapped
-          test -s wrapped
-          cp encrypted/*.tar.gz.enc built.enc
-          cp encrypted/*.tar.gz.mac built.mac
-          git show HEAD:scripts/templates/DbOption.factory.toml > template
-          remote "umask 077; cd $cdroot && cat >wrapped" <wrapped
-          tar -cf - built.enc built.mac template decrypt.py | remote "umask 077; cd $cdroot && tar -xf -"
+          tar -cf - decrypt.py | remote 'umask 077; cd /opt/plant-monitor-20261218-4a53638b1/stage && tar -xf -'
 
            set +e
-           remote 'bash -s' <assemble.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <repack.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -283,7 +266,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-assemble
+          name: sealed-repack
           path: sealed/
           retention-days: 2
           if-no-files-found: error
