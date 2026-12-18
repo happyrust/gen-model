@@ -6,7 +6,7 @@
 //!   `elec-013`（#243 S2 型支吊架方钢端距托臂圆板）、`elec-026`（#269 命名规定可配置表）、
 //! 入口：`GET /api/v1/rule-check/attrs/rules` 与 `GET /api/v1/rule-check/attrs/run[?rules=...&refno=...]`。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -428,8 +428,18 @@ pub fn select_attr_rules(ids: Option<&[String]>) -> (Vec<&'static AttrRuleSpec>,
 
 // 响应 JSON
 
+/// Per-trigger facts from the evaluator. The legacy detail stays readable
+/// without requiring clients to parse localized prose.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FireZoneEvidence {
+    pub condition: String,
+    pub refnos: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AttrViolationJson {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<FireZoneEvidence>,
     pub source_refno: String,
     pub source_noun: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -838,7 +848,7 @@ fn evaluate_room_firezone(
     trays: &[&RoomItem],
     walls: &[&RoomItem],
     cfg: &FireZoneThresholdConfig,
-) -> Option<(Vec<String>, Vec<RefU64>)> {
+) -> Option<(Vec<FireZoneEvidence>, Vec<RefU64>)> {
     // 区分水平托盘（长边在 XY）与垂直托盘（Z ≥ vert_min_height_mm 且 Z 为主轴）
     let mut horiz_raw: Vec<&RoomItem> = Vec::new();
     let mut vert_trays: Vec<&RoomItem> = Vec::new();
@@ -860,7 +870,13 @@ fn evaluate_room_firezone(
         }
     }
 
-    let mut reasons = Vec::new();
+    let mut evidence = Vec::new();
+    let mut record = |condition: String, ids: Vec<RefU64>| {
+        evidence.push(FireZoneEvidence {
+            condition,
+            refnos: ids.into_iter().map(|id| id.to_pdms_str()).collect(),
+        });
+    };
     let mut triggered_refnos: Vec<RefU64> = Vec::new();
     let mut push_ref = |r: RefU64| {
         if !triggered_refnos.contains(&r) {
@@ -986,7 +1002,8 @@ fn evaluate_room_firezone(
             .fold(f64::NEG_INFINITY, f64::max);
         let ceiling_gap = (room_aabb.maxs.z as f64 - top_z).max(0.0);
         if layers >= cfg.horiz_min_layers {
-            reasons.push(format!("水平桥架长≥{:.0}mm 且叠放 {layers} 层（≥{} 层）", cfg.horiz_min_len_mm, cfg.horiz_min_layers));
+            record(format!("水平桥架长≥{:.0}mm 且叠放 {layers} 层（≥{} 层）", cfg.horiz_min_len_mm, cfg.horiz_min_layers),
+                stack.iter().flat_map(|&i| long_runs[i].refnos.iter().copied()).collect());
             for &idx in &stack {
                 for &r in &long_runs[idx].refnos {
                     push_ref(r);
@@ -997,7 +1014,8 @@ fn evaluate_room_firezone(
             && layers == req_exact
             && ceiling_gap <= max_ceil + MEASURE_EPS_MM
         {
-            reasons.push(format!("水平桥架 {layers} 层且顶层距屋顶 {:.0} mm ≤ {:.0} mm", ceiling_gap, max_ceil));
+            record(format!("水平桥架 {layers} 层且顶层距屋顶 {:.0} mm ≤ {:.0} mm", ceiling_gap, max_ceil),
+                stack.iter().flat_map(|&i| long_runs[i].refnos.iter().copied()).collect());
             for &idx in &stack {
                 for &r in &long_runs[idx].refnos {
                     push_ref(r);
@@ -1016,13 +1034,14 @@ fn evaluate_room_firezone(
                 .map(|w| aabb_min_distance(&vert_trays[i].aabb, &w.aabb) as f64)
                 .fold(f64::INFINITY, f64::min);
             if wall_dist <= wall_max + MEASURE_EPS_MM {
-                reasons.push(format!(
+                record(format!(
                     "垂直托盘 {} 高≥{:.0}mm 且距墙 {:.0} mm ≤ {:.0} mm",
                     vert_trays[i].refno.to_pdms_str(),
                     cfg.vert_min_height_mm,
                     wall_dist,
                     wall_max
-                ));
+                ),
+                vec![vert_trays[i].refno]);
                 push_ref(vert_trays[i].refno);
             }
         }
@@ -1047,20 +1066,72 @@ fn evaluate_room_firezone(
             }
         }
         if cluster.len() >= cfg.vert_min_count {
-            reasons.push(format!(
+            record(format!(
                 "垂直托盘高≥{:.0}mm、间距≤{:.0}mm 聚集 {} 个（≥{} 个）",
                 cfg.vert_min_height_mm,
                 cfg.vert_max_spacing_mm,
                 cluster.len(),
                 cfg.vert_min_count
-            ));
+            ),
+                cluster.iter().map(|&i| vert_trays[i].refno).collect());
             for &idx in &cluster {
                 push_ref(vert_trays[idx].refno);
             }
         }
     }
 
-    (!reasons.is_empty()).then_some((reasons, triggered_refnos))
+    (!triggered_refnos.is_empty()).then_some((evidence, triggered_refnos))
+}
+
+/// None means an unrestricted check. An empty selected set must never mean all rooms.
+#[derive(Default)]
+struct FireRoomScope {
+    rooms: BTreeSet<String>,
+    trays: usize,
+    missing: usize,
+    unavailable: bool,
+}
+
+impl FireRoomScope {
+    async fn resolve(
+        host: &dyn crate::host::RuleCheckHost,
+        entries: &[RoomItem],
+        selected: &[RefU64],
+        semantics: &RoomSemantics,
+        attrs: &dyn ElementAttributes,
+    ) -> Self {
+        let mut wanted: HashSet<_> = selected.iter().copied().collect();
+        let mut trays = BTreeSet::new();
+        let mut matched = HashSet::new();
+        for e in entries {
+            if !CABLE_TRAY_NOUNS.contains(&e.noun.as_str()) {
+                continue;
+            }
+            if wanted.contains(&e.refno) {
+                matched.insert(e.refno);
+                trays.insert(e.refno);
+            }
+            if let Some(bran) = tray_owner_bran(e.refno, attrs).filter(|r| wanted.contains(r)) {
+                matched.insert(bran);
+                trays.insert(e.refno);
+            }
+        }
+        wanted.retain(|r| !matched.contains(r) && attrs.noun_of(*r)
+            .is_none_or(|noun| noun == "BRAN" || CABLE_TRAY_NOUNS.contains(&noun.as_str())));
+        let mut result = Self { trays: trays.len(), missing: wanted.len(), ..Default::default() };
+        if !trays.is_empty() {
+            let keys: Vec<_> = trays.into_iter().collect();
+            match host.selected_room_ids(&keys, semantics, attrs).await {
+                Ok(rooms) => result.rooms = rooms,
+                Err(_) => result.unavailable = true,
+            }
+        }
+        result
+    }
+}
+
+fn fire_zone_rule(kind: AttrRuleKind) -> bool {
+    matches!(kind, AttrRuleKind::DiffusiveFireZone | AttrRuleKind::LocalizedFireZone)
 }
 
 // 核心评测入口（纯内存，单测与生产共用）
@@ -1081,10 +1152,11 @@ pub fn evaluate_attrs(
         attrs,
         config,
         MAX_VIOLATIONS_PER_RULE,
+        None,
     )
 }
 
-pub(crate) fn evaluate_attrs_limited(
+fn evaluate_attrs_limited(
     semantics: &RoomSemantics,
     entries: &[RoomItem],
     ids: Option<&[String]>,
@@ -1092,6 +1164,7 @@ pub(crate) fn evaluate_attrs_limited(
     attrs: &dyn ElementAttributes,
     config: &AttrRuleConfig,
     limit: usize,
+    fire_scope: Option<&FireRoomScope>,
 ) -> AttrRuleCheckResponse {
     let t0 = Instant::now();
     let scope_set: Option<HashSet<RefU64>> = scope_order.map(|s| s.iter().copied().collect());
@@ -1165,6 +1238,7 @@ pub(crate) fn evaluate_attrs_limited(
         let mut missing_reference = 0;
         let mut missing_input = 0;
         let mut violations: Vec<AttrViolationJson> = Vec::new();
+        let mut room_coverage = crate::coverage::Coverage::checked("room", 0);
         match rule.kind {
             AttrRuleKind::WalkwayClearance => {
                 let boxes: Vec<&RoomItem> = entries
@@ -1195,6 +1269,7 @@ pub(crate) fn evaluate_attrs_limited(
                             - wb.aabb.mins.z.max(cand.aabb.mins.z);
                         if ox > 1.0 && oy > 1.0 && oz > 1.0 {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: wb.refno.to_pdms_str(),
                                 source_noun: wb.noun.clone(),
                                 target_refno: Some(cand.refno.to_pdms_str()),
@@ -1220,6 +1295,7 @@ pub(crate) fn evaluate_attrs_limited(
                     let (width, _) = walkway_local_width_height_mm(wb, attrs);
                     if width + MEASURE_EPS_MM < config.walkway_min_width_mm {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1244,6 +1320,7 @@ pub(crate) fn evaluate_attrs_limited(
                     let (_, height) = walkway_local_width_height_mm(wb, attrs);
                     if height + MEASURE_EPS_MM < config.walkway_min_height_mm {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: wb.refno.to_pdms_str(),
                             source_noun: wb.noun.clone(),
                             target_refno: None,
@@ -1303,6 +1380,7 @@ pub(crate) fn evaluate_attrs_limited(
                         });
                         if is_short {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: item.refno.to_pdms_str(),
                                 source_noun: item.noun.clone(),
                                 target_refno: None,
@@ -1317,6 +1395,7 @@ pub(crate) fn evaluate_attrs_limited(
                     }
                     if has_socket_weld_marker(item.refno, attrs) {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1390,6 +1469,7 @@ pub(crate) fn evaluate_attrs_limited(
                         .any(|code| item_text.contains(&code.to_ascii_uppercase()));
                     if !allowed {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1436,6 +1516,7 @@ pub(crate) fn evaluate_attrs_limited(
                     let self_insu = effective_insulation_mm(bran, attrs);
                     if up_insu <= 0.0 && self_insu > 0.0 {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: Some(up_ref.to_pdms_str()),
@@ -1473,6 +1554,7 @@ pub(crate) fn evaluate_attrs_limited(
                         > config.itub_insulation_tol_mm
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1516,6 +1598,7 @@ pub(crate) fn evaluate_attrs_limited(
                     let trimmed = name.trim();
                     if let Some(reason) = check_naming_spec(trimmed, spec) {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: None,
@@ -1549,6 +1632,7 @@ pub(crate) fn evaluate_attrs_limited(
                             }
                         }
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: bran.to_pdms_str(),
                             source_noun: "BRAN".into(),
                             target_refno: None,
@@ -1612,6 +1696,7 @@ pub(crate) fn evaluate_attrs_limited(
                                 continue;
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: upper.refno.to_pdms_str(),
                                 source_noun: upper.noun.clone(),
                                 target_refno: Some(lower.refno.to_pdms_str()),
@@ -1671,6 +1756,7 @@ pub(crate) fn evaluate_attrs_limited(
                                 continue;
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: a.refno.to_pdms_str(),
                                 source_noun: a.noun.clone(),
                                 target_refno: Some(b.refno.to_pdms_str()),
@@ -1697,8 +1783,26 @@ pub(crate) fn evaluate_attrs_limited(
                 } else {
                     (&config.localized_fire, "yellow", "局部性火灾分区")
                 };
+                let mut outstanding = fire_scope.map(|s| s.rooms.clone());
+                if let Some(s) = fire_scope {
+                    room_coverage.selected_items = Some(s.trays);
+                    room_coverage.reason("missing_tray_geometry", s.missing);
+                    if s.unavailable {
+                        room_coverage.reason("room_membership_unavailable", 1);
+                    }
+                } else if scope_order.is_some() {
+                    // The pure entry point lacks an authoritative membership adapter.
+                    room_coverage.reason("room_membership_unavailable", 1);
+                } else if semantics.blocks.is_empty() {
+                    room_coverage.reason("room_semantics_empty", 1);
+                }
                 for block in &semantics.blocks {
-                    let Some(room_aabb) = block.aabb else {
+                    if scope_order.is_some() && !outstanding.as_mut()
+                        .is_some_and(|ids| ids.remove(&block.room.refno().to_string())) {
+                        continue;
+                    }
+                    let Some(room_aabb) = block.evaluation_bounds() else {
+                        block.record_gap(&mut room_coverage);
                         continue;
                     };
                     let room_trays: Vec<&RoomItem> = entries
@@ -1706,10 +1810,15 @@ pub(crate) fn evaluate_attrs_limited(
                         .filter(|e| {
                             CABLE_TRAY_NOUNS.contains(&e.noun.as_str())
                                 && e.aabb.intersects(&room_aabb)
-                                && selected(e)
                         })
                         .collect();
                     if room_trays.is_empty() {
+                        if fire_scope.is_some() {
+                            room_coverage.miss("missing_tray_geometry", 1);
+                            room_coverage.unchecked_rooms.push(block.room_num.clone());
+                        } else {
+                            room_coverage.not_applicable += 1;
+                        }
                         continue;
                     }
                     checked_items += 1;
@@ -1719,10 +1828,12 @@ pub(crate) fn evaluate_attrs_limited(
                             WALL_NOUNS.contains(&e.noun.as_str()) && e.aabb.intersects(&room_aabb)
                         })
                         .collect();
-                    if let Some((reasons, trig_refs)) =
+                    if let Some((evidence, trig_refs)) =
                         evaluate_room_firezone(&room_aabb, &room_trays, &room_walls, cfg)
                     {
+                        let reasons = evidence.iter().map(|item| item.condition.as_str()).collect::<Vec<_>>().join("；");
                         violations.push(AttrViolationJson {
+                            evidence,
                             source_refno: block.room.refno().to_pdms_str(),
                             source_noun: "ROOM".into(),
                             target_refno: None,
@@ -1731,9 +1842,13 @@ pub(crate) fn evaluate_attrs_limited(
                             threshold_mm: None,
                             highlight_color: Some(color),
                             highlight_refnos: trig_refs.iter().map(|r| r.to_pdms_str()).collect(),
-                            detail: format!("房间 {} 判定为{}：{}", block.room_num, label, reasons.join("；")),
+                            detail: format!("房间 {} 判定为{}：{}", block.room_num, label, reasons),
                         });
                     }
+                }
+                if let Some(missing) = outstanding {
+                    room_coverage.miss("room_not_found", missing.len());
+                    room_coverage.unchecked_rooms.extend(missing);
                 }
             }
             AttrRuleKind::CableTrayFirezoneTrainMatch => {
@@ -1749,7 +1864,7 @@ pub(crate) fn evaluate_attrs_limited(
                     })
                     .collect();
                 for block in &semantics.blocks {
-                    let Some(room_aabb) = block.aabb else {
+                    let Some(room_aabb) = block.evaluation_bounds() else {
                         continue;
                     };
                     for tray in entries.iter().filter(|e| {
@@ -1772,6 +1887,7 @@ pub(crate) fn evaluate_attrs_limited(
                         checked_items += 1;
                         if tray_train != *room_train {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: tray.refno.to_pdms_str(),
                                 source_noun: tray.noun.clone(),
                                 target_refno: Some(block.room.refno().to_pdms_str()),
@@ -1836,6 +1952,7 @@ pub(crate) fn evaluate_attrs_limited(
                                 tags.push("【方向不一致】".into());
                             }
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: a.refno.to_pdms_str(),
                                 source_noun: a.noun.clone(),
                                 target_refno: Some(b.refno.to_pdms_str()),
@@ -1956,6 +2073,7 @@ pub(crate) fn evaluate_attrs_limited(
                             continue;
                         }
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(cand.refno.to_pdms_str()),
@@ -2090,6 +2208,7 @@ pub(crate) fn evaluate_attrs_limited(
                         && dist + MEASURE_EPS_MM < 200.0
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2204,6 +2323,7 @@ pub(crate) fn evaluate_attrs_limited(
                         let mut hl = vec![stru_ref.to_pdms_str()];
                         hl.extend(boxes.iter().map(|b| b.refno.to_pdms_str()));
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: stru_ref.to_pdms_str(),
                             source_noun: "STRU".into(),
                             target_refno: Some(worst_box_ref.to_pdms_str()),
@@ -2304,6 +2424,7 @@ pub(crate) fn evaluate_attrs_limited(
                         && dist + MEASURE_EPS_MM < threshold
                     {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: item.refno.to_pdms_str(),
                             source_noun: item.noun.clone(),
                             target_refno: Some(tgt_ref.to_pdms_str()),
@@ -2388,6 +2509,7 @@ pub(crate) fn evaluate_attrs_limited(
                             && h + MEASURE_EPS_MM < 2000.0
                         {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: Some(floor_ref.to_pdms_str()),
@@ -2418,6 +2540,7 @@ pub(crate) fn evaluate_attrs_limited(
                         });
                         if !has_mesh {
                             violations.push(AttrViolationJson {
+                                evidence: Vec::new(),
                                 source_refno: open.refno.to_pdms_str(),
                                 source_noun: open.noun.clone(),
                                 target_refno: None,
@@ -2465,6 +2588,7 @@ pub(crate) fn evaluate_attrs_limited(
                     });
                     if !supported {
                         violations.push(AttrViolationJson {
+                            evidence: Vec::new(),
                             source_refno: valve.refno.to_pdms_str(),
                             source_noun: valve.noun.clone(),
                             target_refno: None,
@@ -2494,11 +2618,15 @@ pub(crate) fn evaluate_attrs_limited(
         let mut coverage = crate::coverage::Coverage::checked(unit, checked_items);
         coverage.miss("missing_reference", missing_reference);
         coverage.miss("missing_rule_input", missing_input);
-        if matches!(rule.id, "elec-042" | "elec-043" | "elec-044") {
+        if fire_zone_rule(rule.kind) {
+            room_coverage.checked = checked_items;
+            room_coverage.applicable += checked_items;
+            coverage = room_coverage;
+        } else if rule.kind == AttrRuleKind::CableTrayFirezoneTrainMatch {
             if semantics.blocks.is_empty() { coverage.reason("room_semantics_empty", 1); }
-            let missing = semantics.blocks.iter().filter(|block| block.aabb.is_none()).count();
-            if unit == "room" { coverage.miss("missing_room_bounds", missing); }
-            else { coverage.reason("missing_room_bounds", missing); }
+            for block in semantics.blocks.iter().filter(|b| b.evaluation_bounds().is_none()) {
+                block.record_gap(&mut coverage);
+            }
         }
         coverage.miss("missing_support_geometry", missing_pairs);
         let mut assessment = crate::coverage::Assessment::new(coverage, rule.requirement, violation_total, violations.len());
@@ -2584,6 +2712,7 @@ pub(crate) async fn run_with_host_limited(
         };
         (entries, state_label, ready)
     };
+    let mut opening_gaps = Default::default();
     if !ready {
         extra_warnings.push(format!("空间树未就绪（{tree_state}），属性规则结果为空"));
     } else {
@@ -2594,16 +2723,23 @@ pub(crate) async fn run_with_host_limited(
         if needs_neg_openings {
             let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
             let neg_openings = super::load_negative_openings_with_host(host, Arc::clone(&attrs)).await;
-            for (refno, noun, aabb) in neg_openings.iter() {
+            opening_gaps = neg_openings.gaps;
+            for (refno, noun, aabb) in neg_openings.entries.iter() {
                 if !existing.contains(refno) {
                     entries.push(RoomItem { refno: *refno, noun: noun.clone(), aabb: *aabb, });
                 }
             }
         }
     }
+    let fire_scope = match scope.as_deref() {
+        Some(selected) if select_attr_rules(ids.as_deref()).0.iter().any(|r| fire_zone_rule(r.kind)) => {
+            Some(FireRoomScope::resolve(host, &entries, selected, &semantics, attrs.as_ref()).await)
+        }
+        _ => None,
+    };
     let config = AttrRuleConfig::default();
     let mut response = tokio::task::spawn_blocking(move || {
-        evaluate_attrs_limited(&semantics, &entries, ids.as_deref(), scope.as_deref(), attrs.as_ref(), &config, limit)
+        evaluate_attrs_limited(&semantics, &entries, ids.as_deref(), scope.as_deref(), attrs.as_ref(), &config, limit, fire_scope.as_ref())
     })
     .await
     .unwrap_or_else(|join| AttrRuleCheckResponse {
@@ -2615,6 +2751,10 @@ pub(crate) async fn run_with_host_limited(
     });
     response.tree_state = tree_state;
     for row in &mut response.results {
+        if ATTR_RULES.iter().any(|r| r.id == row.id && rule_needs_negative_openings(r.kind)) {
+            row.assessment.mark_opening_gaps(&opening_gaps, row.violation_total);
+            row.checked_items = row.assessment.coverage.checked;
+        }
         if row.assessment.verdict == crate::coverage::Verdict::ManualRequired {
             continue;
         }
@@ -2766,6 +2906,66 @@ mod tests {
         assert_eq!(res.results[0].violation_total, 1); // 026: item 1 缺少 '-'
         assert_eq!(res.results[1].violation_total, 1); // 035: LV(2) 在 MV(1) 上方
         assert_eq!(res.results[2].violation_total, 1); // 036: A(1) 与 B(2) 同架互斥，S2(A+I+PAMS1) 通过
+    }
+
+    #[tokio::test]
+    async fn local_fire_checks_expand_to_all_members_of_selected_rooms_only() {
+        use crate::host::test_support::InMemoryRuleCheckHost;
+        use crate::coverage::Verdict;
+        let mut sem = RoomSemantics::default();
+        let mut entries = Vec::new();
+        for i in 0..3 {
+            let x = i as f32 * 10000.;
+            let mut room = single_room(&format!("R{i}"), 100+i, [x, 0., 0.], [x+6000., 4000., 3500.]);
+            sem.blocks.append(&mut room.blocks);
+            for j in 0..4 {
+                let z = 1000. + 400. * j as f32;
+                entries.push(item(1+i*4+j, "CTRAY", [x+500.,500.,z], [x+4000.,850.,z+100.]));
+            }
+        }
+        let mut attrs = stub();
+        attrs.brans.insert(RefU64(1), RefU64(99));
+        let mut host = InMemoryRuleCheckHost::default();
+        host.element_rooms.insert(RefU64(1), BTreeSet::from(["R0".into(), "R1".into()]));
+        let ids = ["elec-042".into(), "elec-043".into()];
+        let selected = [RefU64(99), RefU64(1), RefU64(1)];
+        let scope = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        let run = |sem: &RoomSemantics, scope: &FireRoomScope| {
+            evaluate_attrs_limited(sem, &entries, Some(&ids), Some(&selected), &attrs,
+                &AttrRuleConfig::default(), 500, Some(scope))
+        };
+        let all = evaluate_attrs(&sem, &entries, Some(&ids), None, &attrs, &AttrRuleConfig::default());
+        for (local, global) in run(&sem, &scope).results.iter().zip(all.results) {
+            assert_eq!(global.violation_total, 3);
+            let first = &local.violations[0];
+            assert!(!first.evidence.is_empty());
+            assert!(first.evidence.iter().all(|fact| first.detail.contains(&fact.condition)
+                && !fact.refnos.is_empty() && fact.refnos.iter().all(|id| first.highlight_refnos.contains(id))));
+            let rows = crate::store::normalize_attr_results("proof", std::slice::from_ref(local), &mut 0);
+            assert_eq!(rows[0].evidence.as_ref(), Some(&first.evidence));
+            assert_eq!((local.checked_items, local.violation_total), (2, 2));
+            assert_eq!(local.assessment.coverage.selected_items, Some(1));
+            assert_eq!(local.violations[0].highlight_refnos, global.violations[0].highlight_refnos);
+            assert_eq!(local.violations[1].room_num.as_deref(), Some("R1"));
+        }
+        sem.blocks[1].missing_panels = 1;
+        let mixed = run(&sem, &scope);
+        let row = &mixed.results[0];
+        assert_eq!((row.checked_items, row.violation_total, row.assessment.coverage.unchecked), (1, 1, 1));
+        assert_eq!(row.assessment.coverage.unchecked_rooms, ["R1"]);
+        assert_eq!(row.assessment.verdict, Verdict::Violated);
+        sem.blocks[1].missing_panels = 0;
+        let restored = run(&sem, &scope);
+        assert!(restored.results.iter().all(|r| r.violation_total == 2
+            && !r.assessment.coverage.incomplete()));
+        host.element_rooms.clear();
+        let empty = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        assert_eq!(run(&sem, &empty).results[0].assessment.verdict, Verdict::NotApplicable);
+        host.element_rooms.insert(RefU64(1), BTreeSet::from(["unknown".into()]));
+        let failed = FireRoomScope::resolve(&host, &entries, &selected, &sem, &attrs).await;
+        let missing = run(&sem, &failed);
+        assert_eq!(missing.results[0].assessment.verdict, Verdict::Uncheckable);
+        assert_eq!(missing.results[0].assessment.coverage.reasons["room_membership_unavailable"], 1);
     }
 
     #[test]

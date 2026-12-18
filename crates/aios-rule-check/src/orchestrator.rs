@@ -732,6 +732,7 @@ fn summarize_pass(
     formal: bool,
 ) -> CheckRunSummary {
     let mut summary = summarize_findings(findings, rows.len(), reasons);
+    summary.geometry_coverage_version = crate::store::GEOMETRY_COVERAGE_VERSION;
     summary.verdict = overall(&rows, !summary.degraded_reasons.is_empty());
     summary.details_complete = !rows.is_empty()
         && rows.iter().all(|r| !r.truncated)
@@ -1032,6 +1033,12 @@ async fn finalize_and_persist_findings(
         && record.scope.is_none()
         && record.attr_refnos.is_none()
         && record.bran_refno.is_none();
+    if let Some(stats) = record.delta_stats.as_mut() {
+        stats.verify_comparison(&summary);
+        if !stats.comparable {
+            record.warnings.push("基线不可用或本次覆盖不完整，增量变化不可比较".into());
+        }
+    }
     let persistence_started = Instant::now();
     let write = async {
         anyhow::ensure!(summary.details_complete, "明细数量不完整，拒绝发布");
@@ -1059,7 +1066,7 @@ async fn finalize_and_persist_findings(
         return;
     }
 
-    let final_status = if degraded_reasons.is_empty() {
+    let final_status = if summary.coverage_complete() {
         CheckRunStatus::Completed
     } else {
         CheckRunStatus::Degraded
@@ -1070,7 +1077,7 @@ async fn finalize_and_persist_findings(
     record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     match store.update_run_if_active(&record).await {
         Ok(true) => {
-            if record.status == CheckRunStatus::Completed && record.durable && record.summary.automatic_scope && !record.watermarks.is_empty()
+            if record.reusable_coverage() && record.summary.automatic_scope && !record.watermarks.is_empty()
                 && crate::readiness::snapshot_dbnum_watermarks().await.is_ok_and(|w| record.matches_watermarks(&w))
                 && store.get_active_rule_pack(&record.project).await.is_ok_and(|pack| record.rule_pack_revision == pack.revision && record.rule_pack_checksum.as_deref() == Some(pack.checksum.as_str()))
             {
@@ -1213,6 +1220,7 @@ async fn execute_delta_run_task(
     }
 
     let mut stats = DeltaRunStats {
+        comparable: false,
         baseline_run_id: record.parent_run_id.clone(),
         changed_count: delta_plan.changed_refnos.len(),
         seed_count: 0,
@@ -1277,6 +1285,10 @@ async fn execute_delta_run_task(
                 }
                 if !snapshot.ready {
                     fallback_reason = Some("spatial_tree_not_ready".to_string());
+                } else if !snapshot.opening_gaps.is_empty() {
+                    // Do not treat missing geometry as a resolved finding or reuse a local cone.
+                    reusable_spatial_snapshot = Some((snapshot, memo_attrs));
+                    fallback_reason = Some("opening_coverage_incomplete".to_string());
                 } else if snapshot.tube_read_failed {
                     fallback_reason = Some("tube_index_read_failed".to_string());
                 } else {

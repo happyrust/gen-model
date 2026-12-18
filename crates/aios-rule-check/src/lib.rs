@@ -441,7 +441,7 @@ fn evaluate_raw(
 
 const NEGATIVE_OPENING_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
 
-pub(crate) fn rules_need_negative_openings(rules: &[&'static RuleSpec]) -> bool {
+pub(crate) fn rules_need_negative_openings(rules: &[&RuleSpec]) -> bool {
     let contains_neg = |nouns: &[&str]| nouns.iter().any(|n| NEGATIVE_OPENING_NOUNS.contains(n));
     rules.iter().any(|rule| {
         contains_neg(rule.source.nouns)
@@ -890,12 +890,16 @@ impl ElementAttributes for MemoizedElementAttributes {
     }
 
     fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        self.try_children_of(parent).unwrap_or_default()
+    }
+
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
         if let Some(hit) = self.children.get(&parent) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
-        let val = self.inner.children_of(parent);
+        let val = self.inner.try_children_of(parent)?;
         self.children.insert(parent, val.clone());
-        val
+        Ok(val)
     }
 
     fn resolve_ispe_mm(&self, ispe: RefU64, temp_c: Option<f64>, bore_mm: Option<f64>) -> Option<f32> {
@@ -1583,12 +1587,24 @@ pub struct RunOptions {
     pub source_filter: Option<Arc<HashSet<RefU64>>>,
 }
 
+#[derive(Default)]
+struct OpeningSnapshot {
+    entries: Arc<Vec<(RefU64, String, Aabb)>>,
+    gaps: std::collections::BTreeMap<&'static str, usize>,
+}
+
+impl OpeningSnapshot {
+    fn failed(reason: &'static str) -> Self {
+        Self { gaps: [(reason, 1)].into(), ..Default::default() }
+    }
+}
+
 /// 采集墙/板构件名下的负几何孔洞（`NBOX` / `NCYL` / `NXTR`，#428）。
 /// `GLOBAL_AABB_TREE` 只收录正实体构件，孔洞类规则通过本入口补齐负几何的世界包围盒。
-pub(crate) async fn load_negative_openings_with_host(
+async fn load_negative_openings_with_host(
     host: &dyn crate::host::RuleCheckHost,
     attrs: Arc<dyn ElementAttributes>,
-) -> Arc<Vec<(RefU64, String, Aabb)>> {
+) -> OpeningSnapshot {
     const HOST_NOUNS: &[&str] = &[
         "FLOOR", "CFLOOR", "WALL", "GWALL", "CWALL", "STWALL", "PANE", "PFIT", "FIXING", "FITT",
         "SBFI",
@@ -1597,7 +1613,7 @@ pub(crate) async fn load_negative_openings_with_host(
         let tree = GLOBAL_AABB_TREE.read().await;
         let (_state_label, ready) = host.spatial_tree_state();
         if !ready {
-            return Arc::new(Vec::new());
+            return OpeningSnapshot::failed("tree_not_ready");
         }
         let probe = Aabb::new(
             Point::new(-WORLD_EXTENT, -WORLD_EXTENT, -WORLD_EXTENT),
@@ -1609,7 +1625,7 @@ pub(crate) async fn load_negative_openings_with_host(
             .collect()
     };
     if hosts.is_empty() {
-        return Arc::new(Vec::new());
+        return OpeningSnapshot::default();
     }
     hosts.sort_unstable_by_key(|(r, _)| *r);
     let epoch = attrs.lineage_epoch();
@@ -1634,70 +1650,16 @@ pub(crate) async fn load_negative_openings_with_host(
         if let Ok(guard) = lock.read()
             && let Some((_, _, cached)) = guard.iter().find(|(e, hh, _)| *e == epoch && *hh == h)
         {
-            return Arc::clone(cached);
+            return OpeningSnapshot { entries: Arc::clone(cached), ..Default::default() };
         }
     }
 
-    let attrs_collect = Arc::clone(&attrs);
-    let collected = tokio::task::spawn_blocking(move || -> Option<(Vec<(RefU64, String, Aabb)>, u32)> {
-        const NEG_NOUNS: &[&str] = &["NBOX", "NCYL", "NXTR"];
-        const SUB_CONTAINERS: &[&str] = &["SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR",];
-        let mut neg_targets: Vec<(RefU64, String, Aabb)> = Vec::new();
-        let mut seen: HashSet<RefU64> = HashSet::new();
-        for (host, host_aabb) in hosts {
-            for (child_ref, child_noun) in attrs_collect.children_of(host) {
-                if NEG_NOUNS.contains(&child_noun.as_str()) {
-                    if seen.insert(child_ref) {
-                        neg_targets.push((child_ref, child_noun, host_aabb));
-                    }
-                } else if SUB_CONTAINERS.contains(&child_noun.as_str()) {
-                    for (sub_ref, sub_noun) in attrs_collect.children_of(child_ref) {
-                        if NEG_NOUNS.contains(&sub_noun.as_str()) && seen.insert(sub_ref) {
-                            neg_targets.push((sub_ref, sub_noun, host_aabb));
-                        }
-                    }
-                }
-            }
-        }
-        let first_dbnum = neg_targets
-            .iter()
-            .find_map(|(r, _, _)| attrs_collect.dbnum_of(*r))?;
-        Some((neg_targets, first_dbnum))
-    })
-    .await.ok().flatten();
-
-    let Some((neg_targets, first_dbnum)) = collected else {
-        return Arc::new(Vec::new());
-    };
-    let Ok(set) = host.build_db_set(first_dbnum).await else {
-        return Arc::new(Vec::new());
-    };
-
-    let computed = tokio::task::spawn_blocking(move || -> Option<Vec<(RefU64, String, Aabb)>> {
-        let mut out = Vec::with_capacity(neg_targets.len());
-        for (refno, noun, host_aabb) in neg_targets {
-            let r = e3d_io::refno::RefNo::new(refno.get_0(), refno.get_1());
-            let el = set.element(r);
-            let Some((lmin, lmax)) = negative_local_bounds(&el, &noun) else {
-                continue;
-            };
-            let Ok(world) = e3d_model::transform::world_matrix(&el) else {
-                continue;
-            };
-            if let Some(raw_aabb) = transform_local_bounds(&world, lmin, lmax)
-                && let Some(clipped) = clip_negative_to_host(&raw_aabb, &host_aabb)
-            {
-                out.push((refno, noun, clipped));
-            }
-        }
-        Some(out)
-    })
-    .await.ok().flatten();
-
-    let Some(computed) = computed else {
-        return Arc::new(Vec::new());
-    };
-    let arc = Arc::new(computed);
+    let result = resolve_openings(host, attrs, hosts).await;
+    // Never publish a failed or partial enumeration as a clean empty cache hit.
+    if !result.gaps.is_empty() {
+        return result;
+    }
+    let arc = &result.entries;
     if let Some(h) = hosts_hash {
         let lock = NEG_MEMO.get_or_init(|| std::sync::RwLock::new(Vec::new()));
         if let Ok(mut guard) = lock.write() {
@@ -1705,74 +1667,141 @@ pub(crate) async fn load_negative_openings_with_host(
             if guard.len() >= 4 {
                 guard.remove(0);
             }
-            guard.push((epoch, h, Arc::clone(&arc)));
+            guard.push((epoch, h, Arc::clone(arc)));
         }
     }
-    arc
+    result
 }
 
-fn negative_local_bounds(el: &e3d_io::db_element::DbElement, noun: &str) -> Option<([f64; 3], [f64; 3])> {
-    // 排除建筑级大尺度布尔挖空（如直径 33m 的安全壳环形楼板掏空 NCYL），并对超长冲孔高度做有限截断后再与宿主相交裁剪。
-    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
-    const MAX_CYL_DIAM_MM: f64 = 6000.0;
-    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
-    match noun {
-        "NBOX" => {
-            let x = el.get_double("XLEN").ok().flatten()?;
-            let y = el.get_double("YLEN").ok().flatten()?;
-            let z = el.get_double("ZLEN").ok().flatten()?;
-            if !(x > 0.0 && y > 0.0 && z > 0.0 && x.min(y).min(z) <= MAX_OPENING_SPAN_MM)
-                || (x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM)
-            {
-                return None;
-            }
-            let xc = x.min(MAX_PUNCH_DEPTH_MM);
-            let yc = y.min(MAX_PUNCH_DEPTH_MM);
-            let zc = z.min(MAX_PUNCH_DEPTH_MM);
-            Some(([-0.5 * xc, -0.5 * yc, -0.5 * zc], [0.5 * xc, 0.5 * yc, 0.5 * zc]))
-        }
-        "NCYL" => {
-            let d = el.get_double("DIAM").ok().flatten()?;
-            let h = el.get_double("HEIG").ok().flatten()?.abs();
-            if !(d > 0.0 && d <= MAX_CYL_DIAM_MM && h > 0.0) {
-                return None;
-            }
-            let hc = h.min(MAX_PUNCH_DEPTH_MM);
-            Some(([-0.5 * d, -0.5 * d, -0.5 * hc], [0.5 * d, 0.5 * d, 0.5 * hc]))
-        }
-        "NXTR" => {
-            let h = el.get_double("HEIG").ok().flatten()?;
-            if h.abs() <= 0.0 {
-                return None;
-            }
-            let mut min_x = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            if let Ok(loops) = el.members() {
-                for lp in loops {
-                    if let Ok(verts) = lp.members() {
-                        for vert in verts {
-                            if let Ok(Some([vx, vy, _])) = vert.get_position("POS") {
-                                min_x = min_x.min(vx);
-                                max_x = max_x.max(vx);
-                                min_y = min_y.min(vy);
-                                max_y = max_y.max(vy);
-                            }
+type OpeningTarget = (RefU64, String, Aabb);
+
+async fn resolve_openings(
+    host: &dyn crate::host::RuleCheckHost,
+    attrs: Arc<dyn ElementAttributes>,
+    hosts: Vec<(RefU64, Aabb)>,
+) -> OpeningSnapshot {
+    let collected = tokio::task::spawn_blocking(move || {
+        const SUB_CONTAINERS: &[&str] = &["SBFI", "CMPF", "TMPL", "PFIT", "FIXING", "FITT", "FLOOR", "CFLOOR"];
+        let mut result = OpeningSnapshot::default();
+        let mut groups = std::collections::BTreeMap::<u32, Vec<OpeningTarget>>::new();
+        let mut seen = HashSet::new();
+        for (parent, bounds) in hosts {
+            let mut pending = vec![parent];
+            while let Some(node) = pending.pop() {
+                let Ok(children) = attrs.try_children_of(node) else {
+                    *result.gaps.entry("opening_children_failed").or_default() += 1;
+                    continue;
+                };
+                for (id, noun) in children {
+                    if node == parent && id != node && SUB_CONTAINERS.contains(&noun.as_str()) {
+                        pending.push(id);
+                    } else if NEGATIVE_OPENING_NOUNS.contains(&noun.as_str()) && seen.insert(id) {
+                        if let Some(dbnum) = attrs.dbnum_of(id) {
+                            groups.entry(dbnum).or_default().push((id, noun, bounds));
+                        } else {
+                            *result.gaps.entry("opening_db_unavailable").or_default() += 1;
                         }
                     }
                 }
             }
-            let hc = h.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
-            (min_x.is_finite()
-                && max_x > min_x
-                && max_y > min_y
-                && (max_x - min_x) <= MAX_OPENING_SPAN_MM
-                && (max_y - min_y) <= MAX_OPENING_SPAN_MM)
-                .then_some(([min_x, min_y, 0.0f64.min(hc)], [max_x, max_y, 0.0f64.max(hc)]))
         }
-        _ => None,
+        (result, groups)
+    }).await;
+    let Ok((mut result, groups)) = collected else {
+        return OpeningSnapshot::failed("opening_load_failed");
+    };
+    let mut entries = Vec::new();
+    for (dbnum, targets) in groups {
+        let count = targets.len();
+        let Ok(set) = host.build_db_set(dbnum).await else {
+            *result.gaps.entry("opening_db_unavailable").or_default() += count;
+            continue;
+        };
+        let computed = tokio::task::spawn_blocking(move || {
+            let mut items = Vec::new();
+            let mut errors = Vec::new();
+            for (id, noun, bounds) in targets {
+                let el = set.element(e3d_io::refno::RefNo::new(id.get_0(), id.get_1()));
+                let (lo, hi) = match negative_local_bounds(&el, &noun) {
+                    Ok(Some(bounds)) => bounds,
+                    Ok(None) => continue, // deliberately excluded large structural cut-out
+                    Err(()) => {
+                        errors.push("opening_geometry_failed");
+                        continue;
+                    }
+                };
+                let Some(raw) = e3d_model::transform::world_matrix(&el).ok()
+                    .and_then(|world| transform_local_bounds(&world, lo, hi)) else {
+                    errors.push("opening_transform_failed");
+                    continue;
+                };
+                if let Some(clipped) = clip_negative_to_host(&raw, &bounds) {
+                    items.push((id, noun, clipped));
+                }
+            }
+            (items, errors)
+        }).await;
+        match computed {
+            Ok((items, errors)) => {
+                entries.extend(items);
+                for reason in errors {
+                    *result.gaps.entry(reason).or_default() += 1;
+                }
+            }
+            Err(_) => *result.gaps.entry("opening_load_failed").or_default() += count,
+        }
     }
+    result.entries = Arc::new(entries);
+    result
+}
+
+type LocalBounds = ([f64; 3], [f64; 3]);
+
+// Ok(None) is reserved for known, intentional size exclusions.
+fn negative_local_bounds(el: &e3d_io::db_element::DbElement, noun: &str) -> Result<Option<LocalBounds>, ()> {
+    const MAX_OPENING_SPAN_MM: f64 = 8000.0;
+    const MAX_CYL_DIAM_MM: f64 = 6000.0;
+    const MAX_PUNCH_DEPTH_MM: f64 = 20000.0;
+    let dimension = |key: &str| {
+        el.get_double(key).map_err(|_| ())?.filter(|v| v.is_finite()).ok_or(())
+    };
+    let bounds = match noun {
+        "NBOX" => {
+            let (x, y, z) = (dimension("XLEN")?, dimension("YLEN")?, dimension("ZLEN")?);
+            if x <= 0. || y <= 0. || z <= 0. { return Err(()); }
+            if x > MAX_OPENING_SPAN_MM && y > MAX_OPENING_SPAN_MM { return Ok(None); }
+            let half = [x, y, z].map(|v| v.min(MAX_PUNCH_DEPTH_MM) * 0.5);
+            (half.map(|v| -v), half)
+        }
+        "NCYL" => {
+            let (d, h) = (dimension("DIAM")?, dimension("HEIG")?.abs());
+            if d <= 0. || h <= 0. { return Err(()); }
+            if d > MAX_CYL_DIAM_MM { return Ok(None); }
+            let half = [d * 0.5, d * 0.5, h.min(MAX_PUNCH_DEPTH_MM) * 0.5];
+            (half.map(|v| -v), half)
+        }
+        "NXTR" => {
+            let h = dimension("HEIG")?.clamp(-MAX_PUNCH_DEPTH_MM, MAX_PUNCH_DEPTH_MM);
+            if h == 0. { return Err(()); }
+            let (mut x0, mut x1) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut y0, mut y1) = (f64::INFINITY, f64::NEG_INFINITY);
+            for lp in el.members().map_err(|_| ())? {
+                for vert in lp.members().map_err(|_| ())? {
+                    let [x, y, _] = vert.get_position("POS").map_err(|_| ())?.ok_or(())?;
+                    if !x.is_finite() || !y.is_finite() { return Err(()); }
+                    x0 = x0.min(x);
+                    x1 = x1.max(x);
+                    y0 = y0.min(y);
+                    y1 = y1.max(y);
+                }
+            }
+            if x1 <= x0 || y1 <= y0 { return Err(()); }
+            if x1 - x0 > MAX_OPENING_SPAN_MM || y1 - y0 > MAX_OPENING_SPAN_MM { return Ok(None); }
+            ([x0, y0, 0.0f64.min(h)], [x1, y1, 0.0f64.max(h)])
+        }
+        _ => return Err(()),
+    };
+    Ok(Some(bounds))
 }
 
 fn clip_negative_to_host(neg: &Aabb, host: &Aabb) -> Option<Aabb> {
@@ -1788,7 +1817,7 @@ fn transform_local_bounds(world: &glam::DMat4, lmin: [f64; 3], lmax: [f64; 3]) -
         for &y in &[lmin[1], lmax[1]] {
             for &z in &[lmin[2], lmax[2]] {
                 let p = world.transform_point3(glam::DVec3::new(x, y, z));
-                if !p.is_finite() {
+                if !p.is_finite() || !p.as_vec3().is_finite() {
                     return None;
                 }
                 mins[0] = mins[0].min(p.x as f32);
@@ -1812,6 +1841,7 @@ pub(crate) struct SpatialSnapshot {
     pub ready: bool,
     pub warnings: Vec<String>,
     pub tube_read_failed: bool,
+    pub opening_gaps: std::collections::BTreeMap<&'static str, usize>,
 }
 
 /// 读取一次完整的空间快照（`GLOBAL_AABB_TREE` + 负几何孔洞 + 隐式管身并集盒 + 设备并集盒）。
@@ -1822,6 +1852,7 @@ pub(crate) async fn load_spatial_snapshot_with_host(
     load_all_nouns: bool,
 ) -> Arc<SpatialSnapshot> {
     let mut warnings = Vec::new();
+    let mut opening_gaps = Default::default();
     let wanted_nouns = if load_all_nouns { None } else { all_nouns(rules) };
     let (mut entries, tree_state, ready) = {
         let tree = GLOBAL_AABB_TREE.read().await;
@@ -1838,7 +1869,8 @@ pub(crate) async fn load_spatial_snapshot_with_host(
     } else if rules_need_negative_openings(rules) {
         let existing: HashSet<RefU64> = entries.iter().map(|e| e.refno).collect();
         let neg_openings = load_negative_openings_with_host(host, Arc::clone(&attrs)).await;
-        for (refno, noun, aabb) in neg_openings.iter() {
+        opening_gaps = neg_openings.gaps;
+        for (refno, noun, aabb) in neg_openings.entries.iter() {
             if !existing.contains(refno)
                 && wanted_nouns.as_ref().is_none_or(|set| set.contains(noun))
             {
@@ -1883,7 +1915,7 @@ pub(crate) async fn load_spatial_snapshot_with_host(
         (entries, HashMap::new())
     };
 
-    Arc::new(SpatialSnapshot { entries, tubes, equipment, tree_state, ready, warnings, tube_read_failed, })
+    Arc::new(SpatialSnapshot { entries, tubes, equipment, tree_state, ready, warnings, tube_read_failed, opening_gaps })
 }
 
 /// 全量跑规则。`ids` 为 None/空时跑全部内置规则；未知 id 进 `warnings`。
@@ -1934,6 +1966,7 @@ pub(crate) async fn run_with_snapshot_with_host(
     let tree_state = snapshot.tree_state.clone();
     let ready = snapshot.ready;
     let tube_failed = snapshot.tube_read_failed;
+    let opening_gaps = snapshot.opening_gaps.clone();
 
     // 评测里 same-BRAN 排除会走 attrs 同步读库，挪到阻塞线程，不占 worker。
     let tag_attrs = Arc::clone(&attrs);
@@ -1992,11 +2025,15 @@ pub(crate) async fn run_with_snapshot_with_host(
         .map(|raw| {
             let fallback = precise::ExactMap::new();
             let map = if precise_mode { Some(exact.as_ref().unwrap_or(&fallback)) } else { None };
+            let needs_openings = rules_need_negative_openings(&[&raw.rule]);
             let needs_tube = raw.rule.source.include_tube_union
                 || matches!(raw.rule.target, TargetSpec::Set(spec) if spec.include_tube_union)
                 || matches!(raw.rule.target, TargetSpec::AnyOther | TargetSpec::AnyOtherExcept(_));
             let mut row = finalize_with_limit(raw, map, if options.keep_all_findings { usize::MAX } else { MAX_VIOLATIONS_PER_RULE });
             if !ready { row.assessment.unavailable("tree_not_ready", row.violation_total); }
+            if needs_openings {
+                row.assessment.mark_opening_gaps(&opening_gaps, row.violation_total);
+            }
             if tube_failed && needs_tube {
                 row.assessment.unavailable("tube_read_failed", row.violation_total);
             }

@@ -126,9 +126,14 @@ impl From<WitnessJson> for StoredWitnessJson {
     }
 }
 
+pub const GEOMETRY_COVERAGE_VERSION: u32 = 1;
+
 /// CheckRun 汇总统计（随主记录一起持久化，避免列表页扫 `rule_check_findings`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRunSummary {
+    /// Missing on runs produced before panel and opening failures were tracked.
+    #[serde(default)]
+    pub geometry_coverage_version: u32,
     #[serde(default)]
     pub verdict: crate::coverage::Verdict,
     #[serde(default)]
@@ -161,6 +166,8 @@ pub struct CheckRunSummary {
 /// 增量规则校验统计（#513 M3-2：`POST /api/v1/rule-check/run-delta`）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeltaRunStats {
+    #[serde(default)]
+    pub comparable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline_run_id: Option<String>,
     pub changed_count: usize,
@@ -228,6 +235,8 @@ pub struct CheckRunRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckRunFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Vec<crate::attr_rules::FireZoneEvidence>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_surface_mm: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub highlight_color: Option<String>,
@@ -277,7 +286,42 @@ fn violation_kind() -> String {
     "violation".into()
 }
 
+impl CheckRunSummary {
+    pub fn current_geometry_coverage(&self) -> bool {
+        self.geometry_coverage_version == GEOMETRY_COVERAGE_VERSION
+    }
+
+    pub fn coverage_complete(&self) -> bool {
+        self.current_geometry_coverage()
+            && self.rules_run == self.rule_results.len()
+            && !self.rule_results.is_empty()
+            && self.pending_count == 0
+            && self.degraded_reasons.is_empty()
+            && self.rule_results.iter().all(|row| {
+                !row.truncated && !row.assessment.coverage.incomplete()
+                    && !matches!(row.assessment.verdict,
+                        crate::coverage::Verdict::Partial | crate::coverage::Verdict::Uncheckable)
+            })
+    }
+}
+
+impl DeltaRunStats {
+    pub(crate) fn verify_comparison(&mut self, summary: &CheckRunSummary) {
+        self.comparable = self.baseline_run_id.is_some() && summary.coverage_complete();
+        if !self.comparable {
+            self.added = 0;
+            self.unchanged = 0;
+            self.resolved = 0;
+        }
+    }
+}
+
 impl CheckRunRecord {
+    pub fn reusable_coverage(&self) -> bool {
+        self.durable && self.status == CheckRunStatus::Completed
+            && self.summary.details_complete && self.summary.coverage_complete()
+    }
+
     pub fn belongs_to(&self, project: &str, mdb: &str, namespace: &str) -> bool {
         self.project == project && self.mdb == mdb && self.namespace == namespace
     }
@@ -525,6 +569,7 @@ pub fn normalize_spatial_results(run_id: &str, results: &[RuleResultJson], next_
                 v.accuracy
             );
             out.push(CheckRunFinding {
+                evidence: None,
                 exact_surface_mm: v.exact_surface_mm, highlight_color: None, copy_named: v.copy_named, margin_mm: Some(f64::from(v.margin_mm)),
                 kind: violation_kind(),
                 effective_requirement: rule.assessment.effective_requirement.clone(),
@@ -555,6 +600,7 @@ pub fn normalize_spatial_results(run_id: &str, results: &[RuleResultJson], next_
                 update_len_str(&mut h, value);
             }
             out.push(CheckRunFinding {
+                evidence: None,
                 exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
                 kind: "pending_review".into(),
                 effective_requirement: rule.assessment.effective_requirement.clone(),
@@ -604,6 +650,7 @@ pub fn normalize_bran_results(
             let seq = *next_seq;
             *next_seq += 1;
             out.push(CheckRunFinding {
+                evidence: None,
                 exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: Some(f64::from(v.margin_mm)),
                 kind: violation_kind(),
                 effective_requirement: rule.assessment.effective_requirement.clone(),
@@ -665,6 +712,7 @@ pub fn normalize_room_results(
                 .unwrap_or_else(|| v.room_num.clone());
             let tgt = v.target_refnos.first().cloned();
             out.push(CheckRunFinding {
+                evidence: None,
                 exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
                 kind: violation_kind(),
                 effective_requirement: rule.assessment.effective_requirement.clone(),
@@ -731,6 +779,7 @@ pub fn normalize_attr_results(
             let seq = *next_seq;
             *next_seq += 1;
             out.push(CheckRunFinding {
+                evidence: (!v.evidence.is_empty()).then(|| v.evidence.clone()),
                 exact_surface_mm: None, highlight_color: v.highlight_color.map(str::to_owned), copy_named: false, margin_mm: None,
                 kind: violation_kind(),
                 effective_requirement: rule.assessment.effective_requirement.clone(),
@@ -790,7 +839,7 @@ const RUN_PROJECTION: &str = "run_id, project, mdb, namespace, status, durable, 
 
 const FINDING_PROJECTION: &str = "run_id, seq, engine, rule_id, issue, discipline, severity, \
     fingerprint, source_refno, target_refno, room_num, branch_refno, highlight_refnos, \
-    measured_mm, threshold_mm, accuracy, detail, witness, kind, effective_requirement, reason, exact_surface_mm, highlight_color, copy_named, margin_mm";
+    measured_mm, threshold_mm, accuracy, detail, witness, evidence, kind, effective_requirement, reason, exact_surface_mm, highlight_color, copy_named, margin_mm";
 
 fn bind_finding_filter<'a>(
     mut q: surrealdb::method::Query<'a, Any>,
@@ -1330,6 +1379,9 @@ mod tests {
     fn sample_findings(run_id: &str, n: i64) -> Vec<CheckRunFinding> {
         (0..n)
             .map(|i| CheckRunFinding {
+                evidence: (i == 0).then(|| vec![crate::attr_rules::FireZoneEvidence {
+                    condition: "叠放 4 层".into(), refnos: vec!["1/2".into()],
+                }]),
                 exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
                 kind: "violation".into(), effective_requirement: String::new(), reason: None,
                 run_id: run_id.to_string(),
@@ -1729,6 +1781,7 @@ mod tests {
             violation_total: 1,
             truncated: false,
             violations: vec![AttrViolationJson {
+                evidence: Vec::new(),
                 source_refno: "7997/50".to_string(),
                 source_noun: "CTRAY".to_string(),
                 target_refno: Some("7997/60".to_string()),
@@ -1751,6 +1804,7 @@ mod tests {
             violation_total: 1,
             truncated: false,
             violations: vec![AttrViolationJson {
+                evidence: Vec::new(),
                 source_refno: "7997_50".to_string(),
                 source_noun: "CTRAY".to_string(),
                 target_refno: Some("7997/99".to_string()),

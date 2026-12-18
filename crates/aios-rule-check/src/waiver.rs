@@ -927,6 +927,7 @@ mod tests {
 
     fn sample_finding(measured_mm: f64, witness_x: f32) -> CheckRunFinding {
         CheckRunFinding {
+            evidence: None,
             exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
             kind: "violation".into(), effective_requirement: String::new(), reason: None,
             run_id: "rc-w1".to_string(),

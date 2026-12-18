@@ -702,6 +702,11 @@ pub async fn rule_check_report(
         return Err(ApiError::conflict("明细数量与批次不符，无法生成正式报告"));
     }
     let stamp = chrono::Utc::now();
+    let current_coverage = record.summary.current_geometry_coverage();
+    let verdict_label = |v: rule_check::coverage::Verdict| {
+        if current_coverage { json!(v).as_str().unwrap_or_default().to_owned() }
+        else { "历史覆盖未知，需重新校验".to_owned() }
+    };
     let mut prefix = if csv {
         let mut head = String::from("\u{feff}");
         head.push_str(&csv_row(&[
@@ -724,7 +729,8 @@ pub async fn rule_check_report(
             "开始",record.started_at.as_deref().unwrap_or_default(),"结束",record.finished_at.as_deref().unwrap_or_default()]));
         head.push_str(&csv_row(&[
             "运行结论",
-            json!(record.summary.verdict).as_str().unwrap_or_default(),
+            &verdict_label(record.summary.verdict),
+            "几何覆盖版本", &record.summary.geometry_coverage_version.to_string(),
             "违规数",
             &record.summary.total_findings.to_string(),
             "待复核",
@@ -754,7 +760,7 @@ pub async fn rule_check_report(
                 &row.rule_id,
                 &row.title,
                 &row.assessment.effective_requirement,
-                json!(row.assessment.verdict).as_str().unwrap_or_default(),
+                &verdict_label(row.assessment.verdict),
                 &json!(row.assessment.coverage).to_string(),
                 &row.violation_total.to_string(),
                 &json!(row.precise).to_string(),
@@ -788,8 +794,9 @@ pub async fn rule_check_report(
         head
     } else {
         format!(
-            "{{\"exported_at\":{},\"run\":{},\"findings\":[",
+            "{{\"exported_at\":{},\"geometry_coverage_current\":{},\"run\":{},\"findings\":[",
             json!(stamp.to_rfc3339()),
+            current_coverage,
             json!(record)
         )
     };

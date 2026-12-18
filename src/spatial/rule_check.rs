@@ -62,6 +62,36 @@ impl RuleCheckHost for GenModelRuleCheckHost {
         })
     }
 
+    fn selected_room_ids<'a>(
+        &'a self,
+        trays: &'a [RefU64],
+        _rooms: &'a aios_rule_check::room::RoomSemantics,
+        attrs: &'a dyn aios_rule_check::ElementAttributes,
+    ) -> BoxFuture<'a, anyhow::Result<BTreeSet<String>>> {
+        Box::pin(async move {
+            let scope = crate::spatial::rooms::resolve_tree_room_scope(None, trays, attrs)
+                .await
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+            anyhow::ensure!(
+                scope.source != "unavailable" && scope.unresolved == 0
+                    && scope.library_alignment_current != Some(false),
+                "房间归属不可用、未解析或尚未对齐"
+            );
+            let mut selected = BTreeSet::new();
+            for tray in trays {
+                let indices = scope.member_rooms.get(tray)
+                    .ok_or_else(|| anyhow::anyhow!("桥架房间归属响应不完整"))?;
+                for &index in indices {
+                    let r = scope.rooms.get(index).ok_or_else(|| anyhow::anyhow!("归属房间索引无效"))?;
+                    if r.refno != "unassigned" {
+                        selected.insert(r.refno.clone());
+                    }
+                }
+            }
+            Ok(selected)
+        })
+    }
+
     fn meshes_dir(&self) -> PathBuf { crate::options::meshes_dir() }
 
     fn build_db_set(&self, dbnum: u32) -> BoxFuture<'_, anyhow::Result<Arc<DbSet>>> {

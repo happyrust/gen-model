@@ -2537,3 +2537,34 @@ fn nearest_wall_search_cost_by_distance() {
         eprintln!("nearest wall gap={gap}mm 1000 evaluations {:?}", started.elapsed());
     }
 }
+
+#[tokio::test]
+async fn absent_openings_are_distinct_from_missing_libraries_and_failed_enumeration() {
+    use crate::host::test_support::InMemoryRuleCheckHost;
+    struct Missing;
+    impl ElementAttributes for Missing {
+        fn dbnum_of(&self, _: RefU64) -> Option<u32> { None }
+        fn name_of(&self, _: RefU64) -> Option<String> { None }
+        fn try_children_of(&self, _: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
+            anyhow::bail!("unreadable host")
+        }
+    }
+    let host = InMemoryRuleCheckHost::default();
+    let bounds = Aabb::new([0.; 3].into(), [100.; 3].into());
+    let hosts = vec![(RefU64(1), bounds)];
+    let clean = resolve_openings(&host, Arc::new(crate::test_support::StubAttrs::default()), hosts.clone()).await;
+    assert!(clean.gaps.is_empty() && clean.entries.is_empty());
+    let mut a = crate::test_support::StubAttrs::default();
+    a.children.insert(RefU64(1), vec![(RefU64(2), "NBOX".into())]);
+    let missing = resolve_openings(&host, Arc::new(a), hosts.clone()).await;
+    assert_eq!(missing.gaps["opening_db_unavailable"], 1);
+    let failure = resolve_openings(&host, Arc::new(MemoizedElementAttributes::new(Arc::new(Missing))), hosts).await;
+    assert_eq!(failure.gaps["opening_children_failed"], 1);
+    let mut assessment = coverage::Assessment::new(coverage::Coverage::checked("item", 1), "", 0, 0);
+    assessment.mark_opening_gaps(&missing.gaps, 0);
+    assert_eq!(assessment.verdict, coverage::Verdict::Uncheckable);
+    assert_eq!((assessment.coverage.checked, assessment.coverage.unchecked), (0, 1));
+    assessment.mark_opening_gaps(&failure.gaps, 1);
+    assert_eq!(assessment.verdict, coverage::Verdict::Violated);
+    assert!(assessment.coverage.incomplete());
+}

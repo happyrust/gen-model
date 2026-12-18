@@ -27,6 +27,11 @@ pub struct Coverage {
     pub proven_safe: usize,
     #[serde(default)]
     pub from_baseline: usize,
+    /// Local fire checks select trays but evaluate whole rooms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_items: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked_rooms: Vec<String>,
     pub unchecked: usize,
     pub not_applicable: usize,
     pub pending: usize,
@@ -114,6 +119,22 @@ impl Assessment {
         } else {
             Verdict::NotApplicable
         };
+    }
+
+    pub(crate) fn mark_opening_gaps(&mut self, gaps: &BTreeMap<&'static str, usize>, violations: usize) {
+        if gaps.is_empty() { return; }
+        let c = &mut self.coverage;
+        for (&code, &count) in gaps {
+            c.reason(code, count);
+        }
+        // The missing reference may be closer than any measured neighbour.
+        // Keep witnessed violations but never advertise a clean checked set.
+        c.unchecked += c.checked;
+        c.checked = 0;
+        c.measured = 0;
+        c.proven_safe = 0;
+        c.from_baseline = 0;
+        self.refresh(violations);
     }
 
     pub fn unavailable(&mut self, code: &str, violations: usize) {

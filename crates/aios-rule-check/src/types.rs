@@ -32,6 +32,10 @@ pub trait ElementAttributes: Send + Sync {
     fn owner_of(&self, _refno: RefU64) -> Option<RefU64> { None }
     /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）与遍历 `ISPE` 选型树（#426）。
     fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> { Vec::new() }
+    /// 孔洞校验需要区分空子集与读取失败。
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
+        Ok(self.children_of(parent))
+    }
     /// 按 E3D 保温等级规范 `ISPE`（`SPEC -> SELE -> SPCO -> CATR.PARA[1]`，径向厚度 = `0.5 * PARA[1]`）
     /// 解析保温层径向厚度（mm，#426）。缺省直接遍历 `children_of` + `attr_string_of`；生产实现带按会话换代的记忆缓存。
     fn resolve_ispe_mm(&self, ispe: RefU64, temp_c: Option<f64>, bore_mm: Option<f64>) -> Option<f32> {

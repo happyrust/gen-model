@@ -183,17 +183,7 @@ pub fn check_baseline_compatibility(
     {
         return Err("scope_mismatch".to_string());
     }
-    if !baseline.durable
-        || !baseline.summary.details_complete
-        || baseline.summary.rule_results.is_empty()
-        || baseline.summary.pending_count != 0
-        || !baseline.summary.degraded_reasons.is_empty()
-        || baseline
-            .summary
-            .rule_results
-            .iter()
-            .any(|r| r.truncated || r.assessment.coverage.incomplete())
-    {
+    if !baseline.reusable_coverage() {
         return Err("baseline_coverage_incomplete".into());
     }
     if baseline.bran_refno != plan.bran_refno.map(|v| v.to_pdms_str())
@@ -1081,7 +1071,25 @@ mod tests {
             assessment: crate::coverage::Assessment::new(crate::coverage::Coverage::checked("source", 1), "", 0, 0),
             ..Default::default()
         });
+        baseline.summary.rules_run = 1;
+        assert!(!baseline.reusable_coverage());
+        assert_eq!(
+            check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).unwrap_err(),
+            "baseline_coverage_incomplete"
+        );
+        baseline.summary.geometry_coverage_version = crate::store::GEOMETRY_COVERAGE_VERSION;
         assert!(check_baseline_compatibility(&baseline, "AMS", "/ALL", "1516", &plan, None, &pack).is_ok());
+        let mut stats = crate::store::DeltaRunStats {
+            baseline_run_id: Some(baseline.run_id.clone()), resolved: 3, ..Default::default()
+        };
+        stats.verify_comparison(&baseline.summary);
+        assert!(stats.comparable);
+        assert_eq!(stats.resolved, 3);
+        let mut incomplete = baseline.summary.clone();
+        incomplete.rule_results[0].assessment.coverage.reason("opening_db_unavailable", 1);
+        stats.verify_comparison(&incomplete);
+        assert!(!stats.comparable);
+        assert_eq!(stats.resolved, 0);
         baseline.attr_refnos = Some(vec!["1/3".into(), "1/2".into()]);
         let mut ordered = plan.clone();
         ordered.attr_refnos = Some(vec![RefU64::from_two_nums(1, 2), RefU64::from_two_nums(1, 3)]);
@@ -1198,6 +1206,7 @@ mod tests {
         delta.status = CheckRunStatus::Completed;
         delta.parent_run_id = Some(latest.run_id.clone());
         delta.delta_stats = Some(DeltaRunStats {
+            comparable: true,
             baseline_run_id: Some(latest.run_id.clone()),
             changed_count: 2,
             seed_count: 4,

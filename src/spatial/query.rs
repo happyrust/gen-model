@@ -594,6 +594,10 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        self.try_children_of(parent).unwrap_or_default()
+    }
+
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
         DirectTreeService::children(self, parent)
             .map(|nodes| {
                 nodes
@@ -601,7 +605,6 @@ impl ElementAttributes for DirectTreeService {
                     .map(|n| (n.refno.refno(), n.noun.trim().to_ascii_uppercase()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn resolve_ispe_mm(

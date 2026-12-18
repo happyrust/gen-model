@@ -917,7 +917,7 @@ pub(crate) fn evaluate_rooms_limited(
     let mut equi_room_counts: std::collections::HashMap<RefU64, usize> = std::collections::HashMap::new();
     let mut equi_items: std::collections::HashMap<RefU64, &RoomItem> = std::collections::HashMap::new();
     for block in &semantics.blocks {
-        let Some(room_aabb) = block.aabb else {
+        let Some(room_aabb) = block.evaluation_bounds() else {
             continue;
         };
         let door_probe = expand_aabb(&room_aabb, config.door_search_margin_mm);
@@ -1804,7 +1804,9 @@ pub(crate) fn evaluate_rooms_limited(
         let truncated = violation_total > limit;
         violations.truncate(limit);
         let mut coverage = crate::coverage::Coverage::checked("room", rooms_checked);
-        coverage.miss("missing_room_bounds", diagnostics.rooms_total.saturating_sub(diagnostics.rooms_with_bounds));
+        for room in semantics.blocks.iter().filter(|r| r.evaluation_bounds().is_none()) {
+            room.record_gap(&mut coverage);
+        }
         coverage.not_applicable = diagnostics.rooms_with_bounds.saturating_sub(rooms_checked);
         if diagnostics.rooms_total == 0 { coverage.reason("room_semantics_empty", 1); }
         results.push(RoomRuleResultJson {
@@ -1907,6 +1909,42 @@ mod tests {
     use crate::test_support::{StubAttrs, item, single_room};
 
     fn stub() -> StubAttrs { StubAttrs::default() }
+
+    #[test]
+    fn partial_room_panels_never_turn_failed_exits_into_a_pass() {
+        let mut sem = single_room("ELEC-A", 1, [0.; 3], [12000., 4000., 3500.]);
+        let mut b = single_room("ELEC-B", 2, [0., 10000., 0.], [12000., 14000., 3500.]);
+        sem.blocks.append(&mut b.blocks);
+        let doors = vec![
+            item(11, "DOOR", [500., 0., 0.], [1500., 200., 2100.]),
+            item(21, "DOOR", [500., 10000., 0.], [1500., 10200., 2100.]),
+            item(22, "DOOR", [8500., 10000., 0.], [9500., 10200., 2100.]),
+        ];
+        let check = |s: &RoomSemantics, n| {
+            evaluate_rooms(s, &doors[..n], Some(&["elec-031".into()]), &stub(), &RoomRuleConfig::default())
+                .results.remove(0)
+        };
+        assert_eq!(check(&sem, 3).violation_total, 1);
+        let complete = sem.blocks.clone();
+        sem.blocks[0].missing_panels = 1;
+        sem.blocks[0].aabb.as_mut().unwrap().maxs.x = 6000.;
+        let partial = check(&sem, 3);
+        assert_eq!(partial.assessment.verdict, crate::coverage::Verdict::Partial);
+        let c = partial.assessment.coverage;
+        assert_eq!((c.checked, c.unchecked, c.applicable, c.not_applicable), (1, 1, 2, 0));
+        assert_eq!(c.reasons["missing_room_panels"], 1);
+        let mixed = check(&sem, 2);
+        assert_eq!(mixed.assessment.verdict, crate::coverage::Verdict::Violated);
+        assert_eq!(mixed.violations[0].room_num, "ELEC-B");
+        assert!(mixed.assessment.coverage.incomplete());
+        sem.blocks[1].aabb = None;
+        assert_eq!(check(&sem, 3).assessment.verdict, crate::coverage::Verdict::Uncheckable);
+        sem.blocks = complete;
+        let restored = check(&sem, 3);
+        assert_eq!(restored.violation_total, 1);
+        assert_eq!(restored.violations[0].room_num, "ELEC-A");
+        assert!(!restored.assessment.coverage.incomplete());
+    }
 
     #[test]
     fn elec_b25_b26_b27_b34_028_single_row_front_rear_side_with_and_without_column() {

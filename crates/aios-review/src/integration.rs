@@ -55,7 +55,7 @@ where
 /// `POST /api/review/aux-data` 请求体（前端 `reviewApi.ts::AuxDataRequest`）。
 /// `page` / `page_size` 按旧端收 `i32`（前端类型虽写 `number | string`，但旧端收到字符串就是 422，
 /// 契约以现状为准）。
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct AuxDataRequest {
     pub task_id: Option<String>,
     pub rule_run_id: Option<String>,
@@ -294,14 +294,12 @@ async fn resolve_binding(db: &Surreal<Any>, request: &AuxDataRequest) -> anyhow:
 
 fn complete_scope(run: &aios_rule_check::store::CheckRunRecord) -> bool {
     let summary = &run.summary;
-    run.durable
-        && run.status == CheckRunStatus::Completed
+    run.reusable_coverage()
         && summary.automatic_scope
         && run.readiness_status == aios_rule_check::ReadinessStatus::Passed
         && aios_rule_check::orchestrator::ALL_ENGINES
             .iter()
             .all(|engine| run.engines.iter().any(|e| e == engine))
-        && summary.rules_run == summary.rule_results.len()
         && summary
             .rule_results
             .iter()
@@ -310,14 +308,6 @@ fn complete_scope(run: &aios_rule_check::store::CheckRunRecord) -> bool {
         && run.attr_refnos.is_none()
         && run.bran_refno.is_none()
         && run.rules.is_none()
-        && summary.details_complete
-        && !summary.rule_results.is_empty()
-        && summary.pending_count == 0
-        && summary.degraded_reasons.is_empty()
-        && summary
-            .rule_results
-            .iter()
-            .all(|r| !r.assessment.coverage.incomplete() && !r.truncated)
 }
 
 async fn select_rule_run(
@@ -434,7 +424,9 @@ async fn select_rule_run(
     }
     if status != "matched" {
         let mut notes = Vec::new();
-        if !run.summary.details_complete || run.status == CheckRunStatus::Degraded {
+        if !run.summary.current_geometry_coverage() {
+            notes.push("历史覆盖未知，需重新校验");
+        } else if !run.reusable_coverage() {
             notes.push("批次覆盖不完整或历史覆盖未知");
         }
         if !run.matches_watermarks(watermarks) {
@@ -450,7 +442,7 @@ async fn select_rule_run(
     result.status = status.into();
     result.run_id = Some(run.run_id);
     result.rule_pack_revision = Some(run.rule_pack_revision);
-    if run.summary.details_complete {
+    if run.summary.details_complete && run.summary.current_geometry_coverage() {
         result.verdict = Some(run.summary.verdict);
     }
     Ok(result)
@@ -1312,6 +1304,7 @@ mod tests {
         rc_store.create_run(&run).await.unwrap();
 
         let finding = CheckRunFinding {
+            evidence: None,
             exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
             kind: "violation".into(), effective_requirement: String::new(), reason: None,
             run_id: "rc-handoff-1".to_string(),
@@ -1455,6 +1448,20 @@ mod tests {
             file_latest_sesno: 12,
             write_status: None,
         }];
+        assert!(!complete_scope(&full));
+        let mut legacy = full.clone();
+        legacy.run_id = "rc-old-coverage".into();
+        rc_store.create_run(&legacy).await.unwrap();
+        let mut legacy_request = request.clone();
+        legacy_request.rule_run_id = Some(legacy.run_id.clone());
+        let pinned = select_rule_run(&rc_store, &identity, &unbound, &legacy_request, &full.watermarks).await.unwrap();
+        assert_eq!(pinned.status, "unavailable");
+        legacy_request.history_run_id = Some(legacy.run_id.clone());
+        let history = select_rule_run(&rc_store, &identity, &unbound, &legacy_request, &full.watermarks).await.unwrap();
+        assert_eq!(history.status, "history");
+        assert!(history.reason.unwrap().contains("历史覆盖未知"));
+        assert!(history.verdict.is_none());
+        full.summary.geometry_coverage_version = aios_rule_check::store::GEOMETRY_COVERAGE_VERSION;
         rc_store.create_run(&full).await.unwrap();
         let mut local = full.clone();
         local.engines = vec!["spatial".into()];
