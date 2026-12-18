@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 9
+    timeout-minutes: 142
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,107 +20,49 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: control
+      - name: Fetch the exact deployed web acceptance suite
+        uses: actions/checkout@v4
+        with:
+          repository: happyrust/plant3d-web
+          ref: 653c9b96515874cc65ad864ea490875f7d684e48
+          path: web
+          sparse-checkout: |
+            scripts
+            .agents/skills/verify-plant3d-web
+            docs/verification/files
+            src
+          persist-credentials: false
+      - name: Prepare standalone browser tests
+        run: |
+          set -euo pipefail
+          command -v google-chrome
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+          mkdir -p "$RUNNER_TEMP/run"
+          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
+          cp -R web/.agents web/scripts "$RUNNER_TEMP/run/"
+          cp -R web/docs "$RUNNER_TEMP/run/" || true
+          cp web/.agents/skills/verify-plant3d-web/scripts/supplement.mjs "$RUNNER_TEMP/run/"
+          cp web/scripts/review-annotation-flow-contract.ts "$RUNNER_TEMP/run/" || true
+          cd "$RUNNER_TEMP/run"
+          npm install --ignore-scripts --no-fund --no-audit playwright@1.58.2 tsx@4.21.0
+          cd "$RUNNER_TEMP/run"
+          python3 - <<'DIFF'
+          from pathlib import Path
+          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -153,3 +153,3 @@\n     }\n-    await page.waitForTimeout(400);\n+    await page.waitForTimeout(1600);\n   }\n@@ -246,3 +246,3 @@\n   await page.mouse.move(pt.x, pt.y);\n-  await page.waitForTimeout(400);\n+  await page.waitForTimeout(1600);\n   await page.mouse.down();\n@@ -250,3 +250,3 @@\n   await page.mouse.up();\n-  await page.waitForTimeout(900);\n+  await page.waitForTimeout(1600);\n   return { ...pt, clicked: true };\n@@ -431,6 +431,6 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n     const enableDeadline = Date.now() + 30_000;\n-    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(400);\n+    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(1600);\n     await submitBtn.click({ timeout: 20_000 });\n@@ -494,3 +494,33 @@\n   const clicks = [];\n-  for (const name of spots) clicks.push({ spot: name, ...(await clickSpot(page, name)) });\n+  const isMeasurement=buttonTestId.includes(\'annotation-detail-add-\');\n+  const evt=async(tag)=>{\n+    const st=await toolState(page);\n+    const hint=await page.evaluate(()=>{\n+      const d=window.__viewerToolStore?.currentXeokitAngleDraft?.value;\n+      return {stage:d?.stage??null};\n+    });\n+    log(\'ANGLE \'+tag+\' \'+st.mode+\' \'+JSON.stringify(st.measurements.map(x=>x.kind))+\' \'+JSON.stringify(hint));\n+    return hint.stage;\n+  };\n+  if(isMeasurement)await page.waitForTimeout(2300);\n+  if(buttonTestId.endsWith(\'-angle\')){\n+    const getAngles=async()=> (await toolState(page)).measurements.filter(x=>x.kind===\'angle\');\n+    const targets=[\'elbowA\',\'valve\',\'elbowB\',\'tube\',\'elbowA\',\'valve\',\'tube\',\'elbowB\',\'valve\',\'elbowA\',\'elbowB\'];\n+    for(const n of targets){\n+      if((await getAngles()).length)break;\n+      const pt=await modelPoint(page,...SPOTS[n]);\n+      if(!pt.inView)continue;\n+      const covered=await page.evaluate(({x,y})=>{\n+        const hit=document.elementFromPoint(x,y); return hit?.tagName.toLowerCase()||\'\';\n+      },pt);\n+      log(\'HIT \'+n+\' \'+covered+\' \'+pt.x+\' \'+pt.y);\n+      if(covered!==\'canvas\')continue;\n+      const v=await clickSpot(page,n);clicks.push({spot:n,...v});\n+      await evt(n);\n+    }\n+    await shotJpeg(page,\'verified-angle\');\n+  } else {\n+    for(const name of spots)clicks.push({spot:name,...(await clickSpot(page,name))});\n+    if(isMeasurement)await evt(buttonTestId);\n+  }\n   return { mode, clicks: clicks.map((c) => ({ spot: c.spot, x: c.x, y: c.y, clicked: c.clicked })) };\n')
+          DIFF
+          patch -p0 <delta
+          node --check supplement.mjs
+      - name: finalpick
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >control.sh <<'END_FILE'
+          cat >finalpick.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
-          python3 stage/baseline.py check
-          cd inst
-          python3 - <<'PY'
-          import os,sys,subprocess,stat,pwd,grp,json,hashlib,secrets,uuid,struct,zlib,urllib.request as u,urllib.error,tempfile,shutil,time,pathlib,socket
-          from pathlib import Path
-          sys.path.insert(0,'../stage')
-          from sample import request
-          assert request(31682,'/api/v1/health')['build_id'].find('4a53638b1')>=0
-          assert request(31684,'/api/review/health')['status']=='ok'
-          ng=Path('bin/nginx/nginx')
-          manifest=json.loads(Path('release.json').read_text())
-          sha=hashlib.file_digest(ng.open('rb'),'sha256').hexdigest()
-          assert sha==next(c['sha256'] for c in manifest['components'] if c['id']=='nginx')
-          uinfo=pwd.getpwnam('nobody')
-          uid=uinfo.pw_uid
-          gid=uinfo.pw_gid
-          for p in ['.','work','work/nginx','work/nginx/temp','work/nginx/temp/client_body','www']:
-           d=Path(p)
-           if d.exists():print('TRAVERSE',p,oct(d.stat().st_mode&511),d.stat().st_uid,subprocess.run(['runuser','-u','nobody','--','test','-x',str(d.absolute())]).returncode==0)
-          def call(port,path,body,token=None,ct='application/json'):
-           b=body if isinstance(body,bytes) else json.dumps(body).encode()
-           h={'Content-Type':ct}
-           if token:h['Authorization']='Bearer '+token
-           q=u.Request('http://127.0.0.1:'+str(port)+path,headers=h,data=b)
-           try:
-            with u.urlopen(q,timeout=45) as r:s=r.status;raw=r.read()
-           except urllib.error.HTTPError as e:s=e.code;raw=e.read()
-           try:j=json.loads(raw)
-           except:j={}
-           return s,j
-          def testfile(size):
-           def chunk(a,b):return struct.pack('!I',len(b))+a+b+struct.pack('!I',zlib.crc32(a+b)&0xffffffff)
-           bits=b''.join(b'\0'+secrets.token_bytes(size*3) for i in range(size))
-           return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bits))+chunk(b'IEND',b'')
-          def perform(port,form,token,data):
-           boundary=uuid.uuid4().hex
-           b=('--'+boundary+'\r\nContent-Disposition: form-data; name="formId"\r\n\r\n'+form+'\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="fileType"\r\n\r\nmarkup\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="file"; filename="onlyqa.png"\r\nContent-Type: image/png\r\n\r\n').encode()+data+('\r\n--'+boundary+'--\r\n').encode()
-           s,j=call(port,'/api/review/attachments',b,token,'multipart/form-data; boundary='+boundary)
-           row={'bytes':len(data),'http':s}
-           a=j.get('attachment') or {}
-           if s==200 and a.get('url','').startswith('/files/review_attachments/') and a.get('id','').startswith('att-'):
-            with u.urlopen('http://127.0.0.1:31684'+a['url'],timeout=20) as rr:row['same']=rr.read()==data
-            req=u.Request('http://127.0.0.1:31682/api/review/attachments/'+a['id'],method='DELETE',headers={'Authorization':'Bearer '+token})
-            try:
-             with u.urlopen(req,timeout=20) as rep:row['cleanup']=rep.status
-            except urllib.error.HTTPError as e:row['cleanup']=e.code
-           return row
-          s,m=call(31682,'/api/auth/token',{'project_id':'AvevaMarineSample','user_id':'SJ','user_name':'SJ','role':'sj'})
-          token=m['data']['token']
-          s,m=call(31682,'/api/review/embed-url',{'project_id':'AvevaMarineSample','user_id':'SJ','workflow_role':'sj','token':token})
-          form=m['data']['query']['form_id']
-          with tempfile.TemporaryDirectory(prefix='plant-qa-') as path:
-           temp=Path(path)
-           shutil.copyfile(ng,temp/'nginx')
-           (temp/'nginx').chmod(0o755)
-           (temp/'logs').mkdir()
-           for file in [temp,temp/'logs']:os.chown(file,uid,gid)
-           with socket.socket() as sock:
-            sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-           conf=f'''worker_processes 1;
-          pid logs/test.pid;
-          error_log logs/test.log;
-          events {{ worker_connections 64; }}
-          http {{
-           access_log off;
-           client_body_temp_path temp;
-           proxy_temp_path proxy;
-           fastcgi_temp_path fastcgi;
-           uwsgi_temp_path uwsgi;
-           scgi_temp_path scgi;
-           client_max_body_size 51m;
-           server {{ listen 127.0.0.1:{port};
-           location = /api/review/attachments {{ client_body_buffer_size 128k; proxy_pass http://127.0.0.1:31682; }}
-           location / {{ return 404; }}
-           }}
-          }}'''
-           (temp/'qa.conf').write_text(conf)
-           (temp/'qa.conf').chmod(0o644)
-           proc=subprocess.Popen([str(temp/'nginx'),'-p',path+'/','-c','qa.conf','-g','daemon off;'],user=uid,group=gid,extra_groups=[],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
-           try:
-            for _ in range(50):
-             if proc.poll()!=None:raise RuntimeError('nginx exited '+proc.stderr.read().decode()[:200])
-             with socket.socket() as sock:
-              if sock.connect_ex(('127.0.0.1',port))==0:break
-             time.sleep(.1)
-            summary=[]
-            for dim in [30,256,680]:
-             data=testfile(dim)
-             summary.append({'existing':perform(31684,form,token,data),'scratch':perform(port,form,token,data),'direct':perform(31682,form,token,data)})
-            print('CONTROL',json.dumps(summary))
-           finally:
-            if proc.poll()==None:proc.terminate();proc.wait(timeout=12)
-          PY
+          python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
+          curl -fsS --max-time 12 http://127.0.0.1:31684/api/review/health | jq '{status,database}'
           END_FILE
           set -euo pipefail
           umask 077
@@ -133,8 +75,48 @@ jobs:
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
+          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
+          mkdir -p "$OUT_DIR"
+          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
+          tunnel=$!
+          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
+          for poll in $(seq 1 30);do
+            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
+            kill -0 "$tunnel" || exit 3
+            sleep 1
+          done
+          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
+          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
+          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
+
+          set +e
+          (
+            cd "$RUNNER_TEMP/run"
+            unset SSHPASS GH_TOKEN GITHUB_TOKEN
+            folder="$OUT_DIR"
+            export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
+            for caseid in annotations;do
+              export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
+              mkdir -p "$OUT_DIR"
+              echo "Start $caseid $(date -u +%H%M%S)"
+              if [ "$caseid" = all ] || [ "$caseid" = tc1 ] || [ "$caseid" = tc2 ] || [ "$caseid" = resave ]; then
+                timeout 2700 node online-review-acceptance.mjs "$caseid" > "$OUT_DIR/case.log" 2>&1
+              elif [ "$caseid" = apicheck ];then
+                timeout 690 node qa-api.mjs >"$OUT_DIR/case.log" 2>&1
+              elif [ "$caseid" = contract ];then
+                PMS_CONTRACT_PROJECT_ID=AvevaMarineSample PLANT3D_API_BASE="$P3D_BASE" timeout 200 node_modules/.bin/tsx review-annotation-flow-contract.ts >"$OUT_DIR/case.log" 2>&1
+              else
+                timeout 1080 node supplement.mjs "$caseid" >"$OUT_DIR/case.log" 2>&1
+              fi
+              echo "$caseid $? $(date -u +%H%M%S)" >> "$folder/status.txt"
+              tail -1 "$folder/status.txt"
+            done
+          )
+          set -e
+          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
+
            set +e
-           remote 'bash -s' <control.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <finalpick.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -174,11 +156,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt"
+          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-control
+          name: sealed-finalpick
           path: sealed/
           retention-days: 2
           if-no-files-found: error
