@@ -19,6 +19,7 @@ mod case;
 mod harness;
 mod queue;
 mod seed_cache;
+mod special;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
