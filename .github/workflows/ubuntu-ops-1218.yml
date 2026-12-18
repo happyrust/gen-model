@@ -20,22 +20,41 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: probe
+      - name: inspect
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >probe.sh <<'END_FILE'
-          set -eo pipefail
-          id -u; head -3 /etc/os-release; uname -m; date -u; uptime; nproc; free -h; df -h / /data || :
-          ls -ld /data/plant-stack* /data/e3d*/Aveva* /var/lib/aios-database/e3d*/Aveva* /opt/*plant* /opt/*aios* 2>/dev/null || :
-          systemctl list-units --type=service --all --no-pager | grep -Ei 'plant|aios|dash|surreal|nginx|rs-server' || :
-          ps -C deploy-dash-agent,aios-database,rs-server,surreal,nginx -o pid,user,comm,lstart | head -36
-          ss -lntp | grep -E 'dash|surreal|aios|nginx|rs-server' | cut -c1-110 || :
-          for port in 28600 28009 28022 23100 28618 28018 28118 23118 8600 8601; do echo "$port $(ss -H -lnt "sport = :$port" | wc -l)"; done
-          for t in jq python3 bash awk flock ss setsid curl realpath systemd-run rsync tar gzip; do command -v "$t" || :; done
-          find /data /opt /var/lib/aios-database /srv -maxdepth 5 \( -name deploy-dash-agent -o -name AvevaMarineSample -o -name stack.toml -o -name 'plant3d-web*.tar.gz' \) -printf '%T+ %p\n' 2>/dev/null|sort -r|head -45 || :
-          for p in $(pgrep -x aios-database || :; pgrep -f '^([^ ]*/)?deploy-dash-agent( |$)' || :); do echo "$p $(readlink "/proc/$p/exe")"; done
+          cat >inspect.sh <<'END_FILE'
+          set -eu
+          root=/data/plant-stack-dev/r39-20261216
+          cd "$root/inst"
+          echo "--- version & services"
+          jq '{name,components:[.components[]|{id,version,build_id,branch,commit,path}]}' release.json
+          ls -la | awk '{print $NF}'
+          ls -la "$root" | awk '{print $NF}'
+          du -sh bin/* data/ work/ rs-server/ web/ www/ 2>/dev/null || :
+          python3 - <<'PY'
+          import tomllib, pathlib, json
+          d=tomllib.load(open("stack.toml","rb"))
+          for k in ('project','database','backend','rs_server','frontend','listen','init','stack','guard','timeouts'):
+           r=d.get(k,{})
+           print(k,{i:r[i] for i in r if i in ('port','e3d_root','name','code','e3d_version','mdb','enabled','exe','watch_dbnums','loopback_only','dbnums','auto_new','root','protect_ports','init_sec')})
+          print('backend env names',list(d['backend'].get('env',{})))
+          PY
+          ./stack.sh status -Json | jq 'keys, {services: [.services[]?|{name,port,running,pid,ready}],rooms: .rooms, storage:.storage_version}' | head -85
+          ls -lh bin/rs-server
+          find rs-server/ -maxdepth 2 -type d | head -16
+          ls -l "$root/out" | awk '{print $NF}' | head -10
+          for port in 31681 31682 31683 31684 31685 31781 31782 31783 31784 31785; do echo "$port $(ss -H -lnt "sport = :$port" | wc -l)"; done
+          free -hm
+          ps -eo pid,rss,comm --sort=-rss | head -14
+          systemctl show aios-database.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus -p ActiveEnterTimestamp -p Result
+          systemctl list-units --no-pager --all | grep -Ei 'r39|3166|ubuntu-stack|plant-stack' | head -12 || :
+          ls -d /data/plant-stack-dev/* | head -28
+          df -h / /data; stat -c '%a %U %n' /data /data/e3d /data/e3d/AvevaMarineSample
+          find /data/e3d/AvevaMarineSample -maxdepth 2 -type f ! -perm -004 | wc -l
+          for path in /api/v1/health /api/review/health;do curl -so /dev/null -w '%{response_code}\n' --max-time 8 "http://127.0.0.1:31662$path" || :;done
           END_FILE
           set -euo pipefail
           umask 077
@@ -48,7 +67,7 @@ jobs:
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
            set +e
-           remote 'bash -s' <probe.sh > "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <inspect.sh > "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -92,7 +111,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-probe
+          name: sealed-inspect
           path: sealed/
           retention-days: 2
           if-no-files-found: error
