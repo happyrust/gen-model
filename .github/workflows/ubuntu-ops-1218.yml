@@ -49,16 +49,16 @@ jobs:
           cd "$RUNNER_TEMP/run"
           python3 - <<'DIFF'
           from pathlib import Path
-          Path('delta').write_text('--- online-review-acceptance.mjs\n+++ online-review-acceptance.mjs\n@@ -156,3 +156,3 @@\n const verifyBlocked = (v) => v.status !== 200 || v.json?.data?.passed === false;\n-const verifyPassed = (v) => v.status === 200 && v.json?.data?.passed !== false;\n+const verifyPassed = (v) => v.status === 200 && v.json?.data?.passed === true;\n const brief = (v) => ({ http: v.status, body: JSON.stringify(v.json).slice(0, 260) });\n@@ -174,2 +174,19 @@\n   const page = await context.newPage();\n+  page.on(\'response\', async res=>{\n+    try{\n+      const u=new URL(res.url());\n+      if(res.status()<400)return;\n+      const tag=u.pathname.includes(\'/meshes/\')?\'mesh\':u.pathname;\n+      let reason=\'\';\n+      if(tag===\'/api/v1/model/records\'||tag===\'mesh\'){\n+       const b=await res.json().catch(()=>null);\n+       reason=String(b?.message||b?.code||b?.error||\'\').split(\'?\')[0].slice(0,190);\n+       if(tag===\'/api/v1/model/records\'){\n+        const input=res.request().postDataJSON();\n+        reason+=\' keys=\'+Object.keys(input||{}).join(\',\')+\' refs=\'+JSON.stringify(input?.refnos||input?.refno||\'\').slice(0,140);\n+       }\n+      }\n+      log(\'NETWORK \'+res.status()+\' \'+tag+\' \'+[...u.searchParams.keys()].join(\',\')+\' \'+reason);\n+    }catch{}\n+  });\n   const errors = [];\n@@ -191,2 +208,4 @@\n   await page.goto(embed(formId, token), { waitUntil: \'domcontentloaded\', timeout: 90_000 });\n+  await page.waitForLoadState(\'networkidle\',{timeout:12000}).catch(()=>{});\n+  page.setDefaultTimeout(22000);\n   return { context, page, errors, apiCalls, apiBodies, tag };\n@@ -232,3 +251,3 @@\n   await page.waitForLoadState(\'networkidle\', { timeout: 30_000 }).catch(() => {});\n-  await page.waitForTimeout(3000);\n+  await page.waitForTimeout(3800);\n   log(`${label}: 页面稳定（${Math.round((Date.now() - t0) / 1000)}s）`);\n@@ -243,2 +262,8 @@\n   current.uiErrors.push(...s.errors.slice(0, 5));\n+    try {\n+    await shot(s.page,current.id+\'-end-\'+s.tag);\n+    const txt=await bodyText(s.page);\n+    log(\'visible \'+s.tag+\' \'+txt.slice(-1120).replace(/\\s+/g,\' \'));\n+    log(\'API \'+s.tag+\' \'+JSON.stringify(s.apiCalls.map(x=>x.replace(/\\?.*? →/,\' →\')).slice(-10)));\n+  } catch {}\n   await s.context.close();\n@@ -252,3 +277,3 @@\n   const panel = \'[data-testid="designer-landing-workspace"]\';\n-  const hit = await waitAny(page, [panel], 60_000);\n+  const hit = await waitAny(page, [panel], 10_000);\n   if (hit) return hit;\n@@ -281,3 +306,3 @@\n     step(\'构件列表出现 BRAN\', listHasBran, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(pkg);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(pkg);\n     const checkerSel = page.locator(\'[data-testid="initiate-checker-select"]\');\n@@ -305,3 +330,3 @@\n     await submitBtn.waitFor({ state: \'visible\', timeout: 20_000 });\n-    const deadline = Date.now() + 30_000;\n+    const deadline = Date.now() + 23_000;\n     while (Date.now() < deadline) {\n@@ -312,4 +337,5 @@\n     }\n+    log(\'Submit text \'+(await submitBtn.innerText().catch(()=>\'\')));\n     await submitBtn.click({ timeout: 20_000 });\n-    const toast = await page.getByText(/编校审单(创建|保存)成功/).first().waitFor({ state: \'visible\', timeout: 30_000 }).then(() => true).catch(() => false);\n+    const toast = await page.getByText(/编校审单(创建|保存)成功|创建成功|保存成功/).first().waitFor({ state: \'visible\', timeout: 30_000 }).then(() => true).catch(() => false);\n     let result = null;\n@@ -341,5 +367,5 @@\n     const taskBound = text.includes(formId);\n-    step(\'JH 页面显示当前节点 / 外部流程模式 / 任务详情含 form_id\', !!node && taskBound, {\n+    step(\'JH 页面显示当前节点 / 外部流程模式 / 任务详情含 form_id\', taskBound && (!!node || /校对\\s+已过滤|校对\\s+编制|校对\\s+未过滤/.test(text.replace(/\\s+/g," "))) && /请在外部平台提交或驳回|外部流程模式/.test(text), {\n       node,\n-      external: /外部流程模式/.test(text),\n+      external: /外部流程模式|请在外部平台提交或驳回/.test(text),\n       taskBound,\n@@ -355,3 +381,3 @@\n       measureId = await page.evaluate(() => window.__plant3dReviewerE2E.addMockMeasurement(\'distance\'));\n-      await page.waitForTimeout(2500);\n+      await page.waitForTimeout(3400);\n       pending = await page.evaluate(() => window.__plant3dReviewerE2E.getAnnotationCount()).catch(() => null);\n@@ -360,3 +386,3 @@\n       if (!withAnnotation || (pending ?? 0) >= 1) break;\n-      await page.waitForTimeout(5000);\n+      await page.waitForTimeout(5200);\n     }\n@@ -393,3 +419,3 @@\n     });\n-    await page.waitForTimeout(1500);\n+    await page.waitForTimeout(2200);\n     await shot(page, `${current.id}-04-jh-confirmed`);\n@@ -452,3 +478,3 @@\n         log(\'点击浮层「打开批注单」\');\n-        await page.waitForTimeout(1500);\n+        await page.waitForTimeout(2200);\n       } else {\n@@ -526,3 +552,3 @@\n     const stats = (text.match(/共 \\d+ 条[^\\n]{0,60}/) || [null])[0];\n-    const detail = { landing: hit, node, status, stats, external: /外部流程模式/.test(text), expect: expectRe ? String(expectRe) : null };\n+    const detail = { landing: hit, node, status, stats, external: /外部流程模式|请在外部平台提交或驳回/.test(text), expect: expectRe ? String(expectRe) : null };\n     step(`${who.id} 复核页面（${tag}）`, !!hit && (expectRe ? expectRe.test(text) : true), detail);\n@@ -543,3 +569,3 @@\n   current.api.formId = formId;\n-  const pkg = `ACCEPT-${STAMP}-TC1`;\n+  const pkg = `三维教室-校审测试-${STAMP}-TC1`;\n   const created = await uiSjInitiate(formId, tokens.SJ, pkg);\n@@ -587,3 +613,3 @@\n   current.api.formId = formId;\n-  const pkg = `ACCEPT-${STAMP}-TC2`;\n+  const pkg = `三维教室-校审测试-${STAMP}-TC2`;\n   const created = await uiSjInitiate(formId, tokens.SJ, pkg);\n@@ -692,3 +718,3 @@\n     const label = (await submitBtn.innerText().catch(() => \'\')).replace(/\\s+/g, \' \').trim();\n-    const deadline = Date.now() + 30_000;\n+    const deadline = Date.now() + 23_000;\n     while (Date.now() < deadline) {\n@@ -700,2 +726,3 @@\n     await shot(page, `${current.id}-${tag}-before-save`);\n+    log(\'Submit text \'+(await submitBtn.innerText().catch(()=>\'\')));\n     await submitBtn.click({ timeout: 20_000 });\n@@ -729,3 +756,3 @@\n   current.api.formId = formId;\n-  const pkg = `ACCEPT-${STAMP}-RESAVE`;\n+  const pkg = `三维教室-校审测试-${STAMP}-RESAVE`;\n   const created = await uiSjInitiate(formId, tokens.SJ, pkg);\n')
+          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -431,3 +431,3 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n')
           DIFF
           patch -p0 <delta
-          node --check online-review-acceptance.mjs
-      - name: journey
+          node --check supplement.mjs
+      - name: more
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >journey.sh <<'END_FILE'
+          cat >more.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
@@ -95,7 +95,7 @@ jobs:
             unset SSHPASS GH_TOKEN GITHUB_TOKEN
             folder="$OUT_DIR"
             export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
-            for caseid in all;do
+            for caseid in attachments annotations comments cloud approver softdelete;do
               export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
               mkdir -p "$OUT_DIR"
               echo "Start $caseid $(date -u +%H%M%S)"
@@ -114,7 +114,7 @@ jobs:
           tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
 
            set +e
-           remote 'bash -s' <journey.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <more.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -158,7 +158,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-journey
+          name: sealed-more
           path: sealed/
           retention-days: 2
           if-no-files-found: error
