@@ -20,12 +20,12 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: proxycheck
+      - name: control
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >proxycheck.sh <<'END_FILE'
+          cat >control.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check
@@ -92,6 +92,7 @@ jobs:
           error_log logs/test.log;
           events {{ worker_connections 64; }}
           http {{
+           access_log off;
            client_body_temp_path temp;
            proxy_temp_path proxy;
            fastcgi_temp_path fastcgi;
@@ -133,7 +134,7 @@ jobs:
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
            set +e
-           remote 'bash -s' <proxycheck.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <control.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -177,7 +178,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-proxycheck
+          name: sealed-control
           path: sealed/
           retention-days: 2
           if-no-files-found: error
