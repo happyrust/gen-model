@@ -391,6 +391,20 @@ pub(crate) fn invalidate_mirrored_on(db: &Surreal<Any>, dbnum: u32) {
     }
 }
 
+/// 只有全局库的入库或模型水位提交才改变版本。缓存失效、文件观察和旁路库不计入。
+static WATERMARK_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn watermark_revision() -> u64 {
+    WATERMARK_REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub(crate) fn watermark_committed_on(db: &Surreal<Any>, dbnum: u32) {
+    if std::ptr::eq(db, &*SUL_DB) {
+        invalidate_mirrored(dbnum);
+        WATERMARK_REVISION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub fn invalidate_mirror() {
     mirror::clear();
 }
@@ -509,7 +523,7 @@ pub async fn advance_applied(
         token.as_deref(),
     )
     .await?;
-    invalidate_mirrored(dbnum);
+    watermark_committed_on(&SUL_DB, dbnum);
     Ok(())
 }
 

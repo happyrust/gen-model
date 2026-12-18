@@ -60,7 +60,13 @@ pub(crate) async fn commit_batch_end_on(
         }
     };
 
-    dbnum_state::invalidate_mirrored_on(db, end.dbnum);
+    if end.data.is_some()
+        || (receipt.model_sesno.is_some() && !receipt.model_watermark_discontinuous)
+    {
+        dbnum_state::watermark_committed_on(db, end.dbnum);
+    } else {
+        dbnum_state::invalidate_mirrored_on(db, end.dbnum);
+    }
 
     if receipt.should_stamp_room_generation() {
         match end.model.as_ref().map(|model| &model.room_generation) {
