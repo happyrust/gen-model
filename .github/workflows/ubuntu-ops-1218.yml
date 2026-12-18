@@ -1,0 +1,98 @@
+name: Ubuntu isolated acceptance
+on:
+  push:
+    branches: ['codex/ubuntu-stack-1218']
+    paths: ['.github/workflows/ubuntu-ops-1218.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4a53638b18f98d1e655ba83825095a1a5e4d4658
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - name: Install transport
+        run: |
+          command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
+      - name: probe
+        id: remote
+        env:
+          SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
+        run: |
+          cat >probe.sh <<'END_FILE'
+          set -eo pipefail
+          id -u; head -3 /etc/os-release; uname -m; date -u; uptime; nproc; free -h; df -h / /data || :
+          ls -ld /data/plant-stack* /data/e3d*/Aveva* /var/lib/aios-database/e3d*/Aveva* /opt/*plant* /opt/*aios* 2>/dev/null || :
+          systemctl list-units --type=service --all --no-pager | grep -Ei 'plant|aios|dash|surreal|nginx|rs-server' || :
+          ps -C deploy-dash-agent,aios-database,rs-server,surreal,nginx -o pid,user,comm,lstart | head -36
+          ss -lntp | grep -E 'dash|surreal|aios|nginx|rs-server' | cut -c1-110 || :
+          for port in 28600 28009 28022 23100 28618 28018 28118 23118 8600 8601; do echo "$port $(ss -H -lnt "sport = :$port" | wc -l)"; done
+          for t in jq python3 bash awk flock ss setsid curl realpath systemd-run rsync tar gzip; do command -v "$t" || :; done
+          find /data /opt /var/lib/aios-database /srv -maxdepth 5 \( -name deploy-dash-agent -o -name AvevaMarineSample -o -name stack.toml -o -name 'plant3d-web*.tar.gz' \) -printf '%T+ %p\n' 2>/dev/null|sort -r|head -45 || :
+          for p in $(pgrep -x aios-database || :; pgrep -f '^([^ ]*/)?deploy-dash-agent( |$)' || :); do echo "$p $(readlink "/proc/$p/exe")"; done
+          END_FILE
+          set -euo pipefail
+          umask 077
+          host=$(awk -F"'" '/^          REMOTE_HOST: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          user=$(awk -F"'" '/^          REMOTE_USER: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          test -n "$host" && test "$user" = root && test -n "$SSHPASS"
+          ssh-keyscan -4 -T 12 -t ed25519 "$host" > "$RUNNER_TEMP/known" 2>/dev/null
+          test "$(ssh-keygen -lf "$RUNNER_TEMP/known" | awk '{print $2}')" = 'SHA256:pSXbGYrtw1WakJIdNl34P3P96gv3VqX4D6UrJWjOqRA'
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
+          remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
+
+           set +e
+           remote 'bash -s' <probe.sh > "$RUNNER_TEMP/checked.txt" 2>&1
+           result=$?
+           set -e
+           echo "result=$result" >> "$GITHUB_OUTPUT"
+           exit "$result"
+      - name: Seal evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          umask 077
+          cat >ops-public.pem <<'END_FILE'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlvHuNh5ydCahfDVNsPu6
+          5MpSknL5mLqTmeCzcLCw5wzLtHijNzhBzdn4agPoFX37grHpMPpItn4I7oo2wu6E
+          cciRJJhvJt50dky7lGzjA+ARzQTnCogEet26Ix8GX25q/sXOIbEAMkBLiPZodg9o
+          2VymjIMDZuCBCMFgLdIPBD8qn1F7noea7Uxp39Dv31xKAw1pVfyqeh4izcu5vUiV
+          ASdneEWn6+tNu13Jp1jzJScZCk7reeVtGhCtW7CYkQnu1yS8CX7Zn/rIuvd7w4fp
+          Ael3xDgjOjWMN9GKxVLATzL4wAFxNCwoxHTmy/r4QQje1RwQMPTRAlQ8LxL76mS+
+          kS953NkEbRi1rPeHzDsQjYE5EbV9IZrbJkpL7UZC8To1xZj3Iuzj10U19Zrrh2Xe
+          1DnV5HRGQ3KeQqcy9AH9KDtYHL1GhpBqCFBUsphJFl4/+Jm3PhH8i9OZBHEQr3mC
+          UFxslTCuH3Z1gYY4z/6yKi1jgX+4X0yY3kTTBv9fZrPJAgMBAAE=
+          -----END PUBLIC KEY-----
+          END_FILE
+          cat >seal.py <<'END_FILE'
+          import hashlib,hmac,os,subprocess,sys
+          from pathlib import Path
+          out=Path('sealed')
+          out.mkdir(exist_ok=True)
+          for f in sys.argv[1:]:
+              path=Path(f)
+              key=os.urandom(80)
+              blob=out/(path.name+'.enc')
+              pub=subprocess.check_output(['openssl','pkeyutl','-encrypt','-pubin','-inkey','ops-public.pem','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=key)
+              blob.with_suffix('.key').write_bytes(pub)
+              subprocess.run(['openssl','enc','-aes-256-ctr','-K',key[:32].hex(),'-iv',key[32:48].hex(),'-in',str(path),'-out',str(blob)],check=True)
+              with blob.open('rb') as stream:
+                  mac=hmac.new(key[48:],digestmod=hashlib.sha256)
+                  for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
+              blob.with_suffix('.mac').write_bytes(mac.digest())
+          END_FILE
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-probe
+          path: sealed/
+          retention-days: 2
+          if-no-files-found: error

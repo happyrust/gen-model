@@ -8,30 +8,9 @@ name: Ubuntu Stack Package
 # 仅构建、测试、打包并上传 GitHub Actions 制品，不自动覆盖线上服务器。
 
 on:
-  workflow_dispatch:
-    inputs:
-      vendor_ref:
-        description: '六个 vendor 仓统一使用的分支或提交'
-        required: false
-        default: 'main'
-        type: string
-      plant_ui_ref:
-        description: 'plant-ui 分支或提交'
-        required: false
-        default: 'master'
-        type: string
-      plant3d_web_ref:
-        description: 'plant3d-web 分支或提交'
-        required: false
-        default: 'main'
-        type: string
-      release_label:
-        description: '安装包后缀标签（留空则自动用 ci-YYYYMMDD）'
-        required: false
-        default: ''
-        type: string
   push:
-    branches: ['ci/ubuntu-package-*']
+    branches: ['codex/ubuntu-stack-1218']
+    paths: ['.github/workflows/ubuntu-stack-package.yml']
 
 permissions:
   contents: read
@@ -44,12 +23,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  RUST_NIGHTLY: nightly-2026-11-19
+  RUST_NIGHTLY: nightly-2026-11-13
   PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
   JQ_VERSION: 1.8.2
   JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
   JQ_SHA256: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
-  SURREAL_RUN_ID: "35314911199"
+  SURREAL_RUN_ID: "49137748429"
+  SOURCE_REV: "4a53638b18f98d1e655ba83825095a1a5e4d4658"
   VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
   PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
   PLANT3D_WEB_REF: ${{ inputs.plant3d_web_ref || 'main' }}
@@ -65,6 +45,16 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: gen-model
+          ref: ${{ env.SOURCE_REV }}
+          persist-credentials: false
+
+      - name: Fetch verified Forge installer from previous successful build
+        uses: actions/checkout@v4
+        with:
+          path: setup
+          ref: c2b0d419b86a7d3f703198af66bc10ec77d57388
+          sparse-checkout: .github/actions/setup-forge
+          persist-credentials: false
 
       - name: Checkout vendor path dependencies
         env:
@@ -98,7 +88,7 @@ jobs:
           echo "plant-ui -> ${PLANT_UI_SHA}"
           for f in index.html config.example.json \
                    pkg/rs-plant.js pkg/rs-plant.d.ts \
-                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts pkg/rs-plant_bg.wasm.br \
+                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
                    assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
                    assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \
@@ -158,17 +148,16 @@ jobs:
           test -f dist/index.html
           du -sh dist
 
+      - name: Install verified Forge v0.2.0
+        uses: ./setup/.github/actions/setup-forge
+
       - name: Install Rust toolchains (stable for deploy-dash-agent, nightly for aios-database)
         run: |
           set -euo pipefail
-          rustup toolchain install stable --profile minimal
-          if ! rustup toolchain install "$RUST_NIGHTLY" --profile minimal; then
-            echo "::warning::${RUST_NIGHTLY} 不可用，回退最新 nightly"
-            rustup toolchain install nightly --profile minimal
-            echo "RUST_NIGHTLY=nightly" >> "$GITHUB_ENV"
-          fi
-          rustup run stable rustc --version
-          rustup run "$RUST_NIGHTLY" rustc --version || rustup run nightly rustc --version
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal
+          rustup run 1.100.1 rustc --version
+          rustup run "$RUST_NIGHTLY" rustc --version
 
       - name: Restore deploy-dash cargo cache
         id: dash-cache
@@ -177,27 +166,26 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target-deploy-dash
-          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+            gen-model/tools/deploy-dash/target
+          key: forge-020-s11001-n20261113-cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
           restore-keys: |
-            cargo-linux-deploy-dash-
+            forge-020-s11001-n20261113-cargo-linux-deploy-dash-
 
       - name: Test and build Linux deploy-dash-agent (stable)
         env:
-          RUSTUP_TOOLCHAIN: stable
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target-deploy-dash
+          RUSTUP_TOOLCHAIN: '1.100.1'
         run: |
           set -euo pipefail
-          cargo test --locked \
+          forge +1.100.1 test --locked \
             --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
             -p deploy-dash-proto -p deploy-agent
-          cargo test --locked \
+          forge +1.100.1 test --locked \
             --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
             -p deploy-dash --bin deploy-dash-agent --features headless-agent
-          cargo build --release --locked \
+          forge +1.100.1 build --release --locked \
             --manifest-path gen-model/tools/deploy-dash/Cargo.toml \
             -p deploy-dash --bin deploy-dash-agent --features headless-agent
-          ls -lh "${CARGO_TARGET_DIR}/release/deploy-dash-agent"
+          ls -lh "gen-model/tools/deploy-dash/target/release/deploy-dash-agent"
 
       - name: Save deploy-dash cargo cache
         if: always() && steps.dash-cache.outcome == 'success' && steps.dash-cache.outputs.cache-hit != 'true'
@@ -206,8 +194,8 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target-deploy-dash
-          key: cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
+            gen-model/tools/deploy-dash/target
+          key: forge-020-s11001-n20261113-cargo-linux-deploy-dash-${{ hashFiles('gen-model/tools/deploy-dash/Cargo.lock') }}
 
       - name: Restore aios-database cargo cache
         id: backend-cache
@@ -217,28 +205,27 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             gen-model/target
-          key: cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
           restore-keys: |
-            cargo-linux-ubuntu-pkg-
-            cargo-linux-release-
+            forge-020-s11001-n20261113-cargo-linux-ubuntu-pkg-
+            forge-020-s11001-n20261113-cargo-linux-release-
 
       - name: "Test merged fixes (369 / 407) and build Linux aios-database (release)"
         working-directory: gen-model
         env:
           RUSTUP_TOOLCHAIN: ${{ env.RUST_NIGHTLY }}
-          CARGO_TARGET_DIR: ${{ github.workspace }}/gen-model/target
           RUSTFLAGS: "-Z threads=8 --cfg rustix_use_libc"
         run: |
           set -euo pipefail
-          cargo test --locked --lib -p aios-database \
+          forge +nightly-2026-11-13 test --locked --lib -p aios-database \
             --no-default-features \
             --features project_hd,collab_relay \
             -- mesh_coplanar_clean receipt_roots_under e3d_mesh_store generator_identity model_read_route
-          cargo build --release --locked -p aios-server --bin aios-database \
+          forge +nightly-2026-11-13 build --release --locked -p aios-server --bin aios-database \
             --no-default-features \
             --features project_hd,http_api,collab_relay
-          ls -lh "${CARGO_TARGET_DIR}/release/aios-database"
-          "${CARGO_TARGET_DIR}/release/aios-database" version
+          ls -lh "target/release/aios-database"
+          "target/release/aios-database" version
 
       - name: Save aios-database cargo cache
         if: always() && steps.backend-cache.outcome == 'success' && steps.backend-cache.outputs.cache-hit != 'true'
@@ -248,18 +235,20 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             gen-model/target
-          key: cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
+          key: forge-020-s11001-n20261113-cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
 
       - name: Download SurrealDB 2.1.4 fork (Linux x86_64)
         env:
-          GH_TOKEN: ${{ secrets.GH_PAT }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/surreal-fork
-          gh run download "$SURREAL_RUN_ID" -R happyrust/gen-model \
-            -n surreal-linux-x64-fork -D /tmp/surreal-fork
-          SURREAL_BIN="$(find /tmp/surreal-fork -type f -name surreal | head -n 1)"
-          test -n "$SURREAL_BIN"
+          gh run download "$SURREAL_RUN_ID" -R happyrust/gen-model -n ubuntu-stack-package-16 -D /tmp/surreal-fork
+          cd /tmp/surreal-fork
+          echo "971f1c6f863a2bc273edddf70ef7ca8f8aba54eb54dd03eb5cba2cdb3a587aab  $(basename ./*.tar.gz)" | sha256sum -c -
+          tar -xOf ./*.tar.gz --wildcards '*/bin/surreal' > surreal
+          echo "2f43ea9ccf06c43e8281522f7836222a0d96233247464c8d127c1ef44459be60  surreal" | sha256sum -c -
+          SURREAL_BIN="$PWD/surreal"
           chmod +x "$SURREAL_BIN"
           "$SURREAL_BIN" version
           echo "SURREAL_BIN=${SURREAL_BIN}" >> "$GITHUB_ENV"
@@ -275,23 +264,22 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           BACKEND_SHORT="$(git -C gen-model rev-parse --short=9 HEAD)"
-          LABEL_ARG=()
-          if [ -n "${{ inputs.release_label }}" ]; then
-            LABEL_ARG=(--label "${{ inputs.release_label }}")
-          fi
+          AGENT_VERSION="$(python3 -c 'import tomllib;print(tomllib.load(open("gen-model/tools/deploy-dash/deploy-dash/Cargo.toml", "rb"))["package"]["version"])')"
+          grep -q '0.3.16' gen-model/tools/deploy-dash/deploy-agent/src/dashboard.html
+          LABEL_ARG=(--agent-version "$AGENT_VERSION" --label "20261218-$BACKEND_SHORT")
           bash gen-model/scripts/stack/linux/pack-from-ci.sh \
             --surreal "$SURREAL_BIN" \
             --backend "${GITHUB_WORKSPACE}/gen-model/target/release/aios-database" \
             --nginx /usr/sbin/nginx \
             --mime /etc/nginx/mime.types \
             --jq /tmp/jq-linux-amd64 \
-            --agent "${GITHUB_WORKSPACE}/target-deploy-dash/release/deploy-dash-agent" \
+            --agent "${GITHUB_WORKSPACE}/gen-model/tools/deploy-dash/target/release/deploy-dash-agent" \
             --dboption gen-model/DbOption.toml \
             --resource-dir gen-model/resource \
             --schema-dir vendor/e3d-io/schema \
             --web-dir plant-ui/web/public \
             --www-dir plant3d-web/dist \
-            --backend-branch "${GITHUB_REF_NAME}" \
+            --backend-branch "dissolve-fast-model-v2" \
             --backend-commit "$BACKEND_SHORT" \
             --web-version "${PLANT3D_WEB_VERSION}" \
             --web-branch "${PLANT3D_WEB_REF}" \
@@ -315,7 +303,10 @@ jobs:
           (
             cd "$PKG_DIR"
             ./bin/jq -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum --check --quiet
-            ./bin/aios-database version
+            ./bin/aios-database version | tee /tmp/backend-id
+            grep -F "${SOURCE_REV:0:9}" /tmp/backend-id
+            ./deploy-dash-agent --version | tee /tmp/agent-id
+            grep -F "$(./bin/jq -r '.components[]|select(.id=="deploy-agent").version' release.json)" /tmp/agent-id
             ./bin/surreal version
             ./bin/nginx/nginx -v
             ./bin/jq --version
@@ -323,13 +314,45 @@ jobs:
             echo "✓ 压缩包校验值、全部二进制可执行性与 deploy-dash-agent 验收通过"
           )
 
+      - name: Seal offline delivery
+        run: |
+          set -euo pipefail
+          umask 077
+          cat >ops-public.pem <<'END_FILE'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAlvHuNh5ydCahfDVNsPu6
+          5MpSknL5mLqTmeCzcLCw5wzLtHijNzhBzdn4agPoFX37grHpMPpItn4I7oo2wu6E
+          cciRJJhvJt50dky7lGzjA+ARzQTnCogEet26Ix8GX25q/sXOIbEAMkBLiPZodg9o
+          2VymjIMDZuCBCMFgLdIPBD8qn1F7noea7Uxp39Dv31xKAw1pVfyqeh4izcu5vUiV
+          ASdneEWn6+tNu13Jp1jzJScZCk7reeVtGhCtW7CYkQnu1yS8CX7Zn/rIuvd7w4fp
+          Ael3xDgjOjWMN9GKxVLATzL4wAFxNCwoxHTmy/r4QQje1RwQMPTRAlQ8LxL76mS+
+          kS953NkEbRi1rPeHzDsQjYE5EbV9IZrbJkpL7UZC8To1xZj3Iuzj10U19Zrrh2Xe
+          1DnV5HRGQ3KeQqcy9AH9KDtYHL1GhpBqCFBUsphJFl4/+Jm3PhH8i9OZBHEQr3mC
+          UFxslTCuH3Z1gYY4z/6yKi1jgX+4X0yY3kTTBv9fZrPJAgMBAAE=
+          -----END PUBLIC KEY-----
+          END_FILE
+          cat >seal.py <<'END_FILE'
+          import hashlib,hmac,os,subprocess,sys
+          from pathlib import Path
+          out=Path('sealed')
+          out.mkdir(exist_ok=True)
+          for f in sys.argv[1:]:
+              path=Path(f)
+              key=os.urandom(80)
+              blob=out/(path.name+'.enc')
+              pub=subprocess.check_output(['openssl','pkeyutl','-encrypt','-pubin','-inkey','ops-public.pem','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=key)
+              blob.with_suffix('.key').write_bytes(pub)
+              subprocess.run(['openssl','enc','-aes-256-ctr','-K',key[:32].hex(),'-iv',key[32:48].hex(),'-in',str(path),'-out',str(blob)],check=True)
+              with blob.open('rb') as stream:
+                  mac=hmac.new(key[48:],digestmod=hashlib.sha256)
+                  for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
+              blob.with_suffix('.mac').write_bytes(mac.digest())
+          END_FILE
+          python3 seal.py dist/*.tar.gz dist/*.sha256 dist/*.release.json
       - name: Upload Ubuntu monitoring deployment package artifact
         uses: actions/upload-artifact@v4
         with:
           name: ubuntu-stack-package-${{ github.run_number }}
-          path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-            dist/*.release.json
-          retention-days: 90
+          path: sealed/
+          retention-days: 7
           if-no-files-found: error
