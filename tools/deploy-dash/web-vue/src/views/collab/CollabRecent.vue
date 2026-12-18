@@ -30,7 +30,7 @@ const r = computed(() => {
       route: [db, ses].filter(Boolean).join(' '),
       fromTo: (it.location || it.from || '—') + ' → ' + (row.entry.member.location || '—'),
       word: collabInboxWord(it),
-      retry: !!(it.state === 'dead' && it.id),
+      retry: !!(['dead', 'settlement_pending'].includes(it.state) && it.id),
       memberKey: row.entry.key as string,
       toName: (row.entry.member.location || '') as string,
       id: String(it.id || '')

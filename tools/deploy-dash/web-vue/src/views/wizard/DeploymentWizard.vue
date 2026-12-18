@@ -13,7 +13,7 @@ const status = useStatusStore();
 const ui = useUiStore();
 const titles = ['准备部署', '配置工程', '启动与初始化'];
 const tips = [
-  '本机指当前网页面板所在的电脑。请在这台电脑上打开面板，准备好 E3D 工程目录、工程代号和 MDB。',
+  '本机指运行部署面板的电脑。可在本机或获授权的外部设备上打开面板，请填写部署电脑上的 E3D 目录、工程代号和 MDB。',
   '工程目录和版本决定如何读取工程。MDB 决定加载哪组数据库，选错时设计库或房间可能不全。',
   '服务启动后会先读取系统库和字典库。必备数据就绪后自动进入监控部署面板，设计库模型可以随后按需生成。'
 ];
@@ -44,7 +44,7 @@ watch(() => flow.step, () => title.value?.focus(), { flush: 'post' });
           <strong>资源提醒</strong> · {{ flow.resourceNotice }}。
         </p>
         <template v-if="flow.step === 1">
-          <p>在本机完成配置和初始化，再到监控部署面板查看房间数、生成模型和打开 Plant UI。</p>
+          <p>在本机完成配置和初始化，再到监控部署面板查看房间、生成模型、验收元数据和三维数据接口。</p>
           <dl>
             <dt>监控代理</dt><dd :class="{ 'guide-ok': flow.connected }">{{ flow.connected ? '已连接' : '等待连接' }}</dd>
             <dt>部署目录</dt><dd>{{ status.lastStatus?.stack?.root || (flow.connected ? '代理未提供路径' : '等待检查') }}</dd>
@@ -66,7 +66,7 @@ watch(() => flow.step, () => title.value?.focus(), { flush: 'post' });
         </template>
         <template v-else-if="flow.step === 2 && creating">
           <p>点下方「配置工程并核对站点」。填写存放各工程的上级目录，检测目录后选择工程并填写数字代号。</p>
-          <p>默认启用房间计算，仅本机访问。需要调整连接或端口时，展开「高级设置」。</p>
+          <p>默认启用房间计算，工程服务允许本机和外网访问。在「高级设置」核对访问范围和端口。</p>
         </template>
         <template v-else-if="flow.step === 2 || flow.step === 3">
           <dl>

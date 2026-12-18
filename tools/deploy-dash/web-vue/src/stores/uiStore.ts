@@ -52,9 +52,10 @@ export const useUiStore = defineStore('ui', () => {
   const curView = ref<ViewName>('overview');
   // 面板教学直接使用房间页和设计库页，由部署 store 统一刷新，避免进页时重复取数。
   const panelGuide = ref(false);
-  function showPanelGuide(view: 'rooms' | 'dbnums'): void {
+  function showPanelGuide(view: 'rooms' | 'dbnums' | 'meta-rules'): void {
     panelGuide.value = true;
     curView.value = view;
+    if (view === 'meta-rules') viewEnter.get(view)?.();
   }
   // 各视图的 store 在这里登记「进页时取数」。和旧实现一样，每次切到这一页都调，已经在这一页时再点一次也调
   const viewEnter = new Map<ViewName, () => void>();

@@ -140,6 +140,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
     Some(match cmd {
         BackendCommand::Up => Command::Up,
         BackendCommand::Down { force } => Command::Down { force },
+        BackendCommand::RecoverService(s, boot) => Command::RecoverService(svc_of(s)?, boot),
         BackendCommand::StartService(s) => Command::StartService(svc_of(s)?),
         BackendCommand::StopService { svc, force } => Command::StopService { svc: svc_of(svc)?, force },
         BackendCommand::RestartService(s) => Command::RestartService(svc_of(s)?),

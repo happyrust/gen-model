@@ -66,7 +66,8 @@ it('快速部署只显示三步，数据库或必备数据未就绪时不跳转�
   await flushPromises();
   expect(ui.curView).toBe('rooms');
   expect(wrapper.find('.guide-grid').exists()).toBe(false);
-  expect(wrapper.get('.panel-guide').text()).not.toMatch(/验收|导出部署报告/);
+  expect(wrapper.get('.panel-guide').text()).not.toContain('导出部署报告');
+  expect(wrapper.get('#guide-metadata').text()).toBe('元数据验收');
   expect(flow.roomCount).toBe(1);
   expect(writes).toEqual([]);
 });
@@ -134,5 +135,44 @@ it('切换站点清除旧配置并退出当前教学，避免旧站点选择影�
   expect(useUiStore().panelGuide).toBe(false);
   expect(rooms.configRooms).toBeNull();
   expect(db.allowDegraded).toBe(false);
+  expect(writes).toEqual([]);
+});
+
+it('元数据验收使用当前站点的预览和三维数据接口，不发送发布请求', async () => {
+  const st = useStatusStore();
+  const ui = useUiStore();
+  const enter = vi.fn();
+  ui.onEnterView('meta-rules', enter);
+  const open = vi.spyOn(window, 'open').mockReturnValue(null);
+  const snap = status();
+  st.acceptSnapshot({ ...snap, urls: { ...snap.urls, rs_server: location.origin + '/service/?private=1#old' },
+    services: [...snap.services, { name: 'rs_server', state: 'ok', port: 9990 }] });
+  const flow = useDeploymentStore();
+  flow.enter();
+  await flushPromises();
+  await wrapper.get('#guide-metadata').trigger('click');
+  expect(ui.panelGuide).toBe(true);
+  expect(ui.curView).toBe('meta-rules');
+  expect(enter).toHaveBeenCalledOnce();
+  expect(wrapper.get('.panel-guide').text()).toContain('三维数据接口');
+  expect(wrapper.get('.panel-guide').text()).toContain('创建 → 普通提资');
+  await wrapper.get('#guide-preview-meta').trigger('click');
+  expect(open).toHaveBeenCalledWith(location.origin + '/service/metadata', '_blank', 'noopener,noreferrer');
+  const plant = vi.spyOn(st, 'openServiceWeb').mockImplementation(() => {});
+  await wrapper.get('#guide-plant-data').trigger('click');
+  expect(plant).toHaveBeenCalledWith('rs_server');
+  await wrapper.get('.panel-guide .guide-actions button').trigger('click');
+  expect(ui.curView).toBe('rooms');
+  expect(writes).toEqual([]);
+});
+
+it('没有 rs-server 时仍可看房间，元数据不误连到模型后端', async () => {
+  useStatusStore().acceptSnapshot(status());
+  useDeploymentStore().enter();
+  await flushPromises();
+  await wrapper.get('#guide-metadata').trigger('click');
+  expect(wrapper.get('#guide-preview-meta').attributes('disabled')).toBeDefined();
+  expect(wrapper.get('#guide-plant-data').attributes('disabled')).toBeDefined();
+  expect(wrapper.get('.panel-guide').text()).toContain('请检查代理连接');
   expect(writes).toEqual([]);
 });

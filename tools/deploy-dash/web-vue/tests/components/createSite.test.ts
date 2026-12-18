@@ -93,11 +93,13 @@ describe('部署向导中的工程配置与核对', () => {
     await settle();
     expect(el<HTMLInputElement>('site-room-enabled').checked).toBe(true);
     expect(site.view.advanced).toBe(false);
-    expect(el<HTMLSelectElement>('site-loopback').value).toBe('true');
+    expect(el<HTMLSelectElement>('site-loopback').value).toBe('false');
+    expect(site.readSiteServices(false, 'Sample').loopback_only).toBe(false);
     expect(el<HTMLInputElement>('site-db-host').value).toBe(defaultHostIp('', null, ''));
     el<HTMLInputElement>('site-db-pass').value = 'private-test-value';
     await site.createAndStartSite();
     expect(site.view.review).toContain('Sample');
+    expect(site.view.review).toContain('本机和外网');
     expect(site.view.review).not.toContain('private-test-value');
     expect(sent.every(s => s.startsWith('GET '))).toBe(true);
     await site.createAndStartSite();
@@ -107,6 +109,16 @@ describe('部署向导中的工程配置与核对', () => {
     expect(site.guidedStarted).toBe(1);
     expect(el<HTMLInputElement>('site-db-pass').value).toBe('');
     expect(ui.isModalOpen('site-modal')).toBe(false);
+  });
+
+  it('手动改回仅本机时核对页和提交值保持一致', async () => {
+    answer = reply;
+    const { site, el } = open();
+    await site.openGuidedSite();
+    el<HTMLSelectElement>('site-loopback').value = 'true';
+    await site.createAndStartSite();
+    expect(site.view.review).toContain('仅本机');
+    expect(site.readSiteServices(false, 'Sample').loopback_only).toBe(true);
   });
 
   it.each([{ auto_new: true, dbnums: [] }, { auto_new: false, dbnums: [8010] }])('自动初始化范围不为空时不改首次配置 %o', async init => {
@@ -143,6 +155,7 @@ describe('部署向导中的工程配置与核对', () => {
     el<HTMLInputElement>('site-e3d-root').value = cfg.project.e3d_root;
     el<HTMLInputElement>('site-name').value = 'B';
     el<HTMLInputElement>('site-code').value = '9003';
+    expect(el<HTMLSelectElement>('site-loopback').value).toBe('false');
     await site.createAndStartSite();
     await site.createAndStartSite();
     expect(creating).toEqual([false, false]);

@@ -497,9 +497,6 @@ foreach ($pair in $cmdPairs) {
 }
 # 包里带的是缺省配置 stack.default.toml；stack.toml 是用户自己的那一份，不进包（见文件头的说明）。
 $defaultConfig = Read-Text (Join-Path $here 'package\stack.default.toml')
-if ($deployAgentRel) {
-    $defaultConfig = $defaultConfig -replace '(?m)^loopback_only\s*=\s*false\b', 'loopback_only = true'
-}
 Write-Text 'stack.default.toml' $defaultConfig $utf8Bom
 Write-Text 'stack.example.toml' (Read-Text (Join-Path $here 'stack.example.toml')) $utf8Bom
 

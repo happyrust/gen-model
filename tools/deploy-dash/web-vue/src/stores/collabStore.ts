@@ -1060,7 +1060,7 @@ export const useCollabStore = defineStore('collab', () => {
       }
     }
     s.busy = false;
-    if (!bad) ui.toast('已把死信放回队列', 'ok');
+    if (!bad) ui.toast(s.history?.inbox?.some((it: Loose) => list.includes(it.id) && it.state === 'settlement_pending') ? '已提交副本核对请求' : '已把死信放回队列', 'ok');
     else if (list.length === 1) ui.toast(why, 'bad');
     else if (bad === list.length) ui.toast(bad + ' 条死信都没能重试：' + why, 'bad');
     else ui.toast('还有 ' + bad + ' 条死信没能重试：' + why, 'warn');

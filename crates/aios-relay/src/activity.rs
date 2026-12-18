@@ -185,6 +185,13 @@ mod tests {
 
     fn sample(id: &str, attempts: u32) -> InboxRow {
         InboxRow {
+            started_at: None,
+            finished_at: None,
+            settled_at: None,
+            settle_attempts: 0,
+            group_id: None,
+            receiver: None,
+            project_code: None,
             id: id.into(),
             msg_id: "msg".into(),
             location: "yi-scb".into(),

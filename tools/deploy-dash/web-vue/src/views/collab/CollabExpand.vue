@@ -30,6 +30,8 @@ const x = computed(() => {
   }
   return {
     key: entry.key as string,
+    isolated: Number(entry.snap?.status?.inbox?.quarantined ?? 0),
+    settling: Number(entry.snap?.status?.inbox?.settlement_pending ?? 0),
     deadN,
     deadText,
     froms: froms.slice(0, 3),
@@ -43,6 +45,10 @@ const x = computed(() => {
 </script>
 
 <template>
+  <div v-if="x.isolated || x.settling" class="ct-receipt" role="status">
+    <p v-if="x.isolated"><b>已隔离 {{ x.isolated }} 条</b>　请核对协同组、来源和会话。隔离记录不会自动覆盖副本。</p>
+    <p v-if="x.settling"><b>待结算 {{ x.settling }} 条</b>　系统将核对文件与台账。可在同步记录中查看原因并重新核对。</p>
+  </div>
   <div v-if="x.deadN" class="ct-dead"><div class="ct-dead-text">{{ x.deadText }}</div><button v-for="f in x.froms" :key="f" type="button" class="btn-sm" data-collab-act="push-loc" :aria-disabled="x.dis || undefined" :data-loc="f">让 {{ f }} 推送</button></div>
   <CollabDoctor v-if="x.doctorHere" />
   <p v-else class="card-note">点「重新预检」看这一台的检查项。</p>

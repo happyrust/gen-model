@@ -16,7 +16,7 @@ function stageRank(stage) {
 
 const listOf = value => Array.isArray(value) ? value : [];
 const received = outcome => outcome === 'landed' || outcome === 'skipped';
-const failed = outcome => outcome === 'dead' || outcome === 'retrying';
+const failed = outcome => ['dead', 'retrying', 'settlement_pending', 'quarantined'].includes(outcome);
 const landedStage = outcome => failed(outcome) ? outcome : 'landed';
 const landing = stage => stage === 'verify' || stage === 'swap';
 const incrementActive = state => ['waiting', 'queued', 'running'].includes(state);
@@ -67,9 +67,9 @@ export function liveFallback(row, serverCaps) {
       };
       continue;
     }
-    if (it.state === 'done' || it.state === 'dead' || (it.state === 'pending' && Number(it.attempts) > 0)) {
+    if (['done', 'dead', 'settlement_pending', 'quarantined'].includes(it.state) || (it.state === 'pending' && Number(it.attempts) > 0)) {
       let outcome = 'landed';
-      if (it.state === 'dead') outcome = 'dead';
+      if (['dead', 'settlement_pending', 'quarantined'].includes(it.state)) outcome = it.state;
       else if (it.state === 'pending') outcome = 'retrying';
       else if (it.last_status === 'skipped') outcome = 'skipped';
       landed.push({
@@ -114,7 +114,8 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
     const error = failed(outcome) || failed(stage);
     const complete = received(outcome) || stage === 'landed';
     let current = 0;
-    if (error) current = 2;
+    if (outcome === 'settlement_pending') current = 3;
+    else if (error) current = 2;
     else if (complete) current = 4;
     else if (landing(stage)) current = 3;
     else if (stage === 'judge' || stage === 'download') current = 2;
@@ -258,10 +259,11 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
         bytes_done: 0,
         bytes_total: null,
         outcome: String(l.outcome || 'landed'),
+        water: l.water || null,
         error: l.error || null,
         next_retry_at: l.next_retry_at || null,
         increment: l.increment && typeof l.increment === 'object'
-          ? { state: String(l.increment.state || 'unknown'), task_id: l.increment.task_id || null }
+          ? { state: l.increment.basis === 'time_candidate' ? 'unknown' : String(l.increment.state || 'unknown'), task_id: l.increment.basis === 'time_candidate' ? null : l.increment.task_id || null, basis: l.increment.basis || 'legacy', candidate: l.increment.candidate_task_id || null }
           : null,
         started_at: String(l.received_at || ''),
         finished_at: String(l.finished_at || ''),
@@ -360,7 +362,8 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
       const isFreshDone = freshDone(rec);
       if (rec.inFlight || incrementActive(incState)) anyRunning = true;
       if (rec.outcome === 'dead' || incState === 'failed') anyFailed = true;
-      if (rec.outcome === 'retrying') anyRetrying = true;
+      if (['retrying', 'settlement_pending'].includes(rec.outcome)) anyRetrying = true;
+      if (rec.outcome === 'quarantined') anyFailed = true;
       if (isFreshDone) anyRecentDone = true;
       if (rec.inFlight) nextMemory[b.key + '->' + toLoc] = { stage: rec.stage, percent: rec.percent, attempt: rec.attempt, start: rec.started_at, id: rec.inbox_id };
       receivers.push(Object.assign({}, rec, {
@@ -440,7 +443,7 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
       }
     } else if (top.isFailed) {
       liveState = 'failed';
-      chip = code + ' ' + (top.rec.outcome === 'retrying' ? '待重试' : (top.rec.error || '死信'));
+      chip = code + ' ' + (top.rec.outcome === 'retrying' ? '待重试' : top.rec.outcome === 'settlement_pending' ? '待结算' : top.rec.outcome === 'quarantined' ? '已隔离' : (top.rec.error || '死信'));
     }
     if (list.length > 1) {
       chip = code + ' 等 ' + list.length + ' 项' + (liveState === 'downloading' && percent != null ? (' · ' + percent + '%') : '');
@@ -486,7 +489,7 @@ export function liveMerge(group, snapRows, nowInput, prevState) {
         setNode(rec.to, state === 'failed' ? 'failed' : 'increment', '增量 · 收到 ' + (it.dbnum ?? it.code) + ' ' + incWordOf(state),
           { taskId: String(rec.increment.task_id || ''), incrementState: state });
       } else if (failed(rec.outcome)) {
-        setNode(rec.to, 'failed', (rec.outcome === 'retrying' ? '重试中 · ' : '死信 · ') + it.code);
+        setNode(rec.to, 'failed', (rec.outcome === 'retrying' ? '重试中 · ' : rec.outcome === 'settlement_pending' ? '待结算 · ' : rec.outcome === 'quarantined' ? '已隔离 · ' : '死信 · ') + it.code);
       }
     }
   }
