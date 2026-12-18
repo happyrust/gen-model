@@ -652,6 +652,7 @@ impl Relay {
         }
         let was_active = self.is_active().await;
         self.stop_inner().await;
+        self.core.store.retire_member().map_err(|e|RelayError::Internal(e.to_string()))?;
         remove_file_if_present(&self.core.paths.config, "relay.toml")?;
         remove_file_if_present(&self.core.paths.state, "state.json")?;
         log::info!("collab: 已退出协同 was_active={was_active}");
@@ -731,10 +732,28 @@ impl Relay {
             config.location_dbs,
             if config.shared_secret_opt().is_some() { "开" } else { "关" }
         );
-        self.core.store.ensure_schema_now().await;
+        let mut guard = self.core.runtime.lock().await;
+        let previous=guard.take();
+        let mut subscriber=None;
+        if let Some(old)=previous {
+            let _=old.worker_stop_tx.send(true);
+            tokio::join!(shutdown_task(old.watch_handle), drain_worker(old.inbox_handle));
+            if !old.subscribe_handle.is_finished() && old.identity==MqttIdentity::from_config(&config) && old.config.shared_secret_opt()==config.shared_secret_opt() {
+                subscriber=Some((old.shared,old.subscribe_handle,old.sub_stop_tx,old.subscriber_health,old.sub_health));
+            } else {
+                let _=old.sub_stop_tx.send(true);
+                shutdown_task(old.subscribe_handle).await;
+            }
+        }
+        let activation=uuid::Uuid::new_v4().to_string();
+        if let Err(err)=self.core.store.bind_member(&config,&activation) {
+            if let Some((_,h,stop,_,_))=subscriber {let _=stop.send(true);shutdown_task(h).await;}
+            return Err(err.into());
+        }
         inbound::housekeeping_at(self.core.paths.sqlite.clone(), self.core.clock.now_utc()).await;
 
         let context = Arc::new(RelayContext {
+            activation,
             config: Arc::clone(&config),
             paths: self.core.paths.clone(),
             project_roots: project_roots.clone(),
@@ -749,54 +768,14 @@ impl Relay {
         let identity = context.identity();
         let activated_at = self.core.clock.now_utc();
 
-        let mut guard = self.core.runtime.lock().await;
-        let previous = guard.take();
-        let (shared, subscribe_handle, sub_stop_tx, subscriber_health, sub_health, reused_subscriber) =
-            match previous {
-                Some(previous) => {
-                    let _ = previous.worker_stop_tx.send(true);
-                    tokio::join!(
-                        shutdown_task(previous.watch_handle),
-                        shutdown_task(previous.inbox_handle)
-                    );
-                    let alive = !previous.subscribe_handle.is_finished();
-                    if alive && previous.identity == identity {
-                        previous.shared.replace(Arc::clone(&context));
-                        log::info!("relay: 重新激活，连接参数未变（{identity}），沿用订阅");
-                        (
-                            previous.shared,
-                            previous.subscribe_handle,
-                            previous.sub_stop_tx,
-                            previous.subscriber_health,
-                            previous.sub_health,
-                            true,
-                        )
-                    } else {
-                        let _ = previous.sub_stop_tx.send(true);
-                        shutdown_task(previous.subscribe_handle).await;
-                        log::info!("relay: 重新激活，重建订阅（{identity}）");
-                        let (s, h, tx, ch, sh) = spawn_subscriber(
-                            Arc::clone(&self.core.mqtt_bus),
-                            Arc::clone(&context),
-                            activated_at,
-                            &self.core.conflicts,
-                            Arc::clone(&self.core.clock),
-                        );
-                        (s, h, tx, ch, sh, false)
-                    }
-                }
-                None => {
-                    let (s, h, tx, ch, sh) = spawn_subscriber(
-                        Arc::clone(&self.core.mqtt_bus),
-                        Arc::clone(&context),
-                        activated_at,
-                        &self.core.conflicts,
-                        Arc::clone(&self.core.clock),
-                    );
-                    (s, h, tx, ch, sh, false)
-                }
+        let (shared,subscribe_handle,sub_stop_tx,subscriber_health,sub_health,reused_subscriber)=
+            if let Some((shared,h,tx,ch,sh))=subscriber {
+                shared.replace(Arc::clone(&context));
+                (shared,h,tx,ch,sh,true)
+            } else {
+                let (shared,h,tx,ch,sh)=spawn_subscriber(Arc::clone(&self.core.mqtt_bus),Arc::clone(&context),activated_at,&self.core.conflicts,Arc::clone(&self.core.clock));
+                (shared,h,tx,ch,sh,false)
             };
-
         self.core.conflicts.clear();
         let publisher_health =
             ConnCellHandle::new_not_running_labeled("publisher", &config.location, self.core.conflicts.clone());
@@ -889,7 +868,7 @@ impl Relay {
             tokio::join!(
                 shutdown_task(runtime.watch_handle),
                 shutdown_task(runtime.subscribe_handle),
-                shutdown_task(runtime.inbox_handle),
+                drain_worker(runtime.inbox_handle),
             );
             let now = self.core.clock.now_utc();
             runtime.publisher_health.mark_stopped(now);
@@ -1389,6 +1368,9 @@ fn spawn_subscriber(
     ));
     (shared, handle, stop_tx, subscriber_health, sub_health)
 }
+
+// 文件换入可能仍在阻塞线程执行，退出前等它完整收尾。
+async fn drain_worker(handle:JoinHandle<()>) { let _=handle.await; }
 
 async fn shutdown_task(mut handle: JoinHandle<()>) {
     if tokio::time::timeout(Duration::from_secs(3), &mut handle)

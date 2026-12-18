@@ -31,6 +31,8 @@ pub enum InboxState {
     Done,
     Dead,
     Superseded,
+    Quarantined,
+    SettlementPending,
 }
 
 impl InboxState {
@@ -40,6 +42,8 @@ impl InboxState {
             InboxState::Running => "running",
             InboxState::Done => "done",
             InboxState::Dead => "dead",
+            InboxState::Quarantined => "quarantined",
+            InboxState::SettlementPending => "settlement_pending",
             InboxState::Superseded => "superseded",
         }
     }
@@ -50,6 +54,8 @@ impl InboxState {
             "running" => Some(InboxState::Running),
             "done" => Some(InboxState::Done),
             "dead" => Some(InboxState::Dead),
+            "quarantined" => Some(InboxState::Quarantined),
+            "settlement_pending" => Some(InboxState::SettlementPending),
             "superseded" => Some(InboxState::Superseded),
             _ => None,
         }
@@ -104,6 +110,8 @@ pub struct InboxCounts {
     pub retrying: usize,
     pub dead: usize,
     pub done: usize,
+    pub quarantined: usize,
+    pub settlement_pending: usize,
 }
 
 pub fn backoff_secs(attempts: u32) -> u64 {
@@ -111,6 +119,17 @@ pub fn backoff_secs(attempts: u32) -> u64 {
     pow.saturating_mul(BACKOFF_BASE_SECS).min(BACKOFF_MAX_SECS)
 }
 
+async fn enqueue_current(context:&RelayContext, items:Vec<InboxItem>)->Vec<EnqueueOutcome>{
+    let store=context.store.clone();
+    let activation=context.activation.clone();
+    let now=context.clock.now_utc();
+    match tokio::task::spawn_blocking(move||store.enqueue_scoped(&items,now,&activation)).await{
+        Ok(Ok(v))=>v,
+        _=>{log::warn!("协同组已切换或收件写入失败，等待新清单");vec![]}
+    }
+}
+
+#[cfg(test)]
 pub async fn enqueue_at(sqlite_path: PathBuf, items: Vec<InboxItem>, now: DateTime<Utc>) -> Vec<EnqueueOutcome> {
     if items.is_empty() {
         return Vec::new();
@@ -389,7 +408,7 @@ async fn enqueue_sync_message(context: &RelayContext, msg: &SyncE3dFileMsg, msg_
         });
     }
     RelayStore::new(&context.paths.sqlite).record_ledger(skipped_rows).await;
-    let outcomes = enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc()).await;
+    let outcomes = enqueue_current(context, items).await;
     let queued = outcomes
         .iter()
         .filter(|outcome| matches!(outcome, EnqueueOutcome::Queued { .. }))
@@ -418,6 +437,9 @@ pub(crate) enum LandOutcome {
 }
 
 pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, backup_keep: usize) -> LandOutcome {
+    if !context.activation.is_empty() && !context.store.authorized(&row.id,&context.activation) {
+        return LandOutcome::Skipped{reason:"inactive_membership".into()};
+    }
     let indexed = context.files.path_of(&row.file_name);
     let (path, is_new_file) = match (indexed, row.target_path.as_deref()) {
         (Some(path), _) => (path, false),
@@ -591,6 +613,10 @@ pub(crate) async fn land_inbox_item(context: &RelayContext, row: &InboxRow, back
     let swap_incoming = incoming.clone();
     let swap_now = context.clock.now_utc();
     let swap_guard = super::landing::begin_swap(&path).await;
+    if !context.activation.is_empty() && !context.store.authorized(&row.id,&context.activation) {
+        let _=tokio::fs::remove_file(&incoming).await;
+        return LandOutcome::Skipped{reason:"inactive_membership".into()};
+    }
     let swapped = tokio::task::spawn_blocking(move || {
         // 取消外层 future 不能让仍在执行的文件替换提前释放写锁。
         let _guard = swap_guard;
@@ -1168,7 +1194,8 @@ pub(crate) fn plan_reconcile(
 }
 
 pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> usize {
-    if !same_ident(&manifest.group_id, &context.config.group_id)
+    if !context.config.project_matches(&manifest.project_code)
+        || !same_ident(&manifest.group_id, &context.config.group_id)
         || same_ident(&manifest.location, &context.config.location)
     {
         return 0;
@@ -1196,6 +1223,10 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             .await
             .unwrap_or_default()
     };
+    if context.store.reconcile_sessions(&context.activation,manifest,context.clock.now_utc()).is_err() {
+        log::warn!("无法核对历史收件，等待下一次清单");
+        return 0;
+    }
     let items = plan_reconcile(manifest, &own_dbs, &watermarks, &indexed, roots, &local);
     if context.config.readonly_copies {
         protect_current_copies(manifest, &indexed, &local, &items);
@@ -1214,7 +1245,7 @@ pub(crate) async fn reconcile(context: &RelayContext, manifest: &Manifest) -> us
             );
         }
     }
-    enqueue_at(context.paths.sqlite.clone(), items, context.clock.now_utc())
+    enqueue_current(context, items)
         .await
         .iter()
         .filter(|o| matches!(o, EnqueueOutcome::Queued { .. } | EnqueueOutcome::Refreshed { .. }))
@@ -1269,7 +1300,9 @@ pub(crate) async fn pull_all(context: &RelayContext) -> (usize, usize) {
         let Ok(manifest) = serde_json::from_str::<Manifest>(&peer.manifest) else {
             continue;
         };
-        if !same_ident(&manifest.group_id, &context.config.group_id) {
+        if !same_ident(&manifest.group_id, &context.config.group_id) || protocol::verify_inbound_envelope(
+            peer.manifest.as_bytes(),None,&manifest.group_id,&context.config.group_id,
+            context.config.shared_secret_opt(),context.config.require_signature).is_some() {
             continue;
         }
         considered += 1;
