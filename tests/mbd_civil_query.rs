@@ -775,7 +775,6 @@ fn the_floor_wall_site_condition_follows_pml() {
 #[test]
 fn floor_walls_leave_out_mds_and_siteless_walls() {
     use e3d_io::db_element::{DbFilePin, template_file_for};
-    use std::path::Path;
     if let Some(set) = mbd_db::open_with_uda(&["ams7329_0001"]) {
         let mds = set.element(r(23713, 2345));
         let site = floor_wall_site(&mds).expect("reads");
@@ -786,7 +785,7 @@ fn floor_walls_leave_out_mds_and_siteless_walls() {
         }
     }
     if let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) {
-        let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+        let template_db = mbd_db::sample_dirs()[1].join("acp7009_0001");
         if template_db.is_file() {
             set.add_db(DbFilePin {
                 file: template_db,
@@ -867,11 +866,10 @@ fn endpoint_layouts_carry_primitives() {
 #[test]
 fn floor_walls_leave_out_stwalls_without_a_section() {
     use e3d_io::db_element::{DbFilePin, template_file_for};
-    use std::path::Path;
     let Some(set) = mbd_db::open_with_uda(&["ams1112_0001"]) else {
         return;
     };
-    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    let template_db = mbd_db::sample_dirs()[1].join("acp7009_0001");
     if !template_db.is_file() {
         eprintln!("SKIP: {template_db:?} not present");
         return;
@@ -938,9 +936,8 @@ fn only_stwalls_and_walls_without_spre_lack_a_solid() {
 
 fn set_with_template_world() -> Option<Arc<DbSet>> {
     use e3d_io::db_element::{DbFilePin, template_file_for};
-    use std::path::Path;
     let set = mbd_db::open_with_uda(&["ams1112_0001"])?;
-    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    let template_db = mbd_db::sample_dirs()[1].join("acp7009_0001");
     if !template_db.is_file() {
         eprintln!("SKIP: {template_db:?} not present");
         return None;
