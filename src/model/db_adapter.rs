@@ -218,7 +218,18 @@ pub async fn persist_root_on(
     root: RefNo,
 ) -> anyhow::Result<PersistedRows> {
     let _publication = store.publication_lock(root.dbno()).read_owned().await;
-    persist_root_impl(target, store, root).await
+    let guard = if target.converge_spatial {
+        Some(crate::spatial::state::ModelPublication::begin().await)
+    } else {
+        None
+    };
+    let result = persist_root_impl(target, store, root).await;
+    if let Some(guard) = guard
+        && result.is_ok()
+    {
+        guard.converged();
+    }
+    result
 }
 
 /// 一组最多装这么多根（[`persist_roots_batched`]）：ADR-071 D2 的跨根合块（d-932 保留），
@@ -728,7 +739,18 @@ pub(crate) async fn persist_roots_batched_unacked(
 ) -> anyhow::Result<BatchedPersist> {
     // 后台任务可能早已出队，必须在这把锁内重新取投影，直至最后一笔写入完成。
     let _publication = store.publication_lock(dbnum).read_owned().await;
-    persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await
+    let guard = if target.converge_spatial {
+        Some(crate::spatial::state::ModelPublication::begin().await)
+    } else {
+        None
+    };
+    let result = persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await;
+    if let Some(guard) = guard
+        && result.as_ref().is_ok_and(|batch| batch.failed.is_empty())
+    {
+        guard.converged();
+    }
+    result
 }
 
 /// 库上 D14 那一格与 F3 落库那一格（`dbnum_watermark.model_room_generation` / `model_room_stray_generations`）：

@@ -30,15 +30,17 @@ pub(crate) fn projected_tree_entry(record: &ProjectedGeometry) -> Option<RStarBo
 
 #[cfg(test)]
 tokio::task_local! {
+    pub(crate) static MARK_DURING_SAVE: ();
     pub(crate) static BEFORE_TREE_SYNC: (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
 }
 
 #[cfg(test)]
 pub(crate) async fn snapshot_matches_pointers() -> bool {
     let opt = aios_core::get_db_option();
-    let Ok(bytes) = std::fs::read(project_snapshot_file()) else { return false };
+    let bytes = std::fs::read(project_snapshot_file()).unwrap();
     let (snapshot, tree) = decode_snapshot(&bytes, &opt.project_name, &opt.surreal_ns).unwrap();
-    let current = snapshot.header().matches(&read_db_spatial_fingerprint().await.unwrap());
+    let fingerprint = read_db_spatial_fingerprint().await.unwrap();
+    let current = snapshot.header().matches(&fingerprint);
     let rows = scan_usable_pointers().await.unwrap().boxes;
     let normalize = |list: Vec<RStarBoundingBox>| {
         let mut out = list.iter().map(|e| bincode::serialize(&(e.refno, &e.noun, e.aabb)).unwrap()).collect::<Vec<_>>();
@@ -46,7 +48,11 @@ pub(crate) async fn snapshot_matches_pointers() -> bool {
         out
     };
     let equivalent = normalize(tree.iter().cloned().collect()) == normalize(rows);
-    assert!(!current || equivalent, "重启会误用与已提交指针不符的树，epoch={}", snapshot.epoch);
+    assert!(
+        !current || equivalent,
+        "重启会误用与已提交指针不符的树，epoch={}",
+        snapshot.epoch
+    );
     current && equivalent
 }
 
@@ -432,6 +438,10 @@ fn snapshot_watermarks_changed() -> bool {
 /// 发布当前内存树为单文件快照。
 async fn persist_project_tree_now() -> anyhow::Result<()> {
     let revision = crate::store_ops::dbnum_state::watermark_revision();
+    #[cfg(test)]
+    if MARK_DURING_SAVE.try_with(|_| ()).is_ok() {
+        mark_aabb_tree_dirty();
+    }
     let fingerprint = read_db_spatial_fingerprint().await?;
     let (tree_bytes, entries) = {
         let tree = GLOBAL_AABB_TREE.read().await;
@@ -469,6 +479,9 @@ async fn persist_project_tree_now() -> anyhow::Result<()> {
 
 /// 脏则写回项目树文件（worker 空闲轮收尾调用），返回是否真的写了。
 pub async fn persist_aabb_tree_if_dirty() -> anyhow::Result<bool> {
+    let Some(_snapshot) = crate::spatial::state::try_lock_snapshot() else {
+        return Ok(false);
+    };
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     persist_aabb_tree_if_dirty_locked().await
 }
@@ -488,6 +501,10 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
         );
         return Ok(false);
     }
+    if crate::spatial::state::pointer_scan_required() {
+        rebuild_tree_from_pointers_locked().await?;
+        return Ok(true);
+    }
     if let Err(error) = persist_project_tree_now().await {
         AABB_TREE_DIRTY.store(true, Ordering::SeqCst);
         return Err(error);
@@ -499,6 +516,7 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
 /// 在入口另有 Ready 严门）。
 /// 发布门与 [`persist_aabb_tree_if_dirty_locked`] 同一套：不可信状态直接拒绝。
 pub async fn persist_aabb_tree() -> anyhow::Result<()> {
+    let _snapshot = crate::spatial::state::lock_snapshot().await;
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     let state = crate::spatial::state::current_state();
     anyhow::ensure!(
@@ -506,8 +524,14 @@ pub async fn persist_aabb_tree() -> anyhow::Result<()> {
         "空间树状态 {} 不允许无条件发布快照（等重建/复检收敛后重试）",
         state.as_str()
     );
-    persist_project_tree_now().await?;
-    AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
+    if crate::spatial::state::pointer_scan_required() {
+        return rebuild_tree_from_pointers_locked().await;
+    }
+    AABB_TREE_DIRTY.swap(false, Ordering::SeqCst);
+    if let Err(error) = persist_project_tree_now().await {
+        mark_aabb_tree_dirty();
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -566,6 +590,7 @@ fn record_startup_verdict(verdict: &'static str) {
 ///    3b. epoch 双字段一致**且**各库 `(applied_sesno, model_sesno)` 与登记表逐库相等 → Ready 复用；
 ///    3c. 任一半不等 → 指针重建（不再有 `DegradedBlocked`：文件比库旧不是故障，是重建的理由）。
 pub async fn load_project_tree_verified() -> anyhow::Result<()> {
+    let _snapshot = crate::spatial::state::lock_snapshot().await;
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     load_project_tree_verified_locked().await
 }
@@ -573,7 +598,10 @@ pub async fn load_project_tree_verified() -> anyhow::Result<()> {
 async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
     use crate::spatial::state::{self, SpatialTreeState};
 
-    // 同进程重复装载短路（启动链 run_app 与 run_cli 各调一次装载，快照 3.5-21MB 的
+    if state::pointer_scan_required() {
+        return rebuild_at_startup_locked().await;
+    }
+    // 启动链重复装载时，只有完整指纹和树状态都一致才可跳过。
     let short_circuit_state = state::current_state();
     if !force_spatial_rebuild_enabled()
         && !state::fixture_preload_requested()
@@ -779,6 +807,11 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
             state::record_rebuild_attempts(attempt);
             let stamp_before = read_db_spatial_epoch_stamp().await?;
             let scan = scan_usable_pointers().await?;
+            let _snapshot = if serial_already_held {
+                None
+            } else {
+                Some(state::lock_snapshot().await)
+            };
             let _serial = if serial_already_held {
                 None
             } else {
@@ -803,8 +836,12 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
             );
             state::record_scan_stats(usable_rows, invalid_rows);
             // 重建产物立即落盘盖章（直接走内部发布：状态此刻是 Rebuilding，公开
-            persist_project_tree_now().await?;
-            AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
+            AABB_TREE_DIRTY.swap(false, Ordering::SeqCst);
+            if let Err(error) = persist_project_tree_now().await {
+                mark_aabb_tree_dirty();
+                return Err(error);
+            }
+            state::pointers_rebuilt();
             println!("空间树已从库指针重建并落盘: {entries} 条（排除无效指针 {invalid_rows} 条）");
             return Ok(entries);
         }

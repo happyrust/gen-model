@@ -20,7 +20,17 @@ fn snapshot_cannot_certify_unconverged_geometry() {
         return;
     }
     let mut failed = Vec::new();
-    for mode in ["root-idle", "batch-force", "batch-idle", "root-force"] {
+    for mode in [
+        "root-idle",
+        "batch-force",
+        "batch-idle",
+        "root-force",
+        "init-force",
+        "init-idle",
+        "queued",
+        "dirty",
+        "cancel",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let mut opt = aios_core::options::DbOption::default();
         opt.project_path = dir.path().join("projects").to_string_lossy().into_owned();
@@ -78,7 +88,14 @@ async fn exercise(mode: &str) {
     let store = ModelMemoryStore::default();
     let target = PersistTarget::converging_for_test(db, PersistMedium::Mem);
     state::set_ready_by_entries(0);
+    let initialization = mode.starts_with("init");
+    if initialization {
+        tree::persist_aabb_tree().await.unwrap();
+    }
     for x in [0.0, 20.0] {
+        if initialization {
+            break;
+        }
         let mut record = baked_record();
         record.world_bounds[0][0] += x;
         record.world_bounds[1][0] += x;
@@ -96,11 +113,67 @@ async fn exercise(mode: &str) {
             assert!(tree::snapshot_matches_pointers().await);
         }
     }
+    if mode == "dirty" {
+        tree::MARK_DURING_SAVE
+            .scope((), tree::persist_aabb_tree())
+            .await
+            .unwrap();
+        assert!(tree::persist_aabb_tree_if_dirty().await.unwrap());
+        assert!(!tree::persist_aabb_tree_if_dirty().await.unwrap());
+        tree::mark_aabb_tree_dirty();
+        assert!(
+            tree::MARK_DURING_SAVE
+                .scope((), tree::persist_aabb_tree_if_dirty())
+                .await
+                .unwrap()
+        );
+        assert!(tree::persist_aabb_tree_if_dirty().await.unwrap());
+        return;
+    }
+    if mode == "queued" {
+        use crate::store_ops::persist_writer::{LaneSender, WriteJob};
+        let (sender, rx) = LaneSender::channel(1);
+        let publication = Arc::new(state::ModelPublication::begin().await);
+        let sender = sender.with_lifetime(publication.clone());
+        sender
+            .send_async(WriteJob::new("RETURN 1;", "fixture"))
+            .await
+            .unwrap();
+        drop(sender);
+        drop(publication);
+        let queued = rx.recv_async().await.unwrap();
+        assert!(state::try_lock_snapshot().is_none());
+        drop(queued);
+        assert!(state::try_lock_snapshot().is_some());
+        assert!(state::pointer_scan_required());
+        assert!(tree::persist_aabb_tree_if_dirty().await.unwrap());
+        assert!(tree::snapshot_matches_pointers().await);
+        return;
+    }
     tree::mark_aabb_tree_dirty();
     let arrived = Arc::new(Notify::new());
     let resume = Arc::new(Notify::new());
     let writer = tree::BEFORE_TREE_SYNC.scope((arrived.clone(), resume.clone()), async {
-        if mode.starts_with("root") {
+        if initialization {
+            use crate::model::initial_persist::{default_transaction_cap, render_slice};
+            let guard = state::ModelPublication::begin().await;
+            let commit = ProjectionCommit {
+                upserts: vec![baked_record()],
+                receipt: Some(test_receipt(root, 1)),
+                ..Default::default()
+            };
+            let slice = render_slice(
+                root.dbno(),
+                &[(root, commit)],
+                None,
+                default_transaction_cap(),
+            );
+            assert!(slice.dead_letters.is_empty());
+            let tx = slice.transactions.into_iter().next().unwrap();
+            db.query(tx.sql).await.unwrap().check().unwrap();
+            tree::converge_tree_after_persist(&tx.refreshed, tx.tree_boxes, &[]).await;
+            guard.converged();
+        } else if mode.starts_with("root") {
             persist_root_on(target, &store, root).await.unwrap();
         } else {
             let out = persist_roots_batched_unacked(target, &store, root.dbno(), &[root], None)
@@ -109,6 +182,17 @@ async fn exercise(mode: &str) {
             assert!(out.failed.is_empty());
         }
     });
+    if mode == "cancel" {
+        tokio::select! {
+            _ = writer => panic!("写入未等暂停点"),
+            _ = arrived.notified() => (),
+        }
+        assert!(state::pointer_scan_required());
+        tree::persist_aabb_tree().await.unwrap();
+        assert!(!state::pointer_scan_required());
+        assert!(tree::snapshot_matches_pointers().await);
+        return;
+    }
     let reader = async {
         arrived.notified().await;
         let save = async {
@@ -122,6 +206,7 @@ async fn exercise(mode: &str) {
         let done = tokio::time::timeout(std::time::Duration::from_millis(180), &mut save)
             .await
             .is_ok();
+        assert_eq!(done, mode.ends_with("idle"));
         assert!(!tree::snapshot_matches_pointers().await);
         resume.notify_one();
         if !done {

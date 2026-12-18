@@ -72,11 +72,16 @@ impl WriteJob {
     }
 }
 
+/// 附着于排队与执行中的事务，供调用方延长资源保护期，写者无需知道资源类型。
+type WriteLifetime = Arc<dyn std::fmt::Debug + Send + Sync>;
+
 /// 许可只跟随通道中的事务，公开的 WriteJob 仍可独立构造和比较。
 #[derive(Debug)]
 pub(crate) struct QueuedJob {
     job: WriteJob,
     _charge: super::write_budget::Charge,
+    // 前台被取消后写者仍可排空已接收的事务，快照须等最后一笔结束。
+    _lifetime: Option<WriteLifetime>,
 }
 
 impl std::borrow::Borrow<WriteJob> for QueuedJob {
@@ -84,19 +89,31 @@ impl std::borrow::Borrow<WriteJob> for QueuedJob {
 }
 
 #[derive(Clone)]
-pub(crate) struct LaneSender(flume::Sender<QueuedJob>);
+pub(crate) struct LaneSender(
+    flume::Sender<QueuedJob>,
+    Option<WriteLifetime>,
+);
 
 impl LaneSender {
     pub(crate) fn channel(capacity: usize) -> (Self, flume::Receiver<QueuedJob>) {
         let (sender, receiver) = flume::bounded(capacity.max(1));
-        (Self(sender), receiver)
+        (Self(sender, None), receiver)
+    }
+
+    pub(crate) fn with_lifetime(mut self, lifetime: WriteLifetime) -> Self {
+        self.1 = Some(lifetime);
+        self
     }
 
     pub(crate) fn is_disconnected(&self) -> bool { self.0.is_disconnected() }
 
     pub(crate) async fn send_async(&self, job: WriteJob) -> Result<(), flume::SendError<WriteJob>> {
         let charge = super::write_budget::Charge::reserve(job.sql.capacity()).await;
-        self.0.send_async(QueuedJob { job, _charge: charge }).await
+        self.0.send_async(QueuedJob {
+            job,
+            _charge: charge,
+            _lifetime: self.1.clone(),
+        }).await
             .map_err(|error| flume::SendError(error.0.job))
     }
 
