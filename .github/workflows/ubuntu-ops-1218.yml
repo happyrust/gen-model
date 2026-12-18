@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,17 +20,25 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: fetchfinal
+      - name: Prepare isolated browser
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --disable-pip-version-check -q playwright==1.56.0
+          command -v google-chrome
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+      - name: ui
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >fetchfinal.sh <<'END_FILE'
-          set -eu
+          cat >ui.sh <<'END_FILE'
+          set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
-          (cd out && sha256sum -c *.sha256)
-          cmp out/*.release.json inst/release.json
           python3 stage/baseline.py check
+          python3 stage/sample.py
+          if test -f evidence/design-exit;then cat evidence/design-exit;fi
           END_FILE
           set -euo pipefail
           umask 077
@@ -42,18 +50,73 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
+          cat >walk.py <<'END_FILE'
+          import sys,time,os,hashlib,json,re,subprocess
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          base='http://127.0.0.1:31685'
+          out=Path(os.environ['RUNNER_TEMP'])
+          token=sys.stdin.read().strip()
+          assert re.fullmatch('[a-zA-Z0-9_-]{40,64}',token)
+          summary={}
+          with sync_playwright() as p:
+           browser=p.chromium.launch(executable_path=os.environ['CHROME_PATH'],headless=True,args=['--disable-dev-shm-usage','--no-first-run'])
+           ctx=browser.new_context(viewport={'width':1540,'height':1040},locale="zh-CN",timezone_id="Asia/Shanghai",service_workers="block")
+           ctx.route('**/*',lambda route:route.continue_() if route.request.url.startswith(base+'/') else route.abort())
+           page=ctx.new_page()
+           errors=[]
+           page.on('pageerror',lambda err:errors.append(type(err).__name__))
+           page.set_default_timeout(35000)
+           try:
+            page.goto(base+'/#token='+token,wait_until='domcontentloaded')
+            page.wait_for_function("""()=>{let t=document.querySelector('#services-tbody');return t&&t.querySelectorAll('tr').length>=4&&t.innerText.includes('rs-server')&&document.querySelector('#kpi-svc-val').innerText.includes('4')}""",timeout=45000)
+            page.wait_for_function("()=>document.querySelector('#conn-text') && document.querySelector('#conn-text').innerText.includes('更新')")
+            summary['initial']=page.locator('#conn-text').first.inner_text()
+            summary['kpi']=page.locator('#kpi-svc-val').inner_text()
+            summary['services']=page.locator('#services-tbody').inner_text()[:700]
+            assert token not in page.url
+            assert token not in page.locator('body').inner_text()
+            reply=ctx.request.get(base+'/v1/status',headers={'Authorization':'Bearer '+token}).json()
+            assert all(s['state']=='ok' for s in reply['services'])
+            assert sorted(s['port'] for s in reply['services'])==list(range(31681,31685))
+            summary['ports']=[s['port'] for s in reply['services']]
+            page.wait_for_function("""(v)=>{const c=document.querySelector('#conn-text');return c&&c.innerText!==v&&c.innerText.includes('更新')}""",arg=summary['initial'],timeout=55000)
+            summary['updated']=page.locator('#conn-text').first.inner_text()
+            summary['title']=page.title()
+            summary['errors']=errors
+            page.screenshot(path=str(out/'dashboard.png'))
+            print('BROWSER',json.dumps(summary,ensure_ascii=False))
+            assert not errors
+            assert summary['kpi'].startswith('4')
+            (out/'ui.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+           except Exception as e:
+            print('UI failure',type(e).__name__)
+            body=page.locator('body').inner_text()
+            if token not in body:
+             print('ui excerpt',body[:1200])
+             page.screenshot(path=str(out/'dashboard.png'))
+            raise RuntimeError('UI test failed') from None
+           finally:
+            ctx.close()
+            browser.close()
+          END_FILE
+
+          export CHROME_PATH=$(command -v google-chrome)
+          socket="$RUNNER_TEMP/monitor.sock"
+          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -fNM -S "$socket" -L 127.0.0.1:31685:127.0.0.1:31685 "$user@$host"
+          trap 'ssh -S "$socket" -O exit "$user@$host" >/dev/null 2>&1 || true' EXIT
+          set +e
+          ssh -S "$socket" "$user@$host" 'cat /opt/plant-monitor-20261218-4a53638b1/inst/run/gui/agent.token' | env -u SSHPASS "$RUNNER_TEMP/browser/bin/python" walk.py
+          ui=$?
+          set -e
+          echo "ui_exit=$ui"
 
            set +e
-           remote 'bash -s' <fetchfinal.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <ui.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
-
-          if [ "$result" = 0 ];then
-           mkdir -p delivery
-           remote "cd /opt/plant-monitor-20261218-4a53638b1/out && tar -cf - *.tar.gz *.sha256 *.release.json" | tar -xf - -C delivery
-           (cd delivery && sha256sum -c *.sha256)
-          fi
+          test "$ui" = 0
            exit "$result"
       - name: Seal evidence
         if: always()
@@ -90,11 +153,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" $(find delivery -type f 2>/dev/null || true)
+          python3 seal.py "$RUNNER_TEMP/checked.txt" $(find "$RUNNER_TEMP" -maxdepth 1 -type f \( -name dashboard.png -o -name ui.json \))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-fetchfinal
+          name: sealed-ui
           path: sealed/
           retention-days: 2
           if-no-files-found: error
