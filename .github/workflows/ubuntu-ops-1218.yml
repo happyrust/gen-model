@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,34 +20,36 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: Fetch the exact deployed web acceptance suite
-        uses: actions/checkout@v4
-        with:
-          repository: happyrust/plant3d-web
-          ref: 653c9b96515874cc65ad864ea490875f7d684e48
-          path: web
-          sparse-checkout: scripts
-          persist-credentials: false
-      - name: Prepare standalone browser tests
-        run: |
-          set -euo pipefail
-          command -v google-chrome
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
-          mkdir -p "$RUNNER_TEMP/run"
-          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
-          cd "$RUNNER_TEMP/run"
-          npm install --ignore-scripts --no-fund --no-audit playwright@1.56.0
-      - name: reviewcases
+      - name: pms-status
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >reviewcases.sh <<'END_FILE'
+          cat >pms-status.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check
-          python3 stage/sample.py
+          date -u
+          python3 - <<'PY'
+          import urllib.request as u,time,os,sys,subprocess,json,re,pathlib,collections
+          sys.path.insert(0,'stage')
+          from sample import request
+          for port in [31684,3100,80]:
+           for route in ['/version.json','/api/review/health','/api/v1/health']:
+            try:
+             j=request(port,route,timeout=10)
+             print(port,route,200,{k:j[k] for k in ('version','build_id','commit','status') if k in j})
+            except Exception as err: print(port,route,getattr(err,'code',type(err).__name__))
+          t=subprocess.run(['systemctl','show','aios-database.service','-p','SubState','-p','Result','-p','NRestarts','-p','ExecMainStatus'],text=True,capture_output=True);print(t.stdout)
+          lines=subprocess.run(['journalctl','--unit=aios-database.service','--no-pager','-n','140','-o','cat'],text=True,capture_output=True).stdout.splitlines()
+          safe=set()
+          for line in lines:
+           if re.search('panic|failed to|error:|失败|缺少|缺失|错误|不存在|mismatch|冲突|invalid|拒绝|port in use|unable to start|Error ',line,re.I) and not re.search('secret|password|token|Authorization|passwd|://.*@|[_-]PASS|cookie|Bearer|密码|口令|key=',line,re.I):
+            line=re.sub(r'(?:\d+\.){3}\d+(:\d+)?|[A-Za-z0-9_+/=-]{32,}','[redacted]',line)
+            line=re.sub(r'\x1b\[[0-9;]*m|^\[?\d{4}-.{19,27} ','',line)
+            safe.add(line[:210])
+          print('non-sensitive service diagnostics',sorted(safe)[:5])
+          PY
           END_FILE
           set -euo pipefail
           umask 077
@@ -60,34 +62,8 @@ jobs:
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
-          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
-          mkdir -p "$OUT_DIR"
-          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
-          tunnel=$!
-          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
-          for poll in $(seq 1 30);do
-            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
-            kill -0 "$tunnel" || exit 3
-            sleep 1
-          done
-          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
-          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
-          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
-          set +e
-          (
-            cd "$RUNNER_TEMP/run"
-            unset SSHPASS
-            node online-review-acceptance.mjs smoke > "$OUT_DIR/smoke.log" 2>&1
-            echo "smoke=$?"
-            node online-review-acceptance.mjs all > "$OUT_DIR/all.log" 2>&1
-            echo "all=$?"
-            grep -hE '步骤|^✓ (TC|RESAVE|SMOKE)|^✗ (TC|RESAVE|SMOKE)|^fatal:' "$OUT_DIR/"*.log | cut -c1-144 | head -20
-          )
-          set -e
-          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
-
            set +e
-           remote 'bash -s' <reviewcases.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <pms-status.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -127,11 +103,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-reviewcases
+          name: sealed-pms-status
           path: sealed/
           retention-days: 2
           if-no-files-found: error
