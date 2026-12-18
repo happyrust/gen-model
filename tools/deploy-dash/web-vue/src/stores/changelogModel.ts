@@ -60,7 +60,7 @@ export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
   {
     id: '2026-12-18-deploy-dash-0.2.6',
     date: '2026-12-18',
-    headline: '本机网页快速部署与监控面板使用向导',
+    headline: '网页快速部署、外网访问和元数据验收',
     tag: 'deploy-dash 0.2.6',
     sections: [
       {
@@ -68,8 +68,8 @@ export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
         compLabel: '监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
         version: '0.2.6 (Web 0.3.16)',
         items: [
-          '在部署电脑上打开监控网页，点「快速部署」配置工程、启动服务。默认仅本机访问，必备数据就绪后自动进入监控部署面板。',
-          '在「使用向导」中查看在册房间数、选择设计库，按房间打开 Plant UI 三维模型。已有模型可直接查看，生成新模型前会提示确认库号。',
+          '工程部署在本机，默认本机和外网可访问。必备数据就绪后自动进入监控部署面板。',
+          '在「使用向导」中查看房间数、选库生成模型，进入「元数据验收」比对元数据预览与 Plant UI 三维数据接口。',
           '展开「访问不了？检查数据库和服务端口」查看各项端口和状态，可直接进入对应设置与日志。'
         ]
       }

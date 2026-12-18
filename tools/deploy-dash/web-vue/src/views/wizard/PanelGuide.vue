@@ -7,12 +7,40 @@ import { useUiStore } from '../../stores/uiStore';
 import { fmtFileSize } from '../../domain/core.js';
 import RoomDiagnostics from './RoomDiagnostics.vue';
 import ServiceHelp from './ServiceHelp.vue';
+import { useStatusStore } from '../../stores/statusStore';
+import { useFleetStore } from '../../stores/fleetStore';
+import { serviceWebUrl } from '../../domain/status.js';
 
 const flow = useDeploymentStore();
 const db = useDbnumsStore();
 const rooms = useRoomsStore();
 const ui = useUiStore();
 const guide = ref<HTMLElement>();
+const status = useStatusStore();
+const fleet = useFleetStore();
+const metadata = computed(() => ui.curView === 'meta-rules');
+const server = computed(() => {
+  const st = status.lastStatus;
+  if (!st || status.connView.wrapStale || !flow.connected) return '';
+  const rs = st.services?.find((item: { name: string }) => item.name === 'rs_server');
+  if (!rs || rs.enabled === false || rs.state !== 'ok') return '';
+  const url = serviceWebUrl(rs, st, fleet.activeBase, fleet.origin);
+  if (!url) return '';
+  try {
+    const target = new URL(url, location.origin);
+    if (target.username || target.password || !/^https?:$/.test(target.protocol)) return '';
+    target.hash = '';
+    target.search = '';
+    return target.href.endsWith('/') ? target.href : target.href + '/';
+  } catch { return ''; }
+});
+function openMetadata(path: 'metadata' | 'meta-data' | 'api/docs') {
+  if (server.value) window.open(server.value + path, '_blank', 'noopener,noreferrer');
+}
+function showMetadata() {
+  ui.showPanelGuide('meta-rules');
+  void nextTick(() => guide.value?.scrollIntoView?.({ block: 'nearest' }));
+}
 const topics = [
   { step: 4, title: '查看房间数' }, { step: 5, title: '选库生成模型' }, { step: 6, title: '打开模型' }
 ] as const;
@@ -52,13 +80,31 @@ function choose(mode: 'quick' | 'all' | 'clear') {
     <div class="guide-heading">
       <strong>监控部署面板 · 使用向导</strong>
       <div class="guide-actions">
-        <button v-for="t in topics" :key="t.step" class="btn-sm" :class="{ primary: t.step === flow.step }"
-          :aria-current="t.step === flow.step ? 'step' : undefined" @click="flow.showPanel(t.step)">{{ t.title }}</button>
+        <button v-for="t in topics" :key="t.step" class="btn-sm" :class="{ primary: !metadata && t.step === flow.step }"
+          :aria-current="!metadata && t.step === flow.step ? 'step' : undefined" @click="flow.showPanel(t.step)">{{ t.title }}</button>
+        <button id="guide-metadata" class="btn-sm" :class="{ primary: metadata }"
+          :aria-current="metadata ? 'step' : undefined" @click="showMetadata">元数据验收</button>
       </div>
       <button class="btn-sm ghost" @click="flow.finish()">关闭提示</button>
     </div>
     <p v-if="flow.resourceNotice" class="guide-note">{{ flow.resourceNotice }}</p>
-    <template v-if="flow.step === 4">
+    <template v-if="metadata">
+      <p><strong>{{ flow.project?.name }} · MDB {{ flow.project?.mdb }}</strong>　先在下方核对当前规则集和映射，再选一个已生成设计库中的构件。记录它的参考号。</p>
+      <div class="guide-actions">
+        <button id="guide-preview-meta" class="primary" :disabled="!server" @click="openMetadata('metadata')">打开元数据预览 ↗</button>
+        <button :disabled="!server" @click="openMetadata('meta-data')">结果对比 ↗</button>
+        <button id="guide-plant-data" :disabled="!server" @click="status.openServiceWeb('rs_server')">打开 Plant UI · 三维数据接口 ↗</button>
+        <button :disabled="!server" @click="openMetadata('api/docs')">接口说明 ↗</button>
+      </div>
+      <p v-if="!server" class="guide-note" role="status">请检查代理连接和 rs-server 状态。元数据与三维数据接口需要当前站点的 rs-server。</p>
+      <ol>
+        <li>元数据预览中选专业和对象类，输入参考号，点「生成预览」。打开实例详情，查看属性与 JSON。若没有实例，点「诊断范围」核对类型和范围。</li>
+        <li>三维数据接口在 Plant UI 的「创建 → 普通提资」。先搜索参考号并选中构件，填写标题，选择匹配的提资内容，点「添加」再点「预览」。验收不点「提交」。</li>
+        <li>核对两边的工程、参考号、实例编码和关键属性。实例非空且数据一致才算通过。外网使用者还需从授权设备复查页面和模型。</li>
+      </ol>
+      <p>预览接口顺序为 GET /api/metadata/meta → POST /api/metadata/previews → GET /api/metadata/previews/{id}。使用任务返回的 previewId，检查状态为 done 和实际实例内容。</p>
+    </template>
+    <template v-else-if="flow.step === 4">
       <div class="guide-summary">
         <span>在册房间 <b>{{ flow.roomCount ?? '—' }}</b></span>
         <span v-if="flow.panels">面板就绪 <b>{{ flow.panels.ready }}/{{ flow.panels.total }}</b></span>
@@ -99,12 +145,12 @@ function choose(mode: 'quick' | 'all' | 'clear') {
       </div>
       <p v-if="flow.preview?.room.missing_panel_refnos?.length" class="guide-note">该房间仍有面板未就绪，已关联的构件可以单独显示。</p>
       <p v-if="receipt" role="status" :class="flow.opened ? 'guide-ok' : 'guide-note'">{{ receipt }}</p>
-      <p>打开模型后，在房间树展开专业和构件，用眼睛图标控制显示。没有可预览房间时，可从面板上方的 plant-ui 进入模型树，或返回「选库生成模型」。</p>
+      <p>超过 200 个模型时，在左上角核对数量并确认加载。打开模型后，在房间树展开专业和构件，用眼睛图标控制显示。没有可预览房间时，可从面板上方的 plant-ui 进入模型树，或返回「选库生成模型」。</p>
     </template>
-    <p v-if="(flow.issue || flow.message) && !(flow.step === 6 && !flow.draft.selected.length && !flow.serviceIssue)" class="guide-note" role="status">{{ flow.issue || flow.message }}
+    <p v-if="!metadata && (flow.issue || flow.message) && !(flow.step === 6 && !flow.draft.selected.length && !flow.serviceIssue)" class="guide-note" role="status">{{ flow.issue || flow.message }}
       <button class="btn-sm" :disabled="flow.loading" @click="flow.refresh()">重新检查</button>
     </p>
-    <RoomDiagnostics v-if="flow.step !== 5" @rules="inspectRules" />
+    <RoomDiagnostics v-if="!metadata && flow.step !== 5" @rules="inspectRules" />
     <ServiceHelp />
     <div class="guide-shortcuts">
       <span>继续探索</span>

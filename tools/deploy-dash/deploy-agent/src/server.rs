@@ -28,6 +28,7 @@ use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
 #[path = "increment_verifications.rs"]
 mod increment_verifications;
+mod boot_recovery;
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
 use crate::state::{self, Extras, Snap};
@@ -252,6 +253,7 @@ pub(crate) struct Site {
     watchdog: Mutex<Watchdog>,
     /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
     watchdog_save: tokio::sync::Mutex<()>,
+    watchdog_error: Mutex<Option<String>>,
     verification_mock: Mutex<increment_verifications::Mock>,
     /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
@@ -288,6 +290,7 @@ impl Site {
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
+            watchdog_error: Mutex::new(None),
             verification_mock: Mutex::new(Default::default()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
@@ -467,6 +470,7 @@ struct OtherSite {
 }
 
 pub(crate) struct Shared {
+    boot: boot_recovery::Runtime,
     pub(crate) cfg: AgentConfig,
     addr: Mutex<SocketAddr>,
     instance: String,
@@ -668,7 +672,7 @@ impl Shared {
         let entry = AuditEntry {
             t: timefmt::now_iso(),
             from_ip: crate::watchdog::FROM.to_string(),
-            client: crate::watchdog::BY.to_string(),
+            client: if action.starts_with("boot.") { "开机恢复" } else {crate::watchdog::BY}.to_string(),
             site: site.name.clone(),
             action: action.to_string(),
             args,
@@ -832,7 +836,8 @@ impl Shared {
 
     /// 一份新快照之后问一次守护（规范 045）：要做的事交给这个站点的执行任务（[`watchdog_exec`]），这里不等锁、不碰盘。
     fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<WatchdogTodo>) {
-        let Some(sample) = sample_of(site) else { return };
+        let Some(mut sample) = sample_of(site) else { return };
+        self.boot.filter(site,&mut sample);
         let actions = lock(&site.watchdog).observe(&sample, &watchdog_now());
         for a in actions {
             let _ = todo.send(WatchdogTodo::Act(a));
@@ -1036,7 +1041,9 @@ pub(crate) async fn start_agent_with_guard(
         .unwrap_or_default();
     let (site_watchdog, watchdog_note) = open_watchdog(&config, &config.root);
     let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines, site_watchdog));
+    *lock(&default_site.watchdog_error) = watchdog_note.clone();
     let shared = Arc::new(Shared {
+        boot: boot_recovery::Runtime::new(&config),
         addr: Mutex::new(addr),
         instance,
         started_at: timefmt::now_iso(),
@@ -1171,8 +1178,9 @@ pub(crate) async fn start_agent_with_guard(
         Err(e) => shared.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
     }
     let broker_task = tokio::spawn(broker_retry_loop(shared.clone(), shutdown_rx.clone()));
+    let recovery = tokio::spawn(boot_recovery::run(shared.clone(), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
-    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task] })
+    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task, recovery] })
 }
 
 /// `desired = running` 但进程不在时，每 60 秒再拉一次。同一种失败只记一次日志，免得刷屏。
@@ -1263,6 +1271,7 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     backend.start(sink);
     let (site_watchdog, watchdog_note) = open_watchdog(&sh.cfg, &root);
     let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines, site_watchdog));
+    *lock(&site.watchdog_error) = watchdog_note.clone();
     {
         let mut logs = lock(&site.logs);
         for l in restored {
@@ -1279,12 +1288,16 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
 }
 
 /// 一个站点的守护：照 `agent.toml [watchdog]` 建，读回上次存在 `run\gui\watchdog.json` 的开关、暂停和最近的记录。
-/// 读不了回一句原因，调用方写进代理日志；守护照缺省起来。
+/// 配置异常时保持关闭，原文件交给管理员核对。
 fn open_watchdog(cfg: &AgentConfig, root: &Path) -> (Watchdog, Option<String>) {
     match watchdog::load(&site_paths::watchdog_json(root)) {
         Ok(Some(saved)) => (Watchdog::restore(cfg.watchdog.clone(), saved), None),
         Ok(None) => (Watchdog::new(cfg.watchdog.clone()), None),
-        Err(e) => (Watchdog::new(cfg.watchdog.clone()), Some(format!("服务守护：{e}。这次照缺省起来：开关照 agent.toml，没有暂停的服务"))),
+        Err(e) => {
+            let mut safe = cfg.watchdog.clone();
+            safe.enabled = false;
+            (Watchdog::new(safe), Some(format!("服务守护：{e}。暂不自动重启，请先修复守护记录")))
+        }
     }
 }
 
@@ -1320,6 +1333,9 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             }
             _ = tick.tick() => {
                 ticks += 1;
+                if ticks % 10 == 0 && lock(&site.watchdog_error).is_some() {
+                    let _ = watchdog_tx.send(WatchdogTodo::Settle);
+                }
                 let s = sh.clone();
                 let st = site.clone();
                 let do_gc = ticks % 3600 == 0;
@@ -1412,19 +1428,27 @@ async fn watchdog_restart(sh: &Arc<Shared>, site: &Arc<Site>, svc: SvcName, pid:
             return skip(format!("{e}，当作有 stack 命令在跑"));
         }
     }
+    let _dispatch = sh.boot.submit.lock().await;
+    if boot_recovery::automatic_busy(sh) {return skip("另一自动任务或升级进行中".into())}
     let _submitting = site.submit.lock().await;
     if let Some(id) = site.active_job_id() {
         return skip(format!("任务 #{id} 在跑，等它结束"));
     }
-    let still_gone = sample_of(site).is_some_and(|s| s.services.iter().any(|v| v.svc == svc && v.gone()));
+    let still_gone = site.fresh_stack().is_some() && sample_of(site).is_some_and(|mut s| {
+        sh.boot.filter(site, &mut s);
+        s.services.iter().any(|v| v.svc == svc && v.gone())
+    });
     if !lock(&site.watchdog).confirm(svc, still_gone) {
         return;
     }
     let jr = JobRequest { kind: JobKindName::Start, args: JobArgs { service: Some(svc), ..Default::default() }, confirm: false, note: why.clone() };
-    let (label, chain) = match plan(&jr) {
+    let (label, mut chain) = match plan(&jr) {
         Ok(p) => p,
         Err(e) => return skip(e),
     };
+    if cfg!(windows) && !site.mock {
+        chain = vec![BackendCommand::RecoverService(svc, None)];
+    }
     let new = NewJob { kind: jr.kind, args: jr.args, label: label.clone(), by: watchdog::BY.into(), from: watchdog::FROM.into(), confirm: false, note: why.clone(), chain };
     let s = site.clone();
     let created = tokio::task::spawn_blocking(move || {
@@ -1486,7 +1510,7 @@ fn job_outcome(info: &proto::JobInfo) -> (bool, String) {
 }
 
 /// 守护要存盘的东西（开关、暂停、最近的记录）变了就写 `run\gui\watchdog.json`（规范 045 Q7）。
-/// 写不进去记一行代理日志，下次再变时连同这次的一起写。
+/// 写入失败保留脏标记。下次事件或定时检查时重试。
 async fn save_watchdog(sh: &Shared, site: &Site) {
     let _one = site.watchdog_save.lock().await;
     let saved = {
@@ -1497,12 +1521,24 @@ async fn save_watchdog(sh: &Shared, site: &Site) {
         w.saved()
     };
     let path = site_paths::watchdog_json(&site.root);
-    let err = match tokio::task::spawn_blocking(move || watchdog::store(&path, &saved)).await {
-        Ok(Ok(())) => return,
+    let err = match tokio::task::spawn_blocking(move || {
+        watchdog::load(&path)?;
+        watchdog::store(&path, &saved)
+    }).await {
+        Ok(Ok(())) => {
+            *lock(&site.watchdog_error) = None;
+            return;
+        }
         Ok(Err(e)) => e,
         Err(e) => format!("存盘时出了异常：{e}"),
     };
-    sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+    lock(&site.watchdog).retry_save();
+    let mut error = lock(&site.watchdog_error);
+    if error.as_ref() != Some(&err) {
+        sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+        site.notify(NoticeKind::Warning, "守护记录未保存".into(), "将自动重试，请检查目录权限和磁盘空间".into());
+    }
+    *error = Some(err);
 }
 
 /// `GET /v1/watchdog`：快照里那一节，外加最近 20 次自动重启（新的在前）。
@@ -1511,36 +1547,64 @@ fn h_watchdog(site: &Site) -> Response {
     json(200, &view.response(AGENT_VERSION))
 }
 
-/// `PUT /v1/watchdog`：开关。关了再开，暂停都清掉（规范 Q5）。存完盘、记了审计 `watchdog.set`、重发了快照才回，回的和 `GET` 一样。
-async fn h_watchdog_set(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
-    let body = match parse_body::<proto::WatchdogSetRequest>(req) {
-        Ok(b) => b,
-        Err(r) => return r,
+// 同一保存锁下，写盘成功后才提交内存和审计。阻塞 I/O 不占用事件泵线程。
+async fn change_watchdog(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, change: WatchdogChange) -> Response {
+    let (action, args) = match change {
+        WatchdogChange::Set(on) => ("watchdog.set", serde_json::json!({"enabled":on})),
+        WatchdogChange::Resume(svc) => ("watchdog.resume", serde_json::json!({"service":svc})),
     };
-    lock(&site.watchdog).set_enabled(body.enabled);
-    sh.audit(req, "watchdog.set", serde_json::json!({ "enabled": body.enabled }), None, None, "ok");
-    sh.agent_log(LogLevel::Info, format!("{}服务守护{}", site.tag(), if body.enabled { "打开了" } else { "关掉了" }));
-    save_watchdog(sh, site).await;
-    sh.publish(site);
+    let _one = site.watchdog_save.lock().await;
+    let target = site.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = site_paths::watchdog_json(&target.root);
+        let mut current = lock(&target.watchdog);
+        watchdog::load(&path)?;
+        let mut next = current.clone();
+        match change {
+            WatchdogChange::Set(on) => next.set_enabled(on),
+            WatchdogChange::Resume(svc) if !next.resume(svc) => return Ok(false),
+            _ => {}
+        }
+        watchdog::store(&path, &next.saved())?;
+        next.take_dirty();
+        *current = next;
+        Ok::<_, String>(true)
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Err(e) => {
+            *lock(&site.watchdog_error) = Some(e.clone());
+            sh.audit(req, action, args, None, None, "failed");
+            sh.agent_log(LogLevel::Error, format!("{}守护设置未保存：{e}",site.tag()));
+            return err(500, "watchdog_save_failed", "守护设置未保存，已保留原设置。请检查文件、目录权限和磁盘空间");
+        }
+        Ok(changed) => {
+            sh.audit(req, action, args, None, None, if changed {"ok"} else {"not_paused"});
+            if changed {
+                *lock(&site.watchdog_error) = None;
+                sh.agent_log(LogLevel::Info, format!("{}服务守护设置已保存：{action}", site.tag()));
+                sh.publish(site);
+            }
+        }
+    }
     h_watchdog(site)
 }
 
-/// `POST /v1/watchdog/resume`：恢复一个暂停了的服务，窗口里的次数从头数（规范 Q5）。服务名不认识回 400；
-/// 没暂停回 200、什么都不改，审计结果记 `not_paused`。
-async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
-    let svc = match parse_body::<proto::WatchdogResumeRequest>(req) {
-        Ok(b) if b.service.index().is_some() => b.service,
-        Ok(_) => return err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
-        Err(r) => return r,
-    };
-    let resumed = lock(&site.watchdog).resume(svc);
-    sh.audit(req, "watchdog.resume", serde_json::json!({ "service": svc }), None, None, if resumed { "ok" } else { "not_paused" });
-    if resumed {
-        sh.agent_log(LogLevel::Info, format!("{}服务守护：恢复了{}的自动重启", site.tag(), svc.title()));
-        save_watchdog(sh, site).await;
-        sh.publish(site);
+#[derive(Clone, Copy)]
+enum WatchdogChange { Set(bool), Resume(SvcName) }
+
+async fn h_watchdog_set(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    match parse_body::<proto::WatchdogSetRequest>(req) {
+        Ok(b) => change_watchdog(sh, site, req, WatchdogChange::Set(b.enabled)).await,
+        Err(r) => r,
     }
-    h_watchdog(site)
+}
+
+async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    match parse_body::<proto::WatchdogResumeRequest>(req) {
+        Ok(b) if b.service.index().is_some() => change_watchdog(sh, site, req, WatchdogChange::Resume(b.service)).await,
+        Ok(_) => err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
+        Err(r) => r,
+    }
 }
 
 async fn accept_loop(
@@ -1766,6 +1830,7 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "config", "project"] | ["v1", "config", "services"] | ["v1", "config", "rooms"] => "PUT",
         ["v1", "config", "apply"] | ["v1", "config", "rooms", "preview"] => "POST",
         // 服务守护（规范 045）
+        ["v1", "boot-start"] => "GET",
         ["v1", "watchdog"] => "GET, PUT",
         ["v1", "watchdog", "resume"] => "POST",
         // 自动升级（设计第 4 节）
@@ -1839,6 +1904,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "jobs", id, "skip"]) => h_job_skip(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
+        ("GET", ["v1", "boot-start"]) => boot_recovery::status(sh, site, &req).await,
         ("GET", ["v1", "watchdog"]) => h_watchdog(site),
         ("PUT", ["v1", "watchdog"]) => h_watchdog_set(sh, site, &req).await,
         ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
@@ -2813,6 +2879,7 @@ fn token_even_when_open(path: &str) -> bool {
     matches!(
         segs.as_slice(),
         ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
+            | ["v1", "boot-start"] | ["v1","sites",_,"boot-start"]
             | ["v1", "db-hex"]
             | ["v1", "project", "elements"]
             | ["v1", "sites", _, "db-hex"]
@@ -3098,6 +3165,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if cfg!(windows) && !site.read_only { caps.push(crate::boot::CAP.into()); }
     if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
     }

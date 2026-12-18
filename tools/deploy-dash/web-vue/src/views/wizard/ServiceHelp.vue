@@ -38,7 +38,7 @@ function logs(name: string) { useLogStore().focusLog(name); }
     <p>在「概览与日志」点「自检」。服务未启动时先查日志，端口被占用时在设置中改用空闲端口。保存并热更新可能重启相关服务。</p>
     <p>Windows 可在部署电脑的 PowerShell 中运行以下命令。根据设置输入主机名与上表对应的端口。本机服务通常填写 localhost。</p>
     <code>Test-NetConnection -ComputerName (Read-Host '主机名') -Port (Read-Host '端口')</code>
-    <p>TcpTestSucceeded 为 False 时检查服务是否监听、访问范围和防火墙。为 True 仅表示端口可达，还要核对数据库登录和应用日志。仅本机模式不接受其他电脑连接，无需对外开放数据库。</p>
+    <p>TcpTestSucceeded 为 False 时检查服务是否监听、访问范围和防火墙。为 True 仅表示端口可达，还要核对数据库登录和应用日志。外网还需检查防火墙、网关和端口映射。请从获授权的外部电脑实际打开页面，数据库端口无需对外开放。</p>
     <button class="btn-sm" @click="ui.switchView('overview')">去概览与日志</button>
   </details>
 </template>

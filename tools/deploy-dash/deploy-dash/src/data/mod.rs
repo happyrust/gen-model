@@ -88,6 +88,7 @@ pub enum Command {
     Up,
     Down { force: bool },
     StartService(Svc),
+    RecoverService(Svc, Option<(u64,u64)>),
     StopService { svc: Svc, force: bool },
     RestartService(Svc),
     /// 生成模型：只给点名的库（= `stack init <库号…> [-AllowDegradedRooms]`：解析进数据库并生成模型）。

@@ -115,9 +115,9 @@ function selectAll(e: Event): void {
         </div>
         <div id="site-mdb-msg" :class="v.mdbMsgCls" role="status">{{ v.mdbMsgText }}</div>
         <button v-if="v.guided" type="button" class="guided-advanced" :aria-expanded="v.advanced" @click="v.advanced = !v.advanced">{{ v.advanced ? '收起' : '展开' }}高级设置 · 网络、数据库及端口</button>
-        <p v-if="v.guided" class="guided-help">默认仅本机访问。后端和 rs-server 需要连接数据库。先核对数据库地址、端口和账号，再检查各服务端口是否重复或被占用。切换到全部网卡会扩大访问范围。</p>
+        <p v-if="v.guided" class="guided-help">默认允许本机和外网访问工程服务。外部连接需有可达地址和授权，公网请通过受控网关或 VPN。数据库保持本机连接，无需开放数据库端口。</p>
         <label for="site-loopback">访问范围</label>
-        <div class="select-wrap"><select id="site-loopback" ref="loopbackEl"><option value="true">只有本机（127.0.0.1）</option><option value="false">全部网卡（0.0.0.0，局域网和公网）</option></select></div>
+        <div class="select-wrap"><select id="site-loopback" ref="loopbackEl"><option value="true">只有本机（127.0.0.1）</option><option value="false">本机和外网（全部网卡）</option></select></div>
         <label for="site-db-host">数据库 IP</label><input id="site-db-host" ref="dbHostEl" type="text" :placeholder="v.placeholders.dbHost">
         <label for="site-db-user">数据库用户名</label><input id="site-db-user" ref="dbUserEl" type="text" :placeholder="v.placeholders.dbUser">
         <label for="site-db-pass">数据库密码</label><input id="site-db-pass" ref="dbPassEl" type="password" autocomplete="new-password" :placeholder="v.placeholders.dbPass">
