@@ -20,46 +20,63 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: init
+      - name: testremote
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >init.sh <<'END_FILE'
+          cat >testremote.sh <<'END_FILE'
+          set -u
+          cd /opt/plant-monitor-20261218-4a53638b1
+          if test -f stage/sample.py; then
+            python3 stage/sample.py
+            python3 - <<'PY'
+          import sys
+          sys.path.insert(0,'stage')
+          from sample import *
+          for p,path,auth in [(31682,'/api/v1/health',False),(31685,'/v1/status',True),(31685,'/v1/info',True),(31685,'/v1/rooms?fresh=1',True),(31685,'/v1/dbnums',True),(31683,'/api/metadata/meta',False)]:
+           try:
+            j=request(p,path,auth)
+            print(path, list(j.keys())[:32])
+            if path.endswith('/health'):
+             print('health',j['status'],j.get('build_id'),j.get('initialization',{}).get('status'),j.get('initialization',{}).get('model_ready'))
+             print('essential',str({k:v for k,v in j.get('essential_data',{}).items() if isinstance(v,(int,str))})[:300])
+             print('rooms',str({k:v for k,v in j.get('room_build',{}).get('resident',{}).items() if isinstance(v,(int,str))})[:500])
+            if 'services' in j: print('services',[(s['name'],s['state'],s['port'],s['version'],s['ours'],s['pid']) for s in j['services']],j['stack'])
+            if path.endswith('info'): print(j['mock'],j['name'],j['stack_version'],j['root'])
+            if path.endswith('fresh=1'):print('rooms',len(j['rooms']),j['state'],j['counts'],j.get('owed_dbnums'))
+            if path.endswith('dbnums'):print('dbnums',len(j['dbnums']))
+            if path.endswith('meta'):print('metadata',j.get('version'),j.get('project',{}).get('name'))
+           except Exception as ex:print('failure',type(ex).__name__,getattr(ex,'code',''))
+          PY
+          fi
+          if test -f inst/run/gui/agent.token;then python3 stage/verify.py || true;fi
           set -euo pipefail
           umask 077
           cd /opt/plant-monitor-20261218-4a53638b1
           test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
-          exec 8>stage/init.lock
-          flock -n 8
-          python3 stage/baseline.py check
-          systemctl is-active plant-1218-stack.service plant-1218-agent.service
-          for attempt in $(seq 1 120);do
-           if curl -fsS --max-time 10 http://127.0.0.1:31682/api/v1/health | jq -e '.status == "ok" and .essential_data.verdict=="ready" and .room_build.resident.status=="ready"' >/dev/null; then break;fi
-           sleep 4
-          done
-          cd inst
-          ./stack.sh status -Json | bin/jq -c '{services:[.services[]|{name,port,pid,state}],rooms,essential,storage_version}'
-          ./stack.sh smoke | tee ../evidence/smoke-start.txt
-          cd ..
-          python3 stage/sample.py
-          if ! test -e evidence/verified-startup.json;then python3 stage/verify.py;fi
-          test "$(awk '/MemAvailable/{print $2}' /proc/meminfo)" -gt 1340000
-          test ! -f evidence/design-started
-          cat >stage/initialize.sh <<'BASH'
-          set -euo pipefail
-          umask 077
-          trap 'echo $? > ../evidence/design-exit' EXIT
-          for db in 8000 7997;do
-            date -u >>../evidence/design-phase
-            echo "db=$db" >>../evidence/design-phase
-            ./stack.sh init "$db" > "../evidence/init-$db.log" 2>&1
-            echo "finished $db" >>../evidence/design-phase
-          done
-          BASH
-          systemd-run --quiet --unit=plant-1218-initialize --collect -p MemoryMax=156M -p CPUQuota=55% -p UMask=0077 --working-directory="$PWD/inst" /bin/bash "$PWD/stage/initialize.sh" 8>&-
-          date -u >evidence/design-started
-          cat evidence/design-started
+          date -u
+          for svc in plant-1218-stack plant-1218-agent plant-1218-initialize plant-1218-sample;do echo "$svc";systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus -p NRestarts "$svc.service" || :;done
+          ls -lah out | awk '{print $5,$NF}'
+          test -f stage/baseline.py && python3 stage/baseline.py check || :
+          if test -f stage/sample.py;then python3 stage/sample.py || :;fi
+          if test -f evidence/up.txt;then tail -14 evidence/up.txt;fi
+          if test -f evidence/doctor.txt;then tail -6 evidence/doctor.txt;fi
+          if test -f evidence/design-started;then
+             cat evidence/design-phase; cat evidence/design-exit || :
+             for f in evidence/init-*.log;do tail -4 "$f" | cut -c1-400;done
+          fi
+          if test -f evidence/memory.jsonl;then tail -2 evidence/memory.jsonl;fi
+          if test -f inst/stack.toml;then
+            (cd inst; ./stack.sh status -Json | bin/jq -c '{services:[.services[]|{name,pid,state,port,version}],rooms,essential,storage_version}') || :
+            for service in rs_server database backend frontend;do
+              if test -d "inst/logs/$service";then
+                 for f in inst/logs/"$service"/*.log;do
+                  grep -iE ' ERROR |panicked|fatal|failed to start|异常|error:|启动失败| failed: ' "$f" | grep -viE 'token|pass(word)?|secret|user=|credential|://[^ ]*@' | tail -4 | cut -c1-210 || :
+                 done
+              fi
+            done
+          fi
           END_FILE
           set -euo pipefail
           umask 077
@@ -189,7 +206,7 @@ jobs:
           tar -cf - verify.py | remote 'umask 077; cd /opt/plant-monitor-20261218-4a53638b1/stage && tar -xf -'
 
            set +e
-           remote 'bash -s' <init.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <testremote.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -233,7 +250,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-init
+          name: sealed-testremote
           path: sealed/
           retention-days: 2
           if-no-files-found: error
