@@ -10,63 +10,53 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 4a53638b18f98d1e655ba83825095a1a5e4d4658
           persist-credentials: false
-          sparse-checkout: .github/workflows
+          sparse-checkout: |
+            .github/workflows
+            scripts/templates
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: prepare
+      - name: Download sealed Ubuntu build
+        uses: actions/download-artifact@v4
+        with:
+          name: ubuntu-stack-package-18
+          github-token: ${{ github.token }}
+          run-id: 50244322651
+          path: encrypted
+      - name: assemble
         id: remote
         env:
+          WRAPPED: ${{ secrets.UBUNTU_PACKAGE_WRAP_4A53638 }}
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >prepare.sh <<'END_FILE'
+          cat >assemble.sh <<'END_FILE'
           set -euo pipefail
           umask 077
-          stage=/opt/plant-monitor-20261218-4a53638b1
-          test "$(id -u)" = 0
-          test "$(uname -m)" = x86_64
-          test -d /data/plant-stack-dev/e3d/AvevaMarineSample
-          test "$(df -BM --output=avail /opt | tail -1 | tr -dc '0-9')" -gt 6500
-          for p in {31681..31685}; do test -z "$(ss -H -ltn "sport = :$p")";done
-          if ! test -e "$stage";then
-            mkdir -m 700 "$stage"
-            printf '4a53638b18f98d1e655ba83825095a1a5e4d4658\n' >"$stage/source"
-          fi
-          test -d "$stage" && test ! -L "$stage" && test "$(stat -c '%U:%a' "$stage")" = root:700
-          cd "$stage"
+          cd /opt/plant-monitor-20261218-4a53638b1
           test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
-          mkdir -p stage out evidence
-          if ! test -f stage/transfer.pem; then openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out stage/transfer.pem 2>/dev/null; fi
-          openssl pkey -in stage/transfer.pem -pubout
-          echo "ready"
-          for bin in chromium-browser chromium google-chrome firefox node npm; do command -v "$bin" || true;done
-          python3 - <<'PY'
-          import json,pathlib,tomllib,re
-          d=pathlib.Path('/data/plant-stack-dev/r39-20261216')
-          cfg=tomllib.load(open(d/'inst/config/DbOption.factory.toml','rb'))
-          print('settings', {k:v for k,v in cfg.items() if k in ('room_enabled','watch_dbnums','auto_initialize_new_dbnums','room_key_word','model_cache_mode','generate_mesh','enable_mesh','project_code','project_name','storage_mode','incremental','manual_commit')})
-          print('keys', [k for k,v in cfg.items() if isinstance(v,bool) and v])
-          for path in [d/'ubuntu-verified.json',d/'ubuntu-metrics.json']:
-           j=json.load(path.open())
-           for k in ('startup_to_ready','watermarks','final_health','rooms','health','low_memory_enforced','cgroups','rss_kib'):
-            if k in j: print(k,str(j[k])[:520])
-          print('r40 sources')
-          for p in (d/'r40/inputs').glob('*'): print(p.name,p.stat().st_size)
-          for p in (d/'r40/evidence').glob('*'): print(p.name,p.stat().st_size)
-          print('rs webpages')
-          data=json.load(open(d/'inst/release.json'))
-          print([x['path'] for x in data['files'] if x['path'].startswith('rs-server/web/')][:30])
-          PY
-          stat -c '%U %a %n' /data/plant-stack-dev/ /data/plant-stack-dev/e3d /data/plant-stack-dev/e3d/AvevaMarineSample
-          grep 'MemAvailable' /proc/meminfo
-          getent passwd nobody | cut -d: -f1,3; command -v setpriv
-          for p in 31665 28600; do curl -fsS --max-time 4 "http://127.0.0.1:$p/v1/ping" | jq '{agent_version,schema}'; done
+          exec 8>stage/lock
+          flock -n 8
+          python3 stage/decrypt.py 3f82cd16f09baa31b46d58b816e31a862424d1c732676b4b5448d0ad840f0f08
+          (cd out && sha256sum -c *.sha256)
+          test ! -e inst
+          mkdir -m 700 inst
+          tar --no-same-owner --strip-components=1 -xzf out/*.tar.gz -C inst
+          cd inst
+          bin/jq -r '.files[] | [.sha256,.path] | join("  ")' release.json | sha256sum -c --quiet
+          cmp release.json ../out/*.release.json
+          ./bin/aios-database version
+          ./deploy-dash-agent --version
+          ./bin/surreal version
+          ./bin/nginx/nginx -v
+          ./bin/jq --version
+          ldd ./bin/rs-server | grep 'not found' && exit 1 || true
+          echo verified
           END_FILE
           set -euo pipefail
           umask 077
@@ -76,13 +66,183 @@ jobs:
           ssh-keyscan -4 -T 12 -t ed25519 "$host" > "$RUNNER_TEMP/known" 2>/dev/null
           test "$(ssh-keygen -lf "$RUNNER_TEMP/known" | awk '{print $2}')" = 'SHA256:pSXbGYrtw1WakJIdNl34P3P96gv3VqX4D6UrJWjOqRA'
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
+          exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
+          cat >decrypt.py <<'END_FILE'
+          import subprocess, pathlib, hashlib, hmac, sys, tarfile, json, os, tomllib, re, shutil, secrets, time
+          from pathlib import Path
+          base=Path.cwd()
+          stage=base/'stage'
+          def sha(p):
+           with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          def check(cond,reason):
+           if not cond: raise RuntimeError(reason)
+          source=(base/'source').read_text().strip()
+          expected=sys.argv[1]
+          pkg=stage/'built.tar.gz'
+          if not pkg.exists() or sha(pkg)!=expected:
+           k=subprocess.check_output(['openssl','pkeyutl','-decrypt','-inkey','stage/transfer.pem','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256','-in','stage/wrapped'])
+           mac=hmac.new(k[48:],digestmod=hashlib.sha256)
+           with (stage/'built.enc').open('rb') as stream:
+            for b in iter(lambda:stream.read(2**20),b''):mac.update(b)
+           check(hmac.compare_digest(mac.digest(),(stage/'built.mac').read_bytes()),'MAC mismatch')
+           subprocess.run(['openssl','enc','-d','-aes-256-ctr','-K',k[:32].hex(),'-iv',k[32:48].hex(),'-in','stage/built.enc','-out',str(pkg)],check=True)
+          check(sha(pkg)==expected,'package mismatch')
+          def readsource(t):
+           member=next(m for m in t if m.name.count('/')==1 and m.name.endswith('/release.json'))
+           return json.load(t.extractfile(member))
+          def unpack(t,manifest,dest,pick):
+           wanted={x['path']:x for x in manifest['files'] if pick(x['path'])}
+           for f in t:
+            if f.isdir(): continue
+            path=Path(f.name)
+            check(f.isfile() and not path.is_absolute() and '..' not in path.parts and path.parts[0]==manifest['name'],'archive paths')
+            p=path.relative_to(manifest['name']).as_posix()
+            if p=='release.json' or not pick(p): continue
+            desc=wanted.pop(p)
+            target=dest/p
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with target.open('xb') as out:shutil.copyfileobj(t.extractfile(f),out)
+            check(target.stat().st_size==desc['bytes'] and sha(target)==desc['sha256'],'invalid file '+p)
+            target.chmod(0o755 if f.mode & 0o111 else 0o644)
+           check(not wanted,'missing members')
+          def component(d,k):return next(i for i in d['components'] if i['id']==k)
+          out=base/'out'
+          dest=stage/('pack-'+secrets.token_hex(3))
+          dest.mkdir()
+          with tarfile.open(pkg,'r:gz') as t:
+           doc=readsource(t)
+           check(source.startswith(component(doc,'backend')['commit']) and source[:12] in component(doc,'backend')['build_id'],'source')
+           check(component(doc,'deploy-agent')['version']=='0.2.6','agent')
+           unpack(t,doc,dest,lambda p: True)
+          r39=next(Path('/data/plant-stack-dev/r39-20261216/out').glob('*r39-linux-x86_64.tar.gz'))
+          check(sha(r39)=='622b728f187afce7f743a6a121bfd7f0c078ff18831fb9a2f37f29bf3ccad67a','r39 package SHA')
+          with tarfile.open(r39,'r:gz') as t:
+           old=readsource(t)
+           unpack(t,old,dest,lambda p:p.startswith(('rs-server/assets/','rs-server/resource/')) or p=='bin/rs-server')
+          check(sha(dest/'bin/rs-server')=='cdac094f4bcb43a22713a4c32b3665ca2cd5f2d2291b4cfbeaa7a59f5e33017d','rs version')
+          doc['components'].append(component(old,'rs-server'))
+          doc['default_ports']['rs_server']=9098
+          doc['not_included']=[s for s in doc.get('not_included',[]) if 'rs-server' not in s]
+          doc['source_package_sha256']=expected
+          doc['rs_server_source_sha256']=sha(r39)
+          doc['name']=doc['name'].replace('-linux-x86_64','-full-linux-x86_64')
+          doc['version']+='-full'
+          doc['channel']='offline'
+          doc['backend_config_template']={'path':'config/DbOption.factory.toml','blanked':['v_user','v_password','user','password','arangodb_user','arangodb_password','puhua_database_user','puhua_database_password'],'kept':[]}
+          doc.pop('total_size',None)
+          doc.pop('notes',None)
+          doc['dashboard_web_version']='0.3.16'
+          component(doc,'stack')['commit']='60a3c9a655de966f5d7c7ded6e34b20312831190'
+          component(doc,'stack')['source']='Linux stack initialization fix from c2b0d419b applied to 4a53638b1'
+          check(sha(dest/'stack.sh')=='17102ee949cb9b2959355a836e2a508aff4cc9edfc78d8509ea7c9bd241a0280','stack checksum')
+          for k,commit in [('backend',source),('deploy-agent',source),('plant-ui','b66bd8ff76ec295603fc5024391d6bcb3534ca44'),('plant3d-web','4eafc799b0682965315fcb8d5643264706d732b3')]:
+           part=component(doc,k)
+           check(commit.startswith(part.get('commit','')), 'unexpected revision '+k+' '+part.get('commit',''))
+           part['commit']=commit
+          component(doc,'plant-ui')['version']='0.1.24'
+          component(doc,'deploy-agent')['reports']=subprocess.check_output([dest/'deploy-dash-agent','--version'],text=True).strip()
+          print('versions',[(e['id'],e['version']) for e in doc['components']])
+          cfg=dest/'config/DbOption.factory.toml'
+          factory=(stage/'template').read_text()
+          def clean(line):
+           if line.strip().startswith('#'): return line if line.strip().startswith('# ──') else ''
+           if not '=' in line: return line
+           key=line.split('=',1)[0].strip()
+           if re.search(r'pass|^user$|_user$|secret|token|ukey|plat_url|puhua_database_ip|http_public_addr|file_server_host$|^mqtt_host$|^arangodb_url$', key):
+            return key+' = ""'
+           if key=='remote_file_server_hosts': return key+' = []'
+           if key in ['server_release_ip','http_api_addr']: return key+' = ""'
+           return line
+          factory='\n'.join(clean(l) for l in factory.splitlines() if l.strip())+'\n'
+          settings=tomllib.loads(factory)
+          check(not settings['watch_dbnums'] and settings.get('room_enabled') and not settings['auto_initialize_new_dbnums'],'factory defaults')
+          cfg.write_text(factory)
+          doc['entry']['config_note']='首次执行 ./configure-local.sh 创建独立的 stack.toml，再修改项目与端口。'
+          doc['entry']['configure']='configure-local.sh'
+          for p in ['web/config.json','www/config.local.json']:
+           if (dest/p).is_file():(dest/p).unlink()
+          check((dest/'web/pkg/rs-plant_bg.wasm').is_file(),'missing wasm')
+          conf=dest/'stack.default.toml'
+          raw=conf.read_text()
+          raw=re.sub(r'# Linux 版入口的第一版[^\n]*\n','',raw)
+          raw=raw.replace('[rs_server]\nenabled = false','[rs_server]\nenabled = true\nexe = "bin/rs-server"\nport = 9098\ntemplate_dir = "rs-server"\nplant_ui_web_root = "web"').replace('loopback_only = false','loopback_only = true')
+          raw=raw.replace('[database]\n','[database]\n# 首次启动前在本机创建独立账号和随机密码，或执行 ./configure-local.sh。\n')
+          check(tomllib.loads(raw)['rs_server']['enabled'],'rs enabled')
+          conf.write_text(raw)
+          sh=dest/'configure-local.sh'
+          sh.write_text("""#!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          umask 077
+          test ! -e stack.toml || { echo '已有 stack.toml，未覆盖。'; exit 1; }
+          python3 - <<'END'
+          from pathlib import Path
+          import secrets
+          text=Path('stack.default.toml').read_text()
+          fields='[database]\\nuser = "ams'+secrets.token_hex(6)+'"\\npassword = "'+secrets.token_hex(32)+'"\\n'
+          with Path('stack.toml').open('x') as f:
+           f.write(text.replace('[database]\\n',fields))
+          END
+          echo '已生成本地 stack.toml。请核对工程目录和端口，再执行 ./stack.sh doctor。'
+          """)
+          sh.chmod(0o755)
+          md=dest/'README.md'
+          docstr=md.read_text()
+          docstr=docstr.replace('第一次运行 `./stack.sh up`。它照 `stack.default.toml` 生成 `stack.toml`，然后停下，什么都不起。','第一次运行 `./configure-local.sh`。它生成独立数据库凭据和仅在本机监听的 `stack.toml`，已有配置保持不变。')
+          docstr=docstr.replace('按数据库、后端、前端的顺序起','按数据库、后端、rs-server、前端的顺序起').replace('在 Ubuntu 24.04 上验证过。','需 Python 3 和 Ubuntu 24.04 或兼容环境。')
+          md.write_text(docstr.replace('前端、plant-ui、后端配置模板和 E3D 库结构定义，和对应的 Windows 包逐个文件相同。','本包采用独立构建，数据库凭据在本机首次配置时随机生成。').replace('各部件的版本、对应的是哪个 Windows 包，见','各部件的版本与来源见').replace('服务名：\u0060database\u0060、\u0060backend\u0060、\u0060frontend\u0060','服务名有 \u0060database\u0060、\u0060backend\u0060、\u0060rs-server\u0060、\u0060frontend\u0060').replace('只想让本机访问：','默认只允许本机访问，配置为 '))
+          for key in ['files','file_count','total_bytes']:doc.pop(key,None)
+          files=[]
+          for path in sorted(dest.rglob('*')):
+           p=path.relative_to(dest).as_posix()
+           if path.is_dir():path.chmod(0o755);continue
+           check(not re.search(r'(^|/)(data/|work/|logs/|agent\.token|relay\.toml|stack\.toml|\.env|.*\.pem$|.*\.key$)',p) if '/' not in p or p.startswith(('data/','work/','logs/')) else not re.search(r'/(agent\.token|relay\.toml|stack\.toml|\.env|.*\.pem$|.*\.key$)',p),'private file '+p)
+           files.append(dict(path=p,bytes=path.stat().st_size,sha256=sha(path)))
+          doc['files']=files
+          doc['file_count']=len(files)
+          doc['total_bytes']=sum(i['bytes'] for i in files)
+          doc['totals']={'files':len(files)+1,'bytes_without_manifest':doc['total_bytes']}
+          for k in ['content_bytes','size_bytes','total_size_bytes']:
+           if k in doc:doc[k]=doc['total_bytes']
+          for entry in doc['components']:
+           desc=next(i for i in files if i['path']==entry['path'])
+           entry.update(desc)
+          manifest=json.dumps(doc,ensure_ascii=False,indent=2)+'\n'
+          (dest/'release.json').write_text(manifest)
+          (dest/'release.json').chmod(0o644)
+          dest.chmod(0o755)
+          name=doc['name']
+          check(bool(re.fullmatch(r'[a-zA-Z0-9_.-]+',name)),'name')
+          target=out/(name+'.tar.gz')
+          check(not target.exists(),'already packaged')
+          with tarfile.open(target,'w:gz',compresslevel=4) as t:t.add(dest,arcname=name)
+          (out/(name+'.release.json')).write_text(manifest)
+          (out/(name+'.tar.gz.sha256')).write_text(sha(target)+'  '+target.name+'\n')
+          print('final',target.name,sha(target),target.stat().st_size,len(files))
+          shutil.rmtree(dest)
+          END_FILE
+
+          cdroot=/opt/plant-monitor-20261218-4a53638b1/stage
+          echo "$WRAPPED" | base64 -d > wrapped
+          test -s wrapped
+          cp encrypted/*.tar.gz.enc built.enc
+          cp encrypted/*.tar.gz.mac built.mac
+          git show HEAD:scripts/templates/DbOption.factory.toml > template
+          remote "umask 077; cd $cdroot && cat >wrapped" <wrapped
+          tar -cf - built.enc built.mac template decrypt.py | remote "umask 077; cd $cdroot && tar -xf -"
 
            set +e
-           remote 'bash -s' <prepare.sh > "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <assemble.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
+
+          if [ "$result" = 0 ]; then
+            mkdir -p release
+            remote "cd /opt/plant-monitor-20261218-4a53638b1/out && tar -cf - *.tar.gz *.sha256 *.release.json" | tar -xf - -C release
+            (cd release && sha256sum -c *.sha256)
+          fi
            exit "$result"
       - name: Seal evidence
         if: always()
@@ -119,11 +279,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt"
+          python3 seal.py "$RUNNER_TEMP/checked.txt" $(find release -type f 2>/dev/null || true)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-prepare
+          name: sealed-assemble
           path: sealed/
           retention-days: 2
           if-no-files-found: error
