@@ -752,6 +752,28 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_panel_is_its_own_root_until_it_rejoins_the_room_definition() {
+        let former = refno(24384, 103789);
+        let restored = refno(24384, 103787);
+        let delta = PanelDelta {
+            removed: vec![former, restored],
+            ..PanelDelta::default()
+        };
+        let roots = BTreeSet::from([packed(24384, 103789), packed(24384, 103787)]);
+        for (panels, expected) in [
+            (HashSet::from([restored]), BTreeSet::from([packed(24384, 103789)])),
+            (HashSet::from([former, restored]), BTreeSet::new()),
+        ] {
+            let mut hits = BTreeSet::new();
+            include_former_panels(&mut hits, &delta, &panels);
+            let (matched, unresolved) =
+                fold_to_roots(hits.into_iter().map(|id| (id, Vec::new())), &roots);
+            assert!(unresolved.is_empty());
+            assert_eq!(matched, expected);
+        }
+    }
+
+    #[test]
     fn hits_fold_to_every_library_root_on_their_ancestor_chain() {
         let roots = BTreeSet::from([packed(24381, 1), packed(24381, 2), packed(24381, 3)]);
         let (matched, unresolved) = fold_to_roots(
