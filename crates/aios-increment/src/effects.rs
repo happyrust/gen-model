@@ -178,13 +178,32 @@ pub struct FrozenBatch {
     pub catalogue_stamps: BTreeMap<u32, u32>,
 }
 
+/// 借用批次内唯一的请求数据。重初始化原因本身不会产生模型请求。
+pub struct ModelRequest<'a> {
+    pub start_sesno: i32,
+    pub regen_roots: &'a [RegenRoot],
+    pub catalogue_stamps: &'a BTreeMap<u32, u32>,
+}
+
 impl FrozenBatch {
+    pub fn model_request(&self) -> Option<ModelRequest<'_>> {
+        let floor = self.intent.model_floor(self.model_start_sesno);
+        if floor.is_none() && self.regen_roots.is_empty() && self.catalogue_stamps.is_empty() {
+            return None;
+        }
+        Some(ModelRequest {
+            start_sesno: floor.unwrap_or(self.end_sesno),
+            regen_roots: &self.regen_roots,
+            catalogue_stamps: &self.catalogue_stamps,
+        })
+    }
+
     /// 使用本轮写入标记落下之前读到的状态。较早的同库任务可能已修复启动时的脏库。
     pub fn verify_write_state(&mut self, marker: Option<&crate::write_state::WriteState>) {
         if let Some(marker) = marker.filter(|state| state.is_writing()) {
             self.intent = crate::write_state::recovery_batch_intent(marker.intent);
             self.reinit_cause = Some(ReinitCause::InterruptedWrite);
-            self.model_start_sesno = None;
+            // 修改数据恢复方式，未消费的模型起点、根和目录版本仍归本任务。
         } else if self.reinit_cause == Some(ReinitCause::InterruptedWrite) {
             self.reinit_cause = None;
         }
@@ -195,10 +214,7 @@ impl FrozenBatch {
     }
 
     pub fn has_model_request(&self) -> bool {
-        self.intent == BatchIntent::ModelOnly
-            || self.model_start_sesno.is_some()
-            || !self.regen_roots.is_empty()
-            || !self.catalogue_stamps.is_empty()
+        self.model_request().is_some()
     }
 
     pub fn apply_frozen_end(&mut self, end_sesno: i32, absorbed: &AbsorbedQueuedMeta) {

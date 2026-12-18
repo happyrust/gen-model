@@ -2,6 +2,7 @@
 
 remove function fn::dq_dz;
 DEFINE FUNCTION fn::dq_dz($pes: array<record>) {
+    fn::require_room_reference();
     RETURN SELECT
         refno,
         fn::get_unit_number($this.id) AS num,

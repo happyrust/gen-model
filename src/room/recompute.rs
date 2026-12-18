@@ -1774,6 +1774,9 @@ async fn recompute_dbnum_room_edges_untracked(dbnum: u32) -> LibraryRoomRecomput
 
 /// 盖章（`Aligned`）并清空「按别代写过」的杂记，同时同步两层进程镜像（`DbnumState` 与逐出镜像）。
 async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: &str) -> bool {
+    if super::pending::pending(dbnum) {
+        return false;
+    }
     match aios_core::SUL_DB
         .query(format!(
             "UPSERT dbnum_watermark:{dbnum} SET dbnum = {dbnum}, model_room_generation = '{}', model_room_stray_generations = [];",
@@ -2250,6 +2253,9 @@ fn plan_debt_sweep_scope(
 /// 没有任何模型行的空库直接走整库 0ms 快速盖章。
 async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRecomputeOutcome {
     use crate::model::db_adapter::PersistTarget;
+    if super::pending::revision(dbnum).is_some() {
+        return recompute_dbnum_room_edges_untracked(dbnum).await;
+    }
     let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
         Ok(None) => {
@@ -2410,6 +2416,7 @@ async fn recompute_dbnum_room_edges_now_inner(
     use crate::room::edge_recompute::{
         RootScope, frozen_room_calculator, recompute_dbnum_room_edges,
     };
+    let debt_revision = super::pending::revision(dbnum);
     let parked_before = crate::room::reverse::pending(dbnum);
     let rooms = match frozen_room_calculator() {
         Ok(Some(rooms)) => rooms,
@@ -2502,8 +2509,10 @@ async fn recompute_dbnum_room_edges_now_inner(
             // UPSERT 不是 UPDATE（issue #57 副案）：期望集里的库在这台节点可能从没入库过
             // （纯数据节点不跑摄入），水位行不存在——UPDATE 对它静默空转，账面上「盖了章」、
             // `dbnum` 字段必须一起写——登记表按行内 `dbnum` 列认库，光有 record id 的行会被
-            let stamped =
-                stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await;
+            let stamped = match debt_revision {
+                Some(rev) => super::pending::settle(dbnum, &rev, rooms.resident_generation()).await,
+                None => stamp_dbnum_room_generation(dbnum, rooms.resident_generation(), "整库").await,
+            };
             if stamped {
                 let (cleared, _) = crate::room::reverse::clear_covered_by_stamp(
                     dbnum,
@@ -2931,12 +2940,18 @@ async fn sweep_once(
     ) {
         return SweepOutcome::skipped(reason);
     }
+    if super::pending::unverified() {
+        return SweepOutcome::skipped("等待重新核对房间参照");
+    }
     let owed = bounded_alignment_debt().await.map(|snapshot| {
-        snapshot
-            .owed_in_scope
-            .into_iter()
-            .map(|item| (item.dbnum, item.reason))
-            .collect()
+        let mut owed: std::collections::BTreeMap<_,_> = snapshot.owed_in_scope.into_iter()
+            .map(|item| (item.dbnum, item.reason)).collect();
+        for n in super::pending::targets() {
+            if increment.watch_admits(n) {
+                owed.insert(n, "参照更新时未计算归属".to_string());
+            }
+        }
+        owed.into_iter().collect()
     });
     let limit = debt_sweep_dbnums_per_tick();
     let project = aios_core::get_db_option().project_name.clone();
@@ -3086,6 +3101,7 @@ pub fn debt_sweep_health() -> serde_json::Value {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     book["failures"] = failures;
+    book["pending"] = super::pending::health();
     book
 }
 
@@ -3114,9 +3130,19 @@ where
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 } else {
                     tokio::select! {
-                        _ = tokio::time::sleep(debt_sweep_interval()) => {}
+                        _ = tokio::time::sleep(super::pending::next_retry()
+                            .map_or_else(debt_sweep_interval,|delay|delay.min(debt_sweep_interval()))) => {}
                         _ = DEBT_SWEEP_NOTIFY.notified() => {}
                     }
+                }
+                // Manual rebuild holds the refresh lock before waiting for the
+                // sweep lock. Never try to acquire them in reverse order here.
+                if super::pending::unverified()
+                    && !increment.is_paused()
+                    && !super::resident::rebuild_in_progress()
+                    && !super::resident::progress().edge_recompute_in_flight
+                {
+                    super::pending::retry_reference().await;
                 }
                 immediate_followup = {
                     let _tick_guard = DEBT_SWEEP_TICK_LOCK.lock().await;

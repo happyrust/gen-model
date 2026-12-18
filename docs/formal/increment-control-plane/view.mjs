@@ -26,9 +26,9 @@ export const state = (v) => {
   if (v.status === "discovering") return "扫描发现中";
   if (v.modelReady) return "模型与后处理已就绪";
   if (v.modelInFlight) return "全量模型重建中";
+  if (v.modelOnly && v.dataReady) return "数据已追平且待整库重算";
   if (v.dataReady) return "数据面就绪";
   if (v.currentPhase === "meta") return "Meta阶段执行中";
-  if (v.modelOnly) return "数据已追平且待整库重算";
   if (v.wholeDue) return "设计库窗口附带整库重算";
   if (v.currentPhase === "design") return "Design阶段执行中";
   return "其他过渡态";
@@ -52,6 +52,8 @@ export const step = (action, from, to) => {
       return "合并整库请求并保留原轮次";
     case "KeepModelAfterCoveredWindow":
       return "仅结清数据窗";
+    case "DispatchStandaloneModel":
+      return "独立模型任务完成";
     case "RetireCoveredDesignWindow":
       return "收口已覆盖的Design窗口";
     case "MarkDesignWholePhaseFailed":

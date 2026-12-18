@@ -1,8 +1,12 @@
-//! 指定 dbnum 全量模型重建：排一条起点为 0 的 `ModelOnly` 任务进共享队列（「从没追平过」那一档，
-//! 任务按 `DbSet@T` 枚举出该库**全部**权威生成根重算，ADR-079），由数据批次 worker 按普通任务执行——
+//! 指定 dbnum 全量模型重建，数据有缺口走 ApplyWindow，否则走 ModelOnly，模型起点均为 0。
+//! 任务按 DbSet@T 枚举出该库全部权威生成根重算（ADR-079），由数据批次 worker 执行。
 //! 生成、合块落库、空间树就地收敛、房间段、收尾盖章（含库级目录落款）全在那条任务里（ADR-071 / ADR-072）。
 
 use aios_core::{RefnoEnum, SUL_DB};
+
+mod request;
+pub use super::increment_host::rebuild::RequestReceipt;
+pub(crate) use request::{claim,recover,retry_after_failure,views};
 
 pub use super::increment_host::rebuild::{ModelRebuildReceipt, active_for_dbnum};
 use super::increment_host::{Enqueued, rebuild};
@@ -54,60 +58,8 @@ pub async fn start(mgr: &AiosDBManager, dbnum: u32) -> anyhow::Result<ModelRebui
         anyhow::bail!(mgr.increment.watch_excluded_reason(dbnum));
     }
     let _admission = rebuild::admission_lock(dbnum).lock_owned().await;
-    // 同版本共用枚举和任务号。文件在执行期间前进，新目标仍可进入后继。
-    let version =
-        tokio::task::spawn_blocking(move || crate::model::source::latest_source_version(dbnum))
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!("model rebuild dbnum={dbnum} source read panicked: {error}")
-            })??;
-    let latest = i32::try_from(version.sesno)?;
-    if let Some(receipt) = rebuild::matching_receipt(&version, latest) {
-        return Ok(receipt);
-    }
-    let roots =
-        crate::model::window_root_plan::enumerate_target_roots(dbnum, version.sesno).await?;
-    let found = crate::runtime_exec::increment_host::DiscoveredBatch {
-        project: mgr.db_option.project_name.clone(),
-        dbnum,
-        db_type: version.db_type.clone(),
-        phase: crate::runtime_exec::increment_host::DataPhase::Design,
-        epoch_id: 0,
-        intent: crate::runtime_exec::increment_host::BatchIntent::ModelOnly,
-        // 起点 0 = 整库重排（ADR-079）：任务按「从没追平过」那一档把 `DbSet@T` 上的每个根都重算，
-        model_start_sesno: Some(0),
-        file_name: version
-            .file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        path: version.file.clone(),
-        applied_sesno: latest,
-        file_latest_sesno: latest,
-        previous_observed_sesno: latest,
-        first_pending_sesno_time: None,
-        file_latest_sesno_time: version.session_time.clone(),
-        reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: std::collections::BTreeMap::new(),
-    };
-    let (outcome, task_id) =
-        rebuild::enqueue_full(&mgr.increment, &found, version, Some(roots.len()))?;
-    let receipt = ModelRebuildReceipt {
-        task_id,
-        dbnum,
-        expected_roots: roots.len(),
-        state: match outcome {
-            Enqueued::New => "new",
-            _ => "merged",
-        },
-    };
-    println!(
-        "整库模型重建已受理 dbnum={dbnum} roots={} target={latest} outcome={outcome:?} task={}",
-        roots.len(),
-        receipt.task_id
-    );
-    Ok(receipt)
+    request::admit(&mgr.increment,mgr.db_option.project_name.clone(),dbnum,false).await?
+        .ok_or_else(||anyhow::anyhow!("dbnum={dbnum} 重建请求没有承接任务"))
 }
 
 #[cfg(test)]
@@ -248,7 +200,10 @@ mod tests {
             .split_once("#[cfg(test)]")
             .expect("tests follow")
             .0;
+        assert!(start.contains("request::admit("));
+        let start = include_str!("model_rebuild/request.rs");
         assert!(start.contains("BatchIntent::ModelOnly"));
+        assert!(start.contains("BatchIntent::ApplyWindow"));
         assert!(start.contains("enumerate_target_roots("));
         assert!(start.contains("enqueue_full("));
         let admission = include_str!("increment_host/rebuild.rs");
@@ -258,7 +213,7 @@ mod tests {
             "wipe_dbnum",
             "delete_model",
             "model_update_pending",
-            "SUL_DB",
+            "UPDATE dbnum_watermark",
         ] {
             assert!(!start.contains(forbidden), "start 不该出现 {forbidden}");
         }

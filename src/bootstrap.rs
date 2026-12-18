@@ -959,6 +959,7 @@ async fn prepare_ingest_runtime(base: ProcessBootstrap) -> anyhow::Result<Prepar
         println!("{line}");
     }
     startup_step_done("write-marker-rollback", stage, "");
+    crate::room::pending::restore().await?;
 
     let stage = startup_step_begin("watermark-mirror", "水位内存镜像水化");
     crate::store_ops::dbnum_state::enable_watermark_mirror();
@@ -1141,6 +1142,7 @@ async fn run_ingest_runtime(
     }
     startup_step_done("mesh-journal-recover", stage, "");
 
+    crate::runtime_exec::model_rebuild::recover(&increment).await;
     let stage = startup_step_begin("batch-worker", "起批次 worker（队列唯一消费者）");
     crate::runtime_exec::batch_worker::ensure_batch_worker(mgr.clone());
     startup_step_done("batch-worker", stage, "");
@@ -1253,7 +1255,8 @@ async fn run_ingest_runtime(
             let batch_in_flight = increment
                 .snapshot()
                 .iter()
-                .any(|row| matches!(row.state, "queued" | "running"));
+                .any(|row| row.state == "running" || (row.state == "queued"
+                    && (row.intent != "model_only" || crate::options::model_incremental())));
             if startup_data_wait_is_stalled(&snapshot, batch_in_flight) {
                 stalled_secs += 60;
             } else {
@@ -1407,8 +1410,13 @@ async fn run_ingest_runtime(
     let gen_material = db_option.gen_material.unwrap_or(false);
     if gen_material {
         let stage = startup_step_begin("material", "生成材料表单");
-        save_all_material_data().await?;
-        startup_step_done("material", stage, "");
+        if crate::room::pending::any_pending() {
+            eprintln!("[材料表] 房间归属待核对，跳过本次启动生成");
+            startup_step_done("material", stage, "房间归属待核对，未生成");
+        } else {
+            save_all_material_data().await?;
+            startup_step_done("material", stage, "");
+        }
     }
 
     if db_option.rebuild_ssc_tree {
@@ -1525,7 +1533,8 @@ async fn wait_for_room_dbnums_settled(
         let pending: Vec<u32> = increment
             .snapshot()
             .into_iter()
-            .filter(|row| target_set.contains(&row.dbnum) && row.state != "held")
+            .filter(|row| target_set.contains(&row.dbnum) && row.state != "held"
+                && (row.intent != "model_only" || row.state == "running" || crate::options::model_incremental()))
             .map(|row| row.dbnum)
             .collect();
         if pending.is_empty() {

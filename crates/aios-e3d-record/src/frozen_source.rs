@@ -54,6 +54,10 @@ struct TargetAnchorV1 {
     session_page: PageAddressV1,
     index_root: PageAddressV1,
     session_page_sha256: String,
+    // Original LASTSP and CLAIM words allow us to reconstruct and hash
+    // the entire historical page after a save. Old tokens remain readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_links: Option<[u32; 2]>,
     index_root_sha256: String,
 }
 
@@ -92,6 +96,34 @@ impl StableFileId {
         Err(anyhow::anyhow!("当前平台没有 dabacon 稳定文件身份实现"))
     }
 }
+
+/// Only a later save of this exact file may take over a read-only window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrozenSourceFault {
+    Advanced,
+    Replaced,
+    Identity,
+    Rollback,
+    MissingTarget,
+    AnchorChanged,
+    Unreadable,
+}
+
+impl std::fmt::Display for FrozenSourceFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Advanced => "新保存已取代旧快照，session/index anchor 已改变",
+            Self::Replaced => "文件身份与冻结 token 不一致",
+            Self::Identity => "冻结源库号或类型改变",
+            Self::Rollback => "冻结目标会话或长度回退",
+            Self::MissingTarget => "当前会话链缺少冻结目标",
+            Self::AnchorChanged => "冻结目标的 session/index anchor 已改变",
+            Self::Unreadable => "冻结源暂不可读",
+        })
+    }
+}
+
+impl std::error::Error for FrozenSourceFault {}
 
 /// 一次收集冻住的文件世代与目标会话。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +178,7 @@ impl FrozenSource {
                 session_page: PageAddressV1 { extent: 0, page: 0 },
                 index_root: PageAddressV1 { extent: 0, page: 0 },
                 session_page_sha256: String::new(),
+                original_links: None,
                 index_root_sha256: String::new(),
             },
         }
@@ -314,39 +347,54 @@ impl FrozenSource {
     /// 重开同一路径并证明它还是同一世代（`DabaconSnapshot::open_verified`）。
     /// 同文件后来追加的会话可以接受；换文件、dbnum / 类型漂移、会话或长度回退一律拒绝。
     pub fn reopen_verified(&self) -> anyhow::Result<Self> {
-        let current = Self::capture(&self.path)?;
-        anyhow::ensure!(current.file_id == self.file_id, "dabacon 路径 {} 的文件身份与冻结 token 不一致", self.path.display());
-        anyhow::ensure!(
-            current.dbnum == self.dbnum && current.db_type == self.db_type,
-            "dabacon 文件身份字段漂移：冻结 dbnum/type={}/{}, 当前={}/{}",
-            self.dbnum,
-            self.db_type,
-            current.dbnum,
-            current.db_type
-        );
-        anyhow::ensure!(
-            current.latest_sesno >= self.target_sesno,
-            "dabacon 会话从冻结值 {} 回退到 {}",
-            self.target_sesno,
-            current.latest_sesno
-        );
-        anyhow::ensure!(
-            current.opened_len >= self.opened_len,
-            "dabacon 文件长度从冻结值 {} 回退到 {}",
-            self.opened_len,
-            current.opened_len
-        );
-        if current.latest_sesno != self.target_sesno {
-            let chain = session_chain(&self.path)?;
+        // Most reads are at the current head. Verify both anchor pages without
+        // walking every historical session for every generated root.
+        let now = Self::capture(&self.path).context(FrozenSourceFault::Unreadable)?;
+        anyhow::ensure!(now.file_id == self.file_id, FrozenSourceFault::Replaced);
+        anyhow::ensure!(now.dbnum == self.dbnum && now.db_type == self.db_type, FrozenSourceFault::Identity);
+        anyhow::ensure!(now.opened_len >= self.opened_len && now.latest_sesno >= self.target_sesno, FrozenSourceFault::Rollback);
+        if now.latest_sesno == self.target_sesno {
+            anyhow::ensure!(self.anchor.unchanged(&now.anchor), FrozenSourceFault::AnchorChanged);
+        } else {
+            self.verified_session_chain()?;
+        }
+        Ok(self.clone())
+    }
+
+    /// A successor is always freshly captured and checked, never a relaxed old token.
+    pub fn verified_successor(&self) -> anyhow::Result<Self> {
+        let next = Self::capture(&self.path).context(FrozenSourceFault::Unreadable)?;
+        anyhow::ensure!(next.target_sesno > self.target_sesno, FrozenSourceFault::Rollback);
+        self.validate_rebuild_target(&next)?;
+        Ok(next)
+    }
+
+    /// Rebuild receipts can follow a normal append. A replaced file or an
+    /// older head must be reviewed, even if its DBNUM matches.
+    pub fn validate_rebuild_target(&self, next: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.file_id == next.file_id && self.matches_path(&next.path), FrozenSourceFault::Replaced);
+        anyhow::ensure!(self.dbnum == next.dbnum && self.db_type == next.db_type, FrozenSourceFault::Identity);
+        anyhow::ensure!(next.opened_len >= self.opened_len && next.target_sesno >= self.target_sesno, FrozenSourceFault::Rollback);
+        if self.target_sesno == next.target_sesno {
+            anyhow::ensure!(self.anchor.unchanged(&next.anchor), FrozenSourceFault::AnchorChanged);
+        }
+        let chain = next.verified_session_chain()?;
+        anyhow::ensure!(chain.iter().any(|s| s.sesno == self.target_sesno), FrozenSourceFault::MissingTarget);
+        if self.target_sesno < next.target_sesno {
+            // Normal saves may update the old session's claim/end links, but
+            // the old index content and the two page addresses must survive.
+            let mut view = DbView::open_at(&next.path, SessionSelector::Exact(self.target_sesno))
+                .context(FrozenSourceFault::Unreadable)?;
+            let session_page = view.session().page;
+            let index_root = view.session().index_root;
+            let historical = view_anchor(&mut view, session_page, index_root)?;
             anyhow::ensure!(
-                chain.iter().any(|stamp| stamp.sesno == self.target_sesno),
-                "dabacon 当前世代缺少冻结会话 {}",
-                self.target_sesno
+                self.anchor.unchanged(&historical)
+                    || self.anchor.verified_link_update(&mut view, &historical, next.latest_ses_pgno)?,
+                FrozenSourceFault::AnchorChanged
             );
         }
-        let anchor = target_anchor(&self.path, self.target_sesno)?;
-        anyhow::ensure!(anchor == self.anchor, "dabacon 冻结目标会话 {} 的 session/index anchor 已改变", self.target_sesno);
-        Ok(self.clone())
+        next.verify_path_identity()
     }
 
     /// 重开同一世代并把目标收窄到不晚于原冻结点的会话（`DabaconSnapshot::open_verified_at`）。
@@ -365,14 +413,37 @@ impl FrozenSource {
     pub fn verify_path_identity(&self) -> anyhow::Result<()> {
         let metadata = File::open(&self.path)?.metadata()?;
         let actual = StableFileId::from_metadata(&metadata)?;
-        anyhow::ensure!(actual == self.file_id, "dabacon 路径 {} 已指向另一文件（冻结身份不匹配）", self.path.display());
+        anyhow::ensure!(actual == self.file_id, FrozenSourceFault::Replaced);
         Ok(())
     }
 
-    /// 冻结世代的整条会话链（旧 → 新），用来取窗口内的会话清单。
-    pub fn session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
+    /// 从同一视图读取描述符、会话链和冻结目标两页。后续追加不进入本批的裁决。
+    pub fn verified_session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
         self.verify_path_identity()?;
-        session_chain(&self.path)
+        let mut view = DbView::open(&self.path).context(FrozenSourceFault::Unreadable)?;
+        let header = DbFileHeader::from_parts(view.descriptor(), view.session(), self.opened_len);
+        anyhow::ensure!(header.dbnum == self.dbnum && header.db_type == self.db_type, FrozenSourceFault::Identity);
+        anyhow::ensure!(header.latest_sesno() >= self.target_sesno, FrozenSourceFault::Rollback);
+        let mut pages = view.walk_sessions().context(FrozenSourceFault::Unreadable)?;
+        let target = pages.iter().find(|page| page.sesno == self.target_sesno)
+            .ok_or(FrozenSourceFault::MissingTarget)?;
+        let anchor = view_anchor(&mut view, target.page, target.index_root)
+            .context(FrozenSourceFault::Unreadable)?;
+        let metadata = File::open(&self.path)?.metadata()?;
+        anyhow::ensure!(StableFileId::from_metadata(&metadata)? == self.file_id, FrozenSourceFault::Replaced);
+        anyhow::ensure!(metadata.len() >= self.opened_len, FrozenSourceFault::Rollback);
+        if !self.anchor.unchanged(&anchor) {
+            let advanced = header.latest_sesno() > self.target_sesno
+                && self.anchor.verified_link_update(&mut view, &anchor, header.latest_ses_pgno)?;
+            return Err(if advanced { FrozenSourceFault::Advanced } else { FrozenSourceFault::AnchorChanged }.into());
+        }
+        pages.reverse();
+        Ok(pages.iter().filter(|page| page.sesno <= self.target_sesno)
+            .map(SessionStamp::from_page).collect())
+    }
+
+    pub fn session_chain(&self) -> anyhow::Result<Vec<SessionStamp>> {
+        self.verified_session_chain()
     }
 
     /// 模型输入文件的身份摘要（ADR-089 D2）：稳定文件 id + dbnum / 库类型 + 目标会话 + 该会话 session page /
@@ -458,6 +529,54 @@ pub fn model_file_identity(path: &Path, session: Option<u32>) -> anyhow::Result<
     Ok(remember_model_file_identity(&frozen))
 }
 
+// Page numbers are big-endian words in an E3D session page. The two
+// adjacent extent numbers must stay unchanged, as must every other byte.
+const LASTSP: usize = 0x14;
+const CLAIM: usize = 0x24;
+
+fn session_links(bytes: &[u8]) -> Option<[u32; 2]> {
+    let word = |at: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    };
+    Some([word(LASTSP)?, word(CLAIM)?])
+}
+
+impl TargetAnchorV1 {
+    fn same_pages(&self, other: &Self) -> bool {
+        self.session_page == other.session_page
+            && self.index_root == other.index_root
+            && self.index_root_sha256 == other.index_root_sha256
+    }
+
+    fn unchanged(&self, other: &Self) -> bool {
+        self.same_pages(other) && self.session_page_sha256 == other.session_page_sha256
+    }
+
+    fn verified_link_update(&self, view: &mut DbView, now: &Self, head_page: u32) -> anyhow::Result<bool> {
+        if !self.same_pages(now) {
+            return Ok(false);
+        }
+        let (Some([end, claim]), Some([new_end, new_claim])) = (self.original_links, now.original_links) else {
+            return Ok(false);
+        };
+        // A finalized session extends into the gap before the next save.
+        // A changed CLAIM must point into that extension.
+        if end < self.session_page.page || new_end <= end || new_end >= head_page
+            || (new_claim != claim && !(end < new_claim && new_claim <= new_end))
+        {
+            return Ok(false);
+        }
+        let id = PageId::new(self.session_page.extent, self.session_page.page);
+        let mut restored = view.pages_mut().get(id)?.to_vec();
+        if session_links(&restored) != now.original_links {
+            return Ok(false);
+        }
+        restored[LASTSP..LASTSP + 4].copy_from_slice(&end.to_be_bytes());
+        restored[CLAIM..CLAIM + 4].copy_from_slice(&claim.to_be_bytes());
+        Ok(hex::encode(Sha256::digest(&restored)) == self.session_page_sha256)
+    }
+}
+
 fn target_anchor(path: &Path, target_sesno: u32) -> anyhow::Result<TargetAnchorV1> {
     let mut view =
         DbView::open_at(path, SessionSelector::Exact(target_sesno)).map_err(|error| {
@@ -465,12 +584,18 @@ fn target_anchor(path: &Path, target_sesno: u32) -> anyhow::Result<TargetAnchorV
         })?;
     let session_page = view.session().page;
     let index_root = view.session().index_root;
+    view_anchor(&mut view, session_page, index_root)
+}
+
+fn view_anchor(view: &mut DbView, session_page: PageId, index_root: PageId) -> anyhow::Result<TargetAnchorV1> {
     let session_bytes = view.pages_mut().get(session_page)?.to_vec();
     let index_bytes = view.pages_mut().get(index_root)?.to_vec();
+    let original_links = session_links(&session_bytes);
     Ok(TargetAnchorV1 {
         session_page: session_page.into(),
         index_root: index_root.into(),
         session_page_sha256: hex::encode(Sha256::digest(&session_bytes)),
+        original_links,
         index_root_sha256: hex::encode(Sha256::digest(&index_bytes)),
     })
 }
@@ -495,6 +620,57 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gen-model-frozen-source-{case}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn put_be(page: &mut [u8], offset: usize, value: u32) {
+        page[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    fn synthetic_db(dbnum: u32, sesno: u32) -> Vec<u8> {
+        const WORDS: u32 = 64;
+        const PAGE_BYTES: usize = WORDS as usize * 4;
+        let w0 = 0x3f40; // 测试夹具 DBNUM 8000 的首个 extent
+        let mut pages = vec![vec![0_u8; PAGE_BYTES]; 4];
+        put_be(&mut pages[0], 0x04, 2);
+        put_be(&mut pages[0], 0x08, dbnum);
+        put_be(&mut pages[0], 0x20, e3d_attlib::db1_hash("DESI"));
+        put_be(&mut pages[0], 0x28, 1);
+        put_be(&mut pages[0], 0x2C, 1);
+        put_be(&mut pages[0], 0x30, 1);
+        put_be(&mut pages[0], 0x34, WORDS);
+        put_be(&mut pages[0], 0x38, w0);
+        put_be(&mut pages[1], 0x00, 3);
+        put_be(&mut pages[1], 0x04, u32::MAX);
+        put_be(&mut pages[1], 0x0C, sesno);
+        put_be(&mut pages[1], 0x1C, 2);
+        put_be(&mut pages[1], 0x20, 1);
+        put_be(&mut pages[2], 0x00, 5);
+        put_be(&mut pages[3], 0x00, 7);
+        pages.concat()
+    }
+
+    #[test]
+    fn verified_chain_rejects_replacement_truncation_and_anchor_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ams8000_0001");
+        let bytes = synthetic_db(8000, 727);
+        fs::write(&path, &bytes).unwrap();
+        let source = FrozenSource::capture(&path).unwrap();
+        assert_eq!(source.verified_session_chain().unwrap().last().unwrap().sesno, 727);
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(&[0; 256]).unwrap();
+        assert!(source.verified_session_chain().is_ok());
+        for offset in [256 + 230, 512 + 224] {
+            let mut changed = bytes.clone();
+            changed[offset] ^= 1;
+            fs::write(&path, &changed).unwrap();
+            assert!(source.verified_session_chain().is_err(), "锚点漂移 offset={offset}");
+        }
+        fs::write(&path, &bytes[..768]).unwrap();
+        assert!(source.verified_session_chain().is_err());
+        fs::write(&path, synthetic_db(8000, 726)).unwrap();
+        assert!(source.verified_session_chain().is_err());
+        fs::rename(&path, temp.path().join("old")).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(source.verified_session_chain().is_err());
     }
 
     #[test]
@@ -544,4 +720,18 @@ mod tests {
         let error = FrozenSource::from_commit_token_json(&json).expect_err("unknown token versions must fail closed");
         assert!(error.to_string().contains("版本 2"));
     }
+    #[test]
+    fn replacement_is_distinct_from_a_recoverable_new_save() {
+        use super::FrozenSourceFault;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("source");
+        fs::write(&path, synthetic_db(8000, 727)).unwrap();
+        let frozen = FrozenSource::capture(&path).unwrap();
+        fs::rename(&path, tmp.path().join("old")).unwrap();
+        fs::write(&path, synthetic_db(8000, 728)).unwrap();
+        let err = frozen.reopen_verified().unwrap_err();
+        assert_eq!(err.downcast_ref::<FrozenSourceFault>(), Some(&FrozenSourceFault::Replaced));
+        assert!(frozen.verified_successor().is_err());
+    }
+
 }

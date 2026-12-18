@@ -18,8 +18,7 @@ impl BatchIntent {
     pub(crate) fn model_floor(self, floor: Option<i32>) -> Option<i32> {
         match self {
             Self::ModelOnly => Some(floor.unwrap_or(0).max(0)),
-            Self::Reinitialize => Some(0),
-            Self::ApplyWindow => floor.map(|v| v.max(0)),
+            Self::Reinitialize | Self::ApplyWindow => floor.map(|v| v.max(0)),
         }
     }
 
@@ -28,8 +27,7 @@ impl BatchIntent {
     pub fn requests_full_model(self, model_start_sesno: Option<i32>) -> bool {
         match self {
             Self::ModelOnly => model_start_sesno.is_none_or(|floor| floor <= 0),
-            Self::ApplyWindow => model_start_sesno.is_some_and(|floor| floor <= 0),
-            Self::Reinitialize => false,
+            Self::Reinitialize | Self::ApplyWindow => model_start_sesno.is_some_and(|floor| floor <= 0),
         }
     }
 
@@ -109,9 +107,16 @@ pub fn enqueue(
             queued.held = false;
         }
         // 模型请求的零轮次不能改写数据阶段，旧轮次余量不能覆盖新的登记。
-        if epoch_id > queued.epoch_id
-            || (epoch_id == queued.epoch_id
-                && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly))
+        // A duplicate scan of the data already in flight must not attach
+        // its epoch to the deferred model half. New data still joins normally.
+        let covered_data = intent == BatchIntent::ApplyWindow
+            && queued.intent == BatchIntent::ModelOnly
+            && applied_sesno.max(running_end.unwrap_or(applied_sesno))
+                >= queued.end_sesno.max(file_latest_sesno);
+        if !covered_data
+            && (epoch_id > queued.epoch_id
+                || (epoch_id == queued.epoch_id
+                    && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly)))
         {
             queued.phase = phase;
             queued.epoch_id = epoch_id;
@@ -125,12 +130,12 @@ pub fn enqueue(
         );
         if intent == BatchIntent::Reinitialize {
             let start_sesno = reinitialize_start(file_latest_sesno);
-            let changed = queued.intent != intent
+            let changed = previous_model_start != queued.model_start_sesno
+                || queued.intent != intent
                 || queued.start_sesno != start_sesno
                 || queued.end_sesno != file_latest_sesno
                 || (reinit_requested && !queued.reinit_requested);
             queued.intent = intent;
-            queued.model_start_sesno = Some(0);
             queued.start_sesno = start_sesno;
             queued.end_sesno = file_latest_sesno;
             queued.reinit_requested |= reinit_requested;
@@ -146,7 +151,11 @@ pub fn enqueue(
                 queued.end_sesno = file_latest_sesno;
                 return Enqueued::Merged;
             }
-            return Enqueued::AlreadyCovered;
+            return if previous_model_start != queued.model_start_sesno {
+                Enqueued::Merged
+            } else {
+                Enqueued::AlreadyCovered
+            };
         }
         if intent == BatchIntent::ApplyWindow && queued.intent == BatchIntent::ModelOnly {
             let next_start = applied_sesno
@@ -446,7 +455,7 @@ mod tests {
             applied,
             latest,
             applied,
-            Some(0),
+            None,
             false,
             BatchIntent::Reinitialize,
             false,
@@ -468,7 +477,7 @@ mod tests {
             applied,
             latest,
             applied,
-            Some(0),
+            None,
             false,
             BatchIntent::Reinitialize,
             true,
@@ -615,12 +624,12 @@ mod tests {
     }
 
     #[test]
-    fn reinitialize_dominates_model_only_and_resets_the_model_floor() {
+    fn reinitialize_keeps_the_independent_model_floor() {
         let mut queue = Vec::new();
         model_only(&mut queue, 7997, 7, 10);
         assert_eq!(reinitialize(&mut queue, 7997, 10, 12), Enqueued::Merged);
         assert_eq!(queue[0].intent, BatchIntent::Reinitialize);
-        assert_eq!(queue[0].model_start_sesno, Some(0));
+        assert_eq!(queue[0].model_start_sesno, Some(7));
         assert_eq!((queue[0].start_sesno, queue[0].end_sesno), (1, 12));
     }
 

@@ -992,14 +992,14 @@ fn nothing_succeeding_is_failed_and_nothing_executable_is_up_to_date() {
 #[test]
 fn a_state_read_error_fails_the_batch_instead_of_masking_as_skipped() {
     let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
-    let match_block = source
-        .split_once("pub(crate) async fn execute_one_dbnum(")
-        .expect("execute_one_dbnum 必须存在")
-        .1
-        .split_once("match dbnum_state::classify_scan_on(env.db, &obs).await")
-        .expect("执行侧必须复核扫描裁决").1.split_once("dbnum_state::record_observation").expect("复核之后是扫描观察落库").0;
-    assert!(match_block.contains("status: BatchStatus::Failed"), "classify_scan 的 Err 分支必须产出 Failed 批次: {match_block}");
-    assert!(!match_block.contains("skipped("), "读失败不得复用 skipped 闭包: {match_block}");
+    let preflight = source.split_once("pub(crate) async fn preflight_one_dbnum(").unwrap().1
+        .split_once("pub(crate) async fn execute_one_dbnum(").unwrap().0;
+    assert!(preflight.contains("dbnum_state::classify_scan_on(env.db, &obs).await?"));
+    let worker = include_str!("../../batch_worker.rs");
+    let checked = worker.split_once("ManualUpdateService::preflight_one_dbnum(").unwrap().1
+        .split_once("write_state::mark_writing_on(").unwrap().0;
+    assert!(checked.contains("return failed_window_result("));
+    assert!(!checked.contains("record_observation_on("));
 }
 
 /// 回退成裸 `println!` 等于「屏幕上有、回执里没有」：异机排查只剩一张截图，而
@@ -1332,14 +1332,14 @@ fn every_manual_entry_point_consults_the_shared_block_verdict() {
             "enqueue_manual_update",
             body_between(
                 concat!("pub async fn ", "enqueue_manual_update("),
-                concat!("pub(crate) async fn ", "execute_one_dbnum("),
+                concat!("pub(crate) async fn ", "preflight_one_dbnum("),
             ),
             "block_reason()",
             ("classify_scan(", "record_observation("),
         ),
         (
             "execute_one_dbnum",
-            body_between(concat!("pub(crate) async fn ", "execute_one_dbnum("), concat!("fn ", "fill_change_summary(")),
+            body_between(concat!("pub(crate) async fn ", "preflight_one_dbnum("), concat!("fn ", "fill_change_summary(")),
             "block_reason()",
             ("classify_scan_on(", "record_observation_on("),
         ),
@@ -1566,5 +1566,180 @@ fn candidate_header_and_sesno_caches_hit_preserve_warnings_and_invalidate_on_sta
     assert!(!crate::runtime_exec::candidate_probe::has_cached_sesno(&db_path));
     for path in [&db_path, &bad60_path, &short_path, &missing_path] {
         crate::runtime_exec::candidate_probe::invalidate(path);
+    }
+}
+
+#[tokio::test]
+async fn an_unverified_file_cannot_open_a_write_or_consume_an_old_marker() {
+    use aios_increment::write_state::{self, WriteIntent};
+    for status in ["absent", "finished", "writing"] {
+        let db = mem_db(status).await;
+        let env = mem_env(&db, crate::options::DataFace::Ingest);
+        if status != "absent" {
+            write_state::mark_writing_on(&db, 8000, 725, 727, WriteIntent::ApplyWindow).await.unwrap();
+            if status == "finished" {
+                seed(&db, &write_state::render_mark_finished(8000)).await;
+            }
+        }
+        seed(&db, "CREATE tree_idx_state:8000 SET sesno=725; CREATE pe:test SET dbnum=8000;").await;
+        let before = write_state::load_on(&db, 8000).await.unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ams8000_0001");
+        std::fs::write(&path, b"invalid source").unwrap();
+        let cand = FileCandidate {
+            db_num: 8000, project: "AMS".into(), db_type: "DESI".into(),
+            file_name: "ams8000_0001".into(), file_latest_sesno: 727,
+            file_modified_at: None, file_size: 14,
+            frozen: Some(aios_e3d_record::frozen_source::FrozenSource::synthetic(&path, 8000, "DESI", 727)),
+            path, extract_parent: None,
+        };
+        for cause in [aios_increment::ReinitCause::Manual, aios_increment::ReinitCause::Rollback,
+            aios_increment::ReinitCause::InterruptedWrite] {
+            let checked = ManualUpdateService::preflight_one_dbnum(env, "AMS", &cand, Some(cause)).await;
+            assert!(checked.is_err());
+            assert_eq!(write_state::load_on(&db, 8000).await.unwrap(), before);
+            let mut response = db.query("SELECT VALUE sesno FROM ONLY tree_idx_state:8000; SELECT VALUE dbnum FROM ONLY pe:test;")
+                .await.unwrap().check().unwrap();
+            assert_eq!(response.take::<Option<i32>>(0).unwrap(), Some(725));
+            assert_eq!(response.take::<Option<i32>>(1).unwrap(), Some(8000));
+        }
+    }
+}
+
+/// 同一条 AMS 会话链，先走真实预检，再在清库入口之前换文件。只在临时目录写夹具。
+#[tokio::test]
+#[ignore = "requires AIOS_REPLAY_FIXTURE_EXE"]
+async fn ams_frozen_source_swap_before_wipe_preserves_business_rows_and_marker() {
+    use aios_e3d_record::frozen_source::FrozenSource;
+    use aios_increment::write_state::{self, WriteIntent};
+    let exe = std::env::var_os("AIOS_REPLAY_FIXTURE_EXE").expect("build db_session_fixture");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ams8000_0001");
+    let fixture = |mode: &str, name: &str, to: &str, output: &std::path::Path| {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sessions").join(name);
+        let report = std::process::Command::new(&exe).args([mode, "--fixture"]).arg(data)
+            .args(["--to", to, if mode == "replay-init" { "--out" } else { "--work" }])
+            .arg(output).output().unwrap();
+        assert!(report.status.success(), "{}", String::from_utf8_lossy(&report.stderr));
+        eprintln!("{mode} → {}", String::from_utf8_lossy(&report.stdout));
+    };
+    let chain = "ams8000-equi-move-chain";
+    fixture("replay-init", chain, "727", &path);
+    let captured = FrozenSource::capture(&path).unwrap();
+    fixture("replay-step", chain, "731", &path);
+    assert_eq!(FrozenSource::capture(&path).unwrap().target_sesno(), 731);
+    // 真实快照还改写了旧会话页的 end 和 claim。旧令牌应拒绝这次变化。
+    let error = captured.verified_session_chain().unwrap_err();
+    assert_eq!(error.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+        Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Advanced));
+    assert_eq!(captured.verified_successor().unwrap().target_sesno(), 731);
+    let valid = std::fs::read(&path).unwrap();
+    let page_bytes = u32::from_be_bytes(valid[0x34..0x38].try_into().unwrap()) as usize * 4;
+    // Even a legitimate append cannot authorize arbitrary edits to the old page.
+    for offset in [page_bytes - 1, 0x14, 0x24] {
+        let mut altered = valid.clone();
+        altered[captured.latest_ses_pgno() as usize * page_bytes + offset] ^= 1;
+        std::fs::write(&path, altered).unwrap();
+        for err in [captured.verified_successor().unwrap_err(), captured.verified_session_chain().unwrap_err()] {
+            assert_eq!(err.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+                Some(&aios_e3d_record::frozen_source::FrozenSourceFault::AnchorChanged), "{offset}: {err:#}");
+        }
+    }
+    std::fs::write(&path, valid).unwrap();
+    assert!(format!("{error:#}").contains("anchor"), "{error:#}");
+    // 另从终稿切出 727，不打旧页补丁，再追加至 731，验证真正的同代追加。
+    let final_db = dir.path().join("final");
+    std::fs::rename(&path, &final_db).unwrap();
+    let cut = |mode: &str| {
+        let setup = mode == "replay-init";
+        let run = std::process::Command::new(&exe).args([mode, "--source"]).arg(&final_db)
+            .args(if setup { ["--to","727","--out"] } else { ["--to","731","--work"] })
+            .arg(&path).output().unwrap();
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        eprintln!("{mode} → {}", String::from_utf8_lossy(&run.stdout));
+    };
+    cut("replay-init");
+    let original = FrozenSource::capture(&path).unwrap();
+    cut("replay-step");
+    assert_eq!(FrozenSource::capture(&path).unwrap().target_sesno(), 731);
+    assert_eq!(original.verified_session_chain().unwrap().last().unwrap().sesno, 727);
+    let cand = FileCandidate {
+        db_num: 8000, project: "AMS".into(), db_type: "DESI".into(),
+        file_name: "ams8000_0001".into(), file_latest_sesno: 727,
+        file_modified_at: None, file_size: original.opened_len(), frozen: Some(original),
+        path: path.clone(), extract_parent: None,
+    };
+    let other = dir.path().join("ams7741_0001");
+    fixture("replay-init", "ams7741-merge-chain", "91", &other);
+    let merged = FrozenSource::capture(&other).unwrap().verified_session_chain().unwrap()
+        .into_iter().map(|s| s.sesno).collect::<Vec<_>>();
+    assert!(merged_watermark_wipe_reason(&merged, 75, None, 91).is_some());
+    assert!(merged_watermark_wipe_reason(&merged, 2, None, 91).is_none());
+    for status in ["absent", "finished", "writing"] {
+        let db = mem_db(status).await;
+        let env = mem_env(&db, crate::options::DataFace::Ingest);
+        if status != "absent" {
+            write_state::mark_writing_on(&db, 8000, 725, 727, WriteIntent::ApplyWindow).await.unwrap();
+            if status == "finished" {
+                seed(&db, &write_state::render_mark_finished(8000)).await;
+            }
+        }
+        seed(&db, "CREATE tree_idx_state:8000 SET sesno=725;
+            CREATE pe:⟨24384_24776⟩ SET dbnum=8000,noun='EQUI';
+            CREATE inst_relate:⟨24384_24776⟩ SET dbnum=8000;
+            CREATE dbnum_watermark:8000 SET dbnum=8000,owner_project='AMS',db_type='DESI',
+            file_name='ams8000_0001',applied_sesno=725,model_sesno=725,file_latest_sesno=725;").await;
+        let before = write_state::load_on(&db, 8000).await.unwrap();
+        let checked = ManualUpdateService::preflight_one_dbnum(
+            env, "AMS", &cand, Some(aios_increment::ReinitCause::Manual),
+        ).await.unwrap();
+        let saved = dir.path().join("original");
+        let bytes = std::fs::read(&path).unwrap();
+        let token: serde_json::Value = serde_json::from_str(
+            &cand.frozen.as_ref().unwrap().commit_token_json().unwrap(),
+        ).unwrap();
+        let page_bytes = u32::from_be_bytes(bytes[0x34..0x38].try_into().unwrap()) as usize * 4;
+        for fault in ["replaced", "different_db", "truncated", "session_page", "index_root"] {
+            match fault {
+                "replaced" | "different_db" => {
+                    std::fs::rename(&path, &saved).unwrap();
+                    std::fs::copy(if fault == "different_db" { &other } else { &saved }, &path).unwrap();
+                }
+                "truncated" => {
+                    std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+                        .set_len(cand.file_size - 1).unwrap();
+                }
+                page => {
+                    // Flip an unused byte in the actual frozen AMS page without changing the file id.
+                    let address = &token["anchor"][page];
+                    let offset = (address["page"].as_u64().unwrap() as usize + 1) * page_bytes - 1;
+                    let mut tampered = bytes.clone();
+                    tampered[offset] ^= 1;
+                    std::fs::write(&path, tampered).unwrap();
+                    let err = cand.frozen.as_ref().unwrap().verified_session_chain().unwrap_err();
+                    assert_eq!(err.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+                        Some(&aios_e3d_record::frozen_source::FrozenSourceFault::AnchorChanged), "{page}: {err:#}");
+                }
+            }
+            let err = ManualUpdateService::begin_reinitialization(env, &cand, &checked)
+                .await.expect_err("必须在开工前拒绝换代");
+            assert!(format!("{err:#}").contains("清库前冻结身份复核失败"), "{err:#}");
+            assert_eq!(write_state::load_on(&db, 8000).await.unwrap(), before);
+            let mut rows = db.query("SELECT VALUE sesno FROM ONLY tree_idx_state:8000;
+                SELECT VALUE dbnum FROM ONLY pe:⟨24384_24776⟩;
+                SELECT VALUE dbnum FROM ONLY inst_relate:⟨24384_24776⟩;
+                SELECT VALUE applied_sesno FROM ONLY dbnum_watermark:8000;
+                SELECT VALUE model_sesno FROM ONLY dbnum_watermark:8000;").await.unwrap().check().unwrap();
+            for (i, expected) in [725,8000,8000,725,725].into_iter().enumerate() {
+                assert_eq!(rows.take::<Option<i32>>(i).unwrap(), Some(expected));
+            }
+            eprintln!("[AMS 身份保护] {status} {fault} 标记、树、PE、模型及水位不变");
+            if saved.exists() {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(&saved, &path).unwrap();
+            } else {
+                std::fs::write(&path, &bytes).unwrap();
+            }
+        }
     }
 }

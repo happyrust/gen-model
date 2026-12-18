@@ -50,6 +50,13 @@ pub fn rooms_availability() -> RoomsAvailability {
             model: None,
         };
     }
+    if crate::room::pending::unverified() {
+        return RoomsAvailability {
+            status: STATUS_INITIALIZING,
+            reason: Some("房间参照待核对".into()),
+            model: None,
+        };
+    }
     let (status, reason) = match resident::lifecycle() {
         ResidentLifecycle::Disabled { source } => {
             (STATUS_DISABLED, Some(format!("房间模型未启用：{source}")))
@@ -607,6 +614,8 @@ async fn library_alignment_current(dbnums: &BTreeSet<u32>) -> Option<bool> {
 /// 只核「房间体制可用 + 请求的房间都在册」，不解成员：树路由在扫树**之前**先过这一道，好让「不在册 → 400」
 /// 排在「中心构件没有盒 → 404」前面（`rooms/{refno}/tree` 的房间既是范围又是过滤，不在册的房间自然也没有盒，
 pub fn ensure_rooms_registered(requested: &BTreeSet<RefU64>) -> Result<(), SpatialQueryError> {
+    let visibility = crate::room::pending::global_visibility();
+    require_visible(&visibility)?;
     let availability = rooms_availability();
     let Some(model) = availability.model else {
         return Err(SpatialQueryError::RoomsUnavailable {
@@ -659,6 +668,16 @@ pub async fn resolve_tree_room_scope(
     Ok(resolve_tree_scope_with_panels(requested, candidates, attrs).await?.scope)
 }
 
+fn require_visible(visibility: &crate::room::pending::Visibility) -> Result<(), SpatialQueryError> {
+    if visibility.current() {
+        return Ok(());
+    }
+    Err(SpatialQueryError::RoomsUnavailable {
+        status: STATUS_INITIALIZING,
+        reason: Some("房间归属待核对，暂时无法按房间分组".into()),
+    })
+}
+
 pub(crate) async fn resolve_tree_scope_with_panels(
     requested: Option<&BTreeSet<RefU64>>,
     candidates: &[RefU64],
@@ -667,6 +686,8 @@ pub(crate) async fn resolve_tree_scope_with_panels(
     if let Some(rooms) = requested {
         return registered_tree_scope(rooms, candidates, attrs).await;
     }
+    let visibility = crate::room::pending::global_visibility();
+    require_visible(&visibility)?;
     let candidates = dedup(candidates);
     let mut result = if let Some(model) = rooms_availability().model {
         resolve_registered_scope(model, None, candidates.clone(), attrs).await?
@@ -685,6 +706,7 @@ pub(crate) async fn resolve_tree_scope_with_panels(
             endpoint_panels: None,
         }
     };
+    require_visible(&visibility)?;
     let scope = &mut result.scope;
     let unassigned = scope.rooms.len();
     for refno in candidates {
@@ -715,6 +737,8 @@ async fn registered_tree_scope(
     candidates: &[RefU64],
     attrs: &dyn ElementAttributes,
 ) -> Result<TreeRoomScope, SpatialQueryError> {
+    let visibility = crate::room::pending::global_visibility();
+    require_visible(&visibility)?;
     let availability = rooms_availability();
     let Some(model) = availability.model else {
         return Err(SpatialQueryError::RoomsUnavailable {
@@ -722,7 +746,9 @@ async fn registered_tree_scope(
             reason: availability.reason,
         });
     };
-    resolve_registered_scope(model, Some(requested), dedup(candidates), attrs).await
+    let result = resolve_registered_scope(model, Some(requested), dedup(candidates), attrs).await?;
+    require_visible(&visibility)?;
+    Ok(result)
 }
 
 async fn resolve_registered_scope(

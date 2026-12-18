@@ -541,7 +541,7 @@ pub async fn dbnum_model_rebuild(
     let route = aios_database::model_domain::model_read_route::route_for(dbnum)
         .await
         .map_err(ApiError::from_domain)?;
-    let body = if route.is_database() {
+    let mut body = if route.is_database() {
         if !state.increment.watch_admits(dbnum) {
             return Err(ApiError::bad_request(
                 state.increment.watch_excluded_reason(dbnum),
@@ -566,6 +566,9 @@ pub async fn dbnum_model_rebuild(
         )
     }
     .map_err(|error| ApiError::from_domain(error.into()))?;
+    if body.get("persistent").is_none() {
+        body["persistent"] = false.into();
+    }
     Ok((StatusCode::ACCEPTED, Json(body)))
 }
 

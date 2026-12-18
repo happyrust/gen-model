@@ -9,6 +9,17 @@ use super::{DiscoveredBatch, Enqueued, IncrementHost};
 use crate::model::generator_identity::generator_fingerprint;
 use crate::model::source::SourceVersion;
 
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestReceipt {
+    pub rebuild_request_id: String,
+    pub persistent: bool,
+    pub target_sesno: i32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovered_from_task_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) revision: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelRebuildReceipt {
     /// 承接整库重建的模型任务或数据窗口（`/tasks/{task_id}`）。
@@ -17,6 +28,8 @@ pub struct ModelRebuildReceipt {
     pub expected_roots: usize,
     /// `new` 表示独立排队，`merged` 表示已有任务或后继承接。
     pub state: &'static str,
+    #[serde(flatten,skip_serializing_if="Option::is_none")]
+    pub request: Option<RequestReceipt>,
 }
 
 struct ActiveRebuild {
@@ -26,11 +39,16 @@ struct ActiveRebuild {
     task_id: String,
     // 生成器核对只需要任务号，第一次人工请求再枚举预计根数。
     expected_roots: Option<usize>,
+    request: Option<RequestReceipt>,
 }
 
 impl ActiveRebuild {
     fn matches(&self, version: &SourceVersion, target: i32, generator: &str) -> bool {
         self.version == *version && self.target == target && self.generator == generator
+    }
+
+    fn covers_startup(&self, file: &std::path::Path, target: i32, generator: &str) -> bool {
+        self.generator == generator && self.target >= target && self.version.file == file
     }
 
     fn receipt(&self) -> Option<ModelRebuildReceipt> {
@@ -39,6 +57,7 @@ impl ActiveRebuild {
             dbnum: self.version.dbnum,
             expected_roots: self.expected_roots?,
             state: "merged",
+            request: self.request.clone(),
         })
     }
 }
@@ -70,6 +89,25 @@ pub(crate) fn admission_lock(dbnum: u32) -> Arc<AsyncMutex<()>> {
 
 pub fn active_for_dbnum(dbnum: u32) -> Option<ModelRebuildReceipt> {
     active().get(&dbnum)?.receipt()
+}
+
+pub(crate) fn bind_request(dbnum:u32,request:RequestReceipt)->Option<String> {
+    let mut map=active();
+    let row=map.get_mut(&dbnum)?;
+    row.request=Some(request);
+    Some(row.task_id.clone())
+}
+
+/// Startup can discover a model gap after a recovered full rebuild has
+/// already started. Reuse it only for the same library, source and generator.
+pub(crate) fn covers_startup(increment: &IncrementHost, found: &DiscoveredBatch) -> bool {
+    let task = active().get(&found.dbnum)
+        .filter(|entry| entry.covers_startup(&found.path, found.file_latest_sesno, generator_fingerprint()))
+        .map(|entry| entry.task_id.clone());
+    task.is_some_and(|id| increment.snapshot().iter().any(|row| {
+        row.dbnum == found.dbnum && row.task_id == id && row.state == "running"
+            && row.model_start_sesno == Some(0) && row.end_sesno >= found.file_latest_sesno
+    }))
 }
 
 pub(crate) fn any_active() -> bool {
@@ -138,6 +176,7 @@ pub(crate) fn enqueue_full(
             generator,
             task_id: task_id.clone(),
             expected_roots,
+            request: None,
         },
     );
     Ok((outcome.outcome, task_id))
@@ -162,7 +201,12 @@ mod tests {
             generator: "gen-1",
             task_id: "active".to_string(),
             expected_roots: Some(10),
+            request: None,
         };
+        assert!(entry.covers_startup(&version.file, 90, "gen-1"));
+        assert!(!entry.covers_startup(&version.file, 91, "gen-1"));
+        assert!(!entry.covers_startup(&version.file, 90, "gen-2"));
+        assert!(!entry.covers_startup(std::path::Path::new("another"), 90, "gen-1"));
         assert!(entry.matches(&version, 90, "gen-1"));
         assert!(!entry.matches(&version, 91, "gen-1"));
         assert!(!entry.matches(&version, 90, "gen-2"));

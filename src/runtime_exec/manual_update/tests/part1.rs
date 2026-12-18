@@ -594,15 +594,15 @@ fn the_caught_up_enqueue_gate_requires_data_backing_and_the_empty_credential() {
 fn the_wipe_waits_for_a_fresh_verdict_inside_the_executor() {
     let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
     let body = source
-        .split_once("pub(crate) async fn execute_one_dbnum(")
+        .split_once("pub(crate) async fn preflight_one_dbnum(")
         .expect("execute_one_dbnum must exist")
         .1
         .split_once("// Resolve and FIX this batch's window now")
         .expect("window resolution follows the reinit gate").0;
     let classify = body.find("dbnum_state::classify_scan_on(").expect("executor must re-classify at the freeze point");
     let gate = body.find("FileAnomaly::requires_reinit").expect("executor must gate the wipe on the reinit predicate");
-    let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("executor must wipe through the shared fast_delete routine");
-    let backing = body.find("dbnum_has_any_pe_row_on(").expect("executor must probe data backing before routing");
+    let wipe = body.find("wipe_frozen_dbnum_for_reinit_on(").expect("executor must wipe through the shared fast_delete routine");
+    let backing = body.rfind("dbnum_has_any_pe_row_on(").expect("executor must probe data backing before routing");
     let route = body.find("needs_initial_load(").expect("executor must route through the shared predicate");
     assert!(
         classify < gate && gate < wipe && wipe < backing && backing < route,
@@ -613,8 +613,8 @@ fn the_wipe_waits_for_a_fresh_verdict_inside_the_executor() {
 #[test]
 fn a_zero_session_reinitialize_finishes_before_baseline_or_window_collection() {
     let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
-    let body = source.split_once("pub(crate) async fn execute_one_dbnum(").expect("execute_one_dbnum must exist").1;
-    let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
+    let body = source.split_once("pub(crate) async fn begin_reinitialization(").expect("重初始化入口").1;
+    let wipe = body.find("wipe_frozen_dbnum_for_reinit_on(").expect("wipe");
     let empty = body.find("reinitialized && cand.file_latest_sesno == 0").expect("zero-session exit");
     let baseline = body.find("needs_initial_load(").expect("baseline route");
     let collect = body.find("IncrementPipeline::collect_window").expect("collector");
@@ -760,14 +760,14 @@ fn scan_paths_never_wipe() {
     let scan_side = include_str!("../../increment_manager.rs");
     assert!(
         !scan_side.contains("wipe_dbnum_for_reinit(")
-            && !scan_side.contains("wipe_dbnum_for_reinit_on("),
+            && !scan_side.contains("wipe_dbnum_for_reinit_on(") && !scan_side.contains("wipe_frozen_dbnum_for_reinit_on("),
         "自动扫描路径（sweep/watch）不得调用整库清空"
     );
     let source = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"));
-    let enqueue_body = pin_slice(&source, "pub async fn enqueue_manual_update(", "pub(crate) async fn execute_one_dbnum(");
+    let enqueue_body = pin_slice(&source, "pub async fn enqueue_manual_update(", "pub(crate) async fn preflight_one_dbnum(");
     assert!(
         !enqueue_body.contains("wipe_dbnum_for_reinit(")
-            && !enqueue_body.contains("wipe_dbnum_for_reinit_on("),
+            && !enqueue_body.contains("wipe_dbnum_for_reinit_on(") && !enqueue_body.contains("wipe_frozen_dbnum_for_reinit_on("),
         "手动入队路径不得清库（清库归 worker 执行体）: {enqueue_body}"
     );
 }
@@ -787,9 +787,9 @@ fn a_watermark_on_a_merged_session_asks_for_a_wipe() {
     assert_eq!(merged_watermark_wipe_reason(&chain, 75, None, 75), None);
     assert_eq!(merged_watermark_wipe_reason(&chain, 0, None, 91), None);
     let body = concat!(include_str!("../../../model_domain/unit_rollup.rs"), "\n", include_str!("../rollup.rs"), "\n", include_str!("../types.rs"), "\n", include_str!("../../manual_update.rs"))
-        .split_once("pub(crate) async fn execute_one_dbnum(").expect("execute_one_dbnum must exist").1;
+        .split_once("pub(crate) async fn preflight_one_dbnum(").expect("preflight_one_dbnum must exist").1;
     let asked = body.find("merged_watermark_wipe_reason(").expect("执行体必须问水位在不在链上");
-    let wipe = body.find("wipe_dbnum_for_reinit_on(").expect("wipe");
+    let wipe = body.find("wipe_frozen_dbnum_for_reinit_on(").expect("wipe");
     assert!(asked < wipe, "先判水位在不在链上，再清库");
 }
 
@@ -820,14 +820,14 @@ fn the_manual_reinitialize_flag_rides_the_batch_and_the_wipe_is_decided_once() {
     let flag = enqueue_body.find("intent = BatchIntent::Reinitialize;").expect("人工请求改写意图");
     let carry = enqueue_body.rfind("reinit_requested,").expect("标记随 DiscoveredBatch 入队");
     assert!(flag < carry, "先定意图再带标记入队: {enqueue_body}");
-    let execute_after = source.split_once("pub(crate) async fn execute_one_dbnum(").expect("execute_one_dbnum must exist").1;
+    let execute_after = source.split_once("pub(crate) async fn preflight_one_dbnum(").expect("preflight_one_dbnum must exist").1;
     let execute_body = execute_after
         .split_once("\n#[cfg(test)]")
         .map_or(execute_after, |(body, _)| body);
     let decision = execute_body.find("reinit_wipe_decision(").expect("冻结点必须经三格裁决");
-    let wipe = execute_body.find("wipe_dbnum_for_reinit_on(").expect("清库仍在执行体");
+    let wipe = execute_body.find("wipe_frozen_dbnum_for_reinit_on(").expect("清库仍在执行体");
     assert!(decision < wipe, "先裁决再清库: {execute_body}");
-    assert_eq!(execute_body.matches("wipe_dbnum_for_reinit_on(").count(), 1, "执行体里清库只有一处调用");
+    assert_eq!(execute_body.matches("wipe_frozen_dbnum_for_reinit_on(").count(), 1, "执行体里清库只有一处调用");
 }
 
 /// 模型侧的重试只对人工放、失败账只对人工清；停自动重跑的库在定窗口之前跳过；目标库或任何前置库排不了，

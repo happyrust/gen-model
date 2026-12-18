@@ -429,6 +429,9 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             regen_roots: Vec::new(),
             catalogue_stamps: BTreeMap::new(),
         };
+        if super::increment_host::rebuild::covers_startup(increment, &found) {
+            continue;
+        }
         let outcome = increment.enqueue(&found, false);
         if outcome.outcome != Enqueued::AlreadyCovered {
             enqueued += 1;

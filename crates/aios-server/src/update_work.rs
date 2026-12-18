@@ -208,7 +208,11 @@ pub(crate) struct UpdateWork {
 // 快速追平的库也可能连续收到人工触发。限制重复扫描和两项后台核对的启动频率，
 // 不复用已完成的结果；慢轮次耗时超过间隔时，直接启动下一轮。
 const SCAN_INTERVAL: Duration = Duration::from_millis(400);
-const RECONCILE_INTERVAL: Duration = Duration::from_millis(750);
+// Scans are rate limited at admission. Their completion times can be
+// arbitrarily close. A second cooldown would delay the last receipt's
+// reconciliation even when there is no work in flight. Each group still
+// runs one round at a time and coalesces callers into one follow-up.
+const RECONCILE_INTERVAL: Duration = Duration::ZERO;
 
 impl Default for UpdateWork {
     fn default() -> Self {
@@ -295,6 +299,42 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(group.snapshot()["completed"], 4 * MAX_SCOPES);
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_scan_does_not_pay_an_extra_reconcile_interval() {
+        let work = UpdateWork::default();
+        for group in [&work.catalogue, &work.generator] {
+            let mut first = group.request((), |()| async {}).unwrap();
+            first.changed().await.unwrap();
+            tokio::time::advance(SCAN_INTERVAL).await;
+            let start = Instant::now();
+            let mut last = group.request((), |()| async {}).unwrap();
+            let mut joined = group.request((), |()| async {}).unwrap();
+            last.changed().await.unwrap();
+            joined.changed().await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(group.snapshot()["completed"], 2);
+            assert_eq!(group.snapshot()["merged"], 1);
+            assert_eq!(group.snapshot()["active_scopes"], 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconcile_does_not_accumulate_scan_completion_jitter() {
+        let work = UpdateWork::default();
+        // Consecutive scans start 400 ms apart. A slow first scan leaves
+        // only 100 ms between their completions.
+        for group in [&work.catalogue, &work.generator] {
+            let mut first = group.request((), |()| async {}).unwrap();
+            first.changed().await.unwrap();
+            tokio::time::advance(Duration::from_millis(100)).await;
+            let last_start = Instant::now();
+            let mut last = group.request((), |()| async {}).unwrap();
+            last.changed().await.unwrap();
+            assert!(last_start.elapsed() <= Duration::from_millis(1), "extra wait {:?}", last_start.elapsed());
+            assert_eq!(group.snapshot()["completed"], 2);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -193,6 +193,7 @@ fn batch_detail(
     frozen_target_sesno: i32,
     reinit_trigger: Option<&str>,
     origin: Option<&NodeOrigin>,
+    has_roots: bool,
 ) -> Value {
     let mut detail = serde_json::json!({
         "intent": intent,
@@ -200,6 +201,14 @@ fn batch_detail(
         "frozen_target_sesno": frozen_target_sesno,
         "stages": ["data", "generation", "publication", "spatial", "rooms"],
     });
+    if let Some(kind) = match (model_start_sesno, has_roots) {
+        (Some(0), _) => Some("full"),
+        (_, true) => Some("roots"),
+        (Some(_), false) => Some("incremental"),
+        _ => None,
+    } {
+        detail["model_request_kind"] = Value::String(kind.to_owned());
+    }
     if let Some(trigger) = reinit_trigger {
         detail["reinit_trigger"] = Value::String(trigger.to_owned());
     }
@@ -328,8 +337,6 @@ impl ControlPlaneInner {
             || !meta.project.eq_ignore_ascii_case(&found.project)
             || meta.path != found.path
             || meta.file_name != found.file_name
-            || !found.regen_roots.is_empty()
-            || !found.catalogue_stamps.is_empty()
         {
             return None;
         }
@@ -821,13 +828,18 @@ impl BatchControlPlane {
         let remainder = matches!(source_kind, EnqueueSource::Remainder);
         let cause = source_kind.cause(found);
         let mut effects = Vec::new();
-        let (outcome, rewrites_detail, origin, trace_payload) = {
+        let (outcome, rewrites_detail, origin, has_roots, trace_payload) = {
             let mut inner = self.lock();
             let mut extended_left = false;
             let continuation = remainder_of.filter(|task_id| {
                 found.applied_sesno < found.file_latest_sesno
                     && inner.meta.get(&(found.dbnum, true)).is_some_and(|m| m.task_id == *task_id)
             });
+            // A budget slice stays on the same frozen head. Yield after an
+            // intervening SAVEWORK must not copy its invalidated source token.
+            let same_frozen_head=continuation.is_some() && inner.queue.iter().any(|row|
+                row.dbnum==found.dbnum && row.state==BatchState::Running
+                    && row.end_sesno==found.file_latest_sesno);
             if continuation.is_some() {
                 let next = found.applied_sesno.saturating_add(1);
                 for row in inner.queue.iter_mut().filter(|b| b.dbnum == found.dbnum) {
@@ -853,12 +865,28 @@ impl BatchControlPlane {
                 inner.phase.arm();
             }
 
-            if !remainder && cause == Some(ReinitCause::Rollback)
+            // 同一回退只覆盖数据。冻结后新增的模型范围交给后继，不能把较新的数据窗改回旧目标。
+            let follow_up;
+            let (found, cause) = if !remainder && cause == Some(ReinitCause::Rollback)
                 && let Some(covered) = inner.running_rollback(found)
             {
-                effects.push(ControlEffect::WakeWorkers);
-                return (covered, effects);
-            }
+                let floor_covered = found.model_start_sesno.is_none_or(|requested| {
+                    covered.info.model_start_sesno.is_some_and(|running| running <= requested.max(0))
+                });
+                if floor_covered && found.regen_roots.is_empty() && found.catalogue_stamps.is_empty() {
+                    effects.push(ControlEffect::WakeWorkers);
+                    return (covered, effects);
+                }
+                follow_up = DiscoveredBatch {
+                    intent: BatchIntent::ModelOnly,
+                    epoch_id: 0,
+                    model_start_sesno: Some(found.model_start_sesno.unwrap_or(found.file_latest_sesno)),
+                    ..found.clone()
+                };
+                (&follow_up, None)
+            } else {
+                (found, cause)
+            };
 
             let prior_queued = inner
                 .queue
@@ -990,9 +1018,6 @@ impl BatchControlPlane {
                                     meta.regen_roots.sort();
                                     meta.regen_roots.dedup();
                                 }
-                                if row.intent == BatchIntent::Reinitialize {
-                                    meta.regen_roots.clear();
-                                }
                                 merge_catalogue_stamps(
                                     &mut meta.catalogue_stamps,
                                     &found.catalogue_stamps,
@@ -1092,7 +1117,7 @@ impl BatchControlPlane {
                 }
             };
             // 同一冻结轮次的余量沿用已验证的源。更晚的保存或替代重建有自己的冻结边界。
-            if continuation.is_some()
+            if same_frozen_head
                 && info.end_sesno == found.file_latest_sesno
                 && info.intent == found.intent.as_str()
                 && let Some(token) = inner.meta.get(&(found.dbnum, true))
@@ -1145,7 +1170,8 @@ impl BatchControlPlane {
             } else {
                 None
             };
-            (enqueue_outcome, rewrites_detail, origin, trace_line)
+            let has_roots = inner.meta.get(&(found.dbnum, false)).is_some_and(RowMeta::has_model_work);
+            (enqueue_outcome, rewrites_detail, origin, has_roots, trace_line)
         };
         if rewrites_detail && !outcome.info.task_id.is_empty() {
             effects.push(ControlEffect::SetTaskDetail {
@@ -1155,7 +1181,7 @@ impl BatchControlPlane {
                     outcome.info.model_start_sesno,
                     outcome.info.end_sesno,
                     outcome.info.reinit_trigger,
-                    origin.as_ref(),
+                    origin.as_ref(), has_roots,
                 ),
             });
         }
@@ -1304,7 +1330,7 @@ impl BatchControlPlane {
         // ADR-033：数据可先行。原任务号留给尚未消费的模型请求，显式根和目录落款
         // 不随数据批完成。两个队列槽的切换在同一把锁内完成。
         if !model_enabled
-            && row.intent == BatchIntent::ApplyWindow
+            && row.intent != BatchIntent::ModelOnly
             && (row.model_start_sesno.is_some() || row_meta.has_model_work())
         {
             let floor = row.model_start_sesno.unwrap_or(row.end_sesno);
@@ -1315,6 +1341,8 @@ impl BatchControlPlane {
                 // 仅数据半边计入本轮发现清单，补算沿用独立模型请求的调度口径。
                 epoch_id: 0,
                 startup_room: false,
+                startup_essential: false,
+                reinit_requested: false,
                 model_start_sesno: Some(floor),
                 start_sesno: start,
                 ..row.clone()
@@ -1328,10 +1356,13 @@ impl BatchControlPlane {
                 task_id: row_meta.task_id.clone(),
                 detail: batch_detail(
                     BatchIntent::ModelOnly.as_str(), Some(floor), row.end_sesno,
-                    None, row_meta.node_origin.as_ref(),
+                    None, row_meta.node_origin.as_ref(), row_meta.has_model_work(),
                 ),
             });
-            meta.insert((row.dbnum, false), row_meta.clone());
+            let mut model_meta = row_meta.clone();
+            model_meta.reinit_cause = None;
+            model_meta.frozen_source_token = None;
+            meta.insert((row.dbnum, false), model_meta);
             row.model_start_sesno = None;
             queue[index].model_start_sesno = None;
             row_meta.task_id = new_task_id();
@@ -1350,7 +1381,7 @@ impl BatchControlPlane {
             effects.push(ControlEffect::SetTaskDetail {
                 task_id: row_meta.task_id.clone(),
                 detail: batch_detail(
-                    row.intent.as_str(), None, row.end_sesno, None, row_meta.node_origin.as_ref(),
+                    row.intent.as_str(), None, row.end_sesno, row_meta.reinit_cause.map(ReinitCause::as_str), row_meta.node_origin.as_ref(), false,
                 ),
             });
         }
@@ -1422,13 +1453,18 @@ impl BatchControlPlane {
         }) else {
             return (false, Vec::new());
         };
-        // 数据水位只能证明数据窗完成。保留原任务、阶段和元数据，让模型义务照常被接管。
+        // 数据水位只能证明数据窗完成。补算沿用原任务和元数据，退出数据清单。
         if inner.queue[index].model_start_sesno.is_some() || meta.has_model_work() {
             let origin = meta.node_origin.clone();
+            let has_roots = meta.has_model_work();
             let row = &mut inner.queue[index];
             let end = applied.applied_sesno;
             let floor = row.model_start_sesno.unwrap_or(end).min(end);
+            let epoch = row.epoch_id;
             row.intent = BatchIntent::ModelOnly;
+            row.epoch_id = 0;
+            row.startup_room = false;
+            row.startup_essential = false;
             row.model_start_sesno = Some(floor);
             row.start_sesno = floor.saturating_add(1).min(end);
             row.end_sesno = end;
@@ -1447,11 +1483,16 @@ impl BatchControlPlane {
                         row.model_start_sesno,
                         end,
                         reinit_trigger(row.intent, false),
-                        origin.as_ref(),
+                        origin.as_ref(), has_roots,
                     ),
                 },
                 ControlEffect::WakeWorkers,
             ];
+            if epoch != 0 && epoch == inner.phase.epoch_id() {
+                let pending = inner.queue.iter().filter(|b| b.epoch_id == epoch)
+                    .map(|b| (b.phase, b.state == BatchState::Running)).collect::<Vec<_>>();
+                inner.phase.reconcile_pending(epoch, pending);
+            }
             return (false, effects);
         }
         let removed = inner.queue.remove(index);
@@ -1517,7 +1558,7 @@ impl BatchControlPlane {
         }
 
         let mut absorbed = AbsorbedQueuedMeta::default();
-        let mut absorbed_task_id = None;
+        let mut absorbed_task = None;
         let mut shifted_task_id = None;
         let mut running_origin_adopted = false;
         if let Some(queued_index) = inner
@@ -1548,7 +1589,7 @@ impl BatchControlPlane {
                 || (queued_intent == BatchIntent::ModelOnly && queued_start < running_start);
             if !keep_queued_intact {
                 if queued_end <= end_sesno {
-                    if running_intent == BatchIntent::ApplyWindow {
+                    if running_intent != BatchIntent::ModelOnly {
                         let merged = batch_queue::earliest_floor(running_model_start, queued_model_start);
                         if merged != running_model_start {
                             running_model_start = merged;
@@ -1578,7 +1619,8 @@ impl BatchControlPlane {
                         inner.phase.reconcile_pending(active_epoch, pending);
                     }
                     if let Some(queued_meta) = inner.meta.remove(&(dbnum, false)) {
-                        absorbed_task_id = Some(queued_meta.task_id);
+                        let had_request = queued_model_start.is_some() || queued_meta.has_model_work();
+                        absorbed_task = Some((queued_meta.task_id, had_request));
                         absorbed.regen_roots = queued_meta.regen_roots;
                         absorbed.catalogue_stamps = queued_meta.catalogue_stamps;
                         absorbed.node_origin = queued_meta.node_origin;
@@ -1625,7 +1667,9 @@ impl BatchControlPlane {
                     task_id: task_id.clone(),
                 });
             }
-            if end_changed || running_origin_adopted || absorbed.model_start_sesno.is_some() {
+            if end_changed || running_origin_adopted || absorbed.model_start_sesno.is_some()
+                || !absorbed.regen_roots.is_empty() || !absorbed.catalogue_stamps.is_empty()
+            {
                 effects.push(ControlEffect::SetTaskDetail {
                     task_id,
                     detail: batch_detail(
@@ -1633,7 +1677,7 @@ impl BatchControlPlane {
                         running_model_start,
                         end_sesno,
                         cause.map(ReinitCause::as_str),
-                        running_origin.as_ref(),
+                        running_origin.as_ref(), inner.meta.get(&(dbnum, true)).is_some_and(RowMeta::has_model_work),
                     ),
                 });
             }
@@ -1645,14 +1689,19 @@ impl BatchControlPlane {
                 start_sesno_time: None,
             });
         }
-        if let Some(task_id) = absorbed_task_id {
+        if let Some((task_id, had_request)) = absorbed_task {
             let successor = inner.meta.get(&(dbnum, true)).map(|meta| &meta.task_id);
+            let mut result = serde_json::json!({
+                "status": "absorbed_by_running",
+                "absorbed_by_task_id": successor,
+            });
+            if had_request && let Some(id) = successor {
+                result["model_request_outcome"] = serde_json::json!("handed_off");
+                result["model_successor_task_id"] = serde_json::json!(id);
+            }
             effects.push(ControlEffect::FinishTaskSucceeded {
                 task_id,
-                result: serde_json::json!({
-                    "status": "absorbed_by_running",
-                    "absorbed_by_task_id": successor,
-                }),
+                result,
                 publish_event: true,
             });
         }
@@ -1690,7 +1739,7 @@ impl BatchControlPlane {
             row.model_start_sesno,
             row.end_sesno,
             meta.reinit_cause.map(ReinitCause::as_str),
-            Some(&origin),
+            Some(&origin), meta.has_model_work(),
         );
         (
             Some(task_id.clone()),
@@ -2447,7 +2496,7 @@ mod tests {
     }
 
     #[test]
-    fn covered_data_preserves_explicit_model_work_for_adoption() {
+    fn covered_data_detaches_explicit_model_work_from_the_data_manifest() {
         for floor in [None, Some(0), Some(12)] {
             let cp = plane();
             let mut id = next_id();
@@ -2474,12 +2523,12 @@ mod tests {
             let (retired, effects) = cp.retire_covered_window(&out.info.task_id, &applied);
             assert!(!retired);
             assert!(!effects.iter().any(|e| matches!(e, ControlEffect::FinishTaskSucceeded { .. })));
-            assert!(cp.freeze_next(&LinkGateState::Open).0.is_none());
-            assert_eq!(cp.adopt_stale_rows(active).1, 1);
+            assert_eq!(cp.snapshot()[0].epoch_id, 0);
+            assert_eq!(cp.adopt_stale_rows(active).1, 0);
             let job = cp.freeze_next(&LinkGateState::Open).0.unwrap();
             assert_eq!(job.task_id, out.info.task_id);
             assert_eq!(job.intent, BatchIntent::ModelOnly);
-            assert_eq!(job.epoch_id, active);
+            assert_eq!(job.epoch_id, 0);
             assert_eq!(job.model_start_sesno, Some(floor.unwrap_or(28)));
             assert_eq!(job.start_sesno, (floor.unwrap_or(28) + 1).min(28));
             assert_eq!(job.end_sesno, 28);
@@ -2740,8 +2789,18 @@ mod tests {
             true, &LinkGateState::Open, |_| false, false, &mut id,
         );
         assert!(matches!(outcome, DispatchOutcome::Frozen { .. }));
+        // An overlapping watch scan while the data half is writing must not
+        // turn the deferred model-only row into a data-phase obligation.
+        let repeated = DiscoveredBatch { model_start_sesno: None, ..window.clone() };
+        let (joined, _) = cp.enqueue(&repeated, false, "t", &mut id);
+        assert!(!joined.entered_epoch, "covered data reattached the deferred model");
+        assert_eq!(joined.info.epoch_id, 0);
         cp.finish(8000);
         assert!(cp.data_ready(), "模型暂停时数据阶段应已完成");
+        let later = cp.begin_discovery();
+        cp.install_manifest(later, [], false, []);
+        assert_eq!(cp.adopt_stale_rows(later).1, 0);
+        assert!(cp.data_ready());
         assert_eq!(cp.snapshot().len(), 1);
         let next = cp.freeze_next(&LinkGateState::Open).0.unwrap();
         assert!(next.requests_full_model());
@@ -2829,7 +2888,50 @@ mod tests {
     }
 
     #[test]
-    fn reinitialize_absorbing_queued_model_only_drops_regen_roots() {
+    fn rollback_is_independent_from_full_rebuild_in_either_order() {
+        for model_first in [true, false] {
+            for enabled in [true, false] {
+                let cp = plane();
+                let mut id = next_id();
+                let rollback = DiscoveredBatch {
+                    intent: BatchIntent::Reinitialize, ..found(8000, 731, 728)
+                };
+                let request = DiscoveredBatch {
+                    intent: BatchIntent::ModelOnly, model_start_sesno: Some(0),
+                    regen_roots: vec![regen("24384/24776", "EQUI")],
+                    catalogue_stamps: BTreeMap::from([(6001, 12)]),
+                    ..found(8000, 731, 731)
+                };
+                let (a, b) = if model_first { (&request, &rollback) } else { (&rollback, &request) };
+                let (first, _) = cp.enqueue(a, false, "t", &mut id);
+                if !model_first {
+                    assert_eq!(cp.snapshot()[0].model_start_sesno, None);
+                }
+                let (second, _) = cp.enqueue(b, false, "t", &mut id);
+                assert_eq!(first.info.task_id, second.info.task_id);
+                let (dispatch, _) = cp.next_dispatch_with_model_stage(
+                    true, &LinkGateState::Open, |_| false, enabled, &mut id,
+                );
+                let DispatchOutcome::Frozen { mut job, .. } = dispatch else { panic!("missing data") };
+                assert_eq!(job.reinit_cause, Some(ReinitCause::Rollback));
+                assert_eq!(job.has_model_request(), enabled);
+                if !enabled {
+                    assert_ne!(job.task_id, first.info.task_id);
+                    cp.finish(8000);
+                    job = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                    assert_eq!(job.intent, BatchIntent::ModelOnly);
+                    assert!(job.reinit_cause.is_none());
+                }
+                assert_eq!(job.task_id, first.info.task_id);
+                assert!(job.requests_full_model());
+                assert_eq!(job.regen_roots, request.regen_roots);
+                assert_eq!(job.catalogue_stamps, request.catalogue_stamps);
+            }
+        }
+    }
+
+    #[test]
+    fn reinitialize_preserves_queued_explicit_roots() {
         let cp = plane();
         let mut id = next_id();
         let cascade = DiscoveredBatch {
@@ -2854,7 +2956,7 @@ mod tests {
             .get(&(8000, false))
             .cloned()
             .expect("queued meta");
-        assert!(meta.regen_roots.is_empty());
+        assert_eq!(meta.regen_roots, cascade.regen_roots);
     }
 
     #[test]
@@ -3168,6 +3270,8 @@ mod tests {
             effect,
             ControlEffect::FinishTaskSucceeded { task_id, result, publish_event: true }
                 if task_id == &b1.info.task_id && result["status"] == "absorbed_by_running"
+                    && result.get("model_request_outcome").is_none()
+                    && result.get("model_successor_task_id").is_none()
         )));
         let rows = cp.snapshot();
         assert_eq!(rows.len(), 1);
@@ -3240,6 +3344,12 @@ mod tests {
             effect,
             ControlEffect::FinishTaskSucceeded { task_id, result, .. }
                 if task_id == &queued.info.task_id && result["status"] == "absorbed_by_running"
+                    && result["model_request_outcome"] == "handed_off"
+                    && result["model_successor_task_id"] == running.task_id
+        )));
+        assert!(effects.iter().any(|effect| matches!(
+            effect, ControlEffect::SetTaskDetail { task_id, detail }
+                if task_id == &running.task_id && detail["model_request_kind"] == "roots"
         )));
         let running_meta = cp.lock().meta.get(&(8000, true)).cloned().expect("running meta");
         assert_eq!(running_meta.regen_roots, vec![regen("24384/24776", "EQUI")]);
@@ -3533,6 +3643,53 @@ mod tests {
         assert_eq!(emitted[0]["dbnum"], serde_json::json!(8000));
         assert_eq!(emitted[0]["pause_exempt"], serde_json::json!(true));
     }
+    #[test]
+    fn repeated_rollback_hands_new_model_work_to_one_successor_without_rewinding_it() {
+        for next_end in [None, Some(731)] {
+            for with_roots in [false, true] {
+                let cp = plane();
+                let mut id = next_id();
+                let mut rollback = DiscoveredBatch {
+                    intent: BatchIntent::Reinitialize,
+                    ..found(8000, 731, 726)
+                };
+                let _ = cp.enqueue(&rollback, false, "first", &mut id);
+                let running = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                assert!(!running.has_model_request());
+                let next = next_end.map(|end| {
+                    cp.enqueue(&found(8000, 726, end), false, "next", &mut id).0
+                });
+                if with_roots {
+                    rollback.regen_roots.push(regen("24384/24776", "EQUI"));
+                    rollback.catalogue_stamps.insert(7001, 12);
+                } else {
+                    rollback.model_start_sesno = Some(0);
+                }
+                let receipt = cp.enqueue(&rollback, false, "added", &mut id).0;
+                assert_ne!(receipt.info.task_id, running.task_id);
+                assert_eq!(cp.snapshot().len(), 2);
+                if let Some(next) = next {
+                    assert_eq!(receipt.info.task_id, next.info.task_id);
+                }
+                cp.finish(8000);
+                let successor = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                assert_eq!(successor.task_id, receipt.info.task_id);
+                assert_eq!(successor.end_sesno, next_end.unwrap_or(726));
+                assert_eq!(successor.intent, if next_end.is_some() {
+                    BatchIntent::ApplyWindow
+                } else {
+                    BatchIntent::ModelOnly
+                });
+                assert_eq!(successor.model_start_sesno, Some(if with_roots { 726 } else { 0 }));
+                assert_eq!(successor.regen_roots, rollback.regen_roots);
+                assert_eq!(successor.catalogue_stamps, rollback.catalogue_stamps);
+                assert_eq!(successor.reinit_cause, None);
+                cp.finish(8000);
+                assert!(cp.snapshot().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn duplicate_rollback_reports_the_running_task_without_overwriting_its_successor() {
         for target in [0, 726] {

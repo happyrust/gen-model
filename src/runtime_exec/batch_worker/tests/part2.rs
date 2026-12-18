@@ -630,7 +630,7 @@ fn steady_state_batches_take_the_direct_path() {
     );
     let preflight = executor.find("desi_finalize_preflight_on(env.db)").expect("DESI 收口预检仍在执行入口");
     let body = executor
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用");
     assert!(preflight < body, "预检必须先于执行体: {executor}");
 }
 
@@ -1107,7 +1107,7 @@ fn issue16_preflight_and_stall_visibility_are_pinned() {
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let preflight_at = body.find("desi_finalize_preflight_on(").expect("DESI 批次执行前必须预检收口硬前置");
     let execute_at = body
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用必须存在");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用必须存在");
     assert!(preflight_at < execute_at, "预检必须先于执行体");
     let preflight_block = &body[preflight_at..execute_at];
     assert!(
@@ -1904,6 +1904,14 @@ fn mixed_window_replays_only_on_a_proven_final_data_version() {
     }
     assert_eq!(replay(&job, None, false, false, true), None);
     assert_eq!(replay(&job, None, true, false, true), Some(0));
+    job.intent = BatchIntent::Reinitialize;
+    job.reinit_cause = Some(aios_increment::ReinitCause::Rollback);
+    assert_eq!(replay(&job, None, true, false, true), Some(0));
+    assert_eq!(replay(&job, Some(&applied), false, true, true), None);
+    assert_eq!(replay(&job, None, true, false, false), None);
+    job.model_start_sesno = None;
+    assert_eq!(replay(&job, None, true, false, true), None);
+    job.intent = BatchIntent::ApplyWindow;
     job.model_start_sesno = Some(12);
     applied.model_base_sesno = Some(25);
     assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
@@ -1964,4 +1972,18 @@ fn full_replay_uses_all_target_roots_and_keeps_window_side_actions_exactly_once(
     for unit in regen.iter().map(unit_task_from_regen_item) {
         assert!(unit.transform.is_none() && unit.unit_publish.is_none());
     }
+}
+
+#[test]
+fn initialization_needs_a_complete_model_and_a_durable_stamp_even_for_empty_roots() {
+    let mut init = crate::runtime_exec::dbnum_initialize::InitializationOutcome::default();
+    init.confirmed_empty = true;
+    assert!(!initialization_covers_model(&init));
+    init.model = Some(Default::default());
+    init.model_stamped = true;
+    assert!(!initialization_covers_model(&init));
+    init.model.as_mut().unwrap().all_roots_ok = true;
+    assert!(initialization_covers_model(&init));
+    init.model_stamped = false;
+    assert!(!initialization_covers_model(&init));
 }

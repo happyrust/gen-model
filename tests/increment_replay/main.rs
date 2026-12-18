@@ -134,6 +134,10 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
             problems.push("init 没有更早的记录可用于 records_equal_to_step 或 records_translation".into());
         }
         for (present, name) in [
+            (init.restart_queued_rebuild, "restart_queued_rebuild"),
+            (init.restart_with_model_disabled, "restart_with_model_disabled"),
+            (init.rebuild_review.is_some(), "rebuild_review"),
+            (init.recover_room_reference, "recover_room_reference"),
             (init.merge_rebuild.is_some(), "merge_rebuild"),
             (init.expect_startup_model_base.is_some(), "expect_startup_model_base"),
             (init.restart_model_stage.is_some(), "restart_model_stage"),
@@ -147,8 +151,26 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
         }
         stashed.insert(case.start, init.stash_records.iter().map(String::as_str).collect());
     }
-    for step in &case.steps {
+    for (index, step) in case.steps.iter().enumerate() {
         let label = format!("用例 {} 步 → {}", case.name, step.to);
+        if let Some(fault) = step.rebuild_review {
+            let invalid_target = match fault {
+                case::RebuildReview::Replaced => step.to != case.start,
+                case::RebuildReview::Rollback => step.to >= case.start,
+            };
+            if invalid_target || !step.restart_queued_rebuild || step.restart_with_model_disabled
+                || !step.expect_in_sync.is_empty() || index != 0 || case.steps.len() != 1
+            {
+                problems.push(format!("{label}: 重建核对必须单独执行，不能等待水位追平"));
+            }
+        }
+        if (step.restart_queued_rebuild && (!step.hold_primary || step.no_wait || step.push_while_down ||
+            step.rollback_before_rebuild.is_some() || step.interrupt_model_rebuild || step.restart_model_stage.is_some()))
+            || (step.restart_with_model_disabled && !step.restart_queued_rebuild)
+            || (step.recover_room_reference && (step.hold_primary || step.no_wait || step.push_while_down
+                || step.race.is_some() || step.merge_rebuild.is_some() || step.expect_model_sesno_stay.is_some())) {
+            problems.push(format!("{label}: 重启或房间补偿步骤组合冲突"));
+        }
         if let Some(floor) = step.seed_model_sesno_while_down
             && (!step.hold_primary || step.fail_roots.is_empty() || step.push_while_down
                 || step.clear_fail_injection || floor > step.to)
@@ -168,6 +190,24 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
         {
             problems.push(format!("{label}: expect_startup_model_base 需在清除故障或启用模型后冷启动，主库不动，起点低于目标且 expect_in_sync 包含主库目标"));
         }
+        if step.rollback_before_rebuild.is_some() != step.expect_rebuild_roots.is_some()
+            || step.rollback_before_rebuild.is_some_and(|back| back >= step.to || !step.hold_primary)
+            || (step.interrupt_model_rebuild && (!step.hold_primary || step.rollback_before_rebuild.is_some()))
+        {
+            problems.push(format!("{label}: 整库重算场景需要主库保持在目标会话且指定正确的回退与根数"));
+        }
+        if step.expect_deferred_model.is_some_and(|base| step.restart_model_stage != Some(false)
+            || !step.hold_primary || base >= step.to || !step.expect_in_sync.is_empty())
+        {
+            problems.push(format!("{label}: expect_deferred_model 需要关闭模型冷启动并保留模型缺口"));
+        }
+        if step.pause_at_finish && (step.merge_rebuild.is_none() || step.expect_model_sesno_stay.is_none()
+            || !case.steps.get(index + 1).is_some_and(|next| {
+                next.hold_primary && next.clear_fail_injection && next.expect_startup_model_base == Some(0)
+            }))
+        {
+            problems.push(format!("{label}: pause_at_finish 需要合并重算、水位断言和紧随其后的整库恢复步"));
+        }
         if step.merge_rebuild.is_some() && (step.hold_primary || step.no_wait || step.push_while_down
             || step.half.is_some() || step.race.is_some() || step.kill_on_log.is_some()
             || step.rollback || step.expect_batch_parked)
@@ -181,7 +221,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
         }
         if step.restart_model_stage.is_some() && (step.push_while_down || !step.fail_roots.is_empty()
             || step.clear_fail_injection || step.no_wait
-            || (step.hold_primary && step.expect_startup_model_base.is_none()))
+            || (step.hold_primary && step.expect_startup_model_base.is_none() && step.expect_deferred_model.is_none()))
         {
             problems.push(format!("{label}: restart_model_stage 需要独立的主库同步步"));
         }
@@ -638,6 +678,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
     let load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
+    let mut paused_at_finish = false;
     for step in &case.steps {
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
@@ -647,6 +688,44 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         let previous_startup_tasks = step.expect_startup_model_base.map(|_| service.task_ids(case.dbnum));
         if let Some(enabled) = step.restart_model_stage {
             service.restart_model_stage(enabled);
+        }
+        if let Some(base) = step.expect_deferred_model {
+            service.assert_deferred_model(case.dbnum, step.to, base);
+        }
+        if let Some(back) = step.rollback_before_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "回退前");
+            service.mark_log();
+            assert_eq!(service.post("queue/pause", serde_json::json!({}))["paused"], true);
+            replay_step(back, None, true);
+            let task = service.wait_queued_rollback(case.dbnum, back);
+            replay_step(step.to, None, false);
+            let receipt = service.post(&format!("dbnums/{}/model/rebuild", case.dbnum), serde_json::json!({}));
+            assert_eq!(receipt["task_id"], task);
+            assert_eq!(service.post("queue/resume", serde_json::json!({}))["paused"], false);
+            service.assert_recovered_rebuild(&task, step.to, step.expect_rebuild_roots.unwrap());
+        }
+        if step.restart_queued_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "排队重建前");
+            service.restart_queued_rebuild(case.dbnum, step, || match step.rebuild_review {
+                Some(case::RebuildReview::Replaced) => {
+                    // Copy before replacing so the old and new files cannot reuse an identity.
+                    // Output and the shadow project can be on different volumes.
+                    let mut replacement = tempfile::NamedTempFile::new_in(work.parent().unwrap()).unwrap();
+                    std::io::copy(&mut fs::File::open(&work).unwrap(), &mut replacement).unwrap();
+                    replacement.persist(&work).unwrap();
+                }
+                Some(case::RebuildReview::Rollback) => replay_step(step.to, None, true),
+                None if step.to != case.start => replay_step(step.to, None, false),
+                None => {}
+            });
+        }
+        if step.recover_room_reference {
+            service.wait_startup_settled(Duration::from_secs(600), "参照故障前");
+            service.hold_room_reference(case.dbnum);
+        }
+        if step.interrupt_model_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "模型中断前");
+            service.interrupt_model_write(case.dbnum, step.to);
         }
         let fail_roots_change: Option<(Option<String>, &str)> = if !step.fail_roots.is_empty() {
             Some((Some(step.fail_roots.join(",")), "失败注入"))
@@ -665,7 +744,13 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                     service.set_fail_roots(roots.clone());
                     service.start_again(what);
                 } else {
-                    service.restart_with_fail_roots(roots.clone(), what);
+                    if paused_at_finish {
+                        assert!(step.clear_fail_injection, "收尾暂停后必须清除故障并重启");
+                        service.restart_after_paused_failure(what);
+                        paused_at_finish = false;
+                    } else {
+                        service.restart_with_fail_roots(roots.clone(), what);
+                    }
                 }
             }
         }
@@ -716,9 +801,23 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
                 service.start_again(what);
             } else if let Some(order) = step.merge_rebuild {
+                service.mark_log();
                 service.replay_with_rebuild(case.dbnum, step.to, order, || {
                     replay_step(step.to, None, false);
                 });
+                if step.pause_at_finish {
+                    let needle = format!("dbnum {} 右端 {} 收尾后按 AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH", case.dbnum, step.to);
+                    let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+                    service.wait_for_log_after_mark(&needle, timeout, "等待原任务持久收尾")
+                        .expect("未进入收尾钩，不能验证正常恢复");
+                    let paused = service.post("queue/pause", serde_json::json!({}));
+                    assert_eq!(paused["paused"], true);
+                    let queue = service.get("queue").expect("暂停后读取运行行");
+                    assert!(queue["rows"].as_array().unwrap().iter().any(|row|
+                        row["dbnum"] == case.dbnum && row["state"] == "running"
+                            && row["intent"] == "apply_window" && row["end_sesno"] == step.to
+                    ), "暂停时原任务已离开运行槽: {queue}");
+                }
             } else {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
             }
@@ -733,6 +832,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                         )
                     });
                 eprintln!("  [kill_on_log] {line}");
+                service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
                 service.stop("一窗做到一半杀进程");
                 service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
                 service.start_again("未完成写入恢复");
@@ -860,6 +960,15 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
                 step.to,
             );
             assert_step(&mut service, case, step, &what);
+            if step.pause_at_finish {
+                let queue = service.get("queue").expect("读取暂停队列");
+                assert_eq!(queue["paused"], true);
+                assert!(!queue["rows"].as_array().unwrap().iter().any(|row|
+                    row["dbnum"] == case.dbnum && row["state"] == "running"
+                ), "后继任务已抢跑: {queue}");
+                service.assert_write_state(case.dbnum, step.to, "finished", "apply_window");
+                paused_at_finish = true;
+            }
             continue;
         }
         if step.expect_batch_parked {
@@ -929,6 +1038,9 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
             compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &step.records_translation, &what);
         }
         assert_step(&mut service, case, step, &what);
+        if step.recover_room_reference {
+            service.recover_room_reference(case.dbnum,step.to);
+        }
         if let Some(before) = &before_rollback {
             service.assert_single_rollback(case.dbnum, step.to, before);
         }
@@ -1087,7 +1199,41 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     service.wait_rooms_settled(Duration::from_secs(300), &what);
     let fresh = service.room_tables();
     let fresh_log = service.stdout_path.clone();
+    let prior = service.get("health").unwrap()["room_build"]["reinit"]["started_at"].clone();
+    let receipt = service.post("rooms/rebuild", serde_json::json!({}));
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    let started = std::time::Instant::now();
+    loop {
+        service.assert_alive(&what);
+        let health=service.get("health").unwrap_or(Value::Null);
+        let reinit=&health["room_build"]["reinit"];
+        if reinit["started_at"].is_string() && reinit["started_at"]!=prior && reinit["finished_at"].is_string() {
+            assert_eq!(reinit["state"],"succeeded","{reinit}");
+            assert_eq!(reinit["clear_committed"],true,"{reinit}");
+            break;
+        }
+        assert!(started.elapsed()<Duration::from_secs(600),"未等到重新初始化回执 {reinit}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    service.wait_rooms_settled(Duration::from_secs(300), &what);
+    let rebuilt = service.room_tables();
     drop(service);
+    for table in ["room_relate","room_panel_relate","room_panel_anchor"] {
+        let ids=|rows:&RoomTables|rows[table].iter().map(|x|x.identity.clone()).collect::<BTreeSet<_>>();
+        let a=ids(&check.tables);
+        let b=ids(&rebuilt);
+        eprintln!("  [{what}] {table} 增量={} 重建={} 仅增量={} 仅重建={}",
+            check.tables[table].len(),rebuilt[table].len(),a.difference(&b).count(),b.difference(&a).count());
+    }
+    if check.to == 1941 {
+        let member_edges = |tables: &RoomTables| tables["room_relate"].iter()
+            .filter(|row| row.identity.contains("24384_103789")).count();
+        let counts = [member_edges(&check.tables), member_edges(&fresh), member_edges(&rebuilt)];
+        eprintln!("  [{what}] 24384/103789 增量、全新初始化、重新生成房间的边数 {counts:?}");
+        assert!(counts[0] >= 6 && counts.iter().all(|&n| n == counts[0]), "{counts:?}");
+    }
+    let differences=room_tables_differ(&check.tables,&rebuilt,ROOM_TABLE_TOLERANCE);
+    assert!(differences.is_empty(),"[{what}] 增量与房间重建不一致 {differences:?}");
 
     let problems = room_tables_differ(&check.tables, &fresh, ROOM_TABLE_TOLERANCE);
     assert!(
@@ -1253,6 +1399,15 @@ replay_cases! {
     replay_ams8000_equi_data_fail_park => "ams8000-equi-data-fail-park.json",
     replay_ams8000_equi_fail_inject => "ams8000-equi-fail-inject.json",
     replay_ams8000_model_stage_restart => "ams8000-model-stage-restart.json",
+    replay_ams8000_rollback_recovered_merged_rebuild => "ams8000-rollback-recovered-merged-rebuild.json",
+    replay_ams8000_room_model_disabled_restart => "ams8000-room-model-disabled-restart.json",
+    replay_ams8000_rebuild_restart => "ams8000-rebuild-restart.json",
+    replay_ams8000_rebuild_advance => "ams8000-rebuild-advance.json",
+    replay_ams8000_rebuild_paused => "ams8000-rebuild-paused.json",
+    replay_ams8000_rebuild_replaced => "ams8000-rebuild-replaced.json",
+    replay_ams8000_rebuild_rollback => "ams8000-rebuild-rollback.json",
+    replay_ams8000_room_pending_restart => "ams8000-room-pending-restart.json",
+    replay_ams8000_interrupted_model_write => "ams8000-interrupted-model-write.json",
     replay_ams8000_interrupted_write => "ams8000-interrupted-write.json",
     replay_ams8000_merged_rebuild => "ams8000-merged-rebuild.json",
     replay_ams8000_merged_rebuild_failure => "ams8000-merged-rebuild-failure.json",

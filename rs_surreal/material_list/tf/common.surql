@@ -114,6 +114,7 @@ DEFINE FUNCTION fn::get_ipara($pe:record) {
 // 获取room
 remove function fn::get_room_number;
 DEFINE FUNCTION fn::get_room_number($pe:record) {
+    fn::require_room_reference();
     return fn::room_num_of($pe);
 };
 

@@ -39,6 +39,16 @@ fn no_generation_root_reply(member: RefnoEnum) -> Value {
         "stale": Value::Null, "publication_status": "unsupported"})
 }
 
+fn pending_reply(member: RefnoEnum) -> Value {
+    let mut reply = no_generation_root_reply(member);
+    reply["room_pending"] = true.into();
+    reply["settled"] = false.into();
+    reply["settled_reason"] = "room_reference_pending".into();
+    reply["stale"] = true.into();
+    reply["publication_status"] = "updating".into();
+    reply
+}
+
 pub(crate) async fn lookup(
     member: RefnoEnum,
     tree: Arc<DirectTreeService>,
@@ -74,6 +84,12 @@ async fn lookup_scoped(
         crate::options::room_membership(),
         RoomNotReady("room calculation is disabled")
     );
+    let visibility = tree.dbnum_of(member.refno())
+        .map(super::pending::visibility)
+        .unwrap_or_else(super::pending::global_visibility);
+    if !visibility.current() {
+        return Ok(pending_reply(member));
+    }
     let resolve_tree = tree.clone();
     let roots = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RefnoEnum>> {
         let unit_types = crate::model_domain::generation_root::configured_delivery_unit_types();
@@ -187,6 +203,9 @@ async fn lookup_scoped(
             source_current,
             rooms_stable,
         )?;
+    }
+    if !visibility.current() {
+        return Ok(pending_reply(member));
     }
     let memberships = serialize_memberships(super::model::merge_root_edges(edges), &rooms.map);
     // 世代与会话是一个生成根的回执值；几根合算时没有单一的值，给 null。

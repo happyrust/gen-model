@@ -3548,9 +3548,9 @@ impl RoomReferenceRefresh {
                 "[房间参照] 文件版本 {} 下常驻房间模型重建已连续失败 {failures} 次，退避中（还有 {retry_in_ms}ms 再试；{}）: {error}",
                 key.chars().take(12).collect::<String>(),
                 if *kept_previous {
-                    "留着上一份继续算"
+                    "暂停房间计算，继续几何生成"
                 } else {
-                    "此前也没建成，仍 blocked：本批根按「房间算不出来」记失败"
+                    "房间归属待核对，几何可继续"
                 }
             )),
             Self::Rebuilt {
@@ -3582,9 +3582,9 @@ impl RoomReferenceRefresh {
             } => Some(format!(
                 "[房间参照] 常驻房间模型重建失败（{}）: {error}",
                 if *kept_previous {
-                    "留着上一份继续算，缺口记进 /health.features.room.problems"
+                    "暂停房间计算，继续几何生成，缺口记进 /health.features.room.problems"
                 } else {
-                    "此前也没建成，仍 blocked：本批根按「房间算不出来」记失败"
+                    "房间归属待核对，几何可继续"
                 }
             )),
         }
@@ -3729,7 +3729,7 @@ pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomRefer
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .for_membership(face);
-    let probe = match crate::room::topology::latest_frozen_sources().await {
+    let mut probe = match crate::room::topology::latest_frozen_sources().await {
         Ok(frozen) => frozen,
         Err(error) => return refresh_failed(installed.as_deref(), &error),
     };
@@ -3762,15 +3762,32 @@ pub(crate) async fn refresh_before_task_with(room_membership: bool) -> RoomRefer
             retry_in_ms: remaining.as_millis(),
         };
     }
-    let rebuilt = initialize_file_backed_at_startup(
-        ResidentForm::for_face(face),
-        inputs.hierarchy,
-        &inputs.room_key_words,
-        |name| inputs.name_matcher.is_match(name),
-        &inputs.mesh_dir,
-        RoomLoadPolicy::Reuse,
-    )
-    .await;
+    // A SAVEWORK can advance during the read. Only retry after proving
+    // that the input changed. An unchanged failing input keeps its backoff.
+    let mut retries = 0;
+    let rebuilt = loop {
+        let result = initialize_file_backed_at_startup(
+            ResidentForm::for_face(face),
+            inputs.hierarchy.clone(),
+            &inputs.room_key_words,
+            |name| inputs.name_matcher.is_match(name),
+            &inputs.mesh_dir,
+            RoomLoadPolicy::Reuse,
+        )
+        .await;
+        if result.is_ok() || retries == 2 {
+            break result;
+        }
+        tokio::time::sleep(Duration::from_millis(80 << retries)).await;
+        let Ok(next) = crate::room::topology::latest_frozen_sources().await else {
+            break result;
+        };
+        if next.composite == probe.composite {
+            break result;
+        }
+        probe = next;
+        retries += 1;
+    };
     match rebuilt {
         Ok(outcome) => {
             // 建成了：退避账清掉（下一次失败从 1 数起）。

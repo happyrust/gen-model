@@ -175,15 +175,13 @@ fn park_blocker_before_enqueue(
             },
         );
     }
-    PhaseBlocker::new(
-        found.phase,
-        format!(
-            "dbnum={} 数据批次已失败（同右端第 {} 次），已暂停自动重试（新会话或人工执行恢复）",
-            found.dbnum, parked.streak
-        ),
-    )
-    .with_dbnum(found.dbnum)
-    .with_project(found.project.clone())
+    parked_dbnum_blocker(found.phase, found.dbnum, &found.project, parked.streak)
+}
+
+fn parked_dbnum_blocker(phase: DataPhase, dbnum: u32, project: &str, streak: u32) -> PhaseBlocker {
+    PhaseBlocker::new(phase, format!(
+        "dbnum={dbnum} 数据批次已失败（同右端第 {streak} 次），已暂停自动重试（新会话或人工执行恢复）"
+    )).scoped_to(dbnum).with_project(project.to_owned())
 }
 
 fn backoff_blocker_before_enqueue(
@@ -1249,16 +1247,7 @@ impl<'a> IncrementWatcher<'a> {
                         skip_lift_meta_dbnums.push(db_no);
                     } else {
                         phase_blockers.push(
-                            PhaseBlocker::new(
-                                phase,
-                                format!(
-                                    "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                     （新会话或人工执行恢复）",
-                                    parked.streak
-                                ),
-                            )
-                            .scoped_to(db_no)
-                            .with_project(project.clone()),
+                            parked_dbnum_blocker(phase, db_no, &project, parked.streak),
                         );
                     }
                     continue;
@@ -2264,16 +2253,7 @@ impl<'a> IncrementWatcher<'a> {
                     skip_lift_meta_dbnums.push(db_no);
                 } else {
                     phase_blockers.push(
-                        PhaseBlocker::new(
-                            phase,
-                            format!(
-                                "dbnum={db_no} 数据批次已失败（同右端第 {} 次），已暂停自动重试\
-                                    （新会话或人工执行恢复）",
-                                parked.streak
-                            ),
-                        )
-                        .scoped_to(db_no)
-                        .with_project(project.clone()),
+                        parked_dbnum_blocker(phase, db_no, &project, parked.streak),
                     );
                 }
                 continue;
@@ -2524,7 +2504,7 @@ impl<'a> IncrementWatcher<'a> {
             phase: crate::runtime_exec::increment_host::DataPhase::of_db_type(db_type),
             epoch_id: 0,
             intent: crate::runtime_exec::increment_host::BatchIntent::Reinitialize,
-            model_start_sesno: Some(0),
+            model_start_sesno: None,
             path: path.to_path_buf(),
             file_name,
             applied_sesno: 0,
@@ -3325,48 +3305,29 @@ impl<'a> IncrementWatcher<'a> {
         poll_dirs: &[PathBuf],
         state: &mut HeaderProbeState,
     ) -> Vec<PathBuf> {
-        let (initialized, targets) = {
-            let reg = LAST_PROBE_CANDIDATES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (
-                reg.initialized,
-                select_header_probe_targets(
-                    &self.increment,
-                    &reg.entries,
-                    poll_dirs,
-                    MAX_HEADER_PROBE_PATHS,
-                ),
-            )
-        };
-        let targets = if !initialized && !poll_dirs.is_empty() {
-            // 枚举失败就按空候选跳过这一轮探针：探针只影响「哪些文件先读头」，
+        let initialized = LAST_PROBE_CANDIDATES.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner).initialized;
+        if !initialized && !poll_dirs.is_empty() {
             match collect_dir_sweep_facts(poll_dirs, "header-probe").await {
-                Ok(dir_facts) => {
-                    seed_probe_candidates_from_facts(&self.increment, &dir_facts);
-                    let reg = LAST_PROBE_CANDIDATES
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    select_header_probe_targets(
-                        &self.increment,
-                        &reg.entries,
-                        poll_dirs,
-                        MAX_HEADER_PROBE_PATHS,
-                    )
-                }
+                Ok(dir_facts) => seed_probe_candidates_from_facts(&self.increment, &dir_facts),
                 Err(error) => {
                     log::warn!("[header-probe] 目录枚举失败，本轮探针按空候选跳过: {error:#}");
-                    Vec::new()
+                    return Vec::new();
                 }
             }
-        } else {
-            targets
+        }
+        let targets = {
+            let reg = LAST_PROBE_CANDIDATES.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            select_header_probe_targets(state, &self.increment, &reg.entries, poll_dirs, MAX_HEADER_PROBE_PATHS)
         };
         if targets.is_empty() {
             return Vec::new();
         }
         let mut paths = Vec::with_capacity(targets.len());
+        let mut revisions = std::collections::HashMap::new();
         for (path, known_sesno, rev) in targets {
+            revisions.insert(path.clone(), rev);
             if let Some(sesno) = known_sesno {
                 state.sync_from_cached(&path, sesno, rev);
             }
@@ -3376,7 +3337,12 @@ impl<'a> IncrementWatcher<'a> {
             .await
             .into_iter()
             .collect();
-        state.apply_probe_results(results)
+        let reg = LAST_PROBE_CANDIDATES.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = results.into_iter().filter(|(path, _)| {
+            reg.entries.get(path).is_some_and(|candidate| revisions.get(path) == Some(&candidate.rev))
+        }).collect();
+        state.apply_probe_results(current)
     }
 
     /// 开始异步监控数据文件夹

@@ -625,6 +625,327 @@ impl Service {
     }
 
     /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn assert_deferred_model(&mut self, dbnum: u32, end: u32, base: u32) {
+        let start = Instant::now();
+        loop {
+            self.assert_alive("模型关闭重启");
+            let health = self.get("health").expect("读取健康状态");
+            let init = &health["initialization"];
+            assert_eq!(health["model_incremental"], false);
+            assert_ne!(init["model_ready"], true);
+            assert!(init["startup_data_wait_degraded"].is_null());
+            if init["data_ready"] == true && init["startup_reconcile_pending"] != true
+                && init["deferred_model_dbnums"].as_array().is_some_and(|v| v.iter().any(|x| *x == dbnum))
+            {
+                let row = self.dbnum_row(dbnum).unwrap();
+                assert_eq!(row["applied_sesno"], end);
+                assert_eq!(row["file_latest_sesno"], end);
+                assert_eq!(row["model_sesno"], base);
+                let logs = read_service_logs(&self.stdout_path);
+                assert!(!logs.contains("等待含房设计库落库超过上限"));
+                eprintln!("  [关闭模型] 数据已就绪，模型仍在 {base}，耗时 {:?}", start.elapsed());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "关闭模型启动受阻: {init}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn wait_queued_rollback(&mut self, dbnum: u32, back: u32) -> String {
+        let start = Instant::now();
+        loop {
+            let q = self.get("queue").expect("查询回退排队状态");
+            assert_eq!(q["paused"], true);
+            if let Some(row) = q["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["state"] == "queued" && r["intent"] == "reinitialize" && r["end_sesno"] == back
+            }) {
+                return row["task_id"].as_str().unwrap().to_owned();
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "未发现回退任务: {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn assert_recovered_rebuild(&mut self, task: &str, end: u32, expected: u32) {
+        let start = Instant::now();
+        loop {
+            let row = self.get(&format!("tasks/{task}")).expect("重算任务");
+            if !matches!(row["state"].as_str(), Some("queued" | "running" | "held")) {
+                assert_eq!(row["state"], "succeeded");
+                assert_eq!(row["end_sesno"], end);
+                assert_eq!(row["detail"]["model_request_kind"], "full");
+                let result = &row["result"];
+                assert_eq!(result["model_request_outcome"], "covered");
+                assert_eq!(result["model_roots_planned"], expected);
+                assert_eq!(result["model_roots_succeeded"], expected);
+                let units = result["units"].as_array().expect("生成明细");
+                let roots = units.iter().map(|u| u["root_refno"].as_str().unwrap()).collect::<BTreeSet<_>>();
+                assert_eq!(roots.len(), expected as usize);
+                let log = fs::read(&self.stdout_path).unwrap();
+                assert!(!String::from_utf8_lossy(&log[self.log_mark as usize..]).contains("已整库清空"));
+                eprintln!("  [回退解除] task={task} end={end} 成功根数={} 清库次数=0", roots.len());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(480), "重算超时: {task}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn restart_queued_rebuild(
+        &mut self,
+        dbnum: u32,
+        step: &crate::case::Step,
+        advance: impl FnOnce(),
+    ) {
+        let end = step.to;
+        let disabled = step.restart_with_model_disabled;
+        assert_eq!(
+            self.post("queue/pause", serde_json::json!({}))["paused"],
+            true
+        );
+        let route = format!("dbnums/{dbnum}/model/rebuild");
+        let receipt = self.post(&route, serde_json::json!({}));
+        let again = self.post(&route, serde_json::json!({}));
+        assert_eq!(receipt["persistent"], true);
+        assert_eq!(receipt["expected_roots"], 953);
+        let id = receipt["rebuild_request_id"].as_str().expect("显式请求号");
+        assert_eq!(again["rebuild_request_id"], id);
+        assert_eq!(again["task_id"], receipt["task_id"]);
+        assert_eq!(
+            self.dbnum_row(dbnum).unwrap()["rebuild_request"]["status"],
+            "pending"
+        );
+        self.stop("重建排队后中断");
+        advance();
+        if disabled {
+            self.extra_env
+                .insert("AIOS_MODEL_INCREMENTAL".into(), "false".into());
+        }
+        self.start_again("重建排队恢复");
+        if let Some(fault) = step.rebuild_review {
+            // The normal scanner may discover a rollback. The old manual request
+            // must stay with its original id and may never authorize that job.
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                let status = self.dbnum_row(dbnum).expect("恢复后应可查到原库");
+                let row = &status["rebuild_request"];
+                assert_eq!(row["rebuild_request_id"], id);
+                assert_eq!(row["task_id"], receipt["task_id"]);
+                assert_eq!(row["target_sesno"], receipt["target_sesno"]);
+                assert_eq!(status["applied_sesno"], receipt["target_sesno"]);
+                assert_eq!(status["model_sesno"], receipt["target_sesno"]);
+                if row["status"] == "review" {
+                    let reason = row["reason"].as_str().expect("需要核对原因");
+                    let expected = match fault {
+                        crate::case::RebuildReview::Replaced => "文件身份",
+                        crate::case::RebuildReview::Rollback => "回退",
+                    };
+                    assert!(reason.contains(expected), "{row}");
+                    let queue = self.get("queue").expect("恢复暂停状态");
+                    assert_eq!(queue["paused"], true);
+                    assert!(
+                        queue["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|r| r["dbnum"] != dbnum || r["model_start_sesno"] != 0),
+                        "{queue}"
+                    );
+                    let code = self.runtime.block_on(async {
+                        self.client
+                            .post(format!("{}/{route}", self.base))
+                            .json(&serde_json::json!({}))
+                            .timeout(Duration::from_secs(30))
+                            .send()
+                            .await
+                            .unwrap()
+                            .status()
+                    });
+                    assert!(!code.is_success(), "重复提交意外接受 {fault:?}");
+                    let stored = self.store_rows(&format!(
+                        "SELECT status, request_id, task_id FROM model_rebuild_request:{dbnum};"
+                    ));
+                    assert_eq!(stored.len(), 1);
+                    assert_eq!(stored[0]["status"], "review");
+                    assert_eq!(stored[0]["request_id"], id);
+                    assert_eq!(stored[0]["task_id"], receipt["task_id"]);
+                    eprintln!(
+                        "  [重建核对] request={id} fault={fault:?} review 已保留原水位及任务号"
+                    );
+                    return;
+                }
+                assert_eq!(row["status"], "pending");
+                assert!(Instant::now() < deadline, "没有进入核对状态 {row}");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        let start = Instant::now();
+        let task = loop {
+            let queue = self.get("queue").expect("恢复队列");
+            assert_eq!(queue["paused"], true);
+            let status = self.dbnum_row(dbnum).unwrap();
+            let row = &status["rebuild_request"];
+            assert_eq!(row["rebuild_request_id"], id);
+            assert_eq!(row["status"], "pending", "{row}");
+            let debt = queue["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["model_start_sesno"] == 0 && r["end_sesno"] == end
+            });
+            if let Some(queued) = debt {
+                assert_eq!(queued["state"], "queued");
+                if row["task_id"] == queued["task_id"] && row["task_id"] != receipt["task_id"] {
+                    assert_eq!(row["recovered_from_task_id"], receipt["task_id"]);
+                    if end > 725 {
+                        assert_eq!(queued["intent"], "apply_window");
+                    }
+                    break queued["task_id"].as_str().unwrap().to_owned();
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "恢复请求未排队 {row} {queue}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        assert_eq!(
+            self.post("queue/resume", serde_json::json!({}))["paused"],
+            false
+        );
+        if disabled {
+            self.assert_deferred_model(dbnum, end, 725);
+            assert_eq!(
+                self.dbnum_row(dbnum).unwrap()["rebuild_request"]["status"],
+                "pending"
+            );
+            self.restart_model_stage(true);
+        }
+        let deadline = Instant::now();
+        loop {
+            self.assert_alive("重建恢复");
+            let status = self.dbnum_row(dbnum).unwrap();
+            let row = &status["rebuild_request"];
+            assert_eq!(row["rebuild_request_id"], id);
+            if row["status"] == "completed" {
+                let owner = row["task_id"].as_str().unwrap();
+                if !disabled {
+                    assert_eq!(owner, task);
+                }
+                self.assert_recovered_rebuild(owner, end, 953);
+                let entry = self.get(&format!("tasks/{owner}")).unwrap();
+                assert_eq!(entry["result"]["rebuild_request_id"], id);
+                assert_eq!(status["applied_sesno"], end);
+                assert_eq!(status["model_sesno"], end);
+                eprintln!("  [重建恢复] request={id} owner={owner} target={end} 成功 953/953");
+                break;
+            }
+            assert!(
+                deadline.elapsed() < Duration::from_secs(600),
+                "请求未完成 {row}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn hold_room_reference(&mut self, dbnum: u32) {
+        let prior = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert!(
+            !prior["memberships"]
+                .as_array()
+                .expect("初始房间归属")
+                .is_empty(),
+            "{prior}"
+        );
+        self.extra_env
+            .insert("AIOS_TEST_ROOM_REFERENCE_HOLD".into(), dbnum.to_string());
+        self.restart("注入房间参照不可用");
+        self.wait_startup_settled(Duration::from_secs(600), "房间故障待命");
+    }
+
+    pub fn recover_room_reference(&mut self, dbnum: u32, end: u32) {
+        let task = self
+            .latest_terminal_task_for_intent(dbnum, end, Some("apply_window"))
+            .expect("增量几何任务");
+        assert_eq!(task["state"], "partial");
+        assert_eq!(task["result"]["geometry_completed"], true);
+        assert_eq!(task["result"]["room_pending"], true);
+        assert!(self.batch_failure(dbnum).is_none());
+        let status = self.dbnum_row(dbnum).unwrap();
+        assert_eq!(status["room_alignment"]["current"], false);
+        assert_eq!(status["model_sesno"], end);
+        assert_eq!(status["applied_sesno"], end);
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], false, "{answer}");
+        assert_eq!(answer["settled_reason"], "room_reference_pending");
+        for route in [
+            "pbs/roots",
+            "pbs/children?parent=pbs%3A0",
+            "pbs/ancestors?refno=24384_24776",
+            "pbs/refnos?node=pbs%3A0",
+            "pbs/rebuild",
+        ] {
+            let response = self.runtime.block_on(async {
+                let url = format!("{}/{route}", self.base);
+                let request = if route == "pbs/rebuild" {
+                    self.client.post(url)
+                } else {
+                    self.client.get(url)
+                };
+                let reply = request
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .unwrap();
+                (
+                    reply.status().as_u16(),
+                    reply.json::<Value>().await.unwrap(),
+                )
+            });
+            assert_eq!(response.0, 503, "{route}: {response:?}");
+            assert_eq!(
+                response.1["code"], "room_reference_pending",
+                "{route}: {response:?}"
+            );
+        }
+        assert_eq!(answer["memberships"], serde_json::json!([]));
+        assert_eq!(
+            self.get("health").unwrap()["room_build"]["pending"]["count"],
+            1
+        );
+        self.stop("房间欠账已持久化");
+        let rows = self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["target"], end);
+        self.extra_env.remove("AIOS_TEST_ROOM_REFERENCE_HOLD");
+        self.start_again("无需再次保存，恢复房间参照");
+        self.wait_rooms_settled(Duration::from_secs(600), "补算房间");
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], true, "{answer}");
+        assert!(!answer["memberships"].as_array().unwrap().is_empty());
+        assert!(
+            self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"))
+                .is_empty()
+        );
+        eprintln!("  [房间恢复] target={end} geometry_completed=true 旧值不可见，重启后已补齐");
+    }
+
+    pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
+        self.mark_log();
+        let before = self.task_ids(dbnum);
+        self.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+        let hook = format!("[测试钩] dbnum={dbnum} model_only writing 已落库 end={end}");
+        self.wait_for_log_after_mark(&hook, Duration::from_secs(180), "模型中断").expect("模型写入钩未到达");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.stop("终止模型写入");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.extra_env.remove("AIOS_TEST_INTERRUPT_MODEL_WRITE");
+        self.start_again("中断后恢复");
+        self.wait_startup_settled(Duration::from_secs(600), "中断后恢复");
+        let task = self.latest_terminal_task_for_intent(dbnum, end, Some("reinitialize")).expect("缺少重初始化");
+        assert!(!before.contains(task["task_id"].as_str().unwrap()));
+        assert_eq!(task["detail"]["reinit_trigger"], "interrupted_write");
+        assert_eq!(task["state"], "succeeded");
+        self.assert_write_state(dbnum, end, "finished", "initialize");
+    }
+
     pub fn restart_model_stage(&mut self, enabled: bool) {
         self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
         self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });
@@ -640,6 +961,18 @@ impl Service {
             "status": status, "intent": intent, "end_sesno": end,
         })], "dbnum={dbnum} 写入标记");
         eprintln!("  [写入标记] dbnum={dbnum} {intent} 到 {end}，状态 {status}");
+    }
+
+    /// 暂停标志会持久化。原进程退出前不放行后继，恢复只在新进程启动后发生。
+    pub fn restart_after_paused_failure(&mut self, what: &str) {
+        self.stop(what);
+        self.set_fail_roots(None);
+        self.extra_env.remove("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH");
+        self.start_again(what);
+        let paused = self.get("queue").expect("重启后查询暂停状态");
+        assert_eq!(paused["paused"], true, "未恢复测试设置的暂停标志");
+        assert_eq!(self.post("queue/resume", serde_json::json!({}))["paused"], false);
+        eprintln!("  [{what}] 新进程确认重启前暂停，已恢复派发");
     }
 
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
@@ -1660,7 +1993,8 @@ impl Service {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let unfinished = self.unfinished_tasks();
-            if owed == Some(0) && !sweeping && unfinished == Some(0) {
+            let pending = health.pointer("/room_build/pending/count").and_then(Value::as_u64);
+            if owed == Some(0) && pending==Some(0) && !sweeping && unfinished == Some(0) {
                 let since = *settled_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STABLE_FOR {
                     eprintln!(

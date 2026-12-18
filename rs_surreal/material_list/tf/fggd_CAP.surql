@@ -1,6 +1,7 @@
 //CAP
 remove function fn::fggd_CAP;
 DEFINE FUNCTION fn::fggd_CAP($pes: array<record>) {
+    fn::require_room_reference();
     return select
     fn::pe_to_refno(id) as id, // 参考号
     string::concat(fn::shape_name(id)?:'', "封头") as desc, // 描述
