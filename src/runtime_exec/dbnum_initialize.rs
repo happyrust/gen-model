@@ -225,6 +225,7 @@ pub(crate) async fn initialize(
     // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::runtime_exec::task_context::set_active_task_stage("ingest_and_generate");
     let link = LinkHandle::process();
+    let publication = std::sync::Arc::new(crate::spatial::state::ModelPublication::begin().await);
     let attributes = Lane::spawn_on(
         db.clone(),
         "element batch",
@@ -267,7 +268,7 @@ pub(crate) async fn initialize(
             dbnum,
             request.db_type,
             &frozen,
-            model_lane.sender(),
+            model_lane.sender().with_lifetime(publication.clone()),
         ),
     );
     // 数据半边一错就掐掉模型半边（`try_join` 丢掉另一个 future → 生产端下一次 hand-off 自己停）；
@@ -359,6 +360,12 @@ pub(crate) async fn initialize(
         .await;
         log::info!("dbnum={dbnum} 初始化后空间树收敛：{synced} 条进树");
     }
+
+    // 模型生产者可能在已发送部分事务后退出，不能把缺少盒清单的结果当成已同步。
+    if model.failure.is_none() || model_writer.transactions == 0 {
+        publication.converged();
+    }
+    drop(publication);
 
     // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
     crate::runtime_exec::task_context::set_active_task_stage("task_end");

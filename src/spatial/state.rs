@@ -57,6 +57,61 @@ impl SpatialTreeState {
     }
 }
 
+/// 允许互不相干的模型落库并行。快照发布、装载及重建换树须先独占此门，
+/// 再取空间串行锁。初始化会在任务内对齐房间，不能跨整个任务持空间串行锁。
+static MODEL_PUBLICATION: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static POINTER_SCAN_REQUIRED: AtomicBool = AtomicBool::new(false);
+
+#[must_use]
+#[derive(Debug)]
+pub(crate) struct ModelPublication {
+    _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+    complete: AtomicBool,
+}
+
+impl ModelPublication {
+    pub(crate) async fn begin() -> Self {
+        Self {
+            _guard: MODEL_PUBLICATION.read().await,
+            complete: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn converged(&self) {
+        self.complete.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for ModelPublication {
+    fn drop(&mut self) {
+        // 部分事务可能已经成功。取消、错误或 panic 后不得以新指纹发布未收敛的树。
+        if !self.complete.load(Ordering::Acquire) {
+            require_pointer_scan();
+        }
+    }
+}
+
+pub(crate) fn require_pointer_scan() {
+    POINTER_SCAN_REQUIRED.store(true, Ordering::Release);
+    super::aabb_tree::mark_aabb_tree_dirty();
+}
+
+pub(crate) fn pointer_scan_required() -> bool {
+    POINTER_SCAN_REQUIRED.load(Ordering::Acquire)
+}
+
+pub(crate) fn pointers_rebuilt() {
+    POINTER_SCAN_REQUIRED.store(false, Ordering::Release);
+}
+
+pub(crate) async fn lock_snapshot() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    MODEL_PUBLICATION.write().await
+}
+
+pub(crate) fn try_lock_snapshot() -> Option<tokio::sync::RwLockWriteGuard<'static, ()>> {
+    MODEL_PUBLICATION.try_write().ok()
+}
+
 /// 空间写入全局串行段（方案 D6）。
 /// - 数据批次提交后的空间收敛与发布（`reconcile_spatial_pending`，经
 ///   `DATA_COMMIT_SERIAL` → 本锁）；
