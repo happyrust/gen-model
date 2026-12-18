@@ -20,13 +20,12 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: auditflow
+      - name: meshcheck
         id: remote
         env:
-          CASE_REF: ${{ secrets.AMS_REVIEW_CASES_DEC18 }}
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >auditflow.sh <<'END_FILE'
+          cat >meshcheck.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check
@@ -35,55 +34,55 @@ jobs:
           from pathlib import Path
           sys.path.insert(0,'stage')
           from sample import request
-          version=request(31684,'/version.json')
           health=request(31684,'/api/v1/health')
-          assert version['commit'].startswith('653c9b9') and health['build_id'].startswith('0.2.3+g4a53638b1') and health['status']=='ok'
-          assert request(31684,'/api/review/health')['database']=='healthy'
-          def call(route,data=None,token=None):
-           h={'Accept':'application/json','Content-Type':'application/json'}
-           if token:h['Authorization']='Bearer '+token
-           uri='http://127.0.0.1:'+str(31684)+route
-           q=urllib.request.Request(uri,headers=h,data=json.dumps(data).encode() if data is not None else None)
-           with urllib.request.urlopen(q,timeout=35) as r:
-            res=json.load(r)
-            return res.get('data',res)
-          data=json.loads(__import__('base64').b64decode('MAPPING').decode())
-          t=call('/api/auth/token',dict(project_id='AvevaMarineSample',user_id='PZ',user_name='PZ',role='pz'))['token']
-          facts={'checked':datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),'web':version,'backend':health['build_id'],'cases':{},'issues':[]}
-          for n,(form,task) in data.items():
-           a=call('/api/review/workflow/sync',dict(form_id=form,action='query',token=t,actor=dict(id='PZ',name='PZ',roles='pz'),comments=''))
-           w=call('/api/review/tasks/'+task+'/workflow',token=t)
-           detail=call('/api/review/tasks/'+task,token=t)
-           ann=call('/api/review/annotation-states?form_id='+form,token=t)
-           res={k:a.get(k) for k in ['task_status','current_node','form_status','task_id','form_id']}
-           hist=w.get('history',[])
-           res['history']=[{'node':h.get('node'),'action':h.get('action'),'by':h.get('operatorId') or h.get('operator_id')} for h in hist]
-           res['annotations']=[{k:s.get(k) for k in ['annotationId','reviewRound','resolutionStatus','decisionStatus']} for s in ann.get('states',[])]
-           for k in ['models','records','attachments']:
-            v=a.get(k)
-            res[k]=len(v) if isinstance(v,list) else v if isinstance(v,int) else None
-           body=json.dumps(detail)
-           res['verified_components']=[r for r in ['24381_145018','24384_24935'] if r in body or r.replace('_','/') in body]
-           res['form_id']=form
-           res['task_matches']=a.get('task_id')==task
-           res['approved']=a.get('form_status')=='approved' and a.get('task_status')=='approved'
-           facts['cases'][n]=res
-           if not res['approved'] or not res['task_matches']:facts['issues'].append(n)
-          print('READBACK',json.dumps(facts,ensure_ascii=False))
+          w=request(31684,'/version.json')
+          assert health['status']=='ok' and health['build_id'].startswith('0.2.3+g4a53638b1') and w['commit'].startswith('653c9b9')
+          report={'time':datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),'web':w,'build':health['build_id'],'services':{},'requests':{},'recheck':[]}
+          for port in [31684,3100]:
+           report['services'][str(port)]={}
+           for route in ['/version.json','/api/review/health','/api/v1/health']:
+            try:
+             j=request(port,route,timeout=9)
+             report['services'][str(port)][route]={'http':200,**{k:j[k] for k in ('version','build_id','commit','status') if k in j}}
+            except Exception as err:report['services'][str(port)][route]={'http':getattr(err,'code',0)}
+          def safe(resp):
+           try:
+            j=json.loads(resp)
+            return {k:re.sub(r'[A-Za-z0-9_.-]{24,}|(?:\d+\.){3}\d+|[/\\][^ ]{10,}','…',str(j[k]))[:140] for k in ('code','error','message','detail','status') if k in j and isinstance(j[k],(str,int))}
+           except:return {}
+          p=Path('inst/work/nginx/logs/access.log')
+          paths=collections.Counter()
           counts=collections.Counter()
-          for fn in list(Path('inst').glob('logs/frontend/*access*.log'))+list(Path('inst').glob('work/nginx/logs/*access*.log')):
-           if fn.stat().st_size>150000000:continue
-           for s in fn.read_text(errors='ignore').splitlines():
-            m=re.search(r'"(GET|POST|HEAD|OPTIONS|PUT|PATCH|DELETE) ([^ ]+) HTTP/[^"]+" (4[0-9][0-9]|5[0-9][0-9]) ',s)
+          times=[]
+          with p.open(errors='ignore') as f:
+           for s in f:
+            if not ('18/Dec/2026:16:' in s or '18/Dec/2026:08:' in s):continue
+            tt=re.search(r'18/Dec/2026:(?:16|08):(\d\d):',s)
+            if not tt or not 30<=int(tt.group(1))<=47:continue
+            m=re.search(r'"(GET|POST|HEAD|OPTIONS|PUT|PATCH|DELETE) ([^ ]+) HTTP/[^"]+" (\d{3}) ',s)
             if not m:continue
-            p=urllib.parse.urlsplit(m.group(2)).path
-            if not p.startswith('/'):continue
-            p=re.sub('[A-Fa-f0-9_-]{12,}|[A-Za-z0-9._=-]{48,}','ID',p)
-            if not re.search('auth|token|pwd|login|secret',p,re.I):counts[m.group(3)+' '+m.group(1)+' '+p[:120]]+=1
-          print('HTTP_COUNTS',json.dumps(counts.most_common(28)))
-          print('nginx access filenames',list(map(str,Path('inst').glob('**/*access*.log')))[:8])
-          print('active',subprocess.check_output(['systemctl','is-active','plant-1218-stack.service','plant-1218-agent.service'],text=True).strip().split())
-          assert not facts['issues']
+            u=urllib.parse.urlsplit(m.group(2)); r=u.path
+            if r.startswith('/api/v1/meshes/') and m.group(3)=='404' and re.fullmatch(r'/api/v1/meshes/[A-Za-z0-9_.-]{1,110}',r):
+             paths[r]+=1
+            if r.startswith('/api/v1/meshes/'):r='/api/v1/meshes/{id}'
+            elif r.startswith('/api/review/'):r='/api/review/'+r.split('/')[3]
+            elif r not in ('/review/config/model-display.config.json','/api/v1/model/records','/api/v1/node/model-status','/config/model-display.config.json'):continue
+            counts[m.group(3)+' '+m.group(1)+' '+r]+=1
+          report['requests']=dict(counts)
+          report['distinct_404_meshes']=len(paths)
+          for path in list(paths)[:12]+['/review/config/model-display.config.json','/config/model-display.config.json']:
+           q=urllib.request.Request('http://127.0.0.1:31684'+path)
+           item={'path':path if not path.startswith('/api/v1/meshes/') else '/api/v1/meshes/{id}','repeat':paths.get(path,0)}
+           try:
+            with urllib.request.urlopen(q,timeout=12) as res:item.update(status=res.status,format=res.headers.get_content_type(),bytes=int(res.headers.get('content-length',0)))
+           except urllib.error.HTTPError as err:item.update(status=err.code,response=safe(err.read(900)))
+           except Exception as err:item.update(error=type(err).__name__)
+           report['recheck'].append(item)
+          report['scene_status']=health.get('initialization',{}).get('status')
+          report['blocked']=health.get('blocking_conditions')
+          report['degraded']=health.get('degraded_sections')
+          report['has_www_config']=(Path('inst/www/config/model-display.config.json').is_file())
+          print('RESULT',json.dumps(report,ensure_ascii=False))
           PY
           END_FILE
           set -euo pipefail
@@ -96,10 +95,9 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
-          true
-          sed -i "s|MAPPING|$CASE_REF|g" auditflow.sh
-          set +e
-           remote 'bash -s' <auditflow.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+
+           set +e
+           remote 'bash -s' <meshcheck.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -143,7 +141,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-auditflow
+          name: sealed-meshcheck
           path: sealed/
           retention-days: 2
           if-no-files-found: error
