@@ -20,63 +20,34 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: testremote
+      - name: inspect-live
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >testremote.sh <<'END_FILE'
-          set -u
-          cd /opt/plant-monitor-20261218-4a53638b1
-          if test -f stage/sample.py; then
-            python3 stage/sample.py
-            python3 - <<'PY'
-          import sys
-          sys.path.insert(0,'stage')
-          from sample import *
-          for p,path,auth in [(31682,'/api/v1/health',False),(31685,'/v1/status',True),(31685,'/v1/info',True),(31685,'/v1/rooms?fresh=1',True),(31685,'/v1/dbnums',True),(31683,'/api/metadata/meta',False)]:
-           try:
-            j=request(p,path,auth)
-            print(path, list(j.keys())[:32])
-            if path.endswith('/health'):
-             print('health',j['status'],j.get('build_id'),j.get('initialization',{}).get('status'),j.get('initialization',{}).get('model_ready'))
-             print('essential',str({k:v for k,v in j.get('essential_data',{}).items() if isinstance(v,(int,str))})[:300])
-             print('rooms',str({k:v for k,v in j.get('room_build',{}).get('resident',{}).items() if isinstance(v,(int,str))})[:500])
-            if 'services' in j: print('services',[(s['name'],s['state'],s['port'],s['version'],s['ours'],s['pid']) for s in j['services']],j['stack'])
-            if path.endswith('info'): print(j['mock'],j['name'],j['stack_version'],j['root'])
-            if path.endswith('fresh=1'):print('rooms',len(j['rooms']),j['state'],j['counts'],j.get('owed_dbnums'))
-            if path.endswith('dbnums'):print('dbnums',len(j['dbnums']))
-            if path.endswith('meta'):print('metadata',j.get('version'),j.get('project',{}).get('name'))
-           except Exception as ex:print('failure',type(ex).__name__,getattr(ex,'code',''))
-          PY
-          fi
-          if test -f inst/run/gui/agent.token;then python3 stage/verify.py || true;fi
+          cat >inspect-live.sh <<'END_FILE'
           set -euo pipefail
-          umask 077
           cd /opt/plant-monitor-20261218-4a53638b1
-          test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
-          date -u
-          for svc in plant-1218-stack plant-1218-agent plant-1218-initialize plant-1218-sample;do echo "$svc";systemctl show -p ActiveState -p SubState -p Result -p ExecMainStatus -p NRestarts "$svc.service" || :;done
-          ls -lah out | awk '{print $5,$NF}'
-          test -f stage/baseline.py && python3 stage/baseline.py check || :
-          if test -f stage/sample.py;then python3 stage/sample.py || :;fi
-          if test -f evidence/up.txt;then tail -14 evidence/up.txt;fi
-          if test -f evidence/doctor.txt;then tail -6 evidence/doctor.txt;fi
-          if test -f evidence/design-started;then
-             cat evidence/design-phase; cat evidence/design-exit || :
-             for f in evidence/init-*.log;do tail -4 "$f" | cut -c1-400;done
+          if test -f stage/sample.py; then python3 stage/sample.py;fi
+          if test -f inst/stack.toml; then
+           echo "permissions"
+           stat -c '%U %a %n' . inst inst/www inst/stack.toml inst/work/backend/DbOption.toml inst/run/gui/agent.token 2>/dev/null || :
+           cd inst;./stack.sh status -Json | bin/jq -c '{name,services:[.services[]|{state,port,pid,version,reason}],rooms,essential,storage_version}'|| :
+           cd ..
           fi
-          if test -f evidence/memory.jsonl;then tail -2 evidence/memory.jsonl;fi
-          if test -f inst/stack.toml;then
-            (cd inst; ./stack.sh status -Json | bin/jq -c '{services:[.services[]|{name,pid,state,port,version}],rooms,essential,storage_version}') || :
-            for service in rs_server database backend frontend;do
-              if test -d "inst/logs/$service";then
-                 for f in inst/logs/"$service"/*.log;do
-                  grep -iE ' ERROR |panicked|fatal|failed to start|异常|error:|启动失败| failed: ' "$f" | grep -viE 'token|pass(word)?|secret|user=|credential|://[^ ]*@' | tail -4 | cut -c1-210 || :
-                 done
-              fi
+          ls -lah evidence | awk '{print $5,$NF}'|tail -26
+          if test -f evidence/up.txt;then tail -24 evidence/up.txt;fi
+          for f in evidence/init-*.log;do if test -f "$f";then tail -8 "$f";fi;done
+          for service in rs_server backend frontend database;do
+           if test -d "inst/logs/$service";then
+            echo "$service"
+            for f in inst/logs/"$service"/*.log;do
+             tail -260 "$f" | grep -iE 'fatal|[[:space:]]error[[:space:]]|error:|cannot|failed|panic|错误|启动|shutdown|denied|permission|fail|could not|not found|exception|killed|refused|errno' |grep -viE 'token|password|secret|user=|credential|://[^ ]*@|[a-z_-]+_pass'|tail -7|cut -c1-252 || :
             done
-          fi
+           fi
+          done
+          for s in stack agent initialize;do systemctl show -p ActiveState -p Result -p SubState -p MemoryCurrent -p MemoryPeak -p NRestarts "plant-1218-$s.service" || :;done
+          df -h / ; free -hm
           END_FILE
           set -euo pipefail
           umask 077
@@ -88,125 +59,9 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
-          cat >verify.py <<'END_FILE'
-          from sample import *
-          def check(b,n):
-           if not b:raise AssertionError(n)
-          def select(d,*keys):return {k:d[k] for k in keys if k in d}
-          def verify(full):
-           run={}
-           run['time']=now()
-           run['mode']='models' if full else 'startup'
-           manifest=json.loads((root/'release.json').read_text())
-           meta={c['id']:c for c in manifest['components']}
-           reqports={'database':31681,'backend':31682,'rs_server':31683,'frontend':31684}
-           ports=list(reqports.values())+[agent]
-           ping=request(agent,'/v1/ping')
-           check(ping['agent_version']==meta['deploy-agent']['version']=='0.2.6','agent mismatch')
-           run['ping']=ping
-           for ep in ['/v1/info','/v1/status']:
-            try:request(agent,ep)
-            except urllib.error.HTTPError as ex:
-             run[ep+'_anonymous']=ex.code
-             check(ex.code in (401,403), 'unexpected auth status')
-            else:raise AssertionError('anonymous access '+ep)
-           check(stat.S_IMODE(os.stat(root/'run/gui/agent.token').st_mode)==0o600,'token permissions')
-           check(stat.S_IMODE(os.stat(root/'stack.toml').st_mode)==0o600,'stack permissions')
-           login=request(agent,'/v1/info',True)
-           run['agent']=select(login,'agent_version','agent_started_at','name','stack_version','mock','backend','schema')
-           check(login['mock'] is False and Path(login['root']).resolve()==root and login['listen'].endswith(':31685'),'wrong agent')
-           check(login['agent_version']==ping['agent_version'],'different agents')
-           status=request(agent,'/v1/status',True)
-           check(status['project']['name']=='AvevaMarineSample','project')
-           run['project']=select(status['project'],'name','code','mdb','e3d_version')
-           run['services']=[]
-           for svc in status['services']:
-            run['services'].append(select(svc,'name','port','state','pid','enabled','ours','version','cpu_pct','mem_gb'))
-            check(svc['enabled'] and svc['state']=='ok' and svc['port']==reqports[svc['name']] and svc['pid']>0 and svc['ours'],'bad service '+str(run['services'][-1]))
-            check(Path('/proc',str(svc['pid']),'exe').resolve().is_relative_to(root),'foreign program')
-           check(len(status['services'])==len(reqports),'service count')
-           check(status['stack']['config_valid'] is not False and not status['stack']['first_run'],'stack config')
-           check(status['stack']['name']=='plant-monitor-1218-ams','stack identity '+status['stack']['name'])
-           run['ports']={}
-           for port in ports:
-            rows=subprocess.check_output(['ss','-Hlnt','sport = :'+str(port)],text=True).splitlines()
-            check(len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(port),'scope '+str(port))
-            run['ports'][port]='loopback'
-           html=request(agent,'/',raw=True)
-           check(b'0.3.16' in html and len(html)>50000,'embedded dashboard')
-           run['html']=dict(bytes=len(html),version='0.3.16',sha256=hashlib.sha256(html).hexdigest())
-           check(len(request(31681,'/version',raw=True))>2,'surreal')
-           check(b'2.1.4' in request(31681,'/version',raw=True),'surreal version')
-           check(b'id="app"' in request(31684,'/',raw=True),'nginx index')
-           check(len(request(31682,'/',raw=True))>100,'plant-ui index')
-           health=request(31682,'/api/v1/health')
-           proxy=request(31684,'/api/v1/health')
-           check(health['status']==proxy['status']=='ok','backend unhealthy')
-           check(health['build_id']==proxy['build_id']==meta['backend']['build_id'],'backend provenance '+str(health['build_id']))
-           check(health['sul_db']['connected'] is True,'sul_db connected')
-           check(not health.get('blocking_conditions') and not health.get('degraded_sections'),'degradation')
-           run['health']=select(health,'build_id','version','status','blocking_conditions','degraded_sections','init_state','ready')
-           run['health']['initialization']=select(health.get('initialization',{}),'status','model_ready','phase')
-           run['health']['proxy_matches']=True
-           run['health']['database_connected']=True
-           check(tomllib.load((root/'work/backend/DbOption.toml').open('rb'))['store_mode']=='rocksdb','persistence')
-           run['health']['store_mode']='rocksdb'
-           for p in (31682,31684):
-            check(request(p,'/api/review/health',raw=True),'review health')
-           rs=request(31683,'/api/metadata/meta')
-           check(rs['database']['address'].rstrip('/').endswith(':31681'),'metadata target')
-           check(rs['project']['name']=='AvevaMarineSample','metadata project')
-           check(request(31683,'/api/metadata/codebook',raw=True),'codebook')
-           run['metadata']=dict(version=rs['version'],project=rs['project']['name'],database_port=31681,codebook_http=200)
-           check('0.2.4' in str(rs['version']),'metadata version '+str(rs['version']))
-           run['endpoints']=['database/version','plant3d-web','plant-ui','/api/v1/health','proxy/api/v1/health','/api/review/health','proxy/api/review/health','/api/metadata/meta','/api/metadata/codebook','/v1/ping','/v1/info','/v1/status','/v1/rooms','/v1/dbnums']
-           e=health['essential_data']
-           run['essential']=select(e,'verdict','total','reached','failed','behind')
-           check(e['verdict']=='ready' and e['total']==e['reached'] and e['total']>0 and not e.get('failed'),'essential')
-           be=status['backend']
-           check(be['status']=='ok' and be['storage_caught_up'] and be['essential_verdict']=='ready','snapshot status')
-           rooms=request(agent,'/v1/rooms?fresh=1',True,timeout=50)
-           check(rooms['state']=='ok' and rooms['generation']==be['room_generation'],'room generation')
-           check(be['room_status']=='ready' and be['room_rooms']==len(rooms['rooms']) and len(rooms['rooms'])>0,'room totals')
-           r=health['room_build']['resident']
-           run['rooms']=select(r,'status','rooms','panels_ready','registered_panels','panels_with_geometry','missing_panels','unusable_panels','mesh_warm_failed','owed_dbnums')
-           run['rooms'].update(agent_count=len(rooms['rooms']),generation_match=True,counts=rooms.get('counts'),panel_missing=sum(len(room.get('missing_panel_refnos') or []) for room in rooms['rooms']),members=sum(room.get('member_count') or 0 for room in rooms['rooms']))
-           check(not run['rooms']['panel_missing'] and not rooms.get('owed_dbnums'),'missing panel or room debt')
-           check(r['status']=='ready' and not any(r.get(k) for k in ('missing_panels','unusable_panels','mesh_warm_failed')),'geometry failure')
-           db=request(agent,'/v1/dbnums',True)
-           check(db.get('dbnums') and db.get('at'),'monitor dbnums')
-           run['monitor_dbnums']=len(db['dbnums'])
-           run['snapshot_refresh']=[status['seq']]
-           seq=status['seq']
-           for i in range(3):
-            try:
-             update=request(agent,'/v1/status?since='+str(seq),True,timeout=32)
-             check(update['instance']==status['instance'] and update['seq']>seq,'stale agent')
-             seq=update['seq']
-             run['snapshot_refresh'].append(seq)
-             if len(run['snapshot_refresh'])==3:break
-            except urllib.error.HTTPError as ex:
-             if ex.code!=304:raise
-           check(seq>status['seq'],'status unchanged')
-           run['summary']=snap(True)
-           check('http_error' not in run['summary'],'fresh snapshot')
-           if full:
-            marks=run['summary']['watermarks']
-            check({int(m['dbnum']) for m in marks}=={7997,8000},'expected design databases')
-            for m in marks:
-             check(m.get('initialized') and m['model_verdict']=='in_sync' and m['file_latest_sesno']==m['applied_sesno']==m['model_sesno'] and not m['model_dead_roots'] and not m['model_chasing_roots'],'watermark '+str(m))
-            check(run['rooms']['members']>0,'membership')
-           check(not any(g['oom_kill'] for g in run['summary']['cgroups'].values()),'memory kill')
-           print(json.dumps(run,ensure_ascii=False,indent=2))
-           (out/('verified-'+run['mode']+'.json')).write_text(json.dumps(run,ensure_ascii=False,indent=2))
-          if __name__=='__main__':
-           verify('full' in sys.argv)
-          END_FILE
-
-          tar -cf - verify.py | remote 'umask 077; cd /opt/plant-monitor-20261218-4a53638b1/stage && tar -xf -'
 
            set +e
-           remote 'bash -s' <testremote.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <inspect-live.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -250,7 +105,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-testremote
+          name: sealed-inspect-live
           path: sealed/
           retention-days: 2
           if-no-files-found: error
