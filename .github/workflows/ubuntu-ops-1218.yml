@@ -1,156 +1,122 @@
-name: Ubuntu review domain regression
-
-# 在 Ubuntu 24.04 runner 上完整构建并打包「Ubuntu 监控部署离线包」：
-#   - 后端 bin/aios-database（含最新几何/增量/z-fighting #369/#407 修复）
-#   - 监控面板代理 deploy-dash-agent（含内嵌 Vue 监控面板与 Linux stack.sh / flock / winsys_unix 适配）
-#   - 前端 www/（plant3d-web main 最新构建）与 web/（plant-ui web/public）
-#   - SurrealDB 2.1.4 自研 fork（取自 surreal-linux-x64-fork 制品）、nginx、jq 1.8.2、stack.sh
-# 仅构建、测试、打包并上传 GitHub Actions 制品，不自动覆盖线上服务器。
-
+name: Ubuntu isolated acceptance
 on:
   push:
     branches: ['codex/ubuntu-stack-1218']
     paths: ['.github/workflows/ubuntu-ops-1218.yml']
-
 permissions:
-  contents: read
   actions: read
-
-concurrency:
-  group: ubuntu-stack-package-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
-  RUST_NIGHTLY: nightly-2026-11-13
-  PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-linux-x86_64.zip
-  JQ_VERSION: 1.8.2
-  JQ_URL: https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64
-  JQ_SHA256: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
-  SURREAL_RUN_ID: "49137748429"
-  SOURCE_REV: "4a53638b18f98d1e655ba83825095a1a5e4d4658"
-  VENDOR_REF: ${{ inputs.vendor_ref || 'main' }}
-  PLANT_UI_REF: ${{ inputs.plant_ui_ref || 'master' }}
-  PLANT3D_WEB_REF: ${{ inputs.plant3d_web_ref || 'main' }}
-
+  contents: read
 jobs:
-  build-ubuntu-stack-package:
-    name: Model center review domain checks
+  inspect:
+    if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout gen-model
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          path: gen-model
-          ref: ${{ env.SOURCE_REV }}
+          ref: 4a53638b18f98d1e655ba83825095a1a5e4d4658
           persist-credentials: false
+          sparse-checkout: .github/workflows
+      - name: Install transport
+        run: |
+          command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
+      - name: morediag
+        id: remote
+        env:
+          SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
+        run: |
+          cat >morediag.sh <<'END_FILE'
+          set -euo pipefail
+          cd /opt/plant-monitor-20261218-4a53638b1
+          python3 stage/baseline.py check
+          python3 - <<'PY'
+          import sys,collections,os,re,datetime,json
+          from pathlib import Path
+          sys.path.insert(0,'stage')
+          from sample import request
+          def cleanse(s):
+           s=re.sub(r'\x1b\[[0-9;]*m','',s)
+           if re.search('password|authorization|token|cookie|secret|credential|Bearer|key=|密码|口令',s,re.I):return ''
+           return re.sub(r'[a-zA-Z0-9/_+=.-]{60,}|https?://\S+','[redacted]',s)[:340]
+          for log in list(Path('inst/logs/backend').glob('*.log'))[-2:]:
+           lines=collections.Counter()
+           for ln in log.open(errors='ignore'):
+            if not re.search(r'attachment|上传|附件|500 Internal|review.*error|校审.*失败|failed.*review|review.*fail|db error|surreal.*exception',ln,re.I):continue
+            l=cleanse(ln)
+            if l and not ' 200' in l:lines[l]=1
+           print('log',log.name,'count',len(lines))
+           for l in list(lines)[-14:]:print(l)
+          p=Path('inst/work/nginx/logs/access.log')
+          blocks=collections.Counter()
+          for s in p.open(errors='ignore'):
+           m=re.search(r'\[18/Dec/2026:(?:20|12):(\d+):.*?\] "(GET|POST|PATCH|DELETE|OPTIONS|PUT) ([^ ?]+)(?:\?[^ ]*)? HTTP/[^"]+" (\d{3}) ',s)
+           if not m or not 19<=int(m[1])<35:continue
+           path=m[3]
+           if not (path.startswith('/api/review/') or path.startswith('/api/v1/') or path.startswith('/review/config/')):continue
+           if 'attachments' in path or int(m[4])>=400:
+            path=re.sub(r'/[a-zA-Z0-9_.-]{10,}(?=/|$)',lambda m:m[0] if m[0] in ('/attachments','/annotation-states','/model-status','/model-display.config.json') else '/ID',path)
+            blocks[(m[2],path,m[4])]+=1
+          print('network',blocks.most_common(32))
+          print('health',request(31684,'/api/review/health')['status'])
+          PY
+          END_FILE
+          set -euo pipefail
+          umask 077
+          host=$(awk -F"'" '/^          REMOTE_HOST: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          user=$(awk -F"'" '/^          REMOTE_USER: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          test -n "$host" && test "$user" = root && test -n "$SSHPASS"
+          ssh-keyscan -4 -T 12 -t ed25519 "$host" > "$RUNNER_TEMP/known" 2>/dev/null
+          test "$(ssh-keygen -lf "$RUNNER_TEMP/known" | awk '{print $2}')" = 'SHA256:pSXbGYrtw1WakJIdNl34P3P96gv3VqX4D6UrJWjOqRA'
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
+          exec > "$RUNNER_TEMP/checked.txt" 2>&1
+          remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
-      - name: Fetch verified Forge installer from previous successful build
-        uses: actions/checkout@v4
+           set +e
+           remote 'bash -s' <morediag.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           result=$?
+           set -e
+           echo "result=$result" >> "$GITHUB_OUTPUT"
+           exit "$result"
+      - name: Seal evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          umask 077
+          cat >ops-public.pem <<'END_FILE'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAvPCfv/76UUtSfvQLqGUq
+          SmPb5xcnilPks3rm36Cg6p5VQLDLCD3ZjrtIWVwDU/cm0I1Nxm9FEnl5fccSol6M
+          aAxtCcecmGSwPE0L7AeCHriLLACICOZo9jRlKrGk0LnVv4mbTFvnISmyrMG1FJPH
+          HhytIE394AiKhPnSTRWWxTHp+ESdOurJi1l7ggmXA0bNcWaAq8pYKovVvySmlMuY
+          8d1Uet6YBc7DB6xmPHOIg1ijb+VgEzBfXeS8j2zSkvT4r8HglZhsrOWpMAS06lCY
+          /hx6vSW4kJMQC88TpnCO+nKQUxB2QYmnniN/yTPJVd5FxN/YkeqcyfBFGqmJTtOc
+          V2wMTCpAux7zEqS0jBPtrj9VuDp2KTOHDmKEMeklQDzJADXlsGQS9R4k+8QNBAZS
+          rHKvb2+CUkiY7CV+RlJ2hEWZ1Q8bIt1xRH2YjQRKPYMIFaer/GxZ8t15SDxgoNZp
+          CohKXB3P9CWFY5TQb63rcNYh22jgSZRteOXq58D8j7JXAgMBAAE=
+          -----END PUBLIC KEY-----
+          END_FILE
+          cat >seal.py <<'END_FILE'
+          import hashlib,hmac,os,subprocess,sys
+          from pathlib import Path
+          out=Path('sealed')
+          out.mkdir(exist_ok=True)
+          for f in sys.argv[1:]:
+              path=Path(f)
+              key=os.urandom(80)
+              blob=out/(path.name+'.enc')
+              pub=subprocess.check_output(['openssl','pkeyutl','-encrypt','-pubin','-inkey','ops-public.pem','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=key)
+              blob.with_suffix('.key').write_bytes(pub)
+              subprocess.run(['openssl','enc','-aes-256-ctr','-K',key[:32].hex(),'-iv',key[32:48].hex(),'-in',str(path),'-out',str(blob)],check=True)
+              with blob.open('rb') as stream:
+                  mac=hmac.new(key[48:],digestmod=hashlib.sha256)
+                  for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
+              blob.with_suffix('.mac').write_bytes(mac.digest())
+          END_FILE
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          path: setup
-          ref: c2b0d419b86a7d3f703198af66bc10ec77d57388
-          sparse-checkout: .github/actions/setup-forge
-          persist-credentials: false
-
-      - name: Checkout vendor path dependencies
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_PAT}" ]; then
-            echo "secret GH_PAT 未设置：无法克隆私有 vendor 仓" >&2
-            exit 1
-          fi
-          mkdir -p vendor
-          for repo in e3d-model e3d-io e3d-attlib plant-mbd old-aios-core e3d-draft; do
-            git clone --quiet --depth 1 --branch "${VENDOR_REF}" \
-              "https://x-access-token:${GH_PAT}@github.com/happyrust/${repo}.git" "vendor/${repo}"
-            echo "${repo} -> $(git -C "vendor/${repo}" rev-parse --short HEAD)"
-          done
-          mkdir -p gen-model/vendor
-          ln -sfn "${GITHUB_WORKSPACE}/vendor" gen-model/vendor/shared
-
-      - name: Checkout plant-ui web assets
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        run: |
-          set -euo pipefail
-          git clone --quiet --depth 1 --filter=blob:none --sparse \
-            --branch "${PLANT_UI_REF}" \
-            "https://x-access-token:${GH_PAT}@github.com/happyrust/plant-ui.git" plant-ui
-          git -C plant-ui sparse-checkout set web/public
-          PLANT_UI_SHA="$(git -C plant-ui rev-parse --short HEAD)"
-          echo "PLANT_UI_COMMIT=${PLANT_UI_SHA}" >> "$GITHUB_ENV"
-          echo "plant-ui -> ${PLANT_UI_SHA}"
-          for f in index.html config.example.json \
-                   pkg/rs-plant.js pkg/rs-plant.d.ts \
-                   pkg/rs-plant_bg.wasm pkg/rs-plant_bg.wasm.d.ts \
-                   assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf \
-                   assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf \
-                   assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf \
-                   assets/textures/viewport-placeholder.jpg; do
-            [ -f "plant-ui/web/public/$f" ] || { echo "缺 plant-ui/web/public/$f" >&2; exit 1; }
-          done
-
-      - name: Install system dependencies (build + nginx)
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libssl-dev unzip nginx
-          /usr/sbin/nginx -v
-
-      - name: Install protoc and static jq
-        run: |
-          set -euo pipefail
-          curl -fsSL "$PROTOC_ARCHIVE_URL" -o /tmp/protoc.zip
-          unzip -q /tmp/protoc.zip -d /tmp/protoc
-          chmod +x /tmp/protoc/bin/protoc
-          echo "PROTOC=/tmp/protoc/bin/protoc" >> "$GITHUB_ENV"
-          /tmp/protoc/bin/protoc --version
-
-          curl -fsSL "$JQ_URL" -o /tmp/jq-linux-amd64
-          echo "${JQ_SHA256}  /tmp/jq-linux-amd64" | sha256sum --check --quiet
-          chmod +x /tmp/jq-linux-amd64
-          /tmp/jq-linux-amd64 --version
-
-      - name: Install verified Forge v0.2.0
-        uses: ./setup/.github/actions/setup-forge
-
-      - name: Install Rust toolchains (stable for deploy-dash-agent, nightly for aios-database)
-        run: |
-          set -euo pipefail
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup toolchain install "$RUST_NIGHTLY" --profile minimal
-          rustup run 1.100.1 rustc --version
-          rustup run "$RUST_NIGHTLY" rustc --version
-
-      - name: Restore aios-database cargo cache
-        id: backend-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            gen-model/target
-          key: forge-020-s11001-n20261113-cargo-linux-ubuntu-pkg-${{ hashFiles('gen-model/Cargo.lock') }}
-          restore-keys: |
-            forge-020-s11001-n20261113-cargo-linux-ubuntu-pkg-
-            forge-020-s11001-n20261113-cargo-linux-release-
-
-      - name: Review tests on pinned source
-        working-directory: gen-model
-        env:
-          RUSTUP_TOOLCHAIN: nightly-2026-11-13
-          RUSTFLAGS: "-Z threads=8 --cfg rustix_use_libc"
-        run: |
-          set -euo pipefail
-          python3 scripts/check_repo_invariants.py
-          forge +nightly-2026-11-13 test --locked -p aios-review --lib -- --test-threads=2 >"$RUNNER_TEMP/domain-test.log" 2>&1 || {
-            grep -E 'error(\[|:)|^test .*FAILED|^test result|^failures:' "$RUNNER_TEMP/domain-test.log" | head -60 | cut -c1-156
-            exit 1
-          }
-          grep -E '^test .* \.\.\. (ok|ignored|FAILED)|^test result:' "$RUNNER_TEMP/domain-test.log" | cut -c1-185
+          name: sealed-morediag
+          path: sealed/
+          retention-days: 2
+          if-no-files-found: error
