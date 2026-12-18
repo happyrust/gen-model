@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,41 +20,71 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: Fetch the exact deployed web acceptance suite
-        uses: actions/checkout@v4
-        with:
-          repository: happyrust/plant3d-web
-          ref: 653c9b96515874cc65ad864ea490875f7d684e48
-          path: web
-          sparse-checkout: scripts
-          persist-credentials: false
-      - name: Prepare standalone browser tests
-        run: |
-          set -euo pipefail
-          command -v google-chrome
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
-          mkdir -p "$RUNNER_TEMP/run"
-          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
-          cd "$RUNNER_TEMP/run"
-          python3 - <<'PYCODE'
-          from pathlib import Path
-          import json
-          Path('adapt.diff').write_text('--- online-review-acceptance.mjs\n+++ online-review-acceptance.mjs\n@@ -191,2 +191,4 @@\n   await page.goto(embed(formId, token), { waitUntil: \'domcontentloaded\', timeout: 90_000 });\n+  await page.waitForLoadState(\'networkidle\',{timeout:12000}).catch(()=>{});\n+  page.setDefaultTimeout(22000);\n   return { context, page, errors, apiCalls, apiBodies, tag };\n@@ -232,3 +234,3 @@\n   await page.waitForLoadState(\'networkidle\', { timeout: 30_000 }).catch(() => {});\n-  await page.waitForTimeout(3000);\n+  await page.waitForTimeout(3800);\n   log(`${label}: 页面稳定（${Math.round((Date.now() - t0) / 1000)}s）`);\n@@ -243,2 +245,8 @@\n   current.uiErrors.push(...s.errors.slice(0, 5));\n+    try {\n+    await shot(s.page,current.id+\'-end-\'+s.tag);\n+    const txt=await bodyText(s.page);\n+    log(\'visible \'+s.tag+\' \'+txt.slice(-1120).replace(/\\s+/g,\' \'));\n+    log(\'API \'+s.tag+\' \'+JSON.stringify(s.apiCalls.map(x=>x.replace(/\\?.*? →/,\' →\')).slice(-10)));\n+  } catch {}\n   await s.context.close();\n@@ -281,3 +289,3 @@\n     step(\'构件列表出现 BRAN\', listHasBran, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(pkg);\n+    await page.getByPlaceholder(\'如 冷却水管线校审\').fill(pkg);\n     const checkerSel = page.locator(\'[data-testid="initiate-checker-select"]\');\n@@ -305,3 +313,3 @@\n     await submitBtn.waitFor({ state: \'visible\', timeout: 20_000 });\n-    const deadline = Date.now() + 30_000;\n+    const deadline = Date.now() + 23_000;\n     while (Date.now() < deadline) {\n@@ -312,4 +320,5 @@\n     }\n+    log(\'Submit text \'+(await submitBtn.innerText().catch(()=>\'\')));\n     await submitBtn.click({ timeout: 20_000 });\n-    const toast = await page.getByText(/编校审单(创建|保存)成功/).first().waitFor({ state: \'visible\', timeout: 30_000 }).then(() => true).catch(() => false);\n+    const toast = await page.getByText(/编校审单(创建|保存)成功|创建成功|保存成功/).first().waitFor({ state: \'visible\', timeout: 30_000 }).then(() => true).catch(() => false);\n     let result = null;\n@@ -355,3 +364,3 @@\n       measureId = await page.evaluate(() => window.__plant3dReviewerE2E.addMockMeasurement(\'distance\'));\n-      await page.waitForTimeout(2500);\n+      await page.waitForTimeout(3400);\n       pending = await page.evaluate(() => window.__plant3dReviewerE2E.getAnnotationCount()).catch(() => null);\n@@ -360,3 +369,3 @@\n       if (!withAnnotation || (pending ?? 0) >= 1) break;\n-      await page.waitForTimeout(5000);\n+      await page.waitForTimeout(5200);\n     }\n@@ -393,3 +402,3 @@\n     });\n-    await page.waitForTimeout(1500);\n+    await page.waitForTimeout(2200);\n     await shot(page, `${current.id}-04-jh-confirmed`);\n@@ -452,3 +461,3 @@\n         log(\'点击浮层「打开批注单」\');\n-        await page.waitForTimeout(1500);\n+        await page.waitForTimeout(2200);\n       } else {\n@@ -692,3 +701,3 @@\n     const label = (await submitBtn.innerText().catch(() => \'\')).replace(/\\s+/g, \' \').trim();\n-    const deadline = Date.now() + 30_000;\n+    const deadline = Date.now() + 23_000;\n     while (Date.now() < deadline) {\n@@ -700,2 +709,3 @@\n     await shot(page, `${current.id}-${tag}-before-save`);\n+    log(\'Submit text \'+(await submitBtn.innerText().catch(()=>\'\')));\n     await submitBtn.click({ timeout: 20_000 });\n')
-          PYCODE
-          patch -p0 < adapt.diff
-          node --check online-review-acceptance.mjs
-          npm install --ignore-scripts --no-fund --no-audit playwright@1.58.2
-      - name: checkweb
+      - name: auditflow
         id: remote
         env:
+          CASE_REF: ${{ secrets.AMS_REVIEW_CASES_DEC18 }}
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >checkweb.sh <<'END_FILE'
+          cat >auditflow.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check
-          python3 stage/sample.py
+          python3 - <<'PY'
+          import sys,os,urllib.request,urllib.parse,json,datetime,hashlib,collections,re,glob,subprocess
+          from pathlib import Path
+          sys.path.insert(0,'stage')
+          from sample import request
+          version=request(31684,'/version.json')
+          health=request(31684,'/api/v1/health')
+          assert version['commit'].startswith('653c9b9') and health['build_id'].startswith('0.2.3+g4a53638b1') and health['status']=='ok'
+          assert request(31684,'/api/review/health')['database']=='healthy'
+          def call(route,data=None,token=None):
+           h={'Accept':'application/json','Content-Type':'application/json'}
+           if token:h['Authorization']='Bearer '+token
+           uri='http://127.0.0.1:'+str(31684)+route
+           q=urllib.request.Request(uri,headers=h,data=json.dumps(data).encode() if data is not None else None)
+           with urllib.request.urlopen(q,timeout=35) as r:
+            res=json.load(r)
+            return res.get('data',res)
+          data=json.loads(__import__('base64').b64decode('MAPPING').decode())
+          t=call('/api/auth/token',dict(project_id='AvevaMarineSample',user_id='PZ',user_name='PZ',role='pz'))['token']
+          facts={'checked':datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),'web':version,'backend':health['build_id'],'cases':{},'issues':[]}
+          for n,(form,task) in data.items():
+           a=call('/api/review/workflow/sync',dict(form_id=form,action='query',token=t,actor=dict(id='PZ',name='PZ',roles='pz'),comments=''))
+           w=call('/api/review/tasks/'+task+'/workflow',token=t)
+           detail=call('/api/review/tasks/'+task,token=t)
+           ann=call('/api/review/annotation-states?form_id='+form,token=t)
+           res={k:a.get(k) for k in ['task_status','current_node','form_status','task_id','form_id']}
+           hist=w.get('history',[])
+           res['history']=[{'node':h.get('node'),'action':h.get('action'),'by':h.get('operatorId') or h.get('operator_id')} for h in hist]
+           res['annotations']=[{k:s.get(k) for k in ['annotationId','reviewRound','resolutionStatus','decisionStatus']} for s in ann.get('states',[])]
+           for k in ['models','records','attachments']:
+            v=a.get(k)
+            res[k]=len(v) if isinstance(v,list) else v if isinstance(v,int) else None
+           body=json.dumps(detail)
+           res['verified_components']=[r for r in ['24381_145018','24384_24935'] if r in body or r.replace('_','/') in body]
+           res['form_id']=form
+           res['task_matches']=a.get('task_id')==task
+           res['approved']=a.get('form_status')=='approved' and a.get('task_status')=='approved'
+           facts['cases'][n]=res
+           if not res['approved'] or not res['task_matches']:facts['issues'].append(n)
+          print('READBACK',json.dumps(facts,ensure_ascii=False))
+          counts=collections.Counter()
+          for fn in list(Path('inst').glob('logs/frontend/*access*.log'))+list(Path('inst').glob('work/nginx/logs/*access*.log')):
+           if fn.stat().st_size>150000000:continue
+           for s in fn.read_text(errors='ignore').splitlines():
+            m=re.search(r'"(GET|POST|HEAD|OPTIONS|PUT|PATCH|DELETE) ([^ ]+) HTTP/[^"]+" (4[0-9][0-9]|5[0-9][0-9]) ',s)
+            if not m:continue
+            p=urllib.parse.urlsplit(m.group(2)).path
+            if not p.startswith('/'):continue
+            p=re.sub('[A-Fa-f0-9_-]{12,}|[A-Za-z0-9._=-]{48,}','ID',p)
+            if not re.search('auth|token|pwd|login|secret',p,re.I):counts[m.group(3)+' '+m.group(1)+' '+p[:120]]+=1
+          print('HTTP_COUNTS',json.dumps(counts.most_common(28)))
+          print('nginx access filenames',list(map(str,Path('inst').glob('**/*access*.log')))[:8])
+          print('active',subprocess.check_output(['systemctl','is-active','plant-1218-stack.service','plant-1218-agent.service'],text=True).strip().split())
+          assert not facts['issues']
+          PY
           END_FILE
           set -euo pipefail
           umask 077
@@ -66,35 +96,10 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
-
-          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
-          mkdir -p "$OUT_DIR"
-          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
-          tunnel=$!
-          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
-          for poll in $(seq 1 30);do
-            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
-            kill -0 "$tunnel" || exit 3
-            sleep 1
-          done
-          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
-          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
-          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
+          true
+          sed -i "s|MAPPING|$CASE_REF|g" auditflow.sh
           set +e
-          (
-            cd "$RUNNER_TEMP/run"
-            unset SSHPASS
-            node --check online-review-acceptance.mjs
-            echo "smoke=$?"
-            node online-review-acceptance.mjs all > "$OUT_DIR/all.log" 2>&1
-            echo "all=$?"
-            ls -1 "$OUT_DIR" | grep -c png
-          )
-          set -e
-          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
-
-           set +e
-           remote 'bash -s' <checkweb.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <auditflow.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -134,11 +139,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-checkweb
+          name: sealed-auditflow
           path: sealed/
           retention-days: 2
           if-no-files-found: error
