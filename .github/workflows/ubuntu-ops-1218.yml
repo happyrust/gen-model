@@ -49,131 +49,16 @@ jobs:
           cd "$RUNNER_TEMP/run"
           python3 - <<'DIFF'
           from pathlib import Path
-          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -431,3 +431,3 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n')
+          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -114,2 +114,9 @@\n   const page = await context.newPage();\n+  page.on(\'response\', async r=>{\n+    const u=new URL(r.url());\n+    if(r.status()>=400&&u.pathname.startsWith(\'/api/\')&&!u.pathname.includes(\'/meshes\')) {\n+       const txt=await r.text().catch(()=>\'\');\n+       log(\'HTTPERR \'+r.status()+\' \'+u.pathname+\' \'+txt.slice(0,740));\n+    }\n+  });\n   const errors = [];\n@@ -153,3 +160,3 @@\n     }\n-    await page.waitForTimeout(400);\n+    await page.waitForTimeout(800);\n   }\n@@ -246,3 +253,3 @@\n   await page.mouse.move(pt.x, pt.y);\n-  await page.waitForTimeout(400);\n+  await page.waitForTimeout(800);\n   await page.mouse.down();\n@@ -250,3 +257,3 @@\n   await page.mouse.up();\n-  await page.waitForTimeout(900);\n+  await page.waitForTimeout(1750);\n   return { ...pt, clicked: true };\n@@ -431,6 +438,6 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n     const enableDeadline = Date.now() + 30_000;\n-    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(400);\n+    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(800);\n     await submitBtn.click({ timeout: 20_000 });\n@@ -494,3 +501,11 @@\n   const clicks = [];\n-  for (const name of spots) clicks.push({ spot: name, ...(await clickSpot(page, name)) });\n+  for (const name of spots) {\n+    clicks.push({ spot: name, ...(await clickSpot(page, name)) });\n+    if(buttonTestId.includes(\'annotation-detail-add-\')){\n+      const detail=await toolState(page);\n+      const status=(await bodyText(page)).replace(/\\\\s+/g,\' \');\n+      log(\'PICK \'+buttonTestId+\' \'+name+\' \'+detail.mode+\' \'+JSON.stringify(detail.measurements.map(e=>e.kind))+\' \'+status.slice(-310));\n+      await shotJpeg(page,\'sample-\'+buttonTestId+\'-\'+name);\n+    }\n+  }\n   return { mode, clicks: clicks.map((c) => ({ spot: c.spot, x: c.x, y: c.y, clicked: c.clicked })) };\n@@ -557,5 +572,5 @@\n     const evidence = [\n-      [\'B3\', \'点标高\', \'annotation-detail-add-elevation-point\', [\'valve\'], \'elevation_point\'],\n+      [\'B3\', \'点标高\', \'annotation-detail-add-elevation-point\', [\'elbowB\'], \'elevation_point\'],\n       [\'B4\', \'高差\', \'annotation-detail-add-elevation-delta\', [\'valve\', \'elbowA\'], \'elevation_delta\'],\n-      [\'B5\', \'角度\', \'annotation-detail-add-angle\', [\'valve\', \'elbowA\', \'tube\'], \'angle\'],\n+      [\'B5\', \'角度\', \'annotation-detail-add-angle\', [\'elbowA\',\'elbowB\',\'valve\'], \'angle\'],\n     ];\n@@ -983,3 +998,3 @@\n       st.cloud.length === 1 && c1.refnos.length === 2 && screenshotPosts(s)[0]?.status === 200 && !!c1.screenshot,\n-      { steps: steps1, cloud: c1, upload: screenshotPosts(s)[0]?.status ?? null });\n+      { steps: steps1, cloud: c1, upload: screenshotPosts(s)[0]?.status ?? null, detail:screenshotPosts(s)[0]?.body });\n     if (!c1) return;\n')
           DIFF
           patch -p0 <delta
           node --check supplement.mjs
-          cat >qa-api.mjs <<'END_FILE'
-          import fs from 'node:fs'
-          import {randomUUID,createHash} from 'node:crypto'
-          const root=process.env.P3D_BASE,project=process.env.P3D_PROJECT,file=process.env.OUT_DIR+'/http.json';
-          const report={run:'QAREVIEW-'+Date.now(),started:new Date().toISOString(),checks:[],forms:[]};
-          function record(){fs.writeFileSync(file,JSON.stringify(report,null,2))}
-          function check(id,test,ok,detail){report.checks.push({id,name:test,verdict:ok===true?'VERIFIED':ok===null?'INCONCLUSIVE':'NOT VERIFIED',detail});record()}
-          async function call(method,path,body,bearer){
-           const h={Accept:'application/json'};
-           if(bearer)h.Authorization='Bearer '+bearer;
-           if(body && !(body instanceof FormData))h['Content-Type']='application/json';
-           const r=await fetch(root+path,{method,headers:h,body:body instanceof FormData?body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(35000),redirect:'error'});
-           let j=await r.json().catch(()=>({}));
-           return {http:r.status,ok:r.ok&&j?.success!==false,j,x:j?.data??j};
-          }
-          const post=(p,body,t)=>call('POST',p,body,t),get=(p,t)=>call('GET',p,undefined,t),rev='/api/review',taskBase=rev+'/tasks';
-          const actors={SJ:'sj',JH:'jd',SH:'sh',PZ:'pz'},tokens={};
-          const actor=id=>({id,name:id,roles:actors[id]});
-          const summary=r=>({http:r.http,passed:r.x.passed,status:r.x.task_status,form:r.x.form_status,node:r.x.current_node,code:r.x.block_code||r.j.code||r.j.error_code});
-          const sync=(entry,role,action,next,verify=false)=>post(rev+'/workflow/'+(verify?'verify':'sync'),{form_id:entry.formId,token:tokens[role],actor:actor(role),comments:'联调验收 '+action,...(next?{next_step:{assignee_id:next,name:next,roles:actors[next]}}:{})},tokens[role]);
-          async function draft(n){
-           const slot=await post(rev+'/embed-url',{project_id:project,user_id:'SJ',workflow_role:'sj',token:tokens.SJ});
-           const formId=slot.x?.query?.form_id;
-           if(!formId)throw new Error('FORM');
-           const title=report.run+'-'+n;
-           const body={title,modelName:title,description:'三维校审流程自动化验收，独立测试数据',priority:'medium',formId,components:[{id:'24381_145018',name:'BRAN 24381/145018',type:'BRAN',refNo:'24381_145018'}]};
-           const r=await post(taskBase,body,tokens.SJ);
-           const taskId=r.j?.task?.id||r.j?.task?.logical_id;
-           if(!r.ok||!taskId)throw new Error('DRAFT_'+r.http);
-           const e={formId,taskId,title};report.forms.push(e);record();
-           return {...e,body};
-          }
-          async function snap(e){
-           const r=await sync(e,'SJ','query');
-           const w=await get(taskBase+'/'+e.taskId+'/workflow',tokens.SJ);
-           const d=await get(taskBase+'/'+e.taskId,tokens.SJ);
-           const task=d.x.task||d.x;
-           if(!r.ok||!w.ok||!d.ok||r.x.task_id!==e.taskId||!Array.isArray(w.x.history))throw new Error('READBACK');
-           return {node:r.x.current_node,status:r.x.task_status,form:r.x.form_status,task:task.title,count:task.components?.length,attachments:task.attachments?.length??0,events:w.x.history.map(h=>[h.node,h.action,h.operatorId||h.operator_id])}
-          }
-          function denied(r){return [400,401,403,404,409,422].includes(r.http)||r.j.success===false||r.x?.passed===false||[400,401,403,404,409,422].includes(r.j?.code)}
-          async function unchanged(e,id,name,act){
-           const before=await snap(e);const r=await act();const after=await snap(e);
-           const same=JSON.stringify(before)===JSON.stringify(after);
-           check(id,name,same&&denied(r),{...summary(r),same});
-           if(!same)throw new Error('SIDE_EFFECT_'+id)
-          }
-          function fileBody(e,name,bytes,type,extra={}){
-           const data=new FormData();data.set('taskId',e.taskId);data.set('formId',e.formId);data.set('fileType','markup');
-           for(const [k,v] of Object.entries(extra))data.set(k,v)
-           data.set('file',new Blob([bytes],{type}),name);return data;
-          }
-          const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
-          const blobPath=rev+'/attachments';
-          async function attempt(name,fn){try{await fn()}catch(e){report.checks.push({id:name,name:'测试前置或回读中断',verdict:'INCONCLUSIVE',detail:String(e.message).split('?')[0].slice(0,86)});record()}}
-          if(!root.endsWith(':31684')||project!=='AvevaMarineSample')throw Error('not isolated');
-          const h=await get('/api/v1/health');
-          if(!h.x?.build_id?.includes('4a53638b1'))throw Error('wrong build');
-          for(const id of Object.keys(actors)){
-           const m=await post('/api/auth/token',{project_id:project,user_id:id,user_name:id,role:actors[id]});
-           if(!m.x.token)throw Error('login');
-           tokens[id]=m.x.token;
-           const v=await post('/api/auth/verify',{token:tokens[id]});
-           check('G-'+id,'测试身份 '+id+' 签发和校验',v.ok&&v.x?.valid!==false&&JSON.stringify(v.x).includes(id),{http:v.http,keys:Object.keys(v.x).filter(x=>!x.includes('token'))});
-          }
-          await attempt('access',async()=>{
-           const e=await draft('权限');
-           await unchanged(e,'G5','匿名保存应拒绝且草稿不变',()=>post(taskBase,{...e.body,title:'不应落库'}));
-           await unchanged(e,'G6','错误身份的校对人不能改设计草稿',()=>post(taskBase,{...e.body,title:'非设计测试修改'},tokens.JH));
-           await unchanged(e,'G7','校对人不能替设计发起送审',()=>sync(e,'JH','active','JH',true));
-           await unchanged(e,'G8','不能从编制直接进入批准',()=>sync(e,'SJ','active','PZ',true));
-           const before=await snap(e);const r=await sync(e,'SJ','active','JH',true);const after=await snap(e);
-           check('G9','送审预验证不改变任务和历史',r.x.passed===true&&JSON.stringify(before)===JSON.stringify(after),summary(r))
-           const sent=await sync(e,'SJ','active','JH');const cur=await snap(e);
-           check('G10','送审后只产生一次编制提交',sent.ok&&cur.node==='jd'&&cur.events.length===1,cur);
-           await unchanged(e,'G11','未轮到的审核人不能代校对流转',()=>sync(e,'SH','agree','SH',true));
-           await unchanged(e,'G12','已送审的单禁止设计覆盖',()=>post(taskBase,{...e.body,title:'被拦截的测试改名'},tokens.SJ));
-           const idem=await sync(e,'SJ','active','JH');const afterDup=await snap(e);
-           check('G13','重复送审不重复增加历史',JSON.stringify(cur)===JSON.stringify(afterDup),{...summary(idem),after:afterDup});
-          });
-          await attempt('terminal',async()=>{
-           const e=await draft('终态');
-           for(const [u,a,n] of [['SJ','active','JH'],['JH','agree','SH'],['SH','agree','PZ'],['PZ','agree']]){
-            const r=await sync(e,u,a,n,true);if(!r.x.passed)throw Error('PRECHECK_'+u);
-            const s=await sync(e,u,a,n);if(!s.ok)throw Error('SYNC_'+u);
-           }
-           const end=await snap(e);
-           check('T1','终态单据和任务一致且历史有四步',end.status==='approved'&&end.form==='approved'&&end.events.length===4,end);
-           await unchanged(e,'T2','已批准单不可重新编辑',()=>post(taskBase,{...e.body,title:'批准后覆盖反例'},tokens.SJ));
-           const dup=await sync(e,'PZ','agree');const after=await snap(e);
-           check('T3','重复批准不产生另一条批准记录',JSON.stringify(after)===JSON.stringify(end),{...summary(dup),after});
-           await unchanged(e,'T4','已批准后不能驳回',()=>sync(e,'PZ','return','SJ',true));
-          });
-          await attempt('stop',async()=>{
-           const e=await draft('终止');
-           await sync(e,'SJ','active','JH');
-           const stop=await sync(e,'JH','stop');const t=await snap(e);
-           check('T5','终止任务后查询终态及操作历史',stop.ok&&['stopped','cancelled','terminated','canceled'].includes(t.status)&&t.events.length>=2,{...summary(stop),after:t});
-           if(['stopped','cancelled','terminated','canceled'].includes(t.status))await unchanged(e,'T6','终止后不再允许继续送审',()=>sync(e,'SJ','active','JH',true));
-          });
-          await attempt('files',async()=>{
-           const e=await draft('附件验证');
-           for(const [id,name,bytes,type] of [['U1','empty.png',Buffer.alloc(0),'image/png'],['U2','bad.png',Buffer.from('review test'), 'image/png'],['U3','unknown.xyz',Buffer.from('review test'),'text/plain']]){
-            const r=await post(blobPath,fileBody(e,name,bytes,type),tokens.SJ);check(id,'拒绝无效测试附件 '+name,denied(r),{http:r.http,accepted:r.ok});
-           }
-           const r=await post(blobPath,fileBody(e,'check.png',png,'image/png'),tokens.SJ);
-           const a=r.j?.attachment||r.x?.attachment;const out={http:r.http,accepted:r.ok,code:r.j?.code||r.j?.error_code};
-           if(a?.url?.startsWith('/files/review_attachments/')){
-            const d=await fetch(root+a.url,{redirect:'error'});const raw=Buffer.from(await d.arrayBuffer());out.same=d.ok&&raw.equals(png);
-           }
-           check('U4','已存在任务追加有效 PNG 并逐字节回读',r.ok&&out.same===true,out);
-           const n=await snap(e);check('U5','附件回读与任务投影一致',r.ok?n.attachments===1:null,n);
-          });
-          report.finished=new Date().toISOString();report.summary=Object.fromEntries(['VERIFIED','NOT VERIFIED','INCONCLUSIVE'].map(v=>[v,report.checks.filter(x=>x.verdict===v).length]));record();
-          END_FILE
-      - name: httpcases
+      - name: measure
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >httpcases.sh <<'END_FILE'
+          cat >measure.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
@@ -210,7 +95,7 @@ jobs:
             unset SSHPASS GH_TOKEN GITHUB_TOKEN
             folder="$OUT_DIR"
             export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
-            for caseid in apicheck;do
+            for caseid in annotations cloud contract;do
               export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
               mkdir -p "$OUT_DIR"
               echo "Start $caseid $(date -u +%H%M%S)"
@@ -231,7 +116,7 @@ jobs:
           tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
 
            set +e
-           remote 'bash -s' <httpcases.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <measure.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -275,7 +160,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-httpcases
+          name: sealed-measure
           path: sealed/
           retention-days: 2
           if-no-files-found: error
