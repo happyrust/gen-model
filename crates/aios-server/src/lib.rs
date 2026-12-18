@@ -10,6 +10,9 @@ pub mod db_hex;
 pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
+mod write_batch;
+mod site_access;
+mod room_overview;
 pub mod handlers;
 mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
@@ -645,6 +648,10 @@ async fn serve_with_ready(
     let app = Router::new()
         .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
+        .route("/api/v1/rooms/overview", get(room_overview::get_overview))
+        .route("/api/v1/site-access/check", post(site_access::check))
+        .route("/api/v1/model/write-batch", post(write_batch::models))
+        .route("/api/v1/update/execute-batch", post(write_batch::updates))
         .route("/api/v1/update/preview", post(handlers::update_preview))
         .route("/api/v1/update/execute", post(handlers::update_execute))
         // `/update/pending-units`（含 `/retry`）随 pending 表退了（ADR-072 D5，spec §7 退役格清单）。
@@ -1055,6 +1062,10 @@ async fn serve_with_ready(
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            site_access::guard,
+        ))
         .layer(CompressionLayer::new())
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
