@@ -88,7 +88,7 @@ function autoInitProblem(cfg: ApiData): string {
 }
 
 const EMPTY_FORM: SiteFormValues = {
-  targetHost: '', targetToken: '', e3dRoot: '', name: '', dir: '', code: '', version: 'e3d31', mdb: '', loopback: 'true',
+  targetHost: '', targetToken: '', e3dRoot: '', name: '', dir: '', code: '', version: 'e3d31', mdb: '', loopback: 'false',
   dbHost: '', dbUser: '', dbPass: '', portDb: '', portBe: '', portRs: '', portFe: '', roomEnabled: true, doneCmd: ''
 };
 
@@ -323,7 +323,7 @@ export const useSiteStore = defineStore('site', () => {
     for (const s of ((cfg && cfg.services) || [])) svcs[s.name] = s.port;
     writeForm({ e3dRoot: p.e3d_root || '', name: p.name || '', dir: p.dir || '', code: p.code || '' });
     setVersion(p.e3d_version, 'e3d31');
-    writeForm({ mdb: p.mdb || 'ALL', loopback: String(view.guided || !!cfg?.listen?.loopback_only) });
+    writeForm({ mdb: p.mdb || 'ALL', loopback: String(!view.guided && !!cfg?.listen?.loopback_only) });
     const db = (cfg && cfg.database) || {};
     const defIp = defIpFor(getSiteTarget().base);
     writeForm({ dbHost: view.guided ? defIp : db.host || defIp, dbUser: db.user || '', dbPass: '' });
@@ -343,7 +343,7 @@ export const useSiteStore = defineStore('site', () => {
     const d = dIn || {};
     writeForm({ e3dRoot: '', name: '', dir: '', code: '', dbHost: '', dbUser: '' });
     setVersion(d.e3d_version, 'e3d31');
-    writeForm({ mdb: d.mdb || 'ALL', loopback: String(view.guided || !!d.loopback_only) });
+    writeForm({ mdb: d.mdb || 'ALL', loopback: String(!view.guided && !!d.loopback_only) });
     const defIp = defIpFor(getSiteTarget().base);
     writeForm({ dbHost: view.guided || defIp !== '127.0.0.1' ? defIp : '', dbPass: '' });
     view.placeholders = { dbHost: `留空默认本机 IP（如 ${defIp}）`, dbUser: '留空用发布包里的默认', dbPass: '留空用发布包里的默认' };
@@ -533,7 +533,7 @@ export const useSiteStore = defineStore('site', () => {
   function applySitePreset(mode: 'local' | 'net'): void {
     const defIp = defIpFor(getSiteTarget().base);
     if (mode === 'local') {
-      writeForm({ loopback: view.guided ? 'true' : 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
+      writeForm({ loopback: 'false', dbHost: defIp, portDb: 8009, portBe: 8022, portRs: 9098, portFe: 3100 });
     } else {
       writeForm({ loopback: 'false' });
       if (!readForm().dbHost.trim()) writeForm({ dbHost: defIp });
@@ -812,7 +812,7 @@ export const useSiteStore = defineStore('site', () => {
           (fresh ? '新建站点  ' : '首次配置  ') + proj.name + '（工程代号 ' + proj.code + '）',
           '工程目录  ' + proj.e3d_root + ' / ' + (proj.dir || proj.name),
           'MDB  ' + proj.mdb + '  ·  ' + proj.e3d_version,
-          '访问范围  ' + (svcs.loopback_only ? '仅本机' : '全部网卡，请核对访问权限'),
+          '访问范围  ' + (svcs.loopback_only ? '仅本机' : '本机和外网（全部网卡），请核对防火墙与访问授权'),
           '服务端口  数据库 ' + svcs.database + '  ·  后端 ' + svcs.backend + '  ·  rs-server ' + svcs.rs_server + '  ·  前端 ' + svcs.frontend,
           '已启用房间计算。初始化完成后，到监控部署面板看房间、选库和打开模型。'
         ].join('\n');

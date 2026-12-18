@@ -4,7 +4,7 @@ setlocal
 set "ROOT=%~dp0"
 if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 set "PS_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0stack-dashboard.ps1" -Root "%ROOT%" -LocalDefault
+"%PS_EXE%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0stack-dashboard.ps1" -Root "%ROOT%"
 set "DASH_RC=%ERRORLEVEL%"
 echo.
 if not "%DASH_RC%"=="0" (
