@@ -87,7 +87,7 @@ jobs:
           }catch(e){out.error=e.name}
           fs.writeFileSync(folder+'/after.json',JSON.stringify(out,null,2));
           END_FILE
-          cp case-read.mjs "$RUNNER_TEMP/run/"
+          cd "$RUNNER_TEMP/run"
           cd "$RUNNER_TEMP/run"
           python3 - <<'PP'
           from pathlib import Path
@@ -95,12 +95,12 @@ jobs:
           s=p.read_text().replace("return { status: resp.status, body: json };","console.log('STEPHTTP',method,path.split('?')[0].replace(/task-[0-9a-f-]{8,}/g,'taskID'),resp.status,String(json.error_code||json.code||''),String(json.error_message||json.message||'').slice(0,180)); return { status: resp.status, body: json };")
           p.write_text(s)
           PP
-      - name: acceptfix
+      - name: proxyui
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >acceptfix.sh <<'END_FILE'
+          cat >proxyui.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
@@ -186,7 +186,7 @@ jobs:
           tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
 
            set +e
-           remote 'bash -s' <acceptfix.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <proxyui.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -230,7 +230,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-acceptfix
+          name: sealed-proxyui
           path: sealed/
           retention-days: 2
           if-no-files-found: error
