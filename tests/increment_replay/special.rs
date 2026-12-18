@@ -12,6 +12,11 @@ fn snapshot(
     service.wait_startup_settled(Duration::from_secs(600), label);
     service.wait_rooms_settled(Duration::from_secs(600), label);
     let row = service.dbnum_row(8000).expect("missing 8000");
+    fs::write(
+        dir.join(format!("{label}-status.json")),
+        serde_json::to_vec(&row).unwrap(),
+    )
+    .unwrap();
     assert_eq!(row["model_verdict"], "in_sync", "{row}");
     for key in ["model_chasing_roots", "model_dead_roots"] {
         assert_eq!(row[key], 0, "{label} {key}");
@@ -31,20 +36,33 @@ fn snapshot(
             "duplicate {name}"
         );
     }
+    fs::write(
+        dir.join(format!("{label}.json")),
+        serde_json::to_vec(&records).unwrap(),
+    )
+    .unwrap();
     let mut meshes = BTreeSet::new();
     for items in records.values() {
         for item in items {
-            if let Some(key) = item["geo_hash"]
-                .as_str()
-                .filter(|k| k.starts_with("e3d_baked_v2_"))
-            {
-                meshes.insert(key.to_owned());
+            let instances = item["insts"].as_array().expect("geometry instance list");
+            for inst in instances {
+                if let Some(key) = inst["geo_hash"].as_str().filter(|k| !k.is_empty()) {
+                    meshes.insert(key.to_owned());
+                }
             }
         }
     }
+    assert!(
+        meshes.iter().any(|key| key.starts_with("e3d_baked_v2_")),
+        "no baked geometry checked"
+    );
     for key in &meshes {
-        assert!(key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+        assert!(!key.contains(['/', '\\']) && key != "..");
         let path = dir.join("assets/meshes").join(format!("{key}.mesh"));
+        assert!(
+            path.is_file() && path.metadata().unwrap().len() > 0,
+            "missing {key} in {label}"
+        );
         aios_database::model::mesh_store::verify_content_addressed_mesh(&path, key).unwrap();
     }
     eprintln!(
@@ -55,11 +73,6 @@ fn snapshot(
         meshes.len()
     );
     let tables = service.room_tables();
-    fs::write(
-        dir.join(format!("{label}.json")),
-        serde_json::to_vec(&records).unwrap(),
-    )
-    .unwrap();
     (records, tables)
 }
 
