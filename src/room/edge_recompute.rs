@@ -24,6 +24,9 @@ use crate::model::memory_store::{ModelMemoryStore, ProjectionScope, packed_refno
 /// [`current_for_calculation`]: crate::room::resident::current_for_calculation
 pub fn frozen_room_calculator()
 -> anyhow::Result<Option<crate::room::model::MemoryRoomCalculator>> {
+    if super::pending::unverified() {
+        return Ok(None);
+    }
     frozen_room_calculator_with(crate::options::room_membership())
 }
 
@@ -388,7 +391,11 @@ pub fn required_room_generation() -> anyhow::Result<Option<String>> {
 pub async fn refresh_room_reference_before_task(
     dbnum: u32,
 ) -> crate::room::resident::RoomReferenceRefresh {
-    let refresh = crate::room::resident::refresh_before_task().await;
+    refresh_reference_at(dbnum,0).await
+}
+
+pub(crate) async fn refresh_reference_at(dbnum:u32,target:i32) -> crate::room::resident::RoomReferenceRefresh {
+    let refresh = super::pending::refresh(dbnum,target).await;
     if let Some(line) = refresh.log_line() {
         println!("dbnum={dbnum} {line}");
     }

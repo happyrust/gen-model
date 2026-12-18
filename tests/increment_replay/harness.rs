@@ -691,6 +691,88 @@ impl Service {
         }
     }
 
+    pub fn hold_room_reference(&mut self, dbnum: u32) {
+        let prior = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert!(
+            !prior["memberships"]
+                .as_array()
+                .expect("初始房间归属")
+                .is_empty(),
+            "{prior}"
+        );
+        self.extra_env
+            .insert("AIOS_TEST_ROOM_REFERENCE_HOLD".into(), dbnum.to_string());
+        self.restart("注入房间参照不可用");
+        self.wait_startup_settled(Duration::from_secs(600), "房间故障待命");
+    }
+
+    pub fn recover_room_reference(&mut self, dbnum: u32, end: u32) {
+        let task = self
+            .latest_terminal_task_for_intent(dbnum, end, Some("apply_window"))
+            .expect("增量几何任务");
+        assert_eq!(task["state"], "partial");
+        assert_eq!(task["result"]["geometry_completed"], true);
+        assert_eq!(task["result"]["room_pending"], true);
+        assert!(self.batch_failure(dbnum).is_none());
+        let status = self.dbnum_row(dbnum).unwrap();
+        assert_eq!(status["room_alignment"]["current"], false);
+        assert_eq!(status["model_sesno"], end);
+        assert_eq!(status["applied_sesno"], end);
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], false, "{answer}");
+        assert_eq!(answer["settled_reason"], "room_reference_pending");
+        for route in [
+            "pbs/roots",
+            "pbs/children?parent=pbs%3A0",
+            "pbs/ancestors?refno=24384_24776",
+            "pbs/refnos?node=pbs%3A0",
+            "pbs/rebuild",
+        ] {
+            let response = self.runtime.block_on(async {
+                let url = format!("{}/{route}", self.base);
+                let request = if route == "pbs/rebuild" {
+                    self.client.post(url)
+                } else {
+                    self.client.get(url)
+                };
+                let reply = request
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .unwrap();
+                (
+                    reply.status().as_u16(),
+                    reply.json::<Value>().await.unwrap(),
+                )
+            });
+            assert_eq!(response.0, 503, "{route}: {response:?}");
+            assert_eq!(
+                response.1["code"], "room_reference_pending",
+                "{route}: {response:?}"
+            );
+        }
+        assert_eq!(answer["memberships"], serde_json::json!([]));
+        assert_eq!(
+            self.get("health").unwrap()["room_build"]["pending"]["count"],
+            1
+        );
+        self.stop("房间欠账已持久化");
+        let rows = self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["target"], end);
+        self.extra_env.remove("AIOS_TEST_ROOM_REFERENCE_HOLD");
+        self.start_again("无需再次保存，恢复房间参照");
+        self.wait_rooms_settled(Duration::from_secs(600), "补算房间");
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], true, "{answer}");
+        assert!(!answer["memberships"].as_array().unwrap().is_empty());
+        assert!(
+            self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"))
+                .is_empty()
+        );
+        eprintln!("  [房间恢复] target={end} geometry_completed=true 旧值不可见，重启后已补齐");
+    }
+
     pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
         self.mark_log();
         let before = self.task_ids(dbnum);
@@ -1757,7 +1839,8 @@ impl Service {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let unfinished = self.unfinished_tasks();
-            if owed == Some(0) && !sweeping && unfinished == Some(0) {
+            let pending = health.pointer("/room_build/pending/count").and_then(Value::as_u64);
+            if owed == Some(0) && pending==Some(0) && !sweeping && unfinished == Some(0) {
                 let since = *settled_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STABLE_FOR {
                     eprintln!(

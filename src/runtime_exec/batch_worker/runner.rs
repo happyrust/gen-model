@@ -843,7 +843,22 @@ pub(crate) async fn run_one_batch(
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
+    // Record geometry success before downgrading the user-visible receipt.
+    // Room debt is retried by the room sweeper, never by the model failure ledger.
+    let geometry_completed = state == TaskState::Succeeded && result.model_phase != ModelPhase::Skipped
+        && result.remainder_task_id.is_none() && job.db_type.eq_ignore_ascii_case("DESI");
+    let pending = job.db_type.eq_ignore_ascii_case("DESI")
+        .then(||crate::room::pending::reason(job.dbnum)).flatten();
+    let state = if geometry_completed && pending.is_some() {
+        result.status = ManualUpdateStatus::Partial;
+        TaskState::Partial
+    } else {state};
     let mut result_json = serde_json::to_value(&result).unwrap_or_default();
+    result_json["geometry_completed"] = geometry_completed.into();
+    result_json["room_pending"] = pending.is_some().into();
+    if let Some(reason) = pending {
+        result_json["room_pending_reason"] = reason.into();
+    }
     if let (Some(end), Some(next)) = (result.source_handoff, &result.remainder_task_id) {
         result_json["status"] = "yielded".into();
         result_json["yield_reason"] = "source_advanced".into();
@@ -917,7 +932,10 @@ pub(crate) async fn run_one_batch(
         );
     }
     // 紧跟完成行：人在控制台上找的锚点是「执行完毕 … 状态=failed」，原因就该
-    if matches!(state, TaskState::Failed | TaskState::Partial) {
+    if geometry_completed && state==TaskState::Partial {
+        println!("[增量] dbnum={} task={task_id} 几何完成，等待房间补算",job.dbnum);
+        crate::room::recompute::trigger_immediate_debt_sweep();
+    } else if matches!(state, TaskState::Failed | TaskState::Partial) {
         let batch = result.batch.as_ref();
         for line in render_failure_reason_lines(
             job.dbnum,

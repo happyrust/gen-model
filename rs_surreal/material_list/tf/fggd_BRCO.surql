@@ -2,6 +2,7 @@
 //BRCO
 remove function fn::fggd_BRCO;
 DEFINE FUNCTION fn::fggd_BRCO($pes: array<record>) {
+    fn::require_room_reference();
    return select
       fn::pe_to_refno(id) as id, // 参考号
       string::concat(fn::shape_name(id)?:'', "连接管") as desc,

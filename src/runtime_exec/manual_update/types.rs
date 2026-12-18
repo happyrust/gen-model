@@ -209,6 +209,8 @@ pub struct DbnumStatus {
     /// 整格缺失 = 非 DESI 行，或读不到水位行。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub room_alignment: Option<RoomAlignmentColumns>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub room_pending_reason: Option<String>,
 }
 
 /// `/dbnums` 每行 `room_alignment` 格的形状（spec §4.7；ADR-073 D14）。

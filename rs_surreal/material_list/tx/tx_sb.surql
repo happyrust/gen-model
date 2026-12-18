@@ -2,6 +2,7 @@
 
 remove function fn::tx_sb;
 define function fn::tx_sb($pes: array<record>) {
+    fn::require_room_reference();
     return select 
         fn::pe_to_refno(refno) as id,
         fn::default_name(owner) as equi_name, // 设备位号

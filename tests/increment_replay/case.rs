@@ -207,6 +207,8 @@ pub struct Step {
     pub expect_deferred_model: Option<u32>,
     #[serde(default)]
     pub interrupt_model_rebuild: bool,
+    #[serde(default)]
+    pub recover_room_reference: bool,
     /// 要求数据和文件到达目标会话，模型仍停在这个 sesno。
     #[serde(default)]
     pub expect_model_sesno_stay: Option<u32>,

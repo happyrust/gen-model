@@ -26,6 +26,13 @@ pub(crate) async fn commit_task_end_on(
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
     let token = active_source_token(end);
+    crate::room::pending::ensure_recorded(db,end.dbnum).await?;
+    let mut guarded;
+    let end = if crate::room::pending::pending(end.dbnum) && end.model.is_some() {
+        guarded = end.clone();
+        guarded.model.as_mut().unwrap().room_generation = RoomGenerationStamp::Cleared;
+        &guarded
+    } else { end };
     let receipt = aios_increment::task_end::commit_task_end_on(
         db,
         end,

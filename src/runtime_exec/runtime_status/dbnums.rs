@@ -350,6 +350,16 @@ pub async fn collect_bootstrap_dbnums(
             )),
         }
     }
+    if !data_face.is_read_through() {
+        for row in &mut dbnums {
+            let Some(n)=row["dbnum"].as_u64().and_then(|n|u32::try_from(n).ok()) else {continue};
+            if let Some(reason)=crate::room::pending::reason(n) {
+                row["room_pending_reason"]=reason.into();
+                row["room_alignment"]=json!({"current":false,"generation":null,
+                    "resident_generation":crate::room::resident::resident_room_generation()});
+            }
+        }
+    }
     if data_face.is_read_through() {
         annotate_exclusion(&mut dbnums, |_, _| None);
     } else {

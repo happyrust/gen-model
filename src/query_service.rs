@@ -714,6 +714,16 @@ impl QueryService {
             )
             .map_err(|error| room_source_error(error, &refno))?
             .map(|root| crate::model_domain::generation_root::refno_to_e3d(root.root));
+        let pending_reply = || json!({
+            "refno": refno.to_string(), "memberships": [],
+            "room_membership": true, "calculation_status": "not_computed",
+            "room_pending": true, "settled": false, "settled_reason": "room_reference_pending",
+            "published_version": null, "stale": true, "publication_status": "updating",
+        });
+        let visibility = crate::room::pending::visibility(dbnum);
+        if !visibility.current() {
+            return Ok(pending_reply());
+        }
         let edges = read_room_memberships(&SUL_DB, &refno.to_string())
             .await
             .map_err(|error| QueryError::new("DATABASE_ERROR", error.to_string()))?;
@@ -750,6 +760,9 @@ impl QueryService {
             library_room_generation.as_deref(),
             Some(room_bootstrap_status),
         );
+        if !visibility.current() {
+            return Ok(pending_reply());
+        }
         Ok(json!({
             "refno": refno.to_string(),
             "memberships": memberships,

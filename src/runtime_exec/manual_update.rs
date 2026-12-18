@@ -1203,6 +1203,7 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1237,6 +1238,7 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1308,8 +1310,10 @@ impl<'a> ManualUpdateService<'a> {
                 .get(&row.dbnum)
                 .cloned()
                 .unwrap_or_default();
+            row.room_pending_reason = crate::room::pending::reason(row.dbnum);
             row.room_alignment = Some(RoomAlignmentColumns {
-                current: crate::query_service::library_room_alignment_is_current(
+                current: !crate::room::pending::pending(row.dbnum)
+                    && crate::query_service::library_room_alignment_is_current(
                     generation.as_deref(),
                 ),
                 generation,

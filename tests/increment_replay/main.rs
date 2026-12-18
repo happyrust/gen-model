@@ -134,6 +134,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
             problems.push("init 没有更早的记录可用于 records_equal_to_step 或 records_translation".into());
         }
         for (present, name) in [
+            (init.recover_room_reference, "recover_room_reference"),
             (init.merge_rebuild.is_some(), "merge_rebuild"),
             (init.expect_startup_model_base.is_some(), "expect_startup_model_base"),
             (init.restart_model_stage.is_some(), "restart_model_stage"),
@@ -149,6 +150,10 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
     }
     for (index, step) in case.steps.iter().enumerate() {
         let label = format!("用例 {} 步 → {}", case.name, step.to);
+        if (step.recover_room_reference && (step.hold_primary || step.no_wait || step.push_while_down
+                || step.race.is_some() || step.merge_rebuild.is_some() || step.expect_model_sesno_stay.is_some())) {
+            problems.push(format!("{label}: 重启或房间补偿步骤组合冲突"));
+        }
         if let Some(floor) = step.seed_model_sesno_while_down
             && (!step.hold_primary || step.fail_roots.is_empty() || step.push_while_down
                 || step.clear_fail_injection || floor > step.to)
@@ -682,6 +687,10 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
             assert_eq!(service.post("queue/resume", serde_json::json!({}))["paused"], false);
             service.assert_recovered_rebuild(&task, step.to, step.expect_rebuild_roots.unwrap());
         }
+        if step.recover_room_reference {
+            service.wait_startup_settled(Duration::from_secs(600), "参照故障前");
+            service.hold_room_reference(case.dbnum);
+        }
         if step.interrupt_model_rebuild {
             service.wait_startup_settled(Duration::from_secs(600), "模型中断前");
             service.interrupt_model_write(case.dbnum, step.to);
@@ -997,6 +1006,9 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
             compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &step.records_translation, &what);
         }
         assert_step(&mut service, case, step, &what);
+        if step.recover_room_reference {
+            service.recover_room_reference(case.dbnum,step.to);
+        }
         if let Some(before) = &before_rollback {
             service.assert_single_rollback(case.dbnum, step.to, before);
         }
@@ -1155,7 +1167,41 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     service.wait_rooms_settled(Duration::from_secs(300), &what);
     let fresh = service.room_tables();
     let fresh_log = service.stdout_path.clone();
+    let prior = service.get("health").unwrap()["room_build"]["reinit"]["started_at"].clone();
+    let receipt = service.post("rooms/rebuild", serde_json::json!({}));
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    let started = std::time::Instant::now();
+    loop {
+        service.assert_alive(&what);
+        let health=service.get("health").unwrap_or(Value::Null);
+        let reinit=&health["room_build"]["reinit"];
+        if reinit["started_at"].is_string() && reinit["started_at"]!=prior && reinit["finished_at"].is_string() {
+            assert_eq!(reinit["state"],"succeeded","{reinit}");
+            assert_eq!(reinit["clear_committed"],true,"{reinit}");
+            break;
+        }
+        assert!(started.elapsed()<Duration::from_secs(600),"未等到重新初始化回执 {reinit}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    service.wait_rooms_settled(Duration::from_secs(300), &what);
+    let rebuilt = service.room_tables();
     drop(service);
+    for table in ["room_relate","room_panel_relate","room_panel_anchor"] {
+        let ids=|rows:&RoomTables|rows[table].iter().map(|x|x.identity.clone()).collect::<BTreeSet<_>>();
+        let a=ids(&check.tables);
+        let b=ids(&rebuilt);
+        eprintln!("  [{what}] {table} 增量={} 重建={} 仅增量={} 仅重建={}",
+            check.tables[table].len(),rebuilt[table].len(),a.difference(&b).count(),b.difference(&a).count());
+    }
+    if check.to == 1941 {
+        let member_edges = |tables: &RoomTables| tables["room_relate"].iter()
+            .filter(|row| row.identity.contains("24384_103789")).count();
+        let counts = [member_edges(&check.tables), member_edges(&fresh), member_edges(&rebuilt)];
+        eprintln!("  [{what}] 24384/103789 增量、全新初始化、重新生成房间的边数 {counts:?}");
+        assert!(counts[0] >= 6 && counts.iter().all(|&n| n == counts[0]), "{counts:?}");
+    }
+    let differences=room_tables_differ(&check.tables,&rebuilt,ROOM_TABLE_TOLERANCE);
+    assert!(differences.is_empty(),"[{what}] 增量与房间重建不一致 {differences:?}");
 
     let problems = room_tables_differ(&check.tables, &fresh, ROOM_TABLE_TOLERANCE);
     assert!(
@@ -1323,6 +1369,7 @@ replay_cases! {
     replay_ams8000_model_stage_restart => "ams8000-model-stage-restart.json",
     replay_ams8000_rollback_recovered_merged_rebuild => "ams8000-rollback-recovered-merged-rebuild.json",
     replay_ams8000_room_model_disabled_restart => "ams8000-room-model-disabled-restart.json",
+    replay_ams8000_room_pending_restart => "ams8000-room-pending-restart.json",
     replay_ams8000_interrupted_model_write => "ams8000-interrupted-model-write.json",
     replay_ams8000_interrupted_write => "ams8000-interrupted-write.json",
     replay_ams8000_merged_rebuild => "ams8000-merged-rebuild.json",

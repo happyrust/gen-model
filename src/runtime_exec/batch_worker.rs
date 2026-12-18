@@ -305,7 +305,8 @@ pub(crate) async fn execute_frozen_batch(
             .and_then(|batch| batch.end_sesno_time.clone());
         // 整库房间重算（`RoomOnly`，d-819 / ADR-073 D13）：本窗碰了房间定义族 / 开工前对齐换了房间代号
         // → 用本库全部根的现有几何重写两张房间边。放在刷盘之后：本批根的模型行与边已在库里，此刻本库
-        let room_recompute = result.room_recompute.clone();
+        let room_recompute = result.room_recompute.clone()
+            .filter(|_| !crate::room::pending::pending(job.dbnum));
         // 定向那一路复用本任务开工冻的那台计算器（H1，2026-09-19）；整库那一路照旧收尾新冻。
         let task_rooms = result.room_calculator.clone();
         let room_verdict = match room_recompute {
@@ -354,7 +355,14 @@ pub(crate) async fn execute_frozen_batch(
     if result.units.iter().any(|unit| unit.rooms_before.is_some()) {
         registry.set_stage(&job.task_id, "rooms_after");
     }
-    snapshot_rooms_after(env, &mut result.units).await;
+    if crate::room::pending::pending(job.dbnum) {
+        for unit in &mut result.units {
+            unit.rooms_before = None;
+            unit.rooms_after = None;
+        }
+    } else {
+        snapshot_rooms_after(env, &mut result.units).await;
+    }
 
     // 设备派生量（`cal_equi` 的 world transform、`nearest_relate` 的最近楼板）跟房间「后」同一个理由放在
     // 栅栏之后：子件 aabb 随模型行由 write-behind 刷盘，`run_unit_worklist` 收尾那一刻库上还是旧值。按全部
@@ -1511,7 +1519,7 @@ pub(crate) async fn execute_model_only_body(
     // 模型半边：启动追平（`model_sesno → 文件最新`）与 `model/rebuild` 都走这里，停机期间新增 / 搬走的
     // 同一条纪律；回执留着，换了房间代号是整库房间重算（`RoomOnly`，D13）的第二条触发。
     let room_reference =
-        crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
+        crate::room::edge_recompute::refresh_reference_at(job.dbnum,cand.file_latest_sesno).await;
     // 一任务一台（B/T1）：对齐之后紧接着冻这一任务的房间计算器，批量重生成与逐根重试都用它；冻不出
     // 时单元工作单入口按 D2 把每根记失败。flush 侧 `frozen_room_calculator()` 只剩「没带边的根」的兜底。
     let rooms = crate::room::edge_recompute::TaskRoomCalculator::freeze();
@@ -2247,7 +2255,7 @@ pub(crate) async fn execute_frozen_batch_body(
     // ADR-073 D12/D13：对齐、冻结、采集一起过门，跳过时仍按原顺序报告任务阶段。
     registry.set_stage(&job.task_id, "room_reference");
     let (room_reference, rooms, admission) = run_room_half(defer_model_phase, &job.db_type, async {
-        let refresh = crate::room::edge_recompute::refresh_room_reference_before_task(job.dbnum).await;
+        let refresh = crate::room::edge_recompute::refresh_reference_at(job.dbnum,cand.file_latest_sesno).await;
         registry.set_stage(&job.task_id, "room_calculator");
         let rooms = TaskRoomCalculator::freeze();
         registry.set_stage(&job.task_id, "room_alignment");
@@ -3180,7 +3188,8 @@ pub(crate) async fn run_unit_worklist(
     let snapshot_started = Instant::now();
     // 门（空表 / 根数上限 / 房间归属开关 / 读透形态）是 `unit_room_snapshot::gate_skips` 的判据，
     // 与「后」快照同一套；走 `_on` 版不再经过包装层，判定由这里显式调。
-    let snapshot_gated = crate::model_domain::unit_room_snapshot::gate_skips(
+    let snapshot_gated = crate::room::pending::any_pending()
+        || crate::model_domain::unit_room_snapshot::gate_skips(
         &snapshot_roots,
         crate::options::room_membership(),
         env.data_face,

@@ -865,7 +865,7 @@ fn the_room_only_recompute_is_wired_after_the_durable_barrier_and_before_task_en
         ("ModelOnly 执行体", function_body(worker, "async fn execute_model_only_body(")),
     ] {
         let refresh = body
-            .find("refresh_room_reference_before_task(job.dbnum)")
+            .find("refresh_reference_at(job.dbnum,")
             .unwrap_or_else(|| panic!("{label}: 开工前对齐"));
         let frozen = body
             .find("TaskRoomCalculator::freeze()")

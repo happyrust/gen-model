@@ -1,6 +1,7 @@
 //STIFF
 remove function fn::fggd_STIF;
 DEFINE FUNCTION fn::fggd_STIF($pes: array<record>) {
+    fn::require_room_reference();
     return select
     fn::pe_to_refno(id) as id, // 参考号
     string::concat(fn::shape_name(id)?:'', "加强筋") as desc, // 描述

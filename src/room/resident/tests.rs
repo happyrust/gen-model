@@ -891,7 +891,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     ] {
         let body = function_body(worker, start);
         let refresh = body
-            .find("refresh_room_reference_before_task(job.dbnum)")
+            .find("refresh_reference_at(job.dbnum,")
             .unwrap_or_else(|| panic!("{label}的模型半边开工前必须对齐常驻房间模型: {body}"));
         let side_actions = body
             .find("run_model_side_actions(env, mgr, &side_actions)")
@@ -1067,6 +1067,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         for call in [
             "refresh_before_task()",
             "refresh_room_reference_before_task(",
+            "refresh_reference_at(",
         ] {
             for (at, _) in production.match_indices(call) {
                 let line_start = production[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -1092,6 +1093,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         sites,
         [
             "room/edge_recompute.rs::refresh_room_reference_before_task",
+            "room/pending.rs::refresh",
             "runtime_exec/batch_worker.rs::execute_frozen_batch_body",
             "runtime_exec/batch_worker.rs::execute_model_only_body",
             "runtime_exec/dbnum_initialize.rs::model_half_inner",
@@ -1150,7 +1152,7 @@ fn a_failed_rebuild_backs_off_under_the_same_composite_and_rearms_when_the_files
         retry_in_ms: 50_000,
     };
     let line = deferred.log_line().expect("退避要在任务日志里说一句");
-    assert!(line.contains("连续失败 2 次") && line.contains("50000ms") && line.contains("blocked"), "{line}");
+    assert!(line.contains("连续失败 2 次") && line.contains("50000ms") && line.contains("房间归属待核对") && !line.contains("继续算"), "{line}");
 }
 
 #[test]

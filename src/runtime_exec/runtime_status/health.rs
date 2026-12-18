@@ -724,6 +724,7 @@ async fn collect_after_probe(
         &mut degraded,
     );
     let room_build = json!({
+        "pending": crate::room::pending::health(),
         "resident": crate::room::resident::resident_health(|dbnum| {
             increment.watch_admits(dbnum)
         }),

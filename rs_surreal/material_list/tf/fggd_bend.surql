@@ -1,5 +1,6 @@
 remove function fn::fggd_bend;
 define function fn::fggd_bend($pes:array<record>) {
+    fn::require_room_reference();
     return select
         fn::pe_to_refno(id) as id, // 参考号
         (fn::fggd_bran_code(id)?:[])[0]?:'' as bran_seg_code, // 管段编号

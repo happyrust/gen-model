@@ -430,7 +430,7 @@ fn only_a_task_that_speaks_for_the_whole_library_stamps_the_durable_room_generat
         "整库重算的结论带着重算那台计算器的代号"
     );
     let model_only = source.split_once("async fn execute_model_only_body(").expect("ModelOnly 执行体").1;
-    let refresh = model_only.find("refresh_room_reference_before_task(job.dbnum)").expect("开工前对齐");
+    let refresh = model_only.find("refresh_reference_at(job.dbnum,").expect("开工前对齐");
     let recorded = model_only.find("let room_generation_at_start =").expect("对齐之后记一次代号");
     assert!(refresh < recorded && recorded < model_only.find("run_unit_worklist(").unwrap(), "开工代号在对齐之后、生成之前记下");
     assert!(source.contains("result.room_generation_at_start.as_deref()"), "收尾从回执里取开工代号来比");

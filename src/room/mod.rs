@@ -1,6 +1,7 @@
 //! 房间计算、规则与准入闸的统一深模块。
 
 pub mod gate;
+pub mod pending;
 pub mod lifecycle;
 pub mod rules;
 pub mod edge_recompute;
