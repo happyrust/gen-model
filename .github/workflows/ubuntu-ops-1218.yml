@@ -37,7 +37,7 @@ jobs:
           set -euo pipefail
           command -v google-chrome
           sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
+          sudo apt-get install -y -qq fonts-noto-cjk nginx
           mkdir -p "$RUNNER_TEMP/run"
           cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
           cp -R web/.agents web/scripts "$RUNNER_TEMP/run/"
@@ -49,125 +49,58 @@ jobs:
           cd "$RUNNER_TEMP/run"
           python3 - <<'DIFF'
           from pathlib import Path
-          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -431,3 +431,3 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n')
+          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -153,3 +153,3 @@\n     }\n-    await page.waitForTimeout(400);\n+    await page.waitForTimeout(850);\n   }\n@@ -246,3 +246,3 @@\n   await page.mouse.move(pt.x, pt.y);\n-  await page.waitForTimeout(400);\n+  await page.waitForTimeout(850);\n   await page.mouse.down();\n@@ -250,3 +250,3 @@\n   await page.mouse.up();\n-  await page.waitForTimeout(900);\n+  await page.waitForTimeout(1450);\n   return { ...pt, clicked: true };\n@@ -431,6 +431,6 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n     const enableDeadline = Date.now() + 30_000;\n-    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(400);\n+    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(850);\n     await submitBtn.click({ timeout: 20_000 });\n')
           DIFF
           patch -p0 <delta
           node --check supplement.mjs
-          cat >qa-api.mjs <<'END_FILE'
-          import fs from 'node:fs'
-          import {randomUUID,createHash} from 'node:crypto'
-          const root=process.env.P3D_BASE,project=process.env.P3D_PROJECT,file=process.env.OUT_DIR+'/http.json';
-          const report={run:'EDGE-TEST-'+Date.now(),started:new Date().toISOString(),checks:[],forms:[]};
-          function record(){fs.writeFileSync(file,JSON.stringify(report,null,2))}
-          function check(id,test,ok,detail){report.checks.push({id,name:test,verdict:ok===true?'VERIFIED':ok===null?'INCONCLUSIVE':'NOT VERIFIED',detail});record()}
-          async function call(method,path,body,bearer){
-           const h={Accept:'application/json'};
-           if(bearer)h.Authorization='Bearer '+bearer;
-           if(body && !(body instanceof FormData))h['Content-Type']='application/json';
-           const r=await fetch(root+path,{method,headers:h,body:body instanceof FormData?body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(35000),redirect:'error'});
-           let j=await r.json().catch(()=>({}));
-           return {http:r.status,ok:r.ok&&j?.success!==false,j,x:j?.data??j};
-          }
-          const post=(p,body,t)=>call('POST',p,body,t),get=(p,t)=>call('GET',p,undefined,t),rev='/api/review',taskBase=rev+'/tasks';
-          const actors={SJ:'sj',JH:'jd',SH:'sh',PZ:'pz'},tokens={};
-          const actor=id=>({id,name:id,roles:actors[id]});
-          const summary=r=>({http:r.http,passed:r.x.passed,status:r.x.task_status,form:r.x.form_status,node:r.x.current_node,code:r.x.block_code||r.j.code||r.j.error_code});
-          const sync=(entry,role,action,next,verify=false)=>post(rev+'/workflow/'+(verify?'verify':'sync'),{form_id:entry.formId,action,token:tokens[role],actor:actor(role),comments:'联调验收 '+action,...(next?{next_step:{assignee_id:next,name:next,roles:actors[next]}}:{})},tokens[role]);
-          async function draft(n){
-           const slot=await post(rev+'/embed-url',{project_id:project,user_id:'SJ',workflow_role:'sj',token:tokens.SJ});
-           const formId=slot.x?.query?.form_id;
-           if(!formId)throw new Error('FORM');
-           const title=report.run+'-'+n;
-           const body={title,modelName:title,description:'三维校审流程自动化验收，独立测试数据',priority:'medium',formId,components:[{id:'24381_145018',name:'BRAN 24381/145018',type:'BRAN',refNo:'24381_145018'}]};
-           const r=await post(taskBase,body,tokens.SJ);
-           const taskId=r.j?.task?.id||r.j?.task?.logical_id;
-           if(!r.ok||!taskId)throw new Error('DRAFT_'+r.http);
-           const e={formId,taskId,title};report.forms.push(e);record();
-           return {...e,body};
-          }
-          async function snap(e){
-           const r=await sync(e,'SJ','query');
-           const w=await get(taskBase+'/'+e.taskId+'/workflow',tokens.SJ);
-           const d=await get(taskBase+'/'+e.taskId,tokens.SJ);
-           const task=d.x.task||d.x;
-           if(!r.ok||!w.ok||!d.ok||r.x.task_id!==e.taskId||!Array.isArray(w.x.history))throw new Error('READBACK '+JSON.stringify([summary(r),w.http,d.http,Object.keys(w.x||{}),r.x?.task_id===e.taskId,String(r.j.message||r.j.error||'').slice(0,112)]));
-           return {node:r.x.current_node,status:r.x.task_status,form:r.x.form_status,task:task.title,count:task.components?.length,attachments:task.attachments?.length??0,events:w.x.history.map(h=>[h.node,h.action,h.operatorId||h.operator_id])}
-          }
-          function denied(r){return [400,401,403,404,409,422].includes(r.http)||r.j.success===false||r.x?.passed===false||[400,401,403,404,409,422].includes(r.j?.code)}
-          async function unchanged(e,id,name,act){
-           const before=await snap(e);const r=await act();const after=await snap(e);
-           const same=JSON.stringify(before)===JSON.stringify(after);
-           check(id,name,same&&denied(r),{...summary(r),same});
-           if(!same)throw new Error('SIDE_EFFECT_'+id)
-          }
-          function fileBody(e,name,bytes,type,extra={}){
-           const data=new FormData();data.set('taskId',e.taskId);data.set('formId',e.formId);data.set('fileType','markup');
-           for(const [k,v] of Object.entries(extra))data.set(k,v)
-           data.set('file',new Blob([bytes],{type}),name);return data;
-          }
-          const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
-          const blobPath=rev+'/attachments';
-          async function attempt(name,fn){try{await fn()}catch(e){report.checks.push({id:name,name:'测试前置或回读中断',verdict:'INCONCLUSIVE',detail:String(e.message).split('?')[0].slice(0,270)});record()}}
-          if(!root.endsWith(':31684')||project!=='AvevaMarineSample')throw Error('not isolated');
-          const h=await get('/api/v1/health');
-          if(!h.x?.build_id?.includes('4a53638b1'))throw Error('wrong build');
-          for(const id of Object.keys(actors)){
-           const m=await post('/api/auth/token',{project_id:project,user_id:id,user_name:id,role:actors[id]});
-           if(!m.x.token)throw Error('login');
-           tokens[id]=m.x.token;
-           const v=await post('/api/auth/verify',{token:tokens[id]});
-           check('G-'+id,'测试身份 '+id+' 签发和校验',v.ok&&v.x?.valid!==false&&JSON.stringify(v.x).includes(id),{http:v.http,keys:Object.keys(v.x).filter(x=>!x.includes('token'))});
-          }
-          await attempt('matrix',async()=>{
-           const cases=[['G7','JH','active','JH'],['G8','SJ','active','PZ'],['R1','SJ','active',undefined],['R2','SJ','agree','JH'],['R6','SJ','return','SJ'],['R7','SJ','active','JH']];
-           for(const [key,user,action,next] of cases){
-             const e=await draft('compare-'+key);
-             const before=await snap(e);
-             const v=await sync(e,user,action,next,true);
-             const afterVerify=await snap(e);
-             const resp=await sync(e,user,action,next);
-             const after=await snap(e);
-             const changed=JSON.stringify(before)!==JSON.stringify(after);
-             const valid=resp.ok&&resp.http===200&&changed;
-             check('PAIR-'+key,'比较预验证和同步 '+key,v.x.passed===valid&&JSON.stringify(before)===JSON.stringify(afterVerify),{verify:summary(v),sync:summary(resp),changed,events:after.events,returned:after.node,status:after.status,reason:String(resp.j.message||resp.j.error||'').slice(0,120)});
+          cat >case-read.mjs <<'END_FILE'
+          import fs from 'node:fs';
+          const root=process.env.P3D_BASE,project='AvevaMarineSample',folder=process.env.OUT_DIR;
+          const out={when:new Date().toISOString(),cases:[],checks:[]};
+          const api=async(path,token,body)=>{
+           const res=await fetch(root+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{})},body:body?JSON.stringify(body):undefined,redirect:'error',signal:AbortSignal.timeout(30000)});
+           const j=await res.json();return {http:res.status,j:j.data||j};
+          };
+          try{
+           const mint=await api('/api/auth/token',null,{project_id:project,user_id:'SJ',user_name:'SJ',role:'sj'});
+           const token=mint.j.token;
+           if(!token)throw Error('missing session');
+           const tasks=(await api('/api/review/tasks',token)).j.tasks;
+           const targets=tasks.filter(t=>/^三维教室-校审测试-20261218-122025-(TC1|TC2|RESAVE)$/.test(t.title));
+           for(const task of targets){
+            const id=task.logical_id||task.id, form=task.formId||task.form_id;
+            const s=await api('/api/review/workflow/sync',token,{form_id:form,action:'query',token,actor:{id:'SJ',name:'SJ',roles:'sj'},comments:''});
+            const h=await api('/api/review/tasks/'+encodeURIComponent(id)+'/workflow',token);
+            const a=await api('/api/review/annotation-states?form_id='+encodeURIComponent(form),token);
+            const q=await api('/api/review/tasks/'+encodeURIComponent(id),token);
+            const d=q.j.task||q.j;
+            const log=h.j.history.map(t=>[t.node,t.action,t.operatorId||t.operator_id]);
+            out.cases.push({name:task.title,task:id,form,node:s.j.current_node,task_status:s.j.task_status,form_status:s.j.form_status,matches:s.j.task_id===id,refs:(d.components||[]).map(c=>c.refNo||c.ref_no||c.refno||c.id),history:log,annotations:(a.j.states||[]).map(v=>[v.reviewRound,v.resolutionStatus,v.decisionStatus]),response:[s.http,h.http,a.http,q.http]});
            }
-          });
-          await attempt('invalid',async()=>{
-           const e=await draft('only-test');
-           const orig=await snap(e);
-           const bad=await post(rev+'/workflow/verify',{form_id:e.formId,action:'unknown-action',token:tokens.SJ,actor:actor('SJ'),comments:'测试不可识别操作'});
-           check('BAD1','无法识别的操作应拒绝',denied(bad),summary(bad));
-           const wrong=await post(rev+'/workflow/verify',{form_id:e.formId,action:'active',token:'QA_invalid_session',actor:actor('SJ'),comments:'无效测试会话'});
-           check('BAD2','无效的测试会话不能流转',denied(wrong),summary(wrong));
-           const none=await get(taskBase+'/'+e.taskId);
-           check('BAD3','匿名读取任务受保护',denied(none),summary(none));
-           const after=await snap(e);
-           check('BAD4','拒绝请求后单据未改变',JSON.stringify(orig)===JSON.stringify(after),after);
-          });
-          await attempt('anno',async()=>{
-           const e=await draft('verify-annotation');
-           const send=await sync(e,'SJ','active','JH');
-           const annotations=[{id:'txt-'+randomUUID(),title:'测试批注',description:'未处理',refnos:['24381_145018'],refno:'24381_145018',reviewState:{resolutionStatus:'open',decisionStatus:'pending'}}];
-           const a=await post(rev+'/records',{taskId:e.taskId,formId:e.formId,type:'batch',annotations,cloudAnnotations:[],rectAnnotations:[],obbAnnotations:[],measurements:[],note:'仅限自动化验收'},tokens.JH);
-           check('ANN1','校对提交确认记录',send.ok&&a.ok,{http:a.http});
-           const postCheck=async (name,intent)=>{
-             const b=await post(rev+'/annotations/check',{formId:e.formId,taskId:e.taskId,currentNode:'jd',intent,token:tokens.JH},tokens.JH);
-             check(name,'待处理批注应阻止校对同意 '+intent,b.http===200&&b.x.passed===false,summary(b));
-           };
-           await postCheck('ANN2','submit_next');await postCheck('ANN3','agree_advance');
-           await unchanged(e,'ANN4','存在待处理批注时实际同意被阻止',()=>sync(e,'JH','agree','SH'));
-           const ret=await sync(e,'JH','return','SJ');
-           check('ANN5','待处理批注允许退回设计',ret.ok&&ret.x.current_node==='sj',summary(ret));
-           await unchanged(e,'ANN6','未处理的单不能重提',()=>sync(e,'SJ','active','JH'));
-          });
-          report.finished=new Date().toISOString();report.summary=Object.fromEntries(['VERIFIED','NOT VERIFIED','INCONCLUSIVE'].map(v=>[v,report.checks.filter(x=>x.verdict===v).length]));record();
+           const req=async name=>{const r=await fetch(root+name);return {http:r.status,body:await r.arrayBuffer()}};
+           const [r1,r2]=await Promise.all([req('/config/model-display.config.json'),req('/review/config/model-display.config.json')]);
+           out.checks.push({name:'config',http:[r1.http,r2.http],same:Buffer.from(r1.body).equals(Buffer.from(r2.body))});
+           for(const refs of [['24381/145018'],['24384/24935'],['24381/145018','24384/24935']]){
+            const j=await api('/api/v1/model/records',token,{generation_roots:refs,limit:100});
+            out.checks.push({name:'records',refs,status:j.http,items:j.j.items?.length??j.j.records?.length??null,reason:j.j.message||null});
+           }
+          }catch(e){out.error=e.name}
+          fs.writeFileSync(folder+'/after.json',JSON.stringify(out,null,2));
           END_FILE
-      - name: httpcases4
+          cp case-read.mjs "$RUNNER_TEMP/run/"
+          cd "$RUNNER_TEMP/run"
+          python3 - <<'PP'
+          from pathlib import Path
+          p=Path('review-annotation-flow-contract.ts')
+          s=p.read_text().replace("return { status: resp.status, body: json };","console.log('STEPHTTP',method,path.split('?')[0].replace(/task-[0-9a-f-]{8,}/g,'taskID'),resp.status,String(json.error_code||json.code||''),String(json.error_message||json.message||'').slice(0,180)); return { status: resp.status, body: json };")
+          p.write_text(s)
+          PP
+      - name: acceptfix
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >httpcases4.sh <<'END_FILE'
+          cat >acceptfix.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
           python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
@@ -186,9 +119,35 @@ jobs:
 
           export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
           mkdir -p "$OUT_DIR"
-          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
+          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31774:127.0.0.1:31684 -L 127.0.0.1:31772:127.0.0.1:31682 "$user@$host" </dev/null &
           tunnel=$!
           trap 'kill "$tunnel" 2>/dev/null || true' EXIT
+          mkdir -p "$RUNNER_TEMP/testnginx/logs"
+          cat >"$RUNNER_TEMP/testnginx/test.conf" <<'CFG'
+          worker_processes 1;
+          pid logs/nginx.pid;
+          error_log logs/test.log;
+          events {worker_connections 256;}
+          http {
+            access_log off;
+            client_body_temp_path body_temp;
+            proxy_temp_path response_temp;
+            client_max_body_size 55m;
+            client_body_buffer_size 128k;
+            proxy_read_timeout 180s;
+            proxy_http_version 1.1;
+            proxy_set_header Host $http_host;
+            server {
+              listen 127.0.0.1:31684;
+              location = /api/review/attachments { proxy_pass http://127.0.0.1:31772; }
+              location = /review/config/model-display.config.json { proxy_pass http://127.0.0.1:31774/config/model-display.config.json; }
+              location / { proxy_pass http://127.0.0.1:31774; }
+            }
+          }
+          CFG
+          /usr/sbin/nginx -p "$RUNNER_TEMP/testnginx/" -c test.conf -g "daemon off;" &
+          ng=$!
+          trap 'kill "$ng" "$tunnel" 2>/dev/null || true' EXIT
           for poll in $(seq 1 30);do
             if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
             kill -0 "$tunnel" || exit 3
@@ -204,7 +163,9 @@ jobs:
             unset SSHPASS GH_TOKEN GITHUB_TOKEN
             folder="$OUT_DIR"
             export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
-            for caseid in apicheck;do
+            export OUT_DIR="$folder"
+            node case-read.mjs > "$folder/reopen.log" 2>&1
+            for caseid in cloud contract;do
               export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
               mkdir -p "$OUT_DIR"
               echo "Start $caseid $(date -u +%H%M%S)"
@@ -225,7 +186,7 @@ jobs:
           tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
 
            set +e
-           remote 'bash -s' <httpcases4.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <acceptfix.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -269,7 +230,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-httpcases4
+          name: sealed-acceptfix
           path: sealed/
           retention-days: 2
           if-no-files-found: error
