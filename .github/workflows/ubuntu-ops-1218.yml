@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,44 +20,25 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: full
+      - name: Prepare isolated browser
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install --disable-pip-version-check -q playwright==1.56.0
+          command -v google-chrome
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+      - name: ui
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >full.sh <<'END_FILE'
+          cat >ui.sh <<'END_FILE'
           set -euo pipefail
-          umask 077
           cd /opt/plant-monitor-20261218-4a53638b1
-          test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
           python3 stage/baseline.py check
-          for step in $(seq 1 115);do
-           test -e evidence/design-exit && break
-           if (( step % 4 == 1 )); then python3 stage/sample.py;fi
-           systemctl is-active --quiet plant-1218-initialize.service || { if test -f evidence/design-exit;then break;fi; echo 'Job inactive';exit 1; }
-           sleep 16
-          done
-          cat evidence/design-phase
-          for f in evidence/init-*.log;do tail -8 "$f";done
-          test "$(cat evidence/design-exit)" = 0
-          cd inst
-          ./stack.sh doctor >../evidence/doctor.txt 2>&1 || { tail -16 ../evidence/doctor.txt; exit 2; }
-          ./stack.sh smoke | tee ../evidence/smoke-final.txt
-          ./stack.sh status -Json | bin/jq '{name,services:[.services[]|{name,state,pid,version,port}],rooms,storage_version}' >../evidence/status-final.json
-          cd ..
-          python3 stage/verify.py full
-          python3 - <<'PY'
-          import json,datetime,pathlib
-          p=pathlib.Path('evidence')
-          rows=[json.loads(l) for l in (p/'memory.jsonl').read_text().splitlines() if l.strip().endswith('}')]
-          assert rows
-          m={'start':rows[0]['time'],'last':rows[-1]['time'],'samples':len(rows),'min_available_mib':min(j['available_mib'] for j in rows),'peak_rss_mib':max(sum(g['rss'] for g in j['cgroups'].values()) for j in rows),'oom_kills':max(sum(g.get('oom_kill',0) for g in j['cgroups'].values()) for j in rows)}
-          print(m)
-          assert m['oom_kills']==0
-          (p/'metrics.json').write_text(json.dumps(m,indent=2))
-          PY
-          python3 stage/baseline.py check
-          touch evidence/complete
+          python3 stage/sample.py
+          if test -f evidence/design-exit;then cat evidence/design-exit;fi
           END_FILE
           set -euo pipefail
           umask 077
@@ -69,137 +50,91 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
-          cat >verify.py <<'END_FILE'
-          from sample import *
-          def check(b,n):
-           if not b:raise AssertionError(n)
-          def select(d,*keys):return {k:d[k] for k in keys if k in d}
-          def verify(full):
-           run={}
-           run['time']=now()
-           run['mode']='models' if full else 'startup'
-           manifest=json.loads((root/'release.json').read_text())
-           meta={c['id']:c for c in manifest['components']}
-           reqports={'database':31681,'backend':31682,'rs_server':31683,'frontend':31684}
-           ports=list(reqports.values())+[agent]
-           ping=request(agent,'/v1/ping')
-           check(ping['agent_version']==meta['deploy-agent']['version']=='0.2.6','agent mismatch')
-           run['ping']=ping
-           for ep in ['/v1/info','/v1/status']:
-            try:request(agent,ep)
-            except urllib.error.HTTPError as ex:
-             run[ep+'_anonymous']=ex.code
-             check(ex.code in (401,403), 'unexpected auth status')
-            else:raise AssertionError('anonymous access '+ep)
-           check(stat.S_IMODE(os.stat(root/'run/gui/agent.token').st_mode)==0o600,'token permissions')
-           check(stat.S_IMODE(os.stat(root/'stack.toml').st_mode)==0o600,'stack permissions')
-           login=request(agent,'/v1/info',True)
-           run['agent']=select(login,'agent_version','agent_started_at','name','stack_version','mock','backend','schema')
-           check(login['mock'] is False and Path(login['root']).resolve()==root and login['listen'].endswith(':31685'),'wrong agent')
-           check(login['agent_version']==ping['agent_version'],'different agents')
-           status=request(agent,'/v1/status',True)
-           check(status['project']['name']=='AvevaMarineSample','project')
-           run['project']=select(status['project'],'name','code','mdb','e3d_version')
-           run['services']=[]
-           for svc in status['services']:
-            run['services'].append(select(svc,'name','port','state','pid','enabled','ours','version','cpu_pct','mem_gb'))
-            check(svc['enabled'] and svc['state']=='ok' and svc['port']==reqports[svc['name']] and svc['pid']>0 and svc['ours'],'bad service '+str(run['services'][-1]))
-            check(Path('/proc',str(svc['pid']),'exe').resolve().is_relative_to(root),'foreign program')
-           check(len(status['services'])==len(reqports),'service count')
-           check(status['stack']['config_valid'] is not False and not status['stack']['first_run'],'stack config')
-           check(status['stack']['name']=='plant-monitor-1218-ams','stack identity '+status['stack']['name'])
-           run['ports']={}
-           for port in ports:
-            rows=subprocess.check_output(['ss','-Hlnt','sport = :'+str(port)],text=True).splitlines()
-            check(len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(port),'scope '+str(port))
-            run['ports'][port]='loopback'
-           html=request(agent,'/',raw=True)
-           check(b'0.3.16' in html and len(html)>50000,'embedded dashboard')
-           run['html']=dict(bytes=len(html),version='0.3.16',sha256=hashlib.sha256(html).hexdigest())
-           check(len(request(31681,'/version',raw=True))>2,'surreal')
-           check(b'2.1.4' in request(31681,'/version',raw=True),'surreal version')
-           check(b'id="app"' in request(31684,'/',raw=True),'nginx index')
-           check(len(request(31682,'/',raw=True))>100,'plant-ui index')
-           health=request(31682,'/api/v1/health')
-           proxy=request(31684,'/api/v1/health')
-           check(health['status']==proxy['status']=='ok','backend unhealthy')
-           check(health['build_id']==proxy['build_id']==meta['backend']['build_id'],'backend provenance '+str(health['build_id']))
-           check(health['sul_db']['connected'] is True,'sul_db connected')
-           check(not health.get('blocking_conditions') and not health.get('degraded_sections'),'degradation')
-           run['health']=select(health,'build_id','version','status','blocking_conditions','degraded_sections','init_state','ready')
-           run['health']['initialization']=select((health.get('initialization') or {}),'status','model_ready','phase')
-           run['health']['proxy_matches']=True
-           run['health']['database_connected']=True
-           check(tomllib.load((root/'work/backend/DbOption.toml').open('rb'))['store_mode']=='rocksdb','persistence')
-           run['health']['store_mode']='rocksdb'
-           for p in (31682,31684):
-            check(request(p,'/api/review/health',raw=True),'review health')
-           rs=request(31683,'/api/metadata/meta')
-           check(rs['database']['address'].rstrip('/').endswith(':31681'),'metadata target')
-           check(rs['project']['name']=='AvevaMarineSample','metadata project')
-           check(request(31683,'/api/metadata/codebook',raw=True),'codebook')
-           run['metadata']=dict(version=rs['version'],project=rs['project']['name'],database_port=31681,codebook_http=200)
-           check(str(rs['version']) in ('0.2','0.2.4') and hashlib.file_digest(open(root/'bin/rs-server','rb'),'sha256').hexdigest()==meta['rs-server']['sha256'],'metadata binary version')
-           run['metadata']['binary_version']=meta['rs-server']['version']
-           v=request(31684,'/version.json')
-           check(v['version']==meta['plant3d-web']['version'] and v['commit']==meta['plant3d-web']['commit'],'www release')
-           run['frontend']=v
-           run['endpoints']=['database/version','plant3d-web','plant-ui','/api/v1/health','proxy/api/v1/health','/api/review/health','proxy/api/review/health','/api/metadata/meta','/api/metadata/codebook','/v1/ping','/v1/info','/v1/status','/v1/rooms','/v1/dbnums']
-           e=health['essential_data']
-           run['essential']=select(e,'verdict','total','reached','failed','behind')
-           check(e['verdict']=='ready' and e['total']==e['reached'] and e['total']>0 and not e.get('failed'),'essential')
-           be=status['backend']
-           check(be['status']=='ok' and be['storage_caught_up'] and be['essential_verdict']=='ready','snapshot status')
-           rooms=request(agent,'/v1/rooms?fresh=1',True,timeout=50)
-           check(rooms['state']=='ok' and rooms['generation']==be['room_generation'],'room generation')
-           check(be['room_status']=='ready' and be['room_rooms']==len(rooms['rooms']) and len(rooms['rooms'])>0,'room totals')
-           r=health['room_build']['resident']
-           run['rooms']=select(r,'status','rooms','panels_ready','registered_panels','panels_with_geometry','missing_panels','unusable_panels','mesh_warm_failed','owed_dbnums')
-           run['rooms'].update(agent_count=len(rooms['rooms']),generation_match=True,counts=rooms.get('counts'),panel_missing=sum(len(room.get('missing_panel_refnos') or []) for room in rooms['rooms']),members=sum(room.get('member_count') or 0 for room in rooms['rooms']))
-           check(not run['rooms']['panel_missing'] and not rooms.get('owed_dbnums'),'missing panel or room debt')
-           check(r['status']=='ready' and not any(r.get(k) for k in ('missing_panels','unusable_panels','mesh_warm_failed')),'geometry failure')
-           db=request(agent,'/v1/dbnums',True)
-           check(db.get('dbnums') and db.get('at'),'monitor dbnums')
-           run['monitor_dbnums']=len(db['dbnums'])
-           run['snapshot_refresh']=[status['seq']]
-           seq=status['seq']
-           for i in range(3):
-            try:
-             update=request(agent,'/v1/status?since='+str(seq),True,timeout=32)
-             check(update['instance']==status['instance'] and update['seq']>seq,'stale agent')
-             seq=update['seq']
-             run['snapshot_refresh'].append(seq)
-             if len(run['snapshot_refresh'])==3:break
-            except urllib.error.HTTPError as ex:
-             if ex.code!=304:raise
-           check(seq>status['seq'],'status unchanged')
-           run['summary']=snap(True)
-           check('http_error' not in run['summary'],'fresh snapshot')
-           if full:
-            marks=run['summary']['watermarks']
-            check({int(m['dbnum']) for m in marks}=={7997,8000},'expected design databases')
-            for m in marks:
-             check(m.get('initialized') and m['model_verdict']=='in_sync' and m['file_latest_sesno']==m['applied_sesno']==m['model_sesno'] and not m['model_dead_roots'] and not m['model_chasing_roots'],'watermark '+str(m))
-            check(run['rooms']['members']>0,'membership')
-           check(not any(g['oom_kill'] for g in run['summary']['cgroups'].values()),'memory kill')
-           print(json.dumps(run,ensure_ascii=False,indent=2))
-           (out/('verified-'+run['mode']+'.json')).write_text(json.dumps(run,ensure_ascii=False,indent=2))
-          if __name__=='__main__':
-           verify('full' in sys.argv)
+          cat >walk.py <<'END_FILE'
+          import sys,time,os,hashlib,json,re,subprocess
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          base='http://127.0.0.1:31685'
+          out=Path(os.environ['RUNNER_TEMP'])
+          token=sys.stdin.read().strip()
+          assert re.fullmatch('[a-zA-Z0-9_-]{40,64}',token)
+          summary={}
+          with sync_playwright() as p:
+           browser=p.chromium.launch(executable_path=os.environ['CHROME_PATH'],headless=True,args=['--disable-dev-shm-usage','--no-first-run','--no-sandbox'])
+           ctx=browser.new_context(viewport={'width':1580,'height':1070},locale="zh-CN",timezone_id="Asia/Shanghai",service_workers="block")
+           ctx.route('**/*',lambda route:route.continue_() if route.request.url.startswith(base+'/') or route.request.url.startswith('data:') else route.abort())
+           page=ctx.new_page()
+           errors=[]
+           status=[]
+           def record(res):
+            if '/v1/status' in res.url and res.status==200:status.append(time.monotonic())
+           page.on('response',record)
+           page.on('pageerror',lambda err:errors.append(type(err).__name__))
+           page.set_default_timeout(38000)
+           try:
+            ctx.add_cookies([])
+            ctx.add_init_script(script="if (location.origin==="+json.dumps(base)+") localStorage.setItem('aios_agent_token',"+json.dumps(token)+");")
+            assert page.goto(base+'/',wait_until='domcontentloaded').status==200
+            page.wait_for_function("""()=>{let t=document.querySelector('#services-tbody');return t&&t.querySelectorAll('tr').length>=4&&document.querySelector('#kpi-svc-val').innerText.includes('4')}""",timeout=55000)
+            summary['initial']=page.locator('#conn-text').first.inner_text()
+            summary['kpi']=page.locator('#kpi-svc-val').inner_text()
+            summary['services']=page.locator('#services-tbody').inner_text()[:940]
+            assert token not in page.url and token not in page.locator('body').inner_text()
+            reply=ctx.request.get(base+'/v1/status',headers={'Authorization':'Bearer '+token}).json()
+            assert all(s['state']=='ok' for s in reply['services'])
+            assert sorted(s['port'] for s in reply['services'])==list(range(31681,31685))
+            summary['ports']=[s['port'] for s in reply['services']]
+            summary['version']=reply['agent_version']
+            for i in range(60):
+             page.wait_for_timeout(700)
+             if len(status)>=3 and page.locator('#conn-text').first.inner_text()!=summary['initial']:break
+            summary['updates']=len(status)
+            summary['updated']=page.locator('#conn-text').first.inner_text()
+            summary['title']=page.title()
+            summary['errors']=errors
+            page.screenshot(path=str(out/'dashboard.png'))
+            print('BROWSER',json.dumps(summary,ensure_ascii=False))
+            assert not errors and summary['kpi'].strip().startswith('4')
+            assert len(status)>=2
+            assert '0.2.14' in summary['services']
+            page.reload(wait_until='domcontentloaded')
+            page.wait_for_function("()=>document.querySelector('#kpi-svc-val')?.innerText?.includes('4') && document.querySelector('#services-tbody')?.innerText?.includes('0.2.14')")
+            summary['reload']=True
+            (out/'ui.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2))
+           except Exception as e:
+            print('UI failure',type(e).__name__)
+            body=page.locator('body').inner_text()
+            if token not in body:
+             print('ui excerpt',body[:1300])
+             page.screenshot(path=str(out/'dashboard.png'))
+            raise RuntimeError('UI test failed') from None
+           finally:
+            ctx.close()
+            browser.close()
           END_FILE
 
-          tar -cf - verify.py | remote 'umask 077; cd /opt/plant-monitor-20261218-4a53638b1/stage && tar -xf -'
+          export CHROME_PATH=$(command -v google-chrome)
+          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31685:127.0.0.1:31685 "$user@$host" </dev/null &
+          tunnel=$!
+          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
+          for poll in $(seq 1 50);do
+            if curl -fsS --max-time 4 "http://127.0.0.1:31685/v1/ping" 2>/dev/null | jq -e '.agent_version=="0.2.6"' >/dev/null;then break;fi
+            kill -0 "$tunnel" || exit 3
+            sleep 1
+          done
+          curl -fsS --max-time 8 http://127.0.0.1:31685/v1/ping
+          set +e
+          remote 'cat /opt/plant-monitor-20261218-4a53638b1/inst/run/gui/agent.token' | env -u SSHPASS "$RUNNER_TEMP/browser/bin/python" walk.py
+          ui=$?
+          set -e
+          echo "ui_exit=$ui"
 
            set +e
-           remote 'bash -s' <full.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <ui.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
-
-          if [ "$result" = 0 ]; then
-           mkdir -p evidence
-           remote 'cd /opt/plant-monitor-20261218-4a53638b1/evidence && tar -cf - verified-models.json doctor.txt smoke-final.txt status-final.json metrics.json' | tar -xf - -C evidence
-          fi
+          test "$ui" = 0
            exit "$result"
       - name: Seal evidence
         if: always()
@@ -236,11 +171,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" $(find evidence -type f 2>/dev/null || true)
+          python3 seal.py "$RUNNER_TEMP/checked.txt" $(find "$RUNNER_TEMP" -maxdepth 1 -type f \( -name dashboard.png -o -name ui.json \))
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-full
+          name: sealed-ui
           path: sealed/
           retention-days: 2
           if-no-files-found: error
