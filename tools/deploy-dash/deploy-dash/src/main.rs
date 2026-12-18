@@ -70,7 +70,7 @@ const USAGE: &str = "用法：
   deploy-dash.exe --agent --root <根> [--listen 127.0.0.1:8600] [--mock] [--no-auth] [--takeover <旧PID>] [--quiet-if-running]
   deploy-dash.exe --agent show-token|rotate-token|share-link --root <根> [--listen <局域网IP:端口>] [--no-auth]
   deploy-dash.exe --agent upgrade-key --root <根> [--rotate|--disable|--id]
-  deploy-dash.exe --agent open-firewall|install-autostart|install-boot-start|uninstall-autostart [--root <根>] [--remote-ip <网段>] [--store-password] [--apply|--dry-run]
+  deploy-dash.exe --agent boot-status|open-firewall|install-autostart|install-boot-start|uninstall-autostart [--boot-policy previous|all-enabled] [--root <根>] [--remote-ip <网段>] [--store-password] [--apply|--dry-run]
   deploy-dash.exe import-sites <分享链接或口令> [--store-dir <配置目录>]
   deploy-dash.exe export-sites [--no-token] [--store-dir <配置目录>]
   deploy-dash.exe upgrade --source <目录> (--all | --servers <名字,名字>) [--canary] [--yes] [--json] [--watch]
@@ -122,6 +122,7 @@ struct Args {
     remote_ip: Option<String>,
     /// `install-boot-start` 存账户密码（缺省不存，用 S4U）。
     store_password: bool,
+    boot_policy: Option<String>,
     /// 不经代理、直接管 stack。
     direct: bool,
 }
@@ -208,10 +209,16 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
             "--dry-run" => a.dry_run = true,
             "--apply" => a.apply = true,
             "--remote-ip" => a.remote_ip = Some(next_val("--remote-ip", &mut it)?),
+            "--boot-policy" => {
+                let val = it.next().ok_or("--boot-policy 需要指定 previous 或 all-enabled")?;
+                if !matches!(val.as_str(), "previous" | "all-enabled") || a.boot_policy.replace(val.clone()).is_some() {
+                    return Err("--boot-policy 仅可指定一次 previous 或 all-enabled".into());
+                }
+            }
             "--store-password" => a.store_password = true,
             "--direct" => a.direct = true,
             "show-token" | "rotate-token" | "share-link" | "open-firewall" | "install-autostart" | "install-boot-start"
-            | "uninstall-autostart" | "upgrade-key"
+            | "boot-status" | "uninstall-autostart" | "upgrade-key"
                 if a.agent_cmd.is_none() =>
             {
                 a.agent_cmd = Some(arg.clone());
@@ -235,6 +242,9 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
     }
     if a.quiet_if_running && (!a.agent || a.agent_cmd.is_some()) {
         return Err("--quiet-if-running 只给 --agent 守护进程模式使用".into());
+    }
+    if a.boot_policy.is_some() && a.agent_cmd.as_deref() != Some("install-boot-start") {
+        return Err("--boot-policy 只给 install-boot-start 使用".into());
     }
     if a.store_password && a.agent_cmd.as_deref() != Some("install-boot-start") {
         return Err("--store-password 只给 --agent install-boot-start 使用".into());
@@ -446,6 +456,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         eprintln!("--remote-ip 只给 open-firewall");
         return 1;
     }
+    #[cfg(not(windows))]
     if args.agent_cmd.as_deref() == Some("uninstall-autostart") {
         return install::uninstall_autostart(apply);
     }
@@ -484,7 +495,13 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         return 1;
     };
     let root = canonical_root(&root);
-    let mut cfg = match deploy_agent::AgentConfig::load(&root, listen) {
+    let task_cmd = args.agent_cmd.as_deref();
+   if matches!(task_cmd, Some("boot-status" | "uninstall-autostart")) {
+       let Ok(exe) = std::env::current_exe() else {return 1};
+       if task_cmd==Some("boot-status"){return deploy_agent::boot::status(&root,&exe)}
+       return deploy_agent::install::uninstall_for_root(&root,&exe,apply)
+   }
+   let mut cfg = match deploy_agent::AgentConfig::load_mode(&root, listen, !matches!(task_cmd,Some("install-boot-start"|"install-autostart"|"open-firewall"))) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("读不了代理配置：{e:#}");
@@ -542,7 +559,7 @@ fn agent_main(args: &Args, exe_dir: &Path) -> i32 {
         Some("open-firewall") => return install::open_firewall(cfg.listen.port(), &program, &remote, apply),
         Some("install-autostart") => return install::install_autostart(&cfg, &program, listen.is_some(), apply),
         Some("install-boot-start") => {
-            return install::install_boot_start(&cfg, &program, listen.is_some(), args.store_password, apply);
+            return deploy_agent::boot::configure(&cfg, &program, listen.is_some(), args.store_password, apply, args.boot_policy.as_deref().map(deploy_agent::boot::Policy::parse).transpose().unwrap());
         }
         Some(other) => {
             eprintln!("不认识的子命令 {other}");

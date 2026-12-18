@@ -11,6 +11,7 @@ import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 import { useUpgradeStore } from '../../stores/upgradeStore';
 import ServiceRow from './ServiceRow.vue';
+import BootStartPanel from './BootStartPanel.vue';
 
 // 代理答复里的一项：字段按接口约定取，这一层不逐个定类型
 type Data = any;
@@ -73,6 +74,7 @@ const rows = computed<Data[]>(() => {
         <button id="btn-refresh-versions" class="btn-sm ghost icon-only" aria-label="刷新版本信息" :aria-disabled="entry['btn-refresh-versions'].off ? 'true' : undefined" :data-tip="entry['btn-refresh-versions'].tip" @click="upgrade.refreshVersionsAndPeer()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
+    <BootStartPanel />
     <div class="table-scroll">
       <table class="svc-table">
         <thead>

@@ -1007,3 +1007,13 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 | 29 | 没有 | 新增服务守护：快照的 `watchdog`、`GET` / `PUT /v1/watchdog`、`POST /v1/watchdog/resume`（6.13）、能力名 `watchdog.v1`、审计 `watchdog.*`、四个模拟故障 | 服务被外部关掉（记录还在、进程没了）以后不用等人去点（Spec 045）；只加，老客户端不受影响。2026-11-22 成功标准对照后定稿，名字没改 |
 | 30 | 没有 | 新增数据管理：`/v1/db/*`（6.15）、能力名 `db.v1` / `db.write.v1`、错误码 `db_write_disabled`、审计 `db.query` / `db.write`、`agent.toml` 的 `db_write` | 照 Surrealist 浏览站点库里的表、执行 SurrealQL（ADR-109）；只加，老客户端不受影响 |
 | 31 | 没有 | 状态的 `backend` 多 `essential_verdict`、`essential_reason`、`essential_counts`（3.3）；队列行的 `pause_release` 多取值 `startup`；升级后的检查认必备数据的结论 | 后端每次启动都要把必备数据（SYST 等）入库，没入库站点不算起好（ADR-110）；面板要看得见这个结论。只加，老代理、老后端不发，客户端读成空串当「不知道」 |
+
+### Windows 开机恢复扩展 boot_start.v1
+
+本扩展只增加能力，不改变 schema 1。GET /v1/boot-start 返回本机任务及各站点本轮摘要，GET /v1/sites/{name}/boot-start 限制为指定站点。两者即使开启免令牌浏览也要求认证。参数 refresh=1 主动刷新，普通查询最多复用 30 秒的 Windows 快照。无远程注册或卸载入口。
+
+- task 为 Windows 任务检查，含 state、kind、login、boot、uptime、matches、account_ok、enabled、repeat、running、valid、result、trial、shortcut_conflict。只返回判断和类型，不含账户名、命令行或目录。state 可能为 absent、logon、disabled、conflict、mismatch、unknown、configured。configured 仅表示任务定义符合条件。
+- policy 为 previous 或 all-enabled。boot 和 deadline 是本轮系统启动与截止的 Unix 秒，未生成计划时为 null。pending 表示仍有待处理项。issue 为恢复异常，watchdog_save_error 指示日常守护保存异常。
+- sites 每行包含 name 与 items。每项包含 service、phase、attempts、retry_at、job、reason。phase 取 waiting、starting、verifying、healthy、disabled、cancelled、failed、timeout。
+- 原 PUT /v1/watchdog 与 POST /v1/watchdog/resume 持久化失败返回 HTTP 500 和 watchdog_save_failed，审计结果 failed，原设置不变。
+- 详见 ../docs/WINDOWS-BOOT-RECOVERY.zh.md。

@@ -634,7 +634,7 @@ impl Sim {
                 let steps = SvcName::ALL.iter().rev().filter(|s| self.svcs[ix(**s)].pid != 0).map(|&s| Step::Stop(s)).collect();
                 (JobKind::Down, steps, Payload::None)
             }
-            BackendCommand::StartService(svc) => {
+            BackendCommand::StartService(svc) | BackendCommand::RecoverService(svc, _) => {
                 let mut steps: Vec<Step> = dependencies(svc).iter().filter(|d| self.svcs[ix(**d)].state != SvcState::Ok).map(|&d| Step::Start(d)).collect();
                 steps.push(Step::Start(svc));
                 (JobKind::Start(svc), steps, Payload::None)
