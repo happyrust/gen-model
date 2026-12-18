@@ -253,7 +253,19 @@ jobs:
           "$SURREAL_BIN" version
           echo "SURREAL_BIN=${SURREAL_BIN}" >> "$GITHUB_ENV"
 
-      - name: Run stack.sh unit tests (90 assertions)
+      - name: Get isolated Linux stack fixes
+        uses: actions/checkout@v4
+        with:
+          path: delivery
+          sparse-checkout: scripts/stack/linux
+          persist-credentials: false
+      - name: Verify and apply stack fixes after binary builds
+        run: |
+          set -euo pipefail
+          cp delivery/scripts/stack/linux/stack.sh gen-model/scripts/stack/linux/
+          cp delivery/scripts/stack/linux/tests/run.sh gen-model/scripts/stack/linux/tests/
+          sha256sum gen-model/scripts/stack/linux/stack.sh
+      - name: Run all Linux stack assertions
         working-directory: gen-model
         run: |
           set -euo pipefail
@@ -263,9 +275,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          BACKEND_SHORT="$(git -C gen-model rev-parse --short=9 HEAD)"
+          python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+          p=Path("gen-model/scripts/templates/DbOption.factory.toml")
+          s=p.read_text()
+          p.write_text(re.sub(r'(?m)^((?:v_user|v_password|password|user|puhua_database_user|puhua_database_password|arangodb_user|arangodb_password)\s*=).*', r'\1 ""', s))
+          PYTHON
+          BACKEND_SHORT="${SOURCE_REV:0:9}"
           AGENT_VERSION="$(python3 -c 'import tomllib;print(tomllib.load(open("gen-model/tools/deploy-dash/deploy-dash/Cargo.toml", "rb"))["package"]["version"])')"
-          grep -q '0.3.16' gen-model/tools/deploy-dash/deploy-agent/src/dashboard.html
+          grep -qF '0.3.16' gen-model/tools/deploy-dash/deploy-agent/src/dashboard.html
           LABEL_ARG=(--agent-version "$AGENT_VERSION" --label "20261218-$BACKEND_SHORT")
           bash gen-model/scripts/stack/linux/pack-from-ci.sh \
             --surreal "$SURREAL_BIN" \
@@ -274,7 +293,7 @@ jobs:
             --mime /etc/nginx/mime.types \
             --jq /tmp/jq-linux-amd64 \
             --agent "${GITHUB_WORKSPACE}/gen-model/tools/deploy-dash/target/release/deploy-dash-agent" \
-            --dboption gen-model/DbOption.toml \
+            --dboption gen-model/scripts/templates/DbOption.factory.toml \
             --resource-dir gen-model/resource \
             --schema-dir vendor/e3d-io/schema \
             --web-dir plant-ui/web/public \
