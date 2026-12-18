@@ -20,41 +20,52 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: inspect
+      - name: compat
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >inspect.sh <<'END_FILE'
-          set -eu
-          root=/data/plant-stack-dev/r39-20261216
-          cd "$root/inst"
-          echo "--- version & services"
-          jq '{name,components:[.components[]|{id,version,build_id,branch,commit,path}]}' release.json
-          ls -la | awk '{print $NF}'
-          ls -la "$root" | awk '{print $NF}'
-          du -sh bin/* data/ work/ rs-server/ web/ www/ 2>/dev/null || :
+          cat >compat.sh <<'END_FILE'
+          set -eo pipefail
+          base=/data/plant-stack-dev/r39-20261216
+          ls -lah "$base/r40" | awk '{print $5,$NF}' | head -35
+          find "$base/r40" -maxdepth 4 -type f \( -name 'release.json' -o -name '*.tar.gz' -o -name 'rs-server' -o -name 'stack.toml' \) -printf '%s %p\n' | head -25
+          cd "$base/out"
           python3 - <<'PY'
-          import tomllib, pathlib, json
-          d=tomllib.load(open("stack.toml","rb"))
-          for k in ('project','database','backend','rs_server','frontend','listen','init','stack','guard','timeouts'):
-           r=d.get(k,{})
-           print(k,{i:r[i] for i in r if i in ('port','e3d_root','name','code','e3d_version','mdb','enabled','exe','watch_dbnums','loopback_only','dbnums','auto_new','root','protect_ports','init_sec')})
-          print('backend env names',list(d['backend'].get('env',{})))
+          import glob,hashlib,pathlib,json,tarfile,re
+          for dirname in ['.','../r40/out']:
+           for f in glob.glob(dirname+'/*.tar.gz'):
+            print('package',f,hashlib.file_digest(open(f,'rb'),'sha256').hexdigest())
+            with tarfile.open(f,'r:gz') as tar:
+             m=json.load(tar.extractfile(next(t for t in tar if t.name.count('/')==1 and t.name.endswith('/release.json'))))
+             print('versions',[(x['id'],x['version'],x.get('commit','')[:12]) for x in m['components']])
+             rs=[x for x in m['files'] if x['path'].startswith('rs-server/') or x['path']=='bin/rs-server']
+             print('rs',len(rs), [(x['path'],x['sha256']) for x in rs if x['path']=='bin/rs-server'])
+             print('rs_templates',[x['path'] for x in rs if not x['path'].startswith(('rs-server/web/','rs-server/assets/'))][:28])
+             print('sensitive filenames',[x['path'] for x in rs if x['path'].lower().endswith(('.toml','.key','.pem','config.json','.env','.token'))][:14])
+             print('files listed',len(m['files']))
           PY
-          ./stack.sh status -Json | jq 'keys, {services: [.services[]?|{name,port,running,pid,ready}],rooms: .rooms, storage:.storage_version}' | head -85
-          ls -lh bin/rs-server
-          find rs-server/ -maxdepth 2 -type d | head -16
-          ls -l "$root/out" | awk '{print $NF}' | head -10
-          for port in 31681 31682 31683 31684 31685 31781 31782 31783 31784 31785; do echo "$port $(ss -H -lnt "sport = :$port" | wc -l)"; done
-          free -hm
-          ps -eo pid,rss,comm --sort=-rss | head -14
-          systemctl show aios-database.service -p ActiveState -p SubState -p NRestarts -p ExecMainStatus -p ActiveEnterTimestamp -p Result
-          systemctl list-units --no-pager --all | grep -Ei 'r39|3166|ubuntu-stack|plant-stack' | head -12 || :
-          ls -d /data/plant-stack-dev/* | head -28
-          df -h / /data; stat -c '%a %U %n' /data /data/e3d /data/e3d/AvevaMarineSample
-          find /data/e3d/AvevaMarineSample -maxdepth 2 -type f ! -perm -004 | wc -l
-          for path in /api/v1/health /api/review/health;do curl -so /dev/null -w '%{response_code}\n' --max-time 8 "http://127.0.0.1:31662$path" || :;done
+          cd "$base/inst"
+          du -sh /data/plant-stack-dev/e3d/AvevaMarineSample
+          readlink -f /data/plant-stack-dev/e3d/AvevaMarineSample
+          python3 - <<'PY'
+          import tomllib,os,glob,json,urllib.request
+          s=tomllib.load(open('stack.toml','rb'))
+          print('database env',s.get('database',{}).get('env',{}).keys())
+          for v in ('database','backend','rs_server','init','frontend','timeouts'):
+           print(v,list(s.get(v,{})))
+          print('memory',s['database'].get('memory_limit_mb'),{k:v for k,v in s['backend'].get('env',{}).items() if k in ['RAYON_NUM_THREADS','MALLOC_ARENA_MAX','AIOS_MEMORY_BUDGET_MB','AIOS_MEMORY_ENFORCE','AIOS_MODEL_READ_CONNECTIONS']})
+          print('config_set',list(s['backend'].get('config_set',{}).keys()))
+          for k in ('ubuntu-verified','ubuntu-geometry','ubuntu-metrics','port-plan'):
+           try:
+            r=json.load(open('../'+k+'.json')); print(k,list(r)[:32] if isinstance(r,dict) else type(r))
+            print({a:b for a,b in r.items() if a in ['dbnums','dbnum','room_count','rooms_ready','model_count','essential_ready','database','backend','rs_server','frontend','agent'] and isinstance(b,(int,list,bool))})
+           except Exception: pass
+          PY
+          cat /sys/fs/cgroup/cgroup.controllers
+          command -v openssl; command -v python3
+          grep -E 'MemTotal|MemAvailable|SwapFree' /proc/meminfo
+          sha256sum bin/rs-server; ls -la "$base/ops" | awk '{print $NF}' | head -19
           END_FILE
           set -euo pipefail
           umask 077
@@ -67,7 +78,7 @@ jobs:
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
            set +e
-           remote 'bash -s' <inspect.sh > "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <compat.sh > "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -111,7 +122,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-inspect
+          name: sealed-compat
           path: sealed/
           retention-days: 2
           if-no-files-found: error
