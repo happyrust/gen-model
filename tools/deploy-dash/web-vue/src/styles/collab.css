@@ -325,3 +325,10 @@
   .ct-chev,.ct-node-prog-fill,.ct-prog-fill{transition:none}
   .ct-edge-flow .ct-line,.ct-fly-dot,.ct-node-flash{animation:none}
 }
+
+.ct-receipt-water { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; font-variant-numeric: tabular-nums; font-size: .8125rem; line-height: 1.6; margin: .25rem 0; }
+.ct-receipt-water b { font-weight: 600; }
+
+.ct-receipt { padding: .7rem .9rem; border-inline-start: 3px solid currentColor; background: color-mix(in srgb, currentColor 5%, transparent); line-height: 1.65; overflow-wrap: anywhere; }
+.ct-receipt p { margin: 0; }
+.ct-receipt p + p { margin-top: .4rem; }

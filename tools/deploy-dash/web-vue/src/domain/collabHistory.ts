@@ -19,10 +19,12 @@ export const HISTORY_GROUPS: { key: string; label: string; kinds: string }[] = [
 
 /** 收件箱按状态筛（后端 /inbox?state= 认的几种） */
 export const INBOX_STATES: { key: string; label: string }[] = [
-  { key: '', label: '全部' }, { key: 'dead', label: '死信' }, { key: 'pending', label: '待处理' }, { key: 'running', label: '传输中' }, { key: 'done', label: '已完成' }
+  { key: '', label: '全部' }, { key: 'dead', label: '死信' }, { key: 'pending', label: '待处理' }, { key: 'running', label: '传输中' }, { key: 'done', label: '已完成' }, { key: 'settlement_pending', label: '待结算' }, { key: 'quarantined', label: '已隔离' }
 ];
 
 const KIND_WORD: Record<string, Word> = {
+  quarantined: { cls: 'bad', text: '已隔离，等待核对' },
+  settlement_pending: { cls: 'warn', text: '正在核对换入文件' },
   enqueued: { cls: 'off', text: '收到，排队下载' },
   attempt_failed: { cls: 'warn', text: '下载失败，等重试' },
   dead: { cls: 'bad', text: '成了死信' },

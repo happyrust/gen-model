@@ -61,7 +61,12 @@ impl TestSite {
             Arc::new(move || vec![("SCB".to_string(), roots_root.clone())]),
             env.clock.clone(),
             env.broker.clone() as Arc<dyn MqttBus>,
-            env.transfer.clone() as Arc<dyn ArchiveTransfer>,
+            Arc::new(TimeTransfer {
+                inner: env.transfer.clone(),
+                clock: env.clock.clone(),
+                name: name.to_string(),
+                hits: std::sync::atomic::AtomicU32::new(0),
+            }) as Arc<dyn ArchiveTransfer>,
         );
         init.poll_interval = Duration::from_millis(20);
         init.detect_interval_override = Some(Duration::from_millis(25));
@@ -702,6 +707,288 @@ async fn empty_session_reaches_peer_without_element_broadcast_or_clock_advance()
     assert_eq!(sha256_of(&src), sha256_of(&dst));
     assert!(!a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "published"));
     assert!(a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "publish_skipped"));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
+
+struct TimeTransfer {
+    inner: Arc<LocalDirTransfer>,
+    clock: Arc<ManualClock>,
+    name: String,
+    hits: std::sync::atomic::AtomicU32,
+}
+impl ArchiveTransfer for TimeTransfer {
+    fn download_to_file<'a>(
+        &'a self,
+        url: &'a str,
+        seed: Option<&'a Path>,
+        incoming: &'a Path,
+        progress: Arc<dyn Fn(u64, Option<u64>) + Send + Sync>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if self.name.starts_with("slow") && url.contains("scb6000_0001") {
+                let i = self.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if self.name == "slowfail" {
+                    if i == 0 {
+                        self.clock.advance(Duration::from_secs(10));
+                    }
+                    anyhow::bail!("test-transfer");
+                } else if i == 0 {
+                    self.clock.advance(Duration::from_secs(70));
+                }
+            }
+            self.inner.download_to_file(url, seed, incoming, progress).await
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn old_inbox_cannot_cross_membership() {
+    let t0 = DateTime::<Utc>::from_timestamp(1750002000, 0).unwrap();
+    let env = ClusterEnv::new(t0);
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+    let b = TestSite::new(&env, "b", "receiver", vec![6001], 9302);
+    let name = "scb6000_0001";
+    write_synthetic_e3d_db(&a.db_path(name), 6000, 7);
+    std::fs::copy(a.db_path(name), b.db_path(name)).unwrap();
+    a.configure_and_activate("scb-old").await;
+    b.configure_and_activate("scb-old").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    env.transfer.fail_next(name, 10);
+    assert_eq!(append_element_session(&a.db_path(name), 6000, 12), 8);
+    wait_until(Duration::from_secs(6), "pending", || async {
+        b.relay
+            .list_inbox(Some("pending"), None)
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .any(|r| r.attempts >= 1 && r.declared_sesno == Some(8))
+    })
+    .await;
+    assert_eq!(latest_sesno(&b.db_path(name)), Some(7));
+    b.relay.stop().await.unwrap();
+    b.relay.delete_config().await.unwrap();
+    let mut cfg = b.put_config_input("scb-new");
+    cfg.shared_secret = Some(uuid::Uuid::new_v4().to_string());
+    b.relay.put_config(cfg).await.unwrap();
+    b.relay.activate().await.unwrap();
+    env.transfer.fail_next(name, 0);
+    env.clock.advance(Duration::from_secs(6));
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let value = latest_sesno(&b.db_path(name));
+    let changed = sha256_of(&a.db_path(name)) == sha256_of(&b.db_path(name));
+    assert_eq!(value, Some(7));
+    assert!(!changed);
+    assert!(
+        b.relay
+            .list_inbox(None, None)
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .any(|r| r.state.as_str() == "quarantined")
+    );
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settlement_resumes_without_a_second_swap() {
+    let t0 = DateTime::<Utc>::from_timestamp(1750002000, 0).unwrap();
+    let env = ClusterEnv::new(t0);
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9351);
+    let b = TestSite::new(&env, "b", "receiver", vec![6001], 9352);
+    let name = "scb6000_0001";
+    write_synthetic_e3d_db(&a.db_path(name), 6000, 7);
+    std::fs::copy(a.db_path(name), b.db_path(name)).unwrap();
+    a.configure_and_activate("scb-io").await;
+    b.configure_and_activate("scb-io").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    let db_path = RelayPaths::under(b._temp.path().join("relay")).sqlite;
+    assert!(db_path.exists());
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.busy_timeout(Duration::from_secs(4)).unwrap();
+    conn.execute_batch("CREATE TRIGGER fail_settle BEFORE UPDATE OF state ON relay_inbox WHEN NEW.state='done' AND OLD.declared_sesno=8 BEGIN SELECT RAISE(ABORT, 'review settlement'); END;").unwrap();
+    assert_eq!(append_element_session(&a.db_path(name), 6000, 12), 8);
+    wait_until(Duration::from_secs(6), "file 8", || async {
+        latest_sesno(&b.db_path(name)) == Some(8)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    conn.execute_batch("DROP TRIGGER fail_settle;").unwrap();
+    let get_count = || {
+        conn.query_row(
+            "SELECT COUNT(*) FROM relay_inbox WHERE state='running' AND declared_sesno=8",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    let first = get_count();
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT id FROM relay_inbox WHERE state='running' AND declared_sesno=8 LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    let manual = if let Some(id) = id {
+        b.relay.retry_inbox(id).await.is_ok()
+    } else {
+        false
+    };
+    env.clock.advance(Duration::from_secs(150));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let still = get_count();
+    b.relay.stop().await.unwrap();
+    b.relay.activate().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let after = get_count();
+    assert!(!manual);
+    assert_eq!(still, 0, "first={first}, after activation={after}");
+    assert_eq!(latest_sesno(&b.db_path(name)), Some(8));
+    assert!(
+        b.relay
+            .activity(None)
+            .await
+            .unwrap()
+            .landed
+            .iter()
+            .any(|r| r.sesno == Some(8) && r.outcome == "landed")
+    );
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timestamps_and_backoff_start_at_transfer_completion() {
+    for label in ["slowok", "slowfail"] {
+        let t0 = DateTime::<Utc>::from_timestamp(1750002000, 0).unwrap();
+        let env = ClusterEnv::new(t0);
+        let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+        let b = TestSite::new(&env, label, "receiver", vec![6001], 9302);
+        let name = "scb6000_0001";
+        write_synthetic_e3d_db(&a.db_path(name), 6000, 7);
+        std::fs::copy(a.db_path(name), b.db_path(name)).unwrap();
+        a.configure_and_activate("scb-time").await;
+        b.configure_and_activate("scb-time").await;
+        wait_baseline(&a).await;
+        wait_baseline(&b).await;
+        assert_eq!(append_element_session(&a.db_path(name), 6000, 12), 8);
+        wait_until(Duration::from_secs(6), "simulated delay", || async {
+            b.relay
+                .activity(Some(20))
+                .await
+                .unwrap()
+                .landed
+                .iter()
+                .any(|x| x.sesno == Some(8))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let act = b.relay.activity(Some(20)).await.unwrap();
+        let r = act.landed.iter().find(|x| x.sesno == Some(8)).unwrap();
+        let finish = DateTime::parse_from_rfc3339(&r.finished_at).unwrap().timestamp() - t0.timestamp();
+        let current = aios_relay::Clock::now_utc(&*env.clock).timestamp() - t0.timestamp();
+        let rows = b.relay.list_inbox(None, None).await.unwrap();
+        let item = rows.items.iter().find(|r| r.declared_sesno == Some(8)).unwrap();
+        assert_eq!(finish, current);
+        if label == "slowfail" {
+            assert_eq!(item.attempts, 1);
+            assert_eq!(
+                DateTime::parse_from_rfc3339(&item.next_retry_at).unwrap().timestamp() - t0.timestamp(),
+                14
+            );
+        } else {
+            assert_eq!(current, 70);
+            assert_eq!(r.outcome, "landed");
+        }
+        a.relay.stop().await.unwrap();
+        b.relay.stop().await.unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newest_backup_is_selected_by_swap_order() {
+    let t0 = DateTime::<Utc>::from_timestamp(1750002000, 0).unwrap();
+    let env = ClusterEnv::new(t0);
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+    let b = TestSite::new(&env, "b", "receiver", vec![6001], 9302);
+    let name = "scb6000_0001";
+    let file = b.db_path(name);
+    write_synthetic_e3d_db(&a.db_path(name), 6000, 7);
+    std::fs::copy(a.db_path(name), &file).unwrap();
+    a.configure_and_activate("scb-keep").await;
+    let mut cfg = b.put_config_input("scb-keep");
+    cfg.backup_keep = Some(1);
+    b.relay.put_config(cfg).await.unwrap();
+    b.relay.activate().await.unwrap();
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    assert_eq!(append_element_session(&a.db_path(name), 6000, 12), 8);
+    wait_until(Duration::from_secs(6), "first swap", || async {
+        latest_sesno(&file) == Some(8)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    std::fs::File::open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1700000000))
+        .unwrap();
+    env.clock.advance(Duration::from_secs(2));
+    assert_eq!(append_element_session(&a.db_path(name), 6000, 13), 9);
+    wait_until(Duration::from_secs(6), "second swap", || async {
+        latest_sesno(&file) == Some(9)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert!(!b.db_path("scb6000_0001.bak.s7").exists());
+    assert_eq!(latest_sesno(&b.db_path("scb6000_0001.bak.s8")), Some(8));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_saves_preserve_the_previous_two_sessions() {
+    let env = ClusterEnv::new(DateTime::from_timestamp(1750002000, 0).unwrap());
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+    let b = TestSite::new(&env, "b", "receiver", vec![], 9302);
+    let name = "scb6000_0001";
+    let src = a.db_path(name);
+    let dst = b.db_path(name);
+    write_synthetic_e3d_db(&src, 6000, 7);
+    std::fs::copy(&src, &dst).unwrap();
+    a.configure_and_activate("scb-pressure").await;
+    b.configure_and_activate("scb-pressure").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    for sn in 8..=207 {
+        let old = sha256_of(&dst);
+        env.clock.advance(Duration::from_secs(1));
+        assert_eq!(append_element_session(&src, 6000, sn + 100), sn);
+        wait_until(Duration::from_secs(8), "换入并完成结算", || async {
+            latest_sesno(&dst) == Some(sn)
+                && b.relay
+                    .activity(Some(10))
+                    .await
+                    .unwrap()
+                    .landed
+                    .iter()
+                    .any(|r| r.sesno == Some(sn) && r.outcome == "landed")
+        })
+        .await;
+        assert_eq!(sha256_of(&src), sha256_of(&dst));
+        assert!(std::fs::metadata(&dst).unwrap().permissions().readonly());
+        let backup = b.db_path(&format!("{name}.bak.s{}", sn - 1));
+        assert_eq!(sha256_of(&backup), old);
+        assert!(!b.db_path(&format!("{name}.incoming")).exists());
+        if sn > 9 {
+            wait_until(Duration::from_secs(2), "备份清理", || async {
+                !b.db_path(&format!("{name}.bak.s{}", sn - 3)).exists()
+            })
+            .await;
+        }
+    }
+    assert_eq!(b.relay.status().await.inbox.dead, 0);
     a.relay.stop().await.unwrap();
     b.relay.stop().await.unwrap();
 }

@@ -1140,6 +1140,8 @@ export function collabClock(s) {
 
 export function collabInboxWord(it) {
   const state = it && it.state;
+  if (state === 'settlement_pending') return { cls: 'warn', text: '待结算' };
+  if (state === 'quarantined') return { cls: 'bad', text: '已隔离' };
   if (state === 'dead') return { cls: 'bad', text: '死信' };
   if (state === 'done' && it.last_status === 'skipped') return { cls: 'off', text: '已跳过' };
   if (state === 'done') return { cls: 'ok', text: '已落盘' };

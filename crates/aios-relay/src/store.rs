@@ -397,12 +397,10 @@ impl RelayStore {
                 if !path.is_file() {
                     return Ok(default);
                 }
-                let Ok(conn) = Connection::open_with_flags(
+                let conn = Connection::open_with_flags(
                     path,
                     OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-                ) else {
-                    return Ok(default);
-                };
+                )?;
                 let _ = conn.busy_timeout(Duration::from_millis(500));
                 body(&conn)
             }
@@ -411,24 +409,6 @@ impl RelayStore {
 
     pub fn ensure_schema_blocking(&self) -> rusqlite::Result<()> {
         self.with_rw(|conn| ensure_schema_on(conn))
-    }
-
-    pub async fn ensure_schema_now(&self) {
-        let store = self.clone();
-        match tokio::task::spawn_blocking(move || store.ensure_schema_blocking()).await {
-            Ok(Ok(())) => log::info!(
-                "[sync-ledger] 台账表就绪: {}",
-                self.inner
-                    .sqlite_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| ":memory:".to_string())
-            ),
-            Ok(Err(error)) => {
-                log::warn!("[sync-ledger] 激活时预建台账表失败（首次写入时会再试）: {error}")
-            }
-            Err(error) => log::warn!("[sync-ledger] 预建台账表任务异常: {error}"),
-        }
     }
 
     pub fn record_ledger_blocking(&self, rows: &[LedgerRow]) -> rusqlite::Result<()> {
@@ -500,6 +480,7 @@ impl RelayStore {
         self.set_watermark(dbnum, file_name, sesno, None)
     }
 
+    #[allow(dead_code)]
     pub async fn upsert_watermark(&self, dbnum: u32, file_name: String, sesno: u32) {
         let store = self.clone();
         match tokio::task::spawn_blocking(move || store.upsert_watermark_blocking(dbnum, &file_name, sesno)).await {
@@ -594,7 +575,107 @@ impl RelayStore {
         })
     }
 
-    pub fn enqueue_inbox_blocking(&self, items: &[InboxItem], now: DateTime<Utc>) -> rusqlite::Result<Vec<EnqueueOutcome>> {
+    pub(crate) fn bind_member(&self, cfg: &super::RelayConfig, activation: &str) -> rusqlite::Result<()> {
+        self.with_rw(|conn| {
+            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let previous=tx.query_row("SELECT instance,revision FROM relay_membership WHERE project=?1 COLLATE NOCASE AND group_id=?2 COLLATE NOCASE AND member=?3 COLLATE NOCASE",
+                params![cfg.project_code,cfg.group_id,cfg.location], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+            let revision=cfg.generation.map(|v|v.to_string()).unwrap_or_default();
+            let id=previous.as_ref().map(|(id,_)|id.clone()).unwrap_or_else(||uuid::Uuid::new_v4().to_string());
+            if previous.is_none() {
+                tx.execute_batch("DELETE FROM relay_sync_watermark;DELETE FROM relay_source_cache;DELETE FROM relay_peers;DELETE FROM relay_copy_hash_cache;")?;
+            }
+            tx.execute("INSERT OR REPLACE INTO relay_membership VALUES (1,?1,?2,?3,?4,?5,?6)",
+                params![cfg.project_code,cfg.group_id,cfg.location,id,revision,activation])?;
+            tx.execute("UPDATE relay_inbox SET state='quarantined',last_status='previous_membership',url='' WHERE instance IS NOT ?1 AND state IN ('pending','running','dead','settlement_pending')",[&id])?;
+            if previous.is_some_and(|(_,old)|old!=revision) {
+                tx.execute("UPDATE relay_inbox SET state='quarantined', last_status='refresh_required',url='' WHERE instance=?1 AND state IN ('pending','running','dead')",[&id])?;
+                tx.execute_batch("DELETE FROM relay_peers;")?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn retire_member(&self) -> rusqlite::Result<()> {
+        self.with_rw(|conn| {
+            let tx = conn.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM relay_membership;
+                UPDATE relay_inbox SET state='quarantined',last_status='retired_membership',url=''
+                WHERE state IN ('pending','running','dead','settlement_pending');",
+            )?;
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn authorized(&self, id: &str, activation: &str) -> bool {
+        self.with_ro(false, |conn|conn.query_row("SELECT EXISTS(SELECT 1 FROM relay_inbox i JOIN relay_membership m ON i.instance=m.instance WHERE i.id=?1 AND m.activation=?2 AND i.state IN ('running','settlement_pending'))",params![id,activation], |r|r.get(0))).unwrap_or(false)
+    }
+
+    pub(crate) fn mark_landed(&self, id: &str, now: DateTime<Utc>) -> rusqlite::Result<()> {
+        self.with_rw(|conn|conn.execute("UPDATE relay_inbox SET finished_at=COALESCE(finished_at,?1) WHERE id=?2 AND state='settlement_pending'",params![now.to_rfc3339(),id]).map(|_|()))
+    }
+
+    pub(crate) fn reconcile_sessions(
+        &self,
+        activation: &str,
+        manifest: &super::protocol::Manifest,
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<()> {
+        self.with_rw(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for entry in &manifest.owned {
+                tx.execute(
+                    "UPDATE relay_inbox SET state='quarantined',last_status='source_regressed',updated_at=?1,url=''
+                    WHERE state='pending' AND file_name=?2 AND location=?3 COLLATE NOCASE AND declared_sesno>?4
+                    AND julianday(msg_timestamp)<julianday(?5)
+                    AND instance=(SELECT instance FROM relay_membership WHERE activation=?6)",
+                    params![
+                        now.to_rfc3339(),
+                        entry.file_name,
+                        manifest.location,
+                        entry.sesno,
+                        manifest.generated_at,
+                        activation
+                    ],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn enqueue_scoped(
+        &self,
+        items: &[InboxItem],
+        now: DateTime<Utc>,
+        activation: &str,
+    ) -> rusqlite::Result<Vec<EnqueueOutcome>> {
+        self.with_rw(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if !activation.is_empty()
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM relay_membership WHERE activation=?1)",
+                    [activation],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let mut out = vec![];
+            for item in items {
+                out.push(enqueue_inbox_in(&tx, item, now)?);
+            }
+            tx.commit()?;
+            Ok(out)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn enqueue_inbox_blocking(
+        &self,
+        items: &[InboxItem],
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<Vec<EnqueueOutcome>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -639,15 +720,114 @@ impl RelayStore {
         })
     }
 
+    pub(crate) fn journal_swap(
+        &self,
+        id: &str,
+        activation: &str,
+        target: &Path,
+        backup: Option<&Path>,
+        hash: &str,
+        session: u32,
+        now: DateTime<Utc>,
+    ) -> rusqlite::Result<()> {
+        self.with_rw(|conn| {
+            let tx=conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let path=target.to_string_lossy();
+            let previous=backup.map(|p|p.to_string_lossy().to_string());
+            let changed=tx.execute("UPDATE relay_inbox SET state='settlement_pending',target_path=?1,backup_path=?2,
+              verified_hash=?3,verified_session=?4,updated_at=?5
+              WHERE id=?6 AND state='running' AND instance=(SELECT instance FROM relay_membership WHERE activation=?7)",
+              params![path,previous,hash,session,now.to_rfc3339(),id,activation])?;
+            if changed!=1 {return Err(rusqlite::Error::InvalidQuery);}
+            if let Some(backup)=previous {
+                tx.execute("INSERT OR REPLACE INTO relay_backup_order(path,target) VALUES(?1,?2)",params![backup,path])?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn pending_swap(
+        &self,
+        id: &str,
+    ) -> rusqlite::Result<Option<(PathBuf, Option<PathBuf>, String, u32)>> {
+        self.with_rw(|conn| conn.query_row("SELECT target_path,backup_path,verified_hash,verified_session FROM relay_inbox WHERE id=?1 AND state='settlement_pending' AND instance=(SELECT instance FROM relay_membership)",[id],|r| {
+            Ok((PathBuf::from(r.get::<_,String>(0)?),r.get::<_,Option<String>>(1)?.map(PathBuf::from),r.get(2)?,r.get(3)?))
+        }).optional())
+    }
+
+    pub(crate) fn postpone_settlement(&self, id: &str, reason: &str, now: DateTime<Utc>) -> rusqlite::Result<()> {
+        self.with_rw(|conn| {
+            let failures = conn.query_row("SELECT settle_attempts FROM relay_inbox WHERE id=?1", [id], |r| {
+                r.get::<_, u32>(0)
+            })?;
+            let delay = 1_i64 << failures.min(6);
+            if failures == 2 || failures > 0 && failures % 10 == 0 {
+                log::warn!("收件 {id} 连续结算失败，保留换入记录");
+            }
+            conn.execute(
+                "UPDATE relay_inbox SET settle_attempts=settle_attempts+1,last_error=?1,
+         last_status='settle_failed',next_retry_at=?2,updated_at=?3
+         WHERE id=?4 AND state='settlement_pending'",
+                params![
+                    reason,
+                    (now + chrono::Duration::seconds(delay)).to_rfc3339(),
+                    now.to_rfc3339(),
+                    id
+                ],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub(crate) fn backup_order(&self, target: &Path) -> rusqlite::Result<Vec<PathBuf>> {
+        self.with_rw(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT path FROM relay_backup_order WHERE target=?1 ORDER BY serial DESC")?;
+            let rows = stmt.query_map([target.to_string_lossy().as_ref()], |row| {
+                row.get::<_, String>(0).map(PathBuf::from)
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub(crate) fn forget_backup(&self, path: &Path) {
+        let _ = self.with_rw(|conn| {
+            conn.execute(
+                "DELETE FROM relay_backup_order WHERE path=?1",
+                [path.to_string_lossy().as_ref()],
+            )
+        });
+    }
+
     pub fn settle_inbox_and_ledger(
         &self,
         inbox_id: &str,
         ledger_rows: &[LedgerRow],
         update: &InboxSettlement,
         now: DateTime<Utc>,
+        receipt: Option<(u32, &str, u32)>,
+        settled: DateTime<Utc>,
     ) -> rusqlite::Result<()> {
         self.with_rw(|conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let current: String = tx.query_row(
+                "SELECT state FROM relay_inbox WHERE id=?1 AND instance IS (SELECT instance FROM relay_membership)",
+                [inbox_id],
+                |r| r.get(0),
+            )?;
+            if current == "done" {
+                return Ok(());
+            }
+            if !matches!(current.as_str(), "running" | "settlement_pending" | "pending") {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            if let Some((n, name, sn)) = receipt {
+                set_watermark_in(&tx, n, name, sn, None)?;
+            }
+            tx.execute(
+                "UPDATE relay_inbox SET finished_at=COALESCE(finished_at,?1),settled_at=?2 WHERE id=?3",
+                params![now.to_rfc3339(), settled.to_rfc3339(), inbox_id],
+            )?;
             if !ledger_rows.is_empty() {
                 insert_ledger_rows_in_tx(&tx, ledger_rows)?;
             }
@@ -1000,7 +1180,55 @@ fn ensure_schema_on(conn: &Connection) -> rusqlite::Result<()> {
             conn.execute_batch("DROP TABLE IF EXISTS ref0_owner;")?;
         }
     }
-    conn.execute_batch(SCHEMA_SQL)
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(SCHEMA_SQL)?;
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS relay_membership (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1), project TEXT NOT NULL,
+          group_id TEXT NOT NULL, member TEXT NOT NULL, instance TEXT NOT NULL,
+          revision TEXT NOT NULL, activation TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS relay_migrations (version INTEGER PRIMARY KEY);
+    ",
+    )?;
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('relay_inbox') WHERE name='instance')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "
+            ALTER TABLE relay_inbox ADD COLUMN instance TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN project_code TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN group_id TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN receiver TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN execution TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN started_at TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN finished_at TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN settled_at TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN settle_attempts INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE relay_inbox ADD COLUMN backup_path TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN verified_hash TEXT;
+            ALTER TABLE relay_inbox ADD COLUMN verified_session INTEGER;
+            CREATE INDEX IF NOT EXISTS relay_inbox_instance ON relay_inbox(instance,file_name,declared_sesno,state);
+            UPDATE relay_inbox SET state='quarantined', last_status='unknown_membership',url=''
+             WHERE state IN ('pending','running','dead','settlement_pending');
+            INSERT OR IGNORE INTO relay_migrations VALUES(1);
+        ",
+        )?;
+    }
+    tx.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS relay_backup_order (
+          serial INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE NOT NULL, target TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS relay_event_recovery AFTER UPDATE OF state ON relay_inbox
+        WHEN NEW.state<>OLD.state AND NEW.state IN ('quarantined','settlement_pending') BEGIN
+          INSERT INTO relay_events(ts,kind,peer,dbnum,sesno,attempt)
+          VALUES(NEW.updated_at,NEW.state,NEW.location,NEW.dbnum,NEW.declared_sesno,NEW.attempts);
+        END;
+    ",
+    )?;
+    tx.commit()
 }
 
 fn insert_ledger_rows_in_tx(tx: &Transaction<'_>, rows: &[LedgerRow]) -> rusqlite::Result<()> {
@@ -1113,7 +1341,7 @@ fn set_watermark_in(
 }
 
 const INBOX_COLUMNS: &str = "id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno, msg_timestamp, target_path,
-    state, attempts, next_retry_at, last_error, last_status, created_at, updated_at";
+    state, attempts, next_retry_at, last_error, last_status, created_at, updated_at, started_at, finished_at, settled_at, settle_attempts, group_id, receiver, project_code";
 
 fn inbox_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxRow> {
     let state: String = row.get("state")?;
@@ -1138,13 +1366,21 @@ fn inbox_row_from(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxRow> {
         last_status: row.get("last_status")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
+        started_at: row.get("started_at")?,
+        finished_at: row.get("finished_at")?,
+        settled_at: row.get("settled_at")?,
+        settle_attempts: row.get("settle_attempts")?,
+        group_id: row.get("group_id")?,
+        receiver: row.get("receiver")?,
+        project_code: row.get("project_code")?,
     })
 }
 
 fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> rusqlite::Result<EnqueueOutcome> {
     if let Some(id) = conn
         .query_row(
-            "SELECT id FROM relay_inbox WHERE msg_id = ?1 AND file_name = ?2 LIMIT 1",
+            "SELECT id FROM relay_inbox WHERE msg_id = ?1 AND file_name = ?2 AND state <> 'quarantined'
+               AND instance IS (SELECT instance FROM relay_membership) LIMIT 1",
             params![item.msg_id, item.file_name],
             |row| row.get::<_, String>(0),
         )
@@ -1157,7 +1393,7 @@ fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> 
         && let Some((id, state, existing_msg_id, existing_hash)) = conn
             .query_row(
                 "SELECT id, state, msg_id, declared_hash FROM relay_inbox WHERE file_name = ?1 AND declared_sesno = ?2
-                   AND state IN ('pending', 'running') LIMIT 1",
+                   AND instance IS (SELECT instance FROM relay_membership) AND state IN ('pending','running','settlement_pending') LIMIT 1",
                 params![item.file_name, sesno],
                 |row| {
                     Ok((
@@ -1170,7 +1406,7 @@ fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> 
             )
             .optional()?
     {
-        if state == "running" {
+        if state == "running" || state == "settlement_pending" {
             return Ok(EnqueueOutcome::Duplicate { id });
         }
         let incoming_is_manifest = item.msg_id.starts_with(MANIFEST_MSG_PREFIX);
@@ -1184,7 +1420,7 @@ fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> 
         }
         conn.execute(
             "UPDATE relay_inbox SET msg_id = ?2, location = ?3, url = ?4, declared_hash = ?5, msg_timestamp = ?6,
-                 next_retry_at = ?7, last_error = NULL, updated_at = ?7 WHERE id = ?1",
+                 next_retry_at = CASE WHEN attempts>0 THEN next_retry_at ELSE ?7 END, last_error = NULL, updated_at = ?7 WHERE id = ?1",
             params![id, item.msg_id, item.location, item.url, item.declared_hash, item.msg_timestamp, ts],
         )?;
         return Ok(EnqueueOutcome::Refreshed { id });
@@ -1192,7 +1428,7 @@ fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> 
     let superseded = match item.declared_sesno {
         Some(sesno) => conn.execute(
             "UPDATE relay_inbox SET state = 'superseded', updated_at = ?3
-             WHERE file_name = ?1 AND state = 'pending'
+             WHERE file_name = ?1 AND instance IS (SELECT instance FROM relay_membership) AND state = 'pending'
                AND declared_sesno IS NOT NULL AND declared_sesno < ?2",
             params![item.file_name, sesno, ts],
         )?,
@@ -1202,8 +1438,8 @@ fn enqueue_inbox_in(conn: &Connection, item: &InboxItem, now: DateTime<Utc>) -> 
     conn.execute(
         "INSERT INTO relay_inbox (
             id, msg_id, location, file_name, dbnum, url, declared_hash, declared_sesno, msg_timestamp, target_path,
-            state, attempts, next_retry_at, last_error, last_status, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, ?11, NULL, NULL, ?11, ?11)",
+            state, attempts, next_retry_at, last_error, last_status, created_at, updated_at,instance,project_code,group_id,receiver
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', 0, ?11, NULL, NULL, ?11, ?11,(SELECT instance FROM relay_membership),(SELECT project FROM relay_membership),(SELECT group_id FROM relay_membership),(SELECT member FROM relay_membership))",
         params![
             id,
             item.msg_id,
@@ -1227,7 +1463,8 @@ fn claim_next_inbox_in(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resul
         .query_row(
             &format!(
                 "SELECT {INBOX_COLUMNS} FROM relay_inbox
-                 WHERE state = 'pending' AND next_retry_at <= ?1
+                 WHERE instance IS (SELECT instance FROM relay_membership) AND next_retry_at <= ?1
+                 AND (state='settlement_pending' OR (state='pending' AND NOT EXISTS(SELECT 1 FROM relay_inbox j WHERE j.state='settlement_pending' AND j.file_name=relay_inbox.file_name)))
                  ORDER BY next_retry_at ASC, created_at ASC LIMIT 1"
             ),
             params![ts],
@@ -1237,15 +1474,19 @@ fn claim_next_inbox_in(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resul
     let Some(mut row) = candidate else {
         return Ok(None);
     };
+    if row.state == InboxState::SettlementPending {
+        return Ok(Some(row));
+    }
     let changed = conn.execute(
-        "UPDATE relay_inbox SET state = 'running', updated_at = ?2 WHERE id = ?1 AND state = 'pending'",
-        params![row.id, ts],
+        "UPDATE relay_inbox SET state='running',updated_at=?2,started_at=?2,finished_at=NULL,settled_at=NULL,execution=?3 WHERE id=?1 AND state='pending'",
+        params![row.id, ts,uuid::Uuid::new_v4().to_string()],
     )?;
     if changed == 0 {
         return Ok(None);
     }
     row.state = InboxState::Running;
-    row.updated_at = ts;
+    row.updated_at = ts.clone();
+    row.started_at = Some(ts);
     Ok(Some(row))
 }
 
@@ -1287,8 +1528,8 @@ fn fail_inbox_in(
 fn retry_inbox_in(conn: &Connection, id: &str, now: DateTime<Utc>) -> rusqlite::Result<bool> {
     let ts = now.to_rfc3339();
     let changed = conn.execute(
-        "UPDATE relay_inbox SET state = 'pending', attempts = 0, next_retry_at = ?2, updated_at = ?2
-         WHERE id = ?1 AND state IN ('dead', 'pending')",
+        "UPDATE relay_inbox SET state = CASE WHEN state='settlement_pending' THEN state ELSE 'pending' END, attempts = CASE WHEN state='settlement_pending' THEN attempts ELSE 0 END, next_retry_at = ?2, updated_at = ?2
+         WHERE id = ?1 AND instance IS (SELECT instance FROM relay_membership) AND state IN ('dead','pending','settlement_pending')",
         params![id, ts],
     )?;
     Ok(changed > 0)
@@ -1297,7 +1538,7 @@ fn retry_inbox_in(conn: &Connection, id: &str, now: DateTime<Utc>) -> rusqlite::
 fn recover_running_inbox_in(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<usize> {
     let ts = now.to_rfc3339();
     conn.execute(
-        "UPDATE relay_inbox SET state = 'pending', next_retry_at = ?1, updated_at = ?1 WHERE state = 'running'",
+        "UPDATE relay_inbox SET state = 'pending', next_retry_at = ?1, updated_at = ?1 WHERE state = 'running' AND instance IS (SELECT instance FROM relay_membership)",
         params![ts],
     )
 }
@@ -1327,6 +1568,8 @@ fn counts_inbox_in(conn: &Connection) -> rusqlite::Result<InboxCounts> {
             }
             "running" => counts.running = total,
             "dead" => counts.dead = total,
+            "quarantined" => counts.quarantined = total,
+            "settlement_pending" => counts.settlement_pending = total,
             "done" => counts.done = total,
             _ => {}
         }
@@ -1413,10 +1656,10 @@ fn query_published(conn: &Connection, archives: &Path, recent: u32) -> rusqlite:
 
 fn query_landed(conn: &Connection, recent: u32) -> rusqlite::Result<Vec<LandedEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT id, location, file_name, dbnum, declared_sesno, created_at, updated_at, \
+        "SELECT id, location, file_name, dbnum, declared_sesno, created_at, COALESCE(finished_at,updated_at), \
          state, attempts, last_error, last_status, next_retry_at \
          FROM relay_inbox \
-         WHERE state IN ('done', 'dead') OR (state = 'pending' AND attempts > 0) \
+         WHERE instance IS (SELECT instance FROM relay_membership) AND (state IN ('done','dead','settlement_pending') OR (state = 'pending' AND attempts > 0)) \
          ORDER BY updated_at DESC LIMIT ?1",
     )?;
     let rows = stmt
@@ -1468,6 +1711,7 @@ fn landing_outcome(state: &str, attempts: i64, last_status: Option<&str>) -> Opt
         "done" if last_status == Some("skipped") => Some("skipped"),
         "done" => Some("landed"),
         "dead" => Some("dead"),
+        "settlement_pending" => Some("settlement_pending"),
         "pending" if attempts > 0 => Some("retrying"),
         _ => None,
     }
@@ -1614,6 +1858,46 @@ mod tests {
             assert_eq!(truncated, format!("changes_truncated:{}", MAX_CHANGES_PER_ROW + 5));
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn lower_manifest_quarantines_higher_retry_without_lowering_the_watermark() {
+        let store = RelayStore::in_memory().unwrap();
+        let cfg = crate::RelayConfig::for_test("group", "here");
+        store.bind_member(&cfg, "first").unwrap();
+        let now = Utc::now();
+        let row = InboxItem {
+            msg_id: "pending".into(),
+            location: "peer".into(),
+            file_name: "sample".into(),
+            dbnum: Some(8000),
+            url: String::new(),
+            declared_hash: None,
+            declared_sesno: Some(21),
+            msg_timestamp: Some(now.to_rfc3339()),
+            target_path: None,
+        };
+        store.enqueue_scoped(&[row], now, "first").unwrap();
+        store.upsert_watermark_blocking(8000, "sample".into(), 16).unwrap();
+        let data = serde_json::json!({"version":1,"group_id":"group","location":"peer","project_code":"SCB","location_dbs":[8000],"file_server_host":"","generated_at":(now+chrono::Duration::seconds(1)).to_rfc3339(),"owned":[{"dbnum":8000,"file_name":"sample","sesno":16,"project":"SCB","rel_path":"sample","hash":"x","url":"","size":1,"bytes":1}],"held":[]});
+        let manifest = serde_json::from_value(data).unwrap();
+        store.reconcile_sessions("first", &manifest, now).unwrap();
+        assert_eq!(store.inbox_counts_ro().unwrap().quarantined, 1);
+        assert!(store.claim_next_inbox(now).unwrap().is_none());
+        assert_eq!(store.get_watermark(8000).unwrap().unwrap().sesno, 16);
+    }
+
+    #[test]
+    fn membership_migration_is_idempotent_and_old_jobs_cannot_be_retried() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA_SQL).unwrap();
+        db.execute_batch("INSERT INTO relay_inbox(id,msg_id,location,file_name,url,state,next_retry_at,created_at,updated_at) VALUES('old','m','A','sample','','running','0','0','0'),('done','n','A','sample','','done','0','0','0')").unwrap();
+        ensure_schema_on(&db).unwrap();
+        ensure_schema_on(&db).unwrap();
+        assert_eq!(counts_inbox_in(&db).unwrap().quarantined, 1);
+        assert_eq!(counts_inbox_in(&db).unwrap().done, 1);
+        assert!(!retry_inbox_in(&db, "old", Utc::now()).unwrap());
+        assert!(claim_next_inbox_in(&db, Utc::now()).unwrap().is_none());
     }
 
     #[test]
