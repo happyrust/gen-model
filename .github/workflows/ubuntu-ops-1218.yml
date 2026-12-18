@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 142
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,49 +20,77 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: Fetch the exact deployed web acceptance suite
-        uses: actions/checkout@v4
-        with:
-          repository: happyrust/plant3d-web
-          ref: 653c9b96515874cc65ad864ea490875f7d684e48
-          path: web
-          sparse-checkout: |
-            scripts
-            .agents/skills/verify-plant3d-web
-            docs/verification/files
-            src
-          persist-credentials: false
-      - name: Prepare standalone browser tests
-        run: |
-          set -euo pipefail
-          command -v google-chrome
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
-          mkdir -p "$RUNNER_TEMP/run"
-          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
-          cp -R web/.agents web/scripts "$RUNNER_TEMP/run/"
-          cp -R web/docs "$RUNNER_TEMP/run/" || true
-          cp web/.agents/skills/verify-plant3d-web/scripts/supplement.mjs "$RUNNER_TEMP/run/"
-          cp web/scripts/review-annotation-flow-contract.ts "$RUNNER_TEMP/run/" || true
-          cd "$RUNNER_TEMP/run"
-          npm install --ignore-scripts --no-fund --no-audit playwright@1.58.2 tsx@4.21.0
-          cd "$RUNNER_TEMP/run"
-          python3 - <<'DIFF'
-          from pathlib import Path
-          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -114,2 +114,9 @@\n   const page = await context.newPage();\n+  page.on(\'response\', async r=>{\n+    const u=new URL(r.url());\n+    if(r.status()>=400&&u.pathname.startsWith(\'/api/\')&&!u.pathname.includes(\'/meshes\')) {\n+       const txt=await r.text().catch(()=>\'\');\n+       log(\'HTTPERR \'+r.status()+\' \'+u.pathname+\' \'+txt.slice(0,740));\n+    }\n+  });\n   const errors = [];\n@@ -153,3 +160,3 @@\n     }\n-    await page.waitForTimeout(400);\n+    await page.waitForTimeout(800);\n   }\n@@ -246,3 +253,3 @@\n   await page.mouse.move(pt.x, pt.y);\n-  await page.waitForTimeout(400);\n+  await page.waitForTimeout(800);\n   await page.mouse.down();\n@@ -250,3 +257,3 @@\n   await page.mouse.up();\n-  await page.waitForTimeout(900);\n+  await page.waitForTimeout(1750);\n   return { ...pt, clicked: true };\n@@ -431,6 +438,6 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n     const enableDeadline = Date.now() + 30_000;\n-    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(400);\n+    while (Date.now() < enableDeadline && ((await submitBtn.getAttribute(\'disabled\')) !== null || (await submitBtn.getAttribute(\'aria-disabled\')) === \'true\')) await page.waitForTimeout(800);\n     await submitBtn.click({ timeout: 20_000 });\n@@ -494,3 +501,11 @@\n   const clicks = [];\n-  for (const name of spots) clicks.push({ spot: name, ...(await clickSpot(page, name)) });\n+  for (const name of spots) {\n+    clicks.push({ spot: name, ...(await clickSpot(page, name)) });\n+    if(buttonTestId.includes(\'annotation-detail-add-\')){\n+      const detail=await toolState(page);\n+      const status=(await bodyText(page)).replace(/\\\\s+/g,\' \');\n+      log(\'PICK \'+buttonTestId+\' \'+name+\' \'+detail.mode+\' \'+JSON.stringify(detail.measurements.map(e=>e.kind))+\' \'+status.slice(-310));\n+      await shotJpeg(page,\'sample-\'+buttonTestId+\'-\'+name);\n+    }\n+  }\n   return { mode, clicks: clicks.map((c) => ({ spot: c.spot, x: c.x, y: c.y, clicked: c.clicked })) };\n@@ -557,5 +572,5 @@\n     const evidence = [\n-      [\'B3\', \'点标高\', \'annotation-detail-add-elevation-point\', [\'valve\'], \'elevation_point\'],\n+      [\'B3\', \'点标高\', \'annotation-detail-add-elevation-point\', [\'elbowB\'], \'elevation_point\'],\n       [\'B4\', \'高差\', \'annotation-detail-add-elevation-delta\', [\'valve\', \'elbowA\'], \'elevation_delta\'],\n-      [\'B5\', \'角度\', \'annotation-detail-add-angle\', [\'valve\', \'elbowA\', \'tube\'], \'angle\'],\n+      [\'B5\', \'角度\', \'annotation-detail-add-angle\', [\'elbowA\',\'elbowB\',\'valve\'], \'angle\'],\n     ];\n@@ -983,3 +998,3 @@\n       st.cloud.length === 1 && c1.refnos.length === 2 && screenshotPosts(s)[0]?.status === 200 && !!c1.screenshot,\n-      { steps: steps1, cloud: c1, upload: screenshotPosts(s)[0]?.status ?? null });\n+      { steps: steps1, cloud: c1, upload: screenshotPosts(s)[0]?.status ?? null, detail:screenshotPosts(s)[0]?.body });\n     if (!c1) return;\n')
-          DIFF
-          patch -p0 <delta
-          node --check supplement.mjs
-      - name: measure
+      - name: pinpoint
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >measure.sh <<'END_FILE'
+          cat >pinpoint.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
-          python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
-          curl -fsS --max-time 12 http://127.0.0.1:31684/api/review/health | jq '{status,database}'
+          python3 stage/baseline.py check
+          python3 - <<'PY'
+          import urllib.request as u,urllib.error,os,pathlib,hashlib,json,subprocess,collections,re,datetime,secrets,uuid,struct,zlib
+          from pathlib import Path
+          import sys
+          sys.path.insert(0,'stage')
+          from sample import request
+          health=request(31682,'/api/v1/health')
+          assert health['status']=='ok' and '4a53638b1' in health['build_id']
+          report={'checked':datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),'build':health['build_id'],'nginx':[],'grouping':[],'sizes':[]}
+          for f in [*Path('inst/work/nginx').rglob('*error*.log'),*Path('inst/logs/frontend').glob('*.log')]:
+           for line in f.open(errors='ignore'):
+            if re.search('Permission denied|client_body|client_temp|\\[crit\\]|\\[error\\]',line) and ('attachments' in line or 'temp' in line):
+             safe=re.sub(r'[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+|[A-Za-z0-9_=-]{36,}','[hidden]',line.split(', client:')[0].split('?')[0].strip())
+             if 'token' not in safe and 'pass' not in safe: report['nginx'].append(safe[:245])
+          report['nginx']=report['nginx'][-5:]
+          conf=Path('inst/work/nginx/conf/nginx.conf').read_text()
+          report['nginx_directives']=[line.strip()[:120] for line in conf.splitlines() if re.match(r'^\s*(client_body|user |proxy_request_buffering|client_max_body_size)',line)]
+          report['dirs']={str(p):[oct(p.stat().st_mode&511),p.stat().st_uid] for p in [Path('.'),Path('inst'),Path('inst/work'),Path('inst/work/nginx'),*Path('inst/work/nginx').glob('*temp*'),*Path('inst/work/nginx').glob('temp/*')] if p.exists()}
+          def call(port,path,data=None,bearer=None,ct='application/json'):
+           body=json.dumps(data).encode() if data is not None and not isinstance(data,bytes) else data
+           headers={'Content-Type':ct,'Accept':'application/json'}
+           if bearer:headers['Authorization']='Bearer '+bearer
+           req=u.Request('http://127.0.0.1:'+str(port)+path,headers=headers,data=body)
+           try:
+            with u.urlopen(req,timeout=45) as reply:status=reply.status;raw=reply.read()
+           except urllib.error.HTTPError as e:status=e.code;raw=e.read()
+           try:j=json.loads(raw)
+           except:j={'_format':'HTML' if raw.startswith(b'<') else 'binary'}
+           return status,j,len(raw)
+          for refs in [['24381_145018'],['24384_24935'],['24381_145018','24384_24935']]:
+           s,j,size=call(31684,'/api/v1/model/records',{'generation_roots':refs,'limit':100})
+           report['grouping'].append({'refs':refs,'http':s,'bytes':size,'detail':str(j.get('message',j.get('error','')))[:170] if isinstance(j,dict) else '', 'rows':len(j.get('records',[])) if isinstance(j,dict) else None})
+          s,m,z=call(31682,'/api/auth/token',dict(project_id='AvevaMarineSample',user_id='SJ',user_name='SJ',role='sj'))
+          tok=m['data']['token']
+          s,slot,_=call(31682,'/api/review/embed-url',dict(project_id='AvevaMarineSample',user_id='SJ',workflow_role='sj',token=tok))
+          form=slot['data']['query']['form_id']
+          assert re.fullmatch('FORM-[a-zA-Z0-9-]+',form)
+          report['form']=form
+          def png(dim):
+           def chunk(t,b):return struct.pack('!I',len(b))+t+b+struct.pack('!I',zlib.crc32(t+b)&0xffffffff)
+           body=b''.join(b'\0'+secrets.token_bytes(dim*3) for i in range(dim))
+           return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!IIBBBBB',dim,dim,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(body))+chunk(b'IEND',b'')
+          for dim in [16,96,384]:
+           sample=png(dim)
+           for port in [31684,31682]:
+            sep=uuid.uuid4().hex
+            frame=('--'+sep+'\r\nContent-Disposition: form-data; name="formId"\r\n\r\n'+form+'\r\n--'+sep+'\r\nContent-Disposition: form-data; name="fileType"\r\n\r\nmarkup\r\n--'+sep+'\r\nContent-Disposition: form-data; name="file"; filename="qa.png"\r\nContent-Type: image/png\r\n\r\n').encode()+sample+('\r\n--'+sep+'--\r\n').encode()
+            s,j,z=call(port,'/api/review/attachments',frame,tok,'multipart/form-data; boundary='+sep)
+            entry={'port':port,'bytes':len(sample),'http':s,'html':j.get('_format')=='HTML','sha256':hashlib.sha256(sample).hexdigest()}
+            a=j.get('attachment') or {}
+            if a.get('url','').startswith('/files/review_attachments/'):
+             try:
+              with u.urlopen('http://127.0.0.1:'+str(port)+a['url'],timeout=16) as got:entry['same']=got.read()==sample
+             except Exception as e:entry['get_error']=getattr(e,'code',-1)
+            if s==200 and re.fullmatch('att-[a-f0-9-]+',a.get('id','')):
+             req=u.Request('http://127.0.0.1:'+str(port)+'/api/review/attachments/'+a['id'],method='DELETE',headers={'Authorization':'Bearer '+tok})
+             try:
+              with u.urlopen(req,timeout=16) as got:entry['cleanup']=got.status
+             except Exception as e:entry['cleanup']=getattr(e,'code',-1)
+            report['sizes'].append(entry)
+          print('DIAG',json.dumps(report,ensure_ascii=False))
+          PY
           END_FILE
           set -euo pipefail
           umask 077
@@ -75,48 +103,8 @@ jobs:
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
-          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
-          mkdir -p "$OUT_DIR"
-          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
-          tunnel=$!
-          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
-          for poll in $(seq 1 30);do
-            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
-            kill -0 "$tunnel" || exit 3
-            sleep 1
-          done
-          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
-          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
-          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
-
-          set +e
-          (
-            cd "$RUNNER_TEMP/run"
-            unset SSHPASS GH_TOKEN GITHUB_TOKEN
-            folder="$OUT_DIR"
-            export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
-            for caseid in annotations cloud contract;do
-              export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
-              mkdir -p "$OUT_DIR"
-              echo "Start $caseid $(date -u +%H%M%S)"
-              if [ "$caseid" = all ] || [ "$caseid" = tc1 ] || [ "$caseid" = tc2 ] || [ "$caseid" = resave ]; then
-                timeout 2700 node online-review-acceptance.mjs "$caseid" > "$OUT_DIR/case.log" 2>&1
-              elif [ "$caseid" = apicheck ];then
-                timeout 690 node qa-api.mjs >"$OUT_DIR/case.log" 2>&1
-              elif [ "$caseid" = contract ];then
-                PMS_CONTRACT_PROJECT_ID=AvevaMarineSample PLANT3D_API_BASE="$P3D_BASE" timeout 200 node_modules/.bin/tsx review-annotation-flow-contract.ts >"$OUT_DIR/case.log" 2>&1
-              else
-                timeout 1080 node supplement.mjs "$caseid" >"$OUT_DIR/case.log" 2>&1
-              fi
-              echo "$caseid $? $(date -u +%H%M%S)" >> "$folder/status.txt"
-              tail -1 "$folder/status.txt"
-            done
-          )
-          set -e
-          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
-
            set +e
-           remote 'bash -s' <measure.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <pinpoint.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -156,11 +144,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-measure
+          name: sealed-pinpoint
           path: sealed/
           retention-days: 2
           if-no-files-found: error
