@@ -1,0 +1,137 @@
+name: Ubuntu isolated acceptance
+on:
+  push:
+    branches: ['codex/ubuntu-stack-1218']
+    paths: ['.github/workflows/ubuntu-ops-1218.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect:
+    if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4a53638b18f98d1e655ba83825095a1a5e4d4658
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - name: Install transport
+        run: |
+          command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
+      - name: Fetch the exact deployed web acceptance suite
+        uses: actions/checkout@v4
+        with:
+          repository: happyrust/plant3d-web
+          ref: 653c9b96515874cc65ad864ea490875f7d684e48
+          path: web
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Prepare standalone browser tests
+        run: |
+          set -euo pipefail
+          command -v google-chrome
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+          mkdir -p "$RUNNER_TEMP/run"
+          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
+          cd "$RUNNER_TEMP/run"
+          npm install --ignore-scripts --no-fund --no-audit playwright@1.56.0
+      - name: reviewcases
+        id: remote
+        env:
+          SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
+        run: |
+          cat >reviewcases.sh <<'END_FILE'
+          set -euo pipefail
+          cd /opt/plant-monitor-20261218-4a53638b1
+          python3 stage/baseline.py check
+          python3 stage/sample.py
+          END_FILE
+          set -euo pipefail
+          umask 077
+          host=$(awk -F"'" '/^          REMOTE_HOST: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          user=$(awk -F"'" '/^          REMOTE_USER: / {print $2;exit}' .github/workflows/linux-binary.yml)
+          test -n "$host" && test "$user" = root && test -n "$SSHPASS"
+          ssh-keyscan -4 -T 12 -t ed25519 "$host" > "$RUNNER_TEMP/known" 2>/dev/null
+          test "$(ssh-keygen -lf "$RUNNER_TEMP/known" | awk '{print $2}')" = 'SHA256:pSXbGYrtw1WakJIdNl34P3P96gv3VqX4D6UrJWjOqRA'
+          opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
+          exec > "$RUNNER_TEMP/checked.txt" 2>&1
+          remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
+
+          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
+          mkdir -p "$OUT_DIR"
+          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
+          tunnel=$!
+          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
+          for poll in $(seq 1 30);do
+            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
+            kill -0 "$tunnel" || exit 3
+            sleep 1
+          done
+          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
+          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
+          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
+          set +e
+          (
+            cd "$RUNNER_TEMP/run"
+            unset SSHPASS
+            node online-review-acceptance.mjs smoke > "$OUT_DIR/smoke.log" 2>&1
+            echo "smoke=$?"
+            node online-review-acceptance.mjs all > "$OUT_DIR/all.log" 2>&1
+            echo "all=$?"
+            grep -hE '步骤|^✓ (TC|RESAVE|SMOKE)|^✗ (TC|RESAVE|SMOKE)|^fatal:' "$OUT_DIR/"*.log | cut -c1-144 | head -20
+          )
+          set -e
+          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
+
+           set +e
+           remote 'bash -s' <reviewcases.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           result=$?
+           set -e
+           echo "result=$result" >> "$GITHUB_OUTPUT"
+           exit "$result"
+      - name: Seal evidence
+        if: always()
+        run: |
+          set -euo pipefail
+          umask 077
+          cat >ops-public.pem <<'END_FILE'
+          -----BEGIN PUBLIC KEY-----
+          MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAtUBqSeSkIr+l4SC3eLVE
+          xm6LOPxveRER/VDLg8Bk1vqeC39tQkNs3n7eE0393GrMFuUiviW5KW6x5Dc5GXZa
+          p7/YLNWTqfpgTQfbJHaWPV3zOkRADQ30B5dGGDHQG+e10txv83MvzYjBO/DB69Yt
+          s9WDMyk3J4dJ+m5ZexyL+WmNoiMHEtcJlNBX+QMDYQQXoVnYLFkiqbhTkxQ9KQD1
+          RvZ0RM1/IRhAW6xXbh5++EVg1yMgkgfq0HF0p34DnhUskWnU80zuuJAnXgO0qmPC
+          ot5FkxF4q094K2vOitx2DktnbJcoQnuLo8Bj0UCVn+uKLWn0ahgQAX3pxDc44NOH
+          aDo3cemCog7OS4C+p4TXOUk1a2MUfUIQ7QSLATIJodXXdamGg/7lmEvytxuBzBeZ
+          Zsm86LLYL7MQb60Hf+65kFVFiUKverGIxP4uzO+xgwtoIe3rzhRY71Eg+onFc1Th
+          LA7xJ4F7m4kqJCf021A64gRpuoWJlLdTD+WN0R25wN/NAgMBAAE=
+          -----END PUBLIC KEY-----
+          END_FILE
+          cat >seal.py <<'END_FILE'
+          import hashlib,hmac,os,subprocess,sys
+          from pathlib import Path
+          out=Path('sealed')
+          out.mkdir(exist_ok=True)
+          for f in sys.argv[1:]:
+              path=Path(f)
+              key=os.urandom(80)
+              blob=out/(path.name+'.enc')
+              pub=subprocess.check_output(['openssl','pkeyutl','-encrypt','-pubin','-inkey','ops-public.pem','-pkeyopt','rsa_padding_mode:oaep','-pkeyopt','rsa_oaep_md:sha256'],input=key)
+              blob.with_suffix('.key').write_bytes(pub)
+              subprocess.run(['openssl','enc','-aes-256-ctr','-K',key[:32].hex(),'-iv',key[32:48].hex(),'-in',str(path),'-out',str(blob)],check=True)
+              with blob.open('rb') as stream:
+                  mac=hmac.new(key[48:],digestmod=hashlib.sha256)
+                  for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
+              blob.with_suffix('.mac').write_bytes(mac.digest())
+          END_FILE
+          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-reviewcases
+          path: sealed/
+          retention-days: 2
+          if-no-files-found: error
