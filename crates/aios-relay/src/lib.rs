@@ -1234,10 +1234,12 @@ impl Relay {
             Some("done") => Some(InboxState::Done),
             Some("dead") => Some(InboxState::Dead),
             Some("superseded") => Some(InboxState::Superseded),
+            Some("quarantined") => Some(InboxState::Quarantined),
+            Some("settlement_pending") => Some(InboxState::SettlementPending),
             Some(_) => {
                 return Err(RelayError::InvalidParam {
                     param: "state",
-                    message: "state 只能是 pending、running、done、dead、superseded".into(),
+                    message: "state 只能是 pending、running、done、dead、superseded、quarantined、settlement_pending".into(),
                 });
             }
         };
@@ -1267,6 +1269,22 @@ impl Relay {
             return Err(RelayError::InboxNotFound);
         }
         Ok(())
+    }
+
+    /// 只读本轮活动涉及的文件头，避免把队列中的预期会话当成文件实况。
+    pub async fn file_sessions(&self, requested: Vec<(u32,String)>) -> std::collections::BTreeMap<u32,u32> {
+        let Some(ctx)=self.core.runtime.lock().await.as_ref().map(|r|r.shared.current()) else {return Default::default()};
+        tokio::task::spawn_blocking(move||{
+            let mut out=std::collections::BTreeMap::new();
+            for (dbnum,name) in requested {
+                if out.contains_key(&dbnum){continue;}
+                if let Some(path)=ctx.files.path_of(&name)
+                    && ctx.files.dbnum_of(&path)==Some(dbnum)
+                    && !landing::is_active(&path)
+                    && let Some(sn)=verify::latest_sesno_of(&path) {out.insert(dbnum,sn);}
+            }
+            out
+        }).await.unwrap_or_default()
     }
 
     pub async fn activity(&self, recent: Option<u32>) -> Result<ActivitySnapshot, RelayError> {

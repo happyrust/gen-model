@@ -953,3 +953,42 @@ async fn newest_backup_is_selected_by_swap_order() {
     a.relay.stop().await.unwrap();
     b.relay.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_saves_preserve_the_previous_two_sessions() {
+    let env = ClusterEnv::new(DateTime::from_timestamp(1750002000, 0).unwrap());
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+    let b = TestSite::new(&env, "b", "receiver", vec![], 9302);
+    let name = "scb6000_0001";
+    let src = a.db_path(name);
+    let dst = b.db_path(name);
+    write_synthetic_e3d_db(&src, 6000, 7);
+    std::fs::copy(&src, &dst).unwrap();
+    a.configure_and_activate("scb-pressure").await;
+    b.configure_and_activate("scb-pressure").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    for sn in 8..=207 {
+        let old = sha256_of(&dst);
+        env.clock.advance(Duration::from_secs(1));
+        assert_eq!(append_element_session(&src, 6000, sn+100), sn);
+        wait_until(Duration::from_secs(8), "换入并完成结算", || async {
+            latest_sesno(&dst) == Some(sn)
+             && b.relay.activity(Some(10)).await.unwrap().landed.iter()
+               .any(|r| r.sesno == Some(sn) && r.outcome == "landed")
+        }).await;
+        assert_eq!(sha256_of(&src),sha256_of(&dst));
+        assert!(std::fs::metadata(&dst).unwrap().permissions().readonly());
+        let backup = b.db_path(&format!("{name}.bak.s{}",sn-1));
+        assert_eq!(sha256_of(&backup),old);
+        assert!(!b.db_path(&format!("{name}.incoming")).exists());
+        if sn>9 {
+            wait_until(Duration::from_secs(2), "备份清理", || async {
+                !b.db_path(&format!("{name}.bak.s{}",sn-3)).exists()
+            }).await;
+        }
+    }
+    assert_eq!(b.relay.status().await.inbox.dead,0);
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
