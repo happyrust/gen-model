@@ -1404,7 +1404,7 @@ impl Commander {
         match cmd {
             Command::Up => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { no_init: Some(true), ..args() }, false),
             Command::Down { force } => self.job(JobKind::Down, JobKindName::Down, proto::JobArgs { force: Some(force), ..args() }, true),
-            Command::StartService(svc) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
+            Command::StartService(svc) | Command::RecoverService(svc, _) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
             Command::StopService { svc, force } => {
                 let a = proto::JobArgs { service: Some(wire_svc(svc)), force: Some(force), ..args() };
                 self.job(JobKind::Stop(svc), JobKindName::Stop, a, true)

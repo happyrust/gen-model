@@ -255,7 +255,7 @@ impl Watcher {
             Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => return,
             Command::Up => ("一键启动", Some(JobKind::Up)),
             Command::Down { .. } => ("全部停止", Some(JobKind::Down)),
-            Command::StartService(s) => ("启动服务", Some(JobKind::Start(*s))),
+            Command::StartService(s) | Command::RecoverService(s, _) => ("启动服务", Some(JobKind::Start(*s))),
             Command::StopService { svc, .. } => ("停止服务", Some(JobKind::Stop(*svc))),
             Command::RestartService(s) => ("重启服务", Some(JobKind::Restart(*s))),
             Command::Init { .. } => ("生成模型", Some(JobKind::Init)),
