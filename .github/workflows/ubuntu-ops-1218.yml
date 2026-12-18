@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 142
+    timeout-minutes: 9
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,193 +20,106 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: Fetch the exact deployed web acceptance suite
-        uses: actions/checkout@v4
-        with:
-          repository: happyrust/plant3d-web
-          ref: 653c9b96515874cc65ad864ea490875f7d684e48
-          path: web
-          sparse-checkout: |
-            scripts
-            .agents/skills/verify-plant3d-web
-            docs/verification/files
-            src
-          persist-credentials: false
-      - name: Prepare standalone browser tests
-        run: |
-          set -euo pipefail
-          command -v google-chrome
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq fonts-noto-cjk
-          mkdir -p "$RUNNER_TEMP/run"
-          cp web/scripts/online-review-acceptance.mjs "$RUNNER_TEMP/run/"
-          cp -R web/.agents web/scripts "$RUNNER_TEMP/run/"
-          cp -R web/docs "$RUNNER_TEMP/run/" || true
-          cp web/.agents/skills/verify-plant3d-web/scripts/supplement.mjs "$RUNNER_TEMP/run/"
-          cp web/scripts/review-annotation-flow-contract.ts "$RUNNER_TEMP/run/" || true
-          cd "$RUNNER_TEMP/run"
-          npm install --ignore-scripts --no-fund --no-audit playwright@1.58.2 tsx@4.21.0
-          cd "$RUNNER_TEMP/run"
-          python3 - <<'DIFF'
-          from pathlib import Path
-          Path('delta').write_text('--- supplement.mjs\n+++ supplement.mjs\n@@ -431,3 +431,3 @@\n     }, BRAN);\n-    await page.getByPlaceholder(\'输入编校审数据包名称...\').fill(`SUPP-${Date.now()}-attachments`);\n+    await page.getByRole(\'textbox\',{name:\'数据包名称\',exact:true}).fill(`SUPP-${Date.now()}-attachments`);\n     const submitBtn = page.locator(\'[data-guide="submit-btn"]\').first();\n')
-          DIFF
-          patch -p0 <delta
-          node --check supplement.mjs
-          cat >qa-api.mjs <<'END_FILE'
-          import fs from 'node:fs'
-          import {randomUUID,createHash} from 'node:crypto'
-          const root=process.env.P3D_BASE,project=process.env.P3D_PROJECT,file=process.env.OUT_DIR+'/http.json';
-          const report={run:'QAREVIEW-'+Date.now(),started:new Date().toISOString(),checks:[],forms:[]};
-          function record(){fs.writeFileSync(file,JSON.stringify(report,null,2))}
-          function check(id,test,ok,detail){report.checks.push({id,name:test,verdict:ok===true?'VERIFIED':ok===null?'INCONCLUSIVE':'NOT VERIFIED',detail});record()}
-          async function call(method,path,body,bearer){
-           const h={Accept:'application/json'};
-           if(bearer)h.Authorization='Bearer '+bearer;
-           if(body && !(body instanceof FormData))h['Content-Type']='application/json';
-           const r=await fetch(root+path,{method,headers:h,body:body instanceof FormData?body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(35000),redirect:'error'});
-           let j=await r.json().catch(()=>({}));
-           return {http:r.status,ok:r.ok&&j?.success!==false,j,x:j?.data??j};
-          }
-          const post=(p,body,t)=>call('POST',p,body,t),get=(p,t)=>call('GET',p,undefined,t),rev='/api/review',taskBase=rev+'/tasks';
-          const actors={SJ:'sj',JH:'jd',SH:'sh',PZ:'pz'},tokens={};
-          const actor=id=>({id,name:id,roles:actors[id]});
-          const summary=r=>({http:r.http,passed:r.x.passed,status:r.x.task_status,form:r.x.form_status,node:r.x.current_node,code:r.x.block_code||r.j.code||r.j.error_code});
-          const sync=(entry,role,action,next,verify=false)=>post(rev+'/workflow/'+(verify?'verify':'sync'),{form_id:entry.formId,action,token:tokens[role],actor:actor(role),comments:'联调验收 '+action,...(next?{next_step:{assignee_id:next,name:next,roles:actors[next]}}:{})},tokens[role]);
-          async function draft(n){
-           const slot=await post(rev+'/embed-url',{project_id:project,user_id:'SJ',workflow_role:'sj',token:tokens.SJ});
-           const formId=slot.x?.query?.form_id;
-           if(!formId)throw new Error('FORM');
-           const title=report.run+'-'+n;
-           const body={title,modelName:title,description:'三维校审流程自动化验收，独立测试数据',priority:'medium',formId,components:[{id:'24381_145018',name:'BRAN 24381/145018',type:'BRAN',refNo:'24381_145018'}]};
-           const r=await post(taskBase,body,tokens.SJ);
-           const taskId=r.j?.task?.id||r.j?.task?.logical_id;
-           if(!r.ok||!taskId)throw new Error('DRAFT_'+r.http);
-           const e={formId,taskId,title};report.forms.push(e);record();
-           return {...e,body};
-          }
-          async function snap(e){
-           const r=await sync(e,'SJ','query');
-           const w=await get(taskBase+'/'+e.taskId+'/workflow',tokens.SJ);
-           const d=await get(taskBase+'/'+e.taskId,tokens.SJ);
-           const task=d.x.task||d.x;
-           if(!r.ok||!w.ok||!d.ok||r.x.task_id!==e.taskId||!Array.isArray(w.x.history))throw new Error('READBACK '+JSON.stringify([summary(r),w.http,d.http,Object.keys(w.x||{}),r.x?.task_id===e.taskId,String(r.j.message||r.j.error||'').slice(0,112)]));
-           return {node:r.x.current_node,status:r.x.task_status,form:r.x.form_status,task:task.title,count:task.components?.length,attachments:task.attachments?.length??0,events:w.x.history.map(h=>[h.node,h.action,h.operatorId||h.operator_id])}
-          }
-          function denied(r){return [400,401,403,404,409,422].includes(r.http)||r.j.success===false||r.x?.passed===false||[400,401,403,404,409,422].includes(r.j?.code)}
-          async function unchanged(e,id,name,act){
-           const before=await snap(e);const r=await act();const after=await snap(e);
-           const same=JSON.stringify(before)===JSON.stringify(after);
-           check(id,name,same&&denied(r),{...summary(r),same});
-           if(!same)throw new Error('SIDE_EFFECT_'+id)
-          }
-          function fileBody(e,name,bytes,type,extra={}){
-           const data=new FormData();data.set('taskId',e.taskId);data.set('formId',e.formId);data.set('fileType','markup');
-           for(const [k,v] of Object.entries(extra))data.set(k,v)
-           data.set('file',new Blob([bytes],{type}),name);return data;
-          }
-          const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=','base64');
-          const blobPath=rev+'/attachments';
-          async function attempt(name,fn){try{await fn()}catch(e){report.checks.push({id:name,name:'测试前置或回读中断',verdict:'INCONCLUSIVE',detail:String(e.message).split('?')[0].slice(0,270)});record()}}
-          if(!root.endsWith(':31684')||project!=='AvevaMarineSample')throw Error('not isolated');
-          const h=await get('/api/v1/health');
-          if(!h.x?.build_id?.includes('4a53638b1'))throw Error('wrong build');
-          for(const id of Object.keys(actors)){
-           const m=await post('/api/auth/token',{project_id:project,user_id:id,user_name:id,role:actors[id]});
-           if(!m.x.token)throw Error('login');
-           tokens[id]=m.x.token;
-           const v=await post('/api/auth/verify',{token:tokens[id]});
-           check('G-'+id,'测试身份 '+id+' 签发和校验',v.ok&&v.x?.valid!==false&&JSON.stringify(v.x).includes(id),{http:v.http,keys:Object.keys(v.x).filter(x=>!x.includes('token'))});
-          }
-          await attempt('access',async()=>{
-           const e=await draft('权限');
-           await unchanged(e,'G5','匿名保存应拒绝且草稿不变',()=>post(taskBase,{...e.body,title:'不应落库'}));
-           await unchanged(e,'G6','错误身份的校对人不能改设计草稿',()=>post(taskBase,{...e.body,title:'非设计测试修改'},tokens.JH));
-           await unchanged(e,'G7','校对人不能替设计发起送审',()=>sync(e,'JH','active','JH',true));
-           await unchanged(e,'G8','不能从编制直接进入批准',()=>sync(e,'SJ','active','PZ',true));
-           const before=await snap(e);const r=await sync(e,'SJ','active','JH',true);const after=await snap(e);
-           check('G9','送审预验证不改变任务和历史',r.x.passed===true&&JSON.stringify(before)===JSON.stringify(after),summary(r))
-           const sent=await sync(e,'SJ','active','JH');const cur=await snap(e);
-           check('G10','送审后只产生一次编制提交',sent.ok&&cur.node==='jd'&&cur.events.length===1,cur);
-           await unchanged(e,'G11','未轮到的审核人不能代校对流转',()=>sync(e,'SH','agree','SH',true));
-           await unchanged(e,'G12','已送审的单禁止设计覆盖',()=>post(taskBase,{...e.body,title:'被拦截的测试改名'},tokens.SJ));
-           const idem=await sync(e,'SJ','active','JH');const afterDup=await snap(e);
-           check('G13','重复送审不重复增加历史',JSON.stringify(cur)===JSON.stringify(afterDup),{...summary(idem),after:afterDup});
-          });
-          await attempt('terminal',async()=>{
-           const e=await draft('终态');
-           for(const [u,a,n] of [['SJ','active','JH'],['JH','agree','SH'],['SH','agree','PZ'],['PZ','agree']]){
-            const r=await sync(e,u,a,n,true);if(!r.x.passed)throw Error('PRECHECK_'+u+' '+JSON.stringify(summary(r))+' '+String(r.j.message||r.j.error||'').slice(0,110));
-            const s=await sync(e,u,a,n);if(!s.ok)throw Error('SYNC_'+u);
-           }
-           const end=await snap(e);
-           check('T1','终态单据和任务一致且历史有四步',end.status==='approved'&&end.form==='approved'&&end.events.length===4,end);
-           await unchanged(e,'T2','已批准单不可重新编辑',()=>post(taskBase,{...e.body,title:'批准后覆盖反例'},tokens.SJ));
-           const dup=await sync(e,'PZ','agree');const after=await snap(e);
-           check('T3','重复批准不产生另一条批准记录',JSON.stringify(after)===JSON.stringify(end),{...summary(dup),after});
-           await unchanged(e,'T4','已批准后不能驳回',()=>sync(e,'PZ','return','SJ',true));
-          });
-          await attempt('stop',async()=>{
-           const e=await draft('终止');
-           await sync(e,'SJ','active','JH');
-           const stop=await sync(e,'JH','stop');const t=await snap(e);
-           check('T5','终止任务后查询终态及操作历史',stop.ok&&['stopped','cancelled','terminated','canceled'].includes(t.status)&&t.events.length>=2,{...summary(stop),after:t});
-           if(['stopped','cancelled','terminated','canceled'].includes(t.status))await unchanged(e,'T6','终止后不再允许继续送审',()=>sync(e,'SJ','active','JH',true));
-          });
-          await attempt('files',async()=>{
-           const e=await draft('附件验证');
-           for(const [id,name,bytes,type] of [['U1','empty.png',Buffer.alloc(0),'image/png'],['U2','bad.png',Buffer.from('review test'), 'image/png'],['U3','unknown.xyz',Buffer.from('review test'),'text/plain']]){
-            const r=await post(blobPath,fileBody(e,name,bytes,type),tokens.SJ);check(id,'拒绝无效测试附件 '+name,denied(r),{http:r.http,accepted:r.ok});
-           }
-           const r=await post(blobPath,fileBody(e,'check.png',png,'image/png'),tokens.SJ);
-           const a=r.j?.attachment||r.x?.attachment;const out={http:r.http,accepted:r.ok,code:r.j?.code||r.j?.error_code};
-           if(a?.url?.startsWith('/files/review_attachments/')){
-            const d=await fetch(root+a.url,{redirect:'error'});const raw=Buffer.from(await d.arrayBuffer());out.same=d.ok&&raw.equals(png);
-           }
-           check('U4','已存在任务追加有效 PNG 并逐字节回读',r.ok&&out.same===true,out);
-           const n=await snap(e);check('U5','附件回读与任务投影一致',r.ok?n.attachments===1:null,n);
-          });
-          await attempt('mixed',async()=>{
-           const e=await draft('两库回显');
-           async function results(refs){
-            const r=await post('/api/v1/model/records',{generation_roots:refs,limit:100});
-            return {http:r.http,rows:r.x?.records?.length,why:String(r.j?.message||r.j?.error||'').slice(0,174)}
-           }
-           const [a,b,both]=await Promise.all([results(['24381_145018']),results(['24384_24935']),results(['24381_145018','24384_24935'])]);
-           check('M1','分库查询分别检查记录服务',a.http===200&&b.http===200,{a,b});
-           check('M2','记录接口显式拒绝跨库合批',both.http===400,both)
-           const old=await snap(e);
-           await unchanged(e,'R1','缺少下一处理人时不推进',()=>sync(e,'SJ','active',undefined,true));
-           await unchanged(e,'R2','未送审时不能直接同意',()=>sync(e,'SJ','agree','JH',true));
-           const a1=await sync(e,'SJ','active','JH');
-           if(!a1.ok)throw Error('SUBMIT_ERROR '+a1.http);
-           const b1=await sync(e,'JH','return','SJ');
-           const back=await snap(e);
-           check('R3','退回到设计且保留过往历史',b1.ok&&back.node==='sj'&&back.events.length===2,back);
-           const a2=await sync(e,'SJ','active','JH');
-           const b2=await sync(e,'JH','return','SJ');
-           const back2=await snap(e);
-           check('R4','第二次退回仍能回到设计',a2.ok&&b2.ok&&back2.node==='sj'&&back2.events.length===4,back2);
-           for(const [who,act,next] of [['SJ','active','JH'],['JH','agree','SH'],['SH','agree','PZ'],['PZ','agree']]){
-             const p=await sync(e,who,act,next,true);
-             if(p.x.passed!==true)throw Error('UNEXPECTED_DENIAL_'+who+' '+p.http);
-             await sync(e,who,act,next);
-           }
-           const done=await snap(e);
-           check('R5','两次驳回后共八条流转记录，终态一致',done.status==='approved'&&done.form==='approved'&&done.events.length===8,done);
-          });
-          report.finished=new Date().toISOString();report.summary=Object.fromEntries(['VERIFIED','NOT VERIFIED','INCONCLUSIVE'].map(v=>[v,report.checks.filter(x=>x.verdict===v).length]));record();
-          END_FILE
-      - name: httpcases3
+      - name: proxycheck
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >httpcases3.sh <<'END_FILE'
+          cat >proxycheck.sh <<'END_FILE'
           set -euo pipefail
           cd /opt/plant-monitor-20261218-4a53638b1
-          python3 stage/baseline.py check || echo 'baseline changed since deployment, investigate'
-          curl -fsS --max-time 12 http://127.0.0.1:31684/api/review/health | jq '{status,database}'
+          python3 stage/baseline.py check
+          cd inst
+          python3 - <<'PY'
+          import os,sys,subprocess,stat,pwd,grp,json,hashlib,secrets,uuid,struct,zlib,urllib.request as u,urllib.error,tempfile,shutil,time,pathlib,socket
+          from pathlib import Path
+          sys.path.insert(0,'../stage')
+          from sample import request
+          assert request(31682,'/api/v1/health')['build_id'].find('4a53638b1')>=0
+          assert request(31684,'/api/review/health')['status']=='ok'
+          ng=Path('bin/nginx/nginx')
+          manifest=json.loads(Path('release.json').read_text())
+          sha=hashlib.file_digest(ng.open('rb'),'sha256').hexdigest()
+          assert sha==next(c['sha256'] for c in manifest['components'] if c['id']=='nginx')
+          uinfo=pwd.getpwnam('nobody')
+          uid=uinfo.pw_uid
+          gid=uinfo.pw_gid
+          for p in ['.','work','work/nginx','work/nginx/temp','work/nginx/temp/client_body','www']:
+           d=Path(p)
+           if d.exists():print('TRAVERSE',p,oct(d.stat().st_mode&511),d.stat().st_uid,subprocess.run(['runuser','-u','nobody','--','test','-x',str(d.absolute())]).returncode==0)
+          def call(port,path,body,token=None,ct='application/json'):
+           b=body if isinstance(body,bytes) else json.dumps(body).encode()
+           h={'Content-Type':ct}
+           if token:h['Authorization']='Bearer '+token
+           q=u.Request('http://127.0.0.1:'+str(port)+path,headers=h,data=b)
+           try:
+            with u.urlopen(q,timeout=45) as r:s=r.status;raw=r.read()
+           except urllib.error.HTTPError as e:s=e.code;raw=e.read()
+           try:j=json.loads(raw)
+           except:j={}
+           return s,j
+          def testfile(size):
+           def chunk(a,b):return struct.pack('!I',len(b))+a+b+struct.pack('!I',zlib.crc32(a+b)&0xffffffff)
+           bits=b''.join(b'\0'+secrets.token_bytes(size*3) for i in range(size))
+           return b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(bits))+chunk(b'IEND',b'')
+          def perform(port,form,token,data):
+           boundary=uuid.uuid4().hex
+           b=('--'+boundary+'\r\nContent-Disposition: form-data; name="formId"\r\n\r\n'+form+'\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="fileType"\r\n\r\nmarkup\r\n--'+boundary+'\r\nContent-Disposition: form-data; name="file"; filename="onlyqa.png"\r\nContent-Type: image/png\r\n\r\n').encode()+data+('\r\n--'+boundary+'--\r\n').encode()
+           s,j=call(port,'/api/review/attachments',b,token,'multipart/form-data; boundary='+boundary)
+           row={'bytes':len(data),'http':s}
+           a=j.get('attachment') or {}
+           if s==200 and a.get('url','').startswith('/files/review_attachments/') and a.get('id','').startswith('att-'):
+            with u.urlopen('http://127.0.0.1:31684'+a['url'],timeout=20) as rr:row['same']=rr.read()==data
+            req=u.Request('http://127.0.0.1:31682/api/review/attachments/'+a['id'],method='DELETE',headers={'Authorization':'Bearer '+token})
+            try:
+             with u.urlopen(req,timeout=20) as rep:row['cleanup']=rep.status
+            except urllib.error.HTTPError as e:row['cleanup']=e.code
+           return row
+          s,m=call(31682,'/api/auth/token',{'project_id':'AvevaMarineSample','user_id':'SJ','user_name':'SJ','role':'sj'})
+          token=m['data']['token']
+          s,m=call(31682,'/api/review/embed-url',{'project_id':'AvevaMarineSample','user_id':'SJ','workflow_role':'sj','token':token})
+          form=m['data']['query']['form_id']
+          with tempfile.TemporaryDirectory(prefix='plant-qa-') as path:
+           temp=Path(path)
+           shutil.copyfile(ng,temp/'nginx')
+           (temp/'nginx').chmod(0o755)
+           (temp/'logs').mkdir()
+           for file in [temp,temp/'logs']:os.chown(file,uid,gid)
+           with socket.socket() as sock:
+            sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
+           conf=f'''worker_processes 1;
+          pid logs/test.pid;
+          error_log logs/test.log;
+          events {{ worker_connections 64; }}
+          http {{
+           client_body_temp_path temp;
+           proxy_temp_path proxy;
+           fastcgi_temp_path fastcgi;
+           uwsgi_temp_path uwsgi;
+           scgi_temp_path scgi;
+           client_max_body_size 51m;
+           server {{ listen 127.0.0.1:{port};
+           location = /api/review/attachments {{ client_body_buffer_size 128k; proxy_pass http://127.0.0.1:31682; }}
+           location / {{ return 404; }}
+           }}
+          }}'''
+           (temp/'qa.conf').write_text(conf)
+           (temp/'qa.conf').chmod(0o644)
+           proc=subprocess.Popen([str(temp/'nginx'),'-p',path+'/','-c','qa.conf','-g','daemon off;'],user=uid,group=gid,extra_groups=[],stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+           try:
+            for _ in range(50):
+             if proc.poll()!=None:raise RuntimeError('nginx exited '+proc.stderr.read().decode()[:200])
+             with socket.socket() as sock:
+              if sock.connect_ex(('127.0.0.1',port))==0:break
+             time.sleep(.1)
+            summary=[]
+            for dim in [30,256,680]:
+             data=testfile(dim)
+             summary.append({'existing':perform(31684,form,token,data),'scratch':perform(port,form,token,data),'direct':perform(31682,form,token,data)})
+            print('CONTROL',json.dumps(summary))
+           finally:
+            if proc.poll()==None:proc.terminate();proc.wait(timeout=12)
+          PY
           END_FILE
           set -euo pipefail
           umask 077
@@ -219,48 +132,8 @@ jobs:
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
-          export P3D_BASE=http://127.0.0.1:31684 P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome OUT_DIR="$RUNNER_TEMP/evidence"
-          mkdir -p "$OUT_DIR"
-          sshpass -e ssh "${opts[@]}" -o ExitOnForwardFailure=yes -nNT -L 127.0.0.1:31684:127.0.0.1:31684 "$user@$host" </dev/null &
-          tunnel=$!
-          trap 'kill "$tunnel" 2>/dev/null || true' EXIT
-          for poll in $(seq 1 30);do
-            if curl -fsS --max-time 8 "$P3D_BASE/version.json" 2>/dev/null | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"' >/dev/null;then break;fi
-            kill -0 "$tunnel" || exit 3
-            sleep 1
-          done
-          curl -fsS "$P3D_BASE/version.json" | jq -e '.commit=="653c9b96515874cc65ad864ea490875f7d684e48"'
-          curl -fsS "$P3D_BASE/api/v1/health" | jq -e '.status=="ok" and (.build_id|contains("4a53638b1"))'
-          curl -fsS "$P3D_BASE/api/review/health" | jq -e '.status=="ok" and .database=="healthy"'
-
-          set +e
-          (
-            cd "$RUNNER_TEMP/run"
-            unset SSHPASS GH_TOKEN GITHUB_TOKEN
-            folder="$OUT_DIR"
-            export P3D_PROJECT=AvevaMarineSample P3D_BROWSER_CHANNEL=chrome BROWSER_CHANNEL=chrome SUPP_BROWSER_CHANNEL=chrome CHANNEL=chrome
-            for caseid in apicheck;do
-              export OUT_DIR="$folder/$caseid" SUPP_OUT_DIR="$folder/$caseid" SUPP_OUT="$folder/$caseid" P3D_OUT_DIR="$folder/$caseid"
-              mkdir -p "$OUT_DIR"
-              echo "Start $caseid $(date -u +%H%M%S)"
-              if [ "$caseid" = all ] || [ "$caseid" = tc1 ] || [ "$caseid" = tc2 ] || [ "$caseid" = resave ]; then
-                timeout 2700 node online-review-acceptance.mjs "$caseid" > "$OUT_DIR/case.log" 2>&1
-              elif [ "$caseid" = apicheck ];then
-                timeout 690 node qa-api.mjs >"$OUT_DIR/case.log" 2>&1
-              elif [ "$caseid" = contract ];then
-                PMS_CONTRACT_PROJECT_ID=AvevaMarineSample PLANT3D_API_BASE="$P3D_BASE" timeout 200 node_modules/.bin/tsx review-annotation-flow-contract.ts >"$OUT_DIR/case.log" 2>&1
-              else
-                timeout 1080 node supplement.mjs "$caseid" >"$OUT_DIR/case.log" 2>&1
-              fi
-              echo "$caseid $? $(date -u +%H%M%S)" >> "$folder/status.txt"
-              tail -1 "$folder/status.txt"
-            done
-          )
-          set -e
-          tar -C "$OUT_DIR" -czf "$RUNNER_TEMP/review-evidence.tgz" .
-
            set +e
-           remote 'bash -s' <httpcases3.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <proxycheck.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -300,11 +173,11 @@ jobs:
                   for data in iter(lambda:stream.read(2**20),b''): mac.update(data)
               blob.with_suffix('.mac').write_bytes(mac.digest())
           END_FILE
-          python3 seal.py "$RUNNER_TEMP/checked.txt" "$RUNNER_TEMP/review-evidence.tgz"
+          python3 seal.py "$RUNNER_TEMP/checked.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-httpcases3
+          name: sealed-proxycheck
           path: sealed/
           retention-days: 2
           if-no-files-found: error
