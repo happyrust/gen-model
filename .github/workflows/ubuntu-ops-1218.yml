@@ -20,52 +20,53 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: compat
+      - name: prepare
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >compat.sh <<'END_FILE'
-          set -eo pipefail
-          base=/data/plant-stack-dev/r39-20261216
-          ls -lah "$base/r40" | awk '{print $5,$NF}' | head -35
-          find "$base/r40" -maxdepth 4 -type f \( -name 'release.json' -o -name '*.tar.gz' -o -name 'rs-server' -o -name 'stack.toml' \) -printf '%s %p\n' | head -25
-          cd "$base/out"
+          cat >prepare.sh <<'END_FILE'
+          set -euo pipefail
+          umask 077
+          stage=/opt/plant-monitor-20261218-4a53638b1
+          test "$(id -u)" = 0
+          test "$(uname -m)" = x86_64
+          test -d /data/plant-stack-dev/e3d/AvevaMarineSample
+          test "$(df -BM --output=avail /opt | tail -1 | tr -dc '0-9')" -gt 6500
+          for p in {31681..31685}; do test -z "$(ss -H -ltn "sport = :$p")";done
+          if ! test -e "$stage";then
+            mkdir -m 700 "$stage"
+            printf '4a53638b18f98d1e655ba83825095a1a5e4d4658\n' >"$stage/source"
+          fi
+          test -d "$stage" && test ! -L "$stage" && test "$(stat -c '%U:%a' "$stage")" = root:700
+          cd "$stage"
+          test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
+          mkdir -p stage out evidence
+          if ! test -f stage/transfer.pem; then openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out stage/transfer.pem 2>/dev/null; fi
+          openssl pkey -in stage/transfer.pem -pubout
+          echo "ready"
+          for bin in chromium-browser chromium google-chrome firefox node npm; do command -v "$bin" || true;done
           python3 - <<'PY'
-          import glob,hashlib,pathlib,json,tarfile,re
-          for dirname in ['.','../r40/out']:
-           for f in glob.glob(dirname+'/*.tar.gz'):
-            print('package',f,hashlib.file_digest(open(f,'rb'),'sha256').hexdigest())
-            with tarfile.open(f,'r:gz') as tar:
-             m=json.load(tar.extractfile(next(t for t in tar if t.name.count('/')==1 and t.name.endswith('/release.json'))))
-             print('versions',[(x['id'],x['version'],x.get('commit','')[:12]) for x in m['components']])
-             rs=[x for x in m['files'] if x['path'].startswith('rs-server/') or x['path']=='bin/rs-server']
-             print('rs',len(rs), [(x['path'],x['sha256']) for x in rs if x['path']=='bin/rs-server'])
-             print('rs_templates',[x['path'] for x in rs if not x['path'].startswith(('rs-server/web/','rs-server/assets/'))][:28])
-             print('sensitive filenames',[x['path'] for x in rs if x['path'].lower().endswith(('.toml','.key','.pem','config.json','.env','.token'))][:14])
-             print('files listed',len(m['files']))
+          import json,pathlib,tomllib,re
+          d=pathlib.Path('/data/plant-stack-dev/r39-20261216')
+          cfg=tomllib.load(open(d/'inst/config/DbOption.factory.toml','rb'))
+          print('settings', {k:v for k,v in cfg.items() if k in ('room_enabled','watch_dbnums','auto_initialize_new_dbnums','room_key_word','model_cache_mode','generate_mesh','enable_mesh','project_code','project_name','storage_mode','incremental','manual_commit')})
+          print('keys', [k for k,v in cfg.items() if isinstance(v,bool) and v])
+          for path in [d/'ubuntu-verified.json',d/'ubuntu-metrics.json']:
+           j=json.load(path.open())
+           for k in ('startup_to_ready','watermarks','final_health','rooms','health','low_memory_enforced','cgroups','rss_kib'):
+            if k in j: print(k,str(j[k])[:520])
+          print('r40 sources')
+          for p in (d/'r40/inputs').glob('*'): print(p.name,p.stat().st_size)
+          for p in (d/'r40/evidence').glob('*'): print(p.name,p.stat().st_size)
+          print('rs webpages')
+          data=json.load(open(d/'inst/release.json'))
+          print([x['path'] for x in data['files'] if x['path'].startswith('rs-server/web/')][:30])
           PY
-          cd "$base/inst"
-          du -sh /data/plant-stack-dev/e3d/AvevaMarineSample
-          readlink -f /data/plant-stack-dev/e3d/AvevaMarineSample
-          python3 - <<'PY'
-          import tomllib,os,glob,json,urllib.request
-          s=tomllib.load(open('stack.toml','rb'))
-          print('database env',s.get('database',{}).get('env',{}).keys())
-          for v in ('database','backend','rs_server','init','frontend','timeouts'):
-           print(v,list(s.get(v,{})))
-          print('memory',s['database'].get('memory_limit_mb'),{k:v for k,v in s['backend'].get('env',{}).items() if k in ['RAYON_NUM_THREADS','MALLOC_ARENA_MAX','AIOS_MEMORY_BUDGET_MB','AIOS_MEMORY_ENFORCE','AIOS_MODEL_READ_CONNECTIONS']})
-          print('config_set',list(s['backend'].get('config_set',{}).keys()))
-          for k in ('ubuntu-verified','ubuntu-geometry','ubuntu-metrics','port-plan'):
-           try:
-            r=json.load(open('../'+k+'.json')); print(k,list(r)[:32] if isinstance(r,dict) else type(r))
-            print({a:b for a,b in r.items() if a in ['dbnums','dbnum','room_count','rooms_ready','model_count','essential_ready','database','backend','rs_server','frontend','agent'] and isinstance(b,(int,list,bool))})
-           except Exception: pass
-          PY
-          cat /sys/fs/cgroup/cgroup.controllers
-          command -v openssl; command -v python3
-          grep -E 'MemTotal|MemAvailable|SwapFree' /proc/meminfo
-          sha256sum bin/rs-server; ls -la "$base/ops" | awk '{print $NF}' | head -19
+          stat -c '%U %a %n' /data/plant-stack-dev/ /data/plant-stack-dev/e3d /data/plant-stack-dev/e3d/AvevaMarineSample
+          grep 'MemAvailable' /proc/meminfo
+          getent passwd nobody | cut -d: -f1,3; command -v setpriv
+          for p in 31665 28600; do curl -fsS --max-time 4 "http://127.0.0.1:$p/v1/ping" | jq '{agent_version,schema}'; done
           END_FILE
           set -euo pipefail
           umask 077
@@ -78,7 +79,7 @@ jobs:
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
 
            set +e
-           remote 'bash -s' <compat.sh > "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <prepare.sh > "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -122,7 +123,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-compat
+          name: sealed-prepare
           path: sealed/
           retention-days: 2
           if-no-files-found: error
