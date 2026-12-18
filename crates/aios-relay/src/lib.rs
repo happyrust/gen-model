@@ -652,10 +652,15 @@ impl Relay {
         }
         let was_active = self.is_active().await;
         self.stop_inner().await;
-        self.core
-            .store
-            .retire_member()
-            .map_err(|e| RelayError::Internal(e.to_string()))?;
+        // 退组即使在台账不可用时也必须生效。先持久化撤销标记，下一次
+        // 激活须先隔离旧成员收件，再恢复新成员。此处不创建或修复台账。
+        config::atomic_write(&self.core.paths.root.join("membership.revoked"), b"revoked")
+            .map_err(|e| RelayError::Internal(format!("无法登记退组: {e}")))?;
+        if self.core.paths.sqlite.is_file() {
+            if let Err(err) = self.core.store.retire_member() {
+                log::warn!("退组后保留原台账，重新激活前必须完成隔离: {err}");
+            }
+        }
         remove_file_if_present(&self.core.paths.config, "relay.toml")?;
         remove_file_if_present(&self.core.paths.state, "state.json")?;
         log::info!("collab: 已退出协同 was_active={was_active}");
@@ -758,12 +763,21 @@ impl Relay {
             }
         }
         let activation = uuid::Uuid::new_v4().to_string();
-        if let Err(err) = self.core.store.bind_member(&config, &activation) {
+        let revoked = self.core.paths.root.join("membership.revoked");
+        let bind = || -> anyhow::Result<()> {
+            if revoked.try_exists()? {
+                self.core.store.retire_member()?;
+                std::fs::remove_file(&revoked)?;
+            }
+            self.core.store.bind_member(&config, &activation)?;
+            Ok(())
+        };
+        if let Err(err) = bind() {
             if let Some((_, h, stop, _, _)) = subscriber {
                 let _ = stop.send(true);
                 shutdown_task(h).await;
             }
-            return Err(err.into());
+            return Err(err);
         }
         inbound::housekeeping_at(self.core.paths.sqlite.clone(), self.core.clock.now_utc()).await;
 
