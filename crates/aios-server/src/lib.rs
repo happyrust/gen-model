@@ -1046,6 +1046,7 @@ async fn serve_with_ready(
         // 全标注类型的统一端点（plant3d-web#103 M7）：任意元素按 `[mbd_type_rules]` 判型、取归属对象，
         .route("/api/mbd/v2/object/{refno}", get(mbd::mbd_v2_object))
         .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
+        .route("/api/mbd/v2/object/{refno}/preview", post(mbd::mbd_v2_preview))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         .merge(match &review_persistence {
             review::db::ReviewPersistence::Ready { .. } => review::router().layer(axum::Extension(review::integration::RuleModelIdentity {

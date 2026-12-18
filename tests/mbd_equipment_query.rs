@@ -6,7 +6,6 @@
 mod mbd_db;
 
 use std::f64::consts::FRAC_PI_2;
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use aios_database::model::service::parse_refno;
@@ -731,7 +730,7 @@ fn stwalls_without_a_section_are_not_locating_walls() {
     let Some(set) = mbd_db::open(&["ams7997_0001"]) else {
         return;
     };
-    let template_db = Path::new(mbd_db::ACP000).join("acp7009_0001");
+    let template_db = mbd_db::sample_dirs()[1].join("acp7009_0001");
     if !template_db.is_file() {
         eprintln!("SKIP: {template_db:?} not present");
         return;
