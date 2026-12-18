@@ -1230,7 +1230,7 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
             .filter(|row| row.identity.contains("24384_103789")).count();
         let counts = [member_edges(&check.tables), member_edges(&fresh), member_edges(&rebuilt)];
         eprintln!("  [{what}] 24384/103789 增量、全新初始化、重新生成房间的边数 {counts:?}");
-        assert!(counts[0] >= 6 && counts.iter().all(|&n| n == counts[0]), "{counts:?}");
+        assert_eq!(counts, [6, 6, 6], "1941 的目标成员必须恰好恢复 6 条关系");
     }
     let differences=room_tables_differ(&check.tables,&rebuilt,ROOM_TABLE_TOLERANCE);
     assert!(differences.is_empty(),"[{what}] 增量与房间重建不一致 {differences:?}");

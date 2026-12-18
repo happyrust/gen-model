@@ -397,7 +397,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - 房间加载期间返回 `409 room_init_loading` 和 `Retry-After: 2`，调用方可等待后限时重试。入口和合并后的扫描启动前都会检查，后者可能已计入扫描轮数。该响应不代表受理。`room_init_blocked` 和 `room_init_degraded` 不应自动重试。
 - 每个服务实例按 `dbnums` 去重排序后的集合、监听范围、调试范围及 `allow_degraded_rooms` 合并请求。省略 `dbnums` 与显式空数组分开处理。项目、MDB 和命名空间在合并前校验。
 - 每个范围最多同时有一轮扫描和一轮待复扫。扫描已开始时到达的请求等待下一轮，以覆盖请求前的保存。同轮客户端收到相同回执，不能把多份回执里的 `enqueued` 数量相加。断开连接不取消已受理的工作。
-- 同一范围首次请求立即启动。重复请求按上次启动时间合并，扫描、目录和生成器后台核对的最小启动间隔均为 400 毫秒。后来请求不延后截止时间。若上一轮已超过间隔，待处理的下一轮可立即启动。没有请求时不补跑，读透刷新不加间隔。每组最多记住 8 个已空闲范围的下次启动时间，淘汰后可立即启动。不会沿用上次扫描的结果。
+- 同一范围首次请求立即启动。重复请求按上次启动时间合并，扫描的最小启动间隔为 400 毫秒。目录和生成器核对分别串行合并，扫描完成后不再增加等待间隔。后来请求不延后截止时间。若上一轮已超过间隔，待处理的下一轮可立即启动。没有请求时不补跑，读透刷新不加间隔。每组最多记住 8 个已空闲范围的下次启动时间，淘汰后可立即启动。不会沿用上次扫描的结果。
 - 最多同时处理 8 个不同范围。满载时同范围仍可合并，新范围收到 `503 update_scans_busy` 和 `Retry-After: 2`。扫描异常中断也返回该错误，重试前可查队列及任务号。
 - `202` 表示已受理。摄入模式的目录核对与生成器核对、读透模式的模型和缓存刷新分别合并并在后台执行。`GET /health` 与 `GET /queue` 的 `update_work` 均给出 `scans`、`catalogue`、`generator` 和 `read_through` 四组计数。`active_scopes` 为占用的范围数，`pending_rounds` 为待启动轮数，`oldest_ms` 为最长活动轮年龄。`started`、`completed`、`merged`、`rejected`、`failed` 为进程内累计值，`failed` 统计异常退出。业务核对结果另见 `catalogue_reconcile` 和 `generator_reconcile`。
 - 普通人工更新分组读取文件，按页核对已选库。候选唯一、文件身份与大小和修改时间一致、正的文件水位与显式应用水位相等，且有实际数据或同水位的空基线凭据时，未运行的库可跳过重复观察写入。此时不刷新 `scanned_at`、`updated_at` 或 `state_revision`。核验出错、资料不全或检测到变化时仍逐库裁决。重新解析和节点触发沿用各自的完整流程。
@@ -808,7 +808,7 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 
 重启后按 `rebuild_request_id` 在 `GET /api/v1/dbnums` 的 `rebuild_request` 中查询。每库保留最近一次请求，`task_id` 表示当前承接者。状态有 `pending`（含等待许可和退避）、`completed`（整库成功并提交模型水位）、`review`（文件身份或版本异常需核对）、`failed`（执行重试已达上限）。同源新增会话时先补数据，后按新目标整库生成。替换、回退或无法证明来源时不自动以新文件履行旧请求。模型水位相等不能代替一次人工重算。请求视图的 requested_at_ms 记录首次受理时间，probe_failures 统计连续源核对失败，attempts 统计当前目标的生成失败。只有生成失败消耗 model_whole_library_retry_limit，0 表示不限。处于 review 的请求再次提交时仍会核对原始源身份。
 
-数据窗口在业务写入前被同源新保存取代时，`state=yielded`、`result.yield_reason=source_advanced`。`frozen_sesno` 与 `successor_sesno` 分别标记两次目标，`superseded_by` 指向承接任务，后者的 `supersedes` 包含原任务。只有成功交接才报告让位。
+数据窗口在业务写入前被同源新保存取代时，`state=yielded`、`result.yield_reason=source_advanced`。`frozen_sesno` 与 `successor_sesno` 分别标记两次目标，`superseded_by` 指向承接任务，后者的 `supersedes` 包含原任务。只有成功交接才报告让位。来源文件被同库、同类型的新文件替换且已排好重初始化时，使用 `yield_reason=source_replaced`，`replacement_task_id` 与 `superseded_by` 指向同一后继。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不触发任何架构升级。
