@@ -47,8 +47,8 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.2.5' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.5' },
+  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.2.6' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.2.6' },
   { id: 'backend', label: '后端 aios-database', latestVersion: '0.2.3' },
   { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.12' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
@@ -57,6 +57,24 @@ export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-18-deploy-dash-0.2.6',
+    date: '2026-12-18',
+    headline: '本机网页快速部署与监控面板使用向导',
+    tag: 'deploy-dash 0.2.6',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.2.6 (Web 0.3.16)',
+        items: [
+          '在部署电脑上打开监控网页，点「快速部署」配置工程、启动服务。默认仅本机访问，必备数据就绪后自动进入监控部署面板。',
+          '在「使用向导」中查看在册房间数、选择设计库，按房间打开 Plant UI 三维模型。已有模型可直接查看，生成新模型前会提示确认库号。',
+          '展开「访问不了？检查数据库和服务端口」查看各项端口和状态，可直接进入对应设置与日志。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-16-deploy-dash-0.2.5',
     date: '2026-12-16',

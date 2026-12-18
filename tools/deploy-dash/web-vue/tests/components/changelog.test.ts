@@ -23,7 +23,7 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.5',
+      agent_version: '0.2.6',
       stack: { version: '0.5.12', root: '/opt/plant-stack' },
       services: [
         { name: 'backend', state: 'ok', version: '0.2.3+gabcdef123456' },
@@ -33,7 +33,7 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     });
     expect(live.every((b) => b.latest.length > 0)).toBe(true);
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.2.5:true');
+    expect(byComp['deploy-dash']).toBe('0.2.6:true');
     expect(byComp.backend).toBe('0.2.3:true');
     expect(byComp.stack).toBe('0.5.12:true');
     expect(byComp.frontend).toBe('0.2.14:true');
@@ -54,7 +54,7 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const prerelease = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.5-rc1',
+      agent_version: '0.2.6-rc1',
       services: [{ name: 'backend', state: 'ok', version: '0.2.3-rc1' }]
     });
     expect(prerelease.find((b) => b.comp === 'deploy-dash')?.upToDate).toBe(true);
@@ -65,6 +65,10 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
     const onlyStack = filterChangelogReleases(CHANGELOG_RELEASES, 'stack', '');
     expect(onlyStack.length).toBeGreaterThan(0);
     expect(onlyStack.every((r) => r.sections.every((s) => s.comp === 'stack'))).toBe(true);
+
+    const guide = filterChangelogReleases(CHANGELOG_RELEASES, 'deploy-dash', '快速部署');
+    expect(guide[0].sections[0].version).toBe('0.2.6 (Web 0.3.16)');
+    expect(guide[0].sections[0].items.join('')).toContain('检查数据库和服务端口');
 
     const migration = filterChangelogReleases(CHANGELOG_RELEASES, 'deploy-dash', '跨库迁移');
     expect(migration[0].sections[0].version).toBe('0.2.5 (Web 0.3.15)');

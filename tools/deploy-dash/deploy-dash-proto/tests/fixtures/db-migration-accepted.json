@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "agent_version": "0.2.5",
+  "agent_version": "0.2.6",
   "job_id": 23,
   "job": {
     "id": 23, "kind": "db_migration", "args": {}, "state": "running", "label": "数据迁移（1 张表）",
