@@ -10,7 +10,7 @@ jobs:
   inspect:
     if: github.repository == 'happyrust/gen-model' && github.event_name == 'push'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,108 +20,55 @@ jobs:
       - name: Install transport
         run: |
           command -v sshpass || (sudo apt-get update -qq && sudo apt-get install -y sshpass)
-      - name: stamp
+      - name: init
         id: remote
         env:
           SSHPASS: ${{ secrets.DEPLOY_REMOTE_PASS }}
         run: |
-          cat >stamp.sh <<'END_FILE'
+          cat >init.sh <<'END_FILE'
           set -euo pipefail
           umask 077
           cd /opt/plant-monitor-20261218-4a53638b1
           test "$(cat source)" = 4a53638b18f98d1e655ba83825095a1a5e4d4658
-          exec 9>stage/manifest.lock
-          flock -n 9
+          exec 8>stage/init.lock
+          flock -n 8
           python3 stage/baseline.py check
-          cat >stage/finalize.py <<'PYTHON'
-          import pathlib,hashlib,json,tarfile,os,shutil,datetime,tomllib,tempfile
-          from pathlib import Path
-          def sha(p):return hashlib.file_digest(p.open('rb'),'sha256').hexdigest()
-          def bytesum(data):return hashlib.sha256(data).hexdigest()
-          root=Path.cwd()
-          path=next((root/'out').glob('*.tar.gz'))
-          inst=root/'inst'
-          assert path.is_file() and not path.is_symlink()
-          before='04fb32d07eb3dbde1f825de7a78590850734ae4a6dd8e2be4d6bcf0a93d74a12'
-          mfile=next(path.parent.glob('*.release.json'))
-          doc=json.loads(mfile.read_bytes())
-          if sha(path)!=before:
-           assert doc.get('previous_delivery_sha256')==before
-           assert sha(path)==next(path.parent.glob('*.sha256')).read_text().split()[0]
-           print('already corrected');quit()
-          assert (inst/'release.json').read_bytes()==mfile.read_bytes()
-          version=next(c for c in doc['components'] if c['id']=='plant3d-web')
-          assert version['commit']=='653c9b96515874cc65ad864ea490875f7d684e48' and version['version']=='0.2.14'
-          meta={'version':version['version'],'commit':version['commit'],'buildDate':doc['created_at']}
-          version['built_at']=meta['buildDate']
-          doc['previous_delivery_sha256']=before
-          doc['created_at']=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
-          doc['source_note']='GenModel 4a53638b1, Linux stack 60a3c9a65, plant3d-web 653c9b9, plant-ui b66bd8f, rs-server e7f1a1e'
-          vbytes=(json.dumps(meta,indent=2)+'\n').encode()
-          def atomic(p,b,mode):
-           tmp=p.with_name(p.name+'.new')
-           tmp.write_bytes(b)
-           tmp.chmod(mode)
-           tmp.replace(p)
-          with tempfile.TemporaryDirectory(dir=root/'stage') as scratch:
-           tmp=Path(scratch)
-           with tarfile.open(path,'r:gz') as t:
-            assert all((f.isfile() or f.isdir()) and not f.name.startswith('/') and '..' not in Path(f.name).parts and f.name.split('/')[0]==doc['name'] for f in t)
-            t.extractall(tmp,filter='data')
-           d=tmp/doc['name']
-           members={x['path']:x for x in doc['files']}
-           for rel,record in members.items():
-            assert sha(d/rel)==record['sha256'],rel
-           assert sha(inst/'www/version.json')==members['www/version.json']['sha256']
-           (d/'www/version.json').write_bytes(vbytes)
-           txt=(d/'README.md').read_text()
-           start="""# Ubuntu 监控部署包
-
-          适用于 Ubuntu 24.04 x86_64。包含 SurrealDB、模型后端、rs-server、plant3d-web、plant-ui 和监控代理。默认只监听本机。解压时请为 nginx 的非特权工作进程保留对上层目录的穿越权限和对 www 的读取权限。
-
-          1. 在新的空目录解压。首次执行 ./configure-local.sh 生成随机数据库凭据，并妥善保管 stack.toml。
-          2. 在 stack.toml 中核对工程路径、名称、编码、MDB 以及四个服务的端口。并排部署时使用空闲端口并设置 guard.protect_ports。
-          3. 执行 ./stack.sh doctor 和 ./stack.sh up -NoInit。必备数据入库后执行 ./stack.sh smoke。
-          4. 执行 ./deploy-dash-agent --root . --listen 127.0.0.1:8600，在另一个终端使用 ./deploy-dash-agent show-token --root . 查看本机令牌。远程访问请用 SSH 端口转发。
-          5. 按需要执行 ./stack.sh init 8000 或 ./stack.sh init 7997，等待模型与数据均追平。用 ./stack.sh status -Json 核验。
-          6. 维护时先停止本实例的监控代理，再执行 ./stack.sh down。已有目录升级前请备份配置和持久数据。
-
-          """
-           (d/'README.md').write_text(start+txt[txt.index('## 日常'):])
-           for rel in ['README.md','www/version.json']:
-            members[rel].update(bytes=(d/rel).stat().st_size,sha256=sha(d/rel))
-           doc['total_bytes']=sum(x['bytes'] for x in doc['files'])
-           doc['totals']['bytes_without_manifest']=doc['total_bytes']
-           mb=(json.dumps(doc,ensure_ascii=False,indent=2)+'\n').encode()
-           (d/'release.json').write_bytes(mb)
-           new=tmp/'delivery.tar.gz'
-           with tarfile.open(new,'w:gz',compresslevel=4) as t:t.add(d,arcname=doc['name'])
-           computed=sha(new)
-           with tarfile.open(new,'r:gz') as t:
-            count=0
-            for f in t:
-             if not f.isfile(): continue
-             rel=f.name.split('/',1)[1]
-             b=t.extractfile(f).read()
-             if rel=='release.json':assert b==mb
-             else:assert bytesum(b)==members[rel]['sha256']
-             count+=1
-            assert count==doc['totals']['files']
-           old=Path('stage/unversioned')
-           old.mkdir(exist_ok=True)
-           for f in path.parent.glob('*'): os.link(f,old/f.name)
-           new.replace(path)
-           atomic(mfile,mb,0o600)
-           atomic(next(path.parent.glob('*.sha256')),(computed+'  '+path.name+'\n').encode(),0o600)
-           atomic(inst/'www/version.json',vbytes,0o644)
-           atomic(inst/'README.md',(d/'README.md').read_bytes(),0o644)
-           atomic(inst/'release.json',mb,0o644)
-           print(computed,count,doc['total_bytes'])
-          PYTHON
-          python3 stage/finalize.py
-          (cd out && sha256sum -c *.sha256)
-          curl -fsS --max-time 8 http://127.0.0.1:31684/version.json
+          systemctl is-active plant-1218-stack.service plant-1218-agent.service
+          for attempt in $(seq 1 120);do
+           if curl -fsS --max-time 10 http://127.0.0.1:31682/api/v1/health | jq -e '.status == "ok" and .essential_data.verdict=="ready" and .room_build.resident.status=="ready"' >/dev/null; then break;fi
+           sleep 4
+          done
+          cd inst
+          ./stack.sh status -Json | bin/jq -c '{services:[.services[]|{name,port,pid,state}],rooms,essential,storage_version}'
+          ./stack.sh smoke | tee ../evidence/smoke-start.txt
+          cd ..
           python3 stage/sample.py
+          python3 stage/sample.py >evidence/start-sample.json
+          python3 - <<'PYC'
+          import json
+          d=json.load(open('evidence/start-sample.json'))
+          print('check',d['status'],d['essential'],d['rooms'],d['watermarks'])
+          assert d['status']=='ok' and d['essential']['verdict']=='ready' and d['rooms']['status']=='ready' and not d['blocking'] and not d['degraded']
+          assert '4a53638b1' in d['build']
+          assert {int(m['dbnum']) for m in d['watermarks']}=={7997,8000}
+          PYC
+          test "$(awk '/MemAvailable/{print $2}' /proc/meminfo)" -gt 1340000
+          test ! -f evidence/design-started
+          cat >stage/initialize.sh <<'BASH'
+          set -euo pipefail
+          umask 077
+          trap 'echo $? > ../evidence/design-exit' EXIT
+          for db in 8000 7997;do
+            date -u >>../evidence/design-phase
+            echo "db=$db" >>../evidence/design-phase
+            ./stack.sh init "$db" > "../evidence/init-$db.log" 2>&1
+            echo "finished $db" >>../evidence/design-phase
+          done
+          BASH
+          systemd-run --quiet --unit=plant-1218-initialize --collect -p MemoryMax=156M -p CPUQuota=55% -p UMask=0077 --working-directory="$PWD/inst" /bin/bash "$PWD/stage/initialize.sh" 8>&-
+          date -u >evidence/design-started
+          cat evidence/design-started
+          python3 stage/verify.py >evidence/first-check.txt 2>&1 || tail -10 evidence/first-check.txt
           END_FILE
           set -euo pipefail
           umask 077
@@ -133,9 +80,129 @@ jobs:
           opts=(-o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/known" -o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=15 -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ForwardAgent=no)
           exec > "$RUNNER_TEMP/checked.txt" 2>&1
           remote() { sshpass -e ssh "${opts[@]}" "$user@$host" "$@"; }
+          cat >verify.py <<'END_FILE'
+          from sample import *
+          def check(b,n):
+           if not b:raise AssertionError(n)
+          def select(d,*keys):return {k:d[k] for k in keys if k in d}
+          def verify(full):
+           run={}
+           run['time']=now()
+           run['mode']='models' if full else 'startup'
+           manifest=json.loads((root/'release.json').read_text())
+           meta={c['id']:c for c in manifest['components']}
+           reqports={'database':31681,'backend':31682,'rs_server':31683,'frontend':31684}
+           ports=list(reqports.values())+[agent]
+           ping=request(agent,'/v1/ping')
+           check(ping['agent_version']==meta['deploy-agent']['version']=='0.2.6','agent mismatch')
+           run['ping']=ping
+           for ep in ['/v1/info','/v1/status']:
+            try:request(agent,ep)
+            except urllib.error.HTTPError as ex:
+             run[ep+'_anonymous']=ex.code
+             check(ex.code in (401,403), 'unexpected auth status')
+            else:raise AssertionError('anonymous access '+ep)
+           check(stat.S_IMODE(os.stat(root/'run/gui/agent.token').st_mode)==0o600,'token permissions')
+           check(stat.S_IMODE(os.stat(root/'stack.toml').st_mode)==0o600,'stack permissions')
+           login=request(agent,'/v1/info',True)
+           run['agent']=select(login,'agent_version','agent_started_at','name','stack_version','mock','backend','schema')
+           check(login['mock'] is False and Path(login['root']).resolve()==root and login['listen'].endswith(':31685'),'wrong agent')
+           check(login['agent_version']==ping['agent_version'],'different agents')
+           status=request(agent,'/v1/status',True)
+           check(status['project']['name']=='AvevaMarineSample','project')
+           run['project']=select(status['project'],'name','code','mdb','e3d_version')
+           run['services']=[]
+           for svc in status['services']:
+            run['services'].append(select(svc,'name','port','state','pid','enabled','ours','version','cpu_pct','mem_gb'))
+            check(svc['enabled'] and svc['state']=='ok' and svc['port']==reqports[svc['name']] and svc['pid']>0 and svc['ours'],'bad service '+str(run['services'][-1]))
+            check(Path('/proc',str(svc['pid']),'exe').resolve().is_relative_to(root),'foreign program')
+           check(len(status['services'])==len(reqports),'service count')
+           check(status['stack']['config_valid'] is not False and not status['stack']['first_run'],'stack config')
+           check(status['stack']['name']=='plant-monitor-1218-ams','stack identity '+status['stack']['name'])
+           run['ports']={}
+           for port in ports:
+            rows=subprocess.check_output(['ss','-Hlnt','sport = :'+str(port)],text=True).splitlines()
+            check(len(rows)==1 and rows[0].split()[3]=='127.0.0.1:'+str(port),'scope '+str(port))
+            run['ports'][port]='loopback'
+           html=request(agent,'/',raw=True)
+           check(b'0.3.16' in html and len(html)>50000,'embedded dashboard')
+           run['html']=dict(bytes=len(html),version='0.3.16',sha256=hashlib.sha256(html).hexdigest())
+           check(len(request(31681,'/version',raw=True))>2,'surreal')
+           check(b'2.1.4' in request(31681,'/version',raw=True),'surreal version')
+           check(b'id="app"' in request(31684,'/',raw=True),'nginx index')
+           check(len(request(31682,'/',raw=True))>100,'plant-ui index')
+           health=request(31682,'/api/v1/health')
+           proxy=request(31684,'/api/v1/health')
+           check(health['status']==proxy['status']=='ok','backend unhealthy')
+           check(health['build_id']==proxy['build_id']==meta['backend']['build_id'],'backend provenance '+str(health['build_id']))
+           check(health['sul_db']['connected'] is True,'sul_db connected')
+           check(not health.get('blocking_conditions') and not health.get('degraded_sections'),'degradation')
+           run['health']=select(health,'build_id','version','status','blocking_conditions','degraded_sections','init_state','ready')
+           run['health']['initialization']=select((health.get('initialization') or {}),'status','model_ready','phase')
+           run['health']['proxy_matches']=True
+           run['health']['database_connected']=True
+           check(tomllib.load((root/'work/backend/DbOption.toml').open('rb'))['store_mode']=='rocksdb','persistence')
+           run['health']['store_mode']='rocksdb'
+           for p in (31682,31684):
+            check(request(p,'/api/review/health',raw=True),'review health')
+           rs=request(31683,'/api/metadata/meta')
+           check(rs['database']['address'].rstrip('/').endswith(':31681'),'metadata target')
+           check(rs['project']['name']=='AvevaMarineSample','metadata project')
+           check(request(31683,'/api/metadata/codebook',raw=True),'codebook')
+           run['metadata']=dict(version=rs['version'],project=rs['project']['name'],database_port=31681,codebook_http=200)
+           check(str(rs['version']) in ('0.2','0.2.4') and hashlib.file_digest(open(root/'bin/rs-server','rb'),'sha256').hexdigest()==meta['rs-server']['sha256'],'metadata binary version')
+           run['metadata']['binary_version']=meta['rs-server']['version']
+           v=request(31684,'/version.json')
+           check(v['version']==meta['plant3d-web']['version'] and v['commit']==meta['plant3d-web']['commit'],'www release')
+           run['frontend']=v
+           run['endpoints']=['database/version','plant3d-web','plant-ui','/api/v1/health','proxy/api/v1/health','/api/review/health','proxy/api/review/health','/api/metadata/meta','/api/metadata/codebook','/v1/ping','/v1/info','/v1/status','/v1/rooms','/v1/dbnums']
+           e=health['essential_data']
+           run['essential']=select(e,'verdict','total','reached','failed','behind')
+           check(e['verdict']=='ready' and e['total']==e['reached'] and e['total']>0 and not e.get('failed'),'essential')
+           be=status['backend']
+           check(be['status']=='ok' and be['storage_caught_up'] and be['essential_verdict']=='ready','snapshot status')
+           rooms=request(agent,'/v1/rooms?fresh=1',True,timeout=50)
+           check(rooms['state']=='ok' and rooms['generation']==be['room_generation'],'room generation')
+           check(be['room_status']=='ready' and be['room_rooms']==len(rooms['rooms']) and len(rooms['rooms'])>0,'room totals')
+           r=health['room_build']['resident']
+           run['rooms']=select(r,'status','rooms','panels_ready','registered_panels','panels_with_geometry','missing_panels','unusable_panels','mesh_warm_failed','owed_dbnums')
+           run['rooms'].update(agent_count=len(rooms['rooms']),generation_match=True,counts=rooms.get('counts'),panel_missing=sum(len(room.get('missing_panel_refnos') or []) for room in rooms['rooms']),members=sum(room.get('member_count') or 0 for room in rooms['rooms']))
+           check(not run['rooms']['panel_missing'] and not rooms.get('owed_dbnums'),'missing panel or room debt')
+           check(r['status']=='ready' and not any(r.get(k) for k in ('missing_panels','unusable_panels','mesh_warm_failed')),'geometry failure')
+           db=request(agent,'/v1/dbnums',True)
+           check(db.get('dbnums') and db.get('at'),'monitor dbnums')
+           run['monitor_dbnums']=len(db['dbnums'])
+           run['snapshot_refresh']=[status['seq']]
+           seq=status['seq']
+           for i in range(3):
+            try:
+             update=request(agent,'/v1/status?since='+str(seq),True,timeout=32)
+             check(update['instance']==status['instance'] and update['seq']>seq,'stale agent')
+             seq=update['seq']
+             run['snapshot_refresh'].append(seq)
+             if len(run['snapshot_refresh'])==3:break
+            except urllib.error.HTTPError as ex:
+             if ex.code!=304:raise
+           check(seq>status['seq'],'status unchanged')
+           run['summary']=snap(True)
+           check('http_error' not in run['summary'],'fresh snapshot')
+           if full:
+            marks=run['summary']['watermarks']
+            check({int(m['dbnum']) for m in marks}=={7997,8000},'expected design databases')
+            for m in marks:
+             check(m.get('initialized') and m['model_verdict']=='in_sync' and m['file_latest_sesno']==m['applied_sesno']==m['model_sesno'] and not m['model_dead_roots'] and not m['model_chasing_roots'],'watermark '+str(m))
+            check(run['rooms']['members']>0,'membership')
+           check(not any(g['oom_kill'] for g in run['summary']['cgroups'].values()),'memory kill')
+           print(json.dumps(run,ensure_ascii=False,indent=2))
+           (out/('verified-'+run['mode']+'.json')).write_text(json.dumps(run,ensure_ascii=False,indent=2))
+          if __name__=='__main__':
+           verify('full' in sys.argv)
+          END_FILE
+
+          tar -cf - verify.py | remote 'umask 077; cd /opt/plant-monitor-20261218-4a53638b1/stage && tar -xf -'
 
            set +e
-           remote 'bash -s' <stamp.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
+           remote 'bash -s' <init.sh >> "$RUNNER_TEMP/checked.txt" 2>&1
            result=$?
            set -e
            echo "result=$result" >> "$GITHUB_OUTPUT"
@@ -179,7 +246,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sealed-stamp
+          name: sealed-init
           path: sealed/
           retention-days: 2
           if-no-files-found: error
