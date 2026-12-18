@@ -47,6 +47,7 @@ e3d-model = { path = "../../../vendor/e3d-model" }
 futures = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
+jsonwebtoken = "9.3.1"
 plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
 rayon = { workspace = true }
 reqwest = { workspace = true, optional = true }
