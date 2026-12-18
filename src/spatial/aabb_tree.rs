@@ -28,6 +28,28 @@ pub(crate) fn projected_tree_entry(record: &ProjectedGeometry) -> Option<RStarBo
     })
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_TREE_SYNC: (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+pub(crate) async fn snapshot_matches_pointers() -> bool {
+    let opt = aios_core::get_db_option();
+    let Ok(bytes) = std::fs::read(project_snapshot_file()) else { return false };
+    let (snapshot, tree) = decode_snapshot(&bytes, &opt.project_name, &opt.surreal_ns).unwrap();
+    let current = snapshot.header().matches(&read_db_spatial_fingerprint().await.unwrap());
+    let rows = scan_usable_pointers().await.unwrap().boxes;
+    let normalize = |list: Vec<RStarBoundingBox>| {
+        let mut out = list.iter().map(|e| bincode::serialize(&(e.refno, &e.noun, e.aabb)).unwrap()).collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    let equivalent = normalize(tree.iter().cloned().collect()) == normalize(rows);
+    assert!(!current || equivalent, "重启会误用与已提交指针不符的树，epoch={}", snapshot.epoch);
+    current && equivalent
+}
+
 /// 模型落库提交之后把树追上**内存投影**（ADR-072 D4，取代按已提交指针回读库的旧收敛）。
 /// （[`projected_tree_entry`]），`removed` 是被对账掉、房间边也一并清掉的来源。三步：
 /// 对齐条目数。调用点在事务**之后**：块没提交成功的组走不到这里（`persist_group` 出错即返回），
@@ -36,6 +58,11 @@ pub(crate) async fn converge_tree_after_persist(
     boxes: Vec<RStarBoundingBox>,
     removed: &[RefnoEnum],
 ) -> usize {
+    #[cfg(test)]
+    if let Ok((arrived, resume)) = BEFORE_TREE_SYNC.try_with(Clone::clone) {
+        arrived.notify_one();
+        resume.notified().await;
+    }
     let present = boxes
         .iter()
         .map(|entry| entry.refno)
