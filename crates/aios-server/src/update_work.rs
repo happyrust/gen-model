@@ -208,7 +208,9 @@ pub(crate) struct UpdateWork {
 // 快速追平的库也可能连续收到人工触发。限制重复扫描和两项后台核对的启动频率，
 // 不复用已完成的结果；慢轮次耗时超过间隔时，直接启动下一轮。
 const SCAN_INTERVAL: Duration = Duration::from_millis(400);
-const RECONCILE_INTERVAL: Duration = Duration::from_millis(750);
+// 两项核对与扫描同频，避免一轮新扫描又等上一轮的冷却时间。
+// 同范围仍只有一轮运行、一轮待处理，慢核对不会并发启动。
+const RECONCILE_INTERVAL: Duration = SCAN_INTERVAL;
 
 impl Default for UpdateWork {
     fn default() -> Self {
@@ -295,6 +297,25 @@ mod tests {
         tokio::task::yield_now().await;
         assert_eq!(group.snapshot()["completed"], 4 * MAX_SCOPES);
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_scan_does_not_pay_an_extra_reconcile_interval() {
+        let work = UpdateWork::default();
+        for group in [&work.catalogue, &work.generator] {
+            let mut first = group.request((), |()| async {}).unwrap();
+            first.changed().await.unwrap();
+            tokio::time::advance(SCAN_INTERVAL).await;
+            let start = Instant::now();
+            let mut last = group.request((), |()| async {}).unwrap();
+            let mut joined = group.request((), |()| async {}).unwrap();
+            last.changed().await.unwrap();
+            joined.changed().await.unwrap();
+            assert_eq!(start.elapsed(), Duration::ZERO);
+            assert_eq!(group.snapshot()["completed"], 2);
+            assert_eq!(group.snapshot()["merged"], 1);
+            assert_eq!(group.snapshot()["active_scopes"], 0);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -735,6 +735,8 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
         model_verdict: Some("in_sync".into()),
         model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
         remainder_task_id: Some("next".into()),
+        source_handoff: None,
+        keep_marker: false,
         model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
@@ -949,7 +951,9 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     };
     let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
     let recovery_intent = at("effective_job.verify_write_state(prior_marker.as_ref())");
+    let checkpoint = at("aios_increment::write_state::begin_window_on(");
     let mark = at("aios_increment::write_state::mark_writing_on(");
+    assert!(recovery_intent < checkpoint && checkpoint < mark);
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
@@ -1368,10 +1372,11 @@ fn run_one_batch_books_data_failures_through_the_booking_verdict() {
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(
         body.contains("let retriable = retriable_root_failures(&result.units);")
-            && body.contains("let booking = data_failure_booking(job.intent, state, batch_status, retriable);"),
+            && body.contains("let booking = if state == TaskState::Yielded")
+            && body.contains("data_failure_booking(job.intent, state, batch_status, retriable)"),
         "连败账的去向必须由 data_failure_booking 判，可重试的根数取自本任务的单元清单: {body}"
     );
-    let verdict = pin_slice(&body, "let booking = data_failure_booking(", "match booking {");
+    let verdict = pin_slice(&body, "let booking = if state == TaskState::Yielded", "match booking {");
     assert!(
         verdict.contains("booking == DataFailureBooking::Untouched")
             && verdict.contains("job.intent == BatchIntent::ModelOnly && job.requests_full_model()")

@@ -369,6 +369,7 @@ pub(crate) struct DbnumExecRequest<'a> {
 
 /// 单库冻结批次执行结果汇总。
 pub(crate) struct DbnumExecOutcome {
+    pub(crate) advanced_from: Option<i32>,
     /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
     pub(crate) already_applied: bool,
     pub(crate) batch: Option<DataBatchResult>,
@@ -3005,6 +3006,7 @@ impl<'a> ManualUpdateService<'a> {
                       initialization: Option<
             crate::runtime_exec::dbnum_initialize::InitializationOutcome,
         >| DbnumExecOutcome {
+            advanced_from: None,
             already_applied: false,
             batch,
             unit_tasks,
@@ -3322,7 +3324,15 @@ impl<'a> ManualUpdateService<'a> {
         ) {
             Ok(collected) => collected,
             Err(e) => {
-                batch.message = Some(format!("读取增量数据失败: {e}"));
+                batch.message = Some(format!("读取增量数据失败: {e:#}"));
+                if e.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>()
+                    == Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Advanced)
+                {
+                    return DbnumExecOutcome {
+                        advanced_from: Some(applied),
+                        ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                    };
+                }
                 emit(
                     progress,
                     ManualUpdateEvent::DataBatchFinished {
@@ -3392,6 +3402,12 @@ impl<'a> ManualUpdateService<'a> {
         if let Some(err) = incr.errors.first() {
             batch.status = BatchStatus::Failed;
             batch.message = Some(err.error.clone());
+            if incr.source_advanced {
+                return DbnumExecOutcome {
+                    advanced_from: Some(applied),
+                    ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                };
+            }
         } else {
             batch.status = BatchStatus::Applied;
             // A crash replay may deliberately apply the older durable attempt

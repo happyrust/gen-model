@@ -115,6 +115,8 @@ pub struct IncrFileError {
 /// Result of [`IncrementPipeline::apply`]. Per-file isolation: failures do not stop siblings.
 #[derive(Debug, Default, Clone)]
 pub struct IncrResult {
+    /// Only set by the final read-only verification, before any business writes.
+    pub(crate) source_advanced: bool,
     pub successes: Vec<IncrFileSuccess>,
     pub errors: Vec<IncrFileError>,
     /// Non-fatal side-channel issues (MySQL skipped here; datacenter warnings, etc.).
@@ -760,6 +762,15 @@ async fn delay_before_frozen_verify(end_sesno: u32) {
     }
 }
 
+#[derive(Debug)]
+struct WindowSuperseded;
+impl std::fmt::Display for WindowSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("冻结源已被后续保存取代")
+    }
+}
+impl std::error::Error for WindowSuperseded {}
+
 /// 冻结源复核（commit-generation gate）：收集时冻住的那个文件世代，持久化之前必须还是它。
 fn verify_frozen_source(frozen: &FrozenSource, end_sesno: i32) -> anyhow::Result<FrozenSource> {
     anyhow::ensure!(end_sesno >= 0, "模型计划复核会话非法: {end_sesno}");
@@ -771,7 +782,14 @@ fn verify_frozen_source(frozen: &FrozenSource, end_sesno: i32) -> anyhow::Result
     );
     frozen
         .reopen_verified()
-        .map_err(|error| anyhow::anyhow!("重开 Save Work 冻结快照失败: {error:#}"))
+        .map_err(|error| {
+            use aios_e3d_record::frozen_source::FrozenSourceFault;
+            if error.downcast_ref::<FrozenSourceFault>() == Some(&FrozenSourceFault::Advanced) {
+                error.context(WindowSuperseded)
+            } else {
+                error.context("重开 Save Work 冻结快照失败")
+            }
+        })
 }
 
 /// 计划目标 T 端存活复核——**只给老规划器**（spec 035 T412 / T407 的另一半）。
@@ -866,7 +884,7 @@ impl IncrementPipeline {
         } else {
             FrozenSource::capture_at(path, target)
         }
-        .map_err(|e| anyhow::anyhow!("打开 dabacon 冻结源失败: {e}"))?;
+        .map_err(|e| e.context("打开 dabacon 冻结源失败"))?;
         // 会话页清单与操作流共用**同一个**冻结源：`session_chain` 先验文件身份再读链，
         // 双开会允许同路径在两次读取之间被替换，拼出 A 文件的会话清单 + B 文件的操作流。
         let session_sesnos = aios_e3d_record::db_file_header::session_sesnos_in_range(
@@ -972,10 +990,10 @@ impl IncrementPipeline {
         result.warnings.extend(warnings);
         match outcome {
             Ok(success) => result.successes.push(success),
-            Err(e) => result.errors.push(IncrFileError {
-                path: path_buf,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                result.source_advanced = e.is::<WindowSuperseded>();
+                result.errors.push(IncrFileError { path: path_buf, error: format!("{e:#}") });
+            }
         }
         result
     }

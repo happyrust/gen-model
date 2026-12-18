@@ -835,6 +835,11 @@ impl BatchControlPlane {
                 found.applied_sesno < found.file_latest_sesno
                     && inner.meta.get(&(found.dbnum, true)).is_some_and(|m| m.task_id == *task_id)
             });
+            // A budget slice stays on the same frozen head. Yield after an
+            // intervening SAVEWORK must not copy its invalidated source token.
+            let same_frozen_head=continuation.is_some() && inner.queue.iter().any(|row|
+                row.dbnum==found.dbnum && row.state==BatchState::Running
+                    && row.end_sesno==found.file_latest_sesno);
             if continuation.is_some() {
                 let next = found.applied_sesno.saturating_add(1);
                 for row in inner.queue.iter_mut().filter(|b| b.dbnum == found.dbnum) {
@@ -1112,7 +1117,7 @@ impl BatchControlPlane {
                 }
             };
             // 同一冻结轮次的余量沿用已验证的源。更晚的保存或替代重建有自己的冻结边界。
-            if continuation.is_some()
+            if same_frozen_head
                 && info.end_sesno == found.file_latest_sesno
                 && info.intent == found.intent.as_str()
                 && let Some(token) = inner.meta.get(&(found.dbnum, true))
@@ -2784,8 +2789,18 @@ mod tests {
             true, &LinkGateState::Open, |_| false, false, &mut id,
         );
         assert!(matches!(outcome, DispatchOutcome::Frozen { .. }));
+        // An overlapping watch scan while the data half is writing must not
+        // turn the deferred model-only row into a data-phase obligation.
+        let repeated = DiscoveredBatch { model_start_sesno: None, ..window.clone() };
+        let (joined, _) = cp.enqueue(&repeated, false, "t", &mut id);
+        assert!(!joined.entered_epoch, "covered data reattached the deferred model");
+        assert_eq!(joined.info.epoch_id, 0);
         cp.finish(8000);
         assert!(cp.data_ready(), "模型暂停时数据阶段应已完成");
+        let later = cp.begin_discovery();
+        cp.install_manifest(later, [], false, []);
+        assert_eq!(cp.adopt_stale_rows(later).1, 0);
+        assert!(cp.data_ready());
         assert_eq!(cp.snapshot().len(), 1);
         let next = cp.freeze_next(&LinkGateState::Open).0.unwrap();
         assert!(next.requests_full_model());

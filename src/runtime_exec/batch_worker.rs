@@ -134,6 +134,9 @@ pub(crate) async fn execute_frozen_batch(
             Err(error) => {
                 let message = format!("dbnum={} 冻结源或水位预检失败，未开工: {error:#}", job.dbnum);
                 warnings.push(message.clone());
+                if let Some(result) = handoff_before_write(env, &mgr.increment, job, &error, cand.frozen.clone(), warnings).await {
+                    return result;
+                }
                 return failed_window_result(job, warnings, &message);
             }
         }
@@ -159,15 +162,18 @@ pub(crate) async fn execute_frozen_batch(
     } else {
         false
     };
-    if !reinitialized && let Err(error) = aios_increment::write_state::mark_writing_on(
-        env.db,
-        job.dbnum,
-        write_start_sesno,
-        file_latest_sesno,
-        write_intent,
-    )
-    .await
-    {
+    let opened = if reinitialized {
+        Ok(())
+    } else if job.intent == BatchIntent::ApplyWindow {
+        aios_increment::write_state::begin_window_on(
+            env.db, job.dbnum, write_start_sesno, file_latest_sesno, &job.task_id,
+        ).await
+    } else {
+        aios_increment::write_state::mark_writing_on(
+            env.db, job.dbnum, write_start_sesno, file_latest_sesno, write_intent,
+        ).await
+    };
+    if let Err(error) = opened {
         let message = format!(
             "dbnum={} 写入标记未落，本批不执行（没有标记就没有崩溃出路，ADR-072 W1）: {error:#}",
             job.dbnum
@@ -193,6 +199,10 @@ pub(crate) async fn execute_frozen_batch(
     };
     let body_ms = body_started.elapsed().as_millis();
 
+    if result.source_handoff.is_some() || result.keep_marker {
+        // Never close a restored or unconfirmed marker via the normal task tail.
+        return result;
+    }
     if reinitialized && result.batch.as_ref().is_none_or(|b| b.status != BatchStatus::Applied) {
         result.warnings.push("清库后基线未提交，跳过普通收尾，保留恢复标记".to_owned());
         return result;
@@ -1476,6 +1486,8 @@ pub(crate) async fn execute_model_only_body(
                 model_verdict: None,
                 model_caught_up_at: None,
                 remainder_task_id: None,
+                source_handoff: None,
+                keep_marker: false,
                 model_phase: ModelPhase::Skipped,
                 room_recompute: None,
                 room_generation_at_start: None,
@@ -1616,6 +1628,8 @@ pub(crate) async fn execute_model_only_body(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        source_handoff: None,
+        keep_marker: false,
         model_phase: if job.requests_full_model() {
             ModelPhase::WholeLibrary
         } else {
@@ -2027,6 +2041,8 @@ pub(crate) fn failed_window_result(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        source_handoff: None,
+        keep_marker: false,
         model_phase: ModelPhase::Skipped,
         room_recompute: None,
         room_generation_at_start: None,
@@ -2056,6 +2072,68 @@ pub(crate) fn align_initialization_units(registry: &TaskRegistry, task_id: &str,
     }
 }
 
+fn handoff_result(
+    increment: &IncrementHost,
+    job: &FrozenBatch,
+    applied: i32,
+    end: i32,
+    result: &mut DataBatchTaskResult,
+) {
+    if end <= job.end_sesno || applied >= end { return; }
+    if let Some(id) = requeue_window_remainder(increment, job, applied, end) {
+        result.source_handoff = Some(increment.snapshot().into_iter()
+            .find(|row| row.task_id==id).map_or(end,|row|row.end_sesno));
+        result.remainder_task_id = Some(id);
+        if let Some(batch) = result.batch.as_mut() {
+            batch.status = BatchStatus::Skipped;
+        }
+    }
+}
+
+// No marker has been opened on either preflight path. The enqueue-time
+// start may already be stale; take the authoritative watermark again.
+async fn handoff_before_write(
+    env: TaskEnv<'_>,
+    increment: &IncrementHost,
+    job: &FrozenBatch,
+    error: &anyhow::Error,
+    source: Option<aios_e3d_record::frozen_source::FrozenSource>,
+    warnings: &mut Vec<String>,
+) -> Option<DataBatchTaskResult> {
+    use aios_e3d_record::frozen_source::FrozenSourceFault;
+    if job.intent != BatchIntent::ApplyWindow || error.downcast_ref::<FrozenSourceFault>() != Some(&FrozenSourceFault::Advanced) {
+        return None;
+    }
+    let source = source?;
+    if !source.matches_path(&job.path) || source.dbnum() as u32 != job.dbnum
+        || source.db_type() != job.db_type {return None;}
+    let end = verified_follow_up(source).await.ok()?;
+    let applied = crate::store_ops::dbnum_state::applied_sesno_on(env.db, job.dbnum).await.ok()?;
+    let mut result = failed_window_result(job, warnings, "新保存已取代旧快照，未开工");
+    handoff_result(increment,job,applied,end,&mut result);
+    Some(result)
+}
+
+async fn verified_follow_up(
+    frozen: aios_e3d_record::frozen_source::FrozenSource,
+) -> anyhow::Result<i32> {
+    let mut attempts = 0;
+    loop {
+        let snapshot = frozen.clone();
+        let result = crate::e3d_direct::primitives::remote_io(move || snapshot.verified_successor()).await;
+        match result {
+            Ok(next) => return Ok(i32::try_from(next.target_sesno())?),
+            Err(e) if attempts < 3 && (e.is::<std::io::Error>() ||
+                e.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>()
+                  == Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Unreadable)) => {
+                tokio::time::sleep(Duration::from_millis(100 << attempts)).await;
+                attempts += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub(crate) async fn execute_frozen_batch_body(
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
@@ -2067,6 +2145,7 @@ pub(crate) async fn execute_frozen_batch_body(
     preflight: crate::runtime_exec::manual_update::DbnumPreflight,
 ) -> DataBatchTaskResult {
     let crate::runtime_exec::manual_update::DbnumExecOutcome {
+        advanced_from,
         already_applied,
         mut batch,
         unit_tasks: new_units,
@@ -2089,6 +2168,29 @@ pub(crate) async fn execute_frozen_batch_body(
         .await
     };
     warnings.extend(exec_warnings);
+    if let Some(applied) = advanced_from
+        && job.intent == BatchIntent::ApplyWindow
+        && let Some(source) = cand.frozen.as_ref()
+    {
+        let mut result = failed_window_result(job, warnings, "冻结窗口未写入，等待重新发现");
+        result.batch = batch;
+        if let Some(reason) = result.batch.as_ref().and_then(|b| b.message.clone()) {
+            result.warnings.push(reason);
+        }
+        let next = verified_follow_up(source.clone()).await;
+        result.keep_marker = true;
+        if let Err(err) = aios_increment::write_state::restore_window_on(
+            env.db, job.dbnum, applied, &job.task_id,
+        ).await {
+            result.warnings.push(format!("无法确认撤销预备标记，保留恢复义务: {err:#}"));
+            return result;
+        }
+        match next {
+            Ok(end) => handoff_result(&mgr.increment, job, applied, end, &mut result),
+            Err(err) => result.warnings.push(format!("后继文件复核失败: {err:#}")),
+        }
+        return result;
+    }
     let applied = batch
         .as_ref()
         .is_some_and(|b| b.status == BatchStatus::Applied);
@@ -2346,6 +2448,8 @@ pub(crate) async fn execute_frozen_batch_body(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        source_handoff: None,
+        keep_marker: false,
         model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
         room_recompute,
         // 整库请求已由模型执行体接管。
@@ -3796,12 +3900,10 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
         Some(token) => {
             aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)
                 .and_then(|source| source.reopen_verified())
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "复核文件轮次冻结源失败 {}，拒绝把新保存并入本轮: {e:#}",
-                        job.path.display()
-                    )
-                })?
+                .map_err(|e| e.context(format!(
+                    "复核文件轮次冻结源失败 {}，拒绝把新保存并入本轮",
+                    job.path.display()
+                )))?
         }
         None => {
             aios_e3d_record::frozen_source::FrozenSource::capture(&job.path).map_err(|e| {
@@ -3847,7 +3949,11 @@ pub(crate) async fn schedule_frozen_source_replacement(
     job: &FrozenBatch,
     cause: &anyhow::Error,
 ) -> anyhow::Result<Option<String>> {
-    if job.frozen_source_token.is_none() {
+    use aios_e3d_record::frozen_source::FrozenSourceFault;
+    if job.frozen_source_token.is_none() || super::increment_host::rebuild::is_active(job.dbnum)
+        || !matches!(cause.downcast_ref::<FrozenSourceFault>(),
+            Some(FrozenSourceFault::Rollback | FrozenSourceFault::Replaced | FrozenSourceFault::MissingTarget))
+    {
         return Ok(None);
     }
     let replacement = aios_e3d_record::frozen_source::FrozenSource::capture(&job.path)

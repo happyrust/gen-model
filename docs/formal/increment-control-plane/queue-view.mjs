@@ -14,6 +14,7 @@ export const step = (action, from, to) => {
     case "SwitchStage": return to.enabled ? "恢复建模" : "暂停建模";
     case "Dispatch": return !from.enabled ? "仅派发数据" : "派发";
     case "Retire": return to.queuedFloor !== 2 ? "数据已覆盖，保留模型工作" : "数据已覆盖";
+    case "YieldWindow": return "冻结窗让出，后继保留数据与模型";
     case "Finish": return "完成当前任务";
     case "Enqueue":
       if (from.queuedFloor !== to.queuedFloor) return to.queuedData && !from.queuedData ? "收到混合请求" : "收到模型请求";
