@@ -201,6 +201,40 @@ async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecheckState {
+    Uncheckable,
+    Persistent,
+    PendingConfirmation,
+}
+
+impl RecheckState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Uncheckable => "uncheckable",
+            Self::Persistent => "persistent",
+            Self::PendingConfirmation => "pending_confirmation",
+        }
+    }
+}
+
+/// 只有完整、可比较且未换版的结果可以交给人确认。这里不改变校审审批状态。
+fn classify_recheck(
+    original_ready: bool,
+    current_ready: bool,
+    same_pack: bool,
+    evidence_complete: bool,
+    fingerprint_present: bool,
+) -> RecheckState {
+    if !original_ready || !current_ready || !same_pack || !evidence_complete {
+        RecheckState::Uncheckable
+    } else if fingerprint_present {
+        RecheckState::Persistent
+    } else {
+        RecheckState::PendingConfirmation
+    }
+}
+
 async fn save_outcome(
     links: &[Link],
     original: &CheckRunRecord,
@@ -209,29 +243,36 @@ async fn save_outcome(
 ) -> anyhow::Result<()> {
     let store = RuleCheckStore::global();
     let db = crate::review::db::fresh_review_db().await?;
-    let verified = original.reusable_coverage()
-        && run.reusable_coverage()
+    let original_ready = original.reusable_coverage()
+        && original.readiness_status == readiness::ReadinessStatus::Passed;
+    let current_ready = run.reusable_coverage()
         && run.matches_watermarks(current)
+        && run.readiness_status == readiness::ReadinessStatus::Passed;
+    let pack = store.get_active_rule_pack(&original.project).await?;
+    let same_pack = original.rule_pack_checksum.is_some()
         && run.rule_pack_checksum == original.rule_pack_checksum
         && run.rule_pack_revision == original.rule_pack_revision
-        && run.readiness_status == readiness::ReadinessStatus::Passed
-        && original.readiness_status == readiness::ReadinessStatus::Passed;
-    let findings = if verified {
+        && run.rule_pack_checksum.as_deref() == Some(pack.checksum.as_str())
+        && run.rule_pack_revision == pack.revision;
+    let findings = if original_ready && current_ready && same_pack {
         store.list_all_findings_for_run(&run.run_id).await?
     } else {
         Vec::new()
     };
-    for item in links.iter().filter(|l| l.rule_run_id == original.run_id) {
-        let state = if !verified || findings.len() != run.summary.total_findings {
-            "uncheckable"
-        } else if findings
+    let evidence_complete = findings.len() == run.summary.total_findings
+        && findings
             .iter()
-            .any(|f| f.fingerprint == item.rule_fingerprint)
-        {
-            "persistent"
-        } else {
-            "pending_confirmation"
-        };
+            .all(|f| f.run_id == run.run_id && !f.fingerprint.trim().is_empty());
+    let fingerprints: HashSet<_> = findings.iter().map(|f| f.fingerprint.as_str()).collect();
+    for item in links.iter().filter(|l| l.rule_run_id == original.run_id) {
+        let state = classify_recheck(
+            original_ready,
+            current_ready,
+            same_pack,
+            evidence_complete && !item.rule_fingerprint.trim().is_empty(),
+            fingerprints.contains(item.rule_fingerprint.as_str()),
+        )
+        .as_str();
         db.query("UPDATE review_tasks SET clearance_recheck_state=$outcome WHERE id_str=$id AND clearance_recheck_run=$run AND status NOT IN ['approved','cancelled'] AND deleted!=true")
                 .bind(("outcome",state)).bind(("id",item.id_str.clone())).bind(("run",run.run_id.clone())).await?.check()?;
     }
@@ -277,5 +318,38 @@ mod tests {
         assert!(!relevant(&event));
         event.payload = serde_json::json!({"state":"succeeded","kind":"rvm_check"});
         assert!(!relevant(&event));
+    }
+    #[test]
+    fn incomplete_or_changed_evidence_cannot_offer_resolution() {
+        for mask in 0..16 {
+            for present in [false, true] {
+                let state = classify_recheck(
+                    mask & 1 != 0,
+                    mask & 2 != 0,
+                    mask & 4 != 0,
+                    mask & 8 != 0,
+                    present,
+                );
+                let expected = if mask != 15 {
+                    RecheckState::Uncheckable
+                } else if present {
+                    RecheckState::Persistent
+                } else {
+                    RecheckState::PendingConfirmation
+                };
+                assert_eq!(state, expected, "mask={mask}, present={present}");
+                assert_eq!(
+                    state,
+                    classify_recheck(
+                        mask & 1 != 0,
+                        mask & 2 != 0,
+                        mask & 4 != 0,
+                        mask & 8 != 0,
+                        present
+                    )
+                );
+                assert_ne!(state.as_str(), "approved");
+            }
+        }
     }
 }
