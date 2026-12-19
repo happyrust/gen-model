@@ -15,6 +15,7 @@ use parry3d::bounding_volume::Aabb;
 use parry3d::math::{Point, Vector};
 
 pub mod coverage;
+pub mod insulation;
 pub mod host;
 pub mod types;
 

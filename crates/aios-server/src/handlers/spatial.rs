@@ -192,10 +192,33 @@ pub(crate) async fn query_branch_for_rule_check(
 /// `GET /api/v1/spatial/centerline` 的 query 串：身份三格 + `refno`。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialCenterlineReq {
+    pub include_insulation: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     /// BRAN 的 refno，`a_b` / `a/b`
     pub refno: Option<String>,
+}
+
+fn check_read_version(
+    versions: &aios_database::mbd::branch_query::BranchReadVersion,
+    tree: &aios_database::model_domain::direct_tree::DirectTreeService,
+) -> Result<(), SpatialApiError> {
+    let store = tree.tree_store();
+    let primary = versions
+        .databases
+        .iter()
+        .any(|db| db.dbnum == versions.dbnum && db.sesno == versions.sesno && db.db_type == "DESI");
+    // 设计树的 metadata 仅列出元素库。目录和字典必须从同一份 MDB 读取视图逐库核对。
+    if !primary
+        || versions.databases.iter().any(|db| {
+            !store.metadata(db.dbnum).is_ok_and(|m| {
+                m.source.sesno == db.sesno && m.db_type.eq_ignore_ascii_case(&db.db_type)
+            })
+        })
+    {
+        return Err(ApiError::precondition("目录、管道与属性会话不匹配，请刷新后重试").into());
+    }
+    Ok(())
 }
 
 /// GET /api/v1/spatial/centerline — 一条 BRAN 的真实中心线线段表（成员到达→离开点 + 隐式管身，
@@ -205,9 +228,7 @@ pub async fn spatial_centerline(
     State(state): State<AppState>,
     Query(request): Query<SpatialCenterlineReq>,
 ) -> Result<Json<aios_database::spatial::centerline::CenterlineResponse>, SpatialApiError> {
-    use aios_database::spatial::centerline::{
-        BranCenterline, centerline_response_with_diameters,
-    };
+    use aios_database::spatial::centerline::{BranCenterline, centerline_response_with_diameters};
 
     resolve_identity(&state, &request.identity)?;
     let raw = request
@@ -222,11 +243,86 @@ pub async fn spatial_centerline(
         .ok_or_else(|| {
             ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}"))
         })?;
-    let (query, dbnum) = query_branch(branch).await?;
+    let (mut query, dbnum) = query_branch(branch).await?;
     let centerline = BranCenterline::from_branch(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     let mut response =
         centerline_response_with_diameters(&centerline, &query.result, dbnum, &query.diameters);
+    if surface_clearance::parse_flag(
+        "include_insulation",
+        request.include_insulation.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?
+    {
+        let service = state
+            .direct_tree
+            .get()
+            .await
+            .map_err(ApiError::from_domain)?;
+        let meta = service.metadata().map_err(ApiError::from_domain)?;
+        check_read_version(&query.source_version, service.as_ref())?;
+        let epoch = meta.epoch();
+        for segment in &mut response.segments {
+            if segment.implicit {
+                segment.insulation = Some(aios_database::spatial::insulation::resolve(
+                    service.as_ref(),
+                    branch,
+                    &segment.refno,
+                    segment
+                        .diameter_evidence
+                        .as_ref()
+                        .and_then(|d| d.arrive_bore_mm),
+                ));
+            }
+        }
+        if response.segments.iter().any(|s| {
+            s.insulation
+                .as_ref()
+                .is_some_and(|v| v.source.starts_with("ISPE "))
+        }) {
+            let mut known = query
+                .source_version
+                .databases
+                .iter()
+                .map(|v| v.dbnum)
+                .collect::<std::collections::HashSet<_>>();
+            let store = service.tree_store();
+            for number in store.opened_dbnums() {
+                let Ok(dbnum) = u32::try_from(number) else {
+                    continue;
+                };
+                if known.contains(&dbnum) {
+                    continue;
+                }
+                let db = store
+                    .metadata(dbnum)
+                    .map_err(|_| ApiError::precondition("无法确认新增目录库版本"))?;
+                if !db.db_type.eq_ignore_ascii_case("CATA") {
+                    continue;
+                }
+                known.insert(dbnum);
+                query.source_version.databases.push(
+                    aios_database::mbd::branch_query::DatabaseReadVersion {
+                        dbnum,
+                        sesno: db.source.sesno,
+                        db_type: "CATA".into(),
+                    },
+                );
+            }
+            query.source_version.databases.sort_by_key(|db| db.dbnum);
+        }
+        if state
+            .direct_tree
+            .get()
+            .await
+            .map_err(ApiError::from_domain)?
+            .lineage_epoch()
+            != epoch
+        {
+            return Err(ApiError::precondition("保温读取期间模型已更新，请重试").into());
+        }
+    }
     response.source_version = Some(query.source_version);
     Ok(Json(response))
 }
@@ -471,6 +567,7 @@ pub async fn spatial_room_tree(
 /// `GET /api/v1/spatial/nearest-clearance` 的 query 串：身份三格 + 净距参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialClearanceReq {
+    pub source_insulation_mm: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
@@ -496,13 +593,55 @@ pub async fn spatial_nearest_clearance(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = clearance::nearest_clearance(
+    let insulation = request
+        .source_insulation_mm
+        .as_deref()
+        .map(|text| {
+            surface_clearance::parse_f32("source_insulation_mm", text)
+                .map_err(ApiError::bad_request)
+        })
+        .transpose()?;
+    let mut centerline = centerline;
+    if let Some(mm) = insulation {
+        if !(0.0..=1000.0).contains(&mm) || !params.surface || centerline.is_none() {
+            return Err(
+                ApiError::bad_request("保温外扩仅适用于管外表面查询，厚度为 0 至 1000 mm").into(),
+            );
+        }
+        if let Some(line) = centerline.as_mut() {
+            line.segments.retain(|s| s.refno.contains('~'));
+            if line.segments.is_empty()
+                || line
+                    .segments
+                    .iter()
+                    .any(|s| s.outside_diameter_mm.is_none())
+            {
+                return Err(ApiError::precondition("需要具有外径的直管段才能外扩搜索").into());
+            }
+            for seg in &mut line.segments {
+                seg.outside_diameter_mm = seg.outside_diameter_mm.map(|d| d + 2.0 * mm);
+            }
+            line.outside_diameter_mm = line.segments[0].outside_diameter_mm;
+        }
+    }
+    let mut response = clearance::nearest_clearance(
         &params,
         centerline.as_ref(),
         model_version,
         service.as_ref(),
     )
     .await?;
+    if let Some(mm) = insulation {
+        response.geometry_inputs.insulation_mm = Some(mm);
+        response.geometry_inputs.outside_diameter_mm = response
+            .geometry_inputs
+            .outside_diameter_mm
+            .map(|v| v - 2.0 * mm);
+        response.source.outside_diameter_mm = response.geometry_inputs.outside_diameter_mm;
+        response
+            .warnings
+            .push("manual_insulation: 按手填保温厚度外扩，仅为直管到目标包围盒的试算".to_string());
+    }
     Ok(Json(response))
 }
 
@@ -614,6 +753,7 @@ pub async fn spatial_point_to_surface(
 /// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialPipeClearanceReq {
+    pub include_insulation: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
@@ -650,21 +790,73 @@ pub async fn spatial_pipe_clearance(
         params.target_segment.as_deref(),
         &mut warnings,
     );
-    Ok(Json(pipe_clearance::assemble(
-        PipeSide {
-            refno: params.source,
-            pipes: &source_pipes,
-            insulation_mm: params.source_insulation_mm,
-            model_version: version(&source.0),
-        },
-        PipeSide {
-            refno: params.target,
-            pipes: &target_pipes,
-            insulation_mm: params.target_insulation_mm,
-            model_version: version(&target.0),
-        },
-        warnings,
-    )))
+    let source_side = PipeSide {
+        refno: params.source,
+        pipes: &source_pipes,
+        insulation_mm: params.source_insulation_mm,
+        model_version: version(&source.0),
+    };
+    let target_side = PipeSide {
+        refno: params.target,
+        pipes: &target_pipes,
+        insulation_mm: params.target_insulation_mm,
+        model_version: version(&target.0),
+    };
+    if !surface_clearance::parse_flag(
+        "include_insulation",
+        request.include_insulation.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?
+    {
+        return Ok(Json(pipe_clearance::assemble(
+            source_side,
+            target_side,
+            warnings,
+        )));
+    }
+    if params.source_insulation_mm.is_some() || params.target_insulation_mm.is_some() {
+        return Err(ApiError::bad_request("自动解析与手填保温厚度不能同时使用").into());
+    }
+    let attrs = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let meta = attrs.metadata().map_err(ApiError::from_domain)?;
+    check_read_version(&source.0.source_version, attrs.as_ref())?;
+    check_read_version(&target.0.source_version, attrs.as_ref())?;
+    let epoch = meta.epoch();
+    let layers =
+        |side: &PipeSide<'_>, data: &aios_database::mbd::branch_query::BranchQueryWithDiameters| {
+            side.pipes
+                .iter()
+                .map(|p| {
+                    aios_database::spatial::insulation::resolve(
+                        attrs.as_ref(),
+                        side.refno,
+                        &p.refno,
+                        data.diameters.get(&p.refno).and_then(|d| d.arrive_bore_mm),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+    let left = layers(&source_side, &source.0);
+    let right = layers(&target_side, &target.0);
+    if state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?
+        .lineage_epoch()
+        != epoch
+    {
+        return Err(ApiError::precondition("计算过程中保温数据已更新，请重试").into());
+    }
+    Ok(Json(
+        pipe_clearance::assemble_insulated(source_side, &left, target_side, &right, warnings)
+            .map_err(ApiError::precondition)?,
+    ))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
@@ -676,3 +868,71 @@ pub async fn spatial_negative_nouns(
     Ok(Json(json!({ "nouns": query::negative_nouns() })))
 }
 
+#[cfg(test)]
+mod insulation_readback {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要本地 AMS 目录和设计库"]
+    async fn ams_layer_sessions_are_consistent() {
+        let tree = aios_database::model_domain::direct_tree::DirectTreeService::open(
+            "AvevaMarineSample",
+            "/ALL",
+        )
+        .unwrap();
+        let duct = RefU64::from_str("24381/100817").unwrap();
+        assert!(
+            matches!(query_branch(duct).await, Err(SpatialApiError::Api(e)) if e.status == StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        for key in ["24381/146830", "24383/68047", "24381/145018"] {
+            let id = RefU64::from_str(key).unwrap();
+            let (input, _) = query_branch(id).await.unwrap();
+            let version = &input.source_version;
+            for db in &version.databases {
+                let actual = tree
+                    .tree_store()
+                    .metadata(db.dbnum)
+                    .map(|m| (m.source.sesno, m.db_type));
+                assert_eq!(
+                    actual.ok(),
+                    Some((db.sesno, db.db_type.clone())),
+                    "{} dependency {}",
+                    key,
+                    db.dbnum
+                );
+            }
+            check_read_version(version, &tree).unwrap();
+            let mut stale = version.clone();
+            let catalogue = stale
+                .databases
+                .iter_mut()
+                .find(|d| d.db_type == "CATA")
+                .expect("目录库");
+            catalogue.sesno += 1;
+            assert!(check_read_version(&stale, &tree).is_err());
+            let mut checked = 0;
+            for m in input
+                .result
+                .members
+                .iter()
+                .filter(|m| m.refno.contains('~'))
+            {
+                let layer = aios_database::spatial::insulation::resolve(
+                    &tree,
+                    id,
+                    &m.refno,
+                    input.diameters.get(&m.refno).and_then(|d| d.arrive_bore_mm),
+                );
+                if layer.kind == "unknown" {
+                    assert_eq!(layer.thickness_mm, None);
+                }
+                checked += 1;
+            }
+            println!(
+                "AMS read {key} version={}@{} segments={checked}",
+                version.dbnum, version.sesno
+            );
+            assert!(checked > 0);
+        }
+    }
+}

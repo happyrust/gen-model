@@ -873,6 +873,7 @@ async fn serve_with_ready(
             "/api/v1/spatial/pipe-clearance",
             get(handlers::spatial_pipe_clearance),
         )
+        .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
@@ -1458,7 +1459,7 @@ mod tests {
     /// + `surface-clearance`（plant3d-web 2026-09-17 构件到墙计划 §5）+ `rooms`（§4.13.4，plant3d-web ADR 0067）
     /// + `nearby/tree` / `rooms/{refno}/tree`（§4.13.5 / §4.13.6，plant3d-web ADR 0068）
     #[test]
-    fn spatial_routes_are_read_only_get_endpoints() {
+    fn spatial_routes_are_read_only_with_one_body_based_envelope_query() {
         let source = include_str!("lib.rs");
         let serve = source
             .split_once("async fn serve_with_ready(")
@@ -1488,8 +1489,11 @@ mod tests {
         ] {
             assert!(serve.contains(route), "missing spatial GET route: {route}");
         }
+        // 包络姿态数组使用只读 POST。其余空间端点继续限制为 GET。
+        assert!(serve.contains("\"/api/v1/spatial/envelope-clearance\", post(handlers::spatial_envelope)"));
+        assert_eq!(serve.matches("post(handlers::spatial_envelope)").count(), 1);
         assert!(
-            !serve.contains("post(handlers::spatial_")
+            !serve.replace("post(handlers::spatial_envelope)", "").contains("post(handlers::spatial_")
                 && !serve.contains("delete(handlers::spatial_"),
             "spatial routes must stay read-only"
         );

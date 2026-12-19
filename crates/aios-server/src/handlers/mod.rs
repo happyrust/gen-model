@@ -2,6 +2,7 @@
 
 mod dbnums;
 mod element;
+mod envelope;
 mod health;
 mod health_gate;
 mod history;
@@ -13,6 +14,7 @@ mod update_tasks;
 
 pub(crate) use dbnums::*;
 pub(crate) use element::*;
+pub(crate) use envelope::spatial_envelope;
 pub(crate) use health::*;
 pub(crate) use health_gate::*;
 pub(crate) use history::*;
@@ -26,6 +28,8 @@ pub(crate) use update_tasks::*;
 pub(crate) fn handlers_source() -> &'static str {
     concat!(
         include_str!("element.rs"),
+        "\n",
+        include_str!("envelope.rs"),
         "\n",
         include_str!("health_gate.rs"),
         "\n",
