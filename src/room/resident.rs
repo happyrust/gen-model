@@ -1588,6 +1588,43 @@ where
     Ok(entries)
 }
 
+// 已提交给阻塞池的文件写入不能靠丢弃 future 取消。先停止接收，再等待队内所有
+// 已校验的根完成。保留引发停机的原始错误，只有全轮成功才交出按生成顺序排列的结果。
+async fn collect_panel_writes<T, Row, Write>(
+    producer: impl std::future::Future<Output = anyhow::Result<()>>,
+    mut rx: tokio::sync::mpsc::Receiver<T>,
+    mut prepare: impl FnMut(T) -> anyhow::Result<Option<Write>>,
+) -> anyhow::Result<Vec<Row>>
+where
+    Write: std::future::Future<Output = anyhow::Result<Vec<Row>>>,
+{
+    use futures::{StreamExt, stream::FuturesOrdered};
+
+    const MAX_PANEL_WRITES: usize = 4;
+    let mut writes = FuturesOrdered::new();
+    let mut rows = Vec::new();
+    let consume = async {
+        while let Some(item) = rx.recv().await {
+            if let Some(write) = prepare(item)? {
+                writes.push_back(write);
+                if writes.len() == MAX_PANEL_WRITES {
+                    rows.extend(writes.next().await.expect("pending panel write")?);
+                }
+            }
+        }
+        anyhow::Ok(())
+    };
+    let result = futures::future::try_join(producer, consume).await;
+    drop(rx);
+    // 这里不能用 try_collect，末批中某一项失败也要等其余项结束。
+    let tail = writes.collect::<Vec<_>>().await;
+    result?;
+    for part in tail {
+        rows.extend(part?);
+    }
+    Ok(rows)
+}
+
 /// 在册面板的几何：磁盘工件命中就用，没命中的按文件调 e3d-model 现生成。
 /// **一块面板生成失败不再整份 Err**（ADR-073 D9，2026-09-16）：记一条缺口、这块面板没有几何行
 /// → `missing_panels` → 保护集；一个文件的 E3D 服务起不来（缺 CATA 依赖等）也只让这个文件的
@@ -1760,70 +1797,51 @@ async fn preload_panel_projection(
                 service_hash == input,
                 "initialization_target_hash mismatch for dbnum={dbnum}: planner={input}, service={service_hash}"
             );
-            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
             let produce = service.generate_frozen_roots(dbnum, &missing, tx);
-            let consume = async {
-                use futures::{StreamExt, stream::FuturesOrdered};
-
-                // 每个根独立原子落盘。限制在途工件，按生成顺序收回投影，保留生产端背压。
-                const MAX_PANEL_WRITES: usize = 4;
-                let mut writes = FuturesOrdered::new();
-                let mut received = BTreeSet::new();
-                while let Some(result) = rx.recv().await {
-                    anyhow::ensure!(
-                        received.insert(result.root.to_string()),
-                        "duplicate room panel output"
-                    );
-                    note_panel_generate_done(1);
-                    let commit = match result.outcome {
-                        Ok(commit) => commit,
-                        Err(reason) => {
-                            // 这一块面板算不出几何：留痕、不阻断（D9）。
-                            failed.push((result.root.to_string(), reason.to_string()));
-                            continue;
-                        }
-                    };
-                    anyhow::ensure!(
-                        commit
-                            .upserts
-                            .iter()
-                            .all(|row| row.dbnum == dbnum
-                                && row.source_sesno == source.target_sesno()),
-                        "room panel output version mismatch"
-                    );
-                    let dir = cache_dir.clone();
-                    let version = input.clone();
-                    let root = result.root;
-                    let signature = commit.panel_signature.as_deref().map(|sig| {
-                        crate::model::source_inputs::panel_signature_input(&deps_digest, sig)
-                    });
-                    writes.push_back(crate::e3d_direct::primitives::try_remote_io(move || {
+            let mut received = BTreeSet::new();
+            let written = collect_panel_writes(produce, rx, |result| {
+                let root = result.root;
+                anyhow::ensure!(received.insert(root.to_string()), "duplicate room panel output");
+                note_panel_generate_done(1);
+                let commit = match result.outcome {
+                    Ok(commit) => commit,
+                    Err(reason) => {
+                        // 单块几何缺口保留证据，不阻断其余面板（ADR-073 D9）。
+                        failed.push((root.to_string(), reason));
+                        return Ok(None);
+                    }
+                };
+                anyhow::ensure!(
+                    commit.upserts.iter().all(|row| row.dbnum == dbnum
+                        && row.source_sesno == source.target_sesno()),
+                    "room panel output version mismatch"
+                );
+                let dir = cache_dir.clone();
+                let version = input.clone();
+                let signature = commit.panel_signature.as_deref().map(|sig| {
+                    crate::model::source_inputs::panel_signature_input(&deps_digest, sig)
+                });
+                Ok(Some(async move {
+                    crate::e3d_direct::primitives::try_remote_io(move || {
                         artifact::store(&dir, &version, root, &commit)?;
                         if let Some(key) = signature {
                             artifact::store(&dir, &key, root, &commit)?;
                         }
                         anyhow::Ok(commit.upserts)
-                    }));
-                    if writes.len() == MAX_PANEL_WRITES {
-                        records.extend(writes.next().await.expect("pending panel write")??);
-                    }
-                }
-                while let Some(rows) = writes.next().await {
-                    records.extend(rows??);
-                }
-                // 生产者没交回执的根同样算失败：没有几何行就是缺几何，原因写「没有回执」。
-                for root in &missing {
-                    if !received.contains(root) {
-                        failed.push((root.clone(), "no generation receipt".to_string()));
-                        note_panel_generate_done(1);
-                    }
-                }
-                anyhow::Ok(())
-            };
-            futures::future::try_join(produce, consume).await?;
-            // Heavy source indexes belong to the producer; room inputs now own
-            // lightweight projection rows and immutable mesh references.
+                    })
+                    .await?
+                }))
+            })
+            .await;
             crate::model::source_inputs::forget_generation_input(dbnum);
+            records.extend(written?);
+            for root in &missing {
+                if !received.contains(root) {
+                    failed.push((root.clone(), "no generation receipt".to_string()));
+                    note_panel_generate_done(1);
+                }
+            }
             let owned_source = source.clone();
             crate::e3d_direct::primitives::remote_io(move || {
                 owned_source.reopen_verified()

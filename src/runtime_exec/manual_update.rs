@@ -3250,14 +3250,14 @@ impl<'a> ManualUpdateService<'a> {
         // execution stay out of the range and wait for the next run).
         Self::stage(dbnum, "resolve_window", "解析固定会话窗口");
         let plan = match SesnoRangeResolver::new()
-            .resolve(
+            .resolve_window(
                 &cand.path,
-                project,
                 dbnum,
                 cand.file_latest_sesno,
                 false,
                 &cand.db_type,
                 session_budget,
+                cand.frozen.as_ref(),
             )
             .await
         {
