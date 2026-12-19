@@ -401,7 +401,7 @@ pub(crate) struct MeshWarmStats {
 }
 
 impl ResidentRoomModel {
-    pub(crate) fn input_version(&self) -> String {
+    pub fn input_version(&self) -> String {
         self.input_version_with(crate::room::predicate::PREDICATE_VERSION)
     }
 

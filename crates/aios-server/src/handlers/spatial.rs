@@ -415,12 +415,14 @@ pub async fn spatial_rooms(
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
     if member_counts && let Some(model) = model {
+        let overlay=crate::room_assignments::overlay(&state).await?;
         response.attach_panel_gaps(&model.missing_panels);
         aios_database::spatial::room_counts::attach_member_counts(
             &mut response,
             &model.map.rooms,
         )
         .await;
+        overlay.finish_counts(&mut response).await?;
     }
     Ok(Json(response))
 }
@@ -553,14 +555,17 @@ pub async fn spatial_room_tree(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = query::nearby_tree(
+    let overlay=crate::room_assignments::overlay(&state).await?;
+    let mut response = query::nearby_tree_with_assignments(
         &params,
         None,
         service,
         aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         options,
+        &overlay.targets,
     )
     .await?;
+    overlay.finish_tree(&mut response).await?;
     Ok(Json(response))
 }
 

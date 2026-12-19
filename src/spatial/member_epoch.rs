@@ -14,7 +14,7 @@ struct EpochRow {
 }
 
 /// `(值, updated_at)`；记录不存在时是 `(0, "")`。
-pub(crate) async fn read_room_member_epoch_stamp() -> anyhow::Result<(u64, String)> {
+pub async fn read_room_member_epoch_stamp() -> anyhow::Result<(u64, String)> {
     let mut response = aios_core::SUL_DB
         // `value` 是 SurrealQL 保留字，必须加反引号。
         .query(format!(

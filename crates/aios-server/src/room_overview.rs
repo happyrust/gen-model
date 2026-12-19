@@ -42,7 +42,7 @@ pub async fn get_overview(
     let incomplete = !source.missing_design.is_empty();
     let groups = flatten_groups_by_file(source.by_file);
     let owed = aios_database::room::recompute::owed_dbnums_in_scope().await;
-    let value = tokio::task::spawn_blocking(move || {
+    let mut value = tokio::task::spawn_blocking(move || {
         let (registry, _) = aios_database::spatial::rooms::list_rooms_with_model(tree.as_ref());
         let mut sites = HashMap::new();
         let resolve = |id| {
@@ -65,6 +65,9 @@ pub async fn get_overview(
     })
     .await
     .map_err(|e| ApiError::from_domain(e.into()))??;
+    if crate::room_assignments::enabled(){
+        value["assignment_revision"]=json!(crate::room_assignments::revision(&state).await?);
+    }
     Ok(Json(value))
 }
 
