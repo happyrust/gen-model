@@ -2,7 +2,10 @@
 use super::{ProjectReq, SpatialApiError, resolve_identity};
 use crate::{ApiError, AppState};
 use aios_core::RefU64;
-use aios_database::spatial::query;
+use aios_database::{
+    model::memory_store::ModelMemoryStore,
+    spatial::{envelope_candidates, query, tube_index},
+};
 use aios_surface_clearance::envelope::{Hit, Pose, measure};
 use aios_surface_clearance::{build_leaf_meshes, fetch_leaf_rows};
 use axum::{Json, extract::State};
@@ -30,14 +33,23 @@ pub(crate) struct Request {
     search_mm: f32,
 }
 #[derive(Serialize)]
+struct TubeBounds {
+    refno: String,
+    min: [f32; 3],
+    max: [f32; 3],
+}
+#[derive(Serialize)]
 pub(crate) struct EnvelopeResult {
     unit: &'static str,
     method: &'static str,
     complete: bool,
+    coverage: &'static str,
+    reasons: Vec<&'static str>,
     checked: usize,
     skipped: usize,
     truncated: bool,
     hits: Vec<Hit>,
+    tube_bounds: Vec<TubeBounds>,
 }
 
 fn parse_id(value: &str) -> Result<RefU64, ApiError> {
@@ -111,8 +123,24 @@ pub(crate) async fn spatial_envelope(
     let mut truncated = candidates.truncated_candidates
         || candidates.has_more
         || candidates.spatial_state != "ready";
-    let mut seen = HashSet::new();
-    let mut skipped = 0;
+    tube_index::ensure_started();
+    let margin = Vec3::splat(input.search_mm);
+    let more = envelope_candidates::collect(
+        (lo - margin).to_array(),
+        (hi + margin).to_array(),
+        &tube_index::current(),
+        ModelMemoryStore::global(),
+    );
+    let mut reasons = Vec::new();
+    if !more.index_ready {
+        reasons.push("直管索引未就绪，可能漏掉未加载管段");
+    }
+    if more.invalid > 0 {
+        reasons.push("模型投影存在无效包围盒或网格");
+    }
+    let mut skipped = more.invalid;
+    let mut ids = more.roots;
+    let mut visited = HashSet::new();
     let mut rows = Vec::new();
     for candidate in candidates.results {
         let min = Vec3::from_array(candidate.aabb.min);
@@ -122,14 +150,11 @@ pub(crate) async fn spatial_envelope(
         {
             continue;
         }
-        let id = parse_id(&candidate.refno)?;
-        if !seen.insert(id) || excluded.contains(&id) {
-            continue;
-        }
-        if seen.len() > 256 {
-            truncated = true;
-            break;
-        }
+        ids.insert(parse_id(&candidate.refno)?);
+    }
+    ids.retain(|id| !excluded.contains(id));
+    truncated |= ids.len() > 256;
+    for id in ids.into_iter().take(256) {
         match fetch_leaf_rows(&aios_core::SUL_DB, id).await {
             Ok(leaves) if !leaves.is_empty() => {
                 for leaf in leaves {
@@ -146,6 +171,9 @@ pub(crate) async fn spatial_envelope(
                         skipped += 1;
                         continue;
                     }
+                    if !leaf.key.is_empty() && !visited.insert(leaf.key.clone()) {
+                        continue;
+                    }
                     if rows.len() >= 2048 {
                         truncated = true;
                         break;
@@ -159,15 +187,27 @@ pub(crate) async fn spatial_envelope(
     let meshes_dir = aios_database::options::meshes_dir();
     let result = tokio::task::spawn_blocking(move || {
         let mut warnings = vec![];
-        let mut visited = HashSet::new();
-        rows.retain(|r| visited.insert(r.key.clone()));
+
         let leaves = build_leaf_meshes(&rows, &meshes_dir, &mut warnings);
         skipped += rows.len().saturating_sub(leaves.len()).max(warnings.len());
         let mut hits: HashMap<String, Hit> = HashMap::new();
+        let mut tube_bounds = Vec::new();
         let mut checked = 0;
         for leaf in &leaves {
             if leaf.model_sesno.is_none() {
                 skipped += 1;
+            }
+            if leaf.noun == "TUBI" {
+                let bounds = leaf.aabb();
+                let min: [f32; 3] = bounds.mins.into();
+                let max: [f32; 3] = bounds.maxs.into();
+                if (0..3).all(|i| min[i] <= hi[i] && max[i] >= lo[i]) {
+                    tube_bounds.push(TubeBounds {
+                        refno: leaf.refno.replace('/', "_"),
+                        min,
+                        max,
+                    });
+                }
             }
             match measure(&solids, leaf, input.search_mm) {
                 Ok(row) => {
@@ -192,8 +232,11 @@ pub(crate) async fn spatial_envelope(
         EnvelopeResult {
             unit: "mm",
             method: "mesh-poses",
-            complete: !truncated && skipped == 0,
+            complete: !truncated && skipped == 0 && reasons.is_empty(),
+            coverage: "tree-tubes-projection",
+            reasons,
             checked,
+            tube_bounds,
             skipped,
             truncated,
             hits,
@@ -212,4 +255,11 @@ pub(crate) async fn spatial_envelope(
         return Err(ApiError::precondition("模型版本已变化，请重新检查").into());
     }
     Ok(Json(result))
+}
+
+pub(crate) async fn clearance_capabilities() -> Json<serde_json::Value> {
+    Json(
+        serde_json::json!({"version":2,"coverage":"tree-tubes-projection","insulation":true,"preview":true,
+        "max_poses":128,"max_exclusions":128,"max_candidates":256,"max_leaves":2048}),
+    )
 }

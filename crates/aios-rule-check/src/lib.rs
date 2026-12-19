@@ -85,7 +85,7 @@ pub(crate) use geometry::{
     insulation_mm_of, is_equipment_set, is_inst_or_small_box_item, is_same_equipment_member,
     is_same_owner_branch_fitting_pair, margin_for, matches_name_predicate, measure_clearance,
     parse_cardinal_or_pdms_z_dir, parse_dir_vec3, parse_point_vec3, passes,
-    resolve_effective_insulation_mm, resolve_fluid_medium, resolve_item_direction,
+    resolve_fluid_medium, resolve_item_direction,
     resolve_rule_check_config_path, rule_needs_equipment, target_bran_of,
 };
 #[cfg(test)]
@@ -322,7 +322,7 @@ fn finalize_collected_set_items(
             let insu_mm = insulation_mm_of(&item, attrs);
             let keep = match spec.insulation_filter {
                 InsulationFilter::Any => true,
-                InsulationFilter::BareOnly => insu_mm <= 0.0,
+                InsulationFilter::BareOnly => geometry::resolved_layer(item.refno,item.bran_hint,attrs) == Some(0.0),
                 InsulationFilter::InsulatedOnly => insu_mm > 0.0,
             };
             if !keep {
@@ -364,6 +364,7 @@ struct Candidate {
 /// [`evaluate_raw`] 的产物：候选已圈定，复核、同对去重、排序、截断都在 [`finalize`]。
 #[derive(Debug, Clone)]
 struct RawRuleResult {
+    unknown_layers: usize,
     measured_sources: usize,
     reused_sources: usize,
     unmeasured: usize,
@@ -461,6 +462,22 @@ fn evaluate_raw_scoped(
     scope: Option<&SiteZoneScope>,
     scope_cfg: &ScopeNamingConfig,
 ) -> RawRuleResult {
+    let mut unknown=HashSet::new();
+    let mut inspect = |spec:&SetSpec, scoped:bool| {
+        if spec.insulation_filter==InsulationFilter::Any && !spec.expand_by_insulation {return;}
+        let mut plain=*spec;
+        plain.insulation_filter=InsulationFilter::Any;
+        plain.expand_by_insulation=false;
+        for item in collect_set_items(&plain, entries,tubes,equipment,attrs,scope_cfg) {
+            if (!scoped || scope.is_none_or(|scope|in_site_zone_scope(item.refno,scope,attrs)))
+                && geometry::resolved_layer(item.refno,item.bran_hint,attrs).is_none() {
+                unknown.insert(item.refno);
+            }
+        }
+    };
+    inspect(&rule.source,!matches!(rule.target,TargetSpec::SameAsSource));
+    if let TargetSpec::Set(spec)=&rule.target {inspect(spec,false);}
+    let unknown_layers=unknown.len();
     let all_source = collect_set_items(&rule.source, entries, tubes, equipment, attrs, scope_cfg);
     let target_items = match &rule.target {
         TargetSpec::Set(spec) => {
@@ -508,7 +525,7 @@ fn evaluate_raw_scoped(
     };
     let target_len = target_items.len();
     if source.is_empty() {
-        return RawRuleResult { reused_sources: 0, measured_sources: 0, unmeasured: 0, rule: *rule, source_items: 0, target_items: target_len, findings: Vec::new(), };
+        return RawRuleResult { unknown_layers, reused_sources: 0, measured_sources: 0, unmeasured: 0, rule: *rule, source_items: 0, target_items: target_len, findings: Vec::new(), };
     }
     let target_tree = AccelerationTree::load(
         target_items
@@ -522,7 +539,7 @@ fn evaluate_raw_scoped(
     );
     let mut link_cache: HashMap<RefU64, [Option<String>; 2]> = HashMap::new();
     let mut owner_cache: HashMap<RefU64, Option<RefU64>> = HashMap::new();
-    evaluate_pairs_with_caches(
+    let mut raw = evaluate_pairs_with_caches(
         rule,
         &source,
         target_len,
@@ -531,7 +548,9 @@ fn evaluate_raw_scoped(
         precise_mode,
         &mut link_cache,
         &mut owner_cache,
-    )
+    );
+    raw.unknown_layers=unknown_layers;
+    raw
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -759,7 +778,7 @@ fn evaluate_pairs_with_caches(
             candidates,
         });
     }
-    RawRuleResult {
+    RawRuleResult { unknown_layers: 0,
         reused_sources: 0,
         measured_sources,
         unmeasured,
@@ -1186,12 +1205,33 @@ impl<'a> BatchEvalCache<'a> {
         self.evaluate_rule_with_source_filter(rule, precise_mode, None)
     }
 
+    fn unknown_layers(&mut self, rule:&RuleSpec) -> usize {
+        let mut missing=HashSet::new();
+        let mut check=|spec:&SetSpec, scoped:bool| {
+            if spec.insulation_filter == InsulationFilter::Any && !spec.expand_by_insulation { return; }
+            let mut all=*spec;
+            all.insulation_filter=InsulationFilter::Any;
+            all.expand_by_insulation=false;
+            let key=self.ensure_full_set(&all);
+            let rows=Arc::clone(&self.full_sets[&key].items);
+            for row in rows.iter() {
+                if (!scoped || self.is_in_scope(row.refno)) && geometry::resolved_layer(row.refno,row.bran_hint,self.attrs).is_none() {
+                    missing.insert(row.refno);
+                }
+            }
+        };
+        check(&rule.source,!matches!(rule.target, TargetSpec::SameAsSource));
+        if let TargetSpec::Set(spec)=&rule.target {check(spec,false);}
+        missing.len()
+    }
+
     fn evaluate_rule_with_source_filter(
         &mut self,
         rule: &RuleSpec,
         precise_mode: bool,
         source_filter: Option<&HashSet<RefU64>>,
     ) -> RawRuleResult {
+        let unknown_layers = self.unknown_layers(rule);
         let source = self.get_source_items(rule);
         let filtered_owned: Vec<Item>;
         let source_slice: &[Item] = match source_filter {
@@ -1206,7 +1246,7 @@ impl<'a> BatchEvalCache<'a> {
         };
         let (target_len, maybe_tree) = self.get_target_len_and_tree(rule, !source_slice.is_empty());
         let Some(target_tree) = maybe_tree else {
-            return RawRuleResult { reused_sources: source.len(), measured_sources: 0, unmeasured: 0, rule: *rule, source_items: source.len(), target_items: target_len, findings: Vec::new(), };
+            return RawRuleResult { unknown_layers, reused_sources: source.len(), measured_sources: 0, unmeasured: 0, rule: *rule, source_items: source.len(), target_items: target_len, findings: Vec::new(), };
         };
         let mut raw = evaluate_pairs_with_caches(
             rule,
@@ -1219,6 +1259,7 @@ impl<'a> BatchEvalCache<'a> {
             &mut self.owner_cache,
         );
         // Compatible baseline covers the unchanged sources of monotone rules.
+        raw.unknown_layers=unknown_layers;
         raw.reused_sources = source.len() - source_slice.len();
         raw.source_items = source.len();
         raw
@@ -1444,6 +1485,18 @@ fn finalize_with_limit(mut raw: RawRuleResult, exact: Option<&precise::ExactMap>
             };
             seen.insert((pair.0.clone(), pair.1.clone()))
         });
+    }
+    if raw.unknown_layers>0 {
+        coverage.reason("insulation_unknown",raw.unknown_layers);
+        coverage.unchecked+=coverage.checked;
+        coverage.checked=0;
+        coverage.from_baseline=0;
+        coverage.proven_safe=0;
+        coverage.measured=0;
+        if coverage.applicable==0 {
+            coverage.applicable=raw.unknown_layers;
+            coverage.unchecked=raw.unknown_layers;
+        }
     }
     coverage.pending = pending_reviews.len();
     if let Some(s) = stats.as_ref() {

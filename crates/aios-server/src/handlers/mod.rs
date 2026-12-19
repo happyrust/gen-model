@@ -1,5 +1,9 @@
 //! REST handlers：按路由域拆分为子模块，领域结构体 JSON 原样透传（spec §3）。
 
+mod clearance_recheck;
+pub(crate) use clearance_recheck::watch_clearance;
+mod clearance_preview;
+pub(crate) use clearance_preview::clearance_preview;
 mod dbnums;
 mod element;
 mod envelope;
@@ -14,7 +18,7 @@ mod update_tasks;
 
 pub(crate) use dbnums::*;
 pub(crate) use element::*;
-pub(crate) use envelope::spatial_envelope;
+pub(crate) use envelope::{clearance_capabilities,spatial_envelope};
 pub(crate) use health::*;
 pub(crate) use health_gate::*;
 pub(crate) use history::*;

@@ -645,6 +645,7 @@ async fn serve_with_ready(
         &state.increment,
     ));
 
+    tokio::spawn(handlers::watch_clearance(state.clone()));
     let app = Router::new()
         .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
@@ -873,6 +874,8 @@ async fn serve_with_ready(
             "/api/v1/spatial/pipe-clearance",
             get(handlers::spatial_pipe_clearance),
         )
+        .route("/api/v1/spatial/clearance-preview", post(handlers::clearance_preview))
+        .route("/api/v1/spatial/clearance-capabilities", get(handlers::clearance_capabilities))
         .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))

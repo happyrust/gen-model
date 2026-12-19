@@ -488,7 +488,7 @@ pub(crate) fn map_start_run_error(err: rule_check::orchestrator::StartRunError) 
     }
 }
 
-async fn execution_context(state: &AppState) -> Result<rule_check::orchestrator::RunExecutionContext, ApiError> {
+pub(super) async fn execution_context(state: &AppState) -> Result<rule_check::orchestrator::RunExecutionContext, ApiError> {
     let service = state
         .direct_tree
         .get()
@@ -524,7 +524,7 @@ pub async fn rule_check_quick_run(
         .map_err(map_start_run_error)
 }
 
-async fn scoped_run(state: &AppState, run_id: &str) -> Result<rule_check::store::CheckRunRecord, ApiError> {
+pub(super) async fn scoped_run(state: &AppState, run_id: &str) -> Result<rule_check::store::CheckRunRecord, ApiError> {
     let identity = &state.identity;
     rule_check::store::RuleCheckStore::global()
         .get_run(run_id)
@@ -1175,6 +1175,16 @@ pub async fn rule_check_create_review_issue(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "medium".to_string());
+    // 同项目并发双击只保留一次交接，已有未关闭单据优先沿用。
+    static HANDOFF: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _handoff = HANDOFF.lock().await;
+    let mut previous = db.query("SELECT id_str,form_id FROM review_tasks WHERE source='rule_check' AND model_name=$model AND deleted!=true AND status NOT IN ['approved','cancelled'] AND rule_fingerprint=$fp AND form_id IN (SELECT VALUE form_id FROM review_forms WHERE project_id=$project AND deleted!=true) LIMIT 1")
+        .bind(("model",state.identity.project.clone())).bind(("project",project_id.clone())).bind(("fp",finding.fingerprint.clone()))
+        .await.map_err(|e|ApiError::from_domain(e.into()))?;
+    let duplicates:Vec<Value>=previous.take(0).map_err(|e|ApiError::from_domain(e.into()))?;
+    if let Some(old)=duplicates.first(){
+        return Err(ApiError::conflict("该违规已有未关闭校审任务，请在校审面板继续处理").with_detail(old.clone()));
+    }
     let resp = crate::review::integration::create_review_issue_from_finding_on(
         &db,
         &finding,
