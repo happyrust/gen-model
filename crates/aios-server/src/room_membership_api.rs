@@ -94,6 +94,8 @@ pub struct ElementRoomsReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settled_reason: Option<String>,
     /// 按强度排序（最强在前，首条即「主归属」）。
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub assignment:Option<Value>,
     pub memberships: Vec<RoomMembership>,
 }
 
@@ -107,7 +109,12 @@ pub struct RoomMembership {
     /// `{前缀}-{归一化房号}`，与 `fn::room_code` 同构；房间或房间名不明、房号长度算不出时 `null`。
     pub room_code: Option<String>,
     /// 归属经由的面板。
+    #[serde(skip_serializing_if="String::is_empty")]
     pub panel: String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub assignment_status: Option<String>,
     /// 元素 AABB 八顶点落在面板内的个数（0-8），主排序键。老边没有这一格时 `null`。
     pub inside_count: Option<u8>,
     /// 元素中心到面板中心的距离，平局时越小越强。老边没有这一格时 `null`。
@@ -176,7 +183,7 @@ fn edge_cmp(a: &Edge, b: &Edge) -> Ordering {
 
 /// 与 `fn::room_code` 同构：前缀 = 房间名去掉首 `/` 后按 `-` 分割的首段；
 /// 房号 4 位原样，5 位去掉第 2 个字符（`RM301` -> `R301`），其余长度算不出。
-fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
+pub(crate) fn room_code_of(room_name: &str, room_num: &str) -> Option<String> {
     let prefix = room_name
         .trim_start_matches('/')
         .split('-')
@@ -424,9 +431,10 @@ async fn read_panel_rooms_on(
 }
 
 /// 落盘形态的边：读边 → 按面板查房间 → 按房间归并。
-async fn durable_edges(refno: RefnoEnum, room_nums: &HashMap<u64, String>) -> Result<Vec<Edge>> {
+async fn durable_edges(refno: RefnoEnum, room_nums: &HashMap<u64, String>, skip:&std::collections::BTreeSet<String>) -> Result<Vec<Edge>> {
     let db: &surrealdb::Surreal<surrealdb::engine::any::Any> = &aios_core::SUL_DB;
     let mut edges = read_edges_on(db, refno).await?;
+    edges.retain(|e| !skip.contains(&e.holder.to_string()));
     if edges.is_empty() {
         return Ok(edges);
     }
@@ -642,6 +650,7 @@ fn membership_of(self_refno: RefU64, edge: Edge, names: &HashMap<u64, String>) -
         room: edge.room.map(|room| room.to_string()),
         room_code,
         panel: edge.panel.to_string(),
+        holder: Some(edge.holder.to_string()),assignment_status:None,
         inside_count: edge.inside_count,
         center_dist: edge.center_dist,
         relation: edge.relation,
@@ -658,6 +667,7 @@ pub async fn element_rooms(
     refno: RefnoEnum,
     tree: Arc<DirectTreeService>,
     read_through: bool,
+    skip:&std::collections::BTreeSet<String>,
 ) -> Result<ElementRoomsReply> {
     let noun_tree = tree.clone();
     let noun = tokio::task::spawn_blocking(move || noun_tree.noun_of(refno.refno()))
@@ -670,6 +680,7 @@ pub async fn element_rooms(
         model,
     } = rooms::rooms_availability();
     let mut reply = ElementRoomsReply {
+        assignment:None,
         refno: refno.to_string(),
         caliber: CALIBER_SELF_AND_DESCENDANTS,
         source: if read_through {
@@ -691,7 +702,7 @@ pub async fn element_rooms(
     } else {
         // 先判后读（FR-013）：凭证与整库房间对齐都在对应写入提交之后才记，先看到「算完」，之后读到的边就
         let settled = durable_settled(refno, tree.clone()).await?;
-        let edges = durable_edges(refno, &room_nums_of(&model.map.rooms)).await?;
+        let edges = durable_edges(refno, &room_nums_of(&model.map.rooms),skip).await?;
         (edges, settled)
     };
     let names = room_names(tree, &edges).await?;
@@ -1088,6 +1099,7 @@ mod tests {
     #[test]
     fn reply_serializes_settled_null_and_omits_empty_reasons() {
         let reply = ElementRoomsReply {
+            assignment:None,
             refno: "24383_70000".into(),
             caliber: CALIBER_SELF_AND_DESCENDANTS,
             source: rooms::SOURCE_DURABLE,
@@ -1096,6 +1108,7 @@ mod tests {
             settled: None,
             settled_reason: Some(NO_GENERATION_ROOT.to_string()),
             memberships: vec![RoomMembership {
+                holder:None,assignment_status:None,
                 room: None,
                 room_num: "R3".into(),
                 room_code: None,

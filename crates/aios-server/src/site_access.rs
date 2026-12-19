@@ -40,7 +40,7 @@ fn unavailable() -> ApiError {
         "权限数据不可用，请检查授权配置或稍后重试",
     )
 }
-fn verify(headers: &HeaderMap, identity: &ServiceIdentity) -> Result<String, ApiError> {
+pub(crate) fn verify(headers: &HeaderMap, identity: &ServiceIdentity) -> Result<String, ApiError> {
     let jwt = headers
         .get("authorization")
         .and_then(|h| h.to_str().ok())

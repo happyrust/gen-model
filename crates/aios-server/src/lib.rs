@@ -11,6 +11,7 @@ pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 mod write_batch;
+mod room_assignments;
 mod site_access;
 mod room_overview;
 pub mod handlers;
@@ -649,6 +650,12 @@ async fn serve_with_ready(
         .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
         .route("/api/v1/rooms/overview", get(room_overview::get_overview))
+        .route("/api/v1/rooms/assignments/preview", post(room_assignments::preview))
+        .route("/api/v1/rooms/assignments/apply", post(room_assignments::apply))
+        .route("/api/v1/rooms/assignments/revert", post(room_assignments::revert))
+        .route("/api/v1/rooms/assignments/review", post(room_assignments::review))
+        .route("/api/v1/rooms/assignments/history", get(room_assignments::history))
+        .route("/api/v1/rooms/assignments/resolve", post(room_assignments::resolve))
         .route("/api/v1/site-access/check", post(site_access::check))
         .route("/api/v1/model/write-batch", post(write_batch::models))
         .route("/api/v1/update/execute-batch", post(write_batch::updates))
