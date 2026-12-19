@@ -205,3 +205,55 @@ mod tests {
         }
     }
 }
+
+#[test]
+#[ignore = "设置 CLEARANCE_PROBE_RECORDS 和 CLEARANCE_PROBE_MESHES，使用本机 AMS 网格"]
+fn ams_clearance_translation_mesh() {
+    let path = std::env::var("CLEARANCE_PROBE_RECORDS").unwrap();
+    let dir = std::path::PathBuf::from(std::env::var("CLEARANCE_PROBE_MESHES").unwrap());
+    let raw: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut rows = Vec::new();
+    for item in raw["items"].as_array().unwrap() {
+        let key = item["refno"].as_str().unwrap().to_string();
+        rows.push(aios_surface_clearance::LeafRow {
+            key: key.clone(),
+            refno: key,
+            noun: item["generic"].as_str().unwrap().into(),
+            world_trans: Some(item["world_trans"].clone()),
+            model_sesno: None,
+            insts: item["insts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    (
+                        i["geo_hash"].as_str().unwrap().into(),
+                        Some(i["transform"].clone()),
+                    )
+                })
+                .collect(),
+            placement_fingerprint: 0,
+        });
+    }
+    let mut warnings = Vec::new();
+    let mut objects = build_leaf_meshes(&rows, &dir, &mut warnings);
+    assert!(warnings.is_empty() && objects.len() > 1);
+    let a = objects.remove(0);
+    let original = a.mesh.clone();
+    let before = original.vertices()[0];
+    let data = compare_positions(vec![a], &objects, [8000., 0., 0.], [10., 5.]).unwrap();
+    assert_eq!(original.vertices()[0], before);
+    for field in ["before", "after"] {
+        let row = &data[field];
+        let d = row["distance_mm"].as_f64().unwrap();
+        assert!((row["remaining_mm"].as_f64().unwrap() - d + 15.).abs() < 0.01);
+        if row["intersects"] == false {
+            let points = row["points_mm"].as_array().unwrap();
+            let xyz = |i: usize| -> glam::Vec3 {
+                glam::Vec3::from_array(serde_json::from_value(points[i].clone()).unwrap())
+            };
+            assert!(((xyz(0) - xyz(1)).length() as f64 - d).abs() < 0.5);
+        }
+        println!("AMS translation {field} clearance={d:.3} mm");
+    }
+}

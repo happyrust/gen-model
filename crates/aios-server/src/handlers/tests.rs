@@ -2450,3 +2450,73 @@ async fn dbnum_fast_delete_rejects_purge_meshes_flag() {
     .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
 }
+
+/// 只读路由回归。使用独立临时目录，读取 AMS 原始工程属性，不启动后台写入任务。
+#[tokio::test]
+#[ignore = "需要本机 AMS 项目与目录文件"]
+async fn ams_clearance_readonly_routes() {
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::Request,
+        routing::get,
+    };
+    use tower::ServiceExt;
+    aios_database::init_host_bridges();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = test_app_state(tmp.path());
+    state.identity = ServiceIdentity::new("AvevaMarineSample", "/ALL", "test_ns");
+    state.direct_tree = aios_database::model_domain::direct_tree::DirectTreeProvider::new(
+        "AvevaMarineSample",
+        "/ALL",
+    );
+    let app = Router::new()
+        .route("/api/v1/spatial/centerline", get(spatial_centerline))
+        .route(
+            "/api/v1/spatial/clearance-capabilities",
+            get(clearance_capabilities),
+        )
+        .with_state(state);
+    let mut checked = 0;
+    for key in ["24381_146830", "24383_68047", "24381_145018"] {
+        for include in [false, true] {
+            let uri =
+                format!("/api/v1/spatial/centerline?refno={key}&include_insulation={include}");
+            let response = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(status, StatusCode::OK, "{key} {:?}", body.get("message"));
+            let rows = body["segments"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for segment in rows.iter().filter(|r| r["implicit"] == true) {
+                if include {
+                    let layer = &segment["insulation"];
+                    match layer["kind"].as_str() {
+                        Some("bare") => assert_eq!(layer["thickness_mm"].as_f64(), Some(0.)),
+                        Some("unknown") => assert!(layer["thickness_mm"].is_null()),
+                        Some("catalogue" | "attribute") => assert!(
+                            layer["thickness_mm"]
+                                .as_f64()
+                                .is_some_and(|x| x > 0. && x <= 1000.)
+                        ),
+                        _ => panic!("无效保温来源"),
+                    }
+                    checked += 1;
+                } else {
+                    assert!(segment["insulation"].is_null());
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 28);
+    println!("AMS HTTP insulation segments={checked}, legacy and auto");
+}
