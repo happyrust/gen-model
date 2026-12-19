@@ -1354,3 +1354,83 @@ fn same_unit_moving_zones_is_just_a_modify() {
     assert_eq!(unit.moved_out, 0);
     assert!(unit.will_generate);
 }
+
+
+fn startup_batch(dbnum: u32, intent: BatchIntent, end: i32) -> DiscoveredBatch {
+    DiscoveredBatch {
+        project: "P".into(),
+        dbnum,
+        db_type: "DESI".into(),
+        phase: DataPhase::Design,
+        epoch_id: 0,
+        intent,
+        model_start_sesno: (intent == BatchIntent::ModelOnly).then_some(723),
+        path: format!("ams{dbnum}_0001").into(),
+        file_name: format!("ams{dbnum}_0001"),
+        applied_sesno: 725,
+        file_latest_sesno: end,
+        previous_observed_sesno: 725,
+        first_pending_sesno_time: None,
+        file_latest_sesno_time: None,
+        reinit_requested: false,
+        regen_roots: Vec::new(),
+        catalogue_stamps: Default::default(),
+    }
+}
+
+#[test]
+fn startup_room_upgrade_counts_once_before_any_reconciliation() {
+    let mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
+    let service = ManualUpdateService::new(&mgr);
+    let host = &mgr.increment;
+    let first = startup_batch(7997, BatchIntent::ApplyWindow, 726);
+    service.enqueue_startup_room_batches(vec![first.clone()]);
+    let epoch = host.initialization_snapshot().epoch_id;
+    assert_ne!(epoch, 0);
+    assert_eq!(host.freeze_next().unwrap().dbnum, 7997);
+    let queued = host.enqueue(&startup_batch(8000, BatchIntent::ModelOnly, 725), false);
+    assert_eq!(queued.info.epoch_id, 0);
+    let before = host.initialization_snapshot();
+    assert_eq!(before.phases["design"].pending, 0);
+    for _ in 0..2 {
+        let data = startup_batch(8000, BatchIntent::ApplyWindow, 727);
+        let targets = service.enqueue_startup_room_batches(vec![data, first.clone()]);
+        assert_eq!(targets.len(), 2);
+        // 先读快照。派发与 finish 都会按实际队列重算 pending，不能靠它们纠正漏计。
+        let snapshot = host.initialization_snapshot();
+        assert_eq!(snapshot.epoch_id, epoch);
+        assert!(!snapshot.data_ready);
+        let counts = &snapshot.phases["design"];
+        assert_eq!((counts.total, counts.pending, counts.running), (2, 1, 1));
+    }
+    host.finish(7997);
+    assert!(!host.data_ready());
+    let job = host.freeze_next().unwrap();
+    assert_eq!(job.dbnum, 8000);
+    assert_eq!(job.task_id, queued.info.task_id);
+    assert_eq!(job.intent, BatchIntent::ApplyWindow);
+    assert_eq!(job.model_start_sesno, Some(723));
+    host.finish(8000);
+    assert_eq!(host.initialization_snapshot().phases["design"].pending, 0);
+    assert!(host.data_ready());
+}
+
+#[test]
+fn startup_room_rechecks_park_before_enqueuing_and_waiting() {
+    use crate::runtime_exec::increment_host::ParkCause;
+    for intent in [BatchIntent::ApplyWindow, BatchIntent::ModelOnly] {
+        let mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
+        let host = &mgr.increment;
+        let scanned = vec![
+            startup_batch(8000, intent, 727),
+            startup_batch(7997, BatchIntent::ApplyWindow, 726),
+        ];
+        host.record_batch_failure(8000, 727, "data", ParkCause::DataBatch, DataPhase::Design);
+        let targets = ManualUpdateService::new(&mgr).enqueue_startup_room_batches(scanned);
+        assert_eq!(targets.iter().map(|t| t.dbnum).collect::<Vec<_>>(), [7997]);
+        assert!(host.batch_failure_parked(8000, 727).is_some());
+        assert_eq!(host.snapshot().len(), 1);
+        assert_eq!(host.initialization_snapshot().phases["design"].pending, 1);
+        assert_eq!(host.freeze_next().unwrap().dbnum, 7997);
+    }
+}

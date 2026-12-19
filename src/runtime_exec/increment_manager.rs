@@ -31,7 +31,7 @@ use tokio::fs::create_dir_all;
 // 本地模块导入
 use crate::model_domain::cata_closure::{DependencyScanUpdate, dependency_scan_snapshot};
 use crate::runtime_exec::increment_host::{
-    self, AdoptedRow, BackoffVerdict, BatchIntent, CatalogueCandidate, DataPhase, DiscoveredBatch,
+    self, BackoffVerdict, BatchIntent, CatalogueCandidate, DataPhase, DiscoveredBatch,
     Enqueued, IncrementHost, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
     TracePoint, WATCH_CONFIG_KEY, is_system_file_name, select_catalogue_candidates,
 };
@@ -2788,16 +2788,7 @@ impl<'a> IncrementWatcher<'a> {
                     Enqueued::AlreadyCovered => "已覆盖",
                     Enqueued::BehindRunning => "接在运行批次之后",
                 };
-                // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
-                if outcome.entered_epoch {
-                    adopted.push(AdoptedRow {
-                        dbnum: found.dbnum,
-                        task_id: outcome.info.task_id.clone(),
-                        phase: found.phase,
-                        held: hold && !(must || room_must),
-                        from_epoch: outcome.info.epoch_id,
-                    });
-                }
+                adopted.extend(IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must)));
                 // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选，避免 Running 覆盖无队列行时误摘。
                 if outcome.info.position > 0 {
                     retried
@@ -2903,15 +2894,8 @@ impl<'a> IncrementWatcher<'a> {
                 Enqueued::AlreadyCovered => "已覆盖",
                 Enqueued::BehindRunning => "接在运行批次之后",
             };
-            // 首次进入活动 epoch 的排队行（含从 epoch 0/旧 epoch 迁入的 Merged/AlreadyCovered）都要记账；已在当前 epoch 内的不重复加。
-            if merge_into_active && outcome.entered_epoch {
-                adopted.push(AdoptedRow {
-                    dbnum: found.dbnum,
-                    task_id: outcome.info.task_id.clone(),
-                    phase: found.phase,
-                    held: hold && !(must || room_must),
-                    from_epoch: outcome.info.epoch_id,
-                });
+            if merge_into_active {
+                adopted.extend(IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must)));
             }
             // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选。
             if merge_into_active && outcome.info.position > 0 {

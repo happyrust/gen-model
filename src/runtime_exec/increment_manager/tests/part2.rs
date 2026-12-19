@@ -793,7 +793,7 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
         rest = &after[enqueue.len()..];
     }
     assert!(!body.contains("self.increment.enqueue(&found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
-    assert_eq!(body.matches("held: hold && !(must || room_must),").count(), 2, "记账时带标记的行不算挂起");
+    assert_eq!(body.matches("IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must))").count(), 2, "记账时带标记的行不算挂起");
     assert_eq!(
         body.matches("if startup_marked || self.increment.has_queued_startup_room() {").count(),
         2,

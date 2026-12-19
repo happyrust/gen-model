@@ -2558,14 +2558,8 @@ impl<'a> ManualUpdateService<'a> {
                 // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
                 // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
                 let outcome = self.increment.enqueue(&found, false);
-                if extend && outcome.entered_epoch {
-                    self.increment.adopt_rows(epoch_id, [crate::runtime_exec::increment_host::AdoptedRow {
-                        dbnum,
-                        task_id: outcome.info.task_id.clone(),
-                        phase: found.phase,
-                        held: false,
-                        from_epoch: epoch_id,
-                    }]);
+                if extend && let Some(row) = IncrementHost::adoption_for(&found, &outcome, false) {
+                    self.increment.adopt_rows(epoch_id, [row]);
                 }
                 // 只有确有后继行的显式重试才可清除该库的失败账。
                 if source.is_manual() && outcome.info.position > 0 {
@@ -2635,7 +2629,6 @@ impl<'a> ManualUpdateService<'a> {
             }
         }
 
-        let mut targets: Vec<StartupRoomQueued> = Vec::new();
         let mut to_enqueue: Vec<DiscoveredBatch> = Vec::new();
 
         for dbnum in room_dbnums {
@@ -2739,11 +2732,6 @@ impl<'a> ManualUpdateService<'a> {
             match action {
                 StartupRoomDbnumAction::SkipUpToDate => continue,
                 StartupRoomDbnumAction::ApplyWindow { applied_sesno } => {
-                    targets.push(StartupRoomQueued {
-                        dbnum,
-                        file_latest_sesno,
-                        applied_data: true,
-                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -2772,11 +2760,6 @@ impl<'a> ManualUpdateService<'a> {
                     });
                 }
                 StartupRoomDbnumAction::ModelOnly { model_start_sesno } => {
-                    targets.push(StartupRoomQueued {
-                        dbnum,
-                        file_latest_sesno,
-                        applied_data: false,
-                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -2807,78 +2790,73 @@ impl<'a> ManualUpdateService<'a> {
             }
         }
 
-        if to_enqueue.is_empty() {
-            return Ok(targets);
-        }
+        Ok(self.enqueue_startup_room_batches(to_enqueue))
+    }
 
-        {
-            let _activation = self.increment.epoch_activation_guard();
-            // 纯模型补算不占数据阶段计数。合到真实数据行时由队列保留原轮次。
-            let (to_enqueue, models): (Vec<_>, Vec<_>) = to_enqueue.into_iter()
-                .partition(|found| found.intent != BatchIntent::ModelOnly);
-            for found in models {
-                let _ = self.increment.enqueue(&found, false);
-                if crate::options::model_incremental() {
-                    let _ = self.increment.mark_startup_room(found.dbnum);
-                }
+    fn enqueue_startup_room_batches(&self, mut batches: Vec<DiscoveredBatch>) -> Vec<StartupRoomQueued> {
+        if batches.is_empty() {
+            return Vec::new();
+        }
+        let _activation = self.increment.epoch_activation_guard();
+        // 读水位与数据支撑期间，同右端的在途任务可能刚失败。等待名单只包含复判通过的库。
+        batches.retain(|found| !self.increment.is_batch_failure_blocked_for_end(
+            found.dbnum, found.file_latest_sesno,
+        ));
+        let targets = batches.iter().map(|found| StartupRoomQueued {
+            dbnum: found.dbnum,
+            file_latest_sesno: found.file_latest_sesno,
+            applied_data: found.intent != BatchIntent::ModelOnly,
+        }).collect();
+        let (data, models): (Vec<_>, Vec<_>) = batches.into_iter()
+            .partition(|found| found.intent != BatchIntent::ModelOnly);
+        for found in models {
+            self.increment.enqueue(&found, false);
+            if crate::options::model_incremental() {
+                self.increment.mark_startup_room(found.dbnum);
             }
-            if to_enqueue.is_empty() {
-                self.increment.wake();
-                return Ok(targets);
-            }
-            let active_rows = self.increment.snapshot();
-            let has_running = active_rows.iter().any(|row| row.state == "running");
-            if has_running {
-                let active_epoch = self.increment.initialization_snapshot().epoch_id;
-                let mut adopted = Vec::new();
-                for mut found in to_enqueue {
-                    found.epoch_id = active_epoch;
-                    let outcome = self.increment.enqueue(&found, false);
-                    let _ = self.increment.mark_startup_room(found.dbnum);
-                    if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                        adopted.push(aios_increment::AdoptedRow {
-                            dbnum: found.dbnum,
-                            task_id: outcome.info.task_id.clone(),
-                            phase: found.phase,
-                            held: false,
-                            from_epoch: outcome.info.epoch_id,
-                        });
-                    }
-                    println!(
-                        "[startup-room] 含房设计库 dbnum={} 入队（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}）",
-                        found.dbnum,
-                        outcome.info.start_sesno,
-                        outcome.info.end_sesno,
-                        outcome.info.task_id
-                    );
-                }
-                let _ = self.increment.adopt_rows(active_epoch, adopted);
-                self.increment.arm_phase();
+        }
+        if !data.is_empty() {
+            let extend = self.increment.snapshot().iter().any(|row| row.state == "running");
+            let epoch_id = if extend {
+                self.increment.initialization_snapshot().epoch_id
             } else {
-                let epoch_id = self.increment.begin_discovery();
-                let manifest_phases: Vec<DataPhase> =
-                    to_enqueue.iter().map(|found| found.phase).collect();
-                self.increment
-                    .install_manifest(epoch_id, manifest_phases, false, Vec::new());
-                for mut found in to_enqueue {
-                    found.epoch_id = epoch_id;
-                    let outcome = self.increment.enqueue(&found, false);
-                    let _ = self.increment.mark_startup_room(found.dbnum);
-                    println!(
-                        "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
-                        found.dbnum,
-                        outcome.info.start_sesno,
-                        outcome.info.end_sesno,
-                        outcome.info.task_id
-                    );
+                let epoch = self.increment.begin_discovery();
+                self.increment.install_manifest(
+                    epoch, data.iter().map(|found| found.phase), false, Vec::new(),
+                );
+                epoch
+            };
+            let mut adopted = Vec::new();
+            let mut retried = Vec::new();
+            for mut found in data {
+                found.epoch_id = epoch_id;
+                let outcome = self.increment.enqueue(&found, false);
+                self.increment.mark_startup_room(found.dbnum);
+                if extend {
+                    adopted.extend(IncrementHost::adoption_for(&found, &outcome, false));
+                    if outcome.info.position > 0 {
+                        retried.push((found.dbnum, found.file_latest_sesno));
+                    }
                 }
-                self.increment
-                    .adopt_stale_rows_into("startup-room", epoch_id);
-                self.increment.arm_phase();
+                println!(
+                    "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
+                    found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
+                );
             }
+            if extend {
+                self.increment.adopt_rows(epoch_id, adopted);
+                for (dbnum, end) in retried {
+                    if !self.increment.is_batch_failure_blocked_for_end(dbnum, end) {
+                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
+                    }
+                }
+            } else {
+                self.increment.adopt_stale_rows_into("startup-room", epoch_id);
+            }
+            self.increment.arm_phase();
         }
         self.increment.wake();
-        Ok(targets)
+        targets
     }
 
     /// Execute the data batch of ONE `dbnum` and derive its delivery units.
