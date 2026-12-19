@@ -1,5 +1,8 @@
 //! 按构件批量读取实际关系，并独立重建 V2 最强边。
-use super::AuditReport;
+use super::{
+    AuditReport,
+    primary::{Choice, Owners, ranked},
+};
 use aios_core::RefnoEnum;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -7,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(crate) struct Stored {
     pub panels: HashMap<String, BTreeSet<String>>,
     pub issues: BTreeMap<String, BTreeSet<String>>,
+    pub unresolved: BTreeMap<String, String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -28,7 +32,7 @@ fn rank(a: (Option<f64>, u8, f32, &str), b: (Option<f64>, u8, f32, &str)) -> std
         .then(a.3.cmp(b.3))
 }
 
-fn compare(report: &AuditReport, rows: Vec<Row>) -> Stored {
+fn compare(report: &AuditReport, rows: Vec<Row>, owners: &Owners) -> Stored {
     let mut result = Stored::default();
     let mut expected = BTreeMap::new();
     let mut actual = BTreeMap::new();
@@ -67,19 +71,7 @@ fn compare(report: &AuditReport, rows: Vec<Row>) -> Stored {
         }
         actual.insert((element, panel), row);
     }
-    let mut want = BTreeMap::new();
-    let mut got = BTreeMap::new();
     for ((element, panel), (edge, room)) in expected {
-        let k = (
-            edge.overlap_fraction,
-            edge.inside_count,
-            edge.center_dist,
-            room,
-        );
-        let best = want.entry(element.clone()).or_insert(k);
-        if rank(k, *best).is_lt() {
-            *best = k;
-        }
         let Some(row) = actual.get(&(element.clone(), panel.clone())) else {
             continue;
         };
@@ -115,27 +107,52 @@ fn compare(report: &AuditReport, rows: Vec<Row>) -> Stored {
             "overlap_fraction",
         );
     }
-    for ((element, _), row) in &actual {
-        let k = (
-            row.overlap_fraction,
-            row.inside_count.unwrap_or(0),
-            row.center_dist.unwrap_or(f32::INFINITY),
-            row.room_num.as_deref().unwrap_or(""),
-        );
-        let best = got.entry(element).or_insert(k);
-        if rank(k, *best).is_lt() {
-            *best = k;
+    let mut got = BTreeMap::<&str, Choice>::new();
+    for ((element, panel), row) in &actual {
+        let number = row.room_num.as_deref().unwrap_or("");
+        let Some(room) = owners.resolve(panel, number) else {
+            result
+                .unresolved
+                .entry(element.clone())
+                .or_insert_with(|| format!("面板 {panel} 的房间登记缺失或不唯一，无法核对主房间"));
+            continue;
+        };
+        let candidate = Choice {
+            room: room.to_owned(),
+            panel: panel.clone(),
+            number: number.to_owned(),
+            fraction: row.overlap_fraction,
+            corners: row.inside_count,
+            distance: row.center_dist,
+        };
+        let best = got.entry(element).or_insert_with(|| candidate.clone());
+        if candidate.compare(best).is_lt() {
+            *best = candidate;
         }
     }
-    for (element, k) in want {
-        if let Some(g) = got.get(&element) {
-            if g.3 != k.3 {
-                result
-                    .issues
-                    .entry(element)
-                    .or_default()
-                    .insert(format!("主房间 {}，应为 {}", g.3, k.3));
-            }
+    for (element, choices) in ranked(report) {
+        if result.unresolved.contains_key(&element) {
+            continue;
+        }
+        let Some(winner) = got.get(element.as_str()) else {
+            continue;
+        };
+        let expected = &choices[0];
+        let problem = if winner.number != expected.number {
+            Some(format!(
+                "主房间 {}，应为 {}",
+                winner.number, expected.number
+            ))
+        } else if winner.room != expected.room {
+            Some(format!(
+                "主房间 {}（{}），应为 {}（{}）",
+                winner.number, winner.room, expected.number, expected.room
+            ))
+        } else {
+            None
+        };
+        if let Some(detail) = problem {
+            result.issues.entry(element).or_default().insert(detail);
         }
     }
     result
@@ -162,7 +179,43 @@ async fn load_on(
         );
         rows.extend(db.query(sql).await?.check()?.take::<Vec<Row>>(0)?);
     }
-    Ok(compare(report, rows))
+    let owners = read_owners(db, &rows).await?;
+    Ok(compare(report, rows, &owners))
+}
+
+/// 读取实存登记，避免用待验证的计算结果反推实际房间。按图键查询也覆盖跨库面板。
+async fn read_owners(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    rows: &[Row],
+) -> anyhow::Result<Owners> {
+    #[derive(serde::Deserialize)]
+    struct Registration {
+        panel: RefnoEnum,
+        room: RefnoEnum,
+        room_num: Option<String>,
+    }
+    let keys = rows
+        .iter()
+        .map(|r| r.panel.to_pe_key())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut owners = Owners::default();
+    for chunk in keys.chunks(256) {
+        let sql = format!(
+            "SELECT out AS panel, in AS room, room_num FROM array::flatten(([{}])<-room_panel_relate);",
+            chunk.join(", ")
+        );
+        let registrations: Vec<Registration> = db.query(sql).await?.check()?.take(0)?;
+        for r in registrations {
+            owners.add(
+                r.panel.to_string(),
+                r.room.to_string(),
+                r.room_num.unwrap_or_default(),
+            );
+        }
+    }
+    Ok(owners)
 }
 
 #[test]
@@ -197,7 +250,10 @@ fn exchanged_fractions_change_primary_even_with_same_panel_set() {
             overlap_fraction: Some(1. - x),
         });
     }
-    let result = compare(&report, rows);
+    let mut owners = Owners::default();
+    owners.add("9_1".into(), "9_4".into(), "A".into());
+    owners.add("9_2".into(), "9_5".into(), "B".into());
+    let result = compare(&report, rows, &owners);
     assert!(result.issues["9_3"].contains("主房间 B，应为 A"));
     assert_eq!(result.issues["9_3"].len(), 3);
 }
@@ -282,24 +338,10 @@ pub(crate) async fn query_results(
 ) -> anyhow::Result<Vec<serde_json::Value>> {
     use serde_json::json;
     let mut out = vec![];
-    let mut expected = BTreeMap::new();
-    for row in &report.rows {
-        if let Some(edge) = row.production {
-            let k = (
-                edge.overlap_fraction,
-                edge.inside_count,
-                edge.center_dist,
-                row.room_num.as_str(),
-            );
-            let current = expected.entry(row.element.as_str()).or_insert(k);
-            if rank(k, *current).is_lt() {
-                *current = k;
-            }
-        }
-    }
+    let expected = ranked(report);
     for element in report.elements.keys() {
         let key = RefnoEnum::from(element.as_str()).to_pe_key();
-        let wanted = expected.get(element.as_str()).map(|e| e.3);
+        let wanted = expected.get(element).map(|e| e[0].number.as_str());
         let memberships =
             crate::room::memberships::read_room_memberships(&aios_core::SUL_DB, element).await?;
         let actual = memberships.first();
@@ -415,5 +457,61 @@ async fn reads_graph_edges_and_inventory_without_pe_rows() -> anyhow::Result<()>
         .check()?
         .take(0)?;
     assert_eq!(rows.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_number_different_rooms_switch_within_tolerance_in_both_orders() -> anyhow::Result<()>
+{
+    use super::*;
+    let db = surrealdb::engine::any::connect("mem://").await?;
+    db.use_ns("identity").use_db("identity").await?;
+    db.query("RELATE pe:9_10->room_panel_relate:a->pe:9_1 SET room_num='R1';
+              RELATE pe:9_2->room_panel_relate:b->pe:9_9 SET room_num='R1';
+              RELATE pe:9_1->room_relate:a->pe:9_3 SET room_num='R1',inside_count=3,center_dist=1.0,relation='intersecting',overlap_fraction=0.5000;
+              RELATE pe:9_9->room_relate:b->pe:9_3 SET room_num='R1',inside_count=3,center_dist=1.0,relation='intersecting',overlap_fraction=0.5004;").await?.check()?;
+    let mut report = AuditReport::default();
+    report.elements.insert("9_3".into(), "part".into());
+    for (panel, room, x) in [("9_1", "9_10", 0.5004), ("9_9", "9_2", 0.5)] {
+        report.rows.extend(rows_for_panel(
+            ("9_3", "part", panel, room, "R1"),
+            Some(ProductionEdge {
+                center_dist: 1.,
+                inside_count: 3,
+                relation: Some(MemberRelation::Intersecting),
+                overlap_fraction: Some(x),
+            }),
+            vec![PieceVerdict {
+                relation: Relation::Intersecting,
+                closed: true,
+                overlap_fraction: Some(x),
+                overlap_error: None,
+            }],
+        ));
+    }
+    for _ in 0..2 {
+        let got = load_on(&db, &report).await?;
+        assert_eq!(
+            got.issues["9_3"],
+            BTreeSet::from(["主房间 R1（9_2），应为 R1（9_10）".into()])
+        );
+        report.rows.reverse();
+    }
+    // 平局按数字房间标识，不能依赖输入顺序、字符串顺序或面板顺序。
+    report.rows[0].production.as_mut().unwrap().overlap_fraction = Some(0.5);
+    assert_eq!(ranked(&report)["9_3"][0].room, "9_2");
+    assert!(load_on(&db, &report).await?.issues.is_empty());
+    // 同一间房内更换首选面板不算换房。
+    db.query("DELETE room_panel_relate:b; RELATE pe:9_10->room_panel_relate:c->pe:9_9 SET room_num='R1';").await?.check()?;
+    report.rows[1].room = "9_10".into();
+    report.rows[0].production.as_mut().unwrap().overlap_fraction = Some(0.5004);
+    assert!(load_on(&db, &report).await?.issues.is_empty());
+    db.query("DELETE room_panel_relate:c;").await?.check()?;
+    let unresolved = load_on(&db, &report).await?;
+    assert!(unresolved.issues.is_empty());
+    report.unresolved_owners = unresolved.unresolved;
+    let verdicts = classify_elements(&report, Some(&unresolved.panels), &BTreeSet::new());
+    assert_eq!(verdicts[0].class, ElementClass::Undecidable);
+    assert_eq!(verdicts[0].sub, Some("room_identity"));
     Ok(())
 }

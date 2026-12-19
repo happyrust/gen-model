@@ -293,3 +293,40 @@ describe('整库任务与修复', () => {
     }
   });
 });
+
+describe('复核诊断与任务范围', () => {
+  it('同站后发请求优先，旧答复不能覆盖进行中的任务', async () => {
+    let finish!: () => void;
+    answer = () => new Promise(resolve => { finish = () => resolve(json(okData())); });
+    const s = useRoomAuditStore();
+    const old = s.load();
+    answer = () => json(okData({state:'running'}));
+    await s.load();
+    finish();
+    await old;
+    expect(s.data.state).toBe('running');
+  });
+  it('部分入队给出未受理库，旧版多库拒绝不声称全未开始', async () => {
+    const s = useRoomAuditStore();
+    answer = (_, o) => o.method === 'POST' ? json({status:'partial', dbnums:[1], rejected:{2:'queue_full'}}, 202) : json(okData());
+    await s.runAll();
+    expect(s.msg).toContain('未受理 1 个库（2）');
+    answer = (_, o) => o.method === 'POST' ? json({error:'queue_full'},429) : json(okData({state:'running'}));
+    await s.runAll();
+    expect(s.msg).not.toContain('没有开始');
+    expect(s.data.state).toBe('running');
+  });
+  it('失败根不算问题构件，截断明细不能声称没有问题', async () => {
+    const d = okData({problems:1, dbnums:[{dbnum:1, classes:{}, elements:0, root_errors:1}]});
+    expect(auditHead(d).text).toContain('1 个生成根');
+    expect(auditHead(d).text).not.toContain('1 个问题构件');
+    expect(auditBadge(d)?.tip).toContain('生成根复核出错 1');
+    const s = useRoomAuditStore();
+    answer = () => json(okData({dbnums:[{dbnum:1,elements:501,classes:{wrong:500,stale_edge:1},element_problems_total:501,
+      element_problems:Array.from({length:500},(_,i)=>({element:String(i),class:'wrong'}))}]}));
+    await s.load();
+    s.setClass('stale_edge');
+    expect(s.shown).toBe(0);
+    expect(s.previewLimited).toBe(true);
+  });
+});

@@ -256,7 +256,12 @@ impl Run {
         w.flush()?;
         self.processed += 1;
         self.empty_roots += usize::from(note == Some(super::aggregate::EMPTY));
-        if note.is_some() || !report.failures.is_empty() {
+        if note.is_some()
+            || !report.failures.is_empty()
+            || extra
+                .iter()
+                .any(|item| item["kind"] == "root_replay" && item["status"] == "unknown")
+        {
             self.failed_roots += 1;
         }
         Ok(())
@@ -347,6 +352,25 @@ fn checked(id: &str, summary: Value) -> anyhow::Result<Checked> {
     evidence::check(summary, std::io::BufReader::new(file))
 }
 
+fn repair_blocker(
+    durable: bool,
+    enabled: bool,
+    trusted: bool,
+    has_stale: bool,
+) -> Option<&'static str> {
+    if !durable {
+        Some("仅持久化库支持重算")
+    } else if !enabled {
+        Some("重算前需开启自动复核并重启后端")
+    } else if !trusted {
+        Some("复核证据不完整，请重新复核")
+    } else if !has_stale {
+        Some("没有可重算的过期关系")
+    } else {
+        None
+    }
+}
+
 fn plan_for(id: &str, summary: Value) -> anyhow::Result<Value> {
     if summary["legacy_read_only"] == true || summary["status"] != "completed" {
         return Ok(
@@ -362,11 +386,15 @@ fn plan_for(id: &str, summary: Value) -> anyhow::Result<Value> {
         .filter(|r| r.3 == "stale_edge")
         .map(|r| &r.0)
         .collect();
-    let eligible =
-        report.trusted() && !stale.is_empty() && crate::options::store_mode().is_durable();
+    let blocker = repair_blocker(
+        crate::options::store_mode().is_durable(),
+        crate::options::room_audit(),
+        report.trusted(),
+        !stale.is_empty(),
+    );
     Ok(
         json!({"run_id":id,"dbnum":report.summary["dbnum"],"scope":"whole_library",
-        "can_recompute":eligible,"stale_elements":stale,
+        "can_recompute":blocker.is_none(), "reason":blocker,"stale_elements":stale,
         "other_findings":report.items.len()-stale.len(),"repair":repair_state(id)?}),
     )
 }
@@ -398,10 +426,14 @@ pub fn diff(id: &str) -> anyhow::Result<Value> {
 }
 
 pub async fn repair(id: String, dbnum: u32) -> anyhow::Result<Value> {
-    anyhow::ensure!(
-        crate::options::room_audit() && crate::options::store_mode().is_durable(),
-        "仅允许开启复核的持久化库"
-    );
+    if let Some(reason) = repair_blocker(
+        crate::options::store_mode().is_durable(),
+        crate::options::room_audit(),
+        true,
+        true,
+    ) {
+        anyhow::bail!(reason);
+    }
     let guard = crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await;
     let source = id.clone();
     let (original, plan) = tokio::task::spawn_blocking(move || {
@@ -456,6 +488,19 @@ pub async fn repair(id: String, dbnum: u32) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plan_requires_the_write_switch_and_durable_evidence() {
+        assert!(repair_blocker(true, true, true, true).is_none());
+        for (d, e, t, s) in [
+            (false, true, true, true),
+            (true, false, true, true),
+            (true, true, false, true),
+            (true, true, true, false),
+        ] {
+            assert!(repair_blocker(d, e, t, s).is_some());
+        }
+    }
+
     #[test]
     fn only_numeric_report_paths_and_no_false_pass_on_incomplete_runs() {
         for bad in ["", "../1", "3/4", "abc", "-3", "١"] {

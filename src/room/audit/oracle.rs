@@ -3,6 +3,7 @@ mod clip;
 mod column;
 mod prism;
 mod surface;
+mod support;
 use aios_core::shape::pdms_shape::PlantMesh;
 use anyhow::{Result, ensure};
 use glam::{DMat4, DVec3 as V};
@@ -192,7 +193,9 @@ pub fn contact(parts: &[Solid], room: &[Solid]) -> Option<&'static str> {
             let d = if a.cuboid && b.cuboid {
                 size.cmpgt(V::ZERO).bitmask().count_ones()
             } else {
-                let n = clip::dimension(a, b).or_else(|| clip::dimension(b, a))?;
+                let n = support::dimension(a, b)
+                    .or_else(|| clip::dimension(a, b))
+                    .or_else(|| clip::dimension(b, a))?;
                 if n == 0 {
                     continue;
                 }

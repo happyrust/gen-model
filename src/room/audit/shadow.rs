@@ -200,6 +200,7 @@ impl Shadow {
                 v2_rooms.entry(&row.element).or_default().insert(&row.room);
             }
         }
+        let v2_ranked = super::primary::ranked(report);
         let inspect_one = |(element, inputs): (String, Vec<&G>)| {
             let mut out = Vec::new();
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -235,6 +236,9 @@ impl Shadow {
                 && self.errors.is_empty()
                 && !self.rooms.is_empty()
                 && calc.missing_panels().is_empty();
+            if v2_ranked.get(&element).is_some_and(|edges| edges.iter().any(|edge| edge.fraction.is_none())) {
+                complete = false;
+            }
             let mut candidate_rooms = Vec::new();
             for room in selected {
                 let Some(group) = self.rooms.get(room) else {
@@ -331,27 +335,10 @@ impl Shadow {
                     .then(a.0.cmp(b.0))
             });
             let best = ranked.first().map(|r| r.0);
-            let old = report
-                .rows
-                .iter()
-                .filter(|r| r.element == element)
-                .filter_map(|r| r.production.map(|e| (r, e)))
-                .min_by(|(a, e), (b, f)| {
-                    f.overlap_fraction
-                        .unwrap_or(-1.)
-                        .total_cmp(&e.overlap_fraction.unwrap_or(-1.))
-                        .then(f.inside_count.cmp(&e.inside_count))
-                        .then(e.center_dist.total_cmp(&f.center_dist))
-                        .then(a.room_num.cmp(&b.room_num))
-                        .then_with(|| {
-                            aios_core::RefnoEnum::from(a.room.as_str())
-                                .cmp(&aios_core::RefnoEnum::from(b.room.as_str()))
-                        })
-                        .then(a.panel.cmp(&b.panel))
-                })
-                .map(|(r, _)| r.room.as_str());
+            let direct = v2_ranked.get(&element).map(Vec::as_slice).unwrap_or_default();
+            let old = direct.first().map(|r| r.room.as_str());
             out.push(
-                json!({"kind":"shadow_primary","v2_primary":old,"changed":old!=best,"provisional":!complete,"v3_primary":best,"ranked":ranked,"element":element,"candidates":candidate_rooms.len(),"candidate_rooms":candidate_rooms,
+                json!({"kind":"shadow_primary","v2_ranked":direct,"v2_primary":old,"changed":old!=best,"provisional":!complete,"v3_primary":best,"ranked":ranked,"element":element,"candidates":candidate_rooms.len(),"candidate_rooms":candidate_rooms,
                 "status":if complete {"review"} else {"unknown"}}),
             );
             out

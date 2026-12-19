@@ -33,7 +33,7 @@ export const ELEMENT_CLASSES: { key: ElementClassKey; label: string; tip: string
 ];
 const ELEMENT_LABEL: Record<string, string> = Object.fromEntries(ELEMENT_CLASSES.map((c) => [c.key, c.label]));
 const ELEMENT_ORDER: Record<string, number> = Object.fromEntries(ELEMENT_CLASSES.map((c, i) => [c.key, i]));
-const SUB_LABEL: Record<string, string> = { ...CLASS_LABEL, outside: '不在房间内' };
+const SUB_LABEL: Record<string, string> = { ...CLASS_LABEL, outside: '不在房间内', room_identity: '房间登记待核', stored_fields: '存储字段不符' };
 
 export type AuditView = 'elements' | 'units' | 'pairs';
 export const AUDIT_VIEWS: { key: AuditView; label: string; tip: string }[] = [
@@ -55,14 +55,22 @@ const reasonLabels: Record<string, string> = {
 };
 
 /** 仅描述对应任务的 V2 结果。试算与源目录问题独立展示。 */
+export function currentRoomAudit(run: ApiData): boolean {
+  return !!run && !run.legacy_read_only && run.schema_version === 4 &&
+    run.oracle_version === 'winding-union-column-v7' && run.predicate_version === 'room-predicate-exact-mesh-v2.2';
+}
+
 export function v2Acceptance(run: ApiData): string {
-  if (run?.legacy_read_only || run?.status !== 'completed' || run.schema_version !== 3) return '';
+  if (!currentRoomAudit(run) || run?.status !== 'completed') return '';
   if (run.v2_verdict === 'failed' || run.issues > 0) return 'V2 归属验收未通过';
   const complete = run.confidence === 'complete' && run.v2_verdict === 'passed' && run.verdict !== 'failed' &&
     run.unchecked === 0 && run.issues === 0 && run.failed_roots === 0 && run.observed_failures === 0 &&
     run.provisional_changes === 0 && run.root_coverage === 1 && run.roots > 0 &&
     run.processed === run.roots && run.scanned_roots === run.roots &&
     run.evidence_counts?.root_replay === run.roots && run.evidence_counts?.source_replay === 1 &&
+    run.distinct_elements > 0 && run.evidence_counts?.shadow_primary === run.distinct_elements &&
+    run.evidence_counts?.room_union > 0 && !run.evidence_counts?.pair && !run.evidence_counts?.stored_fields &&
+    Number.isSafeInteger(run.watermark?.state_revision) && run.watermark.state_revision >= 0 &&
     run.generation && run.watermark?.model_room_generation === run.generation &&
     run.watermark.model_sesno > 0 && run.watermark.applied_sesno === run.watermark.model_sesno;
   return complete ? 'V2 归属验收通过' : 'V2 归属验收未完成';
@@ -108,7 +116,12 @@ export function auditHead(d: ApiData): AuditHead {
   const tail = !enabled ? '（手动复核；自动复核未开启）' : restart ? '（已关闭，重启后端后停止复核）' : '';
   if (d.state === 'running') return { text: `复核进行中，排队 ${d.queued || 0} 批${tail}`, tone: '', configured, restart, canRun: true };
   if (d.state === 'empty') return { text: `复核已开启，还没有结果：生成模型后、或点「复核整库」后这里会出结果${tail}`, tone: '', configured, restart, canRun: true };
-  const n = Number(d.problems) || 0;
+  const rootErrors = dbList(d).reduce((sum, x) => sum + (Number(x.root_errors) || 0), 0);
+  const n = Math.max(0, (Number(d.problems) || 0) - rootErrors);
+  if (rootErrors) return {
+    text: `复核出错 ${rootErrors} 个生成根，另有 ${n} 个问题构件，请查看单元明细${tail}`,
+    tone: 'bad', configured, restart, canRun: true
+  };
   const skipped = d.skipped_batches ? `；队列满跳过 ${d.skipped_batches} 批` : '';
   const noRoom = dbList(d).reduce((s, x) => s + (Number(x.classes && x.classes.no_room) || 0), 0);
   const incomplete = d.queued || d.skipped_batches || d.last_error || d.missing_panels || d.unnumbered_room_panels ||
@@ -137,7 +150,9 @@ export function auditBadge(d: ApiData): { n: number; text: string; tip: string }
   if (!d || d.reachable === false || !d.enabled) return null;
   const dbs = dbList(d);
   if (dbs.some((x) => x.classes)) {
-    const counts = ELEMENT_CLASSES.filter((c) => c.key !== 'correct' && c.key !== 'no_room').map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)] as const);
+    const counts: (readonly [string, number])[] = ELEMENT_CLASSES.filter((c) => c.key !== 'correct' && c.key !== 'no_room').map((c) => [c.label, dbs.reduce((s, x) => s + (Number(x.classes && x.classes[c.key]) || 0), 0)] as const);
+    const rootErrors = dbs.reduce((sum, x) => sum + (Number(x.root_errors) || 0), 0);
+    if (rootErrors) counts.push(['生成根复核出错', rootErrors]);
     const n = counts.reduce((s, [, k]) => s + k, 0);
     if (!n) return null;
     const tip = '房间计算复核：' + counts.filter(([, k]) => k).map(([l, k]) => `${l} ${k}`).join('、') + '。点一下到房间页看明细';
@@ -402,13 +417,23 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   /** 眼下这张表有几行 */
   const shown = computed(() => (curView.value === 'elements' ? elementRows.value.length : curView.value === 'units' ? unitRows.value.length : problems.value.length));
 
+  let sequence = 0;
+  const previewLimited = computed(() => dbList(data.value)
+    .filter((db) => selected.value == null || Number(db.dbnum) === selected.value)
+    .some((db) => curView.value === 'pairs'
+      ? db.problems_total > (db.problems || []).length || db.failures_total > (db.failures || []).length
+      : db.element_problems_total > (db.element_problems || []).length));
+
   async function load(): Promise<void> {
+    const reading = ++sequence;
     if (timer) clearTimeout(timer);
     timer = null;
     try {
-      data.value = await api('/v1/rooms/audit');
+      const result = await api('/v1/rooms/audit');
+      if (reading !== sequence) return;
+      data.value = result;
     } catch (e) {
-      if (isStale(e)) return;
+      if (reading !== sequence || isStale(e)) return;
       data.value = { reachable: false, reason: '读不到复核结果：' + why(e), configured: data.value ? data.value.configured : false };
     }
     if (selected.value != null && !dbRows.value.some((r) => r.dbnum === selected.value)) selected.value = null;
@@ -438,11 +463,14 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
       try {
         const r = await api('/v1/rooms/audit/run', { method: 'POST', body: JSON.stringify({ dbnum }) });
         const n = dbnum == null && Array.isArray(r?.dbnums) ? r.dbnums.length : 0;
-        msg.value = `已开始复核${scope}（${n ? n + ' 个库，' : ''}${r?.roots ?? '?'} 个生成根）`;
+        const rejected = Object.keys(r?.rejected || {});
+        msg.value = rejected.length
+          ? `已受理 ${n} 个库，未受理 ${rejected.length} 个库（${rejected.join('、')}），请仅重试未受理的库。`
+          : `已开始复核${scope}（${n ? n + ' 个库，' : ''}${r?.roots ?? '?'} 个生成根）`;
       } catch (e) {
         if (isStale(e)) return;
         const status = (e as ApiError)?.status;
-        msg.value = status && status >= 400 && status < 500 && status !== 408
+        msg.value = dbnum != null && status && status >= 400 && status < 500 && status !== 408
           ? '复核没有开始：' + why(e)
           : '尚未确认复核是否开始，请先刷新查看进度，避免重复提交。' + why(e);
       }
@@ -459,11 +487,18 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   const difference = ref<ApiData>(null);
   const runsPath = '/v1/rooms/audit/runs';
   watch(() => fleet.epoch, () => {
+    sequence++;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    selected.value = null;
+    expanded.value = '';
+    cls.value = '';
     history.value = [];
     plan.value = null;
     difference.value = null;
     data.value = null;
     msg.value = '';
+    if (ui.curView === 'rooms' || ui.curView === 'overview') void load();
   });
   async function reportAction(action: 'history' | 'cancel' | 'plan' | 'repair' | 'diff' | 'download', id = '') {
     if (busy.value) return;
@@ -538,7 +573,7 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   function exportCsv(): void {
     const d = new Date();
     const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-    const scope = selected.value == null ? '全部库' : `库${selected.value}`;
+    const scope = (selected.value == null ? '全部库' : `库${selected.value}`) + (previewLimited.value && curView.value !== 'units' ? '-预览' : '');
     if (curView.value === 'elements') downloadText(`房间复核-按构件-${scope}-${stamp}.csv`, auditElementCsv(elementRows.value));
     else if (curView.value === 'units') downloadText(`房间复核-按最小交付单元-${scope}-${stamp}.csv`, auditUnitCsv(unitRows.value));
     else downloadText(`房间复核问题-${scope}-${stamp}.csv`, auditCsv(problems.value));
@@ -567,7 +602,7 @@ export const useRoomAuditStore = defineStore('roomAudit', () => {
   );
 
   return {
-    data, selected, cls, view, showAll, expanded, msg, busy, head, badge, dbRows, hasElements, curView, problems, elementRows, unitRows, expandedRows, shown,
+    previewLimited, data, selected, cls, view, showAll, expanded, msg, busy, head, badge, dbRows, hasElements, curView, problems, elementRows, unitRows, expandedRows, shown,
     history, plan, difference, reportAction, load, setEnabled, runDbnum, runAll, select, setClass, setView, toggleUnit, exportCsv, focus
   };
 });

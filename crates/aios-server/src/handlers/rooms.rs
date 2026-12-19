@@ -93,9 +93,11 @@ pub async fn rooms_audit_run(
         }
         None => {
             let submitted = submit_all().await.map_err(reject)?;
-            let roots: usize = submitted.iter().map(|(_, n)| n).sum();
-            let dbnums: Vec<u32> = submitted.iter().map(|(dbnum, _)| *dbnum).collect();
-            json!({ "status": "accepted", "dbnum": null, "dbnums": dbnums, "roots": roots })
+            let roots: usize = submitted.accepted.iter().map(|ticket| ticket.roots).sum();
+            let dbnums: Vec<u32> = submitted.accepted.iter().map(|ticket| ticket.dbnum).collect();
+            let status = if submitted.rejected.is_empty() { "accepted" } else { "partial" };
+            json!({ "status": status, "dbnum": null, "dbnums": dbnums, "roots": roots,
+                "accepted": submitted.accepted, "rejected": submitted.rejected })
         }
     };
     Ok((StatusCode::ACCEPTED, Json(body)))

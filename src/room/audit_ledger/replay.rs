@@ -48,6 +48,72 @@ fn no_visible_geometry(detail: &str) -> bool {
     }
     detail.contains("无 GMRE：按设计不画，无几何")
         || detail.contains("设计件无 SPRE：没有目录链，无几何")
+        || detail == "设计件无 CATR：没有目录链，无几何（E3D 同样不出）"
+}
+
+/// 只给重放和存储双方都确认的房间面板及其结构容器放行。
+/// 其它空根逐根记录缺口，不能中止同一库其它根的来源核对。
+fn empty_root_gaps(
+    tree: &BTreeSet<RefNo>,
+    nouns: &BTreeMap<RefNo, String>,
+    parents: &BTreeMap<RefNo, RefNo>,
+    panels: &BTreeMap<RefNo, usize>,
+    excluded: Option<&BTreeMap<RefNo, usize>>,
+    broken: &BTreeSet<RefNo>,
+    explained: impl Fn(&RefNo) -> bool,
+) -> BTreeSet<RefNo> {
+    let mut panel_path = BTreeSet::new();
+    let actual: BTreeMap<_, _> = tree
+        .iter()
+        .filter_map(|id| panels.get(id).map(|n| (*id, *n)))
+        .collect();
+    if excluded != Some(&actual) {
+        return tree.clone();
+    }
+    for &id in tree.iter().filter(|id| panels.contains_key(id)) {
+        if nouns.get(&id).is_some_and(|noun| noun == "PANE") {
+            let mut current = id;
+            while tree.contains(&current) && panel_path.insert(current) {
+                let Some(&parent) = parents.get(&current) else {
+                    break;
+                };
+                current = parent;
+            }
+        }
+    }
+    tree.iter()
+        .copied()
+        .filter(|id| {
+            if broken.contains(id) {
+                return true;
+            }
+            if explained(id) {
+                return false;
+            }
+            match nouns.get(id).map(String::as_str) {
+                Some("STRU" | "FRMW" | "SUPPO" | "SUPC") => false,
+                Some("SBFR" | "CWALL" | "CFLOOR" | "PANE") => !panel_path.contains(id),
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+// 调用方已经逐件排除了有子成员、有输出及目录断链的节点。
+fn empty_container(
+    noun: &str,
+    visited_branches: usize,
+    accounted: Option<usize>,
+    omitted: bool,
+) -> bool {
+    use e3d_model::category::{Category, classify};
+    match classify(noun) {
+        Category::List => true,
+        Category::RouteContainer if noun == "BRAN" => {
+            visited_branches > 0 && accounted == Some(visited_branches) && !omitted
+        }
+        _ => false,
+    }
 }
 
 pub(super) async fn verify(
@@ -92,6 +158,8 @@ pub(super) async fn verify(
     let mut proof = Replay::default();
     let mut covered = BTreeSet::new();
     let mut generated = BTreeMap::<RefNo, usize>::new();
+    // 面板不参与构件排名，但要留存重放时确实生成了哪些面板。
+    let mut panel_instances = BTreeMap::<RefNo, usize>::new();
     let mut issued = BTreeSet::new();
     let mut assigned = BTreeMap::new();
     let mut explanations = BTreeMap::new();
@@ -145,7 +213,9 @@ pub(super) async fn verify(
                 tree.contains(&id) && issued.insert(serde_json::to_string(&item.geometry_id)?),
                 "实体不属于本区或重复"
             );
-            if !job.calculator.room_panels().contains(&refno_from_e3d(id)) {
+            if job.calculator.room_panels().contains(&refno_from_e3d(id)) {
+                *panel_instances.entry(id).or_default() += 1;
+            } else {
                 *generated.entry(id).or_default() += 1;
             }
         }
@@ -185,6 +255,42 @@ pub(super) async fn verify(
                 }
             }
         }
+        // 只有实际遍历、没有独立实体和子成员的容器才能作为空叶解释。
+        // 路由容器可能派生管身，必须再核对分区路由计数与未绘制管身明细。
+        let branches = visited
+            .iter()
+            .filter(|id| nouns.get(*id).is_some_and(|n| n == "BRAN"))
+            .count();
+        for &id in &visited {
+            let Some(noun) = nouns.get(&id) else { continue };
+            if children.contains_key(&id)
+                || generated.contains_key(&id)
+                || broken.contains(&id)
+                || panel_instances.contains_key(&id)
+                || explanations.contains_key(&id)
+            {
+                continue;
+            }
+            if empty_container(
+                noun,
+                branches,
+                report.route_containers.get(noun).copied(),
+                noun == "BRAN"
+                    && report
+                        .implied_tubes
+                        .not_drawn
+                        .iter()
+                        .any(|item| item.container_refno == id.to_string()),
+            ) {
+                explanations.insert(
+                    id,
+                    (
+                        "non_solid",
+                        format!("{noun} {id} 已遍历，无子成员、实体或派生管身"),
+                    ),
+                );
+            }
+        }
         for &id in &tree {
             assigned.insert(id, *zone);
         }
@@ -209,17 +315,19 @@ pub(super) async fn verify(
             "生成根与持久化记录不符 {root}"
         );
         let empty = actual.is_empty();
-        if empty {
-            ensure!(tree.is_disjoint(&broken), "空根存在目录断链 {root}");
-            for id in &tree {
-                let noun = nouns.get(id).context("源树节点缺少类型")?;
-                ensure!(
-                    explanations.contains_key(id)
-                        || matches!(noun.as_str(), "STRU" | "FRMW" | "SUPPO" | "SUPC"),
-                    "空根成员缺少豁免依据 {id}"
-                );
-            }
-        }
+        let gaps = if empty {
+            empty_root_gaps(
+                &tree,
+                &nouns,
+                &parents,
+                &panel_instances,
+                inventory.excluded_panels(root),
+                &broken,
+                |id| explanations.contains_key(id),
+            )
+        } else {
+            BTreeSet::new()
+        };
         let lines = tree
             .iter()
             .filter(|id| {
@@ -228,11 +336,15 @@ pub(super) async fn verify(
                     .is_some_and(|(why, _)| *why == "line_only")
             })
             .count();
-        proof.roots.insert(
-            root,
-            json!({"kind":"root_replay","status":"info","zone":zone.to_string(),"session":session,
-            "nodes":tree.len(),"line_only":lines,"elements":actual,"empty":empty}),
-        );
+        let mut row = json!({"kind":"root_replay","status":"info","zone":zone.to_string(),
+            "session":session,"nodes":tree.len(),"line_only":lines,"elements":actual,"empty":empty});
+        if !gaps.is_empty() {
+            row["status"] = json!("unknown");
+            row["reason"] = json!("unexplained_empty_root");
+            row["unverified_nodes"] =
+                json!(gaps.iter().map(ToString::to_string).collect::<Vec<_>>());
+        }
+        proof.roots.insert(root, row);
     }
     for (id, (reason, detail)) in explanations {
         if let Some(zone) = assigned.get(&id) {
@@ -255,11 +367,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_accounted_empty_containers_can_explain_a_leaf() {
+        assert!(empty_container("SBFR", 0, None, false));
+        assert!(empty_container("EQUI", 0, None, false));
+        assert!(empty_container("BRAN", 2, Some(2), false));
+        assert!(!empty_container("BRAN", 2, Some(1), false));
+        assert!(!empty_container("BRAN", 2, Some(2), true));
+        assert!(!empty_container("PANE", 0, None, false));
+        assert!(!empty_container("NOZZ", 0, None, false));
+        assert!(!empty_container("VALV", 0, None, false));
+    }
+
+    #[test]
+    fn only_registered_panels_explain_their_own_empty_structural_path() {
+        let root = RefNo::new(24384, 26249);
+        let panel = RefNo::new(24384, 26250);
+        let extra = RefNo::new(24384, 26251);
+        let tree = BTreeSet::from([root, panel, extra]);
+        let nouns = BTreeMap::from([
+            (root, "SBFR".into()),
+            (panel, "PANE".into()),
+            (extra, "SBFR".into()),
+        ]);
+        let parents = BTreeMap::from([(panel, root), (extra, root)]);
+        let panels = BTreeMap::from([(panel, 1)]);
+        let wrong_panel = BTreeMap::from([(extra, 1)]);
+        let check = |inventory: &BTreeMap<_, _>, broken: BTreeSet<_>| {
+            empty_root_gaps(
+                &tree,
+                &nouns,
+                &parents,
+                &panels,
+                Some(inventory),
+                &broken,
+                |_| false,
+            )
+        };
+        assert_eq!(check(&panels, BTreeSet::new()), BTreeSet::from([extra]));
+        assert_eq!(check(&wrong_panel, BTreeSet::new()), tree);
+        assert_eq!(check(&BTreeMap::new(), BTreeSet::new()), tree);
+        assert_eq!(
+            check(&panels, BTreeSet::from([panel])),
+            BTreeSet::from([panel, extra])
+        );
+        let only_panel = BTreeSet::from([root, panel]);
+        assert!(
+            empty_root_gaps(
+                &only_panel,
+                &nouns,
+                &parents,
+                &panels,
+                Some(&panels),
+                &BTreeSet::new(),
+                |_| false
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            empty_root_gaps(
+                &only_panel,
+                &nouns,
+                &parents,
+                &BTreeMap::new(),
+                Some(&BTreeMap::new()),
+                &BTreeSet::new(),
+                |_| false
+            ),
+            only_panel
+        );
+    }
+
+    #[test]
     fn an_unrecognized_or_failed_generation_does_not_explain_a_missing_instance() {
         assert!(no_visible_geometry(
             "目录件共 2 个图元无一成体：局部失败 0 / LINE 2"
         ));
         assert!(no_visible_geometry("设计件无 SPRE：没有目录链，无几何"));
+        assert!(no_visible_geometry(
+            "设计件无 CATR：没有目录链，无几何（E3D 同样不出）"
+        ));
+        assert!(!no_visible_geometry("CATR 悬空：目录读取失败"));
         assert!(!no_visible_geometry("无几何"));
         assert!(!no_visible_geometry("目录侧无可见几何（局部失败 1 条）"));
         assert!(!no_visible_geometry(

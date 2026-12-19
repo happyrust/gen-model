@@ -179,10 +179,14 @@ class ReviewTest(unittest.TestCase):
         self.primary.update(v2_primary="2_3", provisional=False, status="review")
         for pair in (self.pair, self.other):
             pair.update(v2_member=True, interval=[pair["v3_fraction"]] * 2)
-        self.summary.update(schema_version=3, confidence="complete", verdict="review_required",
+        self.primary["v2_ranked"] = [
+            dict(room="2_3", panel="2_11", number="B", fraction=0.8, corners=2, distance=1.0),
+            dict(room="2_2", panel="2_12", number="A", fraction=0.4, corners=2, distance=1.0),
+        ]
+        self.summary.update(schema_version=4, confidence="complete", verdict="review_required",
                             provisional_changes=0, changed_primary=1, reason_counts={}, unchecked=0,
                             predicate_version="room-predicate-exact-mesh-v2.2",
-                            oracle_version="winding-union-column-v6", v2_verdict="passed")
+                            oracle_version="winding-union-column-v7", v2_verdict="passed")
         self.summary["evidence_counts"].pop("room_model_failed")
         self.summary["evidence_counts"].update(root_replay=2, source_replay=1)
         self.rows[0].update({k: self.summary[k] for k in MANIFEST_FIELDS})
@@ -222,6 +226,89 @@ class ReviewTest(unittest.TestCase):
     def test_wrong_watermark_cannot_claim_acceptance(self):
         self.verified()
         self.summary["watermark"]["model_room_generation"] = "old"
+        with self.assertRaises(ValueError):
+            self.export()
+
+    def test_v2_winner_is_replayed_even_if_summary_is_resealed(self):
+        self.verified()
+        self.primary.update(v2_primary="2_2", changed=False)
+        self.summary.update(changed_primary=0)
+        with self.assertRaisesRegex(ValueError, "V2 主房间"):
+            self.export()
+
+    def test_removing_an_entire_v2_candidate_is_not_a_valid_report(self):
+        self.verified()
+        self.rows.remove(self.pair)
+        self.primary.update(v3_primary="2_3", changed=False, candidates=1, candidate_rooms=["2_3"],
+                            ranked=self.primary["ranked"][1:])
+        self.summary.update(changed_primary=0, union_counts=dict(agree=1))
+        self.summary["evidence_counts"]["room_union"] = 1
+        with self.assertRaisesRegex(ValueError, "V2 主房间"):
+            self.export()
+
+    def test_wrong_zone_cannot_own_a_replayed_root(self):
+        self.verified()
+        self.rows[-2].update(zone="2/9")
+        with self.assertRaisesRegex(ValueError, "不属于本库"):
+            self.export()
+        self.rows[-2].update(zone="8193/9")
+        self.summary["dbnum"] = 1
+        self.rows[-3].update(zone="8193/9")
+        self.assertEqual(self.export()["v2_verdict"], "passed")
+
+    def test_v2_same_number_tie_breaks_by_numeric_identity(self):
+        self.verified()
+        high, low = self.primary["v2_ranked"]
+        high.update(number="R", fraction=0.5)
+        low.update(number="R", fraction=0.5)
+        with self.assertRaisesRegex(ValueError, "V2 排名"):
+            self.export()
+        self.primary["v2_ranked"].reverse()
+        self.primary.update(v2_primary="2_2", changed=False)
+        self.summary.update(changed_primary=0)
+        self.assertEqual(self.export()["v2_verdict"], "passed")
+        high["panel"] = low["panel"]
+        with self.assertRaisesRegex(ValueError, "重复面板"):
+            self.export()
+
+    def test_format_three_cannot_authorize_v2(self):
+        self.verified()
+        self.summary["oracle_version"] = self.rows[0]["oracle_version"] = "winding-union-column-v6"
+        self.summary["schema_version"] = self.rows[0]["schema_version"] = 3
+        del self.primary["v2_ranked"]
+        old = self.export()
+        self.assertTrue(old["legacy_read_only"])
+        self.assertNotIn("v2_verdict", old)
+
+    def test_unexplained_empty_root_keeps_other_replay_evidence(self):
+        self.verified()
+        self.rows.append(dict(kind="root_inventory", root="1/8", status="info", stored_checked=True,
+                              elements={}, evaluated={}, failed_elements=[], excluded_panels=1))
+        self.rows.append(dict(kind="root_replay", root="1/8", zone="1/9", session=1, status="unknown",
+                              nodes=2, line_only=0, empty=True, elements={}, reason="unexplained_empty_root",
+                              unverified_nodes=["1/8"]))
+        self.rows[-3]["roots"] = 3
+        self.summary.update(roots=3, scanned_roots=3, processed=3, unchecked=1, failed_roots=1,
+                            root_coverage=2 / 3, verdict="incomplete",
+                            v2_verdict="incomplete", confidence="incomplete", reason_counts={"unexplained_empty_root": 1})
+        self.rows[0]["roots"] = 3
+        self.summary["evidence_counts"].update(root_replay=3, root_inventory=3)
+        self.assertEqual(self.export()["v2_verdict"], "incomplete")
+        for patch in (dict(unverified_nodes=[]), dict(unverified_nodes=["2/1"]), dict(status="info")):
+            saved = copy.deepcopy(self.rows[-1])
+            self.rows[-1].update(patch)
+            with self.assertRaises(ValueError):
+                self.export()
+            self.rows[-1] = saved
+
+    def test_v6_is_read_only_even_for_a_complete_format_four_report(self):
+        self.verified()
+        self.summary["oracle_version"] = self.rows[0]["oracle_version"] = "winding-union-column-v6"
+        result = self.export()
+        self.assertTrue(result["legacy_read_only"])
+        self.assertNotIn("v2_verdict", result)
+        self.primary.update(v2_primary="2_2", changed=False)
+        self.summary.update(changed_primary=0)
         with self.assertRaises(ValueError):
             self.export()
 

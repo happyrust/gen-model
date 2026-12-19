@@ -2,7 +2,7 @@
 // 「房间 · 计算复核」：开关、每库七类计数、问题表（按构件 / 按最小交付单元 / 按面板对）。数据和动作都在 roomAuditStore。
 import { onMounted, ref } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
-import { v2Acceptance, runCoverage, runReasons, AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
+import { currentRoomAudit, v2Acceptance, runCoverage, runReasons, AUDIT_CLASSES, AUDIT_VIEWS, ELEMENT_CLASSES, useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useUiStore } from '../../stores/uiStore';
 
@@ -58,16 +58,18 @@ function pick(dbnum: number, key: string): void {
         <input id="room-audit-run-dbnum" v-model="runDb" type="number" min="1" list="room-audit-dbnum-list" placeholder="库号" aria-label="要复核的库号" style="width: 6em" :disabled="!audit.head.canRun || audit.busy" @keyup.enter="onRunDb">
         <datalist id="room-audit-dbnum-list"></datalist>
         <button id="room-audit-run-one" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy || !runDb" data-tip="手动复核这个库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="onRunDb">复核该库</button>
-        <button id="room-audit-run-all" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="手动复核全部含房间的库里已经算完的房间归属（不是计算过程中的复核，不需要打开开关）" @click="audit.runAll()">复核全部库</button>
+        <button id="room-audit-run-all" type="button" class="btn-sm" :disabled="!audit.head.canRun || audit.busy" data-tip="手动复核在册房间所属库和当前投影所属库。仅含构件且未进入投影的库请单独输入库号。" @click="audit.runAll()">复核全部库</button>
         <button id="room-audit-refresh" class="btn-sm ghost icon-only" aria-label="重新读取复核结果" data-tip="重新读取" @click="audit.load()"><AppIcon name="restart" cls="sm" /></button>
       </div>
     </div>
     <p v-if="audit.data?.last_error" class="card-note warn">{{ audit.data.last_error }}</p>
     <div v-for="run in [...(audit.data?.active_runs || []), ...(audit.data?.last_runs || [])]" :key="run.run_id" class="card-note">
       <strong>库 {{ run.dbnum }} · {{ runLabels[run.status] || run.status }}</strong>
+      <span v-if="run.started_at_ms"> · {{ new Date(run.started_at_ms).toLocaleString() }}</span>
       · 已扫描 {{ run.scanned_roots ?? '未知' }}/{{ run.roots }} · 已处理 {{ run.processed }}/{{ run.roots }} 个单元
       · 有效覆盖 {{ runCoverage(run) }}
       <template v-if="run.status === 'completed'">
+        <span v-if="!currentRoomAudit(run)" class="warn">旧版报告仅供查阅</span>
         <div v-if="v2Acceptance(run)">
           <strong>{{ v2Acceptance(run) }}</strong> · 已核实未匹配 {{ run.evidence_counts?.outside_verified ?? 0 }} 件
           · 源目录断链 {{ run.evidence_counts?.catalogue_gap ?? 0 }} 项
@@ -93,16 +95,17 @@ function pick(dbnum: number, key: string): void {
       <template v-if="r.status === 'completed'">
         <span v-if="v2Acceptance(r)"> · {{ v2Acceptance(r) }} · V3 试算变化 {{ r.changed_primary }} · 源目录断链 {{ r.evidence_counts?.catalogue_gap ?? 0 }}</span>
         <span> · {{ r.verdict === 'failed' ? '发现问题' : runLabels[r.verdict] || r.verdict }} · 覆盖 {{ runCoverage(r) }} · 暂定变化 {{ r.provisional_changes ?? '未知' }}</span>
-        <span v-if="r.legacy_read_only" class="warn"> · 旧版报告仅供查阅</span>
+        <span v-if="!currentRoomAudit(r)" class="warn"> · 旧版报告仅供查阅</span>
         <details v-if="runReasons(r).length"><summary>未核证据 {{ r.unchecked }} 条</summary>{{ runReasons(r).join(' · ') }}</details>
         <button class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('download', r.run_id)">完整 JSON</button>
-        <button v-if="!r.legacy_read_only" class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('plan', r.run_id)">修复清单</button>
+        <button v-if="currentRoomAudit(r)" class="btn-sm ghost" :disabled="audit.busy" @click="audit.reportAction('plan', r.run_id)">修复清单</button>
       </template>
     </div>
     <div v-if="audit.plan" class="card-note">
       库 {{ audit.plan.dbnum }} · 过期关系构件 {{ audit.plan.stale_elements.length }} 个 · 其他记录 {{ audit.plan.other_findings }} 条
       <details><summary>查看构件编号</summary>{{ audit.plan.stale_elements.join('、') }}</details>
       <button v-if="audit.plan.can_recompute && !audit.plan.repair" class="btn-sm" :disabled="audit.busy" @click="audit.reportAction('repair', audit.plan.run_id)">重算整库关系并复验</button>
+      <span v-if="audit.plan.reason && !audit.plan.repair">{{ audit.plan.reason }}</span>
       <span v-if="audit.plan.repair">{{ audit.plan.repair.status }} {{ audit.plan.repair.detail || audit.plan.repair.error }}</span>
       <button v-if="audit.plan.repair?.recheck" class="btn-sm" @click="audit.reportAction('diff', audit.plan.run_id)">查看复验差异</button>
       <p v-if="audit.difference">已解决 {{ audit.difference.resolved.length }} · 仍存在 {{ audit.difference.remaining.length }} · 新增 {{ audit.difference.introduced.length }} · 未验证 {{ audit.difference.unverified.length }}</p>
@@ -172,7 +175,7 @@ function pick(dbnum: number, key: string): void {
         <div v-if="audit.hasElements" id="room-audit-views" class="seg-tabs" role="tablist">
           <button v-for="v in AUDIT_VIEWS" :key="v.key" type="button" class="seg-btn" role="tab" :class="{ active: audit.curView === v.key }" :aria-selected="audit.curView === v.key" :data-tip="v.tip" @click="audit.setView(v.key)">{{ v.label }}</button>
         </div>
-        <span id="room-audit-scope" class="card-note">{{ audit.selected == null ? '全部库' : '库 ' + audit.selected }} · {{ audit.shown }} 行（每库最多列 500 条）</span>
+        <span id="room-audit-scope" class="card-note">{{ audit.selected == null ? '全部库' : '库 ' + audit.selected }} · {{ audit.shown }} 行{{ audit.curView === 'units' ? '' : '（每库最多列 500 条）' }}</span>
         <button v-if="audit.selected != null" id="room-audit-all" type="button" class="link-btn" @click="audit.select(audit.selected)">看全部库</button>
         <select id="room-audit-class" aria-label="按类别筛" :value="audit.cls" @change="onClass">
           <option value="">全部类别</option>
@@ -187,9 +190,10 @@ function pick(dbnum: number, key: string): void {
         <label v-if="audit.curView === 'units'" class="check" data-tip="也列出构件全部计算正确的单元">
           <input id="room-audit-show-all" type="checkbox" :checked="audit.showAll" @change="onShowAll"><span>含已核项一致的单元</span>
         </label>
-        <button id="room-audit-export" type="button" class="btn-sm" :disabled="!audit.shown" data-tip="把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开" @click="audit.exportCsv()">导出 CSV</button>
+        <button id="room-audit-export" type="button" class="btn-sm" :disabled="!audit.shown" data-tip="把表里眼下这些行（按库、类别筛过的）存成 CSV，Excel 可直接打开" @click="audit.exportCsv()">{{ audit.previewLimited && audit.curView !== 'units' ? '导出预览 CSV' : '导出 CSV' }}</button>
       </div>
 
+      <p v-if="audit.previewLimited" class="card-note warn">明细已截断，筛选和构件、面板对 CSV 只包含预览行。完整结果请查看同轮整库报告。</p>
       <!-- 按构件 -->
       <div v-if="audit.curView === 'elements'" class="table-scroll">
         <table id="room-audit-elements" class="data-table">
@@ -205,7 +209,7 @@ function pick(dbnum: number, key: string): void {
               <td class="cell-mono">{{ p.rooms }}</td>
               <td>{{ p.detail }}</td>
             </tr>
-            <tr v-if="!audit.elementRows.length"><td colspan="6" class="empty-cell">没有问题</td></tr>
+            <tr v-if="!audit.elementRows.length"><td colspan="6" class="empty-cell">{{ audit.previewLimited ? '当前预览未包含匹配项，请核对汇总和完整报告' : '没有问题' }}</td></tr>
           </tbody>
         </table>
       </div>
@@ -241,7 +245,7 @@ function pick(dbnum: number, key: string): void {
                         <td class="cell-mono">{{ p.rooms }}</td>
                         <td>{{ p.detail }}</td>
                       </tr>
-                      <tr v-if="!audit.expandedRows.length"><td colspan="4" class="empty-cell">这个单元没有列出的问题构件（已核项一致，或超出每库 500 条的上限）</td></tr>
+                      <tr v-if="!audit.expandedRows.length"><td colspan="4" class="empty-cell">本单元预览未列出问题构件，请核对单元计数。共享构件可能列在其他来源根下。</td></tr>
                     </tbody>
                   </table>
                 </td>
@@ -271,7 +275,7 @@ function pick(dbnum: number, key: string): void {
                 <button type="button" class="btn-sm ghost room-audit-open" :disabled="!p.roomRefno" :data-tip="p.roomRefno ? '在 plant-ui 房间树里打开房间 ' + p.room + '（' + p.roomRefno + '）' : '这一行没有房间编号（复核失败，或后端版本较旧）'" @click="rooms.openPlantUiRoom(p.roomRefno)">plant-ui</button>
               </td>
             </tr>
-            <tr v-if="!audit.problems.length"><td colspan="8" class="empty-cell">没有问题</td></tr>
+            <tr v-if="!audit.problems.length"><td colspan="8" class="empty-cell">{{ audit.previewLimited ? '当前预览未包含匹配项，请核对汇总和完整报告' : '没有问题' }}</td></tr>
           </tbody>
         </table>
       </div>
