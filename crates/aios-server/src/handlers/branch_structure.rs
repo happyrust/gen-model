@@ -367,10 +367,16 @@ struct Slot {
     invalid: bool,
 }
 async fn tube_keys(branch: Id) -> Result<HashMap<Tube, String>, ApiError> {
+    tube_keys_in(&aios_core::SUL_DB, branch).await
+}
+async fn tube_keys_in(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    branch: Id,
+) -> Result<HashMap<Tube, String>, ApiError> {
     let sql = format!(
         "SELECT type::string(id) AS key, record::id(leave) AS src, record::id(arrive) AS dst, route_ordinal AS ordinal, invalid ?? false AS invalid, id AS record_order FROM tubi_relate WHERE in = pe:⟨{branch}⟩ ORDER BY record_order;"
     );
-    let mut r = aios_core::SUL_DB
+    let mut r = db
         .query(sql)
         .await
         .map_err(|e| ApiError::from_domain(e.into()))?;
@@ -756,6 +762,46 @@ mod tests {
         let hits = rank.finish();
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[0].target, t(4, 5).id.to_string());
+    }
+
+    #[tokio::test]
+    async fn stored_tube_identity_matches_exact_leaf_without_using_owner_geometry() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("along_tube_key").await.unwrap();
+        let branch = id("24384/22726").unwrap();
+        db.query(
+            r#"
+            CREATE tubi_relate:[pe:⟨24384_22726⟩,0] SET in=pe:⟨24384_22726⟩,
+              out=inst_geo:my_tube, leave=pe:⟨24384_22733⟩, arrive=pe:⟨24384_22734⟩,
+              route_ordinal=0, model_sesno=21;
+            CREATE tubi_relate:[pe:⟨24384_22726⟩,1] SET in=pe:⟨24384_22726⟩,
+              out=inst_geo:my_other_tube, leave=pe:⟨24384_22733⟩, arrive=pe:⟨24384_22734⟩,
+              route_ordinal=1, model_sesno=21;
+            CREATE tubi_relate:[pe:⟨24384_22726⟩,2] SET in=pe:⟨24384_22726⟩,
+              out=inst_geo:bad_tube, invalid=true, leave=pe:⟨24384_22726⟩,
+              arrive=pe:⟨24384_22727⟩, model_sesno=21;
+        "#,
+        )
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+        let keys = tube_keys_in(&db, branch).await.unwrap();
+        let rows = mesh::fetch_leaf_rows(&db, branch)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.key.clone(), r))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(keys.len(), 2);
+        let members = HashMap::new();
+        for (n, hash) in [(0, "my_tube"), (1, "my_other_tube")] {
+            let key = (id("24384/22733").unwrap(), id("24384/22734").unwrap(), n);
+            let selected = load_segment_meshes(&rows, &members, &keys, None, Some(key));
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].insts[0].0, hash);
+        }
+        assert!(!keys.contains_key(&(branch, id("24384/22727").unwrap(), 0)));
     }
 
     #[test]
