@@ -2695,10 +2695,43 @@ async fn ams_clearance_live_v2() {
             |i: usize| glam::Vec3::from_array(serde_json::from_value(points[i].clone()).unwrap());
         assert!(((point(0) - point(1)).length() as f64 - distance).abs() <= 0.5);
     }
+    assert!(data.get("path").is_none());
+    let (status, via) = call(
+        "/api/v1/spatial/clearance-preview",
+        json!({
+            "source_refnos":["24381_146830"], "target_refnos":["24381_146810"],
+            "delta_mm":[225,0,0],"path_via_mm":[[0,0,100],[225,0,100]],"insulation_mm":[0,0]
+        }),
+    ).await;
+    assert_eq!(status,StatusCode::OK);
+    let path=&via["path"];
+    assert_eq!(path["method"],"mesh-translation-bounds");
+    assert_eq!(path["length_mm"].as_f64(),Some(425.));
+    assert_eq!(via["before"],data["before"]);
+    assert_eq!(via["after"],data["after"]);
+    let best=path["minimum"]["remaining_mm"].as_f64().unwrap();
+    assert!(best<=184.995 && path["lower_mm"].as_f64().unwrap()<=best);
+    println!("AMS path status={} lower={} sampled={} samples={} exhausted={}",path["status"],path["lower_mm"],best,path["samples"],path["budget_exhausted"]);
+    let (bad,_) = call("/api/v1/spatial/clearance-preview",json!({
+        "source_refnos":["24381_146830"], "target_refnos":["24381_146810"],"delta_mm":[225,0,0],"path_via_mm":[[0,0,0]]
+    })).await;
+    assert_eq!(bad,StatusCode::BAD_REQUEST);
+    // 终点和起点均有间隙，途中先下移到接触区，再沿原路返回。
+    let (status, crossing) = call(
+        "/api/v1/spatial/clearance-preview",
+        json!({"source_refnos":["24381_146830"], "target_refnos":["24381_146810"],
+            "delta_mm":[0,0,0],"path_via_mm":[[0,0,-200]],"insulation_mm":[0,0]}),
+    ).await;
+    assert_eq!(status,StatusCode::OK);
+    assert_eq!(crossing["path"]["status"],"contact");
+    assert!(crossing["path"]["first_hit"]["travel_mm"].as_f64().is_some_and(|t|(180.0..200.0).contains(&t)));
+    assert_eq!(crossing["before"],crossing["after"]);
+    assert_eq!(crossing["before"],data["before"]);
+    println!("AMS crossing first={} possible={}",crossing["path"]["first_hit"]["travel_mm"],crossing["path"]["first_possible_mm"]);
     if let Some(out) = std::env::var_os("CLEARANCE_AMS_OUTPUT") {
         std::fs::write(
             out,
-            serde_json::to_vec_pretty(&json!({"envelope":mesh,"preview":data})).unwrap(),
+            serde_json::to_vec_pretty(&json!({"envelope":mesh,"preview":data,"route":via,"crossing":crossing})).unwrap(),
         )
         .unwrap();
     }

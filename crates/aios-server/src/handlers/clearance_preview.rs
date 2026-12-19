@@ -8,7 +8,25 @@ use aios_surface_clearance::{
 use axum::{Json, extract::State};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, str::FromStr, sync::Arc};
+use std::{
+    collections::HashSet,
+    str::FromStr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+static PATH_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Preview {
@@ -17,6 +35,8 @@ pub(crate) struct Preview {
     source_refnos: Vec<String>,
     target_refnos: Vec<String>,
     delta_mm: [f32; 3],
+    #[serde(default)]
+    path_via_mm: Option<Vec<[f32; 3]>>,
     #[serde(default)]
     insulation_mm: [f32; 2],
 }
@@ -56,6 +76,32 @@ pub(crate) async fn clearance_preview(
     {
         return Err(ApiError::bad_request("试算对象重叠、位移或保温参数无效").into());
     }
+    if let Some(via) = &input.path_via_mm {
+        if via.len() > aios_surface_clearance::translation_path::MAX_VIA
+            || via
+                .iter()
+                .flatten()
+                .any(|x| !x.is_finite() || x.abs() > 1e6)
+            || std::iter::once(&[0.0; 3])
+                .chain(via)
+                .zip(via.iter().chain(std::iter::once(&input.delta_mm)))
+                .any(|(a, b)| a == b)
+        {
+            return Err(
+                ApiError::bad_request("最多 16 个中间位移，不允许重复相邻姿态或越界坐标").into(),
+            );
+        }
+    }
+    // permit 随阻塞任务释放。即使调用方已断开，仍在运行的网格查询也占用名额。
+    let permit = input
+        .path_via_mm
+        .as_ref()
+        .map(|_| {
+            PATH_SLOTS.try_acquire().map_err(|_| {
+                ApiError::service_unavailable("clearance_path_busy", "路径复核繁忙，请稍后重试")
+            })
+        })
+        .transpose()?;
     let attrs = state
         .direct_tree
         .get()
@@ -94,7 +140,11 @@ pub(crate) async fn clearance_preview(
         }
     }
     let dir = aios_database::options::meshes_dir();
-    let result = tokio::task::spawn_blocking(move || {
+    let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
+    let flag = stop.0.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let cancelled = || flag.load(Ordering::Relaxed);
         let mut warnings = Vec::new();
         let source = build_leaf_meshes(&groups[0], &dir, &mut warnings);
         let target = build_leaf_meshes(&groups[1], &dir, &mut warnings);
@@ -104,10 +154,34 @@ pub(crate) async fn clearance_preview(
         {
             return Err(ApiError::precondition("试算网格不完整"));
         }
-        compare_positions(source, &target, input.delta_mm, input.insulation_mm)
-    })
-    .await
-    .map_err(|e| ApiError::from_domain(anyhow::anyhow!("试算失败 {e}")))??;
+        let trajectory = input
+            .path_via_mm
+            .as_deref()
+            .map(|via| {
+                aios_surface_clearance::translation_path::trace_interruptible(
+                    &source,
+                    &target,
+                    via,
+                    input.delta_mm,
+                    input.insulation_mm,
+                    &cancelled,
+                )
+            })
+            .transpose()
+            .map_err(ApiError::precondition)?;
+        if cancelled() {
+            return Err(ApiError::timeout("移位复核已中止"));
+        }
+        let mut response = compare_positions(source, &target, input.delta_mm, input.insulation_mm)?;
+        if let Some(path) = trajectory {
+            response["path"] = json!(path);
+        }
+        Ok::<Value, ApiError>(response)
+    });
+    let result = tokio::time::timeout(Duration::from_secs(75), work)
+        .await
+        .map_err(|_| ApiError::timeout("移位复核超时，请缩小选择范围或拆分路径"))?
+        .map_err(|e| ApiError::from_domain(anyhow::anyhow!("试算失败 {e}")))??;
     if state
         .direct_tree
         .get()
