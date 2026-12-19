@@ -476,8 +476,22 @@ pub(crate) fn parse_record_id(id: &str) -> Option<RefU64> {
         .ok()
 }
 
+/// 全清单统计先读取在册面板的归属边，避免针对每条边读两次构件记录。
+pub(crate) fn panel_count_edges_sql(panel_keys: &[String]) -> String {
+    let panels = panel_keys.iter().map(|key| {
+        format!("(SELECT record::id(in) AS panel, record::id(out) AS member FROM {key}->room_relate)")
+    }).collect::<Vec<_>>().join(",");
+    format!("SELECT * FROM array::flatten([{panels}]);")
+}
+
+/// 必须保留 deleted 标记，区分软删除和没有 noun 的旧记录。
+pub(crate) fn count_member_metadata_sql(ids: &[RefU64]) -> String {
+    let ids = ids.iter().map(|id| RefnoEnum::from(*id).to_pe_key()).collect::<Vec<_>>().join(",");
+    format!("SELECT record::id(id) AS member, noun, deleted FROM [{ids}];")
+}
+
 /// 「这批面板名下还作数的归属边」的取数语句：每行一条边（`panel` / `member`，`with_noun` 时再带成员的 `noun`）。
-/// 按房间过滤（[`resolve_members_durable`]）与按房间数构件数（`spatial_room_counts`）共用这一份，
+/// 按房间过滤（[`resolve_members_durable`]）在同一条语句中判断软删除，
 /// 「哪些边作数」只在这里写一遍；`with_noun = false` 时的文本与抽出来之前逐字相同（单测钉住）。
 /// **必须滤掉 `out.deleted = true`**：构件被删后 `pe` 行还在（`deleted` 置位）、`room_relate`
 /// （`pe:24381_35186` 2466 → 2368，`pe:24381_855` 1558 → 1460），全库 196 条这样的脏边。
