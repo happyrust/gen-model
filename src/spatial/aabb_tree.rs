@@ -379,7 +379,7 @@ struct EpochRow {
 
 /// 读库侧当前空间指纹 `(epoch 值, 该 epoch 的 updated_at)`。
 /// [`render_spatial_epoch_bump`] 同一事务写入，合成的指纹见 [`DbSpatialFingerprint`]。
-pub(crate) async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String)> {
+pub async fn read_db_spatial_epoch_stamp() -> anyhow::Result<(u64, String)> {
     let mut response = SUL_DB
         // `value` 是 SurrealQL 的保留字（`SELECT VALUE …` 的投影修饰符）：不加反引号
         // 整条语句在 parse 阶段就失败，而启动路径上的 `?` 会把整个进程带下去。

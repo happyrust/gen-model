@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub mod envelope;
+pub mod branch_slab;
+pub use parry3d::bounding_volume::Aabb as WorldBounds;
 use std::time::Instant;
 
 use aios_core::RefU64;
@@ -1679,6 +1681,7 @@ fn build_leaf_mesh(
     {
         return Ok(Some(hit));
     }
+    let warnings_before = warnings.len();
     let mut verts: Vec<Point<Real>> = Vec::new();
     let mut idx: Vec<[u32; 3]> = Vec::new();
     for (geo_hash, local) in &row.insts {
@@ -1697,6 +1700,7 @@ fn build_leaf_mesh(
             }
         };
         if unit.indices.len() < 3 || unit.vertices.is_empty() {
+            warnings.push(format!("叶子 {} 的网格 {geo_hash} 没有有效三角面",row.refno));
             continue;
         }
         let base = verts.len() as u32;
@@ -1717,7 +1721,7 @@ fn build_leaf_mesh(
         return Ok(None);
     }
     let mesh = Arc::new(TriMesh::with_flags(verts, idx, TriMeshFlags::empty()));
-    if let Some(key) = cache_key {
+    if let Some(key) = cache_key && warnings.len() == warnings_before {
         LEAF_MESHES.insert(key, mesh.clone());
     }
     Ok(Some(mesh))

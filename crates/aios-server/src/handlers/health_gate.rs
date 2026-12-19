@@ -290,6 +290,7 @@ pub async fn plant_ui_web(
 // Root census reads large generation receipts. It is an observation, never a
 pub(crate) fn model_capabilities() -> Value {
     json!({
+        "branch_structure_clearance": true,
         "dbnum_model_ensure": true,
         "dbnum_model_ready_roots": true,
         "model_lines": true,

@@ -1,5 +1,7 @@
 //! REST handlers：按路由域拆分为子模块，领域结构体 JSON 原样透传（spec §3）。
 
+mod branch_structure;
+pub(crate) use branch_structure::spatial_branch_structure;
 mod dbnums;
 mod element;
 mod envelope;
