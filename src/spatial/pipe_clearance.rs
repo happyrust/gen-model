@@ -301,10 +301,19 @@ pub fn pipe_pipe_clearance(
     target: &[StraightPipe],
     target_insulation_mm: f64,
 ) -> Option<PipeHit> {
+    weighted_clearance(source, |_| source_insulation_mm, target, |_| target_insulation_mm)
+}
+
+fn weighted_clearance(
+    source: &[StraightPipe],
+    source_thickness: impl Fn(usize) -> f64,
+    target: &[StraightPipe],
+    target_thickness: impl Fn(usize) -> f64,
+) -> Option<PipeHit> {
     let mut best: Option<(f64, PipeHit)> = None;
     for (i, s) in source.iter().enumerate() {
         for (j, t) in target.iter().enumerate() {
-            let mut hit = pipe_pair(s, source_insulation_mm, t, target_insulation_mm);
+            let mut hit = pipe_pair(s, source_thickness(i), t, target_thickness(j));
             hit.source_index = i;
             hit.target_index = j;
             let signed = hit.axis_distance - hit.source_radius - hit.target_radius;
@@ -352,6 +361,8 @@ pub struct PipeEndpointJson {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PipeSegmentJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insulation: Option<super::insulation::Insulation>,
     pub refno: String,
     pub order: u32,
     pub start: PointJson,
@@ -403,6 +414,7 @@ pub struct PipeSide<'a> {
 
 fn segment_json(pipe: &StraightPipe, radius: f64) -> PipeSegmentJson {
     PipeSegmentJson {
+        insulation: None,
         refno: pipe.refno.clone(),
         order: pipe.order,
         start: pipe.start.into(),
@@ -413,10 +425,62 @@ fn segment_json(pipe: &StraightPipe, radius: f64) -> PipeSegmentJson {
 }
 
 /// 两侧直管身 → 响应（纯函数）。
-pub fn assemble(source: PipeSide<'_>, target: PipeSide<'_>, mut warnings: Vec<String>) -> PipeClearanceResponse {
-    let source_insulation = f64::from(source.insulation_mm.unwrap_or(0.0));
-    let target_insulation = f64::from(target.insulation_mm.unwrap_or(0.0));
-    let hit = pipe_pipe_clearance(source.pipes, source_insulation, target.pipes, target_insulation);
+pub fn assemble(
+    source: PipeSide<'_>,
+    target: PipeSide<'_>,
+    warnings: Vec<String>,
+) -> PipeClearanceResponse {
+    let hit = pipe_pipe_clearance(
+        source.pipes,
+        source.insulation_mm.unwrap_or_default().into(),
+        target.pipes,
+        target.insulation_mm.unwrap_or_default().into(),
+    );
+    render(source, target, warnings, hit)
+}
+
+pub fn assemble_insulated(
+    mut source: PipeSide<'_>,
+    source_layers: &[super::insulation::Insulation],
+    mut target: PipeSide<'_>,
+    target_layers: &[super::insulation::Insulation],
+    warnings: Vec<String>,
+) -> Result<PipeClearanceResponse, String> {
+    for (side, layers) in [(&source, source_layers), (&target, target_layers)] {
+        if side.pipes.len() != layers.len()
+            || layers.iter().any(|l| {
+                !l.thickness_mm
+                    .is_some_and(|t| t.is_finite() && (0.0..=MAX_INSULATION_MM).contains(&t))
+            })
+        {
+            return Err("保温厚度证据不完整，不能将未知管段按裸管计算".into());
+        }
+    }
+    let hit = weighted_clearance(
+        source.pipes,
+        |i| f64::from(source_layers[i].thickness_mm.unwrap()),
+        target.pipes,
+        |i| f64::from(target_layers[i].thickness_mm.unwrap()),
+    );
+    let indices = hit.as_ref().map(|h| (h.source_index, h.target_index));
+    if let Some((i, j)) = indices {
+        source.insulation_mm = source_layers[i].thickness_mm;
+        target.insulation_mm = target_layers[j].thickness_mm;
+    }
+    let mut out = render(source, target, warnings, hit);
+    if let (Some(r), Some((i, j))) = (&mut out.result, indices) {
+        r.source_segment.insulation = Some(source_layers[i].clone());
+        r.target_segment.insulation = Some(target_layers[j].clone());
+    }
+    Ok(out)
+}
+
+fn render(
+    source: PipeSide<'_>,
+    target: PipeSide<'_>,
+    mut warnings: Vec<String>,
+    hit: Option<PipeHit>,
+) -> PipeClearanceResponse {
     for (side, pipes) in [("source", source.pipes), ("target", target.pipes)] {
         if pipes.is_empty() {
             warnings.push(format!(
@@ -439,7 +503,11 @@ pub fn assemble(source: PipeSide<'_>, target: PipeSide<'_>, mut warnings: Vec<St
             axis_distance_mm: hit.axis_distance,
             source_point: hit.source_point.into(),
             target_point: hit.target_point.into(),
-            vector: DeltaJson { dx: vector.x, dy: vector.y, dz: vector.z, },
+            vector: DeltaJson {
+                dx: vector.x,
+                dy: vector.y,
+                dz: vector.z,
+            },
             source_axis_point: hit.source_axis_point.into(),
             target_axis_point: hit.target_axis_point.into(),
             source_segment: segment_json(&source.pipes[hit.source_index], hit.source_radius),
@@ -483,6 +551,47 @@ mod tests {
             end: DVec3::from_array(end),
             outside_diameter_mm: od,
         }
+    }
+
+    #[test]
+    fn insulation_changes_the_minimum_and_unknown_is_not_bare() {
+        let a = [pipe("a", [0., 0., 0.], [100., 0., 0.], 114.)];
+        let b = [
+            pipe("b", [0., 500., 0.], [100., 500., 0.], 168.),
+            pipe("c", [0., 510., 0.], [100., 510., 0.], 168.),
+        ];
+        let layer = |t| super::super::insulation::Insulation {
+            kind: "attribute",
+            thickness_mm: t,
+            source: "test".into(),
+        };
+        let side = |pipes| PipeSide {
+            refno: RefU64(1),
+            pipes,
+            insulation_mm: None,
+            model_version: ModelVersionJson { dbnum: 1, sesno: 1 },
+        };
+        assert_eq!(
+            assemble(side(&a), side(&b), vec![])
+                .result
+                .unwrap()
+                .distance_mm,
+            359.
+        );
+        let check = |last| {
+            assemble_insulated(
+                side(&a),
+                &[layer(Some(30.))],
+                side(&b),
+                &[layer(Some(40.)), layer(last)],
+                vec![],
+            )
+        };
+        assert_eq!(check(Some(40.)).unwrap().result.unwrap().distance_mm, 289.);
+        let closest = check(Some(80.)).unwrap().result.unwrap();
+        assert_eq!(closest.target_segment.refno, "c");
+        assert_eq!(closest.distance_mm, 259.);
+        assert!(check(None).is_err());
     }
 
     fn member(refno: &str, order: u32, start: [f64; 3], end: [f64; 3], od: Option<f64>) -> BranchMember {

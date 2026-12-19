@@ -305,6 +305,8 @@ pub fn centerline_aabb_distance(segments: &[CenterlineSegment], aabb: &Aabb) -> 
 /// `implicit` = 隐式管身（refno `a_b~c_d`，不是构件；`noun` 给 `TUBI`）；其余段的 `noun` 是成员自身类型
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct CenterlineSegmentJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub insulation: Option<super::insulation::Insulation>,
     pub refno: String,
     pub order: u32,
     pub noun: String,
@@ -381,6 +383,7 @@ pub fn centerline_response_with_diameters(
                     .unwrap_or_else(|| "UNKNOWN".to_string())
             };
             CenterlineSegmentJson {
+                insulation: None,
                 refno: segment.refno.clone(),
                 order: segment.order,
                 noun,

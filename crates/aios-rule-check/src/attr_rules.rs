@@ -3437,26 +3437,29 @@ mod tests {
         // 构造真实 E3D ISPE 选型树：SPEC(500, QUES=TYPE) -> SELE(501, TANS=INSU, QUES=TEMP)
         // -> SPCO(503, ANSW=10, MAXA=50, CATR=600[PARA=80 => 径向 40mm])
         // -> SPCO(504, ANSW=100, MAXA=300, CATR=601[PARA=100 => 径向 50mm])
-        st.attrs.insert((RefU64(500), "QUES"), "TYPE".into());
-        st.children.insert(RefU64(500), vec![(RefU64(501), "SELE".into())]);
-        st.attrs.insert((RefU64(501), "TANS"), "INSU".into());
-        st.attrs.insert((RefU64(501), "QUES"), "TEMP".into());
-        st.children.insert(RefU64(501), vec![(RefU64(502), "SELE".into())]);
-        st.attrs.insert((RefU64(502), "ANSW"), "60".into());
-        st.attrs.insert((RefU64(502), "MAXA"), "120".into());
-        st.attrs.insert((RefU64(502), "QUES"), "PBOR".into());
-        st.children.insert(RefU64(502), vec![(RefU64(503), "SPCO".into()), (RefU64(504), "SPCO".into())]);
-        st.attrs.insert((RefU64(503), "ANSW"), "10".into());
-        st.attrs.insert((RefU64(503), "MAXA"), "50".into());
-        st.attrs.insert((RefU64(503), "CATR"), RefU64(600).to_pdms_str());
-        st.attrs.insert((RefU64(600), "PARA"), "80".into());
-        st.attrs.insert((RefU64(504), "ANSW"), "100".into());
-        st.attrs.insert((RefU64(504), "MAXA"), "300".into());
-        st.attrs.insert((RefU64(504), "CATR"), RefU64(601).to_pdms_str());
-        st.attrs.insert((RefU64(601), "PARA"), "100".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 500), "TYPE"), "SPEC".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "GTYP"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 601), "GTYP"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 500), "QUES"), "TYPE".into());
+        st.children.insert(RefU64::from_two_nums(12345, 500), vec![(RefU64::from_two_nums(12345, 501), "SELE".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 501), "TANS"), "INSU".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 501), "QUES"), "TEMP".into());
+        st.children.insert(RefU64::from_two_nums(12345, 501), vec![(RefU64::from_two_nums(12345, 502), "SELE".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "ANSW"), "60".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "MAXA"), "120".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 502), "QUES"), "PBOR".into());
+        st.children.insert(RefU64::from_two_nums(12345, 502), vec![(RefU64::from_two_nums(12345, 503), "SPCO".into()), (RefU64::from_two_nums(12345, 504), "SPCO".into())]);
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "ANSW"), "10".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "MAXA"), "50".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 503), "CATR"), RefU64::from_two_nums(12345, 600).to_pdms_str());
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "PARA"), "80".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "ANSW"), "100".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "MAXA"), "300".into());
+        st.attrs.insert((RefU64::from_two_nums(12345, 504), "CATR"), RefU64::from_two_nums(12345, 601).to_pdms_str());
+        st.attrs.insert((RefU64::from_two_nums(12345, 601), "PARA"), "100".into());
         for (item_id, bran_id, hbor) in [(1u64, 901u64, "20"), (2u64, 902u64, "150")] {
             st.brans.insert(RefU64(item_id), RefU64(bran_id));
-            st.attrs.insert((RefU64(bran_id), "ISPE"), RefU64(500).to_pdms_str());
+            st.attrs.insert((RefU64(bran_id), "ISPE"), RefU64::from_two_nums(12345, 500).to_pdms_str());
             st.attrs.insert((RefU64(bran_id), "TEMP"), "80".into());
             st.attrs.insert((RefU64(bran_id), "HBOR"), hbor.into());
             st.ancestors.insert((RefU64(bran_id), "SITE"), (RefU64(700), "/1INSTHB".into()));
@@ -3464,6 +3467,11 @@ mod tests {
         }
         assert!((effective_insulation_mm(RefU64(1), &st) - 40.0).abs() < 1e-3);
         assert!((effective_insulation_mm(RefU64(2), &st) - 50.0).abs() < 1e-3);
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(130.0), Some(20.0)), None);
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(80.0), Some(75.0)), None);
+        st.attrs.remove(&(RefU64::from_two_nums(12345, 600), "GTYP"));
+        assert_eq!(st.resolve_ispe_mm(RefU64::from_two_nums(12345, 500), Some(80.0), Some(20.0)), None);
+        st.attrs.insert((RefU64::from_two_nums(12345, 600), "GTYP"), "INSU".into());
         let entries = vec![
             item(1, "TUBE", [0.0, 0.0, 0.0], [100.0, 20.0, 20.0]),
             item(2, "TUBE", [200.0, 0.0, 0.0], [300.0, 20.0, 20.0]),

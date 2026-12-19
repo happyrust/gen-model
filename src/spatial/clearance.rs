@@ -655,7 +655,7 @@ pub struct ModelVersionJson {
 pub struct GeometryInputsJson {
     /// 走廊首个给出外径的成员的外径（mm）；取不到为 `null`。
     pub outside_diameter_mm: Option<f32>,
-    /// 保温厚（mm）。中心线走廊不带保温，恒为 `null`（距离不扣保温），不拿 0 冒充。
+    /// 直管外扩试算所用径向厚度（mm），未指定时为 `null`。
     pub insulation_mm: Option<f32>,
     /// 实际从距离里扣掉的源侧半径（mm）；没扣为 `null`。
     pub source_radius_mm: Option<f32>,
@@ -825,7 +825,7 @@ pub fn assemble_clearance(
             debug.scope_filtered += 1;
             continue;
         }
-        if distance > params.radius {
+        if !surface_active && distance > params.radius {
             debug.distance_filtered += 1;
             continue;
         }
@@ -836,6 +836,10 @@ pub fn assemble_clearance(
         } else {
             measure(&scan.center, &entry.aabb, surface_active)
         };
+        if surface_active && measured.distance_mm > params.radius {
+            debug.distance_filtered += 1;
+            continue;
+        }
         let vector = measured.target_point - measured.source_point;
         *noun_counts.entry(noun.clone()).or_default() += 1;
         passed.push((
@@ -1033,7 +1037,13 @@ pub async fn nearest_clearance(
     model_version: Option<ModelVersionJson>,
     attrs: &dyn ElementAttributes,
 ) -> Result<ClearanceResponse, SpatialQueryError> {
-    let query = params.to_spatial_query();
+    let mut query = params.to_spatial_query();
+    if params.surface {
+        if let Some(line) = centerline {
+            let largest = line.segments.iter().map(|s| segment_radius_mm(s, line.outside_diameter_mm)).fold(0.0, f32::max);
+            query.radius += largest;
+        }
+    }
     let scan = query::scan_global_tree(&query, centerline).await?;
     let mut response = assemble_clearance(scan, params, attrs);
     attach_model_version(&mut response, model_version);
