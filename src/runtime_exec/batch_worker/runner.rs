@@ -59,6 +59,13 @@ impl ModelPhase {
     }
 }
 
+/// 批次自己的执行事实。只有实际生成了工作单，才能区分空窗与未规划。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ModelExecution {
+    pub(super) planned: Option<usize>,
+    pub(super) stamped: bool,
+}
+
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DataBatchTaskResult {
@@ -79,6 +86,8 @@ pub struct DataBatchTaskResult {
     /// 执行体传给收尾的模型处理结果，不写入任务回执。
     #[serde(skip)]
     pub(crate) model_phase: ModelPhase,
+    #[serde(skip)]
+    pub(super) model_execution: ModelExecution,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
@@ -99,13 +108,32 @@ pub struct DataBatchTaskResult {
     pub consumed_handoff_generation: Option<u64>,
 }
 
-/// 计划数来自冻结目标的实际工作单。受理时的 expected_roots 只用于预估。
+impl DataBatchTaskResult {
+    fn matches_plan(&self) -> bool {
+        self.model_execution.planned == Some(self.units.len())
+    }
+
+    pub(super) fn check_model_plan(&mut self) {
+        if self.matches_plan()
+            || !matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
+        {
+            return;
+        }
+        self.status = ManualUpdateStatus::Partial;
+        let plan = self.model_execution.planned.map_or_else(|| "未知".to_owned(), |n| n.to_string());
+        self.warnings.push(format!(
+            "冻结后计划 {plan} 根，收到 {} 条根回执，拒绝盖模型水位", self.units.len()
+        ));
+    }
+}
+
+/// 根回执以刷盘及房间核对后的终态为准，提交确认取自本次收尾事务。
 pub(super) fn model_request_receipt(
     result: &mut DataBatchTaskResult,
-    planned: Option<u32>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let successful = result.units.iter().filter(|u| u.status == UnitGenStatus::Generated).count();
-    let planned = planned.map(|n| n as usize).unwrap_or(result.units.len());
+    // 回执字段沿用数值类型，未知计划不能借此确认零根完成。
+    let planned = result.model_execution.planned.unwrap_or_default();
     let mut fields = serde_json::Map::new();
     fields.insert("model_roots_planned".into(), planned.into());
     fields.insert("model_roots_succeeded".into(), successful.into());
@@ -114,7 +142,10 @@ pub(super) fn model_request_receipt(
         "handed_off"
     } else {
         let skipped = result.model_phase == ModelPhase::Skipped;
-        let complete = !skipped && successful == planned && planned == result.units.len();
+        let complete = !skipped
+            && result.model_execution.stamped
+            && result.matches_plan()
+            && successful == planned;
         let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
         if success && !complete {
             result.status = ManualUpdateStatus::Partial;
@@ -560,6 +591,7 @@ pub(crate) async fn run_one_batch(
             model_caught_up_at: None,
             remainder_task_id: None,
             model_phase: ModelPhase::Skipped,
+            model_execution: ModelExecution::default(),
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
@@ -590,6 +622,7 @@ pub(crate) async fn run_one_batch(
                                     model_caught_up_at: None,
                                     remainder_task_id: None,
                                     model_phase: ModelPhase::Skipped,
+                                    model_execution: ModelExecution::default(),
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
@@ -702,6 +735,7 @@ pub(crate) async fn run_one_batch(
                         model_caught_up_at: None,
                         remainder_task_id: successor,
                         model_phase: ModelPhase::Skipped,
+                        model_execution: ModelExecution::default(),
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
@@ -714,10 +748,7 @@ pub(crate) async fn run_one_batch(
     };
 
     let mut result = result;
-    let coverage = job.has_model_request().then(|| {
-        let planned = registry.get(&task_id).and_then(|task| task.total_units);
-        model_request_receipt(&mut result, planned)
-    });
+    let coverage = job.has_model_request().then(|| model_request_receipt(&mut result));
     let state = match result.status {
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
         ManualUpdateStatus::Partial => TaskState::Partial,

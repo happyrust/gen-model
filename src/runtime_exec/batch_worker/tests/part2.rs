@@ -1853,7 +1853,28 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         let done = completion::finish(end, &mut status, &mut Vec::new(), |end, _| async move {
             commit_task_end_on(conn, &end, "new", 2 * 1024 * 1024, None).await
         }).await;
-        assert_eq!(done, TaskCompletion::Committed);
+        let mut result = super::model_receipt_fixture();
+        result.status = status;
+        result.model_phase = phase;
+        result.model_execution.planned = enabled.then_some(0);
+        result.model_execution.stamped = done == TaskCompletion::ModelStamped;
+        if window_end < latest {
+            result.remainder_task_id = Some("successor".into());
+        }
+        let receipt = runner::model_request_receipt(&mut result);
+        let expected_outcome = if !enabled {
+            "not_executed"
+        } else if window_end < latest {
+            assert_eq!(receipt["model_successor_task_id"], "successor");
+            "handed_off"
+        } else if expected_model == latest {
+            "covered"
+        } else {
+            "partial"
+        };
+        assert_eq!(receipt["model_request_outcome"], expected_outcome);
+        assert_eq!(done == TaskCompletion::ModelStamped, expected_model == latest);
+        assert!(done.can_clear_handoff());
         let row = db.query("SELECT * FROM ONLY dbnum_watermark:7997;")
             .await.unwrap().check().unwrap().take::<Option<Row>>(0).unwrap().unwrap();
         assert_eq!((row.applied_sesno, row.model_sesno), (applied, expected_model));

@@ -238,17 +238,8 @@ pub(crate) async fn execute_frozen_batch(
         crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
     );
 
-    // 根清单和回执不一致时先拦住模型水位，不能等写完水位才修改接口状态。
-    if job.has_model_request() && result.model_phase.awaits_durable(&job.db_type)
-        && let Some(planned) = registry.get(&job.task_id).and_then(|task| task.total_units)
-        && planned as usize != result.units.len()
-    {
-        if matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate) {
-            result.status = ManualUpdateStatus::Partial;
-        }
-        result.warnings.push(format!(
-            "冻结后计划 {planned} 根，仅收到 {} 条根回执，拒绝盖模型水位", result.units.len()
-        ));
+    if result.model_phase.awaits_durable(&job.db_type) {
+        result.check_model_plan();
     }
     let round_complete = batch_round_complete(
         committed_end_sesno,
@@ -407,6 +398,10 @@ pub(crate) async fn execute_frozen_batch(
         // 初始化已在双写道汇合处提交水位和标记（ADR-077）。
         TaskCompletion::Committed
     };
+
+    if !initialization_closed_task {
+        result.model_execution.stamped = completion == TaskCompletion::ModelStamped;
+    }
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
     if job.db_type.eq_ignore_ascii_case("DESI") && completion.can_read_verdict() {
@@ -1477,6 +1472,7 @@ pub(crate) async fn execute_model_only_body(
                 model_caught_up_at: None,
                 remainder_task_id: None,
                 model_phase: ModelPhase::Skipped,
+                model_execution: ModelExecution::default(),
                 room_recompute: None,
                 room_generation_at_start: None,
                 room_calculator: None,
@@ -1528,6 +1524,7 @@ pub(crate) async fn execute_model_only_body(
 
     registry.set_stage(&job.task_id, "generation");
     let mut consumed_handoff_generation = None;
+    let mut model_execution = ModelExecution::default();
     let (units, settlement_failed) = if failed {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
@@ -1567,6 +1564,7 @@ pub(crate) async fn execute_model_only_body(
                     }),
                     warnings,
                 );
+                model_execution.planned = Some(worklist.len());
                 run_unit_worklist(
                     env,
                     mgr,
@@ -1616,6 +1614,7 @@ pub(crate) async fn execute_model_only_body(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        model_execution,
         model_phase: if job.requests_full_model() {
             ModelPhase::WholeLibrary
         } else {
@@ -2028,6 +2027,7 @@ pub(crate) fn failed_window_result(
         model_caught_up_at: None,
         remainder_task_id: None,
         model_phase: ModelPhase::Skipped,
+        model_execution: ModelExecution::default(),
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
@@ -2216,6 +2216,7 @@ pub(crate) async fn execute_frozen_batch_body(
     // 本批新单元 + 明确要重算的根 + 级联展开出来的根并成一张工作单（同根只留最新一条）。
     registry.set_stage(&job.task_id, "units");
     let mut consumed_handoff_generation = None;
+    let mut model_execution = ModelExecution::default();
     let (mut units, mut settlement_failed) = if defer_model_phase {
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场
@@ -2279,6 +2280,7 @@ pub(crate) async fn execute_frozen_batch_body(
                     }),
                     warnings,
                 );
+                model_execution.planned = Some(worklist.len());
                 run_unit_worklist(
                     env,
                     mgr,
@@ -2299,7 +2301,9 @@ pub(crate) async fn execute_frozen_batch_body(
     // 初始化的模型单元已经在编排里直写完成：逐根回执并进本任务的单元清单（面板 / 判决 / 聚合状态
     let initialization_closed_task = initialization.is_some();
     if let Some(init) = initialization.take() {
-        if (job.has_model_request() || init.model.is_some()) && !initialization_covers_model(&init) {
+        model_execution.planned = init.model.as_ref().map(|_| init.units.len());
+        model_execution.stamped = initialization_covers_model(&init);
+        if (job.has_model_request() || init.model.is_some()) && !model_execution.stamped {
             warnings.push("整库初始化未能确认模型全部完成并盖上水位，保留补算缺口".to_owned());
             settlement_failed = true;
         }
@@ -2347,6 +2351,7 @@ pub(crate) async fn execute_frozen_batch_body(
         model_caught_up_at: None,
         remainder_task_id: None,
         model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
+        model_execution,
         room_recompute,
         // 整库请求已由模型执行体接管。
         room_generation_at_start: None,
