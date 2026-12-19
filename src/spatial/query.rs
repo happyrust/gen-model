@@ -1922,6 +1922,19 @@ async fn with_global_tree<T>(scan: impl FnOnce(&AccelerationTree, SpatialTreeSta
     scan(&tree, state::current_state())
 }
 
+/// 在空间树可读时补充候选引用。忙碌或重建期间可独立使用来源库 SPAMAP。
+pub(super) fn support_candidates(bounds: &[Aabb]) -> Vec<RefU64> {
+    let Ok(tree) = GLOBAL_AABB_TREE.try_read() else { return Vec::new() };
+    if !state::current_state().is_ready() {
+        return Vec::new();
+    }
+    bounds.iter()
+        .flat_map(|b| tree.locate_intersecting_bounds(b))
+        .map(|hit| hit.refno)
+        .take(CANDIDATE_CAP)
+        .collect()
+}
+
 /// 锁外的后半程（[`assemble_nearby`] / [`assemble_nearby_refnos`]）在 `spawn_blocking` 里跑，不占 tokio worker：
 /// `filter_candidates` 要对**每个**过了 dbnums / rooms 的候选派生专业（`ElementAttributes::spec_value_of` → 回元素记录
 /// 读 OWNER，首个大半径查询可达 [`CANDIDATE_CAP`] 次同步记录读），本页还要补 `name`。2026-09-20 之前只有 `dbnum_of`
