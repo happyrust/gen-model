@@ -201,18 +201,20 @@ pub struct SpatialCenterlineReq {
 
 fn check_read_version(
     versions: &aios_database::mbd::branch_query::BranchReadVersion,
-    databases: &[aios_database::model_domain::direct_tree::TreeDatabase],
+    tree: &aios_database::model_domain::direct_tree::DirectTreeService,
 ) -> Result<(), SpatialApiError> {
-    let matches = |id, sesno| {
-        databases
-            .iter()
-            .any(|db| db.dbnum == id && db.sesno == sesno)
-    };
-    if !matches(versions.dbnum, versions.sesno)
-        || versions
-            .databases
-            .iter()
-            .any(|db| !matches(db.dbnum, db.sesno))
+    let store = tree.tree_store();
+    let primary = versions
+        .databases
+        .iter()
+        .any(|db| db.dbnum == versions.dbnum && db.sesno == versions.sesno && db.db_type == "DESI");
+    // 设计树的 metadata 仅列出元素库。目录和字典必须从同一份 MDB 读取视图逐库核对。
+    if !primary
+        || versions.databases.iter().any(|db| {
+            !store.metadata(db.dbnum).is_ok_and(|m| {
+                m.source.sesno == db.sesno && m.db_type.eq_ignore_ascii_case(&db.db_type)
+            })
+        })
     {
         return Err(ApiError::precondition("目录、管道与属性会话不匹配，请刷新后重试").into());
     }
@@ -259,7 +261,7 @@ pub async fn spatial_centerline(
             .await
             .map_err(ApiError::from_domain)?;
         let meta = service.metadata().map_err(ApiError::from_domain)?;
-        check_read_version(&query.source_version, meta.databases())?;
+        check_read_version(&query.source_version, service.as_ref())?;
         let epoch = meta.epoch();
         for segment in &mut response.segments {
             if segment.implicit {
@@ -274,28 +276,41 @@ pub async fn spatial_centerline(
                 ));
             }
         }
-        if response
-            .segments
-            .iter()
-            .any(|s| s.insulation.as_ref().is_some_and(|v| v.source.starts_with("ISPE ")))
-        {
+        if response.segments.iter().any(|s| {
+            s.insulation
+                .as_ref()
+                .is_some_and(|v| v.source.starts_with("ISPE "))
+        }) {
             let mut known = query
                 .source_version
                 .databases
                 .iter()
                 .map(|v| v.dbnum)
                 .collect::<std::collections::HashSet<_>>();
-            for db in meta.databases().iter().filter(|d| d.db_type == "CATA") {
-                if known.insert(db.dbnum) {
-                    query.source_version.databases.push(
-                        aios_database::mbd::branch_query::DatabaseReadVersion {
-                            dbnum: db.dbnum,
-                            sesno: db.sesno,
-                            db_type: db.db_type.clone(),
-                        },
-                    );
+            let store = service.tree_store();
+            for number in store.opened_dbnums() {
+                let Ok(dbnum) = u32::try_from(number) else {
+                    continue;
+                };
+                if known.contains(&dbnum) {
+                    continue;
                 }
+                let db = store
+                    .metadata(dbnum)
+                    .map_err(|_| ApiError::precondition("无法确认新增目录库版本"))?;
+                if !db.db_type.eq_ignore_ascii_case("CATA") {
+                    continue;
+                }
+                known.insert(dbnum);
+                query.source_version.databases.push(
+                    aios_database::mbd::branch_query::DatabaseReadVersion {
+                        dbnum,
+                        sesno: db.source.sesno,
+                        db_type: "CATA".into(),
+                    },
+                );
             }
+            query.source_version.databases.sort_by_key(|db| db.dbnum);
         }
         if state
             .direct_tree
@@ -809,8 +824,8 @@ pub async fn spatial_pipe_clearance(
         .await
         .map_err(ApiError::from_domain)?;
     let meta = attrs.metadata().map_err(ApiError::from_domain)?;
-    check_read_version(&source.0.source_version, meta.databases())?;
-    check_read_version(&target.0.source_version, meta.databases())?;
+    check_read_version(&source.0.source_version, attrs.as_ref())?;
+    check_read_version(&target.0.source_version, attrs.as_ref())?;
     let epoch = meta.epoch();
     let layers =
         |side: &PipeSide<'_>, data: &aios_database::mbd::branch_query::BranchQueryWithDiameters| {
@@ -853,3 +868,71 @@ pub async fn spatial_negative_nouns(
     Ok(Json(json!({ "nouns": query::negative_nouns() })))
 }
 
+#[cfg(test)]
+mod insulation_readback {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要本地 AMS 目录和设计库"]
+    async fn ams_layer_sessions_are_consistent() {
+        let tree = aios_database::model_domain::direct_tree::DirectTreeService::open(
+            "AvevaMarineSample",
+            "/ALL",
+        )
+        .unwrap();
+        let duct = RefU64::from_str("24381/100817").unwrap();
+        assert!(
+            matches!(query_branch(duct).await, Err(SpatialApiError::Api(e)) if e.status == StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        for key in ["24381/146830", "24383/68047", "24381/145018"] {
+            let id = RefU64::from_str(key).unwrap();
+            let (input, _) = query_branch(id).await.unwrap();
+            let version = &input.source_version;
+            for db in &version.databases {
+                let actual = tree
+                    .tree_store()
+                    .metadata(db.dbnum)
+                    .map(|m| (m.source.sesno, m.db_type));
+                assert_eq!(
+                    actual.ok(),
+                    Some((db.sesno, db.db_type.clone())),
+                    "{} dependency {}",
+                    key,
+                    db.dbnum
+                );
+            }
+            check_read_version(version, &tree).unwrap();
+            let mut stale = version.clone();
+            let catalogue = stale
+                .databases
+                .iter_mut()
+                .find(|d| d.db_type == "CATA")
+                .expect("目录库");
+            catalogue.sesno += 1;
+            assert!(check_read_version(&stale, &tree).is_err());
+            let mut checked = 0;
+            for m in input
+                .result
+                .members
+                .iter()
+                .filter(|m| m.refno.contains('~'))
+            {
+                let layer = aios_database::spatial::insulation::resolve(
+                    &tree,
+                    id,
+                    &m.refno,
+                    input.diameters.get(&m.refno).and_then(|d| d.arrive_bore_mm),
+                );
+                if layer.kind == "unknown" {
+                    assert_eq!(layer.thickness_mm, None);
+                }
+                checked += 1;
+            }
+            println!(
+                "AMS read {key} version={}@{} segments={checked}",
+                version.dbnum, version.sesno
+            );
+            assert!(checked > 0);
+        }
+    }
+}

@@ -198,4 +198,65 @@ mod tests {
         b.size_mm[0] = 0.;
         assert!(b.solid().is_none());
     }
+
+    #[test]
+    #[ignore = "设置本机网格及模型记录路径后对照"]
+    fn local_ams_mesh_probe() {
+        let file = std::env::var("CLEARANCE_PROBE_RECORDS").unwrap();
+        let folder = std::env::var("CLEARANCE_PROBE_MESHES").unwrap();
+        let d: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        let mut rows = Vec::new();
+        for item in d["items"].as_array().unwrap() {
+            let key = item["refno"].as_str().unwrap().to_string();
+            rows.push(crate::LeafRow {
+                key: key.clone(),
+                refno: key,
+                noun: item["generic"].as_str().unwrap().into(),
+                world_trans: Some(item["world_trans"].clone()),
+                model_sesno: None,
+                insts: item["insts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| {
+                        (
+                            i["geo_hash"].as_str().unwrap().to_string(),
+                            Some(i["transform"].clone()),
+                        )
+                    })
+                    .collect(),
+                placement_fingerprint: 0,
+            });
+        }
+        let mut warnings = vec![];
+        let leaves = crate::build_leaf_meshes(&rows, std::path::Path::new(&folder), &mut warnings);
+        assert!(!leaves.is_empty());
+        let mut pairs = 0;
+        for leaf in &leaves {
+            let bbox = leaf.aabb();
+            let mut a = pose();
+            a.center_mm = [bbox.maxs.x + 30., bbox.center().y, bbox.center().z];
+            let h = measure(&[a.solid().unwrap()], leaf, 5000.)
+                .unwrap()
+                .unwrap();
+            assert!(h.distance_mm >= 9.98 && !h.intersects);
+            let p = h.target_point_mm.unwrap();
+            let q = h.source_point_mm.unwrap();
+            let v = Vec3::from_array(q) - Vec3::from_array(p);
+            assert!((v.length() - h.distance_mm).abs() < 0.01);
+            assert!(leaf.mesh.triangles().any(|tri| {
+                parry3d::query::PointQuery::distance_to_local_point(
+                    &tri,
+                    &Point::new(p[0], p[1], p[2]),
+                    true,
+                ) < 0.05
+            }));
+            pairs += 1;
+        }
+        println!(
+            "AMS verified {} mesh witnesses, {} warnings",
+            pairs,
+            warnings.len()
+        );
+    }
 }
