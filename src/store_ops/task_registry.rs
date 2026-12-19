@@ -11,7 +11,7 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 /// 一个数据批次（dbnum × 会话区间）的任务行。
-pub const TASK_KIND_DATA_BATCH: &str = "data_batch";
+pub use super::task_history_log::TASK_KIND_DATA_BATCH;
 /// 历史模型 drain kind；pending 表退役后不再创建新行，常量仅供兼容既有事件/测试。
 pub const TASK_KIND_MODEL_DRAIN: &str = "model_drain";
 /// 人工触发的指定 dbnum 全量模型重建。
@@ -179,6 +179,8 @@ pub struct TaskEntry {
     /// 终态结果 JSON；queued / running 时为 None。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<serde_json::Value>,
+    #[serde(skip)]
+    stored_units: Option<super::task_history_log::StoredUnits>,
     /// 有界分步账（ISSUE-025 §一）：每次阶段切换结算上一步，`finish` 结算最后
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<TaskStep>,
@@ -232,6 +234,7 @@ impl TaskEntry {
             stall_deadline: None,
             detail: None,
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -249,6 +252,13 @@ impl TaskEntry {
             .and_then(|batch| batch.get("status"))
             .and_then(serde_json::Value::as_str)
             == Some("applied")
+    }
+
+    fn with_units(mut self) -> Self {
+        if let (Some(location), Some(result)) = (self.stored_units.take(), self.result.as_mut()) {
+            location.restore(&self.task_id, self.finished_at.as_deref(), result);
+        }
+        self
     }
 }
 
@@ -320,15 +330,6 @@ pub(crate) fn should_record_history(entry: &TaskEntry) -> bool {
 }
 
 /// 进程启动时刻（RFC3339）。`ensure_batch_worker` 启动时触发初始化，因此它
-fn record_history(entry: &TaskEntry) {
-    if cfg!(test) || !should_record_history(entry) {
-        return;
-    }
-    if let Ok(value) = serde_json::to_value(entry) {
-        super::task_history_log::TaskHistory::global().record_value(&entry.task_id, value);
-    }
-}
-
 static PROCESS_STARTED_AT: OnceLock<String> = OnceLock::new();
 
 pub fn process_started_at() -> &'static str { PROCESS_STARTED_AT.get_or_init(|| Local::now().to_rfc3339()) }
@@ -413,6 +414,7 @@ impl TaskRegistry {
             stall_deadline: None,
             detail: None,
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -456,6 +458,7 @@ impl TaskRegistry {
             stall_deadline: None,
             detail: Some(detail),
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -510,6 +513,7 @@ impl TaskRegistry {
             stall_deadline: None,
             detail: Some(detail),
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -610,6 +614,7 @@ impl TaskRegistry {
             stall_deadline: None,
             detail: Some(detail),
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -789,6 +794,7 @@ impl TaskRegistry {
             stall_deadline: None,
             detail: Some(detail),
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -869,20 +875,19 @@ impl TaskRegistry {
     fn evict_one(inner: &mut IndexMap<String, TaskEntry>) {
         // 规则 2：先剔「同 dbnum 存在更新终态」的旧终态，最老优先。
         // IndexMap 迭代序即插入序（时间序），第一个命中的就是最老的。
-        let superseded = inner
-            .values()
-            .filter(|t| t.state.is_terminal())
-            .find(|t| {
-                t.dbnum.is_some_and(|dbnum| {
-                    inner.values().any(|other| {
-                        other.task_id != t.task_id
-                            && other.state.is_terminal()
-                            && other.dbnum == Some(dbnum)
-                            && other.created_at > t.created_at
-                    })
-                })
-            })
-            .map(|t| t.task_id.clone());
+        // 用一次扫描建立各库最新时间，避免不同库各有一条终态时逐行嵌套遍历。
+        let mut latest = std::collections::HashMap::<u32, &str>::new();
+        for task in inner.values().filter(|task| task.state.is_terminal()) {
+            if let Some(dbnum) = task.dbnum {
+                let time = task.created_at.as_str();
+                let last = latest.entry(dbnum).or_insert(time);
+                *last = (*last).max(time);
+            }
+        }
+        let superseded = inner.values().find(|task| {
+            task.state.is_terminal() && task.dbnum.and_then(|db| latest.get(&db))
+                .is_some_and(|last| *last > task.created_at.as_str())
+        }).map(|task| task.task_id.clone());
         let victim = superseded.or_else(|| {
             // 规则 3：没有可让位的旧终态时，全局最老的终态先走。
             inner
@@ -964,7 +969,8 @@ impl TaskRegistry {
                     entry.start_sesno = Some(start_sesno);
                     entry.start_sesno_time = start_sesno_time;
                 }
-                if end_sesno > 0 && entry.end_sesno.is_none_or(|cur| end_sesno > cur) {
+                // 会话预算能截短冻结窗口，终态只能报告真正提交的右端。
+                if end_sesno > 0 && entry.end_sesno != Some(end_sesno) {
                     entry.end_sesno = Some(end_sesno);
                     entry.end_sesno_time = end_sesno_time;
                 }
@@ -1124,13 +1130,40 @@ impl TaskRegistry {
         entry.finished_at = Some(now.to_rfc3339());
         entry.stall_deadline = None;
         entry.result = Some(result);
+        entry.stored_units = None;
         let finished_payload = (entry.kind == TASK_KIND_MODEL_DRAIN)
             .then(|| model_drain_finished_payload(entry));
-        Some((entry.clone(), finished_payload))
+        let finished = entry.clone();
+        // 活动任务允许超过软上限，每结束一条就归还一个超额位置。
+        if inner.len() > MAX_TASKS && state.is_terminal() {
+            Self::evict_one(&mut inner);
+        }
+        Some((finished, finished_payload))
     }
 
-    pub fn record_finished_entry(entry: &TaskEntry) {
-        record_history(entry);
+    pub fn record_finished_entry(&self, entry: &TaskEntry) {
+        if !cfg!(test) && should_record_history(entry) {
+            self.archive(entry, super::task_history_log::TaskHistory::global());
+        }
+    }
+
+    fn archive(&self, entry: &TaskEntry, history: &super::task_history_log::TaskHistory) {
+        let Ok(value) = serde_json::to_value(entry) else { return };
+        let Some(location) = history.record_indexed(&entry.task_id, value) else { return };
+        // 文件追加和大数组释放都放在注册表锁外。保留 batch.status 供补排判断。
+        let retired = {
+            let mut entries = self.entries();
+            let Some(current) = entries.get_mut(&entry.task_id) else { return };
+            if current.finished_at != entry.finished_at || current.stored_units.is_some() {
+                return;
+            }
+            let Some(units) = current.result.as_mut().and_then(|r| r.get_mut("units")) else {
+                return;
+            };
+            current.stored_units = Some(location);
+            units.take()
+        };
+        drop(retired);
     }
 
     pub fn finish(&self, task_id: &str, state: TaskState, result: serde_json::Value) {
@@ -1139,13 +1172,27 @@ impl TaskRegistry {
             return;
         };
         // 落盘账本在锁外写：文件 IO 不该让别的读者等。
-        Self::record_finished_entry(&entry);
+        self.record_finished_entry(&entry);
         if let Some(payload) = finished_payload {
             crate::events::publish(crate::events::Topic::Tasks, "task_finished", Some(task_id.to_string()), payload);
         }
     }
 
-    pub fn get(&self, task_id: &str) -> Option<TaskEntry> { self.entries().get(task_id).cloned() }
+    pub(crate) fn retained_batch_units(&self) -> usize {
+        self.entries().values()
+            .filter(|entry| entry.kind == TASK_KIND_DATA_BATCH && entry.state.is_terminal())
+            .filter_map(|entry| entry.result.as_ref()?.get("units")?.as_array())
+            .map(Vec::len).sum()
+    }
+
+    pub fn get(&self, task_id: &str) -> Option<TaskEntry> {
+        let entry = self.entries().get(task_id).cloned();
+        entry.map(TaskEntry::with_units)
+    }
+
+    pub fn created_at(&self, task_id: &str) -> Option<String> {
+        self.entries().get(task_id).map(|entry| entry.created_at.clone())
+    }
 
     /// 有没有数据批次任务正在跑（任一库）。
     /// `SideEffectCompensator::has_collecting_file_rounds()`——那问的是「文件轮次那一行
@@ -1188,15 +1235,16 @@ impl TaskRegistry {
         limit: usize,
     ) -> Vec<TaskEntry> {
         let inner = self.entries();
-        let mut rows: Vec<TaskEntry> = inner
+        let mut rows: Vec<&TaskEntry> = inner
             .values()
             .filter(|t| state.is_none_or(|s| t.state.as_str() == s))
             .filter(|t| kind.is_none_or(|k| t.kind == k))
             .filter(|t| before.is_none_or(|b| t.created_at.as_str() < b))
-            .cloned().collect();
+            .collect();
         rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        rows.truncate(limit);
-        rows
+        let selected: Vec<_> = rows.into_iter().take(limit).cloned().collect();
+        drop(inner);
+        selected.into_iter().map(TaskEntry::with_units).collect()
     }
 
     /// 注册表里现有的全部 task_id（与落盘归档合并时去重：注册表里那份更新）。
@@ -1204,6 +1252,11 @@ impl TaskRegistry {
 
     /// 按创建时间倒序（最近优先）过滤列出。
     pub fn list(&self, state: Option<&str>, kind: Option<&str>, limit: usize) -> Vec<TaskEntry> {
+        self.list_summaries(state, kind, limit).into_iter().map(TaskEntry::with_units).collect()
+    }
+
+    /// 只匹配任务状态和窗口时无需从磁盘加载逐根结果。
+    pub fn list_summaries(&self, state: Option<&str>, kind: Option<&str>, limit: usize) -> Vec<TaskEntry> {
         let inner = self.entries();
         inner
             .values()
@@ -1219,6 +1272,55 @@ impl TaskRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_units_round_trip_without_resident_copies() {
+        use crate::store_ops::task_history_log::TaskHistory;
+        let dir = std::env::temp_dir().join(TaskRegistry::new_task_id("batch-units"));
+        let history = TaskHistory::open(&dir);
+        let registry = TaskRegistry::default();
+        for db in 1..=50 {
+            let id = format!("db-{db}");
+            registry.insert_queued_batch(&id, "P", db, "DESI", 0, None, 10, None);
+            let result = serde_json::json!({
+                "units": vec![format!("根-{db}"); 1024],
+                "batch": {"status":"applied"}
+            });
+            let (entry, _) = registry.finish_in_memory(&id, TaskState::Succeeded, result.clone()).unwrap();
+            assert_eq!(registry.retained_batch_units(), 1024);
+            registry.archive(&entry, &history);
+            assert_eq!(registry.retained_batch_units(), 0);
+            assert!(registry.entries()[&id].data_applied());
+            assert_eq!(registry.get(&id).unwrap().result.as_ref(), Some(&result));
+            assert_eq!(history.get(&id).unwrap()["result"], result);
+        }
+        let latest = registry.list(None, None, 1).pop().unwrap();
+        assert_eq!(latest.result.unwrap()["units"][0], "根-50");
+        let page = registry.list_before(None, None, None, 3);
+        assert_eq!(page.len(), 3);
+        for row in page {
+            assert_eq!(row.result.unwrap()["units"].as_array().unwrap().len(), 1024);
+        }
+        let reopened = TaskHistory::open(&dir);
+        assert_eq!(reopened.len(), 50);
+        assert_eq!(reopened.get("db-2").unwrap()["result"]["units"][1023], "根-2");
+        assert_eq!(reopened.page(&HashSet::new(), None, None, None, 1)[0]["result"]["units"].as_array().unwrap().len(), 1024);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(registry.get("db-2").unwrap().result.unwrap()["units_unavailable"], true);
+    }
+
+    #[test]
+    fn failed_archive_preserves_units() {
+        let history = crate::store_ops::task_history_log::TaskHistory::open(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml").as_path());
+        let registry = TaskRegistry::default();
+        registry.insert_queued_batch("db", "P", 2, "DESI", 0, None, 1, None);
+        let result = serde_json::json!({"units": ["root"]});
+        let (entry, _) = registry.finish_in_memory("db", TaskState::Partial, result.clone()).unwrap();
+        registry.archive(&entry, &history);
+        assert_eq!(registry.retained_batch_units(), 1);
+        assert_eq!(registry.get("db").unwrap().result, Some(result.clone()));
+        assert_eq!(history.get("db").unwrap()["result"], result);
+    }
 
     fn terminal(registry: &TaskRegistry, task_id: &str, dbnum: u32, created_at: &str) {
         registry.insert_entry(TaskEntry {
@@ -1252,6 +1354,7 @@ mod tests {
             stall_deadline: None,
             detail: None,
             result: None,
+            stored_units: None,
             steps: Vec::new(),
             steps_dropped: 0,
             superseded_by: None,
@@ -1555,6 +1658,19 @@ mod tests {
         assert!(registry.get("q-0").is_some(), "running 行被剔除");
         assert!(registry.get("q-1").is_some(), "queued 行被剔除");
         assert!(registry.get("overflow").is_some());
+    }
+
+    #[test]
+    fn excess_active_rows_are_reclaimed_as_they_finish() {
+        let registry = TaskRegistry::default();
+        fill_to_capacity_with_queued(&registry, MAX_TASKS + 3);
+        assert_eq!(registry.entries().len(), MAX_TASKS + 3);
+        for id in ["q-0", "q-1", "q-2"] {
+            registry.mark_started(id);
+            registry.finish(id, TaskState::Succeeded, serde_json::json!({}));
+        }
+        assert_eq!(registry.entries().len(), MAX_TASKS);
+        assert_eq!(registry.get("q-3").unwrap().state, TaskState::Queued);
     }
 
     #[test]
@@ -1895,6 +2011,17 @@ mod tests {
             drain_events_for(&mut rx, task_id).is_empty(),
             "数据批次的 task_started / task_finished 由 batch_worker 在调用点发；注册表再发就是同一收口两条事件"
         );
+    }
+
+    #[test]
+    fn a_truncated_batch_reports_the_committed_right_edge() {
+        let registry = TaskRegistry::default();
+        queue_row(&registry, "slice", 8000, 726, 728);
+        registry.mark_started("slice");
+        registry.sync_applied_window("slice", 726, None, 726, None);
+        let task = registry.get("slice").unwrap();
+        assert_eq!(task.end_sesno, Some(726));
+        assert_eq!(task.end_sesno_time, None);
     }
 
     #[test]

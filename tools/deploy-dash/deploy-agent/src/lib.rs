@@ -11,11 +11,14 @@
 
 pub mod audit;
 pub mod backend;
+pub mod boot;
 pub mod broker;
 pub mod collab;
 pub mod config;
+pub mod config_apply;
 pub mod db_access;
 pub mod db_admin;
+mod db_migration;
 pub mod db_mock;
 pub mod e3d_list;
 pub mod fsx;

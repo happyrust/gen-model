@@ -115,7 +115,7 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
         foreach ($key in $managed) { if ($line -match ('^' + $key + '\s*=')) { $isManaged = $true } }
         if (-not $isManaged) { Assert-True (@($made) -ccontains $line) "模板里的这一行原样在：$line" }
     }
-    Assert-Equal ($template.Count + 7) $made.Count '多出来的行：开头一行说明、三个新键、一个空行、[rvm_check] 一节两行'
+    Assert-Equal ($template.Count + 8) $made.Count '多出来的行：开头一行说明、四个新键、一个空行、[rvm_check] 一节两行'
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
 }
 
@@ -279,14 +279,15 @@ Test '数据库配置写入：stack.toml 的 host / user / password 会写进后
     Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
 }
 
-Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
+Test 'rs-server 接口配置写入：stack.toml 的布置平台与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot ''
     $extra = @"
 [rs_server]
 plat_url = "http://plat.example.invalid:8080/"
 plat_ukey = "test-ukey-secret"
-puhua_database_ip = "10.0.0.10:3306"
+puhua_database_ip = "10.0.0.10"
+puhua_database_port = "3306"
 puhua_database_user = "phuser"
 puhua_database_password = "test-ph-pass-secret"
 mysql_ip = "10.0.0.11"
@@ -313,12 +314,93 @@ mysql_password = "test-my-pass-secret"
     [void](Invoke-ShowConfig $cfg)
     $out = $script:GenSaid -join "`n"
     Assert-Match $out 'plat\.example\.invalid:8080' 'stack config 显示 plat_url'
-    Assert-Match $out '10\.0\.0\.10:3306' 'stack config 显示 puhua_database_ip'
+    Assert-Match $out 'puhua_database_ip = "10\.0\.0\.10"' 'stack config 显示 puhua 地址'
+    Assert-Match $out 'puhua_database_port = "3306"' 'stack config 显示 puhua_database_port'
     Assert-Match $out 'phuser' 'stack config 显示 puhua_database_user'
     Assert-Match $out 'myuser' 'stack config 显示 mysql user'
     Assert-NotMatch $out 'test-ukey-secret' 'stack config 绝不打印 plat_ukey'
     Assert-NotMatch $out 'test-ph-pass-secret' 'stack config 绝不打印 puhua_database_password'
     Assert-NotMatch $out 'test-my-pass-secret' 'stack config 绝不打印 mysql_password'
+}
+
+Test 'rs-server 接口配置写入：旧 stack.toml 把端口写在地址里也不重复拼' {
+    $env0 = New-GenRoot ''
+    $extra = @"
+[rs_server]
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp '旧地址原样读出'
+    Assert-Equal '' $cfg.RsServer.PuhuaDatabasePort '旧地址不产生端口栏'
+    Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') '旧值不会拼成 host:port:port'
+}
+
+Test '真实出厂模板生成的两份配置：后端不把新键追加到兼容区末尾，rs-server 剥离仅后端分区并就近插入专属键' {
+    $env0 = New-GenRoot ''
+    $realTemplate = Join-Path (Split-Path (Split-Path $script:StackScript)) 'templates\DbOption.factory.toml'
+    Copy-Item -LiteralPath $realTemplate -Destination (Join-Path $env0.Root 'config\DbOption.factory.toml') -Force
+    $extra = @"
+[rs_server]
+plat_url = "http://10.27.11.179:80"
+plat_ukey = "test-ukey"
+puhua_database_ip = "10.27.14.57"
+puhua_database_port = "3306"
+puhua_database_user = "ModelUser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+
+    $be = Read-Lines $cfg.Backend.ConfigFile
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+
+    $compatIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '兼容保留项' })
+    $storeIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^store_mode\s*=' })
+    $ingestIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^node_generate_data_ingest\s*=' })
+    Assert-True ($compatIdx -gt 0 -and $storeIdx -lt $compatIdx -and $ingestIdx -lt $compatIdx) '后端配置：常用键都在兼容保留区之前'
+
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_design_reference_cascade\s*=' })) 'rs-server 剥离了仅后端的模型级联开关'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_overlay_max_roots\s*=' })) 'rs-server 剥离了仅后端的缓存上限'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^room_enabled\s*=' })) 'rs-server 剥离了仅后端的房间开关'
+
+    $srvIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^server_release_ip\s*=' })
+    $urlIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^aios_database_url\s*=' })
+    $platIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_url\s*=' })
+    $ukeyIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_ukey\s*=' })
+    Assert-Equal ($srvIdx + 1) $urlIdx 'aios_database_url 紧插在 server_release_ip 下一行'
+    Assert-Equal ($platIdx + 1) $ukeyIdx 'plat_ukey 紧插在 plat_url 下一行'
+}
+
+Test '后端仅绑定当前托管的数据库，保留显式进程及上限' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    function Read-StackState($Cfg) { return @{ database = @{ pid = 777 } } }
+    function Test-RecordedProcess($Cfg, $Name, $Record) { return @{ Ours = $true } }
+
+    $managed = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '777' $managed.Env['AIOS_SURREAL_PID'] '绑定本套数据库'
+    Assert-Equal '2048' $managed.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '采用本套数据库硬上限'
+
+    $cfg.Database.Enabled = $false
+    $external = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_PID')) '停用托管后忽略旧进程记录'
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_HARD_LIMIT_MB')) '停用托管后不注入硬上限'
+
+    $cfg.Database.Enabled = $true
+    $cfg.Backend.Env['AIOS_SURREAL_PID'] = '888'
+    $cfg.Backend.Env['AIOS_SURREAL_HARD_LIMIT_MB'] = '1536'
+    $custom = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '888' $custom.Env['AIOS_SURREAL_PID'] '保留显式进程'
+    Assert-Equal '1536' $custom.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '保留显式硬上限'
 }
 
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
@@ -337,9 +419,22 @@ Test '每个服务的环境变量由入口给定：不带调用方的，口令�
         $backend = Get-ServiceSpec $cfg 'backend'
         Assert-Equal $cfg.Backend.ConfigFile $backend.Env['DB_OPTION_FILE'] '后端的配置文件位置'
         Assert-Equal '0' $backend.Env['AIOS_OPEN_BROWSER'] '后端不自动开浏览器'
+        Assert-Equal '16777216' $backend.Env['RUST_MIN_STACK'] '后端全局栈兜底降至 16 MiB（几何/Tokio/Rayon 已在源码设 64 MiB）'
         $database = Get-ServiceSpec $cfg 'database'
         Assert-Equal 'start --no-banner --bind 127.0.0.1:51009 rocksdb:surreal' ($database.Args -join ' ') '数据库的启动参数'
         Assert-Equal @('SURREAL_USER', 'SURREAL_PASS') @($database.SecretNames) '数据库的账号口令是起的时候才读的两项'
+        Assert-Equal '1073741824' $database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '数据库缺省设 1 GiB RocksDB Block Cache'
+        Assert-Equal 2048 $database.MemoryLimitMb '数据库缺省内存硬上限 2048 MB'
+        Assert-Equal '67108864' $database.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '数据库缺省设 64 MiB Write Buffer'
+        Assert-Equal '4' $database.Env['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] '数据库缺省限制 Write Buffer 个数为 4'
+        Assert-Equal '256' $database.Env['SURREAL_ROCKSDB_MAX_OPEN_FILES'] '数据库缺省限制最大打开文件数为 256'
+        Assert-Equal 'true' $database.Env['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] '数据库缺省开启后台 flush'
+
+        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = `"536870912`"`r`n"
+        Set-Content -LiteralPath $env0.Config -Value $cfgOverrideText -Encoding UTF8
+        $cfgOverride = Get-StackConfig $env0.Config
+        $dbOverride = Get-ServiceSpec $cfgOverride 'database'
+        Assert-Equal '536870912' $dbOverride.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '[database.env] 可覆写 RocksDB Block Cache 上限'
     } finally {
         [Environment]::SetEnvironmentVariable('STACK_TEST_LEAK', $old)
     }
@@ -512,7 +607,7 @@ Test '冒烟第 0 层有一项「rs-server 的网页包认 assets_url」：认�
     $base = 'http://127.0.0.1:51098'
     $plain = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'
     $pointed = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098","assets_url":"http://127.0.0.1:51022/assets"}'
-    $database = '{"stored":1,"expected":1,"upgradeRequired":false,"databases":[]}'
+    $database = '{"stored":1,"expected":1,"compatible":true,"databases":[]}'
     $script:GenHttp["$base/api/metadata/database"] = @{ Ok = $true; Status = 200; Body = $database; Bytes = $database.Length; Error = '' }
     $script:GenHttp["$base/metadata"] = @{ Ok = $true; Status = 200; Body = '<html></html>'; Bytes = 13; Error = '' }
     $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }

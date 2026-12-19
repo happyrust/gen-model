@@ -1,4 +1,4 @@
-﻿#requires -Version 7
+#requires -Version 7
 <#
 .SYNOPSIS
     在 E3D 私有副本上跑一份或一串 PML 宏：静态审宏 → 等锁、看内存 → 逐份开 TTY 会话 → 收日志 → 判成败。
@@ -343,6 +343,14 @@ foreach ($pair in (Split-List $Var)) {
         if ($vk -in $reservedTargetVars) { Stop-With 2 "-Target 模式下禁止用 -Var 覆盖受控目标变量 $vk（请使用对应专用参数或目标配置）" }
         if ($vv -match '[\r\n]') { Stop-With 2 "-Var $vk 的值不得含换行符" }
     }
+    if ($vk -like 'SC_*') {
+        if (-not $Target -or $targetMode -ne 'host') { Stop-With 2 'SITE 副本仅允许已有 Design 库' }
+        if ($vk -eq 'SC_PROJECT') {
+            if ($vv -notmatch '^[A-Za-z0-9_]+\z' -or $vv -ine $projectCode) { Stop-With 2 '项目代号不匹配' }
+        } elseif ($vk -notin @('SC_SOURCE','SC_OWNER','SC_COPY','SC_MEMBER','SC_PARENT','SC_EXTRA') -or $vv -notmatch '^[1-9][0-9]{0,9}/[0-9]{1,10}\z') {
+            Stop-With 2 'SITE 操作需要合法的 RefNo'
+        }
+    }
     $vars[$vk] = $vv
 }
 if (-not $Label) {
@@ -547,15 +555,21 @@ if ($CheckOnly) {
 }
 
 # ── 等到能开会话 ─────────────────────────────────────────────────────────────────
-$lock = Join-Path $repo 'output\.e3d-session.lock'
-$swapLock = Join-Path $repo 'output\ops\swap.lock'
+# All linked worktrees drive the same local Design installation.
+$sessionRepo = $repo
+if ((Test-Path -LiteralPath (Join-Path $repo '.git') -PathType Leaf) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+    $common = git -C $repo rev-parse --path-format=absolute --git-common-dir 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Split-Path -Leaf $common) -eq '.git') { $sessionRepo = Split-Path -Parent $common }
+}
+$lock = Join-Path $sessionRepo 'output\.e3d-session.lock'
+$swapLock = Join-Path $sessionRepo 'output\ops\swap.lock'
 $e3dNames = @('des', 'mon', 'adm', 'pdmsconsole')
 $minDiskGb = if ($cfg.PSObject.Properties['min_free_disk_gb']) { [double]$cfg.min_free_disk_gb } else { 10 }
 $drive = (Get-Item -LiteralPath $root).PSDrive.Name
 function Get-CommitFreeGb { $m = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory; return [math]::Round(($m.CommitLimit - $m.CommittedBytes) / 1GB, 1) }
 function Get-E3dProcesses { @(Get-Process -Name $e3dNames -ErrorAction SilentlyContinue) }
 # 排队票：经本入口排队的人先来先得。票在拿到锁或者放弃时删掉；主人进程不在了的票，后面的人当废票清掉。
-$queueDir = Join-Path $repo 'output\.e3d-session.queue'
+$queueDir = Join-Path $sessionRepo 'output\.e3d-session.queue'
 [void](New-Item -ItemType Directory -Force -Path $queueDir)
 # 同一批（同一个人、同一个标签、步完全相同）已经在排队或在跑时，后来的这一次直接退出，不再排一遍：
 # 工具层偶尔会把同一条命令执行两遍，带相对位移的写步重复一遍会把库弄歪（requests\T1-02）。
@@ -721,6 +735,7 @@ try {
         $mdbArg = if ($ModuleArgs) { "$Mdb $ModuleArgs" } else { $Mdb }
         $l3Args = @('--check-driver', $p.macro, '--project-dir', $projectDir, '--e3d-project', $projectCode, '--e3d-mdb', $mdbArg, '--output', $stepDir)
         if ($p.kind -eq 'write' -and $targetFile) { $l3Args += @('--target-db-file', $targetFile, '--aios-project', $projectName) }
+        if ($Who -eq 'SiteCopies' -and $env:SITE_DESIGN_LOGIN) { $l3Args += '--site-login-env' }
         $psi = [Diagnostics.ProcessStartInfo]::new($l3Exe)
         foreach ($a in $l3Args) { $psi.ArgumentList.Add($a) }
         $psi.WorkingDirectory = $stepDir

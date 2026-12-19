@@ -144,7 +144,12 @@ async fn read_mesh(dir: &Path, key: &str) -> MeshRead {
     let path = dir.join(format!("{key}.mesh"));
     // 信号量从不关闭，拿不到许可只会是等。
     let _permit = READ_PERMITS.acquire().await;
-    match tokio::fs::read(&path).await {
+    // 与单个路由同一个兜底：生成中的新网格单文件还没发布时取在途的那份。
+    let read_path = path.clone();
+    let read = tokio::task::spawn_blocking(move || aios_database::model::mesh_store::read_mesh_bytes(&read_path))
+        .await
+        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
+    match read {
         Ok(bytes) if u32::try_from(bytes.len()).is_ok() => MeshRead::Found(bytes),
         Ok(bytes) => {
             log::warn!("[mesh-batch] 网格 {} 有 {} 字节，超出一帧能表示的长度", path.display(), bytes.len());

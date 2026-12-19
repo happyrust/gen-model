@@ -12,9 +12,9 @@ DEFINE FUNCTION fn::fggd_BRCO($pes: array<record>) {
       fn::hvac_len(id) as l, // 风管长度
       fn::hvac_width_format(id, 3) as w, // 风管宽度
       fn::hvac_height_format(id, 3) as h, // 风管高度
-      ((->inst_relate.world_trans.d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
-      ((->inst_relate.world_trans.d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
-      ((->inst_relate.world_trans.d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
+      ((->inst_relate.world_trans_d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
+      ((->inst_relate.world_trans_d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
+      ((->inst_relate.world_trans_d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
       fn::hvac_thks(id, "DAMP") as thickness, // 风管壁厚
       fn::hvac_duct_areas(id, "DAMP") as area, // 风管面积
       fn::hvac_duct_weight_format(id, "DAMP") as weight, // 风管总重

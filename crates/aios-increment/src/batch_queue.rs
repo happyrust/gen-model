@@ -14,6 +14,25 @@ pub enum BatchIntent {
 }
 
 impl BatchIntent {
+    /// ModelOnly 未指定起点也表示整库。普通数据窗的 None 表示没有附加模型请求。
+    pub(crate) fn model_floor(self, floor: Option<i32>) -> Option<i32> {
+        match self {
+            Self::ModelOnly => Some(floor.unwrap_or(0).max(0)),
+            Self::Reinitialize => Some(0),
+            Self::ApplyWindow => floor.map(|v| v.max(0)),
+        }
+    }
+
+    /// 只有显式合入的模型请求能把普通数据窗提升为整库重算。
+    /// 模型水位表中尚未建模的 0 不在这里参与判断。
+    pub fn requests_full_model(self, model_start_sesno: Option<i32>) -> bool {
+        match self {
+            Self::ModelOnly => model_start_sesno.is_none_or(|floor| floor <= 0),
+            Self::ApplyWindow => model_start_sesno.is_some_and(|floor| floor <= 0),
+            Self::Reinitialize => false,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::ApplyWindow => "apply_window",
@@ -49,6 +68,13 @@ pub enum Enqueued {
     BehindRunning,
 }
 
+pub(crate) fn earliest_floor(left: Option<i32>, right: Option<i32>) -> Option<i32> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    }
+}
+
 fn covers(start_sesno: i32, end_sesno: i32) -> bool {
     start_sesno <= end_sesno
 }
@@ -69,6 +95,11 @@ pub fn enqueue(
     epoch_id: u64,
 ) -> Enqueued {
     let reinit_requested = reinit_requested && intent == BatchIntent::Reinitialize;
+    let model_start_sesno = intent.model_floor(model_start_sesno);
+    let running_end = queue
+        .iter()
+        .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
+        .map(|b| b.end_sesno);
     if let Some(queued) = queue
         .iter_mut()
         .find(|b| b.dbnum == dbnum && b.state == BatchState::Queued)
@@ -77,15 +108,21 @@ pub fn enqueue(
         if !hold || queued.startup_room {
             queued.held = false;
         }
-        queued.phase = phase;
-        queued.epoch_id = epoch_id;
+        // 模型请求的零轮次不能改写数据阶段，旧轮次余量不能覆盖新的登记。
+        if epoch_id > queued.epoch_id
+            || (epoch_id == queued.epoch_id
+                && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly))
+        {
+            queued.phase = phase;
+            queued.epoch_id = epoch_id;
+        }
         // Preserve earliest baseline observation before subsequent coalescing triggers.
         queued.previous_observed_sesno =
             queued.previous_observed_sesno.min(previous_observed_sesno);
-        queued.model_start_sesno = match (queued.model_start_sesno, model_start_sesno) {
-            (Some(left), Some(right)) => Some(left.min(right)),
-            (left, right) => left.or(right),
-        };
+        queued.model_start_sesno = earliest_floor(
+            queued.intent.model_floor(previous_model_start),
+            model_start_sesno,
+        );
         if intent == BatchIntent::Reinitialize {
             let start_sesno = reinitialize_start(file_latest_sesno);
             let changed = queued.intent != intent
@@ -112,9 +149,14 @@ pub fn enqueue(
             return Enqueued::AlreadyCovered;
         }
         if intent == BatchIntent::ApplyWindow && queued.intent == BatchIntent::ModelOnly {
-            let next_start = applied_sesno.saturating_add(1);
+            let next_start = applied_sesno
+                .saturating_add(1)
+                .max(running_end.map_or(i32::MIN, |end| end.saturating_add(1)));
             let next_end = queued.end_sesno.max(file_latest_sesno);
             if !covers(next_start, next_end) {
+                if let Some(floor) = queued.model_start_sesno {
+                    queued.start_sesno = floor.saturating_add(1).min(queued.end_sesno);
+                }
                 return if previous_model_start != queued.model_start_sesno {
                     Enqueued::Merged
                 } else {
@@ -126,30 +168,24 @@ pub fn enqueue(
             queued.end_sesno = next_end;
             return Enqueued::Merged;
         }
-        if intent == BatchIntent::ModelOnly {
-            if queued.intent == BatchIntent::ModelOnly {
-                let previous_range = (queued.start_sesno, queued.end_sesno);
-                let next_end = queued.end_sesno.max(file_latest_sesno);
-                queued.start_sesno = queued
-                    .model_start_sesno
-                    .unwrap_or(applied_sesno)
-                    .saturating_add(1)
-                    .min(next_end);
-                queued.end_sesno = next_end;
-                return if previous_range != (queued.start_sesno, queued.end_sesno)
-                    || previous_model_start != queued.model_start_sesno
-                {
-                    Enqueued::Merged
-                } else {
-                    Enqueued::AlreadyCovered
-                };
-            }
-            return if previous_model_start != queued.model_start_sesno {
+        if intent == BatchIntent::ModelOnly && queued.intent == BatchIntent::ModelOnly {
+            let previous_range = (queued.start_sesno, queued.end_sesno);
+            let next_end = queued.end_sesno.max(file_latest_sesno);
+            queued.start_sesno = queued
+                .model_start_sesno
+                .unwrap_or(applied_sesno)
+                .saturating_add(1)
+                .min(next_end);
+            queued.end_sesno = next_end;
+            return if previous_range != (queued.start_sesno, queued.end_sesno)
+                || previous_model_start != queued.model_start_sesno
+            {
                 Enqueued::Merged
             } else {
                 Enqueued::AlreadyCovered
             };
         }
+        // 两种入队顺序都要保留较新的目标会话。
         if file_latest_sesno > queued.end_sesno {
             queued.end_sesno = file_latest_sesno;
             return Enqueued::Merged;
@@ -161,10 +197,15 @@ pub fn enqueue(
         };
     }
 
-    let running_end = queue
-        .iter()
-        .find(|b| b.dbnum == dbnum && b.state == BatchState::Running)
-        .map(|b| b.end_sesno);
+    // 数据窗已经在运行或已提交时，显式的模型范围仍须排在它后面。
+    let intent = if intent == BatchIntent::ApplyWindow
+        && model_start_sesno.is_some()
+        && running_end.unwrap_or(applied_sesno) >= file_latest_sesno
+    {
+        BatchIntent::ModelOnly
+    } else {
+        intent
+    };
     let effective_end_sesno = if intent == BatchIntent::ModelOnly {
         running_end
             .map(|end| end.max(file_latest_sesno))
@@ -179,8 +220,8 @@ pub fn enqueue(
             Enqueued::BehindRunning,
         ),
         (None, BatchIntent::Reinitialize) => (reinitialize_start(file_latest_sesno), Enqueued::New),
-        (Some(end), BatchIntent::ApplyWindow) => (end + 1, Enqueued::BehindRunning),
-        (None, BatchIntent::ApplyWindow) => (applied_sesno + 1, Enqueued::New),
+        (Some(end), BatchIntent::ApplyWindow) => (end.saturating_add(1), Enqueued::BehindRunning),
+        (None, BatchIntent::ApplyWindow) => (applied_sesno.saturating_add(1), Enqueued::New),
         (Some(_), BatchIntent::ModelOnly) => (
             model_start_sesno.unwrap_or(applied_sesno).saturating_add(1),
             Enqueued::BehindRunning,
@@ -199,11 +240,7 @@ pub fn enqueue(
         epoch_id,
         db_type: db_type.to_owned(),
         intent,
-        model_start_sesno: if intent == BatchIntent::Reinitialize {
-            Some(0)
-        } else {
-            model_start_sesno
-        },
+        model_start_sesno,
         start_sesno,
         end_sesno: effective_end_sesno,
         previous_observed_sesno,
@@ -458,6 +495,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_window_upgrading_queued_model_only_starts_after_running_end() {
+        let mut running = queued(7, 100, 120);
+        running.intent = BatchIntent::ModelOnly;
+        running.model_start_sesno = Some(99);
+        running.state = BatchState::Running;
+        let mut behind = queued(7, 120, 120);
+        behind.intent = BatchIntent::ModelOnly;
+        behind.model_start_sesno = Some(120);
+        let mut queue = vec![running, behind];
+
+        live_trigger(&mut queue, 7, "DESI", 99, 130);
+
+        let row = queue
+            .iter()
+            .find(|b| b.state == BatchState::Queued)
+            .unwrap();
+        assert_eq!(row.intent, BatchIntent::ApplyWindow);
+        assert_eq!((row.start_sesno, row.end_sesno), (121, 130));
+    }
+
+    #[test]
     fn phase_barrier_selects_meta_even_when_design_was_discovered_first() {
         let design = queued(8000, 2, 4);
         let mut catalogue = queued(7000, 1, 3);
@@ -541,6 +599,19 @@ mod tests {
         assert_eq!(data_then_model[0].intent, BatchIntent::ApplyWindow);
         assert_eq!(data_then_model[0].model_start_sesno, Some(3));
         assert_eq!((data_then_model[0].start_sesno, data_then_model[0].end_sesno), (9, 12));
+    }
+
+    #[test]
+    fn mixed_requests_keep_the_later_target_in_both_orders() {
+        let mut first = Vec::new();
+        live_trigger(&mut first, 7997, "DESI", 10, 12);
+        assert_eq!(model_only(&mut first, 7997, 0, 15), Enqueued::Merged);
+        let mut second = Vec::new();
+        model_only(&mut second, 7997, 0, 15);
+        live_trigger(&mut second, 7997, "DESI", 10, 12);
+        assert_eq!(first, second);
+        assert_eq!((first[0].start_sesno, first[0].end_sesno), (11, 15));
+        assert_eq!(first[0].model_start_sesno, Some(0));
     }
 
     #[test]

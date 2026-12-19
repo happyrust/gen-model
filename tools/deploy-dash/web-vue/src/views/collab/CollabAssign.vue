@@ -10,12 +10,14 @@ import CollabCheckBox from './CollabCheckBox.vue';
 import CollabDbs from './CollabDbs.vue';
 import CollabPill from './CollabPill.vue';
 import CollabSteps from './CollabSteps.vue';
+import { useTopoWidth } from './useTopoWidth';
 import { topoMount } from './topoMount';
 
 type Loose = CollabData;
 const collab = useCollabStore();
 const s = collab.s;
 const topoHost = ref<HTMLElement | null>(null);
+const canvasWidth = useTopoWidth(topoHost);
 
 const pickedNow = (): Loose[] => ((s.draft && s.draft.members) || []).filter((m: Loose) => m.picked);
 
@@ -51,7 +53,7 @@ function paintPreview(): void {
   if (!host || s.stage !== 'assign') return;
   const plan = collab.planFromDraft();
   const groupDoc = collabBuildGroup(plan, { rev: 1 }, '');
-  const width = host.clientWidth >= 280 ? host.clientWidth : 360;
+  const width = canvasWidth.value || host.clientWidth || 360;
   const layout = topoLayout(groupDoc, { width: width });
   if (layout.overflow) {
     host.dataset.mode = 'overflow';
@@ -68,14 +70,14 @@ function paintPreview(): void {
     host.textContent = '';
   }
   const edges = topoEdges(groupDoc, layout);
-  const faces: Record<string, Loose> = {};
-  (groupDoc.members || []).forEach((m: Loose) => {
+  const faces: Record<string, Loose> = Object.create(null);
+  (groupDoc.members || []).forEach((m: Loose, i: number) => {
     faces[m.location] = {
       name: m.site || m.location,
       loc: m.location || '',
       dbs: (m.location_dbs || []).join(' ') || '只收不发',
       meta: m.advertise_base || '',
-      state: 'ok'
+      state: live.value.issues[cards[i].key] ? 'bad' : 'idle'
     };
   });
   topoMount(host, {
@@ -88,11 +90,12 @@ function paintPreview(): void {
       b: groupDoc.broker.username || '',
       state: 'ok'
     },
+    preview: true,
     reducedMotion: true
   });
 }
 onMounted(paintPreview);
-watch(() => collab.paint, paintPreview, { flush: 'post' });
+watch([() => collab.paint, canvasWidth], paintPreview, { flush: 'post' });
 </script>
 
 <template>
@@ -105,15 +108,15 @@ watch(() => collab.paint, paintPreview, { flush: 'post' });
           <div class="ct-pad">
             <div class="ct-field-grid3"><label class="ct-field"><span>站点标识 (location)</span><input v-value-attr="c.location" type="text" data-collab-field="location" :data-member="c.key"></label><label class="ct-field"><span>连接中继的主机</span><input v-value-attr="c.brokerHost" type="text" data-collab-field="broker-host" :data-member="c.key"></label><label class="ct-field"><span>对外下载地址</span><input v-value-attr="c.advertise" type="text" data-collab-field="advertise" :data-member="c.key"></label></div>
             <div :data-collab-dbs="c.key" :data-stamp="live.stamps[c.key]"><CollabDbs :key="live.stamps[c.key]" :member-key="c.key" /></div>
-            <p class="field-msg" :class="{ err: !!live.issues[c.key] }" :data-collab-member-err="c.key">{{ live.issues[c.key] }}</p>
+            <p role="status" class="field-msg" :class="{ err: !!live.issues[c.key] }" :data-collab-member-err="c.key">{{ live.issues[c.key] }}</p>
           </div>
         </section>
       </div>
       <div class="ct-side">
         <section class="ct-card" data-collab-assign-check><CollabCheckBox /></section>
         <section class="ct-card">
-          <div class="ct-card-head"><h3 class="ct-card-title">将组成的网</h3></div>
-          <div class="ct-topo"><div ref="topoHost" data-collab-assign-topo class="ct-host"></div></div>
+          <div class="ct-card-head"><h3 class="ct-card-title">拓扑预览</h3></div>
+          <div class="ct-topo"><div ref="topoHost" data-collab-assign-topo class="ct-host ct-preview"></div></div>
           <p class="card-note ct-foot-note">改库号或地址后实时更新拓扑预览。</p>
         </section>
       </div>

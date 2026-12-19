@@ -232,6 +232,8 @@ pub enum JobKindName {
     ReinitMeta,
     /// 新建站点（规范 042）。不经 `POST /v1/jobs` 提交：由 `POST /v1/sites` 建出来，记在默认站点的任务表里。
     CreateSite,
+    /// 由数据管理的迁移接口提交，任务参数不含连接信息。
+    DbMigration,
     #[serde(other)]
     Unknown,
 }
@@ -255,6 +257,7 @@ impl JobKindName {
             JobKindName::RebuildRooms => "rebuild_rooms",
             JobKindName::ReinitMeta => "reinit_meta",
             JobKindName::CreateSite => "create_site",
+            JobKindName::DbMigration => "db_migration",
             JobKindName::Unknown => "unknown",
         }
     }

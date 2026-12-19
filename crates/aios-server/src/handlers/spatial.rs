@@ -8,26 +8,27 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::json;
 
-use aios_database::fast_model::{spatial_clearance, spatial_query, surface_clearance};
+use aios_database::{spatial::clearance, spatial::query};
+use aios_surface_clearance as surface_clearance;
 use crate::{ApiError, AppState};
 use super::*;
 
 /// `GET /api/v1/spatial/nearby[/refnos]` 的 query 串：身份三格 + 查询参数原文。
-/// 查询参数全部按字串收、由 `spatial_query::SpatialQueryParams::parse` 解析：`serde(flatten)`
+/// 查询参数全部按字串收、由 `spatial::query::SpatialQueryParams::parse` 解析：`serde(flatten)`
 /// 「invalid type: string」；自己解还能给出中文错误信息。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialNearbyReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_query::RawSpatialQuery,
+    pub query: query::RawSpatialQuery,
 }
 
 /// `spatial/*` 的错误：`ApiError` 之外多一档「空间树未就绪」（spec §4.13）。
 #[derive(Debug)]
 pub enum SpatialApiError {
     Api(ApiError),
-    NotReady(aios_database::fast_model::spatial_state::SpatialTreeState),
+    NotReady(aios_database::spatial::state::SpatialTreeState),
 }
 
 impl From<ApiError> for SpatialApiError {
@@ -36,9 +37,9 @@ impl From<ApiError> for SpatialApiError {
     }
 }
 
-impl From<spatial_query::SpatialQueryError> for SpatialApiError {
-    fn from(error: spatial_query::SpatialQueryError) -> Self {
-        use spatial_query::SpatialQueryError;
+impl From<query::SpatialQueryError> for SpatialApiError {
+    fn from(error: query::SpatialQueryError) -> Self {
+        use query::SpatialQueryError;
         match error {
             SpatialQueryError::BadRequest(message) => Self::Api(ApiError::bad_request(message)),
             SpatialQueryError::NotFound(message) => Self::Api(ApiError::not_found(message)),
@@ -69,7 +70,7 @@ impl IntoResponse for SpatialApiError {
         match self {
             Self::Api(error) => error.into_response(),
             Self::NotReady(state) => {
-                let retry_after = spatial_query::RETRY_AFTER_SECS;
+                let retry_after = query::RETRY_AFTER_SECS;
                 let body = json!({
                     "code": "spatial_not_ready",
                     "message": format!(
@@ -93,9 +94,9 @@ impl IntoResponse for SpatialApiError {
 /// 拿树的读锁**之前**读完——查询流水线整段都在锁内跑，不能在那里等 I/O。
 /// 其它 `source_mode` 直接给 `None`，一次库都不读。
 pub(crate) async fn prepare_centerline(
-    source_mode: spatial_query::SourceMode,
+    source_mode: query::SourceMode,
     branch: Option<RefU64>,
-) -> Result<Option<aios_database::fast_model::spatial_centerline::BranCenterline>, SpatialApiError> {
+) -> Result<Option<aios_database::spatial::centerline::BranCenterline>, SpatialApiError> {
     prepare_centerline_versioned(source_mode, branch)
         .await
         .map(|prepared| prepared.map(|(centerline, _version)| centerline))
@@ -103,18 +104,18 @@ pub(crate) async fn prepare_centerline(
 
 /// 同 [`prepare_centerline`]，另回这次读成员序钉住的源库版本（`branch_query` 的 `source_version`）。
 pub(crate) async fn prepare_centerline_versioned(
-    source_mode: spatial_query::SourceMode,
+    source_mode: query::SourceMode,
     branch: Option<RefU64>,
 ) -> Result<
     Option<(
-        aios_database::fast_model::spatial_centerline::BranCenterline,
-        spatial_clearance::ModelVersionJson,
+        aios_database::spatial::centerline::BranCenterline,
+        clearance::ModelVersionJson,
     )>,
     SpatialApiError,
 > {
-    use aios_database::fast_model::spatial_centerline::BranCenterline;
+    use aios_database::spatial::centerline::BranCenterline;
 
-    if source_mode != spatial_query::SourceMode::BranCenterline {
+    if source_mode != query::SourceMode::BranCenterline {
         return Ok(None);
     }
     let Some(branch) = branch else {
@@ -123,7 +124,7 @@ pub(crate) async fn prepare_centerline_versioned(
         );
     };
     let (query, _dbnum) = query_branch(branch).await?;
-    let version = spatial_clearance::ModelVersionJson {
+    let version = clearance::ModelVersionJson {
         dbnum: query.source_version.dbnum,
         sesno: query.source_version.sesno,
     };
@@ -144,7 +145,7 @@ pub(crate) async fn query_branch(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()
@@ -172,7 +173,7 @@ pub(crate) async fn query_branch_for_rule_check(
     SpatialApiError,
 > {
     let text = RefnoEnum::from(branch).to_pdms_str();
-    let refno = aios_database::fast_model::e3d_model_service::parse_refno(&text)
+    let refno = aios_database::model::service::parse_refno(&text)
         .map_err(|error| ApiError::bad_request(format!("refno `{text}` 无法解析：{error:#}")))?;
     let dbnum = u32::try_from(refno.dbno()).ok();
     let set = crate::mbd::service()
@@ -191,10 +192,33 @@ pub(crate) async fn query_branch_for_rule_check(
 /// `GET /api/v1/spatial/centerline` 的 query 串：身份三格 + `refno`。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialCenterlineReq {
+    pub include_insulation: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     /// BRAN 的 refno，`a_b` / `a/b`
     pub refno: Option<String>,
+}
+
+fn check_read_version(
+    versions: &aios_database::mbd::branch_query::BranchReadVersion,
+    tree: &aios_database::model_domain::direct_tree::DirectTreeService,
+) -> Result<(), SpatialApiError> {
+    let store = tree.tree_store();
+    let primary = versions
+        .databases
+        .iter()
+        .any(|db| db.dbnum == versions.dbnum && db.sesno == versions.sesno && db.db_type == "DESI");
+    // 设计树的 metadata 仅列出元素库。目录和字典必须从同一份 MDB 读取视图逐库核对。
+    if !primary
+        || versions.databases.iter().any(|db| {
+            !store.metadata(db.dbnum).is_ok_and(|m| {
+                m.source.sesno == db.sesno && m.db_type.eq_ignore_ascii_case(&db.db_type)
+            })
+        })
+    {
+        return Err(ApiError::precondition("目录、管道与属性会话不匹配，请刷新后重试").into());
+    }
+    Ok(())
 }
 
 /// GET /api/v1/spatial/centerline — 一条 BRAN 的真实中心线线段表（成员到达→离开点 + 隐式管身，
@@ -203,10 +227,8 @@ pub struct SpatialCenterlineReq {
 pub async fn spatial_centerline(
     State(state): State<AppState>,
     Query(request): Query<SpatialCenterlineReq>,
-) -> Result<Json<aios_database::fast_model::spatial_centerline::CenterlineResponse>, SpatialApiError> {
-    use aios_database::fast_model::spatial_centerline::{
-        BranCenterline, centerline_response_with_diameters,
-    };
+) -> Result<Json<aios_database::spatial::centerline::CenterlineResponse>, SpatialApiError> {
+    use aios_database::spatial::centerline::{BranCenterline, centerline_response_with_diameters};
 
     resolve_identity(&state, &request.identity)?;
     let raw = request
@@ -221,11 +243,86 @@ pub async fn spatial_centerline(
         .ok_or_else(|| {
             ApiError::bad_request(format!("refno 格式非法（应为 a/b 或 a_b）: {raw}"))
         })?;
-    let (query, dbnum) = query_branch(branch).await?;
+    let (mut query, dbnum) = query_branch(branch).await?;
     let centerline = BranCenterline::from_branch(branch, &query.result)
         .map_err(|message| SpatialApiError::from(ApiError::precondition(message)))?;
     let mut response =
         centerline_response_with_diameters(&centerline, &query.result, dbnum, &query.diameters);
+    if surface_clearance::parse_flag(
+        "include_insulation",
+        request.include_insulation.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?
+    {
+        let service = state
+            .direct_tree
+            .get()
+            .await
+            .map_err(ApiError::from_domain)?;
+        let meta = service.metadata().map_err(ApiError::from_domain)?;
+        check_read_version(&query.source_version, service.as_ref())?;
+        let epoch = meta.epoch();
+        for segment in &mut response.segments {
+            if segment.implicit {
+                segment.insulation = Some(aios_database::spatial::insulation::resolve(
+                    service.as_ref(),
+                    branch,
+                    &segment.refno,
+                    segment
+                        .diameter_evidence
+                        .as_ref()
+                        .and_then(|d| d.arrive_bore_mm),
+                ));
+            }
+        }
+        if response.segments.iter().any(|s| {
+            s.insulation
+                .as_ref()
+                .is_some_and(|v| v.source.starts_with("ISPE "))
+        }) {
+            let mut known = query
+                .source_version
+                .databases
+                .iter()
+                .map(|v| v.dbnum)
+                .collect::<std::collections::HashSet<_>>();
+            let store = service.tree_store();
+            for number in store.opened_dbnums() {
+                let Ok(dbnum) = u32::try_from(number) else {
+                    continue;
+                };
+                if known.contains(&dbnum) {
+                    continue;
+                }
+                let db = store
+                    .metadata(dbnum)
+                    .map_err(|_| ApiError::precondition("无法确认新增目录库版本"))?;
+                if !db.db_type.eq_ignore_ascii_case("CATA") {
+                    continue;
+                }
+                known.insert(dbnum);
+                query.source_version.databases.push(
+                    aios_database::mbd::branch_query::DatabaseReadVersion {
+                        dbnum,
+                        sesno: db.source.sesno,
+                        db_type: "CATA".into(),
+                    },
+                );
+            }
+            query.source_version.databases.sort_by_key(|db| db.dbnum);
+        }
+        if state
+            .direct_tree
+            .get()
+            .await
+            .map_err(ApiError::from_domain)?
+            .lineage_epoch()
+            != epoch
+        {
+            return Err(ApiError::precondition("保温读取期间模型已更新，请重试").into());
+        }
+    }
     response.source_version = Some(query.source_version);
     Ok(Json(response))
 }
@@ -236,25 +333,25 @@ pub async fn spatial_centerline(
 pub async fn spatial_nearby(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<spatial_query::NearbyResponse>, SpatialApiError> {
+) -> Result<Json<query::NearbyResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby(&params, centerline.as_ref(), service).await?;
+    let response = query::nearby(&params, centerline.as_ref(), service).await?;
     Ok(Json(response))
 }
 
 /// 目标是 refno 就给它，点模式没有 refno。中心线模式下的「必须给 refno」由参数解析挡，
-pub(crate) fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<RefU64> {
+pub(crate) fn branch_of(params: &query::SpatialQueryParams) -> Option<RefU64> {
     match params.target {
-        spatial_query::Target::Refno(refno) => Some(refno),
-        spatial_query::Target::Position(_) => None,
+        query::Target::Refno(refno) => Some(refno),
+        query::Target::Position(_) => None,
     }
 }
 
@@ -262,10 +359,10 @@ pub(crate) fn branch_of(params: &spatial_query::SpatialQueryParams) -> Option<Re
 pub async fn spatial_nearby_branches(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<aios_database::fast_model::spatial_branches::NearbyBranchesResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::branches::NearbyBranchesResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     // This route has one fixed coverage contract; do not silently ignore filters.
     if request.query.source_mode.is_some()
         || request.query.nouns.is_some()
@@ -289,7 +386,7 @@ pub async fn spatial_nearby_branches(
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(
-        aios_database::fast_model::spatial_branches::nearby(&params, service).await?,
+        aios_database::spatial::branches::nearby(&params, service).await?,
     ))
 }
 
@@ -302,7 +399,7 @@ pub async fn spatial_nearby_branches(
 pub async fn spatial_rooms(
     State(state): State<AppState>,
     Query(request): Query<SpatialRoomsReq>,
-) -> Result<Json<aios_database::fast_model::spatial_rooms::RoomsResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::rooms::RoomsResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let member_counts =
         aios_surface_clearance::parse_flag("member_counts", request.member_counts.as_deref(), false)
@@ -313,16 +410,19 @@ pub async fn spatial_rooms(
         .await
         .map_err(ApiError::from_domain)?;
     let (mut response, model) = tokio::task::spawn_blocking(move || {
-        aios_database::fast_model::spatial_rooms::list_rooms_with_model(service.as_ref())
+        aios_database::spatial::rooms::list_rooms_with_model(service.as_ref())
     })
     .await
     .map_err(|join| ApiError::from_domain(anyhow::anyhow!("rooms task aborted: {join}")))?;
     if member_counts && let Some(model) = model {
-        aios_database::fast_model::spatial_room_counts::attach_member_counts(
+        let overlay=crate::room_assignments::overlay(&state).await?;
+        response.attach_panel_gaps(&model.missing_panels);
+        aios_database::spatial::room_counts::attach_member_counts(
             &mut response,
             &model.map.rooms,
         )
         .await;
+        overlay.finish_counts(&mut response).await?;
     }
     Ok(Json(response))
 }
@@ -340,17 +440,17 @@ pub struct SpatialRoomsReq {
 pub async fn spatial_nearby_refnos(
     State(state): State<AppState>,
     Query(request): Query<SpatialNearbyReq>,
-) -> Result<Json<spatial_query::NearbyRefnosResponse>, SpatialApiError> {
+) -> Result<Json<query::NearbyRefnosResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_refnos(&params, centerline.as_ref(), service).await?;
+    let response = query::nearby_refnos(&params, centerline.as_ref(), service).await?;
     Ok(Json(response))
 }
 
@@ -360,6 +460,8 @@ pub async fn spatial_nearby_refnos(
 pub struct RawLeafSelector {
     pub unit: Option<String>,
     pub other_noun: Option<String>,
+    pub leaf_page: Option<String>,
+    pub include_intersecting_rooms: Option<String>,
     pub tubes: Option<String>,
 }
 
@@ -369,20 +471,31 @@ pub struct SpatialTreeReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_query::RawSpatialQuery,
+    pub query: query::RawSpatialQuery,
     #[serde(flatten)]
     pub leaves: RawLeafSelector,
 }
 
 pub(crate) fn tree_options(
     raw: &RawLeafSelector,
-) -> Result<aios_database::fast_model::spatial_tree_view::TreeOptions, SpatialApiError> {
-    use aios_database::fast_model::spatial_tree_view::{LeafSelector, TreeOptions};
-    let only = LeafSelector::parse(raw.unit.as_deref(), raw.other_noun.as_deref())
-        .map_err(ApiError::bad_request)?;
+) -> Result<aios_database::spatial::tree_view::TreeOptions, SpatialApiError> {
+    use aios_database::spatial::tree_view::{LeafSelector, TreeOptions};
+    let only = LeafSelector::parse_request(
+        raw.unit.as_deref(),
+        raw.other_noun.as_deref(),
+        raw.leaf_page.as_deref(),
+    )
+    .map_err(ApiError::bad_request)?;
     let tubes = aios_surface_clearance::parse_flag("tubes", raw.tubes.as_deref(), false)
         .map_err(ApiError::bad_request)?;
+    let include_intersecting_rooms = aios_surface_clearance::parse_flag(
+        "include_intersecting_rooms",
+        raw.include_intersecting_rooms.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
     Ok(TreeOptions {
+        include_intersecting_rooms,
         only,
         tubes,
         ..TreeOptions::default()
@@ -390,16 +503,17 @@ pub(crate) fn tree_options(
 }
 
 /// GET /api/v1/spatial/nearby/tree — 同 `nearby` 的一次查询折成房间层级树（spec §4.13.5；plant3d-web ADR 0068）：
-/// `rooms=` 必填，命中不分页、按 refno 去重，折成 房间 → 专业 → 最小交付单元类型 → 单元 → 构件；`sort` / `page` /
+/// `include_intersecting_rooms=1` 时补充与范围相交的房间，无需命中构件。
+/// `rooms=` 可选，省略时自动归房。命中不分页、按 refno 去重，折成 房间 → 专业 → 最小交付单元类型 → 单元 → 构件；`sort` / `page` /
 /// `per_page` 收下不生效。后半程（过滤 + 派生专业 / 单元根 + 折树）与 `nearby` 一样在阻塞线程上跑；`tubes=1` 时中间多一步
 /// 按树里出现的 BRAN 单元读直段（spec §4.13.5「`tubes=1`」，2026-09-22），缺省关、关着时响应逐字节不变。
 pub async fn spatial_nearby_tree(
     State(state): State<AppState>,
     Query(request): Query<SpatialTreeReq>,
-) -> Result<Json<aios_database::fast_model::spatial_tree_view::TreeResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::tree_view::TreeResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        query::SpatialQueryParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
     let centerline = prepare_centerline(params.source_mode, branch_of(&params)).await?;
     let service = state
@@ -407,7 +521,7 @@ pub async fn spatial_nearby_tree(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_tree(
+    let response = query::nearby_tree(
         &params,
         centerline.as_ref(),
         service,
@@ -425,7 +539,7 @@ pub async fn spatial_room_tree(
     State(state): State<AppState>,
     Path(refno): Path<String>,
     Query(request): Query<SpatialTreeReq>,
-) -> Result<Json<aios_database::fast_model::spatial_tree_view::TreeResponse>, SpatialApiError> {
+) -> Result<Json<aios_database::spatial::tree_view::TreeResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let room = RefU64::from_str(refno.trim())
         .ok()
@@ -433,7 +547,7 @@ pub async fn spatial_room_tree(
         .ok_or_else(|| {
             ApiError::bad_request(format!("房间 refno 格式非法（应为 a_b）: {refno}"))
         })?;
-    let params = aios_database::fast_model::spatial_tree_view::room_tree_params(room, &request.query)
+    let params = aios_database::spatial::tree_view::room_tree_params(room, &request.query)
         .map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
     let service = state
@@ -441,24 +555,28 @@ pub async fn spatial_room_tree(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_query::nearby_tree(
+    let overlay=crate::room_assignments::overlay(&state).await?;
+    let mut response = query::nearby_tree_with_assignments(
         &params,
         None,
         service,
         aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         options,
+        &overlay.targets,
     )
     .await?;
+    overlay.finish_tree(&mut response).await?;
     Ok(Json(response))
 }
 
 /// `GET /api/v1/spatial/nearest-clearance` 的 query 串：身份三格 + 净距参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialClearanceReq {
+    pub source_insulation_mm: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: spatial_clearance::RawClearanceQuery,
+    pub query: clearance::RawClearanceQuery,
 }
 
 /// GET /api/v1/spatial/nearest-clearance — 沿 BRAN 中心线（或按源包围盒）找每组最近的目标，
@@ -466,10 +584,10 @@ pub struct SpatialClearanceReq {
 pub async fn spatial_nearest_clearance(
     State(state): State<AppState>,
     Query(request): Query<SpatialClearanceReq>,
-) -> Result<Json<spatial_clearance::ClearanceResponse>, SpatialApiError> {
+) -> Result<Json<clearance::ClearanceResponse>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let params =
-        spatial_clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
+        clearance::ClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let prepared = prepare_centerline_versioned(params.source_mode, Some(params.source)).await?;
     let (centerline, model_version) = match prepared {
         Some((centerline, version)) => (Some(centerline), Some(version)),
@@ -480,13 +598,55 @@ pub async fn spatial_nearest_clearance(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let response = spatial_clearance::nearest_clearance(
+    let insulation = request
+        .source_insulation_mm
+        .as_deref()
+        .map(|text| {
+            surface_clearance::parse_f32("source_insulation_mm", text)
+                .map_err(ApiError::bad_request)
+        })
+        .transpose()?;
+    let mut centerline = centerline;
+    if let Some(mm) = insulation {
+        if !(0.0..=1000.0).contains(&mm) || !params.surface || centerline.is_none() {
+            return Err(
+                ApiError::bad_request("保温外扩仅适用于管外表面查询，厚度为 0 至 1000 mm").into(),
+            );
+        }
+        if let Some(line) = centerline.as_mut() {
+            line.segments.retain(|s| s.refno.contains('~'));
+            if line.segments.is_empty()
+                || line
+                    .segments
+                    .iter()
+                    .any(|s| s.outside_diameter_mm.is_none())
+            {
+                return Err(ApiError::precondition("需要具有外径的直管段才能外扩搜索").into());
+            }
+            for seg in &mut line.segments {
+                seg.outside_diameter_mm = seg.outside_diameter_mm.map(|d| d + 2.0 * mm);
+            }
+            line.outside_diameter_mm = line.segments[0].outside_diameter_mm;
+        }
+    }
+    let mut response = clearance::nearest_clearance(
         &params,
         centerline.as_ref(),
         model_version,
         service.as_ref(),
     )
     .await?;
+    if let Some(mm) = insulation {
+        response.geometry_inputs.insulation_mm = Some(mm);
+        response.geometry_inputs.outside_diameter_mm = response
+            .geometry_inputs
+            .outside_diameter_mm
+            .map(|v| v - 2.0 * mm);
+        response.source.outside_diameter_mm = response.geometry_inputs.outside_diameter_mm;
+        response
+            .warnings
+            .push("manual_insulation: 按手填保温厚度外扩，仅为直管到目标包围盒的试算".to_string());
+    }
     Ok(Json(response))
 }
 
@@ -598,10 +758,11 @@ pub async fn spatial_point_to_surface(
 /// `GET /api/v1/spatial/pipe-clearance` 的 query 串：身份三格 + 参数原文。
 #[derive(Debug, Default, Deserialize)]
 pub struct SpatialPipeClearanceReq {
+    pub include_insulation: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(flatten)]
-    pub query: aios_database::fast_model::pipe_clearance::RawPipeClearanceQuery,
+    pub query: aios_database::spatial::pipe_clearance::RawPipeClearanceQuery,
 }
 
 /// GET /api/v1/spatial/pipe-clearance — 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）：
@@ -610,15 +771,15 @@ pub struct SpatialPipeClearanceReq {
 pub async fn spatial_pipe_clearance(
     State(state): State<AppState>,
     Query(request): Query<SpatialPipeClearanceReq>,
-) -> Result<Json<aios_database::fast_model::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
-    use aios_database::fast_model::pipe_clearance::{self, PipeClearanceParams, PipeSide};
+) -> Result<Json<aios_database::spatial::pipe_clearance::PipeClearanceResponse>, SpatialApiError> {
+    use aios_database::spatial::pipe_clearance::{self, PipeClearanceParams, PipeSide};
 
     resolve_identity(&state, &request.identity)?;
     let params = PipeClearanceParams::parse(&request.query).map_err(ApiError::bad_request)?;
     let (source, target) =
         tokio::try_join!(query_branch(params.source), query_branch(params.target))?;
     let version = |query: &aios_database::mbd::branch_query::BranchQueryWithDiameters| {
-        spatial_clearance::ModelVersionJson {
+        clearance::ModelVersionJson {
             dbnum: query.source_version.dbnum,
             sesno: query.source_version.sesno,
         }
@@ -634,21 +795,73 @@ pub async fn spatial_pipe_clearance(
         params.target_segment.as_deref(),
         &mut warnings,
     );
-    Ok(Json(pipe_clearance::assemble(
-        PipeSide {
-            refno: params.source,
-            pipes: &source_pipes,
-            insulation_mm: params.source_insulation_mm,
-            model_version: version(&source.0),
-        },
-        PipeSide {
-            refno: params.target,
-            pipes: &target_pipes,
-            insulation_mm: params.target_insulation_mm,
-            model_version: version(&target.0),
-        },
-        warnings,
-    )))
+    let source_side = PipeSide {
+        refno: params.source,
+        pipes: &source_pipes,
+        insulation_mm: params.source_insulation_mm,
+        model_version: version(&source.0),
+    };
+    let target_side = PipeSide {
+        refno: params.target,
+        pipes: &target_pipes,
+        insulation_mm: params.target_insulation_mm,
+        model_version: version(&target.0),
+    };
+    if !surface_clearance::parse_flag(
+        "include_insulation",
+        request.include_insulation.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?
+    {
+        return Ok(Json(pipe_clearance::assemble(
+            source_side,
+            target_side,
+            warnings,
+        )));
+    }
+    if params.source_insulation_mm.is_some() || params.target_insulation_mm.is_some() {
+        return Err(ApiError::bad_request("自动解析与手填保温厚度不能同时使用").into());
+    }
+    let attrs = state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?;
+    let meta = attrs.metadata().map_err(ApiError::from_domain)?;
+    check_read_version(&source.0.source_version, attrs.as_ref())?;
+    check_read_version(&target.0.source_version, attrs.as_ref())?;
+    let epoch = meta.epoch();
+    let layers =
+        |side: &PipeSide<'_>, data: &aios_database::mbd::branch_query::BranchQueryWithDiameters| {
+            side.pipes
+                .iter()
+                .map(|p| {
+                    aios_database::spatial::insulation::resolve(
+                        attrs.as_ref(),
+                        side.refno,
+                        &p.refno,
+                        data.diameters.get(&p.refno).and_then(|d| d.arrive_bore_mm),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+    let left = layers(&source_side, &source.0);
+    let right = layers(&target_side, &target.0);
+    if state
+        .direct_tree
+        .get()
+        .await
+        .map_err(ApiError::from_domain)?
+        .lineage_epoch()
+        != epoch
+    {
+        return Err(ApiError::precondition("计算过程中保温数据已更新，请重试").into());
+    }
+    Ok(Json(
+        pipe_clearance::assemble_insulated(source_side, &left, target_side, &right, warnings)
+            .map_err(ApiError::precondition)?,
+    ))
 }
 
 /// GET /api/v1/spatial/negative-nouns — 负实体 noun 清单（`TOTAL_NEG_NOUN_NAMES` 去重）。
@@ -657,6 +870,74 @@ pub async fn spatial_negative_nouns(
     Query(identity): Query<ProjectReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     resolve_identity(&state, &identity)?;
-    Ok(Json(json!({ "nouns": spatial_query::negative_nouns() })))
+    Ok(Json(json!({ "nouns": query::negative_nouns() })))
 }
 
+#[cfg(test)]
+mod insulation_readback {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "需要本地 AMS 目录和设计库"]
+    async fn ams_layer_sessions_are_consistent() {
+        let tree = aios_database::model_domain::direct_tree::DirectTreeService::open(
+            "AvevaMarineSample",
+            "/ALL",
+        )
+        .unwrap();
+        let duct = RefU64::from_str("24381/100817").unwrap();
+        assert!(
+            matches!(query_branch(duct).await, Err(SpatialApiError::Api(e)) if e.status == StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        for key in ["24381/146830", "24383/68047", "24381/145018"] {
+            let id = RefU64::from_str(key).unwrap();
+            let (input, _) = query_branch(id).await.unwrap();
+            let version = &input.source_version;
+            for db in &version.databases {
+                let actual = tree
+                    .tree_store()
+                    .metadata(db.dbnum)
+                    .map(|m| (m.source.sesno, m.db_type));
+                assert_eq!(
+                    actual.ok(),
+                    Some((db.sesno, db.db_type.clone())),
+                    "{} dependency {}",
+                    key,
+                    db.dbnum
+                );
+            }
+            check_read_version(version, &tree).unwrap();
+            let mut stale = version.clone();
+            let catalogue = stale
+                .databases
+                .iter_mut()
+                .find(|d| d.db_type == "CATA")
+                .expect("目录库");
+            catalogue.sesno += 1;
+            assert!(check_read_version(&stale, &tree).is_err());
+            let mut checked = 0;
+            for m in input
+                .result
+                .members
+                .iter()
+                .filter(|m| m.refno.contains('~'))
+            {
+                let layer = aios_database::spatial::insulation::resolve(
+                    &tree,
+                    id,
+                    &m.refno,
+                    input.diameters.get(&m.refno).and_then(|d| d.arrive_bore_mm),
+                );
+                if layer.kind == "unknown" {
+                    assert_eq!(layer.thickness_mm, None);
+                }
+                checked += 1;
+            }
+            println!(
+                "AMS read {key} version={}@{} segments={checked}",
+                version.dbnum, version.sesno
+            );
+            assert!(checked > 0);
+        }
+    }
+}

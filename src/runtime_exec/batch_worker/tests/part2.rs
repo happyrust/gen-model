@@ -1,5 +1,6 @@
 use super::*;
 use super::super::*;
+use crate::runtime_exec::batch_failure_log::REASON_FROM_UNITS;
 
 #[cfg(test)]
 fn pin_slice<'a>(src: &'a str, start: &str, end: &str) -> &'a str {
@@ -32,6 +33,29 @@ fn worker_production() -> String {
     .join("\n")
 }
 
+/// 一份只有终态与消息的批次回执：原因拼装只读这两格，别的格子摆成中性值就行。
+#[cfg(test)]
+fn batch(status: BatchStatus, message: &str) -> DataBatchResult {
+    DataBatchResult {
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        file_path: String::new(),
+        start_sesno: 0,
+        end_sesno: 0,
+        start_sesno_time: None,
+        end_sesno_time: None,
+        status,
+        message: Some(message.into()),
+        merged_sesnos: Vec::new(),
+        merged_sesno_times: Vec::new(),
+        changed_elements: 0,
+        added_elements: 0,
+        modified_elements: 0,
+        deleted_elements: 0,
+        credential_advance: None,
+        model_base_sesno: None,
+    }
+}
 #[test]
 fn the_whole_library_retry_count_lives_and_dies_with_the_failure_ledger() {
     let mut ledger = BatchFailureLedger::default();
@@ -450,7 +474,7 @@ fn the_stages_after_the_durable_fence_report_themselves_and_equip_derived_has_a_
         helper.contains("\"equip_derived\",") && helper.contains("beat();"),
         "每算完一个目标喊一次进度、打一次心跳"
     );
-    assert!(helper.contains("whole_library_model_only(job)"), "整库 ModelOnly 按整库口径算");
+    assert!(helper.contains("result.model_phase == ModelPhase::WholeLibrary"), "整库 ModelOnly 按整库口径算");
     assert!(helper.contains("note_equip_derived_run(run)"), "每一轮都记进 /health.equip_derived");
 }
 
@@ -461,7 +485,122 @@ fn only_fresh_parseable_units_join_the_batch() {
     assert!(!unit_joins_regen_batch(&unit_task(0, "not-a-refno")));
 }
 
-/// 刚体前移提示由带着它们的那一条补上；输出按 `(dbnum, root)` 升序。
+#[test]
+fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
+    use crate::model::cross_db_handoff::FoldedRoots;
+    use crate::model_domain::rigid_motion::TransformUnit;
+    use crate::runtime_exec::manual_update::UnitPublishHint;
+    use aios_increment::RegenRoot;
+
+    let root = "16777216/5";
+    let plain = unit_task(0, root);
+    let hinted = UnitTask {
+        transform: Some(TransformUnit {
+            root_refno: root.into(), noun: "BRAN".into(), source_start_sesno: 41, anchors: vec![],
+        }),
+        unit_publish: Some(UnitPublishHint { source_start_sesno: 41, no_model_only: true }),
+        old_owner: Some("16777216/1".into()),
+        ..plain.clone()
+    };
+    let peer = UnitTask { dbnum: 8192, ..hinted.clone() };
+    let explicit = RegenRoot { refno: root.into(), noun: "BRAN".into() };
+    let delete = ModelWorkItem {
+        dbnum: plain.dbnum, db_type: "DESI".into(), source_end_sesno: 42,
+        action: ModelWorkAction::DeleteCleanup, target_refno: root.into(), noun: "BRAN".into(),
+    };
+    for origin in ["ordinary", "explicit", "cascade", "handoff"] {
+        let mut job = test_window(plain.dbnum);
+        let mut cascade = Vec::new();
+        let mut handoff = FoldedRoots::default();
+        match origin {
+            "explicit" => job.regen_roots.push(explicit.clone()),
+            "cascade" => cascade.push(plain.clone()),
+            "handoff" => handoff.roots.push(explicit.clone()),
+            _ => {}
+        }
+        for reversed in [false, true] {
+            let mut units = vec![plain.clone(), hinted.clone(), peer.clone()];
+            if reversed { units.reverse(); }
+            let run = |actions: &[ModelWorkItem]| task_worklist(
+                &job, 42, units.clone(), cascade.clone(), actions, Some(handoff.clone()), &mut vec![],
+            );
+            let work = run(&[]);
+            assert_eq!(work.len(), 2);
+            assert_eq!(work[0].old_owner, hinted.old_owner);
+            assert_eq!(work[0].transform.is_some(), origin == "ordinary", "{origin}");
+            assert_eq!(work[0].unit_publish.is_some(), origin == "ordinary", "{origin}");
+            assert_eq!(work[1], peer);
+            assert_eq!(run(std::slice::from_ref(&delete)), vec![peer.clone()], "{origin}");
+        }
+    }
+}
+
+fn test_window(dbnum: u32) -> FrozenBatch {
+    FrozenBatch {
+        task_id: "test-window".into(), project: "P".into(), dbnum, db_type: "DESI".into(),
+        phase: DataPhase::Design, epoch_id: 0, intent: BatchIntent::ApplyWindow,
+        model_start_sesno: None, path: "test-desi".into(), file_name: "test-desi".into(),
+        start_sesno: 42, end_sesno: 43, previous_observed_sesno: 41, frozen_source_token: None,
+        reinit_cause: None, regen_roots: vec![], catalogue_stamps: Default::default(),
+    }
+}
+
+#[test]
+fn a_frozen_file_must_still_belong_to_the_queued_database() {
+    let job = test_window(8000);
+    assert!(check_frozen_identity(&job, 8000, "desi").is_ok());
+    assert!(check_frozen_identity(&job, 8001, "DESI").is_err());
+    assert!(check_frozen_identity(&job, 8000, "CATA").is_err());
+}
+
+#[test]
+fn merged_rebuild_waits_for_final_data_and_includes_untouched_roots() {
+    use aios_increment::RegenRoot;
+    let mut job = test_window(7997);
+    let mut data = batch(BatchStatus::Applied, "");
+    data.end_sesno = 43;
+    data.model_base_sesno = Some(0);
+    let replay = |job: &FrozenBatch, batch: Option<&DataBatchResult>, target| {
+        model_replay_after_window(job, batch, batch.is_none(), false, true, target)
+    };
+    assert_eq!(replay(&job, Some(&data), 43), None, "水位 0 不等于整库请求");
+    assert_eq!(replay(&job, None, 43), None);
+    job.model_start_sesno = Some(41);
+    data.model_base_sesno = Some(41);
+    assert_eq!(replay(&job, Some(&data), 43), None);
+    assert_eq!(replay(&job, None, 43), Some(41), "数据已追平仍要补模型");
+    job.model_start_sesno = Some(0);
+    assert_eq!(replay(&job, None, 43), Some(0));
+    assert_eq!(replay(&job, Some(&data), 43), Some(0));
+    assert_eq!(replay(&job, Some(&data), 44), None, "预算截断");
+    for status in [BatchStatus::Skipped, BatchStatus::Failed] {
+        data.status = status;
+        assert_eq!(replay(&job, Some(&data), 43), None);
+    }
+    let item = |action, root: &str| ModelWorkItem {
+        dbnum: 7997, db_type: "DESI".into(), source_end_sesno: 43, action,
+        target_refno: root.into(), noun: "EQUI".into(),
+    };
+    let a = "24381/10";
+    let b = "24381/20";
+    let gone = "24381/30";
+    let deleted = item(ModelWorkAction::DeleteCleanup, gone);
+    let post = item(ModelWorkAction::PostRegenAabb, a);
+    let (roots, side) = model_replay_work(
+        vec![item(ModelWorkAction::RegenRoot, a), item(ModelWorkAction::RegenRoot, b), deleted.clone()],
+        vec![
+            item(ModelWorkAction::Transform, a), item(ModelWorkAction::Transform, gone),
+            item(ModelWorkAction::DeleteCleanup, b), deleted.clone(), post.clone(),
+        ],
+    );
+    assert_eq!(side, [deleted, post]);
+    job.regen_roots.push(RegenRoot { refno: gone.into(), noun: "EQUI".into() });
+    let units = task_worklist(&job, 43, roots.iter().map(unit_task_from_regen_item).collect(),
+        vec![], &side, None, &mut vec![]);
+    assert_eq!(units.iter().map(|u| u.root_refno.as_str()).collect::<Vec<_>>(), [a, b]);
+}
+
+/// 普通合并保留更丰富的提示，输出按 `(dbnum, root)` 升序。
 #[test]
 fn the_worklist_merges_units_by_root_and_keeps_the_richest_state() {
     let planner = UnitTask { source_end_sesno: 40,..unit_task(0, "16777216/5") };
@@ -553,13 +692,15 @@ fn the_steps_line_lists_every_step_in_order() {
 #[test]
 fn a_failed_batch_says_why_on_the_console() {
     // 是那个出口自己的原话（这条取 `collect_net_window` 的冻结会话校验）。8191
+    let failed = batch(
+        BatchStatus::Failed,
+        "读取增量数据失败: dabacon 窗口在 冻结会话校验 阶段不完整: \
+         窗口终点 37 与快照冻结会话 36 不一致",
+    );
     let lines = render_failure_reason_lines(
         8191,
         "db-20260827-114844-000000",
-        Some(
-            "读取增量数据失败: dabacon 窗口在 冻结会话校验 阶段不完整: \
-             窗口终点 37 与快照冻结会话 36 不一致",
-        ),
+        Some(&failed),
         &[],
         &[],
     );
@@ -639,14 +780,55 @@ fn a_model_only_failure_names_the_failed_roots_instead_of_blaming_the_engine() {
     let lines = render_failure_reason_lines(7997, "t", None, &units, &noted);
     assert!(lines[0].contains("来源=result.units") && lines[0].contains("24384/7（EQUI）"), "{lines:?}");
     assert!(lines[1].contains("伴随告警") && lines[1].contains("未产管=1"), "{lines:?}");
-    let (reason, from) = failure_reason(Some("读取增量数据失败: boom"), &units, &noted);
+    let failed = batch(BatchStatus::Failed, "读取增量数据失败: boom");
+    let (reason, from) = failure_reason(Some(&failed), &units, &noted);
     assert_eq!((reason.as_str(), from), ("读取增量数据失败: boom", "result.batch.message"));
     let (reason, from) = failure_reason(None, &units[..1], &noted);
     assert!(from.starts_with("warnings.last()") && reason.contains("未产管=1"), "{reason} / {from}");
     let (reason, from) = failure_reason(None, &units, &[]);
-    assert_eq!((reason.as_str(), from), ("1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS", "result.units（没生成成的根）"));
+    assert_eq!((reason.as_str(), from), ("1 根没生成成：24384/7（EQUI）：AIOS_TEST_FAIL_ROOTS", REASON_FROM_UNITS));
 }
 
+/// 2026-12-11 现场（dbnum=30511）：属性面落了 353595 个元素，回执写着「整库模型 25 根已直写（失败 2）」，
+/// 而失败账与面板只剩这一个数字——回执是计数，是哪两根、各报什么错只在单元清单里。
+#[test]
+fn an_applied_receipt_names_the_roots_that_failed_behind_it() {
+    let receipt =
+        "首次按需初始化完成：解析 353595 个元素、整库模型 25 根已直写（失败 2），水位与写入标记一笔收口";
+    let applied = batch(BatchStatus::Applied, receipt);
+    let units = [
+        ModelUnitResult {
+            message: Some("manifold boolean failed".into()),
+            ..unit("24384/7", UnitGenStatus::Failed)
+        },
+        ModelUnitResult {
+            noun: "STRU".into(),
+            message: Some(
+                "root 24384/9 renders to 9000000 bytes, over the 8388608 byte transaction cap".into(),
+            ),
+            ..unit("24384/9", UnitGenStatus::Failed)
+        },
+        unit("24384/1", UnitGenStatus::Generated),
+    ];
+    let (reason, from) = failure_reason(Some(&applied), &units, &[]);
+    assert_eq!(from, REASON_FROM_UNITS);
+    assert!(reason.starts_with("2 根没生成成："), "{reason}");
+    assert!(reason.contains("24384/7（EQUI）：manifold boolean failed"), "{reason}");
+    assert!(reason.contains("24384/9（STRU）：root 24384/9 renders to 9000000 bytes"), "{reason}");
+    assert!(reason.ends_with(&format!("（{receipt}）")), "回执拼在后面，窗口与水位口径不能丢: {reason}");
+
+    // 已应用却没有失败的根：回执本来就是这一句。
+    assert_eq!(
+        failure_reason(Some(&applied), &units[2..], &[]),
+        (receipt.to_string(), "result.batch.message")
+    );
+    // 批次真败了照旧以那句原话为准——这次只让「已应用的回执」不再抢话。
+    let failed = batch(BatchStatus::Failed, "读取增量数据失败: boom");
+    assert_eq!(
+        failure_reason(Some(&failed), &units, &[]),
+        ("读取增量数据失败: boom".to_string(), "result.batch.message")
+    );
+}
 /// GitHub #154：整库重排连败到上限停下时，失败账上的那句话（`/health.batch_failures.<dbnum>.reason`、
 /// 「数据批次未完整收口」。没到上限的那几次，次数账（`/health.whole_library_retries`）的那一句同样点名。
 #[tokio::test]
@@ -706,18 +888,19 @@ fn run_one_batch_hands_the_unit_list_to_all_three_failure_sentences() {
     );
     let console = pin_slice(&body, "for line in render_failure_reason_lines(", ") {");
     assert!(console.contains("&result.units,"), "{console}");
-    assert!(body.contains("failure_reason(batch_message, &result.units, &result.warnings);"), "落盘记录与控制台念同一句: {body}");
+    assert!(body.contains("failure_reason(batch, &result.units, &result.warnings);"), "落盘记录与控制台念同一句: {body}");
 }
 
 /// 告警截断：净窗口口径标注一条上百字，整串打出来会把上方的阶段行冲掉，
 #[test]
 fn accompanying_warnings_are_truncated_but_still_report_the_rest() {
     let warnings = (0..5).map(|i| format!("w{i}")).collect::<Vec<_>>();
-    let lines = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings);
+    let boom = batch(BatchStatus::Failed, "boom");
+    let lines = render_failure_reason_lines(8191, "t", Some(&boom), &[], &warnings);
     assert_eq!(lines.len(), 1 + 3 + 1, "原因 1 行 + 前 3 条 + 剩余提示");
     assert!(lines.last().unwrap().contains("另有 2 条"), "{lines:?}");
     assert!(lines.last().unwrap().contains("/api/v1/tasks/t"), "截断了就得指出去哪儿取全: {lines:?}");
-    let exact = render_failure_reason_lines(8191, "t", Some("boom"), &[], &warnings[..3]);
+    let exact = render_failure_reason_lines(8191, "t", Some(&boom), &[], &warnings[..3]);
     assert_eq!(exact.len(), 4, "正好三条时不该冒出「另有 0 条」");
 }
 
@@ -840,7 +1023,7 @@ fn node_rows_keep_moving_under_pause() {
     assert!(idle.contains("rescan_for_phase_or_scope(mgr).await;"), "空闲轮第一步");
     assert!(!idle.contains("take_rescan_requested"), "重扫只在共用函数里写一份: {idle}");
     let requeue = pin_slice(&source, "fn requeue_window_remainder(", "\npub(crate) fn failed_window_result(");
-    let enqueue = requeue.find(".enqueue(&found, false)").expect("余量入队");
+    let enqueue = requeue.find(".enqueue_remainder(&job.task_id, &found)").expect("余量入队");
     let inherit = requeue.find("inherit_node_origin(job.dbnum)").expect("余量行继承标记");
     assert!(enqueue < inherit, "先排回余量，再把标记带给它");
 }
@@ -872,26 +1055,33 @@ fn failed_non_regen_work_blocks_the_batch_regen_worklist() {
 
 /// SAVEWORK 连带的 SYST 批次排在设计库窗口前头时，会替设计库付那次常驻房间模型重建（8023 实测 10.4 s）。
 /// 三处都得过同一道 `room_half` 门；设计库与目录库照旧走。
-#[test]
-fn meta_batches_skip_the_room_half() {
-    assert!(room_half_applies(false, "DESI"));
-    assert!(room_half_applies(false, "ISOD"));
-    assert!(room_half_applies(false, "CATA"));
-    for meta in ["SYST", "DICT", "COMM", "MISC", "GLB", "GLOB", "syst"] {
-        assert!(!room_half_applies(false, meta), "{meta}");
-    }
-    assert!(!room_half_applies(true, "DESI"));
-    let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
-    let body = pin_slice(&source, "async fn execute_frozen_batch_body(", "fn batch_regen_is_allowed(");
-    let gate = body.find("let room_half = room_half_applies(defer_model_phase, &job.db_type);").expect("room_half 门");
-    assert_eq!(body.matches("if room_half {").count(), 3, "对齐 / 冻计算器 / 查欠账三处都要过 room_half 门");
-    for gated in [
-        "refresh_room_reference_before_task(job.dbnum)",
-        "TaskRoomCalculator::freeze()",
-        "durable_alignment(job.dbnum, rooms.generation())",
+#[tokio::test]
+async fn meta_batches_skip_the_room_half() {
+    for (deferred, db_type, expected) in [
+        (false, "DESI", true),
+        (false, "ISOD", true),
+        (false, "CATA", true),
+        (false, "SYST", false),
+        (false, "DICT", false),
+        (false, "COMM", false),
+        (false, "MISC", false),
+        (false, "GLB", false),
+        (false, "GLOB", false),
+        (false, "syst", false),
+        (true, "DESI", false),
+        (true, "CATA", false),
     ] {
-        let at = body.find(gated).unwrap_or_else(|| panic!("{gated}"));
-        assert!(at > gate, "{gated} 必须在 room_half 门之后");
+        let mut calls = 0;
+        let result = run_room_half(deferred, db_type, async {
+            calls += 1;
+        })
+        .await;
+        assert_eq!(
+            calls,
+            usize::from(expected),
+            "{db_type} deferred={deferred}"
+        );
+        assert_eq!(result.is_some(), expected);
     }
 }
 
@@ -995,7 +1185,7 @@ async fn a_new_session_after_the_whole_library_retry_limit_plans_from_the_data_w
     use crate::runtime_exec::table_parity::{fresh_mem_db, init_schema_on};
     use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, TaskModelOutcome};
 use crate::runtime_exec::task_end::{commit_task_end_on};
-    use crate::fast_model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
+    use crate::model::window_root_plan::{ PersistedRoot, WindowRootSources, plan_window_roots, };
     use DataFailureBooking::{Clear, Record, Untouched};
     use e3d_attlib::db1_hash;
     use e3d_io::db_element::{DbFilePin, DbSet};
@@ -1256,7 +1446,7 @@ use crate::runtime_exec::task_end::{commit_task_end_on};
 fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
     let source = concat!(include_str!("../../task_context.rs"), "\n", include_str!("../../increment_host.rs"), "\n", include_str!("../../../../crates/aios-increment/src/failure.rs"), "\n", include_str!("../runner.rs"), "\n", include_str!("../../batch_worker.rs"));
     let body = pin_slice(&source, "async fn execute_frozen_batch(", "async fn execute_model_only_body(");
-    assert!(body.contains("let mut marker_left_writing = stopped_on_link_loss;"), "断库停下的批次一开始就有意留 writing");
+    assert!(body.contains("let completion = if stopped_on_link_loss {"));
     assert!(body.find("if stopped_on_link_loss {") < body.find("commit_task_end_on("), "先分走断库停下的批次，再收尾");
     let (stopped, rest) = body
         .split_once("if stopped_on_link_loss {")
@@ -1268,7 +1458,7 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
         .chain(closing.match_indices("dbnum_state::read_on(env.db, job.dbnum)"))
         .map(|(at, _)| at)
         .collect();
-    assert_eq!(calls.len(), 3, "收尾一笔、兜底、判决读各一处: {closing}");
+    assert_eq!(calls.len(), 2, "主提交与兜底共用写入口，另有判决读: {closing}");
     for at in calls {
         let wrapper = closing[..at].rfind("on_link(").expect("这一笔包在 on_link 里");
         assert!(
@@ -1277,18 +1467,9 @@ fn the_task_end_writes_race_the_link_and_a_link_loss_stop_skips_them() {
             &closing[wrapper..at]
         );
     }
-    let lost_arm = pin_slice(&closing, "Err(error) if crate::sul_db_link::is_link_lost(&error) =>", "Err(error) =>");
-    assert!(lost_arm.contains("marker_left_writing = true;"), "{lost_arm}");
-    assert!(lost_arm.contains("status_after_link_lost_task_end(result.status)"), "{lost_arm}");
-    let fallback = closing
-        .split_once("// ── 写入标记的兜底收口")
-        .expect("W1 marker").1;
-    let gate = fallback.split_once("commit_task_end_on(").expect("兜底那一笔").0;
-    assert!(gate.contains("if !write_marker_closed") && gate.contains("&& !marker_left_writing"), "有意留 writing 的不兜底: {gate}");
-    assert!(
-        fallback.contains("eq_ignore_ascii_case(\"DESI\") && !marker_left_writing"),
-        "有意留 writing 的不读判决: {fallback}"
-    );
+    assert!(stopped.contains("TaskCompletion::LinkLost"));
+    assert!(closing.contains("completion::finish("));
+    assert!(closing.contains("completion.can_read_verdict()"));
 }
 
 #[test]
@@ -1320,7 +1501,7 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
         .split_once("async fn execute_model_only_body(")
         .expect("execute_model_only_body")
         .1
-        .split_once("fn explicit_regen_units(")
+        .split_once("fn task_worklist(")
         .expect("model_only end")
         .0;
     assert!(
@@ -1346,79 +1527,98 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
         .1;
     assert!(
         release.contains("cross_db_handoff::clear_pending_up_to_on(")
-            && release.contains("write_marker_closed")
-            && release.contains("flush.as_ref().is_none_or(|f| f.all_acked())")
+            && release.contains("completion.can_clear_handoff()")
+            && release.contains("flush.as_ref().is_some_and(|f| f.all_acked())")
             && release.contains("handoff_units_settled_for_clear("),
         "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"
     );
 }
 
 #[test]
-fn handoff_clear_allows_success_and_mixed_generated_plus_refused_but_blocks_chasing_failures() {
+fn handoff_clear_requires_a_successful_retirement_for_each_failure() {
     use crate::model_domain::model_root_ledger as ledger;
+    use ManualUpdateStatus::{Partial, Success};
     let dbnum = 996_842;
-    ledger::forget_dbnum(dbnum);
-    let root_ok = "24384/1";
-    let root_dead = "24384/2";
-    let root_chasing = "24384/3";
-    let r_dead = ledger::parse_root(root_dead).unwrap();
-    let r_chasing = ledger::parse_root(root_chasing).unwrap();
-    ledger::record_refused(dbnum, r_dead, "EQUI", 10, "http_422");
-    ledger::record_failed(dbnum, r_chasing, "EQUI", 10, "transient");
-
-    let unit = |root: &str, status: UnitGenStatus| ModelUnitResult {
-        dbnum,
-        root_refno: root.into(),
-        noun: "EQUI".into(),
-        status,
-        attempts: 1,
-        message: None,
-        old_owner: None,
-        new_owner: None,
-        kind: UnitKind::Regen,
-        transform_fallback_reason: None,
-        unit_fallback_reason: None,
-        rooms_before: None,
-        rooms_after: None,
-        geometry_before: None,
-        geometry_after: None,
-        geometry_diff: None,
+    let generated = ModelUnitResult { dbnum, ..super::unit("24384/1", UnitGenStatus::Generated) };
+    let failed = ModelUnitResult { dbnum, ..super::unit("24384/2", UnitGenStatus::Failed) };
+    let chasing = ModelUnitResult { dbnum, ..super::unit("24384/3", UnitGenStatus::Failed) };
+    let root = ledger::parse_root(&failed.root_refno).unwrap();
+    let retired = RetiredRoots::from([(dbnum, root)]);
+    let clear = |status, units: &[ModelUnitResult]| {
+        handoff_units_settled_for_clear(status, None, units, &retired)
     };
+    assert!(clear(Success, &[]));
+    assert!(clear(Success, std::slice::from_ref(&generated)));
+    assert!(!clear(Partial, &[]));
+    assert!(!clear(Partial, std::slice::from_ref(&generated)));
+    assert!(!clear(Success, std::slice::from_ref(&failed)));
+    assert!(!clear(Partial, &[failed.clone(), chasing]));
+    assert!(clear(Partial, &[generated, failed.clone()]));
+    assert!(!clear(Partial, &[ModelUnitResult { dbnum: dbnum + 1, ..failed }]));
+}
 
-    assert!(handoff_units_settled_for_clear(
-        ManualUpdateStatus::Success,
-        None,
-        &[],
-    ));
-    assert!(handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[
-            unit(root_ok, UnitGenStatus::Generated),
-            unit(root_dead, UnitGenStatus::Failed),
-        ],
-    ));
-    assert!(!handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[
-            unit(root_ok, UnitGenStatus::Generated),
-            unit(root_chasing, UnitGenStatus::Failed),
-        ],
-    ));
-    assert!(!handoff_units_settled_for_clear(
-        ManualUpdateStatus::Partial,
-        None,
-        &[],
-    ));
+#[tokio::test]
+async fn failed_deletion_keeps_handoff_until_retry_and_respects_newer_generation() {
+    use crate::model::cross_db_handoff as pending;
+    use crate::model_domain::model_root_ledger as ledger;
+    use crate::runtime_exec::{
+        batch_types::try_generation_root,
+        projection_removal::{self, RemovalRequest, TombstoneSink},
+    };
+    let dbnum = 996_843;
+    let name = "24381/4321";
+    let root = ledger::parse_root(name).unwrap();
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("test").use_db("retirement").await.unwrap();
+    db.query("CREATE inst_relate:old SET src='24381/4321';").await.unwrap().check().unwrap();
+    let generation = pending::record_pending_handoff_on(&db, dbnum, 7998, &[name.to_owned()])
+        .await.unwrap().unwrap().generation;
+    ledger::record_refused(dbnum, root, "EQUI", 26, "fixture");
+    let failed = ModelUnitResult { dbnum, ..super::unit(name, UnitGenStatus::Failed) };
+    let units = [failed.clone(), failed];
+    let mut warnings = Vec::new();
+    let applied = batch(BatchStatus::Applied, "ok");
+    let allow = |retired: &RetiredRoots| {
+        handoff_units_settled_for_clear(ManualUpdateStatus::Partial, Some(&applied), &units, retired)
+    };
+    let database = &db;
+    let delete = |root| async move {
+        let _removal = projection_removal::remove_subtree(RemovalRequest {
+            subtrees: vec![root],
+            lock_roots: vec![],
+            tombstone: TombstoneSink::None,
+        }).await?;
+        database.query("DELETE inst_relate:old;").await?.check()?;
+        Ok(())
+    };
+    let held = try_generation_root(&root.to_pdms_str()).unwrap();
+    let retired = retire_refused_roots(&units, &mut warnings, delete).await;
+    assert_eq!(warnings.len(), 1, "同一根只删一次");
+    assert!(!allow(&retired));
+    assert_eq!(pending::load_pending_on(&db, dbnum).await.unwrap().unwrap().generation, generation);
+    let rows = db.query("SELECT VALUE src FROM inst_relate:old;").await.unwrap().check()
+        .unwrap().take::<Vec<String>>(0).unwrap();
+    assert_eq!(rows, [name]);
+    drop(held);
+    let retired = retire_refused_roots(&units, &mut warnings, delete).await;
+    assert!(allow(&retired));
+    assert!(ledger::entry(dbnum, root).unwrap().is_refused());
+    assert!(db.query("SELECT VALUE src FROM inst_relate:old;").await.unwrap().check()
+        .unwrap().take::<Vec<String>>(0).unwrap().is_empty());
+    let newer = pending::record_pending_handoff_on(&db, dbnum, 7999, &[name.to_owned()])
+        .await.unwrap().unwrap().generation;
+    pending::clear_pending_up_to_on(&db, dbnum, generation).await.unwrap();
+    assert_eq!(pending::load_pending_on(&db, dbnum).await.unwrap().unwrap().generation, newer);
+    pending::clear_pending_up_to_on(&db, dbnum, newer).await.unwrap();
+    assert!(pending::load_pending_on(&db, dbnum).await.unwrap().is_none());
     ledger::forget_dbnum(dbnum);
 }
 
 #[test]
 fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() {
     use crate::runtime_exec::increment_host::{BatchIntent, DataPhase, FrozenBatch, RegenRoot};
-    use crate::fast_model::e3d_model_service::{ModelFileTarget, ModelTarget};
-    use crate::fast_model::model_memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
+    use crate::model::service::{ModelFileTarget, ModelTarget};
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionCommit, RootReceipt};
     use e3d_io::refno::RefNo;
 
     let dbnum = 9808;
@@ -1476,7 +1676,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         end_sesno: 10,
         previous_observed_sesno: 0,
         frozen_source_token: None,
-        reinit_requested: false,
+        reinit_cause: None,
         regen_roots: vec![RegenRoot {
             refno: explicit_root.into(),
             noun: "EQUI".into(),
@@ -1504,13 +1704,14 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
 
     assert_eq!(
-        task_catalogue_stamps(&job, &[unit(whole_root, UnitGenStatus::Generated)]),
+        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)]),
         None,
         "显式目录级联根未全部成功时不得盖落款"
     );
 
     let merged = task_catalogue_stamps(
         &job,
+        ModelPhase::WholeLibrary,
         &[
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
@@ -1527,6 +1728,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
     let narrow = task_catalogue_stamps(
         &narrow_job,
+        ModelPhase::Executed,
         &[
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
@@ -1604,4 +1806,162 @@ fn the_data_task_scope_registers_the_seams_of_the_lower_layers_first() {
     register_task_seams();
     assert!(crate::e3d_direct::primitives::dependency_progress_sink_registered());
     assert!(crate::e3d_direct::primitives::active_source_token_registered());
+}
+
+#[tokio::test]
+async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() {
+    use crate::model::write_behind::RootsFlushOutcome;
+    use aios_increment::reconcile::startup_model_recovery_plan;
+    use aios_increment::task_end::{RoomGenerationStamp, TaskEnd, commit_task_end_on};
+
+    #[derive(serde::Deserialize)]
+    struct Row {
+        applied_sesno: i32,
+        model_sesno: i32,
+        model_generator: String,
+    }
+    for (enabled, applied, window_end, base, expected_model, expected_generator) in [
+        (false, 26, 26, 25, 25, "old"), // 关闭模型，留待恢复
+        (true, 26, 26, 25, 26, "old"),  // 增量空窗可推进水位，但不能认证未访问的根
+        (true, 26, 26, 0, 26, "new"),   // 整库完成才更新生成器落款
+        (true, 25, 26, 0, 25, "old"),   // 整库也受数据水位约束
+        (true, 25, 26, 25, 25, "old"),  // 数据水位未到
+        (true, 27, 27, 26, 25, "old"),  // 左端不连续
+        (true, 25, 25, 25, 25, "old"),  // 截窗
+    ] {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("window_end").await.unwrap();
+        db.query(format!(
+            "CREATE dbnum_watermark:7997 SET applied_sesno={applied}, model_sesno=25, model_generator='old';"
+        )).await.unwrap().check().unwrap();
+        let phase = ModelPhase::for_window(false, model_phase_is_deferred(enabled, true));
+        let latest = window_end.max(26);
+        let mut status = ManualUpdateStatus::Success;
+        let complete = batch_round_complete(Some(window_end), latest, status, &[]);
+        let model = (phase.awaits_durable("DESI") && complete).then(|| {
+            model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched)
+        });
+        let end = TaskEnd {
+            dbnum: 7997,
+            target_sesno: latest,
+            data: None,
+            target_time: None,
+            model,
+            model_base_sesno: Some(base),
+        };
+        let conn = &db;
+        let done = completion::finish(end, &mut status, &mut Vec::new(), |end, _| async move {
+            commit_task_end_on(conn, &end, "new", 2 * 1024 * 1024, None).await
+        }).await;
+        assert_eq!(done, TaskCompletion::Committed);
+        let row = db.query("SELECT * FROM ONLY dbnum_watermark:7997;")
+            .await.unwrap().check().unwrap().take::<Option<Row>>(0).unwrap().unwrap();
+        assert_eq!((row.applied_sesno, row.model_sesno), (applied, expected_model));
+        assert_eq!(row.model_generator, expected_generator);
+        if !enabled {
+            assert!(startup_model_recovery_plan(row.applied_sesno, row.model_sesno).is_some());
+        }
+    }
+}
+
+#[test]
+fn mixed_window_replays_only_on_a_proven_final_data_version() {
+    use crate::runtime_exec::manual_update::window_model_floor;
+    let mut job = FrozenBatch {
+        task_id: "mixed".into(),
+        project: "P".into(),
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        phase: DataPhase::Design,
+        epoch_id: 1,
+        intent: BatchIntent::ApplyWindow,
+        model_start_sesno: Some(0),
+        path: "P/db7997".into(),
+        file_name: "db7997".into(),
+        start_sesno: 26,
+        end_sesno: 30,
+        previous_observed_sesno: 25,
+        frozen_source_token: None,
+        reinit_cause: None,
+        regen_roots: Vec::new(),
+        catalogue_stamps: Default::default(),
+    };
+    let mut applied = batch(BatchStatus::Applied, "ok");
+    applied.end_sesno = 30;
+    let replay = |job: &FrozenBatch, b: Option<&DataBatchResult>, covered, init, enabled| {
+        model_replay_after_window(job, b, covered, init, enabled, 30)
+    };
+    assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
+    assert_eq!(replay(&job, Some(&applied), false, true, true), None);
+    assert_eq!(replay(&job, Some(&applied), false, false, false), None);
+    applied.end_sesno = 29;
+    assert_eq!(replay(&job, Some(&applied), false, false, true), None);
+    applied.end_sesno = 30;
+    for status in [BatchStatus::Failed, BatchStatus::Skipped] {
+        let mut other = batch(status, "no");
+        other.end_sesno = 30;
+        assert_eq!(replay(&job, Some(&other), false, false, true), None);
+    }
+    assert_eq!(replay(&job, None, false, false, true), None);
+    assert_eq!(replay(&job, None, true, false, true), Some(0));
+    job.model_start_sesno = Some(12);
+    applied.model_base_sesno = Some(25);
+    assert_eq!(replay(&job, Some(&applied), false, false, true), Some(0));
+    applied.model_base_sesno = Some(12);
+    assert_eq!(replay(&job, None, true, false, true), Some(12));
+    assert_eq!(replay(&job, Some(&applied), false, false, true), None);
+    job.model_start_sesno = None;
+    assert_eq!(replay(&job, None, true, false, true), None);
+    job.catalogue_stamps.insert(6001, 10);
+    assert_eq!(replay(&job, None, true, false, true), Some(30));
+    let retained = Some(&[11, 12, 25, 30][..]);
+    let floor = |recovery, requested| window_model_floor(recovery, requested, retained);
+    assert_eq!(floor(Some(11), Some(12)), Some(11));
+    assert_eq!(floor(Some(12), Some(11)), Some(11));
+    assert_eq!(floor(Some(0), Some(11)), Some(11));
+    assert_eq!(floor(Some(12), Some(0)), Some(12));
+    assert_eq!(floor(Some(0), None), Some(0));
+    assert_eq!(floor(None, Some(0)), None);
+}
+
+#[test]
+fn a_merged_request_does_not_turn_a_healthy_data_window_into_a_wipe() {
+    use crate::runtime_exec::manual_update::window_model_floor;
+    use aios_increment::discovery::merged_watermark_wipe_reason;
+    let chain = [15, 25, 30];
+    let recovery = Some(15);
+    let requested = Some(12);
+    assert_eq!(window_model_floor(recovery, requested, Some(&chain)), recovery);
+    assert_eq!(window_model_floor(recovery, requested, None), recovery);
+    assert_eq!(merged_watermark_wipe_reason(&chain, 25, recovery.map(i64::from), 30), None);
+    assert!(merged_watermark_wipe_reason(&chain, 25, requested.map(i64::from), 30).is_some());
+}
+
+#[test]
+fn full_replay_uses_all_target_roots_and_keeps_window_side_actions_exactly_once() {
+    use ModelWorkAction::{CascadeExpand, DeleteCleanup, PostRegenAabb, RegenRoot, Transform};
+    let item = |action, target: &str| ModelWorkItem {
+        dbnum: 7997,
+        db_type: "DESI".into(),
+        source_end_sesno: 30,
+        action,
+        target_refno: target.into(),
+        noun: "EQUI".into(),
+    };
+    let roots = vec![item(RegenRoot, "24381/1"), item(RegenRoot, "24381/2")];
+    let mut planned = roots.clone();
+    planned.push(item(DeleteCleanup, "24381/3"));
+    let window = vec![
+        item(DeleteCleanup, "24381/3"),
+        item(Transform, "24381/4"),
+        item(CascadeExpand, "24381/5"),
+        item(PostRegenAabb, "24381/4"),
+    ];
+    let (regen, side) = model_replay_work(planned, window.clone());
+    assert_eq!(regen, roots);
+    assert_eq!(side.len(), window.len());
+    assert!(window.iter().all(|item| side.contains(item)));
+    for unit in regen.iter().map(unit_task_from_regen_item) {
+        assert!(unit.transform.is_none() && unit.unit_publish.is_none());
+    }
 }

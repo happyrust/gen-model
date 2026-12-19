@@ -64,15 +64,47 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.1.18"),
-    (CompFilter::Backend, "后端", "0.1.66"),
-    (CompFilter::Stack, "stack 入口", "0.5.9"),
+    (CompFilter::DeployDash, "监控面板", "0.2.6"),
+    (CompFilter::Backend, "后端", "0.2.3"),
+    (CompFilter::Stack, "stack 入口", "0.5.12"),
     (CompFilter::Frontend, "前端", "0.2.14"),
-    (CompFilter::PlantUi, "plant-ui", "0.1.21"),
-    (CompFilter::RsServer, "rs-server", "0.2.0"),
+    (CompFilter::PlantUi, "plant-ui", "0.1.22"),
+    (CompFilter::RsServer, "rs-server", "0.2.2"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-18-deploy-dash-0.2.6",
+        date: "2026-12-18",
+        headline: "本机网页快速部署与监控面板使用向导",
+        tag: "deploy-dash 0.2.6",
+        sections: &[ChangelogSection {
+            comp: CompFilter::DeployDash,
+            comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+            version: "0.2.6 (Web 0.3.16)",
+            items: &[
+                "在部署电脑上打开监控网页，点「快速部署」配置工程、启动服务。默认支持本机和外网访问，必备数据就绪后自动进入监控部署面板。",
+                "在「使用向导」中查看在册房间数、选择设计库，按房间打开 Plant UI 三维模型。已有模型可直接查看，生成新模型前会提示确认库号。",
+                "展开「访问不了？检查数据库和服务端口」查看各项端口和状态，可直接进入对应设置与日志。",
+            ],
+        }],
+    },
+    ChangelogRelease {
+        id: "2026-12-16-deploy-dash-0.2.5",
+        date: "2026-12-16",
+        headline: "数据管理支持跨库迁移业务数据（#567）",
+        tag: "deploy-dash 0.2.5",
+        sections: &[ChangelogSection {
+            comp: CompFilter::DeployDash,
+            comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+            version: "0.2.5 (Web 0.3.15)",
+            items: &[
+                "在「数据管理 → 数据迁移」用库级只读账号连接源库，目标库沿用当前站点配置。比对两端的表结构和行数，自动排除 PE、属性、模型等 E3D 可重建数据和站点运行状态。",
+                "默认仅补齐缺失的记录，可逐表选择整条替换同 ID 记录。目标库独有的记录始终保留。",
+                "迁移前请备份目标库并暂停源库写入。在写模式下确认选表和策略，分批写入后可在「任务记录」查看结果。取消或失败时已提交的批次会保留。",
+            ],
+        }],
+    },
     ChangelogRelease {
         id: "2026-12-09-r26",
         date: "2026-12-09",
@@ -647,9 +679,10 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.1.66"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.9"));
-        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.21"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.2.3"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.12"));
+        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.22"));
+        assert_eq!(by_comp.get(&(CompFilter::RsServer as u8)), Some(&"0.2.2"));
     }
 
     #[test]

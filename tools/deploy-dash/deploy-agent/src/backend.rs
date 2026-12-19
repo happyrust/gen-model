@@ -143,6 +143,8 @@ pub enum BackendCommand {
     Up,
     Down { force: bool },
     StartService(SvcName),
+    /// 内部恢复任务。None 要求已有进程记录，Some 是本次系统启动时间及最晚启动时间。
+    RecoverService(SvcName, Option<(u64,u64)>),
     StopService { svc: SvcName, force: bool },
     RestartService(SvcName),
     /// 生成模型：只给点名的库（= `stack init <库号…> [-AllowDegradedRooms]`）。

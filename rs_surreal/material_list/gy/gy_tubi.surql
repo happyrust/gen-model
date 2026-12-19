@@ -9,7 +9,7 @@ DEFINE FUNCTION fn::gy_tubi($pes: array<record>) {
            ':'
         )?:[])[0]?:'' as code,
         'TUBI' as noun,
-        (world_trans.d.scale?:[])[2]?:0 as length
+        (world_trans_d.scale?:[])[2]?:0 as length
     from array::flatten($pes->tubi_relate?:[]);
 };
 

@@ -86,6 +86,7 @@
 - 在 `Get-StorageVersionKind` / `Show-StorageVersionAdvice` / `stack init` 前置检查中读取 `/api/v1/health` 的 `room_build.resident` 与 `initialization.room_bootstrap`：
   - 若处于 `loading`，归类为等待态并提示正在初始化房间模型。
   - 若处于 `blocked`，立即停止继续执行 `stack init` / 启动 `rs-server`，打印 `last_failure.reason` 并提示通过面板或 `POST /api/v1/rooms/rebuild` 重新初始化房间模型。
+- **2026-12-08 修订说明**：`storage_version:current` 在全新空库上已改在启动早期立即落库；若健康检查里显式返回已有不匹配版本号（`stored != null && !caught_up`），优先报数据库版本不兼容（已彻底移除 `storage_upgrade`，仅做版本兼容检验），`room-blocked` 仅在版本尚未确认错配时补充展示。
 
 ---
 

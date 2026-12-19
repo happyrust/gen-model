@@ -48,6 +48,57 @@ pub fn backend_path<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<String,
     Ok(format!("/api/v1/name-diff?{}", pairs.join("&")))
 }
 
+/// 独立白名单，避免旧版后端忽略筛选参数后误返回未筛选的名称明细。
+pub fn increment_path<'a>(get: impl Fn(&str) -> Option<&'a str>) -> Result<String, String> {
+    let dbnum = get("dbnum")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "请填写有效的 DB 号".to_owned())?;
+    let mut path = format!("/api/v1/increment-view?dbnum={dbnum}");
+    for key in [
+        "site", "since", "until", "by_name", "by_unit", "ignore_coordinate_roundoff", "a", "from", "b", "limit", "cursor",
+    ] {
+        if let Some(value) = get(key).map(str::trim).filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&{key}={}", encode_query_value(value)));
+        }
+    }
+    Ok(path)
+}
+
+pub fn mock_increment<'a>(version: &str, get: impl Fn(&str) -> Option<&'a str>) -> NameDiffView {
+    let db = get("dbnum")
+        .unwrap_or("8000")
+        .parse::<u32>()
+        .unwrap_or_default();
+    let by_name = get("by_name") == Some("true");
+    let by_unit = get("by_unit") == Some("true");
+    let refno = if by_unit { "8000/10" } else { "8000/11" };
+    let mut items = vec![serde_json::json!({
+        "category":"modified", "name":if by_unit {"/EQ-A"} else {"/BOX-A"},
+        "noun":if by_unit {"EQUI"} else {"BOX"}, "old_refno":refno,"new_refno":refno,
+        "reasons":[if by_unit {"成员 /BOX-A · XLEN 变化"} else {"XLEN 变化"}]
+    })];
+    if !by_name {
+        items.push(serde_json::json!({"category":"added","name":"/BRAN-S","noun":"BRAN","old_refno":null,"new_refno":"8000/81","reasons":["新增参考号"]}));
+        items.push(serde_json::json!({"category":"deleted","name":"/BRAN-S","noun":"BRAN","old_refno":"8000/31","new_refno":null,"reasons":["删除参考号"]}));
+    }
+    if db != 8000 || !matches!(get("site"), None | Some("/SITE-A" | "8000/1")) {
+        items.clear();
+    }
+    let pair = usize::from(items.len() == 3);
+    let mut report = serde_json::json!({
+        "dbnum":db,"by_name":by_name,"by_unit":by_unit,"a":787,"b":790,
+        "first_save":"2026-12-01T01:00:00Z","last_save":"2026-12-01T02:00:00Z",
+        "sites":[{"name":"/SITE-A","refno":"8000/1"}],"total":items.len(),"added":pair,"deleted":pair,
+        "modified":usize::from(!items.is_empty()),"hidden_renumbered":usize::from(by_name && !items.is_empty()),
+        "unassigned":0,"items":items,"next_cursor":null,"warnings":["模拟站点示例，保存时间固定"]
+    });
+    if by_name && get("ignore_coordinate_roundoff") == Some("true") {
+        report["hidden_coordinate_roundoff"] = 0.into();
+    }
+    ok(version, report)
+}
+
 /// 后端错误应答里的错误码（`{ error, message }` 的 `error`）；没有就是空串。
 pub fn backend_code(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
@@ -92,6 +143,41 @@ pub fn mock_view(agent_version: &str) -> NameDiffView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn increment_path_keeps_scope_and_does_not_forward_unknown_parameters() {
+        let args = [
+            ("dbnum", "8000"),
+            ("site", "8000/1"),
+            ("by_name", "true"),
+            ("by_unit", "false"),
+            ("a", "3"),
+            ("b", "7"),
+            ("extra", "x"),
+        ];
+        let get = |key: &str| args.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
+        assert_eq!(
+            increment_path(get).unwrap(),
+            "/api/v1/increment-view?dbnum=8000&site=8000%2F1&by_name=true&by_unit=false&a=3&b=7"
+        );
+        let by_member = mock_increment("test", get).report.unwrap();
+        let by_unit = mock_increment("test", |key| {
+            if key == "by_unit" { Some("true") } else { get(key) }
+        })
+        .report
+        .unwrap();
+        assert_eq!(by_member["total"], 1);
+        assert_eq!(by_unit["total"], 1);
+        assert_eq!(by_member["items"][0]["new_refno"], "8000/11");
+        assert_eq!(by_unit["items"][0]["new_refno"], "8000/10");
+        assert!(increment_path(|_| None).is_err());
+        let filtered = |key: &str| {
+            if key == "ignore_coordinate_roundoff" { Some("true") } else { get(key) }
+        };
+        assert!(increment_path(filtered).unwrap().contains("&ignore_coordinate_roundoff=true&"));
+        assert!(by_member.get("hidden_coordinate_roundoff").is_none());
+        assert_eq!(mock_increment("test", filtered).report.unwrap()["hidden_coordinate_roundoff"], 0);
+    }
 
     fn path(pairs: &[(&str, &str)]) -> Result<String, String> {
         backend_path(|key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v))

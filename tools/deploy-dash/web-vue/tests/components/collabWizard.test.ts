@@ -7,7 +7,7 @@ import { createPinia, setActivePinia } from 'pinia';
 import { defineComponent, h, nextTick, type Component } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TopHeader from '../../src/components/layout/TopHeader.vue';
-import { collabMemberKey } from '../../src/domain/collabPlan.js';
+import { collabMemberKey, validateCollabPlan } from '../../src/domain/collabPlan.js';
 import CollabOpModal from '../../src/modals/CollabOpModal.vue';
 import { useCollabStore } from '../../src/stores/collabStore';
 import { useUiStore } from '../../src/stores/uiStore';
@@ -50,14 +50,14 @@ function answer(s: Seen): unknown {
   const p = s.path;
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
   if (s.method === 'GET') {
-    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1'] };
-    if (p.startsWith('/v1/broker/status')) return { installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
+    if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'collab.management.v1', 'broker.v1'] : ['collab.v1', 'collab.management.v1', 'collab.activity.v1'] };
+    if (p.startsWith('/v1/broker/status')) return { write_guard: { protocol: 1, version: 'original' }, port: 1883, accounts: [{ group_id: 'scb', username: 'collab-scb' }], installed: true, running: grouped, port_owner: null, firewall: { command: FW } };
     if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
     if (p === pre + '/collab/status') {
       return { location: local ? 'site-a' : 'site-b', configured: grouped, active: grouped, intent: grouped ? 'active' : 'never', publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
     }
-    if (p === pre + '/collab/config') return grouped ? { config: { group_id: 'scb' } } : {};
-    if (p === pre + '/collab/group') return grouped ? { group: GROUP } : {};
+    if (p === pre + '/collab/config') return { backend_project_code: 'SCB', write_guard: { protocol: 1, project_code: 'SCB' }, config: grouped ? { group_id: 'scb', detect_interval_secs: 15, manifest_interval_secs: 60, backup_keep: 7, inbox_max_attempts: 5 } : null };
+    if (p === pre + '/collab/group') return { group: grouped ? GROUP : null };
     if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
     if (p.startsWith(pre + '/collab/inbox?')) return { items: [] };
     if (p.startsWith(pre + '/collab/activity?')) return { location: local ? 'site-a' : 'site-b', queued: 0, in_flight: null, published: [], landed: [] };
@@ -177,7 +177,7 @@ describe('旧单测分段 22、24 里的页签和向导', () => {
 
 // =====================================================================================================================
 describe('工程列表和组网教学向导', () => {
-  it('还没建组：四张指标卡、自己展开的教程、可组网的工程表、broker 主机和放行命令；刷新完「刷新」照旧灰着（L11）', async () => {
+  it('还没建组：四张指标卡、自己展开的教程、可组网的工程表、broker 主机和放行命令；刷新结束后可再次刷新', async () => {
     const { w, c, ui } = show(CollabView);
     ui.curView = 'collab';
     expect(w.find('[data-collab-slot]').text()).toBe('正在读取各台服务器上的同工程站点…');
@@ -191,19 +191,22 @@ describe('工程列表和组网教学向导', () => {
     expect(w.find('.ct-side .collab-fw textarea').element.textContent).toBe(FW);
     expect(w.find('#collab-summary').text()).toBe('按工程把各台服务器上的同工程站点编成一组，经一台中继互相收发模型库。');
     const tools = w.findAll('#collab-tools button');
-    expect(tools.map((b) => b.text() + ':' + (b.attributes('aria-disabled') || ''))).toEqual(['收起组网教程:', '刷新:true']);
+    expect(tools.map((b) => b.text() + ':' + (b.attributes('aria-disabled') || ''))).toEqual(['收起组网教程:', '刷新:']);
   });
-  it('刷新做完以后点灰着的「刷新」不起作用（带 aria-disabled 的按钮由委托拦掉，和旧页面一样，legacy-changes L11）', async () => {
+  it('刷新中禁用按钮，请求完成后立刻允许再次刷新', async () => {
     const { w, c, ui } = show(CollabView);
     ui.curView = 'collab';
-    await c.refreshFleet();
+    const refresh = w.find('[data-collab-act="refresh"]');
+    const pending = c.refreshFleet();
     await nextTick();
-    const refresh = btn(w, '刷新')!;
     expect(refresh.attributes('aria-disabled')).toBe('true');
+    await pending;
+    await nextTick();
+    expect(refresh.attributes('aria-disabled')).toBeUndefined();
     seen = [];
     await refresh.trigger('click');
     await flush();
-    expect(seen.length).toBe(0);
+    expect(seen.length).toBeGreaterThan(0);
   });
   it('教程：点「下一步」切到第 2 步，它给出一键开启向导；点「收起教程」就藏起来，工具栏改成「组网教程…」', async () => {
     const { w, c, ui } = show(CollabView);
@@ -213,7 +216,7 @@ describe('工程列表和组网教学向导', () => {
     await btn(w, '下一步：选成员与 Broker →')!.trigger('click');
     await nextTick();
     expect(w.find('.ct-guide-tab-on').attributes('data-step')).toBe('1');
-    const go = btn(w, '立即为工程 SCB 开启组网向导 →')!;
+    const go = btn(w, '为 SCB 组网')!;
     expect(go.attributes('data-collab-act') + '|' + go.attributes('data-collab-project')).toBe('guide-start-wizard|scb');
     await btn(w, '收起教程')!.trigger('click');
     await nextTick();
@@ -224,7 +227,7 @@ describe('工程列表和组网教学向导', () => {
 
 // =====================================================================================================================
 describe('组网向导', () => {
-  it('新建第 1 步：成员表、自动选上的中继；页脚先写「未选」，勾了成员才换成中继名（和旧页面一样）', async () => {
+  it('新建第 1 步：成员表、自动选上的中继；页脚始终与中继单选框一致', async () => {
     const { w, c, ui } = show(CollabView);
     ui.curView = 'collab';
     await c.refreshFleet();
@@ -237,13 +240,13 @@ describe('组网向导', () => {
     const radio = w.find('[data-collab-field="broker"]');
     expect([radio.attributes('value'), radio.attributes('checked') !== undefined, radio.element.closest('label')!.classList.contains('ct-radio-row-on')].join()).toBe(LOCAL + ',true,true');
     expect(c.s.draft.brokerOrigin).toBe(LOCAL);
-    expect(w.find('[data-collab-picked-badge]').text() + '|' + w.find('[data-collab-picked-foot] b').text()).toBe('已勾 0 个成员|未选');
+    expect(w.find('[data-collab-picked-badge]').text() + '|' + w.find('[data-collab-picked-foot] b').text()).toBe('已勾 0 个成员|甲');
     expect(w.find('[data-collab-field="group-id"]').attributes('value') + '|' + w.find('[data-collab-field="port"]').attributes('value')).toBe('scb|1883');
     expect(w.find('.collab-fw textarea').element.textContent).toBe(FW);
-    // 改组标识也会重画，但只修补「撞了」的提示，页脚还是画出来时的「未选」
+    // 修改组标识不影响中继选择。
     await w.find('[data-collab-field="group-id"]').trigger('input');
     await nextTick();
-    expect(w.find('[data-collab-picked-foot] b').text()).toBe('未选');
+    expect(w.find('[data-collab-picked-foot] b').text()).toBe('甲');
     await check(w, '[data-collab-field="pick"][data-member="' + KEY_A + '"]');
     expect(w.find('[data-collab-picked-badge] .st-pill').classes().join(' ') + '|' + w.find('[data-collab-picked-badge]').text() + '|' + w.find('[data-collab-picked-foot] b').text()).toBe('st-pill warn|已勾 1 个成员|甲');
     await check(w, '[data-collab-field="pick"][data-member="' + KEY_B + '"]');
@@ -316,7 +319,74 @@ describe('组网向导', () => {
     expect(btn(w, '下发并激活')!.attributes('aria-disabled')).toBe(undefined);
     expect(w.text().includes(c.s.draft._plan.secrets.broker_password)).toBe(false);
   });
-  it('库号读取出错时的「再读一次」点了没有反应（按钮和外层都没有 data-member，和旧页面一样，legacy-changes L12）', async () => {
+  it('自有库只能由一个站点写入，另一站可只收不发，非法代号不画重叠的节点', async () => {
+    const { w, c } = show(CollabView);
+    await c.refreshFleet();
+    await c.onAct('open-wizard', { project: 'scb' });
+    await nextTick();
+    for (const key of [KEY_A, KEY_B]) await check(w, '[data-collab-field="pick"][data-member="' + key + '"]');
+    await btn(w, '下一步：分库与地址')!.trigger('click');
+    await flush();
+    const target = (key: string) => '[data-collab-dbs="' + key + '"] [data-collab-db="7997"]';
+    await check(w, target(KEY_A));
+    await w.find('.ct-step-tip summary').trigger('click');
+    expect(c.s.stage).toBe('assign');
+    expect(c.s.draft.members[0].location_dbs).toEqual([7997]);
+    expect(w.find('[data-collab-dbs="' + KEY_B + '"]').text()).toContain('只收不发');
+    expect(btn(w, '下一步：预检')!.attributes('aria-disabled')).toBeUndefined();
+    await check(w, target(KEY_B));
+    expect(validateCollabPlan(c.planFromDraft()).errors).toContainEqual(expect.objectContaining({ code: 'dbnums_overlap', dbnums: [7997] }));
+    expect(w.findAll('[data-collab-member-badge]').map(b => b.text())).toEqual(['需修正', '需修正']);
+    expect(btn(w, '下一步：预检')!.attributes('aria-disabled')).toBe('true');
+    const loc = w.findAll('[data-collab-field="location"]');
+    await loc[1].setValue((loc[0].element as HTMLInputElement).value.toLowerCase());
+    expect(w.find('[data-collab-assign-topo]').text()).toContain('不同的代号');
+    await loc[1].setValue('broker');
+    expect(w.findAll('[data-collab-assign-topo] .ct-node')).toHaveLength(2);
+    expect(w.find('[data-collab-assign-topo] [data-collab-act]').exists()).toBe(false);
+  });
+  it('切换中继时主机摘要和命令同步，非法端口不能进入下一步', async () => {
+    const { c, w } = show(CollabView);
+    override = x => {
+      if (x.who !== OTHER) return;
+      if (x.path === '/v1/info') return { name: '乙', caps: ['collab.v1', 'collab.management.v1', 'broker.v1'] };
+      if (x.path.startsWith('/v1/broker/status')) return { installed: true, firewall: { command: '另一台主机的命令' } };
+    };
+    await c.refreshFleet();
+    await c.onAct('open-wizard', { project: 'scb' });
+    await nextTick();
+    for (const key of [KEY_A, KEY_B]) await check(w, '[data-collab-field="pick"][data-member="' + key + '"]');
+    await w.findAll('[data-collab-field="broker"]')[1].setValue(true);
+    expect(w.find('[data-collab-picked-foot] b').text()).toBe('二号机');
+    expect(w.find('.collab-fw textarea').element.textContent).toBe('另一台主机的命令');
+    await w.find('[data-collab-field="port"]').setValue('21883');
+    expect(w.find('.collab-fw').exists()).toBe(false);
+    expect(c.firewallText()).toBe('');
+    for (const bad of ['0', '65536', '1.5', '']) {
+      await w.find('[data-collab-field="port"]').setValue(bad);
+      await btn(w, '下一步：分库与地址')!.trigger('click');
+      expect(c.s.stage).toBe('members');
+      expect(w.find('[data-collab-broker-msg]').text()).toContain('65535');
+    }
+  });
+  it('数字格式的库清单能勾选，遗漏的原有自有库默认保留并可主动取消', async () => {
+    grouped = true;
+    const { w, c } = show(CollabView);
+    override = x => x.path.endsWith('/dbnums') ? { dbnums: [1112, 1112, 4321] } : undefined;
+    await c.refreshFleet();
+    await c.onAct('open-edit', { project: 'scb' });
+    await flush();
+    const box = w.find('[data-collab-dbs="' + KEY_A + '"]');
+    expect(box.findAll('[data-collab-db]')).toHaveLength(3);
+    expect(box.text()).toContain('7997 清单未返回');
+    const original = box.find<HTMLInputElement>('[data-collab-db="7997"]');
+    expect(original.element.checked).toBe(true);
+    await box.find('[data-collab-db="4321"]').setValue(true);
+    expect(c.planFromDraft().members[0].location_dbs).toContain(7997);
+    await original.setValue(false);
+    expect(c.planFromDraft().members[0].location_dbs).toEqual([4321]);
+  });
+  it('库号读取出错后，只重读失败站点并恢复勾选框', async () => {
     const { w, c } = show(CollabView);
     override = (s) => { if (s.path.endsWith('/dbnums') && s.who === OTHER) throw Object.assign(new Error('读不到设计库'), { status: 500 }); return undefined; };
     await c.refreshFleet();
@@ -329,9 +399,13 @@ describe('组网向导', () => {
     const boxB = w.find('[data-collab-dbs="' + KEY_B + '"]');
     expect(boxB.text()).toBe('读不到设计库 再读一次');
     const reads = seen.filter((x) => x.path.endsWith('/dbnums')).length;
+    override = () => undefined;
     await boxB.find('[data-collab-act="reload-dbs"]').trigger('click');
+    expect(boxB.text()).toContain('正在读取设计库');
     await flush();
-    expect(seen.filter((x) => x.path.endsWith('/dbnums')).length).toBe(reads);
+    expect(seen.filter((x) => x.path.endsWith('/dbnums')).length).toBe(reads + 1);
+    expect(seen.filter(x => x.path.endsWith('/dbnums')).at(-1)?.who).toBe(OTHER);
+    expect(boxB.findAll('[data-collab-db]')).toHaveLength(2);
   });
   it('加成员：组里已有的站点勾着、锁着，写「已在这组里」；组标识只读，中继用组里的；没有新站点可勾时下一步拦下', async () => {
     grouped = true;
@@ -373,7 +447,7 @@ describe('操作弹窗', () => {
     expect(['dissolve', 'remove', 'rotate'].map((k) => document.getElementById('collab-op-' + k)!.classList.contains('hidden')).join()).toBe('false,true,true');
     expect([...document.querySelectorAll('#collab-dissolve-steps li')].map((li) => li.textContent)).toEqual([
       '2 个成员依次：停止中继 → 删除协同配置 → 删除组定义',
-      'broker 甲：删除账号 collab-scb（broker 本身继续跑，其他组不受影响）',
+      '核对 甲 的账号归属，最后删除 collab-scb。仅剩此账号时中继将停止。',
       '保留：各站的台账和压缩包，再加入时接着用'
     ]);
     expect([okBtn().textContent, okBtn().className, okBtn().disabled, okBtn().getAttribute('aria-disabled')].join()).toBe('解散组,danger-solid,true,true');

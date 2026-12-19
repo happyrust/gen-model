@@ -841,7 +841,14 @@ impl RuleCheckStore {
             return Ok(BTreeMap::new());
         }
         let db = self.conn().await?;
-        let mut fps: Vec<String> = findings.iter().map(|f| f.fingerprint.clone()).collect();
+        let mut fps: Vec<String> = findings
+            .iter()
+            .filter(|f| f.kind == "violation")
+            .map(|f| f.fingerprint.clone())
+            .collect();
+        if fps.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         fps.sort();
         fps.dedup();
         let sql = format!("SELECT {WAIVER_PROJECTION} FROM rule_check_waivers WHERE fingerprint IN $fps;");
@@ -920,6 +927,9 @@ mod tests {
 
     fn sample_finding(measured_mm: f64, witness_x: f32) -> CheckRunFinding {
         CheckRunFinding {
+            evidence: None,
+            exact_surface_mm: None, highlight_color: None, copy_named: false, margin_mm: None,
+            kind: "violation".into(), effective_requirement: String::new(), reason: None,
             run_id: "rc-w1".to_string(),
             seq: 0,
             engine: "spatial".to_string(),

@@ -26,6 +26,9 @@ use crate::audit::{self, AuditEntry, AuditLog};
 use crate::backend::{AgentBackend, BackendCommand, BackendEvent, BackendFactory, EventSink, EventStream, SiteSeed};
 use crate::config::{AgentConfig, site_paths};
 use crate::http::{self, ReadError, Request, Response};
+#[path = "increment_verifications.rs"]
+mod increment_verifications;
+mod boot_recovery;
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
 use crate::state::{self, Extras, Snap};
@@ -36,7 +39,7 @@ use crate::upgrade_http::{self as upgrade, UpgradeHub, UpgradeRoute};
 use crate::upgrade_key::{self, SignHeaders};
 use crate::upgrade_store as store;
 use crate::watchdog::{self, Watchdog};
-use crate::{AGENT_VERSION, e3d_list, fsx, project_meta, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
+use crate::{AGENT_VERSION, config_apply, e3d_list, fsx, project_meta, room_list, sites, stackcfg, svc_upgrade, sys, timefmt};
 
 const MAX_CONNECTIONS: usize = 128;
 const NOTICE_RING: usize = 200;
@@ -243,16 +246,20 @@ pub(crate) struct Site {
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
     jobs: Mutex<JobTable>,
-    submit: tokio::sync::Mutex<()>,
+    pub(crate) submit: tokio::sync::Mutex<()>,
+    pending_ports: Mutex<Option<[u16; 4]>>,
     stack_tail: Mutex<FileTail>,
     /// 服务守护（规范 045）：泵每拿到一份快照问它一次，这个站点的执行任务（[`watchdog_exec`]）照它说的交任务。
     watchdog: Mutex<Watchdog>,
     /// 存 `watchdog.json` 一次一个：执行任务和开关、恢复的接口都会存，后存的那份不能被先存的盖掉。
     watchdog_save: tokio::sync::Mutex<()>,
+    watchdog_error: Mutex<Option<String>>,
+    verification_mock: Mutex<increment_verifications::Mock>,
     /// 模拟站点的协同状态（规范 046）。真站点的协同走后端，不用这份。
     pub(crate) collab_mock: Mutex<crate::collab::MockState>,
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
+    pub(crate) migrations: crate::db_migration::Sessions,
     /// 模拟站点的元数据规则库状态，第一次用到时建。
     pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
     /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
@@ -279,11 +286,15 @@ impl Site {
             notices: Mutex::new(Ring::new(NOTICE_RING)),
             jobs: Mutex::new(table),
             submit: tokio::sync::Mutex::new(()),
+            pending_ports: Mutex::new(None),
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
             watchdog: Mutex::new(watchdog),
             watchdog_save: tokio::sync::Mutex::new(()),
+            watchdog_error: Mutex::new(None),
+            verification_mock: Mutex::new(Default::default()),
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
+            migrations: Default::default(),
             meta_rules_mock: Mutex::new(None),
             rule_pack_mock: Mutex::new(None),
             root,
@@ -355,6 +366,32 @@ impl Site {
         lock(&self.jobs).update_init_report(id, report, persist_now);
     }
 
+    pub(crate) async fn accept_migration(&self, req: &Request, session: &str, plan: &str, report: proto::DbMigrationReport) -> Result<proto::JobInfo, Response> {
+        let _submit = self.submit.lock().await;
+        let mut jobs = lock(&self.jobs);
+        if let Some(id) = jobs.active_id() {
+            return Err(busy(id));
+        }
+        self.migrations.consume(req, session, plan)?;
+        let id = jobs.create_local(NewJob {
+            kind: JobKindName::DbMigration,
+            args: JobArgs::default(),
+            label: format!("数据迁移（{} 张表）", report.tables.len()),
+            by: audit::clean_client(req.header(proto::HEADER_CLIENT)),
+            from: req.peer.ip().to_string(),
+            confirm: true,
+            note: String::new(),
+            chain: Vec::new(),
+        });
+        jobs.set_cancellable(id, true);
+        jobs.update_migration(id, report, true);
+        Ok(jobs.get(id).expect("刚创建的迁移任务").clone())
+    }
+
+    pub(crate) fn update_migration(&self, id: u64, report: proto::DbMigrationReport, persist: bool) {
+        lock(&self.jobs).update_migration(id, report, persist);
+    }
+
     pub(crate) fn finish_init_job(&self, id: u64, exit_code: i32, message: String, report: proto::InitReport, cancelled: bool) {
         lock(&self.jobs).finish_local_init(id, exit_code, message, report, cancelled);
     }
@@ -376,12 +413,12 @@ impl Site {
                 st.project
                     .as_ref()
                     .and_then(|p| {
-                        let dir = p.dir.trim();
-                        if !dir.is_empty() {
-                            Some(dir.to_string())
+                        let name = p.name.trim();
+                        if !name.is_empty() {
+                            Some(name.to_string())
                         } else {
-                            let name = p.name.trim();
-                            (!name.is_empty()).then(|| name.to_string())
+                            let dir = p.dir.trim();
+                            (!dir.is_empty()).then(|| dir.to_string())
                         }
                     })
                     .or_else(|| {
@@ -433,6 +470,7 @@ struct OtherSite {
 }
 
 pub(crate) struct Shared {
+    boot: boot_recovery::Runtime,
     pub(crate) cfg: AgentConfig,
     addr: Mutex<SocketAddr>,
     instance: String,
@@ -480,7 +518,7 @@ impl Shared {
     }
 
     /// 安装根以外、文件夹还在的站点。
-    fn other_sites(&self) -> Vec<Arc<Site>> {
+    pub(crate) fn other_sites(&self) -> Vec<Arc<Site>> {
         read(&self.others).iter().filter_map(|o| o.site.clone()).collect()
     }
 
@@ -596,12 +634,45 @@ impl Shared {
         }
     }
 
+    /// 迁移由后台执行，审计沿用受理任务时保存的客户端和来源，不保留带授权头的请求。
+    pub(crate) fn finish_migration(&self, site: &Site, id: u64, exit: Option<i32>, message: String) {
+        let entry = {
+            let mut jobs = lock(&site.jobs);
+            let Some(job) = jobs.get(id).filter(|j| j.state.is_active() && j.kind == JobKindName::DbMigration) else { return };
+            let entry = AuditEntry {
+                t: timefmt::now_iso(),
+                from_ip: job.from.clone(),
+                client: job.by.clone(),
+                site: site.name.clone(),
+                action: "db.migration.finish".into(),
+                args: serde_json::json!({ "exit_code": exit }),
+                job_id: Some(id),
+                confirm: Some(job.confirm),
+                result: match exit {
+                    None => "cancelled",
+                    Some(0) => "succeeded",
+                    Some(proto::EXIT_PARTIAL) => "partial",
+                    Some(_) => "failed",
+                }.into(),
+            };
+            match exit {
+                Some(code) => jobs.finish_local(id, code, message, None),
+                None => jobs.finish_cancelled(id, message, None),
+            }
+            entry
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            self.agent_log(LogLevel::Error, format!("审计写不进去（{}）：{e}", self.audit.path().display()));
+        }
+        self.publish(site);
+    }
+
     /// 不是哪个请求做的事（服务守护，规范 045）进审计：来源 `local`、客户端「守护」，站点照它登记的名字，别的和 `audit` 一样。
     pub(crate) fn audit_local(&self, site: &Site, action: &str, args: serde_json::Value, job_id: Option<u64>, result: &str) {
         let entry = AuditEntry {
             t: timefmt::now_iso(),
             from_ip: crate::watchdog::FROM.to_string(),
-            client: crate::watchdog::BY.to_string(),
+            client: if action.starts_with("boot.") { "开机恢复" } else {crate::watchdog::BY}.to_string(),
             site: site.name.clone(),
             action: action.to_string(),
             args,
@@ -765,7 +836,8 @@ impl Shared {
 
     /// 一份新快照之后问一次守护（规范 045）：要做的事交给这个站点的执行任务（[`watchdog_exec`]），这里不等锁、不碰盘。
     fn ask_watchdog(&self, site: &Site, todo: &tokio_mpsc::UnboundedSender<WatchdogTodo>) {
-        let Some(sample) = sample_of(site) else { return };
+        let Some(mut sample) = sample_of(site) else { return };
+        self.boot.filter(site,&mut sample);
         let actions = lock(&site.watchdog).observe(&sample, &watchdog_now());
         for a in actions {
             let _ = todo.send(WatchdogTodo::Act(a));
@@ -969,7 +1041,9 @@ pub(crate) async fn start_agent_with_guard(
         .unwrap_or_default();
     let (site_watchdog, watchdog_note) = open_watchdog(&config, &config.root);
     let default_site = Arc::new(Site::new(config.root.clone(), None, backend, table, config.log_ring_lines, site_watchdog));
+    *lock(&default_site.watchdog_error) = watchdog_note.clone();
     let shared = Arc::new(Shared {
+        boot: boot_recovery::Runtime::new(&config),
         addr: Mutex::new(addr),
         instance,
         started_at: timefmt::now_iso(),
@@ -1104,8 +1178,9 @@ pub(crate) async fn start_agent_with_guard(
         Err(e) => shared.agent_log(LogLevel::Error, format!("协同 broker 恢复任务异常：{e}")),
     }
     let broker_task = tokio::spawn(broker_retry_loop(shared.clone(), shutdown_rx.clone()));
+    let recovery = tokio::spawn(boot_recovery::run(shared.clone(), shutdown_rx.clone()));
     let accept = tokio::spawn(accept_loop(shared.clone(), listener, listen_ctrl_rx, shutdown_rx));
-    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task] })
+    Ok(AgentHandle { addr, shared, shutdown_tx, tasks: vec![pump, accept, broker_task, recovery] })
 }
 
 /// `desired = running` 但进程不在时，每 60 秒再拉一次。同一种失败只记一次日志，免得刷屏。
@@ -1196,6 +1271,7 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
     backend.start(sink);
     let (site_watchdog, watchdog_note) = open_watchdog(&sh.cfg, &root);
     let site = Arc::new(Site::new(root, Some(name.to_string()), backend, table, sh.cfg.log_ring_lines, site_watchdog));
+    *lock(&site.watchdog_error) = watchdog_note.clone();
     {
         let mut logs = lock(&site.logs);
         for l in restored {
@@ -1212,12 +1288,16 @@ fn open_site(sh: &Shared, factory: &BackendFactory, name: &str, root: PathBuf) -
 }
 
 /// 一个站点的守护：照 `agent.toml [watchdog]` 建，读回上次存在 `run\gui\watchdog.json` 的开关、暂停和最近的记录。
-/// 读不了回一句原因，调用方写进代理日志；守护照缺省起来。
+/// 配置异常时保持关闭，原文件交给管理员核对。
 fn open_watchdog(cfg: &AgentConfig, root: &Path) -> (Watchdog, Option<String>) {
     match watchdog::load(&site_paths::watchdog_json(root)) {
         Ok(Some(saved)) => (Watchdog::restore(cfg.watchdog.clone(), saved), None),
         Ok(None) => (Watchdog::new(cfg.watchdog.clone()), None),
-        Err(e) => (Watchdog::new(cfg.watchdog.clone()), Some(format!("服务守护：{e}。这次照缺省起来：开关照 agent.toml，没有暂停的服务"))),
+        Err(e) => {
+            let mut safe = cfg.watchdog.clone();
+            safe.enabled = false;
+            (Watchdog::new(safe), Some(format!("服务守护：{e}。暂不自动重启，请先修复守护记录")))
+        }
     }
 }
 
@@ -1253,6 +1333,9 @@ async fn pump(sh: Arc<Shared>, site: Arc<Site>, mut stream: EventStream, mut shu
             }
             _ = tick.tick() => {
                 ticks += 1;
+                if ticks % 10 == 0 && lock(&site.watchdog_error).is_some() {
+                    let _ = watchdog_tx.send(WatchdogTodo::Settle);
+                }
                 let s = sh.clone();
                 let st = site.clone();
                 let do_gc = ticks % 3600 == 0;
@@ -1345,19 +1428,27 @@ async fn watchdog_restart(sh: &Arc<Shared>, site: &Arc<Site>, svc: SvcName, pid:
             return skip(format!("{e}，当作有 stack 命令在跑"));
         }
     }
+    let _dispatch = sh.boot.submit.lock().await;
+    if boot_recovery::automatic_busy(sh) {return skip("另一自动任务或升级进行中".into())}
     let _submitting = site.submit.lock().await;
     if let Some(id) = site.active_job_id() {
         return skip(format!("任务 #{id} 在跑，等它结束"));
     }
-    let still_gone = sample_of(site).is_some_and(|s| s.services.iter().any(|v| v.svc == svc && v.gone()));
+    let still_gone = site.fresh_stack().is_some() && sample_of(site).is_some_and(|mut s| {
+        sh.boot.filter(site, &mut s);
+        s.services.iter().any(|v| v.svc == svc && v.gone())
+    });
     if !lock(&site.watchdog).confirm(svc, still_gone) {
         return;
     }
     let jr = JobRequest { kind: JobKindName::Start, args: JobArgs { service: Some(svc), ..Default::default() }, confirm: false, note: why.clone() };
-    let (label, chain) = match plan(&jr) {
+    let (label, mut chain) = match plan(&jr) {
         Ok(p) => p,
         Err(e) => return skip(e),
     };
+    if cfg!(windows) && !site.mock {
+        chain = vec![BackendCommand::RecoverService(svc, None)];
+    }
     let new = NewJob { kind: jr.kind, args: jr.args, label: label.clone(), by: watchdog::BY.into(), from: watchdog::FROM.into(), confirm: false, note: why.clone(), chain };
     let s = site.clone();
     let created = tokio::task::spawn_blocking(move || {
@@ -1419,7 +1510,7 @@ fn job_outcome(info: &proto::JobInfo) -> (bool, String) {
 }
 
 /// 守护要存盘的东西（开关、暂停、最近的记录）变了就写 `run\gui\watchdog.json`（规范 045 Q7）。
-/// 写不进去记一行代理日志，下次再变时连同这次的一起写。
+/// 写入失败保留脏标记。下次事件或定时检查时重试。
 async fn save_watchdog(sh: &Shared, site: &Site) {
     let _one = site.watchdog_save.lock().await;
     let saved = {
@@ -1430,12 +1521,24 @@ async fn save_watchdog(sh: &Shared, site: &Site) {
         w.saved()
     };
     let path = site_paths::watchdog_json(&site.root);
-    let err = match tokio::task::spawn_blocking(move || watchdog::store(&path, &saved)).await {
-        Ok(Ok(())) => return,
+    let err = match tokio::task::spawn_blocking(move || {
+        watchdog::load(&path)?;
+        watchdog::store(&path, &saved)
+    }).await {
+        Ok(Ok(())) => {
+            *lock(&site.watchdog_error) = None;
+            return;
+        }
         Ok(Err(e)) => e,
         Err(e) => format!("存盘时出了异常：{e}"),
     };
-    sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+    lock(&site.watchdog).retry_save();
+    let mut error = lock(&site.watchdog_error);
+    if error.as_ref() != Some(&err) {
+        sh.agent_log(LogLevel::Error, format!("{}服务守护：{err}", site.tag()));
+        site.notify(NoticeKind::Warning, "守护记录未保存".into(), "将自动重试，请检查目录权限和磁盘空间".into());
+    }
+    *error = Some(err);
 }
 
 /// `GET /v1/watchdog`：快照里那一节，外加最近 20 次自动重启（新的在前）。
@@ -1444,36 +1547,64 @@ fn h_watchdog(site: &Site) -> Response {
     json(200, &view.response(AGENT_VERSION))
 }
 
-/// `PUT /v1/watchdog`：开关。关了再开，暂停都清掉（规范 Q5）。存完盘、记了审计 `watchdog.set`、重发了快照才回，回的和 `GET` 一样。
-async fn h_watchdog_set(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
-    let body = match parse_body::<proto::WatchdogSetRequest>(req) {
-        Ok(b) => b,
-        Err(r) => return r,
+// 同一保存锁下，写盘成功后才提交内存和审计。阻塞 I/O 不占用事件泵线程。
+async fn change_watchdog(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, change: WatchdogChange) -> Response {
+    let (action, args) = match change {
+        WatchdogChange::Set(on) => ("watchdog.set", serde_json::json!({"enabled":on})),
+        WatchdogChange::Resume(svc) => ("watchdog.resume", serde_json::json!({"service":svc})),
     };
-    lock(&site.watchdog).set_enabled(body.enabled);
-    sh.audit(req, "watchdog.set", serde_json::json!({ "enabled": body.enabled }), None, None, "ok");
-    sh.agent_log(LogLevel::Info, format!("{}服务守护{}", site.tag(), if body.enabled { "打开了" } else { "关掉了" }));
-    save_watchdog(sh, site).await;
-    sh.publish(site);
+    let _one = site.watchdog_save.lock().await;
+    let target = site.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let path = site_paths::watchdog_json(&target.root);
+        let mut current = lock(&target.watchdog);
+        watchdog::load(&path)?;
+        let mut next = current.clone();
+        match change {
+            WatchdogChange::Set(on) => next.set_enabled(on),
+            WatchdogChange::Resume(svc) if !next.resume(svc) => return Ok(false),
+            _ => {}
+        }
+        watchdog::store(&path, &next.saved())?;
+        next.take_dirty();
+        *current = next;
+        Ok::<_, String>(true)
+    }).await.unwrap_or_else(|e| Err(e.to_string()));
+    match result {
+        Err(e) => {
+            *lock(&site.watchdog_error) = Some(e.clone());
+            sh.audit(req, action, args, None, None, "failed");
+            sh.agent_log(LogLevel::Error, format!("{}守护设置未保存：{e}",site.tag()));
+            return err(500, "watchdog_save_failed", "守护设置未保存，已保留原设置。请检查文件、目录权限和磁盘空间");
+        }
+        Ok(changed) => {
+            sh.audit(req, action, args, None, None, if changed {"ok"} else {"not_paused"});
+            if changed {
+                *lock(&site.watchdog_error) = None;
+                sh.agent_log(LogLevel::Info, format!("{}服务守护设置已保存：{action}", site.tag()));
+                sh.publish(site);
+            }
+        }
+    }
     h_watchdog(site)
 }
 
-/// `POST /v1/watchdog/resume`：恢复一个暂停了的服务，窗口里的次数从头数（规范 Q5）。服务名不认识回 400；
-/// 没暂停回 200、什么都不改，审计结果记 `not_paused`。
-async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Site, req: &Request) -> Response {
-    let svc = match parse_body::<proto::WatchdogResumeRequest>(req) {
-        Ok(b) if b.service.index().is_some() => b.service,
-        Ok(_) => return err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
-        Err(r) => return r,
-    };
-    let resumed = lock(&site.watchdog).resume(svc);
-    sh.audit(req, "watchdog.resume", serde_json::json!({ "service": svc }), None, None, if resumed { "ok" } else { "not_paused" });
-    if resumed {
-        sh.agent_log(LogLevel::Info, format!("{}服务守护：恢复了{}的自动重启", site.tag(), svc.title()));
-        save_watchdog(sh, site).await;
-        sh.publish(site);
+#[derive(Clone, Copy)]
+enum WatchdogChange { Set(bool), Resume(SvcName) }
+
+async fn h_watchdog_set(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    match parse_body::<proto::WatchdogSetRequest>(req) {
+        Ok(b) => change_watchdog(sh, site, req, WatchdogChange::Set(b.enabled)).await,
+        Err(r) => r,
     }
-    h_watchdog(site)
+}
+
+async fn h_watchdog_resume(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    match parse_body::<proto::WatchdogResumeRequest>(req) {
+        Ok(b) if b.service.index().is_some() => change_watchdog(sh, site, req, WatchdogChange::Resume(b.service)).await,
+        Ok(_) => err(400, code::BAD_REQUEST, "service 只认 database、backend、rs_server、frontend"),
+        Err(r) => r,
+    }
 }
 
 async fn accept_loop(
@@ -1655,11 +1786,32 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         return Some(allow);
     }
     Some(match segs {
+        ["v1", "increment-verifications", "settings"] => "GET, PUT",
+        ["v1", "increment-verifications"] | ["v1", "increment-verifications", _]
+        | ["v1", "increment-verifications", _, "report" | "samples"] => "GET",
+        ["v1", "increment-verifications", _, "retry"] => "POST",
         [] | ["index.html"] | ["dashboard"] => "GET",
         ["v1", "auth", "login"] | ["v1", "auth", "logout"] => "POST",
         ["v1", "auth", "me"] => "GET",
         ["v1", "auth", "password"] => "PUT",
-        ["v1", "ping"] | ["v1", "info"] | ["v1", "status"] | ["v1", "logs"] | ["v1", "logs", _] | ["v1", "notices"] | ["v1", "dbnums"] | ["v1", "db-hex"] | ["v1", "rooms"] | ["v1", "project"] | ["v1", "project", "elements"] | ["v1", "name-diff"] | ["v1", "config"] | ["v1", "fs", "probe"] | ["v1", "e3d", "projects"] | ["v1", "e3d", "mdbs"] | ["v1", "services", "versions"] => "GET",
+        ["v1", "ping"]
+        | ["v1", "info"]
+        | ["v1", "status"]
+        | ["v1", "logs"]
+        | ["v1", "logs", _]
+        | ["v1", "notices"]
+        | ["v1", "dbnums"]
+        | ["v1", "db-hex"]
+        | ["v1", "rooms"]
+        | ["v1", "project"]
+        | ["v1", "project", "elements"]
+        | ["v1", "name-diff"]
+        | ["v1", "increment-view"]
+        | ["v1", "config"]
+        | ["v1", "fs", "probe"]
+        | ["v1", "e3d", "projects"]
+        | ["v1", "e3d", "mdbs"]
+        | ["v1", "services", "versions"] => "GET",
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
@@ -1676,8 +1828,9 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         | ["v1", "debug", "fixture"] => "POST",
         ["v1", "services", "upload"] => "PUT",
         ["v1", "config", "project"] | ["v1", "config", "services"] | ["v1", "config", "rooms"] => "PUT",
-        ["v1", "config", "rooms", "preview"] => "POST",
+        ["v1", "config", "apply"] | ["v1", "config", "rooms", "preview"] => "POST",
         // 服务守护（规范 045）
+        ["v1", "boot-start"] => "GET",
         ["v1", "watchdog"] => "GET, PUT",
         ["v1", "watchdog", "resume"] => "POST",
         // 自动升级（设计第 4 节）
@@ -1751,6 +1904,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("POST", ["v1", "jobs", id, "skip"]) => h_job_skip(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
+        ("GET", ["v1", "boot-start"]) => boot_recovery::status(sh, site, &req).await,
         ("GET", ["v1", "watchdog"]) => h_watchdog(site),
         ("PUT", ["v1", "watchdog"]) => h_watchdog_set(sh, site, &req).await,
         ("POST", ["v1", "watchdog", "resume"]) => h_watchdog_resume(sh, site, &req).await,
@@ -1759,7 +1913,11 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "project"]) => h_project(site).await,
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
-        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req).await,
+        ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req, false).await,
+        ("GET", ["v1", "increment-view"]) => h_name_diff(site, &req, true).await,
+        ("GET" | "POST" | "PUT", ["v1", "increment-verifications", tail @ ..]) => {
+            increment_verifications::handle(sh, site, &req, tail).await
+        }
         ("GET", ["v1", "config"]) => h_config(sh, site).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
@@ -1771,6 +1929,12 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("PUT", ["v1", "config", "services"]) => h_config_services(sh, site, &req).await,
         ("PUT", ["v1", "config", "rooms"]) => h_config_rooms(sh, site, &req).await,
         ("POST", ["v1", "config", "rooms", "preview"]) => h_config_rooms_preview(sh, site, &req).await,
+        ("GET", ["v1", "rooms", "audit"]) => h_rooms_audit(site).await,
+        ("PUT", ["v1", "rooms", "audit"]) => h_rooms_audit_set(sh, site, &req).await,
+        ("POST", ["v1", "rooms", "audit", "run"]) => h_rooms_audit_run(sh, site, &req).await,
+        ("GET" | "POST", ["v1", "rooms", "audit", "runs", tail @ ..]) =>
+            audit_run_route(sh,site,&req,tail).await,
+        ("POST", ["v1", "config", "apply"]) => h_config_apply(sh, site, &req).await,
         ("GET", ["v1", "services", "versions"]) => h_services_versions(sh).await,
         ("PUT", ["v1", "services", "upload"]) => h_services_upload(sh, &mut req).await,
         ("POST", ["v1", "services", "compare-path"]) => h_services_compare_path(sh, &req).await,
@@ -2018,10 +2182,19 @@ fn pending_claims(sh: &Shared, me: Option<&Site>, with_creating: bool) -> Vec<si
         if me.is_some_and(|me| std::ptr::eq(me, site.as_ref())) {
             continue;
         }
-        let table = lock(&site.jobs);
-        let saving = table.active_info().filter(|job| job.kind == JobKindName::Configure).and_then(|job| job.args.project.as_ref());
-        if let Some(p) = saving {
-            out.push(sites::SiteClaim { name: p.name.trim().to_string(), is_default: site.is_default(), code: p.code.trim().to_string(), ports: [0; 4], protect_ports: Vec::new() });
+        let saving = {
+            let table = lock(&site.jobs);
+            table.active_info().filter(|job| job.kind == JobKindName::Configure).and_then(|job| job.args.project.clone())
+        };
+        let pending_ports = *lock(&site.pending_ports);
+        if saving.is_some() || pending_ports.is_some() {
+            out.push(sites::SiteClaim {
+                name: saving.as_ref().map(|p| p.name.trim().to_string()).unwrap_or_else(|| site.name.clone().unwrap_or_default()),
+                is_default: site.is_default(),
+                code: saving.as_ref().map(|p| p.code.trim().to_string()).unwrap_or_default(),
+                ports: pending_ports.unwrap_or([0; 4]),
+                protect_ports: Vec::new(),
+            });
         }
     }
     if with_creating && let Some(claim) = lock(&sh.creating).clone() {
@@ -2706,6 +2879,7 @@ fn token_even_when_open(path: &str) -> bool {
     matches!(
         segs.as_slice(),
         ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
+            | ["v1", "boot-start"] | ["v1","sites",_,"boot-start"]
             | ["v1", "db-hex"]
             | ["v1", "project", "elements"]
             | ["v1", "sites", _, "db-hex"]
@@ -2954,11 +3128,14 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "db_hex",
         // 有这一项 = 代理有 `GET /v1/name-diff`（名称口径，gen-model ADR-098）；后端给不给得出看答复里的 `state`。
         "name_diff",
+        "increment_view",
+        "increment_verifications",
         // 有这一项 = 代理有 `GET /v1/rule-check/overview`（只读规范校验目录与 rule_check.toml 状态）。
         proto::CAP_RULE_CHECK,
         "config",
         "config.project",
         "config.services",
+        proto::CAP_CONFIG_APPLY,
         "services.versions",
         "services.push",
         "fs.probe",
@@ -2971,6 +3148,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_COLLAB_ACTIVITY,
         // 同步记录（中继事件）：`GET /v1/collab/events`。每个站点都报，不进下面的 `default_only`。
         proto::CAP_COLLAB_EVENTS,
+        proto::CAP_COLLAB_MANAGEMENT,
         // 机器级 broker。只对默认站点报，带着别的站点来问时下面会拿掉。
         proto::CAP_BROKER,
         // 自动升级（设计 4.1）：有这一项 = 代理有 /v1/upgrade/* 的端点；开没开看 inventory 的 enabled。
@@ -2982,10 +3160,12 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         proto::CAP_DB,
         // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
         proto::CAP_DB_STORAGE_VERSION,
+        proto::CAP_DB_MIGRATION,
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if cfg!(windows) && !site.read_only { caps.push(crate::boot::CAP.into()); }
     if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
     }
@@ -3335,7 +3515,7 @@ fn h_job_cancel(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
         }
         CancelRequest::NotSupported => {
             sh.audit(req, "job.cancel", serde_json::json!({}), Some(id), None, "not_supported");
-            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务（仅升级类任务在等待后端空闲阶段、新建站点在拷程序的阶段、以及初始化剩余库阶段可取消；up 按设计本来就不许取消）")
+            err(501, code::NOT_SUPPORTED, "当前阶段不支持取消任务。升级等待、新建站点拷贝、初始化剩余库和数据迁移可在安全阶段取消。")
         }
     }
 }
@@ -3432,6 +3612,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => Vec::new(),
         // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
         JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
+        JobKindName::DbMigration => return Err("迁移要先比对，再走 POST /v1/db/migration/start".into()),
         JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、reinit_meta、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
@@ -4138,13 +4319,24 @@ async fn h_db_hex(site: &Site, req: &Request) -> Response {
 /// （gen-model ADR-098，网页「增量任务」页的「按名称」一档）。只读、进页才读：查询串校验后转给后端
 /// `GET /api/v1/name-diff`，应答原样放进 `report`，不缓存、不进状态轮询。参数不对回 400；其余 HTTP 一律 200，
 /// 读不到时看 `state` 与 `reason`（后端给了错误码的另带在 `code` 里）。
-async fn h_name_diff(site: &Site, req: &Request) -> Response {
+async fn h_name_diff(site: &Site, req: &Request, increment: bool) -> Response {
     use crate::name_diff;
-    let path = match name_diff::backend_path(|key| req.query(key)) {
+    let path = if increment {
+        name_diff::increment_path(|key| req.query(key))
+    } else {
+        name_diff::backend_path(|key| req.query(key))
+    };
+    let path = match path {
         Ok(path) => path,
         Err(why) => return err(400, code::BAD_REQUEST, why),
     };
     if site.mock {
+        if increment {
+            return json(
+                200,
+                &name_diff::mock_increment(AGENT_VERSION, |key| req.query(key)),
+            );
+        }
         return json(200, &name_diff::mock_view(AGENT_VERSION));
     }
     let unavailable = |state: &str, reason: String, code: String| name_diff::unavailable(AGENT_VERSION, state, reason, code);
@@ -4159,7 +4351,16 @@ async fn h_name_diff(site: &Site, req: &Request) -> Response {
         },
         Ok((404, body)) if project_meta::backend_message(&body).is_none() => json(
             200,
-            &unavailable(project_state::BACKEND_TOO_OLD, "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端".into(), String::new()),
+            &unavailable(
+                project_state::BACKEND_TOO_OLD,
+                if increment {
+                    "后端不支持增量筛选，请先升级模型服务"
+                } else {
+                    "这个版本的后端没有名称口径接口（/api/v1/name-diff），先升级后端"
+                }
+                .into(),
+                String::new(),
+            ),
         ),
         Ok((status, body)) => json(
             200,
@@ -4252,6 +4453,7 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
                     "rs_plat_url": u.rs_plat_url,
                     "rs_plat_ukey_updated": u.rs_plat_ukey.as_deref().is_some_and(|p| !p.is_empty()),
                     "rs_puhua_database_ip": u.rs_puhua_database_ip,
+                    "rs_puhua_database_port": u.rs_puhua_database_port,
                     "rs_puhua_database_user": u.rs_puhua_database_user,
                     "rs_puhua_database_password_updated": u.rs_puhua_database_password.as_deref().is_some_and(|p| !p.is_empty()),
                     "rs_mysql_ip": u.rs_mysql_ip,
@@ -4273,6 +4475,43 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
             err(400, code::BAD_REQUEST, msg)
         }
         Err(e) => err(500, code::INTERNAL, format!("保存端口配置失败：{e}")),
+    }
+}
+
+async fn push_rooms_rule_to_backend(backend_port: u16, checked: &stackcfg::CheckedRoomsRule) -> Result<(bool, String), (u16, &'static str, &'static str, String)> {
+    let mut payload = serde_json::Map::new();
+    if let Some(on) = checked.enabled {
+        payload.insert("enabled".into(), serde_json::Value::Bool(on));
+    }
+    if let Some(words) = &checked.key_words {
+        payload.insert("key_words".into(), serde_json::json!(words));
+    }
+    if let Some(noun) = &checked.room_noun {
+        payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
+    }
+    if let Some(depth) = checked.panel_depth {
+        payload.insert("panel_depth".into(), serde_json::json!(depth));
+    }
+    if let Some(extract) = &checked.extract_rule {
+        payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
+    }
+    if let Some(rule) = &checked.name_rule {
+        payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
+    }
+    let body_str = serde_json::Value::Object(payload).to_string();
+    match send_backend_json("PUT", backend_port, "/api/v1/rooms/rule", &body_str, Duration::from_secs(10)).await {
+        Ok((status, _)) if (200..300).contains(&status) => Ok((true, "房间规则已保存并热更新到后端；点击「重新初始化房间模型」按新规则重建".into())),
+        Ok((404, _)) => Ok((false, "房间规则已写入配置；当前后端版本较旧，不支持热更新，需重启后端后生效".into())),
+        Ok((status, body)) => {
+            let msg = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("后端拒绝了房间规则更新（HTTP {status}）"));
+            let out_status = if status == 400 { 400 } else { 409 };
+            let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+            Err((out_status, c, "backend_rejected", msg))
+        }
+        Err(e) => Err((502, code::INTERNAL, "backend_error", format!("通知运行中后端更新房间规则失败：{e}"))),
     }
 }
 
@@ -4317,48 +4556,14 @@ async fn h_config_rooms(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
         };
     } else {
         if backend_running {
-            let mut payload = serde_json::Map::new();
-            if let Some(on) = checked.enabled {
-                payload.insert("enabled".into(), serde_json::Value::Bool(on));
-            }
-            if let Some(words) = &checked.key_words {
-                payload.insert("key_words".into(), serde_json::json!(words));
-            }
-            if let Some(noun) = &checked.room_noun {
-                payload.insert("room_noun".into(), serde_json::Value::String(noun.clone()));
-            }
-            if let Some(depth) = checked.panel_depth {
-                payload.insert("panel_depth".into(), serde_json::json!(depth));
-            }
-            if let Some(extract) = &checked.extract_rule {
-                payload.insert("extract_rule".into(), serde_json::Value::String(extract.clone()));
-            }
-            if let Some(rule) = &checked.name_rule {
-                payload.insert("name_rule".into(), serde_json::Value::String(rule.clone()));
-            }
-            let body_str = serde_json::Value::Object(payload).to_string();
-            match send_backend_json("PUT", backend_port, "/api/v1/rooms/rule", &body_str, Duration::from_secs(10)).await {
-                Ok((status, _)) if (200..300).contains(&status) => {
-                    applied_live = true;
-                    note = "房间规则已保存并热更新到后端；点击「重新初始化房间模型」按新规则重建".into();
+            match push_rooms_rule_to_backend(backend_port, &checked).await {
+                Ok((live, msg)) => {
+                    applied_live = live;
+                    note = msg;
                 }
-                Ok((404, _)) => {
-                    applied_live = false;
-                    note = "房间规则已写入配置；当前后端版本较旧，不支持热更新，需重启后端后生效".into();
-                }
-                Ok((status, body)) => {
-                    let msg = serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
-                        .unwrap_or_else(|| format!("后端拒绝了房间规则更新（HTTP {status}）"));
-                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_rejected");
-                    let out_status = if status == 400 { 400 } else { 409 };
-                    let c = if status == 400 { code::BAD_REQUEST } else { code::REJECTED };
+                Err((out_status, c, audit_tag, msg)) => {
+                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, audit_tag);
                     return err(out_status, c, msg);
-                }
-                Err(e) => {
-                    sh.audit(req, "config.rooms", serde_json::Value::Null, None, None, "backend_error");
-                    return err(502, code::INTERNAL, format!("通知运行中后端更新房间规则失败：{e}"));
                 }
             }
         } else {
@@ -4403,6 +4608,477 @@ async fn h_config_rooms(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
             "applied_live": applied_live,
             "message": note,
         }),
+    )
+}
+
+fn collect_protect_ports(toml_path: &Path) -> Vec<u16> {
+    let mut protect = crate::config::stack_protect_ports(toml_path);
+    let def_path = toml_path.with_file_name("stack.default.toml");
+    if def_path.is_file() {
+        for p in crate::config::stack_protect_ports(&def_path) {
+            if !protect.contains(&p) {
+                protect.push(p);
+            }
+        }
+    }
+    protect
+}
+
+fn check_apply_site_constraints(
+    sh: &Shared,
+    site: &Site,
+    prepared: &config_apply::PreparedApply,
+) -> Result<(), sites::SiteError> {
+    if prepared.ports_changed {
+        check_site_change(sh, site, &SiteChange::Ports(prepared.effective_ports))?;
+    }
+    if let Some(ref proj) = prepared.merged_project {
+        check_site_change(sh, site, &SiteChange::Project { name: proj.name.clone(), code: proj.code.clone() })?;
+    }
+    Ok(())
+}
+
+/// `POST /v1/config/apply`：按变更影响面分析并热更新配置，仅重启受影响且正在运行的服务。
+async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    if site.read_only {
+        sh.audit(req, "config.apply", serde_json::Value::Null, None, None, "not_supported");
+        return err(501, code::NOT_SUPPORTED, "这套是只看的部署：代理不起停、不改配置、不生成模型");
+    }
+    let body: proto::ConfigApplyRequest = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let agent_port = sh.listen_addr().port();
+    let toml_path = site_paths::stack_toml(&site.root);
+
+    if body.dry_run {
+        let _changing = sh.sites_change.lock().await;
+        let stack = site.stack();
+        if !site.mock && stack.is_none() {
+            return err(409, code::SERVICES_RUNNING, "代理刚起，还没采到第一份服务状态：暂时不能应用配置");
+        }
+        let (s, me, tp, body_c, stack_c) = (sh.clone(), site.clone(), toml_path.clone(), body.clone(), stack.clone());
+        let planned = tokio::task::spawn_blocking(move || {
+            let summary_path = if me.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { tp.clone() };
+            let current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+            let protect = collect_protect_ports(&tp);
+            let has_toml = tp.is_file();
+            let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
+                .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+            check_apply_site_constraints(&s, &me, &prep).map_err(|e| {
+                let (st, c) = site_refusal(&e);
+                (st, c, change_refusal_message(&e))
+            })?;
+            config_apply::check_protect_ports(prep.effective_ports, &protect)
+                .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+            Ok::<_, (u16, &'static str, String)>(prep)
+        })
+        .await;
+        return match planned {
+            Ok(Ok(prep)) => json(200, &config_apply::dry_run_response(AGENT_VERSION, prep.plan)),
+            Ok(Err((st, c, msg))) => err(st, c, msg),
+            Err(e) => err(500, code::INTERNAL, format!("预检配置变更失败：{e}")),
+        };
+    }
+
+    let _changing = sh.sites_change.lock().await;
+    let _g = site.submit.lock().await;
+    if let Some(id) = site.active_job_id() {
+        sh.audit(req, "config.apply", serde_json::Value::Null, None, Some(body.confirm), "busy");
+        return busy(id);
+    }
+
+    let stack = site.stack();
+    if !site.mock && stack.is_none() {
+        sh.audit(req, "config.apply", serde_json::Value::Null, None, Some(body.confirm), "services_running");
+        return err(409, code::SERVICES_RUNNING, "代理刚起，还没采到第一份服务状态：暂时不能应用配置");
+    }
+    let (s, me, tp, body_c, stack_c) = (sh.clone(), site.clone(), toml_path.clone(), body.clone(), stack.clone());
+    let prepared = match tokio::task::spawn_blocking(move || {
+        let summary_path = if me.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { tp.clone() };
+        let current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+        let protect = collect_protect_ports(&tp);
+        let has_toml = tp.is_file();
+        let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
+            .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+        check_apply_site_constraints(&s, &me, &prep).map_err(|e| {
+            let (st, c) = site_refusal(&e);
+            (st, c, change_refusal_message(&e))
+        })?;
+        config_apply::check_protect_ports(prep.effective_ports, &protect)
+            .map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+        Ok::<_, (u16, &'static str, String)>(prep)
+    })
+    .await
+    {
+        Ok(Ok(prep)) => prep,
+        Ok(Err((st, c, msg))) => {
+            sh.audit(req, "config.apply", serde_json::Value::Null, None, Some(body.confirm), c);
+            return err(st, c, msg);
+        }
+        Err(e) => return err(500, code::INTERNAL, format!("规划配置变更失败：{e}")),
+    };
+
+    let note_str: String = body.note.chars().take(500).collect();
+    let changed_keys: Vec<String> = prepared.plan.changed_fields.iter().map(|f| f.key.clone()).collect();
+    let audit_args = serde_json::json!({
+        "changed_keys": changed_keys,
+        "restart_services": prepared.plan.restart_services,
+        "rooms_hot_update": prepared.plan.rooms_hot_update,
+        "force": body.force,
+        "note": note_str,
+    });
+
+    if prepared.plan.changed_fields.is_empty() {
+        sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "no_change");
+        return json(
+            200,
+            &proto::ConfigApplyResponse {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                ok: true,
+                mode: proto::ConfigApplyMode::NoChange,
+                dry_run: false,
+                message: prepared.plan.summary.clone(),
+                plan: prepared.plan,
+                rooms_applied_live: false,
+                job_id: None,
+                job: None,
+            },
+        );
+    }
+
+    if prepared.plan.needs_confirm && !body.confirm {
+        sh.audit(req, "config.apply", audit_args, None, Some(false), "confirm_required");
+        return err(
+            409,
+            code::CONFIRM_REQUIRED,
+            format!("{}，请确认后再应用", prepared.plan.summary),
+        );
+    }
+
+    if prepared.plan.restart_services.is_empty() {
+        let mut rooms_applied_live = false;
+        let mut message = prepared.plan.summary.clone();
+        if prepared.plan.rooms_hot_update {
+            if site.mock {
+                rooms_applied_live = true;
+                message = "房间规则已保存并同步到运行中的后端；点击「重新初始化房间模型」使其生效".into();
+            } else if let Some(ref checked_rooms) = prepared.checked_rooms {
+                let backend_port = stack
+                    .as_ref()
+                    .and_then(|st| st.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+                    .filter(|&p| p > 0)
+                    .unwrap_or(8022);
+                match push_rooms_rule_to_backend(backend_port, checked_rooms).await {
+                    Ok((live, msg)) => {
+                        rooms_applied_live = live;
+                        message = msg;
+                    }
+                    Err((out_status, c, audit_tag, msg)) => {
+                        sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), audit_tag);
+                        return err(out_status, c, msg);
+                    }
+                }
+            }
+        }
+
+        if site.mock {
+            if let Some(proj) = prepared.merged_project.clone() {
+                let new = NewJob {
+                    kind: JobKindName::Configure,
+                    args: JobArgs { project: Some(proj.clone()), ..Default::default() },
+                    label: "热更新设置（保存工程参数）".into(),
+                    by: Some(audit::clean_client(req.header(proto::HEADER_CLIENT))).filter(|c| !c.is_empty()).unwrap_or_else(|| "（没带 X-Client）".into()),
+                    from: req.peer.ip().to_string(),
+                    confirm: body.confirm,
+                    note: body.note.chars().take(500).collect(),
+                    chain: vec![BackendCommand::Configure(proj)],
+                };
+                let s = site.clone();
+                let (id, first) = match tokio::task::spawn_blocking(move || {
+                    let mut table = lock(&s.jobs);
+                    table.active_id().map(Err).unwrap_or_else(|| Ok(table.create(new)))
+                })
+                .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(b)) => {
+                        sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "busy");
+                        return busy(b);
+                    }
+                    Err(e) => return err(500, code::INTERNAL, format!("建任务异常：{e}")),
+                };
+                site.backend_send(first);
+                sh.audit(req, "config.apply", audit_args, Some(id), Some(body.confirm), "accepted");
+                sh.publish(site);
+                let info = lock(&site.jobs).get(id).cloned().unwrap_or_default();
+                return json(
+                    202,
+                    &proto::ConfigApplyResponse {
+                        schema: proto::SCHEMA,
+                        agent_version: AGENT_VERSION.into(),
+                        ok: true,
+                        mode: config_apply::apply_mode_for_plan(&prepared.plan),
+                        dry_run: false,
+                        plan: prepared.plan,
+                        rooms_applied_live,
+                        job_id: Some(id),
+                        job: Some(with_progress(info, stack.as_ref())),
+                        message,
+                    },
+                );
+            }
+            sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "ok");
+            site.backend_send(BackendCommand::RefreshNow);
+            return json(
+                200,
+                &proto::ConfigApplyResponse {
+                    schema: proto::SCHEMA,
+                    agent_version: AGENT_VERSION.into(),
+                    ok: true,
+                    mode: config_apply::apply_mode_for_plan(&prepared.plan),
+                    dry_run: false,
+                    plan: prepared.plan,
+                    rooms_applied_live,
+                    job_id: None,
+                    job: None,
+                    message,
+                },
+            );
+        }
+
+        let (root_c, tp_c, prep_c) = (site.root.clone(), toml_path.clone(), prepared.clone());
+        match tokio::task::spawn_blocking(move || config_apply::apply_config_files(&root_c, &tp_c, &prep_c, Some(agent_port))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "bad_request");
+                return err(400, code::BAD_REQUEST, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("写入配置失败：{e}")),
+        }
+        sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "ok");
+        site.backend_send(BackendCommand::RefreshNow);
+        return json(
+            200,
+            &proto::ConfigApplyResponse {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                ok: true,
+                mode: config_apply::apply_mode_for_plan(&prepared.plan),
+                dry_run: false,
+                plan: prepared.plan,
+                rooms_applied_live,
+                job_id: None,
+                job: None,
+                message,
+            },
+        );
+    }
+
+    if !site.can_stop_single {
+        sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "not_supported");
+        return err(501, code::NOT_SUPPORTED, "当前运行后端不支持单服务重启");
+    }
+
+    let restart_titles: Vec<&str> = prepared.plan.restart_services.iter().map(|s| s.title()).collect();
+    let label = format!("热更新设置（重启 {}）", restart_titles.join("、"));
+    let by = Some(audit::clean_client(req.header(proto::HEADER_CLIENT)))
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| "（没带 X-Client）".into());
+    let from = req.peer.ip().to_string();
+
+    if site.mock {
+        let mut chain = Vec::new();
+        if let Some(proj) = prepared.merged_project.clone() {
+            chain.push(BackendCommand::Configure(proj));
+        }
+        for &svc in &prepared.plan.restart_services {
+            chain.push(BackendCommand::RestartService(svc));
+        }
+        let first_svc = (prepared.plan.restart_services.len() == 1).then(|| prepared.plan.restart_services[0]);
+        let new = NewJob {
+            kind: JobKindName::Configure,
+            args: JobArgs { service: first_svc, force: Some(body.force), project: prepared.merged_project.clone(), ..Default::default() },
+            label: label.clone(),
+            by,
+            from,
+            confirm: body.confirm,
+            note: note_str,
+            chain,
+        };
+        let s = site.clone();
+        let (id, first) = match tokio::task::spawn_blocking(move || {
+            let mut table = lock(&s.jobs);
+            table.active_id().map(Err).unwrap_or_else(|| Ok(table.create(new)))
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(b)) => {
+                sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "busy");
+                return busy(b);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("建任务异常：{e}")),
+        };
+        site.backend_send(first);
+        sh.audit(req, "config.apply", audit_args.clone(), Some(id), Some(body.confirm), "accepted");
+        sh.agent_log(LogLevel::Info, format!("{}任务 {id}（{label}）收下：来自 {}", site.tag(), req.peer.ip()));
+        sh.publish(site);
+        let info = lock(&site.jobs).get(id).cloned().unwrap_or_default();
+        let rooms_applied_live = prepared.plan.rooms_hot_update;
+        return json(
+            202,
+            &proto::ConfigApplyResponse {
+                schema: proto::SCHEMA,
+                agent_version: AGENT_VERSION.into(),
+                ok: true,
+                mode: proto::ConfigApplyMode::SelectiveRestart,
+                dry_run: false,
+                message: prepared.plan.summary.clone(),
+                plan: prepared.plan,
+                rooms_applied_live,
+                job_id: Some(id),
+                job: Some(with_progress(info, stack.as_ref())),
+            },
+        );
+    }
+
+    let mut rooms_applied_live = false;
+    let mut rooms_live_msg: Option<String> = None;
+    if prepared.plan.rooms_hot_update {
+        if let Some(ref checked_rooms) = prepared.checked_rooms {
+            let backend_port = stack
+                .as_ref()
+                .and_then(|st| st.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+                .filter(|&p| p > 0)
+                .unwrap_or(8022);
+            match push_rooms_rule_to_backend(backend_port, checked_rooms).await {
+                Ok((live, msg)) => {
+                    rooms_applied_live = live;
+                    rooms_live_msg = Some(msg);
+                }
+                Err((out_status, c, audit_tag, msg)) => {
+                    sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), audit_tag);
+                    return err(out_status, c, msg);
+                }
+            }
+        }
+    }
+
+    let first_svc = (prepared.plan.restart_services.len() == 1).then(|| prepared.plan.restart_services[0]);
+    let new = NewJob {
+        kind: JobKindName::Configure,
+        args: JobArgs { service: first_svc, force: Some(body.force), project: prepared.merged_project.clone(), ..Default::default() },
+        label: label.clone(),
+        by,
+        from,
+        confirm: body.confirm,
+        note: note_str,
+        chain: Vec::new(),
+    };
+    let s = site.clone();
+    let job_id = match tokio::task::spawn_blocking(move || {
+        let mut table = lock(&s.jobs);
+        table.active_id().map(Err).unwrap_or_else(|| Ok(table.create_local(new)))
+    })
+    .await
+    {
+        Ok(Ok(id)) => id,
+        Ok(Err(b)) => {
+            sh.audit(req, "config.apply", audit_args, None, Some(body.confirm), "busy");
+            return busy(b);
+        }
+        Err(e) => return err(500, code::INTERNAL, format!("建任务异常：{e}")),
+    };
+
+    *lock(&site.pending_ports) = Some(prepared.effective_ports);
+
+    sh.audit(req, "config.apply", audit_args, Some(job_id), Some(body.confirm), "accepted");
+    sh.agent_log(LogLevel::Info, format!("{}任务 {job_id}（{label}）收下：来自 {}", site.tag(), req.peer.ip()));
+    sh.publish(site);
+    let info = lock(&site.jobs).get(job_id).cloned().unwrap_or_default();
+
+    let (sh_bg, site_bg, prep_bg, tp_bg) = (sh.clone(), site.clone(), prepared.clone(), toml_path);
+    let force_bg = body.force;
+    let done_msg = format!("配置已生效，仅重启：{}", restart_titles.join("、"));
+    tokio::spawn(async move {
+        struct PendingPortsGuard(Arc<Site>);
+        impl Drop for PendingPortsGuard {
+            fn drop(&mut self) {
+                *lock(&self.0.pending_ports) = None;
+            }
+        }
+        let _ports_guard = PendingPortsGuard(site_bg.clone());
+
+        let (sh_run, site_run, prep_run) = (sh_bg.clone(), site_bg.clone(), prep_bg.clone());
+        let res = tokio::task::spawn_blocking(move || {
+            let root = site_run.root.clone();
+            config_apply::execute_selective_restart(
+                &root,
+                &tp_bg,
+                &prep_run,
+                Some(agent_port),
+                force_bg,
+                |line| {
+                    sh_run.push_job_line(&site_run, line);
+                    sh_run.agent_log(LogLevel::guess(line), line);
+                },
+                |done, total, step| {
+                    lock(&site_run.jobs).set_progress(job_id, done, total, step.to_string());
+                    sh_run.publish(&site_run);
+                },
+            )
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let final_msg = match rooms_live_msg {
+                    Some(ref msg) => {
+                        sh_bg.push_job_line(&site_bg, msg);
+                        format!("{done_msg}；{msg}")
+                    }
+                    None => done_msg,
+                };
+                lock(&site_bg.jobs).finish_local(job_id, 0, final_msg, None);
+                sh_bg.audit_local(
+                    &site_bg,
+                    "config.apply",
+                    serde_json::json!({ "restart_services": prep_bg.plan.restart_services, "rooms_applied_live": rooms_applied_live }),
+                    Some(job_id),
+                    "ok",
+                );
+            }
+            Ok(Err(e)) => {
+                match e.downcast_ref::<svc_upgrade::BackendBusy>() {
+                    Some(b) => lock(&site_bg.jobs).finish_local_busy(job_id, b.reasons.clone(), format!("{e}")),
+                    None => lock(&site_bg.jobs).finish_local(job_id, 1, format!("{e}"), None),
+                }
+                sh_bg.audit_local(&site_bg, "config.apply", serde_json::json!({ "error": format!("{e}") }), Some(job_id), "failed");
+            }
+            Err(e) => {
+                lock(&site_bg.jobs).finish_local(job_id, 2, format!("热更新重启任务异常：{e}"), None);
+                sh_bg.audit_local(&site_bg, "config.apply", serde_json::json!({ "error": format!("{e}") }), Some(job_id), "failed");
+            }
+        }
+        site_bg.backend_send(BackendCommand::RefreshNow);
+        sh_bg.publish(&site_bg);
+    });
+
+    json(
+        202,
+        &proto::ConfigApplyResponse {
+            schema: proto::SCHEMA,
+            agent_version: AGENT_VERSION.into(),
+            ok: true,
+            mode: proto::ConfigApplyMode::SelectiveRestart,
+            dry_run: false,
+            message: prepared.plan.summary.clone(),
+            plan: prepared.plan,
+            rooms_applied_live,
+            job_id: Some(job_id),
+            job: Some(with_progress(info, stack.as_ref())),
+        },
     )
 }
 
@@ -4494,6 +5170,201 @@ async fn h_config_rooms_preview(_sh: &Arc<Shared>, site: &Arc<Site>, req: &Reque
             err(out_status, c, msg)
         }
         Err(e) => err(502, code::INTERNAL, format!("请求后端预览房间规则失败：{e}")),
+    }
+}
+
+fn backend_port_and_running(site: &Site) -> (u16, bool) {
+    let stack = site.stack();
+    let running = stack.as_ref().is_some_and(|s| s.backend_ok());
+    let port = stack
+        .as_ref()
+        .and_then(|s| s.services.iter().find(|svc| svc.svc == SvcName::Backend).map(|svc| svc.port))
+        .filter(|&p| p > 0)
+        .unwrap_or(8022);
+    (port, running)
+}
+
+/// 演示站点的复核账：两类问题各一条，计数与问题条数对得上。
+fn mock_rooms_audit() -> serde_json::Value {
+    serde_json::json!({
+        "enabled": true,
+        "state": "ok",
+        "generation": "mock|v1",
+        "queued": 0,
+        "skipped_batches": 0,
+        "last_error": null,
+        "problems": 2,
+        "dbnums": [{
+            "dbnum": 7997,
+            "roots": 12,
+            "audited_at_ms": 1_797_000_000_000u64,
+            "records": 482,
+            "pairs": 1310,
+            "counts": { "agree": 1308, "false_negative": 1, "false_positive": 0, "undecidable": 1, "strength_distorted": 0 },
+            "problems_total": 2,
+            "problems": [
+                { "element": "24383_1021", "name": "/1RX-PIPE-0012/B1/TUBI 3", "label": "/1RX-PIPE-0012 TUBI 3", "panel": "24381_1170", "room": "24381_1101", "room_num": "R101", "class": "false_negative",
+                  "production": null, "relation": "Intersecting", "panel_closed": true, "overlap_fraction": 0.042, "overlap_error": null },
+                { "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "panel": "24381_1188", "room": "24381_1102", "room_num": "R102", "class": "undecidable",
+                  "production": { "inside_count": 8, "relation": "Contained", "overlap_fraction": 1.0 }, "relation": "Undecidable(\"panel is not closed\")",
+                  "panel_closed": false, "overlap_fraction": null, "overlap_error": "panel is not a closed solid" }
+            ],
+            "failures_total": 0,
+            "failures": [],
+            "elements": 482,
+            "expected_roots": 14,
+            "classes": { "room_model_failed": 1, "element_model_missing": 1, "wrong": 1, "stale_edge": 1, "undecidable": 0, "no_room": 2, "correct": 476 },
+            "subs": { "false_negative": 1, "outside": 2 },
+            "element_problems_total": 6,
+            "element_problems": [
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_2210", "label": "/1RX-STRU-0007 SCTN 1", "class": "room_model_failed", "sub": null, "room_nums": ["R102"], "detail": "库里挂在坏面板 24381_1188 上（面板没几何，这条边受保护没重算）" },
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1030", "label": "/1RX-PIPE-0012 ELBO 2", "class": "element_model_missing", "sub": null, "room_nums": [], "detail": "e3d_baked_v2_xxx.mesh: 系统找不到指定的文件" },
+                { "root": "24383/1000", "unit_noun": "BRAN", "unit_name": "/1RX-PIPE-0012/B1", "element": "24383_1021", "name": "/1RX-PIPE-0012/B1/TUBI 3", "label": "/1RX-PIPE-0012 TUBI 3", "class": "wrong", "sub": "false_negative", "room_nums": [], "detail": "面板 24381_1170（房间 R101）" },
+                { "root": "24383/1200", "unit_noun": "EQUI", "unit_name": "/1RX-PUMP-01", "element": "24383_1201", "name": "/1RX-PUMP-01", "label": "/1RX-PUMP-01", "class": "stale_edge", "sub": null, "room_nums": ["R103"], "detail": "库里存的面板 24381_1170；按当前房间模型应为 24381_1190" },
+                { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1301", "label": "/1RX-HANG-07 ATTA 1", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" },
+                { "root": "24383/1300", "unit_noun": "HANG", "unit_name": "/1RX-HANG-07", "element": "24383_1302", "label": "/1RX-HANG-07 ATTA 2", "class": "no_room", "sub": "outside", "room_nums": [], "detail": "不在任何有号房间的面板内" }
+            ],
+            "stored_unchecked_roots": 0,
+            "units": [
+                { "root": "24383/1000", "noun": "BRAN", "name": "/1RX-PIPE-0012/B1", "elements": 40, "classes": { "room_model_failed": 1, "element_model_missing": 1, "wrong": 1, "correct": 37 }, "worst": "room_model_failed", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1200", "noun": "EQUI", "name": "/1RX-PUMP-01", "elements": 3, "classes": { "stale_edge": 1, "correct": 2 }, "worst": "stale_edge", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1300", "noun": "HANG", "name": "/1RX-HANG-07", "elements": 2, "classes": { "no_room": 2 }, "worst": "no_room", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null },
+                { "root": "24383/1400", "noun": "BRAN", "name": "/1RX-PIPE-0020/B1", "elements": 437, "classes": { "correct": 437 }, "worst": "correct", "stored_checked": true, "audited_at_ms": 1_797_000_000_000u64, "note": null }
+            ]
+        }],
+        "missing_panels": 3,
+        "missing_panel_ids": ["24381_1188", "24381_35033", "24381_35040"],
+        "unnumbered_room_panels": 5
+    })
+}
+
+/// `GET /v1/rooms/audit`：房间计算复核账，原样转后端 `GET /api/v1/rooms/audit`（不缓存，不进状态快照）。
+/// 答复里多一格 `reachable`：后端没在跑 / 太旧时 `false`，带 `reason`，网页据此提示。
+async fn h_rooms_audit(site: &Arc<Site>) -> Response {
+    // `configured` = 配置里写的（下次启动后端生效）；答复里的 `enabled` = 后端此刻生效的。两者不同就是要重启。
+    let configured = if site.mock {
+        true
+    } else {
+        let toml_path = site_paths::stack_toml(&site.root);
+        tokio::task::spawn_blocking(move || stackcfg::room_audit_configured(&toml_path)).await.unwrap_or(false)
+    };
+    let unreachable = |reason: &str| {
+        json(
+            200,
+            &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "reachable": false, "configured": configured, "reason": reason }),
+        )
+    };
+    let mut body = if site.mock {
+        mock_rooms_audit()
+    } else {
+        let (port, running) = backend_port_and_running(site);
+        if !running {
+            return unreachable("后端没有运行");
+        }
+        match send_backend_json("GET", port, "/api/v1/rooms/audit", "", Duration::from_secs(10)).await {
+            Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => v,
+                Err(e) => return err(502, code::INTERNAL, format!("后端返回的复核结果无法解析：{e}")),
+            },
+            Ok((404, _)) => return unreachable("当前后端版本较旧，没有房间计算复核，请先升级后端"),
+            Ok((status, _)) => return unreachable(&format!("后端读复核结果失败（HTTP {status}）")),
+            Err(e) => return unreachable(&format!("请求后端失败：{e}")),
+        }
+    };
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("schema".into(), serde_json::json!(proto::SCHEMA));
+        obj.insert("agent_version".into(), serde_json::json!(AGENT_VERSION));
+        obj.insert("reachable".into(), serde_json::json!(true));
+        obj.insert("configured".into(), serde_json::json!(configured));
+    }
+    json(200, &body)
+}
+
+#[derive(serde::Deserialize)]
+struct RoomsAuditSet {
+    enabled: bool,
+}
+
+/// `PUT /v1/rooms/audit` `{enabled}`：写房间计算复核开关（`[backend.config_set] room_audit` 与已生成的后端配置）。
+/// 不热切换：答复带 `restart_required`，后端重启后生效。
+async fn h_rooms_audit_set(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let body: RoomsAuditSet = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let detail = serde_json::json!({ "enabled": body.enabled });
+    if !site.mock {
+        let _g = site.submit.lock().await;
+        if let Some(id) = site.active_job_id() {
+            sh.audit(req, "rooms.audit_set", detail, None, None, "busy");
+            return busy(id);
+        }
+        let toml_path = site_paths::stack_toml(&site.root);
+        let on = body.enabled;
+        match tokio::task::spawn_blocking(move || stackcfg::update_room_audit_toml(&toml_path, on)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                sh.audit(req, "rooms.audit_set", detail, None, None, "bad_request");
+                return err(400, code::BAD_REQUEST, msg);
+            }
+            Err(e) => return err(500, code::INTERNAL, format!("保存复核开关失败：{e}")),
+        }
+    }
+    sh.audit(req, "rooms.audit_set", detail, None, None, "ok");
+    json(
+        200,
+        &serde_json::json!({
+            "schema": proto::SCHEMA,
+            "agent_version": AGENT_VERSION,
+            "configured": body.enabled,
+            "restart_required": true,
+            "note": if body.enabled { "房间计算复核已打开，重启后端后生效" } else { "房间计算复核已关闭，重启后端后生效" },
+        }),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct RoomsAuditRun {
+    #[serde(default)]
+    dbnum: Option<u32>,
+}
+
+/// `POST /v1/rooms/audit/run` `{dbnum?}`：手动复核已算完的房间归属，给 `dbnum` 复核一个库、不给复核全部库
+/// （`POST /api/v1/rooms/audit/run`，202；不受 `room_audit` 开关限制）。
+async fn h_rooms_audit_run(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let body: RoomsAuditRun = match parse_body(req) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let detail = serde_json::json!({ "dbnum": body.dbnum });
+    if site.mock {
+        sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
+        return json(202, &serde_json::json!({ "schema": proto::SCHEMA, "agent_version": AGENT_VERSION, "status": "accepted", "dbnum": body.dbnum, "dbnums": body.dbnum.map_or_else(|| vec![1112, 7999], |d| vec![d]), "roots": 12 }));
+    }
+    let (port, running) = backend_port_and_running(site);
+    if !running {
+        return err(409, code::BACKEND_DOWN, "后端未运行，无法复核");
+    }
+    let payload = serde_json::json!({ "dbnum": body.dbnum }).to_string();
+    // 返回 202 前后端会先枚举各库的持久化生成根。大库准备可能超过普通状态查询的 10 秒。
+    match send_backend_json("POST", port, "/api/v1/rooms/audit/run", &payload, Duration::from_secs(120)).await {
+        Ok((status, text)) if (200..300).contains(&status) => {
+            sh.audit(req, "rooms.audit_run", detail, None, None, "ok");
+            match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(v) => json(202, &v),
+                Err(e) => err(502, code::INTERNAL, format!("后端返回无法解析：{e}")),
+            }
+        }
+        Ok((404, _)) => err(409, code::REJECTED, "当前后端版本较旧，没有房间计算复核，请先升级后端"),
+        Ok((status, text)) => {
+            sh.audit(req, "rooms.audit_run", detail, None, None, "rejected");
+            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").or_else(|| v.get("error")).and_then(|x| x.as_str()).map(str::to_string))
+                .unwrap_or_else(|| format!("复核没有开始（HTTP {status}）"));
+            err(if status == 429 {429} else {409}, code::REJECTED, msg)
+        }
+        Err(e) => err(502, code::INTERNAL, format!("请求后端复核失败：{e}")),
     }
 }
 
@@ -5365,7 +6236,7 @@ mod create_site_tests {
         };
         assert_eq!(hide_config_text("plat_ukey 写错了".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("令牌是 ukey-secret-val".into(), &rs_given), hidden);
-        assert_eq!(hide_config_text("普华密码是 ph-secret-val".into(), &rs_given), hidden);
+        assert_eq!(hide_config_text("布置平台密码是 ph-secret-val".into(), &rs_given), hidden);
         assert_eq!(hide_config_text("MySQL 密码是 my-secret-val".into(), &rs_given), hidden);
     }
 
@@ -5550,6 +6421,44 @@ mod create_site_tests {
         assert_eq!(redact("已加载密码本，连接密码=secret".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
         assert_eq!(redact("UPDATE USER:1 SET PASS='x'".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
         assert_eq!(redact("v_password = root".to_string(), &keywords), "（这一行可能含账号信息，已隐去）");
+    }
+
+    #[test]
+    fn pending_ports_on_default_site_blocks_other_site_claim() {
+        let root = packaged_root("pending-ports");
+        std::fs::create_dir_all(root.join("sites/site-b")).unwrap();
+        std::fs::write(root.join("stack.toml"), PACKAGED_CONFIG).unwrap();
+        let reg = sites::Registry {
+            version: sites::REGISTRY_VERSION,
+            sites: vec![sites::SiteEntry { name: "site-b".into(), dir: "site-b".into(), created_at: String::new(), created_version: String::new() }],
+        };
+        sites::save_registry(&root, &reg).unwrap();
+        std::fs::write(
+            root.join("sites/site-b/stack.toml"),
+            "[project]\ne3d_root = \"\"\nname = \"site-b\"\ncode = 2002\ne3d_version = \"2.1\"\nmdb = \"ALL\"\n[database]\nport = 8109\n[backend]\nport = 8122\n[rs_server]\nport = 9198\n[frontend]\nport = 3200\n",
+        )
+        .unwrap();
+
+        let mut cfg = AgentConfig::new(&root);
+        cfg.listen = "127.0.0.1:0".parse().unwrap();
+        cfg.protect_token_file = false;
+        cfg.write_agent_log = false;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            let backend = crate::mock::MockBackend::new(crate::mock::MockOptions { start: proto::FixtureName::Stopped, ..Default::default() });
+            let agent = start_agent_with_factory(cfg, Box::new(backend), crate::mock::backend_factory()).await.unwrap();
+            *lock(&agent.shared.default_site.pending_ports) = Some([8009, 8022, 19098, 3100]);
+            let other = agent.shared.other_sites().into_iter().next().unwrap();
+            let res = check_site_change(&agent.shared, &other, &SiteChange::Ports([8109, 8122, 19098, 3200]));
+            assert!(matches!(res, Err(sites::SiteError::Ports(_))), "{res:?}");
+
+            *lock(&agent.shared.default_site.pending_ports) = None;
+            let res_after = check_site_change(&agent.shared, &other, &SiteChange::Ports([8109, 8122, 19098, 3200]));
+            assert!(res_after.is_ok(), "{res_after:?}");
+
+            agent.shutdown().await;
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6006,4 +6915,39 @@ pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body:
         }
     }
     Ok((status, String::from_utf8_lossy(&resp_body).into_owned()))
+}
+
+async fn audit_run_route(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, tail: &[&str]) -> Response {
+    let method = req.method.as_str();
+    let valid = matches!((method,tail), ("GET", [] | [_] | [_, "findings" | "repair-plan" | "diff"]) | ("POST", [_, "cancel" | "repair"]));
+    if !valid || tail.first().is_some_and(|id|id.len()>40 || !id.bytes().all(|b|b.is_ascii_digit())) {
+        return err(404, code::NOT_FOUND, "无效复核操作");
+    }
+    if site.mock {
+        return if tail.is_empty() {json(200,&serde_json::json!([]))} else {err(404,code::NOT_FOUND,"模拟站点没有持久报告")};
+    }
+    let (port,running)=backend_port_and_running(site);
+    if !running {return err(409,code::BACKEND_DOWN,"后端未运行");}
+    let mut path=format!("/api{}",req.path.trim_end_matches('/'));
+    if tail.last()==Some(&"findings"){
+        let offset=req.query("offset").and_then(|x|x.parse::<usize>().ok()).unwrap_or(0);
+        let limit=req.query("limit").and_then(|x|x.parse::<usize>().ok()).unwrap_or(100).clamp(1,500);
+        path.push_str(&format!("?offset={offset}&limit={limit}"));
+    }
+    let body=if tail.last()==Some(&"repair"){
+        let value:serde_json::Value=match parse_body(req){Ok(v)=>v,Err(e)=>return e};
+        value.to_string()
+    }else{String::new()};
+    match send_backend_json(method,port,&path,&body,Duration::from_secs(30)).await{
+        Ok((status,text))=>{
+            if method=="POST"{
+                sh.audit(req,"rooms.audit_run",serde_json::json!({"run_id":tail[0],"action":tail[1]}),None,None,if status<300{"ok"}else{"rejected"});
+            }
+            match serde_json::from_str::<serde_json::Value>(&text){
+                Ok(value)=>json(status,&value),
+                Err(_)=>err(502,code::INTERNAL,"报告响应无效"),
+            }
+        }
+        Err(e)=>err(502,code::INTERNAL,format!("复核请求失败：{e}")),
+    }
 }

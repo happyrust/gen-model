@@ -1,0 +1,21 @@
+/* 增量校核 */
+.rvm-verify{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.rvm-verify .card-head,.rvm-verify .card-head-left,.rvm-verify-tools,.rvm-verify-meta{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.rvm-verify-tools,.rvm-verify-meta{padding:10px 16px}
+.rvm-verify-tools label{display:flex;align-items:center;gap:8px;font-size:13px}
+.rvm-verify-tools input,.rvm-verify-tools select{height:30px;font-size:12px;max-width:180px}
+.rvm-verify-tools input[type=number]{width:100px}
+.rvm-verify-tools input:not([type]){width:128px}
+.rvm-verify-tools label input:not([type]){width:180px}
+.rvm-verify-notice{margin:4px 16px 12px;padding:9px 12px;border-radius:var(--radius);color:var(--warn-ink);background:var(--warn-bg);font-size:13px;overflow-wrap:anywhere}
+.rvm-verify-error{margin:0;color:var(--bad-ink);background:var(--bad-bg)}
+.rvm-verify-meta{background:var(--soft);color:var(--ink2);font-size:12px;gap:6px 18px;overflow-wrap:anywhere}
+.rvm-verify-batches td,.rvm-verify-batches th{white-space:nowrap;font-variant-numeric:tabular-nums}
+.rvm-verify .chip.ok{color:var(--ok-ink);background:var(--ok-bg)}
+.rvm-verify .chip.bad{color:var(--bad-ink);background:var(--bad-bg)}
+.rvm-verify .chip.warn{color:var(--warn-ink);background:var(--warn-bg)}
+.rvm-verify-detail td{min-width:106px;max-width:265px;white-space:normal;overflow-wrap:anywhere;padding-block:9px}
+.rvm-verify-detail td:nth-child(n+3):nth-child(-n+5){font:12px/1.55 var(--mono);white-space:pre-wrap}
+.rvm-verify .table-scroll{max-height:46vh}
+.rvm-verify .card-note{overflow-wrap:anywhere}
+@media(max-width:720px){.rvm-verify-tools,.rvm-verify-meta{padding:10px}.rvm-verify-tools input,.rvm-verify-tools select{min-width:90px;flex:1}.rvm-verify .table-scroll{max-height:55vh}}

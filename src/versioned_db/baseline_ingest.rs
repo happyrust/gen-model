@@ -35,10 +35,11 @@ use crate::versioned_db::baseline::{
 
 /// 队列、单写者与它们的纪律都在 [`persist_writer`] 里，模型 lane 用的是同一份。
 pub(crate) use crate::store_ops::persist_writer::{
-    Lane, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
+    Lane, LaneSender, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
-/// `sync_chunk_size` 没写时一块的元素数（与 legacy 同值：对绝大多数库等于整文件一块）。
-const DEFAULT_CHUNK_ELEMENTS: usize = 10_0000;
+/// `sync_chunk_size` 没写时一块的元素数。1 万与 10 万在 7997（17 万元素）上耗时持平，
+/// 峰值私有内存低约 170 MB：解析侧不再整块等写者（2026-12-11 rocksdb 实测）。
+const DEFAULT_CHUNK_ELEMENTS: usize = 10_000;
 
 /// 一个库文件的基线摄入回执。
 #[derive(Debug, Clone)]
@@ -294,7 +295,7 @@ pub(crate) async fn stream_frozen_into(
     db_option: &DbOption,
     project: &str,
     frozen: &FrozenSource,
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<StreamedBaseline> {
     stream_frozen_into_on(
@@ -314,7 +315,7 @@ pub(crate) async fn stream_frozen_into_on(
     db_option: &DbOption,
     project: &str,
     frozen: &FrozenSource,
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<StreamedBaseline> {
     anyhow::ensure!(
@@ -447,7 +448,7 @@ const LANE_GONE_POLL: std::time::Duration = std::time::Duration::from_millis(200
 /// 等解析线程收尾、交出它的结果；写入 lane 先没了（写者丢了接收端：库连接断了提前收工，或写者自己没了）
 async fn parsed_or_lane_gone<T>(
     mut parser: tokio::task::JoinHandle<anyhow::Result<T>>,
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
 ) -> anyhow::Result<T> {
     let mut poll = tokio::time::interval(LANE_GONE_POLL);
     let joined = loop {
@@ -476,7 +477,7 @@ fn dispatch_chunk(
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
     hierarchy: Option<&Mutex<Vec<crate::store_ops::tree_idx::Element>>>,
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
     progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
@@ -563,7 +564,7 @@ async fn persist_dependency_closure(
     file_name: &str,
     seeds: &BTreeSet<RefU64>,
     uda_keys: &UdaKeyMap,
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
     progress: Option<&IngestProgress>,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DependencySummary> {
@@ -593,12 +594,12 @@ async fn persist_dependency_closure(
         .sum();
     let segment = dependency_segment(&batches, progress);
     let _send_probe = crate::bench_probe::span("init.attr.dependency_send");
-    for (cata_dbnum, batch) in &batches.by_dbnum {
-        for (index, sql) in batch.transactions.iter().enumerate() {
+    for (cata_dbnum, batch) in batches.by_dbnum {
+        for (index, sql) in batch.transactions.into_iter().enumerate() {
             sender
                 .send_async(
                     WriteJob::new(
-                        sql.clone(),
+                        sql,
                         format!("cata dependency dbnum={dbnum} cata={cata_dbnum} tx#{index}"),
                     )
                     .in_segment(segment),
@@ -610,7 +611,7 @@ async fn persist_dependency_closure(
             .send_async(
                 WriteJob::new(
                     cata_dependency::render_dependency_state(
-                        *cata_dbnum,
+                        cata_dbnum,
                         batch.sesno,
                         batch.refnos.len(),
                     ),
@@ -985,7 +986,7 @@ mod tests {
     #[tokio::test]
     async fn the_stream_stops_waiting_for_the_parser_once_the_lane_is_gone() {
         use std::time::Duration;
-        let (sender, receiver) = flume::bounded::<WriteJob>(1);
+        let (sender, receiver) = LaneSender::channel(1);
         let (release, parked) = std::sync::mpsc::channel::<()>();
         let parser = tokio::task::spawn_blocking(move || {
             let _ = parked.recv();
@@ -1001,7 +1002,7 @@ mod tests {
         let error = waited.expect("lane 没了就不等解析线程").unwrap_err();
         assert!(format!("{error:#}").contains("写入 lane 已停收"), "{error:#}");
 
-        let (sender, _receiver) = flume::bounded::<WriteJob>(1);
+        let (sender, _receiver) = LaneSender::channel(1);
         let parser = tokio::task::spawn_blocking(|| Ok::<_, anyhow::Error>(7_u32));
         assert_eq!(parsed_or_lane_gone(parser, &sender).await.unwrap(), 7);
         let parser =
@@ -1093,7 +1094,7 @@ mod tests {
             .unwrap();
         assert!(require_no_event_on(&db).await.is_err());
         let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
-        let (sender, _receiver) = flume::unbounded();
+        let (sender, _receiver) = LaneSender::channel(1);
         let streamed = stream_frozen_into_on(
             &db,
             &DbOption::default(),
@@ -1113,7 +1114,7 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("baseline_ingest").use_db("uda").await.unwrap();
         let frozen = FrozenSource::synthetic("ams8000", 8000, "DESI", 42);
-        let (sender, _receiver) = flume::unbounded();
+        let (sender, _receiver) = LaneSender::channel(1);
 
         let Err(error) = stream_frozen_into_on(
             &db,

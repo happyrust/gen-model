@@ -1,0 +1,214 @@
+//! 数据批次收尾。兜底只能关闭写入标记，不能代替完整提交清理跨库交接。
+use super::{ManualUpdateStatus, status_after_link_lost_task_end};
+use crate::sul_db_link::is_link_lost;
+use aios_increment::task_end::{TaskEnd, TaskEndReceipt};
+
+/// ADR-073 D3：以再次开工时的持久标记为准，提交报错不等于事务一定未落库。
+pub(super) const RECOVERY_NOTE: &str = "下次开工若写入标记仍为 writing，将整库重新初始化";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TaskCompletion {
+    Committed,
+    MarkerOnly,
+    LinkLost,
+    Unconfirmed,
+}
+
+impl TaskCompletion {
+    pub(super) fn can_clear_handoff(self) -> bool {
+        self == Self::Committed
+    }
+
+    pub(super) fn can_read_verdict(self) -> bool {
+        self != Self::LinkLost
+    }
+}
+
+/// 主提交普通失败时只尝试一次不带水位的兜底。断链后本任务不再发起数据库操作。
+pub(super) async fn finish<Fut>(
+    end: TaskEnd,
+    status: &mut ManualUpdateStatus,
+    warnings: &mut Vec<String>,
+    mut commit: impl FnMut(TaskEnd, &'static str) -> Fut,
+) -> TaskCompletion
+where
+    Fut: std::future::Future<Output = anyhow::Result<TaskEndReceipt>>,
+{
+    let TaskEnd {
+        dbnum,
+        target_sesno,
+        model_base_sesno,
+        ..
+    } = end;
+    match commit(end, "收尾那一笔").await {
+        Ok(receipt) => {
+            if receipt.blocked_by_data {
+                warnings.push(format!(
+                    "模型水位被数据水位闸挡下（applied_sesno < {target_sesno}），这一版 model_sesno 未盖 dbnum={dbnum}"
+                ));
+            }
+            // ADR-092 D3：模型左端越过库上模型水位时拒绝盖模型水位。
+            if receipt.model_watermark_discontinuous {
+                *status = ManualUpdateStatus::Partial;
+                warnings.push(format!(
+                    "model_watermark_discontinuous：任务模型左端 {model_base_sesno:?} \
+                         越过库上 model_sesno={:?}，模型水位与落款未盖 dbnum={}",
+                    receipt.model_sesno, dbnum
+                ));
+            }
+            return TaskCompletion::Committed;
+        }
+        Err(error) if is_link_lost(&error) => {
+            *status = status_after_link_lost_task_end(*status);
+            warnings.push(format!(
+                "任务收尾断链，写入标记未确认 dbnum={dbnum}。{RECOVERY_NOTE}。{error:#}"
+            ));
+            return TaskCompletion::LinkLost;
+        }
+        Err(error) => {
+            *status = ManualUpdateStatus::Partial;
+            warnings.push(format!(
+                "任务收尾那一笔未落（模型水位随之未盖） dbnum={dbnum}: {error:#}"
+            ));
+        }
+    }
+
+    let marker_only = TaskEnd {
+        dbnum,
+        target_sesno,
+        data: None,
+        target_time: None,
+        model: None,
+        model_base_sesno: None,
+    };
+    match commit(marker_only, "写入标记兜底").await {
+        Ok(_) => TaskCompletion::MarkerOnly,
+        Err(error) => {
+            warnings.push(format!(
+                "写入标记未收口 dbnum={dbnum}。{RECOVERY_NOTE}。{error:#}"
+            ));
+            if is_link_lost(&error) {
+                TaskCompletion::LinkLost
+            } else {
+                TaskCompletion::Unconfirmed
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sul_db_link::{LinkHandle, LinkLost};
+
+    fn end() -> TaskEnd {
+        TaskEnd {
+            dbnum: 7935,
+            target_sesno: 9,
+            target_time: Some("time".into()),
+            data: None,
+            model: Some(Default::default()),
+            model_base_sesno: Some(5),
+        }
+    }
+
+    fn lost() -> anyhow::Error {
+        let (link, manual) = LinkHandle::manual(std::time::Duration::ZERO);
+        manual.down();
+        LinkLost::from_status(&link.current(), "task_end").into()
+    }
+
+    #[tokio::test]
+    async fn committed_receipt_never_retries_even_when_the_watermark_is_blocked() {
+        for discontinuous in [false, true] {
+            let mut calls = 0;
+            let mut status = ManualUpdateStatus::Success;
+            let mut warnings = Vec::new();
+            let outcome = finish(end(), &mut status, &mut warnings, |task, _| {
+                calls += 1;
+                async move {
+                    assert!(task.model.is_some());
+                    Ok(TaskEndReceipt {
+                        model_watermark_discontinuous: discontinuous,
+                        ..Default::default()
+                    })
+                }
+            })
+            .await;
+            assert_eq!(calls, 1);
+            assert_eq!(outcome, TaskCompletion::Committed);
+            assert!(outcome.can_clear_handoff() && outcome.can_read_verdict());
+            assert_eq!(
+                status,
+                if discontinuous {
+                    ManualUpdateStatus::Partial
+                } else {
+                    ManualUpdateStatus::Success
+                }
+            );
+            assert_eq!(warnings.len(), usize::from(discontinuous));
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_primary_preserves_failure_and_stops_all_follow_up_io() {
+        let mut calls = 0;
+        let mut status = ManualUpdateStatus::Failed;
+        let mut warnings = Vec::new();
+        let outcome = finish(end(), &mut status, &mut warnings, |_, _| {
+            calls += 1;
+            std::future::ready(Err(lost()))
+        })
+        .await;
+        assert_eq!(calls, 1);
+        assert_eq!(status, ManualUpdateStatus::Failed);
+        assert_eq!(outcome, TaskCompletion::LinkLost);
+        assert!(!outcome.can_clear_handoff() && !outcome.can_read_verdict());
+        assert!(warnings[0].contains("整库重新初始化"));
+    }
+
+    #[tokio::test]
+    async fn fallback_only_closes_the_marker_and_never_releases_handoff() {
+        for expected in [
+            TaskCompletion::MarkerOnly,
+            TaskCompletion::Unconfirmed,
+            TaskCompletion::LinkLost,
+        ] {
+            let mut calls = 0;
+            let mut status = ManualUpdateStatus::Success;
+            let mut warnings = Vec::new();
+            let actual = finish(end(), &mut status, &mut warnings, |task, _| {
+                calls += 1;
+                let attempt = calls;
+                async move {
+                    if attempt == 1 {
+                        anyhow::bail!("primary");
+                    }
+                    assert_eq!((task.dbnum, task.target_sesno), (7935, 9));
+                    assert!(task.model.is_none() && task.data.is_none());
+                    assert!(task.target_time.is_none() && task.model_base_sesno.is_none());
+                    match expected {
+                        TaskCompletion::MarkerOnly => Ok(TaskEndReceipt::default()),
+                        TaskCompletion::LinkLost => Err(lost()),
+                        _ => anyhow::bail!("fallback"),
+                    }
+                }
+            })
+            .await;
+            assert_eq!(calls, 2);
+            assert_eq!(actual, expected);
+            assert_eq!(status, ManualUpdateStatus::Partial);
+            assert!(!actual.can_clear_handoff());
+            assert_eq!(
+                actual.can_read_verdict(),
+                expected != TaskCompletion::LinkLost
+            );
+            assert!(warnings[0].contains("primary"));
+            if expected == TaskCompletion::MarkerOnly {
+                assert_eq!(warnings.len(), 1);
+            } else {
+                assert!(warnings[1].contains("仍为 writing，将整库重新初始化"));
+            }
+        }
+    }
+}

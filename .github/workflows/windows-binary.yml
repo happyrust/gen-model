@@ -71,7 +71,7 @@ jobs:
         run: >-
           cargo build --release --locked -p aios-server --bin aios-database
           --no-default-features
-          --features project_hd,http_api
+          --features project_hd,http_api,rvm_verify
 
       # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存。
       - name: Save cargo cache
@@ -90,6 +90,8 @@ jobs:
           $out = "dist/aios-database-windows-x64"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item target/release/aios-database.exe $out
+          New-Item -ItemType Directory -Force "$out/scripts/e3d" | Out-Null
+          Copy-Item scripts/e3d/run_ams_c_entrymacro.bat,scripts/e3d/launch_detached.ps1 "$out/scripts/e3d"
           @"
           commit=$env:GITHUB_SHA
           ref=$env:GITHUB_REF

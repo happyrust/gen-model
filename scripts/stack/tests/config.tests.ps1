@@ -153,6 +153,14 @@ protect_ports = [8009, 8022]
     Assert-ConfigError ($text.Replace('cors_origins = ["http://a.example.invalid:8080"]', 'cors_origins = ["a.example.invalid/path"]')) 'cors_origins 里每一项要写成' '跨域来源写得不对'
 }
 
+Test '数据库内存硬上限：[database] memory_limit_mb 缺省 2048，可改、0 = 不设，负数或非整数报错' {
+    Assert-Equal 2048 (Get-StackConfig (New-TestConfig $script:CfgBase)).Database.MemoryLimitMb '缺省 2048 MB'
+    Assert-Equal 3072 (Get-StackConfig (New-TestConfig (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = 3072"))).Database.MemoryLimitMb '可以改'
+    Assert-Equal 0 (Get-StackConfig (New-TestConfig (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = 0"))).Database.MemoryLimitMb '0 = 不设上限'
+    Assert-ConfigError (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = -1") '不能是负数' '负数'
+    Assert-ConfigError (Edit-Base 'port = 51009' "port = 51009`nmemory_limit_mb = `"2G`"") '要写整数' '写成字符串'
+}
+
 Test '数据库连接信息：[database] 可配 host / user / password' {
     $text = Edit-Base 'port = 51009' "host = `"10.0.0.12`"`nport = 51009`nuser = `"ops`"`npassword = `"p@ss123`""
     $cfg = Get-StackConfig (New-TestConfig $text)
@@ -170,7 +178,16 @@ Test '[project] dir 可选文件夹名：解析、同步到后端 project_name �
     Assert-Equal 'AMS_SUB' $cfg.Project.Dir '[project] dir'
     Assert-Equal 'AMS_SUB' $cfg.Project.FolderName '实际目录名取 dir'
     $keys = Get-BackendConfigKeys $cfg
-    Assert-Equal 'AMS_SUB' $keys['project_name'] '后端 project_name 取 FolderName'
+    Assert-Equal 'Sample' $keys['project_name'] '后端 project_name 优先取工程名'
+    Assert-Equal 'AMS_SUB' $keys['project_folder'] '后端单独接收目录名'
+    foreach ($replacement in @('dir = "  "', '')) {
+        $default = Get-StackConfig (New-TestConfig ($text.Replace('dir = "AMS_SUB"', $replacement)))
+        Assert-Equal 'Sample' $default.Project.FolderName '目录为空或缺失时使用工程名'
+    }
+    foreach ($replacement in @('name = "  "', '')) {
+        $fallback = Get-StackConfig (New-TestConfig ($text.Replace('name = "Sample"', $replacement)))
+        Assert-Equal 'AMS_SUB' (Get-BackendConfigKeys $fallback)['project_name'] '名称为空或缺失时回退到目录名'
+    }
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"sub/bad`"") '只能是一段文件夹名字' '[project] dir 含斜杠'
     Assert-ConfigError (Edit-Base 'name = "Sample"' "name = `"Sample`"`ndir = `"..`"") '只能是一段文件夹名字' '[project] dir 为 ..'
 }
@@ -184,7 +201,8 @@ port = 51098
 template_dir = "rs-server"
 plat_url = "  http://plat.example.invalid:8080/  "
 plat_ukey = "ukey-sample-token"
-puhua_database_ip = "10.0.0.10:3306"
+puhua_database_ip = "10.0.0.10"
+puhua_database_port = "3306"
 puhua_database_user = "phuser"
 puhua_database_password = "phpass-sample"
 mysql_ip = "10.0.0.11"
@@ -195,7 +213,8 @@ mysql_password = "mypass-sample"
     $cfg = Get-StackConfig (New-TestConfig $text)
     Assert-Equal 'http://plat.example.invalid:8080' $cfg.RsServer.PlatUrl 'plat_url 去首尾空白与末尾斜杠'
     Assert-Equal 'ukey-sample-token' $cfg.RsServer.PlatUkey 'plat_ukey 原样保留'
-    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp 'puhua_database_ip'
+    Assert-Equal '10.0.0.10' $cfg.RsServer.PuhuaDatabaseIp 'puhua_database_ip'
+    Assert-Equal '3306' $cfg.RsServer.PuhuaDatabasePort 'puhua_database_port'
     Assert-Equal 'phuser' $cfg.RsServer.PuhuaDatabaseUser 'puhua_database_user'
     Assert-Equal 'phpass-sample' $cfg.RsServer.PuhuaDatabasePassword 'puhua_database_password'
     Assert-Equal '10.0.0.11' $cfg.RsServer.MysqlIp 'mysql_ip'

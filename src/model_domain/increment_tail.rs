@@ -99,7 +99,7 @@ pub async fn finalize_attempt(
         token.as_deref(),
     )
     .await?;
-    crate::store_ops::dbnum_state::invalidate_mirrored_on(db, dbnum);
+    crate::store_ops::dbnum_state::watermark_committed_on(db, dbnum);
     Ok(())
 }
 
@@ -128,5 +128,7 @@ pub(crate) async fn finalize_baseline_on(
         confirmed_empty,
         token.as_deref(),
     )
-    .await
+    .await?;
+    crate::store_ops::dbnum_state::watermark_committed_on(db, dbnum);
+    Ok(())
 }

@@ -15,7 +15,7 @@ define function fn::gps_tubi($refnos: array<record>){
           } else if leave.refno.HSTU != NONE {
               (leave.refno.HSTU.refno.CATR.refno.PARA?:[])[1] ?: 0
           } else { 0 }, 3 ) as radius, // 外径
-      (world_trans.d.scale?:[])[2]?:0 as length
+      (world_trans_d.scale?:[])[2]?:0 as length
     from array::flatten($refnos->tubi_relate?:[]);
 };
 
@@ -29,4 +29,4 @@ define function fn::gps_tubi($refnos: array<record>){
 // } else { '' }  ) from $self)[0]  as code,
 // 'TUBI' as type,
 // math::fixed(if leave.refno.LSTU.refno.NAME != NONE { leave.refno.LSTU.refno.CATR.refno.PARA[1] } else if leave.refno.HSTU.refno.NAME != NONE { leave.refno.HSTU.refno.CATR.refno.PARA[1] } else { 0 },3 ) as radius, // 外径
-// world_trans.d.scale[2] as count from ->tubi_relate) from {};
+// world_trans_d.scale[2] as count from ->tubi_relate) from {};

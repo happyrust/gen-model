@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
@@ -167,6 +167,86 @@ pub(crate) fn disk_web_asset_path(
     })
 }
 
+pub(crate) const PLANT_UI_WASM_PATH: &str = "pkg/rs-plant_bg.wasm";
+
+/// 与内嵌 `rs-plant_bg.wasm` 同源构建的 brotli 预压缩副本（`build-wasm.ps1` 生成）。
+pub(crate) const PLANT_UI_WASM_BR: &[u8] =
+    include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant_bg.wasm.br");
+
+/// `Accept-Encoding` 是否接受 `br`：按逗号拆分，只看 q 参数，`q=0` 或解析不出的 q 视为不接受。
+pub(crate) fn accepts_brotli(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|item| {
+            let mut parts = item.split(';');
+            if !parts.next().unwrap_or("").trim().eq_ignore_ascii_case("br") {
+                return false;
+            }
+            parts.all(|param| match param.split_once('=') {
+                Some((key, q)) if key.trim().eq_ignore_ascii_case("q") => {
+                    q.trim().parse::<f32>().is_ok_and(|q| q > 0.0)
+                }
+                _ => true,
+            })
+        })
+}
+
+fn wasm_response(content_encoding: Option<&'static str>, body: impl Into<Body>) -> Response {
+    let mut response = web_response("application/wasm", body);
+    let headers = response.headers_mut();
+    headers.insert(header::VARY, HeaderValue::from_static("accept-encoding"));
+    if let Some(encoding) = content_encoding {
+        headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+    }
+    response
+}
+
+/// 磁盘副本优先：磁盘有 `.wasm` 时只配同目录且不早于它的 `.br`，绝不拿内嵌 br 去配磁盘 wasm，
+/// 否则两次构建的产物会错配。
+pub(crate) fn plant_ui_wasm_response(
+    disk_wasm: Option<&std::path::Path>,
+    accept_br: bool,
+) -> Response {
+    if let Some(wasm_path) = disk_wasm {
+        if let Ok(wasm_meta) = std::fs::metadata(wasm_path) {
+            if wasm_meta.is_file() {
+                if accept_br {
+                    let mut br_path = wasm_path.as_os_str().to_owned();
+                    br_path.push(".br");
+                    let br_path = std::path::PathBuf::from(br_path);
+                    let fresh = match (
+                        std::fs::metadata(&br_path).and_then(|meta| meta.modified()),
+                        wasm_meta.modified(),
+                    ) {
+                        // brotli 复制源 mtime 时只保留整秒，按秒比较避免把同次构建的 .br 误判为过期。
+                        (Ok(br_time), Ok(wasm_time)) => {
+                            let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                            secs(br_time) >= secs(wasm_time)
+                        }
+                        _ => false,
+                    };
+                    if fresh {
+                        if let Ok(bytes) = std::fs::read(&br_path) {
+                            return wasm_response(Some("br"), bytes);
+                        }
+                    }
+                }
+                if let Ok(bytes) = std::fs::read(wasm_path) {
+                    return wasm_response(None, bytes);
+                }
+            }
+        }
+    }
+    if accept_br {
+        return wasm_response(Some("br"), PLANT_UI_WASM_BR);
+    }
+    let embedded = embedded_web_asset(PLANT_UI_WASM_PATH).expect("内嵌 plant-ui 必含 wasm");
+    wasm_response(None, embedded.bytes)
+}
+
 pub async fn plant_ui_web(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -181,6 +261,10 @@ pub async fn plant_ui_web(
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    if path == PLANT_UI_WASM_PATH {
+        let disk = disk_web_asset_path(&state.ui_root, &state.asset_root, path);
+        return plant_ui_wasm_response(disk.as_deref(), accepts_brotli(request.headers()));
+    }
     if let Some(disk_path) = disk_web_asset_path(&state.ui_root, &state.asset_root, path) {
         if let Ok(bytes) = std::fs::read(&disk_path) {
             return web_response(web_content_type(path), bytes);
@@ -217,7 +301,7 @@ pub(crate) fn model_capabilities() -> Value {
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：
         "mesh_purge_keeps_shared": aios_database::runtime_exec::mesh_purge::KEEPS_SHARED,
         // 节点版本表纳入严格祖先位姿与 OWNER 变更传播（GitHub #323）：供前端与 #325 尾段快算联合决定「取最新」是否改查版本表。
-        "node_versions_ancestor_placement": aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
+        "node_versions_ancestor_placement": aios_database::history::node_versions::ANCESTOR_PLACEMENT_PROPAGATED,
         "room_complete_publication_ack": true,
         "room_rebuild_executor": if aios_database::options::data_face().is_read_through() {
             "memory"
@@ -225,7 +309,7 @@ pub(crate) fn model_capabilities() -> Value {
             "durable"
         },
         // 节点版本表 `since_sesno` 走尾段快算与共享窗口差分/尾段缓存（GitHub #325）：
-        "node_versions_since_fastpath": aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED,
+        "node_versions_since_fastpath": aios_database::history::node_versions::SINCE_FASTPATH_ENABLED,
     })
 }
 
@@ -245,12 +329,12 @@ pub(crate) fn check_room_init_gate_with(
     allow_degraded: bool,
     startup_rooms_pending: bool,
 ) -> Result<(), ApiError> {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     if !aios_database::options::room_membership() {
         return Ok(());
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } | ResidentLifecycle::Unsupported { .. } => Ok(()),
         ResidentLifecycle::Degraded { problems, .. } => {
             if allow_degraded {
@@ -278,7 +362,7 @@ pub(crate) fn check_room_init_gate_with(
         .with_detail(json!({
             "status": "loading",
             "phase": phase,
-            "progress": room_resident::progress(),
+            "progress": resident::progress(),
         }))),
         ResidentLifecycle::Disabled { source }
             if source == STARTUP_NOT_EVALUATED_SOURCE && startup_rooms_pending =>
@@ -295,7 +379,7 @@ pub(crate) fn check_room_init_gate_with(
         }
         ResidentLifecycle::Disabled { .. } => Ok(()),
         ResidentLifecycle::Blocked { problems } => {
-            let last_failure = room_resident::last_failure();
+            let last_failure = resident::last_failure();
             let reason = last_failure
                 .as_ref()
                 .map(|failure| failure.reason.clone())
@@ -319,7 +403,7 @@ pub(crate) fn check_room_init_gate_with(
 
 /// 供 `GET /api/v1/setup/state` 返回的房间门禁摘要。
 pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: bool) -> Value {
-    use aios_database::fast_model::room_resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
+    use aios_database::room::resident::{self, ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE};
 
     let required = aios_database::options::room_membership();
     if mode != "normal" {
@@ -342,7 +426,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": aios_database::options::room_membership_off_reason(),
         });
     }
-    match room_resident::lifecycle() {
+    match resident::lifecycle() {
         ResidentLifecycle::Ready { .. } => json!({
             "required": true,
             "status": "ready",
@@ -379,7 +463,7 @@ pub(crate) fn room_gate_summary_json_with(mode: &str, startup_rooms_pending: boo
             "reason": format!("房间参照模型正在初始化（阶段：{phase}）"),
         }),
         ResidentLifecycle::Blocked { problems } => {
-            let reason = room_resident::last_failure()
+            let reason = resident::last_failure()
                 .map(|failure| failure.reason)
                 .or_else(|| problems.first().cloned())
                 .unwrap_or_else(|| "房间参照模型初始化失败".to_string());

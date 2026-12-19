@@ -155,6 +155,7 @@ struct Sim {
     root: String,
     ports: [u16; 4],
     configured: bool,
+    initialized_dbs: std::collections::HashSet<u32>,
     project: Option<ProjectInfo>,
     /// 场景自带的工程叫什么；`None` = 样例工程的名字。
     project_name: Option<String>,
@@ -380,8 +381,10 @@ fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> RowPro
 /// 近 24 小时做完的：失败的照 `failures` 写，再加两条成功的；新的在前。
 fn mock_recent(failures: &[FailureRow], now: SystemTime) -> Vec<DoneRow> {
     let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| DoneRow {
+        task_id: String::new(),
         dbnum,
         ok: true,
+        data_applied: Some(true),
         intent: intent.into(),
         start_sesno: Some(range.0),
         end_sesno: Some(range.1),
@@ -408,6 +411,7 @@ impl Sim {
             root: opts.root,
             ports: opts.ports,
             configured: false,
+            initialized_dbs: Default::default(),
             project: None,
             project_name: None,
             svcs: [SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped(), SimSvc::stopped()],
@@ -507,10 +511,12 @@ impl Sim {
             Command::RefreshNow => self.push_snapshot(),
             Command::Fixture(f) => self.apply_fixture(f),
             Command::InjectFault(f) => self.inject(f),
+            Command::MarkDbnumsInitialized(dbs) => self.initialized_dbs.extend(dbs),
             Command::ListDbnums => {
                 let rows = DBNUMS
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow {
+                    .map(|&(dbnum, initialized, name, file_size)| (dbnum, initialized || self.initialized_dbs.contains(&dbnum), name, file_size))
+                    .map(|(dbnum, initialized, name, file_size)| DbnumRow {
                         dbnum,
                         initialized,
                         db_type: "DESI".into(),
@@ -587,7 +593,7 @@ impl Sim {
                 let steps = Svc::ALL.iter().rev().filter(|s| self.svcs[s.index()].pid != 0).map(|&s| Step::Stop(s)).collect();
                 (JobKind::Down, steps, Payload::None)
             }
-            Command::StartService(svc) => {
+            Command::StartService(svc) | Command::RecoverService(svc, _) => {
                 let mut steps: Vec<Step> = svc.dependencies().iter().filter(|d| self.svcs[d.index()].state != SvcState::Ok).map(|&d| Step::Start(d)).collect();
                 steps.push(Step::Start(svc));
                 (JobKind::Start(svc), steps, Payload::None)

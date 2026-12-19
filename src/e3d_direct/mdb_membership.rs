@@ -162,7 +162,7 @@ impl MdbMembership {
 
     /// `databases` 是不是 MDB 声明的**全部**成员。
     /// 这时「某个库号不在清单里」不等于「它不是 MDB 的成员」——拿不全的清单去判，会把读不出声明的库
-    /// （`e3d_model_service::mdb_member_dbnums`）。
+    /// （`model::service::mdb_member_dbnums`）。
     pub fn declaration_complete(&self) -> bool {
         self.undecoded == 0
     }

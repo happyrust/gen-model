@@ -10,7 +10,12 @@ pub mod db_hex;
 pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
+mod write_batch;
+mod room_assignments;
+mod site_access;
+mod room_overview;
 pub mod handlers;
+mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
 /// 一次取一批网格（`POST /api/v1/meshes/batch`，spec §4.11.4）：一个键一帧的二进制流。
@@ -39,6 +44,7 @@ pub mod review;
 /// 客户端不再自己拼 `room_relate` 图查询。
 pub(crate) mod room_membership_api;
 mod rvm_check;
+mod increment_verifications;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
@@ -195,6 +201,7 @@ impl ServiceIdentity {
 /// 各 handler 共享的服务状态。
 #[derive(Clone)]
 pub struct AppState {
+    pub(crate) update_work: update_work::UpdateWork,
     pub mgr: Arc<AiosDBManager>,
     pub increment: Arc<aios_database::runtime_exec::increment_host::IncrementHost>,
     pub tasks: &'static TaskRegistry,
@@ -221,7 +228,7 @@ impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
 }
 
 /// 统一错误响应：`{ "code": ..., "message": ..., "detail": null }`（spec §3）。
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: &'static str,
@@ -335,7 +342,7 @@ impl ApiError {
     ) -> Self {
         let message = format!("{error:#}");
         if error
-            .downcast_ref::<aios_database::fast_model::model_memory_store::OverlayRejected>()
+            .downcast_ref::<aios_database::model::memory_store::OverlayRejected>()
             .is_some()
         {
             Self::service_unavailable("overlay_rejected", message)
@@ -436,7 +443,8 @@ fn dependency_unavailable(
 }
 
 /// 这几个 503 是「等一等再来」，值得给客户端一个退避时长；别的 503 是「现在不行」，
-const RETRY_AFTER_CODES: [&str; 4] = [
+const RETRY_AFTER_CODES: [&str; 5] = [
+    "update_scans_busy",
     "overlay_rejected",
     "dependency_db_initializing",
     "dependency_db_unreadable",
@@ -453,8 +461,9 @@ const SCRUB_EXPOSED_HEADERS: [header::HeaderName; 4] = [
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let retry_after = self.status == StatusCode::SERVICE_UNAVAILABLE
-            && RETRY_AFTER_CODES.contains(&self.code);
+        let retry_after = (self.status == StatusCode::SERVICE_UNAVAILABLE
+            && RETRY_AFTER_CODES.contains(&self.code))
+            || (self.status == StatusCode::CONFLICT && self.code == "room_init_loading");
         let body = serde_json::json!({
             "code": self.code,
             "message": self.message,
@@ -609,6 +618,7 @@ async fn serve_with_ready(
     let tasks = increment.tasks();
     let draft_project = draft::DraftProjectProvider::new(identity.project.clone(), identity.mdb.clone());
     let state = AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
@@ -628,16 +638,27 @@ async fn serve_with_ready(
         state.direct_tree.clone(),
     ));
     // 周边管道查询的直管段索引：就绪后在后台读一遍库，之后定时重读（`spatial_tube_index`）。
-    aios_database::fast_model::spatial_tube_index::ensure_started();
+    aios_database::spatial::tube_index::ensure_started();
     // 房间欠账清扫器（issue #153）：就绪后按 tick 补「没新会话就一直不更新」的那批库。
     // 放在这里而不是 `main`：它要用常驻参照（`frozen_room_calculator`）与任务锁，
     // 两者都在 `AppState` 就绪之后才有意义。非落盘形态下它自己会跳（`owed_dbnums_in_scope` 回 `None`）。
-    aios_database::fast_model::room_sync::room_recompute::ensure_debt_sweep_started(Arc::clone(
+    aios_database::room::recompute::ensure_debt_sweep_started(Arc::clone(
         &state.increment,
     ));
 
     let app = Router::new()
+        .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
+        .route("/api/v1/rooms/overview", get(room_overview::get_overview))
+        .route("/api/v1/rooms/assignments/preview", post(room_assignments::preview))
+        .route("/api/v1/rooms/assignments/apply", post(room_assignments::apply))
+        .route("/api/v1/rooms/assignments/revert", post(room_assignments::revert))
+        .route("/api/v1/rooms/assignments/review", post(room_assignments::review))
+        .route("/api/v1/rooms/assignments/history", get(room_assignments::history))
+        .route("/api/v1/rooms/assignments/resolve", post(room_assignments::resolve))
+        .route("/api/v1/site-access/check", post(site_access::check))
+        .route("/api/v1/model/write-batch", post(write_batch::models))
+        .route("/api/v1/update/execute-batch", post(write_batch::updates))
         .route("/api/v1/update/preview", post(handlers::update_preview))
         .route("/api/v1/update/execute", post(handlers::update_execute))
         // `/update/pending-units`（含 `/retry`）随 pending 表退了（ADR-072 D5，spec §7 退役格清单）。
@@ -696,7 +717,7 @@ async fn serve_with_ready(
             post(handlers::model_history_generate),
         )
         // 实时历史几何（spec `model-version-timeline-scrub`）：只读、不建任务、不写投影存储；
-        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `fast_model::realtime_history`。
+        // 支持 `If-None-Match` → 304，忙时 503 + `Retry-After`。语义见 `history::realtime`。
         .route(
             "/api/v1/model/history/geometry",
             get(handlers::model_history_geometry),
@@ -728,6 +749,7 @@ async fn serve_with_ready(
             get(handlers::node_diff_summary),
         )
         // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
+        .route("/api/v1/increment-view", get(handlers::increment_view))
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))
@@ -762,6 +784,16 @@ async fn serve_with_ready(
         // 「重新生成房间」（全库）：清掉两张房间边表 + 换代常驻参照模型 + 逐库整库重算。
         // 202 立即返回，进度看 /health.room_build.resident.progress。
         .route("/api/v1/rooms/rebuild", post(handlers::rooms_rebuild))
+        // 房间计算复核（`room_audit` 开关）：读复核账 / 对一个库补跑整库复核（202）。
+        .route("/api/v1/rooms/audit", get(handlers::rooms_audit_get))
+        .route("/api/v1/rooms/audit/run", post(handlers::rooms_audit_run))
+        .route("/api/v1/rooms/audit/runs", get(handlers::audit_history))
+        .route("/api/v1/rooms/audit/runs/{id}", get(handlers::audit_detail))
+        .route("/api/v1/rooms/audit/runs/{id}/findings", get(handlers::audit_findings))
+        .route("/api/v1/rooms/audit/runs/{id}/cancel", post(handlers::audit_cancel))
+        .route("/api/v1/rooms/audit/runs/{id}/repair-plan", get(handlers::audit_repair_plan))
+        .route("/api/v1/rooms/audit/runs/{id}/repair", post(handlers::audit_repair))
+        .route("/api/v1/rooms/audit/runs/{id}/diff", get(handlers::audit_diff))
         // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
         .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
         .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
@@ -800,6 +832,7 @@ async fn serve_with_ready(
             get(draft::draft_sheet_thumbnail),
         )
         .route("/api/v1/tree/children", get(handlers::tree_children))
+        .route("/api/v1/tree/nouns", get(handlers::tree_nouns))
         .route("/api/v1/tree/ancestors", get(handlers::tree_ancestors))
         // 空间邻近查询（spec §4.13）：只读进程内 `GLOBAL_AABB_TREE`，十条都是 GET（`centerline` 只读库、
         // `surface-clearance` 只读库 + 磁盘网格、`rooms` 只读常驻房间模型，都不碰树；`nearby/tree` 与
@@ -847,9 +880,31 @@ async fn serve_with_ready(
             "/api/v1/spatial/pipe-clearance",
             get(handlers::spatial_pipe_clearance),
         )
+        .route(
+            "/api/v1/spatial/support-position",
+            get(handlers::spatial_support_position),
+        )
+        .route(
+            "/api/v1/spatial/support-panel",
+            get(handlers::spatial_support_panel),
+        )
+        .route(
+            "/api/v1/spatial/support-panel-offset",
+            get(handlers::spatial_support_panel_offset),
+        )
+        .route(
+            "/api/v1/spatial/pcla-component",
+            get(handlers::spatial_pcla_component),
+        )
+        .route(
+            "/api/v1/spatial/support-span",
+            get(handlers::spatial_support_span),
+        )
+        .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        .route("/api/v1/rule-check/quick-run", post(handlers::rule_check_quick_run))
         // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
         .route(
             "/api/v1/rule-check/bran/chain",
@@ -902,6 +957,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rule-check/runs/{run_id}",
             get(handlers::rule_check_get_run),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}/report",
+            get(handlers::rule_check_report),
         )
         .route(
             "/api/v1/rule-check/runs/{run_id}/findings",
@@ -973,12 +1032,6 @@ async fn serve_with_ready(
             "/api/v1/dbnums/{dbnum}/data",
             delete(handlers::dbnum_fast_delete),
         )
-        // 数据库架构版本一键升级：缺省升级全部设计库，逐库排既有 reinitialize，
-        // 全部成功且全范围才写 `storage_version:current`（ADR-091 二次修订）。
-        .route(
-            "/api/v1/storage-version/upgrade",
-            post(handlers::storage_version_upgrade),
-        )
         // 人工「重新解析」（2026-09-10 重新计算契约 C3）：排一条整库重建批次，清库在 worker
         .route(
             "/api/v1/dbnums/{dbnum}/data/reinitialize",
@@ -1021,9 +1074,14 @@ async fn serve_with_ready(
         // 全标注类型的统一端点（plant3d-web#103 M7）：任意元素按 `[mbd_type_rules]` 判型、取归属对象，
         .route("/api/mbd/v2/object/{refno}", get(mbd::mbd_v2_object))
         .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
+        .route("/api/mbd/v2/object/{refno}/preview", post(mbd::mbd_v2_preview))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         .merge(match &review_persistence {
-            review::db::ReviewPersistence::Ready { .. } => review::router().nest_service(
+            review::db::ReviewPersistence::Ready { .. } => review::router().layer(axum::Extension(review::integration::RuleModelIdentity {
+                project: state.identity.project.clone(),
+                mdb: state.identity.mdb.clone(),
+                namespace: state.identity.namespace.clone(),
+            })).nest_service(
                 REVIEW_ATTACHMENTS_URL_PREFIX,
                 review_attachments_service(&review_attachments_dir),
             ),
@@ -1033,6 +1091,10 @@ async fn serve_with_ready(
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            site_access::guard,
+        ))
         .layer(CompressionLayer::new())
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
@@ -1411,6 +1473,7 @@ mod tests {
         for route in [
             ".route(\"/api/v1/tree/roots\", get(handlers::tree_roots))",
             ".route(\"/api/v1/tree/children\", get(handlers::tree_children))",
+            ".route(\"/api/v1/tree/nouns\", get(handlers::tree_nouns))",
             ".route(\"/api/v1/tree/ancestors\", get(handlers::tree_ancestors))",
         ] {
             assert!(
@@ -1423,7 +1486,7 @@ mod tests {
     /// + `surface-clearance`（plant3d-web 2026-09-17 构件到墙计划 §5）+ `rooms`（§4.13.4，plant3d-web ADR 0067）
     /// + `nearby/tree` / `rooms/{refno}/tree`（§4.13.5 / §4.13.6，plant3d-web ADR 0068）
     #[test]
-    fn spatial_routes_are_read_only_get_endpoints() {
+    fn spatial_routes_are_read_only_with_one_body_based_envelope_query() {
         let source = include_str!("lib.rs");
         let serve = source
             .split_once("async fn serve_with_ready(")
@@ -1453,8 +1516,15 @@ mod tests {
         ] {
             assert!(serve.contains(route), "missing spatial GET route: {route}");
         }
+        for suffix in ["support-position", "support-panel", "support-panel-offset", "pcla-component", "support-span"] {
+            assert!(serve.contains(&format!("\"/api/v1/spatial/{suffix}\"")));
+            assert!(serve.contains(&format!("get(handlers::spatial_{})", suffix.replace('-', "_"))));
+        }
+        // 包络姿态数组使用只读 POST。其余空间端点继续限制为 GET。
+        assert!(serve.contains("\"/api/v1/spatial/envelope-clearance\", post(handlers::spatial_envelope)"));
+        assert_eq!(serve.matches("post(handlers::spatial_envelope)").count(), 1);
         assert!(
-            !serve.contains("post(handlers::spatial_")
+            !serve.replace("post(handlers::spatial_envelope)", "").contains("post(handlers::spatial_")
                 && !serve.contains("delete(handlers::spatial_"),
             "spatial routes must stay read-only"
         );
@@ -1883,7 +1953,7 @@ mod tests {
     #[test]
     fn overlay_rejection_is_retryable_service_unavailable() {
         let error = ApiError::from_domain(anyhow::Error::new(
-            aios_database::fast_model::model_memory_store::OverlayRejected,
+            aios_database::model::memory_store::OverlayRejected,
         ));
         assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.code, "overlay_rejected");
@@ -1922,6 +1992,20 @@ mod tests {
     }
 
     #[test]
+    fn only_loading_room_conflicts_suggest_a_retry() {
+        for code in ["room_init_loading", "room_init_degraded", "room_init_blocked"] {
+            let response = ApiError::coded(StatusCode::CONFLICT, code, "room").into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let retry = response.headers().get(axum::http::header::RETRY_AFTER);
+            if code == "room_init_loading" {
+                assert_eq!(retry, Some(&HeaderValue::from_static("2")));
+            } else {
+                assert!(retry.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn a_dependency_database_still_being_ingested_is_retryable_not_internal() {
         let error = ApiError::from_domain(anyhow::Error::new(
             aios_database::e3d_direct::direct_store::DirectStoreError::NoFileForDbnum { dbnum: 6001 },
@@ -1943,7 +2027,7 @@ mod tests {
     #[test]
     fn version_table_source_changed_maps_to_retryable_503_while_missing_session_stays_404() {
         let changing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SOURCE_CHANGED",
                 "打开 dbnum 8000 会话 1200 时库文件正在写入，请稍后重试",
             ),
@@ -1954,7 +2038,7 @@ mod tests {
         assert_eq!(changing_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(changing_resp.headers().get(axum::http::header::RETRY_AFTER), Some(&HeaderValue::from_static("2")));
         let missing = handlers::unit_versions_error(
-            aios_database::fast_model::unit_versions::UnitVersionsError::new(
+            aios_database::history::unit_versions::UnitVersionsError::new(
                 "SESSION_NOT_FOUND",
                 "以会话 9999 打开 dbnum 8000 失败: session 9999 not found",
             ),

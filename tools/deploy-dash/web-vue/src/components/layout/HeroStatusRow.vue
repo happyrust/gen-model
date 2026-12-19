@@ -181,9 +181,10 @@ const rsForwardBar = computed(() => {
   const rsOk = rs.state === 'ok';
   const hasUser = !!rsForward.selectedUser;
   const parts: string[] = [];
-  if (rsForward.error) parts.push(rsForward.error);
-  else if (rsForward.fallbackReason) parts.push(rsForward.fallbackReason);
-  else if (rsForward.source) parts.push(`来源：${rsForward.source === 'puhua' ? '普华人员库' : 'PDMS USER'}（共 ${rsForward.users.length} 人）`);
+  // 旧版 rs-server 的人员库提示仍可能带旧名称，只调整展示文案。
+  const reason = rsForward.error || rsForward.fallbackReason;
+  if (reason) parts.push(reason.replace(/\u666e\u534e(?:平台)?/g, '布置平台'));
+  else if (rsForward.source) parts.push(`来源：${rsForward.source === 'puhua' ? '布置平台人员库' : 'PDMS USER'}（共 ${rsForward.users.length} 人）`);
   else if (rsForward.loading) parts.push('正在加载测试人员…');
   else if (!rsOk) parts.push('rs-server 未就绪，起好后自动拉取人员列表');
   if (rsForward.selectedUser) {

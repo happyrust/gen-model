@@ -144,20 +144,24 @@ pub async fn element_rooms(
         .get()
         .await
         .map_err(|e| ApiError::from_domain_on(&state.increment, e))?;
-    crate::room_membership_api::element_rooms(
+    let overlay=crate::room_assignments::overlay(&state).await?;
+    let skip=overlay.holders();
+    let mut reply=crate::room_membership_api::element_rooms(
         refno,
         tree,
         aios_database::options::data_face().is_read_through(),
+        &skip,
     )
     .await
-    .map(Json)
     .map_err(|error| {
         if error.is::<crate::room_membership_api::ContainerScope>() {
             ApiError::container(format!("{error:#}"))
         } else {
             ApiError::from_domain_on(&state.increment, error)
         }
-    })
+    })?;
+    overlay.finish_element(refno.refno(),&mut reply).await?;
+    Ok(Json(reply))
 }
 
 pub(crate) fn empty_arguments() -> Value {

@@ -17,7 +17,7 @@ use crate::runtime_exec::increment_host::{
     BatchIntent, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, StartupCoverage,
     StartupReconcile,
 };
-use crate::fast_model::model_coverage::{CatalogueReconcile, reconcile_catalogue_versions};
+use crate::model::coverage::{CatalogueReconcile, reconcile_catalogue_versions};
 
 pub(crate) use aios_increment::reconcile::{
     StartupModelRecoveryPlan, startup_model_recovery_plan,
@@ -41,7 +41,14 @@ pub async fn reconcile_model_coverage_at_startup(increment: &IncrementHost) {
 /// `Reinitialize`。这里只分类和排队；整库清空留在 worker 冻结点执行。
 /// [`hydrate_watermark_mirror`](crate::store_ops::dbnum_state::hydrate_watermark_mirror)
 pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHost) -> Vec<String> {
-    let states = match crate::store_ops::write_state::writing_states().await {
+    schedule_unfinished_writes_on(&aios_core::SUL_DB, increment).await
+}
+
+pub(crate) async fn schedule_unfinished_writes_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    increment: &IncrementHost,
+) -> Vec<String> {
+    let states = match aios_increment::write_state::writing_states_on(db).await {
         Ok(states) => states,
         Err(error) => {
             return vec![format!(
@@ -52,8 +59,8 @@ pub async fn schedule_unfinished_writes_for_reinitialize(increment: &IncrementHo
     if states.is_empty() {
         return Vec::new();
     }
-    // 排队要的是登记行里的项目 / 库类型 / 文件路径。读不到就只回退不排队——watcher 首扫
-    let registered = crate::store_ops::dbnum_state::list_registered()
+    // 读不到登记行时保留 writing，等 watcher 发现同库任务后在冻结点转为整库重建。
+    let registered = crate::store_ops::dbnum_state::list_registered_on(db)
         .await
         .map(|rows| {
             rows.into_iter()
@@ -123,7 +130,7 @@ fn schedule_reinitialize(
         regen_roots: Vec::new(),
         catalogue_stamps: BTreeMap::new(),
     };
-    let outcome = increment.enqueue(&found, false);
+    let outcome = increment.enqueue_recovery(&found);
     format!(
         "dbnum={} 已排整库重建 intent={} task={}",
         marker.dbnum, outcome.info.intent, outcome.info.task_id
@@ -138,7 +145,7 @@ use super::generator_reconcile::current_mdb_design_dbnums;
 
 /// 启动复核为一个落后的库取右端时的三种结局（09-04 审核 #7）。
 enum StartupTargetLookup {
-    Found(crate::fast_model::model_source::SourceVersion),
+    Found(crate::model::source::SourceVersion),
     /// 这个 dbnum 不在当前 MDB：没有文件可核，只能点名——它**不是**「这次没确认」。
     NotInMdb,
     /// 成员名单读不到、stat 失败、解会话失败：这一轮没确认。
@@ -236,7 +243,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     if !catalogue_behind_out_of_scope.is_empty() {
         println!(
             "{}",
-            crate::fast_model::model_coverage::behind_out_of_scope_line(
+            crate::model::coverage::behind_out_of_scope_line(
                 &catalogue_behind_out_of_scope
             )
         );
@@ -245,38 +252,31 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     if let Some(line) = catalogue_dependency_refresh.banner_line() {
         println!("目录版本核对：{line}");
     }
-    // 数据库架构版本：启动时全局核对一次，只点名、不排任务（与 generator 的自动重排刻意不同）。
-    // 有 watch_dbnums 时那就是句假话（2026-10-29 演练发现：只放开 7352 却列了 29 个库）。
-    let reconcile_dbnums = match crate::runtime_exec::storage_upgrade::scope_dbnums(increment).await {
-        Ok(dbnums) => dbnums,
-        Err(error) => {
-            log::warn!("数据库架构版本升级范围核对失败，按 MDB 候选 ∩ 监听范围退避: {error:#}");
-            candidate_dbnums
-                .iter()
-                .copied()
-                .filter(|dbnum| increment.watch_admits(*dbnum))
-                .collect()
-        }
-    };
-    match crate::store_ops::storage_version_reconcile::report_and_log(&reconcile_dbnums).await
-    {
-        Ok(report) => {
-            crate::runtime_exec::storage_upgrade::observe_startup(&report).await;
-            if !report.is_caught_up()
-                && !crate::runtime_exec::storage_upgrade::is_fresh_database()
-            {
-                println!(
-                    "数据库架构版本不匹配（库里 {} / 期望 {}）：请在运维面板或 POST /api/v1/storage-version/upgrade 升级，升级会清空并重新解析、生成以下库：{:?}",
-                    report
-                        .stored
-                        .map_or_else(|| "none".to_owned(), |value| value.to_string()),
-                    report.expected,
-                    reconcile_dbnums
-                );
+    // 数据库架构版本：先执行启动空库补探/补写，再按最新库状态核对一次，避免过期快照打印误报。
+    crate::store_ops::storage_version_reconcile::observe_startup().await;
+    if !crate::store_ops::storage_version_reconcile::is_fresh_database() {
+        let reconcile_dbnums: Vec<u32> = candidate_dbnums
+            .iter()
+            .copied()
+            .filter(|dbnum| increment.watch_admits(*dbnum))
+            .collect();
+        match crate::store_ops::storage_version_reconcile::report_and_log(&reconcile_dbnums).await
+        {
+            Ok(report) => {
+                if !report.is_caught_up() {
+                    println!(
+                        "数据库架构版本与当前 aios_core 不兼容（库里 {} / 期望 {}）：仅做启动版本检查、不触发升级，请确保 aios-database、rs-server 与数据库版本一致；涉及库：{:?}",
+                        report
+                            .stored
+                            .map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                        report.expected,
+                        reconcile_dbnums
+                    );
+                }
             }
-        }
-        Err(error) => {
-            println!("数据库架构版本核对：读不到 storage_version:current，本次跳过: {error:#}");
+            Err(error) => {
+                println!("数据库架构版本核对：读不到 storage_version:current，本次跳过: {error:#}");
+            }
         }
     }
 
@@ -330,7 +330,8 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         // 落款读不到时这一轮不按生成器排；开关关着只点名（`generator_stale_dbnums`）。
         let stamped_generator = stamped_generators
             .as_ref()
-            .map(|stamped| stamped.get(&dbnum).and_then(|stamped| stamped.as_deref()));
+            .and_then(|stamped| stamped.get(&dbnum))
+            .map(Option::as_deref);
         if let Some(stamped_generator) = stamped_generator
             && crate::runtime_exec::generator_reconcile::generator_stale(
                 state.model_sesno,
@@ -356,11 +357,11 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         };
         // 先问「在不在当前 MDB」，再问「文件最新是哪一版」：两句失败的含义不同（#7），
         let source = match tokio::task::spawn_blocking(move || {
-            match crate::fast_model::model_source::source_file_lookup(dbnum) {
+            match crate::model::source::source_file_lookup(dbnum) {
                 Ok(None) => StartupTargetLookup::NotInMdb,
                 Err(error) => StartupTargetLookup::Unreadable(error),
                 Ok(Some(_)) => {
-                    match crate::fast_model::model_source::latest_source_version(dbnum) {
+                    match crate::model::source::latest_source_version(dbnum) {
                         Ok(target) => StartupTargetLookup::Found(target),
                         Err(error) => StartupTargetLookup::Unreadable(error),
                     }
@@ -437,7 +438,7 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             model_start_sesno, state.applied_sesno, outcome.info.intent, outcome.info.task_id
         );
     }
-    for line in crate::fast_model::cross_db_handoff::replay_pending_handoffs(
+    for line in crate::model::cross_db_handoff::replay_pending_handoffs(
         increment, "startup", false, None,
     )
     .await
@@ -626,7 +627,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
         // 文件身份与启动核对同一把尺：MDB 声明文件 + 它的最新会话。读不到这一库只跳过
         // （按「本轮未确认」），不中止整拍。
         let source = match tokio::task::spawn_blocking(move || {
-            crate::fast_model::model_source::latest_source_version(dbnum)
+            crate::model::source::latest_source_version(dbnum)
         })
         .await
         {
@@ -700,7 +701,7 @@ pub(crate) async fn reconcile_model_catch_up_for(
     if enqueued > 0 {
         increment.wake();
     }
-    let _ = crate::fast_model::cross_db_handoff::replay_pending_handoffs(
+    let _ = crate::model::cross_db_handoff::replay_pending_handoffs(
         increment, "catch_up", true, only,
     )
     .await;

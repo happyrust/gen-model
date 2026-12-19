@@ -245,6 +245,23 @@ impl ElementAttributeService {
         open_pinned_set(&self.reader.schema, &pin.file, &pin.db_type, pin.sesno)
     }
 
+    /// Pinned reads never offer backups. In particular the diagnostic child
+    /// must not start a worker that drains an existing service mirror spool.
+    pub(crate) fn for_verification(project: &str, mdb: &str) -> anyhow::Result<Self> {
+        Self::open(project, mdb).map(|(service, _)| service)
+    }
+
+    /// Use exactly the same dictionaries as the pinned response. A pinned
+    /// DbSet by itself only contains the design file and its template.
+    pub(crate) fn verification_catalogs(&self) -> anyhow::Result<(
+        Arc<UdaCatalog>,
+        Option<Arc<NounCatalog>>,
+        Arc<e3d_io::attlib_metadata::AttributeMetadataCatalog>,
+    )> {
+        let schema = &self.reader.schema;
+        Ok((self.catalog.get()?, schema.noun_catalog(), schema.attribute_metadata()?))
+    }
+
     /// 某构件在**指定会话**下的属性——属性历史对比（`model/history/query tool=attributes`，
     /// `DirectStore` 那个钉在当前时点的会话，而是在调用方给的、按 `pin.sesno` 钉死的池上
     /// 除 mesh 外一律不进库）。该 refno 在那个会话的索引里不存在（还没建 / 已删）→ `Ok(None)`，
@@ -384,8 +401,7 @@ impl ElementAttributeService {
                 .uda_issues
                 .push(format!("{name}: no DICT definition (value preserved)"));
         }
-        attributes.sort_by(|left, right| left.name.cmp(&right.name));
-        attributes.dedup_by(|left, right| left.name == right.name);
+        sort_unique_attributes(&mut attributes);
 
         let backup = if offer_backup {
             self.offer_backup(&snapshot, &catalog)
@@ -1002,6 +1018,13 @@ fn value_as_refno_id(value: &Value) -> Option<(RefU64, String)> {
     Some((refno, refno.to_string()))
 }
 
+// E3D distinguishes AREA and :AREA. The public name omits the leading
+// colon, so a UDA and a system attribute can have identical display names.
+fn sort_unique_attributes(attributes: &mut Vec<AttributeValue>) {
+    attributes.sort_by(|a, b| (&a.name, a.is_uda).cmp(&(&b.name, b.is_uda)));
+    attributes.dedup_by(|a, b| a.name == b.name && a.is_uda == b.is_uda);
+}
+
 fn identity_attribute(name: &str, value: Value) -> AttributeValue {
     let display = value.as_str().unwrap_or_default().to_owned();
     AttributeValue {
@@ -1439,6 +1462,12 @@ mod tests {
             (row.name.as_str(), row.origin, row.is_uda, row.editable),
             ("AREA", "uda-default", true, true)
         );
+        let mut rows = vec![row.clone(), identity_attribute("AREA", json!(0)), row];
+        sort_unique_attributes(&mut rows);
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].is_uda);
+        assert!(rows[1].is_uda);
+        assert_eq!((rows[0].value.as_i64(), rows[1].value.as_i64()), (Some(0), Some(100)));
     }
 
     #[test]

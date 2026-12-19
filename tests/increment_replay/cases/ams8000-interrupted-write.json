@@ -1,0 +1,37 @@
+{
+  "name": "ams8000-interrupted-write",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1",
+    "AIOS_TEST_DELAY_BEFORE_FROZEN_VERIFY": "727:30000"
+  },
+  "init": {
+    "to": 725,
+    "records_present": ["24384/24776", "24384/23257"],
+    "stash_records": ["24384/24776", "24384/23257"]
+  },
+  "_doc": "在真实窗口已经写入 writing、复核文件前终止服务。确认遗留标记，重启走 Reinitialize，完成后核对 finished、双水位和两根几何。",
+  "steps": [
+    {
+      "to": 727,
+      "kill_on_log": "[测试钩] 窗口右端 727：冻结源复核前",
+      "expect_intent": "reinitialize",
+      "expect_reinit_trigger": "interrupted_write",
+      "warnings_contain": ["intent=apply_window 725→727"],
+      "records_present": ["24384/24776", "24384/23257"],
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [0, 0, 500],
+        "24384/23257": [0, 0, 0]
+      },
+      "task_state": "succeeded",
+      "timeout_secs": 420
+    }
+  ]
+}

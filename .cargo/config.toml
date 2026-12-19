@@ -25,9 +25,12 @@ rustflags = ["-Z", "threads=8"]
 jobs = 8
 
 # target.<triple>.rustflags 会整体顶掉 build.rustflags，所以 -Z threads=8 必须在这里重复一次。
-# /DEBUG:NONE 让 link.exe 不产出 PDB（rustc 自带的 /DEBUG 在前，链接器取最后一个）。
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-Z", "threads=8", "-C", "link-arg=/DEBUG:NONE"]
+rustflags = ["-Z", "threads=8"]
+
+# 覆盖开发机用户级 ~/.cargo/config.toml 可能设置的全局 debuginfo=0 / /DEBUG:NONE，默认产出 PDB。
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
+rustflags = ["-C", "debuginfo=line-tables-only", "-C", "link-arg=/DEBUG:FULL"]
 
 #[target.x86_64-unknown-linux-musl]
 #linker = "x86_64-linux-musl-gcc"

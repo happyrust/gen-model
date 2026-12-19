@@ -589,6 +589,7 @@ fn factory_template_drops_the_retired_room_membership_key() {
     for (key, default) in [
         ("model_overlay_max_roots", MODEL_OVERLAY_MAX_ROOTS_DEFAULT),
         ("model_element_cache_max_entries", MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT),
+        ("mdb_read_cache_max_entries", MDB_READ_CACHE_MAX_ENTRIES_DEFAULT),
         ("model_generation_input_max_dbnums", MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT),
         ("model_historical_snapshots_max", MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT),
     ] {
@@ -598,6 +599,46 @@ fn factory_template_drops_the_retired_room_membership_key() {
             .unwrap_or_else(|| panic!("模板写了 {key}"));
         assert_eq!(configured, default as i64, "出厂模板的 {key} 与代码默认分叉了");
     }
+}
+
+/// 真实出厂模板与 rs-server 剥离「仅 aios-database 后端使用」分区后的视图，
+/// 都必须能完整反序列化为 `aios_core::options::DbOption`（防止整理模板时误删必填键）。
+#[test]
+fn factory_template_and_rs_server_stripped_view_deserialize_into_db_option() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/templates/DbOption.factory.toml");
+    let full = std::fs::read_to_string(path).expect("出厂模板可读");
+    let parsed_full: aios_core::options::DbOption =
+        toml::from_str(&full).expect("出厂模板必须完整满足 aios_core::options::DbOption 反序列化");
+    let parsed_ext: DbOptionExtFields =
+        toml::from_str(&full).expect("出厂模板必须完整满足 DbOptionExtFields 反序列化");
+    assert_eq!(parsed_full.v_port, 8009);
+    assert_eq!(parsed_ext.store_mode, None, "出厂模板不预写 store_mode（ADR-083）");
+
+    // 模拟 stack.ps1 / stack.sh 生成 rs-server DbOption.toml 时的分区剥离规则
+    let mut stripped = Vec::new();
+    let mut skip = false;
+    for line in full.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('#') && trimmed.contains("──") && trimmed.contains("（仅 aios-database 后端使用）") {
+            skip = true;
+            continue;
+        }
+        if skip {
+            if (trimmed.starts_with('#') && trimmed.contains("──")) || trimmed.starts_with('[') {
+                skip = false;
+            } else {
+                continue;
+            }
+        }
+        stripped.push(line);
+    }
+    let rs_text = stripped.join("\n");
+    let parsed_rs: aios_core::options::DbOption =
+        toml::from_str(&rs_text).expect("剥离仅后端分区后仍须完整满足 aios_core::options::DbOption 反序列化");
+    assert_eq!(parsed_rs.v_port, 8009);
+    assert!(!rs_text.contains("model_design_reference_cascade"), "rs-server 视图不应再包含仅后端的模型级联开关");
+    assert!(!rs_text.contains("model_overlay_max_roots"), "rs-server 视图不应再包含仅后端的缓存上限");
+    assert!(!rs_text.contains("room_enabled"), "rs-server 视图不应再包含仅后端的房间开关");
 }
 
 /// 工程里没有房间的站点在 `DbOption.toml` 写 `room_enabled = false`：走「算不了房间」那条路，横幅点名是
@@ -677,6 +718,14 @@ fn the_element_cache_is_on_unless_someone_spells_the_switch_right() {
     assert!(!effective_model_element_cache(Some("false")));
     assert!(!effective_model_element_cache(Some("0")));
     assert!(!effective_model_element_cache(Some("off")));
+}
+
+/// `room_audit` 默认关：仓库根 DbOption.toml 只写注释，没设环境变量时 getter 必须是关。
+#[test]
+fn the_room_audit_switch_is_off_unless_configured() {
+    if std::env::var(ROOM_AUDIT_ENV).is_err() {
+        assert!(!room_audit(), "没写 room_audit、没设 AIOS_ROOM_AUDIT 时复核必须关着");
+    }
 }
 
 /// VAL-WIRE-003 / VAL-WIRE-004：`group_scosel` 默认开，环境变量双向压过配置，拼错退回配置值。
@@ -1504,11 +1553,13 @@ fn a_count_limit_takes_a_valid_env_override_falls_back_to_config_then_to_the_def
     assert_eq!(effective_count_limit(Some("-1"), Some(20_000), 9), 20_000, "负数拼错了当没设");
     assert_eq!(effective_count_limit(Some("many"), Some(20_000), 9), 20_000, "非数字当没设");
     assert_eq!(effective_count_limit(Some(""), None, 9), 9);
-    assert_eq!(MODEL_OVERLAY_MAX_ROOTS_DEFAULT, 50_000);
-    assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT, 200_000);
-    assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT, 0, "ADR-084 D3：先 0 不限落地，真机量过每窗重开代价再定");
+    assert_eq!(MODEL_OVERLAY_MAX_ROOTS_DEFAULT, 10_000);
+    assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_DEFAULT, 100_000);
+    assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_DEFAULT, 50_000);
+    assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_DEFAULT, 2);
     assert_eq!(MODEL_OVERLAY_MAX_ROOTS_ENV, "AIOS_MODEL_OVERLAY_MAX_ROOTS");
     assert_eq!(MODEL_ELEMENT_CACHE_MAX_ENTRIES_ENV, "AIOS_MODEL_ELEMENT_CACHE_MAX_ENTRIES");
+    assert_eq!(MDB_READ_CACHE_MAX_ENTRIES_ENV, "AIOS_MDB_READ_CACHE_MAX_ENTRIES");
     assert_eq!(MODEL_GENERATION_INPUT_MAX_DBNUMS_ENV, "AIOS_MODEL_GENERATION_INPUT_MAX_DBNUMS");
     assert_eq!(MODEL_HISTORICAL_SNAPSHOTS_MAX_DEFAULT, 16);
     assert_eq!(MODEL_HISTORICAL_SNAPSHOTS_MAX_ENV, "AIOS_MODEL_HISTORICAL_SNAPSHOTS_MAX");

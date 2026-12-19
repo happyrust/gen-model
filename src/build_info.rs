@@ -15,7 +15,7 @@ pub const RUSTC: &str = env!("AIOS_RUSTC_VERSION");
 /// e3d-model vendor 的 crate 版本（`../vendor/e3d-model/Cargo.toml`，`build.rs` 读出）。
 pub const E3D_MODEL_VERSION: &str = env!("E3D_MODEL_VERSION");
 /// e3d-model vendor 的构建身份（GitHub #73）：`<版本>@g<提交号>`，工作树脏或没有 git 时补源码内容哈希；
-/// vendor 目录找不到时 `unknown`。生成器指纹（`fast_model::generator_identity`）的 `e3d-model:` 槽填的就是它。
+/// vendor 目录找不到时 `unknown`。生成器指纹（`model::generator_identity`）的 `e3d-model:` 槽填的就是它。
 pub const E3D_MODEL_BUILD_ID: &str = env!("E3D_MODEL_BUILD_ID");
 /// e3d-io vendor 的 crate 版本与构建身份，口径同 [`E3D_MODEL_BUILD_ID`]。e3d-model 经它读库、求目录 PML，
 /// 单改它也改几何，所以它是生成器指纹的 `e3d-io:` 段。

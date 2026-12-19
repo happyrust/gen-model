@@ -3,12 +3,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::fast_model::room_load::RoomLoadPolicy;
-use crate::fast_model::room_model::{
+use crate::room::load::RoomLoadPolicy;
+use crate::room::model::{
     RoomNameMatcher, RoomNumExtractor, room_rule_with_matcher,
 };
-use crate::fast_model::room_resident as resident;
-use crate::fast_model::room_topology::{
+use crate::room::resident as resident;
+use crate::room::topology::{
     RoomHierarchy, flatten_groups_by_file, load_room_groups_from_files,
 };
 use crate::options::RuntimeRoomRuleOverride;

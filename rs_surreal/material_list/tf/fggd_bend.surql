@@ -10,9 +10,9 @@ define function fn::fggd_bend($pes:array<record>) {
         (refno.DESP?:[])[5]?:0.0 as l, // 长
         string::concat(<string>(refno.DESP?:[])[1]?:0.0,',',<string>(refno.DESP?:[])[3]?:0.0) as w, // 宽
         if (fn::hvac_shape($this.id)?:'') == 'RECT' { string::concat(<string>(refno.DESP?:[])[2]?:0.0,',',<string>(refno.DESP?:[])[4]?:0.0) } else { '' } as h, // 高
-        ((->inst_relate.world_trans.d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
-        ((->inst_relate.world_trans.d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
-        ((->inst_relate.world_trans.d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
+        ((->inst_relate.world_trans_d.translation?:[])[0]?:[])[0]?:0.0 as x, // 坐标 x
+        ((->inst_relate.world_trans_d.translation?:[])[1]?:[])[0]?:0.0 as y, // 坐标 y
+        ((->inst_relate.world_trans_d.translation?:[])[2]?:[])[0]?:0.0 as z, // 坐标 z
         array::join([<string>((refno.DESP?:[])[32]?:0.0),<string>(array::first(fn::bend_hvac_thick($this.id)?:[])?:{}).size?:0,fn::get_ispec_hvac_thick($this.id)?:''],';')  as thickness, // 风管壁厚
         array::join([<string>math::fixed((refno.DESP?:[])[80]?:0.0 / 1000000,2),math::fixed((array::first(fn::bend_hvac_area($this.id)?:[])?:{}).size?:0,2)],';') as area, // 风管面积
         array::join([<string>math::fixed((refno.DESP?:[])[84]?:0.0,3),<string>math::fixed((array::first(fn::bend_hvac_weight($this.id)?:[])?:{}).size?:0,2)],';') as weight,  // 风管总重

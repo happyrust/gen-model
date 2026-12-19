@@ -1070,7 +1070,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_refuses_setup_mode_and_an_invalid_current_config() {
-        let _lifecycle_scope = aios_database::fast_model::room_resident::TestLifecycleScope::enter();
+        let _lifecycle_scope = aios_database::room::resident::TestLifecycleScope::enter();
         for mode in ["setup", "normal"] {
             let dir = tempfile::tempdir().expect("tempdir");
             let config = dir.path().join("DbOption.toml");
@@ -1395,7 +1395,7 @@ room_key_word = ["-RM"]
 
     #[tokio::test]
     async fn setup_complete_and_state_enforce_room_init_gate_and_degraded_ack() {
-        use aios_database::fast_model::room_resident::{ResidentLifecycle, TestLifecycleScope};
+        use aios_database::room::resident::{ResidentLifecycle, TestLifecycleScope};
         let scope = TestLifecycleScope::enter();
         if !aios_database::options::room_membership() {
             return;

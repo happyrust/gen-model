@@ -43,6 +43,6 @@ const v = computed(() => {
 <template>
   <div class="ct-card-head"><h3 class="ct-card-title">前置校验</h3><CollabPill :tone="v.badge.tone" :text="v.badge.text" /></div>
   <ul class="collab-check">
-    <li v-for="it in v.items" :key="it.label"><template v-if="it.bad"><CollabPill tone="bad" text="不过" /> <b>{{ it.label }}</b>：{{ it.errs }}</template><template v-else><CollabPill tone="ok" text="通过" /> {{ it.label }}</template></li>
+    <li v-for="it in v.items" :key="it.label"><CollabPill :tone="it.bad ? 'bad' : 'ok'" :text="it.bad ? '未通过' : '通过'" /><div>{{ it.label }}<p v-if="it.bad" class="field-msg err">{{ it.errs }}</p></div></li>
   </ul>
 </template>

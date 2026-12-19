@@ -287,20 +287,13 @@ pub fn full_init(
             //     任务的计划只在内存，库里没有跨进程的调度账本可清；崩溃残留的出路是
             //     服务启动水化段的写入标记回退（`dbnum_write_state`），不归绑定管。
 
-            // 3. 与 run_cli 同款：写前存储自检、增量水位表兼容检查、退役事件与 inst_relate 索引/回填。
+            // 3. 与 run_cli 同款：写前存储自检、增量水位表兼容检查、退役事件与 inst_relate 索引。
             aios_database::prepare_store_for_mutations(&[])
                 .await
                 .context("写前存储准备失败")?;
 
             // 先构建进程级 manager（监控目录解析 + IncrementHost，与房间模型无关）。
             let mgr = crate::db_api::manager().await?;
-
-            // 4. inst_relate 平表副本清扫（run_cli 同款：失败不阻断，出声）。
-            if let Err(error) =
-                aios_database::fast_model::pdms_inst::sweep_inst_relate_flat(&mgr.increment).await
-            {
-                eprintln!("inst_relate 平表副本清扫失败: {error}");
-            }
 
             // 4b. 恢复持久化队列暂停标志（与 run_cli 同口径：失败只告警不阻断）。
             match mgr.increment.restore_persisted_pause().await {
@@ -485,7 +478,7 @@ pub fn execute_manual(
                     .extend(model_retry_requeue_notice(&receipt.model_retry_released));
                 let (catalogue_reconcile, generator_reconcile) = if reconcile {
                     let catalogue =
-                        aios_database::fast_model::model_coverage::reconcile_catalogue_versions_now(
+                        aios_database::model::coverage::reconcile_catalogue_versions_now(
                             &mgr.increment,
                             EXECUTE_MANUAL_ORIGIN,
                         )
@@ -628,7 +621,7 @@ pub fn queue_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
 /// 释放进程内读缓存与模型生成输入长期持有的源文件句柄（连接层即可用，不拿锁）。
 ///
 /// 与 `increment_manager` 失联释放同一口径：`direct_tree`、`element_attributes`、
-/// `mdb_read_store`、`e3d_model_service::forget_all_cached_db_handles`。返回
+/// `mdb_read_store`、`model::service::forget_all_cached_db_handles`。返回
 /// `{tree, attr, read_view, model_input, total}`。Windows 上替换仍被打开的库文件
 /// 之前调用，避免 `PermissionError [WinError 5]`。
 #[pyfunction]
@@ -643,7 +636,7 @@ pub fn release_source_handles(py: Python<'_>) -> PyResult<Py<PyAny>> {
                 let read_view =
                     aios_database::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
                 let model_input =
-                    aios_database::fast_model::e3d_model_service::forget_all_cached_db_handles();
+                    aios_database::model::service::forget_all_cached_db_handles();
                 anyhow::Ok(json!({
                     "tree": tree,
                     "attr": attr,
@@ -730,8 +723,8 @@ struct ReceiptStamp {
 }
 
 fn snapshot_root_receipts(roots: &[String]) -> HashMap<String, Option<ReceiptStamp>> {
-    use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
+    use aios_database::model::service::parse_refno as parse_e3d_refno;
+    use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
 
     let store = ModelMemoryStore::global();
     roots
@@ -893,9 +886,9 @@ fn aggregate_root_outcomes(
 }
 
 async fn count_unique_instances_across_roots(roots: &[String]) -> anyhow::Result<usize> {
-    use aios_database::fast_model::e3d_model_service::parse_refno as parse_e3d_refno;
-    use aios_database::fast_model::model_memory_store::{ModelMemoryStore, ProjectionScope};
-    use aios_database::fast_model::model_read_pool::model_records_of_root;
+    use aios_database::model::service::parse_refno as parse_e3d_refno;
+    use aios_database::model::memory_store::{ModelMemoryStore, ProjectionScope};
+    use aios_database::model::read_pool::model_records_of_root;
 
     let store = ModelMemoryStore::global();
     let allow_durable = !aios_database::options::data_face().is_read_through()
@@ -1577,7 +1570,7 @@ pub fn dbnum_roots(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::fast_model::model_coverage::generation_roots_cache_current;
+                use aios_database::model::coverage::generation_roots_cache_current;
                 use aios_database::runtime_exec::model_dbnum_ensure::{
                     current_roots, task_roots,
                 };
@@ -1642,14 +1635,14 @@ pub fn backfill_lod1(py: Python<'_>, dbnums: Vec<u32>) -> PyResult<Py<PyAny>> {
                 anyhow::ensure!(!dbnums.is_empty(), "dbnums 不能为空");
                 let mesh_dir = aios_database::options::meshes_dir_for(&db_option().await?);
                 tokio::task::spawn_blocking(move || {
-                    aios_database::fast_model::mesh_lod1::prepare_canonical_lod1(&mesh_dir)
+                    aios_database::model::mesh_lod1::prepare_canonical_lod1(&mesh_dir)
                 })
                 .await
                 .map_err(|error| anyhow::anyhow!("标准图元粗网格预生成任务异常结束: {error}"))?;
                 let service =
-                    aios_database::fast_model::e3d_model_service::E3dModelService::from_current()
+                    aios_database::model::service::E3dModelService::from_current()
                         .await?;
-                let mut total = aios_database::fast_model::mesh_lod1::Lod1BackfillReport::default();
+                let mut total = aios_database::model::mesh_lod1::Lod1BackfillReport::default();
                 for dbnum in dbnums {
                     match service.backfill_lod1(dbnum, &|_, _| {}).await {
                         Ok(report) => total.absorb(report),
@@ -1678,7 +1671,7 @@ pub fn wait_durable(py: Python<'_>, dbnum: u32, timeout_secs: f64) -> PyResult<P
                     "timeout_secs 必须为正有限数，收到 {timeout_secs}"
                 );
                 let flush =
-                    aios_database::fast_model::model_write_behind::wait_until_model_rows_are_durable(
+                    aios_database::model::write_behind::wait_until_model_rows_are_durable(
                         dbnum,
                         Duration::from_secs_f64(timeout_secs),
                     )
@@ -1704,7 +1697,7 @@ pub fn node_status(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
         .detach(|| {
             runtime().block_on(async {
                 let refno_enum = parse_refno_enum(&refno)?;
-                let node = aios_database::fast_model::e3d_model_service::parse_refno(
+                let node = aios_database::model::service::parse_refno(
                     &refno_enum.to_pdms_str(),
                 )?;
                 let tree = crate::db_api::direct_tree().await?;
@@ -1760,7 +1753,7 @@ pub fn records(
     let value = py
         .detach(|| {
             runtime().block_on(async {
-                use aios_database::fast_model::model_types::parse_refno as parse_e3d_record_refno;
+                use aios_database::model::types::parse_refno as parse_e3d_record_refno;
                 use aios_database::model_domain::model_read_route::route_for;
                 use aios_database::runtime_exec::model_records::{
                     CollectedRecords, collect_model_records, fetch_group_records,
@@ -1893,15 +1886,15 @@ pub fn gen_history(
 ) -> PyResult<Py<PyAny>> {
     ensure_connected()?;
     let selector =
-        aios_database::fast_model::historical_model::parse_selector(sesno, time.as_deref())
+        aios_database::history::historical_model::parse_selector(sesno, time.as_deref())
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let refno =
-        aios_database::fast_model::e3d_model_service::parse_refno(&clean_refno_text(&refno))
+        aios_database::model::service::parse_refno(&clean_refno_text(&refno))
             .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
     let result = py
         .detach(|| {
-            runtime().block_on(aios_database::fast_model::historical_model::generate_historical(
-                aios_database::fast_model::historical_model::HistoricalModelRequest {
+            runtime().block_on(aios_database::history::historical_model::generate_historical(
+                aios_database::history::historical_model::HistoricalModelRequest {
                     dbnum,
                     refno,
                     selector,
@@ -1934,7 +1927,7 @@ pub fn query_history(
         .detach(|| {
             runtime().block_on(async {
                 let store =
-                    aios_database::fast_model::historical_model::HistoricalModelStore::global()
+                    aios_database::history::historical_model::HistoricalModelStore::global()
                         .await?;
                 if tool == "attributes" {
                     let args_obj = arguments
@@ -1968,7 +1961,7 @@ pub fn drop_history(py: Python<'_>, snapshot_key: String) -> PyResult<()> {
     py.detach(|| {
         runtime().block_on(async {
             let store =
-                aios_database::fast_model::historical_model::HistoricalModelStore::global().await?;
+                aios_database::history::historical_model::HistoricalModelStore::global().await?;
             store.drop_snapshot(&snapshot_key).await
         })
     })
@@ -1999,11 +1992,11 @@ pub fn update_aabbs(
                 mgr.increment.require_model_generation()?;
                 let refnos = parse_refnos(refnos);
                 let changes = if durable {
-                    aios_database::fast_model::aabb_refresh::
+                    aios_database::spatial::aabb_refresh::
                         update_inst_relate_aabbs_by_refnos_incremental(&refnos, replace)
                     .await?
                 } else {
-                    aios_database::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos(
+                    aios_database::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos(
                         &refnos, replace,
                     )
                     .await?
@@ -2090,7 +2083,7 @@ pub fn delete_subtree(
                     ModelReadRoute, route_for, scope_memory_only,
                 };
                 use aios_database::runtime_exec::model_scope_regen::discard_covered_by;
-                use aios_database::fast_model::e3d_model_service::E3dModelService;
+                use aios_database::model::service::E3dModelService;
 
                 let mgr = crate::db_api::manager().await?.clone();
                 mgr.increment.require_model_generation()?;
@@ -2381,7 +2374,7 @@ pub fn export_glb(
             let base = aios_database::options::meshes_dir();
             let dir = match lod {
                 0 => base,
-                1 => aios_database::fast_model::mesh_lod1::lod1_dir(&base),
+                1 => aios_database::model::mesh_lod1::lod1_dir(&base),
                 other => anyhow::bail!("lod 只支持 0 或 1，收到 {other}"),
             };
             let mesh_path = dir.join(format!("{geo_hash}.mesh"));
@@ -2501,8 +2494,7 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                 if inst_refnos.is_empty() {
                     // 空结果分两种，必须说得出是哪种（plant-ui P3 同款纪律：anc 未
                     // 回填响亮失败带自愈指引，不静默降级）。存量行 anc 未回填的库上
-                    // 子树收集会漏行；gen-model 启动序列的 backfill_inst_relate_anc
-                    // 幂等自愈，只连库不启服务的调试进程才看得到未回填态。探针与
+                    // 子树收集会漏行。探针与
                     // rs-core `inst_relate_anc_ready` 同口径（LIMIT 1，全回填库扫
                     // 不到即通过；只在空结果分支付这一次扫描成本）。
                     let unfilled = crate::db_api::take_json(
@@ -2513,8 +2505,8 @@ pub fn export_obj(py: Python<'_>, refno: String, dir: PathBuf) -> PyResult<Py<Py
                     .await?;
                     if unfilled.as_array().is_some_and(|rows| !rows.is_empty()) {
                         anyhow::bail!(
-                            "库里还有 anc 未回填的 inst_relate 行，子树收集不可信——\
-                             先启动一次 gen-model（启动回填幂等自愈）再导"
+                            "库里还有 anc 未回填的 inst_relate 行（没迁移过的老库），子树收集不可信——\
+                             这类行不再自动回填，先重新生成该库的模型再导"
                         );
                     }
                     anyhow::bail!(
@@ -2817,7 +2809,7 @@ pub fn names(py: Python<'_>, refno: String) -> PyResult<Py<PyAny>> {
 pub fn tree_status(py: Python<'_>) -> PyResult<Py<PyAny>> {
     ensure_connected()?;
     let value = py
-        .detach(|| runtime().block_on(aios_database::fast_model::aabb_tree::spatial_tree_status()));
+        .detach(|| runtime().block_on(aios_database::spatial::aabb_tree::spatial_tree_status()));
     pythonized(py, &value)
 }
 
@@ -2867,11 +2859,11 @@ pub fn persist(py: Python<'_>, force: bool) -> PyResult<bool> {
     py.detach(|| {
         runtime().block_on(async {
             if force {
-                aios_database::fast_model::spatial_state::ensure_spatial_ready()?;
-                aios_database::fast_model::aabb_tree::persist_aabb_tree().await?;
+                aios_database::spatial::state::ensure_spatial_ready()?;
+                aios_database::spatial::aabb_tree::persist_aabb_tree().await?;
                 anyhow::Ok(true)
             } else {
-                aios_database::fast_model::aabb_tree::persist_aabb_tree_if_dirty().await
+                aios_database::spatial::aabb_tree::persist_aabb_tree_if_dirty().await
             }
         })
     })
@@ -2883,7 +2875,7 @@ pub fn persist(py: Python<'_>, force: bool) -> PyResult<bool> {
 pub fn rebuild(py: Python<'_>) -> PyResult<()> {
     ensure_full()?;
     py.detach(|| {
-        runtime().block_on(aios_database::fast_model::aabb_tree::rebuild_tree_from_pointers())
+        runtime().block_on(aios_database::spatial::aabb_tree::rebuild_tree_from_pointers())
     })
     .map_err(anyhow_to_py)
 }
@@ -2964,7 +2956,7 @@ mod tests {
     use aios_database::runtime_exec::on_demand_model::{
         ModelGenerationInProgress, ModelStaleAfterGeneration, ScopeRootFailure,
     };
-    use aios_database::fast_model::model_memory_store::OverlayRejected;
+    use aios_database::model::memory_store::OverlayRejected;
     use serde_json::json;
 
     const OURS: (&str, &str, &str) = ("AvevaMarineSample", "1516", "127.0.0.1:8071");

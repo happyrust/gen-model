@@ -196,15 +196,18 @@ pub fn refno_u64(root: &str) -> u64 {
 }
 
 /// WARN 与只记不判的不挡。样本写在运行目录的 `budget.json`。
-pub fn check_increment_budget(service: &mut Service, run_dir: &Path, case_name: &str) {
-    let _ = service.child.kill();
-    let _ = service.child.wait();
+pub fn check_increment_budget(run_dir: &Path, case: &Case) {
+    let case_name = &case.name;
     let script = repo().join("scripts/increment_budget.py");
     let out = run_dir.join("budget.json");
-    let output = Command::new("python")
-        .arg(&script)
-        .arg("collect")
-        .arg(run_dir)
+    let mut command = Command::new("python");
+    command.arg(&script).arg("collect").arg(run_dir);
+    if case.registry.iter().any(|id| id == "INC-I04")
+        && std::env::var("AIOS_REPLAY_CHECK_LOCAL_I04").as_deref() == Ok("1")
+    {
+        command.arg("--local-i04");
+    }
+    let output = command
         .arg("--case")
         .arg(case_name)
         .arg("--out")
@@ -627,11 +630,43 @@ pub fn assert_task_history(service: &Service, case: &Case, step: &Step, what: &s
     eprintln!("  [{what}] 任务 {task_id} 重启后仍在，?before= 翻出 {} 条更早的，变化清单 {total} 条含根 {root}", older.len());
 }
 
+/// 只移动世界坐标和世界包围盒。身份、局部几何、旋转和缩放仍走原有逐行对拍。
+pub fn translated_records_differ(
+    before: &[Value],
+    after: &[Value],
+    shift: [f64; 3],
+    tolerance: f64,
+) -> Option<String> {
+    if before.is_empty() {
+        return Some("平移基线为空".into());
+    }
+    let mut expected = before.to_vec();
+    for item in &mut expected {
+        if item["refno"].is_null() {
+            return Some("平移基线缺少 refno".into());
+        }
+        for path in ["/world_trans/translation", "/world_aabb/mins", "/world_aabb/maxs"] {
+            let Some(coords) = item.pointer_mut(path).and_then(Value::as_array_mut)
+                .filter(|v| v.len() == 3) else {
+                return Some(format!("平移基线缺少三维坐标 {path}"));
+            };
+            for (coord, delta) in coords.iter_mut().zip(shift) {
+                let Some(x) = coord.as_f64() else {
+                    return Some(format!("平移基线 {path} 含非数值坐标"));
+                };
+                *coord = Value::from(x + delta);
+            }
+        }
+    }
+    records_differ(&expected, after, tolerance)
+}
+
 pub fn compare_with_stash(
     service: &Service,
     stash: &BTreeMap<(u32, String), Vec<Value>>,
     at: u32,
     tolerance: f64,
+    translations: &BTreeMap<String, [f64; 3]>,
     what: &str,
 ) {
     let stashed: Vec<_> = stash
@@ -639,15 +674,23 @@ pub fn compare_with_stash(
         .filter(|((sesno, _), _)| *sesno == at)
         .collect();
     assert!(!stashed.is_empty(), "[{what}] 没有在 sesno {at} 存过任何根的行（前面的步要带 stash_records）");
+    for root in translations.keys() {
+        assert!(stash.contains_key(&(at, root.clone())), "[{what}] 根 {root} 没有 sesno {at} 的平移基线");
+    }
     let mut problems = Vec::new();
     for ((_, root), before) in stashed {
+        let shift = translations.get(root);
+        let compare = |now: &[Value]| match shift {
+            Some(delta) => translated_records_differ(before, now, *delta, tolerance),
+            None => records_differ(before, now, tolerance),
+        };
         match service.records_items(root) {
-            Some((source, now)) => match records_differ(before, &now, tolerance) {
+            Some((source, now)) => match compare(&now) {
                 Some(diff) => problems.push(format!(
-                    "根 {root} 现在的行（source={source}）与 sesno {at} 时存下的不同：{diff}"
+                    "根 {root} 现在的行（source={source}）与 sesno {at} 的预期不同（平移 {shift:?}）：{diff}"
                 )),
                 None => eprintln!(
-                    "  [{what}] 根 {root} {} 行与 sesno {at} 时相等（source={source}）",
+                    "  [{what}] 根 {root} {} 行符合 sesno {at} 基线（平移 {shift:?}，source={source}）",
                     now.len()
                 ),
             },
@@ -660,6 +703,10 @@ pub fn compare_with_stash(
         problems.join("\n"),
         service.stdout_path.display()
     );
+}
+
+pub fn is_durable_record_source(source: &str) -> bool {
+    matches!(source, "model-database" | "model-memory+rocksdb-fallback")
 }
 
 pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Restart, what: &str) {
@@ -682,36 +729,44 @@ pub fn restart_parity(service: &mut Service, case: &Case, to: u32, restart: &Res
             problems.push(format!("根 {root} 重启后不在索引里"));
             continue;
         };
+        if restart.cold_read_only && (after.is_empty() || !is_durable_record_source(&source)) {
+            problems.push(format!("根 {root} 未读到持久记录（source={source}，{} 行）", after.len()));
+        }
         if let Some(diff) = records_differ(&before[root], &after, restart.tolerance) {
             problems.push(format!("根 {root} 重启后库上行（source={source}）与重启前不同：{diff}"));
         } else {
             log.push(format!("{root} 冷读 {} 行相等（source={source}）", after.len()));
         }
-        let first = service.post("model/generate", serde_json::json!({ "refno": root }));
-        let first_status = first.get("status").and_then(Value::as_str).unwrap_or("");
-        let second = service.post("model/generate", serde_json::json!({ "refno": root }));
-        let second_status = second.get("status").and_then(Value::as_str).unwrap_or("");
-        if !matches!(first_status, "Generated" | "AlreadyAvailable")
-            || second_status != "AlreadyAvailable"
-        {
-            problems.push(format!(
-                "根 {root} 重启后 /model/generate → {first_status} / {second_status}，期望 Generated|AlreadyAvailable / AlreadyAvailable"
-            ));
-        }
-        match service.records_items(root) {
-            Some((source, reprimed)) => {
-                if let Some(diff) =
-                    records_differ(&before[root], &reprimed, restart.reprime_tolerance)
-                {
-                    problems.push(format!("根 {root} 重启 + 补常驻重算后（source={source}）与重启前不同：{diff}"));
-                } else {
-                    log.push(format!(
-                        "{root} 补常驻（{first_status} / {second_status}）后 {} 行相等（source={source}）",
-                        reprimed.len()
-                    ));
-                }
+    }
+    // 全部根冷读完再允许补算，避免生成一个根影响另一个根的冷读结果。
+    if !restart.cold_read_only && problems.is_empty() {
+        for root in &restart.records_equal {
+            let first = service.post("model/generate", serde_json::json!({ "refno": root }));
+            let first_status = first.get("status").and_then(Value::as_str).unwrap_or("");
+            let second = service.post("model/generate", serde_json::json!({ "refno": root }));
+            let second_status = second.get("status").and_then(Value::as_str).unwrap_or("");
+            if !matches!(first_status, "Generated" | "AlreadyAvailable")
+                || second_status != "AlreadyAvailable"
+            {
+                problems.push(format!(
+                    "根 {root} 重启后 /model/generate → {first_status} / {second_status}，期望 Generated|AlreadyAvailable / AlreadyAvailable"
+                ));
             }
-            None => problems.push(format!("根 {root} 补常驻后不在索引里")),
+            match service.records_items(root) {
+                Some((source, reprimed)) => {
+                    if let Some(diff) =
+                        records_differ(&before[root], &reprimed, restart.reprime_tolerance)
+                    {
+                        problems.push(format!("根 {root} 重启 + 补常驻重算后（source={source}）与重启前不同：{diff}"));
+                    } else {
+                        log.push(format!(
+                            "{root} 补常驻（{first_status} / {second_status}）后 {} 行相等（source={source}）",
+                            reprimed.len()
+                        ));
+                    }
+                }
+                None => problems.push(format!("根 {root} 补常驻后不在索引里")),
+            }
         }
     }
     for line in &log {
@@ -758,6 +813,48 @@ fn health_unmet(health: &Value, expect: &HealthExpect) -> Option<String> {
             actual.map_or_else(|| "（没有）".to_string(), Value::to_string)
         )
     })
+}
+
+/// 未返回单元清单的回执不能证明零单元、零失败或某个根未参与。
+fn task_units(task: &Value, required: bool) -> Result<&[Value], String> {
+    let Some(units) = task.pointer("/result/units").and_then(Value::as_array) else {
+        return if required {
+            Err("任务回执缺少 result.units 数组".into())
+        } else {
+            Ok(&[])
+        };
+    };
+    if required {
+        for (index, unit) in units.iter().enumerate() {
+            if unit["root_refno"].as_str().is_none_or(|root| root.trim().is_empty())
+                || !matches!(unit["status"].as_str(), Some("generated" | "failed"))
+            {
+                return Err(format!("result.units[{index}] 的根或状态无效"));
+            }
+        }
+    }
+    Ok(units)
+}
+
+#[test]
+fn empty_unit_expectations_need_an_explicit_valid_list() {
+    use serde_json::json;
+    for task in [
+        json!({}),
+        json!({"result": {}}),
+        json!({"result": {"units": null}}),
+        json!({"result": {"units": {}}}),
+        json!({"result": {"units": [{}]}}),
+        json!({"result": {"units": [{"root_refno": "1/1"}]}}),
+        json!({"result": {"units": [{"root_refno": "", "status": "generated"}]}}),
+        json!({"result": {"units": [{"root_refno": "1/1", "status": "unknown"}]}}),
+    ] {
+        assert!(task_units(&task, true).is_err(), "{task}");
+    }
+    assert!(task_units(&json!({"result": {"units": []}}), true).unwrap().is_empty());
+    assert!(task_units(&json!({"state": "queued"}), false).unwrap().is_empty());
+    let failed = json!({"result": {"units": [{"root_refno": "1/1", "status": "failed"}]}});
+    assert_eq!(task_units(&failed, true).unwrap().len(), 1);
 }
 
 fn task_brief(task: &Value) -> String {
@@ -866,8 +963,9 @@ pub fn assert_companion_tasks(
             std::thread::sleep(Duration::from_millis(1000));
         };
         eprintln!("  [{tag}] {}（等了 {:.1}s）", task_brief(&task), started.elapsed().as_secs_f64());
-        let units = task.pointer("/result/units").and_then(Value::as_array).cloned().unwrap_or_default();
-        for unit in &units {
+        let units = task_units(&task, expect.units_exactly.is_some())
+            .unwrap_or_else(|reason| panic!("[{tag}] {reason}"));
+        for unit in units {
             let shift = aabb_shift_of(unit)
                 .map(|(mins, maxs)| format!(" 包围盒 min 位移 {mins:?} max 位移 {maxs:?}"))
                 .unwrap_or_default();
@@ -1004,16 +1102,31 @@ pub fn assert_companion_tasks(
         );
         eprintln!("  [{tag}] 断言全过");
         if let Some(at) = expect.records_equal_to_step {
-            compare_with_stash(service, stash, at, expect.records_equal_tolerance.unwrap_or(0.5), &tag);
+            compare_with_stash(service, stash, at, expect.records_equal_tolerance.unwrap_or(0.5), &BTreeMap::new(), &tag);
         }
     }
 }
 
-pub fn health_and_log_problems(service: &mut Service, step: &Step, what: &str) -> Vec<String> {
+pub fn health_and_log_problems(service: &mut Service, dbnum: u32, step: &Step, what: &str) -> Vec<String> {
     let mut problems = Vec::new();
+    if let Some(expected) = &step.expect_model_generator {
+        let actual = service.model_generator(dbnum);
+        let expected = if expected == "initial" {
+            service.initial_generator.as_deref().expect("初始化缺少生成器指纹")
+        } else {
+            expected.as_str()
+        };
+        if actual.as_deref() != Some(expected) {
+            problems.push(format!("model_generator={actual:?}，期望 {expected}"));
+        } else {
+            eprintln!("  [{what}] model_generator 与预期一致");
+        }
+    }
+    // 同一步的健康和日志检查共用截止时间。健康失败后仍查已产生的日志，
+    // 避免每个缺失的关键字再消耗一轮完整超时。
     let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+    let deadline = Instant::now() + timeout;
     if !step.expect_health.is_empty() {
-        let deadline = Instant::now() + timeout;
         loop {
             service.assert_alive(what);
             let health = service.get("health").unwrap_or(Value::Null);
@@ -1037,7 +1150,8 @@ pub fn health_and_log_problems(service: &mut Service, step: &Step, what: &str) -
         }
     }
     for needle in &step.log_must_contain {
-        match service.wait_for_log_after_mark(needle, timeout, what) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match service.wait_for_log_after_mark(needle, remaining, what) {
             Some(line) => eprintln!("  [{what}] 日志里有：{}", truncate(&line, 200)),
             None => problems.push(format!(
                 "{timeout:?} 内这一步开始之后的日志里没出现「{needle}」"
@@ -1056,18 +1170,10 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
             catalogue_timeout,
             what,
         );
-        let stale = snapshot
-            .get("stale_catalogue_dbnums")
-            .and_then(Value::as_array)
-            .map(|items| items.len())
-            .unwrap_or(0);
-        assert_eq!(stale, 0, "[{what}] 域外的库不该进点名 → 收窗 → 反查：stale_catalogue_dbnums 应空，实际 {snapshot:?}");
-        let planned = snapshot
-            .pointer("/catalogue_cascade/roots")
-            .and_then(Value::as_object)
-            .map(|roots| roots.len())
-            .unwrap_or(0);
-        assert_eq!(planned, 0, "[{what}] 域外落后库本进程不排工，反查却排了 {planned} 个库的根：{snapshot:?}");
+        assert!(
+            crate::harness::catalogue_reconcile_is_quiet(&snapshot),
+            "[{what}] 域外库落后时域内应无过期目录、反查或落款任务：{snapshot}"
+        );
         let log = fs::read_to_string(&service.stdout_path).unwrap_or_default();
         let noisy = log
             .lines()
@@ -1082,6 +1188,9 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
     }
     if !step.expect_catalogue_stamp_only.is_empty() {
         let snapshot = service.wait_catalogue_stamp_only(&step.expect_catalogue_stamp_only, catalogue_timeout, what);
+        assert_eq!(snapshot["trigger"], "periodic", "[{what}] 应由周期复核触发");
+        assert_eq!(snapshot["catalogue_cascade_degraded"], false, "[{what}] 目录反查降级：{snapshot}");
+        assert_eq!(snapshot["unreadable_catalogue_dbnums"], 0, "[{what}] 目录读取失败：{snapshot}");
         eprintln!(
             "  [{what}] 目录版本核对（trigger={:?}）排了只盖落款的空任务 {:?}，stale={:?}",
             snapshot.get("trigger"),
@@ -1089,6 +1198,17 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
             snapshot.get("stale_catalogue_dbnums")
         );
         for dbnum in &step.expect_catalogue_stamp_only {
+            // 健康快照表示已经排队。落款和任务回执在执行完成后才有保证。
+            let end = service.watermark_row(*dbnum)
+                .and_then(|row| row["applied_sesno"].as_u64())
+                .and_then(|end| u32::try_from(end).ok())
+                .unwrap_or_else(|| panic!("[{what}] 目录任务缺少设计库 {dbnum} 的数据水位"));
+            let task = service.wait_terminal_task_for_intent(
+                *dbnum, end, Some("model_only"), catalogue_timeout, what,
+            ).unwrap_or_else(|| panic!("[{what}] 没有找到库 {dbnum} 到 {end} 的目录落款任务"));
+            assert_eq!(task["state"], "succeeded", "[{what}] 目录落款任务失败");
+            assert_eq!(task["result"]["units"], serde_json::json!([]), "[{what}] 空任务不应生成模型单元");
+            eprintln!("  [{what}] 库 {dbnum} 的目录落款任务 {} 成功，0 个模型单元", task["task_id"]);
             let rows = service.store_rows(&format!("SELECT model_catalogue_sessions FROM dbnum_watermark:{dbnum};"));
             let stamps = rows
                 .first()
@@ -1112,10 +1232,16 @@ pub fn assert_catalogue_reconcile(service: &mut Service, step: &Step, what: &str
                     actual.is_some_and(|ses| ses > min_sesno),
                     "[{what}] dbnum {dbnum} 的目录 {cata_dbnum} 落款期望 > {min_sesno}，实际 {stamps:?}"
                 );
+                let window = snapshot["catalogue_windows"].as_array().and_then(|windows| {
+                    windows.iter().find(|window| window["dbnum"] == cata_dbnum)
+                }).unwrap_or_else(|| panic!("[{what}] 快照中没有目录 {cata_dbnum} 的变更窗口：{snapshot}"));
+                assert_eq!(actual, window["target_sesno"].as_u64(),
+                    "[{what}] 设计库 {dbnum} 的目录 {cata_dbnum} 落款应等于复核目标版本");
             }
             eprintln!("  [{what}] dbnum {dbnum} 落款已盖上：{stamps:?}");
         }
-        let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
+        let at = snapshot["at"].as_str().filter(|at| !at.is_empty())
+            .unwrap_or_else(|| panic!("[{what}] 目录复核缺少时间戳：{snapshot}"));
         service.wait_catalogue_quiet(at, catalogue_timeout, what);
     }
 }
@@ -1135,7 +1261,7 @@ pub fn check_rvm_compare(service: &mut Service, step: &Step, label: &str, what: 
 
 pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) {
     {
-        let mut problems = health_and_log_problems(service, step, what);
+        let mut problems = health_and_log_problems(service, case.dbnum, step, what);
         assert_catalogue_reconcile(service, step, what);
         let end = step.race.as_ref().map_or(step.to, |race| race.next);
         if let Some(race) = &step.race {
@@ -1186,6 +1312,7 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             );
         }
         if !step.unit_kinds.is_empty()
+            || step.expect_failed_roots.is_some()
             || step.task_state.is_some()
             || step.unit_count.is_some()
             || step.expect_intent.is_some()
@@ -1257,7 +1384,23 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     task.get("end_sesno").and_then(Value::as_i64)
                 );
             }
-            let units = task.pointer("/result/units").and_then(Value::as_array).cloned().unwrap_or_default();
+            let requires_list = step.unit_count.is_some()
+                || step.expect_failed_roots.is_some()
+                || !step.units_absent.is_empty();
+            let units = task_units(&task, requires_list)
+                .unwrap_or_else(|reason| panic!("[{what}] {reason}，任务 {}", task["task_id"]));
+            if let Some(expected) = &step.expect_failed_roots {
+                let mut failed: Vec<_> = units.iter()
+                    .filter(|unit| unit["status"] == "failed")
+                    .map(|unit| unit["root_refno"].as_str().unwrap_or("?"))
+                    .collect();
+                failed.sort_unstable();
+                let mut expected: Vec<_> = expected.iter().map(String::as_str).collect();
+                expected.sort_unstable();
+                if failed != expected {
+                    problems.push(format!("失败根 {failed:?}，期望 {expected:?}"));
+                }
+            }
             if let Some(expected) = step.unit_count {
                 if units.len() != expected {
                     problems.push(format!(
@@ -1327,7 +1470,26 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             {
                 eprintln!("  [{what}] {line}");
             }
-            for unit in &units {
+            let mut omitted = 0;
+            for unit in units {
+                let root = unit.get("root_refno").and_then(Value::as_str).unwrap_or("?");
+                if units.len() > 32 && !step.unit_kinds.contains_key(root)
+                    && !step.records_translation.contains_key(root)
+                    && !step.geometry_counts.contains_key(root)
+                    && !step.geometry_moved.contains_key(root)
+                    && !step.geometry_sample.contains_key(root)
+                    && !step.aabb_shift.contains_key(root)
+                    && !step.rooms_changed.contains_key(root)
+                    && unit["status"] == "generated"
+                    && unit["unit_fallback_reason"].is_null()
+                    && unit["transform_fallback_reason"].is_null()
+                    && ["added", "removed", "moved"].iter().all(|k| {
+                        unit["geometry_diff"][*k].as_u64().unwrap_or(0) == 0
+                    })
+                {
+                    omitted += 1;
+                    continue;
+                }
                 let fallback: Vec<String> = ["unit_fallback_reason", "transform_fallback_reason"]
                     .iter()
                     .filter_map(|key| {
@@ -1360,6 +1522,9 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
                     unit.pointer("/geometry_diff/sample").unwrap_or(&Value::Null),
                     fallback.concat(),
                 );
+            }
+            if omitted != 0 {
+                eprintln!("  [{what}] 省略 {omitted} 个未报告几何变化的成功单元日志，共 {} 个单元", units.len());
             }
             for needle in &step.warnings_contain {
                 if !warnings_text.contains(needle.as_str()) {
@@ -1532,6 +1697,10 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             }
         }
         for root in &step.records_absent {
+            let residue = service.previous_member_residue(root);
+            if !residue.is_empty() {
+                problems.push(format!("根 {root} 删除前的成员仍有模型行或房间边 {residue:?}"));
+            }
             if let Some(count) = service.records_count(root) {
                 if count != 0 {
                     problems.push(format!("根 {root} /model/records 应为空，实际 {count} 行"));

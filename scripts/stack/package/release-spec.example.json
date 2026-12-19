@@ -31,7 +31,7 @@
   "_comment_deploy_tools": "deploy_tools_dir（可选，缺省空串表示包根目录）；copy_vc_runtime_to_tools_dir（可选，打包了 deploy_*_exe 且不在 bin/ 下时缺省 true，把 VC++ 运行时 DLL 一并拷到工具所在目录）；deploy_agent_version（可选，缺省读 exe 文件版本或 0.1.0）；deploy_agent_kind（可选，缺省 headless）。",
   "deploy_tools_dir": "",
   "copy_vc_runtime_to_tools_dir": true,
-  "_comment_config_keys": "后端配置模板里的账号口令（两项都可以不写，不写就是下面这两个缺省值）。backend_config_blank_keys：出包时把值清成空串的顶层键（行留着——后端解析配置时这些键不能缺）；缺省是 MySQL、普华库各自的账号和口令，后端用不到它们，rs-server 的配置里入口本来就把它们写成空的。backend_config_keep_keys：带着值留在包里的账号口令键；缺省是数据库（SurrealDB）那一对，入口起数据库时要读。清完之后，模板里名字像口令 / 令牌的键（password、pwd、secret、token、ukey、api_key…）还带着值、又不在 keep 名单里，脚本报错不出包。脚本只说键名，值不显示、不进清单。",
+  "_comment_config_keys": "后端配置模板里的账号口令（两项都可以不写，不写就是下面这两个缺省值）。backend_config_blank_keys：出包时把值清成空串的顶层键（行留着——后端解析配置时这些键不能缺）；缺省是 MySQL、布置平台库各自的账号和口令，后端用不到它们，rs-server 的配置里入口本来就把它们写成空的。backend_config_keep_keys：带着值留在包里的账号口令键；缺省是数据库（SurrealDB）那一对，入口起数据库时要读。清完之后，模板里名字像口令 / 令牌的键（password、pwd、secret、token、ukey、api_key…）还带着值、又不在 keep 名单里，脚本报错不出包。脚本只说键名，值不显示、不进清单。",
   "backend_config_blank_keys": ["user", "password", "puhua_database_user", "puhua_database_password"],
   "backend_config_keep_keys": ["v_user", "v_password"],
   "_comment_backend_resource_files": "backend_resource_files（可以不写）：sources.backend_resource 根下要带进包的文件，放在包里的 resource\\ 根下，入口起后端之前拷进后端的工作目录。缺省是 PBS 重建要的两张配置表；缺一张不出包；写成空数组 = 一张不带。",

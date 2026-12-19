@@ -1934,7 +1934,7 @@ fn fixture_snapshot(
     // Model rows are looked up by field, not by graph hop: `inst_relate` is written as a
     // plain table (`INSERT IGNORE`, no `RELATION` — the baked-solid row has no `out`), so
     // `pe->inst_relate` is empty by construction, and `geo_relate` hangs off `inst_info`,
-    // not `pe` (`model_db_adapter::RowBatch::render`). The rows carry the source element
+    // not `pe` (`model::db_adapter::RowBatch::render`). The rows carry the source element
     let sql = format!(
         "LET $ids = array::union([{records}], (SELECT VALUE id FROM pe WHERE name IN [{names}])); \
          LET $unrelated = [{unrelated}]; \

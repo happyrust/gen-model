@@ -11,7 +11,7 @@ use aios_database::runtime_exec::increment_host::InitializationNotReady;
 use aios_database::runtime_exec::on_demand_model::{
     ModelGenerationInProgress, ModelStaleAfterGeneration,
 };
-use aios_database::fast_model::spatial_query;
+use aios_database::spatial::query;
 use crate::{ApiError, AppState, ServiceIdentity};
 use super::*;
 
@@ -20,7 +20,7 @@ use super::*;
 /// → 400 `bad_request`。
 #[test]
 fn datacenter_deletes_filter_validates_the_query_string() {
-    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let empty = datacenter_deletes_filter(&DatacenterDeletesReq::default()).expect("empty ok");
     assert_eq!(empty, DeleteRecordFilter::default());
     let full = datacenter_deletes_filter(&DatacenterDeletesReq {
@@ -101,7 +101,7 @@ fn datacenter_deletes_filter_validates_the_query_string() {
 /// `zone_unassigned`、与 `zone_refno` 同给 → 400；树只收 `dbnum` / `reason`，`reason` 同一道校验。
 #[test]
 fn datacenter_delete_tree_and_unassigned_filters() {
-    use aios_database::fast_model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
+    use aios_database::model::datacenter_delete_reader::{DeleteReason, DeleteRecordFilter};
     let unassigned = datacenter_deletes_filter(&DatacenterDeletesReq {
         unassigned: Some(true),
         dbnum: Some(7997),
@@ -167,8 +167,8 @@ fn datacenter_delete_tree_and_unassigned_filters() {
 /// 只给一个、类别写错、缺 `dbnum` → 400；`rows=0` 只出单元汇总。
 #[test]
 fn name_diff_request_validates_the_query_string() {
-    use aios_database::fast_model::name_diff::Category;
-    use aios_database::fast_model::name_diff_source::UnchangedRows;
+    use aios_database::history::name_diff::Category;
+    use aios_database::history::name_diff_source::UnchangedRows;
     let uri = "http://local/api/v1/name-diff?project=P&dbnum=8000&a=787&b=788\
                &refno=24384/26600&refno=24384_26601,24384/26602&category=added,Modified\
                &unchanged=all&rows=0&limit=20&cursor=40";
@@ -322,6 +322,88 @@ fn plant_ui_web_bundle_contains_bootstrap_and_runtime_assets() {
 }
 
 #[test]
+fn plant_ui_wasm_accept_encoding_brotli_parsing() {
+    let headers = |value: Option<&str>| {
+        let mut map = axum::http::HeaderMap::new();
+        if let Some(value) = value {
+            map.insert(header::ACCEPT_ENCODING, HeaderValue::from_str(value).unwrap());
+        }
+        map
+    };
+    assert!(accepts_brotli(&headers(Some("gzip, deflate, br, zstd"))));
+    assert!(accepts_brotli(&headers(Some("gzip;q=1.0, BR;q=0.5"))));
+    assert!(!accepts_brotli(&headers(None)));
+    assert!(!accepts_brotli(&headers(Some("gzip"))));
+    assert!(!accepts_brotli(&headers(Some("gzip, br;q=0"))));
+    assert!(!accepts_brotli(&headers(Some("gzip, br;q=0.000"))));
+    assert!(!accepts_brotli(&headers(Some("brotli"))));
+}
+
+async fn plant_ui_wasm_parts(
+    response: axum::response::Response,
+) -> (Option<String>, Option<String>, Option<String>, Vec<u8>) {
+    let headers = response.headers().clone();
+    let get = |name| headers.get(name).map(|v: &HeaderValue| v.to_str().unwrap().to_string());
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec();
+    (get(header::CONTENT_ENCODING), get(header::VARY), get(header::CONTENT_TYPE), body)
+}
+
+#[tokio::test]
+async fn plant_ui_wasm_embedded_brotli_only_when_accepted() {
+    let raw = embedded_web_asset(PLANT_UI_WASM_PATH).unwrap().bytes;
+    let (encoding, vary, content_type, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(None, true)).await;
+    assert_eq!(encoding.as_deref(), Some("br"));
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(content_type.as_deref(), Some("application/wasm"));
+    assert_eq!(body, PLANT_UI_WASM_BR);
+
+    let (encoding, vary, content_type, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(None, false)).await;
+    assert_eq!(encoding, None);
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(content_type.as_deref(), Some("application/wasm"));
+    assert_eq!(body, raw);
+}
+
+#[tokio::test]
+async fn plant_ui_wasm_disk_brotli_must_not_be_older_than_disk_wasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = dir.path().join("rs-plant_bg.wasm");
+    let br = dir.path().join("rs-plant_bg.wasm.br");
+    std::fs::write(&wasm, b"disk-raw").unwrap();
+    std::fs::write(&br, b"disk-br").unwrap();
+    let wasm_time = std::fs::metadata(&wasm).unwrap().modified().unwrap();
+    let set_br_time = |time| {
+        std::fs::OpenOptions::new().write(true).open(&br).unwrap().set_modified(time).unwrap();
+    };
+
+    set_br_time(wasm_time - Duration::from_secs(60));
+    let (encoding, vary, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding, None, "旧的磁盘 .br 不得配新的磁盘 .wasm");
+    assert_eq!(vary.as_deref(), Some("accept-encoding"));
+    assert_eq!(body, b"disk-raw");
+
+    set_br_time(wasm_time + Duration::from_secs(60));
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding.as_deref(), Some("br"));
+    assert_eq!(body, b"disk-br");
+
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), false)).await;
+    assert_eq!(encoding, None);
+    assert_eq!(body, b"disk-raw");
+
+    std::fs::remove_file(&br).unwrap();
+    let (encoding, _, _, body) =
+        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+    assert_eq!(encoding, None, "磁盘缺 .br 时不得回落到内嵌 br");
+    assert_eq!(body, b"disk-raw");
+}
+
+#[test]
 fn disk_served_virtual_hole_assets_get_executable_mime_types() {
     // 浏览器拒收 application/octet-stream 的 module Worker 脚本与 instantiateStreaming 的
     for path in [
@@ -455,10 +537,10 @@ fn dbnum_rows_carry_their_model_source_from_the_single_predicate() {
 fn lod_mesh_dir_maps_lod_to_a_policy_versioned_subdirectory_or_rejects() {
     let base = std::path::PathBuf::from("meshes");
     assert_eq!(lod_mesh_dir(base.clone(), 0).unwrap(), base);
-    assert_eq!(lod_mesh_dir(base.clone(), 1).unwrap(), base.join(aios_database::fast_model::mesh_lod1::LOD1_DIR));
+    assert_eq!(lod_mesh_dir(base.clone(), 1).unwrap(), base.join(aios_database::model::mesh_lod1::LOD1_DIR));
     assert_eq!(
         lod_mesh_dir(base.clone(), 1).unwrap(),
-        base.join(format!("lod1-v{}", aios_database::fast_model::mesh_lod1::LOD1_POLICY_VERSION))
+        base.join(format!("lod1-v{}", aios_database::model::mesh_lod1::LOD1_POLICY_VERSION))
     );
     for other in [2u8, 7, u8::MAX] {
         let error = lod_mesh_dir(base.clone(), other).unwrap_err();
@@ -491,7 +573,7 @@ fn generation_root_sesnos_line_up_with_the_roots() {
 
 #[test]
 fn model_records_report_read_and_total_time_in_a_server_timing_header() {
-    use aios_database::fast_model::model_read_pool::{ReadReport, ReadTally, ReadVia};
+    use aios_database::model::read_pool::{ReadReport, ReadTally, ReadVia};
     let [(name, value)] = records_timing(Duration::from_micros(123_456), Duration::from_millis(130), 1888, None);
     assert_eq!(name.as_str(), "server-timing");
     assert_eq!(value, "read;dur=123.5;desc=\"1888 rows\", total;dur=130.0");
@@ -699,7 +781,7 @@ fn health_advertises_the_dbnum_model_capabilities() {
 fn health_declares_node_versions_ancestor_placement() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_ancestor_placement"], true);
-    assert!(aios_database::fast_model::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
+    assert!(aios_database::history::node_versions::ANCESTOR_PLACEMENT_PROPAGATED);
 }
 
 /// `capabilities.mesh_purge_keeps_shared`（spec §4.1，GitHub #142）：清几何不带走别的根、别的库共用的东西。
@@ -714,7 +796,33 @@ fn health_declares_that_purging_geometry_keeps_what_other_scopes_share() {
 fn health_declares_node_versions_since_fastpath() {
     let capabilities = model_capabilities();
     assert_eq!(capabilities["node_versions_since_fastpath"], true);
-    assert!(aios_database::fast_model::node_versions::SINCE_FASTPATH_ENABLED);
+    assert!(aios_database::history::node_versions::SINCE_FASTPATH_ENABLED);
+}
+
+#[test]
+fn model_cache_health_exposes_complete_memory_ledger() {
+    let cache = aios_database::runtime_exec::runtime_status::model_cache_health(false);
+    assert!(cache.get("process_memory").is_some(), "{cache}");
+    assert!(cache["process_memory"].get("working_set_mb").is_some(), "{cache}");
+    assert!(cache["process_memory"].get("commit_mb").is_some(), "{cache}");
+    for key in [
+        "mdb_read_store",
+        "cata_closure_cache",
+        "window_plan_cache",
+        "resident_rooms",
+        "aabb_tree_entries",
+        "mdb_memory_store_elements",
+    ] {
+        assert!(cache.get(key).is_some(), "missing {key} in {cache}");
+    }
+    // 非阻塞读数：provider 锁被并行测试占住时是 null；读得到时必须带上限。
+    match &cache["mdb_read_store"] {
+        Value::Null => {}
+        Value::Object(mdb_read) => {
+            assert!(mdb_read.contains_key("max_entries"), "{cache}");
+        }
+        other => panic!("mdb_read_store must be null or object, got {other}"),
+    }
 }
 
 /// AMS 验收第 5 条（2026-11-19）：起进程后、或监听范围 / 数据面 / 模型就绪一变，按库统计要从头采，
@@ -1473,7 +1581,7 @@ fn group_generate_receipts_match_the_group_contract() {
 fn group_records_match_the_group_contract() {
     use aios_database::model_domain::group_membership::expand_group_on;
     use aios_database::model_domain::model_read_route::{ MemoryReason, ModelReadRoute, ModelReadSource, };
-    use aios_database::fast_model::model_record_reader::ModelRecord;
+    use aios_database::model::record_reader::ModelRecord;
     let r = RefU64::from_two_nums;
     let scope = expand_group_on(&group_contract_store(), r(2, 11)).unwrap();
     let record = |refno: RefU64, owner: RefU64, generic: &str| ModelRecord {
@@ -1739,9 +1847,55 @@ fn reinitialize_scope_never_gates_sys_meta() {
     );
 }
 
+#[test]
+fn spatial_room_intersections_are_opt_in_and_independent_of_leaf_selection() {
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/nearby/tree?x=0&y=0&z=0&radius=30&{args}")
+            .parse()
+            .unwrap();
+        let req = Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0;
+        tree_options(&req.leaves)
+    };
+    for args in [
+        "",
+        "include_intersecting_rooms=0",
+        "include_intersecting_rooms=false",
+    ] {
+        assert!(!parse(args).unwrap().include_intersecting_rooms);
+    }
+    for args in ["unit=7997_2", "other_noun=PANE", "leaf_page=1"] {
+        let options = parse(&format!("include_intersecting_rooms=1&tubes=1&{args}")).unwrap();
+        assert!(options.include_intersecting_rooms && options.tubes && options.only.is_some());
+    }
+    let error = parse("include_intersecting_rooms=maybe").unwrap_err();
+    assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
+fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
+    use aios_database::spatial::tree_view::{LeafSelector, room_tree_params};
+
+    let parse = |args: &str| {
+        let uri = format!("/api/v1/spatial/rooms/7997_1/tree?{args}").parse().unwrap();
+        Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0
+    };
+    let request = parse("leaf_page=2&tubes=1&radius=15&include_intersecting_rooms=1");
+    let options = tree_options(&request.leaves).unwrap();
+    assert_eq!(options.only, Some(LeafSelector::Page(2.try_into().unwrap())));
+    assert!(options.tubes && options.include_intersecting_rooms);
+    let room = RefU64::from_two_nums(7997, 1);
+    let params = room_tree_params(room, &request.query).unwrap();
+    assert_eq!(params.target, query::Target::Refno(room));
+    assert_eq!(params.radius, 15.0);
+    for args in ["leaf_page=0", "leaf_page=1&unit=7997_2", "leaf_page=1&other_noun=PANE"] {
+        let error = tree_options(&parse(args).leaves).unwrap_err();
+        assert_eq!(error.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+}
+
 #[tokio::test]
 async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
-    use aios_database::fast_model::spatial_state::SpatialTreeState;
+    use aios_database::spatial::state::SpatialTreeState;
     for state in [
         SpatialTreeState::Uninitialized,
         SpatialTreeState::Loading,
@@ -1750,12 +1904,12 @@ async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
         SpatialTreeState::DegradedReuse,
         SpatialTreeState::DegradedBlocked,
     ] {
-        let error: SpatialApiError = spatial_query::SpatialQueryError::NotReady(state).into();
+        let error: SpatialApiError = query::SpatialQueryError::NotReady(state).into();
         let response = error.into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{state:?}");
         assert_eq!(
             response.headers().get(header::RETRY_AFTER),
-            Some(&header::HeaderValue::from(spatial_query::RETRY_AFTER_SECS)),
+            Some(&header::HeaderValue::from(query::RETRY_AFTER_SECS)),
             "{state:?}"
         );
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.expect("503 body is readable");
@@ -1765,7 +1919,7 @@ async fn spatial_not_ready_is_a_503_with_retry_after_and_the_state_in_detail() {
         assert!(body["message"].as_str().unwrap_or_default().contains(state.as_str()), "{state:?}: {body}");
     }
 
-    let bad: SpatialApiError = spatial_query::SpatialQueryError::BadRequest("radius".into()).into();
+    let bad: SpatialApiError = query::SpatialQueryError::BadRequest("radius".into()).into();
     let response = bad.into_response();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(response.headers().get(header::RETRY_AFTER).is_none());
@@ -1780,7 +1934,7 @@ mod prop_conditional {
     use std::sync::Arc;
     use proptest::prelude::*;
     use super::*;
-    use aios_database::fast_model::realtime_history::{CachedHistoryResponse, RealtimeOutcome};
+    use aios_database::history::realtime::{CachedHistoryResponse, RealtimeOutcome};
     use serde_json::json;
 
     fn geometry_key() -> impl Strategy<Value = String> { "[0-9a-f]{32}".prop_map(|hex| format!("g:{hex}")) }
@@ -1907,7 +2061,7 @@ mod prop_conditional {
             let pad = " ".repeat(spaces);
             let text = format!("W/\"{key}\",{pad}\"{key}\"{pad}");
             let candidates = if_none_match_candidates(Some(&text));
-            prop_assert!(aios_database::fast_model::realtime_history::query::matches_key(&candidates, &key));
+            prop_assert!(aios_database::history::realtime::query::matches_key(&candidates, &key));
             prop_assert_eq!(candidates, vec![key.clone(), key.clone()]);
         }
     }
@@ -1915,8 +2069,8 @@ mod prop_conditional {
 
 mod prop_two_routes_agree {
     use proptest::prelude::*;
-    use aios_database::fast_model::realtime_history as rh;
-    use aios_database::fast_model::time_resolve::{
+    use aios_database::history::realtime as rh;
+    use aios_database::history::time_resolve::{
         ResolveError, VersionInstant, parse_instant_text, resolve_at_rows,
         resolve_parsed_at_rows,
     };
@@ -2027,7 +2181,7 @@ fn resolve_and_attributes_at_deserialize_without_required_fields() {
 
 #[test]
 fn check_room_init_gate_matrix_covers_loading_blocked_degraded_and_ready() {
-    use aios_database::fast_model::room_resident::{ ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope, };
+    use aios_database::room::resident::{ ResidentLifecycle, STARTUP_NOT_EVALUATED_SOURCE, TestLifecycleScope, };
     let scope = TestLifecycleScope::enter();
     if !aios_database::options::room_membership() {
         return;
@@ -2106,6 +2260,7 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
             .with_increment(increment.clone()),
     );
     AppState {
+        update_work: Default::default(),
         mgr,
         increment,
         tasks,
@@ -2161,7 +2316,12 @@ async fn health_handler_exposes_core_contract_fields() {
 async fn queue_snapshot_handler_exposes_barrier_and_blocker() {
     let dir = tempfile::TempDir::new().expect("temp dir");
     let state = test_app_state(dir.path());
-    let Json(body) = queue_snapshot(State(state)).await;
+    let Json(body) = queue_snapshot(State(state.clone()), Query(QueueQuery::default())).await;
+    assert!(body["wait"]["queued"].is_number());
+    assert!(body["update_work"]["scans"]["active_scopes"].is_number());
+    assert!(body.get("waiting_on_by_phase").is_none());
+    let Json(compact) = queue_snapshot(State(state), Query(QueueQuery { compact: true })).await;
+    assert!(compact["waiting_on_by_phase"].is_object());
 
     assert!(body["paused"].is_boolean());
     assert!(body["rows"].is_array());
@@ -2245,7 +2405,7 @@ async fn mesh_glb_handler_validates_extension_and_serves_raw_mesh_with_cache_hea
     assert_eq!(missing_lod1.status, StatusCode::NOT_FOUND);
     assert!(missing_lod1.message.contains("没有粗精度副本"));
 
-    let lod1_dir = aios_database::fast_model::mesh_lod1::lod1_dir(&meshes);
+    let lod1_dir = aios_database::model::mesh_lod1::lod1_dir(&meshes);
     std::fs::create_dir_all(&lod1_dir).expect("create lod1 dir");
     std::fs::write(lod1_dir.join("abc_123.mesh"), b"LOD1_BYTES").expect("write lod1 mesh");
     let lod1_resp = mesh_glb(
@@ -2289,4 +2449,35 @@ async fn dbnum_fast_delete_rejects_purge_meshes_flag() {
     .await
     .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn spatial_support_rejects_bad_request_before_reading_mdb() {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let routes = Router::new()
+        .route("/support-position", get(spatial_support_position))
+        .route("/support-panel", get(spatial_support_panel))
+        .route("/support-panel-offset", get(spatial_support_panel_offset))
+        .route("/pcla-component", get(spatial_pcla_component))
+        .route("/support-span", get(spatial_support_span))
+        .with_state(test_app_state(dir.path()));
+
+    for (uri, status, code) in [
+        ("/support-position?refno=24383_90540", 400, "bad_request"),
+        ("/support-panel?refno=bad", 400, "bad_request"),
+        ("/support-panel-offset?refno=24383_88342&tolerance=-1", 400, "bad_request"),
+        ("/pcla-component?refno=bad", 400, "bad_request"),
+        ("/support-span?refno=bad", 400, "bad_request"),
+        ("/support-span?refno=24383_86525&project=wrong-project", 422, "identity_mismatch"),
+    ] {
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = routes.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], code, "{uri}");
+    }
 }

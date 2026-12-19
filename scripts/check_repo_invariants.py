@@ -223,7 +223,17 @@ def check_workspace_hack_invariants() -> None:
                 )
 
 
-LAYERS = ("e3d_direct", "store_ops", "model_domain", "fast_model", "runtime_exec")  # low to high
+DOMAIN_GROUP = ("model", "room", "spatial", "history")
+LAYERS = ("e3d_direct", "store_ops", "model_domain", DOMAIN_GROUP, "runtime_exec")  # low to high
+
+
+def _layer_rank() -> dict[str, int]:
+    return {name: i for i, entry in enumerate(LAYERS) for name in (entry if isinstance(entry, tuple) else (entry,))}
+
+
+def _layer_label(i: int) -> str:
+    entry = LAYERS[i]
+    return "/".join(entry) if isinstance(entry, tuple) else entry
 
 
 def rust_code_only(text: str) -> str:
@@ -398,8 +408,8 @@ def check_layer_direction() -> None:
     and `#[cfg(test)]` items.
     """
     src = REPO_ROOT / "src"
-    rank = {name: i for i, name in enumerate(LAYERS)}
-    alt = "|".join(LAYERS)
+    rank = _layer_rank()
+    alt = "|".join(rank)
     climbing = re.compile(r"\b((?:super::)+)(" + alt + r")\b")
 
     lib = production_code((src / "lib.rs").read_text(encoding="utf-8", errors="ignore"))
@@ -442,7 +452,7 @@ def check_layer_direction() -> None:
         if highest > rank[layer]:
             fail(
                 f"Layer direction: {rel}:{line} is in `{layer}` and names `{spelling}` (from `{module}`), "
-                f"which names the higher layer `{LAYERS[highest]}`"
+                f"which names the higher layer `{_layer_label(highest)}`"
             )
 
 
@@ -464,16 +474,26 @@ def _inline_mod_ranges(code: str) -> list[tuple[int, int]]:
     return ranges
 
 
-def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
+def _layer_submodule_edges(layer: str, target: str = "") -> tuple[set[str], dict[str, set[str]]]:
+    target = target or layer
     ldir = REPO_ROOT / "src" / layer
-    submods = {
-        p.stem if p.is_file() else p.name
-        for p in ldir.iterdir()
-        if p.name not in ("mod.rs", "tests") and (p.is_dir() or p.suffix == ".rs")
-    }
+
+    def submodules(d: pathlib.Path) -> set[str]:
+        if not d.is_dir():
+            return set()
+        return {
+            p.stem if p.is_file() else p.name
+            for p in d.iterdir()
+            if p.name not in ("mod.rs", "tests") and (p.is_dir() or p.suffix == ".rs")
+        }
+
+    own = submodules(ldir)
+    submods = submodules(REPO_ROOT / "src" / target)
+    if not own:
+        return submods, defaultdict(set)
     adj: dict[str, set[str]] = defaultdict(set)
-    direct = re.compile(rf"\b(?:crate|aios_database)::{layer}::([A-Za-z0-9_]+)")
-    grouped = re.compile(rf"\b(?:crate|aios_database)::{layer}::\{{")
+    direct = re.compile(rf"\b(?:crate|aios_database)::{target}::([A-Za-z0-9_]+)")
+    grouped = re.compile(rf"\b(?:crate|aios_database)::{target}::\{{")
     crate_grp = re.compile(r"\b(?:crate|aios_database)::\{")
     super_pat = re.compile(r"(?<!super::)\b((?:super::)+)(\{|([A-Za-z0-9_]+))")
 
@@ -482,7 +502,7 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
         if "tests" in rel.parts or rel == pathlib.Path("mod.rs") or rel.name == "tests.rs" or rel.name.endswith("_tests.rs"):
             continue
         src_mod = rel.stem if len(rel.parts) == 1 else rel.parts[0]
-        if src_mod not in submods:
+        if src_mod not in own:
             continue
         code = production_code(path.read_text(encoding="utf-8", errors="ignore"))
         refs = set(direct.findall(code))
@@ -493,19 +513,19 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
                     refs.add(head.group(1))
         for m in crate_grp.finditer(code):
             for seg in _brace_group_entries(code, m.end()):
-                mg = re.match(rf"{layer}::\{{", seg)
+                mg = re.match(rf"{target}::\{{", seg)
                 if mg:
                     for sub in _brace_group_entries(seg, mg.end()):
                         head = re.match(r"([A-Za-z0-9_]+)", sub)
                         if head:
                             refs.add(head.group(1))
                 else:
-                    md = re.match(rf"{layer}::([A-Za-z0-9_]+)", seg)
+                    md = re.match(rf"{target}::([A-Za-z0-9_]+)", seg)
                     if md:
                         refs.add(md.group(1))
         file_depth = len(rel.parts) - (1 if rel.name == "mod.rs" else 0)
         imods = _inline_mod_ranges(code)
-        for m in super_pat.finditer(code):
+        for m in (super_pat.finditer(code) if target == layer else ()):
             climbs = m.group(1).count("super::")
             extra_depth = sum(1 for a, b in imods if a < m.start() < b)
             if climbs != file_depth + extra_depth:
@@ -517,10 +537,21 @@ def _layer_submodule_edges(layer: str) -> tuple[set[str], dict[str, set[str]]]:
                         refs.add(head.group(1))
             else:
                 refs.add(m.group(3))
-        for target in refs:
-            if target in submods and target != src_mod:
-                adj[src_mod].add(target)
+        for ref in refs:
+            if ref in submods and (target != layer or ref != src_mod):
+                adj[src_mod].add(ref)
     return submods, adj
+
+
+def _group_submodule_edges(group: tuple[str, ...]) -> dict[str, set[str]]:
+    """Module edges across one rank of layers that may name each other; nodes are `layer::module`."""
+    adj: dict[str, set[str]] = defaultdict(set)
+    for layer in group:
+        for target in group:
+            _, edges = _layer_submodule_edges(layer, target)
+            for src_mod, refs in edges.items():
+                adj[f"{layer}::{src_mod}"] |= {f"{target}::{ref}" for ref in refs}
+    return adj
 
 
 def _check_layer_dag(layer: str) -> None:
@@ -571,19 +602,16 @@ def check_runtime_exec_dag() -> None:
 
 
 def check_memory_store_leaf() -> None:
-    """Ensure model_memory_store, model_types, and ptset_rows stay leaf modules inside fast_model."""
-    _, adj = _layer_submodule_edges("fast_model")
+    """Ensure the memory store, model types, and ptset rows stay leaf modules among the domain layers."""
+    adj = _group_submodule_edges(DOMAIN_GROUP)
     for leaf, allowed in (
-        ("model_types", set()),
-        ("ptset_rows", set()),
-        ("model_memory_store", {"model_types", "ptset_rows"}),
+        ("model::types", set()),
+        ("model::ptset_rows", set()),
+        ("model::memory_store", {"model::types", "model::ptset_rows"}),
     ):
         disallowed = sorted(adj.get(leaf, set()) - allowed)
         if disallowed:
-            fail(
-                f"fast_model::{leaf} must remain a leaf (allowed={sorted(allowed)}), "
-                f"but references: {', '.join(disallowed)}"
-            )
+            fail(f"{leaf} must remain a leaf (allowed={sorted(allowed)}), but references: {', '.join(disallowed)}")
 
 
 def check_sealed_seams() -> None:
@@ -594,7 +622,7 @@ def check_sealed_seams() -> None:
             ("impl std::ops::Deref for IncrementHost", "pub fn plane("),
         ),
         (
-            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            REPO_ROOT / "src/model/batch_queue.rs",
             ("Deref for dyn BatchQueue", "fn plane("),
         ),
         (
@@ -602,11 +630,11 @@ def check_sealed_seams() -> None:
             ("PrecomputedFingerprintsGuard",),
         ),
         (
-            REPO_ROOT / "src/fast_model/durable_root_hydrate.rs",
+            REPO_ROOT / "src/model/durable_root_hydrate.rs",
             ("HydrateGuard", "thread_local!"),
         ),
         (
-            REPO_ROOT / "src/fast_model/e3d_model_service.rs",
+            REPO_ROOT / "src/model/service.rs",
             (
                 "pub(crate) use window_plan::*",
                 "pub(crate) use input_cache::*",
@@ -623,6 +651,9 @@ def check_sealed_seams() -> None:
                 "room_reinit::",
                 "room_load",
                 "fast_model::room_",
+                "room::anchor_sync",
+                "room::reinit::",
+                "room::load",
             ),
         ),
         (
@@ -639,6 +670,7 @@ def check_sealed_seams() -> None:
             REPO_ROOT / "crates/aios-server/src/handlers/health.rs",
             (
                 "room_resident::resident_health",
+                "resident::resident_health",
                 "aabb_tree::spatial_tree_status",
                 "surreal_retry::sul_db_disconnect_snapshot",
             ),
@@ -666,7 +698,7 @@ def check_sealed_seams() -> None:
             (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
         ),
         (
-            REPO_ROOT / "src/fast_model/batch_queue.rs",
+            REPO_ROOT / "src/model/batch_queue.rs",
             (r"^\s*impl\b[^{;\n]*\bDeref\b", r"\bfn\s+plane\s*\("),
         ),
     )
@@ -680,42 +712,43 @@ def check_sealed_seams() -> None:
                 fail(f"{fp.relative_to(REPO_ROOT)} re-exposed forbidden bypass `{pat}`")
 
 
-def check_fast_model_seams() -> None:
-    """Prevent reintroducing e3d_model_service cycles or bypassed seams inside fast_model."""
-    _, adj = _layer_submodule_edges("fast_model")
+def check_domain_seams() -> None:
+    """Prevent reintroducing model-service cycles or bypassed seams among the domain layers."""
+    adj = _group_submodule_edges(DOMAIN_GROUP)
+    service = "model::service"
     for mod in (
-        "durable_root_hydrate",
-        "e3d_mesh_store",
-        "line_rows",
-        "mesh_lod1",
-        "model_db_adapter",
-        "model_idle_release",
-        "model_record_reader",
-        "model_source",
-        "model_write_behind",
-        "room_model",
-        "root_set_cache",
-        "source_inputs",
+        "model::durable_root_hydrate",
+        "model::mesh_store",
+        "model::line_rows",
+        "model::mesh_lod1",
+        "model::db_adapter",
+        "model::idle_release",
+        "model::record_reader",
+        "model::source",
+        "model::write_behind",
+        "room::model",
+        "model::root_set_cache",
+        "model::source_inputs",
     ):
-        if "e3d_model_service" in adj.get(mod, set()):
-            fail(f"fast_model::{mod} must not depend on e3d_model_service")
-    for mod in ("source_inputs", "root_set_cache"):
+        if service in adj.get(mod, set()):
+            fail(f"{mod} must not depend on {service}")
+    for mod in ("model::source_inputs", "model::root_set_cache"):
         disallowed = sorted(
             adj.get(mod, set())
-            & {"e3d_model_service", "model_source", "model_idle_release", "window_root_plan"}
+            & {service, "model::source", "model::idle_release", "model::window_root_plan"}
         )
         if disallowed:
-            fail(f"fast_model::{mod} must stay lower-level and avoid {', '.join(disallowed)}")
-    if "model_write_behind" in adj.get("model_db_adapter", set()):
-        fail("fast_model::model_db_adapter must not depend on model_write_behind")
-    if "mesh_lod1" in adj.get("e3d_mesh_store", set()):
-        fail("fast_model::e3d_mesh_store must not depend on mesh_lod1")
-    if "window_root_plan" in adj.get("e3d_model_service", set()):
-        fail("fast_model::e3d_model_service must not depend on window_root_plan")
-    if "shape_save" in adj.get("pdms_inst", set()):
-        fail("fast_model::pdms_inst must not depend on shape_save")
-    if "room_reinit" in adj.get("room_sync", set()):
-        fail("fast_model::room_sync must not depend on room_reinit")
+            fail(f"{mod} must stay lower-level and avoid {', '.join(disallowed)}")
+    for mod, dep in (
+        ("model::db_adapter", "model::write_behind"),
+        ("model::mesh_store", "model::mesh_lod1"),
+        (service, "model::window_root_plan"),
+        ("room::read_through", "room::reinit"),
+        ("room::recompute", "room::reinit"),
+        ("room::reverse", "room::reinit"),
+    ):
+        if dep in adj.get(mod, set()):
+            fail(f"{mod} must not depend on {dep}")
 
 
 def check_single_manager_impl() -> None:
@@ -764,7 +797,7 @@ def main() -> int:
     check_runtime_exec_dag()
     check_memory_store_leaf()
     check_sealed_seams()
-    check_fast_model_seams()
+    check_domain_seams()
     check_single_manager_impl()
 
     if args.check_features:

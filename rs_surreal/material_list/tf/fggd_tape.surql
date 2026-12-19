@@ -10,9 +10,9 @@ define function fn::fggd_tape($pes:array<record>) {
         refno.DESP[5]?:0.0 as l, // 长
         string::concat(<string>(refno.DESP[1]?:0.0),',',<string>(refno.DESP[3]?:0.0)) as w, // 宽
         if fn::hvac_shape($this.id) == 'RECT' { string::concat(<string>(refno.DESP[2]?:0.0),',',<string>(refno.DESP[4]?:0.0)) } else { '' } as h, // 高
-        (->inst_relate.world_trans.d.translation[0])[0]?:0.0 as x, // 坐标 x
-        (->inst_relate.world_trans.d.translation[1])[0]?:0.0 as y, // 坐标 y
-        (->inst_relate.world_trans.d.translation[2])[0]?:0.0 as z, // 坐标 z
+        (->inst_relate.world_trans_d.translation[0])[0]?:0.0 as x, // 坐标 x
+        (->inst_relate.world_trans_d.translation[1])[0]?:0.0 as y, // 坐标 y
+        (->inst_relate.world_trans_d.translation[2])[0]?:0.0 as z, // 坐标 z
         <string>(refno.DESP[32]?:0.0) as thickness, // 厚度
         <string>math::fixed((refno.DESP[80]?:0.0 / 1000000),2) as area, // 面积
         <string>math::fixed((refno.DESP[84]?:0.0 / 1000000),2) as weight,  // 总重

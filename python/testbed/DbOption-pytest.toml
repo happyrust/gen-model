@@ -21,7 +21,7 @@ sync_versioned = false
 sync_tidb = false
 replace_dbs = true
 enable_index = false
-sync_chunk_size = 10_0000
+sync_chunk_size = 10_000
 
 #项目设置：testbed 项目副本（Sync-TestbedProjects.ps1 维护）
 project_path = "D:/work/plant-code/old/gen-model/python/testbed/projects"

@@ -353,7 +353,7 @@ describe('StorageVersionModal 与启动门禁', () => {
     cfg.registerForm(() => ({
       e3d_root: 'D:\\E3D', name: 'A', dir: 'A', code: '100', version: 'e3d31', mdb: 'ALL',
       db_host: '127.0.0.1', db_user: 'root', db_pass: '', port_db: '8009', port_be: '8022',
-      port_rs: '9098', rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_user: '',
+      port_rs: '9098', rs_plat_url: '', rs_plat_ukey: '', rs_puhua_ip: '', rs_puhua_port: '', rs_puhua_user: '',
       rs_puhua_pass: '', rs_mysql_ip: '', rs_mysql_port: '', rs_mysql_user: '', rs_mysql_pass: '',
       port_fe: '3100', loopback: '127.0.0.1'
     }));

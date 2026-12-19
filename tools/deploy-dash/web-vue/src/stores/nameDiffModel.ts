@@ -4,13 +4,13 @@
 
 /** 元素行一页多少行 */
 export const NAME_PAGE = 100;
-/** 交付单元那张表最多画多少行：units[] 不分页，整库对比时可能上万条 */
+/** 交付单元每次展开的行数：units[] 不分页，整库对比时可能上万条 */
 export const NAME_UNIT_ROWS = 200;
 /** 元素行的「变化」那一格先写几条摘要，其余点开这一行再看 */
 export const NAME_CHANGE_LINES = 3;
 
 export type NameCategory = 'added' | 'deleted' | 'modified' | 'unchanged';
-/** 按类别筛：'' 是全部（未修改的只出换了号的） */
+/** 按类别筛：'' 是变化及换号（未修改的只出换了号的） */
 export type NameFilter = '' | NameCategory;
 
 export interface NameUnitRef {
@@ -85,6 +85,7 @@ export interface NameReport {
   rules?: NameRulesEcho | null;
   counts?: Partial<Record<NameCategory | 'renumbered' | 'never_published', number>>;
   units?: NameUnit[];
+  stale_predecessors?: string[];
   rows?: NameRow[];
   duplicates?: Array<{ name: string; side: string; refnos: string[] }>;
   same_name_elsewhere?: Array<{ name: string; dbnum: number; refno: string }>;
@@ -117,6 +118,7 @@ export interface NameBatch {
   from: number;
   to: number;
   ok: boolean;
+  applied?: boolean;
   at: string;
 }
 
@@ -137,8 +139,9 @@ export function nameBatches(recent: unknown): NameBatch[] {
   const out: NameBatch[] = [];
   for (const d of Array.isArray(recent) ? recent : []) {
     if (!d || d.intent !== '增量' || !isNum(d.dbnum) || !isNum(d.start_sesno) || !isNum(d.end_sesno)) continue;
+    if (d.dbnum <= 0 || d.start_sesno <= 1 || d.start_sesno > d.end_sesno) continue;
     const at = typeof d.at === 'string' ? d.at : '';
-    out.push({ key: [d.dbnum, d.start_sesno, d.end_sesno, at].join('|'), dbnum: d.dbnum, from: d.start_sesno, to: d.end_sesno, ok: !!d.ok, at });
+    out.push({ key: [d.dbnum, d.start_sesno, d.end_sesno, at].join('|'), dbnum: d.dbnum, from: d.start_sesno, to: d.end_sesno, ok: !!d.ok, applied: d.data_applied ?? !!d.ok, at });
   }
   return out;
 }
@@ -220,7 +223,7 @@ export function nameFilterChips(r: NameReport | null): Array<{ filter: NameFilte
   const c = (r && r.counts) || {};
   const n = (k: NameCategory): number | null => (isNum(c[k]) ? (c[k] as number) : null);
   return [
-    { filter: '', label: '全部', rows: null },
+    { filter: '', label: '变化及换号', rows: null },
     { filter: 'added', label: '新增', rows: n('added') },
     { filter: 'deleted', label: '删除', rows: n('deleted') },
     { filter: 'modified', label: '修改', rows: n('modified') },
@@ -286,12 +289,12 @@ export function nameUnitRows(u: NameUnit): string {
     .filter((k) => Number(c[k]) > 0).map((k) => `${nameCategoryWord(k)} ${c[k]}`).join(' · ');
 }
 
-// 交付单元那张表：有变化的、换了号的、基准有问题的排在前面（各自保持名称序），最多 NAME_UNIT_ROWS 行。
-export function nameUnitList(r: NameReport | null): { total: number; notable: number; shown: NameUnit[] } {
+// 交付单元那张表：有变化的、换了号的、基准有问题的排在前面（各自保持名称序），首次展示 NAME_UNIT_ROWS 行。
+export function nameUnitList(r: NameReport | null, limit = NAME_UNIT_ROWS): { total: number; notable: number; shown: NameUnit[] } {
   const units = r && Array.isArray(r.units) ? r.units : [];
   const notable = units.filter((u) => u.category !== 'unchanged' || u.renumbered || u.baseline_problem);
   const rest = units.filter((u) => !(u.category !== 'unchanged' || u.renumbered || u.baseline_problem));
-  return { total: units.length, notable: notable.length, shown: notable.concat(rest).slice(0, NAME_UNIT_ROWS) };
+  return { total: units.length, notable: notable.length, shown: notable.concat(rest).slice(0, limit) };
 }
 
 /** 折叠在表下面的几样：重名、别的库里的同名、被跳过的数量、告警 */

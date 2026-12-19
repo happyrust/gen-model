@@ -1387,7 +1387,7 @@ mod tests {
         assert!(
             compact.contains("cata_dependency::resolve_dependency_rows_on(")
                 && compact.contains("cata_dependency::render_dependency_transactions_unpersisted(")
-                && compact.contains(".send_async(WriteJob::new(sql.clone(),"),
+                && compact.contains(".send_async(WriteJob::new(sql,"),
             "基线必须经同一条属性 lane 入库 CATA 依赖（单写者不变，ADR-077 D2）"
         );
         let publish = include_str!("../runtime_exec/model_refresh.rs");
@@ -1840,7 +1840,7 @@ mod tests {
     fn the_catalogue_reconcile_refreshes_dependency_rows_after_scheduling_roots_and_exposes_it() {
         // 目录版本核对自 ADR-071 S4 起住在 `model_coverage.rs`（排的是带根名单的 ModelOnly 任务，
         // 不再写 pending 行）；启动那个出口自 S5a 起住在 `startup_reconcile.rs`。
-        let pending = include_str!("../fast_model/model_coverage/reconcile.rs").replace("\r\n", "\n");
+        let pending = include_str!("../model/coverage/reconcile.rs").replace("\r\n", "\n");
         let both = format!(
             "{pending}\n{}",
             include_str!("../runtime_exec/startup_reconcile.rs").replace("\r\n", "\n")

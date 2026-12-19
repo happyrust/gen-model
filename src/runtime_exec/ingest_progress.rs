@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::store_ops::task_registry::TaskRegistry;
+use crate::store_ops::task_registry::{TASK_KIND_DATA_BATCH, TaskRegistry, TaskState};
 
 /// 采样间隔：面板每 2 秒读一次队列，抄得比它勤一倍。
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
@@ -194,16 +194,21 @@ struct Sampler {
 impl Sampler {
     fn copy_now(&self) {
         let _copying = self.copying.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        copy(self.registry, &self.task_id, self.progress.snapshot());
+        if copy(self.registry, &self.task_id, self.progress.snapshot()) {
+            crate::runtime_exec::task_context::beat();
+        }
     }
 }
 
 /// 把一次采样抄进任务行：只在变大时写，总数只在头一次出现时写（FR-062）。行已经不在（被挤掉）就什么都不做。
-fn copy(registry: &TaskRegistry, task_id: &str, now: ProgressSnapshot) {
+/// 返回运行中的数据批次是否有实际完成量增长。仅补齐分母、计时器唤醒不能刷新心跳。
+fn copy(registry: &TaskRegistry, task_id: &str, now: ProgressSnapshot) -> bool {
     let Some(entry) = registry.get(task_id) else {
-        return;
+        return false;
     };
+    let running = entry.kind == TASK_KIND_DATA_BATCH && entry.state == TaskState::Running;
     let kept = entry.data_progress;
+    let mut advanced = now.data_done > kept.map_or(0, |p| p.done);
     let data_total = kept.and_then(|kept| kept.total).or(now.data_total);
     let data_done = kept.map_or(now.data_done, |kept| kept.done.max(now.data_done));
     let data_grew = match kept {
@@ -222,21 +227,27 @@ fn copy(registry: &TaskRegistry, task_id: &str, now: ProgressSnapshot) {
             let total = kept
                 .and_then(|kept| kept.total)
                 .unwrap_or(dependency_total);
+            advanced |= done > kept.map_or(0, |p| p.done);
             registry.set_dependency_write_progress(task_id, done, total);
         }
     }
     let Some(model_total) = now.model_total else {
-        return;
+        return running && advanced;
     };
     if entry.total_units.is_none() {
         registry.set_unit_totals(task_id, saturating_u32(model_total));
     }
-    if now.model_done > u64::from(entry.units_done.unwrap_or(0)) {
-        registry.set_units_done(task_id, saturating_u32(now.model_done));
+    let done = saturating_u32(now.model_done);
+    if done > entry.units_done.unwrap_or(0) {
+        registry.set_units_done(task_id, done);
+        advanced = true;
     }
-    if now.model_failed > u64::from(entry.units_failed.unwrap_or(0)) {
-        registry.set_units_failed(task_id, saturating_u32(now.model_failed));
+    let failed = saturating_u32(now.model_failed);
+    if failed > entry.units_failed.unwrap_or(0) {
+        registry.set_units_failed(task_id, failed);
+        advanced = true;
     }
+    running && advanced
 }
 
 fn saturating_u32(value: u64) -> u32 { u32::try_from(value).unwrap_or(u32::MAX) }
@@ -250,6 +261,34 @@ mod tests {
         let registry: &'static TaskRegistry = Box::leak(Box::new(TaskRegistry::default()));
         registry.insert_queued_batch(task_id, "P", 7, "DESI", 1, None, 2, None);
         registry
+    }
+
+    #[test]
+    fn only_real_ingest_progress_advances_the_worker_heartbeat() {
+        let id = "db-heartbeat";
+        let registry = registry_with_row(id);
+        let mut sample = ProgressSnapshot::default();
+        assert!(!copy(registry, "missing", sample));
+        sample.data_done = 1;
+        assert!(!copy(registry, id, sample), "排队中");
+        registry.mark_started(id);
+        sample.data_total = Some(20);
+        assert!(!copy(registry, id, sample), "只补齐分母");
+        sample.data_done = 2;
+        assert!(copy(registry, id, sample));
+        sample.data_done = 1;
+        assert!(!copy(registry, id, sample), "旧采样");
+        sample.dependency_total = Some(4);
+        assert!(!copy(registry, id, sample));
+        sample.dependency_done = 1;
+        assert!(copy(registry, id, sample));
+        sample.model_total = Some(10);
+        assert!(!copy(registry, id, sample));
+        sample.model_done = 3;
+        assert!(copy(registry, id, sample));
+        sample.model_failed = 1;
+        assert!(copy(registry, id, sample));
+        assert!(!copy(registry, id, sample), "重复采样");
     }
 
     #[test]

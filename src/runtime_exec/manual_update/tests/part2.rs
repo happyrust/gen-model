@@ -742,7 +742,7 @@ async fn dictionary_regression_reference_edges_add_retarget_delete() -> anyhow::
 /// ADR-063：`ref_rev` 只是 UI 便利，不是正确性依赖。三条钉在一起看才成立——
 #[test]
 fn ref_rev_is_a_ui_convenience_and_never_answers_root_selection() {
-    let planner = include_str!("../../../fast_model/window_root_plan.rs");
+    let planner = include_str!("../../../model/window_root_plan.rs");
     for forbidden in ["<-ref_rev", "->ref_rev", "ref_reversal", "FROM ref_rev"] {
         assert!(!planner.contains(forbidden), "默认窗口规划器不许反查 ref_rev（ADR-063 D1）：{forbidden}");
     }
@@ -880,7 +880,7 @@ fn assemble_ref_reversal_groups_by_referenced_and_dedupes() {
 
 #[test]
 fn the_batch_receipt_carries_the_credential_advance_receipt() {
-    use crate::fast_model::window_root_plan::CredentialAdvanceReceipt;
+    use crate::model::window_root_plan::CredentialAdvanceReceipt;
 
     // 正常形态：名单非空 → requested = advanced，degraded 整格不出现。
     let mut advanced = batch(7997, BatchStatus::Applied);
@@ -1180,7 +1180,10 @@ fn collect_unit_tasks_carries_the_rigid_motion_hint() {
         Some(UnitPublishHint { source_start_sesno: 41, no_model_only: false, }),
         "名单之外的根照旧带基线 S"
     );
-    assert!(of(5).transform.is_some(), "transform 提示不看这张名单");
+    assert!(of(5).transform.is_some(), "未命中级联的根保留刚体提示");
+    let forced = collect_unit_tasks(std::slice::from_ref(&equi), &hint, 7997, 42,
+        Some(41), &[], &[r(5).to_pdms_str()]);
+    assert!(forced[0].transform.is_none() && forced[0].unit_publish.is_none());
     let both = collect_unit_tasks(&[equi, bran], &hint, 7997, 42, Some(41), &[r(6).to_pdms_str()], &[r(6).to_pdms_str()]);
     assert!(
         both.iter()

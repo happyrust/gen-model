@@ -678,7 +678,8 @@ const LOG_TAIL_EVERY: Duration = Duration::from_millis(500);
 struct LogTailer {
     root: PathBuf,
     tails: [Option<Tail>; 4],
-    /// 头一遍读过了。头一遍从每个文件末尾 64 KiB 补读旧日志，它们什么时候写的不知道，时间留空；
+    /// 首次读取时旧日志不盖时间。后端启动时会集中打印房间面板警告，代理重启补读一轮缓冲区。
+    /// 其他服务仍从文件末尾 64 KiB 补读。
     /// 之后才出现的文件（服务起了、重起了）从头读，都是刚写的。
     primed: bool,
 }
@@ -699,9 +700,16 @@ impl LogTailer {
             let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             let len = meta.len();
+            let (backlog_bytes, max_lines) = (64 * 1024, 800);
+            #[cfg(feature = "remote")]
+            let (backlog_bytes, max_lines) = if backlog && svc == Svc::Backend {
+                (512 * 1024, deploy_dash_proto::LOG_RING_LINES)
+            } else {
+                (backlog_bytes, max_lines)
+            };
             let keep = matches!(&self.tails[i], Some(t) if t.path == path && t.offset <= len);
             if !keep {
-                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(64 * 1024) } else { 0 }, partial: Vec::new() });
+                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(backlog_bytes) } else { 0 }, partial: Vec::new() });
             }
             let Some(tail) = self.tails[i].as_mut() else { continue };
             if len <= tail.offset {
@@ -727,7 +735,7 @@ impl LogTailer {
                 .filter(|l| !l.trim().is_empty())
                 .map(|text| LogLine { time: time.clone(), source: LogSource::Svc(svc), level: guess_level(&text), text: text.into() })
                 .collect();
-            let skip = lines.len().saturating_sub(800);
+            let skip = lines.len().saturating_sub(max_lines);
             out.extend(lines.into_iter().skip(skip));
         }
         out
@@ -1048,6 +1056,7 @@ impl Worker {
             Command::RefreshNow => self.wake_poll(),
             Command::Up => self.begin_up(JobKind::Up),
             Command::StartService(svc) => self.begin_start_service(svc),
+            Command::RecoverService(svc, boot) => self.begin_recovery(svc, boot),
             Command::RestartService(svc) => self.begin_restart_service(svc),
             Command::StopService { svc, force } => self.begin_stop_service(svc, force),
             Command::Down { force } => {
@@ -1080,7 +1089,7 @@ impl Worker {
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
                 self.notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关：开 = 后端处理文件变化，关 = 先攒着不处理。");
             }
-            Command::InjectFault(_) | Command::Fixture(_) => {}
+            Command::InjectFault(_) | Command::Fixture(_) | Command::MarkDbnumsInitialized(_) => {}
             // 直连没有服务守护：快照里不带，界面上不出开关和恢复
             Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => {}
         }
@@ -1125,6 +1134,7 @@ if ($name -eq 'backend' -and $state.ContainsKey('backend') -and (Test-RecordedPr
         else {{ Stop-Stack ("后端正在忙：" + ($busy.Reasons -join '；')) 6 }}
     }}
 }}
+if (Get-Command Set-StackBootStop -CommandType Function -ErrorAction SilentlyContinue) {{ Set-StackBootStop $cfg @($name) }}
 if (-not $state.ContainsKey($name)) {{
     Say "  $title：没有在跑，不用停"
 }} else {{
@@ -1184,6 +1194,7 @@ if ($name -eq 'database' -and -not (Test-IsManagedDatabase $cfg)) {{
 }}
 [void](Invoke-Adopt $cfg $state $true @($name))
 $info = Get-ServiceState $cfg $state $name
+if ($autoRecover -and (Get-Prop $info 'Unreadable')) {{ Stop-Stack '进程身份无法确认' 21 }}
 if ($info.State -eq 'ok') {{
     Say "  $title 已经在跑（进程 $($info.Pid)）" 'Green'
 }} elseif ($info.Ours) {{
@@ -1196,10 +1207,14 @@ if ($info.State -eq 'ok') {{
         Wait-ServiceReady $cfg $state $name 1 1
     }}
 }} else {{
-    if ($state.ContainsKey($name)) {{ $state.Remove($name); Save-StackState $cfg $state }}
+    # 成功登记新 PID 时替换旧记录，启动失败仍能识别为 not_running。
     $owners = Get-PortOwners $port -Fresh
     if ($owners.Count -gt 0) {{
+        if ($autoRecover -and $recoveryBoot) {{ Stop-Stack "端口 $port 被占用" 21 }}
         Stop-Stack "端口 $port 已被进程 $($owners[0]) 占用，无法启动 $title" 4
+    }}
+    if ($autoRecover -and (Get-Command Get-ServiceProgramProcs -CommandType Function -ErrorAction SilentlyContinue) -and @(Get-ServiceProgramProcs $cfg $name).Count -gt 0) {{
+        Stop-Stack '已有同目录的进程，等待监听和认领' 21
     }}
     if ($name -eq 'database') {{
         Initialize-BackendFiles $cfg
@@ -1208,17 +1223,20 @@ if ($info.State -eq 'ok') {{
         Initialize-BackendFiles $cfg
         if (Test-IsManagedDatabase $cfg) {{
             $dbState = Get-ServiceState $cfg $state 'database'
-            if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" 4 }}
+            if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         }} else {{
             $dbHealth = Test-ServiceHealth $cfg 'database'
-            if (-not $dbHealth.Ok) {{ Stop-Stack "远端数据库（$($cfg.Database.Host):$($cfg.Database.Port)）不可达，无法启动后端" 4 }}
+            if (-not $dbHealth.Ok) {{ Stop-Stack "远端数据库（$($cfg.Database.Host):$($cfg.Database.Port)）不可达，无法启动后端" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         }}
     }} elseif ($name -eq 'rs_server') {{
         $beState = Get-ServiceState $cfg $state 'backend'
-        if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" 4 }}
+        if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         if ($cfg.RsServer.WaitStorageVersion) {{
-            $sv = Wait-StorageVersion $cfg $state
+            # 开机时只探测一次，把等待时间留给其它站点。手动启动仍按原超时等待。
+            if ($autoRecover -and $recoveryBoot) {{ $sv = Get-StorageVersionState $cfg }}
+            else {{ $sv = Wait-StorageVersion $cfg $state }}
             if ($sv.Kind -ne 'ok') {{
+                if ($autoRecover -and $recoveryBoot) {{ Stop-Stack "等待库版本：$($sv.Text)" 21 }}
                 Show-StorageVersionAdvice $cfg $sv
                 Stop-Stack "后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server" 4
             }}
@@ -1226,6 +1244,9 @@ if ($info.State -eq 'ok') {{
         Initialize-RsServerFiles $cfg
     }} elseif ($name -eq 'frontend') {{
         Initialize-FrontendFiles $cfg
+    }}
+    if ($autoRecover -and (Get-Command Test-StackRecovery -CommandType Function -ErrorAction SilentlyContinue)) {{
+        Test-StackRecovery $cfg $state $name $recoveryBoot $recoveryDeadline
     }}
     Start-StackService $cfg $state $name 1 1
     if ($name -eq 'frontend' -and $cfg.Frontend.Kind -eq 'nginx' -and (Get-ServiceState $cfg $state 'backend').State -ne 'ok') {{
@@ -1243,6 +1264,7 @@ if ($info.State -eq 'ok') {{
     }}
     if ($name -eq 'rs_server' -and (Get-ServiceState $cfg $state 'backend').State -eq 'ok') {{ Update-PlantUiWebConfig $cfg }}
 }}
+if (-not $autoRecover -and (Get-Command Set-StackBootStop -CommandType Function -ErrorAction SilentlyContinue)) {{ Set-StackBootStop $cfg @($name) -Clear }}
 "#
         )
     }
@@ -1258,6 +1280,7 @@ try {{
     foreach ($dir in $cfg.Root, $cfg.RunDir, $cfg.LogsDir) {{ New-Dir $dir }}
     Enter-StackLock $cfg
     $state = Read-StackState $cfg
+    $autoRecover = $false
 {body}
     exit 0
 }} catch {{
@@ -1268,6 +1291,23 @@ try {{
     exit $code
 }}"#
         )
+    }
+
+    fn begin_recovery(&mut self, svc: Svc, boot: Option<(u64,u64)>) {
+        let name = NAMES[svc.index()];
+        let (epoch, deadline) = boot.unwrap_or_default();
+        let guard = format!(r#"
+$autoRecover = $true
+$recoveryBoot = {epoch}
+$recoveryDeadline = {deadline}
+if (Get-Command Test-StackRecovery -CommandType Function -ErrorAction SilentlyContinue) {{
+    Test-StackRecovery $cfg $state '{name}' $recoveryBoot $recoveryDeadline
+}} elseif ({epoch} -ne 0 -or -not $state.ContainsKey('{name}')) {{
+    Stop-Stack '启动依据已撤销或脚本版本不兼容' 20
+}}
+"#);
+        let ps = self.wrap_ps_script(&(guard + &Self::ps_start_block(name)));
+        self.run_ps_script_job(JobKind::Start(svc), &format!("recover-{name}"), ps, false);
     }
 
     fn begin_start_service(&mut self, svc: Svc) {
@@ -1949,41 +1989,120 @@ fn running_task_ids(rows: &[Json]) -> Vec<String> {
         .collect()
 }
 
+fn is_expected_wait_stall_reason(code: &str) -> bool {
+    matches!(
+        code,
+        "queue_paused" | "held_until_real_trigger" | "auto_work_not_armed" | "data_incremental_disabled"
+    )
+}
+
+fn translate_stall_reason(code: &str) -> Cow<'_, str> {
+    match code {
+        "worker_not_alive" => Cow::Borrowed("后台工作线程已停止"),
+        "dispatcher_not_claiming_eligible_row" => Cow::Borrowed("可运行任务未被派发"),
+        "queue_paused" => Cow::Borrowed("增量同步已暂停"),
+        "held_until_real_trigger" => Cow::Borrowed("挂起等待变更触发"),
+        "auto_work_not_armed" => Cow::Borrowed("自动同步未启用"),
+        "data_incremental_disabled" => Cow::Borrowed("数据增量已关闭"),
+        other => match other.strip_prefix("blocked_by_phase:") {
+            Some("meta") => Cow::Borrowed("前置阶段（元数据库）阻塞且无任务在跑"),
+            Some("system") => Cow::Borrowed("前置阶段（系统库）阻塞且无任务在跑"),
+            Some("catalogue") => Cow::Borrowed("前置阶段（目录库）阻塞且无任务在跑"),
+            Some("design") => Cow::Borrowed("前置阶段（设计库）阻塞且无任务在跑"),
+            Some("manifest") => Cow::Borrowed("前置阶段（清单）阻塞且无任务在跑"),
+            Some(phase) => Cow::Owned(format!("前置阶段（{phase}）阻塞且无任务在跑")),
+            None => Cow::Borrowed(other),
+        },
+    }
+}
+
 /// 近 24 小时的失败。`error-log` 连 `batch_park` 和 `queue_stall` 一起给：`batch_park` 跟在某次失败后面，不另算一次；
-/// `queue_stall` 算一次，原因前标「队列停滞」。库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
+/// `queue_stall` 跳过仅含预期等待原因码的历史记录，同一库只保留最新一条真实停滞并标「队列停滞」。
+/// 库停没停自动重跑看那次失败自己的 `park_cause`。没有 `event` 的老记录照算。
 /// 失败带上记录的 `id`（Hex 排查按它打开那一条）；队列停滞不是哪一次解析失败，不带。
 fn failure_rows(records: &[Json], now: SystemTime) -> Vec<FailureRow> {
     let day = Duration::from_secs(24 * 3600);
-    records
-        .iter()
-        .filter(|r| matches!(r.get("event").str(), None | Some("" | "batch_failure" | "queue_stall")))
-        .map(|r| {
-            let stall = r.get("event").str() == Some("queue_stall");
-            let reason = if stall {
-                [r.get("message"), r.get("reason"), r.get("detail"), r.get("summary")]
-                    .iter()
-                    .map(|v| v.text())
-                    .find(|s| !s.is_empty())
-                    .unwrap_or_else(|| "队列停滞".into())
-            } else {
-                [r.get("message"), r.get("error"), r.get("reason")].iter().map(|v| v.text()).find(|s| !s.is_empty()).unwrap_or_else(|| "后端没有给出原因".into())
-            };
-            let parked = !stall && r.get("park_cause").str().is_some_and(|c| !c.is_empty());
-            let message = if stall {
-                if reason.contains("队列停滞") { reason } else { format!("队列停滞：{reason}") }
-            } else if parked {
-                format!("已停自动重跑：{reason}")
-            } else {
-                reason
-            };
+    let mut rows: Vec<(bool, FailureRow)> = Vec::new();
+    for r in records {
+        if !matches!(r.get("event").str(), None | Some("" | "batch_failure" | "queue_stall")) {
+            continue;
+        }
+        let stall = r.get("event").str() == Some("queue_stall");
+        let reasons: Vec<&str> = if stall {
+            r.get("reasons").arr().iter().filter_map(|v| v.str()).filter(|s| !s.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
+        if stall && !reasons.is_empty() && reasons.iter().all(|code| is_expected_wait_stall_reason(code)) {
+            continue;
+        }
+        let at = parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now);
+        if now.duration_since(at).unwrap_or_default() >= day {
+            continue;
+        }
+        let reason = if stall {
+            [r.get("message"), r.get("reason"), r.get("detail"), r.get("summary")]
+                .iter()
+                .map(|v| v.text())
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let translated: Vec<Cow<'_, str>> = reasons
+                        .iter()
+                        .copied()
+                        .filter(|code| !is_expected_wait_stall_reason(code))
+                        .map(translate_stall_reason)
+                        .collect();
+                    if translated.is_empty() {
+                        "队列停滞".into()
+                    } else {
+                        translated.join("；")
+                    }
+                })
+        } else {
+            [r.get("message"), r.get("error"), r.get("reason")]
+                .iter()
+                .map(|v| v.text())
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| "后端没有给出原因".into())
+        };
+        let parked = !stall && r.get("park_cause").str().is_some_and(|c| !c.is_empty());
+        let message = if stall {
+            if reason.contains("队列停滞") { reason } else { format!("队列停滞：{reason}") }
+        } else if parked {
+            format!("已停自动重跑：{reason}")
+        } else {
+            reason
+        };
+        rows.push((
+            stall,
             FailureRow {
-                at: parse_backend_time(r, &["at", "timestamp", "time"]).unwrap_or(now),
+                at,
                 dbnum: r.get("dbnum").u64().unwrap_or(0) as u32,
                 message,
                 id: if stall { None } else { r.get("id").str().filter(|s| !s.is_empty()).map(str::to_string) },
-            }
-        })
-        .filter(|r| now.duration_since(r.at).unwrap_or_default() < day)
+            },
+        ));
+    }
+
+    let mut latest_stall_idx: HashMap<u32, (usize, SystemTime)> = HashMap::new();
+    for (idx, (stall, row)) in rows.iter().enumerate() {
+        if !*stall {
+            continue;
+        }
+        latest_stall_idx
+            .entry(row.dbnum)
+            .and_modify(|best| {
+                if row.at > best.1 {
+                    *best = (idx, row.at);
+                }
+            })
+            .or_insert((idx, row.at));
+    }
+
+    rows.into_iter()
+        .enumerate()
+        .filter(|(idx, (stall, row))| !*stall || latest_stall_idx.get(&row.dbnum).is_some_and(|(best_idx, _)| best_idx == idx))
+        .map(|(_, (_, row))| row)
         .collect()
 }
 
@@ -2912,6 +3031,35 @@ mod tests {
     }
 
     #[test]
+    fn failure_rows_filters_expected_wait_stalls_translates_reasons_and_dedups_per_dbnum() {
+        let j = Json::parse(
+            r#"{"records":[
+                {"event":"queue_stall","at":"2026-12-10T12:45:00+08:00","dbnum":30525,"reasons":["queue_paused"]},
+                {"event":"queue_stall","at":"2026-12-10T12:40:00+08:00","dbnum":30511,"reasons":["held_until_real_trigger"]},
+                {"event":"queue_stall","at":"2026-12-10T12:35:00+08:00","dbnum":30512,"reasons":["auto_work_not_armed","data_incremental_disabled"]},
+                {"event":"queue_stall","at":"2026-12-10T12:30:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:25:00+08:00","dbnum":30999,"reasons":["blocked_by_phase:catalogue"]},
+                {"event":"queue_stall","at":"2026-12-10T12:20:00+08:00","dbnum":8191,"reasons":["worker_not_alive"]},
+                {"event":"queue_stall","at":"2026-12-10T12:28:00+08:00","dbnum":8191,"reasons":["dispatcher_not_claiming_eligible_row"]},
+                {"event":"batch_failure","at":"2026-12-10T12:15:00+08:00","dbnum":8000,"reason":"解析失败 2"},
+                {"event":"batch_failure","at":"2026-12-10T12:10:00+08:00","dbnum":8000,"reason":"解析失败 1"}
+            ]}"#,
+        )
+        .unwrap();
+        let now = parse_backend_time(&Json::parse(r#"{"at":"2026-12-10T13:00:00+08:00"}"#).unwrap(), &["at"]).unwrap();
+        let rows = failure_rows(j.get("records").arr(), now);
+        assert_eq!(
+            rows.iter().map(|r| (r.dbnum, r.message.as_str())).collect::<Vec<_>>(),
+            vec![
+                (30999, "队列停滞：前置阶段（目录库）阻塞且无任务在跑"),
+                (8191, "队列停滞：可运行任务未被派发"),
+                (8000, "解析失败 2"),
+                (8000, "解析失败 1"),
+            ]
+        );
+    }
+
+    #[test]
     fn query_values_are_percent_encoded() {
         assert_eq!(encode_query_val("2026-11-19T15:31:00+08:00"), "2026-11-19T15%3A31%3A00%2B08%3A00");
         assert_eq!(encode_query_val("AZaz09-_.~"), "AZaz09-_.~");
@@ -2935,6 +3083,32 @@ mod tests {
         let a = parse_backend_time(&j, &["at"]).unwrap();
         let b = parse_backend_time(&j, &["since", "started_at"]).unwrap();
         assert!(b > a);
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn log_tailer_recovers_backend_room_warnings_on_agent_restart_within_ring_limit() {
+        let root = fresh_root("log-room-startup");
+        let dir = root.join("logs").join("backend");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("backend.log");
+        let warnings = "phase=room_preload_plan\ndbnum=5 panel=1_7 stage=mesh-warm reason=panel mesh is not closed\n";
+        let recent = format!("{}\n", "x".repeat(80)).repeat(1200);
+        std::fs::write(&log, format!("{warnings}{recent}")).unwrap();
+        let mut tailer = LogTailer::new(root.clone());
+        let first = tailer.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(first.len(), 1202);
+        assert!(first[0].text.contains("room_preload_plan"));
+        assert!(first[1].text.contains("panel=1_7"));
+        assert!(first.iter().all(|line| line.time.is_empty()));
+        assert!(tailer.read_new(&HashMap::new(), &"now".into()).is_empty());
+
+        std::fs::write(&log, format!("{warnings}{}", "line\n".repeat(deploy_dash_proto::LOG_RING_LINES))).unwrap();
+        let mut restarted = LogTailer::new(root.clone());
+        let capped = restarted.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(capped.len(), deploy_dash_proto::LOG_RING_LINES);
+        assert!(capped.iter().all(|line| line.text.as_str() == "line"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3293,6 +3467,8 @@ mod tests {
         let advice_pos = script.find("Show-StorageVersionAdvice").expect("库版本不一致时须输出指导原因");
         let init_pos = script.find("Initialize-RsServerFiles").expect("缺少 Initialize-RsServerFiles");
         let start_pos = script.find("Start-StackService").expect("缺少 Start-StackService");
+        assert!(script.contains("Get-StorageVersionState $cfg") && script.contains("等待库版本：$($sv.Text)\" 21"));
+        assert!(!script.contains("$state.Remove($name)"), "登记前失败必须保留恢复依据");
         assert!(cond_pos < wait_pos && wait_pos < advice_pos, "版本门禁顺序异常：{script}");
         assert!(advice_pos < init_pos && init_pos < start_pos, "版本门禁必须早于生成配置与拉起进程：{script}");
         assert!(script.contains("Stop-Stack \"后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server\" 4"), "门禁退出码必须为 4：{script}");

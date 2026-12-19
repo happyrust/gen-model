@@ -2,9 +2,19 @@
 
 > **当前资产规模**（按主清单、清单片段与宏文件实时口径，可用 `Get-SuiteManifest.ps1 -Mode check` 或 `pml_increment_contract` 复核）：
 > - **套件用例**：共 **177 个**（主清单 `suite-manifest.json` **48 个** + 清单片段 `manifest.d/*.json` **20 份 / 129 个**，片段状态：`verified` 19、`macro_ok` 109、`draft` 1；另含 `replay_windows` **54 个**窗）
-> - **PML 宏文件**：共 **434 个** `.mac`（分布在 **22 个**子目录，另有 3 个探针、1 条强制链记录在主清单）
+> - **PML 宏文件**包含场景、探针和 SITE 操作，按 `(Get-ChildItem -Recurse -File -Filter '*.mac').Count` 在本目录统计。文件数不等于已验收场景数。
 > - **页面验收**：`web/web-cases.json` **17 条**（K16–K32）
 > - **原地宏对清单**：`ams-inplace-manifest.json` **120 条**（含第三轮 P79–P85）
+
+## 从现有 SITE 开始验证增量
+
+在已有项目工作副本中，使用 [SITE 选择器](site_console.py) 勾选原 SITE 和现有可写 Design 库。复制、重新登录和 RVM 比对完成后才能选择副本内元件。可按动作随机推荐，写入均需在界面预览并确认。此流程不调用 ADMIN、建库、建元件库或旧版初始化、清场宏。
+
+```powershell
+python site_console.py --config $env:INCR_SUITE_LOCAL_CONFIG --target sample --scan
+```
+
+查看[项目配置与操作步骤](../../../docs/guides/rvm-increment-verification.md#site-copy)和[两项目验收矩阵](../../../tasks/pml-increment-correctness.md)。只看历史时，用 `--review <20位会话编号>` 替代 `--scan`。旧的固定用例、原地修改和空库方案不适用于此入口。
 
 ## 2026-11-12 起的跑法：只在私有副本上跑
 

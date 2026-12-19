@@ -3,7 +3,7 @@
 
 这个脚本只做「拷贝 + 清单 + 压缩」：不编译任何东西，不起任何服务，不改任何源目录。
 各部件在哪、是哪个提交编的，写在一份说明文件里（-Spec，JSON）；样子见 package\release-spec.example.json。
-口令类的东西它不显示、不写进清单：后端的配置模板拷进包之后，点了名的账号口令键（缺省是 MySQL、普华库
+口令类的东西它不显示、不写进清单：后端的配置模板拷进包之后，点了名的账号口令键（缺省是 MySQL、布置平台库
 那两对）清成空串，别的行逐字节不动；清完再查一遍，名字像口令 / 令牌的键还带着值就不出包。全程只说键名。
 
 用法（要 PowerShell 7；Windows PowerShell 5.1 也能跑，只是清单的 JSON 排版难看些）：
@@ -277,7 +277,7 @@ Copy-One (Get-Source 'backend_config_template') 'config\DbOption.factory.toml'
 #   · 行留着、只把值换成 ""：后端解析配置时这几个键不能缺（缺了整份配置读不进来）。行尾的注释一并去掉（里面可能重复着值）。
 #   · 只认顶层的键（第一个 [表头] 之前的）；别的行逐字节不动，换行符和 BOM 照旧。
 #   · 全程只说键名：值不显示、不进清单。
-# 缺省清的是 MySQL、普华库各自的「账号 + 口令」。依据：后端（gen-model）编出来的程序里没有 MySQL 这条路，这几个键
+# 缺省清的是 MySQL、布置平台库各自的「账号 + 口令」。依据：后端（gen-model）编出来的程序里没有 MySQL 这条路，这几个键
 # 它只是读进来、从不使用；rs-server 用得到，但入口给它生成配置时本来就把这几项写成空的。2026-11-12 在沙箱里清与不清
 # 各起过一遍，启动用时、日志、冒烟、按需生成、初始化都一样。
 # 数据库（SurrealDB）那一对 v_user / v_password 入口起数据库时要读，留着。
@@ -496,7 +496,8 @@ foreach ($pair in $cmdPairs) {
     Write-Text $pair[1] $text $ascii
 }
 # 包里带的是缺省配置 stack.default.toml；stack.toml 是用户自己的那一份，不进包（见文件头的说明）。
-Write-Text 'stack.default.toml' (Read-Text (Join-Path $here 'package\stack.default.toml')) $utf8Bom
+$defaultConfig = Read-Text (Join-Path $here 'package\stack.default.toml')
+Write-Text 'stack.default.toml' $defaultConfig $utf8Bom
 Write-Text 'stack.example.toml' (Read-Text (Join-Path $here 'stack.example.toml')) $utf8Bom
 
 # 合并部署工具部件元数据（若 spec.components 未显式列出或未补 path 时自动填充）
@@ -580,7 +581,8 @@ foreach ($item in $notIncluded) {
 $knownIssues = @(Opt $s 'known_issues' @())
 $knownLines = @()
 foreach ($item in $knownIssues) { $knownLines += "$($knownLines.Count + 1). $item" }
-$doc = Read-Text (Join-Path $here 'package\INSTALL.zh.md')
+$installDoc = if ($deployAgentRel) { 'package\INSTALL.dashboard.zh.md' } else { 'package\INSTALL.zh.md' }
+$doc = Read-Text (Join-Path $here $installDoc)
 $doc = $doc.Replace('{{KNOWN_ISSUES}}', ($knownLines -join "`n"))
 $doc = $doc.Replace('{{PACKAGE}}', $name).Replace('{{VERSION}}', [string](Opt $s 'version' '')).Replace('{{CREATED}}', $created.ToString('yyyy-MM-dd HH:mm')).Replace('{{ENTRY_VERSION}}', $entryVersion)
 $doc = $doc.Replace('{{COMPONENTS}}', ($componentLines -join "`n")).Replace('{{NOT_INCLUDED}}', ($notIncludedLines -join "`n")).Replace('{{NOT_INCLUDED_NOTE}}', [string](Opt $s 'not_included_note' ''))
@@ -698,7 +700,7 @@ $manifest = [ordered]@{
     version = [string](Opt $s 'version' '')
     channel = [string](Opt $s 'channel' '')
     created_at = $created.ToString('yyyy-MM-ddTHH:mm:sszzz')
-    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml；stack.toml 在第一次「开始」时照它生成，是用户自己的，不在包里' }
+    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml。首次配置站点后请保留自己的 stack.toml。' }
     default_ports = Opt $s 'default_ports'
     components = $componentDocs
     vc_runtime = $vcRuntimeDoc

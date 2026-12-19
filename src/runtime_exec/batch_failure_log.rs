@@ -19,6 +19,10 @@ use serde_json::{Value, json};
 
 use crate::store_ops::task_registry::TaskStep;
 
+/// 原因取自单元清单时 `reason_from` 的写法。模型根失败与库文件字节无关：`to_record` 见到它就不抓
+/// 256 字节现场（详情见 `runtime_exec::batch_worker::failure_reason`）。
+pub(crate) const REASON_FROM_UNITS: &str = "result.units（没生成成的根）";
+
 /// 落盘目录。与停滞看门狗同一个，相对进程工作目录——现场拷走 `logs/` 就是全部证据。
 const DIRECTORY: &str = "logs";
 const FILE_PREFIX: &str = "batch-failures-";
@@ -282,9 +286,17 @@ fn to_record(failure: &BatchFailure<'_>, now: DateTime<Local>) -> Value {
     // （上限 1）；必备数据库（Meta 相）的数据批次上限 3（ADR-110）。模型侧停下来的两种原因记到这里时就是停。
     let max_attempts = park_after_of(failure.phase, failure.park_cause);
     let parked = failure.streak.is_some_and(|streak| streak >= max_attempts);
-    let hex_context = failure.file_path.and_then(|fp| {
-        aios_db_hex::capture_failure_hex_context(fp, failure.dbnum, failure.reason)
-    });
+    // 根没生成成不是库文件坏了：抓 256 字节下来只会把人引到一张健康的描述页上（2026-12-11 现场：
+    // "首次按需初始化完成…（失败 2）" 里没有页坐标，自动定位落到 extent 1 的 page 0）。判断依据是
+    // 原因来源而不是「原话里没有页坐标」——没有页号的真实解析错误照旧要留现场。
+    let suspect_is_the_file =
+        failure.reason_from != REASON_FROM_UNITS;
+    let hex_context = failure
+        .file_path
+        .filter(|_| suspect_is_the_file)
+        .and_then(|fp| {
+            aios_db_hex::capture_failure_hex_context(fp, failure.dbnum, failure.reason)
+        });
     json!({
         "event": "batch_failure",
         "at": now.to_rfc3339(),
@@ -981,6 +993,47 @@ mod tests {
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
+    /// 2026-12-11 现场：模型根没生成成，原话里没有页坐标，抓下来的 256 字节是健康的文件头。
+    /// 根失败与库文件字节无关，这一格就该是 null；真实解析错误照旧抓（上一条用例钉着）。
+    #[test]
+    fn a_root_failure_does_not_capture_the_header_as_the_scene() {
+        let dir = fixture("hex-roots");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_file = dir.join("je30511_0001");
+        let mut raw = vec![0u8; 4 * 2048];
+        raw[0x34..0x38].copy_from_slice(&512u32.to_be_bytes());
+        fs::write(&db_file, &raw).expect("write db fixture");
+        let fp = db_file.to_string_lossy().into_owned();
+        let rec = to_record(
+            &BatchFailure {
+                task_id: "db-roots",
+                project: "JEU",
+                dbnum: 30511,
+                db_type: "DESI",
+                phase: "design",
+                epoch_id: 1,
+                state: "partial",
+                window: (0, 120),
+                save_time: None,
+                file_path: Some(&fp),
+                died_at: Some("task_end"),
+                reason: "2 根没生成成：24384/7（EQUI）：manifold boolean failed",
+                reason_from: REASON_FROM_UNITS,
+                warnings: &[],
+                streak: None,
+                park_cause: None,
+                whole_library_run: None,
+                elapsed_ms: 10,
+                staging: &[],
+                steps: &[],
+                steps_dropped: 0,
+            },
+            Local::now(),
+        );
+        assert_eq!(rec["reason_from"], REASON_FROM_UNITS);
+        assert!(rec["hex_context"].is_null(), "根失败不该把文件头当成现场: {}", rec["hex_context"]);
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
     #[test]
     fn every_failure_and_park_record_carries_a_distinct_well_formed_id() {
         let now = Local::now();

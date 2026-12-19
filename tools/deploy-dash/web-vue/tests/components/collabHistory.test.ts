@@ -82,11 +82,11 @@ function answer(s: Seen): unknown {
   const q = new URLSearchParams(qs || '');
   const pre = local ? '/v1' : '/v1/sites/PLANT-B';
   if (s.method !== 'GET') return {};
-  if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'broker.v1'] : ['collab.v1', 'collab.activity.v1', 'collab.events.v1'] };
-  if (p.startsWith('/v1/broker/status')) return { installed: true, running: true, port_owner: null, version: 'mosquitto 2.0' };
+  if (p === '/v1/info') return { name: local ? '甲' : '乙', caps: local ? ['collab.v1', 'collab.management.v1', 'broker.v1'] : ['collab.v1', 'collab.management.v1', 'collab.activity.v1', 'collab.events.v1'] };
+  if (p.startsWith('/v1/broker/status')) return { write_guard: { protocol: 1, version: 'original' }, port: 1883, accounts: [{ group_id: 'scb', username: 'collab-scb' }], installed: true, running: true, port_owner: null, version: 'mosquitto 2.0' };
   if (p === '/v1/sites') return { sites: [local ? SITE_A : SITE_B] };
   if (p === pre + '/collab/status') return { location: local ? 'site-a' : 'site-b', configured: true, active: true, intent: 'active', publisher: { state: 'connected' }, subscriber: { state: 'connected' } };
-  if (p === pre + '/collab/config') return { config: { group_id: 'scb' } };
+  if (p === pre + '/collab/config') return { backend_project_code: 'SCB', write_guard: { protocol: 1, project_code: 'SCB' }, config: { group_id: 'scb', project_code: 'SCB', ...GROUP.members[local ? 0 : 1], broker: { ...GROUP.broker, host: GROUP.members[local ? 0 : 1].broker_host } } };
   if (p === pre + '/collab/group') return { group: GROUP };
   if (p === pre + '/collab/peers') return { total: 1, warnings: [], items: [] };
   if (p === pre + '/collab/inbox') {
@@ -169,6 +169,25 @@ describe('成员的同步记录', () => {
     const failed = card(w).find('tbody tr:nth-child(2) details');
     expect(failed.find('summary').text() + '|' + failed.text().includes('clone_failed: HTTP 403 第 129 条')).toBe('详情|true');
     expect(card(w).find('.collab-banner').exists()).toBe(false);
+  });
+  it('打开记录聚焦标题，筛选只读一次，关闭后焦点回到入口', async () => {
+    const { w } = await toStatus();
+    await w.find('tr.ct-row[data-member="' + KEY_B + '"]').trigger('click');
+    const open = w.find('tr.ct-expand [data-collab-act="history"]');
+    (open.element as HTMLButtonElement).focus();
+    await open.trigger('click');
+    await flush();
+    expect(document.activeElement).toBe(card(w).find('h3').element);
+    const db = card(w).find('[data-collab-field="history-dbnum"]');
+    (db.element as HTMLSelectElement).focus();
+    seen = [];
+    await db.setValue('7997');
+    await db.trigger('change');
+    await flush();
+    expect(seen.filter(x => x.path.includes('/events?'))).toHaveLength(1);
+    expect(document.activeElement).toBe(db.element);
+    await card(w).find('[data-collab-act="history-close"]').trigger('click');
+    expect(document.activeElement).toBe(open.element);
   });
   it('按事件类、库号、对端筛；「更早的」接着往前翻，翻到头就没有这个按钮', async () => {
     const { w } = await toStatus();

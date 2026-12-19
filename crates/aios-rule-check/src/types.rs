@@ -32,6 +32,10 @@ pub trait ElementAttributes: Send + Sync {
     fn owner_of(&self, _refno: RefU64) -> Option<RefU64> { None }
     /// 直接子元素 `(refno, uppercase_noun)` 列表；用于采集墙板名下未入正体空间树的负几何孔洞（#428）与遍历 `ISPE` 选型树（#426）。
     fn children_of(&self, _parent: RefU64) -> Vec<(RefU64, String)> { Vec::new() }
+    /// 孔洞校验需要区分空子集与读取失败。
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
+        Ok(self.children_of(parent))
+    }
     /// 按 E3D 保温等级规范 `ISPE`（`SPEC -> SELE -> SPCO -> CATR.PARA[1]`，径向厚度 = `0.5 * PARA[1]`）
     /// 解析保温层径向厚度（mm，#426）。缺省直接遍历 `children_of` + `attr_string_of`；生产实现带按会话换代的记忆缓存。
     fn resolve_ispe_mm(&self, ispe: RefU64, temp_c: Option<f64>, bore_mm: Option<f64>) -> Option<f32> {
@@ -49,121 +53,8 @@ pub fn walk_ispe_spec_tree<A: ElementAttributes + ?Sized>(
     bore_mm: Option<f64>,
     depth: usize,
 ) -> Option<f32> {
-    if depth > 8 || node_ref == RefU64(0) {
-        return None;
-    }
-    let ques = attrs
-        .attr_string_of(node_ref, "QUES")
-        .unwrap_or_default()
-        .trim().to_ascii_uppercase();
-    let raw_children: Vec<(RefU64, String)> = attrs
-        .children_of(node_ref)
-        .into_iter()
-        .filter(|(_, noun)| matches!(noun.as_str(), "SELE" | "SPCO"))
-        .collect();
-    if raw_children.is_empty() {
-        return None;
-    }
-
-    let parse_num = |r: RefU64, k: &str| -> Option<f64> {
-        attrs
-            .attr_string_of(r, k)?
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-    };
-    let range_dist = |val: f64, lo: f64, hi: f64| -> f64 {
-        let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-        if val < a {
-            a - val
-        } else if val > b {
-            val - b
-        } else {
-            0.0
-        }
-    };
-
-    let ordered_candidates: Vec<(RefU64, String)> = if ques == "TYPE" {
-        let matched: Vec<_> = raw_children
-            .iter()
-            .filter(|(r, _)| {
-                let tans = attrs
-                    .attr_string_of(*r, "TANS")
-                    .unwrap_or_default()
-                    .trim().to_ascii_uppercase();
-                tans.is_empty() || tans == "ANY" || tans == "INSU"
-            })
-            .cloned().collect();
-        if matched.is_empty() {
-            raw_children
-        } else {
-            matched
-        }
-    } else if ques == "TEMP" {
-        let probe_t = temp_c.unwrap_or(0.0);
-        let mut scored: Vec<(f64, usize, (RefU64, String))> = raw_children
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (r, n))| {
-                let answ = parse_num(r, "ANSW").unwrap_or(f64::NEG_INFINITY);
-                let maxa = parse_num(r, "MAXA").unwrap_or(f64::INFINITY);
-                let d = range_dist(probe_t, answ, maxa);
-                (d, idx, (r, n))
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, _, item)| item).collect()
-    } else if ques.contains("BOR") {
-        let probe_b = bore_mm.unwrap_or(0.0);
-        let mut scored: Vec<(f64, usize, (RefU64, String))> = raw_children
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (r, n))| {
-                let answ = parse_num(r, "ANSW").unwrap_or(0.0);
-                let maxa = parse_num(r, "MAXA").unwrap_or(f64::INFINITY);
-                let d = if probe_b > 0.0 {
-                    range_dist(probe_b, answ, maxa)
-                } else {
-                    0.0
-                };
-                (d, idx, (r, n))
-            })
-            .collect();
-        scored.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        scored.into_iter().map(|(_, _, item)| item).collect()
-    } else {
-        raw_children
-    };
-
-    for (child_ref, child_noun) in ordered_candidates {
-        if child_noun == "SPCO" {
-            let Some(catr_str) = attrs.attr_string_of(child_ref, "CATR") else {
-                continue;
-            };
-            let Ok(catr_ref) = std::str::FromStr::from_str(catr_str.trim()) else {
-                continue;
-            };
-            if catr_ref == RefU64(0) {
-                continue;
-            }
-            if let Some(para_str) = attrs.attr_string_of(catr_ref, "PARA")
-                && let Some(first_tok) = para_str
-                    .split([',', ' '])
-                    .map(str::trim)
-                    .find(|s| !s.is_empty())
-                && let Ok(diam_add) = first_tok.parse::<f32>()
-            {
-                let radial = 0.5 * diam_add;
-                if radial.is_finite() && radial > 0.0 {
-                    return Some(radial);
-                }
-            }
-        } else if let Some(mm) = walk_ispe_spec_tree(attrs, child_ref, temp_c, bore_mm, depth + 1) {
-            return Some(mm);
-        }
-    }
-    None
+    if depth > 8 { return None; }
+    crate::insulation::catalogue(attrs, node_ref, temp_c, bore_mm)?.thickness_mm
 }
 
 pub use aios_surface_clearance::aabb_min_distance;

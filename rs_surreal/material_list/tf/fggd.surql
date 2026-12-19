@@ -23,9 +23,9 @@ define function fn::fggd_strt($pes:array<record>) {
         refno.DESP[5] as l, // 长
         if fn::hvac_shape($this.id) == 'RECT' { refno.DESP[1]?:0.0 } else if fn::hvac_shape($this.id) == 'CIRC' { string::concat('φ',string::slice(<string>refno.DESP[1],0,string::len(<string>refno.DESP[1])-1)) } else { refno.DESP[1]?:0.0 } as w, // 宽
         if fn::hvac_shape($this.id) == 'RECT' { refno.DESP[3]?:0.0 } else if fn::hvac_shape($this.id) == 'CIRC' { '' } else { refno.DESP[3]?:0.0 } as h, // 高
-        (->inst_relate.world_trans.d.translation[0])[0]?:0.0 as x, // 坐标 x
-        (->inst_relate.world_trans.d.translation[1])[0]?:0.0 as y, // 坐标 y
-        (->inst_relate.world_trans.d.translation[2])[0]?:0.0 as z, // 坐标 z
+        (->inst_relate.world_trans_d.translation[0])[0]?:0.0 as x, // 坐标 x
+        (->inst_relate.world_trans_d.translation[1])[0]?:0.0 as y, // 坐标 y
+        (->inst_relate.world_trans_d.translation[2])[0]?:0.0 as z, // 坐标 z
         if array::first(fn::pre_or_next_b_type(id,'DAMP')) { 3 } else { refno.DESP[32]?:0.0 } as thickness, // 风管壁厚
         if array::first(fn::pre_or_next_b_type(id,'DAMP')) { math::fixed(refno.DESP[80]?:0.0 / 1000000,2) } else { math::fixed(refno.DESP[1]?:0.0 * refno.DESP[2]?:0.0 / 1000000 * 150,2) } as area, // 风管面积
         if array::first(fn::pre_or_next_b_type(id,'DAMP')) { math::fixed((refno.DESP[1]?:0.0 * refno.DESP[2]?:0.0 * 150 * (if array::first(fn::pre_or_next_b_type(id,'DAMP')) { 3 } else { refno.DESP[32]?:0.0 }) * 7.85) / 1000000,2) } else { math::fixed(refno.DESP[84]?:0.0,2) } as weight,  // 风管总重

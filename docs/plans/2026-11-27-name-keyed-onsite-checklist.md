@@ -27,8 +27,8 @@ SELECT status, count() AS n FROM datacenter_version GROUP BY status;
 SELECT
   count() AS total,
   count(published_fingerprint != NONE AND published_fingerprint != NULL) AS with_fingerprint,
-  count(published_fingerprint.max_sesno != NONE) AS with_sesno_in_fingerprint,
-  count(published_sesno != NONE) AS with_published_sesno
+  count(published_fingerprint.max_sesno != NONE AND published_fingerprint.max_sesno != NULL) AS with_sesno_in_fingerprint,
+  count(published_sesno != NONE AND published_sesno != NULL) AS with_published_sesno
 FROM datacenter_version GROUP ALL;
 ```
 
@@ -36,9 +36,9 @@ FROM datacenter_version GROUP ALL;
 
 怎么判：
 
-- 指纹里带会话号的记录，名称口径拿它当基准（`fingerprint_sesno`），直接能用。
-- 没有指纹、或者指纹里没有会话号的记录，没有基准（`no_baseline`）：对应的单元开开关后第一次提资会按「修改」重发一遍。
-  这类记录多的话，先报数量，再定要不要分批开。
+- 上面的字段计数可重叠。空表的分组查询可能返回空数组。字段有值也要检查格式、会话链和当前应用水位。
+- 按[服务的实际顺序](../../src/history/name_diff_published.rs)，先取能解析的 `published_sesno`，缺失或无法解析才取 `published_fingerprint.max_sesno`。有接替关系时可能使用旧参考号的记录，标为 `superseded_record`。
+- 两种会话都无法取得时标为 `no_baseline`。已选会话不在当前链上或晚于应用水位时标为 `baseline_not_on_chain`，不再用另一字段替代。这两类在用单元按修改处理。另计 `never_published`，避免把首次提资混入重发量。最终数量还取决于专业范围、勾选、接替和删除规则。
 
 ## V6 以上一次提资为基准时要算多久
 
@@ -49,9 +49,17 @@ GET /api/v1/name-diff?dbnum=<库号>&rows=0&refno=<一个常用的 SITE 的参�
 GET /api/v1/name-diff?dbnum=<库号>&rows=0
 ```
 
+也可以设置 `AIOS_DATABASE_URL` 和项目身份后运行[只读基准核对脚本](../../scripts/check_name_keyed_baseline.py)。将示例库号和 SITE 替换成该项目**当前**参考号，省略 `--site-refno` 只测整库。脚本只读模型服务。首次请求是否命中已有缓存取决于服务状态。
+
+```powershell
+python -X utf8 scripts/check_name_keyed_baseline.py --dbnum 8000 --site-refno 24384/103641 --project AvevaMarineSample --mdb /ALL --namespace 1516
+```
+
+每个范围复查一次。目标会话、单元分类、基准统计或告警数变化时退出并提示复核。标准输出不含模型明细。残留旧参考号、重名、告警和未分类单元都要单独处理。`unusable_percent` 的分母是返回单元中有明确可用或不可用基准的数量，分母为零返回 `null`。这个比例只描述接口返回的单元，版本原表仍按 V2 统计。`non_unit_version_records` 按整库计算，只看整库结果。
+
 报什么：每次的墙钟秒数、`stats.baseline_groups`（要分几组对比）、`scan_ms`、`compare_ms`、单元数、有没有告警、有没有 504。
 
-怎么判：一个 SITE 范围冷算不超过 60 秒、没有 504，可以开。超了就先不开，带着数回来——到时有两种改法可选：
+怎么判：一个 SITE 范围冷算不超过 60 秒、没有 504，满足耗时要求。没有有效基准分组时，无法据此判断正式提资对比耗时。超了就先不开，带着数回来——到时有两种改法可选：
 基准一侧不整库扫、只读范围里的子树（口径不变，改动大）；或者旧记录第一次按修改重发一遍（最简单，第一次全部重发）。
 
 为什么要量：旧记录的基准取指纹里的会话号，每个单元各不相同，有几个不同的基准会话就要做几次整库对比。

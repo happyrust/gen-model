@@ -16,7 +16,7 @@ pub(crate) fn render_task_end_tail(end: &TaskEnd) -> String {
     let token = active_source_token(end);
     aios_increment::task_end::render_task_end_tail(
         end,
-        crate::fast_model::generator_identity::generator_fingerprint(),
+        crate::model::generator_identity::generator_fingerprint(),
         token.as_deref(),
     )
 }
@@ -25,26 +25,57 @@ pub(crate) async fn commit_task_end_on(
     db: &Surreal<Any>,
     end: &TaskEnd,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let token = active_source_token(end);
-    let receipt = aios_increment::task_end::commit_task_end_on(
-        db,
-        end,
-        crate::fast_model::generator_identity::generator_fingerprint(),
-        crate::options::data_tx_limits().max_bytes,
-        token.as_deref(),
-    )
-    .await?;
+    commit_batch_end_on(db, end, None).await
+}
 
-    dbnum_state::invalidate_mirrored_on(db, end.dbnum);
+pub(crate) async fn commit_batch_end_on(
+    db: &Surreal<Any>,
+    end: &TaskEnd,
+    verification: Option<&aios_increment::task_end::VerificationOutbox>,
+) -> anyhow::Result<TaskEndReceipt> {
+    let token = active_source_token(end);
+    let generator = crate::model::generator_identity::generator_fingerprint();
+    let limit = crate::options::data_tx_limits().max_bytes;
+    let receipt = match verification {
+        Some(job) => {
+            aios_increment::task_end::commit_with_verification_on(
+                db,
+                end,
+                generator,
+                limit,
+                token.as_deref(),
+                job,
+            )
+            .await?
+        }
+        None => {
+            aios_increment::task_end::commit_task_end_on(
+                db,
+                end,
+                generator,
+                limit,
+                token.as_deref(),
+            )
+            .await?
+        }
+    };
+
+    if end.data.is_some()
+        || (receipt.model_sesno.is_some() && !receipt.model_watermark_discontinuous)
+    {
+        dbnum_state::watermark_committed_on(db, end.dbnum);
+    } else {
+        dbnum_state::invalidate_mirrored_on(db, end.dbnum);
+    }
 
     if receipt.should_stamp_room_generation() {
         match end.model.as_ref().map(|model| &model.room_generation) {
             Some(RoomGenerationStamp::Aligned(generation)) => {
-                crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                crate::model::memory_store::ModelMemoryStore::global()
                     .note_room_generation_stamped(end.dbnum, Some(generation));
             }
             Some(RoomGenerationStamp::Cleared) => {
-                crate::fast_model::model_memory_store::ModelMemoryStore::global()
+                crate::model::memory_store::ModelMemoryStore::global()
                     .note_room_generation_stamped(end.dbnum, None);
             }
             Some(RoomGenerationStamp::Untouched) | None => {}
@@ -73,7 +104,7 @@ mod tests {
             model_base_sesno: None,
         };
         let sql = render_task_end_tail(&end);
-        let fingerprint = crate::fast_model::generator_identity::generator_fingerprint();
+        let fingerprint = crate::model::generator_identity::generator_fingerprint();
         assert!(
             sql.contains(&format!("model_generator = '{fingerprint}'")),
             "{sql}"

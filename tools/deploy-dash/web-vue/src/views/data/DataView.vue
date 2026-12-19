@@ -1,16 +1,19 @@
 <script setup lang="ts">
-// 「数据管理」页（ADR-109）：表浏览与查询两块，另有写模式。读和算都在 dataStore；视图常驻页面，切页只切换 .hidden，
+// 「数据管理」页（ADR-109）：表浏览、查询和迁移共用写模式。视图常驻页面，切页只切换 .hidden，
 // 进页时读一次库的概况和表清单（boot.ts 登记）。
 import { computed } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 import { useDataStore } from '../../stores/dataStore';
+import { useFleetStore } from '../../stores/fleetStore';
 import { useUiStore } from '../../stores/uiStore';
+import DbMigrationPane from './DbMigrationPane.vue';
 import DbQueryPane from './DbQueryPane.vue';
 import DbRecordDrawer from './DbRecordDrawer.vue';
 import DbRecordsPane from './DbRecordsPane.vue';
 import DbTablesPane from './DbTablesPane.vue';
 
 const ui = useUiStore();
+const fleet = useFleetStore();
 const data = useDataStore();
 const summary = computed(() => {
   const i = data.info;
@@ -27,6 +30,7 @@ const summary = computed(() => {
         <nav class="seg-tabs" aria-label="数据管理">
           <button id="db-tab-explore" class="seg-btn" :class="{ active: data.section === 'explore' }" @click="data.section = 'explore'">表浏览</button>
           <button id="db-tab-query" class="seg-btn" :class="{ active: data.section === 'query' }" @click="data.section = 'query'">查询</button>
+          <button id="db-tab-migration" class="seg-btn" :class="{ active: data.section === 'migration' }" @click="data.section = 'migration'">数据迁移</button>
         </nav>
         <span id="db-summary" class="card-note">{{ summary }}</span>
       </div>
@@ -46,6 +50,7 @@ const summary = computed(() => {
       <DbRecordsPane />
     </div>
     <DbQueryPane :class="{ hidden: data.section !== 'query' }" />
+    <DbMigrationPane v-if="data.section === 'migration' && ui.curView === 'data'" :key="fleet.epoch" />
     <DbRecordDrawer />
   </section>
 </template>
