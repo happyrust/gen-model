@@ -642,7 +642,10 @@ pub(crate) fn select_header_probe_targets(
     });
     ranked.rotate_left(start);
     ranked.truncate(max_paths);
-    state.cursor = ranked.last().map(|row| (row.0, row.1.clone()));
+    // 空轮也清理移出范围的缓存，但恢复后要从上次选中的排序键继续。
+    if let Some((tier, path, ..)) = ranked.last().copied() {
+        state.cursor = Some((tier, path.clone()));
+    }
     let now = Instant::now();
     for &(_, path, _, _) in &ranked {
         let entry = state.intervals.entry(path.clone()).or_insert((now, 0));
@@ -667,6 +670,28 @@ pub(crate) struct HeaderProbeState {
 }
 
 impl HeaderProbeState {
+    /// 读取期间扫描可能刷新同一路径。仅把本轮仍有效的版本写回观察缓存。
+    pub(crate) fn finish_round(
+        &mut self,
+        targets: Vec<(PathBuf, Option<u32>, u64)>,
+        mut heads: PrefetchedSesnos,
+        candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
+    ) -> Vec<PathBuf> {
+        let mut current = Vec::with_capacity(targets.len());
+        for (path, known, rev) in targets {
+            if candidates.get(&path).is_none_or(|candidate| candidate.rev != rev) {
+                continue;
+            }
+            if let Some(sesno) = known {
+                self.sync_from_cached(&path, sesno, rev);
+            }
+            if let Some(result) = heads.remove(&path) {
+                current.push((path, result));
+            }
+        }
+        self.apply_probe_results(current)
+    }
+
     pub(crate) fn sync_from_cached(&mut self, path: &Path, sesno: u32, rev: u64) {
         match self.last_sesnos.get_mut(path) {
             Some((known_sesno, known_rev)) if rev > *known_rev => {

@@ -3308,25 +3308,11 @@ impl<'a> IncrementWatcher<'a> {
         if targets.is_empty() {
             return Vec::new();
         }
-        let mut paths = Vec::with_capacity(targets.len());
-        let mut revisions = std::collections::HashMap::new();
-        for (path, known_sesno, rev) in targets {
-            revisions.insert(path.clone(), rev);
-            if let Some(sesno) = known_sesno {
-                state.sync_from_cached(&path, sesno, rev);
-            }
-            paths.push(path);
-        }
-        let results: Vec<(PathBuf, Result<u32, String>)> = prefetch_latest_sesnos(paths)
-            .await
-            .into_iter()
-            .collect();
+        let paths = targets.iter().map(|(path, _, _)| path.clone()).collect();
+        let heads = prefetch_latest_sesnos(paths).await;
         let reg = LAST_PROBE_CANDIDATES.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = results.into_iter().filter(|(path, _)| {
-            reg.entries.get(path).is_some_and(|candidate| revisions.get(path) == Some(&candidate.rev))
-        }).collect();
-        state.apply_probe_results(current)
+        state.finish_round(targets, heads, &reg.entries)
     }
 
     /// 开始异步监控数据文件夹

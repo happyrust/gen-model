@@ -1602,6 +1602,40 @@ fn probe_rotates_across_tiers_and_survives_failures_and_directory_changes() {
     }
 }
 
+#[test]
+fn probe_resumes_after_empty_round_and_rejects_late_or_removed_candidates() {
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = crate::runtime_exec::increment_host::IncrementHost::for_tests();
+    let dirs = [PathBuf::from("share")];
+    let path = |id| dirs[0].join(format!("db{id:02}"));
+    let mut candidates: BTreeMap<_, _> = (1..=41u32).map(|id| (path(id), CachedProbeCandidate {
+        db_type: "DESI".into(), db_no: 7000 + id, in_scope: true, sesno: Some(5), rev: 1,
+    })).collect();
+    let mut state = HeaderProbeState::default();
+    let first = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(first.last().unwrap().0, path(32));
+    state.sync_from_cached(&path(1), 5, 1);
+    for _ in 0..2 {
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
+    let next = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    let expected: Vec<_> = (33..=41).chain(1..=23).map(path).collect();
+    assert_eq!(next.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), expected);
+    candidates.remove(&path(33));
+    candidates.get_mut(&path(34)).unwrap().rev = 2;
+    state.sync_from_cached(&path(34), 9, 2);
+    let heads = [
+        (path(33), Ok(6)), (path(34), Ok(6)), (path(35), Ok(6)), (path(36), Err("offline".into())),
+    ].into_iter().collect();
+    assert_eq!(state.finish_round(next, heads, &candidates), vec![path(35)]);
+    assert!(!state.last_sesnos.contains_key(&path(33)));
+    assert_eq!(state.last_sesnos[&path(34)], (9, 2));
+    assert_eq!(state.last_sesnos[&path(36)], (5, 1));
+    let following = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(following[0].0, path(24));
+}
+
 #[tokio::test]
 async fn header_probe_detects_changed_sesno_without_directory_rescan() {
     fn word0(dbno: u32, extent: u32) -> u32 { (dbno & 0x1FFF) | ((extent & 0x1FFF) << 13) | ((dbno & 0x3E000) << 13) }
