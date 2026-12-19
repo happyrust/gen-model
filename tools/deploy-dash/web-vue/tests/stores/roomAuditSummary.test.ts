@@ -16,21 +16,21 @@ describe('整库复核证据', () => {
 
 it('V2 通过仅适用于已完整重放的当前版本，试算结果另行复核', () => {
   const run = {
-    schema_version: 3, status: 'completed', confidence: 'complete', verdict: 'review_required',
+    schema_version: 4, oracle_version: 'winding-union-column-v7', predicate_version: 'room-predicate-exact-mesh-v2.2', status: 'completed', confidence: 'complete', verdict: 'review_required',
     v2_verdict: 'passed', issues: 0, failed_roots: 0, unchecked: 0, observed_failures: 0,
     roots: 1, scanned_roots: 1, processed: 1, root_coverage: 1, provisional_changes: 0,
-    evidence_counts: { root_replay: 1, source_replay: 1 }, generation: 'g',
-    watermark: { model_room_generation: 'g', applied_sesno: 2, model_sesno: 2 }
+    distinct_elements: 1, evidence_counts: { root_replay: 1, source_replay: 1, shadow_primary: 1, room_union: 2 }, generation: 'g',
+    watermark: { state_revision: 1, model_room_generation: 'g', applied_sesno: 2, model_sesno: 2 }
   };
   expect(v2Acceptance(run)).toBe('V2 归属验收通过');
   const d = { state: 'ok', enabled: true, configured: true, verification_scope: 'diagnostic', last_runs: [run] };
   expect(auditHead(d).text).toContain('下方整库报告');
   expect(auditHead({ ...d, last_error: 'private' }).tone).toBe('warn');
   expect(auditHead({ ...d, problems: 1 }).tone).toBe('bad');
-  for (const change of [{ schema_version: 2 }, { status: 'running' }, { legacy_read_only: true }]) {
+  for (const change of [{ schema_version: 2 }, { schema_version: 3 }, { oracle_version: 'winding-union-column-v6' }, { oracle_version: undefined }, { predicate_version: 'other' }, { status: 'running' }, { legacy_read_only: true }]) {
     expect(v2Acceptance({ ...run, ...change })).toBe('');
   }
-  for (const change of [{ unchecked: 1 }, { evidence_counts: {} }, { watermark: {} }, { processed: 0 }, { failed_roots: 1 }]) {
+  for (const change of [{ distinct_elements: 2 }, { evidence_counts: { ...run.evidence_counts, pair: 1 } }, { unchecked: 1 }, { evidence_counts: {} }, { watermark: {} }, { processed: 0 }, { failed_roots: 1 }]) {
     expect(v2Acceptance({ ...run, ...change })).toBe('V2 归属验收未完成');
   }
   expect(v2Acceptance({ ...run, issues: 1 })).toBe('V2 归属验收未通过');

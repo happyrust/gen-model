@@ -1248,6 +1248,8 @@ fn closed_surface(mesh: &PlantMesh) -> bool {
     edges.values().all(|&e| e == [1, 1])
 }
 
+mod seams;
+
 /// 显示用目录分片拼接或共面消除可能打穿原实体。此时只从同一件的布尔实体
 /// 重新输出，保留闭合和体积检查，不凭开边猜测补面。
 fn baked_solid_mesh(
@@ -1269,7 +1271,10 @@ fn baked_solid_mesh(
     // 两面在转换到单精度后完全重合时，只消掉绕序相反的同一片。
     cancel_collapsed_faces(&mut original);
     if !closed_surface(&original) {
-        return (display, id);
+        let Some(rebuilt) = seams::retriangulate(&solid) else {
+            return (display, id);
+        };
+        original = rebuilt;
     }
     let origin = original.vertices[0].as_dvec3();
     let actual = original

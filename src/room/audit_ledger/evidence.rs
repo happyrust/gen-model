@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::io::BufRead;
 
-pub(super) const SCHEMA_VERSION: u32 = 3;
-pub(super) const ORACLE_VERSION: &str = "winding-union-column-v6";
+pub(super) const SCHEMA_VERSION: u32 = 4;
+pub(super) const ORACLE_VERSION: &str = "winding-union-column-v7";
 
 pub(super) fn manifest(summary: &Value) -> Value {
     let mut row = json!({"kind":"manifest","status":"info"});
@@ -319,15 +319,38 @@ impl Candidates {
                 && ((!self.uncertain && row["incomplete_input"] != true) || pending),
             "待核标志不符"
         );
-        if old.is_null() {
-            ensure!(self.v2.is_empty(), "已有 V2 归属却没有主房间");
-        } else {
-            let old = field(row, "v2_primary")?;
+        // V3 整件并集不能还原 V2 最强实例的首选。单独核对直接边及排序。
+        let direct: Vec<crate::room::audit::primary::Choice> =
+            serde_json::from_value(row["v2_ranked"].clone())?;
+        let mut panels = BTreeSet::new();
+        let mut members = BTreeSet::new();
+        for edge in &direct {
+            for id in [&edge.room, &edge.panel] {
+                let r = aios_core::RefnoEnum::from(id.as_str());
+                ensure!(
+                    r.is_valid() && r.to_string() == *id,
+                    "无效的 V2 房间或面板标识"
+                );
+            }
             ensure!(
-                self.v2.contains(old) || (pending && !self.rooms.contains(old)),
-                "原主房间与候选不符"
+                panels.insert(&edge.panel)
+                    && !edge.number.trim().is_empty()
+                    && edge.corners.is_some_and(|n| n <= 8)
+                    && edge.distance.is_some_and(|n| n.is_finite() && n >= 0.)
+                    && edge.fraction.map_or(pending, |v| (0.0..=1.0).contains(&v)),
+                "V2 排名缺少强度或面板重复"
             );
+            members.insert(edge.room.clone());
         }
+        ensure!(
+            direct.windows(2).all(|p| p[0].compare(&p[1]).is_lt())
+                && *old == json!(direct.first().map(|entry| &entry.room))
+                && self.v2.is_subset(&members)
+                && members
+                    .iter()
+                    .all(|room| self.v2.contains(room) || (pending && !self.rooms.contains(room))),
+            "V2 排名与首选或候选不符"
+        );
         Ok(self.rooms)
     }
 }
@@ -550,9 +573,30 @@ impl Validator {
                     let zone = root_id(field(row, "zone")?, self.dbnum)?;
                     let elements: Elements = serde_json::from_value(row["elements"].clone())?;
                     let nodes = row["nodes"].as_u64().context("重放缺少节点数")?;
+                    if row["status"] == "unknown" {
+                        let gaps = strings(row, "unverified_nodes")?;
+                        // 与空根、读取失败按根去重，单独含面板的根也可能有待核节点。
+                        self.failed.insert(id);
+                        ensure!(
+                            row["reason"] == "unexplained_empty_root"
+                                && elements.is_empty()
+                                && !gaps.is_empty()
+                                && gaps.len() as u64 <= nodes,
+                            "无效的空根待核证据"
+                        );
+                        for node in gaps {
+                            root_id(&node, self.dbnum)?;
+                        }
+                    } else {
+                        ensure!(
+                            row["status"] == "info"
+                                && row.get("unverified_nodes").is_none()
+                                && row.get("reason").is_none(),
+                            "根重放状态不符"
+                        );
+                    }
                     ensure!(
-                        row["status"] == "info"
-                            && nodes > 0
+                        nodes > 0
                             && row["line_only"].as_u64().is_some_and(|n| n <= nodes)
                             && row["session"] == self.checked.summary["watermark"]["model_sesno"]
                             && row["empty"] == elements.is_empty()
@@ -860,7 +904,10 @@ mod tests {
             json!({"kind":"instance_sources","status":"info","source_roots":["42/1"],"records":2,"instances":1,"bounds_conflict":false}),
             json!({"kind":"room_union","room":"10_2","v2_member":true,"contact":null,"v3_fraction":0.5,"interval":[0.5,0.5],"status":"agree"}),
             json!({"kind":"room_union","room":"10_3","v2_member":true,"contact":null,"v3_fraction":0.5,"interval":[0.5,0.5],"status":"agree"}),
-            json!({"kind":"shadow_primary","status":"review","v2_primary":"10_3","v3_primary":"10_2","changed":true,
+            json!({"kind":"shadow_primary","status":"review",
+                   "v2_ranked":[{"room":"10_3","panel":"10_30","number":"B","fraction":0.8,"corners":3,"distance":1.0},
+                                {"room":"10_2","panel":"10_20","number":"A","fraction":0.4,"corners":3,"distance":1.0}],
+                   "v2_primary":"10_3","v3_primary":"10_2","changed":true,
                    "provisional":false,"candidates":2,"candidate_rooms":["10_2","10_3"],"ranked":[["10_2",0.5,5,2.0,"A"],["10_3",0.5,5,2.0,"B"]]}),
             json!({"kind":"stale_edge","status":"fail"}),
         ];
@@ -917,10 +964,74 @@ mod tests {
             let (summary, bytes) = seal(s.clone(), &bad);
             assert!(check(summary, bytes.as_slice()).is_err(), "{key}");
         }
+        let mut switched = rows.clone();
+        switched[4]["v2_primary"] = json!("10_2");
+        switched[4]["changed"] = json!(false);
+        let (summary, bytes) = seal(s.clone(), &switched);
+        assert!(check(summary, bytes.as_slice()).is_err());
+        let mut missing = rows.clone();
+        missing.remove(3);
+        missing[3]["v2_primary"] = json!("10_2");
+        missing[3]["changed"] = json!(false);
+        missing[3]["ranked"].as_array_mut().unwrap().pop();
+        missing[3]["candidate_rooms"] = json!(["10_2"]);
+        missing[3]["candidates"] = json!(1);
+        let (summary, bytes) = seal(s.clone(), &missing);
+        assert!(check(summary, bytes.as_slice()).is_err());
+        for (i, key, value) in [
+            (6, "zone", json!("43/9")),
+            (4, "v2_ranked", Value::Null),
+            (
+                4,
+                "v2_ranked",
+                json!([rows[4]["v2_ranked"][1], rows[4]["v2_ranked"][0]]),
+            ),
+        ] {
+            let mut bad = rows.clone();
+            bad[i][key] = value;
+            let (summary, bytes) = seal(s.clone(), &bad);
+            assert!(check(summary, bytes.as_slice()).is_err(), "{key}");
+        }
         rows.pop();
         let (summary, bytes) = seal(s, &rows);
         assert_ne!(summary["v2_verdict"], "passed");
         assert!(check(summary, bytes.as_slice()).is_err());
+    }
+
+    #[test]
+    fn unexplained_panel_only_root_does_not_erase_other_replay_evidence() {
+        let (mut summary, mut rows) = example();
+        rows.remove(5);
+        for key in ["roots", "processed", "scanned_roots"] {
+            summary[key] = json!(2);
+        }
+        summary["failed_roots"] = json!(1);
+        summary["root_coverage"] = json!(0.5);
+        rows[0] = manifest(&summary);
+        rows.extend([
+            json!({"kind":"root_replay","status":"info","root":"42/1","zone":"42/9","session":7,"nodes":2,"empty":false,"line_only":0,"elements":{"42_2":2}}),
+            json!({"kind":"root_inventory","root":"42/4","status":"info","elements":{},"evaluated":{},"excluded_panels":1,"failed_elements":[],"stored_checked":true}),
+            json!({"kind":"root_replay","status":"unknown","reason":"unexplained_empty_root","unverified_nodes":["42/6"],"root":"42/4","zone":"42/9","session":7,"nodes":3,"empty":true,"line_only":0,"elements":{}}),
+            json!({"kind":"source_replay","status":"info","session":7,"roots":2,"zones":1,"nodes":6,"elements":1,"instances":1,"catalogue_gaps":0,"without_instances":0}),
+        ]);
+        let (first, bytes) = seal(summary.clone(), &rows);
+        let report = check(first, bytes.as_slice()).unwrap();
+        assert_eq!(report.summary["v2_verdict"], "incomplete");
+        assert!(!report.trusted());
+        for (key, val) in [
+            ("status", json!("info")),
+            ("unverified_nodes", json!([])),
+            ("unverified_nodes", json!(["43/6"])),
+        ] {
+            let mut bad = rows.clone();
+            bad[8][key] = val;
+            let (s, b) = seal(summary.clone(), &bad);
+            assert!(check(s, b.as_slice()).is_err());
+        }
+        summary["failed_roots"] = json!(0);
+        summary["root_coverage"] = json!(1.0);
+        let (s, b) = seal(summary, &rows);
+        assert!(check(s, b.as_slice()).is_err());
     }
 
     #[test]

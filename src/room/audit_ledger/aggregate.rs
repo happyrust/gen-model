@@ -16,6 +16,7 @@ pub(super) struct Inventory {
     elements: BTreeMap<String, Element>,
     pub notes: BTreeMap<RefNo, String>,
     roots: BTreeMap<RefNo, (BTreeMap<String, usize>, usize)>,
+    excluded: BTreeMap<RefNo, BTreeMap<RefNo, usize>>,
     pub incomplete: bool,
 }
 
@@ -28,6 +29,10 @@ impl Inventory {
                 .iter()
                 .all(|(id, g)| !g.conflict && counts.get(id) == Some(&g.instances.len()))
     }
+    pub fn excluded_panels(&self, root: RefNo) -> Option<&BTreeMap<RefNo, usize>> {
+        self.excluded.get(&root)
+    }
+
     pub fn matches_root(&self, root: RefNo, counts: &BTreeMap<String, usize>) -> bool {
         self.roots
             .get(&root)
@@ -39,7 +44,17 @@ impl Inventory {
         }
         // 与 audit_inputs 及 Shadow::inspect 同口径。面板本身不应占用构件名额。
         let before = rows.len();
-        rows.retain(|row| !calc.room_panels().contains(&row.element()));
+        let mut excluded = BTreeMap::new();
+        rows.retain(|row| {
+            if calc.room_panels().contains(&row.element()) {
+                let id = crate::model_domain::generation_root::refno_to_e3d(row.element());
+                *excluded.entry(id).or_default() += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.excluded.insert(root, excluded);
         let mut elements = BTreeMap::new();
         for row in &rows {
             *elements.entry(row.element().to_string()).or_default() += 1;
@@ -139,6 +154,11 @@ impl Shared {
         if let Some(label) = report.elements.get(id) {
             self.report.elements.insert(id.to_owned(), label.clone());
         }
+        if let Some(detail) = report.unresolved_owners.get(id) {
+            self.report
+                .unresolved_owners
+                .insert(id.to_owned(), detail.clone());
+        }
         if let Some(fields) = report.stored_issues.get(id) {
             self.report
                 .stored_issues
@@ -163,6 +183,9 @@ impl Shared {
     ) {
         report.records += self.report.records;
         report.elements.extend(self.report.elements);
+        report
+            .unresolved_owners
+            .extend(self.report.unresolved_owners);
         report.stored_issues.extend(self.report.stored_issues);
         report.rows.extend(self.report.rows);
         report.failures.extend(self.report.failures);

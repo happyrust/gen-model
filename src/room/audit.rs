@@ -2,6 +2,7 @@
 //! 不能据此证明基础几何算法正确。比例缺失或超出范围时不允许判为一致。
 
 mod oracle;
+pub(crate) mod primary;
 pub(crate) mod shadow;
 pub(crate) mod storage;
 use aios_core::shape::pdms_shape::PlantMesh;
@@ -211,6 +212,8 @@ pub fn classify_elements(
                 (ElementClass::ElementModelMissing, None, detail)
             } else if let Some((class, detail)) = a.wrong {
                 (ElementClass::Wrong, Some(class.key()), detail)
+            } else if let Some(problem) = report.unresolved_owners.get(&element) {
+                (ElementClass::Undecidable, Some("room_identity"), problem.clone())
             } else if let Some(stored) = stored_panels.filter(|stored| *stored != a.production) {
                 (
                     ElementClass::StaleEdge,
@@ -286,6 +289,8 @@ pub struct RecordFailure {
 
 #[derive(Debug, Default)]
 pub struct AuditReport {
+    /// 面板登记不全时不能确定实际主房间，也不能据此触发整库修复。
+    pub unresolved_owners: std::collections::BTreeMap<String, String>,
     pub stored_issues: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub records: usize,
     pub rows: Vec<AuditRow>,

@@ -6,7 +6,7 @@
 //! - 复核用专用线程池。自动复核串行，手动复核遵守几何并发额度，最多使用 4 个线程。
 //! - 投影里没有的根（重启前发布的）经 `durable_records_of_root` 从库上读回几何；持久档再读一次这一根构件的
 //!   `room_relate`，与当前计算对比出「库里的边过期」。库读借提交方的 tokio 运行时（`Handle::block_on`）。
-//! - 队列有上限 [`QUEUE_CAP`]；满了这一批不复核，只记进 `skipped_batches`，面板照实显示。
+//! - 队列有上限 [`QUEUE_CAP`]；自动任务满时记跳过。手动任务按库返回受理或拒绝结果。
 //! - 按根记：同一根再复核就覆盖它那一份；房间模型换代（定义版本变），整本账清空（旧结论对不上新模型）。
 
 mod aggregate;
@@ -235,6 +235,7 @@ impl Ledger {
                     "element_problems_total": element_problems_total,
                     "element_problems": element_problems,
                     "stored_unchecked_roots": stored_unchecked,
+                    "root_errors": roots.values().filter(|a| a.note.is_some()).count(),
                     "units": units,
                 })
             })
@@ -253,7 +254,7 @@ impl Ledger {
             "generation": self.key,
             "queued": self.queued,
             "active_runs": self.active.values().map(Run::summary).collect::<Vec<_>>(),
-            "last_runs": self.latest.values().collect::<Vec<_>>(),
+            "last_runs": self.latest.values().filter(|r| r["generation"] == self.key).collect::<Vec<_>>(),
             "verification_scope":"diagnostic",
             "skipped_batches": self.skipped_batches,
             "last_error": self.last_error,
@@ -596,8 +597,10 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
             }
         }
         let mut note = inventory.notes.remove(root);
-        if let Some(row)=replay.roots.remove(root) {
-            if row["empty"]==true && note.as_deref()==Some(aggregate::EMPTY) {note=None;}
+        if let Some(row) = replay.roots.remove(root) {
+            if row["status"] == "info" && row["empty"] == true && note.as_deref() == Some(aggregate::EMPTY) {
+                note = None;
+            }
             extra.push(row);
         }
         let mut batch = batches.remove(root).unwrap_or_default();
@@ -634,6 +637,7 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
             Some(handle) if check_stored && !report.elements.is_empty() => {
                 match handle.block_on(crate::room::audit::storage::load(&report)) {
                     Ok(stored) => {
+                        report.unresolved_owners = stored.unresolved;
                         report.stored_issues = stored.issues;
                         Some(stored.panels)
                     }
@@ -691,6 +695,13 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
             shared.merge(&mut report, &mut stored);
         }
         let mut audit = fold(report, now, stored.as_ref(), &missing, note);
+        if let Some(nodes) = extra.iter()
+            .find(|item| item["kind"] == "root_replay" && item["status"] == "unknown")
+            .and_then(|item| item["unverified_nodes"].as_array())
+        {
+            let first = nodes.iter().filter_map(Value::as_str).take(5).collect::<Vec<_>>().join("、");
+            audit.note = Some(format!("空根有 {} 个待核节点，包括 {first}", nodes.len()));
+        }
         // 名字只为显示：查这一根和它的问题构件，查不出就不显示，不影响结论。
         let mut unit_name = None;
         if let Some(handle) = &job.handle {
@@ -720,6 +731,8 @@ fn run(job: &Job, manual: &mut Option<Run>) -> anyhow::Result<()> {
         };
         if manual.is_none() {
             ledger.expected.remove(&job.dbnum);
+            // 自动更新后不能把上一次手动验收当作当前库的结论。历史仍可按轮读取。
+            ledger.latest.remove(&job.dbnum);
         }
         ledger.record(&key, job.dbnum, *root, audit);
         if let Some((noun, name)) = unit_name {
@@ -892,18 +905,43 @@ pub async fn start(dbnum: u32) -> anyhow::Result<Ticket> {
     .ok_or_else(|| anyhow::anyhow!("复核未入队"))
 }
 
-/// 手动复核全部库：常驻房间模型里含房间的库并上投影里出现过的库，逐库交 [`submit_dbnum`]。
-/// 与 `room_audit` 开关无关（开关只管生成过程中的自动复核）。返回每库交了多少根。
-pub async fn submit_all() -> anyhow::Result<Vec<(u32, usize)>> {
-    use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
-    let mut dbnums: BTreeSet<u32> = crate::room::resident::current_for_calculation()?.room_dbnums();
-    dbnums.extend(ModelMemoryStore::global().roots(ProjectionScope::Current).into_iter().map(|root| root.dbno()));
-    anyhow::ensure!(!dbnums.is_empty(), "没有含房间的库可复核");
-    let mut out = Vec::with_capacity(dbnums.len());
+/// 全部库的提交回执。已经入队的任务不会因后续某个库被拒而撤回。
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Submission {
+    pub accepted: Vec<Ticket>,
+    pub rejected: BTreeMap<u32, String>,
+}
+
+async fn submit_each<F, Fut>(dbnums: BTreeSet<u32>, mut submit_one: F) -> anyhow::Result<Submission>
+where
+    F: FnMut(u32) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Ticket>>,
+{
+    let mut batch = Submission::default();
+    let mut first_error = None;
     for dbnum in dbnums {
-        out.push((dbnum, submit_dbnum(dbnum).await?));
+        match submit_one(dbnum).await {
+            Ok(ticket) => batch.accepted.push(ticket),
+            Err(error) => {
+                let reason = if error.is::<QueueFull>() { "queue_full" } else { "unavailable" };
+                batch.rejected.insert(dbnum, reason.to_string());
+                first_error.get_or_insert(error);
+            }
+        }
     }
-    Ok(out)
+    if batch.accepted.is_empty() {
+        return Err(first_error.unwrap_or_else(|| anyhow::anyhow!("没有含房间的库可复核")));
+    }
+    Ok(batch)
+}
+
+/// 范围沿用在册房间所属库与当前投影所属库的并集。自动复核开关不限制手动任务。
+pub async fn submit_all() -> anyhow::Result<Submission> {
+    use crate::model::memory_store::{ModelMemoryStore, ProjectionScope};
+    let mut dbnums = crate::room::resident::current_for_calculation()?.room_dbnums();
+    dbnums.extend(ModelMemoryStore::global().roots(ProjectionScope::Current).into_iter()
+        .filter_map(aios_e3d_record::refno_route::refno_dbnum_of));
+    submit_each(dbnums, start).await
 }
 
 /// `GET /api/v1/rooms/audit` 的答复体。
@@ -915,6 +953,18 @@ pub fn snapshot() -> Value {
 mod tests {
     use super::*;
     use crate::room::audit::{MemberRelation, ProductionEdge, Relation};
+
+    #[tokio::test]
+    async fn batch_preserves_accepted_tickets_on_partial_failure() {
+        let accepted = submit_each(BTreeSet::from([1,2,3]), |dbnum| async move {
+            if dbnum == 2 { return Err(QueueFull.into()); }
+            Ok(Ticket { dbnum, roots: 3, run_id: dbnum.to_string() })
+        }).await.unwrap();
+        assert_eq!(accepted.accepted.iter().map(|r| r.dbnum).collect::<Vec<_>>(), [1,3]);
+        assert_eq!(accepted.rejected[&2], "queue_full");
+        let err = submit_each(BTreeSet::from([1]), |_| async { Err(QueueFull.into()) }).await.unwrap_err();
+        assert!(err.is::<QueueFull>());
+    }
 
     /// 生产对漏判那一类不写边，其余都写。
     fn row(element: &str, panel: &str, piece: usize, class: AuditClass) -> AuditRow {
@@ -943,6 +993,7 @@ mod tests {
         let mut elements: BTreeMap<String, String> = rows.iter().map(|row| (row.element.clone(), row.label.clone())).collect();
         elements.insert("bad".into(), "bad-label".into());
         AuditReport {
+            unresolved_owners: Default::default(),
             stored_issues: Default::default(),
             records: 3,
             rows,

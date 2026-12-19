@@ -8,8 +8,10 @@ import tempfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from e3d.increment_suite.verify_portable_backend import dbnum_from_refno
 
-SCHEMA_VERSION = 3
+
+SCHEMA_VERSION = 4
 MANIFEST_FIELDS = ("run_id", "dbnum", "roots", "mode", "schema_version", "generation",
                    "watermark", "predicate_version", "oracle_version")
 CLASSES = {"wrong", "stale_edge", "room_model_failed", "element_model_missing",
@@ -73,6 +75,35 @@ def rank_key(entry):
     return -fraction, -corners, distance, name is not None, name or "", text(room)
 
 
+def edge_id(value):
+    word = text(value).split("_")
+    require(len(word) == 2, "无效房间或面板标识")
+    return root_key("/".join(word))
+
+
+def validate_v2(row, pairs):
+    direct = row["v2_ranked"]
+    require(isinstance(direct, list), "V2 排名缺失")
+    seen, rooms = set(), set()
+    previous = None
+    pending = row["status"] == "unknown"
+    for edge in direct:
+        require(isinstance(edge, dict) and set(edge) == {"panel", "room", "number", "fraction", "corners", "distance"},
+                "V2 排名字段无效")
+        room, panel = edge_id(edge["room"]), edge_id(edge["panel"])
+        frac = edge["fraction"]
+        require(panel not in seen and count(edge["corners"]) <= 8 and number(edge["distance"]) >= 0
+                and ((frac is None and pending) or 0 <= number(frac) <= 1), "重复面板或 V2 强度无效")
+        seen.add(panel)
+        rooms.add(edge["room"])
+        order = (1 if frac is None else -frac, -edge["corners"], edge["distance"], text(edge["number"]), room, panel)
+        require(previous is None or previous < order, "V2 排名顺序错误")
+        previous = order
+    expected = {r for r, item in pairs.items() if item["v2_member"]}
+    require(expected <= rooms and all(r in expected or (pending and r not in pairs) for r in rooms)
+            and row["v2_primary"] == (direct[0]["room"] if direct else None), "V2 主房间、排名与候选不符")
+
+
 def validate_primary(row, pairs, legacy):
     key = row["element"]
     require(count(row["candidates"]) == len(pairs), f"{key} 候选数量不一致")
@@ -103,12 +134,14 @@ def validate_primary(row, pairs, legacy):
 class Evidence:
     def __init__(self, summary):
         self.summary = summary
-        self.current = summary.get("schema_version") == SCHEMA_VERSION
+        self.current = (summary.get("schema_version") == SCHEMA_VERSION and
+                        summary.get("oracle_version") == "winding-union-column-v7")
+        self.has_replay = summary.get("schema_version") in (3, SCHEMA_VERSION)
         self.replayed, self.replay_summary = {}, None
         self.zones, self.gaps, self.outside, self.no_member = set(), set(), set(), set()
-        if self.current:
+        if self.has_replay:
             require(summary["predicate_version"] == "room-predicate-exact-mesh-v2.2" and
-                    summary["oracle_version"] == "winding-union-column-v6", "验收版本不符")
+                    (self.current or summary["oracle_version"] == "winding-union-column-v6"), "验收版本不符")
         else:
             require("v2_verdict" not in summary, "旧报告不能签发 V2 验收")
         self.legacy = "schema_version" not in summary
@@ -121,7 +154,7 @@ class Evidence:
             require("findings_sha256" not in summary and "findings_rows" not in summary,
                     "报告缺少格式版本")
         else:
-            require(count(summary["schema_version"]) in (2, SCHEMA_VERSION)
+            require(count(summary["schema_version"]) in (2, 3, SCHEMA_VERSION)
                     and summary["mode"] == "manual" and count(summary["dbnum"]) > 0
                     and text(summary["generation"]) and text(summary["predicate_version"])
                     and text(summary["oracle_version"]), "报告版本或范围无效")
@@ -137,10 +170,16 @@ class Evidence:
         self.without_instances = set()
         self.rows = 0
 
+    def scoped_root(self, root):
+        parts = root_key(root)
+        if self.has_replay:
+            require(dbnum_from_refno(root) == self.summary["dbnum"], f"根或分区不属于本库 {root}")
+        return parts
+
     def source(self, row):
         key = text(row["element"])
         roots = row["source_roots"]
-        require(key not in self.sources and ids(roots) and roots == sorted(roots, key=root_key)
+        require(key not in self.sources and ids(roots) and roots == sorted(roots, key=self.scoped_root)
                 and row["root"] == roots[0], f"{key} 重复来源、根顺序或记账根错误")
         records, instances = count(row["records"]), count(row["instances"])
         conflict = row["bounds_conflict"]
@@ -151,7 +190,7 @@ class Evidence:
 
     def root(self, row):
         root = row["root"]
-        root_key(root)
+        self.scoped_root(root)
         elements = row["elements"]
         require(root not in self.roots and isinstance(elements, dict)
                 and all(text(key) and count(n) > 0 for key, n in elements.items()), "重复或无效根清单")
@@ -180,7 +219,7 @@ class Evidence:
             require(0 <= number(row["v3_fraction"]) <= 1, f"{key} 试算比例越界")
         else:
             require(status == "unknown", f"{key} 候选缺少比例")
-        if self.current and status in ("agree", "review"):
+        if self.has_replay and status in ("agree", "review"):
             lo, hi = map(number, row["interval"])
             value = number(row["v3_fraction"])
             contact = row["contact"] is not None
@@ -200,7 +239,7 @@ class Evidence:
         kind = row["kind"]
         key = text((row["evidence"] if kind == "pair" else row)["element"])
         root = row["root"]
-        root_key(root)
+        self.scoped_root(root)
         if not self.legacy:
             require(key in self.sources and self.sources[key]["root"] == root, f"{key} 来源缺失或根不符")
         if kind in SHADOW and not row.get("incomplete_input"):
@@ -215,6 +254,8 @@ class Evidence:
                 require(not pairs and row["status"] == "unknown", f"{key} 无效实体仍有候选")
             else:
                 validate_primary(row, pairs, self.legacy)
+                if self.summary.get("schema_version") == SCHEMA_VERSION:
+                    validate_v2(row, pairs)
                 if row["status"] == "review" and row["v2_primary"] is None and row["v3_primary"] is None:
                     self.no_member.add(key)
                 if row["changed"]:
@@ -235,39 +276,49 @@ class Evidence:
             manifest = {k: self.summary[k] for k in MANIFEST_FIELDS}
             require(row == dict(manifest, kind="manifest", status="info"), "明细任务、版本或水位不符")
             return False
-        if self.current and kind == "root_replay":
+        if self.has_replay and kind == "root_replay":
             root = row["root"]
-            root_key(root)
-            root_key(row["zone"])
+            self.scoped_root(root)
+            self.scoped_root(row["zone"])
             self.zones.add(row["zone"])
             elements = row["elements"]
-            require(root not in self.replayed and status == "info"
+            if status == "unknown":
+                gaps = ids(row["unverified_nodes"])
+                self.failed.add(root)
+                require(row["reason"] == "unexplained_empty_root" and not elements and gaps
+                        and len(gaps) <= count(row["nodes"]), "无效的空根待核证据")
+                for node in gaps:
+                    self.scoped_root(node)
+            else:
+                require(status == "info" and "unverified_nodes" not in row and "reason" not in row,
+                        "根重放状态不符")
+            require(root not in self.replayed
                     and count(row["session"]) == self.summary["watermark"]["model_sesno"]
                     and count(row["nodes"]) > 0 and count(row["line_only"]) <= row["nodes"]
                     and isinstance(elements, dict) and all(text(k) and count(n) > 0 for k, n in elements.items())
                     and row["empty"] is (not elements), "根重放凭据错误")
             self.replayed[root] = elements
-        elif self.current and kind == "source_replay":
+        elif self.has_replay and kind == "source_replay":
             require(self.replay_summary is None and status == "info" and
                     count(row["session"]) == self.summary["watermark"]["model_sesno"], "源重放会话错误")
             self.replay_summary = row
-        elif self.current and kind == "catalogue_gap":
-            root_key(row["zone"])
+        elif self.has_replay and kind == "catalogue_gap":
+            self.scoped_root(row["zone"])
             key = text(row["element"])
             require(status == "review" and text(row["noun"]) and text(row["detail"])
                     and key not in self.gaps, "目录缺口记录无效")
             self.gaps.add(key)
-        elif self.current and kind == "source_explained":
+        elif self.has_replay and kind == "source_explained":
             key, proof = text(row["element"]), row["proof"]
-            root_key(proof["zone"])
+            self.scoped_root(proof["zone"])
             require(status == "info" and key not in self.without_instances and text(row["noun"]) == proof["noun"]
                     and count(proof["session"]) == self.summary["watermark"]["model_sesno"]
                     and proof["basis"] in ("consumed", "non_solid", "line_only", "no_visible_solid")
                     and text(proof["detail"]), "非独立来源记录无效")
             self.without_instances.add(key)
-        elif self.current and kind == "source_unverified":
+        elif self.has_replay and kind == "source_unverified":
             require(status == "unknown", "未重放来源状态错误")
-        elif self.current and kind == "outside_verified":
+        elif self.has_replay and kind == "outside_verified":
             key = self.element(row)
             require(status == "info" and row["sub"] == "outside" and row["rooms"] == []
                     and key not in self.classes, "未匹配构件证据无效")
@@ -279,7 +330,7 @@ class Evidence:
             self.source(row)
         elif kind in ("empty_root", "read_failure"):
             root = row["root"]
-            root_key(root)
+            self.scoped_root(root)
             require(root not in self.notes, f"{root} 重复根异常")
             self.notes.add(root)
             self.failed.add(root)
@@ -410,8 +461,9 @@ class Evidence:
             require(s["v2_verdict"] == expected, "V2 验收结论不符")
             require(not verified or self.outside == self.no_member == self.classes, "未匹配构件清单不全")
             observed.update(v2_verdict=expected)
+        old_report = self.legacy or (self.has_replay and not self.current)
         return dict(observed, run_id=s["run_id"], verdict=verdict, schema_version=s.get("schema_version"),
-                    legacy_read_only=self.legacy, confidence="legacy_read_only" if self.legacy else confidence,
+                    legacy_read_only=old_report, confidence="legacy_read_only" if old_report else confidence,
                     findings_rows=self.rows, findings_sha256=self.digest.hexdigest(),
                     observed_failures=self.observed_failures, reason_counts=self.reasons,
                     unknown_by_room=dict(self.unknown_rooms.most_common()), evidence=self.kinds,
@@ -435,13 +487,14 @@ class Evidence:
                 causes[cause] += 1
                 writer.writerow([safe_cell(key), safe_cell(" ".join(roots)), safe_cell(row["v2_primary"]), safe_cell(row["v3_primary"]),
                                  fraction, "无法验证" if row["provisional"] else "待复查", cause,
-                                 "旧格式，仅供查阅" if self.legacy else "v" + str(self.summary["schema_version"])])
+                                 "旧格式，仅供查阅" if not self.current else "v" + str(self.summary["schema_version"])])
         return causes
 
 
 GAP_ACTIONS = {
     "catalogue_gap": ("源目录引用不完整，未产生独立实体", "核对源目录和绑定会话"),
     "source_unverified": ("未确认源模型重放结果", "核对源文件及会话"),
+    "root_replay": ("空根存在未解释的节点", "按 unverified_nodes 核对该根的源节点及面板登记"),
     "missing_panel": ("房间没有可用的面板几何，旧边受保护", "检查原面板闭合及预热日志"),
     "room_model_failed": ("房间实体不可验证", "核对拓扑、绕序和闭壳"),
     "invalid_solid": ("构件不能参加整件排名", "检查构件网格、变换与并集"),
@@ -457,7 +510,7 @@ GAP_ACTIONS = {
 
 def gap_row(row, line):
     kind = row["kind"]
-    if kind not in GAP_ACTIONS or (kind == "room_union" and row.get("status") != "unknown"):
+    if kind not in GAP_ACTIONS or (kind in ("room_union", "root_replay") and row.get("status") != "unknown"):
         return None
     impact, action = GAP_ACTIONS[kind]
     root = row.get("root") if row.get("element") or kind in ("empty_root", "read_failure") else None
