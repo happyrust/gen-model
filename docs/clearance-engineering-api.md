@@ -31,3 +31,9 @@
 - 测量与规则共享保温属性和目录选型。缺少可信厚度时 `insulation_unknown` 阻止规则签发完整通过，即使有其他已检出的违规也保留缺项。增量邻域采用最大允许厚度保守扩张。
 - 个人收藏通过 `GET/POST /api/review/clearance-favorites` 读写，范围按项目、MDB、命名空间及认证用户隔离。提交旧修订返回 409。调试身份关闭跨设备同步。
 - 持久化服务对关联正式精算批次的未关闭校审任务检查模型水位。完整的单窗口变更走增量校验，清单缺失、截断及范围不匹配时重算原范围。重算结果记录在校审任务的 `clearance_recheck_run` 和 `clearance_recheck_state`，状态包括 pending、persistent、pending_confirmation 和 uncheckable。后台不会执行审批或自动关闭项目问题。
+
+### AMS 只读复核
+
+将 `DB_OPTION_FILE` 设置为本机 AMS 的配置文件绝对路径，将 `PLANT_ASSET_ROOT` 指向已有网格的资产根目录。仅在本机已运行的 AMS 持久化测试库中使用。设置 `CLEARANCE_AMS_DB_PORT` 和 `CLEARANCE_AMS_SNAPSHOT`，后者为模型服务已发布的空间树快照绝对路径。可用 `CLEARANCE_AMS_OUTPUT` 指定本地 JSON 输出位置。
+
+使用 `forge test -p aios-server --lib ams_clearance_live_v2 -- --ignored --nocapture --test-threads=1`。测试子进程在临时工作目录读取空间树副本，按真实模型查询包络和虚拟平移。测试不启动生成、校审提交和自动复核服务。项目版本变化时请先核对样本和独立复算结果。

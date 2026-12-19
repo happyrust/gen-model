@@ -2520,3 +2520,186 @@ async fn ams_clearance_readonly_routes() {
     assert_eq!(checked, 28);
     println!("AMS HTTP insulation segments={checked}, legacy and auto");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "独立进程单独运行，需配置本机 AMS 的只读模型数据源及网格目录"]
+async fn ams_clearance_live_v2() {
+    use aios_database::spatial::tube_index;
+    use axum::{
+        Router,
+        body::{Body, to_bytes},
+        http::Request,
+        routing::{get, post},
+    };
+    use tower::ServiceExt;
+    // 只在独立子进程的临时工作目录读取、恢复空间树，避免改变并发测试的工作目录。
+    if std::env::var_os("CLEARANCE_AMS_CHILD").is_none() {
+        let isolated = tempfile::tempdir().unwrap();
+        let path = std::path::PathBuf::from(std::env::var_os("CLEARANCE_AMS_SNAPSHOT").unwrap());
+        assert!(path.is_absolute());
+        let name = path.file_name().unwrap();
+        std::fs::copy(&path, isolated.path().join(name)).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(isolated.path())
+            .env("CLEARANCE_AMS_CHILD", "1")
+            .args([
+                "--exact",
+                "handlers::tests::ams_clearance_live_v2",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let port: u16 = std::env::var("CLEARANCE_AMS_DB_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = aios_core::get_db_option();
+    assert_eq!(cfg.project_name, "AvevaMarineSample");
+    aios_database::init_host_bridges();
+    let mut state = test_app_state(temp.path());
+    state.identity = ServiceIdentity::new("AvevaMarineSample", "/ALL", &cfg.surreal_ns);
+    state.direct_tree = aios_database::model_domain::direct_tree::DirectTreeProvider::new(
+        "AvevaMarineSample",
+        "/ALL",
+    );
+    let url = format!("ws://{}:{port}", std::net::Ipv4Addr::LOCALHOST);
+    let db = &*aios_core::SUL_DB;
+    db.connect(url.as_str()).await.unwrap();
+    db.signin(surrealdb::opt::auth::Root {
+        username: &cfg.v_user,
+        password: &cfg.v_password,
+    })
+    .await
+    .unwrap();
+    db.use_ns(&cfg.surreal_ns)
+        .use_db(&cfg.project_name)
+        .await
+        .unwrap();
+    aios_database::spatial::aabb_tree::load_project_tree_verified()
+        .await
+        .unwrap();
+    tube_index::ensure_started();
+    for _ in 0..100 {
+        if matches!(tube_index::current(), tube_index::TubeIndexState::Ready(_)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let app = Router::new()
+        .route(
+            "/api/v1/spatial/clearance-capabilities",
+            get(clearance_capabilities),
+        )
+        .route("/api/v1/spatial/centerline", get(spatial_centerline))
+        .route("/api/v1/spatial/clearance-preview", post(clearance_preview))
+        .route("/api/v1/spatial/envelope-clearance", post(spatial_envelope))
+        .with_state(state);
+    let call = |path: &'static str, body: Value| {
+        let router = app.clone();
+        async move {
+            let response = router
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let data: Value = serde_json::from_slice(
+                &to_bytes(response.into_body(), 4 * 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            println!(
+                "AMS V2 {path} status={} method={:?} checked={:?} complete={:?} skipped={:?} hit_count={} before={:?} after={:?} why={:?}",
+                status.as_u16(),
+                data.get("method"),
+                data.get("checked"),
+                data.get("complete"),
+                data.get("skipped"),
+                data["hits"].as_array().map_or(0, Vec::len),
+                data["before"].get("distance_mm"),
+                data["after"].get("distance_mm"),
+                data.get("message")
+            );
+            (status, data)
+        }
+    };
+    let (code, mesh) = call("/api/v1/spatial/envelope-clearance", json!({
+        "poses":[{"center_mm":[18600.0,693.83,2536.5],"axis":[1,0,0],"up":[0,0,1],"shape":"box","size_mm":[30,30,30]}],
+        "search_mm":75
+    })).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(mesh["method"], "mesh-poses");
+    assert_eq!(mesh["coverage"], "tree-tubes-projection");
+    assert!(
+        mesh["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["intersects"] == true)
+    );
+    let (code, data) = call(
+        "/api/v1/spatial/clearance-preview",
+        json!({
+            "source_refnos":["24381_146830"],"target_refnos":["24381_146810"],
+            "delta_mm":[225,0,0],"insulation_mm":[0,0]
+        }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(data["trial"], true);
+    assert!(
+        data["before"]["distance_mm"]
+            .as_f64()
+            .is_some_and(|d| d >= 0.)
+    );
+    assert!(
+        data["after"]["distance_mm"]
+            .as_f64()
+            .is_some_and(|d| d >= 0.)
+    );
+    assert_eq!(mesh["complete"], true);
+    assert_eq!(mesh["truncated"], false);
+    assert_eq!(mesh["skipped"], 0);
+    assert!(
+        mesh["tube_bounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tube| tube["refno"] == "24383_68047")
+    );
+    assert!(
+        mesh["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["refno"] == "24383_68047" && v["intersects"] == true)
+    );
+    for (stage, expected) in [("before", 184.4945), ("after", 186.2426)] {
+        let reading = &data[stage];
+        assert_eq!(reading["intersects"], false);
+        let distance = reading["distance_mm"].as_f64().unwrap();
+        assert!((distance - expected).abs() <= 0.5);
+        let points = reading["points_mm"].as_array().unwrap();
+        let point =
+            |i: usize| glam::Vec3::from_array(serde_json::from_value(points[i].clone()).unwrap());
+        assert!(((point(0) - point(1)).length() as f64 - distance).abs() <= 0.5);
+    }
+    if let Some(out) = std::env::var_os("CLEARANCE_AMS_OUTPUT") {
+        std::fs::write(
+            out,
+            serde_json::to_vec_pretty(&json!({"envelope":mesh,"preview":data})).unwrap(),
+        )
+        .unwrap();
+    }
+}
