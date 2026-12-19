@@ -22,6 +22,7 @@ pub mod tree_tubes;
 /// 房间层级树（plant3d-web ADR 0068）：`nearby/tree` 与 `rooms/{refno}/tree` 的聚合。
 pub mod tree_view;
 pub mod centerline;
+pub mod support;
 pub mod insulation;
 pub mod clearance;
 /// 两条 BRAN 直管身之间的解析外表面净距（plant3d-web #61）。
