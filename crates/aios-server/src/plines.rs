@@ -262,6 +262,27 @@ struct Frame {
     cuts: Option<SectionCuts>,
 }
 
+/// 与 PLINE 使用相同的型材截面标架。弧形和折线 SPINE 无唯一轴向。
+pub(crate) fn section_direction(element: &DbElement) -> Option<[f64; 3]> {
+    let noun = element.element_type().ok()?;
+    let world = e3d_model::transform::world_matrix(element).ok()?;
+    let dir = if noun == "GENSEC" {
+        let path = spine_path(element).ok()??;
+        let (start, end) = path.as_straight()?;
+        world.transform_vector3(end - start)
+    } else {
+        let SectionChain::Resolved(catalogue) = section_catalogue(element).ok()? else {
+            return None;
+        };
+        let profile = evaluate_section_profile(element, &catalogue).ok()?;
+        let frame = section_frame(element, &noun, &profile, &mut Vec::new())
+            .ok()?
+            .ok()?;
+        (world * frame.placement.local).z_axis.truncate()
+    };
+    Some(dir.try_normalize()?.to_array())
+}
+
 fn element_dto(element: &DbElement) -> Result<ElementPlinesResponse, SectionError> {
     let refno = element.refno();
     let noun = element.element_type()?;

@@ -1917,7 +1917,7 @@ pub(crate) async fn scan_global_tree_for_branches_with_center(
 }
 
 /// 树的读锁只在这里拿：只罩住「解中心 + 取候选」，中间没有 await；候选 `collect()` 完即放锁。
-async fn with_global_tree<T>(scan: impl FnOnce(&AccelerationTree, SpatialTreeState) -> T) -> T {
+pub(crate) async fn with_global_tree<T>(scan: impl FnOnce(&AccelerationTree, SpatialTreeState) -> T) -> T {
     let tree = GLOBAL_AABB_TREE.read().await;
     scan(&tree, state::current_state())
 }
