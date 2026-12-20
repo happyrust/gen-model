@@ -39,6 +39,7 @@ pub mod server;
 pub mod sites;
 pub mod stack_cli;
 pub mod stackcfg;
+mod resources;
 pub mod state;
 pub mod surreal_cbor;
 pub mod svc_upgrade;

@@ -1888,7 +1888,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "info"]) => h_info(sh, site),
         ("GET", ["v1", "sites"]) => h_sites(sh).await,
         ("POST", ["v1", "sites"]) => h_create_site(sh, &req).await,
-        ("GET", ["v1", "sites", "new-defaults"]) => h_new_site_defaults(sh).await,
+        ("GET", ["v1", "sites", "new-defaults"]) => h_new_site_defaults(sh, &req).await,
         ("GET", ["v1", "status"]) => h_status(sh, site, &req).await,
         ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
         ("GET", ["v1", "logs", src]) => h_logs(sh, site, &req, Some(*src)).await,
@@ -1918,7 +1918,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET" | "POST" | "PUT", ["v1", "increment-verifications", tail @ ..]) => {
             increment_verifications::handle(sh, site, &req, tail).await
         }
-        ("GET", ["v1", "config"]) => h_config(sh, site).await,
+        ("GET", ["v1", "config"]) => h_config(sh, site, &req).await,
         ("PUT", ["v1", "config", "project"]) => match parse_body::<ConfigureRequest>(&req) {
             Ok(c) => {
                 let jr = JobRequest { kind: JobKindName::Configure, args: JobArgs { project: Some(c.project), ..Default::default() }, confirm: c.confirm, note: c.note };
@@ -2279,7 +2279,9 @@ fn change_refusal_message(e: &sites::SiteError) -> String {
 /// 端口是照占用表算出来的一组空闲端口（真实部署上还要系统里现在没有程序在听），其余取自发布包带的缺省配置。
 /// `can_create` 说的是这台机器一时半会儿不会变的情况（是不是发布包装出来的、磁盘够不够、登记表读不读得懂）；
 /// 有任务在跑、正在升级这类一会儿就过去的，提交时才说。
-async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
+async fn h_new_site_defaults(sh: &Arc<Shared>, req: &Request) -> Response {
+    let count = match resource_count(req) { Ok(n) => n, Err(e) => return e };
+    let input = advice_input(sh, sh.default_site(), req, true, count);
     if sh.backend_factory.is_none() {
         return err(501, code::NOT_SUPPORTED, NO_MORE_SITES);
     }
@@ -2291,11 +2293,13 @@ async fn h_new_site_defaults(sh: &Arc<Shared>) -> Response {
     let root = sh.cfg.root.clone();
     let built = tokio::task::spawn_blocking(move || {
         let packaged = stackcfg::packaged_defaults(&root);
+        let resource_advice = input.map(|x| x.compute(&root, true).1);
         let sites_dir = sites::sites_dir(&root);
         let mut out = proto::NewSiteDefaults {
             schema: proto::SCHEMA,
             agent_version: AGENT_VERSION.into(),
             can_create: true,
+            resource_advice,
             loopback_only: packaged.loopback_only,
             e3d_version: packaged.e3d_version,
             mdb: packaged.mdb,
@@ -2402,7 +2406,17 @@ async fn h_create_site(sh: &Arc<Shared>, req: &Request) -> Response {
     if let Err(msg) = stackcfg::check_new_project(&project) {
         return refuse(400, code::BAD_REQUEST, msg, None);
     }
+    if let Some(values) = &body.services.resources {
+        if !resource_capable(sh.default_site()) {
+            return err(501, code::NOT_SUPPORTED, RESOURCE_UNSUPPORTED);
+        }
+        let (_, policy) = stackcfg::site_resources(&sh.cfg.root, true, body.services.database_host.as_deref());
+        if let Err(msg) = stackcfg::check_policy(values, policy) {
+            return refuse(400, code::BAD_REQUEST, msg, None);
+        }
+    }
     let services = stackcfg::ServicesPortUpdate {
+        resources: body.services.resources.clone(),
         database: ports[0],
         backend: ports[1],
         rs_server: ports[2],
@@ -3166,6 +3180,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
     .map(|s| s.to_string())
     .collect();
     if cfg!(windows) && !site.read_only { caps.push(crate::boot::CAP.into()); }
+    if resource_capable(site) { caps.push(proto::CAP_RESOURCES.into()); }
     if site.can_stop_single {
         caps.push("jobs.stop_single".to_string());
     }
@@ -3556,6 +3571,7 @@ fn h_job_skip(sh: &Shared, site: &Site, req: &Request, id: &str) -> Response {
 /// 哪些任务算危险操作（设计第 10 节第 9 条）：`down`（含 `-Force`）、`stop`、运行中的 `restart`、`init`、`configure`。
 fn needs_confirm(jr: &JobRequest, stack: Option<&crate::backend::StackState>) -> bool {
     match jr.kind {
+        JobKindName::Up => jr.args.allow_low_memory_once == Some(true),
         JobKindName::Down | JobKindName::Stop | JobKindName::Init | JobKindName::RebuildRooms | JobKindName::ReinitMeta | JobKindName::Configure => true,
         // 升级类都算危险操作（设计 4.6）。
         JobKindName::Upgrade | JobKindName::Rollback | JobKindName::UpgradeAgent => true,
@@ -3579,9 +3595,14 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         Some(_) => Err("args.dbnums 要是 1–2000 个正整数".to_string()),
         None => Err("要给 args.dbnums（库号列表）".to_string()),
     };
+    let allow_low = jr.args.allow_low_memory_once == Some(true);
+    if allow_low && jr.kind != JobKindName::Up {
+        return Err("单次低内存放行只适用于手动启动整套服务".into());
+    }
     let force = jr.args.force.unwrap_or(false);
     let label = jobs::label_for(jr.kind, jr.args.service);
     let chain = match jr.kind {
+        JobKindName::Up if allow_low => vec![BackendCommand::UpLowMemoryOnce],
         JobKindName::Up => vec![BackendCommand::Up],
         JobKindName::Down => vec![BackendCommand::Down { force }],
         JobKindName::Start => vec![BackendCommand::StartService(svc()?)],
@@ -3637,6 +3658,9 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     if !site.mock && matches!(jr.kind, JobKindName::PreviewUpdate | JobKindName::IncrementalUpdate) {
         sh.audit(req, &action, args, None, Some(jr.confirm), "not_supported");
         return err(501, code::NOT_SUPPORTED, "真实模式下不支持按库预览或单次增量更新任务，请使用「增量同步」开关（/v1/queue/pause|resume）");
+    }
+    if jr.args.allow_low_memory_once == Some(true) && !resource_capable(site) {
+        return err(501, code::NOT_SUPPORTED, RESOURCE_UNSUPPORTED);
     }
     let (label, chain) = match plan(&jr) {
         Ok(p) => p,
@@ -4374,7 +4398,50 @@ async fn h_name_diff(site: &Site, req: &Request, increment: bool) -> Response {
     }
 }
 
-async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
+const RESOURCE_UNSUPPORTED: &str = "当前站点不支持资源设置，请更新 Windows 代理及配套启动脚本";
+
+fn resource_capable(site: &Site) -> bool {
+    !site.read_only && (site.mock || crate::resources::supported(&site.root))
+}
+
+fn resource_count(req: &Request) -> Result<Option<u32>, Response> {
+    match req.query("simultaneous_sites") {
+        None => Ok(None),
+        Some(n) => n.parse::<u32>().ok().filter(|&v| v > 0).map(Some)
+            .ok_or_else(|| err(400, code::BAD_REQUEST, "同时运行站点数应为正整数")),
+    }
+}
+
+struct AdviceInput {
+    metrics: Option<crate::backend::Metrics>,
+    registered: u32,
+    count: u32,
+    host: Option<String>,
+    existing: bool,
+}
+
+impl AdviceInput {
+    fn compute(self, root: &std::path::Path, new: bool) -> (proto::ResourceSettings, proto::ResourceAdvice) {
+        let (settings, policy) = stackcfg::site_resources(root, new, self.host.as_deref());
+        let advice = crate::resources::recommend(self.metrics.as_ref(), self.registered, self.count, self.existing, policy);
+        (settings, advice)
+    }
+}
+
+fn advice_input(sh: &Shared, site: &Site, req: &Request, new: bool, count: Option<u32>) -> Option<AdviceInput> {
+    if !resource_capable(site) { return None; }
+    let registered = read(&sh.others).len() as u32 + u32::from(sh.default_site().stack().is_some_and(|s| !s.first_run));
+    let snap = read(&site.snap);
+    let existing = !new && snap.stack.as_ref().is_some_and(|s| !s.first_run);
+    let count = count.unwrap_or_else(|| (registered + u32::from(!existing)).max(1));
+    let metrics = snap.sample_health(Instant::now()).filter(|h| h.age_ms <= 15_000 && h.consecutive_failures == 0)
+        .and_then(|_| snap.metrics.clone());
+    Some(AdviceInput { metrics, registered, count, existing, host:req.query("database_host").map(str::to_owned) })
+}
+
+async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Response {
+    let count = match resource_count(req) { Ok(n) => n, Err(e) => return e };
+    let input = advice_input(sh, site, req, false, count);
     let s = sh.clone();
     let st = site.clone();
     match tokio::task::spawn_blocking(move || {
@@ -4383,6 +4450,13 @@ async fn h_config(sh: &Arc<Shared>, site: &Arc<Site>) -> Response {
         let mut cfg = stackcfg::summary(&path, &st.root, stack.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
         // 和写工程参数时用的是同一个判断：这里说锁了，换工程名的请求就会被拒绝
         cfg.project_name_locked = project_name_locked(&s, &st);
+        if let Some(input) = input {
+            let (settings, advice) = input.compute(&st.root, false);
+            cfg.resources = Some(settings);
+            cfg.resource_advice = Some(advice);
+        } else {
+            cfg.resources = None;
+        }
         cfg
     })
     .await
@@ -4399,6 +4473,9 @@ async fn h_config_services(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         Ok(v) => v,
         Err(r) => return r,
     };
+    if u.resources.is_some() && !resource_capable(site) {
+        return err(501, code::NOT_SUPPORTED, RESOURCE_UNSUPPORTED);
+    }
     // 先拿机器级的锁，再拿这个站点的提交锁：从对照别的站点到写完，别的站点改不了端口，也没有新建被收下
     let _changing = sh.sites_change.lock().await;
     let _g = site.submit.lock().await;
@@ -4651,6 +4728,10 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
     let agent_port = sh.listen_addr().port();
     let toml_path = site_paths::stack_toml(&site.root);
 
+    if let Some(resources) = &body.resources {
+        if !resource_capable(site) { return err(501, code::NOT_SUPPORTED, RESOURCE_UNSUPPORTED); }
+        if let Err(msg) = crate::resources::check(resources) { return err(400, code::BAD_REQUEST, msg); }
+    }
     if body.dry_run {
         let _changing = sh.sites_change.lock().await;
         let stack = site.stack();
@@ -4660,7 +4741,12 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
         let (s, me, tp, body_c, stack_c) = (sh.clone(), site.clone(), toml_path.clone(), body.clone(), stack.clone());
         let planned = tokio::task::spawn_blocking(move || {
             let summary_path = if me.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { tp.clone() };
-            let current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+            let mut current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+            if let Some(values) = &body_c.resources {
+                let (settings, policy) = stackcfg::site_resources(&me.root, false, body_c.database_host.as_deref());
+                stackcfg::check_policy(values, policy).map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+                current.resources = Some(settings);
+            }
             let protect = collect_protect_ports(&tp);
             let has_toml = tp.is_file();
             let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
@@ -4696,7 +4782,12 @@ async fn h_config_apply(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) -> Re
     let (s, me, tp, body_c, stack_c) = (sh.clone(), site.clone(), toml_path.clone(), body.clone(), stack.clone());
     let prepared = match tokio::task::spawn_blocking(move || {
         let summary_path = if me.mock { s.cfg.run_dir().join("（mock 不读 stack.toml）") } else { tp.clone() };
-        let current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+        let mut current = stackcfg::summary(&summary_path, &me.root, stack_c.as_ref(), &s.cfg.browse_roots, AGENT_VERSION);
+        if let Some(values) = &body_c.resources {
+            let (settings, policy) = stackcfg::site_resources(&me.root, false, body_c.database_host.as_deref());
+            stackcfg::check_policy(values, policy).map_err(|msg| (400u16, code::BAD_REQUEST, msg))?;
+            current.resources = Some(settings);
+        }
         let protect = collect_protect_ports(&tp);
         let has_toml = tp.is_file();
         let prep = config_apply::plan_config_apply(&current, stack_c.as_ref(), &body_c, Some(agent_port), &[], has_toml)
@@ -6215,6 +6306,22 @@ mod create_site_tests {
     }
 
     /// 生成配置时的出错信息进任务结果之前：带着配置文件内容的整句换掉，别的原样留着。
+    #[test]
+    fn memory_override_is_one_confirmed_up_only() {
+        let mut request = JobRequest {
+            kind: JobKindName::Up, args: JobArgs { allow_low_memory_once: Some(true), ..Default::default() },
+            note: String::new(), confirm: false
+        };
+        assert!(needs_confirm(&request, None));
+        assert_eq!(plan(&request).unwrap().1, [BackendCommand::UpLowMemoryOnce]);
+        request.kind = JobKindName::Doctor;
+        assert!(plan(&request).is_err());
+        request.kind = JobKindName::Up;
+        request.args = JobArgs::default();
+        assert!(!needs_confirm(&request, None));
+        assert_eq!(plan(&request).unwrap().1, [BackendCommand::Up]);
+    }
+
     #[test]
     fn config_errors_never_carry_file_content_into_the_job_result() {
         let given = |text: Option<&str>| stackcfg::ServicesPortUpdate { database_password: text.map(str::to_string), ..Default::default() };

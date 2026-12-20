@@ -5,6 +5,7 @@
 // 这里记着「正在读」的那一次，跳到某一组要等它读完、把提示框摆好再滚。
 // 「有服务在运行」的提示、护栏、两边配置差异、各组右上角的状态和旧实现一样只在读到设置时按当时的状态摆一次。
 import { defineStore } from 'pinia';
+import { resourceForm, onlyMemoryFailure, resourceCap } from '../domain/resources';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtGb } from '../domain/core.js';
 import { isLocalServiceRunning, portsClashWithSites, saveClashNote, validateProjectAndPorts, validateRsServerConfig } from '../domain/config.js';
@@ -20,7 +21,7 @@ import { useUiStore } from './uiStore';
 
 /** 设置页的分组：general 是对整套生效的通用项，其余与服务名一一对应 */
 export const CFG_GROUPS = ['general', 'database', 'backend', 'rs_server', 'frontend'];
-export type ConfigApplyScope = 'all' | 'general' | 'database' | 'backend' | 'rs_server' | 'frontend';
+export type ConfigApplyScope = 'resources' | 'all' | 'general' | 'database' | 'backend' | 'rs_server' | 'frontend';
 
 /** 设置页上各栏在动手那一刻的值（契约 C10：从页面上读）。下拉框是选中的 value */
 export interface ConfigForm {
@@ -111,6 +112,12 @@ export const useConfigStore = defineStore('config', () => {
   /** 正在保存（两个按钮共用）：「保存并重新部署」置灰，再点哪个都不重复做 */
   const saving = ref(false);
   /** 读到的护栏（保存前校验端口是否在保护名单里） */
+  const resources = resourceForm();
+  function refreshResources() {
+    if (!resources.state.advice) return;
+    const host = String(readServicesForm().database_host || '');
+    return resources.refresh(n => api('/v1/config?simultaneous_sites=' + n + '&database_host=' + encodeURIComponent(host)));
+  }
   const guardCfg = shallowRef<ApiData | null>(null);
   // 读到设置时摆的几样
   const lockBanner = ref({ shown: false, text: '' });
@@ -248,6 +255,7 @@ export const useConfigStore = defineStore('config', () => {
       puhuaPassPlaceholder.value = rs.puhua_database_password_set ? '已设置（留空保留原密码）' : '输入布置平台材料库密码';
       rsMysqlPassPlaceholder.value = rs.mysql_password_set ? '已设置（留空保留原密码）' : '输入 MySQL 密码';
       guardCfg.value = res.guard || null;
+      resources.reset(res);
       nameLocked.value = res.project_name_locked === true;
       takeExtras(res);
       takeGroupStates(res.services);
@@ -349,7 +357,7 @@ export const useConfigStore = defineStore('config', () => {
     const svcs = readServicesForm();
     const roomsForm = rooms.readRoomsForm('cfg');
     Object.assign(svcs, roomsForm.body);
-    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
+    const vErr = resources.append(svcs) || validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
     if (vErr) {
       setMsg('form-msg field-msg err', vErr);
       return;
@@ -374,7 +382,15 @@ export const useConfigStore = defineStore('config', () => {
       msgText.value = '2/2 正在保存工程参数并自检…';
       const res = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-dashboard' })) });
       const jid = jobIdOf(res);
-      if (jid) await useJobsStore().waitJobDone(jid, 60000);
+      if (jid) {
+        try { await useJobsStore().waitJobDone(jid, 60000); }
+        catch (e) {
+          if (!resourceCap(fleet.agentInfo) || !onlyMemoryFailure(e)) throw e;
+          setMsg('form-msg field-msg warn', '配置已保存。可提交内存低于启动线，可在启动时确认本次继续。');
+          void loadConfig(true);
+          return;
+        }
+      }
       setMsg('form-msg field-msg ok', roomsForm.changed ? '设置已保存并同步到底层配置；房间设置在后端下次启动时生效' : '设置已保存并同步到底层配置');
       void status.refreshNow();
       void loadConfig(true);
@@ -394,7 +410,7 @@ export const useConfigStore = defineStore('config', () => {
     const svcs = readServicesForm();
     const roomsForm = rooms.readRoomsForm('cfg');
     Object.assign(svcs, roomsForm.body);
-    const vErr = validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
+    const vErr = resources.append(svcs) || validateProjectAndPorts(proj, svcs, true, guardCfg.value) || validateRsServerConfig(svcs) || roomsForm.err;
     if (vErr) {
       setMsg('form-msg field-msg err', vErr);
       return;
@@ -428,7 +444,21 @@ export const useConfigStore = defineStore('config', () => {
       portsSaved = true;
       msgText.value = '3/4 正在保存工程参数并自检…';
       const cj = await api('/v1/config/project', { method: 'PUT', body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'web-redeploy' })) });
-      await jobs.waitJobDone(jobIdOf(cj), 90000);
+      const epoch = fleet.epoch;
+      let lowMemory = false;
+      try { await jobs.waitJobDone(jobIdOf(cj), 90000); }
+      catch (e) {
+        if (!resourceCap(fleet.agentInfo) || !onlyMemoryFailure(e)) throw e;
+        lowMemory = true;
+      }
+      if (fleet.epoch !== epoch) return;
+      const fresh = resourceCap(fleet.agentInfo) ? await api('/v1/status') : st;
+      const approval = await status.memoryApproval(fresh, lowMemory);
+      if (fleet.epoch !== epoch) return;
+      if (approval == null) {
+        setMsg('form-msg field-msg warn', '配置已保存，已取消启动。可调整资源设置后重试。');
+        return;
+      }
       const gate = useStorageVersionGateStore();
       if (gate.isSupported()) {
         const ep = fleet.epoch;
@@ -441,7 +471,7 @@ export const useConfigStore = defineStore('config', () => {
         }
       }
       msgText.value = '4/4 正在重新启动全栈服务…';
-      const uj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'web-redeploy' }) });
+      const uj = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind: 'up', ...approval, note: 'web-redeploy' }) });
       const uid = jobIdOf(uj);
       if (uid != null) jobs.myJobs.add(String(uid));
       setMsg('form-msg field-msg ok', '已触发重新部署启动，请查看概览状态');
@@ -473,6 +503,10 @@ export const useConfigStore = defineStore('config', () => {
     if (err) return { payload: {}, clashProbe: null, err };
 
     const payload: Record<string, unknown> = {};
+    if (scope === 'all' || scope === 'resources') {
+      const issue = resources.append(payload);
+      if (issue) return { payload: {}, clashProbe: null, err: issue };
+    }
     let clashProbe: Record<string, unknown> | null = null;
     if (scope === 'all' || scope === 'general') {
       payload.loopback_only = svcs.loopback_only;
@@ -623,10 +657,12 @@ export const useConfigStore = defineStore('config', () => {
 
   /** 切换目标以后：不管看着哪一页都重读设置（和旧实现一样） */
   function afterSwitch(): void {
+    resources.reset();
     void loadConfig();
   }
 
   return {
+    resourceState: resources.state, refreshResources,
     fill, versions, passPlaceholder, platUkeyPlaceholder, puhuaPassPlaceholder, rsMysqlPassPlaceholder,
     nameLocked, nameNote, msgText, msgCls, saving, guardCfg, lockBanner, drift, guardItems, groupStates, targetText, canHotApply,
     registerForm, registerLayout, isLoading, loadConfig, gotoConfigGroup, readConfigForm, readServicesForm, sitePortsClashNow,

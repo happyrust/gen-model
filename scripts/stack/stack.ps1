@@ -31,6 +31,7 @@ param(
     [switch]$WhatIf,
     [switch]$DryRun,
     [switch]$NoInit,
+    [switch]$AllowLowMemoryOnce,
     # 房间参照模型有缺口（degraded）时仍继续初始化。缺省遇到缺口就停下。
     [switch]$AllowDegradedRooms,
     # status 把同一份结果写成 JSON（在原有字段上多一个 rooms；没有房间状态时 rooms 为 null）。
@@ -45,7 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.5.12'
+$script:StackVersion = '0.5.13'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null
@@ -2366,8 +2367,10 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE'] = '0'
         # 限制 RocksDB Block Cache（1 GiB）与写缓冲（64 MiB × 4），合计约 1.3 GiB，装进 [database] memory_limit_mb
         # 缺省的 2 GB 上限；不设的话 32 GB 宿主机上按 15 GiB 上限持续膨胀（可由 [database.env] 覆盖）。
-        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '1073741824'
-        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = '67108864'
+        # 上限低于 2 GiB 时按比例缩小。只算缺省值，用户在 database.env 设置的值最后覆盖。
+        $budgetMb = if ($spec.MemoryLimitMb -gt 0) { [math]::Min(2048, [int]$spec.MemoryLimitMb) } else { 2048 }
+        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = [string]([long]$budgetMb * 512KB)
+        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = [string]([long]$budgetMb * 32KB)
         $set['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] = '4'
         $set['SURREAL_ROCKSDB_MAX_OPEN_FILES'] = '256'
         $set['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] = 'true'
@@ -3341,7 +3344,7 @@ function Show-StatusTable($Rows) {
 # ─────────────────────────── 预检 ───────────────────────────
 # 每一处问题都说四样：是什么、查的是什么、结果、下一步。
 
-function Invoke-Preflight($Cfg, $State) {
+function Invoke-Preflight($Cfg, $State, [switch]$AllowLowMemory) {
     $problems = New-Object System.Collections.ArrayList
     $notes = New-Object System.Collections.ArrayList
     $names = Get-ServiceNames $Cfg
@@ -3479,7 +3482,11 @@ function Invoke-Preflight($Cfg, $State) {
     $needStart = $false
     foreach ($name in $names) { if (-not ($State.ContainsKey($name) -and (Test-RecordedProcess $Cfg $name $State[$name]).Ours)) { $needStart = $true } }
     if ($Cfg.Guard.MinCommitFreeGb -gt 0 -and $free -lt $Cfg.Guard.MinCommitFreeGb -and $needStart) {
-        Add-Problem '内存余量不够开工' "可提交内存余量是不是不少于 [guard] min_commit_free_gb（$($Cfg.Guard.MinCommitFreeGb) GB）" "现在只有 $free GB" '等别的程序放出内存再来；或确认这台机器够用后调低这条线'
+        if ($AllowLowMemory) {
+            Add-Note "本次已确认低内存启动，可提交余量 $free GB，低于启动线 $($Cfg.Guard.MinCommitFreeGb) GB。运行中保护仍生效。"
+        } else {
+            Add-Problem '内存余量不够开工' "可提交内存余量是不是不少于 [guard] min_commit_free_gb（$($Cfg.Guard.MinCommitFreeGb) GB）" "现在只有 $free GB" '释放内存，或在面板确认仅本次继续启动'
+        }
     } else { Add-Note "可提交内存余量 $free GB" }
     try {
         $drive = New-Object System.IO.DriveInfo -ArgumentList ([System.IO.Path]::GetPathRoot($Cfg.Root))
@@ -4339,7 +4346,7 @@ function Invoke-Up($Cfg) {
     [void](Invoke-Adopt $Cfg $state $true)
 
     Say '预检'
-    $pre = Invoke-Preflight $Cfg $state
+    $pre = Invoke-Preflight $Cfg $state -AllowLowMemory:$AllowLowMemoryOnce
     if ($pre.Problems.Count -gt 0) {
         Say ''
         Say "✗ 预检有 $($pre.Problems.Count) 处没过，什么都没起。按上面的「下一步」改好之后再运行 stack up。" 'Red'
@@ -5931,6 +5938,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             没有全部入库不算起好：其余服务照起，说出是哪个库、为什么，最后退出码 4。
             缺省不初始化任何设计库、不生成模型；配置里 [init] dbnums 点了名才初始化那几个库。
               -NoInit      配置里点了名也不初始化，只起服务
+              -AllowLowMemoryOnce  确认仅此次 up 允许低于启动内存线，运行中保护仍生效
               -AllowDegradedRooms
                            房间模型有缺口时仍按配置初始化。缺省遇到缺口就停下（退出码 4）
   down      倒着停：前端、rs-server、后端、数据库。只停本套自己起的。

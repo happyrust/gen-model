@@ -200,6 +200,8 @@ pub struct LockInfo {
 /// 后端自报的健康（`status -Json` 的 `backend`，来自 `/api/v1/health`）。
 #[derive(Clone, Debug, Default)]
 pub struct BackendHealth {
+    #[cfg(feature = "remote")]
+    pub resources: Option<deploy_dash_proto::RuntimeResources>,
     pub status: String,
     pub degraded_sections: Vec<String>,
     pub mdb_closure_status: String,

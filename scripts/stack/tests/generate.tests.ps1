@@ -743,3 +743,42 @@ Test '地址清单：rs-server 有网页包且起了，plant-ui 网页版指它�
     Assert-Match $said 'plant-ui 网页版  http://127\.0\.0\.1:51022/ ' 'rs-server 这次没起：plant-ui 还指后端'
     Assert-Match $said 'rs-server        http://127\.0\.0\.1:51098/metadata' 'rs-server 一行照旧'
 }
+
+Test '数据库上限同步缩小 RocksDB 缓存，保留显式覆盖和无限额档' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    foreach ($limit in 1024, 1536, 2048, 4096, 0) {
+        $cfg.Database.MemoryLimitMb = $limit
+        $spec = Get-ServiceSpec $cfg 'database'
+        $mb = if ($limit -eq 0) { 2048 } else { [Math]::Min(2048, $limit) }
+        Assert-Equal $limit $spec.MemoryLimitMb '进程上限与配置相同'
+        Assert-Equal ([string]($mb * 512KB)) $spec.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '块缓存随上限缩小'
+        Assert-Equal ([string]($mb * 32KB)) $spec.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '每个写缓冲为预算的 1/32'
+    }
+    $cfg.Database.MemoryLimitMb = 1024
+    $cfg.Database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '134217728'
+    $cfg.Backend.Env['AIOS_MEMORY_BUDGET_MB'] = '3072'
+    $cfg.Backend.Env['AIOS_MEMORY_ENFORCE'] = '1'
+    $cfg.Backend.Env['AIOS_MODEL_READ_CONNECTIONS'] = '0'
+    Assert-Equal '134217728' (Get-ServiceSpec $cfg 'database').Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '显式缓存优先'
+    $be = Get-ServiceSpec $cfg 'backend'
+    Assert-Equal '3072' $be.Env['AIOS_MEMORY_BUDGET_MB'] '后端预算'
+    Assert-Equal '1' $be.Env['AIOS_MEMORY_ENFORCE'] '自动降载'
+    Assert-Equal '0' $be.Env['AIOS_MODEL_READ_CONNECTIONS'] '保留 0'
+}
+
+Test '手动放行只影响这一次最低内存预检，不会放行磁盘不足' {
+    function Get-CommitFreeGb { return 1 }
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    $cfg.Guard.MinCommitFreeGb = 6
+    $cfg.Guard.MinDiskFreeGb = 1000000
+    $before = Invoke-Preflight $cfg @{}
+    $confirmed = Invoke-Preflight $cfg @{} -AllowLowMemory
+    $again = Invoke-Preflight $cfg @{}
+    Assert-True ($before.Problems.What -contains '内存余量不够开工') '普通预检拦截'
+    Assert-True ($confirmed.Problems.What -notcontains '内存余量不够开工') '仅本次放行'
+    Assert-True ($confirmed.Problems.What -contains '磁盘余量不够') '磁盘不足继续拦截'
+    Assert-True ($again.Problems.What -contains '内存余量不够开工') '下次检查恢复原行为'
+    Assert-Equal 6 $cfg.Guard.MinCommitFreeGb '原配置没有修改'
+}

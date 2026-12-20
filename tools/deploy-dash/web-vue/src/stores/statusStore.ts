@@ -5,6 +5,7 @@
 //
 // jobsStore、upgradeStore 创建时要用到这个 store，所以这里只在动作和计算里现取它们（还有 logStore），不在创建时取。
 import { defineStore } from 'pinia';
+import { resourceCap } from '../domain/resources';
 import { useStorageVersionGateStore } from './storageVersionGate';
 import { computed, ref, shallowRef } from 'vue';
 import { fmtAgo, fmtClock, fmtDateTime, parseTs, safeUrl, sleep } from '../domain/core.js';
@@ -510,17 +511,41 @@ export const useStatusStore = defineStore('status', () => {
     return tab;
   }
 
+  async function memoryApproval(st: ApiData, doctorLow = false, supported = resourceCap(fleet.agentInfo)) {
+    const threshold = st?.guard?.min_commit_free_gb;
+    const free = st?.host?.commit_free_gb;
+    const missing = st?.services?.some((s: ApiData) => s.enabled !== false && s.state !== 'disabled' && s.state !== 'ok');
+    if (!supported || (!doctorLow && !(missing && threshold > 0 && Number.isFinite(free) && free >= 0 && free < threshold)))
+      return { args: {}, confirm: false };
+    const ok = await ui.askConfirm({
+      title: '可提交内存低于启动线',
+      body: (threshold > 0 && Number.isFinite(free) ? '当前可提交 ' + free.toFixed(1) + ' GiB，启动线 ' + threshold + ' GiB。' : '') +
+        '内存不足可能导致任务积压或服务退出。仅本次允许低于启动线，其他检查和运行中保护仍生效。',
+      okLabel: '仅本次继续启动', danger: true
+    });
+    return ok ? { args: { allow_low_memory_once: true }, confirm: true } : null;
+  }
+
   /** 一键启动整套服务（新代理下先确保数据库就绪并完成 storage_version:current 预检）。 */
-  async function startStack(): Promise<void> {
+  async function startStack(doctorLow = false): Promise<void> {
     const jobs = useJobsStore();
+    const ep = fleet.epoch;
+    let snapshot = lastStatus.value;
+    if (resourceCap(fleet.agentInfo) && !doctorLow) {
+      try { snapshot = await api('/v1/status'); }
+      catch (e) { if (isStale(e)) return; }
+    }
+    if (fleet.epoch !== ep) return;
+    const approval = await memoryApproval(snapshot, doctorLow);
+    if (ep !== fleet.epoch || approval == null) return;
     const gate = useStorageVersionGateStore();
     if (!gate.isSupported()) {
-      await jobs.runJob('up', {}, false);
+      await jobs.runJob('up', approval.args, approval.confirm);
       return;
     }
     const ok = await gate.ensureBackendStorageVersionReady({ triggerLabel: '一键启动', ensureDatabaseFirst: true });
     if (!ok) return;
-    await jobs.runJob('up', {}, false);
+    if (ep === fleet.epoch) await jobs.runJob('up', approval.args, approval.confirm);
   }
 
   /** 启动一个服务。单击「启动 rs-server」：起好后替人打开 plant-ui（全部启动、重启照旧只在提示里给按钮） */
@@ -694,7 +719,7 @@ export const useStatusStore = defineStore('status', () => {
     conn, needsToken, lastStatus, clockOffset, connNow, connView, activeSiteInfo,
     hist, histLoad, histSave, histSample, ctx, waitingMsOf, recentNotices, lastNoticeSeq: () => lastNoticeSeq,
     acceptSnapshot, restartStatusPoll, tick, refreshNow, retryNow, resetAfterLogin,
-    toggleQueue, toggleWatchdog, resumeWatchdog, startStack, startSingleService, stopSingleService, restartSingleService,
+    toggleQueue, toggleWatchdog, resumeWatchdog, memoryApproval, startStack, startSingleService, stopSingleService, restartSingleService,
     confirmRebuildRooms, confirmDown, openFrontend, openServiceWeb, openServiceConfig, runAct,
     targetHooks
   };

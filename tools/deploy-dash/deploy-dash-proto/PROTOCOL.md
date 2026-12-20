@@ -1017,3 +1017,11 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 - sites 每行包含 name 与 items。每项包含 service、phase、attempts、retry_at、job、reason。phase 取 waiting、starting、verifying、healthy、disabled、cancelled、failed、timeout。
 - 原 PUT /v1/watchdog 与 POST /v1/watchdog/resume 持久化失败返回 HTTP 500 和 watchdog_save_failed，审计结果 failed，原设置不变。
 - 详见 ../docs/WINDOWS-BOOT-RECOVERY.zh.md。
+
+### Windows 站点资源配置
+
+支持配套脚本的 Windows 代理在每站 /v1/info 的 caps 返回 config.resources.v1。GET /v1/config 返回当前 resources 和 resource_advice，GET /v1/sites/new-defaults 只返回新站 resource_advice。两者可带 simultaneous_sites 正整数和待核对的 database_host。推荐使用最近 15 秒内的有效主机样本，容量单位为 MiB。available_mb 为可提交余量加回本站受管数据库、后端的占用。推荐值在 recommended，按站的物理预算在 share_mb。
+
+PUT /v1/config/services、POST /v1/sites 的 services 及 POST /v1/config/apply 可选 resources 对象。未提交的资源键保留原值。键有 database_memory_limit_mb、backend_memory_budget_mb、memory_enforce（布尔）、model_root_inflight_max、geometry_workers、data_batch_workers、model_read_connections。不接受任意环境变量。GET /v1/status 的 backend.resources 为后端上报的可选压力、预算（字节）和并发摘要。
+
+自检的最低启动内存问题使用 field = guard.min_commit_free_gb。仅限 POST /v1/jobs 的 up 任务在 confirm=true 时接受 args.allow_low_memory_once=true，仅本次跳过最低启动线。

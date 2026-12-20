@@ -6,6 +6,7 @@
 // 向导的请求一律指明默认站点（site: ''），只有建好以后读新站点自己配置的那一次指新站点。这些请求都指明了服务器，不绑定纪元；
 // 和旧实现一样在每次等完以后核对 fleetStore.epoch，面板换了服务器就不再改界面。
 import { defineStore } from 'pinia';
+import { resourceForm, onlyMemoryFailure } from '../domain/resources';
 import { reactive, ref } from 'vue';
 import { isLocalServiceRunning, validateProjectAndPorts } from '../domain/config.js';
 import { fmtFileSize, hostOf, sleep } from '../domain/core.js';
@@ -190,6 +191,17 @@ export const useSiteStore = defineStore('site', () => {
   let siteProjSeq = 0, siteMdbSeq = 0;
   let siteProjects: string[] = [];
   let siteMdbs: string[] = [];
+
+  const resources = resourceForm();
+  let resourceBase = '';
+  function refreshResources() {
+    if (!resources.state.advice) return;
+    const { base, tok } = getSiteTarget();
+    if (base !== resourceBase) return;
+    const path = siteMode.value === 'new' ? '/v1/sites/new-defaults' : '/v1/config';
+    const host = readForm().dbHost.trim();
+    return resources.refresh(n => call(path + '?simultaneous_sites=' + n + (host ? '&database_host=' + encodeURIComponent(host) : ''), { site: '' }, base, tok));
+  }
 
   const pageHost = location.host;
   const origin = location.origin;
@@ -394,6 +406,7 @@ export const useSiteStore = defineStore('site', () => {
       return;
     }
     const ep = fleet.epoch, seq = ++siteGateSeq;
+    resources.reset();
     view.targetMsgCls = 'field-msg';
     view.targetMsgText = '正在连接 ' + (base || origin) + ' …';
     try {
@@ -417,6 +430,8 @@ export const useSiteStore = defineStore('site', () => {
       if (ep !== fleet.epoch || seq !== siteGateSeq) return;
       renderSiteStage('');
       renderSiteGate(g, base);
+      resourceBase = base;
+      resources.reset(fresh ? defs?.d : cfg, true);
       if (fresh && defs) {
         fillSiteFormFromDefaults(defs.d);
         renderSiteDefaults(defs.d, defs.why);
@@ -452,6 +467,8 @@ export const useSiteStore = defineStore('site', () => {
     guidedEpoch = fleet.epoch;
     view.loadingDefaults = guided;
     view.guided = guided;
+    resources.reset();
+    resourceBase = fleet.activeBase;
     view.review = '';
     view.advanced = false;
     const seq = ++siteGateSeq;
@@ -494,6 +511,7 @@ export const useSiteStore = defineStore('site', () => {
       const defs = await readSiteDefaults(base, undefined, false);
       if (base !== fleet.activeBase || ep !== fleet.epoch || seq !== siteGateSeq) return;
       fillSiteFormFromDefaults(defs.d);
+      resources.reset(defs.d, true);
       renderSiteDefaults(defs.d, defs.why);
       if (guided && !defs.d?.ports) view.advanced = true;
       resumeSiteJob(st, base, fleet.getTokenForBase(base));
@@ -503,6 +521,7 @@ export const useSiteStore = defineStore('site', () => {
       const cfg = await call('/v1/config', { site: '' }, base);
       if (base !== fleet.activeBase || ep !== fleet.epoch || seq !== siteGateSeq) return;
       fillSiteFormFromConfig(cfg);
+      resources.reset(cfg, true);
       const problem = guided ? autoInitProblem(cfg) : '';
       if (problem) {
         setMsg('form-msg field-msg err', problem);
@@ -771,7 +790,11 @@ export const useSiteStore = defineStore('site', () => {
     const svcs = readSiteServices(fresh, proj.name);
     // 端口保护名单：面板手上那份是当前站点的，只有看着默认站点做首次配置时才用得上；新建站点的端口由那台服务器在提交前核对
     const guard = !fresh && base === fleet.activeBase && !fleet.curSite ? useConfigStore().guardCfg : null;
-    const vErr: string = validateProjectAndPorts(proj, svcs, true, guard);
+    if (resources.state.advice && resourceBase !== base) {
+      setMsg('form-msg field-msg warn', '目标已切换，请连接并读取目标主机配置。');
+      return;
+    }
+    const vErr: string = resources.append(svcs) || validateProjectAndPorts(proj, svcs, true, guard);
     if (vErr) {
       if (view.guided) {
         view.review = '';
@@ -814,6 +837,7 @@ export const useSiteStore = defineStore('site', () => {
           'MDB  ' + proj.mdb + '  ·  ' + proj.e3d_version,
           '访问范围  ' + (svcs.loopback_only ? '仅本机' : '本机和外网（全部网卡），请核对防火墙与访问授权'),
           '服务端口  数据库 ' + svcs.database + '  ·  后端 ' + svcs.backend + '  ·  rs-server ' + svcs.rs_server + '  ·  前端 ' + svcs.frontend,
+          ...(svcs.resources ? [resources.summary()] : []),
           '已启用房间计算。初始化完成后，到监控部署面板看房间、选库和打开模型。'
         ].join('\n');
         setMsg('form-msg', '');
@@ -882,19 +906,30 @@ export const useSiteStore = defineStore('site', () => {
         body: JSON.stringify(Object.assign({}, proj, { confirm: true, note: 'create-site' }))
       }, base, tok);
       if (ep !== fleet.epoch) return;
-      await jobs.waitJobDone(jobIdOf(cj), 90000, '', target);
+      let lowMemory = false;
+      try { await jobs.waitJobDone(jobIdOf(cj), 90000, '', target); }
+      catch (e) {
+        if (!resources.state.advice || !onlyMemoryFailure(e)) throw e;
+        lowMemory = true;
+      }
       if (ep !== fleet.epoch) return;
 
       view.msgText = '4/4 正在启动目标服务器全栈服务…';
       if (view.guided) {
         fleet.switchTarget(base, undefined, '');
         closeSiteModal();
-        await enterGuidedSite(true);
+        await enterGuidedSite(true, lowMemory);
+        return;
+      }
+      const approval = await useStatusStore().memoryApproval(st, lowMemory, !!resources.state.advice);
+      if (ep !== fleet.epoch || seq !== siteGateSeq) return;
+      if (!approval) {
+        setMsg('form-msg field-msg warn', '配置已保存，已取消启动。');
         return;
       }
       await call('/v1/jobs', {
         method: 'POST', silentAuth: true, site: '',
-        body: JSON.stringify({ kind: 'up', args: {}, confirm: false, note: 'create-site' })
+        body: JSON.stringify({ kind: 'up', ...approval, note: 'create-site' })
       }, base, tok);
       if (ep !== fleet.epoch) return;
 
@@ -912,7 +947,7 @@ export const useSiteStore = defineStore('site', () => {
   }
 
   // 新站点的初始化范围只能在登记后读取。核对新站点自己的配置，再走「一键启动」的存储版本检查。
-  async function enterGuidedSite(start: boolean): Promise<void> {
+  async function enterGuidedSite(start: boolean, lowMemory = false): Promise<void> {
     const ep = fleet.epoch;
     if (ui.curView !== 'wizard') ui.switchView('wizard');
     guidedStarted.value++;
@@ -925,7 +960,7 @@ export const useSiteStore = defineStore('site', () => {
         else {
           if (!fleet.agentInfo) await fleet.loadAgentInfo();
           if (ep !== fleet.epoch) return;
-          if (fleet.agentInfo) await useStatusStore().startStack();
+          if (fleet.agentInfo) await useStatusStore().startStack(lowMemory);
           else ui.toast('站点已创建，无法读取代理能力，请检查连接后手动启动。', 'bad');
         }
       } catch (_) {
@@ -1136,6 +1171,7 @@ export const useSiteStore = defineStore('site', () => {
   return {
     view, siteMode, bindSiteForm, probe, openGuidedSite, guidedStarted,
     getSiteTarget, siteGateNow, renderSiteGate, siteGateGoConfig, siteGateGoImport,
+    resourceState: resources.state, refreshResources,
     connectSiteTarget, openSiteModal, closeSiteModal, applySitePreset, probeSitePath,
     loadSiteProjects, onSiteProjectEdited, pickSiteProject, loadSiteMdbs, syncSiteMdbPick, pickSiteMdb, siteMdbProblem, resetSitePicks,
     readSiteServices, createAndStartSite, cancelSiteCreate, copySiteFwCommand

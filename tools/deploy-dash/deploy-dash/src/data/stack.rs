@@ -1054,7 +1054,8 @@ impl Worker {
     fn command(&mut self, cmd: Command) {
         match cmd {
             Command::RefreshNow => self.wake_poll(),
-            Command::Up => self.begin_up(JobKind::Up),
+            Command::Up => self.begin_up(JobKind::Up, false),
+            Command::UpLowMemoryOnce => self.begin_up(JobKind::Up, true),
             Command::StartService(svc) => self.begin_start_service(svc),
             Command::RecoverService(svc, boot) => self.begin_recovery(svc, boot),
             Command::RestartService(svc) => self.begin_restart_service(svc),
@@ -1095,10 +1096,12 @@ impl Worker {
         }
     }
 
-    fn begin_up(&mut self, kind: JobKind) {
+    fn begin_up(&mut self, kind: JobKind, allow_low_memory_once: bool) {
         let data = self.root.join("data").join("surreal");
         let fresh = !data.exists() || std::fs::read_dir(&data).map(|mut d| d.next().is_none()).unwrap_or(true);
-        self.run_job(kind, vec!["up".into(), "-NoInit".into()], false, fresh, Vec::new());
+        let mut args = vec!["up".into(), "-NoInit".into()];
+        if allow_low_memory_once { args.push("-AllowLowMemoryOnce".into()); }
+        self.run_job(kind, args, false, fresh, Vec::new());
         if fresh && self.job.is_some() {
             // 全新部署：后端一写上库版本记录就暂停队列（up 还在起 rs-server、前端也不妨碍）
             self.pending_initial_pause = true;
@@ -1842,7 +1845,9 @@ if (Get-Command Test-StackRecovery -CommandType Function -ErrorAction SilentlyCo
 
 fn doctor_field_for(what: &str, checked: &str, next: &str) -> String {
     let all = format!("{what}\n{checked}\n{next}");
-    if all.contains("[project] e3d_root") || all.contains("E3D 工程根目录") {
+    if checked.contains("[guard] min_commit_free_gb") {
+        "guard.min_commit_free_gb".into()
+    } else if all.contains("[project] e3d_root") || all.contains("E3D 工程根目录") {
         "project.e3d_root".into()
     } else if all.contains("[project] dir") {
         "project.dir".into()
@@ -1877,6 +1882,7 @@ fn doctor_problems_from_lines(lines: &[String]) -> Vec<DoctorProblem> {
         let t = raw.trim();
         if let Some(rest) = t.strip_prefix('✗') {
             flush(&mut problems, &mut cur);
+            if rest.trim().ends_with("处要处理。") { continue; }
             cur = Some(DoctorProblem {
                 what: rest.trim().to_string(),
                 checked: String::new(),
@@ -2425,6 +2431,8 @@ impl Poller {
         let room = backend_json.as_ref().map(crate::json::RoomSnap::from_health).unwrap_or_default();
         let backend = backend_json.as_ref().filter(|_| backend_up).map(|j| {
             let mut health = BackendHealth {
+                #[cfg(feature = "remote")]
+                resources: crate::json::runtime_resources(j),
                 status: if quiet { "ok".into() } else { j.get("status").text() },
                 degraded_sections: if quiet { Vec::new() } else { j.get("degraded_sections").arr().iter().map(|v| v.text()).collect() },
                 mdb_closure_status: j.at(&["mdb_closure", "status"]).str().unwrap_or("ok").to_string(),
@@ -2919,6 +2927,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(base64(b"ab:c"), "YWI6Yw==");
         assert_eq!(clean_line("\u{1b}[32mok\u{1b}[0m\r"), "ok");
+    }
+
+    #[test]
+    fn low_memory_is_a_single_distinct_doctor_problem() {
+        let mut lines = vec!["✗ 内存余量不够开工".into(), "查的是：可提交内存 [guard] min_commit_free_gb".into(), "结果：低".into(), "下一步：核对".into(), "✗ 1 处要处理。".into()];
+        let p = doctor_problems_from_lines(&lines);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].field, "guard.min_commit_free_gb");
+        lines.push("✗ 端口冲突".into());
+        assert_eq!(doctor_problems_from_lines(&lines).len(), 2);
     }
 
     #[test]

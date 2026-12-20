@@ -41,6 +41,10 @@ pub struct AgentInfo {
 /// `GET /v1/config`：配置摘要（白名单字段，设计 4.5）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_advice: Option<crate::ResourceAdvice>,
     pub schema: u32,
     pub agent_version: String,
     /// 没有 stack.toml 或没填时是 `null`。
@@ -663,6 +667,8 @@ pub struct RoomsRulePatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
     pub database: Option<u16>,
     pub backend: Option<u16>,
     pub rs_server: Option<u16>,
