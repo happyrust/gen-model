@@ -69,6 +69,7 @@ fn estimated_bytes(key: &CacheKey, table: &ViewReport) -> usize {
         + key.fingerprint.capacity()
         + table.first_save.as_ref().map_or(0, String::capacity)
         + table.last_save.as_ref().map_or(0, String::capacity)
+        + table.noun.as_ref().map_or(0, String::capacity)
         + strings_size(&table.warnings)
         + table.sites.capacity() * size_of::<super::Site>()
         + table.items.capacity() * size_of::<super::Item>();
