@@ -713,6 +713,8 @@ async fn create_task(
             }
 
             let task = ReviewTask {
+                clearance_recheck_run: None,
+                clearance_recheck_state: None,
                 id: task_id,
                 form_id: form_id.clone(),
                 title: request.title,

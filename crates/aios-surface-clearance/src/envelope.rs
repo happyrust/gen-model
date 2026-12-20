@@ -251,6 +251,24 @@ mod tests {
                     true,
                 ) < 0.05
             }));
+            let original = *leaf.aabb();
+            let mut moved = crate::LeafMesh {
+                refno: leaf.refno.clone(),
+                key: leaf.key.clone(),
+                noun: leaf.noun.clone(),
+                mesh: leaf.mesh.clone(),
+                model_sesno: leaf.model_sesno,
+            };
+            std::sync::Arc::make_mut(&mut moved.mesh)
+                .transform_vertices(&translation([10., 0., 0.]));
+            assert_eq!(*leaf.aabb(), original);
+            assert!((moved.aabb().maxs.x - original.maxs.x - 10.).abs() < 0.05);
+            a.center_mm[0] += 10.;
+            let second = measure(&[a.solid().unwrap()], &moved, 5000.)
+                .unwrap()
+                .unwrap();
+            assert!(!second.intersects);
+            assert!((h.distance_mm - second.distance_mm).abs() < 0.5);
             pairs += 1;
         }
         println!(
@@ -259,4 +277,8 @@ mod tests {
             warnings.len()
         );
     }
+}
+
+pub fn translation(delta: [f32; 3]) -> Isometry<f32> {
+    Isometry::translation(delta[0], delta[1], delta[2])
 }

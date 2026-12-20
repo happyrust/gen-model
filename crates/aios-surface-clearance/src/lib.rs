@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub mod envelope;
 pub mod branch_slab;
 pub use parry3d::bounding_volume::Aabb as WorldBounds;
+pub mod translation_path;
 use std::time::Instant;
 
 use aios_core::RefU64;
@@ -2301,7 +2302,7 @@ mod tests {
     }
 
     /// 轴对齐盒，外法向朝外的 12 个三角。
-    fn box_mesh(min: [f32; 3], max: [f32; 3]) -> TriMesh {
+    pub(super) fn box_mesh(min: [f32; 3], max: [f32; 3]) -> TriMesh {
         let p = |x: usize, y: usize, z: usize| {
             Point::new(
                 if x == 0 { min[0] } else { max[0] },

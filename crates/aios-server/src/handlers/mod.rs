@@ -2,6 +2,10 @@
 
 mod branch_structure;
 pub(crate) use branch_structure::spatial_branch_structure;
+mod clearance_recheck;
+pub(crate) use clearance_recheck::watch_clearance;
+mod clearance_preview;
+pub(crate) use clearance_preview::clearance_preview;
 mod dbnums;
 mod element;
 mod envelope;
@@ -17,7 +21,7 @@ mod update_tasks;
 
 pub(crate) use dbnums::*;
 pub(crate) use element::*;
-pub(crate) use envelope::spatial_envelope;
+pub(crate) use envelope::{clearance_capabilities,spatial_envelope};
 pub(crate) use health::*;
 pub(crate) use health_gate::*;
 pub(crate) use history::*;

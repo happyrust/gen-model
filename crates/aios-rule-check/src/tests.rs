@@ -111,6 +111,7 @@ fn hyd_001_1_bare_pipe_to_neighbor_flange_strict_gt_25mm() {
     stub.brans.insert(RefU64(1), RefU64(9000));
     stub.brans.insert(RefU64(2), RefU64(9001));
     stub.brans.insert(RefU64(3), RefU64(9001));
+    stub.attrs.insert((RefU64(1), "INSU"), "0".into());
     let eq_entries = entries_of(&[
         bbox(1, "TUBE", [0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
         bbox(2, "FLAN", [35.0, 0.0, 0.0], [45.0, 10.0, 10.0]),
@@ -460,6 +461,8 @@ fn hvac_001_to_004_duct_flange_and_damper_clearances() {
 fn elec_062_cable_tray_flags_only_bare_high_temp_pipes_within_1000mm() {
     let rule = select_rules(Some(&["elec-062".to_string()])).0[0];
     let mut stub = attrs();
+    stub.attrs.insert((RefU64(10), "INSU"), "0".into());
+    stub.attrs.insert((RefU64(12), "INSU"), "0".into());
     // 管 10：无保温 + TEMP 85℃（继承自 BRAN），距桥架 600 mm < 1000 → 违规
     stub.brans.insert(RefU64(10), RefU64(9100));
     stub.attrs.insert((RefU64(9100), "TEMP"), "85℃".to_string());
@@ -1431,6 +1434,7 @@ fn finding(refno: u64, threshold_mm: f64, candidates: Vec<Candidate>) -> Finding
 
 fn raw_of(id: &str, findings: Vec<Finding>) -> RawRuleResult {
     RawRuleResult {
+        unknown_layers: 0,
         reused_sources: 0,
         measured_sources: findings.len(),
         unmeasured: 0,
@@ -2567,4 +2571,25 @@ async fn absent_openings_are_distinct_from_missing_libraries_and_failed_enumerat
     assessment.mark_opening_gaps(&failure.gaps, 1);
     assert_eq!(assessment.verdict, coverage::Verdict::Violated);
     assert!(assessment.coverage.incomplete());
+}
+
+#[test]
+fn missing_layer_is_neither_bare_nor_a_passing_insulated_check() {
+    let entries = vec![bbox(1,"TUBE",[0.;3],[10.;3]),bbox(2,"TUBE",[90.,0.,0.],[100.,10.,10.])];
+    let mut stub=attrs();
+    stub.brans.insert(RefU64(1),RefU64(11));
+    stub.brans.insert(RefU64(2),RefU64(12));
+    for id in ["hyd-001-4","hyd-001-5","layout-005"] {
+        let rules = select_rules(Some(&[id.to_string()])).0;
+        let check = |stub:&StubAttrs| evaluate_spatial_snapshot_for_test(&rules,&entries,&HashMap::new(),stub,None,&Default::default(),None).remove(0);
+        let row=check(&stub);
+        assert!(row.assessment.coverage.incomplete(),"{id}");
+        assert!(row.assessment.coverage.reasons.contains_key("insulation_unknown"));
+        let mut bare=attrs();
+        bare.attrs.insert((RefU64(1),"INSU"),"0".to_string());
+        bare.attrs.insert((RefU64(2),"INSU"),"NONE".to_string());
+        assert!(!check(&bare).assessment.coverage.incomplete());
+        bare.attrs.insert((RefU64(2),"ISPE"),"1/88".to_string());
+        assert!(check(&bare).assessment.coverage.incomplete());
+    }
 }

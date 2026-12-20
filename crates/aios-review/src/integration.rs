@@ -621,9 +621,20 @@ pub async fn create_review_issue_from_finding_on(
         })
         .collect();
 
+    let mut bindings=vec![serde_json::json!({"refno":finding.source_refno,"role":"anchor"})];
+    let mut members=std::collections::BTreeSet::new();
+    for id in std::iter::once(&finding.source_refno).chain(finding.target_refno.iter()).chain(refnos.iter()) {
+        let key=id.trim().replace('/',"_");
+        if !key.is_empty() && members.insert(key.clone()){
+            bindings.push(serde_json::json!({"refno":key,"role":"member"}));
+        }
+    }
     let annotation_payload = serde_json::json!({
         "id": format!("ann-{fp}"),
         "kind": "rule_check_finding",
+        "bindings":bindings,
+        "refnos":members,
+        "witness":finding.witness,
         "ruleId": finding.rule_id,
         "discipline": finding.discipline,
         "severity": finding.severity,

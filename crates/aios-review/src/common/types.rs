@@ -59,6 +59,10 @@ pub struct ReviewAttachment {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewTask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_recheck_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance_recheck_state: Option<String>,
     pub id: String,
     #[serde(default)]
     pub form_id: String,
@@ -200,6 +204,8 @@ pub struct TaskListQuery {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct TaskRow {
+    pub(crate) clearance_recheck_run: Option<String>,
+    pub(crate) clearance_recheck_state: Option<String>,
     pub(crate) id: surrealdb::sql::Thing,
     pub(crate) form_id: Option<String>,
     pub(crate) title: Option<String>,
@@ -247,6 +253,8 @@ impl TaskRow {
             .or_else(|| self.reviewer_name.clone())
             .unwrap_or_default();
         ReviewTask {
+            clearance_recheck_run: self.clearance_recheck_run,
+            clearance_recheck_state: self.clearance_recheck_state,
             id,
             form_id: self.form_id.unwrap_or_default(),
             title: self.title.unwrap_or_default(),
@@ -323,6 +331,8 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_compat() {
         let row = TaskRow {
+            clearance_recheck_run: None,
+            clearance_recheck_state: None,
             id: surrealdb::sql::Thing::from(("review_tasks", "task-123")),
             form_id: Some("form-456".to_string()),
             title: Some("Test Task".to_string()),
@@ -369,6 +379,8 @@ mod tests {
     #[test]
     fn test_task_row_to_review_task_checker_preferred() {
         let row = TaskRow {
+            clearance_recheck_run: None,
+            clearance_recheck_state: None,
             id: surrealdb::sql::Thing::from(("review_tasks", "task-789")),
             form_id: None,
             title: Some("Task with checker".to_string()),
