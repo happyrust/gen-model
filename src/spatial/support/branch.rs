@@ -492,12 +492,16 @@ fn geometry_stations(
         regions.push(region);
         trays.push((seg, id, region));
     }
-    let known: HashSet<_> = stations.iter().map(|s| s.support).collect();
+    let known: HashSet<_> = if ctx.params.review {
+        HashSet::new()
+    } else {
+        stations.iter().map(|s| s.support).collect()
+    };
     let mut extra = HashMap::new();
     let mut incomplete = false;
     for (el, _) in ctx.candidates(&regions, |n| matches!(n, "SCTN" | "GENSEC"))? {
         let Some(root) = support_root(&el)? else { continue };
-        if !ctx.params.review && known.contains(&root.refno()) {
+        if known.contains(&root.refno()) {
             continue;
         }
         let steel = match surface(ctx, &el) {
@@ -536,9 +540,6 @@ fn geometry_stations(
             let distance = q.distance(a.lerp(b, u));
             let k = root.refno();
             if ctx.params.review {
-                if gap > review::ZERO_GAP_MM && known.contains(&k) {
-                    continue;
-                }
                 let mut check = review::contact_assessment("section-contact", gap, intersects);
                 if axis.is_none() {
                     check.flag("approximate_station")
@@ -546,20 +547,15 @@ fn geometry_stations(
                 if ctx.incomplete.contains(id) || ctx.incomplete.contains(&steel_id) {
                     check.flag("geometry_incomplete")
                 }
-                // 相同站位的附件是首选。额外接触须保留真实位置，不能按支架号折成一个。
-                if !stations.iter().any(|s| {
-                    s.support == k && s.method == "atta" && s.order == seg.order && s.point.distance(q) <= 0.1
-                }) {
-                    stations.push(Station {
-                        support: k,
-                        order: seg.order,
-                        t,
-                        point: q,
-                        method: "section-contact",
-                        gap: Some(gap),
-                        review: Some(check),
-                    });
-                }
+                stations.push(Station {
+                    support: k,
+                    order: seg.order,
+                    t,
+                    point: q,
+                    method: "section-contact",
+                    gap: Some(gap),
+                    review: Some(check),
+                });
                 continue;
             }
             let entry = extra.entry(k).or_insert_with(|| (f64::INFINITY, None));
@@ -640,7 +636,13 @@ pub fn get_supp_span(set: &Arc<DbSet>, params: &Params) -> ResultSet<Span> {
         let missing = geometry_stations(&mut ctx, &segments, &mut points)?;
         if params.review {
             let incomplete = ctx.missing_index || missing;
-            results.extend(stations::calculate(points, support.root.refno(), id, incomplete));
+            results.extend(stations::calculate(
+                &segments,
+                points,
+                support.root.refno(),
+                id,
+                incomplete,
+            ));
         } else {
             results.extend(spans(points, support.root.refno(), id));
         }
