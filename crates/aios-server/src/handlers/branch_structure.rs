@@ -13,6 +13,10 @@ use std::{
     sync::Arc,
 };
 
+mod cache;
+use cache::{Prepared, Stats, Work};
+use std::time::Instant;
+
 type Id = RefU64;
 type V = [f32; 3];
 type Session = HashMap<u32, i64>;
@@ -30,6 +34,8 @@ enum Phase {
 pub(crate) struct Request {
     #[serde(flatten)]
     identity: ProjectReq,
+    #[serde(default)]
+    debug: bool,
     source_refno: String,
     phase: Phase,
     radius_mm: f32,
@@ -53,6 +59,26 @@ enum Kind {
     Below,
     Unclassified,
 }
+#[derive(Serialize, Clone, Debug, Default)]
+struct Basis {
+    site: Option<String>,
+    zone: Option<String>,
+    source: &'static str,
+    axis_from_vertical_deg: Option<f64>,
+}
+#[derive(Serialize)]
+struct Coverage {
+    complete: bool,
+    measured_segments: usize,
+    unavailable_segments: usize,
+    clipped: bool,
+}
+#[derive(Serialize)]
+struct Timing {
+    prepare: f64,
+    solve: f64,
+    total: f64,
+}
 #[derive(Serialize, Clone, Debug)]
 struct Reading {
     kind: Kind,
@@ -60,6 +86,8 @@ struct Reading {
     noun: String,
     spec: i64,
     pending: bool,
+    classification_basis: Basis,
+    pending_reason: Option<String>,
     distance_mm: f32,
     from: V,
     to: V,
@@ -79,6 +107,12 @@ struct Segment {
 }
 #[derive(Serialize)]
 pub(crate) struct Response {
+    coverage: Coverage,
+    skipped_members: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_stats: Option<Stats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing_ms: Option<Timing>,
     unit: &'static str,
     phase: Phase,
     branch: String,
@@ -92,6 +126,7 @@ pub(crate) struct Response {
 }
 #[derive(Clone)]
 struct Target {
+    basis: Basis,
     id: Id,
     noun: String,
     spec: i64,
@@ -101,6 +136,27 @@ struct Target {
 impl Target {
     fn pending(&self) -> bool {
         self.spec == 0 || self.kind == Kind::Unclassified
+    }
+    fn reason(&self) -> Option<String> {
+        let mut reasons = vec![];
+        if self.spec == 0 {
+            reasons.push(if self.basis.site.is_some() {
+                "SITE 未匹配项目专业规则"
+            } else {
+                "无法追溯所属 SITE"
+            })
+        }
+        if self.kind == Kind::Unclassified {
+            reasons.push(match self.noun.as_str() {
+                "PANE" => "未确认所属墙体或楼板",
+                "SCTN" | "GENSEC" if self.basis.axis_from_vertical_deg.is_some() => {
+                    "轴线倾斜超出容差"
+                }
+                "SCTN" | "GENSEC" => "缺少可靠直轴线或为曲线型材",
+                _ => "类别未知",
+            })
+        }
+        (!reasons.is_empty()).then(|| reasons.join("，"))
     }
     fn reading(
         &self,
@@ -117,6 +173,8 @@ impl Target {
             noun: self.noun.clone(),
             spec: self.spec,
             pending: self.pending(),
+            classification_basis: self.basis.clone(),
+            pending_reason: self.reason(),
             distance_mm,
             from,
             to,
@@ -250,6 +308,7 @@ impl Ranked {
         result
     }
 }
+#[cfg(test)]
 fn exact(
     source: &[LeafMesh],
     targets: &[LeafMesh],
@@ -257,6 +316,17 @@ fn exact(
     radius: f32,
     rank: &mut Ranked,
     issues: &mut Vec<String>,
+) {
+    solve(source, targets, t, radius, rank, issues, None)
+}
+fn solve(
+    source: &[LeafMesh],
+    targets: &[LeafMesh],
+    t: &Target,
+    radius: f32,
+    rank: &mut Ranked,
+    issues: &mut Vec<String>,
+    projection: Option<&std::sync::OnceLock<mesh::branch_slab::Projection>>,
 ) {
     let out = mesh::surface_clearance(
         source,
@@ -294,7 +364,12 @@ fn exact(
         );
         return;
     }
-    let gaps = mesh::branch_slab::measure(source, targets);
+    let gaps = match projection {
+        Some(index) => index
+            .get_or_init(|| mesh::branch_slab::Projection::new(targets))
+            .measure(source),
+        None => mesh::branch_slab::measure(source, targets),
+    };
     for (kind, gap) in [(Kind::Above, gaps.above), (Kind::Below, gaps.below)] {
         if let Some(g) = gap {
             rank.offer(
@@ -401,6 +476,7 @@ fn index_slots(slots: Vec<Slot>) -> HashMap<Tube, String> {
     result
 }
 async fn stamp(
+    identity: &crate::ServiceIdentity,
     attrs: &dyn ElementAttributes,
     branch: Id,
     radius: f32,
@@ -410,9 +486,19 @@ async fn stamp(
         .await
         .map_err(ApiError::from_domain)?;
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let lineage = attrs.lineage_epoch();
+    if lineage == 0 {
+        return Err(ApiError::service_unavailable(
+            "spatial.session_unavailable",
+            "项目版本暂不可用，请稍后重试",
+        ));
+    }
     (
+        &identity.project,
+        &identity.mdb,
+        &identity.namespace,
         branch.0,
-        attrs.lineage_epoch(),
+        lineage,
         epoch,
         date,
         radius.to_bits(),
@@ -431,6 +517,7 @@ pub(crate) async fn spatial_branch_structure(
     State(state): State<AppState>,
     Json(input): Json<Request>,
 ) -> Result<Json<Response>, SpatialApiError> {
+    let begin = Instant::now();
     resolve_identity(&state, &input.identity)?;
     let source =
         id(&input.source_refno).ok_or_else(|| ApiError::bad_request("请选择管道或管件"))?;
@@ -460,253 +547,312 @@ pub(crate) async fn spatial_branch_structure(
             .branch_root_of(source)
             .ok_or_else(|| ApiError::precondition("选中构件不属于管道分支"))?
     };
-    let snapshot = stamp(attrs.as_ref(), branch, input.radius_mm, input.angle_deg).await?;
+    let snapshot = stamp(
+        &state.identity,
+        attrs.as_ref(),
+        branch,
+        input.radius_mm,
+        input.angle_deg,
+    )
+    .await?;
     if input.phase == Phase::Exact && input.snapshot.as_deref() != Some(snapshot.as_str()) {
         return Err(stale());
     }
-    let sessions: Session = service
-        .metadata()
-        .map_err(ApiError::from_domain)?
-        .databases()
-        .iter()
-        .map(|db| (db.dbnum, i64::from(db.sesno)))
-        .collect();
-    let (route, _) = query_branch(branch).await?;
-    if sessions.get(&route.source_version.dbnum).copied()
-        != Some(i64::from(route.source_version.sesno))
-    {
-        return Err(stale());
-    }
-    let mut excluded = HashSet::from([branch]);
-    let mut counts = HashMap::new();
-    let mut segments = Vec::new();
-    let mut warnings = Vec::new();
-    let slots = tube_keys(branch).await?;
-    for m in &route.result.members {
-        let member = if m.refno.contains('~') {
-            None
-        } else {
-            id(&m.refno)
-        };
-        if let Some(r) = member {
-            excluded.insert(r);
+    let mut stats = Stats::default();
+    let plan = if let Some(existing) = cache::lookup(&snapshot) {
+        stats.prepared_hit = true;
+        existing
+    } else {
+        let sessions: Session = service
+            .metadata()
+            .map_err(ApiError::from_domain)?
+            .databases()
+            .iter()
+            .map(|db| (db.dbnum, i64::from(db.sesno)))
+            .collect();
+        let (route, _) = query_branch(branch).await?;
+        if sessions.get(&route.source_version.dbnum).copied()
+            != Some(i64::from(route.source_version.sesno))
+        {
+            return Err(stale());
         }
-        let tube = if let Some((a, b)) = m.refno.split_once('~') {
-            let end = |s: &str| {
-                if matches!(s, "Head" | "Tail") {
-                    Some(branch)
-                } else {
-                    id(s)
-                }
+        let mut excluded = HashSet::from([branch]);
+        let mut counts = HashMap::new();
+        let mut segments = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut skipped_members = Vec::new();
+        let slots = tube_keys(branch).await?;
+        for m in &route.result.members {
+            let member = if m.refno.contains('~') {
+                None
+            } else {
+                id(&m.refno)
             };
-            let (Some(from), Some(to)) = (end(a), end(b)) else {
-                warnings.push(format!("{} 直段端点未知", m.refno));
+            if let Some(r) = member {
+                excluded.insert(r);
+            }
+            let tube = if let Some((a, b)) = m.refno.split_once('~') {
+                let end = |s: &str| {
+                    if matches!(s, "Head" | "Tail") {
+                        Some(branch)
+                    } else {
+                        id(s)
+                    }
+                };
+                let (Some(from), Some(to)) = (end(a), end(b)) else {
+                    warnings.push(format!("{} 直段端点未知", m.refno));
+                    continue;
+                };
+                let n = counts.entry((from, to)).or_insert(0u32);
+                let key = (from, to, *n);
+                *n += 1;
+                Some(key)
+            } else {
+                None
+            };
+            let (start, end) = (m.start.map(|x| x as f32), m.end.map(|x| x as f32));
+            if !start.iter().chain(end.iter()).all(|x| x.is_finite()) || start == end {
+                skipped_members.push(format!("{} 零长度或无有效坐标，已跳过", m.refno));
                 continue;
+            }
+            let key = if let Some((from, to, n)) = tube {
+                format!("{branch}:{from}~{to}:{n}")
+            } else {
+                m.refno.clone()
             };
-            let n = counts.entry((from, to)).or_insert(0u32);
-            let key = (from, to, *n);
-            *n += 1;
-            Some(key)
-        } else {
-            None
-        };
-        let (start, end) = (m.start.map(|x| x as f32), m.end.map(|x| x as f32));
-        if !start.iter().chain(end.iter()).all(|x| x.is_finite()) || start == end {
-            warnings.push(format!("{} 零长度或无有效坐标，已跳过", m.refno));
-            continue;
+            segments.push((
+                Segment {
+                    key,
+                    order: m.order,
+                    noun: m.noun.clone().unwrap_or_default(),
+                    start,
+                    end,
+                    readings: vec![],
+                    warnings: vec![],
+                    excluded: 0,
+                },
+                member,
+                tube,
+            ));
         }
-        let key = if let Some((from, to, n)) = tube {
-            format!("{branch}:{from}~{to}:{n}")
-        } else {
-            m.refno.clone()
-        };
-        segments.push((
-            Segment {
-                key,
-                order: m.order,
-                noun: m.noun.clone().unwrap_or_default(),
-                start,
-                end,
-                readings: vec![],
-                warnings: vec![],
-                excluded: 0,
-            },
-            member,
-            tube,
-        ));
-    }
-    let total = segments.len();
-    if total == 0 || input.offset >= total {
+        let total = segments.len();
+        if total == 0 || input.offset >= total {
+            return Err(ApiError::precondition("没有可计算的管段").into());
+        }
+        let rows = mesh::fetch_leaf_rows(&aios_core::SUL_DB, branch)
+            .await
+            .map_err(ApiError::from_domain)?;
+        let local = attrs.clone();
+        let vers = sessions.clone();
+        let batch = tokio::task::spawn_blocking(move || {
+            let mut out = vec![];
+            let mut by_member = HashMap::<Id, Vec<LeafRow>>::new();
+            let mut by_key = HashMap::new();
+            for row in rows {
+                if row.noun == "TUBI" {
+                    by_key.insert(row.key.clone(), row);
+                } else if let Some(member) = id(&row.refno) {
+                    by_member.entry(member).or_default().push(row);
+                }
+            }
+            for (mut segment, member, tube) in segments {
+                let records = load_segment_meshes(&by_key, &by_member, &slots, member, tube);
+                let leaves = match load(records, local.as_ref(), &vers) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        segment.warnings.push(e);
+                        vec![]
+                    }
+                };
+                let bbox = bounds(&leaves)
+                    .unwrap_or_else(|| Bounds::new(segment.start.into(), segment.start.into()));
+                out.push((segment, leaves, bbox))
+            }
+            out
+        })
+        .await
+        .map_err(task_error)?;
+        let probes: Vec<_> = batch.iter().map(|s| s.2).collect();
+        let (hits, truncated) = spatial::scan(&probes, input.radius_mm, &excluded).await?;
+        let resolver = crate::mbd::service().await?;
+        let local = attrs.clone();
+        let angle = input.angle_deg;
+        let grouped = tokio::task::spawn_blocking(move || {
+            let mut metadata = HashMap::<Id, (i64, Kind, Basis)>::new();
+            let mut sets = HashMap::new();
+            let mut groups = Vec::new();
+            for list in hits {
+                let mut group: HashMap<Id, Target> = HashMap::new();
+                let mut excluded = HashSet::new();
+                for e in list {
+                    let (spec, kind, basis) = metadata
+                        .entry(e.id)
+                        .or_insert_with(|| {
+                            let spec = local.spec_value_of(e.id);
+                            if !matches!(spec, 0 | 5 | 6) {
+                                return (spec, Kind::Unclassified, Basis::default());
+                            }
+                            let mut axis = None;
+                            let kind = classify(local.as_ref(), e.id, &e.noun, angle, || {
+                                let r = aios_database::model::service::parse_refno(
+                                    &e.id.to_string().replace('_', "/"),
+                                )
+                                .ok()?;
+                                let set = sets
+                                    .entry(r.dbno())
+                                    .or_insert_with(|| resolver.build_set(r.dbno(), None).ok())
+                                    .as_ref()?;
+                                let dir = crate::plines::section_direction(&set.element(r))?;
+                                axis = Some(dir[2].abs().clamp(0., 1.).acos().to_degrees());
+                                Some(dir)
+                            });
+                            let basis = Basis {
+                                site: local.ancestor_of_noun(e.id, "SITE").map(|(_, name)| name),
+                                zone: local.ancestor_of_noun(e.id, "ZONE").map(|(_, name)| name),
+                                source: match e.noun.as_str() {
+                                    "SCTN" | "GENSEC" => "世界轴线",
+                                    "PANE" => "属主类型",
+                                    _ => "构件类型",
+                                },
+                                axis_from_vertical_deg: axis,
+                            };
+                            (spec, kind, basis)
+                        })
+                        .clone();
+                    if !matches!(spec, 0 | 5 | 6) {
+                        excluded.insert(e.id);
+                        continue;
+                    }
+                    let t = group.entry(e.id).or_insert_with(|| Target {
+                        basis,
+                        id: e.id,
+                        noun: e.noun,
+                        spec,
+                        kind,
+                        bounds: e.bounds,
+                    });
+                    for i in 0..3 {
+                        t.bounds.mins[i] = t.bounds.mins[i].min(e.bounds.mins[i]);
+                        t.bounds.maxs[i] = t.bounds.maxs[i].max(e.bounds.maxs[i]);
+                    }
+                }
+                groups.push((group.into_values().collect::<Vec<_>>(), excluded.len()));
+            }
+            groups
+        })
+        .await
+        .map_err(task_error)?;
+        let work = batch
+            .into_iter()
+            .zip(grouped)
+            .map(|((mut segment, source, bounds), (mut targets, n))| {
+                segment.excluded = n;
+                let lower = |t: &Target| mesh::aabb_min_distance(&bounds, &t.bounds);
+                targets.sort_by(|x, y| {
+                    lower(x)
+                        .total_cmp(&lower(y))
+                        .then_with(|| x.id.0.cmp(&y.id.0))
+                });
+                Work {
+                    segment,
+                    source,
+                    targets,
+                    bounds,
+                }
+            })
+            .collect();
+        let fresh = Arc::new(Prepared {
+            work,
+            skipped: skipped_members,
+            warnings,
+            truncated,
+            sessions,
+        });
+        cache::save(&snapshot, fresh.clone());
+        fresh
+    };
+    let total = plan.work.len();
+    let from = input.offset;
+    if from >= total {
         return Err(ApiError::precondition("没有可计算的管段").into());
     }
-    let from = input.offset;
     let end = if input.phase == Phase::Preview {
         total
     } else {
         (from + BATCH).min(total)
     };
-    let rows = mesh::fetch_leaf_rows(&aios_core::SUL_DB, branch)
-        .await
-        .map_err(ApiError::from_domain)?;
-    let local = attrs.clone();
-    let vers = sessions.clone();
-    let mut batch = tokio::task::spawn_blocking(move || {
-        let mut out = vec![];
-        let mut by_member = HashMap::<Id, Vec<LeafRow>>::new();
-        let mut by_key = HashMap::new();
-        for row in rows {
-            if row.noun == "TUBI" {
-                by_key.insert(row.key.clone(), row);
-            } else if let Some(member) = id(&row.refno) {
-                by_member.entry(member).or_default().push(row);
-            }
-        }
-        for (mut segment, member, tube) in segments.into_iter().take(end).skip(from) {
-            let records = load_segment_meshes(&by_key, &by_member, &slots, member, tube);
-            let leaves = match load(records, local.as_ref(), &vers) {
-                Ok(l) => l,
-                Err(e) => {
-                    segment.warnings.push(e);
-                    vec![]
-                }
-            };
-            let bbox = bounds(&leaves)
-                .unwrap_or_else(|| Bounds::new(segment.start.into(), segment.start.into()));
-            out.push((segment, leaves, bbox))
-        }
-        out
-    })
-    .await
-    .map_err(task_error)?;
-    let probes: Vec<_> = batch.iter().map(|s| s.2).collect();
-    let (hits, truncated) = spatial::scan(&probes, input.radius_mm, &excluded).await?;
-    let mut skipped = truncated;
-    let resolver = crate::mbd::service().await?;
-    let local = attrs.clone();
-    let angle = input.angle_deg;
-    let grouped = tokio::task::spawn_blocking(move || {
-        let mut metadata = HashMap::new();
-        let mut sets = HashMap::new();
-        let mut groups = Vec::new();
-        for list in hits {
-            let mut group: HashMap<Id, Target> = HashMap::new();
-            let mut excluded = HashSet::new();
-            for e in list {
-                let (spec, kind) = *metadata.entry(e.id).or_insert_with(|| {
-                    let spec = local.spec_value_of(e.id);
-                    if !matches!(spec, 0 | 5 | 6) {
-                        return (spec, Kind::Unclassified);
+    let prepared = Instant::now();
+    let (segments, limited) = if input.phase == Phase::Preview {
+        let mut list = Vec::with_capacity(total);
+        for w in &plan.work {
+            let mut seg = w.segment.clone();
+            let mut rank = Ranked::default();
+            stats.candidate_count += w.targets.len();
+            if !w.source.is_empty() {
+                for t in &w.targets {
+                    if let Some(r) = estimated(&w.bounds, t) {
+                        rank.offer(r, input.radius_mm)
                     }
-                    let k = classify(local.as_ref(), e.id, &e.noun, angle, || {
-                        let r = aios_database::model::service::parse_refno(
-                            &e.id.to_string().replace('_', "/"),
-                        )
-                        .ok()?;
-                        let set = sets
-                            .entry(r.dbno())
-                            .or_insert_with(|| resolver.build_set(r.dbno(), None).ok())
-                            .as_ref()?;
-                        crate::plines::section_direction(&set.element(r))
-                    });
-                    (spec, k)
-                });
-                if !matches!(spec, 0 | 5 | 6) {
-                    excluded.insert(e.id);
-                    continue;
-                }
-                let t = group.entry(e.id).or_insert_with(|| Target {
-                    id: e.id,
-                    noun: e.noun,
-                    spec,
-                    kind,
-                    bounds: e.bounds,
-                });
-                for i in 0..3 {
-                    t.bounds.mins[i] = t.bounds.mins[i].min(e.bounds.mins[i]);
-                    t.bounds.maxs[i] = t.bounds.maxs[i].max(e.bounds.maxs[i]);
                 }
             }
-            groups.push((group.into_values().collect::<Vec<_>>(), excluded.len()));
+            seg.readings = rank.finish();
+            list.push(seg)
         }
-        groups
-    })
-    .await
-    .map_err(task_error)?;
-    let sessions = Arc::new(sessions);
-    let mut cache: HashMap<Id, Result<Arc<Vec<LeafMesh>>, String>> = HashMap::new();
-    for ((seg, src, a), (mut targets, excluded_count)) in batch.iter_mut().zip(grouped) {
-        seg.excluded = excluded_count;
-        if src.is_empty() {
-            continue;
-        }
-        let mut rank = Ranked::default();
-        let lower = |t: &Target| mesh::aabb_min_distance(a, &t.bounds);
-        targets.sort_by(|x, y| {
-            lower(x)
-                .total_cmp(&lower(y))
-                .then_with(|| x.id.0.cmp(&y.id.0))
-        });
-        let source = Arc::new(std::mem::take(src));
-        for t in targets {
-            if lower(&t) > rank.threshold(&t, input.radius_mm) + mesh::ERROR_BOUND_MM {
-                continue;
-            }
-            if input.phase == Phase::Preview {
-                if let Some(r) = estimated(a, &t) {
-                    rank.offer(r, input.radius_mm)
-                }
-                continue;
-            }
-            if !cache.contains_key(&t.id) {
-                if cache.len() >= LIMIT {
-                    skipped = true;
-                    seg.warnings.push("候选超限，请缩小范围".into());
-                    break;
-                }
-                let rows = match mesh::fetch_leaf_rows(&aios_core::SUL_DB, t.id).await {
-                    Ok(rows) => rows,
-                    Err(_) => {
-                        cache.insert(t.id, Err("读取目标网格记录失败".into()));
-                        seg.warnings.push(format!("{} 读取目标网格记录失败", t.id));
-                        continue;
-                    }
-                };
-                let attrs = attrs.clone();
-                let sessions = sessions.clone();
-                let loaded = tokio::task::spawn_blocking(move || {
-                    load(&rows, attrs.as_ref(), &sessions).map(Arc::new)
-                })
-                .await
-                .map_err(task_error)?;
-                cache.insert(t.id, loaded);
-            }
-            match &cache[&t.id] {
-                Err(e) => seg.warnings.push(format!("{} {e}", t.id)),
-                Ok(leaves) => {
-                    let l = leaves.clone();
-                    let s = source.clone();
-                    let radius = input.radius_mm;
-                    let (r, w) = tokio::task::spawn_blocking(move || {
-                        let mut w = vec![];
-                        exact(&s, &l, &t, radius, &mut rank, &mut w);
-                        (rank, w)
-                    })
-                    .await
-                    .map_err(task_error)?;
-                    rank = r;
-                    seg.warnings.extend(w);
-                }
-            }
-        }
-        seg.readings = rank.finish();
-    }
+        (list, false)
+    } else {
+        cache::batch(
+            plan.clone(),
+            attrs.clone(),
+            &snapshot,
+            from,
+            end,
+            input.radius_mm,
+            &mut stats,
+        )
+        .await?
+    };
+    let skipped = plan.truncated || limited;
+    let missing = segments.iter().filter(|s| !s.warnings.is_empty()).count();
+    let mut warnings = plan.warnings.clone();
+    warnings.extend_from_slice(&plan.skipped);
     if !aios_database::spatial::state::current_state().is_ready()
-        || stamp(attrs.as_ref(), branch, input.radius_mm, input.angle_deg).await? != snapshot
+        || stamp(
+            &state.identity,
+            attrs.as_ref(),
+            branch,
+            input.radius_mm,
+            input.angle_deg,
+        )
+        .await?
+            != snapshot
     {
         return Err(stale());
     }
-    let segments = batch.into_iter().map(|x| x.0).collect();
+
+    stats.retained_bytes = cache::retained_bytes();
+    let mut timing = Timing {
+        prepare: prepared.duration_since(begin).as_secs_f64() * 1000.,
+        solve: prepared.elapsed().as_secs_f64() * 1000.,
+        total: 0.,
+    };
+    timing.total = begin.elapsed().as_secs_f64() * 1000.;
     Ok(Json(Response {
+        skipped_members: plan.skipped.clone(),
+        coverage: Coverage {
+            complete: input.phase == Phase::Exact
+                && !skipped
+                && missing == 0
+                && plan.warnings.is_empty(),
+            measured_segments: if input.phase == Phase::Exact {
+                segments.len() - missing
+            } else {
+                0
+            },
+            unavailable_segments: missing,
+            clipped: skipped,
+        },
+        cache_stats: input.debug.then_some(stats),
+        timing_ms: input.debug.then_some(timing),
         unit: "mm",
         phase: input.phase,
         branch: branch.to_string(),
@@ -728,11 +874,82 @@ mod tests {
     use super::*;
     fn t(n: u32, spec: i64) -> Target {
         Target {
+            basis: Basis::default(),
             id: Id::from_two_nums(10, n),
             noun: "WALL".into(),
             kind: Kind::Wall,
             spec,
             bounds: Bounds::new([0.; 3].into(), [1.; 3].into()),
+        }
+    }
+    #[test]
+    fn formal_column_and_beam_are_disjoint_from_unresolved_candidates() {
+        for (i, axis, expected) in [
+            (1, [0., 0., 1.], Kind::Column),
+            (2, [1., 0., 0.], Kind::Beam),
+        ] {
+            let mut rank = Ranked::default();
+            for (spec, gap) in [(5, 16.), (6, 8.), (0, 0.)] {
+                let mut target = t(i * 100 + spec as u32, spec);
+                target.kind = axis_kind(Some(axis), 5.);
+                target.noun = "SCTN".into();
+                target.basis.site = Some("mixed".into());
+                rank.offer(
+                    target.reading(expected, [0.; 3], [gap, 0., 0.], gap, gap == 0., "test"),
+                    5000.,
+                );
+            }
+            let result = rank.finish();
+            assert_eq!(result.len(), 2);
+            assert_eq!(result[0].kind, expected);
+            assert_eq!(result[0].spec, 6);
+            assert!(result[0].pending_reason.is_none());
+            assert_eq!(result[0].distance_mm, 8.);
+            assert!(result[1].pending && result[1].intersects);
+            assert!(result[1].pending_reason.as_ref().unwrap().contains("SITE"));
+        }
+    }
+
+    #[test]
+    fn synthetic_routes_preserve_all_segments_and_order() {
+        use rayon::prelude::*;
+        for count in [100usize, 200, 500] {
+            let output: Vec<_> = (0..count)
+                .into_par_iter()
+                .map(|i| {
+                    let mut rank = Ranked::default();
+                    let depth = if i % 4 == 0 { 100. } else { 50. };
+                    for (j, kind) in [
+                        Kind::Wall,
+                        Kind::Column,
+                        Kind::Beam,
+                        Kind::Above,
+                        Kind::Below,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let mut target = t(10 + j as u32, if j == 1 || j == 2 { 6 } else { 5 });
+                        target.kind = kind;
+                        let d = if j == 0 && i % 19 == 0 {
+                            0.
+                        } else {
+                            (i % 11) as f32 + depth
+                        };
+                        rank.offer(
+                            target.reading(kind, [0.; 3], [0., 0., d], d, d == 0., "test"),
+                            5000.,
+                        );
+                    }
+                    (i, rank.finish())
+                })
+                .collect();
+            assert_eq!(output.len(), count);
+            for (n, (i, v)) in output.iter().enumerate() {
+                assert_eq!(*i, n);
+                assert_eq!(v.len(), 5);
+                assert_eq!(v[0].intersects, n % 19 == 0);
+            }
         }
     }
     #[test]
@@ -897,6 +1114,77 @@ mod real_branch {
         assert_eq!(leaves.len(), records.len());
         leaves
     }
+    /// 从真实世界三角面构造重复负载，不把重复样本冒充单根 AMS 分支。
+    #[test]
+    #[ignore = "需要 BRANCH_STRUCTURE_FIXTURE 和 PLANT_MESH_DIR"]
+    fn repeated_mesh_workloads() {
+        use rayon::prelude::*;
+        let data: Value = serde_json::from_slice(
+            &std::fs::read(std::env::var_os("BRANCH_STRUCTURE_FIXTURE").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let dir = std::path::PathBuf::from(std::env::var_os("PLANT_MESH_DIR").unwrap());
+        let src = decode(&data["24384/22726"], &dir);
+        let walls = decode(&data["17496/105912"], &dir);
+        let slab = decode(&data["17496/72729"], &dir);
+        let pillar = decode(&data["24381/2306"], &dir);
+        let target = |r: &str, k: Kind, spec: i64, m: &[LeafMesh]| Target {
+            basis: Basis::default(),
+            id: id(r).unwrap(),
+            kind: k,
+            spec,
+            noun: match k {
+                Kind::Wall => "WALL",
+                Kind::Column => "SCTN",
+                _ => "FLOOR",
+            }
+            .into(),
+            bounds: bounds(m).unwrap(),
+        };
+        let fixtures = [
+            (target("17496/105912", Kind::Wall, 5, &walls), &walls),
+            (target("17496/72729", Kind::Above, 5, &slab), &slab),
+            (target("24381/2306", Kind::Column, 6, &pillar), &pillar),
+        ];
+        let projection = std::sync::OnceLock::new();
+        let eval = |i: usize, cached: bool| {
+            let mut rank = Ranked::default();
+            let mut issues = vec![];
+            for (t, targets) in &fixtures {
+                solve(
+                    std::slice::from_ref(&src[i % src.len()]),
+                    targets,
+                    t,
+                    5000.,
+                    &mut rank,
+                    &mut issues,
+                    cached.then_some(&projection),
+                );
+            }
+            assert!(issues.is_empty());
+            rank.finish()
+                .into_iter()
+                .map(|r| (r.kind, r.target, r.distance_mm, r.intersects, r.from, r.to))
+                .collect::<Vec<_>>()
+        };
+        let expected = (0..src.len()).map(|i| eval(i, false)).collect::<Vec<_>>();
+        for n in [100usize, 200, 500] {
+            let start = std::time::Instant::now();
+            let got = (0..n)
+                .into_par_iter()
+                .map(|i| eval(i, true))
+                .collect::<Vec<_>>();
+            for (i, row) in got.iter().enumerate() {
+                assert_eq!(row, &expected[i % src.len()]);
+            }
+            println!(
+                "replay_segments={n} pairs={} elapsed_ms={}",
+                n * fixtures.len(),
+                start.elapsed().as_millis()
+            );
+        }
+    }
+
     #[test]
     #[ignore = "需要 AMS 样例的 BRANCH_STRUCTURE_FIXTURE 与 PLANT_MESH_DIR"]
     fn ams_segment_distances_and_profession_risks() {
@@ -912,6 +1200,7 @@ mod real_branch {
         let unknown = decode(&data["24381/1776"], &dir);
         let slab = decode(&data["17496/72729"], &dir);
         let target = |r: &str, k: Kind, spec: i64, m: &[LeafMesh]| Target {
+            basis: Basis::default(),
             id: id(r).unwrap(),
             kind: k,
             spec,

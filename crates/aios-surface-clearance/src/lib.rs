@@ -1396,11 +1396,15 @@ fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
 /// 直管按 `anc` 和 `in` 分别走索引，缺会话号的历史管身也要校验摆放。
 pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<LeafRow>> {
+    Ok(fetch_leaf_batch(db, &[refno]).await?.pop().unwrap_or_default())
+}
+
+fn leaf_sql(refno: RefU64) -> String {
     let packed = packed(refno);
     let self_key = refno.to_string();
     let tube_fields = "type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
                        world_trans_d AS wt, model_sesno";
-    let sql = format!(
+    format!(
         "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
@@ -1409,35 +1413,63 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM type::thing('inst_relate', '{self_key}');"
-    );
+    )
+}
+
+/// 使用与单构件查询完全相同的索引与去重语义，一次往返读取多个目标。
+pub async fn fetch_leaf_batch(db: &Surreal<Any>, ids: &[RefU64]) -> Result<Vec<Vec<LeafRow>>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    anyhow::ensure!(ids.len() <= 32, "单次最多读取 32 个目标");
+    let sql = ids
+        .iter()
+        .copied()
+        .map(leaf_sql)
+        .collect::<Vec<_>>()
+        .join("\n");
     let mut response = db
         .query(sql)
         .await
-        .with_context(|| format!("查询 {refno} 的模型面叶子行失败"))?;
-    let insts: Vec<serde_json::Value> = response.take(0).context("解析 inst_relate 叶子行失败")?;
-    let tubes: Vec<serde_json::Value> = response.take(1).context("解析 tubi_relate 叶子行失败")?;
-    let own_tubes: Vec<serde_json::Value> = response.take(2).context("解析自身 tubi_relate 行失败")?;
-    let own: Vec<serde_json::Value> = response.take(3).context("解析自身 inst_relate 行失败")?;
+        .context("批量读取模型叶子失败")?
+        .check()?;
+    (0..ids.len())
+        .map(|index| {
+            let start = index * 4;
+            let insts: Vec<serde_json::Value> = response
+                .take(start)
+                .context("解析 inst_relate 叶子行失败")?;
+            let tubes: Vec<serde_json::Value> = response
+                .take(start + 1)
+                .context("解析 tubi_relate 叶子行失败")?;
+            let own_tubes: Vec<serde_json::Value> = response
+                .take(start + 2)
+                .context("解析自身 tubi_relate 行失败")?;
+            let own: Vec<serde_json::Value> = response
+                .take(start + 3)
+                .context("解析自身 inst_relate 行失败")?;
 
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::new();
-    for (value, tube) in insts
-        .iter()
-        .map(|v| (v, false))
-        .chain(tubes.iter().chain(&own_tubes).map(|v| (v, true)))
-        .chain(own.iter().map(|v| (v, false)))
-    {
-        let Some(row) = row_to_leaf(value, tube) else {
-            continue;
-        };
-        if row.insts.is_empty() {
-            continue;
-        }
-        if seen.insert(leaf_identity(&row)) {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+            let mut seen = std::collections::HashSet::new();
+            let mut rows = Vec::new();
+            for (value, tube) in insts
+                .iter()
+                .map(|v| (v, false))
+                .chain(tubes.iter().chain(&own_tubes).map(|v| (v, true)))
+                .chain(own.iter().map(|v| (v, false)))
+            {
+                let Some(row) = row_to_leaf(value, tube) else {
+                    continue;
+                };
+                if row.insts.is_empty() {
+                    continue;
+                }
+                if seen.insert(leaf_identity(&row)) {
+                    rows.push(row);
+                }
+            }
+            Ok(rows)
+        })
+        .collect()
 }
 
 /// 一片叶子行的身份：有 record id 用 record id，旧数据没有时退到「refno + 首个网格键」。
@@ -2240,6 +2272,24 @@ pub fn cache_stats() -> HashMap<&'static str, u64> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn batch_preserves_input_order_including_empty_and_repeated_targets(){
+        let db=surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("ordered_batch").await.unwrap();
+        db.query(r#"
+            CREATE inst_relate:⟨24381_22⟩ SET in=pe:⟨24381_22⟩, generic="WALL",booled_id="g1",model_sesno=9;
+            CREATE inst_relate:⟨24381_23⟩ SET in=pe:⟨24381_23⟩, generic="FLOOR",booled_id="g2",model_sesno=9;
+        "#).await.unwrap().check().unwrap();
+        let ids=[23,99,22,23].map(|n|RefU64::from_two_nums(24381,n));
+        let result=fetch_leaf_batch(&db,&ids).await.unwrap();
+        assert_eq!(result.len(),4);
+        assert_eq!(result[0][0].noun,"FLOOR");
+        assert!(result[1].is_empty());
+        assert_eq!(result[2][0].noun,"WALL");
+        assert_eq!(result[0][0].key,result[3][0].key);
+        assert!(fetch_leaf_batch(&db,&[]).await.unwrap().is_empty());
+        assert!(fetch_leaf_batch(&db,&[ids[0];33]).await.is_err());
+    }
     fn leaf(refno: &str, noun: &str, mesh: TriMesh) -> LeafMesh {
         LeafMesh {
             refno: refno.to_string(),

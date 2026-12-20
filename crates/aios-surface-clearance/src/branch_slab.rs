@@ -58,26 +58,42 @@ impl Floors {
         }
     }
 }
-pub fn measure(source: &[LeafMesh], target: &[LeafMesh]) -> Floors {
-    let mut hits = Floors::default();
-    for a in source {
-        let src = leaf_horizontal_tris(a);
-        for b in target {
-            let sa = a.aabb();
-            let sb = b.aabb();
-            if (0..2).any(|i| sa.mins[i] > sb.maxs[i] || sa.maxs[i] < sb.mins[i]) {
-                continue;
-            }
-            let mut tgt = leaf_horizontal_tris(b);
-            tgt.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
-            for ta in &src {
-                for tb in tgt.iter().take_while(|t| t.min_x <= ta.max_x) {
-                    hits.consider(ta, tb);
+/// 对同一片楼板只构造一次水平投影和按 X 排序的三角形索引。
+pub struct Projection(Vec<(parry3d::bounding_volume::Aabb, Vec<Tri2dZ>)>);
+impl Projection {
+    pub fn new(leaves: &[LeafMesh]) -> Self {
+        Self(
+            leaves
+                .iter()
+                .map(|b| {
+                    let mut tris = leaf_horizontal_tris(b);
+                    tris.sort_by(|a, b| a.min_x.total_cmp(&b.min_x));
+                    (*b.aabb(), tris)
+                })
+                .collect(),
+        )
+    }
+    pub fn measure(&self, source: &[LeafMesh]) -> Floors {
+        let mut hits = Floors::default();
+        for a in source {
+            let src = leaf_horizontal_tris(a);
+            for (sb, tgt) in &self.0 {
+                let sa = a.aabb();
+                if (0..2).any(|i| sa.mins[i] > sb.maxs[i] || sa.maxs[i] < sb.mins[i]) {
+                    continue;
+                }
+                for ta in &src {
+                    for tb in &tgt[..tgt.partition_point(|t| t.min_x <= ta.max_x)] {
+                        hits.consider(ta, tb);
+                    }
                 }
             }
         }
+        hits
     }
-    hits
+}
+pub fn measure(source: &[LeafMesh], target: &[LeafMesh]) -> Floors {
+    Projection::new(target).measure(source)
 }
 #[cfg(test)]
 mod tests {
