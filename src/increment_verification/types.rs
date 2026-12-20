@@ -192,6 +192,10 @@ pub struct Element {
     pub noun: String,
     pub name: String,
     pub fields: Map<Field>,
+    /// Optional type defaults for non-implicit descriptors in catalog-free
+    /// schemas. These are never stored fields or required ATTLIST members.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tty_defaults: Map<String>,
     pub members: Vec<String>,
     pub deleted: bool,
     pub owner: Option<String>,

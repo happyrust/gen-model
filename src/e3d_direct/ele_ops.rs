@@ -761,6 +761,36 @@ mod terminal_render_guard_tests {
         );
     }
 
+    #[tokio::test]
+    async fn current_uda_wins_over_alias_in_either_order_and_a_clear_removes_the_row() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("uda_test").use_db("rows").await.unwrap();
+        db.query("CREATE UDA:⟨13292_5⟩ SET UDNA='EPower', UKEY=642952061, OLDKEY=402565470;")
+            .await.unwrap().check().unwrap();
+        let keys = UdaKeyMap::load_on(&db).await.unwrap();
+        let r = refu(100);
+        let mut attrs = [
+            (642_952_061, NamedAttrValue::StringType("1".to_owned())),
+            (402_565_470, NamedAttrValue::StringType("old".to_owned())),
+        ];
+        for _ in 0..2 {
+            let ele = element(r, &[], &attrs);
+            let row = super::ElementRows::render(&ele, &r.to_string(), DBNUM, 42, &keys);
+            let val = row.uda_row.unwrap();
+            assert_eq!(val.matches("UDA:13292_5").count(), 1);
+            assert!(val.contains(r#""StringType":"1""#));
+            assert!(!val.contains("old"));
+            attrs.reverse();
+        }
+        let legacy = element(r, &[], &attrs[1..]);
+        let new = super::ElementRows::render(&legacy, &r.to_string(), DBNUM, 42, &keys);
+        assert!(new.uda_row.unwrap().contains(r#""StringType":"old""#));
+        let cleared = element(r, &[], &[]);
+        let sql = batch_sql(&[change(PersistElementState::Add(cleared), r)], &keys);
+        assert!(sql.contains(&format!("LET $uda_ids = [ATT_UDA:{r}];")));
+        assert!(!sql.contains("INSERT IGNORE INTO ATT_UDA"));
+    }
+
     #[test]
     fn empty_uda_is_deleted_and_never_inserted() {
         let refno = refu(101);
@@ -1161,7 +1191,13 @@ fn render_uda_row_content(ele_data: &EleData, att_map: &NamedAttrMap, uda_keys: 
         let Some(definition) = uda_keys.resolve_for(element, attr.hash_val) else {
             continue;
         };
-        uda_map.map.insert(format!("UDA:{definition}"), attr.value.clone());
+        let key = format!("UDA:{definition}");
+        // A reallocated key may occur beside the original on the same element.
+        // Match UdaDefinition::stored_value regardless of physical stream order.
+        if uda_keys.is_alias(attr.hash_val) && uda_map.map.contains_key(&key) {
+            continue;
+        }
+        uda_map.map.insert(key, attr.value.clone());
         resolved += 1;
     }
     if resolved == 0 {

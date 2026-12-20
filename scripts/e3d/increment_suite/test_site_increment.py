@@ -239,6 +239,72 @@ class IncrementTests(unittest.TestCase):
             with self.assertRaises(Rejected):
                 tree(dict(data, members=[root, dict(child, **patch)]), CLONE)
 
+    def test_implied_tube_requires_a_resolved_branch_and_an_unambiguous_ordinal(self):
+        root = dict(stable_id=1, parent_stable_id=None, refno=B, resolved=True, geometries=[],
+                    name=CLONE.name, noun="SITE", translation_mm=[0]*3, aabb_world_mm=None)
+        branch = dict(root, stable_id=2, parent_stable_id=1, refno=E, noun="BRAN", name="/B1")
+        tube = dict(root, stable_id=3, parent_stable_id=2, refno=None, resolved=False,
+                    identity_source="stable_hash", ordinal=1, noun="TUBI", name="TUBE 1 of BRANCH /B1",
+                    geometries=[dict(kind="Cylinder")])
+
+        def parse(*members):
+            meta = dict(dbnum=42, root_name="="+B, member_count=len(members),
+                        geometry_count=sum(len(m["geometries"]) for m in members))
+            return tree(dict(meta=meta, members=members), CLONE)
+
+        key = "implicit-" + E.replace("/", "_") + "-1"
+        self.assertEqual(parse(root, branch, tube)[key]["parent"], E)
+        for changes in [dict(ordinal=0), dict(ordinal=True), dict(ordinal=2), dict(resolved=True),
+                        dict(identity_source="att_direct"), dict(refno="43/20"), dict(noun="BOX"),
+                        dict(name="TUBE 1 of BRANCH /B2"), dict(geometries=[])]:
+            with self.assertRaises(Rejected):
+                parse(root, branch, dict(tube, **changes))
+        with self.assertRaises(Rejected):
+            parse(root, branch, tube, dict(tube, stable_id=4))
+        with self.assertRaises(Rejected):
+            parse(root, dict(branch, noun="EQUI"), tube)
+        with self.assertRaises(Rejected):
+            parse(root, branch, tube, dict(branch, refno=X, parent_stable_id=3, stable_id=4))
+
+    def test_baked_facet_move_needs_sealed_vertices_not_just_the_envelope(self):
+        # One planar contour with an interior notch. Moving only the notch
+        # leaves the same world bounds, so a bounds-only test would miss it.
+        def frame(tag, start, body=b""):
+            return struct.pack(">6I", *tag, start+24+len(body), 1) + body
+
+        def scene_at(folder, z, notch=2, normal=1, truncate=False):
+            matrix = [.001,0,0,0,.001,0,0,0,.001]
+            box_bounds = [0,0,z,10,10,z]
+            points = [(0,0), (10,0), (10,10), (5,notch), (0,10)]
+            geo = dict(kind="FacetGroup", geo_type="Primitive", extra={}, bbox_world_mm=box_bounds,
+                       transform=dict(matrix3=matrix, translation_mm=[0]*3),
+                       detail=dict(polygons=1, contours=1, vertices=len(points)))
+            root = dict(stable_id=1, parent_stable_id=None, refno=B, resolved=True, geometries=[],
+                        name=CLONE.name, noun="SITE", translation_mm=[0]*3, aabb_world_mm=None)
+            equi = dict(root, stable_id=2, parent_stable_id=1, refno=E, noun="EQUI",
+                        translation_mm=[0,0,z], geometries=[geo], aabb_world_mm=box_bounds)
+            meta = dict(dbnum=42, root_name="="+B, member_count=2, geometry_count=1)
+            payload = struct.pack(">2I18f3I", 1, 11, *matrix, *([0]*9), 1, 1, len(points))
+            payload += b"".join(struct.pack(">6f", x, y, z, 0, 0, normal) for x,y in points)
+            body = frame(b"HEAD", 0)
+            body += frame(b"PRIM", len(body), payload[:-4] if truncate else payload)
+            body += frame(b"END:", len(body))
+            path = Path(folder) / f"{z}.rvm"
+            path.write_bytes(body)
+            return tree(dict(meta=meta, members=[root, equi]), CLONE,
+                        path, hashlib.sha256(body).hexdigest())
+
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = scene_at(folder, 0), scene_at(folder, 500)
+            self.assertEqual(verify_rvm(a, b, "move", {"ref": E})["moved_geometry"], 1)
+            with self.assertRaises(Rejected):
+                verify_rvm(dict(a), dict(b), "move", {"ref": E})
+            for changes in [dict(notch=5), dict(normal=-1), dict(truncate=True)]:
+                with self.assertRaises(Rejected):
+                    verify_rvm(a, scene_at(folder, 500, **changes), "move", {"ref": E})
+            with self.assertRaises(Rejected):
+                verify_rvm(a, b, "move", {"ref": E})
+
     def test_history_and_frozen_hashes(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

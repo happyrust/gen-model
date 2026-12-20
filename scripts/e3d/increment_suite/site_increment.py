@@ -103,7 +103,7 @@ def snapshot(design, info, site):
                                  stderr=subprocess.DEVNULL, timeout=120)
             require(run.returncode == 0 and dest.is_file(), "历史快照无法从 RVM 重建")
             require(tree(load_json(dest), site) == tree(load_json(index), site), "历史快照不匹配")
-    data = tree(load_json(index), site)
+    data = tree(load_json(index), site, path, info["sha256"])
     require(len(data) == info["objects"] and sum(len(e["geo"]) for e in data.values()) == info["geometry"],
             "导出对象数或几何数量不符")
     return data

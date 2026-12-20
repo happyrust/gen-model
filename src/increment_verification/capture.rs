@@ -196,6 +196,23 @@ fn branch_membership_only(
     Ok(previous != current)
 }
 
+// E3D 2.1 ships desvir.dat and attlib.dat without the optional noun catalog.
+// Only the intersection of physical storage and attlib semantics is usable.
+// Unknown shapes, actual explicit entries and decode failures are not defaults.
+fn tty_type_default(
+    storage: u32,
+    semantic: Option<u32>,
+    size: Option<u32>,
+) -> Option<&'static str> {
+    match (storage, semantic?, size?) {
+        (4 | 16, 5, 1) => Some("Nulref"),
+        (3, 1, 1) => Some("0"),
+        (3, 6, 1) | (10, 4, _) => Some("unset"),
+        (6, 2, n) | (7, 1 | 6, n) | (8 | 17, 5, n) if n != 1 => Some("unset"),
+        _ => None,
+    }
+}
+
 fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
     let source = verify_source(t)?;
     let pin = pinned(t, source.path(), t.end as u32);
@@ -462,6 +479,27 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                 field.origin = "explicit-stream-default".into();
             }
         }
+        let mut tty_defaults = Map::new();
+        if nouns.is_none() {
+            use e3d_io::record::descriptor::AttributeExtractionStatus::NonImplicit;
+            let parsed = obj.parsed()?;
+            for attr in &extraction.attributes {
+                let key = attr.name.to_ascii_uppercase();
+                if attr.status != NonImplicit
+                    || attr.value.is_some()
+                    || key.starts_with(':')
+                    || fields.contains_key(&key)
+                    || parsed.explicit_attributes.iter().any(|a| a.hash == attr.hash)
+                {
+                    continue;
+                }
+                if let Some(default) = tty_type_default(
+                    attr.storage_type_code, attr.semantic_type_code, attr.semantic_size,
+                ) {
+                    tty_defaults.insert(key, default.to_owned());
+                }
+            }
+        }
         let attributes = extraction
             .attributes
             .iter()
@@ -475,7 +513,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
             );
         for (hash, name) in attributes {
             let key = name.to_uppercase();
-            if !fields.contains_key(&key) {
+            if !fields.contains_key(&key) && !tty_defaults.contains_key(&key) {
                 continue;
             }
             for heading in [
@@ -501,6 +539,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
             name: obj.display_name()?.full,
             stored_name: obj.stored_name()?,
             fields,
+            tty_defaults,
             aliases,
             angles,
             members: obj.member_refnos()?.into_iter().map(id_of).collect(),
@@ -869,6 +908,22 @@ pub(super) async fn publish(db: &Db, t: &Ticket, hash: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tty_defaults_require_matching_physical_and_logical_types() {
+        for (code, semantic, size, expected) in [
+            (4, 5, 1, "Nulref"), (16, 5, 1, "Nulref"), (3, 1, 1, "0"),
+            (3, 6, 1, "unset"), (10, 4, 120, "unset"), (8, 5, 500, "unset"),
+            (17, 5, 10, "unset"), (6, 2, 100, "unset"), (7, 1, 500, "unset"),
+        ] {
+            assert_eq!(tty_type_default(code, Some(semantic), Some(size)), Some(expected));
+        }
+        assert_eq!(tty_type_default(4, Some(1), Some(1)), None);
+        assert_eq!(tty_type_default(3, Some(1), Some(12)), None);
+        assert_eq!(tty_type_default(14, Some(1), Some(1)), None);
+        assert_eq!(tty_type_default(3, None, Some(1)), None);
+        assert_eq!(tty_type_default(4, Some(5), None), None);
+    }
+
     #[test]
     fn ams_pipe_membership_keeps_original_branches_outside_new_delivery_units() -> Result<()> {
         let dir = tempfile::tempdir()?;

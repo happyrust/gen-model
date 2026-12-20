@@ -296,6 +296,43 @@ fn matches_db(v: &Value, actual: &Value, p: &Policy) -> bool {
 /// The direct reader keeps the WORD codes. Typed tables can store the same
 /// ordered array as decoded words, whereas integer arrays must stay numeric.
 fn matches_stored_field(field: &Field, actual: &Value, policy: &Policy) -> bool {
+    // ATT_UDA.v retains NamedAttrValue's externally tagged representation.
+    // Only accept the single expected variant for this physical UDA type.
+    // Scalar legacy rows and PE record links still take the ordinary path.
+    let actual = if field.origin == "uda-stored"
+        && let Some(object) = actual.as_object()
+    {
+        if object.len() != 1 {
+            return false;
+        }
+        let tag = match field.kind.as_str() {
+            "text" => "StringType",
+            "int" => "IntegerType",
+            "real" => "F32Type",
+            "bool" => "BoolType",
+            "int-array" | "raw-words" => "IntArrayType",
+            "real-array" | "vec3" => "F32VecType",
+            "ref-array" => "RefU64Array",
+            "text-array" => "StringArrayType",
+            "bool-array" => "BoolArrayType",
+            _ => return false,
+        };
+        let Some(value) = object.get(tag) else {
+            return false;
+        };
+        value
+    } else {
+        actual
+    };
+    if field.origin == "uda-stored"
+        && matches!(
+            field.kind.as_str(),
+            "text" | "text-array" | "bool" | "bool-array" | "int" | "int-array"
+        )
+    {
+        // A text UDA that resembles a reference still has literal text semantics.
+        return field.value == *actual;
+    }
     if field.kind != "word-array" {
         return matches_db(&field.value, actual, policy);
     }
@@ -731,7 +768,15 @@ pub(super) fn attributes(
                 continue;
             }
             let Some(f) = e.fields.get(&k) else {
-                report.gap(id, cat, &k, "TTY 字段未映射到解析结果");
+                if let Some(default) = e.tty_defaults.get(&k) {
+                    report.check(
+                        id, cat, &k, json!(raw), json!(default),
+                        raw.trim().eq_ignore_ascii_case(default),
+                        "TTY 与未存储属性的类型默认值不一致",
+                    );
+                } else {
+                    report.gap(id, cat, &k, "TTY 字段未映射到解析结果");
+                }
                 continue;
             };
             if f.origin == "pseudo-unevaluated" {
@@ -774,6 +819,92 @@ pub(super) fn attributes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn type_defaults_are_only_evidence_for_the_fields_design_actually_reports() {
+        let id = "24382/25";
+        let mut ev = Evidence::default();
+        ev.elements.insert(id.into(), Element {
+            noun: "BOX".into(),
+            tty_defaults: [
+                ("ORRF".into(), "Nulref".into()),
+                ("PURP".into(), "unset".into()),
+                ("REPCOU".into(), "0".into()),
+                ("UNLISTED".into(), "unset".into()),
+            ].into(),
+            aliases: [("REPCOUNT".into(), "REPCOU".into())].into(),
+            ..Default::default()
+        });
+        let mut truth = Truth::default();
+        truth.objects.insert(id.into(), tty::Object {
+            noun: "BOX".into(),
+            values: [
+                ("ORRF".into(), "Nulref".into()),
+                ("PURPOSE".into(), "unset".into()),
+                ("REPCOUNT".into(), "0".into()),
+            ].into(),
+            ..Default::default()
+        });
+        let mut report = Report::default();
+        attributes(&test_ticket(), &ev, &truth, &mut report, false);
+        assert!(report.findings.is_empty());
+        assert_eq!(report.attributes.checked, 5);
+        let values = &mut truth.objects.get_mut(id).unwrap().values;
+        values.insert("ORRF".into(), "unset".into());
+        values.insert("PURPOSE".into(), "Nulref".into());
+        values.insert("REPCOUNT".into(), "1".into());
+        values.insert("UNKNOWN".into(), "unset".into());
+        let mut report = Report::default();
+        attributes(&test_ticket(), &ev, &truth, &mut report, false);
+        assert_eq!(report.attributes.different, 3);
+        assert_eq!(report.attributes.unavailable, 1);
+        assert!(report.findings.iter().any(|f| f.gap && f.field == "UNKNOWN"));
+    }
+
+    #[test]
+    fn stored_uda_tags_are_checked_by_type_and_value() {
+        let field = |kind: &str, value: Value| Field {
+            kind: kind.to_owned(),
+            origin: "uda-stored".into(),
+            value,
+            unset: false,
+        };
+        let policy = Policy::default();
+        let text = field("text", json!("1"));
+        assert!(matches_stored_field(&text, &json!({"StringType":"1"}), &policy));
+        assert!(matches_stored_field(&text, &json!("1"), &policy));
+        for wrong in [
+            Value::Null, json!({"StringType":"2"}), json!({"IntegerType":1}),
+            json!({"StringType":1}), json!({"Unknown":"1"}),
+            json!({"StringType":"1","extra":0}),
+        ] {
+            assert!(!matches_stored_field(&text, &wrong, &policy), "{wrong:?}");
+        }
+        for (kind, tag, payload) in [
+            ("text-array", "StringArrayType", json!(["foo", "bar"])),
+            ("real-array", "F32VecType", json!([0.25, 1.5])),
+            ("vec3", "F32VecType", json!([1.0, 2.0, 3.0])),
+            ("bool-array", "BoolArrayType", json!([true, false])),
+        ] {
+            let tagged = json!({(tag):payload.clone()});
+            assert!(matches_stored_field(&field(kind, payload), &tagged, &policy));
+        }
+        assert!(!matches_stored_field(
+            &field("text", json!("24382/21")), &json!({"StringType":"24382_21"}), &policy,
+        ));
+        assert!(matches_stored_field(
+            &field("ref", json!("24382/21")), &json!("pe:24382_21"), &policy,
+        ));
+        let mut system = text.clone();
+        system.origin = "stored".into();
+        assert!(!matches_stored_field(&system, &json!({"StringType":"1"}), &policy));
+        assert!(matches_stored_field(&field("int", json!(0)), &json!({"IntegerType":0}), &policy));
+        assert!(matches_stored_field(&field("bool", json!(false)), &json!({"BoolType":false}), &policy));
+        assert!(matches_stored_field(&field("real", json!(1.2)), &json!({"F32Type":1.2001}), &policy));
+        assert!(!matches_stored_field(&field("real", json!(1.2)), &json!({"F32Type":1.9}), &policy));
+        assert!(matches_stored_field(&field("int-array", json!([3,4])), &json!({"IntArrayType":[3,4]}), &policy));
+        assert!(!matches_stored_field(&field("int-array", json!([3,4])), &json!({"IntArrayType":[4,3]}), &policy));
+    }
+
     #[test]
     fn pseudo_uda_needs_an_evaluator_and_only_template_stream_defaults_use_unset() {
         let id = "32576/65";
