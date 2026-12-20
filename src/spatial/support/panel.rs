@@ -79,9 +79,73 @@ fn centroid(points: &[[f64; 3]], normal: DVec3) -> Option<DVec3> {
         .filter(|p| p.is_finite())
 }
 
+struct PlateContact<'a> {
+    panel: Panel,
+    section: &'a parts::Section,
+    mesh: Arc<aios_surface_clearance::LeafMesh>,
+    outer_contour_only: bool,
+}
+
+impl PlateContact<'_> {
+    fn into_offset(self) -> Result<Offset, Error> {
+        let sec = self.section;
+        let near_start = geometry::point_distance(&self.mesh, sec.start);
+        let near_end = geometry::point_distance(&self.mesh, sec.end);
+        let start = near_start <= near_end;
+        let ambiguous = (near_start - near_end).abs() <= 0.001 || (near_start < 0.001 && near_end < 0.001);
+        offset_from_joint(
+            self.panel,
+            sec.joint(start),
+            if start { sec.start } else { sec.end },
+            start,
+            ambiguous,
+            self.outer_contour_only,
+        )
+    }
+}
+
+fn offset_from_joint(
+    mut panel: Panel,
+    joint: Result<Option<(DVec3, RefNo)>, Error>,
+    endpoint: DVec3,
+    start: bool,
+    ambiguous: bool,
+    outer_contour_only: bool,
+) -> Result<Offset, Error> {
+    let mut review = panel.review.take();
+    let (anchor_point, anchor_refno, anchor_kind) = match joint? {
+        Some((point, id)) => (point, wire_refno(id), "PNOD.NPOS"),
+        None => {
+            if let Some(a) = &mut review {
+                a.flag("endpoint_fallback")
+            }
+            (
+                endpoint,
+                panel.section_refno.clone(),
+                if start { "section.start" } else { "section.end" },
+            )
+        }
+    };
+    if let Some(a) = &mut review {
+        if ambiguous {
+            a.flag("ambiguous_end")
+        }
+        if outer_contour_only {
+            a.flag("outer_contour_only")
+        }
+    }
+    Ok(Offset {
+        vector: panel.panel_center - anchor_point,
+        panel,
+        review,
+        anchor_point,
+        anchor_refno,
+        anchor_kind,
+    })
+}
+
 impl Context<'_> {
-    fn matches(&mut self) -> Result<Vec<Offset>, Error> {
-        let s = self.support()?;
+    fn contacts<'a>(&mut self, s: &'a parts::Support) -> Result<Vec<PlateContact<'a>>, Error> {
         if s.sections.is_empty() {
             return Err(Error::Invalid("支架缺少有效的型钢".into()));
         }
@@ -134,42 +198,21 @@ impl Context<'_> {
                 let Some((distance, intersects)) = contact(steel, &mesh, tol)? else {
                     continue;
                 };
-                let near_start = geometry::point_distance(&mesh, sec.start);
-                let near_end = geometry::point_distance(&mesh, sec.end);
-                let start = near_start <= near_end;
                 let mut assessment = review::contact_assessment("section-panel-mesh", distance, intersects);
                 if self.incomplete.contains(&pane.refno()) || self.incomplete.contains(&sec.element.refno()) {
                     assessment.flag("geometry_incomplete");
-                }
-                let panel_review =
-                    (self.params.review && self.params.operation == Operation::Panel).then(|| assessment.clone());
-                let (anchor, reference, kind) = match sec.joint(start)? {
-                    Some((point, id)) => (point, id, "PNOD.NPOS"),
-                    None => (
-                        if start { sec.start } else { sec.end },
-                        sec.element.refno(),
-                        if start { "section.start" } else { "section.end" },
-                    ),
-                };
-                let offset = self.params.operation == Operation::Offset;
-                if kind != "PNOD.NPOS" {
-                    assessment.flag("endpoint_fallback")
-                }
-                if (near_start - near_end).abs() <= 0.001 || (near_start < 0.001 && near_end < 0.001) {
-                    assessment.flag("ambiguous_end");
-                }
-                if offset && !plate.ncyls.is_empty() {
-                    assessment.flag("outer_contour_only");
                 }
                 let contact_point = if self.params.review {
                     geometry::section_witness(&mesh, steel, sec.start, sec.end, distance, intersects)
                 } else {
                     None
                 };
-                matches.push(Offset {
-                    review: (self.params.review && offset).then_some(assessment),
+                matches.push(PlateContact {
+                    section: sec,
+                    mesh: mesh.clone(),
+                    outer_contour_only: !plate.ncyls.is_empty(),
                     panel: Panel {
-                        review: panel_review,
+                        review: self.params.review.then_some(assessment),
                         identification: self.params.review.then_some(identification),
                         contact_point,
                         panel_refno: wire_refno(pane.refno()),
@@ -180,16 +223,12 @@ impl Context<'_> {
                         intersects,
                         match_method: "section-panel-mesh",
                     },
-                    anchor_point: anchor,
-                    anchor_refno: wire_refno(reference),
-                    anchor_kind: kind,
-                    vector: center - anchor,
                 });
             }
         }
         matches.sort_by(|a, b| {
-            review::pending(&a.panel.review)
-                .cmp(&review::pending(&b.panel.review))
+            (self.params.operation == Operation::Panel && review::pending(&a.panel.review))
+                .cmp(&(self.params.operation == Operation::Panel && review::pending(&b.panel.review)))
                 .then_with(|| a.panel.contact_distance_mm.total_cmp(&b.panel.contact_distance_mm))
                 .then_with(|| a.panel.panel_refno.cmp(&b.panel.panel_refno))
                 .then_with(|| a.panel.section_refno.cmp(&b.panel.section_refno))
@@ -201,9 +240,10 @@ impl Context<'_> {
 /// 返回与型钢接触的外部埋板，同一块板只保留最近的接触。
 pub fn get_supp_panel(set: &Arc<DbSet>, params: &Params) -> ResultSet<Panel> {
     let mut ctx = Context::new(set, params)?;
+    let support = ctx.support()?;
     let mut seen = HashSet::new();
     let results = ctx
-        .matches()?
+        .contacts(&support)?
         .into_iter()
         .map(|v| v.panel)
         .filter(|v| seen.insert(v.panel_refno.clone()))
@@ -213,7 +253,12 @@ pub fn get_supp_panel(set: &Arc<DbSet>, params: &Params) -> ResultSet<Panel> {
 /// 逐对返回板中心减去安装节点的世界系有向偏移。
 pub fn get_position_with_panel(set: &Arc<DbSet>, params: &Params) -> ResultSet<Offset> {
     let mut ctx = Context::new(set, params)?;
-    let results = ctx.matches()?;
+    let support = ctx.support()?;
+    let results = ctx
+        .contacts(&support)?
+        .into_iter()
+        .map(PlateContact::into_offset)
+        .collect::<Result<Vec<_>, _>>()?;
     ctx.finish(results)
 }
 
@@ -225,5 +270,47 @@ mod tests {
         let p = [[0., 0., 9.], [0., 1., 9.], [0., 2., 9.], [4., 2., 9.], [4., 0., 9.]];
         assert_eq!(centroid(&p, DVec3::NEG_Z), Some(DVec3::new(2., 1., 9.)));
         assert!(centroid(&p[..3], DVec3::Z).is_none());
+    }
+
+    fn contact_panel() -> Panel {
+        Panel {
+            review: Some(review::contact_assessment("section-panel-mesh", 0., true)),
+            identification: Some("civil_frame"),
+            contact_point: Some(DVec3::ZERO),
+            panel_refno: "17496_120666".into(),
+            name: None,
+            panel_center: DVec3::new(7., 4., 3.),
+            section_refno: "24383_89908".into(),
+            contact_distance_mm: 0.,
+            intersects: true,
+            match_method: "section-panel-mesh",
+        }
+    }
+
+    #[test]
+    fn contact_does_not_require_a_joint_but_missing_and_broken_joints_differ() {
+        let panel = contact_panel();
+        assert!(!review::pending(&panel.review));
+        let offset = offset_from_joint(panel, Ok(None), DVec3::new(1., 5., 2.), false, true, true).unwrap();
+        assert_eq!(offset.vector, DVec3::new(6., -1., 1.));
+        assert_eq!(offset.anchor_kind, "section.end");
+        assert_eq!(offset.anchor_refno, offset.panel.section_refno);
+        let reasons = &offset.review.as_ref().unwrap().reason_codes;
+        for why in ["endpoint_fallback", "ambiguous_end", "outer_contour_only"] {
+            assert!(reasons.contains(why));
+        }
+        let json = serde_json::to_string(&offset).unwrap();
+        assert_eq!(json.matches("confidence").count(), 1);
+        assert!(matches!(
+            offset_from_joint(
+                contact_panel(),
+                Err(Error::Invalid("节点不可读".into())),
+                DVec3::ZERO,
+                true,
+                false,
+                false
+            ),
+            Err(Error::Invalid(_))
+        ));
     }
 }
