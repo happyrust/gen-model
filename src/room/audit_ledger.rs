@@ -11,6 +11,7 @@
 
 mod aggregate;
 mod evidence;
+mod strict_json;
 mod replay;
 pub mod runs;
 use runs::{Run, Ticket};

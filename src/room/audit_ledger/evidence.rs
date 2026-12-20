@@ -874,7 +874,7 @@ pub(super) fn check(summary: Value, mut reader: impl BufRead) -> Result<Checked>
     while reader.read_until(b'\n', &mut line)? > 0 {
         ensure!(line.last() == Some(&b'\n'), "证据截断");
         digest.update(&line);
-        v.accept(&serde_json::from_slice(&line)?)
+        v.accept(&strict_json::parse(&line)?)
             .with_context(|| format!("第 {} 条证据不符", v.counts.findings_rows + 1))?;
         line.clear();
     }

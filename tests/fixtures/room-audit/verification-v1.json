@@ -1,0 +1,192 @@
+{
+  "version": 1,
+  "summary": {
+    "status": "completed",
+    "roots": 2,
+    "scanned_roots": 2,
+    "processed": 2,
+    "run_id": "1",
+    "dbnum": 1,
+    "mode": "manual",
+    "generation": "g",
+    "verdict": "review_required",
+    "empty_roots": 0,
+    "shared_elements": 1,
+    "distinct_elements": 1,
+    "failed_roots": 0,
+    "changed_primary": 1,
+    "provisional_changes": 0,
+    "issues": 0,
+    "unchecked": 0,
+    "predicate_version": "room-predicate-exact-mesh-v2.2",
+    "oracle_version": "winding-union-column-v7",
+    "watermark": {
+      "applied_sesno": 1,
+      "model_sesno": 1,
+      "state_revision": 2,
+      "model_room_generation": "g"
+    },
+    "schema_version": 4,
+    "confidence": "complete",
+    "root_coverage": 1.0,
+    "observed_failures": 0,
+    "reason_counts": {},
+    "evidence_counts": {
+      "manifest": 1,
+      "instance_sources": 1,
+      "room_union": 2,
+      "shadow_primary": 1,
+      "root_inventory": 2,
+      "root_replay": 2,
+      "source_replay": 1
+    },
+    "union_counts": {
+      "agree": 2
+    },
+    "v2_verdict": "passed",
+    "findings_rows": 10,
+    "findings_sha256": "809357626a9f46267a8a6a528398f9d97f5d1818d83e9fece09238b1f543aae0"
+  },
+  "findings": "{\"kind\":\"manifest\",\"status\":\"info\",\"run_id\":\"1\",\"dbnum\":1,\"roots\":2,\"mode\":\"manual\",\"schema_version\":4,\"generation\":\"g\",\"watermark\":{\"applied_sesno\":1,\"model_sesno\":1,\"state_revision\":2,\"model_room_generation\":\"g\"},\"predicate_version\":\"room-predicate-exact-mesh-v2.2\",\"oracle_version\":\"winding-union-column-v7\"}\n{\"kind\":\"instance_sources\",\"element\":\"1_3\",\"root\":\"1/1\",\"source_roots\":[\"1/1\",\"1/2\"],\"records\":2,\"instances\":1,\"status\":\"info\",\"bounds_conflict\":false}\n{\"kind\":\"room_union\",\"room\":\"2_2\",\"element\":\"1_3\",\"root\":\"1/1\",\"status\":\"agree\",\"v2_member\":true,\"contact\":null,\"v3_fraction\":0.75,\"interval\":[0.75,0.75]}\n{\"kind\":\"room_union\",\"room\":\"2_3\",\"element\":\"1_3\",\"root\":\"1/1\",\"status\":\"agree\",\"v2_member\":true,\"contact\":null,\"v3_fraction\":0.25,\"interval\":[0.25,0.25]}\n{\"kind\":\"shadow_primary\",\"element\":\"1_3\",\"root\":\"1/1\",\"status\":\"review\",\"candidates\":2,\"provisional\":false,\"changed\":true,\"v2_primary\":\"2_3\",\"v3_primary\":\"2_2\",\"ranked\":[[\"2_2\",0.75,7,1.5,\"A\"],[\"2_3\",0.25,5,2.5,\"B\"]],\"candidate_rooms\":[\"2_2\",\"2_3\"],\"v2_ranked\":[{\"room\":\"2_3\",\"panel\":\"2_11\",\"number\":\"B\",\"fraction\":0.8,\"corners\":2,\"distance\":1.0},{\"room\":\"2_2\",\"panel\":\"2_12\",\"number\":\"A\",\"fraction\":0.4,\"corners\":2,\"distance\":1.0}]}\n{\"kind\":\"root_inventory\",\"status\":\"info\",\"root\":\"1/1\",\"elements\":{\"1_3\":1},\"excluded_panels\":0,\"evaluated\":{\"1_3\":1},\"failed_elements\":[],\"stored_checked\":true}\n{\"kind\":\"root_inventory\",\"status\":\"info\",\"root\":\"1/2\",\"elements\":{\"1_3\":1},\"excluded_panels\":0,\"evaluated\":{},\"failed_elements\":[],\"stored_checked\":true}\n{\"kind\":\"root_replay\",\"status\":\"info\",\"root\":\"1/1\",\"zone\":\"1/9\",\"session\":1,\"nodes\":2,\"empty\":false,\"line_only\":0,\"elements\":{\"1_3\":1}}\n{\"kind\":\"root_replay\",\"status\":\"info\",\"root\":\"1/2\",\"zone\":\"1/9\",\"session\":1,\"nodes\":2,\"empty\":false,\"line_only\":0,\"elements\":{\"1_3\":1}}\n{\"kind\":\"source_replay\",\"status\":\"info\",\"session\":1,\"zones\":1,\"nodes\":4,\"instances\":1,\"elements\":1,\"roots\":2,\"catalogue_gaps\":0,\"without_instances\":0}\n",
+  "cases": [
+    {
+      "name": "v2_passed_with_business_review",
+      "expect": "passed",
+      "view": "V2 归属验收通过"
+    },
+    {
+      "name": "summary_without_details",
+      "expect": "reject",
+      "summary_changes": {
+        "findings_rows": 0,
+        "findings_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "findings": "",
+      "view": ""
+    },
+    {
+      "name": "duplicate_summary_key",
+      "expect": "reject",
+      "summary_edits": [
+        [
+          "\"roots\":2",
+          "\"roots\":0,\"roots\":2"
+        ]
+      ],
+      "view": ""
+    },
+    {
+      "name": "nested_duplicate_watermark",
+      "expect": "reject",
+      "summary_edits": [
+        [
+          "\"state_revision\":2",
+          "\"state_revision\":1,\"state_revision\":2"
+        ]
+      ],
+      "view": ""
+    },
+    {
+      "name": "duplicate_detail_key",
+      "expect": "reject",
+      "summary_changes": {
+        "findings_sha256": "177389abe46a60dbf13431ff7c41da79eabaae85b000e0bfc64a5c2063fd5653"
+      },
+      "replace_rows": {
+        "1": "{\"kind\":\"instance_sources\",\"element\":\"1_3\",\"root\":\"1/1\",\"source_roots\":[\"1/1\",\"1/2\"],\"records\":2,\"instances\":0,\"instances\":1,\"status\":\"info\",\"bounds_conflict\":false}\n"
+      },
+      "view": ""
+    },
+    {
+      "name": "duplicate_nested_candidate_key",
+      "expect": "reject",
+      "summary_changes": {
+        "findings_sha256": "51009e78b943dfe14107018646e7dedee7f51c4f190f6a522ae09011039dd6f4"
+      },
+      "replace_rows": {
+        "4": "{\"kind\":\"shadow_primary\",\"element\":\"1_3\",\"root\":\"1/1\",\"status\":\"review\",\"candidates\":2,\"provisional\":false,\"changed\":true,\"v2_primary\":\"2_3\",\"v3_primary\":\"2_2\",\"ranked\":[[\"2_2\",0.75,7,1.5,\"A\"],[\"2_3\",0.25,5,2.5,\"B\"]],\"candidate_rooms\":[\"2_2\",\"2_3\"],\"v2_ranked\":[{\"room\":\"2_3\",\"panel\":\"2_11\",\"number\":\"B\",\"fraction\":0,\"fraction\":0.8,\"corners\":2,\"distance\":1.0},{\"room\":\"2_2\",\"panel\":\"2_12\",\"number\":\"A\",\"fraction\":0.4,\"corners\":2,\"distance\":1.0}]}\n"
+      },
+      "view": ""
+    },
+    {
+      "name": "lost_candidate",
+      "expect": "reject",
+      "summary_changes": {
+        "findings_sha256": "c834cb21aa73da0f9ee579d43c680858b8014cb244d4a9cfd3ce4c1c0f65c0a7"
+      },
+      "replace_rows": {
+        "4": "{\"kind\":\"shadow_primary\",\"element\":\"1_3\",\"root\":\"1/1\",\"status\":\"review\",\"candidates\":2,\"provisional\":false,\"changed\":true,\"v2_primary\":\"2_3\",\"v3_primary\":\"2_2\",\"ranked\":[[\"2_2\",0.75,7,1.5,\"A\"],[\"2_3\",0.25,5,2.5,\"B\"]],\"candidate_rooms\":[\"2_2\"],\"v2_ranked\":[{\"room\":\"2_3\",\"panel\":\"2_11\",\"number\":\"B\",\"fraction\":0.8,\"corners\":2,\"distance\":1.0},{\"room\":\"2_2\",\"panel\":\"2_12\",\"number\":\"A\",\"fraction\":0.4,\"corners\":2,\"distance\":1.0}]}\n"
+      },
+      "view": ""
+    },
+    {
+      "name": "wrong_model_watermark",
+      "expect": "reject",
+      "summary_changes": {
+        "watermark": {
+          "applied_sesno": 1,
+          "model_sesno": 2,
+          "state_revision": 2,
+          "model_room_generation": "g"
+        }
+      },
+      "view": ""
+    },
+    {
+      "name": "changed_room_generation",
+      "expect": "reject",
+      "summary_changes": {
+        "generation": "g2"
+      },
+      "view": ""
+    },
+    {
+      "name": "v2_above_watermark",
+      "expect": "incomplete",
+      "summary_changes": {
+        "watermark": {
+          "applied_sesno": 2,
+          "model_sesno": 1,
+          "state_revision": 2,
+          "model_room_generation": "g"
+        },
+        "v2_verdict": "incomplete",
+        "findings_sha256": "5f4e38fdb285accda2f78a9857faae13b21298c63a1a7bc8f80ba059925ff24f"
+      },
+      "replace_rows": {
+        "0": "{\"kind\":\"manifest\",\"status\":\"info\",\"run_id\":\"1\",\"dbnum\":1,\"roots\":2,\"mode\":\"manual\",\"schema_version\":4,\"generation\":\"g\",\"watermark\":{\"applied_sesno\":2,\"model_sesno\":1,\"state_revision\":2,\"model_room_generation\":\"g\"},\"predicate_version\":\"room-predicate-exact-mesh-v2.2\",\"oracle_version\":\"winding-union-column-v7\"}\n"
+      },
+      "view": "V2 归属验收未完成"
+    },
+    {
+      "name": "different_generation",
+      "expect": "incomplete",
+      "summary_changes": {
+        "watermark": {
+          "applied_sesno": 1,
+          "model_sesno": 1,
+          "state_revision": 2,
+          "model_room_generation": "g2"
+        },
+        "v2_verdict": "incomplete",
+        "findings_sha256": "484ad00643154149d3b880bd552d7b370b615835b32694f6701855722228a926"
+      },
+      "replace_rows": {
+        "0": "{\"kind\":\"manifest\",\"status\":\"info\",\"run_id\":\"1\",\"dbnum\":1,\"roots\":2,\"mode\":\"manual\",\"schema_version\":4,\"generation\":\"g\",\"watermark\":{\"applied_sesno\":1,\"model_sesno\":1,\"state_revision\":2,\"model_room_generation\":\"g2\"},\"predicate_version\":\"room-predicate-exact-mesh-v2.2\",\"oracle_version\":\"winding-union-column-v7\"}\n"
+      },
+      "view": "V2 归属验收未完成"
+    },
+    {
+      "name": "legacy_v6",
+      "expect": "legacy",
+      "summary_changes": {
+        "oracle_version": "winding-union-column-v6",
+        "findings_sha256": "6ae29a7f0f091f7ef5b97c2544365588cd72f46cae4de364a468dced6a12f351"
+      },
+      "replace_rows": {
+        "0": "{\"kind\":\"manifest\",\"status\":\"info\",\"run_id\":\"1\",\"dbnum\":1,\"roots\":2,\"mode\":\"manual\",\"schema_version\":4,\"generation\":\"g\",\"watermark\":{\"applied_sesno\":1,\"model_sesno\":1,\"state_revision\":2,\"model_room_generation\":\"g\"},\"predicate_version\":\"room-predicate-exact-mesh-v2.2\",\"oracle_version\":\"winding-union-column-v6\"}\n"
+      },
+      "view": ""
+    }
+  ]
+}

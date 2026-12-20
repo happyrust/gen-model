@@ -272,7 +272,7 @@ pub fn detail(id: &str) -> anyhow::Result<Value> {
     if let Some(r) = lock().active.values().find(|r| r.ticket.run_id == id) {
         return Ok(r.summary());
     }
-    let mut v: Value = serde_json::from_slice(&std::fs::read(dir(id)?.join("summary.json"))?)?;
+    let mut v: Value = strict_json::parse(&std::fs::read(dir(id)?.join("summary.json"))?)?;
     anyhow::ensure!(v["run_id"] == id, "摘要编号不符");
     if v["schema_version"] != evidence::SCHEMA_VERSION
         || v["oracle_version"] != evidence::ORACLE_VERSION
@@ -328,7 +328,7 @@ pub fn findings(id: &str, offset: usize, limit: usize) -> anyhow::Result<Value> 
         .skip(offset)
         .take(limit + 1)
     {
-        rows.push(serde_json::from_str::<Value>(&line?)?);
+        rows.push(strict_json::parse(line?.as_bytes())?);
     }
     let more = rows.len() > limit;
     rows.truncate(limit);
@@ -408,7 +408,7 @@ fn repair_state(id: &str) -> anyhow::Result<Value> {
     if !file.exists() {
         return Ok(Value::Null);
     }
-    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+    Ok(strict_json::parse(&std::fs::read(file)?)?)
 }
 
 pub fn diff(id: &str) -> anyhow::Result<Value> {
@@ -548,6 +548,70 @@ mod tests {
         let tail = findings(&id, 501, 500).unwrap();
         assert_eq!(tail["items"][2]["element"], 502);
         assert_eq!(tail["has_more"], false);
+    }
+
+    #[test]
+    fn replay_shared_audit_contract_through_detail_and_history() {
+        let cases = strict_json::parse(include_bytes!(
+            "../../../tests/fixtures/room-audit/verification-v1.json"
+        ))
+        .unwrap();
+        assert_eq!(cases["version"], 1);
+        let id = cases["summary"]["run_id"].as_str().unwrap();
+        let path = dir(id).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        for case in cases["cases"].as_array().unwrap() {
+            let name = case["name"].as_str().unwrap();
+            let mut summary = cases["summary"].clone();
+            if let Some(patch) = case["summary_changes"].as_object() {
+                summary.as_object_mut().unwrap().extend(patch.clone());
+            }
+            let mut text = summary.to_string();
+            for edit in case["summary_edits"].as_array().into_iter().flatten() {
+                let from = edit[0].as_str().unwrap();
+                assert!(text.contains(from), "{name}");
+                text = text.replacen(from, edit[1].as_str().unwrap(), 1);
+            }
+            let mut rows: Vec<_> = case["findings"]
+                .as_str()
+                .or(cases["findings"].as_str())
+                .unwrap()
+                .split_inclusive('\n')
+                .collect();
+            if let Some(change) = case["replace_rows"].as_object() {
+                for (i, row) in change {
+                    rows[i.parse::<usize>().unwrap()] = row.as_str().unwrap();
+                }
+            }
+            std::fs::write(path.join("summary.json"), text).unwrap();
+            std::fs::write(path.join("findings.jsonl"), rows.concat()).unwrap();
+            let read = detail(id);
+            match case["expect"].as_str().unwrap() {
+                "reject" => {
+                    assert!(read.is_err(), "{name} {read:?}");
+                    assert_eq!(history().unwrap()[0]["status"], "corrupt", "{name}");
+                    assert!(repair_plan(id).is_err(), "{name}");
+                    if name.starts_with("duplicate_") && case.get("replace_rows").is_some() {
+                        assert!(findings(id, 0, 500).is_err(), "{name}");
+                    }
+                }
+                "legacy" => {
+                    let view = read.unwrap();
+                    assert_eq!(view["legacy_read_only"], true);
+                    assert!(view.get("v2_verdict").is_none());
+                    assert!(checked(id, view).is_err());
+                }
+                verdict => {
+                    let checked =
+                        checked(id, read.unwrap()).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+                    assert_eq!(checked.summary["v2_verdict"], verdict, "{name}");
+                    assert_eq!(checked.summary["verdict"], "review_required");
+                    let mut derived = checked.summary.clone();
+                    evidence::set_verdict(&mut derived);
+                    assert_eq!(derived["v2_verdict"], verdict);
+                }
+            }
+        }
     }
 
     #[test]
