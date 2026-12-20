@@ -355,6 +355,30 @@ pub(crate) struct DbnumPreflight {
     wipe_reason: Option<String>,
 }
 
+impl DbnumPreflight {
+    /// A reconciliation scan taken while initialization was rebuilding the
+    /// watermark can arrive after that initialization has committed. Only a
+    /// verified data and model baseline can satisfy such a late scan.
+    pub(crate) async fn already_covered_on(&self, env: TaskEnv<'_>) -> anyhow::Result<bool> {
+        let applied = self.verdict.applied_sesno();
+        if self.wipe_reason.is_some()
+            || self.recovery_floor.is_some()
+            || applied <= 0
+            || applied != self.obs.file_latest_sesno
+            || self.verdict.prior.as_ref().is_none_or(|row| row.model_sesno != applied)
+        {
+            return Ok(false);
+        }
+        let has_data = dbnum_has_any_pe_row_on(env.db, self.obs.dbnum).await?;
+        Ok(!needs_initial_load(
+            applied,
+            self.obs.file_latest_sesno,
+            has_data,
+            self.verdict.confirmed_empty_baseline_sesno(),
+        ))
+    }
+}
+
 /// 单库冻结批次执行输入请求。
 pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) env: TaskEnv<'a>,
@@ -369,6 +393,7 @@ pub(crate) struct DbnumExecRequest<'a> {
 
 /// 单库冻结批次执行结果汇总。
 pub(crate) struct DbnumExecOutcome {
+    pub(crate) advanced_from: Option<i32>,
     /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
     pub(crate) already_applied: bool,
     pub(crate) batch: Option<DataBatchResult>,
@@ -1202,6 +1227,8 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                rebuild_request: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1236,6 +1263,8 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                rebuild_request: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1298,6 +1327,10 @@ impl<'a> ManualUpdateService<'a> {
 
         // durable 侧房间就绪承诺逐行贴上（ADR-073 D14）：库上那一格、此刻常驻这一代、以及
         // 「`e3d.room.lookup` 的第 2 层此刻成不成立」。最后那一句走 `query_service` 那一处判据，
+        let requests = super::model_rebuild::views().await.unwrap_or_else(|error| {
+            report.warnings.push(format!("读取模型重建请求失败: {error:#}"));
+            Default::default()
+        });
         let resident_room_generation = crate::query_service::resident_room_generation();
         for row in &mut report.dbnums {
             if !row.db_type.eq_ignore_ascii_case("DESI") {
@@ -1307,8 +1340,11 @@ impl<'a> ManualUpdateService<'a> {
                 .get(&row.dbnum)
                 .cloned()
                 .unwrap_or_default();
+            row.rebuild_request = requests.get(&row.dbnum).cloned();
+            row.room_pending_reason = crate::room::pending::reason(row.dbnum);
             row.room_alignment = Some(RoomAlignmentColumns {
-                current: crate::query_service::library_room_alignment_is_current(
+                current: !crate::room::pending::pending(row.dbnum)
+                    && crate::query_service::library_room_alignment_is_current(
                     generation.as_deref(),
                 ),
                 generation,
@@ -2810,6 +2846,9 @@ impl<'a> ManualUpdateService<'a> {
         let (data, models): (Vec<_>, Vec<_>) = batches.into_iter()
             .partition(|found| found.intent != BatchIntent::ModelOnly);
         for found in models {
+            if super::increment_host::rebuild::covers_startup(&self.increment, &found) {
+                continue;
+            }
             self.increment.enqueue(&found, false);
             if crate::options::model_incremental() {
                 self.increment.mark_startup_room(found.dbnum);
@@ -2983,6 +3022,7 @@ impl<'a> ManualUpdateService<'a> {
                       initialization: Option<
             crate::runtime_exec::dbnum_initialize::InitializationOutcome,
         >| DbnumExecOutcome {
+            advanced_from: None,
             already_applied: false,
             batch,
             unit_tasks,
@@ -3188,14 +3228,14 @@ impl<'a> ManualUpdateService<'a> {
         // execution stay out of the range and wait for the next run).
         Self::stage(dbnum, "resolve_window", "解析固定会话窗口");
         let plan = match SesnoRangeResolver::new()
-            .resolve(
+            .resolve_window(
                 &cand.path,
-                project,
                 dbnum,
                 cand.file_latest_sesno,
                 false,
                 &cand.db_type,
                 session_budget,
+                cand.frozen.as_ref(),
             )
             .await
         {
@@ -3300,7 +3340,15 @@ impl<'a> ManualUpdateService<'a> {
         ) {
             Ok(collected) => collected,
             Err(e) => {
-                batch.message = Some(format!("读取增量数据失败: {e}"));
+                batch.message = Some(format!("读取增量数据失败: {e:#}"));
+                if e.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>()
+                    == Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Advanced)
+                {
+                    return DbnumExecOutcome {
+                        advanced_from: Some(applied),
+                        ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                    };
+                }
                 emit(
                     progress,
                     ManualUpdateEvent::DataBatchFinished {
@@ -3370,6 +3418,12 @@ impl<'a> ManualUpdateService<'a> {
         if let Some(err) = incr.errors.first() {
             batch.status = BatchStatus::Failed;
             batch.message = Some(err.error.clone());
+            if incr.source_advanced {
+                return DbnumExecOutcome {
+                    advanced_from: Some(applied),
+                    ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                };
+            }
         } else {
             batch.status = BatchStatus::Applied;
             // A crash replay may deliberately apply the older durable attempt

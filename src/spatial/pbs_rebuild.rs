@@ -454,6 +454,11 @@ pub(crate) async fn run_at_startup(db_option: &DbOption) {
 
 /// `Err(())` = 停在某一段，原因已经记进回执。
 async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption) -> Result<(), ()> {
+    let visibility = crate::room::pending::global_visibility();
+    if !visibility.current() {
+        run.note_failed(PbsStage::Clear, "房间归属待核对，保留已有 PBS 树".to_string());
+        return Err(());
+    }
     match clear_pbs_tables_on(db, run.receipt()).await {
         Ok(cleared) => run.note_cleared(cleared),
         Err(error) => {
@@ -466,6 +471,7 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
     run_stage(db, run, PbsStage::MajorCode, set_pdms_major_code(&aios_mgr)).await?;
     run_stage(db, run, PbsStage::FixedNode, set_pbs_fixed_node(&mut handles)).await?;
     let (rooms, room_notes) = run_stage(db, run, PbsStage::RoomNode, async {
+        anyhow::ensure!(visibility.current(), "room_reference_pending");
         let list = room_list_on(db).await?;
         let built = set_pbs_room_node_from(list.rooms, &mut handles).await?;
         Ok((built, list.notes))
@@ -478,9 +484,11 @@ async fn run_stages(db: &Surreal<Any>, run: &mut PbsRun<'_>, db_option: DbOption
     run_stage(db, run, PbsStage::ElementNode, async {
         // 构件段按 `fn::room_code(构件)[0]` 拼「房间码 + 专业」找父节点，得和房间段同一口径（hd 版）；
         // 后起的 rs-server 会按目录序重灌磁盘脚本、把它换成 hh 版，开跑前用后端内置的再盖回来。
+        anyhow::ensure!(visibility.current(), "room_reference_pending");
         replay_hd_room_code_on(db).await?;
         let built = set_pbs_node(&mut handles).await;
         futures::future::join_all(handles.drain(..)).await;
+        anyhow::ensure!(visibility.current(), "room_reference_pending");
         built
     })
     .await?;

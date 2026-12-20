@@ -1276,8 +1276,12 @@ pub fn assert_step(service: &mut Service, case: &Case, step: &Step, what: &str) 
             let refused_id = refused.get("task_id").and_then(Value::as_str).unwrap_or("");
             let follow_up_id = follow_up.get("task_id").and_then(Value::as_str).unwrap_or("");
             let refused_state = refused.get("state").and_then(Value::as_str).unwrap_or("");
-            if refused_state != "failed" {
-                problems.push(format!("被追上的窗 {refused_id}（右端 {}）state={refused_state}，期望 failed", step.to));
+            if refused_state != "yielded"
+                || refused["result"]["yield_reason"] != "source_advanced"
+                || refused["result"]["frozen_sesno"] != step.to
+                || refused["result"]["successor_sesno"] != race.next
+            {
+                problems.push(format!("被追上的窗 {refused_id}（右端 {}）state={refused_state}，期望安全交接到 {}", step.to, race.next));
             }
             let refused_text = refused.to_string();
             if !refused_text.contains(race.message_contains.as_str()) {

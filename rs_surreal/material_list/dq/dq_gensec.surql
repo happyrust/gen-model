@@ -3,6 +3,7 @@
 
 remove function fn::dq_gensec;
 define function fn::dq_gensec($pes:array<record>){    
+    fn::require_room_reference();
     return select
         fn::pe_to_refno(id) as id, // 参考号
         string::slice((fn::find_ancestor_type(id,'SITE')?:[])[0].name?:'',1,1) as num, // 机组号

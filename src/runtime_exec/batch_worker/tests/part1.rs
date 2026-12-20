@@ -430,7 +430,7 @@ fn only_a_task_that_speaks_for_the_whole_library_stamps_the_durable_room_generat
         "整库重算的结论带着重算那台计算器的代号"
     );
     let model_only = source.split_once("async fn execute_model_only_body(").expect("ModelOnly 执行体").1;
-    let refresh = model_only.find("refresh_room_reference_before_task(job.dbnum)").expect("开工前对齐");
+    let refresh = model_only.find("refresh_reference_at(job.dbnum,").expect("开工前对齐");
     let recorded = model_only.find("let room_generation_at_start =").expect("对齐之后记一次代号");
     assert!(refresh < recorded && recorded < model_only.find("run_unit_worklist(").unwrap(), "开工代号在对齐之后、生成之前记下");
     assert!(source.contains("result.room_generation_at_start.as_deref()"), "收尾从回执里取开工代号来比");
@@ -972,7 +972,9 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     };
     let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
     let recovery_intent = at("effective_job.verify_write_state(prior_marker.as_ref())");
+    let checkpoint = at("aios_increment::write_state::begin_window_on(");
     let mark = at("aios_increment::write_state::mark_writing_on(");
+    assert!(recovery_intent < checkpoint && checkpoint < mark);
     let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
@@ -1012,6 +1014,15 @@ fn the_write_marker_window_never_overstates_the_start_sesno() {
         (WriteIntent::ApplyWindow, 41),
         "闭区间左端 = 水位 + 1，所以 S = 左端 − 1"
     );
+    let mut covered = job(BatchIntent::ApplyWindow, 1, None);
+    covered.db_type = "DESI".into();
+    assert!(plain_data_window(&covered));
+    covered.model_start_sesno = Some(0);
+    assert!(!plain_data_window(&covered));
+    covered.model_start_sesno = Some(725);
+    assert!(!plain_data_window(&covered));
+    assert!(!plain_data_window(&job(BatchIntent::Reinitialize, 1, None)));
+    assert!(!plain_data_window(&job(BatchIntent::ModelOnly, 1, None)));
     assert_eq!(write_marker_window(&job(BatchIntent::ApplyWindow, 1, None)), (WriteIntent::ApplyWindow, 0), "空库的第一窗退回 0");
     assert_eq!(write_marker_window(&job(BatchIntent::ApplyWindow, 0, None)), (WriteIntent::ApplyWindow, 0), "左端 0 不许算出负数");
     assert_eq!(
@@ -1391,10 +1402,11 @@ fn run_one_batch_books_data_failures_through_the_booking_verdict() {
     let body = pin_slice(&source, "async fn run_one_batch(", "pub(crate) use crate::e3d_direct::primitives::{ExplicitFlag");
     assert!(
         body.contains("let retriable = retriable_root_failures(&result.units);")
-            && body.contains("let booking = data_failure_booking(job.intent, state, batch_status, retriable);"),
+            && body.contains("let booking = if state == TaskState::Yielded")
+            && body.contains("data_failure_booking(job.intent, state, batch_status, retriable)"),
         "连败账的去向必须由 data_failure_booking 判，可重试的根数取自本任务的单元清单: {body}"
     );
-    let verdict = pin_slice(&body, "let booking = data_failure_booking(", "match booking {");
+    let verdict = pin_slice(&body, "let booking = if state == TaskState::Yielded", "match booking {");
     assert!(
         verdict.contains("booking == DataFailureBooking::Untouched")
             && verdict.contains("job.intent == BatchIntent::ModelOnly && job.requests_full_model()")

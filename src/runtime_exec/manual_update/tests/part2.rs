@@ -1630,6 +1630,22 @@ async fn ams_frozen_source_swap_before_wipe_preserves_business_rows_and_marker()
     assert_eq!(FrozenSource::capture(&path).unwrap().target_sesno(), 731);
     // 真实快照还改写了旧会话页的 end 和 claim。旧令牌应拒绝这次变化。
     let error = captured.verified_session_chain().unwrap_err();
+    assert_eq!(error.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+        Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Advanced));
+    assert_eq!(captured.verified_successor().unwrap().target_sesno(), 731);
+    let valid = std::fs::read(&path).unwrap();
+    let page_bytes = u32::from_be_bytes(valid[0x34..0x38].try_into().unwrap()) as usize * 4;
+    // Even a legitimate append cannot authorize arbitrary edits to the old page.
+    for offset in [page_bytes - 1, 0x14, 0x24] {
+        let mut altered = valid.clone();
+        altered[captured.latest_ses_pgno() as usize * page_bytes + offset] ^= 1;
+        std::fs::write(&path, altered).unwrap();
+        for err in [captured.verified_successor().unwrap_err(), captured.verified_session_chain().unwrap_err()] {
+            assert_eq!(err.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+                Some(&aios_e3d_record::frozen_source::FrozenSourceFault::AnchorChanged), "{offset}: {err:#}");
+        }
+    }
+    std::fs::write(&path, valid).unwrap();
     assert!(format!("{error:#}").contains("anchor"), "{error:#}");
     // 另从终稿切出 727，不打旧页补丁，再追加至 731，验证真正的同代追加。
     let final_db = dir.path().join("final");
@@ -1678,9 +1694,33 @@ async fn ams_frozen_source_swap_before_wipe_preserves_business_rows_and_marker()
             env, "AMS", &cand, Some(aios_increment::ReinitCause::Manual),
         ).await.unwrap();
         let saved = dir.path().join("original");
-        for different_db in [false, true] {
-            std::fs::rename(&path, &saved).unwrap();
-            std::fs::copy(if different_db { &other } else { &saved }, &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let token: serde_json::Value = serde_json::from_str(
+            &cand.frozen.as_ref().unwrap().commit_token_json().unwrap(),
+        ).unwrap();
+        let page_bytes = u32::from_be_bytes(bytes[0x34..0x38].try_into().unwrap()) as usize * 4;
+        for fault in ["replaced", "different_db", "truncated", "session_page", "index_root"] {
+            match fault {
+                "replaced" | "different_db" => {
+                    std::fs::rename(&path, &saved).unwrap();
+                    std::fs::copy(if fault == "different_db" { &other } else { &saved }, &path).unwrap();
+                }
+                "truncated" => {
+                    std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+                        .set_len(cand.file_size - 1).unwrap();
+                }
+                page => {
+                    // Flip an unused byte in the actual frozen AMS page without changing the file id.
+                    let address = &token["anchor"][page];
+                    let offset = (address["page"].as_u64().unwrap() as usize + 1) * page_bytes - 1;
+                    let mut tampered = bytes.clone();
+                    tampered[offset] ^= 1;
+                    std::fs::write(&path, tampered).unwrap();
+                    let err = cand.frozen.as_ref().unwrap().verified_session_chain().unwrap_err();
+                    assert_eq!(err.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>(),
+                        Some(&aios_e3d_record::frozen_source::FrozenSourceFault::AnchorChanged), "{page}: {err:#}");
+                }
+            }
             let err = ManualUpdateService::begin_reinitialization(env, &cand, &checked)
                 .await.expect_err("必须在开工前拒绝换代");
             assert!(format!("{err:#}").contains("清库前冻结身份复核失败"), "{err:#}");
@@ -1693,8 +1733,13 @@ async fn ams_frozen_source_swap_before_wipe_preserves_business_rows_and_marker()
             for (i, expected) in [725,8000,8000,725,725].into_iter().enumerate() {
                 assert_eq!(rows.take::<Option<i32>>(i).unwrap(), Some(expected));
             }
-            std::fs::remove_file(&path).unwrap();
-            std::fs::rename(&saved, &path).unwrap();
+            eprintln!("[AMS 身份保护] {status} {fault} 标记、树、PE、模型及水位不变");
+            if saved.exists() {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::rename(&saved, &path).unwrap();
+            } else {
+                std::fs::write(&path, &bytes).unwrap();
+            }
         }
     }
 }

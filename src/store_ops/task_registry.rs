@@ -536,6 +536,22 @@ impl TaskRegistry {
         self.insert_entry(entry);
     }
 
+    /// Explicit ownership transfer, including successors already queued before this task.
+    pub fn link_handoff(&self, from: &str, to: &str) {
+        let mut tasks = self.entries();
+        if from == to || !tasks.contains_key(to) {
+            return;
+        }
+        if let Some(row) = tasks.get_mut(from) {
+            row.superseded_by = Some(to.to_owned());
+        }
+        if let Some(next) = tasks.get_mut(to)
+            && !next.supersedes.iter().any(|id| id == from)
+        {
+            next.supersedes.push(from.to_owned());
+        }
+    }
+
     /// 把刚排进来 / 刚扩窗的数据批次行与它重新覆盖的失败批次连起来（计划 2026-10-24 W2）。
     pub fn link_supersession(&self, successor_task_id: &str) -> Vec<String> {
         let mut inner = self.entries();

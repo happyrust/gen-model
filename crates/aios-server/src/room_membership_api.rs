@@ -694,6 +694,18 @@ pub async fn element_rooms(
         settled_reason: Some(ROOM_SYSTEM_NOT_READY.to_string()),
         memberships: Vec::new(),
     };
+    let visibility = tree.dbnum_of(refno.refno())
+        .map(aios_database::room::pending::visibility)
+        .unwrap_or_else(aios_database::room::pending::global_visibility);
+    let unsettled = |mut reply: ElementRoomsReply| {
+        reply.memberships.clear();
+        reply.settled = Some(false);
+        reply.settled_reason = Some("room_reference_pending".to_string());
+        reply
+    };
+    if !visibility.current() {
+        return Ok(unsettled(reply));
+    }
     let Some(model) = model else {
         return Ok(reply);
     };
@@ -706,6 +718,9 @@ pub async fn element_rooms(
         (edges, settled)
     };
     let names = room_names(tree, &edges).await?;
+    if !visibility.current() {
+        return Ok(unsettled(reply));
+    }
     reply.memberships = edges
         .into_iter()
         .map(|edge| membership_of(refno.refno(), edge, &names))

@@ -107,9 +107,16 @@ pub fn enqueue(
             queued.held = false;
         }
         // 模型请求的零轮次不能改写数据阶段，旧轮次余量不能覆盖新的登记。
-        if epoch_id > queued.epoch_id
-            || (epoch_id == queued.epoch_id
-                && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly))
+        // A duplicate scan of the data already in flight must not attach
+        // its epoch to the deferred model half. New data still joins normally.
+        let covered_data = intent == BatchIntent::ApplyWindow
+            && queued.intent == BatchIntent::ModelOnly
+            && applied_sesno.max(running_end.unwrap_or(applied_sesno))
+                >= queued.end_sesno.max(file_latest_sesno);
+        if !covered_data
+            && (epoch_id > queued.epoch_id
+                || (epoch_id == queued.epoch_id
+                    && (epoch_id != 0 || queued.intent == BatchIntent::ModelOnly)))
         {
             queued.phase = phase;
             queued.epoch_id = epoch_id;

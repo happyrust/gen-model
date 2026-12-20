@@ -1,6 +1,7 @@
 -- 阀门列表
 remove function fn::nt_valv;
 define function fn::nt_valv($refnos: array<record>) {
+    fn::require_room_reference();
     return select
         fn::pe_to_refno(refno) as id,
         fn::default_name(id) as name, // 阀门位号

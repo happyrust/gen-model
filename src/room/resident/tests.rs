@@ -891,7 +891,7 @@ fn the_task_start_refresh_precedes_every_calculator_freeze_and_stays_cheap() {
     ] {
         let body = function_body(worker, start);
         let refresh = body
-            .find("refresh_room_reference_before_task(job.dbnum)")
+            .find("refresh_reference_at(job.dbnum,")
             .unwrap_or_else(|| panic!("{label}的模型半边开工前必须对齐常驻房间模型: {body}"));
         let side_actions = body
             .find("run_model_side_actions(env, mgr, &side_actions)")
@@ -1067,6 +1067,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         for call in [
             "refresh_before_task()",
             "refresh_room_reference_before_task(",
+            "refresh_reference_at(",
         ] {
             for (at, _) in production.match_indices(call) {
                 let line_start = production[..at].rfind('\n').map_or(0, |i| i + 1);
@@ -1092,6 +1093,7 @@ fn the_task_start_refresh_is_never_called_under_the_spatial_serial_lock() {
         sites,
         [
             "room/edge_recompute.rs::refresh_room_reference_before_task",
+            "room/pending.rs::refresh",
             "runtime_exec/batch_worker.rs::execute_frozen_batch_body",
             "runtime_exec/batch_worker.rs::execute_model_only_body",
             "runtime_exec/dbnum_initialize.rs::model_half_inner",
@@ -1150,7 +1152,7 @@ fn a_failed_rebuild_backs_off_under_the_same_composite_and_rearms_when_the_files
         retry_in_ms: 50_000,
     };
     let line = deferred.log_line().expect("退避要在任务日志里说一句");
-    assert!(line.contains("连续失败 2 次") && line.contains("50000ms") && line.contains("blocked"), "{line}");
+    assert!(line.contains("连续失败 2 次") && line.contains("50000ms") && line.contains("房间归属待核对") && !line.contains("继续算"), "{line}");
 }
 
 #[test]
@@ -1985,6 +1987,94 @@ fn panel_generate_progress_opens_its_own_phase_only_when_there_is_something_to_g
     assert_eq!(frame.phase, "edge-recompute");
     assert_eq!((frame.dbnums_done, frame.dbnums_total), (1, 2));
     assert_eq!((frame.panels_done, frame.panels_total), (1, 4));
+}
+
+#[tokio::test]
+async fn panel_writes_limit_concurrency_and_keep_generation_order() {
+    use std::cell::Cell;
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let produce = async move {
+        for id in 0..11 {
+            tx.send(id).await.unwrap();
+        }
+        anyhow::Ok(())
+    };
+    let active = Cell::new(0);
+    let peak = Cell::new(0);
+    let release = tokio::sync::Notify::new();
+    let run = collect_panel_writes(produce, rx, |id| {
+        if id == 6 {
+            return Ok(None);
+        }
+        let (active, peak, release) = (&active, &peak, &release);
+        Ok(Some(async move {
+            active.set(active.get() + 1);
+            peak.set(peak.get().max(active.get()));
+            if id == 3 {
+                release.notify_one();
+            } else if id == 0 {
+                release.notified().await;
+            }
+            tokio::task::yield_now().await;
+            active.set(active.get() - 1);
+            anyhow::Ok(vec![id])
+        }))
+    });
+    let rows = tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap();
+    assert_eq!(rows, [0, 1, 2, 3, 4, 5, 7, 8, 9, 10]);
+    assert_eq!(peak.get(), 4);
+    assert_eq!(active.get(), 0);
+}
+
+#[tokio::test]
+async fn panel_writes_drain_before_returning_the_original_error() {
+    use std::cell::Cell;
+    for (failure, count, expected) in [
+        ("write", 8, 4),
+        ("tail", 3, 3),
+        ("validation", 5, 4),
+        ("producer", 4, 4),
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let (prepared, ready) = tokio::sync::oneshot::channel();
+        let mut prepared = Some(prepared);
+        let produce = async move {
+            for id in 0..count {
+                tx.send(id).await.unwrap();
+            }
+            if failure == "producer" {
+                ready.await.unwrap();
+                anyhow::bail!("producer");
+            }
+            anyhow::Ok(())
+        };
+        let completed = Cell::new(0);
+        let run = collect_panel_writes(produce, rx, |id| {
+            if failure == "validation" && id == 4 {
+                anyhow::bail!("validation");
+            }
+            if failure == "producer" && id == 3 {
+                prepared.take().unwrap().send(()).unwrap();
+            }
+            let completed = &completed;
+            Ok(Some(async move {
+                if id > 0 {
+                    tokio::task::yield_now().await;
+                }
+                completed.set(completed.get() + 1);
+                if id == 0 && matches!(failure, "write" | "tail") {
+                    anyhow::bail!("{failure}");
+                }
+                if id == 2 {
+                    anyhow::bail!("later failure");
+                }
+                anyhow::Ok(vec![id])
+            }))
+        });
+        let err = tokio::time::timeout(Duration::from_secs(5), run).await.unwrap().unwrap_err();
+        assert_eq!(err.to_string(), failure);
+        assert_eq!(completed.get(), expected, "{failure}");
+    }
 }
 
 #[test]

@@ -397,7 +397,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
 - 房间加载期间返回 `409 room_init_loading` 和 `Retry-After: 2`，调用方可等待后限时重试。入口和合并后的扫描启动前都会检查，后者可能已计入扫描轮数。该响应不代表受理。`room_init_blocked` 和 `room_init_degraded` 不应自动重试。
 - 每个服务实例按 `dbnums` 去重排序后的集合、监听范围、调试范围及 `allow_degraded_rooms` 合并请求。省略 `dbnums` 与显式空数组分开处理。项目、MDB 和命名空间在合并前校验。
 - 每个范围最多同时有一轮扫描和一轮待复扫。扫描已开始时到达的请求等待下一轮，以覆盖请求前的保存。同轮客户端收到相同回执，不能把多份回执里的 `enqueued` 数量相加。断开连接不取消已受理的工作。
-- 同一范围首次请求立即启动。重复请求按上次启动时间合并，扫描间隔为 400 毫秒，目录和生成器后台核对分别为 750 毫秒。后来请求不延后截止时间。若上一轮已超过间隔，待处理的下一轮可立即启动。没有请求时不补跑，读透刷新不加间隔。每组最多记住 8 个已空闲范围的下次启动时间，淘汰后可立即启动。不会沿用上次扫描的结果。
+- 同一范围首次请求立即启动。重复请求按上次启动时间合并，扫描的最小启动间隔为 400 毫秒。目录和生成器核对分别串行合并，扫描完成后不再增加等待间隔。后来请求不延后截止时间。若上一轮已超过间隔，待处理的下一轮可立即启动。没有请求时不补跑，读透刷新不加间隔。每组最多记住 8 个已空闲范围的下次启动时间，淘汰后可立即启动。不会沿用上次扫描的结果。
 - 最多同时处理 8 个不同范围。满载时同范围仍可合并，新范围收到 `503 update_scans_busy` 和 `Retry-After: 2`。扫描异常中断也返回该错误，重试前可查队列及任务号。
 - `202` 表示已受理。摄入模式的目录核对与生成器核对、读透模式的模型和缓存刷新分别合并并在后台执行。`GET /health` 与 `GET /queue` 的 `update_work` 均给出 `scans`、`catalogue`、`generator` 和 `read_through` 四组计数。`active_scopes` 为占用的范围数，`pending_rounds` 为待启动轮数，`oldest_ms` 为最长活动轮年龄。`started`、`completed`、`merged`、`rejected`、`failed` 为进程内累计值，`failed` 统计异常退出。业务核对结果另见 `catalogue_reconcile` 和 `generator_reconcile`。
 - 普通人工更新分组读取文件，按页核对已选库。候选唯一、文件身份与大小和修改时间一致、正的文件水位与显式应用水位相等，且有实际数据或同水位的空基线凭据时，未运行的库可跳过重复观察写入。此时不刷新 `scanned_at`、`updated_at` 或 `state_revision`。核验出错、资料不全或检测到变化时仍逐库裁决。重新解析和节点触发沿用各自的完整流程。
@@ -804,7 +804,11 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 | `result.model_roots_planned`、`result.model_roots_succeeded` | 冻结后本任务的计划根数和生成成功根数。合法空工作单可为 0，水位拒盖时即使生成数齐全也不算完成。 |
 | `result.model_successor_task_id` | `handed_off` 时的承接任务。可沿此字段查询截窗余量、冻结吸收或源替代后的执行结果。 |
 
-模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。队列仅进程内有效，重启后需重新调用本端点。
+模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。持久库在返回 202 前登记人工请求，响应增加 `persistent=true`、`rebuild_request_id`、`target_sesno`，重启恢复时还可带 `recovered_from_task_id`。内存模型路径返回 `persistent=false`，请求只在本进程执行。
+
+重启后按 `rebuild_request_id` 在 `GET /api/v1/dbnums` 的 `rebuild_request` 中查询。每库保留最近一次请求，`task_id` 表示当前承接者。状态有 `pending`（含等待许可和退避）、`completed`（整库成功并提交模型水位）、`review`（文件身份或版本异常需核对）、`failed`（执行重试已达上限）。同源新增会话时先补数据，后按新目标整库生成。替换、回退或无法证明来源时不自动以新文件履行旧请求。模型水位相等不能代替一次人工重算。请求视图的 requested_at_ms 记录首次受理时间，probe_failures 统计连续源核对失败，attempts 统计当前目标的生成失败。只有生成失败消耗 model_whole_library_retry_limit，0 表示不限。处于 review 的请求再次提交时仍会核对原始源身份。
+
+数据窗口在业务写入前被同源新保存取代时，`state=yielded`、`result.yield_reason=source_advanced`。`frozen_sesno` 与 `successor_sesno` 分别标记两次目标，`superseded_by` 指向承接任务，后者的 `supersedes` 包含原任务。只有成功交接才报告让位。来源文件被同库、同类型的新文件替换且已排好重初始化时，使用 `yield_reason=source_replaced`，`replacement_task_id` 与 `superseded_by` 指向同一后继。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
 **不写 `storage_version:current`**，也不触发任何架构升级。
@@ -1441,7 +1445,8 @@ plant-ui 的单根调用零影响。
   「重算模型（整库）」「清理模型（整库）」据 `initialized` 判灰，所以那一格**必须**在。
   2026-11-11 起还带 `excluded` / `excluded_reason` / `excluded_detail`（与全量形态同一个谓词、同一套代号，
   见下「两种形态的一致性」）；`not_in_project` 恒为 `false`（这一份只列有文件的库）。
-  不补的是 `blocked` / `anomaly` / `write_state` / `room_alignment` / `cached_pe_rows`
+  持久库两种视图均可带 `rebuild_request` 和 `room_pending_reason`。房间待核对时轻量视图也返回 `room_alignment.current=false`。
+  通常不补 `blocked` / `anomaly` / `write_state` / `room_alignment` / `cached_pe_rows`
   ——它们要扫源文件、拿登记身份对现场文件才答得出来，缺席时客户端按 `false` / 不画处理。
   要全量就带上身份三件套（本项目全量实测约 50 s；监听名单收窄到 5 个库的现场 2026-11-11 实测约 5 s）。
   引导形状的行集是模型树骨架钉的 MDB 元素库（`direct_tree` `element_databases`）——SYST/COMM 等 meta 库不是 MDB
@@ -3130,6 +3135,10 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   新数据更新、或房间作业（整库重算、快照落盘）占着空间串行锁 3 秒内等不到（点查不陪长作业排队，答 `false`
   让调用方重试）；`null`：判不了——构件不在任何生成单元里、生成凭证或欠账读不到。后代分属几个生成根时（PIPE 下的几条
   BRAN）每一根都算完才是 `true`，有一根没算完就是 `false`、否则有一根判不了就是 `null`，`settled_reason` 点名是哪一根。
+  房间参照待核对时，`settled=false`、`settled_reason=room_reference_pending`，`memberships=[]`。共享参照未核对前所有库停止提供旧归属，参照恢复后仍待补算的库继续隐藏旧值。跨库计数不可用，空间筛选不会将待核对的构件归为未分配。
+  几何已经完成的任务带 `result.geometry_completed=true`、`room_pending=true`、`room_pending_reason` 和 `partial` 状态。后台补算进度见 `/health.room_build.pending`，以当前查询为准，历史回执保留当时的状态。
+
+房间待核对期间，PBS 树读取及重建返回 503 和 room_reference_pending，材料表取数函数同样拒绝返回旧房间号。启动时若仍有待补库，本次材料表生成会跳过，待补算完成后需重新触发材料表生成。已部署的材料脚本需同步更新公共函数和各专业脚本。
   `settled_reason` 只在 `settled` 不是 `true` 时出现。调用方只有在 `settled = true` 时才能把空列表说成「不在任何房间」。
   `settled = true` 时 `memberships` 不早于判定所依据的那次生成：服务端先判 `settled` 再读边（spec 045 FR-013），生成恰好落在
   一次请求中途时，答复只会偏保守（`false`，或生成后的边），不会是生成前的边配 `true`。

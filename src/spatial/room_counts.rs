@@ -287,7 +287,12 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
     // 欠账的库与房间状态里「欠账 N 个库」是同一批；评估不出来是 `None`，不当成没有欠账。
     // 欠账评估与读归属关系互不依赖，并行跑；欠账那一读自带 2 秒封顶，不占 `COUNT_BUDGET`。
     let owed = crate::room::recompute::owed_dbnums_in_scope();
+    let visibility = crate::room::pending::global_visibility();
+    let pending = || CountOutcome::Unknown("房间归属待核对".to_owned());
     let count = async {
+        if !visibility.current() {
+            return pending();
+        }
         if crate::options::data_face().is_read_through() {
             return CountOutcome::Unknown(REASON_READ_THROUGH.to_string());
         }
@@ -321,6 +326,7 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
             COUNT_BUDGET.as_secs()
         ))
     });
+    let outcome = if visibility.current() { outcome } else { pending() };
     let owed_dbnums = owed
         .map(|mut dbnums| {
             dbnums.sort_unstable();

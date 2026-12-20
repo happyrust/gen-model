@@ -173,7 +173,7 @@ pub fn render_task_end_tail(
     generator_fingerprint: &str,
     source_token: Option<&str>,
 ) -> String {
-    render_tail_with_outbox(end, generator_fingerprint, source_token, false)
+    render_tail_with_outbox(end, generator_fingerprint, source_token, false, None)
 }
 
 /// The payload is bound, never interpolated into the tail or its error message.
@@ -195,6 +195,7 @@ fn render_tail_with_outbox(
     generator_fingerprint: &str,
     source_token: Option<&str>,
     outbox: bool,
+    revision: Option<&str>,
 ) -> String {
     let data = end
         .data
@@ -243,8 +244,24 @@ fn render_tail_with_outbox(
     } else {
         String::new()
     };
+    // The same transaction owns the marker, verification ticket, request
+    // acknowledgement and watermark. Never acknowledge a marker-only fallback.
+    let acknowledge = if let Some(rev) = revision.filter(|_| {
+        end.model_stamps() && end.model_base_sesno == Some(0)
+    }) {
+        let n = end.dbnum;
+        let target = end.target_sesno;
+        format!(
+            "UPDATE model_rebuild_request:{n} SET status='completed', completed_sesno={target}, completed_at=time::now()
+             WHERE status='pending' AND revision='{}' AND generator='{}'
+             AND target_sesno <= {target} AND (dbnum_watermark:{n}.applied_sesno ?? 0) >= {target} RETURN NONE;\n",
+            escape_surql_str(rev), escape_surql_str(generator_fingerprint)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "BEGIN TRANSACTION;\n{data}{finished}\n{enqueue}{}\nCOMMIT TRANSACTION;",
+        "BEGIN TRANSACTION;\n{data}{finished}\n{enqueue}{acknowledge}{}\nCOMMIT TRANSACTION;",
         render_watermark_update(end, generator_fingerprint)
     )
 }
@@ -256,16 +273,7 @@ pub async fn commit_task_end_on(
     max_tail_bytes: usize,
     source_token: Option<&str>,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let touched_model_sesno = commit_task_end_via(
-        end,
-        generator_fingerprint,
-        max_tail_bytes,
-        source_token,
-        false,
-        |sql| async move { db.query(sql).await },
-    )
-    .await?;
-    Ok(receipt_for(end, touched_model_sesno))
+    commit_with_effects_on(db, end, generator_fingerprint, max_tail_bytes, source_token, None, None).await
 }
 
 pub async fn commit_with_verification_on(
@@ -276,19 +284,32 @@ pub async fn commit_with_verification_on(
     source_token: Option<&str>,
     outbox: &VerificationOutbox,
 ) -> anyhow::Result<TaskEndReceipt> {
-    anyhow::ensure!(
-        end.dbnum == outbox.dbnum,
-        "verification outbox database mismatch"
-    );
+    commit_with_effects_on(db, end, generator_fingerprint, max_tail_bytes, source_token, Some(outbox), None).await
+}
+
+pub async fn commit_with_effects_on(
+    db: &Surreal<Any>,
+    end: &TaskEnd,
+    generator_fingerprint: &str,
+    max_tail_bytes: usize,
+    source_token: Option<&str>,
+    outbox: Option<&VerificationOutbox>,
+    revision: Option<&str>,
+) -> anyhow::Result<TaskEndReceipt> {
+    if let Some(job) = outbox {
+        anyhow::ensure!(end.dbnum == job.dbnum, "verification outbox database mismatch");
+    }
     let touched = commit_task_end_via(
-        end,
-        generator_fingerprint,
-        max_tail_bytes,
-        source_token,
-        true,
-        |sql| async move { db.query(sql).bind(("verify", outbox.clone())).await },
-    )
-    .await?;
+        end, generator_fingerprint, max_tail_bytes, source_token,
+        outbox.is_some(), revision,
+        |sql| async move {
+            let query = db.query(sql);
+            match outbox {
+                Some(job) => query.bind(("verify", job.clone())).await,
+                None => query.await,
+            }
+        },
+    ).await?;
     Ok(receipt_for(end, touched))
 }
 
@@ -310,6 +331,7 @@ async fn commit_task_end_via<F, Fut>(
     max_tail_bytes: usize,
     source_token: Option<&str>,
     enqueue_verification: bool,
+    revision: Option<&str>,
     mut run: F,
 ) -> anyhow::Result<Option<i32>>
 where
@@ -321,6 +343,7 @@ where
         generator_fingerprint,
         source_token,
         enqueue_verification,
+        revision,
     );
     anyhow::ensure!(
         sql.len() <= max_tail_bytes,
@@ -403,6 +426,57 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("task_end").use_db("tail").await.unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn verification_and_rebuild_ack_require_a_committed_current_revision() {
+        let db = database().await;
+        let mut end = end();
+        end.model_base_sesno = Some(0);
+        db.query("CREATE dbnum_watermark:8000 SET applied_sesno=26, model_sesno=25;
+                  CREATE model_rebuild_request:8000 SET status='pending', revision='r2', target_sesno=26, generator=$generator;")
+            .bind(("generator", TEST_GENERATOR)).await.unwrap().check().unwrap();
+        let mut job = VerificationOutbox {
+            job_key: "job1".into(), site: "site".into(), task_id: "task".into(),
+            dbnum: 8000, start_sesno: 0, end_sesno: 26, revision: 1,
+            payload: "evidence".into(),
+        };
+        async fn status(db: &Surreal<Any>) -> String {
+            db.query("SELECT VALUE status FROM ONLY model_rebuild_request:8000;")
+                .await.unwrap().check().unwrap().take::<Option<String>>(0).unwrap().unwrap()
+        }
+        async fn tickets(db: &Surreal<Any>) -> Vec<String> {
+            db.query("SELECT VALUE payload FROM rvm_increment_job;")
+                .await.unwrap().check().unwrap().take(0).unwrap()
+        }
+        mark_writing_on(&db, 8000, 25, 26, WriteIntent::ApplyWindow).await.unwrap();
+        // A failed watermark write must roll back both earlier effects.
+        db.query("DEFINE FIELD state_revision ON dbnum_watermark TYPE int ASSERT $value < 1;")
+            .await.unwrap().check().unwrap();
+        assert!(commit_with_effects_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, Some(&job), Some("r2")).await.is_err());
+        assert_eq!(status(&db).await, "pending");
+        assert!(tickets(&db).await.is_empty());
+        db.query("REMOVE FIELD state_revision ON dbnum_watermark;")
+            .await.unwrap().check().unwrap();
+        let mut fallback = end.clone();
+        fallback.model = None;
+        commit_with_effects_on(&db, &fallback, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, None, Some("r2")).await.unwrap();
+        assert_eq!(status(&db).await, "pending");
+        assert!(tickets(&db).await.is_empty());
+        mark_writing_on(&db, 8000, 25, 26, WriteIntent::ApplyWindow).await.unwrap();
+        commit_with_effects_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, None, Some("r1")).await.unwrap();
+        assert_eq!(status(&db).await, "pending");
+        for _ in 0..2 {
+            let receipt = commit_with_effects_on(&db, &end, TEST_GENERATOR,
+                TEST_MAX_BYTES, None, Some(&job), Some("r2")).await.unwrap();
+            assert_eq!(receipt.model_sesno, Some(26));
+            assert_eq!(status(&db).await, "completed");
+            job.payload = "duplicate".into();
+        }
+        assert_eq!(tickets(&db).await, ["evidence"]);
     }
 
     #[tokio::test]
@@ -992,6 +1066,7 @@ mod tests {
             TEST_MAX_BYTES,
             None,
             false,
+            None,
             |sql| {
                 let attempt = attempts.fetch_add(1, SeqCst);
                 let db = db.clone();
@@ -1045,6 +1120,7 @@ mod tests {
             TEST_MAX_BYTES,
             None,
             false,
+            None,
             |_sql| {
                 attempts.fetch_add(1, SeqCst);
                 async {
@@ -1061,15 +1137,15 @@ mod tests {
 
         let source = include_str!("task_end.rs").replace("\r\n", "\n");
         let production = source
-            .split_once("pub async fn commit_task_end_on(")
-            .expect("commit_task_end_on")
+            .split_once("pub async fn commit_with_effects_on(")
+            .expect("commit_with_effects_on")
             .1
             .split_once("\n}\n")
-            .expect("commit_task_end_on end")
+            .expect("commit_with_effects_on end")
             .0;
         assert!(
             production.contains("commit_task_end_via(")
-                && production.contains("|sql| async move { db.query(sql).await }"),
+                && production.contains("let query = db.query(sql);") && production.contains("None => query.await"),
             "{production}"
         );
         let via = source

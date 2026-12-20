@@ -71,6 +71,8 @@ fn model_receipt_fixture() -> DataBatchTaskResult {
         model_verdict: Some("in_sync".into()),
         model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
         remainder_task_id: None,
+        source_handoff: None,
+        keep_marker: false,
         model_phase: ModelPhase::Skipped,
         model_execution: ModelExecution::default(),
         room_recompute: None,

@@ -21,6 +21,7 @@ pub(crate) struct ActiveDataTaskContext {
     start_sesno: i32,
     end_sesno: Arc<AtomicI64>,
     frozen_source_token: Arc<std::sync::Mutex<Option<String>>>,
+    pub(crate) rebuild_request: Arc<std::sync::OnceLock<(String,i32)>>,
 }
 
 impl ActiveDataTaskContext {
@@ -37,8 +38,18 @@ impl ActiveDataTaskContext {
             start_sesno,
             end_sesno: Arc::new(AtomicI64::new(end_sesno as i64)),
             frozen_source_token: Arc::new(std::sync::Mutex::new(frozen_source_token)),
+            rebuild_request: Default::default(),
         }
     }
+}
+
+pub(crate) fn rebuild_revision(end:&aios_increment::task_end::TaskEnd)->Option<String> {
+    ACTIVE_DATA_TASK.try_with(|ctx|{
+        let (revision,target)=ctx.rebuild_request.get()?;
+        (ctx.dbnum==end.dbnum && end.model_stamps() && end.model_base_sesno==Some(0)
+            && end.target_sesno>=*target && end.target_sesno==ctx.end_sesno.load(Ordering::Relaxed) as i32)
+            .then(||revision.clone())
+    }).ok().flatten()
 }
 
 pub(crate) fn update_active_frozen_source_token(token: Option<String>) {

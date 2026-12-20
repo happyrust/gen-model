@@ -2,6 +2,7 @@
 
 remove function fn::dq_bran;
 DEFINE FUNCTION fn::dq_bran($pes: array<record>) {
+    fn::require_room_reference();
     RETURN SELECT
         fn::pe_to_refno(refno) as id,
         fn::get_unit_number(id) AS num, // 机组号

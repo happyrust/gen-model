@@ -1,6 +1,7 @@
 //TRNS
 remove function fn::fggd_TRNS;
 DEFINE FUNCTION fn::fggd_TRNS($pes: array<record>) {
+    fn::require_room_reference();
     return select
     fn::pe_to_refno(id) as id, // 参考号
     'TRNS' as desc,

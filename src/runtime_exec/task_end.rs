@@ -36,29 +36,21 @@ pub(crate) async fn commit_batch_end_on(
     let token = active_source_token(end);
     let generator = crate::model::generator_identity::generator_fingerprint();
     let limit = crate::options::data_tx_limits().max_bytes;
-    let receipt = match verification {
-        Some(job) => {
-            aios_increment::task_end::commit_with_verification_on(
-                db,
-                end,
-                generator,
-                limit,
-                token.as_deref(),
-                job,
-            )
-            .await?
+    crate::room::pending::ensure_recorded(db, end.dbnum).await?;
+    let revision = super::task_context::rebuild_revision(end);
+    let mut guarded;
+    let end = if crate::room::pending::pending(end.dbnum) && end.model.is_some() {
+        guarded = end.clone();
+        if let Some(model) = &mut guarded.model {
+            model.room_generation = RoomGenerationStamp::Cleared;
         }
-        None => {
-            aios_increment::task_end::commit_task_end_on(
-                db,
-                end,
-                generator,
-                limit,
-                token.as_deref(),
-            )
-            .await?
-        }
+        &guarded
+    } else {
+        end
     };
+    let receipt = aios_increment::task_end::commit_with_effects_on(
+        db, end, generator, limit, token.as_deref(), verification, revision.as_deref(),
+    ).await?;
 
     if end.data.is_some()
         || (receipt.model_sesno.is_some() && !receipt.model_watermark_discontinuous)

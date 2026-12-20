@@ -1153,3 +1153,44 @@ fn bmc_whole_model_preserves_the_window_and_epoch_until_dispatch() {
         check_two_row_cap,
     );
 }
+
+#[test]
+fn bmc_verified_yield_keeps_model_floor_and_contiguous_data() {
+    let mut paths=0;
+    for floor in [None,Some(0),Some(1)] {
+        for queued in [None,Some(0),Some(1)] {
+            for advanced in [3,4] {
+                let h=ModelHarness::new(true);
+                let found=DiscoveredBatch {
+                    project:"P".into(),dbnum:DESI_DB,db_type:"DESI".into(),phase:DataPhase::Design,
+                    epoch_id:0,intent:BatchIntent::ApplyWindow,model_start_sesno:floor,
+                    path:PathBuf::from("P/db7997"),file_name:"db7997".into(),applied_sesno:1,
+                    file_latest_sesno:2,previous_observed_sesno:1,first_pending_sesno_time:None,
+                    file_latest_sesno_time:None,reinit_requested:false,regen_roots:Vec::new(),
+                    catalogue_stamps:std::collections::BTreeMap::from([(6001,1)]),
+                };
+                let _=h.plane.enqueue(&found,false,"t",||h.next_task_id());
+                let first=h.plane.freeze_next(&LinkGateState::Open).0.unwrap();
+                h.plane.record_frozen_source(DESI_DB,true,"obsolete".into());
+                if queued.is_some() {
+                    let next=DiscoveredBatch{model_start_sesno:queued,file_latest_sesno:4,..found.clone()};
+                    let _=h.plane.enqueue(&next,false,"t",||h.next_task_id());
+                }
+                let next=DiscoveredBatch{file_latest_sesno:advanced,..found};
+                let (out,_)=h.plane.enqueue_remainder(&first.task_id,&next,"t",||h.next_task_id());
+                assert_ne!(out.info.task_id,first.task_id);
+                assert_eq!(h.plane.snapshot().len(),2);
+                assert!(h.plane.freeze_next(&LinkGateState::Open).0.is_none());
+                h.plane.finish(DESI_DB);
+                let job=h.plane.freeze_next(&LinkGateState::Open).0.unwrap();
+                assert_eq!(job.start_sesno,2);
+                assert!(job.frozen_source_token.is_none());
+                assert_eq!(job.end_sesno,if queued.is_some(){4}else{advanced});
+                assert_eq!(job.model_start_sesno,floor.into_iter().chain(queued).min());
+                assert_eq!(job.catalogue_stamps.get(&6001),Some(&1));
+                paths+=1;
+            }
+        }
+    }
+    assert_eq!(paths,18);
+}

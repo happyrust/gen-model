@@ -66,6 +66,13 @@ Absorb ==
     /\ queuedData' = FALSE /\ queuedFloor' = None
     /\ UNCHANGED <<enabled, runningData, runningFloor, outstanding, forbiddenDispatch>>
 
+YieldWindow ==
+    /\ runningData
+    /\ queuedData' = TRUE
+    /\ queuedFloor' = Wider(queuedFloor,runningFloor)
+    /\ runningData' = FALSE /\ runningFloor' = None
+    /\ UNCHANGED <<enabled, outstanding, forbiddenDispatch, reinitialize>>
+
 Finish ==
     /\ UNCHANGED reinitialize
     /\ Running
@@ -78,7 +85,7 @@ Reinitialize ==
     /\ UNCHANGED <<enabled, queuedFloor, runningData, runningFloor, outstanding, forbiddenDispatch>>
 
 Next == Reinitialize \/ EnqueueData \/ EnqueueFull \/ EnqueueMixed \/ EnqueueNarrow
-        \/ SwitchStage \/ Dispatch \/ Retire \/ Absorb \/ Finish
+        \/ SwitchStage \/ Dispatch \/ Retire \/ Absorb \/ Finish \/ YieldWindow
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
