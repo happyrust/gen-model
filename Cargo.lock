@@ -523,6 +523,7 @@ dependencies = [
  "hyper 1.6.0",
  "hyper-util",
  "indexmap 2.14.0",
+ "libc",
  "log",
  "matrixmultiply",
  "memchr",

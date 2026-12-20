@@ -46,6 +46,7 @@ hashbrown_0_16_1 = { package = "hashbrown", version = "=0.16.1", default-feature
 hyper = { version = "=1.6.0", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "=0.1.14", features = ["client", "client-legacy", "http1", "http2", "server", "service", "tokio"] }
 indexmap = { version = "=2.14.0", features = ["serde", "std"] }
+libc = { version = "=0.2.189", features = ["extra_traits", "std"] }
 log = { version = "=0.4.35", default-features = false, features = ["alloc", "kv", "kv_serde", "kv_std", "kv_unstable", "kv_unstable_serde", "kv_unstable_std", "serde", "serde_core", "std", "value-bag"] }
 matrixmultiply = { version = "=0.3.10", features = ["cgemm", "std"] }
 memchr = { version = "=2.8.3", features = ["alloc", "std"] }

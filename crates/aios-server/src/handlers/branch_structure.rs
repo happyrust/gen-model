@@ -36,6 +36,10 @@ pub(crate) struct Request {
     identity: ProjectReq,
     #[serde(default)]
     debug: bool,
+    #[serde(default)]
+    measure_kinds: Option<Vec<Kind>>,
+    #[serde(default)]
+    disciplines: Option<Vec<Discipline>>,
     source_refno: String,
     phase: Phase,
     radius_mm: f32,
@@ -49,7 +53,7 @@ pub(crate) struct Request {
 fn default_angle() -> f64 {
     5.
 }
-#[derive(Serialize, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     Wall,
@@ -59,6 +63,89 @@ enum Kind {
     Below,
     Unclassified,
 }
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum Discipline {
+    Civil,
+    Structure,
+    Pending,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+struct Scope {
+    measure_kinds: Vec<Kind>,
+    disciplines: Vec<Discipline>,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            measure_kinds: vec![
+                Kind::Wall,
+                Kind::Column,
+                Kind::Beam,
+                Kind::Above,
+                Kind::Below,
+                Kind::Unclassified,
+            ],
+            disciplines: vec![
+                Discipline::Civil,
+                Discipline::Structure,
+                Discipline::Pending,
+            ],
+        }
+    }
+}
+
+impl Scope {
+    fn new(kinds: Option<Vec<Kind>>, disciplines: Option<Vec<Discipline>>) -> Self {
+        let mut scope = Self::default();
+        if let Some(kinds) = kinds {
+            scope.measure_kinds.retain(|kind| kinds.contains(kind));
+        }
+        if let Some(disciplines) = disciplines {
+            scope
+                .disciplines
+                .retain(|discipline| disciplines.contains(discipline));
+        }
+        scope
+    }
+
+    fn accepts(&self, t: &Target) -> bool {
+        let group = if t.pending() {
+            Discipline::Pending
+        } else if t.spec == 5 {
+            Discipline::Civil
+        } else {
+            Discipline::Structure
+        };
+        self.disciplines.contains(&group)
+    }
+
+    // 楼板方向由真实投影确定，一块候选板可能在不同位置命中两侧。
+    fn needs_mesh(&self, kind: Kind) -> bool {
+        self.measure_kinds.contains(&kind)
+            || (kind == Kind::Above && self.measure_kinds.contains(&Kind::Below))
+    }
+
+    fn snapshot(&self, version: &str) -> String {
+        if self == &Self::default() {
+            return version.to_owned();
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (version, self).hash(&mut h);
+        format!("{:016x}", h.finish())
+    }
+}
+
+#[derive(Serialize, Clone, Debug)]
+struct Reference {
+    target: String,
+    kind: Kind,
+    spec: i64,
+    pending: bool,
+}
+
 #[derive(Serialize, Clone, Debug, Default)]
 struct Basis {
     site: Option<String>,
@@ -101,12 +188,16 @@ struct Segment {
     noun: String,
     start: V,
     end: V,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<Reference>,
     readings: Vec<Reading>,
     warnings: Vec<String>,
     excluded: usize,
 }
 #[derive(Serialize)]
 pub(crate) struct Response {
+    scope: Scope,
+    model_snapshot: String,
     coverage: Coverage,
     skipped_members: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -264,6 +355,41 @@ fn estimated(a: &Bounds, t: &Target) -> Option<Reading> {
     }
     Some(t.reading(k, p, q, mesh::aabb_min_distance(a, b), false, "bounds"))
 }
+/// 先筛专业再排名。仅作空间参照的类型保留预览最近候选的身份，不读目标网格、不产生距离。
+fn configure_targets(
+    segment: &mut Segment,
+    targets: &mut Vec<Target>,
+    bounds: &Bounds,
+    scope: &Scope,
+    radius: f32,
+) {
+    let mut refs = Ranked::default();
+    targets.retain(|target| {
+        if !scope.accepts(target) {
+            segment.excluded += 1;
+            return false;
+        }
+        if (!scope.measure_kinds.contains(&target.kind)
+            || (target.kind == Kind::Above && !scope.measure_kinds.contains(&Kind::Below)))
+            && let Some(r) = estimated(bounds, target)
+            && !scope.measure_kinds.contains(&r.kind)
+        {
+            refs.offer(r, radius);
+        }
+        scope.needs_mesh(target.kind)
+    });
+    segment.references = refs
+        .finish()
+        .into_iter()
+        .map(|r| Reference {
+            kind: r.kind,
+            target: r.target,
+            pending: r.pending,
+            spec: r.spec,
+        })
+        .collect();
+}
+
 #[derive(Default)]
 struct Ranked {
     best: BTreeMap<(bool, Kind), Reading>,
@@ -547,7 +673,8 @@ pub(crate) async fn spatial_branch_structure(
             .branch_root_of(source)
             .ok_or_else(|| ApiError::precondition("选中构件不属于管道分支"))?
     };
-    let snapshot = stamp(
+    let scope = Scope::new(input.measure_kinds, input.disciplines);
+    let model_snapshot = stamp(
         &state.identity,
         attrs.as_ref(),
         branch,
@@ -555,6 +682,7 @@ pub(crate) async fn spatial_branch_structure(
         input.angle_deg,
     )
     .await?;
+    let snapshot = scope.snapshot(&model_snapshot);
     if input.phase == Phase::Exact && input.snapshot.as_deref() != Some(snapshot.as_str()) {
         return Err(stale());
     }
@@ -627,6 +755,7 @@ pub(crate) async fn spatial_branch_structure(
                     noun: m.noun.clone().unwrap_or_default(),
                     start,
                     end,
+                    references: vec![],
                     readings: vec![],
                     warnings: vec![],
                     excluded: 0,
@@ -747,6 +876,7 @@ pub(crate) async fn spatial_branch_structure(
             .zip(grouped)
             .map(|((mut segment, source, bounds), (mut targets, n))| {
                 segment.excluded = n;
+                configure_targets(&mut segment, &mut targets, &bounds, &scope, input.radius_mm);
                 let lower = |t: &Target| mesh::aabb_min_distance(&bounds, &t.bounds);
                 targets.sort_by(|x, y| {
                     lower(x)
@@ -782,7 +912,7 @@ pub(crate) async fn spatial_branch_structure(
         (from + BATCH).min(total)
     };
     let prepared = Instant::now();
-    let (segments, limited) = if input.phase == Phase::Preview {
+    let (mut segments, limited) = if input.phase == Phase::Preview {
         let mut list = Vec::with_capacity(total);
         for w in &plan.work {
             let mut seg = w.segment.clone();
@@ -811,6 +941,11 @@ pub(crate) async fn spatial_branch_structure(
         )
         .await?
     };
+    for segment in &mut segments {
+        segment
+            .readings
+            .retain(|r| scope.measure_kinds.contains(&r.kind));
+    }
     let skipped = plan.truncated || limited;
     let missing = segments.iter().filter(|s| !s.warnings.is_empty()).count();
     let mut warnings = plan.warnings.clone();
@@ -824,7 +959,7 @@ pub(crate) async fn spatial_branch_structure(
             input.angle_deg,
         )
         .await?
-            != snapshot
+            != model_snapshot
     {
         return Err(stale());
     }
@@ -837,6 +972,8 @@ pub(crate) async fn spatial_branch_structure(
     };
     timing.total = begin.elapsed().as_secs_f64() * 1000.;
     Ok(Json(Response {
+        scope,
+        model_snapshot,
         skipped_members: plan.skipped.clone(),
         coverage: Coverage {
             complete: input.phase == Phase::Exact
@@ -882,6 +1019,55 @@ mod tests {
             bounds: Bounds::new([0.; 3].into(), [1.; 3].into()),
         }
     }
+    #[test]
+    fn filter_before_ranking_and_keep_context_out_of_exact_work() {
+        let mut seg = Segment {
+            key: "1_2".into(),
+            noun: "BEND".into(),
+            order: 0,
+            start: [0.; 3],
+            end: [1.; 3],
+            warnings: vec![],
+            readings: vec![],
+            excluded: 0,
+            references: vec![],
+        };
+        let mut beam = t(3, 5);
+        beam.kind = Kind::Beam;
+        let mut targets = vec![t(1, 6), t(2, 5), beam, t(4, 0)];
+        let scope = Scope::new(Some(vec![Kind::Wall]), Some(vec![Discipline::Civil]));
+        configure_targets(&mut seg, &mut targets, &t(5, 5).bounds, &scope, 5000.);
+        assert_eq!(targets.iter().map(|t| t.spec).collect::<Vec<_>>(), [5]);
+        assert_eq!(targets[0].id, t(2, 5).id);
+        assert_eq!(seg.references.len(), 1);
+        assert_eq!(seg.references[0].kind, Kind::Beam);
+        assert_eq!(seg.excluded, 2);
+        assert!(
+            serde_json::to_value(&seg.references[0])
+                .unwrap()
+                .get("distance_mm")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn query_scope_is_normalized_and_part_of_the_snapshot() {
+        let defaults = Scope::new(None, None);
+        assert_eq!(defaults.snapshot("v"), "v");
+        let lower = Scope::new(Some(vec![Kind::Below]), None);
+        assert!(lower.needs_mesh(Kind::Above));
+        assert!(!lower.needs_mesh(Kind::Beam));
+        assert_ne!(lower.snapshot("v"), "v");
+        let other = Scope::new(Some(vec![Kind::Below, Kind::Below]), None);
+        assert_eq!(lower.snapshot("v"), other.snapshot("v"));
+        let pending = Scope::new(None, Some(vec![Discipline::Pending]));
+        assert!(pending.accepts(&t(1, 0)));
+        assert!(!pending.accepts(&t(2, 5)));
+        assert_ne!(pending.snapshot("v"), defaults.snapshot("v"));
+        assert!(!Scope::new(Some(vec![]), None).needs_mesh(Kind::Wall));
+        assert!(!Scope::new(None, Some(vec![])).accepts(&t(2, 5)));
+    }
+
     #[test]
     fn formal_column_and_beam_are_disjoint_from_unresolved_candidates() {
         for (i, axis, expected) in [
