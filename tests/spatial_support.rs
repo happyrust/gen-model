@@ -232,3 +232,137 @@ fn ams_without_profile_still_locates_but_cannot_claim_panel_contact() {
         Err(Error::Invalid(_))
     ));
 }
+
+fn review_input(id: u32, op: Operation, tolerance: Option<f64>, typ: Option<&str>) -> Params {
+    RawSupportQuery {
+        refno: Some(format!("24383/{id}")),
+        result_mode: Some("review".into()),
+        tolerance: tolerance.map(|n| n.to_string()),
+        suppo_type: typ.map(Into::into),
+        ..Default::default()
+    }
+    .parse(op)
+    .unwrap()
+}
+
+#[test]
+#[ignore = "需要 AMS 7999@88 与 1112@721"]
+fn review_separates_gaps_and_preserves_the_legacy_payload() {
+    let set = sample(721);
+    let q = review_input(89904, Operation::Panel, Some(1000.), None);
+    let response = get_supp_panel(&set, &q).unwrap();
+    assert_eq!(response.results.len(), 1);
+    assert_eq!(response.results[0].panel_refno, "17496_120666");
+    assert!(response.results[0].contact_point.is_some());
+    let candidates = response.candidates.unwrap();
+    assert_eq!(candidates.len(), 3);
+    assert!(
+        candidates
+            .iter()
+            .all(|p| p.contact_distance_mm > 667.
+                && p.review.as_ref().unwrap().reason_codes.contains("positive_gap"))
+    );
+    let old = get_supp_panel(
+        &set,
+        &RawSupportQuery {
+            refno: Some("24383_89904".into()),
+            tolerance: Some("1000".into()),
+            ..Default::default()
+        }
+        .parse(Operation::Panel)
+        .unwrap(),
+    )
+    .unwrap();
+    let json = serde_json::to_value(old).unwrap();
+    assert_eq!(json["results"].as_array().unwrap().len(), 4);
+    for property in ["result_mode", "candidates", "source", "applied"] {
+        assert!(json.get(property).is_none())
+    }
+    assert!(json["results"][0].get("confidence").is_none());
+    let offsets =
+        get_position_with_panel(&set, &review_input(89904, Operation::Offset, Some(1000.), None)).unwrap();
+    assert_eq!(offsets.results.len(), 1);
+    assert_eq!(offsets.candidates.unwrap().len(), 10);
+    let offset = get_position_with_panel(&set, &review_input(88342, Operation::Offset, None, None)).unwrap();
+    close(offset.results[0].vector, [501.061, -174.729, 122.]);
+    assert_eq!(offset.results[0].anchor_refno, "24383_88351");
+    assert_eq!(
+        offset.results[0].review.as_ref().unwrap().confidence,
+        Confidence::Confirmed
+    );
+}
+
+#[test]
+#[ignore = "需要 AMS 7999@88 与 1112@721"]
+fn review_keeps_supported_directions_and_unverified_clamp() {
+    let set = sample(721);
+    let s1 = get_supp_position(&set, &review_input(90540, Operation::Position, None, Some("S1"))).unwrap();
+    assert!(s1.results.is_empty());
+    assert_eq!(s1.candidates.unwrap()[0].anchor_kind, "beam.free_end");
+    let result = get_supp_position(&set, &review_input(86739, Operation::Position, None, Some("S2"))).unwrap();
+    assert!(result.partial);
+    let rows = result.candidates.unwrap();
+    let d = rows[0].distances.as_ref().unwrap();
+    assert_eq!(
+        d.y.as_ref().unwrap().review.as_ref().unwrap().confidence,
+        Confidence::Confirmed
+    );
+    assert_eq!(
+        d.z.as_ref().unwrap().review.as_ref().unwrap().confidence,
+        Confidence::Review
+    );
+    assert!(d.x.is_none());
+    let clamp = get_bran_in_pcla(&set, &review_input(69029, Operation::Clamp, None, None)).unwrap();
+    let candidates = clamp.candidates.unwrap();
+    assert_eq!(candidates[0].component_refno.as_deref(), Some("24383_68357"));
+    assert_eq!(candidates[0].segment_refno, "24383_68357~24383_68359");
+    let fit = candidates[0].fit.as_ref().unwrap();
+    assert!(!fit.diameter_match && fit.axial_overlap);
+    assert_eq!(fit.outside_diameter_mm, 89.);
+}
+
+#[test]
+#[ignore = "需要 AMS 7999@88 与 1112@721"]
+fn review_attachment_is_independent_of_search_tolerance() {
+    let set = sample(721);
+    let r = get_supp_span(&set, &review_input(86525, Operation::Span, None, None)).unwrap();
+    assert_eq!(r.results.len(), 1);
+    assert!((r.results[0].left.as_ref().unwrap().distance_mm - 1100.).abs() < 0.1);
+    assert!((r.results[0].right.as_ref().unwrap().distance_mm - 1600.).abs() < 0.1);
+    let r = get_supp_span(&set, &review_input(92720, Operation::Span, Some(20.), None)).unwrap();
+    assert!(r.results.iter().all(|row| row.bran_refno != "24383_92436"));
+    assert!(
+        r.candidates
+            .unwrap()
+            .iter()
+            .any(|row| row.bran_refno == "24383_92436" && row.gap_mm.unwrap() > 17.)
+    );
+}
+
+#[test]
+#[ignore = "需要 AMS 7999@88 与 1112@721、722"]
+fn review_preserves_independent_branches_and_invalidates_deleted_panels() {
+    let set = sample(721);
+    let data = get_supp_span(&set, &review_input(89904, Operation::Span, None, None)).unwrap();
+    let mut ids = data
+        .results
+        .iter()
+        .chain(data.candidates.as_ref().unwrap())
+        .map(|item| item.bran_refno.as_str())
+        .collect::<Vec<_>>();
+    ids.sort();
+    assert_eq!(ids, ["24383_99847", "24383_99870"]);
+    let old = get_supp_panel(&set, &review_input(89904, Operation::Panel, None, None)).unwrap();
+    let new = get_supp_panel(&sample(722), &review_input(89904, Operation::Panel, None, None)).unwrap();
+    assert_eq!(old.results.len(), 1);
+    assert!(new.results.is_empty() && new.candidates.as_ref().unwrap().is_empty());
+    assert_eq!(
+        new.source_version
+            .databases
+            .iter()
+            .find(|d| d.dbnum == 1112)
+            .unwrap()
+            .sesno,
+        722
+    );
+}

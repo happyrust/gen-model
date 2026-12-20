@@ -8,7 +8,19 @@ use parry3d::{
 };
 
 /// 直接从所钉设计库构造世界系实体，保留布尔扣孔。不能把当前发布的网格套到历史会话。
-pub(super) fn surface(ctx: &mut Context<'_>, el: &DbElement) -> Result<LeafMesh, String> {
+pub(super) fn surface(ctx: &mut Context<'_>, el: &DbElement) -> Result<Arc<LeafMesh>, String> {
+    if let Some(cached) = ctx.meshes.get(&el.refno()) {
+        return cached.clone();
+    }
+    let result = build_surface(ctx, el).map(Arc::new);
+    if result.is_err() {
+        ctx.incomplete.insert(el.refno());
+    }
+    ctx.meshes.insert(el.refno(), result.clone());
+    result
+}
+
+fn build_surface(ctx: &mut Context<'_>, el: &DbElement) -> Result<LeafMesh, String> {
     let id = el.refno();
     let noun = host::noun_of(el).map_err(|_| format!("无法读取 {id} 类型"))?;
     let category = e3d_model::category::element_category(el, e3d_model::classify(&noun))
@@ -23,6 +35,7 @@ pub(super) fn surface(ctx: &mut Context<'_>, el: &DbElement) -> Result<LeafMesh,
                 .filter(|v| !matches!(v.noun.as_str(), "PJOI" | "SUBJ" | "SJOI"))
                 .count();
             if skipped != 0 {
+                ctx.incomplete.insert(id);
                 ctx.missing(format!(
                     "{noun} {id} 有 {skipped} 个负体未参与切削，按当前表现级实体计算"
                 ));
@@ -80,4 +93,28 @@ pub(super) fn projection(p: DVec3, start: DVec3, end: DVec3) -> Option<(f64, DVe
     let ab = end - start;
     let t = (p - start).dot(ab) / ab.length_squared();
     t.is_finite().then(|| (t, start + ab * t))
+}
+
+/// 穿板时沿型钢轴找实际板面交点。偏心/部分覆盖时用几何最近点，不能把相交盒中心当接触点。
+pub(super) fn section_witness(
+    panel: &LeafMesh,
+    steel: &LeafMesh,
+    start: DVec3,
+    end: DVec3,
+    gap: f64,
+    intersects: bool,
+) -> Option<DVec3> {
+    let dir = (end - start).try_normalize()?;
+    if intersects && let Some(t) = ray_distance(&panel.mesh, start, dir, start.distance(end) + 0.001) {
+        return Some(start + t * dir);
+    }
+    let mut best = None;
+    for v in steel.mesh.vertices() {
+        let foot = panel.mesh.project_local_point(v, false).point;
+        let dist = (foot - v).norm() as f64;
+        if dist <= gap + 0.002 && best.as_ref().is_none_or(|(prev, _)| dist < *prev) {
+            best = Some((dist, DVec3::new(foot.x as f64, foot.y as f64, foot.z as f64)));
+        }
+    }
+    best.map(|(_, p)| p)
 }

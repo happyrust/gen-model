@@ -3198,6 +3198,25 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
 
 实库测试使用 `MBD_AMS_ROOT` 指定含 AvevaMarineSample、AvevaCatalogue、ZDJ 的项目根目录，`AIOS_E3D_TEMPLATE_DIR` 指定模板目录。执行 `forge test --locked -p aios-database --test spatial_support -- --ignored --test-threads=1`。固定 AMS 7999 会话 88 与 1112 会话 721，按 0.1 mm 误差检查示例。此版本中 `1RS02TT0265P` 的参考号是 `17496/120666`，与议题所用库版本的 `25688/47628` 不同。另用 1112 会话 722 验证旧板已删除。生产接口仅用当前视图。
 
+#### 4.13.10 支吊架复核模式
+
+支架定位、对应埋板、埋板偏移、管夹管件及托盘跨度五个 GET 接口均接受 `result_mode=review`。原有调用方省略该参数时保留原字段与匹配范围。两个模式都严格检查参数名、重复参数和适用场景。拼错的 `search_radius`、`tolerance_mm`、`sesno` 等字段返回 400。公共身份字段仍为 `project`、`mdb`、`namespace`。
+
+复核模式额外返回以下字段。
+
+| 字段 | 含义 |
+|---|---|
+| `source` | 输入构件的类型和存名 |
+| `applied` | 生效的定位类型、搜索半径或容差，以及附加目标类型 |
+| `results` / `candidates` | 已确认和待复核的独立列表。完整性另看 partial 和 warnings |
+| `confidence` / `reason_codes` / `basis` | 逐项可信程度（confirmed 或 review）、待复核原因和方法。轴向命中、左右邻架也独立给出 |
+
+- 定位时显式指定 S1 或 S2。S1 横臂替代返回 arm_fallback。S2 的开孔缺失按方向及命中范围判断，保留未受影响的轴向读数。缺少候选索引时标记 index_incomplete。
+- 板件实际相交或表面距离为数值零时确认几何关系。有间隙的候选标记 positive_gap。contact_point 是可求出的板面测点，缺失时不画接触点。偏移方向固定为板基面外轮廓中心减生根点。安装端不唯一或回退型钢端点时分别标记 ambiguous_end 或 endpoint_fallback。
+- 管夹保留隐式直段起始构件兼容口径。fit 提供目录外径、夹点处相对射线的开口估计、轴向覆盖和管段端点。缺少直接管径、夹具内壁或夹向证据时进入待复核列表。直径复核采用独立的 1 mm 误差，不随搜索容差放大。它是几何筛查，不能替代材料或安装规范验收。
+- 跨度按 BRAN 及实际支撑位置归并。有效附件和几何接触可独立成立，近邻不能作为已确认支点。待核实邻架会影响对应侧跨度，缺少网格时需先查看 warnings。仍按 Head 到 Tail 排序，显示三维弦长。
+- 待复核数据仅允许参考定位。客户端须处理 `partial=true`、`null` 和空列表，并在来源切换时撤销旧标注。核对示例可使用 `GET /api/v1/spatial/support-panel?refno=24383_89904&tolerance=1000&result_mode=review`，AMS 的 7999@88 和 1112@721 组合应得到一项已确认与三项待复核。
+
 ### 4.14 `GET /api/v1/datacenter/deletes` — 交付删除记录（`datacenter_delete`）只读分页（2026-09-23，plant-ui #1）
 
 - 读的是 **交付删除事件**（CONTEXT 词条）：交付单元自身被删 / 改位号时，增量随窗语句记录「这个 refno 曾发生过删除或改名」。

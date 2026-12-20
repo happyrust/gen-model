@@ -2466,6 +2466,12 @@ async fn spatial_support_rejects_bad_request_before_reading_mdb() {
         .with_state(test_app_state(dir.path()));
 
     for (uri, status, code) in [
+        ("/support-position?refno=24383_86739&suppo_type=S2&search_radius=100", 400, "bad_request"),
+        ("/support-position?refno=24383_86739&suppo_type=S2&radius=10&%72adius=50", 400, "bad_request"),
+        ("/support-panel?refno=24383_89904&sesno=721", 400, "bad_request"),
+        ("/support-panel-offset?refno=24383_88342&tolerance_mm=1", 400, "bad_request"),
+        ("/pcla-component?refno=24383_69029&result_mode=unknown", 400, "bad_request"),
+        ("/support-span?refno=24383_86525&refno=24383_86540", 400, "bad_request"),
         ("/support-position?refno=24383_90540", 400, "bad_request"),
         ("/support-panel?refno=bad", 400, "bad_request"),
         ("/support-panel-offset?refno=24383_88342&tolerance=-1", 400, "bad_request"),

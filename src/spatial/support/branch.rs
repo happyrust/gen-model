@@ -1,11 +1,12 @@
 //! 管夹识别与托盘跨度。ATTA 的成员顺序未必等于它沿线路的次序，先投影到段内再排序。
+mod stations;
 use super::*;
 use super::{
     geometry::{contact, projection, surface},
     parts::{Support, support_root},
 };
 use crate::mbd::{
-    branch_query,
+    branch_query_with_diameters,
     host::{ancestor_of_type, noun_of, optional_element, soft, world_origin},
     support_query::{named_exactly, named_with_prefix},
 };
@@ -13,17 +14,25 @@ use std::collections::{BTreeMap, HashMap};
 
 #[derive(Debug, Serialize)]
 pub struct ClampedComponent {
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
     pub component_refno: Option<String>,
     pub bran_refno: String,
     pub segment_refno: String,
     pub implicit: bool,
     pub match_method: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fit: Option<ClampFit>,
     pub clamp_point: DVec3,
     pub axis_point: DVec3,
     pub distance_mm: f64,
 }
 #[derive(Debug, Serialize)]
 pub struct Neighbor {
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
     pub support_refno: String,
     pub point: DVec3,
     pub distance_mm: f64,
@@ -31,7 +40,11 @@ pub struct Neighbor {
 }
 #[derive(Debug, Serialize)]
 pub struct Span {
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
     pub bran_refno: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap_mm: Option<f64>,
     pub support_point: DVec3,
     pub match_method: &'static str,
     pub left: Option<Neighbor>,
@@ -45,6 +58,8 @@ struct Segment {
     start: DVec3,
     end: DVec3,
     noun: String,
+    od: Option<f64>,
+    route_rank: usize,
 }
 impl Segment {
     fn foot(&self, p: DVec3) -> Option<(f64, DVec3)> {
@@ -74,6 +89,8 @@ impl Segment {
             .filter(|s| *s != "Head" && *s != "Tail")
             .map(str::to_owned);
         Some(ClampedComponent {
+            review: None,
+            fit: None,
             component_refno: component,
             bran_refno: wire_refno(bran),
             segment_refno: self.id.clone(),
@@ -90,12 +107,17 @@ impl Segment {
     }
 }
 fn route(ctx: &mut Context<'_>, bran: RefNo) -> Vec<Segment> {
-    match branch_query(ctx.set, bran) {
+    let mut route_rank = 0usize;
+    match branch_query_with_diameters(ctx.set, bran) {
         Ok(view) => view
+            .result
             .members
             .into_iter()
             .filter_map(|m| {
                 let noun = m.noun?;
+                if !m.refno.contains('~') {
+                    route_rank += 1;
+                }
                 if !matches!(
                     noun.as_str(),
                     "TUBI"
@@ -115,6 +137,12 @@ fn route(ctx: &mut Context<'_>, bran: RefNo) -> Vec<Segment> {
                 let start = DVec3::from_array(m.start);
                 let end = DVec3::from_array(m.end);
                 (start.is_finite() && end.is_finite() && start.distance(end) > 1e-5).then_some(Segment {
+                    route_rank,
+                    od: view
+                        .diameters
+                        .get(&m.refno)
+                        .and_then(|d| d.catalogue_od_mm)
+                        .filter(|d| d.is_finite() && *d > 0.),
                     id: m.refno,
                     order: m.order,
                     start,
@@ -128,6 +156,58 @@ fn route(ctx: &mut Context<'_>, bran: RefNo) -> Vec<Segment> {
             Vec::new()
         }
     }
+}
+#[derive(Debug, Serialize)]
+pub struct ClampFit {
+    pub outside_diameter_mm: f64,
+    pub opening_mm: f64,
+    pub axial_overlap: bool,
+    pub diameter_match: bool,
+    pub segment_start: DVec3,
+    pub segment_end: DVec3,
+}
+/// 在 P0 截面上用相对的射线找夹具内壁。只接受由目录给出的管径，不能把公称通径当实测外径。
+fn clamp_fit(mesh: &aios_surface_clearance::LeafMesh, seg: &Segment, hit: &ClampedComponent) -> Option<ClampFit> {
+    let od = seg.od?;
+    if !matches!(seg.noun.as_str(), "TUBI" | "TUBE" | "FTUB") {
+        return None;
+    }
+    let dir = (seg.end - seg.start).try_normalize()?;
+    let (x, y) = dir.any_orthonormal_pair();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for v in mesh.mesh.vertices() {
+        let d = (DVec3::new(v.x as f64, v.y as f64, v.z as f64) - hit.axis_point).dot(dir);
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    let mut radii = Vec::new();
+    for i in 0..16 {
+        let (s, c) = (i as f64 * std::f64::consts::PI / 16.).sin_cos();
+        let ray = x * c + y * s;
+        if let (Some(a), Some(b)) = (
+            geometry::ray_distance(&mesh.mesh, hit.axis_point, ray, od * 2.),
+            geometry::ray_distance(&mesh.mesh, hit.axis_point, -ray, od * 2.),
+        ) {
+            radii.push(a);
+            radii.push(b);
+        }
+    }
+    if radii.len() < 24 {
+        return None;
+    }
+    radii.sort_by(f64::total_cmp);
+    let opening = 2. * radii[radii.len() / 2];
+    let axial =
+        lo < 0. && hi > 0. && hit.axis_point.distance(seg.start) >= -lo && hit.axis_point.distance(seg.end) >= hi;
+    // 夹持截面用 1 mm 的直径精度，搜索容差不能改变配合判定。
+    Some(ClampFit {
+        outside_diameter_mm: od,
+        opening_mm: opening,
+        axial_overlap: axial,
+        diameter_match: radii.iter().all(|r| (2. * r - od).abs() <= 1.),
+        segment_start: seg.start,
+        segment_end: seg.end,
+    })
 }
 fn branch_of(el: &DbElement) -> Result<Option<RefNo>, Error> {
     Ok(soft(ancestor_of_type(el, "BRAN"))?.flatten().map(|e| e.refno()))
@@ -167,7 +247,19 @@ pub fn get_bran_in_pcla(set: &Arc<DbSet>, params: &Params) -> ResultSet<ClampedC
     if axis.is_none() {
         ctx.warn("无法从夹点处的目录口确定夹向，采用局部 Y 轴".into());
     }
+    let inferred = axis.is_none();
     let axis = axis.or_else(|| world.y_axis.truncate().try_normalize());
+    let clamp = if params.review {
+        match surface(&mut ctx, &el) {
+            Ok(mesh) => Some(mesh),
+            Err(e) => {
+                ctx.missing(e);
+                None
+            }
+        }
+    } else {
+        None
+    };
     let linked = if let Some(hang) = ancestor_of_type(&el, "HANG")?
         && let Some(atta) = optional_element(&hang, "HREF")?
     {
@@ -187,7 +279,38 @@ pub fn get_bran_in_pcla(set: &Arc<DbSet>, params: &Params) -> ResultSet<ClampedC
             if matches!(seg.noun.as_str(), "BEND" | "ELBO") {
                 continue;
             }
-            if let Some(hit) = seg.hit(p, id, params.tolerance, axis) {
+            if let Some(mut hit) = seg.hit(p, id, params.tolerance, axis) {
+                if params.review {
+                    let mut check = Assessment::new(hit.match_method);
+                    if hit.distance_mm > 1.0 {
+                        check.flag("off_center_clamp");
+                    }
+                    if inferred {
+                        check.flag("inferred_axis")
+                    }
+                    if ctx.missing_index {
+                        check.flag("index_incomplete")
+                    }
+                    if ctx.incomplete.contains(&el.refno()) {
+                        check.flag("geometry_incomplete")
+                    }
+                    if linked.is_some_and(|l| l != id) {
+                        check.flag("link_mismatch")
+                    }
+                    let fit = clamp.as_ref().and_then(|m| clamp_fit(m, &seg, &hit));
+                    if let Some(f) = &fit {
+                        if !f.axial_overlap {
+                            check.flag("insufficient_overlap")
+                        }
+                        if !f.diameter_match {
+                            check.flag("diameter_mismatch")
+                        }
+                    } else {
+                        check.flag("unverified_fit")
+                    }
+                    hit.fit = fit;
+                    hit.review = Some(check);
+                }
                 results.push(hit)
             }
         }
@@ -200,6 +323,16 @@ pub fn get_bran_in_pcla(set: &Arc<DbSet>, params: &Params) -> ResultSet<ClampedC
             .then_with(|| a.distance_mm.total_cmp(&b.distance_mm))
             .then_with(|| a.segment_refno.cmp(&b.segment_refno))
     });
+    if results.len() > 1 && params.review {
+        let unambiguous = results.iter().filter(|r| !review::pending(&r.review)).count() == 1;
+        for hit in &mut results {
+            if let Some(a) = &mut hit.review
+                && (!unambiguous || a.pending())
+            {
+                a.flag("ambiguous_segment")
+            }
+        }
+    }
     if results.len() > 1 {
         ctx.warn("多个管段通过夹点，按引用、显式构件及轴线距离排序".into())
     }
@@ -213,6 +346,8 @@ struct Station {
     t: f64,
     point: DVec3,
     method: &'static str,
+    gap: Option<f64>,
+    review: Option<Assessment>,
 }
 fn station(segments: &[Segment], point: DVec3, support: RefNo, method: &'static str) -> Option<Station> {
     let (seg, t, _) = segments
@@ -228,6 +363,8 @@ fn station(segments: &[Segment], point: DVec3, support: RefNo, method: &'static 
         t,
         point,
         method,
+        gap: None,
+        review: None,
     })
 }
 fn spans(mut all: Vec<Station>, source: RefNo, branch: RefNo) -> Vec<Span> {
@@ -252,6 +389,8 @@ fn spans(mut all: Vec<Station>, source: RefNo, branch: RefNo) -> Vec<Span> {
         .filter(|(_, s)| s.support == source)
         .map(|(i, s)| {
             let neighbor = |v: &Station| Neighbor {
+                review: None,
+                gap_mm: None,
                 support_refno: wire_refno(v.support),
                 point: v.point,
                 distance_mm: v.point.distance(s.point),
@@ -259,6 +398,8 @@ fn spans(mut all: Vec<Station>, source: RefNo, branch: RefNo) -> Vec<Span> {
             };
             let adjacent = |v: &&Station| v.support != source && v.point.distance(s.point) > 0.1;
             Span {
+                review: None,
+                gap_mm: None,
                 bran_refno: wire_refno(branch),
                 support_point: s.point,
                 match_method: s.method,
@@ -335,7 +476,7 @@ fn geometry_stations(
     ctx: &mut Context<'_>,
     segments: &[Segment],
     stations: &mut Vec<Station>,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
     let tolerance = ctx.params.tolerance;
     // 用桥架的实际宽高收候选，只由中心线组成的盒会漏掉在桥架边缘承托的型钢。
     let mut trays = Vec::new();
@@ -351,21 +492,23 @@ fn geometry_stations(
         regions.push(region);
         trays.push((seg, id, region));
     }
-    let mut cache = HashMap::new();
     let known: HashSet<_> = stations.iter().map(|s| s.support).collect();
     let mut extra = HashMap::new();
+    let mut incomplete = false;
     for (el, _) in ctx.candidates(&regions, |n| matches!(n, "SCTN" | "GENSEC"))? {
         let Some(root) = support_root(&el)? else { continue };
-        if known.contains(&root.refno()) {
+        if !ctx.params.review && known.contains(&root.refno()) {
             continue;
         }
         let steel = match surface(ctx, &el) {
             Ok(mesh) => mesh,
             Err(e) => {
+                incomplete = true;
                 ctx.missing(e);
                 continue;
             }
         };
+        let steel_id = el.refno();
         let steel_box = steel.aabb();
         let v = |p: parry3d::math::Point<f32>| DVec3::new(p.x as f64, p.y as f64, p.z as f64);
         let bbox = Aabb::new(v(steel_box.mins), v(steel_box.maxs));
@@ -375,22 +518,50 @@ fn geometry_stations(
                 continue;
             }
             let el = ctx.set.element(*id);
-            let entry = cache.entry(*id).or_insert_with(|| surface(ctx, &el));
+            let entry = surface(ctx, &el);
             let tray = match entry {
                 Ok(mesh) => mesh,
                 Err(e) => {
-                    ctx.missing(e.clone());
+                    incomplete = true;
+                    ctx.missing(e);
                     continue;
                 }
             };
-            if contact(&steel, tray, tolerance)?.is_none() {
+            let Some((gap, intersects)) = contact(&steel, &tray, tolerance)? else {
                 continue;
-            }
+            };
             let (a, b) = axis.unwrap_or((bbox.center(), bbox.center()));
             let (t, u) = crate::spatial::pipe_clearance::segment_closest_params(seg.start, seg.end, a, b);
             let q = seg.start.lerp(seg.end, t);
             let distance = q.distance(a.lerp(b, u));
             let k = root.refno();
+            if ctx.params.review {
+                if gap > review::ZERO_GAP_MM && known.contains(&k) {
+                    continue;
+                }
+                let mut check = review::contact_assessment("section-contact", gap, intersects);
+                if axis.is_none() {
+                    check.flag("approximate_station")
+                }
+                if ctx.incomplete.contains(id) || ctx.incomplete.contains(&steel_id) {
+                    check.flag("geometry_incomplete")
+                }
+                // 相同站位的附件是首选。额外接触须保留真实位置，不能按支架号折成一个。
+                if !stations.iter().any(|s| {
+                    s.support == k && s.method == "atta" && s.order == seg.order && s.point.distance(q) <= 0.1
+                }) {
+                    stations.push(Station {
+                        support: k,
+                        order: seg.order,
+                        t,
+                        point: q,
+                        method: "section-contact",
+                        gap: Some(gap),
+                        review: Some(check),
+                    });
+                }
+                continue;
+            }
             let entry = extra.entry(k).or_insert_with(|| (f64::INFINITY, None));
             if distance < entry.0 {
                 *entry = (
@@ -401,13 +572,15 @@ fn geometry_stations(
                         t,
                         point: q,
                         method: "section-contact",
+                        review: None,
+                        gap: None,
                     }),
                 );
             }
         }
     }
     stations.extend(extra.into_values().filter_map(|(_, s)| s));
-    Ok(())
+    Ok(incomplete)
 }
 /// 在每个支撑点所属的 BRAN 内按路径找邻架，距离取世界系弦长。
 pub fn get_supp_span(set: &Arc<DbSet>, params: &Params) -> ResultSet<Span> {
@@ -425,7 +598,7 @@ pub fn get_supp_span(set: &Arc<DbSet>, params: &Params) -> ResultSet<Span> {
             continue;
         }
         let mut points = Vec::new();
-        for el in set.element(id).members()? {
+        for (member_order, el) in set.element(id).members()?.enumerate() {
             if noun_of(&el)? != "ATTA" {
                 continue;
             }
@@ -435,13 +608,42 @@ pub fn get_supp_span(set: &Arc<DbSet>, params: &Params) -> ResultSet<Span> {
             };
             if let Some(r) = owner
                 && let Some(p) = world_origin(&el)?
-                && let Some(hit) = station(&segments, p, r, "atta")
+                && let Some(hit) = if params.review {
+                    let named = el
+                        .stored_name()?
+                        .is_some_and(|s| s.ends_with("/DATUM") || s.ends_with("/SREF"));
+                    let linked_hanger = if let Some(target) = optional_element(&el, "CREF")? {
+                        soft(optional_element(&target, "HREF"))?
+                            .flatten()
+                            .is_some_and(|v| v.refno() == el.refno())
+                    } else {
+                        false
+                    };
+                    stations::attachment(
+                        &segments,
+                        p,
+                        r,
+                        segments
+                            .iter()
+                            .rev()
+                            .find(|s| s.route_rank <= member_order)
+                            .map(|s| s.order),
+                        named || linked_hanger,
+                    )
+                } else {
+                    station(&segments, p, r, "atta")
+                }
             {
                 points.push(hit)
             }
         }
-        geometry_stations(&mut ctx, &segments, &mut points)?;
-        results.extend(spans(points, support.root.refno(), id));
+        let missing = geometry_stations(&mut ctx, &segments, &mut points)?;
+        if params.review {
+            let incomplete = ctx.missing_index || missing;
+            results.extend(stations::calculate(points, support.root.refno(), id, incomplete));
+        } else {
+            results.extend(spans(points, support.root.refno(), id));
+        }
     }
     ctx.finish(results)
 }
@@ -459,6 +661,8 @@ mod tests {
             end: b,
             order: n,
             noun: "FTUB".into(),
+            od: None,
+            route_rank: n as usize,
         }
     }
     #[test]
@@ -498,5 +702,43 @@ mod tests {
         assert!(spans(all.clone(), id(1), id(98))[0].left.is_none());
         assert!(spans(all.clone(), id(4), id(98))[0].right.is_none());
         assert!(spans(all, id(999), id(98)).is_empty());
+    }
+
+    #[test]
+    fn verified_cylindrical_clamp_requires_matching_diameter_and_axial_coverage() {
+        use aios_surface_clearance::LeafMesh;
+        use parry3d::{
+            math::Point,
+            shape::{TriMesh, TriMeshFlags},
+        };
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for i in 0..64u32 {
+            let angle = f64::from(i) * std::f64::consts::TAU / 64.;
+            for x in [-8., 8.] {
+                positions.push(Point::new(x, (10. * angle.cos()) as f32, (10. * angle.sin()) as f32));
+            }
+            let a = i * 2;
+            let b = ((i + 1) % 64) * 2;
+            triangles.extend([[a, b, a + 1], [b, b + 1, a + 1]]);
+        }
+        let mesh = LeafMesh {
+            refno: "1_3".into(),
+            noun: "PCLA".into(),
+            key: String::new(),
+            model_sesno: None,
+            mesh: Arc::new(TriMesh::with_flags(positions, triangles, TriMeshFlags::empty())),
+        };
+        let mut seg = line(3, -DVec3::X * 100., DVec3::X * 100.);
+        seg.od = Some(20.);
+        let hit = seg.hit(DVec3::ZERO, id(5), 1., Some(DVec3::X)).unwrap();
+        let good = clamp_fit(&mesh, &seg, &hit).unwrap();
+        assert!(good.axial_overlap && good.diameter_match);
+        seg.od = Some(16.);
+        assert!(!clamp_fit(&mesh, &seg, &hit).unwrap().diameter_match);
+        seg.end = DVec3::X * 3.;
+        assert!(!clamp_fit(&mesh, &seg, &hit).unwrap().axial_overlap);
+        seg.od = None;
+        assert!(clamp_fit(&mesh, &seg, &hit).is_none());
     }
 }
