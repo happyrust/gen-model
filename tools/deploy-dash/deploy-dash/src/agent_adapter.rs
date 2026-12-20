@@ -139,6 +139,7 @@ pub fn to_backend(ev: UiEvent) -> Option<BackendEvent> {
 pub fn to_command(cmd: BackendCommand) -> Option<Command> {
     Some(match cmd {
         BackendCommand::Up => Command::Up,
+        BackendCommand::UpLowMemoryOnce => Command::UpLowMemoryOnce,
         BackendCommand::Down { force } => Command::Down { force },
         BackendCommand::RecoverService(s, boot) => Command::RecoverService(svc_of(s)?, boot),
         BackendCommand::StartService(s) => Command::StartService(svc_of(s)?),
@@ -255,6 +256,7 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
         urls: proto::Urls { frontend: s.urls.frontend, backend: s.urls.backend, ops: s.urls.ops, rs_server: s.urls.rs_server },
         lock: proto::LockInfo { held: s.lock.held, command: s.lock.command, pid: s.lock.pid, since: s.lock.since },
         backend: s.backend.map(|b| proto::BackendHealth {
+            resources: b.resources,
             status: b.status,
             degraded_sections: b.degraded_sections,
             mdb_closure_status: b.mdb_closure_status,

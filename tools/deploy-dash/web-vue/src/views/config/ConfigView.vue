@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourcePanel from '../ResourcePanel.vue';
 // 「设置」页（旧页面的 #view-config）：按服务分组（通用、数据库、后端、rs-server、前端），顶上一条吸顶的分组按钮。
 // 读、存、对照别的站点在 configStore；这里管要量页面的几样（旧的 syncCfgOffsets、spyConfigGroups、scrollToConfigGroup），
 // 登记给 configStore 用。表单的值不进状态（契约 C10）：读到设置时写进输入框，保存时从输入框读。
@@ -181,6 +182,10 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
+        <ResourcePanel :form="cfg.resourceState" :disabled="cfg.saving" @refresh="cfg.refreshResources()">
+          <button v-if="cfg.canHotApply" type="button" class="btn-sm ghost" :disabled="cfg.saving" @click="cfg.applyConfig('resources')">应用资源配置</button>
+        </ResourcePanel>
+        <p v-if="cfg.fill.seq && !cfg.resourceState.advice" class="form-note">当前代理或启动脚本未提供 Windows 资源配置。</p>
         <section id="cfg-grp-database" class="cfg-group" :class="{ flash: flashing === 'database' }" data-cfg-grp="database" aria-labelledby="cfg-grp-database-t">
           <header class="cfg-group-head">
             <span class="svc-ico" data-cfg-ico="database" aria-hidden="true"><SvcIcon name="database" /></span>
@@ -189,7 +194,7 @@ onBeforeUnmount(() => {
             <button v-if="cfg.canHotApply" id="btn-cfg-apply-database" type="button" class="btn-sm ghost cfg-group-apply" data-cfg-apply="database" :disabled="cfg.saving" @click="cfg.applyConfig('database')">应用本组</button>
           </header>
           <div class="form-grid">
-            <label for="cfg-db-host">数据库 IP</label><input id="cfg-db-host" type="text" placeholder="默认本机 IP">
+            <label for="cfg-db-host">数据库 IP</label><input id="cfg-db-host" @change="cfg.refreshResources()" type="text" placeholder="默认本机 IP">
             <label for="cfg-port-db">数据库端口</label><input id="cfg-port-db" type="number" min="1" max="65535" placeholder="如 8009">
             <label for="cfg-db-user">数据库用户名</label><input id="cfg-db-user" type="text" placeholder="如 root">
             <label for="cfg-db-pass">数据库密码</label><input id="cfg-db-pass" type="password" autocomplete="new-password" :placeholder="cfg.passPlaceholder">

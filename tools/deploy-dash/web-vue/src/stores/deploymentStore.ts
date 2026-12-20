@@ -41,6 +41,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
   const working = ref(false);
   const configIssue = ref('');
   const directory = ref<DirectoryState>('unknown');
+  const registeredSites = ref<number | null>(null);
   const protectedPorts = ref<number[]>([]);
   const checks = computed(() => connected.value && !status.connView.wrapStale
     ? environmentChecks(st.value, directory.value, protectedPorts.value) : environmentChecks({}, 'unknown', []));
@@ -55,7 +56,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
         if (!Number.isFinite(free) || free < 0) continue;
         notes.push((root ? '部署盘' : '系统盘') + '剩余 ' + free.toFixed(1) + ' GB，' +
           (p.sev === 'bad' ? '低于红线，请先释放空间' : '请留意可用空间'));
-      } else if (p.key === 'mem') notes.push('可提交内存不足，请先释放内存');
+      } else if (p.key === 'mem') notes.push('可提交内存不足，可降低资源预算或错峰运行');
       else if (p.key === 'bemem') notes.push('模型后端内存超限，请检查后端负载');
     }
     return notes.join('。');
@@ -293,6 +294,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
     try {
       if (step.value <= 3) {
         void status.refreshNow();
+        registeredSites.value = null;
         protectedPorts.value = [];
         const root = st.value?.stack?.root;
         directory.value = step.value === 1 && root ? 'checking' : 'unknown';
@@ -305,6 +307,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
         }
         configIssue.value = '正在检查启动配置…';
         const c = await api('/v1/config');
+        if (ticket === revision) registeredSites.value = c?.resource_advice?.registered_sites ?? null;
         if (ticket !== revision) return;
         protectedPorts.value = Array.isArray(c.guard?.protect_ports) ? c.guard.protect_ports : [];
         configIssue.value = c.init?.auto_new || c.init?.dbnums?.length
@@ -476,5 +479,5 @@ export const useDeploymentStore = defineStore('deployment', () => {
   return { active, enter, ready, showPanel, draft, step, first, connected, project, services, essential, busy, configIssue, issue, loading, message,
     serviceIssue, roomRows, roomCount, picked, missing, tasks, inQueue, relatedJob, previews, preview, chosen, opened,
     repairEvidence, repairLoading, repairComparison, inspectRepairs, recheckRepairs, libraryCoverage, resourceNotice,
-    diagnostics, canReport, includeLinked, checks, recommendation, chooseScope, waitingCatalog, quality, panels, coverage, receipt, refresh, go, generate, startServices, openPreview, finish };
+    registeredSites, diagnostics, canReport, includeLinked, checks, recommendation, chooseScope, waitingCatalog, quality, panels, coverage, receipt, refresh, go, generate, startServices, openPreview, finish };
 });

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResourcePanel from '../views/ResourcePanel.vue';
 // 创建站点向导（旧的 #site-modal）。逻辑在 siteStore，这里画弹窗、读写输入框。
 //
 // 输入框的值以页面上的为准，不用 v-model（契约 C10）：挂上去时把读写函数登记给 siteStore，它要用时现读、要改时立刻写。
@@ -118,7 +119,7 @@ function selectAll(e: Event): void {
         <p v-if="v.guided" class="guided-help">默认允许本机和外网访问工程服务。外部连接需有可达地址和授权，公网请通过受控网关或 VPN。数据库保持本机连接，无需开放数据库端口。</p>
         <label for="site-loopback">访问范围</label>
         <div class="select-wrap"><select id="site-loopback" ref="loopbackEl"><option value="true">只有本机（127.0.0.1）</option><option value="false">本机和外网（全部网卡）</option></select></div>
-        <label for="site-db-host">数据库 IP</label><input id="site-db-host" ref="dbHostEl" type="text" :placeholder="v.placeholders.dbHost">
+        <label for="site-db-host">数据库 IP</label><input id="site-db-host" ref="dbHostEl" @change="site.refreshResources()" type="text" :placeholder="v.placeholders.dbHost">
         <label for="site-db-user">数据库用户名</label><input id="site-db-user" ref="dbUserEl" type="text" :placeholder="v.placeholders.dbUser">
         <label for="site-db-pass">数据库密码</label><input id="site-db-pass" ref="dbPassEl" type="password" autocomplete="new-password" :placeholder="v.placeholders.dbPass">
         <label id="site-ports-label">服务端口</label>
@@ -131,6 +132,8 @@ function selectAll(e: Event): void {
         <div v-if="v.guided" class="guided-help">从左到右依次是数据库、模型后端、rs-server（Plant UI）、前端（plant3d-web）。更改端口后请从面板重新打开网页。</div>
         <label id="site-room-wrap" class="check" :aria-disabled="v.roomOff ? 'true' : undefined" :data-tip="v.roomTip || undefined"><input id="site-room-enabled" ref="roomEl" v-checked-attr="true" type="checkbox"><span>本站点有房间（没有房间的站点不勾，后端就不建房间模型）</span></label>
       </div>
+      <ResourcePanel v-if="!v.review && !v.busy && v.gateHidden" :form="site.resourceState"
+        :disabled="v.createBusy || v.loadingDefaults" @refresh="site.refreshResources()" />
       <div id="site-gate" class="cfg-alert site-gate" :class="{ hidden: v.gateHidden }" role="status">
         <AppIcon name="alert" cls="sm" />
         <div class="site-gate-main">

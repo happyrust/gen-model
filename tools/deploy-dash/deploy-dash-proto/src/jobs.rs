@@ -31,6 +31,8 @@ pub struct JobRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_low_memory_once: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_init: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force: Option<bool>,

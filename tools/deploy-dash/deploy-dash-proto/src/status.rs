@@ -174,6 +174,8 @@ pub struct DiskStatus {
 /// 后端 `/api/v1/health` 的摘要（面板 `model::BackendHealth`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::RuntimeResources>,
     pub status: String,
     pub degraded_sections: Vec<String>,
     pub mdb_closure_status: String,

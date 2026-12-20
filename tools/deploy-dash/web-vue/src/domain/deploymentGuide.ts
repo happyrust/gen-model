@@ -91,7 +91,7 @@ export function environmentChecks(status: Environment, directory: DirectoryState
       (threshold > 0 ? '，警戒值 ' + fmtGb(threshold) + ' GB' : '') + (low ? '，' + action : '') });
   }
   resource('部署盘', disk?.free_gb, guard?.min_disk_free_gb || 2, '请清理空间');
-  resource('可提交内存', host?.commit_free_gb, Math.max(guard?.min_commit_free_gb || 0, guard?.abort_commit_free_gb || 0) || 4, '请先释放内存');
+  resource('可提交内存', host?.commit_free_gb, Math.max(guard?.min_commit_free_gb || 0, guard?.abort_commit_free_gb || 0) || 4, '可降低预算或错峰运行');
   const detail = { checking: '正在检查…', missing: '目录不存在或路径无效，请核对安装位置', denied: '无法读取，请检查代理权限',
     readable: '可以读取', unknown: '无法核实，请检查目录或代理权限' }[directory];
   checks.push({ label: '部署目录', detail, tone: directory === 'readable' ? 'ok' : directory === 'missing' || directory === 'denied' ? 'warn' : 'unknown' });

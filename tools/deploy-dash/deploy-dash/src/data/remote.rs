@@ -1402,6 +1402,7 @@ impl Commander {
     fn command(&mut self, cmd: Command) {
         let args = proto::JobArgs::default;
         match cmd {
+            Command::UpLowMemoryOnce => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { allow_low_memory_once: Some(true), ..args() }, true),
             Command::Up => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { no_init: Some(true), ..args() }, false),
             Command::Down { force } => self.job(JobKind::Down, JobKindName::Down, proto::JobArgs { force: Some(force), ..args() }, true),
             Command::StartService(svc) | Command::RecoverService(svc, _) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
@@ -1737,6 +1738,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
         urls: Urls { frontend: s.urls.frontend.clone(), backend: s.urls.backend.clone(), ops: s.urls.ops.clone(), rs_server: s.urls.rs_server.clone() },
         lock: LockInfo { held: s.lock.held, command: s.lock.command.clone(), pid: s.lock.pid, since: s.lock.since.clone() },
         backend: s.backend.as_ref().map(|b| BackendHealth {
+            resources: b.resources.clone(),
             status: b.status.clone(),
             degraded_sections: b.degraded_sections.clone(),
             mdb_closure_status: b.mdb_closure_status.clone(),

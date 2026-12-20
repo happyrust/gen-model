@@ -102,3 +102,26 @@
   .panel-guide .guide-heading > .guide-actions { order:3; width:100% }
   .panel-guide button { white-space:normal; height:auto; min-height:32px }
 }
+
+.resource-panel { margin:16px 0; border-radius:var(--radius); background:var(--soft); padding:14px 16px; font-size:13px; color:var(--ink2) }
+.resource-panel header,.resource-actions,.resource-row,.resource-row label { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center }
+.resource-panel header { color:var(--ink); margin-bottom:12px }
+.resource-panel fieldset { margin:0; padding:0; border:0; min-width:0 }
+.resource-panel input[type=number] { width:86px; max-width:100%; padding:5px 8px; border-radius:6px; border:1px solid var(--line); color:var(--ink); background:var(--raised) }
+.resource-actions input[type=number] { width:62px }
+.resource-panel p { margin:9px 0 }
+.resource-row { padding:9px 0; border-top:1px solid var(--line) }
+.resource-row label { color:var(--ink); min-width:min(258px,100%) }
+.resource-row label span:first-child { min-width:112px }
+.resource-row small { flex:1 1 200px; font-size:12px; line-height:1.5 }
+.resource-row button { margin-left:auto }
+.resource-runtime { display:flex; gap:10px 24px; flex-wrap:wrap; padding:12px 16px; font-size:13px; line-height:1.6 }
+
+@media (min-width: 1000px) {
+  #view-config .resource-row { display:grid; grid-template-columns:265px 84px 135px 1fr }
+  #view-config .resource-row button { margin:0; justify-self:start }
+}
+.resource-panel header > button { margin-left:auto }
+.resource-panel header > strong { color:var(--ink); font-size:16px }
+.resource-panel header > span { font-variant-numeric:tabular-nums }
+.resource-runtime strong { color:var(--ink) }
