@@ -1,4 +1,6 @@
 pub(crate) mod rebuild;
+mod round;
+pub(crate) use round::RoundSource;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -551,22 +553,6 @@ impl IncrementHost {
             }
         }
         self.plane.panel_snapshot(&task_cells, &self.link_gate_state(), compact)
-    }
-
-    /// 合并或已覆盖的行也可能第一次从轮次 0 进入活动数据清单。
-    /// 由控制面在队列锁内比较入队前后的轮次，入口只提供启动放行后的挂起状态。
-    pub(crate) fn adoption_for(
-        found: &DiscoveredBatch,
-        outcome: &EnqueueOutcome,
-        held: bool,
-    ) -> Option<AdoptedRow> {
-        (outcome.entered_epoch && outcome.info.epoch_id == found.epoch_id).then(|| AdoptedRow {
-            dbnum: found.dbnum,
-            task_id: outcome.info.task_id.clone(),
-            phase: found.phase,
-            held,
-            from_epoch: outcome.info.epoch_id,
-        })
     }
 
     pub fn adopt_rows(

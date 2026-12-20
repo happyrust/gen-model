@@ -32,7 +32,7 @@ use tokio::fs::create_dir_all;
 use crate::model_domain::cata_closure::{DependencyScanUpdate, dependency_scan_snapshot};
 use crate::runtime_exec::increment_host::{
     self, BackoffVerdict, BatchIntent, CatalogueCandidate, DataPhase, DiscoveredBatch,
-    Enqueued, IncrementHost, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
+    Enqueued, IncrementHost, RoundSource, Observation, ParkCause, ParkedVerdict, PhaseBlocker, QueueRow,
     TracePoint, WATCH_CONFIG_KEY, is_system_file_name, select_catalogue_candidates,
 };
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
@@ -2686,12 +2686,6 @@ impl<'a> IncrementWatcher<'a> {
         }
         let _activation = self.increment.epoch_activation_guard();
         let active_rows = self.increment.snapshot();
-        // 启动必做（ADR-110）：启动的「必备数据」那一步出结论之前，重扫排出来的 Meta 行不挂起、队列暂停时照样出队——
-        // 不看增量同步开关，也不看 startup_autorun。入队仍按 `hold` 走（不借「真实触发」那条路，那会给整个进程
-        let startup_pending = self.increment.essential_startup_pending();
-        let startup_must = |found: &DiscoveredBatch| {
-            aios_increment::essential::is_startup_must(startup_pending, found.phase)
-        };
         // park 复判（2026-10-28，见 [`park_blocker_before_enqueue`]）：扫描循环判过一次，但从那一判到这里，
         // 另一条发现路排的同右端批次可能刚失败、账本刚写——此刻再排就是同右端第二次。放在 running 闸之前、
         // 都成立。命中的行剔出 `params`、记一条 blocker：正常路随 `install_manifest` 进本轮清单，running 分支
@@ -2760,86 +2754,33 @@ impl<'a> IncrementWatcher<'a> {
                 }
             }
         };
-        if let Some(running) = running_queue_row(&active_rows) {
-            // T-O-2（2026-10-27）：有行在跑时不换 epoch、不换 CATA 依赖清单——换 epoch 会让运行中任务的
-            // `job.epoch_id` 与当前 epoch 不等，它的 `mark_failed` 从此被静默忽略；换清单会改变它读到的闭包。
-            // `phase_blockers` / `shadowed` / `manifest_totals` 仍留待任务终态后的下一次全清单重扫。
-            let active_epoch = self.increment.initialization_snapshot().epoch_id;
-            println!(
-                "[{origin}] 保留活动 epoch={active_epoch}：task {} / dbnum={} 仍在运行；本轮 manifest 留待任务终态后的下一次重扫激活，发现的 {} 条行直接并入活动 epoch",
-                running.task_id,
-                running.dbnum,
-                params.len()
+        let enqueue = |epoch, extend, rows: IndexMap<PathBuf, DiscoveredBatch>| {
+            self.increment.enqueue_round(
+                &_activation, epoch, extend, RoundSource::Discovery { hold }, rows.into_values(),
+                |found, outcome| {
+                    let verb = match outcome.outcome {
+                        Enqueued::New => "新排",
+                        Enqueued::Merged => "并入会话",
+                        Enqueued::AlreadyCovered => "已覆盖",
+                        Enqueued::BehindRunning => "接在运行批次之后",
+                    };
+                    println!(
+                        "[{origin}] dbnum={} {verb}（epoch={epoch}）：sesno {}..={}（task {}，排在第 {} 位）",
+                        found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno,
+                        outcome.info.task_id, outcome.info.position
+                    );
+                },
             );
-            let mut adopted = Vec::new();
-            let mut retried: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
-            let mut startup_marked = false;
-            for (_path, mut found) in params.drain(..) {
-                found.epoch_id = active_epoch;
-                let outcome = self.increment.enqueue(&found, hold);
-                let must = outcome.info.position > 0
-                    && startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
-                let room_must = outcome.info.position > 0
-                    && self.increment.is_queued_startup_room(found.dbnum);
-                startup_marked |= must || room_must;
-                let verb = match outcome.outcome {
-                    Enqueued::New => "新排",
-                    Enqueued::Merged => "并入会话",
-                    Enqueued::AlreadyCovered => "已覆盖",
-                    Enqueued::BehindRunning => "接在运行批次之后",
-                };
-                adopted.extend(IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must)));
-                // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选，避免 Running 覆盖无队列行时误摘。
-                if outcome.info.position > 0 {
-                    retried
-                        .entry(found.dbnum)
-                        .and_modify(|end| *end = (*end).max(found.file_latest_sesno))
-                        .or_insert(found.file_latest_sesno);
-                }
-                let posture = if must {
-                    "，启动必做"
-                } else if hold {
-                    "，挂起待增量触发"
-                } else {
-                    ""
-                };
-                println!(
-                    "[{origin}] dbnum={} {verb}（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}，排在第 {} 位{posture}）",
-                    found.dbnum,
-                    outcome.info.start_sesno,
-                    outcome.info.end_sesno,
-                    outcome.info.task_id,
-                    outcome.info.position
-                );
-            }
-            let counted = self.increment.adopt_rows(active_epoch, adopted);
-            if counted > 0 {
-                sweep_log::note(format!(
-                    "[{origin}] 活动 epoch={active_epoch} 新记账 {counted} 条本轮发现的行（运行中 task {} 不受影响）",
-                    running.task_id
-                ));
-            }
-            // 已通过 park/backoff 闸并确有 Queued 行撑着屏障的库：记账在前、并发双检未停跑/退避后摘除该库此前失败留在活动 epoch 里的
-            // scoped 阻断，否则同相重试会被旧阻断按在队列里直至下一次整面重扫。
-            for (dbnum, end_sesno) in retried {
-                if self
-                    .increment
-                    .is_batch_failure_blocked_for_end(dbnum, end_sesno)
-                {
-                    continue;
-                }
-                let lifted = self.increment.lift_scoped_blockers(active_epoch, dbnum);
-                if lifted > 0 {
-                    sweep_log::note(format!(
-                        "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={active_epoch} 里的 {lifted} 条阻断"
-                    ));
-                }
-            }
+        };
+        // 在途任务使用当前依赖清单和轮次。其它库仍可入队。
+        if let Some(running) = running_queue_row(&active_rows) {
+            let active_epoch = self.increment.initialization_snapshot().epoch_id;
+            sweep_log::note(format!(
+                "[{origin}] 任务 {} 正在运行，保留依赖清单，向活动轮次 {active_epoch} 并入 {} 行",
+                running.task_id, params.len()
+            ));
+            enqueue(active_epoch, true, params);
             lift_skipped_meta_blockers(active_epoch);
-            // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
-            if startup_marked || self.increment.has_queued_startup_room() {
-                self.increment.arm_phase();
-            }
             return;
         }
         let installed = manifest_update.install();
@@ -2865,7 +2806,6 @@ impl<'a> IncrementWatcher<'a> {
                      {added_shadowed} 条遮蔽（别的库的账不动）"
                 ));
             }
-            lift_skipped_meta_blockers(active_epoch);
             active_epoch
         } else {
             let epoch_id = self.increment.begin_discovery();
@@ -2876,76 +2816,9 @@ impl<'a> IncrementWatcher<'a> {
             self.increment.set_shadowed(epoch_id, shadowed);
             epoch_id
         };
-        // 并入路的阶段计数只能由 `adopt_rows` 记：`install_manifest` 那一套是整份替换，
-        let mut adopted = Vec::new();
-        let mut retried: std::collections::BTreeMap<u32, i32> = std::collections::BTreeMap::new();
-        let mut startup_marked = false;
-        for (_path, mut found) in params.drain(..) {
-            found.epoch_id = epoch_id;
-            let outcome = self.increment.enqueue(&found, hold);
-            let must = outcome.info.position > 0
-                && startup_must(&found) && self.increment.mark_startup_essential(found.dbnum);
-            let room_must = outcome.info.position > 0
-                && self.increment.is_queued_startup_room(found.dbnum);
-            startup_marked |= must || room_must;
-            let verb = match outcome.outcome {
-                Enqueued::New => "新排",
-                Enqueued::Merged => "并入会话",
-                Enqueued::AlreadyCovered => "已覆盖",
-                Enqueued::BehindRunning => "接在运行批次之后",
-            };
-            if merge_into_active {
-                adopted.extend(IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must)));
-            }
-            // 仅当 Queue 中确实存在该库的 Queued 行（position > 0）时才纳入摘阻断候选。
-            if merge_into_active && outcome.info.position > 0 {
-                retried
-                    .entry(found.dbnum)
-                    .and_modify(|end| *end = (*end).max(found.file_latest_sesno))
-                    .or_insert(found.file_latest_sesno);
-            }
-            let posture = if must {
-                "，启动必做"
-            } else if hold {
-                "，挂起待增量触发"
-            } else {
-                ""
-            };
-            println!(
-                "[{origin}] dbnum={} {verb}：sesno {}..={}（task {}，排在第 {} 位{posture}）",
-                found.dbnum,
-                outcome.info.start_sesno,
-                outcome.info.end_sesno,
-                outcome.info.task_id,
-                outcome.info.position
-            );
-        }
+        enqueue(epoch_id, merge_into_active, params);
         if merge_into_active {
-            let counted = self.increment.adopt_rows(epoch_id, adopted);
-            if counted > 0 {
-                sweep_log::note(format!(
-                    "[{origin}] 快道并入活动 epoch={epoch_id} 新记账 {counted} 条本轮发现的行"
-                ));
-            }
-            for (dbnum, end_sesno) in retried {
-                if self
-                    .increment
-                    .is_batch_failure_blocked_for_end(dbnum, end_sesno)
-                {
-                    continue;
-                }
-                let lifted = self.increment.lift_scoped_blockers(epoch_id, dbnum);
-                if lifted > 0 {
-                    sweep_log::note(format!(
-                        "[{origin}] dbnum={dbnum} 重新排上了，摘掉它上一次失败留在活动 epoch={epoch_id} 里的 {lifted} 条阻断"
-                    ));
-                }
-            }
-        }
-        // 有行标成了「启动必做」：清单要是整份挂着（startup_autorun = false），拨到运行，Meta 相才过得了阶段闸。
-        // 行各自的挂起不动——设计库的行照旧等触发；Meta 相跑完换阶段重扫，那一轮没有标记行，清单回到「等触发」。
-        if startup_marked || self.increment.has_queued_startup_room() {
-            self.increment.arm_phase();
+            lift_skipped_meta_blockers(epoch_id);
         }
         // 本轮没再扫到、却还排在队里的行（别的发现轮排的，典型是 `/update/execute` 排的
         // 从未初始化库，而本轮 auto_initialize_new_dbnums 关着不入队）：盖成本轮 epoch，

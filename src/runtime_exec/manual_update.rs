@@ -22,7 +22,7 @@ use surrealdb::sql::Thing;
 use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::runtime_exec::increment_host::{
-    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost,
+    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, RoundSource,
     ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased, PhaseBlocker,
     ShadowedCandidate, TracePoint,
 };
@@ -2588,24 +2588,9 @@ impl<'a> ManualUpdateService<'a> {
                 self.increment.set_shadowed(epoch_id, shadowed);
                 epoch_id
             };
-            for mut found in to_enqueue {
-                found.epoch_id = epoch_id;
+            let entry = if source.is_manual() { RoundSource::Manual } else { RoundSource::Node };
+            self.increment.enqueue_round(&_activation, epoch_id, extend, entry, to_enqueue, |found, outcome| {
                 let dbnum = found.dbnum;
-                // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
-                // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
-                let outcome = self.increment.enqueue(&found, false);
-                if extend && let Some(row) = IncrementHost::adoption_for(&found, &outcome, false) {
-                    self.increment.adopt_rows(epoch_id, [row]);
-                }
-                // 只有确有后继行的显式重试才可清除该库的失败账。
-                if source.is_manual() && outcome.info.position > 0 {
-                    self.increment.reset_batch_failure(dbnum);
-                    if extend {
-                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
-                    }
-                }
-                // `previous_observed_sesno` 是 `merged_sesnos` 的基线，入队时冻结、随
-                // 队列行传给 worker，此后只活在内存里。2026-08-17 的九场景全红就是栽在
                 self.increment.debug_trace(TracePoint::Enqueue, dbnum, || {
                     serde_json::json!({
                         "intent": format!("{:?}", found.intent),
@@ -2621,7 +2606,7 @@ impl<'a> ManualUpdateService<'a> {
                     Enqueued::Merged => receipt.merged.push(outcome.info),
                     Enqueued::AlreadyCovered => receipt.already_covered.push(dbnum),
                 }
-            }
+            });
             source.tag_target(&self.increment, &receipt);
             // 启动 / 周期重扫排下、本次没勾到的行：盖成本轮 epoch，别让它们等下一次重扫。
             self.increment
@@ -2865,34 +2850,18 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 epoch
             };
-            let mut adopted = Vec::new();
-            let mut retried = Vec::new();
-            for mut found in data {
-                found.epoch_id = epoch_id;
-                let outcome = self.increment.enqueue(&found, false);
-                self.increment.mark_startup_room(found.dbnum);
-                if extend {
-                    adopted.extend(IncrementHost::adoption_for(&found, &outcome, false));
-                    if outcome.info.position > 0 {
-                        retried.push((found.dbnum, found.file_latest_sesno));
-                    }
-                }
-                println!(
-                    "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
-                    found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
-                );
-            }
-            if extend {
-                self.increment.adopt_rows(epoch_id, adopted);
-                for (dbnum, end) in retried {
-                    if !self.increment.is_batch_failure_blocked_for_end(dbnum, end) {
-                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
-                    }
-                }
-            } else {
+            self.increment.enqueue_round(
+                &_activation, epoch_id, extend, RoundSource::StartupRoom, data,
+                |found, outcome| {
+                    println!(
+                        "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
+                        found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
+                    );
+                },
+            );
+            if !extend {
                 self.increment.adopt_stale_rows_into("startup-room", epoch_id);
             }
-            self.increment.arm_phase();
         }
         self.increment.wake();
         targets
