@@ -144,12 +144,15 @@ pub(super) fn snapshot(
         Some(seal) => seal,
         None => &SessionSeal::capture(f)?,
     };
-    let stamp = f
+    // An append may have rewritten the original END/CLAIM words. Only use the
+    // revalidated view to locate the page. The copy must still match the old seal.
+    let verified = reopen(f, Some(seal))?;
+    let stamp = verified
         .session_chain()?
         .into_iter()
         .find(|s| s.sesno == f.target_sesno())
         .context("目标版本不存在")?;
-    let mut src = File::open(f.path())?;
+    let mut src = File::open(verified.path())?;
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

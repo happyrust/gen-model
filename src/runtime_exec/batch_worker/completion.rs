@@ -8,6 +8,7 @@ pub(super) const RECOVERY_NOTE: &str = "下次开工若写入标记仍为 writin
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskCompletion {
+    ModelStamped,
     Committed,
     MarkerOnly,
     LinkLost,
@@ -15,8 +16,12 @@ pub(super) enum TaskCompletion {
 }
 
 impl TaskCompletion {
+    pub(super) fn committed(self) -> bool {
+        matches!(self, Self::Committed | Self::ModelStamped)
+    }
+
     pub(super) fn can_clear_handoff(self) -> bool {
-        self == Self::Committed
+        self.committed()
     }
 
     pub(super) fn can_read_verdict(self) -> bool {
@@ -34,6 +39,7 @@ pub(super) async fn finish<Fut>(
 where
     Fut: std::future::Future<Output = anyhow::Result<TaskEndReceipt>>,
 {
+    let requested_stamp = end.model_stamps();
     let TaskEnd {
         dbnum,
         target_sesno,
@@ -43,6 +49,7 @@ where
     match commit(end, "收尾那一笔").await {
         Ok(receipt) => {
             if receipt.blocked_by_data {
+                *status = ManualUpdateStatus::Partial;
                 warnings.push(format!(
                     "模型水位被数据水位闸挡下（applied_sesno < {target_sesno}），这一版 model_sesno 未盖 dbnum={dbnum}"
                 ));
@@ -55,6 +62,13 @@ where
                          越过库上 model_sesno={:?}，模型水位与落款未盖 dbnum={}",
                     receipt.model_sesno, dbnum
                 ));
+            }
+            if requested_stamp && !receipt.blocked_by_data && !receipt.model_watermark_discontinuous {
+                if receipt.model_sesno.is_some_and(|sesno| sesno >= target_sesno) {
+                    return TaskCompletion::ModelStamped;
+                }
+                *status = ManualUpdateStatus::Partial;
+                warnings.push(format!("模型水位未确认到目标会话 {target_sesno}，dbnum={dbnum}"));
             }
             return TaskCompletion::Committed;
         }
@@ -147,6 +161,40 @@ mod tests {
                 }
             );
             assert_eq!(warnings.len(), usize::from(discontinuous));
+        }
+    }
+
+    #[test]
+    fn verification_requires_the_primary_commit_with_or_without_a_model_stamp() {
+        use TaskCompletion::*;
+        for result in [Committed, ModelStamped] {
+            assert!(result.committed());
+        }
+        for result in [MarkerOnly, LinkLost, Unconfirmed] {
+            assert!(!result.committed());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_confirmed_stamp_counts_as_model_delivery() {
+        for observed in [None, Some(8), Some(9), Some(10)] {
+            let mut task = end();
+            task.model.as_mut().unwrap().all_roots_ok = true;
+            let mut status = ManualUpdateStatus::Success;
+            let mut warnings = Vec::new();
+            let outcome = finish(task, &mut status, &mut warnings, |_, _| async move {
+                Ok(TaskEndReceipt { model_sesno: observed, ..Default::default() })
+            }).await;
+            if observed.is_some_and(|value| value >= 9) {
+                assert_eq!(outcome, TaskCompletion::ModelStamped);
+                assert!(outcome.committed() && outcome.can_clear_handoff());
+                assert_eq!(status, ManualUpdateStatus::Success);
+                assert!(warnings.is_empty());
+            } else {
+                assert_eq!(outcome, TaskCompletion::Committed);
+                assert_eq!(status, ManualUpdateStatus::Partial);
+                assert_eq!(warnings.len(), 1);
+            }
         }
     }
 

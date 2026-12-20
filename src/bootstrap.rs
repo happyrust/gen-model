@@ -1253,7 +1253,8 @@ async fn run_ingest_runtime(
             let batch_in_flight = increment
                 .snapshot()
                 .iter()
-                .any(|row| matches!(row.state, "queued" | "running"));
+                .any(|row| row.state == "running" || (row.state == "queued"
+                    && (row.intent != "model_only" || crate::options::model_incremental())));
             if startup_data_wait_is_stalled(&snapshot, batch_in_flight) {
                 stalled_secs += 60;
             } else {
@@ -1525,7 +1526,8 @@ async fn wait_for_room_dbnums_settled(
         let pending: Vec<u32> = increment
             .snapshot()
             .into_iter()
-            .filter(|row| target_set.contains(&row.dbnum) && row.state != "held")
+            .filter(|row| target_set.contains(&row.dbnum) && row.state != "held"
+                && (row.intent != "model_only" || row.state == "running" || crate::options::model_incremental()))
             .map(|row| row.dbnum)
             .collect();
         if pending.is_empty() {

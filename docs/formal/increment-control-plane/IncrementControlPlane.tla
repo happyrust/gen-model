@@ -187,13 +187,24 @@ OverlayWholeModel ==
 
 KeepModelAfterCoveredWindow ==
     /\ desiRowState = "queued"
-    /\ wholeDue
-    /\ ~modelOnly
+    /\ wholeDue /\ ~modelOnly
     /\ modelOnly' = TRUE
-    /\ desiRowState' = "queued"
+    /\ desiRowEpoch' = 0
+    /\ IF desiRowEpoch = epoch THEN
+          /\ desiPending' = 0
+          /\ currentPhase' = MinPhase(metaPending, 0, wholeDesiBlocker)
+          /\ dataReady' = (currentPhase' = "none")
+          /\ status' = IF dataReady' THEN "data_ready" ELSE status
+       ELSE UNCHANGED <<status, currentPhase, desiPending, dataReady>>
+    /\ UNCHANGED <<epoch, metaPending, desiRowState, modelPhaseOpen, modelInFlight,
+                   modelReady, wholeDesiBlocker, lastDispatchBad, wholeDue>>
+
+DispatchStandaloneModel ==
+    /\ modelOnly /\ wholeDue /\ desiRowEpoch = 0
+    /\ ~modelInFlight /\ ~wholeDesiBlocker /\ metaPending = 0 /\ status # "discovering"
+    /\ modelOnly' = FALSE /\ wholeDue' = FALSE /\ desiRowState' = "none"
     /\ UNCHANGED <<epoch, status, currentPhase, metaPending, desiPending, desiRowEpoch,
-                   dataReady, modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker,
-                   lastDispatchBad, wholeDue>>
+                   dataReady, modelPhaseOpen, modelInFlight, modelReady, wholeDesiBlocker, lastDispatchBad>>
 
 \* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_failed (whole-phase Design blocker)
 \* Recomputes current_phase via MinPhase so earlier pending/blocked phases keep priority.
@@ -233,6 +244,7 @@ EndFullModel ==
 \* crates/aios-increment/src/phase.rs :: PhaseCoordinator::mark_model_ready
 \* Checks data_ready, model_phase_open, and ~model_in_flight before entering model_ready.
 MarkModelReady ==
+    /\ ~wholeDue
     /\ UNCHANGED <<wholeDue, modelOnly>>
     /\ dataReady
     /\ modelPhaseOpen
@@ -260,6 +272,7 @@ Next ==
     \/ RetireCoveredDesignWindow
     \/ OverlayWholeModel
     \/ KeepModelAfterCoveredWindow
+    \/ DispatchStandaloneModel
     \/ MarkDesignWholePhaseFailed
     \/ BeginFullModel
     \/ EndFullModel
@@ -287,13 +300,13 @@ TypeOK ==
 
 WholeModelPreserved ==
     /\ (wholeDue => desiRowState = "queued")
-    /\ (modelOnly => wholeDue)
+    /\ (modelOnly => (wholeDue /\ desiPending = 0 /\ desiRowEpoch = 0))
 
 EpochGatePreserved ==
-    wholeDue => desiRowEpoch # 0
+    wholeDue => ((desiRowEpoch = 0) <=> modelOnly)
 
 ModelMergeKeepsDataEpoch ==
-    desiRowState = "queued" => desiRowEpoch # 0
+    (desiRowState = "queued" /\ ~modelOnly) => desiRowEpoch # 0
 
 PhaseBarrierRespected ==
     ~lastDispatchBad

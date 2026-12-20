@@ -736,6 +736,7 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
         assert!(
             region.contains(".with_dbnum(")
                 || region.contains(".scoped_to(")
+                || region.contains("parked_dbnum_blocker(phase, db_no, &project, parked.streak)")
                 || (region.contains("SYS 文件解析失败:") && region.contains(".with_project(")),
             "阶段 blocker 必须带 dbnum；SYS 头损坏、库号未知时必须带 project: {region}"
         );
@@ -792,7 +793,7 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
         rest = &after[enqueue.len()..];
     }
     assert!(!body.contains("self.increment.enqueue(&found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
-    assert_eq!(body.matches("held: hold && !(must || room_must),").count(), 2, "记账时带标记的行不算挂起");
+    assert_eq!(body.matches("IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must))").count(), 2, "记账时带标记的行不算挂起");
     assert_eq!(
         body.matches("if startup_marked || self.increment.has_queued_startup_room() {").count(),
         2,
@@ -802,8 +803,7 @@ fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
 }
 
 /// 再判一次 `batch_failure_parked`，命中的行剔出 `params`、记一条 blocker：两条 drain（running 分支与正常路）
-/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 用 HEAD
-/// 已有的 `with_dbnum` 带库号（不依赖未提交的 `scoped_to`，blocker 挡整相而非只挡本库，好让本修复能独立落到
+/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 由下面的行为测试覆盖。
 #[test]
 fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time() {
     let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
@@ -826,13 +826,37 @@ fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time
         + body[install..].find("self.increment.enqueue(&found, hold)").expect("正常路入队");
     assert!(recheck < install && install < normal_enqueue, "正常路：复判要在装清单之前，命中的 blocker 才进得了清单: {body}");
 
-    // 闸前复判用的 helper：库号用 HEAD 已有的 with_dbnum 带（不依赖未提交的 scoped_to，blocker 挡整相而非
-    let helper = pin_slice(&source, concat!("fn ", "park_blocker_before_enqueue("), "\n}\n");
-    assert!(
-        helper.contains(".with_dbnum(found.dbnum)") && !helper.contains(".scoped_to("),
-        "park blocker 要用 HEAD 已有的 with_dbnum 带库号，不得依赖未提交的 scoped_to: {helper}"
-    );
-    assert!(helper.contains("record_park(") && helper.contains("first_notice"), "首次命中要落盘 park 记录，与扫描循环同口径: {helper}");
+    use aios_increment::{phase::PhaseCoordinator, DataPhase::Design};
+    for merge in [false, true] {
+        let mut phase = PhaseCoordinator::default();
+        let epoch = phase.begin_discovery();
+        let found = aios_increment::DiscoveredBatch {
+            dbnum: 8000, project: "AMS".into(), phase: Design, db_type: "DESI".into(),
+            intent: aios_increment::BatchIntent::ApplyWindow, epoch_id: epoch,
+            applied_sesno: 725, file_latest_sesno: 727, previous_observed_sesno: 725,
+            path: "ams8000_0001".into(), file_name: "ams8000_0001".into(),
+            model_start_sesno: None, first_pending_sesno_time: None, file_latest_sesno_time: None,
+            reinit_requested: false, regen_roots: vec![], catalogue_stamps: Default::default(),
+        };
+        let parked = aios_increment::ParkedVerdict {
+            streak: 3, park_after: 3, cause: aios_increment::ParkCause::DataBatch,
+            first_notice: false, end_sesno: 727, last_reason: "test".into(),
+            first_at: String::new(), last_at: String::new(),
+        };
+        let blocker = super::super::park_blocker_before_enqueue("test", &found, &parked);
+        assert_eq!(blocker.project.as_deref(), Some("AMS"));
+        if merge {
+            phase.install_manifest(epoch, [Design], false, []);
+            phase.merge_blockers(epoch, [blocker]);
+        } else {
+            phase.install_manifest(epoch, [Design], false, [blocker]);
+        }
+        assert!(!phase.allows_dbnum(Design, epoch, Some(8000)));
+        assert!(phase.allows_dbnum(Design, epoch, Some(7997)));
+        assert_eq!(phase.lift_scoped_blockers(epoch, 7997), 0);
+        assert_eq!(phase.lift_scoped_blockers(epoch, 8000), 1);
+        assert!(phase.allows_dbnum(Design, epoch, Some(8000)));
+    }
 }
 
 #[test]
@@ -1493,7 +1517,9 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
             rev: 1,
         },
     );
+    let mut state = super::super::HeaderProbeState::default();
     let picked = super::super::select_header_probe_targets(
+        &mut state,
         &increment,
         &candidates,
         &[hot_dir.clone()],
@@ -1518,8 +1544,96 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
         );
     }
     increment.set_watch_policy(Vec::new(), Origin::Config);
-    let capped = super::super::select_header_probe_targets(&increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
+    let capped = super::super::select_header_probe_targets(&mut state, &increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
     assert_eq!(capped.len(), super::super::MAX_HEADER_PROBE_PATHS);
+}
+
+#[test]
+fn probe_rotates_across_tiers_and_survives_failures_and_directory_changes() {
+    use crate::runtime_exec::increment_host::IncrementHost;
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = IncrementHost::for_tests();
+    let dirs = [PathBuf::from("/share/ams000")];
+    for count in [10usize, 32, 41, 100, 1000] {
+        let mut state = HeaderProbeState::default();
+        let mut candidates: BTreeMap<_, _> = (0..count).map(|i| {
+            (dirs[0].join(format!("db{i}")), CachedProbeCandidate {
+                db_type: if i + 1 == count { "SYST" } else { "DESI" }.into(),
+                db_no: 7000 + i as u32, in_scope: true, sesno: Some(1), rev: 1,
+            })
+        }).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count.div_ceil(32) {
+            let batch = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+            assert_eq!(batch.len(), count.min(32));
+            assert_eq!(batch.iter().map(|r| &r.0).collect::<std::collections::HashSet<_>>().len(), batch.len());
+            for (path, _, rev) in batch {
+                seen.insert(path.clone());
+                state.sync_from_cached(&path, 1, rev);
+                state.apply_probe_results(vec![(path, Err("offline".into()))]);
+            }
+        }
+        assert_eq!(seen.len(), count);
+        // 从任意相位连续取多轮。每个库每两次被选中的间隔均受预算约束。
+        let mut last = BTreeMap::new();
+        let mut max_gap = 0;
+        for round in 0..(3 * count.div_ceil(32)) {
+            for (path, _, _) in select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32) {
+                if let Some(prev) = last.insert(path, round) {
+                    max_gap = max_gap.max(round - prev);
+                }
+            }
+        }
+        assert_eq!(last.len(), count);
+        assert_eq!(max_gap, count.div_ceil(32));
+        eprintln!("[header-probe] candidates={count} max_gap_rounds={max_gap}");
+        let old = dirs[0].join("db0");
+        let new = dirs[0].join("replaced");
+        let mut v = candidates.remove(&old).unwrap();
+        v.rev = 2;
+        candidates.insert(new.clone(), v);
+        let next = (0..count.div_ceil(32)).flat_map(|_| {
+            select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32)
+        }).collect::<Vec<_>>();
+        assert!(next.iter().any(|r| r.0 == new && r.2 == 2));
+        assert!(!state.last_sesnos.contains_key(&old));
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
+}
+
+#[test]
+fn probe_resumes_after_empty_round_and_rejects_late_or_removed_candidates() {
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = crate::runtime_exec::increment_host::IncrementHost::for_tests();
+    let dirs = [PathBuf::from("share")];
+    let path = |id| dirs[0].join(format!("db{id:02}"));
+    let mut candidates: BTreeMap<_, _> = (1..=41u32).map(|id| (path(id), CachedProbeCandidate {
+        db_type: "DESI".into(), db_no: 7000 + id, in_scope: true, sesno: Some(5), rev: 1,
+    })).collect();
+    let mut state = HeaderProbeState::default();
+    let first = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(first.last().unwrap().0, path(32));
+    state.sync_from_cached(&path(1), 5, 1);
+    for _ in 0..2 {
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
+    let next = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    let expected: Vec<_> = (33..=41).chain(1..=23).map(path).collect();
+    assert_eq!(next.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), expected);
+    candidates.remove(&path(33));
+    candidates.get_mut(&path(34)).unwrap().rev = 2;
+    state.sync_from_cached(&path(34), 9, 2);
+    let heads = [
+        (path(33), Ok(6)), (path(34), Ok(6)), (path(35), Ok(6)), (path(36), Err("offline".into())),
+    ].into_iter().collect();
+    assert_eq!(state.finish_round(next, heads, &candidates), vec![path(35)]);
+    assert!(!state.last_sesnos.contains_key(&path(33)));
+    assert_eq!(state.last_sesnos[&path(34)], (9, 2));
+    assert_eq!(state.last_sesnos[&path(36)], (5, 1));
+    let following = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(following[0].0, path(24));
 }
 
 #[tokio::test]

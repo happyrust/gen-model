@@ -11,6 +11,7 @@ pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
 mod write_batch;
+mod room_assignments;
 mod site_access;
 mod room_overview;
 pub mod handlers;
@@ -649,6 +650,12 @@ async fn serve_with_ready(
         .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
         .route("/api/v1/rooms/overview", get(room_overview::get_overview))
+        .route("/api/v1/rooms/assignments/preview", post(room_assignments::preview))
+        .route("/api/v1/rooms/assignments/apply", post(room_assignments::apply))
+        .route("/api/v1/rooms/assignments/revert", post(room_assignments::revert))
+        .route("/api/v1/rooms/assignments/review", post(room_assignments::review))
+        .route("/api/v1/rooms/assignments/history", get(room_assignments::history))
+        .route("/api/v1/rooms/assignments/resolve", post(room_assignments::resolve))
         .route("/api/v1/site-access/check", post(site_access::check))
         .route("/api/v1/model/write-batch", post(write_batch::models))
         .route("/api/v1/update/execute-batch", post(write_batch::updates))
@@ -874,6 +881,26 @@ async fn serve_with_ready(
             get(handlers::spatial_pipe_clearance),
         )
         .route("/api/v1/spatial/branch-structure-clearance", post(handlers::spatial_branch_structure))
+        .route(
+            "/api/v1/spatial/support-position",
+            get(handlers::spatial_support_position),
+        )
+        .route(
+            "/api/v1/spatial/support-panel",
+            get(handlers::spatial_support_panel),
+        )
+        .route(
+            "/api/v1/spatial/support-panel-offset",
+            get(handlers::spatial_support_panel_offset),
+        )
+        .route(
+            "/api/v1/spatial/pcla-component",
+            get(handlers::spatial_pcla_component),
+        )
+        .route(
+            "/api/v1/spatial/support-span",
+            get(handlers::spatial_support_span),
+        )
         .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
@@ -1489,6 +1516,10 @@ mod tests {
             "\"/api/v1/spatial/rooms/{refno}/tree\",\n            get(handlers::spatial_room_tree)",
         ] {
             assert!(serve.contains(route), "missing spatial GET route: {route}");
+        }
+        for suffix in ["support-position", "support-panel", "support-panel-offset", "pcla-component", "support-span"] {
+            assert!(serve.contains(&format!("\"/api/v1/spatial/{suffix}\"")));
+            assert!(serve.contains(&format!("get(handlers::spatial_{})", suffix.replace('-', "_"))));
         }
         // 包络姿态和分批沿线测量使用只读 POST，其余空间端点继续限制为 GET。
         assert!(serve.contains("\"/api/v1/spatial/envelope-clearance\", post(handlers::spatial_envelope)"));

@@ -571,7 +571,8 @@ fn the_whole_library_eligibility_is_decided_in_one_place() {
         (BatchIntent::ModelOnly, None, true),
         (BatchIntent::ModelOnly, Some(0), true),
         (BatchIntent::ModelOnly, Some(20), false),
-        (BatchIntent::Reinitialize, Some(0), false),
+        (BatchIntent::Reinitialize, Some(0), true),
+        (BatchIntent::Reinitialize, None, false),
     ] {
         assert_eq!(intent.requests_full_model(floor), full);
     }
@@ -725,26 +726,64 @@ fn generation_paths_tell_the_ledger_whose_fault_a_failure_is() {
 
 #[test]
 fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
-    let receipt = DataBatchTaskResult {
-        project: "AvevaMarineSample".into(),
-        status: ManualUpdateStatus::Success,
-        batch: None,
-        units: Vec::new(),
-        warnings: Vec::new(),
-        model_verdict: Some("in_sync".into()),
-        model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
-        remainder_task_id: Some("next".into()),
-        model_phase: ModelPhase::Skipped,
-        room_recompute: None,
-        room_generation_at_start: None,
-        room_calculator: None,
-        consumed_handoff_generation: None,
-    };
-    let json = serde_json::to_value(receipt).expect("task receipt serializes");
+    let mut receipt = model_receipt_fixture();
+    receipt.remainder_task_id = Some("next".into());
+    let json = serde_json::to_value(&receipt).expect("task receipt serializes");
+    assert!(json.get("model_execution").is_none());
+    let handoff = runner::model_request_receipt(&mut receipt);
+    assert_eq!(handoff["model_request_outcome"], "handed_off");
+    assert_eq!(handoff["model_successor_task_id"], "next");
+    receipt.remainder_task_id = None;
+    let skipped = runner::model_request_receipt(&mut receipt);
+    assert_eq!(skipped["model_request_outcome"], "not_executed");
+    assert_eq!(receipt.status, ManualUpdateStatus::Partial);
+    receipt.status = ManualUpdateStatus::Success;
+    receipt.model_phase = ModelPhase::WholeLibrary;
+    receipt.model_execution = ModelExecution { planned: Some(0), stamped: true };
+    let empty = runner::model_request_receipt(&mut receipt);
+    assert_eq!(empty["model_request_outcome"], "covered");
+    receipt.model_execution.planned = Some(1);
+    let missing = runner::model_request_receipt(&mut receipt);
+    assert_eq!(missing["model_request_outcome"], "partial");
+    assert_eq!(receipt.status, ManualUpdateStatus::Partial);
     assert_eq!(json["model_verdict"], "in_sync");
     assert_eq!(json["remainder_task_id"], "next");
     assert_eq!(json["model_caught_up_at"], "2026-09-05T17:01:43Z");
     assert!(json.get("room_calculator").is_none() && json.get("room_recompute").is_none(), "执行体内部的接力（计算器、重算请求）不进回执: {json}");
+}
+
+#[test]
+fn unknown_plan_is_not_an_empty_window_and_missing_roots_block_the_stamp() {
+    let mut result = model_receipt_fixture();
+    result.model_phase = ModelPhase::WholeLibrary;
+    result.check_model_plan();
+    assert_eq!(result.status, ManualUpdateStatus::Partial);
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "partial");
+
+    result.units = (1..=952)
+        .map(|id| super::unit(&format!("24384/{id}"), UnitGenStatus::Generated))
+        .collect();
+    result.model_execution.planned = Some(953);
+    result.status = ManualUpdateStatus::Success;
+    result.check_model_plan();
+    assert!(!batch_round_complete(Some(727), 727, result.status, &result.units));
+    let missing = runner::model_request_receipt(&mut result);
+    assert_eq!(missing["model_roots_planned"], 953);
+    assert_eq!(missing["model_roots_succeeded"], 952);
+    assert_eq!(missing["model_request_outcome"], "partial");
+
+    result.units.push(super::unit("24384/953", UnitGenStatus::Generated));
+    result.status = ManualUpdateStatus::Success;
+    result.check_model_plan();
+    assert_eq!(result.status, ManualUpdateStatus::Success);
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "partial");
+    result.status = ManualUpdateStatus::Success;
+    result.model_execution.stamped = true;
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "covered");
+    result.units[0].status = UnitGenStatus::Failed;
+    let failed = runner::model_request_receipt(&mut result);
+    assert_eq!(failed["model_roots_succeeded"], 952);
+    assert_eq!(failed["model_request_outcome"], "partial");
 }
 
 /// 相位完成还没看清楚）；环境变量改名后旧名仍被沿用并**报告**出来——静默忽略
@@ -842,7 +881,7 @@ fn the_session_budget_is_wired_into_execute_and_remainder_requeue() {
     );
     let executor = pin_slice(&source, "async fn execute_frozen_batch(", "\npub(crate) fn window_remainder_batch(");
     let body_call = executor
-        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await").expect("执行体调用");
+        .find("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,").expect("执行体调用");
     let tail = &executor[body_call..];
     let applied_only = tail.find(".filter(|batch| batch.status == BatchStatus::Applied)").expect("余量判定只看已应用的数据批次");
     let caught_up = tail.find("committed_end_sesno < file_latest_sesno").expect("提交后必须判断追平与否");
@@ -934,7 +973,7 @@ fn the_write_marker_lands_before_the_first_write_and_after_the_rollback() {
     let recovery_read = at("aios_increment::write_state::load_on(env.db, job.dbnum).await");
     let recovery_intent = at("effective_job.verify_write_state(prior_marker.as_ref())");
     let mark = at("aios_increment::write_state::mark_writing_on(");
-    let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings)");
+    let body_call = at("execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings,");
     let model_only = at("execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new())");
     assert!(recovery_read < recovery_intent && recovery_intent < mark, "先裁决整库恢复、再落标记: {body}");
     assert!(!body.contains("rollback_if_writing") && !body.contains("rollback_to_watermark"), "执行体不得再走按会话局部回滚: {body}");

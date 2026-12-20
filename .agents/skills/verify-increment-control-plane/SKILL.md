@@ -43,21 +43,22 @@ Advance `sync_commit` only after the Rust checker and both protocol models have 
 | `ModelReadyExcludesInFlight` | `model_ready` must never become `true` while `model_in_flight` is `true` (and implies `status == "model_ready"` and settled data/reconcile/room barriers). Breaking this unlocks post-processing mid-rebuild. | `bmc_model_ready_safety_under_full_model_inflight` | `ModelReadyExcludesInFlight` |
 | `BlockerKeepsEarliestPhase` | Failing a later phase (`Design`) must not overwrite `current_phase` forward past an unfinished earlier phase (`Meta`). Breaking this misreports phase barriers and hides earlier work. | `bmc_whole_phase_blocker_preserves_earlier_phase` | `BlockerKeepsEarliestPhase` |
 | `RetireKeepsPhaseInSync` | Retiring a covered queue row must keep `PhaseCoordinator` pending counts and `data_ready` in sync. Breaking this strands the coordinator in `status="running"` with an empty queue. | `bmc_retire_covered_window_keeps_phase_in_sync` | `RetireKeepsPhaseInSync` |
+| `EpochGatePreserved` | A covered data window with an explicit model request becomes an independent epoch-zero task. Its old epoch may finish while the model stage is disabled. | `bmc_whole_model_preserves_the_window_and_epoch_until_dispatch`, `bmc_zero_epoch_model_requests_respect_an_active_data_phase` | `EpochGatePreserved`, `WholeModelPreserved` |
 | `ModelRequestPreserved` | Data coverage alone cannot complete an explicit model request. Disabling model dispatch must leave the request queued and permit the data half to run. | `bmc_model_request_survives_data_coverage_and_stage_changes` | `ModelRequestPreserved`, `ModelGate`, `DataCanRun`, `ModelCanResume` |
 
 
 ## Scope, Bounds & Exclusions
 
-- **Rust BMC bounds**: 2 representative databases (`8191` `SYST`/`Meta`, `7997` `DESI`/`Design`), `epoch_id <= 2`, `sesno` in `{1, 2}`, BFS depths 5–7 with per-test state caps (1,500–3,000 distinct canonical states).
-- The phase model bounds `MaxEpoch` to 2, with one Meta unit and one Design unit. TLC explores 55 states and 148 steps.
-- The queue model uses one Design database, one fixed target and floors representing full, incremental and no explicit request. TLC explores 54 states and 244 steps. It checks dispatch eligibility and request retention. It makes no fairness or eventual completion guarantee.
+- **Rust BMC bounds**: 2 representative databases (`8191` `SYST`/`Meta`, `7997` `DESI`/`Design`), `epoch_id <= 2`, `sesno` in `{1, 2}`, BFS depth limits 5–8 with per-test state caps (1,500–5,000 distinct canonical states).
+- The phase model bounds `MaxEpoch` to 2, with one Meta unit and one Design unit. TLC explores 94 states and 270 steps.
+- Reinitialization preserves the explicit floor. The queue model uses one Design database, one fixed target and floors representing full, incremental and no explicit request. TLC explores 90 states and 482 steps. It checks dispatch eligibility and request retention. It makes no fairness or eventual completion guarantee.
 - The two phases abstract away the Catalogue phase. Watch filters, retry timers, the contents of explicit root and catalogue payloads, source files, async I/O and process restarts require other tests. Use the control-plane unit tests for payloads and the isolated increment replays for service behavior.
 
 ## How to Run
 
 ### 1. Exercise the production queue
 
-All six bounded checks are active. The three historical failures for model readiness, phase blockers and retirement are regression tests.
+All eight bounded checks are active. The three historical failures for model readiness, phase blockers and retirement are regression tests.
 
 ```bash
 cargo test --locked -p aios-increment --lib --test formal_control_plane_bmc --test stress_control_plane -- --include-ignored --nocapture

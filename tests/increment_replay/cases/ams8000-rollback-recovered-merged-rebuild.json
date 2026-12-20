@@ -1,0 +1,40 @@
+{
+  "name": "ams8000-rollback-recovered-merged-rebuild",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 731,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 731,
+    "records_present": [
+      "24384/24776",
+      "24384/23257"
+    ],
+    "stash_records": [
+      "24384/24776",
+      "24384/23257"
+    ],
+    "expect_model_generator": "initial"
+  },
+  "_doc": "已追平 731 后排回退、恢复再合入整库重算，须执行全部冻结根且不清库。",
+  "steps": [
+    {
+      "to": 731,
+      "hold_primary": true,
+      "rollback_before_rebuild": 728,
+      "expect_rebuild_roots": 953,
+      "expect_in_sync": {
+        "8000": 731
+      },
+      "records_equal_to_step": 731,
+      "expect_model_generator": "initial",
+      "timeout_secs": 480
+    }
+  ]
+}

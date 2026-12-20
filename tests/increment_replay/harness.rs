@@ -625,6 +625,91 @@ impl Service {
     }
 
     /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn assert_deferred_model(&mut self, dbnum: u32, end: u32, base: u32) {
+        let start = Instant::now();
+        loop {
+            self.assert_alive("模型关闭重启");
+            let health = self.get("health").expect("读取健康状态");
+            let init = &health["initialization"];
+            assert_eq!(health["model_incremental"], false);
+            assert_ne!(init["model_ready"], true);
+            assert!(init["startup_data_wait_degraded"].is_null());
+            if init["data_ready"] == true && init["startup_reconcile_pending"] != true
+                && init["deferred_model_dbnums"].as_array().is_some_and(|v| v.iter().any(|x| *x == dbnum))
+            {
+                let row = self.dbnum_row(dbnum).unwrap();
+                assert_eq!(row["applied_sesno"], end);
+                assert_eq!(row["file_latest_sesno"], end);
+                assert_eq!(row["model_sesno"], base);
+                let logs = read_service_logs(&self.stdout_path);
+                assert!(!logs.contains("等待含房设计库落库超过上限"));
+                eprintln!("  [关闭模型] 数据已就绪，模型仍在 {base}，耗时 {:?}", start.elapsed());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "关闭模型启动受阻: {init}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn wait_queued_rollback(&mut self, dbnum: u32, back: u32) -> String {
+        let start = Instant::now();
+        loop {
+            let q = self.get("queue").expect("查询回退排队状态");
+            assert_eq!(q["paused"], true);
+            if let Some(row) = q["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["state"] == "queued" && r["intent"] == "reinitialize" && r["end_sesno"] == back
+            }) {
+                return row["task_id"].as_str().unwrap().to_owned();
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "未发现回退任务: {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn assert_recovered_rebuild(&mut self, task: &str, end: u32, expected: u32) {
+        let start = Instant::now();
+        loop {
+            let row = self.get(&format!("tasks/{task}")).expect("重算任务");
+            if !matches!(row["state"].as_str(), Some("queued" | "running" | "held")) {
+                assert_eq!(row["state"], "succeeded");
+                assert_eq!(row["end_sesno"], end);
+                assert_eq!(row["detail"]["model_request_kind"], "full");
+                let result = &row["result"];
+                assert_eq!(result["model_request_outcome"], "covered");
+                assert_eq!(result["model_roots_planned"], expected);
+                assert_eq!(result["model_roots_succeeded"], expected);
+                let units = result["units"].as_array().expect("生成明细");
+                let roots = units.iter().map(|u| u["root_refno"].as_str().unwrap()).collect::<BTreeSet<_>>();
+                assert_eq!(roots.len(), expected as usize);
+                let log = fs::read(&self.stdout_path).unwrap();
+                assert!(!String::from_utf8_lossy(&log[self.log_mark as usize..]).contains("已整库清空"));
+                eprintln!("  [回退解除] task={task} end={end} 成功根数={} 清库次数=0", roots.len());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(480), "重算超时: {task}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
+        self.mark_log();
+        let before = self.task_ids(dbnum);
+        self.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+        let hook = format!("[测试钩] dbnum={dbnum} model_only writing 已落库 end={end}");
+        self.wait_for_log_after_mark(&hook, Duration::from_secs(180), "模型中断").expect("模型写入钩未到达");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.stop("终止模型写入");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.extra_env.remove("AIOS_TEST_INTERRUPT_MODEL_WRITE");
+        self.start_again("中断后恢复");
+        self.wait_startup_settled(Duration::from_secs(600), "中断后恢复");
+        let task = self.latest_terminal_task_for_intent(dbnum, end, Some("reinitialize")).expect("缺少重初始化");
+        assert!(!before.contains(task["task_id"].as_str().unwrap()));
+        assert_eq!(task["detail"]["reinit_trigger"], "interrupted_write");
+        assert_eq!(task["state"], "succeeded");
+        self.assert_write_state(dbnum, end, "finished", "initialize");
+    }
+
     pub fn restart_model_stage(&mut self, enabled: bool) {
         self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
         self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });
@@ -640,6 +725,18 @@ impl Service {
             "status": status, "intent": intent, "end_sesno": end,
         })], "dbnum={dbnum} 写入标记");
         eprintln!("  [写入标记] dbnum={dbnum} {intent} 到 {end}，状态 {status}");
+    }
+
+    /// 暂停标志会持久化。原进程退出前不放行后继，恢复只在新进程启动后发生。
+    pub fn restart_after_paused_failure(&mut self, what: &str) {
+        self.stop(what);
+        self.set_fail_roots(None);
+        self.extra_env.remove("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH");
+        self.start_again(what);
+        let paused = self.get("queue").expect("重启后查询暂停状态");
+        assert_eq!(paused["paused"], true, "未恢复测试设置的暂停标志");
+        assert_eq!(self.post("queue/resume", serde_json::json!({}))["paused"], false);
+        eprintln!("  [{what}] 新进程确认重启前暂停，已恢复派发");
     }
 
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {

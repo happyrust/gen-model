@@ -1051,9 +1051,18 @@ mod tests {
         fs::write(&replay, &raw)?;
         let committed = FrozenSource::capture(&replay)?;
         let seal = SessionSeal::capture(&committed)?;
+        // Pin the target index before the append. The normal ingestion reader must
+        // reject the old anchor even when the independent export seal still verifies it.
+        let root = committed
+            .session_chain()?
+            .into_iter()
+            .find(|s| s.sesno == 727)
+            .unwrap()
+            .index_root_pgno;
         let mut later = fs::read(&source)?;
         fs::write(&replay, &later)?;
         assert!(committed.reopen_verified().is_err());
+        assert!(committed.session_chain().is_err());
         let verified = session::reopen(&committed, Some(&seal))?;
         assert_eq!(verified.target_sesno(), 727);
         let restored = dir.path().join("restored");
@@ -1063,16 +1072,17 @@ mod tests {
         later[page + 1024] ^= 1;
         fs::write(&replay, &later)?;
         assert!(session::reopen(&committed, Some(&seal)).is_err());
+        let bad_page = dir.path().join("modified-page");
+        assert!(snapshot(&committed, &bad_page, Some(&seal)).is_err());
+        assert!(!bad_page.exists());
         later[page + 1024] ^= 1;
-        let root = committed
-            .session_chain()?
-            .into_iter()
-            .find(|s| s.sesno == 727)
-            .unwrap()
-            .index_root_pgno;
         later[root as usize * 2048 + 1024] ^= 1;
         fs::write(&replay, &later)?;
         assert!(session::reopen(&committed, Some(&seal)).is_err());
+        let bad_index = dir.path().join("modified-index");
+        assert!(snapshot(&committed, &bad_index, Some(&seal)).is_err());
+        assert!(!bad_index.exists());
+        assert_eq!(fs::read(&replay)?, later);
         Ok(())
     }
     #[test]

@@ -602,12 +602,13 @@ pub(crate) fn update_probe_candidate_sesno(path: &Path, sesno: u32) {
 }
 
 pub(crate) fn select_header_probe_targets(
+    state: &mut HeaderProbeState,
     increment: &IncrementHost,
     candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
     poll_dirs: &[PathBuf],
     max_paths: usize,
 ) -> Vec<(PathBuf, Option<u32>, u64)> {
-    if poll_dirs.is_empty() || max_paths == 0 {
+    if max_paths == 0 {
         return Vec::new();
     }
     let mut ranked: Vec<(u8, &PathBuf, Option<u32>, u64)> = candidates
@@ -631,20 +632,66 @@ pub(crate) fn select_header_probe_targets(
             (tier, path, cand.sesno, cand.rev)
         })
         .collect();
+    let eligible: HashSet<_> = ranked.iter().map(|row| row.1.as_path()).collect();
+    state.last_sesnos.retain(|path, _| eligible.contains(path.as_path()));
+    state.intervals.retain(|path, _| eligible.contains(path.as_path()));
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    ranked
-        .into_iter()
-        .take(max_paths)
-        .map(|(_, path, sesno, rev)| (path.clone(), sesno, rev))
-        .collect()
+    // 用排序键而非数组下标续扫，目录变化和读取错误都不重置轮次。
+    let start = state.cursor.as_ref().map_or(0, |(tier, path)| {
+        ranked.partition_point(|row| (row.0, row.1) <= (*tier, path))
+    });
+    ranked.rotate_left(start);
+    ranked.truncate(max_paths);
+    // 空轮也清理移出范围的缓存，但恢复后要从上次选中的排序键继续。
+    if let Some((tier, path, ..)) = ranked.last().copied() {
+        state.cursor = Some((tier, path.clone()));
+    }
+    let now = Instant::now();
+    for &(_, path, _, _) in &ranked {
+        let entry = state.intervals.entry(path.clone()).or_insert((now, 0));
+        let gap = now.duration_since(entry.0).as_millis();
+        entry.0 = now;
+        if gap > entry.1 {
+            entry.1 = gap;
+            log::debug!(
+                "[header-probe] dbnum={} max_gap_ms={gap}", candidates[path].db_no,
+            );
+        }
+    }
+    ranked.into_iter().map(|(_, path, sesno, rev)| (path.clone(), sesno, rev)).collect()
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct HeaderProbeState {
+    cursor: Option<(u8, PathBuf)>,
+    // 计的是选中间隔，包括上次文件头读取失败的情况。只保留当前监听范围。
+    intervals: HashMap<PathBuf, (Instant, u128)>,
     pub(crate) last_sesnos: HashMap<PathBuf, (u32, u64)>,
 }
 
 impl HeaderProbeState {
+    /// 读取期间扫描可能刷新同一路径。仅把本轮仍有效的版本写回观察缓存。
+    pub(crate) fn finish_round(
+        &mut self,
+        targets: Vec<(PathBuf, Option<u32>, u64)>,
+        mut heads: PrefetchedSesnos,
+        candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
+    ) -> Vec<PathBuf> {
+        let mut current = Vec::with_capacity(targets.len());
+        for (path, known, rev) in targets {
+            if candidates.get(&path).is_none_or(|candidate| candidate.rev != rev) {
+                continue;
+            }
+            if let Some(sesno) = known {
+                self.sync_from_cached(&path, sesno, rev);
+            }
+            if let Some(result) = heads.remove(&path) {
+                current.push((path, result));
+            }
+        }
+        self.apply_probe_results(current)
+    }
+
     pub(crate) fn sync_from_cached(&mut self, path: &Path, sesno: u32, rev: u64) {
         match self.last_sesnos.get_mut(path) {
             Some((known_sesno, known_rev)) if rev > *known_rev => {
@@ -680,6 +727,48 @@ impl HeaderProbeState {
         }
         changed.sort();
         changed
+    }
+}
+
+/// 用隔离 AMS 工程实读三个库头。只验证生产选择器和读取路径，不推断共享盘延迟。
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires AIOS_REPLAY_PROJECT_ROOT with isolated AMS files"]
+async fn ams_header_probe_measures_each_selected_database() {
+    let dir = PathBuf::from(std::env::var_os("AIOS_REPLAY_PROJECT_ROOT").expect("AMS 影子工程"))
+        .join("AvevaMarineSample/ams000");
+    let host = IncrementHost::for_tests();
+    let mut state = HeaderProbeState::default();
+    let mut candidates = BTreeMap::new();
+    for db_no in [7741, 7997, 8000] {
+        let path = dir.join(format!("ams{db_no}_0001"));
+        let sesno = db_file_header::latest_sesno(&path).expect("读取起始会话");
+        candidates.insert(path, CachedProbeCandidate {
+            db_type: "DESI".into(),
+            db_no,
+            in_scope: true,
+            sesno: Some(sesno),
+            rev: 1,
+        });
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    for _ in 0..6 {
+        tick.tick().await;
+        let selected = select_header_probe_targets(
+            &mut state, &host, &candidates, std::slice::from_ref(&dir), MAX_HEADER_PROBE_PATHS,
+        );
+        assert_eq!(selected.len(), candidates.len());
+        let heads = prefetch_latest_sesnos(selected.into_iter().map(|row| row.0).collect()).await;
+        for (path, expected) in &candidates {
+            assert_eq!(heads[path].as_ref().ok(), expected.sesno.as_ref());
+        }
+        assert!(state.apply_probe_results(heads.into_iter().collect()).is_empty());
+    }
+    for (path, db) in candidates {
+        let max_ms = state.intervals[&path].1;
+        assert!(max_ms > 0);
+        eprintln!("[header-probe] dbnum={} max_gap_ms={max_ms} rounds=6", db.db_no);
     }
 }
 

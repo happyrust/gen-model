@@ -167,6 +167,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
   "initialization": {
     "status": "running", "epoch_id": 7, "current_phase": "catalogue",
     "data_ready": false, "model_ready": false, "model_in_flight": false,
+    "deferred_model_dbnums": [],
     "room_bootstrap": {
       "status":"initializing","dbnums_total":28,"dbnums_done":4,
       "roots_total":932,"roots_ready":601,"roots_failed":0,
@@ -231,6 +232,7 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
       开关关着、读透形态时没有判定，不记。只在进程内，重启清空。
 - `initialization`：ADR-025 的当前 epoch、严格数据阶段、数据/模型门、逐阶段计数、
   blocker 与被项目优先级遮蔽的 DICT/CATA。`data_ready=false` 时模型写保持待处理。
+- `initialization.deferred_model_dbnums` 在模型许可关闭时列出等待补算的独立模型任务所属库号。数据已就绪时列表仍可能非空。许可打开后，模型和房间是否就绪以对应状态为准。
 - `initialization.room_bootstrap`：算得了房间的进程（`room_membership=true`；2026-10-23 起不再是开关）的 kv-mem 冷启动屏障，状态为
   `idle|initializing|ready|partial|blocked`。只有 `ready` 才允许 `model_ready=true`；
   进度覆盖 MDB 全部可读 DESI，不受 `watch_dbnums` 限制。
@@ -791,7 +793,17 @@ gen-model 默认有非空 `SCOSEL` 就求值；开关只用于回退。关掉之
 ```
 
 `state` = `new` 表示新任务，`merged` 表示承接到排队行或复用活动重建。数据库路径按库、源版本、目标会话和生成器区分在途重建。人工重建和生成器核对可复用同一目标。若任务被吸收或拆窗，后续相同请求会返回当前承接任务号，原回执可沿 §4.3 的任务链查询。
-`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window`，`model_start_sesno = 0` 表示整库重算。
+`expected_roots` 是受理时的预估数，执行时按冻结目标重新枚举全部生成根。与数据窗合并时保留数据阶段和轮次，`intent` 可为 `apply_window` 或 `reinitialize`。`model_start_sesno = 0` 表示显式整库重算，重初始化原因单独记录在 `detail.reinit_trigger`。
+
+有显式模型请求的任务可带以下诊断字段。被吸收的任务只记录交接关系，生成根数量从实际执行任务查询。
+
+| 位置 | 含义 |
+|---|---|
+| `detail.model_request_kind` | `full` 整库、`incremental` 从正起点补算、`roots` 指定根或目录版本。整库和指定根合并后显示 `full`。 |
+| `result.model_request_outcome` | `covered` 已完整执行、`partial` 部分完成或未获提交确认、`not_executed` 未执行、`handed_off` 已交接。 |
+| `result.model_roots_planned`、`result.model_roots_succeeded` | 冻结后本任务的计划根数和生成成功根数。合法空工作单可为 0，水位拒盖时即使生成数齐全也不算完成。 |
+| `result.model_successor_task_id` | `handed_off` 时的承接任务。可沿此字段查询截窗余量、冻结吸收或源替代后的执行结果。 |
+
 模型阶段暂停时，原任务号保留给模型请求，数据可另起任务先行。重建期间同库 `/model/ensure` 返回 409。队列仅进程内有效，重启后需重新调用本端点。
 
 `model_full_rebuild_enabled=false` 时返回 `409 unsupported`（配置性拒绝，不是 500）。本端点只重算模型，
@@ -2541,7 +2553,7 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 房间 → 专业 → 最小交付单元类型 → 单元 → 构件 的层级树）与 **`rooms/{refno}/tree`**（§4.13.6：一间房的同一棵树，给房间浏览）。
 **2026-10-22 起**（`fix/nearby-branches` 快进并入 `refactor`，`d3145d26a`）再加第十条 **`nearby/branches`**（§4.13.7：以一条 BRAN 为源，
 把候选折成所属 BRAN 根、并把当前投影里的隐式管身一起算进去，答「周边有哪些管道」）。
-十条都是只读 GET、都挂在 `/api/v1/spatial/` 下（`web_service/mod.rs` 的 `spatial_routes_are_read_only_get_endpoints` 钉住）。
+本节的邻近查询使用只读 GET。支吊架接口见 §4.13.9。
 
 - **候选只来自进程内的 `GLOBAL_AABB_TREE`**（`aios_core::room::room`）：拿**读锁**、锁内只把候选 `collect()` 成一个 `Vec`、
   随即放锁；不取空间串行锁、不写树（`aabb_tree.rs` 的写点白名单测试只认三个文件，本模块不在其中；
@@ -3136,6 +3148,55 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
   只在测试站点上跑过的草稿构建 → 200 但**没有 `caliber`**（那一版不摊平边数组、按房号归并，会漏房间，不该照画）；
   `caliber` 是 `self_and_direct_members` → 只到直接子层的旧口径（PIPE 这一层会漏房间），同样不该照画；带信封的
   404 `not_found` 是「构件不存在」，不是没有路由。
+
+#### 4.13.9 支吊架空间计算
+
+五个只读 GET 接口共用项目身份参数 `project`、`mdb`、`namespace`。下表给出可直接拼到服务根地址后的请求路径。返回坐标按世界系 `[X, Y, Z]` 排列，长度单位为毫米。请求的 `refno` 支持 `a/b` 和 `a_b`，响应统一用 `a_b`。
+
+| 请求示例 | 用途 |
+|---|---|
+| `/api/v1/spatial/support-position?refno=24383_90540&suppo_type=S1` | 最高托臂圆板中心 |
+| `/api/v1/spatial/support-position?refno=24383_86739&suppo_type=S2&radius=5000` | 方钢起端及各轴距墙、距楼板 |
+| `/api/v1/spatial/support-panel?refno=24383_89904&tolerance=1` | 与支架型钢接触的土建预埋板 |
+| `/api/v1/spatial/support-panel-offset?refno=24383_88342` | 板中心相对安装节点的有向偏移 |
+| `/api/v1/spatial/pcla-component?refno=24383_69029` | 夹点所在的管件、管段与 BRAN |
+| `/api/v1/spatial/support-span?refno=24383_86525` | 每条受支撑 BRAN 上的前后邻架及直线跨度 |
+
+**通用响应。** `source_refno` 为输入对象，`unit` 为 `mm`，`source_version` 记录源库号、会话及本次打开的库版本。`results` 为空数组表示没有匹配项。先检查 `partial` 和 `warnings`，如果 `partial=true`，结果可能缺项，例如部分设计库没有可用的 SPAMAP、实体未建出或开孔数据不完整。单纯使用替代定位点会在 `anchor_kind` 和提示中标识。只读查询会从同一份 MDB 视图解析对象和实体，空间树或直管索引未就绪时仍可使用设计库 SPAMAP。接口不会回退到旧会话寻找已删除的埋板。
+
+**定位。** 支架输入支持 SUPPO、:SUPP 及支架区的 STRU、REST。调用方必须指定 `suppo_type=S1` 或 `S2`。每项含 `suppo_type`、`anchor_refno`、`anchor_point`、`anchor_kind` 和 `distances`。
+
+- S1 取最高圆板中心（`disc.center`）。没有可识别圆板的 STRU 用最高托臂自由端（`beam.free_end`）。`distances` 为 `null`。
+- S2 每根 BOX 方钢单独返回起端（`box.start`）。按世界 X、Y、Z 轴分别取正负方向较近的实体表面交点。X、Y 查墙，Z 额外查上下楼板。`radius` 默认 5000，允许大于 0 且不超过 100000。附加定位块可传 `target_nouns=BOX,CYLI`。每个轴的 `x`、`y`、`z` 项未命中为 `null`，命中时含目标 `refno`、`noun`、单位方向向量 `direction`、非负 `distance_mm` 和 `hit_point`。
+- 议题的两个手测值在本地 AMS 分别对应 90540 和 86739。对同一输入切换类型只在该支架内部选点。
+
+**接触和偏移。** 除定位外的四个接口可传非负 `tolerance`，默认 1 mm。板件按土建埋件属性或 AB、AK、AT 框架识别，再对实际型钢和板体进行表面精算。板件查询每块板保留最近的接触，字段为 `panel_refno`、`name`、`panel_center`、`section_refno`、`contact_distance_mm`、`intersects` 和 `match_method`。偏移查询保留每个有效型钢与板的组合，额外给出 `anchor_point`、`anchor_refno`、`anchor_kind`、`vector`。板中心是按 SJUS 确定的基面外轮廓面积中心。靠板端优先沿 JOIS 或 JOIE 找到 PJOI 的属主 PNOD，使用世界系 NPOS。连接缺失时，使用对应的型钢起端或末端。即使型钢穿过整块板，仍从安装节点量偏移。
+
+以 AMS 的 `24383/88342` 为例，偏移查询的一个结果项如下。坐标仅在此处四舍五入到三位小数。
+
+```json
+{
+  "panel_refno": "17496_120366",
+  "name": "1RS02TT2037P",
+  "panel_center": [-16643, -14612, -3200],
+  "section_refno": "24383_88345",
+  "contact_distance_mm": 0,
+  "intersects": true,
+  "match_method": "section-panel-mesh",
+  "anchor_point": [-17144.061, -14437.271, -3322],
+  "anchor_refno": "24383_88351",
+  "anchor_kind": "PNOD.NPOS",
+  "vector": [501.061, -174.729, 122]
+}
+```
+
+**管夹。** 输入为 PCLA。按世界 P0 到有限管段轴线的距离与夹向筛选，优先 HANG 引用对应的 BRAN。每项带 `bran_refno`、`component_refno`、`segment_refno`、`implicit`、`match_method`、`clamp_point`、`axis_point` 和轴线距离 `distance_mm`。FTUB 等显式构件返回自身。隐式直管返回起始构件并保留完整段标识，起始端为 Head 时构件号为空。例如 `24383_69029` 所夹直段为 `24383_68357~24383_68359`，兼容返回的 `24383_68357` 是起始弯头，所属 BRAN 是 `24383_68351`。
+
+**跨度。** 优先按附件关系取支撑点，合并同架同位置的 DATUM 和 SREF，缺少附件时补查型钢与 FTUB 的实体接触。按每条 BRAN 从 Head 到 Tail 的成员序和段内投影位置排列。每项含 `bran_refno`、`support_point`、`match_method`、`left` 和 `right`。左右分别表示前一架和后一架，端部缺邻架的一侧为 `null`。邻架包含 `support_refno`、`point`、`match_method` 和支撑点间三维直线距离 `distance_mm`。样例 86525 在 BRAN 101003 上的左右邻架为 86510、86540，距离约 1100、1600 mm。
+
+**错误与复核。** 无效参数返回 400，源对象不存在返回 404，来源在读取中变化返回 409（`detail.reason=source_changed`），项目身份不匹配、类型不支持或缺少必要的源几何返回 422。读取中变化时请重试整个请求。
+
+实库测试使用 `MBD_AMS_ROOT` 指定含 AvevaMarineSample、AvevaCatalogue、ZDJ 的项目根目录，`AIOS_E3D_TEMPLATE_DIR` 指定模板目录。执行 `forge test --locked -p aios-database --test spatial_support -- --ignored --test-threads=1`。固定 AMS 7999 会话 88 与 1112 会话 721，按 0.1 mm 误差检查示例。此版本中 `1RS02TT0265P` 的参考号是 `17496/120666`，与议题所用库版本的 `25688/47628` 不同。另用 1112 会话 722 验证旧板已删除。生产接口仅用当前视图。
 
 ### 4.14 `GET /api/v1/datacenter/deletes` — 交付删除记录（`datacenter_delete`）只读分页（2026-09-23，plant-ui #1）
 

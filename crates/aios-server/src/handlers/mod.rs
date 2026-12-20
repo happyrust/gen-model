@@ -12,6 +12,7 @@ mod model_gen;
 mod rooms;
 mod rule_check;
 mod spatial;
+mod support;
 mod update_tasks;
 
 pub(crate) use dbnums::*;
@@ -24,6 +25,7 @@ pub(crate) use model_gen::*;
 pub(crate) use rooms::*;
 pub(crate) use rule_check::*;
 pub(crate) use spatial::*;
+pub(crate) use support::*;
 pub(crate) use update_tasks::*;
 
 #[cfg(test)]
@@ -40,6 +42,8 @@ pub(crate) fn handlers_source() -> &'static str {
         include_str!("health.rs"),
         "\n",
         include_str!("spatial.rs"),
+        "\n",
+        include_str!("support.rs"),
         "\n",
         include_str!("rule_check.rs"),
         "\n",

@@ -806,7 +806,27 @@ pub(crate) async fn wipe_dbnum_for_reinit_on(
     db: &Surreal<Any>,
     dbnum: u32,
 ) -> anyhow::Result<FastDeleteDbnumResult> {
-    let result = wipe_dbnum_rows_guarded_on(db, dbnum, WatermarkDisposal::ResetForReinit).await?;
+    wipe_reinit_on(db, dbnum, None).await
+}
+
+/// 文件驱动的重建必须在锁内复核；故障清理没有新文件，也不覆盖原写入标记。
+pub(crate) async fn wipe_frozen_dbnum_for_reinit_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    source: &aios_e3d_record::frozen_source::FrozenSource,
+) -> anyhow::Result<FastDeleteDbnumResult> {
+    anyhow::ensure!(source.dbnum() as u32 == dbnum, "清库目标与冻结库号不符");
+    wipe_reinit_on(db, dbnum, Some(source)).await
+}
+
+async fn wipe_reinit_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    source: Option<&aios_e3d_record::frozen_source::FrozenSource>,
+) -> anyhow::Result<FastDeleteDbnumResult> {
+    let result = wipe_dbnum_rows_guarded_on(
+        db, dbnum, WatermarkDisposal::ResetForReinit, source,
+    ).await?;
     // 进程内模型面与整库模型清理同一串。目录 memo 是数据面，只有整库重建才作废。
     forget_dbnum_model_in_process(dbnum, false)?;
     crate::model_domain::cata_dependency::forget_persisted_catalogue_rows(
@@ -1129,7 +1149,7 @@ async fn wipe_dbnum_rows(
     dbnum: u32,
     watermark: WatermarkDisposal,
 ) -> anyhow::Result<FastDeleteDbnumResult> {
-    wipe_dbnum_rows_guarded_on(&SUL_DB, dbnum, watermark).await
+    wipe_dbnum_rows_guarded_on(&SUL_DB, dbnum, watermark, None).await
 }
 
 /// [`wipe_dbnum_rows`] 删 `db` 那个库：`pe` 事件核对查的是 `db`，两把写库锁照拿。
@@ -1137,6 +1157,7 @@ async fn wipe_dbnum_rows_guarded_on(
     db: &Surreal<Any>,
     dbnum: u32,
     watermark: WatermarkDisposal,
+    source: Option<&aios_e3d_record::frozen_source::FrozenSource>,
 ) -> anyhow::Result<FastDeleteDbnumResult> {
     if dbnum == 0 {
         bail!("dbnum must be greater than zero");
@@ -1150,7 +1171,7 @@ async fn wipe_dbnum_rows_guarded_on(
         .write()
         .await;
 
-    let result = wipe_dbnum_rows_on(db, dbnum, watermark).await?;
+    let result = wipe_rows_after_scope_check_on(db, dbnum, watermark, source).await?;
     Ok(FastDeleteDbnumResult {
         elapsed_ms: started.elapsed().as_millis() as u64,
         ..result
@@ -1385,6 +1406,15 @@ pub(crate) async fn wipe_dbnum_rows_on(
     dbnum: u32,
     watermark: WatermarkDisposal,
 ) -> anyhow::Result<FastDeleteDbnumResult> {
+    wipe_rows_after_scope_check_on(db, dbnum, watermark, None).await
+}
+
+async fn wipe_rows_after_scope_check_on(
+    db: &Surreal<Any>,
+    dbnum: u32,
+    watermark: WatermarkDisposal,
+    source: Option<&aios_e3d_record::frozen_source::FrozenSource>,
+) -> anyhow::Result<FastDeleteDbnumResult> {
     if dbnum == 0 {
         bail!("dbnum must be greater than zero");
     }
@@ -1400,6 +1430,19 @@ pub(crate) async fn wipe_dbnum_rows_on(
     } else {
         render_model_face_wipe(dbnum, &ref0s).composite_deletes
     };
+    // 排队等锁与收集 Ref0 都可能很慢。复核放在它们之后、首笔退索引写入之前。
+    // 开工失败由调用方直接返回，不走 task_end，旧 writing 仍是恢复依据。
+    if let Some(source) = source {
+        let frozen = source.clone();
+        crate::runtime_exec::increment_manager::remote_io(move || frozen.verified_session_chain())
+            .await
+            .context("清库前冻结身份复核失败，拒绝清库")?;
+        aios_increment::write_state::mark_writing_on(
+            db, dbnum, 0, i32::try_from(source.target_sesno())?,
+            aios_increment::write_state::WriteIntent::Reinitialize,
+        ).await?;
+        source.verify_path_identity().context("开工后冻结文件被替换，保留 writing，拒绝删除")?;
+    }
     // 层级索引先退（`tree_idx` 模块文档）：状态行在任何一行 `pe` 被删之前作废，读的人从这一刻起不再用这个库的索引；
     // 索引行随后整段删掉，重新初始化之后由对账按新的 `pe` 行重建。三种水位处置都删 `pe`，所以都发。
     let phases = async {

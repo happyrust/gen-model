@@ -59,6 +59,13 @@ impl ModelPhase {
     }
 }
 
+/// 批次自己的执行事实。只有实际生成了工作单，才能区分空窗与未规划。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ModelExecution {
+    pub(super) planned: Option<usize>,
+    pub(super) stamped: bool,
+}
+
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DataBatchTaskResult {
@@ -79,6 +86,8 @@ pub struct DataBatchTaskResult {
     /// 执行体传给收尾的模型处理结果，不写入任务回执。
     #[serde(skip)]
     pub(crate) model_phase: ModelPhase,
+    #[serde(skip)]
+    pub(super) model_execution: ModelExecution,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
@@ -97,6 +106,57 @@ pub struct DataBatchTaskResult {
     /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
     #[serde(skip)]
     pub consumed_handoff_generation: Option<u64>,
+}
+
+impl DataBatchTaskResult {
+    fn matches_plan(&self) -> bool {
+        self.model_execution.planned == Some(self.units.len())
+    }
+
+    pub(super) fn check_model_plan(&mut self) {
+        if self.matches_plan()
+            || !matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
+        {
+            return;
+        }
+        self.status = ManualUpdateStatus::Partial;
+        let plan = self.model_execution.planned.map_or_else(|| "未知".to_owned(), |n| n.to_string());
+        self.warnings.push(format!(
+            "冻结后计划 {plan} 根，收到 {} 条根回执，拒绝盖模型水位", self.units.len()
+        ));
+    }
+}
+
+/// 根回执以刷盘及房间核对后的终态为准，提交确认取自本次收尾事务。
+pub(super) fn model_request_receipt(
+    result: &mut DataBatchTaskResult,
+) -> serde_json::Map<String, serde_json::Value> {
+    let successful = result.units.iter().filter(|u| u.status == UnitGenStatus::Generated).count();
+    // 回执字段沿用数值类型，未知计划不能借此确认零根完成。
+    let planned = result.model_execution.planned.unwrap_or_default();
+    let mut fields = serde_json::Map::new();
+    fields.insert("model_roots_planned".into(), planned.into());
+    fields.insert("model_roots_succeeded".into(), successful.into());
+    let outcome = if let Some(next) = &result.remainder_task_id {
+        fields.insert("model_successor_task_id".into(), next.clone().into());
+        "handed_off"
+    } else {
+        let skipped = result.model_phase == ModelPhase::Skipped;
+        let complete = !skipped
+            && result.model_execution.stamped
+            && result.matches_plan()
+            && successful == planned;
+        let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
+        if success && !complete {
+            result.status = ManualUpdateStatus::Partial;
+            result.warnings.push(format!(
+                "模型请求未确认完成，计划 {planned} 根，成功 {successful} 根，执行阶段 {:?}", result.model_phase,
+            ));
+        }
+        if skipped { "not_executed" } else if success && complete { "covered" } else { "partial" }
+    };
+    fields.insert("model_request_outcome".into(), outcome.into());
+    fields
 }
 
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
@@ -535,6 +595,7 @@ pub(crate) async fn run_one_batch(
             model_caught_up_at: None,
             remainder_task_id: None,
             model_phase: ModelPhase::Skipped,
+            model_execution: ModelExecution::default(),
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
@@ -545,12 +606,7 @@ pub(crate) async fn run_one_batch(
         ACTIVE_DATA_TASK
         .scope(active_context, async {
             match refresh_candidate(&job).await {
-                Ok(mut cand) => {
-                    // A recovery Task is pinned to the applied/model gap observed when it
-                    // was queued. A later SAVEWORK becomes (or merges into) an ApplyWindow;
-                    if job.intent == BatchIntent::ModelOnly {
-                        cand.file_latest_sesno = job.end_sesno;
-                    }
+                Ok(cand) => {
                     if let Some(frozen) = cand.frozen.as_ref() {
                         match frozen.commit_token_json() {
                             Ok(token) => {
@@ -571,6 +627,7 @@ pub(crate) async fn run_one_batch(
                                     model_caught_up_at: None,
                                     remainder_task_id: None,
                                     model_phase: ModelPhase::Skipped,
+                                    model_execution: ModelExecution::default(),
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
@@ -698,6 +755,7 @@ pub(crate) async fn run_one_batch(
                         model_caught_up_at: None,
                         remainder_task_id: None,
                         model_phase: ModelPhase::Skipped,
+                        model_execution: ModelExecution::default(),
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
@@ -711,6 +769,11 @@ pub(crate) async fn run_one_batch(
 
     #[cfg(feature = "collab_relay")]
     drop(source_guard);
+    let mut result = result;
+    if let Some(next) = &replacement_task {
+        result.remainder_task_id = Some(next.clone());
+    }
+    let coverage = job.has_model_request().then(|| model_request_receipt(&mut result));
     let state = match result.status {
         _ if replacement_task.is_some() => TaskState::Yielded,
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
@@ -727,7 +790,7 @@ pub(crate) async fn run_one_batch(
     let last_failure =
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
-    let whole_library_run = (booking == DataFailureBooking::Untouched
+    let whole_library_run = (state != TaskState::Yielded && booking == DataFailureBooking::Untouched
         && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
@@ -761,6 +824,7 @@ pub(crate) async fn run_one_batch(
                 .record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
             failure_streak = Some(streak);
         }
+        DataFailureBooking::Untouched if state == TaskState::Yielded => {}
         DataFailureBooking::Untouched => {
             // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由
             let unfinished = result
@@ -815,8 +879,14 @@ pub(crate) async fn run_one_batch(
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
     let mut result_json = serde_json::to_value(&result).unwrap_or_default();
+    if let Some(receipt) = coverage {
+        if let Some(fields) = result_json.as_object_mut() {
+            fields.extend(receipt);
+        }
+    }
     if let Some(next) = replacement_task {
         println!("[增量] 冻结源已替换 dbnum={} task={task_id} 后继任务={next}", job.dbnum);
+        result_json["status"] = "yielded".into();
         result_json["replacement_task_id"] = serde_json::json!(next);
     }
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;

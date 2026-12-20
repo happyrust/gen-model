@@ -57,6 +57,7 @@ pub(crate) async fn execute_frozen_batch(
     // ADR-073 D3: a leftover marker does not trigger sesno rollback. Convert
     // this already-frozen batch in place so the ordinary Reinitialize path
     // performs the wipe at the destructive-action boundary.
+    let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     let mut effective_job = job.clone();
     let prior_marker = match aios_increment::write_state::load_on(env.db, job.dbnum).await {
         Ok(marker) => marker,
@@ -122,11 +123,8 @@ pub(crate) async fn execute_frozen_batch(
     // 会话预算可能把本批截短，而 `cand` 随后被移进执行体：右端在这里留一份，
     let file_latest_sesno = cand.file_latest_sesno;
 
-    // ── 开工写点（ADR-072 D1，计划 §4.2-1）：冻结点之后、第一笔写库之前 ──────────────
-    // 一律改成 Reinitialize，并由普通整库重建路径在破坏性边界清库。这里覆盖成本次标记，
+    // 普通任务在预检后开工。清库任务要等到持有两把写锁、圈定删除范围后才开工。
     let (write_intent, write_start_sesno) = write_marker_window(job);
-    // 覆盖写入标记、执行体、durable 栅栏、收尾和可选的提交证据固定。
-    let _task_in_flight = lock_dbnum_task(job.dbnum).await;
     let verification = crate::increment_verification::freeze(env, job, warnings).await;
     // 执行体会接管 cand。校核沿用本批冻结源，收尾时按实际提交的会话定位。
     let frozen_source = verification.as_ref().and_then(|_| cand.frozen.clone());
@@ -137,8 +135,42 @@ pub(crate) async fn execute_frozen_batch(
         verification_scope: scope.as_ref(),
         ..env
     };
+    let preflight = if job.intent == BatchIntent::ModelOnly {
+        None
+    } else {
+        match crate::runtime_exec::manual_update::ManualUpdateService::preflight_one_dbnum(
+            env, &job.project, &cand, job.reinit_cause,
+        ).await {
+            Ok(checked) => Some(checked),
+            Err(error) => {
+                let message = format!("dbnum={} 冻结源或水位预检失败，未开工: {error:#}", job.dbnum);
+                warnings.push(message.clone());
+                return failed_window_result(job, warnings, &message);
+            }
+        }
+    };
     registry.set_stage(&job.task_id, "write_marker");
-    if let Err(error) = aios_increment::write_state::mark_writing_on(
+    let reinitialized = if let Some(checked) = &preflight {
+        let _data_write = mgr.increment.begin_data_write(job.dbnum);
+        match crate::runtime_exec::manual_update::ManualUpdateService::begin_reinitialization(
+            env, &cand, checked,
+        ).await {
+            Ok(Some(note)) => {
+                println!("{note}");
+                warnings.push(note);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                let message = format!("dbnum={} 重初始化清库未完成: {error:#}", job.dbnum);
+                warnings.push(message.clone());
+                return failed_window_result(job, warnings, &message);
+            }
+        }
+    } else {
+        false
+    };
+    if !reinitialized && let Err(error) = aios_increment::write_state::mark_writing_on(
         env.db,
         job.dbnum,
         write_start_sesno,
@@ -155,16 +187,27 @@ pub(crate) async fn execute_frozen_batch(
         warnings.push(message);
         return failed_window_result(job, warnings, "写入标记未落：本批不写库");
     }
+    if job.intent == BatchIntent::ModelOnly
+        && let Some(target) = crate::runtime_exec::model_refresh::test_hook_var("AIOS_TEST_INTERRUPT_MODEL_WRITE")
+        && target == format!("{}/{}", job.dbnum, file_latest_sesno)
+    {
+        println!("[测试钩] dbnum={} model_only writing 已落库 end={file_latest_sesno}", job.dbnum);
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
     // 执行体里初始化断库停下（不清库的出口）会让这个数多一，收尾据此不发那几笔（T308）。
     let link_lost_stops_before = crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum);
     let body_started = std::time::Instant::now();
     let mut result = if job.intent == BatchIntent::ModelOnly {
         execute_model_only_body(env, mgr, registry, job, cand, progress, warnings, Vec::new()).await
     } else {
-        execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings).await
+        execute_frozen_batch_body(env, mgr, registry, job, cand, progress, warnings, preflight.expect("数据批次已预检")).await
     };
     let body_ms = body_started.elapsed().as_millis();
 
+    if reinitialized && result.batch.as_ref().is_none_or(|b| b.status != BatchStatus::Applied) {
+        result.warnings.push("清库后基线未提交，跳过普通收尾，保留恢复标记".to_owned());
+        return result;
+    }
     let committed_end_sesno = if job.intent == BatchIntent::ModelOnly
         || (result.batch.is_none() && result.model_phase.awaits_durable(&job.db_type))
     {
@@ -206,6 +249,9 @@ pub(crate) async fn execute_frozen_batch(
         crate::versioned_db::baseline_ingest::link_lost_stops(job.dbnum),
     );
 
+    if result.model_phase.awaits_durable(&job.db_type) {
+        result.check_model_plan();
+    }
     let round_complete = batch_round_complete(
         committed_end_sesno,
         file_latest_sesno,
@@ -336,7 +382,7 @@ pub(crate) async fn execute_frozen_batch(
             .as_ref()
             .and_then(|batch| batch.model_base_sesno)
             .or(job.model_start_sesno)
-            .or_else(|| (job.intent == BatchIntent::ApplyWindow && result.batch.is_none())
+            .or_else(|| (job.intent != BatchIntent::ModelOnly && result.batch.is_none())
                 .then_some(file_latest_sesno));
         let task_link = &link;
         let outbox = verification.and_then(|mut frozen| {
@@ -374,7 +420,7 @@ pub(crate) async fn execute_frozen_batch(
             },
         )
         .await;
-        if finished == TaskCompletion::Committed {
+        if finished.committed() {
             verification_job = outbox;
         }
         finished
@@ -382,6 +428,10 @@ pub(crate) async fn execute_frozen_batch(
         // 初始化已在双写道汇合处提交水位和标记（ADR-077）。
         TaskCompletion::Committed
     };
+
+    if !initialization_closed_task {
+        result.model_execution.stamped = completion == TaskCompletion::ModelStamped;
+    }
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
     if job.db_type.eq_ignore_ascii_case("DESI") && completion.can_read_verdict() {
@@ -1363,7 +1413,7 @@ fn model_replay_after_window(
     enabled: bool,
     target: i32,
 ) -> Option<i32> {
-    if job.intent != BatchIntent::ApplyWindow || initialized || !enabled || target <= 0
+    if job.intent == BatchIntent::ModelOnly || initialized || !enabled || target <= 0
         || !job.db_type.eq_ignore_ascii_case("DESI")
     {
         return None;
@@ -1376,9 +1426,7 @@ fn model_replay_after_window(
                     .then_some(0)
             })
         }
-        None if already_applied => job.model_start_sesno.or_else(|| {
-            (!job.regen_roots.is_empty() || !job.catalogue_stamps.is_empty()).then_some(target)
-        }),
+        None if already_applied => job.model_request().map(|request| request.start_sesno),
         _ => None,
     }
 }
@@ -1458,6 +1506,7 @@ pub(crate) async fn execute_model_only_body(
                 model_caught_up_at: None,
                 remainder_task_id: None,
                 model_phase: ModelPhase::Skipped,
+                model_execution: ModelExecution::default(),
                 room_recompute: None,
                 room_generation_at_start: None,
                 room_calculator: None,
@@ -1515,6 +1564,7 @@ pub(crate) async fn execute_model_only_body(
 
     registry.set_stage(&job.task_id, "generation");
     let mut consumed_handoff_generation = None;
+    let mut model_execution = ModelExecution::default();
     let (units, settlement_failed) = if failed {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
@@ -1554,6 +1604,7 @@ pub(crate) async fn execute_model_only_body(
                     }),
                     warnings,
                 );
+                model_execution.planned = Some(worklist.len());
                 run_unit_worklist(
                     env,
                     mgr,
@@ -1603,6 +1654,7 @@ pub(crate) async fn execute_model_only_body(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        model_execution,
         model_phase: if job.requests_full_model() {
             ModelPhase::WholeLibrary
         } else {
@@ -2015,11 +2067,19 @@ pub(crate) fn failed_window_result(
         model_caught_up_at: None,
         remainder_task_id: None,
         model_phase: ModelPhase::Skipped,
+        model_execution: ModelExecution::default(),
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
         consumed_handoff_generation: None,
     }
+}
+
+fn initialization_covers_model(
+    init: &crate::runtime_exec::dbnum_initialize::InitializationOutcome,
+) -> bool {
+    init.model_stamped && init.model.as_ref().is_some_and(|outcome| outcome.all_roots_ok)
+        && init.units.iter().all(|unit| unit.status == UnitGenStatus::Generated)
 }
 
 /// 初始化收尾：任务行的总数 / 完成 / 失败按逐根回执清单对齐。只能对齐、不能逐个加一：初始化跑的时候
@@ -2044,6 +2104,7 @@ pub(crate) async fn execute_frozen_batch_body(
     cand: FileCandidate,
     progress: &Option<ManualUpdateProgress>,
     warnings: &mut Vec<String>,
+    preflight: crate::runtime_exec::manual_update::DbnumPreflight,
 ) -> DataBatchTaskResult {
     let crate::runtime_exec::manual_update::DbnumExecOutcome {
         already_applied,
@@ -2062,7 +2123,7 @@ pub(crate) async fn execute_frozen_batch_body(
             model_start_sesno: job.model_start_sesno,
             previous_observed_sesno: job.previous_observed_sesno,
             session_budget: effective_window_session_budget(job.dbnum, job.epoch_id),
-            reinit_cause: job.reinit_cause,
+            preflight,
             progress,
         })
         .await
@@ -2195,6 +2256,7 @@ pub(crate) async fn execute_frozen_batch_body(
     // 本批新单元 + 明确要重算的根 + 级联展开出来的根并成一张工作单（同根只留最新一条）。
     registry.set_stage(&job.task_id, "units");
     let mut consumed_handoff_generation = None;
+    let mut model_execution = ModelExecution::default();
     let (mut units, mut settlement_failed) = if defer_model_phase {
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场
@@ -2212,6 +2274,9 @@ pub(crate) async fn execute_frozen_batch_body(
                 job.dbnum
             );
         }
+        (Vec::new(), false)
+    } else if initialization.is_some() {
+        // 基线执行器已经生成整个目标库，包括合并的指定根。
         (Vec::new(), false)
     } else if batch_regen_is_allowed(non_regen_failed) {
         let handoff_sesno = batch
@@ -2255,6 +2320,7 @@ pub(crate) async fn execute_frozen_batch_body(
                     }),
                     warnings,
                 );
+                model_execution.planned = Some(worklist.len());
                 run_unit_worklist(
                     env,
                     mgr,
@@ -2275,6 +2341,12 @@ pub(crate) async fn execute_frozen_batch_body(
     // 初始化的模型单元已经在编排里直写完成：逐根回执并进本任务的单元清单（面板 / 判决 / 聚合状态
     let initialization_closed_task = initialization.is_some();
     if let Some(init) = initialization.take() {
+        model_execution.planned = init.model.as_ref().map(|_| init.units.len());
+        model_execution.stamped = initialization_covers_model(&init);
+        if (job.has_model_request() || init.model.is_some()) && !model_execution.stamped {
+            warnings.push("整库初始化未能确认模型全部完成并盖上水位，保留补算缺口".to_owned());
+            settlement_failed = true;
+        }
         align_initialization_units(registry, &job.task_id, &init.units);
         units.extend(init.units);
     }
@@ -2319,6 +2391,7 @@ pub(crate) async fn execute_frozen_batch_body(
         model_caught_up_at: None,
         remainder_task_id: None,
         model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
+        model_execution,
         room_recompute,
         // 整库请求已由模型执行体接管。
         room_generation_at_start: None,
@@ -3782,7 +3855,16 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
         }
     };
     check_frozen_identity(job, frozen.dbnum() as u32, frozen.db_type())?;
-    let file_latest_sesno = frozen.target_sesno() as i32;
+    // 同库新 SAVEWORK 留给数据窗。模型补算的令牌和候选必须指向同一目标，
+    // 即使随后因遗留 writing 转成中断恢复也不能借用更晚的会话。
+    let frozen = if job.intent == BatchIntent::ModelOnly
+        && i32::try_from(frozen.target_sesno())? != job.end_sesno
+    {
+        frozen.reopen_verified_at(u32::try_from(job.end_sesno)?)?
+    } else {
+        frozen
+    };
+    let file_latest_sesno = i32::try_from(frozen.target_sesno())?;
     let file_name = job
         .path
         .file_name()
@@ -3804,6 +3886,7 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
     })
 }
 
+/// 仅替代有冻结令牌的旧轮次。首次捕获失败仍由后续扫描重试。
 /// 仅同库、同类型、不同文件身份且已能重新冻结时才接替。接替任务在旧任务结束后派发。
 pub(crate) async fn schedule_frozen_source_replacement(
     increment: &IncrementHost,
@@ -3851,7 +3934,7 @@ pub(crate) async fn schedule_frozen_source_replacement(
         phase: job.phase,
         epoch_id: job.epoch_id,
         intent: BatchIntent::Reinitialize,
-        model_start_sesno: Some(0),
+        model_start_sesno: job.model_start_sesno,
         path: job.path.clone(),
         file_name: job.file_name.clone(),
         applied_sesno: 0,
@@ -3860,14 +3943,18 @@ pub(crate) async fn schedule_frozen_source_replacement(
         first_pending_sesno_time,
         file_latest_sesno_time,
         reinit_requested: false,
-        regen_roots: Vec::new(),
-        catalogue_stamps: std::collections::BTreeMap::new(),
+        regen_roots: job.regen_roots.clone(),
+        catalogue_stamps: job.catalogue_stamps.clone(),
     };
     let outcome = increment.enqueue_replacement(&found, replacement.commit_token_json()?);
-    Ok(Some((outcome.info.task_id.clone(), format!(
-        "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {}）",
-        job.dbnum, replacement_end, outcome.info.task_id
-    ))))
+    let successor = outcome.info.task_id;
+    anyhow::ensure!(!successor.is_empty() && successor != job.task_id, "冻结源替代没有独立承接任务");
+    super::increment_host::rebuild::task_ended(job.dbnum, &job.task_id, Some(&successor));
+    let message = format!(
+        "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {successor}）",
+        job.dbnum, replacement_end,
+    );
+    Ok(Some((successor, message)))
 }
 
 #[cfg(test)]

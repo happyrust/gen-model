@@ -273,7 +273,7 @@ let tree = TestTree::build(&[
 - **落点**：~~✅ `model_update_pending.rs` → `full_rebuild_drops_pending_incremental_work`~~
   **落点文件已退役**（队列表随 ADR-071/072 退役，`model_rebuild.rs` 自述旧流程已改）。
   新架构等价语义（入队侧 intent 吞并，按 dbnum 限定）已落 `batch_queue.rs`：
-  `reinitialize_dominates_model_only_and_resets_the_model_floor`、
+  `reinitialize_keeps_the_independent_model_floor`、
   `reinitialize_reaches_zero_promotes_queued_and_survives_running_coverage`、
   `reinitialize_only_absorbs_its_own_dbnums_queued_work`（2026-11-16）。
   「room_recalc / dbnum=0 活下来」两条旧粒度在新队列模型里无对应物
