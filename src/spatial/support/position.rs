@@ -6,6 +6,8 @@ use crate::mbd::support_geometry::{PrimitiveContext, geometry_set, read_plate};
 
 #[derive(Debug, Serialize)]
 pub struct Location {
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
     pub suppo_type: SupportType,
     pub anchor_refno: String,
     pub anchor_point: DVec3,
@@ -25,6 +27,8 @@ pub struct AxisHit {
     pub direction: DVec3,
     pub distance_mm: f64,
     pub hit_point: DVec3,
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
 }
 impl AxisDistances {
     fn measure(&mut self, p: DVec3, mesh: &aios_surface_clearance::LeafMesh, radius: f64, extra: bool) {
@@ -46,6 +50,7 @@ impl AxisDistances {
                         direction: dir,
                         distance_mm: t,
                         hit_point: p + t * dir,
+                        review: None,
                     });
                 }
             }
@@ -55,13 +60,17 @@ impl AxisDistances {
 fn location(id: RefNo, p: DVec3, kind: &'static str, suppo_type: SupportType) -> Location {
     Location {
         suppo_type,
+        review: None,
         anchor_refno: wire_refno(id),
         anchor_point: p,
         anchor_kind: kind,
         distances: None,
     }
 }
-fn circular_center(vertices: &[[f64; 3]]) -> Option<DVec3> {
+fn circular_center(vertices: &[[f64; 3]], arc_profile: bool) -> Option<DVec3> {
+    if !arc_profile {
+        return None;
+    }
     if vertices.len() < 6 {
         return None;
     }
@@ -73,11 +82,27 @@ fn circular_center(vertices: &[[f64; 3]]) -> Option<DVec3> {
             .all(|v| (DVec3::from_array(*v).distance(center) - radius).abs() < 0.1))
     .then_some(center)
 }
+// 规则多边形的顶点也共圆。只有带弧形轮廓证据时才能采用板件中心。
+fn has_arc_profile(el: &DbElement) -> Result<bool, Error> {
+    for lp in el.members()? {
+        if !matches!(noun_of(&lp)?.as_str(), "PLOO" | "LOOP") {
+            continue;
+        }
+        let mut arcs = 0;
+        for v in lp.members()? {
+            if optional_double(&v, "FRAD")?.is_some_and(|r| r.abs() > 1e-5) {
+                arcs += 1
+            }
+        }
+        return Ok(arcs >= 3);
+    }
+    Ok(false)
+}
 fn is_plate(d: f64, h: f64) -> bool {
     h > 0. && d > h && d.is_finite()
 }
 // SCOJ 是方钢抱箍总成，其侧板与紧固件不属于托臂定位圆板。
-fn discs(el: &DbElement) -> Result<Vec<DVec3>, Error> {
+fn discs(el: &DbElement, strict: bool) -> Result<Vec<DVec3>, Error> {
     let mut found = Vec::new();
     match noun_of(el)?.as_str() {
         "CYLI" => {
@@ -93,7 +118,7 @@ fn discs(el: &DbElement) -> Result<Vec<DVec3>, Error> {
         "PANE" => {
             if let Some(world) = host::world_matrix_soft(el)?
                 && let Some(p) = read_plate(el, world, &mut Vec::new())?.plate
-                && let Some(c) = circular_center(&p.vertices)
+                && let Some(c) = circular_center(&p.vertices, !strict || has_arc_profile(el)?)
             {
                 found.push(c)
             }
@@ -133,7 +158,7 @@ fn highest(v: Vec<Location>) -> Option<Location> {
 fn s1(ctx: &mut Context<'_>, s: &Support) -> Result<Location, Error> {
     let mut positions = Vec::new();
     for member in &s.members {
-        match discs(member) {
+        match discs(member, ctx.params.review) {
             Ok(centers) => positions.extend(
                 centers
                     .into_iter()
@@ -170,7 +195,17 @@ pub fn get_supp_position(set: &Arc<DbSet>, params: &Params) -> ResultSet<Locatio
     let mut ctx = Context::new(set, params)?;
     let support = ctx.support()?;
     if params.support_type == Some(SupportType::S1) {
-        let result = s1(&mut ctx, &support)?;
+        let mut result = s1(&mut ctx, &support)?;
+        if params.review {
+            let mut a = Assessment::new(result.anchor_kind);
+            if result.anchor_kind == "beam.free_end" {
+                a.flag("arm_fallback")
+            }
+            if ctx.partial {
+                a.flag("geometry_incomplete")
+            }
+            result.review = Some(a);
+        }
         return ctx.finish(vec![result]);
     }
     if params.support_type != Some(SupportType::S2) {
@@ -195,6 +230,7 @@ pub fn get_supp_position(set: &Arc<DbSet>, params: &Params) -> ResultSet<Locatio
     let candidates = ctx.candidates(&regions, |n| {
         matches!(n, "WALL" | "GWALL" | "STWALL" | "CWALL" | "FLOOR") || extra(n)
     })?;
+    let mut uncertain = Vec::new();
     for (el, noun) in candidates {
         if support.contains(el.refno()) {
             continue;
@@ -208,6 +244,58 @@ pub fn get_supp_position(set: &Arc<DbSet>, params: &Params) -> ResultSet<Locatio
                 }
             }
             Err(e) => ctx.missing(e),
+        }
+        if params.review && ctx.incomplete.contains(&el.refno()) {
+            let b = host::spamap_index(ctx.set, el.db_no())
+                .ok()
+                .flatten()
+                .and_then(|index| index.get(el.refno()));
+            uncertain.push((wire_refno(el.refno()), noun, b));
+        }
+    }
+    if params.review {
+        for loc in &mut positions {
+            let mut assessment = Assessment::new("box.start");
+            if ctx.missing_index {
+                assessment.flag("index_incomplete");
+            }
+            if let Some(d) = &mut loc.distances {
+                for (axis, target) in [(DVec3::X, &mut d.x), (DVec3::Y, &mut d.y), (DVec3::Z, &mut d.z)] {
+                    let Some(hit) = target else {
+                        let region = bounds(
+                            loc.anchor_point - axis * params.radius,
+                            loc.anchor_point + axis * params.radius,
+                            0.,
+                        );
+                        if uncertain.iter().any(|(_, n, b)| {
+                            (axis == DVec3::Z || n != "FLOOR" || extra(n))
+                                && b.is_none_or(|bx| bx.intersects(&region))
+                        }) {
+                            assessment.flag("geometry_incomplete");
+                        }
+                        continue;
+                    };
+                    let mut ray = Assessment::new("mesh_ray");
+                    let region = bounds(
+                        loc.anchor_point - axis * hit.distance_mm,
+                        loc.anchor_point + axis * hit.distance_mm,
+                        0.,
+                    );
+                    if ctx.missing_index {
+                        ray.flag("index_incomplete")
+                    }
+                    if uncertain.iter().any(|(id, n, b)| {
+                        id == &hit.refno
+                            || ((axis == DVec3::Z || n != "FLOOR" || extra(n))
+                                && b.is_none_or(|box_| box_.intersects(&region)))
+                    }) {
+                        ray.flag("geometry_incomplete");
+                    }
+                    assessment.include(&ray);
+                    hit.review = Some(ray);
+                }
+            }
+            loc.review = Some(assessment);
         }
     }
     ctx.finish(positions)
@@ -283,8 +371,13 @@ mod tests {
                 [s + 4., c, 42.]
             })
             .collect();
-        assert!(circular_center(&vertices).unwrap().distance(DVec3::new(4., 0., 42.)) < 1e-6);
-        assert!(circular_center(&vertices[..4]).is_none());
+        assert!(
+            circular_center(&vertices, true)
+                .unwrap()
+                .distance(DVec3::new(4., 0., 42.))
+                < 1e-6
+        );
+        assert!(circular_center(&vertices[..4], true).is_none());
     }
     #[test]
     fn contact_requires_real_overlap_not_aabb() {
@@ -317,5 +410,17 @@ mod tests {
         let behind = quad(DVec3::new(12., -1., -1.), 3. * DVec3::Y, 3. * DVec3::Z, "WALL");
         axes.measure(DVec3::ZERO, &behind, 30., false);
         assert!((axes.x.unwrap().distance_mm - 12.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn regular_hexagon_without_arcs_is_not_a_round_plate() {
+        let points: Vec<_> = (0..6)
+            .map(|i| {
+                let a = i as f64 * std::f64::consts::TAU / 6.;
+                [100. * a.cos(), 100. * a.sin(), 0.]
+            })
+            .collect();
+        assert!(circular_center(&points, false).is_none());
+        assert!(!is_plate(16., 60.));
     }
 }

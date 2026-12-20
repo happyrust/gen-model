@@ -303,6 +303,13 @@ fn plant_ui_web_bundle_contains_bootstrap_and_runtime_assets() {
         "index.html",
         "pkg/rs-plant.js",
         "pkg/rs-plant_bg.wasm",
+        "pkg/first-frame.js",
+        "pkg/rs-plant-webgl2.js",
+        "pkg/rs-plant-webgl2.d.ts",
+        "pkg/rs-plant-webgpu.js",
+        "pkg/rs-plant-webgpu.d.ts",
+        "pkg/rs-plant-webgpu_bg.wasm",
+        "pkg/rs-plant-webgpu_bg.wasm.d.ts",
         "assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf",
         "assets/textures/viewport-placeholder.jpg",
     ];
@@ -312,6 +319,17 @@ fn plant_ui_web_bundle_contains_bootstrap_and_runtime_assets() {
     }
     let index = std::str::from_utf8(embedded_web_asset("index.html").unwrap().bytes).expect("index.html 必须是 UTF-8");
     assert!(index.contains("./pkg/rs-plant.js"), "入口页必须加载内嵌 WASM 启动器");
+    assert!(index.contains("./pkg/first-frame.js"));
+    let loader = std::str::from_utf8(embedded_web_asset("pkg/rs-plant.js").unwrap().bytes).unwrap();
+    for binding in ["rs-plant-webgl2.js", "rs-plant-webgpu.js"] {
+        assert!(loader.contains(binding), "入口没有引用 {binding}");
+        assert_eq!(web_content_type(&format!("pkg/{binding}")), "text/javascript; charset=utf-8");
+    }
+    for wasm in ["pkg/rs-plant_bg.wasm", "pkg/rs-plant-webgpu_bg.wasm"] {
+        let asset = embedded_web_asset(wasm).unwrap();
+        assert_eq!(asset.content_type, "application/wasm");
+        assert!(asset.bytes.starts_with(b"\0asm"), "{wasm} 不是有效的 WASM 包");
+    }
     // the embedded page supports both legacy and current config shapes.
     // (plant-ui 工作线 2026-10-16 把 data_api_url 的 trim+fallback 拆成了
     // const + 赋值两行，钉串跟着拆成两段；语义不变：读出来先 trim，空则回退 origin。)
@@ -319,6 +337,49 @@ fn plant_ui_web_bundle_contains_bootstrap_and_runtime_assets() {
     assert!(index.contains("const configuredDataUrl = current.data_api_url?.trim()"));
     assert!(index.contains("current.data_api_url = configuredDataUrl || window.location.origin"));
     assert!(index.contains(": window.location.origin"));
+}
+
+#[tokio::test]
+async fn plant_ui_web_serves_both_renderers_without_a_disk_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = test_app_state(dir.path());
+    state.ui_root = dir.path().join("no-web-directory");
+    for path in [
+        "index.html", "pkg/rs-plant.js", "pkg/first-frame.js",
+        "pkg/rs-plant-webgl2.js", "pkg/rs-plant_bg.wasm",
+        "pkg/rs-plant-webgpu.js", "pkg/rs-plant-webgpu_bg.wasm",
+    ] {
+        let url = if path == "index.html" {
+            "/?renderer=webgl2".to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let req = axum::extract::Request::builder()
+            .uri(url)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = plant_ui_web(State(state.clone()), req).await;
+        let asset = embedded_web_asset(path).unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_eq!(response.headers()[header::CONTENT_TYPE], asset.content_type);
+        let body = axum::body::to_bytes(response.into_body(), asset.bytes.len()).await.unwrap();
+        assert_eq!(body.len(), asset.bytes.len(), "{path}");
+        assert!(body.as_ref() == asset.bytes, "内嵌内容不一致：{path}");
+        if path.ends_with(".wasm") {
+            let req = axum::extract::Request::builder()
+                .uri(format!("/{path}"))
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = plant_ui_web(State(state.clone()), req).await;
+            assert_eq!(response.headers()[header::CONTENT_ENCODING], "br");
+            assert_eq!(response.headers()[header::VARY], "accept-encoding");
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
+            let expected = if path == PLANT_UI_WEBGPU_PATH { PLANT_UI_WEBGPU_BR } else { PLANT_UI_WASM_BR };
+            let body = axum::body::to_bytes(response.into_body(), expected.len()).await.unwrap();
+            assert!(body.as_ref() == expected, "压缩包与请求后端不一致：{path}");
+        }
+    }
 }
 
 #[test]
@@ -352,14 +413,14 @@ async fn plant_ui_wasm_parts(
 async fn plant_ui_wasm_embedded_brotli_only_when_accepted() {
     let raw = embedded_web_asset(PLANT_UI_WASM_PATH).unwrap().bytes;
     let (encoding, vary, content_type, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(None, true)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, None, true)).await;
     assert_eq!(encoding.as_deref(), Some("br"));
     assert_eq!(vary.as_deref(), Some("accept-encoding"));
     assert_eq!(content_type.as_deref(), Some("application/wasm"));
     assert_eq!(body, PLANT_UI_WASM_BR);
 
     let (encoding, vary, content_type, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(None, false)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, None, false)).await;
     assert_eq!(encoding, None);
     assert_eq!(vary.as_deref(), Some("accept-encoding"));
     assert_eq!(content_type.as_deref(), Some("application/wasm"));
@@ -380,25 +441,25 @@ async fn plant_ui_wasm_disk_brotli_must_not_be_older_than_disk_wasm() {
 
     set_br_time(wasm_time - Duration::from_secs(60));
     let (encoding, vary, _, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, Some(&wasm), true)).await;
     assert_eq!(encoding, None, "旧的磁盘 .br 不得配新的磁盘 .wasm");
     assert_eq!(vary.as_deref(), Some("accept-encoding"));
     assert_eq!(body, b"disk-raw");
 
     set_br_time(wasm_time + Duration::from_secs(60));
     let (encoding, _, _, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, Some(&wasm), true)).await;
     assert_eq!(encoding.as_deref(), Some("br"));
     assert_eq!(body, b"disk-br");
 
     let (encoding, _, _, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), false)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, Some(&wasm), false)).await;
     assert_eq!(encoding, None);
     assert_eq!(body, b"disk-raw");
 
     std::fs::remove_file(&br).unwrap();
     let (encoding, _, _, body) =
-        plant_ui_wasm_parts(plant_ui_wasm_response(Some(&wasm), true)).await;
+        plant_ui_wasm_parts(plant_ui_wasm_response(PLANT_UI_WASM_PATH, Some(&wasm), true)).await;
     assert_eq!(encoding, None, "磁盘缺 .br 时不得回落到内嵌 br");
     assert_eq!(body, b"disk-raw");
 }
@@ -2466,6 +2527,12 @@ async fn spatial_support_rejects_bad_request_before_reading_mdb() {
         .with_state(test_app_state(dir.path()));
 
     for (uri, status, code) in [
+        ("/support-position?refno=24383_86739&suppo_type=S2&search_radius=100", 400, "bad_request"),
+        ("/support-position?refno=24383_86739&suppo_type=S2&radius=10&%72adius=50", 400, "bad_request"),
+        ("/support-panel?refno=24383_89904&sesno=721", 400, "bad_request"),
+        ("/support-panel-offset?refno=24383_88342&tolerance_mm=1", 400, "bad_request"),
+        ("/pcla-component?refno=24383_69029&result_mode=unknown", 400, "bad_request"),
+        ("/support-span?refno=24383_86525&refno=24383_86540", 400, "bad_request"),
         ("/support-position?refno=24383_90540", 400, "bad_request"),
         ("/support-panel?refno=bad", 400, "bad_request"),
         ("/support-panel-offset?refno=24383_88342&tolerance=-1", 400, "bad_request"),

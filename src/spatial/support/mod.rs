@@ -4,6 +4,9 @@ mod geometry;
 mod panel;
 mod parts;
 mod position;
+mod review;
+use review::Assessed;
+pub use review::{Applied, Assessment, Confidence};
 
 pub use branch::{ClampedComponent, Neighbor, Span, get_bran_in_pcla, get_supp_span};
 pub use panel::{Offset, Panel, get_position_with_panel, get_supp_panel};
@@ -43,6 +46,7 @@ pub enum SupportType {
 #[serde(default)]
 pub struct RawSupportQuery {
     pub refno: Option<String>,
+    pub result_mode: Option<String>,
     pub suppo_type: Option<String>,
     pub radius: Option<String>,
     pub tolerance: Option<String>,
@@ -52,6 +56,7 @@ pub struct RawSupportQuery {
 #[derive(Clone, Debug)]
 pub struct Params {
     operation: Operation,
+    review: bool,
     source: RefU64,
     dbnum: u32,
     pub support_type: Option<SupportType>,
@@ -67,6 +72,11 @@ impl Params {
 
 impl RawSupportQuery {
     pub fn parse(&self, op: Operation) -> Result<Params, String> {
+        let review = match self.result_mode.as_deref() {
+            None => false,
+            Some("review") => true,
+            _ => return Err("result_mode 仅支持 review，不指定时沿用原查询".into()),
+        };
         let raw = self.refno.as_deref().unwrap_or_default().trim();
         let r = crate::model::service::parse_refno(raw).map_err(|_| "refno 应为 a/b 或 a_b")?;
         let source = RefU64::from_two_nums(r.word0, r.word1);
@@ -99,6 +109,13 @@ impl RawSupportQuery {
         if self.tolerance.is_some() && op == Operation::Position {
             return Err("定位查询不接受 tolerance".into());
         }
+        if self
+            .target_nouns
+            .as_ref()
+            .is_some_and(|s| s.split(',').any(|v| v.trim().is_empty()))
+        {
+            return Err("target_nouns 不能为空，多个类型用逗号分隔".into());
+        }
         let mut target_nouns = Vec::new();
         for token in super::query::split_csv(self.target_nouns.as_deref()) {
             let noun = token.to_ascii_uppercase();
@@ -113,6 +130,7 @@ impl RawSupportQuery {
         }
         Ok(Params {
             operation: op,
+            review,
             source,
             dbnum,
             support_type,
@@ -151,8 +169,22 @@ pub struct Response<T> {
     pub unit: &'static str,
     pub source_version: plant_mbd::MbdV2SourceVersion,
     pub results: Vec<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidates: Option<Vec<T>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied: Option<Applied>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceInfo>,
     pub partial: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceInfo {
+    pub noun: String,
+    pub name: Option<String>,
 }
 
 struct Context<'a> {
@@ -161,6 +193,9 @@ struct Context<'a> {
     source: DbElement,
     warnings: Vec<String>,
     partial: bool,
+    incomplete: HashSet<RefNo>,
+    missing_index: bool,
+    meshes: std::collections::HashMap<RefNo, Result<Arc<aios_surface_clearance::LeafMesh>, String>>,
 }
 impl<'a> Context<'a> {
     fn new(set: &'a Arc<DbSet>, params: &'a Params) -> Result<Self, Error> {
@@ -174,15 +209,39 @@ impl<'a> Context<'a> {
             source,
             warnings: Vec::new(),
             partial: false,
+            incomplete: Default::default(),
+            missing_index: false,
+            meshes: Default::default(),
         })
     }
-    fn finish<T>(self, results: Vec<T>) -> ResultSet<T> {
+    fn finish<T: Assessed>(self, results: Vec<T>) -> ResultSet<T> {
+        let review = self.params.review;
+        let source = if review {
+            Some(SourceInfo {
+                noun: host::noun_of(&self.source)?,
+                name: self.source.stored_name()?,
+            })
+        } else {
+            None
+        };
+        let (results, candidates) = if review {
+            let (ok, other): (Vec<_>, Vec<_>) = results
+                .into_iter()
+                .partition(|v| v.assessment().as_ref().is_some_and(|a| !a.pending()));
+            (ok, Some(other))
+        } else {
+            (results, None)
+        };
         let version = host::source_version(self.set, self.params.dbnum)?;
         Ok(Response {
             source_refno: wire_refno(self.source.refno()),
             unit: "mm",
             source_version: version,
             results,
+            candidates,
+            result_mode: review.then_some("review"),
+            applied: review.then(|| self.params.into()),
+            source,
             partial: self.partial,
             warnings: self.warnings,
         })
@@ -211,6 +270,7 @@ impl<'a> Context<'a> {
             let index = match host::spamap_index(self.set, dbnum) {
                 Ok(Some(index)) => index,
                 _ => {
+                    self.missing_index = true;
                     self.missing(format!("库 {dbnum} 的 SPAMAP 不可用，候选可能不完整"));
                     continue;
                 }
@@ -258,7 +318,10 @@ impl<'a> Context<'a> {
             let el = self.set.element(id);
             match host::soft(host::noun_of(&el))? {
                 Some(noun) if wanted(&noun) => found.push((el, noun)),
-                None => self.missing(format!("候选 {id} 无法读取")),
+                None => {
+                    self.missing_index = true;
+                    self.missing(format!("候选 {id} 无法读取"));
+                }
                 _ => {}
             }
         }

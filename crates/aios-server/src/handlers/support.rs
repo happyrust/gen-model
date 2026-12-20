@@ -3,18 +3,56 @@ use crate::{ApiError, AppState};
 use aios_database::spatial::support::{self, Operation, Params, RawSupportQuery, ResultSet};
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{FromRequestParts, State},
+    http::request::Parts,
 };
 use e3d_io::db_element::DbSet;
-use serde::Deserialize;
+use std::collections::HashSet;
 use std::sync::Arc;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 pub struct SupportRequest {
-    #[serde(flatten)]
     identity: ProjectReq,
-    #[serde(flatten)]
     query: RawSupportQuery,
+}
+impl SupportRequest {
+    fn parse(raw: &str) -> Result<Self, ApiError> {
+        let mut req = Self::default();
+        let mut seen = HashSet::new();
+        for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+            if !seen.insert(key.clone()) {
+                return Err(ApiError::bad_request(format!("参数 {key} 不可重复")));
+            }
+            let dest = match key.as_ref() {
+                "project" => &mut req.identity.project,
+                "mdb" => &mut req.identity.mdb,
+                "namespace" => &mut req.identity.namespace,
+                "refno" => &mut req.query.refno,
+                "suppo_type" => &mut req.query.suppo_type,
+                "radius" => &mut req.query.radius,
+                "target_nouns" => &mut req.query.target_nouns,
+                "tolerance" => &mut req.query.tolerance,
+                "result_mode" => &mut req.query.result_mode,
+                other => {
+                    let hint = match other {
+                        "search_radius" | "radius_mm" => "请使用 radius",
+                        "tolerance_mm" => "请使用 tolerance",
+                        "sesno" | "session" => "仅查询当前 MDB 会话",
+                        _ => "支持 refno、suppo_type、radius、target_nouns、tolerance、result_mode 及项目身份参数",
+                    };
+                    return Err(ApiError::bad_request(format!("不支持参数 {other}，{hint}")));
+                }
+            };
+            *dest = Some(value.into_owned());
+        }
+        Ok(req)
+    }
+}
+impl<S: Send + Sync> FromRequestParts<S> for SupportRequest {
+    type Rejection = ApiError;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Self::parse(parts.uri.query().unwrap_or_default())
+    }
 }
 fn api_error(error: support::Error) -> ApiError {
     match error {
@@ -44,31 +82,31 @@ async fn run<T: Send + 'static>(
 }
 pub async fn spatial_support_position(
     State(state): State<AppState>,
-    Query(req): Query<SupportRequest>,
+    req: SupportRequest,
 ) -> Result<Json<support::Response<support::Location>>, ApiError> {
     run(state, req, Operation::Position, support::get_supp_position).await
 }
 pub async fn spatial_support_panel(
     State(state): State<AppState>,
-    Query(req): Query<SupportRequest>,
+    req: SupportRequest,
 ) -> Result<Json<support::Response<support::Panel>>, ApiError> {
     run(state, req, Operation::Panel, support::get_supp_panel).await
 }
 pub async fn spatial_support_panel_offset(
     State(state): State<AppState>,
-    Query(req): Query<SupportRequest>,
+    req: SupportRequest,
 ) -> Result<Json<support::Response<support::Offset>>, ApiError> {
     run(state, req, Operation::Offset, support::get_position_with_panel).await
 }
 pub async fn spatial_pcla_component(
     State(state): State<AppState>,
-    Query(req): Query<SupportRequest>,
+    req: SupportRequest,
 ) -> Result<Json<support::Response<support::ClampedComponent>>, ApiError> {
     run(state, req, Operation::Clamp, support::get_bran_in_pcla).await
 }
 pub async fn spatial_support_span(
     State(state): State<AppState>,
-    Query(req): Query<SupportRequest>,
+    req: SupportRequest,
 ) -> Result<Json<support::Response<support::Span>>, ApiError> {
     run(state, req, Operation::Span, support::get_supp_span).await
 }
@@ -78,13 +116,10 @@ mod tests {
     use super::*;
     #[test]
     fn query_parses_identity_and_support_fields() {
-        let req = Query::<SupportRequest>::try_from_uri(
-            &"/?refno=24383%2F90540&project=AMS&mdb=ALL&suppo_type=S2&radius=1200&target_nouns=BOX%2CCYLI"
-                .parse()
-                .unwrap(),
+        let req = SupportRequest::parse(
+            "refno=24383%2F90540&project=AMS&mdb=ALL&suppo_type=S2&radius=1200&target_nouns=BOX%2CCYLI",
         )
-        .unwrap()
-        .0;
+        .unwrap();
         assert_eq!(req.identity.project.as_deref(), Some("AMS"));
         assert_eq!(req.identity.mdb.as_deref(), Some("ALL"));
         let p = req.query.parse(Operation::Position).unwrap();

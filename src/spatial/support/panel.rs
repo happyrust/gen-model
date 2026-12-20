@@ -5,6 +5,12 @@ use host::optional_text;
 
 #[derive(Debug, Serialize)]
 pub struct Panel {
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identification: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact_point: Option<DVec3>,
     pub panel_refno: String,
     pub name: Option<String>,
     pub panel_center: DVec3,
@@ -17,17 +23,19 @@ pub struct Panel {
 pub struct Offset {
     #[serde(flatten)]
     pub panel: Panel,
+    #[serde(flatten)]
+    pub review: Option<Assessment>,
     pub anchor_point: DVec3,
     pub anchor_refno: String,
     pub anchor_kind: &'static str,
     pub vector: DVec3,
 }
 
-fn embedded(pane: &DbElement) -> Result<bool, Error> {
+fn embedded(pane: &DbElement) -> Result<Option<&'static str>, Error> {
     let mut civil_frame = false;
     for link in host::owner_chain(pane)? {
         if matches!(link.noun.as_str(), "SUPPO" | "REST" | "HANG" | "SBFR") {
-            return Ok(false);
+            return Ok(None);
         }
         if link.noun == "FRMW"
             && let Some(name) = link.element.stored_name()?
@@ -38,7 +46,7 @@ fn embedded(pane: &DbElement) -> Result<bool, Error> {
         }
     }
     if civil_frame {
-        return Ok(true);
+        return Ok(Some("civil_frame"));
     }
     let mut text = pane.stored_name()?.unwrap_or_default();
     for attr in [":JGOBJBASE", "DESC", "STEX"] {
@@ -50,7 +58,8 @@ fn embedded(pane: &DbElement) -> Result<bool, Error> {
     let upper = text.to_ascii_uppercase();
     Ok(["埋件", "预埋", "EMBED", "YMJ", "-EP", "/EP"]
         .iter()
-        .any(|s| upper.contains(s)))
+        .any(|s| upper.contains(s))
+        .then_some("plate_metadata"))
 }
 
 /// 以 PLOO 基面的有向面积为权重。凹多边形也不能用顶点平均或包围盒中心。
@@ -91,7 +100,10 @@ impl Context<'_> {
         }
         let mut matches = Vec::new();
         for (pane, _) in candidates {
-            if s.contains(pane.refno()) || !embedded(&pane)? || super::parts::support_root(&pane)?.is_some() {
+            let Some(identification) = embedded(&pane)? else {
+                continue;
+            };
+            if s.contains(pane.refno()) || super::parts::support_root(&pane)?.is_some() {
                 continue;
             }
             let Some(world) = host::world_matrix_soft(&pane)? else {
@@ -122,7 +134,15 @@ impl Context<'_> {
                 let Some((distance, intersects)) = contact(steel, &mesh, tol)? else {
                     continue;
                 };
-                let start = geometry::point_distance(&mesh, sec.start) <= geometry::point_distance(&mesh, sec.end);
+                let near_start = geometry::point_distance(&mesh, sec.start);
+                let near_end = geometry::point_distance(&mesh, sec.end);
+                let start = near_start <= near_end;
+                let mut assessment = review::contact_assessment("section-panel-mesh", distance, intersects);
+                if self.incomplete.contains(&pane.refno()) || self.incomplete.contains(&sec.element.refno()) {
+                    assessment.flag("geometry_incomplete");
+                }
+                let panel_review =
+                    (self.params.review && self.params.operation == Operation::Panel).then(|| assessment.clone());
                 let (anchor, reference, kind) = match sec.joint(start)? {
                     Some((point, id)) => (point, id, "PNOD.NPOS"),
                     None => (
@@ -131,8 +151,27 @@ impl Context<'_> {
                         if start { "section.start" } else { "section.end" },
                     ),
                 };
+                let offset = self.params.operation == Operation::Offset;
+                if kind != "PNOD.NPOS" {
+                    assessment.flag("endpoint_fallback")
+                }
+                if (near_start - near_end).abs() <= 0.001 || (near_start < 0.001 && near_end < 0.001) {
+                    assessment.flag("ambiguous_end");
+                }
+                if offset && !plate.ncyls.is_empty() {
+                    assessment.flag("outer_contour_only");
+                }
+                let contact_point = if self.params.review {
+                    geometry::section_witness(&mesh, steel, sec.start, sec.end, distance, intersects)
+                } else {
+                    None
+                };
                 matches.push(Offset {
+                    review: (self.params.review && offset).then_some(assessment),
                     panel: Panel {
+                        review: panel_review,
+                        identification: self.params.review.then_some(identification),
+                        contact_point,
                         panel_refno: wire_refno(pane.refno()),
                         name: pane.stored_name()?.map(|n| n.trim_start_matches('/').to_string()),
                         panel_center: center,
@@ -149,9 +188,9 @@ impl Context<'_> {
             }
         }
         matches.sort_by(|a, b| {
-            a.panel
-                .contact_distance_mm
-                .total_cmp(&b.panel.contact_distance_mm)
+            review::pending(&a.panel.review)
+                .cmp(&review::pending(&b.panel.review))
+                .then_with(|| a.panel.contact_distance_mm.total_cmp(&b.panel.contact_distance_mm))
                 .then_with(|| a.panel.panel_refno.cmp(&b.panel.panel_refno))
                 .then_with(|| a.panel.section_refno.cmp(&b.panel.section_refno))
         });

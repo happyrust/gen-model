@@ -43,6 +43,41 @@ pub(crate) const PLANT_UI_WEB: &[EmbeddedWebAsset] = &[
         bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant.d.ts"),
     },
     EmbeddedWebAsset {
+        path: "pkg/first-frame.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/first-frame.js"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgl2.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgl2.js"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgl2.d.ts",
+        content_type: "text/plain; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgl2.d.ts"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgpu.js",
+        content_type: "text/javascript; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgpu.js"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgpu.d.ts",
+        content_type: "text/plain; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgpu.d.ts"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgpu_bg.wasm",
+        content_type: "application/wasm",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgpu_bg.wasm"),
+    },
+    EmbeddedWebAsset {
+        path: "pkg/rs-plant-webgpu_bg.wasm.d.ts",
+        content_type: "text/plain; charset=utf-8",
+        bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgpu_bg.wasm.d.ts"),
+    },
+    EmbeddedWebAsset {
         path: "pkg/rs-plant_bg.wasm",
         content_type: "application/wasm",
         bytes: include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant_bg.wasm"),
@@ -168,10 +203,13 @@ pub(crate) fn disk_web_asset_path(
 }
 
 pub(crate) const PLANT_UI_WASM_PATH: &str = "pkg/rs-plant_bg.wasm";
+pub(crate) const PLANT_UI_WEBGPU_PATH: &str = "pkg/rs-plant-webgpu_bg.wasm";
 
 /// 与内嵌 `rs-plant_bg.wasm` 同源构建的 brotli 预压缩副本（`build-wasm.ps1` 生成）。
 pub(crate) const PLANT_UI_WASM_BR: &[u8] =
     include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant_bg.wasm.br");
+pub(crate) const PLANT_UI_WEBGPU_BR: &[u8] =
+    include_bytes!("../../../../../plant-ui/web/public/pkg/rs-plant-webgpu_bg.wasm.br");
 
 /// `Accept-Encoding` 是否接受 `br`：按逗号拆分，只看 q 参数，`q=0` 或解析不出的 q 视为不接受。
 pub(crate) fn accepts_brotli(headers: &HeaderMap) -> bool {
@@ -207,6 +245,7 @@ fn wasm_response(content_encoding: Option<&'static str>, body: impl Into<Body>) 
 /// 磁盘副本优先：磁盘有 `.wasm` 时只配同目录且不早于它的 `.br`，绝不拿内嵌 br 去配磁盘 wasm，
 /// 否则两次构建的产物会错配。
 pub(crate) fn plant_ui_wasm_response(
+    path: &str,
     disk_wasm: Option<&std::path::Path>,
     accept_br: bool,
 ) -> Response {
@@ -241,9 +280,13 @@ pub(crate) fn plant_ui_wasm_response(
         }
     }
     if accept_br {
-        return wasm_response(Some("br"), PLANT_UI_WASM_BR);
+        let bytes = match path {
+            PLANT_UI_WEBGPU_PATH => PLANT_UI_WEBGPU_BR,
+            _ => PLANT_UI_WASM_BR,
+        };
+        return wasm_response(Some("br"), bytes);
     }
-    let embedded = embedded_web_asset(PLANT_UI_WASM_PATH).expect("内嵌 plant-ui 必含 wasm");
+    let embedded = embedded_web_asset(path).expect("内嵌 plant-ui 必含 wasm");
     wasm_response(None, embedded.bytes)
 }
 
@@ -261,9 +304,9 @@ pub async fn plant_ui_web(
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    if path == PLANT_UI_WASM_PATH {
+    if matches!(path, PLANT_UI_WASM_PATH | PLANT_UI_WEBGPU_PATH) {
         let disk = disk_web_asset_path(&state.ui_root, &state.asset_root, path);
-        return plant_ui_wasm_response(disk.as_deref(), accepts_brotli(request.headers()));
+        return plant_ui_wasm_response(path, disk.as_deref(), accepts_brotli(request.headers()));
     }
     if let Some(disk_path) = disk_web_asset_path(&state.ui_root, &state.asset_root, path) {
         if let Ok(bytes) = std::fs::read(&disk_path) {
