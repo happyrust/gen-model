@@ -1,17 +1,20 @@
-//! 增量查看。保存时间先解成同库的一对会话，再算首尾净变化。任务历史的分页、截断和补排都不参与。
+//! 只读增量查询。按已入库的保存链比较窗口首尾或每对相邻保存，独立于任务记录。
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
 mod cache;
 mod roundoff;
+mod saves;
 use cache::{CacheKey, VIEWS};
+use saves::SaveProgress;
 
+use super::cancel::CancelToken;
 use aios_e3d_record::db_file_header::{SessionStamp, session_chain};
 use aios_e3d_record::refno_route::refno_dbnum_of;
 use chrono::{DateTime, FixedOffset};
 use e3d_io::index::IndexCandidate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::element_versions::{SessionSets, modified_impact};
 use super::historical_model::{source_fingerprint, source_service};
@@ -25,8 +28,21 @@ use crate::model::service::E3dModelService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
 use crate::model_domain::model_impact::OperationImpact;
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    #[default]
+    Net,
+    Saves,
+}
+
+#[derive(Debug, Default, Clone)]
 pub struct ViewQuery {
+    pub view: View,
+    pub root_refno: Option<String>,
+    pub name_contains: Option<String>,
+    pub all_history: bool,
+    pub continuation: Option<String>,
     pub dbnum: u32,
     pub site: Option<String>,
     pub since: Option<DateTime<FixedOffset>>,
@@ -55,6 +71,13 @@ pub struct Site {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Item {
+    /// 新参考号仅代表当时的目标侧。最新已入库保存已无此对象时，保留参考号并禁用定位。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    can_locate: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renamed_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renamed_to: Option<String>,
     category: Category,
     name: String,
     noun: String,
@@ -65,6 +88,14 @@ pub struct Item {
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct ViewReport {
+    view: View,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    root_refno: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name_contains: Option<String>,
+    all_history: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saves: Option<SaveProgress>,
     dbnum: u32,
     by_name: bool,
     by_unit: bool,
@@ -98,6 +129,17 @@ fn bounds(
     q: &ViewQuery,
     warnings: &mut Vec<String>,
 ) -> Result<Option<(usize, usize)>, Error> {
+    if q.all_history {
+        if q.a.is_some()
+            || q.from.is_some()
+            || q.b.is_some()
+            || q.since.is_some()
+            || q.until.is_some()
+        {
+            return Err(invalid("全部历史不能与保存时间或指定窗口同时使用"));
+        }
+        return Ok((chain.len() > 1).then(|| (0, chain.len() - 1)));
+    }
     let at = |n| {
         chain.iter().position(|s| s.sesno == n).ok_or_else(|| {
             Error::new(
@@ -168,12 +210,70 @@ fn bounds(
     Ok(matched)
 }
 
+fn checked_key(raw: &str, dbnum: u32) -> Result<Key, Error> {
+    let node = crate::model::service::parse_refno(raw)
+        .map_err(|_| Error::new("INVALID_REFNO", "节点参考号无效"))?;
+    if refno_dbnum_of(node) != Some(dbnum) {
+        return Err(Error::new("INVALID_REFNO", "节点参考号与所选 DB 号不匹配"));
+    }
+    Ok((node.word0, node.word1))
+}
+
+impl ViewQuery {
+    fn normalize(&mut self) -> Result<(), Error> {
+        for value in [&mut self.site, &mut self.name_contains] {
+            *value = value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if let Some(root) = self.root_refno.as_deref() {
+            if self.site.is_some() {
+                return Err(invalid("不能同时指定 SITE 和实体节点"));
+            }
+            self.root_refno = Some(key_text(checked_key(root.trim(), self.dbnum)?));
+        }
+        if self.view == View::Saves && self.cursor != 0 {
+            return Err(invalid("逐次保存应使用续查标记"));
+        }
+        if self.continuation.is_some()
+            && (self.view != View::Saves || self.a.is_none() || self.b.is_none())
+        {
+            return Err(invalid("续查必须固定逐次保存的起止窗口"));
+        }
+        if self.ignore_coordinate_roundoff && !self.by_name {
+            return Err(invalid("忽略坐标尾差仅适用于按名称查看"));
+        }
+        Ok(())
+    }
+
+    fn empty_report(&self) -> ViewReport {
+        ViewReport {
+            view: self.view,
+            dbnum: self.dbnum,
+            by_name: self.by_name,
+            by_unit: self.by_unit,
+            root_refno: self.root_refno.clone(),
+            name_contains: self.name_contains.clone(),
+            all_history: self.all_history,
+            saves: (self.view == View::Saves).then(SaveProgress::default),
+            hidden_coordinate_roundoff: self.ignore_coordinate_roundoff.then_some(0),
+            ..Default::default()
+        }
+    }
+}
+
 /// 筛选和候选共用两端的名称索引。合并参考号后再判断重名会丢失同一侧的歧义。
 fn resolve_sites(
     q: &ViewQuery,
     a: &SideIndex,
     b: &SideIndex,
 ) -> Result<(Vec<Key>, Vec<Site>), Error> {
+    if let Some(raw) = &q.root_refno {
+        // 即使两端都没有这个节点，也保留精确范围。空 scope 在比较器中意味着整库。
+        return Ok((vec![checked_key(raw, q.dbnum)?], Vec::new()));
+    }
     let mut sites = BTreeMap::<Key, Site>::new();
     let mut names = BTreeMap::<&str, [Vec<Key>; 2]>::new();
     for (side, index) in [a, b].into_iter().enumerate() {
@@ -239,6 +339,16 @@ fn resolve_sites(
     Ok((scope, sites.into_values().collect()))
 }
 
+impl Item {
+    fn matches_name(&self, needle: &str) -> bool {
+        needle.is_empty()
+            || std::iter::once(&self.name)
+                .chain(self.renamed_from.iter())
+                .chain(self.renamed_to.iter())
+                .any(|name| name.to_lowercase().contains(needle))
+    }
+}
+
 impl ViewReport {
     fn count(&mut self) {
         self.total = self.items.len();
@@ -253,15 +363,9 @@ impl ViewReport {
         }
     }
 
-    // 只复制请求的一页。选时产生的提示属于当前请求，不能混进固定会话的后续分页。
+    // 缓存只保存完整的单次比较。全范围匹配只复制本页，搜索词不污染其他查询。
     fn page(&self, q: &ViewQuery, mut warnings: Vec<String>) -> Self {
-        let start = q.cursor.min(self.total);
-        let end = start
-            .saturating_add(q.limit.unwrap_or(100).clamp(1, MAX_LIMIT))
-            .min(self.total);
-        warnings.extend_from_slice(&self.warnings);
-        cap_warnings(&mut warnings);
-        Self {
+        let mut page = Self {
             dbnum: self.dbnum,
             by_name: self.by_name,
             by_unit: self.by_unit,
@@ -270,17 +374,40 @@ impl ViewReport {
             first_save: self.first_save.clone(),
             last_save: self.last_save.clone(),
             sites: self.sites.clone(),
-            added: self.added,
-            deleted: self.deleted,
-            modified: self.modified,
             hidden_renumbered: self.hidden_renumbered,
             hidden_coordinate_roundoff: self.hidden_coordinate_roundoff,
             unassigned: self.unassigned,
-            total: self.total,
-            items: self.items[start..end].to_vec(),
-            next_cursor: (end < self.total).then_some(end),
-            warnings,
+            ..q.empty_report()
+        };
+        let limit = q.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
+        if let Some(needle) = q.name_contains.as_deref() {
+            let needle = needle.to_lowercase();
+            for item in self.items.iter().filter(|row| row.matches_name(&needle)) {
+                match item.category {
+                    Category::Added => page.added += 1,
+                    Category::Modified => page.modified += 1,
+                    Category::Deleted => page.deleted += 1,
+                    Category::Unchanged => unreachable!(),
+                }
+                if page.total >= q.cursor && page.items.len() < limit {
+                    page.items.push(item.clone());
+                }
+                page.total += 1;
+            }
+        } else {
+            page.total = self.total;
+            page.added = self.added;
+            page.modified = self.modified;
+            page.deleted = self.deleted;
+            let start = q.cursor.min(self.total);
+            page.items = self.items[start..start.saturating_add(limit).min(self.total)].to_vec();
         }
+        let end = q.cursor.saturating_add(page.items.len());
+        page.next_cursor = (end < page.total).then_some(end);
+        warnings.extend_from_slice(&self.warnings);
+        cap_warnings(&mut warnings);
+        page.warnings = warnings;
+        page
     }
 
     /// 内容只比一次。同时保留各自的行、计数和提示，切换单元视图时不再逐项读取。
@@ -348,6 +475,9 @@ impl ViewReport {
                 continue;
             }
             units.items.push(Item {
+                can_locate: None,
+                renamed_from: unit.renamed_from,
+                renamed_to: unit.renamed_to,
                 category: unit.category,
                 noun: unit.noun,
                 name: unit.name,
@@ -361,10 +491,10 @@ impl ViewReport {
                 continue;
             }
             let mut reasons: Vec<_> = row.changes.into_iter().map(|c| c.text).collect();
-            if let Some(old) = row.renamed_from {
+            if let Some(old) = &row.renamed_from {
                 reasons.push(format!("由 {old} 改名"));
             }
-            if let Some(new) = row.renamed_to {
+            if let Some(new) = &row.renamed_to {
                 reasons.push(format!("已改名为 {new}"));
             }
             if row.noun_changed {
@@ -374,6 +504,9 @@ impl ViewReport {
                 reasons.push("仅显示部分差异".into());
             }
             self.items.push(Item {
+                can_locate: None,
+                renamed_from: row.renamed_from,
+                renamed_to: row.renamed_to,
                 category: row.category,
                 noun: row.noun,
                 name: row.name,
@@ -444,6 +577,11 @@ fn by_reference(
             continue;
         };
         report.items.push(Item {
+            can_locate: None,
+            renamed_from: old
+                .and_then(|old| old.name.clone())
+                .filter(|name| new.is_some() && Some(name) != h.name.as_ref()),
+            renamed_to: None,
             category: if new.is_none() {
                 Category::Deleted
             } else if old.is_none() {
@@ -462,11 +600,30 @@ fn by_reference(
 }
 
 pub fn increment_view(q: ViewQuery, applied: u32) -> Result<ViewReport, Error> {
-    let service = source_service().map_err(|e| Error::new("SOURCE_NOT_FOUND", e))?;
-    read_view(q, applied, &service)
+    increment_view_with_cancel(q, applied, &CancelToken::new())
 }
 
+pub fn increment_view_with_cancel(
+    q: ViewQuery,
+    applied: u32,
+    cancel: &CancelToken,
+) -> Result<ViewReport, Error> {
+    let service = source_service().map_err(|e| Error::new("SOURCE_NOT_FOUND", e))?;
+    read_with_cancel(q, applied, &service, cancel)
+}
+
+#[cfg(test)]
 fn read_view(q: ViewQuery, applied: u32, service: &E3dModelService) -> Result<ViewReport, Error> {
+    read_with_cancel(q, applied, service, &CancelToken::new())
+}
+
+fn read_with_cancel(
+    mut q: ViewQuery,
+    applied: u32,
+    service: &E3dModelService,
+    cancel: &CancelToken,
+) -> Result<ViewReport, Error> {
+    q.normalize()?;
     let file = service
         .source_file(q.dbnum)
         .map_err(|e| Error::new("SOURCE_NOT_FOUND", e))?;
@@ -480,7 +637,7 @@ fn read_view(q: ViewQuery, applied: u32, service: &E3dModelService) -> Result<Vi
     };
     let before = fingerprint().map_err(|_| Error::new("SOURCE_NOT_FOUND", "无法读取库文件"))?;
     let mut pending = Vec::new();
-    let report = compare_view(&q, applied, service, file, &before, &mut pending);
+    let report = compare_view(&q, applied, service, file, &before, &mut pending, cancel);
     if fingerprint().ok().as_ref() != Some(&before) {
         return Err(Error::new(
             "SOURCE_CHANGED",
@@ -501,18 +658,10 @@ fn compare_view(
     file: &std::path::Path,
     fingerprint: &str,
     pending: &mut Vec<(CacheKey, Arc<ViewReport>)>,
+    cancel: &CancelToken,
 ) -> Result<ViewReport, Error> {
     let started = Instant::now();
-    let mut report = ViewReport {
-        dbnum: q.dbnum,
-        by_name: q.by_name,
-        by_unit: q.by_unit,
-        hidden_coordinate_roundoff: q.ignore_coordinate_roundoff.then_some(0),
-        ..Default::default()
-    };
-    if q.ignore_coordinate_roundoff && !q.by_name {
-        return Err(invalid("忽略坐标尾差仅适用于按名称查看"));
-    }
+    let mut report = q.empty_report();
     let mut chain = session_chain(file).map_err(|e| Error::new("SESSION_TIME_UNAVAILABLE", e))?;
     let top = chain
         .iter()
@@ -523,95 +672,186 @@ fn compare_view(
         return Ok(report);
     };
     let (a, b) = (chain[left].sesno, chain[right].sesno);
-    let window_warnings = std::mem::take(&mut report.warnings);
-    let key = CacheKey::new(q, a, b, fingerprint);
-    if let Some(hit) = VIEWS.get(&key) {
-        return Ok(hit.page(q, window_warnings));
-    }
     report.a = Some(a);
     report.b = Some(b);
     report.first_save = chain[left + 1].rfc3339();
     report.last_save = chain[right].rfc3339();
-    let old = side_index(file, q.dbnum, a, &mut report.warnings)?;
-    let new = side_index(file, q.dbnum, b, &mut report.warnings)?;
-    let (scope, sites) = resolve_sites(q, &old, &new)?;
-    report.sites = sites;
-    let mut sets = SessionSets::open(service, q.dbnum)?;
-    let mut cacheable = report.warnings.is_empty();
-    if q.by_name {
-        let outcome = compare_sessions(
-            file,
-            &mut sets,
-            q.dbnum,
-            a,
-            b,
-            &scope,
-            &configured_name_rules(),
-            &configured_pure_metadata(),
-            &CurrentNames::new(service),
-            &mut NameDiffStats::default(),
-            &mut report.warnings,
-            started,
-        )?;
-        cacheable &= report.warnings.is_empty() && !outcome.incomplete;
-        let mut units = report.named(outcome);
-        if q.by_unit {
-            std::mem::swap(&mut report, &mut units);
-        }
-        if cacheable {
-            units.count();
-            pending.push((key.other_unit_mode(), Arc::new(units)));
-        }
+    let mut reader = Reader {
+        started,
+        service,
+        file,
+        fingerprint,
+        cancel,
+        pending,
+        sets: None,
+    };
+    let mut page = if q.view == View::Saves {
+        reader.read_saves(q, &chain[left..=right], report)?
     } else {
-        let window = e3d_model::increment::collect_window(file, a, b)
-            .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
-        let (base, target) = (sets.at(a)?, sets.at(b)?);
-        let changes = window.diff.changes.iter().filter_map(|candidate| {
-            if started.elapsed() > COMPUTE_BUDGET {
-                return Some(Err(Error::new(
-                    "COMPUTATION_TIMEOUT",
-                    "对比超时，请缩小时间范围",
-                )));
+        let warnings = std::mem::take(&mut report.warnings);
+        reader.pair(q, report, warnings)?
+    };
+    // 当前水位独立于固定的历史比较窗口，只在返回本页时核对，不能写回缓存。
+    if (b != applied || q.view == View::Saves) && page.items.iter().any(|r| r.new_refno.is_some()) {
+        let current = side_index(file, q.dbnum, applied, &mut page.warnings);
+        if current.is_err() {
+            page.warnings
+                .push("无法核对当前已入库节点，已停用本页定位".into());
+        }
+        for row in &mut page.items {
+            if let Some(reference) = &row.new_refno {
+                let exists = current.as_ref().ok().is_some_and(|index| {
+                    checked_key(reference, q.dbnum).is_ok_and(|key| index.header(key).is_some())
+                });
+                if !exists {
+                    row.can_locate = Some(false);
+                }
             }
-            let r = candidate.refno();
-            let k = (r.word0, r.word1);
-            let why = match candidate {
-                IndexCandidate::Inserted { .. } => "新增参考号",
-                IndexCandidate::Deleted { .. } => "删除参考号",
-                IndexCandidate::Modified { .. } => match modified_impact(&base, &target, r, b) {
-                    Ok(None) => return None,
-                    Ok(Some(OperationImpact::Skip)) => "元数据变化",
-                    Ok(Some(OperationImpact::TransformOnly)) => "位置或方向变化",
-                    Ok(Some(OperationImpact::Regen)) => "构件内容变化",
-                    Err(_) => {
-                        cacheable = false;
-                        "内容读取不完整，按修改保留"
-                    }
-                },
-            };
-            Some(Ok((k, why.to_owned())))
-        });
-        by_reference(
-            &mut report,
-            &old,
-            &new,
-            &scope,
-            &configured_delivery_unit_types(),
-            changes,
-        )?;
-    }
-    if started.elapsed() > COMPUTE_BUDGET {
-        return Err(Error::new(
-            "COMPUTATION_TIMEOUT",
-            "对比超时，请缩小时间范围",
-        ));
-    }
-    report.count();
-    let page = report.page(q, window_warnings);
-    if cacheable {
-        pending.push((key, Arc::new(report)));
+        }
+        cap_warnings(&mut page.warnings);
     }
     Ok(page)
+}
+
+struct Reader<'a> {
+    started: Instant,
+    service: &'a E3dModelService,
+    file: &'a std::path::Path,
+    fingerprint: &'a str,
+    cancel: &'a CancelToken,
+    pending: &'a mut Vec<(CacheKey, Arc<ViewReport>)>,
+    sets: Option<SessionSets>,
+}
+
+impl Reader<'_> {
+    fn pair(
+        &mut self,
+        q: &ViewQuery,
+        mut report: ViewReport,
+        window_warnings: Vec<String>,
+    ) -> Result<ViewReport, Error> {
+        let (a, b) = report
+            .a
+            .zip(report.b)
+            .ok_or_else(|| invalid("缺少保存窗口"))?;
+        let (started, service, file) = (self.started, self.service, self.file);
+        let key = CacheKey::new(q, a, b, self.fingerprint);
+        if self.cancel.is_cancelled() {
+            return Err(Error::new("COMPUTATION_CANCELLED", "已取消查询"));
+        }
+        if let Some(hit) = VIEWS.get(&key) {
+            return Ok(hit.page(q, window_warnings));
+        }
+        let old = side_index(file, q.dbnum, a, &mut report.warnings)?;
+        let new = side_index(file, q.dbnum, b, &mut report.warnings)?;
+        let (scope, sites) = match resolve_sites(q, &old, &new) {
+            Err(e) if q.view == View::Saves && e.code == "REFNO_NOT_FOUND" => return Ok(report),
+            result => result?,
+        };
+        report.sites = sites;
+        if !scope.is_empty()
+            && scope
+                .iter()
+                .all(|k| old.header(*k).is_none() && new.header(*k).is_none())
+        {
+            if q.view == View::Net {
+                report.warnings.extend(window_warnings);
+                report
+                    .warnings
+                    .push("区间两端均未找到该节点，可切换到逐次保存查看中间变化".to_owned());
+            }
+            return Ok(report);
+        }
+        if self.sets.is_none() {
+            self.sets = Some(SessionSets::open(service, q.dbnum)?);
+        }
+        let sets = self.sets.as_mut().expect("已打开保存数据");
+        // 下面的表按固定两端缓存。时间、名称及视图回显只属于请求。
+        report.name_contains = None;
+        report.all_history = false;
+        report.view = View::Net;
+        report.saves = None;
+        let mut cacheable = report.warnings.is_empty();
+        if q.by_name {
+            let outcome = compare_sessions(
+                file,
+                sets,
+                q.dbnum,
+                a,
+                b,
+                &scope,
+                &configured_name_rules(),
+                &configured_pure_metadata(),
+                &CurrentNames::new(service),
+                &mut NameDiffStats::default(),
+                &mut report.warnings,
+                started,
+            )?;
+            cacheable &= report.warnings.is_empty() && !outcome.incomplete;
+            let mut units = report.named(outcome);
+            if q.by_unit {
+                std::mem::swap(&mut report, &mut units);
+            }
+            if cacheable && q.view == View::Net {
+                units.count();
+                self.pending.push((key.other_unit_mode(), Arc::new(units)));
+            }
+        } else {
+            let window = e3d_model::increment::collect_window(file, a, b)
+                .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
+            let (base, target) = (sets.at(a)?, sets.at(b)?);
+            let changes = window.diff.changes.iter().filter_map(|candidate| {
+                if self.cancel.is_cancelled() {
+                    return Some(Err(Error::new("COMPUTATION_CANCELLED", "已取消查询")));
+                }
+                if started.elapsed() > COMPUTE_BUDGET {
+                    return Some(Err(Error::new(
+                        "COMPUTATION_TIMEOUT",
+                        "对比超时，请缩小时间范围",
+                    )));
+                }
+                let r = candidate.refno();
+                let k = (r.word0, r.word1);
+                let why = match candidate {
+                    IndexCandidate::Inserted { .. } => "新增参考号",
+                    IndexCandidate::Deleted { .. } => "删除参考号",
+                    IndexCandidate::Modified { .. } => {
+                        match modified_impact(&base, &target, r, b) {
+                            Ok(None) => return None,
+                            Ok(Some(OperationImpact::Skip)) => "元数据变化",
+                            Ok(Some(OperationImpact::TransformOnly)) => "位置或方向变化",
+                            Ok(Some(OperationImpact::Regen)) => "构件内容变化",
+                            Err(_) => {
+                                cacheable = false;
+                                "内容读取不完整，按修改保留"
+                            }
+                        }
+                    }
+                };
+                Some(Ok((k, why.to_owned())))
+            });
+            by_reference(
+                &mut report,
+                &old,
+                &new,
+                &scope,
+                &configured_delivery_unit_types(),
+                changes,
+            )?;
+        }
+        if started.elapsed() > COMPUTE_BUDGET {
+            return Err(Error::new(
+                "COMPUTATION_TIMEOUT",
+                "对比超时，请缩小时间范围",
+            ));
+        }
+        report.count();
+        let page = report.page(q, window_warnings);
+        if cacheable && (q.view == View::Net || page.next_cursor.is_some()) {
+            self.pending.push((key, Arc::new(report)));
+        }
+        Ok(page)
+    }
 }
 
 #[cfg(test)]
@@ -691,6 +931,22 @@ mod tests {
                 );
             }
         }
+        let check_location = ViewQuery {
+            dbnum: 8000,
+            root_refno: Some(key_text(equi)),
+            a: Some(24),
+            b: Some(25),
+            ..Default::default()
+        };
+        for (applied, expected) in [(25, None), (26, Some(false)), (25, None)] {
+            let page = read_view(check_location.clone(), applied, &service).unwrap();
+            let equipment = page
+                .items
+                .iter()
+                .find(|r| r.new_refno.as_deref() == Some("24384/24778"))
+                .unwrap();
+            assert_eq!(equipment.can_locate, expected);
+        }
         // 同一窗口翻页时即使水位已前进，也要比较原来的两个会话。
         let mut pinned = query(true, true);
         pinned.a = Some(24);
@@ -724,6 +980,92 @@ mod tests {
         assert_eq!(
             read_view(rolled_back, 25, &service).unwrap_err().code,
             "SESSION_NOT_FOUND"
+        );
+        // 两次保存分别删除子构件和父设备，不能按最后一棵树裁掉旧记录。
+        let exact = ViewQuery {
+            dbnum: 8000,
+            root_refno: Some(key_text(equi)),
+            a: Some(24),
+            b: Some(26),
+            view: View::Saves,
+            limit: Some(1),
+            ..Default::default()
+        };
+        let mut q = exact.clone();
+        let mut rows = vec![];
+        for _ in 0..12 {
+            let page = read_view(q.clone(), 26, &service).unwrap();
+            assert_eq!(page.root_refno.as_deref(), Some("24384/24778"));
+            assert_eq!(page.view, View::Saves);
+            let progress = page.saves.as_ref().unwrap();
+            assert_eq!(progress.total, 2);
+            assert_eq!(
+                progress.groups.iter().map(|g| g.len).sum::<usize>(),
+                page.items.len()
+            );
+            for (group, item) in progress.groups.iter().zip(&page.items) {
+                rows.push((group.b, item.old_refno.clone(), item.category));
+            }
+            q.continuation = progress.continuation.clone();
+            if q.continuation.is_none() {
+                assert_eq!(progress.checked, 2);
+                break;
+            }
+        }
+        assert!(q.continuation.is_none());
+        assert!(
+            rows.contains(&(26, Some("24384/24778".into()), Category::Deleted)),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&(25, Some("24384/24779".into()), Category::Deleted)),
+            "{rows:?}"
+        );
+        assert!(rows.windows(2).all(|p| p[0].0 >= p[1].0));
+        let leaf = read_view(
+            ViewQuery {
+                root_refno: Some("24384/24779".into()),
+                limit: None,
+                ..exact.clone()
+            },
+            26,
+            &service,
+        )
+        .unwrap();
+        assert_eq!(leaf.items.len(), 1);
+        assert_eq!(leaf.items[0].old_refno.as_deref(), Some("24384/24779"));
+        // 同一保存有多条变化时，逐条翻页和一次读取的行序必须完全相同。
+        let all = ViewQuery {
+            limit: Some(100),
+            ..exact.clone()
+        };
+        let mut all_rows = Vec::new();
+        let mut read = all;
+        loop {
+            let page = read_view(read.clone(), 26, &service).unwrap();
+            let saves = page.saves.as_ref().unwrap();
+            let mut index = 0;
+            for group in &saves.groups {
+                for row in &page.items[index..index + group.len] {
+                    all_rows.push((group.b, row.old_refno.clone(), row.category));
+                }
+                index += group.len;
+            }
+            assert_eq!(index, page.items.len());
+            read.continuation = saves.continuation.clone();
+            if read.continuation.is_none() {
+                break;
+            }
+            assert!(all_rows.len() <= rows.len());
+        }
+        assert_eq!(rows, all_rows);
+        let cancelled = CancelToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            read_with_cancel(exact, 26, &service, &cancelled)
+                .unwrap_err()
+                .code,
+            "COMPUTATION_CANCELLED"
         );
         assert_eq!(fixture::sha256_file(&file).unwrap(), digest);
     }
@@ -771,8 +1113,20 @@ mod tests {
         let query = |by_name, by_unit| ViewQuery {
             dbnum: 8000,
             site: Some("/AIOS-SUITE-8000".into()),
-            since: Some(Local.with_ymd_and_hms(2026, 10, 28, 18, 34, 0).single().unwrap().fixed_offset()),
-            until: Some(Local.with_ymd_and_hms(2026, 11, 4, 16, 25, 0).single().unwrap().fixed_offset()),
+            since: Some(
+                Local
+                    .with_ymd_and_hms(2026, 10, 28, 18, 34, 0)
+                    .single()
+                    .unwrap()
+                    .fixed_offset(),
+            ),
+            until: Some(
+                Local
+                    .with_ymd_and_hms(2026, 11, 4, 16, 25, 0)
+                    .single()
+                    .unwrap()
+                    .fixed_offset(),
+            ),
             by_name,
             by_unit,
             limit: Some(500),
@@ -1314,5 +1668,75 @@ mod tests {
         assert_eq!(report.modified, report.total);
         assert_eq!(units.items.len(), 2);
         assert!(units.items.iter().all(|u| !u.reasons.is_empty()));
+    }
+    #[test]
+    fn node_scope_and_name_matching_precede_pagination() {
+        let old = suite();
+        let mut new = old.clone();
+        new.rename(11, Some("/阀门-ABC")).remove(20);
+        let old = old.index(3);
+        let new = new.index(13);
+        let mut q = ViewQuery {
+            dbnum: 8000,
+            root_refno: Some("8000_10".into()),
+            ..Default::default()
+        };
+        q.normalize().unwrap();
+        assert_eq!(q.root_refno.as_deref(), Some("8000/10"));
+        let (scope, _) = resolve_sites(&q, &old, &new).unwrap();
+        assert_eq!(scope, vec![k(10)]);
+        let mut table = ViewReport::default();
+        by_reference(
+            &mut table,
+            &old,
+            &new,
+            &scope,
+            &unit_types(),
+            [10, 11, 20].map(|n| Ok((k(n), "变化".to_owned()))),
+        )
+        .unwrap();
+        table.count();
+        assert_eq!(table.total, 2);
+        let renamed = table.items.pop().unwrap();
+        for _ in 0..104 {
+            table.items.push(table.items[0].clone());
+        }
+        table.items.push(renamed);
+        table.count();
+        for term in ["  阀门-abc ", "box-A1"] {
+            q.name_contains = Some(term.into());
+            q.normalize().unwrap();
+            let page = table.page(&q, vec![]);
+            assert_eq!((page.total, page.modified, page.next_cursor), (1, 1, None));
+            assert_eq!(page.items[0].name, "/阀门-ABC");
+            assert_eq!(
+                page.items[0].renamed_from.as_deref(),
+                Some("/AIOS-SUITE-BOX-A1")
+            );
+        }
+        q.name_contains = Some("变化".to_owned());
+        assert_eq!(table.page(&q, vec![]).total, 0);
+        q.name_contains = None;
+        assert_eq!(table.page(&q, vec![]).next_cursor, Some(100));
+        q.site = Some("/A".into());
+        assert!(q.normalize().is_err());
+        q.site = None;
+        q.dbnum = 7999;
+        assert_eq!(q.normalize().unwrap_err().code, "INVALID_REFNO");
+    }
+
+    #[test]
+    fn full_history_uses_chain_and_rejects_mixed_windows() {
+        let c = chain();
+        let mut q = ViewQuery {
+            all_history: true,
+            ..Default::default()
+        };
+        assert_eq!(bounds(&c, &q, &mut vec![]).unwrap(), Some((0, 3)));
+        assert_eq!(bounds(&c[..1], &q, &mut vec![]).unwrap(), None);
+        q.since = c[2].local_time().map(|t| t.fixed_offset());
+        assert!(bounds(&c, &q, &mut vec![]).is_err());
+        q.continuation = Some("bad".into());
+        assert!(q.normalize().is_err());
     }
 }

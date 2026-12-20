@@ -16,6 +16,7 @@ pub(super) struct CacheKey {
     a: u32,
     b: u32,
     site: String,
+    root_refno: Option<String>,
     by_name: bool,
     by_unit: bool,
     ignore_coordinate_roundoff: bool,
@@ -28,6 +29,7 @@ impl CacheKey {
             dbnum: q.dbnum,
             a,
             b,
+            root_refno: q.root_refno.clone(),
             site: q.site.as_deref().unwrap_or_default().trim().to_owned(),
             by_name: q.by_name,
             by_unit: q.by_unit,
@@ -62,6 +64,8 @@ fn estimated_bytes(key: &CacheKey, table: &ViewReport) -> usize {
     let mut bytes = size_of::<Entry>()
         + size_of::<ViewReport>()
         + key.site.capacity()
+        + key.root_refno.as_ref().map_or(0, String::capacity)
+        + table.root_refno.as_ref().map_or(0, String::capacity)
         + key.fingerprint.capacity()
         + table.first_save.as_ref().map_or(0, String::capacity)
         + table.last_save.as_ref().map_or(0, String::capacity)
@@ -77,6 +81,8 @@ fn estimated_bytes(key: &CacheKey, table: &ViewReport) -> usize {
     for row in &table.items {
         bytes += row.name.capacity()
             + row.noun.capacity()
+            + row.renamed_from.as_ref().map_or(0, String::capacity)
+            + row.renamed_to.as_ref().map_or(0, String::capacity)
             + row.old_refno.as_ref().map_or(0, String::capacity)
             + row.new_refno.as_ref().map_or(0, String::capacity)
             + strings_size(&row.reasons);
@@ -153,7 +159,13 @@ mod tests {
                 .unwrap(),
             &table
         ));
+        q.name_contains = Some("阀".into());
+        assert_eq!(key, CacheKey::new(&q, 3, 7, "design-and-catalogue"));
         for changed in [
+            CacheKey {
+                root_refno: Some("24384/10".into()),
+                ..key.clone()
+            },
             key.other_unit_mode(),
             CacheKey {
                 ignore_coordinate_roundoff: true,
