@@ -198,6 +198,33 @@ impl ServiceIdentity {
     }
 }
 
+struct AbortChangeWorker(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortChangeWorker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn change_index(
+    identity: &ServiceIdentity,
+) -> Option<aios_database::history::increment_view::index::ChangeIndex> {
+    if !matches!(
+        aios_database::options::store_mode(),
+        aios_database::options::StoreMode::RocksDb
+    ) {
+        return None;
+    }
+    Some(
+        aios_database::history::increment_view::index::ChangeIndex::new(
+            aios_core::SUL_DB.clone(),
+            &identity.project,
+            &identity.mdb,
+            &identity.namespace,
+        ),
+    )
+}
+
 /// 各 handler 共享的服务状态。
 #[derive(Clone)]
 pub struct AppState {
@@ -631,6 +658,15 @@ async fn serve_with_ready(
         element_attributes,
         draft_project,
     };
+    let change_index = change_index(&state.identity);
+    let _change_worker = change_index.clone().map(|index| {
+        let host = state.increment.clone();
+        let task = tokio::spawn(aios_database::history::increment_view::index::run(
+            index,
+            move || host.is_paused(),
+        ));
+        AbortChangeWorker(task)
+    });
     // 强制范围重生成的未完成留痕（issue #59）：就绪之后以 `force = false` 续跑上一进程没补齐的范围。
     // 解根与 `/model/generate` 共用这份懒建的 `direct_tree`，不另起一份骨架。
     tokio::spawn(aios_database::runtime_exec::model_scope_regen::resume_pending(
@@ -749,7 +785,7 @@ async fn serve_with_ready(
             get(handlers::node_diff_summary),
         )
         // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
-        .route("/api/v1/increment-view", get(handlers::increment_view))
+        .route("/api/v1/increment-view", get(handlers::increment_view).layer(axum::Extension(change_index)))
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))

@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod cache;
+pub mod index;
 mod roundoff;
 mod saves;
 use cache::{CacheKey, VIEWS};
@@ -36,11 +37,33 @@ pub enum View {
     Saves,
 }
 
+/// 只允许筛选实际变化；未变化行不会出现在任何增量视图中。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeType {
+    Added,
+    Modified,
+    Deleted,
+}
+
+impl ChangeType {
+    fn matches(self, category: &Category) -> bool {
+        matches!(
+            (self, category),
+            (Self::Added, Category::Added)
+                | (Self::Modified, Category::Modified)
+                | (Self::Deleted, Category::Deleted)
+        )
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ViewQuery {
     pub view: View,
     pub root_refno: Option<String>,
     pub name_contains: Option<String>,
+    pub noun: Option<String>,
+    pub change_type: Option<ChangeType>,
     pub all_history: bool,
     pub continuation: Option<String>,
     pub dbnum: u32,
@@ -93,6 +116,10 @@ pub struct ViewReport {
     root_refno: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name_contains: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    noun: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change_type: Option<ChangeType>,
     all_history: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     saves: Option<SaveProgress>,
@@ -221,12 +248,18 @@ fn checked_key(raw: &str, dbnum: u32) -> Result<Key, Error> {
 
 impl ViewQuery {
     fn normalize(&mut self) -> Result<(), Error> {
-        for value in [&mut self.site, &mut self.name_contains] {
+        for value in [&mut self.site, &mut self.name_contains, &mut self.noun] {
             *value = value
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+        }
+        if let Some(noun) = self.noun.as_mut() {
+            if noun.len() > 64 || noun.chars().any(char::is_whitespace) {
+                return Err(invalid("请指定一个有效的构件类型"));
+            }
+            noun.make_ascii_uppercase();
         }
         if let Some(root) = self.root_refno.as_deref() {
             if self.site.is_some() {
@@ -256,6 +289,8 @@ impl ViewQuery {
             by_unit: self.by_unit,
             root_refno: self.root_refno.clone(),
             name_contains: self.name_contains.clone(),
+            noun: self.noun.clone(),
+            change_type: self.change_type,
             all_history: self.all_history,
             saves: (self.view == View::Saves).then(SaveProgress::default),
             hidden_coordinate_roundoff: self.ignore_coordinate_roundoff.then_some(0),
@@ -380,9 +415,19 @@ impl ViewReport {
             ..q.empty_report()
         };
         let limit = q.limit.unwrap_or(100).clamp(1, MAX_LIMIT);
-        if let Some(needle) = q.name_contains.as_deref() {
-            let needle = needle.to_lowercase();
-            for item in self.items.iter().filter(|row| row.matches_name(&needle)) {
+        if q.name_contains.is_some() || q.noun.is_some() || q.change_type.is_some() {
+            let needle = q
+                .name_contains
+                .as_deref()
+                .unwrap_or_default()
+                .to_lowercase();
+            for item in self.items.iter().filter(|row| {
+                q.noun
+                    .as_deref()
+                    .is_none_or(|noun| noun.eq_ignore_ascii_case(&row.noun))
+                    && q.change_type.is_none_or(|kind| kind.matches(&row.category))
+                    && row.matches_name(&needle)
+            }) {
                 match item.category {
                     Category::Added => page.added += 1,
                     Category::Modified => page.modified += 1,
@@ -608,13 +653,22 @@ pub fn increment_view_with_cancel(
     applied: u32,
     cancel: &CancelToken,
 ) -> Result<ViewReport, Error> {
-    let service = source_service().map_err(|e| Error::new("SOURCE_NOT_FOUND", e))?;
-    read_with_cancel(q, applied, &service, cancel)
+    increment_view_indexed(q, applied, cancel, None)
 }
 
 #[cfg(test)]
 fn read_view(q: ViewQuery, applied: u32, service: &E3dModelService) -> Result<ViewReport, Error> {
-    read_with_cancel(q, applied, service, &CancelToken::new())
+    read_with_cancel(q, applied, service, &CancelToken::new(), None)
+}
+
+pub fn increment_view_indexed(
+    q: ViewQuery,
+    applied: u32,
+    cancel: &CancelToken,
+    index: Option<&index::ChangeIndex>,
+) -> Result<ViewReport, Error> {
+    let service = source_service().map_err(|e| Error::new("SOURCE_NOT_FOUND", e))?;
+    read_with_cancel(q, applied, &service, cancel, index)
 }
 
 fn read_with_cancel(
@@ -622,6 +676,7 @@ fn read_with_cancel(
     applied: u32,
     service: &E3dModelService,
     cancel: &CancelToken,
+    index: Option<&index::ChangeIndex>,
 ) -> Result<ViewReport, Error> {
     q.normalize()?;
     let file = service
@@ -637,7 +692,16 @@ fn read_with_cancel(
     };
     let before = fingerprint().map_err(|_| Error::new("SOURCE_NOT_FOUND", "无法读取库文件"))?;
     let mut pending = Vec::new();
-    let report = compare_view(&q, applied, service, file, &before, &mut pending, cancel);
+    let report = compare_view(
+        &q,
+        applied,
+        service,
+        file,
+        &before,
+        &mut pending,
+        cancel,
+        index,
+    );
     if fingerprint().ok().as_ref() != Some(&before) {
         return Err(Error::new(
             "SOURCE_CHANGED",
@@ -645,6 +709,9 @@ fn read_with_cancel(
         ));
     }
     let report = report?;
+    if cancel.is_cancelled() {
+        return Err(Error::new("COMPUTATION_CANCELLED", "已取消查询"));
+    }
     for (key, table) in pending {
         VIEWS.insert(key, table);
     }
@@ -659,16 +726,20 @@ fn compare_view(
     fingerprint: &str,
     pending: &mut Vec<(CacheKey, Arc<ViewReport>)>,
     cancel: &CancelToken,
+    index: Option<&index::ChangeIndex>,
 ) -> Result<ViewReport, Error> {
     let started = Instant::now();
     let mut report = q.empty_report();
-    let mut chain = session_chain(file).map_err(|e| Error::new("SESSION_TIME_UNAVAILABLE", e))?;
+    let chain = match index.filter(|_| q.view == View::Saves && !q.by_name && !q.by_unit) {
+        Some(index) => index.saved_chain(file,fingerprint),
+        None => session_chain(file).map(Arc::new),
+    }.map_err(|e| Error::new("SESSION_TIME_UNAVAILABLE",e))?;
     let top = chain
         .iter()
         .position(|s| s.sesno == applied)
         .ok_or_else(|| Error::new("SESSION_NOT_FOUND", "应用水位不在会话链上"))?;
-    chain.truncate(top + 1);
-    let Some((left, right)) = bounds(&chain, q, &mut report.warnings)? else {
+    let chain = &chain[..=top];
+    let Some((left, right)) = bounds(chain, q, &mut report.warnings)? else {
         return Ok(report);
     };
     let (a, b) = (chain[left].sesno, chain[right].sesno);
@@ -684,6 +755,7 @@ fn compare_view(
         cancel,
         pending,
         sets: None,
+        index,
     };
     let mut page = if q.view == View::Saves {
         reader.read_saves(q, &chain[left..=right], report)?
@@ -721,6 +793,62 @@ struct Reader<'a> {
     cancel: &'a CancelToken,
     pending: &'a mut Vec<(CacheKey, Arc<ViewReport>)>,
     sets: Option<SessionSets>,
+    index: Option<&'a index::ChangeIndex>,
+}
+
+fn compare_references(
+    file: &std::path::Path,
+    a: u32,
+    b: u32,
+    sets: &mut SessionSets,
+    old: &SideIndex,
+    new: &SideIndex,
+    scope: &[Key],
+    report: &mut ViewReport,
+    cancel: &CancelToken,
+    started: Instant,
+    cacheable: &mut bool,
+) -> Result<(), Error> {
+    let window = e3d_model::increment::collect_window(file, a, b)
+        .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
+    let (base, target) = (sets.at(a)?, sets.at(b)?);
+    let changes = window.diff.changes.iter().filter_map(|candidate| {
+        if cancel.is_cancelled() {
+            return Some(Err(Error::new("COMPUTATION_CANCELLED", "已取消查询")));
+        }
+        if started.elapsed() > COMPUTE_BUDGET {
+            return Some(Err(Error::new(
+                "COMPUTATION_TIMEOUT",
+                "对比超时，请缩小时间范围",
+            )));
+        }
+        let r = candidate.refno();
+        let k = (r.word0, r.word1);
+        let why = match candidate {
+            IndexCandidate::Inserted { .. } => "新增参考号",
+            IndexCandidate::Deleted { .. } => "删除参考号",
+            IndexCandidate::Modified { .. } => match modified_impact(&base, &target, r, b) {
+                Ok(None) => return None,
+                Ok(Some(OperationImpact::Skip)) => "元数据变化",
+                Ok(Some(OperationImpact::TransformOnly)) => "位置或方向变化",
+                Ok(Some(OperationImpact::Regen)) => "构件内容变化",
+                Err(_) => {
+                    *cacheable = false;
+                    "内容读取不完整，按修改保留"
+                }
+            },
+        };
+        Some(Ok((k, why.to_owned())))
+    });
+    by_reference(
+        report,
+        old,
+        new,
+        scope,
+        &configured_delivery_unit_types(),
+        changes,
+    )?;
+    Ok(())
 }
 
 impl Reader<'_> {
@@ -738,6 +866,20 @@ impl Reader<'_> {
         let key = CacheKey::new(q, a, b, self.fingerprint);
         if self.cancel.is_cancelled() {
             return Err(Error::new("COMPUTATION_CANCELLED", "已取消查询"));
+        }
+        if q.view == View::Saves
+            && !q.by_name
+            && !q.by_unit
+            && let Some(index) = self.index
+        {
+            match index.page(file, q, &report, self.cancel) {
+                Ok(Some(page)) => return Ok(page),
+                Ok(None) => log::debug!("变更索引尚未完成，按原算法读取 {} {a}..{b}", q.dbnum),
+                Err(e) => log::warn!("变更索引不可用，按原算法读取 {} {a}..{b}: {e:#}", q.dbnum),
+            }
+            if self.cancel.is_cancelled() {
+                return Err(Error::new("COMPUTATION_CANCELLED", "已取消查询"));
+            }
         }
         if let Some(hit) = VIEWS.get(&key) {
             return Ok(hit.page(q, window_warnings));
@@ -768,6 +910,8 @@ impl Reader<'_> {
         let sets = self.sets.as_mut().expect("已打开保存数据");
         // 下面的表按固定两端缓存。时间、名称及视图回显只属于请求。
         report.name_contains = None;
+        report.noun = None;
+        report.change_type = None;
         report.all_history = false;
         report.view = View::Net;
         report.saves = None;
@@ -797,46 +941,18 @@ impl Reader<'_> {
                 self.pending.push((key.other_unit_mode(), Arc::new(units)));
             }
         } else {
-            let window = e3d_model::increment::collect_window(file, a, b)
-                .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
-            let (base, target) = (sets.at(a)?, sets.at(b)?);
-            let changes = window.diff.changes.iter().filter_map(|candidate| {
-                if self.cancel.is_cancelled() {
-                    return Some(Err(Error::new("COMPUTATION_CANCELLED", "已取消查询")));
-                }
-                if started.elapsed() > COMPUTE_BUDGET {
-                    return Some(Err(Error::new(
-                        "COMPUTATION_TIMEOUT",
-                        "对比超时，请缩小时间范围",
-                    )));
-                }
-                let r = candidate.refno();
-                let k = (r.word0, r.word1);
-                let why = match candidate {
-                    IndexCandidate::Inserted { .. } => "新增参考号",
-                    IndexCandidate::Deleted { .. } => "删除参考号",
-                    IndexCandidate::Modified { .. } => {
-                        match modified_impact(&base, &target, r, b) {
-                            Ok(None) => return None,
-                            Ok(Some(OperationImpact::Skip)) => "元数据变化",
-                            Ok(Some(OperationImpact::TransformOnly)) => "位置或方向变化",
-                            Ok(Some(OperationImpact::Regen)) => "构件内容变化",
-                            Err(_) => {
-                                cacheable = false;
-                                "内容读取不完整，按修改保留"
-                            }
-                        }
-                    }
-                };
-                Some(Ok((k, why.to_owned())))
-            });
-            by_reference(
-                &mut report,
+            compare_references(
+                file,
+                a,
+                b,
+                sets,
                 &old,
                 &new,
                 &scope,
-                &configured_delivery_unit_types(),
-                changes,
+                &mut report,
+                self.cancel,
+                started,
+                &mut cacheable,
             )?;
         }
         if started.elapsed() > COMPUTE_BUDGET {
@@ -1062,7 +1178,7 @@ mod tests {
         let cancelled = CancelToken::new();
         cancelled.cancel();
         assert_eq!(
-            read_with_cancel(exact, 26, &service, &cancelled)
+            read_with_cancel(exact, 26, &service, &cancelled, None)
                 .unwrap_err()
                 .code,
             "COMPUTATION_CANCELLED"
@@ -1739,4 +1855,50 @@ mod tests {
         q.continuation = Some("bad".into());
         assert!(q.normalize().is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn combined_filters_are_applied_before_paging() {
+    let mut all = ViewReport::default();
+    for (id, name, noun, category) in [
+        (1, "/PUMP-A", "PIPE", Category::Modified),
+        (2, "/PUMP-B", "EQUI", Category::Added),
+        (3, "/RENAMED", "EQUI", Category::Modified),
+        (4, "/PUMP-C", "EQUI", Category::Modified),
+    ] {
+        all.items.push(Item {
+            category,
+            name: name.into(),
+            noun: noun.into(),
+            reasons: vec![],
+            new_refno: Some(format!("24384/{id}")),
+            old_refno: None,
+            renamed_from: (id == 3).then(|| "/PUMP-OLD".into()),
+            renamed_to: None,
+            can_locate: None,
+        });
+    }
+    all.count();
+    let mut q = ViewQuery {
+        name_contains: Some("  pump ".into()),
+        noun: Some(" equi ".into()),
+        change_type: Some(ChangeType::Modified),
+        limit: Some(1),
+        ..Default::default()
+    };
+    q.normalize().unwrap();
+    let first = all.page(&q, vec![]);
+    assert_eq!(
+        (first.total, first.added, first.modified, first.deleted),
+        (2, 0, 2, 0)
+    );
+    assert_eq!(first.items[0].name, "/RENAMED");
+    q.cursor = first.next_cursor.unwrap();
+    let second = all.page(&q, vec![]);
+    assert_eq!(second.items[0].name, "/PUMP-C");
+    assert!(second.next_cursor.is_none());
+    assert_eq!(all.page(&ViewQuery::default(), vec![]).total, 4);
+    q.noun = Some("bad noun".into());
+    assert!(q.normalize().is_err());
 }

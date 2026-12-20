@@ -1299,6 +1299,7 @@ impl IncrementPipeline {
             ),
         )
         .await?;
+        crate::history::increment_view::index::wake();
         // 前移那一格只剩回执材料（`DataBatchResult.credential_advance`，ADR-079）：名单上的根
         let credential_advance =
             crate::model::window_root_plan::CredentialAdvanceReceipt::from_plan(

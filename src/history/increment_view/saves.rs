@@ -39,7 +39,7 @@ fn token(
         q.dbnum,
         &q.root_refno,
         &q.site,
-        &q.name_contains,
+        (&q.name_contains, &q.noun, q.change_type),
         q.by_name,
         q.by_unit,
         q.ignore_coordinate_roundoff,
@@ -90,14 +90,22 @@ impl Reader<'_> {
         };
         // SITE 选择器和同名重建确认一律使用整个时间窗的两端。
         if q.root_refno.is_none() && q.continuation.is_none() {
-            let old = side_index(self.file, q.dbnum, chain[0].sesno, &mut out.warnings)?;
-            let new = side_index(
-                self.file,
-                q.dbnum,
-                chain[progress.total].sesno,
-                &mut out.warnings,
-            )?;
-            out.sites = resolve_sites(&ViewQuery::default(), &old, &new)?.1;
+            let indexed_sites = self
+                .index
+                .filter(|_| !q.by_name && !q.by_unit)
+                .and_then(|index| index.range_sites(self.file, q.dbnum, chain).ok().flatten());
+            if let Some(sites) = indexed_sites {
+                out.sites = sites;
+            } else {
+                let old = side_index(self.file, q.dbnum, chain[0].sesno, &mut out.warnings)?;
+                let new = side_index(
+                    self.file,
+                    q.dbnum,
+                    chain[progress.total].sesno,
+                    &mut out.warnings,
+                )?;
+                out.sites = resolve_sites(&ViewQuery::default(), &old, &new)?.1;
+            }
         }
         let mut part = q.clone();
         for _ in 0..WINDOWS_PER_READ {
@@ -190,6 +198,12 @@ mod tests {
             "SOURCE_CHANGED"
         );
         assert!(resume(&q, &chain[1..], "file").is_err());
+        q.noun = Some("EQUI".into());
+        assert!(resume(&q, &chain, "file").is_err());
+        q.noun = None;
+        q.change_type = Some(ChangeType::Deleted);
+        assert!(resume(&q, &chain, "file").is_err());
+        q.change_type = None;
         q.name_contains = Some("EQ".into());
         assert!(resume(&q, &chain, "file").is_err());
         q.continuation = Some("..".into());
