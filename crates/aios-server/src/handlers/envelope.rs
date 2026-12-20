@@ -259,7 +259,7 @@ pub(crate) async fn spatial_envelope(
 
 pub(crate) async fn clearance_capabilities() -> Json<serde_json::Value> {
     Json(
-        serde_json::json!({"version":2,"coverage":"tree-tubes-projection","insulation":true,"preview":true,"translation_path":true,"max_via":aios_surface_clearance::translation_path::MAX_VIA,
+        serde_json::json!({"version":2,"coverage":"tree-tubes-projection","insulation":true,"preview":true,"rigid_path":true,"translation_path":true,"max_via":aios_surface_clearance::translation_path::MAX_VIA,
         "max_poses":128,"max_exclusions":128,"max_candidates":256,"max_leaves":2048}),
     )
 }

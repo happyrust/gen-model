@@ -2728,10 +2728,40 @@ async fn ams_clearance_live_v2() {
     assert_eq!(crossing["before"],crossing["after"]);
     assert_eq!(crossing["before"],data["before"]);
     println!("AMS crossing first={} possible={}",crossing["path"]["first_hit"]["travel_mm"],crossing["path"]["first_possible_mm"]);
+    // 将移位量保持为零，实际支管绕设计 X 轴转过一整圈，检查过程中遇到的障碍。
+    let (status, swing) = call(
+        "/api/v1/spatial/clearance-preview",
+        json!({"source_refnos":["24381_146830"],"target_refnos":["24381_146810"],
+               "delta_mm":[0,0,0],"path_via_mm":[],
+               "rotation":{"pivot_mm":[7842,10980,24130],"axis":[1,0,0],"angles_deg":[360]}}),
+    ).await;
+    assert_eq!(status,StatusCode::OK,"{swing}");
+    let arc=&swing["path"];
+    assert_eq!(arc["method"],"mesh-rigid-bounds");
+    assert_eq!(arc["translation_mm"],0.);
+    assert_eq!(swing["before"],swing["after"]);
+    assert_eq!(arc["status"],"contact");
+    assert_eq!(arc["first_hit"]["intersects"],true);
+    assert_eq!(arc["budget_exhausted"],false);
+    let angle=arc["first_hit"]["angle_deg"].as_f64().unwrap();
+    assert!((5.0..6.0).contains(&angle));
+    assert!(arc["first_possible_mm"].as_f64().unwrap()<=arc["first_hit"]["travel_mm"].as_f64().unwrap());
+    println!("AMS swing status={} angle={} minimum={} samples={} radius={} exhausted={}",arc["status"],arc["first_hit"]["angle_deg"],arc["minimum"]["remaining_mm"],arc["samples"],arc["radius_bound_mm"],arc["budget_exhausted"]);
+    for invalid in [
+        json!({"pivot_mm":[0,0,0],"axis":[0,0,0],"angles_deg":[60]}),
+        json!({"pivot_mm":[0,0,0],"axis":[0,0,1],"angles_deg":[60,90]}),
+        json!({"pivot_mm":[0,0,0],"axis":[0,0,1],"angles_deg":[0]})
+    ] {
+        let (code,_) = call("/api/v1/spatial/clearance-preview",json!({
+            "source_refnos":["24381_146830"],"target_refnos":["24381_146810"],
+            "delta_mm":[0,0,0],"path_via_mm":[],"rotation":invalid
+        })).await;
+        assert_eq!(code,StatusCode::BAD_REQUEST);
+    }
     if let Some(out) = std::env::var_os("CLEARANCE_AMS_OUTPUT") {
         std::fs::write(
             out,
-            serde_json::to_vec_pretty(&json!({"envelope":mesh,"preview":data,"route":via,"crossing":crossing})).unwrap(),
+            serde_json::to_vec_pretty(&json!({"envelope":mesh,"preview":data,"route":via,"crossing":crossing,"swing":swing})).unwrap(),
         )
         .unwrap();
     }

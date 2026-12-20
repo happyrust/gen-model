@@ -2,6 +2,7 @@
 use super::{ProjectReq, SpatialApiError, resolve_identity};
 use crate::{ApiError, AppState};
 use aios_core::RefU64;
+use aios_surface_clearance::translation_path::RotationPath;
 use aios_surface_clearance::{
     SurfaceClearanceOptions, build_leaf_meshes, fetch_leaf_rows, surface_clearance,
 };
@@ -39,6 +40,8 @@ pub(crate) struct Preview {
     path_via_mm: Option<Vec<[f32; 3]>>,
     #[serde(default)]
     insulation_mm: [f32; 2],
+    #[serde(default)]
+    rotation: Option<RotationPath>,
 }
 
 fn ids(raw: &[String]) -> Result<Vec<RefU64>, ApiError> {
@@ -76,16 +79,25 @@ pub(crate) async fn clearance_preview(
     {
         return Err(ApiError::bad_request("试算对象重叠、位移或保温参数无效").into());
     }
+    if let Some(r) = &input.rotation {
+        let via = input
+            .path_via_mm
+            .as_deref()
+            .ok_or_else(|| ApiError::bad_request("旋转试算必须检查全程"))?;
+        r.validate(via, input.delta_mm)
+            .map_err(ApiError::bad_request)?;
+    }
     if let Some(via) = &input.path_via_mm {
         if via.len() > aios_surface_clearance::translation_path::MAX_VIA
             || via
                 .iter()
                 .flatten()
                 .any(|x| !x.is_finite() || x.abs() > 1e6)
-            || std::iter::once(&[0.0; 3])
-                .chain(via)
-                .zip(via.iter().chain(std::iter::once(&input.delta_mm)))
-                .any(|(a, b)| a == b)
+            || input.rotation.is_none()
+                && std::iter::once(&[0.0; 3])
+                    .chain(via)
+                    .zip(via.iter().chain(std::iter::once(&input.delta_mm)))
+                    .any(|(a, b)| a == b)
         {
             return Err(
                 ApiError::bad_request("最多 16 个中间位移，不允许重复相邻姿态或越界坐标").into(),
@@ -158,12 +170,13 @@ pub(crate) async fn clearance_preview(
             .path_via_mm
             .as_deref()
             .map(|via| {
-                aios_surface_clearance::translation_path::trace_interruptible(
+                aios_surface_clearance::translation_path::trace_motion(
                     &source,
                     &target,
                     via,
                     input.delta_mm,
                     input.insulation_mm,
+                    input.rotation.as_ref(),
                     &cancelled,
                 )
             })
@@ -172,7 +185,13 @@ pub(crate) async fn clearance_preview(
         if cancelled() {
             return Err(ApiError::timeout("移位复核已中止"));
         }
-        let mut response = compare_positions(source, &target, input.delta_mm, input.insulation_mm)?;
+        let mut response = compare_motion(
+            source,
+            &target,
+            input.delta_mm,
+            input.insulation_mm,
+            input.rotation.as_ref(),
+        )?;
         if let Some(path) = trajectory {
             response["path"] = json!(path);
         }
@@ -195,11 +214,22 @@ pub(crate) async fn clearance_preview(
     Ok(Json(result))
 }
 
+#[cfg(test)]
 fn compare_positions(
+    source: Vec<aios_surface_clearance::LeafMesh>,
+    target: &[aios_surface_clearance::LeafMesh],
+    delta: [f32; 3],
+    layer: [f32; 2],
+) -> Result<Value, ApiError> {
+    compare_motion(source, target, delta, layer, None)
+}
+
+fn compare_motion(
     mut source: Vec<aios_surface_clearance::LeafMesh>,
     target: &[aios_surface_clearance::LeafMesh],
     delta: [f32; 3],
     layer: [f32; 2],
+    rotation: Option<&RotationPath>,
 ) -> Result<Value, ApiError> {
     let read = |a: &[aios_surface_clearance::LeafMesh]| -> Result<Value, ApiError> {
         let out = surface_clearance(
@@ -233,9 +263,19 @@ fn compare_positions(
         )
     };
     let before = read(&source)?;
+    let pose = if let Some(r) = rotation {
+        r.pose(
+            delta,
+            *r.angles_deg
+                .last()
+                .ok_or_else(|| ApiError::bad_request("缺少旋转终点角度"))?,
+        )
+    } else {
+        aios_surface_clearance::envelope::translation(delta)
+    };
     for leaf in &mut source {
         let mesh = Arc::make_mut(&mut leaf.mesh);
-        mesh.transform_vertices(&aios_surface_clearance::envelope::translation(delta));
+        mesh.transform_vertices(&pose);
     }
     Ok(json!({"before":before,"after":read(&source)?,"unit":"mm","trial":true,"delta_mm":delta}))
 }

@@ -183,46 +183,19 @@ async fn lifecycle(db: Db) {
     let issue = create_review_issue_from_finding_on(&db, &finding, &params)
         .await
         .unwrap();
-    let stayed = create_review_issue_from_finding_on(&db, &finding, &params)
-        .await
-        .unwrap();
     let id = issue.task_id;
     db.query("CREATE pe:7997_100 SET deleted=false;CREATE pe:7997_200 SET deleted=false;")
         .await
         .unwrap()
         .check()
         .unwrap();
-    let mut current = original.clone();
-    current.run_id = "same".into();
-    current.watermarks = record("same", 2, 1).watermarks;
-    store.create_run(&current).await.unwrap();
-    let mut continued = finding.clone();
-    continued.run_id = current.run_id.clone();
-    store.insert_findings_batch(&[continued]).await.unwrap();
-    let mut task = link(&id, None);
-    bind_pending(&db, &[&task], &original, &current, None)
+    assert!((measured_distance(0.) - 30.).abs() < 0.01);
+    exercise_updates(&db, &store, &original, &id).await;
+    let stayed = create_review_issue_from_finding_on(&db, &finding, &params)
         .await
         .unwrap();
-    task = link(&id, Some("same"));
-    save_outcome_on(
-        &db,
-        &store,
-        &[&task],
-        &original,
-        &current,
-        &current.watermarks,
-    )
-    .await
-    .unwrap();
-    assert_eq!(state(&db, &id).await, ("draft".into(), "persistent".into()));
-    let mut resolved = current.clone();
-    resolved.run_id = "clear".into();
-    resolved.summary = record("clear", 3, 0).summary;
-    resolved.watermarks = record("clear", 3, 0).watermarks;
-    store.create_run(&resolved).await.unwrap();
-    bind_pending(&db, &[&task], &original, &resolved, Some("same"))
-        .await
-        .unwrap();
+    let current = store.get_run("same").await.unwrap().unwrap();
+    let resolved = store.get_run("clear").await.unwrap().unwrap();
     let mut task = link(&id, Some("clear"));
     for mode in 0..6 {
         let mut candidate = resolved.clone();
@@ -433,5 +406,172 @@ async fn isolated_clearance_lifecycle() {
             .with_graceful_shutdown(done)
             .await
             .unwrap();
+    }
+}
+
+fn change_list(session: i32) -> TaskChanges {
+    use aios_database::model::task_change_list::ElementChange;
+    TaskChanges {
+        task_id: format!("rebuild-{session}"),
+        dbnum: 7997,
+        start_sesno: session,
+        end_sesno: session,
+        total: 1,
+        truncated: false,
+        items: vec![ElementChange {
+            refno: "7997/100".into(),
+            root_refno: Some("7997/10".into()),
+            noun: "PANE".into(),
+            op: ChangeOp::Modified,
+            attrs: vec!["POS".into()],
+            details: vec![],
+            disposition: Some(ChangeDisposition::RolledUp),
+            no_model_reason: None,
+            placement_only: true,
+        }],
+    }
+}
+
+#[test]
+fn only_a_contiguous_complete_move_can_use_delta() {
+    let before = record("origin", 1, 1);
+    let after = record("second", 2, 0);
+    let valid = change_list(2);
+    assert_eq!(
+        changed_objects(&before, &after.watermarks, &valid),
+        BTreeSet::from(["7997_100".into(), "7997_10".into()])
+    );
+    for mode in 0..7 {
+        let mut rows = valid.clone();
+        match mode {
+            0 => rows.truncated = true,
+            1 => rows.total = 2,
+            2 => rows.dbnum = 8012,
+            3 => rows.start_sesno = 1,
+            4 => rows.items[0].op = ChangeOp::Deleted,
+            5 => rows.items[0].op = ChangeOp::Reparented,
+            _ => rows.items[0].disposition = Some(ChangeDisposition::Unresolved),
+        }
+        assert!(changed_objects(&before, &after.watermarks, &rows).is_empty());
+    }
+}
+
+fn measured_distance(moved: f32) -> f64 {
+    use aios_surface_clearance::{LeafMesh, SurfaceClearanceOptions, surface_clearance};
+    use parry3d::{math::Point, shape::TriMesh};
+    let panel = |key: &str, x: f32| LeafMesh {
+        key: key.into(),
+        refno: key.into(),
+        noun: "PANE".into(),
+        model_sesno: Some(1),
+        mesh: std::sync::Arc::new(TriMesh::new(
+            vec![
+                Point::new(x, 0., 0.),
+                Point::new(x, 250., 0.),
+                Point::new(x, 250., 250.),
+                Point::new(x, 0., 250.),
+            ],
+            vec![[0, 1, 2], [0, 2, 3]],
+        )),
+    };
+    let result = surface_clearance(
+        &[panel("7997/100", moved)],
+        &[panel("7997/200", 30.)],
+        SurfaceClearanceOptions {
+            perpendicular: false,
+            max_distance: 2000.,
+        },
+    );
+    assert!(result.warnings.is_empty());
+    f64::from(result.hit.unwrap().distance)
+}
+
+// 用隔离库中的两个实体面移动触发真实网格求距。生产与测试共享选批、增量范围、绑定及证据落库逻辑。
+async fn exercise_updates(db: &Db, store: &RuleCheckStore, original: &CheckRunRecord, id: &str) {
+    let (events, mut inbox) = tokio::sync::broadcast::channel::<events::WsEvent>(4);
+    let submissions = std::cell::Cell::new(0_usize);
+    for (session, offset, expected) in [
+        (2, -15.0_f32, "persistent"),
+        (3, -100.0_f32, "pending_confirmation"),
+    ] {
+        let changes = change_list(session);
+        db.query("UPDATE pe:7997_100 SET x_mm=$x,model_sesno=$version")
+            .bind(("x", offset))
+            .bind(("version", session))
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let model = record("now", session, 0);
+        for _ in 0..2 {
+            events
+                .send(events::WsEvent {
+                    topic: events::Topic::Tasks,
+                    ty: "task_finished",
+                    task_id: Some(changes.task_id.clone()),
+                    payload: json!({"state":"succeeded","kind":"model_rebuild"}),
+                })
+                .unwrap();
+        }
+        for _ in 0..2 {
+            let event = inbox.recv().await.unwrap();
+            assert!(relevant(&event));
+            assert_eq!(event.task_id.as_deref(), Some(changes.task_id.as_str()));
+            let links = read_links(db, &original.project).await.unwrap();
+            let context = RecheckContext {
+                db,
+                store,
+                scope: (&original.project, &original.mdb, &original.namespace),
+                marks: &model.watermarks,
+                at_capacity: false,
+            };
+            let submitted = &submissions;
+            reconcile(
+                context,
+                &links,
+                Some(&changes),
+                |baseline, changed| async move {
+                    assert_eq!(baseline.watermarks[0].model_sesno, session - 1);
+                    assert_eq!(
+                        changed,
+                        BTreeSet::from(["7997_10".to_string(), "7997_100".to_string()])
+                    );
+                    submitted.set(submitted.get() + 1);
+                    let mut read = db
+                        .query(
+                            "SELECT VALUE x_mm FROM pe:7997_100 WHERE model_sesno=$expected_sesno",
+                        )
+                        .bind(("expected_sesno", session))
+                        .await?
+                        .check()?;
+                    let values: Vec<f32> = read.take(0)?;
+                    let distance = measured_distance(values[0]);
+                    assert!((distance - (30. - f64::from(offset))).abs() < 0.01);
+                    let failed = distance < 100.;
+                    let mut batch = record(
+                        if failed { "same" } else { "clear" },
+                        session,
+                        usize::from(failed),
+                    );
+                    batch.rule_pack_checksum = original.rule_pack_checksum.clone();
+                    batch.rule_pack_revision = original.rule_pack_revision;
+                    store.create_run(&batch).await?;
+                    if failed {
+                        let mut row = violation();
+                        row.run_id = batch.run_id.clone();
+                        row.measured_mm = Some(distance);
+                        row.exact_surface_mm = Some(distance as f32);
+                        row.margin_mm = Some(distance - 100.);
+                        store.insert_findings_batch(&[row]).await?;
+                    }
+                    println!("MODEL_EVENT version={session} measured={distance:.3} threshold=100");
+                    Ok(Some(batch))
+                },
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(state(db, id).await, ("draft".into(), expected.into()));
+        assert_eq!(submissions.get(), session as usize - 1);
     }
 }

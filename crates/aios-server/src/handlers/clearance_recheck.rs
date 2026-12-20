@@ -1,9 +1,9 @@
 //! 校审净空任务只追加复核证据，保留原有审批状态和历史。
-use super::rule_check::{execution_context, scoped_run};
+use super::rule_check::execution_context;
 use crate::AppState;
 use aios_database::{
     events,
-    model::task_change_list::ChangeStore,
+    model::task_change_list::{ChangeDisposition, ChangeOp, ChangeStore, TaskChanges},
     spatial::rule_check::{
         delta::CreateDeltaRunParams,
         orchestrator::{self, CheckRunManager, CreateRunParams},
@@ -98,15 +98,165 @@ fn retry_due(run: &CheckRunRecord) -> bool {
             .is_some_and(|s| s >= 600)
 }
 
+async fn read_links(db: &Db, project: &str) -> anyhow::Result<Vec<Link>> {
+    let mut res=db.query("SELECT id_str, rule_run_id, rule_fingerprint, rule_seq,
+            clearance_recheck_run, clearance_recheck_state FROM review_tasks
+            WHERE source='rule_check' AND model_name=$model AND deleted!=true
+            AND status NOT IN ['approved','cancelled'] AND rule_run_id!=NONE AND rule_fingerprint!=NONE")
+        .bind(("model",project.to_owned())).await?.check()?;
+    let links: Vec<Link> = res.take(0)?;
+
+    Ok(links)
+}
+
+fn changed_objects(
+    reference: &CheckRunRecord,
+    marks: &[readiness::DbnumWatermarkSnapshot],
+    rows: &TaskChanges,
+) -> BTreeSet<String> {
+    let mut changed = BTreeSet::new();
+    if rows.truncated
+        || rows.items.is_empty()
+        || rows.items.len() != rows.total as usize
+        || rows.start_sesno > rows.end_sesno
+        || !reference.matches_watermarks(&reference.watermarks)
+        || reference.watermarks.len() != marks.len()
+        || marks.iter().map(|m| m.dbnum).collect::<HashSet<_>>().len() != marks.len()
+        || !marks.iter().any(|m| m.dbnum == rows.dbnum)
+        || !marks.iter().all(|target| {
+            reference
+                .watermarks
+                .iter()
+                .find(|w| w.dbnum == target.dbnum)
+                .is_some_and(|w| {
+                    if w.dbnum == rows.dbnum {
+                        w.is_design_db()
+                            && w.db_type == target.db_type
+                            && w.owner_project == target.owner_project
+                            && w.model_sesno.checked_add(1) == Some(rows.start_sesno)
+                            && target.model_sesno == rows.end_sesno
+                    } else {
+                        w == target
+                    }
+                })
+        })
+    {
+        return changed;
+    }
+    for item in &rows.items {
+        if !matches!(item.op, ChangeOp::Modified | ChangeOp::Added)
+            || item.disposition != Some(ChangeDisposition::RolledUp)
+        {
+            return BTreeSet::new();
+        }
+        for key in std::iter::once(&item.refno).chain(item.root_refno.iter()) {
+            if !key
+                .parse::<aios_core::RefU64>()
+                .is_ok_and(|id| id.is_valid())
+            {
+                return BTreeSet::new();
+            }
+            changed.insert(normalize_refno_key(key));
+        }
+    }
+    changed
+}
+
 async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<bool> {
     let db = crate::review::db::fresh_review_db().await?;
-    let mut res=db.query("SELECT id_str,rule_run_id,rule_fingerprint,rule_seq,clearance_recheck_run,clearance_recheck_state FROM review_tasks WHERE source='rule_check' AND model_name=$model AND deleted!=true AND status NOT IN ['approved','cancelled'] AND rule_run_id!=NONE AND rule_fingerprint!=NONE")
-        .bind(("model",state.identity.project.clone())).await?.check()?;
-    let links: Vec<Link> = res.take(0)?;
+    let identity = &state.identity;
+    let links = read_links(&db, &identity.project).await?;
     if links.is_empty() {
         return Ok(false);
     }
     let marks = readiness::snapshot_dbnum_watermarks().await?;
+    let changes = task.and_then(|id| {
+        let created = state.tasks.created_at(id).or_else(|| {
+            aios_database::store_ops::task_history_log::TaskHistory::global().created_at(id)
+        });
+        created
+            .and_then(|time| ChangeStore::global().get(id, &time))
+            .filter(|rows| rows.task_id == id)
+    });
+    let store = RuleCheckStore::global();
+    let manager = CheckRunManager::global();
+    let scope = (
+        identity.project.as_str(),
+        identity.mdb.as_str(),
+        identity.namespace.as_str(),
+    );
+    let context = RecheckContext {
+        db: &db,
+        store: &store,
+        scope,
+        marks: &marks,
+        at_capacity: manager.active_count() >= 2,
+    };
+    reconcile(
+        context,
+        &links,
+        changes.as_deref(),
+        |reference, changed| async move {
+            let ctx = execution_context(state)
+                .await
+                .map_err(|_| anyhow::anyhow!("复核上下文不可用"))?;
+            if !ctx.durable {
+                return Ok(None);
+            }
+            let run = request(&reference);
+            let queued = if changed.is_empty() {
+                manager.start_run(run, ctx).await
+            } else {
+                manager
+                    .start_delta_run(
+                        CreateDeltaRunParams {
+                            baseline_run_id: Some(reference.run_id.clone()),
+                            changed_refnos: changed.into_iter().collect(),
+                            max_dirty_ratio: None,
+                            run,
+                        },
+                        ctx,
+                    )
+                    .await
+            };
+
+            match queued {
+                Ok(run) => Ok(Some(run)),
+                Err(error) => {
+                    log::warn!("净空复核排队失败 {error:?}");
+                    Ok(None)
+                }
+            }
+        },
+    )
+    .await
+}
+
+struct RecheckContext<'a> {
+    db: &'a Db,
+    store: &'a RuleCheckStore,
+    scope: (&'a str, &'a str, &'a str),
+    marks: &'a [readiness::DbnumWatermarkSnapshot],
+    at_capacity: bool,
+}
+
+async fn reconcile<F, Fut>(
+    ctx: RecheckContext<'_>,
+    links: &[Link],
+    changes: Option<&TaskChanges>,
+    mut submit: F,
+) -> anyhow::Result<bool>
+where
+    F: FnMut(CheckRunRecord, BTreeSet<String>) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<CheckRunRecord>>>,
+{
+    let RecheckContext {
+        db,
+        store,
+        scope: (project, mdb, namespace),
+        marks,
+        at_capacity,
+    } = ctx;
     if marks.is_empty()
         || marks.iter().any(|m| {
             m.is_writing()
@@ -117,13 +267,16 @@ async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<bool> {
     {
         return Ok(false);
     }
-    let store = RuleCheckStore::global();
-    let manager = CheckRunManager::global();
-    let pack = store.get_active_rule_pack(&state.identity.project).await?;
+
+    let pack = store.get_active_rule_pack(project).await?;
     let mut pending = false;
     let mut started = false;
-    for ((origin, previous), group) in batches(&links) {
-        let Ok(original) = scoped_run(state, origin).await else {
+    for ((origin, previous), group) in batches(links) {
+        let Some(original) = store
+            .get_run(origin)
+            .await?
+            .filter(|row| row.belongs_to(project, mdb, namespace))
+        else {
             continue;
         };
         if !original.durable
@@ -143,7 +296,7 @@ async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<bool> {
                     pending = true;
                     continue;
                 }
-                let matching = prior.matches_watermarks(&marks)
+                let matching = prior.matches_watermarks(marks)
                     && prior.rule_pack_revision == pack.revision
                     && prior.rule_pack_checksum.as_deref() == Some(pack.checksum.as_str());
                 if matching && !retry {
@@ -151,7 +304,7 @@ async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<bool> {
                         .iter()
                         .any(|l| l.clearance_recheck_state.as_deref() == Some("pending"))
                     {
-                        save_outcome(&group, &original, prior, &marks).await?;
+                        save_outcome_on(db, store, &group, &original, prior, marks).await?;
                     }
                     continue;
                 }
@@ -164,79 +317,26 @@ async fn recheck(state: &AppState, task: Option<&str>) -> anyhow::Result<bool> {
         }
         let same_pack = reference.rule_pack_revision == pack.revision
             && reference.rule_pack_checksum.as_deref() == Some(pack.checksum.as_str());
-        if !retry && previous.is_none() && reference.matches_watermarks(&marks) && same_pack {
+        if !retry && previous.is_none() && reference.matches_watermarks(marks) && same_pack {
             continue;
         }
         // 同一轮只新建一批计算，其他批次依然可以落库。下一次对账继续消化积压。
-        if started || manager.active_count() >= 2 {
+        if started || at_capacity {
             pending = true;
             continue;
         }
-        let mut changed = BTreeSet::new();
-        if let Some(id) = task
-            && reference.reusable_coverage()
-            && same_pack
-        {
-            let created = state.tasks.created_at(id).or_else(|| {
-                aios_database::store_ops::task_history_log::TaskHistory::global().created_at(id)
-            });
-            if let Some(rows) = created.and_then(|time| ChangeStore::global().get(id, &time)) {
-                let compatible = !rows.truncated
-                    && rows.items.len() == rows.total as usize
-                    && reference.watermarks.len() == marks.len()
-                    && marks.iter().all(|target| {
-                        reference
-                            .watermarks
-                            .iter()
-                            .find(|w| w.dbnum == target.dbnum)
-                            .is_some_and(|w| {
-                                if w.dbnum == rows.dbnum {
-                                    w.is_design_db()
-                                        && w.model_sesno.checked_add(1) == Some(rows.start_sesno)
-                                        && target.model_sesno == rows.end_sesno
-                                } else {
-                                    w == target
-                                }
-                            })
-                    });
-                if compatible {
-                    for row in &rows.items {
-                        changed.insert(row.refno.clone());
-                        if let Some(root) = &row.root_refno {
-                            changed.insert(root.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let ctx = execution_context(state)
-            .await
-            .map_err(|_| anyhow::anyhow!("复核上下文不可用"))?;
-        if !ctx.durable {
-            return Ok(false);
-        }
-        let run = request(reference);
-        let queued = if changed.is_empty() {
-            manager.start_run(run, ctx).await
-        } else {
-            manager
-                .start_delta_run(
-                    CreateDeltaRunParams {
-                        baseline_run_id: Some(reference.run_id.clone()),
-                        changed_refnos: changed.into_iter().collect(),
-                        max_dirty_ratio: None,
-                        run,
-                    },
-                    ctx,
-                )
-                .await
-        };
-        let Ok(queued) = queued else {
+
+        let changed = changes
+            .filter(|_| reference.reusable_coverage() && same_pack && !retry)
+            .map(|rows| changed_objects(reference, marks, rows))
+            .unwrap_or_default();
+        let queued = submit(reference.clone(), changed).await?;
+        let Some(queued) = queued else {
             log::warn!("净空复核等待模型就绪");
             continue;
         };
         started = true;
-        bind_pending(&db, &group, &original, &queued, previous).await?;
+        bind_pending(db, &group, &original, &queued, previous).await?;
         pending = true;
     }
     Ok(pending)
@@ -297,17 +397,6 @@ fn classify_recheck(
     }
 }
 
-async fn save_outcome(
-    links: &[&Link],
-    original: &CheckRunRecord,
-    run: &CheckRunRecord,
-    current: &[readiness::DbnumWatermarkSnapshot],
-) -> anyhow::Result<()> {
-    let db = crate::review::db::fresh_review_db().await?;
-    let store = RuleCheckStore::global();
-    save_outcome_on(&db, &store, links, original, run, current).await
-}
-
 async fn save_outcome_on(
     db: &Db,
     store: &RuleCheckStore,
@@ -360,10 +449,7 @@ async fn save_outcome_on(
             .iter()
             .find(|f| originals_complete && Some(f.seq) == item.rule_seq);
         let present = fingerprints.contains(item.rule_fingerprint.as_str());
-        let evidence = if let Some(f) = source
-            .as_ref()
-            .filter(|f| valid_origin(item, original, run, f))
-        {
+        let evidence = if let Some(f) = source.filter(|f| valid_origin(item, original, run, f)) {
             let matched = findings.iter().find(|x| x.fingerprint == f.fingerprint);
             if let Some(new) = matched {
                 same_pair(f, new)
