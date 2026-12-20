@@ -1356,6 +1356,21 @@ fn same_unit_moving_zones_is_just_a_modify() {
 }
 
 
+// freeze_next 会把批次标为运行中。给每个用例独立的登记表，避免影响其它库的旧水位读取。
+fn startup_room_test_manager() -> crate::runtime_exec::db_manager_host::AiosDBManager {
+    use crate::runtime_exec::increment_host::ControlPlaneConfig;
+    use crate::store_ops::task_registry::TaskRegistry;
+    use crate::sul_db_link::LinkHandle;
+
+    let mut mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
+    mgr.increment = std::sync::Arc::new(IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    ));
+    mgr
+}
+
 fn startup_batch(dbnum: u32, intent: BatchIntent, end: i32) -> DiscoveredBatch {
     DiscoveredBatch {
         project: "P".into(),
@@ -1380,7 +1395,7 @@ fn startup_batch(dbnum: u32, intent: BatchIntent, end: i32) -> DiscoveredBatch {
 
 #[test]
 fn startup_room_upgrade_counts_once_before_any_reconciliation() {
-    let mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
+    let mgr = startup_room_test_manager();
     let service = ManualUpdateService::new(&mgr);
     let host = &mgr.increment;
     let first = startup_batch(7997, BatchIntent::ApplyWindow, 726);
@@ -1419,7 +1434,7 @@ fn startup_room_upgrade_counts_once_before_any_reconciliation() {
 fn startup_room_rechecks_park_before_enqueuing_and_waiting() {
     use crate::runtime_exec::increment_host::ParkCause;
     for intent in [BatchIntent::ApplyWindow, BatchIntent::ModelOnly] {
-        let mgr = crate::runtime_exec::increment_manager::offline_manager_for_tests();
+        let mgr = startup_room_test_manager();
         let host = &mgr.increment;
         let scanned = vec![
             startup_batch(8000, intent, 727),

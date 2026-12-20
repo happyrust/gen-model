@@ -26,6 +26,18 @@ fn portable_macros_exist_and_satisfy_contract() {
 }
 
 #[test]
+fn site_placeholders_use_exact_names() {
+    let violations = check_portable_macro(
+        "portable/probe_site_members.mac",
+        "{{SC_COPY}} {{SC_CPOY}}",
+        PortableMacroMode::Design,
+    );
+    let unknown: Vec<_> = violations.iter().filter(|v| v.rule == "allowed_placeholders").collect();
+    assert_eq!(unknown.len(), 1);
+    assert!(unknown[0].detail.contains("SC_CPOY"));
+}
+
+#[test]
 fn portable_contract_rejects_world_anchor_and_prod_copy_and_hardcoded_refno() {
     let bad = "\
 ALPHA LOG \"{{LOG_PATH}}\" OVER

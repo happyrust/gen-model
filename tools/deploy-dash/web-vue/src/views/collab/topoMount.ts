@@ -83,7 +83,7 @@ function topoEnsureEdge(svg: Element, key: string): Element {
 }
 
 // 成员卡片底部的实况行：有增量任务时后面跟一个「查看 →」（旧实现拼成 文字 + 空格 + 按钮 写进 innerHTML），内容没变就不重建
-function paintLive(slot: HTMLElement & { _h?: string }, liveText: string, taskId: string): void {
+function paintLive(slot: HTMLElement & { _h?: string }, liveText: string, taskId: string, loc: string): void {
   if (taskId) {
     const sig = liveText + '\n' + taskId;
     if (slot._h === sig) return;
@@ -93,9 +93,14 @@ function paintLive(slot: HTMLElement & { _h?: string }, liveText: string, taskId
     btn.className = 'btn-link ct-task-jump';
     btn.setAttribute('data-collab-act', 'go-task');
     btn.setAttribute('data-task-id', taskId);
-    btn.textContent = '查看 →';
+    btn.setAttribute('data-loc', loc);
+    btn.setAttribute('aria-label', '查看 ' + loc + ' 增量任务 ' + taskId);
+    btn.textContent = '查看';
+    const label = document.createElement('span');
+    label.textContent = liveText;
+    label.dataset.tip = liveText;
     slot.textContent = '';
-    slot.append(document.createTextNode(liveText + ' '), btn);
+    slot.append(label, btn);
   } else {
     slot._h = '';
     if (slot.textContent !== liveText) slot.textContent = liveText;
@@ -169,13 +174,14 @@ export function topoMount(host: HTMLElement, model: Loose): void {
     const choice = el.querySelector('.ct-node-choice');
     choice?.setAttribute('aria-label', [face.name, face.loc, face.meta, face.liveText].filter(Boolean).join(' · '));
     choice?.setAttribute('aria-pressed', String(selected === 'node:' + node.key));
-    topoSlot(el, 'name', (node.w < 140 ? node.site : face.name) || node.site || node.location);
-    topoSlot(el, 'loc', face.loc || node.location);
+    const compact = node.w < 155 || layout.nodes.some((n: Loose) => n !== node && n.site === node.site);
+    topoSlot(el, 'name', (compact ? node.location : face.name) || node.site || node.location);
+    topoSlot(el, 'loc', (compact ? node.site : face.loc) || node.location);
     topoSlot(el, 'dbs', face.dbs || '');
     topoSlot(el, 'meta', face.meta || '');
     const liveSlot = el.querySelector('[data-slot="live"]') as HTMLElement | null;
     if (liveSlot) {
-      paintLive(liveSlot, face.liveText || '', face.taskId || '');
+      paintLive(liveSlot, face.liveText || '', face.taskId || '', node.location);
       liveSlot.setAttribute('data-live-state', face.liveState || 'idle');
     }
     const progBox = el.querySelector('[data-slot="prog"]') as HTMLElement | null;

@@ -795,6 +795,11 @@ jobs:
               throw "PowerShell syntax error in $($f.FullName): $msg"
             }
           }
+          $tempRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+          if ($tempRoot -notmatch '^[D-Z]:\\') { throw "Stack tests require a non-system drive" }
+          $tempDir = Join-Path $tempRoot 'stack-tests'
+          [void][IO.Directory]::CreateDirectory($tempDir)
+          $env:TEMP = $env:TMP = $env:TMPDIR = $tempDir
           pwsh -NoProfile -File scripts\stack\tests\Run-StackTests.ps1
           if ($LASTEXITCODE -ne 0) { throw "Run-StackTests.ps1 (pwsh) failed ($LASTEXITCODE)" }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack\tests\Run-StackTests.ps1

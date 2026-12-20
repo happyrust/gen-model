@@ -116,9 +116,8 @@ pub fn equip_derived_snapshot() -> serde_json::Value {
     }
 }
 
-/// 清掉软删设备的两类派生行（`cal_equi` 与 `nearest_relate`）。
-/// 软删的 EQUI 会断开 `pe_owner`（实测父边为空），从父根往下找不到它们，所以派生行
-/// 真库 2026-11-02 实测——软删 `pe:24381_101725` 后跑全量 `update_cal_equip`，
+/// 软删除后清理设备位置、最近楼板关系和对应的楼面未匹配记录。
+/// 软删的 EQUI 会断开 `pe_owner`（实测父边为空），从父根往下找不到它们，因此单独清理。
 pub(crate) async fn clear_soft_deleted_equip_rows() -> anyhow::Result<()> {
     SUL_DB
         .query(
@@ -127,7 +126,7 @@ pub(crate) async fn clear_soft_deleted_equip_rows() -> anyhow::Result<()> {
         )
         .await?
         .check()?;
-    Ok(())
+    crate::store_ops::geom_error::clear_deleted_floor_misses().await
 }
 
 /// 根往下找设备的最大层数。真库 EQUI 最深在 SITE → ZONE → EQUI 这一级，再深是零件；
@@ -149,7 +148,7 @@ const EQUIP_EXPAND_DEPTH: usize = 4;
 /// | 非 DESI / 初始化编排任务 | 不等刷盘就不算（库里的模型行未必是这一版） |
 /// 射线查询在树空 / 未装载时一律返回 `None`，与「脚下真的没有楼板」分不开。这时删旧边就是把
 /// 软删的 EQUI 会断开 `pe_owner`（实测父边为空），从父根往下找不到它们；所以每次顺手把
-/// `deleted = true` 的设备的两类派生行清掉（见 [`clear_soft_deleted_equip_rows`]）。
+/// `deleted = true` 的设备的派生行和楼面提示清掉（见 [`clear_soft_deleted_equip_rows`]）。
 pub async fn update_cal_equip_for_roots(
     roots: &[RefnoEnum],
 ) -> anyhow::Result<EquipRefreshOutcome> {

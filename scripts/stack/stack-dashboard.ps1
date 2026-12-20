@@ -2,6 +2,7 @@
     [Parameter(Mandatory = $true)][string]$Root,
     [switch]$RestartAgent,
     [switch]$NoAuth,
+    [switch]$LocalDefault,
     [switch]$NoOpen
 )
 $ErrorActionPreference = 'Stop'
@@ -130,6 +131,7 @@ function Get-LocalLanIp {
 }
 $cfgPath = Join-Path $rootPath 'run\gui\agent.toml'
 $bindHost = '0.0.0.0'
+if ($LocalDefault) { $bindHost = [System.Net.IPAddress]::Loopback.IPAddressToString }
 $port = 8600
 if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
     $txt = [System.IO.File]::ReadAllText($cfgPath, [System.Text.Encoding]::UTF8)
@@ -298,7 +300,7 @@ if ($state -ne 'same') {
         $outLog = Join-Path $logDir 'agent-launcher.out.log'
         $errLog = Join-Path $logDir 'agent-launcher.err.log'
         $listenArg = Format-HostPort $cleanBind $port
-        $argList = @('--root', $rootPath, '--listen', $listenArg)
+        $argList = @('--root', ('"{0}"' -f $rootPath), '--listen', $listenArg)
         if ($NoAuth) { $argList += '--no-auth' }
         Start-Process -FilePath $exe -WorkingDirectory $rootPath `
             -ArgumentList $argList `

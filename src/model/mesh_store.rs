@@ -1162,7 +1162,7 @@ pub(crate) fn element_mesh(element: &GeneratedElement) -> anyhow::Result<(Arc<Pl
         None => {
             let mesh = localized_mesh(element);
             let raw_id = baked_mesh_id(&mesh);
-            let (mesh, mesh_id) = coplanar_cleaned(mesh, raw_id);
+            let (mesh, mesh_id) = baked_solid_mesh(element, mesh, raw_id);
             Ok((Arc::new(mesh), mesh_id))
         }
     }
@@ -1210,9 +1210,116 @@ fn coplanar_cleaned(mesh: PlantMesh, raw_id: String) -> (PlantMesh, String) {
 }
 
 pub(crate) fn local_generated_mesh(element: &GeneratedElement) -> PlantMesh {
-    aios_mesh_tessellate::mesh_coplanar_clean::clean_coplanar_mesh_if_enabled(localized_mesh(
-        element,
-    ))
+    let mesh = localized_mesh(element);
+    let id = baked_mesh_id(&mesh);
+    baked_solid_mesh(element, mesh, id).0
+}
+
+/// 指向同一空间位置的渲染顶点可以分属不同法线组。按坐标检查每条边的两侧。
+fn closed_surface(mesh: &PlantMesh) -> bool {
+    use std::collections::HashMap;
+    if mesh.indices.len() < 12 || mesh.indices.len() % 3 != 0 {
+        return false;
+    }
+    let mut ids = HashMap::new();
+    let mut edges = HashMap::new();
+    for tri in mesh.indices.chunks_exact(3) {
+        let mut face = [0; 3];
+        for (i, &index) in tri.iter().enumerate() {
+            let Some(v) = mesh.vertices.get(index as usize) else {
+                return false;
+            };
+            if !v.is_finite() {
+                return false;
+            }
+            let key = v.to_array().map(|n| if n == 0. { 0 } else { n.to_bits() });
+            let next = ids.len();
+            face[i] = *ids.entry(key).or_insert(next);
+        }
+        for i in 0..3 {
+            let (a, b) = (face[i], face[(i + 1) % 3]);
+            if a == b {
+                return false;
+            }
+            let edge = edges.entry((a.min(b), a.max(b))).or_insert([0usize; 2]);
+            edge[usize::from(a < b)] += 1;
+        }
+    }
+    edges.values().all(|&e| e == [1, 1])
+}
+
+mod seams;
+
+/// 显示用目录分片拼接或共面消除可能打穿原实体。此时只从同一件的布尔实体
+/// 重新输出，保留闭合和体积检查，不凭开边猜测补面。
+fn baked_solid_mesh(
+    element: &GeneratedElement,
+    mesh: PlantMesh,
+    raw_id: String,
+) -> (PlantMesh, String) {
+    let (display, id) = coplanar_cleaned(mesh, raw_id);
+    if closed_surface(&display) || element.solid.status().is_err() {
+        return (display, id);
+    }
+    let inverse = element.world.inverse();
+    let volume = element.solid.volume() * inverse.determinant().abs();
+    if !volume.is_finite() || volume <= 0. {
+        return (display, id);
+    }
+    let solid = element.solid.transform(&dmat4_to_affine4x3(inverse));
+    let mut original = aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&solid);
+    // 两面在转换到单精度后完全重合时，只消掉绕序相反的同一片。
+    cancel_collapsed_faces(&mut original);
+    if !closed_surface(&original) {
+        let Some(rebuilt) = seams::retriangulate(&solid) else {
+            return (display, id);
+        };
+        original = rebuilt;
+    }
+    let origin = original.vertices[0].as_dvec3();
+    let actual = original
+        .indices
+        .chunks_exact(3)
+        .map(|tri| {
+            let [a, b, c] =
+                [tri[0], tri[1], tri[2]].map(|i| original.vertices[i as usize].as_dvec3() - origin);
+            a.dot(b.cross(c)) / 6.
+        })
+        .sum::<f64>();
+    if (actual - volume).abs() > volume * 1e-5 || !actual.is_finite() {
+        return (display, id);
+    }
+    let id = baked_mesh_id(&original);
+    (original, id)
+}
+
+fn cancel_collapsed_faces(mesh: &mut PlantMesh) {
+    let mut faces = std::collections::HashMap::new();
+    let mut keep = vec![true; mesh.indices.len() / 3];
+    for (i, tri) in mesh.indices.chunks_exact(3).enumerate() {
+        let mut keys = [tri[0], tri[1], tri[2]].map(|id| {
+            mesh.vertices[id as usize]
+                .to_array()
+                .map(|v| if v == 0. { 0 } else { v.to_bits() })
+        });
+        let start = (0..3).min_by_key(|&n| keys[n]).unwrap();
+        keys.rotate_left(start);
+        if let Some(j) = faces.remove(&[keys[0], keys[2], keys[1]]) {
+            keep[i] = false;
+            keep[j] = false;
+        } else {
+            faces.insert(keys, i);
+        }
+    }
+    if keep.contains(&false) {
+        mesh.indices = mesh
+            .indices
+            .chunks_exact(3)
+            .zip(keep)
+            .filter(|(_, k)| *k)
+            .flat_map(|(t, _)| t.iter().copied())
+            .collect();
+    }
 }
 
 /// 细分并转回本地坐标、归零残差、重算 aabb；不做共面清理。
@@ -1307,6 +1414,23 @@ mod tests {
     fn box_mesh() -> PlantMesh {
         let solid = e3d_model::primitive_instance::canonical_primitive_mesh(PrimitiveMeshKey::BoxV1).unwrap();
         aios_mesh_tessellate::manifold_csg::manifold_to_plant_mesh(&*solid)
+    }
+
+    #[test]
+    fn mesh_recovery_only_cancels_opposite_coincident_faces() {
+        let mut mesh = box_mesh();
+        assert!(closed_surface(&mesh));
+        let original = mesh.indices.clone();
+        let [a, b, c] = [original[0], original[1], original[2]];
+        mesh.indices.extend([a, b, c]);
+        assert!(!closed_surface(&mesh));
+        cancel_collapsed_faces(&mut mesh);
+        assert!(!closed_surface(&mesh));
+        mesh.indices.extend([c, b, a]);
+        cancel_collapsed_faces(&mut mesh);
+        assert!(closed_surface(&mesh));
+        mesh.indices.truncate(original.len() - 3);
+        assert!(!closed_surface(&mesh));
     }
 
     #[test]
@@ -1624,6 +1748,11 @@ mod tests {
         verify_content_addressed_lines(&c_path, &c_id).unwrap();
     }
 
+    // 用真实文件戳构造验证时刻，避免繁忙的 CI 在两次调用之间跨过保护窗。
+    fn mesh_modified(path: &std::path::Path) -> SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
+    }
+
     #[test]
     fn verified_mesh_cache_short_circuits_non_racy_files_and_invalidates_on_change_or_purge() {
         let dir = tempfile::tempdir().unwrap();
@@ -1632,7 +1761,7 @@ mod tests {
         mesh.ser_to_file(&path).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
+        let now = mesh_modified(&path);
         // Recorded immediately after write: within racy window -> must NOT cache or short-circuit.
         cache.record_verified(&path, true, 16, now);
         assert_eq!(cache.stats(true, 16).entries, 0, "racy write must not pollute cache entries");
@@ -1652,7 +1781,7 @@ mod tests {
 
         // Explicit invalidation (mesh_purge hook) clears path entry.
         mesh.ser_to_file(&path).unwrap();
-        cache.record_verified(&path, true, 16, later);
+        cache.record_verified(&path, true, 16, mesh_modified(&path) + RACY_CLEAN_WINDOW);
         assert!(cache.try_clean_hit(&path, true));
         cache.invalidate_path(&path);
         assert!(!cache.try_clean_hit(&path, true));
@@ -1669,8 +1798,7 @@ mod tests {
         mesh.ser_to_file(&clean_b).unwrap();
 
         let cache = VerifiedMeshFileCache::new();
-        let now = SystemTime::now();
-        let later = now + RACY_CLEAN_WINDOW + Duration::from_secs(1);
+        let later = mesh_modified(&clean_a).max(mesh_modified(&clean_b)) + RACY_CLEAN_WINDOW;
         cache.record_verified(&clean_a, true, 2, later);
         cache.record_verified(&clean_b, true, 2, later);
         assert_eq!(cache.stats(true, 2).entries, 2);
@@ -1678,7 +1806,7 @@ mod tests {
 
         // Recording a newly-written racy file when the cache is full must not evict clean entries.
         mesh.ser_to_file(&racy_c).unwrap();
-        cache.record_verified(&racy_c, true, 2, SystemTime::now());
+        cache.record_verified(&racy_c, true, 2, mesh_modified(&racy_c));
         let stats = cache.stats(true, 2);
         assert_eq!(stats.entries, 2);
         assert_eq!(stats.evicted, 0);
@@ -1687,7 +1815,7 @@ mod tests {
         assert!(!cache.try_clean_hit(&racy_c, true));
 
         // Re-recording an existing clean path while racy must invalidate its stale clean entry.
-        cache.record_verified(&clean_a, true, 2, SystemTime::now());
+        cache.record_verified(&clean_a, true, 2, mesh_modified(&clean_a));
         assert_eq!(cache.stats(true, 2).entries, 1);
         assert!(!cache.try_clean_hit(&clean_a, true));
         assert!(cache.try_clean_hit(&clean_b, true));
@@ -1695,7 +1823,7 @@ mod tests {
         // Clean insert over capacity evicts cleanly and clear() resets approx_entries.
         let clean_d = dir.path().join("clean_d.mesh");
         mesh.ser_to_file(&clean_d).unwrap();
-        let far_later = SystemTime::now() + RACY_CLEAN_WINDOW + Duration::from_secs(2);
+        let far_later = later.max(mesh_modified(&racy_c).max(mesh_modified(&clean_d)) + RACY_CLEAN_WINDOW);
         cache.record_verified(&racy_c, true, 2, far_later);
         cache.record_verified(&clean_d, true, 2, far_later);
         let after_evict = cache.stats(true, 2);

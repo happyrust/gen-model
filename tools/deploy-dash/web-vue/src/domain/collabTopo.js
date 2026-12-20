@@ -1,3 +1,4 @@
+import { manifestIssue, collabCodeKey } from './collabPlan.js';
 // 状态页和向导预览共用的拓扑布局。
 
 export function topoLayout(group, opts) {
@@ -78,7 +79,7 @@ export function topoLayout(group, opts) {
   const innerPad = width < 460 ? 5 : 10;
   const nameH = 25;
   const nodeGap = 24;
-  const nodeH = 102;
+  const nodeH = 120;
   const wantW = 168;
   const innerW = Math.max(40, machineW - innerPad * 2);
   let per = Math.floor((innerW + nodeGap) / (wantW + nodeGap));
@@ -338,10 +339,11 @@ export function topoEdgeState(edges, snapRows) {
         });
       }
       const peers = peerItems(fromRow);
+      const peerIssue = manifestIssue({ items: peers.filter(p => collabCodeKey(p?.location) === collabCodeKey(edge.to)) });
       const lagDbs = [];
       for (let p = 0; p < peers.length; p++) {
         const peer = peers[p];
-        if (!peer || peer.location !== edge.to) continue;
+        if (peerIssue || !peer || collabCodeKey(peer.location) !== collabCodeKey(edge.to)) continue;
         const lags = Array.isArray(peer.lag) ? peer.lag : [];
         let saw = false;
         for (let j = 0; j < lags.length; j++) {
@@ -362,6 +364,9 @@ export function topoEdgeState(edges, snapRows) {
           bits.push(db + (item.last_error || '死信'));
         }
         reason = bits.join('；');
+      } else if (peerIssue) {
+        state = 'warn';
+        reason = peerIssue;
       } else if (lagCount) {
         state = 'warn';
         reason = lagDbs.length ? ('滞后 ' + lagDbs.join('、')) : ('滞后 ' + lagCount + ' 个库');

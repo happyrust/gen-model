@@ -489,26 +489,9 @@ fn every_macro_has_log_bookends_and_matched_sentinels() {
 /// 新写一个 `{{FOO}}` 而替换器不认识它，真跑时会把字面量直接送进 E3D。
 #[test]
 fn macro_placeholders_are_known() {
-    // 套件的替换器（`src/bin/l3_suite/fixture.rs` 与各 wrapper 脚本）认识的全部占位符。
-    let known: BTreeSet<&str> = [
-        "{{LOG_PATH}}",
+    let legacy: BTreeSet<&str> = [
         "{{WORLD_ANCHOR}}",
-        "{{WORLD_REFNO}}",
-        "{{WORLD_REFNO_2}}",
-        "{{SITE_ORIGIN}}",
         "{{TARGET_NAME}}",
-        "{{RUN_PREFIX}}",
-        "{{RUN_PREFIX_LOWER}}",
-        "{{RUN_PREFIX_STEM}}",
-        "{{DB_TEAM}}",
-        "{{DB_NAME}}",
-        "{{DB_NO}}",
-        "{{DB_TEAM_2}}",
-        "{{DB_NAME_2}}",
-        "{{DB_NO_2}}",
-        "{{MDB_NAME}}",
-        "{{TARGET_DB}}",
-        "{{TARGET_DB_2}}",
         "{{DESC_LINE}}",
         "{{PURP_LINE}}",
         "{{POS_LINE}}",
@@ -521,8 +504,8 @@ fn macro_placeholders_are_known() {
     for entry in macros() {
         for placeholder in placeholders(&entry.text) {
             *counts.entry(placeholder.clone()).or_default() += 1;
-            let dynamic_ok = placeholder.starts_with("{{CATA_") || placeholder.starts_with("{{UDA_");
-            if !known.contains(placeholder.as_str()) && !dynamic_ok {
+            let name = &placeholder[2..placeholder.len() - 2];
+            if !legacy.contains(placeholder.as_str()) && !is_allowed_portable_placeholder(name) {
                 problems.push(format!("{}: 未知占位符 {placeholder}", entry.rel));
             }
         }

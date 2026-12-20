@@ -511,7 +511,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .modal-body .form-note{margin-top:0}
 .site-line{display:flex;align-items:baseline;gap:8px;min-width:0}
 .site-line .site-name{flex:1;min-width:0}
-.site-word{flex:none;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+.site-word{flex:none;font-size:12px;color:var(--ink2);font-variant-numeric:tabular-nums}
 .site-word.w-bad{color:var(--bad-text)}
 .site-word.w-warn{color:var(--warn-text)}
 .site-edit{position:absolute;right:30px;top:50%;transform:translateY(-50%);width:24px;height:24px;padding:0;border:0;border-radius:4px;background:var(--side);color:var(--muted);opacity:0}
@@ -657,6 +657,11 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 #rooms-filter{width:228px}
 /* 筛选一排固定占第二行：勾了库或打了字以后多出来的字不会把这一排挤到别处去 */
 #view-rooms .card-tools{flex:1 1 100%}
+#room-audit{display:block;min-width:0}
+#room-audit>.card-head{height:auto;min-width:0}
+#room-audit>.card-head .card-tools{min-width:0;gap:8px}
+#room-audit>.table-scroll{max-height:42vh;overflow:auto}
+#room-audit>.card-note{margin:8px 0;overflow-wrap:anywhere}
 #rooms-empty-wrap{margin-left:6px}
 #rooms-match{margin-left:8px}
 #rooms-refresh{margin-left:auto}
@@ -694,7 +699,7 @@ th.num,td.num{text-align:right;font-variant-numeric:tabular-nums}
 .rooms-lib-name{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .rooms-lib-n{margin-left:auto;padding-left:16px;color:var(--muted)}
 /* 「增量任务」页（Spec 041）。进度条沿用上传进度条的做法：6px 高、底色 --soft、填色 --accent；没有总数时画淡色的一截 */
-.tab-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;margin-left:6px;padding:0 5px;border-radius:999px;background:var(--accent);color:#fff;font-size:11px;font-variant-numeric:tabular-nums}
+.tab-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;margin-left:6px;padding:0 5px;border-radius:999px;background:#1d4ed8;color:#fff;font-size:11px;font-variant-numeric:tabular-nums}
 #view-queue{flex:1 0 auto;display:flex;flex-direction:column;gap:12px;min-width:0}
 .q-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
 .q-title{font-size:16px;font-weight:600}

@@ -140,6 +140,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
     Some(match cmd {
         BackendCommand::Up => Command::Up,
         BackendCommand::Down { force } => Command::Down { force },
+        BackendCommand::RecoverService(s, boot) => Command::RecoverService(svc_of(s)?, boot),
         BackendCommand::StartService(s) => Command::StartService(svc_of(s)?),
         BackendCommand::StopService { svc, force } => Command::StopService { svc: svc_of(svc)?, force },
         BackendCommand::RestartService(s) => Command::RestartService(svc_of(s)?),
@@ -177,7 +178,7 @@ pub fn to_command(cmd: BackendCommand) -> Option<Command> {
             proto::FixtureName::RunningHealthy => Fixture::RunningHealthy,
             proto::FixtureName::Unknown => return None,
         }),
-        BackendCommand::MarkDbnumsInitialized(_) => return None,
+        BackendCommand::MarkDbnumsInitialized(dbs) => Command::MarkDbnumsInitialized(dbs),
     })
 }
 
@@ -372,6 +373,7 @@ fn backend_jobs(j: model::BackendJobs) -> agent::BackendJobs {
             .recent
             .into_iter()
             .map(|d| proto::DoneRow {
+                task_id: d.task_id,
                 dbnum: d.dbnum,
                 ok: d.ok,
                 data_applied: d.data_applied,
@@ -466,7 +468,7 @@ pub(crate) fn rooms_read(r: crate::room_list::RoomsRead) -> proto::RoomsRead {
         rooms: r
             .rooms
             .into_iter()
-            .map(|row| proto::RoomRow { refno: row.refno, room_num: row.room_num, name: row.name, dbnum: row.dbnum, panel_count: row.panel_count, member_count: row.member_count })
+            .map(|row| proto::RoomRow { refno: row.refno, room_num: row.room_num, name: row.name, dbnum: row.dbnum, panel_count: row.panel_count, panel_refnos: row.panel_refnos, missing_panel_refnos: row.missing_panel_refnos, member_count: row.member_count, member_counts_by_dbnum: row.member_counts_by_dbnum })
             .collect(),
     }
 }
@@ -730,9 +732,9 @@ mod tests {
             counts_reason: String::new(),
             owed_dbnums: Some(vec![8000]),
             rooms: vec![
-                RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, member_count: Some(482) },
-                RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, member_count: None },
-                RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, member_count: Some(0) },
+                RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, panel_refnos: None, missing_panel_refnos: None, member_count: Some(482), member_counts_by_dbnum: Some([("8000".to_string(), 482)].into()) },
+                RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, panel_refnos: Some(vec![]), missing_panel_refnos: None, member_count: None, member_counts_by_dbnum: None },
+                RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, panel_refnos: Some(vec!["24381_232".into(), "24381_231".into()]), missing_panel_refnos: Some(vec!["24381_231".into()]), member_count: Some(0), member_counts_by_dbnum: Some(Default::default()) },
             ],
         };
         let BackendEvent::Rooms(got) = to_backend(UiEvent::Rooms(Box::new(read))).unwrap() else { panic!() };
@@ -744,9 +746,9 @@ mod tests {
             counts_reason: String::new(),
             owed_dbnums: Some(vec![8000]),
             rooms: vec![
-                proto::RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, member_count: Some(482) },
-                proto::RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, member_count: None },
-                proto::RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, member_count: Some(0) },
+                proto::RoomRow { refno: "24381_100".into(), room_num: "R101".into(), name: "/1RX-RM01-R101".into(), dbnum: Some(7997), panel_count: 6, panel_refnos: None, missing_panel_refnos: None, member_count: Some(482), member_counts_by_dbnum: Some([("8000".to_string(), 482)].into()) },
+                proto::RoomRow { refno: "24382_100".into(), room_num: "R101".into(), name: String::new(), dbnum: None, panel_count: 0, panel_refnos: Some(vec![]), missing_panel_refnos: None, member_count: None, member_counts_by_dbnum: None },
+                proto::RoomRow { refno: "24381_230".into(), room_num: "R102".into(), name: "/1RX-RM01-R102".into(), dbnum: Some(7997), panel_count: 2, panel_refnos: Some(vec!["24381_232".into(), "24381_231".into()]), missing_panel_refnos: Some(vec!["24381_231".into()]), member_count: Some(0), member_counts_by_dbnum: Some(Default::default()) },
             ],
         };
         assert_eq!(*got, want);

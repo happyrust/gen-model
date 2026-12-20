@@ -418,6 +418,7 @@ fn mock_progress(phase: &str, into_phase: Duration, since: SystemTime) -> proto:
 /// 近 24 小时做完的：失败的照 `failures` 写，再加两条成功的；新的在前。
 fn mock_recent(failures: &[FailureState], now: SystemTime) -> Vec<proto::DoneRow> {
     let ok = |dbnum: u32, intent: &str, range: (i64, i64), mins: u64, ms: u64, note: &str| proto::DoneRow {
+        task_id: String::new(),
         dbnum,
         ok: true,
         data_applied: Some(true),
@@ -633,7 +634,7 @@ impl Sim {
                 let steps = SvcName::ALL.iter().rev().filter(|s| self.svcs[ix(**s)].pid != 0).map(|&s| Step::Stop(s)).collect();
                 (JobKind::Down, steps, Payload::None)
             }
-            BackendCommand::StartService(svc) => {
+            BackendCommand::StartService(svc) | BackendCommand::RecoverService(svc, _) => {
                 let mut steps: Vec<Step> = dependencies(svc).iter().filter(|d| self.svcs[ix(**d)].state != SvcState::Ok).map(|&d| Step::Start(d)).collect();
                 steps.push(Step::Start(svc));
                 (JobKind::Start(svc), steps, Payload::None)

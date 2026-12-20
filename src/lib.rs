@@ -46,6 +46,7 @@ pub mod runtime_lag;
 #[cfg(feature = "rvm_verify")]
 pub mod rvm_baseline;
 pub mod rvm_check;
+pub mod increment_verification;
 pub mod sul_db_link;
 pub mod surreal_retry;
 #[cfg(test)]

@@ -223,7 +223,7 @@ fn room_edges_clear_only_the_sources_that_lost_their_geometry() {
 async fn oversized_local_publication_is_blocked_before_database_io() {
     let mut record = baked_record();
     record.mesh_id = "x".repeat(PUBLICATION_STATEMENT_HARD_CAP + 1);
-    let shares = vec![RootShare {
+    let shares = vec![RootShare { other_placements: Vec::new(),
         root: BRANCH,
         records: vec![record],
         receipt: Some(test_receipt(BRANCH, 1).1),
@@ -1850,7 +1850,7 @@ fn room_stage_renders_carried_edges_and_recomputes_when_a_gate_fails() {
     let share = |room: Option<crate::model::memory_store::CarriedRoomEdges>| {
         let mut receipt = test_receipt(ROOM_ROOT_A, records.len()).1;
         receipt.room = room;
-        RootShare { root: ROOM_ROOT_A, records: records.clone(), receipt: Some(receipt), point_sets: None, lines: None, }
+        RootShare { other_placements: Vec::new(), root: ROOM_ROOT_A, records: records.clone(), receipt: Some(receipt), point_sets: None, lines: None, }
     };
     let carried_share = [share(Some(carried.clone()))];
     let (with, failed) = room_stage(&carried_share, Some(&calculator));
@@ -1893,7 +1893,7 @@ fn room_stage_in_parallel_matches_a_serial_pass_root_by_root() {
                     room_record(RefNo::new(24383, 1000 + i * 10 + j + 1), lo, lo + 50.)
                 })
                 .collect::<Vec<_>>();
-            RootShare { root, records, receipt: None, point_sets: None, lines: None }
+            RootShare { other_placements: Vec::new(), root, records, receipt: None, point_sets: None, lines: None }
         })
         .collect();
     let (parallel, parallel_failed) = room_stage(&shares, Some(&calculator));
@@ -2220,7 +2220,7 @@ async fn evicted_room_roots_are_cold_read_even_after_inventory() {
             let roots = store.receipted_roots(scope, BATCH_DBNUM);
             assert!(roots.contains(&ROOM_ROOT_A));
             assert_eq!(store.enforce_root_limit(1, true).evicted, 1);
-            recompute_room_roots(target, &store, BATCH_DBNUM, &after, roots, "").await
+            recompute_room_roots(target, &store, BATCH_DBNUM, &after, roots, "", true).await
         } else {
             recompute_dbnum_room_edges(
                 target, &store, BATCH_DBNUM, &after,
@@ -2234,4 +2234,64 @@ async fn evicted_room_roots_are_cold_read_even_after_inventory() {
         assert_eq!(report.acks_refreshed, usize::from(timing == "resident"));
         assert!(room_edges(&db).await.is_empty(), "{timing}");
     }
+}
+
+#[tokio::test]
+async fn publishing_a_shared_source_uses_all_current_placements_without_changing_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let rooms = room_calculator(dir.path());
+    let shared = RefNo::new(24383, 31);
+    for roots in [[ROOM_ROOT_A, ROOM_ROOT_B], [ROOM_ROOT_B, ROOM_ROOT_A]] {
+        let db = surreal_mem().await;
+        let mut left = room_record(shared, 100., 200.);
+        let mut right = room_record(shared, 1200., 1300.);
+        left.record_id = "24383_311".into();
+        right.record_id = "24383_312".into();
+        left.ancestors = vec![packed_refno(shared), packed_refno(ROOM_ROOT_A)];
+        right.ancestors = vec![packed_refno(shared), packed_refno(ROOM_ROOT_B)];
+        let store = room_store(vec![root_commit(ROOM_ROOT_A, vec![left]), root_commit(ROOM_ROOT_B, vec![right])]);
+        for root in roots {
+            let rows = store.records_of_root(ProjectionScope::Current, root);
+            assert_eq!(rows.len(),1);
+            assert_eq!(store.other_room_placements(&rows).len(),1);
+            let result = persist_roots_batched(PersistTarget::new(&db,PersistMedium::Mem), &store,
+                BATCH_DBNUM, &[root], Some(&rooms)).await.unwrap();
+            assert!(result.failed.is_empty(),"{:?}",result.failed);
+            assert_eq!(room_edges(&db).await,vec!["pe:24383_500->pe:24383_31","pe:24383_600->pe:24383_31"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn incomplete_shared_placement_preserves_edges_and_the_previous_ack() {
+    let dir = tempfile::tempdir().unwrap();
+    let before = room_calculator(dir.path());
+    let after = room_calculator_with(dir.path(), 2000., None);
+    let db = surreal_mem().await;
+    let target = PersistTarget::new(&db, PersistMedium::Mem);
+    let scope = ProjectionScope::Current;
+    let shared = RefNo::new(24383, 31);
+    let mut left = room_record(shared, 100., 200.);
+    left.ancestors = vec![packed_refno(shared), packed_refno(ROOM_ROOT_A)];
+    let store = room_store(vec![root_commit(ROOM_ROOT_A, vec![left])]);
+    persist_roots_batched(target, &store, BATCH_DBNUM, &[ROOM_ROOT_A], Some(&before))
+        .await.unwrap();
+    let original = room_edges(&db).await;
+    assert_eq!(original.len(), 1);
+    let mut ack = store.publication_ack(scope, ROOM_ROOT_A).unwrap();
+    ack.room_generation = Some("previous".into());
+    assert!(store.record_publication_ack(scope, ROOM_ROOT_A, ack));
+
+    let mut right = room_record(shared, f32::NAN, 1300.);
+    right.record_id = "24383_312".into();
+    right.ancestors = vec![packed_refno(shared), packed_refno(ROOM_ROOT_B)];
+    store.commit(scope, vec![root_commit(ROOM_ROOT_B, vec![right])]);
+    let report = recompute_dbnum_room_edges(
+        target, &store, BATCH_DBNUM, &after, None, RootScope::All,
+    ).await.unwrap();
+    assert_eq!(report.failed.len(), 2, "{report:?}");
+    assert_eq!((report.recomputed, report.commits, report.acks_refreshed), (0, 0, 0));
+    assert_eq!(room_edges(&db).await, original);
+    let ack = store.publication_ack(scope, ROOM_ROOT_A).unwrap();
+    assert_eq!(ack.room_generation.as_deref(), Some("previous"));
 }

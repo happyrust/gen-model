@@ -30,6 +30,7 @@ use crate::runtime_exec::manual_update::{
 use crate::model_domain::model_update_plan::{ModelWorkAction, ModelWorkItem};
 use crate::store_ops::task_registry::{TaskRegistry, TaskState, TaskStep};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
+use crate::runtime_exec::task_end::commit_batch_end_on as commit_task_end_on;
 
 mod completion;
 use completion::TaskCompletion;
@@ -124,6 +125,16 @@ pub(crate) async fn execute_frozen_batch(
 
     // 普通任务在预检后开工。清库任务要等到持有两把写锁、圈定删除范围后才开工。
     let (write_intent, write_start_sesno) = write_marker_window(job);
+    let verification = crate::increment_verification::freeze(env, job, warnings).await;
+    // 执行体会接管 cand。校核沿用本批冻结源，收尾时按实际提交的会话定位。
+    let frozen_source = verification.as_ref().and_then(|_| cand.frozen.clone());
+    let scope = verification
+        .as_ref()
+        .map(|_| std::sync::Mutex::new(Default::default()));
+    let env = TaskEnv {
+        verification_scope: scope.as_ref(),
+        ..env
+    };
     let preflight = if job.intent == BatchIntent::ModelOnly {
         None
     } else {
@@ -349,6 +360,7 @@ pub(crate) async fn execute_frozen_batch(
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
     // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
     let link = crate::sul_db_link::LinkHandle::process();
+    let mut verification_job = None;
     let completion = if stopped_on_link_loss {
         registry.set_stage(&job.task_id, "task_end");
         let why = result
@@ -373,7 +385,17 @@ pub(crate) async fn execute_frozen_batch(
             .or_else(|| (job.intent != BatchIntent::ModelOnly && result.batch.is_none())
                 .then_some(file_latest_sesno));
         let task_link = &link;
-        completion::finish(
+        let outbox = verification.and_then(|mut frozen| {
+            if let Some(scope) = env.verification_scope {
+                let mut scope = scope
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                frozen.include(std::mem::take(&mut *scope));
+            }
+            frozen.outbox(job, frozen_source.as_ref(), committed_end_sesno, &result)
+        });
+        let mut first = true;
+        let finished = completion::finish(
             aios_increment::task_end::TaskEnd {
                 dbnum: job.dbnum,
                 target_sesno: file_latest_sesno,
@@ -384,16 +406,24 @@ pub(crate) async fn execute_frozen_batch(
             },
             &mut result.status,
             &mut result.warnings,
-            |end, step| async move {
-                crate::sul_db_link::on_link(
-                    task_link,
-                    &format!("dbnum={} {step}", end.dbnum),
-                    crate::runtime_exec::task_end::commit_task_end_on(env.db, &end),
-                )
-                .await
+            |end, step| {
+                // The marker-only fallback must never publish a verification ticket.
+                let publish = outbox.as_ref().filter(|_| std::mem::take(&mut first));
+                async move {
+                    crate::sul_db_link::on_link(
+                        task_link,
+                        &format!("dbnum={} {step}", end.dbnum),
+                        commit_task_end_on(env.db, &end, publish),
+                    )
+                    .await
+                }
             },
         )
-        .await
+        .await;
+        if finished.committed() {
+            verification_job = outbox;
+        }
+        finished
     } else {
         // 初始化已在双写道汇合处提交水位和标记（ADR-077）。
         TaskCompletion::Committed
@@ -442,7 +472,11 @@ pub(crate) async fn execute_frozen_batch(
     for line in batch_warning_lines(job.dbnum, &result.warnings) {
         println!("{line}");
     }
-    drop(_task_in_flight);
+    if let Some(ticket) = verification_job {
+        crate::increment_verification::capture_committed(env.db.clone(), ticket, _task_in_flight);
+    } else {
+        drop(_task_in_flight);
+    }
     if let Some(consumed_generation) = result.consumed_handoff_generation
         && completion.can_clear_handoff()
         && flush.as_ref().is_some_and(|f| f.all_acked())
@@ -1480,6 +1514,12 @@ pub(crate) async fn execute_model_only_body(
             };
         }
     };
+    if let Some(scope) = env.verification_scope {
+        scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_work(&planned.work_items, &planned.cross_db_elements);
+    }
     if !planned.cross_db_elements.is_empty() {
         warnings.extend(
             crate::model::cross_db_handoff::hand_off(
@@ -3847,13 +3887,19 @@ pub(crate) async fn refresh_candidate(job: &FrozenBatch) -> anyhow::Result<FileC
 }
 
 /// 仅替代有冻结令牌的旧轮次。首次捕获失败仍由后续扫描重试。
+/// 仅同库、同类型、不同文件身份且已能重新冻结时才接替。接替任务在旧任务结束后派发。
 pub(crate) async fn schedule_frozen_source_replacement(
     increment: &IncrementHost,
     job: &FrozenBatch,
     cause: &anyhow::Error,
-) -> anyhow::Result<Option<String>> {
-    if job.frozen_source_token.is_none() {
+) -> anyhow::Result<Option<(String, String)>> {
+    let Some(token) = job.frozen_source_token.as_deref() else {
         return Ok(None);
+    };
+    let previous = aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(token)?;
+    check_frozen_identity(job, previous.dbnum() as u32, previous.db_type())?;
+    if !previous.matches_path(&job.path) {
+        anyhow::bail!("冻结令牌路径不属于本任务");
     }
     let replacement = aios_e3d_record::frozen_source::FrozenSource::capture(&job.path)
         .map_err(|error| {
@@ -3863,6 +3909,10 @@ pub(crate) async fn schedule_frozen_source_replacement(
             )
         })?;
     check_frozen_identity(job, replacement.dbnum() as u32, replacement.db_type())?;
+    if previous.verify_path_identity().is_ok() {
+        return Ok(None);
+    }
+    replacement.reopen_verified()?;
     let replacement_end = replacement.target_sesno() as i32;
     println!(
         "dbnum={} 旧冻结源不可读（{cause:#}），当前文件已形成新世代 sesno={replacement_end}，改排完整重建",
@@ -3900,7 +3950,11 @@ pub(crate) async fn schedule_frozen_source_replacement(
     let successor = outcome.info.task_id;
     anyhow::ensure!(!successor.is_empty() && successor != job.task_id, "冻结源替代没有独立承接任务");
     super::increment_host::rebuild::task_ended(job.dbnum, &job.task_id, Some(&successor));
-    Ok(Some(successor))
+    let message = format!(
+        "旧文件轮次已标记为被替代；完整重建 dbnum={} sesno={} 已排队（task {successor}）",
+        job.dbnum, replacement_end,
+    );
+    Ok(Some((successor, message)))
 }
 
 #[cfg(test)]

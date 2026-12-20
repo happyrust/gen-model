@@ -1,0 +1,38 @@
+ALPHA LOG "{{LOG_PATH}}" OVER
+$P ISC-MATCH-ALIVE
+VAR !project PROJECT CODE
+VAR !mdb MDB
+IF (!project EQ '{{SC_PROJECT}}' AND !mdb EQ '{{MDB_NAME}}') THEN
+  !site = object DBREF('={{SC_COPY}}')
+  IF (!site.TYPE EQ 'SITE' AND !site.NAME EQ '{{RUN_PREFIX}}' AND !site.DBWRITE) THEN
+    IF (!site.OWNER.REFNO.STRING() EQ '={{WORLD_REFNO}}' AND !site.REFNO.STRING() NEQ '={{SC_SOURCE}}') THEN
+      !!CE = !site
+      $P ISC-CLONE
+      Q REF
+      Q NAME
+      Q DBNUMBER
+      VAR !items COLLECT ALL FOR CE
+      DO !it VALUES !items
+        !el = !it.dbref()
+        !kind = !el.TYPE
+        IF (!kind EQ 'EQUI' OR !kind EQ 'BOX' OR !kind EQ 'CYLI' OR !kind EQ 'FRMW' OR !kind EQ 'BRAN') THEN
+          !id = !el.REFNO.STRING()
+          !pa = !el.OWNER.REFNO.STRING()
+          !wr = !el.DBWRITE
+          !locked = !el.LOCK
+          !!CE = !el
+          $P ISC-ITEM $!kind $!id $!pa $!wr $!locked
+          Q NAME
+          IF (!kind EQ 'EQUI') THEN
+            Q POS WRT /*
+          ENDIF
+          IF (!kind EQ 'BOX') THEN
+            Q XLEN
+          ENDIF
+        ENDIF
+      ENDDO
+      $P ISC-MATCH-DONE
+    ENDIF
+  ENDIF
+ENDIF
+ALPHA LOG END

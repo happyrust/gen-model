@@ -678,7 +678,8 @@ const LOG_TAIL_EVERY: Duration = Duration::from_millis(500);
 struct LogTailer {
     root: PathBuf,
     tails: [Option<Tail>; 4],
-    /// 头一遍读过了。头一遍从每个文件末尾 64 KiB 补读旧日志，它们什么时候写的不知道，时间留空；
+    /// 首次读取时旧日志不盖时间。后端启动时会集中打印房间面板警告，代理重启补读一轮缓冲区。
+    /// 其他服务仍从文件末尾 64 KiB 补读。
     /// 之后才出现的文件（服务起了、重起了）从头读，都是刚写的。
     primed: bool,
 }
@@ -699,9 +700,16 @@ impl LogTailer {
             let Some(path) = recorded.or_else(|| newest_log(&dir)) else { continue };
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             let len = meta.len();
+            let (backlog_bytes, max_lines) = (64 * 1024, 800);
+            #[cfg(feature = "remote")]
+            let (backlog_bytes, max_lines) = if backlog && svc == Svc::Backend {
+                (512 * 1024, deploy_dash_proto::LOG_RING_LINES)
+            } else {
+                (backlog_bytes, max_lines)
+            };
             let keep = matches!(&self.tails[i], Some(t) if t.path == path && t.offset <= len);
             if !keep {
-                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(64 * 1024) } else { 0 }, partial: Vec::new() });
+                self.tails[i] = Some(Tail { path: path.clone(), offset: if backlog { len.saturating_sub(backlog_bytes) } else { 0 }, partial: Vec::new() });
             }
             let Some(tail) = self.tails[i].as_mut() else { continue };
             if len <= tail.offset {
@@ -727,7 +735,7 @@ impl LogTailer {
                 .filter(|l| !l.trim().is_empty())
                 .map(|text| LogLine { time: time.clone(), source: LogSource::Svc(svc), level: guess_level(&text), text: text.into() })
                 .collect();
-            let skip = lines.len().saturating_sub(800);
+            let skip = lines.len().saturating_sub(max_lines);
             out.extend(lines.into_iter().skip(skip));
         }
         out
@@ -1048,6 +1056,7 @@ impl Worker {
             Command::RefreshNow => self.wake_poll(),
             Command::Up => self.begin_up(JobKind::Up),
             Command::StartService(svc) => self.begin_start_service(svc),
+            Command::RecoverService(svc, boot) => self.begin_recovery(svc, boot),
             Command::RestartService(svc) => self.begin_restart_service(svc),
             Command::StopService { svc, force } => self.begin_stop_service(svc, force),
             Command::Down { force } => {
@@ -1080,7 +1089,7 @@ impl Worker {
             Command::PreviewUpdate(_) | Command::IncrementalUpdate(_) => {
                 self.notice(NoticeKind::Info, "增量更新", "真实模式下用「增量同步」开关：开 = 后端处理文件变化，关 = 先攒着不处理。");
             }
-            Command::InjectFault(_) | Command::Fixture(_) => {}
+            Command::InjectFault(_) | Command::Fixture(_) | Command::MarkDbnumsInitialized(_) => {}
             // 直连没有服务守护：快照里不带，界面上不出开关和恢复
             Command::SetWatchdog(_) | Command::ResumeWatchdog(_) => {}
         }
@@ -1125,6 +1134,7 @@ if ($name -eq 'backend' -and $state.ContainsKey('backend') -and (Test-RecordedPr
         else {{ Stop-Stack ("后端正在忙：" + ($busy.Reasons -join '；')) 6 }}
     }}
 }}
+if (Get-Command Set-StackBootStop -CommandType Function -ErrorAction SilentlyContinue) {{ Set-StackBootStop $cfg @($name) }}
 if (-not $state.ContainsKey($name)) {{
     Say "  $title：没有在跑，不用停"
 }} else {{
@@ -1184,6 +1194,7 @@ if ($name -eq 'database' -and -not (Test-IsManagedDatabase $cfg)) {{
 }}
 [void](Invoke-Adopt $cfg $state $true @($name))
 $info = Get-ServiceState $cfg $state $name
+if ($autoRecover -and (Get-Prop $info 'Unreadable')) {{ Stop-Stack '进程身份无法确认' 21 }}
 if ($info.State -eq 'ok') {{
     Say "  $title 已经在跑（进程 $($info.Pid)）" 'Green'
 }} elseif ($info.Ours) {{
@@ -1196,10 +1207,14 @@ if ($info.State -eq 'ok') {{
         Wait-ServiceReady $cfg $state $name 1 1
     }}
 }} else {{
-    if ($state.ContainsKey($name)) {{ $state.Remove($name); Save-StackState $cfg $state }}
+    # 成功登记新 PID 时替换旧记录，启动失败仍能识别为 not_running。
     $owners = Get-PortOwners $port -Fresh
     if ($owners.Count -gt 0) {{
+        if ($autoRecover -and $recoveryBoot) {{ Stop-Stack "端口 $port 被占用" 21 }}
         Stop-Stack "端口 $port 已被进程 $($owners[0]) 占用，无法启动 $title" 4
+    }}
+    if ($autoRecover -and (Get-Command Get-ServiceProgramProcs -CommandType Function -ErrorAction SilentlyContinue) -and @(Get-ServiceProgramProcs $cfg $name).Count -gt 0) {{
+        Stop-Stack '已有同目录的进程，等待监听和认领' 21
     }}
     if ($name -eq 'database') {{
         Initialize-BackendFiles $cfg
@@ -1208,17 +1223,20 @@ if ($info.State -eq 'ok') {{
         Initialize-BackendFiles $cfg
         if (Test-IsManagedDatabase $cfg) {{
             $dbState = Get-ServiceState $cfg $state 'database'
-            if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" 4 }}
+            if ($dbState.State -ne 'ok') {{ Stop-Stack "数据库未正常运行，无法启动后端" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         }} else {{
             $dbHealth = Test-ServiceHealth $cfg 'database'
-            if (-not $dbHealth.Ok) {{ Stop-Stack "远端数据库（$($cfg.Database.Host):$($cfg.Database.Port)）不可达，无法启动后端" 4 }}
+            if (-not $dbHealth.Ok) {{ Stop-Stack "远端数据库（$($cfg.Database.Host):$($cfg.Database.Port)）不可达，无法启动后端" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         }}
     }} elseif ($name -eq 'rs_server') {{
         $beState = Get-ServiceState $cfg $state 'backend'
-        if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" 4 }}
+        if ($beState.State -ne 'ok') {{ Stop-Stack "后端未正常运行，无法启动 rs-server" $(if ($autoRecover) {{ 21 }} else {{ 4 }}) }}
         if ($cfg.RsServer.WaitStorageVersion) {{
-            $sv = Wait-StorageVersion $cfg $state
+            # 开机时只探测一次，把等待时间留给其它站点。手动启动仍按原超时等待。
+            if ($autoRecover -and $recoveryBoot) {{ $sv = Get-StorageVersionState $cfg }}
+            else {{ $sv = Wait-StorageVersion $cfg $state }}
             if ($sv.Kind -ne 'ok') {{
+                if ($autoRecover -and $recoveryBoot) {{ Stop-Stack "等待库版本：$($sv.Text)" 21 }}
                 Show-StorageVersionAdvice $cfg $sv
                 Stop-Stack "后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server" 4
             }}
@@ -1226,6 +1244,9 @@ if ($info.State -eq 'ok') {{
         Initialize-RsServerFiles $cfg
     }} elseif ($name -eq 'frontend') {{
         Initialize-FrontendFiles $cfg
+    }}
+    if ($autoRecover -and (Get-Command Test-StackRecovery -CommandType Function -ErrorAction SilentlyContinue)) {{
+        Test-StackRecovery $cfg $state $name $recoveryBoot $recoveryDeadline
     }}
     Start-StackService $cfg $state $name 1 1
     if ($name -eq 'frontend' -and $cfg.Frontend.Kind -eq 'nginx' -and (Get-ServiceState $cfg $state 'backend').State -ne 'ok') {{
@@ -1243,6 +1264,7 @@ if ($info.State -eq 'ok') {{
     }}
     if ($name -eq 'rs_server' -and (Get-ServiceState $cfg $state 'backend').State -eq 'ok') {{ Update-PlantUiWebConfig $cfg }}
 }}
+if (-not $autoRecover -and (Get-Command Set-StackBootStop -CommandType Function -ErrorAction SilentlyContinue)) {{ Set-StackBootStop $cfg @($name) -Clear }}
 "#
         )
     }
@@ -1258,6 +1280,7 @@ try {{
     foreach ($dir in $cfg.Root, $cfg.RunDir, $cfg.LogsDir) {{ New-Dir $dir }}
     Enter-StackLock $cfg
     $state = Read-StackState $cfg
+    $autoRecover = $false
 {body}
     exit 0
 }} catch {{
@@ -1268,6 +1291,23 @@ try {{
     exit $code
 }}"#
         )
+    }
+
+    fn begin_recovery(&mut self, svc: Svc, boot: Option<(u64,u64)>) {
+        let name = NAMES[svc.index()];
+        let (epoch, deadline) = boot.unwrap_or_default();
+        let guard = format!(r#"
+$autoRecover = $true
+$recoveryBoot = {epoch}
+$recoveryDeadline = {deadline}
+if (Get-Command Test-StackRecovery -CommandType Function -ErrorAction SilentlyContinue) {{
+    Test-StackRecovery $cfg $state '{name}' $recoveryBoot $recoveryDeadline
+}} elseif ({epoch} -ne 0 -or -not $state.ContainsKey('{name}')) {{
+    Stop-Stack '启动依据已撤销或脚本版本不兼容' 20
+}}
+"#);
+        let ps = self.wrap_ps_script(&(guard + &Self::ps_start_block(name)));
+        self.run_ps_script_job(JobKind::Start(svc), &format!("recover-{name}"), ps, false);
     }
 
     fn begin_start_service(&mut self, svc: Svc) {
@@ -3045,6 +3085,32 @@ mod tests {
         assert!(b > a);
     }
 
+    #[cfg(feature = "remote")]
+    #[test]
+    fn log_tailer_recovers_backend_room_warnings_on_agent_restart_within_ring_limit() {
+        let root = fresh_root("log-room-startup");
+        let dir = root.join("logs").join("backend");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("backend.log");
+        let warnings = "phase=room_preload_plan\ndbnum=5 panel=1_7 stage=mesh-warm reason=panel mesh is not closed\n";
+        let recent = format!("{}\n", "x".repeat(80)).repeat(1200);
+        std::fs::write(&log, format!("{warnings}{recent}")).unwrap();
+        let mut tailer = LogTailer::new(root.clone());
+        let first = tailer.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(first.len(), 1202);
+        assert!(first[0].text.contains("room_preload_plan"));
+        assert!(first[1].text.contains("panel=1_7"));
+        assert!(first.iter().all(|line| line.time.is_empty()));
+        assert!(tailer.read_new(&HashMap::new(), &"now".into()).is_empty());
+
+        std::fs::write(&log, format!("{warnings}{}", "line\n".repeat(deploy_dash_proto::LOG_RING_LINES))).unwrap();
+        let mut restarted = LogTailer::new(root.clone());
+        let capped = restarted.read_new(&HashMap::new(), &"now".into());
+        assert_eq!(capped.len(), deploy_dash_proto::LOG_RING_LINES);
+        assert!(capped.iter().all(|line| line.text.as_str() == "line"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn log_tailer_leaves_backlog_untimed_and_stamps_what_it_sees_written() {
         use std::io::Write as _;
@@ -3401,6 +3467,8 @@ mod tests {
         let advice_pos = script.find("Show-StorageVersionAdvice").expect("库版本不一致时须输出指导原因");
         let init_pos = script.find("Initialize-RsServerFiles").expect("缺少 Initialize-RsServerFiles");
         let start_pos = script.find("Start-StackService").expect("缺少 Start-StackService");
+        assert!(script.contains("Get-StorageVersionState $cfg") && script.contains("等待库版本：$($sv.Text)\" 21"));
+        assert!(!script.contains("$state.Remove($name)"), "登记前失败必须保留恢复依据");
         assert!(cond_pos < wait_pos && wait_pos < advice_pos, "版本门禁顺序异常：{script}");
         assert!(advice_pos < init_pos && init_pos < start_pos, "版本门禁必须早于生成配置与拉起进程：{script}");
         assert!(script.contains("Stop-Stack \"后端的库版本还没对上（$($sv.Text)），暂不启动 rs-server\" 4"), "门禁退出码必须为 4：{script}");

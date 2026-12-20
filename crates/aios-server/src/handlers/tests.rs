@@ -2450,3 +2450,34 @@ async fn dbnum_fast_delete_rejects_purge_meshes_flag() {
     .unwrap_err();
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn spatial_support_rejects_bad_request_before_reading_mdb() {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let routes = Router::new()
+        .route("/support-position", get(spatial_support_position))
+        .route("/support-panel", get(spatial_support_panel))
+        .route("/support-panel-offset", get(spatial_support_panel_offset))
+        .route("/pcla-component", get(spatial_pcla_component))
+        .route("/support-span", get(spatial_support_span))
+        .with_state(test_app_state(dir.path()));
+
+    for (uri, status, code) in [
+        ("/support-position?refno=24383_90540", 400, "bad_request"),
+        ("/support-panel?refno=bad", 400, "bad_request"),
+        ("/support-panel-offset?refno=24383_88342&tolerance=-1", 400, "bad_request"),
+        ("/pcla-component?refno=bad", 400, "bad_request"),
+        ("/support-span?refno=bad", 400, "bad_request"),
+        ("/support-span?refno=24383_86525&project=wrong-project", 422, "identity_mismatch"),
+    ] {
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = routes.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "{uri}");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], code, "{uri}");
+    }
+}

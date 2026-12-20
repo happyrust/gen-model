@@ -401,7 +401,7 @@ pub(crate) struct MeshWarmStats {
 }
 
 impl ResidentRoomModel {
-    pub(crate) fn input_version(&self) -> String {
+    pub fn input_version(&self) -> String {
         self.input_version_with(crate::room::predicate::PREDICATE_VERSION)
     }
 
@@ -486,6 +486,10 @@ impl ResidentRoomModel {
                 has_neg: false,
             });
             entry.world_aabb.merge(&inst.world_aabb);
+            if !aabb_is_usable(&entry.world_aabb) {
+                invalid.insert(inst.refno);
+                continue;
+            }
             entry.has_neg |= inst.has_neg;
             for geo in &inst.insts {
                 entry.insts.push(ResidentInst {
@@ -1759,6 +1763,11 @@ async fn preload_panel_projection(
             let (tx, mut rx) = tokio::sync::mpsc::channel(1);
             let produce = service.generate_frozen_roots(dbnum, &missing, tx);
             let consume = async {
+                use futures::{StreamExt, stream::FuturesOrdered};
+
+                // 每个根独立原子落盘。限制在途工件，按生成顺序收回投影，保留生产端背压。
+                const MAX_PANEL_WRITES: usize = 4;
+                let mut writes = FuturesOrdered::new();
                 let mut received = BTreeSet::new();
                 while let Some(result) = rx.recv().await {
                     anyhow::ensure!(
@@ -1782,17 +1791,25 @@ async fn preload_panel_projection(
                                 && row.source_sesno == source.target_sesno()),
                         "room panel output version mismatch"
                     );
-                    artifact::store(&cache_dir, &input, result.root, &commit)?;
-                    // 生成侧证实过读面 ⊆ 子树时，同一份工件再挂内容签名键：
-                    if let Some(subtree_sig) = &commit.panel_signature {
-                        let signature_input =
-                            crate::model::source_inputs::panel_signature_input(
-                                &deps_digest,
-                                subtree_sig,
-                            );
-                        artifact::store(&cache_dir, &signature_input, result.root, &commit)?;
+                    let dir = cache_dir.clone();
+                    let version = input.clone();
+                    let root = result.root;
+                    let signature = commit.panel_signature.as_deref().map(|sig| {
+                        crate::model::source_inputs::panel_signature_input(&deps_digest, sig)
+                    });
+                    writes.push_back(crate::e3d_direct::primitives::try_remote_io(move || {
+                        artifact::store(&dir, &version, root, &commit)?;
+                        if let Some(key) = signature {
+                            artifact::store(&dir, &key, root, &commit)?;
+                        }
+                        anyhow::Ok(commit.upserts)
+                    }));
+                    if writes.len() == MAX_PANEL_WRITES {
+                        records.extend(writes.next().await.expect("pending panel write")??);
                     }
-                    records.extend(commit.upserts);
+                }
+                while let Some(rows) = writes.next().await {
+                    records.extend(rows??);
                 }
                 // 生产者没交回执的根同样算失败：没有几何行就是缺几何，原因写「没有回执」。
                 for root in &missing {

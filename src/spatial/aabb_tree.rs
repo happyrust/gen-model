@@ -28,6 +28,34 @@ pub(crate) fn projected_tree_entry(record: &ProjectedGeometry) -> Option<RStarBo
     })
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static MARK_DURING_SAVE: ();
+    pub(crate) static BEFORE_TREE_SYNC: (std::sync::Arc<tokio::sync::Notify>, std::sync::Arc<tokio::sync::Notify>);
+}
+
+#[cfg(test)]
+pub(crate) async fn snapshot_matches_pointers() -> bool {
+    let opt = aios_core::get_db_option();
+    let bytes = std::fs::read(project_snapshot_file()).unwrap();
+    let (snapshot, tree) = decode_snapshot(&bytes, &opt.project_name, &opt.surreal_ns).unwrap();
+    let fingerprint = read_db_spatial_fingerprint().await.unwrap();
+    let current = snapshot.header().matches(&fingerprint);
+    let rows = scan_usable_pointers().await.unwrap().boxes;
+    let normalize = |list: Vec<RStarBoundingBox>| {
+        let mut out = list.iter().map(|e| bincode::serialize(&(e.refno, &e.noun, e.aabb)).unwrap()).collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    let equivalent = normalize(tree.iter().cloned().collect()) == normalize(rows);
+    assert!(
+        !current || equivalent,
+        "重启会误用与已提交指针不符的树，epoch={}",
+        snapshot.epoch
+    );
+    current && equivalent
+}
+
 /// 模型落库提交之后把树追上**内存投影**（ADR-072 D4，取代按已提交指针回读库的旧收敛）。
 /// （[`projected_tree_entry`]），`removed` 是被对账掉、房间边也一并清掉的来源。三步：
 /// 对齐条目数。调用点在事务**之后**：块没提交成功的组走不到这里（`persist_group` 出错即返回），
@@ -36,6 +64,11 @@ pub(crate) async fn converge_tree_after_persist(
     boxes: Vec<RStarBoundingBox>,
     removed: &[RefnoEnum],
 ) -> usize {
+    #[cfg(test)]
+    if let Ok((arrived, resume)) = BEFORE_TREE_SYNC.try_with(Clone::clone) {
+        arrived.notify_one();
+        resume.notified().await;
+    }
     let present = boxes
         .iter()
         .map(|entry| entry.refno)
@@ -82,7 +115,7 @@ pub(crate) async fn evict_tree_entries_for_test(sources: &[RefnoEnum]) {
 /// （快照头的 epoch 指纹与各库水位数对任一与库不等即指针重建，见 [`load_project_tree_verified`]）。
 static AABB_TREE_DIRTY: AtomicBool = AtomicBool::new(false);
 
-/// 增量路径动过内存树之后调用：标记「有变更待落盘」。
+/// 内存树变化后，交给空闲轮统一发布快照。
 pub fn mark_aabb_tree_dirty() {
     AABB_TREE_DIRTY.store(true, Ordering::SeqCst);
 }
@@ -392,8 +425,23 @@ pub(crate) async fn read_db_spatial_fingerprint() -> anyhow::Result<DbSpatialFin
     })
 }
 
+/// 任务只推进水位时，树里的几何可能完全没变，但快照头仍需更新。
+/// 在读指纹前取版本，成功写盘后仅确认这一版，期间的提交留给下一轮。
+static SNAPSHOT_WATERMARK_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn snapshot_watermarks_changed() -> bool {
+    SNAPSHOT_WATERMARK_REVISION.load(Ordering::Acquire)
+        != crate::store_ops::dbnum_state::watermark_revision()
+}
+
 /// 发布当前内存树为单文件快照。
 async fn persist_project_tree_now() -> anyhow::Result<()> {
+    let revision = crate::store_ops::dbnum_state::watermark_revision();
+    #[cfg(test)]
+    if MARK_DURING_SAVE.try_with(|_| ()).is_ok() {
+        mark_aabb_tree_dirty();
+    }
     let fingerprint = read_db_spatial_fingerprint().await?;
     let (tree_bytes, entries) = {
         let tree = GLOBAL_AABB_TREE.read().await;
@@ -425,11 +473,15 @@ async fn persist_project_tree_now() -> anyhow::Result<()> {
     write_file_atomic(&project_snapshot_file(), &encode_snapshot(&snapshot)?)?;
     record_snapshot_header(snapshot.header());
     remove_legacy_tree_files();
+    SNAPSHOT_WATERMARK_REVISION.store(revision, Ordering::Release);
     Ok(())
 }
 
 /// 脏则写回项目树文件（worker 空闲轮收尾调用），返回是否真的写了。
 pub async fn persist_aabb_tree_if_dirty() -> anyhow::Result<bool> {
+    let Some(_snapshot) = crate::spatial::state::try_lock_snapshot() else {
+        return Ok(false);
+    };
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     persist_aabb_tree_if_dirty_locked().await
 }
@@ -437,7 +489,7 @@ pub async fn persist_aabb_tree_if_dirty() -> anyhow::Result<bool> {
 /// 已持空间串行锁的版本（持锁调用方用，锁不可重入）。
 ///   重建失败后的 DegradedBlocked 等）不许覆盖快照文件，脏标记保留等状态收敛
 pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> {
-    if !AABB_TREE_DIRTY.swap(false, Ordering::SeqCst) {
+    if !AABB_TREE_DIRTY.swap(false, Ordering::SeqCst) && !snapshot_watermarks_changed() {
         return Ok(false);
     }
     let state = crate::spatial::state::current_state();
@@ -448,6 +500,10 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
             state.as_str()
         );
         return Ok(false);
+    }
+    if crate::spatial::state::pointer_scan_required() {
+        rebuild_tree_from_pointers_locked().await?;
+        return Ok(true);
     }
     if let Err(error) = persist_project_tree_now().await {
         AABB_TREE_DIRTY.store(true, Ordering::SeqCst);
@@ -460,6 +516,7 @@ pub(crate) async fn persist_aabb_tree_if_dirty_locked() -> anyhow::Result<bool> 
 /// 在入口另有 Ready 严门）。
 /// 发布门与 [`persist_aabb_tree_if_dirty_locked`] 同一套：不可信状态直接拒绝。
 pub async fn persist_aabb_tree() -> anyhow::Result<()> {
+    let _snapshot = crate::spatial::state::lock_snapshot().await;
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     let state = crate::spatial::state::current_state();
     anyhow::ensure!(
@@ -467,8 +524,14 @@ pub async fn persist_aabb_tree() -> anyhow::Result<()> {
         "空间树状态 {} 不允许无条件发布快照（等重建/复检收敛后重试）",
         state.as_str()
     );
-    persist_project_tree_now().await?;
-    AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
+    if crate::spatial::state::pointer_scan_required() {
+        return rebuild_tree_from_pointers_locked().await;
+    }
+    AABB_TREE_DIRTY.swap(false, Ordering::SeqCst);
+    if let Err(error) = persist_project_tree_now().await {
+        mark_aabb_tree_dirty();
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -527,6 +590,7 @@ fn record_startup_verdict(verdict: &'static str) {
 ///    3b. epoch 双字段一致**且**各库 `(applied_sesno, model_sesno)` 与登记表逐库相等 → Ready 复用；
 ///    3c. 任一半不等 → 指针重建（不再有 `DegradedBlocked`：文件比库旧不是故障，是重建的理由）。
 pub async fn load_project_tree_verified() -> anyhow::Result<()> {
+    let _snapshot = crate::spatial::state::lock_snapshot().await;
     let _serial = crate::spatial::state::lock_spatial_serial().await;
     load_project_tree_verified_locked().await
 }
@@ -534,7 +598,10 @@ pub async fn load_project_tree_verified() -> anyhow::Result<()> {
 async fn load_project_tree_verified_locked() -> anyhow::Result<()> {
     use crate::spatial::state::{self, SpatialTreeState};
 
-    // 同进程重复装载短路（启动链 run_app 与 run_cli 各调一次装载，快照 3.5-21MB 的
+    if state::pointer_scan_required() {
+        return rebuild_at_startup_locked().await;
+    }
+    // 启动链重复装载时，只有完整指纹和树状态都一致才可跳过。
     let short_circuit_state = state::current_state();
     if !force_spatial_rebuild_enabled()
         && !state::fixture_preload_requested()
@@ -740,6 +807,11 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
             state::record_rebuild_attempts(attempt);
             let stamp_before = read_db_spatial_epoch_stamp().await?;
             let scan = scan_usable_pointers().await?;
+            let _snapshot = if serial_already_held {
+                None
+            } else {
+                Some(state::lock_snapshot().await)
+            };
             let _serial = if serial_already_held {
                 None
             } else {
@@ -764,8 +836,12 @@ async fn rebuild_tree_from_pointers_driver(serial_already_held: bool) -> anyhow:
             );
             state::record_scan_stats(usable_rows, invalid_rows);
             // 重建产物立即落盘盖章（直接走内部发布：状态此刻是 Rebuilding，公开
-            persist_project_tree_now().await?;
-            AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
+            AABB_TREE_DIRTY.swap(false, Ordering::SeqCst);
+            if let Err(error) = persist_project_tree_now().await {
+                mark_aabb_tree_dirty();
+                return Err(error);
+            }
+            state::pointers_rebuilt();
             println!("空间树已从库指针重建并落盘: {entries} 条（排除无效指针 {invalid_rows} 条）");
             return Ok(entries);
         }
@@ -1060,6 +1136,30 @@ mod tests {
         AABB_TREE_DIRTY.store(false, Ordering::SeqCst);
         mark_aabb_tree_dirty();
         assert!(AABB_TREE_DIRTY.swap(false, Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn committed_watermarks_schedule_a_snapshot_even_without_geometry() {
+        use crate::store_ops::dbnum_state::{
+            invalidate_mirrored_on, watermark_committed_on, watermark_revision,
+        };
+
+        let _guard = DIRTY_TEST_LOCK.lock().await;
+        let other = surrealdb::engine::any::connect("mem://").await.unwrap();
+        let before = watermark_revision();
+        SNAPSHOT_WATERMARK_REVISION.store(before, Ordering::Release);
+        watermark_committed_on(&other, 8000);
+        invalidate_mirrored_on(&SUL_DB, 8000);
+        assert!(!snapshot_watermarks_changed());
+
+        watermark_committed_on(&SUL_DB, 8000);
+        assert!(snapshot_watermarks_changed());
+        let publishing = watermark_revision();
+        watermark_committed_on(&SUL_DB, 8000);
+        SNAPSHOT_WATERMARK_REVISION.store(publishing, Ordering::Release);
+        assert!(snapshot_watermarks_changed(), "写盘期间的提交仍需下一轮发布");
+        SNAPSHOT_WATERMARK_REVISION.store(watermark_revision(), Ordering::Release);
+        assert!(!snapshot_watermarks_changed());
     }
 
     fn pairs(entries: &[(u32, i32, i32)]) -> WatermarkPairs {

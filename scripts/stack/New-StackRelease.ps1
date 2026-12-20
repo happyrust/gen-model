@@ -496,7 +496,8 @@ foreach ($pair in $cmdPairs) {
     Write-Text $pair[1] $text $ascii
 }
 # 包里带的是缺省配置 stack.default.toml；stack.toml 是用户自己的那一份，不进包（见文件头的说明）。
-Write-Text 'stack.default.toml' (Read-Text (Join-Path $here 'package\stack.default.toml')) $utf8Bom
+$defaultConfig = Read-Text (Join-Path $here 'package\stack.default.toml')
+Write-Text 'stack.default.toml' $defaultConfig $utf8Bom
 Write-Text 'stack.example.toml' (Read-Text (Join-Path $here 'stack.example.toml')) $utf8Bom
 
 # 合并部署工具部件元数据（若 spec.components 未显式列出或未补 path 时自动填充）
@@ -580,7 +581,8 @@ foreach ($item in $notIncluded) {
 $knownIssues = @(Opt $s 'known_issues' @())
 $knownLines = @()
 foreach ($item in $knownIssues) { $knownLines += "$($knownLines.Count + 1). $item" }
-$doc = Read-Text (Join-Path $here 'package\INSTALL.zh.md')
+$installDoc = if ($deployAgentRel) { 'package\INSTALL.dashboard.zh.md' } else { 'package\INSTALL.zh.md' }
+$doc = Read-Text (Join-Path $here $installDoc)
 $doc = $doc.Replace('{{KNOWN_ISSUES}}', ($knownLines -join "`n"))
 $doc = $doc.Replace('{{PACKAGE}}', $name).Replace('{{VERSION}}', [string](Opt $s 'version' '')).Replace('{{CREATED}}', $created.ToString('yyyy-MM-dd HH:mm')).Replace('{{ENTRY_VERSION}}', $entryVersion)
 $doc = $doc.Replace('{{COMPONENTS}}', ($componentLines -join "`n")).Replace('{{NOT_INCLUDED}}', ($notIncludedLines -join "`n")).Replace('{{NOT_INCLUDED_NOTE}}', [string](Opt $s 'not_included_note' ''))
@@ -698,7 +700,7 @@ $manifest = [ordered]@{
     version = [string](Opt $s 'version' '')
     channel = [string](Opt $s 'channel' '')
     created_at = $created.ToString('yyyy-MM-ddTHH:mm:sszzz')
-    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml；stack.toml 在第一次「开始」时照它生成，是用户自己的，不在包里' }
+    entry = [ordered]@{ script = 'stack.ps1'; version = $entryVersion; config = 'stack.toml'; default_config = 'stack.default.toml'; config_note = '包里只带 stack.default.toml。首次配置站点后请保留自己的 stack.toml。' }
     default_ports = Opt $s 'default_ports'
     components = $componentDocs
     vc_runtime = $vcRuntimeDoc

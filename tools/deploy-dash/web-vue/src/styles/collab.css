@@ -145,7 +145,11 @@
 .ct-live-line[data-live-state="downloading"],.ct-live-line[data-live-state="publish"]{color:var(--accent-text);font-weight:500}
 .ct-live-line[data-live-state="landing"]{color:var(--ok-ink);font-weight:500}
 .ct-live-line[data-live-state="failed"]{color:var(--bad-ink);font-weight:500}
-.ct-task-jump{font-size:11px;padding:0;margin-left:4px}
+.ct-live-line:has(.ct-task-jump){display:flex;gap:3px;align-items:center}
+.ct-live-line>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.ct-live-line .ct-task-jump{flex:none;min-width:30px;min-height:30px}
+.ct-task-jump:focus-visible{outline-offset:-2px}
+@media(pointer:coarse){.ct-live-line .ct-task-jump{min-width:36px;min-height:36px}}
 .btn-link{border:0;background:transparent;color:var(--accent-text);cursor:pointer;font-size:12px;padding:0;text-decoration:underline}
 .ct-node-prog{height:3px;border-radius:2px;background:var(--line);overflow:hidden;margin-top:2px}
 .ct-node-prog-fill{height:100%;background:var(--accent);transition:width .25s}
@@ -321,3 +325,10 @@
   .ct-chev,.ct-node-prog-fill,.ct-prog-fill{transition:none}
   .ct-edge-flow .ct-line,.ct-fly-dot,.ct-node-flash{animation:none}
 }
+
+.ct-receipt-water { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem .75rem; font-variant-numeric: tabular-nums; font-size: .8125rem; line-height: 1.6; margin: .25rem 0; }
+.ct-receipt-water b { font-weight: 600; }
+
+.ct-receipt { padding: .7rem .9rem; border-inline-start: 3px solid currentColor; background: color-mix(in srgb, currentColor 5%, transparent); line-height: 1.65; overflow-wrap: anywhere; }
+.ct-receipt p { margin: 0; }
+.ct-receipt p + p { margin-top: .4rem; }

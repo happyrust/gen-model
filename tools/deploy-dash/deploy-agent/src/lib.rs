@@ -11,6 +11,7 @@
 
 pub mod audit;
 pub mod backend;
+pub mod boot;
 pub mod broker;
 pub mod collab;
 pub mod config;

@@ -7,6 +7,7 @@ import { mount, type VueWrapper } from '@vue/test-utils';
 import { createPinia, setActivePinia } from 'pinia';
 import { nextTick } from 'vue';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useUiStore } from '../../src/stores/uiStore';
 import { useStatusStore } from '../../src/stores/statusStore';
 import { QUEUE_MODE_KEY } from '../../src/stores/storageKeys';
 import QueueView from '../../src/views/queue/QueueView.vue';
@@ -60,6 +61,24 @@ function open(mode?: string) {
 // 两档切换
 // =====================================================================================================================
 describe('两档切换', () => {
+  it('增量筛选和 RVM 校核互斥，离开增量任务页会卸载校核表', async () => {
+    const p = open();
+    const ui = useUiStore();
+    ui.curView = 'queue';
+    for (const mode of ['filter', 'verify', 'filter', 'names', 'batch', 'verify']) {
+      await p.modeBtn(mode).trigger('click');
+      expect(p.w.findAll('#q-mode [aria-pressed="true"]').map(btn => btn.attributes('data-q-mode'))).toEqual([mode]);
+      expect(p.w.find('[aria-label="增量筛选"]').exists()).toBe(mode === 'filter');
+      expect(p.w.find('[aria-label="实时校核设置"]').exists()).toBe(mode === 'verify');
+      expect(p.hidden('.q-cols')).toBe(mode !== 'batch');
+      expect(p.hidden('#q-names')).toBe(mode !== 'names');
+    }
+    expect(localStorage.getItem(QUEUE_MODE_KEY)).toBe('verify');
+    ui.curView = 'overview';
+    await nextTick();
+    expect(p.w.find('[aria-label="实时校核设置"]').exists()).toBe(false);
+  });
+
   it('缺省是「批次」：原来的四张卡和队列都在，「按名称」那一档藏着', () => {
     const p = open();
     expect([p.shows(), p.modeBtn('batch').classes().includes('active'), p.modeBtn('batch').attributes('aria-pressed'), p.modeBtn('names').attributes('aria-pressed'), p.w.find('.q-head .q-note').text()].join(' | '))

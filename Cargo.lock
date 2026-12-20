@@ -447,6 +447,7 @@ dependencies = [
  "e3d-model",
  "futures",
  "glam 0.33.12",
+ "jsonwebtoken",
  "log",
  "parry3d",
  "plant-mbd",
@@ -579,7 +580,7 @@ dependencies = [
 [[package]]
 name = "aios_core"
 version = "0.2.2"
-source = "git+https://github.com/happyrust/old-aios-core.git?rev=f34be47fba4e662fea84510e4eb18cb2d76ad57f#f34be47fba4e662fea84510e4eb18cb2d76ad57f"
+source = "git+https://github.com/happyrust/old-aios-core.git?rev=f5886db927ac2e8c98e3ff1287cccfea4a9787d0#f5886db927ac2e8c98e3ff1287cccfea4a9787d0"
 dependencies = [
  "anyhow",
  "approx 0.5.1",

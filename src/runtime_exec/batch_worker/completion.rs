@@ -16,8 +16,12 @@ pub(super) enum TaskCompletion {
 }
 
 impl TaskCompletion {
-    pub(super) fn can_clear_handoff(self) -> bool {
+    pub(super) fn committed(self) -> bool {
         matches!(self, Self::Committed | Self::ModelStamped)
+    }
+
+    pub(super) fn can_clear_handoff(self) -> bool {
+        self.committed()
     }
 
     pub(super) fn can_read_verdict(self) -> bool {
@@ -160,6 +164,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn verification_requires_the_primary_commit_with_or_without_a_model_stamp() {
+        use TaskCompletion::*;
+        for result in [Committed, ModelStamped] {
+            assert!(result.committed());
+        }
+        for result in [MarkerOnly, LinkLost, Unconfirmed] {
+            assert!(!result.committed());
+        }
+    }
+
     #[tokio::test]
     async fn only_a_confirmed_stamp_counts_as_model_delivery() {
         for observed in [None, Some(8), Some(9), Some(10)] {
@@ -172,6 +187,7 @@ mod tests {
             }).await;
             if observed.is_some_and(|value| value >= 9) {
                 assert_eq!(outcome, TaskCompletion::ModelStamped);
+                assert!(outcome.committed() && outcome.can_clear_handoff());
                 assert_eq!(status, ManualUpdateStatus::Success);
                 assert!(warnings.is_empty());
             } else {

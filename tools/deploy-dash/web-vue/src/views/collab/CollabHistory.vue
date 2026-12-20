@@ -22,6 +22,8 @@ watch(() => { void collab.paint; return collab.s.history; }, h => {
 }, { flush: 'post' });
 
 const STATE_WORD: Record<string, { cls: string; text: string }> = {
+  settlement_pending: { cls: 'warn', text: '待结算' },
+  quarantined: { cls: 'bad', text: '已隔离' },
   dead: { cls: 'bad', text: '死信' },
   pending: { cls: 'warn', text: '待处理' },
   running: { cls: 'warn', text: '传输中' },
@@ -40,7 +42,10 @@ const x = computed(() => {
     from: it.location || it.from || '—',
     word: STATE_WORD[it.state] || { cls: 'off', text: String(it.state || '—') },
     err: it.last_error || '',
-    retry: it.state === 'dead' && !!it.id
+    why: it.state === 'quarantined' ? (it.last_status === 'source_regressed' ? '来源会话回退，需核对' : '成员身份已变化或无法确认') : '',
+    when: it.state === 'pending' && it.attempts > 0 && it.next_retry_at ? new Date(it.next_retry_at).toLocaleString('zh-CN') : '',
+    settling: it.state === 'settlement_pending',
+    retry: ['dead', 'settlement_pending'].includes(it.state) && !!it.id
   }));
   return {
     name: h.name as string,
@@ -114,7 +119,7 @@ const x = computed(() => {
         <table class="data-table">
           <thead><tr><th>时间</th><th>库</th><th>会话</th><th>来自</th><th>状态</th><th>原因</th><th></th></tr></thead>
           <tbody>
-            <tr v-for="it in x.inbox" :key="it.id"><td class="cell-mono">{{ it.clock }}</td><td>{{ it.db }}</td><td>{{ it.ses }}</td><td data-label="来自">{{ it.from }}</td><td><CollabPill :tone="it.word.cls" :text="it.word.text" /></td><td>{{ it.err }}</td><td><button v-if="it.retry" type="button" class="btn-sm" data-collab-act="history-retry" :data-inbox-id="it.id" :aria-disabled="x.retryDisabled || undefined">重试</button></td></tr>
+            <tr v-for="it in x.inbox" :key="it.id"><td class="cell-mono">{{ it.clock }}</td><td>{{ it.db }}</td><td>{{ it.ses }}</td><td data-label="来自">{{ it.from }}</td><td><CollabPill :tone="it.word.cls" :text="it.word.text" /></td><td>{{ it.why || it.err }}<div class="card-note" v-if="it.when">下次重试 {{ it.when }}</div></td><td><button v-if="it.retry" type="button" class="btn-sm" data-collab-act="history-retry" :data-inbox-id="it.id" :aria-disabled="x.retryDisabled || undefined">{{ it.settling ? '重新核对' : '重试' }}</button></td></tr>
           </tbody>
         </table>
       </div>

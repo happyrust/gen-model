@@ -13,7 +13,13 @@ use crate::model::db_adapter::{
     publication_transaction, render_records, render_root_auxiliary_sql,
 };
 use crate::model::memory_store::{ProjectionCommit, RootReceipt};
-use crate::room::model::MemoryRoomCalculator;
+use crate::room::model::{MemoryRoomCalculator, ElementRoomEdge, RoomInput, merge_root_edges};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 仅在一次从空库开始的初始化内保留最强边，避免跨切片的最后一次写入吞掉前面的摆放。
+#[derive(Default)]
+pub(crate) struct InitialRoomEdges(BTreeMap<RefnoEnum, Vec<ElementRoomEdge>>);
+
 
 /// 一根渲好的份：几何行 + 房间边（`;\n` 收尾，不含事务包装）与回执（只作校验与账，不落库）。
 pub(crate) struct RenderedRoot {
@@ -77,6 +83,16 @@ pub(crate) fn render_root(
     rooms: Option<&MemoryRoomCalculator>,
     cap: usize,
 ) -> Result<RenderedRoot, String> {
+    render_root_with_history(root, commit, rooms, cap, &mut InitialRoomEdges::default())
+}
+
+fn render_root_with_history(
+    root: RefNo,
+    commit: &ProjectionCommit,
+    rooms: Option<&MemoryRoomCalculator>,
+    cap: usize,
+    history: &mut InitialRoomEdges,
+) -> Result<RenderedRoot, String> {
     if !commit.removals.is_empty() {
         return Err(format!(
             "initialization commit of root {root} carries {} removal(s); a fresh dbnum has nothing to remove",
@@ -100,7 +116,7 @@ pub(crate) fn render_root(
     };
     drop(records_probe);
     // 房间关卡（ADR-073 D1 / D2）：算不出来 = 该根死信，同片其余根照常。
-    let (room_edges, room_sql) = match rooms {
+    let (edges, room_sql) = match rooms {
         Some(calculator) if !records.is_empty() => {
             let calculate_probe = crate::bench_probe::span("init.render.room_calculate");
             let edges = calculator.calculate_for_root(records).map_err(|error| {
@@ -108,9 +124,13 @@ pub(crate) fn render_root(
             })?;
             drop(calculate_probe);
             let _edges_probe = crate::bench_probe::span("init.render.room_edges");
-            (edges.len(), calculator.render_root_room_edges(records, &edges))
+            let touched: BTreeSet<_> = records.iter().map(RoomInput::element).collect();
+            let previous = touched.iter().filter_map(|id| history.0.get(id)).flatten().cloned();
+            let merged = merge_root_edges(edges.into_iter().chain(previous));
+            let sql = calculator.render_root_room_edges(records, &merged);
+            (merged, sql)
         }
-        _ => (0, String::new()),
+        _ => (Vec::new(), String::new()),
     };
     let aux = render_root_auxiliary_sql(
         root,
@@ -126,7 +146,7 @@ pub(crate) fn render_root(
         body,
         receipt: receipt.clone(),
         records: records.len(),
-        room_edges,
+        room_edges: edges.len(),
         ptset_rows: aux.ptset_rows,
         tree_boxes: spatial.tree_boxes,
         refreshed: spatial.refreshed,
@@ -134,6 +154,13 @@ pub(crate) fn render_root(
     let bytes = rendered.estimated_bytes();
     if bytes > cap {
         return Err(format!("root {root} renders to {bytes} bytes, over the {cap} byte transaction cap"));
+    }
+    // 未通过体量检查的根不能贡献给后续根。
+    for edge in &edges {
+        history.0.remove(&edge.member.refno);
+    }
+    for edge in edges {
+        history.0.entry(edge.member.refno).or_default().push(edge);
     }
     Ok(rendered)
 }
@@ -145,10 +172,20 @@ pub(crate) fn render_slice(
     rooms: Option<&MemoryRoomCalculator>,
     cap: usize,
 ) -> RenderedSlice {
+    render_slice_with_history(dbnum, commits, rooms, cap, &mut InitialRoomEdges::default())
+}
+
+pub(crate) fn render_slice_with_history(
+    dbnum: u32,
+    commits: &[(RefNo, ProjectionCommit)],
+    rooms: Option<&MemoryRoomCalculator>,
+    cap: usize,
+    history: &mut InitialRoomEdges,
+) -> RenderedSlice {
     let mut slice = RenderedSlice::default();
     let mut rendered = Vec::with_capacity(commits.len());
     for (root, commit) in commits {
-        match render_root(*root, commit, rooms, cap) {
+        match render_root_with_history(*root, commit, rooms, cap, history) {
             Ok(root) => rendered.push(root),
             Err(reason) => slice.dead_letters.push((*root, reason)),
         }
@@ -285,6 +322,46 @@ mod tests {
     async fn count(db: &Surreal<Any>, sql: &str) -> i64 {
         let rows: Vec<Count> = db.query(sql).await.unwrap().check().unwrap().take(0).unwrap();
         rows.first().map(|row| row.n).unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn initial_slices_preserve_shared_placements_in_both_orders() {
+        use crate::room::model::{RoomPanelMap, RoomPanels, box_mesh_for_test};
+        use glam::{Mat4, Vec3};
+        let panels = [RefnoEnum::from("7000_1"), RefnoEnum::from("7000_2")];
+        let mut map = RoomPanelMap::default();
+        let meshes = panels.iter().enumerate().map(|(i, &panel)| {
+            map.all_panels.insert(panel);
+            map.rooms.push(RoomPanels {
+                room: RefnoEnum::from(format!("7000_{}", i + 10).as_str()),
+                room_num: format!("R{}", i + 1),
+                panels: vec![panel],
+            });
+            let lo = 1000. * i as f32;
+            (panel, box_mesh_for_test(Vec3::new(lo, 0., 0.), Vec3::new(lo + 1000., 1000., 1000.)), Mat4::IDENTITY)
+        }).collect::<Vec<_>>();
+        let rooms = MemoryRoomCalculator::from_memory_panels(map, meshes).unwrap();
+        for reverse in [false, true] {
+            let db = database("shared_slices").await;
+            let mut history = InitialRoomEdges::default();
+            let mut writes = [(ROOT, 100.), (OTHER, 1200.)];
+            if reverse { writes.reverse(); }
+            for (root, x) in writes {
+                let mut projection = commit(root, 1);
+                let r = &mut projection.upserts[0];
+                r.source_refno = ROOT;
+                r.world_bounds = [[x, 100., 100.], [x + 10., 110., 110.]];
+                let slice = render_slice_with_history(7997, &[(root, projection)], Some(&rooms), default_transaction_cap(), &mut history);
+                assert!(slice.dead_letters.is_empty(), "{:?}", slice.dead_letters);
+                for transaction in slice.transactions {
+                    db.query(transaction.sql).await.unwrap().check().unwrap();
+                }
+            }
+            let mut result: Vec<String> = db.query("SELECT VALUE room_num FROM room_relate;")
+                .await.unwrap().check().unwrap().take(0).unwrap();
+            result.sort();
+            assert_eq!(result, ["R1", "R2"]);
+        }
     }
 
     /// ADR-077 D5 (a) / ADR-079：空库上发一根，行落了；库里**没有**逐根回执行（`gen_root` 退役），

@@ -4,12 +4,11 @@
 //! ① 管道分支容器——noun 属于 [`TUBE_UNIT_NOUNS`]（在房间树上它是一层分组，不是命中）；
 //! ② 负实体——[`is_negative_noun`]；③ 这间房自己的面板；④ 关系还在、成员记录已经读不出 noun 的。
 //! 这样数出来的数与 `rooms/{refno}/tree` 上那间房的 `count` 同一口径（样例工程 205 间逐间相等）。
-//! **取数**与「按房间过滤」共用同一条语句（[`panel_member_rows_sql`]：逐面板图遍历、滤掉已删构件），
-//! 只多带一列成员的 noun；一条语句最多带 [`PANELS_PER_STATEMENT`] 块面板，多条语句并发执行。
-//! 或关系里有解析不了的记录号 → `failed`。两种情况清单照给，每间房的 `member_count` 是 `null`，
+//! 先按面板走图取边，再按去重的构件号批量取类型与删除标记，避免每条边重复解引用。
+//! 超时、查询失败或记录号无效时返回 `failed`，仍给出清单，每间房的 `member_count` 是 `null`，
 //! 原因写在 `member_counts.reason`——原因是固定的话，不带库的报错原文（里面可能有地址），原文只进日志。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
@@ -19,18 +18,22 @@ use aios_core::{RefU64, RefnoEnum};
 use crate::room::model::RoomPanels;
 use crate::spatial::query::is_negative_noun;
 use crate::spatial::rooms::{
-    panel_member_rows_sql, parse_record_id, MemberCounts, MemberCountsExcluded, RoomsResponse,
+    count_member_metadata_sql, panel_count_edges_sql, parse_record_id, MemberCounts,
+    MemberCountsExcluded, RoomsResponse,
     MEMBER_COUNTS_FAILED, MEMBER_COUNTS_READY, MEMBER_COUNTS_UNKNOWN,
 };
 use crate::spatial::tree_view::TUBE_UNIT_NOUNS;
 
-/// 一条语句最多带多少块面板（样例工程 230 块面板 → 两条语句）。
-pub(crate) const PANELS_PER_STATEMENT: usize = 200;
+/// 大批量会让一条图遍历串行读取绝大部分构件。AMS 的 229 块面板拆成 20 批。
+pub(crate) const PANELS_PER_STATEMENT: usize = 12;
 
-/// 同时在途的语句数；结果仍按块的先后拼接。
+/// 按主键分批获取构件属性，避免一次将整个工程的记录号拼入语句。
+const MEMBERS_PER_STATEMENT: usize = 4096;
+
+/// 同时在途的语句数。单间房的成员按参考号去重，批次可乱序返回。
 const STATEMENTS_IN_FLIGHT: usize = 8;
 
-/// 读归属关系那一步的时间封顶；超过就答 `failed`，不让读清单的人一直等。欠账评估与取数并行、
+/// 读取归属关系（含等候同代统计）的时间封顶；超过就答 `failed`，不让读清单的人一直等。欠账评估与取数并行、
 /// 自带 2 秒封顶，不在这份预算里。
 pub(crate) const COUNT_BUDGET: Duration = Duration::from_secs(15);
 
@@ -49,6 +52,7 @@ pub(crate) struct MemberRow {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RoomMemberCounts {
     pub counts: Vec<u64>,
+    pub by_dbnum: Vec<Option<BTreeMap<u32, u64>>>,
     pub excluded: MemberCountsExcluded,
 }
 
@@ -75,6 +79,7 @@ pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> Ro
     let mut seen: Vec<HashSet<RefU64>> = vec![HashSet::new(); rooms.len()];
     let mut counted = RoomMemberCounts {
         counts: vec![0; rooms.len()],
+        by_dbnum: vec![Some(BTreeMap::new()); rooms.len()],
         excluded: MemberCountsExcluded::default(),
     };
     for row in rows {
@@ -102,6 +107,15 @@ pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> Ro
                     counted.excluded.negative += 1;
                 } else {
                     counted.counts[room_index] += 1;
+                    // 总数已去重。库号取自成员而非房间，任一成员无法路由就不公布这间房的分库数。
+                    let breakdown = &mut counted.by_dbnum[room_index];
+                    if let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum(row.member) {
+                        if let Some(by_dbnum) = breakdown {
+                            *by_dbnum.entry(dbnum).or_default() += 1;
+                        }
+                    } else {
+                        *breakdown = None;
+                    }
                 }
             } else {
                 counted.excluded.missing += 1;
@@ -111,13 +125,18 @@ pub(crate) fn count_room_members(rooms: &[RoomPanels], rows: &[MemberRow]) -> Ro
     counted
 }
 
-/// 库里读回来的一行（[`panel_member_rows_sql`] 带 noun 的形态）。
+#[derive(Debug, serde::Deserialize)]
+struct MemberMetadata {
+    member: String,
+    noun: Option<String>,
+    deleted: Option<bool>,
+}
+
+/// 图遍历只读两端的参考号。
 #[derive(Debug, serde::Deserialize)]
 struct RawMemberRow {
     panel: String,
     member: String,
-    #[serde(default)]
-    noun: Option<String>,
 }
 
 /// 记录号解析不了的行返回 `None`：不能悄悄丢（丢了那间房就少数），由调用方记数并让这次结果作废。
@@ -125,7 +144,7 @@ fn member_row(raw: RawMemberRow) -> Option<MemberRow> {
     Some(MemberRow {
         panel: parse_record_id(&raw.panel)?,
         member: parse_record_id(&raw.member)?,
-        noun: raw.noun,
+        noun: None,
     })
 }
 
@@ -135,7 +154,10 @@ struct FetchedRows {
     unreadable: usize,
 }
 
-async fn fetch_member_rows(rooms: &[RoomPanels]) -> anyhow::Result<FetchedRows> {
+async fn fetch_member_rows(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    rooms: &[RoomPanels],
+) -> anyhow::Result<FetchedRows> {
     let mut keys = rooms
         .iter()
         .flat_map(|room| room.panels.iter())
@@ -149,17 +171,19 @@ async fn fetch_member_rows(rooms: &[RoomPanels]) -> anyhow::Result<FetchedRows> 
     };
     // 每块持有自己的面板副本：借用 keys 的 future 会让 axum handler 撞上 rustc #100013（高阶生命周期）。
     let chunks: Vec<Vec<_>> = keys.chunks(PANELS_PER_STATEMENT).map(<[_]>::to_vec).collect();
-    let batches = futures::stream::iter(chunks.into_iter().map(|owned| async move {
-        let chunk = owned.as_slice();
-        let sql = panel_member_rows_sql(chunk, true);
-        let mut response = aios_core::SUL_DB.query(sql).await?.check()?;
-        let raw: Vec<RawMemberRow> = response.take(0)?;
-        anyhow::Ok(raw)
+    let client = db.clone();
+    let mut batches = futures::stream::iter(chunks.into_iter().map(move |owned| {
+        let db = client.clone();
+        async move {
+            let chunk = owned.as_slice();
+            let sql = panel_count_edges_sql(chunk);
+            let mut response = db.query(sql).await?.check()?;
+            let raw: Vec<RawMemberRow> = response.take(0)?;
+            anyhow::Ok(raw)
+        }
     }))
-    .buffered(STATEMENTS_IN_FLIGHT)
-    .try_collect::<Vec<_>>()
-    .await?;
-    for raw in batches {
+    .buffer_unordered(STATEMENTS_IN_FLIGHT);
+    while let Some(raw) = batches.try_next().await? {
         for row in raw {
             match member_row(row) {
                 Some(row) => fetched.rows.push(row),
@@ -167,6 +191,47 @@ async fn fetch_member_rows(rooms: &[RoomPanels]) -> anyhow::Result<FetchedRows> 
             }
         }
     }
+    if fetched.unreadable > 0 || fetched.rows.is_empty() {
+        return Ok(fetched);
+    }
+    let mut members = fetched.rows.iter().map(|row| row.member).collect::<Vec<_>>();
+    members.sort_unstable();
+    members.dedup();
+    let mut metadata = HashMap::with_capacity(members.len());
+    let chunks = members
+        .chunks(MEMBERS_PER_STATEMENT)
+        .map(<[_]>::to_vec)
+        .collect::<Vec<_>>();
+    let client = db.clone();
+    let mut batches = futures::stream::iter(chunks.into_iter().map(move |ids| {
+        let db = client.clone();
+        async move {
+            let sql = count_member_metadata_sql(&ids);
+            let mut response = db.query(sql).await?.check()?;
+            let batch: Vec<MemberMetadata> = response.take(0)?;
+            anyhow::Ok(batch)
+        }
+    }))
+    .buffer_unordered(STATEMENTS_IN_FLIGHT);
+    while let Some(batch) = batches.try_next().await? {
+        for item in batch {
+            let Some(id) = parse_record_id(&item.member) else {
+                fetched.unreadable += 1;
+                continue;
+            };
+            metadata.insert(id, item);
+        }
+    }
+    // 仅显式删除的行排除。找不到记录时保留归属边，按 missing 统计。
+    fetched.rows.retain_mut(|row| {
+        if let Some(item) = metadata.get(&row.member) {
+            if item.deleted == Some(true) {
+                return false;
+            }
+            row.noun.clone_from(&item.noun);
+        }
+        true
+    });
     Ok(fetched)
 }
 
@@ -189,23 +254,20 @@ pub(crate) fn apply_member_counts(
     owed_dbnums: Option<Vec<u32>>,
     elapsed_ms: u64,
 ) {
-    let (status, reason, counted) = match outcome {
+    let (status, reason, mut counted) = match outcome {
         CountOutcome::Ready(counted) => (MEMBER_COUNTS_READY, None, Some(counted)),
         CountOutcome::Unknown(reason) => (MEMBER_COUNTS_UNKNOWN, Some(reason), None),
         CountOutcome::Failed(reason) => (MEMBER_COUNTS_FAILED, Some(reason), None),
     };
-    let count_of: HashMap<String, u64> = counted
-        .as_ref()
-        .map(|counted| {
-            rooms
-                .iter()
-                .zip(&counted.counts)
-                .map(|(room, count)| (room.room.refno().to_string(), *count))
-                .collect()
-        })
-        .unwrap_or_default();
+    let indexes: HashMap<_, _> = rooms
+        .iter()
+        .enumerate()
+        .map(|(index, room)| (room.room.refno().to_string(), index))
+        .collect();
     for item in &mut response.rooms {
-        item.member_count = Some(count_of.get(&item.refno).copied());
+        let index = indexes.get(&item.refno).copied();
+        item.member_count = Some(index.and_then(|i| counted.as_ref()?.counts.get(i).copied()));
+        item.member_counts_by_dbnum = index.and_then(|i| counted.as_mut()?.by_dbnum.get_mut(i)?.take());
     }
     response.member_counts = Some(MemberCounts {
         status,
@@ -229,6 +291,10 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
         if crate::options::data_face().is_read_through() {
             return CountOutcome::Unknown(REASON_READ_THROUGH.to_string());
         }
+        // 房间树与浏览器可能同时打开。排队者重新核对版本并复用成功结果，
+        // 一次冷读最多占用 STATEMENTS_IN_FLIGHT 个数据库请求。
+        static COUNT_PERMIT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let _permit = COUNT_PERMIT.acquire().await.expect("计数信号量常驻");
         // 版本号必须在取数之前读：取数期间落库的写入会推进它，记下的键因此只会偏旧、不会把旧数据记在新键下。
         let stamp = match crate::spatial::member_epoch::read_room_member_epoch_stamp().await {
             Ok(stamp) => Some(stamp),
@@ -241,16 +307,20 @@ pub async fn attach_member_counts(response: &mut RoomsResponse, rooms: &[RoomPan
         if let Some(hit) = cached_counts(&counts_slot(), key.as_ref()) {
             return CountOutcome::Ready(hit);
         }
-        let outcome = count_outcome(
-            tokio::time::timeout(COUNT_BUDGET, fetch_member_rows(rooms)).await,
-            rooms,
-        );
+        let outcome = count_outcome(fetch_member_rows(&aios_core::SUL_DB, rooms).await, rooms);
         if let Some(entry) = cache_entry(key, &outcome) {
             *counts_slot() = Some(entry);
         }
         outcome
     };
-    let (owed, outcome) = tokio::join!(owed, count);
+    let (owed, outcome) = tokio::join!(owed, tokio::time::timeout(COUNT_BUDGET, count));
+    let outcome = outcome.unwrap_or_else(|_| {
+        log::warn!("数房间构件数：读归属关系超过 {} 秒", COUNT_BUDGET.as_secs());
+        CountOutcome::Failed(format!(
+            "读归属关系超过 {} 秒，这次没数出构件数",
+            COUNT_BUDGET.as_secs()
+        ))
+    });
     let owed_dbnums = owed
         .map(|mut dbnums| {
             dbnums.sort_unstable();
@@ -309,40 +379,25 @@ pub(crate) fn cache_entry(
     }
 }
 
-fn count_outcome(
-    fetched: Result<anyhow::Result<FetchedRows>, tokio::time::error::Elapsed>,
-    rooms: &[RoomPanels],
-) -> CountOutcome {
-    {
-        match fetched {
-            Ok(Ok(fetched)) if fetched.unreadable == 0 => {
-                CountOutcome::Ready(count_room_members(rooms, &fetched.rows))
-            }
-            Ok(Ok(fetched)) => {
-                log::warn!(
-                    "数房间构件数：归属关系里有 {} 条记录号解析不了（共读回 {} 条），这次不给构件数",
-                    fetched.unreadable,
-                    fetched.rows.len() + fetched.unreadable
-                );
-                CountOutcome::Failed(format!(
-                    "归属关系里有 {} 条记录号解析不了，这次不给构件数",
-                    fetched.unreadable
-                ))
-            }
-            Ok(Err(error)) => {
-                log::warn!("数房间构件数：读归属关系失败，这次不给构件数: {error:#}");
-                CountOutcome::Failed(REASON_QUERY_FAILED.to_string())
-            }
-            Err(_) => {
-                log::warn!(
-                    "数房间构件数：读归属关系超过 {} 秒，这次不给构件数",
-                    COUNT_BUDGET.as_secs()
-                );
-                CountOutcome::Failed(format!(
-                    "读归属关系超过 {} 秒，这次没数出构件数",
-                    COUNT_BUDGET.as_secs()
-                ))
-            }
+fn count_outcome(fetched: anyhow::Result<FetchedRows>, rooms: &[RoomPanels]) -> CountOutcome {
+    match fetched {
+        Ok(fetched) if fetched.unreadable == 0 => {
+            CountOutcome::Ready(count_room_members(rooms, &fetched.rows))
+        }
+        Ok(fetched) => {
+            log::warn!(
+                "数房间构件数：归属关系里有 {} 条记录号解析不了（共读回 {} 条），这次不给构件数",
+                fetched.unreadable,
+                fetched.rows.len() + fetched.unreadable
+            );
+            CountOutcome::Failed(format!(
+                "归属关系里有 {} 条记录号解析不了，这次不给构件数",
+                fetched.unreadable
+            ))
+        }
+        Err(error) => {
+            log::warn!("数房间构件数：读归属关系失败，这次不给构件数: {error:#}");
+            CountOutcome::Failed(REASON_QUERY_FAILED.to_string())
         }
     }
 }
@@ -396,6 +451,36 @@ mod tests {
         );
         assert_eq!(counted.counts, vec![2, 0, 0]);
         assert_eq!(counted.excluded, nothing_excluded());
+    }
+
+    #[test]
+    fn breakdown_routes_unique_members_and_never_publishes_a_partial_map() {
+        let member = |panel, word, noun| MemberRow {
+            member: RefU64::from_two_nums(word, 1),
+            ..row(panel, 1, Some(noun))
+        };
+        let counted = count_room_members(&rooms(), &[
+            member(10, 16_191, "VALV"),
+            member(11, 16_191, "VALV"),
+            member(11, 24_383, "ELBO"),
+            member(11, 24_572, "EQUI"),
+            member(11, 32_575, TUBE_UNIT_NOUNS[0]),
+            member(20, 16_191, "VALV"),
+            member(20, 0, "EQUI"),
+        ]);
+        assert_eq!(counted.counts, vec![3, 2, 0]);
+        assert_eq!(counted.by_dbnum, vec![
+            Some(BTreeMap::from([(7999, 2), (8188, 1)])),
+            None,
+            Some(BTreeMap::new()),
+        ]);
+        let mut response = listed(&rooms());
+        apply_member_counts(&mut response, &rooms(), CountOutcome::Ready(counted), None, 0);
+        let json = serde_json::to_value(&response).unwrap();
+        let rows = &json["rooms"];
+        assert!(rows[0].get("member_counts_by_dbnum").is_none());
+        assert_eq!(rows[1]["member_counts_by_dbnum"], serde_json::json!({"7999": 2, "8188": 1}));
+        assert_eq!(rows[2]["member_counts_by_dbnum"], serde_json::json!({}));
     }
 
     #[test]
@@ -563,34 +648,51 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn batches_cover_the_tail_deduplicate_and_skip_soft_deletes() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("room_count_batches").await.unwrap();
+        let pe = |n| RefnoEnum::from(refno(n)).to_pe_key();
+        let panels = (100..100 + (PANELS_PER_STATEMENT * STATEMENTS_IN_FLIGHT) as u32 + 1)
+            .collect::<Vec<_>>();
+        let last = *panels.last().unwrap();
+        let rooms = vec![room(1, "A101", &panels), room(2, "B201", &[last])];
+        db.query(format!(
+            "CREATE {part} SET noun='PIPE'; CREATE {tail} SET noun='EQUI', deleted=false;
+             CREATE {deleted} SET noun='PIPE', deleted=true; CREATE {bran} SET noun='BRAN';
+             RELATE {first}->room_relate->{part}; RELATE {end}->room_relate->{part};
+             RELATE {end}->room_relate->{tail}; RELATE {end}->room_relate->{deleted};
+             RELATE {first}->room_relate->{bran};",
+            part = pe(10), tail = pe(11), deleted = pe(12), bran = pe(13),
+            first = pe(panels[0]), end = pe(last)
+        )).await.unwrap().check().unwrap();
+        let fetched = fetch_member_rows(&db, &rooms).await.unwrap();
+        assert_eq!(fetched.unreadable, 0);
+        assert_eq!(fetched.rows.len(), 4);
+        let counted = count_room_members(&rooms, &fetched.rows);
+        assert_eq!(counted.counts, [2, 2]);
+        assert_eq!(counted.excluded.tube_units, 1);
+    }
+
+    #[test]
+    fn failures_never_publish_partial_counts() {
+        let partial = FetchedRows { rows: vec![row(10, 101, Some("PIPE"))], unreadable: 1 };
+        for result in [Ok(partial), Err(anyhow::anyhow!("fixture"))] {
+            let outcome = count_outcome(result, &rooms());
+            assert!(matches!(outcome, CountOutcome::Failed(_)));
+            assert!(cache_entry(key("sample", 1), &outcome).is_none());
+        }
+    }
+
     #[test]
     fn raw_rows_parse_record_ids_and_refuse_what_they_cannot_read() {
-        let parsed = member_row(RawMemberRow {
-            panel: "⟨4000000013_10⟩".into(),
-            member: "4000000013_100".into(),
-            noun: Some("PIPE".into()),
+        let edge = |a: &str, b: &str| member_row(RawMemberRow {
+            panel: a.into(),
+            member: b.into(),
         });
-        assert_eq!(parsed, Some(row(10, 100, Some("PIPE"))));
-        let nounless: RawMemberRow =
-            serde_json::from_str(r#"{"panel":"4000000013_10","member":"4000000013_100"}"#)
-                .expect("noun 缺着也能读");
-        assert_eq!(member_row(nounless), Some(row(10, 100, None)));
-        let null_noun: RawMemberRow = serde_json::from_str(
-            r#"{"panel":"4000000013_10","member":"4000000013_100","noun":null}"#,
-        )
-        .expect("noun 为 null 也能读");
-        assert_eq!(member_row(null_noun), Some(row(10, 100, None)));
-        for (panel, member) in [("4000000013_10", "not-a-refno"), ("", "4000000013_100")] {
-            assert_eq!(
-                member_row(RawMemberRow {
-                    panel: panel.into(),
-                    member: member.into(),
-                    noun: Some("PIPE".into()),
-                }),
-                None,
-                "解析不了的记录号不许变成一条能数的边: {panel} / {member}"
-            );
-        }
+        assert_eq!(edge("⟨4000000013_10⟩", "4000000013_100"), Some(row(10, 100, None)));
+        assert!(edge("4000000013_10", "not-a-refno").is_none());
+        assert!(edge("", "4000000013_100").is_none());
     }
 
     struct NoAttrs;
@@ -629,6 +731,7 @@ mod tests {
         );
         let counted = RoomMemberCounts {
             counts: vec![7, 3, 0],
+            by_dbnum: vec![Some(BTreeMap::from([(7997, 7)])), Some(BTreeMap::from([(8000, 3)])), Some(BTreeMap::new())],
             excluded: MemberCountsExcluded { tube_units: 4,..nothing_excluded() },
         };
         apply_member_counts(
@@ -646,6 +749,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             [("A101", Some(Some(3))), ("B202", Some(Some(7))), ("C303", Some(Some(0))),],
             "没有面板的房间是确定的 0"
+        );
+        assert_eq!(
+            response.rooms[0].member_counts_by_dbnum,
+            Some(BTreeMap::from([(8000, 3)]))
         );
         assert_eq!(
             response.member_counts,
@@ -691,7 +798,7 @@ mod tests {
         apply_member_counts(
             &mut response,
             counted_rooms,
-            CountOutcome::Ready(RoomMemberCounts { counts: vec![9], excluded: nothing_excluded(), }),
+            CountOutcome::Ready(RoomMemberCounts { counts: vec![9], ..Default::default() }),
             Some(Vec::new()),
             1,
         );
@@ -725,8 +832,12 @@ mod tests {
             ("TUBE_UNIT_NOUNS", "管道分支容器按房间树的那份名单判"),
             ("is_negative_noun(", "负实体按空间查询的那份判据判"),
             (
-                "panel_member_rows_sql(chunk, true)",
-                "取数语句与按房间过滤共用一份（滤掉已删构件、走图遍历都钉在那边）",
+                "panel_count_edges_sql(chunk)",
+                "面板图遍历在 rooms 中统一构造",
+            ),
+            (
+                "count_member_metadata_sql(&ids)",
+                "按不同构件的主键取类型和软删除状态",
             ),
             (
                 "keys.chunks(PANELS_PER_STATEMENT)",
@@ -761,12 +872,13 @@ mod tests {
             assert!(!code.contains(banned), "只读：数构件数不拿 `{banned}`");
         }
         assert_eq!(code.matches(".lock()").count(), 1, "只有缓存槽那一把");
-        assert_eq!(PANELS_PER_STATEMENT, 200);
+        assert!(229_usize.div_ceil(PANELS_PER_STATEMENT) >= STATEMENTS_IN_FLIGHT);
+        assert!(code.contains(".buffer_unordered(STATEMENTS_IN_FLIGHT)"));
         assert_eq!(COUNT_BUDGET, Duration::from_secs(15));
     }
 
     fn ready(n: u64) -> CountOutcome {
-        CountOutcome::Ready(RoomMemberCounts { counts: vec![n], excluded: nothing_excluded() })
+        CountOutcome::Ready(RoomMemberCounts { counts: vec![n], ..Default::default() })
     }
 
     fn key(version: &str, epoch: u64) -> Option<CountsCacheKey> {

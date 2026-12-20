@@ -56,6 +56,15 @@ enum Command {
         #[arg(long)]
         source: PathBuf,
     },
+    /// 逐会话核实只读登录仅更新既有 DBMDAT，禁止用后续业务版本冒充原版。
+    LoginOnly {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        from: u32,
+        #[arg(long)]
+        to: u32,
+    },
     ReplayInit {
         /// 夹具目录（manifest.json + zip）
         #[arg(long)]
@@ -108,6 +117,11 @@ fn main() -> anyhow::Result<()> {
         Command::Inspect { source } => {
             let report = pipeline::inspect(&source)?;
             println!("{}", serde_json::to_string(&report)?);
+        }
+        Command::LoginOnly { source, from, to } => {
+            anyhow::ensure!(from > 0 && from < to, "会话范围无效");
+            let ok = aios_database::increment_verification::login_only(&source, from, to)?;
+            println!("{}", serde_json::json!({"from": from, "to": to, "login_only": ok}));
         }
         Command::ReplayInit {
             fixture,

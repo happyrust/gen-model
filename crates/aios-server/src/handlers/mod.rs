@@ -2,6 +2,7 @@
 
 mod dbnums;
 mod element;
+mod envelope;
 mod health;
 mod health_gate;
 mod history;
@@ -9,10 +10,12 @@ mod model_gen;
 mod rooms;
 mod rule_check;
 mod spatial;
+mod support;
 mod update_tasks;
 
 pub(crate) use dbnums::*;
 pub(crate) use element::*;
+pub(crate) use envelope::spatial_envelope;
 pub(crate) use health::*;
 pub(crate) use health_gate::*;
 pub(crate) use history::*;
@@ -20,12 +23,15 @@ pub(crate) use model_gen::*;
 pub(crate) use rooms::*;
 pub(crate) use rule_check::*;
 pub(crate) use spatial::*;
+pub(crate) use support::*;
 pub(crate) use update_tasks::*;
 
 #[cfg(test)]
 pub(crate) fn handlers_source() -> &'static str {
     concat!(
         include_str!("element.rs"),
+        "\n",
+        include_str!("envelope.rs"),
         "\n",
         include_str!("health_gate.rs"),
         "\n",
@@ -34,6 +40,8 @@ pub(crate) fn handlers_source() -> &'static str {
         include_str!("health.rs"),
         "\n",
         include_str!("spatial.rs"),
+        "\n",
+        include_str!("support.rs"),
         "\n",
         include_str!("rule_check.rs"),
         "\n",

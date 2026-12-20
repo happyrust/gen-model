@@ -55,6 +55,29 @@ fn report_schema_error(message: &str) {
     eprintln!("{message}");
 }
 
+/// The schema pack is immutable for the process lifetime. Use the same
+/// metadata for storage aliases and query headings. Never cache I/O errors.
+fn shared_metadata(
+    path: &Path,
+    attlib: &e3d_attlib::AttlibData,
+) -> anyhow::Result<Arc<e3d_io::attlib_metadata::AttributeMetadataCatalog>> {
+    use e3d_io::attlib_metadata::AttributeMetadataCatalog;
+    type Cache = BTreeMap<PathBuf, Arc<AttributeMetadataCatalog>>;
+    static CACHE: std::sync::OnceLock<Mutex<Cache>> = std::sync::OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(catalog) = cache.get(path) {
+        return Ok(catalog.clone());
+    }
+    let catalog = Arc::new(
+        AttributeMetadataCatalog::parse_file(path, attlib).map_err(anyhow::Error::msg)?,
+    );
+    cache.insert(path.to_owned(), catalog.clone());
+    Ok(catalog)
+}
+
 /// 按文件路径缓存的逻辑 noun 目录，见 [`DirectSchema::noun_catalog`]。
 /// 解析失败也记一格 `None`：同一对文件再问一次不会再解析一遍、也不会再刷一次日志。
 /// 一遍 attlib.dat，读不出来只影响抬头，目录照用、别名照起、抬头退回短名。
@@ -76,11 +99,7 @@ fn shared_noun_catalog(
             let started = Instant::now();
             match e3d_io::noun_catalog::NounCatalog::read(layout, fields) {
                 Ok(mut catalog) => {
-                    let metadata = e3d_io::attlib_metadata::AttributeMetadataCatalog::parse_file(
-                        attlib_path,
-                        attlib,
-                    )
-                    .unwrap_or_else(|error| {
+                    let metadata = shared_metadata(attlib_path, attlib).unwrap_or_else(|error| {
                         report_schema_error(&format!(
                             "[E3D schema] attlib 元数据读不出来（共用存储号的别名抬头退回短名）: \
                              attlib={}；原因: {error}",
@@ -599,6 +618,12 @@ impl DirectSchema {
     /// accidentally combine definitions decoded with a different schema.
     pub fn attlib(&self) -> &e3d_attlib::AttlibData {
         &self.attlib
+    }
+
+    pub(crate) fn attribute_metadata(
+        &self,
+    ) -> anyhow::Result<Arc<e3d_io::attlib_metadata::AttributeMetadataCatalog>> {
+        shared_metadata(&self.template_dir.join("attlib.dat"), &self.attlib)
     }
 
     pub(crate) fn shared_attlib(&self) -> Arc<e3d_attlib::AttlibData> {

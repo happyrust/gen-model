@@ -111,8 +111,11 @@ const dom: CollabDom = {
     if (v.removeRotate !== undefined && box) box.checked = v.removeRotate;
   }
 };
-onMounted(() => collab.bindCollabDom(dom));
-onBeforeUnmount(() => collab.bindCollabDom(null));
+function visible(): void {
+  if (!document.hidden && ui.curView === 'collab' && collab.s.stage === 'status') void collab.refreshStatus();
+}
+onMounted(() => { collab.bindCollabDom(dom); document.addEventListener('visibilitychange', visible); });
+onBeforeUnmount(() => { document.removeEventListener('visibilitychange', visible); collab.bindCollabDom(null); });
 </script>
 
 <template>

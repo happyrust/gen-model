@@ -19,6 +19,8 @@ use crate::server::Shared;
 use crate::timefmt;
 use crate::{AGENT_VERSION, proto};
 
+mod management;
+
 const SCHEMA: u32 = 1;
 const DEFAULT_PORT: u16 = 1883;
 const DEFAULT_BIND: &str = "0.0.0.0";
@@ -182,6 +184,12 @@ struct FileState {
     port: u16,
     accounts: Vec<proto::BrokerAccount>,
     #[serde(default)]
+    owners: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    revision: u64,
+    #[serde(default)]
+    last_change: Option<management::Receipt>,
+    #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
     started_at: Option<String>,
@@ -200,6 +208,7 @@ impl Default for FileState {
             bind: DEFAULT_BIND.into(),
             port: DEFAULT_PORT,
             accounts: Vec::new(),
+            owners: Default::default(), revision: 0, last_change: None,
             pid: None,
             started_at: None,
             started_ticks: 0,
@@ -564,6 +573,9 @@ fn spawn_mosquitto(exe: &Path, conf: &Path, err_file: File) -> Result<u32, Strin
     #[cfg(not(windows))]
     let child = run(0)?;
     let pid = child.id();
+    #[cfg(unix)]
+    std::thread::spawn(move || { let mut child = child; let _ = child.wait(); });
+    #[cfg(not(unix))]
     drop(child);
     Ok(pid)
 }
@@ -752,7 +764,9 @@ fn reload(root: &Path, state: &mut FileState) -> Result<bool, String> {
     }
     let dying = state.pid;
     let port = state.port;
-    stop_process(state);
+    if !stop_process(state) {
+        return Err("未确认原中继已退出".into());
+    }
     wait_until_free(port, dying);
     start_process(root, state)?;
     Ok(true)
@@ -788,13 +802,17 @@ pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Respon
             None => stop_resp(sh, req, &root).await,
         },
         ("GET", ["v1", "broker", "accounts"]) => accounts_resp(&root).await,
+        ("POST", ["v1", "broker", "management"]) => match check_not_busy(sh, &root) {
+            Some(r) => r,
+            None => management::handle(sh, req, &root).await,
+        },
         ("PUT", ["v1", "broker", "accounts"]) => match check_not_busy(sh, &root) {
             Some(r) => r,
-            None => put_resp(sh, req, &root).await,
+            None => management::required(),
         },
         ("DELETE", ["v1", "broker", "accounts"]) => match check_not_busy(sh, &root) {
             Some(r) => r,
-            None => delete_resp(sh, req, &root).await,
+            None => management::required(),
         },
         _ => match method_allow(&segs) {
             Some(allow) => err(405, proto::error_code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
@@ -807,7 +825,7 @@ pub(crate) async fn handle(sh: &std::sync::Arc<Shared>, req: &Request) -> Respon
 pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         ["v1", "broker", "status"] => "GET",
-        ["v1", "broker", "start"] | ["v1", "broker", "stop"] => "POST",
+        ["v1", "broker", "management"] | ["v1", "broker", "start"] | ["v1", "broker", "stop"] => "POST",
         ["v1", "broker", "accounts"] => "GET, PUT, DELETE",
         _ => return None,
     })
@@ -825,7 +843,9 @@ async fn status_resp(root: &PathBuf, req: &Request) -> Response {
     let st = tokio::task::spawn_blocking(move || {
         let _g = lock();
         let state = load_for_status(&root);
-        status_of(&root, &state, probe)
+        let mut value = serde_json::json!(status_of(&root, &state, probe));
+        value["write_guard"] = management::guard(&root, &state);
+        value
     })
     .await;
     match st {
@@ -877,6 +897,10 @@ async fn start_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> 
 
 fn do_start(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<proto::BrokerStatus, Fail> {
     let _g = lock();
+    do_start_locked(root, port, bind)
+}
+
+fn do_start_locked(root: &Path, port: Option<u16>, bind: Option<String>) -> Result<proto::BrokerStatus, Fail> {
     if is_quiesced(root) {
         return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
     }
@@ -967,169 +991,20 @@ fn do_stop(root: &Path) -> Result<proto::BrokerStatus, Fail> {
     let mut state = load_for_mutate(root)?;
     stop_process(&mut state);
     state.desired = "stopped".into();
+    state.revision = state.revision.saturating_add(1);
     state.last_error = None;
     save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
     Ok(status_of(root, &state, None))
 }
 
-async fn put_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
-    let body: proto::PutBrokerAccountRequest = match serde_json::from_slice(&req.body) {
-        Ok(b) => b,
-        Err(_) => {
-            sh.audit(req, "broker.account", serde_json::json!({ "group_id": serde_json::Value::Null, "created": false }), None, None, "bad_request");
-            return err(400, proto::error_code::BAD_REQUEST, "请求体认不出来");
-        }
-    };
-    let group_id = body.group_id;
-    let password = body.password;
-    if let Err(f) = check_group_id(&group_id) {
-        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, f.code);
-        return err(f.status, f.code, f.message);
-    }
-    if password.chars().count() < 16 {
-        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, "bad_request");
-        return err(400, proto::error_code::BAD_REQUEST, "口令至少 16 个字符");
-    }
-    if password.chars().any(|c| c.is_control()) {
-        sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, "bad_request");
-        return err(400, proto::error_code::BAD_REQUEST, "口令不能含控制字符");
-    }
-    let root = root.to_path_buf();
-    let gid = group_id.clone();
-    let pw = password;
-    let done = tokio::task::spawn_blocking(move || do_put(&root, &gid, &pw)).await;
-    match done {
-        Ok(Ok(out)) => {
-            sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": out.created }), None, None, "ok");
-            json_ok(&serde_json::json!({
-                "schema": SCHEMA,
-                "agent_version": AGENT_VERSION,
-                "username": out.username,
-                "created": out.created,
-                "reloaded": out.reloaded,
-            }))
-        }
-        Ok(Err(f)) => {
-            sh.audit(req, "broker.account", serde_json::json!({ "group_id": group_id, "created": false }), None, None, f.code);
-            err(f.status, f.code, f.message)
-        }
-        Err(e) => err(500, proto::error_code::INTERNAL, format!("保存 broker 账号异常：{e}")),
-    }
+#[cfg(test)]
+fn do_put(root: &Path, group_id: &str, password: &str) -> Result<(), Fail> {
+    management::test_change(root, group_id, Some(password))
 }
 
-#[derive(Debug)]
-struct PutOut {
-    username: String,
-    created: bool,
-    reloaded: bool,
-}
-
-fn do_put(root: &Path, group_id: &str, password: &str) -> Result<PutOut, Fail> {
-    let _g = lock();
-    if is_quiesced(root) {
-        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
-    }
-    require_installed(root)?;
-    let mut state = load_for_mutate(root)?;
-    let username = username_for(group_id);
-    let existing = state.accounts.iter().position(|a| same_group(&a.group_id, group_id));
-    let created = existing.is_none();
-    let old_username = existing.map(|i| state.accounts[i].username.clone());
-    write_passwd(root, &username, password).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, scrub(e, password)))?;
-    if let Some(old) = old_username.as_deref()
-        && old != username
-    {
-        let _ = delete_passwd_user(root, old);
-    }
-    let now = timefmt::now_iso();
-    match existing {
-        Some(i) => {
-            let created_at = state.accounts[i].created_at.clone();
-            state.accounts[i] = proto::BrokerAccount { username: username.clone(), group_id: group_id.to_string(), created_at };
-        }
-        None => state.accounts.push(proto::BrokerAccount { username: username.clone(), group_id: group_id.to_string(), created_at: now }),
-    }
-    let acl = render_acl(&state.accounts);
-    atomic_write(&acl_path(root), acl.as_bytes()).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    let reloaded = match reload(root, &mut state) {
-        Ok(v) => v,
-        Err(e) => {
-            state.last_error = Some(scrub(e.clone(), password));
-            let _ = save(root, &state);
-            return Err(Fail::new(500, proto::error_code::INTERNAL, format!("账号已写入，但 broker 重启失败：{}", scrub(e, password))));
-        }
-    };
-    save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    Ok(PutOut { username, created, reloaded })
-}
-
-async fn delete_resp(sh: &std::sync::Arc<Shared>, req: &Request, root: &Path) -> Response {
-    let body: proto::DeleteBrokerAccountRequest = match serde_json::from_slice(&req.body) {
-        Ok(b) => b,
-        Err(e) => {
-            sh.audit(req, "broker.account_delete", serde_json::json!({}), None, None, "bad_request");
-            return err(400, proto::error_code::BAD_REQUEST, format!("请求体认不出来：{e}"));
-        }
-    };
-    if let Err(f) = check_group_id(&body.group_id) {
-        sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id }), None, None, f.code);
-        return err(f.status, f.code, f.message);
-    }
-    let root = root.to_path_buf();
-    let gid = body.group_id.clone();
-    let done = tokio::task::spawn_blocking(move || do_delete(&root, &gid)).await;
-    match done {
-        Ok(Ok(out)) => {
-            sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id, "removed": out.removed }), None, None, "ok");
-            json_ok(&serde_json::json!({ "removed": out.removed, "reloaded": out.reloaded }))
-        }
-        Ok(Err(f)) => {
-            sh.audit(req, "broker.account_delete", serde_json::json!({ "group_id": body.group_id }), None, None, f.code);
-            err(f.status, f.code, f.message)
-        }
-        Err(e) => err(500, proto::error_code::INTERNAL, format!("删除 broker 账号异常：{e}")),
-    }
-}
-
-struct DelOut {
-    removed: bool,
-    reloaded: bool,
-}
-
-fn do_delete(root: &Path, group_id: &str) -> Result<DelOut, Fail> {
-    let _g = lock();
-    if is_quiesced(root) {
-        return Err(Fail::new(409, proto::error_code::BUSY, "正在升级换文件，暂时不能操作 broker"));
-    }
-    let mut state = load_for_mutate(root)?;
-    let Some(i) = state.accounts.iter().position(|a| same_group(&a.group_id, group_id)) else {
-        return Ok(DelOut { removed: false, reloaded: false });
-    };
-    let username = state.accounts[i].username.clone();
-    state.accounts.remove(i);
-    if passwd_exe(root).is_file() {
-        delete_passwd_user(root, &username).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    }
-    atomic_write(&acl_path(root), render_acl(&state.accounts).as_bytes()).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    let reloaded = if state.accounts.is_empty() {
-        let stopped = process_is_ours(&state);
-        if stopped {
-            stop_process(&mut state);
-            state.last_error = Some("没有账号，broker 已停".into());
-        }
-        stopped
-    } else {
-        match reload(root, &mut state) {
-            Ok(v) => v,
-            Err(e) => {
-                state.last_error = Some(e.clone());
-                let _ = save(root, &state);
-                return Err(Fail::new(500, proto::error_code::INTERNAL, format!("账号已删除，但 broker 重启失败：{e}")));
-            }
-        }
-    };
-    save(root, &state).map_err(|e| Fail::new(500, proto::error_code::INTERNAL, e))?;
-    Ok(DelOut { removed: true, reloaded })
+#[cfg(test)]
+fn do_delete(root: &Path, group_id: &str) -> Result<(), Fail> {
+    management::test_change(root, group_id, None)
 }
 
 fn err(status: u16, code: &str, message: impl Into<String>) -> Response {
@@ -1298,6 +1173,27 @@ mod win {
         pub name: String,
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn query(pid: u32) -> Option<ProcInfo> {
+        if pid == 0 { return None; }
+        let out = std::process::Command::new("/bin/ps")
+            .env("LC_ALL", "C").env("TZ", "UTC")
+            .args(["-p", &pid.to_string(), "-o", "state=,lstart=,comm="])
+            .stdin(std::process::Stdio::null()).output().ok()?;
+        let mut fields = std::str::from_utf8(&out.stdout).ok()?.split_whitespace();
+        if fields.next()?.starts_with(['Z', 'X']) { return None; }
+        let _weekday = fields.next()?;
+        let month = fields.next()?;
+        let month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split_whitespace().position(|m| m == month)? as u32 + 1;
+        let day = fields.next()?.parse().ok()?;
+        let secs = fields.next()?.split(':').try_fold(0_i64, |n, x| Some(n * 60 + x.parse::<i64>().ok()?))?;
+        let year = fields.next()?.parse().ok()?;
+        let ticks = u64::try_from(crate::timefmt::days_from_civil(year,month,day) * 86400 + secs).ok()?;
+        let name = fields.last()?.rsplit('/').next()?.to_owned();
+        Some(ProcInfo {ticks, name})
+    }
+
+    #[cfg(not(target_os = "macos"))]
     pub fn query(pid: u32) -> Option<ProcInfo> {
         if pid == 0 {
             return None;
@@ -1325,7 +1221,7 @@ mod win {
     pub fn kill(pid: u32) -> bool {
         let Some(info) = query(pid) else { return false };
         let base = info.name.strip_suffix(" (deleted)").unwrap_or(info.name.as_str());
-        if !base.eq_ignore_ascii_case("mosquitto") {
+        if !super::is_mosquitto_name(base) {
             return false;
         }
         let ok = std::process::Command::new("kill")
@@ -1494,6 +1390,7 @@ mod tests {
         seed_dummy_mosquitto(&root);
         let state = FileState {
             schema: SCHEMA,
+            owners: Default::default(), revision: 0, last_change: None,
             port: 1883,
             bind: DEFAULT_BIND.into(),
             desired: "running".into(),

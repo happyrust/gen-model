@@ -66,14 +66,15 @@ function nodeDetail(entry: Loose): { title: string; text: string; acts: Act[] | 
   const dead = collabDeadItems(entry.snap);
   const deadN = collabDeadCount(entry);
   const dbs = (m.location_dbs || []).join(' ') || '只收不发';
-  const text = [dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · ');
+  const last = props.entries.length <= 1;
+  const text = [last ? '仅剩一名成员，退出请在组定义中选择「解散组」' : '', dbs, relay.text, '发布 ' + pub.text, '订阅 ' + sub.text, '滞后 ' + collabLagText(entry.snap && entry.snap.peers, entry.expected), deadN ? ('死信 ' + deadN) : '', m.advertise_base ? ('下载地址 ' + m.advertise_base) : ''].filter(Boolean).join(' · ');
   if (!entry.site) return { title: m.location, text: '未找到站点，请检查服务器连接，返回工程列表刷新。', acts: null };
   const acts: Act[] = [
     { act: 'push-loc', label: '让 ' + m.location + ' 推送', kind: 'btn-sm', loc: m.location },
     { act: 'retry-member-dead', label: '重试死信', kind: 'primary btn-sm', member: entry.key, off: !dead.length },
     { act: 'doctor', label: '重新预检', kind: 'btn-sm', member: entry.key },
     { act: 'history', label: '查看同步记录', kind: 'btn-sm', member: entry.key },
-    { act: 'remove', label: '移出这个成员…', kind: 'danger btn-sm', member: entry.key }
+    { act: 'remove', label: '移出这个成员…', kind: 'danger btn-sm', member: entry.key, off: last || props.open.bucket.inconsistent }
   ];
   if (!m.location_dbs?.length) acts.shift();
   return { title: m.location || '', text, acts };

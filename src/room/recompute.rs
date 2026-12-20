@@ -709,7 +709,9 @@ pub fn plan_startup_room_check(
     let Some(record) = existing_record.filter(|r| !r.room_updated_at.trim().is_empty()) else {
         return StartupRoomCheckPlan::NeedsFullInit;
     };
-    if current_generation.trim().is_empty() || record.generation != current_generation {
+    if current_generation.trim().is_empty() || record.generation != current_generation
+        || states.iter().any(|s| s.model_room_generation.is_none() && !s.model_room_stray_generations.is_empty())
+    {
         return StartupRoomCheckPlan::NeedsFullInit;
     }
     let state_by_dbnum: std::collections::BTreeMap<
@@ -846,6 +848,20 @@ pub fn room_rebuild_targets(
         .chain(previous_record_dbnums.iter().copied())
         .filter(|dbnum| *dbnum > 0)
         .collect()
+}
+
+/// 管身记录的 id 是复合值。只读取数值库号，任何查库或解码错误都不能被当成空库。
+async fn has_model_rows_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+) -> anyhow::Result<bool> {
+    let mut rows = db.query(format!(
+        "SELECT VALUE dbnum FROM inst_relate WHERE dbnum = {dbnum} LIMIT 1; \
+         SELECT VALUE dbnum FROM tubi_relate WHERE dbnum = {dbnum} LIMIT 1;"
+    )).await?.check()?;
+    let instances: Vec<u32> = rows.take(0)?;
+    let tubes: Vec<u32> = rows.take(1)?;
+    Ok(!instances.is_empty() || !tubes.is_empty())
 }
 
 /// 库上有模型行（`inst_relate` / `tubi_relate`）的 dbnum 清单。
@@ -1396,9 +1412,19 @@ pub(crate) async fn run_startup_room_check(
         &outcome.model.input_version(),
     ) {
         StartupRoomCheckPlan::NeedsFullInit => {
-            // 目标集合 =「本次初始化覆盖到的库 ∪ 现在含房的库」，**不看限定域**：watch 只是增量监测的
-            // 范围，房间初始化不归它圈（[`startup_full_init_targets`]，2026-10-15 口径）。
-            let target_dbnums = startup_full_init_targets(&room_dbnums, &outcome.expected_dbnums());
+            // 换代也覆盖没有常驻投影的历史库。枚举失败不能刷新全局记录。
+            let model_dbnums = match dbnums_with_model_rows().await {
+                Ok(rows) => rows,
+                Err(error) => {
+                    log::warn!("房间换代无法确认模型库范围，下次启动重试 {error:#}");
+                    return;
+                }
+            };
+            let registered: Vec<_> = states.iter().map(|s| (s.dbnum, s.db_type.clone())).collect();
+            let mut target_dbnums = startup_full_init_targets(&room_dbnums, &outcome.expected_dbnums());
+            target_dbnums.extend(room_rebuild_targets(
+                &[], &BTreeSet::new(), &registered, &model_dbnums, &[],
+            ));
             println!(
                 "[房间启动检查] 启动对齐凭据不适用（记录、参照代号或含房库水位），开始完整房间初始化（共 {} 个 dbnum）...",
                 target_dbnums.len()
@@ -1565,7 +1591,7 @@ async fn recompute_dbnum_room_edges_now_locked(dbnum: u32, trigger: &'static str
 
 /// 重算一个库并在任务表里记一行，交回这个库的结果。调用方已持有这个库的任务锁。
 #[tracing::instrument(name = "room.recompute", skip_all, fields(dbnum, trigger))]
-async fn recompute_dbnum_room_edges_tracked(
+pub(crate) async fn recompute_dbnum_room_edges_tracked(
     dbnum: u32,
     trigger: &'static str,
 ) -> LibraryRoomRecompute {
@@ -2255,20 +2281,13 @@ async fn recompute_dbnum_room_edges_for_debt_sweep(dbnum: u32) -> LibraryRoomRec
         .roots(ProjectionScope::Current)
         .into_iter()
         .any(|root| root.dbno() == dbnum);
-    let has_durable = match aios_core::SUL_DB
-        .query(format!(
-            "SELECT VALUE record::id(id) FROM inst_relate WHERE dbnum = {dbnum} LIMIT 1; \
-             SELECT VALUE record::id(id) FROM tubi_relate WHERE dbnum = {dbnum} LIMIT 1;"
-        ))
-        .await
-        .and_then(|r| r.check())
-    {
-        Ok(mut resp) => {
-            let insts: Vec<String> = resp.take(0).unwrap_or_default();
-            let tubis: Vec<String> = resp.take(1).unwrap_or_default();
-            !insts.is_empty() || !tubis.is_empty()
+    let has_durable = match has_model_rows_on(&aios_core::SUL_DB, dbnum).await {
+        Ok(present) => present,
+        Err(error) => {
+            let detail = format!("模型行存在性未确认，欠账清扫保留旧边 {error:#}");
+            note_recompute_attempt(dbnum, false, detail.clone());
+            return LibraryRoomRecomputeOutcome::whole_library(false, detail);
         }
-        Err(_) => true,
     };
     if !has_projected && !has_durable {
         return recompute_dbnum_room_edges_untracked(dbnum).await;
@@ -2424,25 +2443,15 @@ async fn recompute_dbnum_room_edges_now_inner(
         .roots(crate::model::memory_store::ProjectionScope::Current)
         .into_iter()
         .any(|root| root.dbno() == dbnum);
-    let has_durable = match aios_core::SUL_DB
-        .query(format!(
-            "SELECT VALUE record::id(id) FROM inst_relate WHERE dbnum = {dbnum} LIMIT 1; \
-             SELECT VALUE record::id(id) FROM tubi_relate WHERE dbnum = {dbnum} LIMIT 1;"
-        ))
-        .await
-        .and_then(|r| r.check())
-    {
-        Ok(mut resp) => {
-            let insts: Vec<String> = resp.take(0).unwrap_or_default();
-            let tubis: Vec<String> = resp.take(1).unwrap_or_default();
-            let has_rows = !insts.is_empty() || !tubis.is_empty();
+    let has_durable = match has_model_rows_on(&aios_core::SUL_DB, dbnum).await {
+        Ok(has_rows) => {
             numbers.has_model_rows = Some(has_projected || has_rows);
             has_rows
         }
-        Err(_) => {
-            // 库里那一半查不出来：下面按「有」走（宁可多算），对外只在投影里确实有时才说「有」。
+        Err(error) => {
             numbers.has_model_rows = has_projected.then_some(true);
-            true
+            note_recompute_attempt(dbnum, false, format!("模型行存在性未确认，保留旧边 {error:#}"));
+            return false;
         }
     };
     let roots = if !has_projected && !has_durable {

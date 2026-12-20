@@ -64,7 +64,7 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.2.5"),
+    (CompFilter::DeployDash, "监控面板", "0.2.6"),
     (CompFilter::Backend, "后端", "0.2.3"),
     (CompFilter::Stack, "stack 入口", "0.5.12"),
     (CompFilter::Frontend, "前端", "0.2.14"),
@@ -73,6 +73,22 @@ pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-18-deploy-dash-0.2.6",
+        date: "2026-12-18",
+        headline: "本机网页快速部署与监控面板使用向导",
+        tag: "deploy-dash 0.2.6",
+        sections: &[ChangelogSection {
+            comp: CompFilter::DeployDash,
+            comp_label: "监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)",
+            version: "0.2.6 (Web 0.3.16)",
+            items: &[
+                "在部署电脑上打开监控网页，点「快速部署」配置工程、启动服务。默认支持本机和外网访问，必备数据就绪后自动进入监控部署面板。",
+                "在「使用向导」中查看在册房间数、选择设计库，按房间打开 Plant UI 三维模型。已有模型可直接查看，生成新模型前会提示确认库号。",
+                "展开「访问不了？检查数据库和服务端口」查看各项端口和状态，可直接进入对应设置与日志。",
+            ],
+        }],
+    },
     ChangelogRelease {
         id: "2026-12-16-deploy-dash-0.2.5",
         date: "2026-12-16",

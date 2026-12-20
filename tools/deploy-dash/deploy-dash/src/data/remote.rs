@@ -1404,7 +1404,7 @@ impl Commander {
         match cmd {
             Command::Up => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { no_init: Some(true), ..args() }, false),
             Command::Down { force } => self.job(JobKind::Down, JobKindName::Down, proto::JobArgs { force: Some(force), ..args() }, true),
-            Command::StartService(svc) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
+            Command::StartService(svc) | Command::RecoverService(svc, _) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
             Command::StopService { svc, force } => {
                 let a = proto::JobArgs { service: Some(wire_svc(svc)), force: Some(force), ..args() };
                 self.job(JobKind::Stop(svc), JobKindName::Stop, a, true)
@@ -1429,6 +1429,7 @@ impl Commander {
             Command::IncrementalUpdate(dbs) => {
                 self.job(JobKind::Update, JobKindName::IncrementalUpdate, proto::JobArgs { dbnums: Some(dbs), ..args() }, false)
             }
+            Command::MarkDbnumsInitialized(_) => {}
             Command::ListDbnums => {
                 self.out.sh.want_dbnums();
                 self.out.fetch_dbnums();
@@ -1883,6 +1884,7 @@ fn backend_jobs_of(s: &proto::StatusSnapshot) -> Option<BackendJobs> {
             .recent
             .iter()
             .map(|d| crate::model::DoneRow {
+                task_id: d.task_id.clone(),
                 dbnum: d.dbnum,
                 ok: d.ok,
                 data_applied: d.data_applied,

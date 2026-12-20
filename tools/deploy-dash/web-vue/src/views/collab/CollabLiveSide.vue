@@ -31,6 +31,12 @@ const v = computed(() => {
         note = '等待接收确认';
       } else if (rec.inFlight) {
         note = rec.stage === 'verify' || rec.stage === 'swap' ? '落盘中' : (rec.percent != null ? ('下载 ' + rec.percent + '%') : '下载中');
+      } else if (rec.outcome === 'settlement_pending') {
+        note = '待结算 · 正在核对副本';
+      } else if (rec.outcome === 'quarantined') {
+        note = '已隔离 · 核对协同组与源站会话';
+      } else if (rec.increment?.basis === 'time_candidate') {
+        note = '待核实 · 仅时间相关';
       } else if (rec.outcome === 'dead') {
         note = '死信：' + (rec.error || '失败');
       } else if (rec.outcome === 'retrying') {
@@ -38,14 +44,16 @@ const v = computed(() => {
       } else if (rec.increment && rec.increment.state && rec.increment.state !== 'unknown') {
         // 旧实现在「增量 状态」后面拼一个空格再跟按钮
         taskId = rec.increment.task_id ? String(rec.increment.task_id) : '';
-        note = '增量 ' + rec.incrementText + (taskId ? ' ' : '');
+        note = '增量 ' + rec.incrementText + (rec.increment.basis === 'session_range' ? ' · 会话覆盖' : '') + (taskId ? ' ' : '');
       } else {
         note = rec.outcome === 'skipped' ? '已跳过' : '已落盘';
       }
       return {
         route: it.from + ' → ' + rec.to,
         note,
-        taskId,
+        loc: rec.to, taskId,
+        water: rec.water ? ('文件 ' + (rec.water.file ?? '—') + ' · 入库 ' + (rec.water.applied ?? '—') + ' · 模型 ' + (rec.water.model ?? '—')) : '',
+        verdict: !rec.water ? '' : rec.water.caught_up ? '已追平' : rec.water.drift === true ? '快照待更新' : rec.water.drift == null ? '快照待核实' : '尚未追平',
         steps: (rec.steps || []).map((st: Loose) => ({ cls: stepCls(st.state), label: String(st.label) })),
         percent: rec.inFlight && rec.percent != null ? Math.max(0, Math.min(100, rec.percent)) : null
       };
@@ -67,6 +75,6 @@ const v = computed(() => {
   <div class="ct-card-head"><h3 class="ct-card-title">正在同步</h3><button type="button" class="btn-sm" :class="{ active: v.onlyActive }" data-collab-act="live-filter" :aria-pressed="v.onlyActive ? 'true' : 'false'">只看进行中</button></div>
   <p v-if="!v.cards.length" class="empty-cell">{{ v.unknown ? '实况数据不完整' : v.onlyActive ? '当前没有正在同步的批次' : '最近没有同步记录' }}</p>
   <div v-else class="ct-sync-list">
-    <div v-for="(c, i) in v.cards" :key="i" class="ct-sync-item"><div class="ct-sync-head"><b>{{ c.label }}</b><CollabPill :tone="c.pill.tone" :text="c.pill.text" /></div><div class="card-note">{{ c.meta }}</div><div v-for="(rec, j) in c.recs" :key="j" class="ct-sync-rec"><div class="ct-sync-rec-top"><span class="cell-mono">{{ rec.route }}</span><span class="ct-sync-note">{{ rec.note }}<button v-if="rec.taskId" type="button" class="btn-link" data-collab-act="go-task" :data-task-id="rec.taskId">增量任务 →</button></span></div><div class="ct-steps"><span v-for="(st, k) in rec.steps" :key="k" :class="st.cls">{{ st.label }}</span></div><div v-if="rec.percent != null" class="ct-prog"><div class="ct-prog-fill" :style="{ width: rec.percent + '%' }"></div></div></div></div>
+    <div v-for="(c, i) in v.cards" :key="i" class="ct-sync-item"><div class="ct-sync-head"><b>{{ c.label }}</b><CollabPill :tone="c.pill.tone" :text="c.pill.text" /></div><div class="card-note">{{ c.meta }}</div><div v-for="(rec, j) in c.recs" :key="j" class="ct-sync-rec"><div v-if="rec.water" class="ct-receipt-water"><span>{{ rec.water }}</span><b>{{ rec.verdict }}</b></div><div class="ct-sync-rec-top"><span class="cell-mono">{{ rec.route }}</span><span class="ct-sync-note">{{ rec.note }}<button v-if="rec.taskId" type="button" class="btn-link" data-collab-act="go-task" :data-task-id="rec.taskId" :data-loc="rec.loc">增量任务 →</button></span></div><div class="ct-steps"><span v-for="(st, k) in rec.steps" :key="k" :class="st.cls">{{ st.label }}</span></div><div v-if="rec.percent != null" class="ct-prog"><div class="ct-prog-fill" :style="{ width: rec.percent + '%' }"></div></div></div></div>
   </div>
 </template>

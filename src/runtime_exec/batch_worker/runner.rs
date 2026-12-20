@@ -184,6 +184,7 @@ pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
 }
 
 pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
+    crate::increment_verification::Service::of(aios_core::get_db_option()).start();
     let increment = mgr.increment.clone();
     let registry = TaskRegistry::global();
     if let Err(error) = increment.restore_persisted_pause().await {
@@ -577,8 +578,11 @@ pub(crate) async fn run_one_batch(
     );
 
     // 冻结点重扫：排队行上那个右端只是入队时观察到的预期上界，真正要应用的窗口
+    #[cfg(feature = "collab_relay")]
+    let source_guard = crate::relay::landing::read_source(&job.path).await;
     let enqueued_end_sesno = job.end_sesno;
     let mut observed_end_sesno = enqueued_end_sesno;
+    let mut replacement_task = None;
     let result = if let Some(reason) = injected_data_batch_failure(job.dbnum, observed_end_sesno) {
         // 解析前失败：`batch` 留空，后面按「没跑到数据步」记进连败账，水位不推。
         DataBatchTaskResult {
@@ -607,6 +611,7 @@ pub(crate) async fn run_one_batch(
                         match frozen.commit_token_json() {
                             Ok(token) => {
                                 mgr.increment.record_frozen_source(job.dbnum, true, token.clone());
+                                job.frozen_source_token = Some(token.clone());
                                 update_active_frozen_source_token(Some(token));
                             }
                             Err(error) => {
@@ -681,7 +686,8 @@ pub(crate) async fn run_one_batch(
                     } else {
                         "data_parse"
                     });
-                    execute_frozen_batch(
+                    let pinned = cand.frozen.clone();
+                    let mut result = execute_frozen_batch(
                         TaskEnv::process(),
                         mgr,
                         registry,
@@ -690,7 +696,22 @@ pub(crate) async fn run_one_batch(
                         &progress,
                         &mut warnings,
                     )
-                    .await
+                    .await;
+                    // 外部程序也能替换自有库。仅在本轮未成功且冻结文件确已换代时排接替任务。
+                    if matches!(result.status, ManualUpdateStatus::Failed | ManualUpdateStatus::Partial)
+                        && let Some(source) = pinned
+                        && let Err(error) = source.verify_path_identity()
+                    {
+                        match schedule_frozen_source_replacement(&mgr.increment, &job, &error).await {
+                            Ok(Some((task, message))) => {
+                                replacement_task = Some(task);
+                                result.warnings.push(message);
+                            }
+                            Ok(None) => {}
+                            Err(e) => result.warnings.push(format!("冻结源接替失败，保留原失败记录：{e:#}")),
+                        }
+                    }
+                    result
                 }
                 Err(error) => {
                     let replacement = schedule_frozen_source_replacement(
@@ -714,17 +735,16 @@ pub(crate) async fn run_one_batch(
                         },
                     );
                     warnings.push(format!("冻结批次重扫失败: {error:#}"));
-                    let successor = match replacement {
-                        Ok(Some(id)) => {
-                            warnings.push(format!("旧冻结源已被替代，完整重建由任务 {id} 接管"));
-                            Some(id)
+                    match replacement {
+                        Ok(Some((task, message))) => {
+                            replacement_task = Some(task);
+                            warnings.push(message);
                         }
-                        Ok(None) => None,
-                        Err(replace_error) => {
-                            warnings.push(format!("冻结源替代轮次建立失败，等待重试: {replace_error:#}"));
-                            None
-                        }
-                    };
+                        Ok(None) => {}
+                        Err(replace_error) => warnings.push(format!(
+                            "冻结源替代轮次建立失败，保留原轮次等待重试: {replace_error:#}"
+                        )),
+                    }
                     DataBatchTaskResult {
                         project: job.project.clone(),
                         status: ManualUpdateStatus::Failed,
@@ -733,7 +753,7 @@ pub(crate) async fn run_one_batch(
                         warnings: std::mem::take(&mut warnings),
                         model_verdict: None,
                         model_caught_up_at: None,
-                        remainder_task_id: successor,
+                        remainder_task_id: None,
                         model_phase: ModelPhase::Skipped,
                         model_execution: ModelExecution::default(),
                         room_recompute: None,
@@ -747,9 +767,15 @@ pub(crate) async fn run_one_batch(
         .await
     };
 
+    #[cfg(feature = "collab_relay")]
+    drop(source_guard);
     let mut result = result;
+    if let Some(next) = &replacement_task {
+        result.remainder_task_id = Some(next.clone());
+    }
     let coverage = job.has_model_request().then(|| model_request_receipt(&mut result));
     let state = match result.status {
+        _ if replacement_task.is_some() => TaskState::Yielded,
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
         ManualUpdateStatus::Partial => TaskState::Partial,
         ManualUpdateStatus::Failed => TaskState::Failed,
@@ -764,7 +790,7 @@ pub(crate) async fn run_one_batch(
     let last_failure =
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
-    let whole_library_run = (booking == DataFailureBooking::Untouched
+    let whole_library_run = (state != TaskState::Yielded && booking == DataFailureBooking::Untouched
         && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
@@ -798,6 +824,7 @@ pub(crate) async fn run_one_batch(
                 .record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
             failure_streak = Some(streak);
         }
+        DataFailureBooking::Untouched if state == TaskState::Yielded => {}
         DataFailureBooking::Untouched => {
             // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由
             let unfinished = result
@@ -856,6 +883,11 @@ pub(crate) async fn run_one_batch(
         if let Some(fields) = result_json.as_object_mut() {
             fields.extend(receipt);
         }
+    }
+    if let Some(next) = replacement_task {
+        println!("[增量] 冻结源已替换 dbnum={} task={task_id} 后继任务={next}", job.dbnum);
+        result_json["status"] = "yielded".into();
+        result_json["replacement_task_id"] = serde_json::json!(next);
     }
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
     crate::runtime_exec::increment_host::rebuild::task_ended(job.dbnum, &task_id, None);

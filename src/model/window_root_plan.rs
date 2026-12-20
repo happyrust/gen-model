@@ -3312,8 +3312,8 @@ pub(crate) async fn build_model_update_plan_from_window(
     Ok(out)
 }
 
-/// A later data window must carry unfinished generation to its own target even
-/// update this intent: a root that failed (or was left half-published) in an
+/// 用完整的目标根集合核对旧欠账。已经不在窗口左端的失败根也须走清理，
+/// 由执行端在清理成功后摘账。预览和规划本身不能改动账本。
 pub(crate) fn carry_unsettled_generation(
     unsettled: &BTreeSet<RefnoEnum>,
     roots_t: &[GenerationRoot],
@@ -3325,6 +3325,13 @@ pub(crate) fn carry_unsettled_generation(
     for root in roots_t {
         if unsettled.contains(&root.root) && !plan.regen.iter().any(|item| item.root == root.root) {
             plan.regen.push(root.clone());
+        }
+    }
+    let live: BTreeSet<_> = roots_t.iter().map(|root| root.root).collect();
+    let mut deleting: BTreeSet<_> = plan.delete.iter().map(|root| root.refno).collect();
+    for &refno in unsettled.difference(&live) {
+        if deleting.insert(refno) {
+            plan.delete.push(PersistedRoot { refno, noun: String::new() });
         }
     }
     plan.advance.retain(|root| !unsettled.contains(root));
@@ -3754,6 +3761,13 @@ pub async fn reconcile_startup_window(
         // 开窗时 carry_unsettled_generation 已按 T 端存活性挑过未结根。
         // 再从账本无条件补一次，会把已删除的根同时排成重算与清理。
         Vec::new()
+    } else if !chasing.is_empty() && db_type.eq_ignore_ascii_case("DESI") {
+        // 水位相同仍可有未结根。按当前根身份分流，不能把已被替代的旧根重算回来。
+        let (live, _) = enumerate_target_roots_with_owners(dbnum, target_sesno).await?;
+        let mut plan = WindowRootPlan::default();
+        let unsettled = chasing.iter().map(|(refno, _)| *refno).collect();
+        carry_unsettled_generation(&unsettled, &live, &mut plan);
+        plan.work_items(dbnum, db_type, target_sesno as i32)
     } else {
         chasing
             .iter()

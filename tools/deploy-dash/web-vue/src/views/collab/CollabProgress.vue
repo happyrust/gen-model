@@ -26,19 +26,19 @@ const v = computed(() => {
   const members = plan?.members || [];
   const rows = members.map((m: Loose) => {
     const key = collabMemberKey(m);
-    const info = (result.members || {})[key] || { ok: true, message: '' };
+    const info = (result.members || {})[key] || { ok: false, skipped: true, message: '' };
     const mSteps = (result.steps || []).filter((x: Loose) => x.member === key);
     const last = mSteps.slice(-1)[0];
     const activated = !!(result.activated_at && result.activated_at[key]);
-    const word = info.ok ? (last ? '完成' : (activated ? '已激活' : '未开始')) : '失败';
-    const cls = info.ok ? ((last || activated) ? 'ok' : 'dis') : 'bad';
+    const word = info.skipped ? '未执行' : info.ok ? (last ? '完成' : (activated ? '已激活' : '未开始')) : '失败';
+    const cls = info.skipped ? 'dis' : info.ok ? ((last || activated) ? 'ok' : 'dis') : 'bad';
     const stepLabel = collabOpLabel(info.failedOp || last?.op);
     const pipe = collabMemberOps(plan, m).map((op) => {
       const done = mSteps.some((x: Loose) => x.op === op && x.ok !== false) || (op === 'activate' && activated && info.ok);
       const failed = !info.ok && info.failedOp === op;
       return { op, cls: failed ? 'ct-step ct-step-bad' : (done ? 'ct-step ct-step-done' : 'ct-step'), label: collabOpLabel(op) as string };
     });
-    const retry: Btn | null = !info.ok ? (hasKey ? { act: 'retry-member', label: '重试这一台' } : { act: 'rotate', label: '轮换并重试' }) : null;
+    const retry: Btn | null = !info.ok && !info.skipped && !result.preflightError ? (hasKey ? { act: 'retry-member', label: '重试这一台' } : { act: 'rotate', label: '轮换并重试' }) : null;
     return {
       key, name: m.location || m.site, cls, word, stepLabel, pipe, retry,
       message: info.message || ''
@@ -48,15 +48,18 @@ const v = computed(() => {
   let banner: { warn: boolean; text: string } | null = null;
   if (s.converge && !s.converge.ok) banner = { warn: true, text: (s.converge.timedOut ? '等待超过 120 秒，连接尚未就绪。' : '正在等待全组连接。') + (s.converge.reasons || []).join('；') };
   else if (s.converge?.ok) banner = { warn: false, text: members.length < 2 ? '密钥已轮换，剩余成员已激活。' : '各成员的两条连接都已连上，对端也齐了。' };
+  else if (result.preflightError) banner = { warn: true, text: '复核未通过，本次未执行变更。' + result.preflightError.message + '。请返回列表刷新核对。' };
   else if (!result.ok) banner = { warn: true, text: '下发未完成，请检查失败的步骤。' };
+  const brokerState = result.brokerReady ? '已确认账号生效并运行' : result.ok ? '本次沿用原账号' : '未确认运行状态';
+  const release = result.releasePending?.length ? result.releasePending.join('、') + ' 未确认释放，站点预留最长 5 分钟。' : '';
   const doctors = ((s.snap && s.snap.doctors) || []).map((d: Loose) => ({ tone: d.status === 'fail' ? 'bad' : 'warn', status: String(d.status), text: (d.location || '') + ' ' + (d.message || d.id || '') }));
   const evi = ((s.snap && s.snap.rows) || []).map((r: Loose) => {
     const st = r && r.status;
     const up = !!(st && st.publisher && st.publisher.state === 'connected' && st.subscriber && st.subscriber.state === 'connected');
-    const peerN = r?.peers?.total ?? '—';
+    const peerN = r?.peers?.items?.filter((item: Loose) => item.outcome === 'ok' && !item.stale && members.some((m: Loose) => m.location === item.location && m.location !== r.location)).length ?? '—';
     return { loc: r?.location, text: up ? ('已连上 · 对端 ' + peerN) : st ? '未连上' : '状态未知' };
   });
-  return { stage, empty: '', busy: s.busy, broker, hasKey, rows, banner, doctors, evi, waiting: result.ok && members.length > 1 };
+  return { stage, empty: '', busy: s.busy, broker, brokerState, release, ready: result.brokerReady, preflight: result.preflightError, hasKey, rows, banner, doctors, evi, waiting: result.ok };
 });
 </script>
 
@@ -67,6 +70,7 @@ const v = computed(() => {
     <p v-if="v.empty" class="empty-cell" role="status">{{ v.empty }}</p>
     <template v-else>
       <div v-if="v.banner" class="collab-banner" role="status" :class="{ 'collab-banner-warn': v.banner.warn }">{{ v.banner.text }}</div>
+      <p v-if="v.release" class="card-note" role="status">{{ v.release }}</p>
       <ul v-if="v.doctors && v.doctors.length" class="collab-check"><li v-for="(d, i) in v.doctors" :key="i"><CollabPill :tone="d.tone" :text="d.status" /> {{ d.text }}</li></ul>
       <div class="ct-main">
         <section class="ct-card">
@@ -78,9 +82,9 @@ const v = computed(() => {
                 <tr v-if="v.broker">
                   <td>中继</td><td><CollabPill tone="bad" text="失败" /></td>
                   <td>{{ collabOpLabel(v.broker.op) }}</td><td class="ct-op-bad">{{ v.broker.message }}</td>
-                  <td><CollabBtn v-if="v.broker.op !== 'validate'" :act="v.hasKey ? 'retry-broker' : 'rotate'" :label="v.hasKey ? '重试中继' : '轮换并重试'" kind="btn-sm" :off="v.busy" /></td>
+                  <td><CollabBtn v-if="!v.preflight && v.broker.op !== 'validate'" :act="v.hasKey ? 'retry-broker' : 'rotate'" :label="v.hasKey ? '重试中继' : '轮换并重试'" kind="btn-sm" :off="v.busy" /></td>
                 </tr>
-                <tr v-else><td>中继</td><td><CollabPill tone="ok" text="完成" /></td><td>中继配置</td><td>已就绪</td><td></td></tr>
+                <tr v-else><td>中继</td><td><CollabPill :tone="v.ready ? 'ok' : 'dis'" :text="v.ready ? '完成' : '未变更'" /></td><td>中继配置</td><td>{{ v.brokerState }}</td><td></td></tr>
                 <tr v-for="r in v.rows" :key="r.key" :data-member="r.key">
                   <td>{{ r.name }}</td><td><CollabPill :tone="r.cls" :text="r.word" /></td>
                   <td><div class="ct-steps"><span v-for="p in r.pipe" :key="p.op" :class="p.cls">{{ p.label }}</span></div></td>

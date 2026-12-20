@@ -517,6 +517,10 @@ pub fn data_failure_booking(
     batch_status: Option<DataBatchOutcome>,
     retriable_root_failures: usize,
 ) -> DataFailureBooking {
+    // 冻结源换代时由后继任务交付，本轮既不抹掉失败记录，也不计为新的失败。
+    if state == TaskOutcomeState::Yielded {
+        return DataFailureBooking::Untouched;
+    }
     if !matches!(state, TaskOutcomeState::Failed | TaskOutcomeState::Partial) {
         return DataFailureBooking::Clear;
     }
@@ -644,5 +648,17 @@ mod tests {
         assert!(idle.parked());
         idle.clear_streak();
         assert!(!idle.parked());
+    }
+}
+
+#[test]
+fn yielded_source_replacement_preserves_the_existing_failure_ledger() {
+    for intent in [BatchIntent::ApplyWindow, BatchIntent::ModelOnly, BatchIntent::Reinitialize] {
+        for batch in [None, Some(DataBatchOutcome::Applied), Some(DataBatchOutcome::Failed)] {
+            assert_eq!(
+                data_failure_booking(intent, TaskOutcomeState::Yielded, batch, 0),
+                DataFailureBooking::Untouched,
+            );
+        }
     }
 }

@@ -55,6 +55,8 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    #[command(hide = true)]
+    IncrementVerificationChild,
     /// 起增量服务（不带任何子命令时的默认行为）。
     Serve(ServeArgs),
     /// 打印可用于发布与二进制补丁追踪的完整构建身份。
@@ -365,6 +367,13 @@ fn main() -> anyhow::Result<()> {
     }
     let _ = pool.build_global();
     let serve = match cli.command {
+        Some(Command::IncrementVerificationChild) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(aios_database::increment_verification::diagnose_in_child());
+        }
         Some(Command::Version(args)) => return print_version(&args),
         Some(Command::Trace(args)) => return fetch_trace(&args),
         Some(Command::RvmCheck(args)) => return run_rvm_check(args),

@@ -24,21 +24,21 @@ use crate::host::DbSetProvider;
 
 use super::delta::{
     CreateDeltaRunParams, ValidatedDeltaRunPlan, check_baseline_compatibility, compute_dirty_cone,
-    diff_finding_fingerprints, max_monotone_spatial_radii_mm, merge_delta_findings,
-    validate_delta_run_params,
+    diff_finding_fingerprints, max_monotone_spatial_radii_mm, merge_delta_findings, validate_delta_run_params,
 };
 use super::governance::RulePackRecord;
-use super::readiness::{ ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options, };
+use super::readiness::{ReadinessAuditReport, ReadinessStatus, collect_readiness_audit_with_options};
 use super::store::{
     CheckRunFinding, CheckRunRecord, CheckRunStatus, CheckRunSummary, DeltaRunStats, RuleCheckStore,
-    normalize_attr_results, normalize_bran_results, normalize_room_results,
-    normalize_spatial_results, summarize_findings,
+    normalize_attr_results, normalize_bran_results, normalize_room_results, normalize_spatial_results,
+    summarize_findings,
 };
 use super::{
-    ElementAttributes, MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules,
-    bran_rules, load_spatial_snapshot_with_host, parse_scope_refnos, room_rules,
-    rule_supports_dirty_cone_filter, run_with_snapshot_with_host, select_rules,
+    ElementAttributes, MemoizedElementAttributes, RunOptions, SpatialSnapshot, attr_rules, bran_rules,
+    load_spatial_snapshot_with_host, parse_scope_refnos, room_rules, rule_supports_dirty_cone_filter,
+    run_with_snapshot_with_host, select_rules,
 };
+use crate::coverage::{RuleReport, overall};
 
 pub const ENGINE_SPATIAL: &str = "spatial";
 pub const ENGINE_BRAN: &str = "bran";
@@ -62,6 +62,10 @@ fn generate_run_id() -> String {
 /// 启动统一规则校验任务的参数（已做边界解析前由 HTTP DTO 转换）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CreateRunParams {
+    #[serde(default)]
+    pub bran_refno: Option<String>,
+    #[serde(default)]
+    pub attr_refnos: Option<Vec<String>>,
     /// 指定运行的引擎子集；缺省运行全部 4 个引擎（`spatial`/`bran`/`rooms`/`attrs`）。
     #[serde(default)]
     pub engines: Option<Vec<String>>,
@@ -120,6 +124,8 @@ pub enum CancelRunOutcome {
 /// 边界校验：规范化引擎清单、检查未知规则 ID 并解析 `scope` refnos。
 #[derive(Debug, Clone)]
 pub struct ValidatedRunPlan {
+    pub bran_refno: Option<RefU64>,
+    pub attr_refnos: Option<Vec<RefU64>>,
     pub engines: Vec<String>,
     pub rules_by_engine: BTreeMap<String, Option<Vec<String>>>,
     pub scope_raw: Option<Vec<String>>,
@@ -131,6 +137,30 @@ pub struct ValidatedRunPlan {
 }
 
 pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedRunPlan, String> {
+    if params.rules.as_ref().is_some_and(Vec::is_empty) || params.engines.as_ref().is_some_and(Vec::is_empty) {
+        return Err("规则或引擎显式选择不能为空".into());
+    }
+    let parse_one = |token: &str| -> Result<RefU64, String> {
+        let ids = parse_scope_refnos(Some(token))?.unwrap_or_default();
+        if ids.len() != 1 || token.trim().contains([',', ';', ' ']) {
+            return Err(format!("构件编号无效: {token}"));
+        }
+        Ok(ids[0])
+    };
+    let bran_refno = params.bran_refno.as_deref().map(parse_one).transpose()?;
+    let attr_refnos = params
+        .attr_refnos
+        .as_ref()
+        .map(|ids| ids.iter().map(|id| parse_one(id)).collect::<Result<Vec<_>, _>>())
+        .transpose()?;
+    if attr_refnos.as_ref().is_some_and(Vec::is_empty) || params.scope.as_ref().is_some_and(Vec::is_empty) {
+        return Err("显式检查范围不能为空".into());
+    }
+    if let Some(scope) = &params.scope {
+        for token in scope {
+            parse_one(token)?;
+        }
+    }
     // 1. 引擎白名单
     let engines: Vec<String> = match &params.engines {
         Some(list) if !list.is_empty() => {
@@ -235,7 +265,30 @@ pub fn validate_create_run_params(params: &CreateRunParams) -> Result<ValidatedR
         }
     }
 
+    if params
+        .rules
+        .as_ref()
+        .is_some_and(|ids| ids.iter().any(|id| id.trim() == "hvac-006"))
+        && attr_refnos
+            .as_ref()
+            .is_none_or(|ids| ids.iter().collect::<HashSet<_>>().len() < 2)
+    {
+        return Err("支吊架间距需要按顺序选择至少两个不同构件".into());
+    }
+    if bran_refno.is_some() && !active_engines.iter().any(|e| e == ENGINE_BRAN)
+        || attr_refnos.is_some() && !active_engines.iter().any(|e| e == ENGINE_ATTRS)
+    {
+        return Err("指定范围没有对应的引擎".into());
+    }
+    if scope_refnos.is_some()
+        && (active_engines.iter().any(|e| e == ENGINE_ROOMS)
+            || (active_engines.iter().any(|e| e == ENGINE_ATTRS) && attr_refnos.is_none())
+            || active_engines.iter().all(|e| e == ENGINE_ATTRS))
+    {
+        return Err("房间和属性规则不支持 SITE/ZONE 局部运行，请分别选择检查范围".into());
+    }
     Ok(ValidatedRunPlan {
+        bran_refno, attr_refnos,
         engines: active_engines,
         rules_by_engine,
         scope_raw,
@@ -270,7 +323,24 @@ impl CheckRunManager {
         requested_rules: Option<Vec<String>>,
         ctx: &RunExecutionContext,
         mode_label: &str,
-    ) -> Result<(CheckRunRecord, ReadinessAuditReport, RulePackRecord, Option<String>), StartRunError> {
+        persist: bool,
+    ) -> Result<(CheckRunRecord, ReadinessAuditReport, RulePackRecord), StartRunError> {
+        if persist && !ctx.durable {
+            return Err(StartRunError::BadRequest(
+                "正式校验需要持久化存储，请使用快速检查".into(),
+            ));
+        }
+        if let Some(ref scopes) = plan.scope_refnos {
+            let resolved = crate::resolve_site_zone_scope(scopes, ctx.attrs.as_ref());
+            if resolved.applied.len() != scopes.len() {
+                return Err(StartRunError::BadRequest("SITE/ZONE 检查范围无效，未执行校验".into()));
+            }
+            if let Some(branch) = plan.bran_refno {
+                if !crate::in_site_zone_scope(branch, &resolved, ctx.attrs.as_ref()) {
+                    return Err(StartRunError::BadRequest("选中管道不在检查范围内".into()));
+                }
+            }
+        }
         let readiness = collect_readiness_audit_with_options(
             Some(Arc::clone(&ctx.attrs)),
             &ctx.meshes_dir,
@@ -317,25 +387,28 @@ impl CheckRunManager {
             });
         }
 
-        let (active_pack, pack_load_degraded) = match self.store.get_active_rule_pack(&ctx.project).await {
-            Ok(pack) => (pack, None),
-            Err(err) => {
-                let msg = format!("读取项目规则包失败，已回落内置默认规则（revision=0）: {err:#}");
-                (RulePackRecord::builtin_default(&ctx.project), Some(msg))
-            }
-        };
-
+        let active_pack = self
+            .store
+            .get_active_rule_pack(&ctx.project)
+            .await
+            .map_err(StartRunError::Internal)?;
+        let disabled = active_pack.disabled_rule_ids();
+        if let Some(id) = requested_rules
+            .as_ref()
+            .and_then(|ids| ids.iter().find(|id| disabled.contains(id.trim())))
+        {
+            return Err(StartRunError::BadRequest(format!("项目规则包已禁用 {id}，请调整勾选")));
+        }
+        if plan.engines.iter().all(|e| {
+            effective_engine_rule_ids(e, plan.rules_by_engine[e].clone(), &disabled).is_some_and(|v| v.is_empty())
+        }) {
+            return Err(StartRunError::BadRequest("当前没有启用的规则".into()));
+        }
         let run_id = generate_run_id();
-        let mut warnings = readiness.warnings.clone();
-        if let Some(ref msg) = pack_load_degraded {
-            warnings.push(msg.clone());
-        }
-        if !ctx.durable {
-            warnings.push(
-                "当前存储模式为内存库（mem），CheckRun 与违规结果在进程重启后不会保留".to_string(),
-            );
-        }
+        let warnings = readiness.warnings.clone();
         let record = CheckRunRecord {
+            bran_refno: plan.bran_refno.map(|v| v.to_pdms_str()),
+            attr_refnos: plan.attr_refnos.as_ref().map(|ids| ids.iter().map(|v| v.to_pdms_str()).collect()),
             run_id,
             project: ctx.project.clone(),
             mdb: ctx.mdb.clone(),
@@ -361,8 +434,10 @@ impl CheckRunManager {
             finished_at: None,
             elapsed_ms: 0,
         };
-        self.store.create_run(&record).await.map_err(StartRunError::Internal)?;
-        Ok((record, readiness, active_pack, pack_load_degraded))
+        if persist {
+            self.store.create_run(&record).await.map_err(StartRunError::Internal)?;
+        }
+        Ok((record, readiness, active_pack))
     }
 
     fn spawn_managed_run<F, Fut>(
@@ -399,6 +474,53 @@ impl CheckRunManager {
         });
     }
 
+    pub async fn quick_run(
+        &self,
+        params: CreateRunParams,
+        ctx: RunExecutionContext,
+    ) -> Result<QuickRunResponse, StartRunError> {
+        let plan = validate_create_run_params(&params).map_err(StartRunError::BadRequest)?;
+        let (record, readiness, pack) = self
+            .prepare_queued_run(&plan, params.rules, &ctx, "快速检查", false)
+            .await?;
+        let (_tx, rx) = watch::channel(false);
+        let pass = run_engines_pass(
+            crate::host::host().as_ref(),
+            &record.run_id,
+            &plan,
+            None,
+            &ctx,
+            &readiness,
+            &pack,
+            None,
+            None,
+            &rx,
+            true,
+        )
+        .await;
+        let mut warnings = record.warnings;
+        warnings.extend(pass.warnings);
+        let mut reasons = pass.degraded_reasons;
+        if record.readiness_status != ReadinessStatus::Passed {
+            reasons.push("readiness_degraded".into());
+        }
+        if pass.engines_succeeded == 0 {
+            return Err(StartRunError::Internal(anyhow::anyhow!(
+                "{}",
+                pass.last_engine_error.unwrap_or_else(|| "没有引擎成功执行".into())
+            )));
+        }
+        let summary = summarize_pass(&pass.findings, pass.reports, reasons, false);
+        Ok(QuickRunResponse {
+            rule_pack_revision: pack.revision,
+            rule_pack_checksum: pack.checksum,
+            readiness_status: record.readiness_status,
+            warnings,
+            summary,
+            engines: pass.preview,
+        })
+    }
+
     /// 校验入参、检查写入状态与数据就绪度、持久化 `queued` 记录并异步启动后台评测。
     pub async fn start_run(
         &'static self,
@@ -406,8 +528,8 @@ impl CheckRunManager {
         ctx: RunExecutionContext,
     ) -> Result<CheckRunRecord, StartRunError> {
         let plan = validate_create_run_params(&params).map_err(StartRunError::BadRequest)?;
-        let (record, readiness, active_pack, pack_load_degraded) = self
-            .prepare_queued_run(&plan, params.rules, &ctx, "规则校验")
+        let (record, readiness, active_pack) = self
+            .prepare_queued_run(&plan, params.rules, &ctx, "规则校验", true)
             .await?;
         let initial_record = record.clone();
         let store = self.store.clone();
@@ -419,7 +541,6 @@ impl CheckRunManager {
                 ctx,
                 readiness,
                 active_pack,
-                pack_load_degraded,
                 cancel_rx,
             )
         });
@@ -434,8 +555,8 @@ impl CheckRunManager {
     ) -> Result<CheckRunRecord, StartRunError> {
         let delta_plan = validate_delta_run_params(&params).map_err(StartRunError::BadRequest)?;
         let plan = delta_plan.run_plan.clone();
-        let (record, readiness, active_pack, pack_load_degraded) = self
-            .prepare_queued_run(&plan, delta_plan.requested_rules.clone(), &ctx, "增量规则校验")
+        let (record, readiness, active_pack) = self
+            .prepare_queued_run(&plan, delta_plan.requested_rules.clone(), &ctx, "增量规则校验", true)
             .await?;
         let initial_record = record.clone();
         let store = self.store.clone();
@@ -447,7 +568,6 @@ impl CheckRunManager {
                 ctx,
                 readiness,
                 active_pack,
-                pack_load_degraded,
                 cancel_rx,
             )
         });
@@ -518,11 +638,9 @@ async fn execute_run_task(
     ctx: RunExecutionContext,
     readiness: ReadinessAuditReport,
     active_pack: RulePackRecord,
-    pack_load_degraded: Option<String>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let disabled_ids = active_pack.disabled_rule_ids();
-    let spatial_threshold_overrides = active_pack.spatial_threshold_overrides();
     if !disabled_ids.is_empty() {
         record.warnings.push(format!(
             "项目规则包 rev={} 已禁用 {} 条规则",
@@ -541,9 +659,6 @@ async fn execute_run_task(
     }
 
     let mut base_degraded_reasons: Vec<String> = Vec::new();
-    if let Some(reason) = pack_load_degraded {
-        base_degraded_reasons.push(reason);
-    }
     if record.readiness_status != ReadinessStatus::Passed {
         base_degraded_reasons.push(format!("preflight_readiness={}", record.readiness_status.as_str()));
     }
@@ -556,11 +671,10 @@ async fn execute_run_task(
         None,
         &ctx,
         &readiness,
-        &disabled_ids,
-        &spatial_threshold_overrides,
+        &active_pack,
         None,
         None,
-        &cancel_rx,
+        &cancel_rx, false,
     )
     .await;
     if pass.cancelled {
@@ -576,7 +690,7 @@ async fn execute_run_task(
         &store,
         record,
         pass.findings,
-        &active_pack,
+        pass.reports,
         pass.rules_run,
         pass.engines_attempted,
         pass.engines_succeeded,
@@ -588,7 +702,65 @@ async fn execute_run_task(
     .await;
 }
 
+#[derive(Debug, Serialize, Default)]
+pub struct EngineResponses {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spatial: Option<crate::RuleCheckResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bran: Option<bran_rules::BranRunAllResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rooms: Option<room_rules::RoomRuleCheckResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attrs: Option<attr_rules::AttrRuleCheckResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct QuickRunResponse {
+    pub rule_pack_revision: u64,
+    pub rule_pack_checksum: String,
+    pub readiness_status: ReadinessStatus,
+    pub warnings: Vec<String>,
+    pub summary: CheckRunSummary,
+    #[serde(flatten)]
+    pub engines: EngineResponses,
+}
+
+fn summarize_pass(
+    findings: &[CheckRunFinding],
+    rows: Vec<RuleReport>,
+    reasons: Vec<String>,
+    formal: bool,
+) -> CheckRunSummary {
+    let mut summary = summarize_findings(findings, rows.len(), reasons);
+    summary.geometry_coverage_version = crate::store::GEOMETRY_COVERAGE_VERSION;
+    summary.verdict = overall(&rows, !summary.degraded_reasons.is_empty());
+    summary.details_complete = !rows.is_empty()
+        && rows.iter().all(|r| !r.truncated)
+        && rows.iter().map(|r| r.violation_total).sum::<usize>() == summary.total_findings
+        && rows.iter().map(|r| r.assessment.coverage.pending).sum::<usize>() == summary.pending_count;
+    if !formal {
+        summary.total_findings = rows.iter().map(|r| r.violation_total).sum();
+        summary.pending_count = rows.iter().map(|r| r.assessment.coverage.pending).sum();
+        summary.by_severity.clear();
+        for row in &rows {
+            for (severity, count) in &row.assessment.severity_counts {
+                *summary.by_severity.entry(severity.clone()).or_default() += count;
+            }
+            let omitted = row.violation_total.saturating_sub(row.assessment.retained_count);
+            if omitted > 0 {
+                *summary.by_engine.entry(row.engine.clone()).or_default() += omitted;
+                *summary.by_rule.entry(row.rule_id.clone()).or_default() += omitted;
+                *summary.by_discipline.entry(row.discipline.clone()).or_default() += omitted;
+            }
+        }
+    }
+    summary.rule_results = rows;
+    summary
+}
+
 struct EnginePassOutcome {
+    reports: Vec<RuleReport>,
+    preview: EngineResponses,
     cancelled: bool,
     findings: Vec<CheckRunFinding>,
     warnings: Vec<String>,
@@ -609,13 +781,22 @@ async fn run_engines_pass(
     engine_subset: Option<&[String]>,
     ctx: &RunExecutionContext,
     readiness: &ReadinessAuditReport,
-    disabled_ids: &HashSet<String>,
-    spatial_threshold_overrides: &BTreeMap<String, f64>,
+    pack: &RulePackRecord,
     spatial_source_filter: Option<Arc<HashSet<RefU64>>>,
     preloaded_spatial: Option<(Arc<SpatialSnapshot>, Arc<dyn ElementAttributes>)>,
     cancel_rx: &watch::Receiver<bool>,
+    preview: bool,
 ) -> EnginePassOutcome {
+    let limit = if preview {
+        crate::MAX_VIOLATIONS_PER_RULE
+    } else {
+        usize::MAX
+    };
+    let disabled_ids = &pack.disabled_rule_ids();
+    let spatial_threshold_overrides = pack.spatial_threshold_overrides();
     let mut out = EnginePassOutcome {
+        reports: Vec::new(),
+        preview: EngineResponses::default(),
         cancelled: false,
         findings: Vec::new(),
         warnings: Vec::new(),
@@ -630,6 +811,31 @@ async fn run_engines_pass(
     let mut next_seq: i64 = 0;
     let engines_to_run: &[String] = engine_subset.unwrap_or(&plan.engines);
 
+    // 在各引擎归一化之前固定规则级覆盖和分级。无检出规则同样写入摘要。
+    macro_rules! collect_rows {
+        ($engine:expr, $response:expr, $precise:expr) => {
+            if $response.results.is_empty() {
+                out.degraded_reasons.push(format!("{}: no_results", $engine));
+            }
+            for row in &mut $response.results {
+                let severity = pack.overrides.get(row.id).and_then(|o| o.severity).map(|s| s.as_str());
+                row.assessment.apply_severity(severity, row.violation_total);
+                if row.assessment.coverage.incomplete() {
+                    out.degraded_reasons.push(format!("{}: {}", row.id, row.assessment.reason_codes.join(",")));
+                }
+                out.reports.push(RuleReport {
+                    engine: $engine.into(),
+                    rule_id: row.id.into(),
+                    title: row.title.into(),
+                    discipline: row.discipline.into(),
+                    violation_total: row.violation_total,
+                    truncated: row.truncated,
+                    precise: ($precise)(&*row),
+                    assessment: row.assessment.clone(),
+                });
+            }
+        };
+    }
     for engine in engines_to_run {
         if is_cancelled(cancel_rx) {
             out.cancelled = true;
@@ -656,12 +862,13 @@ async fn run_engines_pass(
         match engine.as_str() {
             ENGINE_SPATIAL => {
                 let options = RunOptions {
+                    keep_all_findings: !preview,
                     precise: plan.precise,
                     scope: plan.scope_refnos.clone(),
                     threshold_overrides: spatial_threshold_overrides.clone(),
                     source_filter: spatial_source_filter.clone(),
                 };
-                let resp = if let Some((ref snapshot, ref memo_attrs)) = preloaded_spatial {
+                let mut resp = if let Some((ref snapshot, ref memo_attrs)) = preloaded_spatial {
                     let (rules, unknown) = select_rules(engine_ids.as_deref());
                     let init_warns: Vec<String> = unknown
                         .iter()
@@ -683,8 +890,10 @@ async fn run_engines_pass(
                     out.spatial_truncated = true;
                     out.degraded_reasons.push("spatial findings truncated at per-rule cap".to_string());
                 }
-                out.warnings.extend(resp.warnings);
+                out.warnings.extend(resp.warnings.iter().cloned());
+                collect_rows!(ENGINE_SPATIAL, resp, |r: &crate::RuleResultJson| r.precise.clone());
                 out.findings.extend(normalize_spatial_results(run_id, &resp.results, &mut next_seq));
+                if preview { out.preview.spatial = Some(resp); }
             }
             ENGINE_BRAN => {
                 let bran_implicitly_all = plan.rules_by_engine.get(ENGINE_BRAN).is_none_or(Option::is_none);
@@ -693,6 +902,8 @@ async fn run_engines_pass(
                     host,
                     engine_ids,
                     plan.scope_refnos.clone(),
+                    plan.bran_refno,
+                    limit,
                     effective_respect_scope,
                     Arc::clone(&ctx.attrs),
                     ctx.mbd_service.clone(),
@@ -700,7 +911,7 @@ async fn run_engines_pass(
                 )
                 .await
                 {
-                    Ok(Some(resp)) => {
+                    Ok(Some(mut resp)) => {
                         out.engines_succeeded += 1;
                         out.rules_run += resp.rules_run;
                         if resp.brans_failed > 0 {
@@ -712,8 +923,12 @@ async fn run_engines_pass(
                         if resp.results.iter().any(|r| r.truncated) {
                             out.degraded_reasons.push("bran findings truncated at per-rule cap".to_string());
                         }
-                        out.warnings.extend(resp.warnings);
+                        out.warnings.extend(resp.warnings.iter().cloned());
+                        collect_rows!(ENGINE_BRAN, resp, |_| None);
                         out.findings.extend(normalize_bran_results(run_id, &resp.results, &mut next_seq));
+                        if preview {
+                            out.preview.bran = Some(resp);
+                        }
                     }
                     Ok(None) => {
                         out.cancelled = true;
@@ -729,20 +944,19 @@ async fn run_engines_pass(
                 }
             }
             ENGINE_ROOMS => {
-                if plan.scope_refnos.is_some() {
-                    out.warnings.push(
-                        "rooms 引擎当前按全项目房间评测，忽略 scope 范围过滤".to_string(),
-                    );
-                }
-                match room_rules::run_with_host(host, engine_ids, Arc::clone(&ctx.attrs)).await {
-                    Ok(resp) => {
+                match room_rules::run_with_host_limited(host, engine_ids, Arc::clone(&ctx.attrs), limit).await {
+                    Ok(mut resp) => {
                         out.engines_succeeded += 1;
                         out.rules_run += resp.rules_run;
                         if resp.results.iter().any(|r| r.truncated) {
                             out.degraded_reasons.push("rooms findings truncated at per-rule cap".to_string());
                         }
-                        out.warnings.extend(resp.warnings);
+                        out.warnings.extend(resp.warnings.iter().cloned());
+                        collect_rows!(ENGINE_ROOMS, resp, |_| None);
                         out.findings.extend(normalize_room_results(run_id, &resp.results, &mut next_seq));
+                        if preview {
+                            out.preview.rooms = Some(resp);
+                        }
                     }
                     Err(err) => {
                         out.engines_failed += 1;
@@ -754,14 +968,16 @@ async fn run_engines_pass(
                 }
             }
             ENGINE_ATTRS => {
-                let resp = attr_rules::run_with_host(host, engine_ids, plan.scope_refnos.clone(), Arc::clone(&ctx.attrs)).await;
+                let mut resp = attr_rules::run_with_host_limited(host, engine_ids, plan.attr_refnos.clone(), Arc::clone(&ctx.attrs), limit).await;
                 out.engines_succeeded += 1;
                 out.rules_run += resp.rules_run;
                 if resp.results.iter().any(|r| r.truncated) {
                     out.degraded_reasons.push("attrs findings truncated at per-rule cap".to_string());
                 }
-                out.warnings.extend(resp.warnings);
+                out.warnings.extend(resp.warnings.iter().cloned());
+                collect_rows!(ENGINE_ATTRS, resp, |_| None);
                 out.findings.extend(normalize_attr_results(run_id, &resp.results, &mut next_seq));
+                if preview { out.preview.attrs = Some(resp); }
             }
             _ => {}
         }
@@ -770,6 +986,13 @@ async fn run_engines_pass(
     if is_cancelled(cancel_rx) {
         out.cancelled = true;
     }
+    for finding in &mut out.findings {
+        if finding.kind == "violation" {
+            if let Some(severity) = pack.overrides.get(&finding.rule_id).and_then(|ov| ov.severity) {
+                finding.severity = severity.as_str().into();
+            }
+        }
+    }
     out
 }
 
@@ -777,7 +1000,7 @@ async fn finalize_and_persist_findings(
     store: &RuleCheckStore,
     mut record: CheckRunRecord,
     mut findings: Vec<CheckRunFinding>,
-    active_pack: &RulePackRecord,
+    reports: Vec<RuleReport>,
     rules_run: usize,
     engines_attempted: usize,
     engines_succeeded: usize,
@@ -786,16 +1009,12 @@ async fn finalize_and_persist_findings(
     degraded_reasons: Vec<String>,
     started: Instant,
 ) {
-    for finding in &mut findings {
-        if let Some(sev) = active_pack
-            .overrides
-            .get(&finding.rule_id)
-            .and_then(|ov| ov.severity)
-        {
-            finding.severity = sev.as_str().to_string();
-        }
+    findings.sort_by(|a, b| {
+        (&a.engine, &a.rule_id, &a.kind, &a.fingerprint).cmp(&(&b.engine, &b.rule_id, &b.kind, &b.fingerprint))
+    });
+    for (i, row) in findings.iter_mut().enumerate() {
+        row.seq = i as i64;
     }
-
     if engines_attempted > 0 && engines_succeeded == 0 && engines_failed > 0 {
         record.status = CheckRunStatus::Failed;
         record.summary = CheckRunSummary { rules_run, degraded_reasons,..Default::default() };
@@ -808,7 +1027,32 @@ async fn finalize_and_persist_findings(
         return;
     }
 
-    if let Err(err) = store.insert_findings_batch(&findings).await {
+    let mut summary = summarize_pass(&findings, reports, degraded_reasons.clone(), true);
+    summary.automatic_scope = record.engines.len() == ALL_ENGINES.len()
+        && record.rules.is_none()
+        && record.scope.is_none()
+        && record.attr_refnos.is_none()
+        && record.bran_refno.is_none();
+    if let Some(stats) = record.delta_stats.as_mut() {
+        stats.verify_comparison(&summary);
+        if !stats.comparable {
+            record.warnings.push("基线不可用或本次覆盖不完整，增量变化不可比较".into());
+        }
+    }
+    let persistence_started = Instant::now();
+    let write = async {
+        anyhow::ensure!(summary.details_complete, "明细数量不完整，拒绝发布");
+        store.insert_findings_batch(&findings).await?;
+        anyhow::ensure!(
+            store.count_findings(&record.run_id).await? == findings.len(),
+            "写入数量与校验结果不一致"
+        );
+        summary.indexed_findings = true;
+        summary.persistence_ms = persistence_started.elapsed().as_millis() as u64;
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(err) = write {
         if let Err(derr) = store.delete_findings_for_run(&record.run_id).await {
             log::warn!("[rule_check.orchestrator] cleanup partial findings after insert error failed: {derr:#}");
         }
@@ -822,17 +1066,26 @@ async fn finalize_and_persist_findings(
         return;
     }
 
-    let final_status = if degraded_reasons.is_empty() {
+    let final_status = if summary.coverage_complete() {
         CheckRunStatus::Completed
     } else {
         CheckRunStatus::Degraded
     };
-    record.summary = summarize_findings(&findings, rules_run, degraded_reasons);
+    record.summary = summary;
     record.status = final_status;
     record.finished_at = Some(Utc::now().to_rfc3339());
     record.elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     match store.update_run_if_active(&record).await {
-        Ok(true) => {}
+        Ok(true) => {
+            if record.reusable_coverage() && record.summary.automatic_scope && !record.watermarks.is_empty()
+                && crate::readiness::snapshot_dbnum_watermarks().await.is_ok_and(|w| record.matches_watermarks(&w))
+                && store.get_active_rule_pack(&record.project).await.is_ok_and(|pack| record.rule_pack_revision == pack.revision && record.rule_pack_checksum.as_deref() == Some(pack.checksum.as_str()))
+            {
+                if let Err(err) = store.reconcile_waivers_for_findings(&findings, Utc::now(), true).await {
+                    log::warn!("规则豁免状态更新失败: {err:#}");
+                }
+            }
+        }
         Ok(false) => {
             if let Err(derr) = store.delete_findings_for_run(&record.run_id).await {
                 log::warn!("[rule_check.orchestrator] cleanup findings after concurrent cancel failed: {derr:#}");
@@ -856,7 +1109,6 @@ async fn execute_delta_run_task(
     ctx: RunExecutionContext,
     readiness: ReadinessAuditReport,
     active_pack: RulePackRecord,
-    pack_load_degraded: Option<String>,
     cancel_rx: watch::Receiver<bool>,
 ) {
     let plan = &delta_plan.run_plan;
@@ -880,9 +1132,6 @@ async fn execute_delta_run_task(
     }
 
     let mut base_degraded_reasons: Vec<String> = Vec::new();
-    if let Some(reason) = pack_load_degraded {
-        base_degraded_reasons.push(reason);
-    }
     if record.readiness_status != ReadinessStatus::Passed {
         base_degraded_reasons.push(format!("preflight_readiness={}", record.readiness_status.as_str()));
     }
@@ -944,6 +1193,11 @@ async fn execute_delta_run_task(
             Ok(()) => {
                 record.parent_run_id = Some(base.run_id.clone());
                 match store.list_all_findings_for_run(&base.run_id).await {
+                    Ok(rows) if rows.len() != base.summary.total_findings + base.summary.pending_count
+                        || rows.iter().enumerate().any(|(i, row)| row.seq != i as i64 || row.run_id != base.run_id) => {
+                        record.parent_run_id = None;
+                        fallback_reason = Some("baseline_findings_incomplete".into());
+                    }
                     Ok(rows) => {
                         baseline_findings = rows;
                         has_compatible_baseline = true;
@@ -966,6 +1220,7 @@ async fn execute_delta_run_task(
     }
 
     let mut stats = DeltaRunStats {
+        comparable: false,
         baseline_run_id: record.parent_run_id.clone(),
         changed_count: delta_plan.changed_refnos.len(),
         seed_count: 0,
@@ -984,6 +1239,10 @@ async fn execute_delta_run_task(
     //    先仅执行 spatial 增量并核对截断/上限，通过后再执行非空间引擎，避免回退时重跑 BRAN/rooms/attrs。
     let spatial_selected = plan.engines.iter().any(|e| e == ENGINE_SPATIAL)
         && !matches!(readiness.engine_readiness.get(ENGINE_SPATIAL), Some(ReadinessStatus::Uncheckable));
+    // 精算候选限额是全局的，局部执行无法恢复未变部分的候选证据和限额分配。
+    if fallback_reason.is_none() && plan.precise {
+        fallback_reason = Some("precise_requires_complete_candidates".into());
+    }
     if fallback_reason.is_none() && !spatial_selected {
         fallback_reason = Some("non_spatial_engines_full_eval".to_string());
     }
@@ -1026,6 +1285,10 @@ async fn execute_delta_run_task(
                 }
                 if !snapshot.ready {
                     fallback_reason = Some("spatial_tree_not_ready".to_string());
+                } else if !snapshot.opening_gaps.is_empty() {
+                    // Do not treat missing geometry as a resolved finding or reuse a local cone.
+                    reusable_spatial_snapshot = Some((snapshot, memo_attrs));
+                    fallback_reason = Some("opening_coverage_incomplete".to_string());
                 } else if snapshot.tube_read_failed {
                     fallback_reason = Some("tube_index_read_failed".to_string());
                 } else {
@@ -1080,11 +1343,10 @@ async fn execute_delta_run_task(
                                     Some(&spatial_only),
                                     &ctx,
                                     &readiness,
-                                    &disabled_ids,
-                                    &spatial_threshold_overrides,
+                                    &active_pack,
                                     Some(Arc::new(cone.dirty_cone.clone())),
                                     reusable_spatial_snapshot.clone(),
-                                    &cancel_rx,
+                                    &cancel_rx, false,
                                 )
                                 .await;
                                 if spatial_pass.cancelled {
@@ -1097,7 +1359,7 @@ async fn execute_delta_run_task(
                                 if spatial_pass.spatial_truncated {
                                     fallback_reason = Some("delta_spatial_truncated".to_string());
                                 } else {
-                                    // 先用 spatial 增量试合并以校验单规则 500 上限，通过后再跑其余非空间引擎
+                                    // 正式任务保留全部明细，增量合并不受预览行数限制。
                                     let non_spatial_engines: Vec<String> = plan
                                         .engines
                                         .iter()
@@ -1105,19 +1367,8 @@ async fn execute_delta_run_task(
                                         .cloned().collect();
                                     let full_replaced_engines: HashSet<String> =
                                         non_spatial_engines.iter().cloned().collect();
-                                    let spatial_probe_merge = merge_delta_findings(
-                                        &record.run_id,
-                                        &baseline_findings,
-                                        &spatial_pass.findings,
-                                        &cone.dirty_cone,
-                                        &monotone_ids,
-                                        &non_monotone_ids,
-                                        &full_replaced_engines,
-                                    );
-                                    if spatial_probe_merge.merged_rule_cap_exceeded {
-                                        fallback_reason =
-                                            Some("merged_rule_cap_exceeded".to_string());
-                                    } else {
+                                    {
+                                        let mut reports = spatial_pass.reports;
                                         let mut fresh_all = spatial_pass.findings;
                                         let mut warnings_all = spatial_pass.warnings;
                                         let mut degraded_all = base_degraded_reasons;
@@ -1135,11 +1386,10 @@ async fn execute_delta_run_task(
                                                 Some(&non_spatial_engines),
                                                 &ctx,
                                                 &readiness,
-                                                &disabled_ids,
-                                                &spatial_threshold_overrides,
+                                                &active_pack,
                                                 None,
                                                 None,
-                                                &cancel_rx,
+                                                &cancel_rx, false,
                                             )
                                             .await;
                                             warnings_all.extend(non_spatial_pass.warnings);
@@ -1151,6 +1401,7 @@ async fn execute_delta_run_task(
                                                 .await;
                                                 return;
                                             }
+                                            reports.extend(non_spatial_pass.reports);
                                             fresh_all.extend(non_spatial_pass.findings);
                                             attempted += non_spatial_pass.engines_attempted;
                                             succeeded += non_spatial_pass.engines_succeeded;
@@ -1168,6 +1419,17 @@ async fn execute_delta_run_task(
                                             &non_monotone_ids,
                                             &full_replaced_engines,
                                         );
+                                        for row in &mut reports {
+                                            if row.engine == ENGINE_SPATIAL {
+                                                let count = final_merge.findings.iter().filter(|f| f.rule_id == row.rule_id && f.kind == "violation").count();
+                                                row.violation_total = count;
+                                                row.assessment.retained_count = count;
+                                                let severity = row.assessment.severity.clone();
+                                                row.assessment.severity_counts.clear();
+                                                row.assessment.apply_severity(severity.as_deref(), count);
+                                                row.assessment.refresh(count);
+                                            }
+                                        }
                                         stats.added = final_merge.added;
                                         stats.resolved = final_merge.resolved;
                                         stats.unchanged = final_merge.unchanged;
@@ -1177,7 +1439,7 @@ async fn execute_delta_run_task(
                                             &store,
                                             record,
                                             final_merge.findings,
-                                            &active_pack,
+                                            reports,
                                             rules_run,
                                             attempted,
                                             succeeded,
@@ -1210,11 +1472,10 @@ async fn execute_delta_run_task(
         None,
         &ctx,
         &readiness,
-        &disabled_ids,
-        &spatial_threshold_overrides,
+        &active_pack,
         None,
         reusable_spatial_snapshot,
-        &cancel_rx,
+        &cancel_rx, false,
     )
     .await;
     if pass.cancelled {
@@ -1243,7 +1504,7 @@ async fn execute_delta_run_task(
         &store,
         record,
         pass.findings,
-        &active_pack,
+        pass.reports,
         pass.rules_run,
         pass.engines_attempted,
         pass.engines_succeeded,
@@ -1325,24 +1586,30 @@ async fn run_bran_engine(
     host: &dyn crate::host::RuleCheckHost,
     ids: Option<Vec<String>>,
     requested_scope: Option<Vec<RefU64>>,
+    single_branch: Option<RefU64>,
+    limit: usize,
     respect_scope: bool,
     attrs: Arc<dyn ElementAttributes>,
     mbd_service: Option<Arc<dyn DbSetProvider>>,
     cancel_rx: &watch::Receiver<bool>,
 ) -> anyhow::Result<Option<bran_rules::BranRunAllResponse>> {
-    let brans = host.read_tube_index().await?;
-    bran_rules::run_bran_batch_with_host(
+    let branch_refnos = match single_branch {
+        Some(branch) => vec![branch],
+        None => host.read_tube_index().await?.keys().copied().collect(),
+    };
+    bran_rules::run_bran_batch_with_host_limited(
         host,
         bran_rules::BranBatchRequest {
-            branch_refnos: brans.keys().copied().collect(),
+            branch_refnos,
             ids,
             requested_scope,
             respect_scope,
             attrs: Some(attrs),
             db_set_provider: mbd_service,
             cancel_rx: Some(cancel_rx),
-            include_skip_warnings: false,
+            include_skip_warnings: true,
         },
+        limit,
     )
     .await
 }
@@ -1385,6 +1652,75 @@ mod tests {
         assert_eq!(plan.rules_by_engine.get("spatial"), Some(&Some(vec!["layout-001".to_string()])));
         assert_eq!(plan.rules_by_engine.get("bran"), Some(&Some(vec!["hyd-007".to_string()])));
         assert_eq!(plan.scope_refnos.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn explicit_empty_and_unsupported_scopes_never_expand() {
+        for request in [
+            serde_json::json!({"engines":[]}),
+            serde_json::json!({"rules":[]}),
+            serde_json::json!({"scope":[]}),
+            serde_json::json!({"rules":["hvac-006"]}),
+            serde_json::json!({"engines":["rooms"], "scope":["7997/10"]}),
+            serde_json::json!({"engines":["attrs","spatial"], "scope":["7997/10"]}),
+            serde_json::json!({"rules":["hvac-006"],"attr_refnos":["1/1","1_1"]}),
+            serde_json::json!({"engines":["spatial"], "bran_refno":"1/1"}),
+        ] {
+            let params = serde_json::from_value(request.clone()).unwrap();
+            assert!(validate_create_run_params(&params).is_err(), "{request}");
+        }
+        let plan = validate_create_run_params(
+            &serde_json::from_value(serde_json::json!({
+                "rules":["hvac-006"], "attr_refnos":["24381/3","24381/1","24381/3"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let refs = plan.attr_refnos.unwrap();
+        assert_eq!(refs.len(), 3);
+        assert_eq!(refs[0], refs[2]);
+        assert_ne!(refs[0], refs[1]);
+    }
+
+    #[test]
+    fn batch_requires_positive_evidence_but_manual_does_not_block_automatic() {
+        use crate::coverage::{Assessment, Coverage, Verdict};
+        let row = |checked, missing, violations| {
+            let mut c = Coverage::checked("bran", checked);
+            c.miss("missing_db", missing);
+            RuleReport {
+                assessment: Assessment::new(c, "", violations, violations),
+                violation_total: violations,
+                ..Default::default()
+            }
+        };
+        let mut manual = row(0, 0, 0);
+        manual.assessment.verdict = Verdict::ManualRequired;
+        assert_eq!(overall(&[row(10, 2, 0)], false), Verdict::Partial);
+        assert_eq!(overall(&[row(0, 1, 0)], false), Verdict::Uncheckable);
+        assert_eq!(overall(&[row(10, 2, 1)], true), Verdict::Violated);
+        assert_eq!(overall(&[row(10, 0, 0)], true), Verdict::Partial);
+        assert_eq!(overall(&[row(0, 0, 0)], false), Verdict::NotApplicable);
+        assert_eq!(overall(&[manual.clone()], false), Verdict::ManualRequired);
+        assert_eq!(overall(&[row(10, 0, 0), manual], false), Verdict::Passed);
+        assert_ne!(overall(&[], false), Verdict::Passed);
+    }
+
+    #[test]
+    fn preview_severities_include_omitted_rows_and_respect_overrides() {
+        use crate::coverage::{Assessment, Coverage};
+        let mut row = RuleReport {
+            rule_id: "layout-001".into(),
+            engine: "spatial".into(),
+            violation_total: 501,
+            truncated: true,
+            assessment: Assessment::new(Coverage::checked("source", 501), "test", 501, 500),
+            ..Default::default()
+        };
+        row.assessment.apply_severity(Some("warning"), 501);
+        let summary = summarize_pass(&[], vec![row], Vec::new(), false);
+        assert_eq!(summary.by_severity["warning"], 501);
+        assert!(!summary.details_complete);
     }
 
     #[test]

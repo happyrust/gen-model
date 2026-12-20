@@ -203,6 +203,9 @@ export function collabCandidateSite(server, site, code) {
     backend: (site && site.backend) || 'unknown',
     backendPort: backendPort,
     configGroupId: configGroupId,
+    writeGuard: site?.writeGuard,
+    config: site?.config,
+    managementIssue: site?.managementIssue,
     group: group,
     groupRev: group && group.rev != null ? Number(group.rev) : null,
     parseError: !!(site && site.parseError),
@@ -315,6 +318,7 @@ export function collabBrokerChoices(servers) {
 
 export function collabMemberBlock(site, groupId) {
   const backend = site && site.backend;
+  if (site?.managementIssue) return site.managementIssue;
   if (backend === 'down') return '后端没在跑';
   if (backend === 'unsupported') return '后端版本不支持异地协同';
   if (backend === 'unknown') return '没读到后端是否支持';
@@ -437,6 +441,9 @@ export function collabMemberBody(plan, member, secrets, checkOnly) {
     advertise_base: m.advertise_base,
     check_only: !!checkOnly
   };
+  for (const key of ['detect_interval_secs', 'manifest_interval_secs', 'backup_keep', 'inbox_max_attempts', 'require_signature', 'readonly_copies']) {
+    if (m.config?.[key] != null) body[key] = m.config[key];
+  }
   if (s.broker_password != null) body.broker.password = s.broker_password;
   if (s.shared_secret != null) body.shared_secret = s.shared_secret;
   return body;
@@ -487,12 +494,8 @@ export function planSteps(plan) {
   };
   const fail = mode === 'retry' ? p.failure : null;
   const original = p.retryMode || mode;
-  if (fail?.phase === 'broker') {
-    pushBroker(fail.op === 'broker.start' || original !== 'create' && original !== 'retry'
-      ? [fail.op] : ['broker.account', 'broker.start']);
-  } else if (!fail) {
-    if (original === 'create') pushBroker(['broker.account', 'broker.start']);
-    else if (original === 'rotate' || !p.secrets || p.forceRotate) pushBroker(['broker.account']);
+  if (fail?.phase === 'broker' || (!fail && (original === 'create' || original === 'rotate' || !p.secrets || p.forceRotate))) {
+    pushBroker(['broker.account']);
   }
   for (const m of members) {
     if (fail?.phase === 'broker' && p.continueMembers === false) continue;
@@ -514,11 +517,13 @@ export function collabRetryPlan(plan, result, onlyMember) {
     revSame: true,
     plannedRev: plan && plan.plannedRev,
     activated_at: prev,
+    generations: result?.generations,
     continueMembers: false,
     failure: null,
     secrets: plan && plan.secrets
   };
   if (result?.brokerError?.op === 'validate') return null;
+  if (result?.preflightError) return { ...plan, mode: next.retryMode, failure: null };
   if (result && result.brokerError && !onlyMember) {
     next.failure = { phase: 'broker', op: result.brokerError.op };
     next.continueMembers = true;
@@ -534,6 +539,7 @@ export function collabRetryPlan(plan, result, onlyMember) {
   if (!members[key] || members[key].ok !== false) return null;
   next.failure = { phase: 'member', member: key, op: members[key].failedOp };
   const prevSteps = (result && result.steps) || [];
+  next.brokerReady = result?.brokerReady;
   const prevMembers = (result && result.members) || {};
   next.priorSteps = prevSteps.filter(s => s?.member && s.ok !== false);
   next.priorMembers = {};
@@ -579,7 +585,7 @@ export function collabWithoutMember(plan, memberKey) {
   return Object.assign({}, plan, { members: members, plannedRev: collabPlanRev(members) });
 }
 
-export function convergence(statuses, peers, n) {
+export function convergence(statuses, peers, n, locations) {
   const want = Number(n) || 0;
   const st = Array.isArray(statuses) ? statuses : [];
   const ps = Array.isArray(peers) ? peers : [];
@@ -589,13 +595,22 @@ export function convergence(statuses, peers, n) {
     const s = st[i];
     const who = (s && s.location) || ('成员' + (i + 1));
     if (!s) { reasons.push(who + ' 没有状态'); continue; }
+    if (s.pending_activation) reasons.push(who + ' 新配置尚未应用');
     const pub = s.publisher && s.publisher.state;
     const sub = s.subscriber && s.subscriber.state;
     if (pub !== 'connected' || sub !== 'connected') reasons.push(who + ' 还没连上');
     const peer = ps[i];
     if (!peer) { reasons.push(who + ' 没有对端清单'); continue; }
-    if (Number(peer.total) !== want - 1) reasons.push(who + ' 的对端数不是 ' + (want - 1));
-    if (!Array.isArray(peer.warnings) || peer.warnings.length) reasons.push(who + ' 还有冲突警告');
+    const expected = locations?.filter((_, index) => index !== i);
+    if (expected) {
+      if (!s.active || collabCodeKey(s.location) !== collabCodeKey(locations[i])) reasons.push(who + ' 的运行身份未确认');
+      if (expected.length) {
+        const issue = manifestIssue(peer, expected);
+        if (issue) reasons.push(who + ' ' + issue);
+      }
+    } else if (Number(peer.total) !== want - 1) reasons.push(who + ' 的对端数不是 ' + (want - 1));
+    if (!Array.isArray(peer.warnings) || peer.warnings.some(w => w.kind !== 'stale' || !locations ||
+      locations.some(loc => collabCodeKey(loc) === collabCodeKey(w.location)))) reasons.push(who + ' 还有冲突警告');
   }
   return { ok: reasons.length === 0, reasons: reasons };
 }
@@ -603,6 +618,7 @@ export function convergence(statuses, peers, n) {
 export function collabRelayWord(status) {
   if (status?.configured == null) return { cls: 'dis', text: '状态未知' };
   if (!status.configured) return { cls: 'dis', text: '未配置' };
+  if (status.pending_activation && status.intent !== 'stopped') return { cls: 'warn', text: '待应用' };
   if (status.active && status.intent === 'active') {
     const sides = [status.publisher?.state, status.subscriber?.state];
     if (sides.includes('disconnected')) return { cls: 'warn', text: '连接断开' };
@@ -620,6 +636,20 @@ export function collabConnWord(side) {
   if (side.state === 'connected') return { cls: 'ok', text: '已连接' };
   if (side.state === 'disconnected') return { cls: 'bad', text: '断开' };
   return { cls: 'off', text: '未运行' };
+}
+
+export function manifestIssue(peers, expected) {
+  if (!Array.isArray(peers?.items)) return '清单未知';
+  const items = expected ? peers.items.filter(it => expected.some(loc => collabCodeKey(loc) === collabCodeKey(it?.location))) : peers.items;
+  if (expected?.length === 0) return '无对端';
+  if (!items.length || expected?.some(loc => !items.some(it => collabCodeKey(it?.location) === collabCodeKey(loc)))) return '缺少清单';
+  for (const item of items) {
+    if (!item || item.parse_error || !Array.isArray(item.lag)) return '清单解析失败';
+    if (item.outcome && item.outcome !== 'ok') return '清单被拒收';
+    if (item.stale) return '清单过期' + (item.age_secs == null ? '' : ' · ' + item.age_secs + ' 秒前');
+    if (item.lag.some(row => row?.status === 'no_local_watermark')) return '缺少本地水位';
+  }
+  return '';
 }
 
 export function collabLagSummary(peers) {
@@ -645,9 +675,10 @@ export function collabLagSummary(peers) {
   return { behind: behind, maxLag: maxLag };
 }
 
-export function collabLagText(peers) {
+export function collabLagText(peers, expected) {
   if (!Array.isArray(peers?.items)) return '—';
-  const lag = collabLagSummary(peers);
+  const lag = collabLagTotals([{ snap: { peers }, expected }]);
+  if (lag.issue) return (lag.behind ? '已知 ' + lag.behind + ' 个库 · ' : '') + lag.issue;
   const max = lag.maxLag == null ? '—' : String(lag.maxLag);
   return String(lag.behind) + ' / ' + max;
 }
@@ -717,6 +748,10 @@ export function collabOpLabel(op) {
     'broker.start': '启动中继',
     'broker.delete-account': '删除中继账号',
     'broker.status': '看中继状态',
+    prepare: '预留站点',
+    verify: '复核组版本和配置',
+    release: '释放站点',
+    'broker.verify': '核对账号归属',
     config: '下发成员配置',
     group: '写入组定义',
     'test-broker': '探测中继',
@@ -749,204 +784,228 @@ export function collabSameMember(site, member) {
   return collabCodeKey(site.site || site.name) === collabCodeKey(member.site);
 }
 
-export function collabStepRequest(step, plan, secrets) {
-  const op = step.op;
-  const p = plan || {};
-  if (op === 'broker.account') {
-    return { op: op, method: 'PUT', path: '/v1/broker/accounts', site: '', base: collabApiBase(p.broker), body: { group_id: p.group_id, password: secrets && secrets.broker_password } };
-  }
-  if (op === 'broker.start') {
-    return { op: op, method: 'POST', path: '/v1/broker/start', site: '', base: collabApiBase(p.broker), body: { port: Number((p.broker && p.broker.port) || 1883), bind: '0.0.0.0' } };
-  }
-  if (op === 'broker.delete-account') {
-    return { op: op, method: 'DELETE', path: '/v1/broker/accounts', site: '', base: collabApiBase(p.broker), body: { group_id: p.group_id } };
-  }
-  if (op === 'broker.status') {
-    const port = Number((p.broker && p.broker.port) || 1883);
-    return { op: op, method: 'GET', path: '/v1/broker/status?port=' + encodeURIComponent(String(port)), site: '', base: collabApiBase(p.broker) };
-  }
-  const m = collabMemberByKey(p, step.member) || {};
-  const common = { op: op, site: collabSiteArg(m), base: collabApiBase(m), member: step.member };
-  if (op === 'config') return Object.assign(common, { method: 'PUT', path: '/v1/collab/config', body: collabMemberBody(p, m, secrets, false) });
-  if (op === 'group') {
-    const rev = p.plannedRev != null ? p.plannedRev : collabPlanRev(p.members);
-    const built = p.groupDoc || collabBuildGroup(p, { rev: rev }, p.updated_at || '');
-    const group = collabStripSecrets(built);
-    const expect = m.groupRev == null || m.groupRev === '' ? null : Number(m.groupRev);
-    return Object.assign(common, { method: 'PUT', path: '/v1/collab/group', body: { group: group, expect_rev: expect } });
-  }
-  if (op === 'test-broker') {
-    return Object.assign(common, {
-      method: 'POST', path: '/v1/collab/test-broker',
-      body: {
-        host: m.broker_host,
-        port: Number((p.broker && p.broker.port) || 1883),
-        username: collabUsername(p.group_id),
-        password: secrets && secrets.broker_password,
-        group_id: p.group_id
-      }
-    });
-  }
-  if (op === 'activate' || op === 'stop' || op === 'push' || op === 'pull') {
-    const path = op === 'activate' ? '/v1/collab/activate' : op === 'stop' ? '/v1/collab/stop' : op === 'push' ? '/v1/collab/push' : '/v1/collab/pull';
-    return Object.assign(common, { method: 'POST', path: path, body: {} });
-  }
-  if (op === 'delete-config') return Object.assign(common, { method: 'DELETE', path: '/v1/collab/config' });
-  if (op === 'delete-group') return Object.assign(common, { method: 'DELETE', path: '/v1/collab/group' });
-  if (op === 'status' || op === 'peers' || op === 'doctor') {
-    const path = op === 'status' ? '/v1/collab/status' : op === 'peers' ? '/v1/collab/peers' : '/v1/collab/doctor';
-    return Object.assign(common, { method: 'GET', path: path });
-  }
-  return Object.assign(common, { method: 'GET', path: '/v1/collab/status' });
+function memberRequest(m, op, body) {
+  return { op, site: collabSiteArg(m), base: collabApiBase(m), member: collabMemberKey(m),
+    method: body === undefined ? 'GET' : 'POST', path: '/v1/collab/' + op, body };
 }
 
-export function collabCoverRequest(site, latest) {
-  const expect = site && site.group && site.group.rev != null && !site.parseError ? Number(site.group.rev) : null;
-  return {
-    op: 'group',
-    method: 'PUT',
-    path: '/v1/collab/group',
-    site: collabSiteArg(site),
-    base: collabApiBase(site),
-    member: collabMemberKey(site),
-    body: { group: collabStripSecrets(latest), expect_rev: expect }
-  };
+function operationFor(plan, steps) {
+  const kind = plan.retryMode || plan.mode;
+  const operationId = collabHex(16, bytes => crypto.getRandomValues(bytes));
+  const target = plan.groupDoc || collabBuildGroup(plan, { rev: plan.plannedRev }, plan.updated_at);
+  const stations = {};
+  const original = plan.members.find(x => x.group)?.group;
+  for (const m of plan.members) {
+    const key = collabMemberKey(m);
+    const actions = steps.filter(x => x.member === key && x.op !== 'test-broker').map(x => x.op);
+    if (m.managementIssue || m.writeGuard?.protocol !== 1 || !m.site || !m.origin || stations[key]) {
+      throw new Error(m.managementIssue || '无法核实站点身份和管理版本，请刷新后重试');
+    }
+    if (kind !== 'cover' && m.group && (m.group.rev !== original.rev ||
+        collabGroupSig(m.group) !== collabGroupSig(original))) {
+      throw new Error('各站点的组定义不一致，请先核对组版本');
+    }
+    stations[key] = {
+      site: m.site, project_code: plan.project_code, group_id: plan.group_id, location: m.location,
+      kind, actions, expected: { group: m.group || null, write_guard: m.writeGuard },
+      target: kind === 'dissolve' ? null : ['rotate', 'start', 'stop'].includes(kind) ? m.group : target,
+      confirm: kind === 'dissolve' ? plan.confirm : null
+    };
+  }
+  const broker = steps.some(x => x.phase === 'broker') ? {
+    operation_id: operationId, project_code: plan.project_code, group_id: plan.group_id, kind,
+    port: Number(plan.broker?.port), expected: plan.broker?.state?.write_guard,
+    ensure_running: kind !== 'dissolve'
+  } : null;
+  if (broker && (broker.expected?.protocol !== 1 || !plan.broker.origin)) throw new Error('无法核实中继管理版本，已保留原账号');
+  // 用独立副本固定整个操作，包括重试时不再修改的条件和成员列表。
+  return JSON.parse(JSON.stringify({ id: operationId, stations, broker }));
+}
+
+function managementRequest(plan, m, phase, action, input = null) {
+  const op = plan.operation;
+  const req = memberRequest(m, 'management', {
+    operation_id: op.id, phase, plan: op.stations[collabMemberKey(m)], action, input
+  });
+  req.op = action || phase;
+  return req;
+}
+
+function brokerRequest(plan, phase) {
+  const b = plan.operation.broker;
+  const remove = b.kind === 'dissolve';
+  const body = { ...b, phase };
+  if (phase === 'apply' && !remove) body.password = plan.secrets?.broker_password;
+  return { method: 'POST', path: '/v1/broker/management', base: collabApiBase(plan.broker), site: '',
+    op: phase === 'verify' ? 'broker.verify' : remove ? 'broker.delete-account' : 'broker.account', body };
+}
+
+function applied(data, target) {
+  return !!target && data?.active === true && data.running_generation === target &&
+    data.config_generation === target && data.pending_activation === false;
 }
 
 export async function collabPollActivate(step, plan, secrets, call, io) {
   const limit = io && io.activateWaitMs != null ? io.activateWaitMs : 120000;
   const gap = io && io.activateGapMs != null ? io.activateGapMs : 5000;
   const t0 = Date.now();
-  const statusReq = collabStepRequest({ op: 'status', phase: 'member', member: step.member }, plan, secrets);
+  const statusReq = memberRequest(collabMemberByKey(plan, step.member), 'status');
   for (;;) {
     const st = await call(statusReq);
     const data = collabUnwrap(st);
-    // 旧运行实例也可能 active。没有与本次写入匹配的回执时保留失败状态。
-    if (data && data.active) {
-      if (!step.expected_generation || data.running_generation !== step.expected_generation ||
-          data.config_generation !== step.expected_generation || data.pending_activation !== false) return null;
-      return { data: { activated_at: data.activated_at || '', active: true }, polled: true };
-    }
+    if (applied(data, step.expected_generation)) return { data, polled: true };
+    if (!step.expected_generation || data?.config_generation !== step.expected_generation) return null;
+    if (io?.alive && !io.alive()) return null;
     if (Date.now() - t0 >= limit) return null;
     if (io && io.sleep) await io.sleep(gap);
     else await sleep(gap);
   }
 }
 
-export async function collabExecStep(step, plan, secrets, call, io) {
-  if (!step || step.op === 'converge') return {};
-  if (io && io.alive && io.alive() === false) {
-    const err = new Error('已离开这一页');
-    err.aborted = true;
-    throw err;
+async function execute(step, plan, io, result, completed) {
+  const { op, member: key } = step;
+  if (io.alive && !io.alive()) throw Object.assign(new Error('操作已取消'), { aborted: true });
+  if (step.phase === 'broker') {
+    const b = collabUnwrap(await io.call(brokerRequest(plan, 'apply')));
+    if (b.verified !== true || b.username !== collabUsername(plan.group_id)) throw new Error('未收到托管账号回执');
+    if (op === 'broker.delete-account') {
+      if (!b.removed) throw new Error('账号清理未完成，请重试');
+    } else {
+      if (!b.running || b.desired !== 'running' || b.port !== Number(plan.broker.port) || !(b.reloaded || b.started)) {
+        throw new Error('未确认中继已经载入账号并运行，请核对中继状态');
+      }
+      result.brokerReady = true;
+    }
+    return;
   }
-  const req = collabStepRequest(step, plan, secrets);
-  if (step.op === 'group' && plan && plan.mode === 'retry') {
-    const got = await call({ op: 'group-get', method: 'GET', path: '/v1/collab/group', site: req.site, base: req.base, member: req.member });
-    const g = collabGroupOf(got);
-    // 响应可能丢失，也可能有其他人同时改组。只跳过已完成的同一份写入，保留原请求的版本条件。
-    const { group, expect_rev } = req.body;
-    if (g && g.rev === group.rev && collabGroupSig(g) === collabGroupSig(group)) return got;
-    if (got?.parse_error || got?.data?.parse_error || (g?.rev ?? null) !== expect_rev ||
-        (g && (g.rev >= group.rev || collabCodeKey(g.group_id) !== collabCodeKey(group.group_id) ||
-          collabCodeKey(g.project_code) !== collabCodeKey(group.project_code)))) {
-      throw new Error('组定义已变化或无法核实，请返回工程列表刷新后核对。');
+  const m = collabMemberByKey(plan, key);
+  if (!m) throw new Error('找不到成员');
+  if (op === 'push' || op === 'pull') return io.call(memberRequest(m, op, {}));
+  if (op === 'test-broker') {
+    if (completed?.includes('activate')) return;
+    const data = collabUnwrap(await io.call(memberRequest(m, op, {
+      host: m.broker_host, port: Number(plan.broker.port), username: collabUsername(plan.group_id),
+      password: plan.secrets?.broker_password, group_id: plan.group_id
+    })));
+    if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || '中继探测没通过');
+    return;
+  }
+  const generation = result.generations[key];
+  let receipt;
+  if (completed?.includes(op)) {
+    if (op !== 'activate') return;
+    receipt = { replayed: true };
+  } else {
+    const input = op === 'config' ? collabMemberBody(plan, m, plan.secrets, false) : null;
+    try {
+      receipt = collabUnwrap(await io.call(managementRequest(plan, m, 'apply', op, input)));
+      if (!receipt.completed?.includes(op)) throw new Error('未收到该步骤的执行回执');
+    } catch (e) {
+      if (op !== 'activate' || !collabActivateUncertain(e)) throw e;
+      const polled = await collabPollActivate({ ...step, expected_generation: generation }, plan, null, io.call, io);
+      if (!polled) throw e;
+      receipt = polled.data;
     }
   }
-  try {
-    const res = await call(req);
-    if (step.op === 'broker.start') {
-      const st = collabUnwrap(res);
-      if (st && st.running === false) throw new Error(st.last_error || '中继没启动');
+  if (op === 'config') {
+    if (!receipt.config?.generation || !(receipt.saved || receipt.replayed)) throw new Error('未收到保存后的配置代次');
+    result.generations[key] = receipt.config.generation;
+  }
+  if (op === 'activate') {
+    const status = receipt.replayed ? collabUnwrap(await io.call(memberRequest(m, 'status'))) : receipt.status || receipt;
+    if (generation ? !applied(status, generation) : !(status.active && !status.pending_activation && !status.config_generation && !status.running_generation)) {
+      throw new Error('未确认目标配置已应用，请刷新核对后重试');
     }
-    if (step.op === 'test-broker') {
-      const data = collabUnwrap(res);
-      if (!data.reachable || data.subscribe_ok === false) throw new Error(data.message || '中继探测没通过');
-    }
-    return res;
-  } catch (e) {
-    if (e && e.aborted) throw e;
-    if ((step.op === 'delete-config' || step.op === 'delete-group' || step.op === 'broker.delete-account') && e && e.status === 404) return { removed: false };
-    if (step.op === 'activate' && collabActivateUncertain(e)) {
-      const polled = await collabPollActivate(step, plan, secrets, call, io);
-      if (polled) return polled;
-    }
-    throw e;
+    result.activated_at[key] = receipt.activated_at || status.activated_at;
   }
 }
 
 export async function collabRunSteps(steps, plan, io) {
-  const call = io && io.call;
-  const secrets = (plan && plan.secrets) || {};
-  const result = { ok: true, stopped: false, aborted: false, steps: [], members: {}, activated_at: {}, brokerError: null };
-  const prevAt = (plan && plan.activated_at) || {};
-  Object.keys(prevAt).forEach(k => { result.activated_at[k] = prevAt[k]; });
-  ((plan && plan.members) || []).forEach(m => { result.members[collabMemberKey(m)] = { ok: true, failedOp: '', message: '' }; });
-  const waves = [];
-  (steps || []).forEach(step => {
-    if (!step || step.op === 'converge') return;
-    const w = step.wave || 0;
-    while (waves.length <= w) waves.push([]);
-    waves[w].push(step);
-  });
-  for (let w = 0; w < waves.length; w++) {
-    const list = waves[w];
-    if (!list || !list.length) continue;
-    const grouped = new Map();
-    const order = [];
-    for (let i = 0; i < list.length; i++) {
-      const step = list[i];
-      const key = step.phase === 'broker' ? '\0broker' : step.member;
-      if (!grouped.has(key)) { grouped.set(key, []); order.push(key); }
-      grouped.get(key).push(step);
-    }
-    await Promise.all(order.map(async key => {
-      const seq = grouped.get(key);
-      for (let i = 0; i < seq.length; i++) {
-        if (result.aborted || (key === '\0broker' && result.stopped)) return;
-        const step = seq[i];
-        try {
-          const res = await collabExecStep(step, plan, secrets, call, io);
-          result.steps.push({ op: step.op, phase: step.phase, member: step.member || '', ok: true });
-          if (step.op === 'activate') {
-            const data = collabUnwrap(res);
-            if (data && data.activated_at) result.activated_at[key] = data.activated_at;
-          }
-          if (step.op === 'broker.account' && (plan.mode === 'rotate' || plan.retryMode === 'rotate') && collabAccountNeedsStart(res)) {
-            try {
-              await collabExecStep({ op: 'broker.start', phase: 'broker', member: '' }, plan, secrets, call, io);
-              result.steps.push({ op: 'broker.start', phase: 'broker', member: '', ok: true });
-            } catch (e2) {
-              if (e2 && e2.aborted) { result.aborted = true; result.ok = false; return; }
-              result.ok = false;
-              result.steps.push({ op: 'broker.start', phase: 'broker', member: '', ok: false, message: collabErrMessage(e2) });
-              result.stopped = true;
-              result.brokerError = { op: 'broker.start', message: collabErrMessage(e2) };
-              return;
+  const rows = steps.filter(s => s.op !== 'converge');
+  const managed = rows.some(s => !['push', 'pull'].includes(s.op));
+  const result = { ok: false, stopped: false, aborted: false, steps: [], members: {},
+    activated_at: { ...plan.activated_at }, generations: { ...plan.generations },
+    brokerError: null, brokerReady: !!plan.brokerReady };
+  const reservations = [];
+  const completed = {};
+  for (const step of rows) if (step.member) result.members[step.member] = { ok: false, skipped: true };
+  let stage = 'validate';
+  let current;
+  try {
+    if (managed) {
+      plan.operation ??= operationFor(plan, rows);
+      // 所有站点先预留、再复核。任何一个站点拒绝时都不能进入账号或成员写入。
+      for (const phase of ['prepare', 'verify']) {
+        stage = phase;
+        for (const m of plan.members) {
+          if (io.alive && !io.alive()) throw new Error('操作已取消');
+          current = m;
+          const key = collabMemberKey(m);
+          if (phase === 'prepare') reservations.push(m);
+          const data = collabUnwrap(await io.call(managementRequest(plan, m, phase)));
+          if (phase === 'prepare') {
+            const actions = plan.operation.stations[key].actions;
+            if (!data.prepared || !Array.isArray(data.completed) || data.completed.some((a, i) => a !== actions[i]) ||
+                (data.completed.includes('config') && !data.completed.includes('delete-config') && !data.generation)) {
+              throw new Error('站点未确认原计划或配置代次');
             }
-          }
-        } catch (e) {
-          if (e && e.aborted) { result.aborted = true; result.ok = false; return; }
-          result.ok = false;
-          result.steps.push({ op: step.op, phase: step.phase, member: step.member || '', ok: false, message: collabErrMessage(e) });
-          if (key === '\0broker') {
-            result.stopped = true;
-            result.brokerError = { op: step.op, message: collabErrMessage(e) };
-            return;
-          }
-          if (result.members[key]) result.members[key] = { ok: false, failedOp: step.op, message: collabErrMessage(e) };
-          return;
+            completed[key] = data.completed;
+            if (data.generation) result.generations[key] = data.generation;
+          } else if (!data.verified) throw new Error('组版本或配置未通过复核');
         }
       }
+      if (plan.operation.broker) {
+        current = null;
+        stage = 'broker.verify';
+        if (!collabUnwrap(await io.call(brokerRequest(plan, 'verify'))).verified) throw new Error('中继未确认账号归属');
+      }
+    }
+    result.ok = true;
+    for (const wave of [...new Set(rows.map(s => s.wave || 0))].sort((a, b) => a - b)) {
+      const batch = rows.filter(s => (s.wave || 0) === wave);
+      await Promise.all([...new Set(batch.map(s => s.member))].map(async key => {
+        for (const step of batch.filter(s => s.member === key)) {
+          try {
+            await execute(step, plan, io, result, completed[key]);
+            result.steps.push({ ...step, ok: true });
+            if (key) result.members[key] = { ok: true };
+          } catch (e) {
+            const message = collabErrMessage(e);
+            result.ok = false;
+            result.aborted ||= !!e.aborted;
+            result.steps.push({ ...step, ok: false, message });
+            if (key) result.members[key] = { ok: false, failedOp: step.op, message };
+            else {
+              result.stopped = true;
+              result.brokerError = { op: step.op, message };
+            }
+            return;
+          }
+        }
+      }));
+      if (!result.ok) break;
+    }
+    return collabApplyPrior(result, plan);
+  } catch (e) {
+    const message = collabErrMessage(e);
+    result.ok = false;
+    result.stopped = true;
+    result.preflightError = { op: stage, message, member: current && collabMemberKey(current) };
+    if (current) result.members[collabMemberKey(current)] = { ok: false, failedOp: stage, message };
+    else result.brokerError = { op: stage, message };
+    return collabApplyPrior(result, plan);
+  } finally {
+    const releases = await Promise.allSettled(reservations.map(async m => {
+      const data = collabUnwrap(await io.call(managementRequest(plan, m, 'release')));
+      if (data.reserved !== false) throw new Error('未确认释放');
     }));
-    if (result.stopped || result.aborted || !result.ok) return collabApplyPrior(result, plan);
+    result.releasePending = reservations.filter((_, i) => releases[i].status === 'rejected').map(m => m.location);
   }
-  return collabApplyPrior(result, plan);
 }
 
 export async function collabRunDeploy(plan, io) {
   const mode = plan && plan.mode;
-  if (mode !== 'retry') {
+  if (mode !== 'retry' && !(mode === 'rotate' && plan.members?.length === 1)) {
     const check = validateCollabPlan(plan);
     if (!check.ok) {
       return {
@@ -964,8 +1023,11 @@ export async function collabPrecheck(plan, secrets, call) {
   let brokerOk = false;
   let brokerMsg = '';
   try {
-    const res = await call(collabStepRequest({ op: 'broker.status', phase: 'broker', member: '' }, plan, secrets));
+    const res = await call({ op: 'broker.status', method: 'GET', base: collabApiBase(plan.broker), site: '',
+      path: '/v1/broker/status?port=' + encodeURIComponent(String(plan.broker.port)) });
     const ready = collabBrokerReady(collabUnwrap(res));
+    if (ready.ok && collabUnwrap(res).write_guard?.protocol !== 1) throw new Error('请先升级中继代理');
+    if (ready.ok) plan.broker.state = collabUnwrap(res);
     brokerOk = ready.ok;
     brokerMsg = ready.message;
   } catch (e) {
@@ -974,8 +1036,9 @@ export async function collabPrecheck(plan, secrets, call) {
   rows.push({ kind: 'broker', ok: brokerOk, message: brokerMsg });
   const memberRows = await Promise.all(((plan && plan.members) || []).map(async m => {
     const key = collabMemberKey(m);
-    const req = collabStepRequest({ op: 'config', member: key, phase: 'member' }, plan, secrets);
-    req.body = collabMemberBody(plan, m, secrets, true);
+    if (m.managementIssue || !m.writeGuard) return { kind: 'member', member: key, ok: false, message: m.managementIssue || '缺少配置版本' };
+    const req = memberRequest(m, 'config', collabMemberBody(plan, m, secrets, true));
+    req.method = 'PUT';
     try {
       await call(req);
       return { kind: 'member', member: key, ok: true, message: '预检通过' };
@@ -1049,18 +1112,24 @@ export function collabInboxTotals(entries) {
 }
 
 export function collabLagTotals(entries) {
-  let behind = 0;
-  let maxLag = null;
-  let numeric = false;
-  for (let i = 0; i < entries.length; i++) {
-    const sum = collabLagSummary(entries[i].snap && entries[i].snap.peers);
-    behind += sum.behind;
-    if (sum.maxLag != null) {
-      numeric = true;
-      if (maxLag == null || sum.maxLag > maxLag) maxLag = sum.maxLag;
+  const valid = [];
+  let issue = '';
+  let total = 0;
+  for (const { snap, expected } of entries) {
+    const peers = snap?.peers;
+    const targets = expected || (peers?.items || []).map(it => it?.location);
+    if (!targets.length && !expected) { issue ||= manifestIssue(peers); total++; }
+    for (const target of targets) {
+      total++;
+      const items = peers?.items?.filter(it => collabCodeKey(it?.location) === collabCodeKey(target));
+      const reason = manifestIssue({ items }, [target]);
+      if (reason || items.length !== 1) issue ||= reason || '清单重复';
+      else valid.push(items[0]);
     }
   }
-  return { behind: behind, maxLag: numeric ? maxLag : (behind > 0 ? null : 0) };
+  if (!total) return { behind: null, maxLag: null, issue: '无对端', valid: 0, total };
+  const sum = collabLagSummary({ items: valid });
+  return { ...sum, behind: issue && !sum.behind ? null : sum.behind, maxLag: issue ? null : sum.maxLag, issue, valid: valid.length, total };
 }
 
 export function collabClock(s) {
@@ -1071,6 +1140,8 @@ export function collabClock(s) {
 
 export function collabInboxWord(it) {
   const state = it && it.state;
+  if (state === 'settlement_pending') return { cls: 'warn', text: '待结算' };
+  if (state === 'quarantined') return { cls: 'bad', text: '已隔离' };
   if (state === 'dead') return { cls: 'bad', text: '死信' };
   if (state === 'done' && it.last_status === 'skipped') return { cls: 'off', text: '已跳过' };
   if (state === 'done') return { cls: 'ok', text: '已落盘' };
@@ -1142,6 +1213,7 @@ export function collabDraftBroker(collabDraft, collabFleet) {
     base: found ? found.base : origin,
     host: collabHost(origin),
     port: Number((collabDraft && collabDraft.brokerPort) || 1883),
+    state: found?.broker,
     name: found ? (found.name || '') : ''
   };
 }
@@ -1191,7 +1263,8 @@ export function collabStatusEntries(collabSnap, open) {
     const site = sites.find(s => collabSameMember(s, member));
     const key = site ? collabMemberKey(site) : collabMemberKey({ origin: member.server, site: member.site });
     const snap = rows.find(row => row.key === key);
-    return { member: member, site: site || null, key: key, snap: snap || {} };
+    const expected = latest.members.filter(m => m !== member).map(m => m.location);
+    return { expected, member: member, site: site || null, key: key, snap: snap || {} };
   });
 }
 
@@ -1212,7 +1285,7 @@ export function collabPlanFromDraft({ collabDraft, collabFleet, collabSecrets })
     location_dbs: collabDbList(m.location_dbs),
     broker_host: String(m.broker_host || '').trim(),
     advertise_base: String(m.advertise_base || '').trim(),
-    groupRev: m.groupRev,
+    groupRev: m.groupRev, group: m.group, writeGuard: m.writeGuard, config: m.config, managementIssue: m.managementIssue,
     existing: !!m.locked,
     joined_at: m.joined_at || now,
     backendPort: m.backendPort,
@@ -1257,7 +1330,7 @@ export function collabMakeDraft(project, mode, collabSecrets) {
     return {
       origin: s.origin, base: s.base, serverName: s.serverName, site: s.site, siteKey: s.siteKey, isDefault: s.isDefault,
       code: s.code, backend: s.backend, backendPort: s.backendPort, configGroupId: s.configGroupId,
-      groupRev: s.groupRev,
+      groupRev: s.groupRev, group: s.group, writeGuard: s.writeGuard, config: s.config, managementIssue: s.managementIssue,
       location: (prev && prev.location) || defaultLocation({ name: s.serverName, origin: s.origin }, s.site || 'site'),
       location_dbs: prev && prev.location_dbs ? prev.location_dbs.slice() : [],
       broker_host: (prev && prev.broker_host) || '',
@@ -1319,7 +1392,8 @@ export function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, 
       broker_host: member.broker_host,
       advertise_base: member.advertise_base,
       code: latest.project_code,
-      groupRev: site.groupRev ?? latest.rev,
+      groupRev: site.groupRev, group: site.group, writeGuard: site.writeGuard, config: site.config, managementIssue: site.managementIssue,
+      joined_at: member.joined_at, agent_url: member.agent_url,
       serverName: site.serverName
     };
   });
@@ -1330,7 +1404,8 @@ export function collabStatusPlan({ collabProjects, collabGroupKey, collabFleet, 
     mode: 'create',
     group_id: latest.group_id,
     project_code: latest.project_code,
-    broker: { origin: (latest.broker && latest.broker.server) || '', base: collabBrokerBase({ collabFleet, location }, latest), host: latest.broker && latest.broker.host, port: latest.broker && latest.broker.port },
+    groupDoc: latest,
+    broker: { state: collabFleet.find(s => s.origin === latest.broker?.server)?.broker, origin: (latest.broker && latest.broker.server) || '', base: collabBrokerBase({ collabFleet, location }, latest), host: latest.broker && latest.broker.host, port: latest.broker && latest.broker.port },
     members: members,
     plannedRev: latest.rev,
     secrets: collabSecrets,

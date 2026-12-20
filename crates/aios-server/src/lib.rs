@@ -10,6 +10,10 @@ pub mod db_hex;
 pub mod draft;
 /// 分组写侧（GPWL / GPSET / GPITEM）：`/api/v1/group/write`。
 mod group_write;
+mod write_batch;
+mod room_assignments;
+mod site_access;
+mod room_overview;
 pub mod handlers;
 mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
@@ -40,6 +44,7 @@ pub mod review;
 /// 客户端不再自己拼 `room_relate` 图查询。
 pub(crate) mod room_membership_api;
 mod rvm_check;
+mod increment_verifications;
 /// 配置向导接口（`/api/v1/setup/*`）与「设置模式」最小启动臂。
 pub mod setup;
 /// 异地协同控制面（`/api/v1/collab/*`，Spec 046）。没有 `collab_relay` 时这些路径整组不存在。
@@ -642,7 +647,18 @@ async fn serve_with_ready(
     ));
 
     let app = Router::new()
+        .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
+        .route("/api/v1/rooms/overview", get(room_overview::get_overview))
+        .route("/api/v1/rooms/assignments/preview", post(room_assignments::preview))
+        .route("/api/v1/rooms/assignments/apply", post(room_assignments::apply))
+        .route("/api/v1/rooms/assignments/revert", post(room_assignments::revert))
+        .route("/api/v1/rooms/assignments/review", post(room_assignments::review))
+        .route("/api/v1/rooms/assignments/history", get(room_assignments::history))
+        .route("/api/v1/rooms/assignments/resolve", post(room_assignments::resolve))
+        .route("/api/v1/site-access/check", post(site_access::check))
+        .route("/api/v1/model/write-batch", post(write_batch::models))
+        .route("/api/v1/update/execute-batch", post(write_batch::updates))
         .route("/api/v1/update/preview", post(handlers::update_preview))
         .route("/api/v1/update/execute", post(handlers::update_execute))
         // `/update/pending-units`（含 `/retry`）随 pending 表退了（ADR-072 D5，spec §7 退役格清单）。
@@ -771,6 +787,13 @@ async fn serve_with_ready(
         // 房间计算复核（`room_audit` 开关）：读复核账 / 对一个库补跑整库复核（202）。
         .route("/api/v1/rooms/audit", get(handlers::rooms_audit_get))
         .route("/api/v1/rooms/audit/run", post(handlers::rooms_audit_run))
+        .route("/api/v1/rooms/audit/runs", get(handlers::audit_history))
+        .route("/api/v1/rooms/audit/runs/{id}", get(handlers::audit_detail))
+        .route("/api/v1/rooms/audit/runs/{id}/findings", get(handlers::audit_findings))
+        .route("/api/v1/rooms/audit/runs/{id}/cancel", post(handlers::audit_cancel))
+        .route("/api/v1/rooms/audit/runs/{id}/repair-plan", get(handlers::audit_repair_plan))
+        .route("/api/v1/rooms/audit/runs/{id}/repair", post(handlers::audit_repair))
+        .route("/api/v1/rooms/audit/runs/{id}/diff", get(handlers::audit_diff))
         // PBS 树：全量重建（202，进度看 /health.pbs）+ 逐层读取。重建进行中读接口回空并带 rebuilding。
         .route("/api/v1/pbs/rebuild", post(pbs::pbs_rebuild))
         .route("/api/v1/pbs/roots", get(pbs::pbs_roots))
@@ -857,9 +880,31 @@ async fn serve_with_ready(
             "/api/v1/spatial/pipe-clearance",
             get(handlers::spatial_pipe_clearance),
         )
+        .route(
+            "/api/v1/spatial/support-position",
+            get(handlers::spatial_support_position),
+        )
+        .route(
+            "/api/v1/spatial/support-panel",
+            get(handlers::spatial_support_panel),
+        )
+        .route(
+            "/api/v1/spatial/support-panel-offset",
+            get(handlers::spatial_support_panel_offset),
+        )
+        .route(
+            "/api/v1/spatial/pcla-component",
+            get(handlers::spatial_pcla_component),
+        )
+        .route(
+            "/api/v1/spatial/support-span",
+            get(handlers::spatial_support_span),
+        )
+        .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
         .route("/api/v1/rule-check/run", get(handlers::rule_check_run))
+        .route("/api/v1/rule-check/quick-run", post(handlers::rule_check_quick_run))
         // BRAN 拓扑链自检视图（GitHub #176）与 BRAN 规则评测（GitHub #320 / #314）。
         .route(
             "/api/v1/rule-check/bran/chain",
@@ -912,6 +957,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/rule-check/runs/{run_id}",
             get(handlers::rule_check_get_run),
+        )
+        .route(
+            "/api/v1/rule-check/runs/{run_id}/report",
+            get(handlers::rule_check_report),
         )
         .route(
             "/api/v1/rule-check/runs/{run_id}/findings",
@@ -1025,9 +1074,14 @@ async fn serve_with_ready(
         // 全标注类型的统一端点（plant3d-web#103 M7）：任意元素按 `[mbd_type_rules]` 判型、取归属对象，
         .route("/api/mbd/v2/object/{refno}", get(mbd::mbd_v2_object))
         .route("/api/mbd/v2/objects", post(mbd::mbd_v2_objects))
+        .route("/api/mbd/v2/object/{refno}/preview", post(mbd::mbd_v2_preview))
         // 三维校审域：同样是 plant3d-web 写死的契约路径（reviewApi.ts），响应沿用旧端
         .merge(match &review_persistence {
-            review::db::ReviewPersistence::Ready { .. } => review::router().nest_service(
+            review::db::ReviewPersistence::Ready { .. } => review::router().layer(axum::Extension(review::integration::RuleModelIdentity {
+                project: state.identity.project.clone(),
+                mdb: state.identity.mdb.clone(),
+                namespace: state.identity.namespace.clone(),
+            })).nest_service(
                 REVIEW_ATTACHMENTS_URL_PREFIX,
                 review_attachments_service(&review_attachments_dir),
             ),
@@ -1037,6 +1091,10 @@ async fn serve_with_ready(
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
         .fallback(get(handlers::plant_ui_web))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            site_access::guard,
+        ))
         .layer(CompressionLayer::new())
         .layer(build_cors(cors_origins))
         .layer(TraceLayer::new_for_http())
@@ -1428,7 +1486,7 @@ mod tests {
     /// + `surface-clearance`（plant3d-web 2026-09-17 构件到墙计划 §5）+ `rooms`（§4.13.4，plant3d-web ADR 0067）
     /// + `nearby/tree` / `rooms/{refno}/tree`（§4.13.5 / §4.13.6，plant3d-web ADR 0068）
     #[test]
-    fn spatial_routes_are_read_only_get_endpoints() {
+    fn spatial_routes_are_read_only_with_one_body_based_envelope_query() {
         let source = include_str!("lib.rs");
         let serve = source
             .split_once("async fn serve_with_ready(")
@@ -1458,8 +1516,15 @@ mod tests {
         ] {
             assert!(serve.contains(route), "missing spatial GET route: {route}");
         }
+        for suffix in ["support-position", "support-panel", "support-panel-offset", "pcla-component", "support-span"] {
+            assert!(serve.contains(&format!("\"/api/v1/spatial/{suffix}\"")));
+            assert!(serve.contains(&format!("get(handlers::spatial_{})", suffix.replace('-', "_"))));
+        }
+        // 包络姿态数组使用只读 POST。其余空间端点继续限制为 GET。
+        assert!(serve.contains("\"/api/v1/spatial/envelope-clearance\", post(handlers::spatial_envelope)"));
+        assert_eq!(serve.matches("post(handlers::spatial_envelope)").count(), 1);
         assert!(
-            !serve.contains("post(handlers::spatial_")
+            !serve.replace("post(handlers::spatial_envelope)", "").contains("post(handlers::spatial_")
                 && !serve.contains("delete(handlers::spatial_"),
             "spatial routes must stay read-only"
         );

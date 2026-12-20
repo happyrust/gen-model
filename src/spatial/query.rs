@@ -594,6 +594,10 @@ impl ElementAttributes for DirectTreeService {
     }
 
     fn children_of(&self, parent: RefU64) -> Vec<(RefU64, String)> {
+        self.try_children_of(parent).unwrap_or_default()
+    }
+
+    fn try_children_of(&self, parent: RefU64) -> anyhow::Result<Vec<(RefU64, String)>> {
         DirectTreeService::children(self, parent)
             .map(|nodes| {
                 nodes
@@ -601,7 +605,6 @@ impl ElementAttributes for DirectTreeService {
                     .map(|n| (n.refno.refno(), n.noun.trim().to_ascii_uppercase()))
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn resolve_ispe_mm(
@@ -1855,6 +1858,45 @@ pub(crate) async fn scan_global_tree(
     .await
 }
 
+/// 强制移入房间的构件可能在房间包围盒外。和原始候选从同一份空间树快照取盒。
+async fn scan_room_assignments(
+    params: &SpatialQueryParams,
+    centerline: Option<&BranCenterline>,
+    assignments: &BTreeMap<RefU64, BTreeSet<String>>,
+) -> Result<Scan, SpatialQueryError> {
+    let Some(requested) = params.rooms.as_ref().filter(|_| !assignments.is_empty()) else {
+        return scan_global_tree(params, centerline).await;
+    };
+    let targets: BTreeSet<_> = requested.iter().map(ToString::to_string).collect();
+    let added: Vec<_> = assignments.iter()
+        .filter_map(|(id, rooms)| (!rooms.is_disjoint(&targets)).then_some(*id))
+        .collect();
+    let memory = ModelMemoryStore::global();
+    let center = prepare_center(state::current_state(), params, centerline, memory, model_center).await?;
+    with_global_tree(|tree, state| {
+        let mut scan = match center {
+            Some(center) => scan_tree_with_center(tree, state, params, center),
+            None => scan_tree(tree, state, params, centerline, memory),
+        }?;
+        let present: HashSet<_> = scan.candidates.iter().map(|candidate| candidate.entry.refno).collect();
+        for id in added {
+            if present.contains(&id) { continue; }
+            let entries = tree.entries_of(id);
+            if entries.is_empty() {
+                return Err(SpatialQueryError::BadRequest(format!("人工归属构件 {id} 无有效几何，需复核")));
+            }
+            for entry in entries.iter() {
+                let distance = scan.center.target_box.as_ref().map_or_else(
+                    || aabb_point_distance(&entry.aabb, &scan.center.point),
+                    |b| aabb_min_distance(&entry.aabb, b),
+                );
+                scan.candidates.push(Candidate { entry: (*entry).clone(), distance });
+            }
+        }
+        Ok(scan)
+    }).await
+}
+
 /// [`scan_tree_for_branches`] 的全局树版。
 pub(crate) async fn scan_global_tree_for_branches(
     params: &SpatialQueryParams,
@@ -1878,6 +1920,19 @@ pub(crate) async fn scan_global_tree_for_branches_with_center(
 async fn with_global_tree<T>(scan: impl FnOnce(&AccelerationTree, SpatialTreeState) -> T) -> T {
     let tree = GLOBAL_AABB_TREE.read().await;
     scan(&tree, state::current_state())
+}
+
+/// 在空间树可读时补充候选引用。忙碌或重建期间可独立使用来源库 SPAMAP。
+pub(super) fn support_candidates(bounds: &[Aabb]) -> Vec<RefU64> {
+    let Ok(tree) = GLOBAL_AABB_TREE.try_read() else { return Vec::new() };
+    if !state::current_state().is_ready() {
+        return Vec::new();
+    }
+    bounds.iter()
+        .flat_map(|b| tree.locate_intersecting_bounds(b))
+        .map(|hit| hit.refno)
+        .take(CANDIDATE_CAP)
+        .collect()
 }
 
 /// 锁外的后半程（[`assemble_nearby`] / [`assemble_nearby_refnos`]）在 `spawn_blocking` 里跑，不占 tokio worker：
@@ -1934,12 +1989,24 @@ pub async fn nearby_tree(
     unit_types: Vec<String>,
     options: crate::spatial::tree_view::TreeOptions,
 ) -> Result<crate::spatial::tree_view::TreeResponse, SpatialQueryError> {
+    nearby_tree_with_assignments(params,centerline,attrs,unit_types,options,&Default::default()).await
+}
+
+/// 专用房间树可包含用户移入、几何位于本房间包围盒外的构件。普通邻域检索仍按空间范围裁剪。
+pub async fn nearby_tree_with_assignments(
+    params: &SpatialQueryParams,
+    centerline: Option<&BranCenterline>,
+    attrs: Arc<dyn ElementAttributes>,
+    unit_types: Vec<String>,
+    options: crate::spatial::tree_view::TreeOptions,
+    assignments: &BTreeMap<RefU64, BTreeSet<String>>,
+) -> Result<crate::spatial::tree_view::TreeResponse, SpatialQueryError> {
     if let Some(rooms) = &params.rooms {
         crate::spatial::rooms::ensure_rooms_registered(rooms)?;
     }
     // 先核房间（不在册 400 / 体制不可用 422），再扫树（中心没盒 404）。单房间查询既用它定范围，又用它过滤，
     // 不在册的房间自然也没有盒，扫在前就会答成 404。
-    let scan = scan_global_tree(params, centerline).await?;
+    let scan = scan_room_assignments(params,centerline,assignments).await?;
     let candidates = scan
         .candidates
         .iter()
@@ -1951,6 +2018,15 @@ pub async fn nearby_tree(
         attrs.as_ref(),
     )
     .await?;
+    for (&id, targets) in assignments {
+        let scope=&mut room_scope.scope;
+        let indexes:Vec<_>=scope.rooms.iter().enumerate().filter_map(|(i,r)|targets.contains(&r.refno).then_some(i)).collect();
+        if indexes.is_empty() {
+            scope.members.remove(&id); scope.member_rooms.remove(&id);
+        } else {
+            scope.members.insert(id); scope.member_rooms.insert(id,indexes);
+        }
+    }
     // 折树分两段（`spatial::tree_view::TreeDraft`，计划 `2026-09-22-room-tree-tube-segments-backend-dev-plan.md` §2.2）：
     // 第一段过滤、排序、去重、归到单元。需要直段时，在两段之间异步读取 BRAN 及范围外端点归属。
     let tubes_on = options.tubes;

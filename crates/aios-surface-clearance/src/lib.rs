@@ -4,7 +4,7 @@
 //! `GLOBAL_AABB_TREE`；这条是一对一精算、走磁盘网格，不碰空间树、不取空间串行锁。
 //! `inst_relate` 行的 `insts_flat[{geo_hash, transform}]` × `world_trans`，或布尔后整块
 //! `{booled_id}.mesh` × `world_trans`；隐式管身在 `tubi_relate`（`out` 就是网格键）。叶子集合
-//! 用 `anc CONTAINS <packed refno>` 一次取齐（自身 + 全部后代，`idx_*_anc` 索引）。
+//! 按 `anc` 查子树，按自身记录和直管的 `in` 补历史行，再按行键去重。
 //! **不走** `tessellate_libgm_param`：缺网格文件的叶子记 warning 跳过，一个都没有 → `NoModelMesh`。
 
 use std::collections::{HashMap, HashSet};
@@ -12,6 +12,7 @@ use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+pub mod envelope;
 use std::time::Instant;
 
 use aios_core::RefU64;
@@ -1380,7 +1381,7 @@ fn row_to_leaf(row: &serde_json::Value, tube: bool) -> Option<LeafRow> {
             let Some(hash) = inst.get("geo_hash").and_then(json_str) else {
                 continue;
             };
-            let transform = inst.get("transform").cloned().filter(|v| v.is_object());
+            let transform = inst.get("transform").filter(|v| !v.is_null()).cloned();
             insts.push((hash, transform));
         }
     }
@@ -1391,18 +1392,18 @@ fn row_to_leaf(row: &serde_json::Value, tube: bool) -> Option<LeafRow> {
 /// 打包成 `anc` 数组里的那个整数（与 `model::memory_store::packed_refno` 同一口径）。
 fn packed(refno: RefU64) -> i64 { refno.0 as i64 }
 
-/// 一个构件（含全部后代）在模型面上的叶子行：`inst_relate` + `tubi_relate` 各一句 `anc CONTAINS`，
-/// 旧数据没有 `anc` 时再按自身 id 补一行。
+/// 直管按 `anc` 和 `in` 分别走索引，缺会话号的历史管身也要校验摆放。
 pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<LeafRow>> {
     let packed = packed(refno);
     let self_key = refno.to_string();
+    let tube_fields = "type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
+                       world_trans_d AS wt, model_sesno";
     let sql = format!(
         "SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM inst_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
-         SELECT type::string(id) AS key, type::string(in) AS refno, record::id(out) AS geo_hash, \
-                world_trans_d AS wt, model_sesno \
-         FROM tubi_relate WHERE anc CONTAINS {packed} AND model_sesno != NONE;\n\
+         SELECT {tube_fields} FROM tubi_relate WHERE anc CONTAINS {packed};\n\
+         SELECT {tube_fields} FROM tubi_relate WHERE in = pe:⟨{self_key}⟩;\n\
          SELECT record::id(id) AS key, type::string(in) AS refno, generic AS noun, \
                 world_trans_d AS wt, insts_flat, booled_id, model_sesno \
          FROM type::thing('inst_relate', '{self_key}');"
@@ -1413,14 +1414,15 @@ pub async fn fetch_leaf_rows(db: &Surreal<Any>, refno: RefU64) -> Result<Vec<Lea
         .with_context(|| format!("查询 {refno} 的模型面叶子行失败"))?;
     let insts: Vec<serde_json::Value> = response.take(0).context("解析 inst_relate 叶子行失败")?;
     let tubes: Vec<serde_json::Value> = response.take(1).context("解析 tubi_relate 叶子行失败")?;
-    let own: Vec<serde_json::Value> = response.take(2).context("解析自身 inst_relate 行失败")?;
+    let own_tubes: Vec<serde_json::Value> = response.take(2).context("解析自身 tubi_relate 行失败")?;
+    let own: Vec<serde_json::Value> = response.take(3).context("解析自身 inst_relate 行失败")?;
 
     let mut seen = std::collections::HashSet::new();
     let mut rows = Vec::new();
     for (value, tube) in insts
         .iter()
         .map(|v| (v, false))
-        .chain(tubes.iter().map(|v| (v, true)))
+        .chain(tubes.iter().chain(&own_tubes).map(|v| (v, true)))
         .chain(own.iter().map(|v| (v, false)))
     {
         let Some(row) = row_to_leaf(value, tube) else {
@@ -1514,26 +1516,20 @@ pub fn shared_leaf_warning(report: SharedLeafReport) -> String {
     }
 }
 
-fn f_at(v: &serde_json::Value, idx: usize) -> f32 { v.get(idx).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32 }
-
-/// `{translation:[3], rotation:[x,y,z,w], scale:[3]}` → `Mat4`；缺 `scale` 当 1，缺整个对象当单位阵。
-fn mat_from_trans(t: Option<&serde_json::Value>) -> Mat4 {
-    let Some(t) = t else { return Mat4::IDENTITY };
-    let tr = t.get("translation").cloned().unwrap_or_default();
-    let ro = t.get("rotation").cloned().unwrap_or_default();
-    let sc = t.get("scale").cloned().unwrap_or_default();
-    let translation = Vec3::new(f_at(&tr, 0), f_at(&tr, 1), f_at(&tr, 2));
-    let rotation = if ro.is_array() {
-        Quat::from_xyzw(f_at(&ro, 0), f_at(&ro, 1), f_at(&ro, 2), f_at(&ro, 3)).normalize()
-    } else {
-        Quat::IDENTITY
+fn mat_from_trans(t: &serde_json::Value) -> Option<Mat4> {
+    let translation = Vec3::deserialize(t.get("translation")?).ok()?;
+    let rotation = glam::Vec4::deserialize(t.get("rotation")?)
+        .ok()?
+        .try_normalize()?;
+    let scale = match t.get("scale") {
+        Some(value) => Vec3::deserialize(value).ok()?,
+        None => Vec3::ONE,
     };
-    let scale = if sc.is_array() {
-        Vec3::new(f_at(&sc, 0), f_at(&sc, 1), f_at(&sc, 2))
-    } else {
-        Vec3::ONE
-    };
-    Mat4::from_scale_rotation_translation(scale, rotation, translation)
+    if scale.cmpeq(Vec3::ZERO).any() {
+        return None;
+    }
+    let matrix = Mat4::from_scale_rotation_translation(scale, Quat::from_vec4(rotation), translation);
+    matrix.is_finite().then_some(matrix)
 }
 
 struct EvictGuard<'a>(&'a AtomicBool);
@@ -1667,17 +1663,29 @@ fn load_unit_mesh(meshes_dir: &Path, geo_hash: &str) -> Result<Arc<PlantMesh>> {
 }
 
 /// 把一行叶子拼成世界 mm 的 `TriMesh`：每个实例 = 单位网格 × (world_trans × 本地变换)。
-fn build_leaf_mesh(row: &LeafRow, meshes_dir: &Path, warnings: &mut Vec<String>) -> Option<Arc<TriMesh>> {
+fn build_leaf_mesh(
+    row: &LeafRow,
+    meshes_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<Arc<TriMesh>>, &'static str> {
+    let transform = row.world_trans.as_ref().ok_or("world_trans_d")?;
+    if row.noun == "TUBI" && transform.get("scale").is_none() {
+        return Err("world_trans_d.scale");
+    }
+    let world = mat_from_trans(transform).ok_or("world_trans_d")?;
     let cache_key = leaf_cache_key(row);
     if let Some(key) = cache_key.as_ref()
         && let Some(hit) = LEAF_MESHES.get(key)
     {
-        return Some(hit);
+        return Ok(Some(hit));
     }
-    let world = mat_from_trans(row.world_trans.as_ref());
     let mut verts: Vec<Point<Real>> = Vec::new();
     let mut idx: Vec<[u32; 3]> = Vec::new();
     for (geo_hash, local) in &row.insts {
+        let matrix = match local {
+            Some(t) => world * mat_from_trans(t).ok_or("insts_flat.transform")?,
+            None => world,
+        };
         let unit = match load_unit_mesh(meshes_dir, geo_hash) {
             Ok(mesh) => mesh,
             Err(error) => {
@@ -1691,12 +1699,14 @@ fn build_leaf_mesh(row: &LeafRow, meshes_dir: &Path, warnings: &mut Vec<String>)
         if unit.indices.len() < 3 || unit.vertices.is_empty() {
             continue;
         }
-        let matrix = world * mat_from_trans(local.as_ref());
         let base = verts.len() as u32;
-        verts.extend(unit.vertices.iter().map(|v| {
+        for v in &unit.vertices {
             let w = matrix.transform_point3(*v);
-            Point::new(w.x, w.y, w.z)
-        }));
+            if !w.is_finite() {
+                return Err("world_trans_d × insts_flat.transform");
+            }
+            verts.push(Point::new(w.x, w.y, w.z));
+        }
         idx.extend(
             unit.indices
                 .chunks_exact(3)
@@ -1704,29 +1714,37 @@ fn build_leaf_mesh(row: &LeafRow, meshes_dir: &Path, warnings: &mut Vec<String>)
         );
     }
     if idx.is_empty() || verts.len() < 3 {
-        return None;
+        return Ok(None);
     }
     let mesh = Arc::new(TriMesh::with_flags(verts, idx, TriMeshFlags::empty()));
     if let Some(key) = cache_key {
         LEAF_MESHES.insert(key, mesh.clone());
     }
-    Some(mesh)
+    Ok(Some(mesh))
 }
 
-/// 叶子行 → 叶子网格（同步、会读盘；调用方放进 `spawn_blocking`）。
+/// 同步读盘，调用方放进 `spawn_blocking`。任一变换无效时整侧不可测。
 pub fn build_leaf_meshes(rows: &[LeafRow], meshes_dir: &Path, warnings: &mut Vec<String>) -> Vec<LeafMesh> {
-    rows.iter()
-        .filter_map(|row| {
-            let mesh = build_leaf_mesh(row, meshes_dir, warnings)?;
-            Some(LeafMesh {
-                refno: row.refno.replace('_', "/"),
-                key: row.key.clone(),
-                noun: row.noun.clone(),
-                mesh,
-                model_sesno: row.model_sesno,
-            })
-        })
-        .collect()
+    let mut leaves = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mesh = match build_leaf_mesh(row, meshes_dir, warnings) {
+            Ok(Some(mesh)) => mesh,
+            Ok(None) => continue,
+            Err(field) => {
+                let key = if row.key.is_empty() { &row.refno } else { &row.key };
+                warnings.push(format!("叶子 {key} 的 {field} 缺失或无效"));
+                return Vec::new();
+            }
+        };
+        leaves.push(LeafMesh {
+            refno: row.refno.replace('_', "/"),
+            key: row.key.clone(),
+            noun: row.noun.clone(),
+            mesh,
+            model_sesno: row.model_sesno,
+        });
+    }
+    leaves
 }
 
 // ───────────────────────────── 响应 ─────────────────────────────
@@ -1853,7 +1871,7 @@ pub struct SurfaceClearanceResponse {
 
 #[derive(Debug)]
 pub enum SurfaceClearanceError {
-    /// 任一侧没有模型面行 / 网格文件：404。
+    /// 任一侧没有可用的模型面：404。
     NoModelMesh { refno: String, detail: String, },
     /// `target_kind=wall` 而目标不在墙族：422。
     TargetNotWall { refno: String, noun: String, },
@@ -1864,6 +1882,23 @@ pub enum SurfaceClearanceError {
 
 impl From<anyhow::Error> for SurfaceClearanceError {
     fn from(error: anyhow::Error) -> Self { Self::Other(error) }
+}
+
+fn measurement_side(
+    refno: RefU64,
+    rows: &[LeafRow],
+    meshes_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<LeafMesh>, SurfaceClearanceError> {
+    let start = warnings.len();
+    let leaves = build_leaf_meshes(rows, meshes_dir, warnings);
+    if leaves.is_empty() {
+        return Err(SurfaceClearanceError::NoModelMesh {
+            refno: refno.to_string().replace('_', "/"),
+            detail: format!("无法构建模型面（{} 行叶子）{}", rows.len(), warnings[start..].join("; ")),
+        });
+    }
+    Ok(leaves)
 }
 
 fn leaf_debug(leaves: &[LeafMesh]) -> Vec<LeafDebugJson> {
@@ -1931,13 +1966,13 @@ pub async fn run(
     if source_rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.source.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     if target_rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.target.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     // 源是目标的后代（或反过来）时两侧叶子有重合：自对必回 0，先从祖先那一侧剔掉（见 split_shared_leaves）。
@@ -1957,24 +1992,12 @@ pub async fn run(
     let debug = params.debug;
     let vertical = params.vertical;
     let (source_refno, target_refno) = (params.source, params.target);
-    let computed = tokio::task::spawn_blocking(move || {
+    let computed = tokio::task::spawn_blocking(move || -> Result<_, SurfaceClearanceError> {
         let mut warnings = Vec::new();
         let load_started = Instant::now();
-        let source = build_leaf_meshes(&source_rows, &meshes_dir, &mut warnings);
-        let target = build_leaf_meshes(&target_rows, &meshes_dir, &mut warnings);
+        let source = measurement_side(source_refno, &source_rows, &meshes_dir, &mut warnings)?;
+        let target = measurement_side(target_refno, &target_rows, &meshes_dir, &mut warnings)?;
         let load_ms = load_started.elapsed().as_millis();
-        if source.is_empty() {
-            return Err(SurfaceClearanceError::NoModelMesh {
-                refno: source_refno.to_string().replace('_', "/"),
-                detail: format!("{} 行叶子一个网格文件都读不到: {}", source_rows.len(), warnings.join("; ")),
-            });
-        }
-        if target.is_empty() {
-            return Err(SurfaceClearanceError::NoModelMesh {
-                refno: target_refno.to_string().replace('_', "/"),
-                detail: format!("{} 行叶子一个网格文件都读不到: {}", target_rows.len(), warnings.join("; ")),
-            });
-        }
         let query_started = Instant::now();
         let outcome = if vertical {
             surface_clearance_vertical(&source, &target, opts)
@@ -2166,23 +2189,17 @@ pub async fn run_point_to_surface(
     if rows.is_empty() {
         return Err(SurfaceClearanceError::NoModelMesh {
             refno: params.target.to_string().replace('_', "/"),
-            detail: "没有模型面行（inst_relate / tubi_relate 里 anc 不含它，或 model_sesno 为空）".to_string(),
+            detail: "未找到包含网格键的模型面行（inst_relate / tubi_relate）".to_string(),
         });
     }
     let target_refno = params.target;
     let point = Point::new(params.point[0], params.point[1], params.point[2]);
     let max_distance = params.max_distance_mm;
-    let (target, hit, warnings, load_ms, query_ms) = tokio::task::spawn_blocking(move || {
+    let (target, hit, warnings, load_ms, query_ms) = tokio::task::spawn_blocking(move || -> Result<_, SurfaceClearanceError> {
         let mut warnings = Vec::new();
         let load_started = Instant::now();
-        let target = build_leaf_meshes(&rows, &meshes_dir, &mut warnings);
+        let target = measurement_side(target_refno, &rows, &meshes_dir, &mut warnings)?;
         let load_ms = load_started.elapsed().as_millis();
-        if target.is_empty() {
-            return Err(SurfaceClearanceError::NoModelMesh {
-                refno: target_refno.to_string().replace('_', "/"),
-                detail: format!("{} 行叶子一个网格文件都读不到: {}", rows.len(), warnings.join("; ")),
-            });
-        }
         let query_started = Instant::now();
         let hit = point_to_surface(point, &target, max_distance);
         Ok((target, hit, warnings, load_ms, query_started.elapsed().as_millis()))
@@ -2966,10 +2983,10 @@ mod tests {
     #[test]
     fn mat_from_trans_applies_scale_rotation_translation() {
         let t = serde_json::json!({"translation": [10.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0], "scale": [2.0, 2.0, 2.0]});
-        let m = mat_from_trans(Some(&t));
+        let m = mat_from_trans(&t).unwrap();
         let p = m.transform_point3(Vec3::new(1.0, 0.0, 0.0));
         assert!((p - Vec3::new(12.0, 0.0, 0.0)).length() < 1e-5, "{p:?}");
-        assert_eq!(mat_from_trans(None), Mat4::IDENTITY);
+        assert!(mat_from_trans(&serde_json::Value::Null).is_none());
     }
 
     #[test]
@@ -3036,9 +3053,9 @@ mod tests {
             row_to_leaf(&json, false).expect("row")
         };
         let mut warnings = Vec::new();
-        let before = build_leaf_mesh(&row_at(0.0), &dir, &mut warnings).expect("mesh before regen");
-        let after = build_leaf_mesh(&row_at(1000.0), &dir, &mut warnings).expect("mesh after regen");
-        let same_again = build_leaf_mesh(&row_at(0.0), &dir, &mut warnings).expect("mesh before regen again");
+        let before = build_leaf_mesh(&row_at(0.0), &dir, &mut warnings).unwrap().expect("mesh before regen");
+        let after = build_leaf_mesh(&row_at(1000.0), &dir, &mut warnings).unwrap().expect("mesh after regen");
+        let same_again = build_leaf_mesh(&row_at(0.0), &dir, &mut warnings).unwrap().expect("mesh before regen again");
         assert!(warnings.is_empty(), "{warnings:?}");
         let min_x = |mesh: &TriMesh| {
             mesh.vertices()
@@ -3485,3 +3502,6 @@ mod tests {
         assert_eq!(hit.distance, 0.0);
     }
 }
+
+#[cfg(test)]
+mod placement_tests;

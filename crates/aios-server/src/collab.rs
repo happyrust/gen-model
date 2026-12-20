@@ -59,15 +59,17 @@ fn live_project_roots() -> Vec<(String, PathBuf)> {
 
 pub fn router(ctx: CollabCtx) -> Router {
     let control = Router::new()
-        .route("/api/v1/collab/config", get(get_config).put(put_config).delete(delete_config))
-        .route("/api/v1/collab/activate", post(activate))
-        .route("/api/v1/collab/stop", post(stop))
+        .route("/api/v1/collab/config", get(get_config).put(put_config).delete(guard_required))
+        .route("/api/v1/collab/management", post(management))
+        .route("/api/v1/collab/activate", post(guard_required))
+        .route("/api/v1/collab/stop", post(guard_required))
         .route("/api/v1/collab/status", get(status))
         .route("/api/v1/collab/peers", get(peers))
         .route("/api/v1/collab/doctor", get(doctor))
         .route("/api/v1/collab/test-broker", post(test_broker))
         .route("/api/v1/collab/inbox", get(inbox_list))
         .route("/api/v1/collab/activity", get(activity))
+        .route("/api/v1/collab/events", get(events))
         .route("/api/v1/collab/inbox/{id}/retry", post(inbox_retry))
         .route("/api/v1/collab/push", post(push))
         .route("/api/v1/collab/pull", post(pull))
@@ -101,6 +103,10 @@ async fn require_loopback(
 
 pub(crate) fn map_relay_error(error: RelayError) -> ApiError {
     match error {
+        RelayError::PreconditionRequired => ApiError::coded(StatusCode::PRECONDITION_REQUIRED,
+            "collab.precondition_required", "请更新管理端并重新读取站点配置后再操作"),
+        RelayError::StaleManagement => ApiError::coded(StatusCode::CONFLICT,
+            "collab.stale_management", "工程、成员配置或运行状态已经变化，请刷新后核对"),
         RelayError::InvalidConfig(field_err) => {
             ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_config", field_err.reason.clone())
                 .with_detail(detail_json(&field_err))
@@ -149,10 +155,11 @@ fn status_json(snap: &StatusSnapshot) -> Value {
 }
 
 async fn get_config(State(ctx): State<CollabCtx>) -> Json<Value> {
-    let snap = ctx.relay.get_config().await;
+    let (snap, guard) = ctx.relay.management_snapshot().await;
     let mut val = serde_json::to_value(snap).expect("GetConfigSnapshot serializes to JSON");
     if let Some(obj) = val.as_object_mut() {
         obj.insert("backend_project_name".into(), json!(ctx.backend_project_name));
+        obj.insert("write_guard".into(), json!(guard));
     }
     Json(val)
 }
@@ -162,28 +169,23 @@ async fn put_config(
     body: Result<Json<PutConfigInput>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Json<relay::PutConfigOutcome>, ApiError> {
     let Json(input) = body.map_err(|err| map_relay_error(RelayError::InvalidBody(err.to_string())))?;
+    if !input.check_only {
+        return Err(map_relay_error(RelayError::PreconditionRequired));
+    }
     let outcome = ctx.relay.put_config(input).await.map_err(map_relay_error)?;
     Ok(Json(outcome))
 }
 
-async fn delete_config(State(ctx): State<CollabCtx>) -> Result<Json<relay::DeleteConfigOutcome>, ApiError> {
-    let outcome = ctx.relay.delete_config().await.map_err(map_relay_error)?;
-    Ok(Json(outcome))
+async fn guard_required() -> Result<Json<Value>, ApiError> {
+    Err(map_relay_error(RelayError::PreconditionRequired))
 }
 
-async fn activate(State(ctx): State<CollabCtx>) -> Result<Json<Value>, ApiError> {
-    let outcome = ctx.relay.activate().await.map_err(map_relay_error)?;
-    Ok(Json(json!({
-        "active": outcome.active,
-        "activated_at": outcome.activated_at,
-        "reused_subscriber": outcome.reused_subscriber,
-        "status": status_json(&outcome.status),
-    })))
-}
-
-async fn stop(State(ctx): State<CollabCtx>) -> Result<Json<relay::StopOutcome>, ApiError> {
-    let outcome = ctx.relay.stop().await.map_err(map_relay_error)?;
-    Ok(Json(outcome))
+async fn management(
+    State(ctx): State<CollabCtx>,
+    body: Result<Json<relay::ManagementRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let Json(input) = body.map_err(|_| map_relay_error(RelayError::PreconditionRequired))?;
+    ctx.relay.manage(input).await.map(Json).map_err(map_relay_error)
 }
 
 async fn status(State(ctx): State<CollabCtx>) -> Json<Value> {
@@ -238,9 +240,62 @@ struct ActivityQuery {
     recent: Option<u32>,
 }
 
+async fn events(
+    State(ctx): State<CollabCtx>,
+    query: Result<Query<relay::EventQuery>, axum::extract::rejection::QueryRejection>,
+) -> Result<Json<relay::EventPage>, ApiError> {
+    let Query(q) = query.map_err(|_| ApiError::coded(StatusCode::BAD_REQUEST, "collab.invalid_param", "无效的事件查询"))?;
+    ctx.relay.events(q).await.map(Json).map_err(map_relay_error)
+}
+
 async fn activity(State(ctx): State<CollabCtx>, Query(query): Query<ActivityQuery>) -> Result<Json<Value>, ApiError> {
     let snap = ctx.relay.activity(query.recent).await.map_err(map_relay_error)?;
-    Ok(Json(activity_json(snap)))
+    let files: Vec<_> = snap
+        .landed
+        .iter()
+        .filter_map(|it| Some((it.dbnum?, it.file_name.clone())))
+        .collect();
+    let mut body = activity_json(snap);
+    if !files.is_empty() {
+        let observe = async {
+            let nums = files.iter().map(|(n, _)| *n).collect();
+            let (sessions, observed, tree) = tokio::join!(
+                ctx.relay.file_sessions(files),
+                aios_database::runtime_exec::dbnum_consistency::observations_for_all(&aios_core::SUL_DB, &nums),
+                aios_database::spatial::aabb_tree::spatial_tree_status()
+            );
+            let drift = tree["drift"].as_bool();
+            if let Ok(observed) = observed
+                && let Some(rows) = body["landed"].as_array_mut()
+            {
+                for item in rows {
+                    let Some(num) = item["dbnum"].as_u64().map(|n| n as u32) else {
+                        continue;
+                    };
+                    let Some(obs) = observed.get(&num) else { continue };
+                    let v = obs.verdict.columns();
+                    let file = sessions.get(&num).copied();
+                    let aligned = obs.initialized
+                        && obs.verdict.is_in_sync()
+                        && item["outcome"] == "landed"
+                        && item["sesno"]
+                            .as_u64()
+                            .is_some_and(|sn| file.is_some_and(|v| u64::from(v) >= sn))
+                        && v.model_sesno == obs.applied_sesno
+                        && file.is_some_and(|sn| sn > 0 && i64::from(sn) == i64::from(obs.applied_sesno))
+                        && v.model_chasing_roots == 0
+                        && v.model_dead_roots == 0
+                        && tree["ready"] == true
+                        && drift == Some(false);
+                    item["water"] = json!({"file":file,"applied":obs.applied_sesno,"model":v.model_sesno,
+                        "chasing":v.model_chasing_roots,"dead":v.model_dead_roots,"drift":drift,"caught_up":aligned});
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(1300), observe).await;
+    }
+    body["capabilities"] = json!(["collab.evidence.v1", "collab.recovery.v1"]);
+    Ok(Json(body))
 }
 
 fn activity_json(snap: ActivitySnapshot) -> Value {
@@ -327,14 +382,14 @@ fn match_increment(
             .filter(|task| parse_ts(&task.created_at).is_some_and(|created| created >= finished))
             .collect();
         if let Some(task) = earliest(&later) {
-            return increment_found(task);
+            return json!({"state":"unknown","basis":"time_candidate","candidate_task_id":task.task_id,"task_id":Value::Null});
         }
         let age = now.signed_duration_since(finished).num_seconds();
         if (0..60).contains(&age) {
-            return json!({ "state": "waiting", "task_id": Value::Null });
+            return json!({ "state": "waiting", "task_id": Value::Null, "basis":"unmatched" });
         }
     }
-    json!({ "state": "unknown", "task_id": Value::Null })
+    json!({ "state": "unknown", "task_id": Value::Null, "basis":"unmatched" })
 }
 
 fn covers(task: &TaskEntry, sesno: u32) -> bool {
@@ -369,7 +424,7 @@ fn parse_ts(text: &str) -> Option<DateTime<Utc>> {
 }
 
 fn increment_found(task: &TaskEntry) -> Value {
-    json!({ "state": increment_label(task.state), "task_id": task.task_id })
+    json!({ "state": increment_label(task.state), "task_id": task.task_id, "basis":"session_range", "start_sesno":task.start_sesno,"end_sesno":task.end_sesno })
 }
 
 fn increment_label(state: TaskState) -> &'static str {
@@ -431,6 +486,24 @@ mod tests {
     }
 
     async fn call(app: Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+        let data = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let action = match (method, uri) {
+            ("PUT", "/api/v1/collab/config") if data["check_only"] != true => "config",
+            ("DELETE", "/api/v1/collab/config") => "delete-config",
+            ("POST", "/api/v1/collab/activate") => "activate",
+            ("POST", "/api/v1/collab/stop") => "stop",
+            _ => return raw_call(app, method, uri, body).await,
+        };
+        let (code, cfg) = raw_call(app.clone(), "GET", "/api/v1/collab/config", "").await;
+        if code != StatusCode::OK { return (code, cfg); }
+        let request = json!({
+            "guard": cfg["write_guard"], "action": action,
+            "input": if action == "config" { data } else { Value::Null }
+        });
+        raw_call(app, "POST", "/api/v1/collab/management", &request.to_string()).await
+    }
+
+    async fn raw_call(app: Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
         let response = app
             .oneshot(
                 Request::builder()
@@ -497,6 +570,7 @@ mod tests {
     async fn control_routes_reject_non_loopback() {
         let dir = tempfile::tempdir().unwrap();
         let routes = [
+            ("POST", "/api/v1/collab/management"),
             ("GET", "/api/v1/collab/config"),
             ("PUT", "/api/v1/collab/config"),
             ("DELETE", "/api/v1/collab/config"),
@@ -508,16 +582,77 @@ mod tests {
             ("POST", "/api/v1/collab/test-broker"),
             ("GET", "/api/v1/collab/inbox"),
             ("GET", "/api/v1/collab/activity"),
+            ("GET", "/api/v1/collab/events"),
             ("POST", "/api/v1/collab/inbox/nope/retry"),
             ("POST", "/api/v1/collab/push"),
             ("POST", "/api/v1/collab/pull"),
         ];
-        assert_eq!(routes.len(), 14);
+        assert_eq!(routes.len(), 16);
         for (method, uri) in routes {
-            let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
+            let (status, body) = raw_call(app(ctx_in(dir.path()), "10.30.230.42:9"), method, uri, "{}").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} -> {body}");
             assert_eq!(body["code"], "collab.loopback_only");
         }
+    }
+
+    #[tokio::test]
+    async fn reserved_station_rejects_direct_mutation_until_its_owner_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let api = app(ctx.clone(), "127.0.0.1:9");
+        let (_, old) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let uri = "/api/v1/collab/management";
+        let id = "a".repeat(32);
+        let another = "b".repeat(32);
+        for (action, owner, result) in [
+            ("reserve", Some(&id), 200),
+            ("reserve", Some(&another), 409),
+            ("release", Some(&another), 409),
+            ("stop", None, 409),
+            ("check", Some(&id), 200),
+            ("release", Some(&id), 200),
+            ("check", Some(&id), 409),
+            ("check", None, 200),
+        ] {
+            let req = json!({"guard":old["write_guard"],"action":action,"operation_id":owner});
+            let (code, _) = raw_call(api.clone(), "POST", uri, &req.to_string()).await;
+            assert_eq!(code.as_u16(), result, "{action}");
+        }
+        assert!(!ctx.relay.paths().config.exists());
+        assert!(!ctx.relay.paths().state.exists());
+    }
+
+    #[tokio::test]
+    async fn stale_management_and_unconditional_writes_leave_the_current_member_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        let api = app(ctx.clone(), "127.0.0.1:9");
+        let body = sample_body("0123456789abcdef0123456789abcdef");
+        for (method, path) in [("PUT", "config"), ("DELETE", "config"), ("POST", "stop"), ("POST", "activate")] {
+            let (code, _) = raw_call(api.clone(), method, &format!("/api/v1/collab/{path}"), &body).await;
+            assert_eq!(code, StatusCode::PRECONDITION_REQUIRED);
+        }
+        assert!(!ctx.relay.paths().config.exists());
+        let (_, old) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let request = json!({"guard":old["write_guard"],"action":"config","input":serde_json::from_str::<Value>(&body).unwrap()});
+        let command = "/api/v1/collab/management";
+        let payload = request.to_string();
+        let (one, two) = tokio::join!(
+            raw_call(api.clone(), "POST", command, &payload),
+            raw_call(api.clone(), "POST", command, &payload)
+        );
+        assert!(matches!((one.0.as_u16(), two.0.as_u16()), (200,409) | (409,200)));
+        let (_, first) = raw_call(api.clone(), "GET", "/api/v1/collab/config", "").await;
+        let (code, _) = call(api.clone(), "PUT", "/api/v1/collab/config", &body).await;
+        assert_eq!(code, StatusCode::OK);
+        let current = std::fs::read(&ctx.relay.paths().config).unwrap();
+        for action in ["delete-config", "activate", "stop", "check"] {
+            let request = json!({"guard":first["write_guard"],"action":action});
+            let (code, _) = raw_call(api.clone(), "POST", command, &request.to_string()).await;
+            assert_eq!(code, StatusCode::CONFLICT);
+        }
+        assert_eq!(current, std::fs::read(&ctx.relay.paths().config).unwrap());
+        assert!(!ctx.relay.paths().state.exists());
     }
 
     #[tokio::test]
@@ -525,7 +660,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ctx = ctx_in(dir.path());
         ctx.relay.paths().ensure_dirs().unwrap();
-        std::fs::write(ctx.relay.paths().config.as_path(), "note = \"keep-me\"\n").unwrap();
+        let initial = sample_body("0123456789abcdef0123456789abcdef");
+        ctx.relay.put_config(serde_json::from_str(&initial).unwrap()).await.unwrap();
+        let path = &ctx.relay.paths().config;
+        let text = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, format!("note = \"keep-me\"\n{text}")).unwrap();
         let secret = "SENTINEL-SECRET-0123456789abcdefEXTRA";
         let (status, body) = call(app(ctx.clone(), "127.0.0.1:9"), "PUT", "/api/v1/collab/config", &sample_body(secret)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -1001,7 +1140,7 @@ mod tests {
     #[tokio::test]
     async fn activity_rejects_non_loopback() {
         let dir = tempfile::tempdir().unwrap();
-        let (status, body) = call(app(ctx_in(dir.path()), "10.30.230.42:9"), "GET", "/api/v1/collab/activity", "").await;
+        let (status, body) = raw_call(app(ctx_in(dir.path()), "10.30.230.42:9"), "GET", "/api/v1/collab/activity", "").await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         assert_eq!(body["code"], "collab.loopback_only");
     }
@@ -1016,6 +1155,20 @@ mod tests {
             assert_eq!(body["code"], "collab.invalid_param");
             assert_eq!(body["detail"]["param"], "recent");
         }
+    }
+
+    #[tokio::test]
+    async fn events_are_read_only_with_strict_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(dir.path());
+        for bad in ["limit=501", "limit=0", "after=-1", "before=1&after=0", "dbnum=x"] {
+            let (code, _) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", &format!("/api/v1/collab/events?{bad}"), "").await;
+            assert_eq!(code, StatusCode::BAD_REQUEST);
+        }
+        let (code, body) = call(app(ctx.clone(), "127.0.0.1:9"), "GET", "/api/v1/collab/events?after=0", "").await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(body, json!({"events": [], "limit": 100, "oldest_id": null}));
+        assert!(!ctx.relay.paths().sqlite.exists());
     }
 
     #[tokio::test]
@@ -1036,7 +1189,7 @@ mod tests {
     }
 
     #[test]
-    fn dbnum_reads_the_first_number_and_increment_matching_follows_the_spec() {
+    fn increment_requires_coverage_and_time_only_is_a_candidate() {
         assert_eq!(relay::dbnum_from_file_name("scb6000_0001"), Some(6000));
         assert_eq!(relay::dbnum_from_file_name("ams7998_0001"), Some(7998));
         assert_eq!(relay::dbnum_from_file_name("plain"), None);
@@ -1064,11 +1217,16 @@ mod tests {
         assert_eq!(ranged["state"], "done");
         assert_eq!(ranged["task_id"], "t-late");
         let fallback = match_increment(6000, Some(50), "2026-11-23T00:00:00+00:00", &tasks, now);
-        assert_eq!(fallback["state"], "failed");
-        assert_eq!(fallback["task_id"], "t-early");
+        assert_eq!(fallback["state"], "unknown");
+        assert!(fallback["task_id"].is_null());
+        assert_eq!(fallback["candidate_task_id"], "t-early");
         let only_late = match_increment(6000, Some(50), "2026-11-24T00:04:00+00:00", &tasks, now);
-        assert_eq!(only_late["task_id"], "t-late");
-        let at_one_minute = DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00").unwrap().with_timezone(&Utc);
+        assert!(only_late["task_id"].is_null());
+        assert_eq!(only_late["basis"], "time_candidate");
+        assert_eq!(only_late["candidate_task_id"], "t-late");
+        let at_one_minute = DateTime::parse_from_rfc3339("2026-11-24T00:01:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
         let waiting = match_increment(1, Some(1), "2026-11-24T00:00:01+00:00", &[], at_one_minute);
         assert_eq!(waiting["state"], "waiting");
         assert!(waiting["task_id"].is_null());

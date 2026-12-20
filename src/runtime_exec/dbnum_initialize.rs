@@ -225,6 +225,7 @@ pub(crate) async fn initialize(
     // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::runtime_exec::task_context::set_active_task_stage("ingest_and_generate");
     let link = LinkHandle::process();
+    let publication = std::sync::Arc::new(crate::spatial::state::ModelPublication::begin().await);
     let attributes = Lane::spawn_on(
         db.clone(),
         "element batch",
@@ -267,7 +268,7 @@ pub(crate) async fn initialize(
             dbnum,
             request.db_type,
             &frozen,
-            model_lane.sender(),
+            model_lane.sender().with_lifetime(publication.clone()),
         ),
     );
     // 数据半边一错就掐掉模型半边（`try_join` 丢掉另一个 future → 生产端下一次 hand-off 自己停）；
@@ -359,6 +360,12 @@ pub(crate) async fn initialize(
         .await;
         log::info!("dbnum={dbnum} 初始化后空间树收敛：{synced} 条进树");
     }
+
+    // 模型生产者可能在已发送部分事务后退出，不能把缺少盒清单的结果当成已同步。
+    if model.failure.is_none() || model_writer.transactions == 0 {
+        publication.converged();
+    }
+    drop(publication);
 
     // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
     crate::runtime_exec::task_context::set_active_task_stage("task_end");
@@ -813,6 +820,7 @@ async fn model_half_inner(
     };
     let consume = async {
         let mut report = ModelHalfReport::default();
+        let mut room_history = crate::model::initial_persist::InitialRoomEdges::default();
         loop {
             // 等生成交出下一片的时间：这一格大，说明慢在生成；小而下面几格大，说明慢在渲染或写库。
             let waiting = crate::bench_probe::span("init.model.recv_wait");
@@ -845,11 +853,12 @@ async fn model_half_inner(
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");
-            let rendered = crate::model::initial_persist::render_slice(
+            let rendered = crate::model::initial_persist::render_slice_with_history(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
                 cap,
+                &mut room_history,
             );
             drop(render_probe);
             for transaction in rendered.transactions {

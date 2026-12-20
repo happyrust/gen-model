@@ -218,7 +218,18 @@ pub async fn persist_root_on(
     root: RefNo,
 ) -> anyhow::Result<PersistedRows> {
     let _publication = store.publication_lock(root.dbno()).read_owned().await;
-    persist_root_impl(target, store, root).await
+    let guard = if target.converge_spatial {
+        Some(crate::spatial::state::ModelPublication::begin().await)
+    } else {
+        None
+    };
+    let result = persist_root_impl(target, store, root).await;
+    if let Some(guard) = guard
+        && result.is_ok()
+    {
+        guard.converged();
+    }
+    result
 }
 
 /// 一组最多装这么多根（[`persist_roots_batched`]）：ADR-071 D2 的跨根合块（d-932 保留），
@@ -407,6 +418,7 @@ impl BatchedPersist {
 
 /// 一根在合块里的份：记录、回执、能不能拿它做对账。
 struct RootShare {
+    other_placements: Vec<ProjectedGeometry>,
     root: RefNo,
     records: Vec<ProjectedGeometry>,
     receipt: Option<RootReceipt>,
@@ -442,6 +454,7 @@ impl RootShare {
             );
         }
         Ok(Self {
+            other_placements: Vec::new(),
             root,
             records,
             receipt,
@@ -544,17 +557,24 @@ fn room_stage_one<'a>(
         let claimed = share.records.clone();
         let (room_statements, room_edges, room_source) = match rooms {
             Some(calculator) if !claimed.is_empty() => {
+                let room_records = if share.other_placements.is_empty() {
+                    std::borrow::Cow::Borrowed(claimed.as_slice())
+                } else {
+                    std::borrow::Cow::Owned(claimed.iter().chain(&share.other_placements).cloned().collect::<Vec<_>>())
+                };
+                // 回执只覆盖原根，存在其他摆放时必须重算。
                 let carried = carried_edges_for(
                     share
                         .receipt
                         .as_ref()
-                        .and_then(|receipt| receipt.room.as_ref()),
+                        .and_then(|receipt| receipt.room.as_ref())
+                        .filter(|_| share.other_placements.is_empty()),
                     calculator.resident_generation(),
                     &claimed,
                 );
                 let (edges, source) = match carried {
                     Some(edges) => (edges, RoomEdgeSource::Carried),
-                    None => match calculator.calculate_for_root(&claimed) {
+                    None => match calculator.calculate_for_root(room_records.as_ref()) {
                         Ok(edges) => (edges, RoomEdgeSource::Recomputed),
                         Err(error) => {
                             // 这一根一行都不落；同组更晚的根始终携带自己的完整记录。
@@ -719,7 +739,18 @@ pub(crate) async fn persist_roots_batched_unacked(
 ) -> anyhow::Result<BatchedPersist> {
     // 后台任务可能早已出队，必须在这把锁内重新取投影，直至最后一笔写入完成。
     let _publication = store.publication_lock(dbnum).read_owned().await;
-    persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await
+    let guard = if target.converge_spatial {
+        Some(crate::spatial::state::ModelPublication::begin().await)
+    } else {
+        None
+    };
+    let result = persist_roots_batched_unacked_impl(target, store, dbnum, roots, rooms).await;
+    if let Some(guard) = guard
+        && result.as_ref().is_ok_and(|batch| batch.failed.is_empty())
+    {
+        guard.converged();
+    }
+    result
 }
 
 /// 库上 D14 那一格与 F3 落库那一格（`dbnum_watermark.model_room_generation` / `model_room_stray_generations`）：
@@ -849,7 +880,12 @@ async fn persist_roots_batched_unacked_impl(
     let mut shares = Vec::with_capacity(roots.len());
     for root in roots {
         match RootShare::load(store, root) {
-            Ok(share) => shares.push(share),
+            Ok(mut share) => {
+                if rooms.is_some() {
+                    share.other_placements = store.other_room_placements(&share.records);
+                }
+                shares.push(share);
+            }
             Err(error) => out.push_failure(root, PersistFailureKind::Blocked, format!("{error:#}")),
         }
     }
