@@ -2,7 +2,7 @@
 
 在腾讯 Windows 的临时目录中切出指定历史会话，经系统 SSH 将完整快照送至 Mac，在本机一次性工程内重放。后端自行发现保存，向隔离的 SurrealDB / RocksDB 写入。最后另建空库，用相同终点文件独立初始化。
 
-此测试的远端输入是部署配置解析出的 AvevaMarineSample 工程。它不在正式工程写入，不重启远端服务，不依赖人工写接口。它能检验跨机取样、文件监听、增量摄入、模型和房间关系。在线 E3D 编辑、SMB 通知、MQTT 和 relay 的归档投递分别需要现场联调。
+此测试的远端输入是部署配置解析出的 AvevaMarineSample 工程。它不在正式工程写入，不重启远端服务，不依赖人工写接口。它能检验跨机取样、文件监听、增量摄入、模型和房间关系。MQTT 和 Relay 归档可另跑下文双站验收。在线 E3D 编辑、跨主机传输和 SMB 通知需分别现场验证。
 
 ## 运行准备
 
@@ -51,3 +51,39 @@ forge test --locked -p aios-database --test increment_replay -- --test-threads=1
 - 目录回放的两个场景从 7000 库保留的实际会话链读取前一版，不再固定 273。设计库 8000 应仅推进目录落款且没有生成单元。监听范围外的 7998 只报告在健康信息中。若最新目录变化实际影响设计库，这组仅修改落款的前提不成立，测试仍应失败。
 - 需要人工写接口的用例继续校验 SITE 权限。设置 AIOS_REPLAY_TICKET_FILE 指向仓库外、仅本人可读写的短期模型票据文件。由已登录的受信任 rs-server 签发并在本机按有效期更新。每次写请求重新读取，临时后端也必须通过原有部署方式获得对应的验签配置。不要把票据或签名密钥写进测试工程或日志。无票据仍然返回 401，权限不足返回 403，不能把这些响应当作业务异常通过。
 - macOS 本地卷使用原生通知并保留周期轮询。网络挂载、无法识别和非目录路径不自动启用原生通知。监控范围、轮询间隔及关闭原生通知的显式配置仍然生效。
+
+## Mac 上的双站自动验收
+
+使用 `scripts/replay/run_ams_relay.py` 时，两个模型后端、两套独立 RocksDB 和一个临时 Mosquitto 都运行在 Mac 回环接口上。两站均启用模型和数据增量，只监听 7998。只有源站自有 7998，接收站不分配自有库。代理关闭匿名访问，使用本次随机组和口令，两端启用签名、只读副本及条件管理写入。入口只向源站副本重放输入，接收站使用正常的 MQTT 消息、HTTP 归档和文件监听路径。
+
+准备上文要求的独立模板、匹配版本的数据库，以及 PATH 中的 `mosquitto` 和 `mosquitto_passwd`。将输出目录指向仓库、模板和样本以外、尚未创建的路径，放在与模板相同的 APFS 卷。以下命令使用临时构建启用 Relay，切换回上文的默认功能时重新构建默认后端。也可通过 `--server` 和 `--fixture` 传入对应独立程序的绝对路径。
+
+~~~bash
+forge build --locked -p aios-server --features collab_relay --bin aios-database
+forge build --locked -p aios-probes --bin db_session_fixture
+python3 -B scripts/replay/run_ams_relay.py \
+  --source "$AIOS_REPLAY_PROJECT_ROOT" \
+  --surreal "$AIOS_REPLAY_SURREAL_EXE" \
+  --out "$AIOS_REPLAY_EVIDENCE"
+~~~
+
+默认使用上文 SSH 别名和远端配置环境变量，只读提取 7998 的历史会话 203 至 206，逐次锁定远端终稿 SHA-256。加 `--samples "$AIOS_REPLAY_CAPTURES"` 时改用仓库外的现场快照，不需要 SSH。两种模式都不登录远程 Design，不操作已经部署的代理或现役协同组。
+
+样本目录下的 `index.json` 必须包含 `root`（EQUI 的 RefNo）、`child`（BOX 的 RefNo）和按写入顺序排列的 `files`。每个文件项包含 `file`（仅文件名，扩展名 `.db`）、`session`（实际保存号）及 `sha256`。使用 4 至 20 个独立物理文件。前四份依次为基线、新增、修改、删除，尺寸和坐标采用上表 7998 的数值。后续每份须为下一会话，或同一会话仅偏移 383 的字节变化。该限制用于识别本次捕获的登录样本。Relay 本身仍按完整文件的哈希验收。样本含工程数据，留在受控运行目录，不入库。
+
+### 通过条件
+
+1. 两端必须在基线三水位一致后互认。每次升版都要有唯一的新 `apply_window`，任务起止均为目标会话，几何完成、房间无待办。接收端还需有同一任务对应的落盘回执。只看 MQTT 连接或文件到达不能验收。
+2. 修改前停止接收站 Relay，确认源站已发布、接收站文件和水位未变，再激活接收站。恢复后允许保留消息或清单补齐，回执会记录实际路径。核对 BOX 的身份、尺寸、世界坐标和包围盒。删除后检查逐次保存历史、模型记录、`inst_relate` 与 `room_relate` 残留。
+3. 同会话变化应经清单修复。确认接收端字节一致且只读，经过下一轮清单后两站仍无新摄入批次。每一步按内容核对所有备份，包括同一个会话的两份备份。备份文件名冲突时可能使用时间戳和唯一标识。
+4. 结果以 `result.json` 的 `passed` 和 `source_preserved` 均为真为准。`progress.json` 仅记录已完成步骤。`elapsed_s` 覆盖源站写入、传输、等待及核验，包含离线恢复或等待下一轮清单的时间。不要将它当作纯网络延迟。结束后销毁本轮进程、临时工程及配置。运行时不要强制杀死脚本。
+
+~~~bash
+forge test --locked -p aios-relay -- --test-threads=1
+forge test --locked -p aios-server --features collab_relay --lib collab:: -- --test-threads=1
+python3 -B -m unittest discover -s tests/python -p 'test_ams_relay.py' -v
+~~~
+
+### 现场跨机验收边界
+
+跨机实测另需独立物理工程和运行目录、真实 E3D TTY、两端服务和临时测试组。将 Windows 源端与 Mac 接收端通过只绑定回环的 SSH 转发连通。只传一次初始基线，后续由 Relay 自动落盘。逐次核对项目、MDB、库号、DBWRITE、自建对象的引用及归属、SAVEWORK 成功标记、进程退出码、输入指纹和三水位。正式工程只读，测试前后核对源库哈希。登录可能改写头部，单凭修改时间无法证明保存。若测试发送端缓存修复，需让带新代码的进程担任源站。结束时撤销测试组，停掉测试进程与隧道，仅清理有本轮所有权标记的临时树。
