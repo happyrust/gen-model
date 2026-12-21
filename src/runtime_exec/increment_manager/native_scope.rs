@@ -139,7 +139,30 @@ fn linux_mounts_only_accept_known_local_filesystems() {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn local_directory_filter() -> impl Fn(&Path) -> bool {
+    use std::ffi::CString;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt;
+
+    |path| {
+        if !path.is_dir() {
+            return false;
+        }
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut info = MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: statfs follows links. The NUL-terminated path and writable
+        // output live through this call, and the output is read only on success.
+        unsafe {
+            libc::statfs(path.as_ptr(), info.as_mut_ptr()) == 0
+                && info.assume_init().f_flags & libc::MNT_LOCAL as u32 != 0
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn local_directory_filter() -> impl Fn(&Path) -> bool {
     |_| false
 }
@@ -178,4 +201,20 @@ impl SweepPacing {
             Duration::from_secs(DEFAULT_WATCH_MIN_SWEEP_GAP_SECS)
         }
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_local_watcher_uses_the_destination_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("project");
+    let actual = dir.path().join("ams000");
+    std::fs::create_dir(&actual).unwrap();
+    std::os::unix::fs::symlink(&actual, &link).unwrap();
+    let local = local_directory_filter();
+    assert!(local(&actual) && local(&link));
+    let file = actual.join("ams8000_0001");
+    std::fs::write(&file, b"header").unwrap();
+    assert!(!local(&file));
+    assert!(!local(&dir.path().join("missing")));
 }

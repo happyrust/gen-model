@@ -1,4 +1,4 @@
-//! 初始化直写的模型侧渲染（ADR-077 D4 / D5）：一片切片 → 逐根 SQL → 按 8 MiB 装成若干笔事务文本。
+//! 初始化直写的模型侧渲染（ADR-077 D4 / D5）：一片切片 → 逐根 SQL → 按写入预算装成若干笔事务文本。
 //! 这里是纯函数：不碰库、不碰 `ModelMemoryStore`、不登记 write-behind。产物是给落盘写者
 //! （`runtime_exec::persist_writer`）的事务文本，加上提交成功后进空间树要用的盒子。
 //! 见 `dbnum_initialize::clear_model_face_before_initial`）+ 这一根的两张房间边（`room_stage` 的
@@ -197,14 +197,19 @@ pub(crate) fn render_slice_with_history(
 /// 默认上限就是那 8 MiB 硬顶。
 pub(crate) fn default_transaction_cap() -> usize { PUBLICATION_STATEMENT_HARD_CAP }
 
-/// 按字节贪心装笔：装不下就封当前这一笔另起一笔；每一根都已在 [`render_root`] 里保证单独装得下。
+// AMS 1112 的多根合笔会长时间占用共享连接，连续挡住 ADR-104 探活。
+// 此处只限制多根 SQL 的合笔目标，单根仍原子提交并服从原有 8 MiB 硬上限。
+const INITIAL_PACK_BYTES: usize = 1024 * 1024;
+
+/// 保持输入顺序，按完整根切分，不降低生成侧并发。
 fn pack_transactions(dbnum: u32, roots: Vec<RenderedRoot>, cap: usize) -> Vec<InitialTransaction> {
+    let target = cap.min(INITIAL_PACK_BYTES);
     let mut transactions = Vec::new();
     let mut current: Vec<RenderedRoot> = Vec::new();
     let mut current_bytes = 0usize;
     for root in roots {
         let bytes = root.estimated_bytes();
-        if !current.is_empty() && current_bytes + bytes > cap {
+        if !current.is_empty() && current_bytes.saturating_add(bytes) > target {
             transactions.push(seal(dbnum, std::mem::take(&mut current)));
             current_bytes = 0;
         }
@@ -306,6 +311,36 @@ mod tests {
             line_removals: Vec::new(),
             line_upserts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn initial_transactions_split_heavy_roots_without_changing_the_generation_group() {
+        let roots = (0..16).map(|i| {
+            let id = RefNo::new(24383, 90000 + i);
+            let mut rendered = render_root(id, &commit(id, 1), None, default_transaction_cap()).unwrap();
+            rendered.body = "x".repeat(256 * 1024);
+            rendered
+        }).collect();
+        let packed = pack_transactions(7997, roots, default_transaction_cap());
+        assert_eq!(packed.iter().map(|tx| tx.roots.len()).collect::<Vec<_>>(), vec![4, 4, 4, 4]);
+        assert_eq!(packed.iter().flat_map(|tx| tx.roots.iter().map(|r| r.word1)).collect::<Vec<_>>(),
+                   (90000..90016).collect::<Vec<_>>());
+        assert_eq!(packed.iter().map(|tx| tx.records).sum::<usize>(), 16);
+    }
+
+    #[test]
+    fn initial_transactions_allow_a_large_indivisible_root_and_coalesce_small_roots() {
+        let rows = [1024, 1024, 1400000, 1024, 1024];
+        let roots = rows.into_iter().enumerate().map(|(i, n)| {
+            let id = RefNo::new(24383, 90000 + i as u32);
+            let mut rendered = render_root(id, &commit(id, 1), None, default_transaction_cap()).unwrap();
+            rendered.body = "x".repeat(n);
+            rendered
+        }).collect();
+        let packed = pack_transactions(7997, roots, default_transaction_cap());
+        assert_eq!(packed.iter().map(|tx| tx.roots.len()).collect::<Vec<_>>(), vec![2, 1, 2]);
+        assert_eq!(packed[1].root_sesnos, [(RefNo::new(24383, 90002), 42)]);
+        assert_eq!(packed.iter().map(|tx| tx.records).sum::<usize>(), rows.len());
     }
 
     async fn database(label: &str) -> Surreal<Any> {

@@ -179,8 +179,8 @@ nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
 # 手动 patch 那两行注释也一并删除——图里没有这个包，patch 无处可打。
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# 用挂载表的设备号识别本地文件系统，避免对网络盘发 statfs。
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Linux 按挂载设备号识别本地卷，macOS 读取目录所在卷的 MNT_LOCAL。
 libc = "0.2"
 
 # 配置向导第③步问「这个端口有人占着吗」，判据必须与 Start-AMS.ps1 的

@@ -125,6 +125,12 @@ fn resolve_fixture_exe(
     }
 }
 
+pub fn python_exe() -> std::ffi::OsString {
+    std::env::var_os("AIOS_REPLAY_PYTHON").unwrap_or_else(|| {
+        if cfg!(windows) { "python" } else { "python3" }.into()
+    })
+}
+
 pub fn environment() -> Result<Env, String> {
     let project_root = std::env::var_os("AIOS_REPLAY_PROJECT_ROOT")
         .map(PathBuf::from)
@@ -137,9 +143,14 @@ pub fn environment() -> Result<Env, String> {
     if !base_config.is_file() {
         return Err("仓根没有 DbOption.toml".into());
     }
-    let surreal_exe = repo().join("bin/surreal.exe");
+    let surreal_exe = std::env::var_os("AIOS_REPLAY_SURREAL_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let native = repo().join("bin").join(bin_file_name("surreal"));
+            if native.is_file() { native } else { repo().join("bin/surreal.exe") }
+        });
     if !surreal_exe.is_file() {
-        return Err("仓内没有 bin/surreal.exe（一次性 rocksdb 库要它）".into());
+        return Err("缺少 SurrealDB，请将 AIOS_REPLAY_SURREAL_EXE 指向本机程序".into());
     }
     let current_exe = std::env::current_exe().ok();
     let server_exe = resolve_server_exe(
@@ -468,6 +479,8 @@ fn spawn_surreal(surreal_exe: &Path, run_dir: &Path, surreal_port: u16, tag: &st
     let buffer = std::env::var_os(BUFFER).filter(|size| !size.is_empty())
         .unwrap_or_else(|| "0".into());
     let mut surreal = Command::new(surreal_exe)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET")
         .env(BUFFER, buffer)
         .args(["start", "--user", "root", "--pass", "root", "--bind"])
         .arg(format!("127.0.0.1:{surreal_port}"))
@@ -553,6 +566,9 @@ fn spawn_server(
     fs::create_dir_all(&assets).expect("assets dir");
     let mut cmd = Command::new(server_exe);
     cmd.current_dir(run_dir)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("AIOS_REPLAY_REMOTE_CONFIG")
+        .env_remove("AIOS_REPLAY_SSH_HOST")
         .env("DB_OPTION_FILE", config.with_extension(""))
         .env("AIOS_STORE_MODE", "rocksdb")
         .env("AIOS_DATA_FACE", "ingest")
@@ -606,7 +622,11 @@ impl Service {
             surreal_db: config_value("project_name"),
             base: format!("http://127.0.0.1:{port}/api/v1"),
             stdout_path,
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .expect("创建隔离回放客户端"),
             runtime: tokio::runtime::Runtime::new().expect("tokio runtime"),
             server_exe: env.server_exe.clone(),
             surreal_exe: env.surreal_exe.clone(),
@@ -752,8 +772,7 @@ impl Service {
                         "{queue}"
                     );
                     let code = self.runtime.block_on(async {
-                        self.client
-                            .post(format!("{}/{route}", self.base))
+                        super::auth::attach(self.client.post(format!("{}/{route}", self.base)))
                             .json(&serde_json::json!({}))
                             .timeout(Duration::from_secs(30))
                             .send()
@@ -761,6 +780,7 @@ impl Service {
                             .unwrap()
                             .status()
                     });
+                    super::auth::assert_authorized(code.as_u16(), &route);
                     assert!(!code.is_success(), "重复提交意外接受 {fault:?}");
                     let stored = self.store_rows(&format!(
                         "SELECT status, request_id, task_id FROM model_rebuild_request:{dbnum};"
@@ -885,7 +905,7 @@ impl Service {
             let response = self.runtime.block_on(async {
                 let url = format!("{}/{route}", self.base);
                 let request = if route == "pbs/rebuild" {
-                    self.client.post(url)
+                    super::auth::attach(self.client.post(url))
                 } else {
                     self.client.get(url)
                 };
@@ -899,6 +919,7 @@ impl Service {
                     reply.json::<Value>().await.unwrap(),
                 )
             });
+            super::auth::assert_authorized(response.0, route);
             assert_eq!(response.0, 503, "{route}: {response:?}");
             assert_eq!(
                 response.1["code"], "room_reference_pending",
@@ -1304,12 +1325,13 @@ impl Service {
             let start = std::sync::Arc::new(tokio::sync::Barrier::new(count));
             for _ in 0..count {
                 let start = start.clone();
-                let request = self.client.post(&url).json(&body).timeout(Duration::from_secs(120));
+                let request = super::auth::attach(self.client.post(&url)).json(&body).timeout(Duration::from_secs(120));
                 requests.spawn(async move {
                     start.wait().await;
                     let response = request.send().await.expect("burst request");
                     let status = response.status();
                     let value = response.json::<Value>().await.expect("receipt");
+                    super::auth::assert_authorized(status.as_u16(), "并发回放");
                     assert_eq!(status.as_u16(), 202, "{value}");
                     value
                 });
@@ -1328,9 +1350,7 @@ impl Service {
         let mut waited_409 = false;
         loop {
             let (status, text) = self.runtime.block_on(async {
-                let response = self
-                    .client
-                    .post(&url)
+                let response = super::auth::attach(self.client.post(&url))
                     .json(&body)
                     .timeout(Duration::from_secs(120))
                     .send()
@@ -1350,6 +1370,7 @@ impl Service {
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
+            super::auth::assert_authorized(status.as_u16(), route);
             assert!(status.is_success(), "POST {url} → {status}: {text}");
             if waited_409 {
                 eprintln!(

@@ -992,3 +992,55 @@ async fn repeated_saves_preserve_the_previous_two_sessions() {
     a.relay.stop().await.unwrap();
     b.relay.stop().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn same_session_header_change_repairs_peer_via_manifest_then_advances() {
+    let env = ClusterEnv::new(DateTime::from_timestamp(1_750_019_000, 0).unwrap());
+    let a = TestSite::new(&env, "site-a", "origin", vec![6000], 9101);
+    let b = TestSite::new(&env, "site-b", "receiver", vec![], 9102);
+    let name = "scb6000_0001";
+    let src = a.db_path(name);
+    let dst = b.db_path(name);
+    write_synthetic_e3d_db(&src, 6000, 7);
+    std::fs::copy(&src, &dst).unwrap();
+    let initial = sha256_of(&src);
+    a.configure_and_activate("scb-header").await;
+    b.configure_and_activate("scb-header").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    wait_until(Duration::from_secs(4), "基线对账已结束", || async {
+        b.relay.status().await.inbox.done >= 1
+    }).await;
+
+    let mut changed = std::fs::read(&src).unwrap();
+    changed[383] ^= 1;
+    std::fs::write(&src, changed).unwrap();
+    let file = std::fs::File::options().write(true).open(&src).unwrap();
+    file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_001)).unwrap();
+    drop(file);
+    let repaired = sha256_of(&src);
+    assert_ne!(initial, repaired);
+    env.clock.advance(Duration::from_secs(15));
+    wait_until(Duration::from_secs(5), "同会话头部更新到达", || async {
+        dst.is_file() && sha256_of(&dst) == repaired
+    }).await;
+    assert_eq!(latest_sesno(&dst), Some(7));
+    assert!(dst.metadata().unwrap().permissions().readonly());
+    assert_eq!(sha256_of(&b.db_path("scb6000_0001.bak.s7")), initial);
+    assert!(!a.relay.events(Default::default()).await.unwrap().events.iter().any(|e| e.kind == "published"));
+
+    assert_eq!(append_element_session(&src, 6000, 10), 8);
+    wait_until(Duration::from_secs(5), "修复后仍能正常升版", || async {
+        latest_sesno(&dst) == Some(8)
+    }).await;
+    assert_eq!(sha256_of(&src), sha256_of(&dst));
+    let backups: Vec<_> = std::fs::read_dir(dst.parent().unwrap()).unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("scb6000_0001.bak."))
+        .map(|e| sha256_of(&e.path()))
+        .collect();
+    assert_eq!(backups.len(), 2);
+    assert!(backups.contains(&initial) && backups.contains(&repaired));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
