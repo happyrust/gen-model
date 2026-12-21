@@ -13,7 +13,7 @@ from pack_monitor import ROOT, STACK, check_ui, read_toml
 from prepare_monitor import git, require, revision
 
 BASE = ROOT.parent
-NIGHTLY = "nightly-2026-08-02"
+NIGHTLY = "nightly-2026-12-12"
 FEATURES = "project_hh,http_api,rvm_verify,collab_relay"
 
 
@@ -78,6 +78,9 @@ def build_rust(work):
     stable = dict(RUSTFLAGS="-C link-arg=/DEBUG:NONE", CARGO_PROFILE_DEV_DEBUG="0")
     dash = ROOT / "tools/deploy-dash"
     # Run outside gen-model so stable does not inherit its nightly flags.
+    with tempfile.TemporaryDirectory(dir=work) as target:
+        run("cargo", "+stable", "test", "--manifest-path", dash / "Cargo.toml", "--locked",
+            "--workspace", "--target-dir", target, RUST_TEST_THREADS="3", **stable)
     run("cargo", "+stable", "build", "--manifest-path", dash / "Cargo.toml", "--locked",
         "--release", "-p", "deploy-dash", "--bins", **stable)
     for exe in ("deploy-dash.exe", "deploy-dash-agent.exe"):
@@ -122,6 +125,14 @@ def main():
         checkout_sources()
         return
     work = args.work.resolve()
+    # Test fixtures and browser caches must not fall back to a system profile.
+    home = work / "home"
+    for path in (home / "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup",
+                 home / "AppData/Local"):
+        path.mkdir(parents=True, exist_ok=True)
+    os.environ.update(HOME=str(home), USERPROFILE=str(home), HOMEDRIVE=home.drive,
+                      HOMEPATH=str(home)[len(home.drive):], APPDATA=str(home / "AppData/Roaming"),
+                      LOCALAPPDATA=str(home / "AppData/Local"))
     run(sys.executable, "-B", STACK / "ci/prepare_monitor.py", "--work", work, "--rs-source",
         BASE / "rs-server", "--rs-commit", os.environ["RS_SERVER_COMMIT"])
     run(sys.executable, "-B", ROOT / "scripts/check_repo_invariants.py", cwd=ROOT)

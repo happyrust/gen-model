@@ -12,7 +12,12 @@ $archive = (Resolve-Path -LiteralPath $Package).Path
 $stackDir = Split-Path $PSScriptRoot
 $repo = Split-Path (Split-Path $stackDir)
 $workDir = [IO.Path]::GetFullPath($Work)
-if ((Test-Path -LiteralPath $workDir) -or $workDir -match '^[Cc]:') { throw 'Use a new non-system test directory' }
+for ($dir = $workDir; $dir; $dir = [IO.Path]::GetDirectoryName($dir)) {
+    if ((Test-Path -LiteralPath $dir) -and (Get-Item -LiteralPath $dir -Force).LinkType) {
+        throw 'The verification directory must not cross a junction'
+    }
+}
+if ((Test-Path -LiteralPath $workDir) -or $workDir -notmatch '^[D-Z]:\\') { throw 'Use a new non-system test directory' }
 [void][IO.Directory]::CreateDirectory($workDir)
 $env:TEMP = $env:TMP = $env:TMPDIR = $workDir
 if ([IO.Path]::GetTempPath().TrimEnd('\') -ne $workDir) { throw 'Invalid temporary directory' }
@@ -26,9 +31,22 @@ $tool = Join-Path $repo 'scripts\e3d\increment_suite\tools\New-PortableBlankProj
 & pwsh -NoProfile -NonInteractive -File $tool -UnpackTo $projects -Json | Out-Null
 if ($LASTEXITCODE) { throw 'PortableBlank verification failed' }
 
+function Invoke-MonitorScript([string]$Name, [string[]]$Arguments, [int]$Timeout) {
+    # Wait only for the launcher. Its long-lived children can inherit output handles.
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $options = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-OutputFormat','Text','-File') + $Arguments
+    $process = Start-Process -FilePath $shell -ArgumentList $options -WindowStyle Hidden -WorkingDirectory $root -PassThru -RedirectStandardOutput "$workDir\$Name.log" -RedirectStandardError "$workDir\$Name.err"
+    try {
+        if (!$process.WaitForExit($Timeout * 1000)) {
+            $process.Kill($true)
+            throw "$Name timed out after $Timeout seconds"
+        }
+        if ($process.ExitCode) { throw "$Name failed ($($process.ExitCode)), see $Name.log" }
+    } finally { $process.Dispose() }
+}
+
 function Invoke-MonitorStack([string]$Command) {
-    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$root\stack.ps1" $Command -Config "$root\stack.toml" *> "$workDir\$Command.log"
-    if ($LASTEXITCODE) { throw "stack $Command failed ($LASTEXITCODE), see $Command.log" }
+    Invoke-MonitorScript $Command @('.\stack.ps1', $Command, '-Config', '.\stack.toml') 480
 }
 
 function Read-MonitorEndpoint([int]$Port, [string]$Path, $Headers = @{}) {
@@ -72,11 +90,10 @@ try {
     }
     & "$root\bin\mosquitto\mosquitto.exe" -h *> "$workDir\broker.log"
     Assert-Monitor ($LASTEXITCODE -eq 0 -and [bool](Select-String -Path "$workDir\broker.log" -SimpleMatch 'mosquitto version')) 'Mosquitto runtime'
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$root\stack-dashboard.ps1" -Root $root -LocalDefault -NoOpen *> "$workDir\launcher.log"
-    Assert-Monitor ($LASTEXITCODE -eq 0) 'dashboard launcher'
+    Invoke-MonitorScript 'launcher' @('.\stack-dashboard.ps1', '-Root', '.', '-LocalDefault', '-NoOpen') 60
     $token = [IO.File]::ReadAllText("$root\run\gui\agent.token").Trim()
     $info = (Read-MonitorEndpoint $ports.agent '/v1/info' @{Authorization="Bearer $token"}).Content | ConvertFrom-Json
-    Assert-Monitor ($token.Length -gt 0 -and $info.root.TrimEnd('\') -eq $root) 'authenticated agent root'
+    Assert-Monitor ($token.Length -gt 0 -and !$info.mock -and $info.root.TrimEnd('\') -eq $root) 'authenticated agent root'
     Assert-Monitor ((Read-MonitorEndpoint $ports.agent '/').Content.Length -gt 1000) 'embedded dashboard'
     $attempted = $true
     Invoke-MonitorStack 'up'
@@ -85,6 +102,8 @@ try {
     $health = (Read-MonitorEndpoint $ports.backend '/api/v1/health').Content | ConvertFrom-Json
     $backend = $manifest.components | Where-Object id -eq 'backend'
     Assert-Monitor ($health.sul_db.connected -eq $true -and $health.mode -ne 'setup' -and $health.build_id -eq $backend.build_id) 'model backend connected and correct build'
+    Assert-Monitor ($health.essential_data.failed -eq 0 -and $health.essential_data.total -gt 0 -and
+        $health.essential_data.reached -eq $health.essential_data.total) 'essential project data ready'
     $meta = (Read-MonitorEndpoint $ports.rs_server '/api/metadata/meta').Content | ConvertFrom-Json
     Assert-Monitor ($meta.projectVariant -eq 'hh' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HH metadata and database'
     Assert-Monitor ((Read-MonitorEndpoint $ports.rs_server '/assets/metadata/index.html').Content -match 'id="app"') 'metadata UI'
@@ -93,6 +112,13 @@ try {
     Assert-Monitor ($viaProxy.build_id -eq $backend.build_id) 'nginx to model backend'
     foreach ($key in 'backend','rs_server') {
         Assert-Monitor ((Read-MonitorEndpoint $ports[$key] '/pkg/rs-plant.js').Content.Length -gt 500) "$key Plant UI"
+    }
+    $running = @(Get-Process -Name deploy-dash-agent,nginx,aios-database,rs-server,surreal -ErrorAction SilentlyContinue)
+    foreach ($id in 'database','backend','rs-server','nginx','deploy-agent') {
+        $component = $manifest.components | Where-Object id -eq $id
+        $expected = [IO.Path]::GetFullPath((Join-Path $root $component.path))
+        Assert-Monitor ([bool]($running | Where-Object Path -eq $expected) -and
+            (Get-FileHash -LiteralPath $expected -Algorithm SHA256).Hash -eq $component.sha256) "$id process path and hash"
     }
     $addresses = [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners()
     $bound = @($addresses | Where-Object Port -eq $ports.database)
@@ -109,7 +135,12 @@ try {
         }
     }
 }
-$left = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -in $ports.Values })
+$until = [DateTime]::UtcNow.AddSeconds(10)
+do {
+    $left = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() | Where-Object { $_.Port -in $ports.Values })
+    if ($left.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 200
+} while ([DateTime]::UtcNow -lt $until)
 Assert-Monitor ($left.Count -eq 0) 'ports released'
 $dist = Split-Path $archive
 $report = [ordered]@{
@@ -118,7 +149,8 @@ $report = [ordered]@{
     backend = $backend.build_id
     rs_commit = $RsCommit
     fixture = 'PortableBlank'
-    checks = @('agent-auth','dashboard','database-loopback','backend-connected','metadata-hh','nginx-proxy','plant-ui','shutdown')
+    essential_libraries = $health.essential_data.reached
+    checks = @('agent-auth','dashboard','process-hashes','database-loopback','backend-connected','essential-data','metadata-hh','nginx-proxy','plant-ui','shutdown')
     checked_at = [DateTime]::UtcNow.ToString('o')
 }
 $report | ConvertTo-Json | Set-Content "$dist\smoke.json" -Encoding utf8

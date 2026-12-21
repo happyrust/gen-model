@@ -49,6 +49,9 @@ jobs:
         run: |
           $workspace = (Resolve-Path $env:GITHUB_WORKSPACE).Path
           if ($workspace -notmatch '^[D-Z]:\\' -or (Get-Item $workspace).LinkType) { throw 'A non-system workspace is required' }
+          if ([IO.DriveInfo]::new([IO.Path]::GetPathRoot($workspace)).AvailableFreeSpace -lt 10GB) {
+            throw 'Insufficient workspace space for the Windows build'
+          }
           $work = Join-Path $workspace "monitor-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
           $temp = Join-Path $work 'tmp'
           New-Item -Path $temp -ItemType Directory | Out-Null
@@ -60,6 +63,7 @@ jobs:
           if ($version -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' -or $version.Contains('..') -or $version.EndsWith('.')) { throw 'Invalid release version' }
           @("MONITOR_VERSION=$version", "MONITOR_WORK=$work", "TEMP=$temp", "TMP=$temp", "TMPDIR=$temp",
             "CARGO_HOME=$work\cargo", "RUSTUP_HOME=$work\rustup", "npm_config_cache=$work\npm",
+            "XDG_CACHE_HOME=$work\cache", "GH_CONFIG_DIR=$work\gh", "DOTNET_CLI_HOME=$work\home",
             "PIP_CACHE_DIR=$work\pip", "GH_NO_UPDATE_NOTIFIER=1") >> $env:GITHUB_ENV
 
       - uses: actions/checkout@v6
@@ -79,7 +83,6 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $nightly = python -B gen-model/scripts/stack/ci/build_monitor.py toolchain
-          rustup set auto-self-update disable
           rustup toolchain install stable --profile minimal --no-self-update
           rustup toolchain install $nightly --profile minimal --no-self-update
           rustup default $nightly
@@ -112,6 +115,11 @@ jobs:
 
       - name: Start the actual ZIP with PortableBlank and verify all services
         run: |
+          $env:USERPROFILE = $env:HOME = "$env:MONITOR_WORK\home"
+          $env:APPDATA = "$env:USERPROFILE\AppData\Roaming"
+          $env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"
+          $env:HOMEDRIVE = $env:USERPROFILE.Substring(0,2)
+          $env:HOMEPATH = $env:USERPROFILE.Substring(2)
           $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
           & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
 
