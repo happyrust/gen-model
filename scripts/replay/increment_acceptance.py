@@ -57,8 +57,11 @@ def inputs(shadow):
     files = set()
     for p in CASES.glob("*.json"):
         data = json.loads(p.read_text(encoding="utf8"))
-        for item in [data, *data.get("companions", [])]:
-            path = shadow / item["db_file"]
+        paths = [item["db_file"] for item in [data, *data.get("companions", [])]]
+        if "catalogue_seed" in data:
+            paths.append(data["catalogue_seed"]["file"])
+        for relative in paths:
+            path = shadow / relative
             if ".." in path.parts or not path.is_file() or path.resolve() != path or not path.is_relative_to(shadow):
                 raise ValueError(f"missing or linked input: {path}")
             if path.stat().st_nlink != 1:
@@ -72,6 +75,7 @@ def main():
     for arg in ("server", "fixture", "replay", "shadow", "out"):
         parser.add_argument("--" + arg, required=True, type=Path)
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--surreal", type=Path, help="SurrealDB executable for isolated replay")
     opts = parser.parse_args()
     server, fixture, replay, shadow, out = map(safe, (opts.server, opts.fixture, opts.replay, opts.shadow, opts.out))
     runs = safe(REPO / "output/increment-replay")
@@ -94,7 +98,14 @@ def main():
         raise ValueError("mark the dedicated test copy with .increment-shadow before running")
     if opts.shadow.absolute() != shadow:
         raise ValueError("the shadow project must be a physical directory")
-    files = inputs(shadow) | {server, fixture, replay, REPO / "bin/surreal.exe", MATRIX, REPO / "DbOption.toml"}
+    surreal = opts.surreal or os.environ.get("AIOS_REPLAY_SURREAL_EXE")
+    native = REPO / "bin" / ("surreal.exe" if os.name == "nt" else "surreal")
+    binary = safe(Path(surreal)) if surreal else (native if native.is_file() else REPO / "bin/surreal.exe")
+    env["AIOS_REPLAY_SURREAL_EXE"] = str(binary)
+    for key in ("AIOS_REPLAY_PYTHON", "AIOS_REPLAY_TICKET_FILE"):
+        if key in os.environ:
+            env[key] = os.environ[key]
+    files = inputs(shadow) | {server, fixture, replay, binary, MATRIX, REPO / "DbOption.toml"}
     files.update(CASES.glob("*.json"))
     files.update((REPO / "tests/fixtures/sessions").glob("*/*.zip"))
     sealed = {str(p): sha(p) for p in sorted(files)}
