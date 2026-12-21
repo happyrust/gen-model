@@ -53,7 +53,9 @@ def evidence(op="move"):
     counts = dict(checked=5*len(ev["instances"]), different=0, unavailable=0)
     report = dict(geometry=counts, attributes=dict(counts), storage=dict(counts), findings=[])
     rebuilt = deepcopy({k: ev[k] for k in ("roots", "instances", "mesh_sha256", "gaps", "unreadable_roots")})
-    rebuilt["geometry"] = dict(counts)
+    rebuilt.update(geometry=dict(counts), verdict="passed", attributes=dict(counts),
+                   objects=len(ev["elements"]), verified_objects=len(ev["elements"]),
+                   not_applicable={}, reserved_slots={})
     return [case, before, after, ev, truth, report, rebuilt, dict(position_mm=1, angle_deg=.05, number=.01)]
 
 
@@ -66,6 +68,39 @@ class IncrementTests(unittest.TestCase):
             self.assertEqual(check_scope(*args)["status"], "reconciled")
             args[6] = None
             self.assertEqual(check_scope(*args)["status"], "two_way")
+
+    def test_rebuild_requires_attribute_agreement(self):
+        for field, val, expected in [
+                ("attributes", dict(checked=5, different=0, unavailable=1), "incomplete"),
+                ("attributes", dict(checked=5, different=1, unavailable=0), "different"),
+                ("attributes", dict(checked=0, different=0, unavailable=0), "incomplete"),
+                ("verdict", "incomplete", "incomplete"),
+                ("verdict", "different", "different"),
+                ("reserved_slots", {X: ["UNUSED"]}, "incomplete"),
+                ("not_applicable", {E: [":NOTE"]}, "incomplete")]:
+            with self.subTest(field=field, val=val):
+                args = evidence()
+                args[6][field] = val
+                self.assertEqual(check_scope(*args)["status"], expected)
+        args = evidence()
+        args[6].pop("attributes", None)
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args = evidence()
+        args[5]["attributes"]["checked"] += 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+
+    def test_rebuild_rejects_unverified_counts_in_child(self):
+        args = evidence()
+        n = len(args[3]["elements"])
+        args[5].update(objects=n, verified_objects=n)
+        args[6]["verified_objects"] = n - 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args[6]["verified_objects"] = n
+        args[6]["objects"] = n + 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args[6]["objects"] = n
+        args[6]["attributes"]["checked"] = True
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
 
     def test_actual_scope_is_independent_of_the_batch_change_list(self):
         args = evidence()
@@ -103,7 +138,7 @@ class IncrementTests(unittest.TestCase):
                                   field=":NOTE", reason=why)
                               for rid, why in [(X, "未列出"), (Y, "未列出"), (E, "不可用")]]
         result = check_scope(*args)
-        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["attribute_gaps"], [
             dict(field=":NOTE", reason="未列出", count=2),
             dict(field=":NOTE", reason="不可用", count=1)])
@@ -116,6 +151,72 @@ class IncrementTests(unittest.TestCase):
         args[3]["elements"][X]["noun"] = "CYLI"
         args[3]["stored"][X]["pe"]["noun"] = "CYLI"
         self.assertEqual(check_scope(*args)["status"], "different")
+
+    def test_ordinary_attribute_gaps_block_both_verdicts(self):
+        for rebuilt in (True, False):
+            args = evidence()
+            if not rebuilt:
+                args[6] = None
+            report = args[5]
+            report["attributes"]["unavailable"] = 1
+            self.assertEqual(check_scope(*args)["status"], "incomplete")
+            report["findings"] = [dict(gap=True, field=":ROOM", refno=E, category="attributes")]
+            self.assertEqual(check_scope(*args)["status"], "incomplete")
+            report["attributes"]["unavailable"] = 0
+            self.assertIn("属性缺证明细与报告计数不一致", check_scope(*args)["gaps"])
+            report["findings"][0]["gap"] = False
+            self.assertEqual(check_scope(*args)["status"], "different")
+
+    def test_site_cannot_upgrade_the_service_verdict_or_incomplete_coverage(self):
+        args = evidence()
+        for verdict in ("incomplete", "different"):
+            self.assertEqual(check_scope(*args, summary=dict(verdict=verdict))["status"], verdict)
+        args[5].update(objects=3, verified_objects=2)
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        for value in (True, -1, 2.5):
+            args = evidence()
+            args[5]["attributes"]["checked"] = value
+            with self.assertRaises(Rejected):
+                check_scope(*args)
+
+    def test_non_value_evidence_is_itemized_separately_and_checked_against_summary(self):
+        args = evidence()
+        ev, truth, report = args[3:6]
+        self.assertEqual(check_scope(*args, summary=dict(verdict="passed"))["status"], "reconciled")
+        ev["elements"][E]["fields"] = {":NOTE": dict(origin="uda-default")}
+        ev["elements"][X]["fields"] = {"UNUSED": dict(origin="stored", kind="ref", value="0/0")}
+        ev.update(empty_unused=[X], allp_only={E: {":NOTE": "43/20"}},
+                  uda_defs={"43/20": ":NOTE"}, uda_schema={"43/20": [123, "TEXT"]},
+                  uda_names={"EQUI": [":NOTE"]})
+        truth["objects"][E].update(rejected_udas=[":NOTE"], unavailable={":NOTE": "拒查"},
+                                   lists=dict(attlist=["NAME"], udalis=[], exact={}))
+        report.update(not_applicable={E: [":NOTE"]}, reserved_slots={X: ["UNUSED"]})
+        args[6].update(not_applicable={E: [":NOTE"]}, reserved_slots={X: ["UNUSED"]})
+        summary = dict(verdict="passed", not_applicable=1, reserved_slots=1)
+        checked = report["attributes"]["checked"]
+        result = check_scope(*args, summary=summary)
+        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["not_applicable"], {E: [":NOTE"]})
+        self.assertEqual(result["reserved_slots"], {X: ["UNUSED"]})
+        self.assertEqual(result["attributes"]["checked"], checked)
+        for bad in (dict(verdict="passed"), dict(summary, not_applicable=0),
+                    dict(summary, reserved_slots=True)):
+            with self.assertRaises(Rejected):
+                check_scope(*args, summary=bad)
+        for bad in (dict(not_applicable={E: [":NOTE", ":NOTE"]}),
+                    dict(not_applicable={X: [":NOTE"]}), dict(not_applicable={E: ["UNUSED"]}),
+                    dict(reserved_slots={X: ["XLEN"]}), dict(reserved_slots={Z: ["UNUSED"]})):
+            with self.assertRaises(Rejected):
+                check_scope(*args[:5], dict(report, **bad), *args[6:])
+        for obj, field, value in ((truth["objects"][E], "values", {":NOTE": "unset"}),
+                                  (truth["objects"][E], "rejected_udas", []),
+                                  (truth["objects"][E]["lists"], "udalis", [":NOTE"]),
+                                  (ev, "allp_only", {}), (ev, "empty_unused", []),
+                                  (ev["elements"][X]["fields"]["UNUSED"], "value", "42/9"),
+                                  (ev["stored"][E], "udas", {":NOTE": "1"}),
+                                  (ev["elements"][E]["fields"][":NOTE"], "origin", "uda-stored")):
+            with patch.dict(obj, {field: value}), self.assertRaises(Rejected):
+                check_scope(*args, summary=summary)
 
     def test_no_false_pass_on_incomplete_data(self):
         args = evidence("remove")

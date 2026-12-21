@@ -280,10 +280,24 @@ fn append_stored_udas(out: &mut Vec<ExplicitAttr>, explicit: &[ExplicitAttribute
     }
 }
 
+// UDA values are literal data. Display normalization drops non-ASCII-only
+// strings and padding. Both the dictionary and the frozen reader must agree.
+fn stored_uda_value(
+    value: &e3d_io::record::descriptor::DescriptorValue,
+) -> Option<aios_core::NamedAttrValue> {
+    use aios_core::NamedAttrValue;
+    use e3d_io::record::descriptor::DescriptorValue as D;
+    match value {
+        D::Text(text) => Some(NamedAttrValue::StringType(text.clone())),
+        D::TextList(items) => Some(NamedAttrValue::StringArrayType(items.clone())),
+        _ => direct_attmap::natural_value(value),
+    }
+}
+
 fn physical_uda(value: &ExplicitValue) -> Option<aios_core::NamedAttrValue> {
     use e3d_io::record::descriptor::DescriptorValue as D;
     use ExplicitValue as E;
-    direct_attmap::natural_value(&match value {
+    stored_uda_value(&match value {
         E::Integer(v) => D::Int(*v),
         E::Real(v) => D::Real(*v),
         E::Bool(v) => D::Bool(*v),
@@ -397,7 +411,7 @@ fn assemble_ele_data(
         let Some(value) = attribute.value.as_ref() else {
             continue;
         };
-        let Some(value) = direct_attmap::natural_value(value) else {
+        let Some(value) = stored_uda_value(value) else {
             continue;
         };
         uda_atts.push(ExplicitAttr {
@@ -891,6 +905,32 @@ mod tests {
     }
 
     #[test]
+    fn catalog_uda_text_keeps_the_exact_value() {
+        use e3d_io::record::descriptor::DescriptorValue;
+        let literal = " Ⅰ 甲 ";
+        let value = stored_uda_value(&DescriptorValue::Text(literal.into()));
+        assert!(
+            matches!(value, Some(aios_core::NamedAttrValue::StringType(ref s)) if s == literal)
+        );
+    }
+
+    #[test]
+    fn explicit_uda_text_keeps_its_original_characters() {
+        use aios_core::NamedAttrValue;
+        let values = vec![
+            "Ⅰ".to_owned(),
+            " 12 10 10 64 14 125".to_owned(),
+            "A  B ".to_owned(),
+        ];
+        for s in &values {
+            let value = physical_uda(&ExplicitValue::Text(s.clone()));
+            assert!(matches!(value, Some(NamedAttrValue::StringType(ref v)) if v == s));
+        }
+        let value = physical_uda(&ExplicitValue::TextList(values.clone()));
+        assert!(matches!(value, Some(NamedAttrValue::StringArrayType(ref v)) if v == &values));
+    }
+
+    #[test]
     fn anchors_follow_the_legacy_rule() {
         let chain = [stamp(1, 10), stamp(2, 20), stamp(4, 40), stamp(7, 70)];
         assert_eq!(resolve_window_anchors(&chain, 3, 7).unwrap(), (Some(2), 7));
@@ -1274,6 +1314,51 @@ mod tests {
         for noun in required_nouns {
             assert!(seen.contains(noun), "expected descriptor noun {noun} in bundled *vir.dat");
         }
+    }
+
+    #[test]
+    #[ignore = "requires private AMS E3D 2.1 copies of DESI 7997 and ACP DICT 7323"]
+    fn ams_hvac_uda_text_matches_dictionary_and_frozen_rows() -> anyhow::Result<()> {
+        use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
+        use e3d_io::uda_catalog::UdaCatalog;
+        let root = std::path::PathBuf::from(std::env::var_os("AMS_E3D21_ROOT").expect("fixture"));
+        let schema = DirectSchema::open(e3d_io::bundled_schema_root().join("e3d210/binaries"))?;
+        let design = root.join("AvevaMarineSample/ams000/ams7997_0001");
+        let dict = root.join("AvevaCatalogue/acp000/acp7323_0001");
+        let catalog = UdaCatalog::read(
+            &dict,
+            schema.template_dir().join("dicvir.dat"),
+            schema.attlib(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let keys = UdaKeyMap::from_catalog(&catalog);
+        let set = open_pinned_set(&schema, &design, "DESI", 74)?;
+        for (ref1, def1, prefix) in [(48854, 125, "Ⅰ"), (101196, 126, " 12 ")] {
+            let id = RefU64::from_two_nums(24381, ref1);
+            let def = catalog
+                .definitions()
+                .iter()
+                .find(|d| d.refno == RefNo::new(15515, def1))
+                .expect("fixture definition");
+            let parsed = set.element(refno_of(id)).parsed()?;
+            let entry = def
+                .stored_value(&parsed.explicit_attributes)
+                .expect("physical UDA");
+            let ExplicitValue::Text(value) = &entry.value else {
+                panic!("expected stored TEXT")
+            };
+            assert!(value.starts_with(prefix));
+            let literal =
+                serde_json::to_string(&aios_core::NamedAttrValue::StringType(value.clone()))?;
+            for data in [
+                read_ele_data(&set, id)?.unwrap(),
+                read_ele_data_with_uda_catalog(&set, id, &catalog)?.unwrap(),
+            ] {
+                let row = ElementRows::render(&data, &id.to_string(), 7997, 74, &keys);
+                assert!(row.uda_row.as_ref().is_some_and(|v| v.contains(&literal)));
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -4,7 +4,6 @@
 
 #![allow(clippy::all)]
 
-use aios_core::helper::normalize_sql_string;
 use aios_core::pdms_types::*;
 use aios_core::{NamedAttrMap, NamedAttrValue, RefU64Vec};
 use std::collections::{HashMap, HashSet};
@@ -669,7 +668,7 @@ mod terminal_render_guard_tests {
     use aios_core::NamedAttrValue;
     use aios_core::pdms_types::{RefU64, RefU64Vec};
     use aios_core::types::whole_attmap::ExplicitAttr;
-    use aios_core::{NamedAttrMap, helper::normalize_sql_string};
+    use aios_core::NamedAttrMap;
 
     const DBNUM: i32 = 7997;
 
@@ -717,6 +716,20 @@ mod terminal_render_guard_tests {
     fn line_with<'a>(sql: &'a str, needle: &str) -> Option<&'a str> { sql.lines().find(|line| line.contains(needle)) }
 
     #[test]
+    fn typed_uda_text_survives_sql_rendering_without_trimming_or_character_loss() {
+        let id = refu(100);
+        let label = uda_hash(0x1234);
+        let keys = keys(&[(label, 11)]);
+        for value in ["Ⅰ", " 12 10 10 ", "套管  甲", "x'y", "x\\y", "A\"B", "A\nB", r"folder\u1234", ""] {
+            let ele = element(id, &[], &[(label, NamedAttrValue::StringType(value.into()))]);
+            let rows = super::ElementRows::render(&ele, &id.to_string(), DBNUM, 42, &keys);
+            let rendered = rows.uda_row.expect("stored value");
+            let literal = serde_json::to_string(&NamedAttrValue::StringType(value.into())).unwrap();
+            assert!(rendered.contains(&literal), "text UDA {value:?} rendered as {rendered}");
+        }
+    }
+
+    #[test]
     fn uda_row_content_is_byte_identical_to_legacy_gen_sur_json_uda() {
         let refno = refu(100);
         let (h_room, h_ref) = (uda_hash(0x1234), uda_hash(0x5678));
@@ -730,7 +743,7 @@ mod terminal_render_guard_tests {
         let rows = super::ElementRows::render(&ele, &refno.to_string(), DBNUM, 42, &keys);
         let uda = rows.uda_row.clone().expect("Add 带 UDA 值必须写 ATT_UDA 行");
 
-        // legacy 写法：`UDA:<定义 refno>` 键进 NamedAttrMap → gen_sur_json_uda → normalize。
+        // legacy 写法：`UDA:<定义 refno>` 键进 NamedAttrMap → gen_sur_json_uda。
         let mut legacy = NamedAttrMap::default();
         legacy.map.insert("REFNO".into(), NamedAttrValue::RefU64Type(refno));
         legacy.map.insert("TYPE".into(), NamedAttrValue::StringType("EQUI".into()));
@@ -742,7 +755,7 @@ mod terminal_render_guard_tests {
             format!("UDA:{}", RefU64((24381u64 << 32) | 12)),
             NamedAttrValue::RefU64Type(target),
         );
-        let expected = normalize_sql_string(&legacy.gen_sur_json_uda(&[]).expect("legacy json"));
+        let expected = legacy.gen_sur_json_uda(&[]).expect("legacy json");
         assert_eq!(uda, expected, "ATT_UDA CONTENT 必须与 legacy 基线逐字节同形");
         // 消费者读的三样都在：`refno: <TYPE>:<id>`、`udas`、`u` 是 UDA:<refno> 记录链接。
         assert!(uda.contains("\"refno\": EQUI:"), "{uda}");
@@ -1203,9 +1216,9 @@ fn render_uda_row_content(ele_data: &EleData, att_map: &NamedAttrMap, uda_keys: 
     if resolved == 0 {
         return None;
     }
-    uda_map
-        .gen_sur_json_uda(&[])
-        .map(|json| normalize_sql_string(&json))
+    // Values are already JSON-escaped. A regex over the rendered SQL also
+    // matches literal backslash-u sequences inside otherwise valid TEXT.
+    uda_map.gen_sur_json_uda(&[])
 }
 
 /// 一个元素终态的**行形状**：`pe` / `<NOUN>` / `ATT_UDA` / `pe_owner` 边。

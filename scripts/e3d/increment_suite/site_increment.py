@@ -239,7 +239,9 @@ def read_proof(folder, batch, report_hash):
     require(report["rules"] == RULES and report["source_sha256"] == key(manifest["source_sha256"])
             and report["evidence_sha256"] == key(batch["job"]["evidence_hash"])
             and all(summary[f] == report[f] for f in ("source_sha256", "evidence_sha256", "truth_sha256",
-                    "geometry", "storage", "attributes", "att_sha256", "rules")), "报告与冻结证据不符")
+                    "geometry", "storage", "attributes", "att_sha256", "rules", "objects", "verified_objects"))
+            and summary.get("rebuild") == report.get("rebuild")
+            and summary.get("rebuild_sha256", "") == report.get("rebuild_sha256", ""), "报告与冻结证据不符")
     ev = sealed(folder, report["evidence_sha256"])
     truth = sealed(folder, report["truth_sha256"], "truth-")
     require(truth["source"] == report["source_sha256"] and truth["rvm"] == report["rvm_sha256"]
@@ -298,7 +300,55 @@ def same_instance(a, b, tolerance, degrees):
     return True
 
 
-def check_scope(case, left, right, ev, truth, report, rebuilt, policy):
+def classified_attributes(ev, truth, report, summary):
+    """Non-value checks must refer to the same live objects and be counted separately."""
+    result = {}
+    for category in ("not_applicable", "reserved_slots"):
+        rows = report.get(category, {})
+        require(isinstance(rows, dict), "属性分类明细格式无效")
+        count = 0
+        for rid, names in rows.items():
+            element = ev["elements"].get(rid)
+            obj = truth["objects"].get(rid)
+            stored = ev["stored"].get(rid)
+            require(element and not element["deleted"] and obj and not obj["missing"]
+                    and element["noun"] == obj["noun"] and stored, "属性分类缺少同版对象")
+            require(isinstance(names, list) and names and all(isinstance(k, str) for k in names)
+                    and len(set(names)) == len(names), "属性分类为空或重复")
+            for name in names:
+                fields = element.get("fields", {})
+                require(name not in obj.get("values", {}), "属性分类与 Design 读值冲突")
+                if category == "not_applicable":
+                    lists = obj.get("lists") or {}
+                    definition = ev.get("allp_only", {}).get(rid, {}).get(name)
+                    require(definition and ev.get("uda_defs", {}).get(definition) == name
+                            and definition in ev.get("uda_schema", {})
+                            and name in obj.get("rejected_udas", [])
+                            and name in obj.get("unavailable", {})
+                            and name not in lists.get("attlist", [name])
+                            and name not in lists.get("udalis", [name])
+                            and name not in lists.get("exact", {name: None})
+                            and not stored["residual"]
+                            and re.fullmatch(r":[A-Z0-9_.-]{1,127}", name)
+                            and name in ev.get("uda_names", {}).get(element["noun"], [])
+                            and name not in ev.get("ambiguous_udas", {}).get(rid, [])
+                            and name not in stored["udas"]
+                            and fields.get(name, {}).get("origin") in ("unset", "uda-default"),
+                            "不适用 UDA 与字典、查询或存值冲突")
+                else:
+                    slot = fields.get(name, {})
+                    require(name == "UNUSED" and rid in ev.get("empty_unused", [])
+                            and slot.get("origin") == "stored" and slot.get("kind") == "ref"
+                            and slot.get("value") in ("0/0", "=0/0"), "保留槽与物理属性不符")
+            count += len(names)
+        if summary is not None:
+            total = summary.get(category, 0)  # Older reports have neither counts nor detail.
+            require(type(total) is int and total == count, "属性分类明细与摘要不一致")
+        result[category] = rows
+    return result
+
+
+def check_scope(case, left, right, ev, truth, report, rebuilt, policy, *, summary=None):
     """Derive the expected subtree from Design, never from the increment's changed list."""
     op, member = case["op"], case["member"]
     target = case["created"] or member
@@ -383,11 +433,23 @@ def check_scope(case, left, right, ev, truth, report, rebuilt, policy):
         return result
 
     actual = collect(ev, "增量")
+    classified = classified_attributes(ev, truth, report, summary)
+    if summary is not None:
+        if summary["verdict"] == "different":
+            diff("服务报告存在已证实差异")
+        elif summary["verdict"] != "passed":
+            gaps.append("服务报告未通过")
+    if ("objects" in report and (not report["objects"] or report.get("verified_objects") != report["objects"])):
+        gaps.append("服务报告未核实全部对象")
+    if ev.get("attribute_gaps"):
+        gaps.append("冻结证据含未核实属性")
     for category in ("geometry", "storage", "attributes"):
         counts = report[category]
+        require(all(type(counts[k]) is int and counts[k] >= 0 for k in ("checked", "different", "unavailable")),
+                "检查计数无效")
         if counts["different"]:
             diff({"geometry": "几何", "storage": "落库", "attributes": "属性"}[category] + "存在已证实差异")
-        if not counts["checked"] or (category != "attributes" and counts["unavailable"]):
+        if not counts["checked"] or counts["unavailable"]:
             gaps.append("检查项不完整 " + category)
     if report["geometry"]["checked"] < 4 * len(expected):
         gaps.append("逐对象几何检查不足")
@@ -397,15 +459,25 @@ def check_scope(case, left, right, ev, truth, report, rebuilt, policy):
             attribute_gaps[(finding["field"], finding.get("reason") or "未提供原因")] += 1
         if not finding["gap"]:
             diff(finding["refno"] + " " + finding["field"] + " 差异")
-        elif (finding["category"] != "attributes" or not finding["refno"]
-              or finding["field"].upper() in ("POS", "ORI", "OWNER", "TYPE", "REFNO", "NAME", "DELETE",
-                                              "XLEN", "YLEN", "ZLEN", "IDENTITY", "ATTLIST", "SCOPE", "TTY")):
+        else:
             gaps.append(finding["refno"] + " " + finding["field"] + " 缺证")
 
     if sum(attribute_gaps.values()) != report["attributes"]["unavailable"]:
         gaps.append("属性缺证明细与报告计数不一致")
     if rebuilt is not None:
         require(rebuilt["roots"] == [root], "重算范围不一致")
+        # Old geometry-only snapshots cannot prove independent attribute coverage.
+        attrs = rebuilt.get("attributes") or {}
+        if rebuilt.get("verdict") == "different" or attrs.get("different"):
+            diff("同版重算存在已证实差异")
+        if (rebuilt.get("verdict") != "passed" or not attrs.get("checked")
+                or not all(type(attrs.get(k)) is int and attrs[k] >= 0
+                           for k in ("checked", "different", "unavailable"))
+                or attrs.get("unavailable") or attrs.get("checked") != report["attributes"]["checked"]
+                or rebuilt.get("objects") != report.get("objects", len(ev["elements"]))
+                or rebuilt.get("verified_objects") != rebuilt.get("objects")
+                or any(rebuilt.get(k) != classified[k] for k in classified)):
+            gaps.append("重算属性、分类或对象覆盖不完整")
         counts = rebuilt["geometry"]
         if rebuilt["gaps"] or rebuilt["unreadable_roots"] or counts["unavailable"] or counts["checked"] < 4*len(expected):
             gaps.append("重算检查不完整")
@@ -421,7 +493,7 @@ def check_scope(case, left, right, ev, truth, report, rebuilt, policy):
                 "reconciled" if rebuilt is not None else "two_way",
                 root=root, expected=len(expected), instances=len(actual), rebuilt=rebuilt is not None,
                 errors=errors, gaps=list(dict.fromkeys(gaps)), geometry=report["geometry"],
-                storage=report["storage"], attributes=report["attributes"],
+                storage=report["storage"], attributes=report["attributes"], **classified,
                 attribute_gaps=[dict(field=field, reason=reason, count=count)
                                 for (field, reason), count in attribute_gaps.most_common()])
 
@@ -598,7 +670,8 @@ def evaluate(design, history, case, configuration, cache=None):
     require(folder.is_absolute() and folder.is_dir(), "找不到本机冻结证据目录")
     ev, truth, report, rebuilt = read_proof(folder, batch, report_hash)
     left, right = verified_history(design, history, case, {} if cache is None else cache)
-    result = check_scope(case, left, right, ev, truth, report, rebuilt, batch["manifest"]["policy"])
+    result = check_scope(case, left, right, ev, truth, report, rebuilt, batch["manifest"]["policy"],
+                         summary=batch["summary"])
     result.update(attempt=job["attempt"], job=job["job_key"], first=job["start_sesno"], end=job["end_sesno"],
                   report=report_hash, overall=job["status"], index=digest, business=business)
     if configuration.get("require_rebuild") and not rebuilt:

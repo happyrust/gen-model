@@ -646,6 +646,11 @@ pub(super) fn attributes(
     check_storage: bool,
 ) {
     let cat = "attributes";
+    let same_source = !t.source_token.is_empty() && truth.source == digest(&t.source_token);
+    if !truth.objects.is_empty() && !t.source_token.is_empty() && !same_source {
+        report.gap("", cat, "identity", "TTY 证据与目标会话不一致");
+        return;
+    }
     for gap in &ev.gaps {
         report.gap("", cat, "scope", gap);
     }
@@ -709,6 +714,11 @@ pub(super) fn attributes(
             "对象身份或层级名称不一致",
         );
         let mut seen = Set::new();
+        let bound = same_source
+            && obj.noun == e.noun
+            && obj.name.eq_ignore_ascii_case(&e.name)
+            && !truth.gaps.contains_key(id)
+            && !ev.attribute_gaps.contains_key(id);
         if let Some(names) = ev.ambiguous_udas.get(id) {
             for key in names {
                 report.gap(
@@ -723,7 +733,15 @@ pub(super) fn attributes(
         for (k, reason) in &obj.unavailable {
             let key = field_key(e, k);
             if seen.insert(key.clone()) {
-                report.gap(id, cat, &key, reason);
+                if bound && native::not_applicable(ev, id, e, obj, &key, check_storage) {
+                    report
+                        .not_applicable
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(key);
+                } else {
+                    report.gap(id, cat, &key, reason);
+                }
             }
         }
         for (heading, raw) in &obj.values {
@@ -786,7 +804,20 @@ pub(super) fn attributes(
                 }
                 continue;
             }
-            match equals_tty(&k, raw, f, &t.policy, ev, e.angles.contains(&k)) {
+            if k.starts_with(':')
+                && let Some(lists) = &obj.lists
+                && (lists.exact.get(&k).is_some_and(|v| v != raw)
+                    || lists.attlist.contains(&k) != lists.udalis.contains(&k))
+            {
+                report.gap(id, cat, &k, "公开清单或 Q ATT 与属性取值冲突");
+                continue;
+            }
+            let matched = match k.as_str() {
+                "TYPEX" | "NAPP" => native::scalar(&k, raw, f, &e.noun),
+                "SPAMAP" | "UNUSED" => None,
+                _ => equals_tty(&k, raw, f, &t.policy, ev, e.angles.contains(&k)),
+            };
+            match matched {
                 Some(ok) => report.check(
                     id,
                     cat,
@@ -805,6 +836,22 @@ pub(super) fn attributes(
             .chain(ev.uda_names.get(&e.noun).into_iter().flatten())
         {
             if k != "REFNO" && !k.starts_with(":UDA:") && seen.insert(k.clone()) {
+                if bound
+                    && k == "UNUSED"
+                    && ev.empty_unused.contains(id)
+                    && e.fields.get(k).is_some_and(native::null_reference)
+                {
+                    report
+                        .reserved_slots
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(k.clone());
+                    continue;
+                }
+                if bound && k == "SPAMAP" {
+                    native::check_spatial(t, ev, id, &e.fields[k], report);
+                    continue;
+                }
                 let reason = if k.starts_with(':') {
                     "TTY 未返回字典声明的 UDA"
                 } else {

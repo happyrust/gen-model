@@ -352,6 +352,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
     for set in covered {
         ids.extend(set)
     }
+    let mut spatial_table = None;
     for id in ids {
         let Some(r) = parse_ref(&id).filter(|r| local(t, *r)) else {
             evidence.gaps.insert(format!("对象 {id} 无法路由"));
@@ -429,10 +430,12 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                     .insert(format!("属性名 {key} 不唯一"));
             }
         }
+        let parsed = obj.parsed()?;
+        let noun_hash = obj.noun_hash()?;
         let udas = evidence.uda_names.entry(noun.clone()).or_default();
         {
             let mut applied_names = Set::new();
-            for def in uda_catalog.applicable_to(obj.noun_hash()?) {
+            for def in uda_catalog.applicable_to(noun_hash) {
                 let name = format!(":{}", def.name.trim_start_matches(':').to_ascii_uppercase());
                 // materialize_for_element takes the first definition by name.
                 // An unset default cannot stand in for a Design expression.
@@ -451,6 +454,17 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                 {
                     field.origin = "pseudo-unevaluated".into();
                 }
+                if native::only_allp(def, noun_hash, &parsed)
+                    && fields
+                        .get(&name)
+                        .is_some_and(|f| matches!(f.origin.as_str(), "unset" | "uda-default"))
+                {
+                    evidence
+                        .allp_only
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(name.clone(), id_of(def.refno));
+                }
                 udas.insert(name.clone());
                 evidence.uda_defs.insert(id_of(def.refno), name);
                 evidence
@@ -467,6 +481,29 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
         let mut aliases = Map::new();
         let mut angles = Set::new();
         let extraction = obj.extraction()?;
+        if fields.contains_key("UNUSED")
+            && native::empty_unused(&extraction, &parsed)
+            && nouns
+                .as_ref()
+                .and_then(|c| c.noun(noun_hash))
+                .is_none_or(|n| {
+                    !n.attrs
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case("UNUSED"))
+                })
+        {
+            evidence.empty_unused.insert(id.clone());
+        }
+        if fields.contains_key("SPAMAP") {
+            let table = spatial_table
+                .get_or_insert_with(|| native::spatial_table(source.path(), pin.sesno));
+            if let Some(index) = table
+                .as_ref()
+                .and_then(|table| native::spatial_entry(table, r, pin.sesno))
+            {
+                evidence.spatial_index.insert(id.clone(), index);
+            }
+        }
         // e3d_io::tty::read_stream_defaults_as_type_zero: absent WORDs
         // from a template's explicit stream print unset in Q ATT. The
         // template value is still retained for the storage comparison.
@@ -482,7 +519,6 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
         let mut tty_defaults = Map::new();
         if nouns.is_none() {
             use e3d_io::record::descriptor::AttributeExtractionStatus::NonImplicit;
-            let parsed = obj.parsed()?;
             for attr in &extraction.attributes {
                 let key = attr.name.to_ascii_uppercase();
                 if attr.status != NonImplicit

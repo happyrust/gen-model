@@ -85,8 +85,8 @@ pub async fn diagnose_in_child() -> Result<()> {
         observations: requested.into_iter().map(|key| (key, None)).collect(),
         ..Default::default()
     };
-    compare::attributes(&t, &rebuilt, &truth, &mut result, false);
     geometry::compare(&t, &rebuilt, &truth, &meshes, &mut result);
+    compare::attributes(&t, &rebuilt, &truth, &mut result, false);
     result.complete(&rebuilt);
     store::save(
         &dir.join("result.json"),
@@ -126,6 +126,38 @@ async fn run(t: &Ticket, truth: &Truth, requested: &Set) -> Result<(Evidence, Re
     )?)
 }
 
+// A successfully written child report can still contain a discrepancy or
+// lack a witness. Keep the child decision separate from actual Design reads.
+fn assess_rebuild(report: &mut Report, check: &Report) {
+    if check.verdict() == "different" {
+        report.check(
+            "",
+            "rebuild",
+            "verdict",
+            json!("passed"),
+            json!("different"),
+            false,
+            "同版独立重算与 Design 存在差异",
+        );
+    } else if check.verdict() != "passed"
+        || check.objects != report.objects
+        || check.attributes.checked == 0
+        || check.attributes.checked != report.attributes.checked
+        || check.not_applicable != report.not_applicable
+        || check.reserved_slots != report.reserved_slots
+    {
+        report.gap(
+            "",
+            "rebuild",
+            "coverage",
+            "同版独立重算的对象、属性或分类证据不完整",
+        );
+        report.verified_objects = 0;
+    } else {
+        report.rebuild.checked += 1;
+    }
+}
+
 pub(super) async fn classify(t: &Ticket, truth: &Truth, report: &mut Report) {
     let regression = std::env::var("RVM_INCREMENT_REBUILD_ROOTS").as_deref() == Ok("1");
     let different = report.findings.iter().any(|f| !f.gap);
@@ -146,7 +178,11 @@ pub(super) async fn classify(t: &Ticket, truth: &Truth, report: &mut Report) {
     };
     if regression {
         let saved = if let Some((ev, check)) = &rebuilt {
+            assess_rebuild(report, check);
             let snapshot = json!({
+                "verdict": check.verdict(), "objects": check.objects, "verified_objects": check.verified_objects,
+                "attributes": check.attributes, "not_applicable": check.not_applicable,
+                "reserved_slots": check.reserved_slots,
                 "job_key": t.key, "source_sha256": report.source_sha256,
                 "truth_sha256": report.truth_sha256, "rules": t.rules, "generator": t.generator,
                 "roots": ev.roots, "instances": ev.instances, "mesh_sha256": ev.mesh_sha256,
@@ -365,6 +401,53 @@ mod tests {
             assert_eq!(first.findings[1].diagnosis, "persistence");
             assert_eq!(first.samples.len(), 2);
             assert_eq!(first.verdict(), "different");
+        }
+    }
+
+    #[test]
+    fn independent_rebuild_cannot_hide_attribute_gaps() {
+        let mut clean = Report {
+            objects: 1,
+            verified_objects: 1,
+            attributes: Counts {
+                checked: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        clean
+            .not_applicable
+            .insert("24382/87".into(), [":A".into()].into());
+        let mut parent = clean.clone();
+        assess_rebuild(&mut parent, &clean);
+        assert_eq!(parent.verdict(), "passed");
+        assert_eq!(parent.attributes.checked, 3);
+        assert_eq!(parent.rebuild.checked, 1);
+        for failure in 0..6 {
+            let mut child = clean.clone();
+            match failure {
+                0 => child.attributes.unavailable = 1,
+                1 => child.attributes.checked = 2,
+                2 => child.verified_objects = 0,
+                3 => child.not_applicable.clear(),
+                4 => {
+                    child
+                        .reserved_slots
+                        .insert("24382/87".into(), ["UNUSED".into()].into());
+                }
+                _ => child.attributes.different = 1,
+            }
+            let mut parent = clean.clone();
+            assess_rebuild(&mut parent, &child);
+            assert_eq!(
+                parent.verdict(),
+                if failure == 5 {
+                    "different"
+                } else {
+                    "incomplete"
+                }
+            );
+            assert_eq!(parent.attributes, clean.attributes);
         }
     }
 }
