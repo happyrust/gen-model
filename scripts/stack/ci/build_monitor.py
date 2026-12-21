@@ -53,7 +53,7 @@ def checkout_sources():
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
         print(f"RS_SERVER_COMMIT={rs_commit}", file=env)
     print("rs-server hh-develop", rs_commit)
-    # Fetch while the read token is available. All builds below run offline without that token.
+    # Fetch private Cargo dependencies before removing GitHub authorization.
     for repo in (ROOT, server):
         run("cargo", f"+{NIGHTLY}", "fetch", "--locked", "--target", "x86_64-pc-windows-msvc", cwd=repo)
 
@@ -95,7 +95,8 @@ def build_rust(work):
     options = dict(RUSTFLAGS="-Z threads=2 -C link-arg=/DEBUG:NONE", CARGO_PROFILE_RELEASE_DEBUG="0")
     features = ["-p", "aios-server", "--no-default-features", "--features", FEATURES]
     tree = subprocess.check_output(["cargo", f"+{NIGHTLY}", "tree", "--locked", "--offline",
-                                    *features, "-e", "features", "-i", "aios_core"], cwd=ROOT)
+                                    *features, "-e", "features", "-i", "aios_core"], cwd=ROOT,
+                                   env={**os.environ, **options})
     require(b'aios_core feature "project_hh"' in tree and b'aios_core feature "project_hd"' not in tree,
             "Unexpected model backend features")
     for repo, binary, flags in ((ROOT, "aios-database", features),

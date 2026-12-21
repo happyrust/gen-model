@@ -76,6 +76,16 @@ if (!bytes.equals(zlib.brotliDecompressSync(fs.readFileSync(file + '.br'))) ||
 """, path], check=True)
 
 
+def frontend_redactions(dist):
+    # Only the historical changelog's sample link. Never rewrite an API target in executable code.
+    pattern = r"(?<=Playwright 开 .)https?://(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::[0-9]+)?(?=/\?unit_refno=)"
+    if any(re.search(pattern, path.read_text(encoding="utf-8"))
+           for path in (dist / "assets").glob("index-*.js")):
+        return [dict(files="www/assets/index-*.js", pattern=pattern, replacement="[站点]",
+                     what="更新日志里的历史站点")]
+    return []
+
+
 def copy_resources(repo, core, work):
     rev = revision(core)
     packages = read_toml(ROOT / "Cargo.lock")["package"]
@@ -188,6 +198,7 @@ def make_spec(args):
                    deploy_agent_exe=dash / "target/release/deploy-dash-agent.exe")
     return dict(package_name=name, version=args.version, channel="release", components=components,
                 stage_dir=str(work / "stage"), out_dir=str(work / "dist"),
+                redactions=frontend_redactions(web / "dist"),
                 sources={k: str(v) for k, v in sources.items()}, include_backend_pdb=False,
                 backend_config_keep_keys=["v_user"], backend_config_blank_keys=["v_password"],
                 default_ports=dict(database=8009, backend=8022, rs_server=9098, frontend=3100),

@@ -50,7 +50,8 @@ def unpack_runtime(archive, dest):
                 "bin/mosquitto/epl-v20"}
     required.update(f"bin/{dll}" for dll in VC_DLLS)
     with ZipFile(archive) as z:
-        required.update(n for n in z.namelist() if re.fullmatch(r"bin/mosquitto/[\w.-]+", n))
+        required.update(n for n in z.namelist() if re.fullmatch(
+            r"bin/mosquitto/(?:[\w.-]+\.(?:exe|dll)|NOTICE.md|README.md|SECURITY.md|ChangeLog.txt)", n))
         for name in sorted(required):
             target = dest / name
             target.parent.mkdir(parents=True, exist_ok=True)

@@ -26,6 +26,13 @@ def checked_files(dist, version):
     return hashes
 
 
+def verify_uploaded(release, hashes):
+    assets = release["assets"]
+    require(release["isDraft"] and len(assets) == len(hashes)
+            and {a["name"]: a["digest"] for a in assets} == {k: "sha256:" + v for k, v in hashes.items()},
+            "Check uploaded draft asset hashes")
+
+
 def main():
     env = os.environ
     version, mode = env["MONITOR_VERSION"], env["DELIVERY"]
@@ -67,8 +74,7 @@ def main():
                     *(str(dist / name) for name in sorted(hashes))], check=True)
     release = json.loads(subprocess.check_output(["gh", "release", "view", tag, "--repo", repo,
                                                  "--json", "isDraft,assets,url"]))
-    require(release["isDraft"] and {a["name"]: a["digest"] for a in release["assets"]}
-            == {k: "sha256:" + v for k, v in hashes.items()}, "Check uploaded draft asset hashes")
+    verify_uploaded(release, hashes)
     if mode == "publish":
         subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false"], check=True)
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
