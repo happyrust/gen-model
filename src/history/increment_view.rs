@@ -765,20 +765,31 @@ fn compare_view(
     };
     // 当前水位独立于固定的历史比较窗口，只在返回本页时核对，不能写回缓存。
     if (b != applied || q.view == View::Saves) && page.items.iter().any(|r| r.new_refno.is_some()) {
-        let current = side_index(file, q.dbnum, applied, &mut page.warnings);
-        if current.is_err() {
-            page.warnings
-                .push("无法核对当前已入库节点，已停用本页定位".into());
-        }
+        // 只核对本页的参考号。按当前已入库会话点查，不能因一次定位重扫全库。
+        let mut reader = e3d_io::ReadOnlyEngine::open_at(file, applied).ok();
+        let mut unavailable = reader.is_none();
         for row in &mut page.items {
+            if cancel.is_cancelled() {
+                return Err(Error::new("COMPUTATION_CANCELLED", "已取消查询"));
+            }
             if let Some(reference) = &row.new_refno {
-                let exists = current.as_ref().ok().is_some_and(|index| {
-                    checked_key(reference, q.dbnum).is_ok_and(|key| index.header(key).is_some())
+                let exists = checked_key(reference, q.dbnum).ok().is_some_and(|(first, second)| {
+                    let key = e3d_io::refno::RefNo::new(first, second);
+                    match reader.as_mut().map(|r| r.find_element(key)) {
+                        Some(Ok(hit)) => hit.is_some(),
+                        _ => {
+                            unavailable = true;
+                            false
+                        }
+                    }
                 });
                 if !exists {
                     row.can_locate = Some(false);
                 }
             }
+        }
+        if unavailable {
+            page.warnings.push("无法核对部分已入库节点，已停用对应定位".into());
         }
         cap_warnings(&mut page.warnings);
     }
