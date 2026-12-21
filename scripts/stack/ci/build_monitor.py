@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 from pack_monitor import ROOT, STACK, check_ui, read_toml
 from prepare_monitor import git, require, revision
@@ -97,13 +98,21 @@ def build_rust(work):
                                     *features, "-e", "features", "-i", "aios_core"], cwd=ROOT)
     require(b'aios_core feature "project_hh"' in tree and b'aios_core feature "project_hd"' not in tree,
             "Unexpected model backend features")
-    run("cargo", f"+{NIGHTLY}", "build", "--release", "--locked", "--offline",
-        *features, "--bin", "aios-database", cwd=ROOT, **options)
-    run("cargo", f"+{NIGHTLY}", "build", "--release", "--locked", "--offline",
-        "--bin", "rs-server", "--no-default-features", "--features", "hh", cwd=work / "rs-build", **options)
+    for repo, binary, flags in ((ROOT, "aios-database", features),
+                                (work / "rs-build", "rs-server", ["--no-default-features", "--features", "hh"])):
+        # Keep just the executable between the two large builds on hosted runners.
+        with tempfile.TemporaryDirectory(dir=work) as target:
+            run("cargo", f"+{NIGHTLY}", "build", "--release", "--locked", "--offline",
+                *flags, "--bin", binary, "--target-dir", target, cwd=repo, **options)
+            output = repo / "target/release"
+            output.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(Path(target) / "release" / f"{binary}.exe", output / f"{binary}.exe")
 
 
 def main():
+    if sys.argv[1:] == ["toolchain"]:
+        print(NIGHTLY)
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("sources", "build"))
     parser.add_argument("--work", required=True, type=Path)

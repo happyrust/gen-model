@@ -1,120 +1,138 @@
-name: Windows binary
+name: Windows monitor release
 
 on:
   push:
     branches: [main]
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      delivery:
+        description: 'draft 创建草稿，verify 只验证，publish 确认允许公开分发后正式发布'
+        required: true
+        type: choice
+        options: [draft, verify, publish]
+        default: draft
+      version:
+        description: '可选版本号，如 0.2.6-r3。留空自动生成，已有标签按标签名'
+        type: string
+        required: false
 
 permissions:
   contents: write
 
 concurrency:
-  group: windows-binary-${{ github.ref }}
-  cancel-in-progress: true
+  group: windows-monitor-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
 
 env:
-  CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
-  # .cargo/config.toml 把 target-dir 指到仓库外（../target）；CI 里收回工作区内，
-  # 缓存与打包路径才能对上。环境变量优先级高于 config 文件。
-  CARGO_TARGET_DIR: target
-  # 代码用了一批 #![feature(...)]，.cargo/config.toml 还带 -Z threads=8：必须 nightly。
-  # 固定到与本地开发一致、已知可编译的版本；要升级只改这一行。
-  RUST_TOOLCHAIN: nightly-2026-08-02
-  PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
-  PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082
+  CARGO_BUILD_JOBS: "2"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_TERM_COLOR: never
+  GIT_TERMINAL_PROMPT: "0"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  DELIVERY: ${{ inputs.delivery || (github.ref_type == 'tag' && 'draft' || 'verify') }}
 
 jobs:
-  build:
-    runs-on: windows-latest
-    timeout-minutes: 180
-
+  windows-monitor:
+    runs-on: windows-2025
+    timeout-minutes: 350
     steps:
+      - name: Isolate release directories on the workspace drive
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $workspace = (Resolve-Path $env:GITHUB_WORKSPACE).Path
+          if ($workspace -notmatch '^[D-Z]:\\' -or (Get-Item $workspace).LinkType) { throw 'A non-system workspace is required' }
+          $work = Join-Path $workspace "monitor-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $temp = Join-Path $work 'tmp'
+          New-Item -Path $temp -ItemType Directory | Out-Null
+          $env:TEMP = $env:TMP = $env:TMPDIR = $temp
+          if ([IO.Path]::GetTempPath().TrimEnd('\') -ne $temp) { throw 'Unexpected temp path' }
+          $version = $env:REQUESTED_VERSION
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME }
+          if (!$version) { $version = "ci-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" }
+          if ($version -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' -or $version.Contains('..') -or $version.EndsWith('.')) { throw 'Invalid release version' }
+          @("MONITOR_VERSION=$version", "MONITOR_WORK=$work", "TEMP=$temp", "TMP=$temp", "TMPDIR=$temp",
+            "CARGO_HOME=$work\cargo", "RUSTUP_HOME=$work\rustup", "npm_config_cache=$work\npm",
+            "PIP_CACHE_DIR=$work\pip", "GH_NO_UPDATE_NOTIFIER=1") >> $env:GITHUB_ENV
+
       - uses: actions/checkout@v6
-
-      - name: Install Rust nightly
-        shell: pwsh
-        run: |
-          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
-          rustup default $env:RUST_TOOLCHAIN
-          rustc --version
-          cargo --version
-
-      - name: Download prebuilt protoc
-        shell: pwsh
-        run: |
-          $archive = "$env:RUNNER_TEMP\protoc.zip"
-          $root = "$env:RUNNER_TEMP\protoc"
-          Invoke-WebRequest $env:PROTOC_ARCHIVE_URL -OutFile $archive
-          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLower() -ne $env:PROTOC_ARCHIVE_SHA256) {
-            throw 'protoc archive checksum mismatch'
-          }
-          Expand-Archive $archive $root
-          "PROTOC=$root\bin\protoc.exe" >> $env:GITHUB_ENV
-
-      # 键按 Cargo.lock 哈希定、不带 run_id（GitHub #79）：cache 与 artifact 共用账户额度，带 run_id 时
-      # 每跑一次就永久多存一份、互不淘汰。失败轮靠 restore-keys 的前缀回退续跑。
-      - name: Restore cargo cache
-        id: cargo-cache
-        uses: actions/cache/restore@v4
         with:
-          path: |
-            ~\.cargo\registry
-            ~\.cargo\git
-            target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cargo-release-
-
-      - name: Build release binary
-        run: >-
-          cargo build --release --locked -p aios-server --bin aios-database
-          --no-default-features
-          --features project_hd,http_api,rvm_verify
-
-      # 只在没命中同一 key 时保存，避免每次运行都重写同一份大缓存。
-      - name: Save cargo cache
-        if: always() && steps.cargo-cache.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+          path: gen-model
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
-          path: |
-            ~\.cargo\registry
-            ~\.cargo\git
-            target
-          key: cargo-release-${{ hashFiles('Cargo.lock') }}
+          python-version: "3.12"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          package-manager-cache: false
 
-      - name: Package binary
-        shell: pwsh
+      - name: Install toolchains and verify protoc
         run: |
-          $out = "dist/aios-database-windows-x64"
-          New-Item -ItemType Directory -Force $out | Out-Null
-          Copy-Item target/release/aios-database.exe $out
-          New-Item -ItemType Directory -Force "$out/scripts/e3d" | Out-Null
-          Copy-Item scripts/e3d/run_ams_c_entrymacro.bat,scripts/e3d/launch_detached.ps1 "$out/scripts/e3d"
-          @"
-          commit=$env:GITHUB_SHA
-          ref=$env:GITHUB_REF
-          built_at=$([DateTime]::UtcNow.ToString('O'))
-          target=x86_64-pc-windows-msvc
-          "@ | Set-Content "$out/BUILD.txt" -Encoding utf8
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $nightly = python -B gen-model/scripts/stack/ci/build_monitor.py toolchain
+          rustup set auto-self-update disable
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup toolchain install $nightly --profile minimal --no-self-update
+          rustup default $nightly
+          $archive = Join-Path $env:MONITOR_WORK 'protoc.zip'
+          Invoke-WebRequest 'https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne '5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082') { throw 'protoc checksum mismatch' }
+          Expand-Archive $archive "$env:MONITOR_WORK\protoc"
+          "PROTOC=$env:MONITOR_WORK\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
 
-      - name: Upload Windows binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: aios-database-windows-x64
-          path: dist/aios-database-windows-x64
-          if-no-files-found: error
-          retention-days: 30
-
-      - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+      - name: Fetch pinned runtime files
         env:
           GH_TOKEN: ${{ github.token }}
+        run: python -B gen-model/scripts/stack/ci/prepare_monitor.py --work "$env:MONITOR_WORK" --download
+
+      - name: Fetch vendors, web and HH sources
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          Compress-Archive dist/aios-database-windows-x64 `
-            "dist/aios-database-windows-x64-$env:GITHUB_REF_NAME.zip"
-          gh release create $env:GITHUB_REF_NAME `
-            "dist/aios-database-windows-x64-$env:GITHUB_REF_NAME.zip" `
-            --generate-notes --verify-tag
+          if (!$env:GH_PAT) { throw 'Set GH_PAT with read access to private dependencies' }
+          $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_PAT"))
+          Write-Output "::add-mask::$auth"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = 'http.https://github.com/happyrust/.extraheader'
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $auth"
+          Remove-Item Env:GH_PAT
+          python -B gen-model/scripts/stack/ci/build_monitor.py sources --work "$env:MONITOR_WORK"
+
+      - name: Build, test and pack Windows HH
+        run: python -B gen-model/scripts/stack/ci/build_monitor.py build --work "$env:MONITOR_WORK"
+
+      - name: Start the actual ZIP with PortableBlank and verify all services
+        run: |
+          $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
+          & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
+
+      # This public repository also carries service-only builds. Keep its existing artifact
+      # contract. The full licensed schema goes directly to a draft until publication is requested.
+      - name: Prepare standalone backend
+        run: |
+          $out = "$env:MONITOR_WORK\aios-database-windows-x64"
+          New-Item -Path "$out\scripts\e3d" -ItemType Directory -Force | Out-Null
+          Copy-Item gen-model/target/release/aios-database.exe $out
+          Copy-Item gen-model/scripts/e3d/run_ams_c_entrymacro.bat,gen-model/scripts/e3d/launch_detached.ps1 "$out\scripts\e3d"
+          @("commit=$env:GITHUB_SHA", "ref=$env:GITHUB_REF", "built_at=$([DateTime]::UtcNow.ToString('O'))",
+            "target=x86_64-pc-windows-msvc", "variant=hh") | Set-Content "$out\BUILD.txt" -Encoding utf8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aios-database-windows-x64
+          path: ${{ env.MONITOR_WORK }}/aios-database-windows-x64
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Deliver verified files to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B gen-model/scripts/stack/ci/publish_monitor.py
