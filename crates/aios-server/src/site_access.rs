@@ -542,6 +542,8 @@ mod tests {
             "update/preview",
             "query",
             "meshes/batch",
+            "scene/manifest",
+            "scene/instances/batch",
         ] {
             assert_eq!(classify(&Method::POST, &format!("/api/v1/{path}")), None);
         }

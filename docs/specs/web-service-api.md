@@ -138,6 +138,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     "mesh_formats": ["mesh", "glb"],
     "mesh_batch_max_keys": 1024,
     "mesh_batch_max_bytes": 33554432,
+    "mesh_batch_lod_version": 1,
+    "scene_manifest_version": 1,
     "mesh_purge_keeps_shared": true,
     "room_complete_publication_ack": true,
     "room_rebuild_executor": "memory"
@@ -2385,12 +2387,27 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 - 幂等：再跑一次全是 `reused` / `known_skipped`，耗时只剩枚举与 L0 求值。同一账也进生成报表
   （`E3dPersistReport.lod1_*`）与逐根日志 `model root generated: … lod1={ms}`。
 
+#### 空间分块快照与实例包
+
+`capabilities.scene_manifest_version = 1` 表示提供以下两条只读路由。身份字段与 §4.5.2 相同。空间分块只读取已有记录，不触发生成、补算或粗网格回填。客户端应保留旧的按根分页路径。
+
+1. `POST /api/v1/scene/manifest` 接收 `project`、`mdb`、`namespace` 和单个 `generation_root`。该字段表示记录查询的祖先范围，可以为 SITE。返回 `version`、`generation_root`、`snapshot`、`origin`、`nodes`、`assets` 和 `lod_version`。来源包含库、模型来源、会话向量和快照代次。网格表按内容键给出原文件的估算字节数及是否有粗网格。空结果使用空节点数组。
+2. 节点 0 是根。`bounds` 是毫米制世界坐标的最小 XYZ 和最大 XYZ。`records`、`instances`、`estimated_bytes` 描述子树总量。内部节点给 `children` 两个数组下标，叶给 `tile`。按最长轴中位数划分，每条记录只归一个叶。512 条记录、512 个实例、4 MiB 估算几何是拆分目标，单条大记录保持完整。
+3. `POST /api/v1/scene/instances/batch` 接收相同身份、清单返回的 `snapshot` 和 1 至 32 个不重复的 `tiles`。返回 `application/octet-stream`，禁止缓存。包最大 32 MiB，按请求顺序排列。无效请求返回 400，版本不一致、已过期或被淘汰返回 409，构建繁忙返回 503。失败时丢弃整个候选快照。
+4. 单次构建最多 250000 条记录、128 MiB 记录 JSON，最多并行构建两份。实例包在进程内保留至多 5 分钟、16 份、合计 128 MiB。跨进程部署需将两次读取路由到同一实例，或由客户端回退。服务不会创建长期空间索引。
+
+**PSC1 二进制格式**
+
+所有长度、数量和索引均为小端 u32。包以四字节 ASCII `PSC1` 和叶数量开头，每个叶为 ID、载荷长度及载荷，末尾为 `PSCE`。载荷是记录数量，随后每条是一组有类型的 `[ordinal, 原始记录]`。序号从零开始，以同一快照的原查询顺序为准。重复 RefNo、同位置管段、`tube` 和 `owner` 均保留。
+
+值首字节 0、1、2 表示 null、false、true。3、4、5 后接小端 u64、i64 或 f64。6 后接字典字符串，7 后接元素数及各值，8 后接字段数及各组字典键和值。每叶有独立的空字典。字符串先写索引，等于字典长度时后接 UTF-8 字节数和字节并按序追加，小于长度时复用，大于长度为错误。不得接受未消费尾部、非有限数、重复属性、重复序号或数量不符的包。
+
 ### 4.11.4 `POST /api/v1/meshes/batch` — 一次取一批网格（`.mesh` 原样字节，2026-11-10）
 
 - 为什么有它：一个节点常有上千种网格，逐个 `GET`（§4.11）在浏览器里就是上千次请求——本机实测 1486 种网格
   要 1.42 秒；生产的 nginx 只有 HTTP/1.1、同一主机 6 条连接，会更慢。这条路一次请求带一批键，响应是一段
   二进制流，一个键一帧。**§4.11 的单个路由不变**：两条路读同一份文件、过同一道字符集门。
-- 只给**原网格**（§4.11 的 `lod=0`）的 `.mesh` 形态。粗网格（`?lod=1`）和 `.glb` 仍然只走 §4.11。
+- 默认给原网格。指定 `lod=1` 时必须同时传当前策略版本，仅读取已有显示副本。`.glb` 仍走 §4.11。
 - 实现在 `web_service::mesh_batch`。
 
 **请求**
@@ -2404,7 +2421,8 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 | 字段 | 要求 |
 |---|---|
 | `keys` | 必填。`1..=1024` 条；每条 `[0-9A-Za-z_]{1,128}`（与 §4.11 的 `geo_hash` 是同一道门）；不许重复 |
-| `lod` | 可省。只接受 `0`，其他值 400——这条路不给粗网格，不能让 `lod=1` 被悄悄当成原网格 |
+| `lod` | 省略或 0 读取原网格，1 读取已有粗网格，其他值返回 400 |
+| `lod_version` | 仅限 `lod=1`，此时必须与 `capabilities.mesh_batch_lod_version` 一致。缺失或不匹配返回 400 |
 
 其余字段忽略。不需要 `project` / `mdb`：网格键是内容寻址的，和 §4.11 一样不过身份门。
 
