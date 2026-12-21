@@ -7,6 +7,7 @@ DEFINE FIELD IF NOT EXISTS modified_at ON element_change_index TYPE option<datet
 DEFINE TABLE IF NOT EXISTS element_change_window SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS element_change_lookup SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS element_change_term SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS element_change_page SCHEMALESS;
 DEFINE INDEX IF NOT EXISTS change_refno_time ON element_change_index FIELDS refno, modified_at;
 DEFINE INDEX IF NOT EXISTS change_noun_time ON element_change_index FIELDS noun, modified_at;
 DEFINE INDEX IF NOT EXISTS change_saved_at ON element_change_index FIELDS modified_at;
@@ -79,7 +80,7 @@ impl ChangeIndex {
     pub(super) async fn publish(
         &self,
         win: &str,
-        manifest: Manifest,
+        mut manifest: Manifest,
         rows: &Rows,
         file: &Path,
         fingerprint: &str,
@@ -94,6 +95,10 @@ impl ChangeIndex {
             Ok(())
         };
         verify()?;
+        ensure!(
+            rows.windows(2).all(|p| p[0].1.key < p[1].1.key),
+            "保存记录需按参考号严格递增"
+        );
         for (part, batch) in rows.chunks(BATCH).enumerate() {
             verify()?;
             let mut sql = String::from("BEGIN TRANSACTION;\n");
@@ -117,6 +122,9 @@ impl ChangeIndex {
                 .bind(("links", links))
                 .await?
                 .check()?;
+            if rows.len() > SMALL_WINDOW {
+                continue;
+            }
             let posting = postings(batch);
             let terms: Vec<_> = posting.into_iter().collect();
             for group in terms.chunks(256) {
@@ -132,6 +140,9 @@ impl ChangeIndex {
                 sql.push_str("COMMIT TRANSACTION;");
                 self.db.query(sql).await?.check()?;
             }
+        }
+        if rows.len() > SMALL_WINDOW {
+            manifest.directory = Some(self.build_directory(win, rows, &verify).await?);
         }
         verify()?;
         self.db
@@ -177,6 +188,33 @@ impl ChangeIndex {
         let Some(manifest) = self.manifest(win).await? else {
             return Ok(None);
         };
+        if let Some(dir) = &manifest.directory {
+            let mut report = q.empty_report();
+            let mut page = q.clone();
+            page.limit = Some(MAX_LIMIT);
+            page.cursor = 0;
+            let mut out = Vec::new();
+            loop {
+                out.extend(
+                    self.indexed_page(
+                        win,
+                        &manifest,
+                        dir,
+                        &page,
+                        &[],
+                        &mut report,
+                        &CancelToken::new(),
+                    )
+                    .await?,
+                );
+                let Some(cursor) = report.next_cursor else {
+                    break;
+                };
+                page.cursor = cursor;
+                report = q.empty_report();
+            }
+            return Ok(Some((manifest, out)));
+        }
         let rows = self.read_rows(win, &manifest, q).await?;
         Ok(Some((manifest, rows)))
     }
@@ -187,7 +225,19 @@ impl ChangeIndex {
         manifest: &Manifest,
         q: &ViewQuery,
     ) -> anyhow::Result<Rows> {
+        ensure!(manifest.directory.is_none(), "大窗口应通过目录分页读取");
         let matches = self.candidates(win, q).await?;
+        let keys = matches.map(|s| s.into_iter().collect::<Vec<_>>());
+        self.fetch_details(win, manifest, keys.as_deref()).await
+    }
+
+    pub(super) async fn fetch_details(
+        &self,
+        win: &str,
+        manifest: &Manifest,
+        keys: Option<&[Key]>,
+    ) -> anyhow::Result<Rows> {
+        ensure!(win.len() == 64 && win.bytes().all(|c| c.is_ascii_hexdigit()));
         let mut result = Vec::new();
         let targets = |table: &str, keys: &[Key]| -> String {
             if keys.is_empty() {
@@ -220,8 +270,8 @@ impl ChangeIndex {
             }
             Ok(pairs)
         };
-        if let Some(keys) = matches {
-            for batch in keys.into_iter().collect::<Vec<_>>().chunks(BATCH) {
+        if let Some(keys) = keys {
+            for batch in keys.chunks(BATCH) {
                 let items = read(batch).await?;
                 ensure!(items.len() == batch.len());
                 result.extend(items);
@@ -231,6 +281,12 @@ impl ChangeIndex {
             ensure!(manifest.count == result.len());
         }
         result.sort_unstable_by_key(|(_, l)| l.key);
+        if let Some(keys) = keys {
+            ensure!(
+                result.iter().map(|(_, l)| l.key).eq(keys.iter().copied()),
+                "页内参考号不一致"
+            );
+        }
         Ok(result)
     }
 }

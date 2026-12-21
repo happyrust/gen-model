@@ -8,6 +8,7 @@ use std::path::Path;
 use surrealdb::{Surreal, engine::any::Any};
 use tokio::runtime::Handle;
 
+mod directory;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -97,7 +98,7 @@ impl ChangeIndex {
         )))
     }
 
-    // 小窗口只加载一次完整结果。较大窗口在数据库中按词段求交，内存仅保留窗口元数据。
+    // 小窗口复用完整结果。大窗口只缓存目录，按当前页的参考号读取明细。
     // 不缓存查询词、空缺窗口或当前可定位状态。跨请求复用前仍核对本次读取的源指纹。
     fn lookup(
         &self,
@@ -106,7 +107,7 @@ impl ChangeIndex {
         a: u32,
         b: u32,
         q: Option<&ViewQuery>,
-    ) -> anyhow::Result<Option<(Arc<Manifest>, Arc<Rows>)>> {
+    ) -> anyhow::Result<Option<(String, Arc<Manifest>, Arc<Rows>)>> {
         let source = source_fingerprint(file)?;
         let get = || {
             self.recent
@@ -135,10 +136,10 @@ impl ChangeIndex {
             }
         };
         if let Some(rows) = cached_rows {
-            return Ok(Some((manifest, rows)));
+            return Ok(Some((win, manifest, rows)));
         }
         let small = manifest.count <= SMALL_WINDOW;
-        let rows = if let Some(query) = q {
+        let rows = if let Some(query) = q.filter(|_| small || manifest.directory.is_none()) {
             let plain = ViewQuery::default();
             let filter = if small { &plain } else { query };
             Arc::new(Handle::try_current()?.block_on(async {
@@ -153,6 +154,10 @@ impl ChangeIndex {
         };
         if source_fingerprint(file)? != source {
             anyhow::bail!("查询期间设计源发生变化");
+        }
+        // 未升级的大窗口仍可走旧检索。不要在进程中固定旧清单，下一次读取应能发现新目录。
+        if !small && manifest.directory.is_none() {
+            return Ok(Some((win, manifest, rows)));
         }
         let keep = q.is_some() && small;
         let bytes = serde_json::to_vec(&*manifest)?.len()
@@ -178,7 +183,7 @@ impl ChangeIndex {
                 .position(|x| x.source == source && x.window == win)
             {
                 if guard[pos].rows.is_some() || !keep {
-                    return Ok(Some((manifest, rows)));
+                    return Ok(Some((win, manifest, rows)));
                 }
                 guard.remove(pos);
             }
@@ -195,11 +200,11 @@ impl ChangeIndex {
                 dbnum,
                 manifest: manifest.clone(),
                 rows: keep.then(|| rows.clone()),
-                window: win,
+                window: win.clone(),
                 bytes,
             });
         }
-        Ok(Some((manifest, rows)))
+        Ok(Some((win, manifest, rows)))
     }
 
     pub(super) fn range_sites(
@@ -209,11 +214,11 @@ impl ChangeIndex {
         chain: &[SessionStamp],
     ) -> anyhow::Result<Option<Vec<Site>>> {
         let end = chain.len() - 1;
-        let Some((first, _)) = self.lookup(file, dbnum, chain[0].sesno, chain[1].sesno, None)?
+        let Some((_, first, _)) = self.lookup(file, dbnum, chain[0].sesno, chain[1].sesno, None)?
         else {
             return Ok(None);
         };
-        let Some((last, _)) =
+        let Some((_, last, _)) =
             self.lookup(file, dbnum, chain[end - 1].sesno, chain[end].sesno, None)?
         else {
             return Ok(None);
@@ -231,7 +236,7 @@ impl ChangeIndex {
         cancel: &CancelToken,
     ) -> anyhow::Result<Option<ViewReport>> {
         let (a, b) = report.a.zip(report.b).context("缺少保存窗口")?;
-        let Some((manifest, rows)) = self.lookup(file, q.dbnum, a, b, Some(q))? else {
+        let Some((win, manifest, rows)) = self.lookup(file, q.dbnum, a, b, Some(q))? else {
             return Ok(None);
         };
         ensure!(!cancel.is_cancelled(), "查询已取消");
@@ -250,12 +255,27 @@ impl ChangeIndex {
         } else {
             Vec::new()
         };
+        let selected;
+        let rows = if let Some(directory) = &manifest.directory {
+            selected = Handle::try_current()?.block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    self.indexed_page(&win, &manifest, directory, q, &scope, &mut full, cancel),
+                )
+                .await
+                .context("读取保存页超时")?
+            })?;
+            &selected
+        } else {
+            &*rows
+        };
         let needle = q
             .name_contains
             .as_deref()
             .unwrap_or_default()
             .to_lowercase();
-        for (event, link) in rows.iter() {
+        for (event, link) in rows {
+            ensure!(!cancel.is_cancelled(), "查询已取消");
             if !q
                 .noun
                 .as_deref()
@@ -267,33 +287,33 @@ impl ChangeIndex {
                         .previous_name
                         .as_ref()
                         .is_some_and(|n| n.to_lowercase().contains(&needle)))
+                || (!scope.is_empty() && !scope.iter().any(|key| link.ancestors.contains(key)))
             {
+                ensure!(manifest.directory.is_none(), "分页目录与明细不符");
                 continue;
             }
-            ensure!(!cancel.is_cancelled(), "查询已取消");
-            if !scope.is_empty() && !scope.iter().any(|key| link.ancestors.contains(key)) {
-                continue;
-            }
-            let category = match event.change_type {
-                ChangeType::Added => Category::Added,
-                ChangeType::Modified => Category::Modified,
-                ChangeType::Deleted => Category::Deleted,
-            };
             full.items.push(Item {
                 can_locate: None,
                 renamed_from: link.previous_name.clone(),
                 renamed_to: None,
-                old_refno: (category != Category::Added).then(|| event.refno.clone()),
-                new_refno: (category != Category::Deleted).then(|| event.refno.clone()),
+                old_refno: (event.change_type != ChangeType::Added).then(|| event.refno.clone()),
+                new_refno: (event.change_type != ChangeType::Deleted).then(|| event.refno.clone()),
                 name: event.name.clone(),
                 noun: event.noun.clone(),
-                category,
+                category: match event.change_type {
+                    ChangeType::Added => Category::Added,
+                    ChangeType::Modified => Category::Modified,
+                    ChangeType::Deleted => Category::Deleted,
+                },
                 reasons: vec![link.reason.clone()],
             });
         }
         #[cfg(test)]
         self.verified_hits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if manifest.directory.is_some() {
+            return Ok(Some(full));
+        }
         full.count();
         Ok(Some(full.page(q, Vec::new())))
     }
@@ -346,6 +366,8 @@ struct Manifest {
     b: u32,
     saved_at: Option<String>,
     count: usize,
+    #[serde(default)]
+    directory: Option<directory::Directory>,
     old_sites: Sites,
     new_sites: Sites,
 }
@@ -436,6 +458,7 @@ fn materialize(
             b,
             saved_at: stamp.rfc3339(),
             count: rows.len(),
+            directory: None,
             old_sites: sites(&old),
             new_sites: sites(&new),
         },

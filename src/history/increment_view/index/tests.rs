@@ -65,6 +65,7 @@ fn manifest(count: usize) -> Manifest {
         b: 7,
         saved_at: None,
         count,
+        directory: None,
         old_sites: vec![],
         new_sites: vec![],
     }
@@ -680,6 +681,205 @@ async fn background_resume_follows_watermark_and_skips_published_windows() -> an
             read_with_cancel(request, 25, &svc, &CancelToken::new(), Some(&restarted)).unwrap_err();
         ensure!(err.code == "SESSION_NOT_FOUND");
         ensure!(source == source_fingerprint(&file)?);
+        Ok(())
+    })
+    .await??;
+    drop(extracted);
+    Ok(())
+}
+
+#[path = "scale.rs"]
+mod scale;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directory_boundaries_missing_block_and_old_manifest() -> anyhow::Result<()> {
+    let index = ChangeIndex::new(database().await?, "page-boundary", "ALL", "T");
+    index.install().await?;
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/issues/issue-019-cross-session-parent-child-delete");
+    let extracted = fixture::verify_and_extract(&directory)?;
+    let file = extracted.path_for_role("parent_deleted")?;
+    let fp = source_fingerprint(&file)?;
+    let win = index.window(&file, 8000, 24, 25)?;
+    let cancel = CancelToken::new();
+    let rows: Rows = (1..=4131u32)
+        .map(|id| {
+            let key = (24384, id);
+            let event = Event {
+                refno: key_text(key),
+                name: format!("/M-{id}"),
+                noun: if id % 7 == 0 { "EQUI" } else { "PIPE" }.into(),
+                change_type: match id % 3 {
+                    0 => ChangeType::Added,
+                    1 => ChangeType::Modified,
+                    _ => ChangeType::Deleted,
+                },
+                modified_at: None,
+            };
+            (
+                event,
+                Link {
+                    key,
+                    previous_name: (id % 3 == 1).then(|| format!("/旧名-{id}")),
+                    ancestors: vec![(24384, 6000 + id % 2), key],
+                    reason: "test".into(),
+                },
+            )
+        })
+        .collect();
+    let mut m = manifest(rows.len());
+    (m.a, m.b) = (24, 25);
+    let mut legacy = serde_json::to_value(&m)?;
+    legacy.as_object_mut().unwrap().remove("directory");
+    let old: Manifest = serde_json::from_value(legacy)?;
+    ensure!(old.directory.is_none());
+    index.publish(&win, m, &rows, &file, &fp, &cancel).await?;
+    let current = index.manifest(&win).await?.context("未发布")?;
+    let dir = current.directory.as_ref().context("缺少目录")?;
+    let all = ViewQuery {
+        dbnum: 8000,
+        view: View::Saves,
+        ..Default::default()
+    };
+    for (name, noun, change, scope, cursor, limit) in [
+        (None, None, None, None, 2045, 9),
+        (None, None, None, None, 2048, 100),
+        (None, None, None, None, 4000, 120),
+        (None, None, None, None, 4095, 2),
+        (None, None, None, None, 4130, 1),
+        (None, None, None, None, usize::MAX, 100),
+        (None, None, None, None, 4103, 100),
+        (None, None, None, None, 4131, 100),
+        (None, None, Some(ChangeType::Deleted), None, 680, 11),
+        (None, None, Some(ChangeType::Modified), None, 1361, 500),
+        (
+            Some("旧名"),
+            Some("EQUI"),
+            Some(ChangeType::Modified),
+            Some((24384, 6001)),
+            22,
+            23,
+        ),
+        (Some("M-"), Some("PIPE"), None, None, 1998, 110),
+        (None, Some("NOTHERE"), None, None, 0, 100),
+    ] {
+        let q = ViewQuery {
+            noun: noun.map(str::to_owned),
+            change_type: change,
+            name_contains: name.map(str::to_owned),
+            cursor,
+            limit: Some(limit),
+            ..all.clone()
+        };
+        let mut out = q.empty_report();
+        let scope: Vec<Key> = scope.into_iter().collect();
+        let actual = index
+            .indexed_page(&win, &current, dir, &q, &scope, &mut out, &cancel)
+            .await?;
+        let expected: Vec<_> = rows
+            .iter()
+            .filter(|(e, l)| {
+                noun.is_none_or(|v| v == e.noun)
+                    && change.is_none_or(|v| v == e.change_type)
+                    && name.is_none_or(|v| {
+                        e.name.contains(v)
+                            || l.previous_name.as_ref().is_some_and(|o| o.contains(v))
+                    })
+                    && scope.iter().all(|v| l.ancestors.contains(v))
+            })
+            .collect();
+        assert_eq!(expected.len(), out.total);
+        let count = |kind| {
+            expected
+                .iter()
+                .filter(|(e, _)| e.change_type == kind)
+                .count()
+        };
+        assert_eq!(
+            (out.added, out.modified, out.deleted),
+            (
+                count(ChangeType::Added),
+                count(ChangeType::Modified),
+                count(ChangeType::Deleted)
+            )
+        );
+        assert!(
+            actual.iter().map(|(_, l)| l.key).eq(expected
+                .iter()
+                .skip(cursor)
+                .take(limit)
+                .map(|(_, l)| l.key))
+        );
+        assert_eq!(
+            out.next_cursor,
+            (cursor.saturating_add(actual.len()) < expected.len())
+                .then_some(cursor.saturating_add(actual.len()))
+        );
+    }
+    let stop = CancelToken::new();
+    stop.cancel();
+    assert!(
+        index
+            .indexed_page(
+                &win,
+                &current,
+                dir,
+                &all,
+                &[],
+                &mut all.empty_report(),
+                &stop
+            )
+            .await
+            .is_err()
+    );
+    index
+        .db
+        .query("DELETE type::thing('element_change_page',[$win,0])")
+        .bind(("win", win.clone()))
+        .await?
+        .check()?;
+    assert!(
+        index
+            .indexed_page(
+                &win,
+                &current,
+                dir,
+                &all,
+                &[],
+                &mut all.empty_report(),
+                &cancel
+            )
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_rebuilds_a_pre_directory_window_and_does_not_pin_old_manifest()
+-> anyhow::Result<()> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/issues/issue-019-cross-session-parent-child-delete");
+    let extracted = fixture::verify_and_extract(&directory)?;
+    let file = extracted.path_for_role("parent_deleted")?;
+    let index = ChangeIndex::new(database().await?, "upgrade", "ALL", "test");
+    index.install().await?;
+    let win = index.window(&file, 8000, 25, 26)?;
+    index.db
+        .query("UPSERT type::thing('element_change_window',$win) CONTENT {a:25,b:26,count:600,old_sites:[],new_sites:[]}")
+        .bind(("win", win.clone()))
+        .await?
+        .check()?;
+    let root = extracted.root.clone();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let service = service(&file, root);
+        let (_, old, _) = index.lookup(&file, 8000, 25, 26, None)?.unwrap();
+        assert!(old.directory.is_none() && old.count == 600);
+        let (_, _, incomplete) =
+            index.step_on_source(&service, 8000, 26, None, CancelToken::new())?;
+        ensure!(!incomplete);
+        let (_, updated, _) = index.lookup(&file, 8000, 25, 26, None)?.unwrap();
+        assert_eq!(updated.count, 2);
         Ok(())
     })
     .await??;

@@ -119,7 +119,10 @@ impl ChangeIndex {
             let stamp = &chain[pos];
             let win = self.window(file, dbnum, a, stamp.sesno)?;
             pos -= 1;
-            if runtime.block_on(self.manifest(&win))?.is_some() {
+            if runtime
+                .block_on(self.manifest(&win))?
+                .is_some_and(|m| m.count <= SMALL_WINDOW || m.directory.is_some())
+            {
                 continue;
             }
             let (manifest, rows) = match materialize(service, file, dbnum, a, stamp, &cancel) {
