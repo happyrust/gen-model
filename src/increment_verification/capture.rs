@@ -196,6 +196,23 @@ fn branch_membership_only(
     Ok(previous != current)
 }
 
+// E3D 2.1 ships desvir.dat and attlib.dat without the optional noun catalog.
+// Only the intersection of physical storage and attlib semantics is usable.
+// Unknown shapes, actual explicit entries and decode failures are not defaults.
+fn tty_type_default(
+    storage: u32,
+    semantic: Option<u32>,
+    size: Option<u32>,
+) -> Option<&'static str> {
+    match (storage, semantic?, size?) {
+        (4 | 16, 5, 1) => Some("Nulref"),
+        (3, 1, 1) => Some("0"),
+        (3, 6, 1) | (10, 4, _) => Some("unset"),
+        (6, 2, n) | (7, 1 | 6, n) | (8 | 17, 5, n) if n != 1 => Some("unset"),
+        _ => None,
+    }
+}
+
 fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
     let source = verify_source(t)?;
     let pin = pinned(t, source.path(), t.end as u32);
@@ -335,6 +352,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
     for set in covered {
         ids.extend(set)
     }
+    let mut spatial_table = None;
     for id in ids {
         let Some(r) = parse_ref(&id).filter(|r| local(t, *r)) else {
             evidence.gaps.insert(format!("对象 {id} 无法路由"));
@@ -412,10 +430,12 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                     .insert(format!("属性名 {key} 不唯一"));
             }
         }
+        let parsed = obj.parsed()?;
+        let noun_hash = obj.noun_hash()?;
         let udas = evidence.uda_names.entry(noun.clone()).or_default();
         {
             let mut applied_names = Set::new();
-            for def in uda_catalog.applicable_to(obj.noun_hash()?) {
+            for def in uda_catalog.applicable_to(noun_hash) {
                 let name = format!(":{}", def.name.trim_start_matches(':').to_ascii_uppercase());
                 // materialize_for_element takes the first definition by name.
                 // An unset default cannot stand in for a Design expression.
@@ -434,6 +454,17 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                 {
                     field.origin = "pseudo-unevaluated".into();
                 }
+                if native::only_allp(def, noun_hash, &parsed)
+                    && fields
+                        .get(&name)
+                        .is_some_and(|f| matches!(f.origin.as_str(), "unset" | "uda-default"))
+                {
+                    evidence
+                        .allp_only
+                        .entry(id.clone())
+                        .or_default()
+                        .insert(name.clone(), id_of(def.refno));
+                }
                 udas.insert(name.clone());
                 evidence.uda_defs.insert(id_of(def.refno), name);
                 evidence
@@ -450,6 +481,29 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
         let mut aliases = Map::new();
         let mut angles = Set::new();
         let extraction = obj.extraction()?;
+        if fields.contains_key("UNUSED")
+            && native::empty_unused(&extraction, &parsed)
+            && nouns
+                .as_ref()
+                .and_then(|c| c.noun(noun_hash))
+                .is_none_or(|n| {
+                    !n.attrs
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case("UNUSED"))
+                })
+        {
+            evidence.empty_unused.insert(id.clone());
+        }
+        if fields.contains_key("SPAMAP") {
+            let table = spatial_table
+                .get_or_insert_with(|| native::spatial_table(source.path(), pin.sesno));
+            if let Some(index) = table
+                .as_ref()
+                .and_then(|table| native::spatial_entry(table, r, pin.sesno))
+            {
+                evidence.spatial_index.insert(id.clone(), index);
+            }
+        }
         // e3d_io::tty::read_stream_defaults_as_type_zero: absent WORDs
         // from a template's explicit stream print unset in Q ATT. The
         // template value is still retained for the storage comparison.
@@ -460,6 +514,26 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                 && field.kind == "word"
             {
                 field.origin = "explicit-stream-default".into();
+            }
+        }
+        let mut tty_defaults = Map::new();
+        if nouns.is_none() {
+            use e3d_io::record::descriptor::AttributeExtractionStatus::NonImplicit;
+            for attr in &extraction.attributes {
+                let key = attr.name.to_ascii_uppercase();
+                if attr.status != NonImplicit
+                    || attr.value.is_some()
+                    || key.starts_with(':')
+                    || fields.contains_key(&key)
+                    || parsed.explicit_attributes.iter().any(|a| a.hash == attr.hash)
+                {
+                    continue;
+                }
+                if let Some(default) = tty_type_default(
+                    attr.storage_type_code, attr.semantic_type_code, attr.semantic_size,
+                ) {
+                    tty_defaults.insert(key, default.to_owned());
+                }
             }
         }
         let attributes = extraction
@@ -475,7 +549,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
             );
         for (hash, name) in attributes {
             let key = name.to_uppercase();
-            if !fields.contains_key(&key) {
+            if !fields.contains_key(&key) && !tty_defaults.contains_key(&key) {
                 continue;
             }
             for heading in [
@@ -501,6 +575,7 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
             name: obj.display_name()?.full,
             stored_name: obj.stored_name()?,
             fields,
+            tty_defaults,
             aliases,
             angles,
             members: obj.member_refnos()?.into_iter().map(id_of).collect(),
@@ -869,6 +944,22 @@ pub(super) async fn publish(db: &Db, t: &Ticket, hash: String) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tty_defaults_require_matching_physical_and_logical_types() {
+        for (code, semantic, size, expected) in [
+            (4, 5, 1, "Nulref"), (16, 5, 1, "Nulref"), (3, 1, 1, "0"),
+            (3, 6, 1, "unset"), (10, 4, 120, "unset"), (8, 5, 500, "unset"),
+            (17, 5, 10, "unset"), (6, 2, 100, "unset"), (7, 1, 500, "unset"),
+        ] {
+            assert_eq!(tty_type_default(code, Some(semantic), Some(size)), Some(expected));
+        }
+        assert_eq!(tty_type_default(4, Some(1), Some(1)), None);
+        assert_eq!(tty_type_default(3, Some(1), Some(12)), None);
+        assert_eq!(tty_type_default(14, Some(1), Some(1)), None);
+        assert_eq!(tty_type_default(3, None, Some(1)), None);
+        assert_eq!(tty_type_default(4, Some(5), None), None);
+    }
+
     #[test]
     fn ams_pipe_membership_keeps_original_branches_outside_new_delivery_units() -> Result<()> {
         let dir = tempfile::tempdir()?;

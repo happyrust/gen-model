@@ -53,7 +53,9 @@ def evidence(op="move"):
     counts = dict(checked=5*len(ev["instances"]), different=0, unavailable=0)
     report = dict(geometry=counts, attributes=dict(counts), storage=dict(counts), findings=[])
     rebuilt = deepcopy({k: ev[k] for k in ("roots", "instances", "mesh_sha256", "gaps", "unreadable_roots")})
-    rebuilt["geometry"] = dict(counts)
+    rebuilt.update(geometry=dict(counts), verdict="passed", attributes=dict(counts),
+                   objects=len(ev["elements"]), verified_objects=len(ev["elements"]),
+                   not_applicable={}, reserved_slots={})
     return [case, before, after, ev, truth, report, rebuilt, dict(position_mm=1, angle_deg=.05, number=.01)]
 
 
@@ -66,6 +68,39 @@ class IncrementTests(unittest.TestCase):
             self.assertEqual(check_scope(*args)["status"], "reconciled")
             args[6] = None
             self.assertEqual(check_scope(*args)["status"], "two_way")
+
+    def test_rebuild_requires_attribute_agreement(self):
+        for field, val, expected in [
+                ("attributes", dict(checked=5, different=0, unavailable=1), "incomplete"),
+                ("attributes", dict(checked=5, different=1, unavailable=0), "different"),
+                ("attributes", dict(checked=0, different=0, unavailable=0), "incomplete"),
+                ("verdict", "incomplete", "incomplete"),
+                ("verdict", "different", "different"),
+                ("reserved_slots", {X: ["UNUSED"]}, "incomplete"),
+                ("not_applicable", {E: [":NOTE"]}, "incomplete")]:
+            with self.subTest(field=field, val=val):
+                args = evidence()
+                args[6][field] = val
+                self.assertEqual(check_scope(*args)["status"], expected)
+        args = evidence()
+        args[6].pop("attributes", None)
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args = evidence()
+        args[5]["attributes"]["checked"] += 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+
+    def test_rebuild_rejects_unverified_counts_in_child(self):
+        args = evidence()
+        n = len(args[3]["elements"])
+        args[5].update(objects=n, verified_objects=n)
+        args[6]["verified_objects"] = n - 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args[6]["verified_objects"] = n
+        args[6]["objects"] = n + 1
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        args[6]["objects"] = n
+        args[6]["attributes"]["checked"] = True
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
 
     def test_actual_scope_is_independent_of_the_batch_change_list(self):
         args = evidence()
@@ -103,7 +138,7 @@ class IncrementTests(unittest.TestCase):
                                   field=":NOTE", reason=why)
                               for rid, why in [(X, "未列出"), (Y, "未列出"), (E, "不可用")]]
         result = check_scope(*args)
-        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["status"], "incomplete")
         self.assertEqual(result["attribute_gaps"], [
             dict(field=":NOTE", reason="未列出", count=2),
             dict(field=":NOTE", reason="不可用", count=1)])
@@ -116,6 +151,72 @@ class IncrementTests(unittest.TestCase):
         args[3]["elements"][X]["noun"] = "CYLI"
         args[3]["stored"][X]["pe"]["noun"] = "CYLI"
         self.assertEqual(check_scope(*args)["status"], "different")
+
+    def test_ordinary_attribute_gaps_block_both_verdicts(self):
+        for rebuilt in (True, False):
+            args = evidence()
+            if not rebuilt:
+                args[6] = None
+            report = args[5]
+            report["attributes"]["unavailable"] = 1
+            self.assertEqual(check_scope(*args)["status"], "incomplete")
+            report["findings"] = [dict(gap=True, field=":ROOM", refno=E, category="attributes")]
+            self.assertEqual(check_scope(*args)["status"], "incomplete")
+            report["attributes"]["unavailable"] = 0
+            self.assertIn("属性缺证明细与报告计数不一致", check_scope(*args)["gaps"])
+            report["findings"][0]["gap"] = False
+            self.assertEqual(check_scope(*args)["status"], "different")
+
+    def test_site_cannot_upgrade_the_service_verdict_or_incomplete_coverage(self):
+        args = evidence()
+        for verdict in ("incomplete", "different"):
+            self.assertEqual(check_scope(*args, summary=dict(verdict=verdict))["status"], verdict)
+        args[5].update(objects=3, verified_objects=2)
+        self.assertEqual(check_scope(*args)["status"], "incomplete")
+        for value in (True, -1, 2.5):
+            args = evidence()
+            args[5]["attributes"]["checked"] = value
+            with self.assertRaises(Rejected):
+                check_scope(*args)
+
+    def test_non_value_evidence_is_itemized_separately_and_checked_against_summary(self):
+        args = evidence()
+        ev, truth, report = args[3:6]
+        self.assertEqual(check_scope(*args, summary=dict(verdict="passed"))["status"], "reconciled")
+        ev["elements"][E]["fields"] = {":NOTE": dict(origin="uda-default")}
+        ev["elements"][X]["fields"] = {"UNUSED": dict(origin="stored", kind="ref", value="0/0")}
+        ev.update(empty_unused=[X], allp_only={E: {":NOTE": "43/20"}},
+                  uda_defs={"43/20": ":NOTE"}, uda_schema={"43/20": [123, "TEXT"]},
+                  uda_names={"EQUI": [":NOTE"]})
+        truth["objects"][E].update(rejected_udas=[":NOTE"], unavailable={":NOTE": "拒查"},
+                                   lists=dict(attlist=["NAME"], udalis=[], exact={}))
+        report.update(not_applicable={E: [":NOTE"]}, reserved_slots={X: ["UNUSED"]})
+        args[6].update(not_applicable={E: [":NOTE"]}, reserved_slots={X: ["UNUSED"]})
+        summary = dict(verdict="passed", not_applicable=1, reserved_slots=1)
+        checked = report["attributes"]["checked"]
+        result = check_scope(*args, summary=summary)
+        self.assertEqual(result["status"], "reconciled")
+        self.assertEqual(result["not_applicable"], {E: [":NOTE"]})
+        self.assertEqual(result["reserved_slots"], {X: ["UNUSED"]})
+        self.assertEqual(result["attributes"]["checked"], checked)
+        for bad in (dict(verdict="passed"), dict(summary, not_applicable=0),
+                    dict(summary, reserved_slots=True)):
+            with self.assertRaises(Rejected):
+                check_scope(*args, summary=bad)
+        for bad in (dict(not_applicable={E: [":NOTE", ":NOTE"]}),
+                    dict(not_applicable={X: [":NOTE"]}), dict(not_applicable={E: ["UNUSED"]}),
+                    dict(reserved_slots={X: ["XLEN"]}), dict(reserved_slots={Z: ["UNUSED"]})):
+            with self.assertRaises(Rejected):
+                check_scope(*args[:5], dict(report, **bad), *args[6:])
+        for obj, field, value in ((truth["objects"][E], "values", {":NOTE": "unset"}),
+                                  (truth["objects"][E], "rejected_udas", []),
+                                  (truth["objects"][E]["lists"], "udalis", [":NOTE"]),
+                                  (ev, "allp_only", {}), (ev, "empty_unused", []),
+                                  (ev["elements"][X]["fields"]["UNUSED"], "value", "42/9"),
+                                  (ev["stored"][E], "udas", {":NOTE": "1"}),
+                                  (ev["elements"][E]["fields"][":NOTE"], "origin", "uda-stored")):
+            with patch.dict(obj, {field: value}), self.assertRaises(Rejected):
+                check_scope(*args, summary=summary)
 
     def test_no_false_pass_on_incomplete_data(self):
         args = evidence("remove")
@@ -238,6 +339,72 @@ class IncrementTests(unittest.TestCase):
         for patch in [dict(stable_id=1), dict(refno="43/3"), dict(refno=B), dict(parent_stable_id=99)]:
             with self.assertRaises(Rejected):
                 tree(dict(data, members=[root, dict(child, **patch)]), CLONE)
+
+    def test_implied_tube_requires_a_resolved_branch_and_an_unambiguous_ordinal(self):
+        root = dict(stable_id=1, parent_stable_id=None, refno=B, resolved=True, geometries=[],
+                    name=CLONE.name, noun="SITE", translation_mm=[0]*3, aabb_world_mm=None)
+        branch = dict(root, stable_id=2, parent_stable_id=1, refno=E, noun="BRAN", name="/B1")
+        tube = dict(root, stable_id=3, parent_stable_id=2, refno=None, resolved=False,
+                    identity_source="stable_hash", ordinal=1, noun="TUBI", name="TUBE 1 of BRANCH /B1",
+                    geometries=[dict(kind="Cylinder")])
+
+        def parse(*members):
+            meta = dict(dbnum=42, root_name="="+B, member_count=len(members),
+                        geometry_count=sum(len(m["geometries"]) for m in members))
+            return tree(dict(meta=meta, members=members), CLONE)
+
+        key = "implicit-" + E.replace("/", "_") + "-1"
+        self.assertEqual(parse(root, branch, tube)[key]["parent"], E)
+        for changes in [dict(ordinal=0), dict(ordinal=True), dict(ordinal=2), dict(resolved=True),
+                        dict(identity_source="att_direct"), dict(refno="43/20"), dict(noun="BOX"),
+                        dict(name="TUBE 1 of BRANCH /B2"), dict(geometries=[])]:
+            with self.assertRaises(Rejected):
+                parse(root, branch, dict(tube, **changes))
+        with self.assertRaises(Rejected):
+            parse(root, branch, tube, dict(tube, stable_id=4))
+        with self.assertRaises(Rejected):
+            parse(root, dict(branch, noun="EQUI"), tube)
+        with self.assertRaises(Rejected):
+            parse(root, branch, tube, dict(branch, refno=X, parent_stable_id=3, stable_id=4))
+
+    def test_baked_facet_move_needs_sealed_vertices_not_just_the_envelope(self):
+        # One planar contour with an interior notch. Moving only the notch
+        # leaves the same world bounds, so a bounds-only test would miss it.
+        def frame(tag, start, body=b""):
+            return struct.pack(">6I", *tag, start+24+len(body), 1) + body
+
+        def scene_at(folder, z, notch=2, normal=1, truncate=False):
+            matrix = [.001,0,0,0,.001,0,0,0,.001]
+            box_bounds = [0,0,z,10,10,z]
+            points = [(0,0), (10,0), (10,10), (5,notch), (0,10)]
+            geo = dict(kind="FacetGroup", geo_type="Primitive", extra={}, bbox_world_mm=box_bounds,
+                       transform=dict(matrix3=matrix, translation_mm=[0]*3),
+                       detail=dict(polygons=1, contours=1, vertices=len(points)))
+            root = dict(stable_id=1, parent_stable_id=None, refno=B, resolved=True, geometries=[],
+                        name=CLONE.name, noun="SITE", translation_mm=[0]*3, aabb_world_mm=None)
+            equi = dict(root, stable_id=2, parent_stable_id=1, refno=E, noun="EQUI",
+                        translation_mm=[0,0,z], geometries=[geo], aabb_world_mm=box_bounds)
+            meta = dict(dbnum=42, root_name="="+B, member_count=2, geometry_count=1)
+            payload = struct.pack(">2I18f3I", 1, 11, *matrix, *([0]*9), 1, 1, len(points))
+            payload += b"".join(struct.pack(">6f", x, y, z, 0, 0, normal) for x,y in points)
+            body = frame(b"HEAD", 0)
+            body += frame(b"PRIM", len(body), payload[:-4] if truncate else payload)
+            body += frame(b"END:", len(body))
+            path = Path(folder) / f"{z}.rvm"
+            path.write_bytes(body)
+            return tree(dict(meta=meta, members=[root, equi]), CLONE,
+                        path, hashlib.sha256(body).hexdigest())
+
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = scene_at(folder, 0), scene_at(folder, 500)
+            self.assertEqual(verify_rvm(a, b, "move", {"ref": E})["moved_geometry"], 1)
+            with self.assertRaises(Rejected):
+                verify_rvm(dict(a), dict(b), "move", {"ref": E})
+            for changes in [dict(notch=5), dict(normal=-1), dict(truncate=True)]:
+                with self.assertRaises(Rejected):
+                    verify_rvm(a, scene_at(folder, 500, **changes), "move", {"ref": E})
+            with self.assertRaises(Rejected):
+                verify_rvm(a, b, "move", {"ref": E})
 
     def test_history_and_frozen_hashes(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -4,6 +4,7 @@ mod capture;
 mod compare;
 mod diagnose;
 mod geometry;
+mod native;
 mod session;
 mod store;
 mod tty;
