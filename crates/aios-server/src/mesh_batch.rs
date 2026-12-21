@@ -2,7 +2,7 @@
 //! 为什么要有它：一个节点常有上千种网格，逐个 `GET /api/v1/meshes/{键}.mesh` 在浏览器里就是上千次
 //! 请求。单个路由（[`crate::handlers::mesh_glb`]）不变；这条路读的是同一份文件、过的是
 //! 同一道字符集门（[`is_valid_geo_hash`]），只是把一批的字节拼在一个响应里。
-//! 只给原网格的 `.mesh` 形态：粗网格（`?lod=1`）不是内容寻址的，`.glb` 要现场转换，两者都留在单个路由上。
+//! LOD1 使用原网格键与明确的策略版本，只读取已有显示副本。
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -61,8 +61,9 @@ pub(crate) enum FrameStatus {
 pub struct MeshBatchReq {
     #[serde(default)]
     pub keys: Vec<String>,
-    /// 只接受缺省 / 0。这条路不给粗网格；带了 1 就拒绝，不能悄悄当成原网格回。
     pub lod: Option<u8>,
+    #[serde(default)]
+    pub lod_version: Option<u32>,
 }
 
 /// 报错里回显客户端给的键时最多带多少个字符：键可以长到请求体上限，不能原样塞回去。
@@ -78,12 +79,14 @@ fn echo(key: &str) -> String {
 
 /// 请求体 → 要取的键。个数、字符集、重复都在读盘之前判，错一条整次 400。
 pub(crate) fn checked_keys(request: MeshBatchReq) -> Result<Vec<String>, ApiError> {
-    if let Some(lod) = request.lod
-        && lod != 0
-    {
-        return Err(ApiError::bad_request(format!(
-            "meshes/batch 只给原网格（lod=0）；粗网格请走 GET /api/v1/meshes/{{geo_hash}}.mesh?lod=1: lod={lod}"
-        )));
+    match (request.lod.unwrap_or(0), request.lod_version) {
+        (0, None) => {}
+        (1, Some(version)) if version == aios_database::model::mesh_lod1::LOD1_POLICY_VERSION => {}
+        _ => {
+            return Err(ApiError::bad_request(
+                "未指定匹配的 lod_version 时只给原网格，lod=1 需要有效的策略版本".to_string(),
+            ));
+        }
     }
     if request.keys.is_empty() {
         return Err(ApiError::bad_request("keys 不能为空"));
@@ -232,9 +235,16 @@ async fn respond(
     request: Result<Json<MeshBatchReq>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     let Json(request) = request.map_err(rejected)?;
+    let lod = request.lod.unwrap_or(0);
     let keys = checked_keys(request)?;
     // 网格目录在所有门之后才解析：请求不对的时候不该碰配置和磁盘。
-    let body = Body::from_stream(batch_stream(dir(), keys, MAX_MESH_BATCH_BYTES));
+    let base = dir();
+    let dir = if lod == 1 {
+        aios_database::model::mesh_lod1::lod1_dir(&base)
+    } else {
+        base
+    };
+    let body = Body::from_stream(batch_stream(dir, keys, MAX_MESH_BATCH_BYTES));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -322,6 +332,35 @@ mod tests {
     fn request(body: &str) -> MeshBatchReq { serde_json::from_str(body).expect("请求体") }
 
     #[test]
+    fn coarse_batch_requires_matching_policy() {
+        let version = aios_database::model::mesh_lod1::LOD1_POLICY_VERSION;
+        assert!(
+            checked_keys(MeshBatchReq {
+                keys: vec!["mesh".into()],
+                lod: Some(1),
+                lod_version: Some(version)
+            })
+            .is_ok()
+        );
+        assert!(
+            checked_keys(MeshBatchReq {
+                keys: vec!["mesh".into()],
+                lod: Some(1),
+                lod_version: Some(version + 1)
+            })
+            .is_err()
+        );
+        assert!(
+            checked_keys(MeshBatchReq {
+                keys: vec!["mesh".into()],
+                lod: None,
+                lod_version: Some(version)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
     fn a_frame_is_laid_out_exactly_as_the_spec_says() {
         let frame = encode_frame(FrameStatus::Found, "abc", &[1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(
@@ -371,16 +410,36 @@ mod tests {
         }
         let exactly = (0..MAX_MESH_BATCH_KEYS).map(|i| format!("k{i}")).collect::<Vec<_>>();
         assert_eq!(
-            checked_keys(MeshBatchReq { keys: exactly.clone(), lod: None }).unwrap().len(),
+            checked_keys(MeshBatchReq {
+                keys: exactly.clone(),
+                lod: None,
+                lod_version: None
+            })
+            .unwrap()
+            .len(),
             MAX_MESH_BATCH_KEYS
         );
         let mut one_more = exactly;
         one_more.push("extra".into());
-        let error = checked_keys(MeshBatchReq { keys: one_more, lod: None }).unwrap_err();
+        let error = checked_keys(MeshBatchReq {
+            keys: one_more,
+            lod: None,
+            lod_version: None,
+        })
+        .unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
         assert!(error.message.contains("1025"), "{}", error.message);
-        let error = checked_keys(MeshBatchReq { keys: vec!["x".repeat(5000)], lod: None }).unwrap_err();
-        assert!(error.message.chars().count() < 200, "{}", error.message.len());
+        let error = checked_keys(MeshBatchReq {
+            keys: vec!["x".repeat(5000)],
+            lod: None,
+            lod_version: None,
+        })
+        .unwrap_err();
+        assert!(
+            error.message.chars().count() < 200,
+            "{}",
+            error.message.len()
+        );
     }
 
     /// 一批里有的、没有的、读不出来的各回各的状态；帧与请求的键逐条对应、同序；

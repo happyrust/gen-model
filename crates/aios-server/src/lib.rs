@@ -13,6 +13,7 @@ mod group_write;
 mod write_batch;
 mod room_assignments;
 mod site_access;
+mod scene_stream;
 mod room_overview;
 pub mod handlers;
 mod update_work;
@@ -739,6 +740,11 @@ async fn serve_with_ready(
         // 旧名，别名一版（ADR-086 D4）；handler 打 deprecated。
         .route("/api/v1/model/ensure", post(handlers::model_ensure))
         .route("/api/v1/model/records", post(handlers::model_records))
+        .route("/api/v1/scene/manifest", post(scene_stream::manifest))
+        .route(
+            "/api/v1/scene/instances/batch",
+            post(scene_stream::instances),
+        )
         .route("/api/v1/model/lines", post(model_lines::model_lines))
         .route(
             "/api/v1/element/attributes",
