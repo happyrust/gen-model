@@ -95,7 +95,9 @@ def build_rust(work):
         "--catalog-layout", f"{schema}/catalog/noun_layout.json",
         "--catalog-fields", f"{schema}/catalog/noun_attr_fields.json",
         "--output", f"{schema}/metadata/parser_metadata.v1.json", cwd=work)
-    options = dict(RUSTFLAGS="-Z threads=2 -C link-arg=/DEBUG:NONE", CARGO_PROFILE_RELEASE_DEBUG="0")
+    # LLVM for the model and the HTTP server can exhaust commit space if they overlap.
+    options = dict(RUSTFLAGS="-Z threads=2 -C link-arg=/DEBUG:NONE",
+                   CARGO_PROFILE_RELEASE_DEBUG="0", CARGO_BUILD_JOBS="1")
     features = ["-p", "aios-server", "--no-default-features", "--features", FEATURES]
     tree = subprocess.check_output(["cargo", f"+{NIGHTLY}", "tree", "--locked", "--offline",
                                     *features, "-e", "features", "-i", "aios_core"], cwd=ROOT,

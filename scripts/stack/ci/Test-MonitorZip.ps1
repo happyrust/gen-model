@@ -46,7 +46,9 @@ function Invoke-MonitorScript([string]$Name, [string[]]$Arguments, [int]$Timeout
 }
 
 function Invoke-MonitorStack([string]$Command) {
-    Invoke-MonitorScript $Command @('.\stack.ps1', $Command, '-Config', '.\stack.toml') 480
+    # A first start can spend up to ten minutes importing essential libraries.
+    $timeout = if ($Command -eq 'up') { 1200 } else { 180 }
+    Invoke-MonitorScript $Command @('.\stack.ps1', $Command, '-Config', '.\stack.toml') $timeout
 }
 
 function Read-MonitorEndpoint([int]$Port, [string]$Path, $Headers = @{}) {
