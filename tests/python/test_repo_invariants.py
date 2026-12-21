@@ -112,6 +112,14 @@ def configured_production_paths():
 
 
 class ProductionLegacyGateTests(unittest.TestCase):
+    def test_gate_decodes_on_windows_powershell_51(self):
+        # Without a BOM, PowerShell 5.1 uses the machine code page.
+        raw = PS_GATE.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw.decode("utf-8-sig")
+        else:
+            raw.decode("ascii")
+
     def test_all_five_migrated_sources_are_in_the_scan_scope(self):
         scope = configured_production_paths()
         for name in MIGRATED:
