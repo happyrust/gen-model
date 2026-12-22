@@ -286,6 +286,7 @@ pub struct Watermark {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCache {
+    pub fingerprint: String,
     pub sesno: u32,
     pub hash: String,
     pub cba_name: String,
@@ -502,7 +503,7 @@ impl RelayStore {
 
     pub fn load_all_source_caches(&self) -> rusqlite::Result<HashMap<u32, SourceCache>> {
         self.with_rw(|conn| {
-            let mut stmt = conn.prepare("SELECT dbnum, sesno, hash, cba_name FROM relay_source_cache")?;
+            let mut stmt = conn.prepare("SELECT dbnum, sesno, hash, cba_name, fingerprint FROM relay_source_cache")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u32,
@@ -510,6 +511,7 @@ impl RelayStore {
                         sesno: row.get::<_, i64>(1)? as u32,
                         hash: row.get(2)?,
                         cba_name: row.get(3)?,
+                        fingerprint: row.get(4)?,
                     },
                 ))
             })?;

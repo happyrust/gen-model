@@ -200,7 +200,7 @@ pub fn check_increment_budget(run_dir: &Path, case: &Case) {
     let case_name = &case.name;
     let script = repo().join("scripts/increment_budget.py");
     let out = run_dir.join("budget.json");
-    let mut command = Command::new("python");
+    let mut command = Command::new(crate::harness::python_exe());
     command.arg(&script).arg("collect").arg(run_dir);
     if case.registry.iter().any(|id| id == "INC-I04")
         && std::env::var("AIOS_REPLAY_CHECK_LOCAL_I04").as_deref() == Ok("1")
@@ -217,7 +217,7 @@ pub fn check_increment_budget(run_dir: &Path, case: &Case) {
         .env("PYTHONIOENCODING", "utf-8")
         .output()
         .unwrap_or_else(|error| {
-            panic!("[{case_name}] 跑不了 python {}：{error}。预算门要本机 PATH 里有 python", script.display())
+            panic!("[{case_name}] 跑不了 python {}：{error}。请检查 AIOS_REPLAY_PYTHON 或系统 Python 3", script.display())
         });
     let text = format!(
         "{}\n{}",

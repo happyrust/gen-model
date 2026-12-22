@@ -1289,6 +1289,7 @@ fn baked_solid_mesh(
     if (actual - volume).abs() > volume * 1e-5 || !actual.is_finite() {
         return (display, id);
     }
+    snap_local_normals(&mut original);
     let id = baked_mesh_id(&original);
     (original, id)
 }
@@ -1322,6 +1323,19 @@ fn cancel_collapsed_faces(mesh: &mut PlantMesh) {
     }
 }
 
+/// 世界坐标回到局部坐标时，f64 面法线会留下近零分量，平移后这些尾数
+/// 也会变化。仅处理新生成的单位法线，存盘和内容寻址仍使用同一份精确字节。
+fn snap_local_normals(mesh: &mut PlantMesh) {
+    const NORMAL_ZERO: f32 = 1e-12;
+    for normal in &mut mesh.normals {
+        for axis in 0..3 {
+            if normal[axis].abs() < NORMAL_ZERO {
+                normal[axis] = 0.0;
+            }
+        }
+    }
+}
+
 /// 细分并转回本地坐标、归零残差、重算 aabb；不做共面清理。
 fn localized_mesh(element: &GeneratedElement) -> PlantMesh {
     let inverse_world = element.world.inverse();
@@ -1349,6 +1363,7 @@ fn localized_mesh(element: &GeneratedElement) -> PlantMesh {
             vertex.z = 0.0;
         }
     }
+    snap_local_normals(&mut mesh);
     // mesh_id 只覆盖 vertices/normals/indices。归零改了顶点，aabb 必须按归零后的顶点重算，
     // 否则同一 id 的文件里留下的是先落盘那个元素的本地化残差。
     mesh.aabb = aios_mesh_tessellate::mesh_primitives::compute_aabb(&mesh.vertices);
@@ -1458,6 +1473,35 @@ mod tests {
                 assert_eq!(mesh.aabb, expected.aabb);
                 assert_eq!(mesh.wire_vertices, expected.wire_vertices);
             }
+        }
+    }
+
+    #[test]
+    fn translated_local_normals_have_one_encoding_without_rounding_real_slopes() {
+        // AMS 7998, RTOR 24382/26 before and after the 500 mm EQUI move.
+        let mut a = box_mesh();
+        let mut b = a.clone();
+        a.normals[0] = glam::Vec3::new(-3.851005e-17, -8.856433e-16, -1.0);
+        b.normals[0] = glam::Vec3::new(-0.0, -1.2869321e-15, -1.0);
+        let slope = glam::Vec3::new(-1e-12, 1e-8, 1.0);
+        a.normals[1] = slope;
+        b.normals[1] = slope;
+        let original = a.clone();
+        assert_ne!(baked_mesh_id(&a), baked_mesh_id(&b));
+        snap_local_normals(&mut a);
+        snap_local_normals(&mut b);
+        assert_eq!(a.normals[0].to_array().map(f32::to_bits), [0, 0, (-1.0f32).to_bits()]);
+        assert_eq!(baked_mesh_id(&a), baked_mesh_id(&b));
+        assert_eq!(a.normals[1], slope);
+        assert_eq!(a.vertices, original.vertices);
+        assert_eq!(a.indices, original.indices);
+        assert_eq!(a.aabb, original.aabb);
+        let dir = tempfile::tempdir().unwrap();
+        for mesh in [&original, &a] {
+            let id = baked_mesh_id(mesh);
+            let path = dir.path().join(format!("{id}.mesh"));
+            ensure_mesh_file(&path, mesh).unwrap();
+            verify_content_addressed_mesh(&path, &id).unwrap();
         }
     }
 

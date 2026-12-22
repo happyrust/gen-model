@@ -3,7 +3,7 @@
   "registry": [
     "INC-E02"
   ],
-  "_doc": "INC-E02（ADR-079）。启动复核结束后，将设计库 8000 的目录 7000 版本预置为 273。影子工程的下一次周期复核应在健康快照中列出 stamp_only=[8000]。检查 ModelOnly 任务成功且没有生成单元，持久化目录版本大于 273，下一次复核的 stale 和 stamp_only 均为空。",
+  "_doc": "INC-E02（ADR-079）。启动复核结束后，将设计库 8000 的目录 7000 版本预置为影子库末次保存的前一个实际会话。影子工程的下一次周期复核应在健康快照中列出 stamp_only=[8000]。检查 ModelOnly 任务成功且没有生成单元，持久化目录版本等于目录库当前会话，下一次复核的 stale 和 stamp_only 均为空。",
   "dbnum": 8000,
   "db_file": "AvevaMarineSample/ams000/ams8000_0001",
   "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
@@ -13,18 +13,17 @@
     "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
     "AIOS_WATCH_POLL_SECS": "1"
   },
-  "seed": [
-    "UPSERT dbnum_watermark:8000 SET dbnum = 8000, model_catalogue_sessions = [{ dbnum: 7000, session: 273 }];"
-  ],
   "init": {
     "to": 725,
     "expect_catalogue_stamp_only": [
       8000
     ],
-    "expect_catalogue_stamp_gt": {
-      "7000": 273
-    },
     "timeout_secs": 300
   },
-  "steps": []
+  "steps": [],
+  "catalogue_seed": {
+    "dbnum": 7000,
+    "file": "AvevaMarineSample/ams000/ams7000_0001",
+    "design": 8000
+  }
 }

@@ -192,6 +192,10 @@ pub struct Element {
     pub noun: String,
     pub name: String,
     pub fields: Map<Field>,
+    /// Optional type defaults for non-implicit descriptors in catalog-free
+    /// schemas. These are never stored fields or required ATTLIST members.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tty_defaults: Map<String>,
     pub members: Vec<String>,
     pub deleted: bool,
     pub owner: Option<String>,
@@ -239,6 +243,14 @@ pub struct Evidence {
     pub uda_names: Map<Set>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub ambiguous_udas: Map<Set>,
+    /// Name -> DICT RefNo, only for uniquely resolved ALLP expansions with
+    /// neither a current nor a historical value on this particular object.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allp_only: Map<Map<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub empty_unused: Set,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spatial_index: Map<SpatialIndex>,
     pub uda_defs: Map<String>,
     #[serde(default)]
     pub uda_schema: Map<(i32, Option<String>)>,
@@ -246,6 +258,13 @@ pub struct Evidence {
     pub unreadable_roots: Set,
     pub names: Map<String>,
     pub changes: Set,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpatialIndex {
+    pub session: u32,
+    pub keys: BTreeMap<u32, u32>,
+    pub bounds_mm: [f64; 6],
 }
 
 /// Match model/window_root_plan's exclusion of system bookkeeping. Keep
@@ -322,6 +341,15 @@ pub struct Report {
     pub geometry: Counts,
     pub attributes: Counts,
     pub storage: Counts,
+    /// Aggregate independent replay check. Never counted as a Design read.
+    #[serde(default)]
+    pub rebuild: Counts,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_applicable: Map<Set>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserved_slots: Map<Set>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub design_bounds_mm: Map<[f64; 6]>,
     pub findings: Vec<Finding>,
     pub objects: usize,
     pub verified_objects: usize,
@@ -355,9 +383,16 @@ pub fn observation_key(id: &str, category: &str, field: &str) -> String {
 
 impl Report {
     pub fn verdict(&self) -> &'static str {
-        if self.findings.iter().any(|f| !f.gap) {
+        let counts = [
+            &self.attributes,
+            &self.storage,
+            &self.geometry,
+            &self.rebuild,
+        ];
+        if self.findings.iter().any(|f| !f.gap) || counts.iter().any(|c| c.different != 0) {
             "different"
         } else if !self.findings.is_empty()
+            || counts.iter().any(|c| c.unavailable != 0)
             || self.objects == 0
             || self.verified_objects != self.objects
             || self.geometry.checked + self.attributes.checked + self.storage.checked == 0
@@ -371,6 +406,7 @@ impl Report {
         match cat {
             "geometry" => &mut self.geometry,
             "attributes" => &mut self.attributes,
+            "rebuild" => &mut self.rebuild,
             _ => &mut self.storage,
         }
     }
@@ -459,6 +495,9 @@ impl Report {
         }
         json!({"verdict":self.verdict(),"objects":self.objects,"verified_objects":self.verified_objects,
         "geometry":self.geometry,"attributes":self.attributes,"storage":self.storage,
+        "rebuild":self.rebuild,
+        "not_applicable":self.not_applicable.values().map(Set::len).sum::<usize>(),
+        "reserved_slots":self.reserved_slots.values().map(Set::len).sum::<usize>(),
         "reasons":reasons,"elapsed_ms":self.elapsed_ms,"diagnosis_status":self.diagnosis_status,
         "rules":self.rules,"evidence_sha256":self.evidence_sha256,
         "source_sha256":self.source_sha256,"att_sha256":self.att_sha256,"rvm_files":self.rvm_sha256.len(),

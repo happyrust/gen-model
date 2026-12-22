@@ -9,15 +9,19 @@
 //! 前置（每条回放用例独立 `#[test] #[ignore]`；缺任一条真跑时显式 `panic!`，不再静默通过）：
 //!   `ams000` 硬链接，被回放的 DESI 留空）；
 //! - 仓根 `DbOption.toml`（本机开发配置，模板 / 资产路径从它来）。
-//! - 仅编译与自测（CI / 无影子根）：`cargo test --test increment_replay`（真实回放用例显式记 `ignored`）；
-//! - 本机全量回放：`cargo test --test increment_replay -- --include-ignored --nocapture --test-threads=1`；
-//! - 只跑单条：`cargo test --test increment_replay <test_name> -- --include-ignored --nocapture`
+//! - 仅编译与自测（CI / 无影子根）：`forge test --test increment_replay`（真实回放用例显式记 `ignored`）；
+//! - 本机全量回放：`forge test --test increment_replay -- --include-ignored --skip remote:: --nocapture --test-threads=1`；
+//! - 只跑单条：`forge test --test increment_replay <test_name> -- --include-ignored --nocapture`
 //!   （亦兼容旧环境变量 `AIOS_REPLAY_CASE=<name>`）。
 
 mod assertions;
+mod auth;
+mod catalogue_seed;
 mod case;
 mod harness;
 mod queue;
+#[cfg(target_os = "macos")]
+mod remote;
 mod seed_cache;
 mod special;
 
@@ -1308,7 +1312,7 @@ fn should_run_replay_case(
     };
     if !declared.iter().any(|candidate| matches_file(candidate)) {
         return Err(format!(
-            "AIOS_REPLAY_CASE={only} 不对应任何已声明回放用例（也可直接用 `cargo test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
+            "AIOS_REPLAY_CASE={only} 不对应任何已声明回放用例（也可直接用 `forge test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
         ));
     }
     Ok(matches_file(file))
@@ -1347,8 +1351,8 @@ fn run_named(file: &str, continuous_updates: bool) {
         panic!(
             "无法运行回放用例 {file}：{reason}\n\
              请先设置 AIOS_REPLAY_PROJECT_ROOT（影子工程根，见 scripts/replay/New-ShadowProjectRoot.ps1），\
-             再用 `cargo test --test increment_replay -- --include-ignored --test-threads=1`\
-             （单条：`cargo test --test increment_replay <test_name> -- --include-ignored`）运行。"
+             再用 `forge test --test increment_replay -- --include-ignored --skip remote:: --test-threads=1`\
+             （单条：`forge test --test increment_replay <test_name> -- --include-ignored`）运行。"
         )
     });
     let only = std::env::var("AIOS_REPLAY_CASE").ok();
@@ -1357,13 +1361,15 @@ fn run_named(file: &str, continuous_updates: bool) {
         Ok(false) => {
             let wanted = only.as_deref().unwrap_or("");
             eprintln!(
-                "== 跳过用例 {file}：已设 AIOS_REPLAY_CASE={wanted}（推荐直接运行 `cargo test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
+                "== 跳过用例 {file}：已设 AIOS_REPLAY_CASE={wanted}（推荐直接运行 `forge test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
             );
             return;
         }
         Err(message) => panic!("{message}"),
     }
     let mut case = load_named_case(file);
+    catalogue_seed::resolve(&mut case, &env.project_root)
+        .unwrap_or_else(|e| panic!("用例 {file} 目录预置失败: {e}"));
     if case.known_red && !known_red_allowed(&case.name) {
         eprintln!(
             "== 跳过用例 {}：规格已钉、产品未修（`known_red`）。要看真红：set AIOS_REPLAY_INCLUDE_KNOWN_RED=1，\

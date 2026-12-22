@@ -738,6 +738,17 @@ fn snapped_local_vertices_keep_aabb_in_sync() {
                 .count();
 
             let mesh = local_generated_mesh(&element);
+            // The same EQUI, translated by 500 mm in Z as in the AMS move.
+            // Changing X/Y as well can change Manifold's triangle ordering.
+            let moved = element_at(translation + glam::DVec3::Z * 500.0, degrees);
+            let after = local_generated_mesh(&moved);
+            assert_eq!(baked_mesh_id(&mesh), baked_mesh_id(&after), "{degrees} {translation}");
+            for normal in &mesh.normals {
+                assert!(
+                    [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z].contains(&normal.abs()),
+                    "cube must have axis-aligned local normals, got {normal:?}"
+                );
+            }
             let aabb = mesh.aabb.expect("local baked mesh must have bounds");
             let expected = aios_mesh_tessellate::mesh_primitives::compute_aabb(&mesh.vertices)
                 .expect("vertices");

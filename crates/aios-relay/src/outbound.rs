@@ -58,27 +58,62 @@ pub fn cba_file_name(file_name: &str, sesno: Option<u32>) -> String {
     }
 }
 
-pub(crate) async fn compress_to_archives(
+// 同一会话可有多次头部修复。公开路径要一直保留上一份完整 CBA，直到新归档通过校验。
+struct PendingArchive {
+    output: PathBuf,
+    chunks: PathBuf,
+}
+
+impl Drop for PendingArchive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.output);
+        let _ = std::fs::remove_file(&self.chunks);
+    }
+}
+
+async fn compress_and_cache_archive(
     source: &Path,
     file_name: &str,
     sesno: Option<u32>,
-    archives_dir: &Path,
-    temp_dir: &Path,
-    keep_versions: usize,
-) -> anyhow::Result<(String, String)> {
+    dbnum: Option<u32>,
+    paths: &RelayPaths,
+) -> Result<PreparedArchive, PrepareArchiveError> {
     use super::cba::{CompressOptions, execute_compress};
 
-    tokio::fs::create_dir_all(archives_dir).await?;
-    tokio::fs::create_dir_all(temp_dir).await?;
+    let fingerprint_before = db_index::file_fingerprint(source)
+        .with_context(|| format!("{file_name}: 读源文件指纹失败"))?;
+    tokio::fs::create_dir_all(&paths.archives).await.context("创建归档目录")?;
+    tokio::fs::create_dir_all(&paths.temp).await.context("创建归档临时目录")?;
     let versioned_name = cba_file_name(file_name, sesno);
-    let versioned_path = archives_dir.join(&versioned_name);
-    let hash = execute_compress(CompressOptions::new(source, &versioned_path, temp_dir))
-        .await?
-        .to_string();
+    let versioned_path = paths.archives.join(&versioned_name);
+    let staging = paths.temp.join(format!("{}.cba", uuid::Uuid::new_v4()));
+    let opts = CompressOptions::new(source, &staging, &paths.temp);
+    let pending = PendingArchive { output: staging, chunks: opts.temp_file.clone() };
+    let hash = execute_compress(opts).await?.to_string();
 
+    let fingerprint_after = db_index::file_fingerprint(source).unwrap_or_default();
+    if fingerprint_after != fingerprint_before {
+        return Err(PrepareArchiveError::ConcurrentModification(format!(
+            "{file_name}: 压缩期间文件被改写（指纹 {fingerprint_before} → {fingerprint_after}）"
+        )));
+    }
+    if let Some(declared) = sesno {
+        let probe = source.to_path_buf();
+        let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe))
+            .await
+            .ok()
+            .flatten();
+        if actual != Some(declared) {
+            return Err(PrepareArchiveError::ConcurrentModification(format!(
+                "{file_name}: 判定时 sesno={declared}，压缩后读到 sesno={actual:?}"
+            )));
+        }
+    }
+    std::fs::rename(&pending.output, &versioned_path)
+        .with_context(|| format!("发布归档 {versioned_name} 失败"))?;
     let legacy_name = format!("{file_name}.cba");
     if versioned_name != legacy_name {
-        let legacy_path = archives_dir.join(&legacy_name);
+        let legacy_path = paths.archives.join(&legacy_name);
         let versioned_for_copy = versioned_path.clone();
         let result = tokio::task::spawn_blocking(move || mirror_legacy_cba(&versioned_for_copy, &legacy_path)).await;
         match result {
@@ -88,53 +123,10 @@ pub(crate) async fn compress_to_archives(
             }
             Err(error) => log::warn!("relay: 同步旧路径任务异常: {error}"),
         }
-        let dir = archives_dir.to_path_buf();
+        let dir = paths.archives.clone();
         let name = file_name.to_string();
         let keep = versioned_name.clone();
-        let _ = tokio::task::spawn_blocking(move || prune_cba_versions(&dir, &name, &keep, keep_versions)).await;
-    }
-    Ok((hash, versioned_name))
-}
-
-/// 发布与清单构建共用的原子归档原语。
-pub(crate) async fn compress_and_cache_archive(
-    source: &Path,
-    file_name: &str,
-    sesno: Option<u32>,
-    dbnum: Option<u32>,
-    verify_sesno_unchanged: bool,
-    paths: &RelayPaths,
-) -> Result<PreparedArchive, PrepareArchiveError> {
-    let fingerprint_before = db_index::file_fingerprint(source)
-        .with_context(|| format!("{file_name}: 读源文件指纹失败"))?;
-    let (hash, versioned_name) = compress_to_archives(
-        source,
-        file_name,
-        sesno,
-        &paths.archives,
-        &paths.temp,
-        CBA_VERSIONS_KEEP,
-    )
-    .await?;
-    let fingerprint_after = db_index::file_fingerprint(source).unwrap_or_default();
-    if fingerprint_after != fingerprint_before {
-        return Err(PrepareArchiveError::ConcurrentModification(format!(
-            "{file_name}: 压缩期间文件被改写（指纹 {fingerprint_before} → {fingerprint_after}）"
-        )));
-    }
-    if verify_sesno_unchanged && let Some(declared) = sesno {
-        let probe = source.to_path_buf();
-        let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe))
-            .await
-            .ok()
-            .flatten();
-        if let Some(actual) = actual
-            && actual != declared
-        {
-            return Err(PrepareArchiveError::ConcurrentModification(format!(
-                "{file_name}: 判定时 sesno={declared}，压缩后文件已是 sesno={actual}"
-            )));
-        }
+        let _ = tokio::task::spawn_blocking(move || prune_cba_versions(&dir, &name, &keep, CBA_VERSIONS_KEEP)).await;
     }
     if let (Some(sesno), Some(dbnum)) = (sesno, dbnum) {
         let sqlite_path = paths.sqlite.clone();
@@ -253,7 +245,6 @@ impl MqttFilePublisher {
                 file_name,
                 file.sesno,
                 file.dbnum,
-                true,
                 &self.paths,
             )
             .await
@@ -475,45 +466,37 @@ pub(crate) async fn build_manifest(
             log::debug!("relay-manifest 跳过 {}: 还没有水位（轮询尚未基线）", record.file_name);
             continue;
         };
-        if db_index::file_fingerprint(&path).is_err() {
+        let Ok(fingerprint) = db_index::file_fingerprint(&path) else {
             continue;
-        }
-        let cached = source_caches.get(&record.dbnum);
-        let (hash, cba_name) = match cached {
-            Some(c) if c.sesno == confirmed && paths.archives.join(&c.cba_name).exists() => {
-                (c.hash.clone(), c.cba_name.clone())
+        };
+        let cached = source_caches.get(&record.dbnum).filter(|c| {
+            c.sesno == confirmed
+                && c.cba_name == cba_file_name(&record.file_name, Some(confirmed))
+                && paths.archives.join(&c.cba_name).is_file()
+        });
+        let archive = if cached.is_some_and(|c| c.fingerprint == fingerprint) {
+            cached
+        } else {
+            // 源文件可能正在进入下一会话。去抖期间只允许沿用已确认的旧归档，
+            // 同会话头部变化则必须重新压缩，让对端能按清单哈希修复外库。
+            let probe = path.clone();
+            let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe)).await?;
+            match actual {
+                Some(n) if n == confirmed => None,
+                Some(n) if n > confirmed && cached.is_some() => cached,
+                _ => continue,
             }
-            _ => {
-                let probe = path.clone();
-                let actual = tokio::task::spawn_blocking(move || verify::latest_sesno_of(&probe))
-                    .await
-                    .ok()
-                    .flatten();
-                if actual != Some(confirmed) {
-                    log::debug!(
-                        "relay-manifest 跳过 {}: 文件当前 sesno={:?} ≠ 水位 {confirmed}，且没有水位那一版的 CBA，等广播后再登记",
-                        record.file_name,
-                        actual
-                    );
+        };
+        let (hash, cba_name) = if let Some(c) = archive {
+            (c.hash.clone(), c.cba_name.clone())
+        } else {
+            match compress_and_cache_archive(&path, &record.file_name, Some(confirmed), Some(record.dbnum), paths).await {
+                Ok(prepared) => (prepared.hash, prepared.versioned_name),
+                Err(PrepareArchiveError::ConcurrentModification(reason)) => {
+                    log::warn!("relay-manifest {reason}，本轮不登记这个库");
                     continue;
                 }
-                match compress_and_cache_archive(
-                    &path,
-                    &record.file_name,
-                    Some(confirmed),
-                    Some(record.dbnum),
-                    false,
-                    paths,
-                )
-                .await
-                {
-                    Ok(prepared) => (prepared.hash, prepared.versioned_name),
-                    Err(PrepareArchiveError::ConcurrentModification(reason)) => {
-                        log::warn!("relay-manifest {reason}，本轮不登记这个库");
-                        continue;
-                    }
-                    Err(PrepareArchiveError::Other(err)) => return Err(err),
-                }
+                Err(PrepareArchiveError::Other(err)) => return Err(err),
             }
         };
         let (project, rel_path) = relative_to_roots(&path, roots);
@@ -1258,5 +1241,57 @@ mod tests {
             vec!["scb6000_0001.cba", "scb6000_0001.s6.cba", "scb6000_0001.s7.cba"],
             "backup_keep = 0 不应抹掉 CBA_VERSIONS_KEEP = 2 留下的最近两版归档"
         );
+    }
+
+    #[tokio::test]
+    async fn manifest_refreshes_same_session_bytes_without_advancing_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        let root = dir.path().join("SCB");
+        let db_dir = root.join("scb000");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let name = "scb6000_0001";
+        let db = db_dir.join(name);
+        write_synthetic_e3d_db(&db, 6000, 7);
+        let store = RelayStore::new(&paths.sqlite);
+        store.ensure_schema_blocking().unwrap();
+        let roots = vec![("SCB".to_owned(), root)];
+        assert_eq!(db_index::prescan_roots(&store, &ProbeCacheHandle::default(), &roots, false).db_files, 1);
+        store.set_watermark(6000, name, 7, None).unwrap();
+        let mut config = RelayConfig::for_test("scb-main", "site-a");
+        config.location_dbs = vec![6000];
+
+        let before = build_manifest(&config, &paths, &roots, Utc::now()).await.unwrap();
+        assert_eq!(before.owned[0].hash, verify::blake2b512_file_hex(&db).unwrap());
+        // Design 登录会改写文件头，即使没有 SAVEWORK，文件长度和会话号也都不变。
+        let mut bytes = std::fs::read(&db).unwrap();
+        bytes[383] ^= 1;
+        std::fs::write(&db, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&db).unwrap();
+        file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        drop(file);
+        assert_eq!(verify::latest_sesno_of(&db), Some(7));
+        let after = build_manifest(&config, &paths, &roots, Utc::now()).await.unwrap();
+        assert_eq!(after.owned[0].sesno, 7);
+        assert_eq!(after.owned[0].hash, verify::blake2b512_file_hex(&db).unwrap());
+        assert_ne!(before.owned[0].hash, after.owned[0].hash);
+        assert_eq!(store.load_watermarks().unwrap()[&6000].sesno, 7);
+
+        // 新会话尚未越过去抖门槛时，旧版本仍然可以下载。失败的重压不能覆盖它。
+        let published = paths.archives.join(cba_file_name(name, Some(7)));
+        let old = std::fs::read(&published).unwrap();
+        write_synthetic_e3d_db(&db, 6000, 8);
+        let pending = build_manifest(&config, &paths, &roots, Utc::now()).await.unwrap();
+        assert_eq!(pending.owned[0].hash, after.owned[0].hash);
+        assert_eq!(pending.owned[0].sesno, 7);
+        let err = compress_and_cache_archive(&db, name, Some(7), Some(6000), &paths).await;
+        assert!(matches!(err, Err(PrepareArchiveError::ConcurrentModification(_))));
+        assert_eq!(std::fs::read(&published).unwrap(), old);
+        assert_eq!(store.load_all_source_caches().unwrap()[&6000].hash, after.owned[0].hash);
+        assert_eq!(std::fs::read_dir(&paths.temp).unwrap().count(), 0);
+        std::fs::remove_file(published).unwrap();
+        let skipped = build_manifest(&config, &paths, &roots, Utc::now()).await.unwrap();
+        assert!(skipped.owned.is_empty());
     }
 }

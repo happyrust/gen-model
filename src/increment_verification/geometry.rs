@@ -408,6 +408,14 @@ fn compare_root(
             report.gap(&id, cat, "identity", "同一 RefNo 对应多个几何组");
             continue;
         }
+        // Only bind a Design volume after the RVM / ATT identity and owner checks.
+        if ev.spatial_index.contains_key(&id)
+            && let Some(bounds) = m.aabb_world_mm
+        {
+            report
+                .design_bounds_mm
+                .insert(id.clone(), bounds.map(f64::from));
+        }
         let instances: Vec<_> = rows
             .iter()
             .copied()
