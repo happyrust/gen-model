@@ -1,6 +1,7 @@
 //! 数据批次收尾。兜底只能关闭写入标记，不能代替完整提交清理跨库交接。
 use super::{ManualUpdateStatus, status_after_link_lost_task_end};
 use crate::sul_db_link::is_link_lost;
+use aios_increment::model_completion::{ModelProgress, ModelPendingReason};
 use aios_increment::task_end::{TaskEnd, TaskEndReceipt};
 
 /// ADR-073 D3：以再次开工时的持久标记为准，提交报错不等于事务一定未落库。
@@ -9,6 +10,7 @@ pub(super) const RECOVERY_NOTE: &str = "下次开工若写入标记仍为 writin
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TaskCompletion {
     ModelStamped,
+    WatermarkBlocked,
     Committed,
     MarkerOnly,
     LinkLost,
@@ -17,11 +19,11 @@ pub(super) enum TaskCompletion {
 
 impl TaskCompletion {
     pub(super) fn committed(self) -> bool {
-        matches!(self, Self::Committed | Self::ModelStamped)
+        matches!(self, Self::Committed | Self::ModelStamped | Self::WatermarkBlocked)
     }
 
     pub(super) fn can_clear_handoff(self) -> bool {
-        self.committed()
+        matches!(self, Self::Committed | Self::ModelStamped)
     }
 
     pub(super) fn can_read_verdict(self) -> bool {
@@ -32,6 +34,7 @@ impl TaskCompletion {
 /// 主提交普通失败时只尝试一次不带水位的兜底。断链后本任务不再发起数据库操作。
 pub(super) async fn finish<Fut>(
     end: TaskEnd,
+    progress: &mut ModelProgress,
     status: &mut ManualUpdateStatus,
     warnings: &mut Vec<String>,
     mut commit: impl FnMut(TaskEnd, &'static str) -> Fut,
@@ -46,29 +49,45 @@ where
         model_base_sesno,
         ..
     } = end;
-    match commit(end, "收尾那一笔").await {
+    let committed = commit(end, "收尾那一笔").await;
+    if committed.is_err() && progress.model_scope.is_some() {
+        progress.model_pending_reason = Some(ModelPendingReason::CommitUnconfirmed);
+        progress.model_watermark_advanced = None;
+    }
+    match committed {
         Ok(receipt) => {
+            if progress.model_scope.is_some() {
+                progress.model_watermark_advanced = Some(receipt.model_watermark_advanced);
+            }
             if receipt.blocked_by_data {
-                *status = ManualUpdateStatus::Partial;
+                progress.model_pending_reason = Some(ModelPendingReason::BlockedByData);
                 warnings.push(format!(
                     "模型水位被数据水位闸挡下（applied_sesno < {target_sesno}），这一版 model_sesno 未盖 dbnum={dbnum}"
                 ));
             }
             // ADR-092 D3：模型左端越过库上模型水位时拒绝盖模型水位。
             if receipt.model_watermark_discontinuous {
-                *status = ManualUpdateStatus::Partial;
+                progress.model_pending_reason = Some(ModelPendingReason::WatermarkDiscontinuous);
                 warnings.push(format!(
                     "model_watermark_discontinuous：任务模型左端 {model_base_sesno:?} \
                          越过库上 model_sesno={:?}，模型水位与落款未盖 dbnum={}",
                     receipt.model_sesno, dbnum
                 ));
             }
-            if requested_stamp && !receipt.blocked_by_data && !receipt.model_watermark_discontinuous {
+            if receipt.blocked_by_data || receipt.model_watermark_discontinuous {
+                if !progress.explicit_delivery_without_stamp() {
+                    *status = status_after_link_lost_task_end(*status);
+                }
+                return TaskCompletion::WatermarkBlocked;
+            }
+            if requested_stamp {
                 if receipt.model_sesno.is_some_and(|sesno| sesno >= target_sesno) {
                     return TaskCompletion::ModelStamped;
                 }
                 *status = ManualUpdateStatus::Partial;
+                progress.model_pending_reason = Some(ModelPendingReason::CommitUnconfirmed);
                 warnings.push(format!("模型水位未确认到目标会话 {target_sesno}，dbnum={dbnum}"));
+                return TaskCompletion::WatermarkBlocked;
             }
             return TaskCompletion::Committed;
         }
@@ -138,7 +157,7 @@ mod tests {
             let mut calls = 0;
             let mut status = ManualUpdateStatus::Success;
             let mut warnings = Vec::new();
-            let outcome = finish(end(), &mut status, &mut warnings, |task, _| {
+            let outcome = finish(end(), &mut Default::default(), &mut status, &mut warnings, |task, _| {
                 calls += 1;
                 async move {
                     assert!(task.model.is_some());
@@ -150,8 +169,8 @@ mod tests {
             })
             .await;
             assert_eq!(calls, 1);
-            assert_eq!(outcome, TaskCompletion::Committed);
-            assert!(outcome.can_clear_handoff() && outcome.can_read_verdict());
+            assert!(outcome.committed() && outcome.can_read_verdict());
+            assert_eq!(outcome.can_clear_handoff(), !discontinuous);
             assert_eq!(
                 status,
                 if discontinuous {
@@ -182,7 +201,7 @@ mod tests {
             task.model.as_mut().unwrap().all_roots_ok = true;
             let mut status = ManualUpdateStatus::Success;
             let mut warnings = Vec::new();
-            let outcome = finish(task, &mut status, &mut warnings, |_, _| async move {
+            let outcome = finish(task, &mut Default::default(), &mut status, &mut warnings, |_, _| async move {
                 Ok(TaskEndReceipt { model_sesno: observed, ..Default::default() })
             }).await;
             if observed.is_some_and(|value| value >= 9) {
@@ -191,7 +210,8 @@ mod tests {
                 assert_eq!(status, ManualUpdateStatus::Success);
                 assert!(warnings.is_empty());
             } else {
-                assert_eq!(outcome, TaskCompletion::Committed);
+                assert_eq!(outcome, TaskCompletion::WatermarkBlocked);
+                assert!(!outcome.can_clear_handoff());
                 assert_eq!(status, ManualUpdateStatus::Partial);
                 assert_eq!(warnings.len(), 1);
             }
@@ -203,7 +223,7 @@ mod tests {
         let mut calls = 0;
         let mut status = ManualUpdateStatus::Failed;
         let mut warnings = Vec::new();
-        let outcome = finish(end(), &mut status, &mut warnings, |_, _| {
+        let outcome = finish(end(), &mut Default::default(), &mut status, &mut warnings, |_, _| {
             calls += 1;
             std::future::ready(Err(lost()))
         })
@@ -225,7 +245,7 @@ mod tests {
             let mut calls = 0;
             let mut status = ManualUpdateStatus::Success;
             let mut warnings = Vec::new();
-            let actual = finish(end(), &mut status, &mut warnings, |task, _| {
+            let actual = finish(end(), &mut Default::default(), &mut status, &mut warnings, |task, _| {
                 calls += 1;
                 let attempt = calls;
                 async move {

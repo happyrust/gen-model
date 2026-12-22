@@ -88,12 +88,14 @@ mod tests {
             data: None,
             target_time: None,
             model: Some(TaskModelOutcome {
+                whole_library: true,
+                catalogue_observations: Default::default(),
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
                 room_generation: RoomGenerationStamp::Untouched,
             }),
-            model_base_sesno: None,
+            model_base_sesno: Some(0),
         };
         let sql = render_task_end_tail(&end);
         let fingerprint = crate::model::generator_identity::generator_fingerprint();
@@ -101,5 +103,48 @@ mod tests {
             sql.contains(&format!("model_generator = '{fingerprint}'")),
             "{sql}"
         );
+    }
+}
+
+#[cfg(test)]
+mod catalogue_regression {
+    #[tokio::test]
+    async fn new_dependency_is_a_cascade_candidate_without_a_prior_stamp() {
+        use super::*;
+        use crate::model::coverage::{libraries_behind_catalogue, library_catalogue_stamps_on};
+        use std::collections::BTreeMap;
+        let db = crate::runtime_exec::table_parity::fresh_mem_db("coverage", "observations")
+            .await
+            .unwrap();
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=10, model_sesno=9;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let mut job = TaskEnd {
+            dbnum: 8000,
+            target_sesno: 10,
+            target_time: None,
+            data: None,
+            model_base_sesno: Some(9),
+            model: Some(TaskModelOutcome {
+                all_roots_ok: true,
+                catalogue_observations: BTreeMap::from([(7000, 12)]),
+                ..Default::default()
+            }),
+        };
+        crate::runtime_exec::task_end::commit_task_end_on(&db, &job)
+            .await
+            .unwrap();
+        let observed = library_catalogue_stamps_on(&db).await.unwrap();
+        assert!(libraries_behind_catalogue(&observed, 7000, 13).contains(&8000));
+        let model = job.model.as_mut().unwrap();
+        model.catalogue_sessions = Some(BTreeMap::from([(7000, 13)]));
+        model.catalogue_observations.clear();
+        crate::runtime_exec::task_end::commit_task_end_on(&db, &job)
+            .await
+            .unwrap();
+        let updated = library_catalogue_stamps_on(&db).await.unwrap();
+        assert!(libraries_behind_catalogue(&updated, 7000, 13).is_empty());
     }
 }

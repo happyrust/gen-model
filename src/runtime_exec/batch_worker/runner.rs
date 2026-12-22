@@ -69,6 +69,8 @@ pub(crate) struct ModelExecution {
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DataBatchTaskResult {
+    #[serde(flatten)]
+    pub model_progress: aios_increment::model_completion::ModelProgress,
     pub project: String,
     pub status: ManualUpdateStatus,
     pub batch: Option<DataBatchResult>,
@@ -107,7 +109,7 @@ pub struct DataBatchTaskResult {
     pub room_calculator:
         Option<std::sync::Arc<crate::room::model::MemoryRoomCalculator>>,
     /// 本任务消费了持久化跨库交接表（`cross_db_handoff:{dbnum}`）的这一代；任务落盘并收尾成功后按
-    /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
+    /// `generation = consumed` 条件清空载荷并保留代号，避免并发新交接被误删。不进回执。
     #[serde(skip)]
     pub consumed_handoff_generation: Option<u64>,
 }
@@ -147,7 +149,8 @@ pub(super) fn model_request_receipt(
     } else {
         let skipped = result.model_phase == ModelPhase::Skipped;
         let complete = !skipped
-            && result.model_execution.stamped
+            && (result.model_execution.stamped
+                || result.model_progress.explicit_delivery_without_stamp())
             && result.matches_plan()
             && successful == planned;
         let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
@@ -597,6 +600,7 @@ pub(crate) async fn run_one_batch(
             batch: None,
             units: Vec::new(),
             warnings: vec![reason],
+            model_progress: Default::default(),
             model_verdict: None,
             model_caught_up_at: None,
             remainder_task_id: None,
@@ -631,6 +635,7 @@ pub(crate) async fn run_one_batch(
                                     warnings: vec![format!(
                                         "序列化文件轮次冻结源失败: {error:#}"
                                     )],
+                                    model_progress: Default::default(),
                                     model_verdict: None,
                                     model_caught_up_at: None,
                                     remainder_task_id: None,
@@ -779,6 +784,7 @@ pub(crate) async fn run_one_batch(
                         batch: None,
                         units: Vec::new(),
                         warnings: std::mem::take(&mut warnings),
+                        model_progress: Default::default(),
                         model_verdict: None,
                         model_caught_up_at: None,
                         remainder_task_id: None,
@@ -814,7 +820,13 @@ pub(crate) async fn run_one_batch(
     let applied_batch = result.batch.as_ref().filter(|batch| batch.status == BatchStatus::Applied);
     let mut failure_streak = None;
     let retriable = retriable_root_failures(&result.units);
-    let booking = if state == TaskState::Yielded {
+    let waiting = job.intent == BatchIntent::ModelOnly && result.model_progress.waiting_for_input();
+    if result.model_progress.model_pending_reason
+        == Some(aios_increment::model_completion::ModelPendingReason::TypeRestricted)
+    {
+        crate::model_domain::model_type_scope::remember_deferred(job.dbnum, observed_end_sesno);
+    }
+    let booking = if state == TaskState::Yielded || waiting {
         DataFailureBooking::Untouched
     } else {
         data_failure_booking(job.intent, state, batch_status, retriable)
@@ -824,7 +836,7 @@ pub(crate) async fn run_one_batch(
     let last_failure =
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
-    let whole_library_run = (state != TaskState::Yielded && booking == DataFailureBooking::Untouched
+    let whole_library_run = (!waiting && state != TaskState::Yielded && booking == DataFailureBooking::Untouched
         && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
@@ -858,7 +870,7 @@ pub(crate) async fn run_one_batch(
                 .record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
             failure_streak = Some(streak);
         }
-        DataFailureBooking::Untouched if state == TaskState::Yielded => {}
+        DataFailureBooking::Untouched if waiting || state == TaskState::Yielded => {}
         DataFailureBooking::Untouched => {
             // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由
             let unfinished = result
@@ -955,7 +967,7 @@ pub(crate) async fn run_one_batch(
             (result_json.as_object_mut(),serde_json::to_value(req)) {
             fields.extend(receipt);
         }
-        if result.remainder_task_id.is_none() && !geometry_completed && !result.keep_marker {
+        if result.remainder_task_id.is_none() && !geometry_completed && !result.keep_marker && !waiting {
             crate::runtime_exec::model_rebuild::retry_after_failure(job.dbnum,req).await;
         }
     }

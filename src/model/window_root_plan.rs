@@ -3471,7 +3471,7 @@ fn collect_fallback_stale_delete_targets(
     projected_roots: &[RefNo],
     chasing_roots: &[RefnoEnum],
     durable_inst_rows: &[(RefnoEnum, Vec<i64>)],
-    durable_tubi_roots: &[RefnoEnum],
+    durable_standalone_roots: &[RefnoEnum],
 ) -> Vec<RefnoEnum> {
     let target_root_set: BTreeSet<RefnoEnum> = target_roots.iter().map(|root| root.root).collect();
     let target_packed: BTreeSet<i64> = target_roots
@@ -3479,26 +3479,19 @@ fn collect_fallback_stale_delete_targets(
         .map(|root| crate::model::memory_store::packed_refno(refno_to_e3d(root.root)))
         .collect();
     let mut stale = BTreeSet::new();
-    for root in projected_roots {
-        let refno = refno_from_e3d(*root);
-        if !target_root_set.contains(&refno) {
+    // 冷启动与热投影使用同一删除条件。重新挂到别的根下的成员不能作为旧根清理。
+    for refno in projected_roots
+        .iter()
+        .copied()
+        .map(refno_from_e3d)
+        .chain(chasing_roots.iter().copied())
+        .chain(durable_standalone_roots.iter().copied())
+    {
+        let e3d = refno_to_e3d(refno);
+        if !target_root_set.contains(&refno) && !target_owners.contains_key(&(e3d.word0, e3d.word1))
+        {
             stale.insert(refno);
         }
-    }
-    for refno in chasing_roots {
-        if !target_root_set.contains(refno) {
-            stale.insert(*refno);
-        }
-    }
-    for refno in durable_tubi_roots {
-        if target_root_set.contains(refno) {
-            continue;
-        }
-        let e3d = refno_to_e3d(*refno);
-        if target_owners.contains_key(&(e3d.word0, e3d.word1)) {
-            continue;
-        }
-        stale.insert(*refno);
     }
     for (refno, anc) in durable_inst_rows {
         if target_root_set.contains(refno) {
@@ -3542,8 +3535,13 @@ async fn load_durable_model_entries_paged_on(
 
     anyhow::ensure!(page_size > 0, "durable model page size must be positive");
     let mut inst_rows = Vec::new();
-    let mut tubi_roots = Vec::new();
-    for (table, columns) in [("inst_relate", ", anc"), ("tubi_relate", "")] {
+    let mut standalone_roots = Vec::new();
+    for (table, reference, columns) in [
+        ("inst_relate", "in", ", anc"),
+        ("tubi_relate", "in", ""),
+        ("model_line", "root", ""),
+        ("pe_ptset", "root", ""),
+    ] {
         let mut cursor: Option<Thing> = None;
         loop {
             // 首页只允许 dbnum 单列等值索引，缺索引时按主键扫描。若走 (dbnum, 类型)
@@ -3554,8 +3552,8 @@ async fn load_durable_model_entries_paged_on(
             };
             let mut response = db
                 .query(format!(
-                    "SELECT id, record::id(in) AS refno{columns} FROM {from} \
-                     WHERE dbnum = {dbnum} AND in != NONE LIMIT {page_size};"
+                    "SELECT id, record::id({reference}) AS refno{columns} FROM {from} \
+                     WHERE dbnum = {dbnum} AND {reference} != NONE LIMIT {page_size};"
                 ))
                 .await
                 .with_context(|| format!("load durable model entries for dbnum {dbnum} ({table})"))?
@@ -3578,10 +3576,13 @@ async fn load_durable_model_entries_paged_on(
                 else {
                     continue;
                 };
+                if aios_e3d_record::refno_route::refno_dbnum(root.refno()) != Some(dbnum) {
+                    continue;
+                }
                 if table == "inst_relate" {
                     inst_rows.push((root, row.anc.unwrap_or_default()));
                 } else {
-                    tubi_roots.push(root);
+                    standalone_roots.push(root);
                 }
             }
             if !full {
@@ -3589,7 +3590,7 @@ async fn load_durable_model_entries_paged_on(
             }
         }
     }
-    Ok((inst_rows, tubi_roots))
+    Ok((inst_rows, standalone_roots))
 }
 
 /// `RootScope::All` 的覆盖面分母（issue #56，2026-10-19）：文件侧 `DbSet@T` 枚举
@@ -3727,10 +3728,10 @@ pub async fn reconcile_startup_window(
             crate::model::memory_store::ModelMemoryStore::global()
                 .roots(crate::model::memory_store::ProjectionScope::Current)
                 .into_iter()
-                .filter(|root| root.dbno() == dbnum)
+                .filter(|root| aios_e3d_record::refno_route::refno_dbnum_of(*root) == Some(dbnum))
                 .collect();
         let chasing_roots: Vec<RefnoEnum> = chasing.iter().map(|(refno, _)| *refno).collect();
-        let (durable_inst_rows, durable_tubi_roots) =
+        let (durable_inst_rows, durable_standalone_roots) =
             if crate::options::data_face().is_read_through() {
                 (Vec::new(), Vec::new())
             } else {
@@ -3742,7 +3743,7 @@ pub async fn reconcile_startup_window(
             &projected_roots,
             &chasing_roots,
             &durable_inst_rows,
-            &durable_tubi_roots,
+            &durable_standalone_roots,
         );
         let mut items: Vec<ModelWorkItem> = target_roots
             .into_iter()
@@ -3834,3 +3835,49 @@ pub(crate) fn normalize_recovery_items(items: &mut Vec<ModelWorkItem>) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn cold_line_and_point_only_roots_match_warm_deletion() {
+    use crate::runtime_exec::table_parity::{fresh_mem_db, init_schema_on};
+    let db = fresh_mem_db("inc_review", "line").await.unwrap();
+    init_schema_on(&db).await.unwrap();
+    let old = RefNo::new(24384, 23);
+    db.query("CREATE model_line:old SET root=pe:⟨24384_23⟩,root_pdms='24384/23',dbnum=8000,sesno=41,kind='line', line_id='old',entry_count=1,segment_count=1,world_bounds=[[0,0,0],[1,1,1]],anc=[]; CREATE pe_ptset:p SET root=pe:⟨24384_24⟩,dbnum=8000; CREATE pe_ptset:foreign SET root=pe:⟨24385_25⟩,dbnum=8001;").await.unwrap().check().unwrap();
+    let (inst, tubi) = load_durable_model_entries_on(&db, 8000).await.unwrap();
+    let cold =
+        collect_fallback_stale_delete_targets(&[], &Default::default(), &[], &[], &inst, &tubi);
+    let warm =
+        collect_fallback_stale_delete_targets(&[], &Default::default(), &[old], &[], &inst, &tubi);
+    let owners = BTreeMap::from([((old.word0, old.word1), RefNo::new(old.word0, 77))]);
+    let moved = collect_fallback_stale_delete_targets(
+        &[],
+        &owners,
+        &[old],
+        &[refno_from_e3d(old)],
+        &inst,
+        &tubi,
+    );
+    assert!(
+        !moved.contains(&refno_from_e3d(old)),
+        "重挂成员受保护，冷热和失败账本一致"
+    );
+    let lines = crate::model::line_rows::durable_scope_line_count(&db, old)
+        .await
+        .unwrap();
+
+    assert_eq!(cold, warm);
+    assert_eq!(cold.len(), 2);
+    assert_eq!(lines, 1);
+    for _ in 0..2 {
+        for root in &cold {
+            let root = refno_to_e3d(*root);
+            let sql = crate::model::db_adapter::render_spooled_scope_deletion(root, &[root], &[]);
+            db.query(sql).await.unwrap().check().unwrap();
+        }
+        let (_, left) = load_durable_model_entries_on(&db, 8000).await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        let (_, foreign) = load_durable_model_entries_on(&db, 8001).await.unwrap();
+        assert_eq!(foreign.len(), 1);
+    }
+}

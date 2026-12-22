@@ -782,7 +782,7 @@ fn synthetic_orientation_source_production_executor_republishes_then_replays() {
     );
 }
 
-/// 武装的持久镜像装回这一根，再走刚体前移。回读失败、回执对不上基线、以及没武装（mem）
+/// 只有持有原始生成目标的镜像才能证明目录未变化。
 #[test]
 fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     use crate::model::durable_root_hydrate::{self, HydratedBatch};
@@ -856,7 +856,24 @@ fn a_cold_durable_image_takes_transform_and_bad_images_fall_back() {
     assert!(reason.contains("sesno 99"), "{reason}");
     assert!(store.receipt(ProjectionScope::Current, root_e3d).is_none());
 
-    let image = durable_root_hydrate::image_from_records(initial, fresh().commit_epoch(root_e3d.dbno())).unwrap();
+    let epoch = fresh().commit_epoch(root_e3d.dbno());
+    let unknown = durable_root_hydrate::image_from_records(initial.clone(), epoch).unwrap();
+    assert!(unknown.receipt.model_target.is_none());
+    let store = fresh();
+    let mut unproven = HydratedBatch::armed(HashMap::from([(root_e3d, Ok(unknown))]));
+    let refused = run(&store, &mut unproven);
+    assert!(refused.completed.is_empty() && refused.replayed.is_empty());
+    assert_eq!(refused.fallbacks.len(), 1);
+    assert_eq!(refused.fallbacks[0].0, root.to_pdms_str());
+    assert!(refused.fallbacks[0].1.contains("no model target"));
+    assert!(
+        store
+            .receipt(ProjectionScope::Current, root_e3d)
+            .is_none_or(|receipt| receipt.source_sesno == BASE && receipt.model_target.is_none())
+    );
+
+    let mut image = durable_root_hydrate::image_from_records(initial, epoch).unwrap();
+    image.receipt.model_target = Some(service.model_target(SOURCE_DB, BASE, &service.dependency_sessions).unwrap());
     assert_eq!(image.receipt.published_via, durable_root_hydrate::HYDRATED_VIA);
     let store = fresh();
     let mut good_hydrate = HydratedBatch::armed(HashMap::from([(root_e3d, Ok(image))]));

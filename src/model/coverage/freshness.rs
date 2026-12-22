@@ -65,31 +65,50 @@ pub(crate) struct LibraryCredential {
 
 /// 一根的凭证判据（纯函数，ADR-079）：**库级承诺 ∨ 根级按需生成**，且这根在本进程里没有失败悬着。
 ///   生成的根走这一半（它照的目录版本由投影回执那一半核，`on_demand_model::memory_root_current`）；
+#[cfg(test)]
 pub(crate) fn root_credential_covers(
     library: Option<&LibraryCredential>,
     ledger_entry: Option<&crate::model_domain::model_root_ledger::RootEntry>,
     required_sesno: i32,
     catalogue_latest: impl Fn(u32) -> Option<u32>,
 ) -> bool {
+    credential_state(library, ledger_entry, required_sesno, catalogue_latest)
+        == CredentialState::Current
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CredentialState {
+    Current,
+    Missing,
+    StaleCatalogue,
+    Failed,
+}
+
+fn credential_state(
+    library: Option<&LibraryCredential>,
+    ledger_entry: Option<&crate::model_domain::model_root_ledger::RootEntry>,
+    required_sesno: i32,
+    catalogue_latest: impl Fn(u32) -> Option<u32>,
+) -> CredentialState {
     if ledger_entry.is_some_and(|entry| !entry.is_settled()) {
-        return false;
+        return CredentialState::Failed;
     }
-    let library_covers = library.is_some_and(|library| {
-        library.model_sesno > 0
-            && library.model_sesno >= required_sesno
-            && catalogue_stamps_current(&library.catalogue, &catalogue_latest)
-    });
-    let root_covers = ledger_entry.is_some_and(|entry| {
-        crate::model::source::credential_covers(
-            Some(entry.source_end_sesno),
-            required_sesno,
-        )
-    });
-    library_covers || root_covers
+    if library.is_some_and(|lib| !catalogue_stamps_current(&lib.catalogue, catalogue_latest)) {
+        return CredentialState::StaleCatalogue;
+    }
+    if library.is_some_and(|lib| lib.model_sesno > 0 && lib.model_sesno >= required_sesno)
+        || ledger_entry.is_some_and(|entry| {
+            crate::model::source::credential_covers(Some(entry.source_end_sesno), required_sesno)
+        })
+    {
+        CredentialState::Current
+    } else {
+        CredentialState::Missing
+    }
 }
 
 /// Batch form used by subtree display: resolve file versions off-thread once,
-/// 命中 = [`root_credential_covers`]。目录文件最新会话按 dbnum 只读一次（`latest_source_version`
+/// 先核对设计库实际选择的目录文件。相同目录号如选中了不同路径，分别取最新会话。
 pub async fn generation_roots_cache_current(
     root_refnos: &[String],
 ) -> anyhow::Result<HashSet<String>> {
@@ -120,22 +139,39 @@ pub async fn generation_roots_cache_current(
         libraries.insert(dbnum, library_credential_on(&SUL_DB, dbnum).await?);
     }
     // 目录文件最新会话：这批库的落款提到的每个目录库问一次。读不到的留 `None`（未知）。
-    let catalogue_dbnums: BTreeSet<u32> = libraries
-        .values()
-        .flatten()
-        .flat_map(|library| library.catalogue.iter().filter_map(|stamp| stamp.dbnum))
-        .collect();
-    let catalogue_latest: BTreeMap<u32, Option<u32>> = if catalogue_dbnums.is_empty() {
+    let pairs = libraries
+        .iter()
+        .filter_map(|(&design, lib)| Some((design, lib.as_ref()?)))
+        .flat_map(|(design, lib)| {
+            lib.catalogue
+                .iter()
+                .filter_map(move |stamp| Some((design, stamp.dbnum?)))
+        })
+        .collect::<BTreeSet<_>>();
+    let catalogue_latest = if pairs.is_empty() {
         BTreeMap::new()
     } else {
         tokio::task::spawn_blocking(move || {
-            catalogue_dbnums
+            let Ok(choice) = crate::model::service::CatalogueFileChoice::current() else {
+                return BTreeMap::new();
+            };
+            let mut cache = BTreeMap::new();
+            pairs
                 .into_iter()
-                .map(|dbnum| {
-                    let latest = crate::model::source::latest_source_version(dbnum)
-                        .ok()
-                        .map(|version| version.sesno);
-                    (dbnum, latest)
+                .map(|(design, cata)| {
+                    let latest = choice
+                        .for_library(design, cata)
+                        .or_else(|| choice.declared(cata))
+                        .and_then(|path| {
+                            *cache.entry((cata, path.clone())).or_insert_with(|| {
+                                crate::model::source::latest_source_version_of_file(
+                                    cata, "CATA", &path,
+                                )
+                                .ok()
+                                .map(|v| v.sesno)
+                            })
+                        });
+                    ((design, cata), latest)
                 })
                 .collect()
         })
@@ -147,7 +183,7 @@ pub async fn generation_roots_cache_current(
     Ok(judge_generation_roots_cache_current_with(
         versions,
         &libraries,
-        |dbnum| catalogue_latest.get(&dbnum).copied().flatten(),
+        |design, dbnum| catalogue_latest.get(&(design, dbnum)).copied().flatten(),
         |dbnum, root| crate::model_domain::model_root_ledger::entry(dbnum, root),
         durable_fallback_allowed,
         |roots| async move { durable_roots_model_sesnos(&roots).await },
@@ -165,7 +201,7 @@ pub(super) async fn judge_generation_roots_cache_current_with<L, E, F, Fut>(
     fetch_durable: F,
 ) -> HashSet<String>
 where
-    L: Fn(u32) -> Option<u32>,
+    L: Fn(u32, u32) -> Option<u32>,
     E: FnMut(u32, RefnoEnum) -> Option<crate::model_domain::model_root_ledger::RootEntry>,
     F: FnOnce(Vec<RefnoEnum>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<HashMap<RefnoEnum, i64>>>,
@@ -175,17 +211,21 @@ where
     for (root_refno, dbnum, required_sesno) in versions {
         let parsed_root = crate::model_domain::model_root_ledger::parse_root(&root_refno);
         let entry = parsed_root.and_then(|root| ledger_entry(dbnum, root));
-        if root_credential_covers(
+        match credential_state(
             libraries.get(&dbnum).and_then(Option::as_ref),
             entry.as_ref(),
             required_sesno,
-            &catalogue_latest,
+            |cata| catalogue_latest(dbnum, cata),
         ) {
-            current.insert(root_refno);
-        } else if entry.as_ref().is_none_or(|e| e.is_settled())
-            && let Some(root) = parsed_root
-        {
-            uncovered.push((root_refno, root, required_sesno));
+            CredentialState::Current => {
+                current.insert(root_refno);
+            }
+            CredentialState::Missing => {
+                if let Some(root) = parsed_root {
+                    uncovered.push((root_refno, root, required_sesno));
+                }
+            }
+            CredentialState::StaleCatalogue | CredentialState::Failed => {}
         }
     }
     if uncovered.is_empty() || !durable_fallback_allowed {
@@ -321,6 +361,8 @@ async fn library_credential_on(
         #[serde(default)]
         model_catalogue_sessions:
             Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
+        #[serde(default)]
+        model_catalogue_observations: Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
     }
     if std::ptr::eq(db, &*SUL_DB) {
         return Ok(crate::store_ops::dbnum_state::read(dbnum)
@@ -330,13 +372,14 @@ async fn library_credential_on(
                 catalogue: state
                     .model_catalogue_sessions
                     .into_iter()
+                    .chain(state.model_catalogue_observations)
                     .map(Into::into)
                     .collect(),
             }));
     }
     let row: Option<Row> = db
         .query(format!(
-            "SELECT model_sesno, model_catalogue_sessions FROM ONLY dbnum_watermark:{dbnum};"
+            "SELECT model_sesno, model_catalogue_sessions, model_catalogue_observations FROM ONLY dbnum_watermark:{dbnum};"
         ))
         .await?
         .check()?
@@ -347,6 +390,7 @@ async fn library_credential_on(
             .model_catalogue_sessions
             .unwrap_or_default()
             .into_iter()
+            .chain(row.model_catalogue_observations.unwrap_or_default())
             .map(Into::into)
             .collect(),
     }))
@@ -536,7 +580,7 @@ mod tests {
             26,
             latest
         ));
-        // 目录落款早于目录文件最新：库级那一半失效，只剩根级。
+        // 账本的设计会话不足以推翻已知目录过期。
         let stale_catalogue = LibraryCredential {
             model_sesno: 26,
             catalogue: vec![stamp(7000, 11)],
@@ -547,7 +591,7 @@ mod tests {
             26,
             latest
         ));
-        assert!(root_credential_covers(
+        assert!(!root_credential_covers(
             Some(&stale_catalogue),
             Some(&generated(26)),
             26,
@@ -715,4 +759,100 @@ mod tests {
             "{predicate}"
         );
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn catalogue_staleness_disallows_design_only_fallback() {
+    let library = LibraryCredential {
+        model_sesno: 26,
+        catalogue: vec![CatalogueStamp {
+            dbnum: Some(5052),
+            session: Some(11),
+        }],
+    };
+    let libraries = BTreeMap::from([(8000, Some(library.clone()))]);
+    let name = "24384/22".to_owned();
+    for (allow, durable, latest, expect) in [
+        (false, 26, Some(12), false),
+        (true, 25, Some(12), false),
+        (true, 26, Some(12), false),
+        (true, 26, None, true),
+    ] {
+        let judged = judge_generation_roots_cache_current_with(
+            vec![(name.clone(), 8000, 26)],
+            &libraries,
+            |_, _| latest,
+            |_, _| None,
+            allow,
+            |roots| async move { Ok(roots.into_iter().map(|root| (root, durable)).collect()) },
+        )
+        .await;
+
+        assert_eq!(judged.contains(&name), expect);
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stale_catalogue_overrides_equal_durable_design_session() {
+    let db = crate::runtime_exec::table_parity::fresh_mem_db("inc_review", "coldrows")
+        .await
+        .unwrap();
+    db.query(crate::model::inst_relate::INST_RELATE_INDEX_SQL)
+        .await
+        .unwrap()
+        .check()
+        .unwrap();
+    let name = "24384/22".to_owned();
+    let root = crate::model_domain::model_root_ledger::parse_root(&name).unwrap();
+    let packed = crate::model::memory_store::packed_refno(
+        crate::model_domain::generation_root::refno_to_e3d(root),
+    );
+    db.query(format!("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=26, model_catalogue_sessions=[{{dbnum:5052,session:11}}]; INSERT INTO inst_relate [{{ id: inst_relate:⟨24384_22⟩, in: {}, anc:[{packed}], model_sesno:26 }}];",root.to_pe_key())).await.unwrap().check().unwrap();
+    let library = library_credential_on(&db, 8000).await.unwrap().unwrap();
+    assert!(!root_credential_covers(Some(&library), None, 26, |_| Some(
+        12
+    )));
+    let libraries = BTreeMap::from([(8000, Some(library))]);
+    let current = judge_generation_roots_cache_current_with(
+        vec![(name.clone(), 8000, 26)],
+        &libraries,
+        |_, _| Some(12),
+        |_, _| None,
+        true,
+        |roots| {
+            let db = &db;
+            async move { durable_roots_model_sesnos_on(db, &roots).await }
+        },
+    )
+    .await;
+
+    assert!(!current.contains(&name));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn same_catalogue_number_in_two_projects_does_not_share_a_version() {
+    let lib = LibraryCredential {
+        model_sesno: 26,
+        catalogue: vec![CatalogueStamp {
+            dbnum: Some(7000),
+            session: Some(11),
+        }],
+    };
+    let libraries = BTreeMap::from([(8000, Some(lib.clone())), (8001, Some(lib))]);
+    let hits = judge_generation_roots_cache_current_with(
+        vec![("24384/1".into(), 8000, 26), ("24385/1".into(), 8001, 26)],
+        &libraries,
+        |design, cata| {
+            assert_eq!(cata, 7000);
+            Some(if design == 8001 { 12 } else { 11 })
+        },
+        |_, _| None,
+        true,
+        |_| async { panic!("目录已过期的根不能走持久回读") },
+    )
+    .await;
+    assert_eq!(hits, HashSet::from(["24384/1".to_owned()]));
 }

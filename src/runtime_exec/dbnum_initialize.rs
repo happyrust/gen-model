@@ -60,6 +60,7 @@ pub struct InitializationRequest<'a> {
 /// 一次初始化交回任务的东西。
 #[derive(Debug, Clone, Default)]
 pub struct InitializationOutcome {
+    pub model_progress: aios_increment::model_completion::ModelProgress,
     /// 库里这一 dbnum 的 `pe` 行数（含 WORL），与 2026-09-14 之前 `BaselineOutcome::elements` 同口径。
     pub elements: usize,
     /// 合法空库（ADR-021 空基线凭据）。
@@ -79,6 +80,8 @@ pub struct InitializationOutcome {
 /// 模型半边的产物（内存里的，写者那半在 lane 的账上）。
 #[derive(Default)]
 struct ModelHalfReport {
+    planned: usize,
+    deferred: usize,
     /// 没跑，模型工作留到以后（Skip / 阶段关着）；`Some(理由)` 进 warnings。
     skipped: Option<String>,
     /// 非 DESI 库本来就没有模型：和 `skipped` 一样不写模型结论，但没有欠下的模型工作，不进 warnings。
@@ -125,6 +128,30 @@ impl ModelHalfReport {
     }
 
     /// 收尾那一笔要写的模型结论：跑了才有；跑了而一根没成 / 半边报错 = `all_roots_ok: false`。
+    fn progress(&self) -> aios_increment::model_completion::ModelProgress {
+        use aios_increment::model_completion::{ModelScope, ModelWork};
+        if self.no_models {
+            return Default::default();
+        }
+        ModelWork {
+            executed: self.skipped.is_none(),
+            planned: self.planned,
+            deferred: self.deferred,
+            generated: self
+                .units
+                .iter()
+                .filter(|unit| unit.status == UnitGenStatus::Generated)
+                .count(),
+            failed: self.failure.is_some()
+                || self
+                    .units
+                    .iter()
+                    .any(|unit| unit.status != UnitGenStatus::Generated),
+            pending: None,
+        }
+        .evaluate(ModelScope::WholeLibrary, true, true)
+    }
+
     fn outcome(&self) -> Option<TaskModelOutcome> {
         if self.skipped.is_some() || self.no_models {
             return None;
@@ -134,8 +161,10 @@ impl ModelHalfReport {
             .iter()
             .filter(|unit| unit.status == UnitGenStatus::Failed)
             .count();
-        let all_roots_ok = self.failure.is_none() && dead_roots == 0;
+        let all_roots_ok = self.progress().complete();
         Some(TaskModelOutcome {
+            whole_library: true,
+            catalogue_observations: Default::default(),
             all_roots_ok,
             dead_roots,
             catalogue_sessions: all_roots_ok.then(|| self.catalogue_sessions.clone()),
@@ -150,6 +179,12 @@ impl ModelHalfReport {
     /// 进任务回执 `warnings` 的句子：模型工作留到以后、半边自己的错。
     fn warnings(&self, dbnum: u32) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.deferred > 0 {
+            warnings.push(format!(
+                "dbnum={dbnum} 初始化因模型类型限制暂扣 {} 个根，模型水位未推进",
+                self.deferred
+            ));
+        }
         if let Some(reason) = &self.skipped {
             warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
         }
@@ -420,7 +455,12 @@ pub(crate) async fn initialize(
         crate::room::recompute::trigger_immediate_debt_sweep();
     }
 
+    let mut model_progress = model.progress();
+    if model_progress.model_scope.is_some() {
+        model_progress.model_watermark_advanced = Some(receipt.model_watermark_advanced);
+    }
     Ok(InitializationOutcome {
+        model_progress,
         elements: pe_count,
         confirmed_empty,
         units: model.units,
@@ -753,10 +793,11 @@ async fn model_half_inner(
     let (admitted, withheld): (Vec<GenerationRoot>, Vec<GenerationRoot>) = roots
         .into_iter()
         .partition(|root| crate::model_domain::model_type_scope::admits(&root.noun));
-    if !withheld.is_empty() {
+    let deferred = withheld.len();
+    if deferred > 0 {
         println!(
             "dbnum={dbnum} 初始化：{} 个根按 model_incremental_types 暂扣不生成",
-            withheld.len()
+            deferred
         );
     }
     drop(withheld);
@@ -769,7 +810,12 @@ async fn model_half_inner(
             )
         })
         .collect::<HashMap<RefNo, String>>();
-    let mut report = ModelHalfReport::default();
+    let new_report = || ModelHalfReport {
+        planned: nouns.len(),
+        deferred,
+        ..Default::default()
+    };
+    let mut report = new_report();
     if admitted.is_empty() {
         println!("dbnum={dbnum} 初始化：没有交付单元根可生成");
         return Ok(report);
@@ -819,7 +865,7 @@ async fn model_half_inner(
         outcome
     };
     let consume = async {
-        let mut report = ModelHalfReport::default();
+        let mut report = new_report();
         let mut room_history = crate::model::initial_persist::InitialRoomEdges::default();
         loop {
             // 等生成交出下一片的时间：这一格大，说明慢在生成；小而下面几格大，说明慢在渲染或写库。
@@ -1534,5 +1580,23 @@ mod tests {
         );
         registry.set_data_progress("db-3", 40, None);
         assert_eq!(stop_point(registry, "db-3").as_deref(), Some("停下时数据 40 条"));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn held_initialization_is_distinct_from_an_empty_library() {
+        let held = ModelHalfReport {
+            deferred: 2,
+            ..Default::default()
+        };
+        let conclusion = held.outcome().unwrap();
+        assert!(!conclusion.all_roots_ok);
+        assert_eq!(conclusion.dead_roots, 0);
+        assert!(conclusion.catalogue_sessions.is_none());
+        assert_eq!(conclusion.room_generation, RoomGenerationStamp::Untouched);
+        assert!(ModelHalfReport::default().outcome().unwrap().all_roots_ok);
     }
 }

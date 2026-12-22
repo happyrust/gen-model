@@ -122,6 +122,8 @@ use crate::runtime_exec::task_end::{render_task_end_tail};
     assert_eq!(
         outcome,
         TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,
@@ -307,6 +309,8 @@ use crate::runtime_exec::task_end::{render_task_end_tail};
     assert_eq!(
         outcome,
         TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 1,
             catalogue_sessions: None,
@@ -350,6 +354,8 @@ use crate::runtime_exec::task_end::{render_task_end_tail};
     assert_eq!(
         model_outcome_of(&exhausted, None, RoomGenerationStamp::Untouched),
         TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 0,
             catalogue_sessions: None,
@@ -364,6 +370,8 @@ use crate::runtime_exec::task_end::{render_task_end_tail};
             RoomGenerationStamp::Aligned("efd4ebe1".to_owned()),
         ),
         TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: stamps,

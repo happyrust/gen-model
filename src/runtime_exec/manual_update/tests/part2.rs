@@ -1194,13 +1194,17 @@ fn collect_unit_tasks_carries_the_rigid_motion_hint() {
 }
 
 #[test]
-fn merging_the_worklist_keeps_the_unit_publish_hint() {
+fn merging_the_worklist_requires_agreement_on_the_unit_publish_hint() {
     let planner = unit_task(1, 5, 40, 0);
     let fresh = UnitTask {
         unit_publish: Some(UnitPublishHint { source_start_sesno: 41, no_model_only: true, }),
         ..unit_task(1, 5, 42, 0)
     };
-    let merged = merge_unit_worklist(vec![planner, fresh]);
+    let mixed = merge_unit_worklist(vec![planner, fresh.clone()]);
+    assert_eq!(mixed.len(), 1);
+    assert_eq!(mixed[0].source_end_sesno, 42);
+    assert!(mixed[0].unit_publish.is_none());
+    let merged = merge_unit_worklist(vec![fresh.clone(), fresh]);
     assert_eq!(merged.len(), 1);
     assert_eq!(
         merged[0].unit_publish,

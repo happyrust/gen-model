@@ -27,7 +27,7 @@ pub const CURRENT_DATABASE_WATERMARKS: &str = "SELECT dbnum, math::max(sesno) AS
 pub const MODEL_WATERMARK_COLUMNS: &str = "model_sesno, model_sesno_time, \
      IF model_settled_at != NONE THEN type::string(model_settled_at) ELSE NONE END AS model_settled_at, \
      model_lazy_roots, \
-     model_dead_roots, model_roots_observed_at, model_catalogue_sessions, model_room_generation, \
+     model_dead_roots, model_roots_observed_at, model_catalogue_sessions, model_catalogue_observations, model_room_generation, \
      model_room_stray_generations";
 
 pub const SEED_MARKER: &str = "queue_control:watermark_seed";
@@ -78,6 +78,8 @@ pub struct DbnumState {
     pub model_roots_observed_at: Option<i32>,
     #[serde(default)]
     pub model_catalogue_sessions: Vec<CatalogueStampRow>,
+    #[serde(default)]
+    pub model_catalogue_observations: Vec<CatalogueStampRow>,
     #[serde(default)]
     pub model_room_generation: Option<String>,
     #[serde(default)]
@@ -157,6 +159,8 @@ pub struct StateRow {
     pub model_roots_observed_at: Option<i32>,
     #[serde(default)]
     pub model_catalogue_sessions: Option<Vec<CatalogueStampRow>>,
+    #[serde(default)]
+    pub model_catalogue_observations: Option<Vec<CatalogueStampRow>>,
     #[serde(default)]
     pub model_room_generation: Option<String>,
     #[serde(default)]
@@ -370,6 +374,7 @@ pub fn state_of(dbnum: u32, row: StateRow, in_flight: bool) -> DbnumState {
         model_dead_roots: row.model_dead_roots,
         model_roots_observed_at: row.model_roots_observed_at,
         model_catalogue_sessions: row.model_catalogue_sessions.unwrap_or_default(),
+        model_catalogue_observations: row.model_catalogue_observations.unwrap_or_default(),
         model_room_generation: row.model_room_generation,
         model_room_stray_generations: row.model_room_stray_generations.unwrap_or_default(),
         initialized: effective.is_some(),

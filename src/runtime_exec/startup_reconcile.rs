@@ -296,7 +296,10 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
 
     // GitHub #73：库级生成器落款。读不到（`None`）这一轮不按生成器排——不许一次库抖动把每个库都排一遍。
     let generator = crate::runtime_exec::generator_reconcile::current_generator();
-    let generator_rebuild_enabled = crate::options::model_rebuild_on_generator_change();
+    // 目录依赖行刷新仍服务属性面。只抑制自动模型工作，保留缺口和升级提示。
+    let model_enabled = crate::options::model_incremental();
+    let generator_rebuild_enabled =
+        model_enabled && crate::options::model_rebuild_on_generator_change();
     let stamped_generators = match crate::runtime_exec::generator_reconcile::stamped_generators()
         .await
     {
@@ -340,6 +343,9 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
             )
         {
             generator_stale.push(dbnum);
+        }
+        if !model_enabled {
+            continue;
         }
         let generator_plan = stamped_generator.and_then(|stamped_generator| {
             crate::runtime_exec::generator_reconcile::generator_recovery_plan(
@@ -483,7 +489,11 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
     coverage.in_scope = examined;
     coverage.reconcile = StartupReconcile {
         // 最重的那一档说了算：开窗失败要人动手，取不到文件最新只是这一轮没确认；
-        result: startup_reconcile_result(window_failed, unreadable),
+        result: if model_enabled {
+            startup_reconcile_result(window_failed, unreadable)
+        } else {
+            "model_disabled"
+        },
         unreadable,
         not_in_mdb: not_in_mdb.len(),
         retired_from_mdb,
@@ -550,6 +560,9 @@ pub(crate) async fn reconcile_model_catch_up_for(
             .map(|dbnum| (*dbnum, CatchUpOutcome::Skipped(reason.to_owned())))
             .collect()
     };
+    if !crate::options::model_incremental() {
+        return aborted("模型增量阶段已关闭，保留模型水位缺口");
+    }
     let declared = match current_mdb_design_dbnums().await {
         Ok(dbnums) => dbnums,
         Err(error) => {
@@ -608,6 +621,9 @@ pub(crate) async fn reconcile_model_catch_up_for(
         };
         if !state.db_type.eq_ignore_ascii_case("DESI") {
             skip("登记的不是 DESI 库");
+            continue;
+        }
+        if only.is_none() && crate::model_domain::model_type_scope::still_deferred(dbnum,state.applied_sesno) {
             continue;
         }
         let all_backing_off = all_chasing_backing_off(dbnum, state.applied_sesno, now);

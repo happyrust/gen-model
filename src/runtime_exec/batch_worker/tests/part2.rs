@@ -519,7 +519,7 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
             _ => {}
         }
         for reversed in [false, true] {
-            let mut units = vec![plain.clone(), hinted.clone(), peer.clone()];
+            let mut units = vec![hinted.clone(), hinted.clone(), peer.clone()];
             if reversed { units.reverse(); }
             let run = |actions: &[ModelWorkItem]| task_worklist(
                 &job, 42, units.clone(), cascade.clone(), actions, Some(handoff.clone()), &mut vec![],
@@ -530,6 +530,12 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
             assert_eq!(work[0].transform.is_some(), origin == "ordinary", "{origin}");
             assert_eq!(work[0].unit_publish.is_some(), origin == "ordinary", "{origin}");
             assert_eq!(work[1], peer);
+            let mut conflicting = vec![plain.clone(), hinted.clone()];
+            if reversed { conflicting.reverse(); }
+            let merged = task_worklist(&job, 42, conflicting, vec![], &[], None, &mut vec![]);
+            assert_eq!(merged.len(), 1);
+            assert!(merged[0].transform.is_none() && merged[0].unit_publish.is_none());
+            assert_eq!(merged[0].old_owner, hinted.old_owner);
             assert_eq!(run(std::slice::from_ref(&delete)), vec![peer.clone()], "{origin}");
         }
     }
@@ -1374,6 +1380,8 @@ use crate::runtime_exec::task_end::{commit_task_end_on};
             data: None,
             target_time: None,
             model: Some(TaskModelOutcome {
+                whole_library: false,
+                catalogue_observations: Default::default(),
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
@@ -1718,7 +1726,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         ],
     )
     .expect("整库与显式落款应一并收集并合并");
-    assert_eq!(merged.get(&7000), Some(&15));
+    assert_eq!(merged.get(&7000), Some(&12), "请求版本 15 不能覆盖生成根实际使用的版本 12");
     assert_eq!(merged.get(&5052), Some(&192));
 
     let narrow_job = FrozenBatch {
@@ -1839,7 +1847,9 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         let mut status = ManualUpdateStatus::Success;
         let complete = batch_round_complete(Some(window_end), latest, status, &[]);
         let model = (phase.awaits_durable("DESI") && complete).then(|| {
-            model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched)
+            let mut outcome = model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched);
+            outcome.whole_library = base == 0;
+            outcome
         });
         let end = TaskEnd {
             dbnum: 7997,
@@ -1850,7 +1860,7 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
             model_base_sesno: Some(base),
         };
         let conn = &db;
-        let done = completion::finish(end, &mut status, &mut Vec::new(), |end, _| async move {
+        let done = completion::finish(end, &mut Default::default(), &mut status, &mut Vec::new(), |end, _| async move {
             commit_task_end_on(conn, &end, "new", 2 * 1024 * 1024, None).await
         }).await;
         let mut result = super::model_receipt_fixture();
@@ -1874,7 +1884,7 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         };
         assert_eq!(receipt["model_request_outcome"], expected_outcome);
         assert_eq!(done == TaskCompletion::ModelStamped, expected_model == latest);
-        assert!(done.can_clear_handoff());
+        assert_eq!(done.can_clear_handoff(), !enabled || window_end < latest || expected_model == latest);
         let row = db.query("SELECT * FROM ONLY dbnum_watermark:7997;")
             .await.unwrap().check().unwrap().take::<Option<Row>>(0).unwrap().unwrap();
         assert_eq!((row.applied_sesno, row.model_sesno), (applied, expected_model));
@@ -2007,4 +2017,75 @@ fn initialization_needs_a_complete_model_and_a_durable_stamp_even_for_empty_root
     assert!(initialization_covers_model(&init));
     init.model_stamped = false;
     assert!(!initialization_covers_model(&init));
+}
+
+#[test]
+fn type_scope_does_not_delete_roots_of_unknown_type() {
+    use crate::model_domain::model_type_scope as scope;
+    let _lease = scope::test_guard();
+    scope::set_types_for_tests(vec!["EQUI".into()], scope::Origin::Config);
+    let mut work = ModelWork {
+        executed: true,
+        ..Default::default()
+    };
+    let mut names = vec!["EQUI", "BRAN", "", "  "];
+    limit_model_work(&mut names, &mut work, |name| Some(*name));
+    scope::clear_for_tests();
+    assert_eq!(names, vec!["EQUI"]);
+    assert_eq!(work.deferred, 3);
+    assert_eq!(
+        work.evaluate(ModelScope::Window, true, true)
+            .model_pending_reason,
+        Some(ModelPendingReason::TypeRestricted)
+    );
+}
+
+#[tokio::test]
+async fn explicit_delivery_does_not_imply_library_or_handoff_confirmation() {
+    use aios_increment::task_end::{TaskEnd, TaskEndReceipt, TaskModelOutcome};
+
+    for scope in [ModelScope::ExplicitRoots, ModelScope::Window, ModelScope::WholeLibrary] {
+        for blocked_by_data in [false, true] {
+            let mut result = super::model_receipt_fixture();
+            result.model_phase = ModelPhase::Executed;
+            result.model_execution.planned = Some(0);
+            result.model_progress = ModelWork {
+                executed: true,
+                ..Default::default()
+            }.evaluate(scope, true, true);
+            let end = TaskEnd {
+                dbnum: 8000,
+                data: None,
+                target_sesno: 24,
+                target_time: None,
+                model: Some(TaskModelOutcome { all_roots_ok: true, ..Default::default() }),
+                model_base_sesno: Some(24),
+            };
+            let done = completion::finish(
+                end,
+                &mut result.model_progress,
+                &mut result.status,
+                &mut result.warnings,
+                |_, _| async move {
+                    Ok(TaskEndReceipt {
+                        blocked_by_data,
+                        model_watermark_discontinuous: !blocked_by_data,
+                        model_sesno: (!blocked_by_data).then_some(22),
+                        model_watermark_advanced: false,
+                    })
+                },
+            ).await;
+            assert!(done.committed());
+            assert!(!done.can_clear_handoff());
+            assert_eq!(result.model_progress.model_watermark_advanced, Some(false));
+            let receipt = runner::model_request_receipt(&mut result);
+            if scope == ModelScope::ExplicitRoots {
+                assert_eq!(receipt["model_request_outcome"], "covered");
+                assert_eq!(result.status, ManualUpdateStatus::Success);
+            } else {
+                assert_eq!(receipt["model_request_outcome"], "partial");
+                assert_eq!(result.status, ManualUpdateStatus::Partial);
+            }
+        }
+    }
 }
