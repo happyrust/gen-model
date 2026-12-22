@@ -82,7 +82,7 @@ impl From<UnitVersionsError> for RealtimeError {
     fn from(error: UnitVersionsError) -> Self {
         let status = match error.code {
             "INVALID_REFNO" | "INVALID_VERSION_PAIR" => 400,
-            "REFNO_NOT_FOUND" => 404,
+            "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => 404,
             "NOT_A_DELIVERY_UNIT_ROOT" => 422,
             "COMPUTATION_TIMEOUT" => 504,
             "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => 503,
@@ -383,23 +383,48 @@ pub async fn query_realtime_with(
     req: RealtimeHistoryRequest,
     cancel: CancelToken,
 ) -> Result<RealtimeOutcome, RealtimeError> {
+    query_pinned(state, req, cancel, None).await
+}
+
+pub async fn query_manifest_geometry(
+    req: RealtimeHistoryRequest, cancel: CancelToken, revision: String,
+) -> Result<RealtimeOutcome, RealtimeError> {
+    query_pinned(RealtimeHistoryState::global(), req, cancel, Some(revision)).await
+}
+
+async fn query_pinned(
+    state: &RealtimeHistoryState,
+    req: RealtimeHistoryRequest,
+    cancel: CancelToken,
+    revision: Option<String>,
+) -> Result<RealtimeOutcome, RealtimeError> {
     let validated: ValidatedRequest = validate_request(&req.params)?;
     let dbnum = validated.dbnum;
     let unit = validated.unit;
+    let (sesno, session_time) = if let Some(expected) = revision.clone() {
+        let RealtimeSelector::Sesno(at) = validated.selector else {
+            return Err(RealtimeError::new(400, "INVALID_SELECTOR", "manifest requires sesno"));
+        };
+        let stamp = tokio::task::spawn_blocking(move || {
+            crate::history::history_manifest::validate_unit(dbnum, unit, at, &expected)
+        }).await.map_err(|e| RealtimeError::new(500, "internal", e.to_string()))??;
+        (at, stamp)
+    } else {
+        let table = unit_version_rows(dbnum, unit)?;
+        ensure_delivery_unit(&table.noun, &configured_unit_types(), unit)?;
+        resolve_session(&table, &validated.selector)?
+    };
 
-    // 第 3 步：会话解析。两条路都要那张版本表（noun 检查与 absent 判定），先取一次。
-    let table = unit_version_rows(dbnum, unit)?;
-    ensure_delivery_unit(&table.noun, &configured_unit_types(), unit)?;
-    let (sesno, session_time) = resolve_session(&table, &validated.selector)?;
-
-    // 第 4 步：指纹与缓存。
     let service = source_service()
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
-    let source_file = service
-        .source_file(dbnum)
+    let source_file = service.source_file(dbnum)
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
-    let fingerprint = source_set_fingerprint(&source_file)
-        .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
+    let fingerprint = if let Some(expected) = &revision {
+        format!("manifest:{expected}")
+    } else {
+        source_set_fingerprint(&source_file)
+            .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?
+    };
     let key = RealtimeCacheKey { dbnum, unit: (unit.word0, unit.word1), sesno, fingerprint: fingerprint.clone(), };
     if let Some(cached) = state.cache.get(&key) {
         return Ok(if matches_key(&req.if_none_match, &cached.geometry_key) {
@@ -442,6 +467,13 @@ pub async fn query_realtime_with(
     })??;
     if cancel.is_cancelled() {
         return Err(RealtimeError::cancelled());
+    }
+
+    if let Some(expected) = revision {
+        crate::history::history_manifest::check_revision(&source_file, &expected)?;
+        if computed.failed != 0 {
+            return Err(RealtimeError::new(422, "HISTORY_INCOMPLETE", format!("{} 个构件生成失败", computed.failed)));
+        }
     }
 
     // 第 8 步：序列化 → 只写 200 → 按 If-None-Match 决定 304 / 200。

@@ -205,8 +205,14 @@ def fetch(host, config, db, seq, dest, tool, expected=None):
                     out.write(chunk)
         verify(work, meta, db, seq, tool, expected)
         work.chmod(0o400)
-        os.link(work, dest)
-        work.unlink()
+        if os.name == "nt":
+            # Windows forbids unlinking a read-only hard link. A same-volume
+            # rename keeps the read-only flag and fails if dest already exists.
+            work.rename(dest)
+        else:
+            # POSIX rename can replace dest. Publish with a no-clobber link.
+            os.link(work, dest)
+            work.unlink()
     meta["transfer_s"] = round(time.monotonic() - start, 3)
     return meta
 

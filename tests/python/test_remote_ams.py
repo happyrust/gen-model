@@ -52,6 +52,19 @@ class RemoteAms(unittest.TestCase):
                 "sample", "config", 7998, 205, self.target, Path("fixture"), expected
             )
 
+    def test_publication_never_replaces_a_concurrent_writer(self):
+        verify = replay.verify
+
+        def race(*args, **kwargs):
+            verify(*args, **kwargs)
+            self.target.write_bytes(b"other writer")
+
+        with mock.patch.object(replay, "verify", side_effect=race):
+            with self.assertRaises(FileExistsError):
+                self.fetch()
+        self.assertEqual(self.target.read_bytes(), b"other writer")
+        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+
     def test_checked_payload_is_published_once(self):
         self.assertEqual(self.fetch(expected="b" * 64)["target"], 205)
         self.assertEqual(self.target.read_bytes(), self.data)

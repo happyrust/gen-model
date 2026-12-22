@@ -401,15 +401,46 @@ pub(crate) fn modified_impact(
     refno: RefNo,
     sesno: u32,
 ) -> Result<Option<OperationImpact>, String> {
+    Ok(modified_record(base, target, refno, sesno)?.map(|record| record.impact))
+}
+
+/// Keep the direct edit separate from the generator's conservative handling
+/// of unknown UDA dependencies. Only the history UI uses the direct edit.
+pub(crate) struct RecordImpact {
+    pub impact: OperationImpact,
+    pub uda_only: bool,
+}
+
+fn only_uda_fields(m: &ModifiedElement) -> bool {
+    m.children_changed.is_none()
+        && m.added_attrs.is_empty()
+        && m.deleted_attrs.is_empty()
+        && m.modified_attrs.is_empty()
+        && m.added_explicit_attrs.is_empty()
+        && m.deleted_explicit_attrs.is_empty()
+        && m.modified_explicit_attrs.is_empty()
+        && !(m.added_uda_attrs.is_empty()
+            && m.deleted_uda_attrs.is_empty()
+            && m.modified_uda_attrs.is_empty())
+}
+
+pub(crate) fn modified_record(
+    base: &Arc<DbSet>,
+    target: &Arc<DbSet>,
+    refno: RefNo,
+    sesno: u32,
+) -> Result<Option<RecordImpact>, String> {
     let key = RefU64::from_two_nums(refno.word0, refno.word1);
     let before = read_ele_data(base, key).map_err(|e| format!("{e:#}"))?;
     let after = read_ele_data(target, key).map_err(|e| format!("{e:#}"))?;
     Ok(match (before, after) {
         (Some(before), Some(after)) => diff_ele_data(&before, &after).map(|modified| {
-            classify_operation_impact(&EleOperationData::new(key, sesno, EleOperationDetail::Modified(modified)))
+            let uda_only = before.owner == after.owner && only_uda_fields(&modified);
+            let op = EleOperationData::new(key, sesno, EleOperationDetail::Modified(modified));
+            RecordImpact { impact: classify_operation_impact(&op), uda_only }
         }),
-        // 一端读不到：按最保守的整根重算记
-        _ => Some(OperationImpact::Regen),
+        // A missing endpoint is never evidence of a UDA-only edit.
+        _ => Some(RecordImpact { impact: OperationImpact::Regen, uda_only: false }),
     })
 }
 
@@ -729,6 +760,45 @@ fn compute_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uda_changes_remain_conservative_for_generation_but_mixed_edits_are_not_attribute_only() {
+        use aios_core::{NamedAttrValue, RefU64Vec};
+        let mut m = ModifiedElement {
+            noun: "EQUI".into(),
+            current_data: Default::default(),
+            added_attrs: HashMap::new(),
+            deleted_attrs: HashMap::new(),
+            modified_attrs: HashMap::new(),
+            added_explicit_attrs: HashMap::new(),
+            deleted_explicit_attrs: HashMap::new(),
+            modified_explicit_attrs: HashMap::new(),
+            added_uda_attrs: HashMap::new(),
+            deleted_uda_attrs: HashMap::new(),
+            modified_uda_attrs: HashMap::new(),
+            children_changed: None,
+        };
+        let text = NamedAttrValue::StringType("JS".into());
+        assert!(!only_uda_fields(&m));
+        m.added_uda_attrs.insert(42, text.clone());
+        assert!(only_uda_fields(&m));
+        let op = EleOperationData::new(RefU64::from_two_nums(24384, 1), 15, EleOperationDetail::Modified(m.clone()));
+        assert_eq!(classify_operation_impact(&op), OperationImpact::Regen);
+        m.added_uda_attrs.clear();
+        m.deleted_uda_attrs.insert(42, text.clone());
+        assert!(only_uda_fields(&m));
+        m.deleted_uda_attrs.clear();
+        m.modified_uda_attrs.insert(42, (text.clone(), NamedAttrValue::StringType("WT".into())));
+        assert!(only_uda_fields(&m));
+        m.added_explicit_attrs.insert("POS".into(), text.clone());
+        assert!(!only_uda_fields(&m));
+        m.added_explicit_attrs.clear();
+        m.modified_attrs.insert("OWNER".into(), (text.clone(), text));
+        assert!(!only_uda_fields(&m));
+        m.modified_attrs.clear();
+        m.children_changed = Some((RefU64Vec::default(), RefU64Vec::default()));
+        assert!(!only_uda_fields(&m));
+    }
 
     #[test]
     fn ancestor_placement_filter_propagates_pose_and_owner_but_ignores_metadata_and_siblings() {

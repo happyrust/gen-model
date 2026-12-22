@@ -796,6 +796,8 @@ async fn serve_with_ready(
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))
+        .route("/api/v1/node/history-manifest", get(handlers::node_history_manifest))
+        .route("/api/v1/node/history-tree", get(handlers::node_history_tree))
         // 时间点解析（spec `model-version-timeline-scrub` Requirement 8）：把 `at` 按链序规则
         .route(
             "/api/v1/node/versions/resolve",
