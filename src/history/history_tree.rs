@@ -2,7 +2,7 @@
 //! The predecessor is always the previous save in the database chain, never
 //! the last frame the user happened to visit.
 use super::attribute_history::has_visible_change;
-use super::element_versions::{SessionSets, modified_impact, resolve_unit_root};
+use super::element_versions::{SessionSets, modified_record, resolve_unit_root};
 use super::historical_model::source_service;
 use super::history_manifest::check_revision;
 use super::unit_versions::UnitVersionsError as Error;
@@ -208,18 +208,17 @@ pub fn history_tree(
             let before_owner = if existed { owner(&before, *id)? } else { None };
             let after_owner = if exists { owner(&current, *id)? } else { None };
             let impact = if was && now && before_owner == after_owner {
-                match modified_impact(&before, &current, *id, sesno).map_err(incomplete)? {
+                match modified_record(&before, &current, *id, sesno).map_err(incomplete)? {
+                    Some(record) if record.uda_only => Some(OperationImpact::Skip),
+                    Some(record) => Some(record.impact),
                     None if has_visible_change(
                         attributes,
                         &sets,
                         (&before, prev),
                         (&current, sesno),
                         *id,
-                    )? =>
-                    {
-                        Some(OperationImpact::Skip)
-                    }
-                    other => other,
+                    )? => Some(OperationImpact::Skip),
+                    None => None,
                 }
             } else {
                 None

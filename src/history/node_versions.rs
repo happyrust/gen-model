@@ -19,7 +19,7 @@ use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_d
 use crate::model_domain::model_impact::OperationImpact;
 use crate::model::service::E3dModelService;
 use crate::history::element_versions::{
-    SessionSets, ancestor_placement_changed, impact_of, modified_impact, resolve_unit_root,
+    SessionSets, ancestor_placement_changed, impact_of, modified_record, resolve_unit_root,
     strict_ancestors_of,
 };
 use crate::history::historical_model::{source_fingerprint, source_service};
@@ -69,7 +69,7 @@ pub struct RecordSummary {
     /// Direct changes, counting a move between two units once.
     pub changed_nodes: usize,
     pub metadata_nodes: usize,
-    /// Only visible in the attribute renderer. No model version at this session.
+    /// Displayed as an attribute save. The generator may still recompute unknown UDAs.
     pub attribute_only: bool,
     pub user: String,
     pub comment: String,
@@ -713,21 +713,26 @@ fn compute_table(
                                 }
                                 last_alive = Some(current);
                             }
-                            let operation =
-                                match modified_impact(&base_set, &target, other, current) {
-                                    // 差分为空 = 原样重写换页，不是一版
-                                    Ok(None) => None,
-                                    Ok(Some(operation)) => Some(operation),
-                                    Err(reason) => {
-                                        warnings.push(format!(
-                                            "会话 {current} {}：{reason}，按重生成记",
-                                            refno_text(other)
-                                        ));
-                                        Some(OperationImpact::Regen)
-                                    }
-                                };
                             let moved = matches!(scope, DiffScope::Subtree)
                                 && old_unit.as_ref().map(|u| u.as_ref().map(|(id, _)| *id)) != Some(unit_root);
+                            let operation = match modified_record(&base_set, &target, other, current) {
+                                // Direct UDA edits belong on the attribute timeline.
+                                // The normal model query still schedules regeneration.
+                                Ok(Some(record)) if attributes.is_some() && !moved && record.uda_only => {
+                                    records.changed_nodes += 1;
+                                    records.metadata_nodes += 1;
+                                    stats.classify_ms += classify_started.elapsed().as_millis();
+                                    continue;
+                                }
+                                Ok(record) => record.map(|v| v.impact),
+                                Err(reason) => {
+                                    warnings.push(format!(
+                                        "会话 {current} {}：{reason}，按重生成记",
+                                        refno_text(other)
+                                    ));
+                                    Some(OperationImpact::Regen)
+                                }
+                            };
                             if let Some(operation) = if moved { Some(OperationImpact::Regen) } else { operation } {
                                 records.changed_nodes += 1;
                                 if matches!(operation, OperationImpact::Skip) {
