@@ -363,6 +363,45 @@ pub async fn node_diff_summary(
 }
 
 #[derive(Debug, Deserialize)]
+pub struct HistoryLevelReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub dbnum: u32,
+    pub refno: String,
+    pub sesno: Option<u32>,
+    pub revision: Option<String>,
+    pub parent_refno: Option<String>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+/// A pinned root and one level of children. Does not wait for the diff or the attribute renderer.
+pub async fn node_history_level(
+    State(state): State<AppState>,
+    Query(req): Query<HistoryLevelReq>,
+) -> Result<Json<aios_database::history::history_level::Level>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let parse = |value: &str| aios_database::model::service::parse_refno(value)
+        .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")));
+    let root = parse(&req.refno)?;
+    let parent = req.parent_refno.as_deref().map(parse).transpose()?;
+    let level = tokio::task::spawn_blocking(move || {
+        use aios_database::history::history_level::{history_level, initial_level};
+        let limit = req.limit.unwrap_or(256);
+        match req.sesno {
+            Some(sesno) => history_level(req.dbnum, root, sesno, req.revision.as_deref(), parent,
+                req.offset.unwrap_or_default(), limit),
+            None if parent.is_none() && req.offset.unwrap_or_default() == 0 && req.revision.is_none() =>
+                initial_level(req.dbnum, root, limit),
+            None => Err(aios_database::history::unit_versions::UnitVersionsError::new(
+                "INVALID_PAGE", "历史子级续页必须指定保存")),
+        }
+    }).await.map_err(|e| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
+      .map_err(unit_versions_error)?;
+    Ok(Json(level))
+}
+
+#[derive(Debug, Deserialize)]
 pub struct HistoryTreeReq {
     #[serde(flatten)]
     pub identity: ProjectReq,
