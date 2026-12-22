@@ -15,6 +15,7 @@ use serde::Serialize;
 use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::element_attributes::ElementAttributeService;
 use crate::history::attribute_history::has_visible_change;
+use crate::history::history_tree::{ChangeKind, RecordKey, record_key};
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
 use crate::model::service::E3dModelService;
@@ -69,6 +70,8 @@ pub struct RecordSummary {
     /// Direct changes, counting a move between two units once.
     pub changed_nodes: usize,
     pub metadata_nodes: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub change_keys: Vec<RecordKey>,
     /// Displayed as an attribute save. The generator may still recompute unknown UDAs.
     pub attribute_only: bool,
     pub user: String,
@@ -631,7 +634,16 @@ fn compute_table(
                             changes.push(old_root, OperationImpact::Regen);
                         }
                     }
+                    let mut index_change = |kind| -> Result<(), UnitVersionsError> {
+                        if let Some(reader) = attributes {
+                            records.change_keys.push(record_key(
+                                reader, &sets, (&base_set, base), (&target, current), other, kind,
+                            )?);
+                        }
+                        Ok(())
+                    };
                     if !in_scope && old_unit.is_some() {
+                        index_change(ChangeKind::Left)?;
                         records.changed_nodes += 1;
                         stats.in_scope += 1;
                         stats.scope_ms += scope_started.elapsed().as_millis();
@@ -683,6 +695,7 @@ fn compute_table(
                     let classify_started = Instant::now();
                     match candidate {
                         IndexCandidate::Inserted { .. } => {
+                            index_change(ChangeKind::Added)?;
                             records.changed_nodes += 1;
                             if other == node {
                                 changes.node = RootChange::Inserted;
@@ -694,6 +707,7 @@ fn compute_table(
                             changes.push(unit_root, OperationImpact::Regen);
                         }
                         IndexCandidate::Deleted { .. } => {
+                            index_change(ChangeKind::Deleted)?;
                             records.changed_nodes += 1;
                             if other == node {
                                 changes.node = RootChange::Deleted;
@@ -715,10 +729,15 @@ fn compute_table(
                             }
                             let moved = matches!(scope, DiffScope::Subtree)
                                 && old_unit.as_ref().map(|u| u.as_ref().map(|(id, _)| *id)) != Some(unit_root);
+                            let owner_changed = attributes.is_some() && base_set.element(other).owner()
+                                .map_err(|e| UnitVersionsError::new("HISTORY_INCOMPLETE", e))?.map(|v| v.refno())
+                                != target.element(other).owner()
+                                .map_err(|e| UnitVersionsError::new("HISTORY_INCOMPLETE", e))?.map(|v| v.refno());
                             let operation = match modified_record(&base_set, &target, other, current) {
                                 // Direct UDA edits belong on the attribute timeline.
                                 // The normal model query still schedules regeneration.
-                                Ok(Some(record)) if attributes.is_some() && !moved && record.uda_only => {
+                                Ok(Some(record)) if attributes.is_some() && !moved && !owner_changed && record.uda_only => {
+                                    index_change(ChangeKind::Metadata)?;
                                     records.changed_nodes += 1;
                                     records.metadata_nodes += 1;
                                     stats.classify_ms += classify_started.elapsed().as_millis();
@@ -733,7 +752,12 @@ fn compute_table(
                                     Some(OperationImpact::Regen)
                                 }
                             };
-                            if let Some(operation) = if moved { Some(OperationImpact::Regen) } else { operation } {
+                            if let Some(operation) = if moved || owner_changed { Some(OperationImpact::Regen) } else { operation } {
+                                index_change(if matches!(scope, DiffScope::Subtree) && old_unit.is_none() {
+                                    ChangeKind::Entered
+                                } else if owner_changed { ChangeKind::Reparented }
+                                else if matches!(operation, OperationImpact::Skip) { ChangeKind::Metadata }
+                                else { ChangeKind::Modified })?;
                                 records.changed_nodes += 1;
                                 if matches!(operation, OperationImpact::Skip) {
                                     records.metadata_nodes += 1;
@@ -744,6 +768,7 @@ fn compute_table(
                                 changes.push(unit_root, operation);
                             } else if let Some(reader) = attributes {
                                 if has_visible_change(reader, &sets, (&base_set, base), (&target, current), other)? {
+                                    index_change(ChangeKind::Metadata)?;
                                     records.changed_nodes += 1;
                                     records.metadata_nodes += 1;
                                 }

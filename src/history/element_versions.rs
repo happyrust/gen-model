@@ -268,6 +268,17 @@ impl SessionSets {
         })
     }
 
+    pub(crate) fn attach(&self, set: &Arc<DbSet>, sesno: u32) -> Result<(), UnitVersionsError> {
+        let actual = set.add_db(DbFilePin {
+            file: self.file.clone(), template: self.template.clone(),
+            db_type: Some(self.db_type.clone()), sesno: Some(sesno),
+        }).map_err(|e| map_session_open_error(self.dbnum, sesno, &e))?;
+        if actual != self.dbnum {
+            return Err(UnitVersionsError::new("SOURCE_CHANGED", "历史数据库身份不匹配"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn at(&mut self, sesno: u32) -> Result<Arc<DbSet>, UnitVersionsError> {
         if let Some(set) = self.sets.get(&sesno) {
             return Ok(set.clone());
