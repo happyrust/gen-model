@@ -158,7 +158,8 @@ pub async fn reconcile_generator_now(
 ) -> GeneratorReconcile {
     let started = std::time::Instant::now();
     let current = current_generator();
-    let enabled = crate::options::model_rebuild_on_generator_change();
+    let enabled =
+        crate::options::model_incremental() && crate::options::model_rebuild_on_generator_change();
     let mut receipt = GeneratorReconcile {
         origin,
         current: current.to_string(),

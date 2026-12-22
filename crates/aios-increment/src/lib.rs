@@ -18,6 +18,7 @@ pub mod stall;
 pub mod statement_check;
 pub mod surreal_exec;
 pub mod surql;
+pub mod model_completion;
 pub mod task_end;
 pub mod tree_idx_sql;
 pub mod tx_limits;

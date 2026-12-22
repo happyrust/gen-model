@@ -1,10 +1,7 @@
 //! 模型增量类型限定：`DbOption.toml` 的 `model_incremental_types` 与环境变量
 //! `AIOS_MODEL_INCREMENTAL_TYPES=BRAN,EQUI`。
-//! 它只干一件事：把**模型生成的消费**圈到指定类型的生成根。这道门今天只有一个调用点——
-//! 初始化路（`dbnum_initialize::model_half_inner`）按 [`admits`] 把枚举出来的根分成放行 /
-//! 下一窗 / 重启的启动核对按水位缺口把它重排（ADR-079：库里没有逐根的行可标 stale，水位不盖
-//! | | `model_incremental_types` | `watch_dbnums` | `delivery_unit_types` |
-//! 与 `watch_dbnums` 同一套护栏（它们的形状一样，坑也一样——配置里的名单能躺一个月）：
+//! 初始化、窗口与整库恢复按类型筛选生成根，受限时保留模型水位缺口。
+//! 同会话和同名单下抑制自动重排，手动请求和新保存仍可执行。
 
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
@@ -39,6 +36,28 @@ struct TypeScopeState {
     /// `None` = 还没解析过；首次询问时从配置 / 环境装载（见 [`resolved`]）。
     /// `Some((空表, _))` = 解析过且没限定，行为与本特性引入前逐位相同。
     resolved: Option<(Vec<String>, Origin)>,
+}
+
+// 只抑制同一进程、同一名单和会话下已确认受限的自动水位补偿。手工和新保存照常入队。
+static DEFERRED: LazyLock<Mutex<std::collections::HashMap<u32, (i32, Vec<String>)>>> =
+    LazyLock::new(Default::default);
+
+pub(crate) fn remember_deferred(dbnum: u32, sesno: i32) {
+    let types = nouns();
+    DEFERRED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(dbnum, (sesno, types));
+}
+
+pub(crate) fn still_deferred(dbnum: u32, sesno: i32) -> bool {
+    let types = nouns();
+    !types.is_empty()
+        && DEFERRED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&dbnum)
+            .is_some_and(|(end, allowed)| *end == sesno && *allowed == types)
 }
 
 static SCOPE: LazyLock<Mutex<TypeScopeState>> =

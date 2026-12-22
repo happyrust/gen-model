@@ -27,19 +27,22 @@ pub(crate) async fn library_catalogue_stamps_on(
         #[serde(default)]
         model_catalogue_sessions:
             Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
+        #[serde(default)]
+        model_catalogue_observations: Option<Vec<crate::store_ops::dbnum_state::CatalogueStampRow>>,
     }
     let started = Instant::now();
     let mut response = db
         .query(
-            "SELECT dbnum, model_catalogue_sessions FROM dbnum_watermark \
-             WHERE model_catalogue_sessions != NONE AND array::len(model_catalogue_sessions) > 0;",
+            "SELECT dbnum, model_catalogue_sessions, model_catalogue_observations FROM dbnum_watermark \
+             WHERE array::len(model_catalogue_sessions ?? []) > 0 OR array::len(model_catalogue_observations ?? []) > 0;",
         )
         .await?
         .check()?;
     crate::model_domain::model_concurrency::record_surreal_read(started.elapsed());
     let mut out: BTreeMap<u32, BTreeMap<u32, u32>> = BTreeMap::new();
     for row in response.take::<Vec<Row>>(0)? {
-        let stamps = row.model_catalogue_sessions.unwrap_or_default();
+        let mut stamps = row.model_catalogue_sessions.unwrap_or_default();
+        stamps.extend(row.model_catalogue_observations.unwrap_or_default());
         if stamps.is_empty() {
             continue;
         }
@@ -1463,6 +1466,18 @@ async fn enqueue_catalogue_cascade(
     let project = aios_core::get_db_option().project_name.clone();
     for (dbnum, (version, roots)) in planned {
         let latest = version.sesno as i32;
+        // 模型阶段关闭时不消费目录级联。保留旧落款，属性依赖刷新仍可独立运行。
+        if !crate::options::model_incremental() {
+            continue;
+        }
+        if crate::model_domain::model_type_scope::still_deferred(dbnum, latest)
+            && roots.values().any(|noun| {
+                noun.trim().is_empty() || !crate::model_domain::model_type_scope::admits(noun)
+            })
+        {
+            // 该会话已试过同一份类型名单，等名单或输入变化。未完成的级联仍由旧落款驱动。
+            continue;
+        }
         let found = DiscoveredBatch {
             project: project.clone(),
             dbnum,

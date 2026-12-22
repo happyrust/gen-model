@@ -769,7 +769,7 @@ use crate::runtime_exec::increment_host::IncrementHost;
         let current = judge_generation_roots_cache_current_with(
             versions,
             &libraries,
-            |_| None,
+            |_,_| None,
             |dbnum, root| match (dbnum, root) {
                 (8001, r) if r == ledger_hit_parsed => Some(RootEntry {
                     noun: "BRAN".into(),
@@ -881,7 +881,7 @@ use crate::runtime_exec::increment_host::IncrementHost;
                 ("24383/300".to_owned(), 7997, 20),
             ],
             &libraries,
-            |_| None,
+            |_,_| None,
             |_, _| None,
             true,
             |roots| {
@@ -901,7 +901,7 @@ use crate::runtime_exec::increment_host::IncrementHost;
                 ("24383/200".to_owned(), 7997, 10),
             ],
             &libraries,
-            |_| None,
+            |_,_| None,
             |_, _| None,
             true,
             |roots| {
@@ -958,4 +958,3 @@ use crate::runtime_exec::increment_host::IncrementHost;
             );
         }
     }
-

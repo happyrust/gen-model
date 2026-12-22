@@ -251,6 +251,14 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
     for task in units {
         match merged.get_mut(&(task.dbnum, task.root_refno.clone())) {
             Some(existing) => {
+                // 整根请求没有提示。只要有一票要求整根或两票依赖的窗口/快路不同，就丢弃全部优化。
+                if existing.source_end_sesno != task.source_end_sesno
+                    || existing.transform != task.transform
+                    || existing.unit_publish != task.unit_publish
+                {
+                    existing.transform = None;
+                    existing.unit_publish = None;
+                }
                 existing.source_end_sesno = existing.source_end_sesno.max(task.source_end_sesno);
                 existing.attempts = existing.attempts.max(task.attempts);
                 if !task.noun.is_empty() {
@@ -261,12 +269,6 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
                 }
                 if task.new_owner.is_some() {
                     existing.new_owner = task.new_owner;
-                }
-                if task.transform.is_some() {
-                    existing.transform = task.transform;
-                }
-                if task.unit_publish.is_some() {
-                    existing.unit_publish = task.unit_publish;
                 }
             }
             None => {

@@ -1065,26 +1065,17 @@ impl<'a> UnitDeltaProducer<'a> {
             self.target_sesno,
             &self.target.dependency_sessions,
         )?;
-        let published_target = if let Some(published) = old_receipt.model_target.clone() {
-            published
-        } else if old_receipt.published_via == crate::model::durable_root_hydrate::HYDRATED_VIA
-        {
-            self.service.model_target(
-                self.dbnum,
-                old_receipt.source_sesno,
-                &self.target.dependency_sessions,
-            )?
-        } else {
+        let Some(published_target) = old_receipt.model_target.as_ref() else {
             bail!(
                 "cached receipt of root {root} carries no model target; cannot prove a partial \
                  delta covers the whole root"
             );
         };
         anyhow::ensure!(
-            same_target_outside_the_design_window(&published_target, &model_target),
+            same_target_outside_the_design_window(published_target, &model_target),
             "immutable target of root {root} changed outside the design window (catalogue / \
              template / generator / tessellation); a partial DESI delta cannot cover it: {}",
-            describe_target_difference(&published_target, &model_target)
+            describe_target_difference(published_target, &model_target)
         );
 
         let subplan = restrict_plan_to_root(
@@ -1146,10 +1137,10 @@ impl<'a> UnitDeltaProducer<'a> {
             &self.target.dependency_sessions,
         )?;
         anyhow::ensure!(
-            same_target_outside_the_design_window(&published_target, &model_target),
+            same_target_outside_the_design_window(published_target, &model_target),
             "immutable target of root {root} changed outside the design window during generation \
              (a catalogue dependency first read in this window); a partial DESI delta cannot record it: {}",
-            describe_target_difference(&published_target, &model_target)
+            describe_target_difference(published_target, &model_target)
         );
         removals_trace_back_to_the_plan(&sets, &outcome.removals)?;
         let mut tube_segments = outcome

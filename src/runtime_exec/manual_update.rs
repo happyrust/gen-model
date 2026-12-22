@@ -396,6 +396,7 @@ pub(crate) struct DbnumExecOutcome {
     pub(crate) advanced_from: Option<i32>,
     /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
     pub(crate) already_applied: bool,
+    pub(crate) handoff_persist_failed: bool,
     pub(crate) batch: Option<DataBatchResult>,
     pub(crate) unit_tasks: Vec<UnitTask>,
     pub(crate) warnings: Vec<String>,
@@ -2993,6 +2994,7 @@ impl<'a> ManualUpdateService<'a> {
         >| DbnumExecOutcome {
             advanced_from: None,
             already_applied: false,
+            handoff_persist_failed: false,
             batch,
             unit_tasks,
             warnings,
@@ -3383,6 +3385,7 @@ impl<'a> ManualUpdateService<'a> {
         println!("dbnum={dbnum} 阶段完成: 暂存应用返回");
         warnings.extend(incr.warnings.iter().map(|w| format!("dbnum={dbnum}: {w}")));
 
+        let mut handoff_persist_failed = false;
         let mut units = Vec::new();
         if let Some(err) = incr.errors.first() {
             batch.status = BatchStatus::Failed;
@@ -3443,14 +3446,15 @@ impl<'a> ManualUpdateService<'a> {
                         .cloned(),
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
-                warnings.extend(
-                    crate::model::cross_db_handoff::hand_off(
-                        self.increment,
-                        dbnum,
-                        &success.model_plan.cross_db_elements,
-                    )
-                    .await,
-                );
+                let report = crate::model::cross_db_handoff::hand_off(
+                    env.db,
+                    self.increment,
+                    dbnum,
+                    &success.model_plan.cross_db_elements,
+                )
+                .await;
+                handoff_persist_failed = report.persist_failed;
+                warnings.extend(report.warnings);
             }
         }
 
@@ -3474,7 +3478,9 @@ impl<'a> ManualUpdateService<'a> {
                 message: batch.message.clone(),
             },
         );
-        finish(Some(batch), units, warnings, side_actions, initialization)
+        let mut outcome = finish(Some(batch), units, warnings, side_actions, initialization);
+        outcome.handoff_persist_failed = handoff_persist_failed;
+        outcome
     }
 }
 

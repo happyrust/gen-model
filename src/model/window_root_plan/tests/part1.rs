@@ -1299,7 +1299,7 @@ fn switching_unit_level_publish_off_leaves_no_hint_and_never_reaches_the_executo
         hints.contains("unit_publish: unit_publish_base_sesno.map(|source_start_sesno| UnitPublishHint {"),
         "那一处必须挂在基线的 map 之下"
     );
-    assert!(hints.contains("existing.unit_publish = task.unit_publish;"), "合并工作单只搬已有的提示，不另造");
+    assert!(hints.contains("existing.unit_publish = None;"), "合并工作单遇到冲突必须撤销提示");
     let unit = DeliveryUnitSummary {
         root_refno: r(6).to_pdms_str(),
         noun: "BRAN".into(),

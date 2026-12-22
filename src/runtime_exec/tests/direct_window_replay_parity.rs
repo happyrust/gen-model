@@ -1135,6 +1135,8 @@ async fn run_step(db: &Surreal<Any>, step: &Step) {
                     data: None,
                     target_time: None,
                     model: Some(aios_increment::task_end::TaskModelOutcome {
+                        whole_library: false,
+                        catalogue_observations: Default::default(),
                         all_roots_ok: true,
                         dead_roots: 0,
                         catalogue_sessions: None,
@@ -1679,6 +1681,8 @@ fn the_data_tail_never_writes_finished_and_the_task_end_writes_it_exactly_once()
         data: None,
         target_time: None,
         model: Some(aios_increment::task_end::TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,

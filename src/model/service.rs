@@ -1278,6 +1278,12 @@ impl E3dModelService {
                 Some(&publication),
                 &index.owners,
             )?;
+            // 写后台从投影按 record_id 取记录。初始切片也按此顺序为分支管段分配槽位。
+            if commit.upserts.iter().any(|record| record.tube.is_some()) {
+                commit
+                    .upserts
+                    .sort_unstable_by(|a, b| a.record_id.cmp(&b.record_id));
+            }
             // 初始切片与整根重生成同一条规矩：P 点行与 3D 线框随根落。
             commit.point_sets = Some(crate::model::ptset_rows::project_point_sets(
                 root, point_sets,
@@ -1402,7 +1408,7 @@ impl E3dModelService {
                 ));
                 continue;
             }
-            let Some(mut old_receipt) = store.receipt(ProjectionScope::Current, root) else {
+            let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {
                 report
                     .fallbacks
                     .push((root_refno.clone(), "no cached receipt".into()));
@@ -1446,16 +1452,6 @@ impl E3dModelService {
             // 落款先算、先核（便宜，且不动任何记录）：pin@T 的目标与旧回执在设计窗之外逐格相同才往下走。
             let model_target = match (|| -> anyhow::Result<_> {
                 self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;
-                if old_receipt.model_target.is_none()
-                    && old_receipt.published_via
-                        == crate::model::durable_root_hydrate::HYDRATED_VIA
-                {
-                    old_receipt.model_target = Some(self.model_target(
-                        dbnum,
-                        old_receipt.source_sesno,
-                        &dependency_sessions,
-                    )?);
-                }
                 let current = self.model_target(dbnum, target_sesno, &dependency_sessions)?;
                 rigid_motion_target_at(&old_receipt, current, target_sesno)
             })() {

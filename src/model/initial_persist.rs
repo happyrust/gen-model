@@ -137,7 +137,7 @@ fn render_root_with_history(
         Some(receipt.source_sesno),
         &room_sql,
         commit.point_sets.as_deref(),
-        None,
+        commit.lines.as_deref(),
     );
     body.push_str(&aux.sql);
     let spatial = collect_spatial_index_update(records);
@@ -465,6 +465,42 @@ mod tests {
             count(&db, "SELECT count() AS n FROM pe_ptset WHERE sesno = 42 GROUP ALL;").await,
             1,
             "行上的 sesno 是回执的 source_sesno"
+        );
+    }
+
+    #[tokio::test]
+    async fn initial_line_only_root_persists_the_same_projection_as_a_window() {
+        let db = database("initial_line").await;
+        let mut projection = commit(ROOT, 0);
+        projection.lines = Some(vec![crate::model::memory_store::ProjectedLine {
+            record_id: "cl_24383_73948".to_owned(),
+            root: ROOT,
+            source_refno: ROOT,
+            dbnum: 7997,
+            source_sesno: 42,
+            noun: "STRU".to_owned(),
+            name: Default::default(),
+            kind: crate::model::mesh_store::LineKind::Centreline,
+            line_id: crate::model::mesh_store::baked_lines_id(
+                crate::model::types::LineKind::Centreline,
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            ),
+            segment_offset: 0,
+            segment_count: 1,
+            world_bounds: [[0.0; 3], [1.0; 3]],
+            ancestors: Default::default(),
+        }]);
+        let slice = render_slice(7997, &[(ROOT, projection)], None, default_transaction_cap());
+        assert!(slice.dead_letters.is_empty(), "{:?}", slice.dead_letters);
+        assert_eq!(slice.transactions.len(), 1);
+        let tx = &slice.transactions[0];
+        assert!(tx.tree_boxes.is_empty());
+        assert_eq!(tx.room_edges, 0);
+        db.query(tx.sql.clone()).await.unwrap().check().unwrap();
+        assert_eq!(count(&db, "SELECT count() AS n FROM model_line WHERE sesno = 42 AND root = pe:⟨24383_73948⟩ GROUP ALL;").await, 1);
+        assert_eq!(
+            count(&db, "SELECT count() AS n FROM inst_relate GROUP ALL;").await,
+            0
         );
     }
 

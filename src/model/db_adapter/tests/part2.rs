@@ -1348,6 +1348,8 @@ async fn room_off_keeps_model_settlement_and_an_explicit_rebuild_after_reenable_
             data: None,
             target_time: None,
             model: Some(aios_increment::task_end::TaskModelOutcome {
+                whole_library: false,
+                catalogue_observations: Default::default(),
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
