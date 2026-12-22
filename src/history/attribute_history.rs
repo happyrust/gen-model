@@ -349,6 +349,30 @@ pub(crate) fn read_side(
     }
 }
 
+/// Raw index rewrites can include UDAs omitted by the model extractor.
+/// Inspect only candidates without a model delta, using the same pinned
+/// attribute renderer and comparison rules as element/attribute-diff.
+pub(crate) fn has_visible_change(
+    attributes: &ElementAttributeService,
+    sets: &SessionSets,
+    before: (&Arc<DbSet>, u32),
+    after: (&Arc<DbSet>, u32),
+    refno: RefNo,
+) -> Result<bool, UnitVersionsError> {
+    let read = |(set, session): (&Arc<DbSet>, u32)| {
+        let side = read_side(attributes, set, &sets.pin(session), refno);
+        let values = side.attributes.ok_or_else(|| {
+            let reason = side.unavailable.unwrap_or_else(|| "缺少属性记录".into());
+            UnitVersionsError::new("HISTORY_INCOMPLETE",
+                format!("会话 {session}，{} 的属性不可用，{reason}", refno_text(refno)))
+        })?;
+        Ok::<_, UnitVersionsError>((values, side.members, side.owner))
+    };
+    let (a, old_members, old_owner) = read(before)?;
+    let (b, new_members, new_owner) = read(after)?;
+    Ok(old_owner != new_owner || old_members != new_members || !diff_attribute_tables(&a, &b).is_empty())
+}
+
 fn compute_table(
     service: &E3dModelService,
     source_file: &Path,

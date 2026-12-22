@@ -87,6 +87,17 @@ pub fn attribute_diff(
     b: u32,
     attributes: &ElementAttributeService,
 ) -> Result<AttributeDiffReport, UnitVersionsError> {
+    attribute_diff_at_revision(dbnum, refno, a, b, attributes, None)
+}
+
+pub fn attribute_diff_at_revision(
+    dbnum: u32,
+    refno: RefNo,
+    a: u32,
+    b: u32,
+    attributes: &ElementAttributeService,
+    revision: Option<&str>,
+) -> Result<AttributeDiffReport, UnitVersionsError> {
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
@@ -99,7 +110,14 @@ pub fn attribute_diff(
         .source_file(dbnum)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?
         .to_path_buf();
-    compute(&service, &source_file, dbnum, refno, a, b, attributes)
+    if let Some(expected) = revision {
+        super::history_manifest::check_revision(&source_file, expected)?;
+    }
+    let report = compute(&service, &source_file, dbnum, refno, a, b, attributes)?;
+    if let Some(expected) = revision {
+        super::history_manifest::check_revision(&source_file, expected)?;
+    }
+    Ok(report)
 }
 
 /// A / B 都得在链上，且 A 链序在 B 之前（纯函数；与差异摘要同一口径、同一组错误码）。

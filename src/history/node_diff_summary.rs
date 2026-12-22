@@ -15,6 +15,8 @@ use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
 
 use aios_e3d_record::db_file_header::session_chain;
+use crate::e3d_direct::element_attributes::ElementAttributeService;
+use crate::history::attribute_history::has_visible_change;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
 use crate::history::element_versions::{SessionSets, modified_impact, resolve_unit_root};
@@ -235,6 +237,17 @@ pub fn node_diff_summary(
     b: u32,
     scope: DiffScope,
 ) -> Result<DiffSummaryReport, UnitVersionsError> {
+    node_diff_summary_with_attributes(dbnum, refno, a, b, scope, None)
+}
+
+pub fn node_diff_summary_with_attributes(
+    dbnum: u32,
+    refno: RefNo,
+    a: u32,
+    b: u32,
+    scope: DiffScope,
+    attributes: Option<&ElementAttributeService>,
+) -> Result<DiffSummaryReport, UnitVersionsError> {
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
@@ -247,7 +260,7 @@ pub fn node_diff_summary(
         .source_file(dbnum)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?
         .to_path_buf();
-    compute(&service, &source_file, dbnum, refno, a, b, scope)
+    compute(&service, &source_file, dbnum, refno, a, b, scope, attributes)
 }
 
 fn compute(
@@ -258,6 +271,7 @@ fn compute(
     a: u32,
     b: u32,
     scope: DiffScope,
+    attributes: Option<&ElementAttributeService>,
 ) -> Result<DiffSummaryReport, UnitVersionsError> {
     let started = Instant::now();
     let chain = session_chain(source_file)
@@ -314,32 +328,21 @@ fn compute(
             ));
         }
         let other = candidate.refno();
-        // 变化那一侧：删除看 A，其余看 B
-        let side: &Arc<DbSet> = match candidate {
-            IndexCandidate::Deleted { .. } => &set_a,
-            _ => &set_b,
-        };
+        // Determine membership on both sides. A move across the boundary is
+        // a removal/addition in this scope even though the record still exists.
         let scope_started = Instant::now();
-        let in_scope = match scope {
-            DiffScope::SelfOnly => other == refno,
-            DiffScope::Subtree => {
-                other == refno || {
-                    let element = side.element(other);
-                    let ancestor = side.element(refno);
-                    match element.is_descendant_of(&ancestor) {
-                        Ok(inside) => inside,
-                        Err(error) => {
-                            warnings.push(format!(
-                                "判 {} 是否在 {} 子树里失败（{error}），按不在算",
-                                refno_text(other),
-                                refno_text(refno)
-                            ));
-                            false
-                        }
-                    }
-                }
-            }
+        let member = |set: &Arc<DbSet>, root_exists: bool| -> Result<bool, UnitVersionsError> {
+            if !root_exists { return Ok(false); }
+            if other == refno { return Ok(true); }
+            if matches!(scope, DiffScope::SelfOnly) { return Ok(false); }
+            set.element(other).is_descendant_of(&set.element(refno)).map_err(|e| {
+                UnitVersionsError::new("HISTORY_INCOMPLETE", format!("无法判定 {} 的历史归属：{e}", refno_text(other)))
+            })
         };
+        let was = !matches!(candidate, IndexCandidate::Inserted { .. }) && member(&set_a, exists_a)?;
+        let now = !matches!(candidate, IndexCandidate::Deleted { .. }) && member(&set_b, exists_b)?;
+        let side = if now { &set_b } else { &set_a };
+        let in_scope = was || now;
         stats.scope_ms += scope_started.elapsed().as_millis();
         if !in_scope {
             continue;
@@ -347,6 +350,8 @@ fn compute(
         stats.in_scope += 1;
         let classify_started = Instant::now();
         let outcome = match candidate {
+            IndexCandidate::Modified { .. } if !now => Some((DiffStatus::Deleted, UnitVersionImpact::Tombstone)),
+            IndexCandidate::Modified { .. } if !was => Some((DiffStatus::Added, UnitVersionImpact::Delivery)),
             IndexCandidate::Inserted { .. } => {
                 Some((DiffStatus::Added, UnitVersionImpact::Delivery))
             }
@@ -354,6 +359,10 @@ fn compute(
                 Some((DiffStatus::Deleted, UnitVersionImpact::Tombstone))
             }
             IndexCandidate::Modified { .. } => match modified_impact(&set_a, &set_b, other, b) {
+                Ok(None) if attributes.is_some() => {
+                    let changed = has_visible_change(attributes.unwrap(), &sets, (&set_a, a), (&set_b, b), other)?;
+                    changed.then_some((DiffStatus::Noop, UnitVersionImpact::Noop))
+                }
                 Ok(operation) => status_of(operation),
                 Err(reason) => {
                     warnings.push(format!("{}：{reason}，按重生成记", refno_text(other)));

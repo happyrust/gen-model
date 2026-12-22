@@ -125,7 +125,7 @@ pub(crate) fn unit_versions_error(
     let status = match error.code {
         "INVALID_REFNO" | "INVALID_VERSION_PAIR" | "INVALID_PAGE" => StatusCode::BAD_REQUEST,
         "REFNO_NOT_FOUND" | "SESSION_NOT_FOUND" => StatusCode::NOT_FOUND,
-        "NOT_A_DELIVERY_UNIT_ROOT" => StatusCode::UNPROCESSABLE_ENTITY,
+        "NOT_A_DELIVERY_UNIT_ROOT" | "HISTORY_INCOMPLETE" => StatusCode::UNPROCESSABLE_ENTITY,
         "COMPUTATION_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
         "SOURCE_NOT_FOUND" | "SESSION_TIME_UNAVAILABLE" | "SOURCE_CHANGED" => {
             StatusCode::SERVICE_UNAVAILABLE
@@ -262,6 +262,7 @@ pub struct ElementAttributeDiffReq {
     pub a: u32,
     /// 较新的一版
     pub b: u32,
+    pub manifest_revision: Option<String>,
 }
 
 /// GET /api/v1/element/attribute-diff — 节点 A 与 B 两版之间的属性净差（plant3d-web ADR 0066 第四条）。
@@ -286,7 +287,9 @@ pub async fn element_attribute_diff(
         .map_err(ApiError::from_domain)?;
     let ElementAttributeDiffReq { dbnum, a, b, .. } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::history::attribute_diff::attribute_diff(dbnum, refno, a, b, &attributes)
+        aios_database::history::attribute_diff::attribute_diff_at_revision(
+            dbnum, refno, a, b, &attributes, req.manifest_revision.as_deref(),
+        )
     })
     .await
     .map_err(|error| {
@@ -303,6 +306,9 @@ pub async fn element_attribute_diff(
 /// `GET /api/v1/node/diff-summary` 的查询串：节点 + 两个会话 + 对比范围。
 #[derive(Debug, Deserialize)]
 pub struct NodeDiffSummaryReq {
+    /// Include visible attribute changes outside the model extractor.
+    #[serde(default)]
+    pub include_attributes: bool,
     #[serde(flatten)]
     pub identity: ProjectReq,
     pub dbnum: u32,
@@ -331,11 +337,18 @@ pub async fn node_diff_summary(
             format!("{error:#}"),
         )
     })?;
+    let attributes = if req.include_attributes {
+        Some(state.element_attributes.get().await.map_err(ApiError::from_domain)?)
+    } else {
+        None
+    };
     let NodeDiffSummaryReq {
         dbnum, a, b, scope, ..
     } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::history::node_diff_summary::node_diff_summary(dbnum, refno, a, b, scope)
+        aios_database::history::node_diff_summary::node_diff_summary_with_attributes(
+            dbnum, refno, a, b, scope, attributes.as_deref(),
+        )
     })
     .await
     .map_err(|error| {
@@ -347,6 +360,31 @@ pub async fn node_diff_summary(
     })?
     .map_err(unit_versions_error)?;
     Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryTreeReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub dbnum: u32,
+    pub refno: String,
+    pub sesno: u32,
+    pub revision: String,
+}
+
+pub async fn node_history_tree(
+    State(state): State<AppState>,
+    Query(req): Query<HistoryTreeReq>,
+) -> Result<Json<aios_database::history::history_tree::HistoryTree>, ApiError> {
+    resolve_identity(&state, &req.identity)?;
+    let root = aios_database::model::service::parse_refno(&req.refno)
+        .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
+    let attributes = state.element_attributes.get().await.map_err(ApiError::from_domain)?;
+    let tree = tokio::task::spawn_blocking(move || {
+        aios_database::history::history_tree::history_tree(req.dbnum, root, req.sesno, req.revision, &attributes)
+    }).await.map_err(|e| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
+      .map_err(unit_versions_error)?;
+    Ok(Json(tree))
 }
 
 #[derive(Debug, Deserialize)]
@@ -383,6 +421,9 @@ pub async fn node_history_manifest(
 /// `GET /api/v1/node/versions` 的查询串：节点 + 对比范围 + 分页。
 #[derive(Debug, Deserialize)]
 pub struct NodeVersionsReq {
+    /// Include visible attribute changes outside the model extractor.
+    #[serde(default)]
+    pub include_attributes: bool,
     #[serde(flatten)]
     pub identity: ProjectReq,
     pub dbnum: u32,
@@ -414,6 +455,11 @@ pub async fn node_versions(
             format!("{error:#}"),
         )
     })?;
+    let attributes = if req.include_attributes {
+        Some(state.element_attributes.get().await.map_err(ApiError::from_domain)?)
+    } else {
+        None
+    };
     let NodeVersionsReq {
         dbnum,
         scope,
@@ -422,7 +468,9 @@ pub async fn node_versions(
         ..
     } = req;
     let report = tokio::task::spawn_blocking(move || {
-        aios_database::history::node_versions::node_versions(dbnum, refno, scope, since_sesno, limit)
+        aios_database::history::node_versions::node_versions_with_attributes(
+            dbnum, refno, scope, since_sesno, limit, attributes.as_deref(),
+        )
     })
     .await
     .map_err(|error| {
@@ -845,6 +893,7 @@ pub(crate) fn parse_positive_u32_param(
 /// 字段全用 `Option<String>` 原样收下，缺字段与非法值由 handler 自己裁决：
 #[derive(Debug, Default, Deserialize)]
 pub struct AttributesAtReq {
+    pub manifest_revision: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     pub dbnum: Option<String>,
@@ -918,14 +967,19 @@ pub async fn element_attributes_at(
                     format!("{error:#}"),
                 )
             })?;
-        aios_database::history::historical_model::read_attributes_at(
-            &service,
-            &source_file,
-            dbnum,
-            sesno,
-            refno,
-            None,
-        )
+        let check = || {
+            if let Some(revision) = req.manifest_revision.as_deref() {
+                aios_database::history::history_manifest::check_revision(&source_file, revision)
+                    .map_err(|e| aios_database::history::historical_model::HistoricalModelError::new(e.code, e.message))?;
+            }
+            Ok::<_, aios_database::history::historical_model::HistoricalModelError>(())
+        };
+        check()?;
+        let data = aios_database::history::historical_model::read_attributes_at(
+            &service, &source_file, dbnum, sesno, refno, None,
+        )?;
+        check()?;
+        Ok(data)
     })
     .await
     .map_err(|error| {

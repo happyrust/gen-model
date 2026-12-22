@@ -13,6 +13,8 @@ use e3d_io::refno::RefNo;
 use serde::Serialize;
 
 use aios_e3d_record::db_file_header::session_chain;
+use crate::e3d_direct::element_attributes::ElementAttributeService;
+use crate::history::attribute_history::has_visible_change;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
 use crate::model::service::E3dModelService;
@@ -57,6 +59,20 @@ pub struct NodeVersion {
     pub units_changed: usize,
     /// 这一会话记录被动过的最小交付单元数（含只改元数据的 `noop`）。
     pub units_touched: usize,
+    /// Present only when the client explicitly requests subtree record history.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub records: Option<RecordSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct RecordSummary {
+    /// Direct changes, counting a move between two units once.
+    pub changed_nodes: usize,
+    pub metadata_nodes: usize,
+    /// Only visible in the attribute renderer. No model version at this session.
+    pub attribute_only: bool,
+    pub user: String,
+    pub comment: String,
 }
 
 /// 冷算一张表花在哪。
@@ -124,8 +140,8 @@ pub struct NodeVersionsReport {
     pub warnings: Vec<String>,
 }
 
-type CacheKey = (u32, (u32, u32), DiffScope, String);
-type TailCacheKey = (u32, (u32, u32), DiffScope, u32, String);
+type CacheKey = (u32, (u32, u32), DiffScope, bool, String);
+type TailCacheKey = (u32, (u32, u32), DiffScope, bool, u32, String);
 type WindowDiffCacheKey = (u32, u32, u32, String);
 
 static TABLE_CACHE: OnceLock<Mutex<HashMap<CacheKey, Arc<NodeVersionTable>>>> = OnceLock::new();
@@ -243,6 +259,17 @@ pub fn node_versions(
     since_sesno: Option<u32>,
     limit: Option<usize>,
 ) -> Result<NodeVersionsReport, UnitVersionsError> {
+    node_versions_with_attributes(dbnum, refno, scope, since_sesno, limit, None)
+}
+
+pub fn node_versions_with_attributes(
+    dbnum: u32,
+    refno: RefNo,
+    scope: DiffScope,
+    since_sesno: Option<u32>,
+    limit: Option<usize>,
+    attributes: Option<&ElementAttributeService>,
+) -> Result<NodeVersionsReport, UnitVersionsError> {
     if refno.dbno() != dbnum {
         return Err(UnitVersionsError::new(
             "INVALID_REFNO",
@@ -257,7 +284,7 @@ pub fn node_versions(
         .to_path_buf();
     let fingerprint = source_fingerprint(&source_file)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", format!("{e:#}")))?;
-    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, fingerprint.clone());
+    let key: CacheKey = (dbnum, (refno.word0, refno.word1), scope, attributes.is_some(), fingerprint.clone());
     if let Some(table) = cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -267,7 +294,7 @@ pub fn node_versions(
         return slice_table(&table, since_sesno, limit, true);
     }
     if let Some(since) = since_sesno {
-        let tail_key: TailCacheKey = (dbnum, (refno.word0, refno.word1), scope, since, fingerprint.clone());
+        let tail_key: TailCacheKey = (dbnum, (refno.word0, refno.word1), scope, attributes.is_some(), since, fingerprint.clone());
         if let Some(table) = tail_cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -276,7 +303,7 @@ pub fn node_versions(
         {
             return slice_table(&table, Some(since), limit, true);
         }
-        let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, Some(since))?);
+        let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, Some(since), attributes)?);
         {
             let mut guard = tail_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.len() >= TAIL_CACHE_CAPACITY {
@@ -286,7 +313,7 @@ pub fn node_versions(
         }
         return slice_table(&table, Some(since), limit, false);
     }
-    let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, None)?);
+    let table = Arc::new(compute_table(&service, &source_file, &fingerprint, dbnum, refno, scope, None, attributes)?);
     {
         let mut guard = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= CACHE_CAPACITY {
@@ -437,20 +464,18 @@ fn compute_table(
     node: RefNo,
     scope: DiffScope,
     since_sesno: Option<u32>,
+    attributes: Option<&ElementAttributeService>,
 ) -> Result<NodeVersionTable, UnitVersionsError> {
     let started = Instant::now();
-    let chain: Vec<(u32, Option<String>)> = session_chain(source_file)
-        .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?
-        .into_iter()
-        .map(|stamp| (stamp.sesno, stamp.rfc3339()))
-        .collect();
-    let latest = chain.last().map(|(sesno, _)| *sesno).ok_or_else(|| {
+    let chain = session_chain(source_file)
+        .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
+    let latest = chain.last().map(|stamp| stamp.sesno).ok_or_else(|| {
         UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
     let chain_index: HashMap<u32, usize> = chain
         .iter()
         .enumerate()
-        .map(|(position, (sesno, _))| (*sesno, position))
+        .map(|(position, stamp)| (stamp.sesno, position))
         .collect();
     let (start_position, mut previous) = resolve_tail_start(&chain_index, since_sesno, dbnum)?;
     let unit_types = configured_delivery_unit_types();
@@ -469,8 +494,9 @@ fn compute_table(
         })
     };
 
-    for (position, (sesno, session_time)) in chain.iter().enumerate().skip(start_position) {
-        let current = *sesno;
+    for (position, stamp) in chain.iter().enumerate().skip(start_position) {
+        let current = stamp.sesno;
+        let mut records = RecordSummary::default();
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
                 "COMPUTATION_TIMEOUT",
@@ -515,6 +541,7 @@ fn compute_table(
                             (units, walked)
                         }
                     };
+                    records.changed_nodes = 1;
                     stats.head_subtree_elements = walked;
                     Some((UnitVersionImpact::Delivery, Some(UnitVersionImpact::Delivery), units, units))
                 } else {
@@ -584,6 +611,32 @@ fn compute_table(
                             }
                         },
                     };
+                    // Modified records can leave the selected subtree. Resolve both
+                    // endpoints and keep the old unit for an outgoing member.
+                    let old_unit = if matches!(scope, DiffScope::Subtree)
+                        && matches!(candidate, IndexCandidate::Modified { .. })
+                    {
+                        match ascend(&base_set, other, node, &unit_types) {
+                            Ok((true, old)) => Some(old),
+                            Ok((false, _)) => None,
+                            Err(reason) => {
+                                warnings.push(format!("会话 {base}：{reason}"));
+                                None
+                            }
+                        }
+                    } else { None };
+                    if let Some(old) = &old_unit {
+                        let old_root = old.as_ref().map(|(id, _)| *id);
+                        if !in_scope || old_root != unit.as_ref().map(|(id, _)| *id) {
+                            changes.push(old_root, OperationImpact::Regen);
+                        }
+                    }
+                    if !in_scope && old_unit.is_some() {
+                        records.changed_nodes += 1;
+                        stats.in_scope += 1;
+                        stats.scope_ms += scope_started.elapsed().as_millis();
+                        continue;
+                    }
                     stats.scope_ms += scope_started.elapsed().as_millis();
                     if !in_scope {
                         if matches!(scope, DiffScope::Subtree)
@@ -630,6 +683,7 @@ fn compute_table(
                     let classify_started = Instant::now();
                     match candidate {
                         IndexCandidate::Inserted { .. } => {
+                            records.changed_nodes += 1;
                             if other == node {
                                 changes.node = RootChange::Inserted;
                                 if noun.is_none() {
@@ -640,6 +694,7 @@ fn compute_table(
                             changes.push(unit_root, OperationImpact::Regen);
                         }
                         IndexCandidate::Deleted { .. } => {
+                            records.changed_nodes += 1;
                             if other == node {
                                 changes.node = RootChange::Deleted;
                                 if noun.is_none() {
@@ -671,11 +726,22 @@ fn compute_table(
                                         Some(OperationImpact::Regen)
                                     }
                                 };
-                            if let Some(operation) = operation {
+                            let moved = matches!(scope, DiffScope::Subtree)
+                                && old_unit.as_ref().map(|u| u.as_ref().map(|(id, _)| *id)) != Some(unit_root);
+                            if let Some(operation) = if moved { Some(OperationImpact::Regen) } else { operation } {
+                                records.changed_nodes += 1;
+                                if matches!(operation, OperationImpact::Skip) {
+                                    records.metadata_nodes += 1;
+                                }
                                 if other == node {
                                     changes.node = RootChange::Modified(operation);
                                 }
                                 changes.push(unit_root, operation);
+                            } else if let Some(reader) = attributes {
+                                if has_visible_change(reader, &sets, (&base_set, base), (&target, current), other)? {
+                                    records.changed_nodes += 1;
+                                    records.metadata_nodes += 1;
+                                }
                             }
                         }
                     }
@@ -688,10 +754,21 @@ fn compute_table(
                 }
             }
         };
+        // Keep attribute-only saves off the model clock. Folding them into
+        // WindowChanges would incorrectly change unit watermarks and counts.
+        let folded = folded.or_else(|| {
+            records.attribute_only = records.metadata_nodes > 0;
+            records.attribute_only.then_some((UnitVersionImpact::Noop, None, 0, 0))
+        });
         if let Some((impact, self_impact, units_changed, units_touched)) = folded {
             versions.push(NodeVersion {
                 sesno: current,
-                session_time: session_time.clone(),
+                session_time: stamp.rfc3339(),
+                records: attributes.map(|_| RecordSummary {
+                    user: stamp.user.clone(),
+                    comment: stamp.comment.clone(),
+                    ..records
+                }),
                 impact,
                 self_impact,
                 units_changed,
@@ -716,7 +793,7 @@ fn compute_table(
             if !exists {
                 // 尾段里没见到这个节点且最新会话也不存在：可能是 since_sesno 之前已删的历史节点，退回全链核实保持 100% 同口径
                 if since_sesno.is_some() {
-                    return compute_table(service, source_file, fingerprint, dbnum, node, scope, None);
+                    return compute_table(service, source_file, fingerprint, dbnum, node, scope, None, attributes);
                 }
                 return Err(UnitVersionsError::new(
                     "REFNO_NOT_FOUND",
@@ -743,6 +820,10 @@ fn compute_table(
         }
     }
 
+    if attributes.is_some() && source_fingerprint(source_file)
+        .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", e))? != fingerprint {
+        return Err(UnitVersionsError::new("SOURCE_CHANGED", "计算子树历史期间数据源已变化，请重新查询"));
+    }
     stats.sets_built = sets.built;
     stats.set_build_ms = sets.build_time.as_millis();
     let total = warnings.len();
@@ -851,6 +932,7 @@ mod tests {
                     self_impact: None,
                     units_changed: units,
                     units_touched: units,
+                    records: None,
                 })
                 .collect(),
             chain_positions,
@@ -925,13 +1007,33 @@ mod tests {
     #[test]
     fn forget_all_tables_clears_full_tail_and_window_diff_caches() {
         let sample = Arc::new(table(vec![(7, UnitVersionImpact::Mesh, 1)], &[1, 7]));
-        cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, "fp".to_owned()), sample.clone());
-        tail_cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, 1, "fp".to_owned()), sample);
+        cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, false, "fp".to_owned()), sample.clone());
+        assert!(!cache().lock().unwrap().contains_key(&(8000, (24384, 1), DiffScope::Subtree, true, "fp".to_owned())));
+        tail_cache().lock().unwrap().insert((8000, (24384, 1), DiffScope::Subtree, true, 1, "fp".to_owned()), sample);
+        assert!(!tail_cache().lock().unwrap().contains_key(&(8000, (24384, 1), DiffScope::Subtree, false, 1, "fp".to_owned())));
         window_diff_cache().lock().unwrap().insert((8000, 1, 7, "fp".to_owned()), Arc::new(Vec::new()));
         forget_all_tables();
         assert!(cache().lock().unwrap().is_empty());
         assert!(tail_cache().lock().unwrap().is_empty());
         assert!(window_diff_cache().lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn attribute_save_is_pageable_and_does_not_modify_the_model_response() {
+        let mut sample = table(vec![(5, UnitVersionImpact::Delivery, 2), (15, UnitVersionImpact::Noop, 0)], &[5, 10, 15]);
+        let plain = serde_json::to_value(&sample.versions[0]).unwrap();
+        assert!(plain.get("changed_nodes").is_none());
+        sample.versions[1].records = Some(RecordSummary {
+            changed_nodes: 4, metadata_nodes: 4, attribute_only: true,
+            ..RecordSummary::default()
+        });
+        let tail = slice_table(&sample, Some(10), Some(1), false).unwrap();
+        let page = serde_json::to_value(tail).unwrap();
+        assert_eq!(page["versions"][0]["sesno"], 15);
+        assert_eq!(page["versions"][0]["changed_nodes"], 4);
+        assert_eq!(page["versions"][0]["attribute_only"], true);
+        assert_eq!(page["versions"][0]["units_changed"], 0);
+        assert!(page["versions"][0]["self_impact"].is_null());
     }
 
     #[test]

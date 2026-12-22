@@ -48,10 +48,12 @@ fn ams_replay_reference() {
 #[test]
 #[ignore = "requires isolated AMS and REPLAY_EVIDENCE"]
 fn ams_capture_frames() {
+    use aios_database::e3d_direct::element_attributes::ElementAttributeProvider;
     use aios_database::history::cancel::CancelToken;
     use aios_database::history::history_manifest::manifest;
+    use aios_database::history::history_tree::history_tree;
     use aios_database::history::node_diff_summary::DiffScope;
-    use aios_database::history::node_versions::node_versions;
+    use aios_database::history::node_versions::node_versions_with_attributes;
     use aios_database::history::realtime::query::query_manifest_geometry;
     use aios_database::history::realtime::{
         RealtimeHistoryRequest, RealtimeOutcome, RealtimeQueryParams,
@@ -65,7 +67,23 @@ fn ams_capture_frames() {
     let node = std::env::var("AMS_REPLAY_NODE").unwrap_or_else(|_| "24384/22399".into());
     let root = parse_refno(&node).unwrap();
     aios_database::init_host_bridges();
-    let table = node_versions(8000, root, DiffScope::Subtree, None, Some(5000)).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(67108864)
+        .enable_all()
+        .build()
+        .unwrap();
+    let provider = ElementAttributeProvider::new("AvevaMarineSample", "/ALL");
+    let attributes = runtime.block_on(provider.get()).unwrap();
+    let table = node_versions_with_attributes(
+        8000,
+        root,
+        DiffScope::Subtree,
+        None,
+        Some(5000),
+        Some(&attributes),
+    )
+    .unwrap();
     assert!(!table.truncated);
     fs::write(
         dir.join("versions.json"),
@@ -76,12 +94,6 @@ fn ams_capture_frames() {
         Ok(csv) => csv.split(',').map(|s| s.parse::<u32>().unwrap()).collect(),
         Err(_) => table.versions.iter().map(|v| v.sesno).collect(),
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .thread_stack_size(67108864)
-        .enable_all()
-        .build()
-        .unwrap();
     let mut previous = None;
     let strategy = std::env::var("AMS_REPLAY_STRATEGY").unwrap_or_default();
     let mut revision = None;
@@ -94,6 +106,12 @@ fn ams_capture_frames() {
         fs::write(
             dir.join(format!("manifest-{sesno}.json")),
             serde_json::to_vec(&m).unwrap(),
+        )
+        .unwrap();
+        let tree = history_tree(8000, root, sesno, m.revision.clone(), &attributes).unwrap();
+        fs::write(
+            dir.join(format!("tree-{sesno}.json")),
+            serde_json::to_vec(&tree).unwrap(),
         )
         .unwrap();
         revision = Some(m.revision.clone());

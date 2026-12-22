@@ -54,7 +54,7 @@ fn revision(file: &Path) -> Result<String, Error> {
     Ok(format!("{design}-{sources}"))
 }
 
-pub(crate) fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
+pub fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
     if revision(file)? != expected {
         return Err(Error::new(
             "SOURCE_CHANGED",
