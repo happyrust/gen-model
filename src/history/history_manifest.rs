@@ -4,6 +4,7 @@ use super::element_versions::{SessionSets, resolve_unit_root};
 use super::historical_model::{source_fingerprint, source_service};
 use super::history_sessions::{SessionPin, Snapshot};
 use super::unit_versions::{UnitVersionsError as Error, ensure_delivery_unit};
+use crate::model::service::E3dModelService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
 use crate::model_domain::model_impact::attribute_is_metadata_only;
 use aios_e3d_record::db_file_header::session_chain;
@@ -74,7 +75,11 @@ pub(crate) fn revision(file: &Path) -> Result<String, Error> {
 }
 
 pub fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
-    if revision(file)? != expected {
+    verify_revision(&revision(file)?, expected)
+}
+
+fn verify_revision(actual: &str, expected: &str) -> Result<(), Error> {
+    if actual != expected {
         return Err(Error::new(
             "SOURCE_CHANGED",
             "历史数据源已变化，请重新打开回放",
@@ -83,30 +88,41 @@ pub fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn validate_unit(
+pub(crate) fn check_geometry_revision(
+    service: &E3dModelService,
     dbnum: u32,
-    unit: RefNo,
+    expected: &str,
+) -> Result<(), Error> {
+    let file = service.source_file(dbnum).map_err(failed)?;
+    let design = source_fingerprint(file).map_err(failed)?;
+    // A save can change the catalogue within the fingerprint memo's one-second TTL.
+    let sources = super::realtime::digest::fingerprint_of(file, &service.pins).map_err(failed)?;
+    verify_revision(&format!("{design}-{sources}"), expected)
+}
+
+pub(crate) fn validate_units(
+    service: &E3dModelService,
+    dbnum: u32,
+    units: &[RefNo],
     sesno: u32,
     expected: &str,
 ) -> Result<Option<String>, Error> {
-    let service = source_service().map_err(failed)?;
+    check_geometry_revision(service, dbnum, expected)?;
     let file = service.source_file(dbnum).map_err(failed)?;
-    check_revision(&file, expected)?;
-    let stamp = session_chain(&file)
+    let stamp = session_chain(file)
         .map_err(failed)?
         .into_iter()
         .find(|s| s.sesno == sesno)
         .ok_or_else(|| Error::new("SESSION_NOT_FOUND", sesno))?;
-    let set = SessionSets::open(&service, dbnum)?.at(sesno)?;
-    let root = set.element(unit);
-    if !root.exists().map_err(failed)? {
-        return Err(Error::new("REFNO_NOT_FOUND", key(unit)));
+    let set = SessionSets::open(service, dbnum)?.at(sesno)?;
+    let types = configured_delivery_unit_types();
+    for &unit in units {
+        let root = set.element(unit);
+        if !root.exists().map_err(failed)? {
+            return Err(Error::new("REFNO_NOT_FOUND", key(unit)));
+        }
+        ensure_delivery_unit(&root.element_type().map_err(failed)?, &types, unit)?;
     }
-    ensure_delivery_unit(
-        &root.element_type().map_err(failed)?,
-        &configured_delivery_unit_types(),
-        unit,
-    )?;
     Ok(stamp.rfc3339())
 }
 

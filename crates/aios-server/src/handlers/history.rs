@@ -583,11 +583,11 @@ pub(crate) fn if_none_match_candidates(value: Option<&str>) -> Vec<String> {
 /// 同一个响应返回；不建任务、不写投影存储、不碰历史快照表（Requirement 6.12）。
 /// - 304：`If-None-Match` 命中同一 `geometryKey`，头与 200 相同；
 pub async fn model_history_geometry(
-    State(state): State<AppState>,
+    State(identity): State<crate::ServiceIdentity>,
     Query(req): Query<RealtimeGeometryReq>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    identity.validate(req.identity.project.as_deref(), req.identity.mdb.as_deref(), req.identity.namespace.as_deref())?;
     let if_none_match = if_none_match_candidates(
         headers
             .get(header::IF_NONE_MATCH)
@@ -606,6 +606,93 @@ pub async fn model_history_geometry(
         aios_database::history::realtime::query_realtime(request, cancel).await
     }.map_err(realtime_error)?;
     Ok(realtime_response(outcome))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HistoryGeometryBatchReq {
+    #[serde(flatten)]
+    pub identity: ProjectReq,
+    pub dbnum: u32,
+    pub sesno: u32,
+    pub manifest_revision: String,
+    pub unit_refnos: Vec<String>,
+}
+
+pub async fn model_history_geometry_batch(
+    State(identity): State<crate::ServiceIdentity>,
+    Json(req): Json<HistoryGeometryBatchReq>,
+) -> Result<Response, ApiError> {
+    use aios_database::history::cancel::{CancelOnDrop, CancelToken};
+    use aios_database::history::realtime::query::query_manifest_geometry_batch;
+
+    identity.validate(req.identity.project.as_deref(), req.identity.mdb.as_deref(), req.identity.namespace.as_deref())?;
+    let cancel = CancelToken::new();
+    let _guard = CancelOnDrop(cancel.clone());
+    let outcome = query_manifest_geometry_batch(
+        req.dbnum, req.sesno, req.manifest_revision, req.unit_refnos, cancel,
+    ).await.map_err(realtime_error)?;
+    Ok(batch_response(outcome))
+}
+
+fn batch_response(outcome: aios_database::history::realtime::query::BatchOutcome) -> Response {
+    use aios_database::history::realtime::{RealtimeOutcome, query::BatchOutcome};
+
+    let items = match outcome {
+        BatchOutcome::Busy(busy) => return realtime_response(RealtimeOutcome::Busy(busy)),
+        BatchOutcome::Items(items) => items,
+    };
+    let mut body = Vec::with_capacity(12 + items.iter().map(|item| item.body.len() + 1).sum::<usize>());
+    body.extend_from_slice(br#"{"items":["#);
+    for (index, item) in items.iter().enumerate() {
+        if index != 0 {
+            body.push(b',');
+        }
+        body.extend_from_slice(&item.body);
+    }
+    body.extend_from_slice(b"]}");
+    let mut response = Response::new(Body::from(body));
+    apply_scrub_headers(&mut response, &[
+        ("Content-Type", "application/json".into()),
+        ("Cache-Control", "no-store".into()),
+    ]);
+    response
+}
+
+#[cfg(test)]
+#[path = "history_geometry_tests.rs"]
+mod history_geometry_tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn history_batch_returns_ordered_get_bodies_and_preserves_retry_after() {
+    use aios_database::history::realtime::{CachedHistoryResponse, GateBusy, query::BatchOutcome};
+    use std::sync::Arc;
+
+    let req: HistoryGeometryBatchReq = serde_json::from_value(json!({
+        "dbnum": 8000, "sesno": 645, "manifest_revision": "abc",
+        "unit_refnos": ["24384_9", "24384_7"], "project": "AMS", "mdb": "/ALL"
+    })).unwrap();
+    assert_eq!(req.identity.project.as_deref(), Some("AMS"));
+    assert_eq!(req.identity.mdb.as_deref(), Some("/ALL"));
+    let items = req.unit_refnos.iter().map(|id| {
+        let value = json!({"unit_refno": id, "sesno": req.sesno, "instances": [], "tubes": []});
+        Arc::new(CachedHistoryResponse::new(req.sesno, None, "g:key".into(), serde_json::to_vec(&value).unwrap()))
+    }).collect();
+    let response = batch_response(BatchOutcome::Items(items));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body, json!({"items": [
+        {"unit_refno": "24384_9", "sesno": 645, "instances": [], "tubes": []},
+        {"unit_refno": "24384_7", "sesno": 645, "instances": [], "tubes": []}
+    ]}));
+    let busy = batch_response(BatchOutcome::Busy(GateBusy {
+        in_flight: 2, limit: 2, retry_after_secs: 2,
+    }));
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()[header::RETRY_AFTER], "2");
 }
 
 pub(crate) fn realtime_error(error: aios_database::history::realtime::RealtimeError) -> ApiError {

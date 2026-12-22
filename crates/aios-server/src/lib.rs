@@ -249,6 +249,12 @@ pub struct AppState {
     pub draft_project: draft::DraftProjectProvider,
 }
 
+impl axum::extract::FromRef<AppState> for ServiceIdentity {
+    fn from_ref(state: &AppState) -> Self {
+        state.identity.clone()
+    }
+}
+
 impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
     fn from_ref(state: &AppState) -> Self {
         state.draft_project.clone()
@@ -764,6 +770,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/model/history/geometry",
             get(handlers::model_history_geometry),
+        )
+        .route(
+            "/api/v1/model/history/geometry/batch",
+            post(handlers::model_history_geometry_batch),
         )
         .route(
             "/api/v1/model/history/query",
