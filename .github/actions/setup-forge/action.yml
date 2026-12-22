@@ -1,0 +1,9 @@
+name: Set up pinned Forge Rust backend
+description: Verify and expose the v0.2.0 host binary and bundled rustc plugins
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SETUP_FORGE_PATH: ${{ github.action_path }}
+      run: python "$SETUP_FORGE_PATH/install.py"
