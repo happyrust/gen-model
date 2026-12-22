@@ -1,17 +1,21 @@
 //! Membership is always read at the requested session. An optional base is
 //! only a hint for reusing geometry already installed by this same client.
-use super::element_versions::{SessionSets, resolve_unit_root, strict_ancestors_of};
+use super::element_versions::{SessionSets, resolve_unit_root};
 use super::historical_model::{source_fingerprint, source_service};
+use super::history_sessions::{SessionPin, Snapshot};
 use super::unit_versions::{UnitVersionsError as Error, ensure_delivery_unit};
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
+use crate::model_domain::model_impact::attribute_is_metadata_only;
 use aios_e3d_record::db_file_header::session_chain;
+use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
 use e3d_io::{db_element::DbSet, refno::RefNo};
+use e3d_model::element_diff::{ElementDiff, diff_element};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    time::Instant,
     path::Path,
     sync::Arc,
+    time::Instant,
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -23,17 +27,22 @@ pub struct Member {
     pub reuse_base: bool,
     #[serde(skip)]
     reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_dbnum: Option<u32>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct ReuseStats {
     pub reasons: BTreeMap<&'static str, usize>,
     pub elapsed_ms: u128,
+    pub candidates: BTreeMap<&'static str, usize>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
     pub reuse_stats: ReuseStats,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<u32, SessionPin>,
     pub dbnum: u32,
     pub refno: String,
     pub sesno: u32,
@@ -58,7 +67,7 @@ fn failed(e: impl std::fmt::Display) -> Error {
     Error::new("SOURCE_NOT_FOUND", e)
 }
 
-fn revision(file: &Path) -> Result<String, Error> {
+pub(crate) fn revision(file: &Path) -> Result<String, Error> {
     let design = source_fingerprint(file).map_err(failed)?;
     let sources = super::realtime::source_set_fingerprint(file).map_err(failed)?;
     Ok(format!("{design}-{sources}"))
@@ -106,9 +115,65 @@ fn id(r: RefNo) -> Id {
     (r.word0, r.word1)
 }
 
-// Evaluate both ownership chains. A reparent invalidates the old root as well
-// as the new one. An index rewrite is a conservative cache miss.
-type Invalidations = HashMap<Id, &'static str>;
+#[derive(Default)]
+struct Invalidations {
+    dirty: HashMap<Id, &'static str>,
+    candidates: BTreeMap<&'static str, usize>,
+}
+
+// Anonymous UDA values have no dictionary name in a pinned session. The
+// geometry evaluator consumes numeric UDAs. Only decoded text on every
+// present side is safe here. Unknown storage and duplicate slots fail closed.
+fn text_slot(hash: u32, attrs: &[ExplicitAttribute]) -> Option<bool> {
+    let mut slots = attrs.iter().filter(|a| a.hash == hash);
+    let a = slots.next()?;
+    Some(slots.next().is_none() && a.is_uda && matches!(a.value, ExplicitValue::Text(_)))
+}
+
+fn classify(
+    diff: &ElementDiff,
+    old: &[ExplicitAttribute],
+    new: &[ExplicitAttribute],
+) -> &'static str {
+    if diff.owner_changed.is_some() {
+        return "owner_changed";
+    }
+    if diff.type_changed.is_some() {
+        return "geometry_input";
+    }
+    // These grouping nodes never generate their own geometry. Their
+    // child lists are read afresh at the target. Moves, insertions and
+    // removals still invalidate each affected child on both sides.
+    let container = matches!(diff.noun.as_str(), "WORL" | "WORLD" | "SITE" | "ZONE");
+    if diff.members.is_some() && !container {
+        return "geometry_input";
+    }
+    if diff.opaque || diff.noun == "TUBI" {
+        return "unknown";
+    }
+    if diff.is_unchanged() {
+        return "index_rewrite";
+    }
+    for name in &diff.attributes {
+        if let Some(raw) = name.strip_prefix('#') {
+            let Ok(hash) = u32::from_str_radix(raw, 16) else {
+                return "unknown";
+            };
+            let slots = [text_slot(hash, old), text_slot(hash, new)];
+            if slots == [None, None] || slots.contains(&Some(false)) {
+                return "unknown";
+            }
+        } else if name.starts_with(':') || !attribute_is_metadata_only(name) {
+            return "geometry_input";
+        }
+    }
+    if diff.members.is_some() {
+        "container_members"
+    } else {
+        "metadata"
+    }
+}
+
 fn invalidations(
     file: &Path,
     sets: &mut SessionSets,
@@ -118,42 +183,87 @@ fn invalidations(
 ) -> Result<Invalidations, Error> {
     let window = e3d_model::increment::collect_window(file, base.min(target), base.max(target))
         .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
-    let mut dirty = Invalidations::new();
-    for set in [sets.at(base)?, sets.at(target)?] {
-        for change in &window.diff.changes {
-            let item = change.refno();
-            dirty.insert(id(item), "index_rewrite");
-            if set.element(item).exists().map_err(failed)? {
-                if let Some((root, _)) = resolve_unit_root(&set, item, types).map_err(failed)? {
-                    dirty.insert(id(root), "index_rewrite");
+    let mut result = Invalidations::default();
+    let before = sets.at(base)?;
+    let after = sets.at(target)?;
+    for change in &window.diff.changes {
+        let item = change.refno();
+        let a = before.element(item);
+        let b = after.element(item);
+        let exists = [a.exists().map_err(failed)?, b.exists().map_err(failed)?];
+        let reason = if exists == [true, true] {
+            match (diff_element(&before, &after, item), a.parsed(), b.parsed()) {
+                (Ok(diff), Ok(left), Ok(right)) => {
+                    classify(&diff, &left.explicit_attributes, &right.explicit_attributes)
+                }
+                _ => "unknown",
+            }
+        } else {
+            "membership"
+        };
+        *result.candidates.entry(reason).or_default() += 1;
+        if matches!(reason, "index_rewrite" | "metadata" | "container_members") {
+            continue;
+        }
+        result.dirty.insert(id(item), reason);
+        // Resolve BOTH ends even on a backward seek. Moving a component
+        // invalidates the unit it left as well as the one it joined.
+        for (set, present) in [&before, &after].into_iter().zip(exists) {
+            if present {
+                if let Some((root, _)) = resolve_unit_root(set, item, types).map_err(failed)? {
+                    let entry = result.dirty.entry(id(root)).or_insert(reason);
+                    if reason == "owner_changed" {
+                        *entry = reason;
+                    }
                 }
             }
         }
     }
-    Ok(dirty)
+    Ok(result)
 }
 
 fn enumerate(
-    set: &Arc<DbSet>,
+    snapshot: &mut Snapshot<'_>,
     root: RefNo,
     types: &[String],
     dirty: Option<&Invalidations>,
     missing: &'static str,
 ) -> Result<Vec<Member>, Error> {
     let mut result = Vec::new();
-    let first = resolve_unit_root(set, root, types)
+    let set = snapshot.set.clone();
+    let first = resolve_unit_root(&set, root, types)
         .map_err(failed)?
         .map_or(root, |pair| pair.0);
     let changed = |r: RefNo| match dirty {
         None => Some(missing),
-        Some(ids) => ids.get(&id(r)).copied(),
+        Some(ids) => ids.dirty.get(&id(r)).copied(),
     };
-    let moved = strict_ancestors_of(set, first).into_iter().find_map(changed);
+    let mut moved = None;
+    if dirty.is_some() {
+        let mut current = set.element(first);
+        let mut parents = HashSet::new();
+        loop {
+            match current.owner() {
+                Ok(None) => break,
+                Ok(Some(parent)) if parents.len() < 64 && parents.insert(id(parent.refno())) => {
+                    moved = changed(parent.refno());
+                    if moved.is_some() {
+                        break;
+                    }
+                    current = parent;
+                }
+                _ => {
+                    moved = Some("unknown");
+                    break;
+                }
+            }
+        }
+    }
     let mut queue = VecDeque::from([(first, moved)]);
     let mut seen = HashSet::new();
     while let Some((r, parent_dirty)) = queue.pop_front() {
         if !seen.insert(id(r)) {
-            continue;
+            return Err(Error::new("HISTORY_INCOMPLETE", "历史清单成员重复或循环"));
         }
         if seen.len() > 200_000 {
             return Err(Error::new(
@@ -161,11 +271,18 @@ fn enumerate(
                 "子树超过 200000 个节点，请缩小范围",
             ));
         }
+        snapshot.ensure(r.dbno())?;
         let element = set.element(r);
         let noun = element.element_type().map_err(failed)?;
-        let dirty = parent_dirty.or_else(|| changed(r));
+        let foreign = r.dbno() != root.dbno();
+        let dirty = if foreign {
+            Some("source_changed")
+        } else {
+            parent_dirty.or_else(|| changed(r))
+        };
         if is_delivery_unit_noun(&noun, types) {
             result.push(Member {
+                source_dbnum: foreign.then_some(r.dbno()),
                 unit_refno: key(r),
                 noun,
                 reuse_base: dirty.is_none(),
@@ -237,15 +354,32 @@ pub fn manifest(
     let mut sets = SessionSets::open(&service, dbnum)?;
     let set = sets.at(sesno)?;
     let exists = set.element(root).exists().map_err(failed)?;
-    let units = if exists {
-        let dirty = match base {
+    let dirty = if exists {
+        match base {
             None => None,
-            Some(from) if from == sesno => Some(Invalidations::new()),
+            Some(from) if from == sesno => Some(Invalidations::default()),
             // A failed optimization must still work as an independent full read.
             Some(from) => invalidations(&file, &mut sets, from, sesno, &types).ok(),
-        };
-        enumerate(&set, root, &types, dirty.as_ref(),
-            if base.is_none() { "no_base" } else { "unknown" })?
+        }
+    } else {
+        None
+    };
+    let mut snapshot = Snapshot::new(
+        &service,
+        set,
+        dbnum,
+        sesno,
+        &revision,
+        stamp.local_time().map(|t| t.timestamp()),
+    );
+    let units = if exists {
+        enumerate(
+            &mut snapshot,
+            root,
+            &types,
+            dirty.as_ref(),
+            if base.is_none() { "no_base" } else { "unknown" },
+        )?
     } else {
         Vec::new()
     };
@@ -256,8 +390,14 @@ pub fn manifest(
     for unit in &units {
         *reasons.entry(unit.reason).or_default() += 1;
     }
+    snapshot.verify()?;
     Ok(Manifest {
-        reuse_stats: ReuseStats { reasons, elapsed_ms: started.elapsed().as_millis() },
+        sources: snapshot.foreign,
+        reuse_stats: ReuseStats {
+            reasons,
+            elapsed_ms: started.elapsed().as_millis(),
+            candidates: dirty.map(|d| d.candidates).unwrap_or_default(),
+        },
         dbnum,
         refno: key(root),
         sesno,
@@ -337,6 +477,54 @@ fn verify_ams_members_from_original_records() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reuse_requires_equivalent_inputs_and_both_uda_endpoints() {
+        let mut d = ElementDiff {
+            refno: "1/2".into(),
+            noun: "EQUI".into(),
+            type_changed: None,
+            owner_changed: None,
+            members: None,
+            attributes: vec![],
+            opaque: false,
+        };
+        assert_eq!(classify(&d, &[], &[]), "index_rewrite");
+        d.opaque = true;
+        assert_eq!(classify(&d, &[], &[]), "unknown");
+        d.opaque = false;
+        d.attributes = vec!["#2902D6E2".into()];
+        let text = ExplicitAttribute {
+            hash: 0x2902d6e2,
+            type_code: 0,
+            data_words: 1,
+            is_uda: true,
+            value: ExplicitValue::Text("x".into()),
+        };
+        let number = ExplicitAttribute {
+            value: ExplicitValue::Real(1.0),
+            ..text.clone()
+        };
+        assert_eq!(classify(&d, &[], &[]), "unknown");
+        assert_eq!(classify(&d, &[], std::slice::from_ref(&text)), "metadata");
+        assert_eq!(classify(&d, &[number], &[text]), "unknown");
+        d.owner_changed = Some((None, Some("1/3".into())));
+        assert_eq!(classify(&d, &[], &[]), "owner_changed");
+        d.owner_changed = None;
+        d.attributes = vec!["POS".into()];
+        assert_eq!(classify(&d, &[], &[]), "geometry_input");
+        d.attributes.clear();
+        d.members = Some(e3d_model::element_diff::MemberDelta {
+            added: vec!["1/5".into()],
+            removed: vec![],
+            reordered: false,
+        });
+        assert_eq!(classify(&d, &[], &[]), "geometry_input");
+        d.noun = "WORL".into();
+        assert_eq!(classify(&d, &[], &[]), "container_members");
+        d.attributes.push("ORI".into());
+        assert_eq!(classify(&d, &[], &[]), "geometry_input");
+    }
+
     #[test]
     fn manifest_pages_preserve_empty_and_final_page() {
         assert_eq!(page(vec![1, 2, 3], 0, 2).unwrap(), (vec![1, 2], Some(2)));

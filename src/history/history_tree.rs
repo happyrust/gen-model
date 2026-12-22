@@ -1,10 +1,11 @@
 //! Session-specific hierarchy and change list for the replay tree.
 //! The predecessor is always the previous save in the database chain, never
 //! the last frame the user happened to visit.
-use super::attribute_history::has_visible_change;
+use super::attribute_history::{diff_attribute_tables, has_visible_change, read_side};
 use super::element_versions::{SessionSets, modified_record, resolve_unit_root};
 use super::historical_model::source_service;
 use super::history_manifest::check_revision;
+use super::history_sessions::{SessionPin, Snapshot, verify_pins};
 use super::unit_versions::UnitVersionsError as Error;
 use crate::e3d_direct::element_attributes::ElementAttributeService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
@@ -13,16 +14,20 @@ use aios_e3d_record::db_file_header::session_chain;
 use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct TreeNode {
     pub refno: String,
     pub parent: Option<String>,
     pub name: Option<String>,
     pub noun: String,
     pub unit: Option<String>,
+    pub has_children: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_dbnum: Option<u32>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,16 +40,18 @@ pub enum ChangeKind {
     Modified,
     Metadata,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Change {
     pub refno: String,
     pub noun: String,
     pub name: Option<String>,
     pub kind: ChangeKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_dbnum: Option<u32>,
     pub before_owner: Option<String>,
     pub after_owner: Option<String>,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct HistoryTree {
     pub dbnum: u32,
     pub refno: String,
@@ -53,7 +60,65 @@ pub struct HistoryTree {
     pub revision: String,
     pub nodes: Vec<TreeNode>,
     pub changes: Vec<Change>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub page: Option<TreePage>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sources: BTreeMap<u32, SessionPin>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_sources: BTreeMap<u32, SessionPin>,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct TreePage {
+    pub offset: usize,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+    pub total_changes: usize,
+    pub parent_refno: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordKey {
+    pub refno: String,
+    pub noun: String,
+    pub name: Option<String>,
+    pub kind: ChangeKind,
+    pub attributes: Vec<String>,
+}
+
+// Search keys contain names only. Values always come from the pinned
+// attribute-diff route, even on geometry cache hits.
+pub(crate) fn record_key(
+    attributes: &ElementAttributeService,
+    sets: &SessionSets,
+    a: (&Arc<DbSet>, u32),
+    b: (&Arc<DbSet>, u32),
+    id: RefNo,
+    kind: ChangeKind,
+) -> Result<RecordKey, Error> {
+    let removed = matches!(kind, ChangeKind::Deleted | ChangeKind::Left);
+    let element = if removed { a.0 } else { b.0 }.element(id);
+    let read = |(set, sesno): (&Arc<DbSet>, u32)| {
+        read_side(attributes, set, &sets.pin(sesno), id).attributes
+    };
+    let names = if matches!(kind, ChangeKind::Added | ChangeKind::Deleted) {
+        Vec::new()
+    } else if let (Some(old), Some(new)) = (read(a), read(b)) {
+        diff_attribute_tables(&old, &new)
+            .into_iter()
+            .map(|v| v.name)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(RecordKey {
+        refno: key(id),
+        noun: element.element_type().map_err(incomplete)?,
+        name: element.stored_name().ok().flatten(),
+        kind,
+        attributes: names,
+    })
+}
+
 fn key(id: RefNo) -> String {
     format!("{}_{}", id.word0, id.word1)
 }
@@ -62,16 +127,17 @@ fn incomplete(err: impl std::fmt::Display) -> Error {
 }
 
 fn enumerate(
-    set: &Arc<DbSet>,
+    snapshot: &mut Snapshot<'_>,
     root: RefNo,
     types: &[String],
 ) -> Result<(Vec<TreeNode>, Vec<RefNo>), Error> {
+    let set = snapshot.set.clone();
     let mut nodes = Vec::new();
     let mut refs = Vec::new();
     if !set.element(root).exists().map_err(incomplete)? {
         return Ok((nodes, refs));
     }
-    let first = resolve_unit_root(set, root, types)
+    let first = resolve_unit_root(&set, root, types)
         .map_err(incomplete)?
         .map(|(unit, _)| unit);
     let mut todo = VecDeque::from([(root, None, first)]);
@@ -83,6 +149,7 @@ fn enumerate(
         if seen.len() > 200_000 {
             return Err(incomplete("历史树超过 200000 个节点，请缩小范围"));
         }
+        snapshot.ensure(id.dbno())?;
         let e = set.element(id);
         let noun = e.element_type().map_err(incomplete)?;
         let unit = if is_delivery_unit_noun(&noun, types) {
@@ -91,7 +158,10 @@ fn enumerate(
             inherited
         };
         let name = e.stored_name().ok().flatten();
+        let members = e.member_refnos().map_err(incomplete)?;
         nodes.push(TreeNode {
+            source_dbnum: (id.dbno() != root.dbno()).then_some(id.dbno()),
+            has_children: !members.is_empty(),
             refno: key(id),
             parent: parent.map(key),
             name,
@@ -99,9 +169,13 @@ fn enumerate(
             unit: unit.map(key),
         });
         refs.push(id);
-        for child in e.member_refnos().map_err(incomplete)? {
-            if child.dbno() != root.dbno() {
-                return Err(incomplete(format!("跨库成员 {} 缺少对应会话", key(child))));
+        for child in members {
+            if child.dbno() != id.dbno() && unit.is_some() {
+                return Err(incomplete(format!(
+                    "库 {} 的跨库构件 {} 位于单元内部，无法保证几何来源一致",
+                    child.dbno(),
+                    key(child)
+                )));
             }
             todo.push_back((child, Some(id), unit));
         }
@@ -167,11 +241,38 @@ pub fn history_tree(
     let types = configured_delivery_unit_types();
     let mut sets = SessionSets::open(&service, dbnum)?;
     let current = sets.at(sesno)?;
-    let (nodes, refs) = enumerate(&current, root, &types)?;
+    let mut now_snapshot = Snapshot::new(
+        &service,
+        current.clone(),
+        dbnum,
+        sesno,
+        &revision,
+        chain[index].local_time().map(|t| t.timestamp()),
+    );
+    let (nodes, refs) = enumerate(&mut now_snapshot, root, &types)?;
+    let mut previous_sources = BTreeMap::new();
     let mut changes = Vec::new();
     if let Some(prev) = previous {
         let before = sets.at(prev)?;
-        let (prior, old_refs) = enumerate(&before, root, &types)?;
+        let mut old_snapshot = Snapshot::new(
+            &service,
+            before.clone(),
+            dbnum,
+            prev,
+            &revision,
+            chain[index - 1].local_time().map(|t| t.timestamp()),
+        );
+        let (prior, old_refs) = enumerate(&mut old_snapshot, root, &types)?;
+        let dbs = now_snapshot
+            .foreign
+            .keys()
+            .chain(old_snapshot.foreign.keys())
+            .copied()
+            .collect::<HashSet<_>>();
+        for db in dbs {
+            now_snapshot.ensure(db)?;
+            old_snapshot.ensure(db)?;
+        }
         let ids = |items: &[RefNo]| {
             items
                 .iter()
@@ -200,24 +301,32 @@ pub fn history_tree(
             let was = prior_ids.contains(&refkey);
             let now = current_ids.contains(&refkey);
             // Rows present in both snapshots are considered only once, on the new side.
-            if now && was && !touched.contains(&refkey) {
+            if now && was && id.dbno() == dbnum && !touched.contains(&refkey) {
                 continue;
             }
             let existed = was || before.element(*id).exists().map_err(incomplete)?;
             let exists = now || current.element(*id).exists().map_err(incomplete)?;
             let before_owner = if existed { owner(&before, *id)? } else { None };
             let after_owner = if exists { owner(&current, *id)? } else { None };
+            let old_at = old_snapshot.pin(id.dbno()).sesno;
+            let new_at = now_snapshot.pin(id.dbno()).sesno;
+            if now && was && old_at == new_at && before_owner == after_owner {
+                continue;
+            }
             let impact = if was && now && before_owner == after_owner {
-                match modified_record(&before, &current, *id, sesno).map_err(incomplete)? {
+                match modified_record(&before, &current, *id, new_at).map_err(incomplete)? {
                     Some(record) if record.uda_only => Some(OperationImpact::Skip),
                     Some(record) => Some(record.impact),
                     None if has_visible_change(
                         attributes,
-                        &sets,
-                        (&before, prev),
-                        (&current, sesno),
+                        now_snapshot.reader(id.dbno(), &sets),
+                        (&before, old_at),
+                        (&current, new_at),
                         *id,
-                    )? => Some(OperationImpact::Skip),
+                    )? =>
+                    {
+                        Some(OperationImpact::Skip)
+                    }
                     None => None,
                 }
             } else {
@@ -232,6 +341,7 @@ pub fn history_tree(
                 impact,
             ) {
                 changes.push(Change {
+                    source_dbnum: row.source_dbnum,
                     refno: row.refno.clone(),
                     noun: row.noun.clone(),
                     name: row.name.clone(),
@@ -241,9 +351,14 @@ pub fn history_tree(
                 });
             }
         }
+        old_snapshot.verify()?;
+        previous_sources = old_snapshot.foreign;
     }
+    now_snapshot.verify()?;
     check_revision(&file, &revision)?;
     Ok(HistoryTree {
+        sources: now_snapshot.foreign,
+        previous_sources,
         dbnum,
         refno: key(root),
         sesno,
@@ -251,11 +366,203 @@ pub fn history_tree(
         revision,
         nodes,
         changes,
+        page: None,
     })
+}
+
+// Build each immutable BFS once. Only complete snapshots are cached.
+// Check the source before serving a hit and after slicing the response.
+type Snapshots = std::sync::Mutex<VecDeque<Arc<HistoryTree>>>;
+static SNAPSHOTS: std::sync::OnceLock<Snapshots> = std::sync::OnceLock::new();
+
+impl HistoryTree {
+    fn slice(&self, offset: usize, limit: usize, parent: Option<String>) -> Result<Self, Error> {
+        if !(1..=5000).contains(&limit) {
+            return Err(Error::new("INVALID_PAGE", "分页大小须为 1 至 5000"));
+        }
+        let mut total = self.nodes.len();
+        let nodes = if let Some(parent) = parent.as_deref() {
+            if !self.nodes.iter().any(|n| n.refno == parent) {
+                return Err(Error::new("INVALID_PAGE", "父级不在该历史范围内"));
+            }
+            let children = self
+                .nodes
+                .iter()
+                .filter(|n| n.parent.as_deref() == Some(parent));
+            total = children.clone().count();
+            children.skip(offset).take(limit).cloned().collect()
+        } else {
+            self.nodes
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect()
+        };
+        let total_changes = if parent.is_some() {
+            0
+        } else {
+            self.changes.len()
+        };
+        let count = total.max(total_changes);
+        if offset > count {
+            return Err(Error::new("INVALID_PAGE", "分页起点超出历史范围"));
+        }
+        let end = offset + limit;
+        Ok(Self {
+            sources: self.sources.clone(),
+            previous_sources: self.previous_sources.clone(),
+            dbnum: self.dbnum,
+            refno: self.refno.clone(),
+            sesno: self.sesno,
+            previous: self.previous,
+            revision: self.revision.clone(),
+            nodes,
+            changes: self
+                .changes
+                .iter()
+                .take(total_changes)
+                .skip(offset)
+                .take(limit)
+                .cloned()
+                .collect(),
+            page: Some(TreePage {
+                offset,
+                total,
+                total_changes,
+                parent_refno: parent,
+                next_offset: (end < count).then_some(end),
+            }),
+        })
+    }
+}
+
+pub struct PageRequest {
+    pub offset: usize,
+    pub limit: usize,
+    pub parent: Option<String>,
+}
+pub fn tree_page(
+    dbnum: u32,
+    root: RefNo,
+    sesno: u32,
+    revision: String,
+    attributes: &ElementAttributeService,
+    request: PageRequest,
+) -> Result<HistoryTree, Error> {
+    if !(1..=5000).contains(&request.limit) || request.offset > 400_000 {
+        return Err(Error::new("INVALID_PAGE", "分页范围无效"));
+    }
+    let file = source_service()
+        .map_err(incomplete)?
+        .source_file(dbnum)
+        .map_err(incomplete)?
+        .to_path_buf();
+    check_revision(&file, &revision)?;
+    let cache = SNAPSHOTS.get_or_init(Default::default);
+    let root_key = key(root);
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|s| {
+            s.dbnum == dbnum && s.refno == root_key && s.sesno == sesno && s.revision == revision
+        })
+        .cloned();
+    let snapshot = if let Some(data) = cached {
+        data
+    } else {
+        let data = Arc::new(history_tree(
+            dbnum,
+            root,
+            sesno,
+            revision.clone(),
+            attributes,
+        )?);
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        while entries.len() >= 5
+            || (!entries.is_empty()
+                && entries
+                    .iter()
+                    .map(|s| s.nodes.len() + s.changes.len())
+                    .sum::<usize>()
+                    + data.nodes.len()
+                    + data.changes.len()
+                    > 200_000)
+        {
+            entries.pop_front();
+        }
+        entries.push_back(data.clone());
+        data
+    };
+    if !snapshot.sources.is_empty() || !snapshot.previous_sources.is_empty() {
+        let service = source_service().map_err(incomplete)?;
+        verify_pins(
+            &service,
+            snapshot
+                .sources
+                .values()
+                .chain(snapshot.previous_sources.values()),
+        )?;
+    }
+    let result = snapshot.slice(request.offset, request.limit, request.parent)?;
+    check_revision(&file, &revision)?;
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn versioned_pages_cover_every_node_and_preserve_parent_scope() {
+        let tree = HistoryTree {
+            sources: BTreeMap::new(),
+            previous_sources: BTreeMap::new(),
+            dbnum: 1,
+            refno: "1_1".into(),
+            sesno: 4,
+            previous: Some(2),
+            revision: "rev".into(),
+            nodes: (1..=7)
+                .map(|i| TreeNode {
+                    refno: format!("1_{i}"),
+                    parent: if i == 1 {
+                        None
+                    } else {
+                        Some(format!("1_{}", i / 2))
+                    },
+                    name: None,
+                    unit: None,
+                    noun: "SITE".into(),
+                    source_dbnum: None,
+                    has_children: i < 4,
+                })
+                .collect(),
+            changes: vec![],
+            page: None,
+        };
+        let mut ids = vec![];
+        let mut at = Some(0);
+        while let Some(offset) = at {
+            let page = tree.slice(offset, 2, None).unwrap();
+            assert_eq!(page.revision, "rev");
+            ids.extend(page.nodes.into_iter().map(|n| n.refno));
+            at = page.page.unwrap().next_offset;
+        }
+        assert_eq!(
+            ids,
+            tree.nodes
+                .iter()
+                .map(|n| n.refno.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            tree.slice(1, 1, Some("1_2".into())).unwrap().nodes[0].refno,
+            "1_5"
+        );
+        assert!(tree.slice(0, 1, Some("1_9".into())).is_err());
+        assert!(tree.slice(0, 0, None).is_err());
+        assert!(tree.slice(8, 1, None).is_err());
+    }
     use super::*;
     #[test]
     fn moving_between_zones_is_not_creation_or_deletion() {

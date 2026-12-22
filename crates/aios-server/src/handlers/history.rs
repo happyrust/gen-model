@@ -370,6 +370,9 @@ pub struct HistoryTreeReq {
     pub refno: String,
     pub sesno: u32,
     pub revision: String,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+    pub parent_refno: Option<String>,
 }
 
 pub async fn node_history_tree(
@@ -381,7 +384,14 @@ pub async fn node_history_tree(
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
     let attributes = state.element_attributes.get().await.map_err(ApiError::from_domain)?;
     let tree = tokio::task::spawn_blocking(move || {
-        aios_database::history::history_tree::history_tree(req.dbnum, root, req.sesno, req.revision, &attributes)
+        use aios_database::history::history_tree::{history_tree, tree_page, PageRequest};
+        if req.offset.is_none() && req.limit.is_none() && req.parent_refno.is_none() {
+            return history_tree(req.dbnum, root, req.sesno, req.revision, &attributes);
+        }
+        tree_page(req.dbnum, root, req.sesno, req.revision, &attributes, PageRequest {
+            offset:req.offset.unwrap_or_default(),limit:req.limit.unwrap_or(1000),
+            parent:req.parent_refno.map(|s| s.replace('/', "_")),
+        })
     }).await.map_err(|e| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
       .map_err(unit_versions_error)?;
     Ok(Json(tree))
@@ -1087,4 +1097,3 @@ pub async fn model_history_delete(
         json!({"snapshot_key": snapshot_key, "status": "deleted"}),
     ))
 }
-
