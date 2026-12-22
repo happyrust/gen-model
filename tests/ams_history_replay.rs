@@ -96,6 +96,7 @@ fn ams_capture_frames() {
     };
     let mut previous = None;
     let strategy = std::env::var("AMS_REPLAY_STRATEGY").unwrap_or_default();
+    assert!(matches!(strategy.as_str(), "" | "direct" | "fixed"), "unknown replay strategy");
     let mut revision = None;
     let mut failures = 0;
     let mut objects: BTreeMap<String, String> = BTreeMap::new();
@@ -108,6 +109,7 @@ fn ams_capture_frames() {
             serde_json::to_vec(&m).unwrap(),
         )
         .unwrap();
+        let tree_start = Instant::now();
         let tree = history_tree(8000, root, sesno, m.revision.clone(), &attributes).unwrap();
         fs::write(
             dir.join(format!("tree-{sesno}.json")),
@@ -116,6 +118,7 @@ fn ams_capture_frames() {
         .unwrap();
         revision = Some(m.revision.clone());
         let manifest_ms = started.elapsed().as_millis();
+        let tree_ms = tree_start.elapsed().as_millis();
         let mut next = BTreeMap::new();
         let mut jobs = Vec::new();
         for u in &m.units {
@@ -177,7 +180,13 @@ fn ams_capture_frames() {
             .unwrap();
         }
         failures += errors.len();
-        let stats = serde_json::json!({"sesno":sesno,"units":m.total,"queries":jobs.len(),"ms":started.elapsed().as_millis(),"manifest_ms":manifest_ms,"bytes":bytes,"errors":errors});
+        assert_eq!(m.reuse_stats.reasons.values().sum::<usize>(), m.total);
+        if strategy == "direct" { assert_eq!(jobs.len(), m.total); }
+        let stats = serde_json::json!({
+            "sesno":sesno, "units":m.total, "queries":jobs.len(), "reused":m.total-jobs.len(),
+            "ms":started.elapsed().as_millis(), "manifest_ms":manifest_ms, "tree_ms":tree_ms,
+            "reuse_stats":m.reuse_stats, "bytes":bytes, "errors":errors
+        });
         fs::write(dir.join(format!("stats-{sesno}.json")), stats.to_string()).unwrap();
         println!("REPLAY {stats}");
         match strategy.as_str() {

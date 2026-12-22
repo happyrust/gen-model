@@ -8,7 +8,8 @@ use aios_e3d_record::db_file_header::session_chain;
 use e3d_io::{db_element::DbSet, refno::RefNo};
 use serde::Serialize;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    time::Instant,
     path::Path,
     sync::Arc,
 };
@@ -20,10 +21,19 @@ pub struct Member {
     pub owner: Option<String>,
     /// If true, the identical unit in base_sesno can supply its geometry.
     pub reuse_base: bool,
+    #[serde(skip)]
+    reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReuseStats {
+    pub reasons: BTreeMap<&'static str, usize>,
+    pub elapsed_ms: u128,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
+    pub reuse_stats: ReuseStats,
     pub dbnum: u32,
     pub refno: String,
     pub sesno: u32,
@@ -98,23 +108,24 @@ fn id(r: RefNo) -> Id {
 
 // Evaluate both ownership chains. A reparent invalidates the old root as well
 // as the new one. An index rewrite is a conservative cache miss.
+type Invalidations = HashMap<Id, &'static str>;
 fn invalidations(
     file: &Path,
     sets: &mut SessionSets,
     base: u32,
     target: u32,
     types: &[String],
-) -> Result<HashSet<Id>, Error> {
+) -> Result<Invalidations, Error> {
     let window = e3d_model::increment::collect_window(file, base.min(target), base.max(target))
         .map_err(|e| Error::new("INDEX_DIFF_FAILED", e))?;
-    let mut dirty = HashSet::new();
+    let mut dirty = Invalidations::new();
     for set in [sets.at(base)?, sets.at(target)?] {
         for change in &window.diff.changes {
             let item = change.refno();
-            dirty.insert(id(item));
+            dirty.insert(id(item), "index_rewrite");
             if set.element(item).exists().map_err(failed)? {
                 if let Some((root, _)) = resolve_unit_root(&set, item, types).map_err(failed)? {
-                    dirty.insert(id(root));
+                    dirty.insert(id(root), "index_rewrite");
                 }
             }
         }
@@ -126,14 +137,18 @@ fn enumerate(
     set: &Arc<DbSet>,
     root: RefNo,
     types: &[String],
-    dirty: Option<&HashSet<Id>>,
+    dirty: Option<&Invalidations>,
+    missing: &'static str,
 ) -> Result<Vec<Member>, Error> {
     let mut result = Vec::new();
     let first = resolve_unit_root(set, root, types)
         .map_err(failed)?
         .map_or(root, |pair| pair.0);
-    let changed = |r: RefNo| dirty.is_none_or(|ids| ids.contains(&id(r)));
-    let moved = strict_ancestors_of(set, first).into_iter().any(changed);
+    let changed = |r: RefNo| match dirty {
+        None => Some(missing),
+        Some(ids) => ids.get(&id(r)).copied(),
+    };
+    let moved = strict_ancestors_of(set, first).into_iter().find_map(changed);
     let mut queue = VecDeque::from([(first, moved)]);
     let mut seen = HashSet::new();
     while let Some((r, parent_dirty)) = queue.pop_front() {
@@ -148,12 +163,13 @@ fn enumerate(
         }
         let element = set.element(r);
         let noun = element.element_type().map_err(failed)?;
-        let dirty = parent_dirty || changed(r);
+        let dirty = parent_dirty.or_else(|| changed(r));
         if is_delivery_unit_noun(&noun, types) {
             result.push(Member {
                 unit_refno: key(r),
                 noun,
-                reuse_base: !dirty,
+                reuse_base: dirty.is_none(),
+                reason: dirty.unwrap_or("reused"),
                 owner: element
                     .owner()
                     .map_err(failed)?
@@ -191,6 +207,7 @@ pub fn manifest(
     limit: usize,
     base: Option<u32>,
 ) -> Result<Manifest, Error> {
+    let started = Instant::now();
     if root.dbno() != dbnum {
         return Err(Error::new("INVALID_REFNO", key(root)));
     }
@@ -223,18 +240,24 @@ pub fn manifest(
     let units = if exists {
         let dirty = match base {
             None => None,
-            Some(from) if from == sesno => Some(HashSet::new()),
+            Some(from) if from == sesno => Some(Invalidations::new()),
             // A failed optimization must still work as an independent full read.
             Some(from) => invalidations(&file, &mut sets, from, sesno, &types).ok(),
         };
-        enumerate(&set, root, &types, dirty.as_ref())?
+        enumerate(&set, root, &types, dirty.as_ref(),
+            if base.is_none() { "no_base" } else { "unknown" })?
     } else {
         Vec::new()
     };
     let total = units.len();
     let (units, next_offset) = page(units, offset, limit)?;
     check_revision(&file, &revision)?;
+    let mut reasons = BTreeMap::new();
+    for unit in &units {
+        *reasons.entry(unit.reason).or_default() += 1;
+    }
     Ok(Manifest {
+        reuse_stats: ReuseStats { reasons, elapsed_ms: started.elapsed().as_millis() },
         dbnum,
         refno: key(root),
         sesno,
