@@ -220,15 +220,116 @@ mod tests {
     fn a_foreign_member_moving_between_scopes_uses_both_save_clocks() {
         // Two independent design clocks. Foreign save 15 is later than
         // local save 15, and the same node is absent from the final tree.
-        let foreign = [(3,Some(100)), (7,Some(120)), (9,Some(140)), (15,Some(180))];
-        let owners = [(3,None), (7,Some(10)), (9,Some(12)), (15,None)];
-        let actual = [(10,110),(12,130),(15,150),(16,190)].map(|(root, at)| {
-            let session=match_time(7999,&foreign,Some(at)).unwrap();
-            let owner=owners.iter().find(|row| row.0==session).unwrap().1;
-            (root,session,owner)
+        let foreign = [
+            (3, Some(100)),
+            (7, Some(120)),
+            (9, Some(140)),
+            (15, Some(180)),
+        ];
+        let owners = [(3, None), (7, Some(10)), (9, Some(12)), (15, None)];
+        let actual = [(10, 110), (12, 130), (15, 150), (16, 190)].map(|(root, at)| {
+            let session = match_time(7999, &foreign, Some(at)).unwrap();
+            let owner = owners.iter().find(|row| row.0 == session).unwrap().1;
+            (root, session, owner)
         });
-        assert_eq!(actual,[(10,3,None),(12,7,Some(10)),(15,9,Some(12)),(16,15,None)]);
-        let reversed = match_time(7999,&foreign,Some(130)).unwrap();
-        assert_eq!(reversed,7);
+        assert_eq!(
+            actual,
+            [
+                (10, 3, None),
+                (12, 7, Some(10)),
+                (15, 9, Some(12)),
+                (16, 15, None)
+            ]
+        );
+        let reversed = match_time(7999, &foreign, Some(130)).unwrap();
+        assert_eq!(reversed, 7);
+    }
+
+    // Verify the actual resolver against independent persisted histories,
+    // including the period when the source is gone but the destination
+    // element still exists. Both sides use the same controlled save instant.
+    #[test]
+    #[ignore = "requires the AMS transfer fixture and REPLAY_EVIDENCE"]
+    fn ams_copy_delete_pinned_by_peer_clock() {
+        use crate::model::service::parse_refno;
+        crate::init_host_bridges();
+        let dir = std::path::PathBuf::from(std::env::var_os("REPLAY_EVIDENCE").unwrap());
+        let input: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("migration.json")).unwrap()).unwrap();
+        let svc = super::super::historical_model::source_service().unwrap();
+        let mut results = vec![];
+        for (home, other, events) in [
+            (
+                "source",
+                "destination",
+                [
+                    ("empty", "empty", false, false),
+                    ("added", "empty", true, false),
+                    ("removed", "added", false, true),
+                    ("added", "empty", true, false),
+                ],
+            ),
+            (
+                "destination",
+                "source",
+                [
+                    ("empty", "empty", false, false),
+                    ("added", "removed", true, false),
+                    ("removed", "removed", false, false),
+                    ("added", "removed", true, false),
+                ],
+            ),
+        ] {
+            let number = |side: &str, field: &str| input[side][field].as_u64().unwrap() as u32;
+            let id = |side: &str, field: &str| {
+                parse_refno(input[side][field].as_str().unwrap()).unwrap()
+            };
+            let db = number(home, "db");
+            let peer = number(other, "db");
+            assert_ne!(db, peer);
+            let file = svc.source_file(db).unwrap();
+            let rev = revision(file).unwrap();
+            let chain = session_chain(file).unwrap();
+            for (here, there, in_home, in_peer) in events {
+                let at = number(home, here);
+                let other_at = number(other, there);
+                let stamp = chain.iter().find(|s| s.sesno == at).unwrap();
+                let mut sets = SessionSets::open(&svc, db).unwrap();
+                let mut snap = Snapshot::new(
+                    &svc,
+                    sets.at(at).unwrap(),
+                    db,
+                    at,
+                    &rev,
+                    stamp.local_time().map(|t| t.timestamp()),
+                );
+                snap.ensure(peer).unwrap();
+                snap.verify().unwrap();
+                assert_eq!(snap.pin(peer).sesno, other_at);
+                assert_ne!(at, other_at);
+                for (side, expected) in [(home, in_home), (other, in_peer)] {
+                    assert!(snap.set.element(id(side, "root")).exists().unwrap());
+                    let zone = snap.set.element(id(side, "zone"));
+                    let unit = id(side, "unit");
+                    let leaf = id(side, "leaf");
+                    assert_eq!(zone.member_refnos().unwrap().contains(&unit), expected);
+                    assert_eq!(snap.set.element(unit).exists().unwrap(), expected);
+                    assert_eq!(snap.set.element(leaf).exists().unwrap(), expected);
+                    if expected {
+                        assert_eq!(
+                            snap.set.element(leaf).owner().unwrap().unwrap().refno(),
+                            unit
+                        );
+                    }
+                }
+                results.push(serde_json::json!({"db":db,"at":at,"peer":peer,"mapped":other_at,"local_exists":in_home,"peer_exists":in_peer}));
+            }
+        }
+        std::fs::write(
+            dir.join("peer-pins.json"),
+            serde_json::to_vec_pretty(&results).unwrap(),
+        )
+        .unwrap();
+        println!("Verified {} pinned database pairs", results.len());
     }
 }
