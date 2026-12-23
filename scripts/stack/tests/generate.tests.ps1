@@ -75,6 +75,45 @@ port = 51100
 function Read-Lines([string]$Path) { return @([System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) }
 function Get-Line($Lines, [string]$Key) { return @($Lines | Where-Object { $_ -match ('^' + [regex]::Escape($Key) + '\s*=') })[0] }
 
+Test '完整包空密码模板只为新本地库生成独立密码，两个服务复用且不输出' {
+    $script:GenSaid.Clear()
+    $previous = ''
+    foreach ($n in 1, 2) {
+        $fixture = New-GenRoot
+        $cfg = Get-StackConfig $fixture.Config
+        Write-TestFile $cfg.Backend.ConfigTemplate ($script:GenTemplate.Replace('fixture-not-a-real-secret"', '"'))
+        Initialize-BackendFiles $cfg
+        $secret = Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password'
+        Assert-True ($secret -match '^[a-f0-9]{64}$' -and $previous -ne $secret) '新站点密码随机'
+        Initialize-BackendFiles $cfg
+        Initialize-RsServerFiles $cfg
+        Assert-True ($secret -eq (Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password')) '配置重用'
+        Assert-True ($secret -eq (Get-TomlTopLevelText (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml') 'v_password')) '两服务一致'
+        Assert-True (-not (($script:GenSaid -join ' ') -match $secret)) '密码不写日志'
+        $previous = $secret
+    }
+}
+
+Test '已有库缺少原配置时禁止重置密码，外部库不生成密码' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    Write-TestFile $cfg.Backend.ConfigTemplate ($script:GenTemplate.Replace('fixture-not-a-real-secret"', '"'))
+    Write-TestFile (Join-Path $cfg.Database.DataDir 'CURRENT') 'existing'
+    [void](Assert-StackError { Initialize-BackendFiles $cfg } 2 '已有数据库')
+    $cfg.Database.Enabled = $false
+    Initialize-BackendFiles $cfg
+    Assert-True (!(Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password')) '不改外部库凭据'
+}
+
+Test '平台令牌只交给实际启动的 rs-server' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    $cfg.RsServer.PlatUkey = New-StackSecret
+    Assert-True (!(Get-ServiceSpec $cfg 'rs_server').Env['RS_SERVER_PLAT_UKEY']) '预览不带令牌'
+    Assert-True ((Get-ServiceSpec $cfg 'rs_server' -WithSecrets).Env['RS_SERVER_PLAT_UKEY'] -eq $cfg.RsServer.PlatUkey) '启动参数传递'
+    Assert-True (!(Get-ServiceSpec $cfg 'frontend').Env['RS_SERVER_PLAT_UKEY']) '前端不带令牌'
+}
+
 Test '后端配置：只改入口管的键，账号口令两行和别的行一字不动' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot

@@ -1,13 +1,19 @@
 # plant3d-web 离线安装包（Linux x86_64）
 
-一套服务：数据库、后端、plant3d-web 前端，外加后端自带的 plant-ui 网页版。用一个入口 `stack.sh` 起停。
+完整包包含数据库、模型后端、rs-server、plant3d-web、Plant UI 和监控代理。用 `stack.sh` 起停。
 
 它和 Windows 的离线包是同一套东西。前端、plant-ui、后端配置模板和 E3D 库结构定义，和对应的 Windows 包逐个文件相同。
 各部件的版本、对应的是哪个 Windows 包，见 `release.json`。
 
+## 0.6.0 HH
+
+新建本地库的密码在首次启动时生成，后端和数据服务使用同一份凭据。已有站点须保留数据库及原配置。外部推送需配置平台令牌，预览无需向平台提交。
+
+打包时从 Windows 完整包读取数据服务的提交、版本和项目类型，并校验 Linux 程序的版本标记。带项目类型的包需要 Python 3 执行打包校验。启动和日常操作无需 Python。
+
 ## 要求
 
-- x86_64 的 Linux。在 Ubuntu 24.04 上验证过。`release.json` 里的 `requires.glibc` 是包里的程序要的最低 glibc 版本。
+- x86_64 的 Linux。目标环境为 Ubuntu 24.04。`release.json` 里的 `requires.glibc` 是包里的程序要的最低 glibc 版本。
 - 要有这些命令：bash（4 以上）、curl、awk、ss、setsid、flock、realpath。Ubuntu Server 缺省都有。
   缺了就装：`apt install curl iproute2 util-linux coreutils gawk`。
 - E3D 工程文件在这台机器上，或者挂载上来。

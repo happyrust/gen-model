@@ -1,0 +1,35 @@
+{
+  "version": "0.6.0",
+  "sources": {
+    "plant-ui": {
+      "branch": "master",
+      "commit": "e501af033143c0826592c4e3df8849bacac960e6"
+    },
+    "plant3d-web": {
+      "branch": "main",
+      "commit": "d39258cf93a2e662b82ae951688cc633d4ee8483"
+    },
+    "rs-server": {
+      "branch": "hh-develop",
+      "commit": "f985a370dfcbf632f052c52cc624d99b986cb231"
+    },
+    "e3d-io": {
+      "commit": "522b61aa964d2fe1a328594255fe26580c5fced7"
+    },
+    "e3d-model": {
+      "commit": "f54d133d48a3a7ace848bbc718f5ff15ccb9f30a"
+    },
+    "e3d-attlib": {
+      "commit": "e1fc4e58adb25fbf789b2f90c661f34576d9c5f4"
+    },
+    "plant-mbd": {
+      "commit": "d6f6f777fd57d6ab72e749a659fb3d2c05771d32"
+    },
+    "e3d-draft": {
+      "commit": "04413c2d30a211a15cde1d53dc5437fbce45f447"
+    },
+    "old-aios-core": {
+      "commit": "f5886db927ac2e8c98e3ff1287cccfea4a9787d0"
+    }
+  }
+}

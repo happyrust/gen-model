@@ -23,20 +23,20 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.6',
-      stack: { version: '0.5.12', root: '/opt/plant-stack' },
+      agent_version: '0.6.0',
+      stack: { version: '0.6.0', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.2.3+gabcdef123456' },
-        { name: 'frontend', state: 'ok', version: 'plant3d-web 0.2.14（nginx）' },
+        { name: 'backend', state: 'ok', version: '0.6.0+gabcdef123456' },
+        { name: 'frontend', state: 'ok', version: 'plant3d-web 0.6.0（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     expect(live.every((b) => b.latest.length > 0)).toBe(true);
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.2.6:true');
-    expect(byComp.backend).toBe('0.2.3:true');
-    expect(byComp.stack).toBe('0.5.12:true');
-    expect(byComp.frontend).toBe('0.2.14:true');
+    expect(byComp['deploy-dash']).toBe('0.6.0:true');
+    expect(byComp.backend).toBe('0.6.0:true');
+    expect(byComp.stack).toBe('0.6.0:true');
+    expect(byComp.frontend).toBe('0.6.0:true');
     expect(byComp['plant-ui']).toBe('随包内嵌:false');
     expect(byComp['rs-server']).toBe('未启用:false');
 
@@ -54,11 +54,18 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const prerelease = extractLiveBadges({
       schema: 1,
-      agent_version: '0.2.6-rc1',
-      services: [{ name: 'backend', state: 'ok', version: '0.2.3-rc1' }]
+      agent_version: '0.6.0-rc1',
+      services: [{ name: 'backend', state: 'ok', version: '0.6.0-rc1' }]
     });
     expect(prerelease.find((b) => b.comp === 'deploy-dash')?.upToDate).toBe(true);
     expect(prerelease.find((b) => b.comp === 'backend')?.upToDate).toBe(true);
+  });
+
+  it('HH 0.6.0 包含六组组件更新说明', () => {
+    const latest = CHANGELOG_RELEASES[0];
+    expect(latest.tag).toBe('HH 0.6.0');
+    expect(new Set(latest.sections.map((entry) => entry.comp)).size).toBe(6);
+    expect(latest.sections.every((entry) => entry.version === '0.6.0')).toBe(true);
   });
 
   it('filterChangelogReleases 支持按组件与关键字组合过滤', () => {
