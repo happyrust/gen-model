@@ -258,6 +258,8 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数；数不出来是 `null`。
     pub pieces: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_verdict: Option<String>,
 }
 
 /// `GET /v1/dbnums`：库列表（代理里合成，数据库口令只在代理里用）。
@@ -789,4 +791,26 @@ pub mod error_code {
     pub const MIGRATION_SESSION_EXPIRED: &str = "migration_session_expired";
     /// 409：目标数据库存储版本号与当前后端期望版本不一致，非强制模式下拒绝覆盖。
     pub const VERSION_MISMATCH: &str = "version_mismatch";
+}
+
+#[cfg(test)]
+mod dbnum_model_receipts {
+    use super::DbnumRow;
+
+    #[test]
+    fn model_status_survives_the_wire_and_old_rows_stay_unconfirmed() {
+        let mut raw = serde_json::json!({
+            "dbnum": 7997, "initialized": true, "db_type": "DESI",
+            "name": "room", "file_size": 42, "pieces": 100
+        });
+        let legacy: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(legacy.model_verdict, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), raw);
+        for verdict in ["in_sync", "not_judged", "behind"] {
+            raw["model_verdict"] = serde_json::json!(verdict);
+            let row: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(row.model_verdict.as_deref(), Some(verdict));
+            assert_eq!(serde_json::to_value(&row).unwrap()["model_verdict"], verdict);
+        }
+    }
 }

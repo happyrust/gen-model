@@ -1983,7 +1983,7 @@ fn doctor_of(d: &proto::DoctorReport) -> DoctorReport {
 }
 
 fn dbnum_of(r: &proto::DbnumRow) -> DbnumRow {
-    DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type.clone(), name: r.name.clone(), file_size: r.file_size, pieces: r.pieces }
+    DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type.clone(), name: r.name.clone(), file_size: r.file_size, pieces: r.pieces, model_verdict: r.model_verdict.clone() }
 }
 
 fn secs(v: f64) -> Duration {
