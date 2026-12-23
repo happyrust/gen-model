@@ -1,8 +1,8 @@
 //! 一个 dbnum 初始化的编排（ADR-077）：**解析 ∥ 生成 ∥ 两条写入 lane → 排空 → 核对 → 一笔收尾**。
 //! ```text
-//!              ┌─ 解析 spawn_blocking ──► 元素批 SQL ──► [属性 lane: flume(100) → 单写者] ─┐
+//!              ┌─ 解析 spawn_blocking ──► 同步交接 ──► [属性 lane: mpsc(8) → 单写者] ─┐
 //! initialize ──┤                                                                          ├─► drain ×2 → 核对 → task_end（一笔）
-//!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: flume(2) → 单写者] ─┘
+//!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: mpsc(2) → 单写者] ─┘
 //!   两条 lane 的这一层做得对（ADR-077 D8）。解析那一半（`baseline_ingest::stream_frozen_into`）与生成那一半
 //!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model::initial_persist::render_slice`）
 //!   根回执**不落库**（ADR-079：`gen_root` 退役）——两 lane 排空成功后逐根成败进进程内账本
@@ -849,7 +849,7 @@ async fn model_half_inner(
     let failure_policy =
         crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
     let cap = crate::model::initial_persist::default_transaction_cap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
         let outcome = service
             .produce_slices(
@@ -865,6 +865,8 @@ async fn model_half_inner(
         outcome
     };
     let consume = async {
+        // 发送失败时立即释放接收端，避免生产者继续等待下一片的空位。
+        let mut rx = rx;
         let mut report = new_report();
         let mut room_history = crate::model::initial_persist::InitialRoomEdges::default();
         loop {
@@ -923,9 +925,7 @@ async fn model_half_inner(
                 sender
                     .send_async(WriteJob::new(transaction.sql, label).with_units(roots))
                     .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("model lane closed before the slice was queued")
-                    })?;
+                    .context("模型分片写入队列失败")?;
             }
             for (root, reason) in projection.failures.into_iter().chain(rendered.dead_letters) {
                 log::error!("dbnum={dbnum} 初始化根 {root} 失败：{reason}");

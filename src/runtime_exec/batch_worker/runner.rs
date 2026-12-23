@@ -10,6 +10,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
+use crate::memory_accounting::{DISPATCH_PRESSURE, may_dispatch};
 use crate::runtime_exec::increment_host::{
     BatchIntent, DataFailureBooking, DataPhase, DispatchOutcome, FrozenBatch, IncrementHost,
     ParkCause, PhaseBlocker, TracePoint, capped_booking, data_batch_failure_blocker,
@@ -211,13 +212,7 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
         crate::options::model_incremental(),
     );
     let slots = crate::options::data_batch_workers();
-    if slots > 1 {
-        println!(
-            "数据批次 worker 已启动（配置上限 {slots}，当前直写批次跨库串行，队列空时消化积压并收房间轮）"
-        );
-    } else {
-        println!("数据批次 worker 已启动（单消费者，队列空时消化积压并收房间轮）");
-    }
+    println!("数据批次 worker 已启动（data_batch_workers 配置上限 {slots}，直写批次跨库串行，同时最多执行 1 批）");
     loop {
         beat();
         // 空库早期写版本瞬态失败时不受 idle_round_open（暂停 / 未上弦 / panic 停跑）阻断，每轮直接重试补写。
@@ -225,9 +220,13 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
             let _ = crate::store_ops::storage_version_reconcile::write_version_if_fresh_database()
                 .await;
         }
-        let ran = drain_queue_until_empty(&mgr).await;
-        if ran > 0 {
+        let drained = drain_ready_batches(&mgr).await;
+        if drained.ran > 0 {
             increment.clear_idle_panic_streak();
+        }
+        // 高压拦下的队列没有排空。保留到期重试和阶段重扫，避免零等待空转。
+        if drained.retry_before_maintenance(may_dispatch(), DISPATCH_PRESSURE.resumed()).await {
+            continue;
         }
         let parked = increment.idle_panic_parked();
         let idle_round_open =
@@ -269,9 +268,11 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
         if retry_due {
             increment.essential_retry_lap_done();
         }
-        increment
-            .wait_for_work(lap_sleep(increment.essential_retry_wait()))
-            .await;
+        // 空闲轮也会尝试派发，若此时遇到高压，恢复通知同样能唤醒主循环。
+        tokio::select! {
+            () = increment.wait_for_work(lap_sleep(increment.essential_retry_wait())) => {}
+            () = DISPATCH_PRESSURE.resumed() => {}
+        }
     }
 }
 
@@ -332,6 +333,36 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// `data_batch_workers` 只给出派发上限。当前所有直写批次独占执行通道，
 /// 跨库也须等前一批结束（见 [`batch_needs_exclusive_lane`]）。
 pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
+    drain_ready_batches(mgr).await.ran
+}
+
+#[derive(Default)]
+pub(super) struct DrainReport {
+    pub(super) ran: usize,
+    pub(super) pressure_blocked: bool,
+}
+
+impl DrainReport {
+    /// 两次检查之间已经恢复也要先派发。持续高压时只等恢复或下一次心跳。
+    pub(super) async fn retry_before_maintenance(
+        &self,
+        ready: bool,
+        resumed: impl Future<Output = ()>,
+    ) -> bool {
+        if !ready {
+            let _ = tokio::time::timeout(IDLE_WAKE, resumed).await;
+            return true;
+        }
+        self.pressure_blocked
+    }
+}
+
+pub(super) async fn drain_ready_batches(mgr: &Arc<AiosDBManager>) -> DrainReport {
+    let mut report = DrainReport::default();
+    if !may_dispatch() {
+        report.pressure_blocked = true;
+        return report;
+    }
     let increment = &mgr.increment;
     let active_epoch = increment.initialization_snapshot().epoch_id;
     for row in increment.snapshot() {
@@ -375,16 +406,20 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
                 crate::options::DATA_INCREMENTAL_ENV
             );
         });
-        return 0;
+        return report;
     }
     let registry = TaskRegistry::global();
     let slots = crate::options::data_batch_workers();
     let mut in_flight: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
     let mut exclusive_in_flight = false;
-    let mut ran = 0usize;
     loop {
         while !exclusive_in_flight && in_flight.len() < slots {
-            if !crate::memory_accounting::may_dispatch() {
+            if !may_dispatch() {
+                // 已经冻结的批次必须正常 join；只在确实停派时交回受阻原因。
+                if in_flight.is_empty() {
+                    report.pressure_blocked = true;
+                    return report;
+                }
                 break;
             }
             if !crate::memory_accounting::database::admits(in_flight.len(), slots) {
@@ -415,7 +450,7 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
             break;
         }
         if let Some(completed) = in_flight.join_next().await {
-            ran += 1;
+            report.ran += 1;
             match completed {
                 Ok(true) => exclusive_in_flight = false,
                 Ok(false) => {}
@@ -427,7 +462,7 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
             beat();
         }
     }
-    ran
+    report
 }
 
 /// ADR-056 / spec 035 D10-A。ADR-011 只对旧的稳态 DESI 暂存窗口论证过并发。

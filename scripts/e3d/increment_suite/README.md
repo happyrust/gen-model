@@ -777,3 +777,16 @@ pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1 
   - `pwsh -NoProfile -NonInteractive -File scripts/e3d/increment_suite/Test-PortableRunner.ps1`
   - `pwsh -NoProfile -NonInteractive -File scripts/e3d/increment_suite/Test-PortableRvm.ps1`
 
+### 保存后的复核
+
+支管 M5 改挂、设备跨房和面板顶点编辑会在 SAVEWORK 后重新定位目标并查询结果。普通与便携宏都使用同一套日志判定。缺少回读、引用号变化、属主错误、楼层错误或局部顶点错误都会使写步失败。面板允许 Design 省略平面点的零高度，设备跨房必须显式给出高度。可在离线环境执行 Test-SuiteSavedEvidence.ps1 检查判定逻辑。
+
+房间回放的独立用例 room_structure_readonly_parity 在隔离副本上重放真实会话，以相同容差逐行比较增量与新库初始化的三张房间表。它仍会写入自己的测试副本，未发起受控房间重建。完整验收仍须通过 replay_ams8000_room_structure_chain，并使用服务端认可的外部短期票据。
+
+### AMS 源空间索引复验
+
+使用 Python 3.11 及以上版本，提供 e3d-write、e3d-descriptor、db_session_fixture、E3D 3.1 描述表以及 AMS 目录库 5052 和 7351。所有写操作都在脚本创建的独立副本上进行。先把 TEMP、TMP 和 TMPDIR 设为当前进程独占的非系统盘临时目录，确认实际路径、空间和写权限，再从仓库根运行。
+
+    python -B scripts/e3d/increment_suite/verify_ams_spatial.py --fixture $fixture --writer $writer --reader $reader --schema $schema --catalogue $ams5052 --catalogue $ams7351 --scratch $env:TEMP --out $newReport
+
+脚本从仓库的房间历史夹具切出 1718 和 1929，均先预演，再按 require 策略写入并回读 SPAMAP。前者检查相同位置的两条支管之间改挂 M5 时的属主变化、空间记录不变和复位。后者只接受该样本的 UTOP 平面矩形，按源属性独立计算八个角点，把世界包围盒随顶点一起提供给写入器，验证整表仅目标面板发生变化且复位后逐行一致。此检查不证明任意曲面轮廓的自动包围盒计算或原厂 Design 的执行结果。

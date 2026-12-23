@@ -1762,10 +1762,7 @@ pub(crate) async fn execute_model_only_body(
             }
         }
     };
-    failed |= settlement_failed
-        || units
-            .iter()
-            .any(|unit| unit.status != UnitGenStatus::Generated);
+    failed |= settlement_failed;
 
     registry.set_stage(&job.task_id, "post_generation_aabb");
     if !failed && let Err(error) = refresh_post_regen_aabbs_for(&side_actions).await {
@@ -1835,7 +1832,14 @@ fn task_worklist(
             folded.unresolved.len(), target, folded.unresolved
         ));
     }
-    forced.extend(job.regen_roots.iter().chain(&folded.roots).map(|root| UnitTask {
+    // 指定根和目录落款属于冻结右端。中间段只处理本段实际变更及持久交接，
+    // 不能提前消费一次性请求，也不能让余量丢失尚未交付的根。
+    let explicit = if target < job.end_sesno {
+        &[]
+    } else {
+        job.regen_roots.as_slice()
+    };
+    forced.extend(explicit.iter().chain(&folded.roots).map(|root| UnitTask {
         dbnum: job.dbnum,
         root_refno: root.refno.clone(),
         noun: root.noun.clone(),
@@ -2134,7 +2138,9 @@ pub(crate) fn window_remainder_batch(
         db_type: job.db_type.clone(),
         phase: job.phase,
         epoch_id: job.epoch_id,
-        intent: job.intent,
+        // 本次重建意图已在首段冻结时裁决。只续跑未提交的数据，不重开清库。
+        // 写入前让出也只来自 ApplyWindow，未执行的模型请求仍要随行。
+        intent: BatchIntent::ApplyWindow,
         model_start_sesno: job.model_start_sesno,
         path: job.path.clone(),
         file_name: job.file_name.clone(),
@@ -2143,7 +2149,7 @@ pub(crate) fn window_remainder_batch(
         previous_observed_sesno: job.previous_observed_sesno,
         first_pending_sesno_time: None,
         file_latest_sesno_time: None,
-        reinit_requested: job.reinit_cause == Some(aios_increment::ReinitCause::Manual),
+        reinit_requested: false,
         regen_roots: job.regen_roots.clone(),
         catalogue_stamps: job.catalogue_stamps.clone(),
     }
@@ -2659,7 +2665,7 @@ pub(crate) async fn execute_frozen_batch_body(
     side_effect_failed |= handoff_persist_failed
         || (matches!(model_progress.model_execution, Some(ExecutionState::Failed | ExecutionState::Incomplete))
             && model_progress.model_pending_reason != Some(ModelPendingReason::WindowRemainder));
-    let room_recompute = if defer_model_phase || settlement_failed || side_effect_failed {
+    let room_recompute = if defer_model_phase || side_effect_failed {
         None
     } else {
         admission.into_request(&side_actions, room_reference.as_ref())
@@ -2731,10 +2737,9 @@ pub(crate) async fn run_single_unit(
     task_id: &str,
     task: crate::runtime_exec::manual_update::UnitTask,
     progress: &Option<ManualUpdateProgress>,
-    warnings: &mut Vec<String>,
     emit_started: bool,
     rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
-) -> (ModelUnitResult, bool) {
+) -> ModelUnitResult {
     use crate::runtime_exec::manual_update::{
         emit, generate_unit_model_with_rooms, generation_root_lock,
     };
@@ -2757,9 +2762,7 @@ pub(crate) async fn run_single_unit(
         generate_unit_model_with_rooms(mgr, &task.root_refno, rooms).await
     };
     let generation_error = outcome.as_ref().err().map(|error| format!("{error:#}"));
-    // 没有 pending 行要收口了（ADR-072 D5）：单元清单就是真值，成败直接进回执；失败另写到
-    let settlement_failed = false;
-    let _ = warnings;
+    // 生成结果直接进回执，失败另记根账本。
     if let (Err(cause), Some(error)) = (&outcome, generation_error.as_deref()) {
         mark_generation_failed(
             task.dbnum,
@@ -2795,27 +2798,24 @@ pub(crate) async fn run_single_unit(
         },
     );
     registry.bump_units_done(task_id);
-    (
-        ModelUnitResult {
-            dbnum: task.dbnum,
-            root_refno: task.root_refno,
-            noun: task.noun,
-            status,
-            attempts,
-            message,
-            old_owner: task.old_owner,
-            new_owner: task.new_owner,
-            kind: UnitKind::Regen,
-            transform_fallback_reason: None,
-            unit_fallback_reason: None,
-            rooms_before: None,
-            rooms_after: None,
-            geometry_before: None,
-            geometry_after: None,
-            geometry_diff: None,
-        },
-        settlement_failed,
-    )
+    ModelUnitResult {
+        dbnum: task.dbnum,
+        root_refno: task.root_refno,
+        noun: task.noun,
+        status,
+        attempts,
+        message,
+        old_owner: task.old_owner,
+        new_owner: task.new_owner,
+        kind: UnitKind::Regen,
+        transform_fallback_reason: None,
+        unit_fallback_reason: None,
+        rooms_before: None,
+        rooms_after: None,
+        geometry_before: None,
+        geometry_after: None,
+        geometry_diff: None,
+    }
 }
 
 /// 两条便宜路（刚体前移 ADR-066 B6、单元级发布 ADR-080 D9）完成的根**就地**落库（× ADR-072 D4）：
@@ -2853,6 +2853,37 @@ pub(crate) async fn persist_republished_roots(
         .collect())
 }
 
+/// 快速发布的落库失败可由整根重算补齐。无论整组报错还是逐根报错，
+/// 这里仅产生回退原因，最终状态由重算回执和后续刷盘确认决定。
+fn republish_failures(
+    dbnum: u32,
+    operation: &str,
+    roots: Vec<String>,
+    persisted: anyhow::Result<std::collections::HashMap<String, String>>,
+    warnings: &mut Vec<String>,
+) -> std::collections::HashMap<String, String> {
+    persisted.unwrap_or_else(|error| {
+        warnings.push(format!(
+            "dbnum={dbnum} {operation}根落库报错，本组 {} 个单元回退整根重算: {error:#}",
+            roots.len()
+        ));
+        let reason = format!("persist error: {error:#}");
+        roots.into_iter().map(|root| (root, reason.clone())).collect()
+    })
+}
+
+fn retry_by_regeneration(
+    mut task: UnitTask,
+    reason: String,
+    fallback: &mut std::collections::HashMap<String, String>,
+) -> UnitTask {
+    fallback.insert(task.root_refno.clone(), reason);
+    // 已修改过的投影不能再套用另一种局部发布提示。
+    task.transform = None;
+    task.unit_publish = None;
+    task
+}
+
 /// 刚体前移分流（ADR-066 B6）：把 `task.transform.is_some()` 的单元交给便宜路执行体
 pub(crate) async fn run_rigid_motion_units(
     env: TaskEnv<'_>,
@@ -2863,15 +2894,10 @@ pub(crate) async fn run_rigid_motion_units(
     fallback_reason: &mut std::collections::HashMap<String, String>,
     warnings: &mut Vec<String>,
     task_rooms: &Option<Arc<crate::room::model::MemoryRoomCalculator>>,
-) -> (
-    Vec<ModelUnitResult>,
-    Vec<crate::runtime_exec::manual_update::UnitTask>,
-    bool,
-) {
+) -> (Vec<ModelUnitResult>, Vec<UnitTask>) {
     use crate::runtime_exec::manual_update::emit;
     let mut results = Vec::new();
     let mut requeue = Vec::new();
-    let mut settlement_failed = false;
 
     let service = match crate::model::service::E3dModelService::from_current().await
     {
@@ -2889,7 +2915,7 @@ pub(crate) async fn run_rigid_motion_units(
                 task.transform = None;
                 requeue.push(task);
             }
-            return (results, requeue, settlement_failed);
+            return (results, requeue);
         }
     };
 
@@ -2975,33 +3001,20 @@ pub(crate) async fn run_rigid_motion_units(
             .map(|task| task.root_refno.clone())
             .filter(|root| completed.contains(root) || replayed.contains(root))
             .collect();
+        let persisted =
+            persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await;
         let mut persist_failures =
-            match persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await
-            {
-                Ok(failures) => failures,
-                Err(error) => {
-                    warnings.push(format!(
-                        "dbnum={dbnum} 刚体前移根落库报错，本组 {} 个单元回退整根重算: {error:#}",
-                        landed_roots.len()
-                    ));
-                    settlement_failed = true;
-                    landed_roots
-                        .iter()
-                        .map(|root| (root.clone(), format!("persist error: {error:#}")))
-                        .collect()
-                }
-            };
+            republish_failures(dbnum, "刚体前移", landed_roots, persisted, warnings);
         for mut task in group {
             // 重放（回执已在 T）的根按完成计：投影一字未动，但落库 / 回执照做。
             let replay = replayed.contains(&task.root_refno);
             if completed.contains(&task.root_refno) || replay {
                 if let Some(error) = persist_failures.remove(&task.root_refno) {
-                    fallback_reason.insert(
-                        task.root_refno.clone(),
+                    requeue.push(retry_by_regeneration(
+                        task,
                         format!("persist transformed root: {error}"),
-                    );
-                    task.transform = None;
-                    requeue.push(task);
+                        fallback_reason,
+                    ));
                     continue;
                 }
                 emit(
@@ -3054,7 +3067,7 @@ pub(crate) async fn run_rigid_motion_units(
             }
         }
     }
-    (results, requeue, settlement_failed)
+    (results, requeue)
 }
 
 /// 单元级发布分流（ADR-080 D9）：把 `task.unit_publish.is_some()` 的单元交给单元级执行体
@@ -3067,15 +3080,10 @@ pub(crate) async fn run_unit_publish_units(
     fallback_reason: &mut std::collections::HashMap<String, String>,
     warnings: &mut Vec<String>,
     task_rooms: &Option<Arc<crate::room::model::MemoryRoomCalculator>>,
-) -> (
-    Vec<ModelUnitResult>,
-    Vec<crate::runtime_exec::manual_update::UnitTask>,
-    bool,
-) {
+) -> (Vec<ModelUnitResult>, Vec<UnitTask>) {
     use crate::runtime_exec::manual_update::emit;
     let mut results = Vec::new();
     let mut requeue = Vec::new();
-    let mut settlement_failed = false;
 
     let service = match crate::model::service::E3dModelService::from_current().await
     {
@@ -3093,7 +3101,7 @@ pub(crate) async fn run_unit_publish_units(
                 task.unit_publish = None;
                 requeue.push(task);
             }
-            return (results, requeue, settlement_failed);
+            return (results, requeue);
         }
     };
 
@@ -3190,32 +3198,19 @@ pub(crate) async fn run_unit_publish_units(
             .map(|task| task.root_refno.clone())
             .filter(|root| completed.contains(root) || replayed.contains(root))
             .collect();
+        let persisted =
+            persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await;
         let mut persist_failures =
-            match persist_republished_roots(env, dbnum, &landed_roots, task_rooms.as_deref()).await
-            {
-                Ok(failures) => failures,
-                Err(error) => {
-                    warnings.push(format!(
-                        "dbnum={dbnum} 单元级发布根落库报错，本组 {} 个单元回退整根重算: {error:#}",
-                        landed_roots.len()
-                    ));
-                    settlement_failed = true;
-                    landed_roots
-                        .iter()
-                        .map(|root| (root.clone(), format!("persist error: {error:#}")))
-                        .collect()
-                }
-            };
+            republish_failures(dbnum, "单元级发布", landed_roots, persisted, warnings);
         for mut task in group {
             let replay = replayed.contains(&task.root_refno);
             if completed.contains(&task.root_refno) || replay {
                 if let Some(error) = persist_failures.remove(&task.root_refno) {
-                    fallback_reason.insert(
-                        task.root_refno.clone(),
+                    requeue.push(retry_by_regeneration(
+                        task,
                         format!("persist unit-published root: {error}"),
-                    );
-                    task.unit_publish = None;
-                    requeue.push(task);
+                        fallback_reason,
+                    ));
                     continue;
                 }
                 emit(
@@ -3280,7 +3275,7 @@ pub(crate) async fn run_unit_publish_units(
             }
         }
     }
-    (results, requeue, settlement_failed)
+    (results, requeue)
 }
 
 /// Fresh roots share one generator pass; retries remain isolated.
@@ -3299,11 +3294,11 @@ pub(crate) async fn run_unit_worklist(
 ) -> (Vec<ModelUnitResult>, bool) {
     use crate::runtime_exec::manual_update::{emit, generation_root_lock};
 
-    registry.set_unit_totals(task_id, worklist.len() as u32);
+    let planned = worklist.len();
+    registry.set_unit_totals(task_id, planned as u32);
     let started = std::time::Instant::now();
     let dbnum = worklist.first().map(|task| task.dbnum);
     let mut results = Vec::with_capacity(worklist.len());
-    let mut settlement_failed = false;
 
     if let Some(reason) = rooms.unavailable()
         && !worklist.is_empty()
@@ -3457,7 +3452,7 @@ pub(crate) async fn run_unit_worklist(
     let mut fallback_reason: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if !transform_tasks.is_empty() {
-        let (mut transform_results, requeue, transform_settlement_failed) = run_rigid_motion_units(
+        let (mut transform_results, requeue) = run_rigid_motion_units(
             env,
             transform_tasks,
             registry,
@@ -3468,7 +3463,6 @@ pub(crate) async fn run_unit_worklist(
             &task_rooms,
         )
         .await;
-        settlement_failed |= transform_settlement_failed;
         worklist.extend(requeue);
         results.append(&mut transform_results);
     }
@@ -3480,7 +3474,7 @@ pub(crate) async fn run_unit_worklist(
     let mut unit_fallback_reason: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     if !unit_tasks.is_empty() {
-        let (mut unit_results, requeue, unit_settlement_failed) = run_unit_publish_units(
+        let (mut unit_results, requeue) = run_unit_publish_units(
             env,
             unit_tasks,
             registry,
@@ -3491,7 +3485,6 @@ pub(crate) async fn run_unit_worklist(
             &task_rooms,
         )
         .await;
-        settlement_failed |= unit_settlement_failed;
         worklist.extend(requeue);
         results.append(&mut unit_results);
     }
@@ -3618,9 +3611,6 @@ pub(crate) async fn run_unit_worklist(
                         evidence,
                     );
                 }
-                if !success {
-                    settlement_failed = true;
-                }
                 emit(
                     progress,
                     ManualUpdateEvent::ModelUnitFinished {
@@ -3666,18 +3656,16 @@ pub(crate) async fn run_unit_worklist(
 
     let mut singles = singles.into_iter();
     while let Some(task) = singles.next() {
-        let (result, failed) = run_single_unit(
+        let result = run_single_unit(
             mgr,
             registry,
             task_id,
             task,
             progress,
-            warnings,
             true,
             task_rooms.clone(),
         )
         .await;
-        settlement_failed |= failed;
         if pace && !singles.as_slice().is_empty() {
             pressure
                 .after_group(generated_roots(std::slice::from_ref(&result)))
@@ -3756,7 +3744,12 @@ pub(crate) async fn run_unit_worklist(
             started.elapsed().as_millis()
         );
     }
-    (results, settlement_failed)
+    let failed = worklist_failed(planned, &results);
+    (results, failed)
+}
+
+fn worklist_failed(planned: usize, results: &[ModelUnitResult]) -> bool {
+    results.len() != planned || results.iter().any(|unit| unit.status != UnitGenStatus::Generated)
 }
 
 /// 一次增量批次的完成行（issue #12）。
@@ -4012,8 +4005,12 @@ pub(crate) async fn idle_round(mgr: &Arc<AiosDBManager>, _registry: &'static Tas
         }
     }
     // 最后一页执行期间可能已有新批次入队。这里直接认领并跑掉。
-    let claimed_batches = drain_queue_until_empty(mgr).await;
-    let data_outcome = idle_outcome(false, false, false, claimed_batches);
+    let drained = runner::drain_ready_batches(mgr).await;
+    // 不能把被拦下的余量当作已收敛。恢复通知由主循环消费。
+    if drained.pressure_blocked || !crate::memory_accounting::may_dispatch() {
+        return;
+    }
+    let data_outcome = idle_outcome(false, false, false, drained.ran);
     // 空间树在 `persist_roots_batched` 落完那一刻就地收敛，没有 pending 的空间意图行可等。
     let spatial_pending = false;
     let outcome = data_outcome;

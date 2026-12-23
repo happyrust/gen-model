@@ -365,15 +365,16 @@ pub(crate) async fn stream_frozen_into_on(
     .then(|| Arc::new(Mutex::new(Vec::new())));
     // 入库进度（spec 041）：只有初始化作用域里的第一条流计数。阻塞线程不继承 task-local，在这里先拿到。
     let progress = ingest_progress::current().filter(|progress| progress.claim_data_stream());
+    // 同步解析器只与异步转发端交接一笔，不持有写入 lane 或跨运行时等待预算。
+    // 取消本任务会丢弃接收端，阻塞中的解析器也会退出。
+    let (handoff, jobs) = flume::bounded(0);
     let parser = {
         let frozen = frozen.clone();
         let db_type = db_type.clone();
-        let sender = sender.clone();
         let uda_keys = uda_keys.clone();
         let dependency_seeds = dependency_seeds.clone();
         let hierarchy = hierarchy.clone();
         let progress = progress.clone();
-        // 文件 I/O + 解码是同步的 CPU 活，放阻塞池；有界队列的同步 `send` 只阻塞这条阻塞线程，
         tokio::task::spawn_blocking(move || {
             stream_baseline_with_progress(
                 &frozen,
@@ -392,14 +393,14 @@ pub(crate) async fn stream_frozen_into_on(
                         &uda_keys,
                         &dependency_seeds,
                         hierarchy.as_deref(),
-                        &sender,
+                        &handoff,
                         progress.as_deref(),
                     )
                 },
             )
         })
     };
-    let stats = parsed_or_lane_gone(parser, sender).await?;
+    let stats = parsed_or_lane_gone(parser, jobs, sender).await?;
 
     // 闭包缺失（库不在 MDB / 元素不在）只出声；解析器本身出错按基线失败处理（缺依赖的基线
     let seeds = std::mem::take(
@@ -442,34 +443,30 @@ pub(crate) async fn stream_frozen_into_on(
     })
 }
 
-/// 解析线程还没收尾时，隔多久看一眼写入 lane 还在不在（[`parsed_or_lane_gone`]）。
-const LANE_GONE_POLL: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// 等解析线程收尾、交出它的结果；写入 lane 先没了（写者丢了接收端：库连接断了提前收工，或写者自己没了）
+/// 先接完解析器交出的所有事务，再读解析结果。写者退出或等待超时都会关闭交接通道。
 async fn parsed_or_lane_gone<T>(
-    mut parser: tokio::task::JoinHandle<anyhow::Result<T>>,
+    parser: tokio::task::JoinHandle<anyhow::Result<T>>,
+    jobs: flume::Receiver<WriteJob>,
     sender: &LaneSender,
 ) -> anyhow::Result<T> {
-    let mut poll = tokio::time::interval(LANE_GONE_POLL);
-    let joined = loop {
-        tokio::select! {
-            biased;
-            joined = &mut parser => break joined,
-            _ = poll.tick() => {
-                if sender.is_disconnected() {
-                    anyhow::bail!("基线收集停下：写入 lane 已停收，没等解析线程收尾");
-                }
-            }
+    tokio::select! {
+        biased;
+        () = sender.closed() => {
+            anyhow::bail!("基线收集停下：写入 lane 已停收，没等解析线程收尾");
         }
-    };
-    match joined {
-        Ok(Ok(stats)) => Ok(stats),
-        Ok(Err(error)) => Err(error.context("基线收集失败")),
-        Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
+        result = async {
+            while let Ok(job) = jobs.recv_async().await {
+                sender.send_async(job).await.context("baseline dispatch failed")?;
+            }
+            match parser.await {
+                Ok(stats) => stats.context("基线收集失败"),
+                Err(join_error) => anyhow::bail!("基线收集失败: baseline task panicked: {join_error}"),
+            }
+        } => result,
     }
 }
 
-/// 一块基线元素 → 若干笔事务 → lane。队列满 / 写者退出以 `Err` 冒出 sink，让 `stream_baseline`
+/// 一块基线元素渲染为若干笔事务，逐笔交给异步转发端。
 fn dispatch_chunk(
     chunk: &BaselineChunk,
     dbnum: u32,
@@ -477,7 +474,7 @@ fn dispatch_chunk(
     uda_keys: &UdaKeyMap,
     dependency_seeds: &Mutex<BTreeSet<RefU64>>,
     hierarchy: Option<&Mutex<Vec<crate::store_ops::tree_idx::Element>>>,
-    sender: &LaneSender,
+    handoff: &flume::Sender<WriteJob>,
     progress: Option<&IngestProgress>,
 ) -> anyhow::Result<()> {
     for ignored in &chunk.ignored {
@@ -529,13 +526,14 @@ fn dispatch_chunk(
     for ((index, sql), units) in transactions.into_iter().enumerate().zip(units) {
         // 队列满了这里就等写者：这一格的累计用时就是解析被属性 lane 拖住的时间。
         let _send_probe = crate::bench_probe::span("init.attr.lane_send");
-        sender
-            .send(
+        handoff
+            .send_timeout(
                 WriteJob::new(
                     sql,
                     format!("element batch dbnum={dbnum} chunk-first={first} tx#{index}"),
                 )
                 .with_units(units),
+                crate::store_ops::persist_writer::ENQUEUE_TIMEOUT,
             )
             .map_err(|error| anyhow::anyhow!("baseline dispatch failed: {error}"))?;
     }
@@ -987,6 +985,8 @@ mod tests {
     async fn the_stream_stops_waiting_for_the_parser_once_the_lane_is_gone() {
         use std::time::Duration;
         let (sender, receiver) = LaneSender::channel(1);
+        let (handoff, jobs) = flume::bounded(0);
+        drop(handoff);
         let (release, parked) = std::sync::mpsc::channel::<()>();
         let parser = tokio::task::spawn_blocking(move || {
             let _ = parked.recv();
@@ -995,7 +995,7 @@ mod tests {
         drop(receiver);
         let waited = tokio::time::timeout(
             Duration::from_secs(5),
-            parsed_or_lane_gone(parser, &sender),
+            parsed_or_lane_gone(parser, jobs.clone(), &sender),
         )
         .await;
         let _ = release.send(());
@@ -1004,24 +1004,66 @@ mod tests {
 
         let (sender, _receiver) = LaneSender::channel(1);
         let parser = tokio::task::spawn_blocking(|| Ok::<_, anyhow::Error>(7_u32));
-        assert_eq!(parsed_or_lane_gone(parser, &sender).await.unwrap(), 7);
+        assert_eq!(parsed_or_lane_gone(parser, jobs.clone(), &sender).await.unwrap(), 7);
         let parser =
             tokio::task::spawn_blocking(|| -> anyhow::Result<u32> { anyhow::bail!("坏块") });
         assert_eq!(
-            format!("{:#}", parsed_or_lane_gone(parser, &sender).await.unwrap_err()),
+            format!("{:#}", parsed_or_lane_gone(parser, jobs.clone(), &sender).await.unwrap_err()),
             "基线收集失败: 坏块"
         );
+    }
 
-        let body = include_str!("baseline_ingest.rs")
-            .split_once("pub(crate) async fn stream_frozen_into_on(")
-            .expect("stream_frozen_into_on")
-            .1
-            .split_once("async fn parsed_or_lane_gone<")
-            .expect("the parser wait follows").0;
-        assert!(
-            body.contains("parsed_or_lane_gone(parser, sender).await?"),
-            "解析线程经 parsed_or_lane_gone 等，不直接 await"
+    #[tokio::test]
+    async fn writer_exit_releases_the_parser_while_the_lane_is_full() {
+        use std::time::Duration;
+
+        let (sender, receiver) = LaneSender::channel(1);
+        sender.send_async(WriteJob::new("one", "first")).await.unwrap();
+        let (handoff, jobs) = flume::bounded(0);
+        let (accepted, pending) = tokio::sync::oneshot::channel();
+        let (stopped, stopped_rx) = tokio::sync::oneshot::channel();
+        let parser = tokio::task::spawn_blocking(move || {
+            handoff.send_timeout(WriteJob::new("two", "waiting"), Duration::from_secs(5))?;
+            accepted.send(()).unwrap();
+            let result = handoff.send_timeout(WriteJob::new("three", "next"), Duration::from_secs(5));
+            let _ = stopped.send(matches!(result, Err(flume::SendTimeoutError::Disconnected(_))));
+            Ok(())
+        });
+        let forward = parsed_or_lane_gone(parser, jobs, &sender);
+        let interrupt = async {
+            pending.await.unwrap();
+            drop(receiver);
+        };
+        let (result, ()) = tokio::join!(forward, interrupt);
+        assert!(result.is_err());
+        assert!(tokio::time::timeout(Duration::from_secs(2), stopped_rx).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn parser_handoff_forwards_every_transaction_in_order_before_returning() {
+        let (sender, mut receiver) = LaneSender::channel(1);
+        let (handoff, jobs) = flume::bounded(0);
+        let parser = tokio::task::spawn_blocking(move || {
+            for i in 0..4 {
+                handoff.send_timeout(
+                    WriteJob::new(format!("RETURN {i};"), "test"),
+                    std::time::Duration::from_secs(5),
+                )?;
+            }
+            Ok(4)
+        });
+        let (parsed, ()) = tokio::join!(
+            parsed_or_lane_gone(parser, jobs, &sender),
+            async {
+                for i in 0..4 {
+                    let queued = receiver.recv().await.unwrap();
+                    let job: &WriteJob = std::borrow::Borrow::borrow(&queued);
+                    assert_eq!(job.sql, format!("RETURN {i};"));
+                }
+            },
         );
+        assert_eq!(parsed.unwrap(), 4);
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

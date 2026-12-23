@@ -510,6 +510,7 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
     };
     for origin in ["ordinary", "explicit", "cascade", "handoff"] {
         let mut job = test_window(plain.dbnum);
+        job.end_sesno = 42;
         let mut cascade = Vec::new();
         let mut handoff = FoldedRoots::default();
         match origin {
@@ -548,6 +549,134 @@ fn test_window(dbnum: u32) -> FrozenBatch {
         model_start_sesno: None, path: "test-desi".into(), file_name: "test-desi".into(),
         start_sesno: 42, end_sesno: 43, previous_observed_sesno: 41, frozen_source_token: None,
         reinit_cause: None, regen_roots: vec![], catalogue_stamps: Default::default(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_interruption_retries_dispatch_before_idle_or_phase_rescan() {
+    let blocked = runner::DrainReport { ran: 1, pressure_blocked: true };
+    let empty = runner::DrainReport::default();
+    let wake = tokio::sync::Notify::new();
+    let start = tokio::time::Instant::now();
+    // 已经恢复，无需等待下一次压力变化，直接重试派发。
+    assert!(blocked.retry_before_maintenance(true, wake.notified()).await);
+    assert!(!empty.retry_before_maintenance(true, wake.notified()).await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // 即便派发时没遇到高压，在维护前升压也必须拦住两种重扫。
+    let mut wait = Box::pin(empty.retry_before_maintenance(false, wake.notified()));
+    assert!(futures::poll!(&mut wait).is_pending());
+    wake.notify_one();
+    assert!(wait.await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(blocked.retry_before_maintenance(false, wake.notified()).await);
+    assert_eq!(start.elapsed(), IDLE_WAKE);
+}
+
+#[test]
+fn split_windows_consume_reinit_once_and_force_explicit_roots_at_the_frozen_end() {
+    use aios_increment::{RegenRoot, ReinitCause};
+    use aios_increment::discovery::{ReinitWipeDecision, reinit_wipe_decision};
+
+    let host = IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    );
+    let mut first = window_remainder_batch(&test_window(8191), 0, 46);
+    first.intent = BatchIntent::Reinitialize;
+    first.reinit_requested = true;
+    first.model_start_sesno = Some(40);
+    first.regen_roots = vec![RegenRoot { refno: "16777216/5".into(), noun: "BRAN".into() }];
+    first.catalogue_stamps.insert(7000, 12);
+    let _ = host.enqueue(&first, false);
+    let mut job = host.freeze_next().unwrap();
+    assert_eq!(job.reinit_cause, Some(ReinitCause::Manual));
+    for end in [42, 44] {
+        let ordinary = unit_task(0, "16777216/3");
+        let units = task_worklist(&job, end, vec![ordinary.clone()], vec![], &[], None, &mut vec![]);
+        assert_eq!(units, [ordinary]);
+        let id = requeue_window_remainder(&host, &job, end, 46).unwrap();
+        host.finish(job.dbnum);
+        job = host.freeze_next().unwrap();
+        assert_eq!(job.task_id, id);
+        assert_eq!(job.intent, BatchIntent::ApplyWindow);
+        assert_eq!(job.reinit_cause, None);
+        assert_eq!(reinit_wipe_decision(job.reinit_cause, None, false), ReinitWipeDecision::Proceed);
+        assert_eq!((job.start_sesno, job.end_sesno), (end + 1, 46));
+        assert_eq!(job.model_start_sesno, Some(40));
+        assert_eq!(job.catalogue_stamps, first.catalogue_stamps);
+        assert_eq!(job.regen_roots, first.regen_roots);
+    }
+    let work = task_worklist(&job, 46, vec![], vec![], &[], None, &mut vec![]);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].root_refno, "16777216/5");
+    assert_eq!(work[0].source_end_sesno, 46);
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[]), None);
+    let generated = unit(&work[0].root_refno, UnitGenStatus::Generated);
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[generated]), Some(first.catalogue_stamps));
+    host.finish(job.dbnum);
+}
+
+#[test]
+fn continuation_does_not_cancel_a_new_manual_reinit() {
+    let host = IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    );
+    let mut first = window_remainder_batch(&test_window(8191), 41, 45);
+    let _ = host.enqueue(&first, false);
+    let running = host.freeze_next().unwrap();
+    first.intent = BatchIntent::Reinitialize;
+    first.reinit_requested = true;
+    let requested = host.enqueue(&first, false).info.task_id;
+    assert_eq!(requeue_window_remainder(&host, &running, 42, 45), Some(requested.clone()));
+    host.finish(running.dbnum);
+    let next = host.freeze_next().unwrap();
+    assert_eq!(next.task_id, requested);
+    assert_eq!(next.intent, BatchIntent::Reinitialize);
+    assert_eq!(next.reinit_cause, Some(aios_increment::ReinitCause::Manual));
+    host.finish(next.dbnum);
+}
+
+#[test]
+fn republish_errors_settle_only_from_final_regeneration_results() {
+    use crate::model_domain::rigid_motion::TransformUnit;
+    use crate::runtime_exec::manual_update::UnitPublishHint;
+    for operation in ["刚体前移", "单元级发布"] {
+        let roots = vec!["16777216/3".to_string(), "16777216/5".to_string()];
+        let mut warnings = vec![];
+        let mut failures = republish_failures(
+            8191, operation, roots.clone(), Err(anyhow::anyhow!("injected")), &mut warnings,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(operation));
+        let mut reasons = std::collections::HashMap::new();
+        let mut receipts = vec![];
+        for root in &roots {
+            let task = UnitTask {
+                transform: Some(TransformUnit {
+                    root_refno: root.clone(), noun: "BRAN".into(), source_start_sesno: 41, anchors: vec![],
+                }),
+                unit_publish: Some(UnitPublishHint { source_start_sesno: 41, no_model_only: true }),
+                ..unit_task(0, root)
+            };
+            let retry = retry_by_regeneration(task, failures.remove(root).unwrap(), &mut reasons);
+            assert!(retry.transform.is_none() && retry.unit_publish.is_none());
+            assert!(reasons[root].contains("injected"));
+            assert!(worklist_failed(roots.len(), &receipts));
+            receipts.push(unit(root, UnitGenStatus::Generated));
+        }
+        assert!(!worklist_failed(roots.len(), &receipts));
+        assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &receipts));
+        receipts[1].status = UnitGenStatus::Failed;
+        assert!(worklist_failed(roots.len(), &receipts));
+        assert!(!batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &receipts));
+        let partial = [(roots[0].clone(), "first failed".into())].into_iter().collect();
+        let failures = republish_failures(8191, operation, roots, Ok(partial), &mut warnings);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["16777216/3"], "first failed");
     }
 }
 

@@ -914,12 +914,12 @@ impl Service {
                     .send()
                     .await
                     .unwrap();
+                super::auth::assert_authorized(reply.status().as_u16(), route);
                 (
                     reply.status().as_u16(),
                     reply.json::<Value>().await.unwrap(),
                 )
             });
-            super::auth::assert_authorized(response.0, route);
             assert_eq!(response.0, 503, "{route}: {response:?}");
             assert_eq!(
                 response.1["code"], "room_reference_pending",
@@ -1325,13 +1325,14 @@ impl Service {
             let start = std::sync::Arc::new(tokio::sync::Barrier::new(count));
             for _ in 0..count {
                 let start = start.clone();
+                let route = route.to_owned();
                 let request = super::auth::attach(self.client.post(&url)).json(&body).timeout(Duration::from_secs(120));
                 requests.spawn(async move {
                     start.wait().await;
                     let response = request.send().await.expect("burst request");
                     let status = response.status();
+                    super::auth::assert_authorized(status.as_u16(), &route);
                     let value = response.json::<Value>().await.expect("receipt");
-                    super::auth::assert_authorized(status.as_u16(), "并发回放");
                     assert_eq!(status.as_u16(), 202, "{value}");
                     value
                 });

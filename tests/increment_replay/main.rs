@@ -421,7 +421,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
     problems
 }
 
-fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
+fn run_case(env: &Env, case: &Case, continuous_updates: bool, comparison: RoomComparison) {
     let run_dir = repo().join("output/increment-replay").join(format!(
         "{}-{}",
         case.name,
@@ -682,9 +682,12 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
         .map(|companion| (companion.dbnum, companion.start))
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
-    let load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
+    let mut load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
     let mut paused_at_finish = false;
     for step in &case.steps {
+        if let Some(load) = &mut load {
+            load.assert_running(&service);
+        }
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
             break;
@@ -1109,7 +1112,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool) {
     // 服务随 Drop 按句柄杀掉；工作文件留在终态，下一条用例 init 前删掉重写（`clear_for_replay_init`）。
     drop(service);
     for check in &fresh_room_checks {
-        assert_rooms_equal_fresh_init(env, case, &run_dir, check);
+        assert_rooms_equal_fresh_init(env, case, &run_dir, check, comparison);
     }
     // 全新初始化使用单独的运行目录。先完成业务对拍，最后只检查原增量进程的耗时。
     if case.budget_gate {
@@ -1128,7 +1131,13 @@ fn room_table_sizes(tables: &RoomTables) -> String {
 /// `rooms_equal_fresh_init`：把工作文件重置到那一步的时刻，另起一台空库的后端从零初始化，等房间收敛后读三张房间表，
 /// 与增量那台当时记下的逐行对拍（`room_tables_differ`）。
 /// 这一台的派生配置、监听名单、额外环境变量与增量那台相同；用例的 `seed` 不重放（那是给目录落款这类前置状态用的，
-fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: &FreshRoomCheck) {
+fn assert_rooms_equal_fresh_init(
+    env: &Env,
+    case: &Case,
+    run_dir: &Path,
+    check: &FreshRoomCheck,
+    comparison: RoomComparison,
+) {
     let what = format!("全新初始化对拍 @ {}", check.to);
     let name = run_dir
         .file_name()
@@ -1204,6 +1213,24 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     service.wait_rooms_settled(Duration::from_secs(300), &what);
     let fresh = service.room_tables();
     let fresh_log = service.stdout_path.clone();
+    let problems = room_tables_differ(&check.tables, &fresh, ROOM_TABLE_TOLERANCE);
+    assert!(
+        problems.is_empty(),
+        "[{what}] 增量跑出来的房间表和全新初始化的不一样（主库 {} 在会话 {}，伙伴库 {:?}）：\n{}\n全新初始化那一台的日志 {}",
+        case.dbnum,
+        check.to,
+        check.companions,
+        problems.join("\n"),
+        fresh_log.display()
+    );
+    eprintln!(
+        "  [{what}] 三张房间表与全新初始化逐行相同（{}）",
+        room_table_sizes(&fresh)
+    );
+    if comparison == RoomComparison::FreshOnly {
+        eprintln!("  [{what}] 仅核对增量与空库初始化，未请求受控重建");
+        return;
+    }
     let prior = service.get("health").unwrap()["room_build"]["reinit"]["started_at"].clone();
     let receipt = service.post("rooms/rebuild", serde_json::json!({}));
     assert_eq!(receipt["status"], "accepted", "{receipt}");
@@ -1239,21 +1266,6 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     }
     let differences=room_tables_differ(&check.tables,&rebuilt,ROOM_TABLE_TOLERANCE);
     assert!(differences.is_empty(),"[{what}] 增量与房间重建不一致 {differences:?}");
-
-    let problems = room_tables_differ(&check.tables, &fresh, ROOM_TABLE_TOLERANCE);
-    assert!(
-        problems.is_empty(),
-        "[{what}] 增量跑出来的房间表和全新初始化的不一样（主库 {} 在会话 {}，伙伴库 {:?}）：\n{}\n全新初始化那一台的日志 {}",
-        case.dbnum,
-        check.to,
-        check.companions,
-        problems.join("\n"),
-        fresh_log.display()
-    );
-    eprintln!(
-        "  [{what}] 三张房间表与全新初始化逐行相同（{}）",
-        room_table_sizes(&fresh)
-    );
 }
 
 fn assert_no_reparse_parent(project_root: &Path, relative: &str) {
@@ -1346,7 +1358,24 @@ fn load_named_case(file: &str) -> Case {
     case
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomComparison {
+    FreshAndRebuilt,
+    FreshOnly,
+}
+
 fn run_named(file: &str, continuous_updates: bool) {
+    run_named_comparison(file, continuous_updates, RoomComparison::FreshAndRebuilt);
+}
+
+/// 独立验证增量与空库初始化的三张房间表。标准回放仍须另行完成受控重建。
+#[test]
+#[ignore = "需要隔离工程、独立 RocksDB 和房间会话夹具，串行运行"]
+fn room_structure_readonly_parity() {
+    run_named_comparison("ams8000-room-structure-chain.json", false, RoomComparison::FreshOnly);
+}
+
+fn run_named_comparison(file: &str, continuous_updates: bool, comparison: RoomComparison) {
     let env = environment().unwrap_or_else(|reason| {
         panic!(
             "无法运行回放用例 {file}：{reason}\n\
@@ -1382,7 +1411,7 @@ fn run_named(file: &str, continuous_updates: bool) {
         // 预留 Windows 下 fresh 对拍目录与模型产物临时文件的路径长度。
         case.name = case.name.replace("ams8000-stress-", "load-");
     }
-    run_case(&env, &case, continuous_updates);
+    run_case(&env, &case, continuous_updates, comparison);
 }
 
 macro_rules! replay_cases {

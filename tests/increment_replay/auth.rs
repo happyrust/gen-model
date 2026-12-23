@@ -1,13 +1,16 @@
 //! Only attach fresh, externally issued tickets to guarded requests to the
 //! loopback test service. No ticket material may enter test logs or DB traffic.
 use reqwest::header::{AUTHORIZATION, HeaderValue};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const TICKET_FILE: &str = "AIOS_REPLAY_TICKET_FILE";
 
 fn read_ticket(path: &Path) -> Result<HeaderValue, &'static str> {
     let canonical = path.canonicalize().map_err(|_| "无法解析回放票据路径")?;
-    if !path.is_absolute() || canonical.starts_with(super::harness::repo()) || path.is_symlink() {
+    let repo = super::harness::repo()
+        .canonicalize()
+        .map_err(|_| "无法解析仓库路径")?;
+    if !path.is_absolute() || canonical.starts_with(repo) || path.is_symlink() {
         return Err("请使用仓库外的绝对票据路径");
     }
     let file = std::fs::File::open(canonical).map_err(|_| "无法打开回放票据文件")?;
@@ -37,11 +40,20 @@ fn read_ticket(path: &Path) -> Result<HeaderValue, &'static str> {
     Ok(header)
 }
 
+pub(crate) fn ticket_file() -> Option<PathBuf> {
+    std::env::var_os(TICKET_FILE).map(PathBuf::from)
+}
+
 pub(crate) fn attach(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let Some(path) = std::env::var_os(TICKET_FILE) else {
-        return request;
-    };
-    let value = read_ticket(Path::new(&path)).unwrap_or_else(|msg| panic!("{msg}"));
+    attach_from(request, ticket_file().as_deref())
+}
+
+pub(crate) fn attach_from(
+    request: reqwest::RequestBuilder,
+    path: Option<&Path>,
+) -> reqwest::RequestBuilder {
+    let Some(path) = path else { return request };
+    let value = read_ticket(path).unwrap_or_else(|msg| panic!("{TICKET_FILE}：{msg}"));
     request.header(AUTHORIZATION, value)
 }
 
@@ -76,6 +88,15 @@ mod tests {
         assert!(read_ticket(file.path()).is_err());
         std::fs::write(file.path(), vec![b'x'; 16385]).unwrap();
         assert!(read_ticket(file.path()).is_err());
+    }
+
+    #[test]
+    fn a_repository_file_is_never_a_ticket() {
+        let path = super::super::harness::repo().join("Cargo.toml");
+        assert_eq!(
+            read_ticket(&path).unwrap_err(),
+            "请使用仓库外的绝对票据路径"
+        );
     }
 
     #[test]

@@ -132,7 +132,7 @@ async fn exercise(mode: &str) {
     }
     if mode == "queued" {
         use crate::store_ops::persist_writer::{LaneSender, WriteJob};
-        let (sender, rx) = LaneSender::channel(1);
+        let (sender, mut rx) = LaneSender::channel(1);
         let publication = Arc::new(state::ModelPublication::begin().await);
         let sender = sender.with_lifetime(publication.clone());
         sender
@@ -141,7 +141,7 @@ async fn exercise(mode: &str) {
             .unwrap();
         drop(sender);
         drop(publication);
-        let queued = rx.recv_async().await.unwrap();
+        let queued = rx.recv().await.unwrap();
         assert!(state::try_lock_snapshot().is_none());
         drop(queued);
         assert!(state::try_lock_snapshot().is_some());

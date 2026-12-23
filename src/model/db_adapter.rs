@@ -43,6 +43,7 @@ use surrealdb::sql::{
 use crate::store_ops::dbnum_state::escape_surql_str;
 use crate::model_domain::generation_root::refno_from_e3d;
 use crate::model::mesh_store::geometry_record_id;
+use crate::model::geometry_input::GeometryInput;
 use crate::model::types::{f32_values, geometry_source_refno, parse_refno, transform_value};
 use crate::model::memory_store::{
     ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionScope, RootReceipt, packed_refno,
@@ -298,32 +299,38 @@ pub(crate) async fn commit_publication_transaction(
     .await
 }
 
-/// 把一批记录按 [`PERSIST_CHUNK`] 条切开渲染，返回 `(条数, SQL)`。
-fn render_record_chunks(
-    records: &[ProjectedGeometry],
-    mode: WriteMode,
-    tube_slots: &mut BTreeMap<(u32, u32), usize>,
-) -> anyhow::Result<Vec<(usize, String)>> {
-    let mut rendered = Vec::new();
-    let mut pending = VecDeque::from_iter(records.chunks(PERSIST_CHUNK.max(1)));
-    while let Some(chunk) = pending.pop_front() {
-        let mut slots = tube_slots.clone();
-        let sql = render_chunk(chunk, mode, &mut slots)?;
-        if sql.len() > PUBLICATION_STATEMENT_HARD_CAP && chunk.len() > 1 {
-            let (left, right) = chunk.split_at(chunk.len() / 2);
-            pending.push_front(right);
-            pending.push_front(left);
-            continue;
+impl GeometryInput {
+    /// 把一批记录按 [`PERSIST_CHUNK`] 条切开渲染，返回 `(条数, SQL)`。
+    fn render_record_chunks(
+        &self,
+        records: &[ProjectedGeometry],
+        mode: WriteMode,
+        tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    ) -> anyhow::Result<Vec<(usize, String)>> {
+        let mut rendered = Vec::new();
+        let mut pending = VecDeque::from_iter(records.chunks(PERSIST_CHUNK.max(1)));
+        while let Some(chunk) = pending.pop_front() {
+            let mut slots = tube_slots.clone();
+            let mut sql = render_chunk(chunk, mode, &mut slots, &self.field)?;
+            if rendered.is_empty() {
+                sql.push_str(&self.insert);
+            }
+            if sql.len() > PUBLICATION_STATEMENT_HARD_CAP && chunk.len() > 1 {
+                let (left, right) = chunk.split_at(chunk.len() / 2);
+                pending.push_front(right);
+                pending.push_front(left);
+                continue;
+            }
+            anyhow::ensure!(
+                sql.len() <= PUBLICATION_STATEMENT_HARD_CAP,
+                "single geometry record renders to {} bytes, over the {PUBLICATION_STATEMENT_HARD_CAP} byte transaction cap",
+                sql.len()
+            );
+            *tube_slots = slots;
+            rendered.push((chunk.len(), sql));
         }
-        anyhow::ensure!(
-            sql.len() <= PUBLICATION_STATEMENT_HARD_CAP,
-            "single geometry record renders to {} bytes, over the {PUBLICATION_STATEMENT_HARD_CAP} byte transaction cap",
-            sql.len()
-        );
-        *tube_slots = slots;
-        rendered.push((chunk.len(), sql));
+        Ok(rendered)
     }
-    Ok(rendered)
 }
 
 /// 把渲好的块按条数装进一串事务：`prelude`（分支重置 / 整片删 / 清边）进第一笔，
@@ -1321,7 +1328,9 @@ async fn persist_group(
         };
         // 渲染是本地的：这一根切不开、单条记录就超上限，后面拼什么都救不回来。这里就判掉，
         // （`oversized_local_publication_is_blocked_before_database_io`）。
-        let mut rendered = render_record_chunks(&live.claimed, mode, &mut tube_slots)
+        let input = GeometryInput::of(live.share.receipt.as_ref())
+            .context(DeterministicPublicationFailure)?;
+        let mut rendered = input.render_record_chunks(&live.claimed, mode, &mut tube_slots)
             .with_context(|| format!("render root {}", live.share.root))
             .context(DeterministicPublicationFailure)?;
         let aux = render_root_auxiliary_sql(
@@ -1582,7 +1591,8 @@ async fn persist_root_impl(
         WriteMode::Incremental
     };
     let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
-    let mut pieces = render_record_chunks(&records, mode, &mut tube_slots)?;
+    let input = GeometryInput::of(receipt.as_ref())?;
+    let mut pieces = input.render_record_chunks(&records, mode, &mut tube_slots)?;
     // `pe_ptset` 行跟在最后一块几何后面、同一笔事务（与 `persist_group` 同一条规矩）：只有带回执、且内存里有点集条目的根才渲。
     let source_sesno = if reconciliation_ready {
         receipt.as_ref().map(|receipt| receipt.source_sesno)
@@ -1702,8 +1712,20 @@ pub enum WriteMode {
 /// 管身的关系 id 是**分支全局**连号的（`tubi_relate:[pe:⟨branch⟩,n]`），所以同一分支的几段
 /// 必须一起渲染，且渲染前要先发一条分支重置——否则上一轮的高号段留在库里。
 pub fn render_records(records: &[ProjectedGeometry], mode: WriteMode) -> anyhow::Result<String> {
-    let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
-    render_chunk(records, mode, &mut tube_slots)
+    render_published_records(records, mode, None)
+}
+
+pub(super) fn render_published_records(
+    records: &[ProjectedGeometry],
+    mode: WriteMode,
+    receipt: Option<&RootReceipt>,
+) -> anyhow::Result<String> {
+    let input = GeometryInput::of(receipt)?;
+    let mut sql = render_chunk(records, mode, &mut BTreeMap::new(), &input.field)?;
+    if !records.is_empty() {
+        sql.push_str(&input.insert);
+    }
+    Ok(sql)
 }
 
 /// A rolled-back transaction reports generic failures before the statement that
@@ -1728,8 +1750,8 @@ fn check_publication_response(mut response: surrealdb::Response) -> anyhow::Resu
 /// memory projection.
 pub fn render_spooled_root(store: &ModelMemoryStore, root: RefNo) -> anyhow::Result<String> {
     let records = store.records_of_root(ProjectionScope::Current, root);
-    // 回执只作前置校验（没回执的根不是一份完整投影，不许渲成整根替换）；库里没有逐根的章
-    // 可盖（`gen_root` 退役，ADR-079）。
+    // 无回执时拒绝整根替换。只持久化几何引用的原输入，不写逐根的章
+    // （`gen_root` 退役，ADR-079）。
     let receipt = store
         .receipt(ProjectionScope::Current, root)
         .with_context(|| format!("model root {root} has no publication receipt"))?;
@@ -1740,7 +1762,7 @@ pub fn render_spooled_root(store: &ModelMemoryStore, root: RefNo) -> anyhow::Res
         .map(|record| record.source_refno)
         .collect::<Vec<_>>();
     statements.push_str(&render_tube_branch_resets(&branches));
-    statements.push_str(&render_records(&records, WriteMode::Initial)?);
+    statements.push_str(&render_published_records(&records, WriteMode::Initial, Some(&receipt))?);
     // `pe_ptset` 行随整根替换走镜像：内存里有这根的点集条目才清旧写新（没条目 = 这一世没带过，镜像上那份不动）。
     if let Some(point_sets) = store.point_sets_of_root(ProjectionScope::Current, root) {
         statements.push_str(&crate::model::ptset_rows::render_root_clear(root));
@@ -1917,6 +1939,7 @@ fn render_chunk(
     records: &[ProjectedGeometry],
     mode: WriteMode,
     tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    input_field: &str,
 ) -> anyhow::Result<String> {
     let mut statements = String::new();
     if mode == WriteMode::Incremental {
@@ -1930,7 +1953,7 @@ fn render_chunk(
     }
     let mut batch = RowBatch::default();
     for record in records {
-        collect_record(&mut batch, record, tube_slots)?;
+        collect_record(&mut batch, record, tube_slots, input_field)?;
     }
     statements.push_str(&batch.render());
     Ok(statements)
@@ -1992,6 +2015,7 @@ fn collect_record(
     batch: &mut RowBatch,
     record: &ProjectedGeometry,
     tube_slots: &mut BTreeMap<(u32, u32), usize>,
+    input_field: &str,
 ) -> anyhow::Result<()> {
     let id = record.record_id.as_str();
     let id_sql = sql_string(bracketed_id(id)?);
@@ -2015,7 +2039,7 @@ fn collect_record(
     // Plant UI 的平表快路（`query_insts_flat`）读的是 `inst_relate` 行上的这两个字段：
     // 三件（`aabb_d` / `world_trans_d` / 显示集）齐活的行零解引用零子查询直接成型。显示集在正体行上是
     // `insts_flat`；烘焙行只写 `booled_id`——读端按 booled 优先（Plant UI `flat_display`），同一个网格键不写两遍。
-    let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}");
+    let flat_copies = format!("aabb_d:{world_bounds},world_trans_d:{world_transform}{input_field}");
 
     if let ProjectedShape::Canonical { local_bounds, .. } = &record.shape {
         batch.aabb.insert(mesh_id.to_owned(), format!(

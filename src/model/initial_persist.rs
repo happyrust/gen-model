@@ -10,7 +10,7 @@ use e3d_io::refno::RefNo;
 
 use crate::model::db_adapter::{
     PUBLICATION_STATEMENT_HARD_CAP, WriteMode, collect_spatial_index_update,
-    publication_transaction, render_records, render_root_auxiliary_sql,
+    publication_transaction, render_published_records, render_root_auxiliary_sql,
 };
 use crate::model::memory_store::{ProjectionCommit, RootReceipt};
 use crate::room::model::{MemoryRoomCalculator, ElementRoomEdge, RoomInput, merge_root_edges};
@@ -111,7 +111,7 @@ fn render_root_with_history(
     let mut body = if records.is_empty() {
         String::new()
     } else {
-        render_records(records, WriteMode::Initial)
+        render_published_records(records, WriteMode::Initial, Some(receipt))
             .map_err(|error| format!("render root {root}: {error:#}"))?
     };
     drop(records_probe);
@@ -556,29 +556,39 @@ mod tests {
         assert!(error.contains("no receipt"), "{error}");
     }
 
-    /// 只有几何行与 `spatial_epoch`，一个 `LET $mt` 都没有。
-    #[test]
-    fn a_model_target_never_reaches_the_transaction_text() {
+    /// 逐根成败留在进程内。模型输入按内容共享，回灌必须拿到当时的依赖版本。
+    #[tokio::test]
+    async fn cold_hydrate_recovers_only_the_input_that_produced_the_rows() {
         use crate::model::types::{ModelFileTarget, ModelTarget};
         let target = ModelTarget {
             project: "AMS".into(),
             design: ModelFileTarget {
-                dbnum: 7997,
+                dbnum: ROOT.dbno(),
                 db_type: "DESI".into(),
-                file: "ams7997".into(),
+                file: "models\\plant's\\ams7997".into(),
                 session: 42,
                 digest: "abc".into(),
             },
-            catalogue: Vec::new(),
+            catalogue: vec![ModelFileTarget {
+                dbnum: 7000,
+                db_type: "CATA".into(),
+                file: "catalogue".into(),
+                session: 7,
+                digest: "original".into(),
+            }],
             template_attlib_digest: "t".into(),
             generator_fingerprint: "g".into(),
             tessellation_profile: "p".into(),
         };
-        let mut a = commit(ROOT, 1);
+        let mut a = commit(ROOT, 2);
         a.receipt.as_mut().unwrap().1.model_target = Some(target.clone());
+        for record in &mut a.upserts {
+            record.dbnum = ROOT.dbno();
+        }
         let mut b = commit(OTHER, 1);
-        b.receipt.as_mut().unwrap().1.model_target = Some(target);
-        let slice = render_slice(7997, &[(ROOT, a), (OTHER, b)], None, default_transaction_cap());
+        b.upserts[0].dbnum = OTHER.dbno();
+        b.receipt.as_mut().unwrap().1.model_target = Some(target.clone());
+        let slice = render_slice(ROOT.dbno(), &[(ROOT, a), (OTHER, b)], None, default_transaction_cap());
         let sql = &slice.transactions[0].sql;
         for forbidden in [
             "LET $mt",
@@ -589,6 +599,139 @@ mod tests {
             assert!(!sql.contains(forbidden), "{forbidden} in {sql}");
         }
         assert_eq!(slice.transactions[0].roots, vec![ROOT, OTHER]);
+        let db = database("cold_input").await;
+        db.query(sql.as_str()).await.unwrap().check().unwrap();
+        let roots = [ROOT, OTHER];
+        let load = || crate::model::durable_root_hydrate::load_on(&db, &roots);
+        let images = load().await.unwrap();
+        for root in [ROOT, OTHER] {
+            let receipt = &images[&root].as_ref().unwrap().receipt;
+            assert_eq!(receipt.model_target.as_ref(), Some(&target));
+            assert_eq!(receipt.source_sesno, 42);
+        }
+        assert_eq!(count(&db, "SELECT count() AS n FROM model_input GROUP ALL;").await, 1);
+
+        // 旧格式写入完整载荷。仍可验证和恢复，丢失版本的新版记录不能被误认成旧格式。
+        let legacy_payload = serde_json::to_string(&target).unwrap();
+        let legacy_key = aios_increment::surql::sha256_hex(legacy_payload.as_bytes());
+        db.query("CREATE type::thing('model_input', $key) SET payload = $payload;
+                  UPDATE inst_relate UNSET input_version WHERE input_sha256 = $key;")
+            .bind(("key", legacy_key)).bind(("payload", legacy_payload))
+            .await.unwrap().check().unwrap();
+        let legacy = load().await.unwrap();
+        assert_eq!(legacy[&OTHER].as_ref().unwrap().receipt.model_target.as_ref(), Some(&target));
+
+        // 同一根混入不同目录版本时，不让另一件的目标为它背书。
+        let mut replacement = commit(ROOT, 1);
+        replacement.upserts[0].dbnum = ROOT.dbno();
+        let mut second = target.clone();
+        second.catalogue[0].session += 1;
+        replacement.receipt.as_mut().unwrap().1.model_target = Some(second);
+        let sql = render_published_records(
+            &replacement.upserts,
+            WriteMode::Incremental,
+            replacement.receipt.as_ref().map(|(_, receipt)| receipt),
+        ).unwrap();
+        db.query(sql).await.unwrap().check().unwrap();
+        let images = load().await.unwrap();
+        assert!(images[&ROOT].as_ref().unwrap().receipt.model_target.is_none());
+
+        // 丢一件的输入标识，不能拿同根另一件或其他根的标识补上。
+        db.query("UPDATE inst_relate:⟨24383_73948⟩ UNSET input_sha256;")
+            .await.unwrap().check().unwrap();
+        let images = load().await.unwrap();
+        assert!(images[&ROOT].as_ref().unwrap().receipt.model_target.is_none());
+        assert_eq!(images[&OTHER].as_ref().unwrap().receipt.model_target.as_ref(), Some(&target));
+
+        // 即使内容仍是一份结构完整的目标，也不能信任不再匹配摘要的替换件。
+        let mut changed = target;
+        changed.catalogue[0].session += 1;
+        db.query("UPDATE model_input SET payload = $changed;")
+            .bind(("changed", serde_json::to_string(&changed).unwrap()))
+            .await.unwrap().check().unwrap();
+        let images = load().await.unwrap();
+        assert!(images[&OTHER].as_ref().unwrap().receipt.model_target.is_none());
+        db.query("DELETE model_input;").await.unwrap().check().unwrap();
+        let images = load().await.unwrap();
+        assert!(images[&OTHER].as_ref().unwrap().receipt.model_target.is_none());
+    }
+
+    #[tokio::test]
+    async fn cold_hydrate_tracks_the_last_batch_input_for_geometry_and_implied_tubes() {
+        use crate::model::{
+            db_adapter::{PersistTarget, persist_roots_batched},
+            durable_root_hydrate::load_on,
+            memory_store::{ModelMemoryStore, ProjectedTube, ProjectionScope},
+            types::{ModelFileTarget, ModelTarget, PersistMedium},
+        };
+        let db = database("cold_batch").await;
+        let store = ModelMemoryStore::default();
+        let dbnum = ROOT.dbno();
+        let mut candidate = commit(ROOT, 2);
+        let tube = &mut candidate.upserts[1];
+        let from = RefNo::new(ROOT.word0, 10);
+        let to = RefNo::new(ROOT.word0, 20);
+        tube.tube = Some(ProjectedTube { route_ordinal: 0, from, to, invalid: false });
+        tube.geometry_id = GeometryId::ImpliedTube {
+            container_refno: ROOT.to_string(),
+            route_ordinal: 0,
+            from_refno: from.to_string(),
+            to_refno: to.to_string(),
+        };
+        tube.source_refno = ROOT;
+        tube.record_id = crate::model::mesh_store::geometry_record_id(&tube.geometry_id, ROOT);
+        tube.noun = "TUBI".into();
+        for row in &mut candidate.upserts {
+            row.dbnum = dbnum;
+        }
+        for session in 42..=65 {
+            let mut current = candidate.clone();
+            let target = ModelTarget {
+                project: "AMS".into(),
+                design: ModelFileTarget {
+                    dbnum,
+                    db_type: "DESI".into(),
+                    file: "design".into(),
+                    session,
+                    digest: format!("file-{session}"),
+                },
+                catalogue: Vec::new(),
+                template_attlib_digest: "template".into(),
+                generator_fingerprint: "build".into(),
+                tessellation_profile: "profile".into(),
+            };
+            let receipt = &mut current.receipt.as_mut().unwrap().1;
+            receipt.source_sesno = session;
+            receipt.model_target = Some(target.clone());
+            store.commit(ProjectionScope::Current, vec![current]);
+            let result = persist_roots_batched(
+                PersistTarget::new(&db, PersistMedium::Mem),
+                &store, dbnum, &[ROOT], None,
+            ).await.unwrap();
+            assert!(result.failed.is_empty(), "{:?}", result.failed);
+            let loaded = load_on(&db, &[ROOT]).await.unwrap();
+            let image = loaded[&ROOT].as_ref().unwrap();
+            assert_eq!(image.receipt.model_target.as_ref(), Some(&target));
+            assert_eq!(image.receipt.source_sesno, session);
+            assert_eq!(image.records.len(), 2);
+            assert!(image.records.iter().any(|r| r.tube.is_some()));
+            assert!(image.records.iter().all(|r| r.source_sesno == 42));
+        }
+        // 24 次保存共用一份依赖，仍保留原设计版本。任一管段的版本缺失或伪造都不能回灌。
+        assert_eq!(count(&db, "SELECT count() AS n FROM model_input GROUP ALL;").await, 1);
+        db.query("UPDATE tubi_relate UNSET input_version;").await.unwrap().check().unwrap();
+        let loaded = load_on(&db, &[ROOT]).await.unwrap();
+        assert!(loaded[&ROOT].as_ref().unwrap().receipt.model_target.is_none());
+        let key: Option<String> = db.query("SELECT VALUE <string>record::id(id) FROM model_input LIMIT 1;")
+            .await.unwrap().check().unwrap().take(0).unwrap();
+        let altered = serde_json::to_string(&(key.unwrap(), 66, "file-66")).unwrap();
+        db.query("UPDATE inst_relate SET input_version = $v; UPDATE tubi_relate SET input_version = $v;")
+            .bind(("v", altered)).await.unwrap().check().unwrap();
+        let loaded = load_on(&db, &[ROOT]).await.unwrap();
+        assert!(loaded[&ROOT].as_ref().unwrap().receipt.model_target.is_none());
+        db.query("UPDATE tubi_relate UNSET input_sha256;").await.unwrap().check().unwrap();
+        let loaded = load_on(&db, &[ROOT]).await.unwrap();
+        assert!(loaded[&ROOT].as_ref().unwrap().receipt.model_target.is_none());
     }
 
     /// 本库 `pe` 为 0、模型面却留着一行带几何指针、没有 `model_sesno` 的 legacy `inst_relate`（T-D-6）。

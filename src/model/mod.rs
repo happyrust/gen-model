@@ -2,6 +2,7 @@
 
 /// 持久库里一根的投影按需装回内存（刚体前移 / 单元增量的冷根）。不把整片作用域装进内存。
 pub(crate) mod durable_root_hydrate;
+mod geometry_input;
 pub mod mesh_store;
 pub(crate) mod mesh_journal;
 pub mod service;
