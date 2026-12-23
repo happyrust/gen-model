@@ -40,6 +40,7 @@ pub(super) struct Run {
 #[cfg(test)]
 thread_local! {
     static REPORT_BASE:tempfile::TempDir=tempfile::tempdir().unwrap();
+    static FINDINGS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -269,6 +270,15 @@ impl Run {
 }
 
 pub fn detail(id: &str) -> anyhow::Result<Value> {
+    let summary = unchecked_summary(id)?;
+    if summary["v2_verdict"] == "passed" {
+        return checked(id, summary).map(|report| report.summary);
+    }
+    Ok(summary)
+}
+
+// 仅供 detail 和随即核验证据的调用方使用。每次请求都重新读盘。
+fn unchecked_summary(id: &str) -> anyhow::Result<Value> {
     if let Some(r) = lock().active.values().find(|r| r.ticket.run_id == id) {
         return Ok(r.summary());
     }
@@ -281,9 +291,7 @@ pub fn detail(id: &str) -> anyhow::Result<Value> {
         v["legacy_read_only"] = json!(true);
         v.as_object_mut().unwrap().remove("v2_verdict");
     } else if v["v2_verdict"] == "passed" {
-        // 磁盘上的摘要与明细可能在任务结束后被分别移动或截断。
-        // 再次对外展示通过之前，校验原始字节和逐项结论。
-        return checked(id, v).map(|report| report.summary);
+        anyhow::ensure!(v["status"] == "completed", "任务未完整执行");
     }
     if matches!(
         v["status"].as_str(),
@@ -349,6 +357,8 @@ pub fn cancel(id: &str) -> anyhow::Result<Value> {
 fn checked(id: &str, summary: Value) -> anyhow::Result<Checked> {
     anyhow::ensure!(summary["run_id"] == id, "摘要编号不符");
     let file = std::fs::File::open(dir(id)?.join("findings.jsonl"))?;
+    #[cfg(test)]
+    FINDINGS_READS.set(FINDINGS_READS.get() + 1);
     evidence::check(summary, std::io::BufReader::new(file))
 }
 
@@ -392,23 +402,108 @@ fn plan_for(id: &str, summary: Value) -> anyhow::Result<Value> {
         report.trusted(),
         !stale.is_empty(),
     );
+    let repair = repair_state(id)?;
+    let reason = match repair["status"].as_str() {
+        Some("interrupted") => Some("修复中断，请重新复核整库，确认后再重算"),
+        Some(_) => Some("此报告已有修复回执"),
+        None => blocker,
+    };
     Ok(
         json!({"run_id":id,"dbnum":report.summary["dbnum"],"scope":"whole_library",
-        "can_recompute":blocker.is_none(), "reason":blocker,"stale_elements":stale,
-        "other_findings":report.items.len()-stale.len(),"repair":repair_state(id)?}),
+        "can_recompute":reason.is_none(), "reason":reason,"stale_elements":stale,
+        "other_findings":report.items.len()-stale.len(),"repair":repair}),
     )
 }
 
 pub fn repair_plan(id: &str) -> anyhow::Result<Value> {
-    plan_for(id, detail(id)?)
+    plan_for(id, unchecked_summary(id)?)
 }
 
 fn repair_state(id: &str) -> anyhow::Result<Value> {
+    use std::fs::{File, TryLockError};
+    use std::io::ErrorKind;
     let file = dir(id)?.join("repair.json");
-    if !file.exists() {
-        return Ok(Value::Null);
+    let parse = |bytes: &[u8]| -> anyhow::Result<Value> {
+        let state = strict_json::parse(bytes)?;
+        anyhow::ensure!(
+            state["status"].is_string() && state.get("run_id").is_none_or(|run| run == id),
+            "修复回执状态或编号无效"
+        );
+        Ok(state)
+    };
+    let mut state = match std::fs::read(&file) {
+        Ok(bytes) => parse(&bytes)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Value::Null),
+        Err(e) => return Err(e.into()),
+    };
+    if state["status"] != "running" {
+        return Ok(state);
     }
-    Ok(strict_json::parse(&std::fs::read(file)?)?)
+
+    // 单独锁定稳定文件，避免替换回执时丢锁。读者共享锁，不能互相冒充写者。
+    match File::open(file.with_extension("lock")) {
+        Ok(owner) => match owner.try_lock_shared() {
+            Ok(()) => {
+                // 初读后写者可能已经发布最终回执再释放锁。
+                state = parse(&std::fs::read(&file)?)?;
+            }
+            Err(TryLockError::WouldBlock) => return Ok(state),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => {} // 旧版回执
+        Err(e) => return Err(e.into()),
+    }
+    if state["status"] == "running" {
+        state["status"] = json!("interrupted");
+        state["requires_new_audit"] = json!(true);
+        state["detail"] = json!(if state["stamped"] == true {
+            "重算已完成，复验回执未确认，请重新复核整库"
+        } else {
+            "重算结果未确认，请重新复核整库"
+        });
+    }
+    Ok(state)
+}
+
+struct RepairWriter {
+    file: PathBuf,
+    _owner: std::fs::File,
+}
+
+impl RepairWriter {
+    fn begin(id: &str, dbnum: u32) -> anyhow::Result<(Self, Value)> {
+        let directory = dir(id)?;
+        let file = directory.join("repair.json");
+        let owner = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(file.with_extension("lock"))?;
+        owner.try_lock()?;
+        let accepted = json!({"status":"running","phase":"accepted","run_id":id,"dbnum":dbnum});
+        // 即使旧进程退出，原报告的回执也永久占用这次写入资格。
+        let mut receipt = tempfile::NamedTempFile::new_in(directory)?;
+        receipt.write_all(&serde_json::to_vec(&accepted)?)?;
+        receipt.as_file().sync_all()?;
+        receipt.persist_noclobber(&file)?;
+        Ok((
+            Self {
+                file,
+                _owner: owner,
+            },
+            accepted,
+        ))
+    }
+
+    fn publish(&self, state: &Value) -> std::io::Result<()> {
+        let temp = self.file.with_extension("tmp");
+        let mut out = std::fs::File::create_new(&temp)?;
+        out.write_all(state.to_string().as_bytes())?;
+        out.sync_all()?;
+        drop(out);
+        std::fs::rename(temp, &self.file)
+    }
 }
 
 pub fn diff(id: &str) -> anyhow::Result<Value> {
@@ -420,8 +515,8 @@ pub fn diff(id: &str) -> anyhow::Result<Value> {
         id != next && state["status"] == "rechecking",
         "复验编号无效"
     );
-    let before = checked(id, detail(id)?)?;
-    let after = checked(next, detail(next)?)?;
+    let before = checked(id, unchecked_summary(id)?)?;
+    let after = checked(next, unchecked_summary(next)?)?;
     before.diff(&after)
 }
 
@@ -434,21 +529,36 @@ pub async fn repair(id: String, dbnum: u32) -> anyhow::Result<Value> {
     ) {
         anyhow::bail!(reason);
     }
-    let guard = crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await;
+    // 已受理的请求只读回执，无需等待重算释放库锁。新写入在库锁内核对证据。
+    let guard = if dir(&id)?.join("repair.json").try_exists()? {
+        None
+    } else {
+        Some(crate::store_ops::commit_locks::lock_dbnum_task(dbnum).await)
+    };
     let source = id.clone();
     let (original, plan) = tokio::task::spawn_blocking(move || {
-        let original = detail(&source)?;
+        let original = unchecked_summary(&source)?;
         let plan = plan_for(&source, original.clone())?;
         Ok::<_, anyhow::Error>((original, plan))
     })
     .await??;
     anyhow::ensure!(
-        plan["dbnum"] == dbnum && plan["can_recompute"] == true,
+        plan["dbnum"] == dbnum
+            && original["status"] == "completed"
+            && original["legacy_read_only"] != true,
         "无法按此报告重算指定库"
     );
     if let Some(existing) = plan["repair"].as_object() {
+        anyhow::ensure!(
+            existing.get("dbnum").is_none_or(|n| n == dbnum),
+            "修复回执库号不符"
+        );
         return Ok(Value::Object(existing.clone()));
     }
+    anyhow::ensure!(
+        guard.is_some() && plan["can_recompute"] == true,
+        "无法按此报告重算指定库"
+    );
     crate::room::gate::require_room_resident_ready().map_err(anyhow::Error::msg)?;
     let current = crate::room::edge_recompute::TaskRoomCalculator::freeze();
     anyhow::ensure!(
@@ -459,15 +569,19 @@ pub async fn repair(id: String, dbnum: u32) -> anyhow::Result<Value> {
         "复核后数据已变更，请重新复核"
     );
     anyhow::ensure!(!lock().active.contains_key(&dbnum), "该库正在复核");
-    let file = dir(&id)?.join("repair.json");
-    let accepted = json!({"status":"running","run_id":id,"dbnum":dbnum});
-    std::fs::File::create_new(&file)?.write_all(&serde_json::to_vec(&accepted)?)?;
+    let (writer, accepted) = RepairWriter::begin(&id, dbnum)?;
     tokio::spawn(async move {
         let result =
             crate::room::recompute::recompute_dbnum_room_edges_tracked(dbnum, "room_audit_repair")
                 .await;
         drop(guard);
         let state = if result.stamped {
+            let checkpoint = json!({"status":"running","run_id":id,"dbnum":dbnum,
+                "phase":"recomputed","stamped":true});
+            if let Err(e) = writer.publish(&checkpoint) {
+                lock().last_error = Some(format!("修复进度写入失败 {e}"));
+                return;
+            }
             match super::start(dbnum).await {
                 Ok(run) => json!({"status":"rechecking","recheck":run.run_id}),
                 Err(e) => json!({"status":"recheck_failed","error":e.to_string()}),
@@ -475,10 +589,7 @@ pub async fn repair(id: String, dbnum: u32) -> anyhow::Result<Value> {
         } else {
             json!({"status":"failed","detail":result.detail})
         };
-        let temp = file.with_extension("tmp");
-        if let Err(e) =
-            std::fs::write(&temp, state.to_string()).and_then(|_| std::fs::rename(temp, file))
-        {
+        if let Err(e) = writer.publish(&state) {
             lock().last_error = Some(format!("修复状态写入失败 {e}"));
         }
     });
@@ -635,6 +746,146 @@ mod tests {
         let old = detail(id).unwrap();
         assert_eq!(old["legacy_read_only"], true);
         assert!(old.get("v2_verdict").is_none());
+    }
+
+    fn passed_report(id: &str) -> PathBuf {
+        let fixture = strict_json::parse(include_bytes!(
+            "../../../tests/fixtures/room-audit/verification-v1.json"
+        ))
+        .unwrap();
+        let mut summary = fixture["summary"].clone();
+        summary["run_id"] = json!(id);
+        let (_, rows) = fixture["findings"]
+            .as_str()
+            .unwrap()
+            .split_once('\n')
+            .unwrap();
+        let rows = format!("{}\n{rows}", evidence::manifest(&summary));
+        summary["findings_sha256"] = json!(hex::encode(Sha256::digest(rows.as_bytes())));
+        let path = dir(id).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("findings.jsonl"), rows).unwrap();
+        std::fs::write(path.join("summary.json"), summary.to_string()).unwrap();
+        path
+    }
+
+    #[test]
+    fn repair_orphan_is_interrupted_on_repeated_reads_without_rewriting_the_receipt() {
+        let path = passed_report("11");
+        let receipt = path.join("repair.json");
+        let accepted = json!({"run_id":"11","dbnum":1,"status":"running"});
+        std::fs::write(&receipt, accepted.to_string()).unwrap();
+        for _ in 0..2 {
+            let plan = repair_plan("11").unwrap();
+            assert_eq!(plan["repair"]["status"], "interrupted");
+            assert_eq!(plan["repair"]["run_id"], "11");
+            assert_eq!(plan["repair"]["dbnum"], 1);
+            assert_eq!(plan["repair"]["requires_new_audit"], true);
+            assert_eq!(plan["can_recompute"], false);
+            assert!(plan["repair"].get("stamped").is_none());
+            assert_eq!(
+                std::fs::read_to_string(&receipt).unwrap(),
+                accepted.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn repair_owner_is_live_until_release_and_unpublished_recheck_is_not_proof() {
+        let path = passed_report("12");
+        let owner = std::fs::File::create_new(path.join("repair.lock")).unwrap();
+        owner.try_lock().unwrap();
+        let checkpoint = json!({"run_id":"12","dbnum":1,"status":"running",
+            "phase":"recomputed","stamped":true});
+        std::fs::write(path.join("repair.json"), checkpoint.to_string()).unwrap();
+        std::fs::write(
+            path.join("repair.tmp"),
+            r#"{"status":"rechecking","recheck":"13"}"#,
+        )
+        .unwrap();
+        assert_eq!(repair_plan("12").unwrap()["repair"], checkpoint);
+        drop(owner);
+        let plan = repair_plan("12").unwrap();
+        assert_eq!(plan["repair"]["status"], "interrupted");
+        assert_eq!(plan["repair"]["phase"], "recomputed");
+        assert_eq!(plan["repair"]["stamped"], true);
+        assert!(plan["repair"].get("recheck").is_none());
+        assert!(!plan["can_recompute"].as_bool().unwrap());
+        assert!(diff("12").is_err());
+    }
+
+    #[test]
+    fn passed_plan_reads_once_and_revalidates_changed_files_on_the_next_request() {
+        let path = passed_report("14");
+        FINDINGS_READS.set(0);
+        assert_eq!(repair_plan("14").unwrap()["run_id"], "14");
+        assert_eq!(FINDINGS_READS.get(), 1);
+        std::fs::write(path.join("findings.jsonl"), b"{").unwrap();
+        assert!(repair_plan("14").is_err());
+        passed_report("14");
+        let mut summary = detail("14").unwrap();
+        summary["schema_version"] = json!(2);
+        std::fs::write(path.join("summary.json"), summary.to_string()).unwrap();
+        let plan = repair_plan("14").unwrap();
+        assert_eq!(plan["legacy_read_only"], true);
+        assert_eq!(plan["can_recompute"], false);
+    }
+
+    #[test]
+    fn passed_diff_reads_each_report_once_and_rechecks_both_on_later_requests() {
+        let before = passed_report("15");
+        let after = passed_report("16");
+        let state = json!({"status":"rechecking","recheck":"16"});
+        std::fs::write(before.join("repair.json"), state.to_string()).unwrap();
+        FINDINGS_READS.set(0);
+        assert_eq!(diff("15").unwrap()["recheck"], "16");
+        assert_eq!(FINDINGS_READS.get(), 2);
+        std::fs::write(after.join("findings.jsonl"), b"{").unwrap();
+        assert!(diff("15").is_err());
+        passed_report("16");
+        let mut summary = detail("15").unwrap();
+        summary["oracle_version"] = json!("old");
+        std::fs::write(before.join("summary.json"), summary.to_string()).unwrap();
+        assert!(diff("15").is_err());
+    }
+
+    #[test]
+    fn published_repair_is_final_after_owner_release_and_duplicate_claim() {
+        passed_report("19");
+        let (writer, _) = RepairWriter::begin("19", 1).unwrap();
+        let state = json!({"status":"rechecking","recheck":"20"});
+        writer.publish(&state).unwrap();
+        drop(writer);
+        assert!(RepairWriter::begin("19", 1).is_err());
+        assert_eq!(repair_plan("19").unwrap()["repair"], state);
+    }
+
+    #[test]
+    fn repair_writeback_failure_and_duplicate_claim_preserve_the_last_checkpoint() {
+        let path = passed_report("17");
+        let (writer, accepted) = RepairWriter::begin("17", 1).unwrap();
+        assert_eq!(repair_state("17").unwrap(), accepted);
+        assert!(RepairWriter::begin("17", 1).is_err());
+        let checkpoint = json!({"status":"running","run_id":"17","dbnum":1,
+            "phase":"recomputed","stamped":true});
+        writer.publish(&checkpoint).unwrap();
+        std::fs::create_dir(path.join("repair.tmp")).unwrap();
+        assert!(
+            writer
+                .publish(&json!({"status":"rechecking","recheck":"18"}))
+                .is_err()
+        );
+        assert_eq!(repair_state("17").unwrap(), checkpoint);
+        drop(writer);
+        assert!(RepairWriter::begin("17", 1).is_err());
+        let state = repair_state("17").unwrap();
+        assert_eq!(state["status"], "interrupted");
+        assert_eq!(state["stamped"], true);
+        assert!(state.get("recheck").is_none());
+        assert_eq!(
+            std::fs::read_to_string(path.join("repair.json")).unwrap(),
+            checkpoint.to_string()
+        );
     }
 
     #[test]
