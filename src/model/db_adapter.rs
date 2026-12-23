@@ -189,7 +189,7 @@ pub async fn sweep_legacy_prefixes(target: PersistTarget<'_>) -> anyhow::Result<
     Ok(())
 }
 
-/// 把一个库当前投影里的每一根都对齐进库，一根一笔事务。
+/// 把一个库当前投影里的每一根都对齐进库，按根分块提交。
 /// **持久介质上别直接调它。** 那一档 durable 行只过 write-behind 那道缝（ADR-071），后台
 /// `read or write conflict` 把整笔推掉。要等行落下来用
 pub async fn persist_dbnum(dbnum: u32) -> anyhow::Result<PersistedRows> {
@@ -212,7 +212,7 @@ pub async fn persist_dbnum(dbnum: u32) -> anyhow::Result<PersistedRows> {
     Ok(total)
 }
 
-/// [`persist_root`] 的可注入形态：落库目标与存储都由调用方给。一根一笔事务。
+/// [`persist_root`] 的可注入形态：落库目标与存储都由调用方给。按根分块提交。
 pub async fn persist_root_on(
     target: PersistTarget<'_>,
     store: &ModelMemoryStore,
@@ -481,7 +481,7 @@ impl RootShare {
 struct LiveShare<'a> {
     share: &'a RootShare,
     /// 本根自己的完整记录，保持投影顺序。跨根重复依靠幂等写收敛；事务成功前不传播认领。
-    claimed: Vec<ProjectedGeometry>,
+    claimed: &'a [ProjectedGeometry],
     /// 这一根两张房间边的语句（`;\n` 收尾；没有计算器或没有几何时为空）。
     room_statements: String,
     /// 算出来的成员边数（`room_relate`）。
@@ -561,11 +561,11 @@ fn room_stage_one<'a>(
 ) -> Result<LiveShare<'a>, (RefNo, String)> {
     {
         // 每根事务携带自己的全集。祖先根失败后，随后嵌套根仍能独立写下共享记录与房间边。
-        let claimed = share.records.clone();
+        let claimed = share.records.as_slice();
         let (room_statements, room_edges, room_source) = match rooms {
             Some(calculator) if !claimed.is_empty() => {
                 let room_records = if share.other_placements.is_empty() {
-                    std::borrow::Cow::Borrowed(claimed.as_slice())
+                    std::borrow::Cow::Borrowed(claimed)
                 } else {
                     std::borrow::Cow::Owned(claimed.iter().chain(&share.other_placements).cloned().collect::<Vec<_>>())
                 };
@@ -577,7 +577,7 @@ fn room_stage_one<'a>(
                         .and_then(|receipt| receipt.room.as_ref())
                         .filter(|_| share.other_placements.is_empty()),
                     calculator.resident_generation(),
-                    &claimed,
+                    claimed,
                 );
                 let (edges, source) = match carried {
                     Some(edges) => (edges, RoomEdgeSource::Carried),
@@ -596,7 +596,7 @@ fn room_stage_one<'a>(
                     },
                 };
                 (
-                    calculator.render_root_room_edges(&claimed, &edges),
+                    calculator.render_root_room_edges(claimed, &edges),
                     edges.len(),
                     source,
                 )
@@ -1272,6 +1272,38 @@ fn append_to_last_piece(pieces: &mut Vec<(usize, String)>, sql: String) {
     }
 }
 
+fn replacement_prelude(
+    group: &[LiveShare<'_>],
+    sliced_roots: &[i64],
+    branches: &BTreeSet<(u32, u32)>,
+    cleared_room_edges: &[RefnoEnum],
+) -> String {
+    let mut prelude = String::new();
+    // 整片删与分支重置都只删关系行本身：管身的盒与变换以 `aabb_d` / `world_trans_d` 值字段
+    // 写在 `tubi_relate` 行上，随行同生同灭，没有另外的行要追。
+    prelude.push_str(&render_slice_delete(sliced_roots));
+    // 整片删也清这些根名下的 `pe_ptset` 旧行（成员删了、换了目录件的那几行靠它走）——只清带点集条目的根，
+    // 没条目的根是「这一世没带过」，库里那份不动。新行跟在各根最后一块几何后面。
+    for live in group {
+        if live.share.reconciliation_ready() && live.share.point_sets.is_some() {
+            prelude.push_str(&crate::model::ptset_rows::render_root_clear(
+                live.share.root,
+            ));
+        }
+        if live.share.reconciliation_ready() && live.share.lines.is_some() {
+            prelude.push_str(&crate::model::line_rows::render_root_clear(
+                live.share.root,
+            ));
+        }
+    }
+    for &(word0, word1) in branches {
+        append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
+    }
+    // 清边跟着删几何走，任务内外一律如此（ADR-072 D4：没有 publish 阶段替它补做）。
+    prelude.push_str(&render_room_edge_clear(cleared_room_edges));
+    prelude
+}
+
 /// 一组过了房间关卡的根：渲一笔、发一笔。失败即返回 Err，调用方把这一组记成失败。
 /// `epilogue` 是调用方要随本组**最后一笔**一起提交的语句（[`stray_room_generation_statement`]：本组按另一代写边时
 /// 在水位行上记一笔，F3 落库）；本组一条几何都没有（只有回执没有几何的根）时不带——没有边可陈旧，不必记。
@@ -1330,7 +1362,7 @@ async fn persist_group(
         // （`oversized_local_publication_is_blocked_before_database_io`）。
         let input = GeometryInput::of(live.share.receipt.as_ref())
             .context(DeterministicPublicationFailure)?;
-        let mut rendered = input.render_record_chunks(&live.claimed, mode, &mut tube_slots)
+        let mut rendered = input.render_record_chunks(live.claimed, mode, &mut tube_slots)
             .with_context(|| format!("render root {}", live.share.root))
             .context(DeterministicPublicationFailure)?;
         let aux = render_root_auxiliary_sql(
@@ -1383,29 +1415,7 @@ async fn persist_group(
 
     // **一组一串事务，按条数装块。** 删整片与清边进第一笔；中途崩就是「有行没账」，那几根
     // 不剩时才推进 `dbnum_watermark.model_sesno`）。
-    let mut prelude = String::new();
-    // 整片删与分支重置都只删关系行本身：管身的盒与变换以 `aabb_d` / `world_trans_d` 值字段
-    // 写在 `tubi_relate` 行上，随行同生同灭，没有另外的行要追。
-    prelude.push_str(&render_slice_delete(&sliced_roots));
-    // 整片删也清这些根名下的 `pe_ptset` 旧行（成员删了、换了目录件的那几行靠它走）——只清带点集条目的根，
-    // 没条目的根是「这一世没带过」，库里那份不动。新行跟在各根最后一块几何后面。
-    for live in group {
-        if live.share.reconciliation_ready() && live.share.point_sets.is_some() {
-            prelude.push_str(&crate::model::ptset_rows::render_root_clear(
-                live.share.root,
-            ));
-        }
-        if live.share.reconciliation_ready() && live.share.lines.is_some() {
-            prelude.push_str(&crate::model::line_rows::render_root_clear(
-                live.share.root,
-            ));
-        }
-    }
-    for &(word0, word1) in &branches {
-        append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
-    }
-    // 清边跟着删几何走，任务内外一律如此（ADR-072 D4：没有 publish 阶段替它补做）。
-    prelude.push_str(&render_room_edge_clear(&cleared_room_edges));
+    let prelude = replacement_prelude(group, &sliced_roots, &branches, &cleared_room_edges);
     let touches_geometry = !pieces.is_empty() || !sliced_roots.is_empty() || !branches.is_empty();
     // F3 落库那一句（调用方给的 epilogue）随本组最后一笔；一条几何都没有的组不带——没有边可陈旧。
     let epilogue = if pieces.is_empty() { "" } else { epilogue };
@@ -1512,173 +1522,29 @@ async fn persist_root_impl(
     store: &ModelMemoryStore,
     root: RefNo,
 ) -> anyhow::Result<PersistedRows> {
-    let db = target.db;
-    let scope = ProjectionScope::Current;
-    let records = store.records_of_root(scope, root);
-    let receipt = store.receipt(scope, root);
-    let point_sets = store.point_sets_of_root(scope, root);
-    let lines = store.lines_of_exact_root_opt(scope, root);
-    let reconciliation_ready = if let Some(receipt) = receipt.as_ref() {
-        anyhow::ensure!(
-            receipt.geometry_count == records.len(),
-            "root {root} projection is incomplete: receipt expects {} geometries, store has {}",
-            receipt.geometry_count,
-            records.len()
-        );
-        let packed_root = packed_refno(root);
-        // ADR-080 D3：同 [`RootShare::load`] 的那一条——记录带的是自己最后一次生成的会话，
-        anyhow::ensure!(
-            records.iter().all(|record| {
-                record.source_sesno <= receipt.source_sesno
-                    && record.ancestors.contains(&packed_root)
-            }),
-            "root {root} projection contains records outside its receipt scope"
-        );
-        true
-    } else {
-        false
-    };
-    // 一个 BRAN 的隐式管身是整段重写的：这一轮碰到的分支先清空，再插存储里的那几段。
-    let mut branches = records
-        .iter()
-        .filter(|record| record.tube.is_some())
-        .map(|record| (record.source_refno.word0, record.source_refno.word1))
-        .collect::<BTreeSet<_>>();
-    if !reconciliation_ready {
-        // No receipt means the store may be a partial or freshly restored view.
-        // Upserts are safe, but absence is not evidence: do not reset tube
-        // branches or derive database deletions from this projection.
-        branches.clear();
-    }
-    // 有回执才敢把这根名下整片推掉；没回执只 upsert 自己那几行。
-    let sliced_roots = if reconciliation_ready {
-        vec![packed_refno(root)]
-    } else {
-        Vec::new()
-    };
-
-    // 房间派生面（ADR-010 §4 / ADR-040 §3）。旧发布事务把这两笔挂在同一条事务上，
-    // e3d-model 接管生成之后断了一段时间；现在从投影记录上重新折出来：
-    let slice_read_started = std::time::Instant::now();
-    let slice_sources = slice_sources_on(db, &sliced_roots).await?;
-    let slice_read_elapsed = slice_read_started.elapsed();
-    let cleared_room_edges = room_edges_to_clear(
-        records.iter().map(|record| {
-            (
-                &record.geometry_id,
-                record.source_refno,
-                record.noun.as_str(),
-            )
-        }),
-        &slice_sources,
-        &BTreeSet::new(),
-    );
-    // 清边跟着删除走、排重算跟着回执走，两笔不能对调：
-    //   不会被清——`fn::room_relate_of` 照样把它们取出来。
-
-    let spatial = collect_spatial_index_update(&records);
-    let deferred_refresh = spatial.refreshed;
-    // 树条目就是这批记录的世界盒——落库那一侧写进 `aabb_d` 的同一份值，提交后直接进树。
-    let tree_boxes = spatial.tree_boxes;
-
-    // **一根一串事务，按 [`PERSIST_CHUNK`] 条装块。** 删整片与清边进第一笔；库里不再有逐根的章
-    // 可盖（`gen_root` 退役，ADR-079），「这根这一版成了」在全部笔提交之后记进进程内账本
-    // （`model_root_ledger`）。半途而废照样自愈：一笔失败账本就没有这一条，这根在窗口规划器眼里
-    let mode = if reconciliation_ready {
-        // 整片删覆盖得到的根不必再按 id 删一遍（见 `persist_group` 里同一处的说明）。
-        WriteMode::Initial
-    } else {
-        WriteMode::Incremental
-    };
-    let mut tube_slots = BTreeMap::<(u32, u32), usize>::new();
-    let input = GeometryInput::of(receipt.as_ref())?;
-    let mut pieces = input.render_record_chunks(&records, mode, &mut tube_slots)?;
-    // `pe_ptset` 行跟在最后一块几何后面、同一笔事务（与 `persist_group` 同一条规矩）：只有带回执、且内存里有点集条目的根才渲。
-    let source_sesno = if reconciliation_ready {
-        receipt.as_ref().map(|receipt| receipt.source_sesno)
-    } else {
-        None
-    };
-    let aux = render_root_auxiliary_sql(
-        root,
-        source_sesno,
-        "",
-        point_sets.as_deref(),
-        lines.as_deref(),
-    );
-    append_to_last_piece(&mut pieces, aux.sql);
-
-    let mut prelude = String::new();
-    // 整片删与分支重置都只删关系行本身：管身的盒与变换以 `aabb_d` / `world_trans_d` 值字段
-    // 写在 `tubi_relate` 行上，随行同生同灭，没有另外的行要追。
-    prelude.push_str(&render_slice_delete(&sliced_roots));
-    if source_sesno.is_some() && point_sets.is_some() {
-        prelude.push_str(&crate::model::ptset_rows::render_root_clear(root));
-    }
-    if source_sesno.is_some() && lines.is_some() {
-        prelude.push_str(&crate::model::line_rows::render_root_clear(root));
-    }
-    for &(word0, word1) in &branches {
-        append_tube_branch_reset(&mut prelude, RefNo::new(word0, word1));
-    }
-    // 清边跟着删几何走，任务内外一律如此（ADR-072 D4：没有 publish 阶段替它补做）。
-    prelude.push_str(&render_room_edge_clear(&cleared_room_edges));
-    let touches_geometry = !pieces.is_empty() || !sliced_roots.is_empty() || !branches.is_empty();
-    let transactions = pack_publication_transactions(&prelude, &pieces, "", touches_geometry);
-    let mut commits = 0usize;
-    for (index, statements) in transactions.iter().enumerate() {
-        let commit_started = std::time::Instant::now();
-        let committed =
-            commit_publication_transaction(db, statements, "model publication root").await;
-        // 与 `persist_group` 同一张账（那里是合块那一路，这里是逐根那一路）。
-        log::info!(
-            "model publication group settled: roots=1 records={} sliced_roots={} slice_sources={} read={:.1}ms tx={}/{} sql_bytes={} commit={:.1}ms ok={}",
-            records.len(),
-            sliced_roots.len(),
-            slice_sources.len(),
-            if index == 0 {
-                slice_read_elapsed.as_secs_f64() * 1000.0
-            } else {
-                0.0
-            },
-            index + 1,
-            transactions.len(),
-            statements.len(),
-            commit_started.elapsed().as_secs_f64() * 1000.0,
-            committed.is_ok(),
-        );
-        committed.with_context(|| {
-            format!(
-                "persist projected root {root}（第 {} / {} 笔）",
-                index + 1,
-                transactions.len()
-            )
-        })?;
-        commits += 1;
-    }
-
-    // 行已经提交，进程内空间树还停在旧盒上——就地收敛：盒是刚落库那批记录的 `world_bounds`
-    if target.converge_spatial && commits > 0 {
+    let share = RootShare::load(store, root)?;
+    let live = room_stage_one(&share, None)
+        .map_err(|(failed, error)| anyhow::anyhow!("root {failed}: {error}"))?;
+    let outcome = persist_group(target.db, &[live], "").await?;
+    if target.converge_spatial && outcome.commits > 0 {
         crate::spatial::aabb_tree::converge_tree_after_persist(
-            &deferred_refresh,
-            tree_boxes,
-            &cleared_room_edges,
+            &outcome.refresh,
+            outcome.boxes,
+            &outcome.cleared,
         )
         .await;
     }
-    // 全部笔都提交了：这根这一版成了，记进进程内账本（ADR-079）。写全局库的目标才记
-    if let Some(receipt) = receipt.as_ref()
+    if let Some(receipt) = share.receipt.as_ref()
         && target.record_ledger
     {
-        record_root_generated(root, &records, receipt);
+        record_root_generated(root, &share.records, receipt);
     }
-
     Ok(PersistedRows {
         medium: target.medium,
-        upserted: records.len(),
-        removed: cleared_room_edges.len(),
-        receipts: usize::from(receipt.is_some()),
-        commits,
+        upserted: outcome.upserted,
+        removed: outcome.removed,
+        receipts: outcome.receipts,
+        commits: outcome.commits,
     })
 }
 
