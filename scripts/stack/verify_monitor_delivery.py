@@ -10,6 +10,24 @@ from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
 
+REQUIRED = {
+    "database": "bin/surreal.exe", "backend": "bin/aios-database.exe",
+    "rs-server": "bin/rs-server.exe", "plant-ui": "web/index.html",
+    "plant3d-web": "www/index.html", "stack": "stack.ps1",
+    "deploy-dash": "deploy-dash.exe", "deploy-agent": "deploy-dash-agent.exe",
+    "nginx": "bin/nginx/nginx.exe", "mosquitto": "bin/mosquitto/mosquitto.exe",
+    "vc-redist": "redist/VC_redist.x64.exe",
+    "e3d-schema": "schema/e3d31/metadata/parser_metadata.v1.json",
+}
+RESOURCE_FILES = ("布置密码本-新元数据标准映射.xlsx", "公称直径对照表.txt",
+                  "安装物项零件类元数据.xlsx", "电气专业大宗材料属性对应关系表.xls",
+                  "管道支吊架编码清单.xlsx")
+BLANK = {"v_password", "password", "user", "ip", "puhua_database_user", "puhua_database_password",
+         "puhua_database_ip", "arangodb_url", "arangodb_user", "arangodb_password",
+         "mqtt_host", "http_api_addr", "server_release_ip", "v_ip", "plat_url",
+         "http_public_addr", "file_server_host", "location"}
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -62,7 +80,62 @@ def verify_server(archive, server, expected):
             "rs-server 程序提交标记或指纹不符")
 
 
-def verify_delivery(path, expected):
+def check_complete(archive, manifest, components):
+    """Strict CI contract, separate from the checks supported by earlier deliveries."""
+    from ci.prepare_monitor import VC_DLLS
+
+    files = {entry["path"]: entry for entry in manifest["files"]}
+    for key, path in REQUIRED.items():
+        component = components.get(key, {})
+        require(component.get("path") == path and component.get("dirty") is False
+                and component.get("version") and path in files and files[path]["bytes"] > 0
+                and component.get("sha256") == files[path]["sha256"]
+                and component.get("bytes") == files[path]["bytes"], f"组件不完整 {key}")
+    for key in ("backend", "stack", "deploy-dash", "deploy-agent", "plant3d-web", "plant-ui", "e3d-schema"):
+        require(re.fullmatch(r"[0-9a-f]{40}", components[key]["commit"]), f"提交号不完整 {key}")
+    require(components["backend"].get("project_variant") == "hh"
+            and all(components[k]["commit"] == components["backend"]["commit"]
+                    for k in ("stack", "deploy-dash", "deploy-agent")), "模型后端、入口和工具版本不匹配")
+    must = ["stack.cmd", "stack-dashboard.ps1", "stack.example.toml", "停止.cmd", "状态.cmd",
+            "stop.cmd", "status.cmd", "deploy-dash.real.toml", "README.txt", "安装和测试说明.md",
+            "bin/nginx/conf/mime.types", "bin/mosquitto/mosquitto_passwd.exe",
+            "bin/mosquitto/epl-v20", "bin/mosquitto/edl-v10", "bin/mosquitto/libcrypto-3-x64.dll",
+            "bin/mosquitto/libssl-3-x64.dll", "resource/ssc_level.xlsx", "resource/专业分类.xlsx",
+            "resource/surreal/common.surql", "resource/surreal/fn_query_room_code_hh.surql",
+            "www/version.json", "web/assets/textures/viewport-placeholder.jpg"]
+    must.extend("rs-server/resource/" + name for name in RESOURCE_FILES)
+    for ver in ("e3d210", "e3d31"):
+        must.extend(f"schema/{ver}/{rel}" for rel in ("manifest.json", "binaries/attlib.dat",
+                                                     "binaries/desvir.dat", "binaries/dicvir.dat"))
+    for name in must:
+        require(name in files and files[name]["bytes"] > 0, f"完整包缺少 {name}")
+    for prefix in ("www/assets/", "rs-server/assets/metadata/assets/"):
+        require(any(n.startswith(prefix) and n.endswith(".js") and f["bytes"] > 0
+                    for n, f in files.items()), f"缺少网页脚本 {prefix}")
+    for name in VC_DLLS:
+        require(files[name]["bytes"] and files[name]["sha256"] == files["bin/" + name]["sha256"],
+                f"运行库不一致 {name}")
+    for name in ("pkg/rs-plant.js", "pkg/rs-plant-webgl2.js", "pkg/rs-plant-webgpu.js",
+                 "pkg/first-frame.js", "pkg/rs-plant_bg.wasm", "pkg/rs-plant_bg.wasm.br",
+                 "pkg/rs-plant-webgpu_bg.wasm", "pkg/rs-plant-webgpu_bg.wasm.br",
+                 "virtual-hole/vendor/manifold.wasm"):
+        require(files["web/" + name]["bytes"] > 0, f"缺少 Plant UI 资源 {name}")
+    for name, item in files.items():
+        if name.startswith(("web/pkg/", "web/virtual-hole/", "resource/surreal/")):
+            require(files["rs-server/" + name]["sha256"] == item["sha256"], f"服务资源不一致 {name}")
+        leaf = name.lower().split("/")[-1]
+        require(not leaf.endswith((".log", ".pfx", ".pdb", ".token", ".sqlite", ".dmp"))
+                and not leaf.startswith(("~$", ".env", "id_rsa"))
+                and not (leaf.startswith("dboption") and leaf.endswith(".toml")
+                         and name != "config/DbOption.factory.toml"), f"不应分发 {name}")
+    factory = tomllib.loads(archive.read("config/DbOption.factory.toml").decode("utf-8-sig"))
+    require(factory.get("v_user") and factory.get("v_password") == ""
+            and not any(factory.get(k) for k in BLANK), "配置模板含凭据或现场设置")
+    require(json.loads(archive.read("www/version.json"))["commit"] == components["plant3d-web"]["commit"],
+            "前端提交不一致")
+
+
+def verify_delivery(path, expected, *, complete=False):
     require(re.fullmatch(r"[a-f0-9]{40}", expected), "请提供独立核对过的 hh-develop 完整提交号")
     checksum, name = path.with_suffix(".zip.sha256").read_text(encoding="utf-8-sig").strip().split(maxsplit=1)
     require(name.lstrip("*") == path.name, "校验文件指向其他包")
@@ -73,6 +146,8 @@ def verify_delivery(path, expected):
         components = {c["id"]: c for c in manifest["components"]}
         require(len(components) == len(manifest["components"]), "清单有重复组件")
         verify_server(archive, components["rs-server"], expected)
+        if complete:
+            check_complete(archive, manifest, components)
         for key in ("deploy-dash", "deploy-agent", "plant-ui", "backend"):
             entry = components[key]
             with archive.open(entry["path"]) as data:
@@ -101,9 +176,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="Windows 监控完整包 ZIP")
     parser.add_argument("--rs-commit", required=True, help="远端 hh-develop 完整提交号")
+    parser.add_argument("--complete", action="store_true", help="要求 CI 的完整 Windows 运行时、资源和版本清单")
     args = parser.parse_args()
     try:
-        count = verify_delivery(args.package, args.rs_commit)
+        count = verify_delivery(args.package, args.rs_commit, complete=args.complete)
     except (ValueError, OSError, BadZipFile, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print(f"监控包校验失败　{exc}", file=sys.stderr)
         return 1

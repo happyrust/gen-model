@@ -46,7 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.5.13'
+$script:StackVersion = '0.6.0'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null
@@ -1719,6 +1719,14 @@ function Initialize-BackendFiles($Cfg) {
         if ($Cfg.Database.Password) {
             Set-TomlTopLevelKey $lines 'v_password' $Cfg.Database.Password
             $changed += 'v_password'
+        } elseif ((Test-IsManagedDatabase $Cfg) -and !(Get-TomlTopLevelText $Cfg.Backend.ConfigTemplate 'v_password')) {
+            # 离线包没有通用密码。仅全新本地库在首次生成配置时创建，rs-server 随后复用。
+            if ((Test-Path -LiteralPath $Cfg.Database.DataDir) -and
+                (Get-ChildItem -LiteralPath $Cfg.Database.DataDir -Force | Select-Object -First 1)) {
+                Stop-Stack '检测到已有数据库，不能重新生成密码。请恢复原后端配置或配置原数据库凭据。' 2
+            }
+            Set-TomlTopLevelKey $lines 'v_password' (New-StackSecret)
+            $changed += 'v_password'
         }
         # 「核对」（RVM 比对）的产物目录：明确写成数据目录下面的那一个。不写的话后端按自己程序所在的位置定
         # （程序目录\output\rvm-check），换一版程序目录之后，以前的产物在界面上就下载不到了。
@@ -1985,6 +1993,13 @@ function Test-BackendUsesHdRoomCode($Cfg) {
     return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
 }
 
+function New-StackSecret {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
 function Ensure-RsRulesToken($Cfg) {
     $guiDir = Join-Path $Cfg.RunDir 'gui'
     New-Dir $guiDir
@@ -1993,14 +2008,7 @@ function Ensure-RsRulesToken($Cfg) {
         $existing = [System.IO.File]::ReadAllText($tokenFile, [System.Text.Encoding]::UTF8).Trim()
         if ($existing) { return $existing }
     }
-    $bytes = New-Object byte[] 32
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try {
-        $rng.GetBytes($bytes)
-    } finally {
-        $rng.Dispose()
-    }
-    $token = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    $token = New-StackSecret
     [System.IO.File]::WriteAllText($tokenFile, $token, $script:Utf8NoBom)
     return $token
 }
@@ -2325,6 +2333,7 @@ function New-BaseEnv($Cfg, [string[]]$ExtraPath) {
             if ($value) { $envTable[$name] = $value }
         }
     }
+    $envTable['TMPDIR'] = $envTable['TEMP']
     return $envTable
 }
 
@@ -2425,6 +2434,11 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['CORS_ALLOWED_ORIGINS'] = ($origins -join ',')
         $spec.Hidden['CORS_ALLOWED_ORIGINS'] = "允许从这些页面里调它：回环、机器名、本机各个地址 × 后端和前端的端口，共 $($origins.Count) 项；不逐项显示"
         $spec.SecretNames = @('RS_SERVER_RULES_TOKEN')
+        if ($Cfg.RsServer.PlatUkey) {
+            $spec.SecretNames += 'RS_SERVER_PLAT_UKEY'
+            $spec.Late['RS_SERVER_PLAT_UKEY'] = '仅启动时从站点配置读取'
+            if ($WithSecrets) { $envTable['RS_SERVER_PLAT_UKEY'] = $Cfg.RsServer.PlatUkey }
+        }
         $spec.Late['RS_SERVER_RULES_TOKEN'] = '元数据规则内部令牌，启动时从 run\gui\rs_rules.token 读取'
         if ($WithSecrets) {
             $envTable['RS_SERVER_RULES_TOKEN'] = (Ensure-RsRulesToken $Cfg)
