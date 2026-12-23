@@ -941,16 +941,16 @@ impl RelayStore {
         now: DateTime<Utc>,
     ) -> rusqlite::Result<Option<String>> {
         self.with_rw(|conn| {
-            let existing: Vec<(String, String)> = {
-                let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
-                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let existing: Vec<(String, String, String)> = {
+                let mut stmt = conn.prepare("SELECT location, manifest, outcome FROM relay_peers")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             let mut stored_location = location.to_string();
             let mut prev_body = None;
-            if let Some((stored, body)) = existing.into_iter().find(|(stored, _)| same_ident(stored, location)) {
+            if let Some((stored, body, previous)) = existing.into_iter().find(|(stored, _, _)| same_ident(stored, location)) {
                 stored_location = stored;
-                prev_body = Some(body);
+                prev_body = (previous == "ok").then_some(body);
             }
             conn.execute(
                 "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1118,6 +1118,7 @@ impl RelayStore {
             for &(rec, ref0s) in records {
                 if !force
                     && let Ok(Some(stored)) = file_by_dbnum_in(conn, rec.dbnum)
+                    && stored.latest_sesno == rec.latest_sesno
                     && stored.fingerprint == rec.fingerprint
                     && stored.file_path == rec.file_path
                 {
