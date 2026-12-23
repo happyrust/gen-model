@@ -256,8 +256,10 @@ $hasDeployTools = [bool]($deployDashExe -or $deployAgentExe)
 $copyVcToTools = $hasDeployTools -and ($deployToolsDir -ine 'bin') -and ($(if ($null -ne $vcToToolsRaw) { [bool]$vcToToolsRaw } else { $true }))
 $toolVcDlls = @()
 $vcVersion = ''
+$vcSource = Get-Source 'vc_runtime_dir' -Optional
+if (-not $vcSource) { $vcSource = Join-Path $env:SystemRoot 'System32' }
 foreach ($dll in $vcNames) {
-    $from = Join-Path $env:SystemRoot "System32\$dll"
+    $from = Join-Path $vcSource $dll
     if (-not (Test-Path -LiteralPath $from)) { Fail "这台打包机上没有 $from。先装 VC++ 2015–2022 运行时（x64）再打包" }
     Copy-One $from "bin\$dll"
     if ($copyVcToTools) {
