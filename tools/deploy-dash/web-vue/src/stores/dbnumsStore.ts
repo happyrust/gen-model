@@ -107,6 +107,20 @@ const ISSUE_STATES = new Set<InitDbState>(['partial', 'failed', 'blocked', 'skip
 const ACTIVE_STATES = new Set<InitDbState>(['running', 'queued', 'pending']);
 const DONE_STATES = new Set<InitDbState>(['succeeded', 'already_initialized']);
 
+export function needsSiteLogin(text?: string | null): boolean {
+  return /site_access\.login\b|HTTP\s*401\b|需要有效的普华登录授权/i.test(text || '');
+}
+
+function initReason(text?: string | null) {
+  return needsSiteLogin(text) ? '普华登录授权失败（HTTP 401，site_access.login）。请重新登录后手动重试。' : text;
+}
+
+function safeInitReport(job: ApiData): InitReport {
+  const rep = job.init || job.result?.init || {};
+  return { ...rep, global_abort_reason: initReason(rep.global_abort_reason),
+    entries: (Array.isArray(rep.entries) ? rep.entries : []).map((e: InitDbRecord) => ({ ...e, error: initReason(e.error) })) };
+}
+
 export function isInitIssueState(state: string): boolean {
   return ISSUE_STATES.has(state as InitDbState);
 }
@@ -170,19 +184,22 @@ export function initOutcomeMeta(job: ApiData | null): { text: string; tone: stri
   if (rep && (rep.outcome === 'partial' || job.exit_code === 7)) {
     return { text: '部分完成', tone: 'warn' };
   }
-  if (job.exit_code === 0 || (rep && rep.outcome === 'succeeded')) {
-    return { text: '全部完成', tone: 'ok' };
+  if (job.state === 'done' && rep?.outcome === 'succeeded' && job.exit_code === 0 && Array.isArray(rep.entries) &&
+      rep.entries.length === rep.total && rep.total > 0 &&
+      rep.entries.every(e => DONE_STATES.has(e.state))) {
+    return rep.entries.every(e => e.model_verdict === 'in_sync')
+      ? { text: '模型已同步', tone: 'ok' } : { text: '任务结束，模型同步待核对', tone: 'warn' };
   }
   return { text: '失败', tone: 'bad' };
 }
 
 export function formatInitReportJson(job: ApiData): string {
-  const rep: InitReport = job.init || (job.result && job.result.init) || {};
+  const rep = safeInitReport(job);
   return JSON.stringify({
     job_id: job.id,
     state: job.state,
     exit_code: job.exit_code ?? null,
-    message: job.message || '',
+    message: initReason(job.message) || '',
     queued_at: job.queued_at || null,
     started_at: job.started_at || null,
     finished_at: job.finished_at || null,
@@ -191,12 +208,12 @@ export function formatInitReportJson(job: ApiData): string {
 }
 
 export function formatInitReportText(job: ApiData): string {
-  const rep: InitReport = job.init || (job.result && job.result.init) || { entries: [] };
+  const rep = safeInitReport(job);
   const outcome = initOutcomeMeta(job).text;
   const lines: string[] = [
     `一键初始化排障报告 (任务 #${job.id ?? '?'})`,
     `状态：${outcome}（退出码 ${job.exit_code ?? '—'}）`,
-    `摘要：${job.message || '—'}`,
+    `摘要：${initReason(job.message) || '—'}`,
     `开始：${job.started_at || job.queued_at || '—'} | 结束：${job.finished_at || '进行中'}`,
     `统计：总计 ${rep.total || 0}，成功 ${rep.succeeded || 0}，原已初始化 ${rep.already_initialized || 0}，部分完成 ${rep.partial || 0}，失败 ${rep.failed || 0}，被挡 ${rep.blocked || 0}，人工跳过 ${rep.skipped_by_user || 0}，取消 ${rep.cancelled || 0}`,
   ];
@@ -337,7 +354,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
   const initReport = computed<InitReport | null>(() => {
     const j = initJob.value;
     if (!j) return null;
-    return (j.init || (j.result && j.result.init) || null) as InitReport | null;
+    return j.init || j.result?.init ? safeInitReport(j) : null;
   });
 
   const initActive = computed<boolean>(() => {
@@ -638,6 +655,8 @@ export const useDbnumsStore = defineStore('dbnums', () => {
 
   /** 一键仅重试本轮失败和被跳过的库 */
   async function retryFailedInit(): Promise<void> {
+    if (initActive.value || initBusyAction.value) return;
+    const id = initJob.value?.id;
     const arr = initIssueDbnums.value;
     if (!arr.length) {
       ui.toast('本轮没有需要重试的异常库', 'ok');
@@ -649,10 +668,12 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     const shown = arr.slice().sort((a, b) => a - b);
     const ok = await ui.askConfirm({
       title: `仅重试 ${arr.length} 个异常设计库？`,
-      body: '将重新初始化以下失败或跳过的库：\n库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
+      body: (initReport.value?.entries.some(e => needsSiteLogin(e.error)) ? '请先在普华重新登录并确认授权。\n' : '') +
+        '将重新初始化以下失败或跳过的库：\n库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
       okLabel: '仅重试异常库'
     });
-    if (!ok || fleet.epoch !== ep) return;
+    if (!ok || fleet.epoch !== ep || initJob.value?.id !== id || initActive.value || gateText.value ||
+        initIssueDbnums.value.join() !== arr.join()) return;
     const res = await useJobsStore().runJob('init', initArgs(arr), true);
     if (res) seedInitJobFromAccepted(res, arr);
   }

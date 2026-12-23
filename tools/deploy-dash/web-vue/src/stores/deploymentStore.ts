@@ -5,7 +5,7 @@ import { designTasks, environmentChecks, recommendLibraries, type DirectoryState
 import { essentialLine, plantUiLinks, roomBusy, rootDisk, systemDisk } from '../domain/status.js';
 import { roomsStale } from '../domain/rooms.js';
 import { api, isStale, type ApiData } from '../services/apiClient';
-import { useDbnumsStore, MAX_DBNUMS } from './dbnumsStore';
+import { useDbnumsStore, MAX_DBNUMS, needsSiteLogin } from './dbnumsStore';
 import { useFleetStore } from './fleetStore';
 import { useRoomsStore } from './roomsStore';
 import { useSiteStore } from './siteStore';
@@ -77,6 +77,10 @@ export const useDeploymentStore = defineStore('deployment', () => {
     if (!services.value.some(row => row.name === 'backend')) return '请在设置中启用模型后端。';
     const bad = services.value.find(row => row.state !== 'ok');
     if (bad) return (bad.title || bad.name) + '尚未就绪。' + (bad.reason || bad.next || '');
+    const b = s.backend;
+    if (b?.blocking_conditions?.length || b?.worker_alive === false || b?.db_connected === false ||
+        b?.storage_caught_up === false || ['failed', 'error', 'blocked'].includes(b?.status))
+      return '模型后端未就绪。请检查数据库连接、版本和健康阻断项。';
     if (s.backend?.essential_verdict !== 'ready' && s.backend?.essential_verdict !== 'off')
       return essential.value?.text || '等待后端报告必备数据状态。若持续无响应，请检查后端和代理版本。';
     return '';
@@ -109,14 +113,16 @@ export const useDeploymentStore = defineStore('deployment', () => {
   });
 
   const relatedJob = computed(() => !!draft.value.jobId && draft.value.jobId === String(db.initJob?.id));
-  const problems = computed(() => new Set((relatedJob.value ? db.initReport?.entries || [] : [])
+  const entries = computed(() => new Map((relatedJob.value ? db.initReport?.entries || [] : []).map(e => [e.dbnum, e])));
+  const problems = computed(() => new Set([...entries.value.values()]
     .filter(e => e.state !== 'succeeded' && e.state !== 'already_initialized').map(e => e.dbnum)));
+  const loginFailed = computed(() => selected.value.filter(id => problems.value.has(id) && needsSiteLogin(entries.value.get(id)?.error)));
   const tasks = computed(() => designTasks(st.value?.jobs_summary?.rows));
   const queueKnown = computed(() => connected.value && !status.connView.wrapStale && Array.isArray(st.value?.jobs_summary?.rows));
   const previous = ref(new Set<number>());
   const queueMissing = computed(() => !queueKnown.value && previous.value.size > 0);
   const pendingChecks = ref<number[]>([]);
-  const verifying = computed(() => pendingChecks.value.filter(id => !tasks.value.has(id) &&
+  const verifying = computed(() => pendingChecks.value.filter(id => !tasks.value.has(id) && !problems.value.has(id) &&
     db.design.some(d => d.dbnum === id && !d.initialized)));
   const recommendation = computed(() => {
     if (!connected.value || status.connView.wrapStale || queueMissing.value) return { ids: [], reason: '等待最新的任务状态。' };
@@ -133,14 +139,25 @@ export const useDeploymentStore = defineStore('deployment', () => {
     const scope = new Set(selected.value);
     return db.design.filter(d => scope.has(d.dbnum));
   });
-  const missing = computed(() => picked.value.filter(d => !d.initialized || problems.value.has(d.dbnum)).map(d => d.dbnum as number));
+  const missing = computed(() => picked.value.filter(d => d.initialized !== true || problems.value.has(d.dbnum)).map(d => d.dbnum as number));
+  const available = computed(() => picked.value.filter(d => d.initialized === true && (d.pieces == null || d.pieces > 0) &&
+    !problems.value.has(d.dbnum) && !tasks.value.has(d.dbnum)).map(d => d.dbnum as number));
+  const retry = computed(() => loginFailed.value.length ? missing.value.filter(id => problems.value.has(id)) : missing.value);
+  const syncSummary = computed(() => {
+    if (!selected.value.length) return '未选库';
+    if (!db.loaded || db.err || serviceIssue.value || loading.value || status.connView.wrapStale) return '待核对';
+    const synced = picked.value.filter(d => d.initialized === true && !problems.value.has(d.dbnum) &&
+      !tasks.value.has(d.dbnum) && ('model_verdict' in d ? d.model_verdict : entries.value.get(d.dbnum)?.model_verdict) === 'in_sync');
+    return '所选库已确认 ' + synced.length + '/' + selected.value.length +
+      (synced.length < selected.value.length ? '。未初始化、未判定或缺少水位的库须复查。' : '');
+  });
   const syncLimit = 8;
   const syncAttempts = ref(0);
-  const inQueue = computed(() => selected.value.find(id => tasks.value.has(id)));
-  const waitingCatalog = computed(() => !db.initActive && (verifying.value.some(id => selected.value.includes(id)) ||
+  const inQueue = computed(() => selected.value.find(id => tasks.value.has(id) && !loginFailed.value.includes(id)));
+  const waitingCatalog = computed(() => !db.initActive && !loginFailed.value.length && (verifying.value.some(id => selected.value.includes(id)) ||
     (relatedJob.value && db.initReport?.entries.some(e =>
       (e.state === 'succeeded' || e.state === 'already_initialized') && missing.value.includes(e.dbnum)))));
-  const checkCatalog = computed(() => waitingCatalog.value || !!verifying.value.length);
+  const checkCatalog = computed(() => !loginFailed.value.length && (waitingCatalog.value || !!verifying.value.length));
   const scopeIssue = computed(() => {
     if (loading.value || !db.loaded) return '正在读取设计库…';
     if (db.err) return db.err;
@@ -149,14 +166,14 @@ export const useDeploymentStore = defineStore('deployment', () => {
     if (selected.value.length !== picked.value.length) return '有库已移出工程，请清空后重新选择。';
     if (db.initActive) return '正在生成模型，请等待任务完成。';
     if (status.connView.wrapStale) return '任务状态已过期，请重新检查。';
-    if (queueMissing.value && selected.value.some(id => previous.value.has(id))) return '暂时无法确认后台任务状态，请重新检查。';
+    if (queueMissing.value && selected.value.some(id => previous.value.has(id) && !loginFailed.value.includes(id))) return '暂时无法确认后台任务状态，请重新检查。';
     if (inQueue.value) return '库 ' + inQueue.value + ' ' + tasks.value.get(inQueue.value) + '。完成后自动核对，无需重复提交。';
     if (waitingCatalog.value) return syncAttempts.value >= syncLimit
       ? '任务已完成，但清单仍未同步。请重新检查或到设计库页核对，无需重复生成。'
       : '任务已完成，正在自动核对库清单（' + (syncAttempts.value + 1) + '/' + syncLimit + '）…';
     return '';
   });
-  const previews = computed(() => previewRooms(roomRows.value, selected.value));
+  const previews = computed(() => previewRooms(roomRows.value, available.value));
   const preview = computed(() => previews.value.find(p => p.room.refno === chosen.value) || previews.value[0]);
   const quality = computed(() => classifyRooms(roomRows.value, previews.value));
   const panels = computed(() => {
@@ -184,11 +201,11 @@ export const useDeploymentStore = defineStore('deployment', () => {
   }
   const coverage = computed(() => selected.value.filter(n => !preview.value?.dbnums.includes(n)));
   const previewIssue = computed(() => {
-    if (missing.value.length) return '请先完成所选库的模型生成。';
+    if (!available.value.length) return '没有可查看的模型，请核对所选库的初始化和构件数。';
     const list = roomState.value.list;
     if (!Array.isArray(list?.owed) || !list.owed.every((n: number) => Number.isSafeInteger(n) && n > 0))
       return '暂时无法确认房间归属是否已重算。请重新检查后再按房间打开模型。';
-    if (list.owed.some((n: number) => selected.value.includes(n))) return '所选库的房间归属尚未重算，请完成重算并刷新。';
+    if (list.owed.some((n: number) => available.value.includes(n))) return '所选库的房间归属尚未重算，请完成重算并刷新。';
     if (!preview.value && quality.value.unknown.length) return list.countsReason || '部分房间统计未知，请重新检查分库构件统计或核对后端与代理版本。';
     if (!preview.value) return '没有同时包含面板和所选库构件的房间，请检查房间归属或返回更换设计库。';
     const links = plantUiLinks(st.value, fleet.origin);
@@ -225,9 +242,9 @@ export const useDeploymentStore = defineStore('deployment', () => {
   });
   const libraryCoverage = computed(() => {
     if (step.value !== 6 || db.err || !db.loaded || !db.design.length) return '';
-    const remaining = db.design.filter(d => !d.initialized).length;
+    const remaining = db.design.filter(d => d.initialized !== true).length;
     return '工程共 ' + db.design.length + ' 个设计库，已选 ' + picked.value.length + ' 个，' +
-      (remaining ? '还有 ' + remaining + ' 个库未生成。未查到关联构件的房间可能受生成范围影响。' : '全部库已生成。');
+      (remaining ? '还有 ' + remaining + ' 个库未生成。' : '全部库已初始化。');
   });
   const repairTarget = computed(() => active.value && key.value && (step.value === 4 || step.value === 6)
     ? JSON.stringify([fleet.epoch, key.value, step.value, selected.value]) : '');
@@ -329,7 +346,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
 
   function go(n: number) {
     if (n < 1 || n > 6 || n > step.value + 1 || (n > step.value && (issue.value || busy.value || loading.value))) return;
-    if (!active.value || fleet.activeBase || (n === 6 && missing.value.length)) return;
+    if (!active.value || fleet.activeBase || (n === 6 && !available.value.length)) return;
     if (n === 3 && (first.value || draft.value.newSite)) return;
     if (n === 4 || n === 5 || n === 6) { showPanel(n); return; }
     if (ui.panelGuide) return;
@@ -346,16 +363,23 @@ export const useDeploymentStore = defineStore('deployment', () => {
     } finally { working.value = false; }
   }
   async function generate() {
-    if (!active.value || busy.value || issue.value || step.value !== 5 || !missing.value.length) return;
-    const scope = [...missing.value];
+    if (!active.value || busy.value || issue.value || step.value !== 5 || !retry.value.length) return;
+    const scope = [...retry.value];
+    const reportId = db.initJob?.id;
+    const previousJob = draft.value.jobId;
+    const selection = selected.value.join();
     const ep = fleet.epoch;
     const id = key.value;
     working.value = true;
     try {
-      const ok = await ui.askConfirm({ title: '生成 ' + scope.length + ' 个设计库的模型？',
+      const ok = await ui.askConfirm(loginFailed.value.length ? {
+        title: '已在普华重新登录并确认写入授权？',
+        body: '仅重试本次未完成的库 ' + scope.join('、') + '。已有模型仍可查看。', okLabel: '确认重试'
+      } : { title: '生成 ' + scope.length + ' 个设计库的模型？',
         body: '仅提交以下待生成或异常库，生成时自动计算房间归属。\n' + scope.join('、'), okLabel: '确认生成' });
       if (!ok || ep !== fleet.epoch || id !== key.value || !active.value || issue.value || status.ctx?.busy ||
-          step.value !== 5 || scope.join() !== missing.value.join()) return;
+          step.value !== 5 || db.initJob?.id !== reportId || selection !== selected.value.join() || draft.value.jobId !== previousJob ||
+          scope.join() !== retry.value.join() || scope.some(id => tasks.value.has(id))) return;
       const jobId = await db.startGuidedInit(scope);
       if (id !== key.value || ep !== fleet.epoch) return;
       if (jobId) draft.value.jobId = jobId;
@@ -477,7 +501,7 @@ export const useDeploymentStore = defineStore('deployment', () => {
   watch(() => [st.value?.backend?.room_generation, st.value?.backend?.room_status, roomBusy(st.value?.backend), st.value?.backend?.room_owed_dbnums, db.initActive].join('|'),
     () => { if (active.value && key.value && step.value >= 4 && !loading.value && !db.initActive && !roomBusy(st.value?.backend)) void refresh(); });
   return { active, enter, ready, showPanel, draft, step, first, connected, project, services, essential, busy, configIssue, issue, loading, message,
-    serviceIssue, roomRows, roomCount, picked, missing, tasks, inQueue, relatedJob, previews, preview, chosen, opened,
+    serviceIssue, roomRows, roomCount, picked, missing, loginFailed, retry, available, syncSummary, tasks, inQueue, relatedJob, previews, preview, chosen, opened,
     repairEvidence, repairLoading, repairComparison, inspectRepairs, recheckRepairs, libraryCoverage, resourceNotice,
     registeredSites, diagnostics, canReport, includeLinked, checks, recommendation, chooseScope, waitingCatalog, quality, panels, coverage, receipt, refresh, go, generate, startServices, openPreview, finish };
 });

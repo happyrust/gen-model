@@ -161,7 +161,7 @@ async fn spawn_fake_backend(state: Arc<Mutex<FakeBackendState>>) -> u16 {
                                     "name": format!("/SITE-{db}"),
                                     "initialized": init,
                                     "pieces": if init { json!(128) } else { Value::Null },
-                                    "model_verdict": if init { json!("ready") } else { Value::Null },
+                                    "model_verdict": if init { json!("in_sync") } else { Value::Null },
                                 })
                             })
                             .collect();

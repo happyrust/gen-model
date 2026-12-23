@@ -30,8 +30,19 @@ const PERSIST_THROTTLE: Duration = Duration::from_secs(3);
 struct DbnumMeta {
     name: String,
     initialized: bool,
+    design: bool,
     pieces: Option<u64>,
     model_verdict: Option<String>,
+}
+
+impl DbnumMeta {
+    fn model_ready(&self) -> bool {
+        self.initialized && match self.model_verdict.as_deref() {
+            Some("in_sync") => true,
+            Some("ok") | None => !self.design,
+            _ => false,
+        }
+    }
 }
 
 struct TaskCheck {
@@ -227,7 +238,9 @@ fn parse_dbnums_map(text: &str) -> Result<HashMap<u32, DbnumMeta>, String> {
         let initialized = item.get("initialized").and_then(Value::as_bool).unwrap_or(false);
         let pieces = item.get("pieces").and_then(Value::as_u64);
         let model_verdict = item.get("model_verdict").and_then(Value::as_str).map(str::to_string);
-        map.insert(dbnum, DbnumMeta { name, initialized, pieces, model_verdict });
+        let design = item.get("db_type").and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("DESI"));
+        map.insert(dbnum, DbnumMeta { name, initialized, design, pieces, model_verdict });
     }
     Ok(map)
 }
@@ -615,7 +628,7 @@ async fn run_real_init(
     for entry in &mut report.entries {
         if let Some(meta) = db_map.get(&entry.dbnum) {
             entry.name = meta.name.clone();
-            if meta.initialized {
+            if meta.model_ready() {
                 entry.state = InitDbState::AlreadyInitialized;
                 entry.pieces = meta.pieces;
                 entry.model_verdict = meta.model_verdict.clone();
@@ -741,6 +754,19 @@ async fn run_real_init(
                     continue;
                 }
             },
+            Ok((401, _)) => {
+                let reason = format!("库 {dbnum} 写入需要有效的普华登录授权。登录后请确认并重试未完成的库。");
+                report.entries[idx].state = InitDbState::Failed;
+                report.entries[idx].stage = Some(InitFailureStage::Enqueue);
+                report.entries[idx].error = Some(reason.clone());
+                report.entries[idx].finished_at = Some(timefmt::now_iso());
+                report.entries[idx].elapsed_ms = Some(db_started.elapsed().as_millis() as u64);
+                report.global_abort_reason = Some(reason.clone());
+                mark_remaining_aborted(&mut report, idx + 1, &reason);
+                sink.log(LogLevel::Error, reason);
+                sink.push(&mut report, true);
+                break;
+            }
             Ok((st, body)) => {
                 let err_msg = serde_json::from_str::<Value>(&body)
                     .ok()
@@ -910,7 +936,7 @@ async fn run_real_init(
                     .ok()
                     .filter(|(st, _)| (200..300).contains(st))
                     .and_then(|(_, body)| parse_dbnums_map(&body).ok())
-                    .and_then(|latest| latest.get(&dbnum).filter(|m| m.initialized).map(|m| (m.pieces, m.model_verdict.clone())));
+                    .and_then(|latest| latest.get(&dbnum).filter(|m| m.model_ready()).map(|m| (m.pieces, m.model_verdict.clone())));
                 if let Some((pieces, verdict)) = already_done {
                     report.entries[idx].pieces = pieces;
                     report.entries[idx].model_verdict = verdict;
@@ -944,13 +970,28 @@ async fn run_real_init(
 
             match check.state.as_str() {
                 "succeeded" => {
-                    if let Ok((st, body)) = send_backend_json("GET", port, "/api/v1/dbnums", "", Duration::from_secs(15)).await
+                    let ready = if let Ok((st, body)) = send_backend_json("GET", port, "/api/v1/dbnums", "", Duration::from_secs(15)).await
                         && (200..300).contains(&st)
                         && let Ok(latest) = parse_dbnums_map(&body)
                         && let Some(meta) = latest.get(&dbnum)
                     {
                         report.entries[idx].pieces = meta.pieces;
                         report.entries[idx].model_verdict = meta.model_verdict.clone();
+                        meta.model_ready()
+                    } else {
+                        false
+                    };
+                    if !ready {
+                        report.entries[idx].state = InitDbState::Failed;
+                        report.entries[idx].stage = Some(InitFailureStage::ModelGen);
+                        report.entries[idx].error = Some("任务已结束，尚未确认模型同步。请刷新库列表后再决定是否重试。".into());
+                        report.entries[idx].finished_at = Some(timefmt::now_iso());
+                        report.entries[idx].elapsed_ms = Some(db_started.elapsed().as_millis() as u64);
+                        report.stalled_secs = None;
+                        sink.log(LogLevel::Error, format!("库 {dbnum} 尚未确认模型同步"));
+                        sink.push(&mut report, true);
+                        clear_wildcard_skip(&skip_target);
+                        break;
                     }
                     report.entries[idx].state = InitDbState::Succeeded;
                     report.entries[idx].finished_at = Some(timefmt::now_iso());
@@ -1204,4 +1245,29 @@ fn finish_init(sink: &mut ReportSink<'_>, site: &Arc<Site>, id: u64, mut report:
     site.notify_public(notice_kind, notice_title.into(), msg);
     site.backend_send(BackendCommand::ListDbnums);
     sink.sh.publish(site);
+}
+
+#[cfg(test)]
+mod model_sync_tests {
+    use super::parse_dbnums_map;
+
+    #[test]
+    fn a_design_database_needs_an_explicit_matching_model_receipt() {
+        for (kind, initialized, verdict, expected) in [
+            ("DESI", true, None, false),
+            ("desi", true, Some("not_judged"), false),
+            ("DESI", true, Some("ok"), false),
+            ("DESI", true, Some("behind"), false),
+            ("DESI", false, Some("in_sync"), false),
+            ("DESI", true, Some("in_sync"), true),
+            ("CATA", true, None, true),
+            ("CATA", false, None, false),
+        ] {
+            let data = serde_json::json!({"dbnums": [{
+                "dbnum": 7997, "db_type": kind, "initialized": initialized, "model_verdict": verdict
+            }]});
+            let rows = parse_dbnums_map(&data.to_string()).unwrap();
+            assert_eq!(rows[&7997].model_ready(), expected, "{kind} {initialized} {verdict:?}");
+        }
+    }
 }

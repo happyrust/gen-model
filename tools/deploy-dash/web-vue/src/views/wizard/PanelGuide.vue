@@ -88,6 +88,10 @@ function choose(mode: 'quick' | 'all' | 'clear') {
       <button class="btn-sm ghost" @click="flow.finish()">关闭提示</button>
     </div>
     <p v-if="flow.resourceNotice" class="guide-note">{{ flow.resourceNotice }}</p>
+    <p v-if="!metadata && flow.loginFailed.length" class="guide-note" role="alert">
+      库 {{ flow.loginFailed.join('、') }} 写入失败。请在普华重新登录（HTTP 401，site_access.login），确认授权后手动重试。选择已保留，不会自动写入。
+      <button v-if="flow.step !== 5" class="btn-sm" @click="flow.showPanel(5)">返回重试</button>
+    </p>
     <template v-if="metadata">
       <p><strong>{{ flow.project?.name }} · MDB {{ flow.project?.mdb }}</strong>　先在下方核对当前规则集和映射，再选一个已生成设计库中的构件。记录它的参考号。</p>
       <div class="guide-actions">
@@ -126,14 +130,14 @@ function choose(mode: 'quick' | 'all' | 'clear') {
         <strong>已选 {{ flow.draft.selected.length }} 个库 · {{ flow.waitingCatalog || flow.inQueue ? '待核对' : '待生成' }} {{ flow.missing.length }} 个</strong>
         <span v-if="size">源文件 {{ size }}</span>
         <button v-if="flow.missing.length" class="primary" :disabled="flow.busy || !!flow.issue || flow.loading" @click="flow.generate()">
-          {{ db.initActive ? '正在生成…' : flow.inQueue ? '等待后台任务' : flow.waitingCatalog ? '等待清单同步' : '生成所选模型' }}
+          {{ flow.loginFailed.length ? '仅重试未完成库 ' + flow.retry.join('、') : db.initActive ? '正在生成…' : flow.inQueue ? '等待后台任务' : flow.waitingCatalog ? '等待清单同步' : '生成所选模型' }}
         </button>
-        <button v-else class="primary" :disabled="!flow.draft.selected.length || !!flow.issue || flow.loading" @click="flow.go(6)">去查看模型 →</button>
+        <button v-if="flow.available.length" :disabled="flow.busy || flow.loading || !!flow.serviceIssue" @click="flow.showPanel(6)">查看已有模型 · {{ flow.available.join('、') }} →</button>
       </div>
     </template>
     <template v-else>
       <p v-if="!flow.draft.selected.length">先点「选库生成模型」选择有构件的设计库。也可以直接点面板上方的 plant-ui 打开模型树。</p>
-      <p v-else>在册 <b>{{ flow.roomCount ?? '—' }}</b> 间 · 当前范围可预览 <b>{{ flow.loading ? '—' : flow.previews.length }}</b> 间。{{ flow.libraryCoverage }}</p>
+      <p v-else>在册房间 <b>{{ flow.roomCount ?? '—' }}</b> 间 · 所选库中已有模型可预览 <b>{{ flow.loading ? '—' : flow.previews.length }}</b> 间。{{ flow.libraryCoverage }}</p>
       <div class="guide-actions">
         <button v-if="!flow.preview && !flow.loading" class="primary" @click="flow.showPanel(5)">去选设计库 →</button>
         <select v-if="flow.preview" id="guide-room" :value="flow.preview.room.refno" aria-label="选择房间"
@@ -150,7 +154,7 @@ function choose(mode: 'quick' | 'all' | 'clear') {
     <p v-if="!metadata && (flow.issue || flow.message) && !(flow.step === 6 && !flow.draft.selected.length && !flow.serviceIssue)" class="guide-note" role="status">{{ flow.issue || flow.message }}
       <button class="btn-sm" :disabled="flow.loading" @click="flow.refresh()">重新检查</button>
     </p>
-    <RoomDiagnostics v-if="!metadata && flow.step !== 5" @rules="inspectRules" />
+    <RoomDiagnostics v-if="!metadata" @rules="inspectRules" />
     <ServiceHelp />
     <div class="guide-shortcuts">
       <span>继续探索</span>
