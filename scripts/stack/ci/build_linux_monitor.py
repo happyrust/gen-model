@@ -61,9 +61,11 @@ def build(work):
     for repo, binary, features in [(ROOT, "aios-database", options),
                                    (BASE / "rs-server", "rs-server", ["--no-default-features", "--features", "hh"])]:
         with tempfile.TemporaryDirectory(dir=work) as target:
+            # rustix 0.37 in rs-server uses removed nightly attributes in its linux_raw backend.
+            opts = {"RUSTFLAGS": "--cfg rustix_use_libc"} if binary == "rs-server" else {}
             run(*cargo, "build", "--offline", "--locked", "--release", *features, "--bin", binary,
                 "--target-dir", target, cwd=repo, CARGO_PROFILE_RELEASE_DEBUG="0",
-                CARGO_BUILD_JOBS="2", CARGO_PROFILE_RELEASE_LTO="off")
+                CARGO_BUILD_JOBS="2", CARGO_PROFILE_RELEASE_LTO="off", **opts)
             shutil.copy2(Path(target) / "release" / binary, work / binary)
     info = json.loads(subprocess.check_output([work / "aios-database", "version", "--json"], cwd=work).splitlines()[-1])
     require(info["profile"] == "release" and not info["git_dirty"] and len(info["git_commit"]) >= 12
