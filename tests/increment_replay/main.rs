@@ -19,6 +19,7 @@ mod auth;
 mod catalogue_seed;
 mod case;
 mod harness;
+mod local_parity;
 mod queue;
 #[cfg(target_os = "macos")]
 mod remote;

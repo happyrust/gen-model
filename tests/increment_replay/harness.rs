@@ -931,6 +931,10 @@ impl Service {
             self.get("health").unwrap()["room_build"]["pending"]["count"],
             1
         );
+        self.restart_after_room_debt(dbnum, end);
+    }
+
+    pub fn restart_after_room_debt(&mut self, dbnum: u32, end: u32) {
         self.stop("房间欠账已持久化");
         let rows = self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"));
         assert_eq!(rows.len(), 1);
