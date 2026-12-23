@@ -1,6 +1,7 @@
 """Build the Windows monitor with sibling checkouts, pinned Cargo dependencies and fresh UIs."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -22,56 +23,60 @@ def run(*cmd, cwd=BASE, **env):
 
 
 def checkout_sources():
-    # Authentication is restricted to the fetch step, scoped to the GitHub organization.
+    pins = json.loads((STACK / "ci/release-inputs.json").read_text(encoding="utf-8"))["sources"]
     core = next(p["source"].split("#")[-1] for p in read_toml(ROOT / "Cargo.lock")["package"]
                 if p["name"] == "aios_core")
-    require(re.fullmatch("[a-f0-9]{40}", core), "No locked core revision")
-    for repo in ("e3d-io", "e3d-attlib", "e3d-model", "e3d-draft", "plant-mbd", "old-aios-core"):
-        dest = BASE / "vendor" / repo
+    require(pins["old-aios-core"]["commit"] == core, "old-aios-core pin differs from Cargo.lock")
+    for repo in ("e3d-io", "e3d-attlib", "e3d-model", "e3d-draft", "plant-mbd", "old-aios-core",
+                 "plant-ui", "plant3d-web", "rs-server"):
+        dest = BASE / repo if repo in ("plant-ui", "plant3d-web", "rs-server") else BASE / "vendor" / repo
+        sha = pins[repo]["commit"]
+        require(re.fullmatch("[0-9a-f]{40}", sha), f"Invalid release input {repo}")
+        url = ("https://gitee.com/happydpc/rs-server.git" if repo == "rs-server"
+               else f"https://github.com/happyrust/{repo}.git")
         run("git", "init", "-q", dest)
-        ref = core if repo == "old-aios-core" else "refs/heads/main"
-        run("git", "fetch", "--quiet", "--depth=1", "--no-tags",
-            f"https://github.com/happyrust/{repo}.git", ref, cwd=dest)
+        run("git", "remote", "add", "origin", url, cwd=dest)
+        if repo == "plant-ui":
+            run("git", "sparse-checkout", "set", "web/public", cwd=dest)
+        ref = "refs/heads/hh-develop" if repo == "rs-server" else sha
+        fetch = ["git", "fetch", "--quiet", "--depth=1", "--no-tags"]
+        if repo == "plant-ui":
+            fetch.append("--filter=blob:none")
+            run("git", "config", "remote.origin.promisor", "true", cwd=dest)
+            run("git", "config", "remote.origin.partialclonefilter", "blob:none", cwd=dest)
+        run(*fetch, "origin", ref, cwd=dest)
         run("git", "checkout", "--detach", "--quiet", "FETCH_HEAD", cwd=dest)
-        print(repo, revision(dest))
+        require(revision(dest) == sha, f"Source revision differs from the release pin for {repo}")
+        print(repo, sha)
     (ROOT / "vendor").mkdir(exist_ok=True)
-    run("powershell.exe", "-NoProfile", "-Command",
-        "New-Item -ItemType Junction -Path gen-model/vendor/shared -Target (Resolve-Path vendor).Path | Out-Null")
-    require((ROOT / "vendor/shared/e3d-io/Cargo.toml").is_file(), "Missing vendor junction")
-    for repo, branch in (("plant-ui", "master"), ("plant3d-web", "main")):
-        options = ["--filter=blob:none", "--sparse"] if repo == "plant-ui" else []
-        run("git", "clone", "--quiet", "--depth=1", "--branch", branch, *options,
-            f"https://github.com/happyrust/{repo}.git", repo)
-        if options:
-            run("git", "sparse-checkout", "set", "web/public", cwd=BASE / repo)
-        print(repo, revision(BASE / repo))
-    server = BASE / "rs-server"
-    run("git", "clone", "--quiet", "--single-branch", "--depth=1", "--branch", "hh-develop",
-        "https://gitee.com/happydpc/rs-server.git", server)
-    rs_commit = git(server, "ls-remote", "--exit-code", "origin", "refs/heads/hh-develop").split()[0]
-    require(revision(server) == rs_commit, "hh-develop changed while fetching")
+    if os.name == "nt":
+        run("powershell.exe", "-NoProfile", "-Command",
+            "New-Item -ItemType Junction -Path gen-model/vendor/shared -Target (Resolve-Path vendor).Path | Out-Null")
+    else:
+        (ROOT / "vendor/shared").symlink_to(BASE / "vendor", target_is_directory=True)
+    require((ROOT / "vendor/shared/e3d-io/Cargo.toml").is_file(), "Missing vendor link")
     with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-        print(f"RS_SERVER_COMMIT={rs_commit}", file=env)
-    print("rs-server hh-develop", rs_commit)
-    # Fetch private Cargo dependencies before removing GitHub authorization.
-    for repo in (ROOT, server):
-        run("cargo", f"+{NIGHTLY}", "fetch", "--locked", "--target", "x86_64-pc-windows-msvc", cwd=repo)
+        print("RS_SERVER_COMMIT=" + pins["rs-server"]["commit"], file=env)
+    target = "x86_64-pc-windows-msvc" if os.name == "nt" else "x86_64-unknown-linux-gnu"
+    for repo in (ROOT, BASE / "rs-server"):
+        run("cargo", f"+{NIGHTLY}", "fetch", "--locked", "--target", target, cwd=repo)
 
 
 def build_web():
     dash = ROOT / "tools/deploy-dash/web-vue"
     web = BASE / "plant3d-web"
     check_ui(BASE / "plant-ui/web/public")
+    npm = "npm.cmd" if os.name == "nt" else "npm"
     for directory in (dash, BASE / "rs-server/web/metadata", web):
-        run("npm.cmd", "ci", "--no-audit", "--no-fund", cwd=directory)
+        run(npm, "ci", "--no-audit", "--no-fund", cwd=directory)
         if directory == dash:
             run("node", "scripts/gate.mjs", "--write", cwd=dash)
-            run("npm.cmd", "run", "check", cwd=dash)
+            run(npm, "run", "check", cwd=dash)
             run("node", "scripts/gate.mjs", "--check", cwd=dash)
             require(not git(ROOT, "status", "--porcelain", "--untracked-files=no"),
                     "Commit the regenerated dashboard.html before release")
         else:
-            run("npm.cmd", "run", "build", cwd=directory, NODE_OPTIONS="--max-old-space-size=6144")
+            run(npm, "run", "build", cwd=directory, NODE_OPTIONS="--max-old-space-size=6144")
 
 
 def build_rust(work):

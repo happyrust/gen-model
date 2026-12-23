@@ -24972,40 +24972,84 @@ var CHANGELOG_TABS = [
 	{
 		id: "all",
 		label: "全部组件",
-		latestVersion: "deploy-dash 0.2.6"
+		latestVersion: "deploy-dash 0.6.0"
 	},
 	{
 		id: "deploy-dash",
 		label: "部署面板",
-		latestVersion: "0.2.6"
+		latestVersion: "0.6.0"
 	},
 	{
 		id: "backend",
 		label: "后端 aios-database",
-		latestVersion: "0.2.3"
+		latestVersion: "0.6.0"
 	},
 	{
 		id: "stack",
 		label: "部署入口 stack",
-		latestVersion: "0.5.12"
+		latestVersion: "0.6.0"
 	},
 	{
 		id: "frontend",
 		label: "前端 plant3d-web",
-		latestVersion: "0.2.14"
+		latestVersion: "0.6.0"
 	},
 	{
 		id: "plant-ui",
 		label: "三维端 plant-ui",
-		latestVersion: "0.1.22"
+		latestVersion: "0.6.0"
 	},
 	{
 		id: "rs-server",
 		label: "中台 rs-server",
-		latestVersion: "0.2.2"
+		latestVersion: "0.6.0"
 	}
 ];
 var CHANGELOG_RELEASES = [
+	{
+		id: "2026-12-23-hh-060",
+		date: "2026-12-23",
+		headline: "HH 完整部署包、模型历史和元数据预览",
+		tag: "HH 0.6.0",
+		sections: [
+			{
+				comp: "deploy-dash",
+				compLabel: "监控面板与代理",
+				version: "0.6.0",
+				items: ["完整包随附监控面板、代理和升级工具。首次建站时为本地数据库生成随机密码。"]
+			},
+			{
+				comp: "backend",
+				compLabel: "模型后端",
+				version: "0.6.0",
+				items: ["支持分页查询模型历史树，按实际保存记录查看跨库变化。改进单库补算和增量同步的一致性检查。"]
+			},
+			{
+				comp: "stack",
+				compLabel: "部署入口",
+				version: "0.6.0",
+				items: ["Windows 和 Ubuntu 启动脚本保留已配置站点。Ubuntu 初始化核对设计库的模型同步状态。"]
+			},
+			{
+				comp: "frontend",
+				compLabel: "三维网页",
+				version: "0.6.0",
+				items: ["浏览历史树时可以分批加载子树，回放时保留当前上下文。"]
+			},
+			{
+				comp: "plant-ui",
+				compLabel: "Plant UI",
+				version: "0.6.0",
+				items: ["支持节点全历史、指定时间段回放和三维版本对比。同步更新 WebGL2 和 WebGPU 两种网页资源。"]
+			},
+			{
+				comp: "rs-server",
+				compLabel: "HH 数据服务",
+				version: "0.6.0",
+				items: ["同步 HH 布置密码本和孔洞提资接口说明，显示完整服务版本。外部推送按站点配置平台令牌。"]
+			}
+		]
+	},
 	{
 		id: "2026-12-18-deploy-dash-0.2.6",
 		date: "2026-12-18",

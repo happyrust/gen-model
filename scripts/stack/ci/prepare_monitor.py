@@ -64,7 +64,7 @@ def export_server(repo, dest, expected):
     """Build from the pinned tree, with the platform credential supplied at runtime only."""
     require(revision(repo) == expected, "Expected a clean checkout of hh-develop")
     dest.mkdir(parents=True, exist_ok=False)
-    # Export only tracked files, excluding local build output and credentials from the checkout.
+    # Export tracked build inputs; never bundle the checkout or local credentials.
     archive = dest.parent / "rs-source.zip"
     subprocess.run(["git", "-C", str(repo), "archive", "--format=zip",
                     f"--output={archive}", expected], check=True)
@@ -75,21 +75,8 @@ def export_server(repo, dest, expected):
         archive.unlink()
     auth = dest / "src/datacenter/plat_auth.rs"
     source = auth.read_text(encoding="utf-8")
-    pattern = r'(?m)^const BUILTIN_PLAT_UKEY: &str = "[^"\r\n]+";$'
-    source, count = re.subn(pattern, "", source)
-    call = "Ok(PlatUkey(BUILTIN_PLAT_UKEY.to_string()))"
-    require(count == 1 and source.count(call) == 1,
-            "Review changed rs-server platform credential provider before shipping")
-    source = source.replace(call, '''std::env::var("RS_SERVER_PLAT_UKEY")
-        .ok().filter(|s| !s.trim().is_empty()).map(PlatUkey).ok_or(UkeyMissing)''')
-    # The upstream unit test expects a bundled key. Exercise the runtime provider instead.
-    source = source.replace("always_returns_builtin_token_and_masks_it", "runtime_token_is_masked")
-    source = source.replace("let ukey = plat_ukey().unwrap();",
-                            'let ukey = PlatUkey(String::from("test"));')
-    source = source.replace("assert_eq!(ukey.expose(), BUILTIN_PLAT_UKEY);",
-                            'assert_eq!(ukey.expose(), "test");')
-    require("BUILTIN_PLAT_UKEY" not in source, "Unexpected reference to built-in key")
-    auth.write_text(source, encoding="utf-8")
+    require("BUILTIN_PLAT_UKEY" not in source and 'std::env::var("RS_SERVER_PLAT_UKEY")' in source,
+            "Expected runtime-only platform credentials in the pinned rs-server revision")
     return sha256(auth)
 
 

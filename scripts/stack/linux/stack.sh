@@ -17,7 +17,7 @@
 # 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.5.12'
+STACK_VERSION='0.6.0'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
@@ -464,6 +464,11 @@ prepare_backend_files() {
         for file in "$BACKEND_RESOURCE"/*.xlsx; do [[ -f "$file" ]] && copy_if_changed "$file" "$BACKEND_WORK/resource/$(basename "$file")"; done
     fi
     if [[ ! -f "$BACKEND_CONFIG" ]]; then
+        if [[ "$DB_MANAGED" == true && -z "$DB_PASSWORD" && -d "$DB_DATA_DIR" &&
+              -z "$(toml_top_get "$BACKEND_TEMPLATE" v_password)" &&
+              -n "$(find "$DB_DATA_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+            die 2 '数据库已存在，请先恢复原始凭据或后端配置。'
+        fi
         local bind="$BIND_HOST:$BACKEND_PORT" changed=14
         sed 's/\r$//' "$BACKEND_TEMPLATE" >"$BACKEND_CONFIG"
         chmod 600 "$BACKEND_CONFIG"
@@ -490,7 +495,17 @@ prepare_backend_files() {
             toml_top_set "$BACKEND_CONFIG" "${key#backend.config_set.}" "${CFG_TYPE[$key]}" "${CFG[$key]}"; changed=$(( changed + 1 ))
         done
         if [[ -n "$DB_USER" ]]; then toml_top_set "$BACKEND_CONFIG" v_user string "$DB_USER"; changed=$(( changed + 1 )); fi
-        if [[ -n "$DB_PASSWORD" ]]; then toml_top_set "$BACKEND_CONFIG" v_password string "$DB_PASSWORD"; changed=$(( changed + 1 )); fi
+        if [[ -n "$DB_PASSWORD" ]]; then
+            toml_top_set "$BACKEND_CONFIG" v_password string "$DB_PASSWORD"
+            changed=$(( changed + 1 ))
+        elif [[ "$DB_MANAGED" == true && -z "$(toml_top_get "$BACKEND_CONFIG" v_password)" ]]; then
+            local new_secret
+            new_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+            [[ "$new_secret" =~ ^[0-9a-f]{64}$ ]] || die 2 '生成本地数据库凭据失败'
+            toml_top_set "$BACKEND_CONFIG" v_password string "$new_secret"
+            unset new_secret
+            changed=$(( changed + 1 ))
+        fi
         if [[ -n "$BACKEND_RVM_DIR" ]]; then
             # 「核对」的产物目录：模板里有 [rvm_check] 就改它的 work_dir，没有就在末尾加上这一节。
             if grep -qE '^[[:space:]]*\[rvm_check\]' "$BACKEND_CONFIG"; then
@@ -873,6 +888,9 @@ service_spec() {
                 "SESSION_COOKIE_SECURE=false" "RUST_BACKTRACE=1" "CORS_ALLOWED_ORIGINS=$(rs_cors_origins)")
             local ui_src; ui_src=$(rs_plant_ui_source)
             [[ "$ui_src" == *:* ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$RS_WORK/web")
+            if [[ "$secrets" == secrets && -n "$RS_PLAT_UKEY" ]]; then
+                SPEC_ENV+=("RS_SERVER_PLAT_UKEY=$RS_PLAT_UKEY")
+            fi
             extra_env rs_server.env ;;
         frontend)
             SPEC_EXE="$FRONTEND_EXE"; SPEC_CWD="$FRONTEND_WORK"; SPEC_ARGS=(-p "$FRONTEND_WORK/" -c conf/nginx.conf)
@@ -2173,6 +2191,18 @@ show_init_issue_summary() {
     done
 }
 
+# 设计库还要确认模型已追平。非设计库和旧后端可以省略模型进度。
+init_dbnum_ready() {
+    local doc="$1" db="$2"
+    printf '%s' "$doc" | "$JQ" -e --argjson d "$db" '
+        any((.dbnums // [])[]; .dbnum == $d and .initialized == true and
+            (if ((.db_type // "") | ascii_upcase) == "DESI"
+             then .model_verdict == "in_sync"
+             else (.model_verdict // "in_sync") as $v | ($v == "in_sync" or $v == "ok")
+             end))
+    ' >/dev/null 2>&1
+}
+
 run_init() {
     local allow_degraded="$1"; shift
     local raw_dbs=("$@") dbs=() db
@@ -2199,7 +2229,7 @@ run_init() {
             record_init_issue "$db" 'preflight' '' '不在后端库列表中（当前 MDB 未包含或库文件缺失）'
             continue
         fi
-        if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
+        if ! init_dbnum_ready "$dbnums_doc" "$db"; then
             need+=("$db")
         else
             INIT_SUCCEEDED+=("$db")
@@ -2353,7 +2383,7 @@ run_init() {
                         miss=$(( miss + 1 ))
                         set_task_miss "$db" "$miss"
                         if (( miss >= 5 )); then
-                            if [[ -n "$cur_doc" && "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                            if [[ -n "$cur_doc" ]] && init_dbnum_ready "$cur_doc" "$db"; then
                                 INIT_SUCCEEDED+=("$db")
                                 done_in_run=$(( done_in_run + 1 ))
                                 newly_done+="$db "
@@ -2402,7 +2432,7 @@ run_init() {
                 if [[ -n "$cur_doc" ]]; then
                     for db in "${no_tid[@]}"; do
                         [[ "$newly_failed" == *" $db "* ]] && continue
-                        if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                        if init_dbnum_ready "$cur_doc" "$db"; then
                             INIT_SUCCEEDED+=("$db")
                             done_in_run=$(( done_in_run + 1 ))
                             newly_done+="$db "

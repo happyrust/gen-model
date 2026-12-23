@@ -26,11 +26,25 @@ def checked_files(dist, version):
     return hashes
 
 
-def verify_uploaded(release, hashes):
+def verify_uploaded(release, hashes, *, draft=True):
     assets = release["assets"]
-    require(release["isDraft"] and len(assets) == len(hashes)
+    require(release["isDraft"] is draft and len(assets) == len(hashes)
             and {a["name"]: a["digest"] for a in assets} == {k: "sha256:" + v for k, v in hashes.items()},
             "Check uploaded draft asset hashes")
+
+
+def seal_bundles(dist, hashes, recipient):
+    """Keep licensed schemas and binaries accessible only to the intended recipient."""
+    require(re.fullmatch("age1[a-z0-9]{58}", recipient), "Expected an age public recipient")
+    result = {}
+    for name, digest in hashes.items():
+        if name.endswith((".zip", ".tar.gz")):
+            target = dist / (name + ".age")
+            subprocess.run(["age", "-r", recipient, "-o", target, dist / name], check=True)
+            result[target.name] = sha256(target)
+        else:
+            result[name] = digest
+    return result
 
 
 def main():
@@ -48,6 +62,14 @@ def main():
             print(f"- {name}  `{digest}`", file=out)
     if mode == "verify":
         return
+    recipient = env.get("RELEASE_RECIPIENT", "")
+    if recipient:
+        hashes = seal_bundles(dist, hashes, recipient)
+        sealed = dist / "SHA256SUMS.age.txt"
+        sealed.write_text("".join(f"{v}  {k}\n" for k, v in sorted(hashes.items())), encoding="ascii")
+        hashes[sealed.name] = sha256(sealed)
+    require(recipient,
+            "Publishing licensed packages in public repositories requires an age recipient")
     current = git(Path("rs-server"), "ls-remote", "--exit-code", "origin", "refs/heads/hh-develop").split()[0]
     require(current == env["RS_SERVER_COMMIT"], "hh-develop advanced during the build. Rebuild before release.")
     api = f"repos/{repo}"
@@ -65,10 +87,13 @@ def main():
         existing = gh_json(f"{api}/git/matching-refs/tags/{tag}")
         require(not any(item["ref"] == f"refs/tags/{tag}" for item in existing), "Tag already exists")
         target = ["--target", commit]
-    notes = ("下载 HH-win64.zip 完整包，全部解压到可写空目录，双击「开始.cmd」。"
-             "工程和 MDB 由现场选择。tools-win64.zip 仅用于升级监控工具。\n\n"
-             f"gen-model {commit}\n\nrs-server hh-develop {current}\n\n"
-             "已通过空白工程解压启动验证。详见 smoke.json、部署教程和 SHA256SUMS.txt。")
+    version_file = Path(__file__).with_name("release-inputs.json")
+    release_version = json.loads(version_file.read_text(encoding="utf-8"))["version"]
+    notes = (Path(__file__).resolve().parents[3] / "docs/release-notes" /
+             f"{release_version}.md").read_text(encoding="utf-8")
+    if recipient:
+        notes += "\n\n完整包和升级包由 age 加密。授权用户先用对应的身份文件解密，再核对 SHA-256。"
+    notes += f"\n\ngen-model {commit}\n\nrs-server hh-develop {current}\n"
     subprocess.run(["gh", "release", "create", tag, "--repo", repo, "--draft", *target,
                     "--title", f"Windows 监控部署包 {version} HH", "--notes", notes,
                     *(str(dist / name) for name in sorted(hashes))], check=True)
@@ -77,6 +102,9 @@ def main():
     verify_uploaded(release, hashes)
     if mode == "publish":
         subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false"], check=True)
+        release = json.loads(subprocess.check_output(["gh", "release", "view", tag, "--repo", repo,
+                                                     "--json", "isDraft,assets,url"]))
+        verify_uploaded(release, hashes, draft=False)
     with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
         print(f"\n[GitHub Release ({mode})]({release['url']})", file=out)
 

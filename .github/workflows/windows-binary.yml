@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       delivery:
-        description: 'draft 创建草稿，verify 只验证，publish 确认允许公开分发后正式发布'
+        description: 'draft 创建加密草稿，verify 只验证，publish 发布受保护的完整包和升级包'
         required: true
         type: choice
         options: [draft, verify, publish]
         default: draft
       version:
-        description: '可选版本号，如 0.2.6-r3。留空自动生成，已有标签按标签名'
+        description: '可选修订号，例如 0.6.0-r2。已有标签按标签名'
         type: string
         required: false
 
@@ -30,6 +30,7 @@ defaults:
 
 env:
   CARGO_INCREMENTAL: "0"
+  RELEASE_RECIPIENT: ${{ vars.MONITOR_AGE_RECIPIENT }}
   CARGO_BUILD_JOBS: "2"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: never
@@ -92,6 +93,18 @@ jobs:
           Expand-Archive $archive "$env:MONITOR_WORK\protoc"
           "PROTOC=$env:MONITOR_WORK\protoc\bin\protoc.exe" >> $env:GITHUB_ENV
 
+      - name: Install age for authorized delivery
+        if: env.DELIVERY != 'verify'
+        run: |
+          if ($env:RELEASE_RECIPIENT -cnotmatch '^age1[a-z0-9]{58}$') { throw 'Configure MONITOR_AGE_RECIPIENT before release' }
+          $env:GOPATH = "$env:MONITOR_WORK\go"
+          $env:GOCACHE = "$env:MONITOR_WORK\go-build"
+          $env:GOBIN = "$env:MONITOR_WORK\bin"
+          $env:GOTELEMETRY = 'off'
+          go install filippo.io/age/cmd/age@v1.2.1
+          if ($LASTEXITCODE) { throw 'age installation failed' }
+          $env:GOBIN >> $env:GITHUB_PATH
+
       - name: Fetch pinned runtime files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -122,23 +135,6 @@ jobs:
           $env:HOMEPATH = $env:USERPROFILE.Substring(2)
           $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
           & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
-
-      # This public repository also carries service-only builds. Keep its existing artifact
-      # contract. The full licensed schema goes directly to a draft until publication is requested.
-      - name: Prepare standalone backend
-        run: |
-          $out = "$env:MONITOR_WORK\aios-database-windows-x64"
-          New-Item -Path "$out\scripts\e3d" -ItemType Directory -Force | Out-Null
-          Copy-Item gen-model/target/release/aios-database.exe $out
-          Copy-Item gen-model/scripts/e3d/run_ams_c_entrymacro.bat,gen-model/scripts/e3d/launch_detached.ps1 "$out\scripts\e3d"
-          @("commit=$env:GITHUB_SHA", "ref=$env:GITHUB_REF", "built_at=$([DateTime]::UtcNow.ToString('O'))",
-            "target=x86_64-pc-windows-msvc", "variant=hh") | Set-Content "$out\BUILD.txt" -Encoding utf8
-      - uses: actions/upload-artifact@v4
-        with:
-          name: aios-database-windows-x64
-          path: ${{ env.MONITOR_WORK }}/aios-database-windows-x64
-          if-no-files-found: error
-          retention-days: 7
 
       - name: Deliver verified files to GitHub Releases
         env:

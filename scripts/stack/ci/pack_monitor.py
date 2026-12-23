@@ -149,10 +149,17 @@ def make_spec(args):
     check_backend(info, gen_rev)
     rs_exe = work / "rs-build/target/release/rs-server.exe"
     rs_bytes = rs_exe.read_bytes()
-    key = re.search(rb'const BUILTIN_PLAT_UKEY: &str = "([^"]+)";',
-                    (server / "src/datacenter/plat_auth.rs").read_bytes())
-    require(key and key[1] not in rs_bytes and b"RS_SERVER_PLAT_UKEY" in rs_bytes,
-            "rs-server credential check failed")
+    require(b"RS_SERVER_PLAT_UKEY" in rs_bytes and
+            b"rs-server-commit=" + rs_rev.encode() + b"\0" in rs_bytes,
+            "rs-server identity or platform credential provider mismatch")
+    ensure_versions = {
+        "backend": info["version"], "rs-server": rs_version, "plant-ui": ui_version,
+        "plant3d-web": web_version, "stack": entry_version, "deploy-dash": dash_version,
+        "deploy-agent": read_toml(dash / "deploy-agent/Cargo.toml")["package"]["version"],
+        "web-vue": read_json(dash / "web-vue/package.json")["version"],
+        "metadata-web": read_json(server / "web/metadata/package.json")["version"],
+    }
+    require(set(ensure_versions.values()) == {info["version"]}, f"Component version skew: {ensure_versions}")
     require(b"rs-server-version=" + rs_version.encode() + b"\0" in rs_bytes,
             "rs-server version mismatch")
     require("2.1.4+20250317.45013fc9" in output(runtime / "bin/surreal.exe", "version", cwd=work),
@@ -174,7 +181,7 @@ def make_spec(args):
             name: revision(base / "vendor" / name)
             for name in ("e3d-model", "e3d-io", "e3d-attlib", "plant-mbd", "e3d-draft")})
     add("rs-server", rs_version, "元数据服务", "rs-server", rs_rev, branch="hh-develop",
-        project_variant="hh", build_transform=transform, note="平台令牌改由运行时提供，未随程序分发")
+        project_variant="hh", credential_provider=transform["credential_provider"], note="平台令牌由站点运行时提供")
     add("plant-ui", ui_version, "Plant UI", "plant-ui", ui_rev)
     add("plant3d-web", web_version, "三维网页", "plant3d-web", web_rev)
     add("stack", entry_version, "部署入口", "gen-model", gen_rev)
@@ -204,7 +211,7 @@ def make_spec(args):
                 default_ports=dict(database=8009, backend=8022, rs_server=9098, frontend=3100),
                 frontend_version=dict(version=web_version, commit=web_rev,
                                       buildDate=datetime.now(timezone.utc).isoformat()),
-                release_note="Windows x64 HH 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
+                release_note=f"{args.version} Windows x64 HH 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
                              "首次准备时自动创建本地数据库密码。请妥善保管站点配置。")
 
 

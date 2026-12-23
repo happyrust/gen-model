@@ -27,6 +27,15 @@ class ReleaseTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.package = self.root / "Plant-Monitor-v1-HH-win64.zip"
 
+    def test_published_state_is_checked_independently(self):
+        assets = [{"name": "monitor.zip.age", "digest": "sha256:" + COMMIT}]
+        expected = {"monitor.zip.age": COMMIT}
+        verify_uploaded(dict(isDraft=False, assets=assets), expected, draft=False)
+        with self.assertRaises(ValueError):
+            verify_uploaded(dict(isDraft=True, assets=assets), expected, draft=False)
+        with self.assertRaises(ValueError):
+            verify_uploaded(dict(isDraft=False, assets=[]), expected, draft=False)
+
     def test_runtime_rejects_wrong_checksum_before_extracting(self):
         self.package.write_bytes(b"invalid")
         with self.assertRaisesRegex(ValueError, "SHA-256"):
