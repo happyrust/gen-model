@@ -201,10 +201,51 @@ for scenario in request task polling envelope; do
     OUT=$(runtime_authorization "$scenario" 2>&1); CODE=$?
     check "授权失败保留已有模型 $scenario" 7 "$CODE"
     contains '普华登录指引' '重新登录普华' "$OUT"
-    contains '仅重试未完成库' './stack.sh init 8000' "$OUT"
+    contains '仅重试未完成库' '监控面板配对后重试库 8000' "$OUT"
     check '无自动重放且不重写已同步库' 'WRITE {"project":"P","dbnums":[8000]}' "$(grep '^WRITE ' <<<"$OUT")"
     check '不泄漏授权响应且立即退出等待' yes "$([[ "$OUT" != *secret-field* && "$OUT" != *unexpected-poll* ]] && echo yes)"
 done
+
+
+# Prove the real service launcher keeps credentials out of argv and unrelated processes.
+launch_secret_probe() (
+    export PLANT_SITE_TICKET_SECRET PLANT_FORWARD_PROXY_SECRET
+    PLANT_SITE_TICKET_SECRET=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+    PLANT_FORWARD_PROXY_SECRET=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+    source "$STACK" __lib
+    [[ -z "${PLANT_SITE_TICKET_SECRET-}${PLANT_FORWARD_PROXY_SECRET-}" ]] || exit 1
+    local dir="$WORK/launch-$1" tag="$1"
+    RUN_DIR=$dir TMP_DIR=$dir PRIVATE_TEMP=false AUTO_MEM_NOTE=''
+    MEM_LAUNCH=()
+    mem_limit_launcher() { :; }
+    service_spec() {
+        SPEC_EXE=$(readlink -f "$(command -v sleep)")
+        SPEC_ARGS=(6)
+        SPEC_ENV=("PATH=$PATH")
+        SPEC_CWD=$dir
+        SPEC_LOG="$dir/child.log"
+    }
+    state_record() { child=$2; }
+    child=''
+    trap 'if [[ "$child" =~ ^[0-9]+$ && "$(proc_exe "$child" 2>/dev/null)" == "$SPEC_EXE" && "$(readlink "/proc/$child/cwd")" == "$dir" ]]; then kill -TERM "$child" 2>/dev/null || :; fi' EXIT
+    start_service "$tag" >/dev/null || exit 1
+    [[ "$child" =~ ^[0-9]+$ && -r "/proc/$child/environ" ]] || exit 1
+    local arg sign=no proof=no
+    while IFS= read -r -d '' arg; do
+        [[ "$arg" != *"$site_forward_key"* && "$arg" != *"$site_signing_key"* ]] || exit 1
+    done <"/proc/$child/cmdline"
+    while IFS= read -r -d '' arg; do
+        case "$arg" in
+            PLANT_SITE_TICKET_SECRET=*) [[ "$arg" == "PLANT_SITE_TICKET_SECRET=$site_signing_key" ]] || exit 1; sign=yes ;;
+            PLANT_FORWARD_PROXY_SECRET=*) [[ "$arg" == "PLANT_FORWARD_PROXY_SECRET=$site_forward_key" ]] || exit 1; proof=yes ;;
+        esac
+    done <"/proc/$child/environ"
+    printf '%s/%s' "$sign" "$proof"
+)
+check '签发和代理密钥只给数据服务' 'yes/yes' "$(launch_secret_probe rs_server)"
+check '模型服务只接收验票密钥' 'yes/no' "$(launch_secret_probe backend)"
+check '静态站点不接收身份密钥' 'no/no' "$(launch_secret_probe frontend)"
+check '数据库不接收身份密钥' 'no/no' "$(launch_secret_probe database)"
 
 # 真实执行 stop_service 的等待逻辑。信号边界由测试接管，禁止作用于宿主机进程。
 runtime_stop() (

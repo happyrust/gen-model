@@ -17,6 +17,11 @@
 # 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
+# Keep service credentials out of helper environments, process arguments and status output.
+site_signing_key="${PLANT_SITE_TICKET_SECRET-}"
+site_forward_key="${PLANT_FORWARD_PROXY_SECRET-}"
+unset PLANT_SITE_TICKET_SECRET PLANT_FORWARD_PROXY_SECRET
+export -n site_signing_key site_forward_key
 STACK_VERSION='0.6.1'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
@@ -821,7 +826,17 @@ base_env() {
     SPEC_ENV+=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     if [[ "$PRIVATE_TEMP" == true ]]; then SPEC_ENV+=("TMPDIR=$TMP_DIR" "TEMP=$TMP_DIR" "TMP=$TMP_DIR"); fi
 }
-extra_env() { local prefix="$1." key; for key in "${!CFG[@]}"; do [[ "$key" == "$prefix"* ]] && SPEC_ENV+=("${key#"$prefix"}=${CFG[$key]}"); done; }
+extra_env() {
+    local prefix="$1." key field
+    for key in "${!CFG[@]}"; do
+        [[ "$key" == "$prefix"* ]] || continue
+        field="${key#"$prefix"}"
+        case "$field" in
+            PLANT_SITE_TICKET_SECRET|PLANT_FORWARD_PROXY_SECRET) die 2 "请从本站的进程环境提供 $field，不要写入部署配置。" ;;
+        esac
+        SPEC_ENV+=("$field=${CFG[$key]}")
+    done
+}
 
 # 物理内存 <= 20 GiB 或未启用交换区时，对未在 [backend.env] 显式指定的并发与内存池变量注入温和默认值。
 AUTO_MEM_NOTE=''
@@ -927,13 +942,32 @@ start_service() {
     [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
     local pid_file="$RUN_DIR/$name.spawn.pid"; rm -f "$pid_file"
+    if [[ "$site_signing_key$site_forward_key" == *$'\n'* || "$site_signing_key$site_forward_key" == *$'\r'* ]]; then
+        die 2 '站点授权密钥不能包含换行符'
+    fi
     MEM_LAUNCH=(); [[ "$name" == database ]] && mem_limit_launcher
     # 子 shell 里一路 exec 下去，不留下等着的 bash；输入输出都接到别处，锁文件（9 号）先关掉——
     # 否则服务会一直拿着入口的输出管道和这把锁，调用方读不到结束，下一条 stack 命令也拿不到锁。
     (
         cd "$SPEC_CWD" || exit 1
         exec 9>&-
-        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
+        if [[ "$name" == rs_server ]]; then
+            exec 3< <(printf '%s\n%s\n' "$site_signing_key" "$site_forward_key")
+        elif [[ "$name" == backend ]]; then
+            exec 3< <(printf '%s\n' "$site_signing_key")
+        fi
+        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c '
+            if [ "$1" = backend ] || [ "$1" = rs_server ]; then
+                IFS= read -r PLANT_SITE_TICKET_SECRET <&3 || exit 1
+                if [ -n "$PLANT_SITE_TICKET_SECRET" ]; then export PLANT_SITE_TICKET_SECRET; fi
+                if [ "$1" = rs_server ]; then
+                    IFS= read -r PLANT_FORWARD_PROXY_SECRET <&3 || exit 1
+                    if [ -n "$PLANT_FORWARD_PROXY_SECRET" ]; then export PLANT_FORWARD_PROXY_SECRET; fi
+                fi
+                exec 3<&-
+            fi
+            shift
+            echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$name" "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
     ) &
     local pid='' waited=0
     while (( waited < 150 )); do pid=$(cat "$pid_file" 2>/dev/null || true); [[ -n "$pid" ]] && break; sleep 0.1; waited=$(( waited + 1 )); done
@@ -2449,7 +2483,7 @@ login_required() {
 }
 
 login_hint() {
-    say "  ✗ 库 $1 写入未获授权（HTTP 401 / site_access.login）。请在部署面板重新登录普华，确认后仅重试未完成库。已有模型仍可查看，无需填写数据中心推送令牌。"
+    say "  ✗ 库 $1 写入未获授权（HTTP 401 / site_access.login）。请重新登录普华，在监控面板配对，确认后仅重试未完成库。已有模型仍可查看，无需填写数据中心推送令牌。"
 }
 
 run_init() {
@@ -2843,7 +2877,7 @@ cmd_init() {
         for item in "${INIT_ISSUES[@]}"; do issue_dbs+=("${item%%|*}"); done
         local issue_txt="${issue_dbs[*]}"
         if (( ${#INIT_SUCCEEDED[@]} > 0 )); then
-            say "⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个，跳过或失败 ${#INIT_ISSUES[@]} 个（${issue_txt// /、}）。仅重试失败库：./stack.sh init $issue_txt"
+            say "⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个，跳过或失败 ${#INIT_ISSUES[@]} 个（${issue_txt// /、}）。仅重试失败库：监控面板配对后重试库 $issue_txt"
             return 7
         fi
         die 4 "库 ${issue_txt// /、} 没有初始化成功"

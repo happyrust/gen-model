@@ -2480,6 +2480,17 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
     } else {
         Stop-Stack "没有叫「$Name」的服务" 2
     }
+    # 站点凭据只在确实创建目标服务进程时注入，show 和状态快照均没有值。
+    foreach ($key in 'PLANT_SITE_TICKET_SECRET', 'PLANT_FORWARD_PROXY_SECRET') {
+        if ($set.Contains($key)) { Stop-Stack "请从当前站点的进程环境提供 $key，不要写入部署配置。" 2 }
+        if ($Name -eq 'rs_server' -or ($Name -eq 'backend' -and $key -eq 'PLANT_SITE_TICKET_SECRET')) {
+            $spec.SecretNames += $key
+            if ($WithSecrets) {
+                $value = [Environment]::GetEnvironmentVariable($key, 'Process')
+                if ($value) { $envTable[$key] = $value }
+            }
+        }
+    }
     $inherited = @($envTable.Keys | Where-Object { $_ -ne 'PATH' -and $_ -ne 'TEMP' -and $_ -ne 'TMP' -and $spec.SecretNames -notcontains $_ })
     foreach ($key in $set.Keys) { $envTable[$key] = $set[$key] }
     $spec.Env = $envTable
@@ -3792,7 +3803,7 @@ function Test-InitReady($Row) {
 # 只保留固定提示。失败报文可能包含凭据，不能写入日志或错误清单。
 function Get-InitReason([string]$Text) {
     if ($Text -match 'site_access\.login\b|HTTP\s*401\b|需要有效的普华登录授权') {
-        return '普华登录授权失败（HTTP 401，site_access.login）。请在普华重新登录，核对工程和库号后手动重试。已有模型仍可查看。'
+        return '普华登录授权失败（HTTP 401，site_access.login）。请在普华重新登录，在监控面板核对工程和库号后配对重试。已有模型仍可查看。'
     }
     return $Text
 }
@@ -5856,7 +5867,7 @@ function Invoke-InitCommand($Cfg, [int[]]$Dbnums) {
             Say "✗ 库 $($issueDbs -join '、') 没有初始化成功。" 'Red'
         }
         if (@($issues | Where-Object { $_.Reason -match 'site_access\.login' }).Count) {
-            Say "  请在普华重新登录。确认写入授权及未完成范围后手动运行 stack init $($issueDbs -join ' ')。不会自动重试。" 'Yellow'
+            Say "  请在普华重新登录。在监控面板配对后手动重试未完成库 $($issueDbs -join ' ')。不会自动重试。" 'Yellow'
         } else {
             Say "  下一步：查看上方错误或部署面板日志排查问题，也可仅重试失败库：stack init $($issueDbs -join ' ')" 'Yellow'
         }

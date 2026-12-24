@@ -54,7 +54,7 @@ struct TaskCheck {
 }
 
 /// 入口：由 `submit_job` 在 `tokio::spawn` 中启动。
-pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest) {
+pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest, pairing: Option<crate::model_pair::Pending>) {
     let raw_dbnums = jr.args.dbnums.clone().unwrap_or_default();
     let allow_degraded_rooms = jr.args.allow_degraded_rooms.unwrap_or(false);
     let dbnums = dedup_preserve_order(&raw_dbnums);
@@ -63,7 +63,11 @@ pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRe
     if site.mock {
         run_mock_init(&sh, &site, id, &dbnums, tuning).await;
     } else {
-        run_real_init(&sh, &site, id, &dbnums, allow_degraded_rooms, tuning).await;
+        let session = crate::model_pair::Session::claim(&site, pairing).await;
+        run_real_init(&sh, &site, id, &dbnums, allow_degraded_rooms, tuning, &session).await;
+        if let Ok(Some(session)) = session {
+            session.logout(&site).await;
+        }
     }
 }
 
@@ -553,6 +557,7 @@ async fn run_real_init(
     dbnums: &[u32],
     allow_degraded_rooms: bool,
     tuning: InitRunnerTuning,
+    authorization: &Result<Option<crate::model_pair::Session>, String>,
 ) {
     let cancel_flag = site.job_cancel_flag(id);
     let skip_target = site.init_skip_target(id);
@@ -657,6 +662,28 @@ async fn run_real_init(
         return;
     }
 
+    // Check the complete pending set before changing the queue or submitting a single library.
+    let session = authorization.as_ref().ok().and_then(Option::as_ref);
+    let preflight = match authorization {
+        Err(reason) => Err(reason.clone()),
+        Ok(Some(session)) => {
+            let pending: Vec<_> = report.entries.iter().filter(|e| e.state == InitDbState::Pending).map(|e| e.dbnum).collect();
+            session.preflight(site, &pending).await
+        }
+        Ok(None) => Ok(()),
+    };
+    if let Err(reason) = preflight {
+        report.global_abort_reason = Some(reason.clone());
+        mark_remaining_aborted(&mut report, 0, &reason);
+        sink.log(LogLevel::Error, reason);
+        finish_init(&mut sink, site, id, report, false);
+        return;
+    }
+    if is_cancelled(&cancel_flag, sh) {
+        mark_remaining_cancelled(&mut report, 0);
+        finish_init(&mut sink, site, id, report, true);
+        return;
+    }
     let site_for_take = site.clone();
     let took_initial_pause = tokio::task::spawn_blocking(move || site_for_take.take_pending_initial_pause()).await.unwrap_or(false);
     let health_after_take = match fetch_backend_health(port).await {
@@ -671,7 +698,7 @@ async fn run_real_init(
     let queue_was_paused = health_after_take.get("queue_paused").and_then(Value::as_bool).unwrap_or(false);
     let mut temporarily_resumed = false;
     if queue_was_paused {
-        match send_backend_json("POST", port, "/api/v1/queue/resume", "{}", Duration::from_secs(20)).await {
+        match crate::model_pair::write(session, site, port, "/api/v1/queue/resume", "{}", Duration::from_secs(20)).await {
             Ok((st, _)) if (200..300).contains(&st) => {
                 temporarily_resumed = true;
                 report.queue_temporarily_resumed = true;
@@ -739,7 +766,12 @@ async fn run_real_init(
         if !project_name.is_empty() {
             req_body["project"] = Value::String(project_name.clone());
         }
-        let exec_resp = send_backend_json("POST", port, "/api/v1/update/execute", &req_body.to_string(), Duration::from_secs(120)).await;
+        let exec_resp = crate::model_pair::enqueue(session, site, port, &req_body.to_string(), || is_cancelled(&cancel_flag, sh)).await;
+        let Some(exec_resp) = exec_resp else {
+            cancelled = true;
+            mark_remaining_cancelled(&mut report, idx);
+            break;
+        };
         let receipt: Value = match exec_resp {
             Ok((st, body)) if (200..300).contains(&st) => match serde_json::from_str(&body) {
                 Ok(v) => v,
@@ -754,8 +786,8 @@ async fn run_real_init(
                     continue;
                 }
             },
-            Ok((401, _)) => {
-                let reason = format!("库 {dbnum} 写入需要有效的普华登录授权。登录后请确认并重试未完成的库。");
+            Ok((st, _)) if st == 401 || (session.is_some() && matches!(st, 403 | 409 | 503)) => {
+                let reason = format!("库 {dbnum} {}", crate::model_pair::rejection(st));
                 report.entries[idx].state = InitDbState::Failed;
                 report.entries[idx].stage = Some(InitFailureStage::Enqueue);
                 report.entries[idx].error = Some(reason.clone());
@@ -1097,15 +1129,22 @@ async fn run_real_init(
 
     site.set_job_cancellable(id, false);
     if should_repause {
-        match send_backend_json("POST", port, "/api/v1/queue/pause", "{}", Duration::from_secs(20)).await {
+        let failure = match crate::model_pair::write(session, site, port, "/api/v1/queue/pause", "{}", Duration::from_secs(20)).await {
             Ok((st, _)) if (200..300).contains(&st) => {
                 sink.log(LogLevel::Info, "本轮初始化全部收尾：已将后端任务队列恢复为暂停状态");
+                None
             }
-            Ok((st, body)) => {
-                sink.log(LogLevel::Warn, format!("注意：未能自动恢复队列暂停（HTTP {st}）：{}", body.trim()));
-            }
-            Err(e) => {
-                sink.log(LogLevel::Warn, format!("注意：未能自动恢复队列暂停：{e}"));
+            Ok((st, _)) => Some(format!("未能自动恢复队列暂停（HTTP {st}），请核对增量同步状态")),
+            Err(_) => Some("未能确认队列恢复暂停，请核对增量同步状态".into()),
+        };
+        if let Some(reason) = failure {
+            sink.log(LogLevel::Warn, reason.clone());
+            if session.is_some() {
+                let previous = report.global_abort_reason.take();
+                report.global_abort_reason = Some(match previous {
+                    Some(message) => format!("{message}。{reason}"),
+                    None => reason,
+                });
             }
         }
     }

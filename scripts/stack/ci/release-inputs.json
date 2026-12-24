@@ -11,7 +11,7 @@
     },
     "rs-server": {
       "branch": "hh-develop",
-      "commit": "cca063f80e2fa057fb1a0a1764dae586b7d5e0e5"
+      "commit": "91648e990ca18acbba3b24ec1d75168293e2ba40"
     },
     "e3d-io": {
       "commit": "522b61aa964d2fe1a328594255fe26580c5fced7"

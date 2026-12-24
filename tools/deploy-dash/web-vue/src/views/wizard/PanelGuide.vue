@@ -89,7 +89,7 @@ function choose(mode: 'quick' | 'all' | 'clear') {
     </div>
     <p v-if="flow.resourceNotice" class="guide-note">{{ flow.resourceNotice }}</p>
     <p v-if="!metadata && flow.loginFailed.length" class="guide-note" role="alert">
-      库 {{ flow.loginFailed.join('、') }} 写入失败。请在普华重新登录（HTTP 401，site_access.login），确认授权后手动重试。选择已保留，不会自动写入。
+      库 {{ flow.loginFailed.join('、') }} 写入失败。请在普华重新登录（HTTP 401，site_access.login），重试时在本站账号菜单确认配对。选择已保留，不会自动写入。
       <button v-if="flow.step !== 5" class="btn-sm" @click="flow.showPanel(5)">返回重试</button>
     </p>
     <template v-if="metadata">

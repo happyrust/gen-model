@@ -610,15 +610,15 @@ export const useDbnumsStore = defineStore('dbnums', () => {
       okLabel: '全部入队初始化'
     });
     if (!ok || fleet.epoch !== ep) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, () => !gateText.value && !initActive.value && uninitializedDbnums(list.value).join() === arr.join());
     if (res) seedInitJobFromAccepted(res, arr);
   }
 
   // 向导有自己的选择范围和确认框，提交后复用设计库页的任务跟踪。
-  async function startGuidedInit(arr: number[]): Promise<string> {
+  async function startGuidedInit(arr: number[], current?: () => boolean): Promise<string> {
     if (!arr.length || arr.length > MAX_DBNUMS || gateText.value || initActive.value) return '';
     const ep = fleet.epoch;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, current);
     if (!res || ep !== fleet.epoch || jobIdOf(res) == null) return '';
     seedInitJobFromAccepted(res, arr);
     return String(jobIdOf(res));
@@ -646,7 +646,7 @@ export const useDbnumsStore = defineStore('dbnums', () => {
       okLabel: '开始生成'
     });
     if (!ok || fleet.epoch !== ep) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, () => !gateText.value && !initActive.value && [...selected.value].join() === arr.join());
     if (res) {
       seedInitJobFromAccepted(res, arr);
       ui.switchView('overview');
@@ -668,13 +668,13 @@ export const useDbnumsStore = defineStore('dbnums', () => {
     const shown = arr.slice().sort((a, b) => a - b);
     const ok = await ui.askConfirm({
       title: `仅重试 ${arr.length} 个异常设计库？`,
-      body: (initReport.value?.entries.some(e => needsSiteLogin(e.error)) ? '请先在普华重新登录并确认授权。\n' : '') +
+      body: (initReport.value?.entries.some(e => needsSiteLogin(e.error)) ? '请先在普华登录，随后在账号菜单确认本次配对。\n' : '') +
         '将重新初始化以下失败或跳过的库：\n库号：' + shown.slice(0, 40).join('、') + (shown.length > 40 ? ` 等 ${shown.length} 个` : ''),
       okLabel: '仅重试异常库'
     });
     if (!ok || fleet.epoch !== ep || initJob.value?.id !== id || initActive.value || gateText.value ||
         initIssueDbnums.value.join() !== arr.join()) return;
-    const res = await useJobsStore().runJob('init', initArgs(arr), true);
+    const res = await useJobsStore().runJob('init', initArgs(arr), true, () => !gateText.value && !initActive.value && initJob.value?.id === id && initIssueDbnums.value.join() === arr.join());
     if (res) seedInitJobFromAccepted(res, arr);
   }
 

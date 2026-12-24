@@ -372,15 +372,16 @@ export const useDeploymentStore = defineStore('deployment', () => {
     const id = key.value;
     working.value = true;
     try {
+      const current = () => ep === fleet.epoch && id === key.value && active.value && !issue.value && !status.ctx?.busy &&
+        step.value === 5 && db.initJob?.id === reportId && selection === selected.value.join() && draft.value.jobId === previousJob &&
+        scope.join() === retry.value.join() && !scope.some(id => tasks.value.has(id));
       const ok = await ui.askConfirm(loginFailed.value.length ? {
-        title: '已在普华重新登录并确认写入授权？',
+        title: '已在普华重新登录，准备配对重试？',
         body: '仅重试本次未完成的库 ' + scope.join('、') + '。已有模型仍可查看。', okLabel: '确认重试'
       } : { title: '生成 ' + scope.length + ' 个设计库的模型？',
         body: '仅提交以下待生成或异常库，生成时自动计算房间归属。\n' + scope.join('、'), okLabel: '确认生成' });
-      if (!ok || ep !== fleet.epoch || id !== key.value || !active.value || issue.value || status.ctx?.busy ||
-          step.value !== 5 || db.initJob?.id !== reportId || selection !== selected.value.join() || draft.value.jobId !== previousJob ||
-          scope.join() !== retry.value.join() || scope.some(id => tasks.value.has(id))) return;
-      const jobId = await db.startGuidedInit(scope);
+      if (!ok || !current()) return;
+      const jobId = await db.startGuidedInit(scope, current);
       if (id !== key.value || ep !== fleet.epoch) return;
       if (jobId) draft.value.jobId = jobId;
       else message.value = '任务未确认提交，请刷新并核对任务记录。';

@@ -235,7 +235,7 @@ pub(crate) struct Site {
     /// 只看驱动：不起停、不改配置、不生成模型、不开关增量同步。
     pub(crate) read_only: bool,
     can_stop_single: bool,
-    supports_local_init: bool,
+    pub(crate) supports_local_init: bool,
     label: &'static str,
     backend: Mutex<Box<dyn AgentBackend>>,
     snap: RwLock<Snap>,
@@ -246,6 +246,7 @@ pub(crate) struct Site {
     log_tx: watch::Sender<u64>,
     notices: Mutex<Ring<Notice>>,
     jobs: Mutex<JobTable>,
+    pub(crate) model_pairs: crate::model_pair::Pairings,
     pub(crate) submit: tokio::sync::Mutex<()>,
     pending_ports: Mutex<Option<[u16; 4]>>,
     stack_tail: Mutex<FileTail>,
@@ -285,6 +286,7 @@ impl Site {
             log_tx: watch::channel(0u64).0,
             notices: Mutex::new(Ring::new(NOTICE_RING)),
             jobs: Mutex::new(table),
+            model_pairs: Default::default(),
             submit: tokio::sync::Mutex::new(()),
             pending_ports: Mutex::new(None),
             stack_tail: Mutex::new(FileTail::new(site_paths::stack_log_dir(&root))),
@@ -1726,11 +1728,11 @@ async fn handle_conn(sh: Arc<Shared>, mut stream: TcpStream, peer: SocketAddr) {
 
 // ───────────────────────── 应答小工具 ─────────────────────────
 
-fn json<T: Serialize>(status: u16, v: &T) -> Response {
+pub(crate) fn json<T: Serialize>(status: u16, v: &T) -> Response {
     Response::json(status, proto::encode(v))
 }
 
-fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
+pub(crate) fn err(status: u16, c: &str, message: impl Into<String>) -> Response {
     json(status, &ErrorBody { schema: proto::SCHEMA, agent_version: AGENT_VERSION.into(), error: c.into(), message: message.into(), busy_job_id: None })
 }
 
@@ -1815,7 +1817,8 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         ["v1", "jobs"] | ["v1", "sites"] => "GET, POST",
         ["v1", "sites", "new-defaults"] => "GET",
         ["v1", "jobs", _] | ["v1", "jobs", _, "output"] => "GET",
-        ["v1", "jobs", _, "cancel"]
+        ["v1", "rs-server", "model-pair"]
+        | ["v1", "jobs", _, "cancel"]
         | ["v1", "jobs", _, "skip"]
         | ["v1", "queue", "pause"]
         | ["v1", "queue", "resume"]
@@ -1893,6 +1896,7 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "logs"]) => h_logs(sh, site, &req, None).await,
         ("GET", ["v1", "logs", src]) => h_logs(sh, site, &req, Some(*src)).await,
         ("GET", ["v1", "notices"]) => h_notices(sh, site, &req),
+        ("POST", ["v1", "rs-server", "model-pair"]) => crate::model_pair::begin(site, &req).await,
         ("GET", ["v1", "jobs"]) => h_jobs_list(site, &req),
         ("POST", ["v1", "jobs"]) => match parse_body::<JobRequest>(&req) {
             Ok(jr) => submit_job(sh, site, &req, jr).await,
@@ -2977,7 +2981,7 @@ async fn unauthorized(sh: &Arc<Shared>, req: &Request) -> Response {
 }
 
 /// 跨源（CORS）放行时允许带的请求头：令牌、客户端名、升级签名。
-const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Client, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature";
+const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, X-Client, X-Plant-Pair, X-Upgrade-Key-Id, X-Upgrade-Nonce, X-Upgrade-Signature";
 
 /// 跨源（CORS）应答头只在令牌模式下给：免令牌模式下别的网页不能借浏览器读这台。
 /// `cors_origins` 为空时放行任何来源（请求照样要带令牌）；配了就只认名单里的来源，回显它并带 `Vary: Origin`。
@@ -3130,6 +3134,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         "jobs.output",
         "jobs.cancel",
         "jobs.init_report",
+        "jobs.model_pair",
         "jobs.skip",
         "queue",
         "dbnums",
@@ -3783,6 +3788,10 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     }
     let is_upgrade = jr.kind.is_upgrade();
     let is_local_init = jr.kind == JobKindName::Init && site.supports_local_init;
+    let pairing = match crate::model_pair::take(site, req, &jr, is_local_init) {
+        Ok(pairing) => pairing,
+        Err(resp) => return resp,
+    };
     let new = NewJob {
         kind: jr.kind,
         args: jr.args.clone(),
@@ -3822,7 +3831,7 @@ async fn submit_job(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request, jr: JobRe
     match first {
         Some(cmd) => site.backend_send(cmd),
         None if is_local_init => {
-            tokio::spawn(crate::init_run::run_job(sh.clone(), site.clone(), id, jr.clone()));
+            tokio::spawn(crate::init_run::run_job(sh.clone(), site.clone(), id, jr.clone(), pairing));
         }
         None => spawn_upgrade_job(sh.clone(), site.clone(), id, jr.clone()),
     }
@@ -6877,7 +6886,19 @@ impl ChunkedDecoder {
 /// 向本机后端发一个短 HTTP/1.1 请求（JSON 请求体），返回 `(HTTP 状态码, 响应正文)`。
 /// `path` 可以带查询串。只连 `127.0.0.1`。
 pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration) -> Result<(u16, String), String> {
+    send_local_json(method, port, path, body, read_timeout, None).await
+}
+
+pub(crate) async fn send_local_json(method: &str, port: u16, path: &str, body: &str, read_timeout: Duration, bearer: Option<&str>) -> Result<(u16, String), String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let authorization = match bearer {
+        None => String::new(),
+        Some(token) if method == "POST" && matches!(path,
+            "/auth/model-ticket" | "/auth/logout" | "/api/v1/site-access/check" |
+            "/api/v1/queue/resume" | "/api/v1/update/execute" | "/api/v1/queue/pause")
+            && crate::model_pair::valid_bearer(token) => format!("Authorization: Bearer {token}\r\n"),
+        Some(_) => return Err("授权请求参数无效".into()),
+    };
     if method.is_empty() || !method.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("后端请求方法非法".to_string());
     }
@@ -6893,7 +6914,7 @@ pub(crate) async fn send_backend_json(method: &str, port: u16, path: &str, body:
     let include_body_headers = !body.is_empty() || !matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
     let req = if include_body_headers {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
     } else {
