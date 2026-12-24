@@ -87,3 +87,25 @@ python3 -B -m unittest discover -s tests/python -p 'test_ams_relay.py' -v
 ### 现场跨机验收边界
 
 跨机实测另需独立物理工程和运行目录、真实 E3D TTY、两端服务和临时测试组。将 Windows 源端与 Mac 接收端通过只绑定回环的 SSH 转发连通。只传一次初始基线，后续由 Relay 自动落盘。逐次核对项目、MDB、库号、DBWRITE、自建对象的引用及归属、SAVEWORK 成功标记、进程退出码、输入指纹和三水位。正式工程只读，测试前后核对源库哈希。登录可能改写头部，单凭修改时间无法证明保存。若测试发送端缓存修复，需让带新代码的进程担任源站。结束时撤销测试组，停掉测试进程与隧道，仅清理有本轮所有权标记的临时树。
+
+## 本机 AMS 免票回放
+
+在没有 SITE 票据的本机验证模型增量写入时，给 `scripts/replay/increment_acceptance.py` 加 `--local-writes`。它串行运行六项 AMS 8000 用例，覆盖数据失败停跑、房间补算、模型失败恢复、旋转、跨房间移动和连续删除。原有业务断言和耗时限制仍生效。
+
+准备带 `.increment-shadow` 的独立工程实体副本。使用配套的 E3D 3.1 数据字典和本机 SurrealDB。Windows 上先核对非 C 盘的独立工作目录、缓存、输出、临时目录和剩余空间。为运行进程设置 `TEMP`、`TMP`、`TMPDIR` 并用 `[IO.Path]::GetTempPath()` 确认。以下命令假定已经在仓库根目录完成这些准备。
+
+```powershell
+cargo test --offline --locked -p aios-server --lib --no-run
+cargo test --offline --locked -p aios-database --test increment_replay --no-run
+cargo build --offline --locked -p aios-probes --bin db_session_fixture
+```
+
+把第一条命令输出的库测试可执行文件路径赋给 `$serverTest`，第二条输出的回放程序路径赋给 `$replay`。将夹具、工程副本、SurrealDB 和尚未创建的新输出目录分别赋给 `$fixture`、`$shadow`、`$surreal`、`$out`。
+
+```powershell
+python -B scripts/replay/increment_acceptance.py --server $serverTest --replay $replay --fixture $fixture --shadow $shadow --surreal $surreal --out $out --local-writes
+```
+
+加 `--list` 可以先核对六项计划。脚本隔离真实票据和验签密钥，关闭种子缓存。每个新进程通过专用管道获得本次回放标记。测试服务要求工程与标记、HTTP 和数据库的本机端口、实际连接对端都匹配。仅回放客户端对 `model/generate`、`pbs/rebuild`、`update/execute`、`dbnums/8000/model/rebuild` 和 `rooms/rebuild` 的 POST 请求免除 SITE 检查。浏览器来源、其他写操作和缺少标记的请求仍需鉴权。
+
+检查输出目录的 `results.jsonl`。六项应全部 `ok=true`，并标明 `authorization=local_replay_without_site`。这组结果只证明隔离环境中的写入业务行为。验证正式登录和 SITE 权限时去掉 `--local-writes`，使用普通服务和获授权的票据。普通服务不包含回放入口。

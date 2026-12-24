@@ -30,3 +30,27 @@ class IncrementMatrix(unittest.TestCase):
         self.assertTrue(matrix.passed("n", 0, ok))
         self.assertFalse(matrix.passed(matrix.EXTRA, 0, ok))
         self.assertTrue(matrix.passed(matrix.EXTRA, 0, "Meta 先完成\n" + result))
+
+    def test_local_replay_is_explicit_and_drops_real_credentials(self):
+        supplied = {"AIOS_REPLAY_TICKET_FILE": "path", "PLANT_SITE_TICKET_SECRET": "unused",
+                    "AIOS_REPLAY_LOCAL_WRITES": "1", "AIOS_TEST_FAIL_ROOTS": "unexpected"}
+        normal = matrix.replay_env(supplied, False)
+        self.assertEqual(normal["AIOS_REPLAY_TICKET_FILE"], "path")
+        self.assertIn("PLANT_SITE_TICKET_SECRET", normal)
+        self.assertNotIn("AIOS_REPLAY_LOCAL_WRITES", normal)
+        local = matrix.replay_env(supplied, True)
+        self.assertEqual(local["AIOS_REPLAY_LOCAL_WRITES"], "1")
+        self.assertNotIn("AIOS_REPLAY_TICKET_FILE", local)
+        self.assertNotIn("PLANT_SITE_TICKET_SECRET", local)
+        self.assertNotIn("AIOS_TEST_FAIL_ROOTS", local)
+
+    def test_local_writes_require_the_test_server_and_all_six_cases(self):
+        cases = set(matrix.LOCAL_CASES)
+        server = {"replay_server::serve"}
+        plan = matrix.local_plan(cases | {matrix.EXTRA}, server)
+        self.assertEqual(len(set(plan)), 6)
+        self.assertNotIn(matrix.EXTRA, {name for name, _ in plan})
+        with self.assertRaises(ValueError):
+            matrix.local_plan(cases, set())
+        with self.assertRaises(ValueError):
+            matrix.local_plan(cases - {"replay_db8000_two_delete"}, server)

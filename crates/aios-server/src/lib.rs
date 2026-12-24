@@ -13,6 +13,8 @@ mod group_write;
 mod write_batch;
 mod room_assignments;
 mod site_access;
+#[cfg(test)]
+mod replay_server;
 mod scene_stream;
 mod room_overview;
 pub mod handlers;
