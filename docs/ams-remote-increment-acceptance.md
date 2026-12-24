@@ -109,3 +109,44 @@ python -B scripts/replay/increment_acceptance.py --server $serverTest --replay $
 加 `--list` 可以先核对六项计划。脚本隔离真实票据和验签密钥，关闭种子缓存。每个新进程通过专用管道获得本次回放标记。测试服务要求工程与标记、HTTP 和数据库的本机端口、实际连接对端都匹配。仅回放客户端对 `model/generate`、`pbs/rebuild`、`update/execute`、`dbnums/8000/model/rebuild` 和 `rooms/rebuild` 的 POST 请求免除 SITE 检查。浏览器来源、其他写操作和缺少标记的请求仍需鉴权。
 
 检查输出目录的 `results.jsonl`。六项应全部 `ok=true`，并标明 `authorization=local_replay_without_site`。这组结果只证明隔离环境中的写入业务行为。验证正式登录和 SITE 权限时去掉 `--local-writes`，使用普通服务和获授权的票据。普通服务不包含回放入口。
+
+## 使用正常服务验证 SITE 写入
+
+用 `--site-writes` 在同一组六个场景验证受控写入。它使用普通 `aios-database` 程序，仍只向本机独立测试库写入。准备好带 `.increment-shadow` 标记的工程实体副本、E3D 数据字典、SurrealDB 和非系统盘的私有临时目录。不要指向运行中的正式工程。
+
+### 准备身份
+
+通过可信登录取得当前项目的访问令牌。与负责部署的人员核对 rs-server 已提供 `POST /auth/model-ticket`，两端的项目、MDB、命名空间和验签配置一致。此仓库对照过 rs-server 的 `91648e9`。实际运行的服务版本仍须独立确认。
+
+仅向受保护的验收进程注入以下配置，不把令牌内容、密钥或真实地址写入仓库、命令参数和日志。
+
+| 环境变量 | 来源与用途 |
+| --- | --- |
+| `AIOS_REPLAY_RS_SERVER` | 可信 rs-server 的 HTTPS 源，只含协议、主机和可选端口。禁止路径、跳转和代理转发。 |
+| `AIOS_REPLAY_ACCESS_TOKEN_FILE` | 仓库外、当前用户受保护的单个普通文件，存放有效登录的访问令牌。只写令牌本身。拒绝共享链接。 |
+| `PLANT_SITE_TICKET_SECRET` | 由部署环境提供给本机模型服务的项目验签配置，至少 32 字节。请勿发送到聊天窗口。 |
+
+上游登录失效时停止本轮。程序不会自行登录、创建用户或签发凭据。已有外部轮换文件 `AIOS_REPLAY_TICKET_FILE` 的调用方可继续使用原流程。同一轮不能同时指定该文件和 `--site-writes`。
+
+### 执行和判断
+
+沿用上一节的构建准备。另用 `cargo build --offline --locked -p aios-server --bin aios-database` 构建普通模型服务，将其路径赋给 `$server`。重新编译本提交的回放程序。输出目录必须尚未创建。
+
+```powershell
+python -B scripts/replay/increment_acceptance.py --site-writes --server $server --replay $replay --fixture $fixture --shadow $shadow --surreal $surreal --out $out
+```
+
+加 `--list` 只列出计划，不请求票据。正式执行时先向 rs-server 换票，再创建输出和申请工程锁。按剩余有效期提前换票，每次重新读取原登录文件。短期模型票据在私有临时目录中原子替换，退出时清除。续签失败会使旧票据失效并阻止后续用例。
+
+本机服务就绪后，回放客户端对每项用例调用 `site-access/check`。根据场景分别核对生成根、设计库或项目范围。只有接口明确返回 `allowed=true` 才进入后续断言。每个实际写入仍需通过服务端鉴权。预检不会重试业务写入，也不会切换到免票模式。
+
+| 现象 | 要核对的条件 |
+| --- | --- |
+| 换票 401 或 403 | 可信登录是否有效，访问令牌是否只有只读能力 |
+| 换票 404 或 503 | rs-server 版本、可信代理和项目签发配置 |
+| 模型服务 401 | 票据是否缺失、失效或过期 |
+| 模型服务 403 | 写入目标的 SITE、设计库、归属和团队授权 |
+| 预检 409 或 422 | 项目、MDB、命名空间以及实际范围是否匹配 |
+| 预检 503 | 模型服务验签配置和权限数据源是否可用 |
+
+只有 `results.jsonl` 中六项均 `ok=true` 且标记为 `site_preflight_verified` 才能报告本组授权写入通过。首项失败即停止。`local_replay_without_site` 仅证明隔离回放的业务结果。默认的 75 次计划保持独立。

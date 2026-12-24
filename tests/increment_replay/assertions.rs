@@ -217,6 +217,9 @@ pub fn check_increment_budget(run_dir: &Path, case: &Case) {
     let script = repo().join("scripts/increment_budget.py");
     let out = run_dir.join("budget.json");
     let mut command = Command::new(crate::harness::python_exe());
+    command
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET");
     command.arg(&script).arg("collect").arg(run_dir);
     if case.registry.iter().any(|id| id == "INC-I04")
         && std::env::var("AIOS_REPLAY_CHECK_LOCAL_I04").as_deref() == Ok("1")

@@ -584,6 +584,7 @@ fn run_case(env: &Env, case: &Case, continuous_updates: bool, comparison: RoomCo
 
     let mut service = Service::start(env, &run_dir, port, surreal_port, &service_env);
     service.wait_for_health("startup", "180 s 内 /health 没有起来");
+    service.preflight_site(case);
     let samples = continuous_updates.then(|| continuous::sample(&service, &run_dir));
     // 三库冷启动按独占通道串行，初次摄入和 6772 根生成须在发压前收敛。
     let init_timeout = Duration::from_secs(if continuous_updates { 1200 } else { 600 });

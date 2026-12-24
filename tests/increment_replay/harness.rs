@@ -155,6 +155,11 @@ pub fn environment() -> Result<Env, String> {
     }
     let current_exe = std::env::current_exe().ok();
     let local_writes = std::env::var("AIOS_REPLAY_LOCAL_WRITES").as_deref() == Ok("1");
+    if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() == Ok("1")
+        && (local_writes || super::auth::ticket_file().is_none())
+    {
+        return Err("SITE 预检必须使用正常服务和受保护的票据文件".into());
+    }
     let server_override = std::env::var_os("AIOS_REPLAY_SERVER_EXE");
     if local_writes {
         if std::env::var_os("AIOS_REPLAY_TICKET_FILE").is_some() {
@@ -361,6 +366,8 @@ pub fn source_args(case: &Case, run_dir: &Path) -> Vec<String> {
 
 pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     let output = Command::new(exe)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET")
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
@@ -574,6 +581,70 @@ pub fn effective_service_env(
     env
 }
 
+fn site_checks(case: &Case) -> Vec<Value> {
+    use serde_json::json;
+    let mut checks = Vec::new();
+    if let Some(init) = &case.init
+        && !init.generate_prime.is_empty()
+    {
+        checks.push(json!({"scope":"elements", "action":"generate", "refnos":init.generate_prime}));
+    }
+    if !case.rebuild_records_equal.is_empty() || !case.rebuild_edges_equal.is_empty() {
+        checks.push(json!({"scope":"database","action":"model/rebuild","dbnums":[case.dbnum]}));
+    }
+    if case.probe_execute {
+        checks.push(json!({"scope":"database","action":"update/execute","dbnums":[case.dbnum]}));
+    }
+    if case.steps.iter().any(|s| s.recover_room_reference) {
+        checks.push(json!({"scope":"project","action":"pbs/rebuild"}));
+    }
+    if case.steps.iter().any(|s| s.rooms_equal_fresh_init) {
+        checks.push(json!({"scope":"project","action":"rooms/rebuild"}));
+    }
+    checks
+}
+
+#[test]
+fn site_preflight_covers_the_six_original_write_scenarios() {
+    let scenarios: [(&str, &[(&str, &str)]); 6] = [
+        ("ams8000-equi-data-fail-park", &[("elements", "generate")]),
+        ("ams8000-room-pending-restart", &[
+            ("project", "pbs/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("ams8000-equi-fail-inject", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-rotate-chain", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-room-cross", &[
+            ("elements", "generate"), ("database", "model/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("db8000-two-delete", &[
+            ("database", "update/execute"), ("project", "rooms/rebuild"),
+        ]),
+    ];
+    for (name, expected) in scenarios {
+        let case = crate::load_named_case(&format!("{name}.json"));
+        let checks = site_checks(&case);
+        assert_eq!(checks.len(), expected.len(), "{name}");
+        for ((scope, action), check) in expected.iter().zip(checks) {
+            assert_eq!(check["scope"], *scope, "{name}");
+            assert_eq!(check["action"], *action, "{name}");
+            match *scope {
+                "database" => assert_eq!(check["dbnums"], serde_json::json!([8000])),
+                "elements" => {
+                    let refs = check["refnos"].as_array().unwrap();
+                    assert!(refs.contains(&serde_json::json!("24384/24776")));
+                    assert_eq!(refs.len(), case.init.as_ref().unwrap().generate_prime.len());
+                }
+                "project" => assert!(check.get("dbnums").is_none()),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
 fn replay_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
@@ -599,7 +670,6 @@ fn spawn_server(
     fs::create_dir_all(&assets).expect("assets dir");
     let mut cmd = Command::new(server_exe);
     cmd.current_dir(run_dir)
-        .env_remove("AIOS_REPLAY_TICKET_FILE")
         .env_remove("AIOS_REPLAY_REMOTE_CONFIG")
         .env_remove("AIOS_REPLAY_SSH_HOST")
         .env("DB_OPTION_FILE", config.with_extension(""))
@@ -610,7 +680,10 @@ fn spawn_server(
         .env("AIOS_SKIP_STARTUP_ROOM_BUILD", "1")
         .env("AIOS_ALLOW_TEST_HOOKS", "1")
         .env("RUST_MIN_STACK", "134217728");
-    cmd.envs(extra_env).env_remove("AIOS_REPLAY_LOCAL_WRITES");
+    cmd.envs(extra_env)
+        .env_remove("AIOS_REPLAY_LOCAL_WRITES")
+        .env_remove("AIOS_REPLAY_SITE_PREFLIGHT")
+        .env_remove("AIOS_REPLAY_TICKET_FILE");
     if local_writes.is_some() {
         cmd.args(["--exact", "replay_server::serve", "--ignored", "--nocapture", "--test-threads=1"])
             .env_remove("PLANT_SITE_TICKET_SECRET")
@@ -1216,6 +1289,34 @@ impl Service {
             elapsed.as_secs_f64(),
             self.stdout_path.display()
         );
+    }
+
+    pub fn preflight_site(&self, case: &Case) {
+        if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() != Ok("1") {
+            return;
+        }
+        let scopes = site_checks(case);
+        assert!(!scopes.is_empty(), "该用例没有定义 SITE 预检范围");
+        for check in &scopes {
+            self.runtime.block_on(async {
+                let response = super::auth::attach(
+                    self.client.post(format!("{}/site-access/check", self.base)),
+                )
+                .json(check)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .unwrap_or_else(|_| panic!("无法连接隔离模型服务进行 SITE 预检"));
+                let status = response.status().as_u16();
+                let reply = if status == 200 {
+                    response.json::<Value>().await.unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                super::auth::require_preflight(status, &reply);
+            });
+        }
+        eprintln!("SITE_PREFLIGHT_OK case={} scopes={}", case.name, scopes.len());
     }
 
     pub fn wait_for_health(&mut self, what: &str, err_prefix: &str) -> Duration {
@@ -2002,6 +2103,9 @@ impl Service {
             return Err(format!("快照不在：{}", snapshot.display()));
         }
         let mut command = Command::new(&exe);
+        command
+            .env_remove("AIOS_REPLAY_TICKET_FILE")
+            .env_remove("PLANT_SITE_TICKET_SECRET");
         command
             .arg("compare")
             .arg("--snapshot")
