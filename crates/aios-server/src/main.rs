@@ -59,6 +59,32 @@ enum Command {
     IncrementVerificationChild,
     /// 起增量服务（不带任何子命令时的默认行为）。
     Serve(ServeArgs),
+    /// 在配置好的本机源上采集指定库的连续保存链。
+    HistoryExport {
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long)]
+        dbnum: u32,
+        #[arg(long)]
+        through: Option<u32>,
+        #[arg(long)]
+        rebuild: bool,
+    },
+    /// 启动本机历史服务。默认离线只读，可指定 --on-demand 从工程源按需生成。
+    HistoryServe {
+        /// 仅在查看时读取工程源，按请求写入独立的 DuckLake 缓存。
+        #[arg(long, requires_all = ["dbnum", "site"])]
+        on_demand: bool,
+        #[arg(long, requires = "on_demand")]
+        dbnum: Option<u32>,
+        /// 目录中展示的 SITE 参考号。
+        #[arg(long, requires = "on_demand")]
+        site: Option<String>,
+        #[arg(long)]
+        root: PathBuf,
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
     /// 打印可用于发布与二进制补丁追踪的完整构建身份。
     Version(VersionArgs),
     /// 取本机服务的增量链路追踪。纯客户端，走 HTTP，不拿实例锁。
@@ -373,6 +399,29 @@ fn main() -> anyhow::Result<()> {
                 .thread_stack_size(RUNTIME_STACK_SIZE)
                 .build()?
                 .block_on(aios_database::increment_verification::diagnose_in_child());
+        }
+        Some(Command::HistoryExport {root,dbnum,through,rebuild}) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(aios_server::history_archive::export(root,dbnum,through,rebuild));
+        }
+        Some(Command::HistoryServe {root,port,on_demand,dbnum,site}) => {
+            return tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(RUNTIME_STACK_SIZE)
+                .build()?
+                .block_on(async move {
+                    if on_demand {
+                        let (Some(dbnum), Some(site)) = (dbnum,site) else {
+                            anyhow::bail!("按需模式需要指定 --dbnum 和 --site");
+                        };
+                        aios_server::history_archive::serve_on_demand(root, port, dbnum, site).await
+                    } else {
+                        aios_server::history_archive::serve(root,port).await
+                    }
+                });
         }
         Some(Command::Version(args)) => return print_version(&args),
         Some(Command::Trace(args)) => return fetch_trace(&args),

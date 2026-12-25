@@ -29,6 +29,9 @@ collab_relay = ["aios-database/collab_relay", "dep:reqwest"]
 rvm_verify = ["aios-database/rvm_verify"]
 
 [dependencies]
+sysinfo = { workspace = true }
+libloading = "0.8.9"
+sha2 = { workspace = true }
 aios-database = { path = "../..", default-features = false }
 aios-increment = { path = "../aios-increment" }
 aios-e3d-record = { path = "../aios-e3d-record" }

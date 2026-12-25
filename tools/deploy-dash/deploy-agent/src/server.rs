@@ -29,6 +29,7 @@ use crate::http::{self, ReadError, Request, Response};
 #[path = "increment_verifications.rs"]
 mod increment_verifications;
 mod boot_recovery;
+mod history_archive;
 use crate::jobs::{self, CancelRequest, Finish, JobTable, NewJob};
 use crate::ring::{Ring, Window};
 use crate::state::{self, Extras, Snap};
@@ -1788,6 +1789,8 @@ fn allowed(segs: &[&str]) -> Option<&'static str> {
         return Some(allow);
     }
     Some(match segs {
+        ["v1", "history-archive", "status" | "generations"] | ["v1", "history-archive", "jobs", _] => "GET",
+        ["v1", "history-archive", "jobs"] | ["v1", "history-archive", "jobs", _, "control"] => "POST",
         ["v1", "increment-verifications", "settings"] => "GET, PUT",
         ["v1", "increment-verifications"] | ["v1", "increment-verifications", _]
         | ["v1", "increment-verifications", _, "report" | "samples"] => "GET",
@@ -1918,6 +1921,10 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         ("GET", ["v1", "project", "elements"]) => h_project_elements(site, &req).await,
         ("GET", ["v1", "db-hex"]) => h_db_hex(site, &req).await,
         ("GET", ["v1", "name-diff"]) => h_name_diff(site, &req, false).await,
+        ("GET", ["v1", "history-archive", "status" | "generations"] | ["v1", "history-archive", "jobs", _])
+        | ("POST", ["v1", "history-archive", "jobs"] | ["v1", "history-archive", "jobs", _, "control"]) => {
+            history_archive::handle(sh, site, &req, &segs[2..]).await
+        }
         ("GET", ["v1", "increment-view"]) => h_name_diff(site, &req, true).await,
         ("GET" | "POST" | "PUT", ["v1", "increment-verifications", tail @ ..]) => {
             increment_verifications::handle(sh, site, &req, tail).await
@@ -2896,13 +2903,13 @@ fn token_even_when_open(path: &str) -> bool {
     let segs: Vec<&str> = path.split('?').next().unwrap_or_default().split('/').filter(|s| !s.is_empty()).collect();
     matches!(
         segs.as_slice(),
-        ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server", ..]
+        ["v1", "fs" | "e3d" | "db" | "meta-rules" | "rs-server" | "history-archive", ..]
             | ["v1", "boot-start"] | ["v1","sites",_,"boot-start"]
             | ["v1", "db-hex"]
             | ["v1", "project", "elements"]
             | ["v1", "sites", _, "db-hex"]
             | ["v1", "sites", _, "project", "elements"]
-            | ["v1", "sites", _, "meta-rules" | "rs-server", ..]
+            | ["v1", "sites", _, "meta-rules" | "rs-server" | "history-archive", ..]
     )
 }
 
@@ -3175,6 +3182,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 交清单时只要「这次真要换、盘上又没有」的内容（设计 4.4）。面板看到它才敢直接交整份清单。
         proto::CAP_UPGRADE_SKIP_INSTALLED,
         "auth.v1",
+        "history_archive",
         // 数据管理（ADR-109）：每个站点都报；库连不连得上看 `/v1/db/info` 的 `state`。
         proto::CAP_DB,
         // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。

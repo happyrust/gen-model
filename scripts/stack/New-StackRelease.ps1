@@ -151,6 +151,12 @@ function Test-FileHasAscii([string]$Path, [string]$Text) {
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
 $backendExe = Get-Source 'backend_exe'
 Copy-One $backendExe 'bin\aios-database.exe'
+if ($env:AIOS_HISTORY_RUNTIME_INPUT) {
+    $stageTool = Join-Path $PSScriptRoot '../history_archive/stage_runtime.py'
+    & python $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin')
+    if ($LASTEXITCODE -ne 0) { throw "DuckLake runtime validation failed" }
+}
+
 if ([bool](Opt $s 'include_backend_pdb' $true)) {
     $backendPdb = Get-Source 'backend_pdb' -Optional
     if (-not $backendPdb) {

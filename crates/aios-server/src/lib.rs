@@ -18,6 +18,7 @@ mod replay_server;
 mod scene_stream;
 mod room_overview;
 pub mod handlers;
+pub mod history_archive;
 mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
@@ -1151,7 +1152,8 @@ async fn serve_with_ready(
         // 首页及完整 plant-ui WASM 包均由 plant_ui_web 提供；磁盘副本仍优先。
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
-        .fallback(get(handlers::plant_ui_web))
+        .fallback(get(handlers::plant_ui_web));
+    let app = history_archive::install(app, &state)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             site_access::guard,

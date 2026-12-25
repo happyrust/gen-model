@@ -1,5 +1,7 @@
 # ADR-081：最小交付单元的模型版本表从会话链按需算出，不落库、不做 diff 接口
 
+> [ADR-115](ADR-115-ducklake-history-archive.md) 补充显式启用历史目录后的按需历史缓存和整库归档规则。
+
 - 状态：**已接受、已实施**（2026-09-18 plant3d-web 侧 grill 三轮 Q1–Q19 用户逐条拍板：版本对比取数迁到本仓、legacy `:3100` 链随开关退役、
   `limit` 截断由前端按 `since_sesno` 连续拉；同日 D1–D6 落地——`fast_model::unit_versions` + `GET /api/v1/model/versions`，实施记录见文末）
 - 日期：2026-09-18

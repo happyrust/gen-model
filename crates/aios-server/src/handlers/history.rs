@@ -11,6 +11,28 @@ use serde_json::{Value, json};
 use crate::{ApiError, AppState};
 use super::*;
 
+#[derive(Clone)]
+pub(crate) struct HistoryReadState {
+    pub identity: crate::ServiceIdentity,
+    pub element_attributes: aios_database::e3d_direct::element_attributes::ElementAttributeProvider,
+}
+
+impl axum::extract::FromRef<AppState> for HistoryReadState {
+    fn from_ref(s: &AppState) -> Self {
+        Self { identity: s.identity.clone(), element_attributes: s.element_attributes.clone() }
+    }
+}
+
+impl axum::extract::FromRef<HistoryReadState> for crate::ServiceIdentity {
+    fn from_ref(s: &HistoryReadState) -> Self { s.identity.clone() }
+}
+
+impl HistoryReadState {
+    fn validate(&self, req: &ProjectReq) -> Result<(), ApiError> {
+        self.identity.validate(req.project.as_deref(), req.mdb.as_deref(), req.namespace.as_deref())
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct HistoricalGenerateReq {
     #[serde(flatten)]
@@ -140,14 +162,14 @@ pub(crate) fn unit_versions_error(
 }
 
 /// GET /api/v1/model/versions — 某最小交付单元的模型版本表（ADR-081）。
-/// 从 dabacon 会话链按需算（e3d-io 索引差分 × 单元子树归属 × 元素级模型影响），只进进程内缓存、不落库；
+/// 从 dabacon 会话链按需算（e3d-io 索引差分 × 单元子树归属 × 元素级模型影响），普通服务使用进程内缓存，显式启用历史目录后可按请求持久化结果。
 /// 五态 `impact_kind` 沿用 legacy 词表。单元根合法性由服务端按项目 `delivery_unit_types` 判，
 /// 前端不再持类型清单。整条链冷算是重 I/O，放 `spawn_blocking`。
-pub async fn model_versions(
-    State(state): State<AppState>,
+pub(crate) async fn model_versions(
+    State(state): State<HistoryReadState>,
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::unit_versions::UnitVersionsReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -176,11 +198,11 @@ pub async fn model_versions(
 /// GET /api/v1/element/versions — 某个**构件**的模型版本表。
 /// 与上面那条的分工：`model/versions` 折整棵单元子树，这条只认 `refno == 目标` 那一条变化，
 /// 任意 refno 都受理——非交付单元根在这里不是错误，那正是它存在的理由。同样是重 I/O，放 `spawn_blocking`。
-pub async fn element_versions(
-    State(state): State<AppState>,
+pub(crate) async fn element_versions(
+    State(state): State<HistoryReadState>,
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::element_versions::ElementVersionsReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -209,11 +231,11 @@ pub async fn element_versions(
 /// GET /api/v1/element/attribute-history — 某个**节点**的属性变化时间线（plant3d-web ADR 0066）。
 /// 与 `element/versions` 的分工：那张表只说「这一版它变没变」（两列五态）；这条说「谁在哪一版改了什么」——
 /// 同一个渲染器出字）。任意 refno 都受理。重 I/O，放 `spawn_blocking`。
-pub async fn element_attribute_history(
-    State(state): State<AppState>,
+pub(crate) async fn element_attribute_history(
+    State(state): State<HistoryReadState>,
     Query(req): Query<ModelVersionsReq>,
 ) -> Result<Json<aios_database::history::attribute_history::AttributeHistoryReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -268,11 +290,11 @@ pub struct ElementAttributeDiffReq {
 /// GET /api/v1/element/attribute-diff — 节点 A 与 B 两版之间的属性净差（plant3d-web ADR 0066 第四条）。
 /// 两个会话各钉一个 `DbSet`，属性面板同一个渲染器两端各出一次字，字不同就是变了；成员增删 / 重排与 owner 改挂另列，
 /// A 侧不存在 → `created`，B 侧不存在 → `deleted`，两端都不存在 404。两个会话集 + 两次渲染，放 `spawn_blocking`。
-pub async fn element_attribute_diff(
-    State(state): State<AppState>,
+pub(crate) async fn element_attribute_diff(
+    State(state): State<HistoryReadState>,
     Query(req): Query<ElementAttributeDiffReq>,
 ) -> Result<Json<aios_database::history::attribute_diff::AttributeDiffReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -325,11 +347,11 @@ pub struct NodeDiffSummaryReq {
 /// GET /api/v1/node/diff-summary — 节点在 A→B 之间的差异摘要（plant3d-web ADR 0066）。
 /// 不生成几何：一次索引差分 + 逐候选按生成路同一把尺子判新增 / 删除 / 修改 / noop，按最小交付单元分组，
 /// `history/generate`，未变的一份都不算。重 I/O，放 `spawn_blocking`。
-pub async fn node_diff_summary(
-    State(state): State<AppState>,
+pub(crate) async fn node_diff_summary(
+    State(state): State<HistoryReadState>,
     Query(req): Query<NodeDiffSummaryReq>,
 ) -> Result<Json<aios_database::history::node_diff_summary::DiffSummaryReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -376,11 +398,11 @@ pub struct HistoryLevelReq {
 }
 
 /// A pinned root and one level of children. Does not wait for the diff or the attribute renderer.
-pub async fn node_history_level(
-    State(state): State<AppState>,
+pub(crate) async fn node_history_level(
+    State(state): State<HistoryReadState>,
     Query(req): Query<HistoryLevelReq>,
 ) -> Result<Json<aios_database::history::history_level::Level>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let parse = |value: &str| aios_database::model::service::parse_refno(value)
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")));
     let root = parse(&req.refno)?;
@@ -414,11 +436,11 @@ pub struct HistoryTreeReq {
     pub parent_refno: Option<String>,
 }
 
-pub async fn node_history_tree(
-    State(state): State<AppState>,
+pub(crate) async fn node_history_tree(
+    State(state): State<HistoryReadState>,
     Query(req): Query<HistoryTreeReq>,
 ) -> Result<Json<aios_database::history::history_tree::HistoryTree>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let root = aios_database::model::service::parse_refno(&req.refno)
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
     let attributes = state.element_attributes.get().await.map_err(ApiError::from_domain)?;
@@ -450,11 +472,11 @@ pub struct HistoryManifestReq {
 }
 
 /// A pinned subtree in database session order, independent of the current model store.
-pub async fn node_history_manifest(
-    State(state): State<AppState>,
+pub(crate) async fn node_history_manifest(
+    State(state): State<HistoryReadState>,
     Query(req): Query<HistoryManifestReq>,
 ) -> Result<Json<aios_database::history::history_manifest::Manifest>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let root = aios_database::model::service::parse_refno(&req.refno)
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
     let manifest = tokio::task::spawn_blocking(move || {
@@ -492,11 +514,11 @@ pub struct NodeVersionsReq {
 /// GET /api/v1/node/versions — 任意**节点**按对比范围折叠的模型版本表（plant3d-web ADR 0066）。
 /// 与前两张表的分工：`model/versions` 只收单元根、折整棵单元子树；`element/versions` 只认构件自己那一条；这条任意节点都
 /// 单元」。容器（SITE / ZONE）「所有子节点」下的时间线只有它能列。整条链冷算是重 I/O，放 `spawn_blocking`。
-pub async fn node_versions(
-    State(state): State<AppState>,
+pub(crate) async fn node_versions(
+    State(state): State<HistoryReadState>,
     Query(req): Query<NodeVersionsReq>,
 ) -> Result<Json<aios_database::history::node_versions::NodeVersionsReport>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let refno = aios_database::model::service::parse_refno(&req.refno).map_err(|error| {
         ApiError::coded(
             StatusCode::BAD_REQUEST,
@@ -809,11 +831,11 @@ pub struct ResolveNodeTimeReq {
 /// GET /api/v1/node/versions/resolve — 把时间点解析成节点版本表上的一个会话（Requirement 8）。
 /// 与 `node/versions` 共用同一张表与同一条链序规则（`resolve_at_rows`），所以
 /// 错误：`scope` / `at` 不合法 → 400 `INVALID_SELECTOR`；节点不存在 → 404 `NODE_NOT_FOUND`；
-pub async fn node_versions_resolve(
-    State(state): State<AppState>,
+pub(crate) async fn node_versions_resolve(
+    State(state): State<HistoryReadState>,
     Query(req): Query<ResolveNodeTimeReq>,
 ) -> Result<Json<Value>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let scope = match req.scope.as_deref().map(str::trim) {
         None | Some("") => aios_database::history::node_diff_summary::DiffScope::SelfOnly,
         Some("self") => aios_database::history::node_diff_summary::DiffScope::SelfOnly,
@@ -1042,11 +1064,11 @@ pub struct AttributesAtReq {
 /// 与 `POST model/history/query tool=attributes` 同一个渲染器（[`read_attributes_at`]），
 /// 区别是不经过快照回执：调用方只要 `(dbnum, refno, sesno)`。体与 `tool=attributes` 同形，
 /// 错误：refno 格式错 / 不属于 `dbnum` → 400 `INVALID_REFNO`；会话不在链上 → 404
-pub async fn element_attributes_at(
-    State(state): State<AppState>,
+pub(crate) async fn element_attributes_at(
+    State(state): State<HistoryReadState>,
     Query(req): Query<AttributesAtReq>,
 ) -> Result<Json<Value>, ApiError> {
-    resolve_identity(&state, &req.identity)?;
+    state.validate(&req.identity)?;
     let dbnum = parse_dbnum_param(req.dbnum.as_deref())?;
     let refno_text = req
         .refno
