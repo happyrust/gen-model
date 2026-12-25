@@ -1,0 +1,13 @@
+CREATE TABLE IF NOT EXISTS hist.archive_identity(schema_version INTEGER,project VARCHAR,mdb VARCHAR,ns VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.source_generations(dbnum BIGINT,generation VARCHAR,source_key VARCHAR,current BOOLEAN,first_sesno BIGINT,last_sesno BIGINT,sessions BIGINT,revision VARCHAR,source_revision VARCHAR,sites VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.sessions(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,previous BIGINT,session_time VARCHAR,author VARCHAR,comment VARCHAR,change_count BIGINT,digest VARCHAR,source_revision VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.element_changes(generation VARCHAR,sesno BIGINT,ordinal BIGINT,refno VARCHAR,noun VARCHAR,kind VARCHAR,name VARCHAR,details VARCHAR,summary VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.model_checkpoints(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,is_full BOOLEAN,payload VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.mesh_assets(generation VARCHAR,sesno BIGINT,mesh_id VARCHAR,digest VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.source_dependencies(generation VARCHAR,sesno BIGINT,source_pins VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.archive_batches(generation VARCHAR,sesno BIGINT,revision VARCHAR,committed_at TIMESTAMPTZ,logical_bytes BIGINT);
+CREATE TABLE IF NOT EXISTS hist.archive_enabled(dbnum BIGINT);
+CREATE TABLE IF NOT EXISTS hist.attribute_changes(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,refno VARCHAR,ordinal BIGINT,details VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.hierarchy_changes(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,refno VARCHAR,ordinal BIGINT,details VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.model_instances(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,refno VARCHAR,ordinal BIGINT,details VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.on_demand_history(cache_key VARCHAR,dbnum BIGINT,source_revision VARCHAR,route VARCHAR,refno VARCHAR,sesno BIGINT,a BIGINT,b BIGINT,created_at TIMESTAMPTZ,payload VARCHAR,headers VARCHAR,meshes VARCHAR,digest VARCHAR);

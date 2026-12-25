@@ -180,6 +180,12 @@ fi
 say '放进 Linux 的程序和入口'
 install -D -p -m 755 -- "$SURREAL" "$STAGE/bin/surreal"
 install -D -p -m 755 -- "$BACKEND" "$STAGE/bin/aios-database"
+if [[ -n "${AIOS_HISTORY_RUNTIME_INPUT:-}" ]]; then
+    python3 "$SELF_DIR/../../history_archive/stage_runtime.py" --platform linux-x64 \
+        --source "$AIOS_HISTORY_RUNTIME_INPUT" --package-bin "$STAGE/bin"
+    chmod 755 "$STAGE/bin/duckdb"
+    chmod 644 "$STAGE/bin/duckdb/libduckdb.so" "$STAGE/bin/duckdb/ducklake.duckdb_extension"
+fi
 install -D -p -m 755 -- "$NGINX" "$STAGE/bin/nginx/nginx"
 install -D -p -m 644 -- "$MIME" "$STAGE/bin/nginx/conf/mime.types"
 install -D -p -m 755 -- "$JQ_SRC" "$STAGE/bin/jq"

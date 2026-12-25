@@ -1,0 +1,22 @@
+/* 历史归档 */
+#view-history-archive { display: grid; gap: 14px; grid-template-columns: minmax(0,1fr); }
+#view-history-archive header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+#view-history-archive .panel-card > header, #view-history-archive .panel-card > p { padding: 12px 15px; }
+#view-history-archive h2, #view-history-archive h3, #view-history-archive p { margin: 0; }
+#view-history-archive h2 { font-size: 18px; }
+#view-history-archive h3 { font-size: 15px; }
+#view-history-archive .note { color: var(--ink2); }
+#view-history-archive .warning { color: var(--warn-ink); }
+#view-history-archive .failed, #view-history-archive .alert { color: var(--bad-ink); }
+#view-history-archive .alert { padding: 10px 14px; border-radius: var(--radius); background: var(--bad-bg); }
+#view-history-archive .refresh { margin-left: auto; }
+#view-history-archive .scroll { max-height: 330px; overflow: auto; }
+#view-history-archive table { width: 100%; border-spacing: 0; font-variant-numeric: tabular-nums; text-align: left; }
+#view-history-archive th, #view-history-archive td { white-space: nowrap; padding: 7px 14px; border-top: 1px solid var(--line); }
+#view-history-archive th { position: sticky; top: 0; color: var(--ink2); background: var(--soft); z-index: 1; }
+#view-history-archive .selected { background: var(--accent-bg); }
+#view-history-archive td.wrap-text button { margin-block: 2px; }
+#view-history-archive td.wrap-text, #view-history-archive div.wrap-text { max-width: 310px; white-space: normal; overflow-wrap: anywhere; }
+#view-history-archive td button + button { margin-left: 7px; }
+#view-history-archive summary { cursor: pointer; color: var(--accent-text); }
+#view-history-archive progress { accent-color: var(--accent); width: 82px; vertical-align: middle; }

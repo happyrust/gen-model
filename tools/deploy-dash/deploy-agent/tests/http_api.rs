@@ -17,6 +17,9 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "fake-token-for-tests-0123456789";
 
+#[path = "http_api/history_archive.rs"]
+mod history_archive;
+
 // ───────────────────────── 最小客户端 ─────────────────────────
 
 struct Resp {
