@@ -425,6 +425,8 @@ pub(crate) async fn node_history_level(
 
 #[derive(Debug, Deserialize)]
 pub struct HistoryTreeReq {
+    #[serde(default)]
+    pub scope: aios_database::history::node_diff_summary::DiffScope,
     #[serde(flatten)]
     pub identity: ProjectReq,
     pub dbnum: u32,
@@ -445,14 +447,14 @@ pub(crate) async fn node_history_tree(
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
     let attributes = state.element_attributes.get().await.map_err(ApiError::from_domain)?;
     let tree = tokio::task::spawn_blocking(move || {
-        use aios_database::history::history_tree::{history_tree, tree_page, PageRequest};
+        use aios_database::history::history_tree::{history_tree_in_scope, tree_page_in_scope, PageRequest};
         if req.offset.is_none() && req.limit.is_none() && req.parent_refno.is_none() {
-            return history_tree(req.dbnum, root, req.sesno, req.revision, &attributes);
+            return history_tree_in_scope(req.dbnum, root, req.sesno, req.revision, &attributes, req.scope);
         }
-        tree_page(req.dbnum, root, req.sesno, req.revision, &attributes, PageRequest {
+        tree_page_in_scope(req.dbnum, root, req.sesno, req.revision, &attributes, PageRequest {
             offset:req.offset.unwrap_or_default(),limit:req.limit.unwrap_or(1000),
             parent:req.parent_refno.map(|s| s.replace('/', "_")),
-        })
+        }, req.scope)
     }).await.map_err(|e| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
       .map_err(unit_versions_error)?;
     Ok(Json(tree))
@@ -460,6 +462,8 @@ pub(crate) async fn node_history_tree(
 
 #[derive(Debug, Deserialize)]
 pub struct HistoryManifestReq {
+    #[serde(default)]
+    pub scope: aios_database::history::node_diff_summary::DiffScope,
     #[serde(flatten)]
     pub identity: ProjectReq,
     pub dbnum: u32,
@@ -471,7 +475,7 @@ pub struct HistoryManifestReq {
     pub base_sesno: Option<u32>,
 }
 
-/// A pinned subtree in database session order, independent of the current model store.
+/// Resolve the requested scope at this save, independent of the current model store.
 pub(crate) async fn node_history_manifest(
     State(state): State<HistoryReadState>,
     Query(req): Query<HistoryManifestReq>,
@@ -480,9 +484,9 @@ pub(crate) async fn node_history_manifest(
     let root = aios_database::model::service::parse_refno(&req.refno)
         .map_err(|e| ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{e:#}")))?;
     let manifest = tokio::task::spawn_blocking(move || {
-        aios_database::history::history_manifest::manifest(
+        aios_database::history::history_manifest::manifest_in_scope(
             req.dbnum, root, req.sesno, req.revision.as_deref(),
-            req.offset.unwrap_or(0), req.limit.unwrap_or(1000), req.base_sesno,
+            req.offset.unwrap_or(0), req.limit.unwrap_or(1000), req.base_sesno, req.scope,
         )
     }).await.map_err(|e| ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?
       .map_err(unit_versions_error)?;
@@ -1244,4 +1248,25 @@ pub async fn model_history_delete(
     Ok(Json(
         json!({"snapshot_key": snapshot_key, "status": "deleted"}),
     ))
+}
+
+
+#[test]
+fn replay_queries_share_the_same_scope_and_subtree_default() {
+    use aios_database::history::node_diff_summary::DiffScope;
+    for (extra, expected) in [
+        ("", DiffScope::Subtree),
+        ("&scope=subtree", DiffScope::Subtree),
+        ("&scope=self", DiffScope::SelfOnly),
+        ("&scope=self_only", DiffScope::SelfOnly),
+    ] {
+        let uri = format!("/?dbnum=8000&refno=24384_46&sesno=711&revision=r{extra}").parse().unwrap();
+        let Query(manifest) = Query::<HistoryManifestReq>::try_from_uri(&uri).unwrap();
+        let Query(tree) = Query::<HistoryTreeReq>::try_from_uri(&uri).unwrap();
+        assert_eq!(manifest.scope, expected);
+        assert_eq!(tree.scope, expected);
+    }
+    let invalid = "/?dbnum=8000&refno=24384_46&sesno=711&revision=r&scope=unknown".parse().unwrap();
+    assert!(Query::<HistoryManifestReq>::try_from_uri(&invalid).is_err());
+    assert!(Query::<HistoryTreeReq>::try_from_uri(&invalid).is_err());
 }

@@ -6,6 +6,7 @@ use super::element_versions::{SessionSets, modified_record, resolve_unit_root};
 use super::historical_model::source_service;
 use super::history_manifest::check_revision;
 use super::history_sessions::{SessionPin, Snapshot, verify_pins};
+use super::node_diff_summary::DiffScope;
 use super::unit_versions::UnitVersionsError as Error;
 use crate::e3d_direct::element_attributes::ElementAttributeService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
@@ -53,6 +54,7 @@ pub struct Change {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct HistoryTree {
+    pub scope: DiffScope,
     pub dbnum: u32,
     pub refno: String,
     pub sesno: u32,
@@ -130,6 +132,7 @@ fn enumerate(
     snapshot: &mut Snapshot<'_>,
     root: RefNo,
     types: &[String],
+    scope: DiffScope,
 ) -> Result<(Vec<TreeNode>, Vec<RefNo>), Error> {
     let set = snapshot.set.clone();
     let mut nodes = Vec::new();
@@ -158,7 +161,10 @@ fn enumerate(
             inherited
         };
         let name = e.stored_name().ok().flatten();
-        let members = e.member_refnos().map_err(incomplete)?;
+        let members = match scope {
+            DiffScope::SelfOnly => Vec::new(),
+            DiffScope::Subtree => e.member_refnos().map_err(incomplete)?,
+        };
         nodes.push(TreeNode {
             source_dbnum: (id.dbno() != root.dbno()).then_some(id.dbno()),
             has_children: !members.is_empty(),
@@ -226,6 +232,17 @@ pub fn history_tree(
     revision: String,
     attributes: &ElementAttributeService,
 ) -> Result<HistoryTree, Error> {
+    history_tree_in_scope(dbnum, root, sesno, revision, attributes, DiffScope::Subtree)
+}
+
+pub fn history_tree_in_scope(
+    dbnum: u32,
+    root: RefNo,
+    sesno: u32,
+    revision: String,
+    attributes: &ElementAttributeService,
+    scope: DiffScope,
+) -> Result<HistoryTree, Error> {
     if root.dbno() != dbnum {
         return Err(Error::new("INVALID_REFNO", key(root)));
     }
@@ -249,7 +266,7 @@ pub fn history_tree(
         &revision,
         chain[index].local_time().map(|t| t.timestamp()),
     );
-    let (nodes, refs) = enumerate(&mut now_snapshot, root, &types)?;
+    let (nodes, refs) = enumerate(&mut now_snapshot, root, &types, scope)?;
     let mut previous_sources = BTreeMap::new();
     let mut changes = Vec::new();
     if let Some(prev) = previous {
@@ -262,7 +279,7 @@ pub fn history_tree(
             &revision,
             chain[index - 1].local_time().map(|t| t.timestamp()),
         );
-        let (prior, old_refs) = enumerate(&mut old_snapshot, root, &types)?;
+        let (prior, old_refs) = enumerate(&mut old_snapshot, root, &types, scope)?;
         let dbs = now_snapshot
             .foreign
             .keys()
@@ -357,6 +374,7 @@ pub fn history_tree(
     now_snapshot.verify()?;
     check_revision(&file, &revision)?;
     Ok(HistoryTree {
+        scope,
         sources: now_snapshot.foreign,
         previous_sources,
         dbnum,
@@ -410,6 +428,7 @@ impl HistoryTree {
         }
         let end = offset + limit;
         Ok(Self {
+            scope: self.scope,
             sources: self.sources.clone(),
             previous_sources: self.previous_sources.clone(),
             dbnum: self.dbnum,
@@ -450,6 +469,26 @@ pub fn tree_page(
     attributes: &ElementAttributeService,
     request: PageRequest,
 ) -> Result<HistoryTree, Error> {
+    tree_page_in_scope(
+        dbnum,
+        root,
+        sesno,
+        revision,
+        attributes,
+        request,
+        DiffScope::Subtree,
+    )
+}
+
+pub fn tree_page_in_scope(
+    dbnum: u32,
+    root: RefNo,
+    sesno: u32,
+    revision: String,
+    attributes: &ElementAttributeService,
+    request: PageRequest,
+    scope: DiffScope,
+) -> Result<HistoryTree, Error> {
     if !(1..=5000).contains(&request.limit) || request.offset > 400_000 {
         return Err(Error::new("INVALID_PAGE", "分页范围无效"));
     }
@@ -466,18 +505,23 @@ pub fn tree_page(
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .find(|s| {
-            s.dbnum == dbnum && s.refno == root_key && s.sesno == sesno && s.revision == revision
+            s.scope == scope
+                && s.dbnum == dbnum
+                && s.refno == root_key
+                && s.sesno == sesno
+                && s.revision == revision
         })
         .cloned();
     let snapshot = if let Some(data) = cached {
         data
     } else {
-        let data = Arc::new(history_tree(
+        let data = Arc::new(history_tree_in_scope(
             dbnum,
             root,
             sesno,
             revision.clone(),
             attributes,
+            scope,
         )?);
         let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
         while entries.len() >= 5
@@ -515,6 +559,7 @@ mod tests {
     #[test]
     fn versioned_pages_cover_every_node_and_preserve_parent_scope() {
         let tree = HistoryTree {
+            scope: DiffScope::Subtree,
             sources: BTreeMap::new(),
             previous_sources: BTreeMap::new(),
             dbnum: 1,
@@ -597,5 +642,86 @@ mod tests {
             Some(Metadata)
         );
         assert_eq!(changed_kind(true, true, true, true, false, None), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an isolated AMS copy with the real 8000 save chain"]
+fn ams_tree_and_manifest_resolve_self_before_descending() {
+    use super::history_manifest::manifest_in_scope;
+    use crate::e3d_direct::element_attributes::ElementAttributeProvider;
+    crate::init_host_bridges();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(64 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    let attrs = rt
+        .block_on(ElementAttributeProvider::new("AvevaMarineSample", "/ALL").get())
+        .unwrap();
+    for (id, at, unit) in [
+        (46, 6, None),
+        (46, 711, None),
+        (2506, 711, Some(2506)),
+        (2507, 711, Some(2506)),
+    ] {
+        let root = RefNo::new(24384, id);
+        if id == 46 {
+            // Deliberately populate both caches with the same save, different scope.
+            let all =
+                manifest_in_scope(8000, root, at, None, 0, 1, None, DiffScope::Subtree).unwrap();
+            assert_eq!(all.total, 110);
+            let full = tree_page(
+                8000,
+                root,
+                at,
+                all.revision,
+                &attrs,
+                PageRequest {
+                    offset: 0,
+                    limit: 1,
+                    parent: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(full.page.unwrap().total, 3265);
+        }
+        let m =
+            manifest_in_scope(8000, root, at, None, 0, 1000, None, DiffScope::SelfOnly).unwrap();
+        assert!(m.exists && m.complete && m.total == m.units.len());
+        assert_eq!(m.scope, DiffScope::SelfOnly);
+        let expected = unit.map(|n| format!("24384_{n}"));
+        assert_eq!(m.units.len(), usize::from(unit.is_some()));
+        assert_eq!(m.units.first().map(|v| &v.unit_refno), expected.as_ref());
+        let t = tree_page_in_scope(
+            8000,
+            root,
+            at,
+            m.revision,
+            &attrs,
+            PageRequest {
+                offset: 0,
+                limit: 4096,
+                parent: None,
+            },
+            DiffScope::SelfOnly,
+        )
+        .unwrap();
+        assert_eq!(t.scope, DiffScope::SelfOnly);
+        assert_eq!(t.nodes.len(), 1);
+        assert_eq!(t.nodes[0].unit, expected);
+        assert_eq!(t.nodes[0].refno, key(root));
+        assert!(!t.nodes[0].has_children);
+        assert_eq!(t.previous, Some(at - 1));
+        assert!(t.changes.iter().all(|c| c.refno == key(root)));
+        eprintln!(
+            "AMS scope=self root={} save={} units={} changes={}",
+            key(root),
+            at,
+            m.total,
+            t.changes.len()
+        );
     }
 }

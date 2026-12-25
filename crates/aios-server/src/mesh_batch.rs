@@ -19,7 +19,7 @@ use futures::stream::{self, Stream, StreamExt};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-use crate::ApiError;
+use crate::{ApiError,history_archive::HistoricalMeshes};
 use crate::mesh_glb::is_valid_geo_hash;
 
 /// 一次请求最多带多少个键（spec §4.11.4；`/health.capabilities.mesh_batch_max_keys`）。
@@ -143,10 +143,24 @@ enum MeshRead {
     Skipped,
 }
 
-async fn read_mesh(dir: &Path, key: &str) -> MeshRead {
-    let path = dir.join(format!("{key}.mesh"));
+async fn read_mesh(dir: Option<&Path>, history: Option<&HistoricalMeshes>, key: &str) -> MeshRead {
     // 信号量从不关闭，拿不到许可只会是等。
     let _permit = READ_PERMITS.acquire().await;
+    if let Some(archive) = history {
+        match archive.read(key).await {
+            Ok(Some(bytes)) if u32::try_from(bytes.len()).is_ok() => return MeshRead::Found(bytes),
+            Ok(Some(_)) => return MeshRead::Failed,
+            Ok(None) => (),
+            Err(e) => {
+                log::warn!("历史网格 {key} 校验失败 {e:#}");
+                return MeshRead::Failed;
+            }
+        }
+    }
+    let Some(dir) = dir else {
+        return MeshRead::Missing;
+    };
+    let path = dir.join(format!("{key}.mesh"));
     // 与单个路由同一个兜底：生成中的新网格单文件还没发布时取在途的那份。
     let read_path = path.clone();
     let read = tokio::task::spawn_blocking(move || aios_database::model::mesh_store::read_mesh_bytes(&read_path))
@@ -168,8 +182,18 @@ async fn read_mesh(dir: &Path, key: &str) -> MeshRead {
 
 /// 响应体：流头、与 `keys` 逐条对应且同序的帧、流尾。
 /// `exhausted` 只是给还没开始的读一个提示：到线之后不必再碰盘。
+#[cfg(test)]
 pub(crate) fn batch_stream(
     dir: PathBuf,
+    keys: Vec<String>,
+    byte_limit: u64,
+) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
+    batch_with_history(Some(dir), None, keys, byte_limit)
+}
+
+pub(crate) fn batch_with_history(
+    dir: Option<PathBuf>,
+    history: Option<HistoricalMeshes>,
     keys: Vec<String>,
     byte_limit: u64,
 ) -> impl Stream<Item = Result<Bytes, Infallible>> + Send + 'static {
@@ -181,12 +205,13 @@ pub(crate) fn batch_stream(
             let exhausted = exhausted.clone();
             move |key| {
                 let dir = dir.clone();
+                let history = history.clone();
                 let exhausted = exhausted.clone();
                 async move {
                     let read = if exhausted.load(Ordering::Relaxed) {
                         MeshRead::Skipped
                     } else {
-                        read_mesh(&dir, &key).await
+                        read_mesh(dir.as_deref(), history.as_ref(), &key).await
                     };
                     (key, read)
                 }
@@ -230,9 +255,18 @@ fn rejected(rejection: JsonRejection) -> ApiError {
     }
 }
 
+#[cfg(test)]
 async fn respond(
     dir: impl FnOnce() -> PathBuf + Send,
     request: Result<Json<MeshBatchReq>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    respond_with_history(dir, request, None).await
+}
+
+async fn respond_with_history(
+    dir: impl FnOnce() -> PathBuf + Send,
+    request: Result<Json<MeshBatchReq>, JsonRejection>,
+    history: Option<HistoricalMeshes>,
 ) -> Result<Response, ApiError> {
     let Json(request) = request.map_err(rejected)?;
     let lod = request.lod.unwrap_or(0);
@@ -244,7 +278,12 @@ async fn respond(
     } else {
         base
     };
-    let body = Body::from_stream(batch_stream(dir, keys, MAX_MESH_BATCH_BYTES));
+    let body = Body::from_stream(batch_with_history(
+        Some(dir),
+        history.filter(|_| lod == 0),
+        keys,
+        MAX_MESH_BATCH_BYTES,
+    ));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -255,8 +294,16 @@ async fn respond(
 
 /// POST /api/v1/meshes/batch — 见模块注释与 spec §4.11.4。
 /// 网格目录与单个路由、生成侧走同一个解析口（`options::meshes_dir`，ADR-068 D7）。
-pub async fn meshes_batch(request: Result<Json<MeshBatchReq>, JsonRejection>) -> Result<Response, ApiError> {
-    respond(aios_database::options::meshes_dir, request).await
+pub(crate) async fn meshes_batch(
+    history: Option<axum::Extension<HistoricalMeshes>>,
+    request: Result<Json<MeshBatchReq>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    respond_with_history(
+        aios_database::options::meshes_dir,
+        request,
+        history.map(|v| v.0),
+    )
+    .await
 }
 
 #[cfg(test)]

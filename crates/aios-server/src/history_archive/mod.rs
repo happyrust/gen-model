@@ -1,6 +1,9 @@
 //! Optional local archive of E3D history, independent of the live model store.
 mod demand;
 mod engine;
+mod identity;
+mod integrity;
+pub(crate) use integrity::HistoricalMeshes;
 mod scheduler;
 mod stage;
 mod store;

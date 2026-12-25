@@ -3,6 +3,7 @@
 use super::element_versions::{SessionSets, resolve_unit_root};
 use super::historical_model::{source_fingerprint, source_service};
 use super::history_sessions::{SessionPin, Snapshot};
+use super::node_diff_summary::DiffScope;
 use super::unit_versions::{UnitVersionsError as Error, ensure_delivery_unit};
 use crate::model::service::E3dModelService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
@@ -41,6 +42,7 @@ pub struct ReuseStats {
 
 #[derive(Debug, Serialize)]
 pub struct Manifest {
+    pub scope: DiffScope,
     pub reuse_stats: ReuseStats,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<u32, SessionPin>,
@@ -241,15 +243,13 @@ fn invalidations(
 fn enumerate(
     snapshot: &mut Snapshot<'_>,
     root: RefNo,
+    first: RefNo,
     types: &[String],
     dirty: Option<&Invalidations>,
     missing: &'static str,
 ) -> Result<Vec<Member>, Error> {
     let mut result = Vec::new();
     let set = snapshot.set.clone();
-    let first = resolve_unit_root(&set, root, types)
-        .map_err(failed)?
-        .map_or(root, |pair| pair.0);
     let changed = |r: RefNo| match dirty {
         None => Some(missing),
         Some(ids) => ids.dirty.get(&id(r)).copied(),
@@ -325,6 +325,7 @@ fn enumerate(
 // The per-client base only affects invalidation hints. Never serve hints
 // for a different base, scope, unit configuration or project revision.
 struct UnitSnapshot {
+    scope: DiffScope,
     revision: String,
     types: Vec<String>,
     root: Id,
@@ -363,6 +364,29 @@ pub fn manifest(
     limit: usize,
     base: Option<u32>,
 ) -> Result<Manifest, Error> {
+    manifest_in_scope(
+        dbnum,
+        root,
+        sesno,
+        expected,
+        offset,
+        limit,
+        base,
+        DiffScope::Subtree,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn manifest_in_scope(
+    dbnum: u32,
+    root: RefNo,
+    sesno: u32,
+    expected: Option<&str>,
+    offset: usize,
+    limit: usize,
+    base: Option<u32>,
+    scope: DiffScope,
+) -> Result<Manifest, Error> {
     let started = Instant::now();
     if root.dbno() != dbnum {
         return Err(Error::new("INVALID_REFNO", key(root)));
@@ -400,6 +424,7 @@ pub fn manifest(
         .iter()
         .find(|item| {
             item.revision == revision
+                && item.scope == scope
                 && item.types == types
                 && item.root == id(root)
                 && item.dbnum == dbnum
@@ -414,7 +439,20 @@ pub fn manifest(
         let mut sets = SessionSets::open(&service, dbnum)?;
         let set = sets.at(sesno)?;
         let exists = set.element(root).exists().map_err(failed)?;
-        let dirty = if exists {
+        // Resolve ownership at the displayed save. A container without its
+        // own unit has no geometry in self scope, even if it has descendants.
+        let first = if exists {
+            let unit = resolve_unit_root(&set, root, &types)
+                .map_err(failed)?
+                .map(|pair| pair.0);
+            match scope {
+                DiffScope::Subtree => Some(unit.unwrap_or(root)),
+                DiffScope::SelfOnly => unit,
+            }
+        } else {
+            None
+        };
+        let dirty = if first.is_some() {
             match base {
                 None => None,
                 Some(from) if from == sesno => Some(Invalidations::default()),
@@ -432,10 +470,11 @@ pub fn manifest(
             &revision,
             stamp.local_time().map(|t| t.timestamp()),
         );
-        let units = if exists {
+        let units = if let Some(first) = first {
             enumerate(
                 &mut snapshot,
                 root,
+                first,
                 &types,
                 dirty.as_ref(),
                 if base.is_none() { "no_base" } else { "unknown" },
@@ -446,6 +485,7 @@ pub fn manifest(
         snapshot.verify()?;
         check_revision(&file, &revision)?;
         let entry = Arc::new(UnitSnapshot {
+            scope,
             revision: revision.clone(),
             types,
             root: id(root),
@@ -480,6 +520,7 @@ pub fn manifest(
         *reasons.entry(unit.reason).or_default() += 1;
     }
     Ok(Manifest {
+        scope,
         sources: data.sources.clone(),
         reuse_stats: ReuseStats {
             reasons,
