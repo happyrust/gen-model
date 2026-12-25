@@ -5,14 +5,16 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use e3d_io::db_element::DbSet;
-use e3d_io::index::IndexCandidate;
+use e3d_io::index::{IndexCandidate, IndexCursor, IndexDiff, RecordPosition};
+use e3d_io::record::{element::ParsedElement, hunk::resolve_hunks, read_record};
 use e3d_io::refno::RefNo;
 use serde::Serialize;
 
-use aios_e3d_record::db_file_header::session_chain;
+use aios_e3d_record::db_file_header::SessionStamp;
+use e3d_io::session::{DbView, SessionPage};
 use crate::e3d_direct::element_attributes::ElementAttributeService;
 use crate::history::attribute_history::has_visible_change;
 use crate::history::history_tree::{ChangeKind, RecordKey, record_key};
@@ -164,36 +166,14 @@ fn window_diff_cache() -> &'static Mutex<HashMap<WindowDiffCacheKey, Arc<Vec<Ind
     WINDOW_DIFF_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-struct CachedChanges(Arc<Vec<IndexCandidate>>);
-
-impl std::ops::Deref for CachedChanges {
-    type Target = [IndexCandidate];
-
-    fn deref(&self) -> &[IndexCandidate] { &self.0 }
-}
-
-impl<'a> IntoIterator for &'a CachedChanges {
-    type Item = &'a IndexCandidate;
-    type IntoIter = std::slice::Iter<'a, IndexCandidate>;
-
-    fn into_iter(self) -> Self::IntoIter { self.0.iter() }
-}
-
-struct CachedWindowDiff {
-    changes: CachedChanges,
-}
-
-struct CachedWindow {
-    diff: CachedWindowDiff,
-}
-
 fn cached_window(
     dbnum: u32,
     fingerprint: &str,
-    source_file: &Path,
-    base: u32,
-    current: u32,
-) -> Result<CachedWindow, UnitVersionsError> {
+    view: &mut DbView,
+    from: &SessionPage,
+    to: &SessionPage,
+) -> Result<Arc<Vec<IndexCandidate>>, UnitVersionsError> {
+    let (base, current) = (from.sesno, to.sesno);
     let key: WindowDiffCacheKey = (dbnum, base, current, fingerprint.to_owned());
     if let Some(changes) = window_diff_cache()
         .lock()
@@ -201,15 +181,16 @@ fn cached_window(
         .get(&key)
         .cloned()
     {
-        return Ok(CachedWindow { diff: CachedWindowDiff { changes: CachedChanges(changes), }, });
+        return Ok(changes);
     }
-    let window = e3d_model::increment::collect_window(source_file, base, current).map_err(|e| {
+    let window = IndexDiff::new(view.pages_mut(), from.index_root, to.index_root)
+        .finish().map_err(|e| {
         UnitVersionsError::new(
             "INDEX_DIFF_FAILED",
-            format!("e3d-io 索引差分 {base}→{current} 失败（{}）：{e}", source_file.display()),
+            format!("e3d-io 索引差分 {base}→{current} 失败（{}）：{e}", view.path().display()),
         )
     })?;
-    let changes = Arc::new(window.diff.changes);
+    let changes = Arc::new(window.changes);
     {
         let mut guard = window_diff_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() >= WINDOW_DIFF_CACHE_CAPACITY {
@@ -217,7 +198,7 @@ fn cached_window(
         }
         guard.insert(key, changes.clone());
     }
-    Ok(CachedWindow { diff: CachedWindowDiff { changes: CachedChanges(changes), }, })
+    Ok(changes)
 }
 
 /// 按可选 `since_sesno` 决定窗口扫描的起始位置与初始基会话（纯函数）：
@@ -422,41 +403,161 @@ pub fn fold_window(changes: &WindowChanges) -> Option<(UnitVersionImpact, Option
     Some((impact, self_impact, changed, touched))
 }
 
-/// 从候选沿 owner 链上溯一趟，同时回答「在不在节点子树里（含节点自身）」与「所属最小交付单元根」。
-fn ascend(
-    side: &Arc<DbSet>,
-    start: RefNo,
-    node: RefNo,
-    unit_types: &[String],
-) -> Result<(bool, Option<(RefNo, String)>), String> {
-    let mut current = side.element(start);
-    let mut in_subtree = false;
-    let mut unit: Option<(RefNo, String)> = None;
-    for _ in 0..MAX_OWNER_DEPTH {
-        let here = current.refno();
-        if here == node {
-            in_subtree = true;
+// 新增和删除只需要归属、类型与存储名，差分已有精确记录地址。
+// 仍完整解码并核对身份，任何异常都交由原会话读取路径报告。
+struct ChangeRecord {
+    noun: String,
+    name: Option<String>,
+    owner: Option<RefNo>,
+}
+
+impl ChangeRecord {
+    fn read(view: &mut DbView, id: RefNo, pos: RecordPosition) -> Option<Self> {
+        if id.dbno() != view.descriptor().db_mark {
+            return None;
         }
-        if unit.is_none() {
-            let noun = current
-                .element_type()
-                .map_err(|e| format!("读 {} 的类型失败: {e}", refno_text(here)))?;
-            if is_delivery_unit_noun(&noun, unit_types) {
-                unit = Some((here, noun));
+        let record = read_record(view.pages_mut(), pos.page, pos.offset_words).ok()?;
+        if record.refno != id {
+            return None;
+        }
+        let mut parsed = ParsedElement::parse_as(&record.bytes, view.text_format()).ok()?;
+        if parsed.refno != id {
+            return None;
+        }
+        resolve_hunks(view.pages_mut(), pos.page.ext, &mut parsed).ok()?;
+        Some(Self {
+            noun: e3d_attlib::db1_dehash(parsed.noun_hash)
+                .unwrap_or_else(|| format!("0x{:08X}", parsed.noun_hash)),
+            name: e3d_io::element_name::stored_name(&parsed),
+            owner: parsed.owner.is_valid().then_some(parsed.owner),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct OwnerStep {
+    owner: Option<RefNo>,
+    is_unit: bool,
+}
+
+// 仅复用同一侧的父节点。仍逐层计数，循环、缺失和已找到最近单元时的提前返回与单独上溯一致。
+#[derive(Default)]
+struct OwnerSteps(HashMap<RefNo, OwnerStep>);
+
+impl OwnerSteps {
+    fn ascend(
+        &mut self,
+        side: &Arc<DbSet>,
+        start: RefNo,
+        node: RefNo,
+        unit_types: &[String],
+        record: Option<&ChangeRecord>,
+    ) -> Result<(bool, Option<RefNo>), String> {
+        let mut here = start;
+        let mut in_subtree = false;
+        let mut unit = None;
+        for depth in 0..MAX_OWNER_DEPTH {
+            in_subtree |= here == node;
+            if in_subtree && unit.is_some() {
+                return Ok((true, unit));
+            }
+            let step = match (self.0.get(&here), record.filter(|_| depth == 0)) {
+                (Some(step), _) => *step,
+                (None, Some(record)) => OwnerStep {
+                    is_unit: is_delivery_unit_noun(&record.noun, unit_types),
+                    owner: record.owner,
+                },
+                (None, None) => {
+                    let element = side.element(here);
+                    let noun = element.element_type().map_err(|e| {
+                        let field = if unit.is_none() { "类型" } else { " owner " };
+                        format!("读 {} 的{field}失败: {e}", refno_text(here))
+                    })?;
+                    let step = OwnerStep {
+                        is_unit: is_delivery_unit_noun(&noun, unit_types),
+                        owner: element.owner()
+                            .map_err(|e| format!("读 {} 的 owner 失败: {e}", refno_text(here)))?
+                            .map(|owner| owner.refno()),
+                    };
+                    if depth > 0 {
+                        self.0.insert(here, step);
+                    }
+                    step
+                }
+            };
+            if unit.is_none() && step.is_unit {
+                unit = Some(here);
+            }
+            if in_subtree && unit.is_some() {
+                return Ok((true, unit));
+            }
+            let Some(owner) = step.owner else {
+                return Ok((in_subtree, unit));
+            };
+            here = owner;
+        }
+        Err(format!("从 {} 上溯 {MAX_OWNER_DEPTH} 层还没到 WORLD，按不在子树、解不到单元处理", refno_text(start)))
+    }
+}
+
+// 小窗口先沿两个保存各自的索引根检查 OWNER。只在能证明整窗无关时跳过打开 DbSet。
+// 任何坏记录、跨库、超深链或不确定的祖先都回到原先的完整分类。
+fn unaffected_window(
+    view: &mut DbView,
+    from: &SessionPage,
+    to: &SessionPage,
+    node: RefNo,
+    changes: &[IndexCandidate],
+) -> Option<bool> {
+    for (page, before) in [(from, true), (to, false)] {
+        let mut parents = HashMap::<RefNo, Option<RefNo>>::new();
+        let mut walk = |start: RefNo, pos: Option<RecordPosition>, ancestors: bool| {
+            let mut here = start;
+            for depth in 0..MAX_OWNER_DEPTH {
+                if !ancestors && here == node {
+                    return Some(false);
+                }
+                if ancestors && changes.iter().any(|c| c.refno() == here) {
+                    return Some(false);
+                }
+                let parent = if let Some(parent) = parents.get(&here) {
+                    *parent
+                } else {
+                    let at = match pos.filter(|_| depth == 0) {
+                        Some(at) => at,
+                        None => {
+                            let found = IndexCursor::at_root(view.pages_mut(), page.index_root)
+                                .seek(here).ok()?.found;
+                            if ancestors && depth == 0 && found.is_none() {
+                                return Some(true);
+                            }
+                            found?.position()
+                        }
+                    };
+                    let owner = ChangeRecord::read(view, here, at)?.owner;
+                    parents.insert(here, owner);
+                    owner
+                };
+                let Some(owner) = parent else { return Some(true) };
+                here = owner;
+            }
+            None
+        };
+        if !before && !walk(node, None, true)? {
+            return Some(false);
+        }
+        for change in changes {
+            let at = match (before, change) {
+                (true, IndexCandidate::Deleted { base, .. } | IndexCandidate::Modified { base, .. }) => base,
+                (false, IndexCandidate::Inserted { target, .. } | IndexCandidate::Modified { target, .. }) => target,
+                _ => continue,
+            };
+            if !walk(change.refno(), Some(*at), false)? {
+                return Some(false);
             }
         }
-        if in_subtree && unit.is_some() {
-            return Ok((in_subtree, unit));
-        }
-        let Some(owner) = current
-            .owner()
-            .map_err(|e| format!("读 {} 的 owner 失败: {e}", refno_text(here)))?
-        else {
-            return Ok((in_subtree, unit));
-        };
-        current = owner;
     }
-    Err(format!("从 {} 上溯 {MAX_OWNER_DEPTH} 层还没到 WORLD，按不在子树、解不到单元处理", refno_text(start)))
+    Some(true)
 }
 
 fn compute_table(
@@ -470,8 +571,18 @@ fn compute_table(
     attributes: Option<&ElementAttributeService>,
 ) -> Result<NodeVersionTable, UnitVersionsError> {
     let started = Instant::now();
-    let chain = session_chain(source_file)
-        .map_err(|e| UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{e:#}")))?;
+    let session_error = |e: e3d_io::E3dReaderError| {
+        UnitVersionsError::new("SESSION_TIME_UNAVAILABLE", format!("{}: {e}", source_file.display()))
+    };
+    let mut view = DbView::open(source_file).map_err(session_error)?;
+    if view.descriptor().db_mark != dbnum {
+        return Err(UnitVersionsError::new("SOURCE_CHANGED", "历史数据库身份不匹配"));
+    }
+    let mut chain = view.walk_sessions().map_err(session_error)?;
+    chain.reverse();
+    let mut diff_time = Duration::ZERO;
+    let mut scope_time = Duration::ZERO;
+    let mut classify_time = Duration::ZERO;
     let latest = chain.last().map(|stamp| stamp.sesno).ok_or_else(|| {
         UnitVersionsError::new("SESSION_NOT_FOUND", format!("{} 的会话链是空的", source_file.display()))
     })?;
@@ -497,8 +608,8 @@ fn compute_table(
         })
     };
 
-    for (position, stamp) in chain.iter().enumerate().skip(start_position) {
-        let current = stamp.sesno;
+    for (position, page) in chain.iter().enumerate().skip(start_position) {
+        let current = page.sesno;
         let mut records = RecordSummary::default();
         if started.elapsed() > COMPUTE_BUDGET {
             return Err(UnitVersionsError::new(
@@ -553,24 +664,33 @@ fn compute_table(
             }
             Some(base) => {
                 let diff_started = Instant::now();
-                let window = cached_window(dbnum, fingerprint, source_file, base, current)?;
-                stats.index_diff_ms += diff_started.elapsed().as_millis();
-                if window.diff.changes.is_empty() {
+                let candidates = cached_window(
+                    dbnum, fingerprint, &mut view, &chain[position - 1], page,
+                )?;
+                diff_time += diff_started.elapsed();
+                if candidates.is_empty() {
                     previous = Some(current);
                     continue;
                 }
                 stats.windows_with_changes += 1;
-                stats.candidates += window.diff.changes.len();
+                stats.candidates += candidates.len();
                 // `self` 下候选先按 refno 粗筛，一窗没有它就不建会话集
                 if matches!(scope, DiffScope::SelfOnly)
-                    && !window
-                        .diff
-                        .changes
+                    && !candidates
                         .iter()
                         .any(|candidate| candidate.refno() == node)
                 {
                     previous = Some(current);
                     continue;
+                }
+                if matches!(scope, DiffScope::Subtree) && candidates.len() <= 128 {
+                    let started = Instant::now();
+                    let unrelated = unaffected_window(&mut view, &chain[position - 1], page, node, &candidates);
+                    scope_time += started.elapsed();
+                    if unrelated == Some(true) {
+                        previous = Some(current);
+                        continue;
+                    }
                 }
                 let target = sets.at(current)?;
                 let base_set = sets.at(base)?;
@@ -582,21 +702,28 @@ fn compute_table(
                 };
                 let mut node_unit_root_cached: Option<Option<RefNo>> = None;
                 let mut changes = WindowChanges::new();
-                for candidate in &window.diff.changes {
+                let mut old_steps = OwnerSteps::default();
+                let mut new_steps = OwnerSteps::default();
+                for candidate in candidates.iter() {
                     let other = candidate.refno();
                     // 变化那一侧：删除看 S 端，其余看 T 端
-                    let side: &Arc<DbSet> = match candidate {
-                        IndexCandidate::Deleted { .. } => &base_set,
-                        _ => &target,
+                    let (side, steps) = match candidate {
+                        IndexCandidate::Deleted { .. } => (&base_set, &mut old_steps),
+                        _ => (&target, &mut new_steps),
                     };
                     let scope_started = Instant::now();
+                    let direct = match (scope, candidate) {
+                        (DiffScope::Subtree, IndexCandidate::Inserted { target: pos, .. }
+                            | IndexCandidate::Deleted { base: pos, .. }) => ChangeRecord::read(&mut view, other, *pos),
+                        _ => None,
+                    };
                     let (in_scope, unit) = match scope {
                         DiffScope::SelfOnly => {
                             if other != node {
                                 (false, None)
                             } else {
                                 match resolve_unit_root(side, node, &unit_types) {
-                                    Ok(unit) => (true, unit),
+                                    Ok(unit) => (true, unit.map(|(id, _)| id)),
                                     Err(reason) => {
                                         warnings.push(format!(
                                             "会话 {current}：解节点所属单元失败：{reason}"
@@ -606,7 +733,7 @@ fn compute_table(
                                 }
                             }
                         }
-                        DiffScope::Subtree => match ascend(side, other, node, &unit_types) {
+                        DiffScope::Subtree => match steps.ascend(side, other, node, &unit_types, direct.as_ref()) {
                             Ok(answer) => answer,
                             Err(reason) => {
                                 warnings.push(format!("会话 {current}：{reason}"));
@@ -619,7 +746,7 @@ fn compute_table(
                     let old_unit = if matches!(scope, DiffScope::Subtree)
                         && matches!(candidate, IndexCandidate::Modified { .. })
                     {
-                        match ascend(&base_set, other, node, &unit_types) {
+                        match old_steps.ascend(&base_set, other, node, &unit_types, None) {
                             Ok((true, old)) => Some(old),
                             Ok((false, _)) => None,
                             Err(reason) => {
@@ -628,17 +755,26 @@ fn compute_table(
                             }
                         }
                     } else { None };
-                    if let Some(old) = &old_unit {
-                        let old_root = old.as_ref().map(|(id, _)| *id);
-                        if !in_scope || old_root != unit.as_ref().map(|(id, _)| *id) {
+                    if let Some(old_root) = old_unit {
+                        if !in_scope || old_root != unit {
                             changes.push(old_root, OperationImpact::Regen);
                         }
                     }
                     let mut index_change = |kind| -> Result<(), UnitVersionsError> {
                         if let Some(reader) = attributes {
-                            records.change_keys.push(record_key(
-                                reader, &sets, (&base_set, base), (&target, current), other, kind,
-                            )?);
+                            let key = match &direct {
+                                Some(record) => RecordKey {
+                                    refno: format!("{}_{}", other.word0, other.word1),
+                                    noun: record.noun.clone(),
+                                    name: record.name.clone(),
+                                    kind,
+                                    attributes: Vec::new(),
+                                },
+                                None => record_key(
+                                    reader, &sets, (&base_set, base), (&target, current), other, kind,
+                                )?,
+                            };
+                            records.change_keys.push(key);
                         }
                         Ok(())
                     };
@@ -646,10 +782,10 @@ fn compute_table(
                         index_change(ChangeKind::Left)?;
                         records.changed_nodes += 1;
                         stats.in_scope += 1;
-                        stats.scope_ms += scope_started.elapsed().as_millis();
+                        scope_time += scope_started.elapsed();
                         continue;
                     }
-                    stats.scope_ms += scope_started.elapsed().as_millis();
+                    scope_time += scope_started.elapsed();
                     if !in_scope {
                         if matches!(scope, DiffScope::Subtree)
                             && matches!(candidate, IndexCandidate::Modified { .. })
@@ -667,7 +803,7 @@ fn compute_table(
                                         true
                                     }
                                 };
-                            stats.classify_ms += classify_started.elapsed().as_millis();
+                            classify_time += classify_started.elapsed();
                             if ancestor_moved {
                                 stats.in_scope += 1;
                                 if noun.is_none() {
@@ -691,7 +827,7 @@ fn compute_table(
                         continue;
                     }
                     stats.in_scope += 1;
-                    let unit_root = unit.as_ref().map(|(root, _)| *root);
+                    let unit_root = unit;
                     let classify_started = Instant::now();
                     match candidate {
                         IndexCandidate::Inserted { .. } => {
@@ -728,7 +864,7 @@ fn compute_table(
                                 last_alive = Some(current);
                             }
                             let moved = matches!(scope, DiffScope::Subtree)
-                                && old_unit.as_ref().map(|u| u.as_ref().map(|(id, _)| *id)) != Some(unit_root);
+                                && old_unit != Some(unit_root);
                             let owner_changed = attributes.is_some() && base_set.element(other).owner()
                                 .map_err(|e| UnitVersionsError::new("HISTORY_INCOMPLETE", e))?.map(|v| v.refno())
                                 != target.element(other).owner()
@@ -740,7 +876,7 @@ fn compute_table(
                                     index_change(ChangeKind::Metadata)?;
                                     records.changed_nodes += 1;
                                     records.metadata_nodes += 1;
-                                    stats.classify_ms += classify_started.elapsed().as_millis();
+                                    classify_time += classify_started.elapsed();
                                     continue;
                                 }
                                 Ok(record) => record.map(|v| v.impact),
@@ -775,7 +911,7 @@ fn compute_table(
                             }
                         }
                     }
-                    stats.classify_ms += classify_started.elapsed().as_millis();
+                    classify_time += classify_started.elapsed();
                 }
                 if changes.is_empty() {
                     None
@@ -791,6 +927,7 @@ fn compute_table(
             records.attribute_only.then_some((UnitVersionImpact::Noop, None, 0, 0))
         });
         if let Some((impact, self_impact, units_changed, units_touched)) = folded {
+            let stamp = SessionStamp::from_page(page);
             versions.push(NodeVersion {
                 sesno: current,
                 session_time: stamp.rfc3339(),
@@ -850,10 +987,13 @@ fn compute_table(
         }
     }
 
-    if attributes.is_some() && source_fingerprint(source_file)
+    if source_fingerprint(source_file)
         .map_err(|e| UnitVersionsError::new("SOURCE_NOT_FOUND", e))? != fingerprint {
         return Err(UnitVersionsError::new("SOURCE_CHANGED", "计算子树历史期间数据源已变化，请重新查询"));
     }
+    stats.index_diff_ms = diff_time.as_millis();
+    stats.scope_ms = scope_time.as_millis();
+    stats.classify_ms = classify_time.as_millis();
     stats.sets_built = sets.built;
     stats.set_build_ms = sets.build_time.as_millis();
     let total = warnings.len();

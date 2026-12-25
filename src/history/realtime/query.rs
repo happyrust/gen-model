@@ -5,10 +5,16 @@
 //! 5. 超时（`model_history_query_timeout_secs`）：置位 [`CancelToken`] 并回 `Timeout`；阻塞线程
 //! 6. 只写 200 进缓存，再按 `If-None-Match` 决定 304 / 200（Requirement 6.17、7.2、7.7）。
 
+mod batch;
+pub use batch::{BatchOutcome, query_manifest_geometry, query_manifest_geometry_batch};
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use e3d_io::refno::RefNo;
 use serde_json::{Value, json};
+
+use crate::model::service::E3dModelService;
 
 use crate::history::cancel::{CancelToken, HistoryHooks};
 use crate::history::historical_model::{
@@ -157,10 +163,20 @@ impl RealtimeCalculator for ServiceCalculator {
         sesno: u32,
         cancel: &CancelToken,
     ) -> Result<ComputedGeometry, RealtimeError> {
-        let started = Instant::now();
         let service = source_service()
             .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
-        let mesh_dir = crate::options::meshes_dir_for(&aios_core::get_db_option());
+        Self::compute_with(&service, dbnum, unit, sesno, cancel)
+    }
+}
+
+impl ServiceCalculator {
+    fn compute_with(
+        service: &E3dModelService,
+        dbnum: u32,
+        unit: RefNo,
+        sesno: u32,
+        cancel: &CancelToken,
+    ) -> Result<ComputedGeometry, RealtimeError> {
         let hooks = HistoryHooks::new(cancel.clone(), MAX_HISTORY_ELEMENTS);
         let snapshot = match service.realtime_compute_source(
             dbnum,
@@ -178,7 +194,7 @@ impl RealtimeCalculator for ServiceCalculator {
             sesno,
             snapshot.elements,
             &snapshot.owners,
-            &mesh_dir,
+            &service.mesh_dir,
             Some(cancel.flag()),
         );
         let projection = match projection {
@@ -216,7 +232,6 @@ impl RealtimeCalculator for ServiceCalculator {
         }
         sort_and_dedup(&mut instances);
         sort_and_dedup(&mut tubes);
-        let _elapsed = started.elapsed();
         Ok(ComputedGeometry {
             instances,
             tubes,
@@ -383,59 +398,22 @@ pub async fn query_realtime_with(
     req: RealtimeHistoryRequest,
     cancel: CancelToken,
 ) -> Result<RealtimeOutcome, RealtimeError> {
-    query_pinned(state, req, cancel, None).await
-}
-
-pub async fn query_manifest_geometry(
-    req: RealtimeHistoryRequest, cancel: CancelToken, revision: String,
-) -> Result<RealtimeOutcome, RealtimeError> {
-    query_pinned(RealtimeHistoryState::global(), req, cancel, Some(revision)).await
-}
-
-async fn query_pinned(
-    state: &RealtimeHistoryState,
-    req: RealtimeHistoryRequest,
-    cancel: CancelToken,
-    revision: Option<String>,
-) -> Result<RealtimeOutcome, RealtimeError> {
     let validated: ValidatedRequest = validate_request(&req.params)?;
     let dbnum = validated.dbnum;
     let unit = validated.unit;
-    let (sesno, session_time) = if let Some(expected) = revision.clone() {
-        let RealtimeSelector::Sesno(at) = validated.selector else {
-            return Err(RealtimeError::new(400, "INVALID_SELECTOR", "manifest requires sesno"));
-        };
-        let stamp = tokio::task::spawn_blocking(move || {
-            crate::history::history_manifest::validate_unit(dbnum, unit, at, &expected)
-        }).await.map_err(|e| RealtimeError::new(500, "internal", e.to_string()))??;
-        (at, stamp)
-    } else {
-        let table = unit_version_rows(dbnum, unit)?;
-        ensure_delivery_unit(&table.noun, &configured_unit_types(), unit)?;
-        resolve_session(&table, &validated.selector)?
-    };
+    let table = unit_version_rows(dbnum, unit)?;
+    ensure_delivery_unit(&table.noun, &configured_unit_types(), unit)?;
+    let (sesno, session_time) = resolve_session(&table, &validated.selector)?;
 
     let service = source_service()
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
     let source_file = service.source_file(dbnum)
         .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
-    let fingerprint = if let Some(expected) = &revision {
-        format!("manifest:{expected}")
-    } else {
-        source_set_fingerprint(&source_file)
-            .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?
-    };
-    let key = RealtimeCacheKey { dbnum, unit: (unit.word0, unit.word1), sesno, fingerprint: fingerprint.clone(), };
+    let fingerprint = source_set_fingerprint(source_file)
+        .map_err(|error| RealtimeError::new(503, "SOURCE_NOT_FOUND", format!("{error:#}")))?;
+    let key = RealtimeCacheKey { dbnum, unit: (unit.word0, unit.word1), sesno, fingerprint };
     if let Some(cached) = state.cache.get(&key) {
-        return Ok(if matches_key(&req.if_none_match, &cached.geometry_key) {
-            RealtimeOutcome::NotModified {
-                sesno: cached.sesno,
-                session_time: cached.session_time.clone(),
-                geometry_key: cached.geometry_key.clone(),
-            }
-        } else {
-            RealtimeOutcome::Body(cached)
-        });
+        return Ok(conditional_response(cached, &req.if_none_match));
     }
 
     // 第 5 步：并发闸。
@@ -449,17 +427,30 @@ async fn query_pinned(
     let calculator = Arc::clone(&state.calculator);
     let worker_cancel = cancel.clone();
     let started = Instant::now();
-    let handle = tokio::task::spawn_blocking(move || {
-        // permit 随闭包进阻塞线程：计算真停下才归还名额。
+    let computed = run_blocking(state.timeout, &cancel, move || {
         let _permit = permit;
         calculator.compute(dbnum, unit, sesno, &worker_cancel)
-    });
-    let joined = match tokio::time::timeout(state.timeout, handle).await {
+    }).await?;
+    let cached = encode_geometry(&key, session_time, computed, started)?;
+    state.cache.insert(key, 200, Arc::clone(&cached));
+    Ok(conditional_response(cached, &req.if_none_match))
+}
+
+async fn run_blocking<T: Send + 'static>(
+    timeout: Duration,
+    cancel: &CancelToken,
+    task: impl FnOnce() -> Result<T, RealtimeError> + Send + 'static,
+) -> Result<T, RealtimeError> {
+    if cancel.is_cancelled() {
+        return Err(RealtimeError::cancelled());
+    }
+    let handle = tokio::task::spawn_blocking(task);
+    let joined = match tokio::time::timeout(timeout, handle).await {
         Ok(joined) => joined,
         Err(_) => {
             // 超时：置位取消，阻塞线程在下一个检查点退出并释放名额。
             cancel.cancel();
-            return Err(RealtimeError::timed_out(state.timeout.as_secs()));
+            return Err(RealtimeError::timed_out(timeout.as_secs()));
         }
     };
     let computed = joined.map_err(|error| {
@@ -469,19 +460,32 @@ async fn query_pinned(
         return Err(RealtimeError::cancelled());
     }
 
-    if let Some(expected) = revision {
-        crate::history::history_manifest::check_revision(&source_file, &expected)?;
-        if computed.failed != 0 {
-            return Err(RealtimeError::new(422, "HISTORY_INCOMPLETE", format!("{} 个构件生成失败", computed.failed)));
-        }
-    }
+    Ok(computed)
+}
 
-    // 第 8 步：序列化 → 只写 200 → 按 If-None-Match 决定 304 / 200。
+fn conditional_response(cached: Arc<CachedHistoryResponse>, tags: &[String]) -> RealtimeOutcome {
+    if matches_key(tags, &cached.geometry_key) {
+        RealtimeOutcome::NotModified {
+            sesno: cached.sesno,
+            session_time: cached.session_time.clone(),
+            geometry_key: cached.geometry_key.clone(),
+        }
+    } else {
+        RealtimeOutcome::Body(cached)
+    }
+}
+
+fn encode_geometry(
+    key: &RealtimeCacheKey,
+    session_time: Option<String>,
+    computed: ComputedGeometry,
+    started: Instant,
+) -> Result<Arc<CachedHistoryResponse>, RealtimeError> {
     let geometry_key = geometry_digest(&computed.instances, &computed.tubes);
     let body = serde_json::to_vec(&json!({
-        "dbnum": dbnum,
-        "unit_refno": format!("{}_{}", unit.word0, unit.word1),
-        "sesno": sesno,
+        "dbnum": key.dbnum,
+        "unit_refno": format!("{}_{}", key.unit.0, key.unit.1),
+        "sesno": key.sesno,
         "session_time": session_time,
         "geometryKey": geometry_key,
         "instances": computed.instances,
@@ -494,13 +498,7 @@ async fn query_pinned(
         },
     }))
     .map_err(|error| RealtimeError::new(500, "internal", format!("响应序列化失败: {error}")))?;
-    let cached = Arc::new(CachedHistoryResponse::new(sesno, session_time.clone(), geometry_key.clone(), body));
-    state.cache.insert(key, 200, Arc::clone(&cached));
-    Ok(if matches_key(&req.if_none_match, &geometry_key) {
-        RealtimeOutcome::NotModified { sesno, session_time, geometry_key, }
-    } else {
-        RealtimeOutcome::Body(cached)
-    })
+    Ok(Arc::new(CachedHistoryResponse::new(key.sesno, session_time, geometry_key, body)))
 }
 
 fn configured_unit_types() -> Vec<String> { crate::model_domain::generation_root::configured_delivery_unit_types() }

@@ -9,6 +9,7 @@ pub mod cancel;
 /// 单个构件的模型版本表：同一条链、只认它自己，并排给所属单元那一列。
 pub mod element_versions;
 pub mod historical_model;
+pub mod history_level;
 pub mod history_manifest;
 pub mod history_tree;
 pub mod history_sessions;

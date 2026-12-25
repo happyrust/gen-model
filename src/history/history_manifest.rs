@@ -4,6 +4,7 @@ use super::element_versions::{SessionSets, resolve_unit_root};
 use super::historical_model::{source_fingerprint, source_service};
 use super::history_sessions::{SessionPin, Snapshot};
 use super::unit_versions::{UnitVersionsError as Error, ensure_delivery_unit};
+use crate::model::service::E3dModelService;
 use crate::model_domain::generation_root::{configured_delivery_unit_types, is_delivery_unit_noun};
 use crate::model_domain::model_impact::attribute_is_metadata_only;
 use aios_e3d_record::db_file_header::session_chain;
@@ -74,7 +75,11 @@ pub(crate) fn revision(file: &Path) -> Result<String, Error> {
 }
 
 pub fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
-    if revision(file)? != expected {
+    verify_revision(&revision(file)?, expected)
+}
+
+fn verify_revision(actual: &str, expected: &str) -> Result<(), Error> {
+    if actual != expected {
         return Err(Error::new(
             "SOURCE_CHANGED",
             "历史数据源已变化，请重新打开回放",
@@ -83,30 +88,41 @@ pub fn check_revision(file: &Path, expected: &str) -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) fn validate_unit(
+pub(crate) fn check_geometry_revision(
+    service: &E3dModelService,
     dbnum: u32,
-    unit: RefNo,
+    expected: &str,
+) -> Result<(), Error> {
+    let file = service.source_file(dbnum).map_err(failed)?;
+    let design = source_fingerprint(file).map_err(failed)?;
+    // A save can change the catalogue within the fingerprint memo's one-second TTL.
+    let sources = super::realtime::digest::fingerprint_of(file, &service.pins).map_err(failed)?;
+    verify_revision(&format!("{design}-{sources}"), expected)
+}
+
+pub(crate) fn validate_units(
+    service: &E3dModelService,
+    dbnum: u32,
+    units: &[RefNo],
     sesno: u32,
     expected: &str,
 ) -> Result<Option<String>, Error> {
-    let service = source_service().map_err(failed)?;
+    check_geometry_revision(service, dbnum, expected)?;
     let file = service.source_file(dbnum).map_err(failed)?;
-    check_revision(&file, expected)?;
-    let stamp = session_chain(&file)
+    let stamp = session_chain(file)
         .map_err(failed)?
         .into_iter()
         .find(|s| s.sesno == sesno)
         .ok_or_else(|| Error::new("SESSION_NOT_FOUND", sesno))?;
-    let set = SessionSets::open(&service, dbnum)?.at(sesno)?;
-    let root = set.element(unit);
-    if !root.exists().map_err(failed)? {
-        return Err(Error::new("REFNO_NOT_FOUND", key(unit)));
+    let set = SessionSets::open(service, dbnum)?.at(sesno)?;
+    let types = configured_delivery_unit_types();
+    for &unit in units {
+        let root = set.element(unit);
+        if !root.exists().map_err(failed)? {
+            return Err(Error::new("REFNO_NOT_FOUND", key(unit)));
+        }
+        ensure_delivery_unit(&root.element_type().map_err(failed)?, &types, unit)?;
     }
-    ensure_delivery_unit(
-        &root.element_type().map_err(failed)?,
-        &configured_delivery_unit_types(),
-        unit,
-    )?;
     Ok(stamp.rfc3339())
 }
 
@@ -306,13 +322,36 @@ fn enumerate(
     Ok(result)
 }
 
-fn page<T>(rows: Vec<T>, offset: usize, limit: usize) -> Result<(Vec<T>, Option<usize>), Error> {
+// The per-client base only affects invalidation hints. Never serve hints
+// for a different base, scope, unit configuration or project revision.
+struct UnitSnapshot {
+    revision: String,
+    types: Vec<String>,
+    root: Id,
+    dbnum: u32,
+    at: u32,
+    base: Option<u32>,
+    exists: bool,
+    members: Vec<Member>,
+    sources: BTreeMap<u32, SessionPin>,
+    candidates: BTreeMap<&'static str, usize>,
+}
+type UnitCache = std::sync::Mutex<VecDeque<Arc<UnitSnapshot>>>;
+static UNIT_PAGES: std::sync::OnceLock<UnitCache> = std::sync::OnceLock::new();
+
+fn page<T: Clone>(
+    rows: &[T],
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<T>, Option<usize>), Error> {
     if limit == 0 || limit > 5000 || offset > rows.len() {
         return Err(Error::new("INVALID_PAGE", "invalid offset or limit"));
     }
-    let end = offset + limit;
-    let next = (end < rows.len()).then_some(end);
-    Ok((rows.into_iter().skip(offset).take(limit).collect(), next))
+    let end = offset.saturating_add(limit).min(rows.len());
+    Ok((
+        rows[offset..end].to_vec(),
+        (end < rows.len()).then_some(end),
+    ))
 }
 
 pub fn manifest(
@@ -351,52 +390,105 @@ pub fn manifest(
         }
     }
     let types = configured_delivery_unit_types();
-    let mut sets = SessionSets::open(&service, dbnum)?;
-    let set = sets.at(sesno)?;
-    let exists = set.element(root).exists().map_err(failed)?;
-    let dirty = if exists {
-        match base {
-            None => None,
-            Some(from) if from == sesno => Some(Invalidations::default()),
-            // A failed optimization must still work as an independent full read.
-            Some(from) => invalidations(&file, &mut sets, from, sesno, &types).ok(),
+    if !(1..=5000).contains(&limit) || offset > 200_000 {
+        return Err(Error::new("INVALID_PAGE", "清单分页范围无效"));
+    }
+    let cache = UNIT_PAGES.get_or_init(Default::default);
+    let hit = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|item| {
+            item.revision == revision
+                && item.types == types
+                && item.root == id(root)
+                && item.dbnum == dbnum
+                && item.at == sesno
+                && item.base == base
+        })
+        .cloned();
+    let data = if let Some(cached) = hit {
+        super::history_sessions::verify_pins(&service, cached.sources.values())?;
+        cached
+    } else {
+        let mut sets = SessionSets::open(&service, dbnum)?;
+        let set = sets.at(sesno)?;
+        let exists = set.element(root).exists().map_err(failed)?;
+        let dirty = if exists {
+            match base {
+                None => None,
+                Some(from) if from == sesno => Some(Invalidations::default()),
+                // A failed optimization must still work as an independent full read.
+                Some(from) => invalidations(&file, &mut sets, from, sesno, &types).ok(),
+            }
+        } else {
+            None
+        };
+        let mut snapshot = Snapshot::new(
+            &service,
+            set,
+            dbnum,
+            sesno,
+            &revision,
+            stamp.local_time().map(|t| t.timestamp()),
+        );
+        let units = if exists {
+            enumerate(
+                &mut snapshot,
+                root,
+                &types,
+                dirty.as_ref(),
+                if base.is_none() { "no_base" } else { "unknown" },
+            )?
+        } else {
+            Vec::new()
+        };
+        snapshot.verify()?;
+        check_revision(&file, &revision)?;
+        let entry = Arc::new(UnitSnapshot {
+            revision: revision.clone(),
+            types,
+            root: id(root),
+            dbnum,
+            at: sesno,
+            base,
+            members: units,
+            sources: snapshot.foreign,
+            candidates: dirty.map(|d| d.candidates).unwrap_or_default(),
+            exists,
+        });
+        if entry.members.len() > limit {
+            let mut pages = cache.lock().unwrap_or_else(|e| e.into_inner());
+            while !pages.is_empty()
+                && (pages.len() >= 5
+                    || pages.iter().map(|item| item.members.len()).sum::<usize>()
+                        + entry.members.len()
+                        > 200_000)
+            {
+                pages.pop_front();
+            }
+            pages.push_back(entry.clone());
         }
-    } else {
-        None
+        entry
     };
-    let mut snapshot = Snapshot::new(
-        &service,
-        set,
-        dbnum,
-        sesno,
-        &revision,
-        stamp.local_time().map(|t| t.timestamp()),
-    );
-    let units = if exists {
-        enumerate(
-            &mut snapshot,
-            root,
-            &types,
-            dirty.as_ref(),
-            if base.is_none() { "no_base" } else { "unknown" },
-        )?
-    } else {
-        Vec::new()
-    };
-    let total = units.len();
-    let (units, next_offset) = page(units, offset, limit)?;
+    let exists = data.exists;
+    let total = data.members.len();
+    let (units, next_offset) = page(&data.members, offset, limit)?;
     check_revision(&file, &revision)?;
     let mut reasons = BTreeMap::new();
     for unit in &units {
         *reasons.entry(unit.reason).or_default() += 1;
     }
-    snapshot.verify()?;
     Ok(Manifest {
-        sources: snapshot.foreign,
+        sources: data.sources.clone(),
         reuse_stats: ReuseStats {
             reasons,
             elapsed_ms: started.elapsed().as_millis(),
-            candidates: dirty.map(|d| d.candidates).unwrap_or_default(),
+            candidates: if offset == 0 {
+                data.candidates.clone()
+            } else {
+                BTreeMap::new()
+            },
         },
         dbnum,
         refno: key(root),
@@ -527,10 +619,10 @@ mod tests {
 
     #[test]
     fn manifest_pages_preserve_empty_and_final_page() {
-        assert_eq!(page(vec![1, 2, 3], 0, 2).unwrap(), (vec![1, 2], Some(2)));
-        assert_eq!(page(vec![1, 2, 3], 2, 2).unwrap(), (vec![3], None));
-        assert_eq!(page(Vec::<i32>::new(), 0, 5).unwrap(), (vec![], None));
-        assert!(page(vec![1], 2, 1).is_err());
-        assert!(page(vec![1], 0, 0).is_err());
+        assert_eq!(page(&[1, 2, 3], 0, 2).unwrap(), (vec![1, 2], Some(2)));
+        assert_eq!(page(&[1, 2, 3], 2, 2).unwrap(), (vec![3], None));
+        assert_eq!(page::<i32>(&[], 0, 5).unwrap(), (vec![], None));
+        assert!(page(&[1], 2, 1).is_err());
+        assert!(page(&[1], 0, 0).is_err());
     }
 }
