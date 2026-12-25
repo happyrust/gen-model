@@ -109,7 +109,7 @@ pub(crate) fn ensure_error(error: anyhow::Error) -> ApiError {
     if error.chain().any(|cause| {
         cause
             .to_string()
-            .starts_with(aios_database::fast_model::room_resident::RESIDENT_MODEL_UPDATING)
+            .starts_with(aios_database::room::resident::RESIDENT_MODEL_UPDATING)
     }) {
         return ApiError::coded(StatusCode::CONFLICT, "updating", message);
     }
@@ -199,8 +199,8 @@ pub(crate) fn datacenter_deletes_time_bound(
 /// `reason` 查询参数：缺省 / 空串 = 两种都要，别的字串 → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_reason(
     raw: Option<&str>,
-) -> Result<Option<aios_database::fast_model::datacenter_delete_reader::DeleteReason>, ApiError> {
-    use aios_database::fast_model::datacenter_delete_reader::DeleteReason;
+) -> Result<Option<aios_database::model::datacenter_delete_reader::DeleteReason>, ApiError> {
+    use aios_database::model::datacenter_delete_reader::DeleteReason;
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
         Some(raw) => DeleteReason::parse(raw).map(Some).ok_or_else(|| {
@@ -213,8 +213,8 @@ pub(crate) fn datacenter_deletes_reason(
 /// 枚举之一 / `since_sesno` 没带 `dbnum` / `from`、`to` 解不出或 `from >= to` → 400 `bad_request`。
 pub(crate) fn datacenter_deletes_filter(
     req: &DatacenterDeletesReq,
-) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
-    use aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter;
+) -> Result<aios_database::model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+    use aios_database::model::datacenter_delete_reader::DeleteRecordFilter;
     let mut zone_refnos = Vec::new();
     for raw in req
         .zone_refno
@@ -273,13 +273,13 @@ pub(crate) fn datacenter_deletes_filter(
 pub async fn datacenter_deletes(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeletesReq>,
-) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
+) -> Result<Json<aios_database::model::datacenter_delete_reader::DeleteRecordsPage>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_deletes_filter(&req)?;
-    let page = aios_database::fast_model::datacenter_delete_reader::list_delete_records_with(
+    let page = aios_database::model::datacenter_delete_reader::list_delete_records_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
@@ -300,9 +300,9 @@ pub struct DatacenterDeleteTreeReq {
 
 pub(crate) fn datacenter_delete_tree_filter(
     req: &DatacenterDeleteTreeReq,
-) -> Result<aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
+) -> Result<aios_database::model::datacenter_delete_reader::DeleteRecordFilter, ApiError> {
     Ok(
-        aios_database::fast_model::datacenter_delete_reader::DeleteRecordFilter {
+        aios_database::model::datacenter_delete_reader::DeleteRecordFilter {
             dbnum: req.dbnum,
             reason: datacenter_deletes_reason(req.reason.as_deref())?,
             ..Default::default()
@@ -317,17 +317,162 @@ pub(crate) fn datacenter_delete_tree_filter(
 pub async fn datacenter_delete_tree(
     State(state): State<AppState>,
     Query(req): Query<DatacenterDeleteTreeReq>,
-) -> Result<Json<aios_database::fast_model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
+) -> Result<Json<aios_database::model::datacenter_delete_reader::DeleteRecordTree>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let filter = datacenter_delete_tree_filter(&req)?;
-    let tree = aios_database::fast_model::datacenter_delete_reader::delete_record_tree_with(
+    let tree = aios_database::model::datacenter_delete_reader::delete_record_tree_with(
         &aios_core::SUL_DB,
         &filter,
-        &aios_database::fast_model::name_diff_source::configured_name_rules(),
+        &aios_database::history::name_diff_source::configured_name_rules(),
     )
     .await
     .map_err(ApiError::from_domain)?;
     Ok(Json(tree))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct IncrementViewReq {
+    #[serde(flatten)]
+    identity: ProjectReq,
+    dbnum: u32,
+    site: Option<String>,
+    root_refno: Option<String>,
+    name_contains: Option<String>,
+    noun: Option<String>,
+    change_type: Option<aios_database::history::increment_view::ChangeType>,
+    #[serde(default)]
+    view: aios_database::history::increment_view::View,
+    #[serde(default)]
+    all_history: bool,
+    continuation: Option<String>,
+    since: Option<chrono::DateTime<chrono::FixedOffset>>,
+    until: Option<chrono::DateTime<chrono::FixedOffset>>,
+    a: Option<u32>,
+    from: Option<u32>,
+    b: Option<u32>,
+    #[serde(default)]
+    by_name: bool,
+    #[serde(default)]
+    by_unit: bool,
+    #[serde(default)]
+    ignore_coordinate_roundoff: bool,
+    #[serde(default)]
+    cursor: usize,
+    limit: Option<usize>,
+}
+
+/// GET /api/v1/increment-view — 只读，目标不超过本库已应用会话。
+pub async fn increment_view(
+    State(state): State<AppState>,
+    axum::Extension(index): axum::Extension<Option<aios_database::history::increment_view::index::ChangeIndex>>,
+    Query(req): Query<IncrementViewReq>,
+) -> Result<Json<aios_database::history::increment_view::ViewReport>, ApiError> {
+    use aios_database::history::cancel::{CancelOnDrop, CancelToken};
+    use aios_database::history::increment_view::{ViewQuery, increment_view_indexed};
+    resolve_identity(&state, &req.identity)?;
+    if req.dbnum == 0 {
+        return Err(ApiError::bad_request("DB 号必须是正整数"));
+    }
+    let applied =
+        aios_database::store_ops::dbnum_state::applied_sesno_on(&aios_core::SUL_DB, req.dbnum)
+            .await
+            .map_err(ApiError::from_domain)?;
+    let top = u32::try_from(applied)
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| {
+            ApiError::coded(
+                StatusCode::CONFLICT,
+                "DB_NOT_INGESTED",
+                "此库还没有已入库会话",
+            )
+        })?;
+    let query = ViewQuery {
+        root_refno: req.root_refno,
+        name_contains: req.name_contains,
+        noun: req.noun,
+        change_type: req.change_type,
+        view: req.view,
+        all_history: req.all_history,
+        continuation: req.continuation,
+        dbnum: req.dbnum,
+        site: req.site,
+        since: req.since,
+        until: req.until,
+        a: req.a,
+        from: req.from,
+        b: req.b,
+        by_name: req.by_name,
+        by_unit: req.by_unit,
+        ignore_coordinate_roundoff: req.ignore_coordinate_roundoff,
+        cursor: req.cursor,
+        limit: req.limit,
+    };
+    let cancel = CancelToken::new();
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let report = tokio::task::spawn_blocking(move || {
+        increment_view_indexed(query, top, &cancel, index.as_ref())
+    })
+        .await
+        .map_err(|e| {
+            ApiError::coded(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                format!("增量查看失败 {e}"),
+            )
+        })?
+        .map_err(unit_versions_error)?;
+    Ok(Json(report))
+}
+
+#[cfg(test)]
+#[test]
+fn increment_view_parses_local_times_and_project_identity() {
+    let uri = "/api/v1/increment-view?project=P&mdb=ALL&namespace=N&dbnum=8000&site=%2FA%20B&since=2026-12-16T09%3A15%3A00%2B08%3A00&until=2026-12-16T02%3A00%3A00Z&by_name=true&by_unit=false&limit=100&cursor=200";
+    let Query(q) = Query::<IncrementViewReq>::try_from_uri(&uri.parse().unwrap()).unwrap();
+    assert_eq!(q.identity.project.as_deref(), Some("P"));
+    assert_eq!(q.identity.mdb.as_deref(), Some("ALL"));
+    assert_eq!(q.identity.namespace.as_deref(), Some("N"));
+    assert_eq!((q.dbnum, q.site.as_deref()), (8000, Some("/A B")));
+    assert_eq!((q.until.unwrap() - q.since.unwrap()).num_minutes(), 45);
+    assert_eq!(
+        (q.by_name, q.by_unit, q.limit, q.cursor),
+        (true, false, Some(100), 200)
+    );
+    let parse = |query: &str| {
+        Query::<IncrementViewReq>::try_from_uri(
+            &format!("/api/v1/increment-view?{query}").parse().unwrap(),
+        )
+    };
+    let Query(q) = parse("dbnum=8000&by_name=true&ignore_coordinate_roundoff=true").unwrap();
+    assert!(q.by_name && q.ignore_coordinate_roundoff);
+    let Query(q) = parse("dbnum=8000&root_refno=24384%2F10&name_contains=%2FA%26B&view=saves&all_history=true").unwrap();
+    assert_eq!(q.root_refno.as_deref(), Some("24384/10"));
+    assert_eq!(q.name_contains.as_deref(), Some("/A&B"));
+    assert!(q.all_history && q.view == aios_database::history::increment_view::View::Saves);
+    assert!(parse("dbnum=8000&view=unknown").is_err());
+    let Query(q) = parse("dbnum=8000&noun=EQUI&change_type=deleted").unwrap();
+    assert_eq!(q.noun.as_deref(), Some("EQUI"));
+    assert_eq!(
+        q.change_type,
+        Some(aios_database::history::increment_view::ChangeType::Deleted)
+    );
+    assert!(parse("dbnum=8000&change_type=unchanged").is_err());
+    let Query(q) = parse("dbnum=8000&from=24&b=25").unwrap();
+    assert!(!q.ignore_coordinate_roundoff);
+    assert_eq!(
+        (q.from, q.b, q.by_name, q.by_unit, q.cursor),
+        (Some(24), Some(25), false, false, 0)
+    );
+    for bad in [
+        "site=abc",
+        "dbnum=1&since=bad",
+        "dbnum=1&by_name=maybe",
+        "dbnum=1&ignore_coordinate_roundoff=1",
+        "dbnum=1&cursor=-1",
+    ] {
+        assert!(parse(bad).is_err());
+    }
 }
 
 /// `GET /api/v1/name-diff` 的查询串（spec §4.17）。范围节点 `refno` 可重复、也可逗号分隔，从原始查询串里收。
@@ -369,7 +514,7 @@ pub(crate) struct NameDiffRequest {
     /// `Some((from, b))` = 批次窗口入口。
     pub window: Option<(u32, u32)>,
     pub scope: Vec<e3d_io::refno::RefNo>,
-    pub query: aios_database::fast_model::name_diff_source::NameDiffQuery,
+    pub query: aios_database::history::name_diff_source::NameDiffQuery,
 }
 
 /// 查询串 → 校验过的请求。缺 `dbnum`、`a` / `b` 只给一个、`a` 与 `from` 同给、`from` 没带 `b`、`category` / `unchanged` / `rows` / `cursor` 写错
@@ -378,8 +523,8 @@ pub(crate) fn name_diff_request(
     req: &NameDiffReq,
     raw_query: Option<&str>,
 ) -> Result<NameDiffRequest, ApiError> {
-    use aios_database::fast_model::name_diff::Category;
-    use aios_database::fast_model::name_diff_source::{NameDiffQuery, UnchangedRows};
+    use aios_database::history::name_diff::Category;
+    use aios_database::history::name_diff_source::{NameDiffQuery, UnchangedRows};
     let dbnum = req
         .dbnum
         .ok_or_else(|| ApiError::bad_request("缺 dbnum"))?;
@@ -402,7 +547,7 @@ pub(crate) fn name_diff_request(
             continue;
         }
         for raw in value.split(',').map(str::trim).filter(|raw| !raw.is_empty()) {
-            let refno = aios_database::fast_model::e3d_model_service::parse_refno(raw).map_err(|error| {
+            let refno = aios_database::model::service::parse_refno(raw).map_err(|error| {
                 ApiError::coded(StatusCode::BAD_REQUEST, "INVALID_REFNO", format!("{error:#}"))
             })?;
             scope.push(refno);
@@ -462,7 +607,7 @@ pub async fn name_diff(
     State(state): State<AppState>,
     Query(req): Query<NameDiffReq>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
-) -> Result<Json<aios_database::fast_model::name_diff_source::NameDiffReport>, ApiError> {
+) -> Result<Json<aios_database::history::name_diff_source::NameDiffReport>, ApiError> {
     resolve_identity(&state, &req.identity)?;
     let NameDiffRequest {
         dbnum,
@@ -487,7 +632,7 @@ pub async fn name_diff(
                     format!("dbnum {dbnum} 还没有入库（应用水位为 0）：缺省入口没有目标会话"),
                 )
             })?;
-            let ledger = aios_database::fast_model::name_keyed_ledger::read_published_ledger(
+            let ledger = aios_database::model::name_keyed_ledger::read_published_ledger(
                 &aios_core::SUL_DB,
                 dbnum,
             )
@@ -498,13 +643,13 @@ pub async fn name_diff(
     };
     let mut report = tokio::task::spawn_blocking(move || match (sessions, window, published) {
         (Some((a, b)), _, _) => {
-            aios_database::fast_model::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_sessions(dbnum, a, b, &scope, &query)
         }
         (None, Some((from, b)), _) => {
-            aios_database::fast_model::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
+            aios_database::history::name_diff_source::name_diff_window(dbnum, from, b, &scope, &query)
         }
         (None, None, Some((target, ledger))) => {
-            aios_database::fast_model::name_diff_published::name_diff_published(
+            aios_database::history::name_diff_published::name_diff_published(
                 dbnum, target, &scope, &query, &ledger,
             )
         }
@@ -523,9 +668,9 @@ pub async fn name_diff(
     Ok(Json(report))
 }
 
-pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::fast_model::name_diff_source::NameDiffReport) {
-    use aios_database::fast_model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
-    let mut names = aios_database::fast_model::name_diff_source::names_to_check_elsewhere(report);
+pub(crate) async fn attach_same_name_elsewhere(report: &mut aios_database::history::name_diff_source::NameDiffReport) {
+    use aios_database::model::name_keyed_ledger::{MAX_NAMES_ELSEWHERE, same_name_elsewhere};
+    let mut names = aios_database::history::name_diff_source::names_to_check_elsewhere(report);
     if names.is_empty() {
         return;
     }
@@ -788,12 +933,90 @@ pub async fn dbnum_prune_above_preview(
 
 /// GET /api/v1/queue — 队列快照：`{ paused, rows }`（rollout 服务端第 6 项）。
 /// 行按队列序（运行中在前），字段与任务行经 task_id 对得上；`paused` 是界面上
-pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::Value> {
+#[derive(Default, Deserialize)]
+pub(crate) struct QueueQuery {
+    #[serde(default)]
+    pub compact: bool,
+}
+
+fn age_ms(now: i64, timestamp: &Value) -> Option<i64> {
+    let then = chrono::DateTime::parse_from_rfc3339(timestamp.as_str()?).ok()?;
+    Some(now.saturating_sub(then.timestamp_millis()).max(0))
+}
+
+/// 只解释当前快照，不把等待独占执行、暂停和前置条件未满足算成 worker 停滞。
+fn queue_wait_summary(
+    rows: &mut [Value],
+    paused: bool,
+    data_enabled: bool,
+    model_enabled: bool,
+    now: i64,
+) -> Value {
+    let running = rows.iter().find(|r| r["state"] == "running")
+        .and_then(|r| r["task_id"].as_str()).map(str::to_owned);
+    let mut oldest = None;
+    let mut queued = 0;
+    let mut waiting_for_worker = 0;
+    for row in rows {
+        if row["state"] == "running" {
+            if let Some(ms) = age_ms(now, &row["stage_last_progress_at"]) {
+                row["stage_idle_ms"] = ms.into();
+            }
+            continue;
+        }
+        if row["state"] == "held" {
+            row["wait_reason"] = "held".into();
+            continue;
+        }
+        queued += 1;
+        if let Some(ms) = age_ms(now, &row["created_at"]) {
+            row["queued_ms"] = ms.into();
+            oldest = Some(ms.max(oldest.unwrap_or(0)));
+        }
+        let reason = if !data_enabled {
+            "data_disabled"
+        } else if !model_enabled && row["intent"] == "model_only" {
+            "model_disabled"
+        } else if paused && row.get("pause_release").is_none() {
+            "paused"
+        } else if row.get("waiting_on_link").is_some() {
+            "link"
+        } else if let Some(gate) = row["waiting_on_gate"].as_str() {
+            gate
+        } else if row["blocked_by_phase"].is_string() {
+            "phase"
+        } else if running.is_some() {
+            waiting_for_worker += 1;
+            "running_batch"
+        } else {
+            "queued"
+        };
+        let reason = Value::from(reason);
+        row["wait_reason"] = reason;
+    }
+    json!({
+        "queued": queued,
+        "oldest_queued_ms": oldest,
+        "running_task_id": running,
+        "waiting_for_worker": waiting_for_worker,
+    })
+}
+
+pub async fn queue_snapshot(
+    State(state): State<AppState>,
+    Query(query): Query<QueueQuery>,
+) -> Json<serde_json::Value> {
     let initialization = state.increment.initialization_snapshot();
-    Json(json!({
-        "paused": state.increment.is_paused(),
-        // 每行按任务号并上任务行的进度格子与面板队列表的注记（spec 041 T406）。
-        "rows": state.increment.panel_rows(),
+    let paused = state.increment.is_paused();
+    let (mut rows, dependencies) = state.increment.panel_snapshot(query.compact);
+    let wait = queue_wait_summary(
+        &mut rows, paused, aios_database::options::data_incremental(),
+        aios_database::options::model_incremental(), chrono::Utc::now().timestamp_millis(),
+    );
+    let mut snapshot = json!({
+        "paused": paused,
+        "wait": wait,
+        "update_work": state.update_work.snapshot(),
         "epoch_id": initialization.epoch_id,
         "blocked_by_phase": initialization.current_phase,
         // 行上的 `blocked_by_phase` 只说得出「在等哪一相」。挡住它的是哪个库、
@@ -801,7 +1024,33 @@ pub async fn queue_snapshot(State(state): State<AppState>) -> Json<serde_json::V
         "blockers": initialization.blocked_by,
         "shadowed": initialization.shadowed,
         "node_generate_ingest": aios_database::runtime_exec::node_generate_ingest::queue_block(&state.increment),
-    }))
+    });
+    snapshot["rows"] = Value::Array(rows);
+    if query.compact {
+        snapshot["waiting_on_by_phase"] = json!(dependencies);
+    }
+    Json(snapshot)
+}
+
+#[test]
+fn queue_waits_explain_an_exclusive_batch_without_calling_it_stalled() {
+    let mut rows = [
+        json!({"state": "running", "task_id": "long", "stage_last_progress_at": "1970-01-01T00:01:30Z"}),
+        json!({"state": "queued", "created_at": "1970-01-01T00:00:01Z"}),
+        json!({"state": "queued", "waiting_on_gate": "room_resident", "blocked_by_phase": "design"}),
+        json!({"state": "queued", "blocked_by_phase": "meta"}),
+        json!({"state": "held", "created_at": "1970-01-01T00:00:00Z"}),
+    ];
+    let summary = queue_wait_summary(&mut rows, false, true, true, 120_000);
+    assert_eq!(summary["running_task_id"], "long");
+    assert_eq!(summary["waiting_for_worker"], 1);
+    assert_eq!(summary["oldest_queued_ms"], 119_000);
+    assert_eq!(summary["queued"], 3);
+    assert_eq!(rows[0]["stage_idle_ms"], 30_000);
+    assert_eq!(rows[1]["wait_reason"], "running_batch");
+    assert_eq!(rows[2]["wait_reason"], "room_resident");
+    assert_eq!(rows[3]["wait_reason"], "phase");
+    assert_eq!(rows[4]["wait_reason"], "held");
 }
 
 /// POST /api/v1/queue/pause — 暂停出队（ADR-011 §9）。
@@ -993,7 +1242,7 @@ pub(crate) fn records_timing(
     read: Duration,
     total: Duration,
     rows: usize,
-    reads: Option<&aios_database::fast_model::model_read_pool::ReadTally>,
+    reads: Option<&aios_database::model::read_pool::ReadTally>,
 ) -> RecordsTiming {
     let mut value = format!(
         "read;dur={:.1};desc=\"{rows} rows\", total;dur={:.1}",
@@ -1026,7 +1275,7 @@ pub async fn model_records(
     let parsed_roots = roots
         .iter()
         .map(|root| {
-            aios_database::fast_model::model_types::parse_refno(root)
+            aios_database::model::types::parse_refno(root)
                 .map_err(|error| ApiError::bad_request(format!("{error:#}")))
         })
         .collect::<Result<Vec<_>, _>>()?;

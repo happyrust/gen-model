@@ -1630,6 +1630,7 @@ pub(crate) fn matches_name_predicate(
 }
 
 /// 解析 `INSU` 属性里的隔热层厚度（mm）；空串、0、非数值（如 `NONE`）返回 `None`。
+#[cfg(test)]
 pub(crate) fn parse_insulation_mm(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1644,47 +1645,12 @@ pub(crate) fn parse_insulation_mm(raw: &str) -> Option<f32> {
 }
 
 /// 物项或 `BRAN` 的有效隔热层径向厚度（mm，#426）：
-pub(crate) fn resolve_effective_insulation_mm(
+pub(crate) fn resolved_layer(
     refno: RefU64,
     bran_hint: Option<RefU64>,
     attrs: &dyn ElementAttributes,
-) -> f32 {
-    if let Some(raw) = attrs.attr_string_of(refno, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
+) -> Option<f32> {
     let bran = bran_hint.or_else(|| attrs.branch_root_of(refno));
-    if let Some(b) = bran
-        && b != refno
-        && let Some(raw) = attrs.attr_string_of(b, "INSU")
-        && let Some(mm) = parse_insulation_mm(&raw)
-    {
-        return mm;
-    }
-
-    let parse_ref = |s: String| -> Option<RefU64> {
-        std::str::FromStr::from_str(s.trim())
-            .ok()
-            .filter(|r: &RefU64| *r != RefU64(0))
-    };
-    let ispe = attrs
-        .attr_string_of(refno, "ISPE")
-        .and_then(parse_ref)
-        .or_else(|| bran.and_then(|b| attrs.attr_string_of(b, "ISPE")).and_then(parse_ref));
-    let Some(ispe_ref) = ispe else {
-        return 0.0;
-    };
-
-    let temp_c = attrs
-        .attr_string_of(refno, "TEMP")
-        .and_then(|s| parse_attr_f64(&s))
-        .filter(|v| *v > -9999.0)
-        .or_else(|| {
-            bran.and_then(|b| attrs.attr_string_of(b, "TEMP"))
-                .and_then(|s| parse_attr_f64(&s))
-                .filter(|v| *v > -9999.0)
-        });
     let first_pos_bore = |r: RefU64, keys: &[&str]| -> Option<f64> {
         keys.iter().find_map(|k| {
             let raw = attrs.attr_string_of(r, k)?;
@@ -1698,7 +1664,12 @@ pub(crate) fn resolve_effective_insulation_mm(
     let bore_mm = first_pos_bore(refno, &["PBOR", "ABORE", "LBORE", "HBOR", "TBOR"])
         .or_else(|| bran.and_then(|b| first_pos_bore(b, &["HBOR", "TBOR", "PBOR"])));
 
-    attrs.resolve_ispe_mm(ispe_ref, temp_c, bore_mm).unwrap_or(0.0)
+    crate::insulation::resolve_layer(attrs, refno, bran.unwrap_or(refno), bore_mm).thickness_mm
+}
+
+// 无法核实厚度时只对已有裸几何作保守检出，完成度由 insulation_unknown 单独约束。
+pub(crate) fn resolve_effective_insulation_mm(refno: RefU64, bran: Option<RefU64>, attrs: &dyn ElementAttributes) -> f32 {
+    resolved_layer(refno, bran, attrs).unwrap_or_default()
 }
 
 /// 物项的有效隔热层厚度（mm）：先读 `INSU`，回退解析 `ISPE`（#426）。

@@ -47,16 +47,140 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: '20261209-r26' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.1.18' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.1.66' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.5.9' },
-  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.2.14' },
-  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.1.21' },
-  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.2.0' }
+  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.6.1' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.6.1' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.6.1' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.6.1' },
+  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.6.1' },
+  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.6.1' },
+  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.6.1' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-23-hh-061',
+    date: '2026-12-23',
+    headline: 'HH 双平台部署、授权提示和安全停机',
+    tag: 'HH 0.6.1',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控面板与代理',
+        version: '0.6.1',
+        items: ['区分工程缺口与写入授权失败。保留已有模型的查看入口。']
+      },
+      {
+        comp: 'backend',
+        compLabel: '模型后端',
+        version: '0.6.1',
+        items: ['随包更新增量回退和冷回读处理，增加对模型同步状态的检查。']
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口',
+        version: '0.6.1',
+        items: ['Ubuntu 启动前检查静态资源访问权限，停机可指定等待上限。']
+      },
+      {
+        comp: 'frontend',
+        compLabel: '三维网页',
+        version: '0.6.1',
+        items: ['取最新时保留几何复装，减少空设备触发的重复加载。']
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: 'Plant UI',
+        version: '0.6.1',
+        items: ['同步工作台历史回放和两种渲染后端的网页资源。']
+      },
+      {
+        comp: 'rs-server',
+        compLabel: 'HH 数据服务',
+        version: '0.6.1',
+        items: ['在解压后的成品中核对 HH 数据服务版本、提交和工程。']
+      }
+    ]
+  },
+  {
+    id: '2026-12-23-hh-060',
+    date: '2026-12-23',
+    headline: 'HH 完整部署包、模型历史和元数据预览',
+    tag: 'HH 0.6.0',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控面板与代理',
+        version: '0.6.0',
+        items: ['完整包随附监控面板、代理和升级工具。首次建站时为本地数据库生成随机密码。']
+      },
+      {
+        comp: 'backend',
+        compLabel: '模型后端',
+        version: '0.6.0',
+        items: ['支持分页查询模型历史树，按实际保存记录查看跨库变化。改进单库补算和增量同步的一致性检查。']
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口',
+        version: '0.6.0',
+        items: ['Windows 和 Ubuntu 启动脚本保留已配置站点。Ubuntu 初始化核对设计库的模型同步状态。']
+      },
+      {
+        comp: 'frontend',
+        compLabel: '三维网页',
+        version: '0.6.0',
+        items: ['浏览历史树时可以分批加载子树，回放时保留当前上下文。']
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: 'Plant UI',
+        version: '0.6.0',
+        items: ['支持节点全历史、指定时间段回放和三维版本对比。同步更新 WebGL2 和 WebGPU 两种网页资源。']
+      },
+      {
+        comp: 'rs-server',
+        compLabel: 'HH 数据服务',
+        version: '0.6.0',
+        items: ['同步 HH 布置密码本和孔洞提资接口说明，显示完整服务版本。外部推送按站点配置平台令牌。']
+      }
+    ]
+  },
+  {
+    id: '2026-12-18-deploy-dash-0.2.6',
+    date: '2026-12-18',
+    headline: '网页快速部署、外网访问和元数据验收',
+    tag: 'deploy-dash 0.2.6',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.2.6 (Web 0.3.16)',
+        items: [
+          '工程部署在本机，默认本机和外网可访问。必备数据就绪后自动进入监控部署面板。',
+          '在「使用向导」中查看房间数、选库生成模型，进入「元数据验收」比对元数据预览与 Plant UI 三维数据接口。',
+          '展开「访问不了？检查数据库和服务端口」查看各项端口和状态，可直接进入对应设置与日志。'
+        ]
+      }
+    ]
+  },
+  {
+    id: '2026-12-16-deploy-dash-0.2.5',
+    date: '2026-12-16',
+    headline: '数据管理支持跨库迁移业务数据（#567）',
+    tag: 'deploy-dash 0.2.5',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控部署面板与代理 (deploy-dash / deploy-agent / web-vue)',
+        version: '0.2.5 (Web 0.3.15)',
+        items: [
+          '在「数据管理 → 数据迁移」用库级只读账号连接源库，目标库沿用当前站点配置。比对两端的表结构和行数，自动排除 PE、属性、模型等 E3D 可重建数据和站点运行状态。',
+          '默认仅补齐缺失的记录，可逐表选择整条替换同 ID 记录。目标库独有的记录始终保留。',
+          '迁移前请备份目标库并暂停源库写入。在写模式下确认选表和策略，分批写入后可在「任务记录」查看结果。取消或失败时已提交的批次会保留。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-09-r26',
     date: '2026-12-09',
@@ -453,7 +577,7 @@ export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
         items: [
           '合入 ADR-110 必备数据启动入库状态展示与队列放行提示，修复日志脱敏误伤「密码本」字样的问题并支持日志一键复制。',
           '数据管理写模式审计补齐 PASS / PASEXT / LCKPSW 等 E3D 口令属性脱敏（#403），走查基线全面去除内网真实 IP（#404）。',
-          '面板配置页与代理支持读写 rs-server 的普华库与 MySQL 连接参数。'
+          '面板配置页与代理支持读写 rs-server 的布置平台库与 MySQL 连接参数。'
         ]
       },
       {

@@ -84,6 +84,21 @@ class LayerDirectionTests(unittest.TestCase):
         self.assertEqual(len(messages), 1, messages)
         self.assertIn("src/store_ops/probe.rs:5", messages[0])
 
+    def test_domain_layers_share_one_rank(self):
+        (self.src / "room").mkdir()
+        probe = self.src / "room/probe.rs"
+        probe.write_text("use crate::room::model;" + chr(10) + "use crate::spatial::query;" + chr(10), encoding="utf-8")
+        self.assertEqual(self.check(""), [])
+        probe.write_text("use crate::runtime_exec::Worker;" + chr(10), encoding="utf-8")
+        messages = self.check("")
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("src/room/probe.rs:1", messages[0])
+        self.assertIn("higher layer `runtime_exec`", messages[0])
+        probe.write_text("", encoding="utf-8")
+        messages = self.check("use crate::room::probe;" + chr(10))
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("higher layer `room`", messages[0])
+
 
 PS_GATE = ROOT / "scripts/check-production-no-legacy.ps1"
 RECORD_PATH = Path("crates/aios-e3d-record/src")
@@ -97,6 +112,14 @@ def configured_production_paths():
 
 
 class ProductionLegacyGateTests(unittest.TestCase):
+    def test_gate_decodes_on_windows_powershell_51(self):
+        # Without a BOM, PowerShell 5.1 uses the machine code page.
+        raw = PS_GATE.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw.decode("utf-8-sig")
+        else:
+            raw.decode("ascii")
+
     def test_all_five_migrated_sources_are_in_the_scan_scope(self):
         scope = configured_production_paths()
         for name in MIGRATED:

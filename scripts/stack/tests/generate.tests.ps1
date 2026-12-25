@@ -75,6 +75,75 @@ port = 51100
 function Read-Lines([string]$Path) { return @([System.IO.File]::ReadAllLines($Path, [System.Text.Encoding]::UTF8)) }
 function Get-Line($Lines, [string]$Key) { return @($Lines | Where-Object { $_ -match ('^' + [regex]::Escape($Key) + '\s*=') })[0] }
 
+Test '完整包空密码模板只为新本地库生成独立密码，两个服务复用且不输出' {
+    $script:GenSaid.Clear()
+    $previous = ''
+    foreach ($n in 1, 2) {
+        $fixture = New-GenRoot
+        $cfg = Get-StackConfig $fixture.Config
+        Write-TestFile $cfg.Backend.ConfigTemplate ($script:GenTemplate.Replace('fixture-not-a-real-secret"', '"'))
+        Initialize-BackendFiles $cfg
+        $secret = Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password'
+        Assert-True ($secret -match '^[a-f0-9]{64}$' -and $previous -ne $secret) '新站点密码随机'
+        Initialize-BackendFiles $cfg
+        Initialize-RsServerFiles $cfg
+        Assert-True ($secret -eq (Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password')) '配置重用'
+        Assert-True ($secret -eq (Get-TomlTopLevelText (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml') 'v_password')) '两服务一致'
+        Assert-True (-not (($script:GenSaid -join ' ') -match $secret)) '密码不写日志'
+        $previous = $secret
+    }
+}
+
+Test '已有库缺少原配置时禁止重置密码，外部库不生成密码' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    Write-TestFile $cfg.Backend.ConfigTemplate ($script:GenTemplate.Replace('fixture-not-a-real-secret"', '"'))
+    Write-TestFile (Join-Path $cfg.Database.DataDir 'CURRENT') 'existing'
+    [void](Assert-StackError { Initialize-BackendFiles $cfg } 2 '已有数据库')
+    $cfg.Database.Enabled = $false
+    Initialize-BackendFiles $cfg
+    Assert-True (!(Get-TomlTopLevelText $cfg.Backend.ConfigFile 'v_password')) '不改外部库凭据'
+}
+
+Test '平台令牌只交给实际启动的 rs-server' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    $cfg.RsServer.PlatUkey = New-StackSecret
+    Assert-True (!(Get-ServiceSpec $cfg 'rs_server').Env['RS_SERVER_PLAT_UKEY']) '预览不带令牌'
+    Assert-True ((Get-ServiceSpec $cfg 'rs_server' -WithSecrets).Env['RS_SERVER_PLAT_UKEY'] -eq $cfg.RsServer.PlatUkey) '启动参数传递'
+    Assert-True (!(Get-ServiceSpec $cfg 'frontend').Env['RS_SERVER_PLAT_UKEY']) '前端不带令牌'
+}
+
+
+Test '受信登录密钥只在目标服务实际启动时传递' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    Initialize-BackendFiles $cfg
+    $beforeTicket = $env:PLANT_SITE_TICKET_SECRET
+    $beforeProof = $env:PLANT_FORWARD_PROXY_SECRET
+    try {
+        $env:PLANT_SITE_TICKET_SECRET = New-StackSecret
+        $env:PLANT_FORWARD_PROXY_SECRET = New-StackSecret
+        foreach ($svc in 'backend','rs_server','frontend','database') {
+            $preview = Get-ServiceSpec $cfg $svc
+            $live = Get-ServiceSpec $cfg $svc -WithSecrets
+            foreach ($key in 'PLANT_SITE_TICKET_SECRET','PLANT_FORWARD_PROXY_SECRET') {
+                Assert-True (!$preview.Env[$key] -and !$preview.SetEnv[$key] -and !$live.SetEnv[$key]) "$svc 的展示数据不带 $key"
+                if ($svc -eq 'rs_server' -or ($svc -eq 'backend' -and $key -eq 'PLANT_SITE_TICKET_SECRET')) {
+                    Assert-True ($live.Env[$key] -eq [Environment]::GetEnvironmentVariable($key)) "$svc 启动时拿到 $key"
+                } else {
+                    Assert-True (!$live.Env[$key]) "$svc 不接收 $key"
+                }
+            }
+        }
+        $cfg.Frontend.Env['PLANT_FORWARD_PROXY_SECRET'] = New-StackSecret
+        [void](Assert-StackError { Get-ServiceSpec $cfg 'frontend' } 2 '不要写入部署配置')
+    } finally {
+        $env:PLANT_SITE_TICKET_SECRET = $beforeTicket
+        $env:PLANT_FORWARD_PROXY_SECRET = $beforeProof
+    }
+}
+
 Test '后端配置：只改入口管的键，账号口令两行和别的行一字不动' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot
@@ -115,7 +184,7 @@ Test '后端配置：只改入口管的键，账号口令两行和别的行一�
         foreach ($key in $managed) { if ($line -match ('^' + $key + '\s*=')) { $isManaged = $true } }
         if (-not $isManaged) { Assert-True (@($made) -ccontains $line) "模板里的这一行原样在：$line" }
     }
-    Assert-Equal ($template.Count + 7) $made.Count '多出来的行：开头一行说明、三个新键、一个空行、[rvm_check] 一节两行'
+    Assert-Equal ($template.Count + 8) $made.Count '多出来的行：开头一行说明、四个新键、一个空行、[rvm_check] 一节两行'
     Assert-True (Test-Path -LiteralPath (Join-Path $cfg.Backend.WorkDir 'resource\surreal\common.surql')) '函数脚本拷进了后端的工作目录'
 }
 
@@ -279,14 +348,15 @@ Test '数据库配置写入：stack.toml 的 host / user / password 会写进后
     Assert-NotMatch $out 'topsecret-pw' 'stack config 绝不打印数据库密码'
 }
 
-Test 'rs-server 接口配置写入：stack.toml 的普华与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
+Test 'rs-server 接口配置写入：stack.toml 的布置平台与 MySQL 字段写入 rs-server/DbOption.toml 且不打印密钥' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot ''
     $extra = @"
 [rs_server]
 plat_url = "http://plat.example.invalid:8080/"
 plat_ukey = "test-ukey-secret"
-puhua_database_ip = "10.0.0.10:3306"
+puhua_database_ip = "10.0.0.10"
+puhua_database_port = "3306"
 puhua_database_user = "phuser"
 puhua_database_password = "test-ph-pass-secret"
 mysql_ip = "10.0.0.11"
@@ -313,12 +383,93 @@ mysql_password = "test-my-pass-secret"
     [void](Invoke-ShowConfig $cfg)
     $out = $script:GenSaid -join "`n"
     Assert-Match $out 'plat\.example\.invalid:8080' 'stack config 显示 plat_url'
-    Assert-Match $out '10\.0\.0\.10:3306' 'stack config 显示 puhua_database_ip'
+    Assert-Match $out 'puhua_database_ip = "10\.0\.0\.10"' 'stack config 显示 puhua 地址'
+    Assert-Match $out 'puhua_database_port = "3306"' 'stack config 显示 puhua_database_port'
     Assert-Match $out 'phuser' 'stack config 显示 puhua_database_user'
     Assert-Match $out 'myuser' 'stack config 显示 mysql user'
     Assert-NotMatch $out 'test-ukey-secret' 'stack config 绝不打印 plat_ukey'
     Assert-NotMatch $out 'test-ph-pass-secret' 'stack config 绝不打印 puhua_database_password'
     Assert-NotMatch $out 'test-my-pass-secret' 'stack config 绝不打印 mysql_password'
+}
+
+Test 'rs-server 接口配置写入：旧 stack.toml 把端口写在地址里也不重复拼' {
+    $env0 = New-GenRoot ''
+    $extra = @"
+[rs_server]
+puhua_database_ip = "10.0.0.10:3306"
+puhua_database_user = "phuser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+    Assert-Equal '10.0.0.10:3306' $cfg.RsServer.PuhuaDatabaseIp '旧地址原样读出'
+    Assert-Equal '' $cfg.RsServer.PuhuaDatabasePort '旧地址不产生端口栏'
+    Assert-Equal 'puhua_database_ip = "10.0.0.10:3306"' (Get-Line $rs 'puhua_database_ip') '旧值不会拼成 host:port:port'
+}
+
+Test '真实出厂模板生成的两份配置：后端不把新键追加到兼容区末尾，rs-server 剥离仅后端分区并就近插入专属键' {
+    $env0 = New-GenRoot ''
+    $realTemplate = Join-Path (Split-Path (Split-Path $script:StackScript)) 'templates\DbOption.factory.toml'
+    Copy-Item -LiteralPath $realTemplate -Destination (Join-Path $env0.Root 'config\DbOption.factory.toml') -Force
+    $extra = @"
+[rs_server]
+plat_url = "http://10.27.11.179:80"
+plat_ukey = "test-ukey"
+puhua_database_ip = "10.27.14.57"
+puhua_database_port = "3306"
+puhua_database_user = "ModelUser"
+"@
+    $raw = [System.IO.File]::ReadAllText($env0.Config).Replace('[rs_server]', $extra.TrimEnd())
+    Write-TestFile $env0.Config $raw
+
+    $cfg = Get-StackConfig $env0.Config
+    Initialize-BackendFiles $cfg
+    Initialize-RsServerFiles $cfg
+
+    $be = Read-Lines $cfg.Backend.ConfigFile
+    $rs = Read-Lines (Join-Path $cfg.RsServer.WorkDir 'DbOption.toml')
+
+    $compatIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '兼容保留项' })
+    $storeIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^store_mode\s*=' })
+    $ingestIdx = [Array]::FindIndex($be, [Predicate[string]]{ param($l) $l -match '^node_generate_data_ingest\s*=' })
+    Assert-True ($compatIdx -gt 0 -and $storeIdx -lt $compatIdx -and $ingestIdx -lt $compatIdx) '后端配置：常用键都在兼容保留区之前'
+
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_design_reference_cascade\s*=' })) 'rs-server 剥离了仅后端的模型级联开关'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^model_overlay_max_roots\s*=' })) 'rs-server 剥离了仅后端的缓存上限'
+    Assert-True (-not (@($rs) | Where-Object { $_ -match '^room_enabled\s*=' })) 'rs-server 剥离了仅后端的房间开关'
+
+    $srvIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^server_release_ip\s*=' })
+    $urlIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^aios_database_url\s*=' })
+    $platIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_url\s*=' })
+    $ukeyIdx = [Array]::FindIndex($rs, [Predicate[string]]{ param($l) $l -match '^plat_ukey\s*=' })
+    Assert-Equal ($srvIdx + 1) $urlIdx 'aios_database_url 紧插在 server_release_ip 下一行'
+    Assert-Equal ($platIdx + 1) $ukeyIdx 'plat_ukey 紧插在 plat_url 下一行'
+}
+
+Test '后端仅绑定当前托管的数据库，保留显式进程及上限' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    function Read-StackState($Cfg) { return @{ database = @{ pid = 777 } } }
+    function Test-RecordedProcess($Cfg, $Name, $Record) { return @{ Ours = $true } }
+
+    $managed = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '777' $managed.Env['AIOS_SURREAL_PID'] '绑定本套数据库'
+    Assert-Equal '2048' $managed.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '采用本套数据库硬上限'
+
+    $cfg.Database.Enabled = $false
+    $external = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_PID')) '停用托管后忽略旧进程记录'
+    Assert-True (-not $external.Env.Contains('AIOS_SURREAL_HARD_LIMIT_MB')) '停用托管后不注入硬上限'
+
+    $cfg.Database.Enabled = $true
+    $cfg.Backend.Env['AIOS_SURREAL_PID'] = '888'
+    $cfg.Backend.Env['AIOS_SURREAL_HARD_LIMIT_MB'] = '1536'
+    $custom = Get-ServiceSpec $cfg 'backend' -WithSecrets
+    Assert-Equal '888' $custom.Env['AIOS_SURREAL_PID'] '保留显式进程'
+    Assert-Equal '1536' $custom.Env['AIOS_SURREAL_HARD_LIMIT_MB'] '保留显式硬上限'
 }
 
 Test '每个服务的环境变量由入口给定：不带调用方的，口令不在里面' {
@@ -337,9 +488,22 @@ Test '每个服务的环境变量由入口给定：不带调用方的，口令�
         $backend = Get-ServiceSpec $cfg 'backend'
         Assert-Equal $cfg.Backend.ConfigFile $backend.Env['DB_OPTION_FILE'] '后端的配置文件位置'
         Assert-Equal '0' $backend.Env['AIOS_OPEN_BROWSER'] '后端不自动开浏览器'
+        Assert-Equal '16777216' $backend.Env['RUST_MIN_STACK'] '后端全局栈兜底降至 16 MiB（几何/Tokio/Rayon 已在源码设 64 MiB）'
         $database = Get-ServiceSpec $cfg 'database'
         Assert-Equal 'start --no-banner --bind 127.0.0.1:51009 rocksdb:surreal' ($database.Args -join ' ') '数据库的启动参数'
         Assert-Equal @('SURREAL_USER', 'SURREAL_PASS') @($database.SecretNames) '数据库的账号口令是起的时候才读的两项'
+        Assert-Equal '1073741824' $database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '数据库缺省设 1 GiB RocksDB Block Cache'
+        Assert-Equal 2048 $database.MemoryLimitMb '数据库缺省内存硬上限 2048 MB'
+        Assert-Equal '67108864' $database.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '数据库缺省设 64 MiB Write Buffer'
+        Assert-Equal '4' $database.Env['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] '数据库缺省限制 Write Buffer 个数为 4'
+        Assert-Equal '256' $database.Env['SURREAL_ROCKSDB_MAX_OPEN_FILES'] '数据库缺省限制最大打开文件数为 256'
+        Assert-Equal 'true' $database.Env['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] '数据库缺省开启后台 flush'
+
+        $cfgOverrideText = (Get-Content -LiteralPath $env0.Config -Raw) + "`r`n[database.env]`r`nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = `"536870912`"`r`n"
+        Set-Content -LiteralPath $env0.Config -Value $cfgOverrideText -Encoding UTF8
+        $cfgOverride = Get-StackConfig $env0.Config
+        $dbOverride = Get-ServiceSpec $cfgOverride 'database'
+        Assert-Equal '536870912' $dbOverride.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '[database.env] 可覆写 RocksDB Block Cache 上限'
     } finally {
         [Environment]::SetEnvironmentVariable('STACK_TEST_LEAK', $old)
     }
@@ -512,7 +676,7 @@ Test '冒烟第 0 层有一项「rs-server 的网页包认 assets_url」：认�
     $base = 'http://127.0.0.1:51098'
     $plain = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098"}'
     $pointed = '{"model_api_url":"http://127.0.0.1:51022","data_api_url":"http://127.0.0.1:51098","assets_url":"http://127.0.0.1:51022/assets"}'
-    $database = '{"stored":1,"expected":1,"upgradeRequired":false,"databases":[]}'
+    $database = '{"stored":1,"expected":1,"compatible":true,"databases":[]}'
     $script:GenHttp["$base/api/metadata/database"] = @{ Ok = $true; Status = 200; Body = $database; Bytes = $database.Length; Error = '' }
     $script:GenHttp["$base/metadata"] = @{ Ok = $true; Status = 200; Body = '<html></html>'; Bytes = 13; Error = '' }
     $script:GenHttp["$base/pkg/rs-plant.js"] = @{ Ok = $true; Status = 200; Body = '// js'; Bytes = 5; Error = '' }
@@ -647,4 +811,133 @@ Test '地址清单：rs-server 有网页包且起了，plant-ui 网页版指它�
     $said = $script:GenSaid -join "`n"
     Assert-Match $said 'plant-ui 网页版  http://127\.0\.0\.1:51022/ ' 'rs-server 这次没起：plant-ui 还指后端'
     Assert-Match $said 'rs-server        http://127\.0\.0\.1:51098/metadata' 'rs-server 一行照旧'
+}
+
+Test '数据库上限同步缩小 RocksDB 缓存，保留显式覆盖和无限额档' {
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    foreach ($limit in 1024, 1536, 2048, 4096, 0) {
+        $cfg.Database.MemoryLimitMb = $limit
+        $spec = Get-ServiceSpec $cfg 'database'
+        $mb = if ($limit -eq 0) { 2048 } else { [Math]::Min(2048, $limit) }
+        Assert-Equal $limit $spec.MemoryLimitMb '进程上限与配置相同'
+        Assert-Equal ([string]($mb * 512KB)) $spec.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '块缓存随上限缩小'
+        Assert-Equal ([string]($mb * 32KB)) $spec.Env['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] '每个写缓冲为预算的 1/32'
+    }
+    $cfg.Database.MemoryLimitMb = 1024
+    $cfg.Database.Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = '134217728'
+    $cfg.Backend.Env['AIOS_MEMORY_BUDGET_MB'] = '3072'
+    $cfg.Backend.Env['AIOS_MEMORY_ENFORCE'] = '1'
+    $cfg.Backend.Env['AIOS_MODEL_READ_CONNECTIONS'] = '0'
+    Assert-Equal '134217728' (Get-ServiceSpec $cfg 'database').Env['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] '显式缓存优先'
+    $be = Get-ServiceSpec $cfg 'backend'
+    Assert-Equal '3072' $be.Env['AIOS_MEMORY_BUDGET_MB'] '后端预算'
+    Assert-Equal '1' $be.Env['AIOS_MEMORY_ENFORCE'] '自动降载'
+    Assert-Equal '0' $be.Env['AIOS_MODEL_READ_CONNECTIONS'] '保留 0'
+}
+
+Test '手动放行只影响这一次最低内存预检，不会放行磁盘不足' {
+    function Get-CommitFreeGb { return 1 }
+    $env0 = New-GenRoot
+    $cfg = Get-StackConfig $env0.Config
+    $cfg.Guard.MinCommitFreeGb = 6
+    $cfg.Guard.MinDiskFreeGb = 1000000
+    $before = Invoke-Preflight $cfg @{}
+    $confirmed = Invoke-Preflight $cfg @{} -AllowLowMemory
+    $again = Invoke-Preflight $cfg @{}
+    Assert-True ($before.Problems.What -contains '内存余量不够开工') '普通预检拦截'
+    Assert-True ($confirmed.Problems.What -notcontains '内存余量不够开工') '仅本次放行'
+    Assert-True ($confirmed.Problems.What -contains '磁盘余量不够') '磁盘不足继续拦截'
+    Assert-True ($again.Problems.What -contains '内存余量不够开工') '下次检查恢复原行为'
+    Assert-Equal 6 $cfg.Guard.MinCommitFreeGb '原配置没有修改'
+}
+
+# 直连后端的初始化与代理的任务回执分开验。这里的响应仅在当前测试作用域内生效。
+function Invoke-HHInitCase([string]$Mode, [int[]]$Scope) {
+    $script:GenSaid.Clear()
+    $script:HHWrites = @()
+    $script:HHSleeps = 0
+    $script:HHReads = 0
+    $cfg = @{ Name = 'Sample'; Guard = @{ ProtectPorts = @() }; Backend = @{ Port = 51022 }
+        Project = @{ Name = 'Sample' }; Timeouts = @{ InitSec = 20 }; RsServer = @{ Enabled = $false } }
+    function Read-StackState($Cfg) { return @{ backend = @{ pid = 1; log = 'fake.log' } } }
+    function Invoke-Adopt { }
+    function Test-IsManagedDatabase { return $true }
+    function Get-ServiceState { return @{ State = 'ok' } }
+    function Get-ServiceNames { return ,@('database', 'backend') }
+    function Test-ServiceHealth { return @{ Ok = $true; Json = @{ status = 'ok' } } }
+    function Wait-RoomInitReady { return @{ Status = 'ready'; ExplicitBlocked = $false; QueuePaused = $false } }
+    function Test-BackendIdle { return $Mode -ne 'mixed' }
+    function Confirm-RoomAlignment { if ($Mode -eq 'mixed') { throw '授权失败后无需再等房间归属' } }
+    function Test-RecordedProcess { return @{ Ours = $true } }
+    function Test-Guards { return '' }
+    function Start-Sleep { if (++$script:HHSleeps -gt 6) { throw '不应继续等待' } }
+    function Get-DbnumRows {
+        $script:HHReads++
+        $synced = $Mode -eq 'late' -and $script:HHReads -ge 3
+        $ready = $Mode -ne 'mixed' -or $script:HHReads -gt 1
+        return @(
+            @{ dbnum = 7997; db_type = 'DESI'; initialized = $ready; model_verdict = 'in_sync'; pieces = 45118 }
+            @{ dbnum = 8000; db_type = 'DESI'; initialized = $Mode -ne 'unauthorized'
+                model_verdict = $(if ($synced) { 'in_sync' } elseif ($Mode -eq 'missing') { $null } else { 'not_judged' })
+                pieces = 17 }
+        )
+    }
+    function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+        if ($Method -eq 'POST') {
+            $script:HHWrites += @((ConvertFrom-JsonSafe $BodyJson).dbnums)
+            if ($Mode -eq 'mixed') {
+                return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":7997,"task_id":"ok"},{"dbnum":8000,"task_id":"test-init"}]}' }
+            }
+            if ($Mode -eq 'noid401') { return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":8000}]}' } }
+            if ($Mode -eq 'unauthorized') {
+                return @{ Ok = $false; Status = 401; Body = '{"code":"site_access.login","message":"private-sentinel"}'; Error = 'HTTP 401' }
+            }
+            return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":8000,"task_id":"test-init"}]}' }
+        }
+        if ($Mode -eq 'noid401' -and $Url -match '/tasks\?') { return @{ Ok = $false; Status = 401; Body = 'private-sentinel' } }
+        if ($Url -match '/tasks/ok$') { return @{ Ok = $true; Status = 200; Body = '{"state":"succeeded"}' } }
+        if ($Url -match '/tasks/test-init$') {
+            if ($Mode -in @('denied','mixed')) { return @{ Ok = $true; Status = 200; Body = '{"state":"failed","result":{"batch":{"message":"site_access.login private-sentinel"}}}' } }
+            if ($Mode -eq 'read401') { return @{ Ok = $false; Status = 401; Body = 'private-sentinel' } }
+            return @{ Ok = $true; Status = 200; Body = '{"state":"succeeded"}' }
+        }
+        if ($Url -match '/queue$') { return @{ Ok = $true; Status = 200; Body = '{"rows":[]}' } }
+        throw "意外请求 $Method"
+    }
+    return Invoke-InitCommand $cfg $Scope
+}
+
+Test 'HH 写入授权被拒后保留 7997，仅提示 8000，一次提交后立即退出且无敏感报文' {
+    foreach ($mode in 'unauthorized', 'denied', 'read401', 'noid401') {
+        $rc = Invoke-HHInitCase $mode @(7997, 8000)
+        Assert-Equal 7 $rc '混合结果返回 7'
+        Assert-Equal @(7997) @($script:InitSucceeded) '确认 7997'
+        Assert-Equal @(8000) @($script:HHWrites) '只发一次 8000'
+        Assert-Equal 0 $script:HHSleeps '没有轮询等待'
+        $report = $script:GenSaid -join [Environment]::NewLine
+        Assert-Match $report '普华重新登录.*配对后手动重试未完成库 8000' '授权恢复路径'
+        Assert-NotMatch $report 'private-sentinel|stack init 7997|配对后手动重试未完成库 7997' '不输出原始报文或要求重做 7997'
+        Assert-NotMatch ($script:InitIssues | ConvertTo-Json) 'private-sentinel' '错误清单不保留敏感报文'
+    }
+    $rc = Invoke-HHInitCase 'mixed' @(7997, 8000)
+    Assert-Equal 7 $rc '同批新完成的库保留成功，不等后台空闲'
+    Assert-Equal @(7997) @($script:InitSucceeded) '新完成 7997'
+    Assert-Equal 0 $script:HHSleeps '本次目标均有结论，立即结束'
+    $rc = Invoke-HHInitCase 'unauthorized' @(8000)
+    Assert-Equal 4 $rc '单库授权失败返回 4'
+}
+
+Test 'HH 写入授权后核对设计库同步水位，存在构件或任务完成均不能单独判成功' {
+    foreach ($mode in 'unknown', 'missing') {
+        $rc = Invoke-HHInitCase $mode @(8000)
+        Assert-Equal 4 $rc '没有同步结论'
+        Assert-Equal 0 @($script:InitSucceeded).Count '没有已同步库'
+        Assert-Equal @(8000) @($script:HHWrites) '只写一次'
+        Assert-Match ($script:GenSaid -join [Environment]::NewLine) '模型同步未确认' '未判定原因'
+    }
+    $rc = Invoke-HHInitCase 'late' @(7997, 8000)
+    Assert-Equal 0 $rc '任务完成后清单追平'
+    Assert-Equal @(7997, 8000) @($script:InitSucceeded) '两库分别确认'
+    Assert-Equal @(8000) @($script:HHWrites) '只读复查不重新写入'
 }

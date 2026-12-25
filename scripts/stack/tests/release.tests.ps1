@@ -513,6 +513,7 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     $rp = Invoke-Release $fakePlain
     Assert-Equal 0 $rp.Code "纯服务包退出码（$($rp.Text)）"
     $plainFiles = Get-StageFiles $rp.Stage
+    Assert-True ((Get-Content -LiteralPath (Join-Path $rp.Stage 'stack.default.toml') -Raw) -match '(?m)^loopback_only\s*=\s*false\b') '无面板的服务包保持原访问范围'
     Assert-True ($plainFiles -notcontains 'deploy-dash.exe') '未配置时不打 deploy-dash.exe'
     Assert-True ($plainFiles -notcontains 'deploy-dash-agent.exe') '未配置时不打 deploy-dash-agent.exe'
     Assert-True ($plainFiles -notcontains 'vcruntime140.dll') '未配置时根目录不带 VC++ DLL'
@@ -538,6 +539,15 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     $dashPs1 = Get-Content -LiteralPath (Join-Path $r.Stage 'stack-dashboard.ps1') -Raw
     Assert-True ($dashPs1 -match '\$bindHost\s*=\s*''0\.0\.0\.0''') 'stack-dashboard.ps1 默认监听 0.0.0.0'
     Assert-True ($dashPs1 -match "return\s+'rebind'") 'stack-dashboard.ps1 对仅绑定回环的旧代理自动重绑到 0.0.0.0'
+    foreach ($launcher in '开始.cmd', 'start.cmd', 'start-dashboard.cmd') {
+        Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage $launcher) -Raw) -notmatch '-LocalDefault\b') "$launcher 允许本机与外部访问"
+    }
+    Assert-True ($dashPs1.Contains('[System.Net.IPAddress]::Loopback.IPAddressToString')) '保留显式回环选项'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $r.Stage 'stack.default.toml') -Raw) -match '(?m)^loopback_only\s*=\s*false\b') '带面板的服务模板默认允许本机与外部访问'
+    $readme = Get-Content -LiteralPath (Join-Path $r.Stage 'README.txt') -Raw
+    Assert-True ($readme.Contains('开始本机部署') -and $readme.Contains('监控部署面板') -and $readme.Contains('Plant UI')) '网页包说明覆盖完整路径'
+    Assert-True ($readme.Contains('本机和外网') -and $readme.Contains('元数据验收') -and $readme.Contains('三维数据接口')) '包含外网和元数据验收说明'
+    Assert-NotMatch $readme '\{\{[A-Z_]+\}\}' '面板说明没有未填占位符'
     $m = $r.Manifest
     Assert-True ($null -ne $m.agent) '清单包含 agent 对象'
     Assert-Equal 'headless' $m.agent.kind 'agent.kind 为 headless'
@@ -550,4 +560,24 @@ Test '部署工具打包：未配置保持服务包旧布局；配置 deploy_das
     $compDash = @($m.components | Where-Object { $_.id -eq 'deploy-dash' })[0]
     Assert-True ($null -ne $compAgent -and $compAgent.sha256 -eq $agentHash) 'components 自动补入 deploy-agent 指纹'
     Assert-True ($null -ne $compDash -and $compDash.sha256 -eq $dashHash) 'components 自动补入 deploy-dash 指纹'
+}
+
+Test '后端调试符号：同目录有 aios_database.pdb 时默认打进 bin\ 并进清单；include_backend_pdb=false 时不带' {
+    $fake = New-FakeRelease
+    $pdbSrc = Join-Path $fake.Src 'aios_database.pdb'
+    Write-TestFile $pdbSrc 'fake pdb payload for aios-database'
+    $r = Invoke-Release $fake
+    Assert-Equal 0 $r.Code "带 PDB 退出码（$($r.Text)）"
+    $files = Get-StageFiles $r.Stage
+    Assert-True ($files -contains 'bin/aios_database.pdb') '默认将同目录 aios_database.pdb 打进 bin/aios_database.pdb'
+    $listed = @($r.Manifest.files | ForEach-Object { $_.path })
+    Assert-True ($listed -contains 'bin/aios_database.pdb') 'release.json 清单包含 bin/aios_database.pdb'
+
+    $fakeOff = New-FakeRelease
+    Write-TestFile (Join-Path $fakeOff.Src 'aios_database.pdb') 'fake pdb payload for aios-database'
+    $fakeOff.Spec['include_backend_pdb'] = $false
+    $rOff = Invoke-Release $fakeOff
+    Assert-Equal 0 $rOff.Code "关闭 PDB 退出码（$($rOff.Text)）"
+    $filesOff = Get-StageFiles $rOff.Stage
+    Assert-True ($filesOff -notcontains 'bin/aios_database.pdb') 'include_backend_pdb=false 时不打 bin/aios_database.pdb'
 }

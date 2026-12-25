@@ -22,7 +22,7 @@ use surrealdb::sql::Thing;
 use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::runtime_exec::increment_host::{
-    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost,
+    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, RoundSource,
     ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased, PhaseBlocker,
     ShadowedCandidate, TracePoint,
 };
@@ -31,7 +31,8 @@ use crate::store_ops::dbnum_state::{
     self, DbnumState, FileAnomaly, FileObservation, check_file_against_state, escape_surql_str,
 };
 use crate::e3d_direct::ele_ops::{EleOperationData, EleOperationDetail};
-use crate::e3d_direct::primitives::pe_thing_to_refno;
+use crate::e3d_direct::primitives::{pe_thing_to_refno, remote_io};
+use crate::runtime_exec::candidate_probe::probe_in_batches;
 use crate::runtime_exec::increment_manager::{
     INGEST_MAX_DEPTH, ScanGate, duplicate_dbnums, in_scope_with, is_candidate_db_file,
 };
@@ -51,6 +52,7 @@ use crate::store_ops::sesno_range::{COLD_START_DB_TYPES, SesnoRangeResolver};
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
 
+mod current_files;
 mod rollup;
 mod types;
 pub use rollup::{DeliveryUnitSummary, IncomingKind, NetChange, NetChangeDetail, NetOp, OwnerNode, OwnershipSnapshot, ResolvedUnit, ReverseIndexRebuildReport, ReverseRefEdges, SiteSummary, ZoneSummary, assemble_ref_reversal, build_owner_overlay, build_reverse_index_statements, build_site_rollup, build_unit_rollup, build_zone_rollup, collect_reverse_index_rows, extract_reverse_ref_edges, fold_net_op, merge_net_change_details, merge_net_change_details_with, merge_net_changes, propagate_deletes_to_descendants, rebuild_reverse_index, reference_cascade_targets, repair_reverse_index_for, resolve_change_unit, resolve_delivery_unit, under_xgeometry, xgeometry_gates};
@@ -88,7 +90,19 @@ pub(crate) fn release_model_retry(
     increment: &IncrementHost,
     dbnum: u32,
 ) -> Option<ModelRetryReleased> {
+    // 已追平的数据不构成对失败数据窗口的重试。派发、失败阻断和收尾均经过同一把闸。
+    let _activation = increment.epoch_activation_guard();
+    if increment.is_batch_running(dbnum)
+        || increment.peek_batch_failure(dbnum, 0).is_some_and(|entry| {
+            entry.cause == crate::runtime_exec::increment_host::ParkCause::DataBatch
+        })
+    {
+        return None;
+    }
     let failure = increment.release_batch_failure(dbnum);
+    if failure.is_some_and(|entry| entry.cause.is_some()) {
+        increment.lift_model_retry_blockers(dbnum);
+    }
     let backoff_cleared_roots = crate::model_domain::model_root_ledger::clear_backoff(dbnum);
     if failure.is_none() && backoff_cleared_roots == 0 {
         return None;
@@ -205,6 +219,28 @@ impl EnqueueSource<'_> {
         }
     }
 
+    /// 有数据支撑的正水位已经追平。人工执行仍可解除模型侧的失败退避。
+    fn record_current(
+        &mut self,
+        increment: &IncrementHost,
+        receipt: &mut ManualEnqueueReceipt,
+        dbnum: u32,
+        applied: i32,
+    ) {
+        receipt.up_to_date += 1;
+        if self.is_manual() {
+            receipt
+                .model_retry_released
+                .extend(release_model_retry(increment, dbnum));
+        } else {
+            self.skip(
+                dbnum,
+                IngestReason::UpToDateRowsMissing,
+                format!("数据版本 {applied}"),
+            );
+        }
+    }
+
     /// 只对目标库算数（已是最新、配置为仅记录并跳过）。
     pub(crate) fn skip(&mut self, dbnum: u32, reason: IngestReason, detail: impl Into<String>) {
         if let Self::Node(ledger) = self {
@@ -293,19 +329,74 @@ pub(crate) fn reported_file_facts(
     }
 }
 
+/// 普通增量的 0 仍按数据基线开窗。显式整库请求由任务在数据追平后单独规划。
+pub(crate) fn window_model_floor(
+    recovery: Option<i32>,
+    requested: Option<i32>,
+    chain: Option<&[u32]>,
+) -> Option<i32> {
+    // 请求中的旧会话可能已被合并。这时按原基线应用数据，执行体在末段补整库模型。
+    let retained = requested.filter(|floor| {
+        *floor > 0 && chain.is_some_and(|sessions| sessions.contains(&(*floor as u32)))
+    });
+    match (recovery, retained) {
+        (Some(left), Some(right)) if left > 0 => Some(left.min(right)),
+        (_, Some(right)) => Some(right),
+        (left, None) => left,
+    }
+}
+
+/// 在开工标记之前固定清库依据。执行体不得按路径再取另一份会话链。
+pub(crate) struct DbnumPreflight {
+    obs: FileObservation,
+    verdict: dbnum_state::ScanVerdict,
+    recovery_floor: Option<i32>,
+    chain_sesnos: Vec<u32>,
+    wipe_reason: Option<String>,
+}
+
+impl DbnumPreflight {
+    /// A reconciliation scan taken while initialization was rebuilding the
+    /// watermark can arrive after that initialization has committed. Only a
+    /// verified data and model baseline can satisfy such a late scan.
+    pub(crate) async fn already_covered_on(&self, env: TaskEnv<'_>) -> anyhow::Result<bool> {
+        let applied = self.verdict.applied_sesno();
+        if self.wipe_reason.is_some()
+            || self.recovery_floor.is_some()
+            || applied <= 0
+            || applied != self.obs.file_latest_sesno
+            || self.verdict.prior.as_ref().is_none_or(|row| row.model_sesno != applied)
+        {
+            return Ok(false);
+        }
+        let has_data = dbnum_has_any_pe_row_on(env.db, self.obs.dbnum).await?;
+        Ok(!needs_initial_load(
+            applied,
+            self.obs.file_latest_sesno,
+            has_data,
+            self.verdict.confirmed_empty_baseline_sesno(),
+        ))
+    }
+}
+
 /// 单库冻结批次执行输入请求。
 pub(crate) struct DbnumExecRequest<'a> {
     pub(crate) env: TaskEnv<'a>,
     pub(crate) project: &'a str,
     pub(crate) cand: &'a FileCandidate,
+    pub(crate) model_start_sesno: Option<i32>,
     pub(crate) previous_observed_sesno: i32,
     pub(crate) session_budget: Option<usize>,
-    pub(crate) reinit_requested: bool,
+    pub(crate) preflight: DbnumPreflight,
     pub(crate) progress: &'a Option<ManualUpdateProgress>,
 }
 
 /// 单库冻结批次执行结果汇总。
 pub(crate) struct DbnumExecOutcome {
+    pub(crate) advanced_from: Option<i32>,
+    /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
+    pub(crate) already_applied: bool,
+    pub(crate) handoff_persist_failed: bool,
     pub(crate) batch: Option<DataBatchResult>,
     pub(crate) unit_tasks: Vec<UnitTask>,
     pub(crate) warnings: Vec<String>,
@@ -519,25 +610,6 @@ impl<'a> ManualUpdateService<'a> {
             watcher: self.watcher,
             increment: self.increment,
         }
-    }
-
-    pub async fn start_storage_upgrade(
-        &self,
-        project: &str,
-        mdb: Option<&str>,
-        requested: &[u32],
-        full_scope: bool,
-    ) -> anyhow::Result<(
-        crate::runtime_exec::storage_upgrade::StorageUpgradeProgress,
-        ManualEnqueueReceipt,
-    )> {
-        crate::runtime_exec::storage_upgrade::start_with_enqueue(
-            self.increment.as_ref(),
-            requested,
-            full_scope,
-            |options| self.enqueue_manual_update_with(project, mdb, Some(requested), options),
-        )
-        .await
     }
 
     /// Idempotently establish the current-file baseline for one project dbnum.
@@ -823,8 +895,12 @@ impl<'a> ManualUpdateService<'a> {
         let (mut count, root_count) = baseline_counts_on(env.db, dbnum).await?;
         if baseline_has_uncommitted_rows(count, applied_sesno) {
             // 半截基线只有一种清法（ADR-071 S5，d-300）：没有「预备中的初始化 run」可认领它。
-            let wiped =
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await?;
+            let frozen = crate::versioned_db::baseline_ingest::frozen_source_for(
+                file_path, dbnum, db_type, Some(u32::try_from(file_latest_sesno)?),
+            )?;
+            let wiped = crate::runtime_exec::fast_delete::wipe_frozen_dbnum_for_reinit_on(
+                env.db, dbnum, &frozen,
+            ).await?;
             println!(
                 "dbnum={dbnum} 清理未提交基线残留 PE={}，从水位 0 重新解析",
                 wiped.pe_rows
@@ -1152,6 +1228,8 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                rebuild_request: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1186,6 +1264,8 @@ impl<'a> ManualUpdateService<'a> {
                 model: None,
                 write_state: None,
                 room_alignment: None,
+                rebuild_request: None,
+                room_pending_reason: None,
             });
         }
 
@@ -1248,6 +1328,10 @@ impl<'a> ManualUpdateService<'a> {
 
         // durable 侧房间就绪承诺逐行贴上（ADR-073 D14）：库上那一格、此刻常驻这一代、以及
         // 「`e3d.room.lookup` 的第 2 层此刻成不成立」。最后那一句走 `query_service` 那一处判据，
+        let requests = super::model_rebuild::views().await.unwrap_or_else(|error| {
+            report.warnings.push(format!("读取模型重建请求失败: {error:#}"));
+            Default::default()
+        });
         let resident_room_generation = crate::query_service::resident_room_generation();
         for row in &mut report.dbnums {
             if !row.db_type.eq_ignore_ascii_case("DESI") {
@@ -1257,8 +1341,11 @@ impl<'a> ManualUpdateService<'a> {
                 .get(&row.dbnum)
                 .cloned()
                 .unwrap_or_default();
+            row.rebuild_request = requests.get(&row.dbnum).cloned();
+            row.room_pending_reason = crate::room::pending::reason(row.dbnum);
             row.room_alignment = Some(RoomAlignmentColumns {
-                current: crate::query_service::library_room_alignment_is_current(
+                current: !crate::room::pending::pending(row.dbnum)
+                    && crate::query_service::library_room_alignment_is_current(
                     generation.as_deref(),
                 ),
                 generation,
@@ -1332,7 +1419,7 @@ impl<'a> ManualUpdateService<'a> {
             return HashMap::new();
         }
         let pins = match tokio::task::spawn_blocking(
-            crate::fast_model::source_inputs::current_mdb_sources,
+            crate::model::source_inputs::current_mdb_sources,
         )
         .await
         {
@@ -1352,12 +1439,12 @@ impl<'a> ManualUpdateService<'a> {
         };
         let handles = pins
             .into_iter()
-            .filter(|pin| crate::fast_model::model_source::is_element_db(&pin.db_type))
+            .filter(|pin| crate::model::source::is_element_db(&pin.db_type))
             .filter_map(|pin| u32::try_from(pin.dbnum).ok().map(|dbnum| (dbnum, pin)))
             .map(|(dbnum, pin)| {
                 crate::runtime_exec::increment_manager::remote_io(move || {
                     let version =
-                        crate::fast_model::model_source::latest_source_version_of_file(
+                        crate::model::source::latest_source_version_of_file(
                             dbnum,
                             &pin.db_type,
                             &pin.file,
@@ -1599,7 +1686,7 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         // 目录枚举挪到 blocking 池（跳过目录与非候选库文件名后再并发读头）。
-        let (walk_warnings, candidate_entries) = match tokio::task::spawn_blocking(move || {
+        let (walk_warnings, candidate_entries) = match crate::e3d_direct::primitives::try_remote_io(move || {
             let mut walk_warnings = Vec::new();
             let mut entries = Vec::new();
             for enum_dir in crate::runtime_exec::candidate_probe::enumerate_candidate_dirs_with(
@@ -1632,24 +1719,11 @@ impl<'a> ManualUpdateService<'a> {
         warnings.extend(walk_warnings);
 
         // 第一趟并发（remote_io）：metadata + 60 字节基础头；仅对范围内或 CATA 文件再读最新会话号。
-        let header_handles = candidate_entries
-            .into_iter()
-            .map(|(path, file_name)| {
-                crate::runtime_exec::increment_manager::remote_io(move || {
-                    let probe = read_candidate_header_cached(&path);
-                    (
-                        path,
-                        file_name,
-                        probe.file_size,
-                        probe.stamp,
-                        probe.file_modified_at,
-                        probe.info,
-                        probe.warning,
-                    )
-                })
-            })
-            .collect::<Vec<_>>();
-        let header_results = futures::future::join_all(header_handles).await;
+        let header_results = probe_in_batches(candidate_entries, |(path, file_name)| {
+            let probe = read_candidate_header_cached(&path);
+            (path, file_name, probe)
+        })
+        .await;
 
         struct ScannedHeaderEntry {
             path: PathBuf,
@@ -1663,12 +1737,12 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         let mut need_sesno = Vec::new();
-        for (path, file_name, file_size, stamp, file_modified_at, info, warn) in header_results {
-            if let Some(w) = warn {
+        for (path, file_name, probe) in header_results {
+            if let Some(w) = probe.warning {
                 warnings.push(w);
                 continue;
             }
-            let Some(DbBasicInfo { db_type, db_no, .. }) = info else {
+            let Some(DbBasicInfo { db_type, db_no, .. }) = probe.info else {
                 continue;
             };
             let in_scope = self.in_scope(scope, project, &db_type, db_no);
@@ -1678,9 +1752,9 @@ impl<'a> ManualUpdateService<'a> {
             need_sesno.push(ScannedHeaderEntry {
                 path,
                 file_name,
-                file_size,
-                stamp,
-                file_modified_at,
+                file_size: probe.file_size,
+                stamp: probe.stamp,
+                file_modified_at: probe.file_modified_at,
                 db_type,
                 db_no,
                 in_scope,
@@ -1688,17 +1762,11 @@ impl<'a> ManualUpdateService<'a> {
         }
 
         // 第二趟并发（remote_io）：只为入围库与范围外 CATA 读最新会话号。
-        let sesno_handles = need_sesno
-            .into_iter()
-            .map(|entry| {
-                crate::runtime_exec::increment_manager::remote_io(move || {
-                    let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp)
-                        .map(|(sesno, _)| sesno);
-                    (entry, sesno)
-                })
-            })
-            .collect::<Vec<_>>();
-        let sesno_results = futures::future::join_all(sesno_handles).await;
+        let sesno_results = probe_in_batches(need_sesno, |entry| {
+            let sesno = read_candidate_sesno_cached(&entry.path, entry.stamp).map(|(n, _)| n);
+            (entry, sesno)
+        })
+        .await;
 
         for (entry, sesno_res) in sesno_results {
             if !entry.in_scope {
@@ -1941,8 +2009,9 @@ impl<'a> ManualUpdateService<'a> {
                         let base_sesno = pending_range.start().saturating_sub(1) as u32;
                         // MERGE CHANGES（INC-T04）：左端可能是被并掉、链上不再留存的会话。这样的库
                         // 执行时会判整库重建（`merged_watermark_wipe_reason`，审核 N1），不走增量窗口。
-                        let chain =
-                            aios_e3d_record::db_file_header::session_chain(&cand.path);
+                        let chain = aios_e3d_record::frozen_source::FrozenSource::capture_at(
+                            &cand.path, cand.file_latest_sesno as u32,
+                        ).and_then(|source| source.verified_session_chain());
                         match &chain {
                             Ok(chain) => {
                                 let sesnos: Vec<u32> =
@@ -1974,7 +2043,7 @@ impl<'a> ManualUpdateService<'a> {
                             })
                             .unwrap_or(base_sesno);
                         let target_sesno = *pending_range.end() as u32;
-                        let model_plan = crate::fast_model::window_root_plan::
+                        let model_plan = crate::model::window_root_plan::
                             build_effective_model_update_plan(
                                 cand.db_num,
                                 &cand.db_type,
@@ -2134,7 +2203,8 @@ impl<'a> ManualUpdateService<'a> {
             receipt.warnings.push(warning);
             return receipt;
         };
-        if !project_dir.exists() {
+        let check_dir = project_dir.clone();
+        if !remote_io(move || check_dir.exists()).await {
             let warning = format!("项目目录不存在: {}", project_dir.display());
             source.refuse_all(IngestReason::NoCandidateFile, &warning);
             receipt.warnings.push(warning);
@@ -2220,6 +2290,28 @@ impl<'a> ManualUpdateService<'a> {
 
         let mut dbnums: Vec<u32> = by_dbnum.keys().copied().collect();
         dbnums.sort_unstable();
+        // 每页马上处理已核验的库，避免前一个慢库把同页的结论拖到清库之后。
+        if source.is_manual() && !options.reinitialize {
+            let mut remaining = Vec::new();
+            for page in dbnums.chunks(current_files::PAGE) {
+                let _state_guard = dbnum_state::DBNUM_STATE_WRITE_GATE.read().await;
+                let current =
+                    current_files::verified_on(&SUL_DB, &by_dbnum, page, selection.as_ref()).await;
+                for &dbnum in page {
+                    if current.contains(&dbnum) && !self.increment.is_batch_running(dbnum) {
+                        source.record_current(
+                            self.increment,
+                            &mut receipt,
+                            dbnum,
+                            by_dbnum[&dbnum][0].file_latest_sesno,
+                        );
+                    } else {
+                        remaining.push(dbnum);
+                    }
+                }
+            }
+            dbnums = remaining;
+        }
         for dbnum in dbnums {
             let candidates = &by_dbnum[&dbnum];
             // ADR-020：未勾选的库不扫描、不入队、水位不动——连观察落库与同号多文件
@@ -2394,20 +2486,7 @@ impl<'a> ManualUpdateService<'a> {
                             verdict.confirmed_empty_baseline_sesno(),
                         ) =>
                     {
-                        receipt.up_to_date += 1;
-                        // 人工执行是显式的重试指令，「已是最新」也不例外（2026-11-12）：模型侧停下来的库
-                        // （失败账、整库重排的次数、失败根的退避），见 `release_model_retry`；模型补算的重排在
-                        // 入队之后由调用方做。没有这种账的库回 `None`，回执照旧。
-                        if source.is_manual() {
-                            receipt
-                                .model_retry_released
-                                .extend(release_model_retry(&self.increment, dbnum));
-                        }
-                        source.skip(
-                            dbnum,
-                            IngestReason::UpToDateRowsMissing,
-                            format!("数据版本 {applied}"),
-                        );
+                        source.record_current(self.increment, &mut receipt, dbnum, applied);
                         continue;
                     }
                     Ok(_) => {
@@ -2444,10 +2523,6 @@ impl<'a> ManualUpdateService<'a> {
                 },
                 cand.file_latest_sesno,
             );
-            // 人工执行是显式的重试指令：清掉该库的连败账（batch_worker 的
-            if source.is_manual() {
-                self.increment.reset_batch_failure(dbnum);
-            }
             to_enqueue.push(DiscoveredBatch {
                 project: cand.project.clone(),
                 dbnum,
@@ -2456,7 +2531,7 @@ impl<'a> ManualUpdateService<'a> {
                 // 圈后开了 epoch 再盖章。
                 epoch_id: 0,
                 intent,
-                model_start_sesno: (intent == BatchIntent::Reinitialize).then_some(0),
+                model_start_sesno: None,
                 path: cand.path.clone(),
                 file_name: cand.file_name.clone(),
                 applied_sesno: applied,
@@ -2470,6 +2545,7 @@ impl<'a> ManualUpdateService<'a> {
             });
             manifest_phases.push(DataPhase::of_db_type(&cand.db_type));
         }
+        receipt.model_retry_released.sort_by_key(|retry| retry.dbnum);
         if source.enqueues_nothing(&to_enqueue) {
             return receipt;
         }
@@ -2496,19 +2572,26 @@ impl<'a> ManualUpdateService<'a> {
             // 开 epoch → 装清单 → 入队 → 收养，一把活动闸、没有 `.await`：与启动 / 周期重扫
             // 互斥，两边谁也插不进对方中间；先装清单再入队与 increment_manager 同序。
             let _activation = self.increment.epoch_activation_guard();
-            let epoch_id = self.increment.begin_discovery();
-            self.increment
-                .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
-            self.increment.set_phase_totals(epoch_id, manifest_totals);
-            self.increment.set_shadowed(epoch_id, shadowed);
-            for mut found in to_enqueue {
-                found.epoch_id = epoch_id;
+            // 局部选择、无变化和在飞批次都不能用一份不完整的清单取代当前轮次。
+            let active = self.increment.initialization_snapshot();
+            let extend = active.epoch_id != 0
+                && (selected_dbnums.is_some() || to_enqueue.is_empty()
+                    || active.model_in_flight || !self.increment.running_data_dbnums().is_empty());
+            let epoch_id = if extend {
+                self.increment.merge_blockers(active.epoch_id, phase_blockers);
+                self.increment.merge_shadowed(active.epoch_id, shadowed);
+                active.epoch_id
+            } else {
+                let epoch_id = self.increment.begin_discovery();
+                self.increment
+                    .install_manifest(epoch_id, manifest_phases, false, phase_blockers);
+                self.increment.set_phase_totals(epoch_id, manifest_totals);
+                self.increment.set_shadowed(epoch_id, shadowed);
+                epoch_id
+            };
+            let entry = if source.is_manual() { RoundSource::Manual } else { RoundSource::Node };
+            self.increment.enqueue_round(&_activation, epoch_id, extend, entry, to_enqueue, |found, outcome| {
                 let dbnum = found.dbnum;
-                // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
-                // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
-                let outcome = self.increment.enqueue(&found, false);
-                // `previous_observed_sesno` 是 `merged_sesnos` 的基线，入队时冻结、随
-                // 队列行传给 worker，此后只活在内存里。2026-08-17 的九场景全红就是栽在
                 self.increment.debug_trace(TracePoint::Enqueue, dbnum, || {
                     serde_json::json!({
                         "intent": format!("{:?}", found.intent),
@@ -2524,7 +2607,7 @@ impl<'a> ManualUpdateService<'a> {
                     Enqueued::Merged => receipt.merged.push(outcome.info),
                     Enqueued::AlreadyCovered => receipt.already_covered.push(dbnum),
                 }
-            }
+            });
             source.tag_target(&self.increment, &receipt);
             // 启动 / 周期重扫排下、本次没勾到的行：盖成本轮 epoch，别让它们等下一次重扫。
             self.increment
@@ -2549,7 +2632,7 @@ impl<'a> ManualUpdateService<'a> {
     /// 仍遵守进程监听限定（`watch_scope`）、调试限定（`debug_scope`）与批次停跑账本（`batch_failure_parked`）。
     pub(crate) async fn enqueue_startup_room_dbnums(
         &self,
-        model: &crate::fast_model::room_resident::ResidentRoomModel,
+        model: &crate::room::resident::ResidentRoomModel,
         only_dbnums: Option<&std::collections::BTreeSet<u32>>,
     ) -> anyhow::Result<Vec<StartupRoomQueued>> {
         use anyhow::Context as _;
@@ -2568,7 +2651,6 @@ impl<'a> ManualUpdateService<'a> {
             }
         }
 
-        let mut targets: Vec<StartupRoomQueued> = Vec::new();
         let mut to_enqueue: Vec<DiscoveredBatch> = Vec::new();
 
         for dbnum in room_dbnums {
@@ -2593,11 +2675,11 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 continue;
             };
-            let path = PathBuf::from(crate::fast_model::e3d_model_service::plain_file_path(
+            let path = PathBuf::from(crate::model::service::plain_file_path(
                 source.path(),
             ));
             let live_latest = tokio::task::spawn_blocking(move || {
-                crate::fast_model::model_source::latest_source_version(dbnum)
+                crate::model::source::latest_source_version(dbnum)
                     .ok()
                     .map(|target| target.sesno as i32)
                     .unwrap_or(0)
@@ -2672,11 +2754,6 @@ impl<'a> ManualUpdateService<'a> {
             match action {
                 StartupRoomDbnumAction::SkipUpToDate => continue,
                 StartupRoomDbnumAction::ApplyWindow { applied_sesno } => {
-                    targets.push(StartupRoomQueued {
-                        dbnum,
-                        file_latest_sesno,
-                        applied_data: true,
-                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -2705,11 +2782,6 @@ impl<'a> ManualUpdateService<'a> {
                     });
                 }
                 StartupRoomDbnumAction::ModelOnly { model_start_sesno } => {
-                    targets.push(StartupRoomQueued {
-                        dbnum,
-                        file_latest_sesno,
-                        applied_data: false,
-                    });
                     let (first_pending_sesno_time, file_latest_sesno_time) =
                         window_times_rfc3339(
                             &project,
@@ -2740,65 +2812,60 @@ impl<'a> ManualUpdateService<'a> {
             }
         }
 
-        if to_enqueue.is_empty() {
-            return Ok(targets);
-        }
+        Ok(self.enqueue_startup_room_batches(to_enqueue))
+    }
 
-        {
-            let _activation = self.increment.epoch_activation_guard();
-            let active_rows = self.increment.snapshot();
-            let has_running = active_rows.iter().any(|row| row.state == "running");
-            if has_running {
-                let active_epoch = self.increment.initialization_snapshot().epoch_id;
-                let mut adopted = Vec::new();
-                for mut found in to_enqueue {
-                    found.epoch_id = active_epoch;
-                    let outcome = self.increment.enqueue(&found, false);
-                    let _ = self.increment.mark_startup_room(found.dbnum);
-                    if matches!(outcome.outcome, Enqueued::New | Enqueued::BehindRunning) {
-                        adopted.push(aios_increment::AdoptedRow {
-                            dbnum: found.dbnum,
-                            task_id: outcome.info.task_id.clone(),
-                            phase: found.phase,
-                            held: false,
-                            from_epoch: outcome.info.epoch_id,
-                        });
-                    }
-                    println!(
-                        "[startup-room] 含房设计库 dbnum={} 入队（并入活动 epoch={active_epoch}）：sesno {}..={}（task {}）",
-                        found.dbnum,
-                        outcome.info.start_sesno,
-                        outcome.info.end_sesno,
-                        outcome.info.task_id
-                    );
-                }
-                let _ = self.increment.adopt_rows(active_epoch, adopted);
-                self.increment.arm_phase();
+    fn enqueue_startup_room_batches(&self, mut batches: Vec<DiscoveredBatch>) -> Vec<StartupRoomQueued> {
+        if batches.is_empty() {
+            return Vec::new();
+        }
+        let _activation = self.increment.epoch_activation_guard();
+        // 读水位与数据支撑期间，同右端的在途任务可能刚失败。等待名单只包含复判通过的库。
+        batches.retain(|found| !self.increment.is_batch_failure_blocked_for_end(
+            found.dbnum, found.file_latest_sesno,
+        ));
+        let targets = batches.iter().map(|found| StartupRoomQueued {
+            dbnum: found.dbnum,
+            file_latest_sesno: found.file_latest_sesno,
+            applied_data: found.intent != BatchIntent::ModelOnly,
+        }).collect();
+        let (data, models): (Vec<_>, Vec<_>) = batches.into_iter()
+            .partition(|found| found.intent != BatchIntent::ModelOnly);
+        for found in models {
+            if super::increment_host::rebuild::covers_startup(&self.increment, &found) {
+                continue;
+            }
+            self.increment.enqueue(&found, false);
+            if crate::options::model_incremental() {
+                self.increment.mark_startup_room(found.dbnum);
+            }
+        }
+        if !data.is_empty() {
+            let extend = self.increment.snapshot().iter().any(|row| row.state == "running");
+            let epoch_id = if extend {
+                self.increment.initialization_snapshot().epoch_id
             } else {
-                let epoch_id = self.increment.begin_discovery();
-                let manifest_phases: Vec<DataPhase> =
-                    to_enqueue.iter().map(|found| found.phase).collect();
-                self.increment
-                    .install_manifest(epoch_id, manifest_phases, false, Vec::new());
-                for mut found in to_enqueue {
-                    found.epoch_id = epoch_id;
-                    let outcome = self.increment.enqueue(&found, false);
-                    let _ = self.increment.mark_startup_room(found.dbnum);
+                let epoch = self.increment.begin_discovery();
+                self.increment.install_manifest(
+                    epoch, data.iter().map(|found| found.phase), false, Vec::new(),
+                );
+                epoch
+            };
+            self.increment.enqueue_round(
+                &_activation, epoch_id, extend, RoundSource::StartupRoom, data,
+                |found, outcome| {
                     println!(
                         "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
-                        found.dbnum,
-                        outcome.info.start_sesno,
-                        outcome.info.end_sesno,
-                        outcome.info.task_id
+                        found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
                     );
-                }
-                self.increment
-                    .adopt_stale_rows_into("startup-room", epoch_id);
-                self.increment.arm_phase();
+                },
+            );
+            if !extend {
+                self.increment.adopt_stale_rows_into("startup-room", epoch_id);
             }
         }
         self.increment.wake();
-        Ok(targets)
+        targets
     }
 
     /// Execute the data batch of ONE `dbnum` and derive its delivery units.
@@ -2814,14 +2881,102 @@ impl<'a> ManualUpdateService<'a> {
         println!("dbnum={dbnum} 执行阶段: {line}");
     }
 
+    pub(crate) async fn preflight_one_dbnum(
+        env: TaskEnv<'_>,
+        project: &str,
+        cand: &FileCandidate,
+        reinit_cause: Option<aios_increment::ReinitCause>,
+    ) -> anyhow::Result<DbnumPreflight> {
+        let dbnum = cand.db_num;
+        Self::stage(dbnum, "identity_check", "复核文件身份与水位");
+        let obs = FileObservation {
+            dbnum,
+            project: project.to_string(),
+            db_type: cand.db_type.clone(),
+            file_name: cand.file_name.clone(),
+            file_path: cand.path.display().to_string(),
+            file_size: cand.file_size,
+            file_latest_sesno: cand.file_latest_sesno,
+            file_modified_at: cand.file_modified_at.clone(),
+        };
+        let verdict = dbnum_state::classify_scan_on(env.db, &obs).await?;
+        let applied = verdict.applied_sesno();
+        let recovery_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
+            applied,
+            verdict
+                .prior
+                .as_ref()
+                .map(|state| state.model_sesno)
+                .unwrap_or(0),
+        )
+        .map(|recovery| recovery.model_start_sesno);
+        let decision = reinit_wipe_decision(
+            reinit_cause, verdict.block_reason(),
+            verdict.anomaly.as_ref().is_some_and(FileAnomaly::requires_reinit),
+        );
+        if let ReinitWipeDecision::Skip(reason) = &decision {
+            anyhow::bail!("库身份复核未通过: {reason}");
+        }
+        let frozen = cand.frozen.clone().ok_or_else(|| anyhow::anyhow!("缺少冻结源"))?;
+        anyhow::ensure!(frozen.dbnum() as u32 == dbnum && frozen.db_type() == cand.db_type
+            && frozen.target_sesno() as i32 == cand.file_latest_sesno && frozen.matches_path(&cand.path),
+            "冻结源与候选库不匹配");
+        let started = std::time::Instant::now();
+        let chain_sesnos = crate::runtime_exec::increment_manager::remote_io(move || {
+            frozen.verified_session_chain()
+                .map(|chain| chain.into_iter().map(|stamp| stamp.sesno).collect::<Vec<_>>())
+        }).await?;
+        println!(
+            "[增量] dbnum={dbnum} 冻结会话链核验 target={} sessions={} elapsed_us={}",
+            cand.file_latest_sesno, chain_sesnos.len(), started.elapsed().as_micros(),
+        );
+        let wipe_reason = match decision {
+            ReinitWipeDecision::Proceed if applied == 0 && cand.file_latest_sesno > 0
+                && dbnum_has_any_pe_row_on(env.db, dbnum).await? =>
+            {
+                Some("清理未提交基线残留".to_owned())
+            }
+            ReinitWipeDecision::Wipe(reason) => Some(reason),
+            ReinitWipeDecision::Proceed => merged_watermark_wipe_reason(
+                &chain_sesnos, i64::from(applied), recovery_floor.map(i64::from),
+                i64::from(cand.file_latest_sesno),
+            ),
+            ReinitWipeDecision::Skip(_) => unreachable!("已拒绝身份冲突"),
+        };
+        Ok(DbnumPreflight { obs, verdict, recovery_floor, chain_sesnos, wipe_reason })
+    }
+
+    /// 有清库决定时，由清库入口在最后一次核验后开工。失败直接上抛给 worker，
+    /// 不能让正常收尾覆盖上一轮仍未完成的写入标记。
+    pub(crate) async fn begin_reinitialization(
+        env: TaskEnv<'_>,
+        cand: &FileCandidate,
+        checked: &DbnumPreflight,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(reason) = &checked.wipe_reason else {
+            return Ok(None);
+        };
+        let dbnum = cand.db_num;
+        Self::stage(dbnum, "wipe_reinit", &format!("{reason}，按 ADR-021 整库清空重建"));
+        let source = cand.frozen.as_ref().ok_or_else(|| anyhow::anyhow!("缺少冻结源"))?;
+        let report = crate::runtime_exec::fast_delete::wipe_frozen_dbnum_for_reinit_on(
+            env.db, dbnum, source,
+        ).await?;
+        Ok(Some(format!(
+            "dbnum={dbnum} {reason}：已整库清空 {} 行 PE（含派生行、统计与队列残留，{}ms），水位已清零，按首次导入重新解析当前文件",
+            report.pe_rows, report.elapsed_ms
+        )))
+    }
+
     pub(crate) async fn execute_one_dbnum(&self, request: DbnumExecRequest<'_>) -> DbnumExecOutcome {
         let DbnumExecRequest {
             env,
             project,
             cand,
+            model_start_sesno,
             previous_observed_sesno,
             session_budget,
-            reinit_requested,
+            preflight,
             progress,
         } = request;
         let dbnum = cand.db_num;
@@ -2837,195 +2992,22 @@ impl<'a> ManualUpdateService<'a> {
                       initialization: Option<
             crate::runtime_exec::dbnum_initialize::InitializationOutcome,
         >| DbnumExecOutcome {
+            advanced_from: None,
+            already_applied: false,
+            handoff_persist_failed: false,
             batch,
             unit_tasks,
             warnings,
             side_actions,
             initialization,
         };
-        let obs = FileObservation {
-            dbnum,
-            project: project.to_string(),
-            db_type: cand.db_type.clone(),
-            file_name: cand.file_name.clone(),
-            file_path: cand.path.display().to_string(),
-            file_size: cand.file_size,
-            file_latest_sesno: cand.file_latest_sesno,
-            file_modified_at: cand.file_modified_at.clone(),
-        };
-        let skipped = |message: String, warnings: Vec<String>| -> DbnumExecOutcome {
-            DbnumExecOutcome {
-                batch: Some(DataBatchResult {
-                    dbnum,
-                    db_type: cand.db_type.clone(),
-                    file_path: cand.path.display().to_string(),
-                    start_sesno: 0,
-                    end_sesno: 0,
-                    start_sesno_time: None,
-                    end_sesno_time: None,
-                    status: BatchStatus::Skipped,
-                    message: Some(message),
-                    merged_sesnos: Vec::new(),
-                    merged_sesno_times: Vec::new(),
-                    changed_elements: 0,
-                    added_elements: 0,
-                    modified_elements: 0,
-                    deleted_elements: 0,
-                    credential_advance: None,
-                    model_base_sesno: None,
-                }),
-                unit_tasks: Vec::new(),
-                warnings,
-                side_actions: Vec::new(),
-                initialization: None,
-            }
-        };
-
-        // 执行侧的复核：入队与执行之间隔着一整个队列，期间文件可能被换掉。判据与
-        Self::stage(dbnum, "identity_check", "复核文件身份与水位");
-        let verdict = match dbnum_state::classify_scan_on(env.db, &obs).await {
-            Ok(verdict) => verdict,
-            Err(error) => {
-                return finish(
-                    Some(DataBatchResult {
-                        dbnum,
-                        db_type: cand.db_type.clone(),
-                        file_path: cand.path.display().to_string(),
-                        start_sesno: 0,
-                        end_sesno: 0,
-                        start_sesno_time: None,
-                        end_sesno_time: None,
-                        status: BatchStatus::Failed,
-                        message: Some(format!("读取 DBNUM 状态失败，本批次未执行: {error:#}")),
-                        merged_sesnos: Vec::new(),
-                        merged_sesno_times: Vec::new(),
-                        changed_elements: 0,
-                        added_elements: 0,
-                        modified_elements: 0,
-                        deleted_elements: 0,
-                        credential_advance: None,
-                        model_base_sesno: None,
-                    }),
-                    Vec::new(),
-                    warnings,
-                    side_actions,
-                    initialization,
-                );
-            }
-        };
-        println!("dbnum={dbnum} 阶段完成: 文件身份复核");
-        if let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
+        let DbnumPreflight { obs, verdict, recovery_floor, chain_sesnos, wipe_reason } = preflight;
+        let reinitialized = wipe_reason.is_some();
+        let applied = if reinitialized { 0 } else { verdict.applied_sesno() };
+        // 回退到一份没有任何会话的文件仍然需要完成清库，但清完没有基线或增量可收集。
+        if !reinitialized && let Err(e) = dbnum_state::record_observation_on(env.db, &obs, &verdict).await {
             warnings.push(format!("dbnum={dbnum}: 记录扫描观察失败: {e}"));
         }
-        let mut applied = verdict.applied_sesno();
-        // 这一窗的模型左端（ADR-058 D4 修订 / ADR-079）：模型水位落后于数据水位时，
-        let model_floor = crate::runtime_exec::startup_reconcile::startup_model_recovery_plan(
-            applied,
-            verdict
-                .prior
-                .as_ref()
-                .map(|state| state.model_sesno)
-                .unwrap_or(0),
-        )
-        .map(|recovery| recovery.model_start_sesno);
-        let mut reinitialized = false;
-        // 回退默认整库重建（ADR-021）：执行侧以冻结点的**新鲜裁决**为准（入队
-        // 下面现成的 needs_initial_load 分支——基线在同一个批次槽位里完成，
-        // （`reinit_requested`，随 `Reinitialize` 行从入队一路带到这里）且冻结点复核
-        // 收在纯函数 [`reinit_wipe_decision`] 里，测试钉着。
-        let mut chain_sesnos: Option<Vec<u32>> = None;
-        let wipe_reason = match reinit_wipe_decision(
-            reinit_requested,
-            verdict.block_reason(),
-            verdict
-                .anomaly
-                .as_ref()
-                .is_some_and(FileAnomaly::requires_reinit),
-        ) {
-            ReinitWipeDecision::Skip(reason) => return skipped(reason, warnings),
-            ReinitWipeDecision::Wipe(reason) => Some(reason),
-            // 没有异常、也没人要求重新解析：再看水位会话还在不在链上（审核 N1）。
-            // 读不出会话链就不判，后面开窗读的是同一份链，自己会报错。
-            ReinitWipeDecision::Proceed => {
-                let chain_path = cand.path.clone();
-                let chain = crate::runtime_exec::increment_manager::remote_io(move || {
-                    aios_e3d_record::db_file_header::session_chain(&chain_path)
-                })
-                .await;
-                chain_sesnos = chain
-                    .ok()
-                    .map(|chain| chain.iter().map(|stamp| stamp.sesno).collect());
-                chain_sesnos.as_deref().and_then(|sesnos| {
-                    merged_watermark_wipe_reason(
-                        sesnos,
-                        i64::from(applied),
-                        model_floor.map(i64::from),
-                        i64::from(cand.file_latest_sesno),
-                    )
-                })
-            }
-        };
-        if let Some(reason) = wipe_reason {
-            Self::stage(
-                dbnum,
-                "wipe_reinit",
-                &format!("{reason}，按 ADR-021 整库清空重建"),
-            );
-            let purge_geometry =
-                crate::runtime_exec::storage_upgrade::purges_geometry_on(env.db, dbnum).await;
-            let wiped = if purge_geometry {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_upgrade_on(env.db, dbnum).await
-            } else {
-                crate::runtime_exec::fast_delete::wipe_dbnum_for_reinit_on(env.db, dbnum).await
-            };
-            match wiped {
-                Ok(report) => {
-                    let note = format!(
-                        "dbnum={dbnum} {reason}：已整库清空 {} 行 PE（含派生行、统计与队列残留，\
-                         {}ms），水位已清零，按首次导入重新解析当前文件",
-                        report.pe_rows, report.elapsed_ms
-                    );
-                    println!("{note}");
-                    warnings.push(note);
-                    applied = 0;
-                    reinitialized = true;
-                }
-                Err(error) => {
-                    return finish(
-                        Some(DataBatchResult {
-                            dbnum,
-                            db_type: cand.db_type.clone(),
-                            file_path: cand.path.display().to_string(),
-                            start_sesno: 0,
-                            end_sesno: 0,
-                            start_sesno_time: None,
-                            end_sesno_time: None,
-                            status: BatchStatus::Failed,
-                            message: Some(if purge_geometry {
-                                format!("{reason}；升级清库失败: {error:#}")
-                            } else {
-                                format!(
-                                    "{reason}；整库清空失败（水位未动，下一轮幂等重放）: {error:#}"
-                                )
-                            }),
-                            merged_sesnos: Vec::new(),
-                            merged_sesno_times: Vec::new(),
-                            changed_elements: 0,
-                            added_elements: 0,
-                            modified_elements: 0,
-                            deleted_elements: 0,
-                            credential_advance: None,
-                            model_base_sesno: None,
-                        }),
-                        Vec::new(),
-                        warnings,
-                        side_actions,
-                        initialization,
-                    );
-                }
-            }
-        }
-        // 回退到一份没有任何会话的文件仍然需要完成清库，但清完没有基线或增量可收集。
         if reinitialized && cand.file_latest_sesno == 0 {
             return finish(
                 Some(DataBatchResult {
@@ -3217,20 +3199,23 @@ impl<'a> ManualUpdateService<'a> {
         // execution stay out of the range and wait for the next run).
         Self::stage(dbnum, "resolve_window", "解析固定会话窗口");
         let plan = match SesnoRangeResolver::new()
-            .resolve(
+            .resolve_window(
                 &cand.path,
-                project,
                 dbnum,
                 cand.file_latest_sesno,
                 false,
                 &cand.db_type,
                 session_budget,
+                cand.frozen.as_ref(),
             )
             .await
         {
             Ok(Some(plan)) => plan,
             Ok(None) => {
-                return finish(None, Vec::new(), warnings, side_actions, initialization);
+                return DbnumExecOutcome {
+                    already_applied: applied > 0 && applied == cand.file_latest_sesno,
+                    ..finish(None, Vec::new(), warnings, side_actions, initialization)
+                };
             }
             Err(e) => {
                 return finish(
@@ -3283,20 +3268,14 @@ impl<'a> ManualUpdateService<'a> {
         // Collect the window ONCE and hand it to the pipeline so the file is not
         let (start_sesno_time, end_sesno_time) =
             window_times_rfc3339(project, &cand.path, start_sesno, end_sesno);
-        let resolved_model_base_sesno = chain_sesnos
-            .as_deref()
-            .and_then(|chain| {
-                crate::runtime_exec::increment_pipeline::model_plan_base_on_chain(
-                    chain,
-                    *plan.range.start(),
-                    model_floor,
-                )
-                .ok()
-            })
-            .unwrap_or_else(|| {
+        let model_floor = window_model_floor(recovery_floor, model_start_sesno, Some(&chain_sesnos));
+        let resolved_model_base_sesno =
+            crate::runtime_exec::increment_pipeline::model_plan_base_on_chain(
+                &chain_sesnos, *plan.range.start(), model_floor,
+            )
+            .unwrap_or_else(|_| {
                 crate::runtime_exec::increment_pipeline::model_plan_base_sesno(
-                    *plan.range.start(),
-                    model_floor,
+                    *plan.range.start(), model_floor,
                 )
             });
         let mut batch = DataBatchResult {
@@ -3332,7 +3311,15 @@ impl<'a> ManualUpdateService<'a> {
         ) {
             Ok(collected) => collected,
             Err(e) => {
-                batch.message = Some(format!("读取增量数据失败: {e}"));
+                batch.message = Some(format!("读取增量数据失败: {e:#}"));
+                if e.downcast_ref::<aios_e3d_record::frozen_source::FrozenSourceFault>()
+                    == Some(&aios_e3d_record::frozen_source::FrozenSourceFault::Advanced)
+                {
+                    return DbnumExecOutcome {
+                        advanced_from: Some(applied),
+                        ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                    };
+                }
                 emit(
                     progress,
                     ManualUpdateEvent::DataBatchFinished {
@@ -3398,10 +3385,17 @@ impl<'a> ManualUpdateService<'a> {
         println!("dbnum={dbnum} 阶段完成: 暂存应用返回");
         warnings.extend(incr.warnings.iter().map(|w| format!("dbnum={dbnum}: {w}")));
 
+        let mut handoff_persist_failed = false;
         let mut units = Vec::new();
         if let Some(err) = incr.errors.first() {
             batch.status = BatchStatus::Failed;
             batch.message = Some(err.error.clone());
+            if incr.source_advanced {
+                return DbnumExecOutcome {
+                    advanced_from: Some(applied),
+                    ..finish(Some(batch), Vec::new(), warnings, side_actions, initialization)
+                };
+            }
         } else {
             batch.status = BatchStatus::Applied;
             // A crash replay may deliberately apply the older durable attempt
@@ -3418,6 +3412,10 @@ impl<'a> ManualUpdateService<'a> {
                     fill_batch_session_times(&mut batch, project, &cand.path, merged);
                 }
                 batch.set_change_counts(&success.range_eles);
+                if let Some(scope) = env.verification_scope {
+                    let mut scope = scope.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    scope.record_window(&success.range_eles, &success.model_plan);
+                }
                 // 凭证前移的账只在成功路径上有（ADR-079：逐根凭证行退役，只剩这一格
                 // 回执）。规划器没给名单也没退化原因时是 `None`，回执上整格不出现。
                 batch.credential_advance = success.credential_advance.clone();
@@ -3448,14 +3446,15 @@ impl<'a> ManualUpdateService<'a> {
                         .cloned(),
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
-                warnings.extend(
-                    crate::fast_model::cross_db_handoff::hand_off(
-                        self.increment,
-                        dbnum,
-                        &success.model_plan.cross_db_elements,
-                    )
-                    .await,
-                );
+                let report = crate::model::cross_db_handoff::hand_off(
+                    env.db,
+                    self.increment,
+                    dbnum,
+                    &success.model_plan.cross_db_elements,
+                )
+                .await;
+                handoff_persist_failed = report.persist_failed;
+                warnings.extend(report.warnings);
             }
         }
 
@@ -3479,7 +3478,9 @@ impl<'a> ManualUpdateService<'a> {
                 message: batch.message.clone(),
             },
         );
-        finish(Some(batch), units, warnings, side_actions, initialization)
+        let mut outcome = finish(Some(batch), units, warnings, side_actions, initialization);
+        outcome.handoff_persist_failed = handoff_persist_failed;
+        outcome
     }
 }
 

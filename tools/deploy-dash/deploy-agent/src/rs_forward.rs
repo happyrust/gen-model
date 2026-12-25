@@ -194,7 +194,7 @@ mod tests {
                 assert!(req_text.starts_with("GET /api/v1/forward/users "));
                 assert!(req_text.contains("X-Internal-Rules-Token: tok-abc"));
                 let resp = if idx == 0 {
-                    let body = r#"{"source":"pdms","users":[{"code":"KANGWP","name":"","forwardKey":"87825147060BDAA6E940623D3EDFA2ED"}],"fallbackReason":"未连接普华"}"#;
+                    let body = r#"{"source":"pdms","users":[{"code":"KANGWP","name":"","forwardKey":"87825147060BDAA6E940623D3EDFA2ED"}],"fallbackReason":"未连接布置平台"}"#;
                     format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body)
                 } else {
                     "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_string()

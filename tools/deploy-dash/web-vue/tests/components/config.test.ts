@@ -12,6 +12,7 @@ import { nextTick, watch } from 'vue';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SVC_ORDER } from '../../src/domain/status.js';
 import { CFG_GROUPS, useConfigStore } from '../../src/stores/configStore';
+import { useFleetStore } from '../../src/stores/fleetStore';
 import { useRoomsStore } from '../../src/stores/roomsStore';
 import { useUiStore } from '../../src/stores/uiStore';
 import ConfigView from '../../src/views/config/ConfigView.vue';
@@ -56,11 +57,16 @@ describe('设置页的分组和设置项', () => {
       expect(w.find(`[data-cfg-goto="${g}"]`).exists() && w.find(`#cfg-grp-${g}`).exists()).toBe(true);
     });
   }
-  // 原有的设置项一个不少，只是挪进了分组；新增的 rs-server 普华与 MySQL 项也在组里
+  it('rs-server 设置显示布置平台地址、材料库字段和密码提示', () => {
+    expect(w.get('label[for="cfg-rs-plat-url"]').text()).toBe('布置平台地址');
+    expect(w.get('label[for="cfg-rs-puhua-user"]').text()).toBe('布置平台材料库用户名');
+    expect(w.get('#cfg-rs-puhua-pass').attributes('placeholder')).toBe('输入布置平台材料库密码');
+  });
+  // 原有的设置项一个不少，只是挪进了分组；新增的 rs-server 布置平台与 MySQL 项也在组里
   for (const id of [
     'cfg-e3d-root', 'cfg-name', 'cfg-dir', 'cfg-code', 'cfg-version', 'cfg-mdb',
     'cfg-db-host', 'cfg-port-db', 'cfg-db-user', 'cfg-db-pass', 'cfg-port-be',
-    'cfg-port-rs', 'cfg-rs-plat-url', 'cfg-rs-plat-ukey', 'cfg-rs-puhua-ip', 'cfg-rs-puhua-user', 'cfg-rs-puhua-pass',
+    'cfg-port-rs', 'cfg-rs-plat-url', 'cfg-rs-plat-ukey', 'cfg-rs-puhua-ip', 'cfg-rs-puhua-port', 'cfg-rs-puhua-user', 'cfg-rs-puhua-pass',
     'cfg-rs-mysql-ip', 'cfg-rs-mysql-port', 'cfg-rs-mysql-user', 'cfg-rs-mysql-pass',
     'cfg-port-fe', 'cfg-loopback', 'cfg-guard-box', 'cfg-drift-box'
   ]) {
@@ -322,5 +328,20 @@ describe('工程名锁', () => {
     expect([v('cfg-port-db'), v('cfg-port-be'), v('cfg-port-rs'), v('cfg-port-fe'), v('cfg-loopback'), v('cfg-db-pass'), el(ctx.w, '#cfg-db-pass').getAttribute('placeholder'), v('cfg-version'), v('cfg-mdb'),
       ctx.w.findAll('#cfg-version option').map((o) => o.attributes('value')).join(' ')].join('|'))
       .toBe('8109|8122|9198|3200|true||已设置（留空保留原密码）|e3d33|ALL|e3d31 e3d210 e3d33');
+  });
+
+  it('热更新按钮与各组应用按钮按能力呈现，且不污染 #cfg-state-* 状态文本', async () => {
+    const fleet = useFleetStore();
+    fleet.agentInfo = { schema: 1, caps: [] };
+    await nextTick();
+    expect(ctx.w.find('#btn-save-apply').exists()).toBe(false);
+
+    fleet.agentInfo = { schema: 1, caps: ['config.apply.v1'] };
+    await nextTick();
+    expect(ctx.w.find('#btn-save-apply').exists()).toBe(true);
+    for (const g of CFG_GROUPS) {
+      expect(ctx.w.find(`#btn-cfg-apply-${g}`).exists()).toBe(true);
+    }
+    expect(ctx.w.find('#cfg-state-rs_server').text()).not.toContain('应用本组');
   });
 });

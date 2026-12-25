@@ -16,12 +16,14 @@ pub use serde_json;
 mod collab;
 mod common;
 mod db;
+mod db_migration;
 mod jobs;
 mod level;
 mod logs;
 mod meta_rules;
 mod misc;
 mod release_order;
+mod resources;
 mod rs_forward;
 mod rule_check;
 mod sites;
@@ -32,11 +34,13 @@ mod watchdog;
 pub use collab::*;
 pub use common::*;
 pub use db::*;
+pub use db_migration::*;
 pub use jobs::*;
 pub use logs::*;
 pub use meta_rules::*;
 pub use misc::*;
 pub use release_order::*;
+pub use resources::*;
 pub use rs_forward::*;
 pub use rule_check::*;
 pub use sites::*;
@@ -96,6 +100,7 @@ pub mod paths {
     /// `GET`：只读查看当前站点规范校验规则目录、`rule_check.toml` 与就绪状态。
     pub const RULE_CHECK_OVERVIEW: &str = "/v1/rule-check/overview";
     pub const CONFIG: &str = "/v1/config";
+    pub const CONFIG_APPLY: &str = "/v1/config/apply";
     pub const CONFIG_PROJECT: &str = "/v1/config/project";
     /// `?path=<路径>`
     pub const FS_PROBE: &str = "/v1/fs/probe";
@@ -163,6 +168,10 @@ pub mod paths {
     pub const DB_RECORD: &str = "/v1/db/record";
     /// `POST`：只读账号执行。
     pub const DB_QUERY: &str = "/v1/db/query";
+    pub const DB_MIGRATION_CONNECT: &str = "/v1/db/migration/connect";
+    pub const DB_MIGRATION_COMPARE: &str = "/v1/db/migration/compare";
+    pub const DB_MIGRATION_START: &str = "/v1/db/migration/start";
+    pub const DB_MIGRATION_DISCONNECT: &str = "/v1/db/migration/disconnect";
     /// `POST`：root 执行，要 `confirm: true`。
     pub const DB_WRITE: &str = "/v1/db/write";
     /// `GET`：启动后端前检查目标数据库 `storage_version:current` 与期望版本是否一致。
@@ -271,6 +280,9 @@ pub mod fixtures {
     /// 语法错误：一条都没执行，带出错位置。
     pub const DB_QUERY_PARSE_ERROR: &str = include_str!("../tests/fixtures/db-query-parse-error.json");
     pub const DB_WRITE_REQUEST: &str = include_str!("../tests/fixtures/db-write-request.json");
+    pub const DB_MIGRATION_CONNECTED: &str = include_str!("../tests/fixtures/db-migration-connected.json");
+    pub const DB_MIGRATION_PLAN: &str = include_str!("../tests/fixtures/db-migration-plan.json");
+    pub const DB_MIGRATION_ACCEPTED: &str = include_str!("../tests/fixtures/db-migration-accepted.json");
     // 项目管理（ADR-108）
     /// 暂停中：SYST 已入库；COMM 排着人工重新初始化、元素数没数出来（`null`）；DICT 首载在跑、0 行。
     pub const PROJECT_META: &str = include_str!("../tests/fixtures/project-meta.json");

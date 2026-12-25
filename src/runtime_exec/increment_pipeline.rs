@@ -24,7 +24,7 @@ use aios_e3d_record::frozen_source::FrozenSource;
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
 
 const DATACENTER_VERSION: &str = "datacenter_version";
-pub(crate) use crate::fast_model::datacenter_delete_reader::DATACENTER_DELETE;
+pub(crate) use crate::model::datacenter_delete_reader::DATACENTER_DELETE;
 
 /// datacenter 上溯用的 `pe` 行视图：noun / owner / name。overlay（本窗净态）与持久层
 /// 窗口前态都渲成这一形状，`effective_view` 逐字段 overlay 优先合成。
@@ -102,7 +102,7 @@ pub struct IncrFileSuccess {
     /// （direct DESI）给了名单或退化原因时才有；老规划器与 CATA / SYST 窗口是 `None`，
     /// 回执上整格不出现。
     pub credential_advance:
-        Option<crate::fast_model::window_root_plan::CredentialAdvanceReceipt>,
+        Option<crate::model::window_root_plan::CredentialAdvanceReceipt>,
 }
 
 /// One file that failed before watermark advance.
@@ -115,6 +115,8 @@ pub struct IncrFileError {
 /// Result of [`IncrementPipeline::apply`]. Per-file isolation: failures do not stop siblings.
 #[derive(Debug, Default, Clone)]
 pub struct IncrResult {
+    /// Only set by the final read-only verification, before any business writes.
+    pub(crate) source_advanced: bool,
     pub successes: Vec<IncrFileSuccess>,
     pub errors: Vec<IncrFileError>,
     /// Non-fatal side-channel issues (MySQL skipped here; datacenter warnings, etc.).
@@ -760,6 +762,15 @@ async fn delay_before_frozen_verify(end_sesno: u32) {
     }
 }
 
+#[derive(Debug)]
+struct WindowSuperseded;
+impl std::fmt::Display for WindowSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("冻结源已被后续保存取代")
+    }
+}
+impl std::error::Error for WindowSuperseded {}
+
 /// 冻结源复核（commit-generation gate）：收集时冻住的那个文件世代，持久化之前必须还是它。
 fn verify_frozen_source(frozen: &FrozenSource, end_sesno: i32) -> anyhow::Result<FrozenSource> {
     anyhow::ensure!(end_sesno >= 0, "模型计划复核会话非法: {end_sesno}");
@@ -771,7 +782,14 @@ fn verify_frozen_source(frozen: &FrozenSource, end_sesno: i32) -> anyhow::Result
     );
     frozen
         .reopen_verified()
-        .map_err(|error| anyhow::anyhow!("重开 Save Work 冻结快照失败: {error:#}"))
+        .map_err(|error| {
+            use aios_e3d_record::frozen_source::FrozenSourceFault;
+            if error.downcast_ref::<FrozenSourceFault>() == Some(&FrozenSourceFault::Advanced) {
+                error.context(WindowSuperseded)
+            } else {
+                error.context("重开 Save Work 冻结快照失败")
+            }
+        })
 }
 
 /// 计划目标 T 端存活复核——**只给老规划器**（spec 035 T412 / T407 的另一半）。
@@ -866,7 +884,7 @@ impl IncrementPipeline {
         } else {
             FrozenSource::capture_at(path, target)
         }
-        .map_err(|e| anyhow::anyhow!("打开 dabacon 冻结源失败: {e}"))?;
+        .map_err(|e| e.context("打开 dabacon 冻结源失败"))?;
         // 会话页清单与操作流共用**同一个**冻结源：`session_chain` 先验文件身份再读链，
         // 双开会允许同路径在两次读取之间被替换，拼出 A 文件的会话清单 + B 文件的操作流。
         let session_sesnos = aios_e3d_record::db_file_header::session_sesnos_in_range(
@@ -972,10 +990,10 @@ impl IncrementPipeline {
         result.warnings.extend(warnings);
         match outcome {
             Ok(success) => result.successes.push(success),
-            Err(e) => result.errors.push(IncrFileError {
-                path: path_buf,
-                error: e.to_string(),
-            }),
+            Err(e) => {
+                result.source_advanced = e.is::<WindowSuperseded>();
+                result.errors.push(IncrFileError { path: path_buf, error: format!("{e:#}") });
+            }
         }
         result
     }
@@ -1080,7 +1098,7 @@ impl IncrementPipeline {
         )?;
         let mut model_plan = StageTimings::measure(
             &mut timings.plan,
-            crate::fast_model::window_root_plan::build_effective_model_update_plan(
+            crate::model::window_root_plan::build_effective_model_update_plan(
                 dbnum,
                 db_type,
                 base_sesno,
@@ -1281,9 +1299,11 @@ impl IncrementPipeline {
             ),
         )
         .await?;
+        crate::history::increment_view::index::wake();
+        crate::history::archive_capture::archive_wakeup().notify_one();
         // 前移那一格只剩回执材料（`DataBatchResult.credential_advance`，ADR-079）：名单上的根
         let credential_advance =
-            crate::fast_model::window_root_plan::CredentialAdvanceReceipt::from_plan(
+            crate::model::window_root_plan::CredentialAdvanceReceipt::from_plan(
                 &model_plan,
             );
 
@@ -2499,7 +2519,7 @@ mod cache_tests {
         assert!(collect_warning < plan, "口径 warning 必须先于计划 I/O: {one}");
     }
 
-    /// ——崩溃由写入标记回退（`write_state::rollback_to_watermark`）+ 从头重算 S→T 接手，
+    /// 未完成的写入由 worker 在冻结点转为整库重建（ADR-073 D3），窗口内无需另设重放分支。
     #[test]
     fn the_window_has_exactly_one_source_and_no_replay_branch() {
         let source = include_str!("increment_pipeline.rs");

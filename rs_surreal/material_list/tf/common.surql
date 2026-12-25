@@ -33,7 +33,7 @@ DEFINE FUNCTION fn::get_world_pos($pe:record) {
     if $noun == 'EQUI' {
         return select value world_trans.d.translation?:[] from type::thing('cal_equi',record::id($pe?:''))
     } else {
-        return select value (->inst_relate.world_trans.d.translation)?:[] from $pe
+        return select value (->inst_relate.world_trans_d.translation)?:[] from $pe
     }
 };
 
@@ -114,6 +114,7 @@ DEFINE FUNCTION fn::get_ipara($pe:record) {
 // 获取room
 remove function fn::get_room_number;
 DEFINE FUNCTION fn::get_room_number($pe:record) {
+    fn::require_room_reference();
     return fn::room_num_of($pe);
 };
 

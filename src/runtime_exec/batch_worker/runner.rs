@@ -10,6 +10,7 @@ use futures::FutureExt;
 use serde::Serialize;
 use surrealdb::{Surreal, engine::any::Any};
 
+use crate::memory_accounting::{DISPATCH_PRESSURE, may_dispatch};
 use crate::runtime_exec::increment_host::{
     BatchIntent, DataFailureBooking, DataPhase, DispatchOutcome, FrozenBatch, IncrementHost,
     ParkCause, PhaseBlocker, TracePoint, capped_booking, data_batch_failure_blocker,
@@ -30,13 +31,47 @@ use super::{
     failure_reason, idle_round, ledger_failure_sentence, progress_sink, refresh_candidate,
     render_batch_finished_line, render_batch_steps_line, render_failure_reason_lines,
     rescan_for_phase_or_scope, schedule_frozen_source_replacement, set_active_task_stage,
-    update_active_end_sesno, update_active_frozen_source_token, whole_library_model_only,
+    update_active_end_sesno, update_active_frozen_source_token,
     worker_liveness,
 };
+
+/// 由执行体记录本次实际走过的模型路径。空工作单也可能是已执行的窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPhase {
+    Skipped,
+    Executed,
+    WholeLibrary,
+    ClosedByInitialization,
+}
+
+impl ModelPhase {
+    pub(super) fn for_window(initialized: bool, deferred: bool) -> Self {
+        if initialized {
+            Self::ClosedByInitialization
+        } else if deferred {
+            Self::Skipped
+        } else {
+            Self::Executed
+        }
+    }
+
+    pub(super) fn awaits_durable(self, db_type: &str) -> bool {
+        matches!(self, Self::Executed | Self::WholeLibrary) && db_type.eq_ignore_ascii_case("DESI")
+    }
+}
+
+/// 批次自己的执行事实。只有实际生成了工作单，才能区分空窗与未规划。
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ModelExecution {
+    pub(super) planned: Option<usize>,
+    pub(super) stamped: bool,
+}
 
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct DataBatchTaskResult {
+    #[serde(flatten)]
+    pub model_progress: aios_increment::model_completion::ModelProgress,
     pub project: String,
     pub status: ManualUpdateStatus,
     pub batch: Option<DataBatchResult>,
@@ -48,13 +83,22 @@ pub struct DataBatchTaskResult {
     /// 仅在模型已追平时出现，取自 `dbnum_watermark.model_settled_at`。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_caught_up_at: Option<String>,
-    /// 初始化双 lane 编排（ADR-077）已在任务内直写模型、一笔收尾并收了写入标记：
+    /// 本段已提交但尚未追平时，承接剩余窗口的独立任务号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remainder_task_id: Option<String>,
     #[serde(skip)]
-    pub initialization_closed_task: bool,
+    pub(crate) source_handoff: Option<i32>,
+    #[serde(skip)]
+    pub(crate) keep_marker: bool,
+    /// 执行体传给收尾的模型处理结果，不写入任务回执。
+    #[serde(skip)]
+    pub(crate) model_phase: ModelPhase,
+    #[serde(skip)]
+    pub(super) model_execution: ModelExecution,
     /// 本任务要在本批根刷盘之后、收尾之前用现有几何重算房间边（`RoomOnly`，d-819 / ADR-073 D13）：
     /// 为什么（本窗变更集碰到房间定义族 / 开工前对齐换了房间代号 / 库上欠着）与算多大（整库，或反向传播
     #[serde(skip)]
-    pub room_recompute: Option<crate::fast_model::room_sync::room_recompute::RoomRecomputeRequest>,
+    pub room_recompute: Option<crate::room::recompute::RoomRecomputeRequest>,
     /// 模型半边开工前对齐（ADR-073 D12）**之后**记下的常驻房间代号——整库重排的 ModelOnly 收尾盖
     /// `model_room_generation` 时拿它与此刻比（审核 P2-3）：不等 = 任务中途换过代，各批根的边不是同一代
     /// 算的，那一格 `Untouched`。只有 ModelOnly 执行体填；取不到（开关关 / `Blocked`）是 `None`。不进回执。
@@ -64,11 +108,63 @@ pub struct DataBatchTaskResult {
     /// 更新的计算器也诚实）。开关关 / 冻不出 / 模型半边没跑是 `None`——定向那一档随之定不了、退整库。不进回执。
     #[serde(skip)]
     pub room_calculator:
-        Option<std::sync::Arc<crate::fast_model::room_model::MemoryRoomCalculator>>,
+        Option<std::sync::Arc<crate::room::model::MemoryRoomCalculator>>,
     /// 本任务消费了持久化跨库交接表（`cross_db_handoff:{dbnum}`）的这一代；任务落盘并收尾成功后按
-    /// `generation <= consumed` 条件清行，避免并发新交接被误删。不进回执。
+    /// `generation = consumed` 条件清空载荷并保留代号，避免并发新交接被误删。不进回执。
     #[serde(skip)]
     pub consumed_handoff_generation: Option<u64>,
+}
+
+impl DataBatchTaskResult {
+    fn matches_plan(&self) -> bool {
+        self.model_execution.planned == Some(self.units.len())
+    }
+
+    pub(super) fn check_model_plan(&mut self) {
+        if self.matches_plan()
+            || !matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
+        {
+            return;
+        }
+        self.status = ManualUpdateStatus::Partial;
+        let plan = self.model_execution.planned.map_or_else(|| "未知".to_owned(), |n| n.to_string());
+        self.warnings.push(format!(
+            "冻结后计划 {plan} 根，收到 {} 条根回执，拒绝盖模型水位", self.units.len()
+        ));
+    }
+}
+
+/// 根回执以刷盘及房间核对后的终态为准，提交确认取自本次收尾事务。
+pub(super) fn model_request_receipt(
+    result: &mut DataBatchTaskResult,
+) -> serde_json::Map<String, serde_json::Value> {
+    let successful = result.units.iter().filter(|u| u.status == UnitGenStatus::Generated).count();
+    // 回执字段沿用数值类型，未知计划不能借此确认零根完成。
+    let planned = result.model_execution.planned.unwrap_or_default();
+    let mut fields = serde_json::Map::new();
+    fields.insert("model_roots_planned".into(), planned.into());
+    fields.insert("model_roots_succeeded".into(), successful.into());
+    let outcome = if let Some(next) = &result.remainder_task_id {
+        fields.insert("model_successor_task_id".into(), next.clone().into());
+        "handed_off"
+    } else {
+        let skipped = result.model_phase == ModelPhase::Skipped;
+        let complete = !skipped
+            && (result.model_execution.stamped
+                || result.model_progress.explicit_delivery_without_stamp())
+            && result.matches_plan()
+            && successful == planned;
+        let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
+        if success && !complete {
+            result.status = ManualUpdateStatus::Partial;
+            result.warnings.push(format!(
+                "模型请求未确认完成，计划 {planned} 根，成功 {successful} 根，执行阶段 {:?}", result.model_phase,
+            ));
+        }
+        if skipped { "not_executed" } else if success && complete { "covered" } else { "partial" }
+    };
+    fields.insert("model_request_outcome".into(), outcome.into());
+    fields
 }
 
 /// 确保本进程有且只有一个队列消费者（幂等；重复调用是无操作）。
@@ -96,6 +192,7 @@ pub fn ensure_batch_worker(mgr: Arc<AiosDBManager>) {
 }
 
 pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
+    crate::increment_verification::Service::of(aios_core::get_db_option()).start();
     let increment = mgr.increment.clone();
     let registry = TaskRegistry::global();
     if let Err(error) = increment.restore_persisted_pause().await {
@@ -115,18 +212,21 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
         crate::options::model_incremental(),
     );
     let slots = crate::options::data_batch_workers();
-    if slots > 1 {
-        println!(
-            "数据批次 worker 已启动（并发在飞上限 {slots}，仅稳态 DESI 窗口共享、同 dbnum 串行；队列空时消化积压并收房间轮）"
-        );
-    } else {
-        println!("数据批次 worker 已启动（单消费者，队列空时消化积压并收房间轮）");
-    }
+    println!("数据批次 worker 已启动（data_batch_workers 配置上限 {slots}，直写批次跨库串行，同时最多执行 1 批）");
     loop {
         beat();
-        let ran = drain_queue_until_empty(&mgr).await;
-        if ran > 0 {
+        // 空库早期写版本瞬态失败时不受 idle_round_open（暂停 / 未上弦 / panic 停跑）阻断，每轮直接重试补写。
+        if crate::store_ops::storage_version_reconcile::is_fresh_database() {
+            let _ = crate::store_ops::storage_version_reconcile::write_version_if_fresh_database()
+                .await;
+        }
+        let drained = drain_ready_batches(&mgr).await;
+        if drained.ran > 0 {
             increment.clear_idle_panic_streak();
+        }
+        // 高压拦下的队列没有排空。保留到期重试和阶段重扫，避免零等待空转。
+        if drained.retry_before_maintenance(may_dispatch(), DISPATCH_PRESSURE.resumed()).await {
+            continue;
         }
         let parked = increment.idle_panic_parked();
         let idle_round_open =
@@ -168,9 +268,11 @@ pub(crate) async fn run_batch_worker(mgr: Arc<AiosDBManager>) {
         if retry_due {
             increment.essential_retry_lap_done();
         }
-        increment
-            .wait_for_work(lap_sleep(increment.essential_retry_wait()))
-            .await;
+        // 空闲轮也会尝试派发，若此时遇到高压，恢复通知同样能唤醒主循环。
+        tokio::select! {
+            () = increment.wait_for_work(lap_sleep(increment.essential_retry_wait())) => {}
+            () = DISPATCH_PRESSURE.resumed() => {}
+        }
     }
 }
 
@@ -228,10 +330,39 @@ pub(crate) fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// 把当前排队中的批次全部消费掉（FIFO，逐批冻结执行），返回执行条数。
-/// ADR-011 2026-08-09 修订：`DbOption.toml` 的 `data_batch_workers > 1` 时最多
-/// 同时在飞 N 个批次——仅限稳态 DESI 暂存窗口（见 [`batch_needs_exclusive_lane`]）；
-/// 同 dbnum 恒串行；独占批次保住 FIFO 位置（轮到它时先排空在飞、再单独跑）。
+/// `data_batch_workers` 只给出派发上限。当前所有直写批次独占执行通道，
+/// 跨库也须等前一批结束（见 [`batch_needs_exclusive_lane`]）。
 pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
+    drain_ready_batches(mgr).await.ran
+}
+
+#[derive(Default)]
+pub(super) struct DrainReport {
+    pub(super) ran: usize,
+    pub(super) pressure_blocked: bool,
+}
+
+impl DrainReport {
+    /// 两次检查之间已经恢复也要先派发。持续高压时只等恢复或下一次心跳。
+    pub(super) async fn retry_before_maintenance(
+        &self,
+        ready: bool,
+        resumed: impl Future<Output = ()>,
+    ) -> bool {
+        if !ready {
+            let _ = tokio::time::timeout(IDLE_WAKE, resumed).await;
+            return true;
+        }
+        self.pressure_blocked
+    }
+}
+
+pub(super) async fn drain_ready_batches(mgr: &Arc<AiosDBManager>) -> DrainReport {
+    let mut report = DrainReport::default();
+    if !may_dispatch() {
+        report.pressure_blocked = true;
+        return report;
+    }
     let increment = &mgr.increment;
     let active_epoch = increment.initialization_snapshot().epoch_id;
     for row in increment.snapshot() {
@@ -275,19 +406,36 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
                 crate::options::DATA_INCREMENTAL_ENV
             );
         });
-        return 0;
+        return report;
     }
     let registry = TaskRegistry::global();
     let slots = crate::options::data_batch_workers();
     let mut in_flight: tokio::task::JoinSet<bool> = tokio::task::JoinSet::new();
     let mut exclusive_in_flight = false;
-    let mut ran = 0usize;
     loop {
         while !exclusive_in_flight && in_flight.len() < slots {
+            if !may_dispatch() {
+                // 已经冻结的批次必须正常 join；只在确实停派时交回受阻原因。
+                if in_flight.is_empty() {
+                    report.pressure_blocked = true;
+                    return report;
+                }
+                break;
+            }
+            if !crate::memory_accounting::database::admits(in_flight.len(), slots) {
+                // 队列非空时等到下次采样重试，避免误入空闲轮并多睡 30 秒。
+                if in_flight.is_empty() && increment.snapshot().iter().any(|r| r.state == "queued") {
+                    beat();
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                break;
+            }
             match increment.next_dispatch(in_flight.is_empty(), |batch| {
                 batch_needs_exclusive_lane(&batch.db_type, batch.start_sesno)
             }) {
                 DispatchOutcome::Frozen { job, exclusive } => {
+                    crate::memory_accounting::database::dispatched();
                     exclusive_in_flight = exclusive;
                     let mgr = mgr.clone();
                     in_flight.spawn(async move {
@@ -302,7 +450,7 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
             break;
         }
         if let Some(completed) = in_flight.join_next().await {
-            ran += 1;
+            report.ran += 1;
             match completed {
                 Ok(true) => exclusive_in_flight = false,
                 Ok(false) => {}
@@ -314,13 +462,12 @@ pub async fn drain_queue_until_empty(mgr: &Arc<AiosDBManager>) -> usize {
             beat();
         }
     }
-    ran
+    report
 }
 
-/// 独占批次判定（ADR-011 2026-08-09 修订；ADR-056 / spec 035 D10-A）：数据批次
-/// ADR-011 的并发只论证过「稳态 DESI 暂存窗口」——并行的是解析 + 暂存 + 生成那段
-/// 而直写批次从来是串行的（分块事务直接落 `SUL_DB`，两个 dbnum 的尾事务与提交后
-/// [`DATA_COMMIT_SERIAL`] 下、在 live 上量过吞吐再改这里（spec 035 T210）。
+/// ADR-056 / spec 035 D10-A。ADR-011 只对旧的稳态 DESI 暂存窗口论证过并发。
+/// 当前分块事务直接写入共享库。放开并发前须验证跨库尾事务、索引及空间收敛的
+/// 隔离性和实际吞吐（T210）。只读候选探测可以在冻结之前并行。
 pub(crate) fn batch_needs_exclusive_lane(_db_type: &str, _start_sesno: i32) -> bool {
     true
 }
@@ -365,6 +512,7 @@ pub(crate) async fn run_one_batch_isolated(
         .record_batch_failure(dbnum, end_sesno, &message, park_cause, phase);
     mgr.increment
         .record_failure_barrier(epoch_id, park_cause, streak, blocker);
+    crate::runtime_exec::increment_host::rebuild::task_ended(dbnum, &task_id, None);
     mgr.increment.finish(dbnum);
     registry.finish(
         &task_id,
@@ -442,6 +590,7 @@ pub(crate) async fn run_one_batch(
     registry: &'static TaskRegistry,
     mut job: FrozenBatch,
 ) {
+    let _memory = crate::memory_accounting::DbnumResourceScope::start(job.dbnum);
     let task_id = job.task_id.clone();
     let started = std::time::Instant::now();
     println!(
@@ -471,8 +620,13 @@ pub(crate) async fn run_one_batch(
     );
 
     // 冻结点重扫：排队行上那个右端只是入队时观察到的预期上界，真正要应用的窗口
+    #[cfg(feature = "collab_relay")]
+    let source_guard = crate::relay::landing::read_source(&job.path).await;
+    let rebuild_fence=active_context.rebuild_request.clone();
+    let mut rebuild_request=None;
     let enqueued_end_sesno = job.end_sesno;
     let mut observed_end_sesno = enqueued_end_sesno;
+    let mut replacement_task = None;
     let result = if let Some(reason) = injected_data_batch_failure(job.dbnum, observed_end_sesno) {
         // 解析前失败：`batch` 留空，后面按「没跑到数据步」记进连败账，水位不推。
         DataBatchTaskResult {
@@ -481,9 +635,14 @@ pub(crate) async fn run_one_batch(
             batch: None,
             units: Vec::new(),
             warnings: vec![reason],
+            model_progress: Default::default(),
             model_verdict: None,
             model_caught_up_at: None,
-            initialization_closed_task: false,
+            remainder_task_id: None,
+            source_handoff: None,
+            keep_marker: false,
+            model_phase: ModelPhase::Skipped,
+            model_execution: ModelExecution::default(),
             room_recompute: None,
             room_generation_at_start: None,
             room_calculator: None,
@@ -494,16 +653,12 @@ pub(crate) async fn run_one_batch(
         ACTIVE_DATA_TASK
         .scope(active_context, async {
             match refresh_candidate(&job).await {
-                Ok(mut cand) => {
-                    // A recovery Task is pinned to the applied/model gap observed when it
-                    // was queued. A later SAVEWORK becomes (or merges into) an ApplyWindow;
-                    if job.intent == BatchIntent::ModelOnly {
-                        cand.file_latest_sesno = job.end_sesno;
-                    }
+                Ok(cand) => {
                     if let Some(frozen) = cand.frozen.as_ref() {
                         match frozen.commit_token_json() {
                             Ok(token) => {
                                 mgr.increment.record_frozen_source(job.dbnum, true, token.clone());
+                                job.frozen_source_token = Some(token.clone());
                                 update_active_frozen_source_token(Some(token));
                             }
                             Err(error) => {
@@ -515,9 +670,14 @@ pub(crate) async fn run_one_batch(
                                     warnings: vec![format!(
                                         "序列化文件轮次冻结源失败: {error:#}"
                                     )],
+                                    model_progress: Default::default(),
                                     model_verdict: None,
                                     model_caught_up_at: None,
-                                    initialization_closed_task: false,
+                                    remainder_task_id: None,
+                                    source_handoff: None,
+                                    keep_marker: false,
+                                    model_phase: ModelPhase::Skipped,
+                                    model_execution: ModelExecution::default(),
                                     room_recompute: None,
                                     room_generation_at_start: None,
                                     room_calculator: None,
@@ -549,6 +709,16 @@ pub(crate) async fn run_one_batch(
                         end_sesno_time,
                     );
                     job.apply_frozen_end(cand.file_latest_sesno, &absorbed);
+                    if job.requests_full_model() && let Some(source)=cand.frozen.clone() {
+                        match crate::runtime_exec::model_rebuild::claim(job.dbnum,&job.task_id,source).await {
+                            Ok(Some(req))=>{
+                                let _=rebuild_fence.set((req.revision.clone(),req.target_sesno));
+                                rebuild_request=Some(req);
+                            }
+                            Ok(None)=>{}
+                            Err(e)=>return super::failed_window_result(&job,&mut warnings,&format!("重建请求复核未通过: {e:#}")),
+                        }
+                    }
                     if job.db_type.eq_ignore_ascii_case("DESI") {
                         crate::runtime_exec::task_effects::open(
                             job.dbnum,
@@ -576,7 +746,8 @@ pub(crate) async fn run_one_batch(
                     } else {
                         "data_parse"
                     });
-                    execute_frozen_batch(
+                    let pinned = cand.frozen.clone();
+                    let mut result = execute_frozen_batch(
                         TaskEnv::process(),
                         mgr,
                         registry,
@@ -585,9 +756,32 @@ pub(crate) async fn run_one_batch(
                         &progress,
                         &mut warnings,
                     )
-                    .await
+                    .await;
+                    // 外部程序也能替换自有库。仅在本轮未成功且冻结文件确已换代时排接替任务。
+                    if matches!(result.status, ManualUpdateStatus::Failed | ManualUpdateStatus::Partial)
+                        && !result.keep_marker && result.source_handoff.is_none()
+                        && let Some(source) = pinned
+                        && let Err(error) = source.verify_path_identity()
+                    {
+                        match schedule_frozen_source_replacement(&mgr.increment, &job, &error).await {
+                            Ok(Some((task, message))) => {
+                                replacement_task = Some(task);
+                                result.warnings.push(message);
+                            }
+                            Ok(None) => {}
+                            Err(e) => result.warnings.push(format!("冻结源接替失败，保留原失败记录：{e:#}")),
+                        }
+                    }
+                    result
                 }
                 Err(error) => {
+                    let prior = job.frozen_source_token.as_deref()
+                        .and_then(|t| aios_e3d_record::frozen_source::FrozenSource::from_commit_token_json(t).ok());
+                    if let Some(result) = super::handoff_before_write(
+                        TaskEnv::process(), &mgr.increment, &job, &error, prior, &mut warnings,
+                    ).await {
+                        return result;
+                    }
                     let replacement = schedule_frozen_source_replacement(
                         &mgr.increment,
                         &job,
@@ -610,7 +804,10 @@ pub(crate) async fn run_one_batch(
                     );
                     warnings.push(format!("冻结批次重扫失败: {error:#}"));
                     match replacement {
-                        Ok(Some(message)) => warnings.push(message),
+                        Ok(Some((task, message))) => {
+                            replacement_task = Some(task);
+                            warnings.push(message);
+                        }
                         Ok(None) => {}
                         Err(replace_error) => warnings.push(format!(
                             "冻结源替代轮次建立失败，保留原轮次等待重试: {replace_error:#}"
@@ -622,9 +819,14 @@ pub(crate) async fn run_one_batch(
                         batch: None,
                         units: Vec::new(),
                         warnings: std::mem::take(&mut warnings),
+                        model_progress: Default::default(),
                         model_verdict: None,
                         model_caught_up_at: None,
-                        initialization_closed_task: false,
+                        remainder_task_id: None,
+                        source_handoff: None,
+                        keep_marker: false,
+                        model_phase: ModelPhase::Skipped,
+                        model_execution: ModelExecution::default(),
                         room_recompute: None,
                         room_generation_at_start: None,
                         room_calculator: None,
@@ -636,22 +838,41 @@ pub(crate) async fn run_one_batch(
         .await
     };
 
+    #[cfg(feature = "collab_relay")]
+    drop(source_guard);
+    let mut result = result;
+    if let Some(next) = &replacement_task {
+        result.remainder_task_id = Some(next.clone());
+    }
+    let coverage = job.has_model_request().then(|| model_request_receipt(&mut result));
     let state = match result.status {
+        _ if replacement_task.is_some() || result.source_handoff.is_some() => TaskState::Yielded,
         ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate => TaskState::Succeeded,
         ManualUpdateStatus::Partial => TaskState::Partial,
         ManualUpdateStatus::Failed => TaskState::Failed,
     };
     let batch_status = result.batch.as_ref().map(|batch| batch.status.clone());
+    let applied_batch = result.batch.as_ref().filter(|batch| batch.status == BatchStatus::Applied);
     let mut failure_streak = None;
     let retriable = retriable_root_failures(&result.units);
-    let booking = data_failure_booking(job.intent, state, batch_status, retriable);
+    let waiting = job.intent == BatchIntent::ModelOnly && result.model_progress.waiting_for_input();
+    if result.model_progress.model_pending_reason
+        == Some(aios_increment::model_completion::ModelPendingReason::TypeRestricted)
+    {
+        crate::model_domain::model_type_scope::remember_deferred(job.dbnum, observed_end_sesno);
+    }
+    let booking = if state == TaskState::Yielded || waiting {
+        DataFailureBooking::Untouched
+    } else {
+        data_failure_booking(job.intent, state, batch_status, retriable)
+    };
     // 失败账上记的那句「这一次败在哪」：只跑模型的任务先看本任务的单元清单（GitHub #154——哪个根、什么错
     // 只在那里），没有失败的根才取告警的最后一条；带数据窗口的任务照旧只取告警的最后一条。
     let last_failure =
         ledger_failure_sentence(job.dbnum, job.intent, &result.units, &result.warnings);
     // 整库重排的次数上限（[`capped_booking`]）：败在还会重试的根上本来不停跑，但从没盖过模型水位的库每次重试都是
-    let whole_library_run = (booking == DataFailureBooking::Untouched
-        && whole_library_model_only(&job))
+    let whole_library_run = (!waiting && state != TaskState::Yielded && booking == DataFailureBooking::Untouched
+        && job.intent == BatchIntent::ModelOnly && job.requests_full_model())
     .then(|| {
         mgr.increment
             .note_whole_library_failure(job.dbnum, observed_end_sesno, &last_failure)
@@ -684,6 +905,7 @@ pub(crate) async fn run_one_batch(
                 .record_failure_barrier(job.epoch_id, park_cause, streak, blocker);
             failure_streak = Some(streak);
         }
+        DataFailureBooking::Untouched if waiting || state == TaskState::Yielded => {}
         DataFailureBooking::Untouched => {
             // `ModelOnly` 败在还会重试的根上（GitHub #72 / ADR-090 D1）：数据批次连败账原样不动，退避到期由
             let unfinished = result
@@ -716,34 +938,78 @@ pub(crate) async fn run_one_batch(
         }
         DataFailureBooking::Clear => {
             mgr.increment.reset_batch_failure(job.dbnum);
-            mgr.increment
-                .note_essential_applied(job.dbnum, observed_end_sesno);
+            // 截窗后文件右端可能还没提交。必备库进度与窗口去重使用同一份数据回执。
+            if let Some(batch) = applied_batch {
+                mgr.increment.note_essential_applied(job.dbnum, batch.end_sesno);
+            } else if result.status == ManualUpdateStatus::UpToDate && result.batch.is_none() {
+                mgr.increment.note_essential_applied(job.dbnum, observed_end_sesno);
+            }
         }
     }
     if job.intent == BatchIntent::ApplyWindow
-        && result
-            .batch
-            .as_ref()
-            .is_some_and(|batch| batch.status == BatchStatus::Applied)
+        && let Some(batch) = applied_batch
         && job.start_sesno > 0
-        && observed_end_sesno >= job.start_sesno
+        && batch.end_sesno >= job.start_sesno
     {
         mgr.increment.note_completed_apply_window(
             job.dbnum,
             job.start_sesno.saturating_sub(1),
-            observed_end_sesno,
+            batch.end_sesno,
         );
     } else if job.intent == BatchIntent::Reinitialize {
         mgr.increment.clear_completed_apply_window(job.dbnum);
     }
-    let result_json = serde_json::to_value(&result).unwrap_or_default();
+    // Record geometry success before downgrading the user-visible receipt.
+    // Room debt is retried by the room sweeper, never by the model failure ledger.
+    let geometry_completed = state == TaskState::Succeeded && result.model_phase != ModelPhase::Skipped
+        && result.remainder_task_id.is_none() && job.db_type.eq_ignore_ascii_case("DESI");
+    let pending = job.db_type.eq_ignore_ascii_case("DESI")
+        .then(||crate::room::pending::reason(job.dbnum)).flatten();
+    let state = if geometry_completed && pending.is_some() {
+        result.status = ManualUpdateStatus::Partial;
+        TaskState::Partial
+    } else {state};
+    let mut result_json = serde_json::to_value(&result).unwrap_or_default();
+    result_json["geometry_completed"] = geometry_completed.into();
+    result_json["room_pending"] = pending.is_some().into();
+    if let Some(reason) = pending {
+        result_json["room_pending_reason"] = reason.into();
+    }
+    if let (Some(end), Some(next)) = (result.source_handoff, &result.remainder_task_id) {
+        result_json["status"] = "yielded".into();
+        result_json["yield_reason"] = "source_advanced".into();
+        result_json["frozen_sesno"] = job.end_sesno.into();
+        result_json["successor_sesno"] = end.into();
+        result_json["superseded_by"] = next.clone().into();
+        registry.link_handoff(&task_id, next);
+        println!("[增量] source_advanced dbnum={} task={task_id} frozen={} successor={next} end={end}", job.dbnum, job.end_sesno);
+    }
+    if let Some(receipt) = coverage {
+        if let Some(fields) = result_json.as_object_mut() {
+            fields.extend(receipt);
+        }
+    }
+    if let Some(next) = &replacement_task {
+        println!("[增量] 冻结源已替换 dbnum={} task={task_id} 后继任务={next}", job.dbnum);
+        result_json["status"] = "yielded".into();
+        result_json["yield_reason"] = "source_replaced".into();
+        result_json["replacement_task_id"] = next.clone().into();
+        result_json["superseded_by"] = next.clone().into();
+        registry.link_handoff(&task_id, next);
+    }
+    if let Some(req)=rebuild_request.as_ref() {
+        if let (Some(fields),Ok(serde_json::Value::Object(receipt))) =
+            (result_json.as_object_mut(),serde_json::to_value(req)) {
+            fields.extend(receipt);
+        }
+        if result.remainder_task_id.is_none() && !geometry_completed && !result.keep_marker && !waiting {
+            crate::runtime_exec::model_rebuild::retry_after_failure(job.dbnum,req).await;
+        }
+    }
     delay_before_registry_finish(job.dbnum, enqueued_end_sesno).await;
+    crate::runtime_exec::increment_host::rebuild::task_ended(job.dbnum, &task_id, None);
     mgr.increment.finish(job.dbnum);
-    if let Some(batch) = result
-        .batch
-        .as_ref()
-        .filter(|batch| batch.status == BatchStatus::Applied)
-    {
+    if let Some(batch) = applied_batch {
         if let Some((sync_start, sync_start_time, sync_end, sync_end_time)) =
             applied_window_sync_bounds(batch)
         {
@@ -799,22 +1065,22 @@ pub(crate) async fn run_one_batch(
         );
     }
     // 紧跟完成行：人在控制台上找的锚点是「执行完毕 … 状态=failed」，原因就该
-    if matches!(state, TaskState::Failed | TaskState::Partial) {
-        let batch_message = result
-            .batch
-            .as_ref()
-            .and_then(|batch| batch.message.as_deref());
+    if geometry_completed && state==TaskState::Partial {
+        println!("[增量] dbnum={} task={task_id} 几何完成，等待房间补算",job.dbnum);
+        crate::room::recompute::trigger_immediate_debt_sweep();
+    } else if matches!(state, TaskState::Failed | TaskState::Partial) {
+        let batch = result.batch.as_ref();
         for line in render_failure_reason_lines(
             job.dbnum,
             &task_id,
-            batch_message,
+            batch,
             &result.units,
             &result.warnings,
         ) {
             println!("{line}");
         }
         // 控制台那份会被下一轮冷启动的阶段日志冲掉，回执活不过重启。同一句话
-        let (reason, reason_from) = failure_reason(batch_message, &result.units, &result.warnings);
+        let (reason, reason_from) = failure_reason(batch, &result.units, &result.warnings);
         let entry = registry.get(&task_id);
         let died_at = entry.as_ref().and_then(|entry| entry.current_stage.clone());
         let (steps, steps_dropped) = entry

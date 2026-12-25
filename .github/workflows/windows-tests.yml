@@ -37,11 +37,8 @@ name: Windows tests
 
 on:
   push:
-    # `refactor` 是本地/日常主线的分支名（远端同名分支落后于 `gen-model-refactor`）。
-    # 之前只列了 `gen-model-refactor`，往 `refactor` 推不会触发 CI——2026-10-29 之前
-    # 这个 workflow 从来没在这个分支上跑过，四道门（--locked、rg、BOM、vendor 联接）
-    # 全坏着也没人发现。两个名字都留着，谁推都跑。
-    branches: [refactor, gen-model-refactor, main, e3d-direct]
+    # 新主线与仍在维护的旧分支都运行相同的 Windows 回归。
+    branches: [dissolve-fast-model-v2, refactor, gen-model-refactor, main, e3d-direct]
   pull_request:
   workflow_dispatch:
 
@@ -186,6 +183,15 @@ jobs:
             'web/public/pkg/rs-plant.d.ts',
             'web/public/pkg/rs-plant_bg.wasm',
             'web/public/pkg/rs-plant_bg.wasm.d.ts',
+            'web/public/pkg/rs-plant_bg.wasm.br',
+            'web/public/pkg/first-frame.js',
+            'web/public/pkg/rs-plant-webgl2.js',
+            'web/public/pkg/rs-plant-webgl2.d.ts',
+            'web/public/pkg/rs-plant-webgpu.js',
+            'web/public/pkg/rs-plant-webgpu.d.ts',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm.d.ts',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm.br',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf',
@@ -383,10 +389,13 @@ jobs:
           --features project_hd
           -- --nocapture
 
-      # L2 回放 harness（TH-5 / R1）：CI 只保编译与离线自测——14 条回放链已拆为独立 #[ignore]
-      # 用例，无 AIOS_REPLAY_PROJECT_ROOT 且不带 --include-ignored 时输出 `12 passed; 0 failed; 14 ignored`
-      # （含 DECLARED 与 cases/*.json 双向一致性钉，不再假绿）。
-      # 这一步让 tests/increment_replay/ 的改动在 PR 上先过编译，不再只在本机才暴露。
+      # 真实回放需要影子工程，CI 运行离线断言及 DECLARED 与 cases/*.json 的双向核对。
+      - name: Verify incremental queue, bounded schedules and stress tests
+        shell: pwsh
+        run: >-
+          cargo test --locked -p aios-increment --lib
+          --test formal_control_plane_bmc --test stress_control_plane
+
       - name: Compile and self-test the increment replay harness
         shell: pwsh
         run: >-
@@ -456,6 +465,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Test-PortableRvm.ps1 failed ($LASTEXITCODE)" }
           pwsh -NoProfile -File scripts/e3d/increment_suite/Test-AmsIncrementCoverage.ps1
           if ($LASTEXITCODE -ne 0) { throw "Test-AmsIncrementCoverage.ps1 failed ($LASTEXITCODE)" }
+          pwsh -NoProfile -File scripts/e3d/increment_suite/web/Test-WebAssets.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw "Web replay self-test failed ($LASTEXITCODE)" }
           python -m unittest tests/python/test_increment_budget.py tests/python/test_portable_increment.py tests/python/test_repo_invariants.py
           if ($LASTEXITCODE -ne 0) { throw "Python offline increment unit tests failed ($LASTEXITCODE)" }
           python scripts/e3d/increment_suite/tools/migrate_portable_batch2.py --check
@@ -563,6 +574,15 @@ jobs:
             'web/public/pkg/rs-plant.d.ts',
             'web/public/pkg/rs-plant_bg.wasm',
             'web/public/pkg/rs-plant_bg.wasm.d.ts',
+            'web/public/pkg/rs-plant_bg.wasm.br',
+            'web/public/pkg/first-frame.js',
+            'web/public/pkg/rs-plant-webgl2.js',
+            'web/public/pkg/rs-plant-webgl2.d.ts',
+            'web/public/pkg/rs-plant-webgpu.js',
+            'web/public/pkg/rs-plant-webgpu.d.ts',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm.d.ts',
+            'web/public/pkg/rs-plant-webgpu_bg.wasm.br',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-55-Regular.ttf',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-65-Medium.ttf',
             'web/public/assets/fonts/AlibabaPuHuiTi-2-75-SemiBold.ttf',
@@ -791,6 +811,11 @@ jobs:
               throw "PowerShell syntax error in $($f.FullName): $msg"
             }
           }
+          $tempRoot = [IO.Path]::GetFullPath($env:RUNNER_TEMP).TrimEnd('\')
+          if ($tempRoot -notmatch '^[D-Z]:\\') { throw "Stack tests require a non-system drive" }
+          $tempDir = Join-Path $tempRoot 'stack-tests'
+          [void][IO.Directory]::CreateDirectory($tempDir)
+          $env:TEMP = $env:TMP = $env:TMPDIR = $tempDir
           pwsh -NoProfile -File scripts\stack\tests\Run-StackTests.ps1
           if ($LASTEXITCODE -ne 0) { throw "Run-StackTests.ps1 (pwsh) failed ($LASTEXITCODE)" }
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\stack\tests\Run-StackTests.ps1

@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use surrealdb::{Surreal, engine::any::Any};
+use tokio::sync::mpsc;
 
 use crate::sul_db_link::{LinkHandle, LinkLost};
 
 /// 属性 lane 的有界队列容量：解析最多领先写者这么多笔事务。
-pub(crate) const QUEUE_CAPACITY: usize = 100;
+pub(crate) const QUEUE_CAPACITY: usize = 8;
+pub(crate) use super::write_budget::{queued_bytes, queue_stats};
 /// 模型 lane 的有界队列深度（按片计）：一片在库里写、一片渲好等着、生成侧在攒第三片（ADR-077 D9）。
 pub(crate) const MODEL_LANE_DEPTH: usize = 2;
 
@@ -27,6 +29,11 @@ const TRANSACTION_TIMEOUT_CAP: Duration = Duration::from_secs(180);
 const CONFLICT_ATTEMPTS: usize = 16;
 /// 超时之后再试几次。超时不是冲突：库那头可能已经在做，重试是赌它这次能回来，赌一次就够。
 const TIMEOUT_RETRIES: usize = 1;
+/// 允许在写的一笔耗完两次执行期限，另留一次小事务的调度余量。
+pub(crate) const ENQUEUE_TIMEOUT: Duration = Duration::from_secs(
+    TRANSACTION_TIMEOUT_CAP.as_secs() * (TIMEOUT_RETRIES as u64 + 1)
+        + TRANSACTION_BASE_TIMEOUT.as_secs(),
+);
 
 /// 一笔事务的期限：30 s 是小事务的口径，每 MiB SQL 加 8 s，上限 180 s（`publication_timeout_for` 的口径）。
 pub(crate) fn transaction_timeout(sql_bytes: usize) -> Duration {
@@ -68,6 +75,77 @@ impl WriteJob {
     pub(crate) fn in_segment(mut self, segment: WriteSegment) -> Self {
         self.segment = segment;
         self
+    }
+}
+
+/// 附着于排队与执行中的事务，供调用方延长资源保护期，写者无需知道资源类型。
+type WriteLifetime = Arc<dyn std::fmt::Debug + Send + Sync>;
+
+/// 许可只跟随通道中的事务，公开的 WriteJob 仍可独立构造和比较。
+#[derive(Debug)]
+pub(crate) struct QueuedJob {
+    job: WriteJob,
+    _charge: super::write_budget::Charge,
+    // 前台被取消后写者仍可排空已接收的事务，快照须等最后一笔结束。
+    _lifetime: Option<WriteLifetime>,
+}
+
+impl std::borrow::Borrow<WriteJob> for QueuedJob {
+    fn borrow(&self) -> &WriteJob { &self.job }
+}
+
+#[derive(Clone)]
+pub(crate) struct LaneSender {
+    sender: mpsc::Sender<QueuedJob>,
+    lifetime: Option<WriteLifetime>,
+}
+
+impl LaneSender {
+    pub(crate) fn channel(capacity: usize) -> (Self, mpsc::Receiver<QueuedJob>) {
+        let (sender, receiver) = mpsc::channel(capacity.max(1));
+        (Self { sender, lifetime: None }, receiver)
+    }
+
+    pub(crate) fn with_lifetime(mut self, lifetime: WriteLifetime) -> Self {
+        self.lifetime = Some(lifetime);
+        self
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.sender.closed().await;
+    }
+
+    pub(crate) async fn send_async(&self, job: WriteJob) -> anyhow::Result<()> {
+        self.enqueue(job, &super::write_budget::BUDGET).await
+    }
+
+    async fn enqueue(
+        &self,
+        mut job: WriteJob,
+        budget: &'static super::write_budget::WriteBudget,
+    ) -> anyhow::Result<()> {
+        let bytes = job.sql.len();
+        // 不把上游为拼接 SQL 预留的多余容量带进队列。
+        job.sql.shrink_to_fit();
+        let send = async {
+            let charge = tokio::select! {
+                biased;
+                () = self.closed() => anyhow::bail!("写入通道已关闭"),
+                charge = budget.reserve(bytes) => charge,
+            };
+            self.sender
+                .send(QueuedJob {
+                    job,
+                    _charge: charge,
+                    _lifetime: self.lifetime.clone(),
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("写入通道已关闭"))
+        };
+        // 预算和队列共用同一期限。取消等待会同时释放许可和快照保护。
+        tokio::time::timeout(ENQUEUE_TIMEOUT, send)
+            .await
+            .map_err(|_| anyhow::anyhow!("写入等待超时（{ENQUEUE_TIMEOUT:?}，SQL {bytes} 字节）"))?
     }
 }
 
@@ -261,7 +339,7 @@ where
 /// 库由调用方给（测试对一次性 `mem://` 实例用）。过去还有一个取本进程 `SUL_DB` 的包装，
 pub(crate) fn spawn_writer_on(
     db: Surreal<Any>,
-    receiver: flume::Receiver<WriteJob>,
+    receiver: mpsc::Receiver<impl std::borrow::Borrow<WriteJob> + Send + Sync + 'static>,
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
@@ -278,7 +356,7 @@ pub(crate) fn spawn_writer_on(
 /// [`spawn_writer_on`] 的本体，「发一笔」由调用方给：测试注入永不返回的 future，模拟请求挂在断了的连接上。
 fn spawn_writer_with<S, F>(
     send: S,
-    receiver: flume::Receiver<WriteJob>,
+    mut receiver: mpsc::Receiver<impl std::borrow::Borrow<WriteJob> + Send + Sync + 'static>,
     context: &'static str,
     on_error: OnWriteError,
     written_units: Arc<AtomicU64>,
@@ -300,20 +378,22 @@ where
                 biased;
                 () = link.until_down() => {
                     let lost = LinkLost::from_status(&link.current(), format!("{context} 停收"));
-                    give_up(&mut outcome, &receiver, context, lost);
+                    give_up(&mut outcome, &mut receiver, context, lost);
                     break;
                 }
-                received = receiver.recv_async() => match received {
-                    Ok(job) => job,
-                    Err(_) => break,
+                received = receiver.recv() => match received {
+                    Some(job) => job,
+                    None => break,
                 },
             };
             drop(idle);
             if outcome.errors > 0 && on_error == OnWriteError::StopWriting {
                 continue;
             }
+            crate::surreal_retry::pace_write().await;
             let _busy = crate::bench_probe::span(probe_execute);
-            match execute_job(&send, &job, context, &link, &mut outcome).await {
+            let job: &WriteJob = std::borrow::Borrow::borrow(&job);
+            match execute_job(&send, job, context, &link, &mut outcome).await {
                 Ok(()) => {
                     outcome.transactions += 1;
                     outcome.bytes += job.sql.len();
@@ -324,7 +404,7 @@ where
                 }
                 Err(JobFailure::Failed(error)) => outcome.record(context, error),
                 Err(JobFailure::LinkLost(lost)) => {
-                    give_up(&mut outcome, &receiver, context, lost);
+                    give_up(&mut outcome, &mut receiver, context, lost);
                     last_write_done = Some(started.elapsed());
                     break;
                 }
@@ -348,15 +428,18 @@ fn lane_probe_steps(context: &'static str) -> (&'static str, &'static str) {
 }
 
 /// 库连接断了：记一笔失败、记下这次断开，队里已有的非阻塞取出计入 `abandoned`。调用方随即结束写者，
-fn give_up(outcome: &mut WriterOutcome, receiver: &flume::Receiver<WriteJob>, context: &str, lost: LinkLost) {
+fn give_up<J>(outcome: &mut WriterOutcome, receiver: &mut mpsc::Receiver<J>, context: &str, lost: LinkLost) {
     outcome.record(context, anyhow::Error::new(lost.clone()));
     outcome.link_lost = Some(lost);
-    outcome.abandoned += receiver.drain().count();
+    receiver.close();
+    while receiver.try_recv().is_ok() {
+        outcome.abandoned += 1;
+    }
 }
 
 /// 收尾写入管线：先关闭 sender、等写者把队列排空，再把账交出去。
-pub(crate) async fn drain_writer(
-    sender: flume::Sender<WriteJob>,
+pub(crate) async fn drain_writer<J>(
+    sender: mpsc::Sender<J>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
 ) -> WriterOutcome {
     drop(sender);
@@ -373,7 +456,7 @@ pub(crate) async fn drain_writer(
 /// 一条写入 lane：一条有界 channel + 一个单写者。属性 / 模型各一条，不同 lane 并发、同 lane 串行。
 pub struct Lane {
     name: &'static str,
-    sender: Option<flume::Sender<WriteJob>>,
+    sender: Option<LaneSender>,
     writer: tokio::task::JoinHandle<WriterOutcome>,
     written_units: Arc<AtomicU64>,
     written_dependency: Arc<AtomicU64>,
@@ -388,7 +471,7 @@ impl Lane {
         on_error: OnWriteError,
         link: LinkHandle,
     ) -> Self {
-        let (sender, receiver) = flume::bounded::<WriteJob>(capacity.max(1));
+        let (sender, receiver) = LaneSender::channel(capacity);
         let written_units = Arc::new(AtomicU64::new(0));
         let written_dependency = Arc::new(AtomicU64::new(0));
         Self {
@@ -417,7 +500,7 @@ impl Lane {
     pub(crate) fn written_dependency(&self) -> Arc<AtomicU64> { self.written_dependency.clone() }
 
     /// 给生产者的那一头。`drain` 之后再调是编程错误。
-    pub(crate) fn sender(&self) -> flume::Sender<WriteJob> {
+    pub(crate) fn sender(&self) -> LaneSender {
         self.sender
             .clone()
             .expect("a persist lane hands out senders only before it is drained")
@@ -426,7 +509,7 @@ impl Lane {
     /// 关掉自己那一份 sender、等写者排空、交账。生产者手里 clone 出去的 sender 也得先掉，
     pub(crate) async fn drain(mut self) -> WriterOutcome {
         let sender = self.sender.take().expect("a persist lane is drained exactly once");
-        let outcome = drain_writer(sender, self.writer).await;
+        let outcome = drain_writer(sender.sender, self.writer).await;
         log::info!("{}", outcome.summary(self.name));
         outcome
     }
@@ -437,6 +520,66 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::store_ops::write_budget::WriteBudget;
+
+    #[tokio::test]
+    async fn a_lane_charges_utf8_bytes_and_releases_after_the_writer_drops_the_job() {
+        static BUDGET: WriteBudget = WriteBudget::new(16);
+        let (sender, mut receiver) = LaneSender::channel(1);
+        let mut sql = String::with_capacity(1024);
+        sql.push_str("测试");
+        sender.enqueue(WriteJob::new(sql, "wide"), &BUDGET).await.unwrap();
+        assert_eq!(BUDGET.available(), 10);
+        let writing = receiver.recv().await.unwrap();
+        assert_eq!(writing.job.sql, "测试");
+        assert_eq!(BUDGET.available(), 10);
+        drop(writing);
+        assert_eq!(BUDGET.available(), 16);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_lane_times_out_without_a_late_write_or_leaked_permit() {
+        static BUDGET: WriteBudget = WriteBudget::new(8);
+        let (sender, mut receiver) = LaneSender::channel(1);
+        let lifetime = Arc::new(());
+        let sender = sender.with_lifetime(lifetime.clone());
+        sender.enqueue(WriteJob::new("one", "1"), &BUDGET).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let err = sender.enqueue(WriteJob::new("two", "2"), &BUDGET).await.unwrap_err();
+        assert!(err.to_string().contains("超时"), "{err}");
+        assert!(start.elapsed() >= ENQUEUE_TIMEOUT);
+        assert_eq!(BUDGET.available(), 5);
+        drop(sender);
+        assert_eq!(Arc::strong_count(&lifetime), 2);
+        assert_eq!(receiver.recv().await.unwrap().job.sql, "one");
+        assert!(receiver.recv().await.is_none());
+        assert_eq!(BUDGET.available(), 8);
+        assert_eq!(Arc::strong_count(&lifetime), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn oversized_waiters_cancel_on_timeout_and_writer_exit_across_lanes() {
+        static BUDGET: WriteBudget = WriteBudget::new(4);
+        let (first, mut rx) = LaneSender::channel(1);
+        let (second, other) = LaneSender::channel(1);
+        first.enqueue(WriteJob::new("large", "first"), &BUDGET).await.unwrap();
+        let writing = rx.recv().await.unwrap();
+        assert_eq!(BUDGET.available(), 0);
+        let blocked = || second.enqueue(WriteJob::new("large", "second"), &BUDGET);
+        assert!(blocked().await.unwrap_err().to_string().contains("超时"));
+        let mut pending = Box::pin(blocked());
+        assert!(futures::poll!(&mut pending).is_pending());
+        let start = tokio::time::Instant::now();
+        drop(other);
+        assert!(pending.await.unwrap_err().to_string().contains("关闭"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        drop(writing);
+        assert_eq!(BUDGET.available(), 4);
+        first.enqueue(WriteJob::new("next", "third"), &BUDGET).await.unwrap();
+        assert_eq!(rx.recv().await.unwrap().job.sql, "next");
+        assert_eq!(BUDGET.available(), 4);
+    }
 
     async fn database(label: &str) -> Surreal<Any> {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -480,16 +623,16 @@ mod tests {
     #[tokio::test]
     async fn drain_writer_waits_for_the_writer_to_consume_everything() {
         const MESSAGES: usize = 8;
-        let (sender, receiver) = flume::bounded::<WriteJob>(MESSAGES);
+        let (sender, mut receiver) = mpsc::channel::<WriteJob>(MESSAGES);
         for i in 0..MESSAGES {
-            sender.send(pe_job(1, i)).unwrap();
+            sender.try_send(pe_job(1, i)).unwrap();
         }
         let consumed = Arc::new(AtomicUsize::new(0));
         let writer_consumed = consumed.clone();
         let writer = tokio::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(80)).await;
             let mut seen = 0usize;
-            while receiver.recv_async().await.is_ok() {
+            while receiver.recv().await.is_some() {
                 seen += 1;
             }
             writer_consumed.store(seen, Ordering::SeqCst);
@@ -502,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn drain_writer_reports_a_panicked_writer_as_a_failure() {
-        let (sender, receiver) = flume::bounded::<WriteJob>(1);
+        let (sender, receiver) = mpsc::channel::<WriteJob>(1);
         let writer = tokio::task::spawn(async move {
             drop(receiver);
             panic!("writer died");
@@ -744,7 +887,7 @@ mod tests {
             let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
             manual.up();
             let sent = Arc::new(AtomicUsize::new(0));
-            let (sender, receiver) = flume::bounded::<WriteJob>(4);
+            let (sender, receiver) = mpsc::channel::<WriteJob>(4);
             let writer = spawn_writer_with(
                 hanging_send(&sent),
                 receiver,
@@ -755,7 +898,7 @@ mod tests {
                 link,
             );
             for n in 0..3 {
-                sender.send_async(pe_job(8, n)).await.unwrap();
+                sender.send(pe_job(8, n)).await.unwrap();
             }
             while sent.load(Ordering::SeqCst) < 1 {
                 tokio::task::yield_now().await;
@@ -773,7 +916,7 @@ mod tests {
             assert_eq!(outcome.abandoned, 2, "{on_error:?}");
             assert_eq!(outcome.transactions, 0);
             assert_eq!(sent.load(Ordering::SeqCst), 1, "排着的不许再发");
-            assert!(sender.send_async(pe_job(8, 9)).await.is_err(), "{on_error:?}: 写者停收之后 send 要立刻报错");
+            assert!(sender.send(pe_job(8, 9)).await.is_err(), "{on_error:?}: 写者停收之后 send 要立刻报错");
         }
     }
 
@@ -782,7 +925,7 @@ mod tests {
         let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
         manual.down();
         let sent = Arc::new(AtomicUsize::new(0));
-        let (sender, receiver) = flume::bounded::<WriteJob>(4);
+        let (sender, receiver) = mpsc::channel::<WriteJob>(4);
         let writer = spawn_writer_with(
             hanging_send(&sent),
             receiver,
@@ -797,7 +940,7 @@ mod tests {
         assert!(outcome.link_lost.is_some());
         assert_eq!((outcome.errors, outcome.abandoned), (1, 0));
         assert_eq!(sent.load(Ordering::SeqCst), 0);
-        assert!(sender.send_async(pe_job(8, 0)).await.is_err());
+        assert!(sender.send(pe_job(8, 0)).await.is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -805,7 +948,7 @@ mod tests {
         let (link, manual) = LinkHandle::manual(crate::sul_db_link::SETTLE);
         manual.up();
         let written = Arc::new(AtomicU64::new(0));
-        let (sender, receiver) = flume::bounded::<WriteJob>(4);
+        let (sender, receiver) = mpsc::channel::<WriteJob>(4);
         let writer = spawn_writer_with(
             |_sql: String| std::future::ready(Ok::<(), anyhow::Error>(())),
             receiver,
@@ -815,7 +958,7 @@ mod tests {
             Arc::new(AtomicU64::new(0)),
             link,
         );
-        sender.send_async(pe_job(8, 0).with_units(1)).await.unwrap();
+        sender.send(pe_job(8, 0).with_units(1)).await.unwrap();
         while written.load(Ordering::Relaxed) < 1 {
             tokio::task::yield_now().await;
         }
@@ -824,7 +967,7 @@ mod tests {
             .await.expect("空等时断开，写者自己收工").expect("writer joins");
         assert_eq!(outcome.transactions, 1);
         assert!(outcome.link_lost.is_some());
-        assert!(sender.send_async(pe_job(8, 1)).await.is_err());
+        assert!(sender.send(pe_job(8, 1)).await.is_err());
     }
 
     #[test]

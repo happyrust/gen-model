@@ -190,7 +190,7 @@ pub fn lines_to_glb(points: &[f32]) -> anyhow::Result<Vec<u8>> {
 }
 
 /// `geo_hash` 合法字符集：内容寻址键只由数字、字母与下划线组成。
-pub use aios_database::fast_model::e3d_mesh_store::is_valid_mesh_key as is_valid_geo_hash;
+pub use aios_database::model::mesh_store::is_valid_mesh_key as is_valid_geo_hash;
 
 fn pad_to_4(bytes: &mut Vec<u8>, filler: u8) {
     while bytes.len() % 4 != 0 {

@@ -31,6 +31,7 @@ param(
     [switch]$WhatIf,
     [switch]$DryRun,
     [switch]$NoInit,
+    [switch]$AllowLowMemoryOnce,
     # 房间参照模型有缺口（degraded）时仍继续初始化。缺省遇到缺口就停下。
     [switch]$AllowDegradedRooms,
     # status 把同一份结果写成 JSON（在原有字段上多一个 rooms；没有房间状态时 rooms 为 null）。
@@ -45,7 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.5.9'
+$script:StackVersion = '0.6.1'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null
@@ -338,10 +339,13 @@ function Get-StackConfig([string]$Path) {
 
     $project = Get-Opt $raw 'project'
     Assert-KnownKeys $project 'project' @('e3d_root', 'name', 'dir', 'code', 'mdb', 'e3d_version')
-    Assert-Required $project 'project' @('e3d_root', 'name', 'code', 'e3d_version')
+    Assert-Required $project 'project' @('e3d_root', 'code', 'e3d_version')
     foreach ($k in 'e3d_root', 'name', 'dir', 'mdb', 'e3d_version') { Assert-Type $project 'project' $k 'string' }
     Assert-Type $project 'project' 'code' 'int'
     $projectDirOpt = ([string](Get-Opt $project 'dir' '')).Trim()
+    $projectName = ([string](Get-Opt $project 'name' '')).Trim()
+    if (-not $projectName) { $projectName = $projectDirOpt }
+    if (-not $projectName) { Stop-Stack '配置 [project] 缺必填项「name」（也没有可回退的 dir）' 2 }
     if ($projectDirOpt -and ($projectDirOpt -match '[\\/:\x00-\x1f"]' -or $projectDirOpt -eq '.' -or $projectDirOpt -eq '..')) {
         Stop-Stack "配置$(Get-LineText 'project' 'dir')[project] dir 只能是一段文件夹名字（不带斜杠、冒号或控制字符），现在是「$projectDirOpt」" 2
     }
@@ -353,10 +357,12 @@ function Get-StackConfig([string]$Path) {
     Assert-Type $listen 'listen' 'loopback_only' 'bool'
 
     $database = Get-Opt $raw 'database'
-    Assert-KnownKeys $database 'database' @('enabled', 'exe', 'host', 'port', 'user', 'password', 'data_dir', 'env')
+    Assert-KnownKeys $database 'database' @('enabled', 'exe', 'host', 'port', 'user', 'password', 'data_dir', 'memory_limit_mb', 'env')
     Assert-Type $database 'database' 'enabled' 'bool'
     foreach ($k in 'exe', 'host', 'user', 'password', 'data_dir') { Assert-Type $database 'database' $k 'string' }
     Assert-Type $database 'database' 'port' 'int'
+    Assert-Type $database 'database' 'memory_limit_mb' 'int'
+    if ([int](Get-Opt $database 'memory_limit_mb' 2048) -lt 0) { Stop-Stack '配置 [database] memory_limit_mb 不能是负数（0 = 不设上限）' 2 }
     $dbEnabled = [bool](Get-Opt $database 'enabled' $true)
     $dbHostRaw = [string](Get-Opt $database 'host' '127.0.0.1')
     if ($dbEnabled -and (Test-IsLocalHost $dbHostRaw)) {
@@ -373,9 +379,9 @@ function Get-StackConfig([string]$Path) {
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。
     $rs = Get-Opt $raw 'rs_server'
-    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password', 'env')
+    Assert-KnownKeys $rs 'rs_server' @('enabled', 'exe', 'port', 'template_dir', 'work_dir', 'wait_storage_version', 'public_url', 'plant_ui_config', 'plant_ui_web_root', 'cors_origins', 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_port', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password', 'env')
     foreach ($k in 'enabled', 'wait_storage_version', 'plant_ui_config') { Assert-Type $rs 'rs_server' $k 'bool' }
-    foreach ($k in 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password') { Assert-Type $rs 'rs_server' $k 'string' }
+    foreach ($k in 'plat_url', 'plat_ukey', 'puhua_database_ip', 'puhua_database_port', 'puhua_database_user', 'puhua_database_password', 'mysql_ip', 'mysql_port', 'mysql_user', 'mysql_password') { Assert-Type $rs 'rs_server' $k 'string' }
     $rsEnabled = [bool](Get-Opt $rs 'enabled' ($null -ne $rs))
     if ($rsEnabled) {
         Assert-Required $rs 'rs_server' @('exe', 'port', 'template_dir') '（不想带 rs-server 就写 enabled = false）'
@@ -463,9 +469,9 @@ function Get-StackConfig([string]$Path) {
         StateFile = Join-Path $root 'run\state.json'
         Project = @{
             E3dRoot = Resolve-StackPath ([string]$project['e3d_root']) $root
-            Name = [string]$project['name']
+            Name = $projectName
             Dir = $projectDirOpt
-            FolderName = $(if ($projectDirOpt) { $projectDirOpt } else { [string]$project['name'] })
+            FolderName = $(if ($projectDirOpt) { $projectDirOpt } else { $projectName })
             Code = [int]$project['code']
             Mdb = [string](Get-Opt $project 'mdb' 'ALL')
             E3dVersion = $e3dVersion
@@ -479,6 +485,8 @@ function Get-StackConfig([string]$Path) {
             User = [string](Get-Opt $database 'user' '')
             Password = [string](Get-Opt $database 'password' '')
             DataDir = Resolve-StackPath ([string](Get-Opt $database 'data_dir' 'data/surreal')) $root
+            # 数据库进程提交内存硬上限（MB），0 = 不设。超了数据库分配失败退出，不去挤占整机内存。
+            MemoryLimitMb = [int](Get-Opt $database 'memory_limit_mb' 2048)
             Env = ConvertTo-EnvTable (Get-Opt $database 'env') 'database.env'
         }
         Backend = @{
@@ -510,6 +518,7 @@ function Get-StackConfig([string]$Path) {
             PlatUrl = ([string](Get-Opt $rs 'plat_url' '')).Trim().TrimEnd('/')
             PlatUkey = [string](Get-Opt $rs 'plat_ukey' '')
             PuhuaDatabaseIp = ([string](Get-Opt $rs 'puhua_database_ip' '')).Trim()
+            PuhuaDatabasePort = ([string](Get-Opt $rs 'puhua_database_port' '')).Trim()
             PuhuaDatabaseUser = ([string](Get-Opt $rs 'puhua_database_user' '')).Trim()
             PuhuaDatabasePassword = [string](Get-Opt $rs 'puhua_database_password' '')
             MysqlIp = ([string](Get-Opt $rs 'mysql_ip' '')).Trim()
@@ -1161,6 +1170,55 @@ function Test-Prop($Object, [string]$Name) {
 
 # ─────────────────────────── 状态文件 ───────────────────────────
 
+# deploy-dash boot-control.v1
+# 所有写入都与进程操作共用 stack.lock。停止意图在本次 Windows 启动内有效。
+function Get-StackBootTime {
+    $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -ErrorAction Stop
+    return ([DateTimeOffset]$os.LastBootUpTime).ToUnixTimeSeconds()
+}
+
+function Read-StackBootControl($Cfg, [long]$Boot) {
+    $file = Join-Path $Cfg.RunDir 'gui\boot-control.json'
+    if ([IO.File]::Exists($file)) {
+        $old = ConvertFrom-JsonSafe ([IO.File]::ReadAllText($file, [Text.Encoding]::UTF8))
+        if (!$old -or $old.v -ne 1 -or !$old.boot -or $null -eq $old.stopped -or $null -eq $old.seq) {
+            Stop-Stack 'boot-control.json 读不懂，先核实停机记录' 20
+        }
+        if ([long]$old.boot -eq $Boot) { return $old }
+    }
+    return [pscustomobject]@{v=1; boot=$Boot; seq=0; stopped=@()}
+}
+
+function Set-StackBootStop($Cfg, [string[]]$Names, [switch]$Clear) {
+    $file = Join-Path $Cfg.RunDir 'gui\boot-control.json'
+    if ($Clear -and ![IO.File]::Exists($file)) { return }
+    $record = Read-StackBootControl $Cfg (Get-StackBootTime)
+    $next = @($record.stopped | Where-Object { $_ -and $_ -notin $Names })
+    if (!$Clear) { $next += $Names }
+    $record.stopped = @($next)
+    $record.seq = [long]$record.seq + 1
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
+    $tmp = "$file.tmp"
+    $bytes = $script:Utf8NoBom.GetBytes(($record | ConvertTo-Json -Depth 4 -Compress))
+    $stream = [IO.File]::Open($tmp, 'Create', 'Write', 'None')
+    try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp,$file,[NullString]::Value) }
+    else { [IO.File]::Move($tmp,$file) }
+}
+
+function Test-StackRecovery($Cfg, $State, [string]$Name, [long]$Boot, [long]$Deadline) {
+    if ($Name -notin (Get-ServiceNames $Cfg)) { Stop-Stack '已禁用或数据库不由本站管理' 20 }
+    if (!$Boot -and !$State.ContainsKey($Name)) { Stop-Stack '记录已撤销，取消守护任务' 20 }
+    $nowBoot = Get-StackBootTime
+    if ($Boot -and ($nowBoot -ne $Boot -or [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge $Deadline)) {
+        Stop-Stack '恢复轮次已结束' 20
+    }
+    $ctl = Read-StackBootControl $Cfg $nowBoot
+    if ($Name -in $ctl.stopped) { Stop-Stack '本轮已手动停止，取消恢复' 20 }
+    if ($Name -ne 'database' -and 'database' -in $ctl.stopped -and (Test-IsManagedDatabase $Cfg)) { Stop-Stack '数据库已停止' 20 }
+    if ($Name -in 'rs_server','frontend' -and 'backend' -in $ctl.stopped) { Stop-Stack '后端已停止' 20 }
+}
+
 function Read-StackState($Cfg) {
     $state = @{}
     if (-not (Test-Path -LiteralPath $Cfg.StateFile)) { return $state }
@@ -1410,8 +1468,9 @@ function Format-TomlLiteral($Value, [bool]$QuoteNumbers) {
     return '"' + ([string]$Value).Replace('\', '\\').Replace('"', '\"') + '"'
 }
 
-# 在「第一个表头之前」找这个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插进去。
-function Set-TomlTopLevelKey($Lines, [string]$Key, $Value) {
+# 在「第一个表头之前」找这个键：有就换值（原来带引号的数字继续带引号，行尾注释留着）；
+# 没有就优先插在 AfterKey 之后，找不到锚点再插在第一个表头之前。
+function Set-TomlTopLevelKey($Lines, [string]$Key, $Value, [string]$AfterKey = '') {
     $topEnd = $Lines.Count
     for ($i = 0; $i -lt $Lines.Count; $i++) {
         if ($Lines[$i] -match '^\s*\[') { $topEnd = $i; break }
@@ -1431,7 +1490,56 @@ function Set-TomlTopLevelKey($Lines, [string]$Key, $Value) {
         $Lines[$i] = $m.Groups[1].Value + $Key + $m.Groups[2].Value + (Format-TomlLiteral $Value $quoteNumbers) + $tail
         return
     }
-    $Lines.Insert($topEnd, "$Key = " + (Format-TomlLiteral $Value $false))
+    $insertAt = $topEnd
+    if ($AfterKey) {
+        $afterPattern = '^\s*' + [regex]::Escape($AfterKey) + '\s*='
+        for ($i = 0; $i -lt $topEnd; $i++) {
+            if ($Lines[$i] -match $afterPattern) { $insertAt = $i + 1; break }
+        }
+    }
+    $Lines.Insert($insertAt, "$Key = " + (Format-TomlLiteral $Value $false))
+}
+
+# 生成 rs-server 配置时剥离模板中标明「仅 aios-database 后端使用」的分区，避免无关的后端参数干扰阅读。
+function Remove-BackendOnlyDbOptionSections($Lines) {
+    $kept = New-Object System.Collections.Generic.List[string]
+    $skip = $false
+    foreach ($line in $Lines) {
+        if ($line -match '^\s*#\s*──.*（仅 aios-database 后端使用）') {
+            $skip = $true
+            continue
+        }
+        if ($skip) {
+            if ($line -match '^\s*#\s*──' -or $line -match '^\s*\[') {
+                $skip = $false
+            } else {
+                continue
+            }
+        }
+        if ($line.Trim() -eq '' -and $kept.Count -gt 0 -and $kept[$kept.Count - 1].Trim() -eq '') {
+            continue
+        }
+        $kept.Add($line)
+    }
+    $Lines.Clear()
+    foreach ($line in $kept) { $Lines.Add($line) }
+}
+
+# stack.toml 里布置平台库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
+function Join-PuhuaHostPort([string]$Ip, [string]$Port) {
+    $h = ([string]$Ip).Trim()
+    if (-not $h) { return '' }
+    $p = ([string]$Port).Trim()
+    if (-not $p) { return $h }
+    if ($p -notmatch '^[1-9]\d{0,4}$' -or [int]$p -gt 65535) {
+        Stop-Stack "rs_server.puhua_database_port 必须是 1 到 65535 之间的整数（现在是「$p」）" 2
+    }
+    $tail = if ($h.StartsWith('[')) { $h.Substring($h.LastIndexOf(']') + 1).TrimStart(':') } else { $h.Substring($h.LastIndexOf(':') + 1) }
+    $n = 0
+    $hasPort = $h.Contains(':') -and [int]::TryParse($tail, [ref]$n) -and $n -ge 1 -and $n -le 65535
+    if ($hasPort) { return $h }
+    return "${h}:$p"
 }
 
 # 只取顶层的一个键，去掉引号后返回；没有就返回 $null。整份文件的内容不显示。
@@ -1527,7 +1635,8 @@ function Get-BackendConfigKeys($Cfg) {
     $bind = (Get-BackendBindHost $Cfg) + ':' + $Cfg.Backend.Port
     $keys = [ordered]@{
         project_path = $Cfg.Project.E3dRoot.Replace('\', '/')
-        project_name = $Cfg.Project.FolderName
+        project_name = $Cfg.Project.Name
+        project_folder = $Cfg.Project.Dir
         project_code = $Cfg.Project.Code
         surreal_ns = $Cfg.Project.Code
         mdb_name = $Cfg.Project.Mdb
@@ -1544,7 +1653,9 @@ function Get-BackendConfigKeys($Cfg) {
         node_generate_data_ingest = $Cfg.Init.OnNodeGenerate
     }
     if ($null -ne $Cfg.Backend.WatchDbnums) { $keys['watch_dbnums'] = $Cfg.Backend.WatchDbnums }
-    foreach ($key in $Cfg.Backend.ConfigSet.Keys) { $keys[$key] = $Cfg.Backend.ConfigSet[$key] }
+    foreach ($key in $Cfg.Backend.ConfigSet.Keys) {
+        if ($key -notin 'project_name', 'project_folder') { $keys[$key] = $Cfg.Backend.ConfigSet[$key] }
+    }
     return $keys
 }
 
@@ -1590,7 +1701,15 @@ function Initialize-BackendFiles($Cfg) {
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($line in ($text -split "`r?`n")) { $lines.Add($line) }
         $keys = Get-BackendConfigKeys $Cfg
-        foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
+        $beAfterMap = @{
+            store_mode = 'model_cache_mode'
+            auto_initialize_new_dbnums = 'watch_dbnums'
+            node_generate_data_ingest = 'auto_initialize_new_dbnums'
+        }
+        foreach ($key in $keys.Keys) {
+            $after = if ($beAfterMap.ContainsKey($key)) { $beAfterMap[$key] } else { '' }
+            Set-TomlTopLevelKey $lines $key $keys[$key] $after
+        }
         $changed = @($keys.Keys)
         # 账号口令不放进 Get-BackendConfigKeys（避免 stack config 明文回显），只在配置了 [database] user/password 时写入模板。
         if ($Cfg.Database.User) {
@@ -1600,6 +1719,14 @@ function Initialize-BackendFiles($Cfg) {
         if ($Cfg.Database.Password) {
             Set-TomlTopLevelKey $lines 'v_password' $Cfg.Database.Password
             $changed += 'v_password'
+        } elseif ((Test-IsManagedDatabase $Cfg) -and !(Get-TomlTopLevelText $Cfg.Backend.ConfigTemplate 'v_password')) {
+            # 离线包没有通用密码。仅全新本地库在首次生成配置时创建，rs-server 随后复用。
+            if ((Test-Path -LiteralPath $Cfg.Database.DataDir) -and
+                (Get-ChildItem -LiteralPath $Cfg.Database.DataDir -Force | Select-Object -First 1)) {
+                Stop-Stack '检测到已有数据库，不能重新生成密码。请恢复原后端配置或配置原数据库凭据。' 2
+            }
+            Set-TomlTopLevelKey $lines 'v_password' (New-StackSecret)
+            $changed += 'v_password'
         }
         # 「核对」（RVM 比对）的产物目录：明确写成数据目录下面的那一个。不写的话后端按自己程序所在的位置定
         # （程序目录\output\rvm-check），换一版程序目录之后，以前的产物在界面上就下载不到了。
@@ -1607,7 +1734,7 @@ function Initialize-BackendFiles($Cfg) {
             Set-TomlTableKey $lines 'rvm_check' 'work_dir' (Format-TomlPath $Cfg.Backend.RvmCheckDir)
             $changed += '[rvm_check] work_dir'
         }
-        $lines.Insert(0, "# 由 stack.ps1 从模板生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))）。入口改过的键：$($changed -join '、')。其余照模板。")
+        $lines.Insert(0, "# 由 stack.ps1 从模板生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），仅首次生成；建议通过部署面板修改，手改后需重启服务。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
         Say "  后端配置已从模板生成：$configFile（入口改了 $($changed.Count) 个键，其余照模板）"
     }
@@ -1866,6 +1993,13 @@ function Test-BackendUsesHdRoomCode($Cfg) {
     return (Test-FileHasAscii $Cfg.Backend.Exe $marker)
 }
 
+function New-StackSecret {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
 function Ensure-RsRulesToken($Cfg) {
     $guiDir = Join-Path $Cfg.RunDir 'gui'
     New-Dir $guiDir
@@ -1874,14 +2008,7 @@ function Ensure-RsRulesToken($Cfg) {
         $existing = [System.IO.File]::ReadAllText($tokenFile, [System.Text.Encoding]::UTF8).Trim()
         if ($existing) { return $existing }
     }
-    $bytes = New-Object byte[] 32
-    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
-    try {
-        $rng.GetBytes($bytes)
-    } finally {
-        $rng.Dispose()
-    }
-    $token = ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+    $token = New-StackSecret
     [System.IO.File]::WriteAllText($tokenFile, $token, $script:Utf8NoBom)
     return $token
 }
@@ -1919,7 +2046,8 @@ function Initialize-RsServerFiles($Cfg) {
         $lines = New-Object System.Collections.Generic.List[string]
         foreach ($line in ($text -split "`r?`n")) { $lines.Add($line) }
         if ($lines.Count -gt 0 -and $lines[0].StartsWith('# 由 stack.ps1 从模板生成')) { $lines.RemoveAt(0) }
-        # [rvm_check] 一节只和后端有关（「核对」是后端的功能），不带进 rs-server 的配置。
+        # 剥离仅后端使用的增量 / 模型 / 缓存分区以及 [rvm_check]，保留 rs-server 有效配置与反序列化必填项。
+        Remove-BackendOnlyDbOptionSections $lines
         $sectionStart = -1
         for ($i = 0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^\s*\[\s*rvm_check\s*\]\s*(#.*)?$') { $sectionStart = $i; break } }
         if ($sectionStart -ge 0) {
@@ -1935,20 +2063,27 @@ function Initialize-RsServerFiles($Cfg) {
             ip = $Cfg.RsServer.MysqlIp
             user = $Cfg.RsServer.MysqlUser
             password = $Cfg.RsServer.MysqlPassword
-            puhua_database_ip = $Cfg.RsServer.PuhuaDatabaseIp
+            puhua_database_ip = (Join-PuhuaHostPort $Cfg.RsServer.PuhuaDatabaseIp $Cfg.RsServer.PuhuaDatabasePort)
             puhua_database_user = $Cfg.RsServer.PuhuaDatabaseUser
             puhua_database_password = $Cfg.RsServer.PuhuaDatabasePassword
             plat_url = $Cfg.RsServer.PlatUrl
         }
         if ($Cfg.RsServer.MysqlPort) { $keys['port'] = $Cfg.RsServer.MysqlPort }
         if ($Cfg.RsServer.PlatUkey) { $keys['plat_ukey'] = $Cfg.RsServer.PlatUkey }
-        foreach ($key in $keys.Keys) { Set-TomlTopLevelKey $lines $key $keys[$key] }
-        $lines.Insert(0, '# 要用登录、工艺 / 仪控提资查材料、项目地址表：填 ip / port / user / password 和 puhua_database_* 三项（MySQL）。要往数据中心推送：填 plat_url，再加一行 plat_ukey = "平台令牌"。改完 stack down 再 stack up。')
-        $lines.Insert(0, "# rs-server 的配置。由 stack.ps1 以后端的配置为底生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），只生成一次，以后不覆盖。入口另写的键：$(@($keys.Keys) -join '、')。")
+        $afterMap = @{
+            aios_database_url = 'server_release_ip'
+            plat_ukey = 'plat_url'
+        }
+        foreach ($key in $keys.Keys) {
+            $after = if ($afterMap.ContainsKey($key)) { $afterMap[$key] } else { '' }
+            Set-TomlTopLevelKey $lines $key $keys[$key] $after
+        }
+        $lines.Insert(0, '# 修改布置平台 / MySQL / 平台令牌建议走部署面板；手改本文件后需执行 stack down 再 stack up。')
+        $lines.Insert(0, "# rs-server 配置，由 stack.ps1 基于后端配置生成（$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))），仅首次生成（已精简仅后端参数）。")
         [System.IO.File]::WriteAllText($configFile, ($lines -join $newline), $script:Utf8NoBom)
-        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabasePort -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
         if ($hasRsExt) {
-            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的普华 / MySQL 接口设置）"
+            Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；已写入 stack.toml 里的布置平台 / MySQL 接口设置）"
         } else {
             Say "  rs-server 的配置已生成：$configFile（库地址、账号、项目照后端那份；MySQL 和数据中心平台几项留空）"
         }
@@ -2198,6 +2333,7 @@ function New-BaseEnv($Cfg, [string[]]$ExtraPath) {
             if ($value) { $envTable[$name] = $value }
         }
     }
+    $envTable['TMPDIR'] = $envTable['TEMP']
     return $envTable
 }
 
@@ -2231,12 +2367,22 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
     $set = [ordered]@{}
     if ($Name -eq 'database') {
         $spec.Exe = $Cfg.Database.Exe
+        $spec.MemoryLimitMb = $Cfg.Database.MemoryLimitMb
         # 数据目录用相对写法（工作目录设成它的上一级）：不让盘符里的冒号混进 rocksdb: 这个前缀里。
         $spec.Cwd = Split-Path -Parent $Cfg.Database.DataDir
         $spec.Args = @('start', '--no-banner', '--bind', "$($Cfg.Database.Host):$($Cfg.Database.Port)", ('rocksdb:' + (Split-Path -Leaf $Cfg.Database.DataDir)))
         $envTable = New-BaseEnv $Cfg @()
         # 自家分支缺省的响应缓冲在 Windows 上给每次顺序请求加十几毫秒；现有的各个起库脚本都设成 0。
         $set['SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE'] = '0'
+        # 限制 RocksDB Block Cache（1 GiB）与写缓冲（64 MiB × 4），合计约 1.3 GiB，装进 [database] memory_limit_mb
+        # 缺省的 2 GB 上限；不设的话 32 GB 宿主机上按 15 GiB 上限持续膨胀（可由 [database.env] 覆盖）。
+        # 上限低于 2 GiB 时按比例缩小。只算缺省值，用户在 database.env 设置的值最后覆盖。
+        $budgetMb = if ($spec.MemoryLimitMb -gt 0) { [math]::Min(2048, [int]$spec.MemoryLimitMb) } else { 2048 }
+        $set['SURREAL_ROCKSDB_BLOCK_CACHE_SIZE'] = [string]([long]$budgetMb * 512KB)
+        $set['SURREAL_ROCKSDB_WRITE_BUFFER_SIZE'] = [string]([long]$budgetMb * 32KB)
+        $set['SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER'] = '4'
+        $set['SURREAL_ROCKSDB_MAX_OPEN_FILES'] = '256'
+        $set['SURREAL_ROCKSDB_BACKGROUND_FLUSH'] = 'true'
         foreach ($key in $Cfg.Database.Env.Keys) { $set[$key] = $Cfg.Database.Env[$key] }
         $spec.SecretNames = @('SURREAL_USER', 'SURREAL_PASS')
         foreach ($key in $spec.SecretNames) { $spec.Late[$key] = '起的时候从后端配置读，不显示' }
@@ -2250,6 +2396,13 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $spec.Args = @()
         $spec.Cwd = $Cfg.Backend.WorkDir
         $envTable = New-BaseEnv $Cfg @()
+        if ($WithSecrets -and (Test-IsManagedDatabase $Cfg)) {
+            $dbRecord = (Read-StackState $Cfg)['database']
+            if ($dbRecord -and (Test-RecordedProcess $Cfg 'database' $dbRecord).Ours) {
+                $set['AIOS_SURREAL_PID'] = [string]$dbRecord.pid
+                $set['AIOS_SURREAL_HARD_LIMIT_MB'] = [string]$Cfg.Database.MemoryLimitMb
+            }
+        }
         $set['DB_OPTION_FILE'] = $Cfg.Backend.ConfigFile
         $set['AIOS_STORE_MODE'] = 'rocksdb'
         $set['PLANT_ASSET_ROOT'] = (Join-Path $Cfg.Backend.WorkDir 'assets')
@@ -2258,7 +2411,8 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['AIOS_E3D_SCHEMA_ROOT'] = $Cfg.Backend.SchemaRoot
         if ($Cfg.Backend.PlantUiWebRoot) { $set['PLANT_UI_WEB_ROOT'] = $Cfg.Backend.PlantUiWebRoot }
         $set['AIOS_OPEN_BROWSER'] = '0'
-        $set['RUST_MIN_STACK'] = '134217728'
+        # 几何池、Tokio 与全局 Rayon 池已在 Rust 内显式设 64 MiB 栈，此处仅给普通第三方线程留 16 MiB 兜底。
+        $set['RUST_MIN_STACK'] = '16777216'
         $set['RUST_BACKTRACE'] = '1'
         foreach ($key in $Cfg.Backend.Env.Keys) { $set[$key] = $Cfg.Backend.Env[$key] }
     } elseif ($Name -eq 'rs_server') {
@@ -2269,8 +2423,7 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $envTable = New-BaseEnv $Cfg @()
         $set['AIOS_STORE_MODE'] = 'rocksdb'
         $set['AIOS_DATABASE_URL'] = (Get-BackendUrl $Cfg)
-        # 关掉它的自动升级：缺省它一发现库版本记录缺失或落后，就会自己去调后端的升级接口，
-        # 那个接口逐库清空、重新解析。关掉之后它只等着，库版本对上了自己恢复。
+        # rs-server 现已默认只在启动时做数据库版本兼容检查、不自动触发升级；保留 off 以兼容旧版 rs-server。
         $set['AIOS_STORAGE_VERSION_UPGRADE'] = 'off'
         # 内网是纯 HTTP：登录 cookie 不能带 Secure 标记，否则浏览器不存。
         $set['SESSION_COOKIE_SECURE'] = 'false'
@@ -2281,6 +2434,11 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         $set['CORS_ALLOWED_ORIGINS'] = ($origins -join ',')
         $spec.Hidden['CORS_ALLOWED_ORIGINS'] = "允许从这些页面里调它：回环、机器名、本机各个地址 × 后端和前端的端口，共 $($origins.Count) 项；不逐项显示"
         $spec.SecretNames = @('RS_SERVER_RULES_TOKEN')
+        if ($Cfg.RsServer.PlatUkey) {
+            $spec.SecretNames += 'RS_SERVER_PLAT_UKEY'
+            $spec.Late['RS_SERVER_PLAT_UKEY'] = '仅启动时从站点配置读取'
+            if ($WithSecrets) { $envTable['RS_SERVER_PLAT_UKEY'] = $Cfg.RsServer.PlatUkey }
+        }
         $spec.Late['RS_SERVER_RULES_TOKEN'] = '元数据规则内部令牌，启动时从 run\gui\rs_rules.token 读取'
         if ($WithSecrets) {
             $envTable['RS_SERVER_RULES_TOKEN'] = (Ensure-RsRulesToken $Cfg)
@@ -2321,6 +2479,17 @@ function Get-ServiceSpec($Cfg, [string]$Name, [switch]$WithSecrets) {
         foreach ($key in $Cfg.Frontend.Env.Keys) { $set[$key] = $Cfg.Frontend.Env[$key] }
     } else {
         Stop-Stack "没有叫「$Name」的服务" 2
+    }
+    # 站点凭据只在确实创建目标服务进程时注入，show 和状态快照均没有值。
+    foreach ($key in 'PLANT_SITE_TICKET_SECRET', 'PLANT_FORWARD_PROXY_SECRET') {
+        if ($set.Contains($key)) { Stop-Stack "请从当前站点的进程环境提供 $key，不要写入部署配置。" 2 }
+        if ($Name -eq 'rs_server' -or ($Name -eq 'backend' -and $key -eq 'PLANT_SITE_TICKET_SECRET')) {
+            $spec.SecretNames += $key
+            if ($WithSecrets) {
+                $value = [Environment]::GetEnvironmentVariable($key, 'Process')
+                if ($value) { $envTable[$key] = $value }
+            }
+        }
     }
     $inherited = @($envTable.Keys | Where-Object { $_ -ne 'PATH' -and $_ -ne 'TEMP' -and $_ -ne 'TMP' -and $spec.SecretNames -notcontains $_ })
     foreach ($key in $set.Keys) { $envTable[$key] = $set[$key] }
@@ -2390,6 +2559,36 @@ function Get-GitCommit($Cfg, [string]$Dir) {
     return ''
 }
 
+# 给数据库套内存硬上限：把这个（只活一会儿的）__spawn 进程放进一个设了单进程提交内存上限的 Job，
+# 之后它起的 cmd 和 surreal.exe 都继承这个 Job。句柄随手关掉：Job 跟着里面的进程活，不会连带结束服务。
+$script:MemJobSource = @'
+using System;
+using System.Runtime.InteropServices;
+public static class StackMemJob {
+    [StructLayout(LayoutKind.Sequential)] struct Basic { public long A; public long B; public uint LimitFlags; public UIntPtr MinWs; public UIntPtr MaxWs; public uint ActiveProcessLimit; public UIntPtr Affinity; public uint PriorityClass; public uint SchedulingClass; }
+    [StructLayout(LayoutKind.Sequential)] struct Io { public ulong R; public ulong W; public ulong O; public ulong RT; public ulong WT; public ulong OT; }
+    [StructLayout(LayoutKind.Sequential)] struct Extended { public Basic BasicInfo; public Io IoInfo; public UIntPtr ProcessMemoryLimit; public UIntPtr JobMemoryLimit; public UIntPtr PeakProcessMemoryUsed; public UIntPtr PeakJobMemoryUsed; }
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateJobObjectW(IntPtr attrs, IntPtr name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int cls, ref Extended info, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    // 返回 0 成功，否则是 Win32 错误码。
+    public static int LimitSelf(long megabytes) {
+        IntPtr job = CreateJobObjectW(IntPtr.Zero, IntPtr.Zero);
+        if (job == IntPtr.Zero) return Marshal.GetLastWin32Error();
+        try {
+            Extended info = new Extended();
+            info.BasicInfo.LimitFlags = 0x100; // JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            info.ProcessMemoryLimit = new UIntPtr((ulong)megabytes << 20);
+            if (!SetInformationJobObject(job, 9, ref info, (uint)Marshal.SizeOf(typeof(Extended)))) return Marshal.GetLastWin32Error();
+            if (!AssignProcessToJobObject(job, GetCurrentProcess())) return Marshal.GetLastWin32Error();
+            return 0;
+        } finally { CloseHandle(job); }
+    }
+}
+'@
+
 # 内部命令：真正把一个服务起起来。up 通过「另开一个隐藏的 PowerShell」来调它，
 # 这样长命的服务进程不会继承调用方的输出管道（否则调用方永远等不到输出结束）。
 # 这里再经 cmd 把服务的输出接到日志文件，并且给一份明确列出的环境变量。
@@ -2410,6 +2609,11 @@ function Invoke-Spawn($Cfg, [string]$Name) {
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         Set-StartInfoEnv $psi $spec.Env
+        if ($Name -eq 'database' -and $spec.MemoryLimitMb -gt 0) {
+            Add-Type -TypeDefinition $script:MemJobSource -ErrorAction Stop
+            $rc = [StackMemJob]::LimitSelf([long]$spec.MemoryLimitMb)
+            if ($rc -ne 0) { throw "没能给数据库设 $($spec.MemoryLimitMb) MB 内存上限（Win32 错误 $rc）；不要上限就在 [database] 写 memory_limit_mb = 0" }
+        }
         $process = [System.Diagnostics.Process]::Start($psi)
         $wrapper = Get-ProcInfo $process.Id
         $doc = [ordered]@{ wrapperPid = $process.Id; wrapperTicks = (Get-ProcTicks $wrapper); log = $spec.Log }
@@ -2726,7 +2930,9 @@ function Copy-RoomOntoStorageVersion($Out, $Health) {
 # 没报房间状态的老应答不会进到这里（Explicit* 都是 false）。
 function Update-StorageVersionRoomKind($Out) {
     if ($Out.CaughtUp) { return }
-    if ($Out.Kind -eq 'setup' -or $Out.Kind -eq 'upgrading' -or $Out.Kind -eq 'upgrade-failed') { return }
+    if ($Out.Kind -eq 'setup') { return }
+    # 已有显式版本号错配时（old / newer），不被房间阻塞掩盖。
+    if ($null -ne $Out.Stored) { return }
     if ($Out.RoomExplicitBlocked) {
         $Out.Kind = 'room-blocked'
         $why = [string]$Out.RoomReason
@@ -2734,7 +2940,7 @@ function Update-StorageVersionRoomKind($Out) {
         $Out.Text = "$($Out.Text)；房间参照模型初始化未通过（$why）"
         return
     }
-    if ($Out.RoomExplicitLoading -and $null -eq $Out.Stored) {
+    if ($Out.RoomExplicitLoading) {
         $Out.Kind = 'room-loading'
         $phaseNote = ''
         if ($Out.RoomPhase) { $phaseNote = "（阶段 $($Out.RoomPhase)）" }
@@ -2746,26 +2952,23 @@ function Update-StorageVersionRoomKind($Out) {
 # $Health 是 /api/v1/health 解析出来的对象（$null = 后端没有应答）。Kind：
 #   ok             库里的版本记录和程序要的一致
 #   starting       还没有版本记录，后端还在做启动（initialization.status = discovering，或 startup_reconcile_pending = true）——
-#                  全新的库，缺省配置下后端做完启动时自己会写上（样例工程十来秒，含房冷启动再多约一两分钟）
+#                  全新空库在写入 pe 前就会立即落版本（瞬态失败时由 worker 主循环补写）
 #   awaiting-model 还没有版本记录，后端的启动做完了，但它管的库的模型面还没就绪（initialization.model_ready 不是 true）：
-#                  要么有库正在初始化（做完会写），要么在等库被初始化——配了 watch_dbnums 的新库就停在这里，
-#                  第一次初始化完成才写版本记录
+#                  已有数据却缺版本记录的老库或启动暂未收敛；启动仅做版本兼容检验，不再在初始化后补写或升级
 #   no-record      没有版本记录，而模型面已经就绪——它不会自己补写了（库里已经有数据、却没有记录）
 #   old / newer    有版本记录，比程序要的旧 / 新
-#   upgrading      后端正在做库的升级
-#   upgrade-failed 上一次升级没有全部成功
 #   setup          后端在设置模式（配置还没填完）
 #   unknown        后端没有应答，或者它还没核对过库版本
 #   room-loading   还没有版本记录，房间参照模型明确还在初始化（resident=loading、room_bootstrap=initializing，
 #                  或 startup_rooms_pending）。等得到，和 starting 一样接着看。
 #   room-blocked   房间参照模型明确没通过（resident=blocked 或 room_bootstrap=blocked）。等多久都不会变。
-# 等得到的只有：starting、room-loading、upgrading、unknown，和 awaiting-model 里「后端还在忙」的那一半。
+# 等得到的只有：starting、room-loading、unknown，和 awaiting-model 里「后端还在忙」的那一半。
 # 没报 room_build 的老应答不会被改成 room-loading / room-blocked。
 # 这些是 2026-11-12 在沙箱里对着后端 0.1.44（r4、r5 两个构建）一种一种看出来的，见 output\stack-fix-20261112。
 function Get-StorageVersionKind($Health) {
     $out = @{
         Kind = 'unknown'; Known = $false; CaughtUp = $false; Text = '后端没有应答'; Stored = $null; Expected = $null
-        ModelReady = $false; InitStatus = ''; StartupReconcilePending = $false; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0
+        ModelReady = $false; InitStatus = ''; StartupReconcilePending = $false; Watch = @(); Idle = $false
         RoomStatus = 'unknown'; RoomPhase = ''; RoomReason = ''; RoomGeneration = ''; Rooms = 0
         RoomPanelsReady = 0; RoomPanelsTotal = 0; RoomProblems = @(); RoomOwedDbnums = @()
         RoomExplicitLoading = $false; RoomExplicitBlocked = $false; RoomPresent = $false; RoomEdgeInFlight = $false
@@ -2787,13 +2990,7 @@ function Get-StorageVersionKind($Health) {
     $shown = $out.Stored
     if ($null -eq $shown) { $shown = '还没有' }
     $out.Text = "库里的版本记录：$shown；程序要的：$($out.Expected)"
-    $upgrade = Get-Prop $sv 'upgrade'
-    $upgradeState = [string](Get-Prop $upgrade 'state')
-    $out.UpgradeDone = [int](Get-Prop $upgrade 'done')
-    $out.UpgradeTotal = @(Get-Prop $upgrade 'requested' | Where-Object { $null -ne $_ }).Count
     if ($out.CaughtUp) { $out.Kind = 'ok' }
-    elseif ($upgradeState -eq 'running') { $out.Kind = 'upgrading' }
-    elseif ($upgradeState -eq 'failed') { $out.Kind = 'upgrade-failed' }
     elseif ($null -eq $out.Stored) {
         if ($out.ModelReady) { $out.Kind = 'no-record' }
         elseif ($out.InitStatus -eq '' -or $out.InitStatus -eq 'discovering' -or $out.StartupReconcilePending) { $out.Kind = 'starting' }
@@ -2813,7 +3010,7 @@ function Get-StorageVersionState($Cfg) {
 
 # 库版本没对上的时候，一句话的「下一步」（状态表里用）。
 function Get-StorageVersionHint($Sv) {
-    if ($Sv.Kind -eq 'starting') { return '库是新的，后端做完启动时自己会写版本记录：过一会儿再运行 stack up，它只把 rs-server 补起来' }
+    if ($Sv.Kind -eq 'starting') { return '后端还在做启动版本核对（全新空库会自动写上版本记录）：过一会儿再运行 stack up，它只把 rs-server 补起来' }
     if ($Sv.Kind -eq 'room-loading') {
         $phase = [string](Get-Prop $Sv 'RoomPhase')
         if ($phase) { return "后端正在初始化房间参照模型（阶段 $phase），完成后才能进行下一步：过一会儿再运行 stack up" }
@@ -2824,11 +3021,10 @@ function Get-StorageVersionHint($Sv) {
         if (-not $why) { $why = '没有给出原因' }
         return "房间参照模型初始化未通过（$why）。必须先通过房间初始化才能继续：运行 stack rooms-rebuild，或打开部署面板 / 运维页重新初始化房间模型"
     }
-    if ($Sv.Kind -eq 'awaiting-model') { return '库里还没有版本记录，后端要等第一次初始化完成才写：先初始化要用的库（stack init <库号>），做完再运行 stack up' }
-    if ($Sv.Kind -eq 'upgrading') { return '后端正在做库的升级：等它做完再运行 stack up' }
+    if ($Sv.Kind -eq 'awaiting-model') { return '启动仅做数据库版本兼容性检查、不触发升级：请核对安装包（aios_core）与库版本一致，或改名留底数据目录重起新库（stack init <库号> 初始化库数据）' }
     if ($Sv.Kind -eq 'setup') { return '先在后端的向导页里把配置填完，再运行 stack up' }
     if ($Sv.Kind -eq 'unknown') { return '运行 stack status 看后端是不是正常' }
-    return '后端不会自己把它对上，再等也没有用：照下面的说明选一种办法'
+    return '启动仅做数据库版本兼容性检查、不触发升级：后端不会自己把它对上，照下面的说明核对版本或重起新库'
 }
 
 # 库版本没对上、所以先不起 rs-server 的时候，把话说具体：是哪种情况、等不等得到、在哪做什么、做了会怎样。
@@ -2845,7 +3041,7 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
         return
     }
     if ($Sv.Kind -eq 'starting') {
-        Say '  这是哪种情况：库是新的，还没有版本记录；后端的启动还没做完——做完的时候它自己会写上（样例工程十来秒，大的工程要久一些）。' $c
+        Say '  这是哪种情况：后端还在做启动版本核对（全新空库在写入 pe 前就会写上版本记录；老库若已有数据则只做兼容性检查）。' $c
         Say '  下一步：过一会儿再运行 stack up（双击「开始」），它只把 rs-server 补起来，别的服务不动。' $c
         Say '          每次都等不到：在 stack.toml 里加一节 [timeouts]，写 storage_version_sec = 1200，让它多等一会儿。' $c
         return
@@ -2853,7 +3049,7 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
     if ($Sv.Kind -eq 'room-loading') {
         $phase = [string](Get-Prop $Sv 'RoomPhase')
         if (-not $phase) { $phase = '（阶段还没报）' } else { $phase = "阶段 $phase" }
-        Say "  这是哪种情况：后端正在初始化房间参照模型（$phase）。房间参照模型完成之前，库版本记录还不会写上，下一步也先别做。" $c
+        Say "  这是哪种情况：后端正在初始化房间参照模型（$phase），库版本记录还没就绪，下一步也先别做。" $c
         Say '  下一步：等它做完再运行 stack up（双击「开始」），它只把 rs-server 补起来。进度看 stack status，或运维页。' $c
         Say '          一直停在这一步：运行 stack rooms-rebuild 重新初始化房间模型，或打开部署面板 / 运维页看卡在哪一段。' $c
         return
@@ -2867,62 +3063,26 @@ function Show-StorageVersionAdvice($Cfg, $Sv) {
         Say '  下一步：运行 stack rooms-rebuild 重新初始化房间模型，或打开部署面板 / 运维页重新初始化房间模型。' $c
         return
     }
-    $watch = @($Sv.Watch | Where-Object { $null -ne $_ })
     if ($Sv.Kind -eq 'awaiting-model') {
         if (-not $Sv.Idle) {
-            Say '  这是哪种情况：库里还没有版本记录；后端的启动做完了，现在还在忙（有库在初始化或生成模型），做完的时候会写上。' $c
-            Say '  下一步：等它做完（可在部署面板「任务记录」或 stack status 查看进度）再运行 stack up，它只把 rs-server 补起来。' $c
+            Say '  这是哪种情况：库里还没有版本记录；后端现在还在忙，等待其完成或确认库版本兼容性。' $c
+            Say '  下一步：在部署面板「任务记录」或 stack status 查看进度，做完再运行 stack up。' $c
             return
         }
-        Say '  这是哪种情况：库里还没有版本记录。后端的启动已经做完、现在闲着，但它管的库的模型面还没有就绪——' $c
-        Say '          版本记录要等第一次初始化完成的时候才写，光等不会有（所以没有等满）。' $c
-        $example = '<库号>'
-        if ($watch.Count -gt 0) {
-            Say "          配置里写了只让后端管库 $($watch -join '、')（watch_dbnums）：这种配置下，这几个库初始化完之前都是这样。" $c
-            $example = (@($watch | Select-Object -First 6) -join ' ')
-        }
-        Say "  下一步：先初始化要用的库——stack init $example（或者在 plant3d-web 里初始化）；做完再运行 stack up，它会把 rs-server 补起来。" $c
-        Say '          初始化完如果还是对不上（这份数据目录是别的版本的后端用过的，就会这样），入口会再说明怎么办。' $c
-        Say '          用不着 rs-server（元数据网页、提资这些接口）：在 stack.toml 的 [rs_server] 一节里写 enabled = false。' $c
-        return
-    }
-    if ($Sv.Kind -eq 'upgrading') {
-        Say "  这是哪种情况：后端正在做库的升级（逐个库清空、重新解析、重新生成模型；已完成 $($Sv.UpgradeDone) / $($Sv.UpgradeTotal) 个库）。" $c
-        Say '  下一步：等它做完再运行 stack up（可通过 stack status 或部署面板查看状态）。' $c
-        return
-    }
-    if ($Sv.Kind -eq 'upgrade-failed') {
-        Say '  这是哪种情况：上一次库升级没有全部成功，版本记录因此没有写上。' $c
-        Say '  下一步：查看后端日志（stack status 里有位置）或调用升级接口排查失败库并重新升级；也可以照下面第 2 条另起一个新库。' $c
+        Say '  这是哪种情况：库里还没有版本记录。后端启动已经做完、现在闲着；启动流程仅做数据库版本兼容性检查（统一以 aios_core 为准），不触发自动升级。' $c
     } elseif ($Sv.Kind -eq 'no-record') {
-        Say '  这是哪种情况：库里已经有数据，却没有版本记录，而后端的启动已经做完——它不会自己补写，再等也没有用。' $c
-        Say '          这样的库多半是别的版本的后端用过的数据目录（比如换新一版时接过来的旧 data\surreal），' $c
-        Say '          或者版本记录还没写上的时候，初始化失败过、被中途停掉过（配了 watch_dbnums 的新库，第一次初始化' $c
-        Say '          跑到一半后端被结束，就会这样）。' $c
+        Say '  这是哪种情况：库里已经有数据，却没有兼容的版本记录；启动仅做数据库版本兼容性检查（统一以 aios_core 为准），不会自动补写或触发升级。' $c
+        Say '          这样的库多半是旧版本的后端建的数据目录，与当前程序不兼容。' $c
     } elseif ($Sv.Kind -eq 'old') {
-        Say "  这是哪种情况：库里的版本记录（$($Sv.Stored)）比程序要的（$($Sv.Expected)）旧——这份数据是老一版的后端建的，现在的后端读不懂里面的模型。它不会自己变，再等也没有用。" $c
+        Say "  这是哪种情况：库里的版本记录（$($Sv.Stored)）比程序（aios_core）要的（$($Sv.Expected)）旧——启动仅做版本兼容性检查、不触发升级，两边的数据库版本必须一致才能兼容。" $c
     } else {
-        Say "  这是哪种情况：库里的版本记录（$($Sv.Stored)）比程序要的（$($Sv.Expected)）新——这份数据是更新的后端建的，这一版读不了它。" $c
-        Say '  下一步：换回建这份数据的那一版（或更新的）安装包；或者照下面第 2 条另起一个新库。' $c
+        Say "  这是哪种情况：库里的版本记录（$($Sv.Stored)）比程序（aios_core）要的（$($Sv.Expected)）新——这份数据是更新的后端建的，启动仅做版本兼容性检查，无法兼容读取。" $c
     }
     Say '  怎么办（选一种）：' $c
     Say '    1. 用不着 rs-server（元数据网页、提资这些接口）：什么都不用做，plant3d-web、后端、plant-ui 网页版照常能用。' $c
     Say '       不想每次「开始」都看到这段话：在 stack.toml 的 [rs_server] 一节里写 enabled = false。' $c
-    Say "    2. 库里的东西可以重来（初始化过的库可以再初始化）：stack down → 把文件夹 $($Cfg.Database.DataDir) 改个名留作备份 → stack up。" $c
-    Say '       全新的库后端自己会写版本记录；然后再初始化要的库。备份确认用不着了再删。' $c
-    if ($Sv.Kind -ne 'newer') {
-        if ($watch.Count -gt 0) {
-            # 在沙箱里试过：只管几个库时做升级，升级本身成功，但版本记录不写，rs-server 还是起不来。
-            Say "    3. 在后端做「升级」这条路眼下走不通：配置里写了只让后端管库 $($watch -join '、')（watch_dbnums），" $c
-            Say '       而后端要把这个 MDB 的全部设计库都升级过才写版本记录。要走这条路，先把 watch_dbnums 去掉' $c
-            Say '       （stack.toml 的 [backend] 一节和 work\backend\DbOption.toml 里各有一处），stack down、stack up，再照下面做：' $c
-            Say '       在部署面板或调用后端升级接口执行升级——它会把全部设计库逐个清空、重新解析、重新生成模型。' $c
-        } else {
-            Say '    3. 要留着这个库：在后端做「升级」（通过部署面板或后端升级接口）——它会把这个 MDB 里的全部设计库' $c
-            Say '       （不只是初始化过的那几个）逐个清空、重新解析、重新生成模型；库多、库大的工程要很久、很吃内存。' $c
-            Say '       全部做完后端才写版本记录；做完再运行 stack up，它会把 rs-server 补起来。' $c
-        }
-    }
+    Say "    2. 换成匹配版本的安装包，或者停服重起新库：stack down → 把文件夹 $($Cfg.Database.DataDir) 改个名留作备份 → stack up。" $c
+    Say '       全新的库启动时后端就会直接写上版本记录；重起新库后可用 stack init <库号> 初始化要用的库，确认旧数据不需要后再处理备份目录。' $c
 }
 
 # ─────────────────────────── 必备数据（SYST 等）入库 ───────────────────────────
@@ -3209,7 +3369,7 @@ function Show-StatusTable($Rows) {
 # ─────────────────────────── 预检 ───────────────────────────
 # 每一处问题都说四样：是什么、查的是什么、结果、下一步。
 
-function Invoke-Preflight($Cfg, $State) {
+function Invoke-Preflight($Cfg, $State, [switch]$AllowLowMemory) {
     $problems = New-Object System.Collections.ArrayList
     $notes = New-Object System.Collections.ArrayList
     $names = Get-ServiceNames $Cfg
@@ -3347,7 +3507,11 @@ function Invoke-Preflight($Cfg, $State) {
     $needStart = $false
     foreach ($name in $names) { if (-not ($State.ContainsKey($name) -and (Test-RecordedProcess $Cfg $name $State[$name]).Ours)) { $needStart = $true } }
     if ($Cfg.Guard.MinCommitFreeGb -gt 0 -and $free -lt $Cfg.Guard.MinCommitFreeGb -and $needStart) {
-        Add-Problem '内存余量不够开工' "可提交内存余量是不是不少于 [guard] min_commit_free_gb（$($Cfg.Guard.MinCommitFreeGb) GB）" "现在只有 $free GB" '等别的程序放出内存再来；或确认这台机器够用后调低这条线'
+        if ($AllowLowMemory) {
+            Add-Note "本次已确认低内存启动，可提交余量 $free GB，低于启动线 $($Cfg.Guard.MinCommitFreeGb) GB。运行中保护仍生效。"
+        } else {
+            Add-Problem '内存余量不够开工' "可提交内存余量是不是不少于 [guard] min_commit_free_gb（$($Cfg.Guard.MinCommitFreeGb) GB）" "现在只有 $free GB" '释放内存，或在面板确认仅本次继续启动'
+        }
     } else { Add-Note "可提交内存余量 $free GB" }
     try {
         $drive = New-Object System.IO.DriveInfo -ArgumentList ([System.IO.Path]::GetPathRoot($Cfg.Root))
@@ -3488,6 +3652,7 @@ function Start-StackService($Cfg, $State, [string]$Name, [int]$Index, [int]$Tota
         adopted = ''
     }
     Save-StackState $Cfg $State
+    Set-StackBootStop $Cfg @($Name) -Clear
     Say "  已起：进程 $($found.ProcessId)，输出写到 $log"
 }
 
@@ -3614,7 +3779,6 @@ function Get-BackendBusy($Cfg) {
     if ($queued.Count -gt 0) { $out.Reasons += "队列里排着、还没跑：$($queued -join '、')" }
     if ($others.Count -gt 0) { $out.Reasons += "有任务正在跑：$($others -join '、')" }
     $sv = Get-StorageVersionKind $h
-    if ($sv.Kind -eq 'upgrading') { $out.Reasons += "库的升级正在做（做完 $($sv.UpgradeDone) 个，共 $($sv.UpgradeTotal) 个）" }
     $out.NoRecord = ($sv.Known -and $null -eq $sv.Stored)
     $writeBehind = Get-Prop (Get-Prop $h 'model_cache') 'write_behind'
     $pending = 0
@@ -3627,9 +3791,30 @@ function Get-BackendBusy($Cfg) {
     return $out
 }
 
+# 入库标记先于模型水位更新。设计库只有明确追平才能计入本次成功。
+function Test-InitReady($Row) {
+    $initialized = Get-Prop $Row 'initialized'
+    if ($initialized -isnot [bool] -or -not $initialized) { return $false }
+    $verdict = [string](Get-Prop $Row 'model_verdict')
+    if ((Get-Prop $Row 'db_type') -eq 'DESI') { return $verdict -ceq 'in_sync' }
+    return $verdict -in @('', 'ok', 'in_sync')
+}
+
+# 只保留固定提示。失败报文可能包含凭据，不能写入日志或错误清单。
+function Get-InitReason([string]$Text) {
+    if ($Text -match 'site_access\.login\b|HTTP\s*401\b|需要有效的普华登录授权') {
+        return '普华登录授权失败（HTTP 401，site_access.login）。请在普华重新登录，在监控面板核对工程和库号后配对重试。已有模型仍可查看。'
+    }
+    return $Text
+}
+
 # 点名的库里，有没有「这次请求之后」以失败收场的数据批次。每个返回 @{ Dbnum; Message; TaskId }。
 function Get-FailedInitTasks($Cfg, [int[]]$Dbnums, [datetime]$Since) {
     $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/tasks?state=failed&limit=100') '' 15
+    if ($r.Status -eq 401) {
+        foreach ($db in $Dbnums) { @{ Dbnum = $db; Message = (Get-InitReason 'HTTP 401'); TaskId = '' } }
+        return
+    }
     if (-not $r.Ok) { return @() }
     $found = @()
     foreach ($task in @(Get-Prop (ConvertFrom-JsonSafe $r.Body) 'tasks')) {
@@ -3643,7 +3828,10 @@ function Get-FailedInitTasks($Cfg, [int[]]$Dbnums, [datetime]$Since) {
         elseif (-not [datetime]::TryParse((([string]$raw) -replace '(\.\d{1,7})\d*', '$1'), [ref]$when)) { continue }
         if ($when -lt $Since) { continue }
         $message = [string](Get-Prop (Get-Prop (Get-Prop $task 'result') 'batch') 'message')
+        if (-not $message) { $message = [string](Get-Prop $task 'error') }
+        if (-not $message) { $message = [string](Get-Prop $task 'message') }
         if (-not $message) { $message = '后端没有给出原因' }
+        $message = Get-InitReason $message
         $found += @{ Dbnum = [int]$db; Message = $message; TaskId = [string](Get-Prop $task 'task_id') }
     }
     return $found
@@ -3660,6 +3848,7 @@ function Show-InitFailure($Cfg, $Failures) {
         Say "  ✗ 库 $($f.Dbnum) 没有初始化成$task。后端给的原因：$(Limit-Text $f.Message 400)" 'Red'
         if ($f.Message -match '模型面残留') { $residue += $f.Dbnum }
     }
+    if (@($Failures | Where-Object { $_.Message -notmatch 'site_access\.login' }).Count -eq 0) { return }
     if ($residue.Count -gt 0) {
         Say '  后端说的「模型面残留」是这么回事：这个库还没初始化的时候，在它的节点上按需生成过模型，生成的结果留在了数据库里；' 'Yellow'
         Say '  初始化之前要先把它们清掉，这一次没清成。' 'Yellow'
@@ -3793,6 +3982,7 @@ function Confirm-RoomAlignment($Cfg, [int[]]$Dbnums) {
 function Get-InitTaskStatus($Cfg, [string]$TaskId) {
     if (-not $TaskId) { return $null }
     $r = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/tasks/' + [Uri]::EscapeDataString($TaskId)) '' 15
+    if ($r.Status -eq 401) { return @{ state = 'failed'; error = (Get-InitReason 'HTTP 401') } }
     if (-not $r.Ok) { return $null }
     return (ConvertFrom-JsonSafe $r.Body)
 }
@@ -3905,7 +4095,6 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
     if ($null -eq $rows) { Stop-Stack '后端的库列表（GET /api/v1/dbnums）读不出来，没法初始化。运行 stack status 看后端是否正常' 4 }
     $need = @()
     $alreadyReady = @()
-    $succeededSet = @{}
     foreach ($db in $Dbnums) {
         $row = Get-DbnumRow $rows $db
         if ($null -eq $row) {
@@ -3913,9 +4102,8 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             $script:InitIssues += @{ Dbnum = $db; Stage = 'preflight'; Reason = '不在后端库列表中（当前 MDB 未包含或库文件缺失）'; TaskId = '' }
             continue
         }
-        if ((Get-Prop $row 'initialized') -eq $true) {
+        if (Test-InitReady $row) {
             $alreadyReady += $db
-            $succeededSet[$db] = $true
             $script:InitSucceeded += $db
         } else {
             $need += $db
@@ -3965,12 +4153,23 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             $temporarilyResumed = $true
             Say '  后端的任务队列处于暂停状态（增量同步关着）：先临时恢复出队，初始化完成后再暂停回去。' 'Yellow'
         }
-        $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + ']}'
+        $projectJson = ConvertTo-Json -InputObject $Cfg.Project.Name -Compress
+        $body = '{"project":' + $projectJson + ',"dbnums":[' + ($need -join ',') + ']}'
         if ($AllowDegradedRooms) {
-            $body = '{"project":"' + $Cfg.Project.FolderName + '","dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
+            $body = '{"project":' + $projectJson + ',"dbnums":[' + ($need -join ',') + '],"allow_degraded_rooms":true}'
         }
         $r = Invoke-StackHttp 'POST' ((Get-BackendUrl $Cfg) + '/api/v1/update/execute') $body 120
-        if (-not $r.Ok) { Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4 }
+        if (-not $r.Ok) {
+            $why = Get-InitReason "HTTP $($r.Status) $($r.Body)"
+            if ($why -match 'site_access\.login') {
+                foreach ($db in $need) {
+                    $script:InitIssues += @{ Dbnum = $db; Stage = 'enqueue'; Reason = $why; TaskId = '' }
+                }
+                Show-InitIssueSummary $script:InitIssues $script:InitSucceeded
+                return
+            }
+            Stop-Stack "后端没有接受初始化请求（$($r.Error)）：$(Limit-Text $r.Body 300)" 4
+        }
         $j = ConvertFrom-JsonSafe $r.Body
         $enqueuedItems = @(Get-Prop $j 'enqueued' | Where-Object { $null -ne $_ })
         $mergedItems = @(Get-Prop $j 'merged' | Where-Object { $null -ne $_ })
@@ -3986,7 +4185,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
         foreach ($b in @(Get-Prop $j 'blocked')) {
             if ($null -eq $b) { continue }
             $bdb = Get-Prop $b 'dbnum'
-            $breason = [string](Get-Prop $b 'reason')
+            $breason = Get-InitReason ([string](Get-Prop $b 'reason'))
             if (-not $breason) { $breason = '后端挡下，未说明原因' }
             Say "  ✗ 库 $bdb 被后端挡下（已跳过，继续其余库）：$(Limit-Text $breason 200)" 'Red'
             if ($null -ne $bdb -and $need -contains [int]$bdb) {
@@ -3996,7 +4195,20 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             }
         }
         $warnings = @(Get-Prop $j 'warnings')
-        foreach ($w in $warnings) { if ($w) { Say "  后端提示：$(Limit-Text ([string]$w) 200)" 'Yellow' } }
+        foreach ($w in $warnings) {
+            if (-not $w) { continue }
+            $hint = Get-InitReason $w
+            if ($hint -match 'site_access\.login') {
+                $targets = $need
+                if ($w -match '^\s*dbnum=(\d+)\s*[:：]') { $targets = @($need | Where-Object { $_ -eq [int]$Matches[1] }) }
+                foreach ($db in $targets) {
+                    if ($excluded.ContainsKey($db)) { continue }
+                    $excluded[$db] = $true
+                    $script:InitIssues += @{ Dbnum = $db; Stage = 'enqueue'; Reason = $hint; TaskId = '' }
+                }
+            }
+            Say "  后端提示：$(Limit-Text $hint 200)" 'Yellow'
+        }
         $notEnqueued = @(Get-NotEnqueuedDbnums $warnings $need | Where-Object { -not $excluded.ContainsKey([int]$_.Dbnum) })
         $script:InitSkipped = @($notEnqueued | ForEach-Object { $_.Dbnum })
         if ($notEnqueued.Count -gt 0) {
@@ -4021,6 +4233,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
         $lastNote = Get-Date
         $doneInRun = @()
         $taskMissCount = @{}
+        $awaitingModel = @{}
         while ($true) {
             $rows = Get-DbnumRows $Cfg
             $resolvedMap = @{}
@@ -4028,6 +4241,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
             $noTaskActive = @()
 
             foreach ($db in $active) {
+                if ($awaitingModel.ContainsKey($db) -and $taskMap.ContainsKey($db)) { continue }
                 if ($taskMap.ContainsKey($db)) {
                     $tid = $taskMap[$db]
                     $t = Get-InitTaskStatus $Cfg $tid
@@ -4035,35 +4249,22 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
                         $taskMissCount[$db] = 0
                         $tst = [string](Get-Prop $t 'state')
                         if ($tst -eq 'succeeded') {
-                            if (-not $succeededSet.ContainsKey($db)) {
-                                $succeededSet[$db] = $true
-                                $script:InitSucceeded += $db
-                            }
-                            $doneInRun += $db
-                            $resolvedMap[$db] = $true
-                            Say "  ✓ 库 $db 初始化完成（成功 $($script:InitSucceeded.Count)/$($Dbnums.Count)）" 'Green'
+                            $awaitingModel[$db] = $true
                         } elseif ($tst -in @('failed', 'cancelled', 'partial', 'yielded')) {
                             $msg = [string](Get-Prop (Get-Prop (Get-Prop $t 'result') 'batch') 'message')
                             if (-not $msg) { $msg = [string](Get-Prop $t 'error') }
                             if (-not $msg) { $msg = [string](Get-Prop $t 'message') }
                             if (-not $msg) { $msg = "任务终态为 $tst，后端没有给出原因" }
-                            $failedMap[$db] = @{ Dbnum = $db; Stage = 'task'; Reason = $msg; TaskId = $tid }
+                            $failedMap[$db] = @{ Dbnum = $db; Stage = 'task'; Reason = (Get-InitReason $msg); TaskId = $tid }
                         }
                     } else {
                         $miss = if ($taskMissCount.ContainsKey($db)) { [int]$taskMissCount[$db] + 1 } else { 1 }
                         $taskMissCount[$db] = $miss
                         if ($miss -ge 5) {
-                            $row = if ($null -ne $rows) { Get-DbnumRow $rows $db } else { $null }
-                            if ($null -ne $row -and (Get-Prop $row 'initialized') -eq $true) {
-                                if (-not $succeededSet.ContainsKey($db)) {
-                                    $succeededSet[$db] = $true
-                                    $script:InitSucceeded += $db
-                                }
-                                $doneInRun += $db
-                                $resolvedMap[$db] = $true
-                                Say "  ✓ 库 $db 初始化完成（成功 $($script:InitSucceeded.Count)/$($Dbnums.Count)）" 'Green'
+                            if (Test-InitReady (Get-DbnumRow $rows $db)) {
+                                $awaitingModel[$db] = $true
                             } else {
-                                $failedMap[$db] = @{ Dbnum = $db; Stage = 'task'; Reason = "后端任务状态连续 5 次缺失或不可读（task_id=$tid）"; TaskId = $tid }
+                                $failedMap[$db] = @{ Dbnum = $db; Stage = 'task'; Reason = "后端任务状态连续 5 次缺失或不可读（task_id=$tid），模型同步未确认"; TaskId = $tid }
                             }
                         }
                     }
@@ -4079,19 +4280,21 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
                         $failedMap[$fdb] = @{ Dbnum = $fdb; Stage = 'task'; Reason = $f.Message; TaskId = $f.TaskId }
                     }
                 }
-                if ($null -ne $rows) {
-                    foreach ($db in $noTaskActive) {
-                        if ($failedMap.ContainsKey($db)) { continue }
-                        $row = Get-DbnumRow $rows $db
-                        if ($null -ne $row -and (Get-Prop $row 'initialized') -eq $true) {
-                            if (-not $succeededSet.ContainsKey($db)) {
-                                $succeededSet[$db] = $true
-                                $script:InitSucceeded += $db
-                            }
-                            $doneInRun += $db
-                            $resolvedMap[$db] = $true
-                            Say "  ✓ 库 $db 初始化完成（成功 $($script:InitSucceeded.Count)/$($Dbnums.Count)）" 'Green'
-                        }
+                foreach ($db in $noTaskActive) { $awaitingModel[$db] = $true }
+            }
+            foreach ($db in $active) {
+                if ($failedMap.ContainsKey($db) -or -not $awaitingModel.ContainsKey($db)) { continue }
+                $row = Get-DbnumRow $rows $db
+                if (Test-InitReady $row) {
+                    $script:InitSucceeded += $db
+                    $doneInRun += $db
+                    $resolvedMap[$db] = $true
+                    Say "  ✓ 库 $db 初始化完成（成功 $($script:InitSucceeded.Count)/$($Dbnums.Count)）" 'Green'
+                } elseif ($taskMap.ContainsKey($db)) {
+                    # 任务终态可能早于库清单更新，下一轮只读复查。
+                    $taskMissCount[$db] = [int]$taskMissCount[$db] + 1
+                    if ($taskMissCount[$db] -ge 5) {
+                        $failedMap[$db] = @{ Dbnum = $db; Stage = 'model'; Reason = '任务已结束，设计库未初始化或模型同步未确认。请核对库清单和模型水位。'; TaskId = $taskMap[$db] }
                     }
                 }
             }
@@ -4101,7 +4304,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
                 foreach ($bq in @(Get-BlockedQueueDbnums $Cfg $stillActive)) {
                     $bdb = [int]$bq.Dbnum
                     if (-not $failedMap.ContainsKey($bdb) -and -not $resolvedMap.ContainsKey($bdb)) {
-                        $failedMap[$bdb] = @{ Dbnum = $bdb; Stage = 'prerequisite'; Reason = $bq.Reason; TaskId = $bq.TaskId }
+                        $failedMap[$bdb] = @{ Dbnum = $bdb; Stage = 'prerequisite'; Reason = (Get-InitReason $bq.Reason); TaskId = $bq.TaskId }
                     }
                 }
             }
@@ -4114,7 +4317,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
                     if ($item.Stage -eq 'task') {
                         $taskFails += @{ Dbnum = $item.Dbnum; Message = $item.Reason; TaskId = $item.TaskId }
                     } else {
-                        Say "  ✗ 库 $($item.Dbnum) 因前置依赖阻塞已跳过：$($item.Reason)" 'Red'
+                        Say "  ✗ 库 $($item.Dbnum) [$($item.Stage)]：$($item.Reason)" 'Red'
                     }
                 }
                 if ($taskFails.Count -gt 0) { Show-InitFailure $Cfg $taskFails }
@@ -4129,12 +4332,14 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
 
             if ($active.Count -eq 0) {
                 $ignoredBlocked = @($script:InitIssues | Where-Object { $_.Stage -eq 'prerequisite' } | ForEach-Object { [int]$_.Dbnum })
-                if ($doneInRun.Count -eq 0 -or (Test-BackendIdle $Cfg $ignoredBlocked)) {
+                $loginFailed = @($script:InitIssues | Where-Object { $_.Reason -match 'site_access\.login' }).Count -gt 0
+                if ($loginFailed -or $doneInRun.Count -eq 0 -or (Test-BackendIdle $Cfg $ignoredBlocked)) {
                     $elapsed = [int]((Get-Date) - $started).TotalSeconds
                     if ($script:InitIssues.Count -eq 0) {
                         Say "  ✓ 初始化完成（$elapsed 秒）" 'Green'
                     } elseif ($script:InitSucceeded.Count -gt 0) {
-                        Say "  ✓ 初始化完成（部分库跳过或失败，$elapsed 秒）" 'Yellow'
+                        if ($loginFailed) { Say "  ⚠ 初始化部分完成，授权失败库已停止等待（$elapsed 秒）" 'Yellow' }
+                        else { Say "  ✓ 初始化完成（部分库跳过或失败，$elapsed 秒）" 'Yellow' }
                         Show-InitIssueSummary $script:InitIssues $script:InitSucceeded
                     } else {
                         Say "  ✗ 初始化结束（未成功，$elapsed 秒）" 'Red'
@@ -4147,7 +4352,7 @@ function Invoke-Init($Cfg, $State, [int[]]$Dbnums, [switch]$AllowDegradedRooms) 
                                 Say "    库 $db：数据到会话 $(Get-Prop $row 'applied_sesno')（库文件最新 $(Get-Prop $row 'file_latest_sesno')）；模型 $(Get-Prop $row 'model_verdict')；现在从 $(Get-Prop $row 'model_source') 取模型"
                             }
                         }
-                        Confirm-RoomAlignment $Cfg $script:InitSucceeded
+                        if (-not $loginFailed) { Confirm-RoomAlignment $Cfg $script:InitSucceeded }
                     }
                     return
                 }
@@ -4206,7 +4411,7 @@ function Invoke-Up($Cfg) {
     [void](Invoke-Adopt $Cfg $state $true)
 
     Say '预检'
-    $pre = Invoke-Preflight $Cfg $state
+    $pre = Invoke-Preflight $Cfg $state -AllowLowMemory:$AllowLowMemoryOnce
     if ($pre.Problems.Count -gt 0) {
         Say ''
         Say "✗ 预检有 $($pre.Problems.Count) 处没过，什么都没起。按上面的「下一步」改好之后再运行 stack up。" 'Red'
@@ -4257,8 +4462,7 @@ function Invoke-Up($Cfg) {
         }
         if ($state.ContainsKey($name)) {
             Say "  上次起的那个不在了（$($info.Reason)）。重新起。" 'Yellow'
-            $state.Remove($name)
-            Save-StackState $Cfg $state
+            # 旧 PID 仍表示该项先前由本站管理。新进程登记成功后再原子替换。
         }
         $owners = Get-PortOwners $port -Fresh
         if ($owners.Count -gt 0) {
@@ -4443,7 +4647,7 @@ function Wait-StorageVersion($Cfg, $State) {
         $sv = Get-StorageVersionState $Cfg
         $sv.WaitedSec = [int]((Get-Date) - $started).TotalSeconds
         if ($sv.Kind -eq 'ok') { return $sv }
-        if ($sv.Kind -eq 'setup' -or $sv.Kind -eq 'old' -or $sv.Kind -eq 'newer' -or $sv.Kind -eq 'upgrade-failed' -or $sv.Kind -eq 'room-blocked') { return $sv }
+        if ($sv.Kind -eq 'setup' -or $sv.Kind -eq 'old' -or $sv.Kind -eq 'newer' -or $sv.Kind -eq 'room-blocked') { return $sv }
         if ($sv.Kind -ne $lastKind) { $settled = 0; $lastKind = $sv.Kind }
         if ($sv.Kind -eq 'no-record') {
             $settled += 1
@@ -4532,6 +4736,7 @@ function Invoke-Down($Cfg, [bool]$OnlyTell, [bool]$ForceBusy = $false) {
             }
         }
     }
+    if (-not $OnlyTell -and $env:AIOS_STACK_MAINTENANCE -ne '1') { Set-StackBootStop $Cfg $script:AllServiceNames }
     $order = @($script:AllServiceNames)
     [array]::Reverse($order)
     foreach ($name in $order) {
@@ -5123,22 +5328,18 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
             Add-Result 0 '后端自报健康' ($status -eq 'ok') "status=$status；降级项 [$(@(Get-Prop $j 'degraded_sections') -join ',')]；阻断项 [$(@(Get-Prop $j 'blocking_conditions') -join ',')]"
             $closure = [string](Get-Prop (Get-Prop $j 'mdb_closure') 'status')
             Add-Result 0 '后端读得到 E3D 工程目录' ($closure -eq 'ok') "工程目录检查（mdb_closure.status）=$closure；项目 $(Get-Prop $j 'project')，MDB $(Get-Prop $j 'mdb')"
-            # 库版本：对上了是 ✓；全新的库还没写（后端的启动没做完）或正在升级，是「–」——等得到，不算没过；
-            # 等不到的几种（有数据却没有记录、版本旧了或新了、升级失败）才是 ✗。
+            # 库版本：对上了是 ✓；全新的库还没写（后端的启动没做完），是「–」——等得到，不算没过；
+            # 等不到的几种（有数据却没有记录、版本旧了或新了）才是 ✗。
             $svs = Get-StorageVersionKind $j
             if ($svs.Kind -eq 'ok') {
                 Add-Result 0 '库版本一致' $true "库里的版本记录 $($svs.Stored)，程序要的 $($svs.Expected)"
-            } elseif ($svs.Kind -eq 'starting' -or $svs.Kind -eq 'unknown') {
-                Add-Skip 0 '库版本一致' "新库的版本记录还没写（$($svs.Text)）：后端做完启动时自己会写，样例工程十来秒。过一会儿再冒烟"
-            } elseif ($svs.Kind -eq 'awaiting-model') {
-                Add-Skip 0 '库版本一致' "还没有版本记录（$($svs.Text)）：后端要等第一次初始化完成才写。先初始化要用的库（stack init <库号>）再冒烟；rs-server 也要等它"
-            } elseif ($svs.Kind -eq 'upgrading') {
-                Add-Skip 0 '库版本一致' "后端正在做库的升级（已完成 $($svs.UpgradeDone) / $($svs.UpgradeTotal) 个库），做完才对得上"
+            } elseif ($svs.Kind -eq 'starting' -or $svs.Kind -eq 'unknown' -or $svs.Kind -eq 'room-loading') {
+                Add-Skip 0 '库版本一致' "启动版本核对或房间初始化尚未收敛（$($svs.Text)）：过一会儿再冒烟"
             } else {
-                $svWhy = '库里已经有数据、却没有版本记录，后端不会自己补写'
-                if ($svs.Kind -eq 'old') { $svWhy = '这份数据是老一版的后端建的' }
-                elseif ($svs.Kind -eq 'newer') { $svWhy = '这份数据是更新的后端建的' }
-                elseif ($svs.Kind -eq 'upgrade-failed') { $svWhy = '上一次库升级没有全部成功' }
+                $svWhy = '库里已有数据但缺少兼容的版本记录（仅做版本兼容检查、不触发升级）'
+                if ($svs.Kind -eq 'old') { $svWhy = '这份数据是老一版的后端建的（仅做版本兼容检查、不触发升级）' }
+                elseif ($svs.Kind -eq 'newer') { $svWhy = '这份数据是更新的后端建的（仅做版本兼容检查、不触发升级）' }
+                elseif ($svs.Kind -eq 'room-blocked') { $svWhy = '房间参照模型初始化未通过，版本号也还没确认一致' }
                 Add-Result 0 '库版本一致' $false "$($svs.Text)。$svWhy；rs-server 因此不起。怎么办：运行 stack status，照它说的选一种办法"
             }
             # 必备数据（SYST 等）：全部入库是 ✓；还在入库是「–」——等得到，不算没过；这种形态不入库、老后端没有这一格也是「–」；
@@ -5207,8 +5408,13 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
         # rs-server：它自己看到的库版本；元数据网页；从后端页面里调它时浏览器放不放行（跨域）
         $d = Invoke-StackHttp 'GET' ((Get-RsServerUrl $Cfg) + '/api/metadata/database') '' 60
         $dj = ConvertFrom-JsonSafe $d.Body
-        $needUpgrade = Get-Prop $dj 'upgradeRequired'
-        Add-Result 0 'rs-server 看到的库版本一致' ($d.Ok -and $needUpgrade -eq $false) "库里 $(Get-Prop $dj 'stored')，它要的 $(Get-Prop $dj 'expected')，要不要升级 $needUpgrade；它看到 $(@(Get-Prop $dj 'databases').Count) 个库文件"
+        $storedVer = Get-Prop $dj 'stored'
+        $expectedVer = Get-Prop $dj 'expected'
+        $compatible = Get-Prop $dj 'compatible'
+        if ($null -eq $compatible -and $null -ne $storedVer -and $null -ne $expectedVer) {
+            $compatible = ([long]$storedVer -eq [long]$expectedVer)
+        }
+        Add-Result 0 'rs-server 看到的库版本一致' ($d.Ok -and $compatible -eq $true) "库里 $storedVer，它要的 $expectedVer，兼容 $compatible；它看到 $(@(Get-Prop $dj 'databases').Count) 个库文件"
         $m = Invoke-StackHttp 'GET' ((Get-RsServerUrl $Cfg) + '/metadata') '' 15
         Add-Result 0 'rs-server 的元数据网页打得开' $m.Ok "GET $(Get-RsServerUrl $Cfg)/metadata → HTTP $($m.Status)，$($m.Bytes) 字节"
         $origin = "http://127.0.0.1:$($Cfg.Backend.Port)"
@@ -5660,7 +5866,11 @@ function Invoke-InitCommand($Cfg, [int[]]$Dbnums) {
         } else {
             Say "✗ 库 $($issueDbs -join '、') 没有初始化成功。" 'Red'
         }
-        Say "  下一步：查看上方错误或部署面板日志排查问题，也可仅重试失败库：stack init $($issueDbs -join ' ')" 'Yellow'
+        if (@($issues | Where-Object { $_.Reason -match 'site_access\.login' }).Count) {
+            Say "  请在普华重新登录。在监控面板配对后手动重试未完成库 $($issueDbs -join ' ')。不会自动重试。" 'Yellow'
+        } else {
+            Say "  下一步：查看上方错误或部署面板日志排查问题，也可仅重试失败库：stack init $($issueDbs -join ' ')" 'Yellow'
+        }
     }
     # rs-server 之前因为库版本没对上而没起的：初始化完可能已经对上了（配了 watch_dbnums 的新库就是这样）。提醒一句。
     if ($Cfg.RsServer.Enabled -and $Cfg.RsServer.WaitStorageVersion -and -not $state.ContainsKey('rs_server')) {
@@ -5736,11 +5946,12 @@ function Invoke-ShowConfig($Cfg) {
         Say '    以后端那份配置为底生成一次（库地址、账号、命名空间、项目照抄），以后不覆盖。入口另写的键：'
         Say "      server_release_ip = `"$((Get-BackendBindHost $Cfg) + ':' + $Cfg.RsServer.Port)`"      （它的监听地址）"
         Say "      aios_database_url = `"$(Get-BackendUrl $Cfg)`"      （后端的地址）"
-        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
+        $hasRsExt = ($Cfg.RsServer.PlatUrl -or $Cfg.RsServer.PlatUkey -or $Cfg.RsServer.PuhuaDatabaseIp -or $Cfg.RsServer.PuhuaDatabasePort -or $Cfg.RsServer.PuhuaDatabaseUser -or $Cfg.RsServer.PuhuaDatabasePassword -or $Cfg.RsServer.MysqlIp -or $Cfg.RsServer.MysqlPort -or $Cfg.RsServer.MysqlUser -or $Cfg.RsServer.MysqlPassword)
         if ($hasRsExt) {
             $platUrlText = if ($Cfg.RsServer.PlatUrl) { "`"$($Cfg.RsServer.PlatUrl)`"" } else { '""' }
             $platUkeyText = if ($Cfg.RsServer.PlatUkey) { '（已配置，不显示）' } else { '（未配置）' }
             $phIpText = if ($Cfg.RsServer.PuhuaDatabaseIp) { "`"$($Cfg.RsServer.PuhuaDatabaseIp)`"" } else { '""' }
+            $phPortText = if ($Cfg.RsServer.PuhuaDatabasePort) { "`"$($Cfg.RsServer.PuhuaDatabasePort)`"" } else { '（照模板）' }
             $phUserText = if ($Cfg.RsServer.PuhuaDatabaseUser) { "`"$($Cfg.RsServer.PuhuaDatabaseUser)`"" } else { '""' }
             $phPassText = if ($Cfg.RsServer.PuhuaDatabasePassword) { '（已配置，不显示）' } else { '""' }
             $myIpText = if ($Cfg.RsServer.MysqlIp) { "`"$($Cfg.RsServer.MysqlIp)`"" } else { '""' }
@@ -5748,10 +5959,10 @@ function Invoke-ShowConfig($Cfg) {
             $myUserText = if ($Cfg.RsServer.MysqlUser) { "`"$($Cfg.RsServer.MysqlUser)`"" } else { '""' }
             $myPassText = if ($Cfg.RsServer.MysqlPassword) { '（已配置，不显示）' } else { '""' }
             Say "      plat_url = $platUrlText，plat_ukey = $platUkeyText"
-            Say "      puhua_database_ip = $phIpText，puhua_database_user = $phUserText，puhua_database_password = $phPassText"
+            Say "      puhua_database_ip = $phIpText，puhua_database_port = $phPortText，puhua_database_user = $phUserText，puhua_database_password = $phPassText"
             Say "      ip = $myIpText，port = $myPortText，user = $myUserText，password = $myPassText"
         } else {
-            Say '      ip、user、password、puhua_database_ip、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
+            Say '      ip、user、password、puhua_database_ip、puhua_database_port、puhua_database_user、puhua_database_password、plat_url = ""      （MySQL 和数据中心平台，留空）'
         }
         Say "    运行文件从 $($Cfg.RsServer.TemplateDir) 拷进它的运行目录（resource\、assets\）。"
     }
@@ -5796,6 +6007,7 @@ stack $script:StackVersion —— 读一份配置，把数据库、后端、rs-s
             没有全部入库不算起好：其余服务照起，说出是哪个库、为什么，最后退出码 4。
             缺省不初始化任何设计库、不生成模型；配置里 [init] dbnums 点了名才初始化那几个库。
               -NoInit      配置里点了名也不初始化，只起服务
+              -AllowLowMemoryOnce  确认仅此次 up 允许低于启动内存线，运行中保护仍生效
               -AllowDegradedRooms
                            房间模型有缺口时仍按配置初始化。缺省遇到缺口就停下（退出码 4）
   down      倒着停：前端、rs-server、后端、数据库。只停本套自己起的。

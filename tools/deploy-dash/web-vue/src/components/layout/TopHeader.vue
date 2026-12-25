@@ -8,6 +8,7 @@ import { curSiteName, siteKey, siteTitle } from '../../domain/servers.js';
 import { siteNameOf } from '../../domain/status.js';
 import { useCollabStore } from '../../stores/collabStore';
 import { useFleetStore } from '../../stores/fleetStore';
+import { useDeploymentStore } from '../../stores/deploymentStore';
 import { useSiteStore } from '../../stores/siteStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
@@ -17,6 +18,7 @@ const collab = useCollabStore();
 const fleet = useFleetStore();
 const status = useStatusStore();
 const site = useSiteStore();
+const guide = useDeploymentStore();
 
 // ── 站点名和工程 ──
 const siteName = computed<string>(() => {
@@ -75,7 +77,7 @@ function onSiteChange(e: Event): void {
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true"><svg class="ico"><use href="#i-layers" /></svg></span>
-      <span class="brand-title">AIOS 部署面板</span>
+      <span class="brand-title">监控部署面板</span>
       <span id="top-host" class="brand-sub" :data-tip="hostTip">{{ hostText }}</span>
       <span id="top-proj" class="tag-pill" :class="{ hidden: !project }" :data-tip="projectTip">{{ project ? project.name : '' }}</span>
     </div>
@@ -91,6 +93,7 @@ function onSiteChange(e: Event): void {
       <button id="tab-rule-check" class="seg-btn" :class="{ active: ui.curView === 'rule-check' }" data-view="rule-check" :aria-current="ui.curView === 'rule-check' ? 'page' : undefined" @click="ui.switchView('rule-check')">规范规则</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'config' }" data-view="config" :aria-current="ui.curView === 'config' ? 'page' : undefined" @click="ui.switchView('config')">设置</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'jobs' }" data-view="jobs" :aria-current="ui.curView === 'jobs' ? 'page' : undefined" @click="ui.switchView('jobs')">任务记录</button>
+      <button class="seg-btn" :class="{ active: ui.curView === 'history-archive' }" data-view="history-archive" :aria-current="ui.curView === 'history-archive' ? 'page' : undefined" @click="ui.switchView('history-archive')">历史归档</button>
     </nav>
     <div class="top-right">
       <div class="select-wrap" :data-tip="serverTip">
@@ -106,6 +109,7 @@ function onSiteChange(e: Event): void {
           <option v-for="o in siteOptions" :key="o.value" :value="o.value" :disabled="o.gone">{{ o.label }}</option>
         </select>
       </div>
+      <button type="button" class="guide-entry" :class="{ primary: status.lastStatus?.stack?.first_run }" @click="ui.panelGuide ? guide.finish() : guide.enter()">{{ ui.panelGuide ? '关闭向导' : fleet.activeBase ? '本机部署' : guide.ready ? '使用向导' : '快速部署' }}</button>
       <button aria-label="创建站点" data-tip="创建站点：给还没配置过的服务器做首次配置，或者在已经有站点的服务器上再建一个" @click="site.openSiteModal()"><svg class="ico" aria-hidden="true"><use href="#i-plus" /></svg><span class="top-add-label">创建站点</span></button>
       <button id="btn-changelog" type="button" aria-label="帮助与更新日志" data-tip="查看帮助、全栈各组件版本与更新日志汇总" @click="ui.showModal('changelog-modal', '#changelog-search')"><svg class="ico" aria-hidden="true"><use href="#i-file" /></svg><span class="top-add-label">帮助 / 更新日志</span></button>
       <button id="btn-theme" class="icon-btn" aria-label="切换深浅色" :data-tip="ui.dark ? '切到浅色' : '切到深色'" @click="ui.toggleTheme()"><svg class="ico" aria-hidden="true"><use id="theme-ico" :href="ui.dark ? '#i-sun' : '#i-moon'" /></svg></button>

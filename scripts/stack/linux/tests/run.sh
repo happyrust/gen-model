@@ -119,6 +119,8 @@ bad_config 'E3D 版本不认识' 's/e3d31/e3d99/' 'e3d_version 只能是 e3d31 �
 bad_config '开着 rs-server 但缺必填项' 's/^enabled = false/enabled = true/' '配置里缺 [rs_server] exe'
 bad_config '前端不是 nginx' 's/^kind = "nginx"/kind = "vite-dev"/' '只支持 [frontend] kind = "nginx"'
 bad_config '值没加引号' 's/^name = "P"/name = P/' '配置第 3 行：'
+bad_config '数据库内存上限写成负数' 's/^port = 8009/port = 8009\nmemory_limit_mb = -1/' 'memory_limit_mb'
+bad_config '数据库内存上限写成字符串' 's/^port = 8009/port = 8009\nmemory_limit_mb = "2G"/' 'memory_limit_mb'
 
 # 能读过的配置：doctor 走到预检，程序不在，逐条报，退出码 2。入口先找运行目录里的 bin/jq，这里放一个。
 mkdir -p "$WORK/bin"; ln -s "$JQ_FOR_TEST" "$WORK/bin/jq"
@@ -135,6 +137,9 @@ OUT=$(cd "$WORK/first" && bash "$STACK" up 2>&1); CODE=$?
 check '第一次 up：退出码 2' 2 "$CODE"; contains '第一次 up：说清楚' '第一次运行' "$OUT"
 check '第一次 up：生成的 stack.toml 和缺省配置一样' yes "$(cmp -s "$WORK/first/stack.toml" "$WORK/first/stack.default.toml" && echo yes || echo no)"
 check '第一次 up：不建运行目录' no "$([[ -e "$WORK/first/run" || -e "$WORK/first/logs" ]] && echo yes || echo no)"
+
+# 先跑命令级回归，后面的旧用例会替换全局 HTTP 函数。
+source "$HERE/runtime.sh" || exit 1
 
 # ─────────────────────────── 改后端配置模板 ───────────────────────────
 
@@ -259,6 +264,32 @@ MemAvailable:   50331648 kB
 SwapTotal:      16777216 kB
 MEM
 
+database_cache_env() (
+    DB_DATA_DIR="$WORK/db" DB_EXE=surreal DB_HOST=local DB_PORT=0
+    service_spec database
+    printf '%s\n' "${SPEC_ENV[@]}" | grep '^SURREAL_ROCKSDB_BLOCK_CACHE_SIZE='
+)
+CFG=()
+check '数据库默认块缓存' 'SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824' "$(database_cache_env)"
+CFG=([database.env.SURREAL_ROCKSDB_BLOCK_CACHE_SIZE]=268435456)
+check '数据库自定义块缓存仅注入一次' 'SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=268435456' "$(database_cache_env)"
+backend_database_env() (
+    DB_MANAGED="$1" DB_MEM_LIMIT_MB=2048
+    local record="${2:-valid}"
+    state_has() { [[ "$record" != missing ]]; }
+    record_is_ours() { [[ "$record" != stale ]]; }
+    state_get() { printf 777; }
+    service_spec backend secrets
+    printf '%s\n' "${SPEC_ENV[@]}" | grep '^AIOS_SURREAL_' || true
+)
+CFG=()
+check '外部数据库不绑定进程' '' "$(backend_database_env false)"
+check '托管数据库的进程及上限' $'AIOS_SURREAL_PID=777\nAIOS_SURREAL_HARD_LIMIT_MB=2048' "$(backend_database_env true)"
+check '没有进程记录时不绑定' '' "$(backend_database_env true missing)"
+check '进程身份不符时不绑定' '' "$(backend_database_env true stale)"
+CFG=([backend.env.AIOS_SURREAL_PID]=888 [backend.env.AIOS_SURREAL_HARD_LIMIT_MB]=1536)
+check '显式进程及上限各注入一次' $'AIOS_SURREAL_HARD_LIMIT_MB=1536\nAIOS_SURREAL_PID=888' "$(backend_database_env true | LC_ALL=C sort)"
+
 CFG=()
 STACK_MEMINFO_FILE="$WORK/mem-15g-noswap" service_spec backend
 env_blob=$(printf '%s\n' "${SPEC_ENV[@]}")
@@ -307,7 +338,14 @@ contains '库版本：room-blocked 原因带出' '房间参照模型初始化未
 storage_version_kind '{"storage_version":{"caught_up":false,"stored":null,"expected":7},"initialization":{"model_ready":false,"status":"discovering"},"room_build":{"resident":{"status":"loading","phase":"source-snapshot"}}}'
 check '库版本：房间加载中改判为 room-loading' 'room-loading' "$SV_KIND"
 
+sed 's/^name = "P"/name = "Logical"\ndir = "AMS_REAL"/' "$WORK/base.toml" >"$WORK/named.toml"
+load_config "$WORK/named.toml"
+check '工程名与目录分开' 'Logical|AMS_REAL' "$PROJECT_NAME|$PROJECT_FOLDER"
+sed '/^name =/d' "$WORK/named.toml" >"$WORK/fallback.toml"
+load_config "$WORK/fallback.toml"
+check '目录名兜底' 'AMS_REAL' "$PROJECT_NAME"
 load_config "$WORK/base.toml"
+check '未填目录按名称查找' 'P' "$PROJECT_FOLDER"
 check '默认超时：database/backend/rs_server/essential/storage_version/frontend/init/stop' '30|300|180|600|600|90|600|30' "$T_DATABASE|$T_BACKEND|$T_RS|$T_ESSENTIAL|$T_STORAGE_VER|$T_FRONTEND|$T_INIT|$T_STOP"
 
 SV_PROGRESS_OUT=$(
@@ -334,7 +372,7 @@ contains '库版本等待：首句带出 600 秒上限' '最多等 600 秒' "$SV
 contains '库版本等待：状态变化时汇报新进度' '仍在等后端库版本一致' "$SV_PROGRESS_OUT"
 
 # 用假 HTTP 验证 cmd_init（暂停队列时自动恢复出队、完成后暂停回去；有缺口未带 -AllowDegradedRooms 拒绝）与 cmd_rooms_rebuild
-PROJECT_FOLDER='AvevaMarineSample'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
+PROJECT_NAME='AvevaMarineSample'; PROJECT_FOLDER='AMS_REAL'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
 T_STORAGE_VER=10; T_INIT=10; LOG_FILE=''
 POST_CALLS=()
 MOCK_MODE=degraded
@@ -355,7 +393,7 @@ http_get() {
             elif [[ "$MOCK_MODE" == rebuild_lost ]]; then
                 HTTP_BODY='{"status":"ok","room_build":{"resident":{"status":"ready","rooms":215,"panels_ready":230,"registered_panels":230},"reinit":null}}'
             else
-                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[]},"alignment_debt":{"owed_dbnums":[]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T11:00:00Z","duration_ms":2000,"clear_committed":true,"generate":{"rooms":215,"panels":230},"recompute":{"targets":2,"failed":0,"libraries":[]}}}}'
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[]},"alignment_debt":{"owed_dbnums":[]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T11:00:00Z","duration_ms":2000,"clear_committed":true,"generate":{"rooms":215,"panels":230},"recompute":{"targets":2,"failed":0,"libraries":[]}}}}'
             fi ;;
         */api/v1/queue) HTTP_BODY='{"rows":[]}' ;;
         */api/v1/tasks*) HTTP_BODY='{"tasks":[]}' ;;
@@ -405,6 +443,7 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false},{"dbnum":8100,"initialized":false},{"dbnum":8200,"initialized":false}]}'
                 fi ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/tasks/t-bad)
                 HTTP_BODY='{"task_id":"t-bad","state":"failed","result":{"batch":{"message":"模型构建异常"}}}' ;;
             */api/v1/tasks/t-ok)
@@ -412,7 +451,7 @@ OUT=$( (
             */api/v1/queue)
                 HTTP_BODY='{"rows":[]}' ;;
             *)
-                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -452,11 +491,12 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}'
                 fi ;;
-            */api/v1/tasks\?*)
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/tasks\?state=failed*)
                 printf 'failed_tasks_hit\n' >>"$WORK/hist_calls"
                 HTTP_BODY='{"tasks":[{"task_id":"t-old-z","dbnum":7997,"finished_at":"2020-01-01T00:00:00Z","error":"old-z"},{"task_id":"t-old-8","dbnum":7997,"finished_at":"2020-01-01T08:00:00+08:00","error":"old-8"},{"task_id":"t-old-minus5","dbnum":7997,"finished_at":"2020-01-01T00:00:00-05:00","error":"old-m5"},{"task_id":"t-bad-ts","dbnum":7997,"finished_at":"not-a-timestamp","error":"bad-ts"}]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -479,7 +519,7 @@ OUT=$( (
             */api/v1/dbnums) HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}' ;;
             */api/v1/tasks\?*) HTTP_BODY="{\"tasks\":[{\"task_id\":\"t-now\",\"dbnum\":7997,\"finished_at\":\"$fresh_iso\",\"error\":\"当轮带时区真实报错\"}]}" ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -515,8 +555,12 @@ OUT=$( (
                     HTTP_BODY='{"task_id":"t-same","state":"queued"}'
                 fi ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
-            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}'
+                # Queue snapshots no longer include the task once it is succeeded.
+                if (( $(cat "$WORK/blk_polls") >= 3 )); then
+                    HTTP_BODY=$(printf '%s' "$HTTP_BODY" | "$JQ" -c '.rows |= map(select(.task_id != "t-same"))')
+                fi ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -532,7 +576,7 @@ contains 'cmd_init：前置阻塞输出 SYST 原因' 'SYST 解析失败' "$OUT"
 
 OUT=$( (
     sleep() { :; }
-    rm -f "$WORK/h1_polls"
+    rm -f "$WORK/h1_polls" "$WORK/h1_execute"
     printf '0\n' >"$WORK/h1_polls"
     http_get() {
         HTTP_STATUS=200; HTTP_ERROR=''
@@ -542,25 +586,27 @@ OUT=$( (
                 p=$(cat "$WORK/h1_polls")
                 p=$(( p + 1 ))
                 printf '%s\n' "$p" >"$WORK/h1_polls"
-                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8600,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"partial","model_source":"db"}]}' ;;
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"in_sync","model_source":"db"},{"dbnum":8600,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"lagging","model_source":"db"}]}' ;;
             */api/v1/tasks/t-ok)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}'; else HTTP_BODY='{"task_id":"t-ok","state":"running"}'; fi ;;
             */api/v1/tasks/t-part)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-part","state":"partial","error":"部分模型根失败"}'; else HTTP_BODY='{"task_id":"t-part","state":"running"}'; fi ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
     http_post() {
         HTTP_STATUS=200; HTTP_ERROR=''
-        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
+        printf '%s\n' "$2" >"$WORK/h1_execute"
+        HTTP_BODY='{"enqueued":[{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
         return 0
     }
     cmd_init false 7997 8600
 ) 2>&1 ); CODE=$?
 check 'cmd_init：H1 initialized=true 时仍等任务终态 partial 并返回 7' 7 "$CODE"
 contains 'cmd_init：H1 输出 partial 错误详情' '部分模型根失败' "$OUT"
+check 'cmd_init：H1 只入队初始化过但模型仍落后的设计库' '{"project":"AvevaMarineSample","dbnums":[8600]}' "$(cat "$WORK/h1_execute" 2>/dev/null || true)"
 
 OUT=$( (
     sleep() { :; }
@@ -573,7 +619,7 @@ OUT=$( (
             */api/v1/tasks/t-wait|*/api/v1/tasks/t-self) HTTP_BODY='{"state":"queued"}' ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 元数据错误"},{"phase":"design","dbnum":8400,"message":"当前设计库前置阻塞"}],"rows":[{"dbnum":5101,"task_id":"t-5101","state":"queued","phase":"meta","blocked_by_phase":"meta"},{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-self","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[8400]}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -598,7 +644,7 @@ OUT=$( (
             */api/v1/tasks/t-8300) HTTP_BODY='{"state":"queued"}' ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":null,"message":"整相元数据锁失败"}],"rows":[{"dbnum":8300,"task_id":"","state":"queued","phase":"design","blocked_by_phase":"meta"}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -621,13 +667,26 @@ printf 'SELECT 1;\n' >"$RS_TEST_ROOT/rs-server/resource/surreal/fn_query_room_co
 printf '// plant-ui\n' >"$RS_TEST_ROOT/rs-server/web/pkg/rs-plant.js"
 cat >"$RS_TEST_ROOT/work/backend/DbOption.toml" <<'TOML'
 # 由 stack.sh 从模板生成
+# ── 2. 服务监听与联调地址 ──
+server_release_ip = "127.0.0.1:28022"
+
+# ── 3. 版本数据库（SurrealDB） ──
 v_ip = "127.0.0.1"
 v_port = "28009"
 v_user = "root"
 v_password = "secret"
 surreal_ns = 1516
 project_name = "AvevaMarineSample"
-server_release_ip = "127.0.0.1:28022"
+
+# ── 4. 布置平台、材料库与 MySQL 业务库（仅 rs-server 使用） ──
+plat_url = ""
+
+# ── 5. 房间、增量监听与初始化（仅 aios-database 后端使用） ──
+room_enabled = true
+model_overlay_max_roots = 50000
+
+# ── 7. 兼容保留项（反序列化必填，通常无需修改） ──
+enable_log = false
 
 [rvm_check]
 work_dir = '/tmp/rvm'
@@ -647,8 +706,16 @@ prepare_rs_server_files >/dev/null
 rs_cfg_txt=$(cat "$RS_CONFIG")
 contains 'rs-server 配置：监听端口写入 server_release_ip' 'server_release_ip = "127.0.0.1:29098"' "$rs_cfg_txt"
 contains 'rs-server 配置：写入后端地址 aios_database_url' 'aios_database_url = "http://127.0.0.1:28022"' "$rs_cfg_txt"
-contains 'rs-server 配置：写入普华与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
+contains 'rs-server 配置：写入布置平台与 MySQL 字段' 'puhua_database_ip = "10.1.1.2"' "$rs_cfg_txt"
 check 'rs-server 配置：剥离后端专属 [rvm_check] 节' 0 "$(grep -c '^\[rvm_check\]' "$RS_CONFIG" || true)"
+check 'rs-server 配置：剥离仅后端使用的分区键' 0 "$(grep -c '^model_overlay_max_roots' "$RS_CONFIG" || true)"
+contains 'rs-server 配置：保留兼容必填区' 'enable_log = false' "$rs_cfg_txt"
+srv_ln=$(grep -n '^server_release_ip =' "$RS_CONFIG" | cut -d: -f1)
+url_ln=$(grep -n '^aios_database_url =' "$RS_CONFIG" | cut -d: -f1)
+plat_ln=$(grep -n '^plat_url =' "$RS_CONFIG" | cut -d: -f1)
+ukey_ln=$(grep -n '^plat_ukey =' "$RS_CONFIG" | cut -d: -f1)
+check 'rs-server 配置：aios_database_url 紧跟 server_release_ip' $((srv_ln + 1)) "$url_ln"
+check 'rs-server 配置：plat_ukey 紧跟 plat_url' $((plat_ln + 1)) "$ukey_ln"
 check 'rs-server 资源：hd 后端生成 zz_room_code_active.surql' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
 check 'rs-server 网页包：拷入运行目录 web/pkg/rs-plant.js' yes "$([[ -f "$RS_WORK/web/pkg/rs-plant.js" ]] && echo yes || echo no)"
 

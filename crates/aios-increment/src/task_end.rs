@@ -13,8 +13,12 @@ pub const WATERMARK_TABLE: &str = "dbnum_watermark";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskModelOutcome {
+    /// 已在目标会话枚举整库并执行全部根。窗口的数值左端为零也不能替代这项证明。
+    pub whole_library: bool,
     pub all_roots_ok: bool,
     pub dead_roots: usize,
+    /// 生成时实际用到的最早目录会话。只提供核对起点，不能替代全库落款。
+    pub catalogue_observations: BTreeMap<u32, u32>,
     pub catalogue_sessions: Option<BTreeMap<u32, u32>>,
     pub room_generation: RoomGenerationStamp,
 }
@@ -51,6 +55,7 @@ impl TaskEnd {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskEndReceipt {
+    pub model_watermark_advanced: bool,
     pub model_sesno: Option<i32>,
     pub blocked_by_data: bool,
     pub model_watermark_discontinuous: bool,
@@ -99,10 +104,24 @@ fn render_watermark_update(end: &TaskEnd, generator_fingerprint: &str) -> String
                 format!("math::max([model_sesno ?: 0, {target_sesno}])"),
             ));
             sets.push(gate("model_settled_at", "time::now()".to_owned()));
-            sets.push(gate(
-                "model_generator",
-                format!("'{}'", escape_surql_str(generator_fingerprint)),
-            ));
+            // 只有显式整库覆盖才能替换旧生成器。窄窗不会消除生成器迁移欠账。
+            if model.whole_library && end.model_base_sesno == Some(0) {
+                sets.push(format!(
+                    "model_generator = '{}'",
+                    escape_surql_str(generator_fingerprint)
+                ));
+            }
+            if !model.catalogue_observations.is_empty()
+                || model
+                    .catalogue_sessions
+                    .as_ref()
+                    .is_some_and(|m| !m.is_empty())
+            {
+                sets.push(gate(
+                    "model_catalogue_observations",
+                    catalogue_observation_expr(model),
+                ));
+            }
             if let Some(stamps) = model
                 .catalogue_sessions
                 .as_ref()
@@ -141,8 +160,50 @@ fn render_watermark_update(end: &TaskEnd, generator_fingerprint: &str) -> String
         String::new()
     };
     format!(
-        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id, model_sesno;",
+        "UPDATE {WATERMARK_TABLE}:{dbnum} SET {}{guard} RETURN id, model_sesno, $before.model_sesno AS previous_model_sesno;",
         sets.join(", ")
+    )
+}
+
+// 同一事务中基于旧行做集合合并。窄窗不能刷新已有承诺，级联只清除自己覆盖的旧观察。
+fn catalogue_observation_expr(model: &TaskModelOutcome) -> String {
+    let empty = BTreeMap::new();
+    let covered = model.catalogue_sessions.as_ref().unwrap_or(&empty);
+    let guards = covered
+        .iter()
+        .map(|(db, session)| format!("($seen.dbnum != {db} OR $seen.session > {session})"))
+        .collect::<Vec<_>>();
+    let old = if guards.is_empty() {
+        "(model_catalogue_observations ?? [])".to_string()
+    } else {
+        format!(
+            "(model_catalogue_observations ?? []).filter(|$seen| {})",
+            guards.join(" AND ")
+        )
+    };
+    let mut ids = Vec::new();
+    let mut additions = Vec::new();
+    for (&db, &session) in &model.catalogue_observations {
+        if covered.get(&db).is_some_and(|s| *s >= session) {
+            continue;
+        }
+        ids.push(db.to_string());
+        // 先在事务内固定旧观察，再按目录库压缩成一项。已有整库落款的目录由落款驱动级联。
+        additions.push(format!(
+            "IF {db} NOT IN $known OR {db} IN $remaining.dbnum THEN \
+             [{{ dbnum: {db}, session: math::min(array::concat([{session}], \
+             $remaining.filter(|$s| $s.dbnum = {db}).map(|$s| $s.session))) }}] ELSE [] END"
+        ));
+    }
+    if additions.is_empty() {
+        return old;
+    }
+    format!(
+        "{{ LET $remaining = {old}; LET $known = (model_catalogue_sessions ?? []).dbnum; \
+         RETURN array::concat($remaining.filter(|$seen| $seen.dbnum NOT IN [{}]), \
+         array::flatten([{}])); }}",
+        ids.join(", "),
+        additions.join(", ")
     )
 }
 
@@ -169,6 +230,30 @@ pub fn render_task_end_tail(
     generator_fingerprint: &str,
     source_token: Option<&str>,
 ) -> String {
+    render_tail_with_outbox(end, generator_fingerprint, source_token, false, None)
+}
+
+/// The payload is bound, never interpolated into the tail or its error message.
+/// The unique key belongs to the frozen task, not a worker attempt.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VerificationOutbox {
+    pub job_key: String,
+    pub site: String,
+    pub task_id: String,
+    pub dbnum: u32,
+    pub start_sesno: i32,
+    pub end_sesno: i32,
+    pub revision: u64,
+    pub payload: String,
+}
+
+fn render_tail_with_outbox(
+    end: &TaskEnd,
+    generator_fingerprint: &str,
+    source_token: Option<&str>,
+    outbox: bool,
+    revision: Option<&str>,
+) -> String {
     let data = end
         .data
         .as_ref()
@@ -190,8 +275,51 @@ pub fn render_task_end_tail(
         })
         .unwrap_or_default();
     let finished = render_mark_finished(end.dbnum);
+    // A retry after an ambiguous response must not invalidate the original
+    // capture marker. A genuine new writer resets status to writing first.
+    let finished = if outbox {
+        format!(
+            "IF (SELECT VALUE status FROM ONLY dbnum_write_state:{}) != 'finished' {{ {finished} }};",
+            end.dbnum
+        )
+    } else {
+        finished
+    };
+    // Keep the watermark as the last statement: its result is the task receipt.
+    let enqueue = if outbox {
+        format!(
+            "LET $job = type::thing('rvm_increment_job', $verify.job_key);
+             IF !record::exists($job) {{
+               CREATE $job SET job_key=$verify.job_key, site=$verify.site,
+                 task_id=$verify.task_id, dbnum=$verify.dbnum, start_sesno=$verify.start_sesno,
+                 end_sesno=$verify.end_sesno, revision=$verify.revision, payload=$verify.payload,
+                 status='capturing', attempt=1, created_ms=time::millis(time::now()),
+                 marker=(SELECT VALUE finished_at FROM ONLY dbnum_write_state:{}) RETURN NONE;
+             }};\n",
+            end.dbnum
+        )
+    } else {
+        String::new()
+    };
+    // The same transaction owns the marker, verification ticket, request
+    // acknowledgement and watermark. Never acknowledge a marker-only fallback.
+    let acknowledge = if let Some(rev) = revision.filter(|_| {
+        end.model_stamps() && end.model.as_ref().is_some_and(|model| model.whole_library)
+            && end.model_base_sesno == Some(0)
+    }) {
+        let n = end.dbnum;
+        let target = end.target_sesno;
+        format!(
+            "UPDATE model_rebuild_request:{n} SET status='completed', completed_sesno={target}, completed_at=time::now()
+             WHERE status='pending' AND revision='{}' AND generator='{}'
+             AND target_sesno <= {target} AND (dbnum_watermark:{n}.applied_sesno ?? 0) >= {target} RETURN NONE;\n",
+            escape_surql_str(rev), escape_surql_str(generator_fingerprint)
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "BEGIN TRANSACTION;\n{data}{finished}\n{}\nCOMMIT TRANSACTION;",
+        "BEGIN TRANSACTION;\n{data}{finished}\n{enqueue}{acknowledge}{}\nCOMMIT TRANSACTION;",
         render_watermark_update(end, generator_fingerprint)
     )
 }
@@ -203,24 +331,57 @@ pub async fn commit_task_end_on(
     max_tail_bytes: usize,
     source_token: Option<&str>,
 ) -> anyhow::Result<TaskEndReceipt> {
-    let touched_model_sesno = commit_task_end_via(
-        end,
-        generator_fingerprint,
-        max_tail_bytes,
-        source_token,
-        |sql| async move { db.query(sql).await },
-    )
-    .await?;
+    commit_with_effects_on(db, end, generator_fingerprint, max_tail_bytes, source_token, None, None).await
+}
 
+pub async fn commit_with_verification_on(
+    db: &Surreal<Any>,
+    end: &TaskEnd,
+    generator_fingerprint: &str,
+    max_tail_bytes: usize,
+    source_token: Option<&str>,
+    outbox: &VerificationOutbox,
+) -> anyhow::Result<TaskEndReceipt> {
+    commit_with_effects_on(db, end, generator_fingerprint, max_tail_bytes, source_token, Some(outbox), None).await
+}
+
+pub async fn commit_with_effects_on(
+    db: &Surreal<Any>,
+    end: &TaskEnd,
+    generator_fingerprint: &str,
+    max_tail_bytes: usize,
+    source_token: Option<&str>,
+    outbox: Option<&VerificationOutbox>,
+    revision: Option<&str>,
+) -> anyhow::Result<TaskEndReceipt> {
+    if let Some(job) = outbox {
+        anyhow::ensure!(end.dbnum == job.dbnum, "verification outbox database mismatch");
+    }
+    let touched = commit_task_end_via(
+        end, generator_fingerprint, max_tail_bytes, source_token,
+        outbox.is_some(), revision,
+        |sql| async move {
+            let query = db.query(sql);
+            match outbox {
+                Some(job) => query.bind(("verify", job.clone())).await,
+                None => query.await,
+            }
+        },
+    ).await?;
+    Ok(receipt_for(end, touched))
+}
+
+fn receipt_for(end: &TaskEnd, touched_model_sesno: Option<(i32, i32)>) -> TaskEndReceipt {
     let stamped = touched_model_sesno.is_some();
     let wanted_stamp = end.model_stamps();
-    let observed_model_sesno = touched_model_sesno.unwrap_or(0);
+    let (previous, observed_model_sesno) = touched_model_sesno.unwrap_or_default();
     let discontinuous = stamped && wanted_stamp && observed_model_sesno < end.target_sesno;
-    Ok(TaskEndReceipt {
+    TaskEndReceipt {
+        model_watermark_advanced: wanted_stamp && !discontinuous && observed_model_sesno > previous,
         model_sesno: (stamped && wanted_stamp).then_some(observed_model_sesno),
         blocked_by_data: wanted_stamp && !stamped,
         model_watermark_discontinuous: discontinuous,
-    })
+    }
 }
 
 async fn commit_task_end_via<F, Fut>(
@@ -228,13 +389,21 @@ async fn commit_task_end_via<F, Fut>(
     generator_fingerprint: &str,
     max_tail_bytes: usize,
     source_token: Option<&str>,
+    enqueue_verification: bool,
+    revision: Option<&str>,
     mut run: F,
-) -> anyhow::Result<Option<i32>>
+) -> anyhow::Result<Option<(i32, i32)>>
 where
     F: FnMut(String) -> Fut,
     Fut: std::future::Future<Output = surrealdb::Result<surrealdb::Response>>,
 {
-    let sql = render_task_end_tail(end, generator_fingerprint, source_token);
+    let sql = render_tail_with_outbox(
+        end,
+        generator_fingerprint,
+        source_token,
+        enqueue_verification,
+        revision,
+    );
     anyhow::ensure!(
         sql.len() <= max_tail_bytes,
         "任务收尾事务超出字节上限（dbnum={}）：{} > {}",
@@ -246,6 +415,7 @@ where
     struct Touched {
         #[allow(dead_code)]
         id: surrealdb::sql::Thing,
+        previous_model_sesno: Option<i32>,
         model_sesno: Option<i32>,
     }
     let dbnum = end.dbnum;
@@ -270,10 +440,10 @@ where
             let touched: Vec<Touched> = response
                 .take(index)
                 .with_context(|| format!("decode task end watermark write of dbnum {dbnum}"))?;
-            Ok::<Option<i32>, anyhow::Error>(
+            Ok::<_, anyhow::Error>(
                 touched
                     .first()
-                    .map(|touched| touched.model_sesno.unwrap_or(0)),
+                    .map(|touched| (touched.previous_model_sesno.unwrap_or(0), touched.model_sesno.unwrap_or(0))),
             )
         }
     })
@@ -303,12 +473,14 @@ mod tests {
             data: None,
             target_time: Some("2026-09-10T09:00:00+08:00".to_owned()),
             model: Some(TaskModelOutcome {
+                whole_library: true,
+                catalogue_observations: Default::default(),
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
                 room_generation: RoomGenerationStamp::Untouched,
             }),
-            model_base_sesno: None,
+            model_base_sesno: Some(0),
         }
     }
 
@@ -316,6 +488,118 @@ mod tests {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
         db.use_ns("task_end").use_db("tail").await.unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn verification_and_rebuild_ack_require_a_committed_current_revision() {
+        let db = database().await;
+        let mut end = end();
+        end.model_base_sesno = Some(0);
+        db.query("CREATE dbnum_watermark:8000 SET applied_sesno=26, model_sesno=25;
+                  CREATE model_rebuild_request:8000 SET status='pending', revision='r2', target_sesno=26, generator=$generator;")
+            .bind(("generator", TEST_GENERATOR)).await.unwrap().check().unwrap();
+        let mut job = VerificationOutbox {
+            job_key: "job1".into(), site: "site".into(), task_id: "task".into(),
+            dbnum: 8000, start_sesno: 0, end_sesno: 26, revision: 1,
+            payload: "evidence".into(),
+        };
+        async fn status(db: &Surreal<Any>) -> String {
+            db.query("SELECT VALUE status FROM ONLY model_rebuild_request:8000;")
+                .await.unwrap().check().unwrap().take::<Option<String>>(0).unwrap().unwrap()
+        }
+        async fn tickets(db: &Surreal<Any>) -> Vec<String> {
+            db.query("SELECT VALUE payload FROM rvm_increment_job;")
+                .await.unwrap().check().unwrap().take(0).unwrap()
+        }
+        mark_writing_on(&db, 8000, 25, 26, WriteIntent::ApplyWindow).await.unwrap();
+        // A failed watermark write must roll back both earlier effects.
+        db.query("DEFINE FIELD state_revision ON dbnum_watermark TYPE int ASSERT $value < 1;")
+            .await.unwrap().check().unwrap();
+        assert!(commit_with_effects_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, Some(&job), Some("r2")).await.is_err());
+        assert_eq!(status(&db).await, "pending");
+        assert!(tickets(&db).await.is_empty());
+        db.query("REMOVE FIELD state_revision ON dbnum_watermark;")
+            .await.unwrap().check().unwrap();
+        let mut narrow = end.clone();
+        narrow.model.as_mut().unwrap().whole_library = false;
+        commit_with_effects_on(&db, &narrow, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, None, Some("r2")).await.unwrap();
+        assert_eq!(status(&db).await, "pending", "起点为零也须有整库覆盖证明");
+        assert!(tickets(&db).await.is_empty());
+        let mut fallback = end.clone();
+        fallback.model = None;
+        commit_with_effects_on(&db, &fallback, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, None, Some("r2")).await.unwrap();
+        assert_eq!(status(&db).await, "pending");
+        assert!(tickets(&db).await.is_empty());
+        mark_writing_on(&db, 8000, 25, 26, WriteIntent::ApplyWindow).await.unwrap();
+        commit_with_effects_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES,
+            None, None, Some("r1")).await.unwrap();
+        assert_eq!(status(&db).await, "pending");
+        for _ in 0..2 {
+            let receipt = commit_with_effects_on(&db, &end, TEST_GENERATOR,
+                TEST_MAX_BYTES, None, Some(&job), Some("r2")).await.unwrap();
+            assert_eq!(receipt.model_sesno, Some(26));
+            assert_eq!(status(&db).await, "completed");
+            job.payload = "duplicate".into();
+        }
+        assert_eq!(tickets(&db).await, ["evidence"]);
+    }
+
+    #[tokio::test]
+    async fn verification_follows_the_finished_marker_atomically_once() {
+        let db = database().await;
+        let end = end();
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=25;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        mark_writing_on(&db, 8000, 25, 26, WriteIntent::ApplyWindow)
+            .await
+            .unwrap();
+        let mut job = VerificationOutbox {
+            job_key: "v1".into(),
+            site: "a".into(),
+            task_id: "id' with quote".into(),
+            dbnum: 8000,
+            start_sesno: 25,
+            end_sesno: 26,
+            revision: 2,
+            payload: "original".into(),
+        };
+        for _ in 0..2 {
+            let receipt =
+                commit_with_verification_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES, None, &job)
+                    .await
+                    .unwrap();
+            assert_eq!(receipt.model_sesno, Some(26));
+            job.payload = "replaced".into();
+        }
+        let rows:Vec<String>=db.query("SELECT VALUE payload FROM rvm_increment_job WHERE marker != NONE AND marker = (SELECT VALUE finished_at FROM ONLY dbnum_write_state:8000) AND status='capturing';")
+            .await.unwrap().check().unwrap().take(0).unwrap();
+        assert_eq!(rows, ["original"]);
+        job.job_key = "v2".into();
+        db.query("DEFINE FIELD state_revision ON dbnum_watermark TYPE int ASSERT $value < 3;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(
+            commit_with_verification_on(&db, &end, TEST_GENERATOR, TEST_MAX_BYTES, None, &job)
+                .await
+                .is_err()
+        );
+        let missing: Vec<String> = db
+            .query("SELECT VALUE payload FROM rvm_increment_job:v2;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap()
+            .take(0)
+            .unwrap();
+        assert!(missing.is_empty());
     }
 
     #[derive(Debug, serde::Deserialize)]
@@ -410,6 +694,8 @@ mod tests {
     fn a_partial_task_still_closes_its_write_marker() {
         let mut end = end();
         end.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 3,
             catalogue_sessions: None,
@@ -437,6 +723,8 @@ mod tests {
     fn a_failed_model_leaves_the_model_watermark_alone_but_still_records_the_roots() {
         let mut end = end();
         end.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 2,
             catalogue_sessions: None,
@@ -607,6 +895,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalogue_observations_are_conservative_and_cleared_only_by_coverage() {
+        let db = database().await;
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000,applied_sesno=26,model_sesno=25,model_catalogue_sessions=[{dbnum:7001,session:5}];").await.unwrap().check().unwrap();
+        let mut job = end();
+        job.model_base_sesno = Some(25);
+        async fn seen(db: &Surreal<Any>) -> BTreeMap<u32, u32> {
+            let rows: Vec<crate::dbnum_state::CatalogueStampRow> = db
+                .query("SELECT VALUE model_catalogue_observations FROM ONLY dbnum_watermark:8000;")
+                .await
+                .unwrap()
+                .check()
+                .unwrap()
+                .take(0)
+                .unwrap();
+            rows.into_iter().map(|s| (s.dbnum, s.session)).collect()
+        }
+        for session in [12, 14, 11] {
+            job.model.as_mut().unwrap().catalogue_observations =
+                BTreeMap::from([(7000, session), (7001, 9)]);
+            commit_tail(&db, &job).await.unwrap();
+            assert_eq!(seen(&db).await, BTreeMap::from([(7000, session.min(12))]));
+        }
+        job.model.as_mut().unwrap().catalogue_observations.clear();
+        job.model.as_mut().unwrap().catalogue_sessions = Some(BTreeMap::from([(7000, 10)]));
+        commit_tail(&db, &job).await.unwrap();
+        assert_eq!(seen(&db).await, BTreeMap::from([(7000, 11)]));
+        // 同一次提交中较旧的落款和已被该落款覆盖的观察都不能丢掉较新的待核对项。
+        job.model.as_mut().unwrap().catalogue_observations =
+            BTreeMap::from([(7000, 9), (7002, 18)]);
+        commit_tail(&db, &job).await.unwrap();
+        assert_eq!(seen(&db).await, BTreeMap::from([(7000, 11), (7002, 18)]));
+        job.model.as_mut().unwrap().catalogue_observations.clear();
+        job.model.as_mut().unwrap().catalogue_sessions =
+            Some(BTreeMap::from([(7000, 13), (7002, 18)]));
+        job.model_base_sesno = Some(30);
+        commit_tail(&db, &job).await.unwrap();
+        assert_eq!(seen(&db).await, BTreeMap::from([(7000, 11), (7002, 18)]));
+        job.model_base_sesno = Some(26);
+        commit_tail(&db, &job).await.unwrap();
+        assert!(seen(&db).await.is_empty());
+    }
+
+    #[tokio::test]
     async fn catalogue_stamps_merge_into_the_watermark_row_only_when_the_model_stamps() {
         let db = database().await;
         db.query(
@@ -642,6 +973,8 @@ mod tests {
 
         let mut stamped = end();
         stamped.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: Some(BTreeMap::from([(7000, 12)])),
@@ -679,6 +1012,8 @@ mod tests {
             .unwrap();
         let mut failed = stamped.clone();
         failed.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 1,
             catalogue_sessions: Some(BTreeMap::from([(7000, 13), (9000, 1)])),
@@ -691,6 +1026,8 @@ mod tests {
 
         let mut more = stamped.clone();
         more.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: Some(BTreeMap::from([(9000, 1)])),
@@ -772,6 +1109,8 @@ mod tests {
 
         let mut aligned = end();
         aligned.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,
@@ -798,6 +1137,8 @@ mod tests {
 
         let mut failed = aligned.clone();
         failed.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 1,
             catalogue_sessions: None,
@@ -808,6 +1149,8 @@ mod tests {
 
         let mut cleared = aligned.clone();
         cleared.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,
@@ -838,33 +1181,47 @@ mod tests {
         .unwrap();
         let mut aligned = end();
         aligned.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: None,
             room_generation: RoomGenerationStamp::Aligned("g1".to_owned()),
         });
         let attempts = AtomicUsize::new(0);
-        let stamped = commit_task_end_via(&aligned, TEST_GENERATOR, TEST_MAX_BYTES, None, |sql| {
-            let attempt = attempts.fetch_add(1, SeqCst);
-            let db = db.clone();
-            async move {
-                if attempt == 0 {
-                    db.query(
-                        "UPDATE dbnum_watermark:8000 SET model_room_stray_generations = \
+        let stamped = commit_task_end_via(
+            &aligned,
+            TEST_GENERATOR,
+            TEST_MAX_BYTES,
+            None,
+            false,
+            None,
+            |sql| {
+                let attempt = attempts.fetch_add(1, SeqCst);
+                let db = db.clone();
+                async move {
+                    if attempt == 0 {
+                        db.query(
+                            "UPDATE dbnum_watermark:8000 SET model_room_stray_generations = \
                          array::union(model_room_stray_generations ?? [], ['g3']);",
-                    )
-                    .await
-                    .unwrap()
-                    .check()
-                    .unwrap();
-                    return Err(surrealdb::Error::Db(surrealdb::error::Db::TxRetryable));
+                        )
+                        .await
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                        return Err(surrealdb::Error::Db(surrealdb::error::Db::TxRetryable));
+                    }
+                    db.query(sql).await
                 }
-                db.query(sql).await
-            }
-        })
+            },
+        )
         .await
         .expect("the tail must retry past the conflict instead of failing the task");
-        assert_eq!(stamped, Some(26), "重发那一笔碰到了水位行并读回盖上的水位");
+        assert_eq!(
+            stamped,
+            Some((20, 26)),
+            "重发那一笔碰到了水位行并读回盖上的水位"
+        );
         assert_eq!(attempts.load(SeqCst), 2, "输一次、重发一次");
 
         #[derive(Debug, serde::Deserialize)]
@@ -890,14 +1247,22 @@ mod tests {
             "重发在竞争者之后落：`Aligned` 把格清空，竞争者的 g2 / g3 都被盖掉"
         );
         let attempts = AtomicUsize::new(0);
-        let error = commit_task_end_via(&aligned, TEST_GENERATOR, TEST_MAX_BYTES, None, |_sql| {
-            attempts.fetch_add(1, SeqCst);
-            async {
-                Err(surrealdb::Error::Db(surrealdb::error::Db::Thrown(
-                    "specific-tail-cause".to_owned(),
-                )))
-            }
-        })
+        let error = commit_task_end_via(
+            &aligned,
+            TEST_GENERATOR,
+            TEST_MAX_BYTES,
+            None,
+            false,
+            None,
+            |_sql| {
+                attempts.fetch_add(1, SeqCst);
+                async {
+                    Err(surrealdb::Error::Db(surrealdb::error::Db::Thrown(
+                        "specific-tail-cause".to_owned(),
+                    )))
+                }
+            },
+        )
         .await
         .expect_err("a non-conflict error is not retried");
         assert_eq!(attempts.load(SeqCst), 1);
@@ -905,15 +1270,15 @@ mod tests {
 
         let source = include_str!("task_end.rs").replace("\r\n", "\n");
         let production = source
-            .split_once("pub async fn commit_task_end_on(")
-            .expect("commit_task_end_on")
+            .split_once("pub async fn commit_with_effects_on(")
+            .expect("commit_with_effects_on")
             .1
             .split_once("\n}\n")
-            .expect("commit_task_end_on end")
+            .expect("commit_with_effects_on end")
             .0;
         assert!(
             production.contains("commit_task_end_via(")
-                && production.contains("|sql| async move { db.query(sql).await }"),
+                && production.contains("let query = db.query(sql);") && production.contains("None => query.await"),
             "{production}"
         );
         let via = source
@@ -946,6 +1311,7 @@ mod tests {
         assert_eq!(
             receipt,
             TaskEndReceipt {
+                model_watermark_advanced: true,
                 model_sesno: Some(26),
                 blocked_by_data: false,
                 model_watermark_discontinuous: false,
@@ -991,10 +1357,7 @@ mod tests {
             sql.contains(&format!("model_settled_at = IF {gate} THEN time::now()")),
             "{sql}"
         );
-        assert!(
-            sql.contains(&format!("model_generator = IF {gate} THEN '")),
-            "{sql}"
-        );
+        assert!(!sql.contains("model_generator ="), "{sql}");
         assert!(sql.contains("WHERE (applied_sesno ?: 0) >= 26"), "{sql}");
         assert!(sql.contains("model_dead_roots = 0"), "{sql}");
         assert!(sql.contains("model_roots_observed_at = 26"), "{sql}");
@@ -1009,6 +1372,28 @@ mod tests {
                 "base={base:?}: {sql}"
             );
             assert!(!sql.contains("IF 0 <="), "base={base:?}: {sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_narrow_window_cannot_certify_unvisited_roots_for_a_new_generator() {
+        let db = database().await;
+        for previous in [None, Some("prior"), Some(TEST_GENERATOR)] {
+            db.query("UPSERT dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=20, model_generator=$previous;")
+                .bind(("previous", previous)).await.unwrap().check().unwrap();
+            let mut task = end();
+            task.model_base_sesno = Some(20);
+            commit_tail(&db, &task).await.unwrap();
+            let row = watermark(&db, 8000).await;
+            assert_eq!(row.model_sesno, Some(26));
+            assert_eq!(row.model_generator.as_deref(), previous);
+            task.model_base_sesno = Some(0);
+            task.model.as_mut().unwrap().all_roots_ok = false;
+            commit_tail(&db, &task).await.unwrap();
+            assert_eq!(watermark(&db, 8000).await.model_generator.as_deref(), previous);
+            task.model.as_mut().unwrap().all_roots_ok = true;
+            commit_tail(&db, &task).await.unwrap();
+            assert_eq!(watermark(&db, 8000).await.model_generator.as_deref(), Some(TEST_GENERATOR));
         }
     }
 
@@ -1065,6 +1450,49 @@ mod tests {
         assert_eq!(watermark(&db, 8001).await.model_sesno, Some(26));
     }
 
+    #[tokio::test]
+    async fn zero_base_without_full_enumeration_preserves_generator_debt() {
+        let db = database().await;
+        db.query("CREATE dbnum_watermark:8000 SET applied_sesno=26, model_sesno=0, model_generator='old';")
+            .await.unwrap().check().unwrap();
+        let mut job = end();
+        job.model.as_mut().unwrap().whole_library = false;
+        let receipt = commit_tail(&db, &job).await.unwrap();
+        assert!(receipt.model_watermark_advanced);
+        assert_eq!(
+            watermark(&db, 8000).await.model_generator.as_deref(),
+            Some("old")
+        );
+    }
+
+    #[tokio::test]
+    async fn narrow_work_does_not_erase_generator_debt() {
+        let db = database().await;
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=25,model_generator='old';").await.unwrap().check().unwrap();
+        let mut narrow = end();
+        narrow.model_base_sesno = Some(25);
+        assert!(
+            commit_tail(&db, &narrow)
+                .await
+                .unwrap()
+                .model_watermark_advanced
+        );
+        assert_eq!(
+            watermark(&db, 8000).await.model_generator.as_deref(),
+            Some("old")
+        );
+        assert!(
+            !commit_tail(&db, &end())
+                .await
+                .unwrap()
+                .model_watermark_advanced
+        );
+        assert_eq!(
+            watermark(&db, 8000).await.model_generator.as_deref(),
+            Some(TEST_GENERATOR)
+        );
+    }
+
     #[test]
     fn the_model_stamp_carries_the_generator_fingerprint() {
         let sql = render_tail(&end());
@@ -1100,6 +1528,9 @@ mod tests {
         assert_eq!(receipt.model_sesno, Some(26));
 
         let row = watermark(&db, 8000).await;
+        assert!(receipt.model_watermark_advanced);
+        let same = commit_tail(&db, &end()).await.unwrap();
+        assert!(!same.model_watermark_advanced);
         assert_eq!(row.model_sesno, Some(26), "模型水位盖上");
         assert_eq!(row.state_revision, Some(8), "一个任务只前进一格 state_revision");
         let status: Option<String> = db
@@ -1141,6 +1572,8 @@ mod tests {
             .unwrap();
         let mut end = end();
         end.model = Some(TaskModelOutcome {
+            whole_library: false,
+            catalogue_observations: Default::default(),
             all_roots_ok: false,
             dead_roots: 1,
             catalogue_sessions: None,
@@ -1150,6 +1583,7 @@ mod tests {
         assert_eq!(
             receipt,
             TaskEndReceipt {
+                model_watermark_advanced: false,
                 model_sesno: None,
                 blocked_by_data: false,
                 model_watermark_discontinuous: false,
@@ -1195,6 +1629,7 @@ mod tests {
         assert_eq!(
             receipt,
             TaskEndReceipt {
+                model_watermark_advanced: true,
                 model_sesno: Some(26),
                 blocked_by_data: false,
                 model_watermark_discontinuous: false,

@@ -268,6 +268,26 @@ pub struct EssentialSnap {
     pub counts: Option<crate::model::EssentialCounts>,
 }
 
+#[cfg(feature = "remote")]
+pub fn runtime_resources(j: &Json) -> Option<deploy_dash_proto::RuntimeResources> {
+    let budget = j.at(&["model_cache","memory_budget"]);
+    let db = budget.at(&["surrealdb","sample"]);
+    let model = j.get("model_concurrency");
+    let geometry = j.get("geometry_concurrency");
+    let out = deploy_dash_proto::RuntimeResources {
+        budget_bytes: budget.get("limit_bytes").u64(),
+        enforce: budget.get("enforce").bool(),
+        level: budget.get("level").u64(),
+        database_budget_bytes: db.get("limit_bytes").u64(),
+        database_level: db.get("level").u64(),
+        model_active_limit: model.get("effective_root_inflight").u64(),
+        model_max: model.get("root_inflight_max").u64(),
+        geometry_active: geometry.get("active").u64(),
+        geometry_max: geometry.get("quota").u64(),
+    };
+    (out != Default::default()).then_some(out)
+}
+
 impl EssentialSnap {
     /// 原因最多留多少字：后端会把十几个库逐个点名，全留着状态快照太胖。
     pub const REASON_MAX_CHARS: usize = 600;
@@ -577,8 +597,10 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
             let ok = t.get("state").str() == Some("succeeded");
             let sesno = |key: &str| t.get(key).f64().map(|v| v as i64);
             Some(crate::model::DoneRow {
+                task_id: t.get("task_id").text(),
                 dbnum: t.get("dbnum").u64().unwrap_or(0) as u32,
                 ok,
+                data_applied: Some(data_window_applied(t)),
                 intent: intent_label(&t.at(&["detail", "intent"]).text()),
                 start_sesno: sesno("start_sesno"),
                 end_sesno: sesno("end_sesno"),
@@ -593,6 +615,20 @@ pub fn recent_tasks(list: &[Json], now: std::time::SystemTime) -> (Vec<crate::mo
     let counts = (done.len() as u32 - failed, failed);
     done.truncate(RECENT_MAX);
     (done, counts)
+}
+
+/// 入库回执与任务的窗口必须一致。部分模型失败不撤销已应用的数据。
+fn data_window_applied(task: &Json) -> bool {
+    let result = task.get("result");
+    let batch = result.get("batch");
+    matches!(task.get("state").str(), Some("succeeded" | "partial"))
+        && result.get("absorbed").bool() != Some(true)
+        && result.get("status").str() != Some("absorbed_by_running")
+        && batch.get("status").str() == Some("applied")
+        && ["dbnum", "start_sesno", "end_sesno"].iter().all(|key| {
+            let value = task.get(key).u64();
+            value.is_some() && value == batch.get(key).u64()
+        })
 }
 
 /// 失败走 [`failure_note`]。`partial` 常常没有 `result` 里的失败句，但进度上有「失败 N 根」：
@@ -1228,6 +1264,30 @@ mod tests {
         assert_eq!(rows.iter().map(|r| r.dbnum).collect::<Vec<_>>(), vec![7997, 8000]);
     }
 
+    #[test]
+    fn recent_tasks_preserve_applied_windows_without_changing_partial_failures() {
+        let now = crate::data::parse_iso("2026-12-01T16:00:00+08:00").unwrap();
+        let body = r#"{"kind":"data_batch","state":"partial","dbnum":7352,"start_sesno":58,"end_sesno":59,
+            "finished_at":"2026-12-01T15:59:00+08:00","detail":{"intent":"apply_window"},
+            "result":{"status":"partial","batch":{"status":"applied","dbnum":7352,"start_sesno":58,"end_sesno":59}}}"#;
+        let (rows, counts) = recent_tasks(&[Json::parse(body).unwrap()], now);
+        assert_eq!(counts, (0, 1));
+        assert!(!rows[0].ok);
+        assert_eq!(rows[0].data_applied, Some(true));
+        for bad in [
+            body.replace("applied", "skipped"),
+            body.replace("partial", "failed"),
+            body.replace("partial", "absorbed_by_running"),
+            body.replace(r#""result":{"#, r#""result":{"absorbed":true,"#),
+            body.replacen("7352", "7333", 1),
+            body.replacen(":58", ":57", 1),
+            body.replacen(":59,", ":60,", 1),
+            body.replace(r#""batch":"#, r#""other":"#),
+        ] {
+            assert!(!data_window_applied(&Json::parse(&bad).unwrap()), "{bad}");
+        }
+    }
+
     /// 失败原因的取法与后端一致：没有批次消息时先看没生成成的根，再看告警的最后一条。
     #[test]
     fn failure_note_follows_the_backend_order() {
@@ -1346,6 +1406,19 @@ mod tests {
     }
 
     /// 房间代号进面板的健康信息：健康接口报了就带上、换了一代跟着变；没报（老后端、没有房间那一节）是空串，不留着上一次的值。
+    #[test]
+    #[cfg(feature = "remote")]
+    fn runtime_exposes_only_supported_metrics() {
+        let raw = r#"{"model_cache":{"memory_budget":{"limit_bytes":1234,"level":2,"enforce":true,"surrealdb":{"sample":{"limit_bytes":2222,"level":3}}}},"model_concurrency":{"effective_root_inflight":2,"root_inflight_max":4},"geometry_concurrency":{"active":1,"quota":3}}"#;
+        let out = runtime_resources(&Json::parse(raw).unwrap()).unwrap();
+        assert_eq!(out.budget_bytes,Some(1234));
+        assert_eq!(out.database_level,Some(3));
+        assert_eq!(out.enforce,Some(true));
+        assert_eq!(out.model_active_limit,Some(2));
+        assert_eq!(out.geometry_max,Some(3));
+        assert_eq!(runtime_resources(&Json::parse("{}").unwrap()),None);
+    }
+
     #[test]
     fn room_generation_reaches_the_backend_health() {
         let read = |raw: &str| RoomSnap::from_health(&Json::parse(raw).unwrap());

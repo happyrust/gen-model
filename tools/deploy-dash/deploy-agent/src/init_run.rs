@@ -30,8 +30,19 @@ const PERSIST_THROTTLE: Duration = Duration::from_secs(3);
 struct DbnumMeta {
     name: String,
     initialized: bool,
+    design: bool,
     pieces: Option<u64>,
     model_verdict: Option<String>,
+}
+
+impl DbnumMeta {
+    fn model_ready(&self) -> bool {
+        self.initialized && match self.model_verdict.as_deref() {
+            Some("in_sync") => true,
+            Some("ok") | None => !self.design,
+            _ => false,
+        }
+    }
 }
 
 struct TaskCheck {
@@ -43,7 +54,7 @@ struct TaskCheck {
 }
 
 /// 入口：由 `submit_job` 在 `tokio::spawn` 中启动。
-pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest) {
+pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRequest, pairing: Option<crate::model_pair::Pending>) {
     let raw_dbnums = jr.args.dbnums.clone().unwrap_or_default();
     let allow_degraded_rooms = jr.args.allow_degraded_rooms.unwrap_or(false);
     let dbnums = dedup_preserve_order(&raw_dbnums);
@@ -52,7 +63,11 @@ pub(crate) async fn run_job(sh: Arc<Shared>, site: Arc<Site>, id: u64, jr: JobRe
     if site.mock {
         run_mock_init(&sh, &site, id, &dbnums, tuning).await;
     } else {
-        run_real_init(&sh, &site, id, &dbnums, allow_degraded_rooms, tuning).await;
+        let session = crate::model_pair::Session::claim(&site, pairing).await;
+        run_real_init(&sh, &site, id, &dbnums, allow_degraded_rooms, tuning, &session).await;
+        if let Ok(Some(session)) = session {
+            session.logout(&site).await;
+        }
     }
 }
 
@@ -227,7 +242,9 @@ fn parse_dbnums_map(text: &str) -> Result<HashMap<u32, DbnumMeta>, String> {
         let initialized = item.get("initialized").and_then(Value::as_bool).unwrap_or(false);
         let pieces = item.get("pieces").and_then(Value::as_u64);
         let model_verdict = item.get("model_verdict").and_then(Value::as_str).map(str::to_string);
-        map.insert(dbnum, DbnumMeta { name, initialized, pieces, model_verdict });
+        let design = item.get("db_type").and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("DESI"));
+        map.insert(dbnum, DbnumMeta { name, initialized, design, pieces, model_verdict });
     }
     Ok(map)
 }
@@ -540,6 +557,7 @@ async fn run_real_init(
     dbnums: &[u32],
     allow_degraded_rooms: bool,
     tuning: InitRunnerTuning,
+    authorization: &Result<Option<crate::model_pair::Session>, String>,
 ) {
     let cancel_flag = site.job_cancel_flag(id);
     let skip_target = site.init_skip_target(id);
@@ -615,7 +633,7 @@ async fn run_real_init(
     for entry in &mut report.entries {
         if let Some(meta) = db_map.get(&entry.dbnum) {
             entry.name = meta.name.clone();
-            if meta.initialized {
+            if meta.model_ready() {
                 entry.state = InitDbState::AlreadyInitialized;
                 entry.pieces = meta.pieces;
                 entry.model_verdict = meta.model_verdict.clone();
@@ -644,6 +662,28 @@ async fn run_real_init(
         return;
     }
 
+    // Check the complete pending set before changing the queue or submitting a single library.
+    let session = authorization.as_ref().ok().and_then(Option::as_ref);
+    let preflight = match authorization {
+        Err(reason) => Err(reason.clone()),
+        Ok(Some(session)) => {
+            let pending: Vec<_> = report.entries.iter().filter(|e| e.state == InitDbState::Pending).map(|e| e.dbnum).collect();
+            session.preflight(site, &pending).await
+        }
+        Ok(None) => Ok(()),
+    };
+    if let Err(reason) = preflight {
+        report.global_abort_reason = Some(reason.clone());
+        mark_remaining_aborted(&mut report, 0, &reason);
+        sink.log(LogLevel::Error, reason);
+        finish_init(&mut sink, site, id, report, false);
+        return;
+    }
+    if is_cancelled(&cancel_flag, sh) {
+        mark_remaining_cancelled(&mut report, 0);
+        finish_init(&mut sink, site, id, report, true);
+        return;
+    }
     let site_for_take = site.clone();
     let took_initial_pause = tokio::task::spawn_blocking(move || site_for_take.take_pending_initial_pause()).await.unwrap_or(false);
     let health_after_take = match fetch_backend_health(port).await {
@@ -658,7 +698,7 @@ async fn run_real_init(
     let queue_was_paused = health_after_take.get("queue_paused").and_then(Value::as_bool).unwrap_or(false);
     let mut temporarily_resumed = false;
     if queue_was_paused {
-        match send_backend_json("POST", port, "/api/v1/queue/resume", "{}", Duration::from_secs(20)).await {
+        match crate::model_pair::write(session, site, port, "/api/v1/queue/resume", "{}", Duration::from_secs(20)).await {
             Ok((st, _)) if (200..300).contains(&st) => {
                 temporarily_resumed = true;
                 report.queue_temporarily_resumed = true;
@@ -726,7 +766,12 @@ async fn run_real_init(
         if !project_name.is_empty() {
             req_body["project"] = Value::String(project_name.clone());
         }
-        let exec_resp = send_backend_json("POST", port, "/api/v1/update/execute", &req_body.to_string(), Duration::from_secs(120)).await;
+        let exec_resp = crate::model_pair::enqueue(session, site, port, &req_body.to_string(), || is_cancelled(&cancel_flag, sh)).await;
+        let Some(exec_resp) = exec_resp else {
+            cancelled = true;
+            mark_remaining_cancelled(&mut report, idx);
+            break;
+        };
         let receipt: Value = match exec_resp {
             Ok((st, body)) if (200..300).contains(&st) => match serde_json::from_str(&body) {
                 Ok(v) => v,
@@ -741,6 +786,19 @@ async fn run_real_init(
                     continue;
                 }
             },
+            Ok((st, _)) if st == 401 || (session.is_some() && matches!(st, 403 | 409 | 503)) => {
+                let reason = format!("库 {dbnum} {}", crate::model_pair::rejection(st));
+                report.entries[idx].state = InitDbState::Failed;
+                report.entries[idx].stage = Some(InitFailureStage::Enqueue);
+                report.entries[idx].error = Some(reason.clone());
+                report.entries[idx].finished_at = Some(timefmt::now_iso());
+                report.entries[idx].elapsed_ms = Some(db_started.elapsed().as_millis() as u64);
+                report.global_abort_reason = Some(reason.clone());
+                mark_remaining_aborted(&mut report, idx + 1, &reason);
+                sink.log(LogLevel::Error, reason);
+                sink.push(&mut report, true);
+                break;
+            }
             Ok((st, body)) => {
                 let err_msg = serde_json::from_str::<Value>(&body)
                     .ok()
@@ -910,7 +968,7 @@ async fn run_real_init(
                     .ok()
                     .filter(|(st, _)| (200..300).contains(st))
                     .and_then(|(_, body)| parse_dbnums_map(&body).ok())
-                    .and_then(|latest| latest.get(&dbnum).filter(|m| m.initialized).map(|m| (m.pieces, m.model_verdict.clone())));
+                    .and_then(|latest| latest.get(&dbnum).filter(|m| m.model_ready()).map(|m| (m.pieces, m.model_verdict.clone())));
                 if let Some((pieces, verdict)) = already_done {
                     report.entries[idx].pieces = pieces;
                     report.entries[idx].model_verdict = verdict;
@@ -944,13 +1002,28 @@ async fn run_real_init(
 
             match check.state.as_str() {
                 "succeeded" => {
-                    if let Ok((st, body)) = send_backend_json("GET", port, "/api/v1/dbnums", "", Duration::from_secs(15)).await
+                    let ready = if let Ok((st, body)) = send_backend_json("GET", port, "/api/v1/dbnums", "", Duration::from_secs(15)).await
                         && (200..300).contains(&st)
                         && let Ok(latest) = parse_dbnums_map(&body)
                         && let Some(meta) = latest.get(&dbnum)
                     {
                         report.entries[idx].pieces = meta.pieces;
                         report.entries[idx].model_verdict = meta.model_verdict.clone();
+                        meta.model_ready()
+                    } else {
+                        false
+                    };
+                    if !ready {
+                        report.entries[idx].state = InitDbState::Failed;
+                        report.entries[idx].stage = Some(InitFailureStage::ModelGen);
+                        report.entries[idx].error = Some("任务已结束，尚未确认模型同步。请刷新库列表后再决定是否重试。".into());
+                        report.entries[idx].finished_at = Some(timefmt::now_iso());
+                        report.entries[idx].elapsed_ms = Some(db_started.elapsed().as_millis() as u64);
+                        report.stalled_secs = None;
+                        sink.log(LogLevel::Error, format!("库 {dbnum} 尚未确认模型同步"));
+                        sink.push(&mut report, true);
+                        clear_wildcard_skip(&skip_target);
+                        break;
                     }
                     report.entries[idx].state = InitDbState::Succeeded;
                     report.entries[idx].finished_at = Some(timefmt::now_iso());
@@ -1056,15 +1129,22 @@ async fn run_real_init(
 
     site.set_job_cancellable(id, false);
     if should_repause {
-        match send_backend_json("POST", port, "/api/v1/queue/pause", "{}", Duration::from_secs(20)).await {
+        let failure = match crate::model_pair::write(session, site, port, "/api/v1/queue/pause", "{}", Duration::from_secs(20)).await {
             Ok((st, _)) if (200..300).contains(&st) => {
                 sink.log(LogLevel::Info, "本轮初始化全部收尾：已将后端任务队列恢复为暂停状态");
+                None
             }
-            Ok((st, body)) => {
-                sink.log(LogLevel::Warn, format!("注意：未能自动恢复队列暂停（HTTP {st}）：{}", body.trim()));
-            }
-            Err(e) => {
-                sink.log(LogLevel::Warn, format!("注意：未能自动恢复队列暂停：{e}"));
+            Ok((st, _)) => Some(format!("未能自动恢复队列暂停（HTTP {st}），请核对增量同步状态")),
+            Err(_) => Some("未能确认队列恢复暂停，请核对增量同步状态".into()),
+        };
+        if let Some(reason) = failure {
+            sink.log(LogLevel::Warn, reason.clone());
+            if session.is_some() {
+                let previous = report.global_abort_reason.take();
+                report.global_abort_reason = Some(match previous {
+                    Some(message) => format!("{message}。{reason}"),
+                    None => reason,
+                });
             }
         }
     }
@@ -1204,4 +1284,29 @@ fn finish_init(sink: &mut ReportSink<'_>, site: &Arc<Site>, id: u64, mut report:
     site.notify_public(notice_kind, notice_title.into(), msg);
     site.backend_send(BackendCommand::ListDbnums);
     sink.sh.publish(site);
+}
+
+#[cfg(test)]
+mod model_sync_tests {
+    use super::parse_dbnums_map;
+
+    #[test]
+    fn a_design_database_needs_an_explicit_matching_model_receipt() {
+        for (kind, initialized, verdict, expected) in [
+            ("DESI", true, None, false),
+            ("desi", true, Some("not_judged"), false),
+            ("DESI", true, Some("ok"), false),
+            ("DESI", true, Some("behind"), false),
+            ("DESI", false, Some("in_sync"), false),
+            ("DESI", true, Some("in_sync"), true),
+            ("CATA", true, None, true),
+            ("CATA", false, None, false),
+        ] {
+            let data = serde_json::json!({"dbnums": [{
+                "dbnum": 7997, "db_type": kind, "initialized": initialized, "model_verdict": verdict
+            }]});
+            let rows = parse_dbnums_map(&data.to_string()).unwrap();
+            assert_eq!(rows[&7997].model_ready(), expected, "{kind} {initialized} {verdict:?}");
+        }
+    }
 }

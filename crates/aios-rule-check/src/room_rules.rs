@@ -270,6 +270,8 @@ pub struct RoomViolationJson {
 
 #[derive(Debug, Serialize)]
 pub struct RoomRuleResultJson {
+    #[serde(flatten)]
+    pub assessment: crate::coverage::Assessment,
     pub id: &'static str,
     pub issue: u32,
     pub discipline: &'static str,
@@ -880,6 +882,17 @@ pub fn evaluate_rooms(
     attrs: &dyn ElementAttributes,
     config: &RoomRuleConfig,
 ) -> RoomRuleCheckResponse {
+    evaluate_rooms_limited(semantics, entries, ids, attrs, config, MAX_VIOLATIONS_PER_RULE)
+}
+
+pub(crate) fn evaluate_rooms_limited(
+    semantics: &RoomSemantics,
+    entries: &[RoomItem],
+    ids: Option<&[String]>,
+    attrs: &dyn ElementAttributes,
+    config: &RoomRuleConfig,
+    limit: usize,
+) -> RoomRuleCheckResponse {
     let t0 = Instant::now();
     let (rules, unknown) = select_room_rules(ids);
     let mut warnings = semantics.warnings.clone();
@@ -904,7 +917,7 @@ pub fn evaluate_rooms(
     let mut equi_room_counts: std::collections::HashMap<RefU64, usize> = std::collections::HashMap::new();
     let mut equi_items: std::collections::HashMap<RefU64, &RoomItem> = std::collections::HashMap::new();
     for block in &semantics.blocks {
-        let Some(room_aabb) = block.aabb else {
+        let Some(room_aabb) = block.evaluation_bounds() else {
             continue;
         };
         let door_probe = expand_aabb(&room_aabb, config.door_search_margin_mm);
@@ -1788,9 +1801,16 @@ pub fn evaluate_rooms(
         }
         violations.sort_by(|a, b| a.margin_mm.total_cmp(&b.margin_mm));
         let violation_total = violations.len();
-        let truncated = violation_total > MAX_VIOLATIONS_PER_RULE;
-        violations.truncate(MAX_VIOLATIONS_PER_RULE);
+        let truncated = violation_total > limit;
+        violations.truncate(limit);
+        let mut coverage = crate::coverage::Coverage::checked("room", rooms_checked);
+        for room in semantics.blocks.iter().filter(|r| r.evaluation_bounds().is_none()) {
+            room.record_gap(&mut coverage);
+        }
+        coverage.not_applicable = diagnostics.rooms_with_bounds.saturating_sub(rooms_checked);
+        if diagnostics.rooms_total == 0 { coverage.reason("room_semantics_empty", 1); }
         results.push(RoomRuleResultJson {
+            assessment: crate::coverage::Assessment::new(coverage, rule.requirement, violation_total, violations.len()),
             id: rule.id,
             issue: rule.issue,
             discipline: rule.discipline,
@@ -1829,6 +1849,15 @@ pub async fn run_with_host(
     ids: Option<Vec<String>>,
     attrs: Arc<dyn ElementAttributes>,
 ) -> anyhow::Result<RoomRuleCheckResponse> {
+    run_with_host_limited(host, ids, attrs, MAX_VIOLATIONS_PER_RULE).await
+}
+
+pub(crate) async fn run_with_host_limited(
+    host: &dyn crate::host::RuleCheckHost,
+    ids: Option<Vec<String>>,
+    attrs: Arc<dyn ElementAttributes>,
+    limit: usize,
+) -> anyhow::Result<RoomRuleCheckResponse> {
     let t0 = Instant::now();
     let semantics = room::load_with_host(host).await?;
     let (entries, tree_state, ready) = {
@@ -1856,7 +1885,7 @@ pub async fn run_with_host(
     let mut response = tokio::task::spawn_blocking(move || {
         let mut entries = entries;
         append_equipment_items(&mut entries, attrs.as_ref());
-        evaluate_rooms(&semantics, &entries, ids.as_deref(), attrs.as_ref(), &config)
+        evaluate_rooms_limited(&semantics, &entries, ids.as_deref(), attrs.as_ref(), &config, limit)
     })
     .await
     .map_err(|join| anyhow::anyhow!("房间规则评测任务异常结束: {join}"))?;
@@ -1865,6 +1894,7 @@ pub async fn run_with_host(
     }
     response.tree_state = tree_state.clone();
     if !ready {
+        for row in &mut response.results { row.assessment.unavailable("tree_not_ready", row.violation_total); }
         response.warnings.push(format!("空间树未就绪（{tree_state}），房间规则结果为空"));
     }
     response.elapsed_ms = t0.elapsed().as_millis();
@@ -1879,6 +1909,42 @@ mod tests {
     use crate::test_support::{StubAttrs, item, single_room};
 
     fn stub() -> StubAttrs { StubAttrs::default() }
+
+    #[test]
+    fn partial_room_panels_never_turn_failed_exits_into_a_pass() {
+        let mut sem = single_room("ELEC-A", 1, [0.; 3], [12000., 4000., 3500.]);
+        let mut b = single_room("ELEC-B", 2, [0., 10000., 0.], [12000., 14000., 3500.]);
+        sem.blocks.append(&mut b.blocks);
+        let doors = vec![
+            item(11, "DOOR", [500., 0., 0.], [1500., 200., 2100.]),
+            item(21, "DOOR", [500., 10000., 0.], [1500., 10200., 2100.]),
+            item(22, "DOOR", [8500., 10000., 0.], [9500., 10200., 2100.]),
+        ];
+        let check = |s: &RoomSemantics, n| {
+            evaluate_rooms(s, &doors[..n], Some(&["elec-031".into()]), &stub(), &RoomRuleConfig::default())
+                .results.remove(0)
+        };
+        assert_eq!(check(&sem, 3).violation_total, 1);
+        let complete = sem.blocks.clone();
+        sem.blocks[0].missing_panels = 1;
+        sem.blocks[0].aabb.as_mut().unwrap().maxs.x = 6000.;
+        let partial = check(&sem, 3);
+        assert_eq!(partial.assessment.verdict, crate::coverage::Verdict::Partial);
+        let c = partial.assessment.coverage;
+        assert_eq!((c.checked, c.unchecked, c.applicable, c.not_applicable), (1, 1, 2, 0));
+        assert_eq!(c.reasons["missing_room_panels"], 1);
+        let mixed = check(&sem, 2);
+        assert_eq!(mixed.assessment.verdict, crate::coverage::Verdict::Violated);
+        assert_eq!(mixed.violations[0].room_num, "ELEC-B");
+        assert!(mixed.assessment.coverage.incomplete());
+        sem.blocks[1].aabb = None;
+        assert_eq!(check(&sem, 3).assessment.verdict, crate::coverage::Verdict::Uncheckable);
+        sem.blocks = complete;
+        let restored = check(&sem, 3);
+        assert_eq!(restored.violation_total, 1);
+        assert_eq!(restored.violations[0].room_num, "ELEC-A");
+        assert!(!restored.assessment.coverage.incomplete());
+    }
 
     #[test]
     fn elec_b25_b26_b27_b34_028_single_row_front_rear_side_with_and_without_column() {

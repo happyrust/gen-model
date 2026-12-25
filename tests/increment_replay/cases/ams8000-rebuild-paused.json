@@ -1,0 +1,49 @@
+{
+  "name": "ams8000-rebuild-paused",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 725,
+    "records_present": [
+      "24384/24776",
+      "24384/23257"
+    ],
+    "stash_records": [
+      "24384/24776",
+      "24384/23257"
+    ]
+  },
+  "steps": [
+    {
+      "to": 727,
+      "hold_primary": true,
+      "expect_in_sync": {
+        "8000": 727
+      },
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [
+          0,
+          0,
+          500
+        ],
+        "24384/23257": [
+          0,
+          0,
+          0
+        ]
+      },
+      "timeout_secs": 420,
+      "restart_queued_rebuild": true,
+      "restart_with_model_disabled": true
+    }
+  ]
+}

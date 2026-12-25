@@ -35,6 +35,20 @@ pub fn or_degraded<T>(
     }
 }
 
+/// 普通分项仅在超时时回退，正常返回的 None 不算失败。
+async fn health_section<T: Default>(
+    name: &'static str,
+    reading: impl Future<Output = T>,
+    degraded: &mut Vec<&'static str>,
+) -> T {
+    or_degraded(
+        name,
+        within_health_budget(reading).await,
+        degraded,
+        T::default,
+    )
+}
+
 pub fn health_status(
     degraded_sections: &[&'static str],
     blocking_conditions: &[&'static str],
@@ -47,17 +61,18 @@ pub fn health_status(
 }
 
 pub fn model_cache_health(store_reachable: bool) -> Value {
-    let store = crate::fast_model::model_memory_store::ModelMemoryStore::global();
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let (resident_records, resident_roots) = store.current_counts();
     let overlay = store.overlay_footprint();
     let element_cache =
-        crate::fast_model::e3d_model_service::generation_input_cache_footprint();
-    let generation_inputs = crate::fast_model::e3d_model_service::generation_input_cache_limits();
+        crate::model::service::generation_input_cache_footprint();
+    let generation_inputs = crate::model::service::generation_input_cache_limits();
+    let element_limit = crate::options::model_element_cache_max_entries();
     let historical_scopes = store.historical_footprint();
     let historical_store =
-        crate::fast_model::historical_model::HistoricalModelStore::try_global()
+        crate::history::historical_model::HistoricalModelStore::try_global()
             .map(|store| store.stats())
-            .unwrap_or(crate::fast_model::historical_model::HistoricalStoreStats {
+            .unwrap_or(crate::history::historical_model::HistoricalStoreStats {
                 snapshots: 0,
                 max_snapshots: crate::options::model_historical_snapshots_max(),
                 evicted_total: 0,
@@ -76,7 +91,8 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
         },
         "element_cache": {
             "enabled": crate::options::model_element_cache(),
-            "max_entries": crate::options::model_element_cache_max_entries(),
+            "max_entries": element_limit,
+            "frozen_max_entries": crate::model::service::generation_element_limit(element_limit, true),
             "parsed_entries": element_cache.iter().map(|db| db.parsed_entries).sum::<usize>(),
             "approx_bytes": element_cache.iter().map(|db| db.approx_bytes).sum::<usize>(),
             "max_dbnums": generation_inputs.max_dbnums,
@@ -94,9 +110,35 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
             "snapshots_detail": historical_scopes,
         },
     });
-    health["write_behind"] = json!(crate::fast_model::model_write_behind::snapshot());
-    health["idle_release"] = json!(crate::fast_model::model_idle_release::snapshot());
+    health["released_inputs_still_live"] = crate::model::source_inputs::input_liveness();
+    health["root_set_cache"] = json!(crate::model::root_set_cache::stats());
+    health["memory_budget"] = crate::memory_accounting::budget();
+    health["initialization_memory"] = crate::memory_accounting::recent();
+    health["element_cache"]["unlimited_dbnums"] = json!(generation_inputs.max_dbnums == 0);
+    health["write_behind"] = json!(crate::model::write_behind::snapshot());
+    health["canonical_mesh_cache"] =
+        json!(crate::model::mesh_store::canonical_plant_mesh_cache_stats());
+    health["verified_mesh_cache"] = json!(crate::model::mesh_store::verified_mesh_cache_stats());
+    health["telemetry"] = json!(crate::tracing_telemetry::snapshot());
+    health["idle_release"] = json!(crate::model::idle_release::snapshot());
     health["realtime_history"] = realtime_history_health();
+    let (working_set_bytes, commit_bytes) = crate::process_diagnostics::process_memory();
+    health["process_memory"] = json!({
+        "working_set_mb": working_set_bytes >> 20,
+        "commit_mb": commit_bytes >> 20,
+    });
+    health["mdb_read_store"] = json!(crate::e3d_direct::mdb_read_store::all_cache_stats());
+    health["cata_closure_cache"] = json!(crate::model_domain::cata_closure::health_stats());
+    health["window_plan_cache"] = json!(crate::model::service::window_plan_cache_stats());
+    health["resident_rooms"] = json!(crate::room::resident::resident_memory_stats());
+    health["aabb_tree_entries"] = json!(
+        aios_core::room::room::GLOBAL_AABB_TREE
+            .try_read()
+            .ok()
+            .map(|tree| tree.size())
+    );
+    health["mdb_memory_store_elements"] =
+        json!(crate::e3d_direct::mdb_memory_store::resident_element_count());
     health["store_reachable"] = json!(store_reachable);
     health["degraded_read_only"] =
         json!(crate::options::store_mode().is_durable() && !store_reachable);
@@ -105,29 +147,13 @@ pub fn model_cache_health(store_reachable: bool) -> Value {
 
 /// 数据库架构版本这一格（顶层 `/health.storage_version`）。
 pub fn storage_version_health() -> Value {
-    let upgrade = crate::runtime_exec::storage_upgrade::last_progress();
     match crate::store_ops::storage_version_reconcile::last_report() {
         Some(report) => json!({
             "expected": report.expected,
             "stored": report.stored,
             "caught_up": report.is_caught_up(),
-            "upgrade_required": !report.is_caught_up(),
             "shape": report.shape,
             "rebuild": report.rebuild,
-            "upgrade": match &upgrade {
-                Some(progress) => json!({
-                    "state": progress.state(),
-                    "requested": progress.requested,
-                    "done": progress.done.len(),
-                    "done_dbnums": progress.done,
-                    "failed": progress.failed,
-                    "started_at": progress.started_at,
-                    "finished_at": progress.finished_at,
-                    "full_scope": progress.full_scope,
-                    "shared_wipe": progress.shared_wipe,
-                }),
-                None => json!({ "state": "idle" }),
-            },
         }),
         None => Value::Null,
     }
@@ -135,9 +161,9 @@ pub fn storage_version_health() -> Value {
 
 /// `/health.model_cache.realtime_history`。
 pub fn realtime_history_health() -> Value {
-    let state = crate::fast_model::realtime_history::RealtimeHistoryState::global();
+    let state = crate::history::realtime::RealtimeHistoryState::global();
     let stats = state.cache().stats();
-    let input = crate::fast_model::e3d_model_service::historical_input_stats();
+    let input = crate::model::service::historical_input_stats();
     json!({
         "cache_entries": stats.entries,
         "cache_capacity": stats.capacity,
@@ -225,14 +251,16 @@ pub fn health_census_section(
     reading: Option<anyhow::Result<Option<ConsistencySummary>>>,
     degraded: &mut Vec<&'static str>,
 ) -> Value {
-    match reading {
-        Some(Ok(Some(summary))) => json!(summary),
-        Some(Ok(None)) => Value::Null,
-        Some(Err(_)) | None => {
-            degraded.push("dbnum_consistency");
-            Value::Null
-        }
-    }
+    json!(optional_reading("dbnum_consistency", reading, degraded))
+}
+
+/// 查询失败和超时均降级。未启用、尚未就绪或等待首次采样只返回 null。
+fn optional_reading<T>(
+    name: &'static str,
+    reading: Option<anyhow::Result<Option<T>>>,
+    degraded: &mut Vec<&'static str>,
+) -> Option<T> {
+    or_degraded(name, reading.and_then(Result::ok), degraded, || None)
 }
 
 pub fn health_census_observation() -> Value {
@@ -250,7 +278,7 @@ pub fn room_feature_status(
     store_connected: bool,
     worker_alive: bool,
 ) -> Value {
-    use crate::fast_model::room_resident::ResidentLifecycle;
+    use crate::room::resident::ResidentLifecycle;
 
     if !crate::options::room_membership() {
         return json!({
@@ -262,7 +290,7 @@ pub fn room_feature_status(
         return json!({"status": "degraded", "reason": "process store unavailable"});
     }
     let initialization = increment.initialization_snapshot();
-    let (generation, problems) = match crate::fast_model::room_resident::lifecycle() {
+    let (generation, problems) = match crate::room::resident::lifecycle() {
         ResidentLifecycle::Ready { generation, .. } => (generation, Vec::new()),
         ResidentLifecycle::Degraded {
             generation,
@@ -278,7 +306,7 @@ pub fn room_feature_status(
             return json!({"status": "unavailable", "reason": reason});
         }
         ResidentLifecycle::Disabled { source } => {
-            if source == crate::fast_model::room_resident::STARTUP_NOT_EVALUATED_SOURCE
+            if source == crate::room::resident::STARTUP_NOT_EVALUATED_SOURCE
                 && initialization.startup_rooms_pending
             {
                 return json!({"status": "initializing", "reason": "startup-pending"});
@@ -496,6 +524,16 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
             "operations": {"status": "degraded", "reason": "mirror unavailable"},
         })
     };
+    let mut initialization_status = json!(increment.initialization_snapshot());
+    let mut deferred = Vec::new();
+    if !crate::options::model_incremental() {
+        deferred = increment.snapshot().into_iter()
+            .filter(|row| row.intent == "model_only" && row.state != "running")
+            .map(|row| row.dbnum).collect();
+        deferred.sort_unstable();
+        deferred.dedup();
+    }
+    initialization_status["deferred_model_dbnums"] = json!(deferred);
     json!({
         "status": if store_reachable {
             health_status(&degraded_sections, &blocking_conditions)
@@ -532,7 +570,7 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
         "model_incremental": crate::options::model_incremental(),
         "room_membership": crate::options::room_membership(),
         "auto_work_armed": increment.is_auto_work_armed(),
-        "initialization": increment.initialization_snapshot(),
+        "initialization": initialization_status,
         "worker_alive": worker_alive,
         "worker_idle_secs": worker_idle_secs,
         "active_dependency": increment.tasks().active_dependency_snapshot(),
@@ -540,14 +578,14 @@ fn base_health_payload(input: BaseHealthPayloadInput<'_>) -> Value {
         "batch_failures": increment.batch_failure_snapshot(),
         "whole_library_retries": increment.whole_library_retry_snapshot(),
         "node_generate_ingest": crate::runtime_exec::node_generate_ingest::health_block(increment),
-        "equip_derived": crate::fast_model::cal_model::equip_model::equip_derived_snapshot(),
+        "equip_derived": crate::spatial::cal_model::equip_model::equip_derived_snapshot(),
         "model_root_backoff": crate::model_domain::model_root_ledger::backoff_snapshot(),
         "model_catch_up_enqueued_total": crate::runtime_exec::startup_reconcile::model_catch_up_enqueued_total(),
         "model_concurrency": crate::model_domain::model_concurrency::snapshot(),
         "geometry_concurrency": crate::store_ops::concurrency::snapshot(),
         "runtime_lag": crate::runtime_lag::snapshot(),
-        "spatial_serial": crate::fast_model::spatial_state::spatial_serial_snapshot(),
-        "pbs": crate::fast_model::pbs_rebuild::health(),
+        "spatial_serial": crate::spatial::state::spatial_serial_snapshot(),
+        "pbs": crate::spatial::pbs_rebuild::health(),
         "sul_db": sul_db,
         "static_assets": ctx.static_assets,
         "debug_dbnums": debug_dbnums,
@@ -576,24 +614,34 @@ where
     F: Future<Output = ReadThroughHealth>,
 {
     let mut degraded: Vec<&'static str> = Vec::new();
-    if within_health_budget(crate::store_ops::storage_version_reconcile::refresh_if_stale())
-        .await
-        .is_none()
-    {
-        degraded.push("storage_version_refresh");
-    }
-    if within_health_budget(crate::runtime_exec::storage_upgrade::reconcile_progress(increment))
-        .await
-        .is_none()
-    {
-        degraded.push("storage_upgrade_reconcile");
-    }
+    health_section(
+        "storage_version_refresh",
+        crate::store_ops::storage_version_reconcile::refresh_if_stale(),
+        &mut degraded,
+    )
+    .await;
+    collect_after_probe(
+        increment,
+        read_through_health,
+        ctx,
+        probe_sul_db_health().await,
+        degraded,
+    )
+    .await
+}
+
+async fn collect_after_probe(
+    increment: &Arc<IncrementHost>,
+    read_through_health: impl Future<Output = ReadThroughHealth>,
+    ctx: HealthHttpContext,
+    mut sul_db: Value,
+    mut degraded: Vec<&'static str>,
+) -> Value {
     let (worker_alive, worker_idle_secs) = crate::runtime_exec::batch_worker::worker_liveness();
     let http_addresses = json!({
         "bind_addr": ctx.http_bind_addr,
         "public_addr": ctx.http_public_addr,
     });
-    let mut sul_db = probe_sul_db_health().await;
     let (link_view, link_down) = crate::sul_db_link::LinkHandle::process().health_view();
     sul_db["link"] = link_view;
     if link_down {
@@ -602,13 +650,9 @@ where
     let dabacon_tags = aios_e3d_record::dabacon_tag_summary::health_snapshot();
     let core = core_health_snapshot(&ctx.project, &ctx.mdb);
 
+    let read_through = health_section("read_through", read_through_health, &mut degraded).await;
     if sul_db.get("connected").and_then(Value::as_bool) == Some(false) {
-        let read_through = read_through_health.await;
-        let disconnected_degraded = degraded
-            .iter()
-            .copied()
-            .chain(["mirror", "room", "history", "operations"])
-            .collect::<Vec<_>>();
+        degraded.extend(["mirror", "room", "history", "operations"]);
         let mdb_closure = crate::e3d_direct::mdb_closure::latest()
             .map(|plan| plan.health_json())
             .unwrap_or(Value::Null);
@@ -624,7 +668,7 @@ where
             dabacon_tags,
             http_addresses,
             mdb_closure,
-            degraded_sections: disconnected_degraded,
+            degraded_sections: degraded,
             blocking_conditions: Vec::new(),
         });
         payload["dbnum_consistency"] = Value::Null;
@@ -640,24 +684,24 @@ where
     if crate::runtime_exec::increment_host::blocks_health(&essential_data) {
         blocking_conditions.push("essential_data");
     }
-    let parse_errors = or_degraded(
+    let parse_errors = health_section(
         "parse_errors",
-        within_health_budget(crate::store_ops::parse_error::snapshot()).await,
+        crate::store_ops::parse_error::snapshot(),
         &mut degraded,
-        || None,
-    );
-    let geom_errors = or_degraded(
+    )
+    .await;
+    let geom_errors = health_section(
         "geom_errors",
-        within_health_budget(crate::store_ops::geom_error::snapshot()).await,
+        crate::store_ops::geom_error::snapshot(),
         &mut degraded,
-        || None,
-    );
-    let spatial_tree = or_degraded(
+    )
+    .await;
+    let spatial_tree = health_section(
         "spatial_tree",
-        within_health_budget(crate::fast_model::aabb_tree::spatial_tree_status()).await,
+        crate::spatial::aabb_tree::spatial_tree_status(),
         &mut degraded,
-        || Value::Null,
-    );
+    )
+    .await;
     let mdb_closure_plan = crate::e3d_direct::mdb_closure::latest();
     if mdb_closure_plan
         .as_ref()
@@ -669,29 +713,27 @@ where
         .map(|plan| plan.health_json())
         .unwrap_or(Value::Null);
     if matches!(
-        crate::fast_model::room_resident::lifecycle(),
-        crate::fast_model::room_resident::ResidentLifecycle::Degraded { .. }
+        crate::room::resident::lifecycle(),
+        crate::room::resident::ResidentLifecycle::Degraded { .. }
     ) {
         degraded.push("room");
     }
+    let alignment_debt = optional_reading(
+        "alignment_debt",
+        within_health_budget(crate::room::recompute::try_alignment_debt_health()).await,
+        &mut degraded,
+    );
     let room_build = json!({
-        "resident": crate::fast_model::room_resident::resident_health(|dbnum| {
+        "pending": crate::room::pending::health(),
+        "resident": crate::room::resident::resident_health(|dbnum| {
             increment.watch_admits(dbnum)
         }),
         "bootstrap": increment.initialization_snapshot().room_bootstrap,
-        "parked": crate::fast_model::room_sync::room_reverse::parked_health(),
-        "alignment_debt": crate::fast_model::room_sync::room_recompute::alignment_debt_health().await,
-        "debt_sweep": crate::fast_model::room_sync::room_recompute::debt_sweep_health(),
-        "reinit": crate::fast_model::room_reinit::health(),
+        "parked": crate::room::reverse::parked_health(),
+        "alignment_debt": alignment_debt,
+        "debt_sweep": crate::room::recompute::debt_sweep_health(),
+        "reinit": crate::room::reinit::health(),
     });
-    let read_through = match within_health_budget(read_through_health).await {
-        Some(health) => health,
-        None => {
-            degraded.push("read_through");
-            ReadThroughHealth::default()
-        }
-    };
-
     let mut payload = base_health_payload(BaseHealthPayloadInput {
         increment,
         ctx: &ctx,
@@ -717,7 +759,7 @@ where
         object.insert("geom_errors".into(), json!(geom_errors));
         object.insert(
             "catalogue_reconcile".into(),
-            json!(crate::fast_model::model_coverage::catalogue_reconcile_snapshot()),
+            json!(crate::model::coverage::catalogue_reconcile_snapshot()),
         );
         object.insert(
             "generator_reconcile".into(),
@@ -745,10 +787,8 @@ mod tests {
         assert_eq!(health_status(&[], &["essential_data"]), "degraded");
     }
 
-    #[test]
-    fn base_health_payload_shares_common_keys_across_connectivity_states() {
-        let increment = IncrementHost::for_tests();
-        let ctx = HealthHttpContext {
+    fn test_context() -> HealthHttpContext {
+        HealthHttpContext {
             project: "AvevaMarineSample".into(),
             mdb: "ALL".into(),
             namespace: "ns".into(),
@@ -756,7 +796,98 @@ mod tests {
             http_public_addr: "127.0.0.1:8080".into(),
             static_assets: true,
             capabilities: json!({"dbnum_model_ensure": true}),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_read_through_timeout_keeps_the_fast_path_and_common_fields() {
+        let increment = Arc::new(IncrementHost::for_tests());
+        let start = tokio::time::Instant::now();
+        let payload = collect_after_probe(
+            &increment,
+            std::future::pending(),
+            test_context(),
+            json!({"connected": false}),
+            vec!["storage_version_refresh"],
+        )
+        .await;
+        assert_eq!(start.elapsed(), HEALTH_SECTION_BUDGET);
+        assert_eq!(payload["status"], "degraded");
+        assert_eq!(payload["read_through"], json!(ReadThroughHealth::default()));
+        assert_eq!(payload.get("dbnum_consistency"), Some(&Value::Null));
+        assert!(payload.get("room_build").is_none());
+        let sections = payload["degraded_sections"].as_array().unwrap();
+        for name in [
+            "storage_version_refresh",
+            "read_through",
+            "mirror",
+            "room",
+            "history",
+            "operations",
+        ] {
+            assert_eq!(
+                sections.iter().filter(|v| v.as_str() == Some(name)).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_section_has_its_own_budget_and_empty_readings_are_valid() {
+        let mut degraded = Vec::new();
+        let start = tokio::time::Instant::now();
+        let reading = health_section(
+            "read_through",
+            async {
+                tokio::time::sleep(HEALTH_SECTION_BUDGET / 2).await;
+                ReadThroughHealth {
+                    queued: 7,
+                    ..Default::default()
+                }
+            },
+            &mut degraded,
+        )
+        .await;
+        assert_eq!(reading.queued, 7);
+        let empty = health_section("parse_errors", async { None::<Value> }, &mut degraded).await;
+        assert!(empty.is_none() && degraded.is_empty());
+        let tree: Value =
+            health_section("spatial_tree", std::future::pending(), &mut degraded).await;
+        assert!(tree.is_null());
+        assert_eq!(
+            start.elapsed(),
+            HEALTH_SECTION_BUDGET + HEALTH_SECTION_BUDGET / 2
+        );
+        assert_eq!(degraded, ["spatial_tree"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alignment_debt_preserves_disabled_empty_error_and_timeout_semantics() {
+        let mut degraded = Vec::new();
+        let read = |value, degraded: &mut Vec<&'static str>| {
+            optional_reading::<Value>("alignment_debt", value, degraded)
         };
+        assert_eq!(read(Some(Ok(None)), &mut degraded), None);
+        let empty = json!({"owed_dbnums": [], "owed_outside_scope": []});
+        assert_eq!(
+            read(Some(Ok(Some(empty.clone()))), &mut degraded),
+            Some(empty)
+        );
+        assert_eq!(health_status(&degraded, &[]), "ok");
+        let timeout = within_health_budget(std::future::pending()).await;
+        for failed in [Some(Err(anyhow::anyhow!("watermark read failed"))), timeout] {
+            degraded.clear();
+            assert_eq!(read(failed, &mut degraded), None);
+            assert_eq!(degraded, ["alignment_debt"]);
+            assert_eq!(health_status(&degraded, &[]), "degraded");
+        }
+    }
+
+    #[test]
+    fn base_health_payload_shares_common_keys_across_connectivity_states() {
+        let increment = IncrementHost::for_tests();
+        let ctx = test_context();
         let rt = ReadThroughHealth::default();
         let disconnected = base_health_payload(BaseHealthPayloadInput {
             increment: &increment,

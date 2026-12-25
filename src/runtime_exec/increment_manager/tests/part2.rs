@@ -571,16 +571,15 @@ fn a_pending_watch_sweep_always_reports_when_it_becomes_due() {
 }
 
 #[test]
-fn the_poll_watcher_callback_never_waits_on_the_event_loop() {
-    let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let after = src.split_once(concat!("pub async fn ", "async_watch(")).expect("async_watch 未找到").1;
-    let callback = pin_slice(after, concat!("PollWatcher::", "new("), "Config::default()");
-    assert!(
-        !callback.contains(concat!("block_", "on(")),
-        "PollWatcher 回调不得阻塞：它在 notify 的锁内同步执行，等待会与重挂分支的 \
-         PollWatcher::watch() 形成死锁"
-    );
-    assert!(callback.contains(concat!("try_", "send(())")), "回调只能非阻塞置位；容量满就丢那一位脏，变化本身由脏位与水位兜底");
+fn both_watchers_use_the_non_blocking_callback() {
+    let watch = include_str!("../../increment_manager.rs");
+    let poll = pin_slice(watch, concat!("PollWatcher::", "new("), "Config::default()");
+    let native = include_str!("../watch_helpers.rs")
+        .split_once("RecommendedWatcher::new(").unwrap().1;
+    for callback in [poll, native.split_once("Config::default()").unwrap().0] {
+        assert!(callback.contains("handle_watch_event("));
+        assert!(!callback.contains("block_on("));
+    }
 }
 
 /// 对象还在栈上，poll 线程死透了发送端也不会被丢弃——那个 `None` 分支于是永远
@@ -737,6 +736,7 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
         assert!(
             region.contains(".with_dbnum(")
                 || region.contains(".scoped_to(")
+                || region.contains("parked_dbnum_blocker(phase, db_no, &project, parked.streak)")
                 || (region.contains("SYS 文件解析失败:") && region.contains(".with_project(")),
             "阶段 blocker 必须带 dbnum；SYS 头损坏、库号未知时必须带 project: {region}"
         );
@@ -748,92 +748,78 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
     assert!(discover.matches(".with_context(").count() >= 2, "两项权威读取都必须上浮，不能 return None: {discover}");
 }
 
-/// 只保留「不换 epoch、不换 CATA 清单」这两件事，本轮发现的行必须在闸内就入队并记进活动 epoch
-/// 取值范围到 CATA 清单激活为止：那一句紧跟在 `if` 块之后，是闸外第一件事。
 #[test]
-fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
-    let manifest = body
-        .find("manifest_update.install()")
-        .expect("CATA 依赖清单仍在闸后激活");
-    let begin = body.find(".begin_discovery()").expect("重扫仍要开自己的 epoch");
-    assert!(gate < manifest && manifest < begin, "顺序必须是 running 闸 → CATA 清单 → 开 epoch: {body}");
-    let branch = &body[gate..manifest];
-    let enqueue = branch.find("self.increment.enqueue(&found, hold)").expect("running 时本轮发现的行必须照样入队，不许整轮早退");
-    let adopt = branch.find("self.increment.adopt_rows(active_epoch, adopted)").expect("并入活动 epoch 的行必须记进协调器的账");
-    assert!(enqueue < adopt, "先入队、后记账: {branch}");
-    assert_absent_all(branch, &[".begin_discovery()", ".await"]);
-    // 原来的形状是「打一行日志就 return」：闸后的第一个 return 必须排在入队与记账之后。
-    let first_return = branch.find("return;").expect("分支末尾仍以 return 收口");
-    assert!(adopt < first_return, "闸后的第一个 return 必须在入队与记账之后，不能再整轮早退: {branch}");
-}
-
-/// 整个进程上弦，把 `startup_autorun = false` 要挡住的设计库积压一起放开。记账时带标记的行不算挂起；有行标上
-/// 了就把清单拨到运行（整份挂起的清单过不了阶段闸）。行为那一半钉在 `batch_queue` / `batch_scheduler` /
-/// `initialization_phase` 的用例里，这里钉接线。
-/// 启动时按房间配置排上的含房设计库还在队里时（`is_queued_startup_room`），它的行同样算带标记、记账时不算
-/// 挂起；队里有这样的库（`has_queued_startup_room`）也把清单拨到运行。
-#[test]
-fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    assert!(body.contains("self.increment.essential_startup_pending()"), "只在启动那一步出结论之前标: {body}");
-    assert!(body.contains("aios_increment::essential::is_startup_must(startup_pending, found.phase)"), "只认 Meta 相的行: {body}");
-    let enqueue = "self.increment.enqueue(&found, hold)";
-    let mark = "self.increment.mark_startup_essential(found.dbnum)";
-    assert_eq!(body.matches(enqueue).count(), 2, "两条入队路");
-    assert_eq!(body.matches(mark).count(), 2, "两条入队路各标一次");
-    let mut rest = body;
+fn running_discovery_keeps_its_epoch_and_rechecks_parked_libraries() {
+    use crate::runtime_exec::increment_host::{ControlPlaneConfig,ParkCause};
+    use crate::store_ops::task_registry::TaskRegistry;
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment = Arc::new(IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    ));
+    let host=&mgr.increment;
+    let epoch=host.begin_discovery();
+    host.install_manifest(epoch,[DataPhase::Design],false,[]);
+    let make=|dbnum| DiscoveredBatch {
+        project:"AMS".into(),dbnum,phase:DataPhase::Design,db_type:"DESI".into(),
+        intent:BatchIntent::ApplyWindow,epoch_id:epoch,applied_sesno:725,
+        file_latest_sesno:727,previous_observed_sesno:725,
+        path:PathBuf::from(format!("ams{dbnum}_0001")),file_name:format!("ams{dbnum}_0001"),
+        model_start_sesno:None,first_pending_sesno_time:None,file_latest_sesno_time:None,
+        reinit_requested:false,regen_roots:vec![],catalogue_stamps:Default::default(),
+    };
+    host.enqueue(&make(7997),false);
+    assert_eq!(host.freeze_next().unwrap().dbnum,7997);
+    let watcher=IncrementWatcher::new(&mgr);
     for _ in 0..2 {
-        let after = &rest[rest.find(enqueue).expect("入队")..];
-        let marked = after.find(mark).expect("入队之后要标");
-        assert!(!after[..marked].contains("let verb"), "标记紧跟在入队之后，中间不隔别的事: {}", &after[..marked]);
-        rest = &after[enqueue.len()..];
+        let rows=[make(7997),make(7998),make(8000)].into_iter().map(|v|(v.path.clone(),v)).collect();
+        host.record_batch_failure(8000,727,"data",ParkCause::DataBatch,DataPhase::Design);
+        watcher.enqueue_discovered("test",false,rows,vec![],vec![],vec![],
+            DependencyScanUpdate::scanned([],[],&Default::default()),false,vec![]);
+        let snap=host.initialization_snapshot();
+        assert_eq!(snap.epoch_id,epoch);
+        let d=&snap.phases["design"];
+        assert_eq!((d.total,d.pending,d.running),(2,1,1));
+        assert!(!host.snapshot().iter().any(|r|r.dbnum==8000));
     }
-    assert!(!body.contains("self.increment.enqueue(&found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
-    assert_eq!(body.matches("held: hold && !(must || room_must),").count(), 2, "记账时带标记的行不算挂起");
-    assert_eq!(
-        body.matches("if startup_marked || self.increment.has_queued_startup_room() {").count(),
-        2,
-        "两条路都在有行标上或队里有启动房间库时把清单拨到运行"
-    );
-    assert_eq!(body.matches("self.increment.arm_phase();").count(), 2);
+    host.finish(7997);
+    assert_eq!(host.freeze_next().unwrap().dbnum,7998);
 }
 
-/// 再判一次 `batch_failure_parked`，命中的行剔出 `params`、记一条 blocker：两条 drain（running 分支与正常路）
-/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 用 HEAD
-/// 已有的 `with_dbnum` 带库号（不依赖未提交的 `scoped_to`，blocker 挡整相而非只挡本库，好让本修复能独立落到
 #[test]
-fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    let guard = body.find("epoch_activation_guard();").expect("活动闸还在");
-    let recheck = body.find("batch_failure_parked(").expect("入队前要复判 park");
-    let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
-    assert!(guard < recheck && recheck < gate, "复判要在活动闸内、running 闸之前，才能同时盖住闸后的两条 drain: {body}");
-    assert_eq!(body.matches("batch_failure_parked(").count(), 1, "复判只许有闸前这一处，闸后两条 drain 里不得再留旧复判: {body}");
-    // 闸前那段复判：命中记 blocker、剔出 params（不入队）。
-    assert!(body[recheck..gate].contains("park_blocker_before_enqueue("), "命中 park 的行要记 blocker: {}", &body[recheck..gate]);
-    let first_enqueue = body.find("self.increment.enqueue(&found, hold)").expect("running 分支仍要入队");
-    assert!(recheck < first_enqueue, "running 分支的入队必须在复判之后: {body}");
-
-    // 正常路：复判 → 装清单 → 入队，命中的 blocker 才进得了清单。
-    // 活动 epoch（`merge_blockers` / `adopt_rows`），整面重扫才整份替换。两条路都
-    // 必须在入队之前把本轮阻断记进协调器，否则命中的 park blocker 无处可去。
-    let install = body.find(".install_manifest(epoch_id, phases, hold, phase_blockers);").expect("装清单");
-    let normal_enqueue = install
-        + body[install..].find("self.increment.enqueue(&found, hold)").expect("正常路入队");
-    assert!(recheck < install && install < normal_enqueue, "正常路：复判要在装清单之前，命中的 blocker 才进得了清单: {body}");
-
-    // 闸前复判用的 helper：库号用 HEAD 已有的 with_dbnum 带（不依赖未提交的 scoped_to，blocker 挡整相而非
-    let helper = pin_slice(&source, concat!("fn ", "park_blocker_before_enqueue("), "\n}\n");
-    assert!(
-        helper.contains(".with_dbnum(found.dbnum)") && !helper.contains(".scoped_to("),
-        "park blocker 要用 HEAD 已有的 with_dbnum 带库号，不得依赖未提交的 scoped_to: {helper}"
-    );
-    assert!(helper.contains("record_park(") && helper.contains("first_notice"), "首次命中要落盘 park 记录，与扫描循环同口径: {helper}");
+fn parked_blocker_is_limited_to_the_failing_library() {
+    use aios_increment::{phase::PhaseCoordinator, DataPhase::Design};
+    for merge in [false, true] {
+        let mut phase = PhaseCoordinator::default();
+        let epoch = phase.begin_discovery();
+        let found = aios_increment::DiscoveredBatch {
+            dbnum: 8000, project: "AMS".into(), phase: Design, db_type: "DESI".into(),
+            intent: aios_increment::BatchIntent::ApplyWindow, epoch_id: epoch,
+            applied_sesno: 725, file_latest_sesno: 727, previous_observed_sesno: 725,
+            path: "ams8000_0001".into(), file_name: "ams8000_0001".into(),
+            model_start_sesno: None, first_pending_sesno_time: None, file_latest_sesno_time: None,
+            reinit_requested: false, regen_roots: vec![], catalogue_stamps: Default::default(),
+        };
+        let parked = aios_increment::ParkedVerdict {
+            streak: 3, park_after: 3, cause: aios_increment::ParkCause::DataBatch,
+            first_notice: false, end_sesno: 727, last_reason: "test".into(),
+            first_at: String::new(), last_at: String::new(),
+        };
+        let blocker = super::super::park_blocker_before_enqueue("test", &found, &parked);
+        assert_eq!(blocker.project.as_deref(), Some("AMS"));
+        if merge {
+            phase.install_manifest(epoch, [Design], false, []);
+            phase.merge_blockers(epoch, [blocker]);
+        } else {
+            phase.install_manifest(epoch, [Design], false, [blocker]);
+        }
+        assert!(!phase.allows_dbnum(Design, epoch, Some(8000)));
+        assert!(phase.allows_dbnum(Design, epoch, Some(7997)));
+        assert_eq!(phase.lift_scoped_blockers(epoch, 7997), 0);
+        assert_eq!(phase.lift_scoped_blockers(epoch, 8000), 1);
+        assert!(phase.allows_dbnum(Design, epoch, Some(8000)));
+    }
 }
 
 #[test]
@@ -851,22 +837,7 @@ fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
     assert!(helper.contains(".scoped_to(found.dbnum)"), "只挡本库，同相的兄弟库照常出队: {helper}");
     let blocker = helper.split_once("PhaseBlocker::new(").expect("阻断").1;
     assert!(!blocker.contains("left"), "阻断的话里不带还有几秒（按原话去重）: {blocker}");
-    let running_arm = body[gate..].split_once("return;").expect("running 分支以 return 收口").0;
-    let adopt = running_arm.find("self.increment.adopt_rows(active_epoch, adopted);").expect("并入路记账");
-    let lift = running_arm.find("self.increment.lift_scoped_blockers(active_epoch, dbnum);").expect("running 分支重新排上的库要摘掉自己的旧阻断");
-    assert!(adopt < lift, "先记账、后摘阻断：屏障由这一行接着撑: {running_arm}");
 
-    let merge_arm = &body[gate..];
-    let merge_adopt = merge_arm
-        .find("self.increment.adopt_rows(epoch_id, adopted);")
-        .expect("快道并入路记账");
-    let merge_lift = merge_arm[merge_adopt..]
-        .find("self.increment.lift_scoped_blockers(epoch_id, dbnum);");
-    assert!(
-        merge_lift.is_some(),
-        "快道并入路记账之后必须摘掉重排库的旧 scoped 阻断: {}",
-        &merge_arm[merge_adopt..]
-    );
 }
 
 #[tokio::test]
@@ -1169,7 +1140,7 @@ async fn already_covered_over_epoch_zero_queued_row_adopts_into_active_epoch_bef
 }
 
 #[test]
-fn native_events_env_flag_defaults_off_unless_explicitly_enabled() {
+fn native_events_explicit_bool_parser_stays_fail_closed() {
     assert!(!super::super::parse_native_events_flag(None));
     assert!(!super::super::parse_native_events_flag(Some("")));
     assert!(!super::super::parse_native_events_flag(Some("   ")));
@@ -1202,10 +1173,121 @@ fn settle_ms_and_header_probe_secs_parse_with_safe_defaults_and_bounds() {
     assert_eq!(super::super::parse_header_probe_secs(Some("7"), false, false), 7);
 }
 
+#[tokio::test]
+async fn native_policy_auto_selects_existing_local_dirs_and_honours_explicit_flags() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("ams000");
+    std::fs::create_dir(&local).unwrap();
+    let file = temp.path().join("ams8000_0001");
+    std::fs::write(&file, []).unwrap();
+    let dirs = vec![local.clone(), temp.path().join("missing"), file];
+    for raw in [None, Some("auto"), Some(" AuTo ")] {
+        assert_eq!(NativePolicy::parse(raw), NativePolicy::Local);
+    }
+    for raw in ["", "off", "0", "false", "unknown"] {
+        let policy = NativePolicy::parse(Some(raw));
+        assert_eq!(policy, NativePolicy::Off);
+        assert!(policy.targets(&dirs).await.is_empty());
+    }
+    let force = NativePolicy::parse(Some("ON"));
+    assert_eq!(force, NativePolicy::All);
+    assert_eq!(force.targets(&dirs).await, dirs);
+    let chosen = NativePolicy::Local.targets(&dirs).await;
+    assert!(!chosen.contains(&dirs[1]));
+    assert!(!chosen.contains(&dirs[2]));
+    #[cfg(windows)]
+    {
+        assert_eq!(chosen, [local.clone()]);
+        let network = [PathBuf::from(r"\\host\share\ams000"), PathBuf::from(r"\\?\UNC\host\share\ams000")];
+        assert!(NativePolicy::Local.targets(&network).await.is_empty());
+    }
+    std::fs::remove_dir(&local).unwrap();
+    assert!(NativePolicy::Local.targets(&dirs).await.is_empty());
+    std::fs::create_dir(&local).unwrap();
+    assert_eq!(NativePolicy::Local.targets(&dirs).await, chosen);
+}
+
 #[test]
-fn the_native_watcher_callback_is_also_non_blocking() {
+fn only_local_batches_take_the_short_gap_including_when_a_share_joins_during_settle() {
+    use std::time::Duration;
+    let dirs = [PathBuf::from("local/ams000")];
+    let pacing = SweepPacing::new(NativePolicy::Local, &dirs, None);
+    let mut pending = WatchPendingNotes::default();
+    let mut gate = WatchSweepGate::default();
+    let first = Instant::now();
+    let short = Duration::from_secs(1);
+    let normal = Duration::from_secs(5);
+    let paths = [dirs[0].join("ams8000_0001")];
+    pending.note_paths(&paths);
+    assert_eq!(pacing.gap(&pending), short);
+    assert_eq!(SweepPacing::new(NativePolicy::All, &dirs, None).gap(&pending), normal);
+    assert_eq!(SweepPacing::new(NativePolicy::Off, &dirs, None).gap(&pending), normal);
+    gate.mark_dirty();
+    assert!(gate.take_due(first, pacing.gap(&pending)));
+    gate.mark_dirty();
+    assert_eq!(gate.wait_until_due(first + short, pacing.gap(&pending)), Some(Duration::ZERO));
+    pending.note_paths(&[PathBuf::from("share/acp000/acp7000_0001")]);
+    assert_eq!(pacing.gap(&pending), normal);
+    assert!(!gate.take_due(first + short, pacing.gap(&pending)));
+    assert!(gate.take_due(first + normal, pacing.gap(&pending)));
+    assert_eq!(pending.paths.len(), 2);
+    for secs in [0, 2, 11] {
+        assert_eq!(SweepPacing::new(NativePolicy::Local, &dirs, Some(secs)).gap(&pending), Duration::from_secs(secs));
+    }
+    pending.paths.clear();
+    pending.note_paths(&paths);
+    pending.rescan = true;
+    assert_eq!(pacing.gap(&pending), normal);
+}
+
+#[test]
+fn watch_burst_overflow_across_callback_and_settle_is_not_silent() {
+    let paths: Vec<_> = (0..=WatchPendingNotes::MAX_PATHS)
+        .map(|n| PathBuf::from(format!("ams{n}_0001")))
+        .collect();
+    let mut notes = WatchPendingNotes::default();
+    notes.note_paths(&paths[..WatchPendingNotes::MAX_PATHS]);
+    notes.note_paths(&paths[..2]);
+    assert!(!notes.rescan, "重复事件不溢出");
+    let mut later = WatchPendingNotes::default();
+    later.note_paths(&paths[WatchPendingNotes::MAX_PATHS..]);
+    notes.merge(later, &HashSet::new());
+    assert!(notes.rescan);
+    assert_eq!(notes.paths.len(), WatchPendingNotes::MAX_PATHS);
+    let mut burst = WatchPendingNotes::default();
+    burst.note_paths(&paths);
+    let mut next = WatchPendingNotes::default();
+    next.merge(burst, &HashSet::new());
+    assert!(next.rescan);
+    let _ = std::mem::take(&mut next);
+    assert!(!next.has_changes());
+}
+
+#[test]
+fn native_rescan_without_paths_wakes_consumer_and_write_close_preserves_last_save() {
+    use notify::{Event, EventKind, event::{AccessKind, AccessMode, Flag}};
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let notes = std::sync::Mutex::new(WatchPendingNotes::default());
+    handle_watch_event(Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)), &notes, &tx, None);
+    assert_eq!(rx.try_recv(), Ok(()));
+    let overflow = drain_watch_signals_and_notes(&mut rx, &notes);
+    assert!(overflow.rescan && overflow.has_changes() && overflow.paths.is_empty());
+    let path = PathBuf::from("ams8000_0001");
+    let close = |mode| Event::new(EventKind::Access(AccessKind::Close(mode))).add_path(path.clone());
+    handle_watch_event(Ok(close(AccessMode::Read)), &notes, &tx, None);
+    assert!(rx.try_recv().is_err());
+    handle_watch_event(Ok(close(AccessMode::Write)), &notes, &tx, None);
+    handle_watch_event(Ok(close(AccessMode::Write)), &notes, &tx, None);
+    assert_eq!(rx.try_recv(), Ok(()));
+    let saved = drain_watch_signals_and_notes(&mut rx, &notes);
+    assert_eq!(saved.paths, BTreeSet::from([path]));
+    assert!(!saved.rescan);
+}
+
+#[test]
+fn the_shared_watcher_callback_is_non_blocking() {
     let src = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&src, concat!("fn ", "handle_native_watch_event("), concat!("fn ", "build_native_watcher("));
+    let body = pin_slice(&src, concat!("fn ", "handle_watch_event("), concat!("fn ", "build_native_watcher("));
     assert!(!body.contains(concat!("block_", "on(")), "原生 watcher 回调不得阻塞");
     assert!(body.contains(concat!("try_", "send(())")), "原生 watcher 回调只能非阻塞 try_send(())");
     assert!(body.contains("is_candidate_db_file("), "原生 watcher 回调必须共用候选库文件门控");
@@ -1246,7 +1328,7 @@ async fn build_native_watcher_filters_non_candidates_and_fires_on_candidate_writ
 }
 
 #[test]
-fn handle_native_watch_event_ignores_watched_directory_self_events() {
+fn handle_watch_event_ignores_watched_directory_self_events() {
     use notify::{ Event, EventKind, event::{MetadataKind, ModifyKind}, };
     use std::sync::RwLock;
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1258,14 +1340,14 @@ fn handle_native_watch_event_ignores_watched_directory_self_events() {
 
     // Event containing ONLY the watched directory `ams000` must not enqueue or signal.
     let dir_only_event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(ams_dir.clone());
-    super::super::handle_native_watch_event(Ok(dir_only_event), &notes, &signal_tx, Some(&watched_keys));
+    super::super::handle_watch_event(Ok(dir_only_event), &notes, &signal_tx, Some(&watched_keys));
     assert!(notes.lock().unwrap().paths.is_empty());
     assert!(signal_rx.try_recv().is_err());
 
     // Event containing both `ams000` and `ams7998_0001` must keep only `ams7998_0001`.
     let mixed_event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)))
         .add_path(ams_dir).add_path(db_file.clone());
-    super::super::handle_native_watch_event(Ok(mixed_event), &notes, &signal_tx, Some(&watched_keys));
+    super::super::handle_watch_event(Ok(mixed_event), &notes, &signal_tx, Some(&watched_keys));
     let drained = super::super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
     assert_eq!(drained.paths, BTreeSet::from([db_file]));
 }
@@ -1283,15 +1365,31 @@ fn native_watch_skips_a_file_while_its_landing_window_is_open() {
     let (signal_tx, mut signal_rx) = tokio::sync::mpsc::channel::<()>(1);
     let notes = std::sync::Mutex::new(super::super::WatchPendingNotes::default());
     let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(file.clone());
-    super::super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+    super::super::handle_watch_event(Ok(event), &notes, &signal_tx, None);
     assert!(notes.lock().unwrap().paths.is_empty(), "落盘窗口内不入队");
     assert!(signal_rx.try_recv().is_err());
     drop(guard);
     assert!(!crate::relay::landing::is_active(&file));
     let event = Event::new(EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any))).add_path(file.clone());
-    super::super::handle_native_watch_event(Ok(event), &notes, &signal_tx, None);
+    super::super::handle_watch_event(Ok(event), &notes, &signal_tx, None);
     let drained = super::super::drain_watch_signals_and_notes(&mut signal_rx, &notes);
     assert_eq!(drained.paths, std::collections::BTreeSet::from([file]));
+}
+
+#[test]
+fn a_full_watcher_buffer_marks_only_distinct_overflow_and_clears_on_take() {
+    use super::super::WatchPendingNotes;
+    let paths: Vec<_> = (0..1000).map(|i| std::path::PathBuf::from(format!("ams{i}_0001"))).collect();
+    let mut pending = WatchPendingNotes::default();
+    pending.note_paths(&paths[..64]);
+    pending.note_paths(&paths[..64]);
+    assert!(!pending.rescan);
+    pending.note_paths(&paths[64..65]);
+    assert!(std::mem::take(&mut pending).rescan);
+    assert!(!pending.rescan);
+    pending.note_paths(&paths);
+    assert!(pending.rescan);
+    assert_eq!(pending.paths.len(), WatchPendingNotes::MAX_PATHS);
 }
 
 #[test]
@@ -1367,7 +1465,9 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
             rev: 1,
         },
     );
+    let mut state = super::super::HeaderProbeState::default();
     let picked = super::super::select_header_probe_targets(
+        &mut state,
         &increment,
         &candidates,
         &[hot_dir.clone()],
@@ -1392,8 +1492,96 @@ fn header_probe_target_selection_filters_by_poll_dirs_scope_and_cap() {
         );
     }
     increment.set_watch_policy(Vec::new(), Origin::Config);
-    let capped = super::super::select_header_probe_targets(&increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
+    let capped = super::super::select_header_probe_targets(&mut state, &increment, &candidates, &[hot_dir], super::super::MAX_HEADER_PROBE_PATHS);
     assert_eq!(capped.len(), super::super::MAX_HEADER_PROBE_PATHS);
+}
+
+#[test]
+fn probe_rotates_across_tiers_and_survives_failures_and_directory_changes() {
+    use crate::runtime_exec::increment_host::IncrementHost;
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = IncrementHost::for_tests();
+    let dirs = [PathBuf::from("/share/ams000")];
+    for count in [10usize, 32, 41, 100, 1000] {
+        let mut state = HeaderProbeState::default();
+        let mut candidates: BTreeMap<_, _> = (0..count).map(|i| {
+            (dirs[0].join(format!("db{i}")), CachedProbeCandidate {
+                db_type: if i + 1 == count { "SYST" } else { "DESI" }.into(),
+                db_no: 7000 + i as u32, in_scope: true, sesno: Some(1), rev: 1,
+            })
+        }).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count.div_ceil(32) {
+            let batch = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+            assert_eq!(batch.len(), count.min(32));
+            assert_eq!(batch.iter().map(|r| &r.0).collect::<std::collections::HashSet<_>>().len(), batch.len());
+            for (path, _, rev) in batch {
+                seen.insert(path.clone());
+                state.sync_from_cached(&path, 1, rev);
+                state.apply_probe_results(vec![(path, Err("offline".into()))]);
+            }
+        }
+        assert_eq!(seen.len(), count);
+        // 从任意相位连续取多轮。每个库每两次被选中的间隔均受预算约束。
+        let mut last = BTreeMap::new();
+        let mut max_gap = 0;
+        for round in 0..(3 * count.div_ceil(32)) {
+            for (path, _, _) in select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32) {
+                if let Some(prev) = last.insert(path, round) {
+                    max_gap = max_gap.max(round - prev);
+                }
+            }
+        }
+        assert_eq!(last.len(), count);
+        assert_eq!(max_gap, count.div_ceil(32));
+        eprintln!("[header-probe] candidates={count} max_gap_rounds={max_gap}");
+        let old = dirs[0].join("db0");
+        let new = dirs[0].join("replaced");
+        let mut v = candidates.remove(&old).unwrap();
+        v.rev = 2;
+        candidates.insert(new.clone(), v);
+        let next = (0..count.div_ceil(32)).flat_map(|_| {
+            select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32)
+        }).collect::<Vec<_>>();
+        assert!(next.iter().any(|r| r.0 == new && r.2 == 2));
+        assert!(!state.last_sesnos.contains_key(&old));
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
+}
+
+#[test]
+fn probe_resumes_after_empty_round_and_rejects_late_or_removed_candidates() {
+    use super::super::{CachedProbeCandidate, HeaderProbeState, select_header_probe_targets};
+    let host = crate::runtime_exec::increment_host::IncrementHost::for_tests();
+    let dirs = [PathBuf::from("share")];
+    let path = |id| dirs[0].join(format!("db{id:02}"));
+    let mut candidates: BTreeMap<_, _> = (1..=41u32).map(|id| (path(id), CachedProbeCandidate {
+        db_type: "DESI".into(), db_no: 7000 + id, in_scope: true, sesno: Some(5), rev: 1,
+    })).collect();
+    let mut state = HeaderProbeState::default();
+    let first = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(first.last().unwrap().0, path(32));
+    state.sync_from_cached(&path(1), 5, 1);
+    for _ in 0..2 {
+        assert!(select_header_probe_targets(&mut state, &host, &candidates, &[], 32).is_empty());
+        assert!(state.last_sesnos.is_empty());
+    }
+    let next = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    let expected: Vec<_> = (33..=41).chain(1..=23).map(path).collect();
+    assert_eq!(next.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), expected);
+    candidates.remove(&path(33));
+    candidates.get_mut(&path(34)).unwrap().rev = 2;
+    state.sync_from_cached(&path(34), 9, 2);
+    let heads = [
+        (path(33), Ok(6)), (path(34), Ok(6)), (path(35), Ok(6)), (path(36), Err("offline".into())),
+    ].into_iter().collect();
+    assert_eq!(state.finish_round(next, heads, &candidates), vec![path(35)]);
+    assert!(!state.last_sesnos.contains_key(&path(33)));
+    assert_eq!(state.last_sesnos[&path(34)], (9, 2));
+    assert_eq!(state.last_sesnos[&path(36)], (5, 1));
+    let following = select_header_probe_targets(&mut state, &host, &candidates, &dirs, 32);
+    assert_eq!(following[0].0, path(24));
 }
 
 #[tokio::test]

@@ -1,10 +1,10 @@
 //! 一个 dbnum 初始化的编排（ADR-077）：**解析 ∥ 生成 ∥ 两条写入 lane → 排空 → 核对 → 一笔收尾**。
 //! ```text
-//!              ┌─ 解析 spawn_blocking ──► 元素批 SQL ──► [属性 lane: flume(100) → 单写者] ─┐
+//!              ┌─ 解析 spawn_blocking ──► 同步交接 ──► [属性 lane: mpsc(8) → 单写者] ─┐
 //! initialize ──┤                                                                          ├─► drain ×2 → 核对 → task_end（一笔）
-//!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: flume(2) → 单写者] ─┘
+//!              └─ produce_slices ──► mpsc(1) ──► 渲染(Initial + 房间边) ──► [模型 lane: mpsc(2) → 单写者] ─┘
 //!   两条 lane 的这一层做得对（ADR-077 D8）。解析那一半（`baseline_ingest::stream_frozen_into`）与生成那一半
-//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model_initial_persist::render_slice`）
+//!   （`E3dModelService::produce_slices` + `project_slice_for_initialization` + `model::initial_persist::render_slice`）
 //!   根回执**不落库**（ADR-079：`gen_root` 退役）——两 lane 排空成功后逐根成败进进程内账本
 //! * **水位一个写者。** `applied_sesno` + `model_sesno` + 写入标记 `finished` 在收尾那**一笔**
 //! * **lane 失败**（解析器 / 闭包出错、任一写者有失败事务）→ 两条 lane 排空 → `wipe_dbnum_for_reinit` → `Err`。
@@ -24,7 +24,7 @@ use crate::model_domain::generation_root::GenerationRoot;
 use crate::runtime_exec::ingest_progress;
 use crate::runtime_exec::batch_types::{ModelUnitResult, UnitGenStatus, UnitKind};
 use crate::store_ops::persist_writer::{
-    Lane, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
+    Lane, LaneSender, MODEL_LANE_DEPTH, OnWriteError, QUEUE_CAPACITY, WriteJob, WriterOutcome,
 };
 use aios_increment::task_end::{RoomGenerationStamp, TaskDataOutcome, TaskEnd, TaskModelOutcome};
 use crate::store_ops::task_registry::TaskRegistry;
@@ -60,6 +60,7 @@ pub struct InitializationRequest<'a> {
 /// 一次初始化交回任务的东西。
 #[derive(Debug, Clone, Default)]
 pub struct InitializationOutcome {
+    pub model_progress: aios_increment::model_completion::ModelProgress,
     /// 库里这一 dbnum 的 `pe` 行数（含 WORL），与 2026-09-14 之前 `BaselineOutcome::elements` 同口径。
     pub elements: usize,
     /// 合法空库（ADR-021 空基线凭据）。
@@ -79,6 +80,8 @@ pub struct InitializationOutcome {
 /// 模型半边的产物（内存里的，写者那半在 lane 的账上）。
 #[derive(Default)]
 struct ModelHalfReport {
+    planned: usize,
+    deferred: usize,
     /// 没跑，模型工作留到以后（Skip / 阶段关着）；`Some(理由)` 进 warnings。
     skipped: Option<String>,
     /// 非 DESI 库本来就没有模型：和 `skipped` 一样不写模型结论，但没有欠下的模型工作，不进 warnings。
@@ -125,6 +128,30 @@ impl ModelHalfReport {
     }
 
     /// 收尾那一笔要写的模型结论：跑了才有；跑了而一根没成 / 半边报错 = `all_roots_ok: false`。
+    fn progress(&self) -> aios_increment::model_completion::ModelProgress {
+        use aios_increment::model_completion::{ModelScope, ModelWork};
+        if self.no_models {
+            return Default::default();
+        }
+        ModelWork {
+            executed: self.skipped.is_none(),
+            planned: self.planned,
+            deferred: self.deferred,
+            generated: self
+                .units
+                .iter()
+                .filter(|unit| unit.status == UnitGenStatus::Generated)
+                .count(),
+            failed: self.failure.is_some()
+                || self
+                    .units
+                    .iter()
+                    .any(|unit| unit.status != UnitGenStatus::Generated),
+            pending: None,
+        }
+        .evaluate(ModelScope::WholeLibrary, true, true)
+    }
+
     fn outcome(&self) -> Option<TaskModelOutcome> {
         if self.skipped.is_some() || self.no_models {
             return None;
@@ -134,8 +161,10 @@ impl ModelHalfReport {
             .iter()
             .filter(|unit| unit.status == UnitGenStatus::Failed)
             .count();
-        let all_roots_ok = self.failure.is_none() && dead_roots == 0;
+        let all_roots_ok = self.progress().complete();
         Some(TaskModelOutcome {
+            whole_library: true,
+            catalogue_observations: Default::default(),
             all_roots_ok,
             dead_roots,
             catalogue_sessions: all_roots_ok.then(|| self.catalogue_sessions.clone()),
@@ -150,6 +179,12 @@ impl ModelHalfReport {
     /// 进任务回执 `warnings` 的句子：模型工作留到以后、半边自己的错。
     fn warnings(&self, dbnum: u32) -> Vec<String> {
         let mut warnings = Vec::new();
+        if self.deferred > 0 {
+            warnings.push(format!(
+                "dbnum={dbnum} 初始化因模型类型限制暂扣 {} 个根，模型水位未推进",
+                self.deferred
+            ));
+        }
         if let Some(reason) = &self.skipped {
             warnings.push(format!("dbnum={dbnum} 初始化未生成模型：{reason}"));
         }
@@ -225,6 +260,7 @@ pub(crate) async fn initialize(
     // 从这里起有写者在跑：之后的任何失败都要先排空、再清库。库连接断了 lane 不排空、自己提前收工（ADR-104）。
     crate::runtime_exec::task_context::set_active_task_stage("ingest_and_generate");
     let link = LinkHandle::process();
+    let publication = std::sync::Arc::new(crate::spatial::state::ModelPublication::begin().await);
     let attributes = Lane::spawn_on(
         db.clone(),
         "element batch",
@@ -267,7 +303,7 @@ pub(crate) async fn initialize(
             dbnum,
             request.db_type,
             &frozen,
-            model_lane.sender(),
+            model_lane.sender().with_lifetime(publication.clone()),
         ),
     );
     // 数据半边一错就掐掉模型半边（`try_join` 丢掉另一个 future → 生产端下一次 hand-off 自己停）；
@@ -278,6 +314,7 @@ pub(crate) async fn initialize(
     let (attribute_writer, model_writer) =
         futures::future::join(attributes.drain(), model_lane.drain()).await;
     drop(progress);
+    crate::memory_accounting::stage(dbnum, "writers_drained");
     // 解析任务是 spawn 出去的，攒下的属性解析失败在这里落库；排在裁决之前——解析失败恰恰是最需要留痕的那一次。
     if let Err(error) = crate::store_ops::parse_error::flush_on(db).await {
         log::warn!("{error:#}");
@@ -292,7 +329,7 @@ pub(crate) async fn initialize(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    let (data, model) = match halves {
+    let (data, mut model) = match halves {
         Ok((data, model)) => (data, model),
         Err(error) => {
             // lane 停收时半边那头只看得到 send 失败，断开的来龙去脉在 lane 的账里，一并带上。
@@ -350,17 +387,24 @@ pub(crate) async fn initialize(
 
     // ── 空间树：盒子在内存里攒着，两 lane 都排空成功了才进树（ADR-077 D5 (b)）──────────────
     if !model.tree_boxes.is_empty() || !model.refreshed.is_empty() {
-        let synced = crate::fast_model::aabb_tree::converge_tree_after_persist(
+        let synced = crate::spatial::aabb_tree::converge_tree_after_persist(
             &model.refreshed,
-            model.tree_boxes.clone(),
+            std::mem::take(&mut model.tree_boxes),
             &[],
         )
         .await;
         log::info!("dbnum={dbnum} 初始化后空间树收敛：{synced} 条进树");
     }
 
+    // 模型生产者可能在已发送部分事务后退出，不能把缺少盒清单的结果当成已同步。
+    if model.failure.is_none() || model_writer.transactions == 0 {
+        publication.converged();
+    }
+    drop(publication);
+
     // ── 收尾一笔（ADR-077 D7）：applied + 写入标记 finished + model ──────────────────────
     crate::runtime_exec::task_context::set_active_task_stage("task_end");
+    crate::memory_accounting::stage(dbnum, "spatial_synced");
     let model_outcome = model.outcome();
     let end = TaskEnd {
         dbnum,
@@ -408,10 +452,15 @@ pub(crate) async fn initialize(
     crate::bench_probe::dump(&format!("initialize dbnum={dbnum}"));
 
     if request.db_type.eq_ignore_ascii_case("DESI") {
-        crate::fast_model::room_sync::room_recompute::trigger_immediate_debt_sweep();
+        crate::room::recompute::trigger_immediate_debt_sweep();
     }
 
+    let mut model_progress = model.progress();
+    if model_progress.model_scope.is_some() {
+        model_progress.model_watermark_advanced = Some(receipt.model_watermark_advanced);
+    }
     Ok(InitializationOutcome {
+        model_progress,
         elements: pe_count,
         confirmed_empty,
         units: model.units,
@@ -557,7 +606,7 @@ async fn data_half(
     frozen: &FrozenSource,
     file_path: &Path,
     extract_parent: Option<&Path>,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
     watch_policy: &aios_increment::WatchPolicy,
 ) -> anyhow::Result<DataHalfReport> {
     let mut leaf = baseline_ingest::stream_frozen_into(
@@ -645,10 +694,10 @@ fn first_wins(
 async fn send_tree_index(
     dbnum: u32,
     elements: &[crate::store_ops::tree_idx::Element],
-    sender: &flume::Sender<WriteJob>,
+    sender: &LaneSender,
 ) -> anyhow::Result<Option<crate::store_ops::tree_idx::IngestIndex>> {
     let render_started = Instant::now();
-    let (statements, index) = match crate::store_ops::tree_idx::render_ingest(dbnum, elements) {
+    let (statements, index) = match crate::store_ops::tree_idx::ingest_statements(dbnum, elements) {
         Ok(rendered) => rendered,
         Err(reason) => {
             println!("[tree_idx] dbnum={dbnum} 入库时不写索引：{reason}；收尾之后由后台对账处理");
@@ -685,7 +734,7 @@ async fn model_half(
     dbnum: u32,
     db_type: &str,
     frozen: &FrozenSource,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
 ) -> ModelHalfReport {
     if mode == ModelHalf::Skip {
         return ModelHalfReport::skipped("调用方只要属性面（模型留给启动核对）".to_owned());
@@ -702,8 +751,9 @@ async fn model_half(
     if let Err(error) = increment.require_model_generation() {
         return ModelHalfReport::failed(format!("模型生成门未开: {error}"));
     }
-    let _release = ReleaseGenerationInput(dbnum);
-    match model_half_inner(dbnum, frozen, sender).await {
+    let result = model_half_inner(dbnum, frozen, sender).await;
+    crate::memory_accounting::stage(dbnum, "model_finished");
+    match result {
         Ok(report) => report,
         Err(error) => ModelHalfReport::failed(format!("{error:#}")),
     }
@@ -712,12 +762,17 @@ async fn model_half(
 /// 模型半边的生成输入（`initialization_roots` / `produce_slices` 用的 `DbSet` + 池级元素缓存 + 整库属主表）
 /// 留在进程级 `GENERATION_INPUT_CACHE` 里，键是本次冻结源的摘要——之后没有人再按这个键来取，
 /// 却要占到进程退出（7997 上元素缓存一项约 720 MB）。挂在 drop 上放：模型半边跑完时切片手里的 `Arc`
-struct ReleaseGenerationInput(u32);
+struct ReleaseGenerationInput(crate::model::source_inputs::GenerationInputKey);
 
 impl Drop for ReleaseGenerationInput {
     fn drop(&mut self) {
-        let dbnum = self.0;
-        let forgotten = crate::fast_model::source_inputs::forget_generation_input(dbnum);
+        let dbnum = self.0.0;
+        // 这里只清理可重算的布尔结果。其它任务正在使用的几何体仍由各自的 Arc 持有。
+        crate::memory_accounting::stage(dbnum, "before_csg_release");
+        e3d_model::csg::forget_memo();
+        crate::memory_accounting::stage(dbnum, "before_input_release");
+        let forgotten = crate::model::source_inputs::forget_frozen_input(&self.0);
+        crate::memory_accounting::stage(dbnum, "input_released");
         log::info!("dbnum={dbnum} 初始化模型半边结束，释放生成输入缓存 {forgotten} 条");
     }
 }
@@ -725,23 +780,27 @@ impl Drop for ReleaseGenerationInput {
 async fn model_half_inner(
     dbnum: u32,
     frozen: &FrozenSource,
-    sender: flume::Sender<WriteJob>,
+    sender: LaneSender,
 ) -> anyhow::Result<ModelHalfReport> {
-    use crate::fast_model::e3d_model_service::E3dModelService;
+    use crate::model::service::E3dModelService;
 
     let service = E3dModelService::from_frozen_source(frozen).await?;
     // 根从文件枚举（ADR-077 D6）：模型面开工不等属性面。
+    let _release = ReleaseGenerationInput(service.frozen_input_key(dbnum)?);
     let roots = service.initialization_roots(dbnum)?;
+    crate::memory_accounting::stage(dbnum, "roots_ready");
     // 模型增量类型限定是消费门：名单外的根照常存在、只是本进程不生成它（不算失败、不留回执）。
     let (admitted, withheld): (Vec<GenerationRoot>, Vec<GenerationRoot>) = roots
         .into_iter()
         .partition(|root| crate::model_domain::model_type_scope::admits(&root.noun));
-    if !withheld.is_empty() {
+    let deferred = withheld.len();
+    if deferred > 0 {
         println!(
             "dbnum={dbnum} 初始化：{} 个根按 model_incremental_types 暂扣不生成",
-            withheld.len()
+            deferred
         );
     }
+    drop(withheld);
     let nouns = admitted
         .iter()
         .map(|root| {
@@ -751,7 +810,12 @@ async fn model_half_inner(
             )
         })
         .collect::<HashMap<RefNo, String>>();
-    let mut report = ModelHalfReport::default();
+    let new_report = || ModelHalfReport {
+        planned: nouns.len(),
+        deferred,
+        ..Default::default()
+    };
+    let mut report = new_report();
     if admitted.is_empty() {
         println!("dbnum={dbnum} 初始化：没有交付单元根可生成");
         return Ok(report);
@@ -760,9 +824,9 @@ async fn model_half_inner(
     let progress = ingest_progress::current().unwrap_or_default();
     progress.set_model_total(nouns.len() as u64);
     // 冻计算器之前先把常驻房间模型对齐到此刻的文件版本（ADR-073 D12）：初始化的库多半就是刚出现 /
-    crate::fast_model::room_edge_recompute::refresh_room_reference_before_task(dbnum).await;
+    crate::room::edge_recompute::refresh_room_reference_before_task(dbnum).await;
     // 房间计算器任务开工冻一次（ADR-073 D1）；冻不出来 = 本批一根都不落（房间失败 = 该根失败）。
-    let rooms = match crate::fast_model::room_edge_recompute::frozen_room_calculator() {
+    let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(rooms) => rooms,
         Err(error) => {
             let reason = format!("room calculator unavailable for this task: {error:#}");
@@ -775,7 +839,7 @@ async fn model_half_inner(
         }
     };
     let root_strings = admitted
-        .iter()
+        .into_iter()
         .map(|root| root.root.to_pdms_str())
         .collect::<Vec<_>>();
     println!(
@@ -784,8 +848,8 @@ async fn model_half_inner(
     );
     let failure_policy =
         crate::store_ops::geom_error::GeometryFailurePolicy::BestEffortFallback;
-    let cap = crate::fast_model::model_initial_persist::default_transaction_cap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let cap = crate::model::initial_persist::default_transaction_cap();
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     let produce = async {
         let outcome = service
             .produce_slices(
@@ -794,14 +858,17 @@ async fn model_half_inner(
                 failure_policy,
                 &tx,
                 None,
-                crate::fast_model::e3d_model_service::RunAheadFor::DirectWrite,
+                crate::model::service::RunAheadFor::DirectWrite,
             )
             .await;
         drop(tx);
         outcome
     };
     let consume = async {
-        let mut report = ModelHalfReport::default();
+        // 发送失败时立即释放接收端，避免生产者继续等待下一片的空位。
+        let mut rx = rx;
+        let mut report = new_report();
+        let mut room_history = crate::model::initial_persist::InitialRoomEdges::default();
         loop {
             // 等生成交出下一片的时间：这一格大，说明慢在生成；小而下面几格大，说明慢在渲染或写库。
             let waiting = crate::bench_probe::span("init.model.recv_wait");
@@ -834,11 +901,12 @@ async fn model_half_inner(
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");
-            let rendered = crate::fast_model::model_initial_persist::render_slice(
+            let rendered = crate::model::initial_persist::render_slice_with_history(
                 dbnum,
                 &commits,
                 rooms.as_ref(),
                 cap,
+                &mut room_history,
             );
             drop(render_probe);
             for transaction in rendered.transactions {
@@ -857,9 +925,7 @@ async fn model_half_inner(
                 sender
                     .send_async(WriteJob::new(transaction.sql, label).with_units(roots))
                     .await
-                    .map_err(|_| {
-                        anyhow::anyhow!("model lane closed before the slice was queued")
-                    })?;
+                    .context("模型分片写入队列失败")?;
             }
             for (root, reason) in projection.failures.into_iter().chain(rendered.dead_letters) {
                 log::error!("dbnum={dbnum} 初始化根 {root} 失败：{reason}");
@@ -881,6 +947,8 @@ async fn model_half_inner(
     let (produced, consumed) = futures::future::join(produce, consume).await;
     let mut report = consumed?;
     produced?;
+    // 票据放行时新网格的单文件已经刷盘发布；收尾的 drain 只兜住没经票据的写。
+    tokio::task::spawn_blocking(crate::model::mesh_store::drain_mesh_writes).await??;
     // 这一库的每个根都是这台计算器算的房间（ADR-073 D14）：整库都成时收尾那一笔把代号盖进
     // `model_room_generation`，冷重启后 `e3d.room.lookup` 靠它替没有 ACK 的根说话。
     report.room_generation = rooms
@@ -1132,7 +1200,7 @@ mod tests {
         for forbidden in [
             "ModelMemoryStore",
             "ModelWriteBehind",
-            "model_write_behind::",
+            "write_behind::",
             "load_baseline_nodes",
             "baseline_model_plan",
             "enqueue_model_watermark_write_behind",
@@ -1216,19 +1284,9 @@ mod tests {
     /// 初始化用冻结源摘要当键，之后没人再取；不放就要占到进程退出，多库长驻按 dbnum 累加。
     #[test]
     fn the_model_half_forgets_its_generation_input_however_it_ends() {
-        let body = production()
-            .split_once("async fn model_half(")
-            .expect("model_half")
-            .1
-            .split_once("struct ReleaseGenerationInput(")
-            .expect("the release guard follows model_half").0;
-        let armed = body
-            .find("let _release = ReleaseGenerationInput(dbnum);")
-            .expect("model_half 在跑内层之前挂上放缓存的守卫");
-        let inner = body
-            .find("model_half_inner(dbnum, frozen, sender)")
-            .expect("runs the inner half");
-        assert!(armed < inner, "守卫要在内层开跑之前挂上，内层一被丢下就放");
+        let body = production().split_once("async fn model_half_inner(").unwrap().1;
+        let armed = body.find("let _release = ReleaseGenerationInput(service.frozen_input_key(dbnum)?);").unwrap();
+        assert!(armed < body.find("service.initialization_roots(dbnum)?").unwrap());
         let release = production()
             .split_once("impl Drop for ReleaseGenerationInput")
             .expect("the guard releases on drop")
@@ -1236,7 +1294,7 @@ mod tests {
             .split_once("\n}")
             .expect("impl ends").0;
         assert!(
-            release.contains("forget_generation_input(dbnum)"),
+            release.contains("forget_frozen_input(&self.0)"),
             "守卫 drop 时放掉本 dbnum 的生成输入缓存"
         );
         assert!(
@@ -1522,5 +1580,23 @@ mod tests {
         );
         registry.set_data_progress("db-3", 40, None);
         assert_eq!(stop_point(registry, "db-3").as_deref(), Some("停下时数据 40 条"));
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    #[test]
+    fn held_initialization_is_distinct_from_an_empty_library() {
+        let held = ModelHalfReport {
+            deferred: 2,
+            ..Default::default()
+        };
+        let conclusion = held.outcome().unwrap();
+        assert!(!conclusion.all_roots_ok);
+        assert_eq!(conclusion.dead_roots, 0);
+        assert!(conclusion.catalogue_sessions.is_none());
+        assert_eq!(conclusion.room_generation, RoomGenerationStamp::Untouched);
+        assert!(ModelHalfReport::default().outcome().unwrap().all_roots_ok);
     }
 }

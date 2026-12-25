@@ -5,78 +5,36 @@
 //! `fixtures/field-24383_99996.json` 逐成员交叉核对（位置 ≤ 1 mm、方向 ≤ 0.1°）。
 //! 样本库与模板目录不随仓库走，缺哪个都整体跳过（与 `direct_index_contract.rs` 同款）。
 
+#[path = "common/mbd_db.rs"]
+mod mbd_db;
+
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
 use aios_database::mbd::{
     BranchQueryError, EmptyVerdict, branch_query, branch_query_for_layout,
     branch_query_with_diameters, empty_view_verdict, layout_object_refno, layout_pipe,
 };
-use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
+use e3d_io::db_element::DbSet;
 use e3d_io::refno::RefNo;
-use e3d_model::db_discovery::DirectoryDbResolver;
 use glam::DVec3;
 use plant_mbd::{BranchMember, MbdPrimitive, MemberKind, SplitMember, member_kind_from_noun};
 
-const AMS000: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000";
-const AMS7999: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7999_0001";
-const AMS7997: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7997_0001";
-const TEMPLATE_DIR_DEFAULT: &str = r"E:\reverse\e3d\shadow_e3d31_aps_all";
 /// rs-mbd 2026-08-20 勘察选定的首选候选：31 个成序成员（BEND/ELBO/FTUB/ATTA 混排）。
 const BRAN: RefNo = RefNo::new(24383, 99996);
-/// 源模型里真实的断点（`100018 → 100019`，85° 拐角、缺管件、还差 50 mm），
-const KNOWN_BREAK: (&str, &str) = ("24383_100018", "24383_100019");
+/// fixtures/field/24383_99996.json 的实测断口。旧版字段样例未给 ATTA 的端口方向。
+const KNOWN_BREAKS: [(&str, &str, f64); 4] = [
+    ("24383_100018", "24383_100019", 50.0),
+    ("24383_100022", "24383_100023", 709.8),
+    ("24383_100024", "24383_100025", 626.5),
+    ("24383_100026", "24383_100027", 287.2),
+];
 /// ams7997 的风管支管 `/-VES-E-2-L-3807`：E3D 给它画了 300 / 280 两段 1460×1520 的矩形隐式直段，
 /// 引擎从 e3d-model `f93fd66` 起也建这两段（`ledger-seg15-frameall.md` §13）。
 const HVAC_BRAN: RefNo = RefNo::new(24381, 30278);
 /// 同一座库里的管道支管 `/Copy-of-1RCS0204-1R80005`，学科门不该误伤它。
 const PIPE_BRAN: RefNo = RefNo::new(24381, 147888);
-
-fn fixtures() -> Option<(PathBuf, PathBuf)> {
-    let db = PathBuf::from(AMS7999);
-    let templates = std::env::var_os(TEMPLATE_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(TEMPLATE_DIR_DEFAULT));
-    if !db.is_file() || !Path::new(AMS000).is_dir() || !templates.join("attlib.dat").is_file() {
-        eprintln!("SKIP: fixtures not present ({db:?}, {templates:?})");
-        return None;
-    }
-    Some((db, templates))
-}
-
-/// 与 e3d-model `gen_ams` 同一姿势：目录扫描 resolver 惰性解析目录库，DESI 主库显式钉入。
-fn open_set(db: &Path, templates: &Path) -> Arc<DbSet> {
-    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates).expect("scan AvevaMarineSample ams000");
-    let set =
-        DbSet::with_attlib_file_and_resolver(templates.join("attlib.dat"), Box::new(resolver))
-            .expect("DbSet opens").with_element_cache();
-    set.add_db(DbFilePin {
-        file: db.to_path_buf(),
-        template: template_file_for(templates, "DESI").expect("DESI template"),
-        db_type: Some("DESI".to_string()),
-        sesno: None,
-    })
-    .expect("pin ams7999");
-    Arc::new(set)
-}
-
-/// 同一姿势，钉的是 ams7997（风管与管道混在一起那座）。
-fn open_ams7997(templates: &Path) -> Arc<DbSet> {
-    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates).expect("scan AvevaMarineSample ams000");
-    let set =
-        DbSet::with_attlib_file_and_resolver(templates.join("attlib.dat"), Box::new(resolver))
-            .expect("DbSet opens").with_element_cache();
-    set.add_db(DbFilePin {
-        file: PathBuf::from(AMS7997),
-        template: template_file_for(templates, "DESI").expect("DESI template"),
-        db_type: Some("DESI".to_string()),
-        sesno: None,
-    })
-    .expect("pin ams7997");
-    Arc::new(set)
-}
 
 fn v(a: [f64; 3]) -> DVec3 { DVec3::from_array(a) }
 
@@ -90,10 +48,9 @@ fn angle_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 #[test]
 fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let query = branch_query(&set, BRAN).expect("BRAN 24383/99996 yields a member node view");
     assert_eq!(query.branch_refno, "24383_99996");
 
@@ -153,12 +110,19 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
         }
     }
     eprintln!("outward-invariant violations: {violations:?}");
-    for (prev, next, _) in &violations {
-        assert_eq!(
-            (prev.as_str(), next.as_str()),
-            KNOWN_BREAK,
-            "unexpected outward-convention violation between {prev} and {next}"
-        );
+    assert_eq!(violations.len(), KNOWN_BREAKS.len(), "{violations:?}");
+    for ((prev, next, _), (from, to, gap)) in violations.iter().zip(KNOWN_BREAKS) {
+        assert_eq!((prev.as_str(), next.as_str()), (from, to));
+        let id = format!("{from}~{to}");
+        let left = stations.iter().find(|m| m.refno == from).unwrap();
+        let right = stations.iter().find(|m| m.refno == to).unwrap();
+        let distance = v(left.end).distance(v(right.start));
+        assert!((distance - gap).abs() < 0.1, "{id} 断口长 {distance} mm");
+        assert!(query.issues.iter().any(|issue| {
+            issue.rule_id.as_deref() == Some("adapter.implied_tube_not_drawn")
+                && issue.object_refno.as_deref() == Some(id.as_str())
+        }), "断口 {id} 缺少不成管诊断");
+        assert!(!query.members.iter().any(|m| m.refno == id), "断口 {id} 不得成管");
     }
 
     let bends: Vec<&BranchMember> = stations
@@ -193,11 +157,11 @@ fn member_node_view_of_a_real_branch_is_ordered_outward_facing_and_bendy() {
 /// 同一条 BRAN 的两条数据路径：rs-mbd 时期从 SurrealDB（8009 实例）导出的成员视图 vs 本仓
 #[test]
 fn direct_read_agrees_with_the_surreal_era_field_fixture() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
     let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("vendor/shared/plant-mbd/fixtures/field-24383_99996.json");
+        .join("../vendor/plant-mbd/fixtures/field-24383_99996.json");
     let Ok(text) = std::fs::read_to_string(&fixture_path) else {
         eprintln!("SKIP: plant-mbd field fixture not present at {fixture_path:?}");
         return;
@@ -217,7 +181,6 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
         .filter(|member| !matches!(member.kind, MemberKind::Head | MemberKind::Tail))
         .map(|member| (member.refno.as_str(), member))
         .collect();
-    let set = open_set(&db, &templates);
     let query = branch_query(&set, BRAN).expect("member node view");
     let direct: BTreeMap<&str, &BranchMember> = query
         .members
@@ -285,10 +248,9 @@ fn direct_read_agrees_with_the_surreal_era_field_fixture() {
 
 #[test]
 fn real_branch_lays_out_into_multiple_isolines() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let data = layout_pipe(&set, BRAN, "24383_99996").expect("layout");
     assert_eq!(data.branch_refno, "24383_99996");
     assert_eq!(data.input_refno, "24383_99996");
@@ -345,10 +307,9 @@ fn real_branch_lays_out_into_multiple_isolines() {
 
 #[test]
 fn real_branch_members_carry_ppoints_and_catalogue_od() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let enriched = branch_query_with_diameters(&set, BRAN).expect("branch query");
     let query = &enriched.result;
     assert_eq!(enriched.source_version.dbnum, BRAN.dbno());
@@ -426,10 +387,9 @@ fn real_branch_members_carry_ppoints_and_catalogue_od() {
 /// Phase 5 ④ 宿主补的数据：BRAN 名、ATTA 的 STEXT、构件 NAME 原文；端到端出位号标签（plant-mbd ADR-0009）。
 #[test]
 fn real_branch_carries_tag_texts_and_lays_out_labels() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let query = branch_query(&set, BRAN).expect("branch query");
     assert_eq!(query.name.as_deref(), Some("/LV-GR-1RX215-B"), "BRAN NAME 原文（带 /）");
     assert!(query.label_bore_text.is_none(), "样本库没有 :ZD_GDWJ");
@@ -505,8 +465,7 @@ const EMPTY_BRAN: RefNo = RefNo::new(24383, 101220);
 
 /// 钉着 ams7999 的库；[`EMPTY_BRAN`] 不在了、或有了成员，就跳过（`None`）。
 fn empty_branch_set() -> Option<Arc<DbSet>> {
-    let (db, templates) = fixtures()?;
-    let set = open_set(&db, &templates);
+    let set = mbd_db::open(&["ams7999_0001"])?;
     let element = set.element(EMPTY_BRAN);
     let members = match element.exists() {
         Ok(true) => element.members().map(|members| members.count()).ok(),
@@ -581,14 +540,7 @@ fn the_object_entry_answers_an_empty_package_for_an_empty_branch() {
 /// 就够。e3d-model `f93fd66` 让属主 HVAC 的 BRAN 也派生隐式直段之后那道门开了，而 MBD 量的是
 #[test]
 fn a_duct_branch_is_refused_although_it_now_derives_implied_straights() {
-    let Some((_db, templates)) = fixtures() else {
-        return;
-    };
-    if !Path::new(AMS7997).is_file() {
-        eprintln!("SKIP: {AMS7997} not present");
-        return;
-    }
-    let set = open_ams7997(&templates);
+    let Some(set) = mbd_db::open(&["ams7997_0001"]) else { return };
     let error = branch_query(&set, HVAC_BRAN).expect_err("HVAC-owned BRAN must be refused");
     assert!(
         matches!(&error, BranchQueryError::NotPipeRoute { noun, .. } if noun.trim() == "BRAN"),
@@ -609,10 +561,9 @@ fn weld_detail_text_comes_from_the_catalogue_detail_not_from_a_design_attribute(
     const ADJUST_BRAN: RefNo = RefNo::new(24383, 76302);
     const ADJUST_WELD: &str = "24383_76303";
     const SHOP_WELD: &str = "24383_76307";
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
 
     // 前提：这条属性在 WELD 的模板里就是没有。哪天 e3d-io 的模板里有了它，这个测试该重看。
     let direct = set.element(RefNo::new(24383, 76303)).get_string("DTXR");
@@ -719,10 +670,9 @@ fn zone_pos(set: &Arc<DbSet>, bran: RefNo) -> [f64; 3] {
 #[test]
 fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
     const SHIFTED_BRAN: RefNo = RefNo::new(24383, 76302);
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let offset = zone_pos(&set, SHIFTED_BRAN);
     assert_eq!(offset, [-300.0, -300.0, 0.0], "the premise: this BRAN's ZONE is displaced");
     let bran = set.element(SHIFTED_BRAN);
@@ -752,11 +702,7 @@ fn head_and_tail_are_given_in_world_coordinates_not_in_the_owner_frame() {
         "the first WELD sits on the head: {:?} vs {head:?}",
         first.pos
     );
-    if !Path::new(AMS7997).is_file() {
-        eprintln!("SKIP the rotated ZONE: {AMS7997} not present");
-        return;
-    }
-    let set = open_ams7997(&templates);
+    let Some(set) = mbd_db::open(&["ams7997_0001"]) else { return };
     let query = branch_query(&set, PIPE_BRAN).expect("member node view");
     let head = v(query.head_pos.expect("head_pos"));
     let head_dir = v(query.head_dir.expect("head_dir"));

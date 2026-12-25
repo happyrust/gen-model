@@ -15,6 +15,7 @@
 pub mod annotation_state;
 pub mod attachments;
 pub mod auth;
+mod clearance_favorites;
 pub mod comments;
 /// 跨子模块共用件；条目一律 `pub(super)`，本域之外不可见（`platform` 等后代模块可见）。
 mod common;
@@ -43,6 +44,7 @@ pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
         .merge(tasks::routes())
         .merge(records::routes())
         .merge(comments::routes())
+        .merge(clearance_favorites::routes())
         .merge(annotation_state::routes())
         .merge(attachments::routes())
         .merge(sync::routes())

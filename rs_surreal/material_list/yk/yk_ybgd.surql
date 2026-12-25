@@ -1,6 +1,7 @@
 // 仪控 仪表管道
 remove function fn::yk_ybgd;
 define function fn::yk_ybgd($refnos: array<record>) {
+    fn::require_room_reference();
     return select 
         fn::pe_to_refno(id) as id,
         name ,

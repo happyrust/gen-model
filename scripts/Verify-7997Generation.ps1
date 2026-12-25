@@ -50,7 +50,7 @@ $report.sweep = [ordered]@{
 # ---- B. 库内按 noun 覆盖 ----
 $aliveRows = (Sql "SELECT noun, count() AS cnt FROM pe WHERE dbnum = 7997 AND deleted != true GROUP BY noun;")[0].result
 $writtenRows = (Sql "SELECT in.noun AS noun, count() AS cnt FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') GROUP BY noun;")[0].result
-$renderRows  = (Sql "SELECT in.noun AS noun, count() AS cnt FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') AND aabb.d != none GROUP BY noun;")[0].result
+$renderRows  = (Sql "SELECT in.noun AS noun, count() AS cnt FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') AND aabb_d != none GROUP BY noun;")[0].result
 
 $alive = @{}; foreach ($r in $aliveRows) { $alive[$r.noun] = $r.cnt }
 $written = @{}; foreach ($r in $writtenRows) { $written[$r.noun] = $r.cnt }
@@ -77,7 +77,7 @@ $report.nondict_written = @($cover | Where-Object { (-not $_.dict_geom) -and $_.
 # ---- D. 完整性 ----
 $report.integrity = [ordered]@{
     inst_relate_24381 = (Sql "SELECT count() AS c FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') GROUP ALL;")[0].result[0].c
-    inst_relate_24381_aabb = (Sql "SELECT count() AS c FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') AND aabb.d != none GROUP ALL;")[0].result[0].c
+    inst_relate_24381_aabb = (Sql "SELECT count() AS c FROM inst_relate WHERE string::starts_with(record::id(id),'24381_') AND aabb_d != none GROUP ALL;")[0].result[0].c
     inst_relate_total = (Sql "SELECT count() AS c FROM inst_relate GROUP ALL;")[0].result[0].c
     inst_geo_total    = (Sql "SELECT count() AS c FROM inst_geo GROUP ALL;")[0].result[0].c
     inst_geo_unmeshed = (Sql "SELECT count() AS c FROM inst_geo WHERE meshed != true GROUP ALL;")[0].result[0].c

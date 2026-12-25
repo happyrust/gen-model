@@ -7,7 +7,7 @@
 # 几条写死的纪律（和 stack.ps1 一样，改之前先想清楚）：
 #   * 停进程只按进程号，而且先核对「进程号 + 启动时间 + 程序路径」；从不按进程名停。
 #   * 状态文件里没有记的进程当别人的，不动。占着受保护端口的进程一律不动。
-#   * 停的时候先请进程自己退：数据库发 SIGINT，nginx 用它自己的 -s quit；等不到才直接结束。
+#   * 数据库发 SIGINT，nginx 主进程发 SIGQUIT，其他服务发 SIGTERM。只有显式 -Force 才允许 SIGKILL。
 #     后端没有自己退出的入口，所以它正在忙、或者问不到它忙不忙的时候，down 什么都不停，要 -Force 才停。
 #   * 数据库账号口令只在真正起数据库的那一小段里从后端配置读出来、经环境变量递下去；不打印、不上命令行、不进状态文件和日志。
 #   * 每个服务的环境变量由这里明确给出，不继承调用方的环境。
@@ -17,7 +17,12 @@
 # 库版本的细查、房间。依赖：bash 4+、coreutils、curl、awk、ss（iproute2）、setsid 和 flock（util-linux）、jq（包里 bin/jq）。
 
 set -u
-STACK_VERSION='0.5.9'
+# Keep service credentials out of helper environments, process arguments and status output.
+site_signing_key="${PLANT_SITE_TICKET_SECRET-}"
+site_forward_key="${PLANT_FORWARD_PROXY_SECRET-}"
+unset PLANT_SITE_TICKET_SECRET PLANT_FORWARD_PROXY_SECRET
+export -n site_signing_key site_forward_key
+STACK_VERSION='0.6.1'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 
@@ -88,9 +93,9 @@ parse_toml() {
 declare -A KNOWN=(
     [stack]='name root private_temp'
     [project]='e3d_root name dir code mdb e3d_version'
-    [database]='enabled exe host port user password data_dir'
+    [database]='enabled exe host port user password data_dir memory_limit_mb'
     [backend]='exe port work_dir config_template resource_dir schema_root plant_ui_web_root rvm_check_dir watch_dbnums'
-    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
+    [rs_server]='enabled exe port template_dir work_dir wait_storage_version public_url plant_ui_config plant_ui_web_root cors_origins plat_url plat_ukey puhua_database_ip puhua_database_port puhua_database_user puhua_database_password mysql_ip mysql_port mysql_user mysql_password'
     [frontend]='enabled kind root node port exe conf_template'
     [listen]='loopback_only'
     [init]='dbnums auto_new on_node_generate'
@@ -111,6 +116,7 @@ resolve_path() {
 }
 
 load_config() {
+    CFG=(); CFG_TYPE=(); CFG_LINE=()
     CONFIG_PATH=$(realpath -m -- "$1")
     [[ -f "$CONFIG_PATH" ]] || die 2 "找不到配置文件：$CONFIG_PATH"
     local kind lineno a b c d
@@ -128,7 +134,7 @@ load_config() {
 
     local config_dir; config_dir=$(dirname "$CONFIG_PATH")
     local key
-    for key in project.e3d_root project.name project.code project.e3d_version backend.exe backend.port backend.config_template backend.resource_dir backend.schema_root database.port; do
+    for key in project.e3d_root project.code project.e3d_version backend.exe backend.port backend.config_template backend.resource_dir backend.schema_root database.port; do
         cfg_has "$key" || die 2 "配置里缺 [${key%%.*}] ${key#*.}"
     done
     for key in project.code database.port backend.port rs_server.port frontend.port; do
@@ -141,8 +147,12 @@ load_config() {
     RUN_DIR="$ROOT/run"; LOGS_DIR="$ROOT/logs"; TMP_DIR="$ROOT/tmp"; STATE_FILE="$RUN_DIR/state.json"
 
     E3D_ROOT=$(resolve_path "$(cfg project.e3d_root)" "$ROOT")
-    PROJECT_NAME=$(cfg project.name)
-    PROJECT_FOLDER=$(cfg project.dir "$PROJECT_NAME")
+    PROJECT_NAME=$(cfg project.name | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    PROJECT_DIR=$(cfg project.dir | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+    case "$PROJECT_DIR" in .|..|*/*|*\\*|*:*) die 2 '[project] dir 只能是一段文件夹名字' ;; esac
+    PROJECT_NAME=${PROJECT_NAME:-$PROJECT_DIR}
+    [[ -n "$PROJECT_NAME" ]] || die 2 '配置里缺 [project] name（也没有可回退的 dir）'
+    PROJECT_FOLDER=${PROJECT_DIR:-$PROJECT_NAME}
     PROJECT_CODE=$(cfg project.code)
     PROJECT_MDB=$(cfg project.mdb ALL)
     E3D_VERSION=$(cfg project.e3d_version)
@@ -157,6 +167,8 @@ load_config() {
     DB_EXE=$(resolve_path "$(cfg database.exe)" "$ROOT")
     DB_USER=$(cfg database.user); DB_PASSWORD=$(cfg database.password)
     DB_DATA_DIR=$(resolve_path "$(cfg database.data_dir data/surreal)" "$ROOT")
+    DB_MEM_LIMIT_MB=$(cfg database.memory_limit_mb 2048)
+    [[ "$DB_MEM_LIMIT_MB" =~ ^[0-9]+$ ]] || die 2 "配置$(cfg_at database.memory_limit_mb)[database] memory_limit_mb 要写不小于 0 的整数（MB，0 = 不设上限），现在是「$DB_MEM_LIMIT_MB」"
     DB_PROBE_HOST="$DB_HOST"; case "$DB_HOST" in 0.0.0.0|::|localhost) DB_PROBE_HOST=127.0.0.1 ;; esac
     DB_MANAGED=false
     if [[ "$DB_ENABLED" == true ]]; then case "$DB_HOST" in 127.*|localhost|0.0.0.0|::|::1) DB_MANAGED=true ;; esac; fi
@@ -189,7 +201,7 @@ load_config() {
     [[ -n "$RS_PLANT_UI_RAW" ]] && RS_PLANT_UI=$(resolve_path "$RS_PLANT_UI_RAW" "$ROOT")
     RS_CORS=$(cfg rs_server.cors_origins)
     RS_PLAT_URL=$(cfg rs_server.plat_url); RS_PLAT_UKEY=$(cfg rs_server.plat_ukey)
-    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
+    RS_PUHUA_IP=$(cfg rs_server.puhua_database_ip); RS_PUHUA_PORT=$(cfg rs_server.puhua_database_port); RS_PUHUA_USER=$(cfg rs_server.puhua_database_user); RS_PUHUA_PASS=$(cfg rs_server.puhua_database_password)
     RS_MYSQL_IP=$(cfg rs_server.mysql_ip); RS_MYSQL_PORT=$(cfg rs_server.mysql_port); RS_MYSQL_USER=$(cfg rs_server.mysql_user); RS_MYSQL_PASS=$(cfg rs_server.mysql_password)
     RS_URL="http://127.0.0.1:$RS_PORT"
     if [[ "$RS_ENABLED" == true ]]; then
@@ -282,11 +294,17 @@ under_root() { [[ "$1/" == "$ROOT/"* ]]; }
 HTTP_STATUS=0; HTTP_BODY=''; HTTP_ERROR=''
 http_get() {
     local url="$1" timeout="${2:-8}" body_file; body_file=$(mktemp "${TMPDIR:-/tmp}/stack-http.XXXXXX")
-    HTTP_STATUS=$(curl -s --noproxy '*' -m "$timeout" -o "$body_file" -w '%{http_code}' "$url" 2>/dev/null) || true
+    local result=0
+    HTTP_STATUS=$(curl -q -s --noproxy '*' -m "$timeout" -o "$body_file" -w '%{http_code}' "$url" 2>/dev/null) || result=$?
     HTTP_BODY=$(cat "$body_file" 2>/dev/null); rm -f "$body_file"
     [[ "$HTTP_STATUS" =~ ^[0-9]+$ ]] || HTTP_STATUS=0
     HTTP_ERROR=''
-    if (( HTTP_STATUS == 0 )); then HTTP_ERROR='连不上或超时'; elif (( HTTP_STATUS >= 400 )); then HTTP_ERROR="HTTP $HTTP_STATUS"; fi
+    if (( result != 0 )); then
+        HTTP_STATUS=0; HTTP_BODY=''
+        if (( result == 28 )); then HTTP_ERROR='请求超时'; else HTTP_ERROR="连接失败（curl $result）"; fi
+        return 1
+    fi
+    if (( HTTP_STATUS >= 400 )); then HTTP_ERROR="HTTP $HTTP_STATUS"; fi
     (( HTTP_STATUS >= 200 && HTTP_STATUS < 400 ))
 }
 http_post() {
@@ -365,6 +383,7 @@ RECORD_WHY=''
 record_is_ours() {
     local name="$1" pid ticks exe actual
     pid=$(state_get "$name" pid); ticks=$(state_get "$name" startTicks); exe=$(state_get "$name" exe)
+    if [[ ! "$pid" =~ ^[1-9][0-9]*$ || ! "$ticks" =~ ^[0-9]+$ ]]; then RECORD_WHY='进程记录缺少有效进程号或启动时间'; return 1; fi
     if ! proc_alive "$pid"; then RECORD_WHY="进程 $pid 已经不在了"; return 1; fi
     if ! same_start "$ticks" "$pid"; then RECORD_WHY="进程号 $pid 现在是另一个进程（启动时间对不上），不认它是本套的"; return 1; fi
     actual=$(proc_exe "$pid") || { RECORD_WHY="读不到进程 $pid 的程序路径（用起它的那个账户再运行）"; return 1; }
@@ -381,27 +400,70 @@ toml_top_get() {
             if (v ~ /^"/) { v = substr(v, 2); sub(/".*$/, "", v) } else if (v ~ /^\047/) { v = substr(v, 2); sub(/\047.*$/, "", v) } else { sub(/[ \t]*#.*$/, "", v); gsub(/[ \t]+$/, "", v) }
             print v; exit } }' "$1"
 }
-# 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着），没有就插在第一个 [节] 前面。
+# stack.toml 里布置平台库地址与端口分开写；rs-server 的 DbOption 只认 `puhua_database_ip = host[:port]`，生成时合成。
+# 旧 stack.toml 可能把端口写在地址里（`10.0.0.10:3306`），检测到就不再拼一遍。
+join_puhua_host_port() {
+    local ip="$1" port="$2" tail n
+    ip="$(printf '%s' "$ip" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    port="$(printf '%s' "$port" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+    [[ -z "$ip" ]] && return 0
+    [[ -z "$port" ]] && { printf '%s' "$ip"; return 0; }
+    tail="${ip##*:}"
+    if [[ "$ip" == *:* && "$tail" =~ ^[0-9]+$ ]]; then
+        n=$((10#$tail))
+        (( n >= 1 && n <= 65535 )) && { printf '%s' "$ip"; return 0; }
+    fi
+    printf '%s:%s' "$ip" "$port"
+}
+
+# 在「第一个 [节] 之前」设一个键：有就换值（原来带引号的数字继续带引号，行尾注释留着）；
+# 没有时若给定 after_key 则插在其下一行，否则插在第一个 [节] 前面。
 # kind：string / int / bool / array（array 的值是空格隔开的整数）。
 toml_top_set() {
-    local file="$1" key="$2" kind="$3" value="$4"
-    awk -v key="$key" -v kind="$kind" -v value="$value" '
+    local file="$1" key="$2" kind="$3" value="$4" after_key="${5:-}"
+    awk -v key="$key" -v kind="$kind" -v value="$value" -v after_key="$after_key" '
         function literal(quote_numbers,    v) {
             if (kind == "bool") return value
             if (kind == "int") return quote_numbers ? "\"" value "\"" : value
             if (kind == "array") { v = value; gsub(/ +/, ", ", v); return "[" v "]" }
             v = value; gsub(/\\/, "\\\\", v); gsub(/"/, "\\\"", v); return "\"" v "\""
         }
-        !done && /^[ \t]*\[/ { print key " = " literal(0); done = 1 }
-        !done && match($0, "^[ \t]*" key "[ \t]*=[ \t]*") {
-            head = substr($0, 1, RLENGTH); old = substr($0, RLENGTH + 1); tail = ""
-            quoted = (old ~ /^["\047]/)
-            if (quoted) { q = substr(old, 1, 1); rest = substr(old, 2); at = index(rest, q); if (at > 0) { after = substr(rest, at + 1); if (after ~ /^[ \t]*#/) tail = after } }
-            else if (match(old, /[ \t]*#.*$/)) tail = substr(old, RSTART)
-            print head literal(quoted) tail; done = 1; next
+        {
+            lines[NR] = $0
+            if (first_sec == 0 && $0 ~ /^[ \t]*\[/) first_sec = NR
+            if (first_sec == 0) {
+                if (key_idx == 0 && match($0, "^[ \t]*" key "[ \t]*=[ \t]*")) {
+                    key_idx = NR
+                    head = substr($0, 1, RLENGTH); old = substr($0, RLENGTH + 1); tail = ""
+                    quoted = (old ~ /^["\047]/)
+                    if (quoted) { q = substr(old, 1, 1); rest = substr(old, 2); at = index(rest, q); if (at > 0) { after = substr(rest, at + 1); if (after ~ /^[ \t]*#/) tail = after } }
+                    else if (match(old, /[ \t]*#.*$/)) tail = substr(old, RSTART)
+                    replaced = head literal(quoted) tail
+                }
+                if (after_key != "" && after_idx == 0 && $0 ~ ("^[ \t]*" after_key "[ \t]*=")) {
+                    after_idx = NR
+                }
+            }
         }
-        { print }
-        END { if (!done) print key " = " literal(0) }' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
+        END {
+            inserted = (key_idx > 0)
+            for (i = 1; i <= NR; i++) {
+                if (i == key_idx) {
+                    print replaced
+                    continue
+                }
+                if (!inserted && after_idx == 0 && first_sec > 0 && i == first_sec) {
+                    print key " = " literal(0)
+                    inserted = 1
+                }
+                print lines[i]
+                if (!inserted && after_idx > 0 && i == after_idx) {
+                    print key " = " literal(0)
+                    inserted = 1
+                }
+            }
+            if (!inserted) print key " = " literal(0)
+        }' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
 }
 copy_if_changed() { local from="$1" to="$2"; if [[ ! -f "$to" ]] || ! cmp -s "$from" "$to"; then cp -p -- "$from" "$to"; fi; }
 
@@ -414,31 +476,48 @@ prepare_backend_files() {
         for file in "$BACKEND_RESOURCE"/*.xlsx; do [[ -f "$file" ]] && copy_if_changed "$file" "$BACKEND_WORK/resource/$(basename "$file")"; done
     fi
     if [[ ! -f "$BACKEND_CONFIG" ]]; then
-        local bind="$BIND_HOST:$BACKEND_PORT" changed=13
+        if [[ "$DB_MANAGED" == true && -z "$DB_PASSWORD" && -d "$DB_DATA_DIR" &&
+              -z "$(toml_top_get "$BACKEND_TEMPLATE" v_password)" &&
+              -n "$(find "$DB_DATA_DIR" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
+            die 2 '数据库已存在，请先恢复原始凭据或后端配置。'
+        fi
+        local bind="$BIND_HOST:$BACKEND_PORT" changed=14
         sed 's/\r$//' "$BACKEND_TEMPLATE" >"$BACKEND_CONFIG"
         chmod 600 "$BACKEND_CONFIG"
         toml_top_set "$BACKEND_CONFIG" project_path string "$E3D_ROOT"
-        toml_top_set "$BACKEND_CONFIG" project_name string "$PROJECT_FOLDER"
+        toml_top_set "$BACKEND_CONFIG" project_name string "$PROJECT_NAME"
+        toml_top_set "$BACKEND_CONFIG" project_folder string "$PROJECT_DIR"
         toml_top_set "$BACKEND_CONFIG" project_code int "$PROJECT_CODE"
         toml_top_set "$BACKEND_CONFIG" surreal_ns int "$PROJECT_CODE"
         toml_top_set "$BACKEND_CONFIG" mdb_name string "$PROJECT_MDB"
         toml_top_set "$BACKEND_CONFIG" e3d_version string "$E3D_VERSION"
         toml_top_set "$BACKEND_CONFIG" v_ip string "$DB_HOST"
         toml_top_set "$BACKEND_CONFIG" v_port int "$DB_PORT"
-        toml_top_set "$BACKEND_CONFIG" store_mode string rocksdb
+        toml_top_set "$BACKEND_CONFIG" store_mode string rocksdb model_cache_mode
         toml_top_set "$BACKEND_CONFIG" http_api_addr string "$bind"
         toml_top_set "$BACKEND_CONFIG" server_release_ip string "$bind"
-        toml_top_set "$BACKEND_CONFIG" auto_initialize_new_dbnums bool "$INIT_AUTO_NEW"
-        toml_top_set "$BACKEND_CONFIG" node_generate_data_ingest bool "$INIT_ON_NODE"
+        toml_top_set "$BACKEND_CONFIG" auto_initialize_new_dbnums bool "$INIT_AUTO_NEW" watch_dbnums
+        toml_top_set "$BACKEND_CONFIG" node_generate_data_ingest bool "$INIT_ON_NODE" auto_initialize_new_dbnums
         if cfg_has backend.watch_dbnums; then toml_top_set "$BACKEND_CONFIG" watch_dbnums array "$(cfg backend.watch_dbnums)"; changed=$(( changed + 1 )); fi
         local key
         for key in "${!CFG[@]}"; do
             [[ "$key" == backend.config_set.* ]] || continue
+            [[ "$key" != backend.config_set.project_name && "$key" != backend.config_set.project_folder ]] || continue
             [[ "${key,,}" =~ pass|user|secret|token ]] && die 2 "配置 [backend.config_set] 里不要放账号口令类的键（${key#backend.config_set.}）。入口不经手后端配置里的账号口令"
             toml_top_set "$BACKEND_CONFIG" "${key#backend.config_set.}" "${CFG_TYPE[$key]}" "${CFG[$key]}"; changed=$(( changed + 1 ))
         done
         if [[ -n "$DB_USER" ]]; then toml_top_set "$BACKEND_CONFIG" v_user string "$DB_USER"; changed=$(( changed + 1 )); fi
-        if [[ -n "$DB_PASSWORD" ]]; then toml_top_set "$BACKEND_CONFIG" v_password string "$DB_PASSWORD"; changed=$(( changed + 1 )); fi
+        if [[ -n "$DB_PASSWORD" ]]; then
+            toml_top_set "$BACKEND_CONFIG" v_password string "$DB_PASSWORD"
+            changed=$(( changed + 1 ))
+        elif [[ "$DB_MANAGED" == true && -z "$(toml_top_get "$BACKEND_CONFIG" v_password)" ]]; then
+            local new_secret
+            new_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+            [[ "$new_secret" =~ ^[0-9a-f]{64}$ ]] || die 2 '生成本地数据库凭据失败'
+            toml_top_set "$BACKEND_CONFIG" v_password string "$new_secret"
+            unset new_secret
+            changed=$(( changed + 1 ))
+        fi
         if [[ -n "$BACKEND_RVM_DIR" ]]; then
             # 「核对」的产物目录：模板里有 [rvm_check] 就改它的 work_dir，没有就在末尾加上这一节。
             if grep -qE '^[[:space:]]*\[rvm_check\]' "$BACKEND_CONFIG"; then
@@ -452,7 +531,7 @@ prepare_backend_files() {
             fi
             changed=$(( changed + 1 ))
         fi
-        sed -i "1i # 由 stack.sh 从模板生成（$(date '+%Y-%m-%d %H:%M:%S')）。入口改过 $changed 个键，其余照模板。" "$BACKEND_CONFIG"
+        sed -i "1i # 由 stack.sh 从模板生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成；建议通过部署面板修改，手改后需重启服务。" "$BACKEND_CONFIG"
         chmod 600 "$BACKEND_CONFIG"
         say "  后端配置已从模板生成：$BACKEND_CONFIG（入口改了 $changed 个键，其余照模板）"
     fi
@@ -538,22 +617,35 @@ prepare_rs_server_files() {
     if [[ ! -f "$RS_CONFIG" ]]; then
         awk '
             NR == 1 && /^# 由 stack\./ { next }
+            /^[ \t]*#[ \t]*──.*（仅 aios-database 后端使用）/ { skip_be = 1; next }
+            skip_be && (/^[ \t]*#[ \t]*──/ || /^[ \t]*\[/) { skip_be = 0 }
+            skip_be { next }
             /^[ \t]*\[[ \t]*rvm_check[ \t]*\]/ { skip = 1; next }
             skip && /^[ \t]*\[/ { skip = 0 }
-            !skip { print }
+            !skip {
+                is_blank = ($0 ~ /^[ \t]*$/)
+                if (is_blank && prev_blank) next
+                print
+                prev_blank = is_blank
+            }
         ' "$BACKEND_CONFIG" >"$RS_CONFIG"
         toml_top_set "$RS_CONFIG" server_release_ip string "$bind"
-        toml_top_set "$RS_CONFIG" aios_database_url string "$BACKEND_URL"
+        toml_top_set "$RS_CONFIG" aios_database_url string "$BACKEND_URL" server_release_ip
         toml_top_set "$RS_CONFIG" ip string "$RS_MYSQL_IP"
         toml_top_set "$RS_CONFIG" user string "$RS_MYSQL_USER"
         toml_top_set "$RS_CONFIG" password string "$RS_MYSQL_PASS"
-        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_IP"
+        if [[ -n "$RS_PUHUA_PORT" ]]; then
+            [[ "$RS_PUHUA_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$RS_PUHUA_PORT <= 65535 )) \
+                || die 2 "rs_server.puhua_database_port 必须是 1 到 65535 之间的整数（现在是「$RS_PUHUA_PORT」）"
+        fi
+        RS_PUHUA_CONN=$(join_puhua_host_port "$RS_PUHUA_IP" "$RS_PUHUA_PORT")
+        toml_top_set "$RS_CONFIG" puhua_database_ip string "$RS_PUHUA_CONN"
         toml_top_set "$RS_CONFIG" puhua_database_user string "$RS_PUHUA_USER"
         toml_top_set "$RS_CONFIG" puhua_database_password string "$RS_PUHUA_PASS"
         toml_top_set "$RS_CONFIG" plat_url string "$RS_PLAT_URL"
         [[ -n "$RS_MYSQL_PORT" ]] && toml_top_set "$RS_CONFIG" port string "$RS_MYSQL_PORT"
-        [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY"
-        sed -i "1i # rs-server 的配置。由 stack.sh 以后端的配置为底生成（$(date '+%Y-%m-%d %H:%M:%S')），只生成一次，以后不覆盖。" "$RS_CONFIG"
+        [[ -n "$RS_PLAT_UKEY" ]] && toml_top_set "$RS_CONFIG" plat_ukey string "$RS_PLAT_UKEY" plat_url
+        sed -i "1i # rs-server 配置，由 stack.sh 基于后端配置生成（$(date '+%Y-%m-%d %H:%M:%S')），仅首次生成（已精简仅后端参数）。\n# 修改布置平台 / MySQL / 平台令牌建议走部署面板；手改本文件后需重启服务。" "$RS_CONFIG"
         chmod 600 "$RS_CONFIG"
         say "  rs-server 的配置已生成：$RS_CONFIG（库地址、账号、项目照后端那份）"
     fi
@@ -734,7 +826,17 @@ base_env() {
     SPEC_ENV+=("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     if [[ "$PRIVATE_TEMP" == true ]]; then SPEC_ENV+=("TMPDIR=$TMP_DIR" "TEMP=$TMP_DIR" "TMP=$TMP_DIR"); fi
 }
-extra_env() { local prefix="$1." key; for key in "${!CFG[@]}"; do [[ "$key" == "$prefix"* ]] && SPEC_ENV+=("${key#"$prefix"}=${CFG[$key]}"); done; }
+extra_env() {
+    local prefix="$1." key field
+    for key in "${!CFG[@]}"; do
+        [[ "$key" == "$prefix"* ]] || continue
+        field="${key#"$prefix"}"
+        case "$field" in
+            PLANT_SITE_TICKET_SECRET|PLANT_FORWARD_PROXY_SECRET) die 2 "请从本站的进程环境提供 $field，不要写入部署配置。" ;;
+        esac
+        SPEC_ENV+=("$field=${CFG[$key]}")
+    done
+}
 
 # 物理内存 <= 20 GiB 或未启用交换区时，对未在 [backend.env] 显式指定的并发与内存池变量注入温和默认值。
 AUTO_MEM_NOTE=''
@@ -772,7 +874,14 @@ service_spec() {
             SPEC_EXE="$DB_EXE"; SPEC_CWD=$(dirname "$DB_DATA_DIR")
             # 数据目录用相对写法（工作目录设成它的上一级），和 Windows 上的起法一样。
             SPEC_ARGS=(start --no-banner --bind "$DB_HOST:$DB_PORT" "rocksdb:$(basename "$DB_DATA_DIR")")
-            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0"); extra_env database.env
+            SPEC_ENV+=("SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE=0")
+            local db_item db_key db_val
+            # RocksDB Block Cache 1 GiB + 写缓冲 64 MiB × 4，合计约 1.3 GiB，装进 [database] memory_limit_mb
+            for db_item in SURREAL_ROCKSDB_BLOCK_CACHE_SIZE=1073741824 SURREAL_ROCKSDB_WRITE_BUFFER_SIZE=67108864 SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER=4 SURREAL_ROCKSDB_MAX_OPEN_FILES=256 SURREAL_ROCKSDB_BACKGROUND_FLUSH=true; do
+                db_key="${db_item%%=*}"; db_val="${db_item#*=}"
+                if ! cfg_has "database.env.$db_key"; then SPEC_ENV+=("$db_key=$db_val"); fi
+            done
+            extra_env database.env
             if [[ "$secrets" == secrets ]]; then
                 local user pass
                 user=$(toml_top_get "$BACKEND_CONFIG" v_user); pass=$(toml_top_get "$BACKEND_CONFIG" v_password)
@@ -782,8 +891,17 @@ service_spec() {
         backend)
             SPEC_EXE="$BACKEND_EXE"; SPEC_CWD="$BACKEND_WORK"; SPEC_ARGS=()
             SPEC_ENV+=("DB_OPTION_FILE=$BACKEND_CONFIG" "AIOS_STORE_MODE=rocksdb" "PLANT_ASSET_ROOT=$BACKEND_WORK/assets" "GEN_MODEL_RUN_DIR=$BACKEND_WORK"
-                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=134217728" "RUST_BACKTRACE=1")
+                "AIOS_DIRECT_INDEX_DIR=$BACKEND_WORK/direct-index" "AIOS_E3D_SCHEMA_ROOT=$BACKEND_SCHEMA" "AIOS_OPEN_BROWSER=0" "RUST_MIN_STACK=16777216" "RUST_BACKTRACE=1")
             [[ -n "$BACKEND_PLANT_UI" ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$BACKEND_PLANT_UI")
+            # 只绑定本套启动且身份仍匹配的数据库，不探测其他站点。
+            if [[ "$secrets" == secrets && "$DB_MANAGED" == true ]] && state_has database && record_is_ours database; then
+                if ! cfg_has backend.env.AIOS_SURREAL_PID; then
+                    SPEC_ENV+=("AIOS_SURREAL_PID=$(state_get database pid)")
+                fi
+                if ! cfg_has backend.env.AIOS_SURREAL_HARD_LIMIT_MB; then
+                    SPEC_ENV+=("AIOS_SURREAL_HARD_LIMIT_MB=$DB_MEM_LIMIT_MB")
+                fi
+            fi
             backend_auto_mem_env
             extra_env backend.env ;;
         rs_server)
@@ -792,11 +910,28 @@ service_spec() {
                 "SESSION_COOKIE_SECURE=false" "RUST_BACKTRACE=1" "CORS_ALLOWED_ORIGINS=$(rs_cors_origins)")
             local ui_src; ui_src=$(rs_plant_ui_source)
             [[ "$ui_src" == *:* ]] && SPEC_ENV+=("PLANT_UI_WEB_ROOT=$RS_WORK/web")
+            if [[ "$secrets" == secrets && -n "$RS_PLAT_UKEY" ]]; then
+                SPEC_ENV+=("RS_SERVER_PLAT_UKEY=$RS_PLAT_UKEY")
+            fi
             extra_env rs_server.env ;;
         frontend)
             SPEC_EXE="$FRONTEND_EXE"; SPEC_CWD="$FRONTEND_WORK"; SPEC_ARGS=(-p "$FRONTEND_WORK/" -c conf/nginx.conf)
             extra_env frontend.env ;;
     esac
+}
+
+# 数据库的内存硬上限：能用 systemd-run --scope 就套一层 MemoryMax（scope 模式原地 exec，进程号不变），
+# 用不了就只提示、照常起。结果放在 MEM_LAUNCH 里，作为启动命令的前缀。
+mem_limit_launcher() {
+    MEM_LAUNCH=()
+    (( DB_MEM_LIMIT_MB > 0 )) || return 0
+    local user_flag=''; [[ "$(id -u)" -eq 0 ]] || user_flag='--user'
+    if command -v systemd-run >/dev/null 2>&1 && systemd-run $user_flag --scope -q -p MemoryMax=64M true </dev/null >/dev/null 2>&1; then
+        MEM_LAUNCH=(systemd-run $user_flag --scope -q -p "MemoryMax=${DB_MEM_LIMIT_MB}M" --)
+        say "  数据库内存上限 ${DB_MEM_LIMIT_MB} MB（systemd scope MemoryMax）"
+    else
+        say "  ⚠ 这台机器用不了 systemd-run --scope，数据库不设内存硬上限（只靠 RocksDB 缓存参数）；不要这句提示就在 [database] 写 memory_limit_mb = 0"
+    fi
 }
 
 # 起一个服务。setsid 让它脱离当前终端会话（关终端、断开 ssh 都不带走它）；sh 把自己的进程号写进 pid 文件、
@@ -807,12 +942,32 @@ start_service() {
     [[ -n "$AUTO_MEM_NOTE" ]] && say "  $AUTO_MEM_NOTE"
     mkdir -p "$RUN_DIR" "$(dirname "$SPEC_LOG")" "$SPEC_CWD"; [[ "$PRIVATE_TEMP" == true ]] && mkdir -p "$TMP_DIR"
     local pid_file="$RUN_DIR/$name.spawn.pid"; rm -f "$pid_file"
+    if [[ "$site_signing_key$site_forward_key" == *$'\n'* || "$site_signing_key$site_forward_key" == *$'\r'* ]]; then
+        die 2 '站点授权密钥不能包含换行符'
+    fi
+    MEM_LAUNCH=(); [[ "$name" == database ]] && mem_limit_launcher
     # 子 shell 里一路 exec 下去，不留下等着的 bash；输入输出都接到别处，锁文件（9 号）先关掉——
     # 否则服务会一直拿着入口的输出管道和这把锁，调用方读不到结束，下一条 stack 命令也拿不到锁。
     (
         cd "$SPEC_CWD" || exit 1
         exec 9>&-
-        exec env -i "${SPEC_ENV[@]}" setsid sh -c 'echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
+        if [[ "$name" == rs_server ]]; then
+            exec 3< <(printf '%s\n%s\n' "$site_signing_key" "$site_forward_key")
+        elif [[ "$name" == backend ]]; then
+            exec 3< <(printf '%s\n' "$site_signing_key")
+        fi
+        exec ${MEM_LAUNCH[@]+"${MEM_LAUNCH[@]}"} env -i "${SPEC_ENV[@]}" setsid sh -c '
+            if [ "$1" = backend ] || [ "$1" = rs_server ]; then
+                IFS= read -r PLANT_SITE_TICKET_SECRET <&3 || exit 1
+                if [ -n "$PLANT_SITE_TICKET_SECRET" ]; then export PLANT_SITE_TICKET_SECRET; fi
+                if [ "$1" = rs_server ]; then
+                    IFS= read -r PLANT_FORWARD_PROXY_SECRET <&3 || exit 1
+                    if [ -n "$PLANT_FORWARD_PROXY_SECRET" ]; then export PLANT_FORWARD_PROXY_SECRET; fi
+                fi
+                exec 3<&-
+            fi
+            shift
+            echo $$ > "$1"; log="$2"; shift 2; exec "$@" </dev/null >>"$log" 2>&1' stack-spawn "$name" "$pid_file" "$SPEC_LOG" "$SPEC_EXE" "${SPEC_ARGS[@]}" </dev/null >/dev/null 2>&1
     ) &
     local pid='' waited=0
     while (( waited < 150 )); do pid=$(cat "$pid_file" 2>/dev/null || true); [[ -n "$pid" ]] && break; sleep 0.1; waited=$(( waited + 1 )); done
@@ -858,10 +1013,16 @@ service_health() {
             is_json "$HTTP_BODY" || { H_REASON="应答不是健康检查的格式（HTTP $HTTP_STATUS）"; return 1; }
             H_JSON="$HTTP_BODY"
             H_VERSION=$(json_get "$H_JSON" '.build_id'); [[ -n "$H_VERSION" ]] || H_VERSION=$(json_get "$H_JSON" '.version')
-            if [[ "$(json_get "$H_JSON" '.mode')" == setup ]]; then H_OK=1; H_DETAIL='设置模式：配置还不完整，等着在向导页里填'; return 0; fi
+            if [[ "$(json_get "$H_JSON" '.mode')" == setup ]]; then H_REASON='设置模式，先在向导页中完成配置'; return 1; fi
             local bind; bind=$(json_get "$H_JSON" '.http.bind_addr')
             if [[ -n "$bind" && "$bind" != *":$BACKEND_PORT" ]]; then H_REASON="应答来自另一个后端（它监听 $bind），不是本套的"; return 1; fi
             if [[ "$(printf '%s' "$H_JSON" | "$JQ" -r '.sul_db.connected == true')" != true ]]; then H_REASON='后端有应答，但它还没连上数据库（sul_db.connected 不是 true）'; return 1; fi
+            if [[ "$HTTP_STATUS" != 200 ]]; then H_REASON="后端健康检查返回 HTTP $HTTP_STATUS"; return 1; fi
+            if [[ "$(json_get "$H_JSON" '.project')" != "$PROJECT_NAME" ]]; then H_REASON='后端工程名与本套配置不符'; return 1; fi
+            if [[ -f "$ROOT/release.json" ]]; then
+                local expected; expected=$("$JQ" -r '.components[] | select(.id == "backend") | .build_id // empty' "$ROOT/release.json" 2>/dev/null)
+                if [[ -z "$expected" || "$(json_get "$H_JSON" '.build_id')" != "$expected" ]]; then H_REASON='后端 build_id 与 release.json 不符'; return 1; fi
+            fi
             local status; status=$(json_get "$H_JSON" '.status')
             H_OK=1; H_DETAIL="已连数据库；自报 status=$status"
             if [[ "$status" != ok ]]; then
@@ -885,7 +1046,7 @@ service_health() {
             http_get "$url/api/v1/health" 8; if (( HTTP_STATUS == 0 )); then H_REASON="首页有了，但经前端转发的后端健康检查没通（$HTTP_ERROR）"; return 1; fi
             is_json "$HTTP_BODY" || { H_REASON="首页有了，但经前端转发的后端健康检查没有拿到正常应答（HTTP $HTTP_STATUS）。多半是后端没在跑"; return 1; }
             local bind; bind=$(json_get "$HTTP_BODY" '.http.bind_addr')
-            if [[ "$(json_get "$HTTP_BODY" '.mode')" != setup && "$bind" != *":$BACKEND_PORT" ]]; then H_REASON="前端把接口请求转给了别的后端（那一个监听「$bind」），不是本套的 $BACKEND_PORT"; return 1; fi
+            if [[ "$(json_get "$HTTP_BODY" '.mode')" == setup || "$bind" != *":$BACKEND_PORT" ]]; then H_REASON="前端把接口请求转给了别的后端（那一个监听「$bind」），不是本套的 $BACKEND_PORT"; return 1; fi
             H_OK=1; H_VERSION="plant3d-web $("$JQ" -r '.version // empty' "$FRONTEND_ROOT/version.json" 2>/dev/null)（nginx）"; H_DETAIL='接口请求转给本套的后端' ;;
     esac
     (( H_OK == 1 ))
@@ -936,9 +1097,80 @@ check_rs_inputs() {
     [[ -d "$RS_TEMPLATE/resource" ]] || problem "rs-server 的 resource 目录不在：$RS_TEMPLATE/resource" '检查 [rs_server] template_dir'
     return 0
 }
+# root 启动时 nginx 按模板的 user 或编译默认值降权。普通账户启动时保留当前身份。
+check_nginx_access() {
+    local user group build directive path asset='' parent
+    local -a identity=() files=("$FRONTEND_ROOT/index.html") dirs=()
+    if (( EUID == 0 )); then
+        directive=''
+        if [[ -n "$FRONTEND_TEMPLATE" ]]; then
+            [[ -f "$FRONTEND_TEMPLATE" && -r "$FRONTEND_TEMPLATE" ]] || { problem "无法读取 nginx 模板 $FRONTEND_TEMPLATE" '检查 [frontend] conf_template'; return; }
+            directive=$(sed 's/#.*//' "$FRONTEND_TEMPLATE" | awk -v RS=';' '$1=="user" {print $2,$3; exit}')
+        fi
+        if [[ -n "$directive" ]]; then
+            read -r user group <<<"$directive"
+            group=${group:-$user}
+        else
+            build=$("$FRONTEND_EXE" -V 2>&1) || { problem '读不到 nginx 编译时的工作账户' '检查 nginx -V 或配置明确的 user 指令'; return; }
+            user=nobody
+            [[ "$build" =~ --user=([^[:space:]]+) ]] && user=${BASH_REMATCH[1]}
+            group=$user
+            if [[ "$build" =~ --group=([^[:space:]]+) ]]; then group=${BASH_REMATCH[1]}
+            elif [[ "$user" == nobody ]] && ! getent group nobody >/dev/null; then group=nogroup; fi
+        fi
+        if ! command -v setpriv >/dev/null || [[ "$(id -u -- "$user" 2>/dev/null)" == 0 ]]; then
+            problem "无法安全核对 nginx 工作账户 $user" '安装 util-linux 并使用非 root 工作账户'
+            return
+        fi
+        identity=(setpriv --reuid="$user" --regid="$group" --init-groups --)
+        "${identity[@]}" test -x / 2>/dev/null || { problem "无法切换到 nginx 工作账户 $user:$group" '核对用户、组和 setpriv 权限'; return; }
+        note "nginx 工作账户 $user:$group"
+    else
+        user=$(id -un)
+        note "nginx 沿用启动账户 $user。与站点共用身份，文件权限无法隔离私密配置和数据"
+    fi
+
+    # 优先选择首页实际引用的本地脚本。无外链脚本的页面再查静态文件。
+    asset=$(grep -oE '(src|href)="[^"]+\.(m?js|css)([?#][^"]*)?"' "$FRONTEND_ROOT/index.html" |
+        cut -d'"' -f2 | grep -vE '(^//|:)' | head -n 1)
+    if [[ -n "$asset" ]]; then
+        asset=${asset%%[?#]*}
+        files+=("$FRONTEND_ROOT/${asset#/}")
+    else
+        asset=$(find "$FRONTEND_ROOT" -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.css' \) -print -quit)
+        [[ -z "$asset" ]] || files+=("$asset")
+    fi
+    for path in "${files[@]}"; do
+        dirs=()
+        parent=$(dirname -- "$path")
+        while [[ "$parent" != / ]]; do dirs=("$parent" "${dirs[@]}"); parent=$(dirname -- "$parent"); done
+        for parent in "${dirs[@]}"; do
+            if ! "${identity[@]}" test -x "$parent"; then
+                problem "nginx 工作账户 $user 不能遍历 $parent" '换到可遍历的安装目录，或只给工作账户补齐路径的执行权。不要递归开放整站'
+                return
+            fi
+        done
+        if [[ ! -f "$path" ]] || ! "${identity[@]}" test -r "$path"; then
+            problem "nginx 工作账户 $user 不能读取 $path" '检查文件是否存在，只给工作账户开放首页和静态资源的读取权'
+            return
+        fi
+    done
+    (( EUID == 0 )) || return 0
+    local -a private=("$CONFIG_PATH" "$BACKEND_CONFIG" "$RS_CONFIG" "$RUN_DIR/gui/agent.token")
+    [[ "$DB_MANAGED" == true ]] && private+=("$DB_DATA_DIR")
+    for path in "${private[@]}"; do
+        [[ -e "$path" ]] || continue
+        if "${identity[@]}" test -r "$path" || { [[ -d "$path" ]] && "${identity[@]}" test -x "$path"; }; then
+            problem "nginx 工作账户 $user 能访问站点私密路径 $path" '限制该路径的访问权限，保留启动账户的访问权'
+        fi
+    done
+    return 0
+}
+
 check_frontend_inputs() {
     [[ -f "$FRONTEND_ROOT/index.html" ]] || problem "前端产物不在：$FRONTEND_ROOT/index.html" '检查 [frontend] root'
     [[ -f "$(dirname "$FRONTEND_EXE")/conf/mime.types" ]] || problem "nginx 的 mime.types 不在：$(dirname "$FRONTEND_EXE")/conf/mime.types" '把 nginx 自带的 mime.types 放到 nginx 程序旁边的 conf/ 下面'
+    if [[ -x "$FRONTEND_EXE" && -f "$FRONTEND_ROOT/index.html" ]]; then check_nginx_access; fi
     return 0
 }
 # 端口：要么空着，要么就是本套记着的那个进程在听；受保护的端口本套不许用。
@@ -1029,17 +1261,69 @@ service_state() {
 
 state_word() { case "$1" in ok) printf '正常' ;; bad) printf '不正常' ;; *) printf '没在跑' ;; esac; }
 
-# 打状态表（-Json 时改打一份 JSON，形状和 stack.ps1 的 status -Json 一样；Linux 版还不查房间，那一格是 null）。
+# status 和 smoke 共用诊断。只返回库号和已知状态，不把原始健康应答写入报告。
+diagnostics() {
+    local health="${1:-null}" service_ok="$2" dbs="${3:-null}"
+    printf '%s\n%s\n' "$health" "$dbs" | "$JQ" -cs --arg ok "$service_ok" '
+        .[0] as $h | .[1] as $d
+        | ([ $h.mdb_closure.unresolved[]?.dbnums[]? | numbers ] | unique) as $missing
+        | ($h.degraded_sections // []) as $sections
+        | (if $ok != "true" or $h.mode == "setup" or $h.sul_db.connected != true or
+                ($h.blocking_conditions|type) != "array" or ($h.blocking_conditions|length) > 0 or
+                ($h.build_id|type) != "string" or $h.build_id == "" or
+                ($h.storage_version.caught_up == false and $h.storage_version.stored != null)
+           then "failed"
+           elif $h.status == "ok" and ($h.degraded_sections|type) == "array" and ($sections|length) == 0 then "ok"
+           elif $h.status == "degraded" and ($sections|length) > 0 and ($sections - ["mdb_closure","room"]|length) == 0 then "ok"
+           else "failed" end) as $service
+        | (if $h == null then "unknown"
+           elif ($missing|length)>0 or $h.mdb_closure.status == "degraded" or
+               ($sections | index("mdb_closure") != null or index("room") != null) then "degraded"
+           elif $h.mdb_closure.status == "ok" and $h.essential_data.verdict == "ready" and
+               $h.essential_data.total > 0 and $h.essential_data.total == $h.essential_data.reached then "ok"
+           else "unknown" end) as $project
+        | [$d.dbnums[]? | select((.db_type // "" | ascii_upcase) == "DESI")
+            | {dbnum: .dbnum, state: (
+                if .initialized == false then "uninitialized"
+                elif .initialized != true or (.dbnum|type) != "number" then "unknown"
+                elif .model_verdict == "in_sync" then "in_sync"
+                elif .model_verdict == "not_judged" then "not_judged"
+                elif .model_verdict == "lagging" or .model_verdict == "missing" then .model_verdict
+                else "unknown" end)}] as $models
+        | {services: $service, project: $project, missing_dbnums: $missing,
+           model_sync: (if ($models|length) == 0 then "unknown" elif all($models[]; .state == "in_sync") then "in_sync" else "incomplete" end),
+           design_libraries: $models,
+           next: (if $service == "failed" then "先核对服务连接、版本、工程和阻断项，再运行 ./stack.sh smoke"
+                  elif $project == "degraded" then "核对 MDB 和工程搜索路径，补齐缺库后复查房间与模型，再运行 ./stack.sh smoke"
+                  elif $project == "unknown" then "检查工程和必备库状态，再运行 ./stack.sh smoke"
+                  else "在面板核对所需设计库的初始化和模型同步状态" end)}
+    ' 2>/dev/null || printf '%s' '{"services":"failed","project":"unknown","missing_dbnums":[],"model_sync":"unknown","design_libraries":[],"next":"核对后端响应格式"}'
+}
+
+show_diagnostics() {
+    local report="$1"
+    say "$("$JQ" -r '
+        "  服务 \(.services)，工程完整性 \(.project)，设计库模型同步 \(.model_sync)" +
+        (if (.missing_dbnums|length)>0 then "\n  缺失库号 \(.missing_dbnums|map(tostring)|join("、"))，相关模型和房间归属可能不完整" else "" end) +
+        (if (.design_libraries|length)>0 then "\n  当前库列表中的设计库 \(.design_libraries|length) 个，已同步 \([.design_libraries[]|select(.state=="in_sync")]|length) 个。" +
+            ([.design_libraries[]|select(.state!="in_sync")|"\(.dbnum) \(.state)"][:12] | join("、")) else "" end) +
+        "\n  房间和面板统计来自房间参照模型，可预览房间数需按选定设计库另查。" +
+        "\n  \(.next)"
+    ' <<<"$report")"
+}
+
+# 保留原有字段，另用 diagnostics 汇总服务、工程和设计库。
 # 后端的健康应答原文留在 STATUS_BACKEND_HEALTH 里，调用方拿它说必备数据。
 # 返回不正常的服务个数。
 show_status() {
-    local as_json="$1" name bad=0 rows='[]' notes=()
+    local as_json="$1" name bad=0 rows='[]' notes=() service_ok=true dbs=null report
     STATUS_BACKEND_HEALTH=''
     [[ "$as_json" == true ]] || say "$(pad 服务 11)$(pad 状态 8)$(pad 端口 7)$(pad 进程号 9)$(pad 起于 10)$(pad 内存 9)版本 / 说明"
     for name in $(enabled_services); do
         service_state "$name"
         [[ "$name" == backend ]] && STATUS_BACKEND_HEALTH="$H_JSON"
         [[ "$S_STATE" == bad ]] && bad=$(( bad + 1 ))
+        [[ "$S_STATE" == ok ]] || service_ok=false
         if [[ "$as_json" == true ]]; then
             rows=$(printf '%s' "$rows" | "$JQ" -c --arg name "$name" --arg title "$(service_title "$name")" --arg state "$S_STATE" --arg port "$(service_port "$name")" --arg pid "$S_PID" \
                 --arg version "$S_VERSION" --arg detail "$S_DETAIL" --arg reason "$S_REASON" --arg next "$S_NEXT" --arg checked "$S_CHECKED" --arg log "$S_LOG" --arg mem "$S_MEM" \
@@ -1052,13 +1336,15 @@ show_status() {
             [[ "$S_STATE" == bad && -n "$S_NEXT" ]] && notes+=("  $(service_title "$name")：$S_NEXT")
         fi
     done
+    if [[ -n "$STATUS_BACKEND_HEALTH" ]] && http_get "$BACKEND_URL/api/v1/dbnums" 5 && is_json "$HTTP_BODY"; then dbs="$HTTP_BODY"; fi
+    report=$(diagnostics "$STATUS_BACKEND_HEALTH" "$service_ok" "$dbs")
     if [[ "$as_json" == true ]]; then
         essential_kind "$STATUS_BACKEND_HEALTH"
-        room_kind "$STATUS_BACKEND_HEALTH"
         storage_version_kind "$STATUS_BACKEND_HEALTH"
-        "$JQ" -n --arg name "$NAME" --argjson services "$rows" --argjson rooms "$R_JSON" --argjson sv "$SV_JSON" --argjson essential "$E_JSON" \
-            '{name: $name, services: $services, rooms: $rooms, storage_version: $sv, essential: $essential}'
+        "$JQ" --arg name "$NAME" --argjson services "$rows" --argjson rooms "$R_JSON" --argjson sv "$SV_JSON" --argjson essential "$E_JSON" \
+            '{name: $name, services: $services, rooms: $rooms, storage_version: $sv, essential: $essential, diagnostics: .}' <<<"$report"
     else
+        show_diagnostics "$report"
         local line; for line in "${notes[@]+"${notes[@]}"}"; do say "$line"; done
     fi
     return "$bad"
@@ -1200,11 +1486,8 @@ def text: if . == null then "" else tostring end;
     | (.initialization.model_ready == true) as $model_ready
     | (.initialization.status | text) as $init_status
     | (.initialization.startup_reconcile_pending == true) as $startup_reconcile
-    | ($sv.upgrade.state? | text) as $upg_state
     | ("库里的版本记录：" + (if $stored == null then "还没有" else ($stored | tostring) end) + "；程序要的：\($expected)") as $txt
     | (if $caught then "ok"
-       elif $upg_state == "running" then "upgrading"
-       elif $upg_state == "failed" then "upgrade-failed"
        elif $stored == null then
          if $model_ready then "no-record"
          elif ($init_status == "" or $init_status == "discovering" or $startup_reconcile) then "starting"
@@ -1217,20 +1500,24 @@ def text: if . == null then "" else tostring end;
 storage_version_kind() {
     local health="$1" parsed
     SV_KIND=unknown; SV_CAUGHT_UP=false; SV_TEXT='后端没有应答'; SV_JSON=null
-    is_json "$health" || return 0
     room_kind "$health"
+    is_json "$health" || return 0
     parsed=$(printf '%s' "$health" | "$JQ" -c "$STORAGE_VER_JQ" 2>/dev/null) || return 0
     SV_KIND=$(json_get "$parsed" '.kind'); SV_CAUGHT_UP=$(json_get "$parsed" '.caught_up | tostring')
     SV_TEXT=$(json_get "$parsed" '.text'); SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c '.json' 2>/dev/null)
-    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup && "$SV_KIND" != upgrading && "$SV_KIND" != upgrade-failed ]]; then
-        if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
-            local why="${R_REASON:-没有给出原因}"
-            SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
-        elif [[ "$R_EXPLICIT_LOADING" == true && "$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')" == '' ]]; then
-            local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
-            SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
-            SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+    if [[ "$SV_CAUGHT_UP" != true && "$SV_KIND" != setup ]]; then
+        local stored_val
+        stored_val=$(printf '%s' "$parsed" | "$JQ" -r '.json.stored // empty')
+        if [[ -z "$stored_val" ]]; then
+            if [[ "$R_EXPLICIT_BLOCKED" == true ]]; then
+                local why="${R_REASON:-没有给出原因}"
+                SV_KIND=room-blocked; SV_TEXT="$SV_TEXT；房间参照模型初始化未通过（$why）"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-blocked" | .text = $t')
+            elif [[ "$R_EXPLICIT_LOADING" == true ]]; then
+                local pnote=''; [[ -n "$R_PHASE" ]] && pnote="（阶段 $R_PHASE）"
+                SV_KIND=room-loading; SV_TEXT="$SV_TEXT；后端正在初始化房间参照模型$pnote"
+                SV_JSON=$(printf '%s' "$parsed" | "$JQ" -c --arg t "$SV_TEXT" '(.json // {caught_up: false, stored: null, expected: null}) | .kind = "room-loading" | .text = $t')
+            fi
         fi
     fi
     return 0
@@ -1405,29 +1692,83 @@ show_essential_status_line() {
 # 队列里在跑、在排的批次（held 的是积压，不算）；不走队列的任务；模型的写后台没清空。
 # BUSY_KNOWN：true / false（问不到）；BUSY_REASONS：一行一条。
 
+# /proc/uptime 使用单调时钟，单位为百分之一秒。整条 down 命令共用一个截止点。
+monotonic_cs() {
+    local up rest
+    read -r up rest </proc/uptime || die 4 '读不到 /proc/uptime，无法安全限制停机时间'
+    NOW_CS=${up/./}
+    NOW_CS=$((10#$NOW_CS))
+}
+
+# 给单次请求或休眠分配剩余时间，不能把 curl 的超时设为 0（无限等待）。
+remaining_time() {
+    local cs=$1
+    if [[ -n "${DOWN_END:-}" ]]; then
+        monotonic_cs
+        (( NOW_CS < DOWN_END )) || return 1
+        (( cs > DOWN_END - NOW_CS )) && cs=$((DOWN_END - NOW_CS))
+    fi
+    printf -v TIME_LEFT '%d.%02d' "$((cs / 100))" "$((cs % 100))"
+}
+
+down_trace() {
+    [[ -n "${DOWN_START:-}" ]] || return 0
+    monotonic_cs
+    say "  [+$(( (NOW_CS - DOWN_START) * 10 ))ms] $*"
+}
+
+busy_get() {
+    local stage="$1" path="$2" max="$3" start
+    BUSY_STAGE="$stage"
+    remaining_time "$((max * 100))" || { BUSY_STAGE+=" 已达等待时限"; return 1; }
+    monotonic_cs; start=$NOW_CS
+    local ok=false
+    if http_get "$BACKEND_URL/api/v1/$path" "$TIME_LEFT" && [[ "$HTTP_STATUS" == 200 ]] && is_json "$HTTP_BODY"; then ok=true; fi
+    monotonic_cs
+    down_trace "$stage HTTP $HTTP_STATUS 耗时 $(( (NOW_CS - start) * 10 ))ms"
+    if [[ "$ok" != true ]]; then
+        BUSY_STAGE+=" ${HTTP_ERROR:-响应无效}"
+        return 1
+    fi
+}
+
 backend_busy() {
-    local ignore_json="${1:-[]}"
-    BUSY_KNOWN=false; BUSY_REASONS=''
-    http_get "$BACKEND_URL/api/v1/health" 8 || return 0
-    is_json "$HTTP_BODY" || return 0
-    local health="$HTTP_BODY"
-    if [[ "$(json_get "$health" '.mode')" == setup ]]; then BUSY_KNOWN=true; return 0; fi
-    http_get "$BACKEND_URL/api/v1/queue" 15 || return 0
-    local queue="$HTTP_BODY"
-    http_get "$BACKEND_URL/api/v1/tasks?state=running&limit=20" 15 || return 0
-    local tasks="$HTTP_BODY"
-    local describe='"库 \(.dbnum)" + ([.intent, .phase] | map(select(. != null and . != "")) | if length > 0 then "（" + join("，") + "）" else "" end)'
-    local running queued others pending
-    running=$(printf '%s' "$queue" | "$JQ" -r "[(.rows // [])[] | select(.state == \"running\") | $describe] | join(\"、\")" 2>/dev/null)
-    queued=$(printf '%s' "$queue" | "$JQ" -r --argjson ig "$ignore_json" "[(.rows // [])[] | select(.state != \"running\" and .state != \"held\" and ((((.dbnum | tonumber?) // null) as \$d | \$d == null or (\$ig | index(\$d)) == null))) | $describe] | join(\"、\")" 2>/dev/null)
-    others=$("$JQ" -rn --argjson q "$queue" --argjson t "$tasks" '[($q.rows // [])[] | select(.state != "held") | .task_id | select(. != null)] as $ids
-        | [($t.tasks // [])[] | select((.task_id // "") as $id | ($ids | index($id)) == null) | ((.kind // "") | if . == "" then "任务" else . end) + (if .dbnum != null then "（库 \(.dbnum)）" else "" end)] | join("、")' 2>/dev/null)
-    pending=$(printf '%s' "$health" | "$JQ" -r '[.model_cache.write_behind | (.pending_unique_roots, .in_flight_roots, .retrying_roots) // 0] | add' 2>/dev/null)
-    BUSY_KNOWN=true
-    [[ -n "$running" ]] && BUSY_REASONS+="队列里正在跑：$running"$'\n'
-    [[ -n "$queued" ]] && BUSY_REASONS+="队列里排着、还没跑：$queued"$'\n'
-    [[ -n "$others" ]] && BUSY_REASONS+="有任务正在跑：$others"$'\n'
-    [[ "${pending:-0}" =~ ^[0-9]+$ ]] && (( pending > 0 )) && BUSY_REASONS+="生成好的模型还有 $pending 个根没写进数据库（写后台没清空）"$'\n'
+    local ignore_json="${1:-[]}" health queue tasks writes summary
+    BUSY_KNOWN=false; BUSY_REASONS=''; BUSY_STAGE=''
+    busy_get health health 8 || return 0
+    health="$HTTP_BODY"
+    if [[ "$(json_get "$health" '.mode')" == setup ]]; then BUSY_STAGE='health 设置模式，无法确认活动任务'; return 0; fi
+    BUSY_STAGE='write_behind 计数缺失或无效'
+    writes=$("$JQ" -er '
+        .model_cache.write_behind | [.pending_unique_roots,.in_flight_roots,.retrying_roots]
+        | select(all(.[]; type == "number" and . >= 0 and . == floor))
+        | if any(.[]; . > 0) then "模型写入收尾：待写 \(.[0])，写入中 \(.[1])，重试 \(.[2])" else "" end
+    ' <<<"$health" 2>/dev/null) || return 0
+    [[ -z "$writes" ]] || BUSY_REASONS+="$writes"$'\n'
+    busy_get queue queue 15 || return 0
+    queue="$HTTP_BODY"
+    BUSY_STAGE='queue.rows 缺失或无效'
+    summary=$("$JQ" -er --argjson ig "$ignore_json" '
+        def describe: "库 " + (if (.dbnum|type) == "number" then (.dbnum|tostring) else "未知" end)
+            + (if (.phase == "design" or .phase == "meta" or .phase == "catalogue") then "（" + .phase + "）" else "" end);
+        .rows | select(type == "array" and all(.[]; .state == "queued" or .state == "running" or .state == "held"))
+        | [(.[] | select(.state == "running") | "正在运行：" + describe),
+           (.[] | select(.state == "queued" and (.dbnum as $db | ($ig | index($db)) == null)) | "排队：" + describe)]
+        | join("；")
+    ' <<<"$queue" 2>/dev/null) || return 0
+    [[ -z "$summary" ]] || BUSY_REASONS+="$summary"$'\n'
+    busy_get tasks 'tasks?state=running&limit=20' 15 || return 0
+    tasks="$HTTP_BODY"
+    BUSY_STAGE='tasks 列表缺失或无效'
+    summary=$(printf '%s\n%s\n' "$queue" "$tasks" | "$JQ" -ser '
+        (.[0].rows | map(select(.state != "held") | .task_id | select(. != null))) as $ids
+        | .[1].tasks | select(type == "array" and all(.[]; type == "object"))
+        | [ .[] | select(.task_id as $id | ($ids | index($id)) == null)
+            | "运行中任务" + (if (.dbnum|type) == "number" then "（库 \(.dbnum)）" else "" end) ]
+        | join("；")
+    ' 2>/dev/null) || return 0
+    [[ -z "$summary" ]] || BUSY_REASONS+="$summary"$'\n'
+    BUSY_STAGE=''; BUSY_KNOWN=true
     return 0
 }
 
@@ -1463,7 +1804,7 @@ wait_storage_version() {
         SV_WAITED=$(( SECONDS - started ))
         local waitable=false
         case "$SV_KIND" in
-            starting|room-loading|upgrading|unknown) waitable=true ;;
+            starting|room-loading|unknown) waitable=true ;;
             awaiting-model) backend_busy; [[ "$BUSY_KNOWN" == true && -n "$BUSY_REASONS" ]] && waitable=true ;;
         esac
         [[ "$waitable" != true ]] && return 0
@@ -1508,7 +1849,7 @@ cmd_up() {
         if adopt_service "$name" true; then wait_ready "$name"; continue; fi
         state_has "$name" && state_forget "$name"
         case "$name" in
-            database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
+            database) prepare_backend_files; ( umask 077; mkdir -p "$DB_DATA_DIR" ) || die 4 "无法创建数据库目录 $DB_DATA_DIR" ;;
             backend) prepare_backend_files ;;
             rs_server)
                 service_state backend
@@ -1518,7 +1859,7 @@ cmd_up() {
                     if [[ "$SV_KIND" != ok ]]; then
                         local wnote=''; (( SV_WAITED >= 1 )) && wnote="等了 $SV_WAITED 秒，"
                         say "  先不起 rs-server：${wnote}后端的库版本还没对上（$SV_TEXT）。plant3d-web、后端和 plant-ui 网页版不受影响，照常能用。"
-                        [[ "$SV_KIND" == awaiting-model ]] && say '  下一步：先初始化至少一个设计库（./stack.sh init <库号> 或在界面初始化），做完再运行 ./stack.sh up 即可补起 rs-server。'
+                        say '  下一步：启动仅做数据库版本兼容性检查（统一以 aios_core 为准），不触发升级；请确认 aios-database、rs-server 与数据库版本一致，或备份旧库目录后重起新库。'
                         rs_deferred=true; rs_up=false
                         continue
                     fi
@@ -1581,79 +1922,122 @@ cmd_up() {
     say '全部起好。看状态：stack status；检查：stack smoke；停：stack down。'
 }
 
-# 停一个记录在案、核对过的服务。
+# 只向刚刚核对过身份的进程发信号。超时保留进程记录，下一次 down 可以继续。
 stop_service() {
-    local name="$1" title pid ticks how='' graceful=0 waited=0
+    local name="$1" force="${2:-false}" title pid ticks signal start end held port
     title=$(service_title "$name"); pid=$(state_get "$name" pid); ticks=$(state_get "$name" startTicks)
-    local brief; brief="进程 $pid（$(proc_name "$pid")，起于 $(state_get "$name" startedAt)，端口 $(service_port "$name")，程序 $(state_get "$name" exe)）"
+    port=$(service_port "$name")
     case "$name" in
-        database) how='Ctrl+C'; kill -INT "$pid" 2>/dev/null && graceful=1 ;;
-        frontend)
-            how='nginx -s quit'
-            # nginx 按它自己记的进程号（运行目录里的 logs/nginx.pid）找主进程：那里记的必须就是本套记着的这一个。
-            if [[ "$(cat "$FRONTEND_WORK/logs/nginx.pid" 2>/dev/null)" == "$pid" ]]; then
-                ( cd "$FRONTEND_WORK" && timeout 15 "$(state_get "$name" exe)" -p "$FRONTEND_WORK/" -c conf/nginx.conf -s quit >/dev/null 2>&1 ) && graceful=1
-            fi ;;
+        database) signal=INT ;;
+        frontend) signal=QUIT ;; # 等价于 nginx -s quit，避免按可变的 pid 文件找进程。
+        *) signal=TERM ;;
     esac
-    if (( graceful == 1 )); then
-        while (( waited < T_STOP * 5 )); do { proc_alive "$pid" && same_start "$ticks" "$pid"; } || break; sleep 0.2; waited=$(( waited + 1 )); done
-        if ! proc_alive "$pid" || ! same_start "$ticks" "$pid"; then say "  已停 $title：$brief —— 它自己退出的：$how，$(( waited / 5 )) 秒"; state_forget "$name"; return 0; fi
+    if held=$(protected_port_of "$pid"); then say "  ✗ $title 占用受保护端口 $held，不动它"; return 1; fi
+    if ! record_is_ours "$name" || [[ "$(proc_exe "$pid")" != "$(service_exe "$name")" || "$(proc_start_ticks "$pid")" != "$ticks" ]]; then
+        say "  ✗ $title 进程 $pid 和当前配置或启动记录不符，不动它"
+        return 1
     fi
-    # 动手之前再核对一次：这个进程号上还是不是原来那个进程。
-    if proc_alive "$pid" && same_start "$ticks" "$pid"; then
-        kill -TERM "$pid" 2>/dev/null; waited=0
-        while (( waited < 25 )) && proc_alive "$pid" && same_start "$ticks" "$pid"; do sleep 0.2; waited=$(( waited + 1 )); done
-        if proc_alive "$pid" && same_start "$ticks" "$pid"; then kill -KILL "$pid" 2>/dev/null; sleep 0.5; fi
+    remaining_time 1 || { say "  ✗ 已到截止时间，未向 $title 发信号"; return 1; }
+    monotonic_cs; start=$NOW_CS; end=$((start + T_STOP * 100))
+    down_trace "$name pid=$pid port=$port SIG$signal"
+    if ! kill "-$signal" "$pid" 2>/dev/null; then say "  ✗ 无法向 $title 进程 $pid 发信号"; return 1; fi
+    while proc_alive "$pid" && same_start "$ticks" "$pid"; do
+        monotonic_cs
+        if (( NOW_CS >= end )) || ! remaining_time 20; then
+            if [[ "$force" == true ]] && record_is_ours "$name" && [[ "$(proc_start_ticks "$pid")" == "$ticks" ]] && ! protected_port_of "$pid" >/dev/null; then
+                say "  按 -Force 强制结束 $title 进程 $pid"
+                kill -KILL "$pid" 2>/dev/null || return 1
+                sleep 0.5
+                proc_alive "$pid" && same_start "$ticks" "$pid" && return 1
+                break
+            fi
+            down_trace "$name pid=$pid 退出超时，已等 $(( (NOW_CS - start) * 10 ))ms"
+            say "  ✗ $title 尚未退出，保留记录，不强制结束"
+            return 1
+        fi
+        sleep "$TIME_LEFT"
+    done
+    down_trace "$name pid=$pid 已退出，耗时 $(( (NOW_CS - start) * 10 ))ms"
+    state_forget "$name" || return 1
+    if [[ -n "$(port_owners "$port")" ]]; then
+        say "  ✗ $title 进程 $pid 已退出，端口 $port 仍在监听，不动其他进程"
+        return 1
     fi
-    if proc_alive "$pid" && same_start "$ticks" "$pid"; then say "  ✗ 没能停掉 $title：$brief"; return 1; fi
-    local why='这个程序没有自己退出的入口'; [[ -n "$how" ]] && why="请它自己退出（$how）没有等到"
-    say "  已停 $title：$brief —— 直接结束的：$why"
-    state_forget "$name"
+    say "  已停 $title（进程 $pid，端口 $port）"
+}
+
+# 只查归本套记录且实际监听配置端口的后端。默认只查一次。
+wait_backend_idle() {
+    local pid last='' reason started
+    pid=$(state_get backend pid)
+    while true; do
+        remaining_time 1 || die 6 '停机等待到期，无法确认后端空闲。保留当前现场，稍后再运行 stack down'
+        if ! record_is_ours backend || [[ "$(proc_exe "$pid")" != "$BACKEND_EXE" ]]; then
+            die 6 "后端进程 $pid 已失联或身份变化，保留记录，先运行 stack status 核对"
+        fi
+        if [[ " $(port_owners "$BACKEND_PORT" | tr '\n' ' ') " != *" $pid "* ]]; then
+            die 6 "后端进程 $pid 没有监听本套端口 $BACKEND_PORT，不能确认空闲"
+        fi
+        monotonic_cs; started=$NOW_CS
+        backend_busy
+        monotonic_cs
+        down_trace "backend_busy 耗时 $(( (NOW_CS - started) * 10 ))ms，可用内存 $(mem_available_gb) GB"
+        if [[ "$BUSY_KNOWN" == true && -z "$BUSY_REASONS" ]]; then
+            remaining_time 1 || die 6 '停机等待到期，未向后端发信号'
+            return 0
+        fi
+        reason="${BUSY_REASONS%$'\n'}"
+        if [[ "$BUSY_KNOWN" != true ]]; then reason+="${reason:+；}无法确认后端空闲（$BUSY_STAGE）"; fi
+        if [[ "$reason" != "$last" ]]; then say "  后端忙或状态未知。$reason"; last="$reason"; fi
+        [[ -n "${DOWN_END:-}" ]] || die 6 '本次不再停服务。稍后重试，或用 stack down --wait-seconds 60 限时等待'
+        remaining_time 100 || die 6 '停机等待到期，保留当前现场，稍后再运行 stack down'
+        sleep "$TIME_LEFT"
+    done
 }
 
 cmd_down() {
-    local only_tell="$1" force="$2" name title stopped=0 failed=0
+    local only_tell="$1" force="$2" name stopped=0 pid held port owners
+    local reversed=() checked=false
     if [[ "$only_tell" == true ]]; then say "stack down -WhatIf —— 只说不做（$NAME）"; else say "stack down —— $NAME"; fi
-    if [[ "$only_tell" != true ]]; then
-        for name in $(enabled_services); do adopt_service "$name" true || true; done
+    if [[ -f "$STATE_FILE" ]] && ! "$JQ" -e --arg config "$CONFIG_PATH" '.config == $config and (.services|type == "object")' "$STATE_FILE" >/dev/null 2>&1; then
+        die 4 '状态文件损坏或属于另一份配置，保留现场'
     fi
-    # 后端在忙、或问不到它忙不忙：什么都不停，要 -Force。
-    if [[ "$only_tell" != true && "$force" != true ]] && state_has backend && record_is_ours backend; then
-        backend_busy
-        if [[ "$BUSY_KNOWN" != true ]]; then
-            say '✗ 问不到后端此刻忙不忙（它没有应答），这一次什么都没有停。'
-            say '为什么不停：后端没有「自己退出」的入口，停它只能直接结束进程；它如果正在初始化或写模型，会停在半截。'
-            say '下一步：过一会儿再试；确实要现在停：stack down -Force'
-            exit 6
-        fi
-        if [[ -n "$BUSY_REASONS" ]]; then
-            say '✗ 后端正在忙，这一次什么都没有停。它手上的活：'
-            local reason; while IFS= read -r reason; do [[ -n "$reason" ]] && say "· $reason"; done <<<"$BUSY_REASONS"
-            say '为什么不停：后端没有「自己退出」的入口，停它只能直接结束进程。'
-            say '下一步：等它做完再停；确实要现在停：stack down -Force'
-            exit 6
-        fi
-    fi
-    local reversed=() i
-    for name in $(enabled_services); do reversed=("$name" "${reversed[@]+"${reversed[@]}"}"); done
-    for name in "${reversed[@]}"; do
-        title=$(service_title "$name")
-        if ! state_has "$name"; then say "  $title：本套没有起它的记录，不用停"; continue; fi
-        if ! record_is_ours "$name"; then say "  $title：$RECORD_WHY。不动它，只把记录清掉"; [[ "$only_tell" == true ]] || state_forget "$name"; continue; fi
-        local pid held; pid=$(state_get "$name" pid)
-        if held=$(protected_port_of "$pid"); then say "  $title：进程 $pid 占着受保护的端口 $held，不动它"; continue; fi
-        if [[ "$only_tell" == true ]]; then
-            local how='直接结束（这个程序没有自己退出的入口）'
-            [[ "$name" == database ]] && how="先发 Ctrl+C 请它自己退出，最多等 $T_STOP 秒"
-            [[ "$name" == frontend ]] && how="先用 nginx -s quit 请它自己退出，最多等 $T_STOP 秒"
-            say "  会停 $title：进程 $pid（$(proc_name "$pid")，起于 $(state_get "$name" startedAt)，端口 $(service_port "$name")，程序 $(state_get "$name" exe)） —— $how"
+    for name in $(enabled_services); do
+        remaining_time 1 || die 6 '停机等待到期，没有停止服务'
+        port=$(service_port "$name")
+        owners=$(port_owners "$port")
+        if ! state_has "$name"; then
+            [[ -z "$owners" ]] || die 4 "$name 端口 $port 仍有监听，缺少本套启动记录，不认领或停止其他进程"
             continue
         fi
-        if stop_service "$name"; then stopped=$(( stopped + 1 )); else failed=$(( failed + 1 )); fi
+        pid=$(state_get "$name" pid)
+        if ! record_is_ours "$name"; then
+            if ! proc_alive "$pid" && [[ -z "$owners" ]]; then
+                say "  $name 进程 $pid 已退出，端口 $port 已释放"
+                [[ "$only_tell" == true ]] || state_forget "$name" || die 4 '无法更新状态文件'
+                continue
+            fi
+            die 4 "$name 进程失联或端口 $port 仍有监听。$RECORD_WHY，保留记录"
+        fi
+        if [[ "$(proc_exe "$pid")" != "$(service_exe "$name")" || "$(state_get "$name" port)" != "$port" ]]; then
+            die 4 "$name 进程 $pid 的程序或端口和当前配置不符，不动它"
+        fi
+        if held=$(protected_port_of "$pid"); then die 4 "$name 进程 $pid 占用受保护端口 $held，不动它"; fi
+        if [[ -n "$owners" && " ${owners//$'\n'/ } " != *" $pid "* ]]; then die 4 "$name 端口 $port 由其他进程监听，不动它"; fi
+        reversed=("$name" "${reversed[@]}")
+        down_trace "停机前 $name pid=$pid port=$port"
+        [[ "$only_tell" == true ]] && say "  会停 $(service_title "$name")：进程 $pid，端口 $port"
     done
     [[ "$only_tell" == true ]] && return 0
+    if [[ "$force" != true ]] && state_has backend; then wait_backend_idle; checked=true; fi
+    for name in "${reversed[@]}"; do
+        remaining_time 1 || die 4 "停机等待到期，已停 $stopped 个，保留其余服务"
+        # 关闭前端或数据服务时后台可能又接到任务。
+        if [[ "$name" == backend && "$checked" == true && "$stopped" -gt 0 ]]; then wait_backend_idle; fi
+        stop_service "$name" "$force" || die 4 "$name 未确认安全退出，停止后续操作。先运行 stack status 核对"
+        stopped=$(( stopped + 1 ))
+    done
     say "停了 $stopped 个。"
-    (( failed == 0 )) || die 1 "有 $failed 个服务没能停掉"
 }
 
 cmd_status() {
@@ -1669,17 +2053,20 @@ cmd_status() {
 
 # 冒烟：第 0 层看各服务在不在、通没通过检查；第 1 层问后端两个只读接口。不初始化、不生成模型。
 cmd_smoke() {
-    local level="$1" name total=0 failed=0 skipped=0
+    local level="$1" name total=0 failed=0 skipped=0 service_ok=true dbs=null health=null
     say "stack smoke —— $NAME（做到第 $level 层）"
     result() { local mark="$1"; total=$(( total + 1 )); [[ "$mark" == ✗ ]] && failed=$(( failed + 1 )); [[ "$mark" == – ]] && skipped=$(( skipped + 1 )); say "  第 $2 层  $mark $(pad "$3" 34)$4"; }
     for name in $(enabled_services); do
         service_state "$name"
         if [[ "$S_STATE" == ok ]]; then result ✓ 0 "$(service_title "$name")在跑并通过检查" "$S_VERSION${S_DETAIL:+；$S_DETAIL}"
-        else result ✗ 0 "$(service_title "$name")在跑并通过检查" "${S_REASON:-没在跑}"; fi
+        else service_ok=false; result ✗ 0 "$(service_title "$name")在跑并通过检查" "${S_REASON:-没在跑}"; fi
     done
     if http_get "$BACKEND_URL/api/v1/health" 8 && is_json "$HTTP_BODY"; then
-        local health="$HTTP_BODY" status; status=$(json_get "$health" '.status')
-        if [[ "$status" == ok ]]; then result ✓ 0 '后端自报健康' 'status=ok'
+        health="$HTTP_BODY"; local status; status=$(json_get "$health" '.status')
+        if [[ "$status" == ok ]] && "$JQ" -e '.mode != "setup" and .blocking_conditions == [] and .degraded_sections == [] and
+                .sul_db.connected == true and (.build_id | type == "string" and length > 0) and
+                (.storage_version.caught_up != false or .storage_version.stored == null) and
+                .mdb_closure.status != "degraded" and ([.mdb_closure.unresolved[]?.dbnums[]?] | length == 0)' <<<"$health" >/dev/null 2>&1; then result ✓ 0 '后端自报健康' 'status=ok'
         else result ✗ 0 '后端自报健康' "status=$status；降级项 [$(json_get "$health" '(.degraded_sections // []) | join(",")')]；阻断项 [$(json_get "$health" '(.blocking_conditions // []) | join(",")')]"; fi
         # 必备数据（SYST 等）：全部入库是 ✓；还在入库是「–」——等得到，不算没过；这种形态不入库、老后端没有这一格也是「–」；
         # 没有全部入库、结论不认识才是 ✗。
@@ -1712,13 +2099,15 @@ cmd_smoke() {
         fi
     fi
     if (( level >= 1 )); then
-        if http_get "$BACKEND_URL/api/v1/dbnums" 60 && is_json "$HTTP_BODY"; then
+        if http_get "$BACKEND_URL/api/v1/dbnums" 60 && "$JQ" -e '.dbnums | type == "array"' <<<"$HTTP_BODY" >/dev/null 2>&1; then
+            dbs="$HTTP_BODY"
             result ✓ 1 '后端的库列表读得出来' "$(json_get "$HTTP_BODY" '(.dbnums // []) | length') 个库"
-        else result ✗ 1 '后端的库列表读得出来' "GET /api/v1/dbnums → ${HTTP_ERROR:-应答不是 JSON}"; fi
+        else result ✗ 1 '后端的库列表读得出来' "GET /api/v1/dbnums → ${HTTP_ERROR:-缺少有效的 dbnums 数组}"; fi
         if http_get "$BACKEND_URL/api/review/health" 8; then result ✓ 1 '校审接口有应答' "$(limit_text "${HTTP_BODY//[$'\r\n']/}" 80)"
         else result ✗ 1 '校审接口有应答' "GET /api/review/health → $HTTP_ERROR"; fi
     fi
     say ''
+    show_diagnostics "$(diagnostics "$health" "$service_ok" "$dbs")"
     if (( failed > 0 )); then say "冒烟没过：$total 项里 $failed 项不通过。下一步：先运行 stack status 看服务是否都正常，再对照上面每一项后面的说明。"; return 5; fi
     if (( skipped > 0 )); then say "冒烟通过：$(( total - skipped )) 项通过，$skipped 项没法核对或不适用（标「–」的）。"; else say "冒烟通过：$total 项。"; fi
 }
@@ -1789,7 +2178,7 @@ cmd_start_one() {
     (( PROBLEMS == 0 )) || die 2 "没有起 $title：$FIRST_PROBLEM"
 
     case "$name" in
-        database) prepare_backend_files; mkdir -p "$DB_DATA_DIR" ;;
+        database) prepare_backend_files; ( umask 077; mkdir -p "$DB_DATA_DIR" ) || die 4 "无法创建数据库目录 $DB_DATA_DIR" ;;
         backend)
             if [[ "$DB_MANAGED" == true ]]; then
                 service_state database
@@ -1834,7 +2223,7 @@ cmd_stop_one() {
             else die 6 "后端正在忙：$reasons。没有停它；等它做完再停，确实要现在停就加 -Force"; fi
         fi
     fi
-    stop_service "$name" || die 4 "$title 没有停下来"
+    stop_service "$name" "$force" || die 4 "$title 没有停下来"
 }
 
 # ─────────────────────────── 房间重建（rooms-rebuild）与库初始化（init） ───────────────────────────
@@ -2076,6 +2465,27 @@ show_init_issue_summary() {
     done
 }
 
+# 设计库还要确认模型已追平。非设计库和旧后端可以省略模型进度。
+init_dbnum_ready() {
+    local doc="$1" db="$2"
+    printf '%s' "$doc" | "$JQ" -e --argjson d "$db" '
+        any((.dbnums // [])[]; .dbnum == $d and .initialized == true and
+            (if ((.db_type // "") | ascii_upcase) == "DESI"
+             then .model_verdict == "in_sync"
+             else (.model_verdict // "in_sync") as $v | ($v == "in_sync" or $v == "ok")
+             end))
+    ' >/dev/null 2>&1
+}
+
+# 授权失败不能靠轮询恢复。只输出库号和固定指引，不回显响应里的登录信息。
+login_required() {
+    [[ "$1" == 401 || "${2:-}" =~ site_access\.login|HTTP[[:space:]]*401|[Uu]nauthorized ]]
+}
+
+login_hint() {
+    say "  ✗ 库 $1 写入未获授权（HTTP 401 / site_access.login）。请重新登录普华，在监控面板配对，确认后仅重试未完成库。已有模型仍可查看，无需填写数据中心推送令牌。"
+}
+
 run_init() {
     local allow_degraded="$1"; shift
     local raw_dbs=("$@") dbs=() db
@@ -2094,7 +2504,10 @@ run_init() {
         return 0
     fi
     local list="${dbs[*]}"; say "初始化库 ${list// /、}（解析数据并生成这些库的模型）"
-    http_get "$BACKEND_URL/api/v1/dbnums" 60 && is_json "$HTTP_BODY" || die 4 '后端的库列表（GET /api/v1/dbnums）读不出来，没法初始化。运行 stack status 看后端是否正常'
+    if ! http_get "$BACKEND_URL/api/v1/dbnums" 60 || ! is_json "$HTTP_BODY"; then
+        login_required "$HTTP_STATUS" "$HTTP_BODY" && login_hint "$list"
+        die 4 '后端的库列表（GET /api/v1/dbnums）读不出来，没法初始化。运行 stack status 看后端是否正常'
+    fi
     local dbnums_doc="$HTTP_BODY" need=()
     for db in "${dbs[@]}"; do
         if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d)] | length')" == 0 ]]; then
@@ -2102,7 +2515,7 @@ run_init() {
             record_init_issue "$db" 'preflight' '' '不在后端库列表中（当前 MDB 未包含或库文件缺失）'
             continue
         fi
-        if [[ "$(printf '%s' "$dbnums_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" == 0 ]]; then
+        if ! init_dbnum_ready "$dbnums_doc" "$db"; then
             need+=("$db")
         else
             INIT_SUCCEEDED+=("$db")
@@ -2137,6 +2550,7 @@ run_init() {
 
     if [[ "$R_QUEUE_PAUSED" == true ]]; then
         if ! http_post "$BACKEND_URL/api/v1/queue/resume" '{}' 30; then
+            if login_required "$HTTP_STATUS" "$HTTP_BODY"; then login_hint "${need[*]}"; die 4 '未恢复出队，未提交初始化请求'; fi
             die 4 "后端的任务队列处于暂停状态（增量同步关着），临时恢复出队失败（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 200)"
         fi
         resumed=true
@@ -2144,13 +2558,30 @@ run_init() {
     fi
 
     local csv body; csv=$(IFS=,; printf '%s' "${need[*]}")
-    body=$("$JQ" -nc --arg p "$PROJECT_FOLDER" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
+    body=$("$JQ" -nc --arg p "$PROJECT_NAME" --argjson dbs "[$csv]" --argjson allow "$allow_degraded" \
         'if $allow then {project: $p, dbnums: $dbs, allow_degraded_rooms: true} else {project: $p, dbnums: $dbs} end')
     if ! http_post "$BACKEND_URL/api/v1/update/execute" "$body" 120; then
+        if login_required "$HTTP_STATUS" "$HTTP_BODY"; then
+            login_hint "${need[*]}"
+            for db in "${need[@]}"; do record_init_issue "$db" 'enqueue' '' '普华登录未授权'; done
+            restore_queue
+            show_init_issue_summary
+            return 0
+        fi
+        local error="$HTTP_ERROR"
         restore_queue
-        die 4 "后端没有接受初始化请求（$HTTP_ERROR）：$(limit_text "$HTTP_BODY" 300)"
+        die 4 "后端没有接受初始化请求（$error）"
     fi
     local exec_doc="$HTTP_BODY" enqueued w excluded_dbs=' '
+    local rejection
+    rejection=$("$JQ" -r '[.error,.message,.code,.reason] | map(select(.!=null)|tostring) | join(" ")' <<<"$exec_doc" 2>/dev/null)
+    if login_required 0 "$rejection"; then
+        login_hint "${need[*]}"
+        for db in "${need[@]}"; do record_init_issue "$db" 'enqueue' '' '普华登录未授权'; done
+        restore_queue
+        show_init_issue_summary
+        return 0
+    fi
     enqueued=$(printf '%s' "$exec_doc" | "$JQ" -r '(.enqueued // []) | map(select(. != null)) | length' 2>/dev/null || echo 0)
     local need_txt="${need[*]}"; say "  已请求初始化库 ${need_txt// /、}：入队 $enqueued 个批次（系统库和字典库按后端的设计一并处理）"
 
@@ -2162,6 +2593,7 @@ run_init() {
     local b_db b_reason
     while IFS=$'\t' read -r b_db b_reason; do
         [[ -z "$b_db" ]] && continue
+        if login_required 0 "$b_reason"; then login_hint "$b_db"; b_reason='普华登录未授权'; fi
         say "  ✗ 库 $b_db 被后端挡下（已跳过，继续其余库）：$(limit_text "$b_reason" 200)"
         if [[ " ${need[*]} " == *" $b_db "* ]]; then
             excluded_dbs+="$b_db "
@@ -2169,7 +2601,18 @@ run_init() {
         fi
     done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.blocked // [])[] | select(. != null and .dbnum != null) | "\(.dbnum)\t\((.reason // "") | .[0:240])"' 2>/dev/null)
 
-    while IFS= read -r w; do [[ -n "$w" ]] && say "  后端提示：$(limit_text "$w" 200)"; done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.warnings // [])[] | select(. != null and . != "")' 2>/dev/null)
+    while IFS= read -r w; do
+        if login_required 0 "$w"; then
+            if [[ "$w" =~ dbnum=([0-9]+) ]]; then
+                db=${BASH_REMATCH[1]}
+                if [[ " ${need[*]} " == *" $db "* && "$excluded_dbs" != *" $db "* ]]; then
+                    login_hint "$db"; excluded_dbs+="$db "; record_init_issue "$db" 'enqueue' '' '普华登录未授权'
+                fi
+            else
+                login_hint "${need[*]}"; restore_queue; die 4 '授权失败，请先核对已提交的任务'
+            fi
+        elif [[ -n "$w" ]]; then say "  后端提示：$(limit_text "$w" 200)"; fi
+    done < <(printf '%s' "$exec_doc" | "$JQ" -r '(.warnings // [])[] | select(. != null and . != "")' 2>/dev/null)
 
     local skipped=() skip_reason
     for db in "${need[@]}"; do
@@ -2225,8 +2668,11 @@ run_init() {
 
     local started=$SECONDS last_note=$SECONDS done_in_run=0 cur_doc=''
     while true; do
+        cur_doc=''
         if http_get "$BACKEND_URL/api/v1/dbnums" 30 && is_json "$HTTP_BODY"; then
             cur_doc="$HTTP_BODY"
+        elif login_required "$HTTP_STATUS" "$HTTP_BODY"; then
+            login_hint "${active[*]}"; restore_queue; die 4 '无法核对同步状态，先检查已有任务，不自动重试'
         fi
 
         if (( ${#active[@]} > 0 )); then
@@ -2239,7 +2685,11 @@ run_init() {
                     if http_get "$BACKEND_URL/api/v1/tasks/$enc_tid" 15 && is_json "$HTTP_BODY"; then
                         set_task_miss "$db" 0
                         st=$(printf '%s' "$HTTP_BODY" | "$JQ" -r '.state // ""' 2>/dev/null)
-                        if [[ "$st" == succeeded ]]; then
+                        if login_required "$HTTP_STATUS" "$HTTP_BODY"; then
+                            login_hint "$db"
+                            record_init_issue "$db" 'task' '' '普华登录未授权'
+                            newly_failed+="$db "
+                        elif [[ "$st" == succeeded ]] && init_dbnum_ready "$cur_doc" "$db"; then
                             INIT_SUCCEEDED+=("$db")
                             done_in_run=$(( done_in_run + 1 ))
                             newly_done+="$db "
@@ -2252,11 +2702,15 @@ run_init() {
                             newly_failed+="$db "
                         fi
                     else
+                        if login_required "$HTTP_STATUS" "$HTTP_BODY"; then
+                            login_hint "$db"; record_init_issue "$db" 'task' '' '普华登录未授权'
+                            newly_failed+="$db "; continue
+                        fi
                         miss=$(get_task_miss "$db")
                         miss=$(( miss + 1 ))
                         set_task_miss "$db" "$miss"
                         if (( miss >= 5 )); then
-                            if [[ -n "$cur_doc" && "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                            if [[ -n "$cur_doc" ]] && init_dbnum_ready "$cur_doc" "$db"; then
                                 INIT_SUCCEEDED+=("$db")
                                 done_in_run=$(( done_in_run + 1 ))
                                 newly_done+="$db "
@@ -2280,6 +2734,7 @@ run_init() {
                     while IFS=$'\x1f' read -r f_db f_tid f_msg; do
                         [[ -z "$f_db" ]] && continue
                         [[ "$newly_failed" == *" $f_db "* ]] && continue
+                        if login_required 0 "$f_msg"; then login_hint "$f_db"; f_msg='普华登录未授权'; f_tid=''; fi
                         say "  ✗ 库 $f_db 初始化失败${f_tid:+（任务 $f_tid）}，已跳过：$(limit_text "$f_msg" 240)"
                         record_init_issue "$f_db" 'task' "$f_tid" "${f_msg:-后端没有给出原因}"
                         newly_failed+="$f_db "
@@ -2305,7 +2760,7 @@ run_init() {
                 if [[ -n "$cur_doc" ]]; then
                     for db in "${no_tid[@]}"; do
                         [[ "$newly_failed" == *" $db "* ]] && continue
-                        if [[ "$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '[(.dbnums // [])[] | select(.dbnum == $d and .initialized == true)] | length')" != 0 ]]; then
+                        if init_dbnum_ready "$cur_doc" "$db"; then
                             INIT_SUCCEEDED+=("$db")
                             done_in_run=$(( done_in_run + 1 ))
                             newly_done+="$db "
@@ -2325,6 +2780,7 @@ run_init() {
                 while IFS=$'\x1f' read -r q_db q_tid q_msg; do
                     [[ -z "$q_db" ]] && continue
                     [[ "$newly_failed" == *" $q_db "* ]] && continue
+                    if login_required 0 "$q_msg"; then login_hint "$q_db"; q_msg='普华登录未授权'; q_tid=''; fi
                     say "  ✗ 库 $q_db 因前置依赖阻塞已跳过：$(limit_text "$q_msg" 240)"
                     record_init_issue "$q_db" 'prerequisite' "$q_tid" "${q_msg:-前置系统库/依赖任务失败}"
                     newly_failed+="$q_db "
@@ -2376,7 +2832,7 @@ run_init() {
                 if [[ "${ig_rest%%|*}" == prerequisite ]]; then ig_dbs+=("${ig_item%%|*}"); fi
             done
             if (( ${#ig_dbs[@]} > 0 )); then ig_json="[$(IFS=,; printf '%s' "${ig_dbs[*]}")]"; fi
-            backend_busy "$ig_json"
+            if (( done_in_run > 0 )); then backend_busy "$ig_json"; fi
             if (( done_in_run == 0 )) || [[ "$BUSY_KNOWN" == true && -z "$BUSY_REASONS" ]]; then
                 restore_queue
                 if (( ${#INIT_ISSUES[@]} == 0 )); then
@@ -2388,7 +2844,7 @@ run_init() {
                     say "  ✗ 初始化结束（未成功，$(( SECONDS - started )) 秒）"
                     show_init_issue_summary
                 fi
-                if [[ -n "$cur_doc" ]] && (( ${#INIT_SUCCEEDED[@]} > 0 )); then
+                if [[ -n "$cur_doc" ]] && (( done_in_run > 0 )); then
                     for db in "${INIT_SUCCEEDED[@]}"; do
                         local line_info
                         line_info=$(printf '%s' "$cur_doc" | "$JQ" -r --argjson d "$db" '(.dbnums // [])[] | select(.dbnum == $d) | "    库 \($d)：数据到会话 \(.applied_sesno)（库文件最新 \(.file_latest_sesno)）；模型 \(.model_verdict)；现在从 \(.model_source) 取模型"' 2>/dev/null)
@@ -2421,7 +2877,7 @@ cmd_init() {
         for item in "${INIT_ISSUES[@]}"; do issue_dbs+=("${item%%|*}"); done
         local issue_txt="${issue_dbs[*]}"
         if (( ${#INIT_SUCCEEDED[@]} > 0 )); then
-            say "⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个，跳过或失败 ${#INIT_ISSUES[@]} 个（${issue_txt// /、}）。仅重试失败库：./stack.sh init $issue_txt"
+            say "⚠ 初始化部分完成：成功 ${#INIT_SUCCEEDED[@]} 个，跳过或失败 ${#INIT_ISSUES[@]} 个（${issue_txt// /、}）。仅重试失败库：监控面板配对后重试库 $issue_txt"
             return 7
         fi
         die 4 "库 ${issue_txt// /、} 没有初始化成功"
@@ -2440,10 +2896,11 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   doctor                      只检查，不起任何服务：配置、程序和版本、端口、内存和磁盘
   up [-NoInit]                按数据库、后端、前端的顺序起；已经在跑的不动
   down [-Force]               反序停。后端在忙、或问不到它忙不忙时什么都不停，加 -Force 才停
+  down --wait-seconds N       等待空闲和各服务退出合计最多 N 秒，超时保留现场，不自动强停
   down -WhatIf                只说会停哪些，不动手
   start <服务>                只起一个：database、backend、rs_server 或 frontend。起后端之前数据库要已经在跑
   stop <服务> [-Force]        只停一个。停后端时它在忙、或问不到它忙不忙就不停，加 -Force 才停
-  restart <服务>              停了再起。停的那一步等于 stop -Force：后端在忙也照停
+  restart <服务> [-Force]     停了再起。默认忙时不停止后端
   init <库号…> [-AllowDegradedRooms]
                               把点名的库解析进数据库并生成模型；房间模型有缺口时加 -AllowDegradedRooms 才继续
   rooms-rebuild               重新初始化房间参照模型，并跟踪后端回执等到就绪或报出原因
@@ -2452,7 +2909,7 @@ stack.sh $STACK_VERSION —— 读一份配置，把数据库、后端、前端�
   help                        这段说明
 
 退出码
-  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端在忙，什么都没停；7 初始化部分完成（有部分库失败或跳过，其余库已完成）
+  0 成功；2 配置或预检有问题；3 另一个 stack 命令在跑；4 服务没起好、没停下来、必备数据未入全或初始化/房间重建未成；5 状态或冒烟有不正常的；6 后端忙、状态未知或等待空闲超时；7 初始化部分完成（有部分库失败或跳过，其余库已完成）
 
 这一版没有的（Windows 的 stack.ps1 有）
   watch、prepare、config、开发档前端。
@@ -2462,12 +2919,19 @@ HELP
 # ─────────────────────────── 主流程 ───────────────────────────
 
 main() {
+    local DOWN_START='' DOWN_END='' wait_seconds=''
+    local invoked
     local command='help' target='' config='' force=false as_json=false only_tell=false no_init=false allow_degraded=false level=1 extra=() init_dbs=()
     if (( $# > 0 )) && [[ "$1" != -* ]]; then command="${1,,}"; shift; fi
+    if [[ "$command" == down ]]; then monotonic_cs; invoked=$NOW_CS; fi
     while (( $# > 0 )); do
         case "${1,,}" in
             -config|--config) [[ $# -ge 2 ]] || die 2 '-Config 后面要跟配置文件的路径'; config="$2"; shift ;;
             -force|--force) force=true ;;
+            --wait-seconds)
+                [[ "$command" == down && -z "$wait_seconds" && ${2:-} =~ ^[1-9][0-9]{0,4}$ ]] && (( $2 <= 86400 )) ||
+                    die 2 '仅 down 可用一次 --wait-seconds，后面写 1 到 86400 的整数秒'
+                wait_seconds="$2"; shift ;;
             -json|--json) as_json=true ;;
             -whatif|-dryrun|--dry-run|--what-if) only_tell=true ;;
             -noinit|--no-init) no_init=true ;;
@@ -2507,11 +2971,18 @@ main() {
     esac
     if (( ${#extra[@]} > 0 )); then printf '%s\n' "不认识的参数：${extra[*]}。认识的有 -Config、-Force、-Json、-WhatIf（-DryRun）、-NoInit、-AllowDegradedRooms、-Level；init 后面跟正整数库号。用法见 stack.sh help。" >&2; exit 2; fi
 
+    if [[ "$command" == down ]]; then
+        DOWN_START=$invoked
+        if [[ -n "$wait_seconds" ]]; then
+            [[ "$force" == false && "$only_tell" == false ]] || die 2 '--wait-seconds 不能与 -Force 或 -WhatIf 同用'
+            DOWN_END=$((invoked + wait_seconds * 100))
+        fi
+    fi
     [[ -n "$config" ]] || config="$PWD/stack.toml"
     # 安装包里带的是 stack.default.toml；stack.toml 是用户自己的那一份，包里没有。第一次运行时照缺省配置拷一份出来，然后停下。
     if [[ ! -f "$config" && "$(basename "$config")" == stack.toml && -f "$(dirname "$config")/stack.default.toml" ]]; then
         if [[ "$command" == up || "$command" == doctor ]]; then
-            cp -- "$(dirname "$config")/stack.default.toml" "$config"
+            ( umask 077; cp -- "$(dirname "$config")/stack.default.toml" "$config" ) || die 2 "无法创建 $config"
             printf '%s\n' "第一次运行：这里还没有 stack.toml，已经照 stack.default.toml 生成了一份：$config" \
                 '请先打开它，把最上面 [project] 一节改成你的工程（E3D 工程根目录、项目名、项目编码、E3D 版本、MDB），保存；' \
                 '然后再运行一次。这一次什么都没有起。' \
@@ -2540,7 +3011,7 @@ main() {
         down) cmd_down "$only_tell" "$force" ;;
         start) cmd_start_one "$target" ;;
         stop) cmd_stop_one "$target" "$force" ;;
-        restart) cmd_stop_one "$target" true; cmd_start_one "$target" ;;
+        restart) cmd_stop_one "$target" "$force"; cmd_start_one "$target" ;;
         init) cmd_init "$allow_degraded" "${init_dbs[@]}" || code=$? ;;
         rooms-rebuild) cmd_rooms_rebuild || code=$? ;;
         status) cmd_status "$as_json" || code=$? ;;

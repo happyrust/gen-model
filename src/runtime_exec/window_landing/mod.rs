@@ -479,12 +479,25 @@ mod tests {
         assert_eq!(actual, expected, "窗口产物落出来的数据面必须与逐段直写逐表相等");
     }
 
+    async fn room_member_epoch(db: &Surreal<Any>) -> u64 {
+        let mut response = db
+            .query("SELECT VALUE `value` FROM ONLY room_member_epoch:current;")
+            .await
+            .expect("读取房间归属版本")
+            .check()
+            .expect("查询房间归属版本");
+        response
+            .take::<Option<u64>>(0)
+            .expect("解析房间归属版本")
+            .expect("已提交的窗口应有房间归属版本")
+    }
+
     #[tokio::test]
     async fn landing_the_same_window_twice_converges() {
         let db = prepared_db("twice").await;
         let option = DbOption::default();
         let window = artifact();
-        land_increment_window(
+        let first = land_increment_window(
             &db,
             &option,
             1,
@@ -493,8 +506,11 @@ mod tests {
         )
         .await
         .expect("first");
+        let first_epoch = room_member_epoch(&db).await;
+        assert!(first.element_transactions > 0);
+        assert_eq!(first_epoch, first.element_transactions as u64);
         let once = snapshot_data_tables(&db).await.expect("snapshot");
-        land_increment_window(
+        let second = land_increment_window(
             &db,
             &option,
             1,
@@ -505,6 +521,12 @@ mod tests {
         .expect("second");
         let twice = snapshot_data_tables(&db).await.expect("snapshot");
         assert_eq!(twice, once);
+        assert_eq!(second.element_transactions, first.element_transactions);
+        assert_eq!(
+            room_member_epoch(&db).await,
+            first_epoch + second.element_transactions as u64,
+            "业务行重放应收敛，房间归属版本仍应逐事务递增"
+        );
     }
 
     #[tokio::test]

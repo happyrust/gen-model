@@ -61,5 +61,27 @@ fn unit_task(attempts: u32, root_refno: &str) -> UnitTask {
     }
 }
 
+fn model_receipt_fixture() -> DataBatchTaskResult {
+    DataBatchTaskResult {
+        project: "AvevaMarineSample".into(),
+        status: ManualUpdateStatus::Success,
+        batch: None,
+        units: Vec::new(),
+        warnings: Vec::new(),
+        model_progress: Default::default(),
+        model_verdict: Some("in_sync".into()),
+        model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
+        remainder_task_id: None,
+        source_handoff: None,
+        keep_marker: false,
+        model_phase: ModelPhase::Skipped,
+        model_execution: ModelExecution::default(),
+        room_recompute: None,
+        room_generation_at_start: None,
+        room_calculator: None,
+        consumed_handoff_generation: None,
+    }
+}
+
 mod part1;
 mod part2;

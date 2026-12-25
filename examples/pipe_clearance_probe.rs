@@ -1,6 +1,6 @@
 //! Analytic finite-cylinder references through the production surface kernel.
 //! Developer geometry evidence; does not substitute professional E3D/ISO acceptance.
-use aios_database::fast_model::surface_clearance::{
+use aios_surface_clearance::{
     LeafMesh, SurfaceClearanceOptions, surface_clearance,
 };
 use parry3d::{
@@ -162,19 +162,13 @@ fn main() -> anyhow::Result<()> {
 
 fn check_candidates() -> anyhow::Result<()> {
     use aios_core::{RefU64, RefnoEnum, accel_tree::acceleration_tree::RStarBoundingBox};
-    use aios_database::fast_model::{
-        model_memory_store::{
-            ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
-            RootReceipt,
-        },
-        spatial_branches::assemble,
-        spatial_query::{
+    use aios_database::{spatial::branches::assemble, spatial::query::{
             Candidate, Center, CenterSource, ElementAttributes, RawSpatialQuery, Scan,
             SpatialQueryParams,
-        },
-        spatial_state::SpatialTreeState,
-        spatial_tube_index::TubeIndexState,
-    };
+        }, spatial::state::SpatialTreeState, spatial::tube_index::TubeIndexState, model::memory_store::{
+            ModelMemoryStore, ProjectedGeometry, ProjectedShape, ProjectionCommit, ProjectionScope,
+            RootReceipt,
+        }};
     use e3d_model::elmodl::GeometryId;
     use parry3d::bounding_volume::Aabb;
     use std::collections::{HashMap, HashSet};
@@ -253,7 +247,7 @@ fn check_candidates() -> anyhow::Result<()> {
     let mut invalid = commit(6, [0.0; 3], [50.0; 3]);
     let tube_ref = invalid.upserts[0].source_refno;
     invalid.upserts[0].tube = Some(
-        aios_database::fast_model::model_memory_store::ProjectedTube {
+        aios_database::model::memory_store::ProjectedTube {
             route_ordinal: 0,
             from: tube_ref,
             to: tube_ref,

@@ -18,6 +18,7 @@ pub mod stall;
 pub mod statement_check;
 pub mod surreal_exec;
 pub mod surql;
+pub mod model_completion;
 pub mod task_end;
 pub mod tree_idx_sql;
 pub mod tx_limits;
@@ -32,7 +33,7 @@ pub use effects::{
     AbsorbedQueuedMeta, AdoptedRow, AppliedWatermark, BlockedDbnum, ControlEffect,
     ControlPlaneConfig, DbnumIngestState, DiscoveredBatch, DispatchOutcome, EnqueueOutcome,
     EnqueuedBatchInfo, FrozenBatch, LinkGateState, ManualEnqueueOptions, ManualEnqueueReceipt,
-    ModelRetryReleased, NodeOrigin, QueueRow, RegenRoot, ShadowedCandidate, TaskRowCells,
+    ModelRetryReleased, NodeOrigin, QueueRow, RegenRoot, ReinitCause, ShadowedCandidate, TaskRowCells,
 };
 pub use failure::{
     BackoffVerdict, BatchFailurePeek, DATA_BATCH_PARK_AFTER, DataBatchOutcome, DataFailureBooking,
@@ -51,4 +52,4 @@ pub use scope::{
     DebugTraceBuffer, Origin, TRACE_PREFIX, TracePoint, WATCH_CONFIG_KEY, WATCH_SWITCH, WatchPolicy,
     parse_debug_dbnums, parse_dbnum_list, parse_watch_dbnums,
 };
-pub use stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallRowContext};
+pub use stall::{FILE_PREFIX as STALL_FILE_PREFIX, StallGateContext, StallRowContext};

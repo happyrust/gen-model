@@ -1,0 +1,21 @@
+{
+  "replay_ams8000_interrupted_model_write": 3,
+  "harness::continuous::continuous_updates_during_multi_db_saves": 3,
+  "replay_ams8000_rebuild_replaced": 3,
+  "replay_ams8000_rebuild_rollback": 3,
+  "replay_ams8000_room_pending_restart": 5,
+  "harness::continuous::continuous_updates_during_room_saves": 5,
+  "replay_ams8000_rebuild_restart": 5,
+  "replay_ams8000_rebuild_advance": 3,
+  "replay_ams8000_rebuild_paused": 3,
+  "replay_ams8000_equi_move_chain": 5,
+  "replay_ams8000_stress_freeze_race_rollback_storm": 5,
+  "replay_ams7741_merge_window": 3,
+  "replay_ams8000_interrupted_write": 3,
+  "replay_ams8000_equi_room_cross": 3,
+  "replay_db8000_two_delete": 3,
+  "replay_ams8000_merged_rebuild_failure": 2,
+  "replay_ams8000_rollback_recovered_merged_rebuild": 1,
+  "replay_ams8000_merged_rebuild": 1,
+  "replay_ams8000_room_model_disabled_restart": 1
+}

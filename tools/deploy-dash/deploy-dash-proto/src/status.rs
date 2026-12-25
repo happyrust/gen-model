@@ -174,6 +174,8 @@ pub struct DiskStatus {
 /// 后端 `/api/v1/health` 的摘要（面板 `model::BackendHealth`）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendHealth {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::RuntimeResources>,
     pub status: String,
     pub degraded_sections: Vec<String>,
     pub mdb_closure_status: String,
@@ -521,9 +523,14 @@ pub struct PrereqProgress {
 /// 近 24 小时做完的一个数据任务（Spec 041）。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoneRow {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub task_id: String,
     pub dbnum: u32,
-    /// 没失败（后端 `succeeded` / `partial`）。
+    /// 整个任务成功。部分完成仍计入失败统计。
     pub ok: bool,
+    /// 匹配当前库和会话窗口的入库回执，旧代理缺席。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_applied: Option<bool>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub intent: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -2,7 +2,7 @@
 // 旧的 collabKpi(tone, label, value, unit, foot)：工程列表和组状态顶上的指标卡，tone 是 ok / warn / bad 或空
 import { computed } from 'vue';
 
-const props = defineProps<{ tone: string; label: string; value: string | number; unit?: string; foot: string }>();
+const props = defineProps<{ tone?: string; label: string; value: string | number; unit?: string; foot: string }>();
 const toneCls = computed(() => (props.tone === 'bad' || props.tone === 'warn' || props.tone === 'ok' ? 'ct-kpi-' + props.tone : ''));
 </script>
 

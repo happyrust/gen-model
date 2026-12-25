@@ -34,11 +34,11 @@ use crate::runtime_exec::increment_host::{
 };
 use crate::e3d_direct::project_paths::{MountState, path_starts_with};
 use crate::store_ops::sesno_range::COLD_START_DB_TYPES;
+use crate::runtime_exec::candidate_probe::{probe_in_batches, try_probe_in_batches};
 use crate::runtime_exec::sweep_log;
 use crate::runtime_exec::db_manager_host::AiosDBManager;
 use crate::e3d_direct::update_scope::UpdateScope;
-use crate::fast_model::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
-use crate::fast_model::*;
+use crate::spatial::aabb_refresh::update_inst_relate_aabbs_by_refnos_incremental;
 use tracing_subscriber::fmt::format;
 
 use crate::consts::PDMS_ELEMENTS_TABLE;
@@ -250,27 +250,23 @@ pub(crate) const QUERY_BATCH_SIZE: usize = 20;
 /// 只认监控目录的**直属**文件。
 pub(crate) const INGEST_MAX_DEPTH: usize = 1;
 
-/// PollWatcher 子集观察轮的默认间隔（秒），`AIOS_WATCH_POLL_SECS` 覆盖。
-/// poll 线程是**整轮 rescan 跑完之后**才 `recv_timeout(interval)`（`poll.rs` 里那句
-/// TODO 说的正是 v7 曾想从 delay 里减掉扫描耗时、至今没减）。所以真实周期是
-/// 而每条候选事件今天都会换来一轮完整清单重扫。一次 SAVEWORK 碰 K 个库文件就是
+/// PollWatcher 每次扫描后再等这段时间，独立于本地原生事件。
 pub(crate) const DEFAULT_WATCH_POLL_SECS: u64 = 30;
 
 /// 周期对账整面重扫的默认间隔（秒），`AIOS_WATCH_RECONCILE_SECS` 覆盖，0 = 关闭。
 pub(crate) const DEFAULT_WATCH_RECONCILE_SECS: u64 = 300;
 
-/// 两轮 watch 触发的完整重扫之间的最小间隔（秒），`AIOS_WATCH_MIN_SWEEP_GAP_SECS`
+/// 共享目录、整面重扫和显式开关沿用的最小间隔（秒）。
 pub(crate) const DEFAULT_WATCH_MIN_SWEEP_GAP_SECS: u64 = 5;
 
-/// watch 事件触发完整重扫的限频闸：首事件立刻开一轮，闸内的后续变化攒成一位脏，
-/// 事件之间没有任何合并，而每条候选事件今天都换来一轮完整清单重扫。一次 SAVEWORK
+/// 首事件立刻开一轮，间隔内的后续变化合并到下一轮。
 #[derive(Debug, Default)]
 pub(crate) struct WatchSweepGate {
     pub(crate) dirty: bool,
     pub(crate) last_run: Option<Instant>,
 }
 
-/// 回调攒给事件循环的东西：变化过的候选路径与监控器自身报的错，**只用于日志**。
+/// 回调和事件循环共用有界路径集合，超出容量时整面核对。
 /// 为什么不在回调里直接 `println!`：回调是在 notify 的两把锁内同步执行的，而
 /// `println!` 要拿 stdout 锁——输出被重定向到一个没人读的管道时它会阻塞，于是又凑
 /// 出与旧 `block_on(send)` 同一类的死锁。这里换成一段没有任何 I/O 的短临界区。
@@ -278,6 +274,7 @@ pub(crate) struct WatchSweepGate {
 pub(crate) struct WatchPendingNotes {
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) errors: Vec<String>,
+    pub(crate) rescan: bool,
 }
 
 impl WatchPendingNotes {
@@ -286,11 +283,24 @@ impl WatchPendingNotes {
 
     pub(crate) fn note_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         for path in paths {
-            if self.paths.len() >= Self::MAX_PATHS {
+            if self.paths.len() >= Self::MAX_PATHS && !self.paths.contains(path) {
+                self.rescan = true;
                 break;
             }
             self.paths.insert(path.clone());
         }
+    }
+
+    pub(crate) fn merge(&mut self, incoming: Self, watched: &HashSet<String>) {
+        for error in incoming.errors {
+            println!("文件监控错误: {error}");
+        }
+        self.rescan |= incoming.rescan;
+        self.note_paths(incoming.paths.iter().filter(|path| !is_watched_dir_path(path, watched)));
+    }
+
+    pub(crate) fn has_changes(&self) -> bool {
+        self.rescan || !self.paths.is_empty()
     }
 
     pub(crate) fn note_error(&mut self, error: String) {
@@ -345,10 +355,6 @@ pub(crate) use aios_increment::discovery::{
 /// 主动库头探测单轮最多探测的文件数（按活跃度排序截断，避免无边界 SMB 读）。
 pub(crate) const MAX_HEADER_PROBE_PATHS: usize = 32;
 
-pub(crate) fn native_events_enabled() -> bool {
-    parse_native_events_flag(std::env::var("AIOS_WATCH_NATIVE_EVENTS").ok().as_deref())
-}
-
 pub(crate) fn watch_settle_duration() -> std::time::Duration {
     std::time::Duration::from_millis(parse_watch_settle_ms(
         std::env::var("AIOS_WATCH_SETTLE_MS").ok().as_deref(),
@@ -393,29 +399,34 @@ pub(crate) fn landing_window_blocks(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn handle_native_watch_event(
+pub(crate) fn handle_watch_event(
     res: notify::Result<notify::Event>,
     notes: &std::sync::Mutex<WatchPendingNotes>,
     signal_tx: &tokio::sync::mpsc::Sender<()>,
     watched_dir_keys: Option<&std::sync::RwLock<HashSet<String>>>,
 ) {
-    let mut pending = notes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Linux 监控目录在读库时也会发打开/关闭事件，先过滤再拿锁。
+    let pending = || notes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let event = match res {
         Ok(event) => event,
         Err(error) => {
-            pending.note_error(format!("{error:?}"));
-            drop(pending);
+            pending().note_error(format!("{error:?}"));
             let _ = signal_tx.try_send(());
             return;
         }
     };
+    // 例如 inotify 队列溢出，事件可能没有任何路径。
+    if event.need_rescan() {
+        pending().rescan = true;
+        let _ = signal_tx.try_send(());
+        return;
+    }
     let data_changed = matches!(
         event.kind,
         notify::EventKind::Create(_)
             | notify::EventKind::Modify(_)
             | notify::EventKind::Remove(_)
+            | notify::EventKind::Access(notify::event::AccessKind::Close(notify::event::AccessMode::Write))
     );
     if !data_changed {
         return;
@@ -431,8 +442,8 @@ pub(crate) fn handle_native_watch_event(
     let Some(first) = candidates.next() else {
         return;
     };
-    pending.note_paths(std::iter::once(first).chain(candidates));
-    drop(pending);
+    pending().note_paths(std::iter::once(first).chain(candidates));
+    // 通道满说明已有待处理信号，路径已合并到 notes。
     let _ = signal_tx.try_send(());
 }
 
@@ -450,7 +461,7 @@ pub(crate) fn build_native_watcher_with_watched_dirs(
 ) -> notify::Result<RecommendedWatcher> {
     RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
-            handle_native_watch_event(res, &notes, &signal_tx, watched_dir_keys.as_deref());
+            handle_watch_event(res, &notes, &signal_tx, watched_dir_keys.as_deref());
         },
         Config::default(),
     )
@@ -591,12 +602,13 @@ pub(crate) fn update_probe_candidate_sesno(path: &Path, sesno: u32) {
 }
 
 pub(crate) fn select_header_probe_targets(
+    state: &mut HeaderProbeState,
     increment: &IncrementHost,
     candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
     poll_dirs: &[PathBuf],
     max_paths: usize,
 ) -> Vec<(PathBuf, Option<u32>, u64)> {
-    if poll_dirs.is_empty() || max_paths == 0 {
+    if max_paths == 0 {
         return Vec::new();
     }
     let mut ranked: Vec<(u8, &PathBuf, Option<u32>, u64)> = candidates
@@ -620,20 +632,66 @@ pub(crate) fn select_header_probe_targets(
             (tier, path, cand.sesno, cand.rev)
         })
         .collect();
+    let eligible: HashSet<_> = ranked.iter().map(|row| row.1.as_path()).collect();
+    state.last_sesnos.retain(|path, _| eligible.contains(path.as_path()));
+    state.intervals.retain(|path, _| eligible.contains(path.as_path()));
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-    ranked
-        .into_iter()
-        .take(max_paths)
-        .map(|(_, path, sesno, rev)| (path.clone(), sesno, rev))
-        .collect()
+    // 用排序键而非数组下标续扫，目录变化和读取错误都不重置轮次。
+    let start = state.cursor.as_ref().map_or(0, |(tier, path)| {
+        ranked.partition_point(|row| (row.0, row.1) <= (*tier, path))
+    });
+    ranked.rotate_left(start);
+    ranked.truncate(max_paths);
+    // 空轮也清理移出范围的缓存，但恢复后要从上次选中的排序键继续。
+    if let Some((tier, path, ..)) = ranked.last().copied() {
+        state.cursor = Some((tier, path.clone()));
+    }
+    let now = Instant::now();
+    for &(_, path, _, _) in &ranked {
+        let entry = state.intervals.entry(path.clone()).or_insert((now, 0));
+        let gap = now.duration_since(entry.0).as_millis();
+        entry.0 = now;
+        if gap > entry.1 {
+            entry.1 = gap;
+            log::debug!(
+                "[header-probe] dbnum={} max_gap_ms={gap}", candidates[path].db_no,
+            );
+        }
+    }
+    ranked.into_iter().map(|(_, path, sesno, rev)| (path.clone(), sesno, rev)).collect()
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct HeaderProbeState {
+    cursor: Option<(u8, PathBuf)>,
+    // 计的是选中间隔，包括上次文件头读取失败的情况。只保留当前监听范围。
+    intervals: HashMap<PathBuf, (Instant, u128)>,
     pub(crate) last_sesnos: HashMap<PathBuf, (u32, u64)>,
 }
 
 impl HeaderProbeState {
+    /// 读取期间扫描可能刷新同一路径。仅把本轮仍有效的版本写回观察缓存。
+    pub(crate) fn finish_round(
+        &mut self,
+        targets: Vec<(PathBuf, Option<u32>, u64)>,
+        mut heads: PrefetchedSesnos,
+        candidates: &BTreeMap<PathBuf, CachedProbeCandidate>,
+    ) -> Vec<PathBuf> {
+        let mut current = Vec::with_capacity(targets.len());
+        for (path, known, rev) in targets {
+            if candidates.get(&path).is_none_or(|candidate| candidate.rev != rev) {
+                continue;
+            }
+            if let Some(sesno) = known {
+                self.sync_from_cached(&path, sesno, rev);
+            }
+            if let Some(result) = heads.remove(&path) {
+                current.push((path, result));
+            }
+        }
+        self.apply_probe_results(current)
+    }
+
     pub(crate) fn sync_from_cached(&mut self, path: &Path, sesno: u32, rev: u64) {
         match self.last_sesnos.get_mut(path) {
             Some((known_sesno, known_rev)) if rev > *known_rev => {
@@ -669,6 +727,48 @@ impl HeaderProbeState {
         }
         changed.sort();
         changed
+    }
+}
+
+/// 用隔离 AMS 工程实读三个库头。只验证生产选择器和读取路径，不推断共享盘延迟。
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires AIOS_REPLAY_PROJECT_ROOT with isolated AMS files"]
+async fn ams_header_probe_measures_each_selected_database() {
+    let dir = PathBuf::from(std::env::var_os("AIOS_REPLAY_PROJECT_ROOT").expect("AMS 影子工程"))
+        .join("AvevaMarineSample/ams000");
+    let host = IncrementHost::for_tests();
+    let mut state = HeaderProbeState::default();
+    let mut candidates = BTreeMap::new();
+    for db_no in [7741, 7997, 8000] {
+        let path = dir.join(format!("ams{db_no}_0001"));
+        let sesno = db_file_header::latest_sesno(&path).expect("读取起始会话");
+        candidates.insert(path, CachedProbeCandidate {
+            db_type: "DESI".into(),
+            db_no,
+            in_scope: true,
+            sesno: Some(sesno),
+            rev: 1,
+        });
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    for _ in 0..6 {
+        tick.tick().await;
+        let selected = select_header_probe_targets(
+            &mut state, &host, &candidates, std::slice::from_ref(&dir), MAX_HEADER_PROBE_PATHS,
+        );
+        assert_eq!(selected.len(), candidates.len());
+        let heads = prefetch_latest_sesnos(selected.into_iter().map(|row| row.0).collect()).await;
+        for (path, expected) in &candidates {
+            assert_eq!(heads[path].as_ref().ok(), expected.sesno.as_ref());
+        }
+        assert!(state.apply_probe_results(heads.into_iter().collect()).is_empty());
+    }
+    for (path, db) in candidates {
+        let max_ms = state.intervals[&path].1;
+        assert!(max_ms > 0);
+        eprintln!("[header-probe] dbnum={} max_gap_ms={max_ms} rounds=6", db.db_no);
     }
 }
 
@@ -1193,7 +1293,7 @@ pub(crate) fn take_test_header_read_panic(path: &Path) -> bool {
 }
 
 /// 枚举监控目录、收集候选文件并**并发**读基础头与文件大小——整个收集是同步文件 I/O，
-/// 在 blocking 池里做；逐文件读头与一次 `metadata()` 用 join_all 并发（排序在内存中
+/// 在 blocking 池里做；分组并发读头，每个文件只查一次元数据（排序在内存中
 /// 按文件大小降序，大文件优先，不在 `WalkDir::sort_by` 期间重复调 `metadata()`）。
 pub(crate) async fn collect_dir_sweep_facts(
     watch_dirs: &[PathBuf],
@@ -1201,7 +1301,7 @@ pub(crate) async fn collect_dir_sweep_facts(
 ) -> anyhow::Result<Vec<DirSweepFacts>> {
     let dirs = watch_dirs.to_vec();
     let origin_owned = origin.to_string();
-    let mut facts = match tokio::task::spawn_blocking(move || {
+    let mut facts = match try_remote_io(move || {
         #[cfg(test)]
         if take_test_dir_sweep_panic(&dirs) {
             panic!("injected blocking dir enumeration panic for test");
@@ -1249,48 +1349,43 @@ pub(crate) async fn collect_dir_sweep_facts(
             anyhow::bail!("目录枚举线程异常退出（{origin}）: {error}");
         }
     };
-    // 并发读头 + 单次 metadata：每个文件一个 try_remote_io future（permit 排队 + blocking 执行），
-    // SMB 并发度由闸封顶；任一阻塞读头线程异常退出时整轮返回错误，不降级成空清单。
-    let mut handles = Vec::new();
-    for dir in &facts {
-        for candidate in &dir.candidates {
-            let path = candidate.path.clone();
-            handles.push(try_remote_io(move || {
-                #[cfg(test)]
-                if take_test_header_read_panic(&path) {
-                    panic!("injected blocking header read panic for test");
-                }
-                // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 10s 元数据缓存跳过；
-                let info = try_parse_db_basic_info(&path);
-                let (file_size, modified, modified_ms) = if info.is_some() {
-                    fs::metadata(&path)
-                        .map(|m| {
-                            (
-                                m.len(),
-                                m.modified().ok(),
-                                crate::model_domain::cata_closure::metadata_modified_ms(&m),
-                            )
-                        })
-                        .unwrap_or((0, None, None))
-                } else {
-                    (0, None, None)
-                };
-                record_candidate_basic_info(&path, file_size, modified, info.as_ref());
-                (file_size, modified_ms, info)
-            }));
+    // 并发读头 + 单次 metadata。线程异常必须上报整轮失败，不能装入部分清单。
+    let paths = facts
+        .iter()
+        .flat_map(|dir| dir.candidates.iter().map(|candidate| candidate.path.clone()))
+        .collect();
+    let headers = try_probe_in_batches(paths, |path| {
+        #[cfg(test)]
+        if take_test_header_read_panic(&path) {
+            panic!("injected blocking header read panic for test");
         }
-    }
-    let mut results = futures::future::join_all(handles).await.into_iter();
+        // 权威整扫永远真读磁盘 60 字节基础头，不因 SMB 元数据缓存跳过。
+        let info = try_parse_db_basic_info(&path);
+        let (file_size, modified, modified_ms) = if info.is_some() {
+            fs::metadata(&path)
+                .map(|m| {
+                    (
+                        m.len(),
+                        m.modified().ok(),
+                        crate::model_domain::cata_closure::metadata_modified_ms(&m),
+                    )
+                })
+                .unwrap_or((0, None, None))
+        } else {
+            (0, None, None)
+        };
+        record_candidate_basic_info(&path, file_size, modified, info.as_ref());
+        (file_size, modified_ms, info)
+    })
+    .await
+    .with_context(|| format!("目录文件头读取线程异常退出（{origin}）"))?;
+    let mut results = headers.into_iter();
     for dir in &mut facts {
         for candidate in &mut dir.candidates {
-            if let Some(res) = results.next() {
-                let (file_size, modified_ms, info) = res.map_err(|error| {
-                    anyhow::anyhow!("目录文件头读取线程异常退出（{origin}）: {error:#}")
-                })?;
-                candidate.file_size = file_size;
-                candidate.modified_ms = modified_ms;
-                candidate.info = info;
-            }
+            let (file_size, modified_ms, info) = results.next().context("目录文件头结果不完整")?;
+            candidate.file_size = file_size;
+            candidate.modified_ms = modified_ms;
+            candidate.info = info;
         }
         // 大文件优先，与原遍历序一致，且在内存中排序、零额外 stat。
         dir.candidates.sort_by(|a, b| b.file_size.cmp(&a.file_size));
@@ -1303,21 +1398,13 @@ pub(crate) async fn collect_dir_sweep_facts(
 pub(crate) type PrefetchedSesnos = HashMap<PathBuf, Result<u32, String>>;
 
 pub(crate) async fn prefetch_latest_sesnos(paths: Vec<PathBuf>) -> PrefetchedSesnos {
-    let handles = paths
-        .into_iter()
-        .map(|path| {
-            remote_io(move || {
-                (
-                    path.clone(),
-                    db_file_header::latest_sesno(&path).map_err(|e| format!("{e:#}")),
-                )
-            })
-        })
-        .collect::<Vec<_>>();
-    futures::future::join_all(handles)
-        .await
-        .into_iter()
-        .collect()
+    probe_in_batches(paths, |path| {
+        let result = db_file_header::latest_sesno(&path).map_err(|e| format!("{e:#}"));
+        (path, result)
+    })
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// 取预取的会话号；预取漏了的路径（理论上不该有）回落到现场读，语义与原写法一致。
@@ -1557,7 +1644,7 @@ pub(crate) async fn release_cached_source_handles() {
     let attr_cleared = crate::e3d_direct::element_attributes::invalidate_all().await;
     let read_views_cleared = crate::e3d_direct::mdb_read_store::invalidate_all().unwrap_or(0);
     let model_inputs_cleared =
-        crate::fast_model::e3d_model_service::forget_all_cached_db_handles();
+        crate::model::service::forget_all_cached_db_handles();
     if tree_cleared + attr_cleared + read_views_cleared + model_inputs_cleared > 0 {
         println!(
             "[watch] 已释放缓存的源文件句柄（tree={tree_cleared}, attr={attr_cleared}, read_view={read_views_cleared}, model_input={model_inputs_cleared}），避免共享盘重连后读到陈旧文件缓存"

@@ -3,6 +3,9 @@
 //! `POST /api/mbd/v2/objects` —— 全标注类型批量端点（见 [`mbd_v2_objects`]）。
 //! - `400 bad_request`：refno 写法不对（接受 `24383/99996`、`24383_99996`、带 `=` 前缀）。
 
+mod preview;
+pub use preview::{PreviewRequest, mbd_v2_preview, respond_preview};
+
 use std::sync::Arc;
 
 use axum::Json;
@@ -14,7 +17,7 @@ use e3d_io::refno::RefNo;
 use tokio::sync::OnceCell;
 
 use super::{ApiError, AppState};
-use aios_database::fast_model::e3d_model_service::{E3dModelService, parse_refno};
+use aios_database::model::service::{E3dModelService, parse_refno};
 use aios_database::mbd::{BranchQueryError, ObjectQueryError, layout_object_refno, layout_pipe};
 
 static SERVICE: OnceCell<Arc<E3dModelService>> = OnceCell::const_new();

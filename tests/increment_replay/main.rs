@@ -9,15 +9,22 @@
 //! 前置（每条回放用例独立 `#[test] #[ignore]`；缺任一条真跑时显式 `panic!`，不再静默通过）：
 //!   `ams000` 硬链接，被回放的 DESI 留空）；
 //! - 仓根 `DbOption.toml`（本机开发配置，模板 / 资产路径从它来）。
-//! - 仅编译与自测（CI / 无影子根）：`cargo test --test increment_replay`（14 条回放用例显式记 `ignored`）；
-//! - 本机全量回放：`cargo test --test increment_replay -- --include-ignored --nocapture --test-threads=1`；
-//! - 只跑单条：`cargo test --test increment_replay <test_name> -- --include-ignored --nocapture`
+//! - 仅编译与自测（CI / 无影子根）：`forge test --test increment_replay`（真实回放用例显式记 `ignored`）；
+//! - 本机全量回放：`forge test --test increment_replay -- --include-ignored --skip remote:: --nocapture --test-threads=1`；
+//! - 只跑单条：`forge test --test increment_replay <test_name> -- --include-ignored --nocapture`
 //!   （亦兼容旧环境变量 `AIOS_REPLAY_CASE=<name>`）。
 
 mod assertions;
+mod auth;
+mod catalogue_seed;
 mod case;
 mod harness;
+mod local_parity;
+mod queue;
+#[cfg(target_os = "macos")]
+mod remote;
 mod seed_cache;
+mod special;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,6 +44,7 @@ use crate::case::{
     Case, Step, check_companions, companion_args, companion_of, fresh_init_step_problems,
     known_red_allowed, load_cases, unknown_keys, watch_list,
 };
+use crate::harness::continuous;
 use crate::harness::{
     Env, RoomRow, RoomTables, Service, data_batch_still_closing_for_intent,
     data_batch_still_closing_from_tasks, default_poll_env_enabled, derive_config,
@@ -126,8 +134,123 @@ impl Drop for ShadowFileRestoreGuard {
 
 fn early_return_step_problems(case: &Case) -> Vec<String> {
     let mut problems = Vec::new();
-    for step in &case.steps {
+    let mut stashed: BTreeMap<u32, BTreeSet<&str>> = BTreeMap::new();
+    if let Some(init) = &case.init {
+        if init.records_equal_to_step.is_some() || !init.records_translation.is_empty() {
+            problems.push("init 没有更早的记录可用于 records_equal_to_step 或 records_translation".into());
+        }
+        for (present, name) in [
+            (init.restart_queued_rebuild, "restart_queued_rebuild"),
+            (init.restart_with_model_disabled, "restart_with_model_disabled"),
+            (init.rebuild_review.is_some(), "rebuild_review"),
+            (init.recover_room_reference, "recover_room_reference"),
+            (init.merge_rebuild.is_some(), "merge_rebuild"),
+            (init.expect_startup_model_base.is_some(), "expect_startup_model_base"),
+            (init.restart_model_stage.is_some(), "restart_model_stage"),
+            (init.seed_model_sesno_while_down.is_some(), "seed_model_sesno_while_down"),
+            (init.kill_on_log.is_some(), "kill_on_log"),
+            (init.restart.is_some(), "restart"),
+        ] {
+            if present {
+                problems.push(format!("init 不会执行 {name}，请放在 steps 中"));
+            }
+        }
+        stashed.insert(case.start, init.stash_records.iter().map(String::as_str).collect());
+    }
+    for (index, step) in case.steps.iter().enumerate() {
         let label = format!("用例 {} 步 → {}", case.name, step.to);
+        if let Some(fault) = step.rebuild_review {
+            let invalid_target = match fault {
+                case::RebuildReview::Replaced => step.to != case.start,
+                case::RebuildReview::Rollback => step.to >= case.start,
+            };
+            if invalid_target || !step.restart_queued_rebuild || step.restart_with_model_disabled
+                || !step.expect_in_sync.is_empty() || index != 0 || case.steps.len() != 1
+            {
+                problems.push(format!("{label}: 重建核对必须单独执行，不能等待水位追平"));
+            }
+        }
+        if (step.restart_queued_rebuild && (!step.hold_primary || step.no_wait || step.push_while_down ||
+            step.rollback_before_rebuild.is_some() || step.interrupt_model_rebuild || step.restart_model_stage.is_some()))
+            || (step.restart_with_model_disabled && !step.restart_queued_rebuild)
+            || (step.recover_room_reference && (step.hold_primary || step.no_wait || step.push_while_down
+                || step.race.is_some() || step.merge_rebuild.is_some() || step.expect_model_sesno_stay.is_some())) {
+            problems.push(format!("{label}: 重启或房间补偿步骤组合冲突"));
+        }
+        if let Some(floor) = step.seed_model_sesno_while_down
+            && (!step.hold_primary || step.fail_roots.is_empty() || step.push_while_down
+                || step.clear_fail_injection || floor > step.to)
+        {
+            problems.push(format!("{label}: seed_model_sesno_while_down 需在主库不动的故障注入重启时设置，且不能高于目标会话"));
+        }
+        if step.expect_failed_roots.is_some() && (step.no_wait || step.hold_primary || step.expect_batch_parked) {
+            problems.push(format!("{label}: expect_failed_roots 需要能读取主库任务回执"));
+        }
+        if step.no_wait && step.expect_model_generator.is_some() {
+            problems.push(format!("{label}: no_wait 不会检查 expect_model_generator"));
+        }
+        if let Some(base) = step.expect_startup_model_base
+            && (!step.hold_primary || !(step.clear_fail_injection || step.restart_model_stage == Some(true))
+                || !step.fail_roots.is_empty() || step.no_wait || step.expect_batch_parked
+                || base >= step.to || step.expect_in_sync.get(&case.dbnum) != Some(&step.to))
+        {
+            problems.push(format!("{label}: expect_startup_model_base 需在清除故障或启用模型后冷启动，主库不动，起点低于目标且 expect_in_sync 包含主库目标"));
+        }
+        if step.rollback_before_rebuild.is_some() != step.expect_rebuild_roots.is_some()
+            || step.rollback_before_rebuild.is_some_and(|back| back >= step.to || !step.hold_primary)
+            || (step.interrupt_model_rebuild && (!step.hold_primary || step.rollback_before_rebuild.is_some()))
+        {
+            problems.push(format!("{label}: 整库重算场景需要主库保持在目标会话且指定正确的回退与根数"));
+        }
+        if step.expect_deferred_model.is_some_and(|base| step.restart_model_stage != Some(false)
+            || !step.hold_primary || base >= step.to || !step.expect_in_sync.is_empty())
+        {
+            problems.push(format!("{label}: expect_deferred_model 需要关闭模型冷启动并保留模型缺口"));
+        }
+        if step.pause_at_finish && (step.merge_rebuild.is_none() || step.expect_model_sesno_stay.is_none()
+            || !case.steps.get(index + 1).is_some_and(|next| {
+                next.hold_primary && next.clear_fail_injection && next.expect_startup_model_base == Some(0)
+            }))
+        {
+            problems.push(format!("{label}: pause_at_finish 需要合并重算、水位断言和紧随其后的整库恢复步"));
+        }
+        if step.merge_rebuild.is_some() && (step.hold_primary || step.no_wait || step.push_while_down
+            || step.half.is_some() || step.race.is_some() || step.kill_on_log.is_some()
+            || step.rollback || step.expect_batch_parked)
+        {
+            problems.push(format!("{label}: merge_rebuild 需要完整的在线主库同步步"));
+        }
+        if step.kill_on_log.is_some() && (step.no_wait || step.hold_primary || step.race.is_some()
+            || step.expect_model_sesno_stay.is_some() || step.expect_batch_parked)
+        {
+            problems.push(format!("{label}: kill_on_log 需要等待主库恢复完成"));
+        }
+        if step.restart_model_stage.is_some() && (step.push_while_down || !step.fail_roots.is_empty()
+            || step.clear_fail_injection || step.no_wait
+            || (step.hold_primary && step.expect_startup_model_base.is_none() && step.expect_deferred_model.is_none()))
+        {
+            problems.push(format!("{label}: restart_model_stage 需要独立的主库同步步"));
+        }
+        if let Some(at) = step.records_equal_to_step {
+            let roots = stashed.get(&at);
+            if roots.is_none_or(BTreeSet::is_empty) {
+                problems.push(format!("{label}: sesno {at} 没有先前的 stash_records"));
+            }
+            for root in step.records_translation.keys() {
+                if !roots.is_some_and(|set| set.contains(root.as_str())) {
+                    problems.push(format!("{label}: sesno {at} 没有根 {root} 的平移基线"));
+                }
+            }
+        } else if !step.records_translation.is_empty() {
+            problems.push(format!("{label}: records_translation 须指定 records_equal_to_step"));
+        }
+        if step.restart.as_ref().is_some_and(|restart| restart.cold_read_only && restart.records_equal.is_empty()) {
+            problems.push(format!("{label}: cold_read_only 须指定要对拍的 records_equal"));
+        }
+        if !step.no_wait && !step.expect_batch_parked && step.expect_model_sesno_stay.is_none() {
+            let at = step.race.as_ref().map_or(step.to, |race| race.next);
+            stashed.entry(at).or_default().extend(step.stash_records.iter().map(String::as_str));
+        }
         if !step.expect_catalogue_stamp_gt.is_empty() && step.expect_catalogue_stamp_only.is_empty()
         {
             problems.push(format!(
@@ -299,7 +422,7 @@ fn early_return_step_problems(case: &Case) -> Vec<String> {
     problems
 }
 
-fn run_case(env: &Env, case: &Case) {
+fn run_case(env: &Env, case: &Case, continuous_updates: bool, comparison: RoomComparison) {
     let run_dir = repo().join("output/increment-replay").join(format!(
         "{}-{}",
         case.name,
@@ -461,7 +584,11 @@ fn run_case(env: &Env, case: &Case) {
 
     let mut service = Service::start(env, &run_dir, port, surreal_port, &service_env);
     service.wait_for_health("startup", "180 s 内 /health 没有起来");
-    service.wait_in_sync(case.dbnum, case.start, Duration::from_secs(600), "init");
+    service.preflight_site(case);
+    let samples = continuous_updates.then(|| continuous::sample(&service, &run_dir));
+    // 三库冷启动按独占通道串行，初次摄入和 6772 根生成须在发压前收敛。
+    let init_timeout = Duration::from_secs(if continuous_updates { 1200 } else { 600 });
+    service.wait_in_sync(case.dbnum, case.start, init_timeout, "init");
     for companion in &case.companions {
         if companion.non_desi {
             eprintln!(
@@ -473,7 +600,7 @@ fn run_case(env: &Env, case: &Case) {
         service.wait_in_sync(
             companion.dbnum,
             companion.start,
-            Duration::from_secs(600),
+            init_timeout,
             &format!("init 伙伴库 {}", companion.dbnum),
         );
     }
@@ -491,7 +618,16 @@ fn run_case(env: &Env, case: &Case) {
     } else if seed_hit {
         service.wait_startup_settled(Duration::from_secs(180), "seed-cache-hit");
     }
-    // 而「落后」要一个钉在旧会话上的落款。写在 init 断言之前，断言块就在同一拍里等对账。
+    // 启动复核和周期复核都能消费旧目录落款，只有周期复核会发布这里要验的健康快照。
+    if !case.seed.is_empty() && case.init.as_ref().is_some_and(|init| {
+        !init.expect_catalogue_stamp_only.is_empty()
+            || !init.expect_catalogue_out_of_scope_behind.is_empty()
+    }) {
+        service.wait_startup_reconcile(Duration::from_secs(600), "预置目录落款");
+    }
+    if case.init.iter().chain(&case.steps).any(|step| step.expect_model_generator.is_some()) {
+        service.initial_generator = service.model_generator(case.dbnum);
+    }
     for sql in &case.seed {
         let rows = service.store_rows(sql);
         eprintln!("  [seed] {sql} → {} 行", rows.len());
@@ -538,7 +674,7 @@ fn run_case(env: &Env, case: &Case) {
         }
         let report = run_fixture_tool(&env.fixture_exe, &args);
         step_seq.set(step_seq.get() + 1);
-        record_step_applied(&run_dir, step_seq.get(), case.dbnum, to, half, rollback);
+        record_step_applied(&run_dir, step_seq.get(), case.dbnum, &report);
         eprintln!("  replay-step → {report}");
     };
     // `rooms_equal_fresh_init`：伙伴库此刻各在哪个会话（从起点起，跟着 `companion_to` 走），和记下来等链尾对拍的房间表。
@@ -548,10 +684,58 @@ fn run_case(env: &Env, case: &Case) {
         .map(|companion| (companion.dbnum, companion.start))
         .collect();
     let mut fresh_room_checks: Vec<FreshRoomCheck> = Vec::new();
+    let mut load = continuous_updates.then(|| continuous::Load::start(&service, watch_list(case)));
+    let mut paused_at_finish = false;
     for step in &case.steps {
+        if let Some(load) = &mut load {
+            load.assert_running(&service);
+        }
         if step.known_red && !known_red_allowed(&case.name) {
             eprintln!("== 跳过 {} 的这一步（known_red）：{step:?}", case.name);
             break;
+        }
+        service.remember_deletion_members(&step.records_absent);
+        let previous_startup_tasks = step.expect_startup_model_base.map(|_| service.task_ids(case.dbnum));
+        if let Some(enabled) = step.restart_model_stage {
+            service.restart_model_stage(enabled);
+        }
+        if let Some(base) = step.expect_deferred_model {
+            service.assert_deferred_model(case.dbnum, step.to, base);
+        }
+        if let Some(back) = step.rollback_before_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "回退前");
+            service.mark_log();
+            assert_eq!(service.post("queue/pause", serde_json::json!({}))["paused"], true);
+            replay_step(back, None, true);
+            let task = service.wait_queued_rollback(case.dbnum, back);
+            replay_step(step.to, None, false);
+            let receipt = service.post(&format!("dbnums/{}/model/rebuild", case.dbnum), serde_json::json!({}));
+            assert_eq!(receipt["task_id"], task);
+            assert_eq!(service.post("queue/resume", serde_json::json!({}))["paused"], false);
+            service.assert_recovered_rebuild(&task, step.to, step.expect_rebuild_roots.unwrap());
+        }
+        if step.restart_queued_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "排队重建前");
+            service.restart_queued_rebuild(case.dbnum, step, || match step.rebuild_review {
+                Some(case::RebuildReview::Replaced) => {
+                    // Copy before replacing so the old and new files cannot reuse an identity.
+                    // Output and the shadow project can be on different volumes.
+                    let mut replacement = tempfile::NamedTempFile::new_in(work.parent().unwrap()).unwrap();
+                    std::io::copy(&mut fs::File::open(&work).unwrap(), &mut replacement).unwrap();
+                    replacement.persist(&work).unwrap();
+                }
+                Some(case::RebuildReview::Rollback) => replay_step(step.to, None, true),
+                None if step.to != case.start => replay_step(step.to, None, false),
+                None => {}
+            });
+        }
+        if step.recover_room_reference {
+            service.wait_startup_settled(Duration::from_secs(600), "参照故障前");
+            service.hold_room_reference(case.dbnum);
+        }
+        if step.interrupt_model_rebuild {
+            service.wait_startup_settled(Duration::from_secs(600), "模型中断前");
+            service.interrupt_model_write(case.dbnum, step.to);
         }
         let fail_roots_change: Option<(Option<String>, &str)> = if !step.fail_roots.is_empty() {
             Some((Some(step.fail_roots.join(",")), "失败注入"))
@@ -563,8 +747,25 @@ fn run_case(env: &Env, case: &Case) {
         let defer_fail_roots = !step.hold_primary && step.push_while_down;
         if !defer_fail_roots {
             if let Some((roots, what)) = &fail_roots_change {
-                service.restart_with_fail_roots(roots.clone(), what);
+                if let Some(floor) = step.seed_model_sesno_while_down {
+                    service.wait_startup_settled(Duration::from_secs(600), what);
+                    service.stop(what);
+                    service.seed_model_gap(case.dbnum, step.to, floor);
+                    service.set_fail_roots(roots.clone());
+                    service.start_again(what);
+                } else {
+                    if paused_at_finish {
+                        assert!(step.clear_fail_injection, "收尾暂停后必须清除故障并重启");
+                        service.restart_after_paused_failure(what);
+                        paused_at_finish = false;
+                    } else {
+                        service.restart_with_fail_roots(roots.clone(), what);
+                    }
+                }
             }
+        }
+        if step.merge_rebuild.is_some() && !step.seed.is_empty() {
+            service.wait_startup_settled(Duration::from_secs(600), "合并前准备");
         }
         for sql in &step.seed {
             let rows = service.store_rows(sql);
@@ -576,6 +777,7 @@ fn run_case(env: &Env, case: &Case) {
             .iter()
             .map(|expect| (expect.dbnum, service.task_ids(expect.dbnum)))
             .collect();
+        let before_rollback = step.rollback.then(|| service.task_ids(case.dbnum));
         service.mark_log();
         for (&dbnum, &to) in &step.companion_to {
             let companion = companion_of(case, dbnum);
@@ -592,7 +794,7 @@ fn run_case(env: &Env, case: &Case) {
             ]);
             let report = run_fixture_tool(&env.fixture_exe, &args);
             step_seq.set(step_seq.get() + 1);
-            record_step_applied(&run_dir, step_seq.get(), dbnum, to, None, false);
+            record_step_applied(&run_dir, step_seq.get(), dbnum, &report);
             eprintln!("  replay-step 伙伴库 {dbnum} → {report}");
             companion_at.insert(dbnum, to);
         }
@@ -608,6 +810,24 @@ fn run_case(env: &Env, case: &Case) {
                 }
                 replay_step(step.to, step.half.as_deref(), step.rollback);
                 service.start_again(what);
+            } else if let Some(order) = step.merge_rebuild {
+                service.mark_log();
+                service.replay_with_rebuild(case.dbnum, step.to, order, || {
+                    replay_step(step.to, None, false);
+                });
+                if step.pause_at_finish {
+                    let needle = format!("dbnum {} 右端 {} 收尾后按 AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH", case.dbnum, step.to);
+                    let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
+                    service.wait_for_log_after_mark(&needle, timeout, "等待原任务持久收尾")
+                        .expect("未进入收尾钩，不能验证正常恢复");
+                    let paused = service.post("queue/pause", serde_json::json!({}));
+                    assert_eq!(paused["paused"], true);
+                    let queue = service.get("queue").expect("暂停后读取运行行");
+                    assert!(queue["rows"].as_array().unwrap().iter().any(|row|
+                        row["dbnum"] == case.dbnum && row["state"] == "running"
+                            && row["intent"] == "apply_window" && row["end_sesno"] == step.to
+                    ), "暂停时原任务已离开运行槽: {queue}");
+                }
             } else {
                 replay_step(step.to, step.half.as_deref(), step.rollback);
             }
@@ -622,10 +842,16 @@ fn run_case(env: &Env, case: &Case) {
                         )
                     });
                 eprintln!("  [kill_on_log] {line}");
-                service.restart("一窗做到一半杀进程");
+                service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
+                service.stop("一窗做到一半杀进程");
+                service.assert_write_state(case.dbnum, step.to, "writing", "apply_window");
+                service.start_again("未完成写入恢复");
             }
         }
         if step.no_wait {
+            if continuous_updates {
+                std::thread::sleep(Duration::from_millis(750));
+            }
             continue;
         }
         let step_timeout = Duration::from_secs(step.timeout_secs.unwrap_or(180));
@@ -647,7 +873,18 @@ fn run_case(env: &Env, case: &Case) {
                 format!("-{}", parts.join("_"))
             };
             let what = format!("step（主库不动）→ {}{companion_suffix}", step.to);
-            let mut problems = health_and_log_problems(&mut service, step, &what);
+            if let Some((base, previous_ids)) = step.expect_startup_model_base.zip(previous_startup_tasks) {
+                // 房间库启动时会先补齐差分。三水位相等时生成器复核可能尚未开始。
+                service.wait_startup_settled(step_timeout, &what);
+                let task = service.latest_terminal_task_for_intent(case.dbnum, step.to, Some("model_only"))
+                    .unwrap_or_else(|| panic!("[{what}] 缺少模型恢复任务"));
+                let id = task["task_id"].as_str().expect("模型恢复任务缺少任务号");
+                assert!(!previous_ids.contains(id), "[{what}] 命中了重启前的旧任务 {id}");
+                assert_eq!(task["detail"]["model_start_sesno"], base, "[{what}] 启动模型任务起点不符");
+                assert_eq!(task["state"], "succeeded", "[{what}] 模型恢复失败");
+                eprintln!("  [{what}] 模型恢复任务 {id} 起点 {base}，终点 {}，已成功", step.to);
+            }
+            let mut problems = health_and_log_problems(&mut service, case.dbnum, step, &what);
             assert_catalogue_reconcile(&mut service, step, &what);
             if !step.companion_tasks.is_empty() {
                 assert_companion_tasks(
@@ -659,7 +896,7 @@ fn run_case(env: &Env, case: &Case) {
                 );
             }
             if let Some(at) = step.records_equal_to_step {
-                compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &what);
+                compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &step.records_translation, &what);
             }
             let rvm_label = format!("{}{companion_suffix}", step.to);
             if let Some(reason) = check_rvm_compare(&mut service, step, &rvm_label, &what) {
@@ -726,13 +963,22 @@ fn run_case(env: &Env, case: &Case) {
             );
             assert!(
                 model == Some(stay as i64),
-                "[{what}] 生成失败不该推模型水位：model_sesno={model:?}，期望仍停在 {stay}（applied={applied:?} file_latest={latest:?}）；任务 {task_id}",
+                "[{what}] 模型未完成却推进水位：model_sesno={model:?}，期望仍停在 {stay}（applied={applied:?} file_latest={latest:?}）；任务 {task_id}",
             );
             eprintln!(
                 "  [{what}] 任务 {task_id} 落终态 {task_state}，applied/file_latest={}、model_sesno 停在 {stay}",
                 step.to,
             );
             assert_step(&mut service, case, step, &what);
+            if step.pause_at_finish {
+                let queue = service.get("queue").expect("读取暂停队列");
+                assert_eq!(queue["paused"], true);
+                assert!(!queue["rows"].as_array().unwrap().iter().any(|row|
+                    row["dbnum"] == case.dbnum && row["state"] == "running"
+                ), "后继任务已抢跑: {queue}");
+                service.assert_write_state(case.dbnum, step.to, "finished", "apply_window");
+                paused_at_finish = true;
+            }
             continue;
         }
         if step.expect_batch_parked {
@@ -750,7 +996,7 @@ fn run_case(env: &Env, case: &Case) {
                 line.contains(&format!("dbnum={}", case.dbnum)),
                 "[{what}] 停跑日志不是这个库的：{line}"
             );
-            let problems = health_and_log_problems(&mut service, step, &what);
+            let problems = health_and_log_problems(&mut service, case.dbnum, step, &what);
             assert!(
                 problems.is_empty(),
                 "[{what}] 停跑步 /health 或日志断言不过：\n{}\n日志 {}",
@@ -772,9 +1018,8 @@ fn run_case(env: &Env, case: &Case) {
                 streak_after, streak,
                 "[{what}] 触顶后重扫仍把这个库再跑了一次：streak {streak} → {streak_after}"
             );
-            let row = service
-                .dbnum_row(case.dbnum)
-                .unwrap_or_else(|| panic!("[{what}] /dbnums 里没有 dbnum {} 这一行", case.dbnum));
+            let row = service.dbnum_row(case.dbnum).or_else(|| service.watermark_row(case.dbnum))
+                .unwrap_or_else(|| panic!("[{what}] 没有 dbnum {} 的水位行", case.dbnum));
             let applied = row.get("applied_sesno").and_then(Value::as_i64);
             assert!(
                 applied.is_some_and(|applied| applied < step.to as i64),
@@ -785,6 +1030,10 @@ fn run_case(env: &Env, case: &Case) {
             continue;
         }
         service.wait_in_sync(case.dbnum, step.to, timeout, &what);
+        if step.kill_on_log.is_some() {
+            // 队列任务是 Reinitialize，清库后 baseline_ingest 按 Initialize 写最终标记。
+            service.assert_write_state(case.dbnum, step.to, "finished", "initialize");
+        }
         if step.expect_batch_failure_cleared {
             let _ = service.wait_terminal_task(case.dbnum, step.to, Duration::from_secs(15), &what);
             let left = service.batch_failure(case.dbnum);
@@ -796,9 +1045,15 @@ fn run_case(env: &Env, case: &Case) {
             eprintln!("  [{what}] 连败账已清");
         }
         if let Some(at) = step.records_equal_to_step {
-            compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &what);
+            compare_with_stash(&service, &stash, at, step.records_equal_tolerance, &step.records_translation, &what);
         }
         assert_step(&mut service, case, step, &what);
+        if step.recover_room_reference {
+            service.recover_room_reference(case.dbnum,step.to);
+        }
+        if let Some(before) = &before_rollback {
+            service.assert_single_rollback(case.dbnum, step.to, before);
+        }
         if !step.companion_tasks.is_empty() {
             assert_companion_tasks(
                 &mut service,
@@ -838,6 +1093,17 @@ fn run_case(env: &Env, case: &Case) {
             });
         }
     }
+    if let Some(load) = load {
+        load.finish(&mut service);
+        let last = case.steps.last().expect("continuous steps");
+        service.wait_in_sync(case.dbnum, last.to, Duration::from_secs(60), "drained");
+        for (dbnum, to) in companion_at {
+            service.wait_in_sync(dbnum, to, Duration::from_secs(60), "drained");
+        }
+    }
+    if let Some(samples) = samples {
+        continuous::stop_samples(&service, samples);
+    }
     if !case.rebuild_edges_equal.is_empty() || !case.rebuild_records_equal.is_empty() {
         assert_rebuild_parity(&mut service, case, "rebuild 对拍");
     }
@@ -845,13 +1111,14 @@ fn run_case(env: &Env, case: &Case) {
     if case.probe_execute {
         assert_operator_surface(&service, case);
     }
-    if case.budget_gate {
-        check_increment_budget(&mut service, &run_dir, &case.name);
-    }
     // 服务随 Drop 按句柄杀掉；工作文件留在终态，下一条用例 init 前删掉重写（`clear_for_replay_init`）。
     drop(service);
     for check in &fresh_room_checks {
-        assert_rooms_equal_fresh_init(env, case, &run_dir, check);
+        assert_rooms_equal_fresh_init(env, case, &run_dir, check, comparison);
+    }
+    // 全新初始化使用单独的运行目录。先完成业务对拍，最后只检查原增量进程的耗时。
+    if case.budget_gate {
+        check_increment_budget(&run_dir, case);
     }
 }
 
@@ -866,7 +1133,13 @@ fn room_table_sizes(tables: &RoomTables) -> String {
 /// `rooms_equal_fresh_init`：把工作文件重置到那一步的时刻，另起一台空库的后端从零初始化，等房间收敛后读三张房间表，
 /// 与增量那台当时记下的逐行对拍（`room_tables_differ`）。
 /// 这一台的派生配置、监听名单、额外环境变量与增量那台相同；用例的 `seed` 不重放（那是给目录落款这类前置状态用的，
-fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: &FreshRoomCheck) {
+fn assert_rooms_equal_fresh_init(
+    env: &Env,
+    case: &Case,
+    run_dir: &Path,
+    check: &FreshRoomCheck,
+    comparison: RoomComparison,
+) {
     let what = format!("全新初始化对拍 @ {}", check.to);
     let name = run_dir
         .file_name()
@@ -942,8 +1215,6 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
     service.wait_rooms_settled(Duration::from_secs(300), &what);
     let fresh = service.room_tables();
     let fresh_log = service.stdout_path.clone();
-    drop(service);
-
     let problems = room_tables_differ(&check.tables, &fresh, ROOM_TABLE_TOLERANCE);
     assert!(
         problems.is_empty(),
@@ -958,6 +1229,45 @@ fn assert_rooms_equal_fresh_init(env: &Env, case: &Case, run_dir: &Path, check: 
         "  [{what}] 三张房间表与全新初始化逐行相同（{}）",
         room_table_sizes(&fresh)
     );
+    if comparison == RoomComparison::FreshOnly {
+        eprintln!("  [{what}] 仅核对增量与空库初始化，未请求受控重建");
+        return;
+    }
+    let prior = service.get("health").unwrap()["room_build"]["reinit"]["started_at"].clone();
+    let receipt = service.post("rooms/rebuild", serde_json::json!({}));
+    assert_eq!(receipt["status"], "accepted", "{receipt}");
+    let started = std::time::Instant::now();
+    loop {
+        service.assert_alive(&what);
+        let health=service.get("health").unwrap_or(Value::Null);
+        let reinit=&health["room_build"]["reinit"];
+        if reinit["started_at"].is_string() && reinit["started_at"]!=prior && reinit["finished_at"].is_string() {
+            assert_eq!(reinit["state"],"succeeded","{reinit}");
+            assert_eq!(reinit["clear_committed"],true,"{reinit}");
+            break;
+        }
+        assert!(started.elapsed()<Duration::from_secs(600),"未等到重新初始化回执 {reinit}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    service.wait_rooms_settled(Duration::from_secs(300), &what);
+    let rebuilt = service.room_tables();
+    drop(service);
+    for table in ["room_relate","room_panel_relate","room_panel_anchor"] {
+        let ids=|rows:&RoomTables|rows[table].iter().map(|x|x.identity.clone()).collect::<BTreeSet<_>>();
+        let a=ids(&check.tables);
+        let b=ids(&rebuilt);
+        eprintln!("  [{what}] {table} 增量={} 重建={} 仅增量={} 仅重建={}",
+            check.tables[table].len(),rebuilt[table].len(),a.difference(&b).count(),b.difference(&a).count());
+    }
+    if check.to == 1941 {
+        let member_edges = |tables: &RoomTables| tables["room_relate"].iter()
+            .filter(|row| row.identity.contains("24384_103789")).count();
+        let counts = [member_edges(&check.tables), member_edges(&fresh), member_edges(&rebuilt)];
+        eprintln!("  [{what}] 24384/103789 增量、全新初始化、重新生成房间的边数 {counts:?}");
+        assert_eq!(counts, [6, 6, 6], "1941 的目标成员必须恰好恢复 6 条关系");
+    }
+    let differences=room_tables_differ(&check.tables,&rebuilt,ROOM_TABLE_TOLERANCE);
+    assert!(differences.is_empty(),"[{what}] 增量与房间重建不一致 {differences:?}");
 }
 
 fn assert_no_reparse_parent(project_root: &Path, relative: &str) {
@@ -1016,7 +1326,7 @@ fn should_run_replay_case(
     };
     if !declared.iter().any(|candidate| matches_file(candidate)) {
         return Err(format!(
-            "AIOS_REPLAY_CASE={only} 不对应任何已声明回放用例（也可直接用 `cargo test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
+            "AIOS_REPLAY_CASE={only} 不对应任何已声明回放用例（也可直接用 `forge test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
         ));
     }
     Ok(matches_file(file))
@@ -1050,13 +1360,30 @@ fn load_named_case(file: &str) -> Case {
     case
 }
 
-fn run_named(file: &str) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomComparison {
+    FreshAndRebuilt,
+    FreshOnly,
+}
+
+fn run_named(file: &str, continuous_updates: bool) {
+    run_named_comparison(file, continuous_updates, RoomComparison::FreshAndRebuilt);
+}
+
+/// 独立验证增量与空库初始化的三张房间表。标准回放仍须另行完成受控重建。
+#[test]
+#[ignore = "需要隔离工程、独立 RocksDB 和房间会话夹具，串行运行"]
+fn room_structure_readonly_parity() {
+    run_named_comparison("ams8000-room-structure-chain.json", false, RoomComparison::FreshOnly);
+}
+
+fn run_named_comparison(file: &str, continuous_updates: bool, comparison: RoomComparison) {
     let env = environment().unwrap_or_else(|reason| {
         panic!(
             "无法运行回放用例 {file}：{reason}\n\
              请先设置 AIOS_REPLAY_PROJECT_ROOT（影子工程根，见 scripts/replay/New-ShadowProjectRoot.ps1），\
-             再用 `cargo test --test increment_replay -- --include-ignored --test-threads=1`\
-             （单条：`cargo test --test increment_replay <test_name> -- --include-ignored`）运行。"
+             再用 `forge test --test increment_replay -- --include-ignored --skip remote:: --test-threads=1`\
+             （单条：`forge test --test increment_replay <test_name> -- --include-ignored`）运行。"
         )
     });
     let only = std::env::var("AIOS_REPLAY_CASE").ok();
@@ -1065,13 +1392,15 @@ fn run_named(file: &str) {
         Ok(false) => {
             let wanted = only.as_deref().unwrap_or("");
             eprintln!(
-                "== 跳过用例 {file}：已设 AIOS_REPLAY_CASE={wanted}（推荐直接运行 `cargo test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
+                "== 跳过用例 {file}：已设 AIOS_REPLAY_CASE={wanted}（推荐直接运行 `forge test --test increment_replay <test_name> -- --include-ignored` 跑单条）"
             );
             return;
         }
         Err(message) => panic!("{message}"),
     }
-    let case = load_named_case(file);
+    let mut case = load_named_case(file);
+    catalogue_seed::resolve(&mut case, &env.project_root)
+        .unwrap_or_else(|e| panic!("用例 {file} 目录预置失败: {e}"));
     if case.known_red && !known_red_allowed(&case.name) {
         eprintln!(
             "== 跳过用例 {}：规格已钉、产品未修（`known_red`）。要看真红：set AIOS_REPLAY_INCLUDE_KNOWN_RED=1，\
@@ -1080,7 +1409,11 @@ fn run_named(file: &str) {
         );
         return;
     }
-    run_case(&env, &case);
+    if continuous_updates {
+        // 预留 Windows 下 fresh 对拍目录与模型产物临时文件的路径长度。
+        case.name = case.name.replace("ams8000-stress-", "load-");
+    }
+    run_case(&env, &case, continuous_updates, comparison);
 }
 
 macro_rules! replay_cases {
@@ -1089,7 +1422,7 @@ macro_rules! replay_cases {
             #[test]
             #[ignore = "需要 AIOS_REPLAY_PROJECT_ROOT；本机用 -- --include-ignored --test-threads=1 运行"]
             fn $test() {
-                run_named($file);
+                run_named($file, false);
             }
         )*
         const DECLARED: &[&str] = &[$($file),*];
@@ -1103,6 +1436,19 @@ replay_cases! {
     replay_ams8000_catalogue_stamp_only => "ams8000-catalogue-stamp-only.json",
     replay_ams8000_equi_data_fail_park => "ams8000-equi-data-fail-park.json",
     replay_ams8000_equi_fail_inject => "ams8000-equi-fail-inject.json",
+    replay_ams8000_model_stage_restart => "ams8000-model-stage-restart.json",
+    replay_ams8000_rollback_recovered_merged_rebuild => "ams8000-rollback-recovered-merged-rebuild.json",
+    replay_ams8000_room_model_disabled_restart => "ams8000-room-model-disabled-restart.json",
+    replay_ams8000_rebuild_restart => "ams8000-rebuild-restart.json",
+    replay_ams8000_rebuild_advance => "ams8000-rebuild-advance.json",
+    replay_ams8000_rebuild_paused => "ams8000-rebuild-paused.json",
+    replay_ams8000_rebuild_replaced => "ams8000-rebuild-replaced.json",
+    replay_ams8000_rebuild_rollback => "ams8000-rebuild-rollback.json",
+    replay_ams8000_room_pending_restart => "ams8000-room-pending-restart.json",
+    replay_ams8000_interrupted_model_write => "ams8000-interrupted-model-write.json",
+    replay_ams8000_interrupted_write => "ams8000-interrupted-write.json",
+    replay_ams8000_merged_rebuild => "ams8000-merged-rebuild.json",
+    replay_ams8000_merged_rebuild_failure => "ams8000-merged-rebuild-failure.json",
     replay_ams8000_equi_move_chain => "ams8000-equi-move-chain.json",
     replay_ams8000_equi_room_cross => "ams8000-equi-room-cross.json",
     replay_ams8000_equi_rotate_chain => "ams8000-equi-rotate-chain.json",
@@ -1350,8 +1696,9 @@ fn cases_without_companions_keep_the_single_dbnum_shape() {
             case.init
                 .iter()
                 .chain(&case.steps)
-                .all(|step| step.companion_to.is_empty() && step.expect_in_sync.is_empty()),
-            "{} 没有伙伴库却用了伙伴库字段",
+                .all(|step| step.companion_to.is_empty()
+                    && step.expect_in_sync.keys().all(|dbnum| *dbnum == case.dbnum)),
+            "{} 没有伙伴库却推动或等待了其他库",
             case.name
         );
     }
@@ -1871,6 +2218,9 @@ fn t4_whole_library_retry_limit_step_726_updates_fail_roots_atomically_while_dow
         "cases/t4-whole-library-retry-limit.json"
     ))
     .expect("t4-whole-library-retry-limit.json 解析失败");
+    assert!(raw.get("seed").is_none(), "在线改水位会和启动核对竞争");
+    assert_eq!(raw["steps"][0]["seed_model_sesno_while_down"], 0);
+    assert_eq!(raw["steps"][0]["hold_primary"], true);
     let step_726 = raw["steps"]
         .as_array()
         .and_then(|steps| steps.iter().find(|s| s["to"] == 726))
@@ -1969,6 +2319,17 @@ fn early_return_step_problems_flags_silently_ignored_fields() {
     let hold_msgs = early_return_step_problems(&hold_bad);
     assert!(hold_msgs.iter().any(|m| m.contains("records_present")), "{hold_msgs:?}");
 
+    let missing_restart = make_case(serde_json::json!({
+        "to": 2, "hold_primary": true, "expect_startup_model_base": 0, "expect_in_sync": {"8000": 2}
+    }));
+    assert!(early_return_step_problems(&missing_restart).iter().any(|m| m.contains("expect_startup_model_base")));
+    let mut resume = missing_restart;
+    resume.steps[0].restart_model_stage = Some(true);
+    resume.steps[0].expect_startup_model_base = Some(1);
+    assert!(early_return_step_problems(&resume).is_empty());
+    resume.steps[0].expect_in_sync.clear();
+    assert!(early_return_step_problems(&resume).iter().any(|m| m.contains("expect_startup_model_base")));
+
     let park_bad = make_case(serde_json::json!({
         "to": 2, "expect_batch_parked": true, "task_state": "failed"
     }));
@@ -1998,6 +2359,88 @@ fn early_return_step_problems_flags_silently_ignored_fields() {
     }));
     let stamp_gt_msgs = early_return_step_problems(&stamp_gt_bad);
     assert!(stamp_gt_msgs.iter().any(|m| m.contains("expect_catalogue_stamp_gt")), "{stamp_gt_msgs:?}");
+
+    let no_baseline = make_case(serde_json::json!({
+        "to": 2, "records_translation": {"1/1": [0, 0, 500]}
+    }));
+    assert!(early_return_step_problems(&no_baseline).iter().any(|m| m.contains("records_translation")));
+    let live_seed = make_case(serde_json::json!({
+        "to": 2, "seed_model_sesno_while_down": 0, "fail_roots": ["1/2"]
+    }));
+    assert!(early_return_step_problems(&live_seed).iter().any(|m| m.contains("seed_model_sesno_while_down")));
+
+    let mut invalid = make_case(serde_json::json!({
+        "to": 2, "records_equal_to_step": 2, "records_translation": {"1/1": [0, 0, 500]},
+        "stash_records": ["1/1"], "restart": {"cold_read_only": true, "records_equal": []}
+    }));
+    invalid.init = Some(serde_json::from_value(serde_json::json!({
+        "to": 1, "merge_rebuild": "model_first", "restart_model_stage": false,
+        "kill_on_log": "writing", "stash_records": ["1/2"]
+    })).unwrap());
+    let errors = early_return_step_problems(&invalid);
+    for expected in ["merge_rebuild", "restart_model_stage", "kill_on_log", "stash_records", "cold_read_only"] {
+        assert!(errors.iter().any(|m| m.contains(expected)), "{errors:?}");
+    }
+    invalid.steps[0].records_equal_to_step = Some(1);
+    let errors = early_return_step_problems(&invalid);
+    assert!(errors.iter().any(|m| m.contains("1/1 的平移基线")), "{errors:?}");
+}
+
+#[test]
+fn recovery_compares_geometry_identity_and_persistent_source() {
+    let record = |z: f64| serde_json::json!({
+        "refno": "24384_24777",
+        "world_trans": {"translation": [1, 2, z], "scale": [1, 1, 1]},
+        "world_aabb": {"mins": [0, 1, z - 1.0], "maxs": [2, 3, z + 1.0]}
+    });
+    let base = [record(0.0)];
+    let shift = [0.0, 0.0, 500.0];
+    let compare = |now: &[Value]| assertions::translated_records_differ(&base, now, shift, 0.5);
+    assert_eq!(compare(&[record(500.0)]), None);
+    assert!(compare(&base).is_some());
+    assert!(compare(&[]).is_some());
+    assert!(assertions::translated_records_differ(&[], &[], shift, 0.5).is_some());
+    for field in ["/world_trans/translation/2", "/world_aabb/mins/2", "/world_aabb/maxs/2"] {
+        let mut stale = record(500.0);
+        *stale.pointer_mut(field).unwrap() = base[0].pointer(field).unwrap().clone();
+        assert!(compare(&[stale]).is_some(), "{field}");
+    }
+    let mut wrong = record(500.0);
+    wrong["refno"] = "24384_24779".into();
+    assert!(compare(&[wrong]).is_some());
+    assert!(assertions::is_durable_record_source("model-database"));
+    assert!(assertions::is_durable_record_source("model-memory+rocksdb-fallback"));
+    for source in ["", "unknown", "model-memory", "rocksdb+memory-overlay"] {
+        assert!(!assertions::is_durable_record_source(source));
+    }
+}
+
+#[test]
+fn park_threshold_is_not_just_a_nonzero_streak() {
+    assert_eq!(harness::expected_park_streak("DESI"), 1);
+    assert_eq!(harness::expected_park_streak("CATA"), 1);
+    assert_eq!(harness::expected_park_streak("SYST"), 3);
+    assert_eq!(harness::expected_park_streak("dict"), 3);
+}
+
+#[tokio::test]
+async fn orphaned_model_and_room_rows_are_visible_without_an_owner_chain() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("replay").use_db("deleted_members").await.unwrap();
+    let members = BTreeSet::from(["24384_24778".to_owned(), "24384_24779".to_owned()]);
+    let query = harness::previous_member_sql(&members);
+    db.query("CREATE inst_relate:old SET in=pe:24384_24779, out=inst_info:old;
+              CREATE room_relate:old SET in=pe:24384_8, out=pe:24384_24779;
+              CREATE inst_relate:other SET in=pe:24384_24780, out=inst_info:other;")
+        .await.unwrap().check().unwrap();
+    let mut residue = db.query(&query).await.unwrap().check().unwrap();
+    assert_eq!(residue.take::<Vec<String>>(0).unwrap(), ["inst_relate:old"]);
+    assert_eq!(residue.take::<Vec<String>>(1).unwrap(), ["room_relate:old"]);
+    db.query("DELETE inst_relate:old; DELETE room_relate:old;").await.unwrap().check().unwrap();
+    let mut cleaned = db.query(&query).await.unwrap().check().unwrap();
+    for i in 0..2 {
+        assert!(cleaned.take::<Vec<String>>(i).unwrap().is_empty());
+    }
 }
 
 #[test]

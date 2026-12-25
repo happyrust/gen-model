@@ -332,7 +332,7 @@
         "lib:only_a_rollback_requires_reinit",
         "lib:file_rollback_is_rejected",
         "lib:an_older_session_is_a_rollback",
-        "lib:reinitialize_dominates_model_only_and_resets_the_model_floor",
+        "lib:reinitialize_keeps_the_independent_model_floor",
         "replay:ams8000-equi-move-chain"
       ],
       "adrs": [
@@ -896,7 +896,7 @@
       "id": "INC-G02",
       "group": "G",
       "layer": "L2",
-      "title": "房内小位移 rooms 不变（已有）；跨房位移：732 回执房间号 R224 → R124/R144/R413、库上边读 {R124,R144,R413}（R224 已消失），734 两半都换回 R224（2026-10-27 回放全绿）。库上的边在根的子树构件上（根自己无 room_relate 边），harness 逐层下探后按边目标读",
+      "title": "房内小位移的房间不变。跨房时 732 从 R224 转入 R124、R144、R411、R413，734 返回 R224。核对回执、子树房间边及 732 同一工程的全新初始化结果。",
       "oracle": [
         "O3",
         "O2"
@@ -1153,7 +1153,7 @@
       "id": "INC-I04",
       "group": "I",
       "layer": "L2",
-      "title": "SAVEWORK → 单库 in_sync ≤ 5 s（不含排队）。段分解 2026-11-17 全量测通：排队段 ~0ms（创建即执行）、批次段 ≤3.4s 已挂门（window_batch_ms）、落盘→检测段 listener_ms 由 steps.jsonl（harness 步时刻）+ task.created_at 补齐——db8000-two-delete 实测 6.6/26.5s：任务 created_at 落 30s 轮询边界（同毫秒尾），即 increment_manager.rs `DEFAULT_WATCH_POLL_SECS=30`（真实周期=rescan耗时+间隔，AIOS_WATCH_POLL_SECS 可调但注释明列代价）。≤5s 目标被轮询周期支配，listener_ms gate=false 只记不判攒样本；要达标须动监听器策略，属产品决定。",
+      "title": "SAVEWORK → 单库 in_sync ≤ 5 s（扣除同一任务的排队时间）。本地影子工程用 AIOS_REPLAY_CHECK_LOCAL_I04=1 检查移动、跨房间与删除链的每个小窗。步骤从夹具同步写完计时，按库号、会话和任务配对。缺样本、重复样本或超限均失败。共享盘按原预算记录监听等待。",
       "oracle": [
         "O5"
       ],
@@ -1645,7 +1645,7 @@
       ],
       "status": "has",
       "tests": [
-        "matrix:reinitialize_dominates_model_only_and_resets_the_model_floor",
+        "matrix:reinitialize_keeps_the_independent_model_floor",
         "matrix:reinitialize_reaches_zero_promotes_queued_and_survives_running",
         "test:increment_edge_cases"
       ]

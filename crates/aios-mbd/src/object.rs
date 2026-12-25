@@ -911,13 +911,23 @@ pub fn layout_classified(
     classified: &Classified,
     input_refno: &str,
 ) -> Result<MbdV2PipeData, ObjectQueryError> {
-    let request = ObjectLayoutRequest::new(
+    layout_with_options(set, classified, input_refno, None)
+}
+
+pub fn layout_with_options(
+    set: &Arc<DbSet>, classified: &Classified, input_refno: &str,
+    options: Option<&super::preview::PreviewOptions>,
+) -> Result<MbdV2PipeData, ObjectQueryError> {
+    let mut request = ObjectLayoutRequest::new(
         classified.annotation_type,
         input_refno,
         classified.subject_wire_refno(),
         classified.subject_noun.clone(),
         SOURCE_TO_DESIGN_MM_TO_M,
     );
+    if let Some(options) = options {
+        request.params = request.params.with_overrides(&options.params);
+    }
     if classified.kind == SubjectKind::Pipe {
         // 管道也走统一入口：EM9 的仪表管规则与表单缺省（字高比例 3.0 等）由标注类型带进去，
         let queried = branch_query_for_layout(set, classified.subject_refno).map_err(ObjectQueryError::Pipe)?;
@@ -941,7 +951,10 @@ pub fn layout_classified(
     let mut far_base = None;
     let source = match classified.kind {
         SubjectKind::Equipment => {
-            let view = equipment_view(set, classified)?;
+            let mut view = equipment_view(set, classified)?;
+            if let Some(o) = options.filter(|o| o.manual()) {
+                return super::preview::manual_layout(set, classified, &request, &mut view, o);
+            }
             far_base = equipment_base_far_issue(&view);
             InMemoryMbdSource { equipments: vec![view],..InMemoryMbdSource::default() }
         }

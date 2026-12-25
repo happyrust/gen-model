@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::assertions::{record_identity, refno_u64};
-use crate::case::{Case, ProjectSpec};
+use crate::case::{Case, ProjectSpec, RebuildOrder};
 
 pub fn repo() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -52,6 +52,7 @@ pub fn cases_dir() -> PathBuf {
 
 pub struct Env {
     pub project_root: PathBuf,
+    local_writes: bool,
     pub base_config: PathBuf,
     pub server_exe: PathBuf,
     pub fixture_exe: PathBuf,
@@ -125,6 +126,12 @@ fn resolve_fixture_exe(
     }
 }
 
+pub fn python_exe() -> std::ffi::OsString {
+    std::env::var_os("AIOS_REPLAY_PYTHON").unwrap_or_else(|| {
+        if cfg!(windows) { "python" } else { "python3" }.into()
+    })
+}
+
 pub fn environment() -> Result<Env, String> {
     let project_root = std::env::var_os("AIOS_REPLAY_PROJECT_ROOT")
         .map(PathBuf::from)
@@ -137,15 +144,38 @@ pub fn environment() -> Result<Env, String> {
     if !base_config.is_file() {
         return Err("仓根没有 DbOption.toml".into());
     }
-    let surreal_exe = repo().join("bin/surreal.exe");
+    let surreal_exe = std::env::var_os("AIOS_REPLAY_SURREAL_EXE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let native = repo().join("bin").join(bin_file_name("surreal"));
+            if native.is_file() { native } else { repo().join("bin/surreal.exe") }
+        });
     if !surreal_exe.is_file() {
-        return Err("仓内没有 bin/surreal.exe（一次性 rocksdb 库要它）".into());
+        return Err("缺少 SurrealDB，请将 AIOS_REPLAY_SURREAL_EXE 指向本机程序".into());
     }
     let current_exe = std::env::current_exe().ok();
-    let server_exe = resolve_server_exe(
-        std::env::var_os("AIOS_REPLAY_SERVER_EXE"),
-        current_exe.as_deref(),
-    )?;
+    let local_writes = std::env::var("AIOS_REPLAY_LOCAL_WRITES").as_deref() == Ok("1");
+    if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() == Ok("1")
+        && (local_writes || super::auth::ticket_file().is_none())
+    {
+        return Err("SITE 预检必须使用正常服务和受保护的票据文件".into());
+    }
+    let server_override = std::env::var_os("AIOS_REPLAY_SERVER_EXE");
+    if local_writes {
+        if std::env::var_os("AIOS_REPLAY_TICKET_FILE").is_some() {
+            return Err("本机隔离回放不能同时提供 SITE 票据，请选择一种验收方式".into());
+        }
+        if server_override.as_ref().is_none_or(|path| path.is_empty()) {
+            return Err("本机回放写入须将 AIOS_REPLAY_SERVER_EXE 指向 aios-server 的 --lib 测试程序".into());
+        }
+        if !project_root.is_absolute()
+            || !project_root.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !project_root.join(".increment-shadow").symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            return Err("本机回放写入要求带 .increment-shadow 的独立影子工程绝对路径".into());
+        }
+    }
+    let server_exe = resolve_server_exe(server_override, current_exe.as_deref())?;
     let fixture_exe = resolve_fixture_exe(
         std::env::var_os("AIOS_REPLAY_FIXTURE_EXE"),
         &server_exe,
@@ -153,6 +183,7 @@ pub fn environment() -> Result<Env, String> {
     )?;
     Ok(Env {
         project_root,
+        local_writes,
         base_config,
         server_exe,
         fixture_exe,
@@ -335,6 +366,8 @@ pub fn source_args(case: &Case, run_dir: &Path) -> Vec<String> {
 
 pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     let output = Command::new(exe)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET")
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
@@ -349,22 +382,16 @@ pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("回执不是 JSON：{line} ({e})"))
 }
 
-/// 步时刻落盘（INC-I04 落盘→检测段）：`replay-step` 子进程一退出（文件写完+回读校验过），
-/// 就把这一刻记进 `run_dir/steps.jsonl`。`increment_budget.py` 拿它与 task-history 的
-pub fn record_step_applied(
-    run_dir: &Path,
-    seq: u64,
-    dbnum: u32,
-    applied_sesno: u32,
-    half: Option<&str>,
-    rollback: bool,
-) {
+/// INC-I04 同时保留夹具写完和子进程退出两个时刻。旧夹具没有 written_at，留空。
+pub fn record_step_applied(run_dir: &Path, seq: u64, dbnum: u32, report: &Value) {
     let line = serde_json::json!({
         "seq": seq,
         "dbnum": dbnum,
-        "applied_sesno": applied_sesno,
-        "half": half,
-        "rollback": rollback,
+        "applied_sesno": report["to_sesno"],
+        "header_sesno_after": report["header_sesno_after"],
+        "half": report["half"],
+        "rollback": report["rollback"],
+        "written_at": report["written_at"],
         "applied_at": chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false),
     });
     let path = run_dir.join("steps.jsonl");
@@ -386,8 +413,16 @@ pub struct RoomRow {
 
 pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 
+pub(crate) mod continuous;
+
+struct LocalWrites {
+    project_root: PathBuf,
+    http_port: u16,
+    db_port: u16,
+}
+
 pub struct Service {
-    pub child: Child,
+    child: Child,
     surreal: Child,
     base: String,
     surreal_port: u16,
@@ -395,6 +430,8 @@ pub struct Service {
     surreal_db: String,
     pub stdout_path: PathBuf,
     client: reqwest::Client,
+    db_client: reqwest::Client,
+    local_writes: Option<LocalWrites>,
     runtime: tokio::runtime::Runtime,
     /// 重启用：同一份派生配置、同一个运行目录、同一套额外环境变量。
     server_exe: PathBuf,
@@ -403,6 +440,9 @@ pub struct Service {
     extra_env: BTreeMap<String, String>,
     restarts: u32,
     log_mark: u64,
+    // 删除后 owner 链可能已经断开，后续步骤仍要能按旧成员编号查残留。
+    deletion_members: BTreeMap<String, BTreeSet<String>>,
+    pub initial_generator: Option<String>,
 }
 
 /// 把仓根 `resource/surreal/*`（普通文件）拷进 `<run_dir>/resource/surreal`，在 spawn 服务之前调。
@@ -464,7 +504,14 @@ fn stage_surreal_scripts(repo: &Path, run_dir: &Path) {
 
 fn spawn_surreal(surreal_exe: &Path, run_dir: &Path, surreal_port: u16, tag: &str) -> Child {
     let store = run_dir.join("store");
+    // 与项目启动脚本一致。避免每笔本地 RPC 都等待响应缓冲定时器。
+    const BUFFER: &str = "SURREAL_WEBSOCKET_RESPONSE_BUFFER_SIZE";
+    let buffer = std::env::var_os(BUFFER).filter(|size| !size.is_empty())
+        .unwrap_or_else(|| "0".into());
     let mut surreal = Command::new(surreal_exe)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET")
+        .env(BUFFER, buffer)
         .args(["start", "--user", "root", "--pass", "root", "--bind"])
         .arg(format!("127.0.0.1:{surreal_port}"))
         .arg(format!("rocksdb:{}", store.display()))
@@ -534,6 +581,79 @@ pub fn effective_service_env(
     env
 }
 
+fn site_checks(case: &Case) -> Vec<Value> {
+    use serde_json::json;
+    let mut checks = Vec::new();
+    if let Some(init) = &case.init
+        && !init.generate_prime.is_empty()
+    {
+        checks.push(json!({"scope":"elements", "action":"generate", "refnos":init.generate_prime}));
+    }
+    if !case.rebuild_records_equal.is_empty() || !case.rebuild_edges_equal.is_empty() {
+        checks.push(json!({"scope":"database","action":"model/rebuild","dbnums":[case.dbnum]}));
+    }
+    if case.probe_execute {
+        checks.push(json!({"scope":"database","action":"update/execute","dbnums":[case.dbnum]}));
+    }
+    if case.steps.iter().any(|s| s.recover_room_reference) {
+        checks.push(json!({"scope":"project","action":"pbs/rebuild"}));
+    }
+    if case.steps.iter().any(|s| s.rooms_equal_fresh_init) {
+        checks.push(json!({"scope":"project","action":"rooms/rebuild"}));
+    }
+    checks
+}
+
+#[test]
+fn site_preflight_covers_the_six_original_write_scenarios() {
+    let scenarios: [(&str, &[(&str, &str)]); 6] = [
+        ("ams8000-equi-data-fail-park", &[("elements", "generate")]),
+        ("ams8000-room-pending-restart", &[
+            ("project", "pbs/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("ams8000-equi-fail-inject", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-rotate-chain", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-room-cross", &[
+            ("elements", "generate"), ("database", "model/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("db8000-two-delete", &[
+            ("database", "update/execute"), ("project", "rooms/rebuild"),
+        ]),
+    ];
+    for (name, expected) in scenarios {
+        let case = crate::load_named_case(&format!("{name}.json"));
+        let checks = site_checks(&case);
+        assert_eq!(checks.len(), expected.len(), "{name}");
+        for ((scope, action), check) in expected.iter().zip(checks) {
+            assert_eq!(check["scope"], *scope, "{name}");
+            assert_eq!(check["action"], *action, "{name}");
+            match *scope {
+                "database" => assert_eq!(check["dbnums"], serde_json::json!([8000])),
+                "elements" => {
+                    let refs = check["refnos"].as_array().unwrap();
+                    assert!(refs.contains(&serde_json::json!("24384/24776")));
+                    assert_eq!(refs.len(), case.init.as_ref().unwrap().generate_prime.len());
+                }
+                "project" => assert!(check.get("dbnums").is_none()),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn replay_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .expect("创建隔离回放客户端")
+}
+
 /// CWD 是运行目录，不是仓根：服务按进程 CWD 取单实例锁（`.gen-model.instance.lock`，Windows 上 deny-share 打开），
 /// 仓根那把锁常被本机常驻开发服务持有，用仓根当 CWD 的用例会在 `stage=instance-lock` 退出；服务还会把
 fn spawn_server(
@@ -541,7 +661,8 @@ fn spawn_server(
     run_dir: &Path,
     extra_env: &BTreeMap<String, String>,
     tag: &str,
-) -> (Child, PathBuf) {
+    local_writes: Option<&LocalWrites>,
+) -> (Child, PathBuf, reqwest::Client) {
     let stdout_path = run_dir.join(format!("{tag}.log"));
     let stderr_path = run_dir.join(format!("{tag}.err"));
     let config = run_dir.join("DbOption.toml");
@@ -549,6 +670,8 @@ fn spawn_server(
     fs::create_dir_all(&assets).expect("assets dir");
     let mut cmd = Command::new(server_exe);
     cmd.current_dir(run_dir)
+        .env_remove("AIOS_REPLAY_REMOTE_CONFIG")
+        .env_remove("AIOS_REPLAY_SSH_HOST")
         .env("DB_OPTION_FILE", config.with_extension(""))
         .env("AIOS_STORE_MODE", "rocksdb")
         .env("AIOS_DATA_FACE", "ingest")
@@ -557,8 +680,18 @@ fn spawn_server(
         .env("AIOS_SKIP_STARTUP_ROOM_BUILD", "1")
         .env("AIOS_ALLOW_TEST_HOOKS", "1")
         .env("RUST_MIN_STACK", "134217728");
-    let child = cmd
-        .envs(extra_env)
+    cmd.envs(extra_env)
+        .env_remove("AIOS_REPLAY_LOCAL_WRITES")
+        .env_remove("AIOS_REPLAY_SITE_PREFLIGHT")
+        .env_remove("AIOS_REPLAY_TICKET_FILE");
+    if local_writes.is_some() {
+        cmd.args(["--exact", "replay_server::serve", "--ignored", "--nocapture", "--test-threads=1"])
+            .env_remove("PLANT_SITE_TICKET_SECRET")
+            .env("AIOS_REPLAY_LOCAL_WRITES", "1")
+            .env("AIOS_OPEN_BROWSER", "0")
+            .stdin(Stdio::piped());
+    }
+    let mut child = cmd
         .stdout(Stdio::from(
             fs::File::create(&stdout_path).expect("stdout log"),
         ))
@@ -567,7 +700,28 @@ fn spawn_server(
         ))
         .spawn()
         .unwrap_or_else(|e| panic!("spawn {}: {e}", server_exe.display()));
-    (child, stdout_path)
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(local) = local_writes {
+        use std::hash::BuildHasher;
+        // Per-child correlation only. Send it over the private pipe, never in argv or logs.
+        let random = std::collections::hash_map::RandomState::new();
+        let marker = format!("{:016x}{:016x}", random.hash_one(0_u8), random.hash_one(1_u8));
+        let mut header = reqwest::header::HeaderValue::from_str(&marker).unwrap();
+        header.set_sensitive(true);
+        headers.insert("x-aios-replay-child", header);
+        let launch = serde_json::json!({
+            "project_root": local.project_root,
+            "http_port": local.http_port,
+            "db_port": local.db_port,
+            "marker": marker,
+        });
+        if let Err(error) = serde_json::to_writer(child.stdin.take().expect("回放子进程管道"), &launch) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("发送影子工程和回放子进程标记失败：{error}");
+        }
+    }
+    (child, stdout_path, replay_client(headers))
 }
 
 impl Service {
@@ -583,7 +737,14 @@ impl Service {
 
         // 服务以运行目录为 CWD，连库时按 CWD 找 `resource/surreal`：脚本得在 spawn 之前就位。
         stage_surreal_scripts(&repo(), run_dir);
-        let (child, stdout_path) = spawn_server(&env.server_exe, run_dir, extra_env, "stdout");
+        let local_writes = env.local_writes.then(|| LocalWrites {
+            project_root: env.project_root.clone(),
+            http_port: port,
+            db_port: surreal_port,
+        });
+        let (child, stdout_path, client) = spawn_server(
+            &env.server_exe, run_dir, extra_env, "stdout", local_writes.as_ref(),
+        );
         let config = run_dir.join("DbOption.toml");
         let config_text = fs::read_to_string(&config).expect("derived config");
         let config_value = |key: &str| -> String {
@@ -602,7 +763,9 @@ impl Service {
             surreal_db: config_value("project_name"),
             base: format!("http://127.0.0.1:{port}/api/v1"),
             stdout_path,
-            client: reqwest::Client::new(),
+            client,
+            db_client: replay_client(Default::default()),
+            local_writes,
             runtime: tokio::runtime::Runtime::new().expect("tokio runtime"),
             server_exe: env.server_exe.clone(),
             surreal_exe: env.surreal_exe.clone(),
@@ -610,13 +773,436 @@ impl Service {
             extra_env: extra_env.clone(),
             restarts: 0,
             log_mark: 0,
+            deletion_members: BTreeMap::new(),
+            initial_generator: None,
         }
     }
 
-    /// 的水位都不动；复用 [`Self::restart`]，所以同样等 `/health` 起来才返回。`roots` 为 `None` 就是清掉变量。
+    pub fn model_generator(&self, dbnum: u32) -> Option<String> {
+        let rows = self.store_rows(&format!("SELECT model_generator FROM dbnum_watermark:{dbnum};"));
+        rows.first()?.get("model_generator")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+    }
+
+    /// 本次重启仅改变模型消费许可，数据库和文件均沿用上一步。
+    pub fn assert_deferred_model(&mut self, dbnum: u32, end: u32, base: u32) {
+        let start = Instant::now();
+        loop {
+            self.assert_alive("模型关闭重启");
+            let health = self.get("health").expect("读取健康状态");
+            let init = &health["initialization"];
+            assert_eq!(health["model_incremental"], false);
+            assert_ne!(init["model_ready"], true);
+            assert!(init["startup_data_wait_degraded"].is_null());
+            if init["data_ready"] == true && init["startup_reconcile_pending"] != true
+                && init["deferred_model_dbnums"].as_array().is_some_and(|v| v.iter().any(|x| *x == dbnum))
+            {
+                let row = self.dbnum_row(dbnum).unwrap();
+                assert_eq!(row["applied_sesno"], end);
+                assert_eq!(row["file_latest_sesno"], end);
+                assert_eq!(row["model_sesno"], base);
+                let logs = read_service_logs(&self.stdout_path);
+                assert!(!logs.contains("等待含房设计库落库超过上限"));
+                eprintln!("  [关闭模型] 数据已就绪，模型仍在 {base}，耗时 {:?}", start.elapsed());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "关闭模型启动受阻: {init}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn wait_queued_rollback(&mut self, dbnum: u32, back: u32) -> String {
+        let start = Instant::now();
+        loop {
+            let q = self.get("queue").expect("查询回退排队状态");
+            assert_eq!(q["paused"], true);
+            if let Some(row) = q["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["state"] == "queued" && r["intent"] == "reinitialize" && r["end_sesno"] == back
+            }) {
+                return row["task_id"].as_str().unwrap().to_owned();
+            }
+            assert!(start.elapsed() < Duration::from_secs(90), "未发现回退任务: {q}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    pub fn assert_recovered_rebuild(&mut self, task: &str, end: u32, expected: u32) {
+        let start = Instant::now();
+        loop {
+            let row = self.get(&format!("tasks/{task}")).expect("重算任务");
+            if !matches!(row["state"].as_str(), Some("queued" | "running" | "held")) {
+                assert_eq!(row["state"], "succeeded");
+                assert_eq!(row["end_sesno"], end);
+                assert_eq!(row["detail"]["model_request_kind"], "full");
+                let result = &row["result"];
+                assert_eq!(result["model_request_outcome"], "covered");
+                assert_eq!(result["model_roots_planned"], expected);
+                assert_eq!(result["model_roots_succeeded"], expected);
+                let units = result["units"].as_array().expect("生成明细");
+                let roots = units.iter().map(|u| u["root_refno"].as_str().unwrap()).collect::<BTreeSet<_>>();
+                assert_eq!(roots.len(), expected as usize);
+                let log = fs::read(&self.stdout_path).unwrap();
+                assert!(!String::from_utf8_lossy(&log[self.log_mark as usize..]).contains("已整库清空"));
+                eprintln!("  [回退解除] task={task} end={end} 成功根数={} 清库次数=0", roots.len());
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(480), "重算超时: {task}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn restart_queued_rebuild(
+        &mut self,
+        dbnum: u32,
+        step: &crate::case::Step,
+        advance: impl FnOnce(),
+    ) {
+        let end = step.to;
+        let disabled = step.restart_with_model_disabled;
+        assert_eq!(
+            self.post("queue/pause", serde_json::json!({}))["paused"],
+            true
+        );
+        let route = format!("dbnums/{dbnum}/model/rebuild");
+        let receipt = self.post(&route, serde_json::json!({}));
+        let again = self.post(&route, serde_json::json!({}));
+        assert_eq!(receipt["persistent"], true);
+        assert_eq!(receipt["expected_roots"], 953);
+        let id = receipt["rebuild_request_id"].as_str().expect("显式请求号");
+        assert_eq!(again["rebuild_request_id"], id);
+        assert_eq!(again["task_id"], receipt["task_id"]);
+        assert_eq!(
+            self.dbnum_row(dbnum).unwrap()["rebuild_request"]["status"],
+            "pending"
+        );
+        self.stop("重建排队后中断");
+        advance();
+        if disabled {
+            self.extra_env
+                .insert("AIOS_MODEL_INCREMENTAL".into(), "false".into());
+        }
+        self.start_again("重建排队恢复");
+        if let Some(fault) = step.rebuild_review {
+            // The normal scanner may discover a rollback. The old manual request
+            // must stay with its original id and may never authorize that job.
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                let status = self.dbnum_row(dbnum).expect("恢复后应可查到原库");
+                let row = &status["rebuild_request"];
+                assert_eq!(row["rebuild_request_id"], id);
+                assert_eq!(row["task_id"], receipt["task_id"]);
+                assert_eq!(row["target_sesno"], receipt["target_sesno"]);
+                assert_eq!(status["applied_sesno"], receipt["target_sesno"]);
+                assert_eq!(status["model_sesno"], receipt["target_sesno"]);
+                if row["status"] == "review" {
+                    let reason = row["reason"].as_str().expect("需要核对原因");
+                    let expected = match fault {
+                        crate::case::RebuildReview::Replaced => "文件身份",
+                        crate::case::RebuildReview::Rollback => "回退",
+                    };
+                    assert!(reason.contains(expected), "{row}");
+                    let queue = self.get("queue").expect("恢复暂停状态");
+                    assert_eq!(queue["paused"], true);
+                    assert!(
+                        queue["rows"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|r| r["dbnum"] != dbnum || r["model_start_sesno"] != 0),
+                        "{queue}"
+                    );
+                    let code = self.runtime.block_on(async {
+                        super::auth::attach(self.client.post(format!("{}/{route}", self.base)))
+                            .json(&serde_json::json!({}))
+                            .timeout(Duration::from_secs(30))
+                            .send()
+                            .await
+                            .unwrap()
+                            .status()
+                    });
+                    super::auth::assert_authorized(code.as_u16(), &route);
+                    assert!(!code.is_success(), "重复提交意外接受 {fault:?}");
+                    let stored = self.store_rows(&format!(
+                        "SELECT status, request_id, task_id FROM model_rebuild_request:{dbnum};"
+                    ));
+                    assert_eq!(stored.len(), 1);
+                    assert_eq!(stored[0]["status"], "review");
+                    assert_eq!(stored[0]["request_id"], id);
+                    assert_eq!(stored[0]["task_id"], receipt["task_id"]);
+                    eprintln!(
+                        "  [重建核对] request={id} fault={fault:?} review 已保留原水位及任务号"
+                    );
+                    return;
+                }
+                assert_eq!(row["status"], "pending");
+                assert!(Instant::now() < deadline, "没有进入核对状态 {row}");
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        let start = Instant::now();
+        let task = loop {
+            let queue = self.get("queue").expect("恢复队列");
+            assert_eq!(queue["paused"], true);
+            let status = self.dbnum_row(dbnum).unwrap();
+            let row = &status["rebuild_request"];
+            assert_eq!(row["rebuild_request_id"], id);
+            assert_eq!(row["status"], "pending", "{row}");
+            let debt = queue["rows"].as_array().unwrap().iter().find(|r| {
+                r["dbnum"] == dbnum && r["model_start_sesno"] == 0 && r["end_sesno"] == end
+            });
+            if let Some(queued) = debt {
+                assert_eq!(queued["state"], "queued");
+                if row["task_id"] == queued["task_id"] && row["task_id"] != receipt["task_id"] {
+                    assert_eq!(row["recovered_from_task_id"], receipt["task_id"]);
+                    if end > 725 {
+                        assert_eq!(queued["intent"], "apply_window");
+                    }
+                    break queued["task_id"].as_str().unwrap().to_owned();
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(180),
+                "恢复请求未排队 {row} {queue}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        assert_eq!(
+            self.post("queue/resume", serde_json::json!({}))["paused"],
+            false
+        );
+        if disabled {
+            self.assert_deferred_model(dbnum, end, 725);
+            assert_eq!(
+                self.dbnum_row(dbnum).unwrap()["rebuild_request"]["status"],
+                "pending"
+            );
+            self.restart_model_stage(true);
+        }
+        let deadline = Instant::now();
+        loop {
+            self.assert_alive("重建恢复");
+            let status = self.dbnum_row(dbnum).unwrap();
+            let row = &status["rebuild_request"];
+            assert_eq!(row["rebuild_request_id"], id);
+            if row["status"] == "completed" {
+                let owner = row["task_id"].as_str().unwrap();
+                if !disabled {
+                    assert_eq!(owner, task);
+                }
+                self.assert_recovered_rebuild(owner, end, 953);
+                let entry = self.get(&format!("tasks/{owner}")).unwrap();
+                assert_eq!(entry["result"]["rebuild_request_id"], id);
+                assert_eq!(status["applied_sesno"], end);
+                assert_eq!(status["model_sesno"], end);
+                eprintln!("  [重建恢复] request={id} owner={owner} target={end} 成功 953/953");
+                break;
+            }
+            assert!(
+                deadline.elapsed() < Duration::from_secs(600),
+                "请求未完成 {row}"
+            );
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    pub fn hold_room_reference(&mut self, dbnum: u32) {
+        let prior = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert!(
+            !prior["memberships"]
+                .as_array()
+                .expect("初始房间归属")
+                .is_empty(),
+            "{prior}"
+        );
+        self.extra_env
+            .insert("AIOS_TEST_ROOM_REFERENCE_HOLD".into(), dbnum.to_string());
+        self.restart("注入房间参照不可用");
+        self.wait_startup_settled(Duration::from_secs(600), "房间故障待命");
+    }
+
+    pub fn recover_room_reference(&mut self, dbnum: u32, end: u32) {
+        let task = self
+            .latest_terminal_task_for_intent(dbnum, end, Some("apply_window"))
+            .expect("增量几何任务");
+        assert_eq!(task["state"], "partial");
+        assert_eq!(task["result"]["geometry_completed"], true);
+        assert_eq!(task["result"]["room_pending"], true);
+        assert!(self.batch_failure(dbnum).is_none());
+        let status = self.dbnum_row(dbnum).unwrap();
+        assert_eq!(status["room_alignment"]["current"], false);
+        assert_eq!(status["model_sesno"], end);
+        assert_eq!(status["applied_sesno"], end);
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], false, "{answer}");
+        assert_eq!(answer["settled_reason"], "room_reference_pending");
+        for route in [
+            "pbs/roots",
+            "pbs/children?parent=pbs%3A0",
+            "pbs/ancestors?refno=24384_24776",
+            "pbs/refnos?node=pbs%3A0",
+            "pbs/rebuild",
+        ] {
+            let response = self.runtime.block_on(async {
+                let url = format!("{}/{route}", self.base);
+                let request = if route == "pbs/rebuild" {
+                    super::auth::attach(self.client.post(url))
+                } else {
+                    self.client.get(url)
+                };
+                let reply = request
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .unwrap();
+                super::auth::assert_authorized(reply.status().as_u16(), route);
+                (
+                    reply.status().as_u16(),
+                    reply.json::<Value>().await.unwrap(),
+                )
+            });
+            assert_eq!(response.0, 503, "{route}: {response:?}");
+            assert_eq!(
+                response.1["code"], "room_reference_pending",
+                "{route}: {response:?}"
+            );
+        }
+        assert_eq!(answer["memberships"], serde_json::json!([]));
+        assert_eq!(
+            self.get("health").unwrap()["room_build"]["pending"]["count"],
+            1
+        );
+        self.restart_after_room_debt(dbnum, end);
+    }
+
+    pub fn restart_after_room_debt(&mut self, dbnum: u32, end: u32) {
+        self.stop("房间欠账已持久化");
+        let rows = self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["target"], end);
+        self.extra_env.remove("AIOS_TEST_ROOM_REFERENCE_HOLD");
+        self.start_again("无需再次保存，恢复房间参照");
+        self.wait_rooms_settled(Duration::from_secs(600), "补算房间");
+        let answer = self.get("element/rooms?refno=24384%2F24776").unwrap();
+        assert_eq!(answer["settled"], true, "{answer}");
+        assert!(!answer["memberships"].as_array().unwrap().is_empty());
+        assert!(
+            self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"))
+                .is_empty()
+        );
+        eprintln!("  [房间恢复] target={end} geometry_completed=true 旧值不可见，重启后已补齐");
+    }
+
+    pub fn interrupt_model_write(&mut self, dbnum: u32, end: u32) {
+        self.mark_log();
+        let before = self.task_ids(dbnum);
+        self.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+        let hook = format!("[测试钩] dbnum={dbnum} model_only writing 已落库 end={end}");
+        self.wait_for_log_after_mark(&hook, Duration::from_secs(180), "模型中断").expect("模型写入钩未到达");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.stop("终止模型写入");
+        self.assert_write_state(dbnum, end, "writing", "model_only");
+        self.extra_env.remove("AIOS_TEST_INTERRUPT_MODEL_WRITE");
+        self.start_again("中断后恢复");
+        self.wait_startup_settled(Duration::from_secs(600), "中断后恢复");
+        let task = self.latest_terminal_task_for_intent(dbnum, end, Some("reinitialize")).expect("缺少重初始化");
+        assert!(!before.contains(task["task_id"].as_str().unwrap()));
+        assert_eq!(task["detail"]["reinit_trigger"], "interrupted_write");
+        assert_eq!(task["state"], "succeeded");
+        self.assert_write_state(dbnum, end, "finished", "initialize");
+    }
+
+    pub fn restart_model_stage(&mut self, enabled: bool) {
+        self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
+        self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });
+        let health = self.get("health").expect("重启后缺少 /health");
+        assert_eq!(health["model_incremental"].as_bool(), Some(enabled));
+    }
+
+    pub fn assert_write_state(&self, dbnum: u32, end: u32, status: &str, intent: &str) {
+        let rows = self.store_rows(&format!(
+            "SELECT status, intent, end_sesno FROM dbnum_write_state:{dbnum};"
+        ));
+        assert_eq!(rows, [serde_json::json!({
+            "status": status, "intent": intent, "end_sesno": end,
+        })], "dbnum={dbnum} 写入标记");
+        eprintln!("  [写入标记] dbnum={dbnum} {intent} 到 {end}，状态 {status}");
+    }
+
+    /// 暂停标志会持久化。原进程退出前不放行后继，恢复只在新进程启动后发生。
+    pub fn restart_after_paused_failure(&mut self, what: &str) {
+        self.stop(what);
+        self.set_fail_roots(None);
+        self.extra_env.remove("AIOS_TEST_DELAY_BEFORE_REGISTRY_FINISH");
+        self.start_again(what);
+        let paused = self.get("queue").expect("重启后查询暂停状态");
+        assert_eq!(paused["paused"], true, "未恢复测试设置的暂停标志");
+        assert_eq!(self.post("queue/resume", serde_json::json!({}))["paused"], false);
+        eprintln!("  [{what}] 新进程确认重启前暂停，已恢复派发");
+    }
+
     pub fn restart_with_fail_roots(&mut self, roots: Option<String>, what: &str) {
         self.set_fail_roots(roots);
         self.restart(what);
+    }
+
+    pub fn seed_model_gap(&mut self, dbnum: u32, applied: u32, floor: u32) {
+        assert!(self.child.try_wait().unwrap().is_some(), "改水位前必须停服务");
+        let marks = self.store_rows(&format!(
+            "SELECT status, end_sesno FROM dbnum_write_state:{dbnum};"
+        ));
+        assert_eq!(marks, [serde_json::json!({"status": "finished", "end_sesno": applied})]);
+        let rows = self.store_rows(&format!(
+            "UPDATE dbnum_watermark:{dbnum} SET model_sesno = {floor} \
+             WHERE applied_sesno = {applied} AND model_sesno = {applied} RETURN AFTER;"
+        ));
+        assert_eq!(rows.len(), 1, "缺口注入前数据和模型都应已到 {applied}");
+        assert_eq!(rows[0]["model_sesno"], floor);
+        eprintln!("  [停机预置] dbnum={dbnum} finished 数据={applied} 模型={floor}");
+    }
+
+    pub fn replay_with_rebuild(
+        &mut self,
+        dbnum: u32,
+        to: u32,
+        order: RebuildOrder,
+        replay: impl FnOnce(),
+    ) {
+        let pause = self.post("queue/pause", serde_json::json!({}));
+        assert_eq!(pause["paused"], true);
+        let rebuild = |service: &Self| {
+            let receipt = service.post(&format!("dbnums/{dbnum}/model/rebuild"), serde_json::json!({}));
+            assert!(receipt["expected_roots"].as_u64().is_some_and(|count| count > 1), "{receipt}");
+            receipt["task_id"].as_str().expect("整库重建任务号").to_owned()
+        };
+        let model = (order == RebuildOrder::ModelFirst).then(|| rebuild(self));
+        replay();
+        let started = Instant::now();
+        loop {
+            self.assert_alive("等待数据窗口排队");
+            let queue = self.get("queue").expect("队列快照");
+            assert_eq!(queue["paused"], true);
+            let rows = queue["rows"].as_array().expect("queue.rows");
+            if let Some(data) = rows.iter().find(|row| {
+                row["dbnum"] == dbnum && row["state"] == "queued"
+                    && row["intent"] == "apply_window" && row["end_sesno"] == to
+            }) {
+                let task_id = model.unwrap_or_else(|| rebuild(self));
+                assert_eq!(data["task_id"], task_id, "窗口与重建应合并到同一任务");
+                let merged = self.get("queue").expect("合并后队列快照");
+                let rows: Vec<_> = merged["rows"].as_array().unwrap().iter()
+                    .filter(|row| row["dbnum"] == dbnum).collect();
+                assert_eq!(rows.len(), 1, "{rows:?}");
+                assert_eq!(rows[0]["task_id"], task_id);
+                assert_eq!(rows[0]["intent"], "apply_window");
+                assert_eq!(rows[0]["model_start_sesno"], 0, "整库重建请求丢失");
+                assert_eq!(rows[0]["end_sesno"], to);
+                eprintln!("  [合并] {order:?} task={task_id} dbnum={dbnum} 数据到 {to}，整库起点 0");
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(90), "未排入 {dbnum} → {to}，队列 {rows:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let resume = self.post("queue/resume", serde_json::json!({}));
+        assert_eq!(resume["paused"], false);
     }
 
     /// 让「停机 → 改环境变量 → 推文件 → 拉起」一次完成，避免服务先按旧文件冷启动抢跑。
@@ -642,6 +1228,19 @@ impl Service {
         self.log_mark = fs::metadata(&self.stdout_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
+    }
+
+    pub fn assert_single_rollback(&self, dbnum: u32, end: u32, before: &BTreeSet<String>) {
+        let after = self.task_ids(dbnum);
+        let fresh: Vec<_> = after.difference(before).map(|id| {
+            self.get(&format!("tasks/{id}"))
+                .unwrap_or_else(|| panic!("回退任务 {id} 详情不可读"))
+        }).collect();
+        let bytes = fs::read(&self.stdout_path).expect("回退后读取服务日志");
+        let log = String::from_utf8_lossy(&bytes[self.log_mark as usize..]);
+        let id = single_rollback(&fresh, dbnum, end, &log)
+            .unwrap_or_else(|why| panic!("回退到 {dbnum}/{end} 断言失败：{why}"));
+        eprintln!("  [rollback] dbnum={dbnum} end={end} 一条新重建任务 {id}，按回退清库一次");
     }
 
     /// 等 `mark_log` 之后的日志里出现 `needle`；时限内没等到回 `None`（由调用方决定算不算失败）。
@@ -677,8 +1276,10 @@ impl Service {
     pub fn start_again(&mut self, what: &str) {
         self.restarts += 1;
         let tag = format!("stdout-restart{}", self.restarts);
-        let (child, stdout_path) =
-            spawn_server(&self.server_exe, &self.run_dir, &self.extra_env, &tag);
+        let (child, stdout_path, client) = spawn_server(
+            &self.server_exe, &self.run_dir, &self.extra_env, &tag, self.local_writes.as_ref(),
+        );
+        self.client = client;
         self.child = child;
         self.stdout_path = stdout_path;
         self.log_mark = 0;
@@ -688,6 +1289,34 @@ impl Service {
             elapsed.as_secs_f64(),
             self.stdout_path.display()
         );
+    }
+
+    pub fn preflight_site(&self, case: &Case) {
+        if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() != Ok("1") {
+            return;
+        }
+        let scopes = site_checks(case);
+        assert!(!scopes.is_empty(), "该用例没有定义 SITE 预检范围");
+        for check in &scopes {
+            self.runtime.block_on(async {
+                let response = super::auth::attach(
+                    self.client.post(format!("{}/site-access/check", self.base)),
+                )
+                .json(check)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .unwrap_or_else(|_| panic!("无法连接隔离模型服务进行 SITE 预检"));
+                let status = response.status().as_u16();
+                let reply = if status == 200 {
+                    response.json::<Value>().await.unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                super::auth::require_preflight(status, &reply);
+            });
+        }
+        eprintln!("SITE_PREFLIGHT_OK case={} scopes={}", case.name, scopes.len());
     }
 
     pub fn wait_for_health(&mut self, what: &str, err_prefix: &str) -> Duration {
@@ -700,6 +1329,14 @@ impl Service {
                 self.stdout_path.display()
             );
             std::thread::sleep(Duration::from_millis(200));
+        }
+        if self.local_writes.is_some() {
+            let log = fs::read_to_string(&self.stdout_path).expect("读取测试服务启动日志");
+            assert!(
+                log.lines().any(|line| line.contains("SITE_LOCAL_REPLAY_ACTIVE")),
+                "服务未确认本机隔离回放模式"
+            );
+            eprintln!("SITE_LOCAL_REPLAY_ACTIVE 本次仅验证隔离工程写入，不验证 SITE 授权");
         }
         started.elapsed()
     }
@@ -716,8 +1353,10 @@ impl Service {
         let surreal_tag = format!("surreal-restart{}", self.restarts);
         self.surreal = spawn_surreal(&self.surreal_exe, &self.run_dir, self.surreal_port, &surreal_tag);
         let server_tag = format!("stdout-restart{}", self.restarts);
-        let (child, stdout_path) =
-            spawn_server(&self.server_exe, &self.run_dir, &self.extra_env, &server_tag);
+        let (child, stdout_path, client) = spawn_server(
+            &self.server_exe, &self.run_dir, &self.extra_env, &server_tag, self.local_writes.as_ref(),
+        );
+        self.client = client;
         self.child = child;
         self.stdout_path = stdout_path;
         self.log_mark = 0;
@@ -861,15 +1500,41 @@ impl Service {
         })
     }
 
+    /// 同时发出请求，保留各自的原始回执，避免串行重试掩盖并发准入问题。
+    pub fn post_burst(&self, route: &str, body: Value, count: usize) -> Vec<Value> {
+        let url = format!("{}/{route}", self.base);
+        self.runtime.block_on(async {
+            let mut requests = tokio::task::JoinSet::new();
+            let start = std::sync::Arc::new(tokio::sync::Barrier::new(count));
+            for _ in 0..count {
+                let start = start.clone();
+                let route = route.to_owned();
+                let request = super::auth::attach(self.client.post(&url)).json(&body).timeout(Duration::from_secs(120));
+                requests.spawn(async move {
+                    start.wait().await;
+                    let response = request.send().await.expect("burst request");
+                    let status = response.status();
+                    super::auth::assert_authorized(status.as_u16(), &route);
+                    let value = response.json::<Value>().await.expect("receipt");
+                    assert_eq!(status.as_u16(), 202, "{value}");
+                    value
+                });
+            }
+            let mut receipts = Vec::new();
+            while let Some(reply) = requests.join_next().await {
+                receipts.push(reply.expect("burst client"));
+            }
+            receipts
+        })
+    }
+
     pub fn post(&self, route: &str, body: Value) -> Value {
         let url = format!("{}/{route}", self.base);
         let started = Instant::now();
         let mut waited_409 = false;
         loop {
             let (status, text) = self.runtime.block_on(async {
-                let response = self
-                    .client
-                    .post(&url)
+                let response = super::auth::attach(self.client.post(&url))
                     .json(&body)
                     .timeout(Duration::from_secs(120))
                     .send()
@@ -889,6 +1554,7 @@ impl Service {
                 std::thread::sleep(Duration::from_millis(250));
                 continue;
             }
+            super::auth::assert_authorized(status.as_u16(), route);
             assert!(status.is_success(), "POST {url} → {status}: {text}");
             if waited_409 {
                 eprintln!(
@@ -913,7 +1579,7 @@ impl Service {
 
     /// `/dbnums` 骨架只有 MDB 元素库，meta 库不在里面；它们的水位行只在
     /// `dbnum_watermark` 表里——同步判据读这个兜底（含 `db_type`，meta 判相用它）。
-    fn watermark_row(&self, dbnum: u32) -> Option<Value> {
+    pub(crate) fn watermark_row(&self, dbnum: u32) -> Option<Value> {
         self.store_rows(&format!(
             "SELECT dbnum, db_type, applied_sesno, file_latest_sesno, model_sesno \
              FROM ONLY dbnum_watermark:{dbnum};"
@@ -943,6 +1609,11 @@ impl Service {
         what: &str,
     ) -> Value {
         let started = Instant::now();
+        let row = self.watermark_row(dbnum).or_else(|| self.dbnum_row(dbnum))
+            .unwrap_or_else(|| panic!("[{what}] 找不到库 {dbnum} 的类型"));
+        let db_type = row.get("db_type").and_then(Value::as_str)
+            .filter(|kind| !kind.is_empty()).unwrap_or_else(|| panic!("[{what}] 缺少 db_type"));
+        let expected = expected_park_streak(db_type);
         let mut last = String::from("（还没有 batch_failures）");
         loop {
             self.assert_alive(what);
@@ -954,7 +1625,8 @@ impl Service {
                 let streak = entry.get("streak").and_then(Value::as_u64).unwrap_or(0);
                 let end_sesno = entry.get("end_sesno").and_then(Value::as_i64);
                 last = format!("parked={parked} streak={streak} end_sesno={end_sesno:?}");
-                if parked && end_sesno == Some(end as i64) && streak >= 1 {
+                if parked && end_sesno == Some(end as i64) {
+                    assert_eq!(streak, expected, "[{what}] {db_type} 停跑次数错误，{last}");
                     eprintln!("  [{what}] {last}");
                     return entry;
                 }
@@ -1075,23 +1747,16 @@ impl Service {
 
     /// `/tasks` 最近 160 条里落在 `dbnum` 上的任务号（房间重建那一类不算）。
     pub fn task_ids(&self, dbnum: u32) -> BTreeSet<String> {
-        let Some(list) = self.get("tasks?limit=160") else {
-            return BTreeSet::new();
-        };
+        let list = self.get("tasks?limit=160").expect("无法获取断言前的任务快照");
         list.get("tasks")
             .and_then(Value::as_array)
-            .map(|tasks| {
-                tasks
-                    .iter()
-                    .filter(|task| {
-                        task.get("dbnum").and_then(Value::as_u64) == Some(dbnum as u64)
-                            && task.get("kind").and_then(Value::as_str) != Some("room_rebuild")
-                    })
-                    .filter_map(|task| task.get("task_id").and_then(Value::as_str))
-                    .map(str::to_string)
-                    .collect()
+            .expect("任务快照缺少 tasks 数组")
+            .iter()
+            .filter(|task| {
+                task["dbnum"] == dbnum && task["kind"] != "room_rebuild"
             })
-            .unwrap_or_default()
+            .map(|task| task["task_id"].as_str().expect("任务快照缺少 task_id").to_owned())
+            .collect()
     }
 
     fn has_unfinished_task_matching(&self, dbnum: Option<u32>) -> bool {
@@ -1100,7 +1765,7 @@ impl Service {
         };
         list.get("tasks")
             .and_then(Value::as_array)
-            .is_some_and(|tasks| {
+            .is_none_or(|tasks| {
                 tasks.iter().any(|task| {
                     let matches_dbnum = match dbnum {
                         Some(target) => task.get("dbnum").and_then(Value::as_u64) == Some(target as u64),
@@ -1278,7 +1943,7 @@ impl Service {
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         self.runtime.block_on(async {
             let response = self
-                .client
+                .db_client
                 .post(&url)
                 .basic_auth("root", Some("root"))
                 .header("surreal-ns", &self.surreal_ns)
@@ -1308,6 +1973,22 @@ impl Service {
                 .and_then(Value::as_u64)
                 .unwrap_or(0)
         })
+    }
+
+    /// 启动复核结束后还会有新的周期扫描，不能依赖后续轮次的 model_ready。
+    pub fn wait_startup_reconcile(&mut self, timeout: Duration, what: &str) {
+        let started = Instant::now();
+        loop {
+            self.assert_alive(what);
+            if self.get("health").and_then(|health| {
+                health.pointer("/initialization/startup_reconcile_pending").and_then(Value::as_bool)
+            }) == Some(false) {
+                eprintln!("  [{what}] 启动复核已结束");
+                return;
+            }
+            assert!(started.elapsed() < timeout, "[{what}] 等待启动复核超时，日志 {}", self.stdout_path.display());
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// `/health.catalogue_reconcile`（本进程最近一次目录版本核对）。
@@ -1393,21 +2074,8 @@ impl Service {
             self.assert_alive(what);
             if let Some(snapshot) = self.catalogue_reconcile() {
                 let at = snapshot.get("at").and_then(Value::as_str).unwrap_or("");
-                let stale = snapshot
-                    .get("stale_catalogue_dbnums")
-                    .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                let stamp_only = snapshot
-                    .pointer("/catalogue_cascade/stamp_only")
-                    .and_then(Value::as_array)
-                    .map(|items| items.len())
-                    .unwrap_or(0);
-                last = format!(
-                    "at={at} stale={stale} stamp_only={stamp_only} 全份 {}",
-                    serde_json::to_string(&snapshot).unwrap_or_default()
-                );
-                if at > since && stale == 0 && stamp_only == 0 {
+                last = snapshot.to_string();
+                if at > since && catalogue_reconcile_is_quiet(&snapshot) {
                     eprintln!("  [{what}] 下一拍安静：{last}");
                     return snapshot;
                 }
@@ -1435,6 +2103,9 @@ impl Service {
             return Err(format!("快照不在：{}", snapshot.display()));
         }
         let mut command = Command::new(&exe);
+        command
+            .env_remove("AIOS_REPLAY_TICKET_FILE")
+            .env_remove("PLANT_SITE_TICKET_SECRET");
         command
             .arg("compare")
             .arg("--snapshot")
@@ -1482,7 +2153,7 @@ impl Service {
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         let body = self.runtime.block_on(async {
             let response = self
-                .client
+                .db_client
                 .post(&url)
                 .basic_auth("root", Some("root"))
                 .header("surreal-ns", &self.surreal_ns)
@@ -1530,7 +2201,8 @@ impl Service {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let unfinished = self.unfinished_tasks();
-            if owed == Some(0) && !sweeping && unfinished == Some(0) {
+            let pending = health.pointer("/room_build/pending/count").and_then(Value::as_u64);
+            if owed == Some(0) && pending==Some(0) && !sweeping && unfinished == Some(0) {
                 let since = *settled_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= STABLE_FOR {
                     eprintln!(
@@ -1662,7 +2334,7 @@ impl Service {
 
     /// 一个根名下**整棵子树**的构件（含根自身）。`inst_relate.anc` 只记直接祖先链，所以逐层下探——
     /// 不是一句 `anc CONTAINS` 就完事：2026-10-27 在 room-cross 的库里实测，EQUI `24384/24776` 的
-    /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R413），
+    /// `anc CONTAINS` 只回直接子件 `24384_24777` 一个，而房间边正挂在那个子件上（R124 / R144 / R411 / R413），
     /// 且 `inst_relate` 是 `in = pe:<refno>, out = inst_info:<id>`，孩子 `pe` 必须读 `in`；
     /// 另同步走 `<-pe_owner`，确保被删构件即使 `inst_relate` 已清也能查到残留的子孙 `room_relate` 边。
     fn store_subtree_members(&self, root: &str) -> Vec<String> {
@@ -1696,6 +2368,21 @@ impl Service {
             );
         }
         members
+    }
+
+    pub fn remember_deletion_members(&mut self, roots: &[String]) {
+        for root in roots {
+            let members = self.store_subtree_members(root);
+            let known = self.deletion_members.entry(root.clone()).or_default();
+            known.extend(members);
+            eprintln!("  [删除前] {root} 已记录 {} 个成员（含根）", known.len());
+        }
+    }
+
+    pub fn previous_member_residue(&self, root: &str) -> Vec<Value> {
+        self.deletion_members.get(root)
+            .map(|members| self.store_rows(&previous_member_sql(members)))
+            .unwrap_or_default()
     }
 
     /// 整棵子树上的房间边集合，每条边写成 `构件|面板|房间号`（边逐构件按边目标读，走 `unique_room_relate`
@@ -1746,6 +2433,23 @@ pub(crate) fn normalize_pe_member_id(raw: &str) -> Option<String> {
     w1.trim().parse::<u64>().ok()?;
     w2.trim().parse::<u64>().ok()?;
     Some(format!("{}_{}", w1.trim(), w2.trim()))
+}
+
+pub(crate) fn previous_member_sql(members: &BTreeSet<String>) -> String {
+    assert!(!members.is_empty());
+    let keys = members.iter().map(|member| {
+        let key = normalize_pe_member_id(member).expect("必须是已核实的成员编号");
+        format!("type::thing('pe', '{key}')")
+    }).collect::<Vec<_>>().join(", ");
+    // 直接从边表按构件端匹配，不依赖 pe 顶点、祖先链、房间号仍然存在。
+    format!(
+        "SELECT VALUE <string>id FROM inst_relate WHERE in IN [{keys}];\n\
+         SELECT VALUE <string>id FROM room_relate WHERE out IN [{keys}];"
+    )
+}
+
+pub(crate) fn expected_park_streak(db_type: &str) -> u64 {
+    if is_meta_db_type(db_type) { 3 } else { 1 }
 }
 
 pub(crate) fn build_subtree_children_sql(frontier: &[String]) -> String {
@@ -1810,6 +2514,65 @@ pub(crate) fn is_meta_db_type(db_type: &str) -> bool {
         db_type.trim().to_ascii_uppercase().as_str(),
         "SYST" | "DICT" | "COMM" | "MISC" | "GLB" | "GLOB"
     )
+}
+
+/// 没有过期目录时服务可省略整个反查结果。缺字段、读取失败或反查降级都不能证明已收敛。
+pub(crate) fn catalogue_reconcile_is_quiet(snapshot: &Value) -> bool {
+    snapshot["trigger"] == "periodic"
+        && snapshot["stale_catalogue_dbnums"].as_array().is_some_and(Vec::is_empty)
+        && snapshot["unreadable_catalogue_dbnums"] == 0
+        && snapshot["catalogue_cascade_degraded"] == false
+        && snapshot.get("catalogue_cascade").is_none_or(|cascade| {
+            cascade["stamp_only"].as_array().is_some_and(Vec::is_empty)
+                && cascade["roots"].as_object().is_some_and(|roots| roots.is_empty())
+        })
+}
+
+fn single_rollback<'a>(
+    fresh: &'a [Value], dbnum: u32, end: u32, log: &str,
+) -> Result<&'a str, String> {
+    // 同一右端可能有旧任务。只数本步提交之后的新重建，包括仍在排队的重复任务。
+    let jobs: Vec<_> = fresh.iter().filter(|task| {
+        task["dbnum"] == dbnum && task["kind"] == "data_batch"
+            && task_intent(task) == Some("reinitialize")
+    }).collect();
+    let [job] = jobs.as_slice() else {
+        return Err(format!("应有一条新重建任务，实际 {} 条", jobs.len()));
+    };
+    if job["end_sesno"] != end || job["state"] != "succeeded"
+        || job["detail"]["reinit_trigger"] != "rollback"
+    {
+        return Err(format!("任务 {} 右端、状态或来源不符", job["task_id"]));
+    }
+    let stage = format!("dbnum={dbnum} 执行阶段: ");
+    let wipes: Vec<_> = log.lines().filter(|line| {
+        line.contains(&stage) && line.contains("按 ADR-021 整库清空重建")
+    }).collect();
+    if wipes.len() != 1 || !wipes[0].contains("检测到回退") {
+        return Err(format!("应按回退清库一次，实际 {wipes:?}"));
+    }
+    job["task_id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| "缺任务号".into())
+}
+
+#[test]
+fn rollback_requires_one_new_success_and_exactly_one_automatic_wipe() {
+    let ok = serde_json::json!({
+        "dbnum": 8000, "end_sesno": 726, "kind": "data_batch", "task_id": "first",
+        "state": "succeeded", "detail": {"intent":"reinitialize", "reinit_trigger":"rollback"}
+    });
+    let log = "dbnum=8000 执行阶段: 检测到回退（731 → 726），按 ADR-021 整库清空重建";
+    let mut duplicate = ok.clone();
+    duplicate["task_id"] = "second".into();
+    duplicate["state"] = "queued".into();
+    let check = |jobs: &[Value], text: &str| single_rollback(jobs, 8000, 726, text).map(str::to_owned);
+    let one = std::slice::from_ref(&ok);
+    assert_eq!(check(one, log).unwrap(), "first");
+    assert!(check(&[], log).is_err());
+    assert!(check(&[ok.clone(), duplicate], log).is_err());
+    assert!(check(one, "").is_err());
+    assert!(check(one, &format!("{log}\n{log}")).is_err());
+    assert!(check(one, &log.replace("检测到回退", "人工重新解析")).is_err());
+    assert!(check(one, &log.replace("8000", "7997")).is_err());
 }
 
 fn task_intent(task: &Value) -> Option<&str> {
@@ -1881,6 +2644,29 @@ pub(crate) fn latest_terminal_task_id_from_tasks(
 mod tests {
     use super::*;
 
+    #[test]
+    fn step_receipt_preserves_sync_time_header_and_legacy_fixture_support() {
+        let run = tempfile::tempdir().unwrap();
+        let stamp = "2026-12-17T01:02:03.123456700+08:00";
+        let mut report = serde_json::json!({
+            "to_sesno": 728, "header_sesno_after": 727, "half": "pages",
+            "rollback": false, "written_at": stamp
+        });
+        record_step_applied(run.path(), 1, 8000, &report);
+        report.as_object_mut().unwrap().remove("written_at");
+        record_step_applied(run.path(), 2, 7997, &report);
+        let lines = std::fs::read_to_string(run.path().join("steps.jsonl")).unwrap();
+        let steps: Vec<Value> = lines.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(steps[0]["written_at"], stamp);
+        assert_eq!(steps[0]["applied_sesno"], 728);
+        assert_eq!(steps[0]["header_sesno_after"], 727);
+        assert_eq!(steps[0]["half"], "pages");
+        assert_eq!(steps[1]["seq"], 2);
+        assert_eq!(steps[1]["dbnum"], 7997);
+        assert!(steps[1]["written_at"].is_null());
+        chrono::DateTime::parse_from_rfc3339(steps[1]["applied_at"].as_str().unwrap()).unwrap();
+    }
+
     fn minimal_case() -> Case {
         serde_json::from_value(serde_json::json!({
             "name": "plain",
@@ -1890,6 +2676,31 @@ mod tests {
             "steps": []
         }))
         .expect("minimal case")
+    }
+
+    #[test]
+    fn quiet_catalogue_requires_a_complete_read_and_no_pending_work() {
+        let quiet = serde_json::json!({
+            "trigger": "periodic", "stale_catalogue_dbnums": [],
+            "unreadable_catalogue_dbnums": 0, "catalogue_cascade_degraded": false
+        });
+        assert!(catalogue_reconcile_is_quiet(&quiet));
+        for field in quiet.as_object().unwrap().keys() {
+            let mut incomplete = quiet.clone();
+            incomplete.as_object_mut().unwrap().remove(field);
+            assert!(!catalogue_reconcile_is_quiet(&incomplete), "{field}");
+        }
+        for change in [
+            serde_json::json!({"stale_catalogue_dbnums": [7000]}),
+            serde_json::json!({"unreadable_catalogue_dbnums": 1}),
+            serde_json::json!({"catalogue_cascade_degraded": true}),
+            serde_json::json!({"catalogue_cascade": {"stamp_only": [8000], "roots": {}}}),
+            serde_json::json!({"catalogue_cascade": {"stamp_only": [], "roots": {"8000": 1}}}),
+        ] {
+            let mut sample = quiet.clone();
+            sample.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+            assert!(!catalogue_reconcile_is_quiet(&sample), "{sample}");
+        }
     }
 
     #[test]

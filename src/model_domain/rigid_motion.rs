@@ -1,5 +1,5 @@
 //! 刚体前移（ADR-066）——「只动方位」的窗口不重算网格，只把投影记录左乘一个刚体增量，再按
-//! regen 同款发布一次。本模块是它的**纯函数层**：分桶判据、线格式（锚点匹配与记录前移碰投影记录，住在 `fast_model::rigid_republish`），一个
+//! regen 同款发布一次。本模块是它的**纯函数层**：分桶判据、线格式（锚点匹配与记录前移碰投影记录，住在 `model::rigid_republish`），一个
 //! I/O 都没有，`mem://` 之外可测。文件侧（候选链、`Δ`、三条排除）由
 //! `window_root_plan::WindowRootSources::collect` 算好喂进来（S4b B4）；发布侧（投影提交、
 //! `persist_root_for_file_round`）在 S4b B6 接。计划：
@@ -272,8 +272,8 @@ pub fn republish_gate(
 mod tests {
     use super::*;
     use crate::model_domain::generation_root::{GenerationRootKind, refno_from_e3d};
-    use crate::fast_model::model_memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube, packed_refno};
-    use crate::fast_model::rigid_republish::{nearest_anchor, republish_records};
+    use crate::model::memory_store::{ProjectedGeometry, ProjectedShape, ProjectedTube, packed_refno};
+    use crate::model::rigid_republish::{nearest_anchor, republish_records};
     use e3d_io::refno::RefNo;
     use e3d_model::elmodl::GeometryId;
 
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn regeneration_and_rigid_motion_share_one_manifest_recipe() {
-        let service = include_str!("../fast_model/e3d_model_service/delta_publish.rs");
+        let service = include_str!("../model/service/delta_publish.rs");
         let body = service
             .split_once("fn project_geometry_delta(")
             .expect("project_geometry_delta exists")
@@ -766,7 +766,7 @@ mod tests {
         assert!(!body.contains("Sha256::digest"), "project_geometry_delta 不许自己再拼一份清单摘要");
         let a = record("30", &[30, 2], translation(2.0, 2.0, 2.0));
         let b = record("32", &[32, 31, 30, 2], DMat4::IDENTITY);
-        let (before, count) = crate::fast_model::model_memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
+        let (before, count) = crate::model::memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(count, 2);
         let moved = republish_records(
             vec![a, b],
@@ -776,9 +776,9 @@ mod tests {
             |_, _| unreachable!(),
         )
         .unwrap();
-        let (after, _) = crate::fast_model::model_memory_store::manifest_hash(&moved).unwrap();
+        let (after, _) = crate::model::memory_store::manifest_hash(&moved).unwrap();
         assert_ne!(before, after, "世界变换变了，章就得变");
-        let (again, _) = crate::fast_model::model_memory_store::manifest_hash(&moved).unwrap();
+        let (again, _) = crate::model::memory_store::manifest_hash(&moved).unwrap();
         assert_eq!(after, again, "同一批记录两次算出同一个章");
     }
 
@@ -787,7 +787,7 @@ mod tests {
         let mut a = record("30", &[30, 2], DMat4::IDENTITY);
         let mut b = record("30-dup", &[30, 2], translation(1.0, 0.0, 0.0));
         b.geometry_id = a.geometry_id.clone();
-        let (_, count) = crate::fast_model::model_memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
+        let (_, count) = crate::model::memory_store::manifest_hash(&[a.clone(), b.clone()]).unwrap();
         assert_eq!(count, 1);
         a.tube = Some(ProjectedTube {
             route_ordinal: 0,
@@ -795,8 +795,8 @@ mod tests {
             to: RefNo::new(24384, 22),
             invalid: false,
         });
-        let (tube_hash, _) = crate::fast_model::model_memory_store::manifest_hash(&[a]).unwrap();
-        let (plain_hash, _) = crate::fast_model::model_memory_store::manifest_hash(&[b]).unwrap();
+        let (tube_hash, _) = crate::model::memory_store::manifest_hash(&[a]).unwrap();
+        let (plain_hash, _) = crate::model::memory_store::manifest_hash(&[b]).unwrap();
         assert_ne!(tube_hash, plain_hash);
     }
 }

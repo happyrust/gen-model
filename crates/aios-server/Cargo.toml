@@ -1,6 +1,6 @@
 [package]
 name = "aios-server"
-version = "0.1.66"
+version = "0.6.1"
 edition = "2024"
 description = "HTTP/WebSocket service and CLI binary for aios-database"
 
@@ -29,6 +29,9 @@ collab_relay = ["aios-database/collab_relay", "dep:reqwest"]
 rvm_verify = ["aios-database/rvm_verify"]
 
 [dependencies]
+sysinfo = { workspace = true }
+libloading = "0.8.9"
+sha2 = { workspace = true }
 aios-database = { path = "../..", default-features = false }
 aios-increment = { path = "../aios-increment" }
 aios-e3d-record = { path = "../aios-e3d-record" }
@@ -47,6 +50,7 @@ e3d-model = { path = "../../../vendor/e3d-model" }
 futures = { workspace = true }
 glam = { workspace = true }
 log = { workspace = true }
+jsonwebtoken = "9.3.1"
 plant-mbd = { path = "../../../vendor/plant-mbd/crates/plant-mbd" }
 rayon = { workspace = true }
 reqwest = { workspace = true, optional = true }

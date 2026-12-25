@@ -13,8 +13,8 @@
                        把后端起点数据放回运行目录 → 起后端 → 等三水位齐平 → 三水位、模型树、模型记录和留存时逐项相同才算成，末尾打印三水位。
                        后端起点数据由 Initialize-StartPackage.ps1 留（<副本>\.baseline\backend\，做法在 _lib\BackendStart.ps1）。
                        后端程序、运行配置、口令文件、盯的库、副本的起点，有一样和留的时候不同就不用旧数据：退出 6，什么都不动，提示重新留。
-      -NoFollow        配 -Start：后端按「不自动跟库」的方式起（跟库间隔拉到一天、关掉周期对账；验收「库变了、后端还没跟」那一段用）。
-      -FollowSecs N    配 -Start：跟库间隔改成 N 秒（同时关掉周期对账）。不给就是后端自己的缺省（30 秒一拍）。
+      -NoFollow        配 -Start 使用，只保留一天一次的轮询，验收「库变了、后端还没跟」。
+      -FollowSecs N    配 -Start 使用，只按 N 秒间隔轮询。省略时沿用后端默认的本地通知、轮询和对账。
       -Stop            只把后端停掉（后端和它的数据库这两个进程），别的都不做：只停这套脚本起的、登记在运行目录里的进程，
                        停之前核对程序路径和启动时刻（和 -Start 开头停后端是同一段代码）。副本、后端起点数据、运行目录里的数据都不动，
                        什么都不起；页面服务不归它管（Invoke-PageService.ps1 -Action stop）。后端本来就停着也算成，退出 0。
@@ -88,7 +88,7 @@ if ($Stop -and -not $settings) { Write-Host '本机配置里没有 web 段，不
 if (-not $BackendPorts.Count) { $BackendPorts = if ($settings) { @($settings.api_port, $settings.db_port) } else { @(9199, 8199) } }
 $fx = [string]$cfg.fixture_exe
 if (-not $RecordDir) { $RecordDir = Join-Path ([string]$cfg.runs_dir) 'web\_reset' }
-# 不自动跟库：跟库间隔拉到一天（后端起来时照常扫一遍，之后一天内不再自己看库文件），周期对账由 Start-WebStack 一并关掉
+# 后端起来时照常扫一遍。Start-WebStack 会关掉原生通知、库头探测和周期对账。
 $pollSecs = if ($NoFollow) { 86400 } else { $FollowSecs }
 
 $record = [ordered]@{

@@ -13,11 +13,11 @@ use std::sync::Arc;
 use aios_database::e3d_direct::direct_store::DirectSchema;
 use aios_database::e3d_direct::e3d_collector::open_pinned_set;
 use aios_database::model_domain::generation_root::resolve_delivery_unit_types;
-use aios_database::fast_model::name_diff::{
+use aios_database::history::name_diff::{
     AttrValue, Category, ContentSource, DiffInput, DiffOutcome, Key, NameRules, NoForeignNames,
     PureMetadata, Side, SideIndex, diff_by_name,
 };
-use aios_database::fast_model::name_diff_source::{SetContent, scan_side};
+use aios_database::history::name_diff_source::{SetContent, scan_side};
 use archive::verify_and_extract;
 
 const EQUI: Key = (24384, 24778);

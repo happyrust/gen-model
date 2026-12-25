@@ -107,6 +107,8 @@ impl Final {
 #[derive(Debug, serde::Serialize)]
 pub struct ReplayReport {
     pub work: PathBuf,
+    /// 文件写完并同步返回的时间，早于回读校验和回放进程退出。
+    pub written_at: String,
     /// 工作文件这一步之前的头指针会话（init 没有；头先改的中间态读不出来也没有）。
     pub from_sesno: Option<u32>,
     /// 要推到的会话。
@@ -181,13 +183,17 @@ pub fn replay_init(final_: &Final, to: u32, out: &Path, hard_links: HardLinks) -
     if out.exists() {
         overwrite_in_place(out, &snapshot, hard_links)?;
     } else {
-        fs::write(out, &snapshot).with_context(|| format!("write {}", out.display()))?;
+        let mut file = fs::File::create_new(out).with_context(|| format!("create {}", out.display()))?;
+        file.write_all(&snapshot)?;
+        file.sync_all()?;
     }
+    let written_at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
     let after = fs::read(out)?;
     let header_sesno_after = session_chain(&after)?.latest_sesno;
     ensure!(header_sesno_after == to, "init 后头指针 sesno={header_sesno_after}，应为 {to}");
     Ok(ReplayReport {
         work: out.to_path_buf(),
+        written_at,
         from_sesno: None,
         to_sesno: to,
         header_sesno_after,
@@ -273,10 +279,12 @@ pub fn replay_step(
             overwrite_in_place(work, &staged, hard_links)?;
         }
     }
+    let written_at = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
     let after = fs::read(work)?;
     let header_sesno_after = header_sesno(&after);
     Ok(ReplayReport {
         work: work.to_path_buf(),
+        written_at,
         from_sesno: from,
         to_sesno: to,
         header_sesno_after,
@@ -381,12 +389,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("ams8000_0001");
         let init = replay_init(&final_, 7, &work, HardLinks::Refuse).unwrap();
+        chrono::DateTime::parse_from_rfc3339(&init.written_at).unwrap();
         assert_eq!(init.header_sesno_after, 7);
         assert_eq!(init.bytes_after as usize, PAGE_SIZE * 2);
         assert_eq!(init.patched_bytes, 0);
         #[cfg(windows)]
         let identity = file_identity(&work);
         let step = replay_step(&final_, &work, 8, None, false, HardLinks::Refuse).unwrap();
+        chrono::DateTime::parse_from_rfc3339(&step.written_at).unwrap();
         assert_eq!((step.from_sesno, step.to_sesno), (Some(7), 8));
         assert_eq!(step.header_sesno_after, 8);
         assert_eq!(step.bytes_after as usize, PAGE_SIZE * 4);

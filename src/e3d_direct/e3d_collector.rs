@@ -17,6 +17,7 @@ use aios_core::{NamedAttrMap, RefU64Vec};
 use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
 use e3d_io::index::{IndexCandidate, IndexCursor, RecordPosition};
 use e3d_io::record::descriptor::{AttributeExtractionStatus, ElementExtraction};
+use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
 use e3d_io::refno::RefNo;
 use e3d_io::session::{DbView, SessionSelector};
 
@@ -219,19 +220,18 @@ fn read_element_with_catalog(
     uda_catalog: Option<&e3d_io::uda_catalog::UdaCatalog>,
 ) -> Result<EleData, ElementReadError> {
     let element = set.element(refno);
-    let mut extraction = (*element
+    let parsed = element
+        .parsed()
+        .map_err(|error| ElementReadError::Other(anyhow::anyhow!("{error}")))?;
+    let mut extraction = element
         .extraction()
-        .map_err(|error| ElementReadError::Other(anyhow::anyhow!("{error}")))?)
-    .clone();
-    let parsed = if let Some(catalog) = uda_catalog {
-        let parsed = element
-            .parsed()
-            .map_err(|error| ElementReadError::Other(anyhow::anyhow!("{error}")))?;
-        catalog.materialize_for_element(&mut extraction, &parsed.explicit_attributes);
-        Some(parsed)
-    } else {
-        None
-    };
+        .map_err(|error| ElementReadError::Other(anyhow::anyhow!("{error}")))?;
+    // DbSet already materializes its own catalog during extraction.
+    if let Some(catalog) = uda_catalog
+        && set.uda_catalog().is_none()
+    {
+        catalog.materialize_for_element(Arc::make_mut(&mut extraction), &parsed.explicit_attributes);
+    }
     let attrs = direct_attmap::to_named_attmap(&extraction, set.attlib()).map_err(|error| match error {
         DirectAttrError::UnnamedNoun { noun_hash, .. } => {
             ElementReadError::UnnamedNoun { noun_hash }
@@ -252,14 +252,63 @@ fn read_element_with_catalog(
                 .collect(),
         });
     }
-    let members = match parsed {
-        Some(parsed) => parsed.members.clone(),
-        None => element
-            .member_refnos()
-            .map_err(|error| ElementReadError::Other(anyhow::anyhow!("成员表读取失败: {error}")))?,
-    };
-    let children: Vec<RefU64> = members.into_iter().map(refu64).collect();
-    Ok(assemble_ele_data(&extraction, attrs.map, children))
+    let children = parsed.members.iter().copied().map(refu64).collect();
+    let mut data = assemble_ele_data(&extraction, attrs.map, children);
+    if uda_catalog.is_none() && set.uda_catalog().is_none() {
+        // A pinned single-DB read only has the system template. Project UDAs
+        // live in the explicit tail and have no descriptor in that template.
+        append_stored_udas(&mut data.whole_attmap.uda_atts, &parsed.explicit_attributes);
+    }
+    Ok(data)
+}
+
+/// Preserve the on-disk key for the batch's UdaKeyMap. No dictionary defaults
+/// or guesses from element names are allowed into the persisted change set.
+fn append_stored_udas(out: &mut Vec<ExplicitAttr>, explicit: &[ExplicitAttribute]) {
+    for attr in explicit.iter().filter(|a| a.is_uda) {
+        if out.iter().any(|item| item.hash_val == attr.hash as i32) {
+            continue;
+        }
+        if let Some(value) = physical_uda(&attr.value) {
+            out.push(ExplicitAttr {
+                name: format!(":UDA:{:08x}", attr.hash),
+                value,
+                is_uda: true,
+                hash_val: attr.hash as i32,
+            });
+        }
+    }
+}
+
+// UDA values are literal data. Display normalization drops non-ASCII-only
+// strings and padding. Both the dictionary and the frozen reader must agree.
+fn stored_uda_value(
+    value: &e3d_io::record::descriptor::DescriptorValue,
+) -> Option<aios_core::NamedAttrValue> {
+    use aios_core::NamedAttrValue;
+    use e3d_io::record::descriptor::DescriptorValue as D;
+    match value {
+        D::Text(text) => Some(NamedAttrValue::StringType(text.clone())),
+        D::TextList(items) => Some(NamedAttrValue::StringArrayType(items.clone())),
+        _ => direct_attmap::natural_value(value),
+    }
+}
+
+fn physical_uda(value: &ExplicitValue) -> Option<aios_core::NamedAttrValue> {
+    use e3d_io::record::descriptor::DescriptorValue as D;
+    use ExplicitValue as E;
+    stored_uda_value(&match value {
+        E::Integer(v) => D::Int(*v),
+        E::Real(v) => D::Real(*v),
+        E::Bool(v) => D::Bool(*v),
+        E::Text(v) => D::Text(v.clone()),
+        E::RefNo(v) => D::RefNo(*v),
+        E::IntArray(v) => D::IntArray(v.clone()),
+        E::RealArray(v) => D::RealArray(v.clone()),
+        E::RefNoArray(v) => D::RefNoArray(v.clone()),
+        E::TextList(v) => D::TextList(v.clone()),
+        E::RawWords(v) => D::RawWords(v.clone()),
+    })
 }
 
 /// 在冻结源钉住的会话上直读一个元素——与生产收集器同一条读法（`open_pinned_set` → [`read_element`]），
@@ -362,7 +411,7 @@ fn assemble_ele_data(
         let Some(value) = attribute.value.as_ref() else {
             continue;
         };
-        let Some(value) = direct_attmap::natural_value(value) else {
+        let Some(value) = stored_uda_value(value) else {
             continue;
         };
         uda_atts.push(ExplicitAttr {
@@ -371,6 +420,14 @@ fn assemble_ele_data(
             is_uda: true,
             hash_val: attribute.hash as i32,
         });
+    }
+    if extraction.noun_name.as_deref() == Some("UDA") {
+        // STUDNA is the static dictionary name. Dynamic definitions instead
+        // carry DYUDNA. Consumers follow ATT_UDA.udas.u.UDNA in both cases.
+        use aios_core::NamedAttrValue::StringType;
+        if let Some(name) = dictionary_name(&explicit, &implicit) {
+            implicit.map.insert("UDNA".to_owned(), StringType(name));
+        }
     }
     let name = implicit
         .get_name()
@@ -388,6 +445,14 @@ fn assemble_ele_data(
         children: RefU64Vec(children),
         name,
     }
+}
+
+fn dictionary_name(explicit: &NamedAttrMap, implicit: &NamedAttrMap) -> Option<String> {
+    ["STUDNA", "DYUDNA"].into_iter().find_map(|key| {
+        let value = explicit.get_str(key).or_else(|| implicit.get_str(key))?;
+        let name = value.trim().trim_start_matches(':');
+        (!name.is_empty()).then(|| name.to_owned())
+    })
 }
 
 fn refu64(refno: RefNo) -> RefU64 {
@@ -840,6 +905,32 @@ mod tests {
     }
 
     #[test]
+    fn catalog_uda_text_keeps_the_exact_value() {
+        use e3d_io::record::descriptor::DescriptorValue;
+        let literal = " Ⅰ 甲 ";
+        let value = stored_uda_value(&DescriptorValue::Text(literal.into()));
+        assert!(
+            matches!(value, Some(aios_core::NamedAttrValue::StringType(ref s)) if s == literal)
+        );
+    }
+
+    #[test]
+    fn explicit_uda_text_keeps_its_original_characters() {
+        use aios_core::NamedAttrValue;
+        let values = vec![
+            "Ⅰ".to_owned(),
+            " 12 10 10 64 14 125".to_owned(),
+            "A  B ".to_owned(),
+        ];
+        for s in &values {
+            let value = physical_uda(&ExplicitValue::Text(s.clone()));
+            assert!(matches!(value, Some(NamedAttrValue::StringType(ref v)) if v == s));
+        }
+        let value = physical_uda(&ExplicitValue::TextList(values.clone()));
+        assert!(matches!(value, Some(NamedAttrValue::StringArrayType(ref v)) if v == &values));
+    }
+
+    #[test]
     fn anchors_follow_the_legacy_rule() {
         let chain = [stamp(1, 10), stamp(2, 20), stamp(4, 40), stamp(7, 70)];
         assert_eq!(resolve_window_anchors(&chain, 3, 7).unwrap(), (Some(2), 7));
@@ -1014,6 +1105,77 @@ mod tests {
     }
 
     #[test]
+    fn dictionary_name_prefers_static_then_dynamic_and_never_uses_the_object_name() {
+        use aios_core::NamedAttrValue::StringType;
+        let mut explicit = NamedAttrMap::default();
+        let mut implicit = NamedAttrMap::default();
+        explicit.insert("NAME".into(), StringType("/object".into()));
+        implicit.insert("STUDNA".into(), StringType("  ".into()));
+        assert_eq!(dictionary_name(&explicit, &implicit), None);
+        explicit.insert("DYUDNA".into(), StringType(":Dynamic".into()));
+        assert_eq!(dictionary_name(&explicit, &implicit).as_deref(), Some("Dynamic"));
+        implicit.insert("STUDNA".into(), StringType("EPower".into()));
+        assert_eq!(dictionary_name(&explicit, &implicit).as_deref(), Some("EPower"));
+    }
+
+    #[test]
+    fn stored_uda_tail_is_preserved_without_persisting_ordinary_explicit_fields() {
+        use aios_core::NamedAttrValue;
+        use e3d_io::record::explicit::{ExplicitAttribute, ExplicitValue};
+        let attr = |hash, value, is_uda| ExplicitAttribute {
+            hash, type_code: 0, data_words: 0, is_uda, value,
+        };
+        let key = 642_952_061;
+        let fields = [
+            attr(e3d_attlib::db1_hash("NAME"), ExplicitValue::Text("/Equipment".into()), false),
+            attr(key, ExplicitValue::Text("1".into()), true),
+            attr(key + 1, ExplicitValue::IntArray(vec![0, -2, 3]), true),
+            attr(key + 2, ExplicitValue::Bool(false), true),
+        ];
+        let mut out = Vec::new();
+        append_stored_udas(&mut out, &fields);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].hash_val, key as i32);
+        assert_eq!(out[0].value, NamedAttrValue::StringType("1".into()));
+        assert_eq!(out[1].value, NamedAttrValue::IntArrayType(vec![0, -2, 3]));
+        assert_eq!(out[2].value, NamedAttrValue::BoolType(false));
+        assert!(out.iter().all(|a| a.is_uda));
+        append_stored_udas(&mut out, &fields);
+        assert_eq!(out.len(), 3, "never duplicate an already extracted key");
+    }
+
+    #[test]
+    fn stored_udas_only_change_the_uda_namespace() {
+        use aios_core::NamedAttrValue;
+        let value = |text: &str| ExplicitAttribute {
+            hash: 642_952_061,
+            type_code: 10,
+            data_words: 2,
+            is_uda: true,
+            value: ExplicitValue::Text(text.into()),
+        };
+        let mut initial = EleData::default();
+        append_stored_udas(initial.uda_atts_mut(), &[value("1")]);
+        let mut changed = EleData::default();
+        append_stored_udas(changed.uda_atts_mut(), &[value("2")]);
+        let old = NamedAttrValue::StringType("1".into());
+        let new = NamedAttrValue::StringType("2".into());
+        use crate::e3d_direct::ele_ops::diff_ele_data;
+        let empty = EleData::default();
+        let key = 642_952_061;
+        let add = diff_ele_data(&empty, &initial).unwrap();
+        assert_eq!(add.added_uda_attrs.get(&key), Some(&old));
+        let edit = diff_ele_data(&initial, &changed).unwrap();
+        assert_eq!(edit.modified_uda_attrs.get(&key), Some(&(old, new.clone())));
+        assert!(edit.added_uda_attrs.is_empty() && edit.deleted_uda_attrs.is_empty());
+        let clear = diff_ele_data(&changed, &empty).unwrap();
+        assert_eq!(clear.deleted_uda_attrs.get(&key), Some(&new));
+        assert!(diff_ele_data(&changed, &changed).is_none());
+        assert!(initial.whole_attmap.merge().map.is_empty());
+        assert!(changed.whole_attmap.merge().map.is_empty());
+    }
+
+    #[test]
     fn a_retired_type_row_deletes_the_old_noun_record() {
         let row = RetiredTypeRow {
             refno: RefU64::from_two_nums(24383, 10),
@@ -1152,6 +1314,93 @@ mod tests {
         for noun in required_nouns {
             assert!(seen.contains(noun), "expected descriptor noun {noun} in bundled *vir.dat");
         }
+    }
+
+    #[test]
+    #[ignore = "requires private AMS E3D 2.1 copies of DESI 7997 and ACP DICT 7323"]
+    fn ams_hvac_uda_text_matches_dictionary_and_frozen_rows() -> anyhow::Result<()> {
+        use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
+        use e3d_io::uda_catalog::UdaCatalog;
+        let root = std::path::PathBuf::from(std::env::var_os("AMS_E3D21_ROOT").expect("fixture"));
+        let schema = DirectSchema::open(e3d_io::bundled_schema_root().join("e3d210/binaries"))?;
+        let design = root.join("AvevaMarineSample/ams000/ams7997_0001");
+        let dict = root.join("AvevaCatalogue/acp000/acp7323_0001");
+        let catalog = UdaCatalog::read(
+            &dict,
+            schema.template_dir().join("dicvir.dat"),
+            schema.attlib(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let keys = UdaKeyMap::from_catalog(&catalog);
+        let set = open_pinned_set(&schema, &design, "DESI", 74)?;
+        for (ref1, def1, prefix) in [(48854, 125, "Ⅰ"), (101196, 126, " 12 ")] {
+            let id = RefU64::from_two_nums(24381, ref1);
+            let def = catalog
+                .definitions()
+                .iter()
+                .find(|d| d.refno == RefNo::new(15515, def1))
+                .expect("fixture definition");
+            let parsed = set.element(refno_of(id)).parsed()?;
+            let entry = def
+                .stored_value(&parsed.explicit_attributes)
+                .expect("physical UDA");
+            let ExplicitValue::Text(value) = &entry.value else {
+                panic!("expected stored TEXT")
+            };
+            assert!(value.starts_with(prefix));
+            let literal =
+                serde_json::to_string(&aios_core::NamedAttrValue::StringType(value.clone()))?;
+            for data in [
+                read_ele_data(&set, id)?.unwrap(),
+                read_ele_data_with_uda_catalog(&set, id, &catalog)?.unwrap(),
+            ] {
+                let row = ElementRows::render(&data, &id.to_string(), 7997, 74, &keys);
+                assert!(row.uda_row.as_ref().is_some_and(|v| v.contains(&literal)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires AMS_E3D21_ROOT with the isolated AMS 7998 SITE copy"]
+    fn ams_stored_uda_survives_ingest() {
+        use crate::e3d_direct::ele_ops::{ElementRows, UdaKeyMap};
+        use crate::e3d_direct::uda_keys::UdaDefinitionRow;
+        use e3d_io::uda_catalog::UdaCatalog;
+        let root = std::path::PathBuf::from(std::env::var_os("AMS_E3D21_ROOT").expect("fixture"));
+        let schema = DirectSchema::open(e3d_io::bundled_schema_root().join("e3d210/binaries"))
+            .unwrap();
+        let dict = root.join("AvevaMarineSample/ams000/ams5100_0001");
+        let design = root.join("AvevaMarineSample/ams000/ams7998_0001");
+        let catalog = UdaCatalog::read(&dict, schema.template_dir().join("dicvir.dat"), schema.attlib())
+            .unwrap();
+        let definition = catalog.by_key(642952061).expect("EPOWER definition");
+        assert_eq!(definition.name.to_ascii_uppercase(), "EPOWER");
+        let def_ref = refu64(definition.refno);
+        let keys = UdaKeyMap::from_rows([UdaDefinitionRow {
+            id: def_ref,
+            ukey: Some(definition.key as i64),
+            udna: Some(format!(":{}", definition.name)),
+        }]);
+        let set = open_pinned_set(&schema, &design, "DESI", 34).unwrap();
+        let id = RefU64::from_two_nums(24382, 21);
+        let element = set.element(refno_of(id));
+        let parsed = element.parsed().unwrap();
+        let stored = definition.stored_value(&parsed.explicit_attributes).unwrap();
+        assert!(stored.is_uda);
+        assert_eq!(stored.value, ExplicitValue::Text("1".into()));
+        let direct = read_ele_data_with_uda_catalog(&set, id, &catalog).unwrap().unwrap();
+        let wanted = ElementRows::render(&direct, &id.to_string(), 7998, 34, &keys);
+        assert!(wanted.uda_row.as_ref().is_some_and(|x| x.contains("UDA:13292_5")));
+        let persisted = read_ele_data(&set, id).unwrap().unwrap();
+        let actual = ElementRows::render(&persisted, &id.to_string(), 7998, 34, &keys);
+        assert_eq!(actual.uda_row, wanted.uda_row);
+        let dict_source = FrozenSource::capture(&dict).unwrap();
+        let dict_set = open_pinned_set(&schema, &dict, "DICT", dict_source.target_sesno()).unwrap();
+        let entry = read_ele_data(&dict_set, def_ref).unwrap().unwrap();
+        let row = ElementRows::render(&entry, &def_ref.to_string(), 5100, dict_source.target_sesno(), &keys);
+        assert_eq!(entry.whole_attmap.merge().get_str("UDNA"), Some("EPower"));
+        assert!(row.noun_row.contains("\"UDNA\""));
     }
 
     #[test]

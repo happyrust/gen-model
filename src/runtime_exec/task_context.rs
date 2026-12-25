@@ -21,6 +21,7 @@ pub(crate) struct ActiveDataTaskContext {
     start_sesno: i32,
     end_sesno: Arc<AtomicI64>,
     frozen_source_token: Arc<std::sync::Mutex<Option<String>>>,
+    pub(crate) rebuild_request: Arc<std::sync::OnceLock<(String,i32)>>,
 }
 
 impl ActiveDataTaskContext {
@@ -37,8 +38,18 @@ impl ActiveDataTaskContext {
             start_sesno,
             end_sesno: Arc::new(AtomicI64::new(end_sesno as i64)),
             frozen_source_token: Arc::new(std::sync::Mutex::new(frozen_source_token)),
+            rebuild_request: Default::default(),
         }
     }
+}
+
+pub(crate) fn rebuild_revision(end:&aios_increment::task_end::TaskEnd)->Option<String> {
+    ACTIVE_DATA_TASK.try_with(|ctx|{
+        let (revision,target)=ctx.rebuild_request.get()?;
+        (ctx.dbnum==end.dbnum && end.model_stamps() && end.model_base_sesno==Some(0)
+            && end.target_sesno>=*target && end.target_sesno==ctx.end_sesno.load(Ordering::Relaxed) as i32)
+            .then(||revision.clone())
+    }).ok().flatten()
 }
 
 pub(crate) fn update_active_frozen_source_token(token: Option<String>) {
@@ -324,9 +335,12 @@ pub fn worker_liveness() -> (bool, Option<i64>) {
 #[derive(Clone, Copy)]
 pub(crate) struct TaskEnv<'a> {
     pub(crate) db: &'a Surreal<Any>,
+    /// Only populated for admitted DESI tasks. The planner records its unabridged
+    /// work list here before execution can drop failed, deleted or deferred units.
+    pub(crate) verification_scope: Option<&'a std::sync::Mutex<crate::increment_verification::Scope>>,
     pub(crate) store_mode: crate::options::StoreMode,
     pub(crate) data_face: crate::options::DataFace,
-    pub(crate) persist: crate::fast_model::model_db_adapter::PersistTarget<'a>,
+    pub(crate) persist: crate::model::db_adapter::PersistTarget<'a>,
     pub(crate) db_option: &'static DbOption,
 }
 
@@ -335,17 +349,18 @@ impl TaskEnv<'static> {
     pub(crate) fn process() -> Self {
         Self {
             db: &aios_core::SUL_DB,
+            verification_scope: None,
             store_mode: crate::options::store_mode(),
             data_face: crate::options::data_face(),
-            persist: crate::fast_model::model_db_adapter::PersistTarget::process(),
+            persist: crate::model::db_adapter::PersistTarget::process(),
             db_option: aios_core::get_db_option(),
         }
     }
 }
 
 /// ADR-076 增量路计划 D2：任务等本批根刷盘的预算。
-pub(crate) const DURABLE_FLUSH_BUDGET: crate::fast_model::model_write_behind::FlushBudget =
-    crate::fast_model::model_write_behind::FlushBudget {
+pub(crate) const DURABLE_FLUSH_BUDGET: crate::model::write_behind::FlushBudget =
+    crate::model::write_behind::FlushBudget {
         max_attempts_per_root: aios_increment::failure::MAX_ATTEMPTS,
         deadline: Duration::from_secs(10 * 60),
     };

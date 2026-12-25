@@ -55,7 +55,8 @@ function openPage() {
   const frames: (() => void)[] = [];
   vi.stubGlobal('fetch', (url: string) => {
     const p = String(url).replace(/^https?:\/\/[^/]+/, '');
-    if (!p.startsWith('/v1/rooms')) return Promise.resolve(json({}));
+    // 计算复核区自己读 /v1/rooms/audit（roomAuditStore 有自己的用例），不排进房间清单这条队
+    if (!p.startsWith('/v1/rooms') || p.startsWith('/v1/rooms/audit')) return Promise.resolve(json({}));
     return new Promise((resolve, reject) => { reqs.push({ url: String(url), path: p, resolve, reject }); });
   });
   vi.stubGlobal('requestAnimationFrame', (fn: () => void) => { frames.push(fn); return frames.length; });
@@ -154,6 +155,7 @@ describe('房间页画出来的标记', () => {
 });
 
 describe('房间页的入口', () => {
+  beforeAll(() => { vi.stubGlobal('fetch', async () => json({})); });
   afterAll(() => vi.unstubAllGlobals());
   it('房间页 页签排在「设计库」后面', async () => {
     localStorage.clear();

@@ -201,6 +201,20 @@ describe('勾选和「生成所选库的模型」按钮', () => {
 // 读列表
 // =====================================================================================================================
 describe('读列表', () => {
+  it.each([200, 503])('后发的清单先到，迟到的旧答复（%s）不覆盖清单和错误状态', async (code) => {
+    const { db } = open();
+    let release!: (value: unknown) => void;
+    answer = () => new Promise(resolve => { release = resolve; });
+    const old = db.loadDbnums();
+    answer = () => json({ dbnums: [desi(7997, true)] });
+    await db.loadDbnums();
+    db.toggle(7997);
+    release(json({ dbnums: [desi(8000)] }, code));
+    await old;
+    expect(db.list).toEqual([desi(7997, true)]);
+    expect(db.selected.has(7997)).toBe(true);
+    expect(db.err).toBe('');
+  });
   it('GET /v1/dbnums，读到就换上；列表里已经没有的库不再算勾选', async () => {
     const { db } = open();
     db.list = [desi(1), desi(9)];
@@ -383,6 +397,68 @@ describe('一键初始化进度恢复、容错交互与报告导出', () => {
     }
   };
 
+  it('慢网络下状态快照和手动刷新共享轮询，终态仍能落地并停止轮询', async () => {
+    vi.useFakeTimers();
+    const { db, status } = open();
+    try {
+      const running = { ...sampleJob, state: 'running' };
+      let reads = 0;
+      answer = (url) => {
+        if (url === '/v1/dbnums') return json({ dbnums: [desi(7997, true)] });
+        if (++reads === 1) return json({ job: running });
+        return new Promise(resolve => setTimeout(() => resolve(json({ job: sampleJob })), 2100));
+      };
+      await db.refreshInitJob(42);
+      await vi.advanceTimersByTimeAsync(1500);
+      status.lastStatus = { job: { ...running, progress: { done: 3 } } };
+      const manual = db.refreshInitJob('42');
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(reads).toBe(2);
+      expect(db.initActive).toBe(true);
+      await vi.advanceTimersByTimeAsync(500);
+      await manual;
+      expect(db.initActive).toBe(false);
+      expect(db.list).toEqual([desi(7997, true)]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(reads).toBe(2);
+    } finally {
+      db.resetForTarget();
+      vi.useRealTimers();
+    }
+  });
+
+  it('旧任务或旧站点的答复晚到，当前任务仍可独立轮询并在短暂失败后恢复', async () => {
+    vi.useFakeTimers();
+    const { db, status } = open();
+    try {
+      const stale: ((value: unknown) => void)[] = [];
+      answer = () => new Promise(resolve => { stale.push(resolve); });
+      const oldSite = db.refreshInitJob(43);
+      db.resetForTarget();
+      const oldJob = db.refreshInitJob(42);
+      const next = { ...sampleJob, id: 43 };
+      answer = () => json({ job: { ...next, state: 'running' } });
+      await db.refreshInitJob(43);
+      status.lastStatus = { last_job: sampleJob };
+      await settle();
+      stale[0](json({ job: next }));
+      stale[1](json({ job: sampleJob }));
+      await Promise.all([oldSite, oldJob]);
+      expect(db.initJob?.id).toBe(43);
+      expect(db.initActive).toBe(true);
+      answer = () => json({}, 503);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(db.initActive).toBe(true);
+      answer = () => json({ job: next });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(db.initActive).toBe(false);
+      expect(db.initJob?.id).toBe(43);
+    } finally {
+      db.resetForTarget();
+      vi.useRealTimers();
+    }
+  });
+
   it('刷新后收到状态快照自动从 /v1/jobs?limit=10 恢复最近一轮 InitReport', async () => {
     const { db, status } = open();
     answer = (url) => {
@@ -491,4 +567,15 @@ describe('一键初始化进度恢复、容错交互与报告导出', () => {
 
     expect(writes()).toEqual([]);
   });
+});
+
+it('登录拒绝不导出原始报文，能按库号排查', () => {
+  const error = 'HTTP 401 site_access.login test-private-message';
+  const job = { id: 83, state: 'done', exit_code: 4, message: error, init: { outcome: 'failed',
+    global_abort_reason: error, entries: [{ dbnum: 8000, state: 'blocked', error }] } };
+  for (const report of [formatInitReportJson(job), formatInitReportText(job)]) {
+    expect(report).toContain('8000');
+    expect(report).toContain('请重新登录');
+    expect(report).not.toContain('test-private-message');
+  }
 });

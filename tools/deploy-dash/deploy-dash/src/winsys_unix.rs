@@ -1,12 +1,22 @@
-//! `winsys` 在 Linux 上的那一半：只做不带界面库的代理用到的几样——监听端口表、进程采样、磁盘和内存余量、
-//! 本地时间、子进程输出解码。读 /proc，另借三个系统自带的命令（`ss`、`df`、`date`），不引新的依赖。
+//! `winsys` 的 Unix 实现：只做不带界面库的代理用到的几样——监听端口表、进程采样、磁盘和内存余量、
+//! 本地时间、子进程输出解码。macOS 的系统采样见 winsys_macos.rs。
 //! 函数名和返回值的含义与 Windows 那份（`winsys.rs`）一样，调用的地方不用分系统。
 //! 窗口、控制台、Job 这些只有桌面面板用的东西这里没有：桌面面板只在 Windows 上编。
 
-use std::collections::{HashMap, HashSet};
+#[cfg(not(target_os = "macos"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_os = "macos"))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "macos")]
+#[path = "winsys_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::{listening_port_owners, memory_status_gb, proc_sample};
 
 /// 起子进程用的几个标志只对 Windows 有意义，这里都是 0。
 pub const CREATE_NO_WINDOW: u32 = 0;
@@ -84,7 +94,7 @@ fn boot_time_secs() -> Option<u64> {
 /// 查 TCP 监听表。`ss` 读不到时（没装 iproute2）退到内核的表，那里只有端口、没有进程号。
 pub fn listening_ports() -> HashSet<u16> {
     let mut ports: HashSet<u16> = listening_port_owners().into_keys().collect();
-    if ports.is_empty() {
+    if ports.is_empty() && !cfg!(target_os = "macos") {
         for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
             let Ok(text) = std::fs::read_to_string(table) else { continue };
             for line in text.lines().skip(1) {
@@ -104,6 +114,7 @@ pub fn listening_ports() -> HashSet<u16> {
 /// 监听表：端口 → 监听它的进程号。读 `ss -H -ltnp`。
 /// 同一个端口有几个进程在听时（nginx 的主进程和工作进程）取它们共同的父进程，也就是 stack 记着的那一个；
 /// 分不出来就取进程号最小的。看不到是谁在听（别的账户的进程、自己又不是 root）时进程号记 0，端口照样算被占着。
+#[cfg(not(target_os = "macos"))]
 pub fn listening_port_owners() -> HashMap<u16, u32> {
     let mut ports = HashMap::new();
     let Some(text) = command_output("ss", &["-H", "-ltnp"]) else { return ports };
@@ -137,6 +148,7 @@ pub struct ProcSample {
 }
 
 /// 按进程号采样。进程不在回 None；已经退出、只是还没被收走的（僵尸）算不活着。
+#[cfg(not(target_os = "macos"))]
 pub fn proc_sample(pid: u32) -> Option<ProcSample> {
     if pid == 0 {
         return None;
@@ -170,6 +182,7 @@ pub fn disk_free_gb(path: &Path) -> Option<(f64, f64)> {
 }
 
 /// （可用内存 GB, 物理内存总量 GB）。余量和 stack.sh 用的是同一个量：`/proc/meminfo` 的 MemAvailable。
+#[cfg(not(target_os = "macos"))]
 pub fn memory_status_gb() -> (f64, f64) {
     let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return (0.0, 0.0) };
     let kb = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0);

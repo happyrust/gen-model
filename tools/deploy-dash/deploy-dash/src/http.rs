@@ -260,6 +260,12 @@ pub fn put(port: u16, path: &str, body: &str, timeout: Duration) -> anyhow::Resu
     request("PUT", port, path, Some(body), timeout)
 }
 
+// macOS 默认只给 lo0 配置一个 IPv4 回环地址。用主机名测试 Host 透传，无需修改网卡。
+#[cfg(test)]
+pub(crate) const TEST_BIND: std::net::Ipv4Addr = if cfg!(target_os = "macos") { std::net::Ipv4Addr::LOCALHOST } else { std::net::Ipv4Addr::new(127, 0, 0, 2) };
+#[cfg(test)]
+pub(crate) const TEST_HOST: &str = if cfg!(target_os = "macos") { "localhost" } else { "127.0.0.2" };
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader};
@@ -283,7 +289,7 @@ mod tests {
 
     #[test]
     fn content_length_returns_without_waiting_for_keep_alive_close() {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑空闲端口");
+        let listener = TcpListener::bind((TEST_BIND, 0)).expect("绑空闲端口");
         let port = listener.local_addr().unwrap().port();
         let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
@@ -297,7 +303,7 @@ mod tests {
             let _ = hold_rx.recv_timeout(Duration::from_secs(5));
         });
         let t0 = Instant::now();
-        let r = request_to("GET", "127.0.0.2", port, "/v1/ping", None, &[], Duration::from_secs(4)).unwrap();
+        let r = request_to("GET", TEST_HOST, port, "/v1/ping", None, &[], Duration::from_secs(4)).unwrap();
         let elapsed = t0.elapsed();
         let _ = hold_tx.send(());
         server.join().unwrap();
@@ -308,7 +314,7 @@ mod tests {
 
     #[test]
     fn incomplete_chunked_response_is_rejected() {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑空闲端口");
+        let listener = TcpListener::bind((TEST_BIND, 0)).expect("绑空闲端口");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
@@ -316,7 +322,7 @@ mod tests {
             let _ = s.read(&mut buf);
             write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n4\r\nWiki\r\n").unwrap();
         });
-        let err = request_to("GET", "127.0.0.2", port, "/x", None, &[], Duration::from_secs(3)).unwrap_err();
+        let err = request_to("GET", TEST_HOST, port, "/x", None, &[], Duration::from_secs(3)).unwrap_err();
         server.join().unwrap();
         assert!(format!("{err:#}").contains("结束标记"), "{err:#}");
     }
@@ -324,7 +330,7 @@ mod tests {
     /// 二进制体（升级传内容用）：一个 1 MiB 的随机字节，服务端按 Content-Length 收齐、原样回长度。
     #[test]
     fn binary_body_round_trips() {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑 127.0.0.2 上的空闲端口");
+        let listener = TcpListener::bind((TEST_BIND, 0)).expect("绑回环地址上的空闲端口");
         let port = listener.local_addr().unwrap().port();
         let payload: Vec<u8> = (0..1024 * 1024).map(|i| (i % 256) as u8).collect();
         let expect = payload.clone();
@@ -355,17 +361,17 @@ mod tests {
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
         });
         let headers = [("Content-Type", "application/octet-stream".to_string())];
-        let r = request_bytes_to("PUT", "127.0.0.2", port, "/v1/upgrade/sessions/s/blobs/abc?offset=0", Some(&payload), &headers, Duration::from_secs(20)).unwrap();
+        let r = request_bytes_to("PUT", TEST_HOST, port, "/v1/upgrade/sessions/s/blobs/abc?offset=0", Some(&payload), &headers, Duration::from_secs(20)).unwrap();
         server.join().unwrap();
         assert_eq!(r.status, 200);
         assert_eq!(r.json().unwrap().get("got").u64(), Some(payload.len() as u64));
         assert_eq!(r.json().unwrap().get("type").str(), Some("application/octet-stream"));
     }
 
-    /// 非 127.0.0.1 的主机走得通（Windows 上 127.0.0.0/8 都是本机回环，不用开网卡）；`Host` 头照传进来的主机写。
+    /// 请求走指定主机，Host 头保留调用方传入的主机名。
     #[test]
     fn request_to_reaches_another_host() {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑 127.0.0.2 上的空闲端口");
+        let listener = TcpListener::bind((TEST_BIND, 0)).expect("绑回环地址上的空闲端口");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
@@ -385,18 +391,18 @@ mod tests {
             let body = format!("{{\"host\":\"{host}\"}}");
             write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let r = request_to("GET", "127.0.0.2", port, "/v1/ping", None, &[], Duration::from_secs(5)).unwrap();
+        let r = request_to("GET", TEST_HOST, port, "/v1/ping", None, &[], Duration::from_secs(5)).unwrap();
         server.join().unwrap();
         assert_eq!(r.status, 200);
-        assert_eq!(r.json().unwrap().get("host").str(), Some(format!("127.0.0.2:{port}").as_str()));
-        let Err(e) = request_to("GET", "127.0.0.2", port, "/", None, &[], Duration::from_secs(5)) else { panic!("监听已关，应当连不上") };
-        assert!(format!("{e:#}").starts_with(&format!("连不上 127.0.0.2:{port}")), "{e:#}");
+        assert_eq!(r.json().unwrap().get("host").str(), Some(format!("{TEST_HOST}:{port}").as_str()));
+        let Err(e) = request_to("GET", TEST_HOST, port, "/", None, &[], Duration::from_secs(5)) else { panic!("监听已关，应当连不上") };
+        assert!(format!("{e:#}").starts_with(&format!("连不上 {TEST_HOST}:{port}")), "{e:#}");
     }
 
     /// 调用方给了 Accept 就只发它那一个；没给才按 JSON。
     #[test]
     fn caller_accept_replaces_the_json_default() {
-        let listener = TcpListener::bind(("127.0.0.2", 0)).expect("绑 127.0.0.2 上的空闲端口");
+        let listener = TcpListener::bind((TEST_BIND, 0)).expect("绑回环地址上的空闲端口");
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
@@ -419,9 +425,9 @@ mod tests {
             }
         });
         let html = [("Accept", "text/html".to_string())];
-        let r = request_to("GET", "127.0.0.2", port, "/", None, &html, Duration::from_secs(5)).unwrap();
+        let r = request_to("GET", TEST_HOST, port, "/", None, &html, Duration::from_secs(5)).unwrap();
         assert_eq!(r.body, "text/html");
-        let r = request_to("GET", "127.0.0.2", port, "/v1/ping", None, &[], Duration::from_secs(5)).unwrap();
+        let r = request_to("GET", TEST_HOST, port, "/v1/ping", None, &[], Duration::from_secs(5)).unwrap();
         assert_eq!(r.body, "application/json");
         server.join().unwrap();
     }

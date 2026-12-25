@@ -1,6 +1,6 @@
 [package]
 name = "aios-database"
-version = "0.1.66"
+version = "0.6.1"
 edition = "2024"
 description = "AVEVA E3D incremental parsing and geometry service"
 build = "build.rs"
@@ -45,7 +45,7 @@ name = "db8000_session_pairs"
 path = "tests/db8000_session_pairs.rs"
 
 [workspace.dependencies]
-aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "fd5591e51ae35c1b80ecf2c3afe44db9207f9a82", default-features = false }
+aios_core = { git = "https://github.com/happyrust/old-aios-core.git", rev = "f5886db927ac2e8c98e3ff1287cccfea4a9787d0", default-features = false }
 anyhow = "1.0.57"
 bincode = "1.3.3"
 chrono = { version = "0.4.22", features = ["serde"] }
@@ -179,6 +179,10 @@ nalgebra = { git = "https://github.com/happyrust/nalgebra", rev = "b1ac7e0f4c0bd
 # old-pdms-io 那个仓留在依赖图里的最后一条尾巴，2026-09-04 随 parse_pdms_db 一起断了，
 # 手动 patch 那两行注释也一并删除——图里没有这个包，patch 无处可打。
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Linux 按挂载设备号识别本地卷，macOS 读取目录所在卷的 MNT_LOCAL。
+libc = "0.2"
+
 # 配置向导第③步问「这个端口有人占着吗」，判据必须与 Start-AMS.ps1 的
 # GetActiveTcpListeners() 一致：查监听表，不靠绑定试探。通配监听不设
 # SO_EXCLUSIVEADDRUSE，别人持着 0.0.0.0:P 时再绑 127.0.0.1:P 在 Windows 上照样成功，
@@ -188,6 +192,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    # 仅在确认为本机固定盘的目录自动挂载原生增量监听。
+    "Win32_Storage_FileSystem",
+    "Win32_System_WindowsProgramming",
     # 崩溃留痕（`process_diagnostics::install_crash_handlers`，GitHub #78）：向量化异常处理与进程内存读数。
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Kernel",
@@ -220,7 +227,9 @@ opt-level = 3
 opt-level = 3
 
 
-#[profile.release]
+[profile.release]
+# 保留函数名与源码行号（Linux 内嵌行表，Windows MSVC 产出 aios_database.pdb），便于崩溃与堆栈排查。
+debug = "line-tables-only"
 #lto = true
 #strip = true
 #opt-level = 3

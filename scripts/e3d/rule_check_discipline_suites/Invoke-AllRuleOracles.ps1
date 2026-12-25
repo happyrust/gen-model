@@ -61,7 +61,7 @@ function Normalize-Refno([string]$Raw) {
 }
 
 function Get-RustRuleCatalog([string]$RepoRootPath) {
-    $rcDir = Join-Path $RepoRootPath 'src\fast_model\rule_check'
+    $rcDir = Join-Path $RepoRootPath 'src\spatial\rule_check'
     $sources = @(
         @{ engine = 'spatial'; table = 'RULES';      path = (Join-Path $rcDir 'mod.rs') },
         @{ engine = 'bran';    table = 'BRAN_RULES'; path = (Join-Path $rcDir 'bran_rules.rs') },

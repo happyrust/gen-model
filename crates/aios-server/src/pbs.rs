@@ -17,7 +17,7 @@ use surrealdb::Surreal;
 use surrealdb::engine::any::Any;
 
 use super::ApiError;
-use aios_database::fast_model::pbs_rebuild::{self, PbsRun};
+use aios_database::spatial::pbs_rebuild::{self, PbsRun};
 
 /// 两份配置表的位置：vendor 按进程工作目录的相对路径打开，准入时按同一个路径查。
 const PBS_RESOURCES: [&str; 2] = ["resource/ssc_level.xlsx", "resource/专业分类.xlsx"];
@@ -352,6 +352,18 @@ fn with_element_counts(mut nodes: Vec<PbsNode>, counts: &HashMap<String, u64>) -
     nodes
 }
 
+// The PBS ancestor chain and subtree counts are derived from room membership.
+fn require_current_rooms(visibility: &aios_database::room::pending::Visibility) -> Result<(), ApiError> {
+    if visibility.current() {
+        Ok(())
+    } else {
+        Err(ApiError::service_unavailable(
+            "room_reference_pending",
+            "房间归属待核对，暂时无法读取或重建 PBS 树",
+        ))
+    }
+}
+
 fn read_failed(error: anyhow::Error) -> ApiError {
     ApiError::coded(StatusCode::INTERNAL_SERVER_ERROR, "internal", format!("读 PBS 树失败: {error:#}"))
 }
@@ -366,6 +378,7 @@ pub async fn pbs_rebuild() -> Result<impl IntoResponse, ApiError> {
             "Mem 档（AIOS_STORE_MODE=mem）的库在进程里，PBS 树与回执都活不过重启，不支持重建",
         ));
     }
+    require_current_rooms(&aios_database::room::pending::global_visibility())?;
     let Some(db_option) = pbs_rebuild::installed_db_option() else {
         return Err(ApiError::service_unavailable("not_ready", "启动还没走到存配置那一步（或进程不是经 run_app 起来的），稍后再试"));
     };
@@ -397,9 +410,12 @@ pub async fn pbs_roots() -> Result<Json<Value>, ApiError> {
     if pbs_rebuild::is_running() {
         return Ok(Json(json!({ "nodes": [], "rebuilding": true })));
     }
+    let visibility = aios_database::room::pending::global_visibility();
+    require_current_rooms(&visibility)?;
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let nodes = children_on(db, ROOT_ID).await.map_err(read_failed)?;
     let index = tree_index_cached(db).await.map_err(read_failed)?;
+    require_current_rooms(&visibility)?;
     Ok(Json(json!({ "nodes": with_element_counts(nodes, &index.counts), "rebuilding": false })))
 }
 
@@ -415,9 +431,13 @@ pub async fn pbs_children(Query(query): Query<PbsChildrenQuery>) -> Result<Json<
     if pbs_rebuild::is_running() {
         return Ok(Json(json!({ "nodes": [], "rebuilding": true })));
     }
+    let visibility = aios_database::room::pending::global_visibility();
+    require_current_rooms(&visibility)?;
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let index = tree_index_cached(db).await.map_err(read_failed)?;
-    match checked_children_on(db, &index, &parent).await.map_err(read_failed)? {
+    let children = checked_children_on(db, &index, &parent).await.map_err(read_failed)?;
+    require_current_rooms(&visibility)?;
+    match children {
         Some(nodes) => Ok(Json(json!({ "nodes": nodes, "rebuilding": false }))),
         None => Err(ApiError::not_found(format!("节点 pbs:{parent} 不在 PBS 树里"))),
     }
@@ -435,10 +455,13 @@ pub async fn pbs_ancestors(Query(query): Query<PbsAncestorsQuery>) -> Result<Jso
     if pbs_rebuild::is_running() {
         return Ok(Json(json!({ "path": [], "complete": false, "rebuilding": true })));
     }
+    let visibility = aios_database::room::pending::global_visibility();
+    require_current_rooms(&visibility)?;
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     match ancestors_on(db, &refno).await {
         Ok(Some(found)) => {
             let index = tree_index_cached(db).await.map_err(read_failed)?;
+            require_current_rooms(&visibility)?;
             Ok(Json(json!({
                 "path": with_element_counts(found.path, &index.counts),
                 "complete": found.complete,
@@ -462,8 +485,11 @@ pub async fn pbs_refnos(Query(query): Query<PbsRefnosQuery>) -> Result<Json<Valu
     if pbs_rebuild::is_running() {
         return Ok(Json(json!({ "node": format!("pbs:{node}"), "refnos": [], "root_refnos": [], "rebuilding": true })));
     }
+    let visibility = aios_database::room::pending::global_visibility();
+    require_current_rooms(&visibility)?;
     let db: &Surreal<Any> = &aios_core::SUL_DB;
     let index = tree_index_cached(db).await.map_err(read_failed)?;
+    require_current_rooms(&visibility)?;
     if !index.refnos.contains_key(&node) {
         return Err(ApiError::not_found(format!("节点 pbs:{node} 不在 PBS 树里")));
     }
@@ -665,7 +691,7 @@ mod tests {
             .expect("collect_health exists")
             .0;
         assert_eq!(
-            base.matches("\"pbs\": crate::fast_model::pbs_rebuild::health(),").count(),
+            base.matches("\"pbs\": crate::spatial::pbs_rebuild::health(),").count(),
             1,
             "/health 的共享基线（连上 / 连不上库共用）都要有 pbs 段：部署面板按 m.h.pbs 读"
         );

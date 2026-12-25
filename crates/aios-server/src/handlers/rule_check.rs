@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use aios_database::fast_model::{rule_check, spatial_query};
+use aios_database::{spatial::rule_check, spatial::query};
 use crate::{ApiError, AppState};
 use super::*;
 
@@ -67,7 +67,7 @@ pub async fn rule_check_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     Ok(Json(
         rule_check::run_with(
             ids,
@@ -217,11 +217,11 @@ pub async fn rule_check_bran_run_all(
             .map(str::to_string)
             .collect()
     });
-    let brans = aios_database::fast_model::spatial_tube_index::read_from(&aios_core::SUL_DB)
+    let brans = aios_database::spatial::tube_index::read_from(&aios_core::SUL_DB)
         .await
         .map_err(ApiError::from_domain)?;
     let attrs = match (requested_scope.is_some(), state.direct_tree.get().await) {
-        (_, Ok(service)) => Some(service as std::sync::Arc<dyn spatial_query::ElementAttributes>),
+        (_, Ok(service)) => Some(service as std::sync::Arc<dyn query::ElementAttributes>),
         // 带了范围参数却读不到属性面时显式报错，不静默退回全项目（#415）。
         (true, Err(err)) => return Err(ApiError::from_domain(err)),
         (false, Err(_)) => None,
@@ -249,7 +249,7 @@ pub async fn rule_check_rooms(
     State(state): State<AppState>,
     Query(request): Query<RuleCheckReq>,
 ) -> Result<Json<rule_check::room::RoomsResponse>, ApiError> {
-    use aios_database::fast_model::rule_check::room;
+    use aios_database::spatial::rule_check::room;
 
     resolve_identity(&state, &request.identity)?;
     let semantics = room::load().await.map_err(ApiError::from_domain)?;
@@ -343,7 +343,7 @@ pub async fn rule_check_room_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     let response = rule_check::room_rules::run(ids, attrs)
         .await
         .map_err(ApiError::from_domain)?;
@@ -399,7 +399,7 @@ pub async fn rule_check_attr_run(
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     Ok(Json(rule_check::attr_rules::run(ids, scope, attrs).await))
 }
 
@@ -435,6 +435,7 @@ pub struct RuleCheckListRunsReq {
 /// `GET /api/v1/rule-check/runs/{run_id}/findings` 分页与筛选 query。
 #[derive(Debug, Default, Deserialize)]
 pub struct RuleCheckFindingsReq {
+    pub kind: Option<String>,
     #[serde(flatten)]
     pub identity: ProjectReq,
     #[serde(default)]
@@ -457,12 +458,12 @@ pub async fn rule_check_readiness_audit(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::readiness::ReadinessAuditReport>, ApiError> {
     resolve_identity(&state, &request)?;
-    let attrs: Option<std::sync::Arc<dyn spatial_query::ElementAttributes>> = state
+    let attrs: Option<std::sync::Arc<dyn query::ElementAttributes>> = state
         .direct_tree
         .get()
         .await
         .ok()
-        .map(|svc| svc as std::sync::Arc<dyn spatial_query::ElementAttributes>);
+        .map(|svc| svc as std::sync::Arc<dyn query::ElementAttributes>);
     let meshes_dir = aios_database::options::meshes_dir();
     Ok(Json(
         rule_check::readiness::collect_readiness_audit(attrs, &meshes_dir).await,
@@ -487,18 +488,13 @@ pub(crate) fn map_start_run_error(err: rule_check::orchestrator::StartRunError) 
     }
 }
 
-/// POST /api/v1/rule-check/runs — 启动统一异步规则校验任务（返回 202 Accepted + run_id）。
-pub async fn rule_check_create_run(
-    State(state): State<AppState>,
-    Json(request): Json<RuleCheckCreateRunReq>,
-) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
-    resolve_identity(&state, &request.identity)?;
+pub(super) async fn execution_context(state: &AppState) -> Result<rule_check::orchestrator::RunExecutionContext, ApiError> {
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
+    let attrs: std::sync::Arc<dyn query::ElementAttributes> = service;
     let mbd_service = crate::mbd::service()
         .await
         .ok()
@@ -512,6 +508,45 @@ pub async fn rule_check_create_run(
         durable: rule_check::orchestrator::store_is_durable(),
         mbd_service,
     };
+    Ok(ctx)
+}
+
+pub async fn rule_check_quick_run(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckCreateRunReq>,
+) -> Result<Json<rule_check::orchestrator::QuickRunResponse>, ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let context = execution_context(&state).await?;
+    rule_check::orchestrator::CheckRunManager::global()
+        .quick_run(request.params, context)
+        .await
+        .map(Json)
+        .map_err(map_start_run_error)
+}
+
+pub(super) async fn scoped_run(state: &AppState, run_id: &str) -> Result<rule_check::store::CheckRunRecord, ApiError> {
+    let identity = &state.identity;
+    rule_check::store::RuleCheckStore::global()
+        .get_run(run_id)
+        .await
+        .map_err(ApiError::from_domain)?
+        .filter(|row| row.belongs_to(&identity.project, &identity.mdb, &identity.namespace))
+        .ok_or_else(|| ApiError::not_found(format!("规则校验任务不存在: {run_id}")))
+}
+
+/// POST /api/v1/rule-check/runs — 启动统一异步规则校验任务（返回 202 Accepted + run_id）。
+pub async fn rule_check_create_run(
+    State(state): State<AppState>,
+    Json(request): Json<RuleCheckCreateRunReq>,
+) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
+    resolve_identity(&state, &request.identity)?;
+    let ctx = execution_context(&state).await?;
+    if !ctx.durable {
+        return Err(ApiError::service_unavailable(
+            "rule_check.persistence.refused",
+            "正式校验需要持久化存储",
+        ));
+    }
     let record = rule_check::orchestrator::CheckRunManager::global()
         .start_run(request.params, ctx)
         .await
@@ -525,25 +560,13 @@ pub async fn rule_check_run_delta(
     Json(request): Json<RuleCheckRunDeltaReq>,
 ) -> Result<(StatusCode, Json<rule_check::store::CheckRunRecord>), ApiError> {
     resolve_identity(&state, &request.identity)?;
-    let service = state
-        .direct_tree
-        .get()
-        .await
-        .map_err(ApiError::from_domain)?;
-    let attrs: std::sync::Arc<dyn spatial_query::ElementAttributes> = service;
-    let mbd_service = crate::mbd::service()
-        .await
-        .ok()
-        .map(rule_check::orchestrator::db_set_provider);
-    let ctx = rule_check::orchestrator::RunExecutionContext {
-        project: state.identity.project.clone(),
-        mdb: state.identity.mdb.clone(),
-        namespace: state.identity.namespace.clone(),
-        attrs,
-        meshes_dir: aios_database::options::meshes_dir().to_path_buf(),
-        durable: rule_check::orchestrator::store_is_durable(),
-        mbd_service,
-    };
+    let ctx = execution_context(&state).await?;
+    if !ctx.durable {
+        return Err(ApiError::service_unavailable(
+            "rule_check.persistence.refused",
+            "正式校验需要持久化存储",
+        ));
+    }
     let record = rule_check::orchestrator::CheckRunManager::global()
         .start_delta_run(request.params, ctx)
         .await
@@ -558,7 +581,7 @@ pub async fn rule_check_list_runs(
 ) -> Result<Json<rule_check::store::RunPage>, ApiError> {
     resolve_identity(&state, &request.identity)?;
     let page = rule_check::store::RuleCheckStore::global()
-        .list_runs(
+        .list_scoped_runs(Some((&state.identity.project, &state.identity.mdb, &state.identity.namespace)),
             request.limit.unwrap_or(rule_check::store::DEFAULT_PAGE_LIMIT),
             request.offset.unwrap_or(0),
         )
@@ -574,11 +597,7 @@ pub async fn rule_check_get_run(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::store::CheckRunRecord>, ApiError> {
     resolve_identity(&state, &request)?;
-    let record = rule_check::store::RuleCheckStore::global()
-        .get_run(&run_id)
-        .await
-        .map_err(ApiError::from_domain)?
-        .ok_or_else(|| ApiError::not_found(format!("规则校验任务不存在: {run_id}")))?;
+    let record = scoped_run(&state, &run_id).await?;
     Ok(Json(record))
 }
 
@@ -590,19 +609,26 @@ pub async fn rule_check_get_run_findings(
 ) -> Result<Json<rule_check::store::FindingPage>, ApiError> {
     resolve_identity(&state, &request.identity)?;
     let store = rule_check::store::RuleCheckStore::global();
-    let exists = store
-        .get_run(&run_id)
-        .await
-        .map_err(ApiError::from_domain)?
-        .is_some();
-    if !exists {
-        return Err(ApiError::not_found(format!("规则校验任务不存在: {run_id}")));
+    let record = scoped_run(&state, &run_id).await?;
+    if !matches!(
+        record.status,
+        rule_check::store::CheckRunStatus::Completed | rule_check::store::CheckRunStatus::Degraded
+    ) {
+        return Err(ApiError::conflict("该批次尚无可用明细"));
+    }
+    if request
+        .kind
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "violation" | "pending_review"))
+    {
+        return Err(ApiError::bad_request("未知明细类型"));
     }
     let clean = |v: Option<String>| {
         v.map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
     let filter = rule_check::store::FindingFilter {
+        kind: request.kind,
         engine: clean(request.engine),
         rule_id: clean(request.rule_id),
         discipline: clean(request.discipline),
@@ -611,10 +637,268 @@ pub async fn rule_check_get_run_findings(
         offset: request.offset.unwrap_or(0),
     };
     let page = store
-        .query_findings(&run_id, &filter)
+        .run_page(&record, &filter)
         .await
         .map_err(ApiError::from_domain)?;
     Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+pub struct ReportRequest {
+    #[serde(flatten)]
+    identity: ProjectReq,
+    format: String,
+}
+
+fn csv_cell(value: &str) -> String {
+    let prefix = if value.trim_start().starts_with(['=', '+', '-', '@']) && value.parse::<f64>().is_err() {
+        "'"
+    } else {
+        ""
+    };
+    format!("\"{}{}\"", prefix, value.replace('"', "\"\""))
+}
+
+fn csv_row(cells: &[&str]) -> String {
+    cells.iter().map(|cell| csv_cell(cell)).collect::<Vec<_>>().join(",") + "\r\n"
+}
+
+pub async fn rule_check_report(
+    State(state): State<AppState>,
+    Path(run_id): Path<String>,
+    Query(req): Query<ReportRequest>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::body::{Body, Bytes};
+    use rule_check::store::{CheckRunStatus, FindingFilter, RuleCheckStore};
+    resolve_identity(&state, &req.identity)?;
+    let record = scoped_run(&state, &run_id).await?;
+    if !record.durable
+        || !record.summary.details_complete
+        || !matches!(record.status, CheckRunStatus::Completed | CheckRunStatus::Degraded)
+    {
+        return Err(ApiError::conflict("该批次没有完整留档，请重新执行正式校验"));
+    }
+    let csv = match req.format.as_str() {
+        "csv" => true,
+        "json" => false,
+        _ => return Err(ApiError::bad_request("报告格式仅支持 json 或 csv")),
+    };
+    let store = RuleCheckStore::global();
+    let expected = record.summary.total_findings + record.summary.pending_count;
+    if store.count_findings(&run_id).await.map_err(ApiError::from_domain)? != expected {
+        return Err(ApiError::conflict("明细数量与批次不符，无法生成正式报告"));
+    }
+    let page = store
+        .run_page(
+            &record,
+            &FindingFilter {
+                limit: 500,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(ApiError::from_domain)?;
+    if page.total != expected {
+        return Err(ApiError::conflict("明细数量与批次不符，无法生成正式报告"));
+    }
+    let stamp = chrono::Utc::now();
+    let current_coverage = record.summary.current_geometry_coverage();
+    let verdict_label = |v: rule_check::coverage::Verdict| {
+        if current_coverage { json!(v).as_str().unwrap_or_default().to_owned() }
+        else { "历史覆盖未知，需重新校验".to_owned() }
+    };
+    let mut prefix = if csv {
+        let mut head = String::from("\u{feff}");
+        head.push_str(&csv_row(&[
+            "批次",
+            &record.run_id,
+            "项目",
+            &record.project,
+            "MDB",
+            &record.mdb,
+            "命名空间",
+            &record.namespace,
+            "状态",
+            record.status.as_str(),
+            "导出时间",
+            &stamp.to_rfc3339(),
+        ]));
+        head.push_str(&csv_row(&["规则包版本", &record.rule_pack_revision.to_string(), "校验和",
+            record.rule_pack_checksum.as_deref().unwrap_or_default(), "范围", &json!({"scope":record.scope,"bran_refno":record.bran_refno,
+            "attr_refnos":record.attr_refnos,"engines":record.engines,"rules":record.rules,"precise":record.precise,"respect_scope":record.respect_scope}).to_string(),
+            "开始",record.started_at.as_deref().unwrap_or_default(),"结束",record.finished_at.as_deref().unwrap_or_default()]));
+        head.push_str(&csv_row(&[
+            "运行结论",
+            &verdict_label(record.summary.verdict),
+            "几何覆盖版本", &record.summary.geometry_coverage_version.to_string(),
+            "违规数",
+            &record.summary.total_findings.to_string(),
+            "待复核",
+            &record.summary.pending_count.to_string(),
+            "就绪",
+            record.readiness_status.as_str(),
+        ]));
+        for w in &record.watermarks {
+            head.push_str(&csv_row(&["模型水位", &json!(w).to_string()]));
+        }
+        for msg in record.summary.degraded_reasons.iter().chain(&record.warnings) {
+            head.push_str(&csv_row(&["提示", msg]));
+        }
+        head.push_str(&csv_row(&[
+            "引擎",
+            "规则",
+            "标题",
+            "规范",
+            "结论",
+            "覆盖统计",
+            "违规数",
+            "精算统计",
+        ]));
+        for row in &record.summary.rule_results {
+            head.push_str(&csv_row(&[
+                &row.engine,
+                &row.rule_id,
+                &row.title,
+                &row.assessment.effective_requirement,
+                &verdict_label(row.assessment.verdict),
+                &json!(row.assessment.coverage).to_string(),
+                &row.violation_total.to_string(),
+                &json!(row.precise).to_string(),
+            ]));
+        }
+        head.push_str(&csv_row(&[
+            "序号",
+            "类型",
+            "规则",
+            "专业",
+            "严重度",
+            "源构件",
+            "目标构件",
+            "实测",
+            "阈值",
+            "有效规范",
+            "精度",
+            "说明",
+            "原因",
+            "指纹",
+            "豁免状态",
+            "关联构件",
+            "见证点",
+            "精算外表面距",
+            "偏差",
+            "着色",
+            "复制构件",
+            "管道分支",
+            "房间",
+        ]));
+        head
+    } else {
+        format!(
+            "{{\"exported_at\":{},\"geometry_coverage_current\":{},\"run\":{},\"findings\":[",
+            json!(stamp.to_rfc3339()),
+            current_coverage,
+            json!(record)
+        )
+    };
+    let stream = futures::stream::try_unfold(
+        (0usize, Some(page), store, record, std::mem::take(&mut prefix)),
+        move |(offset, first, store, record, mut chunk)| async move {
+            if offset > expected {
+                return Ok::<_, std::io::Error>(None);
+            }
+            let page = match first {
+                Some(page) => page,
+                None => store
+                    .run_page(
+                        &record,
+                        &FindingFilter {
+                            limit: 500,
+                            offset,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(std::io::Error::other)?,
+            };
+            let next = offset + page.items.len();
+            if page.total != expected || next > expected || (next < expected && next == offset) {
+                return Err(std::io::Error::other("报告分页不完整"));
+            }
+            let waivers = store
+                .reconcile_waivers_for_findings(&page.items, stamp, false)
+                .await
+                .map_err(std::io::Error::other)?;
+            for (idx, f) in page.items.iter().enumerate() {
+                if f.seq != (offset + idx) as i64 {
+                    return Err(std::io::Error::other("明细序号不连续"));
+                }
+                let status = waivers.get(&f.fingerprint).map(|w| w.status.as_str());
+                if csv {
+                    chunk.push_str(&csv_row(&[
+                        &f.seq.to_string(),
+                        &f.kind,
+                        &f.rule_id,
+                        &f.discipline,
+                        &f.severity,
+                        &f.source_refno,
+                        f.target_refno.as_deref().unwrap_or_default(),
+                        &f.measured_mm.map(|n| n.to_string()).unwrap_or_default(),
+                        &f.threshold_mm.map(|n| n.to_string()).unwrap_or_default(),
+                        &f.effective_requirement,
+                        &f.accuracy,
+                        &f.detail,
+                        f.reason.as_deref().unwrap_or_default(),
+                        &f.fingerprint,
+                        status.unwrap_or_default(),
+                        &json!(f.highlight_refnos).to_string(),
+                        &json!(f.witness).to_string(),
+                        &f.exact_surface_mm.map(|v| v.to_string()).unwrap_or_default(),
+                        &f.margin_mm.map(|v| v.to_string()).unwrap_or_default(),
+                        f.highlight_color.as_deref().unwrap_or_default(),
+                        &f.copy_named.to_string(),
+                        f.branch_refno.as_deref().unwrap_or_default(),
+                        f.room_num.as_deref().unwrap_or_default(),
+                    ]));
+                } else {
+                    if offset + idx != 0 {
+                        chunk.push(',');
+                    }
+                    let mut item = json!(f);
+                    item["waiver_status"] = json!(status);
+                    chunk.push_str(&item.to_string());
+                }
+            }
+            if next == expected && !csv {
+                chunk.push_str("]}");
+            }
+            Ok(Some((
+                Bytes::from(chunk),
+                (
+                    if next == expected { next + 1 } else { next },
+                    None,
+                    store,
+                    record,
+                    String::new(),
+                ),
+            )))
+        },
+    );
+    Ok(axum::response::Response::builder()
+        .header(
+            "content-type",
+            if csv {
+                "text/csv; charset=utf-8"
+            } else {
+                "application/json"
+            },
+        )
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"rule-check.{}\"", req.format),
+        )
+        .header("cache-control", "private, no-store")
+        .body(Body::from_stream(stream))
+        .expect("static response headers"))
 }
 
 /// POST /api/v1/rule-check/runs/{run_id}/cancel — 取消排队或运行中的规则校验任务。
@@ -624,6 +908,7 @@ pub async fn rule_check_cancel_run(
     Query(request): Query<ProjectReq>,
 ) -> Result<Json<rule_check::store::CheckRunRecord>, ApiError> {
     resolve_identity(&state, &request)?;
+    scoped_run(&state, &run_id).await?;
     match rule_check::orchestrator::CheckRunManager::global()
         .cancel_run(&run_id)
         .await
@@ -840,17 +1125,33 @@ pub async fn rule_check_create_review_issue(
     Extension(claims): Extension<crate::review::auth::TokenClaims>,
     Path((run_id, seq)): Path<(String, i64)>,
     Json(request): Json<RuleCheckCreateReviewIssueReq>,
-) -> Result<(StatusCode, Json<crate::review::integration::RuleReviewIssueHandoffResponse>), ApiError> {
+) -> Result<
+    (
+        StatusCode,
+        Json<crate::review::integration::RuleReviewIssueHandoffResponse>,
+    ),
+    ApiError,
+> {
     resolve_identity(&state, &request.identity)?;
     ensure_rule_check_review_durable()?;
     let requester_id = claims.user_id.trim().to_string();
     if requester_id.is_empty() {
         return Err(ApiError::bad_request("TokenClaims.user_id 不能为空"));
     }
+    let record = scoped_run(&state, &run_id).await?;
+    if !record.durable
+        || !matches!(
+            record.status,
+            rule_check::store::CheckRunStatus::Completed | rule_check::store::CheckRunStatus::Degraded
+        )
+    {
+        return Err(ApiError::conflict("不可交接未完成批次"));
+    }
     let finding = rule_check::store::RuleCheckStore::global()
         .get_finding_by_seq(&run_id, seq)
         .await
         .map_err(ApiError::from_domain)?
+        .filter(|f| f.kind == "violation")
         .ok_or_else(|| {
             ApiError::not_found(format!("规则校验违规项不存在: run_id={run_id}, seq={seq}"))
         })?;
@@ -874,6 +1175,16 @@ pub async fn rule_check_create_review_issue(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| "medium".to_string());
+    // 同项目并发双击只保留一次交接，已有未关闭单据优先沿用。
+    static HANDOFF: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _handoff = HANDOFF.lock().await;
+    let mut previous = db.query("SELECT id_str,form_id FROM review_tasks WHERE source='rule_check' AND model_name=$model AND deleted!=true AND status NOT IN ['approved','cancelled'] AND rule_fingerprint=$fp AND form_id IN (SELECT VALUE form_id FROM review_forms WHERE project_id=$project AND deleted!=true) LIMIT 1")
+        .bind(("model",state.identity.project.clone())).bind(("project",project_id.clone())).bind(("fp",finding.fingerprint.clone()))
+        .await.map_err(|e|ApiError::from_domain(e.into()))?;
+    let duplicates:Vec<Value>=previous.take(0).map_err(|e|ApiError::from_domain(e.into()))?;
+    if let Some(old)=duplicates.first(){
+        return Err(ApiError::conflict("该违规已有未关闭校审任务，请在校审面板继续处理").with_detail(old.clone()));
+    }
     let resp = crate::review::integration::create_review_issue_from_finding_on(
         &db,
         &finding,
@@ -1018,4 +1329,3 @@ pub async fn rule_check_rollback_rule_pack(
         .map_err(map_governance_error)?;
     Ok(Json(rolled))
 }
-

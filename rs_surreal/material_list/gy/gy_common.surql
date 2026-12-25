@@ -6,7 +6,7 @@ define function fn::bran_tubi_len($pe:record) {
     return if ($pe.noun?:'') != 'BRAN' {
         return 0;
     } else {
-        return math::sum(select value (world_trans.d.scale?:[])[2]?:0 from $pe->tubi_relate?:[]);
+        return math::sum(select value (world_trans_d.scale?:[])[2]?:0 from $pe->tubi_relate?:[]);
     }
 };
 

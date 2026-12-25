@@ -12,14 +12,15 @@ const data = useDataStore();
     <div class="modal-body">
       <p id="db-write-target" class="modal-desc">用 <b>root</b> 账号在这里执行：{{ data.ask.target }}</p>
       <p v-if="data.ask.warn" class="db-banner warn">{{ data.ask.warn }}</p>
-      <p class="card-note">将要执行 {{ data.ask.statements.length }} 条语句（会记进审计）：</p>
+      <p v-if="data.ask.migration" class="card-note">将迁移 {{ data.ask.statements.length }} 张表，表名和操作会记入审计。</p>
+      <p v-else class="card-note">将要执行 {{ data.ask.statements.length }} 条语句（会记进审计）：</p>
       <ol class="db-ask-list">
         <li v-for="(s, i) in data.ask.statements" :key="i"><pre class="db-code">{{ s }}</pre></li>
       </ol>
     </div>
     <div class="modal-foot">
       <button id="db-write-cancel" @click="data.settleAsk(false)">取消</button>
-      <button id="db-write-ok" class="danger-solid" @click="data.settleAsk(true)">以 root 执行</button>
+      <button id="db-write-ok" class="danger-solid" @click="data.settleAsk(true)">{{ data.ask.migration ? '确认迁移' : '以 root 执行' }}</button>
     </div>
   </ModalFrame>
 </template>

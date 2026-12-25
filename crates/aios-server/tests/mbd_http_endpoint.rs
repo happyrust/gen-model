@@ -1,49 +1,19 @@
 //! `GET /api/mbd/v2/pipe/{refno}` 的 HTTP 层门（计划 `2026-09-06-plant-mbd-pipe-dimension` Phase 2，D6）。
 //! 起一个真 axum 服务在回环随机端口上，用 reqwest 打三条路径——等价于计划 §5 的三条 `curl`：
 
-use std::path::{Path, PathBuf};
+#[path = "../../../tests/common/mbd_db.rs"]
+mod mbd_db;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
-use aios_database::fast_model::e3d_model_service::parse_refno;
+use aios_database::model::service::parse_refno;
 use aios_server::mbd::respond;
 use axum::Router;
 use axum::extract::Path as AxumPath;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use e3d_io::db_element::{DbFilePin, DbSet, template_file_for};
-use e3d_model::db_discovery::DirectoryDbResolver;
-
-const AMS000: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000";
-const AMS7999: &str = r"D:\AVEVA\Projects\E3D3.1\AvevaMarineSample\ams000\ams7999_0001";
-const TEMPLATE_DIR_DEFAULT: &str = r"E:\reverse\e3d\shadow_e3d31_aps_all";
-
-fn fixtures() -> Option<(PathBuf, PathBuf)> {
-    let db = PathBuf::from(AMS7999);
-    let templates = std::env::var_os(TEMPLATE_DIR_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(TEMPLATE_DIR_DEFAULT));
-    if !db.is_file() || !Path::new(AMS000).is_dir() || !templates.join("attlib.dat").is_file() {
-        eprintln!("SKIP: fixtures not present ({db:?}, {templates:?})");
-        return None;
-    }
-    Some((db, templates))
-}
-
-fn open_set(db: &Path, templates: &Path) -> Arc<DbSet> {
-    let resolver = DirectoryDbResolver::scan(&[PathBuf::from(AMS000)], templates).expect("scan ams000");
-    let set =
-        DbSet::with_attlib_file_and_resolver(templates.join("attlib.dat"), Box::new(resolver))
-            .expect("DbSet opens").with_element_cache();
-    set.add_db(DbFilePin {
-        file: db.to_path_buf(),
-        template: template_file_for(templates, "DESI").expect("DESI template"),
-        db_type: Some("DESI".to_string()),
-        sesno: None,
-    })
-    .expect("pin ams7999");
-    Arc::new(set)
-}
+use e3d_io::db_element::DbSet;
 
 async fn serve(set: Arc<DbSet>) -> String {
     let app = Router::new().route(
@@ -71,10 +41,9 @@ async fn serve(set: Arc<DbSet>) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn three_curl_paths_plus_bad_request() {
-    let Some((db, templates)) = fixtures() else {
+    let Some(set) = mbd_db::open(&["ams7999_0001"]) else {
         return;
     };
-    let set = open_set(&db, &templates);
     let base = serve(set.clone()).await;
     let client = reqwest::Client::new();
     let ok = client.get(format!("{base}/api/mbd/v2/pipe/24383_99996")).send().await.expect("GET 200");

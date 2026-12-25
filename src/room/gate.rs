@@ -1,7 +1,7 @@
 //! 生成与整库入口的房间就绪闸门及进度文本格式化。
 
-use crate::fast_model::room_resident as resident;
-use crate::fast_model::room_resident::{
+use crate::room::resident as resident;
+use crate::room::resident::{
     PANEL_GENERATE_PHASE, RESIDENT_MODEL_UPDATING, ResidentProgress,
 };
 

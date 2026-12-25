@@ -20,7 +20,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use aios_database::e3d_direct::direct_store::TEMPLATE_DIR_ENV;
-use aios_database::fast_model::e3d_model_service::parse_refno;
+use aios_database::model::service::parse_refno;
 use aios_database::mbd::host::{ChainedDbResolver, noun_of, soft};
 use aios_database::mbd::object::{MbdTypeRules, support_parts};
 use aios_database::mbd::{classify_with, wire_refno};

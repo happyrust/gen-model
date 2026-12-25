@@ -9,31 +9,26 @@ function Test-BackendIdle($Cfg) { return $script:SvIdle }
 
 function Health([string]$Json) { return (ConvertFrom-JsonSafe $Json) }
 
-Test '归类：一致 / 新库在启动 / 等初始化 / 有数据没记录 / 旧 / 新 / 升级中 / 升级失败 / 设置模式 / 没应答' {
+Test '归类：一致 / 新库在启动 / 等初始化 / 有数据没记录 / 旧 / 新 / 设置模式 / 没应答' {
     $cases = @(
         @{ Want = 'unknown'; Json = '' }
         @{ Want = 'setup'; Json = '{"mode":"setup"}' }
         @{ Want = 'unknown'; Json = '{"status":"ok","storage_version":null}' }
-        @{ Want = 'ok'; Json = '{"storage_version":{"expected":1,"stored":1,"caught_up":true,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true}}' }
-        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false}}' }
-        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"running","data_ready":false,"model_ready":false,"startup_reconcile_pending":true}}' }
-        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"ready","data_ready":true,"model_ready":false,"startup_reconcile_pending":true}}' }
-        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}}}' }
-        @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_running","data_ready":true,"model_ready":false},"watch_dbnums":[7352]}' }
-        @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"running","data_ready":false,"model_ready":false}}' }
-        @{ Want = 'no-record'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true}}' }
-        @{ Want = 'no-record'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"done"}},"initialization":{"status":"model_ready","model_ready":true}}' }
-        @{ Want = 'old'; Json = '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true}}' }
-        @{ Want = 'newer'; Json = '{"storage_version":{"expected":2,"stored":3,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true}}' }
-        @{ Want = 'upgrading'; Json = '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"running","requested":[7352,7997,8000],"done":1}},"initialization":{"status":"running","model_ready":false}}' }
-        @{ Want = 'upgrade-failed'; Json = '{"storage_version":{"expected":2,"stored":null,"caught_up":false,"upgrade":{"state":"failed","requested":[7352],"done":0}},"initialization":{"status":"model_ready","model_ready":true}}' }
+        @{ Want = 'ok'; Json = '{"storage_version":{"expected":1,"stored":1,"caught_up":true},"initialization":{"status":"model_ready","model_ready":true}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"discovering","model_ready":false}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"running","data_ready":false,"model_ready":false,"startup_reconcile_pending":true}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"ready","data_ready":true,"model_ready":false,"startup_reconcile_pending":true}}' }
+        @{ Want = 'starting'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false}}' }
+        @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"model_running","data_ready":true,"model_ready":false},"watch_dbnums":[7352]}' }
+        @{ Want = 'awaiting-model'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"running","data_ready":false,"model_ready":false}}' }
+        @{ Want = 'no-record'; Json = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true}}' }
+        @{ Want = 'old'; Json = '{"storage_version":{"expected":2,"stored":1,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true}}' }
+        @{ Want = 'newer'; Json = '{"storage_version":{"expected":2,"stored":3,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true}}' }
     )
     foreach ($c in $cases) {
         $sv = Get-StorageVersionKind (Health $c.Json)
         Assert-Equal $c.Want $sv.Kind "健康检查 $($c.Json)"
     }
-    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"running","requested":[7352,7997,8000],"done":1}}}')
-    Assert-Equal '1/3' "$($sv.UpgradeDone)/$($sv.UpgradeTotal)" '升级进度读对了'
     $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"watch_dbnums":[7352,8000]}')
     Assert-Match $sv.Text '还没有' '没有版本记录时说「还没有」'
     Assert-Equal @(7352, 8000) @($sv.Watch) '读出了只管哪几个库'
@@ -50,7 +45,7 @@ function Invoke-WaitWith([string[]]$Kinds, [int]$TimeoutSec = 600) {
         $script:SvAsked += 1
         $kind = $script:SvQueue.Peek()
         if ($script:SvQueue.Count -gt 1) { $kind = $script:SvQueue.Dequeue() }
-        return @{ Kind = $kind; Known = $true; CaughtUp = ($kind -eq 'ok'); Text = "假的：$kind"; Stored = $null; Expected = 1; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0 }
+        return @{ Kind = $kind; Known = $true; CaughtUp = ($kind -eq 'ok'); Text = "假的：$kind"; Stored = $null; Expected = 1; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false }
     }
     $fakeCfg = @{ Timeouts = @{ StorageVersionSec = $TimeoutSec }; Guard = @{ AbortCommitFreeGb = 0; MaxBackendGb = 0 } }
     $sv = Wait-StorageVersion $fakeCfg @{}
@@ -71,7 +66,7 @@ Test '等待：新库写上了就往下走；有数据没记录的不白等；�
     $r = Invoke-WaitWith @('no-record', 'no-record', 'starting', 'no-record')
     Assert-Equal 'no-record/8' "$($r.Kind)/$($r.Asked)" '中间变过，就重新数 5 次'
 
-    foreach ($kind in 'old', 'newer', 'setup', 'upgrade-failed') {
+    foreach ($kind in 'old', 'newer', 'setup') {
         $r = Invoke-WaitWith @($kind)
         Assert-Equal "$kind/1" "$($r.Kind)/$($r.Asked)" "${kind}：等多久都不会变，一问就回"
     }
@@ -92,9 +87,9 @@ Test '等待：启动做完了、后端闲着却没有版本记录（等库被�
     $script:SvIdle = $true
 }
 
-Test '等待：等得到的情形（新库在启动、升级中、后端还没应答）到点才放弃' {
+Test '等待：等得到的情形（新库在启动、后端还没应答）到点才放弃' {
     # 真的钟：把上限设成 1 秒，问到超时为止
-    foreach ($kind in 'starting', 'upgrading', 'unknown') {
+    foreach ($kind in 'starting', 'unknown') {
         $r = Invoke-WaitWith @($kind) 1
         Assert-Equal $kind $r.Kind "$kind 到点返回原样"
         Assert-True ($r.Asked -gt 5) "$kind 是等到点的（问了 $($r.Asked) 次），不是一问就回"
@@ -110,7 +105,7 @@ Test '等待：状态变化时汇报仍在等待的进度' {
     function Get-StorageVersionState($Cfg) {
         $pair = $script:SvTexts.Peek()
         if ($script:SvTexts.Count -gt 1) { $pair = $script:SvTexts.Dequeue() }
-        return @{ Kind = $pair[0]; Known = $true; CaughtUp = ($pair[0] -eq 'ok'); Text = $pair[1]; Stored = $null; Expected = 1; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false; UpgradeDone = 0; UpgradeTotal = 0 }
+        return @{ Kind = $pair[0]; Known = $true; CaughtUp = ($pair[0] -eq 'ok'); Text = $pair[1]; Stored = $null; Expected = 1; ModelReady = $false; InitStatus = ''; Watch = @(); Idle = $false }
     }
     $fakeCfg = @{ Timeouts = @{ StorageVersionSec = 600 }; Guard = @{ AbortCommitFreeGb = 0; MaxBackendGb = 0 } }
     $sv = Wait-StorageVersion $fakeCfg @{}
@@ -120,12 +115,12 @@ Test '等待：状态变化时汇报仍在等待的进度' {
     Assert-Match $joined '仍在等后端的库版本一致.*阶段 B' '状态变化时输出新的进度'
 }
 
-Test '提示：每种情况都说得出下一步；不劝人删数据库目录；升级说清楚会清空重建' {
+Test '提示：每种情况都说得出下一步；仅做版本兼容检查、不触发升级、不劝人删目录' {
     $fakeCfg = @{ Backend = @{ Port = 51022 }; Database = @{ DataDir = 'D:\x\data\surreal' } }
-    foreach ($kind in 'starting', 'awaiting-model', 'no-record', 'old', 'newer', 'upgrading', 'upgrade-failed', 'setup', 'unknown') {
+    foreach ($kind in 'starting', 'awaiting-model', 'no-record', 'old', 'newer', 'setup', 'unknown') {
         foreach ($idle in $true, $false) {
             $script:SvSaid.Clear()
-            Show-StorageVersionAdvice $fakeCfg @{ Kind = $kind; Text = '库里的版本记录：还没有；程序要的：1'; Stored = 1; Expected = 2; UpgradeDone = 1; UpgradeTotal = 3; Idle = $idle; Watch = @() }
+            Show-StorageVersionAdvice $fakeCfg @{ Kind = $kind; Text = '库里的版本记录：还没有；程序要的：1'; Stored = 1; Expected = 2; Idle = $idle; Watch = @() }
             $text = ($script:SvSaid -join "`n")
             Assert-True ($script:SvSaid.Count -ge 2) "$kind 有话说"
             Assert-Match $text '下一步|怎么办' "$kind 说了下一步"
@@ -134,25 +129,23 @@ Test '提示：每种情况都说得出下一步；不劝人删数据库目录�
         Assert-Match (Get-StorageVersionHint @{ Kind = $kind }) '\S' "$kind 有一句话的提示"
     }
     $script:SvSaid.Clear()
-    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'no-record'; Text = 'x'; Stored = $null; Expected = 1; UpgradeDone = 0; UpgradeTotal = 0; Watch = @() }
+    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'no-record'; Text = 'x'; Stored = $null; Expected = 1; Watch = @() }
     $text = ($script:SvSaid -join "`n")
-    Assert-Match $text '升级' '说了在哪做升级'
-    Assert-Match $text '全部设计库' '说了升级会动全部设计库'
-    Assert-Match $text '清空' '说了会清空重建'
+    Assert-Match $text '兼容性检查' '说明了只做兼容性检查'
+    Assert-Match $text '不触发|不会自动补写' '明确不触发升级'
+    Assert-NotMatch $text '清空.*全部设计库|在后端做「升级」' '不再引导从后端做全库清空升级'
     Assert-Match $text 'enabled = false' '说了不要 rs-server 时怎么办'
     Assert-Match $text '改个名' '从头来的办法是改名留底，不是删'
 
     $script:SvSaid.Clear()
-    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'no-record'; Text = 'x'; Stored = $null; Expected = 1; UpgradeDone = 0; UpgradeTotal = 0; Watch = @(7352) }
+    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'awaiting-model'; Text = 'x'; Stored = $null; Expected = 1; Idle = $true; Watch = @(7352, 8000) }
     $text = ($script:SvSaid -join "`n")
-    Assert-Match $text '走不通' '配了 watch_dbnums：说了升级这条路走不通'
-    Assert-Match $text 'watch_dbnums' '点了 watch_dbnums 的名'
-
-    $script:SvSaid.Clear()
-    Show-StorageVersionAdvice $fakeCfg @{ Kind = 'awaiting-model'; Text = 'x'; Stored = $null; Expected = 1; UpgradeDone = 0; UpgradeTotal = 0; Idle = $true; Watch = @(7352, 8000) }
-    $text = ($script:SvSaid -join "`n")
-    Assert-Match $text 'stack init 7352 8000' '等初始化：下一步是具体的命令，带着配置里的库号'
-    Assert-Match $text '没有等满' '说了为什么不等'
+    Assert-Match $text '兼容性检查' '等模型态也明确仅做版本兼容检查'
+    Assert-NotMatch $text '下方第 2 条' '不能出现悬空引用'
+    Assert-Match $text 'D:\\x\\data\\surreal' '包含真实 DataDir 路径'
+    Assert-Match $text '改个名' '包含改名留底重起新库步骤'
+    Assert-Match $text 'enabled = false' '包含停用 rs-server 选项'
+    Assert-Match $text 'stack init' '说明了重起新库后用 stack init 初始化'
 }
 
 Test '初始化失败的提示：不写死后端版本、不劝人删数据库目录' {
@@ -168,24 +161,28 @@ Test '初始化失败的提示：不写死后端版本、不劝人删数据库�
 }
 
 Test '归类：房间还在初始化、房间初始化没通过；没报房间状态的老应答不变' {
-    $loading = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false},"room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":3,"panels_ready":0,"problems":[]}}}'
+    $loading = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"discovering","model_ready":false},"room_build":{"resident":{"status":"loading","phase":"spatial-tree","rooms":0,"registered_panels":3,"panels_ready":0,"problems":[]}}}'
     $sv = Get-StorageVersionKind (Health $loading)
     Assert-Equal 'room-loading' $sv.Kind 'resident=loading、还没有版本记录'
     Assert-Equal 'spatial-tree' $sv.RoomPhase '阶段带出来了'
     Assert-Match $sv.Text '正在初始化房间参照模型' '一句话里说了在初始化房间'
 
-    $boot = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_running","model_ready":false,"room_bootstrap":{"status":"initializing","stage":"source-snapshot"}}}'
+    $boot = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"model_running","model_ready":false,"room_bootstrap":{"status":"initializing","stage":"source-snapshot"}}}'
     $sv = Get-StorageVersionKind (Health $boot)
     Assert-Equal 'room-loading' $sv.Kind 'room_bootstrap=initializing'
     Assert-Equal 'source-snapshot' $sv.RoomPhase '阶段用 bootstrap.stage'
 
-    $pending = '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true,"startup_rooms_pending":true}}'
+    $pending = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true,"startup_rooms_pending":true}}'
     $sv = Get-StorageVersionKind (Health $pending)
     Assert-Equal 'room-loading' $sv.Kind 'startup_rooms_pending 也算还在初始化'
 
-    $blocked = '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"model_ready","model_ready":true},"room_build":{"resident":{"status":"blocked","phase":"mesh-warm","last_failure":{"reason":"面板没对齐","at":"2026-11-14T00:00:00Z"},"problems":["面板没对齐","另一条"]}}}'
+    $mismatchOverRoom = '{"storage_version":{"expected":2,"stored":1,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true},"room_build":{"resident":{"status":"blocked","phase":"mesh-warm","last_failure":{"reason":"面板没对齐","at":"2026-11-14T00:00:00Z"},"problems":["面板没对齐","另一条"]}}}'
+    $sv = Get-StorageVersionKind (Health $mismatchOverRoom)
+    Assert-Equal 'old' $sv.Kind '已有显式版本错配时，不被 room-blocked 掩盖'
+
+    $blocked = '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"model_ready","model_ready":true},"room_build":{"resident":{"status":"blocked","phase":"mesh-warm","last_failure":{"reason":"面板没对齐","at":"2026-11-14T00:00:00Z"},"problems":["面板没对齐","另一条"]}}}'
     $sv = Get-StorageVersionKind (Health $blocked)
-    Assert-Equal 'room-blocked' $sv.Kind '有版本记录也对不上时，房间被挡住优先'
+    Assert-Equal 'room-blocked' $sv.Kind '无版本号且房间被挡住时才报 room-blocked'
     Assert-Equal '面板没对齐' $sv.RoomReason '原因用 last_failure'
     Assert-Match $sv.Text '初始化未通过' '一句话里说了没通过'
 
@@ -194,18 +191,15 @@ Test '归类：房间还在初始化、房间初始化没通过；没报房间�
     Assert-Equal 'room-blocked' $sv.Kind '只有 room_bootstrap=blocked 也算没通过'
     Assert-Equal '引导失败' $sv.RoomReason '没有 last_failure 时用 failure_samples[0]'
 
-    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":null,"caught_up":false,"upgrade":{"state":"idle"}},"initialization":{"status":"discovering","model_ready":false}}')
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":null,"caught_up":false},"initialization":{"status":"discovering","model_ready":false}}')
     Assert-Equal 'starting' $sv.Kind '没有 room_build 的老应答仍是 starting'
     Assert-Equal 'unknown' $sv.RoomStatus '房间状态是 unknown'
 
-    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"idle"}},"room_build":{"resident":{"status":"loading","phase":"mesh-warm"}}}')
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false},"room_build":{"resident":{"status":"loading","phase":"mesh-warm"}}}')
     Assert-Equal 'old' $sv.Kind '已经有版本记录时，房间还在加载不改成 room-loading'
 
-    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":1,"caught_up":true,"upgrade":{"state":"idle"}},"room_build":{"resident":{"status":"blocked","last_failure":{"reason":"x","at":"t"}}}}')
+    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":1,"stored":1,"caught_up":true},"room_build":{"resident":{"status":"blocked","last_failure":{"reason":"x","at":"t"}}}}')
     Assert-Equal 'ok' $sv.Kind '版本已经对齐时，不改成 room-blocked'
-
-    $sv = Get-StorageVersionKind (Health '{"storage_version":{"expected":2,"stored":1,"caught_up":false,"upgrade":{"state":"running","requested":[1],"done":0}},"room_build":{"resident":{"status":"blocked","problems":["x"]}}}')
-    Assert-Equal 'upgrading' $sv.Kind '正在升级时，不改成 room-blocked'
 
     $bare = Get-RoomInitState (Health '{"status":"ok"}')
     Assert-Equal 'unknown' $bare.Status '最小健康检查'

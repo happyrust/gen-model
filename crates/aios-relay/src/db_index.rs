@@ -156,6 +156,7 @@ pub fn prescan_roots(
     cache_handle: &ProbeCacheHandle,
     roots: &[(String, PathBuf)],
     force: bool,
+    owned: &[u32],
 ) -> ScanReport {
     let mut report = ScanReport::default();
     let mut candidates: Vec<(String, PathBuf, String, DbProbe)> = Vec::new();
@@ -182,7 +183,15 @@ pub fn prescan_roots(
             walked.insert(path.clone());
             let cached = cache
                 .get(&path)
-                .filter(|(stored, _)| !force && *stored == fingerprint)
+                .filter(|(stored, probe)| {
+                    if force || *stored != fingerprint {
+                        return false;
+                    }
+                    // E3D 可先追加数据页，再切换会话头。两次观察的长度和修改时间可能完全相同。
+                    probe.as_ref().is_none_or(|db| {
+                        !owned.contains(&db.dbnum) || super::verify::latest_sesno_of(&path) == Some(db.latest_sesno)
+                    })
+                })
                 .map(|(_, probe)| probe.clone());
             let probe = match cached {
                 Some(probe) => probe,
@@ -329,14 +338,16 @@ pub async fn rebuild_file_index(
     cache: &ProbeCacheHandle,
     roots: &[(String, PathBuf)],
     force: bool,
+    owned: &[u32],
 ) -> anyhow::Result<ScanReport> {
     let sqlite = paths.sqlite.clone();
     let cache = cache.clone();
     let roots = roots.to_vec();
+    let owned = owned.to_vec();
     let report = tokio::task::spawn_blocking(move || -> anyhow::Result<ScanReport> {
         let store = RelayStore::new(&sqlite);
         store.ensure_schema_blocking()?;
-        let report = prescan_roots(&store, &cache, &roots, force);
+        let report = prescan_roots(&store, &cache, &roots, force, &owned);
         if report.scanned > 0 || !report.errors.is_empty() {
             log::info!(
                 "db_index 文件索引: scanned={} skipped={} db_files={} errors={} → {}{}",
@@ -417,10 +428,10 @@ mod tests {
         store.ensure_schema_blocking().unwrap();
         let cache = ProbeCacheHandle::default();
         let roots = vec![("SCB".to_string(), root)];
-        let first = prescan_roots(&store, &cache, &roots, false);
+        let first = prescan_roots(&store, &cache, &roots, false, &[]);
         assert_eq!(first.db_files, 0);
         assert!(first.errors.is_empty(), "{:?}", first.errors);
-        let second = prescan_roots(&store, &cache, &roots, false);
+        let second = prescan_roots(&store, &cache, &roots, false, &[]);
         assert_eq!((second.scanned, second.db_files), (0, 0));
         assert!(second.errors.is_empty(), "{:?}", second.errors);
     }

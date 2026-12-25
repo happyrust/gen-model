@@ -1,0 +1,63 @@
+{
+  "name": "ams8000-room-model-disabled-restart",
+  "registry": [],
+  "dbnum": 8000,
+  "db_file": "AvevaMarineSample/ams000/ams8000_0001",
+  "fixture_dir": "tests/fixtures/sessions/ams8000-equi-move-chain",
+  "start": 725,
+  "service_env": {
+    "AIOS_WATCH_RECONCILE_SECS": "2",
+    "AIOS_WATCH_MIN_SWEEP_GAP_SECS": "1",
+    "AIOS_WATCH_POLL_SECS": "1"
+  },
+  "init": {
+    "to": 725,
+    "records_present": [
+      "24384/24776",
+      "24384/23257"
+    ],
+    "stash_records": [
+      "24384/24776",
+      "24384/23257"
+    ]
+  },
+  "_doc": "关闭模型时数据独立追平，保持关闭重启不得卡住含房库，重开后自动补算。",
+  "steps": [
+    {
+      "to": 727,
+      "restart_model_stage": false,
+      "expect_model_sesno_stay": 725,
+      "task_state": "succeeded",
+      "unit_count": 0
+    },
+    {
+      "to": 727,
+      "hold_primary": true,
+      "restart_model_stage": false,
+      "expect_deferred_model": 725
+    },
+    {
+      "to": 727,
+      "restart_model_stage": true,
+      "hold_primary": true,
+      "expect_startup_model_base": 725,
+      "expect_in_sync": {
+        "8000": 727
+      },
+      "records_equal_to_step": 725,
+      "records_translation": {
+        "24384/24776": [
+          0,
+          0,
+          500
+        ],
+        "24384/23257": [
+          0,
+          0,
+          0
+        ]
+      },
+      "timeout_secs": 420
+    }
+  ]
+}

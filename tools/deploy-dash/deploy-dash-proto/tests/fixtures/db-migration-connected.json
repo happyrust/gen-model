@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "agent_version": "0.2.6",
+  "session": "example-session",
+  "source": "<源库> · sample / previous",
+  "target": "<目标库> · sample / current",
+  "writable": true,
+  "idle_seconds": 900
+}

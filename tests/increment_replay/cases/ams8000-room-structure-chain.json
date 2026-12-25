@@ -153,6 +153,7 @@
   {
    "to": 1945,
    "task_state": "succeeded",
+   "rooms_equal_fresh_init": true,
    "unit_count": 0,
    "plan_totals": {
     "candidates": 2,
