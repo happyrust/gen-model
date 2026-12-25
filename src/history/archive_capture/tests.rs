@@ -182,6 +182,15 @@ fn deletion_replays_previous_and_absence_not_live_geometry() {
     let m = get("node/history-manifest", "refno=24384_24776&sesno=727").unwrap();
     assert_eq!(m["exists"], false);
     assert_eq!(m["total"], 0);
+    let own = "refno=24384/24776&sesno=727&revision=v1&scope=self";
+    let t = get("node/history-tree", own).unwrap();
+    assert_eq!(t["total"], 0);
+    assert_eq!(t["total_changes"], 1);
+    assert_eq!(t["changes"][0]["kind"], "deleted");
+    assert_eq!(t["previous"], 726);
+    let m = get("node/history-manifest", own).unwrap();
+    assert_eq!(m["exists"], false);
+    assert_eq!(m["total"], 0);
     let attr = get("element/attributes-at", "refno=24384/24776&sesno=727").unwrap();
     assert_eq!(attr["exists"], false);
     let previous = get("element/attribute-diff", "refno=24384/24776&a=726&b=727").unwrap();
@@ -245,6 +254,9 @@ fn foreign_member_uses_its_own_pinned_save() {
     assert_eq!(m["sources"]["7998"]["sesno"], 25);
     assert_eq!(m["sources"]["7998"]["revision"], "v1");
     assert_eq!(m["units"][1]["source_dbnum"], 7998);
+    let own = "refno=24384/22399&sesno=727&revision=v1&scope=self";
+    assert_eq!(foreign("node/history-manifest", own).unwrap()["total"], 0);
+    assert_eq!(foreign("node/history-tree", own).unwrap()["total"], 1);
     let g = foreign(
         "model/history/geometry",
         "unit_refno=24382/17&dbnum=7998&sesno=25&manifest_revision=v1",
@@ -286,4 +298,129 @@ fn reject_missing_nodes_and_attributes_in_an_archived_save() {
             .code,
         "HISTORY_INCOMPLETE"
     );
+}
+
+#[test]
+fn self_scope_keeps_only_the_selected_record_and_its_unit() {
+    let read = |route, query_text: &str| {
+        query(
+            8000,
+            "v1",
+            &[724, 726, 727],
+            route,
+            &params(query_text),
+            |at| {
+                let mut v = fixture(at);
+                v["nodes"][0]["has_children"] = json!(true);
+                v["nodes"][1]["members"] = json!(["24384_24800"]);
+                v["nodes"].as_array_mut().unwrap().push(json!({
+                    "refno":"24384_24800","parent":"24384_24776","noun":"BOX",
+                    "unit":"24384_24776","members":[],"has_children":false
+                }));
+                Ok(v)
+            },
+        )
+    };
+    let manifest = "node/history-manifest";
+    let tree = "node/history-tree";
+    let parent = "refno=24384/22399&sesno=727&revision=v1";
+    let own = format!("{parent}&scope=self");
+    let list = read(manifest, &own).unwrap();
+    assert_eq!(list["scope"], "self");
+    assert_eq!(list["exists"], true);
+    assert_eq!(list["total"], 0);
+    assert_eq!(list["units"], json!([]));
+    let page = read(tree, &own).unwrap();
+    assert_eq!(page["scope"], "self");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["total_changes"], 0);
+    assert_eq!(page["nodes"][0]["has_children"], false);
+    assert_eq!(page["nodes"][0]["refno"], "24384_22399");
+    assert_eq!(page["previous"], 726);
+    assert_eq!(
+        read(tree, &format!("{own}&parent_refno=24384/22399")).unwrap()["total"],
+        0
+    );
+    for id in ["24384_24776", "24384_24800"] {
+        let arg = format!("refno={id}&sesno=727&revision=v1&scope=self");
+        let m = read(manifest, &arg).unwrap();
+        assert_eq!(m["total"], 1);
+        assert_eq!(m["units"][0]["unit_refno"], "24384_24776");
+        let t = read(tree, &arg).unwrap();
+        assert_eq!(t["total"], 1);
+        assert_eq!(t["nodes"][0]["unit"], "24384_24776");
+        assert_eq!(t["nodes"][0]["refno"], id);
+        assert_eq!(t["nodes"][0]["has_children"], false);
+        assert!(t["nodes"][0]["parent"].is_null());
+    }
+    for route in [manifest, tree] {
+        let all = read(route, parent).unwrap();
+        assert_eq!(all["scope"], "subtree");
+        assert_eq!(
+            all,
+            read(route, &format!("{parent}&scope=subtree")).unwrap()
+        );
+        assert_eq!(
+            read(route, &format!("{parent}&scope=bad"))
+                .unwrap_err()
+                .code,
+            "INVALID_FIELD"
+        );
+        assert_eq!(
+            read(route, &format!("{own}&offset=2")).unwrap_err().code,
+            "INVALID_PAGE"
+        );
+    }
+    assert_eq!(read(tree, parent).unwrap()["total"], 3);
+    assert_eq!(read(manifest, parent).unwrap()["total"], 1);
+}
+
+#[test]
+fn self_scope_does_not_require_descendant_records_for_a_container() {
+    for route in ["node/history-tree", "node/history-manifest"] {
+        let row = query(
+            8000,
+            "v1",
+            &[724, 726, 727],
+            route,
+            &params("refno=24384/22399&sesno=727&revision=v1&scope=self"),
+            |at| {
+                let mut f = fixture(at);
+                f["nodes"][0]["members"] = json!(["24384_777"]);
+                Ok(f)
+            },
+        )
+        .unwrap();
+        assert_eq!(row["scope"], "self");
+    }
+}
+
+#[test]
+fn self_scope_reads_unit_membership_at_the_requested_save() {
+    let read = |at: u32, base: u32| {
+        let p = format!("refno=24384/24800&sesno={at}&base_sesno={base}&revision=v1&scope=self");
+        query(8000, "v1", &[724, 726, 727], "node/history-manifest", &params(&p), |n| {
+            let mut v = fixture(n);
+            v["nodes"].as_array_mut().unwrap().push(json!({
+                "refno":"24384_24777","parent":"24384_22399","noun":"EQUI","unit":"24384_24777","members":[]
+            }));
+            v["units"].as_array_mut().unwrap().push(json!({
+                "unit_refno":"24384_24777","noun":"EQUI","owner":"24384_22399","geometry":{"geometryKey":"moved"}
+            }));
+            if n != 724 {
+                let unit = if n == 727 { "24384_24777" } else { "24384_24776" };
+                v["nodes"].as_array_mut().unwrap().push(json!({
+                    "refno":"24384_24800","parent":unit,"noun":"BOX","unit":unit,"members":[]
+                }));
+            }
+            Ok(v)
+        }).unwrap()
+    };
+    assert_eq!(read(724, 727)["total"], 0);
+    let before = read(726, 727);
+    let after = read(727, 726);
+    assert_eq!(before["units"][0]["unit_refno"], "24384_24776");
+    assert_eq!(after["units"][0]["unit_refno"], "24384_24777");
+    assert_eq!(before["units"][0]["reuse_base"], false);
+    assert_eq!(after["units"][0]["reuse_base"], false);
 }

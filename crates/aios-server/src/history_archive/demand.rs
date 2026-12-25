@@ -3,6 +3,8 @@
 use super::{
     Archive, ServiceIdentity, blocking,
     engine::literal,
+    identity::cache_key,
+    integrity::{Assets, mesh_keys},
     routes::{stale, unavailable},
     store::{self, Generation, Store},
 };
@@ -28,8 +30,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    path::Path,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicU64, Ordering},
@@ -104,9 +105,10 @@ pub(super) struct Cache {
     locks: Mutex<HashMap<String, Weak<Gate>>>,
     hits: AtomicU64,
     writes: AtomicU64,
+    pub(super) repairs: AtomicU64,
 }
 impl Cache {
-    fn gate(&self, key: &str) -> Arc<Gate> {
+    pub(super) fn gate(&self, key: &str) -> Arc<Gate> {
         let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = locks.get(key).and_then(Weak::upgrade) {
             return g;
@@ -128,7 +130,7 @@ fn retained(name: &header::HeaderName) -> bool {
 struct Entry {
     body: String,
     headers: Params,
-    meshes: Params,
+    meshes: Assets,
 }
 impl Entry {
     fn response(self, conditional: Option<&str>, status: &'static str) -> Result<Response> {
@@ -156,51 +158,6 @@ impl Entry {
             Ok((headers, Body::from(self.body)).into_response())
         }
     }
-    fn intact(&self, root: &Path) -> bool {
-        self.meshes.iter().all(|(key, digest)| {
-            if !store::valid_mesh(key) {
-                return false;
-            }
-            let path = root.join("meshes").join(format!("{key}.mesh"));
-            path.symlink_metadata().is_ok_and(|x| x.is_file())
-                && std::fs::read(path).is_ok_and(|v| store::hash(&v) == *digest)
-        })
-    }
-}
-fn cache_key(route: &str, p: &Params, revision: &str, types: &[String]) -> Result<String> {
-    let mut scope = p.clone();
-    for k in [
-        "project",
-        "mdb",
-        "namespace",
-        "history_source",
-        "generation",
-        "archive_revision",
-        "archive_dbnum",
-    ] {
-        scope.remove(k);
-    }
-    for k in ["refno", "unit_refno", "parent_refno"] {
-        if let Some(s) = scope.get_mut(k) {
-            *s = s.replace('/', "_");
-        }
-    }
-    Ok(store::hash(&serde_json::to_vec(&(
-        "v1", route, scope, revision, types,
-    ))?))
-}
-fn mesh_list(body: &str) -> Result<Value> {
-    let v: Value = serde_json::from_str(body)?;
-    let mut keys = BTreeSet::new();
-    for kind in ["instances", "tubes"] {
-        for row in v[kind].as_array().context("缺少几何明细")? {
-            if kind == "tubes" && row["invalid"] == true {
-                continue;
-            }
-            keys.insert(row["mesh_id"].as_str().context("缺少网格标识")?);
-        }
-    }
-    Ok(json!({"meshes":keys}))
 }
 impl Store {
     fn cached(&mut self, key: &str) -> Result<Option<Entry>> {
@@ -228,7 +185,10 @@ impl Store {
             headers: serde_json::from_str(&row.headers)?,
             meshes: serde_json::from_str(&row.meshes)?,
         };
-        Ok(entry.intact(&self.root).then_some(entry))
+        for (key, digest) in &entry.meshes.hashes {
+            self.registry.check(key, digest)?;
+        }
+        Ok(Some(entry))
     }
     fn remember(
         &mut self,
@@ -243,8 +203,11 @@ impl Store {
         let meshes = serde_json::to_string(&entry.meshes)?;
         let checksum = digest(&entry.body, &headers, &meshes);
         let id = p
-            .get("refno")
-            .or_else(|| p.get("unit_refno"))
+            .get(if path == GEOMETRY {
+                "unit_refno"
+            } else {
+                "refno"
+            })
             .context("缺少参考号")?
             .replace('/', "_");
         let num = |k: &str| {
@@ -266,16 +229,20 @@ impl Store {
             literal(&meshes),
             literal(&checksum)
         );
+        for (key, value) in &entry.meshes.hashes {
+            self.registry.check(key, value)?;
+        }
         self.db.transaction(|db| {
             db.exec(&format!(
                 "DELETE FROM hist.on_demand_history WHERE cache_key={key}"
             ))?;
             db.exec(&insert)
-        })
+        })?;
+        self.registry.register(&entry.meshes)
     }
 }
 fn digest(body: &str, headers: &str, meshes: &str) -> String {
-    store::hash(format!("{body}\0{headers}\0{meshes}").as_bytes())
+    store::hash(format!("{body}\n{headers}\n{meshes}").as_bytes())
 }
 impl Archive {
     pub(super) async fn demand_status(self: &Arc<Self>) -> Result<Value> {
@@ -286,7 +253,7 @@ impl Archive {
             db.db.rows(sql)?.iter().map(|s| Ok(serde_json::from_str::<Value>(s)?)).collect::<Result<Vec<_>>>()
         }).await?;
         Ok(
-            json!({"hits":self.demand.hits.load(Ordering::Relaxed),"generated":self.demand.writes.load(Ordering::Relaxed),"routes":routes}),
+            json!({"hits":self.demand.hits.load(Ordering::Relaxed),"generated":self.demand.writes.load(Ordering::Relaxed),"mesh_repairs":self.demand.repairs.load(Ordering::Relaxed),"routes":routes}),
         )
     }
     pub(super) async fn demand_query(
@@ -364,6 +331,10 @@ impl Archive {
         let k = key.clone();
         match self.with_store(move |db| db.cached(&k)).await {
             Ok(Some(entry)) => {
+                let repaired = self
+                    .verify_meshes(entry.meshes.hashes.keys().cloned().collect::<Vec<_>>())
+                    .await
+                    .map_err(unavailable)?;
                 if blocking(move || demand_source(dbnum))
                     .await
                     .map_err(unavailable)?
@@ -372,17 +343,19 @@ impl Archive {
                 {
                     return Err(stale());
                 }
-                self.demand.hits.fetch_add(1, Ordering::Relaxed);
+                if !repaired {
+                    self.demand.hits.fetch_add(1, Ordering::Relaxed);
+                }
                 return entry
                     .response(
                         req.headers()
                             .get(header::IF_NONE_MATCH)
                             .and_then(|s| s.to_str().ok()),
-                        "hit",
+                        if repaired { "miss" } else { "hit" },
                     )
                     .map_err(unavailable);
             }
-            Err(e) if preview.is_some() => return Err(unavailable(e)),
+            Err(e) if preview.is_some() || path == GEOMETRY => return Err(unavailable(e)),
             Err(e) => {
                 log::warn!("按需历史读取失败：{e:#}");
                 return Ok(next.run(req).await);
@@ -391,7 +364,7 @@ impl Archive {
         }
         let root = self.root.clone();
         if let Err(e) = blocking(move || store::check_capacity(&root)).await {
-            if preview.is_none() {
+            if preview.is_none() && path != GEOMETRY {
                 return Ok(next.run(req).await);
             }
             log::warn!("按需缓存空间检查未通过：{e:#}");
@@ -426,14 +399,33 @@ impl Archive {
         if rev != now.0 {
             return Err(stale());
         }
+        let is_geometry = path == GEOMETRY;
+        let geometry = if is_geometry {
+            let value: Value =
+                serde_json::from_str(&entry.body).map_err(|e| unavailable(e.into()))?;
+            let keys = mesh_keys(&value).map_err(unavailable)?;
+            // A different unit or save may reference a mesh already owned by
+            // another cache entry. Repair only against the original evidence.
+            for key in &keys {
+                self.mesh(key).await.map_err(unavailable)?;
+            }
+            Some((value, json!({"meshes":keys})))
+        } else {
+            None
+        };
         let result = self
             .with_store(move |db| {
                 // A disconnected client must not release the gate before commit.
                 let _lease = lease;
                 let save = (|| {
-                    if path == GEOMETRY {
-                        entry.meshes =
-                            store::stage_meshes(&db.root, &mesh_dir, &mesh_list(&entry.body)?)?;
+                    if let Some((value, deps)) = geometry {
+                        let staged = store::stage_registered_meshes(
+                            &db.root,
+                            &mesh_dir,
+                            &deps,
+                            Some(&db.registry),
+                        )?;
+                        entry.meshes = Assets::new(staged, dbnum, &rev, &value)?;
                     }
                     db.remember(&key, dbnum, &rev, &path, &p, &entry)
                 })();
@@ -446,7 +438,7 @@ impl Archive {
                 self.demand.writes.fetch_add(1, Ordering::Relaxed);
                 "miss"
             }
-            Err(e) if preview.is_none() => {
+            Err(e) if preview.is_none() && !is_geometry => {
                 log::warn!("按需历史缓存写入失败：{e:#}");
                 "bypass"
             }
@@ -473,7 +465,7 @@ mod tests {
                 ("x-session-time".into(), "date".into()),
                 ("set-cookie".into(), "do not persist".into()),
             ]),
-            meshes: Params::new(),
+            meshes: Assets::default(),
         };
         let r = entry.response(Some("W/\"other\", W/\"g:value\""), "hit")?;
         assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
@@ -481,38 +473,6 @@ mod tests {
         assert_eq!(r.headers()["x-session-time"], "date");
         assert_eq!(r.headers()["etag"], "\"g:value\"");
         assert!(!r.headers().contains_key("set-cookie"));
-        Ok(())
-    }
-
-    #[test]
-    fn keys_separate_revisions_versions_scopes_and_pages() -> Result<()> {
-        let p = Params::from([
-            ("refno".into(), "24384/46".into()),
-            ("sesno".into(), "711".into()),
-        ]);
-        let path = "node/history-manifest";
-        let key = cache_key(path, &p, "r", &[])?;
-        assert_ne!(key, cache_key(path, &p, "r", &["BRAN".into()])?);
-        let mut other = p.clone();
-        other.insert("refno".into(), "24384_46".into());
-        assert_eq!(key, cache_key(path, &other, "r", &[])?);
-        for (name, value) in [
-            ("dbnum", "1"),
-            ("sesno", "709"),
-            ("base_sesno", "709"),
-            ("offset", "1"),
-            ("limit", "2"),
-            ("scope", "self"),
-            ("a", "709"),
-            ("b", "711"),
-            ("include_attributes", "true"),
-        ] {
-            let mut other = p.clone();
-            other.insert(name.into(), value.into());
-            assert_ne!(key, cache_key(path, &other, "r", &[])?);
-        }
-        assert_ne!(key, cache_key(path, &p, "new", &[])?);
-        assert_ne!(key, cache_key("node/history-tree", &p, "r", &[])?);
         Ok(())
     }
 
@@ -527,11 +487,11 @@ mod tests {
 
     #[test]
     fn invalid_pipe_tubes_are_not_mesh_dependencies() -> Result<()> {
-        let list = mesh_list(
-            r#"{"instances":[{"mesh_id":"A"},{"mesh_id":"A"}],"tubes":[{"invalid":true},{"mesh_id":"B"}]}"#,
+        let list = mesh_keys(
+            &json!({"instances":[{"mesh_id":"A"},{"mesh_id":"A"}],"tubes":[{"invalid":true},{"mesh_id":"B"}]}),
         )?;
-        assert_eq!(list, json!({"meshes":["A","B"]}));
-        assert!(mesh_list(r#"{"instances":[{}],"tubes":[]}"#).is_err());
+        assert_eq!(json!(list), json!(["A", "B"]));
+        assert!(mesh_keys(&json!({"instances":[{}],"tubes":[]})).is_err());
         Ok(())
     }
 
@@ -548,7 +508,7 @@ mod tests {
         let entry = Entry {
             body: r#"{"name":"O'Brien","value":"管道"}"#.into(),
             headers: Params::new(),
-            meshes: Params::from([("A".into(), store::hash(b"mesh"))]),
+            meshes: Assets::default(),
         };
         {
             let mut db = Store::open(tmp.path(), &rt, Some(&identity))?;
@@ -563,11 +523,48 @@ mod tests {
         assert!(db.generations()?.is_empty());
         assert!(db.subscriptions()?.is_empty());
         assert!(db.db.rows("SELECT sesno FROM hist.sessions")?.is_empty());
-        std::fs::write(db.root.join("meshes/A.mesh"), b"bad")?;
-        assert!(db.cached("key")?.is_none());
-        std::fs::write(db.root.join("meshes/A.mesh"), b"mesh")?;
+
         db.db
             .exec("UPDATE hist.on_demand_history SET payload='broken'")?;
+        assert!(db.cached("key")?.is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    fn verified_registration_reloads_but_raw_assets_and_broken_payloads_do_not() -> Result<()> {
+        let id = ServiceIdentity::new("AMS", "ALL", "1516");
+        let rt = store::runtime()?;
+        let tmp = tempfile::tempdir()?;
+        let body = json!({"unit_refno":"24384_2506","sesno":711,"dbnum":8000,"instances":[{"mesh_id":"A"}],"tubes":[]});
+        let hashes = Params::from([("A".into(), store::hash(b"trusted"))]);
+        let entry = Entry {
+            body: body.to_string(),
+            meshes: Assets::new(hashes, 8000, "revision", &body)?,
+            headers: Params::new(),
+        };
+        let params = Params::from([
+            ("unit_refno".into(), "24384_2506".into()),
+            ("sesno".into(), "711".into()),
+        ]);
+        {
+            let mut db = Store::open(tmp.path(), &rt, Some(&id))?;
+            db.remember("key", 8000, "revision", GEOMETRY, &params, &entry)?;
+            assert!(db.registry.registered("A"));
+        }
+        {
+            let mut db = Store::open(tmp.path(), &rt, Some(&id))?;
+            assert!(db.registry.registered("A"));
+            assert!(db.cached("key")?.is_some());
+            db.db
+                .exec("UPDATE hist.on_demand_history SET payload='tampered'")?;
+        }
+        let mut db = Store::open(tmp.path(), &rt, Some(&id))?;
+        assert!(!db.registry.registered("A"));
         assert!(db.cached("key")?.is_none());
         Ok(())
     }

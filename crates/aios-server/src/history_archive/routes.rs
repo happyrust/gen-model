@@ -1,5 +1,6 @@
 use super::{
-    Archive, blocking,
+    Archive, HistoricalMeshes, blocking,
+    integrity::mesh_keys,
     scheduler::Start,
     store::{Generation, Store, valid_mesh},
 };
@@ -206,6 +207,8 @@ async fn route_query(a: Service, path: String, p: Params) -> Result<Response, Ap
     if sessions.last() != Some(&g.last_sesno) || sessions.len() != g.sessions {
         return Err(stale());
     }
+    let geometry = path == "model/history/geometry";
+    let archive = a.clone();
     let result = blocking(move || {
         let light = matches!(
             path.as_str(),
@@ -248,6 +251,12 @@ async fn route_query(a: Service, path: String, p: Params) -> Result<Response, Ap
         }
         _ => handlers::unit_versions_error(e),
     })?;
+    if geometry {
+        archive
+            .verify_meshes(mesh_keys(&result).map_err(unavailable)?)
+            .await
+            .map_err(unavailable)?;
+    }
     let tag = result
         .get("geometryKey")
         .and_then(Value::as_str)
@@ -330,15 +339,11 @@ async fn archive_dispatch(
         && let Some(k) = name.strip_suffix(".mesh")
         && valid_mesh(k)
     {
-        let file = a.root.join("meshes").join(name);
-        if tokio::fs::symlink_metadata(&file)
-            .await
-            .is_ok_and(|m| m.is_file())
-        {
-            let bytes = tokio::fs::read(file)
-                .await
-                .map_err(|_| ApiError::not_found("归档网格缺失"))?;
+        if let Some((bytes, _)) = a.mesh(k).await.map_err(unavailable)? {
             return Ok(handlers::web_response("application/octet-stream", bytes));
+        }
+        if a.host.is_none() {
+            return Err(ApiError::not_found("未登记的历史网格"));
         }
     }
     Ok(next.run(req).await)
@@ -384,6 +389,7 @@ pub(crate) fn install(app: Router<AppState>, state: &AppState) -> Router<AppStat
                 a.start_worker();
                 return app
                     .merge(management().with_state(a.clone()))
+                    .layer(axum::Extension(HistoricalMeshes::new(a.clone())))
                     .layer(middleware::from_fn_with_state(a, archive_dispatch));
             }
             Err(e) => log::error!("历史归档未启动，在线服务继续运行：{e:#}"),
@@ -422,9 +428,13 @@ async fn meshes(
     State(a): State<Service>,
     Json(body): Json<crate::mesh_batch::MeshBatchReq>,
 ) -> Result<Response, ApiError> {
+    if body.lod.unwrap_or(0) != 0 {
+        return Err(ApiError::bad_request("历史归档仅提供原网格"));
+    }
     let keys = crate::mesh_batch::checked_keys(body)?;
-    let s = crate::mesh_batch::batch_stream(
-        a.root.join("meshes"),
+    let s = crate::mesh_batch::batch_with_history(
+        None,
+        Some(HistoricalMeshes::new(a)),
         keys,
         crate::mesh_batch::MAX_MESH_BATCH_BYTES,
     );
@@ -514,4 +524,67 @@ async fn listen(archive: Service, port: u16) -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    use crate::{ServiceIdentity, history_archive::store};
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request as HttpRequest,
+    };
+    use std::fs;
+    use tower::ServiceExt;
+    #[tokio::test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    async fn incomplete_archive_never_returns_damaged_single_or_batched_bytes() -> anyhow::Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("offline");
+        let id = ServiceIdentity::new("AMS", "ALL", "1516");
+        let path = root.join("meshes/A.mesh");
+        {
+            let mut db = Store::open(&root, &store::runtime()?, Some(&id))?;
+            let expected = store::hash(b"trusted");
+            db.db.exec(&format!("INSERT INTO hist.mesh_assets VALUES ('old',711,'A','{expected}'),('old',711,'B','{expected}')"))?;
+            fs::write(&path, b"damaged")?;
+            fs::write(root.join("meshes/B.mesh"), b"trusted")?;
+            fs::write(root.join("meshes/unregistered.mesh"), b"loose")?;
+        }
+        let a = Archive::open(&root, None)?;
+        let app = standalone_router(a.clone());
+        for (key, expected) in [("A", 503), ("B", 200), ("unregistered", 404)] {
+            for prefix in ["/assets/meshes/", "/api/v1/meshes/"] {
+                let resp = app
+                    .clone()
+                    .oneshot(HttpRequest::get(format!("{prefix}{key}.mesh")).body(Body::empty())?)
+                    .await?;
+                assert_eq!(resp.status().as_u16(), expected);
+                let bytes = to_bytes(resp.into_body(), 4096).await?;
+                assert_ne!(bytes.as_ref(), b"damaged");
+                if expected == 200 {
+                    assert_eq!(bytes.as_ref(), b"trusted");
+                }
+            }
+        }
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/v1/meshes/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"keys":["A","B","unregistered"]}"#))?,
+            )
+            .await?;
+        assert_eq!(r.status(), 200);
+        let bytes = to_bytes(r.into_body(), 4096).await?;
+        assert_eq!(bytes[8], 2);
+        assert_eq!(bytes[24], 0);
+        assert_eq!(&bytes[40..47], b"trusted");
+        assert_eq!(bytes[48], 1);
+        assert!(!bytes.windows(7).any(|w| w == b"damaged"));
+        assert!(a.verify_meshes(["A".to_string()]).await.is_err());
+        assert_eq!(fs::read(path)?, b"damaged");
+        Ok(())
+    }
 }

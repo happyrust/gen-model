@@ -87,6 +87,7 @@ pub(super) struct Store {
     pub db: Engine,
     pub identity: crate::ServiceIdentity,
     pub read_only: bool,
+    pub registry: super::integrity::Registry,
     _writer: Option<File>,
 }
 
@@ -134,14 +135,48 @@ impl Temp {
     }
 }
 
+pub(super) fn replace_verified(
+    path: &Path,
+    bytes: &[u8],
+    digest: &str,
+    validate: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        !bytes.is_empty() && hash(bytes) == digest,
+        "网格修复摘要不匹配"
+    );
+    let dir = path.parent().context("缺少网格目录")?;
+    ensure!(dir.symlink_metadata()?.is_dir(), "网格目录无效");
+    let temp = Temp::put(dir, bytes)?;
+    ensure!(hash(&fs::read(&temp.0)?) == digest, "临时网格摘要不匹配");
+    if let Ok(meta) = path.symlink_metadata() {
+        ensure!(meta.is_file(), "无效历史网格路径");
+    }
+    validate()?;
+    fs::rename(&temp.0, path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 // The archive owns mesh bytes, not links to the live mesh GC tree.
 pub(super) fn stage_meshes(
     root: &Path,
     dir: &Path,
     frame: &Value,
 ) -> Result<BTreeMap<String, String>> {
+    stage_registered_meshes(root, dir, frame, None)
+}
+
+pub(super) fn stage_registered_meshes(
+    root: &Path,
+    dir: &Path,
+    frame: &Value,
+    registry: Option<&super::integrity::Registry>,
+) -> Result<BTreeMap<String, String>> {
     let mut hashes = BTreeMap::new();
     let meshes = root.join("meshes");
+    ensure!(meshes.symlink_metadata()?.is_dir(), "网格目录无效");
     for entry in frame["meshes"].as_array().context("缺失网格清单")? {
         let key = entry.as_str().context("网格标识格式")?;
         ensure!(valid_mesh(key), "网格标识非法");
@@ -149,10 +184,19 @@ pub(super) fn stage_meshes(
             continue;
         }
         let filename = format!("{key}.mesh");
-        let data = fs::read(dir.join(&filename)).with_context(|| format!("缺少历史网格 {key}"))?;
+        let source = dir.join(&filename);
+        ensure!(source.symlink_metadata()?.is_file(), "历史网格来源无效");
+        let data = fs::read(&source).with_context(|| format!("缺少历史网格 {key}"))?;
         ensure!(!data.is_empty(), "空历史网格 {key}");
         let digest = hash(&data);
         let target = meshes.join(&filename);
+        if let Some(index) = registry {
+            index.check(key, &digest)?;
+            ensure!(
+                !index.is_immutable(key) || target.exists(),
+                "完整归档网格缺失 {key}"
+            );
+        }
         if target.exists() {
             ensure!(
                 target.symlink_metadata()?.is_file() && hash(&fs::read(&target)?) == digest,
@@ -160,7 +204,18 @@ pub(super) fn stage_meshes(
             );
         } else {
             let temp = Temp::put(&meshes, &data)?;
-            fs::rename(&temp.0, &target)?;
+            // Never replace a concurrent publication, even if a generation
+            // and a live read stage the same mesh at the same time.
+            match fs::hard_link(&temp.0, &target) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    ensure!(
+                        target.symlink_metadata()?.is_file() && hash(&fs::read(&target)?) == digest,
+                        "网格内容冲突 {key}"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
         }
         hashes.insert(key.to_owned(), digest);
     }
@@ -221,7 +276,9 @@ impl Store {
             row["ns"].as_str().context("命名空间缺失")?,
         );
         ensure!(identity.is_none_or(|i| i == &id), "归档工程身份不匹配");
+        let registry = super::integrity::Registry::load(&mut db, read_only)?;
         Ok(Self {
+            registry,
             root,
             db,
             identity: id,
@@ -359,6 +416,9 @@ impl Store {
         let frozen = literal(source_revision);
         let deps = literal(&frame["sources"].to_string());
         let logical_bytes = staged.bytes();
+        for (key, value) in meshes {
+            self.registry.check(key, value)?;
+        }
         self.db.transaction(|db|{
             if n==0 {db.exec(&format!("UPDATE hist.source_generations SET current=false WHERE dbnum={dbnum} AND current"))?;}
             else{db.exec(&format!("DELETE FROM hist.source_generations WHERE generation={id}"))?;}
@@ -368,7 +428,8 @@ impl Store {
             db.exec(&format!("INSERT INTO hist.source_dependencies VALUES ({id},{sesno},{deps})"))?;
             db.exec(&format!("INSERT INTO hist.archive_batches VALUES ({id},{sesno},{revision},current_timestamp,{logical_bytes})"))?;
             Ok(())
-        })
+        })?;
+        self.registry.archive(meshes)
     }
 
     pub fn load(&mut self, generation: &str, sesno: u32) -> Result<Value> {

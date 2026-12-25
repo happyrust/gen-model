@@ -324,15 +324,19 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
             }
             _ => return Err(invalid("sesno")),
         };
+        let subtree = route == "node/history-level" || scope(p)?;
         let current = self.at(at)?;
-        let frame = Frame::new(&current)?;
+        let frame = Frame::from_scope(&current, k, subtree)?;
         if route == "node/history-manifest" {
             let base = number(p, "base_sesno")?;
             if (base.is_some() || index(p, "offset", 0)? > 0) && !p.contains_key("revision") {
                 return Err(bad_page());
             }
             let prior = base.map(|s| self.at(s)).transpose()?;
-            let base_frame = prior.as_deref().map(Frame::new).transpose()?;
+            let base_frame = prior
+                .as_deref()
+                .map(|data| Frame::from_scope(data, k, subtree))
+                .transpose()?;
             return manifest(
                 &frame,
                 base_frame.as_ref(),
@@ -342,6 +346,7 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
                 k,
                 self.revision,
                 p,
+                subtree,
             );
         }
         if route == "node/history-tree" && !p.contains_key("revision") {
@@ -355,6 +360,7 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
             self.revision,
             p,
             route == "node/history-level",
+            subtree,
         )
     }
 }
@@ -375,6 +381,43 @@ struct Frame<'a> {
 }
 
 impl<'a> Frame<'a> {
+    // An archived snapshot is already materialized. For self reads, avoid
+    // rebuilding its hierarchy and indexing unrelated units or member lists.
+    fn from_scope(data: &'a Value, root: &str, subtree: bool) -> Result<Self> {
+        if subtree {
+            return Self::new(data);
+        }
+        let mut frame = Self {
+            data,
+            nodes: HashMap::new(),
+            children: HashMap::new(),
+            units: HashMap::new(),
+        };
+        let nodes = rows(data, "nodes")?;
+        for row in nodes.iter().filter(|n| n["refno"] == root) {
+            if frame.nodes.insert(string(row, "refno")?, row).is_some() {
+                return Err(missing("归档节点重复"));
+            }
+        }
+        if let Some(unit) = frame.nodes.get(root).and_then(|n| n["unit"].as_str()) {
+            if unit != root {
+                for row in nodes.iter().filter(|n| n["refno"] == unit) {
+                    if frame.nodes.insert(unit, row).is_some() {
+                        return Err(missing("归档所属单元节点重复"));
+                    }
+                }
+            }
+            for row in rows(data, "units")?
+                .iter()
+                .filter(|u| u["unit_refno"] == unit)
+            {
+                if frame.units.insert(unit, row).is_some() {
+                    return Err(missing("交付单元重复"));
+                }
+            }
+        }
+        Ok(frame)
+    }
     fn new(data: &'a Value) -> Result<Self> {
         let mut nodes = HashMap::new();
         let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -447,6 +490,25 @@ impl<'a> Frame<'a> {
         }
         v
     }
+    fn manifest_units_in_scope(&self, k: &str, subtree: bool) -> Result<Vec<&'a str>> {
+        if subtree {
+            return self.manifest_units(k);
+        }
+        let Some(node) = self.nodes.get(k) else {
+            return Ok(Vec::new());
+        };
+        let unit = match node.get("unit") {
+            Some(Value::Null) => return Ok(Vec::new()),
+            Some(Value::String(unit)) => unit.as_str(),
+            _ => return Err(missing("所属单元标识无效")),
+        };
+        if !self.nodes.get(unit).is_some_and(|n| n["unit"] == unit)
+            || !self.units.contains_key(unit)
+        {
+            return Err(missing(format!("缺少归档所属单元 {unit}")));
+        }
+        Ok(vec![unit])
+    }
     fn manifest_units(&self, k: &str) -> Result<Vec<&'a str>> {
         let root = self
             .nodes
@@ -473,11 +535,12 @@ fn manifest(
     k: &str,
     revision: &str,
     p: &Params,
+    subtree: bool,
 ) -> Result<Value> {
-    let ids = f.manifest_units(k)?;
+    let ids = f.manifest_units_in_scope(k, subtree)?;
     let (begin, end, next) = page(p, ids.len(), 1000, 5000)?;
     let old = prior
-        .map(|x| x.manifest_units(k))
+        .map(|x| x.manifest_units_in_scope(k, subtree))
         .transpose()?
         .unwrap_or_default()
         .into_iter()
@@ -504,7 +567,7 @@ fn manifest(
         items.push(out);
     }
     Ok(
-        json!({"dbnum":db,"refno":k,"sesno":at,"base_sesno":base,"revision":revision,"exists":f.nodes.contains_key(k),"complete":true,
+        json!({"dbnum":db,"refno":k,"sesno":at,"scope":if subtree {"subtree"} else {"self"},"base_sesno":base,"revision":revision,"exists":f.nodes.contains_key(k),"complete":true,
         "sources":pins(&f.data["sources"],revision),"units":items,"total":ids.len(),"next_offset":next,
         "session_time":f.data["session_time"],"user":f.data["user"],"comment":f.data["comment"],
         "confirm_threshold":confirm_threshold_units(),"reuse_stats":{"reasons":{"reused":reused},"elapsed_ms":0,"candidates":{}}}),
@@ -540,14 +603,25 @@ fn tree(
     revision: &str,
     p: &Params,
     level: bool,
+    subtree: bool,
 ) -> Result<Value> {
     let parent = p.get("parent_refno").map(|x| id(x).map(key)).transpose()?;
-    let list = f.walk(k, false)?;
+    let list = if subtree {
+        f.walk(k, false)?
+    } else if f.nodes.contains_key(k) {
+        vec![k]
+    } else {
+        Vec::new()
+    };
     let scoped = if let Some(parent) = parent.as_ref() {
         if !list.contains(&parent.as_str()) {
             return Err(bad_page());
         }
-        f.children.get(parent.as_str()).cloned().unwrap_or_default()
+        if subtree {
+            f.children.get(parent.as_str()).cloned().unwrap_or_default()
+        } else {
+            Vec::new()
+        }
     } else {
         list
     };
@@ -570,9 +644,13 @@ fn tree(
         out["children"] = Value::Array(items[start..end].iter().map(|id| f.node(id, k)).collect());
         return Ok(out);
     }
+    out["scope"] = json!(if subtree { "subtree" } else { "self" });
     let mut changes = Vec::new();
     if parent.is_none() && !f.data["previous"].is_null() {
         for c in rows(f.data, "changes")? {
+            if !subtree && c["refno"] != k {
+                continue;
+            }
             let (a, b) = belongs(c, k);
             if !a && !b {
                 continue;
@@ -604,7 +682,13 @@ fn tree(
             .iter()
             .skip(start)
             .take(end - start)
-            .map(|n| f.node(n, k))
+            .map(|n| {
+                let mut node = f.node(n, k);
+                if !subtree {
+                    node["has_children"] = json!(false);
+                }
+                node
+            })
             .collect(),
     );
     out["changes"] = Value::Array(changes.into_iter().skip(start).take(end - start).collect());
