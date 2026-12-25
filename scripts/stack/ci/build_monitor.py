@@ -14,6 +14,7 @@ from pack_monitor import ROOT, STACK, check_ui, read_toml
 from prepare_monitor import git, require, revision
 
 BASE = ROOT.parent
+RS_SOURCE = "https://gitee.com/happydpc/rs-server.git"
 NIGHTLY = "nightly-2026-12-12"
 FEATURES = "project_hh,http_api,rvm_verify,collab_relay"
 
@@ -32,7 +33,7 @@ def checkout_sources():
         dest = BASE / repo if repo in ("plant-ui", "plant3d-web", "rs-server") else BASE / "vendor" / repo
         sha = pins[repo]["commit"]
         require(re.fullmatch("[0-9a-f]{40}", sha), f"Invalid release input {repo}")
-        url = ("https://gitee.com/happydpc/rs-server.git" if repo == "rs-server"
+        url = (RS_SOURCE if repo == "rs-server"
                else f"https://github.com/happyrust/{repo}.git")
         run("git", "init", "-q", dest)
         run("git", "remote", "add", "origin", url, cwd=dest)
@@ -121,6 +122,9 @@ def build_rust(work):
 
 
 def main():
+    if sys.argv[1:] == ["rs-url"]:
+        print(RS_SOURCE)
+        return
     if sys.argv[1:] == ["toolchain"]:
         print(NIGHTLY)
         return

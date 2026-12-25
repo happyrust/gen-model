@@ -5,7 +5,7 @@
 它和 Windows 的离线包是同一套东西。前端、plant-ui、后端配置模板和 E3D 库结构定义，和对应的 Windows 包逐个文件相同。
 各部件的版本、对应的是哪个 Windows 包，见 `release.json`。
 
-## 0.6.0 HH
+## 0.6.1 HH
 
 新建本地库的密码在首次启动时生成，后端和数据服务使用同一份凭据。已有站点须保留数据库及原配置。外部推送需配置平台令牌，预览无需向平台提交。
 
@@ -14,7 +14,7 @@
 ## 要求
 
 - x86_64 的 Linux。目标环境为 Ubuntu 24.04。`release.json` 里的 `requires.glibc` 是包里的程序要的最低 glibc 版本。
-- 要有这些命令：bash（4 以上）、curl、awk、ss、setsid、flock、realpath。Ubuntu Server 缺省都有。
+- 要有这些命令：bash（4 以上）、curl、awk、ss、setsid、flock、realpath。root 启动还需要 util-linux 的 setpriv。Ubuntu Server 缺省都有。
   缺了就装：`apt install curl iproute2 util-linux coreutils gawk`。
 - E3D 工程文件在这台机器上，或者挂载上来。
 - 物理内存 `<= 20 GB` 或未启用交换区（`SwapTotal = 0`）的机器上，`stack.sh` 启动后端时会自动将未在 `[backend.env]` 中显式指定的 `RAYON_NUM_THREADS`、`MALLOC_ARENA_MAX`、`AIOS_MODEL_READ_CONNECTIONS` 设为 `2`，防止首次入库并发峰值引发内存抖动。
@@ -38,18 +38,39 @@
 7. `./stack.sh smoke`：冒烟检查。
 8. 浏览器打开 `http://<这台机器的地址>:3100/`。
 
+### 排查 nginx 权限
+
+用实际启动账户运行 `./stack.sh doctor`。它会检查 nginx 工作账户能否逐级进入静态文件目录，读取首页和一份脚本或样式表。遇到禁止访问的路径时，`up` 会在启动服务前退出，返回 2。
+
+- 普通账户启动时，nginx 使用同一身份。这个账户能读取的站点配置，nginx 也能读取。需要权限隔离时，使用独立的低权限工作账户。
+- root 启动时，预检按自定义模板中的 `user` 指令或 nginx 编译默认账户检查。为工作账户补充必要的父目录遍历权和静态文件读取权。不要递归开放站点。
+- 只有启动账户应能读取 `stack.toml`、两个服务的 `DbOption.toml`、`run/gui/agent.token` 和数据库目录。降权账户有访问权时，按提示限制对应路径，再运行 `doctor`。脚本不会自动放宽权限。
+
 ## 日常
 
 | 做什么 | 命令 |
 | --- | --- |
 | 看状态 | `./stack.sh status` |
 | 全部停掉 | `./stack.sh down` |
+| 限时等待写入结束并停机 | `./stack.sh down --wait-seconds 60` |
 | 只起、停、重启一个服务 | `./stack.sh start backend`、`./stack.sh stop backend`、`./stack.sh restart backend`（服务名：`database`、`backend`、`frontend`） |
 | 初始化指定设计库并生成模型 | `./stack.sh init 7997 8000`（房间有缺口仍要继续时加 `-AllowDegradedRooms`） |
 | 重新初始化房间参照模型 | `./stack.sh rooms-rebuild` |
 | 全部命令和退出码 | `./stack.sh help` |
 
-后端正在初始化库或写模型的时候，`down` 和 `stop backend` 不停它，会说它在忙什么。确实要停，加 `-Force`。
+### 安全停机
+
+`down` 只处理当前站点有启动记录、进程身份和端口匹配的服务。默认检查一次。后端忙或无法确认空闲时返回 6。`--wait-seconds N` 接受 1 至 86400 的整数，空闲检查、网络请求、轮询和退出等待共用一个截止时间。它不能与 `-Force` 或 `-WhatIf` 同用。
+
+输出中的 `[+…ms]` 是命令开始后的累计时间。查看 `health`、`queue`、`tasks`、后台待写数量、可用内存和各进程退出记录。若等待空闲超时，先运行 `./stack.sh status` 核查任务。若服务退出超时或端口仍在监听，命令返回 4，后续服务保持原状。完成写入后再运行 `down`，确认端口释放后再升级。脚本不会自动使用 `-Force`。强停可能中断写入。
+
+### 读懂检查结果
+
+`./stack.sh status -Json` 保留原字段，在 `diagnostics` 中分别给出服务、工程和设计库同步结果。`missing_dbnums` 表示 MDB 引用了未找到的库。核对工程目录和搜索路径，补齐缺库后再运行 `./stack.sh smoke`。服务在线时，工程仍可能降级。严格冒烟遇到降级仍返回 5。
+
+`design_libraries` 只统计当前列表中的设计库。只有已初始化且 `model_verdict` 为 `in_sync` 才计入已同步。`not_judged`、缺字段和未初始化都不能证明模型同步。房间数和面板数来自房间参照模型，可预览数要按所选设计库另查。
+
+写入遇到 HTTP 401 或 `site_access.login` 时，先从受信代理重新登录普华。已有模型仍可查看。在监控面板只选未完成库，使用本人普华网页的账号菜单确认三分钟配对码，再回到监控面板确认生成。命令行不会接管网页凭据。没有配置受信代理时，请联系站点管理员。数据中心推送令牌不能替代普华登录。
 
 服务起来之后不依赖这个终端，退出登录它们还在。这一版没有开机自启：机器重启之后要再运行一次 `./stack.sh up`。
 
@@ -88,7 +109,7 @@ bin/jq -r '.files[] | "\(.sha256)  \(.path)"' release.json | sha256sum -c --quie
 
 ```sh
 cd /opt/<运行目录>
-./stack.sh down
+./stack.sh down || exit $?
 tar -xzf /path/to/<新版包名>.tar.gz --strip-components=1 -C .
 ./stack.sh doctor
 ./stack.sh up

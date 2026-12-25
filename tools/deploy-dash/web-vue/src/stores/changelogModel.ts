@@ -47,16 +47,60 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.6.0' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.6.0' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.6.0' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.6.0' },
-  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.6.0' },
-  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.6.0' },
-  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.6.0' }
+  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.6.1' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.6.1' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '0.6.1' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '0.6.1' },
+  { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.6.1' },
+  { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.6.1' },
+  { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.6.1' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-23-hh-061',
+    date: '2026-12-23',
+    headline: 'HH 双平台部署、授权提示和安全停机',
+    tag: 'HH 0.6.1',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控面板与代理',
+        version: '0.6.1',
+        items: ['区分工程缺口与写入授权失败。保留已有模型的查看入口。']
+      },
+      {
+        comp: 'backend',
+        compLabel: '模型后端',
+        version: '0.6.1',
+        items: ['随包更新增量回退和冷回读处理，增加对模型同步状态的检查。']
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口',
+        version: '0.6.1',
+        items: ['Ubuntu 启动前检查静态资源访问权限，停机可指定等待上限。']
+      },
+      {
+        comp: 'frontend',
+        compLabel: '三维网页',
+        version: '0.6.1',
+        items: ['取最新时保留几何复装，减少空设备触发的重复加载。']
+      },
+      {
+        comp: 'plant-ui',
+        compLabel: 'Plant UI',
+        version: '0.6.1',
+        items: ['同步工作台历史回放和两种渲染后端的网页资源。']
+      },
+      {
+        comp: 'rs-server',
+        compLabel: 'HH 数据服务',
+        version: '0.6.1',
+        items: ['在解压后的成品中核对 HH 数据服务版本、提交和工程。']
+      }
+    ]
+  },
   {
     id: '2026-12-23-hh-060',
     date: '2026-12-23',

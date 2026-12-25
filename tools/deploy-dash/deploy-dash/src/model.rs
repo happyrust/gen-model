@@ -1140,6 +1140,7 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数（库里 `inst_relate` 按库号数）；数不出来是 None。
     pub pieces: Option<u64>,
+    pub model_verdict: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

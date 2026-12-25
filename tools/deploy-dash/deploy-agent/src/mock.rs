@@ -556,7 +556,7 @@ impl Sim {
                 let rows = self
                     .dbnums
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
+                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { model_verdict: None, dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
                 self.send(BackendEvent::Dbnums(rows));
             }
@@ -569,7 +569,7 @@ impl Sim {
                 let rows = self
                     .dbnums
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
+                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { model_verdict: None, dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
                 self.send(BackendEvent::Dbnums(rows));
             }

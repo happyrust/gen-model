@@ -24,6 +24,7 @@ pub mod e3d_list;
 pub mod fsx;
 pub mod http;
 pub mod init_run;
+mod model_pair;
 pub mod install;
 pub mod jobs;
 pub mod meta_rules;

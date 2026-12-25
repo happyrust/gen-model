@@ -112,9 +112,32 @@ export const useJobsStore = defineStore('jobs', () => {
    * 下一个任务（POST /v1/jobs）。成功返回代理的答复；没做成返回 null，原因用消息条说明。
    * 等答复的时候换了服务器或站点：返回 null，什么都不说。
    */
-  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean): Promise<ApiData | null> {
+  async function runJob(kind: string, args?: Record<string, unknown>, confirmReq?: boolean, current?: () => boolean): Promise<ApiData | null> {
     try {
-      const res = await api('/v1/jobs', { method: 'POST', body: JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' }) });
+      const body = JSON.stringify({ kind, args: args || {}, confirm: !!confirmReq, note: 'web-dashboard' });
+      const options: ApiOptions = { method: 'POST', body };
+      if (kind === 'init' && confirmReq && fleet.agentInfo?.caps?.includes('jobs.model_pair') && !fleet.agentInfo.mock) {
+        const epoch = fleet.epoch;
+        const target = () => JSON.stringify([fleet.activeBase, fleet.curSite, status.lastStatus?.stack?.root, status.lastStatus?.project]);
+        const before = target();
+        const unchanged = () => epoch === fleet.epoch && target() === before && !status.ctx?.busy && (!current || current());
+        const pair = await api('/v1/rs-server/model-pair', { ...options, redirect: 'error' });
+        if (!unchanged()) return null;
+        if (!/^[a-zA-Z0-9]{12}$/.test(pair.code) || !/^[a-f0-9]{64}$/.test(pair.approval)) {
+          ui.toast('配对信息无效，请核对本站数据服务版本。', 'bad');
+          return null;
+        }
+        const ok = await ui.askConfirm({
+          title: '在本人普华网页确认配对',
+          body: '工程 ' + pair.project + ' · MDB ' + pair.mdb + '\n本次库号 ' + (args?.dbnums as number[]).join('、') +
+            '\n配对码 ' + pair.code + '（3 分钟内有效）\n请在本站普华网页的账号菜单输入上方配对码。仅确认自己发起的操作。',
+          okLabel: '已配对，提交本次生成'
+        });
+        if (!ok || !unchanged()) return null;
+        options.headers = { 'X-Plant-Pair': pair.approval };
+        options.redirect = 'error';
+      }
+      const res = await api('/v1/jobs', options);
       const id = jobIdOf(res);
       if (id != null) myJobs.add(String(id));
       return res;

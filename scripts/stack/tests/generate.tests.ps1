@@ -114,6 +114,36 @@ Test '平台令牌只交给实际启动的 rs-server' {
     Assert-True (!(Get-ServiceSpec $cfg 'frontend').Env['RS_SERVER_PLAT_UKEY']) '前端不带令牌'
 }
 
+
+Test '受信登录密钥只在目标服务实际启动时传递' {
+    $fixture = New-GenRoot
+    $cfg = Get-StackConfig $fixture.Config
+    Initialize-BackendFiles $cfg
+    $beforeTicket = $env:PLANT_SITE_TICKET_SECRET
+    $beforeProof = $env:PLANT_FORWARD_PROXY_SECRET
+    try {
+        $env:PLANT_SITE_TICKET_SECRET = New-StackSecret
+        $env:PLANT_FORWARD_PROXY_SECRET = New-StackSecret
+        foreach ($svc in 'backend','rs_server','frontend','database') {
+            $preview = Get-ServiceSpec $cfg $svc
+            $live = Get-ServiceSpec $cfg $svc -WithSecrets
+            foreach ($key in 'PLANT_SITE_TICKET_SECRET','PLANT_FORWARD_PROXY_SECRET') {
+                Assert-True (!$preview.Env[$key] -and !$preview.SetEnv[$key] -and !$live.SetEnv[$key]) "$svc 的展示数据不带 $key"
+                if ($svc -eq 'rs_server' -or ($svc -eq 'backend' -and $key -eq 'PLANT_SITE_TICKET_SECRET')) {
+                    Assert-True ($live.Env[$key] -eq [Environment]::GetEnvironmentVariable($key)) "$svc 启动时拿到 $key"
+                } else {
+                    Assert-True (!$live.Env[$key]) "$svc 不接收 $key"
+                }
+            }
+        }
+        $cfg.Frontend.Env['PLANT_FORWARD_PROXY_SECRET'] = New-StackSecret
+        [void](Assert-StackError { Get-ServiceSpec $cfg 'frontend' } 2 '不要写入部署配置')
+    } finally {
+        $env:PLANT_SITE_TICKET_SECRET = $beforeTicket
+        $env:PLANT_FORWARD_PROXY_SECRET = $beforeProof
+    }
+}
+
 Test '后端配置：只改入口管的键，账号口令两行和别的行一字不动' {
     $script:GenSaid.Clear()
     $env0 = New-GenRoot
@@ -820,4 +850,94 @@ Test '手动放行只影响这一次最低内存预检，不会放行磁盘不�
     Assert-True ($confirmed.Problems.What -contains '磁盘余量不够') '磁盘不足继续拦截'
     Assert-True ($again.Problems.What -contains '内存余量不够开工') '下次检查恢复原行为'
     Assert-Equal 6 $cfg.Guard.MinCommitFreeGb '原配置没有修改'
+}
+
+# 直连后端的初始化与代理的任务回执分开验。这里的响应仅在当前测试作用域内生效。
+function Invoke-HHInitCase([string]$Mode, [int[]]$Scope) {
+    $script:GenSaid.Clear()
+    $script:HHWrites = @()
+    $script:HHSleeps = 0
+    $script:HHReads = 0
+    $cfg = @{ Name = 'Sample'; Guard = @{ ProtectPorts = @() }; Backend = @{ Port = 51022 }
+        Project = @{ Name = 'Sample' }; Timeouts = @{ InitSec = 20 }; RsServer = @{ Enabled = $false } }
+    function Read-StackState($Cfg) { return @{ backend = @{ pid = 1; log = 'fake.log' } } }
+    function Invoke-Adopt { }
+    function Test-IsManagedDatabase { return $true }
+    function Get-ServiceState { return @{ State = 'ok' } }
+    function Get-ServiceNames { return ,@('database', 'backend') }
+    function Test-ServiceHealth { return @{ Ok = $true; Json = @{ status = 'ok' } } }
+    function Wait-RoomInitReady { return @{ Status = 'ready'; ExplicitBlocked = $false; QueuePaused = $false } }
+    function Test-BackendIdle { return $Mode -ne 'mixed' }
+    function Confirm-RoomAlignment { if ($Mode -eq 'mixed') { throw '授权失败后无需再等房间归属' } }
+    function Test-RecordedProcess { return @{ Ours = $true } }
+    function Test-Guards { return '' }
+    function Start-Sleep { if (++$script:HHSleeps -gt 6) { throw '不应继续等待' } }
+    function Get-DbnumRows {
+        $script:HHReads++
+        $synced = $Mode -eq 'late' -and $script:HHReads -ge 3
+        $ready = $Mode -ne 'mixed' -or $script:HHReads -gt 1
+        return @(
+            @{ dbnum = 7997; db_type = 'DESI'; initialized = $ready; model_verdict = 'in_sync'; pieces = 45118 }
+            @{ dbnum = 8000; db_type = 'DESI'; initialized = $Mode -ne 'unauthorized'
+                model_verdict = $(if ($synced) { 'in_sync' } elseif ($Mode -eq 'missing') { $null } else { 'not_judged' })
+                pieces = 17 }
+        )
+    }
+    function Invoke-StackHttp([string]$Method, [string]$Url, [string]$BodyJson = '', [int]$TimeoutSec = 5) {
+        if ($Method -eq 'POST') {
+            $script:HHWrites += @((ConvertFrom-JsonSafe $BodyJson).dbnums)
+            if ($Mode -eq 'mixed') {
+                return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":7997,"task_id":"ok"},{"dbnum":8000,"task_id":"test-init"}]}' }
+            }
+            if ($Mode -eq 'noid401') { return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":8000}]}' } }
+            if ($Mode -eq 'unauthorized') {
+                return @{ Ok = $false; Status = 401; Body = '{"code":"site_access.login","message":"private-sentinel"}'; Error = 'HTTP 401' }
+            }
+            return @{ Ok = $true; Status = 200; Body = '{"enqueued":[{"dbnum":8000,"task_id":"test-init"}]}' }
+        }
+        if ($Mode -eq 'noid401' -and $Url -match '/tasks\?') { return @{ Ok = $false; Status = 401; Body = 'private-sentinel' } }
+        if ($Url -match '/tasks/ok$') { return @{ Ok = $true; Status = 200; Body = '{"state":"succeeded"}' } }
+        if ($Url -match '/tasks/test-init$') {
+            if ($Mode -in @('denied','mixed')) { return @{ Ok = $true; Status = 200; Body = '{"state":"failed","result":{"batch":{"message":"site_access.login private-sentinel"}}}' } }
+            if ($Mode -eq 'read401') { return @{ Ok = $false; Status = 401; Body = 'private-sentinel' } }
+            return @{ Ok = $true; Status = 200; Body = '{"state":"succeeded"}' }
+        }
+        if ($Url -match '/queue$') { return @{ Ok = $true; Status = 200; Body = '{"rows":[]}' } }
+        throw "意外请求 $Method"
+    }
+    return Invoke-InitCommand $cfg $Scope
+}
+
+Test 'HH 写入授权被拒后保留 7997，仅提示 8000，一次提交后立即退出且无敏感报文' {
+    foreach ($mode in 'unauthorized', 'denied', 'read401', 'noid401') {
+        $rc = Invoke-HHInitCase $mode @(7997, 8000)
+        Assert-Equal 7 $rc '混合结果返回 7'
+        Assert-Equal @(7997) @($script:InitSucceeded) '确认 7997'
+        Assert-Equal @(8000) @($script:HHWrites) '只发一次 8000'
+        Assert-Equal 0 $script:HHSleeps '没有轮询等待'
+        $report = $script:GenSaid -join [Environment]::NewLine
+        Assert-Match $report '普华重新登录.*配对后手动重试未完成库 8000' '授权恢复路径'
+        Assert-NotMatch $report 'private-sentinel|stack init 7997|配对后手动重试未完成库 7997' '不输出原始报文或要求重做 7997'
+        Assert-NotMatch ($script:InitIssues | ConvertTo-Json) 'private-sentinel' '错误清单不保留敏感报文'
+    }
+    $rc = Invoke-HHInitCase 'mixed' @(7997, 8000)
+    Assert-Equal 7 $rc '同批新完成的库保留成功，不等后台空闲'
+    Assert-Equal @(7997) @($script:InitSucceeded) '新完成 7997'
+    Assert-Equal 0 $script:HHSleeps '本次目标均有结论，立即结束'
+    $rc = Invoke-HHInitCase 'unauthorized' @(8000)
+    Assert-Equal 4 $rc '单库授权失败返回 4'
+}
+
+Test 'HH 写入授权后核对设计库同步水位，存在构件或任务完成均不能单独判成功' {
+    foreach ($mode in 'unknown', 'missing') {
+        $rc = Invoke-HHInitCase $mode @(8000)
+        Assert-Equal 4 $rc '没有同步结论'
+        Assert-Equal 0 @($script:InitSucceeded).Count '没有已同步库'
+        Assert-Equal @(8000) @($script:HHWrites) '只写一次'
+        Assert-Match ($script:GenSaid -join [Environment]::NewLine) '模型同步未确认' '未判定原因'
+    }
+    $rc = Invoke-HHInitCase 'late' @(7997, 8000)
+    Assert-Equal 0 $rc '任务完成后清单追平'
+    Assert-Equal @(7997, 8000) @($script:InitSucceeded) '两库分别确认'
+    Assert-Equal @(8000) @($script:HHWrites) '只读复查不重新写入'
 }

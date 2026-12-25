@@ -522,6 +522,7 @@ impl Sim {
                         db_type: "DESI".into(),
                         name: name.into(),
                         file_size,
+                        model_verdict: None,
                         pieces: initialized.then_some(48),
                     })
                     .collect();

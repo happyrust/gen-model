@@ -1,17 +1,17 @@
 {
-  "version": "0.6.0",
+  "version": "0.6.1",
   "sources": {
     "plant-ui": {
       "branch": "master",
-      "commit": "e501af033143c0826592c4e3df8849bacac960e6"
+      "commit": "ab08645d854b2a38d06b4c998af8bff11a912877"
     },
     "plant3d-web": {
       "branch": "main",
-      "commit": "d39258cf93a2e662b82ae951688cc633d4ee8483"
+      "commit": "7a234912b1fb5e2c7cc155327b8c329ef052fbc8"
     },
     "rs-server": {
       "branch": "hh-develop",
-      "commit": "f985a370dfcbf632f052c52cc624d99b986cb231"
+      "commit": "91648e990ca18acbba3b24ec1d75168293e2ba40"
     },
     "e3d-io": {
       "commit": "522b61aa964d2fe1a328594255fe26580c5fced7"

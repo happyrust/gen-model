@@ -89,7 +89,7 @@ function onBodyChange(e: Event): void {
           <tr v-if="db.err && !db.list.length"><td colspan="6" class="empty-cell bad">读不到设计库列表：{{ db.err }}</td></tr>
           <tr v-else-if="!db.loaded"><td colspan="6" class="empty-cell">正在读取…</td></tr>
           <template v-else-if="db.rows.length">
-            <tr v-for="d in db.rows" :key="d.dbnum" class="pick" :class="{ selected: selection.has(d.dbnum) }" :data-db="d.dbnum"><td class="col-check"><input type="checkbox" :checked="selection.has(d.dbnum)" :disabled="guiding && (flow.busy || flow.loading)" :aria-label="`选中库 ${d.dbnum}`"></td><td class="cell-mono">{{ d.dbnum }}</td><td>{{ d.db_type || d.kind || '—' }}</td><td>{{ d.name || '—' }}</td><td class="num">{{ d.file_size != null ? fmtFileSize(d.file_size) : '—' }}</td><td><template v-if="d.initialized">已生成 · {{ d.pieces || 0 }} 构件</template><span v-else class="cell-muted">未生成</span></td></tr>
+            <tr v-for="d in db.rows" :key="d.dbnum" class="pick" :class="{ selected: selection.has(d.dbnum) }" :data-db="d.dbnum"><td class="col-check"><input type="checkbox" :checked="selection.has(d.dbnum)" :disabled="guiding && (flow.busy || flow.loading)" :aria-label="`选中库 ${d.dbnum}`"></td><td class="cell-mono">{{ d.dbnum }}</td><td>{{ d.db_type || d.kind || '—' }}</td><td>{{ d.name || '—' }}</td><td class="num">{{ d.file_size != null ? fmtFileSize(d.file_size) : '—' }}</td><td><template v-if="d.initialized === true">{{ d.pieces > 0 ? '已生成' : '已初始化' }} · {{ d.pieces ?? '未知' }} 构件</template><span v-else class="cell-muted">未生成</span></td></tr>
           </template>
           <tr v-else><td colspan="6" class="empty-cell">{{ db.design.length ? '没有符合的库' : '这个工程里没有设计库' }}</td></tr>
         </tbody>

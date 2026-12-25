@@ -2819,6 +2819,10 @@ fn dbnums_loop(
                     dbnum,
                     initialized: r.get("initialized").bool().unwrap_or(false),
                     db_type: r.get("db_type").text(),
+                    model_verdict: match r.get("model_verdict").text() {
+                        value if value.is_empty() => None,
+                        value => Some(value),
+                    },
                     name,
                     file_size: r.get("file_size").u64().unwrap_or(0),
                     pieces: pieces.as_ref().map(|m| m.get(&dbnum).copied().unwrap_or(0)),
