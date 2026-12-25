@@ -930,10 +930,19 @@ async fn newest_backup_is_selected_by_swap_order() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(180)).await;
-    std::fs::File::open(&file)
-        .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1700000000))
-        .unwrap();
+    let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1700000000);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        options.access_mode(FILE_WRITE_ATTRIBUTES);
+    }
+    options.open(&file).unwrap().set_modified(old_time).unwrap();
+    let metadata = std::fs::metadata(&file).unwrap();
+    assert_eq!(metadata.modified().unwrap(), old_time);
+    assert!(metadata.permissions().readonly());
     env.clock.advance(Duration::from_secs(2));
     assert_eq!(append_element_session(&a.db_path(name), 6000, 13), 9);
     wait_until(Duration::from_secs(6), "second swap", || async {
@@ -943,6 +952,52 @@ async fn newest_backup_is_selected_by_swap_order() {
     tokio::time::sleep(Duration::from_millis(180)).await;
     assert!(!b.db_path("scb6000_0001.bak.s7").exists());
     assert_eq!(latest_sesno(&b.db_path("scb6000_0001.bak.s8")), Some(8));
+    a.relay.stop().await.unwrap();
+    b.relay.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_appended_session_header_is_seen_even_when_file_metadata_is_unchanged() {
+    use std::io::Write;
+
+    let env = ClusterEnv::new(DateTime::from_timestamp(1750002000, 0).unwrap());
+    let a = TestSite::new(&env, "a", "origin", vec![6000], 9301);
+    let b = TestSite::new(&env, "b", "receiver", vec![], 9302);
+    let name = "scb6000_0001";
+    let source = a.db_path(name);
+    let dest = b.db_path(name);
+    write_synthetic_e3d_db(&source, 6000, 7);
+    std::fs::copy(&source, &dest).unwrap();
+
+    let final_file = a._temp.path().join("saved");
+    std::fs::copy(&source, &final_file).unwrap();
+    assert_eq!(append_element_session(&final_file, 6000, 12), 8);
+    let saved = std::fs::read(&final_file).unwrap();
+    let initial = std::fs::read(&source).unwrap();
+    let mut staged = saved.clone();
+    staged[..2048].copy_from_slice(&initial[..2048]);
+    std::fs::write(&source, staged).unwrap();
+    assert_eq!(latest_sesno(&source), Some(7));
+    let time = std::fs::metadata(&source).unwrap().modified().unwrap();
+    a.configure_and_activate("scb-header").await;
+    b.configure_and_activate("scb-header").await;
+    wait_baseline(&a).await;
+    wait_baseline(&b).await;
+    let mut file = std::fs::OpenOptions::new().write(true).open(&source).unwrap();
+    file.write_all(&saved[..2048]).unwrap();
+    file.sync_all().unwrap();
+    file.set_modified(time).unwrap();
+    drop(file);
+    assert_eq!(std::fs::metadata(&source).unwrap().modified().unwrap(), time);
+    assert_eq!(latest_sesno(&source), Some(8));
+    env.clock.advance(Duration::from_secs(1));
+    wait_until(Duration::from_secs(8), "同长度、同修改时间的会话头更新", || async {
+        latest_sesno(&dest) == Some(8)
+            && b.relay.activity(Some(10)).await.unwrap().landed.iter()
+                .any(|r| r.sesno == Some(8) && r.outcome == "landed")
+    }).await;
+    assert_eq!(sha256_of(&source), sha256_of(&dest));
+    assert!(std::fs::metadata(&dest).unwrap().permissions().readonly());
     a.relay.stop().await.unwrap();
     b.relay.stop().await.unwrap();
 }

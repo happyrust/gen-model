@@ -361,37 +361,64 @@ impl MqttBus for RumqttcBus {
             // 每个发布连接串行握手。重发时只接收当前报文的 PUBCOMP。
             let mut pending: Option<(Option<u16>, PublishReceipt)> = None;
             loop {
-                tokio::select! {
-                    request=messages.recv(), if pending.is_none()=>{
-                        let Some(request)=request else {break};
-                        if request.receipt.is_closed(){continue;}
-                        match mqtt.client.try_publish(request.topic,QoS::ExactlyOnce,request.retain,request.bytes) {
-                            Ok(())=>pending=Some((None,request.receipt)),
-                            Err(_)=>{let _=request.receipt.send(Err(anyhow::anyhow!("发布队列不可用")));}
+                // 连接握手期间取消 poll 会丢掉尚未收到 CONNACK 的 TCP 连接。
+                let event = {
+                    let poll = mqtt.el.poll();
+                    tokio::pin!(poll);
+                    loop {
+                        tokio::select! {
+                            request = messages.recv(), if pending.is_none() => {
+                                let Some(request) = request else { return };
+                                if request.receipt.is_closed() {
+                                    continue;
+                                }
+                                match mqtt.client.try_publish(
+                                    request.topic, QoS::ExactlyOnce, request.retain, request.bytes,
+                                ) {
+                                    Ok(()) => pending = Some((None, request.receipt)),
+                                    Err(_) => {
+                                        let _ = request.receipt.send(Err(anyhow::anyhow!("发布队列不可用")));
+                                    }
+                                }
+                            }
+                            event = &mut poll => break Some(event),
+                            _ = async {
+                                if let Some((_, receipt)) = pending.as_mut() {
+                                    receipt.closed().await;
+                                }
+                            }, if pending.is_some() => break None,
                         }
                     }
-                    event=mqtt.el.poll()=>match event {
-                        Ok(Event::Incoming(Packet::ConnAck(_)))=>if let Some(r)=&reporter{r.connack();},
-                        Ok(Event::Outgoing(rumqttc::Outgoing::Publish(id)))=>{
-                            if let Some((slot,_))=&mut pending && slot.is_none(){*slot=Some(id);}
+                };
+                match event {
+                    None => {
+                        pending = None;
+                        mqtt = new_mqtt_inst_for(&identity_owned, "pub", clean_session);
+                    }
+                    Some(Ok(Event::Incoming(Packet::ConnAck(_)))) => {
+                        if let Some(r) = &reporter { r.connack(); }
+                    }
+                    Some(Ok(Event::Outgoing(rumqttc::Outgoing::Publish(id)))) => {
+                        if let Some((slot, _)) = &mut pending {
+                            slot.get_or_insert(id);
                         }
-                        Ok(Event::Incoming(Packet::PubComp(ack)))=>{
-                            if pending.as_ref().is_some_and(|(id,_)|*id==Some(ack.pkid))
-                                && let Some((_,receipt))=pending.take(){let _=receipt.send(Ok(()));}
+                    }
+                    Some(Ok(Event::Incoming(Packet::PubComp(ack)))) => {
+                        if pending.as_ref().is_some_and(|(id, _)| *id == Some(ack.pkid))
+                            && let Some((_, receipt)) = pending.take()
+                        {
+                            let _ = receipt.send(Ok(()));
                         }
-                        Ok(_)=>{}
-                        Err(error)=>{
-                            if let Some(r)=&reporter{r.error(&format!("{error}"));}
-                            if let Some((_,receipt))=pending.take(){let _=receipt.send(Err(anyhow::anyhow!("发布连接中断，尚未确认")));}
-                            mqtt=new_mqtt_inst_for(&identity_owned,"pub",clean_session);
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        if let Some(r) = &reporter { r.error(&format!("{error}")); }
+                        if let Some((_, receipt)) = pending.take() {
+                            let _ = receipt.send(Err(anyhow::anyhow!("发布连接中断，尚未确认")));
                         }
-                    },
-                    _=tokio::time::sleep(Duration::from_millis(500)),if pending.is_some()=>{}
-                }
-                if pending.as_ref().is_some_and(|(_, tx)| tx.is_closed()) {
-                    pending = None;
-                    mqtt = new_mqtt_inst_for(&identity_owned, "pub", clean_session);
+                        mqtt = new_mqtt_inst_for(&identity_owned, "pub", clean_session);
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
                 }
             }
         });
@@ -818,6 +845,31 @@ mod delivery_receipt_tests {
         let mut body = vec![0; length];
         tcp.read_exact(&mut body).await.unwrap();
         (head, body)
+    }
+
+    #[tokio::test]
+    async fn publishing_while_waiting_for_connack_keeps_the_original_connection() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut identity = MqttIdentity::from_config(&crate::RelayConfig::for_test("test", "sender"));
+        identity.host = listener.local_addr().unwrap().ip().to_string();
+        identity.port = listener.local_addr().unwrap().port();
+        let publisher = RumqttcBus.open_publisher(&identity, true, None);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(packet(&mut socket).await.0, 16);
+            let publish = publisher.publish("normal".into(), true, vec![42]);
+            tokio::pin!(publish);
+            assert!(tokio::time::timeout(Duration::from_millis(650), &mut publish).await.is_err());
+            socket.write_all(&[32, 2, 0, 0]).await.unwrap();
+            let (kind, bytes) = packet(&mut socket).await;
+            assert_eq!(kind >> 4, 3);
+            let offset = u16::from_be_bytes([bytes[0], bytes[1]]) as usize + 2;
+            let (hi, lo) = (bytes[offset], bytes[offset + 1]);
+            socket.write_all(&[80, 2, hi, lo]).await.unwrap();
+            assert_eq!(packet(&mut socket).await, (98, vec![hi, lo]));
+            socket.write_all(&[112, 2, hi, lo]).await.unwrap();
+            publish.await.unwrap();
+        }).await.expect("等待 CONNACK 时入队不能打断握手");
     }
 
     #[tokio::test]

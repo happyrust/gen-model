@@ -58,10 +58,25 @@ pub(crate) fn attach_from(
 }
 
 pub(crate) fn assert_authorized(status: u16, route: &str) {
-    if matches!(status, 401 | 403) {
-        panic!(
-            "受控接口 {route} 返回 {status}，需由已登录的 rs-server 为当前项目签发有效短期票据，并授予相应 SITE 权限。请设置 {TICKET_FILE}，用例未通过"
-        );
+    match status {
+        401 => panic!(
+            "受控接口 {route} 返回 401，模型票据缺失、无效或过期，请检查 {TICKET_FILE} 和续签状态"
+        ),
+        403 => panic!(
+            "受控接口 {route} 返回 403，操作范围未获授权或归属不明，请核对 SITE、设计库和目标，{TICKET_FILE} 仅提供身份"
+        ),
+        _ => {}
+    }
+}
+
+pub(crate) fn require_preflight(status: u16, reply: &serde_json::Value) {
+    const ROUTE: &str = "site-access/check";
+    assert_authorized(status, ROUTE);
+    match status {
+        200 if reply.get("allowed").and_then(serde_json::Value::as_bool) == Some(true) => {}
+        409 | 422 => panic!("SITE 预检返回 {status}，请核对项目、MDB、命名空间和操作范围"),
+        503 => panic!("SITE 预检返回 503，请检查模型服务验签配置和权限数据源"),
+        _ => panic!("SITE 预检未明确允许操作，HTTP {status}"),
     }
 }
 
@@ -105,5 +120,26 @@ mod tests {
             assert!(std::panic::catch_unwind(|| assert_authorized(code, "test")).is_err());
         }
         assert_authorized(503, "test");
+    }
+
+    #[test]
+    fn preflight_requires_explicit_authorization_and_redacts_failures() {
+        use serde_json::json;
+        require_preflight(200, &json!({"allowed":true}));
+        for status in [200, 204, 401, 403, 409, 422, 503] {
+            let body = json!({"allowed":false,"detail":"private-data"});
+            let failure =
+                std::panic::catch_unwind(|| require_preflight(status, &body)).unwrap_err();
+            let message = failure
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| failure.downcast_ref::<&str>().copied())
+                .expect("预检拒绝时应提供文字诊断");
+            assert!(message.contains(&status.to_string()));
+            assert!(!message.contains("private-data"));
+        }
+        for body in [json!(null), json!({}), json!({"allowed":"true"})] {
+            assert!(std::panic::catch_unwind(|| require_preflight(200, &body)).is_err());
+        }
     }
 }

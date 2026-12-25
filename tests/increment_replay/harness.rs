@@ -52,6 +52,7 @@ pub fn cases_dir() -> PathBuf {
 
 pub struct Env {
     pub project_root: PathBuf,
+    local_writes: bool,
     pub base_config: PathBuf,
     pub server_exe: PathBuf,
     pub fixture_exe: PathBuf,
@@ -153,10 +154,28 @@ pub fn environment() -> Result<Env, String> {
         return Err("缺少 SurrealDB，请将 AIOS_REPLAY_SURREAL_EXE 指向本机程序".into());
     }
     let current_exe = std::env::current_exe().ok();
-    let server_exe = resolve_server_exe(
-        std::env::var_os("AIOS_REPLAY_SERVER_EXE"),
-        current_exe.as_deref(),
-    )?;
+    let local_writes = std::env::var("AIOS_REPLAY_LOCAL_WRITES").as_deref() == Ok("1");
+    if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() == Ok("1")
+        && (local_writes || super::auth::ticket_file().is_none())
+    {
+        return Err("SITE 预检必须使用正常服务和受保护的票据文件".into());
+    }
+    let server_override = std::env::var_os("AIOS_REPLAY_SERVER_EXE");
+    if local_writes {
+        if std::env::var_os("AIOS_REPLAY_TICKET_FILE").is_some() {
+            return Err("本机隔离回放不能同时提供 SITE 票据，请选择一种验收方式".into());
+        }
+        if server_override.as_ref().is_none_or(|path| path.is_empty()) {
+            return Err("本机回放写入须将 AIOS_REPLAY_SERVER_EXE 指向 aios-server 的 --lib 测试程序".into());
+        }
+        if !project_root.is_absolute()
+            || !project_root.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !project_root.join(".increment-shadow").symlink_metadata().is_ok_and(|m| m.is_file())
+        {
+            return Err("本机回放写入要求带 .increment-shadow 的独立影子工程绝对路径".into());
+        }
+    }
+    let server_exe = resolve_server_exe(server_override, current_exe.as_deref())?;
     let fixture_exe = resolve_fixture_exe(
         std::env::var_os("AIOS_REPLAY_FIXTURE_EXE"),
         &server_exe,
@@ -164,6 +183,7 @@ pub fn environment() -> Result<Env, String> {
     )?;
     Ok(Env {
         project_root,
+        local_writes,
         base_config,
         server_exe,
         fixture_exe,
@@ -346,6 +366,8 @@ pub fn source_args(case: &Case, run_dir: &Path) -> Vec<String> {
 
 pub fn run_fixture_tool(exe: &Path, args: &[String]) -> Value {
     let output = Command::new(exe)
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET")
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
@@ -393,6 +415,12 @@ pub type RoomTables = BTreeMap<&'static str, Vec<RoomRow>>;
 
 pub(crate) mod continuous;
 
+struct LocalWrites {
+    project_root: PathBuf,
+    http_port: u16,
+    db_port: u16,
+}
+
 pub struct Service {
     child: Child,
     surreal: Child,
@@ -402,6 +430,8 @@ pub struct Service {
     surreal_db: String,
     pub stdout_path: PathBuf,
     client: reqwest::Client,
+    db_client: reqwest::Client,
+    local_writes: Option<LocalWrites>,
     runtime: tokio::runtime::Runtime,
     /// 重启用：同一份派生配置、同一个运行目录、同一套额外环境变量。
     server_exe: PathBuf,
@@ -551,6 +581,79 @@ pub fn effective_service_env(
     env
 }
 
+fn site_checks(case: &Case) -> Vec<Value> {
+    use serde_json::json;
+    let mut checks = Vec::new();
+    if let Some(init) = &case.init
+        && !init.generate_prime.is_empty()
+    {
+        checks.push(json!({"scope":"elements", "action":"generate", "refnos":init.generate_prime}));
+    }
+    if !case.rebuild_records_equal.is_empty() || !case.rebuild_edges_equal.is_empty() {
+        checks.push(json!({"scope":"database","action":"model/rebuild","dbnums":[case.dbnum]}));
+    }
+    if case.probe_execute {
+        checks.push(json!({"scope":"database","action":"update/execute","dbnums":[case.dbnum]}));
+    }
+    if case.steps.iter().any(|s| s.recover_room_reference) {
+        checks.push(json!({"scope":"project","action":"pbs/rebuild"}));
+    }
+    if case.steps.iter().any(|s| s.rooms_equal_fresh_init) {
+        checks.push(json!({"scope":"project","action":"rooms/rebuild"}));
+    }
+    checks
+}
+
+#[test]
+fn site_preflight_covers_the_six_original_write_scenarios() {
+    let scenarios: [(&str, &[(&str, &str)]); 6] = [
+        ("ams8000-equi-data-fail-park", &[("elements", "generate")]),
+        ("ams8000-room-pending-restart", &[
+            ("project", "pbs/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("ams8000-equi-fail-inject", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-rotate-chain", &[
+            ("elements", "generate"), ("database", "model/rebuild"),
+        ]),
+        ("ams8000-equi-room-cross", &[
+            ("elements", "generate"), ("database", "model/rebuild"), ("project", "rooms/rebuild"),
+        ]),
+        ("db8000-two-delete", &[
+            ("database", "update/execute"), ("project", "rooms/rebuild"),
+        ]),
+    ];
+    for (name, expected) in scenarios {
+        let case = crate::load_named_case(&format!("{name}.json"));
+        let checks = site_checks(&case);
+        assert_eq!(checks.len(), expected.len(), "{name}");
+        for ((scope, action), check) in expected.iter().zip(checks) {
+            assert_eq!(check["scope"], *scope, "{name}");
+            assert_eq!(check["action"], *action, "{name}");
+            match *scope {
+                "database" => assert_eq!(check["dbnums"], serde_json::json!([8000])),
+                "elements" => {
+                    let refs = check["refnos"].as_array().unwrap();
+                    assert!(refs.contains(&serde_json::json!("24384/24776")));
+                    assert_eq!(refs.len(), case.init.as_ref().unwrap().generate_prime.len());
+                }
+                "project" => assert!(check.get("dbnums").is_none()),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+fn replay_client(headers: reqwest::header::HeaderMap) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers)
+        .build()
+        .expect("创建隔离回放客户端")
+}
+
 /// CWD 是运行目录，不是仓根：服务按进程 CWD 取单实例锁（`.gen-model.instance.lock`，Windows 上 deny-share 打开），
 /// 仓根那把锁常被本机常驻开发服务持有，用仓根当 CWD 的用例会在 `stage=instance-lock` 退出；服务还会把
 fn spawn_server(
@@ -558,7 +661,8 @@ fn spawn_server(
     run_dir: &Path,
     extra_env: &BTreeMap<String, String>,
     tag: &str,
-) -> (Child, PathBuf) {
+    local_writes: Option<&LocalWrites>,
+) -> (Child, PathBuf, reqwest::Client) {
     let stdout_path = run_dir.join(format!("{tag}.log"));
     let stderr_path = run_dir.join(format!("{tag}.err"));
     let config = run_dir.join("DbOption.toml");
@@ -566,7 +670,6 @@ fn spawn_server(
     fs::create_dir_all(&assets).expect("assets dir");
     let mut cmd = Command::new(server_exe);
     cmd.current_dir(run_dir)
-        .env_remove("AIOS_REPLAY_TICKET_FILE")
         .env_remove("AIOS_REPLAY_REMOTE_CONFIG")
         .env_remove("AIOS_REPLAY_SSH_HOST")
         .env("DB_OPTION_FILE", config.with_extension(""))
@@ -577,8 +680,18 @@ fn spawn_server(
         .env("AIOS_SKIP_STARTUP_ROOM_BUILD", "1")
         .env("AIOS_ALLOW_TEST_HOOKS", "1")
         .env("RUST_MIN_STACK", "134217728");
-    let child = cmd
-        .envs(extra_env)
+    cmd.envs(extra_env)
+        .env_remove("AIOS_REPLAY_LOCAL_WRITES")
+        .env_remove("AIOS_REPLAY_SITE_PREFLIGHT")
+        .env_remove("AIOS_REPLAY_TICKET_FILE");
+    if local_writes.is_some() {
+        cmd.args(["--exact", "replay_server::serve", "--ignored", "--nocapture", "--test-threads=1"])
+            .env_remove("PLANT_SITE_TICKET_SECRET")
+            .env("AIOS_REPLAY_LOCAL_WRITES", "1")
+            .env("AIOS_OPEN_BROWSER", "0")
+            .stdin(Stdio::piped());
+    }
+    let mut child = cmd
         .stdout(Stdio::from(
             fs::File::create(&stdout_path).expect("stdout log"),
         ))
@@ -587,7 +700,28 @@ fn spawn_server(
         ))
         .spawn()
         .unwrap_or_else(|e| panic!("spawn {}: {e}", server_exe.display()));
-    (child, stdout_path)
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(local) = local_writes {
+        use std::hash::BuildHasher;
+        // Per-child correlation only. Send it over the private pipe, never in argv or logs.
+        let random = std::collections::hash_map::RandomState::new();
+        let marker = format!("{:016x}{:016x}", random.hash_one(0_u8), random.hash_one(1_u8));
+        let mut header = reqwest::header::HeaderValue::from_str(&marker).unwrap();
+        header.set_sensitive(true);
+        headers.insert("x-aios-replay-child", header);
+        let launch = serde_json::json!({
+            "project_root": local.project_root,
+            "http_port": local.http_port,
+            "db_port": local.db_port,
+            "marker": marker,
+        });
+        if let Err(error) = serde_json::to_writer(child.stdin.take().expect("回放子进程管道"), &launch) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("发送影子工程和回放子进程标记失败：{error}");
+        }
+    }
+    (child, stdout_path, replay_client(headers))
 }
 
 impl Service {
@@ -603,7 +737,14 @@ impl Service {
 
         // 服务以运行目录为 CWD，连库时按 CWD 找 `resource/surreal`：脚本得在 spawn 之前就位。
         stage_surreal_scripts(&repo(), run_dir);
-        let (child, stdout_path) = spawn_server(&env.server_exe, run_dir, extra_env, "stdout");
+        let local_writes = env.local_writes.then(|| LocalWrites {
+            project_root: env.project_root.clone(),
+            http_port: port,
+            db_port: surreal_port,
+        });
+        let (child, stdout_path, client) = spawn_server(
+            &env.server_exe, run_dir, extra_env, "stdout", local_writes.as_ref(),
+        );
         let config = run_dir.join("DbOption.toml");
         let config_text = fs::read_to_string(&config).expect("derived config");
         let config_value = |key: &str| -> String {
@@ -622,11 +763,9 @@ impl Service {
             surreal_db: config_value("project_name"),
             base: format!("http://127.0.0.1:{port}/api/v1"),
             stdout_path,
-            client: reqwest::Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("创建隔离回放客户端"),
+            client,
+            db_client: replay_client(Default::default()),
+            local_writes,
             runtime: tokio::runtime::Runtime::new().expect("tokio runtime"),
             server_exe: env.server_exe.clone(),
             surreal_exe: env.surreal_exe.clone(),
@@ -931,6 +1070,10 @@ impl Service {
             self.get("health").unwrap()["room_build"]["pending"]["count"],
             1
         );
+        self.restart_after_room_debt(dbnum, end);
+    }
+
+    pub fn restart_after_room_debt(&mut self, dbnum: u32, end: u32) {
         self.stop("房间欠账已持久化");
         let rows = self.store_rows(&format!("SELECT target FROM room_refresh_debt:{dbnum};"));
         assert_eq!(rows.len(), 1);
@@ -1133,8 +1276,10 @@ impl Service {
     pub fn start_again(&mut self, what: &str) {
         self.restarts += 1;
         let tag = format!("stdout-restart{}", self.restarts);
-        let (child, stdout_path) =
-            spawn_server(&self.server_exe, &self.run_dir, &self.extra_env, &tag);
+        let (child, stdout_path, client) = spawn_server(
+            &self.server_exe, &self.run_dir, &self.extra_env, &tag, self.local_writes.as_ref(),
+        );
+        self.client = client;
         self.child = child;
         self.stdout_path = stdout_path;
         self.log_mark = 0;
@@ -1144,6 +1289,34 @@ impl Service {
             elapsed.as_secs_f64(),
             self.stdout_path.display()
         );
+    }
+
+    pub fn preflight_site(&self, case: &Case) {
+        if std::env::var("AIOS_REPLAY_SITE_PREFLIGHT").as_deref() != Ok("1") {
+            return;
+        }
+        let scopes = site_checks(case);
+        assert!(!scopes.is_empty(), "该用例没有定义 SITE 预检范围");
+        for check in &scopes {
+            self.runtime.block_on(async {
+                let response = super::auth::attach(
+                    self.client.post(format!("{}/site-access/check", self.base)),
+                )
+                .json(check)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .unwrap_or_else(|_| panic!("无法连接隔离模型服务进行 SITE 预检"));
+                let status = response.status().as_u16();
+                let reply = if status == 200 {
+                    response.json::<Value>().await.unwrap_or(Value::Null)
+                } else {
+                    Value::Null
+                };
+                super::auth::require_preflight(status, &reply);
+            });
+        }
+        eprintln!("SITE_PREFLIGHT_OK case={} scopes={}", case.name, scopes.len());
     }
 
     pub fn wait_for_health(&mut self, what: &str, err_prefix: &str) -> Duration {
@@ -1156,6 +1329,14 @@ impl Service {
                 self.stdout_path.display()
             );
             std::thread::sleep(Duration::from_millis(200));
+        }
+        if self.local_writes.is_some() {
+            let log = fs::read_to_string(&self.stdout_path).expect("读取测试服务启动日志");
+            assert!(
+                log.lines().any(|line| line.contains("SITE_LOCAL_REPLAY_ACTIVE")),
+                "服务未确认本机隔离回放模式"
+            );
+            eprintln!("SITE_LOCAL_REPLAY_ACTIVE 本次仅验证隔离工程写入，不验证 SITE 授权");
         }
         started.elapsed()
     }
@@ -1172,8 +1353,10 @@ impl Service {
         let surreal_tag = format!("surreal-restart{}", self.restarts);
         self.surreal = spawn_surreal(&self.surreal_exe, &self.run_dir, self.surreal_port, &surreal_tag);
         let server_tag = format!("stdout-restart{}", self.restarts);
-        let (child, stdout_path) =
-            spawn_server(&self.server_exe, &self.run_dir, &self.extra_env, &server_tag);
+        let (child, stdout_path, client) = spawn_server(
+            &self.server_exe, &self.run_dir, &self.extra_env, &server_tag, self.local_writes.as_ref(),
+        );
+        self.client = client;
         self.child = child;
         self.stdout_path = stdout_path;
         self.log_mark = 0;
@@ -1760,7 +1943,7 @@ impl Service {
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         self.runtime.block_on(async {
             let response = self
-                .client
+                .db_client
                 .post(&url)
                 .basic_auth("root", Some("root"))
                 .header("surreal-ns", &self.surreal_ns)
@@ -1921,6 +2104,9 @@ impl Service {
         }
         let mut command = Command::new(&exe);
         command
+            .env_remove("AIOS_REPLAY_TICKET_FILE")
+            .env_remove("PLANT_SITE_TICKET_SECRET");
+        command
             .arg("compare")
             .arg("--snapshot")
             .arg(snapshot)
@@ -1967,7 +2153,7 @@ impl Service {
         let url = format!("http://127.0.0.1:{}/sql", self.surreal_port);
         let body = self.runtime.block_on(async {
             let response = self
-                .client
+                .db_client
                 .post(&url)
                 .basic_auth("root", Some("root"))
                 .header("surreal-ns", &self.surreal_ns)

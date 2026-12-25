@@ -12,7 +12,7 @@ use super::activity::ActivityTracker;
 use super::config::same_ident;
 use super::conflicts::{ConflictRegistry, ConflictWarning};
 use super::health::{ConnReporter, SubReporter};
-use super::protocol::{self, Manifest, SignatureVerdict, SyncE3dFileMsg};
+use super::protocol::{self, Manifest, SyncE3dFileMsg};
 use super::runtime::{RelayContext, SharedContext};
 use super::store::{Direction, InboxSettlement, LedgerRow, RelayStore, StoredPeer, VerifyStatus};
 use super::transport::{ArchiveTransfer, MqttBus};
@@ -1204,18 +1204,33 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
     if !topic_location.is_empty() && !same_ident(topic_location, &manifest.location) {
         log::warn!("relay-manifest 主题 {topic} 与清单 location={} 不一致，按清单内容记录", manifest.location);
     }
-    let group_bad = (!topic_group.is_empty() && !same_ident(topic_group, &context.config.group_id))
-        || !same_ident(&manifest.group_id, &context.config.group_id);
+    let rejected = protocol::verify_inbound_envelope(
+        payload,
+        Some(topic_group),
+        &manifest.group_id,
+        &context.config.group_id,
+        context.config.shared_secret_opt(),
+        context.config.require_signature,
+    );
     let own_echo = same_ident(&manifest.location, &context.config.location);
+    if let Some(reason) = rejected {
+        if !own_echo {
+            store_peer_at(
+                context.paths.sqlite.clone(),
+                &context.conflicts,
+                &manifest,
+                payload,
+                Some(&reason),
+                context.clock.now_utc(),
+            )
+            .await;
+        }
+        log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
+        return;
+    }
     let our_host = context.config.archives_url();
     let self_host = same_host(&manifest.file_server_host, &our_host);
-    let sig_rejected = match protocol::verify_bytes(payload, context.config.shared_secret_opt()) {
-        SignatureVerdict::Valid | SignatureVerdict::NotRequired => None,
-        SignatureVerdict::Missing if !context.config.require_signature => None,
-        SignatureVerdict::Missing => Some("rejected: 清单未签名而本站要求签名".to_string()),
-        SignatureVerdict::Mismatch => Some("rejected: 清单签名校验不通过".to_string()),
-    };
-    if self_host && !own_echo && sig_rejected.is_none() {
+    if self_host && !own_echo {
         if forget_stored_self_at(context.paths.sqlite.clone(), &manifest.location, &our_host).await {
             context.conflicts.clear_dbnums_overlap(&manifest.location);
         }
@@ -1223,7 +1238,7 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
         log::debug!("relay-manifest 忽略本站留在旧 location={} 上的清单", manifest.location);
         return;
     }
-    if own_echo && !group_bad && sig_rejected.is_none() && hosts_differ(&manifest.file_server_host, &our_host) {
+    if own_echo && hosts_differ(&manifest.file_server_host, &our_host) {
         // 重连可能按任意顺序收到旧保留主题和已更名站点的新清单。
         let store = context.store.clone();
         let host = manifest.file_server_host.clone();
@@ -1246,43 +1261,31 @@ pub(crate) async fn handle_incoming_manifest(context: &RelayContext, topic: &str
             &manifest.file_server_host,
             "manifest_on_own_topic",
         );
-    } else if !own_echo && !group_bad && sig_rejected.is_none() && !self_host {
-        context.conflicts.peer_renamed(&context.config.location, &manifest.file_server_host);
     }
-    if own_echo && !group_bad {
+    if own_echo {
         return;
     }
-    let rejected = match (group_bad, sig_rejected) {
-        (false, reason) => reason,
-        (true, None) => Some("rejected: group_mismatch".to_string()),
-        (true, Some(reason)) => Some(format!("{reason}; group_mismatch")),
-    };
-    if !own_echo {
-        let overlap: Vec<u32> = manifest
-            .location_dbs
-            .iter()
-            .copied()
-            .filter(|db| context.config.location_dbs.contains(db))
-            .collect();
-        if overlap.is_empty() {
-            context.conflicts.clear_dbnums_overlap(&manifest.location);
-        } else {
-            context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
-        }
+    context.conflicts.peer_renamed(&context.config.location, &manifest.file_server_host);
+    let overlap: Vec<u32> = manifest
+        .location_dbs
+        .iter()
+        .copied()
+        .filter(|db| context.config.location_dbs.contains(db))
+        .collect();
+    if overlap.is_empty() {
+        context.conflicts.clear_dbnums_overlap(&manifest.location);
+    } else {
+        context.conflicts.record_dbnums_overlap(&manifest.location, &overlap);
     }
     store_peer_at(
         context.paths.sqlite.clone(),
         &context.conflicts,
         &manifest,
         payload,
-        rejected.as_deref(),
+        None,
         context.clock.now_utc(),
     )
     .await;
-    if let Some(reason) = rejected {
-        log::warn!("relay-manifest 来自 {} 的清单被拒收: {reason}", manifest.location);
-        return;
-    }
     let queued = reconcile(context, &manifest).await;
     if queued > 0 {
         log::info!("relay-manifest 来自 {} 的清单对账：{queued} 个文件入收件箱", manifest.location);
@@ -1327,7 +1330,8 @@ async fn store_peer_at(
         let prev = store
             .upsert_peer(&location, &text, outcome, detail.as_deref(), now)
             .map_err(|e| e.to_string())?;
-        if let Some(body) = prev
+        if outcome == "ok"
+            && let Some(body) = prev
             && let Ok(previous) = serde_json::from_str::<Manifest>(&body)
             && hosts_differ(&previous.file_server_host, &incoming_host)
         {
@@ -1748,9 +1752,20 @@ pub(crate) fn peers_snapshot_from(
             }));
             continue;
         };
+        let (outcome, detail) = if same_ident(&manifest.group_id, own_group) {
+            (peer.outcome.clone(), peer.detail.clone())
+        } else {
+            let detail = match peer.detail.as_deref() {
+                Some(text) if text.contains("group_mismatch") => text.to_string(),
+                Some(text) => format!("{text}; group_mismatch"),
+                None => "rejected: group_mismatch".to_string(),
+            };
+            ("rejected".to_string(), Some(detail))
+        };
         let held: BTreeMap<u32, u32> = manifest.held.iter().map(|h| (h.dbnum, h.sesno)).collect();
         let lag: Vec<LagEntry> = own_dbs
             .iter()
+            .filter(|_| outcome == "ok")
             .map(|&dbnum| {
                 let mine = own_watermarks.get(&dbnum).copied();
                 let theirs = held.get(&dbnum).copied();
@@ -1769,30 +1784,20 @@ pub(crate) fn peers_snapshot_from(
             })
             .collect();
         let overlap: Vec<u32> = manifest.location_dbs.iter().copied().filter(|d| own_set.contains(d)).collect();
-        if same_ident(&manifest.location, own_location) {
+        if outcome == "ok" && same_ident(&manifest.location, own_location) {
             warnings.push(ConflictWarning {
                 kind: "duplicate_location".into(),
                 location: manifest.location.clone(),
                 dbnums: Vec::new(),
             });
         }
-        if !overlap.is_empty() {
+        if outcome == "ok" && !overlap.is_empty() {
             warnings.push(ConflictWarning {
                 kind: "dbnums_overlap".into(),
                 location: manifest.location.clone(),
                 dbnums: overlap,
             });
         }
-        let (outcome, detail) = if same_ident(&manifest.group_id, own_group) {
-            (peer.outcome.clone(), peer.detail.clone())
-        } else {
-            let detail = match peer.detail.as_deref() {
-                Some(text) if text.contains("group_mismatch") => text.to_string(),
-                Some(text) => format!("{text}; group_mismatch"),
-                None => "rejected: group_mismatch".to_string(),
-            };
-            ("rejected".to_string(), Some(detail))
-        };
         let behind_count = lag
             .iter()
             .filter(|l| matches!(l.status, PeerLagStatus::Behind | PeerLagStatus::NeverReceived))
@@ -2443,6 +2448,81 @@ mod tests {
         assert_eq!(view["items"][0]["lag"][0]["status"], "behind");
         assert_eq!(view["items"][0]["lag"][1]["status"], "never_received");
         assert_eq!(view["warnings"][0]["kind"], "dbnums_overlap");
+    }
+
+    #[tokio::test]
+    async fn rejected_manifests_are_diagnostics_not_new_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        RelayStore::new(&paths.sqlite).ensure_schema_blocking().unwrap();
+        let mut config = RelayConfig::for_test("scb-main", "site-b");
+        config.location_dbs = vec![6001];
+        config.shared_secret.clear();
+        config.require_signature = false;
+        let context = RelayContext::for_test(Arc::new(config), paths.clone(), Vec::new());
+        let mut m = manifest();
+        m.group_id = "other".into();
+        m.owned.clear();
+        let wire = serde_json::to_vec(&m).unwrap();
+        handle_incoming_manifest(&context, "Sync/E3d/other/manifest/site-a", &wire).await;
+        let peers = load_peers_at(paths.sqlite.clone()).await;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].outcome, "rejected");
+        assert_eq!(pull_all(&context).await, (0, 0));
+        assert!(context.conflicts.as_warnings().is_empty(), "拒收清单改变了实时冲突");
+        let view = peers_snapshot_from(
+            "scb-main", "site-b", &[6001], &BTreeMap::new(), &peers, 300, true, Utc::now(),
+        );
+        assert!(view.warnings.is_empty(), "重新读取拒收清单产生了冲突");
+    }
+
+    #[tokio::test]
+    async fn rejection_cannot_clear_a_live_overlap_or_invent_a_host_flip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RelayPaths::under(dir.path().join("relay"));
+        paths.ensure_dirs().unwrap();
+        RelayStore::new(&paths.sqlite).ensure_schema_blocking().unwrap();
+        let mut config = RelayConfig::for_test("scb-main", "site-b");
+        config.location_dbs = vec![6001];
+        config.shared_secret.clear();
+        config.require_signature = false;
+        let context = RelayContext::for_test(Arc::new(config), paths.clone(), Vec::new());
+        let mut m = manifest();
+        m.owned.clear();
+        let topic = "Sync/E3d/scb-main/manifest/site-a";
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        assert_eq!(context.conflicts.as_warnings().len(), 1);
+        let host = m.file_server_host.clone();
+        m.group_id = "other".into();
+        m.location_dbs.clear();
+        m.file_server_host = context.config.archives_url();
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        let warnings = context.conflicts.as_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].kind, "dbnums_overlap");
+        assert_eq!(pull_all(&context).await, (0, 0));
+        m.group_id = "scb-main".into();
+        m.file_server_host = host;
+        handle_incoming_manifest(&context, topic, &serde_json::to_vec(&m).unwrap()).await;
+        assert!(context.conflicts.as_warnings().is_empty());
+    }
+
+    #[test]
+    fn snapshot_rechecks_group_before_deriving_warnings() {
+        let m = manifest();
+        let peer = StoredPeer {
+            location: m.location.clone(),
+            manifest: serde_json::to_string(&m).unwrap(),
+            outcome: "ok".into(),
+            detail: None,
+            received_at: m.generated_at.clone(),
+        };
+        let view = peers_snapshot_from(
+            "new-group", &m.location, &[6001], &BTreeMap::new(), &[peer], 300, true, Utc::now(),
+        );
+        assert!(view.warnings.is_empty(), "其他组不能声明本组重名或自有库冲突");
+        assert_eq!(serde_json::to_value(view).unwrap()["items"][0]["outcome"], "rejected");
     }
 
     #[tokio::test]

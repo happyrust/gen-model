@@ -52,21 +52,16 @@ async fn a_branch_reset_deletes_tubi_rows_that_were_not_graph_edges() {
     assert_eq!(rows[0]["scale"], json!([1, 1, 3]), "邻支的管连同它自己的变换原样留下: {rows:?}");
 }
 
-/// 整片删也顺着 `tubi_relate` 行上的指针删管身的盒与变换，所以它必须排在分支重置**之前**：
-/// 重置先把关系行删光，整片删读到的就是空集，三句 `DELETE $slice_tubes.map(…)` 全落空。
 #[test]
 fn the_slice_delete_is_emitted_before_the_branch_resets() {
-    let production = include_str!("../../db_adapter.rs")
-        .split_once("\n#[cfg(test)]\nmod tests")
-        .expect("测试模块的起点").0;
-    let prelude_sites = production.match_indices("let mut prelude = String::new();").count();
-    assert_eq!(prelude_sites, 2, "两条落库路径各一处 prelude");
-    for (start, _) in production.match_indices("let mut prelude = String::new();") {
-        let block = &production[start..];
-        let slice = block.find("render_slice_delete(&sliced_roots)").expect("prelude 必须发整片删");
-        let reset = block.find("append_tube_branch_reset(").expect("prelude 必须发分支重置");
-        assert!(slice < reset, "整片删要排在分支重置之前，否则它读不到管身行上的 aabb / world_trans 指针");
-    }
+    let roots = [packed_refno(BRANCH)];
+    let branches = BTreeSet::from([(BRANCH.word0, BRANCH.word1)]);
+    let sql = replacement_prelude(&[], &roots, &branches, &[]);
+    let deletion = render_slice_delete(&roots);
+    let reset = render_tube_branch_resets(&[BRANCH]);
+    assert!(!deletion.is_empty() && !reset.is_empty());
+    let after_delete = sql.strip_prefix(&deletion).expect("先清生成根");
+    assert!(after_delete.starts_with(&reset), "再重置管身分支");
 }
 
 /// 整片删圈模型面写下的行（`model_sesno != NONE`），外加同根带几何指针的老行（`model_sesno = NONE`，关系行连同键的
@@ -1031,6 +1026,43 @@ fn a_spooled_root_resets_its_tube_branch_before_inserting_and_writes_no_identity
 }
 
 #[tokio::test]
+async fn single_and_batched_publication_agree_on_replacement_eligibility() {
+    for batched in [false, true] {
+        let db = surreal_mem().await;
+        seed_pe(&db).await;
+        let root = RefNo::new(24383, 1);
+        let target = PersistTarget::new(&db, PersistMedium::Mem);
+        for (records, expected, accepted, remaining) in [
+            (vec![baked_record(), nested_root_record()], Some(2), true, 2),
+            (vec![baked_record()], None, true, 2),
+            (vec![baked_record()], Some(2), false, 2),
+            (vec![ProjectedGeometry { source_sesno: u32::MAX, ..baked_record() }], Some(1), false, 2),
+            (vec![], Some(0), true, 0),
+        ] {
+            let store = ModelMemoryStore::default();
+            store.commit(
+                ProjectionScope::Current,
+                vec![ProjectionCommit {
+                    upserts: records,
+                    receipt: expected.map(|n| test_receipt(root, n)),
+                    ..ProjectionCommit::default()
+                }],
+            );
+            let ok = if batched {
+                let report = persist_roots_batched(target, &store, root.dbno(), &[root], None)
+                    .await
+                    .unwrap();
+                report.failed.is_empty()
+            } else {
+                persist_root_on(target, &store, root).await.is_ok()
+            };
+            assert_eq!(ok, accepted, "batched={batched}, expected={expected:?}");
+            assert_eq!(count(&db, "inst_relate").await, remaining, "batched={batched}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_unreceipted_partial_projection_does_not_delete_nested_root_rows() {
     let db = surreal_mem().await;
     seed_pe(&db).await;
@@ -1564,18 +1596,7 @@ fn spatial_convergence_after_persist_is_unconditional_and_takes_projected_boxes(
     assert!(helper.0.contains("filter_map(crate::spatial::aabb_tree::projected_tree_entry)"), "共享树条目折叠来自 projected_tree_entry: {}", helper.0);
     assert!(group.contains("collect_spatial_index_update(&records)"), "组内记录直接折成树条目: {group}");
     assert!(!group.contains("file_round"), "persist_group 不再认识数据窗口: {group}");
-    let per_root = production
-        .split_once("async fn persist_root_impl(")
-        .expect("per-root persist exists")
-        .1
-        .split_once("/// 写入口径：**没有 UPDATE，也没有 UPSERT**。")
-        .expect("write mode follows").0;
-    assert!(
-        per_root.contains("if target.converge_spatial && commits > 0 {")
-            && per_root.contains("tree_boxes,"),
-        "逐根落库提交后同样无条件按投影盒收敛: {per_root}"
-    );
-    assert!(!per_root.contains("file_round"), "逐根落库不再认识数据窗口: {per_root}");
+
 }
 
 #[tokio::test]

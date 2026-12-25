@@ -93,6 +93,22 @@ fn rotation_differs(p: [f64; 4], q: [f64; 4], tolerance: f64, path: &str) -> Opt
     (worst > tolerance).then(|| format!("{path}: {p:?} vs {q:?}（不分符号，分量最大差 {worst}）"))
 }
 
+pub(super) fn same_world_rotation(a: &Value, b: &Value) -> bool {
+    match (quaternion(a), quaternion(b)) {
+        (Some(left), Some(right)) => rotation_differs(left, right, 1e-6, "world_trans_d.rotation").is_none(),
+        _ => false,
+    }
+}
+
+#[test]
+fn world_rotation_accepts_roundoff_and_sign_but_rejects_another_orientation() {
+    let a = serde_json::json!([0.7372773, -0.6755902, -4.1367967e-17, 4.5145215e-17]);
+    let b = serde_json::json!([-0.7372773, 0.6755902, 4.136797e-17, -4.5145215e-17]);
+    assert!(same_world_rotation(&a, &b));
+    assert!(!same_world_rotation(&a, &serde_json::json!([0, 0, 0, 1])));
+    assert!(!same_world_rotation(&a, &Value::Null));
+}
+
 pub fn records_differ(before: &[Value], after: &[Value], tolerance: f64) -> Option<String> {
     if before.len() != after.len() {
         return Some(format!("行数 {} vs {}", before.len(), after.len()));
@@ -201,6 +217,9 @@ pub fn check_increment_budget(run_dir: &Path, case: &Case) {
     let script = repo().join("scripts/increment_budget.py");
     let out = run_dir.join("budget.json");
     let mut command = Command::new(crate::harness::python_exe());
+    command
+        .env_remove("AIOS_REPLAY_TICKET_FILE")
+        .env_remove("PLANT_SITE_TICKET_SECRET");
     command.arg(&script).arg("collect").arg(run_dir);
     if case.registry.iter().any(|id| id == "INC-I04")
         && std::env::var("AIOS_REPLAY_CHECK_LOCAL_I04").as_deref() == Ok("1")

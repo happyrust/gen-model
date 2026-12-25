@@ -2497,12 +2497,9 @@ async fn recompute_dbnum_room_edges_now_inner(
     .await
     {
         Ok(report)
-            if report.failed.is_empty() && {
-                // 覆盖面自证（与 `batch_worker::n` 同义）：
-                let covered: std::collections::HashSet<_> =
-                    report.covered_roots.iter().copied().collect();
-                roots.iter().all(|root| covered.contains(root))
-            } =>
+            if report.failed.is_empty()
+                && room_recompute_uncovered(Some(&roots), &report.covered_roots)
+                    .is_some_and(|missing| missing.is_empty()) =>
         {
             numbers.note_report(&report);
             // 整库算齐：盖章（`Aligned`）并把「按别代写过」的杂记清空，与 task_end 同一笔纪律。

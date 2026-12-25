@@ -740,7 +740,7 @@ async fn run_cycle(
     state: &mut RelayState,
 ) -> anyhow::Result<CycleReport> {
     let force = !state.index_bootstrapped && !paths.sqlite.exists();
-    let scan = db_index::rebuild_file_index(paths, probe_cache, project_roots, force).await?;
+    let scan = db_index::rebuild_file_index(paths, probe_cache, project_roots, force, &config.location_dbs).await?;
     state.index_bootstrapped = true;
     log::debug!("relay-sync db_index: scanned={} skipped={} db_files={}", scan.scanned, scan.skipped, scan.db_files);
 
@@ -1216,7 +1216,7 @@ mod tests {
         let store = RelayStore::new(&paths.sqlite);
         store.ensure_schema_blocking().unwrap();
         let roots = vec![("SCB".to_string(), project_root)];
-        let scan = db_index::prescan_roots(&store, &cache, &roots, false);
+        let scan = db_index::prescan_roots(&store, &cache, &roots, false, &[]);
         assert_eq!(scan.db_files, 1);
         store.set_watermark(6000, "scb6000_0001", 7, None).unwrap();
 
@@ -1257,7 +1257,7 @@ mod tests {
         let store = RelayStore::new(&paths.sqlite);
         store.ensure_schema_blocking().unwrap();
         let roots = vec![("SCB".to_owned(), root)];
-        assert_eq!(db_index::prescan_roots(&store, &ProbeCacheHandle::default(), &roots, false).db_files, 1);
+        assert_eq!(db_index::prescan_roots(&store, &ProbeCacheHandle::default(), &roots, false, &[]).db_files, 1);
         store.set_watermark(6000, name, 7, None).unwrap();
         let mut config = RelayConfig::for_test("scb-main", "site-a");
         config.location_dbs = vec![6000];
