@@ -117,3 +117,19 @@ enabled = false
         try { if (-not $parent.HasExited) { $parent.Kill() } } catch { }
     }
 }
+Test '启动回执：只发布完整 UTF-8 文件，冲突时保留原件并清理临时文件' {
+    $dir = New-TestDir 'spawn-receipt'
+    foreach ($leaf in 'frontend.spawn.json','frontend.spawn.err.txt') {
+        $p = Join-Path $dir $leaf
+        $body = '{"wrapperPid":313,"log":"中文 目录"}'
+        Write-SpawnReceipt $p $body
+        $hold = [IO.File]::Open($p, 'Open', 'Read', 'None')
+        try {
+            $failed = $false
+            try { Write-SpawnReceipt $p '不可覆盖' } catch { $failed = $true }
+            Assert-True $failed '同名回执不能被另一个启动器替换'
+        } finally { $hold.Dispose() }
+        Assert-Equal $body ([IO.File]::ReadAllText($p, [Text.Encoding]::UTF8)) '已有回执未改动'
+        Assert-Equal 0 @(Get-ChildItem -LiteralPath $dir -Force -Filter '*.tmp').Count '没有遗留临时文件'
+    }
+}

@@ -2592,6 +2592,17 @@ public static class StackMemJob {
 # 内部命令：真正把一个服务起起来。up 通过「另开一个隐藏的 PowerShell」来调它，
 # 这样长命的服务进程不会继承调用方的输出管道（否则调用方永远等不到输出结束）。
 # 这里再经 cmd 把服务的输出接到日志文件，并且给一份明确列出的环境变量。
+function Write-SpawnReceipt([string]$Path, [string]$Text) {
+    # 父进程以文件出现为完成信号。先关写句柄，再在同目录发布，不能依赖 sleep 避免读写冲突。
+    $draft = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($draft, $Text, $script:Utf8NoBom)
+        [System.IO.File]::Move($draft, $Path)
+    } finally {
+        if ([System.IO.File]::Exists($draft)) { [System.IO.File]::Delete($draft) }
+    }
+}
+
 function Invoke-Spawn($Cfg, [string]$Name) {
     $resultFile = Join-Path $Cfg.RunDir "$Name.spawn.json"
     $errorFile = Join-Path $Cfg.RunDir "$Name.spawn.err.txt"
@@ -2617,9 +2628,9 @@ function Invoke-Spawn($Cfg, [string]$Name) {
         $process = [System.Diagnostics.Process]::Start($psi)
         $wrapper = Get-ProcInfo $process.Id
         $doc = [ordered]@{ wrapperPid = $process.Id; wrapperTicks = (Get-ProcTicks $wrapper); log = $spec.Log }
-        [System.IO.File]::WriteAllText($resultFile, ($doc | ConvertTo-Json), $script:Utf8NoBom)
+        Write-SpawnReceipt $resultFile ($doc | ConvertTo-Json)
     } catch {
-        try { [System.IO.File]::WriteAllText($errorFile, $_.Exception.Message, $script:Utf8NoBom) } catch { }
+        try { Write-SpawnReceipt $errorFile $_.Exception.Message } catch { }
     }
 }
 
@@ -3614,7 +3625,6 @@ function Start-StackService($Cfg, $State, [string]$Name, [int]$Index, [int]$Tota
         Stop-Stack "$title 没能起来：$message" 4
     }
     if (-not (Test-Path -LiteralPath $resultFile)) { Stop-Stack "$title 没能起来：40 秒内没有等到启动结果（$resultFile）" 4 }
-    Start-Sleep -Milliseconds 200
     $spawn = ConvertFrom-JsonSafe ([System.IO.File]::ReadAllText($resultFile, [System.Text.Encoding]::UTF8))
     $wrapperPid = [int](Get-Prop $spawn 'wrapperPid')
     $wrapperTicks = [string](Get-Prop $spawn 'wrapperTicks')
