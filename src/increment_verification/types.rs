@@ -108,6 +108,8 @@ pub struct Scope {
     pub removed_roots: Set,
     #[serde(default)]
     pub window_recorded: bool,
+    #[serde(skip)]
+    pub(super) no_model_work: bool,
 }
 
 impl Scope {
@@ -154,6 +156,14 @@ impl Scope {
         plan: &crate::model_domain::model_update_plan::ModelUpdatePlan,
     ) {
         use crate::model_domain::unit_rollup::{NetOp, merge_net_change_details};
+        self.no_model_work = plan.window_planned
+            && plan.credential_advance_degraded.is_none()
+            && plan.units.is_empty()
+            && plan.transform_units.is_empty()
+            && plan.work_items.iter().all(|item| {
+                item.action.is_room_recalc()
+                    || item.action == crate::model_domain::model_update_plan::ModelWorkAction::RoomOnly
+            });
         self.window_recorded = true;
         self.changed.extend(
             merge_net_change_details(range)

@@ -16,6 +16,12 @@ python site_console.py --config $env:INCR_SUITE_LOCAL_CONFIG --target sample --s
 
 查看[项目配置与操作步骤](../../../docs/guides/rvm-increment-verification.md#site-copy)和[两项目验收矩阵](../../../tasks/pml-increment-correctness.md)。只看历史时，用 `--review <20位会话编号>` 替代 `--scan`。旧的固定用例、原地修改和空库方案不适用于此入口。
 
+## G03 顶点保存与恢复
+
+使用新建的隔离测试副本。V2、V3 都用 PLOO 局部坐标。执行前检查两点 X 为 −150 mm，Y 分别为 150 和 −150 mm，Z 为 0。变更后 X 为 −350，恢复后 X 为 −150。宏必须在写入前和保存后回读同一对 RefNo、名称及坐标。缺失基线、同名换件、世界坐标或恢复前状态不符均不能验收。检查在收到日志后进行，无法替代写入前确认副本和基线。
+
+历史链 ams8000-room-structure-chain 的 1932、1936 保存使用了错误坐标，恢复后 X 为 8803。该段仅用于同源全量对照，不能充当新版宏的 Design 实测。回执异常时先核实已保存的会话，不自动重发 SAVEWORK。
+
 ## 2026-11-12 起的跑法：只在私有副本上跑
 
 现在用这一节。再往下的「AMS 原地运行入口」（`Run-AmsIncrementInPlace.ps1`）会通过 E3D TTY **写正式工程**，是 10-29 的做法，

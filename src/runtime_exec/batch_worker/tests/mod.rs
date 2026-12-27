@@ -125,6 +125,13 @@ fn verification_receipt_separates_data_subwindows_and_failed_commits() {
     assert_eq!(state(&mut result, true, false), Delivery::Partial);
     result.model_progress.model_deferred_roots = Some(1);
     assert_eq!(state(&mut result, true, true), Delivery::Partial);
+    result.model_progress = Default::default();
+    result.model_execution.stamped = true;
+    let skipped = Receipt { job_key: None, ..receipt };
+    result.record_verification(skipped, true, true);
+    let saved = result.rvm_verification.unwrap();
+    assert_eq!(saved.delivery, Delivery::Skipped);
+    assert!(saved.reason.is_some());
 }
 
 mod part1;

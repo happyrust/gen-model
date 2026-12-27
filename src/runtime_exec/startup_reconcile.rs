@@ -154,6 +154,28 @@ enum StartupTargetLookup {
 
 pub(crate) use aios_increment::reconcile::startup_reconcile_result;
 
+/// The registry snapshot can land between the data and model commits of
+/// the same window. Recheck under the writer lock before scheduling catch-up.
+async fn enqueue_watermark_gap(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    increment: &IncrementHost,
+    found: &DiscoveredBatch,
+) -> anyhow::Result<Option<crate::runtime_exec::increment_host::EnqueueOutcome>> {
+    let Ok(_guard) = crate::store_ops::commit_locks::try_lock_dbnum_task(found.dbnum) else {
+        return Ok(None);
+    };
+    let Some(current) = aios_increment::dbnum_state::read_row_on(db, found.dbnum).await? else {
+        return Ok(None);
+    };
+    if current.applied_sesno != Some(found.applied_sesno)
+        || current.model_sesno.unwrap_or(0).max(0) != found.model_start_sesno.unwrap_or(0)
+        || increment.is_batch_running(found.dbnum)
+    {
+        return Ok(None);
+    }
+    Ok(Some(increment.enqueue(found, false)))
+}
+
 async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) -> StartupCoverage {
     let mut coverage = StartupCoverage {
         scope: if increment.watch_active() {
@@ -438,7 +460,19 @@ async fn reconcile_model_coverage_at_startup_inner(increment: &IncrementHost) ->
         if super::increment_host::rebuild::covers_startup(increment, &found) {
             continue;
         }
-        let outcome = increment.enqueue(&found, false);
+        let outcome = if generator_plan.is_some() {
+            increment.enqueue(&found, false)
+        } else {
+            match enqueue_watermark_gap(&aios_core::SUL_DB, increment, &found).await {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
+                Err(error) => {
+                    unreadable += 1;
+                    log::warn!("启动模型恢复复核水位失败 dbnum={dbnum}: {error:#}");
+                    continue;
+                }
+            }
+        };
         if outcome.outcome != Enqueued::AlreadyCovered {
             enqueued += 1;
         }
@@ -695,7 +729,18 @@ pub(crate) async fn reconcile_model_catch_up_for(
             regen_roots: Vec::new(),
             catalogue_stamps: BTreeMap::new(),
         };
-        let outcome = increment.enqueue(&found, false);
+        let outcome = match enqueue_watermark_gap(&aios_core::SUL_DB, increment, &found).await {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => {
+                skip("该库正在处理或水位已变化，下一次按最新水位复核");
+                continue;
+            }
+            Err(error) => {
+                log::warn!("模型补偿复核水位失败 dbnum={dbnum}: {error:#}");
+                skip("无法确认当前水位，本次未安排补算");
+                continue;
+            }
+        };
         if outcome.outcome == Enqueued::AlreadyCovered {
             skip("队列里已有覆盖它的任务");
             continue;
@@ -730,6 +775,43 @@ pub(crate) async fn reconcile_model_catch_up_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_does_not_requeue_a_window_that_finished_during_the_scan() -> anyhow::Result<()> {
+        let db = crate::runtime_exec::table_parity::fresh_mem_db("recovery", "late_scan").await?;
+        let increment = IncrementHost::for_tests();
+        let found = DiscoveredBatch {
+            project: "Fixture".into(),
+            dbnum: 7123,
+            db_type: "DESI".into(),
+            phase: DataPhase::Design,
+            epoch_id: 0,
+            intent: BatchIntent::ModelOnly,
+            model_start_sesno: Some(725),
+            path: "test7123_0001".into(),
+            file_name: "test7123_0001".into(),
+            applied_sesno: 727,
+            file_latest_sesno: 727,
+            previous_observed_sesno: 727,
+            first_pending_sesno_time: None,
+            file_latest_sesno_time: None,
+            reinit_requested: false,
+            regen_roots: Vec::new(),
+            catalogue_stamps: BTreeMap::new(),
+        };
+        let writer = crate::store_ops::commit_locks::lock_dbnum_task(found.dbnum).await;
+        db.query("CREATE dbnum_watermark:7123 SET dbnum=7123, applied_sesno=727, model_sesno=725;")
+            .await?.check()?;
+        assert!(enqueue_watermark_gap(&db, &increment, &found).await?.is_none());
+        db.query("UPDATE dbnum_watermark:7123 SET model_sesno=727;").await?.check()?;
+        drop(writer);
+        assert!(enqueue_watermark_gap(&db, &increment, &found).await?.is_none());
+        assert!(increment.snapshot().is_empty());
+        db.query("UPDATE dbnum_watermark:7123 SET model_sesno=725;").await?.check()?;
+        assert!(enqueue_watermark_gap(&db, &increment, &found).await?.is_some());
+        assert_eq!(increment.snapshot().len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn durable_watermark_gap_becomes_model_only_recovery_window() {

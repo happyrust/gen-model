@@ -154,6 +154,7 @@ impl DataBatchTaskResult {
             } else if !self.confirmed_delivery() && !truncated {
                 Delivery::Partial
             } else if receipt.job_key.is_none() && self.units.is_empty() {
+                receipt.reason = Some("本批未生成模型或清理删除对象，无需 RVM 校核".into());
                 Delivery::Skipped
             } else {
                 Delivery::Expected

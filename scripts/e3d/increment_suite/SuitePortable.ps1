@@ -793,26 +793,50 @@ function Get-SuiteSavedEvidenceError {
         $east = if ($restore) { -150 } else { -350 }
         $north = @(150,-150)
         $up = 0
+        # V2、V3 在保存前后都必须是同一顶点，不能用同名重建或世界坐标充当恢复证据。
+        $baseline = ''
+        foreach ($i in 0,1) {
+            $name = [regex]::Escape($names[$i].Groups[1].Value)
+            $ref = [regex]::Escape($refs[$i].Groups[1].Value)
+            $prior = [regex]::Matches($parts[0], "(?im)^[ \t]*Ref[ \t]+=?$ref[ \t]*\r?\n[ \t]*Name[ \t]+$name[ \t]*\r?\n[ \t]*(Pos(?:ition)?[ \t]+[^\r\n]+)")
+            if ($prior.Count -ne 1) { return "$leaf 保存前缺少同一顶点的唯一引用号、名称或位置" }
+            $baseline += $prior[0].Groups[1].Value + [Environment]::NewLine
+        }
     }
     # PAVE 在部分 Design 版本中只打印 PLOO 平面的 E/N。跨房设备必须明确给出高度。
     $number = '([+-]?\d+(?:\.\d+)?)[ \t]*(?:mm)?'
     $height = "[ \t]+([UD])[ \t]*$number"
     if ($kind -eq 'pave_move') { $height = "(?:$height)?" }
-    $positions = [regex]::Matches($parts[1], "(?im)^[ \t]*Pos(?:ition)?[ \t]+([EW])[ \t]*$number[ \t]+([NS])[ \t]*$number$height(?:[ \t]+WRT[ \t]+[^\r\n]+)?[ \t]*\r?$")
+    $wrt = if ($kind -eq 'pave_move') { '' } else { '(?:[ \t]+WRT[ \t]+[^\r\n]+)?' }
+    $pattern = "(?im)^[ \t]*Pos(?:ition)?[ \t]+([EW])[ \t]*$number[ \t]+([NS])[ \t]*$number$height$wrt[ \t]*\r?$"
+    $positions = [regex]::Matches($parts[1], $pattern)
+    if ($kind -eq 'pave_move') {
+        $previous = [regex]::Matches($baseline, $pattern)
+        if ($previous.Count -ne 2) { return "$leaf 顶点基线不是局部毫米坐标" }
+    }
     if ($positions.Count -ne $expected) { return "$leaf 缺少完整的毫米坐标回读" }
     for ($i = 0; $i -lt $expected; $i++) {
         if ($positions[$i].Index -lt $names[$i].Index -or
             ($i + 1 -lt $expected -and $positions[$i].Index -gt $refs[$i+1].Index)) {
             return "$leaf 坐标与回读对象顺序不一致"
         }
-        $axes = $positions[$i].Groups
-        $wanted = @($east, $north[$i], $up)
-        for ($j = 0; $j -lt 3; $j++) {
-            if ($j -eq 2 -and $kind -eq 'pave_move' -and -not $axes[6].Success) { continue }
-            $v = [double]::Parse($axes[2*$j+2].Value, [Globalization.CultureInfo]::InvariantCulture)
-            if ($axes[2*$j+1].Value -match '[WSD]') { $v = -$v }
-            if ([math]::Abs($v - $wanted[$j]) -gt 0.5) {
-                return "$leaf 保存后坐标不符，$($names[$i].Groups[1].Value) 应为 $($wanted -join ', ') mm"
+        $readings = @($positions[$i])
+        if ($kind -eq 'pave_move') { $readings += $previous[$i] }
+        for ($k = 0; $k -lt $readings.Count; $k++) {
+            $axes = $readings[$k].Groups
+            $wanted = @($east, $north[$i], $up)
+            $phase = '保存后'
+            if ($k -eq 1) {
+                $wanted[0] = if ($restore) { -350 } else { -150 }
+                $phase = '保存前'
+            }
+            for ($j = 0; $j -lt 3; $j++) {
+                if ($j -eq 2 -and $kind -eq 'pave_move' -and -not $axes[6].Success) { continue }
+                $v = [double]::Parse($axes[2*$j+2].Value, [Globalization.CultureInfo]::InvariantCulture)
+                if ($axes[2*$j+1].Value -match '[WSD]') { $v = -$v }
+                if ([math]::Abs($v - $wanted[$j]) -gt 0.5) {
+                    return "$leaf $($phase)坐标不符，$($names[$i].Groups[1].Value) 应为 $($wanted -join ', ') mm"
+                }
             }
         }
     }

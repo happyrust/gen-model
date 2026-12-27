@@ -226,6 +226,23 @@ impl Frozen {
         {
             return None;
         }
+        // Empty receipts alone are insufficient: deletions have no generated units.
+        if !model_only
+            && self.scope.no_model_work
+            && self.scope.problems.is_empty()
+            && self.scope.roots.is_empty()
+            && self.scope.targets.is_empty()
+            && self.scope.removed_roots.is_empty()
+            && job.regen_roots.is_empty()
+            && result.units.is_empty()
+            && result.model_progress.model_scope
+                == Some(aios_increment::model_completion::ModelScope::Window)
+            && result.model_progress.complete()
+            && result.model_progress.model_pending_reason.is_none()
+            && result.model_progress.model_deferred_roots.unwrap_or_default() == 0
+        {
+            return None;
+        }
         if result
             .model_progress
             .model_deferred_roots
@@ -574,6 +591,85 @@ mod tests {
         let source = FrozenSource::from_commit_token_json(&ticket.source_token)?;
         assert_eq!(source.target_sesno(), 727);
         Ok(())
+    }
+
+    #[test]
+    fn completed_no_geometry_plan_skips_rvm_but_retains_cleanup_and_uncertainty() {
+        use crate::model_domain::model_update_plan::{ModelUpdatePlan, ModelWorkAction, ModelWorkItem};
+        use aios_increment::model_completion::{ModelExecution, ModelScope};
+        let job = FrozenBatch {
+            task_id: "rename".into(),
+            project: "Fixture".into(),
+            dbnum: 8000,
+            db_type: "DESI".into(),
+            phase: aios_increment::DataPhase::Design,
+            epoch_id: 1,
+            intent: BatchIntent::ApplyWindow,
+            model_start_sesno: None,
+            path: PathBuf::new(),
+            file_name: String::new(),
+            start_sesno: 1938,
+            end_sesno: 1940,
+            previous_observed_sesno: 1937,
+            frozen_source_token: None,
+            reinit_cause: None,
+            regen_roots: vec![],
+            catalogue_stamps: Default::default(),
+        };
+        let mut result =
+            crate::runtime_exec::batch_worker::failed_window_result(&job, &mut vec![], "test");
+        let data = result.batch.as_mut().unwrap();
+        data.status = BatchStatus::Applied;
+        data.start_sesno = 1938;
+        data.end_sesno = 1940;
+        data.model_base_sesno = Some(1937);
+        result.model_phase = crate::runtime_exec::batch_worker::ModelPhase::Executed;
+        result.model_progress.model_scope = Some(ModelScope::Window);
+        result.model_progress.model_execution = Some(ModelExecution::Complete);
+        let ticket = |plan: &ModelUpdatePlan, result: &DataBatchTaskResult| {
+            let mut scope = Scope::default();
+            scope.record_window(&Default::default(), plan);
+            let frozen = Frozen {
+                site: Service::new("Fixture", "ALL", "test"),
+                policy: test_ticket().policy,
+                dependencies: Default::default(),
+                scope,
+                source: None,
+                session_seal: None,
+            };
+            frozen.outbox(&job, Some(1940), result)
+        };
+        let mut plan = ModelUpdatePlan::default();
+        assert!(ticket(&plan, &result).is_some());
+        plan.window_planned = true;
+        assert!(ticket(&plan, &result).is_none());
+        plan.credential_advance_degraded = Some("unresolved".into());
+        assert!(ticket(&plan, &result).is_some());
+        plan.credential_advance_degraded = None;
+        result.model_progress.model_execution = Some(ModelExecution::Failed);
+        assert!(ticket(&plan, &result).is_some());
+        result.model_progress.model_execution = Some(ModelExecution::Complete);
+        plan.cross_db_elements.insert(8001, vec!["24385/7".into()]);
+        assert!(ticket(&plan, &result).is_some());
+        plan.cross_db_elements.clear();
+        plan.work_items.push(ModelWorkItem {
+            dbnum: 8000,
+            db_type: "DESI".into(),
+            source_end_sesno: 1940,
+            action: ModelWorkAction::DeleteCleanup,
+            target_refno: "24384/103787".into(),
+            noun: "FRMW".into(),
+        });
+        plan.work_items[0].action = ModelWorkAction::RoomOnly;
+        assert!(ticket(&plan, &result).is_none());
+        for action in [ModelWorkAction::Transform, ModelWorkAction::RegenRoot] {
+            plan.work_items[0].action = action;
+            assert!(ticket(&plan, &result).is_some());
+        }
+        plan.work_items[0].action = ModelWorkAction::DeleteCleanup;
+        let key = ticket(&plan, &result).expect("deletions require residual checks");
+        let saved = store::ticket(&key.job_key, &key.payload).unwrap();
+        assert!(saved.scope.removed_roots.contains("24384/103787"));
     }
 
     #[test]
