@@ -10,9 +10,10 @@ const data = useDataStore();
   <ModalFrame id="db-write-modal" role="alertdialog" labelledby="db-write-title" describedby="db-write-target" size="modal-lg" @close="data.settleAsk(false)">
     <div class="modal-head"><h2 id="db-write-title">{{ data.ask.title }}</h2></div>
     <div class="modal-body">
-      <p id="db-write-target" class="modal-desc">用 <b>root</b> 账号在这里执行：{{ data.ask.target }}</p>
+      <p id="db-write-target" class="modal-desc"><b v-if="data.ask.actionLabel">目标旧库：</b><template v-else>用 <b>root</b> 账号在这里执行：</template>{{ data.ask.target }}</p>
       <p v-if="data.ask.warn" class="db-banner warn">{{ data.ask.warn }}</p>
       <p v-if="data.ask.migration" class="card-note">将迁移 {{ data.ask.statements.length }} 张表，表名和操作会记入审计。</p>
+      <p v-else-if="data.ask.actionLabel" class="card-note">请核对以下操作。代理会记录本次请求和执行结果。</p>
       <p v-else class="card-note">将要执行 {{ data.ask.statements.length }} 条语句（会记进审计）：</p>
       <ol class="db-ask-list">
         <li v-for="(s, i) in data.ask.statements" :key="i"><pre class="db-code">{{ s }}</pre></li>
@@ -20,7 +21,7 @@ const data = useDataStore();
     </div>
     <div class="modal-foot">
       <button id="db-write-cancel" @click="data.settleAsk(false)">取消</button>
-      <button id="db-write-ok" class="danger-solid" @click="data.settleAsk(true)">{{ data.ask.migration ? '确认迁移' : '以 root 执行' }}</button>
+      <button id="db-write-ok" class="danger-solid" @click="data.settleAsk(true)">{{ data.ask.actionLabel || (data.ask.migration ? '确认迁移' : '以 root 执行') }}</button>
     </div>
   </ModalFrame>
 </template>

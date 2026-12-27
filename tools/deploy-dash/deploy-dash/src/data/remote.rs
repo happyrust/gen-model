@@ -1714,7 +1714,7 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::RebuildRooms => JobKind::RebuildRooms,
         JobKindName::ReinitMeta => JobKind::ReinitMeta,
         // 新建站点（规范 042）：桌面端这一版还不管多站点，和不认识的任务一样对待
-        JobKindName::CreateSite | JobKindName::DbMigration | JobKindName::Unknown => return None,
+        JobKindName::CreateSite | JobKindName::DbMigration | JobKindName::DbLegacyExport | JobKindName::Unknown => return None,
     })
 }
 

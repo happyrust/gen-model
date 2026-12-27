@@ -37,6 +37,8 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
         ["v1", "db", "info" | "tables" | "table" | "records" | "count" | "record" | "storage-version"] => "GET",
         ["v1", "db", "query" | "write"] | ["v1", "db", "storage-version", "stamp"] => "POST",
         ["v1", "db", "migration", "connect" | "compare" | "start" | "disconnect"] => "POST",
+        ["v1", "db", "legacy-export", "preview" | "start" | "cancel" | "recover"] => "POST",
+        ["v1", "db", "legacy-export", "progress"] => "GET",
         _ => return None,
     })
 }
@@ -68,6 +70,9 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         ("POST", ["v1", "db", "write"]) => write(sh, site, req).await,
         ("POST", ["v1", "db", "migration", action @ ("connect" | "compare" | "start" | "disconnect")]) =>
             crate::db_migration::handle(sh, site, req, action).await,
+        ("POST", ["v1", "db", "legacy-export", action @ ("preview" | "start" | "cancel" | "recover")])
+        | ("GET", ["v1", "db", "legacy-export", action @ "progress"]) =>
+            crate::db_legacy_export::handle(sh, site, req, action).await,
         (_, s) => match method_allow(s) {
             Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),
             None => err(404, code::NOT_FOUND, "没有这个端点"),

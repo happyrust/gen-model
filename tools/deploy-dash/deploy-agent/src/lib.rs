@@ -18,6 +18,7 @@ pub mod config;
 pub mod config_apply;
 pub mod db_access;
 pub mod db_admin;
+mod db_legacy_export;
 mod db_migration;
 pub mod db_mock;
 pub mod e3d_list;

@@ -86,6 +86,11 @@ pub struct JobTable {
     by_backend: HashMap<u64, u64>,
 }
 
+// 未处置的提交回执不能被任务表裁剪或日志保留期回收。
+fn mirror_pending(info: &JobInfo) -> bool {
+    info.legacy_export.as_ref().is_some_and(|r| r.progress.cleanup_pending || r.progress.commit == proto::MirrorCommit::Unknown)
+}
+
 // 代理重启或执行器异常退出时，保留已完成的表和最后一次确认的计数。
 fn interrupt_migration(info: &mut JobInfo) {
     use proto::DbMigrationState as State;
@@ -123,11 +128,19 @@ impl JobTable {
         let next_id = infos.last().map(|i| i.id + 1).unwrap_or(1);
         let mut table = JobTable { dir, jobs: BTreeMap::new(), next_id, active: None, last_finished: None, by_backend: HashMap::new() };
         let skip = infos.len().saturating_sub(KEEP_IN_MEMORY);
-        for mut info in infos.into_iter().skip(skip) {
+        for (i, mut info) in infos.into_iter().enumerate() {
+            if i < skip && !mirror_pending(&info) { continue; }
             let id = info.id;
             if info.state.is_active() {
                 info.state = JobState::Lost;
                 interrupt_migration(&mut info);
+                if let Some(r) = &mut info.legacy_export {
+                    r.progress.state = proto::DbLegacyExportState::Failed;
+                    r.progress.phase = proto::MirrorPhase::Finished;
+                    r.progress.message = if r.progress.cleanup_pending {
+                        "代理曾中断，须核实原提交和暂存，不能重复清库"
+                    } else { "代理曾中断，须复核已保存的镜像结果" }.into();
+                }
                 info.message = if info.message.is_empty() { "代理重启过，不知道这个任务的结果".into() } else { format!("{}（代理重启过，不知道结果）", info.message) };
                 notes.push(format!("任务 {id}（{}）在代理上次退出时还没结束，标成 lost", info.label));
             }
@@ -170,6 +183,7 @@ impl JobTable {
             .map(|r| {
                 let mut info = r.info.clone();
                 info.migration = None; // 逐表明细走 GET /v1/jobs/<id>
+                info.legacy_export = None;
                 if let Some(init) = info.init.as_mut() {
                     init.entries.clear();
                 }
@@ -264,6 +278,7 @@ impl JobTable {
             result: None,
             init: None,
             migration: None,
+            legacy_export: None,
         };
         let rec = JobRec {
             info,
@@ -676,7 +691,7 @@ impl JobTable {
 
     fn trim(&mut self) {
         while self.jobs.len() > KEEP_IN_MEMORY {
-            let Some(oldest) = self.jobs.keys().copied().find(|id| Some(*id) != self.active) else { break };
+            let Some(oldest) = self.jobs.keys().copied().find(|id| Some(*id) != self.active && !mirror_pending(&self.jobs[id].info)) else { break };
             self.jobs.remove(&oldest);
             if self.last_finished == Some(oldest) {
                 self.last_finished = None;
@@ -686,13 +701,36 @@ impl JobTable {
 
     /// 写 `<编号>.result.json`：先写 `.tmp` 再改名盖过去。
     pub fn persist(&self, id: u64) {
-        let Some(rec) = self.jobs.get(&id) else { return };
-        let path = self.result_path(id);
+        let _ = self.persist_checked(id);
+    }
+
+    fn persist_checked(&self, id: u64) -> std::io::Result<()> {
+        let rec = self.jobs.get(&id).ok_or(std::io::ErrorKind::NotFound)?;
         let tmp = self.dir.join(format!("{id}.result.json.tmp"));
-        let Ok(text) = serde_json::to_string_pretty(&rec.info) else { return };
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        let bytes = serde_json::to_vec_pretty(&rec.info)?;
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(tmp, self.result_path(id))
+    }
+
+    pub(crate) fn record_mirror(&mut self, id: u64, mut receipt: proto::MirrorReceipt) -> std::io::Result<()> {
+        let rec = self.jobs.get_mut(&id).ok_or(std::io::ErrorKind::NotFound)?;
+        if rec.info.kind != JobKindName::DbLegacyExport || id != receipt.progress.job_id {
+            return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        receipt.progress.source.clear();
+        receipt.progress.target.clear();
+        let previous = rec.info.legacy_export.replace(receipt);
+        if let Err(e) = self.persist_checked(id) {
+            // 未落盘的状态不能解除禁止重复镜像的保护。
+            self.jobs.get_mut(&id).unwrap().info.legacy_export = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unresolved_mirror(&self, target: &str) -> bool {
+        self.jobs.values().any(|r| mirror_pending(&r.info) &&
+            r.info.legacy_export.as_ref().is_some_and(|m| m.target_digest == target))
     }
 
     /// 单测用：模拟「收下以后过了很久」。
@@ -767,6 +805,10 @@ pub fn gc(dir: &Path, keep_min: usize, retention: Duration) -> usize {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|d| d >= retention);
+        if old && p.to_string_lossy().ends_with(".result.json")
+            && std::fs::read(&p).ok().and_then(|b| serde_json::from_slice::<JobInfo>(&b).ok()).as_ref().is_some_and(mirror_pending) {
+            continue;
+        }
         if old && std::fs::remove_file(&p).is_ok() {
             removed += 1;
         }
@@ -824,6 +866,7 @@ pub fn label_for(kind: JobKindName, service: Option<SvcName>) -> String {
         JobKindName::ReinitMeta => "重新初始化必备数据".into(),
         JobKindName::CreateSite => "新建站点".into(),
         JobKindName::DbMigration => "数据迁移".into(),
+        JobKindName::DbLegacyExport => "旧库导出".into(),
         JobKindName::Unknown => "未知任务".into(),
     }
 }
@@ -889,6 +932,43 @@ mod tests {
         let (id3, _) = t.create(new_job(JobKindName::Doctor, vec![BackendCommand::Doctor]));
         assert_eq!(id3, 3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn interrupted_legacy_export_keeps_a_redacted_recoverable_receipt() {
+        let path = std::env::temp_dir().join(format!("legacy-restart-{}",std::process::id()));
+        assert!(!path.exists());
+        let (mut jobs,_)=JobTable::load(path.clone());
+        let id=jobs.create_local(NewJob{
+            kind:JobKindName::DbLegacyExport,args:Default::default(),label:"测试镜像".into(),
+            by:String::new(),from:String::new(),confirm:true,note:String::new(),chain:Vec::new(),
+        });
+        let report=proto::DbLegacyExportProgress{
+            schema:1,agent_version:String::new(),job_id:id,trial:false,digest:"manifest".into(),
+            source:"source-placeholder".into(),target:"target-placeholder".into(),
+            phase:proto::MirrorPhase::Committing,commit:proto::MirrorCommit::Unknown,
+            cleanup_pending:true,verified:false,state:proto::DbLegacyExportState::Running,tables:vec![],message:String::new()
+        };
+        jobs.record_mirror(id,proto::MirrorReceipt{target_digest:"redacted".into(),stage:"stage".into(),progress:report}).unwrap();
+        let file=jobs.result_path(id);
+        let text=std::fs::read_to_string(&file).unwrap();
+        assert!(!text.contains("-placeholder"));
+        drop(jobs);
+        gc(&path,0,Duration::ZERO);
+        assert!(file.exists());
+        let (jobs,_)=JobTable::load(path.clone());
+        let job=jobs.get(id).unwrap();
+        assert_eq!(job.state,JobState::Lost);
+        let receipt=job.legacy_export.as_ref().unwrap();
+        assert_eq!(receipt.progress.commit,proto::MirrorCommit::Unknown);
+        assert_eq!(receipt.progress.state,proto::DbLegacyExportState::Failed);
+        assert!(jobs.unresolved_mirror("redacted"));
+        assert!(!jobs.unresolved_mirror("other"));
+        assert!(jobs.list(1)[0].legacy_export.is_none());
+
+        drop(jobs);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

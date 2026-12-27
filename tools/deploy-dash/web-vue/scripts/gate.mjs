@@ -23,7 +23,8 @@ const DEST = path.join(DEPLOY_DASH, 'deploy-agent', 'src', 'dashboard.html');
 // 环境体检、快速选库与文本报告增加约 14 KB。
 // 房间与面板逐项排查、关联库补选和报告明细增加约 11 KB。
 // 面板日志匹配、层级试算、归属复核与前后对比增加约 19 KB。
-const MAX_BYTES = 2_710_000;
+// 独立旧库全量镜像：目标连接、预览、确认、回读及补清视图约 27 KB（未压缩）。
+const MAX_BYTES = 2_740_000;
 
 const args = new Set(process.argv.slice(2));
 const fail = [];
