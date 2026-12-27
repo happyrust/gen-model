@@ -247,6 +247,60 @@ pub struct VerificationOutbox {
     pub payload: String,
 }
 
+/// A failed outbox statement with rollback evidence. Transport errors and
+/// watermark failures must never be downgraded to an optional verification.
+#[derive(Debug)]
+pub struct VerificationWriteRolledBack;
+
+impl std::fmt::Display for VerificationWriteRolledBack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("校核登记失败，收尾事务已确认回滚")
+    }
+}
+
+impl std::error::Error for VerificationWriteRolledBack {}
+
+#[derive(Debug)]
+pub struct VerificationCommitUnknown;
+
+impl std::fmt::Display for VerificationCommitUnknown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("未取得校核与模型收尾的事务确认")
+    }
+}
+
+impl std::error::Error for VerificationCommitUnknown {}
+
+fn acknowledges_rebuild(end: &TaskEnd, revision: Option<&str>) -> bool {
+    revision.is_some() && end.model_stamps()
+        && end.model.as_ref().is_some_and(|model| model.whole_library)
+        && end.model_base_sesno == Some(0)
+}
+
+// Surreal 2.1 reports one failing statement. Every other statement of a
+// cancelled transaction is QueryNotExecuted (the remote SDK flattens it).
+fn outbox_rolled_back(
+    errors: &[(usize, surrealdb::Error)],
+    count: usize,
+    ack: bool,
+) -> bool {
+    // ... finished; LET $job; IF !record::exists(...) ...; [ack;] watermark;
+    if count < 4 + usize::from(ack) || errors.len() != count {
+        return false;
+    }
+    let insert = count - 2 - usize::from(ack);
+    errors.iter().enumerate().all(|(index,(slot,err))| {
+        let cancelled = matches!(err, surrealdb::Error::Db(surrealdb::error::Db::QueryNotExecuted))
+            || matches!(err, surrealdb::Error::Api(surrealdb::error::Api::Query(msg))
+                if msg == "The query was not executed due to a failed transaction");
+        *slot == index && if index == insert {
+            !cancelled && !crate::surreal_exec::is_retryable_surreal_write_error(&err.to_string())
+        } else {
+            cancelled
+        }
+    })
+}
+
 fn render_tail_with_outbox(
     end: &TaskEnd,
     generator_fingerprint: &str,
@@ -303,10 +357,7 @@ fn render_tail_with_outbox(
     };
     // The same transaction owns the marker, verification ticket, request
     // acknowledgement and watermark. Never acknowledge a marker-only fallback.
-    let acknowledge = if let Some(rev) = revision.filter(|_| {
-        end.model_stamps() && end.model.as_ref().is_some_and(|model| model.whole_library)
-            && end.model_base_sesno == Some(0)
-    }) {
+    let acknowledge = if let Some(rev) = revision.filter(|_| acknowledges_rebuild(end, revision)) {
         let n = end.dbnum;
         let target = end.target_sesno;
         format!(
@@ -422,11 +473,18 @@ where
     retry_surreal_write_operation(&format!("commit task end of dbnum {dbnum}"), || {
         let attempt = run(sql.clone());
         async move {
-            let mut response = attempt.await.map_err(anyhow::Error::from)?;
+            let mut response = match attempt.await {
+                Ok(response) => response,
+                Err(_) if enqueue_verification => return Ok(Err(anyhow::Error::new(VerificationCommitUnknown))),
+                Err(error) => return Err(anyhow::Error::from(error)),
+            };
             // Count statements before take_errors drains per-statement entries.
             let index = response.num_statements().saturating_sub(1);
             let mut errors = response.take_errors().into_iter().collect::<Vec<_>>();
             errors.sort_by_key(|(index, _)| *index);
+            if enqueue_verification && outbox_rolled_back(&errors, index + 1, acknowledges_rebuild(end,revision)) {
+                return Ok(Err(anyhow::Error::new(VerificationWriteRolledBack)));
+            }
             if !errors.is_empty() {
                 anyhow::bail!(
                     "任务收尾事务失败 dbnum={dbnum}: {}",
@@ -437,17 +495,17 @@ where
                         .join("; ")
                 );
             }
-            let touched: Vec<Touched> = response
-                .take(index)
-                .with_context(|| format!("decode task end watermark write of dbnum {dbnum}"))?;
-            Ok::<_, anyhow::Error>(
-                touched
-                    .first()
-                    .map(|touched| (touched.previous_model_sesno.unwrap_or(0), touched.model_sesno.unwrap_or(0))),
-            )
+            let touched: Vec<Touched> = match response.take(index) {
+                Ok(rows) => rows,
+                Err(_) if enqueue_verification => return Ok(Err(anyhow::Error::new(VerificationCommitUnknown))),
+                Err(error) => return Err(error).with_context(|| format!("decode task end watermark write of dbnum {dbnum}")),
+            };
+            Ok::<_, anyhow::Error>(Ok(touched.first().map(|row| (
+                row.previous_model_sesno.unwrap_or(0), row.model_sesno.unwrap_or(0),
+            ))))
         }
     })
-    .await
+    .await?
 }
 
 #[cfg(test)]
@@ -545,6 +603,35 @@ mod tests {
             job.payload = "duplicate".into();
         }
         assert_eq!(tickets(&db).await, ["evidence"]);
+    }
+
+    #[tokio::test]
+    async fn outbox_only_failure_requires_positive_rollback_and_preserves_the_model_retry() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("reject-ticket").await.unwrap();
+        db.query("CREATE dbnum_watermark:8000 SET dbnum=8000, applied_sesno=26, model_sesno=20;
+            DEFINE FIELD payload ON rvm_increment_job TYPE string ASSERT $value != 'reject';")
+            .await.unwrap().check().unwrap();
+        mark_writing_on(&db, 8000, 20, 26, WriteIntent::ApplyWindow).await.unwrap();
+        let mut end = end();
+        end.model = Some(TaskModelOutcome { all_roots_ok:true, ..Default::default() });
+        let job = VerificationOutbox {
+            job_key:"reject".into(), site:"site".into(), task_id:"t".into(),
+            dbnum:8000, start_sesno:20, end_sesno:26, revision:1, payload:"reject".into(),
+        };
+        let error=commit_with_verification_on(&db,&end,TEST_GENERATOR,TEST_MAX_BYTES,None,&job)
+            .await.unwrap_err();
+        assert!(error.is::<VerificationWriteRolledBack>(), "{error:#}");
+        let status:Option<String>=db.query("SELECT VALUE status FROM ONLY dbnum_write_state:8000")
+            .await.unwrap().check().unwrap().take(0).unwrap();
+        assert_eq!(status.as_deref(),Some("writing"));
+        let receipt=commit_task_end_on(&db,&end,TEST_GENERATOR,TEST_MAX_BYTES,None).await.unwrap();
+        assert_eq!(receipt.model_sesno,Some(26));
+        let error = commit_task_end_via(&end, TEST_GENERATOR, TEST_MAX_BYTES, None, true, None, |_| async {
+            Err(surrealdb::Error::Db(surrealdb::error::Db::Thrown("transport".into())))
+        }).await.unwrap_err();
+        assert!(error.is::<VerificationCommitUnknown>());
+        assert!(!error.is::<VerificationWriteRolledBack>());
     }
 
     #[tokio::test]

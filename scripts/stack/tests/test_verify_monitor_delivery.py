@@ -23,6 +23,8 @@ class MonitorDeliveryTests(unittest.TestCase):
         self.files = {
             "bin/rs-server.exe": b"rs-server-commit=" + COMMIT.encode() + b"\0",
             "bin/aios-database.exe": b"backend",
+            "bin/scripts/e3d/run_ams_c_entrymacro.bat": b"driver",
+            "bin/scripts/e3d/launch_detached.ps1": b"launcher",
             "deploy-dash.exe": b"panel",
             "deploy-dash-agent.exe": b"agent",
             "web/index.html": b"ui",
@@ -58,6 +60,18 @@ class MonitorDeliveryTests(unittest.TestCase):
     def test_intact(self):
         self.write()
         self.assertEqual(verify_delivery(self.zip, COMMIT), len(self.files) + 1)
+
+    def test_incremental_launchers_are_mandatory_even_with_a_valid_manifest(self):
+        for name in ("run_ams_c_entrymacro.bat", "launch_detached.ps1"):
+            path = "bin/scripts/e3d/" + name
+            original = self.files.pop(path)
+            for missing in (True, False):
+                if not missing:
+                    self.files[path] = b""
+                self.write()
+                with self.assertRaisesRegex(ValueError, "RVM"):
+                    verify_delivery(self.zip, COMMIT)
+            self.files[path] = original
 
     def test_wrong_server_identity(self):
         for key, value in (("branch", "develop"), ("commit", "b" * 40),

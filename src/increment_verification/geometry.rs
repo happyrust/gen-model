@@ -572,7 +572,11 @@ pub(super) fn compare(
         };
         match (baseline::import_rvm(&opts), rvm_world_meshes_by_name(&file)) {
             (Ok(snap), Ok(meshes)) => {
-                compare_root(ev, truth, &t.policy, root, &snap, &meshes, mesh_dir, report)
+                let before = (report.geometry.checked, report.geometry.unavailable);
+                compare_root(ev, truth, &t.policy, root, &snap, &meshes, mesh_dir, report);
+                if report.geometry.checked > before.0 && report.geometry.unavailable == before.1 {
+                    report.compared_roots.insert(root.clone());
+                }
             }
             _ => report.gap(root, "geometry", "RVM", "RVM 或 ATT 解析失败"),
         }

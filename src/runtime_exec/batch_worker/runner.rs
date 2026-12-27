@@ -72,6 +72,8 @@ pub(crate) struct ModelExecution {
 pub struct DataBatchTaskResult {
     #[serde(flatten)]
     pub model_progress: aios_increment::model_completion::ModelProgress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rvm_verification: Option<crate::increment_verification::Receipt>,
     pub project: String,
     pub status: ManualUpdateStatus,
     pub batch: Option<DataBatchResult>,
@@ -120,6 +122,46 @@ impl DataBatchTaskResult {
         self.model_execution.planned == Some(self.units.len())
     }
 
+    pub(super) fn covers_model_plan(&self) -> bool {
+        self.matches_plan()
+            && self.model_phase != ModelPhase::Skipped
+            && self.units.iter().all(|u| u.status == UnitGenStatus::Generated)
+    }
+
+    pub(super) fn confirmed_delivery(&self) -> bool {
+        self.covers_model_plan()
+            && (self.model_execution.stamped || self.model_progress.explicit_delivery_without_stamp())
+    }
+
+    pub(super) fn record_verification(
+        &mut self,
+        mut receipt: crate::increment_verification::Receipt,
+        committed: bool,
+        durable: bool,
+    ) {
+        use crate::increment_verification::Delivery;
+        if receipt.delivery != Delivery::Unknown {
+            let truncated = self.model_progress.model_pending_reason
+                == Some(aios_increment::model_completion::ModelPendingReason::WindowRemainder)
+                && self.model_progress.model_deferred_roots.unwrap_or_default() == 0
+                && self.covers_model_plan() && durable;
+            receipt.delivery = if !committed || receipt.end_sesno.is_none() {
+                receipt.reason = Some("未获得本批提交确认，不能认定为已交付".into());
+                Delivery::Unconfirmed
+            } else if self.model_phase == ModelPhase::Skipped {
+                receipt.reason = Some("模型未执行，等待实际补算交付".into());
+                Delivery::Deferred
+            } else if !self.confirmed_delivery() && !truncated {
+                Delivery::Partial
+            } else if receipt.job_key.is_none() && self.units.is_empty() {
+                Delivery::Skipped
+            } else {
+                Delivery::Expected
+            };
+        }
+        self.rvm_verification = Some(receipt);
+    }
+
     pub(super) fn check_model_plan(&mut self) {
         if self.matches_plan()
             || !matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
@@ -149,11 +191,7 @@ pub(super) fn model_request_receipt(
         "handed_off"
     } else {
         let skipped = result.model_phase == ModelPhase::Skipped;
-        let complete = !skipped
-            && (result.model_execution.stamped
-                || result.model_progress.explicit_delivery_without_stamp())
-            && result.matches_plan()
-            && successful == planned;
+        let complete = result.confirmed_delivery();
         let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
         if success && !complete {
             result.status = ManualUpdateStatus::Partial;
@@ -642,6 +680,7 @@ pub(crate) async fn run_one_batch(
             source_handoff: None,
             keep_marker: false,
             model_phase: ModelPhase::Skipped,
+            rvm_verification: None,
             model_execution: ModelExecution::default(),
             room_recompute: None,
             room_generation_at_start: None,
@@ -677,6 +716,7 @@ pub(crate) async fn run_one_batch(
                                     source_handoff: None,
                                     keep_marker: false,
                                     model_phase: ModelPhase::Skipped,
+                                    rvm_verification: None,
                                     model_execution: ModelExecution::default(),
                                     room_recompute: None,
                                     room_generation_at_start: None,
@@ -826,6 +866,7 @@ pub(crate) async fn run_one_batch(
                         source_handoff: None,
                         keep_marker: false,
                         model_phase: ModelPhase::Skipped,
+                        rvm_verification: None,
                         model_execution: ModelExecution::default(),
                         room_recompute: None,
                         room_generation_at_start: None,

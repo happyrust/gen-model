@@ -16,6 +16,7 @@ import { type QueueMode, useNameDiffStore } from '../../stores/nameDiffStore';
 import { useStatusStore } from '../../stores/statusStore';
 import { useUiStore } from '../../stores/uiStore';
 import QueueNamesView from './QueueNamesView.vue';
+import { useVerificationStore } from '../../stores/verificationStore';
 import VerificationView from './VerificationView.vue';
 import QueueRecentList from './QueueRecentList.vue';
 import QueueRunningCard from './QueueRunningCard.vue';
@@ -26,11 +27,16 @@ type Data = any;
 const ui = useUiStore();
 const status = useStatusStore();
 const names = useNameDiffStore();
-const filtering = ref(false);
+const filterSelected = ref(false);
+const filtering = computed(() => filterSelected.value && names.mode === 'batch');
+function verifyTask(task: string) {
+  useVerificationStore().focusTask(task);
+  showQueue('verify');
+}
 const showBatch = computed(() => !filtering.value && names.mode === 'batch');
 const dbnums = computed(() => [...new Set(names.batches.map((b) => b.dbnum))].sort((a, b) => a - b));
 function showQueue(mode: QueueMode | 'filter') {
-  filtering.value = mode === 'filter';
+  filterSelected.value = mode === 'filter';
   names.setMode(mode === 'filter' ? 'batch' : mode);
 }
 
@@ -177,7 +183,7 @@ function openFails(e: MouseEvent): void {
       <div class="q-side">
         <section class="panel-card" aria-label="最近完成">
           <div class="card-head"><h3 class="card-title">最近完成</h3><span id="q-recent-n" class="q-note">{{ q.recentN }}</span></div>
-          <div id="q-recent" class="q-recent"><QueueRecentList v-if="q.js" :list="q.recent" :counted="q.counted" /><div v-else class="q-empty">—</div></div>
+          <div id="q-recent" class="q-recent"><QueueRecentList v-if="q.js" :list="q.recent" :counted="q.counted" @verify="verifyTask" /><div v-else class="q-empty">—</div></div>
         </section>
         <section class="panel-card" aria-label="怎么读">
           <div class="card-head"><h3 class="card-title">怎么读</h3></div>

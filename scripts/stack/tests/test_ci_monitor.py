@@ -89,6 +89,7 @@ class ReleaseTests(unittest.TestCase):
         files = dict.fromkeys([*TOOL_FILES, *REQUIRED.values(), "stack.cmd", "stack.example.toml",
                               "README.txt", "安装和测试说明.md", "停止.cmd", "状态.cmd", "stop.cmd",
                               "status.cmd", "deploy-dash.real.toml", "bin/nginx/conf/mime.types",
+                              "bin/scripts/e3d/run_ams_c_entrymacro.bat", "bin/scripts/e3d/launch_detached.ps1",
                               "bin/mosquitto/mosquitto_passwd.exe", "bin/mosquitto/epl-v20",
                               "bin/mosquitto/edl-v10", "bin/mosquitto/libcrypto-3-x64.dll",
                               "bin/mosquitto/libssl-3-x64.dll", "resource/ssc_level.xlsx",

@@ -223,6 +223,7 @@ async fn execute(job: &Job, site: &Service) -> Result<Outcome> {
             source_sha256: digest(&t.source_token),
             ..Default::default()
         };
+        let export_started = std::time::Instant::now();
         let res = if t.rules != RULES
             || t.generator != crate::model::generator_identity::generator_fingerprint()
         {
@@ -230,6 +231,8 @@ async fn execute(job: &Job, site: &Service) -> Result<Outcome> {
         } else {
             tty::export(&t, &ev)
         };
+        report.export_ms = Some(export_started.elapsed().as_millis() as u64);
+        let compare_started = std::time::Instant::now();
         let (truth, note) = match res {
             Ok(truth) => {
                 let bytes = serde_json::to_vec(&truth)?;
@@ -247,7 +250,9 @@ async fn execute(job: &Job, site: &Service) -> Result<Outcome> {
         };
         geometry::compare(&t, &ev, &truth, &dir.join("meshes"), &mut report);
         compare::attributes(&t, &ev, &truth, &mut report, true);
+        report.finish_geometry(&ev, &t, &truth);
         report.complete(&ev);
+        report.compare_ms = Some(compare_started.elapsed().as_millis() as u64);
         Ok((report, truth, note, t))
     })
     .await??;
@@ -270,7 +275,9 @@ async fn execute(job: &Job, site: &Service) -> Result<Outcome> {
             });
         }
     }
+    let rebuild_started = std::time::Instant::now();
     diagnose::classify(&t, &truth, &mut report).await;
+    report.rebuild_ms = Some(rebuild_started.elapsed().as_millis() as u64);
     report.elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(Outcome {
         status: report.verdict(),
@@ -291,7 +298,16 @@ async fn finish(
     let mut hash = None;
     let mut status = status.to_string();
     let mut note = note.map(str::to_string);
-    if let Some(report) = report {
+    if let Some(mut report) = report {
+        let key = job.job_key.clone();
+        report.evidence_bytes = tokio::task::spawn_blocking(move || {
+            store::dir(&key)
+                .ok()
+                .and_then(|dir| store::evidence_bytes(&dir))
+        })
+        .await
+        .ok()
+        .flatten();
         // Retain the decision even when the evidence volume fills up.
         summary = Some(report.summary());
         let bytes = serde_json::to_vec(&report)?;
@@ -318,6 +334,8 @@ async fn finish(
     db.query("BEGIN TRANSACTION;
         LET $saved = (UPDATE type::thing('rvm_increment_job',$key)
             SET status=$status, finished_ms=time::millis(time::now()), lease_until=NONE, lease_id=NONE,
+                first_status=IF attempt=1 THEN $status ELSE first_status END,
+                last_export_ms=IF $exported THEN time::millis(time::now()) ELSE last_export_ms END,
                 summary=$summary, note=$note
             WHERE lease_id=$lease_token AND status='running' AND attempt=$attempt RETURN AFTER);
         IF array::len($saved) = 1 {
@@ -328,6 +346,8 @@ async fn finish(
         };
         COMMIT TRANSACTION;")
         .bind(("key",job.job_key.clone())).bind(("lease_token",lease.token.clone())).bind(("attempt",job.attempt))
+        .bind(("exported", summary.as_ref().is_some_and(|s| s["rvm_files"].as_u64().unwrap_or_default() > 0
+            && s["rvm_files"] == s["expected_roots"])))
         .bind(("status",status)).bind(("summary",summary)).bind(("note",note)).bind(("hash",hash)).await?.check()?;
     Ok(())
 }
@@ -434,7 +454,7 @@ mod tests {
         let file = dir.join(format!("{}.json", digest(&data)));
         let hash = store::save(&file, &data)?;
         let stale = site.get_on(&db, &key).await?.unwrap();
-        capture::publish(&db, &t, hash.clone()).await?;
+        capture::publish(&db, &t, hash.clone(), 0).await?;
         assert!(claim(&site, &db, stale).await?.is_none());
         assert!(tick(&site, &db, false).await?);
         let first = site

@@ -53,6 +53,12 @@ fn backend_path(method: &str, tail: &[&str], query: &[(String, String)]) -> Opti
     Some(path)
 }
 
+fn settings_access(value: &mut Value, read_only: bool) {
+    if let Some(settings) = value.as_object_mut() {
+        settings.insert("can_write".into(), Value::Bool(!read_only));
+    }
+}
+
 pub(super) async fn handle(sh: &Shared, site: &Site, req: &Request, tail: &[&str]) -> Response {
     let method = req.method.as_str();
     let Some(path) = backend_path(method, tail, &req.query) else {
@@ -88,12 +94,27 @@ pub(super) async fn handle(sh: &Shared, site: &Site, req: &Request, tail: &[&str
         if !v["enabled"].is_boolean() || !v["revision"].is_u64() || !v["dbnums"].is_array() {
             return err(400, code::BAD_REQUEST, "需要开关、库号清单与版本号");
         }
+        if v.get("scope_mode").is_some_and(|mode| !mode.is_string()) {
+            return err(400, code::BAD_REQUEST, "校核范围无效");
+        }
+        let valid = match v.get("scope_mode").and_then(Value::as_str).unwrap_or("selected") {
+            "monitored" => v["dbnums"].as_array().is_some_and(Vec::is_empty),
+            "selected" => v["dbnums"].as_array().is_some_and(|ids| {
+                (!v["enabled"].as_bool().unwrap_or_default() || !ids.is_empty())
+                    && ids.iter().all(|id| id.as_u64().is_some_and(|n| (1..=262143).contains(&n)))
+            }),
+            _ => false,
+        };
+        if !valid {
+            audit("invalid");
+            return err(400, code::BAD_REQUEST, "校核范围或验证库号无效");
+        }
         v
     } else {
         Value::Null
     };
     if site.mock {
-        let response = lock(&site.verification_mock).answer(req, tail, body);
+        let response = lock(&site.verification_mock).answer(req, tail, body, site.read_only);
         audit("mock");
         return response;
     }
@@ -109,10 +130,13 @@ pub(super) async fn handle(sh: &Shared, site: &Site, req: &Request, tail: &[&str
     };
     match send_backend_json(method, port, &path, &payload, Duration::from_secs(30)).await {
         Ok((status, text)) if (200..300).contains(&status) => {
-            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            let Ok(mut value) = serde_json::from_str::<Value>(&text) else {
                 audit("invalid");
                 return err(502, code::INTERNAL, "校核答复无效");
             };
+            if tail == ["settings"] {
+                settings_access(&mut value, site.read_only);
+            }
             audit("ok");
             json(status, &value)
         }
@@ -147,13 +171,13 @@ impl Default for Mock {
     fn default() -> Self {
         Self {
             attempt: 1,
-            policy: json!({"revision":0,"enabled":false,"dbnums":[8000],"position_mm":1.0,
+            policy: json!({"revision":0,"enabled":false,"scope_mode":"monitored","dbnums":[],"position_mm":1.0,
         "angle_deg":0.05,"number":0.01,"surface_p95_mm":12.0,"surface_max_mm":30.0}),
         }
     }
 }
 impl Mock {
-    fn answer(&mut self, req: &Request, tail: &[&str], mut body: Value) -> Response {
+    fn answer(&mut self, req: &Request, tail: &[&str], mut body: Value, read_only: bool) -> Response {
         let key = "a".repeat(64);
         if tail == ["settings"] {
             if req.method == "PUT" {
@@ -161,12 +185,20 @@ impl Mock {
                     return err(409, code::REJECTED, "设置已变化，请刷新");
                 }
                 body["revision"] = json!(body["revision"].as_u64().unwrap_or_default() + 1);
+                if body.get("scope_mode").is_none() {
+                    body["scope_mode"] = json!("selected");
+                }
                 self.policy = body;
             }
             return json(
                 200,
                 &json!({"project":"AMS 模拟项目","mdb":"/ALL","rvm_increment_verify":self.policy,
-                "durable":true,"rvm_verify":true,"preflight":"","rules":"rvm-increment-v1","data_face":"ingest"}),
+                "durable":true,"rvm_verify":true,"supported":true,"can_write":!read_only,
+                "audit":{"expected":1,"registered":1,"passed":0,"missing":0,"duplicates":0,"unknown":0,
+                  "partial":0,"deferred":0,"skipped":0,"pending":0,"different":1,"incomplete":0,"failed":0,
+                  "expected_roots":1,"verified_roots":1,"oldest_pending_ms":0,"evidence_bytes":1024,
+                  "free_bytes":null,"backlog_alert":false,"space_alert":false,"window_limit":200,"issues":[]},
+                "preflight":"","rules":"rvm-increment-v1","data_face":"ingest"}),
             );
         }
         if !tail.is_empty() && tail[0] != key {
@@ -181,7 +213,7 @@ impl Mock {
         }
         let metrics = json!({"different":0,"checked":46,"unavailable":0});
         let summary = json!({"geometry":{"different":1,"checked":3,"unavailable":0},"attributes":metrics,"storage":metrics,
-            "objects":2,"verified_objects":2,"verdict":"different","elapsed_ms":2430,"diagnosis_status":"complete"});
+            "objects":2,"verified_objects":2,"verdict":"different","geometry_verdict":"different","expected_roots":1,"verified_roots":1,"elapsed_ms":2430,"diagnosis_status":"complete"});
         let row = json!({"job_key":key,"task_id":"mock-8000-725-727","dbnum":8000,"start_sesno":725,"end_sesno":727,
             "revision":1,"attempt":self.attempt,"status":"different","summary":summary,"created_ms":1793080800000_i64,
             "finished_ms":1793080802430_i64,"note":"模拟数据，演示 500 mm 高差"});
@@ -239,6 +271,16 @@ impl Mock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn site_permission_overrides_backend_for_settings_only() {
+        let mut settings = json!({"can_write":true, "supported":true});
+        settings_access(&mut settings, true);
+        assert_eq!(settings["can_write"], false);
+        settings_access(&mut settings, false);
+        assert_eq!(settings["can_write"], true);
+        assert_eq!(settings["supported"], true);
+    }
+
     #[test]
     fn scope_does_not_allow_path_query_or_method_injection() {
         let id = "a".repeat(64);

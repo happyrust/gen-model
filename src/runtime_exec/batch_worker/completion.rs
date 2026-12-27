@@ -91,6 +91,11 @@ where
             }
             return TaskCompletion::Committed;
         }
+        Err(error) if error.is::<aios_increment::task_end::VerificationCommitUnknown>() => {
+            *status = status_after_link_lost_task_end(*status);
+            warnings.push(format!("收尾响应不明，不重发或覆盖原提交标记 dbnum={dbnum}。{RECOVERY_NOTE}"));
+            return TaskCompletion::Unconfirmed;
+        }
         Err(error) if is_link_lost(&error) => {
             *status = status_after_link_lost_task_end(*status);
             warnings.push(format!(
@@ -216,6 +221,20 @@ mod tests {
                 assert_eq!(warnings.len(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ambiguous_verification_commit_does_not_close_the_marker_or_resend() {
+        let mut calls = 0;
+        let mut status = ManualUpdateStatus::Success;
+        let mut warnings = Vec::new();
+        let outcome = finish(end(), &mut Default::default(), &mut status, &mut warnings, |_, _| {
+            calls += 1;
+            std::future::ready(Err(anyhow::Error::new(aios_increment::task_end::VerificationCommitUnknown)))
+        }).await;
+        assert_eq!(calls, 1);
+        assert_eq!(outcome, TaskCompletion::Unconfirmed);
+        assert_eq!(status, ManualUpdateStatus::Partial);
     }
 
     #[tokio::test]

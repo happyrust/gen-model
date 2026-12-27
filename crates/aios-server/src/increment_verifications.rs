@@ -93,7 +93,7 @@ fn err(error: anyhow::Error) -> ApiError {
         "配置版本冲突，请刷新" | "任务执行中或已被重验" | "该次执行尚无可下载报告" => {
             ApiError::conflict(text)
         }
-        "服务未编译 rvm_verify" | "需要 ingest 数据面" => {
+        "服务未编译 rvm_verify" | "需要 ingest 数据面" | "E3D Design TTY 需要 Windows 执行环境" => {
             ApiError::service_unavailable("verification.unavailable", text)
         }
         _ => ApiError::service_unavailable(

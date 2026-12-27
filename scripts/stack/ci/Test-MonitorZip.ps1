@@ -106,6 +106,26 @@ try {
     Assert-Monitor ($health.sul_db.connected -eq $true -and $health.mode -ne 'setup' -and $health.build_id -eq $backend.build_id) 'model backend connected and correct build'
     Assert-Monitor ($health.essential_data.failed -eq 0 -and $health.essential_data.total -gt 0 -and
         $health.essential_data.reached -eq $health.essential_data.total) 'essential project data ready'
+    $verifyPath = '/v1/increment-verifications/settings'
+    $auth = @{Authorization="Bearer $token"}
+    $settings = (Read-MonitorEndpoint $ports.agent $verifyPath $auth).Content | ConvertFrom-Json
+    $policy = $settings.rvm_increment_verify
+    Assert-Monitor ($settings.durable -and $settings.supported -and $settings.rvm_verify -and $settings.can_write -and
+        !$policy.enabled -and $policy.scope_mode -eq 'monitored' -and $settings.data_face -eq 'ingest') 'RVM incremental defaults'
+    foreach ($file in 'run_ams_c_entrymacro.bat','launch_detached.ps1') {
+        $entry = $manifest.files | Where-Object path -eq "bin/scripts/e3d/$file"
+        Assert-Monitor ($entry.bytes -gt 0 -and (Get-FileHash -LiteralPath "$root\bin\scripts\e3d\$file").Hash -eq $entry.sha256) 'RVM launcher hash'
+    }
+    # Isolated blank project only. Never run Design or send login data.
+    $url = 'http://{0}:{1}{2}' -f [Net.IPAddress]::Loopback, $ports.agent, $verifyPath
+    foreach ($enable in $true,$false) {
+        $old = $policy.revision
+        $policy.enabled = $enable
+        $payload = [Text.Encoding]::UTF8.GetBytes(($policy | ConvertTo-Json -Compress))
+        $reply = Invoke-RestMethod -Uri $url -Method Put -Headers $auth -Body $payload -ContentType 'application/json' -TimeoutSec 30
+        $policy = $reply.rvm_increment_verify
+        Assert-Monitor ($policy.enabled -eq $enable -and $policy.revision -eq ($old+1) -and $policy.scope_mode -eq 'monitored') 'RVM policy round trip'
+    }
     $meta = (Read-MonitorEndpoint $ports.rs_server '/api/metadata/meta').Content | ConvertFrom-Json
     Assert-Monitor ($meta.projectVariant -eq 'hh' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HH metadata and database'
     Assert-Monitor ((Read-MonitorEndpoint $ports.rs_server '/assets/metadata/index.html').Content -match 'id="app"') 'metadata UI'
@@ -152,7 +172,7 @@ $report = [ordered]@{
     rs_commit = $RsCommit
     fixture = 'PortableBlank'
     essential_libraries = $health.essential_data.reached
-    checks = @('agent-auth','dashboard','process-hashes','database-loopback','backend-connected','essential-data','metadata-hh','nginx-proxy','plant-ui','shutdown')
+    checks = @('agent-auth','dashboard','rvm-launcher-hashes','rvm-switch-roundtrip','process-hashes','database-loopback','backend-connected','essential-data','metadata-hh','nginx-proxy','plant-ui','shutdown')
     checked_at = [DateTime]::UtcNow.ToString('o')
 }
 $report | ConvertTo-Json | Set-Content "$dist\smoke.json" -Encoding utf8

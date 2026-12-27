@@ -5371,6 +5371,21 @@ function Invoke-Smoke($Cfg, [int]$MaxLevel, [string]$NodeRef, [bool]$ForceNode =
                 if (-not $nodeIngestOk) { $nodeIngestDetail += "。后端配置 $($Cfg.Backend.ConfigFile) 里的 node_generate_data_ingest，或 [backend.env] 里的 AIOS_NODE_GENERATE_DATA_INGEST（它优先）与配置不一致：改成一致之后 stack down、stack up" }
                 Add-Result 0 '「节点缺数据时先解析保存」的开关与配置一致' $nodeIngestOk $nodeIngestDetail
             }
+            # 增量校核只读本机设置，不发起 Design 登录或改变策略。
+            $live = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/increment-verifications/settings') '' 15
+            $settings = ConvertFrom-JsonSafe $live.Body
+            $activePolicy = Get-Prop $settings 'rvm_increment_verify'
+            $problem = [string](Get-Prop $settings 'preflight')
+            if (-not $live.Ok -or $null -eq $activePolicy) {
+                Add-Skip 0 '增量 RVM 校核' '无法读取增量校核策略，请检查后端运行状态和版本'
+            } elseif ((Get-Prop $activePolicy 'enabled') -ne $true) {
+                Add-Skip 0 '增量 RVM 校核' ('当前已关闭。' + $problem)
+            } elseif ((Get-Prop $settings 'supported') -ne $true -or $problem) {
+                Add-Result 0 '增量 RVM 校核' $false ("已开启，导出未就绪。$problem")
+            } else {
+                $proof = if (Get-Prop $settings 'last_export_ms') { '已有成功导出记录' } else { '尚未确认实际导出，许可待真实批次验证' }
+                Add-Result 0 '增量 RVM 校核' $true "已开启，环境预检通过；$proof"
+            }
             # 「核对」（RVM 比对）：产物目录是不是入口定的那个；E3D 启动脚本找不找得到。
             $rv = Invoke-StackHttp 'GET' ((Get-BackendUrl $Cfg) + '/api/v1/rvm-check/defaults') '' 15
             $rvj = ConvertFrom-JsonSafe $rv.Body

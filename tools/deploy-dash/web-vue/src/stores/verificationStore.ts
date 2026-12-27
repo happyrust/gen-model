@@ -22,7 +22,9 @@ export const phases: Record<string, string> = {
 export const active = (s: string) => ['pending', 'running', 'capturing'].includes(s);
 export const tone = (s: string) => s === 'passed' ? 'ok' : s === 'different' || s === 'failed' ? 'bad' : s === 'incomplete' ? 'warn' : active(s) ? 'accent' : '';
 
+type Scope = 'selected' | 'monitored';
 interface Policy {
+  scope_mode?: Scope;
   enabled: boolean;
   revision: number;
   dbnums: number[];
@@ -32,7 +34,15 @@ interface Policy {
   surface_p95_mm: number;
   surface_max_mm: number;
 }
+export interface Audit {
+  expected: number; registered: number; passed: number; missing: number; duplicates: number; unknown: number;
+  partial: number; deferred: number; skipped: number; pending: number; different: number; incomplete: number; failed: number;
+  expected_roots: number; verified_roots: number; oldest_pending_ms: number;
+  evidence_bytes: number | null; free_bytes: number | null; backlog_alert: boolean; space_alert: boolean;
+  window_limit: number; issues: { task_id: string; dbnum: number; reason: string }[];
+}
 interface Settings {
+  supported?: boolean; can_write?: boolean; last_export_ms?: number | null; audit?: Audit; audit_error?: string | null;
   project: string; mdb: string; durable: boolean; rvm_verify: boolean; preflight: string;
   data_face: string; rvm_increment_verify: Policy;
 }
@@ -41,6 +51,9 @@ interface Summary {
   geometry: Counts; attributes: Counts; storage: Counts;
   verified_objects: number; objects: number; elapsed_ms: number; diagnosis_status: string;
   rvm_files?: number;
+  geometry_verdict?: 'passed' | 'different' | 'incomplete' | 'skipped' | 'not_applicable';
+  expected_roots?: number; verified_roots?: number;
+  export_ms?: number; compare_ms?: number; rebuild_ms?: number; evidence_bytes?: number | null;
 }
 interface Attempt { attempt: number; status: string; note?: string; summary?: Summary; report_hash?: string; finished_ms?: number }
 export interface Job extends Attempt {
@@ -93,12 +106,46 @@ export function databases(input: string) {
   return [...new Set(parts.map(Number))].sort((a, b) => a - b);
 }
 
+export function rate(n?: number, total?: number) {
+  if (n == null || total == null) return '未记录';
+  if (!total) return 'N/A';
+  const percent = Math.floor(n * 1000 / total) / 10;
+  return percent + '%（' + n + ' / ' + total + '）';
+}
+export const bytes = (n?: number | null) => n == null ? '未记录' : n < 1024 ? n + ' B'
+  : n < 1048576 ? (n / 1024).toFixed(1) + ' KiB' : (n / 1048576).toFixed(1) + ' MiB';
+export const duration = (n?: number) => n == null ? '未记录' : n < 1000 ? n + ' ms' : (n / 1000).toFixed(1) + ' s';
+export const geometry = (s?: Summary) => {
+  const verdict = s?.geometry_verdict;
+  return !verdict ? '未记录' : verdict === 'not_applicable' ? '不适用' : verdict === 'skipped' ? '跳过' : states[verdict];
+};
+
 const newQuery = () => ({ dbnum: '', sesno: '', task_id: '', status: '', date: '' });
 const newFilters = () => ({ refno: '', category: '', gap: '', diagnosis: '', field: '', reason: '' });
 export const useVerificationStore = defineStore('incrementVerifications', () => {
   const fleet = useFleetStore();
   const settings = shallowRef<Settings | null>(null);
-  const dbs = ref('');
+  const policy = computed(() => settings.value?.rvm_increment_verify);
+  const saved = computed(() => ({
+    revision: policy.value?.revision, scope: policy.value?.scope_mode ?? 'selected',
+    dbs: policy.value?.dbnums.join(', ') ?? ''
+  }));
+  // 草稿绑定开始编辑时的版本。轮询只替换服务器快照，不把陈旧编辑悄悄套在新版本上。
+  const draft = ref<typeof saved.value | null>(null);
+  const configError = ref('');
+  const unavailable = ref('');
+  function resetDraft() { draft.value = null; configError.value = ''; }
+  function edit(changes: Partial<typeof saved.value>) {
+    const next = { ...(draft.value ?? saved.value), ...changes };
+    draft.value = next.scope === saved.value.scope && next.dbs === saved.value.dbs ? null : next;
+    message.value = configError.value = '';
+  }
+  const dbs = computed({ get: () => (draft.value ?? saved.value).dbs, set: (dbs: string) => edit({ dbs }) });
+  const scope = computed({ get: () => (draft.value ?? saved.value).scope, set: (scope: Scope) => edit({ scope }) });
+  const conflict = computed(() => !!draft.value && draft.value.revision !== saved.value.revision);
+  const scopeLabel = computed(() => saved.value.scope === 'monitored' ? '跟随监控范围' : saved.value.dbs ? '指定库 ' + saved.value.dbs : '未指定库号');
+  const needsScope = computed(() => saved.value.scope === 'selected' && !saved.value.dbs);
+  const linkedTask = ref('');
   const jobs = shallowRef<Job[]>([]);
   const total = ref(0);
   const query = reactive(newQuery());
@@ -112,31 +159,61 @@ export const useVerificationStore = defineStore('incrementVerifications', () => 
   const message = ref('');
   const busy = ref(false);
   const reading = ref(false);
-  let reads = 0, details = 0;
-  const policy = computed(() => settings.value?.rvm_increment_verify);
+  let reads = 0, details = 0, snapshots = 0;
   const selected = computed(() => detail.value?.attempts.find(r => r.attempt === detail.value?.attempt));
-  const disabled = computed(() => !settings.value?.durable || !settings.value.rvm_verify || settings.value.data_face !== 'ingest');
+  const capability = computed(() => {
+    const s = settings.value;
+    if (unavailable.value || !s) return unavailable.value || '正在读取设置…';
+    if (!s.durable) return '需要持久化 RocksDB，当前无法启用校核。';
+    if (!s.rvm_verify || s.supported === false) return '当前平台或服务不支持 RVM 校核。';
+    if (s.data_face !== 'ingest') return '需要开启数据入库（ingest）。';
+    if (s.rvm_increment_verify.scope_mode !== undefined && !['monitored', 'selected'].includes(s.rvm_increment_verify.scope_mode)) return '无法识别当前校核范围，请升级面板。';
+    return '';
+  });
+  const blocked = computed(() => capability.value || (settings.value?.can_write === false ? '当前为只读，不能修改或重验。' : ''));
+  const disabled = computed(() => !!blocked.value);
+  const stateLabel = computed(() => {
+    const s = settings.value;
+    if (!s || unavailable.value) return '状态未知';
+    if (!policy.value?.enabled) return '已关闭';
+    if (capability.value) return '已开启 · 不可用';
+    if (s.preflight) return '已开启 · 导出未就绪';
+    if (s.last_export_ms) return '已开启 · 已实际导出';
+    return s.preflight === '' ? '已开启 · 预检通过' : '已开启 · 预检未知';
+  });
   function fail(e: unknown) { if (!isStale(e)) error.value = errWhy(e, fleet.activeBase, fleet.pageHost); }
   function close() {
     ++details;
+    linkedTask.value = '';
     detail.value = null;
     key.value = '';
     attempt.value = detailPage.value = 0;
     Object.assign(filters, newFilters());
   }
-  function clear() {
+  function clearBatches() {
     close();
     ++reads;
-    reading.value = busy.value = false;
-    settings.value = null;
-    dbs.value = message.value = error.value = '';
+    reading.value = false;
+    error.value = '';
     total.value = page.value = 0;
     jobs.value = [];
     Object.assign(query, newQuery());
   }
+  function focusTask(task: string) {
+    clearBatches();
+    query.task_id = linkedTask.value = task;
+  }
+  function clear() {
+    clearBatches();
+    ++snapshots;
+    busy.value = false;
+    settings.value = null;
+    resetDraft();
+    message.value = unavailable.value = '';
+  }
   watch(() => fleet.epoch, clear, { flush: 'sync' });
 
-  async function open(id: string, n = 0, p = 0) {
+  async function open(id: string, n = 0, p = 0, task?: string) {
     if (key.value !== id) close();
     const mine = ++details;
     key.value = id;
@@ -146,20 +223,45 @@ export const useVerificationStore = defineStore('incrementVerifications', () => 
     const url = base + '/' + id + params({ ...filters, attempt: n || '', limit: pageSize, offset: p * pageSize });
     try {
       const data: Detail = await api(url);
-      if (mine === details) detail.value = data;
+      if (mine !== details) return;
+      if (task && data.job.task_id !== task) {
+        close();
+        error.value = '明细任务号不匹配，未打开该批次。';
+        return;
+      }
+      detail.value = data;
     } catch (e) { if (mine === details) { detail.value = null; fail(e); } }
+  }
+  function accept(data: Settings) {
+    const previous = settings.value;
+    if (!data.rvm_increment_verify || !Array.isArray(data.rvm_increment_verify.dbnums)) throw new Error('设置格式无效');
+    if (previous && (previous.project !== data.project || previous.mdb !== data.mdb)) {
+      clearBatches();
+      resetDraft();
+    }
+    if (previous?.rvm_increment_verify.revision !== data.rvm_increment_verify.revision) message.value = '';
+    settings.value = data;
+    unavailable.value = '';
+  }
+  async function refresh(silentAuth = false) {
+    const mine = ++snapshots;
+    try {
+      const data: Settings = await api(base + '/settings', { silentAuth, signal: AbortSignal.timeout(15000) });
+      if (mine !== snapshots) return false;
+      accept(data);
+      return true;
+    } catch (e) {
+      if (mine === snapshots && !isStale(e)) unavailable.value = '无法读取校核设置：' + errWhy(e, fleet.activeBase, fleet.pageHost);
+      return false;
+    }
   }
   async function load(config = false, p = page.value) {
     const mine = ++reads;
     reading.value = true;
     error.value = '';
     try {
-      if (config || !settings.value) {
-        const data: Settings = await api(base + '/settings');
-        if (mine !== reads) return;
-        settings.value = data;
-        dbs.value = data.rvm_increment_verify.dbnums.join(', ');
-      }
+      if ((config || !settings.value) && !await refresh()) return;
+      if (mine !== reads) return;
       if (!settings.value?.durable) {
         jobs.value = [];
         total.value = 0;
@@ -175,6 +277,20 @@ export const useVerificationStore = defineStore('incrementVerifications', () => 
       jobs.value = result.items;
       total.value = result.total;
       page.value = p;
+      if (linkedTask.value && linkedTask.value === query.task_id) {
+        if (jobs.value.some(j => j.task_id !== linkedTask.value)) {
+          jobs.value = [];
+          total.value = 0;
+          error.value = '列表任务号不匹配，未打开该批次。';
+          return;
+        }
+        if (result.total === 1 && jobs.value.length === 1) {
+          const task = linkedTask.value;
+          linkedTask.value = '';
+          await open(jobs.value[0].job_key, 0, 0, task);
+          return;
+        }
+      }
       const current = jobs.value.find(j => j.job_key === key.value);
       if (key.value && detail.value && (active(detail.value.job.status) || (current && current.attempt !== detail.value.job.attempt))) {
         await open(key.value, attempt.value, detailPage.value);
@@ -182,24 +298,47 @@ export const useVerificationStore = defineStore('incrementVerifications', () => 
     } catch (e) { if (mine === reads) fail(e); }
     finally { if (mine === reads) reading.value = false; }
   }
-  async function save(enabled: boolean) {
-    const dbnums = enabled ? databases(dbs.value) : policy.value?.dbnums;
-    if (!dbnums || (enabled && !dbnums.length)) { error.value = '请输入有效库号，用逗号分隔'; return; }
-    if (!policy.value || busy.value || (enabled && disabled.value)) return;
+  async function save(enabled: boolean, quick = false) {
+    const current = policy.value;
+    if (!current || busy.value || disabled.value) return;
+    const applyDraft = enabled && !quick;
+    if (applyDraft && conflict.value) return;
+    const next = { ...current, enabled };
+    if (applyDraft) {
+      // 旧服务拒绝未知字段，不能把空列表解释为全范围。
+      if (current.scope_mode !== undefined) next.scope_mode = scope.value;
+      if (next.scope_mode === 'monitored') next.dbnums = [];
+      else {
+        const ids = databases(dbs.value);
+        if (!ids?.length) { configError.value = '请输入有效库号，用逗号分隔'; return; }
+        next.dbnums = ids;
+      }
+    }
+    if (enabled && next.scope_mode !== 'monitored' && !next.dbnums.length) return;
     busy.value = true;
     const epoch = fleet.epoch;
-    error.value = message.value = '';
+    ++snapshots;
+    configError.value = message.value = '';
     try {
-      const data = await api(base + '/settings', { method: 'PUT', body: JSON.stringify({ ...policy.value, enabled, dbnums }) });
+      const data: Settings = await api(base + '/settings', { method: 'PUT', body: JSON.stringify(next) });
       if (fleet.epoch !== epoch) return;
-      settings.value = data;
-      dbs.value = data.rvm_increment_verify.dbnums.join(', ');
+      ++snapshots;
+      accept(data);
+      if (applyDraft) resetDraft();
+      else if (draft.value?.revision === current.revision) draft.value.revision = data.rvm_increment_verify.revision;
       message.value = enabled ? '已保存，下一个增量批次生效' : '已关闭，已登记的任务将继续执行';
-    } catch (e) { fail(e); }
-    finally { if (fleet.epoch === epoch) busy.value = false; }
+    } catch (e) {
+      if (fleet.epoch !== epoch || isStale(e)) return;
+      configError.value = errWhy(e, fleet.activeBase, fleet.pageHost);
+      const { status, code } = e as { status?: number; code?: string };
+      if (status === 409 && code !== 'backend_down') {
+        configError.value = '配置版本冲突，已请求最新设置。请核对后再操作。';
+        await refresh();
+      }
+    } finally { if (fleet.epoch === epoch) busy.value = false; }
   }
   async function retry() {
-    if (busy.value || !key.value || !detail.value || active(detail.value.job.status)) return;
+    if (busy.value || disabled.value || !key.value || !detail.value || active(detail.value.job.status)) return;
     const id = key.value, epoch = fleet.epoch;
     busy.value = true;
     try {
@@ -224,6 +363,7 @@ export const useVerificationStore = defineStore('incrementVerifications', () => 
     } catch (e) { fail(e); }
     finally { if (fleet.epoch === epoch) busy.value = false; }
   }
-  return { settings, policy, disabled, dbs, total, jobs, query, filters, page, detail, selected, key, attempt, detailPage,
+  return { settings, policy, disabled, blocked, capability, stateLabel, configError, unavailable, dbs, scope, scopeLabel, needsScope,
+    conflict, draft, resetDraft, refresh, clearBatches, focusTask, total, jobs, query, filters, page, detail, selected, key, attempt, detailPage,
     error, message, busy, reading, close, open, load, save, retry, exportFile, clear };
 });

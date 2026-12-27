@@ -171,7 +171,7 @@ Test '清单：列出来的每个文件都在、大小和校验值都对；目�
     $sum = [int64]0
     foreach ($f in $m.files) { $sum += [int64]$f.bytes }
     Assert-Equal $sum ([int64]$m.totals.bytes_without_manifest) '总字节数'
-    foreach ($must in 'stack.ps1', 'stack.cmd', 'start.cmd', '开始.cmd', 'stop.cmd', '停止.cmd', 'status.cmd', '状态.cmd', 'stack.default.toml', 'stack.example.toml', 'README.txt', '安装和测试说明.md', 'bin/surreal.exe', 'bin/aios-database.exe', 'bin/rs-server.exe', 'bin/nginx/nginx.exe', 'bin/nginx/conf/mime.types', 'bin/vcruntime140.dll', 'config/DbOption.factory.toml', 'resource/surreal/a.surql', 'schema/e3d31/nouns.json', 'web/index.html', 'www/index.html', 'rs-server/resource/surreal/a.surql', 'rs-server/resource/布置密码本-新元数据标准映射.xlsx', 'rs-server/resource/公称直径对照表.txt', 'rs-server/assets/logo.txt') {
+    foreach ($must in 'bin/scripts/e3d/run_ams_c_entrymacro.bat', 'bin/scripts/e3d/launch_detached.ps1', 'stack.ps1', 'stack.cmd', 'start.cmd', '开始.cmd', 'stop.cmd', '停止.cmd', 'status.cmd', '状态.cmd', 'stack.default.toml', 'stack.example.toml', 'README.txt', '安装和测试说明.md', 'bin/surreal.exe', 'bin/aios-database.exe', 'bin/rs-server.exe', 'bin/nginx/nginx.exe', 'bin/nginx/conf/mime.types', 'bin/vcruntime140.dll', 'config/DbOption.factory.toml', 'resource/surreal/a.surql', 'schema/e3d31/nouns.json', 'web/index.html', 'www/index.html', 'rs-server/resource/surreal/a.surql', 'rs-server/resource/布置密码本-新元数据标准映射.xlsx', 'rs-server/resource/公称直径对照表.txt', 'rs-server/assets/logo.txt') {
         Assert-True ($listed -contains $must) "清单里有 $must"
     }
     Assert-True ($listed -notcontains 'stack.toml') '包里没有 stack.toml（那是用户自己的）'

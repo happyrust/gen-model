@@ -146,6 +146,10 @@ def verify_delivery(path, expected, *, complete=False):
         components = {c["id"]: c for c in manifest["components"]}
         require(len(components) == len(manifest["components"]), "清单有重复组件")
         verify_server(archive, components["rs-server"], expected)
+        for script in ("run_ams_c_entrymacro.bat", "launch_detached.ps1"):
+            name = "bin/scripts/e3d/" + script
+            require(name in archive.namelist() and archive.getinfo(name).file_size > 0,
+                    f"完整包缺少增量 RVM 启动脚本 {name}")
         if complete:
             check_complete(archive, manifest, components)
         for key in ("deploy-dash", "deploy-agent", "plant-ui", "backend"):

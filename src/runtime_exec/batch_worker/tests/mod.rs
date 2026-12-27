@@ -75,12 +75,56 @@ fn model_receipt_fixture() -> DataBatchTaskResult {
         source_handoff: None,
         keep_marker: false,
         model_phase: ModelPhase::Skipped,
+        rvm_verification: None,
         model_execution: ModelExecution::default(),
         room_recompute: None,
         room_generation_at_start: None,
         room_calculator: None,
         consumed_handoff_generation: None,
     }
+}
+
+#[test]
+fn verification_and_model_receipts_agree_on_execution_and_commit() {
+    let mut result = model_receipt_fixture();
+    result.model_execution.planned = Some(0);
+    result.model_execution.stamped = true;
+    assert!(!result.confirmed_delivery());
+    result.model_phase = ModelPhase::Executed;
+    assert!(result.confirmed_delivery());
+    result.model_execution.planned = None;
+    assert!(!result.confirmed_delivery());
+    result.model_execution.planned = Some(0);
+    result.model_execution.stamped = false;
+    assert!(!result.confirmed_delivery());
+    result.model_progress.model_scope = Some(aios_increment::model_completion::ModelScope::ExplicitRoots);
+    result.model_progress.model_execution = Some(aios_increment::model_completion::ModelExecution::Complete);
+    result.model_progress.model_pending_reason = Some(aios_increment::model_completion::ModelPendingReason::WatermarkDiscontinuous);
+    assert!(result.confirmed_delivery());
+}
+
+#[test]
+fn verification_receipt_separates_data_subwindows_and_failed_commits() {
+    use crate::increment_verification::{Delivery, Receipt};
+    let mut result = model_receipt_fixture();
+    let receipt = Receipt {
+        site: "fixture".into(), dbnum: 8000, revision: Some(1), end_sesno: Some(727),
+        delivery: Delivery::Expected, job_key: Some("test".into()), reason: None,
+    };
+    let state = |result: &mut DataBatchTaskResult, committed, durable| {
+        result.record_verification(receipt.clone(), committed, durable);
+        result.rvm_verification.take().unwrap().delivery
+    };
+    assert_eq!(state(&mut result, true, false), Delivery::Deferred);
+    result.model_phase = ModelPhase::Executed;
+    assert_eq!(state(&mut result, true, true), Delivery::Partial);
+    result.model_execution.planned = Some(0);
+    result.model_progress.model_pending_reason = Some(aios_increment::model_completion::ModelPendingReason::WindowRemainder);
+    assert_eq!(state(&mut result, false, true), Delivery::Unconfirmed);
+    assert_eq!(state(&mut result, true, true), Delivery::Expected);
+    assert_eq!(state(&mut result, true, false), Delivery::Partial);
+    result.model_progress.model_deferred_roots = Some(1);
+    assert_eq!(state(&mut result, true, true), Delivery::Partial);
 }
 
 mod part1;

@@ -275,7 +275,7 @@ fn check_space(available: Option<u64>, required: u64) -> Result<()> {
     Ok(())
 }
 
-fn available_space(path: &Path) -> Option<u64> {
+pub(super) fn available_space(path: &Path) -> Option<u64> {
     use sysinfo::{DiskRefreshKind, Disks};
     let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage());
     let path = fs::canonicalize(path).ok()?;
