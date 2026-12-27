@@ -1473,3 +1473,27 @@ fn a_whole_library_rebuild_keeps_retrying_below_the_limit_and_parks_at_it() {
         assert!(unblock.contains("POST /api/v1/update/execute") && unblock.contains("/model/rebuild"), "{unblock}");
     }
 }
+
+#[test]
+fn frozen_delivery_rejects_duplicate_root_receipts_of_the_expected_length() {
+    let mut result = model_receipt_fixture();
+    result.model_phase = ModelPhase::Executed;
+    result.model_execution.planned = Some(2);
+    result.model_execution.stamped = true;
+    result.model_progress = ModelWork {
+        executed: true, planned: 2, generated: 2, ..Default::default()
+    }.evaluate(ModelScope::Window, true, true);
+    result.units = vec![unit("24384/1", UnitGenStatus::Generated); 2];
+    result.check_model_plan();
+    assert_eq!(result.status, ManualUpdateStatus::Partial);
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "partial");
+}
+
+#[test]
+fn frozen_delivery_does_not_count_a_disabled_initialization_as_execution() {
+    let mut result = model_receipt_fixture();
+    result.model_phase = ModelPhase::for_window(true, true);
+    result.model_progress = ModelWork::default().evaluate(ModelScope::WholeLibrary, true, true);
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "not_executed");
+    assert_eq!(result.status, ManualUpdateStatus::Partial);
+}

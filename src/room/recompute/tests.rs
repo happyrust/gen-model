@@ -2116,3 +2116,14 @@ async fn a_compound_tube_key_alone_is_model_evidence() -> anyhow::Result<()> {
     assert!(has_model_rows_on(&db, 7997).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn frozen_delivery_empty_list_does_not_cover_a_cold_library_with_rows() {
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("coverage").use_db("cold").await.unwrap();
+    db.query("CREATE inst_relate:present SET dbnum = 8000;").await.unwrap().check().unwrap();
+    assert!(has_model_rows_on(&db, 8000).await.unwrap());
+    let task_can_stamp = room_recompute_uncovered(Some(&[]), &[])
+        .is_some_and(|missing| missing.is_empty());
+    assert!(!task_can_stamp, "持久行还在，零根不能证明整库对齐");
+}

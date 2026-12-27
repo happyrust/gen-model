@@ -1877,6 +1877,11 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         std::collections::BTreeMap::from([(5052, 192), (7000, 15)])
     );
     store.drop_cached_root(whole_ref);
+    let evicted = task_catalogue_stamps(
+        &narrow_job, ModelPhase::WholeLibrary,
+        &[unit(whole_root, UnitGenStatus::Generated), unit(explicit_root, UnitGenStatus::Generated)],
+    ).unwrap();
+    assert_eq!(evicted, merged, "逐出不应抬高整库完成落款");
 }
 
 #[test]

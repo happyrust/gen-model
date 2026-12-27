@@ -2432,3 +2432,16 @@ fn stress_nested_root_observation_large_hierarchy() {
     );
 }
 
+#[test]
+fn frozen_delivery_reparented_root_is_not_a_deleted_subtree() {
+    let old = r(2);
+    let live = [root(1, "BRAN", GenerationRootKind::DeliveryUnit)];
+    let a = refno_to_e3d(old);
+    let owners = BTreeMap::from([((a.word0,a.word1), refno_to_e3d(r(1)))]);
+    let fallback = collect_fallback_stale_delete_targets(&live, &owners, &[], &[old], &[], &[]);
+    assert!(fallback.is_empty());
+    let mut plan = WindowRootPlan::default();
+    carry_unsettled_generation(&[old].into_iter().collect(), &live, &mut plan);
+    assert!(plan.delete.is_empty(), "重挂成员不应按真实删除清理");
+    assert!(plan.regen.iter().any(|g| g.root == r(1)), "新根必须覆盖重挂成员");
+}
