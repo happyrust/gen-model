@@ -87,7 +87,7 @@ fn label(t: &Destination) -> String {
     format!("{} · {} / {}", t.addr, t.ns, t.db)
 }
 
-fn validate_name(s: &str) -> bool {
+pub(crate) fn validate_name(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 256
         && !s.chars().any(char::is_control)
@@ -155,7 +155,7 @@ async fn resolve(addr: &str) -> Result<Vec<SocketAddr>, &'static str> {
     Ok(result)
 }
 
-async fn check_distinct(src: &DbTarget, dst: &DbTarget) -> Result<(), &'static str> {
+pub(crate) async fn check_distinct(src: &DbTarget, dst: &DbTarget) -> Result<(), &'static str> {
     if src.ns != dst.ns || src.db != dst.db {
         return Ok(());
     }
@@ -186,6 +186,21 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
     }
     let input: DbMigrationConnect =
         serde_json::from_slice(&req.body).map_err(|_| "请填写完整的源库连接信息")?;
+    let src = external_target(input).await?;
+    let dst = db_access::target(site.root()).map_err(|_| "当前站点数据库未配置")?;
+    check_distinct(&src, &dst).await?;
+    check_viewer(&src).await?;
+    let source = format!("{} · {} / {}", src.addr, src.ns, src.db);
+    Ok((
+        Connection {
+            source: Source::Viewer(src),
+            destination: dst.into(),
+        },
+        source,
+    ))
+}
+
+pub(crate) async fn external_target(input: DbMigrationConnect) -> Result<DbTarget, &'static str> {
     let host = input
         .host
         .trim()
@@ -204,7 +219,7 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
         || input.password.is_empty()
         || input.password.len() > 4096
     {
-        return Err("请核对主机、端口、命名空间、库名和库级只读账号");
+        return Err("请核对主机、端口、命名空间、库名和库级账号");
     }
     let addr = if host.contains(':') {
         format!("[{host}]:{}", input.port)
@@ -216,18 +231,7 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
     if pinned.ip().is_unspecified() || pinned.ip().is_multicast() {
         return Err("无效的数据库主机");
     }
-    let src = DbTarget::external(pinned.to_string(), input);
-    let dst = db_access::target(site.root()).map_err(|_| "当前站点数据库未配置")?;
-    check_distinct(&src, &dst).await?;
-    check_viewer(&src).await?;
-    let source = format!("{} · {} / {}", src.addr, src.ns, src.db);
-    Ok((
-        Connection {
-            source: Source::Viewer(src),
-            destination: dst.into(),
-        },
-        source,
-    ))
+    Ok(DbTarget::external(pinned.to_string(), input))
 }
 
 fn owner(req: &Request) -> TokenHash {

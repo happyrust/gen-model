@@ -390,7 +390,7 @@ export const useJobsStore = defineStore('jobs', () => {
         reasons: reasons.length ? '没收下的原因：' + reasons.join('；') : '',
         preview: r.preview ? JSON.stringify(r.preview, null, 2) : '',
         lines: lines.join('\n'),
-        none: lines.length || r.doctor || r.upgrade || r.preview || job.migration ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
+        none: lines.length || r.doctor || r.upgrade || r.preview || job.migration || job.legacy_export ? '' : (job.state === 'running' || job.state === 'queued' ? '还没有输出。' : '这个任务没有输出。'),
         err: ''
       };
     }, (e) => {

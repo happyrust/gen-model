@@ -94,7 +94,9 @@ fn protected(name: &str, src: &Catalog, dst: &Catalog) -> Option<&'static str> {
         | "neg_relate" | "nearest_relate" | "cal_equi" | "room_relate" | "room_panel_relate"
         | "room_panel_anchor" | "room_build" | "room_member_epoch" | "spatial_epoch" | "pbs"
         | "pbs_owner" | "pdms_major" | "pbs_build" => Some("E3D 初始化或增量更新可重建"),
-        "dbnum_watermark"
+        n if n.starts_with("legacy_stage_") => Some("旧库导出临时数据"),
+        "legacy_export_cursor"
+        | "dbnum_watermark"
         | "dbnum_write_state"
         | "queue_control"
         | "storage_version"
@@ -124,6 +126,10 @@ fn protected(name: &str, src: &Catalog, dst: &Catalog) -> Option<&'static str> {
         | "dbnum_stats_state" => Some("站点控制、版本或已退役的生成状态"),
         _ => None,
     }
+}
+
+pub(crate) fn is_noun(name: &str) -> bool {
+    dictionary().contains(name) && !matches!(name, "MDB" | "CURD" | "USER" | "TEAM")
 }
 
 fn changed(a: &Definitions, b: &Definitions) -> Vec<String> {
@@ -250,7 +256,7 @@ pub(super) fn compare(src: &Catalog, dst: &Catalog) -> Comparison {
     Comparison { rows, eligible }
 }
 
-fn parse_table(t: &Cbor) -> Result<Schema, &'static str> {
+pub(crate) fn parse_table(t: &Cbor) -> Result<Schema, &'static str> {
     let Some(Cbor::Text(name)) = field(t, "name") else {
         return Err("表名无法识别");
     };

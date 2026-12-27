@@ -16,6 +16,7 @@ pub use serde_json;
 mod collab;
 mod common;
 mod db;
+mod db_legacy_export;
 mod db_migration;
 mod jobs;
 mod level;
@@ -34,6 +35,7 @@ mod watchdog;
 pub use collab::*;
 pub use common::*;
 pub use db::*;
+pub use db_legacy_export::*;
 pub use db_migration::*;
 pub use jobs::*;
 pub use logs::*;
@@ -172,6 +174,11 @@ pub mod paths {
     pub const DB_MIGRATION_COMPARE: &str = "/v1/db/migration/compare";
     pub const DB_MIGRATION_START: &str = "/v1/db/migration/start";
     pub const DB_MIGRATION_DISCONNECT: &str = "/v1/db/migration/disconnect";
+    pub const DB_LEGACY_EXPORT_PREVIEW: &str = "/v1/db/legacy-export/preview";
+    pub const DB_LEGACY_EXPORT_START: &str = "/v1/db/legacy-export/start";
+    pub const DB_LEGACY_EXPORT_PROGRESS: &str = "/v1/db/legacy-export/progress";
+    pub const DB_LEGACY_EXPORT_CANCEL: &str = "/v1/db/legacy-export/cancel";
+    pub const DB_LEGACY_EXPORT_RECOVER: &str = "/v1/db/legacy-export/recover";
     /// `POST`：root 执行，要 `confirm: true`。
     pub const DB_WRITE: &str = "/v1/db/write";
     /// `GET`：启动后端前检查目标数据库 `storage_version:current` 与期望版本是否一致。

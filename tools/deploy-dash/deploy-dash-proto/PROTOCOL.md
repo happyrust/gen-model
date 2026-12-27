@@ -785,6 +785,16 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 
 - `db.v1`（`CAP_DB`）：有下面的读接口和 `POST /v1/db/query`。
 - `db.migration.v1`（`CAP_DB_MIGRATION`）支持跨库比对和迁移，能否写入见 6.15.1。
+- `db.legacy_export.v3`：完整镜像（取代未发布的 v2），不接受 mode、选表或续传，不读取或更新旧游标。
+
+**旧库镜像**（`/v1/db/legacy-export/`，可带站点前缀，所有请求需令牌）：
+
+- `POST preview`：只收 `target`（沿用迁移连接字段，独立旧库的库级 OWNER，仅限可信网络；模拟站点发空对象）。返回 `source`、`target`、`tables`、`excluded`、`digest`、`warnings`、`trial`、`writable` 和绑定站点、令牌及来源地址的 15 分钟一次性 `plan`。源业务记录用 VIEWER 读取。目标凭据仅在内存中使用。
+- `POST start`：仅收 `plan`、`confirm:true`、`confirm_cleanup:true`、`writes_paused:true`、`backup_confirmed:true`、`confirm_trial`（必须与预览的 trial 相同）。需站点可写、代理允许写入、先停写两库并备份目标。镜像属性、模型、房间全清单；目标独有的范围内记录也将删除。保护校审、人工纠正、站点运行状态和函数，保留原表定义及索引。显式补建缺失表及暂存不属于最终业务事务。
+- 缺完整性证据时，非空目标拒绝，独立空库仅能试导；同库、身份不符、写入未完成、危险表结构或未收尾的暂存阻断。范围取显式身份的完整 `GET /api/v1/dbnums` 返回的 `mirror_scope`（登记 MDB 的元素库及配置补充库），不使用面板缓存，不触发追平文件。未升级的后端无法给出完整证据。
+- `GET progress?job_id=…`：未指定任务号时查询当前操作者最近的一次。阶段 `checking/staging/committing/verifying/cleanup/finished` 与业务提交 `not_started/unknown/rolled_back/committed` 分离；`cleanup_pending` 表示暂存尚未确认清理。逐表 total、target_count 是源行与原目标行；staged 是已核对暂存，inserted、cleared 只在确认提交后计入，generated 是额外兼容行，verified 是已通过独立回读的行数。只把非模拟、非试导、已提交、回读通过且暂存已清的成功任务视为正式验收。
+- `POST cancel`：传 `job_id`、`confirm:true`。仅复核和暂存可取消；不允许通用任务取消绕过。
+- `POST recover`：重新提交 `job_id`、`target`、`confirm:true`；核实目标摘要与本次随机暂存表的提交记录。已提交时仅补回读或清理，不重做导入。提交状态仍不明确时保留现场并阻止重复清库。代理重启后查 `GET /v1/jobs/<id>` 的脱敏 `legacy_export`，不持久化连接凭据或目标地址。
 - `db.storage_version.v1`（`CAP_DB_STORAGE_VERSION`）：有 `GET /v1/db/storage-version` 和 `POST /v1/db/storage-version/stamp`。
 - `db.write.v1`（`CAP_DB_WRITE`）：开着写模式（`agent.toml` 的 `db_write`，缺省 `true`），有 `POST /v1/db/write`。`db_write = false` 时不报这一项，`DbInfo.write_allowed` 是 `false`（网页据此把「写模式」按钮置灰、说明原因），`/v1/db/write`、`/v1/db/migration/start` 与 `/v1/db/storage-version/stamp` 回 403 `db_write_disabled`。
 

@@ -262,6 +262,7 @@ pub(crate) struct Site {
     /// 模拟站点的样例库（数据管理页，ADR-109），第一次用到时建。真站点连自己的库，不用这份。
     pub(crate) db_mock: Mutex<Option<crate::db_mock::MockDb>>,
     pub(crate) migrations: crate::db_migration::Sessions,
+    pub(crate) legacy_exports: crate::db_legacy_export::Exports,
     /// 模拟站点的元数据规则库状态，第一次用到时建。
     pub(crate) meta_rules_mock: Mutex<Option<crate::meta_rules::MockMetaRulesState>>,
     /// 模拟站点的项目级规范校验规则包状态（#513 M2-3）。
@@ -298,6 +299,7 @@ impl Site {
             collab_mock: Mutex::new(crate::collab::MockState::default()),
             db_mock: Mutex::new(None),
             migrations: Default::default(),
+            legacy_exports: Default::default(),
             meta_rules_mock: Mutex::new(None),
             rule_pack_mock: Mutex::new(None),
             root,
@@ -370,16 +372,28 @@ impl Site {
     }
 
     pub(crate) async fn accept_migration(&self, req: &Request, session: &str, plan: &str, report: proto::DbMigrationReport) -> Result<proto::JobInfo, Response> {
+        self.accept_db_job(req, JobKindName::DbMigration, format!("数据迁移（{} 张表）", report.tables.len()),
+            || self.migrations.consume(req, session, plan), Some(report)).await
+    }
+
+    pub(crate) async fn accept_legacy_export(&self, req: &Request, plan: &str, count: usize) -> Result<proto::JobInfo, Response> {
+        self.accept_db_job(req, JobKindName::DbLegacyExport, format!("旧库导出（{count} 张表）"),
+            || self.legacy_exports.consume(req, plan), None).await
+    }
+
+    async fn accept_db_job(&self, req: &Request, kind: JobKindName, label: String,
+        consume: impl FnOnce() -> Result<(), Response>, report: Option<proto::DbMigrationReport>,
+    ) -> Result<proto::JobInfo, Response> {
         let _submit = self.submit.lock().await;
         let mut jobs = lock(&self.jobs);
         if let Some(id) = jobs.active_id() {
             return Err(busy(id));
         }
-        self.migrations.consume(req, session, plan)?;
+        consume()?;
         let id = jobs.create_local(NewJob {
-            kind: JobKindName::DbMigration,
+            kind,
             args: JobArgs::default(),
-            label: format!("数据迁移（{} 张表）", report.tables.len()),
+            label,
             by: audit::clean_client(req.header(proto::HEADER_CLIENT)),
             from: req.peer.ip().to_string(),
             confirm: true,
@@ -387,8 +401,23 @@ impl Site {
             chain: Vec::new(),
         });
         jobs.set_cancellable(id, true);
-        jobs.update_migration(id, report, true);
-        Ok(jobs.get(id).expect("刚创建的迁移任务").clone())
+        if let Some(report) = report {
+            jobs.update_migration(id, report, true);
+        }
+        Ok(jobs.get(id).expect("刚创建的数据库任务").clone())
+    }
+
+    pub(crate) fn record_mirror(&self, receipt: proto::MirrorReceipt) -> Result<(), &'static str> {
+        lock(&self.jobs).record_mirror(receipt.progress.job_id, receipt)
+            .map_err(|_| "镜像回执无法落盘，请核对任务目录")
+    }
+
+    pub(crate) fn mirror_receipt(&self, id: u64) -> Option<proto::MirrorReceipt> {
+        lock(&self.jobs).get(id)?.legacy_export.clone()
+    }
+
+    pub(crate) fn unresolved_mirror(&self, target: &str) -> bool {
+        lock(&self.jobs).unresolved_mirror(target)
     }
 
     pub(crate) fn update_migration(&self, id: u64, report: proto::DbMigrationReport, persist: bool) {
@@ -639,16 +668,30 @@ impl Shared {
 
     /// 迁移由后台执行，审计沿用受理任务时保存的客户端和来源，不保留带授权头的请求。
     pub(crate) fn finish_migration(&self, site: &Site, id: u64, exit: Option<i32>, message: String) {
+        self.finish_db_job(site, id, JobKindName::DbMigration, exit, message);
+    }
+
+    pub(crate) fn finish_db_job(&self, site: &Site, id: u64, kind: JobKindName, exit: Option<i32>, message: String) {
+        let action = match kind {
+            JobKindName::DbMigration => "db.migration.finish",
+            JobKindName::DbLegacyExport => "db.legacy_export.finish",
+            _ => return,
+        };
         let entry = {
             let mut jobs = lock(&site.jobs);
-            let Some(job) = jobs.get(id).filter(|j| j.state.is_active() && j.kind == JobKindName::DbMigration) else { return };
+            let Some(job) = jobs.get(id).filter(|j| j.state.is_active() && j.kind == kind) else { return };
             let entry = AuditEntry {
                 t: timefmt::now_iso(),
                 from_ip: job.from.clone(),
                 client: job.by.clone(),
                 site: site.name.clone(),
-                action: "db.migration.finish".into(),
-                args: serde_json::json!({ "exit_code": exit }),
+                action: action.into(),
+                args: match job.legacy_export.as_ref() {
+                    Some(m) => serde_json::json!({"exit_code":exit, "digest":m.progress.digest,
+                        "trial":m.progress.trial, "commit":m.progress.commit,
+                        "verified":m.progress.verified, "cleanup_pending":m.progress.cleanup_pending}),
+                    None => serde_json::json!({ "exit_code": exit }),
+                },
                 job_id: Some(id),
                 confirm: Some(job.confirm),
                 result: match exit {
@@ -1907,7 +1950,13 @@ async fn route_authed(sh: &Arc<Shared>, mut req: Request) -> Response {
         },
         ("GET", ["v1", "jobs", id]) => h_job(site, id),
         ("GET", ["v1", "jobs", id, "output"]) => h_job_output(site, &req, id).await,
-        ("POST", ["v1", "jobs", id, "cancel"]) => h_job_cancel(sh, site, &req, id),
+        ("POST", ["v1", "jobs", id, "cancel"]) => {
+            if id.parse::<u64>().ok().is_some_and(|n| lock(&site.jobs).get(n).is_some_and(|j| j.kind == JobKindName::DbLegacyExport)) {
+                crate::db_admin::err(409, proto::error_code::REJECTED, "请从旧库导出页确认取消")
+            } else {
+                h_job_cancel(sh, site, &req, id)
+            }
+        }
         ("POST", ["v1", "jobs", id, "skip"]) => h_job_skip(sh, site, &req, id),
         ("POST", ["v1", "queue", "pause"]) => h_queue(sh, site, &req, false).await,
         ("POST", ["v1", "queue", "resume"]) => h_queue(sh, site, &req, true).await,
@@ -3188,6 +3237,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
         proto::CAP_DB_STORAGE_VERSION,
         proto::CAP_DB_MIGRATION,
+        proto::CAP_DB_LEGACY_EXPORT,
     ]
     .iter()
     .map(|s| s.to_string())
@@ -3647,6 +3697,7 @@ fn plan(jr: &JobRequest) -> Result<(String, Vec<BackendCommand>), String> {
         // 新建站点要的不只是任务参数（还有四个端口等服务设置），有它自己的入口，不从这里收
         JobKindName::CreateSite => return Err("新建站点要走 POST /v1/sites，不经 /v1/jobs".into()),
         JobKindName::DbMigration => return Err("迁移要先比对，再走 POST /v1/db/migration/start".into()),
+        JobKindName::DbLegacyExport => return Err("旧库导出要先预览，再走 POST /v1/db/legacy-export/start".into()),
         JobKindName::Unknown => return Err("不认识这个 kind；可选 up、down、start、stop、restart、init、rebuild_rooms、reinit_meta、doctor、configure、preview_update、incremental_update、upgrade、rollback、upgrade_agent".into()),
     };
     Ok((label, chain))
