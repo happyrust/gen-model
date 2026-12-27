@@ -6,7 +6,7 @@ const UNCHANGED: &str = "24384/23257";
 const START: u32 = 725;
 const END: u32 = 728;
 
-fn start(env: &Env, case: &Case, dir: &Path, target: u32) -> Service {
+fn boot(env: &Env, case: &Case, dir: &Path) -> Service {
     fs::create_dir(dir).unwrap();
     let port = free_port();
     let mut rpc = free_port();
@@ -31,6 +31,11 @@ fn start(env: &Env, case: &Case, dir: &Path, target: u32) -> Service {
         &effective_service_env(case, false, false),
     );
     service.wait_for_health("AMS", "服务未就绪");
+    service
+}
+
+fn start(env: &Env, case: &Case, dir: &Path, target: u32) -> Service {
+    let mut service = boot(env, case, dir);
     service.wait_in_sync(DB, target, Duration::from_secs(600), "AMS");
     service.wait_startup_settled(Duration::from_secs(600), "AMS");
     service
@@ -84,6 +89,28 @@ fn snapshot(service: &mut Service, target: u32) -> Snapshot {
         models.insert(table, rows);
     }
     let rooms = service.room_tables();
+    let marker = service.store_rows(&format!(
+        "SELECT status, end_sesno FROM dbnum_write_state:{DB};"
+    ));
+    assert_eq!(
+        marker,
+        [serde_json::json!({"status": "finished", "end_sesno": target})],
+        "写入必须在目标会话完成"
+    );
+    assert!(
+        service
+            .store_rows(&format!("SELECT dbnum FROM room_refresh_debt:{DB};"))
+            .is_empty(),
+        "不能遗留房间欠账"
+    );
+    assert!(
+        service
+            .store_rows(&format!(
+                "SELECT generation FROM cross_db_handoff:{DB} WHERE array::len(elements ?? []) > 0;"
+            ))
+            .is_empty(),
+        "不能遗留未决交接"
+    );
     assert_eq!(rooms.len(), 3);
     assert!(!rooms["room_relate"].is_empty(), "未读到房间归属");
     eprintln!("db={DB} target={target} {}", room_table_sizes(&rooms));
@@ -204,6 +231,10 @@ fn ams8000_increment_matches_cold_and_fresh_geometry() {
             .expect("没有真实增量回执");
         assert!(!prior.contains(task["task_id"].as_str().unwrap()));
         assert_eq!(task["state"], "succeeded");
+        assert_eq!(
+            task["result"]["geometry_completed"], true,
+            "成功窗口或已执行空窗"
+        );
         assert_eq!(task["start_sesno"], seq);
         assert_eq!(task["end_sesno"], seq);
         let units = task["result"]["units"].as_array().expect("缺少生成根回执");
@@ -217,6 +248,7 @@ fn ams8000_increment_matches_cold_and_fresh_geometry() {
         );
     }
     let applied = snapshot(&mut live, END);
+    let roots = special::snapshot(&mut live, &scratch.path().join("increment"), END, "live");
     assert_eq!(
         records_differ(&original[1], &applied.samples[1], 1e-6),
         None
@@ -237,10 +269,14 @@ fn ams8000_increment_matches_cold_and_fresh_geometry() {
     live.wait_in_sync(DB, END, Duration::from_secs(420), "冷读");
     let cold = snapshot(&mut live, END);
     compare(&applied, &cold, "cold restart");
+    let cold_roots = special::snapshot(&mut live, &scratch.path().join("increment"), END, "cold");
+    special::compare(&roots, &cold_roots, "cold roots and meshes");
     drop(live);
     let mut fresh = start(&env, &case, &scratch.path().join("fresh"), END);
     let reference = snapshot(&mut fresh, END);
     compare(&cold, &reference, "independent full initialization");
+    let fresh_roots = special::snapshot(&mut fresh, &scratch.path().join("fresh"), END, "fresh");
+    special::compare(&cold_roots, &fresh_roots, "independent roots and meshes");
 }
 
 #[test]
@@ -322,6 +358,10 @@ fn deleting_child_then_parent_removes_persistent_geometry_and_room_edges() {
             .expect("没有实际的删除窗口");
         assert!(!prior.contains(task["task_id"].as_str().unwrap()));
         assert_eq!(task["state"], "succeeded");
+        assert_eq!(
+            task["result"]["geometry_completed"], true,
+            "成功窗口或已执行空窗"
+        );
         assert_eq!(task["start_sesno"], seq);
         assert_eq!(task["end_sesno"], seq);
         if seq == 25 {
@@ -403,6 +443,10 @@ fn ams8000_motion_across_rooms_and_rotation_match_fresh_geometry() {
                 .expect("没有实际的增量窗口");
             assert!(!prior.contains(task["task_id"].as_str().unwrap()));
             assert_eq!(task["state"], "succeeded");
+            assert_eq!(
+                task["result"]["geometry_completed"], true,
+                "成功窗口或已执行空窗"
+            );
             assert_eq!(task["start_sesno"], seq);
             assert_eq!(task["end_sesno"], seq);
             let units = task["result"]["units"].as_array().unwrap();
@@ -498,6 +542,7 @@ fn failed_windows_do_not_advance_unfinished_watermarks() {
                 )
                 .expect("生成失败回执");
             assert_eq!(task["state"], "partial");
+            assert_eq!(task["result"]["geometry_completed"], false);
             assert!(
                 task["result"]["units"]
                     .as_array()
@@ -537,4 +582,387 @@ fn failed_windows_do_not_advance_unfinished_watermarks() {
         );
         compare(&actual, &snapshot(&mut fresh, final_session), fixture);
     }
+}
+
+/// 数据任务可以成功，但没有执行模型就不能交付几何；恢复必须无需另一笔保存。
+#[test]
+#[ignore = "独立 AMS 副本、会话夹具、服务端和 RocksDB，串行运行"]
+fn disabled_first_ingest_then_recovery_is_not_a_completed_empty_window() {
+    let env = environment().expect("隔离回放环境");
+    let mut case = load_named_case("ams8000-model-stage-restart.json");
+    let scratch = tempfile::Builder::new()
+        .prefix("ams-first-off-")
+        .tempdir()
+        .unwrap();
+    let replay = Recording::new(&env, &case, scratch.path());
+    replay.initialize(START);
+    case.service_env
+        .insert("AIOS_MODEL_INCREMENTAL".into(), "false".into());
+    let mut live = boot(&env, &case, &scratch.path().join("only_data"));
+    let task = live
+        .wait_terminal_task_for_intent(DB, START, None, Duration::from_secs(480), "首次只入数据")
+        .expect("缺少首次入库回执");
+    assert_eq!(task["result"]["geometry_completed"], false);
+    assert_eq!(task["result"]["model_execution"], "deferred");
+    assert_eq!(task["result"]["model_pending_reason"], "disabled");
+    let state = live.dbnum_row(DB).unwrap();
+    assert_eq!(state["applied_sesno"], START);
+    assert_eq!(state["model_sesno"].as_i64().unwrap_or_default(), 0);
+    assert!(live.model_generator(DB).is_none());
+    eprintln!("PASS first ingest disabled, applied={START}, model=0, geometry_completed=false");
+    live.restart_model_stage(true);
+    live.wait_in_sync(DB, START, Duration::from_secs(600), "开启后自动补算");
+    let recovered = snapshot(&mut live, START);
+    let generation = live.model_generator(DB).expect("恢复后缺整库落款");
+    live.shutdown_for_snapshot();
+    live.resume_after_snapshot("无需保存再启动");
+    live.wait_in_sync(DB, START, Duration::from_secs(600), "补算后冷读");
+    compare(&recovered, &snapshot(&mut live, START), "disabled restart");
+    assert_eq!(live.model_generator(DB), Some(generation));
+    drop(live);
+    case.service_env.remove("AIOS_MODEL_INCREMENTAL");
+    let mut fresh = start(&env, &case, &scratch.path().join("fresh"), START);
+    compare(
+        &recovered,
+        &snapshot(&mut fresh, START),
+        "disabled then independent initialization",
+    );
+}
+
+#[test]
+#[ignore = "独立 AMS 副本、会话夹具、服务端和 RocksDB，串行运行"]
+fn restricted_then_full_recovery_keeps_catalogue_when_overlay_is_evicted() {
+    let env = environment().expect("隔离回放环境");
+    let mut case = load_named_case("ams8000-model-stage-restart.json");
+    let scratch = tempfile::Builder::new()
+        .prefix("ams-cap-")
+        .tempdir()
+        .unwrap();
+    let replay = Recording::new(&env, &case, scratch.path());
+    replay.initialize(START);
+    let mut previous: Option<(Snapshot, Vec<Value>)> = None;
+    for cap in [1, 10_000, 0] {
+        case.service_env
+            .insert("AIOS_MODEL_OVERLAY_MAX_ROOTS".into(), cap.to_string());
+        case.service_env
+            .insert("AIOS_MODEL_INCREMENTAL_TYPES".into(), "BRAN".into());
+        let mut live = boot(&env, &case, &scratch.path().join(format!("cap-{cap}")));
+        let task = live
+            .wait_terminal_task_for_intent(
+                DB,
+                START,
+                None,
+                Duration::from_secs(480),
+                "首次只放行 BRAN",
+            )
+            .expect("缺少类型暂扣回执");
+        assert_eq!(task["result"]["geometry_completed"], false);
+        assert_eq!(task["result"]["model_pending_reason"], "type_restricted");
+        let deferred = task["result"]["model_deferred_roots"].as_u64().unwrap();
+        assert!(deferred > 0);
+        assert!(live.model_generator(DB).is_none());
+        let state = live.dbnum_row(DB).unwrap();
+        assert_eq!(state["applied_sesno"], START);
+        assert_eq!(state["model_sesno"].as_i64().unwrap_or_default(), 0);
+        live.restart_without_type_restriction();
+        live.wait_in_sync(DB, START, Duration::from_secs(600), "解除名单");
+        let after = snapshot(&mut live, START);
+        let health = live.get("health").expect("缺少投影上限读数");
+        let overlay = &health["model_cache"]["overlay"];
+        assert_eq!(overlay["max_roots"], cap);
+        let evicted = overlay["evicted_total"].as_u64().expect("缺少逐出计数");
+        if cap == 1 {
+            assert!(evicted > 0, "必须实际触发已落盘根逐出");
+        }
+        eprintln!("PASS observed cap={cap} evicted={evicted}");
+        let catalogue = live.store_rows(&format!(
+            "SELECT model_catalogue_sessions,model_catalogue_observations,model_generator FROM dbnum_watermark:{DB};"
+        ));
+        assert_eq!(catalogue.len(), 1);
+        assert!(
+            catalogue[0]["model_catalogue_sessions"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+        );
+        eprintln!(
+            "PASS db={DB} cap={cap} held={deferred} catalogues={}",
+            catalogue[0]["model_catalogue_sessions"]
+        );
+        if let Some((old, versions)) = &previous {
+            compare(old, &after, "same generation with different overlay limits");
+            assert_eq!(versions, &catalogue, "目录版本不能依赖投影容量");
+        } else {
+            previous = Some((after, catalogue));
+        }
+    }
+    case.service_env.remove("AIOS_MODEL_INCREMENTAL_TYPES");
+    let mut fresh = start(&env, &case, &scratch.path().join("fresh"), START);
+    compare(
+        &previous.unwrap().0,
+        &snapshot(&mut fresh, START),
+        "restricted then independent initialization",
+    );
+}
+
+#[test]
+#[ignore = "独立 AMS 副本、会话夹具、服务端和 RocksDB，串行运行"]
+fn persisted_peer_work_survives_a_cold_restart_and_cannot_reuse_a_generation() {
+    let env = environment().expect("隔离回放环境");
+    let case = load_named_case("ams8000-model-stage-restart.json");
+    let scratch = tempfile::Builder::new()
+        .prefix("ams-peer-")
+        .tempdir()
+        .unwrap();
+    let replay = Recording::new(&env, &case, scratch.path());
+    replay.initialize(START);
+    let mut live = start(&env, &case, &scratch.path().join("increment"), START);
+    let baseline = snapshot(&mut live, START);
+    let mut last_task = None;
+    for (generation, source) in [(18, 7997), (19, 7998)] {
+        live.stop("目标库停机预置跨库交接");
+        let rows = live.store_rows(&format!(
+            "UPSERT cross_db_handoff:{DB} SET target_dbnum={DB}, source_dbnums=[{source}], \
+             elements=['{MOVED}'], generation=(generation ?? 17)+1, updated_at=time::now() RETURN AFTER;"
+        ));
+        assert_eq!(rows[0]["generation"], generation);
+        live.start_again("交接重放");
+        live.wait_in_sync(DB, START, Duration::from_secs(600), "目标库会话");
+        let deadline = std::time::Instant::now() + Duration::from_secs(240);
+        loop {
+            let rows = live.store_rows(&format!(
+                "SELECT generation, elements, source_dbnums FROM cross_db_handoff:{DB};"
+            ));
+            assert_eq!(rows.len(), 1, "确认后必须保留代号");
+            assert_eq!(rows[0]["generation"], generation);
+            if rows[0]["elements"] == serde_json::json!([]) {
+                assert_eq!(rows[0]["source_dbnums"], serde_json::json!([]));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "交接没有消费: {rows:?}"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let task = live
+            .wait_terminal_task_for_intent(
+                DB,
+                START,
+                Some("model_only"),
+                Duration::from_secs(120),
+                "交接回执",
+            )
+            .expect("未收到 ModelOnly");
+        let task_id = task["task_id"].as_str().unwrap().to_owned();
+        assert_ne!(last_task.as_ref(), Some(&task_id), "每一代要有自己的回执");
+        last_task = Some(task_id);
+        assert_eq!(task["state"], "succeeded");
+        assert_eq!(task["result"]["geometry_completed"], true);
+        assert!(
+            task["result"]["units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["root_refno"] == MOVED && u["status"] == "generated")
+        );
+        compare(
+            &baseline,
+            &snapshot(&mut live, START),
+            "cross-db target replay",
+        );
+        eprintln!(
+            "PASS source={source} target={DB} confirmed_generation={generation} released payload, models unchanged"
+        );
+    }
+    live.shutdown_for_snapshot();
+    live.resume_after_snapshot("清账后冷读");
+    live.wait_in_sync(DB, START, Duration::from_secs(600), "交接冷读");
+    compare(
+        &baseline,
+        &snapshot(&mut live, START),
+        "cross-db cold restart",
+    );
+    assert_eq!(
+        live.store_rows(&format!(
+            "SELECT VALUE generation FROM cross_db_handoff:{DB};"
+        )),
+        [serde_json::json!(19)]
+    );
+}
+
+#[test]
+#[ignore = "独立 AMS 副本、会话夹具、服务端和 RocksDB，串行运行"]
+fn merged_saves_cover_a_contiguous_window_and_reach_the_same_content() {
+    let env = environment().expect("隔离回放环境");
+    let mut case = load_named_case("ams8000-model-stage-restart.json");
+    let scratch = tempfile::Builder::new()
+        .prefix("ams-merged-")
+        .tempdir()
+        .unwrap();
+    let replay = Recording::new(&env, &case, scratch.path());
+    replay.initialize(START);
+    case.service_env
+        .insert("AIOS_INCREMENT_WINDOW_MAX_SESSIONS".into(), "1".into());
+    let mut live = start(&env, &case, &scratch.path().join("increment"), START);
+    let original = live.task_ids(DB);
+    replay.advance(END);
+    live.wait_in_sync(DB, END, Duration::from_secs(600), "合并保存后追平");
+    let after = snapshot(&mut live, END);
+    // 有活动 epoch 时不按预算拆窗。无论单窗还是拆分，都检查真实提交及后继链。
+    let mut by_start = BTreeMap::new();
+    for task in live.new_tasks(DB, &original) {
+        let batch = &task["result"]["batch"];
+        if batch["status"] != "applied" || batch["dbnum"] != DB {
+            continue;
+        }
+        let start = batch["start_sesno"].as_u64().unwrap() as u32;
+        let end = batch["end_sesno"].as_u64().unwrap() as u32;
+        assert!(
+            start > START && start <= end && end <= END,
+            "{start}..{end}"
+        );
+        assert!(
+            by_start.insert(start, (end, task)).is_none(),
+            "同一窗口重复提交"
+        );
+    }
+    assert!(!by_start.is_empty());
+    let mut expected_start = START + 1;
+    let mut next: Option<String> = None;
+    for (start, (end, task)) in by_start {
+        assert_eq!(start, expected_start, "提交窗口必须连续、不重叠");
+        if let Some(ref expected) = next {
+            assert_eq!(
+                task["task_id"].as_str(),
+                Some(expected.as_str()),
+                "必须由实际后继接续"
+            );
+        }
+        assert_eq!(task["state"], "succeeded", "{start}..{end}");
+        eprintln!(
+            "PASS actual interval={start}..{end} geometry={}",
+            task["result"]["geometry_completed"]
+        );
+        assert_eq!(task["result"]["geometry_completed"], end == END);
+        next = task["result"]["remainder_task_id"]
+            .as_str()
+            .map(str::to_owned);
+        assert_eq!(next.is_some(), end < END, "仅非末段有余量");
+        expected_start = end + 1;
+    }
+    assert_eq!(expected_start, END + 1);
+    live.shutdown_for_snapshot();
+    live.resume_after_snapshot("合并保存后冷启动");
+    live.wait_in_sync(DB, END, Duration::from_secs(600), "冷读");
+    compare(
+        &after,
+        &snapshot(&mut live, END),
+        "merged saves cold restart",
+    );
+    drop(live);
+    case.service_env
+        .remove("AIOS_INCREMENT_WINDOW_MAX_SESSIONS");
+    let mut fresh = start(&env, &case, &scratch.path().join("fresh"), END);
+    compare(
+        &after,
+        &snapshot(&mut fresh, END),
+        "merged saves independent full",
+    );
+}
+
+/// 模拟冷启动仅剩独立持久旧身份。真实成员与它的承接根来自 AMS，
+/// 只在停服的测试库中注入旧行，不改源工程的 OWNER，也不调用现场写入接口。
+#[test]
+#[ignore = "独立 AMS 副本、会话夹具、服务端和 RocksDB，串行运行"]
+fn cold_standalone_identity_is_retired_without_deleting_the_live_member() {
+    let env = environment().expect("隔离回放环境");
+    let case = load_named_case("ams8000-model-stage-restart.json");
+    let scratch = tempfile::Builder::new()
+        .prefix("ams-owner-")
+        .tempdir()
+        .unwrap();
+    let replay = Recording::new(&env, &case, scratch.path());
+    replay.initialize(START);
+    let mut live = start(&env, &case, &scratch.path().join("increment"), START);
+    let baseline = snapshot(&mut live, START);
+    let page = live.get("dbnums/8000/model/roots").expect("生成根清单");
+    let roots: BTreeSet<_> = page["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["generation_root"].as_str().unwrap())
+        .collect();
+    let candidates = live.store_rows(
+        "SELECT record::id(pe) AS member_id, record::id(root) AS parent_id FROM pe_ptset WHERE dbnum=8000 AND root != NONE AND pe != root;"
+    );
+    let instances: BTreeSet<_> = live
+        .store_rows("SELECT VALUE record::id(in) FROM inst_relate WHERE dbnum=8000;")
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+    let (member, parent) = candidates
+        .iter()
+        .find_map(|row| {
+            let id = row["member_id"].as_str()?;
+            let name = id.replace('_', "/");
+            let parent = row["parent_id"].as_str()?.replace('_', "/");
+            let (a, b) = id.split_once('_')?;
+            let member = format!("{}_{}", a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+            (member == id
+                && instances.contains(id)
+                && !roots.contains(name.as_str())
+                && roots.contains(parent.as_str()))
+            .then_some((member, parent))
+        })
+        .expect("需要同时有几何和点集的非根成员");
+    live.stop("仅在影子库预置独立旧身份");
+    let stale = "SELECT VALUE <string>id FROM model_line:former_root; SELECT VALUE <string>id FROM pe_ptset:former_root;";
+    assert!(live.store_rows(stale).is_empty());
+    live.store_rows(&format!(
+        "CREATE model_line:former_root SET root=pe:⟨{member}⟩,root_pdms='{}',dbnum={DB},sesno={START},kind='line',line_id='former_root',entry_count=1,segment_count=1,world_bounds=[[0,0,0],[1,1,1]],anc=[]; CREATE pe_ptset:former_root SET root=pe:⟨{member}⟩,dbnum={DB};",
+        member.replace('_',"/")
+    ));
+    assert_eq!(live.store_rows(stale).len(), 2);
+    eprintln!("seeded former={member} parent={parent} orphan_rows=2");
+    live.seed_model_gap(DB, START, 0);
+    live.start_again("重排全部目标根");
+    live.wait_in_sync(DB, START, Duration::from_secs(600), "重挂接管");
+    live.wait_startup_settled(Duration::from_secs(600), "重挂接管");
+    let task = live
+        .wait_terminal_task_for_intent(
+            DB,
+            START,
+            Some("model_only"),
+            Duration::from_secs(120),
+            "重挂回执",
+        )
+        .expect("未收到整库模型重排回执");
+    assert_eq!(task["result"]["geometry_completed"], true);
+    let units = task["result"]["units"].as_array().unwrap();
+    assert!(
+        units
+            .iter()
+            .any(|u| u["root_refno"] == parent && u["status"] == "generated")
+    );
+    assert!(
+        !units
+            .iter()
+            .any(|u| u["root_refno"] == member.replace('_', "/"))
+    );
+    assert!(live.store_rows(stale).is_empty(), "旧根身份仍在");
+    compare(
+        &baseline,
+        &snapshot(&mut live, START),
+        "cold owner takeover vs full initialization",
+    );
+    live.shutdown_for_snapshot();
+    live.resume_after_snapshot("退役后冷启");
+    live.wait_in_sync(DB, START, Duration::from_secs(600), "退役后冷读");
+    assert!(live.store_rows(stale).is_empty());
+    compare(
+        &baseline,
+        &snapshot(&mut live, START),
+        "retired identity after cold restart",
+    );
+    eprintln!("PASS former={member} successor={parent} retired=2 geometry and rooms preserved");
 }

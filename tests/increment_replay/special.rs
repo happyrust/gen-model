@@ -2,7 +2,7 @@
 use super::*;
 use serde_json::json;
 
-fn snapshot(
+pub(super) fn snapshot(
     service: &mut Service,
     dir: &Path,
     sesno: u32,
@@ -76,7 +76,7 @@ fn snapshot(
     (records, tables)
 }
 
-fn compare(
+pub(super) fn compare(
     a: &(BTreeMap<String, Vec<Value>>, RoomTables),
     b: &(BTreeMap<String, Vec<Value>>, RoomTables),
     label: &str,
