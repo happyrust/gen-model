@@ -775,8 +775,9 @@ pub struct WindowRootSources {
     pub roots_t: Vec<GenerationRoot>,
     pub plan: UpdatePlan,
     pub closure: AffectedClosure,
-    /// target 端索引键总数（`scan_index(...).owners.len()`）。
+    /// T 端完整的 OWNER 索引，区分重挂、删除和归属未知。与窗口缓存共享。
     pub(crate) target_owners: Arc<BTreeMap<(u32, u32), RefNo>>,
+    /// target 端索引键总数（`scan_index(...).owners.len()`）。
     pub index_keys: usize,
     /// R2 observation only. The window planner does not filter work or advance
     pub xgeometry_observed: usize,
@@ -3325,9 +3326,6 @@ pub(crate) async fn build_model_update_plan_from_window(
     Ok(out)
 }
 
-/// 用完整的目标根集合核对旧欠账。已经不在窗口左端的失败根也须走清理，
-/// 由执行端在清理成功后摘账。预览和规划本身不能改动账本。
-
 /// 完整扫描中每个存活元素都有一个键，包括 OWNER 无效的顶层元素。
 /// 缺少旧根自身的键才是已删除；祖先断链、成环或没有承接根均保留欠账。
 fn reconcile_root_transfers(
@@ -3379,6 +3377,8 @@ fn reconcile_root_transfers(
     transfers
 }
 
+/// 用完整的目标根集合核对旧欠账。已经不在窗口左端的失败根也须走清理，
+/// 由执行端在清理成功后摘账。预览和规划本身不能改动账本。
 pub(crate) fn carry_unsettled_generation(
     unsettled: &BTreeSet<RefnoEnum>,
     roots_t: &[GenerationRoot],
@@ -3529,6 +3529,28 @@ pub(crate) async fn enumerate_target_roots_with_owners(
     })
     .await
     .map_err(|error| anyhow::anyhow!("target root enumeration task failed: {error}"))?
+}
+
+/// 冷启动没有投影和失败账本时，独立线框、点集和管段仍能证明旧身份。
+/// 不把 inst_relate.in 一律当成旧根：它可能只是根下的一个成员。
+fn fallback_root_transfers(
+    roots: &[GenerationRoot],
+    owners: &BTreeMap<(u32, u32), RefNo>,
+    projected: &[RefNo],
+    chasing: &[RefnoEnum],
+    standalone: &[RefnoEnum],
+) -> crate::model_domain::model_update_plan::RootTransfers {
+    let live: BTreeSet<_> = roots.iter().map(|root| root.root).collect();
+    let old: BTreeSet<_> = projected.iter().copied().map(refno_from_e3d)
+        .chain(chasing.iter().chain(standalone).copied())
+        .filter(|root| !live.contains(root) && owners.contains_key(&refno_key(refno_to_e3d(*root))))
+        .collect();
+    // 全量兜底已经安排了所有存活根，只有旧身份的确认义务要带回执行端。
+    let mut former = WindowRootPlan::default();
+    former.delete = old.into_iter()
+        .map(|refno| PersistedRoot { refno, noun: String::new() })
+        .collect();
+    reconcile_root_transfers(&mut former, roots, owners)
 }
 
 fn collect_fallback_stale_delete_targets(
@@ -3805,13 +3827,13 @@ pub async fn reconcile_startup_window(
             } else {
                 load_durable_model_entries_on(&aios_core::SUL_DB, dbnum).await?
             };
-        // 全量兜底已包含所有新根。投影、账本中仍有身份的旧根也要等新根确认后再退役。
-        let mut former = WindowRootPlan::default();
-        let old_roots: BTreeSet<_> = projected_roots.iter().copied().map(refno_from_e3d)
-            .chain(chasing_roots.iter().copied()).collect();
-        former.delete = old_roots.into_iter()
-            .map(|refno| PersistedRoot { refno, noun: String::new() }).collect();
-        report.transfers = reconcile_root_transfers(&mut former, &target_roots, &target_owners);
+        report.transfers = fallback_root_transfers(
+            &target_roots,
+            &target_owners,
+            &projected_roots,
+            &chasing_roots,
+            &durable_standalone_roots,
+        );
         let stale_deletes = collect_fallback_stale_delete_targets(
             &target_roots,
             &target_owners,
@@ -3939,6 +3961,9 @@ async fn cold_line_and_point_only_roots_match_warm_deletion() {
         !moved.contains(&refno_from_e3d(old)),
         "重挂成员受保护，冷热和失败账本一致"
     );
+    let missing_owner = fallback_root_transfers(&[], &owners, &[], &[], &tubi);
+    assert!(missing_owner.unresolved.contains(&refno_from_e3d(old)));
+    assert!(!missing_owner.unresolved.contains(&refno_from_e3d(RefNo::new(24384, 24))));
     let lines = crate::model::line_rows::durable_scope_line_count(&db, old)
         .await
         .unwrap();

@@ -891,20 +891,20 @@ async fn model_half_inner(
                 .into_iter()
                 .map(|(root, commit, _)| (root, commit))
                 .collect::<Vec<_>>();
-            // 这一片的根照哪一版目录算出来的（回执里的 `ModelTarget.catalogue`）：整库初始化完、
-            for (_, commit) in &commits {
-                if let Some(target) = commit
+            // 初始化绕过投影直写，必须在发送前核对实际生成目标，不能把缺回执当成无依赖。
+            for (root, commit) in &commits {
+                let target = commit
                     .receipt
                     .as_ref()
+                    .filter(|(id, _)| id == root)
                     .and_then(|(_, receipt)| receipt.model_target.as_ref())
-                {
-                    for (dbnum, session) in target.catalogue_sessions() {
-                        report
-                            .catalogue_sessions
-                            .entry(dbnum)
-                            .and_modify(|kept| *kept = (*kept).min(session))
-                            .or_insert(session);
-                    }
+                    .with_context(|| format!("初始化根 {root:?} 缺少对应的生成目标，保留模型缺口"))?;
+                for (dbnum, session) in target.catalogue_sessions() {
+                    report
+                        .catalogue_sessions
+                        .entry(dbnum)
+                        .and_modify(|kept| *kept = (*kept).min(session))
+                        .or_insert(session);
                 }
             }
             let render_probe = crate::bench_probe::span("init.model.render_slice");

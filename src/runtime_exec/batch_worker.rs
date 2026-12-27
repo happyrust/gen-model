@@ -319,10 +319,18 @@ pub(crate) async fn execute_frozen_batch(
         registry.set_stage(&job.task_id, "durable_pending");
         let flush_started = Instant::now();
         let flush = await_units_durable(registry, job, &result.units).await;
+        // 已知失败仍交给弃根流程结算；只有声称全成却对不上身份的结果没有资格参与收尾。
+        let verified = !flush.all_acked() || acknowledges_generated_roots(&result.units, &flush);
         if !flush.all_acked() {
             abandon_undurable_roots(job.dbnum, &flush, &mut result).await;
             result.model_progress.model_execution = Some(ExecutionState::Failed);
             result.model_progress.model_pending_reason = Some(ModelPendingReason::NotDurable);
+        } else if !verified {
+            // 等待器只知道可解码的根，空失败表并不能证明它收到了全部生成回执。
+            result.status = status_after_link_lost_task_end(result.status);
+            result.model_progress.model_execution = Some(ExecutionState::Failed);
+            result.model_progress.model_pending_reason = Some(ModelPendingReason::NotDurable);
+            result.warnings.push("模型刷盘 ACK 与生成根身份不符，保留模型缺口".into());
         }
         flush_note = format!(
             " 刷盘={}/{} 放弃={} 等待={}ms",
@@ -331,7 +339,7 @@ pub(crate) async fn execute_frozen_batch(
             flush.blocked.len() + flush.exhausted.len(),
             flush_started.elapsed().as_millis()
         );
-        Some(flush)
+        verified.then_some(flush)
     } else {
         None
     };
@@ -616,7 +624,6 @@ pub(crate) async fn execute_frozen_batch(
 /// 只有本次任务成功撤掉旧模型的根才算结清。账本里的 Refused 只说明生成失败。
 type RetiredRoots = std::collections::BTreeSet<(u32, aios_core::RefnoEnum)>;
 
-
 /// 目标库按同一代折根，未决元素不阻止已知根执行，但不能发放清账资格。
 fn take_handoff(
     pending: Option<(u64, crate::model::cross_db_handoff::FoldedRoots, Vec<u32>)>,
@@ -634,6 +641,25 @@ fn take_handoff(
     (consumed, Some(folded))
 }
 
+/// 失败根由失败账本处理；成功根必须与 ACK 逐一对应，不允许缺项、重复或错库。
+fn acknowledges_generated_roots(
+    units: &[ModelUnitResult],
+    flush: &crate::model::write_behind::RootsFlushOutcome,
+) -> bool {
+    if !flush.all_acked() {
+        return false;
+    }
+    let mut acked: std::collections::HashSet<_> = flush.acked.iter().copied().collect();
+    acked.len() == flush.acked.len()
+        && units.iter().filter(|unit| unit.status == UnitGenStatus::Generated).all(|unit| {
+            crate::model::service::parse_refno(&unit.root_refno).is_ok_and(|root| {
+                aios_e3d_record::refno_route::refno_dbnum_of(root) == Some(unit.dbnum)
+                    && acked.remove(&root)
+            })
+        })
+        && acked.is_empty()
+}
+
 /// 精确代号只表示接到这批工作，提交、刷盘、暂扣和退役仍须逐项核实。
 fn confirmed_handoff(
     result: &DataBatchTaskResult,
@@ -643,7 +669,7 @@ fn confirmed_handoff(
 ) -> Option<u64> {
     let generation = result.consumed_handoff_generation?;
     if generation == 0 || !completion.can_clear_handoff()
-        || !flush.is_some_and(|f| f.all_acked())
+        || !flush.is_some_and(|f| acknowledges_generated_roots(&result.units, f))
         || result.model_progress.model_deferred_roots.unwrap_or(0) != 0
         || !matches!(result.model_progress.model_pending_reason, None | Some(ModelPendingReason::RootFailure))
         || result.remainder_task_id.is_some()
@@ -1539,7 +1565,7 @@ pub(crate) fn room_generation_stamp_of(
 /// 收成每库一份，写在水位行上）。两种任务有资格说「这个库的整份模型与该目录到这一版一致」：
 ///   `CATA dbnum → 会话`——**不**从回执反推，免得把同期也前移了、却还没核对过的另一个目录库一并盖掉；
 /// - 整库重排的 ModelOnly（起点模型水位为 0 / 缺席：启动核对「从没追平过」、`/model/rebuild`）：
-///   回执取 `ModelTarget.catalogue`，同一目录库取**最旧**（与初始化 `dbnum_initialize` 同一口径）。
+///   以任务携带的实际目录输入为准，同一目录库取**最旧**（与初始化 `dbnum_initialize` 同一口径）。
 /// 普通增量窗口只重算被触到的根，说不了这句，给 `None`；初始化的落款由双 lane 编排自己盖。
 pub(crate) fn task_catalogue_stamps(
     job: &FrozenBatch,

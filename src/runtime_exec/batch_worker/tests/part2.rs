@@ -1805,7 +1805,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     other.catalogue[0].session = 279;
     assert!(evidence.observations([whole_root, explicit_root]).is_none());
     evidence.record(explicit_root.into(), &other);
-    let observed = evidence.observations([whole_root,explicit_root]).unwrap();
+    let observed = evidence.observations([whole_root, explicit_root]).unwrap();
     let job = FrozenBatch {
         task_id: "db-test-cata".into(),
         project: "P".into(),
@@ -1890,7 +1890,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     let evicted = task_catalogue_stamps(
         &narrow_job, ModelPhase::WholeLibrary,
         &[unit(whole_root, UnitGenStatus::Generated), unit(explicit_root, UnitGenStatus::Generated)],
-        &evidence.observations([whole_root,explicit_root]).unwrap(),
+        &evidence.observations([whole_root, explicit_root]).unwrap(),
     ).unwrap();
     assert_eq!(evicted.get(&6890), Some(&279));
     assert_eq!(evicted, merged, "逐出不应抬高整库完成落款");
@@ -2268,6 +2268,16 @@ fn only_an_acknowledged_unrestricted_generation_can_clear_a_handoff() {
         assert_eq!(confirmed_handoff(&result, end, Some(&ack), &empty), None);
     }
     assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, None, &empty), None);
+    for acked in [vec![], vec![e3d_io::RefNo::new(24384, 2)], vec![ack.acked[0]; 2]] {
+        let mismatch = RootsFlushOutcome { acked, ..Default::default() };
+        assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&mismatch), &empty), None);
+    }
+    let mut wrong_db = result.units.clone();
+    wrong_db[0].dbnum = 7997;
+    assert!(!acknowledges_generated_roots(&wrong_db, &ack));
+    wrong_db[0].root_refno = "bad-root".into();
+    assert!(!acknowledges_generated_roots(&wrong_db, &RootsFlushOutcome::default()));
+    assert!(acknowledges_generated_roots(&[], &RootsFlushOutcome::default()));
     let mut blocked = ack;
     blocked.exhausted.push((e3d_io::RefNo::new(24384,1), "budget".into()));
     assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&blocked), &empty), None);

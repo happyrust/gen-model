@@ -2479,3 +2479,18 @@ fn frozen_delivery_owner_proof_protects_members_and_rejects_cycles_or_broken_cha
         assert_eq!(plan.delete, [persisted(3,"BRAN")]);
     }
 }
+
+#[test]
+fn cold_standalone_ownership_matches_warm_and_chasing_transfers() {
+    let live = [root(1, "BRAN", GenerationRootKind::DeliveryUnit)];
+    let old = refno_to_e3d(r(2));
+    let owners = BTreeMap::from([
+        (refno_key(old), refno_to_e3d(r(3))),
+        (refno_key(refno_to_e3d(r(3))), refno_to_e3d(r(1))),
+    ]);
+    let cold = fallback_root_transfers(&live, &owners, &[], &[], &[r(2), r(2), r(4)]);
+    assert_eq!(cold.moved, BTreeMap::from([(r(2), r(1))]));
+    assert!(cold.unresolved.is_empty());
+    assert_eq!(cold, fallback_root_transfers(&live, &owners, &[old], &[], &[]));
+    assert_eq!(cold, fallback_root_transfers(&live, &owners, &[], &[r(2)], &[]));
+}

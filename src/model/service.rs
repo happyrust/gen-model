@@ -2062,6 +2062,7 @@ impl E3dModelService {
         if total.failed == 0 || cohort_was_empty {
             // One generate_roots call is one projection cohort: an OWNER move
             // (old root cleanup + new root takeover) and a PIPE expansion
+            // publish together. Capture actual inputs before the overlay can evict any receipt.
             for commit in &commits {
                 if let Some((root, receipt)) = &commit.receipt
                     && let Some(target) = &receipt.model_target

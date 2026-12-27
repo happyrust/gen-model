@@ -158,7 +158,6 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     })
 }
 
-
 /// 不删子树：成员已经由新根发布，仅清旧身份独占的线框、点集及回执。
 pub(crate) async fn retire_transferred_roots(
     db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
@@ -182,7 +181,7 @@ pub(crate) async fn retire_transferred_roots(
         roots.push(crate::model_domain::generation_root::refno_to_e3d(old));
     }
     let mut lock_names: Vec<_> = transfers.moved.iter()
-        .flat_map(|(old,new)| [old.to_pdms_str(), new.to_pdms_str()]).collect();
+        .flat_map(|(old, new)| [old.to_pdms_str(), new.to_pdms_str()]).collect();
     lock_names.sort_unstable();
     lock_names.dedup();
     let _guards = lock_names.iter()
