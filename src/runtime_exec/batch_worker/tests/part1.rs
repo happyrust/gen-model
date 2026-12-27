@@ -1540,3 +1540,24 @@ fn frozen_delivery_tracks_identity_and_confirmed_execution_independently_of_room
     }.evaluate(ModelScope::Window, true, true);
     assert!(!result.geometry_completed("DESI"));
 }
+
+#[test]
+fn parked_room_work_is_released_only_for_the_generation_actually_committed() {
+    use crate::room::recompute::RoomRecomputeScope;
+    let scope = RoomRecomputeScope::WholeLibrary;
+    let cleanup = RoomCleanup::after_recompute(
+        &RoomRecomputeVerdict::WholeLibrary("g1".to_owned()), &scope, vec![],
+    ).unwrap();
+    for completion in [TaskCompletion::Unconfirmed, TaskCompletion::LinkLost,
+        TaskCompletion::MarkerOnly, TaskCompletion::WatermarkBlocked, TaskCompletion::Committed] {
+        assert!(!cleanup.confirmed(completion, Some("g1"), false));
+    }
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, Some("g1"), true));
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, Some("g2"), false));
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, None, false));
+    assert!(cleanup.confirmed(TaskCompletion::ModelStamped, Some("g1"), false));
+    for verdict in [RoomRecomputeVerdict::PartialCoverage, RoomRecomputeVerdict::Failed,
+                    RoomRecomputeVerdict::Disabled] {
+        assert!(RoomCleanup::after_recompute(&verdict, &scope, vec![]).is_none());
+    }
+}

@@ -76,7 +76,7 @@ fn the_empty_root_plan_branch_already_knows_the_library_has_model_rows() {
         body.find(needle)
             .unwrap_or_else(|| panic!("执行体里找不到 `{needle}`"))
     };
-    let unknown_plan = at("if roots.is_empty() && (has_projected || has_durable)");
+    let unknown_plan = at("confirmed_library_roots(&roots, has_projected, has_durable)");
     assert!(at("numbers.has_model_rows = Some(has_projected || has_rows);") < unknown_plan);
     assert!(at("numbers.has_model_rows = has_projected.then_some(true);") < unknown_plan);
     assert!(at("numbers.roots = roots.len();") < unknown_plan);
@@ -1489,22 +1489,11 @@ fn the_targeted_recompute_falls_back_to_the_whole_library_when_the_reverse_looku
         "定向复用本任务冻的计算器、带上准入链终点: {dispatch}"
     );
     assert!(!dispatch.contains("frozen_room_calculator()"), "分派处不新冻计算器（整库那一路在 run_room_only_recompute 里自己冻）");
-    // 定向清的是消费过的那几段（`clear_consumed(job.dbnum, parked)`，parked = 接进准入链的快照，L3 2026-09-19），
-    // 整库才整槽清（`clear(job.dbnum)`）。
-    let decided = dispatch.find("let verdict = match &request.scope {").expect("先定结论");
-    let consumed = dispatch.find("reverse::clear_consumed(job.dbnum, parked)").expect("定向成功后只清消费过的段");
-    let cleared = dispatch.find("reverse::clear(job.dbnum)").expect("整库成功后清本库的槽");
-    assert!(decided < consumed && decided < cleared, "结论定了才动槽: {dispatch}");
-    assert!(
-        dispatch.contains(
-            "(RoomRecomputeVerdict::Targeted(_), RoomRecomputeScope::Targeted { parked, .. }) => {"
-        ) && dispatch.contains(
-            "(RoomRecomputeVerdict::WholeLibrary(_) | RoomRecomputeVerdict::Targeted(_), _) => {"
-        ),
-        "定向结论按快照清消费过的段；整库结论整槽清；Failed / PartialCoverage / Disabled 留着: {dispatch}"
-    );
-    assert_eq!(worker.matches("reverse::clear(").count(), 1, "执行体里整槽清只此一处（准入处的顺手清在 recompute::parked_for_task）");
-    assert_eq!(worker.matches("reverse::clear_consumed(").count(), 1, "执行体里按段清只此一处");
+    assert!(!dispatch.contains("reverse::clear"), "写边成功不能提前消费停放记录");
+    let finish = function_body(worker, "async fn execute_frozen_batch(");
+    let commit = finish.find("completion::finish(").unwrap();
+    assert!(commit < finish.find("cleanup.after_commit(").unwrap());
+    assert!(!worker.contains("reverse::clear(job.dbnum)"), "不得抹掉并发新增段");
     let targeted_wrapper = function_body(worker, "async fn run_targeted_room_recompute(");
     assert!(
         targeted_wrapper.contains("recompute_targeted_for_library(")
@@ -2123,7 +2112,13 @@ async fn frozen_delivery_empty_list_does_not_cover_a_cold_library_with_rows() {
     db.use_ns("coverage").use_db("cold").await.unwrap();
     db.query("CREATE inst_relate:present SET dbnum = 8000;").await.unwrap().check().unwrap();
     assert!(has_model_rows_on(&db, 8000).await.unwrap());
-    let task_can_stamp = room_recompute_uncovered(Some(&[]), &[])
-        .is_some_and(|missing| missing.is_empty());
-    assert!(!task_can_stamp, "持久行还在，零根不能证明整库对齐");
+    assert!(confirm_empty_library_on(&db, 8000, false).await.is_err());
+    assert!(confirm_empty_library_on(&db, 8001, false).await.is_ok());
+    let durable = has_model_rows_on(&db, 8000).await.unwrap();
+    assert!(confirmed_library_roots(&[], false, durable).is_err());
+    assert!(confirmed_library_roots(&[], true, false).is_err());
+    assert!(confirmed_library_roots(&[], false, false).is_ok());
+    let root = RefNo::new(24384, 11);
+    assert!(confirmed_library_roots(&[root], false, durable).is_ok());
+    assert_eq!(room_recompute_uncovered(Some(&[root]), &[]), Some(vec![root]));
 }

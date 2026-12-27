@@ -305,6 +305,7 @@ pub(crate) async fn execute_frozen_batch(
     // 没追平**。这一段从前整个躲在 `round_complete` 后面：截断窗口（预算拆窗，余量排回队列）照样跑了模型
     // 半边，却一根不等——write-behind 里判死的根没人记账、不进 chasing、不逐出投影；余量批以 committed_end
     let mut model_outcome: Option<aios_increment::task_end::TaskModelOutcome> = None;
+    let mut room_cleanup = None;
     let mut end_time: Option<String> = None;
     let mut flush_note = String::new();
     let flush = if result.model_phase.awaits_durable(&job.db_type) {
@@ -346,17 +347,18 @@ pub(crate) async fn execute_frozen_batch(
         let room_verdict = match room_recompute {
             Some(request) if flush.all_acked() => {
                 registry.set_stage(&job.task_id, "rooms");
-                Some(
-                    run_room_recompute(
-                        env,
-                        job,
-                        &request,
-                        task_rooms.as_ref(),
-                        &mut result,
-                        file_latest_sesno,
-                    )
-                    .await,
+                let before = crate::room::reverse::pending(job.dbnum);
+                let verdict = run_room_recompute(
+                    env,
+                    job,
+                    &request,
+                    task_rooms.as_ref(),
+                    &mut result,
+                    file_latest_sesno,
                 )
+                .await;
+                room_cleanup = RoomCleanup::after_recompute(&verdict, &request.scope, before);
+                Some(verdict)
             }
             _ => None,
         };
@@ -369,11 +371,16 @@ pub(crate) async fn execute_frozen_batch(
             .and_then(RoomRecomputeVerdict::library_generation);
         // 库级目录落款（ADR-079）：只有目录级联排的 / 整库重排的 ModelOnly 有资格说，随收尾那一笔
         let catalogue_sessions = task_catalogue_stamps(job, result.model_phase, &result.units);
-        let room_generation = task_room_generation_stamp(
-            result.model_phase,
-            recomputed_library_generation,
-            result.room_generation_at_start.as_deref(),
-        );
+        let room_generation = if matches!(room_verdict, Some(RoomRecomputeVerdict::PartialCoverage)) {
+            // 旧代号可能和常驻代号相同；沿用它会让下一轮看不到这次欠账。
+            aios_increment::task_end::RoomGenerationStamp::Cleared
+        } else {
+            task_room_generation_stamp(
+                result.model_phase,
+                recomputed_library_generation,
+                result.room_generation_at_start.as_deref(),
+            )
+        };
         let mut outcome = model_outcome_of(flush, catalogue_sessions, room_generation);
         outcome.whole_library = result.model_phase == ModelPhase::WholeLibrary;
         if !outcome.whole_library {
@@ -494,6 +501,9 @@ pub(crate) async fn execute_frozen_batch(
 
     if !initialization_closed_task {
         result.model_execution.stamped = completion == TaskCompletion::ModelStamped;
+        if let Some(cleanup) = room_cleanup {
+            cleanup.after_commit(job.dbnum, completion);
+        }
     }
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
@@ -1023,17 +1033,26 @@ pub(crate) async fn run_room_only_recompute(
             return RoomRecomputeVerdict::Failed;
         }
     };
-    // 覆盖面的对照物先取：投影只装本进程生成过的根（初始化的模型行不进投影，落盘形态冷重启后是空的），
+    let store = crate::model::memory_store::ModelMemoryStore::global();
     let expected = match library_generation_roots(dbnum, target_sesno).await {
-        Ok(roots) => Some(roots),
+        Ok(roots) => roots,
         Err(error) => {
             result.warnings.push(format!(
-                "dbnum={dbnum} 整库房间重算枚举不出 DbSet@{target_sesno} 的根清单：只算投影里的根、不在投影里的根这一轮补不上，覆盖面未知、durable 侧对齐代号不盖: {error:#}"
+                "dbnum={dbnum} 整库房间覆盖未知，保留旧边和补算义务: {error:#}"
             ));
-            None
+            return RoomRecomputeVerdict::PartialCoverage;
         }
     };
-    let store = crate::model::memory_store::ModelMemoryStore::global();
+    if expected.is_empty() {
+        let projected = store.roots(crate::model::memory_store::ProjectionScope::Current)
+            .iter().any(|root| root.dbno() == dbnum);
+        let coverage = crate::room::recompute::confirm_empty_library_on(env.db, dbnum, projected).await;
+        if let Err(error) = coverage {
+            result.warnings.push(format!("dbnum={dbnum} 整库房间覆盖未知：{error:#}"));
+            return RoomRecomputeVerdict::PartialCoverage;
+        }
+    }
+    let expected = Some(expected);
     match recompute_dbnum_room_edges(
         env.persist,
         store,
@@ -1203,30 +1222,43 @@ pub(crate) async fn run_room_recompute(
             }
         }
     };
-    // 停放槽（U3 b 档）：本库算齐、说得了「整库对齐到这一代」才动槽；`Failed` / `PartialCoverage` / `Disabled` 留着
-    match (&verdict, &request.scope) {
-        (RoomRecomputeVerdict::Targeted(_), RoomRecomputeScope::Targeted { parked, .. }) => {
-            let (consumed, left) =
-                crate::room::reverse::clear_consumed(job.dbnum, parked);
-            if consumed > 0 || left > 0 {
-                println!(
-                    "dbnum={} 定向房间重算成功，槽里消费过的 {consumed} 段停放物清掉，任务期间新停进来的 {left} 段留给下一个任务",
-                    job.dbnum
-                );
-            }
-        }
-        (RoomRecomputeVerdict::WholeLibrary(_) | RoomRecomputeVerdict::Targeted(_), _) => {
-            let cleared = crate::room::reverse::clear(job.dbnum);
-            if cleared > 0 {
-                println!(
-                    "dbnum={} 整库房间重算成功，槽里 {cleared} 段停放物已被覆盖，清掉",
-                    job.dbnum
-                );
-            }
-        }
-        _ => {}
-    }
     verdict
+}
+
+/// 房间边写成功不等于任务已经提交。只消费本轮确认的停放快照。
+struct RoomCleanup {
+    generation: String,
+    parked: Vec<crate::room::reverse::RoomRoots>,
+}
+
+impl RoomCleanup {
+    fn after_recompute(
+        verdict: &RoomRecomputeVerdict,
+        scope: &crate::room::recompute::RoomRecomputeScope,
+        before: Vec<crate::room::reverse::RoomRoots>,
+    ) -> Option<Self> {
+        use crate::room::recompute::RoomRecomputeScope;
+        match (verdict, scope) {
+            (RoomRecomputeVerdict::WholeLibrary(generation), _) => {
+                Some(Self { generation: generation.clone(), parked: before })
+            }
+            (RoomRecomputeVerdict::Targeted(generation), RoomRecomputeScope::Targeted { parked, .. }) => {
+                Some(Self { generation: generation.clone(), parked: parked.clone() })
+            }
+            _ => None,
+        }
+    }
+
+    fn after_commit(self, dbnum: u32, completion: TaskCompletion) {
+        let current = crate::room::resident::resident_room_generation();
+        if self.confirmed(completion, current.as_deref(), crate::room::pending::pending(dbnum)) {
+            crate::room::reverse::clear_consumed(dbnum, &self.parked);
+        }
+    }
+
+    fn confirmed(&self, completion: TaskCompletion, current: Option<&str>, pending: bool) -> bool {
+        completion == TaskCompletion::ModelStamped && !pending && current == Some(self.generation.as_str())
+    }
 }
 
 /// 定向房间重算（反向传播，ADR-073 D13 反查，2026-09-17）：准入链上每一段换代的面板变化 → 各反查一次命中的根

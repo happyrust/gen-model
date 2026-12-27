@@ -3614,13 +3614,15 @@ pub(crate) async fn library_target_roots(
             Ok(roots) => (roots, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-    if let (Some(file_error), Some(durable_error)) = (&enumerated_error, &durable_error) {
+    // 只有两条来源都成功时，并集才足以证明没有遗漏冷根。
+    if enumerated_error.is_some() || durable_error.is_some() {
+        let describe = |error: Option<anyhow::Error>| {
+            error.map_or_else(|| "已读取".to_owned(), |e| format!("{e:#}"))
+        };
         anyhow::bail!(
-            "dbnum={dbnum} 文件侧根清单取不出（{file_error:#}）、持久侧也取不出（{durable_error:#}）"
+            "dbnum={dbnum} 整库房间覆盖未知：文件侧 {}，持久侧 {}",
+            describe(enumerated_error), describe(durable_error),
         );
-    }
-    for error in [enumerated_error, durable_error].into_iter().flatten() {
-        eprintln!("dbnum={dbnum} 根清单有一路取不出，用另一路兜底: {error:#}");
     }
     let mut seen = BTreeSet::new();
     let mut roots = Vec::new();
