@@ -118,7 +118,7 @@ pub struct DataBatchTaskResult {
 }
 
 impl DataBatchTaskResult {
-    fn matches_plan(&self) -> bool {
+    pub(super) fn matches_plan(&self) -> bool {
         self.model_execution.planned.as_ref().is_some_and(|plan| plan.matches(&self.units))
     }
 

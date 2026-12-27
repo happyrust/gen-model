@@ -594,17 +594,7 @@ pub(crate) async fn execute_frozen_batch(
     } else {
         drop(_task_in_flight);
     }
-    if let Some(consumed_generation) = result.consumed_handoff_generation
-        && completion.can_clear_handoff()
-        && result.model_progress.model_deferred_roots.unwrap_or(0) == 0
-        && matches!(result.model_progress.model_pending_reason, None | Some(ModelPendingReason::RootFailure))
-        && flush.as_ref().is_some_and(|f| f.all_acked())
-        && handoff_units_settled_for_clear(
-            result.status,
-            result.batch.as_ref(),
-            &result.units,
-            &retired,
-        )
+    if let Some(consumed_generation) = confirmed_handoff(&result, completion, flush.as_ref(), &retired)
         && let Err(error) = crate::model::cross_db_handoff::clear_pending_up_to_on(
             env.db,
             job.dbnum,
@@ -625,6 +615,56 @@ pub(crate) async fn execute_frozen_batch(
 
 /// 只有本次任务成功撤掉旧模型的根才算结清。账本里的 Refused 只说明生成失败。
 type RetiredRoots = std::collections::BTreeSet<(u32, aios_core::RefnoEnum)>;
+
+
+/// 目标库按同一代折根，未决元素不阻止已知根执行，但不能发放清账资格。
+fn take_handoff(
+    pending: Option<(u64, crate::model::cross_db_handoff::FoldedRoots, Vec<u32>)>,
+    work: &mut ModelWork,
+) -> (Option<u64>, Option<crate::model::cross_db_handoff::FoldedRoots>) {
+    let Some((generation, folded, _)) = pending else {
+        return (None, None);
+    };
+    let consumed = if folded.unresolved.is_empty() && generation != 0 {
+        Some(generation)
+    } else {
+        work.pending = Some(ModelPendingReason::HandoffPending);
+        None
+    };
+    (consumed, Some(folded))
+}
+
+/// 精确代号只表示接到这批工作，提交、刷盘、暂扣和退役仍须逐项核实。
+fn confirmed_handoff(
+    result: &DataBatchTaskResult,
+    completion: TaskCompletion,
+    flush: Option<&crate::model::write_behind::RootsFlushOutcome>,
+    retired: &RetiredRoots,
+) -> Option<u64> {
+    let generation = result.consumed_handoff_generation?;
+    if generation == 0 || !completion.can_clear_handoff()
+        || !flush.is_some_and(|f| f.all_acked())
+        || result.model_progress.model_deferred_roots.unwrap_or(0) != 0
+        || !matches!(result.model_progress.model_pending_reason, None | Some(ModelPendingReason::RootFailure))
+        || result.remainder_task_id.is_some()
+        || result.source_handoff.is_some()
+        || result.keep_marker
+        || !result.model_execution.transfers.unresolved.is_empty()
+        || !result.matches_plan()
+    {
+        return None;
+    }
+    let eligible = match result.status {
+        ManualUpdateStatus::Success => completion == TaskCompletion::ModelStamped
+            && result.model_progress.complete(),
+        ManualUpdateStatus::Partial => !retired.is_empty()
+            && result.model_progress.model_pending_reason == Some(ModelPendingReason::RootFailure),
+        _ => false,
+    };
+    (eligible && handoff_units_settled_for_clear(
+        result.status, result.batch.as_ref(), &result.units, retired,
+    )).then_some(generation)
+}
 
 fn handoff_units_settled_for_clear(
     status: ManualUpdateStatus,
@@ -1782,20 +1822,15 @@ pub(crate) async fn execute_model_only_body(
                 (Vec::new(), true)
             }
             Ok(pending) => {
+                let (generation, folded) = take_handoff(pending, &mut work);
+                consumed_handoff_generation = generation;
                 let mut worklist = task_worklist(
                     job,
                     target.sesno as i32,
                     regen_items.iter().map(unit_task_from_regen_item).collect(),
                     derived_units,
                     &side_actions,
-                    pending.map(|(generation, folded, _)| {
-                        if folded.unresolved.is_empty() {
-                            consumed_handoff_generation = Some(generation);
-                        } else {
-                            work.pending = Some(ModelPendingReason::HandoffPending);
-                        }
-                        folded
-                    }),
+                    folded,
                     warnings,
                 );
                 limit_model_work(&mut worklist, &mut work, |unit| Some(unit.noun.as_str()));
@@ -2643,20 +2678,15 @@ pub(crate) async fn execute_frozen_batch_body(
                 (Vec::new(), true)
             }
             Ok(pending) => {
+                let (generation, folded) = take_handoff(pending, &mut work);
+                consumed_handoff_generation = generation;
                 let mut worklist = task_worklist(
                     job,
                     handoff_sesno,
                     new_units,
                     derived_units,
                     &side_actions,
-                    pending.map(|(generation, folded, _)| {
-                        if folded.unresolved.is_empty() {
-                            consumed_handoff_generation = Some(generation);
-                        } else {
-                            work.pending = Some(ModelPendingReason::HandoffPending);
-                        }
-                        folded
-                    }),
+                    folded,
                     warnings,
                 );
                 limit_model_work(&mut worklist, &mut work, |unit| Some(unit.noun.as_str()));
