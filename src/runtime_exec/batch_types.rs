@@ -279,6 +279,37 @@ pub fn merge_unit_worklist(units: Vec<UnitTask>) -> Vec<UnitTask> {
     merged.into_values().collect()
 }
 
+/// 以冻结时的库号与根身份核对最终回执，不依赖生成或回退的完成顺序。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FrozenModelRoots {
+    roots: std::collections::HashSet<(u32, String)>,
+    repeated: bool,
+}
+
+impl FrozenModelRoots {
+    pub(crate) fn new(roots: impl IntoIterator<Item = (u32, String)>) -> Self {
+        let mut plan = Self::default();
+        for key in roots {
+            plan.repeated |= !plan.roots.insert(key);
+        }
+        plan
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.roots.len()
+    }
+
+    pub(crate) fn matches(&self, units: &[ModelUnitResult]) -> bool {
+        if self.repeated || self.len() != units.len() {
+            return false;
+        }
+        let mut pending = self.roots.iter()
+            .map(|(db, root)| (*db, root.as_str()))
+            .collect::<std::collections::HashSet<_>>();
+        units.iter().all(|u| pending.remove(&(u.dbnum, u.root_refno.as_str())))
+    }
+}
+
 pub fn aggregate_manual_status(
     batches: &[DataBatchResult],
     units: &[ModelUnitResult],

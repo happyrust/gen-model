@@ -1747,7 +1747,9 @@ pub(crate) async fn execute_model_only_body(
                 );
                 limit_model_work(&mut worklist, &mut work, |unit| Some(unit.noun.as_str()));
                 work.planned = worklist.len();
-                model_execution.planned = Some(work.planned);
+                model_execution.planned = Some(crate::runtime_exec::batch_types::FrozenModelRoots::new(
+                    worklist.iter().map(|u| (u.dbnum, u.root_refno.clone())),
+                ));
                 run_unit_worklist(
                     env,
                     mgr,
@@ -2603,7 +2605,9 @@ pub(crate) async fn execute_frozen_batch_body(
                 );
                 limit_model_work(&mut worklist, &mut work, |unit| Some(unit.noun.as_str()));
                 work.planned = worklist.len();
-                model_execution.planned = Some(work.planned);
+                model_execution.planned = Some(crate::runtime_exec::batch_types::FrozenModelRoots::new(
+                    worklist.iter().map(|u| (u.dbnum, u.root_refno.clone())),
+                ));
                 run_unit_worklist(
                     env,
                     mgr,
@@ -2625,8 +2629,8 @@ pub(crate) async fn execute_frozen_batch_body(
     let initialization_closed_task = initialization.is_some();
     let init_progress = initialization.as_ref().map(|init| init.model_progress.clone());
     if let Some(init) = initialization.take() {
-        model_execution.planned = init.model.as_ref().map(|_| init.units.len());
         model_execution.stamped = initialization_covers_model(&init);
+        model_execution.planned = init.planned_roots;
         if (job.has_model_request() || init.model.is_some()) && !model_execution.stamped {
             warnings.push("整库初始化未能确认模型全部完成并盖上水位，保留补算缺口".to_owned());
             settlement_failed = true;

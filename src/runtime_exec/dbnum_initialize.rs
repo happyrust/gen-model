@@ -60,6 +60,7 @@ pub struct InitializationRequest<'a> {
 /// 一次初始化交回任务的东西。
 #[derive(Debug, Clone, Default)]
 pub struct InitializationOutcome {
+    pub(crate) planned_roots: Option<crate::runtime_exec::batch_types::FrozenModelRoots>,
     pub model_progress: aios_increment::model_completion::ModelProgress,
     /// 库里这一 dbnum 的 `pe` 行数（含 WORL），与 2026-09-14 之前 `BaselineOutcome::elements` 同口径。
     pub elements: usize,
@@ -80,7 +81,7 @@ pub struct InitializationOutcome {
 /// 模型半边的产物（内存里的，写者那半在 lane 的账上）。
 #[derive(Default)]
 struct ModelHalfReport {
-    planned: usize,
+    planned: crate::runtime_exec::batch_types::FrozenModelRoots,
     deferred: usize,
     /// 没跑，模型工作留到以后（Skip / 阶段关着）；`Some(理由)` 进 warnings。
     skipped: Option<String>,
@@ -135,7 +136,7 @@ impl ModelHalfReport {
         }
         ModelWork {
             executed: self.skipped.is_none(),
-            planned: self.planned,
+            planned: self.planned.len(),
             deferred: self.deferred,
             generated: self
                 .units
@@ -143,6 +144,7 @@ impl ModelHalfReport {
                 .filter(|unit| unit.status == UnitGenStatus::Generated)
                 .count(),
             failed: self.failure.is_some()
+                || !self.planned.matches(&self.units)
                 || self
                     .units
                     .iter()
@@ -460,6 +462,7 @@ pub(crate) async fn initialize(
         model_progress.model_watermark_advanced = Some(receipt.model_watermark_advanced);
     }
     Ok(InitializationOutcome {
+        planned_roots: model_outcome.as_ref().map(|_| model.planned),
         model_progress,
         elements: pe_count,
         confirmed_empty,
@@ -468,7 +471,8 @@ pub(crate) async fn initialize(
         warnings,
         attribute_writer,
         model_writer,
-        model_stamped: receipt.model_sesno.is_some(),
+        model_stamped: receipt.model_sesno.is_some_and(|s| s >= request.file_latest_sesno)
+            && !receipt.model_watermark_discontinuous && !receipt.blocked_by_data,
     })
 }
 
@@ -811,12 +815,14 @@ async fn model_half_inner(
         })
         .collect::<HashMap<RefNo, String>>();
     let new_report = || ModelHalfReport {
-        planned: nouns.len(),
+        planned: crate::runtime_exec::batch_types::FrozenModelRoots::new(
+            nouns.keys().map(|root| (dbnum, format!("{}/{}", root.word0, root.word1))),
+        ),
         deferred,
         ..Default::default()
     };
-    let mut report = new_report();
     if admitted.is_empty() {
+        let report = new_report();
         println!("dbnum={dbnum} 初始化：没有交付单元根可生成");
         return Ok(report);
     }
@@ -829,6 +835,7 @@ async fn model_half_inner(
     let rooms = match crate::room::edge_recompute::frozen_room_calculator() {
         Ok(rooms) => rooms,
         Err(error) => {
+            let mut report = new_report();
             let reason = format!("room calculator unavailable for this task: {error:#}");
             for (root, noun) in &nouns {
                 report.units.push(failed_unit(dbnum, *root, noun, &reason));

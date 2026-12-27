@@ -2000,7 +2000,9 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         let mut result = super::model_receipt_fixture();
         result.status = status;
         result.model_phase = phase;
-        result.model_execution.planned = enabled.then_some(0);
+        result.model_execution.planned = enabled.then_some(Default::default());
+        result.model_progress = ModelWork { executed: enabled, ..Default::default() }
+            .evaluate(ModelScope::Window, true, true);
         result.model_execution.stamped = done == TaskCompletion::ModelStamped;
         if window_end < latest {
             result.remainder_task_id = Some("successor".into());
@@ -2182,7 +2184,7 @@ async fn explicit_delivery_does_not_imply_library_or_handoff_confirmation() {
         for blocked_by_data in [false, true] {
             let mut result = super::model_receipt_fixture();
             result.model_phase = ModelPhase::Executed;
-            result.model_execution.planned = Some(0);
+            result.model_execution.planned = Some(Default::default());
             result.model_progress = ModelWork {
                 executed: true,
                 ..Default::default()
