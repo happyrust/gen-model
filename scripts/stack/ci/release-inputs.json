@@ -2,8 +2,8 @@
   "version": "0.6.1",
   "sources": {
     "plant-ui": {
-      "branch": "master",
-      "commit": "ab08645d854b2a38d06b4c998af8bff11a912877"
+      "branch": "v2.0",
+      "commit": "c0178f797d95b8f99fe8ad41bdceb196b42364b1"
     },
     "plant3d-web": {
       "branch": "main",
