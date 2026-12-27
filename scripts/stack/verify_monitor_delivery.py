@@ -1,4 +1,4 @@
-"""Check the Windows HH monitor delivery before handing it to users."""
+"""Check the Windows HD monitor delivery before handing it to users."""
 
 import argparse
 import hashlib
@@ -70,8 +70,8 @@ def read_manifest(archive):
 
 
 def verify_server(archive, server, expected):
-    require(server["branch"] == "hh-develop" and server["commit"] == expected
-            and server.get("project_variant", "").lower() == "hh"
+    require(server["branch"] == "develop" and server["commit"] == expected
+            and server.get("project_variant", "").lower() == "hd"
             and server.get("dirty") is False, "rs-server 分支、变体、提交或工作区状态不符")
     require(server["path"] == "bin/rs-server.exe", "rs-server 路径不符")
     binary = archive.read(server["path"])
@@ -93,7 +93,7 @@ def check_complete(archive, manifest, components):
                 and component.get("bytes") == files[path]["bytes"], f"组件不完整 {key}")
     for key in ("backend", "stack", "deploy-dash", "deploy-agent", "plant3d-web", "plant-ui", "e3d-schema"):
         require(re.fullmatch(r"[0-9a-f]{40}", components[key]["commit"]), f"提交号不完整 {key}")
-    require(components["backend"].get("project_variant") == "hh"
+    require(components["backend"].get("project_variant") == "hd"
             and all(components[k]["commit"] == components["backend"]["commit"]
                     for k in ("stack", "deploy-dash", "deploy-agent")), "模型后端、入口和工具版本不匹配")
     must = ["stack.cmd", "stack-dashboard.ps1", "stack.example.toml", "停止.cmd", "状态.cmd",
@@ -101,7 +101,7 @@ def check_complete(archive, manifest, components):
             "bin/nginx/conf/mime.types", "bin/mosquitto/mosquitto_passwd.exe",
             "bin/mosquitto/epl-v20", "bin/mosquitto/edl-v10", "bin/mosquitto/libcrypto-3-x64.dll",
             "bin/mosquitto/libssl-3-x64.dll", "resource/ssc_level.xlsx", "resource/专业分类.xlsx",
-            "resource/surreal/common.surql", "resource/surreal/fn_query_room_code_hh.surql",
+            "resource/surreal/common.surql", "resource/surreal/fn_query_room_code_hd.surql",
             "www/version.json", "web/assets/textures/viewport-placeholder.jpg"]
     must.extend("rs-server/resource/" + name for name in RESOURCE_FILES)
     for ver in ("e3d210", "e3d31"):
@@ -136,7 +136,7 @@ def check_complete(archive, manifest, components):
 
 
 def verify_delivery(path, expected, *, complete=False):
-    require(re.fullmatch(r"[a-f0-9]{40}", expected), "请提供独立核对过的 hh-develop 完整提交号")
+    require(re.fullmatch(r"[a-f0-9]{40}", expected), "请提供独立核对过的 develop 完整提交号")
     checksum, name = path.with_suffix(".zip.sha256").read_text(encoding="utf-8-sig").strip().split(maxsplit=1)
     require(name.lstrip("*") == path.name, "校验文件指向其他包")
     check_hash(path, checksum)
@@ -175,7 +175,7 @@ def verify_delivery(path, expected, *, complete=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="Windows 监控完整包 ZIP")
-    parser.add_argument("--rs-commit", required=True, help="远端 hh-develop 完整提交号")
+    parser.add_argument("--rs-commit", required=True, help="远端 develop 完整提交号")
     parser.add_argument("--complete", action="store_true", help="要求 CI 的完整 Windows 运行时、资源和版本清单")
     args = parser.parse_args()
     try:
@@ -183,7 +183,7 @@ def main():
     except (ValueError, OSError, BadZipFile, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print(f"监控包校验失败　{exc}", file=sys.stderr)
         return 1
-    print(f"监控包静态校验通过　{count} 个文件　hh-develop {args.rs_commit}")
+    print(f"监控包静态校验通过　{count} 个文件　develop {args.rs_commit}")
     return 0
 
 

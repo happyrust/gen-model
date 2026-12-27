@@ -10,8 +10,8 @@
       "commit": "7a234912b1fb5e2c7cc155327b8c329ef052fbc8"
     },
     "rs-server": {
-      "branch": "hh-develop",
-      "commit": "91648e990ca18acbba3b24ec1d75168293e2ba40"
+      "branch": "develop",
+      "commit": "aba20bc8514ea6744d9eaf7a8fcf2b27ce78b2a9"
     },
     "e3d-io": {
       "commit": "522b61aa964d2fe1a328594255fe26580c5fced7"

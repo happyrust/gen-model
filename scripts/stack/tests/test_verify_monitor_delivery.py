@@ -1,4 +1,4 @@
-"""Exercise the HH release check with small, self-contained ZIPs."""
+"""Exercise the HD release check with small, self-contained ZIPs."""
 
 import hashlib
 import json
@@ -33,7 +33,7 @@ class MonitorDeliveryTests(unittest.TestCase):
         }
         for entry in ("开始.cmd", "start.cmd", "start-dashboard.cmd"):
             self.files[entry] = b"stack-dashboard.ps1"
-        self.server = dict(branch="hh-develop", commit=COMMIT, project_variant="hh")
+        self.server = dict(branch="develop", commit=COMMIT, project_variant="hd")
 
     def write(self, tamper=None):
         files = {name: dict(path=name, bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
@@ -60,8 +60,8 @@ class MonitorDeliveryTests(unittest.TestCase):
         self.assertEqual(verify_delivery(self.zip, COMMIT), len(self.files) + 1)
 
     def test_wrong_server_identity(self):
-        for key, value in (("branch", "develop"), ("commit", "b" * 40),
-                           ("project_variant", "hd"), ("dirty", True)):
+        for key, value in (("branch", "hh-develop"), ("commit", "b" * 40),
+                           ("project_variant", "hh"), ("dirty", True)):
             with self.subTest(key=key):
                 old = self.server.copy()
                 self.server[key] = value

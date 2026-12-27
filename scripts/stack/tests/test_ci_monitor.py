@@ -25,7 +25,7 @@ class ReleaseTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.package = self.root / "Plant-Monitor-v1-HH-win64.zip"
+        self.package = self.root / "Plant-Monitor-v1-HD-win64.zip"
 
     def test_published_state_is_checked_independently(self):
         assets = [{"name": "monitor.zip.age", "digest": "sha256:" + COMMIT}]
@@ -104,7 +104,7 @@ class ReleaseTests(unittest.TestCase):
                            "web/pkg/rs-plant-webgl2.js", "web/pkg/rs-plant_bg.wasm", "web/pkg/rs-plant_bg.wasm.br",
                            "web/pkg/rs-plant-webgpu_bg.wasm", "web/pkg/rs-plant-webgpu_bg.wasm.br",
                            "web/virtual-hole/vendor/manifold.wasm", "resource/surreal/common.surql",
-                           "resource/surreal/fn_query_room_code_hh.surql"):
+                           "resource/surreal/fn_query_room_code_hd.surql"):
                 files[prefix + suffix] = b"resource"
         files["bin/rs-server.exe"] = b"rs-server-commit=" + COMMIT.encode() + b"\0"
         files["stack.default.toml"] = b"[listen]\nloopback_only = false\n"
@@ -120,8 +120,8 @@ class ReleaseTests(unittest.TestCase):
                  for name, body in files.items()}
         components = {key: dict(items[name], id=key, version="1", commit=COMMIT, dirty=False)
                       for key, name in REQUIRED.items() if name in files}
-        components["rs-server"].update(branch="hh-develop", project_variant="hh")
-        components["backend"].update(project_variant="hh")
+        components["rs-server"].update(branch="develop", project_variant="hd")
+        components["backend"].update(project_variant="hd")
         manifest = dict(files=list(items.values()), totals=dict(files=len(items) + 1),
                         components=list(components.values()), agent=components["deploy-agent"])
         raw = json.dumps(manifest).encode()

@@ -56,10 +56,10 @@ def build(work):
     cargo = ["cargo", "+" + NIGHTLY]
     tree = subprocess.check_output([*cargo, "tree", "--offline", "--locked", *options,
                                     "-e", "features", "-i", "aios_core"], cwd=ROOT)
-    require(b'aios_core feature "project_hh"' in tree and b'aios_core feature "project_hd"' not in tree,
-            "Expected HH model backend")
+    require(b'aios_core feature "project_hd"' in tree and b'aios_core feature "project_hh"' not in tree,
+            "Expected HD model backend")
     for repo, binary, features in [(ROOT, "aios-database", options),
-                                   (BASE / "rs-server", "rs-server", ["--no-default-features", "--features", "hh"])]:
+                                   (BASE / "rs-server", "rs-server", ["--no-default-features", "--features", "hd"])]:
         with tempfile.TemporaryDirectory(dir=work) as target:
             # rustix 0.37 in rs-server uses removed nightly attributes in its linux_raw backend.
             opts = {"RUSTFLAGS": "--cfg rustix_use_libc"} if binary == "rs-server" else {}
@@ -86,7 +86,7 @@ def assemble(work):
             "Check Linux checkout")
     require(all(sha256(work / k) == v for k, v in RUNTIME.items()), "Changed runtime")
     dist = work / "dist"
-    name = f"Plant-Monitor-{version}-HH"
+    name = f"Plant-Monitor-{version}-HD"
     run("bash", STACK / "linux/pack-release.sh", "--from", windows, "--surreal", work / "bin/surreal",
         "--backend", work / "aios-database", "--agent", work / "deploy-dash-agent",
         "--nginx", work / "bin/nginx/nginx", "--mime", work / "bin/nginx/conf/mime.types",

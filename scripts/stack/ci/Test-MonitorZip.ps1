@@ -107,7 +107,7 @@ try {
     Assert-Monitor ($health.essential_data.failed -eq 0 -and $health.essential_data.total -gt 0 -and
         $health.essential_data.reached -eq $health.essential_data.total) 'essential project data ready'
     $meta = (Read-MonitorEndpoint $ports.rs_server '/api/metadata/meta').Content | ConvertFrom-Json
-    Assert-Monitor ($meta.projectVariant -eq 'hh' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HH metadata and database'
+    Assert-Monitor ($meta.projectVariant -eq 'hd' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HD metadata and database'
     Assert-Monitor ((Read-MonitorEndpoint $ports.rs_server '/assets/metadata/index.html').Content -match 'id="app"') 'metadata UI'
     Assert-Monitor ((Read-MonitorEndpoint $ports.frontend '/').Content -match 'id="app"') 'nginx frontend'
     $viaProxy = (Read-MonitorEndpoint $ports.frontend '/api/v1/health').Content | ConvertFrom-Json
@@ -152,7 +152,7 @@ $report = [ordered]@{
     rs_commit = $RsCommit
     fixture = 'PortableBlank'
     essential_libraries = $health.essential_data.reached
-    checks = @('agent-auth','dashboard','process-hashes','database-loopback','backend-connected','essential-data','metadata-hh','nginx-proxy','plant-ui','shutdown')
+    checks = @('agent-auth','dashboard','process-hashes','database-loopback','backend-connected','essential-data','metadata-hd','nginx-proxy','plant-ui','shutdown')
     checked_at = [DateTime]::UtcNow.ToString('o')
 }
 $report | ConvertTo-Json | Set-Content "$dist\smoke.json" -Encoding utf8
