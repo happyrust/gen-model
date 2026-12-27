@@ -39,6 +39,7 @@ pub(crate) struct RootGenerationFailure {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TargetedGenerationReport {
+    pub(crate) catalogue: crate::model::types::CatalogueEvidence,
     pub completed: Vec<String>,
     pub failures: Vec<RootGenerationFailure>,
     pub room_edges_written: usize,
@@ -138,7 +139,7 @@ impl ModelRefreshPolicy {
         mgr: &impl IncrementHostRef,
         roots: &[String],
     ) -> anyhow::Result<()> {
-        Self::generate_roots_with_rooms(mgr, roots, None).await
+        Self::generate_roots_with_rooms(mgr, roots, None).await.map(|_| ())
     }
 
     /// 同 [`Self::generate_roots`]，带上本任务冻住的房间计算器（一任务一台，B/T1）。
@@ -146,10 +147,10 @@ impl ModelRefreshPolicy {
         mgr: &impl IncrementHostRef,
         roots: &[String],
         rooms: Option<Arc<MemoryRoomCalculator>>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::model::types::CatalogueEvidence> {
         let report = Self::generate_roots_report(mgr, roots, rooms).await?;
         if report.failures.is_empty() {
-            Ok(())
+            Ok(report.catalogue)
         } else {
             let examples = report
                 .failures
@@ -677,6 +678,7 @@ impl ModelRefreshPolicy {
             report.commits = commits;
             report.max_transaction_bytes = max_transaction_bytes;
             report.tubes_not_drawn = tubes_not_drawn;
+            report.catalogue = persisted.catalogue;
             diagnostic.finish(format!(
                 "dbnum={dbnum} completed={:?} failures={:?} rows={} commits={} room_edges={}",
                 report.completed,

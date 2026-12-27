@@ -130,6 +130,44 @@ impl ModelFileTarget {
     }
 }
 
+/// 任务持有的目录证据，按根记录实际输入。空 map 表示该根没有目录依赖；
+/// 缺少整条记录则没有证明，不能拿请求的版本代替。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CatalogueEvidence {
+    by_root: std::collections::BTreeMap<String, std::collections::BTreeMap<u32, u32>>,
+}
+
+impl CatalogueEvidence {
+    pub(crate) fn record(&mut self, root: String, target: &ModelTarget) {
+        let mut versions = std::collections::BTreeMap::new();
+        for (db, session) in target.catalogue_sessions() {
+            versions.entry(db).and_modify(|v: &mut u32| *v = (*v).min(session)).or_insert(session);
+        }
+        self.by_root.insert(root, versions);
+    }
+
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.by_root.extend(other.by_root);
+    }
+
+    pub(crate) fn contains(&self, root: &str) -> bool {
+        self.by_root.contains_key(root)
+    }
+
+    pub(crate) fn observations<'a>(
+        &self,
+        generated: impl IntoIterator<Item = &'a str>,
+    ) -> Option<std::collections::BTreeMap<u32, u32>> {
+        let mut versions = std::collections::BTreeMap::new();
+        for key in generated {
+            for (&db, &session) in self.by_root.get(key)? {
+                versions.entry(db).and_modify(|v: &mut u32| *v = (*v).min(session)).or_insert(session);
+            }
+        }
+        Some(versions)
+    }
+}
+
 impl ModelTarget {
     pub fn catalogue_sessions(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.catalogue

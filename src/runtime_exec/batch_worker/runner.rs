@@ -66,6 +66,7 @@ pub(crate) struct ModelExecution {
     pub(super) planned: Option<crate::runtime_exec::batch_types::FrozenModelRoots>,
     pub(super) stamped: bool,
     pub(super) transfers: crate::model_domain::model_update_plan::RootTransfers,
+    pub(super) catalogue: crate::model::types::CatalogueEvidence,
 }
 
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。

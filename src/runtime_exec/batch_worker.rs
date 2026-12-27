@@ -377,7 +377,12 @@ pub(crate) async fn execute_frozen_batch(
             .as_ref()
             .and_then(RoomRecomputeVerdict::library_generation);
         // 库级目录落款（ADR-079）：只有目录级联排的 / 整库重排的 ModelOnly 有资格说，随收尾那一笔
-        let catalogue_sessions = task_catalogue_stamps(job, result.model_phase, &result.units);
+        let evidence = &result.model_execution.catalogue;
+        let observed = evidence.observations(result.units.iter()
+            .filter(|u| u.status == UnitGenStatus::Generated)
+            .map(|u| u.root_refno.as_str()));
+        let catalogue_sessions = observed.as_ref()
+            .and_then(|versions| task_catalogue_stamps(job, result.model_phase, &result.units, versions));
         let room_generation = if matches!(room_verdict, Some(RoomRecomputeVerdict::PartialCoverage)) {
             // 旧代号可能和常驻代号相同；沿用它会让下一轮看不到这次欠账。
             aios_increment::task_end::RoomGenerationStamp::Cleared
@@ -389,7 +394,7 @@ pub(crate) async fn execute_frozen_batch(
             )
         };
         let mut outcome = model_outcome_of(flush, catalogue_sessions, room_generation);
-        if outcome.all_roots_ok && rooms_ok
+        if outcome.all_roots_ok && rooms_ok && observed.is_some()
             && let Err(error) = crate::runtime_exec::projection_removal::retire_transferred_roots(
                 env.db, job.dbnum, &result.model_execution.transfers, &flush.acked,
             ).await
@@ -402,9 +407,18 @@ pub(crate) async fn execute_frozen_batch(
             outcome.catalogue_sessions = None;
             outcome.room_generation = aios_increment::task_end::RoomGenerationStamp::Untouched;
         }
+        if observed.is_none() && outcome.all_roots_ok {
+            result.warnings.push("模型实际目录输入不完整，保留模型缺口，不能按请求版本盖章".into());
+            result.model_progress.model_execution = Some(ExecutionState::Failed);
+            result.model_progress.model_pending_reason = Some(ModelPendingReason::RootFailure);
+            result.status = ManualUpdateStatus::Partial;
+            outcome.all_roots_ok = false;
+            outcome.catalogue_sessions = None;
+            outcome.room_generation = aios_increment::task_end::RoomGenerationStamp::Untouched;
+        }
         outcome.whole_library = result.model_phase == ModelPhase::WholeLibrary;
         if !outcome.whole_library {
-            outcome.catalogue_observations = task_catalogue_observations(&result.units);
+            outcome.catalogue_observations = observed.unwrap_or_default();
         }
         if !rooms_ok {
             result.model_progress.model_execution = Some(ExecutionState::Failed);
@@ -1491,6 +1505,7 @@ pub(crate) fn task_catalogue_stamps(
     job: &FrozenBatch,
     phase: ModelPhase,
     units: &[ModelUnitResult],
+    observed: &std::collections::BTreeMap<u32, u32>,
 ) -> Option<std::collections::BTreeMap<u32, u32>> {
     let explicit_stamps = if !job.catalogue_stamps.is_empty() {
         let explicit_roots_generated = job.regen_roots.iter().all(|root| {
@@ -1506,9 +1521,13 @@ pub(crate) fn task_catalogue_stamps(
         None
     };
     if phase != ModelPhase::WholeLibrary {
-        return explicit_stamps.cloned();
+        return explicit_stamps.map(|requests| {
+            requests.iter().map(|(&db, &session)| {
+                (db, observed.get(&db).map_or(session, |&seen| seen.min(session)))
+            }).collect()
+        });
     }
-    let mut stamps = task_catalogue_observations(units);
+    let mut stamps = observed.clone();
     if let Some(explicit) = explicit_stamps {
         // 实际使用的目录若比级联目标旧，不能凭请求把整库落款抬到尚未生成的版本。
         for (&dbnum, &session) in explicit {
@@ -1519,29 +1538,6 @@ pub(crate) fn task_catalogue_stamps(
         }
     }
     Some(stamps)
-}
-
-fn task_catalogue_observations(units: &[ModelUnitResult]) -> std::collections::BTreeMap<u32, u32> {
-    let store = crate::model::memory_store::ModelMemoryStore::global();
-    let mut stamps = std::collections::BTreeMap::new();
-    for root in generated_roots(units) {
-        let Some(target) = store
-            .receipt(
-                crate::model::memory_store::ProjectionScope::Current,
-                root,
-            )
-            .and_then(|receipt| receipt.model_target)
-        else {
-            continue;
-        };
-        for (dbnum, session) in target.catalogue_sessions() {
-            stamps
-                .entry(dbnum)
-                .and_modify(|kept: &mut u32| *kept = (*kept).min(session))
-                .or_insert(session);
-        }
-    }
-    stamps
 }
 
 fn task_scope(job: &FrozenBatch) -> ModelScope {
@@ -1808,6 +1804,7 @@ pub(crate) async fn execute_model_only_body(
                     worklist.iter().map(|u| (u.dbnum, u.root_refno.clone())),
                 ));
                 run_unit_worklist(
+                    &mut model_execution.catalogue,
                     env,
                     mgr,
                     registry,
@@ -2668,6 +2665,7 @@ pub(crate) async fn execute_frozen_batch_body(
                     worklist.iter().map(|u| (u.dbnum, u.root_refno.clone())),
                 ));
                 run_unit_worklist(
+                    &mut model_execution.catalogue,
                     env,
                     mgr,
                     registry,
@@ -2795,6 +2793,7 @@ pub(crate) fn unit_joins_regen_batch(task: &UnitTask) -> bool {
 }
 
 pub(crate) async fn run_single_unit(
+    catalogue: &mut crate::model::types::CatalogueEvidence,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
     task_id: &str,
@@ -2824,6 +2823,7 @@ pub(crate) async fn run_single_unit(
         let _guard = lock.lock().await;
         generate_unit_model_with_rooms(mgr, &task.root_refno, rooms).await
     };
+    let outcome = outcome.map(|observed| catalogue.extend(observed));
     let generation_error = outcome.as_ref().err().map(|error| format!("{error:#}"));
     // 生成结果直接进回执，失败另记根账本。
     if let (Err(cause), Some(error)) = (&outcome, generation_error.as_deref()) {
@@ -2949,6 +2949,7 @@ fn retry_by_regeneration(
 
 /// 刚体前移分流（ADR-066 B6）：把 `task.transform.is_some()` 的单元交给便宜路执行体
 pub(crate) async fn run_rigid_motion_units(
+    catalogue: &mut crate::model::types::CatalogueEvidence,
     env: TaskEnv<'_>,
     transform_tasks: Vec<crate::runtime_exec::manual_update::UnitTask>,
     registry: &'static TaskRegistry,
@@ -3033,11 +3034,14 @@ pub(crate) async fn run_rigid_motion_units(
             .republish_roots_by_rigid_motion(dbnum, sesno as u32, &units)
             .await
         {
-            Ok(report) => (
+            Ok(report) => {
+                catalogue.extend(report.catalogue);
+                (
                 report.completed.into_iter().collect(),
                 report.replayed.into_iter().collect(),
                 report.fallbacks.into_iter().collect(),
-            ),
+            )
+            }
             Err(error) => {
                 warnings.push(format!(
                     "dbnum={dbnum} 刚体前移执行体报错，本组 {} 个单元全部回退: {error:#}",
@@ -3072,6 +3076,12 @@ pub(crate) async fn run_rigid_motion_units(
             // 重放（回执已在 T）的根按完成计：投影一字未动，但落库 / 回执照做。
             let replay = replayed.contains(&task.root_refno);
             if completed.contains(&task.root_refno) || replay {
+                if !catalogue.contains(&task.root_refno) {
+                    requeue.push(retry_by_regeneration(
+                        task, "missing generation target".into(), fallback_reason,
+                    ));
+                    continue;
+                }
                 if let Some(error) = persist_failures.remove(&task.root_refno) {
                     requeue.push(retry_by_regeneration(
                         task,
@@ -3135,6 +3145,7 @@ pub(crate) async fn run_rigid_motion_units(
 
 /// 单元级发布分流（ADR-080 D9）：把 `task.unit_publish.is_some()` 的单元交给单元级执行体
 pub(crate) async fn run_unit_publish_units(
+    catalogue: &mut crate::model::types::CatalogueEvidence,
     env: TaskEnv<'_>,
     unit_tasks: Vec<crate::runtime_exec::manual_update::UnitTask>,
     registry: &'static TaskRegistry,
@@ -3220,12 +3231,15 @@ pub(crate) async fn run_unit_publish_units(
             .republish_roots_by_unit_delta_from_window(dbnum, base_sesno, sesno as u32, &units)
             .await
         {
-            Ok(report) => (
+            Ok(report) => {
+                catalogue.extend(report.catalogue);
+                (
                 report.completed.into_iter().collect(),
                 report.replayed.into_iter().collect(),
                 report.fallbacks.into_iter().collect(),
                 report.receipt_only.into_iter().collect(),
-            ),
+            )
+            }
             Err(error) => {
                 warnings.push(format!(
                     "dbnum={dbnum} 单元级发布执行体报错，本组 {} 个单元全部回退: {error:#}",
@@ -3268,6 +3282,12 @@ pub(crate) async fn run_unit_publish_units(
         for mut task in group {
             let replay = replayed.contains(&task.root_refno);
             if completed.contains(&task.root_refno) || replay {
+                if !catalogue.contains(&task.root_refno) {
+                    requeue.push(retry_by_regeneration(
+                        task, "missing generation target".into(), fallback_reason,
+                    ));
+                    continue;
+                }
                 if let Some(error) = persist_failures.remove(&task.root_refno) {
                     requeue.push(retry_by_regeneration(
                         task,
@@ -3346,6 +3366,7 @@ pub(crate) async fn run_unit_publish_units(
 /// `rooms` 是本任务开工时冻住的那台房间计算器（一任务一台，ADR-073 D1 / D12，B/T1）：批量重生成与逐根重试
 /// `room calculator unavailable for this task`，与这里同一句）。
 pub(crate) async fn run_unit_worklist(
+    catalogue: &mut crate::model::types::CatalogueEvidence,
     env: TaskEnv<'_>,
     mgr: &Arc<AiosDBManager>,
     registry: &'static TaskRegistry,
@@ -3516,6 +3537,7 @@ pub(crate) async fn run_unit_worklist(
         std::collections::HashMap::new();
     if !transform_tasks.is_empty() {
         let (mut transform_results, requeue) = run_rigid_motion_units(
+            catalogue,
             env,
             transform_tasks,
             registry,
@@ -3538,6 +3560,7 @@ pub(crate) async fn run_unit_worklist(
         std::collections::HashMap::new();
     if !unit_tasks.is_empty() {
         let (mut unit_results, requeue) = run_unit_publish_units(
+            catalogue,
             env,
             unit_tasks,
             registry,
@@ -3614,6 +3637,7 @@ pub(crate) async fn run_unit_worklist(
             let (completed, mut failures) = match report {
                 Ok(report) => (
                     {
+                        catalogue.extend(report.catalogue);
                         // 生成成功也可能少了几根管：两道门（共轴 / 通径）判不画的槽位不是失败，
                         if let Some(line) = report.tubes_not_drawn.as_deref() {
                             warnings.push(match dbnum {
@@ -3720,6 +3744,7 @@ pub(crate) async fn run_unit_worklist(
     let mut singles = singles.into_iter();
     while let Some(task) = singles.next() {
         let result = run_single_unit(
+            catalogue,
             mgr,
             registry,
             task_id,

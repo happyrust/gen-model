@@ -612,9 +612,9 @@ fn split_windows_consume_reinit_once_and_force_explicit_roots_at_the_frozen_end(
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].root_refno, "16777216/5");
     assert_eq!(work[0].source_end_sesno, 46);
-    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[]), None);
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[], &Default::default()), None);
     let generated = unit(&work[0].root_refno, UnitGenStatus::Generated);
-    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[generated]), Some(first.catalogue_stamps));
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[generated], &Default::default()), Some(first.catalogue_stamps));
     host.finish(job.dbnum);
 }
 
@@ -1798,6 +1798,16 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         ..Default::default()
     }]);
 
+    let mut evidence = crate::model::types::CatalogueEvidence::default();
+    let target = store.receipt(crate::model::memory_store::ProjectionScope::Current, whole_ref)
+        .unwrap().model_target.unwrap();
+    evidence.record(whole_root.into(), &target);
+    let mut other = target.clone();
+    other.catalogue[0].dbnum = 6890;
+    other.catalogue[0].session = 279;
+    assert!(evidence.observations([whole_root, explicit_root]).is_none());
+    evidence.record(explicit_root.into(), &other);
+    let observed = evidence.observations([whole_root,explicit_root]).unwrap();
     let job = FrozenBatch {
         task_id: "db-test-cata".into(),
         project: "P".into(),
@@ -1841,7 +1851,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
 
     assert_eq!(
-        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)]),
+        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)], &observed),
         None,
         "显式目录级联根未全部成功时不得盖落款"
     );
@@ -1853,6 +1863,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
         ],
+        &observed,
     )
     .expect("整库与显式落款应一并收集并合并");
     assert_eq!(merged.get(&7000), Some(&12), "请求版本 15 不能覆盖生成根实际使用的版本 12");
@@ -1870,17 +1881,20 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
         ],
+        &observed,
     )
     .expect("窄区间仅保留显式落款");
     assert_eq!(
         narrow,
-        std::collections::BTreeMap::from([(5052, 192), (7000, 15)])
+        std::collections::BTreeMap::from([(5052, 192), (7000, 12)])
     );
     store.drop_cached_root(whole_ref);
     let evicted = task_catalogue_stamps(
         &narrow_job, ModelPhase::WholeLibrary,
         &[unit(whole_root, UnitGenStatus::Generated), unit(explicit_root, UnitGenStatus::Generated)],
+        &evidence.observations([whole_root,explicit_root]).unwrap(),
     ).unwrap();
+    assert_eq!(evicted.get(&6890), Some(&279));
     assert_eq!(evicted, merged, "逐出不应抬高整库完成落款");
 }
 

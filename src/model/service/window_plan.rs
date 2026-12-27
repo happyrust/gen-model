@@ -61,6 +61,7 @@ use super::input_cache::{generation_input, generation_input_still_current};
 /// 刚体前移执行体（ADR-066 B6）一轮的结果：哪些根走成便宜路（`completed`），哪些是「回执已在 T」
 #[derive(Debug, Default)]
 pub struct RigidMotionReport {
+    pub(crate) catalogue: crate::model::types::CatalogueEvidence,
     pub completed: Vec<String>,
     pub replayed: Vec<String>,
     pub fallbacks: Vec<(String, String)>,
@@ -77,6 +78,7 @@ pub struct RigidMotionUnit {
 /// 单元级发布执行体（ADR-080 D4）一轮的结果，与 [`RigidMotionReport`] 同形：`completed` 走成了局部提交，
 #[derive(Debug, Default)]
 pub struct UnitPublishReport {
+    pub(crate) catalogue: crate::model::types::CatalogueEvidence,
     pub completed: Vec<String>,
     pub replayed: Vec<String>,
     pub fallbacks: Vec<(String, String)>,
