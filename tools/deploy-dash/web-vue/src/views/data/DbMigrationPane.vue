@@ -24,12 +24,12 @@ const kinds: Record<string, string> = { normal: '普通', relation: '关系', vi
 const visible = computed(() => {
   const q = query.value.trim().toLowerCase();
   return m.rows.filter(t => t.name.toLowerCase().includes(q) && (
-    filter.value === 'all' || (filter.value === 'selected' ? t.checked : t.eligible === (filter.value === 'eligible'))
+    filter.value === 'all' || (filter.value === 'selected' ? t.checked : t.category === filter.value)
   ));
 });
 function toggle(t: MigrationRow) {
   t.checked = !t.checked;
-  t.replace = false;
+  t.action = !t.checked ? 'skip' : t.target ? '' : 'create_import';
 }
 function submit(e: Event) {
   void m.connect(e.currentTarget as HTMLFormElement);
@@ -70,9 +70,9 @@ watch(tracked, (id, _, onCleanup) => {
         <button class="btn-sm" :disabled="!!m.busy" @click="m.disconnect()">断开连接</button>
       </template>
     </div>
-    <div v-if="!fleet.agentInfo?.caps?.includes('db.migration.v1')" class="db-banner warn">{{ fleet.agentInfo ? '当前代理不支持数据迁移，请升级代理。' : '正在读取代理能力…' }}</div>
+    <div v-if="!fleet.agentInfo?.caps?.includes('db.migration.v2')" class="db-banner warn">{{ fleet.agentInfo ? '当前代理不支持数据迁移，请升级代理。' : '正在读取代理能力…' }}</div>
     <template v-else>
-      <p class="card-note db-note">仅迁移 SurrealDB 表记录。自动排除可从 E3D 重建的 PE、属性、模型及站点控制表。外部文件、JSONL 日志、账号、权限、事件和函数不随表迁移。</p>
+      <p class="card-note db-note">原样迁移同一工程的业务表。AMS 数据、站点状态和数据库账号不迁移。请先将旧校审附件放到目标站点 run/gui/migration-import/review_attachments/。</p>
       <form v-if="!m.connection && !m.active" autocomplete="off" @submit.prevent="submit">
         <div v-if="fleet.agentInfo.mock" class="db-banner">模拟站点使用内置样例源库，修改只在内存中生效。</div>
         <template v-else>
@@ -100,22 +100,26 @@ watch(tracked, (id, _, onCleanup) => {
         <template v-if="m.plan">
           <input v-model="query" type="search" placeholder="搜索表名" aria-label="搜索迁移表">
           <select v-model="filter" class="db-select" aria-label="筛选迁移表">
-            <option value="all">全部表</option><option value="selected">已选</option><option value="eligible">可迁移</option><option value="blocked">已排除</option>
+            <option value="all">全部表</option><option value="selected">已选</option><option value="create">自动建表</option><option value="existing">已有表</option>
+            <option value="blocked">结构阻塞</option><option value="protected">受保护</option><option value="target_only">仅目标存在</option>
           </select>
           <button class="btn-sm" :disabled="!!m.busy" @click="m.selectDefaults()">恢复默认</button>
           <button class="btn-sm" :disabled="!!m.busy" @click="m.selectDefaults(true)">清空选择</button>
+          <button class="btn-sm" :disabled="!!m.busy" @click="m.existing(false)">跳过已有表</button>
+          <button class="btn-sm" :disabled="!!m.busy" @click="m.existing(true)">已有业务表全部清空重导</button>
           <span class="db-spacer"></span>
           <b>已选 {{ m.selected.length }} / {{ m.rows.length }} 张表</b>
           <span v-if="!m.connection.writable || !data.writeAllowed" class="db-note-warn">当前站点只允许比对</span>
           <button v-else-if="!data.writeMode" class="btn-sm" @click="data.enterWriteMode()">进入写模式…</button>
-          <button v-else class="danger-solid" :disabled="!!m.busy || !m.selected.length" @click="m.start()">开始迁移…</button>
+          <span v-else-if="!m.ready && m.selected.length" class="db-note-warn">请为已选的已有表选择操作，并核实未知行数</span>
+          <button v-if="m.connection.writable && data.writeAllowed && data.writeMode" class="danger-solid" :disabled="!!m.busy || !m.ready" @click="m.start()">开始迁移…</button>
         </template>
       </div>
       <template v-if="m.plan">
-        <p class="card-note db-note">默认只新增缺失 ID。整条替换会覆盖相同 ID 的所有字段，目标库独有的记录始终保留。请先暂停源库写入并备份目标库。</p>
+        <p class="card-note db-note">已有表（含空表）须明确选择清空重导或跳过，取消勾选即跳过。批量操作跨筛选结果，未勾选的错误表除外。所选表行数未知时请重新比对。请先备份目标库和附件，暂停两端写入及结构变更。</p>
         <div class="table-scroll db-table-scroll">
           <table class="data-table" aria-label="迁移比对">
-            <thead><tr><th>迁移</th><th>表名</th><th>源库 · 行数</th><th>目标库 · 行数</th><th>同 ID 处理</th><th>比对结果</th></tr></thead>
+            <thead><tr><th>迁移</th><th>表名</th><th>源库 · 行数</th><th>目标库 · 行数</th><th>处理方式</th><th>比对结果</th></tr></thead>
             <tbody>
               <tr v-if="!visible.length"><td colspan="6" class="empty-cell">没有符合条件的表</td></tr>
               <tr v-for="t in visible" :key="t.name" :class="{ selected: t.checked, 'db-null': !t.eligible }">
@@ -126,10 +130,11 @@ watch(tracked, (id, _, onCleanup) => {
                   <template v-else>无此表</template>
                 </td>
                 <td>
-                  <select v-if="t.eligible && t.target" v-model="t.replace" class="db-select" :aria-label="t.name + ' 同 ID 处理'" :disabled="!t.checked || !!m.busy">
-                    <option :value="false">跳过</option><option :value="true">整条替换</option>
+                  <select v-if="t.eligible && t.target" :value="t.checked ? t.action : 'skip'" class="db-select" :aria-label="t.name + ' 处理方式'" :disabled="!!m.busy"
+                    @change="t.action = ($event.target as HTMLSelectElement).value; t.checked = t.action !== 'skip'">
+                    <option value="" disabled>请选择</option><option value="skip">整表跳过</option><option value="clear_import">清空重导</option>
                   </select>
-                  <template v-else>{{ t.eligible ? '建表并新增' : '—' }}</template>
+                  <template v-else>{{ t.eligible ? (t.checked ? '自动建表并导入' : '跳过') : '—' }}</template>
                 </td>
                 <td class="cell-wrap" :class="{ 'db-note-warn': t.eligible && !t.selected }">
                   {{ t.reason }}

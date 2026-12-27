@@ -93,7 +93,7 @@ fn interrupt_migration(info: &mut JobInfo) {
     info.progress = None;
     for row in &mut report.tables {
         row.message = match row.state {
-            State::Running => "迁移中断，计数可能不完整，请核对目标表后重试".into(),
+            State::Running => "迁移中断，最后操作状态未知，请核对目标表和附件后人工恢复".into(),
             State::Pending => "迁移中断，尚未开始".into(),
             _ => continue,
         };
@@ -902,7 +902,7 @@ mod tests {
                 Row { name: "finished".into(), state: State::Succeeded, inserted: 20, ..Default::default() },
                 Row { name: "active".into(), state: State::Running, skipped: 10, ..Default::default() },
                 Row { name: "later".into(), ..Default::default() },
-            ] }, true);
+            ], ..Default::default() }, true);
             if !restart {
                 t.finish_local(id, 1, "迁移任务异常中断".into(), None);
             }

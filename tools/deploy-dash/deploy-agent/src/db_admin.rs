@@ -36,7 +36,7 @@ pub fn method_allow(segs: &[&str]) -> Option<&'static str> {
     Some(match segs {
         ["v1", "db", "info" | "tables" | "table" | "records" | "count" | "record" | "storage-version"] => "GET",
         ["v1", "db", "query" | "write"] | ["v1", "db", "storage-version", "stamp"] => "POST",
-        ["v1", "db", "migration", "connect" | "compare" | "start" | "disconnect"] => "POST",
+        ["v1", "db", "migration", "connect" | "compare" | "preflight" | "start" | "disconnect"] => "POST",
         _ => return None,
     })
 }
@@ -66,7 +66,7 @@ pub(crate) async fn handle(sh: &Arc<Shared>, site: &Arc<Site>, req: &Request) ->
         ("POST", ["v1", "db", "storage-version", "stamp"]) => storage_version_stamp(sh, site, req).await,
         ("POST", ["v1", "db", "query"]) => query(sh, site, req).await,
         ("POST", ["v1", "db", "write"]) => write(sh, site, req).await,
-        ("POST", ["v1", "db", "migration", action @ ("connect" | "compare" | "start" | "disconnect")]) =>
+        ("POST", ["v1", "db", "migration", action @ ("connect" | "compare" | "preflight" | "start" | "disconnect")]) =>
             crate::db_migration::handle(sh, site, req, action).await,
         (_, s) => match method_allow(s) {
             Some(allow) => err(405, code::METHOD_NOT_ALLOWED, format!("这个端点只认 {allow}")).with_header("Allow", allow),

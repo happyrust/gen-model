@@ -234,8 +234,9 @@ fn db_management() {
     assert!(migration.tables[0].selected && migration.tables[0].target.is_none());
     assert!(!migration.tables[1].eligible);
     assert_eq!(migration.tables[1].source.as_ref().unwrap().count, None);
-    let choice: DbMigrationChoice = decode(r#"{"name":"review_tasks"}"#).unwrap();
-    assert!(!choice.replace);
+    assert!(decode::<DbMigrationChoice>(r#"{"name":"review_tasks","replace":true}"#).is_err());
+    let choice: DbMigrationChoice = decode(r#"{"name":"review_tasks","action":"clear_import"}"#).unwrap();
+    assert_eq!(choice.action, DbMigrationAction::ClearImport);
     let no_confirm: DbWriteRequest = decode(r#"{"sql":"DELETE pe:1;"}"#).unwrap();
     assert!(!no_confirm.confirm, "没写 confirm 就是没确认");
     let old: DbInfo = decode(r#"{"schema":1,"agent_version":"0.1.0","state":"ok","something_new":1}"#).unwrap();

@@ -3,7 +3,8 @@ use super::*;
 use deploy_agent::db_access::{self, Auth, DbTarget};
 use deploy_agent::proto::paths::{
     DB_MIGRATION_COMPARE as COMPARE, DB_MIGRATION_CONNECT as CONNECT,
-    DB_MIGRATION_DISCONNECT as DISCONNECT, DB_MIGRATION_START as START,
+    DB_MIGRATION_DISCONNECT as DISCONNECT, DB_MIGRATION_PREFLIGHT as CHECK,
+    DB_MIGRATION_START as START,
 };
 use deploy_agent::surreal_cbor::{Cbor, RpcReply};
 use serde_json::json;
@@ -14,17 +15,28 @@ async fn compare(addr: SocketAddr, session: &str) -> proto::DbMigrationPlan {
     r.json()
 }
 
-async fn submit(addr: SocketAddr, session: &str, plan: &str, names: &[(&str, bool)]) -> Resp {
-    let tables = names
-        .iter()
-        .map(|(name, replace)| json!({"name": name, "replace": replace}))
-        .collect::<Vec<_>>();
-    post(
-        addr,
-        START,
-        &json!({"session": session, "plan": plan, "tables": tables, "confirm": true}).to_string(),
-    )
-    .await
+fn choices(plan: &proto::DbMigrationPlan, names: &[&str]) -> serde_json::Value {
+    let tables:Vec<_>=plan.tables.iter().filter(|t|t.eligible).map(|t|json!({"name":t.name,"action":if !names.contains(&t.name.as_str()){"skip"}else if t.target.is_some(){"clear_import"}else{"create_import"}})).collect();
+    json!(tables)
+}
+async fn submit(
+    addr: SocketAddr,
+    session: &str,
+    plan: &proto::DbMigrationPlan,
+    names: &[&str],
+) -> Resp {
+    let tables = choices(plan, names);
+    let mut body = json!({"session":session,"plan":plan.plan,"tables":tables});
+    let result = post(addr, CHECK, &body.to_string()).await;
+    if result.status != 200 {
+        return result;
+    }
+    let checked = result.json::<proto::DbMigrationChecked>();
+    assert!(checked.blocked.is_empty(), "{:?}", checked.blocked);
+    body["preflight"] = json!(checked.preflight);
+    body["backup_and_paused"] = json!(true);
+    body["confirm"] = json!(true);
+    post(addr, START, &body.to_string()).await
 }
 
 fn row<'a>(plan: &'a proto::DbMigrationPlan, name: &str) -> &'a proto::DbMigrationTable {
@@ -49,7 +61,7 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
             .iter()
             .any(|c| c == proto::CAP_DB_MIGRATION)
     );
-    for path in [CONNECT, COMPARE, START, DISCONNECT] {
+    for path in [CONNECT, COMPARE, CHECK, START, DISCONNECT] {
         assert_eq!(
             call(addr, "POST", path, None, Some("{}"), None)
                 .await
@@ -73,7 +85,7 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
     ] {
         assert!(!row(&plan, name).eligible);
         assert_eq!(
-            submit(addr, &session, &plan.plan, &[(name, true)])
+            post(addr,CHECK,&json!({"session":session,"plan":plan.plan,"tables":[{"name":name,"action":"clear_import"}]}).to_string())
                 .await
                 .status,
             409
@@ -92,14 +104,7 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
         "confirm_required"
     );
     assert_eq!(
-        submit(
-            addr,
-            &session,
-            &plan.plan,
-            &[("review_tasks", true), ("review_tasks", false)]
-        )
-        .await
-        .status,
+        post(addr,CHECK,&json!({"session":session,"plan":plan.plan,"tables":[{"name":"review_tasks","action":"skip"},{"name":"review_tasks","action":"create_import"}]}).to_string()).await.status,
         400
     );
     assert_eq!(
@@ -118,16 +123,13 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
         .json::<proto::DbMigrationConnected>()
         .session;
     let concurrent_plan = compare(addr, &other).await;
-    let other_choices = [("datacenter_version", false)];
-    let choices = [("review_tasks", false)];
-    assert_eq!(
-        submit(addr, &session, &plan.plan, &choices).await.status,
-        409
-    );
-    let r = submit(addr, &session, &next.plan, &choices).await;
+    let other_choices = ["datacenter_version"];
+    let choices = ["review_tasks"];
+    assert_eq!(submit(addr, &session, &plan, &choices).await.status, 409);
+    let r = submit(addr, &session, &next, &choices).await;
     assert_eq!(r.status, 202, "{}", r.body);
     let id = r.json::<proto::JobAccepted>().job_id;
-    let busy = submit(addr, &other, &concurrent_plan.plan, &other_choices).await;
+    let busy = submit(addr, &other, &concurrent_plan, &other_choices).await;
     assert_eq!(busy.status, 409);
     assert_eq!(busy.error(), "busy");
     let end = Instant::now() + Duration::from_secs(5);
@@ -152,26 +154,24 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
     assert_eq!(cancelled.state, JobState::Cancelled);
     let copied = cancelled.migration.unwrap().tables[0].inserted;
     assert!((1..401).contains(&copied));
-    let other_job = submit(addr, &other, &concurrent_plan.plan, &other_choices).await;
+    let other_job = submit(addr, &other, &concurrent_plan, &other_choices).await;
     assert_eq!(other_job.status, 202, "{}", other_job.body);
     let other_id = other_job.json::<proto::JobAccepted>().job_id;
-    assert_eq!(wait_job(addr, other_id, 5).await.job.exit_code, Some(0));
     assert_eq!(
-        submit(addr, &session, &next.plan, &choices).await.status,
-        409
+        wait_job(addr, other_id, 5).await.job.exit_code,
+        Some(proto::EXIT_PARTIAL)
     );
+    assert_eq!(submit(addr, &session, &next, &choices).await.status, 409);
     let retry = compare(addr, &session).await;
-    let id = submit(addr, &session, &retry.plan, &choices)
+    let id = submit(addr, &session, &retry, &choices)
         .await
         .json::<proto::JobAccepted>()
         .job_id;
     let done = wait_job(addr, id, 5).await.job;
-    assert_eq!(done.exit_code, Some(0));
+    assert_eq!(done.exit_code, Some(proto::EXIT_PARTIAL));
     let t = &done.migration.as_ref().unwrap().tables[0];
-    assert_eq!(
-        (t.inserted, t.skipped, t.replaced),
-        (401 - copied, copied, 0)
-    );
+    assert_eq!(t.cleared, Some(copied));
+    assert_eq!((t.inserted, t.skipped, t.replaced), (401, 0, 0));
     let request = json!({"session":session}).to_string();
     assert_eq!(post(addr, DISCONNECT, &request).await.status, 200);
     assert_eq!(post(addr, COMPARE, &request).await.status, 409);
@@ -187,7 +187,7 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
         .unwrap();
     assert_eq!(finished["client"], done.by);
     assert_eq!(finished["from_ip"], done.from);
-    assert_eq!(finished["result"], "succeeded");
+    assert_eq!(finished["result"], "partial");
     assert!(
         events
             .iter()
@@ -221,11 +221,10 @@ async fn migration_requires_write_enabled_and_a_writable_site() {
         } else {
             start_mock_with(cfg, FixtureName::RunningHealthy).await
         };
-        let r = submit(
+        let r = post(
             h.local_addr(),
-            "invalid",
-            "invalid",
-            &[("review_tasks", false)],
+            START,
+            &json!({"session":"invalid","plan":"invalid","tables":[],"confirm":true}).to_string(),
         )
         .await;
         assert_eq!(r.status, 403, "{}", r.body);
@@ -327,7 +326,7 @@ impl MemoryDb {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "需要 SURREAL_BIN，临时启动两个独立的本地内存库"]
-async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() {
+async fn migration_real_surreal_typed_records_edges_clear_and_schema_drift() {
     let root = temp_root("migration-real");
     let src = MemoryDb::start(&root, "project").await;
     let dst = MemoryDb::start(&root, "project").await;
@@ -393,9 +392,6 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
         "XOTHER",
         "inst_relate",
         "storage_version",
-        "missing_full",
-        "missing_edge",
-        "missing_index",
         "review_view",
         "mismatch",
         "index_diff",
@@ -412,24 +408,49 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
     let plan = compare(addr, &session).await;
     assert!(row(&plan, "notes").eligible);
     dst.sql("DEFINE FIELD changed ON notes TYPE string;").await;
+    assert_eq!(submit(addr, &session, &plan, &["notes"]).await.status, 409);
+    let plan = compare(addr, &session).await;
     assert_eq!(
-        submit(addr, &session, &plan.plan, &[("notes", false)])
+        submit(addr, &session, &plan, &["review_tasks"])
             .await
             .status,
         409
     );
+    // A relationship can be cleared without deleting either endpoint.
+    // The source also requires review_tasks:2 in the unselected target.
+    let missing = submit(addr, &session, &plan, &["review_links"]).await;
+    assert_eq!(missing.status, 409, "{}", missing.body);
+    dst.sql("CREATE review_tasks:2 SET value='kept endpoint';")
+        .await;
+    let plan = compare(addr, &session).await;
+    let before = dst.sql("SELECT * FROM review_tasks;").await;
+    let edges = submit(addr, &session, &plan, &["review_links"]).await;
+    assert_eq!(edges.status, 202, "{}", edges.body);
+    let edge_job = wait_job(addr, edges.json::<proto::JobAccepted>().job_id, 35)
+        .await
+        .job;
+    let report = edge_job.migration.unwrap();
+    assert_eq!(
+        report.tables[0].state,
+        proto::DbMigrationState::Succeeded,
+        "{report:?}"
+    );
+    assert_eq!(dst.sql("SELECT * FROM review_tasks;").await, before);
     let plan = compare(addr, &session).await;
     let choices = [
-        ("review_links", true),
-        ("review_tasks", false),
-        ("conflicts", false),
-        ("flex_links", true),
-        ("history_rows", false),
-        ("datacenter_delete", false),
-        ("source_edge", true),
-        ("target_edge", true),
+        "review_links",
+        "review_tasks",
+        "conflicts",
+        "flex_links",
+        "history_rows",
+        "datacenter_delete",
+        "source_edge",
+        "target_edge",
+        "missing_full",
+        "missing_edge",
+        "missing_index",
     ];
-    let r = submit(addr, &session, &plan.plan, &choices).await;
+    let r = submit(addr, &session, &plan, &choices).await;
     assert_eq!(r.status, 202, "{}", r.body);
     let job = wait_job(addr, r.json::<proto::JobAccepted>().job_id, 40)
         .await
@@ -441,15 +462,13 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
         job.migration
     );
     let report = job.migration.unwrap();
-    assert_eq!(report.tables.last().unwrap().name, "review_links");
     for t in &report.tables {
-        let expect = if matches!(t.name.as_str(), "conflicts" | "source_edge" | "target_edge") {
-            proto::DbMigrationState::Failed
-        } else {
-            proto::DbMigrationState::Succeeded
-        };
-        assert_eq!(t.state, expect, "{t:?}");
+        assert_eq!(t.state, proto::DbMigrationState::Succeeded, "{report:?}");
     }
+    assert_eq!(
+        dst.sql("INFO FOR TABLE missing_index;").await,
+        src.sql("INFO FOR TABLE missing_index;").await
+    );
     assert_eq!(
         dst.sql("SELECT * FROM history_rows ORDER BY seq;").await,
         src.sql("SELECT * FROM history_rows ORDER BY seq;").await
@@ -460,15 +479,16 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
     );
     assert_eq!(
         dst.sql("SELECT VALUE value FROM review_tasks:1;").await,
-        Cbor::Array(vec![Cbor::Text("target".into())])
+        Cbor::Array(vec![Cbor::Text("from source".into())])
     );
     assert_eq!(
         dst.sql("SELECT VALUE name FROM pe:1;").await,
         Cbor::Array(vec![Cbor::Text("keep".into())])
     );
     assert_eq!(
-        dst.sql("SELECT VALUE seq FROM conflicts;").await,
-        Cbor::Array(vec![Cbor::Int(2)])
+        dst.sql("SELECT VALUE seq FROM conflicts ORDER BY seq;")
+            .await,
+        Cbor::Array(vec![Cbor::Int(1), Cbor::Int(2)])
     );
     for sql in [
         "SELECT VALUE ->review_links->review_tasks FROM review_tasks:1;",
@@ -478,48 +498,13 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
         assert_eq!(dst.sql(sql).await, src.sql(sql).await);
     }
     assert_eq!(
-        dst.sql("SELECT VALUE ->review_links->review_tasks FROM review_tasks:99;")
+        dst.sql("SELECT * FROM review_tasks:99, flex_links:keep;")
             .await,
-        Cbor::Array(vec![Cbor::Array(vec![])])
-    );
-    assert_eq!(
-        dst.sql("SELECT VALUE ->flex_links FROM review_tasks:1;")
-            .await,
-        dst.sql("RETURN [[flex_links:keep]];").await
-    );
-    assert_eq!(
-        dst.sql("SELECT VALUE ->target_edge FROM review_tasks:1;")
-            .await,
-        dst.sql("RETURN [[target_edge:2]];").await
-    );
-    assert_eq!(
-        dst.sql("SELECT VALUE keep FROM source_edge:2;").await,
-        Cbor::Array(vec![Cbor::Bool(true)])
-    );
-    assert_eq!(
-        dst.sql("SELECT * FROM target_edge:1, source_edge:1;").await,
         Cbor::Array(vec![])
     );
-    let plan = compare(addr, &session).await;
-    let r = submit(
-        addr,
-        &session,
-        &plan.plan,
-        &[("review_tasks", true), ("history_rows", false)],
-    )
-    .await;
-    let job = wait_job(addr, r.json::<proto::JobAccepted>().job_id, 40)
-        .await
-        .job;
-    assert_eq!(job.exit_code, Some(0), "{:?}", job.migration);
-    assert_eq!(job.migration.unwrap().tables[1].skipped, 432);
     assert_eq!(
-        dst.sql("SELECT * FROM review_tasks:1;").await,
-        src.sql("SELECT * FROM review_tasks:1;").await
-    );
-    assert_eq!(
-        dst.sql("SELECT VALUE value FROM review_tasks:99;").await,
-        Cbor::Array(vec![Cbor::Text("keep".into())])
+        dst.sql("SELECT * FROM source_edge, target_edge;").await,
+        src.sql("SELECT * FROM source_edge, target_edge;").await
     );
     assert_eq!(source_users, src.sql("INFO FOR DB;").await);
     let plan = compare(addr, &session).await;
@@ -528,7 +513,7 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
         password.expose()
     ))
     .await;
-    let rejected = submit(addr, &session, &plan.plan, &[("review_tasks", true)]).await;
+    let rejected = submit(addr, &session, &plan, &["review_tasks"]).await;
     assert_eq!(rejected.status, 409);
     assert!(!rejected.body.contains(password.expose()));
     let audit = std::fs::read_to_string(root.join("logs/gui/agent-audit.jsonl")).unwrap();
@@ -545,4 +530,232 @@ async fn migration_real_surreal_typed_records_edges_rollback_and_schema_drift() 
     h.shutdown().await;
     drop((src, dst));
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "需要 SURREAL_BIN，仅两个本地临时库"]
+async fn migration_real_empty_target_constraints_attachment_and_consent() {
+    let root = temp_root("migration-files");
+    let src = MemoryDb::start(&root, "project").await;
+    let dst = MemoryDb::start(&root, "project").await;
+    let password = Token::generate().unwrap();
+    src.sql(&format!(
+        "DEFINE USER reader ON DB PASSWORD '{}' ROLES VIEWER;",
+        password.expose()
+    ))
+    .await;
+    src.sql("DEFINE TABLE review_forms SCHEMALESS;
+        DEFINE INDEX idx_id ON review_forms FIELDS form_id UNIQUE;
+        DEFINE TABLE review_workflow_history SCHEMAFULL;
+        DEFINE FIELD task_id ON review_workflow_history TYPE string;
+        DEFINE FIELD tags ON review_workflow_history TYPE array<string>;
+        DEFINE FIELD seq ON review_workflow_history TYPE int DEFAULT 0 ASSERT $value >= 0;
+        DEFINE FIELD stamp ON review_workflow_history TYPE option<datetime> DEFAULT time::now();
+        DEFINE INDEX idx_task ON review_workflow_history FIELDS task_id;
+        DEFINE TABLE reviews TYPE RELATION FROM review_forms TO review_workflow_history;
+        CREATE review_forms:a SET form_id='a';
+        CREATE review_workflow_history:b SET task_id='b', tags=['tag'];
+        RELATE review_forms:a->reviews:edge->review_workflow_history:b;
+        CREATE review_attachment:one SET file_id='att-a', file_ext='.pdf',file_size=9,download_url='/files/review_attachments/att-a.pdf';
+        CREATE review_tasks:one SET attachments=[{url:'/files/review_attachments/att-a.pdf',size:9},{url:'/files/review_attachments/att-b.pdf'}];
+        DEFINE TABLE existing;
+        DEFINE TABLE empty;
+        CREATE existing:one SET n=42;
+        CREATE pe:1 SET noun='EQUI';
+        CREATE room_relate:1;CREATE queue_control:q;").await;
+    dst.sql("CREATE existing:old SET n=7; DEFINE TABLE empty; CREATE pe:1 SET noun='EQUI',name='keep'; CREATE room_relate:42; CREATE queue_control:r;").await;
+    let keep = dst
+        .sql("SELECT * FROM pe, room_relate, queue_control;")
+        .await;
+    let inbox = root.join("run/gui/migration-import/review_attachments");
+    let target = root.join("work/backend/assets/attachments_v2");
+    std::fs::create_dir_all(&inbox).unwrap();
+    std::fs::create_dir_all(&target).unwrap();
+    let config = root.join("work/backend/DbOption.toml");
+    let mut text = std::fs::read_to_string(&config).unwrap();
+    text.push_str("\n[review_attachments]\ndir='attachments_v2'\n");
+    std::fs::write(&config, text).unwrap();
+    for dir in [&inbox, &target] {
+        std::fs::write(dir.join("att-b.pdf"), b"%PDF-same").unwrap();
+    }
+    let (h, _script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    let connected=post(addr,CONNECT,&json!({"host":std::net::Ipv4Addr::LOCALHOST.to_string(),"port":src.port,"ns":"sandbox","db":"project","user":"reader","password":password.expose()}).to_string()).await;
+    let session = connected.json::<proto::DbMigrationConnected>().session;
+    let plan = compare(addr, &session).await;
+    let chosen = [
+        "existing",
+        "empty",
+        "review_tasks",
+        "review_forms",
+        "review_workflow_history",
+        "review_attachment",
+        "reviews",
+    ];
+    for name in chosen {
+        assert!(row(&plan, name).eligible, "{:?}", row(&plan, name));
+    }
+    let mut input = json!({"session":session,"plan":plan.plan,"tables":choices(&plan,&chosen)});
+    let legacy = json!({"session":session,"plan":plan.plan,"tables":[{"name":"existing","replace":true}],"confirm":true});
+    assert_ne!(post(addr, START, &legacy.to_string()).await.status, 202);
+    let mut wrong = input.clone();
+    wrong["tables"][0]["action"] = json!("clear_import");
+    if input["tables"][0]["action"] == "clear_import" {
+        wrong["tables"][0]["action"] = json!("create_import");
+    }
+    assert_eq!(post(addr, CHECK, &wrong.to_string()).await.status, 409);
+    let first = post(addr, CHECK, &input.to_string()).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert!(first.json::<proto::DbMigrationChecked>().blocked[0].contains("att-a"));
+    std::fs::write(inbox.join("att-a.pdf"), b"%PDF-good").unwrap();
+    std::fs::write(target.join("att-a.pdf"), b"%PDF-diff").unwrap();
+    let conflict = post(addr, CHECK, &input.to_string()).await;
+    assert!(conflict.json::<proto::DbMigrationChecked>().blocked[0].contains("同名"));
+    assert_eq!(
+        std::fs::read(target.join("att-a.pdf")).unwrap(),
+        b"%PDF-diff"
+    );
+    std::fs::remove_file(target.join("att-a.pdf")).unwrap();
+    let ready = post(addr, CHECK, &input.to_string())
+        .await
+        .json::<proto::DbMigrationChecked>();
+    assert_eq!((ready.files, ready.reuse, ready.bytes), (2, 1, 9));
+    input["preflight"] = json!(ready.preflight);
+    input["confirm"] = json!(true);
+    assert_eq!(post(addr, START, &input.to_string()).await.status, 409);
+    input["backup_and_paused"] = json!(true);
+    std::fs::write(inbox.join("att-a.pdf"), b"%PDF-more").unwrap();
+    assert_eq!(post(addr, START, &input.to_string()).await.status, 409);
+    assert_eq!(
+        dst.sql("SELECT VALUE n FROM existing:old;").await,
+        Cbor::Array(vec![Cbor::Int(7)])
+    );
+    dst.sql("CREATE existing:late SET n=8;").await;
+    assert_eq!(submit(addr, &session, &plan, &chosen).await.status, 409);
+    let plan = compare(addr, &session).await;
+    let accepted = submit(addr, &session, &plan, &chosen).await;
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    let job = wait_job(addr, accepted.json::<proto::JobAccepted>().job_id, 45)
+        .await
+        .job;
+    assert_eq!(job.exit_code, Some(0), "{:?}", job.migration);
+    let report = job.migration.unwrap();
+    assert_eq!(report.files, ["att-a.pdf"]);
+    assert_eq!(
+        std::fs::read(target.join("att-a.pdf")).unwrap(),
+        b"%PDF-more"
+    );
+    assert_eq!(
+        keep,
+        dst.sql("SELECT * FROM pe, room_relate, queue_control;")
+            .await
+    );
+    assert_eq!(
+        report
+            .tables
+            .iter()
+            .find(|t| t.name == "existing")
+            .unwrap()
+            .cleared,
+        Some(2)
+    );
+    assert_eq!(
+        report
+            .tables
+            .iter()
+            .find(|t| t.name == "empty")
+            .unwrap()
+            .cleared,
+        Some(0)
+    );
+    for n in chosen {
+        for q in [
+            format!("SELECT * FROM {n};"),
+            format!("INFO FOR TABLE {n};"),
+        ] {
+            assert_eq!(dst.sql(&q).await, src.sql(&q).await, "{q}");
+        }
+    }
+    dst.sql("CREATE existing:extra SET n=5; CREATE empty:obsolete;")
+        .await;
+    let plan = compare(addr, &session).await;
+    let r = submit(addr, &session, &plan, &["empty"]).await;
+    let job = wait_job(addr, r.json::<proto::JobAccepted>().job_id, 20)
+        .await
+        .job;
+    assert_eq!(job.exit_code, Some(proto::EXIT_PARTIAL));
+    assert_eq!(
+        dst.sql("SELECT VALUE n FROM existing:extra;").await,
+        Cbor::Array(vec![Cbor::Int(5)])
+    );
+    assert_eq!(dst.sql("SELECT * FROM empty;").await, Cbor::Array(vec![]));
+    h.shutdown().await;
+    drop((src, dst));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "需要 SURREAL_BIN，使用仓库实际校审 DDL 和两个隔离的本机库"]
+async fn migration_real_production_review_schema_and_protected_ams() {
+    let root = temp_root("migration-review-ddl");
+    let src = MemoryDb::start(&root, "project").await;
+    let dst = MemoryDb::start(&root, "project").await;
+    let password = Token::generate().unwrap();
+    src.sql(&format!(
+        "DEFINE USER reader ON DB PASSWORD '{}' ROLES VIEWER;",
+        password.expose()
+    ))
+    .await;
+    src.sql(include_str!(
+        "../../../../../rs_surreal/review/review_tables.surql"
+    ))
+    .await;
+    src.sql(
+        "CREATE review_forms:form SET form_id='test-form';
+             CREATE review_tasks:task SET form_id='test-form', status='open';
+             CREATE review_records:issue SET form_id='test-form',task_id='task';
+             CREATE review_workflow_history:step SET task_id='task',node='review',action='open';
+             CREATE inst_info:old;CREATE storage_version:current SET version=1;",
+    )
+    .await;
+    dst.sql("CREATE pe:1 SET noun='PIPE';CREATE inst_info:new;CREATE storage_version:current SET version=2;").await;
+    let protected = "SELECT * FROM pe,inst_info,storage_version;";
+    let before = dst.sql(protected).await;
+    let (h, _script) = start_scripted(&root).await;
+    let addr = h.local_addr();
+    let input = json!({"host":std::net::Ipv4Addr::LOCALHOST.to_string(),"port":src.port,
+        "ns":"sandbox","db":"project","user":"reader","password":password.expose()});
+    let session = post(addr, CONNECT, &input.to_string())
+        .await
+        .json::<proto::DbMigrationConnected>()
+        .session;
+    let plan = compare(addr, &session).await;
+    let review: Vec<_> = plan
+        .tables
+        .iter()
+        .filter(|t| t.name.starts_with("review_"))
+        .map(|t| {
+            assert!(t.eligible && t.selected && t.target.is_none(), "{t:?}");
+            t.name.as_str()
+        })
+        .collect();
+    assert_eq!(review.len(), 10);
+    let accepted = submit(addr, &session, &plan, &review).await;
+    assert_eq!(accepted.status, 202, "{}", accepted.body);
+    let job = wait_job(addr, accepted.json::<proto::JobAccepted>().job_id, 60)
+        .await
+        .job;
+    assert_eq!(job.exit_code, Some(0), "{:?}", job.migration);
+    for name in review {
+        for q in [
+            format!("INFO FOR TABLE {name};"),
+            format!("SELECT * FROM {name};"),
+        ] {
+            assert_eq!(src.sql(&q).await, dst.sql(&q).await, "{name}");
+        }
+    }
+    assert_eq!(before, dst.sql(protected).await);
+    h.shutdown().await;
+    drop((src, dst));
+    let _ = std::fs::remove_dir_all(root);
 }

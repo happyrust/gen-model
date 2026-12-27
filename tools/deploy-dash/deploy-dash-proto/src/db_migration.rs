@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CAP_DB_MIGRATION: &str = "db.migration.v1";
+pub const CAP_DB_MIGRATION: &str = "db.migration.v2";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +50,7 @@ pub struct DbMigrationSide {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMigrationTable {
     pub name: String,
+    pub category: String,
     pub source: Option<DbMigrationSide>,
     pub target: Option<DbMigrationSide>,
     pub eligible: bool,
@@ -63,6 +64,10 @@ pub struct DbMigrationTable {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbMigrationStart {
+    #[serde(default)]
+    pub backup_and_paused: bool,
+    #[serde(default)]
+    pub preflight: String,
     pub session: String,
     pub plan: String,
     pub tables: Vec<DbMigrationChoice>,
@@ -74,19 +79,55 @@ pub struct DbMigrationStart {
 #[serde(deny_unknown_fields)]
 pub struct DbMigrationChoice {
     pub name: String,
-    /// 仅替换 ID 匹配的记录。默认仅新增。
-    #[serde(default)]
-    pub replace: bool,
+    pub action: DbMigrationAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbMigrationAction {
+    CreateImport,
+    ClearImport,
+    Skip,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbMigrationCheck {
+    pub session: String,
+    pub plan: String,
+    pub tables: Vec<DbMigrationChoice>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DbMigrationChecked {
+    pub preflight: String,
+    pub files: usize,
+    pub reuse: usize,
+    pub bytes: u64,
+    pub blocked: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMigrationReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outstanding: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_file: Option<String>,
     pub tables: Vec<DbMigrationProgress>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMigrationProgress {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<DbMigrationAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleared: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batches: Option<u64>,
+    /// v1 历史任务
     pub replace: bool,
     pub total: Option<u64>,
     pub inserted: u64,

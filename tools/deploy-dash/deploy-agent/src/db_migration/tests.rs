@@ -52,6 +52,9 @@ fn protect_e3d_and_site_state_but_keep_delivery_business_and_diagnostic_data() {
         "model_publish_fragment",
         "increment_update_attempt",
         "root_dependency",
+        "legacy_stage_temp",
+        "legacy_export_cursor",
+        "side_effect_pending",
     ];
     let business = [
         "review_tasks",
@@ -141,7 +144,10 @@ fn missing_or_incompatible_schemas_cannot_be_selected() {
     dst.tables.get_mut("unknown").unwrap().inspected = false;
     src.tables.get_mut("changefeed").unwrap().plain = false;
     let plan = compare(&src, &dst);
-    assert_eq!(plan.eligible.keys().collect::<Vec<_>>(), ["index", "plain"]);
+    assert_eq!(
+        plan.eligible.keys().collect::<Vec<_>>(),
+        ["full", "index", "plain"]
+    );
     let row = |name: &str| plan.rows.iter().find(|r| r.name == name).unwrap();
     assert_eq!(row("fields").fields, ["title"]);
     assert_eq!(row("unique").indexes, ["id_uniq"]);

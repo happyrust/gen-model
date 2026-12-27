@@ -10,13 +10,13 @@ import { useUiStore } from '../../src/stores/uiStore';
 import DbMigrationPane from '../../src/views/data/DbMigrationPane.vue';
 import JobStateCell from '../../src/views/jobs/JobStateCell.vue';
 
-const side = { kind: 'normal', count: null, schemafull: false };
-const base = { source: side, target: side, eligible: true, selected: true, fields: [], indexes: [], reason: '结构一致' };
+const side = { kind: 'normal', count: 3, schemafull: false };
+const base = { category: 'existing', source: side, target: side, eligible: true, selected: true, fields: [], indexes: [], reason: '结构一致' };
 const plan = { plan: 'plan-id', tables: [
   { ...base, name: 'review' },
-  { ...base, name: 'history', target: null, reason: '自动创建普通无约束表' },
+  { ...base, name: 'history', category: 'create', target: null, reason: '自动创建普通无约束表' },
   { ...base, name: 'parse_error', selected: false, reason: '影响健康状态' },
-  { ...base, name: 'pe', eligible: false, selected: false, reason: 'E3D' }
+  { ...base, name: 'pe', category: 'protected', source: { ...side, count: null }, eligible: false, selected: false, reason: 'E3D' }
 ] };
 const connection = { session: 'session-id', source: 'test-source', target: 'test-target', writable: true, idle_seconds: 900 };
 const job = { kind: 'db_migration', id: 42, state: 'running', migration: { tables: [
@@ -32,6 +32,7 @@ function normal(path: string) {
   if (path.endsWith('/info')) return json({ state: 'ok', ns: 'test', db: 'destination', write_allowed: true });
   if (path.endsWith('/connect')) return json(connection);
   if (path.endsWith('/compare')) return json(plan);
+  if (path.endsWith('/preflight')) return json({ preflight: 'check', files: 3, reuse: 1, bytes: 100, blocked: [] });
   if (path.endsWith('/start')) return json({ job_id: job.id, job }, 202);
   if (path.endsWith('/jobs/42')) return json(job);
   return json({});
@@ -58,7 +59,7 @@ async function open(mock = true) {
   const pinia = createPinia();
   setActivePinia(pinia);
   const ui = useUiStore(), fleet = useFleetStore(), data = useDataStore(), m = useDbMigrationStore();
-  fleet.agentInfo = { schema: 1, caps: ['db.migration.v1'], mock };
+  fleet.agentInfo = { schema: 1, caps: ['db.migration.v2'], mock };
   fleet.token = crypto.randomUUID();
   fleet.curSite = 'red';
   fleet.onTargetSwitch({ beforeSwitch: m.resetForTarget, resetForTarget: data.resetForTarget });
@@ -97,7 +98,7 @@ describe('数据迁移', () => {
     expect(m.selected.map(t => t.name)).toEqual(['review', 'history']);
     expect(pane.text()).toContain('未知');
     expect(pane.get('[aria-label="迁移 pe"]').attributes('disabled')).toBeDefined();
-    await pane.get('[aria-label="筛选迁移表"]').setValue('blocked');
+    await pane.get('[aria-label="筛选迁移表"]').setValue('protected');
     expect(pane.findAll('tbody tr')).toHaveLength(1);
     await pane.get('[aria-label="筛选迁移表"]').setValue('all');
     await pane.get('[aria-label="搜索迁移表"]').setValue('REVIEW');
@@ -116,20 +117,25 @@ describe('数据迁移', () => {
     expect(bodies('start')).toHaveLength(0);
     await write();
     await pane.get('[aria-label="迁移 parse_error"]').setValue(true);
-    await pane.get('[aria-label="review 同 ID 处理"]').setValue('true');
-    await button('开始迁移…').trigger('click');
+    expect(button('开始迁移…').attributes('disabled')).toBeDefined();
+    await pane.get('[aria-label="review 处理方式"]').setValue('clear_import');
+    await pane.get('[aria-label="parse_error 处理方式"]').setValue('clear_import');
+    await button('开始迁移…').trigger('click'); await settle();
     expect(data.ask.warn).toContain('健康状态');
-    expect(data.ask.warn).toContain('目标记录独有');
+    expect(data.ask.warn).toContain('目标独有记录');
     expect(data.ask.statements).toHaveLength(3);
     await modal.get('#db-write-cancel').trigger('click');
     await settle();
     expect(data.ask.warn).toBe('');
     expect(bodies('start')).toHaveLength(0);
-    await button('开始迁移…').trigger('click');
+    await button('开始迁移…').trigger('click'); await settle();
+    expect(modal.get('#db-write-ok').attributes('disabled')).toBeDefined();
+    expect(data.ask.warn).toContain('校审附件 3 个');
+    await modal.get('#db-migration-backup').setValue(true);
     await modal.get('#db-write-ok').trigger('click');
     await settle();
-    expect(bodies('start')).toEqual([{ session: connection.session, plan: plan.plan, confirm: true, tables: [
-      { name: 'review', replace: true }, { name: 'history', replace: false }, { name: 'parse_error', replace: false }
+    expect(bodies('start')).toEqual([{ session: connection.session, plan: plan.plan, confirm: true, backup_and_paused: true, preflight: 'check', tables: [
+      { name: 'review', action: 'clear_import' }, { name: 'history', action: 'create_import' }, { name: 'parse_error', action: 'clear_import' }
     ] }]);
     expect(m.plan).toBe('');
     expect(pane.get('[aria-label="逐表迁移结果"]').text()).toContain('迁移中');
@@ -146,11 +152,24 @@ describe('数据迁移', () => {
     expect(cell.text()).toContain('部分完成');
   });
 
+  it('附件预检失败不弹确认、不写库，已有表可批量跳过', async () => {
+    const { m, data, connect, write } = await open();
+    await connect(); await write();
+    m.existing(false);
+    answer = url => url.endsWith('/preflight') ? json({ blocked: ['missing.pdf'] }) : normal(url);
+    await m.start();
+    expect(m.error).toContain('missing.pdf');
+    expect(data.ask.migration).toBe(false);
+    expect(bodies('preflight')[0].tables[0].action).toBe('skip');
+    expect(bodies('start')).toHaveLength(0);
+  });
+
   it('切换站点会向旧目标断开，并清除确认、计划、结果和写状态', async () => {
     const { m, fleet, data, connect, write } = await open();
     await connect();
     await write();
-    const pending = m.start();
+    m.existing(false);
+    const pending = m.start(); await settle();
     expect(data.ask.migration).toBe(true);
     fleet.switchTarget('', undefined, 'blue');
     await pending;
@@ -185,7 +204,8 @@ describe('数据迁移', () => {
     await progress;
     expect(m.job).toBeNull();
     await write();
-    const pending = m.start();
+    m.existing(false);
+    const pending = m.start(); await settle();
     expect(data.ask.migration).toBe(true);
     await vi.advanceTimersByTimeAsync(900000);
     await pending;

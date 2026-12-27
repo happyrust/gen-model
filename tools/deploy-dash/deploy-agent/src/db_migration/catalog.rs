@@ -40,11 +40,12 @@ pub(super) struct Pair {
     pub source: Schema,
     pub target: Option<Schema>,
     pub count: Option<u64>,
+    pub target_count: Option<u64>,
 }
 
 impl Pair {
     pub fn matches(&self, other: &Self) -> bool {
-        self.source == other.source && self.target == other.target
+        self == other
     }
 }
 
@@ -88,13 +89,16 @@ fn protected(name: &str, src: &Catalog, dst: &Catalog) -> Option<&'static str> {
         return Some("未能核实 PE 类型，暂时保护可能的属性表");
     }
     match name.to_ascii_lowercase().as_str() {
-        "pe" | "pe_owner" | "att_uda" | "ses" | "ref_rev" | "ref_rev_rebuild" | "tree_idx"
-        | "tree_idx_state" | "pe_ptset" | "inst_info" | "inst_geo" | "inst_relate"
+        "pe_stats" | "pe" | "pe_owner" | "att_uda" | "ses" | "ref_rev" | "ref_rev_rebuild"
+        | "tree_idx" | "tree_idx_state" | "pe_ptset" | "inst_info" | "inst_geo" | "inst_relate"
         | "geo_relate" | "tubi_relate" | "aabb" | "trans" | "world_trans" | "model_line"
         | "neg_relate" | "nearest_relate" | "cal_equi" | "room_relate" | "room_panel_relate"
         | "room_panel_anchor" | "room_build" | "room_member_epoch" | "spatial_epoch" | "pbs"
         | "pbs_owner" | "pdms_major" | "pbs_build" => Some("E3D 初始化或增量更新可重建"),
-        "dbnum_watermark"
+        n if n.starts_with("legacy_stage_") => Some("旧库导出临时数据"),
+        "legacy_export_cursor"
+        | "side_effect_pending"
+        | "dbnum_watermark"
         | "dbnum_write_state"
         | "queue_control"
         | "storage_version"
@@ -151,20 +155,17 @@ fn blocked(
     if a.drop_writes || b.is_some_and(|s| s.drop_writes) {
         return Some("DROP 表不保存记录");
     }
+    if !validate_name(&a.name) {
+        return Some("表名不安全");
+    }
     let Some(b) = b else {
-        return (!a.plain
-            || a.kind != kind::NORMAL
-            || a.full
-            || a.events
-            || !a.fields.is_empty()
-            || !a.indexes.is_empty())
-        .then_some("目标缺表，需先在目标库建立相同结构");
+        return super::ddl::create(a).err();
     };
     if a.kind != b.kind || a.constraints != b.constraints || a.full != b.full {
         return Some("表类型、模式或关系约束不同");
     }
     if b.events {
-        return Some("目标表含写入事件，可能改动其他数据");
+        return Some("目标表有事件、关联视图或未能核实副作用");
     }
     if !fields.is_empty() {
         return Some("字段定义不同");
@@ -211,7 +212,8 @@ pub(super) fn compare(src: &Catalog, dst: &Catalog) -> Comparison {
             a.map_or(&empty, |s| &s.indexes),
             b.map_or(&empty, |s| &s.indexes),
         );
-        let problem = protected(name, src, dst).or_else(|| match a {
+        let protection = protected(name, src, dst);
+        let problem = protection.or_else(|| match a {
             Some(a) => blocked(a, b, &fields, &indexes),
             None => Some("仅目标库有，保留原数据"),
         });
@@ -219,7 +221,7 @@ pub(super) fn compare(src: &Catalog, dst: &Catalog) -> Comparison {
         let reason = match problem {
             Some(reason) => reason,
             None if manual => "导入将影响当前健康状态，需手动选择",
-            None if b.is_none() => "自动创建普通无约束表",
+            None if b.is_none() => "自动建表并导入",
             None if !indexes.is_empty() => "非唯一索引不同，可导入",
             None => "结构一致",
         };
@@ -232,10 +234,23 @@ pub(super) fn compare(src: &Catalog, dst: &Catalog) -> Comparison {
                     source: a.clone(),
                     target: b.cloned(),
                     count: src.counts.get(name).copied(),
+                    target_count: dst.counts.get(name).copied(),
                 },
             );
         }
+        let category = if protection.is_some() {
+            "protected"
+        } else if a.is_none() {
+            "target_only"
+        } else if problem.is_some() {
+            "blocked"
+        } else if b.is_some() {
+            "existing"
+        } else {
+            "create"
+        };
         rows.push(DbMigrationTable {
+            category: category.into(),
             name: name.clone(),
             source: a.map(|s| side(s, src)),
             target: b.map(|s| side(s, dst)),
@@ -291,7 +306,8 @@ fn inspect(schema: &mut Schema, info: &Cbor) {
     let Some(Cbor::Map(events)) = field(info, "events") else {
         return;
     };
-    schema.events = !events.is_empty();
+    schema.events =
+        !events.is_empty() || !matches!(field(info,"tables"), Some(Cbor::Map(t)) if t.is_empty());
     for (key, dest) in [
         ("fields", &mut schema.fields),
         ("indexes", &mut schema.indexes),
@@ -390,8 +406,8 @@ async fn read(
             }
         }
     }
-    if selected.is_none() {
-        let _ = tokio::time::timeout(Duration::from_secs(12), async {
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
             for batch in names.chunks(24) {
                 let sql: String = batch
                     .iter()
@@ -410,12 +426,15 @@ async fn read(
                 }
                 for (name, st) in batch.iter().zip(stmts) {
                     if st.ok
-                        && let Cbor::Array(items) = st.result
+                        && let Cbor::Array(ref items) = st.result
                         && let [row] = items.as_slice()
                         && let Some(Cbor::Int(v)) = field(row, "n")
                         && let Ok(n) = u64::try_from(*v)
                     {
                         out.counts.insert(name.clone(), n);
+                    } else if st.ok && matches!(&st.result, Cbor::Array(items) if items.is_empty())
+                    {
+                        out.counts.insert(name.clone(), 0);
                     }
                 }
             }

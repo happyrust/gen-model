@@ -168,6 +168,7 @@ pub mod paths {
     pub const DB_QUERY: &str = "/v1/db/query";
     pub const DB_MIGRATION_CONNECT: &str = "/v1/db/migration/connect";
     pub const DB_MIGRATION_COMPARE: &str = "/v1/db/migration/compare";
+    pub const DB_MIGRATION_PREFLIGHT: &str = "/v1/db/migration/preflight";
     pub const DB_MIGRATION_START: &str = "/v1/db/migration/start";
     pub const DB_MIGRATION_DISCONNECT: &str = "/v1/db/migration/disconnect";
     /// `POST`：root 执行，要 `confirm: true`。
