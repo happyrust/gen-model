@@ -65,6 +65,7 @@ impl ModelPhase {
 pub(crate) struct ModelExecution {
     pub(super) planned: Option<crate::runtime_exec::batch_types::FrozenModelRoots>,
     pub(super) stamped: bool,
+    pub(super) transfers: crate::model_domain::model_update_plan::RootTransfers,
 }
 
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
@@ -1172,4 +1173,3 @@ pub(crate) fn applied_window_sync_bounds(
         batch.end_sesno_time.clone(),
     ))
 }
-

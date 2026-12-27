@@ -747,7 +747,7 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
     assert_eq!(receipt.status, ManualUpdateStatus::Partial);
     receipt.status = ManualUpdateStatus::Success;
     receipt.model_phase = ModelPhase::WholeLibrary;
-    receipt.model_execution = ModelExecution { planned: Some(Default::default()), stamped: true };
+    receipt.model_execution = ModelExecution { planned: Some(Default::default()), stamped: true, ..Default::default() };
     receipt.model_progress = ModelWork { executed: true, ..Default::default() }
         .evaluate(ModelScope::WholeLibrary, true, true);
     let empty = runner::model_request_receipt(&mut receipt);

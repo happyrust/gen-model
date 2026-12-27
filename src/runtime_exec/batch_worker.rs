@@ -292,6 +292,13 @@ pub(crate) async fn execute_frozen_batch(
     if result.model_phase.awaits_durable(&job.db_type) {
         result.check_model_plan();
     }
+    if !result.model_execution.transfers.unresolved.is_empty() && result.model_phase.awaits_durable(&job.db_type) {
+        result.status = status_after_link_lost_task_end(result.status);
+        result.model_progress.model_execution = Some(ExecutionState::Incomplete);
+        result.model_progress.model_pending_reason = Some(ModelPendingReason::RootFailure);
+        result.warnings.push(format!("旧根 OWNER 无法核实，保留模型缺口: {:?}",
+            result.model_execution.transfers.unresolved));
+    }
     let round_complete = batch_round_complete(
         committed_end_sesno,
         file_latest_sesno,
@@ -382,6 +389,19 @@ pub(crate) async fn execute_frozen_batch(
             )
         };
         let mut outcome = model_outcome_of(flush, catalogue_sessions, room_generation);
+        if outcome.all_roots_ok && rooms_ok
+            && let Err(error) = crate::runtime_exec::projection_removal::retire_transferred_roots(
+                env.db, job.dbnum, &result.model_execution.transfers, &flush.acked,
+            ).await
+        {
+            result.status = ManualUpdateStatus::Partial;
+            result.model_progress.model_execution = Some(ExecutionState::Failed);
+            result.model_progress.model_pending_reason = Some(ModelPendingReason::NotDurable);
+            result.warnings.push(format!("旧根身份退役失败，保留模型缺口: {error:#}"));
+            outcome.all_roots_ok = false;
+            outcome.catalogue_sessions = None;
+            outcome.room_generation = aios_increment::task_end::RoomGenerationStamp::Untouched;
+        }
         outcome.whole_library = result.model_phase == ModelPhase::WholeLibrary;
         if !outcome.whole_library {
             outcome.catalogue_observations = task_catalogue_observations(&result.units);
@@ -501,6 +521,11 @@ pub(crate) async fn execute_frozen_batch(
 
     if !initialization_closed_task {
         result.model_execution.stamped = completion == TaskCompletion::ModelStamped;
+        if result.model_execution.stamped {
+            for old in result.model_execution.transfers.moved.keys() {
+                crate::model_domain::model_root_ledger::forget_root(job.dbnum, *old);
+            }
+        }
         if let Some(cleanup) = room_cleanup {
             cleanup.after_commit(job.dbnum, completion);
         }
@@ -1733,7 +1758,7 @@ pub(crate) async fn execute_model_only_body(
 
     registry.set_stage(&job.task_id, "generation");
     let mut consumed_handoff_generation = None;
-    let mut model_execution = ModelExecution::default();
+    let mut model_execution = ModelExecution { transfers: planned.transfers, ..Default::default() };
     let (units, settlement_failed) = if failed {
         registry.set_unit_totals(&job.task_id, 0);
         (Vec::new(), true)
@@ -2373,6 +2398,7 @@ pub(crate) async fn execute_frozen_batch_body(
         advanced_from,
         already_applied,
         handoff_persist_failed,
+        transfers,
         mut batch,
         unit_tasks: new_units,
         warnings: exec_warnings,
@@ -2465,6 +2491,7 @@ pub(crate) async fn execute_frozen_batch_body(
             result.model_progress.model_pending_reason = Some(ModelPendingReason::HandoffPending);
             result.model_progress.model_execution = Some(ExecutionState::Incomplete);
         }
+        result.model_execution.transfers.merge(transfers);
         result.batch = batch;
         return result;
     }
@@ -2567,7 +2594,7 @@ pub(crate) async fn execute_frozen_batch_body(
     // 本批新单元 + 明确要重算的根 + 级联展开出来的根并成一张工作单（同根只留最新一条）。
     registry.set_stage(&job.task_id, "units");
     let mut consumed_handoff_generation = None;
-    let mut model_execution = ModelExecution::default();
+    let mut model_execution = ModelExecution { transfers, ..Default::default() };
     let (mut units, mut settlement_failed) = if defer_model_phase {
         registry.set_unit_totals(&job.task_id, 0);
         // 这句过去无条件打，失败批次照样宣告「已收口」——2026-08-18 现场

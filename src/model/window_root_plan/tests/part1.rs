@@ -960,6 +960,7 @@ fn rigid_motion_excludes_cascaded_roots_even_when_also_directly_touched() {
             report: Default::default(),
         },
         closure: AffectedClosure { refnos: BTreeSet::from([(24384, 1), (24384, 10), (24384, 20)]), unreadable: Vec::new(), },
+        target_owners: Default::default(),
         index_keys: 100,
         xgeometry_observed: 0,
         xgeometry_unreadable: 0,
@@ -1088,6 +1089,7 @@ fn unit_publish_cascade_targets_are_the_regen_roots_some_open_cascade_points_at(
             report: Default::default(),
         },
         closure: AffectedClosure { refnos: BTreeSet::from([(24384, 10), (24384, 20)]), unreadable: Vec::new(), },
+        target_owners: Default::default(),
         index_keys: 100,
         xgeometry_observed: 0,
         xgeometry_unreadable: 0,
@@ -1165,6 +1167,7 @@ fn cross_db_cascade_elements_carry_the_supports_a_changed_component_hands_off() 
             report: Default::default(),
         },
         closure: AffectedClosure { refnos: BTreeSet::new(), unreadable: Vec::new(), },
+        target_owners: Default::default(),
         index_keys: 0,
         xgeometry_observed: 0,
         xgeometry_unreadable: 0,
@@ -2253,6 +2256,7 @@ fn plan_degraded_from_unknown_ancestry_blocks_rigid_motion_and_transform_units()
             refnos: BTreeSet::from([(24384, 1), (24384, 10)]),
             unreadable: Vec::new(),
         },
+        target_owners: Default::default(),
         index_keys: 100,
         xgeometry_observed: 0,
         xgeometry_unreadable: 0,
@@ -2442,6 +2446,36 @@ fn frozen_delivery_reparented_root_is_not_a_deleted_subtree() {
     assert!(fallback.is_empty());
     let mut plan = WindowRootPlan::default();
     carry_unsettled_generation(&[old].into_iter().collect(), &live, &mut plan);
+    let transfers = reconcile_root_transfers(&mut plan, &live, &owners);
+    assert_eq!(transfers.moved.get(&old), Some(&r(1)));
+    assert!(transfers.unresolved.is_empty());
     assert!(plan.delete.is_empty(), "重挂成员不应按真实删除清理");
     assert!(plan.regen.iter().any(|g| g.root == r(1)), "新根必须覆盖重挂成员");
+}
+
+#[test]
+fn frozen_delivery_owner_proof_protects_members_and_rejects_cycles_or_broken_chains() {
+    let live = [root(1, "BRAN", GenerationRootKind::DeliveryUnit)];
+    let old = [persisted(1,"BRAN"), persisted(2,"EQUI"), persisted(3,"BRAN")];
+    let key = |n| refno_key(refno_to_e3d(r(n)));
+    let owners = BTreeMap::from([
+        (key(2), refno_to_e3d(r(4))), (key(4), refno_to_e3d(r(1))),
+    ]);
+    let mut plan = plan_window_roots(&live, &old, &impact(&[]));
+    assert_eq!(plan.advance, [r(1)]);
+    let result = reconcile_root_transfers(&mut plan, &live, &owners);
+    assert_eq!(result.moved, BTreeMap::from([(r(2), r(1))]));
+    assert_eq!(plan.delete, [persisted(3,"BRAN")]);
+    assert!(plan.advance.is_empty() && plan.lazy.is_empty());
+    assert_eq!(plan.regen, live);
+
+    for bad in [BTreeMap::from([(key(2),refno_to_e3d(r(4)))]),
+                BTreeMap::from([(key(2),refno_to_e3d(r(4))), (key(4),refno_to_e3d(r(2)))])] {
+        let mut plan = plan_window_roots(&live, &old, &impact(&[]));
+        let result = reconcile_root_transfers(&mut plan, &live, &bad);
+        assert!(result.unresolved.contains(&r(2)));
+        assert!(plan.degraded.is_some());
+        assert_eq!(plan.regen, live);
+        assert_eq!(plan.delete, [persisted(3,"BRAN")]);
+    }
 }

@@ -158,6 +158,51 @@ pub(crate) async fn remove_subtree(request: RemovalRequest) -> anyhow::Result<Re
     })
 }
 
+
+/// 不删子树：成员已经由新根发布，仅清旧身份独占的线框、点集及回执。
+pub(crate) async fn retire_transferred_roots(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+    transfers: &crate::model_domain::model_update_plan::RootTransfers,
+    acked: &[RefNo],
+) -> anyhow::Result<()> {
+    if transfers.moved.is_empty() {
+        return Ok(());
+    }
+    let acknowledged: std::collections::BTreeSet<_> = acked.iter().copied()
+        .map(crate::model_domain::generation_root::refno_from_e3d).collect();
+    let mut roots = Vec::new();
+    for (&old, &new) in &transfers.moved {
+        anyhow::ensure!(
+            aios_e3d_record::refno_route::refno_dbnum(old.refno()) == Some(dbnum)
+                && aios_e3d_record::refno_route::refno_dbnum(new.refno()) == Some(dbnum)
+                && old != new && acknowledged.contains(&new),
+            "新归属根未确认：{old:?} -> {new:?}"
+        );
+        roots.push(crate::model_domain::generation_root::refno_to_e3d(old));
+    }
+    let mut lock_names: Vec<_> = transfers.moved.iter()
+        .flat_map(|(old,new)| [old.to_pdms_str(), new.to_pdms_str()]).collect();
+    lock_names.sort_unstable();
+    lock_names.dedup();
+    let _guards = lock_names.iter()
+        .map(|name| try_generation_root(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let _generation = crate::model::service::lock_db_generation(dbnum).await;
+    let store = ModelMemoryStore::global();
+    let _publication = store.publication_lock(dbnum).write_owned().await;
+    for slice in roots.chunks(64) {
+        let points = crate::model::ptset_rows::render_roots_clear(slice);
+        let lines = crate::model::line_rows::render_roots_clear(slice);
+        db.query(format!("BEGIN TRANSACTION;\n{points}{lines}COMMIT TRANSACTION;"))
+            .await?.check()?;
+        for root in slice {
+            store.forget_retired_root(ProjectionScope::Current, *root);
+        }
+    }
+    Ok(())
+}
+
 /// 整库清理的投影那一半：`spool_tombstones`（读透形态）时先把这个库在投影里的每个根渲成 spool 墓碑，
 pub(crate) fn clear_dbnum(dbnum: u32, spool_tombstones: bool) -> anyhow::Result<()> {
     let store = ModelMemoryStore::global();
@@ -1048,5 +1093,41 @@ mod tests {
             .find("render_spooled_scope_deletion(")
             .expect("退回共享连接逐根写，每笔自带递增");
         assert!(few_at < lanes_at && lanes_at < retire_at && retire_at < fallback_at, "{entry}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn transferred_root_requires_ack_and_preserves_reparented_geometry_and_edges() {
+    use crate::model_domain::generation_root::refno_from_e3d;
+    let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+    db.use_ns("transfer").use_db("retire").await.unwrap();
+    let old = RefNo::new(24384, 987654);
+    let new = RefNo::new(24384, 987655);
+    let mut transfers = crate::model_domain::model_update_plan::RootTransfers::default();
+    transfers.moved.insert(refno_from_e3d(old), refno_from_e3d(new));
+    db.query("CREATE inst_relate:a SET in=pe:⟨24384_987654⟩, owner=pe:⟨24384_987655⟩;
+              CREATE room_relate:a SET out=pe:⟨24384_987654⟩;
+              CREATE model_line:old SET root=pe:⟨24384_987654⟩;
+              CREATE model_line:new SET root=pe:⟨24384_987655⟩;
+              CREATE pe_ptset:old SET root=pe:⟨24384_987654⟩;
+              CREATE pe_ptset:new SET root=pe:⟨24384_987655⟩;").await.unwrap().check().unwrap();
+    let rows = |name: &'static str| {
+        let conn = &db;
+        async move {
+            conn.query(format!("SELECT VALUE <string>id FROM {name};"))
+                .await.unwrap().check().unwrap().take::<Vec<String>>(0).unwrap()
+        }
+    };
+    assert!(retire_transferred_roots(&db, 8000, &transfers, &[]).await.is_err());
+    assert!(retire_transferred_roots(&db, 7997, &transfers, &[new]).await.is_err());
+    assert_eq!(rows("model_line").await.len(), 2);
+    assert_eq!(rows("pe_ptset").await.len(), 2);
+    for _ in 0..2 {
+        retire_transferred_roots(&db, 8000, &transfers, &[new]).await.unwrap();
+        assert_eq!(rows("model_line").await, ["model_line:new"]);
+        assert_eq!(rows("pe_ptset").await, ["pe_ptset:new"]);
+        assert_eq!(rows("inst_relate").await, ["inst_relate:a"]);
+        assert_eq!(rows("room_relate").await, ["room_relate:a"]);
     }
 }
