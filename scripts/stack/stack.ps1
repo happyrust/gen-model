@@ -1988,6 +1988,9 @@ function Show-RsServerPlantUi($Cfg) {
 # 后端二进制是否启用了 project_hd（启动时会重放内置 hd 版 fn::room_code）。
 function Test-BackendUsesHdRoomCode($Cfg) {
     if (-not $Cfg.Backend.Exe -or -not (Test-Path -LiteralPath $Cfg.Backend.Exe -PathType Leaf)) { return $false }
+    if (Test-FileHasAscii $Cfg.Backend.Exe ('aios-project-variant=hh' + [char]0)) { return $false }
+    if (Test-FileHasAscii $Cfg.Backend.Exe ('aios-project-variant=hd' + [char]0)) { return $true }
+    # 旧构建没有项目标记，沿用原先的识别方式。
     $latin1 = [System.Text.Encoding]::GetEncoding(28591)
     $marker = $latin1.GetString([System.Text.Encoding]::UTF8.GetBytes('重放内置 hd 版 fn::room_code'))
     return (Test-FileHasAscii $Cfg.Backend.Exe $marker)

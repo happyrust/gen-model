@@ -3,6 +3,23 @@
   "package_name": "plant3d-web-offline-v<前端版本>-backend-v<后端版本>-<日期>-<序号>",
   "version": "<日期>-<序号>",
   "channel": "test",
+  "_comment_variants": "需要分版出包时把 _variants_example 改名为 variants，填好以下路径，再传 -Variant HH 或 -Variant HD。也可以在顶层用 project_variant 指定默认值。分版时从对应组取程序、资源和元数据网页，backend 与 rs-server 的组件信息自动生成。准备步骤见 scripts/stack/package/VARIANTS.zh.md。",
+  "_variants_example": {
+    "hh": {
+      "rs_server_repo": "<已 fetch origin/hh-develop 的 rs-server 仓库>",
+      "rs_server_exe": "<hh-develop 的 hh 构建>",
+      "rs_server_resource": "<hh-develop 的 resource 目录>",
+      "rs_server_assets": "<hh-develop 构建后的 assets 目录>",
+      "backend_exe": "<project_hh 的 aios-database.exe>"
+    },
+    "hd": {
+      "rs_server_repo": "<已 fetch origin/develop 的 rs-server 仓库>",
+      "rs_server_exe": "<develop 的 hd 构建>",
+      "rs_server_resource": "<develop 的 resource 目录>",
+      "rs_server_assets": "<develop 构建后的 assets 目录>",
+      "backend_exe": "<project_hd 的 aios-database.exe>"
+    }
+  },
   "stage_dir": "<摆包用的目录：脚本会清空重建它，只动带着它自己标记的目录>",
   "out_dir": "<zip 放哪个目录；已经有同名的 zip 时不覆盖，除非加 -Force>",
   "default_ports": { "database": 8009, "backend": 8022, "rs_server": 9098, "frontend": 3100 },
@@ -42,7 +59,8 @@
     "threed_blueprint\\*",
     "【元数据】计划安排*.xlsx",
     "20220614-SSC房间下组织结构.pdf",
-    "化工元数据导入测试.xlsx"
+    "化工元数据导入测试*.xlsx",
+    "~$*.xlsx"
   ],
   "rs_server_resource_required": ["布置密码本-新元数据标准映射.xlsx", "公称直径对照表.txt"],
   "_comment_rs_server_plant_ui": "rs_server_plant_ui（可以不写，缺省 true）：带 rs-server 时，从 sources.plant_ui_web 把 pkg/、virtual-hole/ 另拷一份到 rs-server/web/，rs-server 在根路径上提供 plant-ui 网页版要用它（包大约多 91 MB）。plant_ui_web 里没有 pkg/rs-plant.js 时出包失败。写 false 不带这一份，入口起 rs-server 时借后端那份 web/。带 rs-server 的包里，这份网页包还必须认启动配置里的 assets_url（脚本看 pkg/rs-plant_bg.wasm 里有没有这个字段名；rs_server_plant_ui 写不写 false 都查）：不认的是旧包，rs-server 提供的 plant-ui 里三维网格出不来，出包失败。确实要带旧包出，另写 allow_plant_ui_without_assets_url: true。",

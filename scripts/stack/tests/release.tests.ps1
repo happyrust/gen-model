@@ -147,6 +147,81 @@ function Find-InStage([string]$Stage, [string]$Needle) {
     return $found
 }
 
+function New-VariantFixture {
+    $fake = New-FakeRelease
+    $repo = Join-Path $fake.Root 'repo'
+    git init --quiet $repo
+    git -C $repo -c user.name=fixture -c user.email=fixture@example.invalid commit -q --allow-empty -m fixture
+    $commit = git -C $repo rev-parse HEAD
+    $fake.Spec.variants = @{}
+    foreach ($kind in 'hh','hd') {
+        $branch = if ($kind -eq 'hh') { 'hh-develop' } else { 'develop' }
+        git -C $repo update-ref "refs/remotes/origin/$branch" $commit
+        $exe = Join-Path $fake.Src "$kind\rs-server.exe"
+        $backend = Join-Path $fake.Src "$kind\aios-database.exe"
+        $route = if ($kind -eq 'hh') { '/get_gy_bran_data_excel' } else { '' }
+        Write-TestFile $exe "rs-server-commit=$commit`0rs-server-version=0.2.3`0$route"
+        Write-TestFile $backend "aios-project-variant=$kind`0aios-package-build=0.2.3/0123456789ab/false`0"
+        $fake.Spec.variants[$kind] = @{
+            backend_exe = $backend
+            rs_server_exe = $exe
+            rs_server_repo = $repo
+            rs_server_resource = $fake.Spec.sources.rs_server_resource
+            rs_server_assets = $fake.Spec.sources.rs_server_assets
+        }
+    }
+    Write-TestFile (Join-Path $fake.Spec.sources.rs_server_assets 'metadata\index.html') 'metadata'
+    $fake.Spec.components += @{ id = 'rs-server'; branch = 'obsolete'; commit = 'obsolete' }
+    $fake.Commit = $commit
+    return $fake
+}
+
+Test 'Variant 同一说明文件分别产出 HH 和 HD，组件身份与包内程序一致' {
+    $f = New-VariantFixture
+    $f.Spec.project_variant = 'HD'
+    foreach ($kind in 'hh','hd') {
+        $more = @('-NoZip')
+        if ($kind -eq 'hh') { $more += @('-Variant','HH') }
+        $r = Invoke-Release $f $more
+        Assert-Equal 0 $r.Code $r.Text
+        $dir = Join-Path $f.Stage $kind
+        $doc = Get-Content -Raw -Encoding UTF8 (Join-Path $dir 'release.json') | ConvertFrom-Json
+        Assert-Equal $kind $doc.project_variant
+        Assert-Equal "fake-package-test-$kind" $doc.name
+        $rs = @($doc.components | Where-Object id -eq 'rs-server')
+        Assert-Equal 1 $rs.Count
+        Assert-Equal $f.Commit $rs[0].commit
+        Assert-Equal $(if ($kind -eq 'hh') { 'hh-develop' } else { 'develop' }) $rs[0].branch
+        Assert-Equal $kind $rs[0].variant
+        Assert-Equal (Get-RelHash $f.Spec.variants[$kind].rs_server_exe) $rs[0].sha256
+        Assert-Equal $kind ($doc.components | Where-Object id -eq 'backend').variant
+    }
+}
+
+Test 'Variant 不允许未选择类型、缺少来源、混用 HD 程序或伪造提交' {
+    $f = New-VariantFixture
+    Assert-Equal 2 (Invoke-Release $f).Code
+    $flags = @('-NoZip','-Variant','HH')
+    $v = $f.Spec.variants.hh
+    $saved = $v.backend_exe
+    $v.backend_exe = $f.Spec.variants.hd.backend_exe
+    Assert-Match (Invoke-Release $f $flags).Text '后端为 hd'
+    $v.backend_exe = $saved
+    $exe = $v.rs_server_exe
+    $v.rs_server_exe = $f.Spec.variants.hd.rs_server_exe
+    Assert-Match (Invoke-Release $f $flags).Text 'Excel 路由'
+    $v.rs_server_exe = $exe
+    Write-TestFile $exe "rs-server-commit=$('a' * 40)`0rs-server-version=0.2.3`0/get_gy_bran_data_excel"
+    Assert-Match (Invoke-Release $f $flags).Text 'origin/hh-develop'
+    Write-TestFile $exe "rs-server-commit=$($f.Commit)-dirty`0"
+    Assert-Match (Invoke-Release $f $flags).Text 'rs-server-commit'
+    $v.Remove('rs_server_exe')
+    Assert-Equal 2 (Invoke-Release $f $flags).Code
+    $f.Spec.variants.Remove('hh')
+    Assert-Equal 2 (Invoke-Release $f $flags).Code
+    Assert-True (!(Test-Path $f.Stage)) '校验失败时不创建目录'
+}
+
 Test '清单：列出来的每个文件都在、大小和校验值都对；目录里没有清单之外的文件；版本信息对' {
     $fake = New-FakeRelease
     $r = Invoke-Release $fake

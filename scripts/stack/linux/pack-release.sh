@@ -26,7 +26,7 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
 
 用法
   pack-release.sh --from <Windows 包解开的目录> --surreal <文件> --backend <文件> \
-                  --nginx <文件> --mime <文件> --jq <文件> [--agent <文件>] \
+                  --nginx <文件> --mime <文件> --jq <文件> [--agent <文件>] [--rs-server <文件> --variant HD|HH] \
                   [--backend-commit <提交号> [--backend-branch <分支名>]] --out <输出目录>
 
 参数
@@ -42,6 +42,7 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
   --mime <文件>      nginx 的 mime.types
   --jq <文件>        jq 的静态程序（入口读写 JSON 用；本脚本也用它）
   --rs-server <文件> （可选）rs-server 的 Linux 版程序；给定时一并从 --from 带入并核对 rs-server/ 资源与网页包
+  --variant HD|HH    校验 Windows 清单和 Linux rs-server 的版本、完整提交和项目类型。带类型的来源包自动启用校验。
   --agent <文件>     （可选）面板代理 deploy-dash-agent 的 Linux 版
   --out <目录>       输出目录：里面会多出 <包名>/、<包名>.tar.gz、<包名>.tar.gz.sha256、<包名>.release.json
   --allow-backend-mismatch
@@ -52,9 +53,73 @@ pack-release.sh —— 出 Linux（x86_64）的离线安装包
 USAGE
 }
 
+# 按字节读取 build.rs 写入的标记，必须以 NUL 结尾。
+binary_marker() {
+    LC_ALL=C grep -aoP "$2=\K$3(?=\x00)" -- "$1" | sort -u || true
+}
+
+check_backend_variant() {
+    local detected
+    detected=$(binary_marker "$1" aios-project-variant '[a-z]+')
+    [[ "$detected" == "$VARIANT" ]] || die "Linux 后端项目类型应为 $VARIANT，实际为 ${detected:-缺少标记}"
+}
+
+read_rs_identity() {
+    local exe=$1 win_variant=$2 win_branch=$3 win_commit=$4 win_version=$5 component_variant=$6
+    RS_VERSION=$(binary_marker "$exe" rs-server-version '[0-9]+\.[0-9]+\.[0-9]+')
+    RS_COMMIT=$(binary_marker "$exe" rs-server-commit '[0-9a-f]{7,40}(-dirty)?')
+    RS_BRANCH=''
+    if [[ -z "$VARIANT" && -z "$win_variant" && -z "$component_variant" ]]; then
+        [[ -n "$RS_VERSION" ]] || RS_VERSION=$(grep -aoE 'RS_SERVER_VERSION:[0-9]+\.[0-9]+(\.[0-9]+)?' "$exe" | head -n 1 | cut -d: -f2 || true)
+        [[ -n "$RS_VERSION" ]] || RS_VERSION=$win_version
+        [[ -n "$RS_COMMIT" ]] || RS_COMMIT=$(grep -aoE 'RS_SERVER_COMMIT:[0-9a-f]{7,40}' "$exe" | head -n 1 | cut -d: -f2 || true)
+        if [[ -n "$RS_COMMIT" && "$RS_COMMIT" == "$win_commit" ]]; then RS_BRANCH=$win_branch; fi
+        return 0
+    fi
+
+    [[ -n "$VARIANT" ]] || VARIANT=$win_variant
+    case "$VARIANT" in
+        hd) RS_BRANCH=develop ;;
+        hh) RS_BRANCH=hh-develop ;;
+        *) die "无法识别 Windows 包项目类型：$win_variant" ;;
+    esac
+    [[ "$win_variant" == "$VARIANT" && "$component_variant" == "$VARIANT" && "$win_branch" == "$RS_BRANCH" ]] \
+        || die "Windows 包的项目类型或 rs-server 分支不符，要求 $VARIANT / $RS_BRANCH"
+    [[ "$win_commit" =~ ^[0-9a-f]{40}$ && "$RS_COMMIT" == "$win_commit" ]] \
+        || die "Linux rs-server 提交号缺失或不等于 Windows 包记录的 $RS_BRANCH 完整提交 $win_commit"
+    [[ -n "$RS_VERSION" && "$RS_VERSION" == "$win_version" ]] || die "Linux rs-server 版本缺失或与 Windows 包不同"
+    local detected=hd
+    if LC_ALL=C grep -aqF '/get_gy_bran_data_excel' -- "$exe"; then detected=hh; fi
+    [[ "$detected" == "$VARIANT" ]] || die "Linux rs-server 的核化 Excel 路由与 $VARIANT 不符"
+}
+
+# 分版清单使用顶层 project_variant 和组件 variant；监控包只标注组件 project_variant。
+check_package_identity() {
+    local rs=$1 backend=$2 root_kind=$3 rs_kind=$4 monitor_kind=$5 backend_kind=$6
+    local branch=$7 commit=$8 version=$9
+    local legacy_monitor=false
+    if [[ -n "$monitor_kind" ]]; then
+        [[ -z "$rs_kind" || "$rs_kind" == "$monitor_kind" ]] || die "rs-server 组件项目类型冲突"
+        if [[ -z "$VARIANT" && -z "$root_kind" && -z "$rs_kind" ]]; then legacy_monitor=true; fi
+        rs_kind=$monitor_kind
+        root_kind=${root_kind:-$monitor_kind}
+    fi
+    read_rs_identity "$rs" "$root_kind" "$branch" "$commit" "$version" "$rs_kind"
+    [[ -z "$backend_kind" || "$backend_kind" == "$VARIANT" ]] || die "Windows 后端与 rs-server 项目类型不符"
+    if [[ -n "$VARIANT" ]]; then
+        # 老监控包的后端可能没有项目标记。显式分版或已有标记时必须严格匹配。
+        if [[ "$legacy_monitor" == false ]] || LC_ALL=C grep -aqF 'aios-project-variant=' -- "$backend"; then
+            check_backend_variant "$backend"
+        fi
+    fi
+}
+
+# 单元测试只加载上面的校验函数。
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
+
 # ─────────────────────────── 参数 ───────────────────────────
 
-FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; RS_SERVER=''; AGENT=''; OUT=''
+FROM=''; SURREAL=''; BACKEND=''; NGINX=''; MIME=''; JQ_SRC=''; RS_SERVER=''; AGENT=''; OUT=''; VARIANT=''
 BACKEND_EXPECT_VERSION=''; BACKEND_EXPECT_COMMIT=''; BACKEND_EXPECT_BRANCH=''
 WWW_OVERRIDE=''; PKG_NAME_OVERRIDE=''; PKG_VERSION_OVERRIDE=''; ALLOW_MISMATCH=false
 need() { [[ $# -ge 2 && -n "$2" ]] || die "$1 后面要跟一个值"; }
@@ -73,6 +138,7 @@ while (( $# > 0 )); do
         --mime) need "$@"; MIME="$2"; shift 2 ;;
         --jq) need "$@"; JQ_SRC="$2"; shift 2 ;;
         --rs-server) need "$@"; RS_SERVER="$2"; shift 2 ;;
+        --variant) need "$@"; VARIANT="${2,,}"; shift 2 ;;
         --agent) need "$@"; AGENT="$2"; shift 2 ;;
         --out) need "$@"; OUT="$2"; shift 2 ;;
         --allow-backend-mismatch) ALLOW_MISMATCH=true; shift ;;
@@ -80,6 +146,10 @@ while (( $# > 0 )); do
         *) die "不认识的参数：$1（用法见 --help）" ;;
     esac
 done
+if [[ -n "$VARIANT" ]]; then
+    [[ "$VARIANT" == hd || "$VARIANT" == hh ]] || die "--variant 只接受 HD 或 HH"
+    [[ -n "$RS_SERVER" ]] || die "--variant 需要同时提供 --rs-server"
+fi
 if [[ -n "$BACKEND_EXPECT_COMMIT" && ! "$BACKEND_EXPECT_COMMIT" =~ ^[0-9a-f]{7,40}$ ]]; then
     die "--backend-commit 要是 7–40 位小写十六进制提交号，收到：$BACKEND_EXPECT_COMMIT"
 fi
@@ -248,28 +318,14 @@ JQ_LINE=$(first_line "$STAGE/bin/jq" --version)
 JQ_VERSION="${BASH_REMATCH[1]}"
 say "  jq      $JQ_LINE"
 
-RS_VERSION=''; RS_COMMIT=''; RS_BRANCH=''; RS_VARIANT=''
+RS_VERSION=''; RS_COMMIT=''; RS_BRANCH=''
 if [[ -n "$RS_SERVER" ]]; then
-    RS_VERSION=$(win '.components[] | select(.id == "rs-server") | .version')
-    RS_COMMIT=$(win '.components[] | select(.id == "rs-server") | .commit')
-    RS_BRANCH=$(win '.components[] | select(.id == "rs-server") | .branch')
-    RS_VARIANT=$(win '.components[] | select(.id == "rs-server") | .project_variant')
-    if [[ -n "$RS_VARIANT" ]]; then
-        case "$RS_VARIANT:$RS_BRANCH" in hh:hh-develop|hd:develop) ;; *) die "数据服务分支和项目类型不一致" ;; esac
-        [[ "$RS_COMMIT" =~ ^[a-f0-9]{40}$ && -n "$RS_VERSION" ]] || die '需要数据服务完整提交和版本号'
-        python3 - "$STAGE/bin/rs-server" "$RS_COMMIT" "$RS_VERSION" <<'CHECK'
-import sys
-from pathlib import Path
-binary = Path(sys.argv[1]).read_bytes()
-for label, value in zip((b"rs-server-commit=", b"rs-server-version="), sys.argv[2:]):
-    if label + value.encode("ascii") + b"\0" not in binary:
-        raise SystemExit("rs-server identity mismatch")
-CHECK
-    else
-        # Older packages do not carry a verifiable source revision.
-        RS_COMMIT=''
-    fi
-    say "  rs-server $RS_VERSION $RS_VARIANT @ $RS_COMMIT"
+    rs_filter='.components[] | select(.id == "rs-server")'
+    check_package_identity "$STAGE/bin/rs-server" "$STAGE/bin/aios-database" "$(win '.project_variant')" \
+        "$(win "$rs_filter | .variant")" "$(win "$rs_filter | .project_variant")" \
+        "$(win '.components[] | select(.id == "backend") | [.project_variant, .variant] | map(select(. != null and . != "")) | unique | join(",")')" \
+        "$(win "$rs_filter | .branch")" "$(win "$rs_filter | .commit")" "$(win "$rs_filter | .version")"
+    say "  rs-server $VARIANT $RS_VERSION $RS_BRANCH $RS_COMMIT"
 fi
 
 AGENT_LINE=''; AGENT_VERSION=''
@@ -324,7 +380,8 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
     --arg backend_commit "$BACKEND_COMMIT" --arg backend_branch "$want_branch" --arg explicit_commit "$BACKEND_EXPECT_COMMIT" \
     --arg www_ver "$WWW_VER_OVERRIDE" --arg www_commit "$WWW_COMMIT_OVERRIDE" --arg www_built "$WWW_BUILT_OVERRIDE" \
     --arg nginx_line "$NGINX_LINE" --arg nginx_version "$NGINX_VERSION" --arg jq_version "$JQ_VERSION" \
-    --arg rs_version "$RS_VERSION" --arg rs_commit "$RS_COMMIT" --arg rs_branch "$RS_BRANCH" --arg variant "$RS_VARIANT" --arg has_rs "$has_rs" \
+    --arg rs_version "$RS_VERSION" --arg rs_commit "$RS_COMMIT" --arg has_rs "$has_rs" \
+    --arg rs_branch "$RS_BRANCH" --arg variant "$VARIANT" \
     --arg agent_line "$AGENT_LINE" --arg agent_version "$AGENT_VERSION" \
     --arg mismatch "$MISMATCH" --arg mismatch_text "${mismatch_text-}" --arg has_agent "$has_agent" '
     def w: $win[0];
@@ -354,7 +411,9 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
         },
         components: ([
             {id: "database", title: (wcomp("database") | .title), version: (wcomp("database") | .version), path: "bin/surreal", reports: $surreal_line},
-            ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, project_variant: (wcomp("backend") | .project_variant), path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
+            ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
+                + (if $variant != "" then {project_variant: $variant, variant: $variant}
+                   else (wcomp("backend") | {project_variant}) end)
                 + (if $mismatch == "true" then {mismatch: $mismatch_text}
                    elif $explicit_commit != "" then {repo: (wcomp("backend") | .repo), branch: $backend_branch, commit: $backend_commit}
                    else (wcomp("backend") | {repo, branch, commit}) end)),
@@ -367,7 +426,8 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
             {id: "stack", title: "一键部署入口 stack（Linux 版）", version: $stack_version, path: "stack.sh"},
             {id: "nginx", title: "nginx", version: $nginx_version, path: "bin/nginx/nginx", reports: $nginx_line},
             {id: "jq", title: "jq", version: $jq_version, path: "bin/jq"}
-        ] + (if $has_rs == "true" then [{id: "rs-server", title: "rs-server", version: $rs_version, path: "bin/rs-server", repo: "rs-server", branch: $rs_branch, project_variant: $variant, commit: $rs_commit}] else [] end)
+        ] + (if $has_rs == "true" then [{id: "rs-server", title: "rs-server", version: $rs_version, path: "bin/rs-server", repo: "rs-server", branch: $rs_branch, commit: $rs_commit}
+            + (if $variant != "" then {project_variant: $variant, variant: $variant} else {} end)] else [] end)
           + (if $has_agent == "true" then [{id: "deploy-agent", title: "部署面板代理 deploy-dash-agent（Linux 版）", version: $agent_version, path: "deploy-dash-agent", reports: $agent_line}] else [] end)
             | map(. + info(.path))),
         not_included: ([
@@ -380,7 +440,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
         known_issues: w.known_issues,
         totals: {files: ((f | length) + 1), bytes_without_manifest: (f | map(.bytes) | add)},
         files: f
-    }' >"$STAGE/release.json"
+    } + (if $variant != "" then {project_variant: $variant} else {} end)' >"$STAGE/release.json"
 chmod 644 "$STAGE/release.json"
 
 # ─────────────────────────── 压缩 ───────────────────────────

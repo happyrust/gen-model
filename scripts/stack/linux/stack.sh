@@ -598,7 +598,9 @@ rs_cors_origins() {
 prepare_rs_server_files() {
     mkdir -p "$RS_WORK" "$RS_WORK/target" "$RS_WORK/assets"
     [[ -d "$RS_TEMPLATE/resource" ]] && { mkdir -p "$RS_WORK/resource"; cp -ru -- "$RS_TEMPLATE/resource/." "$RS_WORK/resource/"; }
-    if [[ -f "$RS_WORK/resource/surreal/fn_query_room_code.surql" && -f "$BACKEND_EXE" ]] && grep -aqF '重放内置 hd 版 fn::room_code' "$BACKEND_EXE" 2>/dev/null; then
+    if [[ -f "$RS_WORK/resource/surreal/fn_query_room_code.surql" && -f "$BACKEND_EXE" ]] &&
+        ! grep -aqF 'aios-project-variant=hh' "$BACKEND_EXE" &&
+        grep -aqF -e 'aios-project-variant=hd' -e '重放内置 hd 版 fn::room_code' "$BACKEND_EXE"; then
         cp -f -- "$RS_WORK/resource/surreal/fn_query_room_code.surql" "$RS_WORK/resource/surreal/zz_room_code_active.surql"
     else
         rm -f -- "$RS_WORK/resource/surreal/zz_room_code_active.surql"

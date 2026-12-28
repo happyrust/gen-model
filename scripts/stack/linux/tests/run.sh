@@ -717,6 +717,12 @@ ukey_ln=$(grep -n '^plat_ukey =' "$RS_CONFIG" | cut -d: -f1)
 check 'rs-server 配置：aios_database_url 紧跟 server_release_ip' $((srv_ln + 1)) "$url_ln"
 check 'rs-server 配置：plat_ukey 紧跟 plat_url' $((plat_ln + 1)) "$ukey_ln"
 check 'rs-server 资源：hd 后端生成 zz_room_code_active.surql' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
+printf 'aios-project-variant=hh\0重放内置 hd 版 fn::room_code' >"$BACKEND_EXE"
+prepare_rs_server_files >/dev/null
+check 'rs-server 资源：显式 HH 优先于旧提示文字' yes "$([[ ! -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
+printf 'aios-project-variant=hd\0' >"$BACKEND_EXE"
+prepare_rs_server_files >/dev/null
+check 'rs-server 资源：显式 HD 启用房间码脚本' yes "$([[ -f "$RS_WORK/resource/surreal/zz_room_code_active.surql" ]] && echo yes || echo no)"
 check 'rs-server 网页包：拷入运行目录 web/pkg/rs-plant.js' yes "$([[ -f "$RS_WORK/web/pkg/rs-plant.js" ]] && echo yes || echo no)"
 
 CFG=()

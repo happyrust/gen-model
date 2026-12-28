@@ -319,6 +319,13 @@ Test 'rs-server 的房间码脚本：后端是 project_hd 构建时生成尾随 
     $ordered = @(Get-ChildItem -LiteralPath $rsSurql -Filter '*.surql' -File | Sort-Object Name | ForEach-Object { $_.Name })
     Assert-Equal 'zz_room_code_active.surql' $ordered[$ordered.Count - 1] '按文件名升序排在 fn_query_room_code_hh.surql 之后'
 
+    Write-TestFile $cfg.Backend.Exe "aios-project-variant=hh`0重放内置 hd 版 fn::room_code"
+    Initialize-RsServerFiles $cfg
+    Assert-True (!(Test-Path -LiteralPath $active)) '显式 HH 标记优先于旧版提示文字'
+    Write-TestFile $cfg.Backend.Exe "aios-project-variant=hd`0"
+    Initialize-RsServerFiles $cfg
+    Assert-True (Test-Path -LiteralPath $active) '显式 HD 标记启用房间码脚本'
+
     # 换成不带 hd 标记的后端再初始化：尾随脚本被清理，恢复 hh 最后生效
     Write-TestFile (Join-Path $env0.Root 'bin\aios-database.exe') 'binary-header project_hh build binary-footer'
     Initialize-RsServerFiles $cfg

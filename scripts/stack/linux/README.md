@@ -9,7 +9,15 @@
 
 新建本地库的密码在首次启动时生成，后端和数据服务使用同一份凭据。已有站点须保留数据库及原配置。外部推送需配置平台令牌，预览无需向平台提交。
 
-打包时从 Windows 完整包读取数据服务的提交、版本和项目类型，并校验 Linux 程序的版本标记。带项目类型的包需要 Python 3 执行打包校验。启动和日常操作无需 Python。
+打包时从 Windows 完整包读取数据服务的提交、版本和项目类型，并校验 Linux 程序的版本标记。类型校验使用支持 PCRE 的 GNU grep。启动和日常操作无需 Python。
+
+## 按项目类型打包
+
+在 Linux stack build 工作流里选择 `HH` 或 `HD`。HH 从 Gitee 的 `hh-develop` 构建，HD 从 `develop` 构建。请在 Actions 仓库密钥 `RS_SERVER_GITEE_URL` 中提供 Gitee rs-server 的 HTTPS 克隆地址，私有仓使用独立的只读凭据。未配该密钥时，HH 停止构建，HD 仍使用原有的 GitHub 来源。构建产物中的 `BUILD.txt` 记录项目类型、分支和提交。
+
+运行 `pack-release.sh` 时，在原有参数后加 `--variant HH --rs-server /path/to/rs-server` 或 `--variant HD --rs-server /path/to/rs-server`。用 `--from` 指定同类型的 Windows 解包目录。脚本核对来源清单中的类型、分支、版本和完整提交，检查 Linux 后端的项目类型标记，以及 rs-server 的版本标记、提交标记和核化 Excel 路由，校验结果写进 `release.json` 的 `project_variant` 和 `rs-server` 组件。
+
+提供 rs-server 且来源清单已标注类型时，省略 `--variant` 也会校验。兼容仅在组件中标注 `project_variant` 的旧监控包；若同时提供 `variant`，两者必须一致。旧监控包未显式指定分版时允许后端缺少类型标记，已有标记仍须匹配。无类型的旧清单仅在省略该参数时可用，缺乏证据的分支留空。原有不含 rs-server 的打包方式仍可使用。
 
 ## 要求
 
