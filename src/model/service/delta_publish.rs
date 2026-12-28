@@ -539,6 +539,7 @@ impl E3dPersistReport {
         self.unique_meshes = self.mesh_ids.len();
         self.source_sesno = self.source_sesno.or(other.source_sesno);
         self.visited_by_root.extend(other.visited_by_root);
+        self.catalogue.extend(other.catalogue);
         self.tubes_not_drawn = match (self.tubes_not_drawn.take(), other.tubes_not_drawn) {
             (Some(mine), Some(theirs)) => Some(format!("{mine} | {theirs}")),
             (mine, theirs) => mine.or(theirs),
@@ -654,6 +655,9 @@ pub(crate) fn republish_roots_by_unit_delta_on(
         ) {
             RepublishGate::Proceed => {}
             RepublishGate::SkipAlreadyAtTarget => {
+                if let Some(target) = &old_receipt.model_target {
+                    report.catalogue.record(root_refno.clone(), target);
+                }
                 report.replayed.push(root_refno.clone());
                 continue;
             }
@@ -731,6 +735,9 @@ pub(crate) fn republish_roots_by_unit_delta_on(
             continue;
         }
         // 局部提交：`scope` 说明缺席不证明任何事（D2）；回执两格是占位，存储在写锁里按 delta 落完之后的
+        if let Some(target) = &delta.model_target {
+            report.catalogue.record(root_refno.clone(), target);
+        }
         commits.push(ProjectionCommit {
             tube_branch_resets: delta.tube_branch_resets,
             removals: delta.removals,
@@ -1158,4 +1165,3 @@ pub(crate) use crate::model::types::{
 pub(crate) fn point3(point: &parry3d::math::Point<f32>) -> [f32; 3] {
     [point.x, point.y, point.z]
 }
-

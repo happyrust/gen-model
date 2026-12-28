@@ -234,6 +234,7 @@ pub enum JobKindName {
     CreateSite,
     /// 由数据管理的迁移接口提交，任务参数不含连接信息。
     DbMigration,
+    DbLegacyExport,
     #[serde(other)]
     Unknown,
 }
@@ -258,6 +259,7 @@ impl JobKindName {
             JobKindName::ReinitMeta => "reinit_meta",
             JobKindName::CreateSite => "create_site",
             JobKindName::DbMigration => "db_migration",
+            JobKindName::DbLegacyExport => "db_legacy_export",
             JobKindName::Unknown => "unknown",
         }
     }

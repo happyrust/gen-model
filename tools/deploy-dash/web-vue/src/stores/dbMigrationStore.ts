@@ -9,17 +9,27 @@ import { useJobsStore } from './jobsStore';
 interface Side { kind: string; count: number | null; schemafull: boolean }
 interface Table {
   name: string; source: Side | null; target: Side | null; eligible: boolean; selected: boolean;
-  reason: string; fields: string[]; indexes: string[];
+  category: 'create' | 'existing' | 'blocked' | 'protected' | 'target_only'; reason: string; fields: string[]; indexes: string[];
 }
 interface Connection { session: string; source: string; target: string; writable: boolean; idle_seconds: number }
-export interface MigrationRow extends Table { checked: boolean; replace: boolean }
+export interface MigrationRow extends Table { checked: boolean; action: string }
+export interface Acceptance {
+  checked_at: string; passed: boolean; message: string; expected: number; matched: number;
+  tables?: { name: string; actual: number | null; passed: boolean; message: string }[];
+  apis?: { path: string; status: number | null; rows: number | null; passed: boolean; message: string }[];
+}
 export interface MigrationReport {
+  target_digest?: string;
+  files?: string[]; pending_file?: string; outstanding?: string[];
   tables: {
-    name: string; replace: boolean; created: boolean; state: string; message: string; total: number | null;
+    action?: string; cleared?: number; batches?: number; name: string; replace: boolean; created: boolean; state: string; message: string; total: number | null;
     inserted: number; replaced: number; skipped: number;
   }[];
 }
-interface Job { id: number; state: string; message: string; migration?: MigrationReport }
+export interface MigrationJob {
+  id: number; state: string; exit_code?: number | null; message: string;
+  migration?: MigrationReport; migration_acceptance?: Acceptance;
+}
 
 const path = '/v1/db/migration/';
 const post = (action: string, body: object) => api(path + action, { method: 'POST', body: JSON.stringify(body) });
@@ -31,13 +41,18 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
   const connection = shallowRef<Connection | null>(null);
   const rows = ref<MigrationRow[]>([]);
   const selected = computed(() => rows.value.filter(t => t.eligible && t.checked));
+  const ready = computed(() => selected.value.length > 0 && selected.value.every(t =>
+    t.source?.count != null && (!t.target || (t.action === 'clear_import' && t.target.count != null))
+  ));
   const plan = ref('');
   const busy = ref('');
   const error = ref('');
-  const job = shallowRef<Job | null>(null);
+  const job = shallowRef<MigrationJob | null>(null);
   const active = computed(() => job.value?.state === 'running' || job.value?.state === 'queued');
   const canWrite = computed(() => !!connection.value?.writable && data.writeAllowed && data.writeMode);
   const progressError = ref('');
+  const verifying = ref<number | null>(null);
+  const checkError = ref<{ id: number; message: string } | null>(null);
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let poll = 0;
 
@@ -61,6 +76,7 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
   function resetForTarget() {
     disconnect();
     job.value = null;
+    verifying.value = checkError.value = null;
     busy.value = progressError.value = '';
   }
   function renew() {
@@ -71,7 +87,7 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
     }, connection.value.idle_seconds * 1000);
   }
   async function run(label: string, action: () => Promise<void>) {
-    if (busy.value || active.value) return;
+    if (busy.value || active.value || verifying.value !== null) return;
     const epoch = fleet.epoch;
     error.value = '';
     busy.value = label;
@@ -95,7 +111,7 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
     const result = await post('compare', { session: c.session });
     if (connection.value !== c) return;
     plan.value = result.plan;
-    rows.value = result.tables.map((t: Table) => ({ ...t, checked: t.eligible && t.selected, replace: false }));
+    rows.value = result.tables.map((t: Table) => ({ ...t, checked: t.eligible && t.selected, action: t.target ? '' : 'create_import' }));
     job.value = null;
     progressError.value = '';
     renew();
@@ -120,28 +136,47 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
   function selectDefaults(clear = false) {
     for (const t of rows.value) {
       t.checked = !clear && t.eligible && t.selected;
-      t.replace = false;
+      t.action = t.target ? '' : 'create_import';
+    }
+  }
+  function existing(clear: boolean) {
+    for (const t of rows.value) {
+      if (!t.target || !t.eligible || (!t.selected && !t.checked)) continue;
+      t.checked = clear;
+      t.action = clear ? 'clear_import' : 'skip';
     }
   }
   function start() {
-    return run('等待确认…', async () => {
+    return run('正在预检表、关系和校审附件…', async () => {
       const c = connection.value, id = plan.value;
-      if (!c || !id || !selected.value.length || !canWrite.value) return;
-      const tables = selected.value.map(t => ({ name: t.name, replace: !!t.target && t.replace }));
-      const actions = selected.value.map(t => t.name + ' · ' + (!t.target ? '建表并新增' : t.replace ? '新增并整条替换同 ID' : '仅新增，跳过同 ID'));
-      const warning = [
-        '从 ' + c.source + ' 导入到 ' + c.target + '。请先暂停源库写入并备份目标库。',
-        tables.some(t => t.replace) ? '同 ID 整条替换会移除目标记录独有的字段。' : '',
-        selected.value.some(t => !t.selected) ? '所选错误表会影响当前健康状态。' : '',
-        '仅在目标库存在的记录会保留。取消或失败时已提交的批次会保留。'
-      ].join('');
-      data.touchWrite();
-      const ok = await data.askWrite('确认跨库迁移', actions, warning, true);
-      if (!ok || connection.value !== c || id !== plan.value || !canWrite.value) return;
-      busy.value = '正在重新核对表结构…';
+      if (!c || !id || !ready.value || !canWrite.value) return;
+      const candidates = rows.value.filter(t => t.eligible);
+      const tables = candidates.map(t => ({ name: t.name, action: t.checked ? t.action : 'skip' }));
+      const args = { session: c.session, plan: id, tables };
       data.touchWrite();
       renew();
-      const accepted = await post('start', { session: c.session, plan: id, tables, confirm: true });
+      const check = await post('preflight', args);
+      if (connection.value !== c || id !== plan.value || !canWrite.value) return;
+      if (check.blocked.length) throw new Error('无法迁移，请处理后重新预检：' + check.blocked.join('；'));
+      const actions = candidates.map(t => t.name + ' · ' + (!t.checked ? '整表跳过' : !t.target ? '建表并导入 ' + t.source?.count + ' 行'
+        : '清空 ' + t.target.count + ' 行，重新导入 ' + t.source?.count + ' 行' + (t.source?.count === 0 ? '（源表为空，清空后无记录）' : '')));
+      const clear = selected.value.filter(t => t.target);
+      const warning = [
+        '从 ' + c.source + ' 导入到 ' + c.target + '。建表 ' + (selected.value.length - clear.length) + ' 张，清空 ' + clear.length +
+          ' 张（' + clear.reduce((n, t) => n + (t.target?.count ?? 0), 0) + ' 行），跳过 ' + (tables.length - selected.value.length) +
+          ' 张，结构阻塞 ' + rows.value.filter(t => t.category === 'blocked').length + ' 张。',
+        '校审附件 ' + check.files + ' 个（复用 ' + check.reuse + '，新增 ' + check.bytes + ' 字节）。',
+        selected.value.some(t => !t.selected) ? '所选错误表会影响当前健康状态。' : '',
+        '清空会删除目标独有记录，失败或取消不会自动回滚，须人工恢复。'
+      ].join('');
+      busy.value = '等待确认…';
+      renew();
+      const ok = await data.askWrite('确认跨库迁移', actions, warning, true);
+      if (!ok || connection.value !== c || id !== plan.value || !canWrite.value) return;
+      busy.value = '正在复核迁移计划…';
+      data.touchWrite();
+      renew();
+      const accepted = await post('start', { ...args, preflight: check.preflight, backup_and_paused: true, confirm: true });
       clearPlan();
       job.value = accepted.job;
       useJobsStore().myJobs.add(String(accepted.job_id));
@@ -166,6 +201,28 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
       if (current === poll && !isStale(e)) progressError.value = '未能更新迁移进度。' + errText(e);
     }
   }
-  return { connection, rows, selected, plan, busy, error, job, active, canWrite, progressError,
+  async function verify(id: number) {
+    if (verifying.value !== null || busy.value) return;
+    const epoch = fleet.epoch;
+    const jobs = useJobsStore();
+    verifying.value = id;
+    checkError.value = null;
+    if (job.value?.id === id) job.value = { ...job.value, migration_acceptance: undefined };
+    jobs.updateMigration(id);
+    try {
+      const result = await post('verify', { job_id: id });
+      if (epoch !== fleet.epoch) return;
+      if (result.kind !== 'db_migration' || result.id !== id || typeof result.migration_acceptance?.passed !== 'boolean') {
+        throw new Error('未收到本次任务的验收结果');
+      }
+      if (job.value?.id === id) job.value = result;
+      jobs.updateMigration(id, result.migration_acceptance);
+    } catch (e) {
+      if (epoch === fleet.epoch && !isStale(e)) checkError.value = { id, message: errText(e) };
+    } finally {
+      if (epoch === fleet.epoch) verifying.value = null;
+    }
+  }
+  return { connection, rows, selected, ready, existing, plan, busy, error, job, active, canWrite, progressError, verify, verifying, checkError,
     connect, disconnect, compare, start, selectDefaults, progress, resetForTarget };
 });

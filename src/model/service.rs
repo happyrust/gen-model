@@ -1422,6 +1422,9 @@ impl E3dModelService {
             ) {
                 RepublishGate::Proceed => {}
                 RepublishGate::SkipAlreadyAtTarget => {
+                    if let Some(target) = &old_receipt.model_target {
+                        report.catalogue.record(root_refno.clone(), target);
+                    }
                     report.replayed.push(root_refno.clone());
                     continue;
                 }
@@ -1491,6 +1494,7 @@ impl E3dModelService {
             };
             // 回执整根前移到 T，落款是 pin@T 的目标（D4）。生产的发布口只同步
             // 提交内存投影并登记 write-behind；后台 worker 独立完成 durable flush。
+            report.catalogue.record(root_refno.clone(), &model_target);
             publish(vec![ProjectionCommit {
                 upserts: moved,
                 receipt: Some((
@@ -2058,6 +2062,14 @@ impl E3dModelService {
         if total.failed == 0 || cohort_was_empty {
             // One generate_roots call is one projection cohort: an OWNER move
             // (old root cleanup + new root takeover) and a PIPE expansion
+            // publish together. Capture actual inputs before the overlay can evict any receipt.
+            for commit in &commits {
+                if let Some((root, receipt)) = &commit.receipt
+                    && let Some(target) = &receipt.model_target
+                {
+                    total.catalogue.record(root.to_string(), target);
+                }
+            }
             crate::model::write_behind::publish(commits)?;
             for report in prepared_reports {
                 total.merge_counts(report);

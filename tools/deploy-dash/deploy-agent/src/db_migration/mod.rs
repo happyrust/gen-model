@@ -1,6 +1,9 @@
 //! 源连接及比对结果只保存在目标站点内存中。浏览器不能指定目标、SQL 或建表定义。
+mod acceptance;
+mod attachments;
 pub(crate) mod catalog;
 mod copy;
+mod ddl;
 #[cfg(test)]
 mod tests;
 
@@ -38,7 +41,13 @@ struct Session {
     peer: IpAddr,
     touched: Instant,
     conn: Arc<Connection>,
-    plan: Option<(String, BTreeMap<String, catalog::Pair>)>,
+    plan: Option<Plan>,
+}
+struct Plan {
+    id: String,
+    eligible: BTreeMap<String, catalog::Pair>,
+    blocked: Vec<String>,
+    checked: Option<(String, Vec<DbMigrationChoice>, attachments::Manifest)>,
 }
 
 enum Source {
@@ -87,7 +96,7 @@ fn label(t: &Destination) -> String {
     format!("{} · {} / {}", t.addr, t.ns, t.db)
 }
 
-fn validate_name(s: &str) -> bool {
+pub(crate) fn validate_name(s: &str) -> bool {
     !s.trim().is_empty()
         && s.len() <= 256
         && !s.chars().any(char::is_control)
@@ -155,7 +164,7 @@ async fn resolve(addr: &str) -> Result<Vec<SocketAddr>, &'static str> {
     Ok(result)
 }
 
-async fn check_distinct(src: &DbTarget, dst: &DbTarget) -> Result<(), &'static str> {
+pub(crate) async fn check_distinct(src: &DbTarget, dst: &DbTarget) -> Result<(), &'static str> {
     if src.ns != dst.ns || src.db != dst.db {
         return Ok(());
     }
@@ -186,6 +195,21 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
     }
     let input: DbMigrationConnect =
         serde_json::from_slice(&req.body).map_err(|_| "请填写完整的源库连接信息")?;
+    let src = external_target(input).await?;
+    let dst = db_access::target(site.root()).map_err(|_| "当前站点数据库未配置")?;
+    check_distinct(&src, &dst).await?;
+    check_viewer(&src).await?;
+    let source = format!("{} · {} / {}", src.addr, src.ns, src.db);
+    Ok((
+        Connection {
+            source: Source::Viewer(src),
+            destination: dst.into(),
+        },
+        source,
+    ))
+}
+
+pub(crate) async fn external_target(input: DbMigrationConnect) -> Result<DbTarget, &'static str> {
     let host = input
         .host
         .trim()
@@ -204,7 +228,7 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
         || input.password.is_empty()
         || input.password.len() > 4096
     {
-        return Err("请核对主机、端口、命名空间、库名和库级只读账号");
+        return Err("请核对主机、端口、命名空间、库名和库级账号");
     }
     let addr = if host.contains(':') {
         format!("[{host}]:{}", input.port)
@@ -216,18 +240,7 @@ async fn connect(site: &Site, req: &Request) -> Result<(Connection, String), &'s
     if pinned.ip().is_unspecified() || pinned.ip().is_multicast() {
         return Err("无效的数据库主机");
     }
-    let src = DbTarget::external(pinned.to_string(), input);
-    let dst = db_access::target(site.root()).map_err(|_| "当前站点数据库未配置")?;
-    check_distinct(&src, &dst).await?;
-    check_viewer(&src).await?;
-    let source = format!("{} · {} / {}", src.addr, src.ns, src.db);
-    Ok((
-        Connection {
-            source: Source::Viewer(src),
-            destination: dst.into(),
-        },
-        source,
-    ))
+    Ok(DbTarget::external(pinned.to_string(), input))
 }
 
 fn owner(req: &Request) -> TokenHash {
@@ -277,7 +290,7 @@ impl Sessions {
     // 在站点提交锁内调用。排队期间断开或失效的会话不能启动任务，忙碌拒绝不消耗计划。
     pub(crate) fn consume(&self, req: &Request, id: &str, plan: &str) -> Result<(), Response> {
         self.access(req, id, |s| {
-            if s.plan.as_ref().is_some_and(|(current, _)| current == plan) {
+            if s.plan.as_ref().is_some_and(|p| p.id == plan) {
                 s.plan = None;
                 Ok(())
             } else {
@@ -339,6 +352,46 @@ async fn preview(site: &Arc<Site>, req: &Request, action: &str) -> Result<Respon
             Response::json(200, proto::encode(&reply)).with_header("Cache-Control", "no-store")
         );
     }
+    if action == "preflight" {
+        let body: proto::DbMigrationCheck =
+            serde_json::from_slice(&req.body).map_err(|_| rejected("预检请求无效"))?;
+        let _lock = sessions
+            .comparing
+            .try_lock()
+            .map_err(|_| rejected("站点正在比对"))?;
+        if let Some(id) = site.active_job_id() {
+            return Err(crate::server::busy(id));
+        }
+        sessions.access(req, &body.session, |s| {
+            if let Some(p) = s.plan.as_mut() {
+                p.checked = None;
+            }
+        })?;
+        let (conn, work, _) = selection(site, req, &body.session, &body.plan, &body.tables)?;
+        let manifest = validate(site, &conn, &work).await?;
+        let response = proto::DbMigrationChecked {
+            preflight: nonce()?,
+            files: manifest.items.len(),
+            reuse: manifest.items.iter().filter(|i| i.reuse).count(),
+            bytes: manifest
+                .items
+                .iter()
+                .filter(|i| !i.reuse)
+                .map(|i| i.size)
+                .sum(),
+            blocked: manifest.blocked.clone(),
+        };
+        if response.blocked.is_empty() {
+            sessions.access(req, &body.session, |s| {
+                if let Some(p) = s.plan.as_mut().filter(|p| p.id == body.plan) {
+                    p.checked = Some((response.preflight.clone(), body.tables, manifest));
+                }
+            })?;
+        }
+        return Ok(
+            Response::json(200, proto::encode(&response)).with_header("Cache-Control", "no-store")
+        );
+    }
     let body: DbMigrationSession = serde_json::from_slice(&req.body).map_err(|_| expired())?;
     if action == "disconnect" {
         sessions.access(req, &body.session, |_| ())?;
@@ -365,7 +418,20 @@ async fn preview(site: &Arc<Site>, req: &Request, action: &str) -> Result<Respon
         .map_err(rejected)?;
     let plan = nonce()?;
     sessions.access(req, &body.session, |s| {
-        s.plan = Some((plan.clone(), result.eligible))
+        s.plan = Some(Plan {
+            id: plan.clone(),
+            eligible: result.eligible,
+            checked: None,
+            blocked: result
+                .rows
+                .iter()
+                .filter(|r| {
+                    r.category == "blocked"
+                        && !matches!(r.name.as_str(), "geom_error" | "parse_error")
+                })
+                .map(|r| r.name.clone())
+                .collect(),
+        })
     })?;
     let reply = DbMigrationPlan {
         schema: proto::SCHEMA,
@@ -379,6 +445,83 @@ async fn preview(site: &Arc<Site>, req: &Request, action: &str) -> Result<Respon
 struct Work {
     choice: DbMigrationChoice,
     pair: catalog::Pair,
+}
+
+use proto::DbMigrationAction as Action;
+
+fn selection(
+    site: &Site,
+    req: &Request,
+    session: &str,
+    id: &str,
+    tables: &[DbMigrationChoice],
+) -> Result<(Arc<Connection>, Vec<Work>, Vec<String>), Response> {
+    let names: HashSet<_> = tables.iter().map(|t| &t.name).collect();
+    if tables.is_empty() || names.len() != tables.len() {
+        return Err(err(400, code::BAD_REQUEST, "请选择表且不能重复"));
+    }
+    site.migrations.access(req, session, |s| {
+        let plan = s
+            .plan
+            .as_ref()
+            .filter(|p| p.id == id)
+            .ok_or_else(|| rejected("计划已失效，请重新比对"))?;
+        let mut work = vec![];
+        let mut outstanding = plan.blocked.clone();
+        for choice in tables {
+            let pair = plan
+                .eligible
+                .get(&choice.name)
+                .ok_or_else(|| rejected("不可迁移的表"))?;
+            match (choice.action, pair.target.is_some()) {
+                (Action::CreateImport, false) | (Action::ClearImport, true) => {
+                    if pair.count.is_none()
+                        || (pair.target.is_some() && pair.target_count.is_none())
+                    {
+                        return Err(rejected(format!("{} 行数未知，请重新比对", choice.name)));
+                    }
+                    work.push(Work {
+                        choice: choice.clone(),
+                        pair: pair.clone(),
+                    });
+                }
+                (Action::Skip, _) => {
+                    if !matches!(choice.name.as_str(), "parse_error" | "geom_error") {
+                        outstanding.push(choice.name.clone());
+                    }
+                }
+                _ => return Err(rejected("表状态与操作不匹配，请重新比对")),
+            }
+        }
+        if tables.len() != plan.eligible.len() || work.is_empty() {
+            return Err(rejected("请明确选择每张候选表的操作，至少导入一张表"));
+        }
+        work.sort_by_key(|w| w.pair.source.kind == db_table_kind::RELATION);
+        Ok((s.conn.clone(), work, outstanding))
+    })?
+}
+async fn validate(
+    site: &Site,
+    conn: &Connection,
+    work: &[Work],
+) -> Result<attachments::Manifest, Response> {
+    let names = work.iter().map(|w| w.choice.name.clone()).collect();
+    let current = catalog::snapshot(site, conn, Some(&names))
+        .await
+        .map_err(rejected)?;
+    for w in work {
+        if !current
+            .eligible
+            .get(&w.choice.name)
+            .is_some_and(|p| p.matches(&w.pair))
+        {
+            return Err(rejected(format!(
+                "{} 结构、保护范围或行数已变化，请重新比对",
+                w.choice.name
+            )));
+        }
+    }
+    copy::preflight(site, conn, work).await.map_err(rejected)
 }
 
 async fn start(
@@ -400,67 +543,55 @@ async fn start(
     if !body.confirm {
         return Err(err(409, code::CONFIRM_REQUIRED, "请确认本次迁移后再执行"));
     }
-    let names: HashSet<_> = body.tables.iter().map(|c| c.name.clone()).collect();
-    if names.is_empty() || names.len() != body.tables.len() {
+    if !body.backup_and_paused {
         return Err(err(
-            400,
-            code::BAD_REQUEST,
-            "请选择表，不能重复提交同一张表",
+            409,
+            code::CONFIRM_REQUIRED,
+            "须确认已备份目标并暂停两端写入和结构变更",
         ));
     }
     let sessions = &site.migrations;
     let _guard = sessions
         .comparing
         .try_lock()
-        .map_err(|_| rejected("站点正在比对，请稍后重试"))?;
-    let (conn, mut work) = sessions
-        .access(req, &body.session, |s| {
-            let (_, eligible) = s.plan.as_ref().filter(|(id, _)| id == &body.plan)?;
-            let work = body
-                .tables
-                .into_iter()
-                .map(|choice| {
-                    Some(Work {
-                        pair: eligible.get(&choice.name)?.clone(),
-                        choice,
-                    })
-                })
-                .collect::<Option<Vec<_>>>()?;
-            Some((s.conn.clone(), work))
-        })?
-        .ok_or_else(|| rejected("计划已失效或包含不可迁移的表，请重新比对"))?;
+        .map_err(|_| rejected("站点正在比对"))?;
     if let Some(id) = site.active_job_id() {
         return Err(crate::server::busy(id));
     }
-    let current = catalog::snapshot(site, &conn, Some(&names))
-        .await
-        .map_err(rejected)?;
-    for w in &work {
-        if !current
-            .eligible
-            .get(&w.choice.name)
-            .is_some_and(|p| p.matches(&w.pair))
-        {
-            return Err(rejected("表结构或保护范围已改变，请重新比对"));
-        }
+    let (conn, work, outstanding) = selection(site, req, &body.session, &body.plan, &body.tables)?;
+    let previous = sessions
+        .access(req, &body.session, |s| {
+            s.plan
+                .as_mut()?
+                .checked
+                .take()
+                .filter(|(key, tables, _)| key == &body.preflight && tables == &body.tables)
+        })?
+        .ok_or_else(|| rejected("请按本次选择重新预检"))?;
+    let manifest = validate(site, &conn, &work).await?;
+    if manifest != previous.2 {
+        return Err(rejected("附件清单、内容或目录变化，请重新预检"));
     }
-    work.sort_by_key(|w| w.pair.source.kind == db_table_kind::RELATION);
     let report = DbMigrationReport {
+        target_digest: acceptance::digest(&conn.destination),
+        outstanding,
         tables: work
             .iter()
             .map(|w| DbMigrationProgress {
                 name: w.choice.name.clone(),
-                replace: w.choice.replace,
+                action: Some(w.choice.action),
+                batches: Some(0),
                 total: w.pair.count,
                 ..Default::default()
             })
             .collect(),
+        ..Default::default()
     };
     let job = site
         .accept_migration(req, &body.session, &body.plan, report.clone())
         .await?;
     let id = job.id;
-    let tables: Vec<_> = work.iter().map(|w| &w.choice).collect();
+    let tables = &body.tables;
     sh.audit(
         req,
         "db.migration.start",
@@ -470,7 +601,7 @@ async fn start(
         "accepted",
     );
     sh.publish(site);
-    copy::spawn(sh.clone(), site.clone(), id, conn, work, report);
+    copy::spawn(sh.clone(), site.clone(), id, conn, work, report, manifest);
     Ok(JobAccepted {
         schema: proto::SCHEMA,
         agent_version: AGENT_VERSION.into(),
@@ -485,7 +616,13 @@ pub(crate) async fn handle(
     req: &Request,
     action: &str,
 ) -> Response {
+    if action == "verify" {
+        return acceptance::handle(sh, site, req).await;
+    }
     let action_name = format!("db.migration.{action}");
+    if action == "preflight" && (!sh.cfg.db_write || site.read_only) {
+        return err(403, code::DB_WRITE_DISABLED, "当前站点仅允许比对");
+    }
     if action != "start" {
         let response = preview(site, req, action).await.unwrap_or_else(|r| r);
         sh.audit(

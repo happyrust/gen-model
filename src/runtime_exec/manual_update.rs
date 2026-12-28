@@ -397,6 +397,7 @@ pub(crate) struct DbnumExecOutcome {
     /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
     pub(crate) already_applied: bool,
     pub(crate) handoff_persist_failed: bool,
+    pub(crate) transfers: crate::model_domain::model_update_plan::RootTransfers,
     pub(crate) batch: Option<DataBatchResult>,
     pub(crate) unit_tasks: Vec<UnitTask>,
     pub(crate) warnings: Vec<String>,
@@ -2995,6 +2996,7 @@ impl<'a> ManualUpdateService<'a> {
             advanced_from: None,
             already_applied: false,
             handoff_persist_failed: false,
+            transfers: Default::default(),
             batch,
             unit_tasks,
             warnings,
@@ -3480,6 +3482,9 @@ impl<'a> ManualUpdateService<'a> {
         );
         let mut outcome = finish(Some(batch), units, warnings, side_actions, initialization);
         outcome.handoff_persist_failed = handoff_persist_failed;
+        if let Some(success) = incr.successes.into_iter().next() {
+            outcome.transfers = success.model_plan.transfers;
+        }
         outcome
     }
 }

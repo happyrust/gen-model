@@ -47,16 +47,76 @@ export interface LiveCompBadge {
 }
 
 export const CHANGELOG_TABS: readonly ChangelogCompTab[] = [
-  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 0.6.1' },
-  { id: 'deploy-dash', label: '部署面板', latestVersion: '0.6.1' },
-  { id: 'backend', label: '后端 aios-database', latestVersion: '0.6.1' },
-  { id: 'stack', label: '部署入口 stack', latestVersion: '0.6.1' },
+  { id: 'all', label: '全部组件', latestVersion: 'deploy-dash 1.0.0' },
+  { id: 'deploy-dash', label: '部署面板', latestVersion: '1.0.0' },
+  { id: 'backend', label: '后端 aios-database', latestVersion: '1.0.0' },
+  { id: 'stack', label: '部署入口 stack', latestVersion: '1.0.0' },
   { id: 'frontend', label: '前端 plant3d-web', latestVersion: '0.6.1' },
   { id: 'plant-ui', label: '三维端 plant-ui', latestVersion: '0.6.1' },
   { id: 'rs-server', label: '中台 rs-server', latestVersion: '0.6.1' }
 ];
 
 export const CHANGELOG_RELEASES: readonly ChangelogRelease[] = [
+  {
+    id: '2026-12-28-100',
+    date: '2026-12-28',
+    headline: 'gen-model 1.0：统一本仓库组件版本',
+    tag: '1.0.0',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控面板与代理',
+        version: '1.0.0',
+        items: ['面板、代理和内嵌网页统一为 1.0.0。数据迁移与旧库导出仍是独立操作；迁移失败或取消不会自动回滚已提交的操作。']
+      },
+      {
+        comp: 'backend',
+        compLabel: '模型后端',
+        version: '1.0.0',
+        items: ['模型后端版本号调整为 1.0.0。本次版本变更不修改数据库结构，不需要重新生成模型。']
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口',
+        version: '1.0.0',
+        items: ['Windows 和 Linux 部署入口同步为 1.0.0，沿用现有 HD、HH 分版规则。']
+      }
+    ]
+  },
+  {
+    id: '2026-12-28-062',
+    date: '2026-12-28',
+    headline: '业务数据迁移、旧库导出与分版打包',
+    tag: '0.6.2',
+    sections: [
+      {
+        comp: 'deploy-dash',
+        compLabel: '监控面板与代理',
+        version: '0.6.2',
+        items: [
+          '跨库迁移只接回同一工程的业务数据和校审附件，不覆盖属性、模型、房间和生成状态。缺表时可建表导入，已有表可整表跳过或清空重导。',
+          '预检关系和附件后再确认。清空会删除目标表独有记录；失败或取消不会自动回滚已提交的操作。请先备份目标库和附件，暂停两端写入。',
+          '旧库导出是另一项操作：从新库生成属性、模型和房间的独立旧库镜像。请先用空白隔离库试导。'
+        ]
+      },
+      {
+        comp: 'backend',
+        compLabel: '模型后端',
+        version: '0.6.2',
+        items: [
+          '增量生成按实际落库结果核对模型和目录版本。冷启动后重新检查重挂构件的归属。'
+        ]
+      },
+      {
+        comp: 'stack',
+        compLabel: '部署入口',
+        version: '0.6.2',
+        items: [
+          'Windows 和 Linux 支持按 HD、HH 分版打包，核对后端类型、数据服务分支、提交和版本，防止混装。'
+        ]
+      }
+    ]
+  },
   {
     id: '2026-12-23-hh-061',
     date: '2026-12-23',

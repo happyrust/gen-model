@@ -140,26 +140,21 @@ pub(crate) fn migration_rows(name: &str) -> Vec<Cbor> {
     migration_sample().tables.into_iter().find(|t| t.name == name).map(|t| t.rows).unwrap_or_default()
 }
 
-pub(crate) fn migration_batch(site: &Site, name: &str, rows: &[Cbor], replace: bool) -> u64 {
+pub(crate) fn migration_reset(site: &Site, name: &str) {
     with_db(site, |db| {
-        if db.table(name).is_none() {
+        if let Some(table) = db.table_mut(name) {
+            table.rows.clear();
+        } else {
             db.tables.push(MockTable {
                 name: name.into(), define: format!("DEFINE TABLE {name} TYPE ANY SCHEMALESS PERMISSIONS NONE"),
                 fields: vec![], indexes: vec![], rows: vec![],
             });
         }
-        let table = db.table_mut(name).unwrap();
-        let mut existing = 0;
-        for row in rows {
-            if let Some(old) = table.rows.iter_mut().find(|old| field(old, "id") == field(row, "id")) {
-                existing += 1;
-                if replace { *old = row.clone(); }
-            } else {
-                table.rows.push(row.clone());
-            }
-        }
-        existing
     })
+}
+
+pub(crate) fn migration_batch(site: &Site, name: &str, rows: &[Cbor]) {
+    with_db(site, |db| db.table_mut(name).unwrap().rows.extend_from_slice(rows))
 }
 
 fn field<'a>(row: &'a Cbor, name: &str) -> Option<&'a Cbor> {

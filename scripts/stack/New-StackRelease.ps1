@@ -9,6 +9,8 @@
 用法（要 PowerShell 7；Windows PowerShell 5.1 也能跑，只是清单的 JSON 排版难看些）：
   pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json>
   pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json> -NoZip     只摆目录、写清单，不压缩
+  pwsh -NoProfile -File New-StackRelease.ps1 -Spec <release-spec.json> -Variant HH
+  显式选择 HD / HH 时，从 variants 选择一整套来源，核对本地 origin 分支引用和实际二进制。
 
 包里的布局（解压出来就是运行目录，配置里的相对路径都按它写）：
   stack.ps1  stack.cmd  stack.default.toml  stack.example.toml
@@ -32,7 +34,8 @@ param(
     [string]$Stage = '',
     [string]$OutDir = '',
     [switch]$NoZip,
-    [switch]$Force
+    [switch]$Force,
+    [Alias('ProjectVariant')][ValidateSet('HD', 'HH')][string]$Variant
 )
 
 $ErrorActionPreference = 'Stop'
@@ -63,16 +66,32 @@ $name = [string](Opt $s 'package_name' '')
 if ($name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') { Fail "说明文件里的 package_name 只能用字母、数字、点、横线、下划线，现在是「$name」" }
 $src = Opt $s 'sources'
 if ($null -eq $src) { Fail '说明文件里没有 sources 这一节' }
+$variants = Opt $s 'variants'
+if (-not $Variant -and (Opt $s 'project_variant')) { $Variant = [string]$s.project_variant }
+if ($variants -and -not $Variant) { Fail '说明文件包含 variants，请用 -Variant HD 或 -Variant HH 选择项目类型' }
+$selected = $null
+if ($Variant) {
+    if ($Variant -notin @('HD', 'HH')) { Fail 'project_variant 只接受 HD 或 HH' }
+    $Variant = $Variant.ToLowerInvariant()
+    $selected = Opt $variants $Variant
+    if (-not $selected) { Fail "说明文件缺少 variants.$Variant，不能回退到其他项目的程序" }
+    $name += "-$Variant"
+}
 $stage = $Stage
 if (-not $stage) { $stage = [string](Opt $s 'stage_dir' '') }
 if (-not $stage) { Fail '没说包摆在哪：给 -Stage，或在说明文件里写 stage_dir' }
 $stage = [System.IO.Path]::GetFullPath($stage)
+if ($Variant) { $stage = Join-Path $stage $Variant }
 $outDir = $OutDir
 if (-not $outDir) { $outDir = [string](Opt $s 'out_dir' '') }
 if (-not $NoZip -and -not $outDir) { Fail '没说 zip 放哪：给 -OutDir，或在说明文件里写 out_dir（只摆目录不压缩就加 -NoZip）' }
 
 function Get-Source([string]$Key, [switch]$Optional) {
-    $value = [string](Opt $src $Key '')
+    $group = $src
+    if ($selected -and $Key -in @('backend_exe','backend_pdb','rs_server_exe','rs_server_resource','rs_server_assets')) {
+        $group = $selected
+    }
+    $value = [string](Opt $group $Key '')
     if (-not $value) { if ($Optional) { return '' }; Fail "说明文件的 sources 里缺 $Key" }
     if (-not (Test-Path -LiteralPath $value)) { Fail "sources.$Key 指的东西不存在：$value" }
     return (Resolve-Path -LiteralPath $value).Path
@@ -89,6 +108,13 @@ function Get-ExeVersionString([string]$ExePath, [string]$Fallback = '') {
         } catch { }
     }
     return $Fallback
+}
+
+# 旧说明文件仍按原样收集预编译的部件。选择项目类型后，先验证再触碰已有目录。
+if ($selected) {
+    . (Join-Path $here 'Test-StackVariant.ps1')
+    $identity = Get-StackVariantIdentity $Variant $selected
+    Step "项目 $Variant，rs-server $($identity.rs.branch) @ $($identity.rs.commit)"
 }
 
 # ───────────── 摆包的目录：只动自己建的 ─────────────
@@ -420,7 +446,8 @@ if ($rsExe) {
         'threed_blueprint\*',
         '【元数据】计划安排*.xlsx',
         '20220614-SSC房间下组织结构.pdf',
-        '化工元数据导入测试.xlsx'
+        '化工元数据导入测试*.xlsx',
+        '~$*.xlsx'
     ))
     $n = Copy-Tree (Get-Source 'rs_server_resource') 'rs-server\resource' $rsExclude
     Step "  rs-server\resource\：$n 个文件"
@@ -434,7 +461,12 @@ if ($rsExe) {
     }
     $rsAssets = Get-Source 'rs_server_assets' -Optional
     if ($rsAssets) { $n = Copy-Tree $rsAssets 'rs-server\assets'; Step "  rs-server\assets\：$n 个文件" }
-    if (@(Get-ChildItem -LiteralPath (Join-Path $stage 'rs-server\resource\surreal') -Filter '*.surql' -ErrorAction SilentlyContinue).Count -eq 0) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
+    # 现行 rs-server 由 aios_core 内置公共函数，源码不再保留一份磁盘副本。
+    $rsSurreal = Join-Path $stage 'rs-server\resource\surreal'
+    if (@(Get-ChildItem -LiteralPath $rsSurreal -Filter '*.surql' -File -ErrorAction SilentlyContinue).Count -eq 0) {
+        if (-not $selected) { Fail 'rs-server 的 resource\surreal\ 里没有 .surql，它起不来' }
+        [void](Copy-Tree (Join-Path $stage 'resource\surreal') 'rs-server\resource\surreal')
+    }
 
     # 后端和 rs-server 各有一份数据库函数库，启动时都灌进同一个库，后启动的说了算——共有的文件必须逐字一样。
     $a = Join-Path $stage 'resource\surreal'
@@ -521,6 +553,7 @@ $created = Get-Date
 $rawComponents = @(Opt $s 'components' @())
 $componentsList = New-Object System.Collections.ArrayList
 foreach ($c in $rawComponents) {
+    if ($selected -and (Opt $c 'id') -in @('backend','aios-database','rs-server','rs_server')) { continue }
     $d = [ordered]@{}
     if ($c -is [System.Collections.IDictionary]) {
         foreach ($k in $c.Keys) { $d[$k] = $c[$k] }
@@ -528,6 +561,11 @@ foreach ($c in $rawComponents) {
         foreach ($p in $c.PSObject.Properties) { $d[$p.Name] = $p.Value }
     }
     [void]$componentsList.Add([pscustomobject]$d)
+}
+
+if ($selected) {
+    [void]$componentsList.Add($identity.backend)
+    [void]$componentsList.Add($identity.rs)
 }
 
 function Ensure-ToolComponent([string[]]$Ids, [string]$DefaultId, [string]$DefaultTitle, [string]$RelPath, [string]$ExeSource, [string]$SpecVer) {
@@ -671,6 +709,11 @@ foreach ($file in @(Get-ChildItem -LiteralPath $stage -Recurse -File -Force | So
 }
 $byPath = @{}
 foreach ($f in $files) { $byPath[$f.path] = $f }
+if ($selected) {
+    foreach ($part in @($identity.backend, $identity.rs)) {
+        if ($byPath[$part.path].sha256 -ne $part.sha256) { Fail "校验后 $($part.path) 内容发生变化，请重试" }
+    }
+}
 $componentDocs = @()
 foreach ($c in $components) {
     $entry = [ordered]@{}
@@ -738,6 +781,7 @@ $manifest = [ordered]@{
     totals = [ordered]@{ files = $files.Count + 1; bytes_without_manifest = $totalBytes }
     files = $files
 }
+if ($selected) { $manifest['project_variant'] = $Variant }
 if ($null -ne $agentDoc) {
     $manifest['agent'] = $agentDoc
 }

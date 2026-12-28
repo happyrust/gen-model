@@ -30,7 +30,7 @@ pub(crate) async fn generate_unit_model(
     mgr: &impl IncrementHostRef,
     root_refno: &str,
 ) -> anyhow::Result<()> {
-    generate_unit_model_with_rooms(mgr, root_refno, None).await
+    generate_unit_model_with_rooms(mgr, root_refno, None).await.map(|_| ())
 }
 
 /// 同 [`generate_unit_model`]，但带上**本任务**开工时冻住的那台房间计算器（一任务一台，ADR-073 D1 / D12，
@@ -39,7 +39,7 @@ pub(crate) async fn generate_unit_model_with_rooms(
     mgr: &impl IncrementHostRef,
     root_refno: &str,
     rooms: Option<Arc<crate::room::model::MemoryRoomCalculator>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<crate::model::types::CatalogueEvidence> {
     crate::runtime_exec::model_refresh::ModelRefreshPolicy::generate_roots_with_rooms(
         mgr,
         &[root_refno.to_string()],
@@ -312,4 +312,3 @@ pub(crate) fn exclusion_of(
     };
     Exclusion { reason, detail }
 }
-

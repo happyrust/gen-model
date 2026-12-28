@@ -1,6 +1,6 @@
 # 增量队列、恢复与交接收尾
 
-本次集成保留主线的阶段、队列和恢复模型，并补充跨库确认和水位收尾。对应的真实工程证据见[单库试点](../../verification/2026-12-22-model-increment-pilot.md)。
+本次集成保留主线的阶段、队列和恢复模型，并补充跨库确认和水位收尾。工程对照见[单库试点](../../verification/2026-12-22-model-increment-pilot.md)和[Windows 隔离 AMS 回放](../../verification/2026-12-27-model-increment-consistency.md)。
 
 在仓库根目录运行以下命令。需要 Node、Java、TLC 和 statechart。每次在独立临时目录执行，避免覆盖之前的验证记录。
 
@@ -22,10 +22,12 @@ cp "$spec"/*.tla "$spec"/*.cfg "$spec"/*.mjs "$charts/"
 
 | 模型 | 可达状态 | 验证结果和视图范围 |
 |---|---:|---|
-| 阶段门 | 94 | 270 次转换。视图折叠 70 次同状态转换，隐藏 42 次终态自循环 |
-| 模型请求队列 | 90 | 518 次转换。视图折叠 352 次同状态转换 |
-| 中断恢复 | 532 | TLC 生成 2,312 个状态，队列已遍历完。超过 500 个不同状态的绘图上限，仅输出检查报告 |
-| 提交和交接确认 | 226 | 1,068 次转换。视图折叠 112 次同状态转换，隐藏 6 次终态自循环 |
+| 阶段门 | 94 | TLC 生成 277 个状态，待查队列为空 |
+| 模型请求队列 | 90 | TLC 生成 703 个状态，待查队列为空 |
+| 中断恢复 | 532 | TLC 生成 2,312 个状态，待查队列为空 |
+| 提交和交接确认 | 1,318 | TLC 生成 6,872 个状态，待查队列为空 |
+
+上述数字来自 TLC 2.19 的直接检查。后两项超过 500 个不同状态的绘图上限；下方收尾图为协议摘要，不是完整状态图。
 
 阶段门用 Meta 与 Design 两阶段代表数据依赖，最多两轮。队列模型覆盖纯数据、整库和增量请求。恢复模型核对先提交数据、拒绝过期结束和过期确认、就绪条件及请求保留。收尾模型限定三代交接。模型没有模拟真实文件、几何、数据库 I/O、网络和异步退避，也没有证明任务最终必然完成。
 
@@ -197,33 +199,28 @@ stateDiagram-v2
 
 ## 提交与交接确认
 
-通过的检查包括 TypeOK, OnlyCompleteCanStamp, NoStaleAcknowledgement, NoGenerationReuse, NoDeadlock。
+检查通过：TypeOK、OnlyCompleteCanStamp、NoStaleAcknowledgement、NoGenerationReuse、NoFalseGeometry、NoFalseRoomAlignment、NoPrematureClear。TLC 未发现死锁。`rootsMatch` 是根身份一致的抽象条件，`roomReady` 表示允许确认房间；根集合、刷盘回执和房间覆盖的具体判定由 Rust 回归检查。
 
 ```mermaid
 ---
 title: "模型完成判定与跨库确认"
 ---
 stateDiagram-v2
-  s0: 无交接
-  s1: 等待处理
-  s2: 等待提交
-  s3: 保留欠账
-  s4: 新交接待重放
-  s5: 提交成功
-  s6: 已确认并保留代号
-  [*] --> s0
-  s0 --> s1: 写入新交接
-  s1 --> s2: 接手当前代
-  s2 --> s1: 重启后复核
-  s2 --> s3: 核对执行结果和水位
-  s2 --> s4: 写入新交接
-  s2 --> s5: 核对执行结果和水位
-  s3 --> s1: 重启后复核
-  s3 --> s4: 写入新交接
-  s4 --> s1: 重启后复核
-  s5 --> s1: 重启后复核
-  s5 --> s6: 确认同一代
-  s5 --> s4: 写入新交接
-  s6 --> s4: 写入新交接
-  s6 --> s1: 写入新交接
+  state "交接待处理" as Pending
+  state "冻结本代工作单" as Taken
+  state "保留欠账" as Owed
+  state "指定范围已交付，整库仍有缺口" as Explicit
+  state "已提交，仍须核对交接代号" as Settled
+  state "清空内容，保留代号" as Acked
+  [*] --> Pending: 登记交接
+  Pending --> Taken: 读取目标根
+  Taken --> Owed: 未决、未执行、失败或身份不符
+  Taken --> Explicit: 指定根完成，整库水位被拒
+  Taken --> Settled: 根齐、刷盘完成且水位已确认
+  Taken --> Settled: 全部失败根已退役且其余根已确认
+  Owed --> Pending: 重试或重启
+  Explicit --> Pending: 等待整库补齐
+  Settled --> Pending: 代号已变化
+  Settled --> Acked: 仅确认所消费的一代
+  Acked --> Pending: 新一代到达
 ```

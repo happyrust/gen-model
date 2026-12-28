@@ -94,6 +94,10 @@ pub struct JobInfo {
     /// 跨库迁移的逐表进度，结束或中断后仍可查看。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<crate::DbMigrationReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_acceptance: Option<crate::DbMigrationAcceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_export: Option<crate::MirrorReceipt>,
 }
 
 /// 一键初始化遇到单库失败跳过但其余库成功时的退出码（避开既有 0/2/3/4/5/6）。

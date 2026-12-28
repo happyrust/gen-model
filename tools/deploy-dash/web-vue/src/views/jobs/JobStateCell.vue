@@ -4,7 +4,7 @@
 import { computed } from 'vue';
 import AppIcon from '../../components/icons/AppIcon.vue';
 
-const props = defineProps<{ job: { kind?: string; state?: string; exit_code?: number | null } }>();
+const props = defineProps<{ job: { kind?: string; state?: string; exit_code?: number | null; migration_acceptance?: { passed: boolean } } }>();
 
 interface StateView {
   /** pill：带底色的状态词；text：不认识的状态，原样写 */
@@ -22,6 +22,10 @@ const v = computed<StateView>(() => {
   const j = props.job;
   if (j.state === 'running') return plain('running');
   if (j.state === 'queued') return plain('queued');
+  if (j.kind === 'db_migration' && j.state === 'done' && j.exit_code === 0) {
+    if (!j.migration_acceptance) return pill('warn', 'clock', '待验收');
+    return j.migration_acceptance.passed ? plain('text', '验收通过') : pill('bad', 'x', '验收未通过');
+  }
   if (j.state === 'done' && !j.exit_code) return plain('ok');
   if (j.kind === 'db_migration' && j.state === 'done' && j.exit_code === 7) return pill('warn', 'alert', '部分完成');
   if (j.state === 'done') return pill('bad', 'x', '失败', '退出码 ' + j.exit_code);
