@@ -351,6 +351,32 @@ fn matches_stored_field(field: &Field, actual: &Value, policy: &Policy) -> bool 
         })
 }
 
+// The type table can widen a source f32 exactly, while the frozen JSON
+// holds its shorter decimal spelling. Do not round the stored f64.
+fn matches_storage_value(key: &str, field: &Field, actual: &Value, policy: &Policy) -> bool {
+    if matches_stored_field(field, actual, policy) || (field.unset && actual.is_null()) {
+        return true;
+    }
+    if field.unset
+        || !matches!(key, "POS" | "HPOS" | "TPOS")
+        || !matches!(field.origin.as_str(), "stored" | "explicit")
+        || !matches!(field.kind.as_str(), "vec3" | "real-array")
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (field.value.as_array(), actual.as_array()) else {
+        return false;
+    };
+    a.len() == 3
+        && b.len() == 3
+        && a.iter().zip(b).all(|(source, stored)| {
+            let (Some(x), Some(y)) = (source.as_f64(), stored.as_f64()) else {
+                return false;
+            };
+            (x - y).abs() <= policy.number || f64::from(x as f32) == y
+        })
+}
+
 fn named_value<'a>(row: &'a Value, key: &str) -> Option<&'a Value> {
     row.as_object()?
         .iter()
@@ -579,7 +605,7 @@ fn storage(t: &Ticket, ev: &Evidence, id: &str, e: &Element, report: &mut Report
         }
         let missing = Value::Null;
         let actual = actual.unwrap_or(&missing);
-        let ok = matches_stored_field(f, actual, &t.policy) || (f.unset && actual.is_null());
+        let ok = matches_storage_value(key, f, actual, &t.policy);
         report.check(
             id,
             cat,
@@ -905,6 +931,33 @@ mod tests {
         assert_eq!(report.attributes.different, 3);
         assert_eq!(report.attributes.unavailable, 1);
         assert!(report.findings.iter().any(|f| f.gap && f.field == "UNKNOWN"));
+    }
+
+    #[test]
+    fn stored_positions_accept_only_the_exact_widening_of_the_source_float() {
+        let p = Policy::default();
+        let f = Field {
+            origin: "stored".into(),
+            kind: "vec3".into(),
+            value: json!([-312661.02, 304799.83, 107278.84]),
+            unset: false,
+        };
+        let exact = json!([-312661.03125, 304799.84375, 107278.84375]);
+        for key in ["POS", "HPOS", "TPOS"] {
+            assert!(matches_storage_value(key, &f, &exact, &p));
+            // A different f32, and a non-canonical f64 in the same f32 bin.
+            for x in [-312661.0625, -312661.032] {
+                let mut wrong = exact.clone();
+                wrong[0] = json!(x);
+                assert!(!matches_storage_value(key, &f, &wrong, &p));
+            }
+            assert!(!matches_storage_value(key, &f, &json!([0, 0]), &p));
+            assert!(!matches_storage_value(key, &f, &Value::Null, &p));
+        }
+        assert!(!matches_storage_value("ORI", &f, &exact, &p));
+        let mut other = f;
+        other.kind = "int-array".into();
+        assert!(!matches_storage_value("POS", &other, &exact, &p));
     }
 
     #[test]
