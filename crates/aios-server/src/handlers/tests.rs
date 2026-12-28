@@ -1941,6 +1941,9 @@ fn spatial_room_tree_accepts_leaf_page_and_rejects_conflicting_selectors() {
         Query::<SpatialTreeReq>::try_from_uri(&uri).unwrap().0
     };
     let request = parse("leaf_page=2&tubes=1&radius=15&include_intersecting_rooms=1");
+    let routes = parse("tubes=1&leaf_page=1&route_members=1");
+    assert_eq!(routes.leaves.route_members.as_deref(), Some("1"));
+    assert!(request.leaves.route_members.is_none());
     let options = tree_options(&request.leaves).unwrap();
     assert_eq!(options.only, Some(LeafSelector::Page(2.try_into().unwrap())));
     assert!(options.tubes && options.include_intersecting_rooms);

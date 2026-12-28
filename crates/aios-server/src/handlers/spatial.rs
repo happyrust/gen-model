@@ -13,6 +13,8 @@ use aios_surface_clearance as surface_clearance;
 use crate::{ApiError, AppState};
 use super::*;
 
+mod room_routes;
+
 /// `GET /api/v1/spatial/nearby[/refnos]` 的 query 串：身份三格 + 查询参数原文。
 /// 查询参数全部按字串收、由 `spatial::query::SpatialQueryParams::parse` 解析：`serde(flatten)`
 /// 「invalid type: string」；自己解还能给出中文错误信息。
@@ -463,6 +465,7 @@ pub struct RawLeafSelector {
     pub leaf_page: Option<String>,
     pub include_intersecting_rooms: Option<String>,
     pub tubes: Option<String>,
+    pub route_members: Option<String>,
 }
 
 /// `GET /api/v1/spatial/nearby/tree` 与 `rooms/{refno}/tree` 的 query 串：身份三格 + `nearby` 全部参数原文 + 叶子选择器。
@@ -535,11 +538,14 @@ pub async fn spatial_nearby_tree(
 /// GET /api/v1/spatial/rooms/{refno}/tree — 一间在册房间的房间层级树（spec §4.13.6；plant3d-web ADR 0068，给模型树
 /// ROOM 标签页浏览一间房）：以房间自身的包围盒为范围（`radius` 是外扩量、缺省 0）、`rooms=` 它自己、不算它自己的面板；
 /// 响应同 `nearby/tree`，`rooms[]` 恒一条。房间从没生成过面板模型（投影与树里都没有盒）→ 404，不在册 → 400。
+/// `route_members=1` adds a page-local `{revision, complete, ordered, by_branch}` supplement.
+/// Keys and values are `a_b` reference numbers, not additional room members. Join pages only
+/// when both the room tree and the frozen source revision agree.
 pub async fn spatial_room_tree(
     State(state): State<AppState>,
     Path(refno): Path<String>,
     Query(request): Query<SpatialTreeReq>,
-) -> Result<Json<aios_database::spatial::tree_view::TreeResponse>, SpatialApiError> {
+) -> Result<Json<room_routes::RoomTreeReply>, SpatialApiError> {
     resolve_identity(&state, &request.identity)?;
     let room = RefU64::from_str(refno.trim())
         .ok()
@@ -550,23 +556,42 @@ pub async fn spatial_room_tree(
     let params = aios_database::spatial::tree_view::room_tree_params(room, &request.query)
         .map_err(ApiError::bad_request)?;
     let options = tree_options(&request.leaves)?;
+    let include_routes = aios_surface_clearance::parse_flag(
+        "route_members",
+        request.leaves.route_members.as_deref(),
+        false,
+    )
+    .map_err(ApiError::bad_request)?;
     let service = state
         .direct_tree
         .get()
         .await
         .map_err(ApiError::from_domain)?;
-    let overlay=crate::room_assignments::overlay(&state).await?;
-    let mut response = query::nearby_tree_with_assignments(
+    let overlay = crate::room_assignments::overlay(&state).await?;
+    let response = query::nearby_tree_with_assignments(
         &params,
         None,
-        service,
+        service.clone(),
         aios_database::model_domain::generation_root::configured_delivery_unit_types(),
         options,
         &overlay.targets,
     )
     .await?;
-    overlay.finish_tree(&mut response).await?;
-    Ok(Json(response))
+    let (mut tree, route_members) = if include_routes {
+        tokio::task::spawn_blocking(move || {
+            let routes = room_routes::supplement(&response, &service);
+            (response, Some(routes))
+        })
+        .await
+        .map_err(|err| ApiError::from_domain(anyhow::anyhow!(err)))?
+    } else {
+        (response, None)
+    };
+    overlay.finish_tree(&mut tree).await?;
+    Ok(Json(room_routes::RoomTreeReply {
+        tree,
+        route_members,
+    }))
 }
 
 /// `GET /api/v1/spatial/nearest-clearance` 的 query 串：身份三格 + 净距参数原文。
