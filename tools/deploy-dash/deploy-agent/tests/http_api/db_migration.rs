@@ -4,7 +4,7 @@ use deploy_agent::db_access::{self, Auth, DbTarget};
 use deploy_agent::proto::paths::{
     DB_MIGRATION_COMPARE as COMPARE, DB_MIGRATION_CONNECT as CONNECT,
     DB_MIGRATION_DISCONNECT as DISCONNECT, DB_MIGRATION_PREFLIGHT as CHECK,
-    DB_MIGRATION_START as START,
+    DB_MIGRATION_START as START, DB_MIGRATION_VERIFY as VERIFY,
 };
 use deploy_agent::surreal_cbor::{Cbor, RpcReply};
 use serde_json::json;
@@ -61,7 +61,7 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
             .iter()
             .any(|c| c == proto::CAP_DB_MIGRATION)
     );
-    for path in [CONNECT, COMPARE, CHECK, START, DISCONNECT] {
+    for path in [CONNECT, COMPARE, CHECK, START, VERIFY, DISCONNECT] {
         assert_eq!(
             call(addr, "POST", path, None, Some("{}"), None)
                 .await
@@ -70,6 +70,21 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
         );
         assert_eq!(get(addr, path).await.status, 405);
     }
+    assert!(
+        get(addr, "/v1/info")
+            .await
+            .json::<proto::AgentInfo>()
+            .caps
+            .iter()
+            .any(|c| c == proto::CAP_DB_MIGRATION_VERIFY)
+    );
+    assert_eq!(
+        post(addr, VERIFY, r#"{"job_id":123,"tables":[]}"#)
+            .await
+            .status,
+        400
+    );
+    assert_eq!(post(addr, VERIFY, r#"{"job_id":123}"#).await.status, 404);
     let session = post(addr, CONNECT, "{}")
         .await
         .json::<proto::DbMigrationConnected>()
@@ -152,6 +167,12 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
     );
     let cancelled = wait_job(addr, id, 5).await.job;
     assert_eq!(cancelled.state, JobState::Cancelled);
+    assert_eq!(
+        post(addr, VERIFY, &json!({"job_id":id}).to_string())
+            .await
+            .status,
+        409
+    );
     let copied = cancelled.migration.unwrap().tables[0].inserted;
     assert!((1..401).contains(&copied));
     let other_job = submit(addr, &other, &concurrent_plan, &other_choices).await;
@@ -175,6 +196,8 @@ async fn migration_protects_tables_rejects_stale_plans_and_supports_cancel_and_r
     let request = json!({"session":session}).to_string();
     assert_eq!(post(addr, DISCONNECT, &request).await.status, 200);
     assert_eq!(post(addr, COMPARE, &request).await.status, 409);
+    let sample = verify_job(addr, id).await;
+    assert!(!sample.passed && sample.matched == 1 && sample.apis.is_empty());
     let audit = std::fs::read_to_string(root.join("logs/gui/agent-audit.jsonl")).unwrap();
     assert!(audit.contains("db.migration.start") && audit.contains("review_tasks"));
     let events: Vec<serde_json::Value> = audit
@@ -758,4 +781,264 @@ async fn migration_real_production_review_schema_and_protected_ams() {
     h.shutdown().await;
     drop((src, dst));
     let _ = std::fs::remove_dir_all(root);
+}
+
+// 本机只读接口替身：确认请求确实发到了站点端口，不得转发代理凭据。
+async fn hole_server(
+    replies: Vec<(&'static str, u16, Vec<u8>)>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move {
+        for (path, status, body) in replies {
+            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with(&format!("GET {path} HTTP/1.1\r\n")));
+            assert!(!request.to_lowercase().contains("authorization"));
+            let mime = if path == "/get_hole_record" {
+                "application/zip"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            let head = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+    });
+    (port, task)
+}
+
+fn record_zip_with(data: &str) -> Vec<u8> {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "hole_record_data.json",
+        zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated),
+    )
+    .unwrap();
+    zip.write_all(
+        json!([{"_key":"record-A","type":"HOLE","data":data,"code":"original"}])
+            .to_string()
+            .as_bytes(),
+    )
+    .unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+fn record_zip() -> Vec<u8> {
+    record_zip_with("classified-body")
+}
+
+async fn verify_job(addr: SocketAddr, id: u64) -> proto::DbMigrationAcceptance {
+    let resp = post(addr, VERIFY, &json!({"job_id":id}).to_string()).await;
+    assert_eq!(resp.status, 200, "{}", resp.body);
+    let job = resp.json::<proto::JobDetail>().job;
+    assert_eq!(job.id, id);
+    let check = job.migration_acceptance.unwrap();
+    assert_ne!(check.checked_at, "");
+    assert!(!resp.body.contains("classified-body"));
+    check
+}
+
+async fn with_hole_port(root: &PathBuf, port: u16) -> AgentHandle {
+    let script = Script::default();
+    let h = start_agent(test_config(root), Box::new(ScriptedBackend(script.clone())))
+        .await
+        .unwrap();
+    let mut state = stack_state(true);
+    let rs = state
+        .services
+        .iter_mut()
+        .find(|s| s.svc == SvcName::RsServer)
+        .unwrap();
+    rs.port = port;
+    rs.state = SvcState::Ok;
+    rs.ours = true;
+    script.push(BackendEvent::Snapshot(Box::new(state)));
+    wait_ready(h.local_addr()).await;
+    h
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "需要 SURREAL_BIN，两个临时库和动态端口的本机孔洞接口"]
+async fn migration_real_verification_recounts_and_checks_both_hole_apis_after_disconnect() {
+    let root = temp_root("migration-verify");
+    let src = MemoryDb::start(&root, "project").await;
+    let dst = MemoryDb::start(&root, "project").await;
+    let password = Token::generate().unwrap();
+    src.sql(&format!(
+        "DEFINE USER reader ON DB PASSWORD '{}' ROLES VIEWER;
+        DEFINE TABLE empty_table; CREATE hole_data:one SET _key='hole-A', Code='X';
+        CREATE HOLE_RECORD:⟨record-A⟩ SET type='HOLE', data='classified-body';
+        CREATE history_rows:1 SET seq=1; CREATE pe:1 SET noun='PIPE';",
+        password.expose()
+    ))
+    .await;
+    dst.sql("CREATE hole_data:two SET _key='old', Code='Y'; CREATE only_target:1;")
+        .await;
+    let all = "/get_hole_data_all";
+    let archive = "/get_hole_record";
+    let good = br#"[{"_key":"hole-A","Code":"X"}]"#.to_vec();
+    let mut replies = vec![];
+    for (code, body, zip) in [
+        (200, good.clone(), record_zip()),
+        (200, good.clone(), record_zip()),
+        (
+            200,
+            br#"[{"_key":"stale","Code":"X"}]"#.to_vec(),
+            record_zip(),
+        ),
+        (200, good.clone(), b"PK-not-a-zip".to_vec()),
+        (200, good.clone(), record_zip_with("stale-content")),
+        (
+            200,
+            br#"[{"_key":"hole-A","Code":"stale"}]"#.to_vec(),
+            record_zip(),
+        ),
+        (
+            200,
+            br#"{"error":"classified-body"}"#.to_vec(),
+            record_zip(),
+        ),
+        (503, b"classified-body".to_vec(), record_zip()),
+        (200, b"[]".to_vec(), record_zip()),
+        (200, good.clone(), record_zip()),
+    ] {
+        replies.extend([(archive, 200, zip), (all, code, body)]);
+    }
+    let (port, server) = hole_server(replies).await;
+    let h = with_hole_port(&root, port).await;
+    let addr = h.local_addr();
+    let args = json!({"host":std::net::Ipv4Addr::LOCALHOST.to_string(),"port":src.port,"ns":"sandbox","db":"project","user":"reader","password":password.expose()});
+    let session = post(addr, CONNECT, &args.to_string())
+        .await
+        .json::<proto::DbMigrationConnected>()
+        .session;
+    let plan = compare(addr, &session).await;
+    let r = submit(
+        addr,
+        &session,
+        &plan,
+        &["hole_data", "HOLE_RECORD", "empty_table", "history_rows"],
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.body);
+    let id = r.json::<proto::JobAccepted>().job_id;
+    let done = wait_job(addr, id, 25).await.job;
+    assert_eq!(done.exit_code, Some(0), "{done:?}");
+    assert!(done.migration_acceptance.is_none());
+    assert!(done.message.contains("已写入") && !done.message.contains("已完成"));
+    assert_eq!(
+        post(addr, DISCONNECT, &json!({"session":session}).to_string())
+            .await
+            .status,
+        200
+    );
+    drop(src);
+    let viewer = dst.sql("INFO FOR DB;").await;
+    let first = verify_job(addr, id).await;
+    assert!(first.passed, "{first:?}");
+    assert_eq!((first.matched, first.expected), (4, 4));
+    assert_eq!(first.apis.len(), 2);
+    assert!(
+        first
+            .apis
+            .iter()
+            .all(|a| a.passed && a.rows == Some(1) && a.status == Some(200))
+    );
+    assert_eq!(dst.sql("INFO FOR DB;").await, viewer);
+    h.shutdown().await;
+    let h = with_hole_port(&root, port).await;
+    let addr = h.local_addr();
+    assert_eq!(
+        wait_job(addr, id, 2).await.job.migration_acceptance,
+        Some(first)
+    );
+    let list = get(addr, "/v1/jobs").await.json::<proto::JobList>();
+    let summary = list.jobs[0].migration_acceptance.as_ref().unwrap();
+    assert!(summary.passed && summary.tables.is_empty() && summary.apis.is_empty());
+    dst.sql("REMOVE TABLE empty_table; CREATE history_rows:2 SET seq=2;")
+        .await;
+    let mismatch = verify_job(addr, id).await;
+    assert!(!mismatch.passed);
+    assert_eq!(mismatch.matched, 2);
+    assert!(
+        mismatch
+            .tables
+            .iter()
+            .any(|t| t.name == "empty_table" && !t.passed && t.actual.is_none())
+    );
+    assert!(
+        mismatch
+            .tables
+            .iter()
+            .any(|t| t.name == "history_rows" && !t.passed && t.actual == Some(2))
+    );
+    assert!(mismatch.apis.iter().all(|a| a.passed));
+    assert_eq!(
+        wait_job(addr, id, 2).await.job.migration_acceptance,
+        Some(mismatch)
+    );
+    dst.sql("DEFINE TABLE empty_table; DELETE history_rows:2;")
+        .await;
+    for (idx, status, rows) in [
+        (0, 200, Some(1)),
+        (1, 200, None),
+        (1, 200, Some(1)),
+        (0, 200, Some(1)),
+        (0, 200, None),
+        (0, 503, None),
+        (0, 200, Some(0)),
+    ] {
+        let check = verify_job(addr, id).await;
+        assert!(
+            !check.passed && check.matched == 4 && !check.apis[idx].passed,
+            "{check:?}"
+        );
+        assert_eq!(
+            (check.apis[idx].status, check.apis[idx].rows),
+            (Some(status), rows)
+        );
+    }
+    assert!(verify_job(addr, id).await.passed);
+    server.await.unwrap();
+    let offline = verify_job(addr, id).await;
+    assert!(!offline.passed && offline.apis.iter().all(|a| a.status.is_none()));
+    let opt = root.join("work/backend/DbOption.toml");
+    let config = std::fs::read_to_string(&opt).unwrap();
+    std::fs::write(&opt, config.replace("'project'", "'other'")).unwrap();
+    let changed = verify_job(addr, id).await;
+    assert!(!changed.passed && changed.message.contains("目标库已改变") && changed.apis.is_empty());
+    let audit = std::fs::read_to_string(root.join("logs/gui/agent-audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("db.migration.verify")
+            && audit.contains("passed")
+            && audit.contains("failed")
+    );
+    for secret in [
+        "classified-body",
+        "hole-A",
+        "record-A",
+        password.expose(),
+        &session,
+    ] {
+        assert!(!audit.contains(secret));
+    }
+    h.shutdown().await;
+    drop(dst);
+    std::fs::remove_dir_all(root).unwrap();
 }

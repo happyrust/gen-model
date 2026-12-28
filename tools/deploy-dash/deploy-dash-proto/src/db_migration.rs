@@ -4,6 +4,46 @@ use serde::{Deserialize, Serialize};
 
 pub const CAP_DB_MIGRATION: &str = "db.migration.v2";
 
+pub const CAP_DB_MIGRATION_VERIFY: &str = "db.migration.verify.v1";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbMigrationVerify {
+    pub job_id: u64,
+}
+
+/// 任务写入结束和迁移通过验收是两件事。只有实际检查成功才能置 passed。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationAcceptance {
+    pub checked_at: String,
+    pub passed: bool,
+    pub message: String,
+    pub expected: usize,
+    pub matched: usize,
+    /// 列表只带摘要，明细见 GET /v1/jobs/<id>。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<DbMigrationCount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apis: Vec<DbMigrationApi>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationCount {
+    pub name: String,
+    pub actual: Option<u64>,
+    pub passed: bool,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbMigrationApi {
+    pub path: String,
+    pub status: Option<u16>,
+    pub rows: Option<u64>,
+    pub passed: bool,
+    pub message: String,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DbMigrationConnect {
@@ -109,6 +149,9 @@ pub struct DbMigrationChecked {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DbMigrationReport {
+    /// 迁移时目标地址、命名空间和数据库的摘要，不含凭据。旧报告缺少此字段。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub target_digest: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -150,6 +150,13 @@ async fn http(addr: &str, method: &str, path: &str, headers: &[(&str, String)], 
     }
 }
 
+/// 与库请求共用有大小和时间上限的 HTTP 传输；只读本站点，不跟随重定向或转发凭据。
+pub(crate) async fn local_get(port: u16, path: &'static str, timeout: Duration, max: usize) -> Result<(u16, Vec<u8>), DbError> {
+    let addr = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+    let reply = http(&addr.to_string(), "GET", path, &[], &[], timeout, max).await?;
+    Ok((reply.status, reply.body))
+}
+
 fn io_err(e: std::io::Error) -> DbError {
     DbError::Other(format!("和库通信出错：{e}"))
 }
@@ -333,6 +340,13 @@ fn write_viewer(path: &Path, f: &ViewerFile) -> Result<(), DbError> {
     std::fs::write(path, text).map_err(|e| DbError::Other(format!("写不进 {}：{e}", path.display())))
 }
 
+/// 验收只使用迁移比对时已准备好的只读账号，不能因认证失败而重建账号。
+pub(crate) fn saved_viewer(root: &Path, t: &DbTarget) -> Option<Auth> {
+    let f = read_viewer(&site_paths::db_viewer_json(root))?;
+    (f.user == VIEWER_USER && f.ns == t.ns && f.db == t.db && !f.password.is_empty())
+        .then_some(Auth::Viewer { pass: f.password })
+}
+
 /// 24 位字母数字的随机口令。
 fn random_password() -> Result<String, DbError> {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -345,14 +359,8 @@ fn random_password() -> Result<String, DbError> {
 pub async fn viewer(root: &Path, t: &DbTarget, fresh: bool) -> Result<Auth, DbError> {
     let _one_at_a_time = viewer_lock().lock().await;
     let path = site_paths::db_viewer_json(root);
-    if !fresh
-        && let Some(f) = read_viewer(&path)
-        && f.user == VIEWER_USER
-        && f.ns == t.ns
-        && f.db == t.db
-        && !f.password.is_empty()
-    {
-        return Ok(Auth::Viewer { pass: f.password });
+    if !fresh && let Some(auth) = saved_viewer(root, t) {
+        return Ok(auth);
     }
     let password = random_password()?;
     let sql = format!("DEFINE USER OVERWRITE {VIEWER_USER} ON DATABASE PASSWORD {} ROLES VIEWER;", surreal_cbor::string_literal(&password));

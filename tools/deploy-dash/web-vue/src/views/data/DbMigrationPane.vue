@@ -19,6 +19,11 @@ const inputs = [
   ['host', '源库主机', 'text'], ['port', '端口', 'number'], ['ns', '命名空间', 'text'],
   ['db', '数据库', 'text'], ['user', '库级只读账号', 'text'], ['password', '密码', 'password']
 ];
+const filters = { all: '全部表', selected: '已选', create: '自动建表', existing: '已有表', blocked: '结构阻塞', protected: '受保护', target_only: '仅目标存在' };
+const actions = [
+  ['恢复默认', () => m.selectDefaults()], ['清空选择', () => m.selectDefaults(true)],
+  ['跳过已有表', () => m.existing(false)], ['已有业务表全部清空重导', () => m.existing(true)]
+] as const;
 const sides = ['source', 'target'] as const;
 const kinds: Record<string, string> = { normal: '普通', relation: '关系', view: '视图' };
 const visible = computed(() => {
@@ -93,30 +98,26 @@ watch(tracked, (id, _, onCleanup) => {
           <b>{{ m.job.message || '正在迁移…' }}</b>
           <button v-if="m.active" class="btn-sm" :disabled="cancelling" @click="cancel">{{ cancelling ? '等待当前批次结束…' : '取消剩余批次' }}</button>
         </div>
-        <DbMigrationReport v-if="m.job.migration" :report="m.job.migration" />
+        <DbMigrationReport v-if="m.job.migration" :job="m.job" />
       </template>
       <div v-if="m.connection && !m.active" class="db-toolbar">
-        <button class="btn-sm" :disabled="!!m.busy" @click="m.compare()">重新比对</button>
+        <button class="btn-sm" :disabled="!!m.busy || m.verifying !== null" @click="m.compare()">重新比对</button>
         <template v-if="m.plan">
           <input v-model="query" type="search" placeholder="搜索表名" aria-label="搜索迁移表">
           <select v-model="filter" class="db-select" aria-label="筛选迁移表">
-            <option value="all">全部表</option><option value="selected">已选</option><option value="create">自动建表</option><option value="existing">已有表</option>
-            <option value="blocked">结构阻塞</option><option value="protected">受保护</option><option value="target_only">仅目标存在</option>
+            <option v-for="(name, key) in filters" :key="key" :value="key">{{ name }}</option>
           </select>
-          <button class="btn-sm" :disabled="!!m.busy" @click="m.selectDefaults()">恢复默认</button>
-          <button class="btn-sm" :disabled="!!m.busy" @click="m.selectDefaults(true)">清空选择</button>
-          <button class="btn-sm" :disabled="!!m.busy" @click="m.existing(false)">跳过已有表</button>
-          <button class="btn-sm" :disabled="!!m.busy" @click="m.existing(true)">已有业务表全部清空重导</button>
+          <button v-for="[label, act] in actions" :key="label" class="btn-sm" :disabled="!!m.busy" @click="act()">{{ label }}</button>
           <span class="db-spacer"></span>
           <b>已选 {{ m.selected.length }} / {{ m.rows.length }} 张表</b>
           <span v-if="!m.connection.writable || !data.writeAllowed" class="db-note-warn">当前站点只允许比对</span>
           <button v-else-if="!data.writeMode" class="btn-sm" @click="data.enterWriteMode()">进入写模式…</button>
           <span v-else-if="!m.ready && m.selected.length" class="db-note-warn">请为已选的已有表选择操作，并核实未知行数</span>
-          <button v-if="m.connection.writable && data.writeAllowed && data.writeMode" class="danger-solid" :disabled="!!m.busy || !m.ready" @click="m.start()">开始迁移…</button>
+          <button v-if="m.canWrite" class="danger-solid" :disabled="!!m.busy || !m.ready" @click="m.start()">开始迁移…</button>
         </template>
       </div>
       <template v-if="m.plan">
-        <p class="card-note db-note">已有表（含空表）须明确选择清空重导或跳过，取消勾选即跳过。批量操作跨筛选结果，未勾选的错误表除外。所选表行数未知时请重新比对。请先备份目标库和附件，暂停两端写入及结构变更。</p>
+        <p class="card-note db-note">已有表（含空表）须选清空重导或跳过，取消勾选即跳过。批量操作不限筛选结果，未选错误表除外。行数未知请重新比对。先备份目标库和附件，暂停两端写入和结构变更。</p>
         <div class="table-scroll db-table-scroll">
           <table class="data-table" aria-label="迁移比对">
             <thead><tr><th>迁移</th><th>表名</th><th>源库 · 行数</th><th>目标库 · 行数</th><th>处理方式</th><th>比对结果</th></tr></thead>

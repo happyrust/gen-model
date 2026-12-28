@@ -13,14 +13,23 @@ interface Table {
 }
 interface Connection { session: string; source: string; target: string; writable: boolean; idle_seconds: number }
 export interface MigrationRow extends Table { checked: boolean; action: string }
+export interface Acceptance {
+  checked_at: string; passed: boolean; message: string; expected: number; matched: number;
+  tables?: { name: string; actual: number | null; passed: boolean; message: string }[];
+  apis?: { path: string; status: number | null; rows: number | null; passed: boolean; message: string }[];
+}
 export interface MigrationReport {
+  target_digest?: string;
   files?: string[]; pending_file?: string; outstanding?: string[];
   tables: {
     action?: string; cleared?: number; batches?: number; name: string; replace: boolean; created: boolean; state: string; message: string; total: number | null;
     inserted: number; replaced: number; skipped: number;
   }[];
 }
-interface Job { id: number; state: string; message: string; migration?: MigrationReport }
+export interface MigrationJob {
+  id: number; state: string; exit_code?: number | null; message: string;
+  migration?: MigrationReport; migration_acceptance?: Acceptance;
+}
 
 const path = '/v1/db/migration/';
 const post = (action: string, body: object) => api(path + action, { method: 'POST', body: JSON.stringify(body) });
@@ -38,10 +47,12 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
   const plan = ref('');
   const busy = ref('');
   const error = ref('');
-  const job = shallowRef<Job | null>(null);
+  const job = shallowRef<MigrationJob | null>(null);
   const active = computed(() => job.value?.state === 'running' || job.value?.state === 'queued');
   const canWrite = computed(() => !!connection.value?.writable && data.writeAllowed && data.writeMode);
   const progressError = ref('');
+  const verifying = ref<number | null>(null);
+  const checkError = ref<{ id: number; message: string } | null>(null);
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let poll = 0;
 
@@ -65,6 +76,7 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
   function resetForTarget() {
     disconnect();
     job.value = null;
+    verifying.value = checkError.value = null;
     busy.value = progressError.value = '';
   }
   function renew() {
@@ -75,7 +87,7 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
     }, connection.value.idle_seconds * 1000);
   }
   async function run(label: string, action: () => Promise<void>) {
-    if (busy.value || active.value) return;
+    if (busy.value || active.value || verifying.value !== null) return;
     const epoch = fleet.epoch;
     error.value = '';
     busy.value = label;
@@ -189,6 +201,28 @@ export const useDbMigrationStore = defineStore('dbMigration', () => {
       if (current === poll && !isStale(e)) progressError.value = '未能更新迁移进度。' + errText(e);
     }
   }
-  return { connection, rows, selected, ready, existing, plan, busy, error, job, active, canWrite, progressError,
+  async function verify(id: number) {
+    if (verifying.value !== null || busy.value) return;
+    const epoch = fleet.epoch;
+    const jobs = useJobsStore();
+    verifying.value = id;
+    checkError.value = null;
+    if (job.value?.id === id) job.value = { ...job.value, migration_acceptance: undefined };
+    jobs.updateMigration(id);
+    try {
+      const result = await post('verify', { job_id: id });
+      if (epoch !== fleet.epoch) return;
+      if (result.kind !== 'db_migration' || result.id !== id || typeof result.migration_acceptance?.passed !== 'boolean') {
+        throw new Error('未收到本次任务的验收结果');
+      }
+      if (job.value?.id === id) job.value = result;
+      jobs.updateMigration(id, result.migration_acceptance);
+    } catch (e) {
+      if (epoch === fleet.epoch && !isStale(e)) checkError.value = { id, message: errText(e) };
+    } finally {
+      if (epoch === fleet.epoch) verifying.value = null;
+    }
+  }
+  return { connection, rows, selected, ready, existing, plan, busy, error, job, active, canWrite, progressError, verify, verifying, checkError,
     connect, disconnect, compare, start, selectDefaults, progress, resetForTarget };
 });

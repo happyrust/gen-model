@@ -20,6 +20,8 @@ path = "src/bin/deploy-agent-dev.rs"
 deploy-dash-proto = { path = "../deploy-dash-proto" }
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
 httparse = "1.10.1"
+# 只在内存里读取 rs-server 的孔洞提资记录包，不启用加密、解压到磁盘或其他压缩格式。
+zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.10.9"

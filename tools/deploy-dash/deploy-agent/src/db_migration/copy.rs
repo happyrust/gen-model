@@ -665,7 +665,7 @@ impl Runner<'_> {
                 "部分完成（存在跳过或阻塞的业务表）",
             )
         } else if failed == 0 {
-            (Some(0), "已完成")
+            (Some(0), "已写入")
         } else if success != 0
             || changed != 0
             || !self.report.files.is_empty()

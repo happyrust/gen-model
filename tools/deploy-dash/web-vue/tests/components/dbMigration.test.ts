@@ -213,4 +213,78 @@ describe('数据迁移', () => {
     expect(bodies('start')).toHaveLength(0);
     expect(bodies('disconnect')).toHaveLength(1);
   });
+
+  it('验收只发当前站点任务号，显示表数和孔洞请求结果，重查失败撤销通过状态', async () => {
+    const { m, pane, fleet, button } = await open(false);
+    fleet.agentInfo!.caps = ['db.migration.v2', 'db.migration.verify.v1'];
+    const written = { ...job, state: 'done', exit_code: 0, message: '数据已写入', migration: {
+      target_digest: 'digest', tables: [{ ...job.migration.tables[0], name: 'hole_data', action: 'create_import', created: true,
+        replace: false, message: '', state: 'succeeded', total: 3 }]
+    } };
+    m.job = written;
+    const check = { checked_at: '2026-12-28T11:00:00+08:00', expected: 1, matched: 1, passed: true, message: '验收通过',
+      tables: [{ name: 'hole_data', actual: 3, passed: true, message: '一致' }],
+      apis: [{ path: '/get_hole_data_all', status: 200, rows: 3, passed: true, message: '条数和标识一致' }] };
+    await settle();
+    expect(pane.text()).toContain('待验收');
+    const cell = mount(JobStateCell, { props: { job: written } });
+    wrappers.push(cell);
+    expect(cell.text()).toContain('待验收');
+    let resolve!: (value: unknown) => void;
+    answer = url => url.endsWith('/verify') ? new Promise(r => { resolve = r; }) : normal(url);
+    await button('验收检查').trigger('click');
+    await m.verify(42);
+    expect(button('检查中…').attributes('disabled')).toBeDefined();
+    expect(bodies('verify')).toEqual([{ job_id: 42 }]);
+    expect(sent.at(-1)?.url).toBe('/v1/sites/red/db/migration/verify');
+    resolve(json({ ...written, migration_acceptance: check }));
+    await settle();
+    expect(pane.text()).toContain('验收通过');
+    expect(pane.text()).toContain('1/1');
+    expect(pane.text()).toContain('GET /get_hole_data_all · HTTP 200 · 3 条');
+    expect(pane.get('[aria-label="逐表迁移结果"]').text()).toContain('目标实查');
+    await cell.setProps({ job: { ...written, migration_acceptance: check } });
+    expect(cell.text()).toContain('验收通过');
+    answer = () => json({ ...written, migration_acceptance: { ...check, passed: false, matched: 0, message: '行数变化',
+      tables: [{ name: 'hole_data', actual: null, passed: false, message: '目标缺表' }],
+      apis: [{ path: '/get_hole_record', status: 503, rows: null, passed: false, message: '请求失败' }] } });
+    await button('重新检查').trigger('click'); await settle();
+    expect(pane.text()).toContain('验收未通过');
+    expect(pane.text()).toContain('目标缺表');
+    expect(pane.text()).toContain('HTTP 503');
+    expect(pane.text()).not.toContain('验收通过');
+    answer = () => json({ message: '站点忙' }, 409);
+    await button('重新检查').trigger('click'); await settle();
+    expect(pane.text()).toContain('验收未完成：站点忙');
+    expect(m.job?.migration_acceptance).toBeUndefined();
+    expect(bodies('start')).toHaveLength(0);
+  });
+
+  it('不向已切换的站点回填验收结果，不允许验收运行中、旧版或取消任务', async () => {
+    const { m, fleet, button, pane } = await open(false);
+    fleet.agentInfo!.caps = ['db.migration.v2', 'db.migration.verify.v1'];
+    const written = { ...job, state: 'done', exit_code: 0, message: '写入', migration: {
+      target_digest: 'digest', tables: [{ ...job.migration.tables[0], action: 'clear_import', created: false,
+        replace: false, message: '', state: 'succeeded', total: 3 }]
+    } };
+    for (const state of ['running', 'cancelled', 'lost']) {
+      m.job = { ...written, state };
+      await nextTick();
+      expect(button('验收检查')).toBeUndefined();
+    }
+    m.job = { ...written, migration: { ...written.migration, target_digest: '' } };
+    await settle();
+    expect(button('验收检查')).toBeUndefined();
+    expect(pane.text()).toContain('历史任务');
+    m.job = written;
+    let resolve!: (value: unknown) => void;
+    answer = url => url.endsWith('/verify') ? new Promise(r => { resolve = r; }) : normal(url);
+    const pending = m.verify(42);
+    fleet.switchTarget('', undefined, 'blue');
+    resolve(json({ ...written, migration_acceptance: { passed: true } }));
+    await pending; await settle();
+    expect(m.job).toBeNull();
+    expect(m.verifying).toBeNull();
+    expect(pane.text()).not.toContain('验收通过');
+  });
 });

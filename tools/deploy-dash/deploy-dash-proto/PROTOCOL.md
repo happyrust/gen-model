@@ -172,6 +172,7 @@
 | `POST /v1/db/migration/compare` | 比对源库和当前站点库（6.15.1） | `DbMigrationPlan` | `db-migration-plan.json` |
 | `POST /v1/db/migration/preflight` | 检查操作、关联关系与校审附件（6.15.1） | `DbMigrationChecked` | — |
 | `POST /v1/db/migration/start` | 复核计划，确认后提交迁移（6.15.1） | `JobAccepted` | `db-migration-accepted.json` |
+| `POST /v1/db/migration/verify` | 迁移后复查目标数量和孔洞接口（6.15.1） | `JobDetail` | — |
 | `POST /v1/db/migration/disconnect` | 释放会话和计划（6.15.1） | `OkResponse` | `refresh.json` |
 
 错误体样例：`error-busy.json`、`error-unauthorized.json`。路径常量：`deploy_dash_proto::paths::*`。
@@ -860,14 +861,18 @@ ADR-109。网页的「数据管理」页照 Surrealist 浏览站点库里的表�
 
 #### 6.15.1 跨库迁移
 
-类型定义见 `src/db_migration.rs`。五个 POST 都需要令牌，可通过 6.12 的站点前缀选择目标。目标来自该站点配置。源库必须与目标不同。浏览器请求中不能指定目标、SQL 或建表定义。
+类型定义见 `src/db_migration.rs`。六个 POST 都需要令牌，可通过 6.12 的站点前缀选择目标。目标来自该站点配置。源库必须与目标不同。浏览器请求中不能指定目标、SQL 或建表定义。
 
 1. `connect` 接收 `DbMigrationConnect { host, port, ns, db, user, password }`。代理固定源主机解析出的地址，通过 HTTP CBOR RPC 校验现有库级账号仅有 VIEWER 角色。源库只读。目标库沿用数据管理的只读账号机制。模拟站点用内置样例，传空对象。成功返回 `session`、来源和目标标签、站点可写标志 `writable`、`idle_seconds`。会话按目标站点、请求令牌和客户端 IP 隔离，每站点最多 12 个，闲置 900 秒回收。凭据和计划只在内存保存。
 2. `compare` 接收 `{session}`，使旧计划失效，返回新 `plan` 及 `tables`。每一项的 `source`、`target` 为表类型、模式和行数，缺表为 `null`，计数失败为 `count: null`。`fields` 和 `indexes` 列差异名称。`eligible` 表示可选，`selected` 表示默认选择，`reason` 给出原因。禁止迁移 E3D 可重建数据、站点控制及已退役的生成状态。属性表按 noun 字典和两库 PE 的 noun 识别。业务表、独立诊断及交付台账默认选择，`parse_error`、`geom_error` 需手选。
 3. v2 的 compare 还返回 category（create / existing / blocked / protected / target_only）。POST /v1/db/migration/preflight 接收 {session, plan, tables:[{name,action}]}，要求列全候选表，不可重复。缺表 create_import，已有表 clear_import，均可 skip。检查两库、记录、关系删除影响、附件清单，返回 {preflight,files,reuse,bytes,blocked}，blocked 非空时不可启动。POST /v1/db/migration/start 在相同参数上增加 preflight、confirm:true、backup_and_paused:true；一次性凭证绑定会话、计划、策略和附件清单。服务端重新校验权限、结构、行数、清空范围和附件；旧版 replace 不再接受。成功返回 HTTP 202 JobAccepted，站点互斥。
 4. `disconnect` 接收 `{session}`。已受理任务独立运行。取消请用 `POST /v1/jobs/<id>/cancel`。
 
-**执行和结果** 先核验并复制校审附件，按安全结构创建缺失表（普通/关系、严格/宽松模式、受支持的字段与索引），不执行源库原始 DDL；事件、视图、无法核实的结构或不兼容的表阻塞。原表仅在明确授权时清空，先边后顶点。按 ID 分页与 CBOR 分批事务导入，先普通记录后真实关系，回读核对。失败或取消停止，不自动恢复。GET /v1/jobs/<id> 的 migration.tables 兼容历史报告，新增 action、cleared（确认清空行数）、batches（已确认提交批次），migration.files / pending_file / outstanding 分别列新增附件、待核查文件及未迁业务表。0 完成，7 部分完成，1 失败；取消或 lost 需核查最后操作。详见 INSTALL-remote.zh.md §3.1。
+5. 支持 db.migration.verify.v1 时，verify 只收 {"job_id":编号}。代理读取本站点已结束的迁移任务，不使用浏览器提供的表清单、预期数量或地址。按 migration.target_digest 核对目标库，复用既有 VIEWER 读取表目录和行数，不建账号，不连源库。重查先清除上次结论。响应 HTTP 200 为扁平 JobDetail，必须检查 migration_acceptance.passed，不能用 HTTP 状态或写入退出码代替验收。未检查时无此字段。任务列表保留验收摘要；详情还含 tables（name、actual、passed、message）、apis（path、status、rows、passed、message）。checked_at 是检查时刻；matched/expected 是行数相符表数/本次导入表数。未执行或无法读取的检查不能通过。任务不存在或非迁移任务返回 404，旧报告缺目标标识、写入失败、取消、并发或未结束返回 409，结果未落盘返回 500。
+
+   固定请求目标站点的 GET /get_hole_data_all，检测 JSON 数组与目标 hole_data 的 _key、Code；迁移了 HOLE_RECORD 时还请求 GET /get_hole_record，对照 ZIP 内 hole_record_data.json 中的 _key 和 data 摘要。单次请求限 45 秒、64 MiB，解压最多 256 MiB，总检查限 180 秒。只允许整个任务无未迁业务表、至少包含一张孔洞表、所有行数和接口都通过时给出通过结论。审计 db.migration.verify 不记录响应正文或凭据。
+
+**执行和结果** 先核验并复制校审附件，按安全结构创建缺失表（普通/关系、严格/宽松模式、受支持的字段与索引），不执行源库原始 DDL；事件、视图、无法核实的结构或不兼容的表阻塞。原表仅在明确授权时清空，先边后顶点。按 ID 分页与 CBOR 分批事务导入，先普通记录后真实关系，回读核对。失败或取消停止，不自动恢复。GET /v1/jobs/<id> 的 migration.tables 兼容历史报告，新增 action、cleared（确认清空行数）、batches（已确认提交批次），migration.files / pending_file / outstanding 分别列新增附件、待核查文件及未迁业务表。0 仅表示写入结束，7 部分完成，1 失败；取消或 lost 需核查最后操作。详见 INSTALL-remote.zh.md §3.1。
 
 审计 `db.migration.*` 记录动作和受理结果，成功提交时含表名、迁移策略及任务号，任务结束时 `db.migration.finish` 沿用提交者身份，记录结果和退出码。审计不记录连接信息、会话、计划、记录内容或数据库原始错误。
 

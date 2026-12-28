@@ -182,6 +182,10 @@ impl JobTable {
             .take(limit)
             .map(|r| {
                 let mut info = r.info.clone();
+                if let Some(check) = info.migration_acceptance.as_mut() {
+                    check.tables.clear();
+                    check.apis.clear();
+                }
                 info.migration = None; // 逐表明细走 GET /v1/jobs/<id>
                 info.legacy_export = None;
                 if let Some(init) = info.init.as_mut() {
@@ -278,6 +282,7 @@ impl JobTable {
             result: None,
             init: None,
             migration: None,
+            migration_acceptance: None,
             legacy_export: None,
         };
         let rec = JobRec {
@@ -710,6 +715,19 @@ impl JobTable {
         let bytes = serde_json::to_vec_pretty(&rec.info)?;
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(tmp, self.result_path(id))
+    }
+
+    pub(crate) fn record_migration_check(&mut self, id: u64, check: Option<proto::DbMigrationAcceptance>) -> std::io::Result<JobInfo> {
+        let rec = self.jobs.get_mut(&id).ok_or(std::io::ErrorKind::NotFound)?;
+        if rec.info.kind != JobKindName::DbMigration || rec.info.state != JobState::Done {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let previous = std::mem::replace(&mut rec.info.migration_acceptance, check);
+        if let Err(e) = self.persist_checked(id) {
+            self.jobs.get_mut(&id).unwrap().info.migration_acceptance = previous;
+            return Err(e);
+        }
+        Ok(self.jobs[&id].info.clone())
     }
 
     pub(crate) fn record_mirror(&mut self, id: u64, mut receipt: proto::MirrorReceipt) -> std::io::Result<()> {

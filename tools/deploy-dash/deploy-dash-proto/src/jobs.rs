@@ -95,6 +95,8 @@ pub struct JobInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migration: Option<crate::DbMigrationReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_acceptance: Option<crate::DbMigrationAcceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_export: Option<crate::MirrorReceipt>,
 }
 

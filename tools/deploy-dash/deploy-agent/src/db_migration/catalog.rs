@@ -333,6 +333,7 @@ fn inspect(schema: &mut Schema, info: &Cbor) {
 enum Reader<'a> {
     External(&'a DbTarget),
     Site(&'a Site, &'a DbTarget),
+    Verify(&'a DbTarget, &'a Auth),
 }
 
 impl Reader<'_> {
@@ -342,6 +343,7 @@ impl Reader<'_> {
             Self::External(t) => {
                 db_access::rpc(t, &Auth::ExternalViewer, sql, vec![], timeout).await
             }
+            Self::Verify(t, auth) => db_access::rpc(t, auth, sql, vec![], timeout).await,
             Self::Site(site, t) => db_access::read_rpc(site.root(), t, sql, vec![], timeout).await,
         }
         .map_err(failure)
@@ -356,15 +358,7 @@ async fn read(
     reader: Reader<'_>,
     selected: Option<&HashSet<String>>,
 ) -> Result<Catalog, &'static str> {
-    let info = reader.one("INFO FOR DB STRUCTURE;").await?;
-    let Some(Cbor::Array(tables)) = field(&info, "tables") else {
-        return Err("无法读取数据库表清单");
-    };
-    let mut out = Catalog::default();
-    for t in tables {
-        let schema = parse_table(t)?;
-        out.tables.insert(schema.name.clone(), schema);
-    }
+    let mut out = inventory(&reader).await?;
     if out.tables.contains_key("pe") {
         // SELECT VALUE … GROUP BY 在 2.1.4 上会得到 NONE，必须取对象里的 noun。
         let nouns = reader
@@ -410,41 +404,72 @@ async fn read(
             }
         }
     }
-    {
-        let _ = tokio::time::timeout(Duration::from_secs(30), async {
-            for batch in names.chunks(24) {
-                let sql: String = batch
-                    .iter()
-                    .map(|n| {
-                        format!(
-                            "SELECT count() AS n FROM {} GROUP ALL TIMEOUT 1s;",
-                            ident(n)
-                        )
-                    })
-                    .collect();
-                let Ok(RpcReply::Statements(stmts)) = reader.query(&sql, 4).await else {
-                    continue;
-                };
-                if stmts.len() != batch.len() {
-                    continue;
-                }
-                for (name, st) in batch.iter().zip(stmts) {
-                    if st.ok
-                        && let Cbor::Array(ref items) = st.result
-                        && let [row] = items.as_slice()
-                        && let Some(Cbor::Int(v)) = field(row, "n")
-                        && let Ok(n) = u64::try_from(*v)
-                    {
-                        out.counts.insert(name.clone(), n);
-                    } else if st.ok && matches!(&st.result, Cbor::Array(items) if items.is_empty())
-                    {
-                        out.counts.insert(name.clone(), 0);
-                    }
+    count_tables(&reader, &names, &mut out).await;
+    Ok(out)
+}
+
+async fn inventory(reader: &Reader<'_>) -> Result<Catalog, &'static str> {
+    let info = reader.one("INFO FOR DB STRUCTURE;").await?;
+    let Some(Cbor::Array(tables)) = field(&info, "tables") else {
+        return Err("无法读取数据库表清单");
+    };
+    let mut out = Catalog::default();
+    for t in tables {
+        let schema = parse_table(t)?;
+        out.tables.insert(schema.name.clone(), schema);
+    }
+    Ok(out)
+}
+
+async fn count_tables(reader: &Reader<'_>, names: &[String], out: &mut Catalog) {
+    let _ = tokio::time::timeout(Duration::from_secs(30), async {
+        for batch in names.chunks(24) {
+            let sql: String = batch
+                .iter()
+                .map(|n| {
+                    format!(
+                        "SELECT count() AS n FROM {} GROUP ALL TIMEOUT 1s;",
+                        ident(n)
+                    )
+                })
+                .collect();
+            let Ok(RpcReply::Statements(stmts)) = reader.query(&sql, 4).await else {
+                continue;
+            };
+            if stmts.len() != batch.len() {
+                continue;
+            }
+            for (name, st) in batch.iter().zip(stmts) {
+                if st.ok
+                    && let Cbor::Array(ref items) = st.result
+                    && let [row] = items.as_slice()
+                    && let Some(Cbor::Int(v)) = field(row, "n")
+                    && let Ok(n) = u64::try_from(*v)
+                {
+                    out.counts.insert(name.clone(), n);
+                } else if st.ok && matches!(&st.result, Cbor::Array(items) if items.is_empty()) {
+                    out.counts.insert(name.clone(), 0);
                 }
             }
-        })
-        .await;
-    }
+        }
+    })
+    .await;
+}
+
+pub(super) async fn acceptance_counts(
+    dst: &DbTarget,
+    auth: &Auth,
+    selected: &HashSet<String>,
+) -> Result<Catalog, &'static str> {
+    let reader = Reader::Verify(dst, auth);
+    let mut out = inventory(&reader).await?;
+    let names: Vec<_> = out
+        .tables
+        .keys()
+        .filter(|n| selected.contains(*n) && validate_name(n))
+        .cloned()
+        .collect();
+    count_tables(&reader, &names, &mut out).await;
     Ok(out)
 }
 

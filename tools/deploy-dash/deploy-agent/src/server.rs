@@ -407,6 +407,15 @@ impl Site {
         Ok(jobs.get(id).expect("刚创建的数据库任务").clone())
     }
 
+    pub(crate) fn migration_job(&self, id: u64) -> Option<proto::JobInfo> {
+        lock(&self.jobs).get(id).filter(|j| j.kind == JobKindName::DbMigration).cloned()
+    }
+
+    pub(crate) fn record_migration_check(&self, id: u64, check: Option<proto::DbMigrationAcceptance>) -> Result<proto::JobInfo, Response> {
+        lock(&self.jobs).record_migration_check(id, check)
+            .map_err(|_| crate::db_admin::err(500, proto::error_code::INTERNAL, "验收结果未能保存，请核对任务目录后重试"))
+    }
+
     pub(crate) fn record_mirror(&self, receipt: proto::MirrorReceipt) -> Result<(), &'static str> {
         lock(&self.jobs).record_mirror(receipt.progress.job_id, receipt)
             .map_err(|_| "镜像回执无法落盘，请核对任务目录")
@@ -3237,6 +3246,7 @@ fn h_info(sh: &Shared, site: &Site) -> Response {
         // 启动后端前的数据库存储版本预检与写入接口（`/v1/db/storage-version*`）。
         proto::CAP_DB_STORAGE_VERSION,
         proto::CAP_DB_MIGRATION,
+        proto::CAP_DB_MIGRATION_VERIFY,
         proto::CAP_DB_LEGACY_EXPORT,
     ]
     .iter()

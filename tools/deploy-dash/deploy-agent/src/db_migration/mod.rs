@@ -1,4 +1,5 @@
 //! 源连接及比对结果只保存在目标站点内存中。浏览器不能指定目标、SQL 或建表定义。
+mod acceptance;
 mod attachments;
 pub(crate) mod catalog;
 mod copy;
@@ -572,6 +573,7 @@ async fn start(
         return Err(rejected("附件清单、内容或目录变化，请重新预检"));
     }
     let report = DbMigrationReport {
+        target_digest: acceptance::digest(&conn.destination),
         outstanding,
         tables: work
             .iter()
@@ -614,6 +616,9 @@ pub(crate) async fn handle(
     req: &Request,
     action: &str,
 ) -> Response {
+    if action == "verify" {
+        return acceptance::handle(sh, site, req).await;
+    }
     let action_name = format!("db.migration.{action}");
     if action == "preflight" && (!sh.cfg.db_write || site.read_only) {
         return err(403, code::DB_WRITE_DISABLED, "当前站点仅允许比对");

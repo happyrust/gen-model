@@ -174,6 +174,7 @@ pub mod paths {
     pub const DB_MIGRATION_COMPARE: &str = "/v1/db/migration/compare";
     pub const DB_MIGRATION_PREFLIGHT: &str = "/v1/db/migration/preflight";
     pub const DB_MIGRATION_START: &str = "/v1/db/migration/start";
+    pub const DB_MIGRATION_VERIFY: &str = "/v1/db/migration/verify";
     pub const DB_MIGRATION_DISCONNECT: &str = "/v1/db/migration/disconnect";
     pub const DB_LEGACY_EXPORT_PREVIEW: &str = "/v1/db/legacy-export/preview";
     pub const DB_LEGACY_EXPORT_START: &str = "/v1/db/legacy-export/start";
