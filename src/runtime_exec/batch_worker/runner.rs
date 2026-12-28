@@ -128,27 +128,20 @@ impl DataBatchTaskResult {
         db_type.eq_ignore_ascii_case("DESI") && self.delivery_confirmed()
     }
 
-    fn delivery_confirmed(&self) -> bool {
+    pub(super) fn delivery_confirmed(&self) -> bool {
         self.source_handoff.is_none()
             && self.remainder_task_id.is_none()
             && !self.keep_marker
             && matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
-            && self.model_phase != ModelPhase::Skipped
             && self.model_progress.complete()
             && (self.model_execution.stamped || self.model_progress.explicit_delivery_without_stamp())
-            && self.matches_plan()
-            && self.units.iter().all(|unit| unit.status == UnitGenStatus::Generated)
+            && self.covers_model_plan()
     }
 
     pub(super) fn covers_model_plan(&self) -> bool {
         self.matches_plan()
             && self.model_phase != ModelPhase::Skipped
             && self.units.iter().all(|u| u.status == UnitGenStatus::Generated)
-    }
-
-    pub(super) fn confirmed_delivery(&self) -> bool {
-        self.covers_model_plan()
-            && (self.model_execution.stamped || self.model_progress.explicit_delivery_without_stamp())
     }
 
     pub(super) fn record_verification(
@@ -166,10 +159,13 @@ impl DataBatchTaskResult {
             receipt.delivery = if !committed || receipt.end_sesno.is_none() {
                 receipt.reason = Some("未获得本批提交确认，不能认定为已交付".into());
                 Delivery::Unconfirmed
-            } else if self.model_phase == ModelPhase::Skipped {
+            } else if self.model_phase == ModelPhase::Skipped
+                || self.model_progress.model_execution
+                    == Some(aios_increment::model_completion::ModelExecution::Deferred)
+            {
                 receipt.reason = Some("模型未执行，等待实际补算交付".into());
                 Delivery::Deferred
-            } else if !self.confirmed_delivery() && !truncated {
+            } else if !self.delivery_confirmed() && !truncated {
                 Delivery::Partial
             } else if receipt.job_key.is_none() && self.units.is_empty() {
                 receipt.reason = Some("本批未生成模型或清理删除对象，无需 RVM 校核".into());
