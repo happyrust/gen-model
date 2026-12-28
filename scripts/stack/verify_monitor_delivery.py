@@ -1,4 +1,4 @@
-"""Check the Windows HH monitor delivery before handing it to users."""
+"""Verify a Windows monitor ZIP against the selected project and rs-server revision."""
 
 import argparse
 import hashlib
@@ -69,19 +69,49 @@ def read_manifest(archive):
     return manifest, raw
 
 
-def verify_server(archive, server, expected):
-    require(server["branch"] == "hh-develop" and server["commit"] == expected
-            and server.get("project_variant", "").lower() == "hh"
+BRANCH = {"hd": "develop", "hh": "hh-develop"}
+
+
+def matches_variant(entry, variant):
+    # The stack packer writes variant, the original CI packer writes project_variant.
+    tags = [entry[k] for k in ("variant", "project_variant") if k in entry]
+    return bool(tags) and all(isinstance(v, str) and v.lower() == variant for v in tags)
+
+
+def verify_server(archive, server, expected, variant):
+    require(server["branch"] == BRANCH[variant] and server["commit"] == expected
+            and matches_variant(server, variant)
             and server.get("dirty") is False, "rs-server 分支、变体、提交或工作区状态不符")
     require(server["path"] == "bin/rs-server.exe", "rs-server 路径不符")
     binary = archive.read(server["path"])
     marker = b"rs-server-commit=" + expected.encode("ascii") + b"\0"
-    require(marker in binary and hashlib.sha256(binary).hexdigest() == server["sha256"],
+    commits = re.findall(rb"rs-server-commit=[0-9a-f]{40}(?:-dirty)?\0", binary)
+    require(commits == [marker] and hashlib.sha256(binary).hexdigest() == server["sha256"],
             "rs-server 程序提交标记或指纹不符")
+    if variant == "hd":
+        require(b"/get_gy_bran_data_excel" not in binary, "HD 包混入了 HH 数据服务")
 
 
-def check_complete(archive, manifest, components):
+def verify_hd_backend(archive, backend):
+    require(matches_variant(backend, "hd") and backend["path"] == REQUIRED["backend"],
+            "HD 后端变体或路径不符")
+    binary = archive.read(backend["path"])
+    variants = re.findall(rb"aios-project-variant=(hd|hh)\0", binary)
+    builds = re.findall(rb"aios-package-build=(\d+\.\d+\.\d+)/([0-9a-f]{12,40})/(true|false)\0", binary)
+    require(variants == [b"hd"] and len(builds) == 1, "HD 后端内嵌标记缺失或不唯一")
+    version, revision, dirty = builds[0]
+    require(backend["version"] == version.decode("ascii")
+            and re.fullmatch(r"[0-9a-f]{12,40}", backend["commit"])
+            and backend["commit"].startswith(revision.decode("ascii")) and dirty == b"false",
+            "HD 后端内嵌版本、提交或工作区状态不符")
+
+
+def check_complete(archive, manifest, components, variant):
     """Strict CI contract, separate from the checks supported by earlier deliveries."""
+    # Python -I omits the script directory. Only load the repository's CI helpers.
+    stack_dir = str(Path(__file__).resolve().parent)
+    if stack_dir not in sys.path:
+        sys.path.insert(0, stack_dir)
     from ci.prepare_monitor import VC_DLLS
 
     files = {entry["path"]: entry for entry in manifest["files"]}
@@ -93,7 +123,7 @@ def check_complete(archive, manifest, components):
                 and component.get("bytes") == files[path]["bytes"], f"组件不完整 {key}")
     for key in ("backend", "stack", "deploy-dash", "deploy-agent", "plant3d-web", "plant-ui", "e3d-schema"):
         require(re.fullmatch(r"[0-9a-f]{40}", components[key]["commit"]), f"提交号不完整 {key}")
-    require(components["backend"].get("project_variant") == "hh"
+    require(matches_variant(components["backend"], variant)
             and all(components[k]["commit"] == components["backend"]["commit"]
                     for k in ("stack", "deploy-dash", "deploy-agent")), "模型后端、入口和工具版本不匹配")
     must = ["stack.cmd", "stack-dashboard.ps1", "stack.example.toml", "停止.cmd", "状态.cmd",
@@ -135,8 +165,10 @@ def check_complete(archive, manifest, components):
             "前端提交不一致")
 
 
-def verify_delivery(path, expected, *, complete=False):
-    require(re.fullmatch(r"[a-f0-9]{40}", expected), "请提供独立核对过的 hh-develop 完整提交号")
+def verify_delivery(path, expected, *, complete=False, variant="hh"):
+    """Keep the original HH CI contract for existing Python callers. The CLI selects HD by default."""
+    require(variant in BRANCH, "未知项目类型")
+    require(re.fullmatch(r"[a-f0-9]{40}", expected), f"请提供独立核对过的 {BRANCH[variant]} 完整提交号")
     checksum, name = path.with_suffix(".zip.sha256").read_text(encoding="utf-8-sig").strip().split(maxsplit=1)
     require(name.lstrip("*") == path.name, "校验文件指向其他包")
     check_hash(path, checksum)
@@ -145,13 +177,17 @@ def verify_delivery(path, expected, *, complete=False):
         require(raw == path.with_suffix(".release.json").read_bytes(), "内外清单不一致")
         components = {c["id"]: c for c in manifest["components"]}
         require(len(components) == len(manifest["components"]), "清单有重复组件")
-        verify_server(archive, components["rs-server"], expected)
+        if variant == "hd" or "project_variant" in manifest or "variant" in manifest:
+            require(matches_variant(manifest, variant), "清单项目类型与目标不符")
+        verify_server(archive, components["rs-server"], expected, variant)
+        if variant == "hd":
+            verify_hd_backend(archive, components["backend"])
         for script in ("run_ams_c_entrymacro.bat", "launch_detached.ps1"):
             name = "bin/scripts/e3d/" + script
             require(name in archive.namelist() and archive.getinfo(name).file_size > 0,
                     f"完整包缺少增量 RVM 启动脚本 {name}")
         if complete:
-            check_complete(archive, manifest, components)
+            check_complete(archive, manifest, components, variant)
         for key in ("deploy-dash", "deploy-agent", "plant-ui", "backend"):
             entry = components[key]
             with archive.open(entry["path"]) as data:
@@ -179,15 +215,17 @@ def verify_delivery(path, expected, *, complete=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("package", type=Path, help="Windows 监控完整包 ZIP")
-    parser.add_argument("--rs-commit", required=True, help="远端 hh-develop 完整提交号")
+    parser.add_argument("--variant", type=str.lower, choices=tuple(BRANCH), default="hd",
+                        help="目标变体，默认 HD；HH 发布须显式指定 hh")
+    parser.add_argument("--rs-commit", required=True, help="目标 rs-server 分支的完整提交号")
     parser.add_argument("--complete", action="store_true", help="要求 CI 的完整 Windows 运行时、资源和版本清单")
     args = parser.parse_args()
     try:
-        count = verify_delivery(args.package, args.rs_commit, complete=args.complete)
+        count = verify_delivery(args.package, args.rs_commit, complete=args.complete, variant=args.variant)
     except (ValueError, OSError, BadZipFile, KeyError, TypeError, AttributeError, RuntimeError) as exc:
         print(f"监控包校验失败　{exc}", file=sys.stderr)
         return 1
-    print(f"监控包静态校验通过　{count} 个文件　hh-develop {args.rs_commit}")
+    print(f"监控包静态校验通过　{count} 个文件　{BRANCH[args.variant]} {args.rs_commit}")
     return 0
 
 

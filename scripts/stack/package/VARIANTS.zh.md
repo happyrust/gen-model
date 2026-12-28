@@ -39,6 +39,18 @@ if ($LASTEXITCODE) { throw '元数据网页构建失败' }
 cargo build --release --locked -p aios-server --bin aios-database --no-default-features --features "project_$kind,http_api,collab_relay"
 ```
 
+### HD 增量校核包
+
+本地默认用 HD，对应 rs-server 的 `develop`。在 `variants.hd` 中把 `backend_repo` 指向编译模型后端的干净 gen-model 工作树，摆包时就能把程序中的短提交号唯一解析为完整提交号。模型后端、入口、监控面板和代理须来自同一个提交。要运行增量校核，构建时显式启用 `rvm_verify`：
+
+```powershell
+cargo build --release --locked -p aios-server --bin aios-database --features project_hd,http_api,collab_relay,rvm_verify
+$rsCommit = git -C $RsRepo rev-parse --verify origin/develop
+python -I -B scripts/stack/verify_monitor_delivery.py $Package --rs-commit $rsCommit --variant HD --complete
+```
+
+完整校验还检查服务、配置模板、双端网页引擎与资源。它不能替代从 ZIP 启动的模型核验或原厂 RVM 导出。显式发布 HH 才选 `--variant HH`，对应 `origin/hh-develop`；不切换远端默认分支。
+
 ## 核对来源
 
 打包脚本支持离线运行。它使用 rs_server_repo 中上次 fetch 得到的 origin 分支引用。在打包前更新该引用可核对远端最新提交。脚本读取 rs-server 程序内的完整提交和版本，检查核化专用 Excel 路由与项目类型是否相符，并检查模型服务的项目标记。未标记的旧程序需按上面的命令重新构建。两种程序的 SHA-256 都必须与摆包后的文件一致。编译标记用于识别误配，不能替代签名或构建证明。

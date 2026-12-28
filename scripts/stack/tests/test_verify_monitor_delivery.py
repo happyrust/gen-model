@@ -1,4 +1,4 @@
-"""Exercise the HH release check with small, self-contained ZIPs."""
+"""Exercise both Windows variants with small, self-contained ZIPs."""
 
 import hashlib
 import json
@@ -37,7 +37,7 @@ class MonitorDeliveryTests(unittest.TestCase):
             self.files[entry] = b"stack-dashboard.ps1"
         self.server = dict(branch="hh-develop", commit=COMMIT, project_variant="hh")
 
-    def write(self, tamper=None):
+    def write(self, tamper=None, *, variant=None, backend=None):
         files = {name: dict(path=name, bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
                  for name, body in self.files.items()}
         paths = {"rs-server": "bin/rs-server.exe", "backend": "bin/aios-database.exe",
@@ -45,9 +45,13 @@ class MonitorDeliveryTests(unittest.TestCase):
                  "plant-ui": "web/index.html"}
         parts = {k: dict(files[v], id=k, version="1", dirty=False) for k, v in paths.items()}
         parts["rs-server"].update(self.server)
+        if backend:
+            parts["backend"].update(backend)
         agent = parts["deploy-agent"]
         manifest = dict(files=list(files.values()), totals={"files": len(files) + 1},
                         components=list(parts.values()), agent=agent)
+        if variant is not None:
+            manifest["project_variant"] = variant
         raw = json.dumps(manifest).encode()
         with ZipFile(self.zip, "w") as z:
             for name, body in self.files.items():
@@ -60,6 +64,46 @@ class MonitorDeliveryTests(unittest.TestCase):
     def test_intact(self):
         self.write()
         self.assertEqual(verify_delivery(self.zip, COMMIT), len(self.files) + 1)
+
+    def hd(self):
+        self.server = dict(branch="develop", commit=COMMIT, variant="hd")
+        self.files["bin/aios-database.exe"] = (
+            b"aios-project-variant=hd\0aios-package-build=1.0.0/0123456789ab/false\0"
+        )
+        return dict(variant="hd", version="1.0.0", commit="0123456789ab")
+
+    def test_hd_checks_both_binaries_and_the_requested_variant(self):
+        self.write(variant="hd", backend=self.hd())
+        self.assertEqual(verify_delivery(self.zip, COMMIT, variant="hd"), len(self.files) + 1)
+        for wrong in ("hh", "unknown"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                verify_delivery(self.zip, COMMIT, variant=wrong)
+
+    def test_hd_rejects_wrong_or_conflicting_identity(self):
+        backend = self.hd()
+        for changed in (dict(variant="hh"), dict(project_variant="hh"), dict(dirty=True),
+                        dict(commit="123456789abc"), dict(version="1.0.1")):
+            self.write(variant="hd", backend=backend | changed)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_delivery(self.zip, COMMIT, variant="hd")
+        for changed in (dict(branch="hh-develop"), dict(variant="hh"), dict(project_variant="hh")):
+            self.hd()
+            self.server.update(changed)
+            self.write(variant="hd", backend=backend)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify_delivery(self.zip, COMMIT, variant="hd")
+
+    def test_hd_rejects_relabelled_executables_even_after_rehash(self):
+        backend = self.hd()
+        for path, suffix in (("bin/aios-database.exe", b"aios-project-variant=hh\0"),
+                             ("bin/rs-server.exe", b"/get_gy_bran_data_excel"),
+                             ("bin/rs-server.exe", b"rs-server-commit=" + b"b" * 40 + b"\0")):
+            saved = self.files[path]
+            self.files[path] = saved + suffix
+            self.write(variant="hd", backend=backend)
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                verify_delivery(self.zip, COMMIT, variant="hd")
+            self.files[path] = saved
 
     def test_incremental_launchers_are_mandatory_even_with_a_valid_manifest(self):
         for name in ("run_ams_c_entrymacro.bat", "launch_detached.ps1"):
