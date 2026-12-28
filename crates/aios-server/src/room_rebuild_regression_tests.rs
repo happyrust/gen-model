@@ -754,7 +754,7 @@ async fn room_rebuild_regression_clear_reports_what_it_removed() {
 fn room_rebuild_regression_an_empty_root_plan_on_a_library_with_model_rows_is_not_current() {
     let source = include_str!("../../../src/room/recompute.rs");
     let inner = source.split_once("async fn recompute_dbnum_room_edges_now_inner(").expect("整库重算执行体存在").1;
-    let empty_guard = inner.find("if roots.is_empty() && (has_projected || has_durable)").expect("空清单 + 有模型行必须单独拦一道，不许直接进重算");
+    let empty_guard = inner.find("confirmed_library_roots(&roots, has_projected, has_durable)").expect("空清单 + 有模型行必须单独拦一道，不许直接进重算");
     let recompute = inner.find("match recompute_dbnum_room_edges(").expect("重算调用存在");
     assert!(empty_guard < recompute, "拦截必须排在重算之前，否则空清单已经进覆盖面自证了: {inner}");
     let guard_body = &inner[empty_guard..recompute];

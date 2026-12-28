@@ -775,6 +775,8 @@ pub struct WindowRootSources {
     pub roots_t: Vec<GenerationRoot>,
     pub plan: UpdatePlan,
     pub closure: AffectedClosure,
+    /// T 端完整的 OWNER 索引，区分重挂、删除和归属未知。与窗口缓存共享。
+    pub(crate) target_owners: Arc<BTreeMap<(u32, u32), RefNo>>,
     /// target 端索引键总数（`scan_index(...).owners.len()`）。
     pub index_keys: usize,
     /// R2 observation only. The window planner does not filter work or advance
@@ -2409,6 +2411,7 @@ impl WindowRootSources {
         let removed_units = collect_removed_units(&plan, base);
         timings.removed = lap(&mut tick);
         let index_keys = index.owners.len();
+        let target_owners = index.owners.clone();
         // Issue #50：把窗口计划与已打开的两端 `DbSet` / `SourceIndex` 存入有界缓存，供 `UnitDeltaProducer::open` 直接复用。
         // 载荷自带分域键（dbnum + file + 窗），插入时由它派生，规划器不再另传一份键。两端集合的依赖会话表
         crate::model::service::insert_window_plan_sets(
@@ -2437,6 +2440,7 @@ impl WindowRootSources {
             plan,
             closure,
             removed_units,
+            target_owners,
             index_keys,
             xgeometry_observed,
             xgeometry_unreadable,
@@ -3044,6 +3048,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         &sources.roots_t,
         &mut plan,
     );
+    let mut transfers = reconcile_root_transfers(&mut plan, &sources.roots_t, &sources.target_owners);
     let carry_ms = lap(&mut tick);
     // 覆盖账（计划 D3）在刚体前移 / 变化清单 / 摘要日志之前结算：存活父根被删子件时升级父根为 regen、
     // 读挂未知属主时整窗退化、仅当属主链确认已灭才定点补发 DeleteCleanup。
@@ -3079,6 +3084,10 @@ pub(crate) async fn build_model_update_plan_from_window(
     };
     // 分桶在 `carry_unsettled_generation` 与 `reconcile_uncovered_removed_units` 之后：
     // 带着未完成生成或未知属主删件退化的窗口不得下发刚体前移便宜路。
+    // 覆盖补偿也可能补入清理项；同一份 T 端索引再裁决，不从旧祖先链猜删除。
+    if coverage_gap_notice.is_some() {
+        transfers.merge(reconcile_root_transfers(&mut plan, &sources.roots_t, &sources.target_owners));
+    }
     let rigid =
         sources.rigid_motion_with_degraded(&roots_s, &settled, &impact, plan.degraded.as_deref());
     let mut transform_units = transform_units_for(&plan, &rigid, base_sesno);
@@ -3091,6 +3100,9 @@ pub(crate) async fn build_model_update_plan_from_window(
             .collect();
         transform_units.retain(|unit| !promoted_strs.contains(&unit.root_refno));
     }
+    let transfer_roots: BTreeSet<_> =
+        transfers.moved.values().map(RefnoEnum::to_pdms_str).collect();
+    transform_units.retain(|unit| !transfer_roots.contains(&unit.root_refno));
     let rigid_ms = lap(&mut tick);
     // 元素级变化清单（W3）：根桶定了才说得出每条改动折进了哪个根；按窗口寄存，执行体落地后按任务认领。
     {
@@ -3123,7 +3135,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         plan.lazy.len(),
         plan_totals_line(&sources.plan.report)
     )];
-    let promoted_live_roots =
+    let mut promoted_live_roots =
         if let Some((gap_warning, resolution_note, promoted)) = coverage_gap_notice {
             warnings.push(gap_warning);
             warnings.push(resolution_note);
@@ -3131,6 +3143,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         } else {
             Vec::new()
         };
+    promoted_live_roots.extend(transfers.moved.values().copied());
     let gated = sources.plan.report.metadata_only
         + sources.plan.report.unread_attribute
         + sources.plan.report.cache_stamp;
@@ -3236,6 +3249,7 @@ pub(crate) async fn build_model_update_plan_from_window(
         plan.into_model_update_plan(dbnum, db_type, target_sesno as i32, roots_s.len(), warnings);
     // The queue consumer still speaks in delivery-unit summaries.  The window
     // summary for each eager root instead of re-running the legacy PE planner.
+    out.transfers = transfers;
     out.units = units;
     // 刚体前移（ADR-066）的提示随计划走：`transform ⊆ regen`，`work_items` / `units` 一字未改，
     out.transform_units = transform_units;
@@ -3310,6 +3324,57 @@ pub(crate) async fn build_model_update_plan_from_window(
     println!("[窗口规划] {timing_line}");
     out.warnings.push(timing_line);
     Ok(out)
+}
+
+/// 完整扫描中每个存活元素都有一个键，包括 OWNER 无效的顶层元素。
+/// 缺少旧根自身的键才是已删除；祖先断链、成环或没有承接根均保留欠账。
+fn reconcile_root_transfers(
+    plan: &mut WindowRootPlan,
+    roots: &[GenerationRoot],
+    owners: &BTreeMap<(u32, u32), RefNo>,
+) -> crate::model_domain::model_update_plan::RootTransfers {
+    let mut transfers = crate::model_domain::model_update_plan::RootTransfers::default();
+    if plan.delete.is_empty() {
+        return transfers;
+    }
+    let live: BTreeMap<_, _> = roots.iter().map(|root| (root.root, root)).collect();
+    let mut force = BTreeSet::new();
+    plan.delete.retain(|old| {
+        let mut node = refno_to_e3d(old.refno);
+        if live.contains_key(&old.refno) {
+            force.insert(old.refno);
+            return false;
+        }
+        if !owners.contains_key(&refno_key(node)) {
+            return true;
+        }
+        let mut seen = BTreeSet::new();
+        while seen.insert(refno_key(node)) {
+            let Some(parent) = owners.get(&refno_key(node)).copied().filter(|parent| parent.is_valid()) else {
+                break;
+            };
+            let owner = refno_from_e3d(parent);
+            if live.contains_key(&owner) {
+                transfers.moved.insert(old.refno, owner);
+                force.insert(owner);
+                return false;
+            }
+            node = parent;
+        }
+        transfers.unresolved.insert(old.refno);
+        false
+    });
+    if !transfers.unresolved.is_empty() {
+        plan.degraded = Some(format!("无法核实 {} 个旧根的目标 OWNER，保留模型缺口", transfers.unresolved.len()));
+        force.extend(live.keys().copied());
+    }
+    plan.advance.retain(|root| !force.contains(root));
+    plan.lazy.retain(|root| !force.contains(&root.root));
+    let existing: BTreeSet<_> = plan.regen.iter().map(|root| root.root).collect();
+    for root in force.difference(&existing) {
+        plan.regen.push(live[root].clone());
+    }
+    transfers
 }
 
 /// 用完整的目标根集合核对旧欠账。已经不在窗口左端的失败根也须走清理，
@@ -3430,6 +3495,7 @@ pub struct StartupWindowReport {
     pub work_items: Vec<ModelWorkItem>,
     /// 本窗跨库级联命中的外库元素（按对端库 `dbnum` 分组），交给调用方执行体派发跨库交接。
     pub cross_db_elements: BTreeMap<u32, Vec<String>>,
+    pub(crate) transfers: crate::model_domain::model_update_plan::RootTransfers,
 }
 
 /// 还没失败过的可解析根才并进批量重生成（ADR-012）；失败过的逐根跑，让它的错误自己说出口。
@@ -3463,6 +3529,28 @@ pub(crate) async fn enumerate_target_roots_with_owners(
     })
     .await
     .map_err(|error| anyhow::anyhow!("target root enumeration task failed: {error}"))?
+}
+
+/// 冷启动没有投影和失败账本时，独立线框、点集和管段仍能证明旧身份。
+/// 不把 inst_relate.in 一律当成旧根：它可能只是根下的一个成员。
+fn fallback_root_transfers(
+    roots: &[GenerationRoot],
+    owners: &BTreeMap<(u32, u32), RefNo>,
+    projected: &[RefNo],
+    chasing: &[RefnoEnum],
+    standalone: &[RefnoEnum],
+) -> crate::model_domain::model_update_plan::RootTransfers {
+    let live: BTreeSet<_> = roots.iter().map(|root| root.root).collect();
+    let old: BTreeSet<_> = projected.iter().copied().map(refno_from_e3d)
+        .chain(chasing.iter().chain(standalone).copied())
+        .filter(|root| !live.contains(root) && owners.contains_key(&refno_key(refno_to_e3d(*root))))
+        .collect();
+    // 全量兜底已经安排了所有存活根，只有旧身份的确认义务要带回执行端。
+    let mut former = WindowRootPlan::default();
+    former.delete = old.into_iter()
+        .map(|refno| PersistedRoot { refno, noun: String::new() })
+        .collect();
+    reconcile_root_transfers(&mut former, roots, owners)
 }
 
 fn collect_fallback_stale_delete_targets(
@@ -3614,13 +3702,15 @@ pub(crate) async fn library_target_roots(
             Ok(roots) => (roots, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-    if let (Some(file_error), Some(durable_error)) = (&enumerated_error, &durable_error) {
+    // 只有两条来源都成功时，并集才足以证明没有遗漏冷根。
+    if enumerated_error.is_some() || durable_error.is_some() {
+        let describe = |error: Option<anyhow::Error>| {
+            error.map_or_else(|| "已读取".to_owned(), |e| format!("{e:#}"))
+        };
         anyhow::bail!(
-            "dbnum={dbnum} 文件侧根清单取不出（{file_error:#}）、持久侧也取不出（{durable_error:#}）"
+            "dbnum={dbnum} 整库房间覆盖未知：文件侧 {}，持久侧 {}",
+            describe(enumerated_error), describe(durable_error),
         );
-    }
-    for error in [enumerated_error, durable_error].into_iter().flatten() {
-        eprintln!("dbnum={dbnum} 根清单有一路取不出，用另一路兜底: {error:#}");
     }
     let mut seen = BTreeSet::new();
     let mut roots = Vec::new();
@@ -3737,6 +3827,13 @@ pub async fn reconcile_startup_window(
             } else {
                 load_durable_model_entries_on(&aios_core::SUL_DB, dbnum).await?
             };
+        report.transfers = fallback_root_transfers(
+            &target_roots,
+            &target_owners,
+            &projected_roots,
+            &chasing_roots,
+            &durable_standalone_roots,
+        );
         let stale_deletes = collect_fallback_stale_delete_targets(
             &target_roots,
             &target_owners,
@@ -3764,10 +3861,11 @@ pub async fn reconcile_startup_window(
         Vec::new()
     } else if !chasing.is_empty() && db_type.eq_ignore_ascii_case("DESI") {
         // 水位相同仍可有未结根。按当前根身份分流，不能把已被替代的旧根重算回来。
-        let (live, _) = enumerate_target_roots_with_owners(dbnum, target_sesno).await?;
+        let (live, owners) = enumerate_target_roots_with_owners(dbnum, target_sesno).await?;
         let mut plan = WindowRootPlan::default();
         let unsettled = chasing.iter().map(|(refno, _)| *refno).collect();
         carry_unsettled_generation(&unsettled, &live, &mut plan);
+        report.transfers = reconcile_root_transfers(&mut plan, &live, &owners);
         plan.work_items(dbnum, db_type, target_sesno as i32)
     } else {
         chasing
@@ -3795,6 +3893,7 @@ pub async fn reconcile_startup_window(
             .iter()
             .filter(|root| !forced.contains(*root))
             .count();
+        report.transfers = plan.transfers;
         report.cross_db_elements = plan.cross_db_elements;
         work_items.extend(plan.work_items);
     }
@@ -3862,6 +3961,9 @@ async fn cold_line_and_point_only_roots_match_warm_deletion() {
         !moved.contains(&refno_from_e3d(old)),
         "重挂成员受保护，冷热和失败账本一致"
     );
+    let missing_owner = fallback_root_transfers(&[], &owners, &[], &[], &tubi);
+    assert!(missing_owner.unresolved.contains(&refno_from_e3d(old)));
+    assert!(!missing_owner.unresolved.contains(&refno_from_e3d(RefNo::new(24384, 24))));
     let lines = crate::model::line_rows::durable_scope_line_count(&db, old)
         .await
         .unwrap();

@@ -747,10 +747,12 @@ fn task_receipt_exposes_the_final_model_verdict_and_caught_up_time() {
     assert_eq!(receipt.status, ManualUpdateStatus::Partial);
     receipt.status = ManualUpdateStatus::Success;
     receipt.model_phase = ModelPhase::WholeLibrary;
-    receipt.model_execution = ModelExecution { planned: Some(0), stamped: true };
+    receipt.model_execution = ModelExecution { planned: Some(Default::default()), stamped: true, ..Default::default() };
+    receipt.model_progress = ModelWork { executed: true, ..Default::default() }
+        .evaluate(ModelScope::WholeLibrary, true, true);
     let empty = runner::model_request_receipt(&mut receipt);
     assert_eq!(empty["model_request_outcome"], "covered");
-    receipt.model_execution.planned = Some(1);
+    receipt.model_execution.planned = Some(frozen_plan(1));
     let missing = runner::model_request_receipt(&mut receipt);
     assert_eq!(missing["model_request_outcome"], "partial");
     assert_eq!(receipt.status, ManualUpdateStatus::Partial);
@@ -771,7 +773,7 @@ fn unknown_plan_is_not_an_empty_window_and_missing_roots_block_the_stamp() {
     result.units = (1..=952)
         .map(|id| super::unit(&format!("24384/{id}"), UnitGenStatus::Generated))
         .collect();
-    result.model_execution.planned = Some(953);
+    result.model_execution.planned = Some(frozen_plan(953));
     result.status = ManualUpdateStatus::Success;
     result.check_model_plan();
     assert!(!batch_round_complete(Some(727), 727, result.status, &result.units));
@@ -781,6 +783,8 @@ fn unknown_plan_is_not_an_empty_window_and_missing_roots_block_the_stamp() {
     assert_eq!(missing["model_request_outcome"], "partial");
 
     result.units.push(super::unit("24384/953", UnitGenStatus::Generated));
+    result.model_progress = ModelWork { executed: true, planned: 953, generated: 953, ..Default::default() }
+        .evaluate(ModelScope::WholeLibrary, true, true);
     result.status = ManualUpdateStatus::Success;
     result.check_model_plan();
     assert_eq!(result.status, ManualUpdateStatus::Success);
@@ -1471,5 +1475,89 @@ fn a_whole_library_rebuild_keeps_retrying_below_the_limit_and_parks_at_it() {
     for cause in [ParkCause::ModelOnly, ParkCause::WholeLibraryRetryLimit] {
         let unblock = cause.unblock().join("");
         assert!(unblock.contains("POST /api/v1/update/execute") && unblock.contains("/model/rebuild"), "{unblock}");
+    }
+}
+
+#[test]
+fn frozen_delivery_rejects_duplicate_root_receipts_of_the_expected_length() {
+    let mut result = model_receipt_fixture();
+    result.model_phase = ModelPhase::Executed;
+    result.model_execution.planned = Some(frozen_plan(2));
+    result.model_execution.stamped = true;
+    result.model_progress = ModelWork {
+        executed: true, planned: 2, generated: 2, ..Default::default()
+    }.evaluate(ModelScope::Window, true, true);
+    result.units = vec![unit("24384/1", UnitGenStatus::Generated); 2];
+    result.check_model_plan();
+    assert_eq!(result.status, ManualUpdateStatus::Partial);
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "partial");
+}
+
+#[test]
+fn frozen_delivery_does_not_count_a_disabled_initialization_as_execution() {
+    let mut result = model_receipt_fixture();
+    result.model_phase = ModelPhase::for_window(true, true);
+    result.model_progress = ModelWork::default().evaluate(ModelScope::WholeLibrary, true, true);
+    assert!(!result.geometry_completed("DESI"));
+    assert_eq!(result.status, ManualUpdateStatus::Success, "仅数据任务允许成功");
+    assert_eq!(runner::model_request_receipt(&mut result)["model_request_outcome"], "not_executed");
+    assert_eq!(result.status, ManualUpdateStatus::Partial);
+}
+
+fn frozen_plan(n: usize) -> crate::runtime_exec::batch_types::FrozenModelRoots {
+    crate::runtime_exec::batch_types::FrozenModelRoots::new(
+        (1..=n).map(|i| (8000, format!("24384/{i}"))),
+    )
+}
+
+#[test]
+fn frozen_delivery_tracks_identity_and_confirmed_execution_independently_of_room_debt() {
+    let mut result = model_receipt_fixture();
+    result.model_execution.planned = Some(frozen_plan(2));
+    result.model_phase = ModelPhase::Executed;
+    result.model_progress = ModelWork {
+        executed: true, planned: 2, generated: 2, ..Default::default()
+    }.evaluate(ModelScope::Window, true, true);
+    result.units = vec![
+        unit("24384/2", UnitGenStatus::Generated),
+        unit("24384/1", UnitGenStatus::Generated),
+    ];
+    assert!(!result.geometry_completed("DESI"));
+    result.model_execution.stamped = true;
+    assert!(result.geometry_completed("DESI"));
+    assert!(!result.geometry_completed("CATA"));
+    result.units[1].dbnum = 7997;
+    assert!(!result.geometry_completed("DESI"));
+    result.units[1].dbnum = 8000;
+    result.units[1].root_refno = "24384/3".into();
+    assert!(!result.geometry_completed("DESI"));
+    result.units[1].root_refno = "24384/1".into();
+    result.remainder_task_id = Some("successor".into());
+    assert!(!result.geometry_completed("DESI"));
+    result.remainder_task_id = None;
+    result.model_progress = ModelWork {
+        executed: true, planned: 2, generated: 2, deferred: 1, ..Default::default()
+    }.evaluate(ModelScope::Window, true, true);
+    assert!(!result.geometry_completed("DESI"));
+}
+
+#[test]
+fn parked_room_work_is_released_only_for_the_generation_actually_committed() {
+    use crate::room::recompute::RoomRecomputeScope;
+    let scope = RoomRecomputeScope::WholeLibrary;
+    let cleanup = RoomCleanup::after_recompute(
+        &RoomRecomputeVerdict::WholeLibrary("g1".to_owned()), &scope, vec![],
+    ).unwrap();
+    for completion in [TaskCompletion::Unconfirmed, TaskCompletion::LinkLost,
+        TaskCompletion::MarkerOnly, TaskCompletion::WatermarkBlocked, TaskCompletion::Committed] {
+        assert!(!cleanup.confirmed(completion, Some("g1"), false));
+    }
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, Some("g1"), true));
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, Some("g2"), false));
+    assert!(!cleanup.confirmed(TaskCompletion::ModelStamped, None, false));
+    assert!(cleanup.confirmed(TaskCompletion::ModelStamped, Some("g1"), false));
+    for verdict in [RoomRecomputeVerdict::PartialCoverage, RoomRecomputeVerdict::Failed,
+                    RoomRecomputeVerdict::Disabled] {
+        assert!(RoomCleanup::after_recompute(&verdict, &scope, vec![]).is_none());
     }
 }

@@ -213,6 +213,8 @@ pub enum MeshWrite {
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct E3dPersistReport {
+    #[serde(skip)]
+    pub(crate) catalogue: crate::model::types::CatalogueEvidence,
     pub generation_report: serde_json::Value,
     pub upserted: usize,
     pub removed: usize,

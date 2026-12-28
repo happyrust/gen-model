@@ -1110,6 +1110,11 @@ impl Service {
         self.assert_write_state(dbnum, end, "finished", "initialize");
     }
 
+    pub fn restart_without_type_restriction(&mut self) {
+        self.extra_env.remove("AIOS_MODEL_INCREMENTAL_TYPES");
+        self.restart("解除根类型限制");
+    }
+
     pub fn restart_model_stage(&mut self, enabled: bool) {
         self.extra_env.insert("AIOS_MODEL_INCREMENTAL".into(), enabled.to_string());
         self.restart(if enabled { "恢复模型增量" } else { "关闭模型增量" });

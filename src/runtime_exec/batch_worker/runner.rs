@@ -61,10 +61,12 @@ impl ModelPhase {
 }
 
 /// 批次自己的执行事实。只有实际生成了工作单，才能区分空窗与未规划。
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct ModelExecution {
-    pub(super) planned: Option<usize>,
+    pub(super) planned: Option<crate::runtime_exec::batch_types::FrozenModelRoots>,
     pub(super) stamped: bool,
+    pub(super) transfers: crate::model_domain::model_update_plan::RootTransfers,
+    pub(super) catalogue: crate::model::types::CatalogueEvidence,
 }
 
 /// 一个数据批次任务的终态结果（写进任务注册表的 `result`）。
@@ -116,8 +118,24 @@ pub struct DataBatchTaskResult {
 }
 
 impl DataBatchTaskResult {
-    fn matches_plan(&self) -> bool {
-        self.model_execution.planned == Some(self.units.len())
+    pub(super) fn matches_plan(&self) -> bool {
+        self.model_execution.planned.as_ref().is_some_and(|plan| plan.matches(&self.units))
+    }
+
+    pub(super) fn geometry_completed(&self, db_type: &str) -> bool {
+        db_type.eq_ignore_ascii_case("DESI") && self.delivery_confirmed()
+    }
+
+    fn delivery_confirmed(&self) -> bool {
+        self.source_handoff.is_none()
+            && self.remainder_task_id.is_none()
+            && !self.keep_marker
+            && matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
+            && self.model_phase != ModelPhase::Skipped
+            && self.model_progress.complete()
+            && (self.model_execution.stamped || self.model_progress.explicit_delivery_without_stamp())
+            && self.matches_plan()
+            && self.units.iter().all(|unit| unit.status == UnitGenStatus::Generated)
     }
 
     pub(super) fn check_model_plan(&mut self) {
@@ -127,9 +145,11 @@ impl DataBatchTaskResult {
             return;
         }
         self.status = ManualUpdateStatus::Partial;
-        let plan = self.model_execution.planned.map_or_else(|| "未知".to_owned(), |n| n.to_string());
+        self.model_progress.model_execution = Some(aios_increment::model_completion::ModelExecution::Failed);
+        self.model_progress.model_pending_reason = Some(aios_increment::model_completion::ModelPendingReason::RootFailure);
+        let plan = self.model_execution.planned.as_ref().map_or_else(|| "未知".to_owned(), |p| p.len().to_string());
         self.warnings.push(format!(
-            "冻结后计划 {plan} 根，收到 {} 条根回执，拒绝盖模型水位", self.units.len()
+            "冻结后计划 {plan} 根，收到 {} 条根回执，数量或身份不符，拒绝盖模型水位", self.units.len()
         ));
     }
 }
@@ -140,7 +160,7 @@ pub(super) fn model_request_receipt(
 ) -> serde_json::Map<String, serde_json::Value> {
     let successful = result.units.iter().filter(|u| u.status == UnitGenStatus::Generated).count();
     // 回执字段沿用数值类型，未知计划不能借此确认零根完成。
-    let planned = result.model_execution.planned.unwrap_or_default();
+    let planned = result.model_execution.planned.as_ref().map_or(0, |plan| plan.len());
     let mut fields = serde_json::Map::new();
     fields.insert("model_roots_planned".into(), planned.into());
     fields.insert("model_roots_succeeded".into(), successful.into());
@@ -148,12 +168,9 @@ pub(super) fn model_request_receipt(
         fields.insert("model_successor_task_id".into(), next.clone().into());
         "handed_off"
     } else {
-        let skipped = result.model_phase == ModelPhase::Skipped;
-        let complete = !skipped
-            && (result.model_execution.stamped
-                || result.model_progress.explicit_delivery_without_stamp())
-            && result.matches_plan()
-            && successful == planned;
+        let skipped = result.model_phase == ModelPhase::Skipped
+            || result.model_progress.model_execution == Some(aios_increment::model_completion::ModelExecution::Deferred);
+        let complete = result.delivery_confirmed();
         let success = matches!(result.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate);
         if success && !complete {
             result.status = ManualUpdateStatus::Partial;
@@ -961,8 +978,7 @@ pub(crate) async fn run_one_batch(
     }
     // Record geometry success before downgrading the user-visible receipt.
     // Room debt is retried by the room sweeper, never by the model failure ledger.
-    let geometry_completed = state == TaskState::Succeeded && result.model_phase != ModelPhase::Skipped
-        && result.remainder_task_id.is_none() && job.db_type.eq_ignore_ascii_case("DESI");
+    let geometry_completed = state == TaskState::Succeeded && result.geometry_completed(&job.db_type);
     let pending = job.db_type.eq_ignore_ascii_case("DESI")
         .then(||crate::room::pending::reason(job.dbnum)).flatten();
     let state = if geometry_completed && pending.is_some() {
@@ -1158,4 +1174,3 @@ pub(crate) fn applied_window_sync_bounds(
         batch.end_sesno_time.clone(),
     ))
 }
-
