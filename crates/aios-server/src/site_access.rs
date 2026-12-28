@@ -400,6 +400,11 @@ pub async fn guard(
     let Some(scope) = classify(request.method(), &path) else {
         return Ok(next.run(request).await);
     };
+    #[cfg(test)]
+    let user = (!crate::replay_server::allows(&request))
+        .then(|| verify(request.headers(), &state.identity))
+        .transpose()?;
+    #[cfg(not(test))]
     let user = verify(request.headers(), &state.identity)?;
     let (parts, body) = request.into_parts();
     let mut req = Check {
@@ -463,6 +468,11 @@ pub async fn guard(
             body
         }
         WriteScope::Project => body,
+    };
+    // Keep the same body limits and scope parsing for isolated replays.
+    #[cfg(test)]
+    let Some(user) = user else {
+        return Ok(next.run(Request::from_parts(parts, body)).await);
     };
     let _ = authorize(&state, user, req).await?;
     Ok(next.run(Request::from_parts(parts, body)).await)
@@ -542,6 +552,8 @@ mod tests {
             "update/preview",
             "query",
             "meshes/batch",
+            "scene/manifest",
+            "scene/instances/batch",
         ] {
             assert_eq!(classify(&Method::POST, &format!("/api/v1/{path}")), None);
         }

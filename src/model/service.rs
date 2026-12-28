@@ -1278,6 +1278,12 @@ impl E3dModelService {
                 Some(&publication),
                 &index.owners,
             )?;
+            // 写后台从投影按 record_id 取记录。初始切片也按此顺序为分支管段分配槽位。
+            if commit.upserts.iter().any(|record| record.tube.is_some()) {
+                commit
+                    .upserts
+                    .sort_unstable_by(|a, b| a.record_id.cmp(&b.record_id));
+            }
             // 初始切片与整根重生成同一条规矩：P 点行与 3D 线框随根落。
             commit.point_sets = Some(crate::model::ptset_rows::project_point_sets(
                 root, point_sets,
@@ -1402,7 +1408,7 @@ impl E3dModelService {
                 ));
                 continue;
             }
-            let Some(mut old_receipt) = store.receipt(ProjectionScope::Current, root) else {
+            let Some(old_receipt) = store.receipt(ProjectionScope::Current, root) else {
                 report
                     .fallbacks
                     .push((root_refno.clone(), "no cached receipt".into()));
@@ -1416,6 +1422,9 @@ impl E3dModelService {
             ) {
                 RepublishGate::Proceed => {}
                 RepublishGate::SkipAlreadyAtTarget => {
+                    if let Some(target) = &old_receipt.model_target {
+                        report.catalogue.record(root_refno.clone(), target);
+                    }
                     report.replayed.push(root_refno.clone());
                     continue;
                 }
@@ -1446,16 +1455,6 @@ impl E3dModelService {
             // 落款先算、先核（便宜，且不动任何记录）：pin@T 的目标与旧回执在设计窗之外逐格相同才往下走。
             let model_target = match (|| -> anyhow::Result<_> {
                 self.hydrate_published_dependencies(&old_receipt, &dependency_sessions)?;
-                if old_receipt.model_target.is_none()
-                    && old_receipt.published_via
-                        == crate::model::durable_root_hydrate::HYDRATED_VIA
-                {
-                    old_receipt.model_target = Some(self.model_target(
-                        dbnum,
-                        old_receipt.source_sesno,
-                        &dependency_sessions,
-                    )?);
-                }
                 let current = self.model_target(dbnum, target_sesno, &dependency_sessions)?;
                 rigid_motion_target_at(&old_receipt, current, target_sesno)
             })() {
@@ -1495,6 +1494,7 @@ impl E3dModelService {
             };
             // 回执整根前移到 T，落款是 pin@T 的目标（D4）。生产的发布口只同步
             // 提交内存投影并登记 write-behind；后台 worker 独立完成 durable flush。
+            report.catalogue.record(root_refno.clone(), &model_target);
             publish(vec![ProjectionCommit {
                 upserts: moved,
                 receipt: Some((
@@ -2062,6 +2062,14 @@ impl E3dModelService {
         if total.failed == 0 || cohort_was_empty {
             // One generate_roots call is one projection cohort: an OWNER move
             // (old root cleanup + new root takeover) and a PIPE expansion
+            // publish together. Capture actual inputs before the overlay can evict any receipt.
+            for commit in &commits {
+                if let Some((root, receipt)) = &commit.receipt
+                    && let Some(target) = &receipt.model_target
+                {
+                    total.catalogue.record(root.to_string(), target);
+                }
+            }
             crate::model::write_behind::publish(commits)?;
             for report in prepared_reports {
                 total.merge_counts(report);

@@ -130,6 +130,10 @@ fn protected(name: &str, src: &Catalog, dst: &Catalog) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn is_noun(name: &str) -> bool {
+    dictionary().contains(name) && !matches!(name, "MDB" | "CURD" | "USER" | "TEAM")
+}
+
 fn changed(a: &Definitions, b: &Definitions) -> Vec<String> {
     a.keys()
         .chain(b.keys())
@@ -265,7 +269,7 @@ pub(super) fn compare(src: &Catalog, dst: &Catalog) -> Comparison {
     Comparison { rows, eligible }
 }
 
-fn parse_table(t: &Cbor) -> Result<Schema, &'static str> {
+pub(crate) fn parse_table(t: &Cbor) -> Result<Schema, &'static str> {
     let Some(Cbor::Text(name)) = field(t, "name") else {
         return Err("表名无法识别");
     };

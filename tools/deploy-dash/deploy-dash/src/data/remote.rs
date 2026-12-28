@@ -1402,6 +1402,7 @@ impl Commander {
     fn command(&mut self, cmd: Command) {
         let args = proto::JobArgs::default;
         match cmd {
+            Command::UpLowMemoryOnce => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { allow_low_memory_once: Some(true), ..args() }, true),
             Command::Up => self.job(JobKind::Up, JobKindName::Up, proto::JobArgs { no_init: Some(true), ..args() }, false),
             Command::Down { force } => self.job(JobKind::Down, JobKindName::Down, proto::JobArgs { force: Some(force), ..args() }, true),
             Command::StartService(svc) | Command::RecoverService(svc, _) => self.job(JobKind::Start(svc), JobKindName::Start, proto::JobArgs { service: Some(wire_svc(svc)), ..args() }, false),
@@ -1713,7 +1714,7 @@ fn job_kind_of(kind: JobKindName, svc: Option<proto::SvcName>) -> Option<JobKind
         JobKindName::RebuildRooms => JobKind::RebuildRooms,
         JobKindName::ReinitMeta => JobKind::ReinitMeta,
         // 新建站点（规范 042）：桌面端这一版还不管多站点，和不认识的任务一样对待
-        JobKindName::CreateSite | JobKindName::DbMigration | JobKindName::Unknown => return None,
+        JobKindName::CreateSite | JobKindName::DbMigration | JobKindName::DbLegacyExport | JobKindName::Unknown => return None,
     })
 }
 
@@ -1737,6 +1738,7 @@ fn snapshot_of(s: &proto::StatusSnapshot) -> StackSnapshot {
         urls: Urls { frontend: s.urls.frontend.clone(), backend: s.urls.backend.clone(), ops: s.urls.ops.clone(), rs_server: s.urls.rs_server.clone() },
         lock: LockInfo { held: s.lock.held, command: s.lock.command.clone(), pid: s.lock.pid, since: s.lock.since.clone() },
         backend: s.backend.as_ref().map(|b| BackendHealth {
+            resources: b.resources.clone(),
             status: b.status.clone(),
             degraded_sections: b.degraded_sections.clone(),
             mdb_closure_status: b.mdb_closure_status.clone(),
@@ -1981,7 +1983,7 @@ fn doctor_of(d: &proto::DoctorReport) -> DoctorReport {
 }
 
 fn dbnum_of(r: &proto::DbnumRow) -> DbnumRow {
-    DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type.clone(), name: r.name.clone(), file_size: r.file_size, pieces: r.pieces }
+    DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type.clone(), name: r.name.clone(), file_size: r.file_size, pieces: r.pieces, model_verdict: r.model_verdict.clone() }
 }
 
 fn secs(v: f64) -> Duration {

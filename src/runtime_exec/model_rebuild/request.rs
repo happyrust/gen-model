@@ -361,7 +361,9 @@ pub(crate) async fn recover(increment: &IncrementHost) {
             .take(0)?;
         for row in rows {
             let n = row.dbnum;
-            if !increment.watch_admits(n) || rebuild::is_active(n) {
+            if !increment.watch_admits(n) || rebuild::is_active(n)
+                || crate::model_domain::model_type_scope::still_deferred(n, row.target_sesno)
+            {
                 continue;
             }
             let _lock = rebuild::admission_lock(n).lock_owned().await;

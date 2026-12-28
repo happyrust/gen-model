@@ -1255,6 +1255,8 @@ mod tests {
 
     fn review_task_with_owners(current_node: &str, checker_id: &str, approver_id: &str) -> ReviewTask {
         ReviewTask {
+            clearance_recheck_run: None,
+            clearance_recheck_state: None,
             id: "task-test".to_string(),
             form_id: "FORM-OWNER-TEST".to_string(),
             title: String::new(),

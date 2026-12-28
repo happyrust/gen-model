@@ -268,6 +268,26 @@ pub struct EssentialSnap {
     pub counts: Option<crate::model::EssentialCounts>,
 }
 
+#[cfg(feature = "remote")]
+pub fn runtime_resources(j: &Json) -> Option<deploy_dash_proto::RuntimeResources> {
+    let budget = j.at(&["model_cache","memory_budget"]);
+    let db = budget.at(&["surrealdb","sample"]);
+    let model = j.get("model_concurrency");
+    let geometry = j.get("geometry_concurrency");
+    let out = deploy_dash_proto::RuntimeResources {
+        budget_bytes: budget.get("limit_bytes").u64(),
+        enforce: budget.get("enforce").bool(),
+        level: budget.get("level").u64(),
+        database_budget_bytes: db.get("limit_bytes").u64(),
+        database_level: db.get("level").u64(),
+        model_active_limit: model.get("effective_root_inflight").u64(),
+        model_max: model.get("root_inflight_max").u64(),
+        geometry_active: geometry.get("active").u64(),
+        geometry_max: geometry.get("quota").u64(),
+    };
+    (out != Default::default()).then_some(out)
+}
+
 impl EssentialSnap {
     /// 原因最多留多少字：后端会把十几个库逐个点名，全留着状态快照太胖。
     pub const REASON_MAX_CHARS: usize = 600;
@@ -1386,6 +1406,19 @@ mod tests {
     }
 
     /// 房间代号进面板的健康信息：健康接口报了就带上、换了一代跟着变；没报（老后端、没有房间那一节）是空串，不留着上一次的值。
+    #[test]
+    #[cfg(feature = "remote")]
+    fn runtime_exposes_only_supported_metrics() {
+        let raw = r#"{"model_cache":{"memory_budget":{"limit_bytes":1234,"level":2,"enforce":true,"surrealdb":{"sample":{"limit_bytes":2222,"level":3}}}},"model_concurrency":{"effective_root_inflight":2,"root_inflight_max":4},"geometry_concurrency":{"active":1,"quota":3}}"#;
+        let out = runtime_resources(&Json::parse(raw).unwrap()).unwrap();
+        assert_eq!(out.budget_bytes,Some(1234));
+        assert_eq!(out.database_level,Some(3));
+        assert_eq!(out.enforce,Some(true));
+        assert_eq!(out.model_active_limit,Some(2));
+        assert_eq!(out.geometry_max,Some(3));
+        assert_eq!(runtime_resources(&Json::parse("{}").unwrap()),None);
+    }
+
     #[test]
     fn room_generation_reaches_the_backend_health() {
         let read = |raw: &str| RoomSnap::from_health(&Json::parse(raw).unwrap());

@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue';
 import { linkedLibraries } from '../../domain/deployment';
 import { depthSummary, describeEvidence } from '../../domain/roomRepair';
 import { useDeploymentStore } from '../../stores/deploymentStore';
+import { useStatusStore } from '../../stores/statusStore';
 import { useRoomsStore } from '../../stores/roomsStore';
 import { useRoomAuditStore } from '../../stores/roomAuditStore';
 import { useLogStore } from '../../stores/logStore';
@@ -10,6 +11,26 @@ import { useLogStore } from '../../stores/logStore';
 const emit = defineEmits<{ rules: [] }>();
 const flow = useDeploymentStore();
 const rooms = useRoomsStore();
+const status = useStatusStore();
+const summary = computed(() => {
+  if (!flow.connected || status.connView.wrapStale) return '服务和工程状态待复查';
+  const b = status.lastStatus?.backend;
+  const missing = new Set<number>();
+  for (const id of Array.isArray(b?.missing_files) ? b.missing_files : []) if (Number.isSafeInteger(id) && id > 0) missing.add(id);
+  for (const text of [b?.essential_reason, b?.room_error, ...(Array.isArray(b?.room_problems) ? b.room_problems : [])]) {
+    for (const m of String(text).matchAll(/(?:dbnum\s*=\s*|库\s*|DESI\s+)(\d+)/gi)) missing.add(Number(m[1]));
+  }
+  const issue = b?.status === 'degraded' || b?.degraded_sections?.length || b?.mdb_closure_status === 'degraded' ||
+    b?.room_status === 'degraded' || missing.size;
+  const blocked = flow.serviceIssue || b?.room_status === 'blocked';
+  const service = blocked ? '未就绪' : b?.status === 'ok' || b?.status === 'degraded' ? '运行中' : '待核对';
+  const project = blocked ? '未通过' : issue ? '部分通过。' + (missing.size ? '涉及库 ' + [...missing].join('、') + '。' : '') +
+    '房间与构件可能不全。核对 MDB、库文件和搜索路径，补齐后运行 stack smoke 复查。' :
+    b?.status === 'ok' && b.mdb_closure_status === 'ok' && b.worker_alive === true && b.storage_caught_up === true &&
+      Array.isArray(b.degraded_sections) && b.essential_verdict === 'ready' && b.room_status === 'ready'
+      ? '就绪' : '待核对';
+  return '服务 ' + service + ' · 工程完整性 ' + project;
+});
 const audit = useRoomAuditStore();
 const logs = useLogStore();
 const open = ref(false);
@@ -33,7 +54,9 @@ watch([open, () => flow.loading, () => flow.roomRows, () => flow.repairEvidence]
 </script>
 
 <template>
-  <details v-show="flow.repairComparison || (flow.roomRows.length && (all.length || flow.diagnostics.panelNote))"
+  <p role="status">{{ summary }} · 模型同步 {{ flow.syncSummary }}</p>
+  <p v-if="flow.step !== 5">在册数统计工程房间，面板数统计已就绪和登记总块数。可预览数只统计所选可用库中有关联构件和面板的房间。</p>
+  <details v-if="flow.step !== 5" v-show="flow.repairComparison || (flow.roomRows.length && (all.length || flow.diagnostics.panelNote))"
     class="guide-quality" @toggle="open = ($event.target as HTMLDetailsElement).open">
     <summary>排查房间和面板
       <template v-if="!flow.roomRows.length"> · 清单待核对</template>

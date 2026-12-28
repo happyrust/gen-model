@@ -41,6 +41,8 @@ export function deploymentReport(flow: ReturnType<typeof useDeploymentStore> & {
     '所选设计库  ' + draft.selected.length + ' 个'
   ];
 
+  if (flow.syncSummary) lines.push('模型同步  ' + flow.syncSummary);
+  if (flow.loginFailed?.length) lines.push('普华登录授权失败，待手动重试  ' + flow.loginFailed.join('、'));
   if (flow.libraryCoverage) lines.push(flow.libraryCoverage);
   const byNumber = new Map(flow.picked.map(d => [d.dbnum, d]));
   const missing = new Set(flow.missing);
@@ -48,7 +50,7 @@ export function deploymentReport(flow: ReturnType<typeof useDeploymentStore> & {
   for (const id of draft.selected) {
     const d = byNumber.get(id);
     const count = Number.isSafeInteger(d?.pieces) && d.pieces >= 0 ? d.pieces : null;
-    const state = !d ? '清单中未找到' : missing.has(id) || !d.initialized ? '待生成或核对' : '已生成';
+    const state = !d ? '清单中未找到' : missing.has(id) || d.initialized !== true ? '待生成或核对' : '已初始化';
     lines.push('  ' + id + '  ' + state + '  构件数 ' + (count ?? '未知'));
     if (count === null || pieces === null || !Number.isSafeInteger(pieces + count)) pieces = null;
     else pieces += count;

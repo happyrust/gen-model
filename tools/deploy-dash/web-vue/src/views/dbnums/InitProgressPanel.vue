@@ -5,6 +5,7 @@ import { fmtSpan, parseTs, srvNow } from '../../domain/core.js';
 import { canOpenFailureHex } from '../../domain/status.js';
 import {
   initOutcomeMeta,
+  needsSiteLogin,
   initStageLabel,
   initStateLabel,
   initStateTone,
@@ -150,7 +151,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
         </button>
         <button
           v-if="!db.initActive && issueTotal > 0"
-          id="init-prog-retry" v-show="ui.curView !== 'wizard'"
+          id="init-prog-retry" v-show="!ui.panelGuide && ui.curView !== 'wizard'"
           type="button"
           class="btn-sm primary"
           @click="db.retryFailedInit()"
@@ -176,7 +177,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
     </div>
 
     <div class="ip-stats">
-      <span class="chip ok">成功 {{ okTotal }}</span>
+      <span class="chip">任务成功 {{ okTotal }} · 同步以模型水位为准</span>
       <span v-if="rep.running > 0" class="chip accent">执行中 {{ rep.running }}</span>
       <span v-if="rep.queued + rep.pending > 0" class="chip">待执行 {{ rep.queued + rep.pending }}</span>
       <span v-if="rep.failed > 0" class="chip bad">失败跳过 {{ rep.failed }}</span>
@@ -230,7 +231,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
             {{ f.label }} ({{ filterCount(f.key) }})
           </button>
         </div>
-        <span v-if="job.message" class="card-note">{{ job.message }}</span>
+        <span v-if="job.message && !needsSiteLogin(job.message)" class="card-note">{{ job.message }}</span>
       </div>
 
       <div class="ip-table-wrap">
@@ -259,6 +260,7 @@ function openRowHex(row: { dbnum: number; error?: string | null; failure_id?: st
               <td class="ip-err-cell">
                 <div v-if="e.error">{{ e.error }}</div>
                 <div v-else-if="e.pieces != null" class="cell-muted">{{ e.pieces }} 构件</div>
+                <div v-if="e.state === 'already_initialized' || e.state === 'succeeded'">模型同步{{ e.model_verdict === 'in_sync' ? '已确认' : '待核对' }}</div>
                 <div v-if="e.task_id || e.failure_id" class="ip-meta">
                   <span v-if="e.task_id">task: {{ e.task_id }}</span>
                   <span v-if="e.failure_id"> · fail: {{ e.failure_id }}</span>

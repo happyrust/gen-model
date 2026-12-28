@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import shared from '../../../../../tests/fixtures/room-audit/verification-v1.json';
 import { auditHead, runCoverage, runReasons, v2Acceptance } from '../../src/stores/roomAuditStore';
 
 describe('整库复核证据', () => {
@@ -34,4 +35,16 @@ it('V2 通过仅适用于已完整重放的当前版本，试算结果另行复�
     expect(v2Acceptance({ ...run, ...change })).toBe('V2 归属验收未完成');
   }
   expect(v2Acceptance({ ...run, issues: 1 })).toBe('V2 归属验收未通过');
+});
+
+describe('整库复核共用证据', () => {
+  it.each(shared.cases)('$name', (sample) => {
+    expect(shared.version).toBe(1);
+    // 损坏的原件只能由后端识别。面板接收 history 的降级摘要，不自行判读原始明细。
+    const view = sample.expect === 'reject'
+      ? { run_id: shared.summary.run_id, status: 'corrupt', verdict: 'incomplete' }
+      : { ...shared.summary, ...('summary_changes' in sample ? sample.summary_changes : {}),
+          legacy_read_only: sample.expect === 'legacy' };
+    expect(v2Acceptance(view)).toBe(sample.view);
+  });
 });

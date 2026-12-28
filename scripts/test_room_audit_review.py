@@ -54,6 +54,33 @@ class ReviewTest(unittest.TestCase):
         (self.folder / "findings.jsonl").write_bytes(raw)
         return review(self.folder)
 
+    def test_shared_audit_contract(self):
+        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/room-audit/verification-v1.json"
+        cases = json.loads(fixture.read_text(encoding="utf-8"))
+        self.assertEqual(cases["version"], 1)
+        for case in cases["cases"]:
+            with self.subTest(case=case["name"]):
+                summary = {**cases["summary"], **case.get("summary_changes", {})}
+                text = json.dumps(summary, separators=(",", ":"))
+                for before, after in case.get("summary_edits", []):
+                    self.assertIn(before, text)
+                    text = text.replace(before, after, 1)
+                rows = case.get("findings", cases["findings"]).splitlines(keepends=True)
+                for index, line in case.get("replace_rows", {}).items():
+                    rows[int(index)] = line
+                (self.folder / "summary.json").write_bytes(text.encode())
+                (self.folder / "findings.jsonl").write_bytes("".join(rows).encode())
+                if case["expect"] == "reject":
+                    with self.assertRaises(ValueError):
+                        review(self.folder)
+                else:
+                    result = review(self.folder)
+                    if case["expect"] == "legacy":
+                        self.assertTrue(result["legacy_read_only"])
+                    else:
+                        self.assertEqual(result["v2_verdict"], case["expect"])
+                        self.assertEqual(result["verdict"], "review_required")
+
     def test_legacy_is_read_only_and_keeps_both_roots_and_invalid_room(self):
         result = self.export()
         self.assertTrue(result["legacy_read_only"])

@@ -57,6 +57,8 @@ pub struct Case {
     /// 只有真跑过整库生成才会写，而回放链只动一个 DESI。INC-E02 / E03 靠它把某个库的落款
     #[serde(default)]
     pub seed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalogue_seed: Option<CatalogueSeed>,
     /// 或 `AIOS_REPLAY_CASE` 点名它时才跑（整档是一个 `#[test]`，一条 panic 会把后面全部用例一起带走）。
     #[serde(default)]
     pub known_red: bool,
@@ -67,6 +69,13 @@ pub struct Case {
     pub config_overrides: BTreeMap<String, Value>,
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CatalogueSeed {
+    pub design: u32,
+    pub dbnum: u32,
+    pub file: String,
 }
 
 /// 用例所在的工程（缺省不写 = 仓根配置里的那一个，AMS）。

@@ -138,6 +138,8 @@ RefNo 原生路由改造后删除 `core.skeleton_elements` / `core.stale_reason`
     "mesh_formats": ["mesh", "glb"],
     "mesh_batch_max_keys": 1024,
     "mesh_batch_max_bytes": 33554432,
+    "mesh_batch_lod_version": 1,
+    "scene_manifest_version": 1,
     "mesh_purge_keeps_shared": true,
     "room_complete_publication_ack": true,
     "room_rebuild_executor": "memory"
@@ -2385,12 +2387,27 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 - 幂等：再跑一次全是 `reused` / `known_skipped`，耗时只剩枚举与 L0 求值。同一账也进生成报表
   （`E3dPersistReport.lod1_*`）与逐根日志 `model root generated: … lod1={ms}`。
 
+#### 空间分块快照与实例包
+
+`capabilities.scene_manifest_version = 1` 表示提供以下两条只读路由。身份字段与 §4.5.2 相同。空间分块只读取已有记录，不触发生成、补算或粗网格回填。客户端应保留旧的按根分页路径。
+
+1. `POST /api/v1/scene/manifest` 接收 `project`、`mdb`、`namespace` 和单个 `generation_root`。该字段表示记录查询的祖先范围，可以为 SITE。返回 `version`、`generation_root`、`snapshot`、`origin`、`nodes`、`assets` 和 `lod_version`。来源包含库、模型来源、会话向量和快照代次。网格表按内容键给出原文件的估算字节数及是否有粗网格。空结果使用空节点数组。
+2. 节点 0 是根。`bounds` 是毫米制世界坐标的最小 XYZ 和最大 XYZ。`records`、`instances`、`estimated_bytes` 描述子树总量。内部节点给 `children` 两个数组下标，叶给 `tile`。按最长轴中位数划分，每条记录只归一个叶。512 条记录、512 个实例、4 MiB 估算几何是拆分目标，单条大记录保持完整。
+3. `POST /api/v1/scene/instances/batch` 接收相同身份、清单返回的 `snapshot` 和 1 至 32 个不重复的 `tiles`。返回 `application/octet-stream`，禁止缓存。包最大 32 MiB，按请求顺序排列。无效请求返回 400，版本不一致、已过期或被淘汰返回 409，构建繁忙返回 503。失败时丢弃整个候选快照。
+4. 单次构建最多 250000 条记录、128 MiB 记录 JSON，最多并行构建两份。实例包在进程内保留至多 5 分钟、16 份、合计 128 MiB。跨进程部署需将两次读取路由到同一实例，或由客户端回退。服务不会创建长期空间索引。
+
+**PSC1 二进制格式**
+
+所有长度、数量和索引均为小端 u32。包以四字节 ASCII `PSC1` 和叶数量开头，每个叶为 ID、载荷长度及载荷，末尾为 `PSCE`。载荷是记录数量，随后每条是一组有类型的 `[ordinal, 原始记录]`。序号从零开始，以同一快照的原查询顺序为准。重复 RefNo、同位置管段、`tube` 和 `owner` 均保留。
+
+值首字节 0、1、2 表示 null、false、true。3、4、5 后接小端 u64、i64 或 f64。6 后接字典字符串，7 后接元素数及各值，8 后接字段数及各组字典键和值。每叶有独立的空字典。字符串先写索引，等于字典长度时后接 UTF-8 字节数和字节并按序追加，小于长度时复用，大于长度为错误。不得接受未消费尾部、非有限数、重复属性、重复序号或数量不符的包。
+
 ### 4.11.4 `POST /api/v1/meshes/batch` — 一次取一批网格（`.mesh` 原样字节，2026-11-10）
 
 - 为什么有它：一个节点常有上千种网格，逐个 `GET`（§4.11）在浏览器里就是上千次请求——本机实测 1486 种网格
   要 1.42 秒；生产的 nginx 只有 HTTP/1.1、同一主机 6 条连接，会更慢。这条路一次请求带一批键，响应是一段
   二进制流，一个键一帧。**§4.11 的单个路由不变**：两条路读同一份文件、过同一道字符集门。
-- 只给**原网格**（§4.11 的 `lod=0`）的 `.mesh` 形态。粗网格（`?lod=1`）和 `.glb` 仍然只走 §4.11。
+- 默认给原网格。指定 `lod=1` 时必须同时传当前策略版本，仅读取已有显示副本。`.glb` 仍走 §4.11。
 - 实现在 `web_service::mesh_batch`。
 
 **请求**
@@ -2404,7 +2421,8 @@ gen-model-v1 读透形态只存烘好的网格；PLINE 是目录 `SPRF.PSTR`（P
 | 字段 | 要求 |
 |---|---|
 | `keys` | 必填。`1..=1024` 条；每条 `[0-9A-Za-z_]{1,128}`（与 §4.11 的 `geo_hash` 是同一道门）；不许重复 |
-| `lod` | 可省。只接受 `0`，其他值 400——这条路不给粗网格，不能让 `lod=1` 被悄悄当成原网格 |
+| `lod` | 省略或 0 读取原网格，1 读取已有粗网格，其他值返回 400 |
+| `lod_version` | 仅限 `lod=1`，此时必须与 `capabilities.mesh_batch_lod_version` 一致。缺失或不匹配返回 400 |
 
 其余字段忽略。不需要 `project` / `mdb`：网格键是内容寻址的，和 §4.11 一样不过身份门。
 
@@ -3221,9 +3239,9 @@ plant-ui「房间」页签与「查看所属房间」在服务供数下只问这
 | `confidence` / `reason_codes` / `basis` | 逐项可信程度（confirmed 或 review）、待复核原因和方法。轴向命中、左右邻架也独立给出 |
 
 - 定位时显式指定 S1 或 S2。S1 横臂替代返回 arm_fallback。S2 的开孔缺失按方向及命中范围判断，保留未受影响的轴向读数。缺少候选索引时标记 index_incomplete。
-- 板件实际相交或表面距离为数值零时确认几何关系。有间隙的候选标记 positive_gap。contact_point 是可求出的板面测点，缺失时不画接触点。偏移方向固定为板基面外轮廓中心减生根点。安装端不唯一或回退型钢端点时分别标记 ambiguous_end 或 endpoint_fallback。
+- 板件实际相交或表面距离为数值零时确认几何关系。查板按板号去重，优先保留已确认接触，不读取安装节点。仅偏移查询按板与型钢的配对读取节点，节点缺失时提供待复核参考值，读取发生错误时返回错误。有间隙的候选标记 positive_gap。contact_point 是可求出的板面测点，缺失时不画接触点。偏移方向固定为板基面外轮廓中心减生根点。安装端不唯一或回退型钢端点时分别标记 ambiguous_end 或 endpoint_fallback。
 - 管夹保留隐式直段起始构件兼容口径。fit 提供目录外径、夹点处相对射线的开口估计、轴向覆盖和管段端点。缺少直接管径、夹具内壁或夹向证据时进入待复核列表。直径复核采用独立的 1 mm 误差，不随搜索容差放大。它是几何筛查，不能替代材料或安装规范验收。
-- 跨度按 BRAN 及实际支撑位置归并。有效附件和几何接触可独立成立，近邻不能作为已确认支点。待核实邻架会影响对应侧跨度，缺少网格时需先查看 warnings。仍按 Head 到 Tail 排序，显示三维弦长。
+- 跨度按 BRAN 和支撑站位归并。同一支架在同段上相距不超过 0.1 mm 的站位合并，跨段只合并能证明相接的公共端点。显式托盘上被附件分出的同向重叠隐式段按托盘投影。先选已确认的证据，同等可信时优先附件，两者均待复核时保留原因。正间隙仅提示近邻，同架其他站位单独判断。可能更近的待核邻架只影响该侧。沿 Head 到 Tail 排序，读数取两支撑点的三维直线距离。
 - 待复核数据仅允许参考定位。客户端须处理 `partial=true`、`null` 和空列表，并在来源切换时撤销旧标注。核对示例可使用 `GET /api/v1/spatial/support-panel?refno=24383_89904&tolerance=1000&result_mode=review`，AMS 的 7999@88 和 1112@721 组合应得到一项已确认与三项待复核。
 
 ### 4.14 `GET /api/v1/datacenter/deletes` — 交付删除记录（`datacenter_delete`）只读分页（2026-09-23，plant-ui #1）

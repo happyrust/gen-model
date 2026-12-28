@@ -522,6 +522,7 @@ impl Sim {
                         db_type: "DESI".into(),
                         name: name.into(),
                         file_size,
+                        model_verdict: None,
                         pieces: initialized.then_some(48),
                     })
                     .collect();
@@ -577,7 +578,7 @@ impl Sim {
         self.next_job += 1;
         let now = Instant::now();
         let (kind, steps, payload) = match cmd {
-            Command::Up => {
+            Command::Up | Command::UpLowMemoryOnce => {
                 let steps: Vec<Step> = Svc::ALL.iter().filter(|s| self.svcs[s.index()].state != SvcState::Ok).map(|&s| Step::Start(s)).collect();
                 (JobKind::Up, steps, Payload::None)
             }

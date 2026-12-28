@@ -1194,3 +1194,198 @@ fn bmc_verified_yield_keeps_model_floor_and_contiguous_data() {
     }
     assert_eq!(paths,18);
 }
+
+/// 对实际队列穷举三次发现及其间所有冻结位置，检查退队和冻结吸收。
+#[test]
+fn bmc_model_requirements_survive_data_coverage() {
+    use aios_increment::{
+        BatchControlPlane, BatchIntent, ControlPlaneConfig, DataPhase, DiscoveredBatch,
+        LinkGateState, AppliedWatermark, RegenRoot,
+    };
+    let mut checked = 0;
+    for code in 0..125 {
+        for split in 1..=3 {
+            let cp = BatchControlPlane::new(ControlPlaneConfig {
+                startup_autorun: true,
+                ..Default::default()
+            });
+            let mut full = false;
+            let mut explicit = false;
+            let mut earliest = None;
+            let mut running = None;
+            for i in 0..3 {
+                let kind = code / 5_i32.pow(i) % 5;
+                let intent = if kind == 0 {
+                    BatchIntent::ApplyWindow
+                } else {
+                    BatchIntent::ModelOnly
+                };
+                let floor = match kind {
+                    1 => Some(0),
+                    2 => Some(1),
+                    3 => Some(2),
+                    _ => None,
+                };
+                full |= kind == 1 || kind == 4;
+                explicit |= kind == 3;
+                if kind == 2 {
+                    earliest = Some(1);
+                }
+                let found = DiscoveredBatch {
+                    project: "P".into(),
+                    dbnum: 7997,
+                    db_type: "DESI".into(),
+                    phase: DataPhase::Design,
+                    epoch_id: 0,
+                    intent,
+                    model_start_sesno: floor,
+                    path: "f".into(),
+                    file_name: "f".into(),
+                    applied_sesno: 2,
+                    file_latest_sesno: if kind == 0 { 3 } else { 2 },
+                    previous_observed_sesno: 2,
+                    first_pending_sesno_time: None,
+                    file_latest_sesno_time: None,
+                    reinit_requested: false,
+                    regen_roots: if kind == 3 {
+                        vec![RegenRoot {
+                            refno: "24381/1".into(),
+                            noun: "EQUI".into(),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    catalogue_stamps: if kind == 3 {
+                        [(7000, 12)].into_iter().collect()
+                    } else {
+                        Default::default()
+                    },
+                };
+                let (outcome, _) = cp.enqueue(&found, false, "now", || format!("task-{i}"));
+                if running.is_none() && (full || explicit || earliest.is_some()) {
+                    let applied = AppliedWatermark {
+                        dbnum: 7997,
+                        initialized: true,
+                        owner_project: "P".into(),
+                        db_type: "DESI".into(),
+                        file_path: "f".into(),
+                        applied_sesno: 3,
+                    };
+                    assert!(
+                        !cp.retire_covered_window(&outcome.info.task_id, &applied).0,
+                        "retired code={code} split={split} i={i}"
+                    );
+                }
+                if i + 1 == split {
+                    running = cp.freeze_next(&LinkGateState::Open).0;
+                }
+            }
+            let mut job = running.unwrap_or_else(|| panic!("missing code={code} split={split}"));
+            let (absorbed, _) = cp.record_frozen_end(7997, 3, None);
+            job.apply_frozen_end(3, &absorbed);
+            cp.finish(7997);
+            let next = cp.freeze_next(&LinkGateState::Open).0;
+            let jobs = [Some(job), next];
+            let has = |p: fn(&aios_increment::FrozenBatch) -> bool| jobs.iter().flatten().any(p);
+            if full {
+                assert!(
+                    has(|j| j.model_start_sesno == Some(0)),
+                    "full code={code} split={split} {jobs:?}"
+                );
+            } else if earliest.is_some() {
+                assert!(
+                    has(|j| j.model_start_sesno == Some(1)),
+                    "floor code={code} split={split} {jobs:?}"
+                );
+            }
+            if explicit {
+                assert!(
+                    has(|j| !j.regen_roots.is_empty() && j.catalogue_stamps.get(&7000) == Some(&12)),
+                    "roots code={code} split={split} {jobs:?}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    println!("[BMC PASS] {checked} ordered queue schedules");
+}
+
+#[test]
+fn bmc_split_remainder_never_discards_unapplied_sessions() {
+    use aios_increment::{
+        BatchControlPlane, BatchIntent, ControlPlaneConfig, DataPhase, DiscoveredBatch,
+        LinkGateState, RegenRoot,
+    };
+    let mut checked = 0;
+    for floor in [None, Some(0), Some(1)] {
+        for committed in 2..=4 {
+            for next in [None, Some(5), Some(6)] {
+                for peer in [false, true] {
+                    let cp = BatchControlPlane::new(ControlPlaneConfig {
+                        startup_autorun: true,
+                        ..Default::default()
+                    });
+                    let request = DiscoveredBatch {
+                        project: "P".into(),
+                        dbnum: 7997,
+                        db_type: "DESI".into(),
+                        phase: DataPhase::Design,
+                        epoch_id: 0,
+                        intent: BatchIntent::ApplyWindow,
+                        model_start_sesno: floor,
+                        path: "f".into(),
+                        file_name: "f".into(),
+                        applied_sesno: 1,
+                        file_latest_sesno: 5,
+                        previous_observed_sesno: 1,
+                        first_pending_sesno_time: None,
+                        file_latest_sesno_time: None,
+                        reinit_requested: false,
+                        regen_roots: Vec::new(),
+                        catalogue_stamps: Default::default(),
+                    };
+                    let _ = cp.enqueue(&request, false, "t", || "initial".into());
+                    let _running = cp.freeze_next(&LinkGateState::Open).0.unwrap();
+                    if let Some(target) = next {
+                        let later = DiscoveredBatch {
+                            file_latest_sesno: target,
+                            model_start_sesno: None,
+                            ..request.clone()
+                        };
+                        let _ = cp.enqueue(&later, false, "t", || "later".into());
+                    }
+                    if peer {
+                        let targeted = DiscoveredBatch {
+                            intent: BatchIntent::ModelOnly,
+                            model_start_sesno: Some(5),
+                            regen_roots: vec![RegenRoot {
+                                refno: "24381/1".into(),
+                                noun: "EQUI".into(),
+                            }],
+                            ..request.clone()
+                        };
+                        let _ = cp.enqueue(&targeted, false, "t", || "peer".into());
+                    }
+                    let rest = DiscoveredBatch {
+                        applied_sesno: committed,
+                        ..request
+                    };
+                    let _ = cp.enqueue_remainder(&_running.task_id, &rest, "t", || "tail".into());
+                    cp.finish(7997);
+                    let job = cp
+                        .freeze_next(&LinkGateState::Open)
+                        .0
+                        .expect("unapplied tail");
+                    assert_eq!(job.intent, BatchIntent::ApplyWindow);
+                    assert_eq!(job.start_sesno, committed + 1);
+                    assert_eq!(job.end_sesno, next.unwrap_or(5));
+                    assert_eq!(job.model_start_sesno, floor.or(peer.then_some(5)));
+                    assert_eq!(job.regen_roots.len(), usize::from(peer));
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 54);
+    println!("[BMC PASS] {checked} split-window schedules");
+}

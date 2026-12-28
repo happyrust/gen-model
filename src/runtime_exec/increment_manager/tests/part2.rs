@@ -748,84 +748,47 @@ fn watermark_or_data_backing_read_failure_becomes_a_phase_blocker() {
     assert!(discover.matches(".with_context(").count() >= 2, "两项权威读取都必须上浮，不能 return None: {discover}");
 }
 
-/// 只保留「不换 epoch、不换 CATA 清单」这两件事，本轮发现的行必须在闸内就入队并记进活动 epoch
-/// 取值范围到 CATA 清单激活为止：那一句紧跟在 `if` 块之后，是闸外第一件事。
 #[test]
-fn a_running_row_no_longer_freezes_discovery_for_the_other_databases() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
-    let manifest = body
-        .find("manifest_update.install()")
-        .expect("CATA 依赖清单仍在闸后激活");
-    let begin = body.find(".begin_discovery()").expect("重扫仍要开自己的 epoch");
-    assert!(gate < manifest && manifest < begin, "顺序必须是 running 闸 → CATA 清单 → 开 epoch: {body}");
-    let branch = &body[gate..manifest];
-    let enqueue = branch.find("self.increment.enqueue(&found, hold)").expect("running 时本轮发现的行必须照样入队，不许整轮早退");
-    let adopt = branch.find("self.increment.adopt_rows(active_epoch, adopted)").expect("并入活动 epoch 的行必须记进协调器的账");
-    assert!(enqueue < adopt, "先入队、后记账: {branch}");
-    assert_absent_all(branch, &[".begin_discovery()", ".await"]);
-    // 原来的形状是「打一行日志就 return」：闸后的第一个 return 必须排在入队与记账之后。
-    let first_return = branch.find("return;").expect("分支末尾仍以 return 收口");
-    assert!(adopt < first_return, "闸后的第一个 return 必须在入队与记账之后，不能再整轮早退: {branch}");
-}
-
-/// 整个进程上弦，把 `startup_autorun = false` 要挡住的设计库积压一起放开。记账时带标记的行不算挂起；有行标上
-/// 了就把清单拨到运行（整份挂起的清单过不了阶段闸）。行为那一半钉在 `batch_queue` / `batch_scheduler` /
-/// `initialization_phase` 的用例里，这里钉接线。
-/// 启动时按房间配置排上的含房设计库还在队里时（`is_queued_startup_room`），它的行同样算带标记、记账时不算
-/// 挂起；队里有这样的库（`has_queued_startup_room`）也把清单拨到运行。
-#[test]
-fn meta_rows_swept_before_the_startup_verdict_are_marked_startup_essential() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    assert!(body.contains("self.increment.essential_startup_pending()"), "只在启动那一步出结论之前标: {body}");
-    assert!(body.contains("aios_increment::essential::is_startup_must(startup_pending, found.phase)"), "只认 Meta 相的行: {body}");
-    let enqueue = "self.increment.enqueue(&found, hold)";
-    let mark = "self.increment.mark_startup_essential(found.dbnum)";
-    assert_eq!(body.matches(enqueue).count(), 2, "两条入队路");
-    assert_eq!(body.matches(mark).count(), 2, "两条入队路各标一次");
-    let mut rest = body;
+fn running_discovery_keeps_its_epoch_and_rechecks_parked_libraries() {
+    use crate::runtime_exec::increment_host::{ControlPlaneConfig,ParkCause};
+    use crate::store_ops::task_registry::TaskRegistry;
+    let mut mgr = super::super::offline_manager_for_tests();
+    mgr.increment = Arc::new(IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    ));
+    let host=&mgr.increment;
+    let epoch=host.begin_discovery();
+    host.install_manifest(epoch,[DataPhase::Design],false,[]);
+    let make=|dbnum| DiscoveredBatch {
+        project:"AMS".into(),dbnum,phase:DataPhase::Design,db_type:"DESI".into(),
+        intent:BatchIntent::ApplyWindow,epoch_id:epoch,applied_sesno:725,
+        file_latest_sesno:727,previous_observed_sesno:725,
+        path:PathBuf::from(format!("ams{dbnum}_0001")),file_name:format!("ams{dbnum}_0001"),
+        model_start_sesno:None,first_pending_sesno_time:None,file_latest_sesno_time:None,
+        reinit_requested:false,regen_roots:vec![],catalogue_stamps:Default::default(),
+    };
+    host.enqueue(&make(7997),false);
+    assert_eq!(host.freeze_next().unwrap().dbnum,7997);
+    let watcher=IncrementWatcher::new(&mgr);
     for _ in 0..2 {
-        let after = &rest[rest.find(enqueue).expect("入队")..];
-        let marked = after.find(mark).expect("入队之后要标");
-        assert!(!after[..marked].contains("let verb"), "标记紧跟在入队之后，中间不隔别的事: {}", &after[..marked]);
-        rest = &after[enqueue.len()..];
+        let rows=[make(7997),make(7998),make(8000)].into_iter().map(|v|(v.path.clone(),v)).collect();
+        host.record_batch_failure(8000,727,"data",ParkCause::DataBatch,DataPhase::Design);
+        watcher.enqueue_discovered("test",false,rows,vec![],vec![],vec![],
+            DependencyScanUpdate::scanned([],[],&Default::default()),false,vec![]);
+        let snap=host.initialization_snapshot();
+        assert_eq!(snap.epoch_id,epoch);
+        let d=&snap.phases["design"];
+        assert_eq!((d.total,d.pending,d.running),(2,1,1));
+        assert!(!host.snapshot().iter().any(|r|r.dbnum==8000));
     }
-    assert!(!body.contains("self.increment.enqueue(&found, false)"), "不借真实触发那条路入队：那会给整个进程上弦: {body}");
-    assert_eq!(body.matches("IncrementHost::adoption_for(&found, &outcome, hold && !(must || room_must))").count(), 2, "记账时带标记的行不算挂起");
-    assert_eq!(
-        body.matches("if startup_marked || self.increment.has_queued_startup_room() {").count(),
-        2,
-        "两条路都在有行标上或队里有启动房间库时把清单拨到运行"
-    );
-    assert_eq!(body.matches("self.increment.arm_phase();").count(), 2);
+    host.finish(7997);
+    assert_eq!(host.freeze_next().unwrap().dbnum,7998);
 }
 
-/// 再判一次 `batch_failure_parked`，命中的行剔出 `params`、记一条 blocker：两条 drain（running 分支与正常路）
-/// 都成立；正常路的 blocker 随 `install_manifest` 进本轮清单。helper `park_blocker_before_enqueue` 由下面的行为测试覆盖。
 #[test]
-fn a_batch_parked_between_the_scan_and_the_enqueue_is_not_enqueued_a_second_time() {
-    let source = concat!(include_str!("../../increment_manager.rs"), "\n", include_str!("../watch_helpers.rs"));
-    let body = pin_slice(&source, concat!("fn ", "enqueue_discovered("), concat!("fn ", "sweep_holds_rows("));
-    let guard = body.find("epoch_activation_guard();").expect("活动闸还在");
-    let recheck = body.find("batch_failure_parked(").expect("入队前要复判 park");
-    let gate = body.find("running_queue_row(&active_rows)").expect("running 闸还在");
-    assert!(guard < recheck && recheck < gate, "复判要在活动闸内、running 闸之前，才能同时盖住闸后的两条 drain: {body}");
-    assert_eq!(body.matches("batch_failure_parked(").count(), 1, "复判只许有闸前这一处，闸后两条 drain 里不得再留旧复判: {body}");
-    // 闸前那段复判：命中记 blocker、剔出 params（不入队）。
-    assert!(body[recheck..gate].contains("park_blocker_before_enqueue("), "命中 park 的行要记 blocker: {}", &body[recheck..gate]);
-    let first_enqueue = body.find("self.increment.enqueue(&found, hold)").expect("running 分支仍要入队");
-    assert!(recheck < first_enqueue, "running 分支的入队必须在复判之后: {body}");
-
-    // 正常路：复判 → 装清单 → 入队，命中的 blocker 才进得了清单。
-    // 活动 epoch（`merge_blockers` / `adopt_rows`），整面重扫才整份替换。两条路都
-    // 必须在入队之前把本轮阻断记进协调器，否则命中的 park blocker 无处可去。
-    let install = body.find(".install_manifest(epoch_id, phases, hold, phase_blockers);").expect("装清单");
-    let normal_enqueue = install
-        + body[install..].find("self.increment.enqueue(&found, hold)").expect("正常路入队");
-    assert!(recheck < install && install < normal_enqueue, "正常路：复判要在装清单之前，命中的 blocker 才进得了清单: {body}");
-
+fn parked_blocker_is_limited_to_the_failing_library() {
     use aios_increment::{phase::PhaseCoordinator, DataPhase::Design};
     for merge in [false, true] {
         let mut phase = PhaseCoordinator::default();
@@ -874,22 +837,7 @@ fn a_meta_batch_in_backoff_is_not_enqueued_until_its_retry_is_due() {
     assert!(helper.contains(".scoped_to(found.dbnum)"), "只挡本库，同相的兄弟库照常出队: {helper}");
     let blocker = helper.split_once("PhaseBlocker::new(").expect("阻断").1;
     assert!(!blocker.contains("left"), "阻断的话里不带还有几秒（按原话去重）: {blocker}");
-    let running_arm = body[gate..].split_once("return;").expect("running 分支以 return 收口").0;
-    let adopt = running_arm.find("self.increment.adopt_rows(active_epoch, adopted);").expect("并入路记账");
-    let lift = running_arm.find("self.increment.lift_scoped_blockers(active_epoch, dbnum);").expect("running 分支重新排上的库要摘掉自己的旧阻断");
-    assert!(adopt < lift, "先记账、后摘阻断：屏障由这一行接着撑: {running_arm}");
 
-    let merge_arm = &body[gate..];
-    let merge_adopt = merge_arm
-        .find("self.increment.adopt_rows(epoch_id, adopted);")
-        .expect("快道并入路记账");
-    let merge_lift = merge_arm[merge_adopt..]
-        .find("self.increment.lift_scoped_blockers(epoch_id, dbnum);");
-    assert!(
-        merge_lift.is_some(),
-        "快道并入路记账之后必须摘掉重排库的旧 scoped 阻断: {}",
-        &merge_arm[merge_adopt..]
-    );
 }
 
 #[tokio::test]

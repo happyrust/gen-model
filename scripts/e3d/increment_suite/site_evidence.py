@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import re
+import struct
 
 from site_inventory import REF, db_of, ref, require, unique
 
@@ -82,17 +83,24 @@ def export_evidence(driver, site):
     evidence = dict(receipt=driver.last, sha256=digest, snapshot_sha256=hashlib.sha256(snapshot_bytes).hexdigest(),
                     session=row["sesno_after"].get(str(site.db)),
                     objects=len(snapshot["members"]), geometry=snapshot["meta"]["geometry_count"])
-    return evidence, tree(snapshot, site)
+    return evidence, tree(snapshot, site, rvm, digest)
 
 
-def tree(doc, site):
-    """Use the verified export root for the sole anonymous top-level envelope."""
+class _Scene(dict):
+    """Keep the sealed RVM location out of tree equality and serialized evidence."""
+    rvm = None
+    digest = None
+
+
+def tree(doc, site, rvm=None, digest=None):
+    """An implied tube is identified by its resolved branch and export ordinal only."""
     meta, rows = doc["meta"], doc["members"]
     require(meta["dbnum"] == site.db and meta["root_name"] == "=" + site.ref and
             len(rows) == meta["member_count"] and len(rows) > 0 and
             sum(len(m["geometries"]) for m in rows) == meta["geometry_count"],
             "RVM 目标、库号或数量不符")
-    ids, data = {}, {}
+    ids, data, labels = {}, _Scene(), {}
+    data.rvm, data.digest = rvm, digest
     for row in rows:
         if row["parent_stable_id"] is None:
             require(not ids and (row["refno"] == site.ref or
@@ -100,12 +108,25 @@ def tree(doc, site):
                      and (not site.name or row["name"] == site.name))), "RVM 根节点不匹配")
             key, parent = site.ref, None
         else:
-            key = ref(row["refno"])
-            require(row["resolved"] and db_of(key) == site.db and row["parent_stable_id"] in ids,
-                    "RVM 子对象身份或 Owner 未解析")
+            require(row["parent_stable_id"] in ids, "RVM 子对象 Owner 未解析")
             parent = ids[row["parent_stable_id"]]
+            require(not parent.startswith("implicit-"), "隐式管段不能作为其他对象的 Owner")
+            if row["noun"] == "TUBI" and row["refno"] is None and row["resolved"] is False:
+                ordinal = row.get("ordinal")
+                owner = labels[parent]
+                branch = owner if owner.startswith("BRANCH ") else "BRANCH " + owner
+                require(data[parent]["kind"] in ("BRAN", "BRANCH") and parent != site.ref
+                        and type(ordinal) is int and ordinal > 0 and row["geometries"]
+                        and row.get("identity_source") == "stable_hash"
+                        and row["name"] == f"TUBE {ordinal} of {branch}",
+                        "RVM 隐式管段的分支或序号未确认")
+                key = f"implicit-{parent.replace('/', '_')}-{ordinal}"
+            else:
+                key = ref(row["refno"])
+                require(row["resolved"] and db_of(key) == site.db, "RVM 子对象身份未解析")
         require(key not in data and row["stable_id"] not in ids, "RVM 对象身份重复")
         ids[row["stable_id"]] = key
+        labels[key] = row["name"]
         geo = [{k: v for k, v in g.items() if k != "index"} for g in row["geometries"]]
         data[key] = dict(parent=parent, kind=row["noun"], pos=row["translation_mm"],
                          bbox=row["aabb_world_mm"], geo=geo)
@@ -135,6 +156,74 @@ def verify_resize(a, b):
             "RVM 的包围盒未沿 BOX 局部 X 轴按预期扩展")
 
 
+def _facet_records(scene):
+    """Read facet records in export order from the RVM bound to this snapshot."""
+    require(getattr(scene, "rvm", None) and scene.digest, "面片位移缺少原始 RVM")
+    buf = scene.rvm.read_bytes()
+    require(hashlib.sha256(buf).hexdigest() == scene.digest, "面片 RVM 摘要不符")
+    tags = {struct.pack(">4I", *name): kind for name, kind in
+            [(b"PRIM", "Primitive"), (b"OBST", "Obstruction"), (b"INSU", "Insulation")]}
+    geometries = iter((key, i, g) for key, node in scene.items() for i, g in enumerate(node["geo"]))
+    records = {}
+    start = 0
+    while start + 24 <= len(buf):
+        tag = buf[start:start+16]
+        if tag == struct.pack(">4I", *b"END:"):
+            require(next(geometries, None) is None, "RVM 几何记录缺失")
+            return records
+        end = struct.unpack_from(">I", buf, start+16)[0]
+        require(start + 24 <= end <= len(buf), "RVM 记录越界")
+        if tag in tags:
+            entry = next(geometries, None)
+            require(entry and start + 104 <= end, "RVM 几何记录数量或长度异常")
+            key, i, geo = entry
+            facet = struct.unpack_from(">I", buf, start+28)[0] == 11
+            require(tags[tag] == geo["geo_type"] and facet == (geo["kind"] == "FacetGroup"),
+                    "RVM 面片记录与快照顺序不符")
+            if facet:
+                records[key, i] = memoryview(buf)[start:end]
+        start = end
+    require(False, "RVM 缺少结束记录")
+
+
+def _facet_vertices(record, geo):
+    matrix = struct.unpack_from(">12f", record, 32)
+    transform = geo["transform"]
+    require(values_match(matrix[:9], transform["matrix3"], [0]*9, 1e-10)
+            and values_match([v*1000 for v in matrix[9:]], transform["translation_mm"], [0]*3),
+            "RVM 面片矩阵与快照不符")
+    cursor = 104
+
+    def count():
+        nonlocal cursor
+        require(cursor + 4 <= len(record), "RVM 面片计数截断")
+        n = struct.unpack_from(">I", record, cursor)[0]
+        cursor += 4
+        require(0 < n <= (len(record)-cursor)//4, "RVM 面片计数越界")
+        return n
+
+    layout, points, normals = [], [], []
+    for _ in range(count()):
+        contours = []
+        for _ in range(count()):
+            size = count()
+            require(size >= 3 and cursor + size*24 <= len(record), "RVM 轮廓顶点数无效")
+            contours.append(size)
+            for _ in range(size):
+                row = struct.unpack_from(">6f", record, cursor)
+                cursor += 24
+                require(all(map(math.isfinite, row)), "RVM 面片数值无效")
+                points.append([1000*(sum(row[j]*matrix[3*j+k] for j in range(3)) + matrix[9+k])
+                               for k in range(3)])
+                normals.append(row[3:])
+        layout.append(contours)
+    bounds = [fn(pt[k] for pt in points) for fn in (min, max) for k in range(3)]
+    require(cursor == len(record) and values_match(bounds, geo["bbox_world_mm"], [0]*6)
+            and geo["detail"] == dict(polygons=len(layout), contours=sum(map(len, layout)),
+                                      vertices=len(points)), "RVM 面片与快照不符")
+    return layout, points, normals
+
+
 def verify_rvm(left, right, op, member, created=None):
     rid = member["ref"]
     require(rid in left, "操作对象未进入前版 RVM")
@@ -154,6 +243,7 @@ def verify_rvm(left, right, op, member, created=None):
             if node["parent"] in affected:
                 affected.add(key)
     shifted = 0
+    facets = None
     for key in left.keys() & right.keys():
         a, b = left[key], right[key]
         if key not in affected or op in ("add", "remove"):
@@ -170,12 +260,26 @@ def verify_rvm(left, right, op, member, created=None):
             if a["bbox"] or b["bbox"]:
                 require(a["bbox"] and b["bbox"] and values_match(a["bbox"], b["bbox"], delta*2),
                         "RVM 子对象包围盒位移不符")
-            for x, y in zip(a["geo"], b["geo"]):
-                require(x["transform"]["matrix3"] == y["transform"]["matrix3"] and
-                        values_match(x["transform"]["translation_mm"], y["transform"]["translation_mm"], delta)
+            for i, (x, y) in enumerate(zip(a["geo"], b["geo"])):
+                require(x["transform"]["matrix3"] == y["transform"]["matrix3"]
                         and values_match(x["bbox_world_mm"], y["bbox_world_mm"], delta*2)
                         and all(x[k] == y[k] for k in ("geo_type", "kind", "detail", "extra")),
                         "RVM 子几何未同步移动或形状意外改变")
+                if x["kind"] == "FacetGroup" and x["transform"] == y["transform"]:
+                    # Design may bake the move into the vertices with a fixed transform.
+                    if facets is None:
+                        facets = _facet_records(left), _facet_records(right)
+                    layout, pts, normals = _facet_vertices(facets[0][key, i], x)
+                    shape, moved, directions = _facet_vertices(facets[1][key, i], y)
+                    require(layout == shape and all(values_match(u, v, delta)
+                            for u, v in zip(pts, moved, strict=True)) and all(
+                            values_match(u, v, [0]*3, 1e-5)
+                            for u, v in zip(normals, directions, strict=True)),
+                            "RVM 面片轮廓、顶点位移或法线不符")
+                else:
+                    require(values_match(x["transform"]["translation_mm"],
+                                         y["transform"]["translation_mm"], delta),
+                            "RVM 子几何变换位移不符")
                 shifted += 1
     require(op != "move" or shifted > 0, "设备没有可核对的下游几何，联动未覆盖")
     return dict(changed=sum(left.get(k) != right.get(k) for k in left.keys() | right.keys()),

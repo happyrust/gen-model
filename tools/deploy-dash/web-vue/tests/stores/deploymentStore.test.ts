@@ -367,3 +367,56 @@ it('清单长期不一致时有界重试，手动重试后退出向导取消计�
   expect(load).not.toHaveBeenCalled();
   expect(writes).toEqual([]);
 });
+
+it.each(['HTTP 401', 'site_access.login', '写入需要有效的普华登录授权'])('授权失败 %s 后保留选库，已有模型可读，确认仅重试失败库', async error => {
+  const { flow, ui, status } = await setup();
+  const db = useDbnumsStore();
+  flow.draft.jobId = '91';
+  db.initJob = { id: 91, kind: 'init', state: 'done', exit_code: 7, init: { entries: [
+    { dbnum: 7997, state: 'already_initialized', model_verdict: 'in_sync' },
+    { dbnum: 8000, state: 'blocked', error: error + ' test-private-message' }
+  ] } };
+  response = { ...response, owed_dbnums: [8000] };
+  status.acceptSnapshot(snap());
+  await flow.refresh();
+  expect(flow.draft.selected).toEqual([7997, 8000]);
+  expect(flow.waitingCatalog).toBe(false);
+  expect(flow.syncSummary).toContain('1/2');
+  expect(flow.loginFailed).toEqual([8000]);
+  expect(flow.retry).toEqual([8000]);
+  expect(JSON.stringify(localStorage)).not.toContain('test-private-message');
+  flow.go(6);
+  await flushPromises();
+  const replace = vi.fn();
+  const tab = { location: { replace }, document: document.implementation.createHTMLDocument(''), opener: window };
+  vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
+  flow.openPreview();
+  expect(new URL(replace.mock.calls[0][0]).searchParams.get('dbnums')).toBe('7997');
+  flow.showPanel(5);
+  await flushPromises();
+  flow.draft.selected.push(8012);
+  const confirm = vi.spyOn(ui, 'askConfirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  await flow.generate();
+  const message = confirm.mock.calls[0][0];
+  expect(message).toEqual(expect.objectContaining({ body: expect.stringContaining('8000') }));
+  expect(JSON.stringify(message)).not.toMatch(/7997|8012/);
+  expect(writes).toEqual([]);
+  await flow.generate();
+  expect(writes).toEqual([[8000]]);
+  expect(flow.draft.selected).toEqual([7997, 8000, 8012]);
+});
+
+it('确认重试期间任务被替换，不能重放上一轮写入', async () => {
+  const { flow, ui } = await setup();
+  const db = useDbnumsStore();
+  flow.draft.jobId = '92';
+  db.initJob = { id: 92, kind: 'init', state: 'done', init: { entries: [
+    { dbnum: 8000, state: 'blocked', error: 'HTTP 401' }
+  ] } };
+  vi.spyOn(ui, 'askConfirm').mockImplementation(async () => {
+    db.initJob = { id: 95, kind: 'init', state: 'done', init: { entries: [] } };
+    return true;
+  });
+  await flow.generate();
+  expect(writes).toEqual([]);
+});

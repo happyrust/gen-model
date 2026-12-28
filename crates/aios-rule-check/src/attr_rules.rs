@@ -19,7 +19,7 @@ use parry3d::math::Point;
 use serde::{Deserialize, Serialize};
 
 use super::room::{self, Item as RoomItem, RoomSemantics};
-use super::{MAX_VIOLATIONS_PER_RULE, UNIT, resolve_effective_insulation_mm};
+use super::{MAX_VIOLATIONS_PER_RULE, UNIT};
 use crate::types::{ElementAttributes, aabb_min_distance};
 
 const WORLD_EXTENT: f32 = 1.0e9;
@@ -693,8 +693,9 @@ fn attr_with_bran_fallback(refno: RefU64, keys: &[&str], attrs: &dyn ElementAttr
     None
 }
 
+#[cfg(test)]
 fn effective_insulation_mm(refno: RefU64, attrs: &dyn ElementAttributes) -> f32 {
-    resolve_effective_insulation_mm(refno, None, attrs)
+    super::geometry::resolve_effective_insulation_mm(refno, None, attrs)
 }
 
 fn is_itub_item(refno: RefU64, attrs: &dyn ElementAttributes, cfg: &super::ScopeNamingConfig) -> bool {
@@ -1511,9 +1512,11 @@ fn evaluate_attrs_limited(
                         missing_input += 1;
                         continue;
                     }
+                    let (Some(up_insu),Some(self_insu))=(crate::geometry::resolved_layer(up_ref,None,attrs),crate::geometry::resolved_layer(bran,None,attrs)) else {
+                        missing_input+=1;
+                        continue;
+                    };
                     checked_items += 1;
-                    let up_insu = effective_insulation_mm(up_ref, attrs);
-                    let self_insu = effective_insulation_mm(bran, attrs);
                     if up_insu <= 0.0 && self_insu > 0.0 {
                         violations.push(AttrViolationJson {
                             evidence: Vec::new(),
@@ -1545,7 +1548,11 @@ fn evaluate_attrs_limited(
                     if !seen_brans.insert(bran) {
                         continue;
                     }
-                    let insu = effective_insulation_mm(bran, attrs) as f64;
+                    let Some(mm) = crate::geometry::resolved_layer(bran,None,attrs) else {
+                        missing_input+=1;
+                        continue;
+                    };
+                    let insu=f64::from(mm);
                     if insu <= 0.0 {
                         continue;
                     }
@@ -2850,6 +2857,7 @@ mod tests {
             st.ancestors.insert((RefU64(bran), "SITE"), (RefU64(701), "/1RRA-INSTHB".into()));
             st.ancestors.insert((RefU64(bran), "ZONE"), (RefU64(702), "/1RCP-ITUB".into()));
         }
+        st.attrs.insert((RefU64(800), "INSU"), "0".into());
         st.attrs.insert((RefU64(910), "HREF"), RefU64(800).to_pdms_str());
         st.attrs.insert((RefU64(910), "INSU"), "50mm".into());
         st.attrs.insert((RefU64(911), "HREF"), RefU64(801).to_pdms_str());

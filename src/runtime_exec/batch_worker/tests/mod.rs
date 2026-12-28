@@ -68,6 +68,7 @@ fn model_receipt_fixture() -> DataBatchTaskResult {
         batch: None,
         units: Vec::new(),
         warnings: Vec::new(),
+        model_progress: Default::default(),
         model_verdict: Some("in_sync".into()),
         model_caught_up_at: Some("2026-09-05T17:01:43Z".into()),
         remainder_task_id: None,

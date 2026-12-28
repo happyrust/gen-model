@@ -141,6 +141,7 @@ pub enum BackendEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BackendCommand {
     Up,
+    UpLowMemoryOnce,
     Down { force: bool },
     StartService(SvcName),
     /// 内部恢复任务。None 要求已有进程记录，Some 是本次系统启动时间及最晚启动时间。

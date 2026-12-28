@@ -742,3 +742,78 @@ function Test-AcceptedNoopSaveworkDriverResult {
         return $false
     }
 }
+
+# 保存完成后由 Design 重新定位目标，核对名称、归属和坐标。不能用保存前的查询充当还原证据。
+function Get-SuiteSavedEvidenceError {
+    param([string]$Spec, [string]$LogText)
+
+    $leaf = [IO.Path]::GetFileName((($Spec -replace '\\', '/') -replace '@(?:[0-9+]+|primary|secondary|both)$', ''))
+    if ($leaf -notmatch '^(?:room_|connect_)?(bran_reparent|member_move|pave_move)_(apply|restore)\.mac$') { return }
+    $kind = $Matches[1]
+    $restore = $Matches[2] -eq 'restore'
+    $parts = [regex]::Split($LogText, '(?m)^\s*VERIFY-SAVED-(?:BEGIN|END)\s*$')
+    if ($parts.Count -ne 3 -or $LogText -notmatch '(?s)VERIFY-SAVED-BEGIN.*VERIFY-SAVED-END') {
+        return "$leaf 缺少唯一的保存后回读段"
+    }
+    $names = [regex]::Matches($parts[1], '(?im)^\s*Name\s+(/\S+)\s*$')
+    $refs = [regex]::Matches($parts[1], '(?im)^\s*Ref\s+=?(\d+/\d+)\s*$')
+    $expected = if ($kind -eq 'member_move') { 1 } else { 2 }
+    if ($names.Count -ne $expected -or $refs.Count -ne $expected) { return "$leaf 回读对象数量不符" }
+    for ($i = 0; $i -lt $expected; $i++) {
+        if ($refs[$i].Index -gt $names[$i].Index -or
+            ($i -gt 0 -and ($names[$i-1].Index -gt $refs[$i].Index -or $refs[$i-1].Groups[1].Value -eq $refs[$i].Groups[1].Value))) {
+            return "$leaf 回读的对象身份不唯一或顺序错误"
+        }
+    }
+    $first = $names[0].Groups[1].Value
+    if ($kind -eq 'bran_reparent') {
+        if ($first -notmatch '^(/.+)-BRAN-S-M5$') { return "$leaf 回读的不是原 M5" }
+        $owner = $Matches[1] + $(if ($restore) { '-BRAN-S' } else { '-BRAN-NEW' })
+        if ($names[1].Groups[1].Value -ne $owner) { return "$leaf 保存后 M5 属主应为 $owner" }
+        # 关联保存前的 Q REF / Q NAME，防止同名重建遮住了身份变化。
+        foreach ($i in 0,1) {
+            $name = [regex]::Escape($names[$i].Groups[1].Value)
+            $ref = [regex]::Escape($refs[$i].Groups[1].Value)
+            if ($parts[0] -notmatch "(?im)^\s*Ref\s+=?$ref\s*\r?\n\s*Name\s+$name\s*$") {
+                return "$leaf 保存前后引用号不一致或缺少基线"
+            }
+        }
+        return
+    }
+    if ($kind -eq 'member_move') {
+        if ($first -notmatch '-EQ-RM$') { return "$leaf 回读的不是跨房设备" }
+        $east = if ($restore) { 8703 } else { 16703 }
+        $north = @(10861)
+        $up = 6580
+    } else {
+        if ($first -notmatch '^(/.+)-RM-R201-P1-V2$' -or
+            $names[1].Groups[1].Value -ne ($first -replace 'V2$', 'V3')) {
+            return "$leaf 未按顺序回读同一面板的 V2、V3"
+        }
+        $east = if ($restore) { -150 } else { -350 }
+        $north = @(150,-150)
+        $up = 0
+    }
+    # PAVE 在部分 Design 版本中只打印 PLOO 平面的 E/N。跨房设备必须明确给出高度。
+    $number = '([+-]?\d+(?:\.\d+)?)[ \t]*(?:mm)?'
+    $height = "[ \t]+([UD])[ \t]*$number"
+    if ($kind -eq 'pave_move') { $height = "(?:$height)?" }
+    $positions = [regex]::Matches($parts[1], "(?im)^[ \t]*Pos(?:ition)?[ \t]+([EW])[ \t]*$number[ \t]+([NS])[ \t]*$number$height(?:[ \t]+WRT[ \t]+[^\r\n]+)?[ \t]*\r?$")
+    if ($positions.Count -ne $expected) { return "$leaf 缺少完整的毫米坐标回读" }
+    for ($i = 0; $i -lt $expected; $i++) {
+        if ($positions[$i].Index -lt $names[$i].Index -or
+            ($i + 1 -lt $expected -and $positions[$i].Index -gt $refs[$i+1].Index)) {
+            return "$leaf 坐标与回读对象顺序不一致"
+        }
+        $axes = $positions[$i].Groups
+        $wanted = @($east, $north[$i], $up)
+        for ($j = 0; $j -lt 3; $j++) {
+            if ($j -eq 2 -and $kind -eq 'pave_move' -and -not $axes[6].Success) { continue }
+            $v = [double]::Parse($axes[2*$j+2].Value, [Globalization.CultureInfo]::InvariantCulture)
+            if ($axes[2*$j+1].Value -match '[WSD]') { $v = -$v }
+            if ([math]::Abs($v - $wanted[$j]) -gt 0.5) {
+                return "$leaf 保存后坐标不符，$($names[$i].Groups[1].Value) 应为 $($wanted -join ', ') mm"
+            }
+        }
+    }
+}

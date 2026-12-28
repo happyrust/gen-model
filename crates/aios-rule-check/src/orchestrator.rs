@@ -317,6 +317,8 @@ impl CheckRunManager {
 
     pub fn active_count(&self) -> usize { self.active.len() }
 
+    pub fn is_active(&self, run_id: &str) -> bool { self.active.contains_key(run_id) }
+
     async fn prepare_queued_run(
         &self,
         plan: &ValidatedRunPlan,

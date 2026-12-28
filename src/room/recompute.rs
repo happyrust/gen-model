@@ -1805,6 +1805,27 @@ async fn stamp_dbnum_room_generation(dbnum: u32, generation: &str, scope_label: 
     }
 }
 
+pub(crate) async fn confirm_empty_library_on(
+    db: &surrealdb::Surreal<surrealdb::engine::any::Any>,
+    dbnum: u32,
+    projected: bool,
+) -> anyhow::Result<()> {
+    confirmed_library_roots(&[], projected, has_model_rows_on(db, dbnum).await?)
+}
+
+/// 非空模型却折不出根时，空差集不能证明整库对齐。
+pub(crate) fn confirmed_library_roots(
+    roots: &[RefNo],
+    has_projected: bool,
+    has_durable: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !roots.is_empty() || !(has_projected || has_durable),
+        "库上有模型行，但文件侧与 pe 侧都折不出根清单（覆盖面未知），本轮不盖章"
+    );
+    Ok(())
+}
+
 /// 覆盖面判定的纯函数：`expected` 是 `DbSet@T` 上的全部生成根（`None` = 枚举不出来，按不全处理），
 /// `covered` 是这一轮算过的根（投影里有回执的 + 点名回读库的）。返回没覆盖到的根（按 `expected` 序）；
 /// `None` 表示覆盖面未知。空 `Some` = 整库。
@@ -2480,8 +2501,8 @@ async fn recompute_dbnum_room_edges_now_inner(
     numbers.roots = roots.len();
     // 库上有模型行（投影或持久层），根清单却一根都折不出来：这不是「算齐了」，是「不知道要算什么」。
     // 而「重新初始化房间模型」刚把它的边整表删过——那批边就永久消失了（2026-11-17）。
-    if roots.is_empty() && (has_projected || has_durable) {
-        let detail = "库上有模型行，但文件侧与 pe 侧都折不出根清单（覆盖面未知），本轮不盖章";
+    if let Err(error) = confirmed_library_roots(&roots, has_projected, has_durable) {
+        let detail = error.to_string();
         eprintln!("dbnum={dbnum} 整库房间重算跳过：{detail}");
         note_recompute_attempt(dbnum, false, detail.to_string());
         return false;
@@ -2497,12 +2518,9 @@ async fn recompute_dbnum_room_edges_now_inner(
     .await
     {
         Ok(report)
-            if report.failed.is_empty() && {
-                // 覆盖面自证（与 `batch_worker::n` 同义）：
-                let covered: std::collections::HashSet<_> =
-                    report.covered_roots.iter().copied().collect();
-                roots.iter().all(|root| covered.contains(root))
-            } =>
+            if report.failed.is_empty()
+                && room_recompute_uncovered(Some(&roots), &report.covered_roots)
+                    .is_some_and(|missing| missing.is_empty()) =>
         {
             numbers.note_report(&report);
             // 整库算齐：盖章（`Aligned`）并把「按别代写过」的杂记清空，与 task_end 同一笔纪律。

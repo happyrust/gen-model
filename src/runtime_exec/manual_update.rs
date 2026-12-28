@@ -22,7 +22,7 @@ use surrealdb::sql::Thing;
 use aios_e3d_record::db_file_header::DbBasicInfo;
 
 use crate::runtime_exec::increment_host::{
-    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost,
+    BatchIntent, BlockedDbnum, DataPhase, DiscoveredBatch, Enqueued, IncrementHost, RoundSource,
     ManualEnqueueOptions, ManualEnqueueReceipt, ModelRetryReleased, PhaseBlocker,
     ShadowedCandidate, TracePoint,
 };
@@ -396,6 +396,8 @@ pub(crate) struct DbnumExecOutcome {
     pub(crate) advanced_from: Option<i32>,
     /// 已复核文件身份与数据支撑，且数据水位恰好在冻结右端。单凭没有数据窗不能推断这一点。
     pub(crate) already_applied: bool,
+    pub(crate) handoff_persist_failed: bool,
+    pub(crate) transfers: crate::model_domain::model_update_plan::RootTransfers,
     pub(crate) batch: Option<DataBatchResult>,
     pub(crate) unit_tasks: Vec<UnitTask>,
     pub(crate) warnings: Vec<String>,
@@ -2588,24 +2590,9 @@ impl<'a> ManualUpdateService<'a> {
                 self.increment.set_shadowed(epoch_id, shadowed);
                 epoch_id
             };
-            for mut found in to_enqueue {
-                found.epoch_id = epoch_id;
+            let entry = if source.is_manual() { RoundSource::Manual } else { RoundSource::Node };
+            self.increment.enqueue_round(&_activation, epoch_id, extend, entry, to_enqueue, |found, outcome| {
                 let dbnum = found.dbnum;
-                // 人按下的执行永不挂起：回执刚告诉他「已入队」，行却不动，是
-                // 最难自查的一种失望。它同时放行这个 dbnum 启动时挂起的积压。
-                let outcome = self.increment.enqueue(&found, false);
-                if extend && let Some(row) = IncrementHost::adoption_for(&found, &outcome, false) {
-                    self.increment.adopt_rows(epoch_id, [row]);
-                }
-                // 只有确有后继行的显式重试才可清除该库的失败账。
-                if source.is_manual() && outcome.info.position > 0 {
-                    self.increment.reset_batch_failure(dbnum);
-                    if extend {
-                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
-                    }
-                }
-                // `previous_observed_sesno` 是 `merged_sesnos` 的基线，入队时冻结、随
-                // 队列行传给 worker，此后只活在内存里。2026-08-17 的九场景全红就是栽在
                 self.increment.debug_trace(TracePoint::Enqueue, dbnum, || {
                     serde_json::json!({
                         "intent": format!("{:?}", found.intent),
@@ -2621,7 +2608,7 @@ impl<'a> ManualUpdateService<'a> {
                     Enqueued::Merged => receipt.merged.push(outcome.info),
                     Enqueued::AlreadyCovered => receipt.already_covered.push(dbnum),
                 }
-            }
+            });
             source.tag_target(&self.increment, &receipt);
             // 启动 / 周期重扫排下、本次没勾到的行：盖成本轮 epoch，别让它们等下一次重扫。
             self.increment
@@ -2865,34 +2852,18 @@ impl<'a> ManualUpdateService<'a> {
                 );
                 epoch
             };
-            let mut adopted = Vec::new();
-            let mut retried = Vec::new();
-            for mut found in data {
-                found.epoch_id = epoch_id;
-                let outcome = self.increment.enqueue(&found, false);
-                self.increment.mark_startup_room(found.dbnum);
-                if extend {
-                    adopted.extend(IncrementHost::adoption_for(&found, &outcome, false));
-                    if outcome.info.position > 0 {
-                        retried.push((found.dbnum, found.file_latest_sesno));
-                    }
-                }
-                println!(
-                    "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
-                    found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
-                );
-            }
-            if extend {
-                self.increment.adopt_rows(epoch_id, adopted);
-                for (dbnum, end) in retried {
-                    if !self.increment.is_batch_failure_blocked_for_end(dbnum, end) {
-                        self.increment.lift_scoped_blockers(epoch_id, dbnum);
-                    }
-                }
-            } else {
+            self.increment.enqueue_round(
+                &_activation, epoch_id, extend, RoundSource::StartupRoom, data,
+                |found, outcome| {
+                    println!(
+                        "[startup-room] 含房设计库 dbnum={} 入队（epoch={epoch_id}）：sesno {}..={}（task {}）",
+                        found.dbnum, outcome.info.start_sesno, outcome.info.end_sesno, outcome.info.task_id
+                    );
+                },
+            );
+            if !extend {
                 self.increment.adopt_stale_rows_into("startup-room", epoch_id);
             }
-            self.increment.arm_phase();
         }
         self.increment.wake();
         targets
@@ -3024,6 +2995,8 @@ impl<'a> ManualUpdateService<'a> {
         >| DbnumExecOutcome {
             advanced_from: None,
             already_applied: false,
+            handoff_persist_failed: false,
+            transfers: Default::default(),
             batch,
             unit_tasks,
             warnings,
@@ -3414,6 +3387,7 @@ impl<'a> ManualUpdateService<'a> {
         println!("dbnum={dbnum} 阶段完成: 暂存应用返回");
         warnings.extend(incr.warnings.iter().map(|w| format!("dbnum={dbnum}: {w}")));
 
+        let mut handoff_persist_failed = false;
         let mut units = Vec::new();
         if let Some(err) = incr.errors.first() {
             batch.status = BatchStatus::Failed;
@@ -3474,14 +3448,15 @@ impl<'a> ManualUpdateService<'a> {
                         .cloned(),
                 );
                 // 跨库交接（GitHub #34 前置 2 / #35）：级联命中、却落在别的设计库里的元素交给那个库的任务——
-                warnings.extend(
-                    crate::model::cross_db_handoff::hand_off(
-                        self.increment,
-                        dbnum,
-                        &success.model_plan.cross_db_elements,
-                    )
-                    .await,
-                );
+                let report = crate::model::cross_db_handoff::hand_off(
+                    env.db,
+                    self.increment,
+                    dbnum,
+                    &success.model_plan.cross_db_elements,
+                )
+                .await;
+                handoff_persist_failed = report.persist_failed;
+                warnings.extend(report.warnings);
             }
         }
 
@@ -3505,7 +3480,12 @@ impl<'a> ManualUpdateService<'a> {
                 message: batch.message.clone(),
             },
         );
-        finish(Some(batch), units, warnings, side_actions, initialization)
+        let mut outcome = finish(Some(batch), units, warnings, side_actions, initialization);
+        outcome.handoff_persist_failed = handoff_persist_failed;
+        if let Some(success) = incr.successes.into_iter().next() {
+            outcome.transfers = success.model_plan.transfers;
+        }
+        outcome
     }
 }
 

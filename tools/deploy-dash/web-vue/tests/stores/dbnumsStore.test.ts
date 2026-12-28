@@ -568,3 +568,14 @@ describe('一键初始化进度恢复、容错交互与报告导出', () => {
     expect(writes()).toEqual([]);
   });
 });
+
+it('登录拒绝不导出原始报文，能按库号排查', () => {
+  const error = 'HTTP 401 site_access.login test-private-message';
+  const job = { id: 83, state: 'done', exit_code: 4, message: error, init: { outcome: 'failed',
+    global_abort_reason: error, entries: [{ dbnum: 8000, state: 'blocked', error }] } };
+  for (const report of [formatInitReportJson(job), formatInitReportText(job)]) {
+    expect(report).toContain('8000');
+    expect(report).toContain('请重新登录');
+    expect(report).not.toContain('test-private-message');
+  }
+});

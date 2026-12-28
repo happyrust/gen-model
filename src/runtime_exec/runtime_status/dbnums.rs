@@ -457,10 +457,21 @@ pub async fn collect_full_dbnums(
             annotate_ref0s(rows, |dbnum| skeleton.ref0s_of(dbnum));
         }
     }
+    // 仅完整查询提供。不能把扫描到的文件或已初始化子集当作已登记范围。
+    let name = aios_core::helper::to_e3d_name(mdb);
+    let mirror_scope = crate::e3d_direct::mdb_membership::get(project, name.as_ref())
+        .filter(|membership| membership.declaration_complete())
+        .map(|membership| {
+            let expected = membership.element_databases().map(|db| db.dbnum)
+                .chain(crate::options::extra_element_dbnums().iter().copied())
+                .collect::<std::collections::BTreeSet<_>>();
+            json!({"project":project, "mdb":mdb, "dbnums":expected})
+        });
     Ok(json!({
         "dbnums": dbnums,
         "warnings": report.warnings,
         "data_face": data_face.as_str(),
+        "mirror_scope": mirror_scope,
     }))
 }
 

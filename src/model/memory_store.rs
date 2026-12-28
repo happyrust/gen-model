@@ -161,7 +161,7 @@ impl ProjectedGeometry {
 /// 按构造与 [`ProjectedGeometry`] 完全隔离：绝不进入 `geometries` / `GLOBAL_AABB_TREE` /
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectedLine {
-    /// 投影域内唯一记录 id（`mark_<w0>_<w1>` 或 `cl_<geom_record_id>`）。
+    /// 同一生成根内唯一的线框记录 id（`mark_<w0>_<w1>` 或 `cl_<geom_record_id>`）。
     pub record_id: String,
     /// 所属生成根。
     #[serde(with = "refno_wire")]
@@ -395,11 +395,11 @@ struct ScopeState {
     /// 有条目 = 本进程这一世真提交过（空表也是条目）；没条目的根（从库里恢复的视图、没带点集的旧产物）落库时不动它的 `pe_ptset` 行。
     point_sets: BTreeMap<i64, Vec<crate::model::ptset_rows::ProjectedPointSet>>,
     /// 独立 3D 线框存储：绝不混入 `geometries` / `by_ancestor` / `root_bounds`。
-    lines: BTreeMap<String, ProjectedLine>,
-    /// 生成根 → 挂在该根下的线框 `record_id`。
-    lines_by_root: BTreeMap<i64, BTreeSet<String>>,
-    /// 打包祖先 → 挂在该祖先下的线框 `record_id`（供 `/api/v1/model/lines` 祖先查询）。
-    lines_by_ancestor: BTreeMap<i64, BTreeSet<String>>,
+    lines: BTreeMap<LineKey, ProjectedLine>,
+    /// 生成根对应的线框键。
+    lines_by_root: BTreeMap<i64, BTreeSet<LineKey>>,
+    /// 打包祖先对应的线框键（供 `/api/v1/model/lines` 祖先查询）。
+    lines_by_ancestor: BTreeMap<i64, BTreeSet<LineKey>>,
     /// 本进程明确提交过线框全集的根（哪怕为空集，落库时用于清理 `model_line` 旧行）。
     line_roots_committed: BTreeSet<i64>,
     /// Roots remain discoverable after failed refresh, including empty roots.
@@ -443,6 +443,8 @@ impl std::fmt::Debug for ScopeState {
             .finish_non_exhaustive()
     }
 }
+
+type LineKey = (i64, String);
 
 impl ScopeState {
     fn bump_epoch(&mut self, dbnum: u32) {
@@ -596,34 +598,36 @@ impl ScopeState {
         Some(record)
     }
 
+    // 嵌套的 STRU 和 FRMW 可以发布同一条线。持久表按根存放，
+    // 对外仍沿用源记录编号，替换一个根时不能摘掉另一个根的线框。
     fn insert_line(&mut self, line: ProjectedLine) {
-        self.remove_line(&line.record_id);
         let packed_root = packed_refno(line.root);
+        let key = (packed_root, line.record_id.clone());
+        self.remove_line(&key);
         self.lines_by_root
             .entry(packed_root)
             .or_default()
-            .insert(line.record_id.clone());
+            .insert(key.clone());
         for &ancestor in &line.ancestors {
             self.lines_by_ancestor
                 .entry(ancestor)
                 .or_default()
-                .insert(line.record_id.clone());
+                .insert(key.clone());
         }
-        self.lines.insert(line.record_id.clone(), line);
+        self.lines.insert(key, line);
     }
 
-    fn remove_line(&mut self, record_id: &str) -> Option<ProjectedLine> {
-        let line = self.lines.remove(record_id)?;
-        let packed_root = packed_refno(line.root);
-        if let Some(bucket) = self.lines_by_root.get_mut(&packed_root) {
-            bucket.remove(record_id);
+    fn remove_line(&mut self, key: &LineKey) -> Option<ProjectedLine> {
+        let line = self.lines.remove(key)?;
+        if let Some(bucket) = self.lines_by_root.get_mut(&key.0) {
+            bucket.remove(key);
             if bucket.is_empty() {
-                self.lines_by_root.remove(&packed_root);
+                self.lines_by_root.remove(&key.0);
             }
         }
         for &ancestor in &line.ancestors {
             if let Some(bucket) = self.lines_by_ancestor.get_mut(&ancestor) {
-                bucket.remove(record_id);
+                bucket.remove(key);
                 if bucket.is_empty() {
                     self.lines_by_ancestor.remove(&ancestor);
                 }
@@ -655,7 +659,7 @@ impl ScopeState {
         }
     }
 
-    fn line_ids_under(&self, root: RefNo) -> Vec<String> {
+    fn line_ids_under(&self, root: RefNo) -> Vec<LineKey> {
         self.lines_by_ancestor
             .get(&packed_refno(root))
             .map(|bucket| bucket.iter().cloned().collect())
@@ -682,8 +686,11 @@ impl ScopeState {
         for record_id in &commit.removals {
             self.remove(record_id);
         }
-        for line_id in &commit.line_removals {
-            self.remove_line(line_id);
+        if let Some((root, _)) = &commit.receipt {
+            let packed = packed_refno(*root);
+            for id in &commit.line_removals {
+                self.remove_line(&(packed, id.clone()));
+            }
         }
     }
 
@@ -1547,7 +1554,7 @@ impl ModelMemoryStore {
             .lines
             .values()
             .filter(|line| line.dbnum == dbnum)
-            .map(|line| line.record_id.clone())
+            .map(|line| (packed_refno(line.root), line.record_id.clone()))
             .collect::<Vec<_>>();
         for id in old_lines {
             state.remove_line(&id);
@@ -1697,7 +1704,7 @@ impl ModelMemoryStore {
             .lines
             .values()
             .filter(|line| line.dbnum == dbnum)
-            .map(|line| line.record_id.clone())
+            .map(|line| (packed_refno(line.root), line.record_id.clone()))
             .collect::<Vec<_>>();
         for id in old_lines {
             state.remove_line(&id);
@@ -2085,10 +2092,13 @@ impl ModelMemoryStore {
         let Some(state) = scopes.get(&scope.key()) else {
             return Vec::new();
         };
+        let mut seen = BTreeSet::new();
         state
             .line_ids_under(root)
             .into_iter()
-            .filter_map(|id| state.lines.get(&id).cloned())
+            .filter_map(|id| state.lines.get(&id))
+            .filter(|line| seen.insert(&line.record_id))
+            .cloned()
             .collect()
     }
 
@@ -2131,13 +2141,15 @@ impl ModelMemoryStore {
             .collect()
     }
 
-    /// 某祖先/根名下的 3D 线框条目数（零克隆快路径）。
+    /// 祖先查询按对外记录编号去重，与 lines_of_root 一致。
     pub fn line_count_of_root(&self, scope: ProjectionScope<'_>, root: RefNo) -> usize {
         let scopes = self.read(scope.lock_lane());
         scopes
             .get(&scope.key())
             .and_then(|state| state.lines_by_ancestor.get(&packed_refno(root)))
-            .map_or(0, BTreeSet::len)
+            .map_or(0, |ids| {
+                ids.iter().map(|(_, id)| id).collect::<BTreeSet<_>>().len()
+            })
     }
 
     /// 查出候选 `line_id` 中哪些仍在投影里被任何线框条目引用（`.lines` 回收保护）。
@@ -2367,3 +2379,50 @@ impl ModelMemoryStore {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod nested_line_tests {
+    use super::*;
+
+    #[test]
+    fn nested_roots_retain_independent_line_projections() {
+        let parent = RefNo::new(24384, 1044);
+        let child = RefNo::new(24384, 1045);
+        let source = RefNo::new(24384, 1046);
+        let line = |root| ProjectedLine {
+            record_id: "mark_24384_1046".into(),
+            root,
+            source_refno: source,
+            dbnum: 8000,
+            source_sesno: 3,
+            noun: "SNOD".into(),
+            name: None,
+            kind: crate::model::types::LineKind::Node,
+            line_id: "shared".into(),
+            segment_offset: 0,
+            segment_count: 3,
+            world_bounds: [[0.0; 3], [1.0; 3]],
+            ancestors: vec![
+                packed_refno(source),
+                packed_refno(child),
+                packed_refno(parent),
+            ],
+        };
+        for (first, second) in [(parent, child), (child, parent)] {
+            let mut state = ScopeState::default();
+            state.replace_root_lines(first, vec![line(first)]);
+            state.replace_root_lines(second, vec![line(second)]);
+            for root in [first, second] {
+                let ids = &state.lines_by_root[&packed_refno(root)];
+                assert_eq!(ids.len(), 1);
+                assert_eq!(state.lines[ids.first().unwrap()].root, root);
+            }
+            state.clear_root_lines(second);
+            assert_eq!(state.line_ids_under(source).len(), 1);
+            assert_eq!(state.lines.values().next().unwrap().root, first);
+            state.clear_root_lines(first);
+            assert!(state.line_ids_under(source).is_empty());
+            assert!(state.lines.is_empty());
+        }
+    }
+}

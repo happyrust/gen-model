@@ -48,7 +48,7 @@ impl From<PendingHandoffRow> for PendingHandoff {
         let mut elements: Vec<String> = row
             .elements
             .into_iter()
-            .filter_map(|text| parse_refno(&text).map(|refno| refno.to_string()))
+            .map(|text| parse_refno(&text).map_or(text, |refno| refno.to_string()))
             .collect();
         elements.sort();
         elements.dedup();
@@ -109,7 +109,18 @@ pub(crate) async fn record_pending_handoff_on(
         Ok::<_, surrealdb::Error>(rows)
     })
     .await?;
-    Ok(rows.into_iter().next().map(PendingHandoff::from))
+    let written = rows.into_iter().next().context("交接写入未返回确认行")?;
+    let pending = PendingHandoff::from(written);
+    anyhow::ensure!(
+        pending.target_dbnum == target_dbnum
+            && pending.generation > 0
+            && pending.source_dbnums.contains(&source_dbnum)
+            && normalized
+                .iter()
+                .all(|item| pending.elements.binary_search(item).is_ok()),
+        "交接写入回执缺少来源、代号或待办元素"
+    );
+    Ok(Some(pending))
 }
 
 /// 读取 `cross_db_handoff:{target_dbnum}`；空行或元素清单为空返回 `None`。
@@ -165,16 +176,17 @@ pub(crate) async fn clear_pending_up_to_on(
     target_dbnum: u32,
     generation: u64,
 ) -> anyhow::Result<()> {
-    db.query(format!(
-        "DELETE {HANDOFF_TABLE} WHERE target_dbnum = {target_dbnum} \
-         AND (generation ?: 0) <= {generation};"
-    ))
-    .await
-    .with_context(|| format!("clear pending handoff for dbnum {target_dbnum} <= {generation}"))?
-    .check()
-    .with_context(|| {
-        format!("clear pending handoff statement for dbnum {target_dbnum} <= {generation}")
-    })?;
+    // 行必须保留。删行会使下一次 UPSERT 重用第一代，迟到确认就会误清新工作。
+    let sql = format!(
+        "UPDATE {HANDOFF_TABLE}:{target_dbnum} SET elements = [], source_dbnums = [], \
+        updated_at = time::now() WHERE (generation ?: 0) = {generation};"
+    );
+    let context = format!("acknowledge handoff dbnum={target_dbnum} generation={generation}");
+    crate::surreal_retry::retry_surreal_write_operation(&context, || async {
+        db.query(&sql).await?.check()?;
+        Ok::<_, surrealdb::Error>(())
+    })
+    .await?;
     Ok(())
 }
 
@@ -184,8 +196,13 @@ const NAMED_LIMIT: usize = 12;
 /// 纯函数：级联命中的跨库元素按所在库分组（`a/b`，去重、按 refno 升序）。无效 refno 丢掉。
 pub fn elements_by_dbnum(elements: impl IntoIterator<Item = RefNo>) -> BTreeMap<u32, Vec<String>> {
     let mut grouped: BTreeMap<u32, BTreeSet<(u32, u32)>> = BTreeMap::new();
-    for element in elements.into_iter().filter(RefNo::is_valid) {
-        grouped.entry(element.dbno()).or_default().insert((element.word0, element.word1));
+    for element in elements {
+        if let Some(dbnum) = aios_e3d_record::refno_route::refno_dbnum_of(element) {
+            grouped
+                .entry(dbnum)
+                .or_default()
+                .insert((element.word0, element.word1));
+        }
     }
     grouped
         .into_iter()
@@ -214,7 +231,7 @@ pub fn parse_refno(text: &str) -> Option<RefNo> {
 pub struct FoldedRoots {
     /// 要重算的根（去重，按元素出现序、链上自下而上）。
     pub roots: Vec<RegenRoot>,
-    /// 在那个库 T 端 owner 链上找不到任何根的元素（已删 / 无根族），点名。
+    /// 纯折根时为全部未命中元素，核对 T 端存在性后仅保留无法证明已处理的元素。
     pub unresolved: Vec<String>,
 }
 
@@ -282,6 +299,59 @@ pub(crate) fn model_only_batch(
     }
 }
 
+/// 没命中根时，只有明确已删，或者完整、存活的 owner 链到达文件顶层，才可以释放交接。
+/// 断链、环、读失败都保留。这里复用本次折根的快照，不再打开一次可能已前移的文件。
+fn unresolved_at_target(
+    owners: &BTreeMap<RefNoKey, RefNo>,
+    top: &BTreeSet<RefNoKey>,
+    candidates: &[String],
+    mut exists: impl FnMut(RefNo) -> anyhow::Result<bool>,
+) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|text| {
+            let Some(mut current) = parse_refno(text) else {
+                return true;
+            };
+            let mut visited = BTreeSet::new();
+            loop {
+                let key = (current.word0, current.word1);
+                if !visited.insert(key) {
+                    return true;
+                }
+                match exists(current) {
+                    Ok(false) => return visited.len() > 1,
+                    Err(_) => return true,
+                    Ok(true) => {}
+                }
+                if top.contains(&key) {
+                    return false;
+                }
+                let Some(parent) = owners.get(&key).filter(|owner| owner.is_valid()) else {
+                    return true;
+                };
+                current = *parent;
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn pending_elements(pending: &PendingHandoff) -> anyhow::Result<Vec<RefNo>> {
+    pending
+        .elements
+        .iter()
+        .map(|text| {
+            parse_refno(text).with_context(|| {
+                format!(
+                    "交接记录包含不可解析的元素 {text:?}，保留第 {} 代",
+                    pending.generation
+                )
+            })
+        })
+        .collect()
+}
+
 /// I/O：在 `dbnum` 的 `DbSet@target_sesno` 上把元素折成根——`build_set` + `scan_index` + 根枚举，与
 /// [`crate::model::window_root_plan::enumerate_target_roots`] 同一段。阻塞部分进 `spawn_blocking`。
 pub(crate) async fn fold_at_target(
@@ -301,34 +371,74 @@ pub(crate) async fn fold_at_target(
             &index.roots,
             &unit_types,
         )?;
-        anyhow::Ok(fold_elements_to_roots(&index.owners, &roots, &elements))
+        let mut folded = fold_elements_to_roots(&index.owners, &roots, &elements);
+        if !folded.unresolved.is_empty() {
+            let top = index.roots.iter().map(|r| (r.word0, r.word1)).collect();
+            folded.unresolved =
+                unresolved_at_target(&index.owners, &top, &folded.unresolved, |r| {
+                    Ok(target.element_exists(r)?)
+                });
+        }
+        anyhow::Ok(folded)
     })
     .await
     .map_err(|error| anyhow::anyhow!("cross-db root fold for dbnum {dbnum} panicked: {error}"))?
 }
 
 /// 执行体在一窗**落地之后**调（预览不调）：逐个对端库折根、排一条只带名单的 `ModelOnly`，每库一行回执。
+#[derive(Default, Debug)]
+pub(crate) struct HandoffReport {
+    pub warnings: Vec<String>,
+    pub persist_failed: bool,
+}
+
 pub(crate) async fn hand_off(
+    db: &Surreal<Any>,
     increment: &dyn BatchQueue,
     source_dbnum: u32,
     elements: &BTreeMap<u32, Vec<String>>,
-) -> Vec<String> {
-    if elements.is_empty() {
-        return Vec::new();
-    }
-    if !crate::options::model_incremental() {
-        return vec![format!(
-            "dbnum={source_dbnum}: cross-db handoff skipped — model_incremental=false; {} element(s) \
-             in dbnum {:?} keep their old geometry",
-            elements.values().map(Vec::len).sum::<usize>(),
-            elements.keys().collect::<Vec<_>>()
-        )];
-    }
-    let mut lines = Vec::with_capacity(elements.len());
+) -> HandoffReport {
+    let mut report = HandoffReport::default();
     for (&dbnum, refnos) in elements {
-        lines.push(hand_off_one(increment, source_dbnum, dbnum, refnos).await);
+        if refnos.is_empty() {
+            continue;
+        }
+        // 每个目标独立确认。即使本进程不执行该库，也要为接管它的进程留下依据。
+        let prefix = format!(
+            "dbnum={source_dbnum}: cross-db handoff → dbnum={dbnum} ({} element(s): {})",
+            refnos.len(),
+            named(refnos)
+        );
+        match persist_handoff(db, source_dbnum, dbnum, refnos).await {
+            Ok(pending) => report
+                .warnings
+                .push(hand_off_one(db, increment, pending, &prefix).await),
+            Err(error) => {
+                report.persist_failed = true;
+                report.warnings.push(format!(
+                    "{prefix} 持久化未确认，保留源库模型欠账: {error:#}"
+                ));
+            }
+        }
     }
-    lines
+    report
+}
+
+async fn persist_handoff(
+    db: &Surreal<Any>,
+    source: u32,
+    target: u32,
+    refnos: &[String],
+) -> anyhow::Result<PendingHandoff> {
+    anyhow::ensure!(
+        refnos.iter().all(|r| parse_refno(r)
+            .and_then(aios_e3d_record::refno_route::refno_dbnum_of)
+            == Some(target)),
+        "交接元素不可解析或不属于目标库"
+    );
+    record_pending_handoff_on(db, target, source, refnos)
+        .await?
+        .context("没有写入交接行")
 }
 
 fn invalidate_peer_caches_and_receipts(
@@ -359,85 +469,64 @@ pub(crate) async fn load_and_fold_pending_on(
     let Some(pending) = load_pending_on(db, target_dbnum).await? else {
         return Ok(None);
     };
-    let elements: Vec<RefNo> = pending
-        .elements
-        .iter()
-        .filter_map(|text| parse_refno(text))
-        .collect();
-    if elements.is_empty() {
-        clear_pending_up_to_on(db, target_dbnum, pending.generation).await?;
-        return Ok(None);
-    }
+    let elements = pending_elements(&pending)?;
     let folded = fold_at_target(target_dbnum, target_sesno, elements).await?;
     invalidate_peer_caches_and_receipts(&pending.source_dbnums, target_dbnum, &folded.roots);
     Ok(Some((pending.generation, folded, pending.source_dbnums)))
 }
 
+async fn acknowledge_empty_fold(
+    db: &Surreal<Any>,
+    pending: &PendingHandoff,
+    folded: &FoldedRoots,
+) -> anyhow::Result<()> {
+    if folded.roots.is_empty() && folded.unresolved.is_empty() {
+        clear_pending_up_to_on(db, pending.target_dbnum, pending.generation).await?;
+    }
+    Ok(())
+}
+
 async fn hand_off_one(
+    db: &Surreal<Any>,
     increment: &dyn BatchQueue,
-    source_dbnum: u32,
-    dbnum: u32,
-    refnos: &[String],
+    pending: PendingHandoff,
+    prefix: &str,
 ) -> String {
-    let prefix = format!(
-        "dbnum={source_dbnum}: cross-db handoff → dbnum={dbnum} ({} element(s): {})",
-        refnos.len(),
-        named(refnos)
-    );
+    let dbnum = pending.target_dbnum;
+    if !crate::options::model_incremental() {
+        return format!("{prefix} 已持久化，model_incremental=false，等待重放");
+    }
     if !increment.watch_admits(dbnum) {
         return format!(
-            "{prefix}: not handed off — {}",
+            "{prefix} 已持久化，等待重放，{}",
             increment.watch_excluded_reason(dbnum)
         );
     }
-    let normalized = normalize_refno_strings(refnos);
-    let recorded = match record_pending_handoff_on(&aios_core::SUL_DB, dbnum, source_dbnum, refnos)
-        .await
-    {
-        Ok(recorded) => (recorded, None),
-        Err(error) => (
-            None,
-            Some(format!("; durable handoff persist failed ({error:#})")),
-        ),
-    };
-    let (recorded_pending, persist_note) = recorded;
-    let elements: Vec<RefNo> = normalized
-        .iter()
-        .filter_map(|text| parse_refno(text))
-        .collect();
     let version = match tokio::task::spawn_blocking(move || {
         crate::model::source::latest_source_version(dbnum)
     })
     .await
     {
         Ok(Ok(version)) => version,
-        Ok(Err(error)) => {
-            return format!(
-                "{prefix}: not handed off — no readable latest session ({error:#}){}",
-                persist_note.as_deref().unwrap_or("")
-            );
-        }
-        Err(error) => {
-            return format!(
-                "{prefix}: not handed off — source read panicked ({error}){}",
-                persist_note.as_deref().unwrap_or("")
-            );
-        }
+        Ok(Err(error)) => return format!("{prefix} 已持久化，最新会话不可读: {error:#}"),
+        Err(error) => return format!("{prefix} 已持久化，读取会话异常: {error}"),
     };
     if !crate::model::source::is_element_db(&version.db_type) {
         return format!(
-            "{prefix}: not handed off — dbnum {dbnum} is {}, not an element database{}",
-            version.db_type,
-            persist_note.as_deref().unwrap_or("")
+            "{prefix} 已持久化，目标库类型为 {}，等待复核",
+            version.db_type
         );
     }
+    let elements = match pending_elements(&pending) {
+        Ok(elements) => elements,
+        Err(error) => return format!("{prefix} {error:#}"),
+    };
     let folded = match fold_at_target(dbnum, version.sesno, elements).await {
         Ok(folded) => folded,
         Err(error) => {
             return format!(
-                "{prefix}: not handed off — roots at session {} could not be resolved ({error:#}){}",
-                version.sesno,
-                persist_note.as_deref().unwrap_or("")
+                "{prefix} 已持久化，会话 {} 折根失败: {error:#}",
+                version.sesno
             );
         }
     };
@@ -445,39 +534,32 @@ async fn hand_off_one(
         String::new()
     } else {
         format!(
-            "; {} element(s) sit under no generation root at session {}: {}",
+            "，{} 个元素归属未决，保留交接记录 [{}]",
             folded.unresolved.len(),
-            version.sesno,
             named(&folded.unresolved)
         )
     };
     if folded.roots.is_empty() {
-        if let Some(pending) = recorded_pending.as_ref()
-            && pending.elements == normalized
-        {
-            let _ = clear_pending_up_to_on(&aios_core::SUL_DB, dbnum, pending.generation).await;
+        if let Err(error) = acknowledge_empty_fold(db, &pending, &folded).await {
+            return format!("{prefix} 清理交接失败，等待重放: {error:#}");
         }
-        return format!(
-            "{prefix}: nothing to hand off{unresolved}{}",
-            persist_note.as_deref().unwrap_or("")
-        );
+        return format!("{prefix} 本次没有可生成的根{unresolved}");
     }
     let root_names: Vec<String> = folded
         .roots
         .iter()
         .map(|root| format!("{} {}", root.refno, root.noun))
         .collect();
-    invalidate_peer_caches_and_receipts(&[source_dbnum], dbnum, &folded.roots);
+    invalidate_peer_caches_and_receipts(&pending.source_dbnums, dbnum, &folded.roots);
     let found = model_only_batch(aios_core::get_db_option().project_name.clone(), &version, folded.roots);
     let outcome = increment.enqueue(&found, false);
     let line = format!(
-        "{prefix}: {} root(s) [{}] queued as ModelOnly at session {} (outcome={:?}, task={}){unresolved}{}",
+        "{prefix}: {} root(s) [{}] queued as ModelOnly at session {} (outcome={:?}, task={}){unresolved}",
         found.regen_roots.len(),
         named(&root_names),
         version.sesno,
         outcome.outcome,
         outcome.info.task_id,
-        persist_note.as_deref().unwrap_or("")
     );
     println!("{line}");
     line
@@ -564,11 +646,13 @@ pub(crate) async fn replay_pending_handoffs(
         if periodic && periodic_replay_blocked(increment, dbnum, version.sesno as i32, now) {
             continue;
         }
-        let elements: Vec<RefNo> = pending
-            .elements
-            .iter()
-            .filter_map(|text| parse_refno(text))
-            .collect();
+        let elements = match pending_elements(&pending) {
+            Ok(elements) => elements,
+            Err(error) => {
+                lines.push(format!("[{origin}] dbnum={dbnum} {error:#}"));
+                continue;
+            }
+        };
         let folded = match fold_at_target(dbnum, version.sesno, elements).await {
             Ok(folded) => folded,
             Err(error) => {
@@ -582,7 +666,7 @@ pub(crate) async fn replay_pending_handoffs(
         };
         if folded.roots.is_empty() {
             if let Err(error) =
-                clear_pending_up_to_on(&aios_core::SUL_DB, dbnum, pending.generation).await
+                acknowledge_empty_fold(&aios_core::SUL_DB, &pending, &folded).await
             {
                 log::warn!(
                     "[{origin}] failed to clear empty cross-db handoff dbnum={dbnum} \
@@ -591,9 +675,30 @@ pub(crate) async fn replay_pending_handoffs(
                 );
             }
             lines.push(format!(
-                "[{origin}] cross-db handoff replay dbnum={dbnum} gen={}: nothing to hand off",
-                pending.generation
+                "[{origin}] cross-db handoff replay dbnum={dbnum} gen={}: 可生成根为零，未决元素 {} 个",
+                pending.generation, folded.unresolved.len()
             ));
+            continue;
+        }
+        if periodic
+            && crate::model_domain::model_type_scope::still_deferred(dbnum, version.sesno as i32)
+            && folded
+                .roots
+                .iter()
+                .any(|root| !crate::model_domain::model_type_scope::admits(&root.noun))
+        {
+            continue;
+        }
+        if periodic
+            && folded.roots.iter().all(|root| {
+                crate::model_domain::model_root_ledger::parse_root(&root.refno).is_some_and(
+                    |refno| {
+                        crate::model_domain::model_root_ledger::entry(dbnum, refno)
+                            .is_some_and(|entry| entry.is_refused())
+                    },
+                )
+            })
+        {
             continue;
         }
         invalidate_peer_caches_and_receipts(&pending.source_dbnums, dbnum, &folded.roots);
@@ -634,8 +739,9 @@ mod tests {
     use super::*;
     use crate::model_domain::generation_root::{GenerationRootKind, refno_from_e3d};
 
-    /// 低 13 位放得下的库号在第一个 extent 上的 `word0`（`dbno = word0 & 0x1FFF | …`）。
-    fn refno(dbnum: u32, id: u32) -> RefNo { RefNo::new(dbnum | (1 << 13), id) }
+    fn refno(dbnum: u32, id: u32) -> RefNo {
+        RefNo::new(aios_e3d_record::refno_route::word0_of(dbnum, 1), id)
+    }
 
     fn root(refno: RefNo, noun: &str) -> GenerationRoot {
         GenerationRoot {
@@ -644,6 +750,104 @@ mod tests {
             name: String::new(),
             kind: GenerationRootKind::Normal,
         }
+    }
+
+    #[test]
+    fn incomplete_owner_chains_stay_pending_but_proven_absences_are_released() {
+        let r = |id| refno(7205, id);
+        let key = |id| (r(id).word0, id);
+        let owners = BTreeMap::from([
+            (key(3), r(1)),
+            (key(4), r(5)),
+            (key(5), r(4)),
+            (key(6), r(7)),
+        ]);
+        let refs = |ids: &[u32]| ids.iter().map(|id| r(*id).to_string()).collect::<Vec<_>>();
+        let left = unresolved_at_target(
+            &owners,
+            &BTreeSet::from([key(1)]),
+            &refs(&[2, 3, 4, 6, 8, 9]),
+            |r| {
+                anyhow::ensure!(r.word1 != 8, "unreadable");
+                Ok(!matches!(r.word1, 2 | 7))
+            },
+        );
+        assert_eq!(left, refs(&[4, 6, 8, 9]));
+    }
+
+    #[tokio::test]
+    async fn persist_before_watch_filter_and_isolate_each_peer_failure() {
+        use crate::runtime_exec::increment_host::IncrementHost;
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("handoff").use_db("dispatch").await.unwrap();
+        let host = IncrementHost::with_config_and_link(
+            aios_increment::ControlPlaneConfig {
+                watch_policy: aios_increment::WatchPolicy::from_config(vec![7997]),
+                ..Default::default()
+            },
+            crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        );
+        let items = BTreeMap::from([
+            (8000, vec!["24384/11".into()]),
+            (8001, vec!["24385/10".into()]),
+        ]);
+        db.query("DEFINE EVENT reject_peer ON TABLE cross_db_handoff WHEN $after.target_dbnum = 8000 THEN { THROW 'unavailable'; };")
+            .await.unwrap().check().unwrap();
+        let result = hand_off(&db, &host, 7997, &items).await;
+        assert!(result.persist_failed, "{result:?}");
+        assert!(host.snapshot().is_empty());
+        assert!(load_pending_on(&db, 8000).await.unwrap().is_none());
+        let saved = load_pending_on(&db, 8001).await.unwrap().unwrap();
+        assert_eq!(saved.source_dbnums, vec![7997]);
+        assert_eq!(saved.elements, vec!["24385/10"]);
+        db.query("REMOVE EVENT reject_peer ON TABLE cross_db_handoff;")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(!hand_off(&db, &host, 7997, &items).await.persist_failed);
+        assert_eq!(list_pending_on(&db).await.unwrap().len(), 2);
+        assert!(host.snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unresolved_handoff_survives_empty_and_mixed_results() {
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("handoff").use_db("fold").await.unwrap();
+        let pending = persist_handoff(&db, 7997, 8000, &["24384/2".into()])
+            .await
+            .unwrap();
+        let mut folded = FoldedRoots {
+            unresolved: pending.elements.clone(),
+            ..Default::default()
+        };
+        acknowledge_empty_fold(&db, &pending, &folded)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_pending_on(&db, 8000).await.unwrap(),
+            Some(pending.clone())
+        );
+        folded.roots.push(RegenRoot {
+            refno: "24384/1".into(),
+            noun: "EQUI".into(),
+        });
+        acknowledge_empty_fold(&db, &pending, &folded)
+            .await
+            .unwrap();
+        assert_eq!(
+            load_pending_on(&db, 8000).await.unwrap(),
+            Some(pending.clone())
+        );
+        acknowledge_empty_fold(&db, &pending, &FoldedRoots::default())
+            .await
+            .unwrap();
+        assert!(list_pending_on(&db).await.unwrap().is_empty());
+        assert!(
+            persist_handoff(&db, 7997, 8000, &["bad".into()])
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -806,9 +1010,16 @@ mod tests {
         clear_pending_up_to_on(&db, 250176, 1).await.unwrap();
         assert_eq!(load_pending_on(&db, 250176).await.unwrap(), Some(second));
 
-        // 匹配当前代数 CAS 清理后整行移除。
+        // 匹配当前代数后清空待办，保留代号，避免下一次写入复用旧代号。
         clear_pending_up_to_on(&db, 250176, 2).await.unwrap();
         assert_eq!(load_pending_on(&db, 250176).await.unwrap(), None);
         assert!(list_pending_on(&db).await.unwrap().is_empty());
+        let next = record_pending_handoff_on(&db, 250176, 7997, &["250176/42".to_owned()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.generation > 2);
+        clear_pending_up_to_on(&db, 250176, 2).await.unwrap();
+        assert_eq!(load_pending_on(&db, 250176).await.unwrap(), Some(next));
     }
 }

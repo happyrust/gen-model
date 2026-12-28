@@ -27,7 +27,7 @@ use crate::model::types::parse_refno;
 use crate::model_domain::generation_root::refno_from_e3d;
 use aios_e3d_record::refno_route::refno_dbnum_of;
 
-/// 回执上的来源标记：这根是从持久库装回来的，落款要现算，不能假装内存里本来就有目标。
+/// 回执上的来源标记。几何没有匹配的原始输入时不得推定目标。
 pub(crate) const HYDRATED_VIA: &str = "hydrate";
 
 const PAGE_ROWS: usize = 5000;
@@ -187,6 +187,10 @@ pub(crate) fn rejection(
             record.record_id, record.source_sesno, image.receipt.source_sesno
         ));
     }
+    // 旧库可能只有一部分行已到 T。缺少共同的输入时，不能让幂等闸把它认成已完整重放。
+    if image.receipt.source_sesno == target_sesno && image.receipt.model_target.is_none() {
+        return Some(format!("durable hydrate failed: no model target for replay of root {root}"));
+    }
     if !receipt_sesno_agrees(image.receipt.source_sesno, baseline_sesno, target_sesno) {
         return Some(format!(
             "durable receipt mismatch: receipt sesno {} vs baseline {baseline_sesno} (target {target_sesno})",
@@ -293,6 +297,8 @@ async fn load_root(db: &Surreal<Any>, root: RefNo, observed_epoch: u64) -> Resul
     let tubes = read_table(db, root_enum, Table::Tube)
         .await
         .map_err(|error| format!("durable hydrate failed: {}", public_db_error(&error)))?;
+    let input = crate::model::geometry_input::common_input(insts.iter().chain(&tubes))
+        .map(|(key, version)| (key.to_owned(), version.map(str::to_owned)));
     let mut records = Vec::new();
     let mut canonical_meshes = Vec::new();
     for row in insts {
@@ -327,6 +333,16 @@ async fn load_root(db: &Surreal<Any>, root: RefNo, observed_epoch: u64) -> Resul
     dedupe_records(&mut records);
     let mut image = image_from_records(records, observed_epoch)?;
     image.receipt.published_line_count = line_count;
+    if let (Some((key, version)), Some(dbnum)) = (input, refno_dbnum_of(root)) {
+        let target = crate::model::geometry_input::read(db, (&key, version.as_deref()), dbnum, image.receipt.source_sesno)
+            .await
+            .map_err(|error| format!("durable hydrate failed: {}", public_db_error(&error)))?;
+        if let Some(target) = target {
+            // 局部提交会保留未动构件的旧会话。整根发布版本以验证过的生成输入为准。
+            image.receipt.source_sesno = target.design.session;
+            image.receipt.model_target = Some(target);
+        }
+    }
     Ok(image)
 }
 
@@ -416,7 +432,7 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
     let (projection, geometry) = match table {
         Table::Inst => (
             "id AS record_order, <string>record::id(id) AS record_id, <string>record::id(in) AS source, \
-             anc, model_sesno, generic ?? '' AS noun, dbnum, booled ?? false AS booled, \
+             anc, model_sesno, input_sha256, input_version, generic ?? '' AS noun, dbnum, booled ?? false AS booled, \
              booled_id ?? '' AS booled_id, \
              aabb_d AS aabb_d, world_trans_d AS world_trans_d, \
              insts_flat ?? [] AS insts_flat",
@@ -429,21 +445,21 @@ fn page_sql(table: Table, packed: u64, owner: &str, cursor: Option<&str>) -> Str
              IF leave IS NONE { '' } ELSE { <string>record::id(leave) } AS tube_from, \
              IF arrive IS NONE { '' } ELSE { <string>record::id(arrive) } AS tube_to, \
              route_ordinal ?? 0 AS tube_ordinal, invalid ?? false AS tube_invalid, \
-             anc, dbnum, model_sesno, aabb_d AS aabb_d, world_trans_d AS world_trans_d",
+             anc, dbnum, model_sesno, input_sha256, input_version, aabb_d AS aabb_d, world_trans_d AS world_trans_d",
             "aabb_d != NONE AND world_trans_d != NONE AND model_sesno != NONE",
         ),
     };
     let object = match table {
         // 不要 `$this`：里面带着记录 id 这个 Thing，serde_json 解不了。
         Table::Inst => {
-            "record_id: record_id, source: source, anc: anc, model_sesno: model_sesno, \
+            "record_id: record_id, source: source, anc: anc, model_sesno: model_sesno, input_sha256: input_sha256, input_version: input_version, \
              noun: noun, dbnum: dbnum, booled: booled, booled_id: booled_id, \
              aabb_d: aabb_d, world_trans_d: world_trans_d, insts_flat: insts_flat"
         }
         Table::Tube => {
             "source: source, mesh_id: mesh_id, tube_from: tube_from, \
              tube_to: tube_to, tube_ordinal: tube_ordinal, tube_invalid: tube_invalid, \
-             anc: anc, dbnum: dbnum, model_sesno: model_sesno, aabb_d: aabb_d, \
+             anc: anc, dbnum: dbnum, model_sesno: model_sesno, input_sha256: input_sha256, input_version: input_version, aabb_d: aabb_d, \
              world_trans_d: world_trans_d"
         }
     };
@@ -804,6 +820,11 @@ mod tests {
         assert!(reason.starts_with("durable receipt mismatch:"), "{reason}");
         assert!(reason.contains("sesno 50"));
         assert!(reason.contains("baseline 41"));
+        let unproven_replay = image(vec![record("mesh_a", 42)], 42, 1, 0);
+        let mut batch = HydratedBatch::armed(HashMap::from([(root(), Ok(unproven_replay))]));
+        batch.install_into(&store, &dir, &[spec]);
+        assert!(batch.incomplete_reason(root()).contains("no model target"));
+        assert!(store.receipt(crate::model::memory_store::ProjectionScope::Current, root()).is_none());
         let counted = image(vec![record("mesh_a", 41)], 41, 9, 0);
         let reason = rejection(&counted, root(), &dir, 41, 42).unwrap();
         assert!(reason.contains("durable receipt mismatch:") && reason.contains("expects 9"), "{reason}");

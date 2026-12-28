@@ -138,6 +138,9 @@ check '第一次 up：退出码 2' 2 "$CODE"; contains '第一次 up：说清楚
 check '第一次 up：生成的 stack.toml 和缺省配置一样' yes "$(cmp -s "$WORK/first/stack.toml" "$WORK/first/stack.default.toml" && echo yes || echo no)"
 check '第一次 up：不建运行目录' no "$([[ -e "$WORK/first/run" || -e "$WORK/first/logs" ]] && echo yes || echo no)"
 
+# 先跑命令级回归，后面的旧用例会替换全局 HTTP 函数。
+source "$HERE/runtime.sh" || exit 1
+
 # ─────────────────────────── 改后端配置模板 ───────────────────────────
 
 cat >"$WORK/opt.toml" <<'TOML'
@@ -369,7 +372,7 @@ contains '库版本等待：首句带出 600 秒上限' '最多等 600 秒' "$SV
 contains '库版本等待：状态变化时汇报新进度' '仍在等后端库版本一致' "$SV_PROGRESS_OUT"
 
 # 用假 HTTP 验证 cmd_init（暂停队列时自动恢复出队、完成后暂停回去；有缺口未带 -AllowDegradedRooms 拒绝）与 cmd_rooms_rebuild
-PROJECT_FOLDER='AvevaMarineSample'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
+PROJECT_NAME='AvevaMarineSample'; PROJECT_FOLDER='AMS_REAL'; PROTECT_PORTS=''; BACKEND_PORT=28022; BACKEND_URL='http://127.0.0.1:28022'
 T_STORAGE_VER=10; T_INIT=10; LOG_FILE=''
 POST_CALLS=()
 MOCK_MODE=degraded
@@ -390,7 +393,7 @@ http_get() {
             elif [[ "$MOCK_MODE" == rebuild_lost ]]; then
                 HTTP_BODY='{"status":"ok","room_build":{"resident":{"status":"ready","rooms":215,"panels_ready":230,"registered_panels":230},"reinit":null}}'
             else
-                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[]},"alignment_debt":{"owed_dbnums":[]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T11:00:00Z","duration_ms":2000,"clear_committed":true,"generate":{"rooms":215,"panels":230},"recompute":{"targets":2,"failed":0,"libraries":[]}}}}'
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":215,"panels_ready":230,"registered_panels":230,"problems":[]},"alignment_debt":{"owed_dbnums":[]},"reinit":{"state":"succeeded","stage":"done","started_at":"2026-11-30T11:00:00Z","duration_ms":2000,"clear_committed":true,"generate":{"rooms":215,"panels":230},"recompute":{"targets":2,"failed":0,"libraries":[]}}}}'
             fi ;;
         */api/v1/queue) HTTP_BODY='{"rows":[]}' ;;
         */api/v1/tasks*) HTTP_BODY='{"tasks":[]}' ;;
@@ -440,6 +443,7 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false},{"dbnum":8100,"initialized":false},{"dbnum":8200,"initialized":false}]}'
                 fi ;;
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/tasks/t-bad)
                 HTTP_BODY='{"task_id":"t-bad","state":"failed","result":{"batch":{"message":"模型构建异常"}}}' ;;
             */api/v1/tasks/t-ok)
@@ -447,7 +451,7 @@ OUT=$( (
             */api/v1/queue)
                 HTTP_BODY='{"rows":[]}' ;;
             *)
-                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+                HTTP_BODY='{"status":"ok","queue_paused":true,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -487,11 +491,12 @@ OUT=$( (
                 else
                     HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}'
                 fi ;;
-            */api/v1/tasks\?*)
+            */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
+            */api/v1/tasks\?state=failed*)
                 printf 'failed_tasks_hit\n' >>"$WORK/hist_calls"
                 HTTP_BODY='{"tasks":[{"task_id":"t-old-z","dbnum":7997,"finished_at":"2020-01-01T00:00:00Z","error":"old-z"},{"task_id":"t-old-8","dbnum":7997,"finished_at":"2020-01-01T08:00:00+08:00","error":"old-8"},{"task_id":"t-old-minus5","dbnum":7997,"finished_at":"2020-01-01T00:00:00-05:00","error":"old-m5"},{"task_id":"t-bad-ts","dbnum":7997,"finished_at":"not-a-timestamp","error":"bad-ts"}]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -514,7 +519,7 @@ OUT=$( (
             */api/v1/dbnums) HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":false}]}' ;;
             */api/v1/tasks\?*) HTTP_BODY="{\"tasks\":[{\"task_id\":\"t-now\",\"dbnum\":7997,\"finished_at\":\"$fresh_iso\",\"error\":\"当轮带时区真实报错\"}]}" ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -550,8 +555,12 @@ OUT=$( (
                     HTTP_BODY='{"task_id":"t-same","state":"queued"}'
                 fi ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
-            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 解析失败"},{"phase":"design","dbnum":7003,"message":"同相旧错"}],"rows":[{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-same","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[7003]}]}'
+                # Queue snapshots no longer include the task once it is succeeded.
+                if (( $(cat "$WORK/blk_polls") >= 3 )); then
+                    HTTP_BODY=$(printf '%s' "$HTTP_BODY" | "$JQ" -c '.rows |= map(select(.task_id != "t-same"))')
+                fi ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -567,7 +576,7 @@ contains 'cmd_init：前置阻塞输出 SYST 原因' 'SYST 解析失败' "$OUT"
 
 OUT=$( (
     sleep() { :; }
-    rm -f "$WORK/h1_polls"
+    rm -f "$WORK/h1_polls" "$WORK/h1_execute"
     printf '0\n' >"$WORK/h1_polls"
     http_get() {
         HTTP_STATUS=200; HTTP_ERROR=''
@@ -577,25 +586,27 @@ OUT=$( (
                 p=$(cat "$WORK/h1_polls")
                 p=$(( p + 1 ))
                 printf '%s\n' "$p" >"$WORK/h1_polls"
-                HTTP_BODY='{"dbnums":[{"dbnum":7997,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"ok","model_source":"db"},{"dbnum":8600,"initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"partial","model_source":"db"}]}' ;;
+                HTTP_BODY='{"dbnums":[{"dbnum":7997,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"in_sync","model_source":"db"},{"dbnum":8600,"db_type":"DESI","initialized":true,"applied_sesno":12,"file_latest_sesno":12,"model_verdict":"lagging","model_source":"db"}]}' ;;
             */api/v1/tasks/t-ok)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-ok","state":"succeeded"}'; else HTTP_BODY='{"task_id":"t-ok","state":"running"}'; fi ;;
             */api/v1/tasks/t-part)
                 if (( $(cat "$WORK/h1_polls") >= 2 )); then HTTP_BODY='{"task_id":"t-part","state":"partial","error":"部分模型根失败"}'; else HTTP_BODY='{"task_id":"t-part","state":"running"}'; fi ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[],"rows":[]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
     http_post() {
         HTTP_STATUS=200; HTTP_ERROR=''
-        HTTP_BODY='{"enqueued":[{"dbnum":7997,"task_id":"t-ok"},{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
+        printf '%s\n' "$2" >"$WORK/h1_execute"
+        HTTP_BODY='{"enqueued":[{"dbnum":8600,"task_id":"t-part"}],"blocked":[],"warnings":[]}'
         return 0
     }
     cmd_init false 7997 8600
 ) 2>&1 ); CODE=$?
 check 'cmd_init：H1 initialized=true 时仍等任务终态 partial 并返回 7' 7 "$CODE"
 contains 'cmd_init：H1 输出 partial 错误详情' '部分模型根失败' "$OUT"
+check 'cmd_init：H1 只入队初始化过但模型仍落后的设计库' '{"project":"AvevaMarineSample","dbnums":[8600]}' "$(cat "$WORK/h1_execute" 2>/dev/null || true)"
 
 OUT=$( (
     sleep() { :; }
@@ -608,7 +619,7 @@ OUT=$( (
             */api/v1/tasks/t-wait|*/api/v1/tasks/t-self) HTTP_BODY='{"state":"queued"}' ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":5100,"message":"SYST 元数据错误"},{"phase":"design","dbnum":8400,"message":"当前设计库前置阻塞"}],"rows":[{"dbnum":5101,"task_id":"t-5101","state":"queued","phase":"meta","blocked_by_phase":"meta"},{"dbnum":8300,"task_id":"t-wait","state":"queued","phase":"design","blocked_by_phase":"meta","waiting_on":[5100]},{"dbnum":8400,"task_id":"t-self","state":"queued","phase":"design","blocked_by_phase":"design","waiting_on":[8400]}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }
@@ -633,7 +644,7 @@ OUT=$( (
             */api/v1/tasks/t-8300) HTTP_BODY='{"state":"queued"}' ;;
             */api/v1/tasks\?state=running*) HTTP_BODY='{"tasks":[]}' ;;
             */api/v1/queue) HTTP_BODY='{"blockers":[{"phase":"meta","dbnum":null,"message":"整相元数据锁失败"}],"rows":[{"dbnum":8300,"task_id":"","state":"queued","phase":"design","blocked_by_phase":"meta"}]}' ;;
-            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
+            *) HTTP_BODY='{"status":"ok","queue_paused":false,"model_cache":{"write_behind":{"pending_unique_roots":0,"in_flight_roots":0,"retrying_roots":0}},"room_build":{"resident":{"status":"ready","generation":"g2","rooms":1,"panels_ready":1,"registered_panels":1,"problems":[]},"alignment_debt":{"owed_dbnums":[]}}}' ;;
         esac
         return 0
     }

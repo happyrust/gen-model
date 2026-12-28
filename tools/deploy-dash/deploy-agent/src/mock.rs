@@ -556,7 +556,7 @@ impl Sim {
                 let rows = self
                     .dbnums
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
+                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { model_verdict: None, dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
                 self.send(BackendEvent::Dbnums(rows));
             }
@@ -569,7 +569,7 @@ impl Sim {
                 let rows = self
                     .dbnums
                     .iter()
-                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
+                    .map(|&(dbnum, initialized, name, file_size)| DbnumRow { model_verdict: None, dbnum, initialized, db_type: "DESI".into(), name: name.into(), file_size, pieces: initialized.then_some(48) })
                     .collect();
                 self.send(BackendEvent::Dbnums(rows));
             }
@@ -605,7 +605,7 @@ impl Sim {
         self.next_job += 1;
         let now = Instant::now();
         let (kind, steps, payload) = match cmd {
-            BackendCommand::Up => {
+            BackendCommand::Up | BackendCommand::UpLowMemoryOnce => {
                 if self.upgrade_fail.as_deref() == Some("up") && !self.injected_up_fail_once {
                     self.injected_up_fail_once = true;
                     self.log(LogSourceName::Job, "up：模拟启动失败（mock_upgrade_fail = up）".into());

@@ -1,5 +1,4 @@
-//! `GET /v1/config`：配置摘要（设计 4.5），只给白名单字段。有 `stack.toml` 就读它（`[backend.env]`、`[rs_server.env]` 一概不读不发，
-//! `[backend.config_set]` 只读房间那两项）；没有（mock、还没配置）就从最新快照里凑。
+//! 配置摘要只返回白名单字段。资源参数只按固定键读写，不返回任意环境变量。
 //! 以及 `PUT /v1/config/project` 的校验（REVIEW C9：`dir` 只能是一段名字、`code` 是整数）。
 
 use std::path::Path;
@@ -88,6 +87,82 @@ fn rooms_from(backend: Option<&toml::Table>, work_dbopt: &Path, root: &Path) -> 
         extract_rule: first(ROOM_EXTRACT_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
         name_rule: first(ROOM_NAME_RULE_KEY).and_then(|v| v.as_str().map(|s| s.trim().to_string())),
     }
+}
+
+const RESOURCE_KEYS: [&str; 3] = ["model_root_inflight_max", "geometry_workers", "data_batch_workers"];
+
+/// 新站只读出厂模板。切换数据库主机时按待提交的地址判断是否由本站托管。
+pub(crate) fn site_resources(root: &Path, new: bool, host: Option<&str>) -> (proto::ResourceSettings, crate::resources::Policy) {
+    let path = root.join("stack.toml");
+    let t = if !new && path.is_file() { read_toml_file(&path) }
+        else { read_toml_file(&root.join("stack.default.toml")) }.unwrap_or_default();
+    let (settings, mut policy) = resource_settings(&t, root, new);
+    if let Some(host) = host {
+        policy.managed = t.get("database").and_then(|d| d.get("enabled")).and_then(|v| v.as_bool()) != Some(false)
+            && crate::resources::local_host(host);
+    }
+    (settings, policy)
+}
+
+/// 只读取启动脚本和模型后端消费的键。几何默认值由后端探测，缺省时保持未设置。
+pub(crate) fn resource_settings(t: &toml::Table, root: &Path, new: bool) -> (proto::ResourceSettings, crate::resources::Policy) {
+    let db = t.get("database");
+    let backend = t.get("backend");
+    let env = backend.and_then(|b| b.get("env"));
+    let db_env = db.and_then(|d| d.get("env"));
+    let work = if new { None } else { read_toml_file(&backend_dbopt_path(t, root)) };
+    let template = backend.and_then(|b| b.get("config_template")).and_then(|v| v.as_str())
+        .and_then(|p| read_toml_file(&resolve_cfg_path(root, p)));
+    let config_set = backend.and_then(|b| b.get("config_set"));
+    let field = |key: &str| work.as_ref().and_then(|w| w.get(key))
+        .or_else(|| config_set.and_then(|c| c.get(key))).or_else(|| template.as_ref().and_then(|c| c.get(key)));
+    let number = |val: Option<&toml::Value>| text(val).trim().parse::<u32>().ok();
+    let managed = db.and_then(|d| d.get("enabled")).and_then(|v| v.as_bool()) != Some(false)
+        && crate::resources::local_host(&text(db.and_then(|d| d.get("host"))));
+    let cache_overrides = ["SURREAL_ROCKSDB_BLOCK_CACHE_SIZE", "SURREAL_ROCKSDB_WRITE_BUFFER_SIZE", "SURREAL_ROCKSDB_MAX_WRITE_BUFFER_NUMBER"]
+        .iter().any(|key| db_env.is_some_and(|e| e.get(*key).is_some()));
+    let legacy_model = text(field("model_concurrency_mode")).trim().eq_ignore_ascii_case("legacy");
+    let settings = proto::ResourceSettings {
+        database_memory_limit_mb: managed.then(|| number(db.and_then(|d| d.get("memory_limit_mb"))).unwrap_or(2048)),
+        backend_memory_budget_mb: Some(number(env.and_then(|e| e.get("AIOS_MEMORY_BUDGET_MB"))).unwrap_or(4096)),
+        memory_enforce: Some(text(env.and_then(|e| e.get("AIOS_MEMORY_ENFORCE"))) == "1"),
+        model_root_inflight_max: Some(if legacy_model { 1 } else { number(field(RESOURCE_KEYS[0])).unwrap_or(2).clamp(1, 8) }),
+        geometry_workers: number(field(RESOURCE_KEYS[1])),
+        data_batch_workers: Some(number(field(RESOURCE_KEYS[2])).unwrap_or(1).clamp(1, 8)),
+        model_read_connections: Some(number(env.and_then(|e| e.get("AIOS_MODEL_READ_CONNECTIONS"))).unwrap_or(4).min(16)),
+    };
+    (settings, crate::resources::Policy { managed, cache_overrides, legacy_model })
+}
+
+pub(crate) fn check_policy(values: &proto::ResourceSettings, policy: crate::resources::Policy) -> Result<(), String> {
+    if !policy.managed && values.database_memory_limit_mb.is_some() {
+        return Err("只允许为本机托管数据库设置内存上限".into());
+    }
+    if policy.legacy_model && values.model_root_inflight_max.is_some_and(|n| n != 1) {
+        return Err("旧版串行模型模式只支持并发 1".into());
+    }
+    Ok(())
+}
+
+fn write_resources(mut src: String, r: &proto::ResourceSettings) -> String {
+    if let Some(limit) = r.database_memory_limit_mb {
+        src = set_toml_section_value(&src, "database", "memory_limit_mb", &limit.to_string());
+    }
+    for (key, value) in [
+        ("AIOS_MEMORY_BUDGET_MB", r.backend_memory_budget_mb),
+        ("AIOS_MEMORY_ENFORCE", r.memory_enforce.map(u32::from)),
+        ("AIOS_MODEL_READ_CONNECTIONS", r.model_read_connections),
+    ] {
+        if let Some(n) = value {
+            src = set_toml_section_value(&src, "backend.env", key, &toml_quote_str(&n.to_string()));
+        }
+    }
+    for (key, value) in RESOURCE_KEYS.into_iter().zip([r.model_root_inflight_max, r.geometry_workers, r.data_batch_workers]) {
+        if let Some(n) = value {
+            src = set_toml_section_value(&src, "backend.config_set", key, &n.to_string());
+        }
+    }
+    src
 }
 
 /// 四个服务的缺省端口，顺序同 `SvcName::ALL`（数据库、后端、rs-server、前端）。配置里没写端口时用它；
@@ -241,6 +316,8 @@ fn from_toml(t: &toml::Table, root: &Path) -> ConfigSummary {
         backend_config: BackendConfigInfo { generated: be_work_dbopt.is_file(), drift: Vec::new() },
         fs: FsConfig::default(),
         rooms: rooms_from(section("backend"), &be_work_dbopt, root),
+        resources: None,
+        resource_advice: None,
         // 锁没锁要对照登记表和代理管不管多个站点，由接口那一层填（`server.rs` 的 `h_config`）
         project_name_locked: false,
     }
@@ -293,6 +370,8 @@ pub fn check_project(p: &ProjectForm) -> Result<(), String> {
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct ServicesPortUpdate {
+    #[serde(default)]
+    pub resources: Option<proto::ResourceSettings>,
     pub database: u16,
     pub backend: u16,
     pub rs_server: u16,
@@ -951,6 +1030,12 @@ struct CheckedServices {
 /// 写服务设置之前、不用读文件就能查的都在这里：端口（不能是 0、不能是代理的端口、四个不能重复），
 /// 以及会写进 TOML 字符串里的几项。
 fn checked_services(u: &ServicesPortUpdate, agent_port: Option<u16>) -> Result<CheckedServices, String> {
+    if let Some(values) = &u.resources {
+        crate::resources::check(values)?;
+        if values.database_memory_limit_mb.is_some() && u.database_host.as_deref().is_some_and(|h| !crate::resources::local_host(h)) {
+            return Err("外部数据库不能在本机设置内存上限".into());
+        }
+    }
     let ports = [("database", u.database), ("backend", u.backend), ("rs_server", u.rs_server), ("frontend", u.frontend)];
     for (name, p) in ports {
         if p == 0 {
@@ -1206,6 +1291,13 @@ pub fn update_services_toml_with_agent_port(stack_toml: &Path, u: &ServicesPortU
     }
     if let Some(rule) = room_name_rule.as_deref() {
         next = set_toml_section_kv(&next, "backend.config_set", ROOM_NAME_RULE_KEY, &toml_quote_str(rule));
+    }
+    if let Some(values) = &u.resources {
+        let table = next.parse::<toml::Table>().map_err(|_| "无法解析站点配置，未写入资源设置")?;
+        let policy = resource_settings(&table, stack_toml.parent().unwrap_or(Path::new(".")), false).1;
+        check_policy(values, policy)?;
+        next = write_resources(next, values);
+        next.parse::<toml::Table>().map_err(|_| "资源配置格式错误，未写入")?;
     }
     let has_rs_ext = rs_plat_url.is_some()
         || rs_plat_ukey.is_some()
@@ -1596,6 +1688,11 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
         if !db_pass.is_empty() { s = set_toml_top_level_kv(&s, "v_password", &toml_quote_str(&db_pass)); }
         s = set_toml_top_level_kv(&s, "http_api_addr", &format!("\"{bind_host}:{be_port}\""));
         s = set_toml_top_level_kv(&s, "server_release_ip", &format!("\"{bind_host}:{be_port}\""));
+        for key in RESOURCE_KEYS {
+            if let Some(value) = config_set.and_then(|t| t.get(key)).and_then(toml::Value::as_integer) {
+                s = set_toml_top_level_kv(&s, key, &value.to_string());
+            }
+        }
         if let Some(on) = room_enabled { s = set_toml_top_level_kv(&s, ROOM_ENABLED_KEY, if on { "true" } else { "false" }); }
         let room_anchors = [ROOM_KEY_WORD_KEY, ROOM_ENABLED_KEY];
         if let Some(words) = room_words.as_deref() { s = set_toml_top_level_kv_after(&s, ROOM_KEY_WORD_KEY, &toml_str_array(words), &[ROOM_ENABLED_KEY]); }
@@ -1698,6 +1795,51 @@ pub fn sync_work_dboptions(root: &Path, stack_toml: &Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_values_are_scoped_persisted_and_round_trip_without_disclosing_env() {
+        let dir = std::env::temp_dir().join(format!("resource-test-{}", std::process::id()));
+        let be = dir.join("work/backend");
+        std::fs::create_dir_all(&be).unwrap();
+        let file = dir.join("stack.toml");
+        let work = be.join("DbOption.toml");
+        std::fs::write(&work, "geometry_workers = 6\n[other]\nvalue = true\n").unwrap();
+        std::fs::write(&file, "[database]\nmemory_limit_mb = 2048 # keep\n[database.env]\nSURREAL_ROCKSDB_BLOCK_CACHE_SIZE = '123'\n[backend]\n[backend.env]\nUNRELATED_ENV = 'never-show'\n[backend.config_set]\nother_option = true\n").unwrap();
+        let patch = proto::ResourceSettings {
+            database_memory_limit_mb: Some(0), backend_memory_budget_mb: Some(3072), memory_enforce: Some(true),
+            model_root_inflight_max: Some(3), geometry_workers: Some(2), data_batch_workers: Some(1),
+            model_read_connections: Some(0),
+        };
+        let mut change = ServicesPortUpdate {
+            database: 50101, backend: 50102, rs_server:50103, frontend:50104,
+            resources:Some(patch.clone()), ..Default::default()
+        };
+        update_services_toml(&file, &change).unwrap();
+        let stack = read_toml_file(&file).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("# keep"));
+        assert_eq!(stack["database"]["env"]["SURREAL_ROCKSDB_BLOCK_CACHE_SIZE"].as_str(),Some("123"));
+        assert_eq!(stack["backend"]["env"]["AIOS_MEMORY_ENFORCE"].as_str(),Some("1"));
+        assert_eq!(stack["backend"]["env"]["UNRELATED_ENV"].as_str(),Some("never-show"));
+        assert_eq!(stack["backend"]["config_set"]["other_option"].as_bool(),Some(true));
+        let (current, policy) = resource_settings(&stack, &dir, false);
+        assert!(policy.managed && policy.cache_overrides);
+        assert_eq!(current,patch);
+        assert!(!serde_json::to_string(&summary(&file, &dir, None, &[], "")).unwrap().contains("never-show"));
+        let generated = read_toml_file(&work).unwrap();
+        assert_eq!(generated["geometry_workers"].as_integer(),Some(2));
+        assert_eq!(generated["model_root_inflight_max"].as_integer(),Some(3));
+        assert_eq!(generated["other"]["value"].as_bool(),Some(true));
+        change.resources = Some(proto::ResourceSettings { memory_enforce:Some(false), ..Default::default() });
+        update_services_toml(&file,&change).unwrap();
+        let stack = read_toml_file(&file).unwrap();
+        let (after,_) = resource_settings(&stack, &dir, true);
+        assert_eq!(after, proto::ResourceSettings {memory_enforce:Some(false), ..patch});
+        let original = std::fs::read(&file).unwrap();
+        change.resources = Some(proto::ResourceSettings {geometry_workers: Some(0),..Default::default()});
+        assert!(update_services_toml(&file,&change).is_err());
+        assert_eq!(original,std::fs::read(&file).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn reads_whitelisted_fields_only() {

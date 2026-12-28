@@ -245,8 +245,8 @@ async fn execute(job: &Job, site: &Service) -> Result<Outcome> {
                 (tty::Truth::default(), Some(reason))
             }
         };
-        compare::attributes(&t, &ev, &truth, &mut report, true);
         geometry::compare(&t, &ev, &truth, &dir.join("meshes"), &mut report);
+        compare::attributes(&t, &ev, &truth, &mut report, true);
         report.complete(&ev);
         Ok((report, truth, note, t))
     })

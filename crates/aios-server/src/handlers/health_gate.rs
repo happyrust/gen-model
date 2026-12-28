@@ -340,6 +340,8 @@ pub(crate) fn model_capabilities() -> Value {
         "model_records_batch_max_roots": MAX_MODEL_RECORDS_ROOTS,
         "mesh_formats": ["mesh", "glb"],
         // 打包取网格（spec §4.11.4）：有这两格 = 有 `POST /api/v1/meshes/batch`，数值是它的两条上限。
+        "scene_manifest_version": 1,
+        "mesh_batch_lod_version": aios_database::model::mesh_lod1::LOD1_POLICY_VERSION,
         "mesh_batch_max_keys": crate::mesh_batch::MAX_MESH_BATCH_KEYS,
         "mesh_batch_max_bytes": crate::mesh_batch::MAX_MESH_BATCH_BYTES,
         // 清几何不带走别的根、别的库共用的东西（GitHub #142，spec §4.1 / §4.5.1）。恒为 true，不是开关：

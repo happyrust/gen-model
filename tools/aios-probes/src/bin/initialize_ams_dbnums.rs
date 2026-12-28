@@ -84,6 +84,7 @@ async fn run() -> anyhow::Result<()> {
     } else {
         ModelHalf::Skip
     };
+    let mut incomplete_models = Vec::new();
     let mut failures = 0usize;
     for dbnum in dbnums {
         let _memory = aios_database::DbnumResourceScope::start(dbnum);
@@ -101,8 +102,16 @@ async fn run() -> anyhow::Result<()> {
                             == aios_database::runtime_exec::manual_update::UnitGenStatus::Generated
                     })
                     .count();
+                let status = if !with_model || outcome.model_progress.model_scope.is_none()
+                    || (generated == outcome.units.len() && outcome.model_stamped)
+                {
+                    "ok"
+                } else {
+                    incomplete_models.push(dbnum);
+                    "partial"
+                };
                 println!(
-                    "INIT|{project}|{dbnum}|ok|elements={}|roots={}|generated={generated}|failed={}|model_sesno_stamped={}|wall_ms={}|attr_tx={}|attr_bytes={}|attr_conflicts={}|attr_timeouts={}|attr_ms={}|model_tx={}|model_bytes={}|model_conflicts={}|model_timeouts={}|model_ms={}",
+                    "INIT|{project}|{dbnum}|{status}|elements={}|roots={}|generated={generated}|failed={}|model_sesno_stamped={}|wall_ms={}|attr_tx={}|attr_bytes={}|attr_conflicts={}|attr_timeouts={}|attr_ms={}|model_tx={}|model_bytes={}|model_conflicts={}|model_timeouts={}|model_ms={}",
                     outcome.elements,
                     outcome.units.len(),
                     outcome.units.len() - generated,
@@ -177,5 +186,6 @@ async fn run() -> anyhow::Result<()> {
         println!("IDLE|seconds={idle_seconds}|rss_bytes={rss}|private_bytes={private}");
     }
     anyhow::ensure!(failures == 0, "{failures} dbnum baseline(s) failed");
+    anyhow::ensure!(incomplete_models.is_empty(), "以下库的模型未完整提交 {incomplete_models:?}");
     Ok(())
 }

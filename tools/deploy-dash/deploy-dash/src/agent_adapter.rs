@@ -139,6 +139,7 @@ pub fn to_backend(ev: UiEvent) -> Option<BackendEvent> {
 pub fn to_command(cmd: BackendCommand) -> Option<Command> {
     Some(match cmd {
         BackendCommand::Up => Command::Up,
+        BackendCommand::UpLowMemoryOnce => Command::UpLowMemoryOnce,
         BackendCommand::Down { force } => Command::Down { force },
         BackendCommand::RecoverService(s, boot) => Command::RecoverService(svc_of(s)?, boot),
         BackendCommand::StartService(s) => Command::StartService(svc_of(s)?),
@@ -255,6 +256,7 @@ fn stack_state(s: model::StackSnapshot) -> agent::StackState {
         urls: proto::Urls { frontend: s.urls.frontend, backend: s.urls.backend, ops: s.urls.ops, rs_server: s.urls.rs_server },
         lock: proto::LockInfo { held: s.lock.held, command: s.lock.command, pid: s.lock.pid, since: s.lock.since },
         backend: s.backend.map(|b| proto::BackendHealth {
+            resources: b.resources,
             status: b.status,
             degraded_sections: b.degraded_sections,
             mdb_closure_status: b.mdb_closure_status,
@@ -453,7 +455,7 @@ fn doctor(r: model::DoctorReport) -> proto::DoctorReport {
 }
 
 fn dbnum(r: model::DbnumRow) -> proto::DbnumRow {
-    proto::DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type, name: r.name, file_size: r.file_size, pieces: r.pieces }
+    proto::DbnumRow { dbnum: r.dbnum, initialized: r.initialized, db_type: r.db_type, name: r.name, file_size: r.file_size, pieces: r.pieces, model_verdict: r.model_verdict }
 }
 
 /// 房间清单的读取结果：字段一一对应，行的次序不动；「不知道」（None）原样带过去，不换成 0 或空表。
@@ -714,7 +716,7 @@ mod tests {
         assert_eq!(h.cpu[0], [Some(1.5), None]);
         assert_eq!(h.disk, [15.0, 12.0]);
 
-        let rows = vec![model::DbnumRow { dbnum: 7997, initialized: true, db_type: "DESI".into(), name: "/1RX-ARCHHB".into(), file_size: 23_330_816, pieces: None }];
+        let rows = vec![model::DbnumRow { dbnum: 7997, model_verdict: Some("in_sync".into()), initialized: true, db_type: "DESI".into(), name: "/1RX-ARCHHB".into(), file_size: 23_330_816, pieces: None }];
         let BackendEvent::Dbnums(d) = to_backend(UiEvent::Dbnums(rows)).unwrap() else { panic!() };
         assert_eq!((d[0].dbnum, d[0].pieces, d[0].db_type.as_str()), (7997, None, "DESI"), "数不出来的件数仍是 null，不是 0");
     }
@@ -800,5 +802,21 @@ mod tests {
         let b = st.backend.as_ref().unwrap();
         assert_eq!(b.room_generation, "");
         assert!(!proto::encode(b).contains("room_generation"), "没有代号就不发这一格");
+    }
+}
+
+#[cfg(test)]
+mod dbnum_model_receipt {
+    #[test]
+    fn dbnum_model_verdict_reaches_the_web_client() {
+        for verdict in [None, Some("in_sync"), Some("not_judged")] {
+            let row = super::dbnum(crate::model::DbnumRow {
+                dbnum: 7997,
+                initialized: true,
+                model_verdict: verdict.map(str::to_owned),
+                ..Default::default()
+            });
+            assert_eq!(row.model_verdict.as_deref(), verdict);
+        }
     }
 }

@@ -510,6 +510,7 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
     };
     for origin in ["ordinary", "explicit", "cascade", "handoff"] {
         let mut job = test_window(plain.dbnum);
+        job.end_sesno = 42;
         let mut cascade = Vec::new();
         let mut handoff = FoldedRoots::default();
         match origin {
@@ -519,7 +520,7 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
             _ => {}
         }
         for reversed in [false, true] {
-            let mut units = vec![plain.clone(), hinted.clone(), peer.clone()];
+            let mut units = vec![hinted.clone(), hinted.clone(), peer.clone()];
             if reversed { units.reverse(); }
             let run = |actions: &[ModelWorkItem]| task_worklist(
                 &job, 42, units.clone(), cascade.clone(), actions, Some(handoff.clone()), &mut vec![],
@@ -530,6 +531,12 @@ fn forced_regen_overrides_both_hints_and_deletion_wins_across_all_sources() {
             assert_eq!(work[0].transform.is_some(), origin == "ordinary", "{origin}");
             assert_eq!(work[0].unit_publish.is_some(), origin == "ordinary", "{origin}");
             assert_eq!(work[1], peer);
+            let mut conflicting = vec![plain.clone(), hinted.clone()];
+            if reversed { conflicting.reverse(); }
+            let merged = task_worklist(&job, 42, conflicting, vec![], &[], None, &mut vec![]);
+            assert_eq!(merged.len(), 1);
+            assert!(merged[0].transform.is_none() && merged[0].unit_publish.is_none());
+            assert_eq!(merged[0].old_owner, hinted.old_owner);
             assert_eq!(run(std::slice::from_ref(&delete)), vec![peer.clone()], "{origin}");
         }
     }
@@ -542,6 +549,134 @@ fn test_window(dbnum: u32) -> FrozenBatch {
         model_start_sesno: None, path: "test-desi".into(), file_name: "test-desi".into(),
         start_sesno: 42, end_sesno: 43, previous_observed_sesno: 41, frozen_source_token: None,
         reinit_cause: None, regen_roots: vec![], catalogue_stamps: Default::default(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pressure_interruption_retries_dispatch_before_idle_or_phase_rescan() {
+    let blocked = runner::DrainReport { ran: 1, pressure_blocked: true };
+    let empty = runner::DrainReport::default();
+    let wake = tokio::sync::Notify::new();
+    let start = tokio::time::Instant::now();
+    // 已经恢复，无需等待下一次压力变化，直接重试派发。
+    assert!(blocked.retry_before_maintenance(true, wake.notified()).await);
+    assert!(!empty.retry_before_maintenance(true, wake.notified()).await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+
+    // 即便派发时没遇到高压，在维护前升压也必须拦住两种重扫。
+    let mut wait = Box::pin(empty.retry_before_maintenance(false, wake.notified()));
+    assert!(futures::poll!(&mut wait).is_pending());
+    wake.notify_one();
+    assert!(wait.await);
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(blocked.retry_before_maintenance(false, wake.notified()).await);
+    assert_eq!(start.elapsed(), IDLE_WAKE);
+}
+
+#[test]
+fn split_windows_consume_reinit_once_and_force_explicit_roots_at_the_frozen_end() {
+    use aios_increment::{RegenRoot, ReinitCause};
+    use aios_increment::discovery::{ReinitWipeDecision, reinit_wipe_decision};
+
+    let host = IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    );
+    let mut first = window_remainder_batch(&test_window(8191), 0, 46);
+    first.intent = BatchIntent::Reinitialize;
+    first.reinit_requested = true;
+    first.model_start_sesno = Some(40);
+    first.regen_roots = vec![RegenRoot { refno: "16777216/5".into(), noun: "BRAN".into() }];
+    first.catalogue_stamps.insert(7000, 12);
+    let _ = host.enqueue(&first, false);
+    let mut job = host.freeze_next().unwrap();
+    assert_eq!(job.reinit_cause, Some(ReinitCause::Manual));
+    for end in [42, 44] {
+        let ordinary = unit_task(0, "16777216/3");
+        let units = task_worklist(&job, end, vec![ordinary.clone()], vec![], &[], None, &mut vec![]);
+        assert_eq!(units, [ordinary]);
+        let id = requeue_window_remainder(&host, &job, end, 46).unwrap();
+        host.finish(job.dbnum);
+        job = host.freeze_next().unwrap();
+        assert_eq!(job.task_id, id);
+        assert_eq!(job.intent, BatchIntent::ApplyWindow);
+        assert_eq!(job.reinit_cause, None);
+        assert_eq!(reinit_wipe_decision(job.reinit_cause, None, false), ReinitWipeDecision::Proceed);
+        assert_eq!((job.start_sesno, job.end_sesno), (end + 1, 46));
+        assert_eq!(job.model_start_sesno, Some(40));
+        assert_eq!(job.catalogue_stamps, first.catalogue_stamps);
+        assert_eq!(job.regen_roots, first.regen_roots);
+    }
+    let work = task_worklist(&job, 46, vec![], vec![], &[], None, &mut vec![]);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].root_refno, "16777216/5");
+    assert_eq!(work[0].source_end_sesno, 46);
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[], &Default::default()), None);
+    let generated = unit(&work[0].root_refno, UnitGenStatus::Generated);
+    assert_eq!(task_catalogue_stamps(&job, ModelPhase::Executed, &[generated], &Default::default()), Some(first.catalogue_stamps));
+    host.finish(job.dbnum);
+}
+
+#[test]
+fn continuation_does_not_cancel_a_new_manual_reinit() {
+    let host = IncrementHost::new(
+        ControlPlaneConfig { startup_autorun: true, ..Default::default() },
+        crate::sul_db_link::LinkHandle::always_open_for_tests(),
+        Box::leak(Box::new(TaskRegistry::default())),
+    );
+    let mut first = window_remainder_batch(&test_window(8191), 41, 45);
+    let _ = host.enqueue(&first, false);
+    let running = host.freeze_next().unwrap();
+    first.intent = BatchIntent::Reinitialize;
+    first.reinit_requested = true;
+    let requested = host.enqueue(&first, false).info.task_id;
+    assert_eq!(requeue_window_remainder(&host, &running, 42, 45), Some(requested.clone()));
+    host.finish(running.dbnum);
+    let next = host.freeze_next().unwrap();
+    assert_eq!(next.task_id, requested);
+    assert_eq!(next.intent, BatchIntent::Reinitialize);
+    assert_eq!(next.reinit_cause, Some(aios_increment::ReinitCause::Manual));
+    host.finish(next.dbnum);
+}
+
+#[test]
+fn republish_errors_settle_only_from_final_regeneration_results() {
+    use crate::model_domain::rigid_motion::TransformUnit;
+    use crate::runtime_exec::manual_update::UnitPublishHint;
+    for operation in ["刚体前移", "单元级发布"] {
+        let roots = vec!["16777216/3".to_string(), "16777216/5".to_string()];
+        let mut warnings = vec![];
+        let mut failures = republish_failures(
+            8191, operation, roots.clone(), Err(anyhow::anyhow!("injected")), &mut warnings,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains(operation));
+        let mut reasons = std::collections::HashMap::new();
+        let mut receipts = vec![];
+        for root in &roots {
+            let task = UnitTask {
+                transform: Some(TransformUnit {
+                    root_refno: root.clone(), noun: "BRAN".into(), source_start_sesno: 41, anchors: vec![],
+                }),
+                unit_publish: Some(UnitPublishHint { source_start_sesno: 41, no_model_only: true }),
+                ..unit_task(0, root)
+            };
+            let retry = retry_by_regeneration(task, failures.remove(root).unwrap(), &mut reasons);
+            assert!(retry.transform.is_none() && retry.unit_publish.is_none());
+            assert!(reasons[root].contains("injected"));
+            assert!(worklist_failed(roots.len(), &receipts));
+            receipts.push(unit(root, UnitGenStatus::Generated));
+        }
+        assert!(!worklist_failed(roots.len(), &receipts));
+        assert!(batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &receipts));
+        receipts[1].status = UnitGenStatus::Failed;
+        assert!(worklist_failed(roots.len(), &receipts));
+        assert!(!batch_round_complete(Some(42), 42, ManualUpdateStatus::Success, &receipts));
+        let partial = [(roots[0].clone(), "first failed".into())].into_iter().collect();
+        let failures = republish_failures(8191, operation, roots, Ok(partial), &mut warnings);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures["16777216/3"], "first failed");
     }
 }
 
@@ -1374,6 +1509,8 @@ use crate::runtime_exec::task_end::{commit_task_end_on};
             data: None,
             target_time: None,
             model: Some(TaskModelOutcome {
+                whole_library: false,
+                catalogue_observations: Default::default(),
                 all_roots_ok: true,
                 dead_roots: 0,
                 catalogue_sessions: None,
@@ -1527,9 +1664,7 @@ fn worker_dispatches_startup_cross_db_handoffs_and_clears_consumed_generation_af
         .1;
     assert!(
         release.contains("cross_db_handoff::clear_pending_up_to_on(")
-            && release.contains("completion.can_clear_handoff()")
-            && release.contains("flush.as_ref().is_some_and(|f| f.all_acked())")
-            && release.contains("handoff_units_settled_for_clear("),
+            && release.contains("confirmed_handoff(&result, completion, flush.as_ref(), &retired)"),
         "必须在刷盘 ACK 与写入标记收尾之后按代数 CAS 清理跨库交接"
     );
 }
@@ -1661,6 +1796,16 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
         ..Default::default()
     }]);
 
+    let mut evidence = crate::model::types::CatalogueEvidence::default();
+    let target = store.receipt(crate::model::memory_store::ProjectionScope::Current, whole_ref)
+        .unwrap().model_target.unwrap();
+    evidence.record(whole_root.into(), &target);
+    let mut other = target.clone();
+    other.catalogue[0].dbnum = 6890;
+    other.catalogue[0].session = 279;
+    assert!(evidence.observations([whole_root, explicit_root]).is_none());
+    evidence.record(explicit_root.into(), &other);
+    let observed = evidence.observations([whole_root, explicit_root]).unwrap();
     let job = FrozenBatch {
         task_id: "db-test-cata".into(),
         project: "P".into(),
@@ -1704,7 +1849,7 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
     };
 
     assert_eq!(
-        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)]),
+        task_catalogue_stamps(&job, ModelPhase::WholeLibrary, &[unit(whole_root, UnitGenStatus::Generated)], &observed),
         None,
         "显式目录级联根未全部成功时不得盖落款"
     );
@@ -1716,9 +1861,10 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
         ],
+        &observed,
     )
     .expect("整库与显式落款应一并收集并合并");
-    assert_eq!(merged.get(&7000), Some(&15));
+    assert_eq!(merged.get(&7000), Some(&12), "请求版本 15 不能覆盖生成根实际使用的版本 12");
     assert_eq!(merged.get(&5052), Some(&192));
 
     let narrow_job = FrozenBatch {
@@ -1733,13 +1879,21 @@ fn task_catalogue_stamps_merges_explicit_stamps_with_whole_library_collection() 
             unit(whole_root, UnitGenStatus::Generated),
             unit(explicit_root, UnitGenStatus::Generated),
         ],
+        &observed,
     )
     .expect("窄区间仅保留显式落款");
     assert_eq!(
         narrow,
-        std::collections::BTreeMap::from([(5052, 192), (7000, 15)])
+        std::collections::BTreeMap::from([(5052, 192), (7000, 12)])
     );
     store.drop_cached_root(whole_ref);
+    let evicted = task_catalogue_stamps(
+        &narrow_job, ModelPhase::WholeLibrary,
+        &[unit(whole_root, UnitGenStatus::Generated), unit(explicit_root, UnitGenStatus::Generated)],
+        &evidence.observations([whole_root, explicit_root]).unwrap(),
+    ).unwrap();
+    assert_eq!(evicted.get(&6890), Some(&279));
+    assert_eq!(evicted, merged, "逐出不应抬高整库完成落款");
 }
 
 #[test]
@@ -1839,7 +1993,9 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         let mut status = ManualUpdateStatus::Success;
         let complete = batch_round_complete(Some(window_end), latest, status, &[]);
         let model = (phase.awaits_durable("DESI") && complete).then(|| {
-            model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched)
+            let mut outcome = model_outcome_of(&RootsFlushOutcome::default(), None, RoomGenerationStamp::Untouched);
+            outcome.whole_library = base == 0;
+            outcome
         });
         let end = TaskEnd {
             dbnum: 7997,
@@ -1850,13 +2006,15 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
             model_base_sesno: Some(base),
         };
         let conn = &db;
-        let done = completion::finish(end, &mut status, &mut Vec::new(), |end, _| async move {
+        let done = completion::finish(end, &mut Default::default(), &mut status, &mut Vec::new(), |end, _| async move {
             commit_task_end_on(conn, &end, "new", 2 * 1024 * 1024, None).await
         }).await;
         let mut result = super::model_receipt_fixture();
         result.status = status;
         result.model_phase = phase;
-        result.model_execution.planned = enabled.then_some(0);
+        result.model_execution.planned = enabled.then_some(Default::default());
+        result.model_progress = ModelWork { executed: enabled, ..Default::default() }
+            .evaluate(ModelScope::Window, true, true);
         result.model_execution.stamped = done == TaskCompletion::ModelStamped;
         if window_end < latest {
             result.remainder_task_id = Some("successor".into());
@@ -1874,7 +2032,7 @@ async fn only_executed_windows_can_stamp_model_progress_even_with_empty_units() 
         };
         assert_eq!(receipt["model_request_outcome"], expected_outcome);
         assert_eq!(done == TaskCompletion::ModelStamped, expected_model == latest);
-        assert!(done.can_clear_handoff());
+        assert_eq!(done.can_clear_handoff(), !enabled || window_end < latest || expected_model == latest);
         let row = db.query("SELECT * FROM ONLY dbnum_watermark:7997;")
             .await.unwrap().check().unwrap().take::<Option<Row>>(0).unwrap().unwrap();
         assert_eq!((row.applied_sesno, row.model_sesno), (applied, expected_model));
@@ -2007,4 +2165,135 @@ fn initialization_needs_a_complete_model_and_a_durable_stamp_even_for_empty_root
     assert!(initialization_covers_model(&init));
     init.model_stamped = false;
     assert!(!initialization_covers_model(&init));
+}
+
+#[test]
+fn type_scope_does_not_delete_roots_of_unknown_type() {
+    use crate::model_domain::model_type_scope as scope;
+    let _lease = scope::test_guard();
+    scope::set_types_for_tests(vec!["EQUI".into()], scope::Origin::Config);
+    let mut work = ModelWork {
+        executed: true,
+        ..Default::default()
+    };
+    let mut names = vec!["EQUI", "BRAN", "", "  "];
+    limit_model_work(&mut names, &mut work, |name| Some(*name));
+    scope::clear_for_tests();
+    assert_eq!(names, vec!["EQUI"]);
+    assert_eq!(work.deferred, 3);
+    assert_eq!(
+        work.evaluate(ModelScope::Window, true, true)
+            .model_pending_reason,
+        Some(ModelPendingReason::TypeRestricted)
+    );
+}
+
+#[tokio::test]
+async fn explicit_delivery_does_not_imply_library_or_handoff_confirmation() {
+    use aios_increment::task_end::{TaskEnd, TaskEndReceipt, TaskModelOutcome};
+
+    for scope in [ModelScope::ExplicitRoots, ModelScope::Window, ModelScope::WholeLibrary] {
+        for blocked_by_data in [false, true] {
+            let mut result = super::model_receipt_fixture();
+            result.model_phase = ModelPhase::Executed;
+            result.model_execution.planned = Some(Default::default());
+            result.model_progress = ModelWork {
+                executed: true,
+                ..Default::default()
+            }.evaluate(scope, true, true);
+            let end = TaskEnd {
+                dbnum: 8000,
+                data: None,
+                target_sesno: 24,
+                target_time: None,
+                model: Some(TaskModelOutcome { all_roots_ok: true, ..Default::default() }),
+                model_base_sesno: Some(24),
+            };
+            let done = completion::finish(
+                end,
+                &mut result.model_progress,
+                &mut result.status,
+                &mut result.warnings,
+                |_, _| async move {
+                    Ok(TaskEndReceipt {
+                        blocked_by_data,
+                        model_watermark_discontinuous: !blocked_by_data,
+                        model_sesno: (!blocked_by_data).then_some(22),
+                        model_watermark_advanced: false,
+                    })
+                },
+            ).await;
+            assert!(done.committed());
+            assert!(!done.can_clear_handoff());
+            assert_eq!(result.model_progress.model_watermark_advanced, Some(false));
+            let receipt = runner::model_request_receipt(&mut result);
+            if scope == ModelScope::ExplicitRoots {
+                assert_eq!(receipt["model_request_outcome"], "covered");
+                assert_eq!(result.status, ManualUpdateStatus::Success);
+            } else {
+                assert_eq!(receipt["model_request_outcome"], "partial");
+                assert_eq!(result.status, ManualUpdateStatus::Partial);
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_acknowledged_unrestricted_generation_can_clear_a_handoff() {
+    use crate::model::cross_db_handoff::FoldedRoots;
+    use crate::model::write_behind::RootsFlushOutcome;
+    let mut result = super::model_receipt_fixture();
+    result.model_phase = ModelPhase::Executed;
+    result.model_execution.planned = Some(crate::runtime_exec::batch_types::FrozenModelRoots::new([(8000, "24384/1".into())]));
+    result.units.push(super::unit("24384/1", UnitGenStatus::Generated));
+    let ack = RootsFlushOutcome {
+        acked: vec![e3d_io::RefNo::new(24384, 1)], ..Default::default()
+    };
+    let empty = RetiredRoots::new();
+    let pending = |missing: bool| FoldedRoots {
+        roots: vec![crate::runtime_exec::increment_host::RegenRoot { refno: "24384/1".into(), noun: "EQUI".into() }],
+        unresolved: if missing { vec!["24384/3".into()] } else { vec![] },
+    };
+    for missing in [true, false] {
+        let mut work = ModelWork { executed: true, planned: 1, generated: 1, ..Default::default() };
+        let (consumed, folded) = take_handoff(Some((18, pending(missing), vec![7997])), &mut work);
+        assert_eq!(folded.unwrap().roots.len(), 1);
+        assert_eq!(consumed, (!missing).then_some(18));
+        result.model_progress = work.evaluate(ModelScope::Window, true, true);
+        result.consumed_handoff_generation = consumed;
+        assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&ack), &empty), consumed);
+    }
+    for end in [TaskCompletion::LinkLost, TaskCompletion::Unconfirmed, TaskCompletion::MarkerOnly,
+        TaskCompletion::WatermarkBlocked, TaskCompletion::Committed] {
+        assert_eq!(confirmed_handoff(&result, end, Some(&ack), &empty), None);
+    }
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, None, &empty), None);
+    for acked in [vec![], vec![e3d_io::RefNo::new(24384, 2)], vec![ack.acked[0]; 2]] {
+        let mismatch = RootsFlushOutcome { acked, ..Default::default() };
+        assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&mismatch), &empty), None);
+    }
+    let mut wrong_db = result.units.clone();
+    wrong_db[0].dbnum = 7997;
+    assert!(!acknowledges_generated_roots(&wrong_db, &ack));
+    wrong_db[0].root_refno = "bad-root".into();
+    assert!(!acknowledges_generated_roots(&wrong_db, &RootsFlushOutcome::default()));
+    assert!(acknowledges_generated_roots(&[], &RootsFlushOutcome::default()));
+    let mut blocked = ack;
+    blocked.exhausted.push((e3d_io::RefNo::new(24384,1), "budget".into()));
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&blocked), &empty), None);
+    blocked.exhausted.clear();
+    result.model_progress.model_deferred_roots = Some(1);
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&blocked), &empty), None);
+    result.model_progress.model_deferred_roots = Some(0);
+    result.remainder_task_id = Some("next".into());
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::ModelStamped, Some(&blocked), &empty), None);
+    result.remainder_task_id = None;
+    result.status = ManualUpdateStatus::Partial;
+    result.units[0].status = UnitGenStatus::Failed;
+    result.model_progress.model_pending_reason = Some(ModelPendingReason::RootFailure);
+    let root = crate::model_domain::model_root_ledger::parse_root("24384/1").unwrap();
+    let retired = RetiredRoots::from([(8000, root)]);
+    let flushed = RootsFlushOutcome::default();
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::Committed, Some(&flushed), &empty), None);
+    assert_eq!(confirmed_handoff(&result, TaskCompletion::Committed, Some(&flushed), &retired), Some(18));
 }

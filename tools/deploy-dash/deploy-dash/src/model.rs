@@ -200,6 +200,8 @@ pub struct LockInfo {
 /// 后端自报的健康（`status -Json` 的 `backend`，来自 `/api/v1/health`）。
 #[derive(Clone, Debug, Default)]
 pub struct BackendHealth {
+    #[cfg(feature = "remote")]
+    pub resources: Option<deploy_dash_proto::RuntimeResources>,
     pub status: String,
     pub degraded_sections: Vec<String>,
     pub mdb_closure_status: String,
@@ -1138,6 +1140,7 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数（库里 `inst_relate` 按库号数）；数不出来是 None。
     pub pieces: Option<u64>,
+    pub model_verdict: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

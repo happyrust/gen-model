@@ -1212,8 +1212,8 @@ fn memory_root_current_on_thread(root: RefnoEnum, pinned_window: bool, rule: Ses
             )
         })
         .is_some_and(|receipt| {
-            // Frozen/task-local callers retain their pinned-window cache semantics.
-            if pinned_window {
+            // 固定设计窗口不证明目录仍有效。只有库级凭证已确认时才可直接复用。
+            if pinned_window && matches!(rule, SessionRule::NotBehind) {
                 return true;
             }
             receipt.model_target.as_ref().is_some_and(|target| {

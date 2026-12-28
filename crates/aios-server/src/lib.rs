@@ -13,8 +13,12 @@ mod group_write;
 mod write_batch;
 mod room_assignments;
 mod site_access;
+#[cfg(test)]
+mod replay_server;
+mod scene_stream;
 mod room_overview;
 pub mod handlers;
+pub mod history_archive;
 mod update_work;
 /// MBD 管道尺寸标注端点（`/api/mbd/v2/pipe/{refno}`，前端契约路径，不在 `/api/v1` 下）。
 pub mod mbd;
@@ -198,6 +202,33 @@ impl ServiceIdentity {
     }
 }
 
+struct AbortChangeWorker(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortChangeWorker {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn change_index(
+    identity: &ServiceIdentity,
+) -> Option<aios_database::history::increment_view::index::ChangeIndex> {
+    if !matches!(
+        aios_database::options::store_mode(),
+        aios_database::options::StoreMode::RocksDb
+    ) {
+        return None;
+    }
+    Some(
+        aios_database::history::increment_view::index::ChangeIndex::new(
+            aios_core::SUL_DB.clone(),
+            &identity.project,
+            &identity.mdb,
+            &identity.namespace,
+        ),
+    )
+}
+
 /// 各 handler 共享的服务状态。
 #[derive(Clone)]
 pub struct AppState {
@@ -219,6 +250,12 @@ pub struct AppState {
     /// Complete file-side attributes and their bounded compatibility-backup queue.
     pub element_attributes: ElementAttributeProvider,
     pub draft_project: draft::DraftProjectProvider,
+}
+
+impl axum::extract::FromRef<AppState> for ServiceIdentity {
+    fn from_ref(state: &AppState) -> Self {
+        state.identity.clone()
+    }
 }
 
 impl axum::extract::FromRef<AppState> for draft::DraftProjectProvider {
@@ -631,6 +668,15 @@ async fn serve_with_ready(
         element_attributes,
         draft_project,
     };
+    let change_index = change_index(&state.identity);
+    let _change_worker = change_index.clone().map(|index| {
+        let host = state.increment.clone();
+        let task = tokio::spawn(aios_database::history::increment_view::index::run(
+            index,
+            move || host.is_paused(),
+        ));
+        AbortChangeWorker(task)
+    });
     // 强制范围重生成的未完成留痕（issue #59）：就绪之后以 `force = false` 续跑上一进程没补齐的范围。
     // 解根与 `/model/generate` 共用这份懒建的 `direct_tree`，不另起一份骨架。
     tokio::spawn(aios_database::runtime_exec::model_scope_regen::resume_pending(
@@ -646,6 +692,7 @@ async fn serve_with_ready(
         &state.increment,
     ));
 
+    tokio::spawn(handlers::watch_clearance(state.clone()));
     let app = Router::new()
         .merge(increment_verifications::routes(&state))
         .route("/api/v1/health", get(handlers::health))
@@ -702,6 +749,11 @@ async fn serve_with_ready(
         // 旧名，别名一版（ADR-086 D4）；handler 打 deprecated。
         .route("/api/v1/model/ensure", post(handlers::model_ensure))
         .route("/api/v1/model/records", post(handlers::model_records))
+        .route("/api/v1/scene/manifest", post(scene_stream::manifest))
+        .route(
+            "/api/v1/scene/instances/batch",
+            post(scene_stream::instances),
+        )
         .route("/api/v1/model/lines", post(model_lines::model_lines))
         .route(
             "/api/v1/element/attributes",
@@ -721,6 +773,10 @@ async fn serve_with_ready(
         .route(
             "/api/v1/model/history/geometry",
             get(handlers::model_history_geometry),
+        )
+        .route(
+            "/api/v1/model/history/geometry/batch",
+            post(handlers::model_history_geometry_batch),
         )
         .route(
             "/api/v1/model/history/query",
@@ -749,10 +805,13 @@ async fn serve_with_ready(
             get(handlers::node_diff_summary),
         )
         // 名称口径（ADR-098）：同一个库里按 NAME 配对构件、不看参考号。只读、按需算、不落库。
-        .route("/api/v1/increment-view", get(handlers::increment_view))
+        .route("/api/v1/increment-view", get(handlers::increment_view).layer(axum::Extension(change_index)))
         .route("/api/v1/name-diff", get(handlers::name_diff))
         // 任意节点按对比范围折叠的版本表（同一节 ADR 0066 的第三条）：容器「所有子节点」下的时间线只有它能列，
         .route("/api/v1/node/versions", get(handlers::node_versions))
+        .route("/api/v1/node/history-manifest", get(handlers::node_history_manifest))
+        .route("/api/v1/node/history-level", get(handlers::node_history_level))
+        .route("/api/v1/node/history-tree", get(handlers::node_history_tree))
         // 时间点解析（spec `model-version-timeline-scrub` Requirement 8）：把 `at` 按链序规则
         .route(
             "/api/v1/node/versions/resolve",
@@ -901,6 +960,8 @@ async fn serve_with_ready(
             "/api/v1/spatial/support-span",
             get(handlers::spatial_support_span),
         )
+        .route("/api/v1/spatial/clearance-preview", post(handlers::clearance_preview))
+        .route("/api/v1/spatial/clearance-capabilities", get(handlers::clearance_capabilities))
         .route("/api/v1/spatial/envelope-clearance", post(handlers::spatial_envelope))
         // 规则校验（GitHub #175）：表驱动规则的批量净距评测；`rules` 只出目录，`run` 跑评测。
         .route("/api/v1/rule-check/rules", get(handlers::rule_check_rules))
@@ -1091,7 +1152,8 @@ async fn serve_with_ready(
         // 首页及完整 plant-ui WASM 包均由 plant_ui_web 提供；磁盘副本仍优先。
         // API 路由都在 fallback 之前注册，不会被静态处理吞掉。
         .route("/", get(handlers::plant_ui_web))
-        .fallback(get(handlers::plant_ui_web))
+        .fallback(get(handlers::plant_ui_web));
+    let app = history_archive::install(app, &state)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             site_access::guard,

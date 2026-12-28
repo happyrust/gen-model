@@ -3545,6 +3545,8 @@ mod tests {
         assert_eq!(obj["lod1_removed"], json!(2));
 
         let outcome = TaskModelOutcome {
+            whole_library: true,
+            catalogue_observations: BTreeMap::new(),
             all_roots_ok: true,
             dead_roots: 0,
             catalogue_sessions: Some(BTreeMap::from([(7000, 12)])),

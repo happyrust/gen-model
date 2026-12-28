@@ -180,6 +180,12 @@ fi
 say '放进 Linux 的程序和入口'
 install -D -p -m 755 -- "$SURREAL" "$STAGE/bin/surreal"
 install -D -p -m 755 -- "$BACKEND" "$STAGE/bin/aios-database"
+if [[ -n "${AIOS_HISTORY_RUNTIME_INPUT:-}" ]]; then
+    python3 "$SELF_DIR/../../history_archive/stage_runtime.py" --platform linux-x64 \
+        --source "$AIOS_HISTORY_RUNTIME_INPUT" --package-bin "$STAGE/bin"
+    chmod 755 "$STAGE/bin/duckdb"
+    chmod 644 "$STAGE/bin/duckdb/libduckdb.so" "$STAGE/bin/duckdb/ducklake.duckdb_extension"
+fi
 install -D -p -m 755 -- "$NGINX" "$STAGE/bin/nginx/nginx"
 install -D -p -m 644 -- "$MIME" "$STAGE/bin/nginx/conf/mime.types"
 install -D -p -m 755 -- "$JQ_SRC" "$STAGE/bin/jq"
@@ -242,13 +248,28 @@ JQ_LINE=$(first_line "$STAGE/bin/jq" --version)
 JQ_VERSION="${BASH_REMATCH[1]}"
 say "  jq      $JQ_LINE"
 
-RS_VERSION=''; RS_COMMIT=''
+RS_VERSION=''; RS_COMMIT=''; RS_BRANCH=''; RS_VARIANT=''
 if [[ -n "$RS_SERVER" ]]; then
-    RS_VERSION=$(grep -aoE 'RS_SERVER_VERSION:[0-9]+\.[0-9]+(\.[0-9]+)?' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
-    [[ -n "$RS_VERSION" ]] || RS_VERSION=$(win '.components[] | select(.id == "rs-server") | .version')
-    [[ -n "$RS_VERSION" ]] || RS_VERSION='0.2.0'
-    RS_COMMIT=$(grep -aoE 'RS_SERVER_COMMIT:[0-9a-f]{7,40}' "$STAGE/bin/rs-server" | head -n 1 | cut -d: -f2 || true)
-    say "  rs-server $RS_VERSION${RS_COMMIT:+ @ ${RS_COMMIT:0:8}}"
+    RS_VERSION=$(win '.components[] | select(.id == "rs-server") | .version')
+    RS_COMMIT=$(win '.components[] | select(.id == "rs-server") | .commit')
+    RS_BRANCH=$(win '.components[] | select(.id == "rs-server") | .branch')
+    RS_VARIANT=$(win '.components[] | select(.id == "rs-server") | .project_variant')
+    if [[ -n "$RS_VARIANT" ]]; then
+        case "$RS_VARIANT:$RS_BRANCH" in hh:hh-develop|hd:develop) ;; *) die "数据服务分支和项目类型不一致" ;; esac
+        [[ "$RS_COMMIT" =~ ^[a-f0-9]{40}$ && -n "$RS_VERSION" ]] || die '需要数据服务完整提交和版本号'
+        python3 - "$STAGE/bin/rs-server" "$RS_COMMIT" "$RS_VERSION" <<'CHECK'
+import sys
+from pathlib import Path
+binary = Path(sys.argv[1]).read_bytes()
+for label, value in zip((b"rs-server-commit=", b"rs-server-version="), sys.argv[2:]):
+    if label + value.encode("ascii") + b"\0" not in binary:
+        raise SystemExit("rs-server identity mismatch")
+CHECK
+    else
+        # Older packages do not carry a verifiable source revision.
+        RS_COMMIT=''
+    fi
+    say "  rs-server $RS_VERSION $RS_VARIANT @ $RS_COMMIT"
 fi
 
 AGENT_LINE=''; AGENT_VERSION=''
@@ -303,7 +324,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
     --arg backend_commit "$BACKEND_COMMIT" --arg backend_branch "$want_branch" --arg explicit_commit "$BACKEND_EXPECT_COMMIT" \
     --arg www_ver "$WWW_VER_OVERRIDE" --arg www_commit "$WWW_COMMIT_OVERRIDE" --arg www_built "$WWW_BUILT_OVERRIDE" \
     --arg nginx_line "$NGINX_LINE" --arg nginx_version "$NGINX_VERSION" --arg jq_version "$JQ_VERSION" \
-    --arg rs_version "$RS_VERSION" --arg rs_commit "$RS_COMMIT" --arg has_rs "$has_rs" \
+    --arg rs_version "$RS_VERSION" --arg rs_commit "$RS_COMMIT" --arg rs_branch "$RS_BRANCH" --arg variant "$RS_VARIANT" --arg has_rs "$has_rs" \
     --arg agent_line "$AGENT_LINE" --arg agent_version "$AGENT_VERSION" \
     --arg mismatch "$MISMATCH" --arg mismatch_text "${mismatch_text-}" --arg has_agent "$has_agent" '
     def w: $win[0];
@@ -333,7 +354,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
         },
         components: ([
             {id: "database", title: (wcomp("database") | .title), version: (wcomp("database") | .version), path: "bin/surreal", reports: $surreal_line},
-            ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
+            ({id: "backend", title: (wcomp("backend") | .title), version: $backend_version, project_variant: (wcomp("backend") | .project_variant), path: "bin/aios-database", build_id: $backend_build, reports: $backend_line}
                 + (if $mismatch == "true" then {mismatch: $mismatch_text}
                    elif $explicit_commit != "" then {repo: (wcomp("backend") | .repo), branch: $backend_branch, commit: $backend_commit}
                    else (wcomp("backend") | {repo, branch, commit}) end)),
@@ -346,7 +367,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
             {id: "stack", title: "一键部署入口 stack（Linux 版）", version: $stack_version, path: "stack.sh"},
             {id: "nginx", title: "nginx", version: $nginx_version, path: "bin/nginx/nginx", reports: $nginx_line},
             {id: "jq", title: "jq", version: $jq_version, path: "bin/jq"}
-        ] + (if $has_rs == "true" then [{id: "rs-server", title: "rs-server", version: $rs_version, path: "bin/rs-server", repo: "rs-server", branch: "develop", commit: $rs_commit}] else [] end)
+        ] + (if $has_rs == "true" then [{id: "rs-server", title: "rs-server", version: $rs_version, path: "bin/rs-server", repo: "rs-server", branch: $rs_branch, project_variant: $variant, commit: $rs_commit}] else [] end)
           + (if $has_agent == "true" then [{id: "deploy-agent", title: "部署面板代理 deploy-dash-agent（Linux 版）", version: $agent_version, path: "deploy-dash-agent", reports: $agent_line}] else [] end)
             | map(. + info(.path))),
         not_included: ([
@@ -355,7 +376,7 @@ has_agent=false; [[ -z "$AGENT" ]] || has_agent=true
           + (if $has_agent == "true" then [] else ["部署面板代理 deploy-dash-agent（这个包没有带）"] end)),
         backend_config_template: w.backend_config_template,
         excluded: w.excluded,
-        release_note: w.release_note,
+        release_note: "Linux x86_64 离线包。解压后配置项目并运行 ./stack.sh doctor 和 ./stack.sh up。",
         known_issues: w.known_issues,
         totals: {files: ((f | length) + 1), bytes_without_manifest: (f | map(.bytes) | add)},
         files: f

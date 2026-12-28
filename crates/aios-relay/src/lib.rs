@@ -724,6 +724,7 @@ impl Relay {
             &self.core.probe_cache,
             &project_roots,
             false,
+            &[],
         )
         .await?;
         let index_paths = self.core.paths.clone();

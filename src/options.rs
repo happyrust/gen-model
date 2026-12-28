@@ -61,9 +61,8 @@ pub struct DbOptionExt {
     #[serde(default)]
     pub http_api_cors: Option<Vec<String>>,
 
-    /// 数据批次并发在飞数（ADR-011 2026-08-09 修订）。
-    /// 默认 1 = 现行串行行为。大于 1 时最多同时执行 N 个**稳态 DESI 暂存窗口**
-    /// （同 dbnum 恒串行）；非 DESI、基线/冷启动与应急直写批次始终独占。
+    /// 数据批次派发上限（默认 1）。ADR-056 退役暂存后，直写批次跨库串行，
+    /// 调大上限也不会让多个批次同时写库。
     #[serde(default)]
     pub data_batch_workers: Option<usize>,
 
@@ -1718,7 +1717,7 @@ fn effective_block_file_identity_conflicts(configured: Option<bool>) -> bool {
     configured.unwrap_or(false)
 }
 
-/// 数据批次并发在飞数（`DbOption.toml` 的 `data_batch_workers`，默认 1 = 串行）。
+/// 数据批次派发配置上限（1 到 8，默认 1）。当前直写批次一律独占。
 /// 只读扩展字段、不触发 `aios_core::get_db_option()` 的完整配置装载，
 pub fn data_batch_workers() -> usize {
     effective_data_batch_workers(load_ext_fields().data_batch_workers)

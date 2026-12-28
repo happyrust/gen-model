@@ -17,6 +17,10 @@ pub(super) struct Object {
     pub noun: String,
     pub values: Map<String>,
     pub unavailable: Map<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists: Option<PublicLists>,
+    #[serde(default, skip_serializing_if = "Set::is_empty")]
+    pub rejected_udas: Set,
     pub missing: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -29,6 +33,13 @@ pub(super) struct Truth {
     pub att: String,
     pub source: String,
 }
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) struct PublicLists {
+    pub attlist: Set,
+    pub udalis: Set,
+    pub exact: Map<String>,
+}
+
 fn env(key: &str) -> String {
     std::env::var(key).unwrap_or_default()
 }
@@ -411,13 +422,20 @@ fn valid_uda(key: &str) -> bool {
 // Only these literal system attribute names may enter supplemental Q commands.
 // An explicit field can be absent from the noun's public ATTLIST.
 const SYSTEM_PROBES: &[&str] = &[
-    "TYPEX", "SPAMAP", "UNIPAR", "CACHID", "HDSHAP", "TDSHAP", "UNUSED",
+    "TYPEX", "NAPP", "UNIPAR", "CACHID", "HDSHAP", "TDSHAP",
 ];
 
 fn system_probes(body: &mut String, e: &Element) {
     for &key in SYSTEM_PROBES {
         if e.fields.contains_key(key) {
-            body.push_str(&format!("$P VERIFY-SYSTEM {key}\nQ {key}\n"));
+            body.push_str(&format!("$P VERIFY-SYSTEM {key}\n"));
+            match key {
+                "TYPEX" | "NAPP" => {
+                    let expr = if key == "TYPEX" { "TYPEX[1]" } else { "NAPP" };
+                    body.push_str(&format!("VAR !vscalar ({expr})\nhandle any\n$P SCALAR-FAILED\nelsehandle none\n$P {key} $!vscalar\nendhandle\n"));
+                }
+                _ => body.push_str(&format!("Q {key}\n")),
+            }
         }
     }
 }
@@ -443,7 +461,10 @@ fn macro_body(ev: &Evidence, work: &Path) -> Result<(String, Vec<(String, PathBu
             if e.fields.contains_key("ORI") {
                 body.push_str("$P VERIFY-ROTATION-BEGIN\nQ ORI WRT /*\n$P VERIFY-ROTATION-END\n");
             }
-            body.push_str("$P NOUN-ATTLIST-BEGIN\nVAR !attl ATTLIST\nDO !a VALUES !attl\n$P ZZA $!a\nQ $!a\nENDDO\n$P NOUN-ATTLIST-END\n");
+            body.push_str("$P NOUN-ATTLIST-BEGIN\nVAR !attl ATTLIST\nhandle any\n$P ATTLIST-FAILED\nelsehandle none\nDO !a VALUES !attl\n$P ZZA $!a\nQ $!a\nENDDO\nendhandle\n$P NOUN-ATTLIST-END\n");
+            if ev.uda_names.get(&e.noun).is_some_and(|names| !names.is_empty()) {
+                body.push_str("$P PUBLIC-BEGIN\nQ REF\n!acount = !attl.size()\n$P ATT-COUNT $!acount\nVAR !vul UDALIS\nhandle any\n$P UDAS-FAILED\nelsehandle none\n!ucount = !vul.size()\n$P UDA-COUNT $!ucount\nDO !u VALUES !vul\n$P UDA-NAME $!u\nENDDO\nendhandle\n$P EXACT-BEGIN\nQ ATT\n$P EXACT-END\nQ REF\n$P PUBLIC-END\n");
+            }
             system_probes(&mut body, e);
             if let Some(udas) = ev.uda_names.get(&e.noun) {
                 for key in udas.iter().filter(|s| valid_uda(s)) {
@@ -498,6 +519,44 @@ fn unique_ref(header: &str) -> Option<String> {
     canonical_ref(&value)
 }
 
+// Missing rows, stale arrays and a changed CE cannot establish absence.
+fn public_lists(block: &str, id: &str, attlist: Set, rows: usize) -> Option<PublicLists> {
+    let (head, rest) = block.split_once("EXACT-BEGIN")?;
+    let (att, end) = rest.split_once("EXACT-END")?;
+    if rows != attlist.len() || block.lines().any(failed)
+        || unique_ref(head).as_deref() != Some(id) || unique_ref(end).as_deref() != Some(id)
+        || end.trim().lines().count() != 1 || att.trim().is_empty()
+        || att.contains("EXACT-BEGIN") || att.contains("PUBLIC-BEGIN")
+    {
+        return None;
+    }
+    let mut lines = head.lines().map(str::trim).filter(|l| !l.is_empty());
+    lines.next()?.strip_prefix("Ref ")?;
+    if lines.next()?.strip_prefix("ATT-COUNT ")?.trim().parse::<usize>().ok()? != rows {
+        return None;
+    }
+    let count = lines.next()?.strip_prefix("UDA-COUNT ")?.trim().parse::<usize>().ok()?;
+    let mut udalis = Set::new();
+    for line in lines {
+        let name = line.strip_prefix("UDA-NAME ")?.trim().to_ascii_uppercase();
+        if !valid_uda(&name) || !udalis.insert(name) {
+            return None;
+        }
+    }
+    if count != udalis.len() {
+        return None;
+    }
+    let mut exact = Map::new();
+    for line in att.lines().map(str::trim).filter(|l| l.starts_with(':')) {
+        let (name, value) = line.split_once(char::is_whitespace)?;
+        let key = name.to_ascii_uppercase();
+        if !valid_uda(&key) || value.trim().is_empty() || exact.insert(key, value.trim().into()).is_some() {
+            return None;
+        }
+    }
+    Some(PublicLists { attlist, udalis, exact })
+}
+
 fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
     let mut out = Object::default();
     let header = part
@@ -544,6 +603,15 @@ fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
         .and_then(compare::world_rotation);
     segment(part, "NOUN-ATTLIST-BEGIN", "NOUN-ATTLIST-END").context("ATTLIST 标记不唯一")?;
     let rows = e3d_io::tty::parse_attlist_capture(part).map_err(anyhow::Error::msg)?;
+    let tail = part.split_once("NOUN-ATTLIST-END").context("缺少 ATTLIST 结束标记")?.1.trim_start();
+    let tail = if let Some(rest) = tail.strip_prefix("PUBLIC-BEGIN") {
+        let (block, probes) = rest.split_once("PUBLIC-END").context("公开属性清单截断")?;
+        let names = rows.iter().map(|r| r.name.trim().to_ascii_uppercase()).collect();
+        out.lists = Some(public_lists(block, id, names, rows.len()).context("公开属性清单不完整")?);
+        probes
+    } else {
+        tail
+    };
     for row in rows {
         let key = row.name.trim().to_ascii_uppercase();
         if failed(&row.rendered_value) {
@@ -553,11 +621,6 @@ fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
             out.unavailable.insert(key, "ATTLIST 返回重复字段".into());
         }
     }
-    // Restrict supplemental parsing to the tail after the unique ATTLIST end.
-    let tail = part
-        .split_once("NOUN-ATTLIST-END")
-        .context("缺少 ATTLIST 结束标记")?
-        .1;
     let mut queried = Set::new();
     let mut blocks = tail.lines().peekable();
     while let Some(marker) = blocks.next() {
@@ -629,6 +692,7 @@ fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
         }
         ensure!(valid_uda(&name), "无效的 UDA 补查");
         if !queried.insert(name.clone()) {
+            out.rejected_udas.remove(&name);
             out.unavailable
                 .insert(name, "TTY 重复返回 UDA 查询段".into());
             continue;
@@ -644,7 +708,14 @@ fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
                 .join(" ")
                 .to_ascii_uppercase();
             let expected = format!("(2,204) USER DEFINED ATTRIBUTE {name} NOT VALID FOR ELEMENT");
-            let why = if diagnostic == expected || diagnostic.starts_with(&format!("{expected} ")) {
+            let explicit = raw.lines().count() == 1 && (diagnostic == expected
+                || diagnostic == format!("{expected} {}", out.noun)
+                || diagnostic == format!("{expected} ={id}")
+                || diagnostic == format!("{expected} {}", out.name.to_ascii_uppercase()));
+            if explicit && !out.values.contains_key(&name) && !out.unavailable.contains_key(&name) {
+                out.rejected_udas.insert(name.clone());
+            }
+            let why = if explicit {
                 "Design 明确报告 UDA 不适用于当前对象 (2,204)，请核对 ELEL 和 MDB 字典顺序"
             } else if raw.starts_with("(2,204)") {
                 "Design 拒绝 UDA 查询 (2,204)，请核对字典和适用类型"
@@ -658,10 +729,33 @@ fn object(part: &str, id: &str, deleted: bool) -> Result<Object> {
             out.unavailable.insert(name, "TTY 未返回完整 UDA 值".into());
             continue;
         };
+        if value.lines().skip(1).any(|line| line.trim_start().starts_with(':')) {
+            out.unavailable.insert(name, "TTY 返回多个 UDA 标签".into());
+            continue;
+        }
         let value = value.lines().map(str::trim).collect::<Vec<_>>().join(" ");
-        if !label.eq_ignore_ascii_case(&name) {
+        // Q :Room can resolve to :Roomfloor even inside the ATTLIST loop.
+        let exact = out.lists.as_ref().and_then(|l| l.exact.get(&name));
+        let alias = |s: &str| s.split_once(char::is_whitespace).is_some_and(|(label, value)| {
+            valid_uda(label) && label.len() > name.len()
+                && label.to_ascii_uppercase().starts_with(&name)
+                && !value.trim().is_empty() && !value.contains(['\r','\n'])
+        });
+        if let Some(exact) = exact
+            && out.lists.as_ref().is_some_and(|l| l.attlist.contains(&name) && l.udalis.contains(&name))
+            && let Some(listed) = out.values.get(&name)
+            && (alias(raw) || alias(listed))
+            && (!alias(raw) || !alias(listed) || raw.eq_ignore_ascii_case(listed))
+            && (alias(raw) || (label.eq_ignore_ascii_case(&name) && value == *exact))
+            && (alias(listed) || listed == exact)
+            && !out.unavailable.contains_key(&name)
+        {
+            out.values.insert(name, exact.clone());
+        } else if !label.eq_ignore_ascii_case(&name) {
             out.unavailable
                 .insert(name, "TTY 返回的 UDA 名称与查询不符".into());
+        } else if exact.is_some_and(|v| v != &value) {
+            out.unavailable.insert(name, "Q ATT 与 UDA 补查值不一致".into());
         } else if out.values.get(&name).is_some_and(|a| a != &value) {
             out.unavailable
                 .insert(name, "ATTLIST 与 UDA 补查值不一致".into());
@@ -1139,6 +1233,24 @@ mod tests {
         assert!(object("VERIFY-UNSELECTED\nRef =24384/24776", "24384/24776", true).is_err());
         assert!(unique_ref("Ref =24384/24776\nRef =24384/24776").is_none());
     }
+    #[test]
+    fn supplemental_macro_is_scoped_to_the_selected_object() {
+        let mut ev = Evidence::default();
+        let mut e = Element { noun: "EQUI".into(), ..Default::default() };
+        for name in ["TYPEX", "NAPP", "UNUSED", "SPAMAP"] {
+            e.fields.insert(name.into(), Field::default());
+        }
+        ev.elements.insert("24382/87".into(), e);
+        ev.uda_names.insert("EQUI".into(), [":ROOM".into(), ":INST".into(), ":BAD\nSAVEWORK".into()].into());
+        let (body, _) = macro_body(&ev, Path::new(".")).unwrap();
+        assert!(body.contains("VAR !vscalar (TYPEX[1])"));
+        assert!(body.contains("VAR !vscalar (NAPP)"));
+        assert!(body.contains("VAR !vul UDALIS"));
+        assert!(body.contains("EXACT-BEGIN\nQ ATT\n$P EXACT-END\nQ REF"));
+        assert!(!body.contains("SAVEWORK") && !body.contains("Q UNUSED") && !body.contains("Q SPAMAP"));
+        assert_eq!(body.matches("VERIFY-UDA ").count(), 2);
+    }
+
     #[test]
     fn system_queries_are_literal_scoped_and_fail_closed() {
         let mut e = Element::default();

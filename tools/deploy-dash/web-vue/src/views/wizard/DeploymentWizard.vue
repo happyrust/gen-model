@@ -50,6 +50,11 @@ watch(() => flow.step, () => title.value?.focus(), { flush: 'post' });
             <dt>部署目录</dt><dd>{{ status.lastStatus?.stack?.root || (flow.connected ? '代理未提供路径' : '等待检查') }}</dd>
             <dt>当前工程</dt><dd>{{ flow.first ? '首次部署，尚未配置' : flow.project?.name || '等待检查' }}</dd>
           </dl>
+          <p v-if="flow.registeredSites != null" class="guide-note">
+            目标主机 · {{ status.lastStatus?.host?.cores || '未知' }} 个逻辑核心 ·
+            物理内存 {{ status.lastStatus?.host?.mem_total_gb?.toFixed(1) ?? '未知' }} GiB ·
+            已登记 {{ flow.registeredSites }} 站 · 预计同时运行 {{ Math.max(1, flow.registeredSites + (flow.first || flow.draft.newSite ? 1 : 0)) }} 站
+          </p>
           <section class="guide-checks" aria-label="环境体检">
             <strong>环境体检</strong><span>当前站点 · 自动检查</span>
             <div v-for="check in flow.checks" :key="check.label" class="guide-check">
@@ -66,7 +71,7 @@ watch(() => flow.step, () => title.value?.focus(), { flush: 'post' });
         </template>
         <template v-else-if="flow.step === 2 && creating">
           <p>点下方「配置工程并核对站点」。填写存放各工程的上级目录，检测目录后选择工程并填写数字代号。</p>
-          <p>默认启用房间计算，工程服务允许本机和外网访问。在「高级设置」核对访问范围和端口。</p>
+          <p>默认启用房间计算，工程服务允许本机和外网访问。在「高级设置」核对访问范围和端口。<span v-if="flow.registeredSites != null">资源配置已按目标主机预填，可逐项调整。</span></p>
         </template>
         <template v-else-if="flow.step === 2 || flow.step === 3">
           <dl>

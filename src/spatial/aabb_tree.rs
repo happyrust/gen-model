@@ -56,6 +56,60 @@ pub(crate) async fn snapshot_matches_pointers() -> bool {
     current && equivalent
 }
 
+/// 嵌套根会重复提交同一来源的同一包围盒。只去掉完全相同的条目，
+/// 同一构件的不同包围盒仍分别入树。
+fn unique_projection_boxes(mut boxes: Vec<RStarBoundingBox>) -> Vec<RStarBoundingBox> {
+    if boxes.len() < 2 {
+        return boxes;
+    }
+    let mut seen = HashSet::with_capacity(boxes.len());
+    let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
+    boxes.retain(|entry| {
+        let bounds = entry.aabb;
+        let key = [
+            bits(bounds.mins[0]),
+            bits(bounds.mins[1]),
+            bits(bounds.mins[2]),
+            bits(bounds.maxs[0]),
+            bits(bounds.maxs[1]),
+            bits(bounds.maxs[2]),
+        ];
+        seen.insert((entry.refno, key, entry.noun.clone()))
+    });
+    boxes
+}
+
+/// 从密集更新中保留未受影响的来源，并一次性替换全部相关盒子。
+/// 对小树或大比例替换，逐条删除再插入会让 rstar 在重新插入时遇到混合层级。
+/// 重建时使用全新的 AccelerationTree，同时重建反向索引并失效旧网格缓存。
+fn replace_projection_boxes(
+    tree: &mut AccelerationTree,
+    evict: &HashSet<aios_core::RefU64>,
+    boxes: Vec<RStarBoundingBox>,
+) -> usize {
+    let changed = boxes.len().saturating_add(evict.len());
+    if changed == 0 {
+        return 0;
+    }
+    let old_len = tree.size();
+    if old_len == 0 || old_len <= 1024 || changed >= old_len.div_ceil(4) {
+        let mut replacing = evict.clone();
+        replacing.extend(boxes.iter().map(|entry| entry.refno));
+        let mut next = Vec::with_capacity(old_len.saturating_add(boxes.len()));
+        next.extend(
+            tree.iter()
+                .filter(|entry| !replacing.contains(&entry.refno))
+                .cloned(),
+        );
+        let stale = old_len.saturating_sub(next.len());
+        next.extend(boxes);
+        *tree = AccelerationTree::load(next);
+        stale
+    } else {
+        tree.remove_by_refnos(evict) + tree.sync_refnos(boxes).len()
+    }
+}
+
 /// 模型落库提交之后把树追上**内存投影**（ADR-072 D4，取代按已提交指针回读库的旧收敛）。
 /// （[`projected_tree_entry`]），`removed` 是被对账掉、房间边也一并清掉的来源。三步：
 /// 对齐条目数。调用点在事务**之后**：块没提交成功的组走不到这里（`persist_group` 出错即返回），
@@ -69,6 +123,7 @@ pub(crate) async fn converge_tree_after_persist(
         arrived.notify_one();
         resume.notified().await;
     }
+    let boxes = unique_projection_boxes(boxes);
     let present = boxes
         .iter()
         .map(|entry| entry.refno)
@@ -91,13 +146,12 @@ pub(crate) async fn converge_tree_after_persist(
     if evict.is_empty() && synced == 0 {
         return 0;
     }
-    let (evicted, stale, entries) = {
+    let (stale, entries) = {
         let mut tree = GLOBAL_AABB_TREE.write().await;
-        let evicted = tree.remove_by_refnos(&evict);
-        let stale = tree.sync_refnos(boxes).len();
-        (evicted, stale, tree.size())
+        let stale = replace_projection_boxes(&mut tree, &evict, boxes);
+        (stale, tree.size())
     };
-    if evicted > 0 || stale > 0 || synced > 0 {
+    if stale > 0 || synced > 0 {
         mark_aabb_tree_dirty();
     }
     crate::spatial::state::refresh_ready_kind(entries);
@@ -1328,6 +1382,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nested_roots_do_not_duplicate_a_shared_box_or_erase_distinct_boxes() {
+        let bbox = |i: u32, x: f32| {
+            RStarBoundingBox::new(
+                parry3d::bounding_volume::Aabb::new([x, 0.0, 0.0].into(), [1.0, 1.0, 1.0].into()),
+                RefnoEnum::from(aios_core::RefU64::from_two_nums(24384, i)),
+                "BOX".into(),
+            )
+        };
+        let rows = unique_projection_boxes(vec![
+            bbox(1, 0.0),
+            bbox(2, 0.0),
+            bbox(1, -0.0),
+            bbox(1, 0.5),
+            bbox(1, 0.0),
+        ]);
+        assert_eq!(rows, vec![bbox(1, 0.0), bbox(2, 0.0), bbox(1, 0.5)]);
+    }
+
+    #[test]
+    fn repeated_nested_projection_replacement_preserves_all_other_boxes() {
+        let make_box = |i: u32, shift: f32| {
+            let x = (i % 17) as f32 + shift;
+            let y = (i / 17) as f32;
+            let bbox = parry3d::bounding_volume::Aabb::new(
+                [x, y, 0.0].into(),
+                [x + 1.0, y + 1.0, 1.0].into(),
+            );
+            RStarBoundingBox::new(
+                bbox,
+                aios_core::RefnoEnum::from(aios_core::RefU64::from_two_nums(24384, i)),
+                "BOX".into(),
+            )
+        };
+        for size in [416u32, 2048] {
+            let mut tree = AccelerationTree::load((1..=size).map(|i| make_box(i, 0.0)).collect());
+            let mut expected = (1..=size)
+                .map(|i| (i, make_box(i, 0.0)))
+                .collect::<BTreeMap<_, _>>();
+            for step in 0..36 {
+                let from = step * 11 % (size - 48) + 1;
+                let next: Vec<_> = (from..from + 44)
+                    .map(|i| {
+                        let b = make_box(i, step as f32 / 10.0);
+                        expected.insert(i, b.clone());
+                        b
+                    })
+                    .collect();
+                let discard = from + 45;
+                expected.remove(&discard);
+                replace_projection_boxes(
+                    &mut tree,
+                    &HashSet::from([make_box(discard, 0.0).refno]),
+                    next,
+                );
+                assert_eq!(tree.size(), expected.len());
+                assert_eq!(tree.iter().count(), expected.len());
+                for entry in expected.values() {
+                    assert_eq!(
+                        tree.entries_of(entry.refno).as_ref(),
+                        std::slice::from_ref(entry)
+                    );
+                }
+            }
+        }
+    }
+
     /// 按已提交指针 `select … aabb_d from inst_relate` 回读一遍，再往前则复跑
     /// `update_inst_relate_aabbs_by_refnos(.., true)` 把几何整个重算重写——两条路都
     #[test]
@@ -1345,9 +1466,8 @@ mod tests {
             "盒必须直接取投影记录的 world_bounds: {body}"
         );
         assert!(
-            body.contains("tree.sync_refnos(boxes)")
-                && body.contains("tree.remove_by_refnos(&evict)"),
-            "收敛 = sync_refnos 换新 + remove_by_refnos 摘旧: {body}"
+            body.contains("replace_projection_boxes(&mut tree, &evict, boxes)"),
+            "投影收敛必须同时处理新盒与已删除来源: {body}"
         );
         assert!(
             body.contains("refresh_ready_kind(entries)"),

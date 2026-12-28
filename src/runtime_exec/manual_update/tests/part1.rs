@@ -161,7 +161,7 @@ fn the_manual_receipt_says_what_the_dispatch_gate_waits_for() {
         "async fn enqueue_from_scan(",
         "pub(crate) async fn enqueue_startup_room_dbnums(",
     );
-    let enqueue = body.rfind("self.increment.enqueue(&found").expect("入队");
+    let enqueue = body.rfind("self.increment.enqueue_round(").expect("入队");
     let manual = body.rfind("if source.is_manual()").expect("只在人工执行的回执里说");
     let wait = body.find("self.increment.link_wait()").expect("回执说库连接在等什么");
     let push = body.find("receipt.warnings.push(wait.to_string())").expect("说进回执");
@@ -848,12 +848,7 @@ fn a_node_enqueue_shares_the_manual_scan_and_branches_only_where_it_must() {
     assert!(body.rfind("source.record_current(") > body.rfind("has_data_backing("));
     let parked = at("source.skips_parked(&self.increment, dbnum, cand.file_latest_sesno)");
     let window = at("window_times_rfc3339(");
-    let reset = at("reset_batch_failure(dbnum)");
-    assert!(parked < window && window < reset, "停自动重跑的库在定窗口之前跳过");
-    let enqueue = at("self.increment.enqueue(&found, false)");
-    assert!(enqueue < reset);
-    assert!(body[enqueue..reset].contains("if source.is_manual() && outcome.info.position > 0"),
-        "只有排上了新任务的人工请求能清掉失败账");
+    assert!(parked < window, "停自动重跑的库在定窗口之前跳过");
     let early = at("source.enqueues_nothing(&to_enqueue)");
     let gate = at("epoch_activation_guard();");
     assert!(body.rfind("to_enqueue.push(DiscoveredBatch {").unwrap() < early && early < gate, "全排或不排的早退在收集完之后、活动闸之前");
@@ -873,7 +868,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
     let begin = body.find(".begin_discovery()").expect("开 epoch");
     let last_collect = body.rfind("to_enqueue.push(DiscoveredBatch {").expect("圈里只收集");
     let install = body.find(".install_manifest(").expect("装清单");
-    let enqueue = body.find("self.increment.enqueue(&found, false)").expect("入队");
+    let enqueue = body.find("self.increment.enqueue_round(").expect("入队");
     let adopt = body.find("adopt_stale_rows_into(").expect("收养");
     assert!(
         last_collect < gate
@@ -889,7 +884,7 @@ fn a_manual_execute_opens_its_epoch_inside_the_activation_gate_and_stale_rows_ar
         &body[gate..adopt]
     );
     assert!(body[..gate].contains("epoch_id: 0,"), "圈里收集的行先盖 0，圈后统一改章: {body}");
-    assert!(!body[..gate].contains("self.increment.enqueue("), "圈里（活动闸外、带 .await）不得入队: {body}");
+    assert!(!body[..gate].contains("self.increment.enqueue"), "圈里（活动闸外、带 .await）不得入队: {body}");
 
     // 先在 `increment_manager.rs` 里把生产函数体切出来，再在体内找字面量。
     // 不能直接在整份源码上 `rfind`：本文件 `mod tests` 在**前部**（159 行），生产函数

@@ -64,15 +64,103 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.2.6"),
-    (CompFilter::Backend, "后端", "0.2.3"),
-    (CompFilter::Stack, "stack 入口", "0.5.12"),
-    (CompFilter::Frontend, "前端", "0.2.14"),
-    (CompFilter::PlantUi, "plant-ui", "0.1.22"),
-    (CompFilter::RsServer, "rs-server", "0.2.2"),
+    (CompFilter::DeployDash, "监控面板", "0.6.1"),
+    (CompFilter::Backend, "后端", "0.6.1"),
+    (CompFilter::Stack, "stack 入口", "0.6.1"),
+    (CompFilter::Frontend, "前端", "0.6.1"),
+    (CompFilter::PlantUi, "plant-ui", "0.6.1"),
+    (CompFilter::RsServer, "rs-server", "0.6.1"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-23-hh-061",
+        date: "2026-12-23",
+        headline: "HH 双平台部署、授权提示和安全停机",
+        tag: "HH 0.6.1",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控面板与代理",
+                version: "0.6.1",
+                items: &["区分工程缺口与写入授权失败。保留已有模型的查看入口。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "模型后端",
+                version: "0.6.1",
+                items: &["随包更新增量回退和冷回读处理，增加对模型同步状态的检查。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "部署入口",
+                version: "0.6.1",
+                items: &["Ubuntu 启动前检查静态资源访问权限，停机可指定等待上限。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Frontend,
+                comp_label: "三维网页",
+                version: "0.6.1",
+                items: &["取最新时保留几何复装，减少空设备触发的重复加载。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::PlantUi,
+                comp_label: "Plant UI",
+                version: "0.6.1",
+                items: &["同步工作台历史回放和两种渲染后端的网页资源。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::RsServer,
+                comp_label: "HH 数据服务",
+                version: "0.6.1",
+                items: &["在解压后的成品中核对 HH 数据服务版本、提交和工程。"],
+            },
+        ],
+    },
+    ChangelogRelease {
+        id: "2026-12-23-hh-060",
+        date: "2026-12-23",
+        headline: "HH 完整部署包、模型历史和元数据预览",
+        tag: "HH 0.6.0",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控面板与代理",
+                version: "0.6.0",
+                items: &["完整包随附监控面板、代理和升级工具。首次建站时为本地数据库生成随机密码。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "模型后端",
+                version: "0.6.0",
+                items: &["支持分页查询模型历史树，按实际保存记录查看跨库变化。改进单库补算和增量同步的一致性检查。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "部署入口",
+                version: "0.6.0",
+                items: &["Windows 和 Ubuntu 启动脚本保留已配置站点。Ubuntu 初始化核对设计库的模型同步状态。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Frontend,
+                comp_label: "三维网页",
+                version: "0.6.0",
+                items: &["浏览历史树时可以分批加载子树，回放时保留当前上下文。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::PlantUi,
+                comp_label: "Plant UI",
+                version: "0.6.0",
+                items: &["支持节点全历史、指定时间段回放和三维版本对比。同步更新 WebGL2 和 WebGPU 两种网页资源。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::RsServer,
+                comp_label: "HH 数据服务",
+                version: "0.6.0",
+                items: &["同步 HH 布置密码本和孔洞提资接口说明，显示完整服务版本。外部推送按站点配置平台令牌。"],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-18-deploy-dash-0.2.6",
         date: "2026-12-18",
@@ -679,10 +767,10 @@ mod tests {
         assert_eq!(LATEST_TARGETS.len(), 6);
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.2.3"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.5.12"));
-        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.1.22"));
-        assert_eq!(by_comp.get(&(CompFilter::RsServer as u8)), Some(&"0.2.2"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.6.1"));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.6.1"));
+        assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.6.1"));
+        assert_eq!(by_comp.get(&(CompFilter::RsServer as u8)), Some(&"0.6.1"));
     }
 
     #[test]

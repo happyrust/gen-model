@@ -286,6 +286,7 @@ pub struct Watermark {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCache {
+    pub fingerprint: String,
     pub sesno: u32,
     pub hash: String,
     pub cba_name: String,
@@ -502,7 +503,7 @@ impl RelayStore {
 
     pub fn load_all_source_caches(&self) -> rusqlite::Result<HashMap<u32, SourceCache>> {
         self.with_rw(|conn| {
-            let mut stmt = conn.prepare("SELECT dbnum, sesno, hash, cba_name FROM relay_source_cache")?;
+            let mut stmt = conn.prepare("SELECT dbnum, sesno, hash, cba_name, fingerprint FROM relay_source_cache")?;
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, i64>(0)? as u32,
@@ -510,6 +511,7 @@ impl RelayStore {
                         sesno: row.get::<_, i64>(1)? as u32,
                         hash: row.get(2)?,
                         cba_name: row.get(3)?,
+                        fingerprint: row.get(4)?,
                     },
                 ))
             })?;
@@ -939,16 +941,16 @@ impl RelayStore {
         now: DateTime<Utc>,
     ) -> rusqlite::Result<Option<String>> {
         self.with_rw(|conn| {
-            let existing: Vec<(String, String)> = {
-                let mut stmt = conn.prepare("SELECT location, manifest FROM relay_peers")?;
-                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let existing: Vec<(String, String, String)> = {
+                let mut stmt = conn.prepare("SELECT location, manifest, outcome FROM relay_peers")?;
+                let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             let mut stored_location = location.to_string();
             let mut prev_body = None;
-            if let Some((stored, body)) = existing.into_iter().find(|(stored, _)| same_ident(stored, location)) {
+            if let Some((stored, body, previous)) = existing.into_iter().find(|(stored, _, _)| same_ident(stored, location)) {
                 stored_location = stored;
-                prev_body = Some(body);
+                prev_body = (previous == "ok").then_some(body);
             }
             conn.execute(
                 "INSERT INTO relay_peers (location, manifest, outcome, detail, received_at) VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1116,6 +1118,7 @@ impl RelayStore {
             for &(rec, ref0s) in records {
                 if !force
                     && let Ok(Some(stored)) = file_by_dbnum_in(conn, rec.dbnum)
+                    && stored.latest_sesno == rec.latest_sesno
                     && stored.fingerprint == rec.fingerprint
                     && stored.file_path == rec.file_path
                 {

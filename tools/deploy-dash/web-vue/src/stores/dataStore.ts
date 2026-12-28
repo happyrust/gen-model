@@ -34,7 +34,7 @@ export interface DbQueryResult {
 }
 export interface QueryTab { id: number; name: string; sql: string }
 export interface Favorite { name: string; sql: string }
-export type DataSection = 'explore' | 'query' | 'migration';
+export type DataSection = 'explore' | 'query' | 'migration' | 'legacy-export';
 
 interface Saved { tabs: QueryTab[]; activeTab: number; history: HistoryItem[]; favorites: Favorite[]; pinned: string[]; limit: number }
 
@@ -365,7 +365,7 @@ export const useDataStore = defineStore('data', () => {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** 写确认框的内容（DbWriteConfirm 画） */
-  const ask = reactive({ title: '', target: '', statements: [] as string[], warn: '', migration: false });
+  const ask = reactive({ title: '', target: '', statements: [] as string[], warn: '', migration: false, actionLabel: '' });
   let askResolve: ((ok: boolean) => void) | null = null;
 
   function targetText(): string {
@@ -397,7 +397,9 @@ export const useDataStore = defineStore('data', () => {
     const epoch = fleet.epoch;
     const ok = await ui.askConfirm({
       title: '进入写模式',
-      body: `写模式用站点数据库的 root 账号直接改数据：\n${targetText()}\n\n这是站点在用的库，后端可能同时在写。每次执行前都会再列出语句让你确认，并记进审计。闲置 15 分钟、切换服务器或站点、刷新页面都会自动退出。`,
+      body: section.value === 'legacy-export'
+        ? '旧库导出只读取当前站点，写入预览指定的独立旧库。开启后，其他数据管理页签也可修改当前站点库。每次写入都需再次确认，并记入审计。'
+        : `写模式用站点数据库的 root 账号直接改数据：\n${targetText()}\n\n这是站点在用的库，后端可能同时在写。每次执行前都会再列出语句让你确认，并记进审计。闲置 15 分钟、切换服务器或站点、刷新页面都会自动退出。`,
       okLabel: '进入写模式',
       danger: true
     });
@@ -418,9 +420,9 @@ export const useDataStore = defineStore('data', () => {
     if (why) ui.toast(why, 'info');
   }
 
-  function askWrite(title: string, statements: string[], warn: string, migration = false): Promise<boolean> {
+  function askWrite(title: string, statements: string[], warn: string, migration = false, actionLabel = '', target = targetText()): Promise<boolean> {
     if (askResolve) settleAsk(false);
-    Object.assign(ask, { title, target: targetText(), statements, warn, migration });
+    Object.assign(ask, { title, target, statements, warn, migration, actionLabel });
     return new Promise((resolve) => {
       askResolve = resolve;
       ui.showModal('db-write-modal', '#db-write-cancel');
@@ -431,7 +433,7 @@ export const useDataStore = defineStore('data', () => {
     const r = askResolve;
     askResolve = null;
     ui.hideModal('db-write-modal');
-    if (ask.migration) Object.assign(ask, { migration: false, title: '', target: '', statements: [], warn: '' });
+    if (ask.migration || ask.actionLabel) Object.assign(ask, { migration: false, title: '', target: '', statements: [], warn: '', actionLabel: '' });
     if (r) r(ok);
   }
 

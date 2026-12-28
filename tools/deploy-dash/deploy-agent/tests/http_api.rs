@@ -17,6 +17,9 @@ use tokio::net::TcpStream;
 
 const TOKEN: &str = "fake-token-for-tests-0123456789";
 
+#[path = "http_api/history_archive.rs"]
+mod history_archive;
+
 // ───────────────────────── 最小客户端 ─────────────────────────
 
 struct Resp {
@@ -2031,6 +2034,8 @@ fn db_count(body: &str) -> u64 {
 
 #[path = "http_api/db_migration.rs"]
 mod db_migration;
+#[path = "http_api/db_legacy_export.rs"]
+mod db_legacy_export;
 
 /// 模拟站点的样例库：表清单、过滤排序分页、单条、只读查询（写语句不生效）、语法错误的位置、写要 confirm、写真改、都进审计。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

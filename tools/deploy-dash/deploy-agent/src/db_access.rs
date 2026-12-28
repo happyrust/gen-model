@@ -262,6 +262,7 @@ pub enum Auth {
     Viewer { pass: String },
     /// 已存在的外部库级账号（迁移源）。
     ExternalViewer,
+    ExternalOwner,
 }
 
 fn next_id() -> u64 {
@@ -274,7 +275,7 @@ pub async fn rpc(t: &DbTarget, auth: &Auth, sql: &str, vars: Vec<(String, Cbor)>
     let mut headers = vec![("Accept", "application/cbor".to_string()), ("Content-Type", "application/cbor".to_string()), ("surreal-ns", t.ns.clone()), ("surreal-db", t.db.clone())];
     match auth {
         Auth::Root => headers.push(("Authorization", basic(&t.user, &t.pass))),
-        Auth::Viewer { .. } | Auth::ExternalViewer => {
+        Auth::Viewer { .. } | Auth::ExternalViewer | Auth::ExternalOwner => {
             let authorization = match auth {
                 Auth::Viewer { pass } => basic(VIEWER_USER, pass),
                 _ => basic(&t.user, &t.pass),

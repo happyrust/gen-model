@@ -41,6 +41,10 @@ pub struct AgentInfo {
 /// `GET /v1/config`：配置摘要（白名单字段，设计 4.5）。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_advice: Option<crate::ResourceAdvice>,
     pub schema: u32,
     pub agent_version: String,
     /// 没有 stack.toml 或没填时是 `null`。
@@ -254,6 +258,8 @@ pub struct DbnumRow {
     pub file_size: u64,
     /// 已生成的件数；数不出来是 `null`。
     pub pieces: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_verdict: Option<String>,
 }
 
 /// `GET /v1/dbnums`：库列表（代理里合成，数据库口令只在代理里用）。
@@ -663,6 +669,8 @@ pub struct RoomsRulePatch {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConfigApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::ResourceSettings>,
     pub database: Option<u16>,
     pub backend: Option<u16>,
     pub rs_server: Option<u16>,
@@ -783,4 +791,26 @@ pub mod error_code {
     pub const MIGRATION_SESSION_EXPIRED: &str = "migration_session_expired";
     /// 409：目标数据库存储版本号与当前后端期望版本不一致，非强制模式下拒绝覆盖。
     pub const VERSION_MISMATCH: &str = "version_mismatch";
+}
+
+#[cfg(test)]
+mod dbnum_model_receipts {
+    use super::DbnumRow;
+
+    #[test]
+    fn model_status_survives_the_wire_and_old_rows_stay_unconfirmed() {
+        let mut raw = serde_json::json!({
+            "dbnum": 7997, "initialized": true, "db_type": "DESI",
+            "name": "room", "file_size": 42, "pieces": 100
+        });
+        let legacy: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(legacy.model_verdict, None);
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), raw);
+        for verdict in ["in_sync", "not_judged", "behind"] {
+            raw["model_verdict"] = serde_json::json!(verdict);
+            let row: DbnumRow = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(row.model_verdict.as_deref(), Some(verdict));
+            assert_eq!(serde_json::to_value(&row).unwrap()["model_verdict"], verdict);
+        }
+    }
 }

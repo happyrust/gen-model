@@ -151,6 +151,12 @@ function Test-FileHasAscii([string]$Path, [string]$Text) {
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
 $backendExe = Get-Source 'backend_exe'
 Copy-One $backendExe 'bin\aios-database.exe'
+if ($env:AIOS_HISTORY_RUNTIME_INPUT) {
+    $stageTool = Join-Path $PSScriptRoot '../history_archive/stage_runtime.py'
+    & python $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin')
+    if ($LASTEXITCODE -ne 0) { throw "DuckLake runtime validation failed" }
+}
+
 if ([bool](Opt $s 'include_backend_pdb' $true)) {
     $backendPdb = Get-Source 'backend_pdb' -Optional
     if (-not $backendPdb) {
@@ -256,8 +262,10 @@ $hasDeployTools = [bool]($deployDashExe -or $deployAgentExe)
 $copyVcToTools = $hasDeployTools -and ($deployToolsDir -ine 'bin') -and ($(if ($null -ne $vcToToolsRaw) { [bool]$vcToToolsRaw } else { $true }))
 $toolVcDlls = @()
 $vcVersion = ''
+$vcSource = Get-Source 'vc_runtime_dir' -Optional
+if (-not $vcSource) { $vcSource = Join-Path $env:SystemRoot 'System32' }
 foreach ($dll in $vcNames) {
-    $from = Join-Path $env:SystemRoot "System32\$dll"
+    $from = Join-Path $vcSource $dll
     if (-not (Test-Path -LiteralPath $from)) { Fail "这台打包机上没有 $from。先装 VC++ 2015–2022 运行时（x64）再打包" }
     Copy-One $from "bin\$dll"
     if ($copyVcToTools) {

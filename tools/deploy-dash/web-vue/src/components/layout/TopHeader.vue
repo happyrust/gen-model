@@ -93,6 +93,7 @@ function onSiteChange(e: Event): void {
       <button id="tab-rule-check" class="seg-btn" :class="{ active: ui.curView === 'rule-check' }" data-view="rule-check" :aria-current="ui.curView === 'rule-check' ? 'page' : undefined" @click="ui.switchView('rule-check')">规范规则</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'config' }" data-view="config" :aria-current="ui.curView === 'config' ? 'page' : undefined" @click="ui.switchView('config')">设置</button>
       <button class="seg-btn" :class="{ active: ui.curView === 'jobs' }" data-view="jobs" :aria-current="ui.curView === 'jobs' ? 'page' : undefined" @click="ui.switchView('jobs')">任务记录</button>
+      <button class="seg-btn" :class="{ active: ui.curView === 'history-archive' }" data-view="history-archive" :aria-current="ui.curView === 'history-archive' ? 'page' : undefined" @click="ui.switchView('history-archive')">历史归档</button>
     </nav>
     <div class="top-right">
       <div class="select-wrap" :data-tip="serverTip">

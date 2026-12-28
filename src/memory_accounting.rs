@@ -284,16 +284,54 @@ impl Pressure {
         }
     }
 }
-static LEVEL: AtomicUsize = AtomicUsize::new(0);
+
+const STOP_DISPATCH_LEVEL: usize = 3;
+
+/// 进程只有一个派发循环。notify_one 会保留排空队列与开始等待之间的恢复信号。
+pub(crate) struct DispatchPressure {
+    level: AtomicUsize,
+    resumed: tokio::sync::Notify,
+}
+
+impl DispatchPressure {
+    const fn new() -> Self {
+        Self {
+            level: AtomicUsize::new(0),
+            resumed: tokio::sync::Notify::const_new(),
+        }
+    }
+
+    fn publish(&self, level: usize, enforce: bool) {
+        let old = self.level.swap(level, Ordering::Release);
+        if enforce && old >= STOP_DISPATCH_LEVEL && level < STOP_DISPATCH_LEVEL {
+            self.resumed.notify_one();
+        }
+    }
+
+    fn level(&self) -> usize {
+        self.level.load(Ordering::Acquire)
+    }
+
+    fn permits(&self, enforce: bool) -> bool {
+        !enforce || self.level() < STOP_DISPATCH_LEVEL
+    }
+
+    pub(crate) async fn resumed(&self) {
+        self.resumed.notified().await;
+    }
+}
+
+pub(crate) static DISPATCH_PRESSURE: DispatchPressure = DispatchPressure::new();
+
 pub(crate) fn workers(n: usize) -> usize {
-    if *ENFORCE && LEVEL.load(Ordering::Relaxed) >= 2 {
+    if *ENFORCE && DISPATCH_PRESSURE.level() >= 2 {
         n.div_ceil(2)
     } else {
         n
     }
 }
 pub(crate) fn budget() -> serde_json::Value {
-    serde_json::json!({"limit_bytes":*LIMIT,"enforce":*ENFORCE,"level":LEVEL.load(Ordering::Relaxed),
+    serde_json::json!({"limit_bytes":*LIMIT,"enforce":*ENFORCE,"level":DISPATCH_PRESSURE.level(),
         "surrealdb":database::health(),"queue":crate::store_ops::persist_writer::queue_stats(),"process":native_memory()})
 }
 
@@ -316,7 +354,7 @@ pub(crate) fn start_monitor() {
                         .checked_div(*LIMIT)
                         .unwrap_or_default(),
                 );
-                LEVEL.store(state.level, Ordering::Relaxed);
+                DISPATCH_PRESSURE.publish(state.level, *ENFORCE);
                 if state.level == 4 {
                     critical += 1;
                 } else {
@@ -341,12 +379,37 @@ pub(crate) fn start_monitor() {
 }
 pub(crate) fn may_dispatch() -> bool {
     start_monitor();
-    !*ENFORCE || LEVEL.load(Ordering::Relaxed) < 3
+    DISPATCH_PRESSURE.permits(*ENFORCE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn dispatch_recovery_is_buffered_and_only_fires_on_an_enforced_reopening() {
+        let gate = DispatchPressure::new();
+        gate.publish(4, true);
+        assert!(!gate.permits(true));
+        assert!(gate.permits(false));
+        gate.publish(3, true);
+        assert!(!gate.permits(true));
+        assert!(futures::poll!(Box::pin(gate.resumed())).is_pending());
+
+        // 在 worker 等待之前恢复，也能立即取到一次通知。
+        gate.publish(2, true);
+        gate.publish(1, true);
+        assert!(gate.permits(true));
+        assert!(futures::poll!(Box::pin(gate.resumed())).is_ready());
+        let mut waiting = Box::pin(gate.resumed());
+        assert!(futures::poll!(&mut waiting).is_pending());
+        gate.publish(4, false);
+        gate.publish(0, false);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        gate.publish(3, true);
+        gate.publish(2, true);
+        assert!(futures::poll!(&mut waiting).is_ready());
+    }
+
     #[test]
     fn pressure_requires_three_consecutive_samples_below_margin() {
         let mut p = Pressure::default();

@@ -20,6 +20,7 @@ import './styles/init-progress.css';
 import './styles/verification.css';
 import './styles/wizard.css';
 import './styles/boot.css';
+import './styles/history-archive.css';
 
 const app = createApp(App);
 app.use(createPinia());

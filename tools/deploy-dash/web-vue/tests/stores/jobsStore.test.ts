@@ -415,3 +415,51 @@ describe('任务盯守、任务记录、任务输出', () => {
     expect([cleared, quiet, got.join()].join(' | ')).toBe('0::0:面板换到了别的服务器，这页不再等 rs-server 了。 | 0 | GET /v1/jobs');
   });
 });
+
+describe('手动生成时的普华配对', () => {
+  const approval = '1'.repeat(64);
+  const code = 'abcdefghijkl';
+  const setup = () => {
+    localStorage.setItem('aios_agent_token', 'monitor-only');
+    const stores = open();
+    const fleet = useFleetStore();
+    fleet.agentInfo = { schema: 1, caps: ['jobs.model_pair'], mock: false };
+    answer = () => sent.length === 1 ? json({ approval, code, project: 'T', mdb: 'ALL' }) : json({ job_id: 10 });
+    return { ...stores, fleet };
+  };
+  it('仅把一次性句柄附在任务请求头，不替换监控凭据', async () => {
+    const { ui, jobs } = setup();
+    const confirm = vi.spyOn(ui, 'askConfirm').mockResolvedValue(true);
+    const result = await jobs.runJob('init', { dbnums: [8000] }, true);
+    expect(result?.job_id).toBe(10);
+    expect(sent.map(v => v.url)).toEqual(['/v1/rs-server/model-pair', '/v1/jobs']);
+    expect(sent[0].o.body).toBe(sent[1].o.body);
+    expect(sent[1].o.body).not.toContain(approval);
+    expect(sent[1].o.headers).toMatchObject({ Authorization: 'Bearer monitor-only', 'X-Plant-Pair': approval });
+    expect(sent[1].o.redirect).toBe('error');
+    expect(confirm.mock.calls[0]?.[0]).toMatchObject({ body: expect.stringContaining(code) });
+    expect(JSON.stringify(confirm.mock.calls)).not.toContain(approval);
+    expect(JSON.stringify(localStorage)).not.toContain(approval);
+  });
+  it.each(['取消', '站点', '范围', '工程'])('配对时发生%s变化不提交', async reason => {
+    const { ui, jobs, fleet } = setup();
+    let current = true;
+    vi.spyOn(ui, 'askConfirm').mockImplementation(async () => {
+      if (reason === '范围') current = false;
+      if (reason === '站点') fleet.curSite = 'NextSite';
+      if (reason === '工程') useStatusStore().lastStatus = { project: { name: 'NEW' } };
+      return reason !== '取消';
+    });
+    expect(await jobs.runJob('init', { dbnums: [8000] }, true, () => current)).toBeNull();
+    expect(sent).toHaveLength(1);
+  });
+  it('数据服务不可用时不降级提交，也不把它解释为监控令牌失效', async () => {
+    const { ui, jobs, last } = setup();
+    const confirm = vi.spyOn(ui, 'askConfirm');
+    answer = () => json({ message: '请核对受信代理和密钥' }, 503);
+    expect(await jobs.runJob('init', { dbnums: [8000] }, true)).toBeNull();
+    expect(sent).toHaveLength(1);
+    expect(last()).toContain('受信代理');
+    expect(confirm).not.toHaveBeenCalled();
+  });
+});

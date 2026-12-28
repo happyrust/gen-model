@@ -863,6 +863,11 @@ try {
             if ($pendingRef -and $t -match '^Name\s+(/\S+)$') { $refs[$Matches[1]] = $pendingRef }
             $pendingRef = $null
         }
+        if ($p.kind -eq 'write' -and $markerSeen) {
+            foreach ($problem in (Get-SuiteSavedEvidenceError -Spec $p.spec -LogText $logText)) {
+                $reasons.Add($problem)
+            }
+        }
         $moved = @($sesAfter.Keys | Where-Object { $null -ne $sesBefore[$_] -and $null -ne $sesAfter[$_] -and $sesAfter[$_] -gt $sesBefore[$_] })
         if ($p.kind -eq 'write') {
             if (-not $p.allow_noop_savework) {

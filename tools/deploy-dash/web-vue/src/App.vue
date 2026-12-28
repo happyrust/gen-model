@@ -43,6 +43,7 @@ import RuleCheckView from './views/rule-check/RuleCheckView.vue';
 import { useDeploymentStore } from './stores/deploymentStore';
 import PanelGuide from './views/wizard/PanelGuide.vue';
 import { useUiStore } from './stores/uiStore';
+import HistoryArchiveView from './views/HistoryArchiveView.vue';
 
 const ui = useUiStore();
 const status = useStatusStore();
@@ -73,6 +74,7 @@ onMounted(bootApp);
         <OverviewView />
         <QueueView />
         <DbnumsView />
+        <HistoryArchiveView v-if="ui.curView === 'history-archive'" />
         <RoomsView />
         <ProjectView />
         <CollabView />

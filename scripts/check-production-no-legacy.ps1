@@ -27,7 +27,7 @@ $production = @(
 )
 $forbidden = 'fast_model::legacy|fast_model::mesh_generate|fast_model::gen_model|use\s+[^;]*gen_all_geos_data|process_meshes_update_db_deep\s*\(|process_meshes_by_dbnos\s*\('
 
-# 不用 rg：GitHub 的 Windows runner 上没有它，这一步会在生产构建已经通过之后误红。
+# Use built-in commands on Windows runners without rg. Keep ASCII for PowerShell 5.1.
 $files = foreach ($root in $production) {
   if (Test-Path -LiteralPath $root -PathType Leaf) {
     Get-Item -LiteralPath $root

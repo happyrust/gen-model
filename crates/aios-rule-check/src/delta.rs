@@ -18,7 +18,7 @@ use super::orchestrator::{
 };
 use super::store::{CheckRunFinding, CheckRunRecord, CheckRunStatus};
 use super::{
-    ConeExpansionRadii, ElementAttributes, Item, RuleSpec, expand_anisotropic, resolve_effective_insulation_mm,
+    ConeExpansionRadii, ElementAttributes, Item, RuleSpec, expand_anisotropic,
     rule_cone_radii_mm, rule_supports_dirty_cone_filter, rule_uses_insulation_expansion,
 };
 
@@ -232,13 +232,13 @@ pub(crate) fn max_observed_insulation_mm(
 ) -> f32 {
     let mut max_mm = 0.0f32;
     for item in entries {
-        let mm = resolve_effective_insulation_mm(item.refno, item.bran_hint, attrs);
+        let mm = crate::geometry::resolved_layer(item.refno, item.bran_hint, attrs).unwrap_or(1000.0);
         if mm.is_finite() && mm > max_mm {
             max_mm = mm;
         }
     }
     for &bran in tubes.keys() {
-        let mm = resolve_effective_insulation_mm(bran, Some(bran), attrs);
+        let mm = crate::geometry::resolved_layer(bran, Some(bran), attrs).unwrap_or(1000.0);
         if mm.is_finite() && mm > max_mm {
             max_mm = mm;
         }

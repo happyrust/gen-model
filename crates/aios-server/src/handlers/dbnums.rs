@@ -336,6 +336,15 @@ pub struct IncrementViewReq {
     identity: ProjectReq,
     dbnum: u32,
     site: Option<String>,
+    root_refno: Option<String>,
+    name_contains: Option<String>,
+    noun: Option<String>,
+    change_type: Option<aios_database::history::increment_view::ChangeType>,
+    #[serde(default)]
+    view: aios_database::history::increment_view::View,
+    #[serde(default)]
+    all_history: bool,
+    continuation: Option<String>,
     since: Option<chrono::DateTime<chrono::FixedOffset>>,
     until: Option<chrono::DateTime<chrono::FixedOffset>>,
     a: Option<u32>,
@@ -355,9 +364,11 @@ pub struct IncrementViewReq {
 /// GET /api/v1/increment-view — 只读，目标不超过本库已应用会话。
 pub async fn increment_view(
     State(state): State<AppState>,
+    axum::Extension(index): axum::Extension<Option<aios_database::history::increment_view::index::ChangeIndex>>,
     Query(req): Query<IncrementViewReq>,
 ) -> Result<Json<aios_database::history::increment_view::ViewReport>, ApiError> {
-    use aios_database::history::increment_view::{ViewQuery, increment_view};
+    use aios_database::history::cancel::{CancelOnDrop, CancelToken};
+    use aios_database::history::increment_view::{ViewQuery, increment_view_indexed};
     resolve_identity(&state, &req.identity)?;
     if req.dbnum == 0 {
         return Err(ApiError::bad_request("DB 号必须是正整数"));
@@ -377,6 +388,13 @@ pub async fn increment_view(
             )
         })?;
     let query = ViewQuery {
+        root_refno: req.root_refno,
+        name_contains: req.name_contains,
+        noun: req.noun,
+        change_type: req.change_type,
+        view: req.view,
+        all_history: req.all_history,
+        continuation: req.continuation,
         dbnum: req.dbnum,
         site: req.site,
         since: req.since,
@@ -390,7 +408,11 @@ pub async fn increment_view(
         cursor: req.cursor,
         limit: req.limit,
     };
-    let report = tokio::task::spawn_blocking(move || increment_view(query, top))
+    let cancel = CancelToken::new();
+    let _cancel_on_drop = CancelOnDrop(cancel.clone());
+    let report = tokio::task::spawn_blocking(move || {
+        increment_view_indexed(query, top, &cancel, index.as_ref())
+    })
         .await
         .map_err(|e| {
             ApiError::coded(
@@ -424,6 +446,18 @@ fn increment_view_parses_local_times_and_project_identity() {
     };
     let Query(q) = parse("dbnum=8000&by_name=true&ignore_coordinate_roundoff=true").unwrap();
     assert!(q.by_name && q.ignore_coordinate_roundoff);
+    let Query(q) = parse("dbnum=8000&root_refno=24384%2F10&name_contains=%2FA%26B&view=saves&all_history=true").unwrap();
+    assert_eq!(q.root_refno.as_deref(), Some("24384/10"));
+    assert_eq!(q.name_contains.as_deref(), Some("/A&B"));
+    assert!(q.all_history && q.view == aios_database::history::increment_view::View::Saves);
+    assert!(parse("dbnum=8000&view=unknown").is_err());
+    let Query(q) = parse("dbnum=8000&noun=EQUI&change_type=deleted").unwrap();
+    assert_eq!(q.noun.as_deref(), Some("EQUI"));
+    assert_eq!(
+        q.change_type,
+        Some(aios_database::history::increment_view::ChangeType::Deleted)
+    );
+    assert!(parse("dbnum=8000&change_type=unchanged").is_err());
     let Query(q) = parse("dbnum=8000&from=24&b=25").unwrap();
     assert!(!q.ignore_coordinate_roundoff);
     assert_eq!(

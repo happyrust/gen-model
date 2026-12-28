@@ -86,6 +86,7 @@ pub trait StackDriver: Send {
 #[derive(Clone, Debug)]
 pub enum Command {
     Up,
+    UpLowMemoryOnce,
     Down { force: bool },
     StartService(Svc),
     RecoverService(Svc, Option<(u64,u64)>),

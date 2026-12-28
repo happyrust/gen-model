@@ -328,6 +328,7 @@ pub fn plan_config_apply(
         .unwrap_or_else(|| cur_mysql_user.clone());
 
     let mut merged_services = ServicesPortUpdate {
+        resources: req.resources.clone(),
         database: db_port,
         backend: be_port,
         rs_server: rs_port,
@@ -359,6 +360,33 @@ pub fn plan_config_apply(
     let mut ports_changed = false;
     let mut services_or_listen_or_rs_changed = false;
 
+    if let Some(patch) = &req.resources {
+        let defaults = proto::ResourceSettings::default();
+        let old = current.resources.as_ref().unwrap_or(&defaults);
+        if patch.database_memory_limit_mb.is_some()
+            && (!crate::resources::local_host(&next_db_host)
+                || current.services.iter().any(|s| s.name == SvcName::Database && !s.enabled)) {
+            return Err("只允许为本机托管数据库设置内存上限".into());
+        }
+        macro_rules! setting {
+            ($field:ident, $label:literal, $service:ident) => {
+                if patch.$field.is_some() && patch.$field != old.$field {
+                    record_change(&mut changed_fields, &mut affected_set, ImpactSpec {
+                        key: concat!("resources.", stringify!($field)), label: $label,
+                        group: "resources", services: &[SvcName::$service],
+                    });
+                    services_or_listen_or_rs_changed = true;
+                }
+            };
+        }
+        setting!(database_memory_limit_mb, "数据库内存上限", Database);
+        setting!(backend_memory_budget_mb, "后端内存预算", Backend);
+        setting!(memory_enforce, "自动降载", Backend);
+        setting!(model_root_inflight_max, "模型生成并发上限", Backend);
+        setting!(geometry_workers, "几何计算并发", Backend);
+        setting!(data_batch_workers, "数据入库并发", Backend);
+        setting!(model_read_connections, "模型读取连接数", Backend);
+    }
     if loopback_only != current.listen.loopback_only {
         record_change(&mut changed_fields, &mut affected_set, IMPACT_LISTEN_LOOPBACK);
         services_or_listen_or_rs_changed = true;
@@ -1286,8 +1314,28 @@ mod tests {
     };
     use std::time::SystemTime;
 
+    #[test]
+    fn resource_preview_only_restarts_changed_services_and_dependents() {
+        let mut config = sample_config();
+        config.resources = Some(proto::ResourceSettings {database_memory_limit_mb:Some(2048), ..Default::default()});
+        let running = all_running_stack();
+        let plan = |patch| plan_config_apply(&config, Some(&running), &ConfigApplyRequest {
+            resources:Some(patch), ..Default::default()
+        }, None, &[], true).unwrap().plan;
+        let db = |v| proto::ResourceSettings { database_memory_limit_mb:Some(v), ..Default::default() };
+        assert!(plan(db(2048)).changed_fields.is_empty());
+        let p = plan(db(1024));
+        assert_eq!(p.restart_services, [SvcName::Database, SvcName::Backend, SvcName::RsServer]);
+        assert!(p.needs_confirm);
+        let p = plan(proto::ResourceSettings {geometry_workers:Some(3), ..Default::default()});
+        assert_eq!(p.restart_services, [SvcName::Backend, SvcName::RsServer]);
+        assert_eq!(p.unaffected_running, [SvcName::Database, SvcName::Frontend]);
+    }
+
     fn sample_config() -> ConfigSummary {
         ConfigSummary {
+            resources: None,
+            resource_advice: None,
             schema: 1,
             agent_version: "0.1.0".into(),
             project: Some(ProjectInfo {

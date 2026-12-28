@@ -241,10 +241,10 @@ async fn migration_requires_write_enabled_and_a_writable_site() {
     }
 }
 
-struct MemoryDb {
+pub(super) struct MemoryDb {
     process: std::process::Child,
     admin: DbTarget,
-    port: u16,
+    pub(super) port: u16,
 }
 
 impl Drop for MemoryDb {
@@ -255,7 +255,7 @@ impl Drop for MemoryDb {
 }
 
 impl MemoryDb {
-    async fn start(root: &PathBuf, name: &str) -> Self {
+    pub(super) async fn start(root: &PathBuf, name: &str) -> Self {
         use std::net::Ipv4Addr;
         let addr = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
@@ -306,7 +306,7 @@ impl MemoryDb {
         panic!("临时数据库未就绪")
     }
 
-    async fn sql(&self, sql: &str) -> Cbor {
+    pub(super) async fn sql(&self, sql: &str) -> Cbor {
         let reply = db_access::rpc(
             &self.admin,
             &Auth::Root,
