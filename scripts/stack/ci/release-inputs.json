@@ -11,7 +11,7 @@
     },
     "rs-server": {
       "branch": "develop",
-      "commit": "13e4c9dadc9c14f9fe15420be0bb5598b445af57"
+      "commit": "b8f1ca9abbf86814b0274f7fb489c4b2840e2c95"
     },
     "e3d-io": {
       "commit": "522b61aa964d2fe1a328594255fe26580c5fced7"
