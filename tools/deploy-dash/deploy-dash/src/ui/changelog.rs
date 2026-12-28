@@ -64,15 +64,49 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.6.1"),
-    (CompFilter::Backend, "后端", "0.6.1"),
-    (CompFilter::Stack, "stack 入口", "0.6.1"),
+    (CompFilter::DeployDash, "监控面板", "0.6.2"),
+    (CompFilter::Backend, "后端", "0.6.2"),
+    (CompFilter::Stack, "stack 入口", "0.6.2"),
     (CompFilter::Frontend, "前端", "0.6.1"),
     (CompFilter::PlantUi, "plant-ui", "0.6.1"),
     (CompFilter::RsServer, "rs-server", "0.6.1"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-28-062",
+        date: "2026-12-28",
+        headline: "业务数据迁移、旧库导出与分版打包",
+        tag: "0.6.2",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控面板与代理",
+                version: "0.6.2",
+                items: &[
+                    "跨库迁移只接回同一工程的业务数据和校审附件，不覆盖属性、模型、房间和生成状态。缺表时可建表导入，已有表可整表跳过或清空重导。",
+                    "预检关系和附件后再确认。清空会删除目标表独有记录；失败或取消不会自动回滚已提交的操作。请先备份目标库和附件，暂停两端写入。",
+                    "旧库导出是另一项操作：从新库生成属性、模型和房间的独立旧库镜像。请先用空白隔离库试导。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "模型后端",
+                version: "0.6.2",
+                items: &[
+                    "增量生成按实际落库结果核对模型和目录版本。冷启动后重新检查重挂构件的归属。",
+                ],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "部署入口",
+                version: "0.6.2",
+                items: &[
+                    "Windows 和 Linux 支持按 HD、HH 分版打包，核对后端类型、数据服务分支、提交和版本，防止混装。",
+                ],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-23-hh-061",
         date: "2026-12-23",
@@ -765,10 +799,18 @@ mod tests {
     #[test]
     fn latest_targets_cover_every_component_with_current_versions() {
         assert_eq!(LATEST_TARGETS.len(), 6);
+        let latest = &RELEASES[0];
+        assert_eq!(latest.tag, env!("CARGO_PKG_VERSION"));
+        assert_eq!(latest.sections.len(), 3);
+        for section in latest.sections {
+            assert_eq!(section.version, latest.tag);
+            assert!(LATEST_TARGETS.iter().any(|(c, _, v)| *c == section.comp && *v == section.version));
+        }
+        assert!(latest.sections[0].items.iter().any(|text| text.contains("不会自动回滚")));
         let by_comp: std::collections::HashMap<_, _> = LATEST_TARGETS.iter().map(|(c, _, v)| (*c as u8, *v)).collect();
         assert_eq!(by_comp.get(&(CompFilter::DeployDash as u8)), Some(&env!("CARGO_PKG_VERSION")));
-        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&"0.6.1"));
-        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&"0.6.1"));
+        assert_eq!(by_comp.get(&(CompFilter::Backend as u8)), Some(&env!("CARGO_PKG_VERSION")));
+        assert_eq!(by_comp.get(&(CompFilter::Stack as u8)), Some(&env!("CARGO_PKG_VERSION")));
         assert_eq!(by_comp.get(&(CompFilter::PlantUi as u8)), Some(&"0.6.1"));
         assert_eq!(by_comp.get(&(CompFilter::RsServer as u8)), Some(&"0.6.1"));
     }
