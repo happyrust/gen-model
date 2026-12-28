@@ -46,7 +46,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$script:StackVersion = '0.6.2'
+$script:StackVersion = '1.0.0'
 $script:LogFile = $null
 $script:ExitCode = 0
 $script:ListenCache = $null

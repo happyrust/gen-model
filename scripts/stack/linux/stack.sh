@@ -22,7 +22,7 @@ site_signing_key="${PLANT_SITE_TICKET_SECRET-}"
 site_forward_key="${PLANT_FORWARD_PROXY_SECRET-}"
 unset PLANT_SITE_TICKET_SECRET PLANT_FORWARD_PROXY_SECRET
 export -n site_signing_key site_forward_key
-STACK_VERSION='0.6.2'
+STACK_VERSION='1.0.0'
 SERVICES=(database backend rs_server frontend)
 export LC_ALL=C.UTF-8 2>/dev/null || true
 

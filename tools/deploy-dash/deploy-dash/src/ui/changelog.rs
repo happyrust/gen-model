@@ -64,15 +64,41 @@ pub struct ChangelogRelease {
 }
 
 pub const LATEST_TARGETS: &[(CompFilter, &str, &str)] = &[
-    (CompFilter::DeployDash, "监控面板", "0.6.2"),
-    (CompFilter::Backend, "后端", "0.6.2"),
-    (CompFilter::Stack, "stack 入口", "0.6.2"),
+    (CompFilter::DeployDash, "监控面板", "1.0.0"),
+    (CompFilter::Backend, "后端", "1.0.0"),
+    (CompFilter::Stack, "stack 入口", "1.0.0"),
     (CompFilter::Frontend, "前端", "0.6.1"),
     (CompFilter::PlantUi, "plant-ui", "0.6.1"),
     (CompFilter::RsServer, "rs-server", "0.6.1"),
 ];
 
 pub const RELEASES: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        id: "2026-12-28-100",
+        date: "2026-12-28",
+        headline: "gen-model 1.0：统一本仓库组件版本",
+        tag: "1.0.0",
+        sections: &[
+            ChangelogSection {
+                comp: CompFilter::DeployDash,
+                comp_label: "监控面板与代理",
+                version: "1.0.0",
+                items: &["面板、代理和内嵌网页统一为 1.0.0。数据迁移与旧库导出仍是独立操作；迁移失败或取消不会自动回滚已提交的操作。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Backend,
+                comp_label: "模型后端",
+                version: "1.0.0",
+                items: &["模型后端版本号调整为 1.0.0。本次版本变更不修改数据库结构，不需要重新生成模型。"],
+            },
+            ChangelogSection {
+                comp: CompFilter::Stack,
+                comp_label: "部署入口",
+                version: "1.0.0",
+                items: &["Windows 和 Linux 部署入口同步为 1.0.0，沿用现有 HD、HH 分版规则。"],
+            },
+        ],
+    },
     ChangelogRelease {
         id: "2026-12-28-062",
         date: "2026-12-28",

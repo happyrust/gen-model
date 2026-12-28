@@ -23,19 +23,19 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const live = extractLiveBadges({
       schema: 1,
-      agent_version: '0.6.2',
-      stack: { version: '0.6.2', root: '/opt/plant-stack' },
+      agent_version: '1.0.0',
+      stack: { version: '1.0.0', root: '/opt/plant-stack' },
       services: [
-        { name: 'backend', state: 'ok', version: '0.6.2+gabcdef123456' },
+        { name: 'backend', state: 'ok', version: '1.0.0+gabcdef123456' },
         { name: 'frontend', state: 'ok', version: 'plant3d-web 0.6.1（nginx）' },
         { name: 'rs_server', enabled: false, state: 'disabled', version: '' }
       ]
     });
     expect(live.every((b) => b.latest.length > 0)).toBe(true);
     const byComp = Object.fromEntries(live.map((b) => [b.comp, `${b.current}:${b.upToDate}`]));
-    expect(byComp['deploy-dash']).toBe('0.6.2:true');
-    expect(byComp.backend).toBe('0.6.2:true');
-    expect(byComp.stack).toBe('0.6.2:true');
+    expect(byComp['deploy-dash']).toBe('1.0.0:true');
+    expect(byComp.backend).toBe('1.0.0:true');
+    expect(byComp.stack).toBe('1.0.0:true');
     expect(byComp.frontend).toBe('0.6.1:true');
     expect(byComp['plant-ui']).toBe('随包内嵌:false');
     expect(byComp['rs-server']).toBe('未启用:false');
@@ -54,15 +54,25 @@ describe('全栈更新日志汇总弹窗 (ChangelogModal)', () => {
 
     const prerelease = extractLiveBadges({
       schema: 1,
-      agent_version: '0.6.2-rc1',
-      services: [{ name: 'backend', state: 'ok', version: '0.6.2-rc1' }]
+      agent_version: '1.0.0-rc1',
+      services: [{ name: 'backend', state: 'ok', version: '1.0.0-rc1' }]
     });
     expect(prerelease.find((b) => b.comp === 'deploy-dash')?.upToDate).toBe(true);
     expect(prerelease.find((b) => b.comp === 'backend')?.upToDate).toBe(true);
   });
 
-  it('0.6.2 只更新当前仓库组件，区分迁移与导出并提示清空风险', () => {
+  it('1.0.0 更新本仓库的三个版本基线，保留 0.6.2 的历史记录', () => {
     const latest = CHANGELOG_RELEASES[0];
+    expect(latest.tag).toBe('1.0.0');
+    expect(latest.sections.map((section) => section.comp)).toEqual(['deploy-dash', 'backend', 'stack']);
+    expect(latest.sections.every((section) => section.version === latest.tag)).toBe(true);
+    const badges = extractLiveBadges({ agent_version: '0.6.2' });
+    expect(badges.find((badge) => badge.comp === 'deploy-dash')).toMatchObject({ latest: '1.0.0', upToDate: false });
+    expect(CHANGELOG_RELEASES[1].tag).toBe('0.6.2');
+  });
+
+  it('0.6.2 只更新当前仓库组件，区分迁移与导出并提示清空风险', () => {
+    const latest = CHANGELOG_RELEASES.find((entry) => entry.tag === '0.6.2')!;
     expect(latest.tag).toBe('0.6.2');
     expect(latest.sections.map((entry) => entry.comp)).toEqual(['deploy-dash', 'backend', 'stack']);
     expect(latest.sections.every((entry) => entry.version === latest.tag)).toBe(true);
