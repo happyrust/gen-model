@@ -127,7 +127,12 @@ try {
         Assert-Monitor ($policy.enabled -eq $enable -and $policy.revision -eq ($old+1) -and $policy.scope_mode -eq 'monitored') 'RVM policy round trip'
     }
     $meta = (Read-MonitorEndpoint $ports.rs_server '/api/metadata/meta').Content | ConvertFrom-Json
-    Assert-Monitor ($meta.projectVariant -eq 'hd' -and $meta.project.name -eq 'PortableBlank' -and $meta.database.address.EndsWith(':' + $ports.database)) 'HD metadata and database'
+    $server = $manifest.components | Where-Object id -eq 'rs-server'
+    Assert-Monitor ($server.branch -eq 'develop' -and $server.project_variant -eq 'hd' -and $server.commit -eq $RsCommit) 'HD service identity'
+    # The pinned develop MetaInfo omits projectVariant.
+    Assert-Monitor (!$meta.PSObject.Properties['projectVariant'] -or $meta.projectVariant -eq 'hd') 'HD metadata variant'
+    Assert-Monitor ($meta.project.name -eq 'PortableBlank') 'metadata project'
+    Assert-Monitor ($meta.database.address.EndsWith(':' + $ports.database)) 'metadata database'
     Assert-Monitor ((Read-MonitorEndpoint $ports.rs_server '/assets/metadata/index.html').Content -match 'id="app"') 'metadata UI'
     Assert-Monitor ((Read-MonitorEndpoint $ports.frontend '/').Content -match 'id="app"') 'nginx frontend'
     $viaProxy = (Read-MonitorEndpoint $ports.frontend '/api/v1/health').Content | ConvertFrom-Json
