@@ -1,5 +1,10 @@
 # 本机历史归档
 
+> **Windows 试点 v4**：参见 [独立工具说明](PILOT.zh.md)。v3 目录只能离线只读，不能在启动过程中升级。
+> v4 保存真实输入证明和逐保存链摘要；新目录独立重建。下文「正常在线」仅说明已有能力，
+> 不是独立试点的验收范围。离线校验只证明档案内部一致，源库对照必须显式传入 --against-source。
+
+
 可在具备 E3D 读取条件的机器上按需查看历史，或先做完整归档供离线使用。默认关闭。在线存储仍只有 mem 与外部 RocksDB，DuckLake 只服务历史归档。目录内含设计属性、人员、注释及模型，请按原工程授权设置操作系统文件权限。
 
 ## 运行库
@@ -60,3 +65,31 @@ Windows 的 New-StackRelease.ps1 与 Linux 的 pack-release.sh 在构建环境�
 保存的检查点及增量表按世代和链位置还原，-1 表示实体删除。session_time 保留源时间，previous 取真实前驱。管理面板中的容量以归档前逻辑行字节累计，实际占用另以归档卷统计。源属性不完整时保留 complete 标记和原始诊断。
 
 合并小文件不会删除业务历史。备份将整个项目已发布表和网格复制至 backups 内的新目录，以 complete 文件标记成功。恢复时停止写入进程，使用成功的备份目录作为独立只读服务的根目录，通过验收后再切换运行配置。不要移动、覆盖或手动删除现有 DuckLake 文件。回滚功能可取消线上归档目录配置，重启后继续使用原有读取方式。仅在源文件可达时可补录，不能从最新模型倒推缺失会话。
+
+## 历史差异、跨库钉点和维护（Windows 验证）
+
+**先看待核对单元，再看实际三维变化。** 差异摘要比较两个端点的模型输入、成员与归属。总数是 A、B 两端交付单元的并集，保留删除和移出项；祖先位姿变化可以让无直接编辑的下级单元待核对。摘要不生成几何，不是实际变化数。加载完成后，客户端才按几何、变换和已核实的成员关系给出已核对数量。只看部分单元时，剩余项没有结论。属性的系统名与同名 UDA 分开对齐；属性不完整时只比较可读项。
+
+- 新采集世代记录 comparison_schema=2 和模型输入摘要；不向旧语义世代拼接新行。旧世代保留只读，旧摘要缺少输入证据时需重建新世代核对。固定 generation、archive_dbnum 和 archive_revision；不能把旧请求转发到实时模型。
+- 跨库清单和树的 sources / previous_sources 携带 archive_sesno（主库保存），外库 sesno 仍为外库编号。单点、几何和属性请求带 archive_sesno；有基准帧时用 archive_base_sesno，A/B 请求分别用 archive_a 与 archive_b。分页 since_sesno 始终使用返回记录所属库的保存号；无锚点只能唯一匹配，歧义或资料缺失返回 HISTORY_INCOMPLETE，修订不匹配返回 SOURCE_CHANGED。
+- 按需缓存提交后达到 512 次写入或 64 MiB 编码内容时刷新内联数据。重开有数据的缓存，首个新写入前先刷新。只读归档不维护；状态中的 on_demand.maintenance 可查刷新次数、失败次数和是否有待处理的重开刷新。资源压力 HISTORY_RESOURCE_EXHAUSTED 不属于历史缺失。空间不足或卷不可识别时停止新增写入，不绕过最小保留空间。
+- 备份由同一存储锁保护，按世代和保存批次复制大表，全部完成并复制网格后才写 complete。恢复前必须确认标记、身份和保存链，禁止把失败备份当可用副本。Windows 进程只常驻已验证的 DuckDB 动态库，连接与写锁正常释放；切换运行库请重启。
+
+
+## 试点回归步骤
+
+- 用 package_windows.py --exe <release 后端> --runtime <签名运行库> --out <新 ZIP> --ui-revision <实际 UI 标识> 打包。
+  后端在编译时嵌入同级 plant-ui 的两套 WASM；先构建前端，再构建后端。
+- 全部 Windows 测试均在独立非 C 盘 TEMP 下运行，TMP/TMPDIR 和浏览器缓存同盘。准备隔离的 AMS、外库与模板，
+  将 PILOT_TEST_PROJECT 指向含私有 DbOption.toml 的目录，PILOT_TEST_PACKAGE 指向已解压目录。
+  运行 python -B scripts/history_archive/test_pilot.py -v，覆盖前缀、空间、抢锁、中断、恢复及网格损坏。
+- 用原始可达保存链而不是可见时钟数核对导出。history-verify --root <目录> --against-source 8000
+  遍历整个当前世代，重新计算每一次保存，不复用上帧属性和几何；请给它独立的空网格工作目录。
+  verify_archive.py --all-frames 另行遍历指定节点全部可见保存及分页，并核对代表性单元。
+- 运行 cargo test --locked -p aios-server --lib history_archive -- --include-ignored --skip verify_private_ams_backup_end_to_end --test-threads=1
+  验证签名运行库。大样本备份用例要求独立的 1214 次保存副本，只允许在 TEMP 的子目录上显式运行。
+- 批量接口 POST /api/v1/model/history/geometry/batch 与单件请求使用相同的归档参数；
+  JSON 传 dbnum、sesno、manifest_revision 和 unit_refnos（1–16 个不同单元）。
+  跨库项在查询参数中携带 archive_sesno；结果按请求顺序，单项失败时不交付部分结果。
+- 对外部设计库和目录库，只允许按主库保存时间向前匹配可证明的输入；无时间或有歧义时不以最新替代。
+  字典读取器只能读取整份字典时，若该文件头不是历史要求的时点，则拒绝归档。历史证据不含库文件路径或凭据。

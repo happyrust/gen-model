@@ -16,6 +16,8 @@ pub struct SessionPin {
     pub dbnum: u32,
     pub sesno: u32,
     pub revision: String,
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub archive_sesno: Option<u32>,
 }
 
 fn missing(dbnum: u32, at: Option<i64>, reason: &str) -> Error {
@@ -35,7 +37,7 @@ fn missing(dbnum: u32, at: Option<i64>, reason: &str) -> Error {
 // At or beyond the high-water mark, the chain again has a complete prefix.
 // The last save in that prefix wins ties. An undecodable timestamp cannot
 // supply proof that the selected prefix is complete.
-fn match_time(dbnum: u32, chain: &[(u32, Option<i64>)], cutoff: Option<i64>) -> Result<u32, Error> {
+pub(crate) fn match_time(dbnum: u32, chain: &[(u32, Option<i64>)], cutoff: Option<i64>) -> Result<u32, Error> {
     let at = cutoff.ok_or_else(|| missing(dbnum, cutoff, "来源保存无时间"))?;
     let mut found = None;
     let mut future = false;
@@ -76,6 +78,7 @@ impl<'a> Snapshot<'a> {
                 dbnum,
                 sesno,
                 revision: version.to_owned(),
+                archive_sesno: None,
             },
             at,
             foreign: BTreeMap::new(),
@@ -114,6 +117,7 @@ impl<'a> Snapshot<'a> {
                 dbnum,
                 sesno,
                 revision: rev,
+                archive_sesno: Some(self.source.sesno),
             },
         );
         Ok(())

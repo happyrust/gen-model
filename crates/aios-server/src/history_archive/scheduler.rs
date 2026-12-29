@@ -253,7 +253,13 @@ impl Archive {
         {
             let k = old.generation.clone();
             let chain = self.with_store(move |db| db.chain(&k)).await?;
-            if can_append(old, &chain, &source, stop) {
+            let prior_key = old.generation.clone();
+            let history = self.with_store(move |db| db.proofs(&prior_key)).await?;
+            let prefix = chain.clone();
+            if can_append(old, &chain, &source, stop)
+                && blocking(move || archive_capture::prefix_matches(dbnum, &prefix, &history))
+                    .await?
+            {
                 let mut same = true;
                 if old.source_revision != source.revision {
                     let stored_key = old.generation.clone();
@@ -512,7 +518,12 @@ impl Store {
     pub(super) fn backup(&mut self, id: &str) -> Result<()> {
         super::store::check_capacity(&self.root)?;
         let backup = self.root.join("backups").join(unique());
-        std::fs::create_dir_all(&backup)?;
+        std::fs::create_dir_all(backup.parent().context("缺少备份上级目录")?)?;
+        self.copy_verified(&backup, Some(id))?;
+        Ok(())
+    }
+
+    pub(super) fn copy_tables(&mut self, backup: &std::path::Path) -> Result<()> {
         // Copy a stable committed view and mesh content; never copy a live catalog's WAL.
 
         let uri = literal(&format!(
@@ -520,27 +531,54 @@ impl Store {
             super::engine::native_path(&backup.join("history.ducklake"))?
         ));
         self.db.exec(&format!("ATTACH {uri} AS saved"))?;
-        let copied = self.db.transaction(|db| {
+        // A single CTAS over every historical payload can exceed the
+        // 768 MB database budget. Publish only the completion marker, not a
+        // partly copied catalog. The caller holds the exclusive store lock.
+        let copied = (|| -> Result<()> {
+            let db = &mut self.db;
+            let generations = db.rows("SELECT generation FROM hist.source_generations")?;
             for name in [
                 "archive_identity",
-                "attribute_changes",
-                "hierarchy_changes",
-                "model_instances",
                 "source_generations",
                 "archive_enabled",
                 "sessions",
-                "model_checkpoints",
                 "source_dependencies",
-                "mesh_assets",
                 "archive_batches",
-                "element_changes",
             ] {
                 db.exec(&format!(
                     "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name}"
+                ))
+                .with_context(|| format!("备份目录表 {name}"))?;
+            }
+            // Filter before materializing the JSON columns. Keep checkpoints,
+            // deltas, ordinals and tombstones exactly as committed.
+            for name in [
+                "attribute_changes",
+                "hierarchy_changes",
+                "model_instances",
+                "model_checkpoints",
+                "mesh_assets",
+                "element_changes",
+            ] {
+                db.exec(&format!(
+                    "CREATE TABLE saved.{name} AS SELECT * FROM hist.{name} LIMIT 0"
                 ))?;
+                for generation in &generations {
+                    let g = literal(generation);
+                    let sessions = db.rows(&format!(
+                        "SELECT sesno FROM hist.sessions WHERE generation={g} ORDER BY chain_pos"
+                    ))?.into_iter().map(|v| v.parse::<u32>()).collect::<Result<Vec<_>, _>>()?;
+                    for span in sessions.chunks(16) {
+                        let lo = span[0];
+                        let hi = span[span.len() - 1];
+                        db.exec(&format!(
+                            "INSERT INTO saved.{name} SELECT * FROM hist.{name} WHERE generation={g} AND sesno BETWEEN {lo} AND {hi}"
+                        )).with_context(|| format!("备份 {name} 保存 {lo} 到 {hi}"))?;
+                    }
+                }
             }
             Ok(())
-        });
+        })();
         self.db.exec("DETACH saved")?;
         copied?;
         let dest = backup.join("meshes");
@@ -551,10 +589,14 @@ impl Store {
         {
             ensure!(super::store::valid_mesh(&k), "非法资产标识");
             let name = format!("{k}.mesh");
-            std::fs::copy(self.root.join("meshes").join(&name), dest.join(name))?;
+            let target = dest.join(&name);
+            std::fs::copy(self.root.join("meshes").join(&name), &target)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(target)?
+                .sync_all()?;
         }
 
-        std::fs::write(backup.join("complete"), id)?;
         Ok(())
     }
 }

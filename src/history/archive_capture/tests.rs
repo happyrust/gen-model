@@ -1,7 +1,7 @@
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-fn fixture(at: u32) -> Value {
+pub(super) fn fixture(at: u32) -> Value {
     let previous = match at {
         724 => None,
         726 => Some(724),
@@ -32,7 +32,7 @@ fn fixture(at: u32) -> Value {
     }
     s
 }
-fn params(values: &str) -> BTreeMap<String, String> {
+pub(super) fn params(values: &str) -> BTreeMap<String, String> {
     values
         .split('&')
         .filter_map(|x| x.split_once('='))

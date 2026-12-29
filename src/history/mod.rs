@@ -14,6 +14,7 @@ pub mod history_level;
 pub mod history_manifest;
 pub mod history_tree;
 pub mod history_sessions;
+mod comparison_inputs;
 pub mod increment_view;
 /// 节点两版之间的差异摘要：索引差分 + 模型影响，按最小交付单元分组，不生成几何。
 pub mod name_diff;

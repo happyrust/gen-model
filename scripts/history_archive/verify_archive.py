@@ -66,13 +66,46 @@ def run(args):
                 if obj["dbnum"]!=args.dbnum or obj["refno"].replace("/","_")!=args.refno.replace("/","_") or obj["truncated"]:
                     raise ValueError("对照范围错误")
                 def normalize(x):
-                    return (x["sesno"],x["session_time"],x["impact"],x["units_changed"],x["changed_nodes"],x["metadata_nodes"],sorted((v["refno"],v["kind"],v["noun"],v.get("name") or "",sorted(v.get("attributes",[]))) for v in x["change_keys"]))
+                    return (x["sesno"],x["session_time"],x["impact"],x["units_changed"],x["changed_nodes"],x["metadata_nodes"],sorted((v["refno"],v["kind"],v["noun"],v.get("name") or "",sorted(v.get("attributes",[]))) for v in x.get("change_keys",[])))
                 expected=[normalize(x) for x in obj["versions"] if x["sesno"]<=g["last_sesno"]]
                 if [normalize(x) for x in vs]!=expected:raise ValueError("与原始版本列表不同")
             sample=[]
-            for at in sorted(set([vs[0]["sesno"],vs[-1]["sesno"]])):
-                tree=get("node/history-tree",dict(p,sesno=at,revision=g["revision"],limit=4096))
-                manifest=get("node/history-manifest",dict(p,sesno=at,revision=g["revision"],limit=1000))
+            def pages(route, at, limit):
+                collected=[]
+                offset=0
+                while True:
+                    r=get(route,dict(p,sesno=at,revision=g["revision"],limit=limit,offset=offset))
+                    if r["sesno"]!=at or r["revision"]!=g["revision"]:raise ValueError("时点或修订不匹配")
+                    collected.extend(r["nodes" if route.endswith("tree") else "units"])
+                    if r["next_offset"] is None:break
+                    if r["next_offset"]<=offset:raise ValueError("分页未向前")
+                    offset=r["next_offset"]
+                if len(collected)!=r["total"]:raise ValueError("成员数量不一致")
+                return r,collected
+            def batch(keys, at):
+                c=http.client.HTTPConnection("localhost",ports[0],timeout=180)
+                try:
+                    at_pin={k:p[k] for k in ("history_source","generation","archive_dbnum","archive_revision")}
+                    route="/api/v1/model/history/geometry/batch?"+urllib.parse.urlencode(at_pin)
+                    body=dict(unit_refnos=keys,dbnum=args.dbnum,sesno=at,manifest_revision=g["revision"])
+                    c.request("POST",route,json.dumps(body),{"Content-Type":"application/json"})
+                    resp=c.getresponse()
+                    data=resp.read()
+                    if resp.status!=200:raise RuntimeError(f"batch {resp.status}: {data[:220]}")
+                    return json.loads(data)["items"]
+                finally:c.close()
+            for at in ([v["sesno"] for v in vs] if args.all_frames else sorted(set([vs[0]["sesno"],vs[-1]["sesno"]]))):
+                tree,nodes=pages("node/history-tree",at,4096)
+                manifest,units=pages("node/history-manifest",at,1000)
+                keys=[v["unit_refno"] for v in units if not v.get("source_dbnum")][:2]
+                if keys:
+                    items=batch(keys,at)
+                    if len(items)!=len(keys):raise ValueError("批量几何数量不符")
+                    for key,item in zip(keys,items):
+                        single=get("model/history/geometry",dict(p,unit_refno=key,sesno=at,manifest_revision=g["revision"]))
+                        if item!=single or item["stats"]["failed"] or item["unit_refno"]!=key:raise ValueError("单个与批量几何不符")
+                        attr=get("element/attributes-at",dict(p,refno=key,sesno=at,manifest_revision=g["revision"]))
+                        if not attr["exists"] or not isinstance(attr["attributes"],list):raise ValueError("属性缺失")
                 if tree["sesno"]!=at or manifest["revision"]!=tree["revision"] or not manifest["complete"]:
                     raise ValueError("树和清单修订号不匹配")
                 sample.append(dict(sesno=at,previous=tree["previous"],nodes=tree["total"],units=manifest["total"]))
@@ -90,5 +123,6 @@ if __name__=="__main__":
     parser.add_argument("--dbnum",type=int,required=True)
     parser.add_argument("--refno",required=True)
     parser.add_argument("--generation")
+    parser.add_argument("--all-frames",action="store_true")
     parser.add_argument("--reference",type=Path)
     run(parser.parse_args())

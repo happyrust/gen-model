@@ -26,8 +26,23 @@ type Service = Arc<Archive>;
 type Params = BTreeMap<String, String>;
 type Reply = Result<Json<Value>, ApiError>;
 
+pub(super) fn resource_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        let message = cause.to_string().to_ascii_lowercase();
+        message.contains("out of memory")
+            || message.contains("could not allocate block")
+            || message.contains("memory limit")
+    })
+}
+
 pub(super) fn unavailable(e: anyhow::Error) -> ApiError {
     log::warn!("历史归档：{e:#}");
+    if resource_error(&e) {
+        return ApiError::service_unavailable(
+            "HISTORY_RESOURCE_EXHAUSTED",
+            "历史存储资源不足，已保留上一个完整画面，请稍后重试或联系管理员",
+        );
+    }
     ApiError::service_unavailable(
         "HISTORY_INCOMPLETE",
         "历史归档不可用或不完整，请检查归档任务及服务日志",
@@ -68,6 +83,8 @@ async fn guard(request: Request, next: Next) -> Result<Response, ApiError> {
 }
 async fn status(State(a): State<Service>) -> Reply {
     let mut info = a.status().await.map_err(unavailable)?;
+    info["schema_version"] = json!(a.schema_version);
+    info["legacy_unverified"] = json!(a.schema_version == 3);
     if !a.offline {
         info["on_demand"] = a.demand_status().await.map_err(unavailable)?;
     }
@@ -84,7 +101,7 @@ async fn catalog(State(a): State<Service>) -> Reply {
         g.source_revision.clear();
     }
     Ok(Json(
-        json!({"offline":a.offline,"on_demand":a.preview.is_some(),"project":a.identity.project,"mdb":a.identity.mdb,"namespace":a.identity.namespace,"generations":gs}),
+        json!({"schema_version":a.schema_version, "legacy_unverified":a.schema_version == 3,"offline":a.offline,"on_demand":a.preview.is_some(),"project":a.identity.project,"mdb":a.identity.mdb,"namespace":a.identity.namespace,"generations":gs}),
     ))
 }
 async fn start(State(a): State<Service>, Json(req): Json<Start>) -> Result<Response, ApiError> {
@@ -191,7 +208,7 @@ pub(super) fn stale() -> ApiError {
         "历史版本已变化，请重新打开",
     )
 }
-async fn route_query(a: Service, path: String, p: Params) -> Result<Response, ApiError> {
+pub(super) async fn route_query(a: Service, path: String, p: Params) -> Result<Response, ApiError> {
     a.identity.validate(
         p.get("project").map(String::as_str),
         p.get("mdb").map(String::as_str),
@@ -246,7 +263,10 @@ async fn route_query(a: Service, path: String, p: Params) -> Result<Response, Ap
     .map_err(|e| match e.code {
         "HISTORY_INCOMPLETE" => ApiError::service_unavailable("HISTORY_INCOMPLETE", e.message),
         "SOURCE_CHANGED" => stale(),
-        "INVALID_PAGE" | "INVALID_FIELD" => {
+        "TIME_BEFORE_OLDEST_SESSION" | "NO_RESOLVABLE_SESSION" => {
+            ApiError::coded(StatusCode::UNPROCESSABLE_ENTITY, e.code, e.message)
+        }
+        "INVALID_PAGE" | "INVALID_FIELD" | "INVALID_SELECTOR" => {
             ApiError::coded(StatusCode::BAD_REQUEST, e.code, e.message)
         }
         _ => handlers::unit_versions_error(e),
@@ -278,9 +298,17 @@ async fn archive_dispatch(
 ) -> Result<Response, ApiError> {
     let raw = req.uri().path();
     let path = raw.strip_prefix("/api/v1/").unwrap_or("");
+    if req.method() == Method::POST && path == "model/history/geometry/batch" {
+        return super::batch::dispatch(a, req, next).await;
+    }
     if req.method() == Method::GET && history_path(path) {
         let Query(p) = Query::<Params>::try_from_uri(req.uri())
             .map_err(|_| ApiError::bad_request("归档参数无效"))?;
+        if Query::<Vec<(String, String)>>::try_from_uri(req.uri())
+            .map_or(true, |q| q.0.len() != p.len())
+        {
+            return Err(ApiError::bad_request("历史参数重复或无效"));
+        }
         if a.preview.is_some() {
             return a.demand_query(path.to_owned(), p, req, next).await;
         }
@@ -489,11 +517,15 @@ fn standalone_router(a: Service) -> Router {
             );
         app = app.merge(reads.with_state(preview.state.clone()));
     }
-    app.route("/api/v1/meshes/batch", post(meshes))
-        .fallback(get(asset))
-        .layer(middleware::from_fn_with_state(a.clone(), archive_dispatch))
-        .layer(tower_http::compression::CompressionLayer::new())
-        .with_state(a)
+    app.route(
+        "/api/v1/model/history/geometry/batch",
+        post(|| async { StatusCode::NOT_FOUND }),
+    )
+    .route("/api/v1/meshes/batch", post(meshes))
+    .fallback(get(asset))
+    .layer(middleware::from_fn_with_state(a.clone(), archive_dispatch))
+    .layer(tower_http::compression::CompressionLayer::new())
+    .with_state(a)
 }
 pub async fn serve(root: PathBuf, port: u16) -> anyhow::Result<()> {
     let archive = Archive::open(&root, None)?;
@@ -529,6 +561,14 @@ async fn listen(archive: Service, port: u16) -> anyhow::Result<()> {
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+    #[test]
+    fn out_of_memory_is_not_missing_history() {
+        assert!(resource_error(
+            &anyhow::anyhow!("DuckLake: Out of Memory Error: Failed to read inlined data")
+                .context("load")
+        ));
+        assert!(!resource_error(&anyhow::anyhow!("缺少清单")));
+    }
     use crate::{ServiceIdentity, history_archive::store};
     use axum::{
         body::{Body, to_bytes},
@@ -585,6 +625,54 @@ mod integrity_tests {
         assert!(!bytes.windows(7).any(|w| w == b"damaged"));
         assert!(a.verify_meshes(["A".to_string()]).await.is_err());
         assert_eq!(fs::read(path)?, b"damaged");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pilot_batch {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    async fn batch_uses_pinned_prefix_without_live_source() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let id = crate::ServiceIdentity::new("TEST", "ALL", "n");
+        let mut db = Store::open(root, &super::super::store::runtime()?, Some(&id))?;
+        let units=["24384_1","24384_2"].map(|k|json!({"unit_refno":k,"geometry":{
+            "unit_refno":k,"dbnum":8000,"sesno":1,"geometryKey":format!("g:{k}"),"instances":[],"tubes":[],"stats":{"failed":0}}}));
+        let frame =
+            super::super::store::example(json!({"format":1,"dbnum":8000,"sesno":1,"previous":null,
+            "revision":"v","units":units,"meshes":[],"nodes":[],"attributes":{},"changes":[]}));
+        db.put("g", "s", &frame, None, &Default::default(), 50)?;
+        drop(db);
+        let app = standalone_router(Archive::open(root, None)?);
+        let post = |ids: Vec<&str>, rev: &str| {
+            let body = json!({"unit_refnos":ids,"dbnum":8000,"sesno":1,"manifest_revision":rev});
+            app.clone().oneshot(Request::post("/api/v1/model/history/geometry/batch?history_source=archive&generation=g&archive_dbnum=8000&archive_revision=g:1:1")
+                .header("content-type","application/json").body(Body::from(body.to_string())).unwrap())
+        };
+        let response = post(vec!["24384/2", "24384_1"], "g:1:1").await?;
+        assert_eq!(response.status(), 200);
+        let data: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(data["items"][0]["unit_refno"], "24384_2");
+        assert_eq!(data["items"][1]["unit_refno"], "24384_1");
+        assert_eq!(
+            post(vec!["24384/2", "24384_2"], "g:1:1").await?.status(),
+            400
+        );
+        assert_eq!(post(vec!["24384/2"], "other").await?.status(), 409);
+        assert_eq!(
+            post(vec!["24384/2", "24384/9"], "g:1:1").await?.status(),
+            404
+        );
+        assert_eq!(post(vec!["24384/2"; 17], "g:1:1").await?.status(), 400);
         Ok(())
     }
 }

@@ -1,9 +1,12 @@
 //! Optional local archive of E3D history, independent of the live model store.
+mod batch;
 mod demand;
 mod engine;
 mod identity;
 mod integrity;
+mod maintenance;
 pub(crate) use integrity::HistoricalMeshes;
+pub use maintenance::{backup_archive, restore_archive, verify_archive, verify_source};
 mod scheduler;
 mod stage;
 mod store;
@@ -18,6 +21,7 @@ struct Archive {
     root: PathBuf,
     identity: ServiceIdentity,
     offline: bool,
+    schema_version: u32,
     interval: usize,
     store: Mutex<Store>,
     host: Option<AppState>,
@@ -56,6 +60,7 @@ impl Archive {
         let work = scheduler::Work::new(store.subscriptions()?);
         Ok(Arc::new(Self {
             root: store.root.clone(),
+            schema_version: store.schema_version,
             identity: store.identity.clone(),
             offline: host.is_none() && preview.is_none(),
             demand: Default::default(),
@@ -167,7 +172,9 @@ pub async fn export(root: PathBuf, dbnum: u32, through: Option<u32>, rebuild: bo
         if through.is_some() && stop < chain.len() && src.sessions.starts_with(&chain) {
             anyhow::bail!("指定终点早于已归档版本，请使用原有归档查询历史");
         }
-        if scheduler::can_append(&g, &chain, &src, stop) {
+        if scheduler::can_append(&g, &chain, &src, stop)
+            && archive_capture::prefix_matches(dbnum, &chain, &db.proofs(&g.generation)?)?
+        {
             let prior = db.load(&g.generation, g.last_sesno)?;
             if g.source_revision == src.revision
                 || scheduler::equivalent_tail(

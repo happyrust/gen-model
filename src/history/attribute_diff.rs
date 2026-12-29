@@ -61,6 +61,8 @@ pub struct AttributeDiffReport {
     pub impact: Option<UnitVersionImpact>,
     /// `changes.len() + members / owner 各算一项`
     pub changed_count: usize,
+    /// False means this is a delta of the readable rows, not proof of equality.
+    pub complete: bool,
     pub changes: Vec<AttributeChange>,
     /// 成员表两端的真差（只在两端都在时才有意义）
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -287,6 +289,7 @@ fn compute(
         kind,
         impact,
         changed_count: count,
+        complete: side_a.iter().chain(side_b.iter()).all(|side| side.complete),
         changes,
         members,
         owner,
@@ -344,6 +347,7 @@ mod tests {
     #[test]
     fn report_serializes_lowercase_kind_and_null_impact_when_unchanged() {
         let report = AttributeDiffReport {
+            complete: true,
             dbnum: 8000,
             refno: "24384/23262".into(),
             noun: "FTUB".into(),

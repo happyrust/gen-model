@@ -50,7 +50,14 @@ fn key_for(
         "model/history/geometry" => &["unit_refno", "sesno", "time", "manifest_revision"],
         _ => bail!("未登记的按需查询"),
     };
-    for name in fields.iter().copied().chain(std::iter::once("dbnum")) {
+    for name in fields.iter().copied().chain([
+        "dbnum",
+        "archive_dbnum",
+        "archive_sesno",
+        "archive_base_sesno",
+        "archive_a",
+        "archive_b",
+    ]) {
         if let Some(value) = p.get(name) {
             let canonical = match name {
                 "refno" => aios_database::model::service::parse_refno(value)
@@ -132,7 +139,12 @@ fn key_for(
         _ => {}
     }
     Ok(store::hash(&serde_json::to_vec(&(
-        "v2", route, q, revision, types, generator,
+        "history-v4",
+        route,
+        q,
+        revision,
+        types,
+        generator,
     ))?))
 }
 

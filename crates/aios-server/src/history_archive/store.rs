@@ -29,7 +29,7 @@ pub(super) fn hash(b: &[u8]) -> String {
 }
 // Hash the same canonical JSON regardless of column insertion order. Serialize
 // through a buffered writer so individual UTF-8 escapes do not call SHA per byte.
-fn canonical_digest(v: &Value) -> Result<String> {
+pub(super) fn canonical_digest(v: &Value) -> Result<String> {
     use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
     struct Canonical<'a>(&'a Value);
     impl Serialize for Canonical<'_> {
@@ -85,8 +85,10 @@ pub(super) struct Store {
         std::collections::VecDeque<(String, std::sync::Arc<BTreeMap<u32, std::sync::Arc<Value>>>)>,
     pub hot: std::collections::VecDeque<(String, u32, std::sync::Arc<Value>)>,
     pub db: Engine,
+    pub budget: super::demand::WriteBudget,
     pub identity: crate::ServiceIdentity,
     pub read_only: bool,
+    pub schema_version: u32,
     pub registry: super::integrity::Registry,
     _writer: Option<File>,
 }
@@ -230,7 +232,28 @@ impl Store {
         bin: &Path,
         identity: Option<&crate::ServiceIdentity>,
     ) -> Result<Self> {
+        ensure!(!root.join(".incomplete").try_exists()?, "归档复制尚未完成");
+        if root.join("backup.json").try_exists()? {
+            ensure!(root.join("complete").is_file(), "备份缺少完成标记");
+            ensure!(identity.is_none(), "备份只读，请先恢复到新目录");
+        }
+        Self::open_inner(root, bin, identity)
+    }
+
+    pub(super) fn open_inner(
+        root: &Path,
+        bin: &Path,
+        identity: Option<&crate::ServiceIdentity>,
+    ) -> Result<Self> {
         let read_only = identity.is_none();
+        let catalog = root.join("history.ducklake");
+        let exists = catalog.try_exists()?;
+        if !read_only && exists {
+            ensure!(
+                fs::read(root.join("archive-v4")).ok().as_deref() == Some(&b"4"[..]),
+                "历史目录未标识为 v4；旧版只能只读打开，请另建目录"
+            );
+        }
         if !read_only {
             fs::create_dir_all(root.join("meshes"))?;
         }
@@ -247,8 +270,21 @@ impl Store {
         } else {
             None
         };
+        let create = !read_only && !catalog.try_exists()?;
+        if create {
+            ensure!(!exists, "目录在打开期间被替换");
+            check_capacity(&root)?;
+            let marker = root.join("archive-v4");
+            if !marker.try_exists()? {
+                let mut f = File::create_new(marker)?;
+                f.write_all(b"4")?;
+                f.sync_all()?;
+            } else {
+                ensure!(fs::read(marker)? == b"4", "v4 标识损坏");
+            }
+        }
         let mut db = Engine::open(bin, &root, read_only)?;
-        if let Some(id) = identity {
+        if let Some(id) = identity.filter(|_| create) {
             db.transaction(|db| {
                 db.exec(SCHEMA)?;
                 if db
@@ -256,7 +292,7 @@ impl Store {
                     .is_empty()
                 {
                     db.exec(&format!(
-                        "INSERT INTO hist.archive_identity VALUES (3,{},{},{})",
+                        "INSERT INTO hist.archive_identity VALUES (4,{},{},{})",
                         literal(&id.project),
                         literal(&id.mdb),
                         literal(&id.namespace)
@@ -269,7 +305,12 @@ impl Store {
             &mut db,
             "SELECT to_json(t) FROM hist.archive_identity t",
         )?)?;
-        ensure!(row["schema_version"] == 3, "历史归档格式不兼容");
+        let schema_version =
+            u32::try_from(row["schema_version"].as_u64().context("缺少归档格式")?)?;
+        ensure!(
+            schema_version == 4 || (read_only && schema_version == 3),
+            "历史归档格式不兼容，v3 仅可只读打开"
+        );
         let id = crate::ServiceIdentity::new(
             row["project"].as_str().context("项目缺失")?,
             row["mdb"].as_str().context("MDB 缺失")?,
@@ -277,16 +318,28 @@ impl Store {
         );
         ensure!(identity.is_none_or(|i| i == &id), "归档工程身份不匹配");
         let registry = super::integrity::Registry::load(&mut db, read_only)?;
-        Ok(Self {
+        let mut store = Self {
+            budget: Default::default(),
             registry,
             root,
             db,
             identity: id,
             read_only,
+            schema_version,
             _writer: lock,
             hot: Default::default(),
             timeline_cache: Default::default(),
-        })
+        };
+        // A restart must not reset the write bound while inline rows survive.
+        if !store.read_only
+            && !store
+                .db
+                .rows("SELECT 1 FROM hist.on_demand_history LIMIT 1")?
+                .is_empty()
+        {
+            store.budget.defer_existing();
+        }
+        Ok(store)
     }
 
     pub fn generations(&mut self) -> Result<Vec<Generation>> {
@@ -308,6 +361,39 @@ impl Store {
             .map(|n| Ok(n.parse()?))
             .collect()
     }
+    // Rebuild the chained commit record in chain order rather than trusting the
+    // tail alone. The stored frame digest binds every dependency to its payload.
+    pub(super) fn proofs(&mut self, generation: &str) -> Result<Vec<Value>> {
+        let id = literal(generation);
+        let mut proofs = Vec::new();
+        let mut prior = String::new();
+        let sql=format!("SELECT to_json(struct_pack(pos:=s.chain_pos,n:=s.sesno,digest:=s.digest,snapshot:=d.snapshot,seal:=d.prefix_digest,pins:=d.source_pins))
+            FROM hist.sessions s JOIN hist.source_dependencies d USING(generation,sesno)
+            WHERE s.generation={id} ORDER BY s.chain_pos");
+        for line in self.db.rows(&sql)? {
+            let r: Value = serde_json::from_str(&line)?;
+            let proof: Value =
+                serde_json::from_str(r["snapshot"].as_str().context("缺少来源快照")?)?;
+            let pins: Value = serde_json::from_str(r["pins"].as_str().context("缺少外库来源")?)?;
+            ensure!(
+                r["pos"] == proofs.len() && r["n"] == proof["at"],
+                "来源证明链断开"
+            );
+            prior = canonical_digest(&json!([
+                generation,
+                prior,
+                r["pos"],
+                r["n"],
+                r["digest"],
+                proof,
+                pins
+            ]))?;
+            ensure!(r["seal"] == prior, "保存 {} 来源前缀摘要不符", r["n"]);
+            proofs.push(proof);
+        }
+        Ok(proofs)
+    }
+
     pub fn revision(g: &str, n: usize, head: u32) -> String {
         format!("{g}:{n}:{head}")
     }
@@ -321,6 +407,7 @@ impl Store {
         checkpoint: usize,
     ) -> Result<()> {
         ensure!(!self.read_only, "只读归档");
+        aios_database::history::archive_capture::validate_proof(frame)?;
         let dbnum = session_number(frame, "dbnum")?;
         let sesno = session_number(frame, "sesno")?;
         ensure!(frame["format"] == 1, "未知采集格式");
@@ -415,6 +502,27 @@ impl Store {
         let source = literal(source_key);
         let frozen = literal(source_revision);
         let deps = literal(&frame["sources"].to_string());
+        let proof = literal(&frame["snapshot"].to_string());
+        let head = if let Some(g) = found {
+            single_string(
+                &mut self.db,
+                &format!(
+                    "SELECT prefix_digest FROM hist.source_dependencies WHERE generation={id} AND sesno={}",
+                    g.last_sesno
+                ),
+            )?
+        } else {
+            String::new()
+        };
+        let seal = canonical_digest(&json!([
+            generation,
+            head,
+            n,
+            sesno,
+            digest,
+            frame["snapshot"],
+            frame["sources"]
+        ]))?;
         let logical_bytes = staged.bytes();
         for (key, value) in meshes {
             self.registry.check(key, value)?;
@@ -425,7 +533,7 @@ impl Store {
             db.exec(&format!("INSERT INTO hist.source_generations VALUES ({dbnum},{id},{source},true,{first},{sesno},{},{revision},{frozen},{sites})",n+1))?;
             db.exec(&format!("INSERT INTO hist.sessions VALUES ({id},{n},{sesno},{previous},{time},{author},{comment},{},'{}',{frozen})",changes.len(),digest))?;
             staged.publish(db,&id,n,sesno,full)?;
-            db.exec(&format!("INSERT INTO hist.source_dependencies VALUES ({id},{sesno},{deps})"))?;
+            db.exec(&format!("INSERT INTO hist.source_dependencies VALUES ({id},{sesno},{deps},{proof},'{seal}')"))?;
             db.exec(&format!("INSERT INTO hist.archive_batches VALUES ({id},{sesno},{revision},current_timestamp,{logical_bytes})"))?;
             Ok(())
         })?;
@@ -447,11 +555,55 @@ impl Store {
         let sessions = self.chain(generation)?;
         ensure!(!sessions.is_empty(), "不存在的归档世代");
         let mut previous = Value::Null;
-        for s in &sessions {
-            let f = self.load(generation, *s)?;
+        let mut registered: BTreeMap<u32, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for r in self.db.rows(&format!(
+            "SELECT sesno::VARCHAR || ':' || mesh_id FROM hist.mesh_assets WHERE generation={g}"
+        ))? {
+            let (n, key) = r.split_once(':').context("网格登记损坏")?;
+            ensure!(
+                registered.entry(n.parse()?).or_default().insert(key.into()),
+                "重复网格登记 {key}"
+            );
+        }
+        let proofs = if self.schema_version == 4 {
+            let v = self.proofs(generation)?;
+            ensure!(v.len() == sessions.len(), "保存来源证明不完整");
+            Some(v)
+        } else {
+            None
+        };
+        for (i, s) in sessions.iter().enumerate() {
+            let f = self
+                .load(generation, *s)
+                .with_context(|| format!("回读保存 {s}"))?;
+            if let Some(rows) = &proofs {
+                aios_database::history::archive_capture::validate_proof(&f)?;
+                ensure!(rows[i] == f["snapshot"], "保存 {s} 的来源记录与帧不一致");
+            }
             ensure!(f["previous"] == previous, "历史保存前驱不连续");
+            let keys = f["meshes"]
+                .as_array()
+                .context("缺少网格清单")?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).context("错误的网格引用"))
+                .collect::<Result<std::collections::BTreeSet<_>>>()?;
+            ensure!(
+                keys == registered.remove(s).unwrap_or_default(),
+                "保存 {s} 的网格清单与登记不符"
+            );
+            let mut actual = std::collections::BTreeSet::new();
+            for unit in f["units"].as_array().context("缺少单元")? {
+                let geo = &unit["geometry"];
+                ensure!(
+                    geo["unit_refno"] == unit["unit_refno"] && geo["stats"]["failed"] == 0,
+                    "保存 {s} 单元几何损坏"
+                );
+                actual.extend(super::integrity::mesh_keys(geo)?);
+            }
+            ensure!(keys == actual, "保存 {s} 单元与网格清单不一致");
             previous = json!(s);
         }
+        ensure!(registered.is_empty(), "孤立网格登记");
         let corrupt=self.db.rows(&format!("SELECT s.sesno FROM hist.sessions s LEFT JOIN hist.element_changes e USING(generation,sesno) WHERE s.generation={g} GROUP BY s.sesno,s.change_count HAVING count(e.ordinal)<>s.change_count OR count(e.ordinal)<>count(DISTINCT e.ordinal)"))?;
         ensure!(corrupt.is_empty(), "历史变化明细不一致");
         for row in self.db.rows(&format!(
@@ -460,6 +612,12 @@ impl Store {
             let (key, digest) = row.split_once(':').context("缺少网格摘要")?;
             ensure!(
                 valid_mesh(key)
+                    && self
+                        .root
+                        .join("meshes")
+                        .join(format!("{key}.mesh"))
+                        .symlink_metadata()?
+                        .is_file()
                     && hash(&fs::read(
                         self.root.join("meshes").join(format!("{key}.mesh"))
                     )?) == digest,
@@ -468,6 +626,17 @@ impl Store {
         }
         Ok(sessions.len())
     }
+}
+#[cfg(test)]
+pub(super) fn example(mut f: Value) -> Value {
+    let n = f["sesno"].clone();
+    let identity = "a".repeat(64);
+    f["sources"] = json!({});
+    f["source_identity"] = json!(identity);
+    f["generator"] = json!("fixture");
+    f["comparison_schema"] = json!(2);
+    f["snapshot"] = json!({"primary":8000,"at":n,"dict_order":[],"inputs":{"8000":{"kind":"DESI","session":n,"identity":identity}},"generator":"fixture","unit_types":["EQUI"]});
+    f
 }
 #[cfg(test)]
 mod tests {
@@ -481,9 +650,12 @@ mod tests {
         let id = crate::ServiceIdentity::new("AMS", "ALL", "1516");
         let mut db = Store::open(&root, &bin, Some(&id))?;
         assert!(Store::open(&root, &bin, Some(&id)).is_err());
-        let a = json!({"format":1,"previous":null,"sesno":5,"dbnum":8000,"nodes":[{"refno":"24384_22399","name":"P'号","noun":"SITE"}],"units":[],"attributes":{},"changes":[],"meshes":[],"revision":"one"});
+        let a = example(
+            json!({"format":1,"previous":null,"sesno":5,"dbnum":8000,"nodes":[{"refno":"24384_22399","name":"P'号","noun":"SITE"}],"units":[],"attributes":{},"changes":[],"meshes":[],"revision":"one"}),
+        );
         let mut b = a.clone();
         b["sesno"] = json!(7);
+        b = example(b);
         b["previous"] = json!(5);
         b["comment"] = json!("上下班 ' 授权");
         b["changes"] =
@@ -586,7 +758,9 @@ pub(super) fn check_capacity(root: &Path) -> Result<()> {
     Ok(())
 }
 fn available_bytes(root: &Path) -> Result<u64> {
-    let real = root.canonicalize()?;
+    // Canonicalize first (follow junctions), then remove the Windows verbatim
+    // prefix. sysinfo reports ordinary drive/UNC mount points.
+    let real = PathBuf::from(super::engine::native_path(&root.canonicalize()?)?);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     disks
         .list()
@@ -601,6 +775,79 @@ fn available_bytes(root: &Path) -> Result<u64> {
 mod maintenance_tests {
     use super::*;
     #[test]
+    #[ignore = "full private AMS copy; set AIOS_HISTORY_ACCEPTANCE_ROOT to a directory inside TEMP"]
+    fn verify_private_ams_backup_end_to_end() -> Result<()> {
+        let path = PathBuf::from(
+            std::env::var_os("AIOS_HISTORY_ACCEPTANCE_ROOT")
+                .context("需提供独立的 AMS 验收目录")?,
+        )
+        .canonicalize()?;
+        let temp = std::env::temp_dir().canonicalize()?;
+        ensure!(
+            path.starts_with(&temp) && path != temp,
+            "仅可验证临时目录中的私有副本"
+        );
+        let rt = runtime()?;
+        let original = Store::open(&path, &rt, None)?;
+        let identity = original.identity.clone();
+        drop(original);
+        let mut source = Store::open(&path, &rt, Some(&identity))?;
+        let active = source
+            .generations()?
+            .into_iter()
+            .find(|g| g.dbnum == 8000 && g.current)
+            .context("找不到 AMS 8000 的当前世代")?;
+        ensure!(active.sessions == 1214, "需要完整的 1214 次保存");
+        let chain = source.chain(&active.generation)?;
+        ensure!(
+            chain.len() == active.sessions && chain.last() == Some(&active.last_sesno),
+            "源保存链不连续"
+        );
+        println!("verify original {}", chain.len());
+        assert_eq!(source.verify(&active.generation)?, chain.len());
+        // Use the actual maintenance implementation; any backup belongs
+        // exclusively to this test and is released on both success and error.
+        let scratch = tempfile::tempdir_in(&temp)?;
+        let meshes = scratch.path().join("meshes");
+        fs::create_dir(&meshes)?;
+        for item in fs::read_dir(path.join("meshes"))? {
+            let item = item?;
+            if item.file_type()?.is_file() {
+                fs::copy(item.path(), meshes.join(item.file_name()))?;
+            }
+        }
+        source.root = scratch.path().to_path_buf();
+        println!("backing up {}", active.generation);
+        source.backup(&active.generation)?;
+        drop(source);
+        let backup = fs::read_dir(scratch.path().join("backups"))?
+            .next()
+            .context("未创建备份")??
+            .path();
+        ensure!(
+            fs::read_to_string(backup.join("complete"))? == active.generation,
+            "备份尚未完成"
+        );
+        let mut restored = Store::open(&backup, &rt, None)?;
+        ensure!(
+            restored.identity == identity && restored.chain(&active.generation)? == chain,
+            "备份身份或保存链改变"
+        );
+        println!("verify restored {}", chain.len());
+        assert_eq!(restored.verify(&active.generation)?, chain.len());
+        Ok(())
+    }
+
+    #[test]
+    fn capacity_uses_resolved_volume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nested = dir.path().join("历史 archive");
+        fs::create_dir(&nested)?;
+        assert!(available_bytes(&nested.canonicalize()?)? > 0);
+        assert!(available_bytes(&nested.join("missing")).is_err());
+        Ok(())
+    }
+    #[test]
     #[ignore = "AIOS_DUCKDB_DIR"]
     fn restore_and_check_archive_backup() -> Result<()> {
         let rt = runtime()?;
@@ -608,7 +855,9 @@ mod maintenance_tests {
         let base = tmp.path().join("local archive");
         let id = crate::ServiceIdentity::new("AMS", "ALL", "1516");
         let mut db = Store::open(&base, &rt, Some(&id))?;
-        let unit = json!({"format":1,"dbnum":8000,"sesno":5,"previous":null,"revision":"r5","meshes":["test"],"nodes":[{"refno":"24384_22399","noun":"SITE","name":"站点"}],"changes":[{"refno":"24384_22399","kind":"added","noun":"SITE","delta":[{"name":"COMMENT","before":null,"after":"X"}]}],"units":[],"attributes":{"24384_22399":{"rows":"[]","complete":true}}});
+        let unit = example(
+            json!({"format":1,"dbnum":8000,"sesno":5,"previous":null,"revision":"r5","meshes":["test"],"nodes":[{"refno":"24384_22399","noun":"SITE","name":"站点"}],"changes":[{"refno":"24384_22399","kind":"added","noun":"SITE","delta":[{"name":"COMMENT","before":null,"after":"X"}]}],"units":[{"unit_refno":"24384_22399","geometry":{"unit_refno":"24384_22399","stats":{"failed":0},"instances":[{"mesh_id":"test"}],"tubes":[]}}],"attributes":{"24384_22399":{"rows":"[]","complete":true}}}),
+        );
         fs::write(tmp.path().join("test.mesh"), b"sample mesh")?;
         let m = stage_meshes(&base, tmp.path(), &unit)?;
         db.put("trial", "src", &unit, None, &m, 50)?;
@@ -647,13 +896,17 @@ mod point_tests {
         let id = crate::ServiceIdentity::new("AMS", "ALL", "1516");
         let mut db = Store::open(dir.path(), &rt, Some(&id))?;
         let mesh = BTreeMap::new();
-        let a = json!({"format":1,"dbnum":8000,"sesno":10,"previous":null,"nodes":[{"refno":"24384_1","noun":"EQUI"},{"refno":"24384_2","unit":"24384_1","noun":"BOX"},{"refno":"24384_3","noun":"BRAN"}],"units":[],"changes":[],"attributes":{"24384_2":{"rows":"[]","complete":true}},"revision":"a","meshes":[]});
+        let a = example(
+            json!({"format":1,"dbnum":8000,"sesno":10,"previous":null,"nodes":[{"refno":"24384_1","noun":"EQUI"},{"refno":"24384_2","unit":"24384_1","noun":"BOX"},{"refno":"24384_3","noun":"BRAN"}],"units":[],"changes":[],"attributes":{"24384_2":{"rows":"[]","complete":true}},"revision":"a","meshes":[]}),
+        );
         let mut b = a.clone();
         b["sesno"] = json!(13);
+        b = example(b);
         b["previous"] = json!(10);
         b["changes"] = json!([{"refno":"24384_2","kind":"modified"}]);
         let mut c = b.clone();
         c["sesno"] = json!(15);
+        c = example(c);
         c["previous"] = json!(13);
         c["nodes"].as_array_mut().unwrap().remove(1);
         c["attributes"] = json!({});
@@ -669,6 +922,92 @@ mod point_tests {
         assert_eq!(now["nodes"], json!([]));
         assert_eq!(now["attributes"], json!({}));
         assert_eq!(db.verify("g")?, 3);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pilot_tests {
+    use super::*;
+    use crate::history_archive::{backup_archive, restore_archive, verify_archive};
+
+    fn sample() -> Value {
+        example(
+            json!({"format":1,"dbnum":8000,"sesno":1,"previous":null,"nodes":[],"units":[],"attributes":{},"changes":[],"meshes":[],"revision":"r"}),
+        )
+    }
+
+    #[test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    fn full_backup_checks_non_current_and_cold_restore() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("原始");
+        let backup = tmp.path().join("backup");
+        let dest = tmp.path().join("restore");
+        let id = crate::ServiceIdentity::new("TEST", "ALL", "n");
+        let mut store = Store::open(&root, &runtime()?, Some(&id))?;
+        for name in ["old", "current"] {
+            store.put(name, "src", &sample(), None, &BTreeMap::new(), 50)?;
+        }
+        drop(store);
+        let report = verify_archive(&root)?;
+        assert_eq!(report["sessions"], 2);
+        assert_eq!(backup_archive(&root, &backup)?, report);
+        assert!(backup_archive(&root, &backup).is_err());
+        assert!(restore_archive(&backup, &root).is_err());
+        assert_eq!(restore_archive(&backup, &dest)?, report);
+        assert_eq!(verify_archive(&dest)?, report);
+        let mut restored = Store::open(&dest, &runtime()?, Some(&id))?;
+        assert!(
+            restored
+                .db
+                .rows("SELECT cache_key FROM hist.on_demand_history")?
+                .is_empty()
+        );
+        restored.db.exec(
+            "UPDATE hist.source_dependencies SET prefix_digest='broken' WHERE generation='old'",
+        )?;
+        drop(restored);
+        let bad = tmp.path().join("corrupt");
+        assert!(backup_archive(&dest, &bad).is_err());
+        assert!(!bad.join("complete").exists());
+        fs::remove_file(backup.join("complete"))?;
+        assert!(restore_archive(&backup, &bad).is_err());
+        assert_eq!(verify_archive(&root)?, report);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires AIOS_DUCKDB_DIR"]
+    fn legacy_is_read_only_and_missing_mesh_registration_is_fatal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("v3");
+        let id = crate::ServiceIdentity::new("TEST", "ALL", "n");
+        let mut db = Store::open(&root, &runtime()?, Some(&id))?;
+        let mut row = sample();
+        row["meshes"] = json!(["mesh1"]);
+        row["units"] = json!([{"unit_refno":"24384_9","geometry":{"unit_refno":"24384_9","stats":{"failed":0},"instances":[{"mesh_id":"mesh1"}],"tubes":[]}}]);
+        fs::write(root.join("meshes/mesh1.mesh"), b"mesh")?;
+        db.put(
+            "g",
+            "src",
+            &row,
+            None,
+            &BTreeMap::from([("mesh1".into(), hash(b"mesh"))]),
+            50,
+        )?;
+        db.verify("g")?;
+        db.db.exec("DELETE FROM hist.mesh_assets")?;
+        assert!(db.verify("g").is_err());
+        db.db
+            .exec("UPDATE hist.archive_identity SET schema_version=3")?;
+        drop(db);
+        fs::remove_file(root.join("archive-v4"))?;
+        let path = root.join("history.ducklake");
+        let before = hash(&fs::read(&path)?);
+        assert!(Store::open(&root, &runtime()?, Some(&id)).is_err());
+        assert_eq!(Store::open(&root, &runtime()?, None)?.schema_version, 3);
+        assert_eq!(before, hash(&fs::read(path)?));
         Ok(())
     }
 }

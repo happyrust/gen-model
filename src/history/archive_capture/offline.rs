@@ -174,7 +174,7 @@ pub fn query_shared(
         "model/history/geometry" => repo.geometry(params, &k),
         "element/attributes-at" => {
             let at = required(params, "sesno")?;
-            let frame = repo.at(at)?;
+            let frame = repo.at(at, &k, number(params, "archive_sesno")?)?;
             let fields = props(&frame, &k)?;
             let node = rows(&frame, "nodes")?.iter().find(|n| n["refno"] == k);
             if node.is_none() && fields.is_some() {
@@ -185,7 +185,7 @@ pub fn query_shared(
                 let fields = fields.ok_or_else(|| missing("历史属性未归档"))?;
                 reply["attributes"] = fields;
                 let meta = &frame["attributes"][&k];
-                reply["complete"] = meta.get("complete").cloned().unwrap_or(json!(true));
+                reply["complete"] = json!(meta["complete"] == true);
                 if let Some(i) = meta["diagnostics"].as_u64() {
                     reply["diagnostics"] = serde_json::from_str(
                         frame["diagnostics"][i as usize]
@@ -203,8 +203,11 @@ pub fn query_shared(
             if a >= b {
                 return Err(Error::new("INVALID_VERSION_PAIR", "A 必须早于 B"));
             }
-            let old = repo.at(a)?;
-            let new = repo.at(b)?;
+            let old = repo.at(a, &k, number(params, "archive_a")?)?;
+            let new = repo.at(b, &k, number(params, "archive_b")?)?;
+            if old["sesno"].as_u64() >= new["sesno"].as_u64() {
+                return Err(Error::new("INVALID_VERSION_PAIR", "归档主链顺序不一致"));
+            }
             let x = Frame::new(&old)?;
             let y = Frame::new(&new)?;
             if route == "element/attribute-diff" {
@@ -216,7 +219,16 @@ pub fn query_shared(
                 out["file_latest_sesno"] = json!(repo.head());
                 Ok(out)
             } else {
-                summary(&x, &y, &k, scope(params)?, db, a, b)
+                summary(
+                    &x,
+                    &y,
+                    &k,
+                    scope(params)?,
+                    db,
+                    a,
+                    b,
+                    parse_flag(params, "include_attributes")?,
+                )
             }
         }
         _ => Err(Error::new("INVALID_FIELD", "未登记的历史查询")),
@@ -249,30 +261,64 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
         }
         Ok(x)
     }
-    fn at(&mut self, at: u32) -> Result<Arc<Value>> {
+    fn primary(&mut self, at: u32) -> Result<Arc<Value>> {
+        let i = self
+            .sessions
+            .binary_search(&at)
+            .map_err(|_| Error::new("SESSION_NOT_FOUND", at))?;
+        self.get(i)
+    }
+
+    /// Source sessions are not primary keys. Multiple saves of the archive
+    /// can pin the same foreign save with different scope membership.
+    fn at(&mut self, at: u32, k: &str, anchor: Option<u32>) -> Result<Arc<Value>> {
         if self.db == self.dbnum {
-            let i = self
-                .sessions
-                .binary_search(&at)
-                .map_err(|_| Error::new("SESSION_NOT_FOUND", at))?;
-            return self.get(i);
+            if anchor.is_some_and(|v| v != at) {
+                return Err(stale());
+            }
+            return self.primary(at);
         }
         let peer = self.db.to_string();
-        for i in (0..self.sessions.len()).rev() {
+        let db = self.db;
+        let present = |row: &Value| -> Result<bool> {
+            let node = rows(row, "nodes")?.iter().find(|v| v["refno"] == k);
+            if node.is_some_and(|v| v["source_dbnum"] != db) {
+                return Err(missing("归档成员来源与外库不一致"));
+            }
+            Ok(node.is_some())
+        };
+        if let Some(n) = anchor {
+            let row = self.primary(n)?;
+            let pin = &row["sources"][&peer];
+            if pin["sesno"] != at || pin["dbnum"] != db {
+                return Err(stale());
+            }
+            present(&row)?;
+            return Ok(row);
+        }
+        let mut matched = None;
+        for i in 0..self.sessions.len() {
             let row = self.get(i)?;
-            if row["sources"][&peer]["sesno"] == at {
-                return Ok(row);
+            let pin = &row["sources"][&peer];
+            if pin["sesno"] == at && pin["dbnum"] == db && present(&row)? {
+                if matched.is_some() {
+                    return Err(missing("同一外库保存命中多个主库帧，请指定归档锚点"));
+                }
+                matched = Some(row);
             }
         }
-        Err(missing("归档内无对应的跨库时点"))
+        matched.ok_or_else(|| missing("归档内无对应的跨库成员时点"))
     }
     fn geometry(&mut self, p: &Params, k: &str) -> Result<Value> {
         let at = required(p, "sesno")?;
-        let row = self.at(at)?;
+        let row = self.at(at, k, number(p, "archive_sesno")?)?;
         let u = rows(&row, "units")?
             .iter()
             .find(|u| u["unit_refno"] == k)
             .ok_or_else(|| not_found(k))?;
+        if self.db != self.dbnum && u["source_dbnum"] != self.db {
+            return Err(missing("历史单元来源与外库不一致"));
+        }
         let mut v = u["geometry"].clone();
         if row["unit_time_from_frame"] == true && self.db == self.dbnum {
             if !v.is_object() || v.get("sesno").is_some() {
@@ -316,7 +362,16 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
                 for i in 0..self.sessions.len() {
                     let r = self.get(i)?;
                     if rows(&r, "nodes")?.iter().any(|n| n["refno"] == k) {
-                        first = Some(self.sessions[i]);
+                        first = if self.db == self.dbnum {
+                            Some(self.sessions[i])
+                        } else {
+                            Some(
+                                r["sources"][self.db.to_string()]["sesno"]
+                                    .as_u64()
+                                    .and_then(|n| u32::try_from(n).ok())
+                                    .ok_or_else(|| missing("缺少外库保存号"))?,
+                            )
+                        };
                         break;
                     }
                 }
@@ -325,14 +380,15 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
             _ => return Err(invalid("sesno")),
         };
         let subtree = route == "node/history-level" || scope(p)?;
-        let current = self.at(at)?;
+        let current = self.at(at, k, number(p, "archive_sesno")?)?;
         let frame = Frame::from_scope(&current, k, subtree)?;
         if route == "node/history-manifest" {
             let base = number(p, "base_sesno")?;
             if (base.is_some() || index(p, "offset", 0)? > 0) && !p.contains_key("revision") {
                 return Err(bad_page());
             }
-            let prior = base.map(|s| self.at(s)).transpose()?;
+            let primary_base = number(p, "archive_base_sesno")?;
+            let prior = base.map(|s| self.at(s, k, primary_base)).transpose()?;
             let base_frame = prior
                 .as_deref()
                 .map(|data| Frame::from_scope(data, k, subtree))
@@ -365,10 +421,13 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
     }
 }
 
-fn pins(data: &Value, revision: &str) -> Value {
+fn pins(data: &Value, revision: &str, anchor: &Value) -> Value {
     let mut table = data.as_object().cloned().unwrap_or_default();
     for p in table.values_mut() {
         p["revision"] = json!(revision);
+        if anchor.is_u64() {
+            p["archive_sesno"] = anchor.clone();
+        }
     }
     Value::Object(table)
 }
@@ -568,7 +627,7 @@ fn manifest(
     }
     Ok(
         json!({"dbnum":db,"refno":k,"sesno":at,"scope":if subtree {"subtree"} else {"self"},"base_sesno":base,"revision":revision,"exists":f.nodes.contains_key(k),"complete":true,
-        "sources":pins(&f.data["sources"],revision),"units":items,"total":ids.len(),"next_offset":next,
+        "sources":pins(&f.data["sources"], revision, &f.data["sesno"]),"units":items,"total":ids.len(),"next_offset":next,
         "session_time":f.data["session_time"],"user":f.data["user"],"comment":f.data["comment"],
         "confirm_threshold":confirm_threshold_units(),"reuse_stats":{"reasons":{"reused":reused},"elapsed_ms":0,"candidates":{}}}),
     )
@@ -625,7 +684,17 @@ fn tree(
     } else {
         list
     };
-    let mut out = json!({"dbnum":db,"refno":k,"sesno":at,"revision":revision,"previous":f.data["previous"],"sources":pins(&f.data["sources"],revision)});
+    let mut out = json!({"dbnum":db,"refno":k,"sesno":at,"revision":revision,"previous":f.data["previous"],"sources":pins(&f.data["sources"], revision, &f.data["sesno"])});
+    if f.data["dbnum"] != db {
+        // The tree cursor is in the requested DB clock. Keep the containing
+        // frame separately; a repeated source pin is not an earlier save.
+        out["archive_previous"] = f.data["previous"].clone();
+        let previous = &f.data["previous_sources"][db.to_string()]["sesno"];
+        out["previous"] = previous
+            .as_u64()
+            .filter(|n| *n < u64::from(at))
+            .map_or(Value::Null, |n| json!(n));
+    }
     if level {
         if !p.contains_key("revision") && (parent.is_some() || index(p, "offset", 0)? > 0) {
             return Err(bad_page());
@@ -671,7 +740,7 @@ fn tree(
         } else {
             (0, total, None)
         };
-    out["previous_sources"] = pins(&f.data["previous_sources"], revision);
+    out["previous_sources"] = pins(&f.data["previous_sources"], revision, &f.data["previous"]);
     out["parent_refno"] = json!(parent);
     out["total"] = json!(scoped.len());
     out["total_changes"] = json!(changes.len());
@@ -710,7 +779,8 @@ fn attribute_delta(c: &Value) -> Result<Value> {
         Some("deleted") => "deleted",
         _ => "modified",
     };
-    let mut result = json!({"kind":kind,"changes":fields,"impact":c["impact"]});
+    let mut result =
+        json!({"kind":kind,"changes":fields,"impact":c["impact"],"complete":c["complete"] == true});
     if c["before_owner"] != c["after_owner"]
         && !c["before_owner"].is_null()
         && !c["after_owner"].is_null()
@@ -738,17 +808,19 @@ fn key_id(v: &Value) -> Result<Option<RefNo>> {
 
 impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
     fn timeline(&mut self, route: &str, p: &Params, k: &str) -> Result<Value> {
-        let subtree = scope(p)?;
-        let include = parse_flag(p, "include_attributes")?;
-        let start = match number(p, "since_sesno")? {
-            None => 0,
-            Some(n) => {
-                self.sessions
-                    .binary_search(&n)
-                    .map_err(|_| Error::new("SESSION_NOT_FOUND", n))?
-                    + 1
+        let subtree = if route == "node/versions/resolve" {
+            match p.get("scope").map(|s| s.trim()).unwrap_or("") {
+                "" | "self" => false,
+                "subtree" => true,
+                _ => return Err(Error::new("INVALID_SELECTOR", "invalid scope")),
             }
+        } else {
+            scope(p)?
         };
+        let include = parse_flag(p, "include_attributes")?;
+        let since = number(p, "since_sesno")?;
+        let mut reached = since.is_none();
+        let mut source_head = 0;
         let limit = index(p, "limit", 500)?.clamp(1, 5000);
         let mut versions = Vec::new();
         let mut noun = None;
@@ -794,20 +866,34 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
                     ancestors = tags(raw, "after_path").into_iter().skip(1).collect();
                 }
             }
-            if i < start || versions.len() > limit && route != "node/versions/resolve" {
-                continue;
-            }
-            if self.db != self.dbnum && row["sources"][self.db.to_string()]["sesno"].is_null() {
-                continue;
-            }
             let at = if self.db == self.dbnum {
                 self.sessions[i]
             } else {
-                row["sources"][self.db.to_string()]["sesno"]
+                let pin = &row["sources"][self.db.to_string()];
+                if pin.is_null() {
+                    continue;
+                }
+                if pin["dbnum"] != self.db {
+                    return Err(missing("外库保存来源不符"));
+                }
+                pin["sesno"]
                     .as_u64()
-                    .ok_or_else(|| missing("缺少外库会话"))? as u32
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| missing("缺少外库会话"))?
             };
-            if self.db != self.dbnum && versions.last().is_some_and(|v: &Value| v["sesno"] == at) {
+            if at < source_head {
+                return Err(missing("外库钉点倒退，无法用保存号安全续页"));
+            }
+            source_head = at;
+            if Some(at) == since {
+                reached = true;
+                continue;
+            }
+            if !reached
+                || (versions.len() > limit && route != "node/versions/resolve")
+                || versions.last().is_some_and(|v: &Value| v["sesno"] == at)
+            {
                 continue;
             }
             let mut master = WindowChanges::new();
@@ -915,7 +1001,13 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
                     }
                 }
             }
+            if self.db != self.dbnum {
+                v["archive_sesno"] = json!(self.sessions[i]);
+            }
             versions.push(v);
+        }
+        if !reached {
+            return Err(Error::new("SESSION_NOT_FOUND", since.unwrap_or_default()));
         }
         let noun = noun.ok_or_else(|| not_found(k))?;
         if route == "node/versions/resolve" {
@@ -927,18 +1019,26 @@ impl<F: FnMut(u32) -> anyhow::Result<Arc<Value>>> Archive<'_, F> {
                 })
                 .collect::<Vec<_>>();
             let instant = p.get("at").ok_or_else(|| invalid("at"))?;
-            let (sesno, time) = resolve_at_rows(&times, instant).map_err(|e| {
+            let (sesno, time) = resolve_at_rows(&times, instant.trim()).map_err(|e| {
                 Error::new(
                     crate::history::realtime::resolve_error_code(e),
                     "无法定位历史时间",
                 )
             })?;
-            return Ok(json!({"sesno":sesno,"session_time":time}));
+            let mut resolved = json!({"sesno":sesno,"session_time":time});
+            if self.db != self.dbnum {
+                let selected = versions
+                    .iter()
+                    .find(|v| v["sesno"] == sesno)
+                    .ok_or_else(|| missing("缺少解析时点的主链锚点"))?;
+                resolved["archive_sesno"] = selected["archive_sesno"].clone();
+            }
+            return Ok(resolved);
         }
         let more = versions.len() > limit;
         versions.truncate(limit);
         let mut out = json!({"dbnum":self.db,"refno":k.replace('_',"/"),"noun":noun,"unit_root":root.as_deref().map(|r|r.replace('_',"/")),"unit_noun":unit_noun,
-            "file_latest_sesno":self.head(),"truncated":more,"elapsed_ms":0,"cached":true,"stats":{"sessions":self.sessions.len(),"candidates":candidate_count}});
+            "file_latest_sesno":source_head,"truncated":more,"elapsed_ms":0,"cached":true,"stats":{"sessions":self.sessions.len(),"candidates":candidate_count}});
         match route {
             "model/versions" => {
                 if root.as_deref() != Some(k) {
@@ -993,6 +1093,32 @@ fn fields(v: &Value) -> Result<Vec<crate::e3d_direct::element_attributes::Attrib
         })
         .collect()
 }
+fn net_impact(
+    a: &Frame<'_>,
+    b: &Frame<'_>,
+    k: &str,
+    structural: bool,
+    visible: bool,
+) -> Result<Option<UnitVersionImpact>> {
+    use crate::history::comparison_inputs::Inputs;
+    let inputs = |frame: &Frame<'_>| -> Result<Inputs> {
+        serde_json::from_value(frame.data["attributes"][k]["model_inputs"].clone()).map_err(missing)
+    };
+    if a.data["comparison_schema"] == 2 && b.data["comparison_schema"] == 2 {
+        return Ok(inputs(a)?.compare(&inputs(b)?, structural, visible));
+    }
+    // Pre-v2 archives have no endpoint evidence. Only an adjacent event
+    // describes this exact window. Never infer geometry from a display name.
+    if b.data["previous"] == a.data["sesno"]
+        && let Some(c) = rows(b.data, "changes")?.iter().find(|c| c["refno"] == k)
+    {
+        return serde_json::from_value(c["impact"].clone())
+            .map(Some)
+            .map_err(missing);
+    }
+    Ok((structural || visible).then_some(UnitVersionImpact::Mesh))
+}
+
 fn delta(a: &Frame<'_>, b: &Frame<'_>, k: &str) -> Result<Value> {
     use crate::history::attribute_history::{diff_attribute_tables, diff_members};
     let before = a.nodes.get(k).copied();
@@ -1033,36 +1159,14 @@ fn delta(a: &Frame<'_>, b: &Frame<'_>, k: &str) -> Result<Value> {
                 out["owner"] = json!([slash(&x["parent"]), slash(&y["parent"])]);
                 count += 1;
             }
-            let adjacent = b.data["previous"] == a.data["sesno"];
-            let event = if adjacent {
-                rows(b.data, "changes")?.iter().find(|c| c["refno"] == k)
+            let structure = x["parent"] != y["parent"]
+                || x["members"] != y["members"]
+                || x["noun"] != y["noun"];
+            let impact = net_impact(a, b, k, structure, count > 0)?;
+            if let Some(impact) = impact {
+                ("modified", json!(impact))
             } else {
-                None
-            };
-            if count == 0 && event.is_none() {
                 ("unchanged", Value::Null)
-            } else {
-                let impact = event.map(|c| c["impact"].clone()).unwrap_or_else(|| {
-                    if x["parent"] != y["parent"] || x["members"] != y["members"] {
-                        return json!("mesh");
-                    }
-                    let mut pose = false;
-                    for attr in &attrs {
-                        use crate::model_domain::model_impact::{
-                            AttributeEffect, classify_attribute_effect,
-                        };
-                        if attr.stamp {
-                            continue;
-                        }
-                        match classify_attribute_effect(&attr.name) {
-                            AttributeEffect::DataOnly => {}
-                            AttributeEffect::TransformOnly => pose = true,
-                            _ => return json!("mesh"),
-                        }
-                    }
-                    json!(if pose { "placement" } else { "noop" })
-                });
-                ("modified", impact)
             }
         }
         _ => return Err(not_found(k)),
@@ -1070,6 +1174,10 @@ fn delta(a: &Frame<'_>, b: &Frame<'_>, k: &str) -> Result<Value> {
     out["kind"] = json!(kind);
     out["impact"] = impact;
     out["changed_count"] = json!(count);
+    out["complete"] = json!(
+        (before.is_none() || a.data["attributes"][k]["complete"] == true)
+            && (after.is_none() || b.data["attributes"][k]["complete"] == true)
+    );
     Ok(out)
 }
 
@@ -1081,110 +1189,154 @@ fn summary(
     db: u32,
     start: u32,
     end: u32,
+    include_attributes: bool,
 ) -> Result<Value> {
-    use crate::history::node_diff_summary::{DiffGroup, DiffRow, DiffStatus, StatusCounts};
+    use crate::history::node_diff_summary::{
+        DiffSummaryStats,
+        compare::{Endpoint, Evidence, Record, compare},
+    };
     let current = b
         .nodes
         .get(k)
         .or_else(|| a.nodes.get(k))
         .ok_or_else(|| not_found(k))?;
-    let keys = |frame: &Frame<'_>| -> Result<BTreeSet<String>> {
-        if subtree {
-            Ok(frame
-                .walk(k, false)?
-                .into_iter()
-                .map(String::from)
-                .collect())
-        } else {
-            Ok(frame
-                .nodes
-                .contains_key(k)
-                .then(|| k.to_owned())
-                .into_iter()
-                .collect())
-        }
-    };
-    let left = keys(a)?;
-    let right = keys(b)?;
-    let mut groups = BTreeMap::new();
-    let mut totals = StatusCounts::default();
-    for item in left.union(&right) {
-        let x = a.nodes.get(item.as_str()).copied();
-        let y = b.nodes.get(item.as_str()).copied();
-        let (status, impact) = if !left.contains(item) {
-            (DiffStatus::Added, UnitVersionImpact::Delivery)
-        } else if !right.contains(item) {
-            (DiffStatus::Deleted, UnitVersionImpact::Tombstone)
-        } else {
-            if x == y && a.data["attributes"][item] == b.data["attributes"][item] {
-                continue;
-            }
-            let d = delta(a, b, item)?;
-            if d["kind"] == "unchanged" {
-                continue;
-            }
-            let impact: UnitVersionImpact =
-                serde_json::from_value(d["impact"].clone()).map_err(missing)?;
-            (
-                if impact == UnitVersionImpact::Noop {
-                    DiffStatus::Noop
-                } else {
-                    DiffStatus::Modified
-                },
-                impact,
-            )
+    let endpoint = |frame: &Frame<'_>| -> Result<Endpoint> {
+        let mut side = Endpoint::default();
+        let Some(root) = frame.nodes.get(k) else {
+            return Ok(side);
         };
-        let present =
-            if right.contains(item) { y } else { x }.ok_or_else(|| missing("差异节点缺失"))?;
-        let root = present["unit"].as_str();
-        let owner = root.and_then(|v| b.nodes.get(v).or_else(|| a.nodes.get(v)));
-        let group = groups
-            .entry(root.map(String::from))
-            .or_insert_with(|| DiffGroup {
-                unit_root: root.map(|r| r.replace('_', "/")),
-                unit_noun: owner.and_then(|x| x["noun"].as_str().map(String::from)),
-                unit_name: owner.and_then(|x| x["name"].as_str().map(String::from)),
-                counts: Default::default(),
-                geometry_changed: false,
-                rows: vec![],
-                rows_truncated: 0,
-            });
-        for count in [&mut totals, &mut group.counts] {
-            match status {
-                DiffStatus::Added => count.added += 1,
-                DiffStatus::Deleted => count.deleted += 1,
-                DiffStatus::Noop => count.noop += 1,
-                DiffStatus::Modified => count.modified += 1,
+        if subtree {
+            let mut parent = root["parent"].as_str();
+            while let Some(key) = parent {
+                if !side.ancestors.insert(id(key)?) || side.ancestors.len() > 256 {
+                    return Err(missing("历史上级关系成环或过深"));
+                }
+                parent = frame.nodes.get(key).and_then(|v| v["parent"].as_str());
             }
         }
-        group.geometry_changed = group.counts.geometry_changed();
-        if group.rows.len() >= 500 {
-            group.rows_truncated += 1
+        for key in frame.manifest_units_in_scope(k, subtree)? {
+            let node = frame
+                .nodes
+                .get(key)
+                .ok_or_else(|| missing("缺少归档单元节点"))?;
+            side.units.insert(
+                id(key)?,
+                (
+                    string(node, "noun")?.into(),
+                    node["name"].as_str().map(String::from),
+                ),
+            );
+        }
+        let keys = if subtree {
+            frame.walk(k, false)?
         } else {
-            group.rows.push(DiffRow {
-                refno: item.replace('_', "/"),
-                noun: present["noun"].as_str().map(String::from),
-                impact,
-                status,
-                is_node: item == k,
-            })
+            vec![k]
+        };
+        for key in keys {
+            let node = frame.nodes[key];
+            let parent = key_id(&node["parent"])?;
+            let unit = key_id(&node["unit"])?
+                .filter(|u| side.units.contains_key(u))
+                .or_else(|| {
+                    parent
+                        .and_then(|p| side.records.get(&p))
+                        .and_then(|v| v.unit)
+                });
+            let members = tags(node, "members")
+                .iter()
+                .map(|r| id(r))
+                .collect::<Result<_>>()?;
+            side.records.insert(
+                id(key)?,
+                Record {
+                    noun: string(node, "noun")?.into(),
+                    name: node["name"].as_str().map(String::from),
+                    parent,
+                    members,
+                    unit,
+                },
+            );
+        }
+        Ok(side)
+    };
+    let x = endpoint(a)?;
+    let y = endpoint(b)?;
+    let mut moved_above = x.ancestors != y.ancestors;
+    for ancestor in x.ancestors.intersection(&y.ancestors) {
+        let item = key(*ancestor);
+        if let (Some(l), Some(r)) = (a.nodes.get(item.as_str()), b.nodes.get(item.as_str())) {
+            if l["parent"] != r["parent"]
+                || l["noun"] != r["noun"]
+                || (a.data["attributes"][&item] != b.data["attributes"][&item]
+                    && delta(a, b, &item)?["impact"] == "placement")
+            {
+                moved_above = true;
+            }
         }
     }
-    let total = if subtree {
-        b.manifest_units(k)?.len()
-    } else {
-        usize::from(!current["unit"].is_null())
-    };
-    let changed = groups
-        .values()
-        .filter(|v| v.geometry_changed && v.unit_root.is_some())
-        .count();
+    let mut stats = DiffSummaryStats::default();
+    stats.subtree_elements = x.records.len() + y.records.len();
+    let legacy = a.data["comparison_schema"] != 2 || b.data["comparison_schema"] != 2;
+    let result = compare(
+        id(k)?,
+        &x,
+        &y,
+        moved_above,
+        &mut stats,
+        |r, old, new, structural| {
+            let item = key(r);
+            let before = &a.data["attributes"][&item];
+            let after = &b.data["attributes"][&item];
+            if before.is_null() || after.is_null() {
+                return Err(missing(format!("缺少 {item} 的历史属性")));
+            }
+            let changed = structural || before != after || old.name != new.name;
+            if !changed && !legacy {
+                return Ok(Evidence {
+                    impact: None,
+                    partial: false,
+                    unknown: false,
+                });
+            }
+            let d = delta(a, b, &item)?;
+            if !include_attributes
+                && !legacy
+                && !structural
+                && old.name == new.name
+                && before["model_inputs"] == after["model_inputs"]
+                && d["impact"] == "noop"
+            {
+                return Ok(Evidence {
+                    impact: None,
+                    partial: false,
+                    unknown: false,
+                });
+            }
+            let impact: Option<UnitVersionImpact> =
+                serde_json::from_value(d["impact"].clone()).map_err(missing)?;
+            Ok(Evidence {
+                impact,
+                partial: d["complete"] != true,
+                unknown: legacy && changed,
+            })
+        },
+    )?;
+    let mut warnings = Vec::new();
+    if legacy {
+        warnings.push("旧归档缺少模型输入证据，摘要仅供参考；请重建新世代核对。".to_string());
+    }
+    if stats.partial_attributes > 0 {
+        warnings.push(format!(
+            "{} 条记录的属性不完整，仅比较可读项",
+            stats.partial_attributes
+        ));
+    }
     let threshold = confirm_threshold_units();
-    let (confirm, estimated) = confirm_gate(changed, threshold);
+    let (confirm, estimated) = confirm_gate(result.units.changed, threshold);
     Ok(
         json!({"dbnum":db,"refno":k.replace('_',"/"),"noun":current["noun"],"scope":if subtree{"subtree"}else{"self"},
-        "a":start,"b":end,"units":{"total":total,"changed":changed,"unchanged":total.saturating_sub(changed),"complete":true},
-        "elements":totals,"groups":groups.into_values().collect::<Vec<_>>(),"needs_confirm":confirm,"estimated_projections":estimated,
-        "confirm_threshold_units":threshold,"stats":{},"elapsed_ms":0}),
+        "a":start,"b":end,"units":result.units,"elements":result.elements,"groups":result.groups,
+        "needs_confirm":confirm,"estimated_projections":estimated,"confirm_threshold_units":threshold,
+        "stats":stats,"elapsed_ms":0,"warnings":warnings}),
     )
 }
