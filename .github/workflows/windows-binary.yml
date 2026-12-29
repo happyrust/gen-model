@@ -1,4 +1,4 @@
-name: HH monitor release
+name: HD monitor release
 
 on:
   push:
@@ -27,7 +27,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: hh-monitor-${{ inputs.version || github.ref_name }}
+  group: hd-monitor-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
 
 defaults:
@@ -121,7 +121,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python -B gen-model/scripts/stack/ci/prepare_monitor.py --work "$env:MONITOR_WORK" --download
 
-      - name: Fetch vendors, web and HH sources
+      - name: Fetch vendors, web and HD sources
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
@@ -134,7 +134,7 @@ jobs:
           Remove-Item Env:GH_PAT
           python -B gen-model/scripts/stack/ci/build_monitor.py sources --work "$env:MONITOR_WORK"
 
-      - name: Build, test and pack Windows HH
+      - name: Build, test and pack Windows HD
         run: python -B gen-model/scripts/stack/ci/build_monitor.py build --work "$env:MONITOR_WORK"
 
       - name: Start the actual ZIP with PortableBlank and verify all services
@@ -144,7 +144,7 @@ jobs:
           $env:LOCALAPPDATA = "$env:USERPROFILE\AppData\Local"
           $env:HOMEDRIVE = $env:USERPROFILE.Substring(0,2)
           $env:HOMEPATH = $env:USERPROFILE.Substring(2)
-          $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HH-win64.zip"
+          $package = "$env:MONITOR_WORK\dist\Plant-Monitor-$env:MONITOR_VERSION-HD-win64.zip"
           & ./gen-model/scripts/stack/ci/Test-MonitorZip.ps1 -Package $package -RsCommit $env:RS_SERVER_COMMIT -Work "$env:MONITOR_WORK\smoke"
 
       - name: Seal tested Windows files
@@ -157,7 +157,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: env.PLATFORMS == 'both'
         with:
-          name: hh-transfer-${{ github.run_attempt }}
+          name: hd-transfer-${{ github.run_attempt }}
           path: ${{ env.MONITOR_WORK }}/portable.age
           retention-days: 1
           if-no-files-found: error
@@ -165,7 +165,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: env.DELIVERY != 'verify'
         with:
-          name: hh-windows-${{ github.run_attempt }}
+          name: hd-windows-${{ github.run_attempt }}
           path: ${{ env.MONITOR_WORK }}/sealed/
           if-no-files-found: error
           retention-days: 1
@@ -198,7 +198,7 @@ jobs:
           echo "$GOBIN" >> "$GITHUB_PATH"
       - uses: actions/upload-artifact@v4
         with:
-          name: hh-recipient-${{ github.run_attempt }}
+          name: hd-recipient-${{ github.run_attempt }}
           path: ${{ env.MONITOR_WORK }}/key.txt
           if-no-files-found: error
           retention-days: 1
@@ -218,7 +218,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B gen-model/scripts/stack/ci/build_linux_monitor.py runtime --work "$MONITOR_WORK"
-      - name: Fetch pinned HH sources
+      - name: Fetch pinned HD sources
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
@@ -230,7 +230,7 @@ jobs:
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
           unset GH_PAT
           python3 -B gen-model/scripts/stack/ci/build_monitor.py sources --work "$MONITOR_WORK"
-      - name: Compile Linux HH backend, data service and monitor
+      - name: Compile Linux HD backend, data service and monitor
         run: python3 -B gen-model/scripts/stack/ci/build_linux_monitor.py build --work "$MONITOR_WORK"
       - name: Receive Windows input
         env:
@@ -243,7 +243,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: env.DELIVERY != 'verify'
         with:
-          name: hh-ubuntu-${{ github.run_attempt }}
+          name: hd-ubuntu-${{ github.run_attempt }}
           path: ${{ env.MONITOR_WORK }}/sealed/
           if-no-files-found: error
           retention-days: 1
@@ -275,12 +275,12 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: hh-windows-${{ github.run_attempt }}
+          name: hd-windows-${{ github.run_attempt }}
           path: delivery/windows
       - uses: actions/download-artifact@v4
         if: env.PLATFORMS == 'both'
         with:
-          name: hh-ubuntu-${{ github.run_attempt }}
+          name: hd-ubuntu-${{ github.run_attempt }}
           path: delivery/ubuntu
       - name: Verify inputs and create one release
         env:

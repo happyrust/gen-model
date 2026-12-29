@@ -15,14 +15,14 @@ from monitor_archive import validate_pins, inventory, shared
 
 HERE = Path(__file__).resolve().parent
 CHECKS = {"agent-auth", "dashboard", "process-hashes", "database-loopback", "backend-connected",
-          "essential-data", "metadata-hh", "nginx-proxy", "plant-ui", "shutdown"}
+          "essential-data", "metadata-hd", "nginx-proxy", "plant-ui", "shutdown"}
 
 
 def checked_files(dist, version):
-    stem = f"Plant-Monitor-{version}-HH-win64"
+    stem = f"Plant-Monitor-{version}-HD-win64"
     names = {f"{stem}.zip", f"{stem}.release.json", f"{stem}.zip.sha256",
-             f"Plant-Monitor-{version}-HH-tools-win64.zip",
-             f"Plant-Monitor-{version}-HH-tools-win64.zip.sha256",
+             f"Plant-Monitor-{version}-HD-tools-win64.zip",
+             f"Plant-Monitor-{version}-HD-tools-win64.zip.sha256",
              "deployment-wizard.md", "smoke.json"}
     require({p.name for p in dist.iterdir()} == names | {"SHA256SUMS.txt"}, "Unexpected release files")
     hashes = {name: sha256(dist / name) for name in names}
@@ -53,7 +53,7 @@ def sums(hashes):
 def package_names(version, linux):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}", version)
             and ".." not in version and not version.endswith("."), "Invalid release name")
-    base = f"Plant-Monitor-{version}-HH"
+    base = f"Plant-Monitor-{version}-HD"
     if linux:
         stem = base + "-linux-x86_64"
         return [stem + ".tar.gz"], [stem + ".release.json", "smoke-linux.json"]
@@ -135,8 +135,8 @@ def collect(work, version, commit, both):
             require(target[name]["version"] == source[name]["version"], f"Version mismatch: {name}")
             if name not in ("deploy-agent", "stack"):
                 require(target[name]["commit"] == source[name]["commit"], f"Commit mismatch: {name}")
-        require(target["backend"]["project_variant"] == target["rs-server"]["project_variant"] == "hh"
-                and target["rs-server"]["branch"] == "hh-develop", "Linux HH mismatch")
+        require(target["backend"]["project_variant"] == target["rs-server"]["project_variant"] == "hd"
+                and target["rs-server"]["branch"] == "develop", "Linux HD mismatch")
     dist = work / "release"
     dist.mkdir()
     for platform in (["windows", "ubuntu"] if both else ["windows"]):
@@ -167,7 +167,7 @@ def get_artifact(name, dest, seconds):
             github("run", "download", run, "--repo", repo, "--name", name, "--dir", str(dest))
             return
         jobs = json.loads(github("api", f"{api}/jobs?filter=latest"))["jobs"]
-        peer = "windows-monitor" if name.startswith("hh-transfer") else "ubuntu-monitor"
+        peer = "windows-monitor" if name.startswith("hd-transfer") else "ubuntu-monitor"
         require(not any(j["name"] == peer and j["conclusion"] in ("failure", "cancelled", "timed_out")
                         for j in jobs), f"Peer build failed: {peer}")
         time.sleep(25)
@@ -177,12 +177,12 @@ def get_artifact(name, dest, seconds):
 def exchange(work, version, receive):
     suffix = os.environ["GITHUB_RUN_ATTEMPT"]
     if receive:
-        get_artifact("hh-transfer-" + suffix, work / "received", 13000)
+        get_artifact("hd-transfer-" + suffix, work / "received", 13000)
         with (work / "windows.zip").open("xb") as out:
             subprocess.run(["age", "-d", "-i", work / "identity", work / "received/portable.age"],
                            check=True, stdout=out)
     else:
-        get_artifact("hh-recipient-" + suffix, work / "recipient", 1200)
+        get_artifact("hd-recipient-" + suffix, work / "recipient", 1200)
         public = (work / "recipient/key.txt").read_text(encoding="ascii").strip()
         with tempfile.TemporaryDirectory(dir=work) as tmp:
             selected = Path(tmp) / "shared.zip"
@@ -206,9 +206,9 @@ def publish(work, version, both):
     tag = env["GITHUB_REF_NAME"] if env["GITHUB_REF_TYPE"] == "tag" else f"monitor-{version}"
     require(re.fullmatch(r"[\w.-]+", tag), "Invalid release tag")
     dist, hashes = collect(work, version, commit, both)
-    current = git(Path("rs-server"), "ls-remote", "--exit-code", "origin", "refs/heads/hh-develop").split()[0]
+    current = git(Path("rs-server"), "ls-remote", "--exit-code", "origin", "refs/heads/develop").split()[0]
     require(current == read(HERE / "release-inputs.json")["sources"]["rs-server"]["commit"],
-            "hh-develop advanced during the build. Rebuild before release.")
+            "develop advanced during the build. Rebuild before release.")
     api = f"repos/{repo}"
     releases = github("api", "--paginate", f"{api}/releases?per_page=100", "--jq", ".[].tag_name").splitlines()
     require(tag not in releases, f"Release {tag} already exists. Use a new revision.")
@@ -226,9 +226,9 @@ def publish(work, version, both):
     notes = (HERE.parents[2] / "docs/release-notes" / f"{v}.md").read_text(encoding="utf-8")
     label = "Windows + Ubuntu" if both else "Windows"
     notes += f"\n\n本次资产包含 {label} 安装包。授权用户用 age 解密，核对 SHA-256 后再解压。"
-    notes += f"\n\ngen-model {commit}\n\nrs-server hh-develop {current}\n"
+    notes += f"\n\ngen-model {commit}\n\nrs-server develop {current}\n"
     github("release", "create", tag, "--repo", repo, "--draft", *target, "--title",
-           f"{label} 监控部署包 {version} HH", "--notes", notes, *(str(dist / n) for n in sorted(hashes)))
+           f"{label} 监控部署包 {version} HD", "--notes", notes, *(str(dist / n) for n in sorted(hashes)))
     def check(draft):
         release = json.loads(github("release", "view", tag, "--repo", repo,
                                     "--json", "isDraft,assets,url,targetCommitish"))

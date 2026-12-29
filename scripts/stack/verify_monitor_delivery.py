@@ -126,12 +126,13 @@ def check_complete(archive, manifest, components, variant):
     require(matches_variant(components["backend"], variant)
             and all(components[k]["commit"] == components["backend"]["commit"]
                     for k in ("stack", "deploy-dash", "deploy-agent")), "模型后端、入口和工具版本不匹配")
+    room = "fn_query_room_code.surql" if variant == "hd" else "fn_query_room_code_hh.surql"
     must = ["stack.cmd", "stack-dashboard.ps1", "stack.example.toml", "停止.cmd", "状态.cmd",
             "stop.cmd", "status.cmd", "deploy-dash.real.toml", "README.txt", "安装和测试说明.md",
             "bin/nginx/conf/mime.types", "bin/mosquitto/mosquitto_passwd.exe",
             "bin/mosquitto/epl-v20", "bin/mosquitto/edl-v10", "bin/mosquitto/libcrypto-3-x64.dll",
             "bin/mosquitto/libssl-3-x64.dll", "resource/ssc_level.xlsx", "resource/专业分类.xlsx",
-            "resource/surreal/common.surql", "resource/surreal/fn_query_room_code_hh.surql",
+            "resource/surreal/common.surql", f"resource/surreal/{room}",
             "www/version.json", "web/assets/textures/viewport-placeholder.jpg"]
     must.extend("rs-server/resource/" + name for name in RESOURCE_FILES)
     for ver in ("e3d210", "e3d31"):
