@@ -46,6 +46,23 @@ afterEach(() => {
 });
 
 describe('历史归档管理', () => {
+  it('区分源库、已应用与可补录范围，缺失证据不显示追平', async () => {
+    Object.assign(state.dbnums[0] = { ...row }, { applied_sesno: 726, pending_apply: 1, gaps: 1, reconcile_error: '文件身份不一致' });
+    const w = await open();
+    expect(w.text()).toContain('已应用至');
+    expect(w.text()).toContain('726');
+    expect(w.text()).toContain('待应用');
+    expect(w.text()).toContain('文件身份不一致');
+    expect(w.text()).not.toContain('已追平');
+    Object.assign(state.dbnums[0], { pending_apply: null, gaps: null, reconcile_error: null });
+    await useHistoryArchive().refresh();
+    expect(w.text()).toContain('待补录：待核对');
+    expect(useHistoryArchive().locked).toBe(false);
+    Object.assign(state.dbnums[0], { gaps: -1 });
+    await useHistoryArchive().refresh();
+    expect(useHistoryArchive().locked).toBe(true);
+  });
+
   it('读取当前库进度和完整世代，按指定世代校验或备份', async () => {
     const w = await open();
     expect(w.text()).toContain('待补录 2 次');
@@ -82,6 +99,7 @@ describe('历史归档管理', () => {
     expect(w.text()).toContain('继续');
     await archive.control(archive.jobs[0], 'resume');
     await archive.control(archive.jobs[0], 'cancel');
+    expect(yes).toHaveBeenLastCalledWith(expect.objectContaining({ body: expect.stringContaining('停用该库的自动补录') }));
     expect(sent.filter(x => x[1] === 'POST').map(x => JSON.parse(x[2]).action)).toEqual(['pause','resume','cancel']);
   });
 
@@ -120,6 +138,29 @@ describe('历史归档管理', () => {
     const archive = useHistoryArchive();
     await archive.submit('rebuild');
     expect(sent.some(x => x[1] === 'POST')).toBe(false);
+  });
+
+  it('旧任务已完成不代表新水位已追平', async () => {
+    state.dbnums = [{ ...row, state: 'succeeded', latest_sesno: 1214, archived_sesno: 4, gaps: 1210 }];
+    Object.assign(state.dbnums[0], { applied_sesno: 1214, pending_apply: 0 });
+    const w = await open();
+    expect(w.find('tbody .st-pill').text()).toBe('待补录');
+    state.dbnums = [{ ...state.dbnums[0], gaps: 0, archived_sesno: 1214 }];
+    await useHistoryArchive().refresh();
+    expect(w.find('tbody .st-pill').text()).toBe('已追至水位');
+    Object.assign(state.dbnums[0], { gaps: null });
+    await useHistoryArchive().refresh();
+    expect(w.find('tbody .st-pill').text()).toBe('待核对');
+  });
+
+  it('维护期间保留只读进度，维护结束后解除锁定', async () => {
+    Object.assign(state, { read_only: true, maintenance_active: true });
+    const w = await open();
+    expect(w.text()).toContain('维护期间仅可查看');
+    expect(useHistoryArchive().locked).toBe(true);
+    Object.assign(state, { read_only: false, maintenance_active: false });
+    await useHistoryArchive().refresh();
+    expect(useHistoryArchive().canStart).toBe(true);
   });
 
   it('执行中的校验、备份和小文件合并不可中断', async () => {

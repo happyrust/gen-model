@@ -27,6 +27,9 @@ pub struct Source {
     pub generation: String,
     pub revision: String,
     pub sessions: Vec<u32>,
+    pub file: PathBuf,
+    pub db_type: String,
+    pub times: Vec<Option<String>>,
     pub mesh_dir: PathBuf,
 }
 
@@ -53,6 +56,9 @@ pub fn inspect(dbnum: u32) -> Result<Source> {
         revision: rev,
         sessions,
         mesh_dir: service.mesh_dir.clone(),
+        file: file.canonicalize()?,
+        db_type: source.db_type().to_owned(),
+        times: stamps.iter().map(SessionStamp::rfc3339).collect(),
     })
 }
 

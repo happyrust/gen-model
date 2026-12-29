@@ -409,6 +409,11 @@ pub fn invalidate_mirror() {
     mirror::clear();
 }
 
+/// A publication fence needs the committed row, not the process-local read mirror.
+pub async fn read_committed(dbnum: u32) -> anyhow::Result<Option<DbnumState>> {
+    aios_increment::dbnum_state::read_on(&SUL_DB, dbnum, is_dbnum_in_flight).await
+}
+
 pub async fn read(dbnum: u32) -> anyhow::Result<Option<DbnumState>> {
     Ok(facts_for(dbnum)
         .await?

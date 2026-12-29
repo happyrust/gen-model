@@ -12,16 +12,17 @@ export const controls = { pause: '暂停', resume: '继续', cancel: '取消' } 
 export const states: Record<string, string> = {
   queued: '排队中', running: '执行中', paused: '已暂停', cancelled: '已取消',
   succeeded: '已完成', failed: '失败', ready: '已就绪', idle: '空闲', disabled: '未启用',
-  partial: '未完成', pending: '待归档', error: '异常', current: '已追平'
+  partial: '未完成', pending: '待补录', error: '对账异常', current: '已追至水位', unknown: '待核对'
 };
 type Action = keyof typeof actions;
 type Control = keyof typeof controls;
 type Job = { id: string; dbnum: number; action: Action; state: string; done: number; total: number; error?: string };
-type Db = {
+export type Db = {
   dbnum: number; generation: string; latest_sesno: number; archived_sesno: number;
-  gaps: number; bytes: number; enabled: boolean; state: string; error?: string;
+  applied_sesno?: number; pending_apply?: number | null; reconcile_error?: string | null;
+  gaps: number | null; bytes: number; enabled: boolean; state: string; error?: string | null;
 };
-type Status = { read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
+type Status = { maintenance_active?: boolean; read_only?: boolean; enabled: boolean; offline: boolean; dbnums: Db[]; jobs: Job[] };
 export type Generation = {
   dbnum: number; generation: string; current: boolean; first_sesno: number; last_sesno: number;
   sessions: number; revision: string; sites: { refno: string; name: string; noun: string }[];
@@ -31,6 +32,7 @@ const prefix = '/v1/history-archive/';
 const active = (job: Job) => ['running', 'queued', 'paused'].includes(job.state);
 export const interruptible = (job: Job) => active(job) &&
   (job.state !== 'running' || !['verify', 'backup', 'compact'].includes(job.action));
+const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 const validId = (id: string) => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 const problem = (e: unknown) => (e as ApiError)?.status === 404 && (e as ApiError)?.code !== 'rejected'
   ? '当前部署未提供历史归档，请核对面板与模型服务版本。'
@@ -82,7 +84,10 @@ export const useHistoryArchive = defineStore('historyArchive', () => {
       if (!Array.isArray(data?.generations)
         || data.generations.some((g: Generation) => !Array.isArray(g?.sites) || !g.generation || !Number.isInteger(g.dbnum))
         || next.jobs.some(j => !validId(j?.id) || !Number.isInteger(j.dbnum))
-        || next.dbnums.some(r => !Number.isInteger(r?.dbnum) || r.dbnum <= 0 || typeof r.enabled !== 'boolean')) throw new Error('归档服务返回的数据不完整。');
+        || next.dbnums.some(r => !Number.isInteger(r?.dbnum) || r.dbnum <= 0 || typeof r.enabled !== 'boolean'
+           || !count(r.latest_sesno) || !count(r.archived_sesno) || !count(r.bytes)
+           || (r.gaps !== null && !count(r.gaps)) || (r.pending_apply != null && !count(r.pending_apply))
+           || (r.applied_sesno != null && !count(r.applied_sesno)))) throw new Error('归档服务返回的数据不完整。');
       status.value = next;
       generations.value = data.generations;
       if (!next.dbnums.some(r => r.dbnum === selected.value)) selected.value = next.dbnums[0]?.dbnum ?? 0;
@@ -140,7 +145,7 @@ export const useHistoryArchive = defineStore('historyArchive', () => {
     if (generation && (!['verify', 'backup'].includes(action) || !history.value.some(g => g.generation === generation))) return;
     if (!generation && (action === 'initialize' ? row.enabled : !row.enabled)) return;
     const hint = {
-      initialize: '采集整库可达历史。首次归档会生成历史模型并占用磁盘空间。',
+      initialize: '采集已应用的保存，启用自动补录。已发布的历史将保留，生成历史模型会占用磁盘空间。',
       backfill: '核对已有记录，补齐缺失的保存和明细。',
       verify: '检查已归档的记录和模型资产。',
       rebuild: '重新采集当前库的历史，可能需要较长时间。请先确认空间充足。',
@@ -155,7 +160,9 @@ export const useHistoryArchive = defineStore('historyArchive', () => {
     if (!validId(job.id) || !jobs.value.includes(job) || !interruptible(job)) return;
     if ((action === 'resume' && job.state !== 'paused') || (action === 'pause' && job.state === 'paused')) return;
     return post('jobs/' + job.id + '/control', { action }, job.dbnum, controls[action],
-      '任务 ' + job.id + ' · ' + (actions[job.action] || job.action), action === 'cancel');
+      '任务 ' + job.id + ' · ' + (actions[job.action] || job.action)
+        + (action === 'cancel' && ['initialize', 'backfill', 'rebuild'].includes(job.action)
+          ? '。取消后将停用该库的自动补录，已归档的保存不会删除。' : ''), action === 'cancel');
   }
 
   return { status, databases, selected, db, history, jobs, loading, submitting, error, notice, locked, canStart,

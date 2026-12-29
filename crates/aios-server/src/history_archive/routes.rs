@@ -85,9 +85,6 @@ async fn status(State(a): State<Service>) -> Reply {
     let mut info = a.status().await.map_err(unavailable)?;
     info["schema_version"] = json!(a.schema_version);
     info["legacy_unverified"] = json!(a.schema_version == 3);
-    if !a.offline {
-        info["on_demand"] = a.demand_status().await.map_err(unavailable)?;
-    }
     Ok(Json(info))
 }
 async fn catalog(State(a): State<Service>) -> Reply {
@@ -112,12 +109,17 @@ async fn start(State(a): State<Service>, Json(req): Json<Start>) -> Result<Respo
             "离线只读服务",
         ));
     }
-    let job = a.submit(req).map_err(conflict)?;
+    let job = a
+        .submit(req, false)
+        .await
+        .map_err(conflict)?
+        .ok_or_else(|| ApiError::conflict("没有可提交任务"))?;
     Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 async fn job(State(a): State<Service>, Path(id): Path<String>) -> Reply {
     Ok(Json(json!(
-        a.job(&id)
+        a.job(id)
+            .await
             .map_err(|_| ApiError::not_found("归档任务不存在"))?
     )))
 }
@@ -138,7 +140,9 @@ async fn control(
             "离线只读服务",
         ));
     }
-    Ok(Json(json!(a.control(&id, &req.action).map_err(conflict)?)))
+    Ok(Json(json!(
+        a.control(id, req.action).await.map_err(conflict)?
+    )))
 }
 
 fn history_path(path: &str) -> bool {

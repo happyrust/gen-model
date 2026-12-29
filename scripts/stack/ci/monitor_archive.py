@@ -3,6 +3,7 @@
 import json
 import re
 import stat
+import sys
 import tarfile
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -10,6 +11,9 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from prepare_monitor import require
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "history_archive"))
+from stage_runtime import PLATFORMS
 
 PORTABLE = ("config", "resource", "schema", "web", "www", "rs-server")
 PROGRAMS = ("bin/aios-database", "bin/rs-server", "bin/nginx/nginx", "bin/surreal",
@@ -126,8 +130,10 @@ def verify_linux(archive, dest, windows_manifest=None):
         require({prefix + "/" + n for n in rows} == set(members)
                 and len(rows) + 1 == manifest["totals"]["files"], "Tar file list mismatch")
         portable = shared(rows)
-        require(set(rows) - set(portable) == set(PROGRAMS) | {
-            "README.md", "bin/nginx/conf/mime.types", "stack.default.toml"}, "Unexpected Linux files")
+        required = set(PROGRAMS) | {"README.md", "bin/nginx/conf/mime.types", "stack.default.toml"}
+        runtime = {f"bin/duckdb/{name}": digest for name, digest in PLATFORMS["linux-x64"].items()}
+        native = rows.keys() - portable.keys()
+        require(native == required or native == required | set(runtime), "Unexpected Linux files")
         if windows_manifest is not None:
             win = json.loads(windows_manifest)
             require(manifest["derived_from"]["release_json_sha256"] == sha256(windows_manifest).hexdigest()
@@ -148,6 +154,9 @@ def verify_linux(archive, dest, windows_manifest=None):
             path = name[len(prefix) + 1:]
             if path in PROGRAMS:
                 require(member.mode & 0o111 == 0o111, f"Missing executable bit: {path}")
+            elif path in runtime:
+                require(not member.mode & 0o111 and rows[path]["sha256"] == runtime[path],
+                        f"Invalid Linux history runtime: {path}")
             with tar.extractfile(member) as stream:
                 copy_checked(stream, rows[path], root)
             (root / path).chmod(0o755 if path in PROGRAMS else 0o644)

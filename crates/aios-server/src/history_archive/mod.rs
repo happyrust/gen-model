@@ -57,7 +57,9 @@ impl Archive {
                 .map(|s| &s.identity)
                 .or_else(|| preview.as_ref().map(|s| &s.state.identity)),
         )?;
-        let work = scheduler::Work::new(store.subscriptions()?);
+        if host.is_some() {
+            store.recover_queue()?;
+        }
         Ok(Arc::new(Self {
             root: store.root.clone(),
             schema_version: store.schema_version,
@@ -68,7 +70,7 @@ impl Archive {
             interval,
             store: Mutex::new(store),
             host,
-            work,
+            work: Default::default(),
         }))
     }
     async fn with_store<T: Send + 'static>(
@@ -86,6 +88,10 @@ impl Archive {
         .await
     }
     async fn generations(self: &Arc<Self>) -> Result<Vec<Generation>> {
+        let gate = self.work.maintenance.read().await;
+        if let Some(view) = gate.as_ref() {
+            return Ok(view.generations.clone());
+        }
         self.with_store(Store::generations).await
     }
 }

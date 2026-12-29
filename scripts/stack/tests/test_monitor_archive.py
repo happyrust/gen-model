@@ -8,10 +8,12 @@ import tempfile
 import unittest
 import zipfile
 from hashlib import sha256
+from unittest.mock import patch
 
 CI = Path(__file__).resolve().parents[1] / "ci"
 sys.path.insert(0, str(CI))
-from monitor_archive import extract_zip, verify_linux, validate_pins, PORTABLE
+from monitor_archive import extract_zip, verify_linux, validate_pins, PORTABLE, PROGRAMS
+from stage_runtime import PLATFORMS
 
 
 def file_entry(path, data=b"ok"):
@@ -82,6 +84,55 @@ class MonitorArchives(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_pins(mf,commit,config,"candidate")
             rows[i][prop]=original
+
+    def linux_package(self, runtime, *, executable=None, tamper=None):
+        archive = self.root / "package.tar.gz"
+        files = {f"{directory}/one": b"ok" for directory in PORTABLE}
+        files.update(dict.fromkeys(PROGRAMS, b"ok"))
+        files.update(dict.fromkeys(("README.md", "bin/nginx/conf/mime.types", "stack.default.toml"), b"ok"))
+        files.update({f"bin/duckdb/{name}": data for name, data in runtime.items()})
+        manifest = {"name": "package", "platform": "linux-x86_64", "channel": "release",
+                    "totals": {"files": len(files) + 1},
+                    "files": [file_entry(name, data) for name, data in files.items()]}
+        files["release.json"] = json.dumps(manifest).encode()
+        with tarfile.open(archive, "w:gz") as tar:
+            for name, data in files.items():
+                info = tarfile.TarInfo(f"package/{name}")
+                info.mode = 0o755 if name in PROGRAMS else 0o644
+                if name == f"bin/duckdb/{executable}":
+                    info.mode |= 0o001
+                if name == f"bin/duckdb/{tamper}":
+                    data = b"x" * len(data)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+        return archive
+
+    def test_linux_without_runtime(self):
+        dest = self.root / "plain"
+        verify_linux(self.linux_package({}), dest)
+        self.assertFalse((dest / "bin/duckdb").exists())
+
+    def test_linux_runtime(self):
+        lib, ext = "libduckdb.so", "ducklake.duckdb_extension"
+        pair = {lib: b"linux library", ext: b"linux extension"}
+        pins = {name: sha256(data).hexdigest() for name, data in pair.items()}
+        with patch.dict(PLATFORMS, {"linux-x64": pins}):
+            dest = self.root / "paired"
+            verify_linux(self.linux_package(pair), dest)
+            self.assertEqual({p.name: p.read_bytes() for p in (dest / "bin/duckdb").iterdir()}, pair)
+            for payload, options in [
+                ({lib: pair[lib]}, {}), ({ext: pair[ext]}, {}),
+                ({"duckdb.dll": b"windows", ext: pair[ext]}, {}),
+                ({**pair, "extra": b"other"}, {}),
+                ({**pair, lib: b"other"}, {}), ({**pair, ext: b"other"}, {}),
+                (pair, {"executable": lib}), (pair, {"executable": ext}),
+                (pair, {"tamper": lib}), (pair, {"tamper": ext}),
+            ]:
+                with self.subTest(payload=payload, options=options):
+                    archive = self.linux_package(payload, **options)
+                    with self.assertRaises(ValueError):
+                        verify_linux(archive, self.root / "out")
+                    self.assertFalse((self.root / "out").exists())
 
     def test_tar_safety(self):
         for idx, path in enumerate(("root/../bad","root/secret","/absolute")):
