@@ -68,12 +68,54 @@ const TABLE: &str = "rvm_increment_job";
 pub(super) fn valid_key(key: &str) -> bool {
     key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
 }
-pub(super) fn dir(key: &str) -> Result<PathBuf> {
-    ensure!(valid_key(key), "无效的验证编号");
-    let root = std::env::var_os("RVM_INCREMENT_EVIDENCE_DIR")
+const MIN_SPACE: u64 = 128 * 1024 * 1024;
+
+fn evidence_root() -> Result<PathBuf> {
+    let path = std::env::var_os("RVM_INCREMENT_EVIDENCE_DIR")
+        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("output").join("increment-verifications"));
-    Ok(std::path::absolute(root)?.join(key))
+    Ok(std::path::absolute(path)?)
+}
+
+fn volume_status(active: bool, errors: &mut Vec<&'static str>) -> Option<u64> {
+    let Ok(base) = evidence_root() else {
+        errors.push("证据目录无效");
+        return None;
+    };
+    if active
+        && (std::fs::create_dir_all(&base).is_err()
+            || tempfile::Builder::new()
+                .prefix(".rvm-probe-")
+                .tempfile_in(&base)
+                .is_err())
+    {
+        errors.push("证据目录不可写");
+    }
+    let free = base
+        .ancestors()
+        .find(|p| p.exists())
+        .and_then(tty::available_space);
+    if free.is_some_and(|n| n < MIN_SPACE) {
+        errors.push("证据盘空间不足 128 MiB");
+    }
+    free
+}
+
+pub(super) fn dir(key: &str) -> Result<PathBuf> {
+    ensure!(valid_key(key), "无效的验证编号");
+    Ok(evidence_root()?.join(key))
+}
+
+pub(super) fn evidence_bytes(dir: &Path) -> Option<u64> {
+    let mut total = 0u64;
+    for item in walkdir::WalkDir::new(dir).follow_links(false).max_depth(2) {
+        let file = item.ok()?;
+        if file.file_type().is_file() {
+            total = total.checked_add(file.metadata().ok()?.len())?;
+        }
+    }
+    Some(total)
 }
 
 pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<String> {
@@ -189,7 +231,7 @@ impl Service {
             .await?
             .check()?
             .take(0)?;
-        let p = row.unwrap_or_default();
+        let p = row.unwrap_or_else(Policy::unconfigured);
         p.validate()?;
         let mut cache = POLICY.write().unwrap_or_else(|e| e.into_inner());
         let current = cache.entry(self.site.clone()).or_default();
@@ -203,13 +245,51 @@ impl Service {
         let policy = if durable {
             self.refresh(&aios_core::SUL_DB).await?
         } else {
-            Policy::default()
+            Policy::unconfigured()
         };
-        let readiness = tty::readiness(&self.project, &self.mdb);
+        let supported = cfg!(all(windows, feature = "rvm_verify"))
+            && durable
+            && !crate::options::data_face().is_read_through();
+        let site = self.clone();
+        let active = policy.enabled;
+        let check = tokio::task::spawn_blocking(move || {
+            let mut errors = Vec::new();
+            if let Err(e) = tty::readiness(&site.project, &site.mdb) {
+                errors.push(e);
+            }
+            let free = store::volume_status(active, &mut errors);
+            (errors.join("；"), free)
+        });
+        let mut audit_note: Option<&str> = None;
+        let (mut audit, last_export_ms) = if durable {
+            match self
+                .audit_on(
+                    &aios_core::SUL_DB,
+                    crate::store_ops::task_history_log::TaskHistory::global(),
+                )
+                .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    audit_note = Some("校核对账暂时不可用，不能确认覆盖率");
+                    (Value::Null, None)
+                }
+            }
+        } else {
+            (Value::Null, None)
+        };
+        let (preflight, free) = check
+            .await
+            .unwrap_or_else(|_| ("环境预检失败".into(), None));
+        if audit.is_object() {
+            audit["free_bytes"] = json!(free);
+            audit["space_alert"] = json!(free.is_some_and(|n| n < MIN_SPACE));
+        }
         Ok(
-            json!({"project":self.project,"mdb":self.mdb,"rvm_increment_verify":policy,"durable":durable,
-           "rvm_verify":cfg!(feature="rvm_verify"),"preflight":readiness.err().unwrap_or_default(),"rules":RULES,
-           "data_face":crate::options::data_face().as_str()}),
+            json!({"project":self.project, "mdb":self.mdb, "rvm_increment_verify":policy,
+            "durable":durable, "supported":supported, "rvm_verify":cfg!(feature="rvm_verify"),
+            "preflight":preflight, "rules":RULES, "data_face":crate::options::data_face().as_str(),
+            "audit":audit, "audit_error":audit_note, "last_export_ms":last_export_ms}),
         )
     }
     pub async fn configure(&self, p: Policy) -> Result<Value> {
@@ -218,6 +298,7 @@ impl Service {
             "需要持久化数据库"
         );
         if p.enabled {
+            ensure!(cfg!(windows), "E3D Design TTY 需要 Windows 执行环境");
             ensure!(cfg!(feature = "rvm_verify"), "服务未编译 rvm_verify");
             ensure!(
                 !crate::options::data_face().is_read_through(),
@@ -244,6 +325,7 @@ impl Service {
             // Surreal 2.1 can choose an empty union for an equality prefix of
             // a composite index. Only use fully constrained single-field keys.
             db.query("DEFINE INDEX IF NOT EXISTS idx_rvm_job_status ON rvm_increment_job FIELDS status;
+                DEFINE INDEX IF NOT EXISTS idx_rvm_job_task ON rvm_increment_job FIELDS task_id;
                 DEFINE INDEX IF NOT EXISTS idx_rvm_job_site ON rvm_increment_job FIELDS site;
                 DEFINE INDEX IF NOT EXISTS idx_rvm_attempt_job ON rvm_increment_attempt FIELDS job_key;")
                 .await?.check()?;
@@ -427,6 +509,25 @@ fn matches(filter: &Option<String>, v: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_policy_never_expands_and_new_sites_follow_monitored_libraries() {
+        let old: Policy =
+            serde_json::from_value(json!({"enabled":true,"dbnums":[8000],"revision":3})).unwrap();
+        assert_eq!(old.scope_mode, ScopeMode::Selected);
+        assert!(old.admits(8000) && !old.admits(8001));
+        assert!(serde_json::from_value::<Policy>(json!({"scope_mode":"all"})).is_err());
+        let mut p = Policy::unconfigured();
+        assert!(!p.admits(8000));
+        p.enabled = true;
+        assert!(p.validate().is_ok() && p.admits(8001));
+        p.dbnums.insert(8000);
+        assert!(p.validate().is_err());
+        let historical: Policy =
+            serde_json::from_value(json!({"enabled":true,"dbnums":[]})).unwrap();
+        assert!(historical.validate().is_err());
+    }
+
     #[tokio::test]
     async fn revisions_reject_stale_writes_and_scope_by_mdb() {
         let db = surrealdb::engine::any::connect("mem://").await.unwrap();
@@ -435,6 +536,8 @@ mod tests {
         let b = Service::new("TEST", "B", "n");
         let mut p = a.refresh(&db).await.unwrap();
         assert!(!p.enabled);
+        assert_eq!(p.scope_mode, ScopeMode::Monitored);
+        p.scope_mode = ScopeMode::Selected;
         assert_eq!(a.list_on(&db, Filter::default()).await.unwrap()["total"], 0);
         p.enabled = true;
         assert!(a.configure_on(&db, p.clone()).await.is_err());

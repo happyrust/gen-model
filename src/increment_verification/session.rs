@@ -134,6 +134,22 @@ pub(super) fn reopen(original: &FrozenSource, seal: Option<&SessionSeal>) -> Res
     Ok(current)
 }
 
+/// Retain the original token and descriptor as a pair. A later head is
+/// admissible only if the old page and index can still be proven identical.
+pub(super) fn pin_commit(
+    source: &FrozenSource,
+    seal: Option<SessionSeal>,
+    end: u32,
+) -> Result<(FrozenSource, Option<SessionSeal>)> {
+    if end == source.target_sesno() && seal.is_some() {
+        reopen(source, seal.as_ref())?;
+        return Ok((source.clone(), seal));
+    }
+    let committed = source.reopen_verified_at(end)?;
+    let seal = SessionSeal::capture(&committed).ok();
+    Ok((committed, seal))
+}
+
 /// Create a private file whose head is exactly the submitted session.
 pub(super) fn snapshot(
     f: &FrozenSource,

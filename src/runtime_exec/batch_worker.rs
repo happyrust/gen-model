@@ -127,11 +127,13 @@ pub(crate) async fn execute_frozen_batch(
 
     // 普通任务在预检后开工。清库任务要等到持有两把写锁、圈定删除范围后才开工。
     let (write_intent, write_start_sesno) = write_marker_window(job);
-    let verification = crate::increment_verification::freeze(env, job, warnings).await;
-    // 执行体会接管 cand。校核沿用本批冻结源，收尾时按实际提交的会话定位。
-    let frozen_source = verification.as_ref().and_then(|_| cand.frozen.clone());
-    let scope = verification
-        .as_ref()
+    let verification = crate::increment_verification::freeze(
+        env, job, cand.frozen.as_ref(), &mgr.increment,
+    ).await;
+    if verification.is_err() {
+        warnings.push("RVM 校核策略或监控范围不可读，无法确认本批是否应核".into());
+    }
+    let scope = verification.as_ref().ok().and_then(|s| s.as_ref())
         .map(|_| std::sync::Mutex::new(Default::default()));
     let env = TaskEnv {
         verification_scope: scope.as_ref(),
@@ -172,6 +174,7 @@ pub(crate) async fn execute_frozen_batch(
             model_verdict: None,
             model_caught_up_at: None,
             remainder_task_id: None,
+            rvm_verification: None,
             model_execution: Default::default(),
             source_handoff: None,
             keep_marker: false,
@@ -466,6 +469,15 @@ pub(crate) async fn execute_frozen_batch(
     // 队列里）、非 DESI、或模型没跑时 `model` 为 `None`，没全成时 `all_roots_ok: false`：这一笔只收
     // 标记、记根观测，水位那一格原地。ModelOnly 与 `mem` 档走的也是这一段。
     let link = crate::sul_db_link::LinkHandle::process();
+    let (verification, mut check) = match verification {
+        Ok(frozen) => {
+            let receipt = frozen.as_ref().map(|f| f.receipt(job, committed_end_sesno));
+            (frozen, receipt)
+        }
+        Err(site) => (None, Some(crate::increment_verification::Receipt::unknown(
+            site, job.dbnum, committed_end_sesno,
+        ))),
+    };
     let mut verification_job = None;
     let completion = if stopped_on_link_loss {
         result.status = status_after_link_lost_task_end(result.status);
@@ -503,8 +515,12 @@ pub(crate) async fn execute_frozen_batch(
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 frozen.include(std::mem::take(&mut *scope));
             }
-            frozen.outbox(job, frozen_source.as_ref(), committed_end_sesno, &result)
+            frozen.outbox(job, committed_end_sesno, &result)
         });
+        if let (Some(receipt), Some(ticket)) = (&mut check, &outbox) {
+            receipt.job_key = Some(ticket.job_key.clone());
+        }
+        let missed = std::sync::atomic::AtomicBool::new(false);
         let mut first = true;
         let finished = completion::finish(
             aios_increment::task_end::TaskEnd {
@@ -521,18 +537,34 @@ pub(crate) async fn execute_frozen_batch(
             |end, step| {
                 // The marker-only fallback must never publish a verification ticket.
                 let publish = outbox.as_ref().filter(|_| std::mem::take(&mut first));
+                let missed = &missed;
                 async move {
-                    crate::sul_db_link::on_link(
-                        task_link,
-                        &format!("dbnum={} {step}", end.dbnum),
-                        commit_task_end_on(env.db, &end, publish),
-                    )
-                    .await
+                    let message = format!("dbnum={} {step}", end.dbnum);
+                    let mut ticket = publish;
+                    loop {
+                        let result = crate::sul_db_link::on_link(
+                            task_link, &message, commit_task_end_on(env.db, &end, ticket),
+                        ).await;
+                        if ticket.is_none() || !result.as_ref().is_err_and(|e|
+                            e.is::<aios_increment::task_end::VerificationWriteRolledBack>())
+                        {
+                            return result;
+                        }
+                        // Only a positively rolled-back ticket write can retry the full tail.
+                        missed.store(true, std::sync::atomic::Ordering::Relaxed);
+                        ticket = None;
+                    }
                 }
             },
         )
         .await;
-        if finished.committed() {
+        if missed.load(std::sync::atomic::Ordering::Relaxed) {
+            let why = "校核登记已回滚，原任务单独收尾；请核对本批漏登";
+            result.warnings.push(why.into());
+            if let Some(receipt) = check.as_mut() {
+                receipt.reason = Some(why.into());
+            }
+        } else if finished.committed() {
             verification_job = outbox;
         }
         finished
@@ -551,6 +583,10 @@ pub(crate) async fn execute_frozen_batch(
         if let Some(cleanup) = room_cleanup {
             cleanup.after_commit(job.dbnum, completion);
         }
+    }
+
+    if let Some(receipt) = check.filter(|_| !initialization_closed_task) {
+        result.record_verification(receipt, completion.committed(), flush.as_ref().is_some_and(|f| f.all_acked()));
     }
 
     // 最终任务回执的双水位判决：水位读**镜像**（收尾那一笔落库后作废过那一格），根普查用
@@ -1760,6 +1796,7 @@ pub(crate) async fn execute_model_only_body(
                 source_handoff: None,
                 keep_marker: false,
                 model_phase: ModelPhase::Skipped,
+                rvm_verification: None,
                 model_execution: ModelExecution::default(),
                 room_recompute: None,
                 room_generation_at_start: None,
@@ -1915,6 +1952,7 @@ pub(crate) async fn execute_model_only_body(
         model_verdict: None,
         model_caught_up_at: None,
         remainder_task_id: None,
+        rvm_verification: None,
         model_execution,
         source_handoff: None,
         keep_marker: false,
@@ -2342,6 +2380,7 @@ pub(crate) fn failed_window_result(
         source_handoff: None,
         keep_marker: false,
         model_phase: ModelPhase::Skipped,
+        rvm_verification: None,
         model_execution: ModelExecution::default(),
         room_recompute: None,
         room_generation_at_start: None,
@@ -2806,6 +2845,7 @@ pub(crate) async fn execute_frozen_batch_body(
         source_handoff: None,
         keep_marker: false,
         model_phase: ModelPhase::for_window(initialization_closed_task, defer_model_phase),
+        rvm_verification: None,
         model_execution,
         room_recompute,
         // 整库请求已由模型执行体接管。

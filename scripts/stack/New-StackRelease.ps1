@@ -177,6 +177,14 @@ function Test-FileHasAscii([string]$Path, [string]$Text) {
 Copy-One (Get-Source 'database_exe') 'bin\surreal.exe'
 $backendExe = Get-Source 'backend_exe'
 Copy-One $backendExe 'bin\aios-database.exe'
+# 无人值守导出只带启动器；独立项目、凭据和可写的 Design 测试工具不进监控包。
+foreach ($rvmScriptName in 'run_ams_c_entrymacro.bat', 'launch_detached.ps1') {
+    $launcher = Join-Path $PSScriptRoot "..\e3d\$rvmScriptName"
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf) -or (Get-Item -LiteralPath $launcher).Length -eq 0) {
+        Fail "缺少增量校核启动脚本：$rvmScriptName"
+    }
+    Copy-One $launcher "bin\scripts\e3d\$rvmScriptName"
+}
 if ($env:AIOS_HISTORY_RUNTIME_INPUT) {
     $stageTool = Join-Path $PSScriptRoot '../history_archive/stage_runtime.py'
     & python $stageTool --platform windows-x64 --source $env:AIOS_HISTORY_RUNTIME_INPUT --package-bin (Join-Path $stage 'bin')

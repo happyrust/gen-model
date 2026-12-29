@@ -2405,3 +2405,44 @@ async fn config_apply_dry_run_selective_restart_hot_rooms_and_no_change() {
     mh.shutdown().await;
     let _ = std::fs::remove_dir_all(&mock_root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn increment_verification_roundtrip_tracks_the_selected_scope_and_retains_history() {
+    let dir = temp_root("rvm-scope");
+    let handle = start_mock(&dir, FixtureName::RunningHealthy).await;
+    let addr = handle.local_addr();
+    let path = "/v1/increment-verifications/settings";
+    let original: serde_json::Value = get(addr, path).await.json();
+    assert_eq!(original["supported"], true);
+    assert_eq!(original["can_write"], true);
+    let mut policy = original["rvm_increment_verify"].clone();
+    assert_eq!(policy["enabled"], false);
+    assert_eq!(policy["scope_mode"], "monitored");
+    policy["enabled"] = true.into();
+    let put = |data: serde_json::Value| async move {
+        call(addr, "PUT", path, Some(TOKEN), Some(&data.to_string()), None).await
+    };
+    let mut invalid = policy.clone();
+    invalid["scope_mode"] = "selected".into();
+    assert_eq!(put(invalid).await.status, 400);
+    let result = put(policy.clone()).await;
+    assert_eq!(result.status, 200);
+    assert_eq!(put(policy.clone()).await.status, 409);
+    policy = result.json::<serde_json::Value>()["rvm_increment_verify"].clone();
+    policy["scope_mode"] = "selected".into();
+    policy["dbnums"] = serde_json::json!([8000]);
+    let selected = put(policy).await;
+    assert_eq!(selected.status, 200);
+    let mut saved = selected.json::<serde_json::Value>()["rvm_increment_verify"].clone();
+    saved["enabled"] = false.into();
+    assert_eq!(put(saved).await.status, 200);
+    let settings:serde_json::Value = get(addr,path).await.json();
+    assert_eq!(settings["rvm_increment_verify"]["scope_mode"], "selected");
+    assert_eq!(settings["rvm_increment_verify"]["revision"], 3);
+    let rows:serde_json::Value = get(addr,"/v1/increment-verifications?task_id=mock-8000-725-727").await.json();
+    assert_eq!(rows["total"],1);
+    assert_eq!(rows["items"][0]["summary"]["geometry_verdict"],"different");
+    assert_eq!(rows["items"][0]["summary"]["expected_roots"],1);
+    handle.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

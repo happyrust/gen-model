@@ -525,12 +525,17 @@ fn extract(t: &Ticket, svc: &ElementAttributeService) -> Result<Evidence> {
                     || attr.value.is_some()
                     || key.starts_with(':')
                     || fields.contains_key(&key)
-                    || parsed.explicit_attributes.iter().any(|a| a.hash == attr.hash)
+                    || parsed
+                        .explicit_attributes
+                        .iter()
+                        .any(|a| a.hash == attr.hash)
                 {
                     continue;
                 }
                 if let Some(default) = tty_type_default(
-                    attr.storage_type_code, attr.semantic_type_code, attr.semantic_size,
+                    attr.storage_type_code,
+                    attr.semantic_type_code,
+                    attr.semantic_size,
                 ) {
                     tty_defaults.insert(key, default.to_owned());
                 }
@@ -895,8 +900,8 @@ pub(super) async fn persist(db: &Db, t: &Ticket) -> Result<()> {
     let start = std::time::Instant::now();
     let mut ev = parsed(t).await.context(PARSE)?;
     let parse_ms = start.elapsed().as_millis();
-    storage(db, &mut ev).await.context(READ)?;
-    let read_ms = start.elapsed().as_millis() - parse_ms;
+    let path = store::dir(&t.key).context(SAVE)?;
+    // Pin mutable model rows and mesh bytes before the potentially slow attribute reads.
     for root in &ev.roots {
         let id = refno_from_e3d(parse_ref(root).context("根标识无效")?);
         match durable_model_records_of_root(db, id).await {
@@ -908,16 +913,28 @@ pub(super) async fn persist(db: &Db, t: &Ticket) -> Result<()> {
             }
         }
     }
+    let mesh_dir = path.join("meshes");
+    let mut ev = tokio::task::spawn_blocking(move || {
+        pin_meshes(&mut ev, &crate::options::meshes_dir(), &mesh_dir);
+        ev
+    })
+    .await
+    .context(SAVE)?;
+    let model_ms = start.elapsed().as_millis() - parse_ms;
+    storage(db, &mut ev).await.context(READ)?;
+    let read_ms = start.elapsed().as_millis() - parse_ms - model_ms;
+    let expected = ev
+        .roots
+        .iter()
+        .filter(|id| !ev.elements.get(*id).is_some_and(|e| e.deleted))
+        .count();
     println!(
-        "[RVM] dbnum={} objects={} roots={} parse_ms={parse_ms} storage_ms={read_ms} records_ms={}",
+        "[RVM] dbnum={} objects={} roots={} parse_ms={parse_ms} storage_ms={read_ms} model_ms={model_ms}",
         t.dbnum,
         ev.elements.len(),
         ev.roots.len(),
-        start.elapsed().as_millis() - parse_ms - read_ms
     );
-    let path = store::dir(&t.key).context(SAVE)?;
     let hash = tokio::task::spawn_blocking(move || -> Result<String> {
-        pin_meshes(&mut ev, &crate::options::meshes_dir(), &path.join("meshes"));
         let bytes = serde_json::to_vec(&ev)?;
         let hash = digest(&bytes);
         store::save(&path.join(format!("{hash}.json")), &bytes)
@@ -925,17 +942,17 @@ pub(super) async fn persist(db: &Db, t: &Ticket) -> Result<()> {
     .await?
     .context(SAVE)?;
     ensure!(current(db, t).await?, "{CHANGED}");
-    publish(db, t, hash).await
+    publish(db, t, hash, expected).await
 }
 
-pub(super) async fn publish(db: &Db, t: &Ticket, hash: String) -> Result<()> {
+pub(super) async fn publish(db: &Db, t: &Ticket, hash: String, expected: usize) -> Result<()> {
     let changed:Vec<String>=db.query("UPDATE type::thing('rvm_increment_job',$key)
-        SET status='pending', captured_ms=time::millis(time::now()), evidence_hash=$hash, note=NONE
+        SET status='pending', captured_ms=time::millis(time::now()), evidence_hash=$hash, expected_roots=$expected, note=NONE
         WHERE site=$site AND status='capturing' AND marker=(SELECT VALUE finished_at FROM ONLY type::thing('dbnum_write_state',$library))
         AND (SELECT VALUE status FROM ONLY type::thing('dbnum_write_state',$library))='finished'
         AND (SELECT VALUE applied_sesno FROM ONLY type::thing('dbnum_watermark',$library))=$target
         RETURN VALUE job_key;")
-        .bind(("key",t.key.clone())).bind(("site",t.site.clone())).bind(("hash",hash))
+        .bind(("key",t.key.clone())).bind(("site",t.site.clone())).bind(("hash",hash)).bind(("expected",expected))
         .bind(("library",t.dbnum)).bind(("target",t.end)).await?.check()?.take(0)?;
     ensure!(!changed.is_empty(), "{CHANGED}");
     Ok(())
@@ -947,11 +964,20 @@ mod tests {
     #[test]
     fn tty_defaults_require_matching_physical_and_logical_types() {
         for (code, semantic, size, expected) in [
-            (4, 5, 1, "Nulref"), (16, 5, 1, "Nulref"), (3, 1, 1, "0"),
-            (3, 6, 1, "unset"), (10, 4, 120, "unset"), (8, 5, 500, "unset"),
-            (17, 5, 10, "unset"), (6, 2, 100, "unset"), (7, 1, 500, "unset"),
+            (4, 5, 1, "Nulref"),
+            (16, 5, 1, "Nulref"),
+            (3, 1, 1, "0"),
+            (3, 6, 1, "unset"),
+            (10, 4, 120, "unset"),
+            (8, 5, 500, "unset"),
+            (17, 5, 10, "unset"),
+            (6, 2, 100, "unset"),
+            (7, 1, 500, "unset"),
         ] {
-            assert_eq!(tty_type_default(code, Some(semantic), Some(size)), Some(expected));
+            assert_eq!(
+                tty_type_default(code, Some(semantic), Some(size)),
+                Some(expected)
+            );
         }
         assert_eq!(tty_type_default(4, Some(1), Some(1)), None);
         assert_eq!(tty_type_default(3, Some(1), Some(12)), None);

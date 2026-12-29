@@ -74,6 +74,8 @@ pub(crate) struct ModelExecution {
 pub struct DataBatchTaskResult {
     #[serde(flatten)]
     pub model_progress: aios_increment::model_completion::ModelProgress,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rvm_verification: Option<crate::increment_verification::Receipt>,
     pub project: String,
     pub status: ManualUpdateStatus,
     pub batch: Option<DataBatchResult>,
@@ -126,16 +128,53 @@ impl DataBatchTaskResult {
         db_type.eq_ignore_ascii_case("DESI") && self.delivery_confirmed()
     }
 
-    fn delivery_confirmed(&self) -> bool {
+    pub(super) fn delivery_confirmed(&self) -> bool {
         self.source_handoff.is_none()
             && self.remainder_task_id.is_none()
             && !self.keep_marker
             && matches!(self.status, ManualUpdateStatus::Success | ManualUpdateStatus::UpToDate)
-            && self.model_phase != ModelPhase::Skipped
             && self.model_progress.complete()
             && (self.model_execution.stamped || self.model_progress.explicit_delivery_without_stamp())
-            && self.matches_plan()
-            && self.units.iter().all(|unit| unit.status == UnitGenStatus::Generated)
+            && self.covers_model_plan()
+    }
+
+    pub(super) fn covers_model_plan(&self) -> bool {
+        self.matches_plan()
+            && self.model_phase != ModelPhase::Skipped
+            && self.units.iter().all(|u| u.status == UnitGenStatus::Generated)
+    }
+
+    pub(super) fn record_verification(
+        &mut self,
+        mut receipt: crate::increment_verification::Receipt,
+        committed: bool,
+        durable: bool,
+    ) {
+        use crate::increment_verification::Delivery;
+        if receipt.delivery != Delivery::Unknown {
+            let truncated = self.model_progress.model_pending_reason
+                == Some(aios_increment::model_completion::ModelPendingReason::WindowRemainder)
+                && self.model_progress.model_deferred_roots.unwrap_or_default() == 0
+                && self.covers_model_plan() && durable;
+            receipt.delivery = if !committed || receipt.end_sesno.is_none() {
+                receipt.reason = Some("未获得本批提交确认，不能认定为已交付".into());
+                Delivery::Unconfirmed
+            } else if self.model_phase == ModelPhase::Skipped
+                || self.model_progress.model_execution
+                    == Some(aios_increment::model_completion::ModelExecution::Deferred)
+            {
+                receipt.reason = Some("模型未执行，等待实际补算交付".into());
+                Delivery::Deferred
+            } else if !self.delivery_confirmed() && !truncated {
+                Delivery::Partial
+            } else if receipt.job_key.is_none() && self.units.is_empty() {
+                receipt.reason = Some("本批未生成模型或清理删除对象，无需 RVM 校核".into());
+                Delivery::Skipped
+            } else {
+                Delivery::Expected
+            };
+        }
+        self.rvm_verification = Some(receipt);
     }
 
     pub(super) fn check_model_plan(&mut self) {
@@ -659,6 +698,7 @@ pub(crate) async fn run_one_batch(
             source_handoff: None,
             keep_marker: false,
             model_phase: ModelPhase::Skipped,
+            rvm_verification: None,
             model_execution: ModelExecution::default(),
             room_recompute: None,
             room_generation_at_start: None,
@@ -694,6 +734,7 @@ pub(crate) async fn run_one_batch(
                                     source_handoff: None,
                                     keep_marker: false,
                                     model_phase: ModelPhase::Skipped,
+                                    rvm_verification: None,
                                     model_execution: ModelExecution::default(),
                                     room_recompute: None,
                                     room_generation_at_start: None,
@@ -843,6 +884,7 @@ pub(crate) async fn run_one_batch(
                         source_handoff: None,
                         keep_marker: false,
                         model_phase: ModelPhase::Skipped,
+                        rvm_verification: None,
                         model_execution: ModelExecution::default(),
                         room_recompute: None,
                         room_generation_at_start: None,

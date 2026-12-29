@@ -41,6 +41,27 @@ function Get-StackVariantIdentity([string]$Kind, $Config) {
     $backendKind = Read-StackMarker $text 'aios-project-variant' 'hd|hh'
     if ($backendKind -ne $Kind) { Fail "模型后端为 $backendKind，与 $Kind 不符" }
     $build = (Read-StackMarker $text 'aios-package-build' '\d+\.\d+\.\d+/[0-9a-f]{12,40}/(true|false)').Split('/')
+    # Binaries carry an abbreviated revision. Expand it only from the clean
+    # checkout that produced this binary, never from a free-form version label.
+    $backendRevision = $build[1]
+    $backendRepo = [string](Opt $Config 'backend_repo' '')
+    if ($backendRepo) {
+        if (-not (Test-Path -LiteralPath $backendRepo -PathType Container)) {
+            Fail "variants.$Kind.backend_repo 目录不存在"
+        }
+        $head = [string](& git -C $backendRepo rev-parse --verify HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $head -cnotmatch '^[0-9a-f]{40}$' -or
+            -not $head.StartsWith($backendRevision, [StringComparison]::Ordinal)) {
+            Fail '模型后端内嵌提交与 backend_repo 的 HEAD 不一致'
+        }
+        $unique = [string](& git -C $backendRepo rev-parse --verify --quiet "$backendRevision^{commit}" 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $unique -cne $head) { Fail '模型后端提交号不能唯一解析' }
+        $changed = @(& git -C $backendRepo status --porcelain 2>$null)
+        if ($LASTEXITCODE -ne 0 -or $changed.Count -or $build[2] -ne 'false') {
+            Fail '生成完整提交号需要干净的模型后端构建及检出目录'
+        }
+        $backendRevision = $head
+    }
     return @{
         rs = [ordered]@{
             id = 'rs-server'; title = '中台与元数据网页 rs-server'; path = 'bin/rs-server.exe'
@@ -50,7 +71,7 @@ function Get-StackVariantIdentity([string]$Kind, $Config) {
         }
         backend = [ordered]@{
             id = 'backend'; title = '模型服务'; path = 'bin/aios-database.exe'
-            repo = 'gen-model'; commit = $build[1]; variant = $Kind
+            repo = 'gen-model'; commit = $backendRevision; variant = $Kind
             version = $build[0]; source = "gen-model @ $($build[1]) (project_$Kind)"
             sha256 = $backendHash; dirty = $build[2] -eq 'true'
         }

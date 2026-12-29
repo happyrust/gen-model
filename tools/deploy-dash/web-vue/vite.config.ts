@@ -8,14 +8,19 @@ const agentUrl = process.env.AGENT_URL || 'http://127.0.0.1:18691';
 
 export default defineConfig({
   plugins: [vue(), {
-    // 只压缩第三方编辑器模块。保留许可证、应用代码和样式的可读性。
-    name: 'compact-editor',
+    // 只压缩第三方编辑器和 Vue 核心运行时模块。保留许可证、应用代码和样式的可读性。
+    name: 'compact-vendor',
     apply: 'build',
     transform(code, id) {
-      if (!/\/node_modules\/@(?:codemirror|lezer)\/[^/]+\/dist\/index\.js$/.test(id)) return;
-      const result = minifySync(id, code, { mangle: true, compress: true });
+      const runtime = id.endsWith('/node_modules/@vue/runtime-core/dist/runtime-core.esm-bundler.js');
+      if (!runtime && !/\/node_modules\/@(?:codemirror|lezer)\/[^/]+\/dist\/index\.js$/.test(id)) return;
+      // Vue 仅缩短局部变量名，不改写逻辑或模块级符号，避免波及应用层的编译结果。
+      const result = minifySync(id, code, runtime
+        ? { mangle: { toplevel: false }, compress: false }
+        : { mangle: true, compress: true });
       if (result.errors.length) throw new Error(String(result.errors[0]));
-      return result.code;
+      const banner = code.match(/^\/\*[\s\S]*?\*\//)?.[0];
+      return banner?.includes('@license') ? banner + '\n' + result.code : result.code;
     }
   }, viteSingleFile({ removeViteModuleLoader: true })],
   // 工作树可能通过目录联接共用依赖，保留相对模块名，避免单文件注释带入机器路径。

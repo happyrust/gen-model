@@ -223,6 +223,21 @@ impl TaskHistory {
         units
     }
 
+    /// Recent verification expectations without paging archived model rows back into memory.
+    pub(crate) fn verification_expectations(&self, site: &str, limit: usize) -> Vec<Value> {
+        let cache = self.cache();
+        cache.rows.iter().filter_map(|entry| {
+            let row = &entry.row;
+            let receipt = row.pointer("/result/rvm_verification")?;
+            if row["kind"] != TASK_KIND_DATA_BATCH || receipt["site"] != site {
+                return None;
+            }
+            let mut receipt = receipt.clone();
+            receipt["task_id"] = row["task_id"].clone();
+            Some(receipt)
+        }).take(limit).collect()
+    }
+
     /// 翻一页归档：`exclude` 是注册表里还在的 task_id（那份更新，不重复给）；`before` 是入队时刻上界（不含）；
     pub fn page(
         &self,
