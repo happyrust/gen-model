@@ -1,6 +1,8 @@
 //! Immutable, session-pinned history. Only capture may contact E3D. Read paths
 //! take a loader supplied by the caller, so a missing archive row is an error.
 mod collect;
+mod freeze;
+pub use freeze::{HistorySourceSnapshot, validate_proof, prefix_matches};
 mod offline;
 pub use collect::{Source, capture, capture_after, inspect};
 pub use offline::{query, query_shared};
@@ -34,3 +36,5 @@ pub fn archive_wakeup() -> &'static tokio::sync::Notify {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod regression;

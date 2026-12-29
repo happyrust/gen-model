@@ -238,39 +238,56 @@ pub fn slice_table(
     })
 }
 
-/// 两张属性表按名字对齐，字不同就是变了（纯函数）。两端都 unset / 都没有的行不算。
+/// A system attribute and a UDA can share their public name (AREA / :AREA).
+/// Match equal occurrences first, then pair remaining values in source order.
+/// Storage origin (default vs explicit) is not part of the logical identity.
 pub fn diff_attribute_tables(before: &[AttributeValue], after: &[AttributeValue]) -> Vec<AttributeChange> {
-    fn shown(value: &AttributeValue) -> Option<String> { (!value.is_unset).then(|| value.display.clone()) }
-    let before_by_name: HashMap<&str, &AttributeValue> = before.iter().map(|v| (v.name.as_str(), v)).collect();
-    let after_by_name: HashMap<&str, &AttributeValue> = after.iter().map(|v| (v.name.as_str(), v)).collect();
-    let mut changes = Vec::new();
-    // 顺序：先按 after 表的行序，再补 before 里独有的
-    for value in after {
-        let previous = before_by_name.get(value.name.as_str()).copied();
-        let before_text = previous.and_then(shown);
-        let after_text = shown(value);
-        if before_text != after_text {
-            changes.push(AttributeChange {
-                name: value.name.clone(),
-                value_type: value.value_type.clone(),
-                before: before_text,
-                after: after_text,
-                stamp: is_stamp(&value.name),
-            });
+    fn key(v: &AttributeValue) -> (&str, bool, &str) {
+        (&v.name, v.is_uda, &v.value_type)
+    }
+    fn shown(v: &AttributeValue) -> Option<&str> {
+        (!v.is_unset).then_some(v.display.as_str())
+    }
+    fn change(v: &AttributeValue, before: Option<&str>, after: Option<&str>) -> AttributeChange {
+        AttributeChange {
+            name: if v.is_uda { format!(":{}", v.name.trim_start_matches(':')) } else { v.name.clone() },
+            value_type: v.value_type.clone(),
+            before: before.map(str::to_owned),
+            after: after.map(str::to_owned),
+            stamp: !v.is_uda && is_stamp(&v.name),
         }
     }
-    for value in before {
-        if after_by_name.contains_key(value.name.as_str()) {
-            continue;
+
+    let mut slots = HashMap::with_capacity(before.len());
+    for (i, v) in before.iter().enumerate() {
+        slots.entry(key(v)).or_insert_with(Vec::new).push(i);
+    }
+    let mut used = vec![false; before.len()];
+    let mut pending = Vec::new();
+    for value in after {
+        let exact = slots.get(&key(value)).and_then(|ids| {
+            ids.iter().copied().find(|&i| !used[i] && shown(&before[i]) == shown(value))
+        });
+        match exact {
+            Some(i) => used[i] = true,
+            None => pending.push(value),
         }
-        if let Some(text) = shown(value) {
-            changes.push(AttributeChange {
-                name: value.name.clone(),
-                value_type: value.value_type.clone(),
-                before: Some(text),
-                after: None,
-                stamp: is_stamp(&value.name),
-            });
+    }
+    let mut changes = Vec::new();
+    for value in pending {
+        let previous = slots.get(&key(value)).and_then(|ids| {
+            ids.iter().copied().find(|&i| !used[i]).and_then(|i| {
+                used[i] = true;
+                shown(&before[i])
+            })
+        });
+        if previous != shown(value) {
+            changes.push(change(value, previous, shown(value)));
+        }
+    }
+    for (i, value) in before.iter().enumerate() {
+        if !used[i] && let Some(text) = shown(value) {
+            changes.push(change(value, Some(text), None));
         }
     }
     changes
@@ -312,6 +329,7 @@ pub fn changed_count(
 /// 一端读出来的东西：属性表（渲染失败为 `None`，原因在 `unavailable`）+ 成员表 + owner。
 /// 与 [`crate::history::attribute_diff`] 共用——两端各读一次是两条路由同一个动作。
 pub(crate) struct SideRead {
+    pub(crate) complete: bool,
     pub(crate) attributes: Option<Vec<AttributeValue>>,
     pub(crate) members: Vec<RefNo>,
     pub(crate) owner: Option<RefNo>,
@@ -329,18 +347,21 @@ pub(crate) fn read_side(
     let owner = element.owner().ok().flatten().map(|owner| owner.refno());
     match attributes.read_pinned(set, pin, refno) {
         Ok(Some(response)) => SideRead {
+            complete: response.complete,
             attributes: Some(response.attributes),
             members,
             owner,
             unavailable: None,
         },
         Ok(None) => SideRead {
+            complete: false,
             attributes: None,
             members,
             owner,
             unavailable: None,
         },
         Err(error) => SideRead {
+            complete: false,
             attributes: None,
             members,
             owner,
@@ -633,6 +654,33 @@ mod tests {
             is_unset: unset,
             editable: true,
         }
+    }
+
+    #[test]
+    fn duplicate_attribute_names_preserve_identity_and_multiplicity() {
+        let zero = attr("AREA", "0", false);
+        let unset = attr("AREA", "", true);
+        let before = [zero.clone(), unset.clone()];
+        assert!(diff_attribute_tables(&before, &before).is_empty());
+        assert!(diff_attribute_tables(&before, &[unset.clone(), zero.clone()]).is_empty());
+        let changes = diff_attribute_tables(&before, &[unset, attr("AREA", "1", false)]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].before.as_deref(), Some("0"));
+        assert_eq!(changes[0].after.as_deref(), Some("1"));
+        assert_eq!(diff_attribute_tables(&[zero.clone(), zero.clone()], &[zero]).len(), 1);
+    }
+
+    #[test]
+    fn system_and_user_attributes_do_not_exchange_values() {
+        let mut uda = attr("AREA", "0", false);
+        uda.is_uda = true;
+        let rows = [attr("AREA", "", true), uda.clone()];
+        assert!(diff_attribute_tables(&rows, &[uda.clone(), rows[0].clone()]).is_empty());
+        uda.display = "4".into();
+        let changes = diff_attribute_tables(&rows, &[rows[0].clone(), uda]);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].name, ":AREA");
+        assert_eq!(changes[0].before.as_deref(), Some("0"));
     }
 
     #[test]

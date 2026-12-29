@@ -10,16 +10,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use e3d_io::db_element::DbSet;
-use e3d_io::index::IndexCandidate;
+pub(crate) mod compare;
 use e3d_io::refno::RefNo;
 use serde::{Deserialize, Serialize};
 
 use aios_e3d_record::db_file_header::session_chain;
 use crate::e3d_direct::element_attributes::ElementAttributeService;
-use crate::history::attribute_history::has_visible_change;
 use crate::model_domain::generation_root::{ configured_delivery_unit_types, is_delivery_unit_noun, };
 use crate::model_domain::model_impact::OperationImpact;
-use crate::history::element_versions::{SessionSets, modified_impact, resolve_unit_root};
+use crate::history::element_versions::{SessionSets, resolve_unit_root};
 use crate::history::historical_model::source_service;
 use crate::history::unit_versions::{COMPUTE_BUDGET, UnitVersionImpact, UnitVersionsError};
 
@@ -109,7 +108,7 @@ pub struct UnitTally {
     pub changed: usize,
     /// 范围内单元总数 - 变了的；子树没数完时按已数到的算
     pub unchanged: usize,
-    /// 范围内单元总数（`subtree` 在 B 那一会话枚举子树；`self` 是节点所属单元有没有 → 1 / 0）
+    /// 范围内 A 与 B 两侧所属交付单元的并集，包括移出或已删除的单元。
     pub total: usize,
     /// 子树是否数完（超过枚举上限就是 false）
     pub complete: bool,
@@ -125,6 +124,9 @@ pub struct DiffSummaryStats {
     pub classify_ms: u128,
     pub subtree_walk_ms: u128,
     pub subtree_elements: usize,
+    pub partial_attributes: usize,
+    pub unknown_inputs: usize,
+    pub attribute_only_units: usize,
 }
 
 /// HTTP 回执。
@@ -176,15 +178,6 @@ fn status_of(operation: Option<OperationImpact>) -> Option<(DiffStatus, UnitVers
         // 差分为空：原样重写换页，不是一行
         None => None,
     }
-}
-
-/// 一条已判定的变化，分组前的中间态。
-struct Classified {
-    refno: RefNo,
-    noun: Option<String>,
-    status: DiffStatus,
-    impact: UnitVersionImpact,
-    unit: Option<(RefNo, String)>,
 }
 
 /// 把判好的行按单元分组（纯函数；组序 = 单元 refno 序，无单元的一组排最后）。
@@ -316,147 +309,49 @@ fn compute(
     stats.index_diff_ms = diff_started.elapsed().as_millis();
     stats.candidates = window.diff.changes.len();
 
-    let unit_types = configured_delivery_unit_types();
-    let mut classified: Vec<Classified> = Vec::new();
-    let mut unit_names: BTreeMap<(u32, u32), Option<String>> = BTreeMap::new();
-
-    for candidate in &window.diff.changes {
-        if started.elapsed() > COMPUTE_BUDGET {
-            return Err(UnitVersionsError::new(
-                "COMPUTATION_TIMEOUT",
-                format!("dbnum {dbnum} 节点 {} 的差异摘要 {a}→{b} 已超过 {} s，放弃", refno_text(refno), COMPUTE_BUDGET.as_secs()),
-            ));
-        }
-        let other = candidate.refno();
-        // Determine membership on both sides. A move across the boundary is
-        // a removal/addition in this scope even though the record still exists.
-        let scope_started = Instant::now();
-        let member = |set: &Arc<DbSet>, root_exists: bool| -> Result<bool, UnitVersionsError> {
-            if !root_exists { return Ok(false); }
-            if other == refno { return Ok(true); }
-            if matches!(scope, DiffScope::SelfOnly) { return Ok(false); }
-            set.element(other).is_descendant_of(&set.element(refno)).map_err(|e| {
-                UnitVersionsError::new("HISTORY_INCOMPLETE", format!("无法判定 {} 的历史归属：{e}", refno_text(other)))
-            })
-        };
-        let was = !matches!(candidate, IndexCandidate::Inserted { .. }) && member(&set_a, exists_a)?;
-        let now = !matches!(candidate, IndexCandidate::Deleted { .. }) && member(&set_b, exists_b)?;
-        let side = if now { &set_b } else { &set_a };
-        let in_scope = was || now;
-        stats.scope_ms += scope_started.elapsed().as_millis();
-        if !in_scope {
-            continue;
-        }
-        stats.in_scope += 1;
-        let classify_started = Instant::now();
-        let outcome = match candidate {
-            IndexCandidate::Modified { .. } if !now => Some((DiffStatus::Deleted, UnitVersionImpact::Tombstone)),
-            IndexCandidate::Modified { .. } if !was => Some((DiffStatus::Added, UnitVersionImpact::Delivery)),
-            IndexCandidate::Inserted { .. } => {
-                Some((DiffStatus::Added, UnitVersionImpact::Delivery))
-            }
-            IndexCandidate::Deleted { .. } => {
-                Some((DiffStatus::Deleted, UnitVersionImpact::Tombstone))
-            }
-            IndexCandidate::Modified { .. } => match modified_impact(&set_a, &set_b, other, b) {
-                Ok(None) if attributes.is_some() => {
-                    let changed = has_visible_change(attributes.unwrap(), &sets, (&set_a, a), (&set_b, b), other)?;
-                    changed.then_some((DiffStatus::Noop, UnitVersionImpact::Noop))
-                }
-                Ok(operation) => status_of(operation),
-                Err(reason) => {
-                    warnings.push(format!("{}：{reason}，按重生成记", refno_text(other)));
-                    Some((DiffStatus::Modified, UnitVersionImpact::Mesh))
-                }
-            },
-        };
-        stats.classify_ms += classify_started.elapsed().as_millis();
-        let Some((status, impact)) = outcome else {
-            continue;
-        };
-        let element = side.element(other);
-        let noun = element.element_type().ok();
-        let unit = match resolve_unit_root(side, other, &unit_types) {
-            Ok(unit) => unit,
-            Err(reason) => {
-                warnings.push(format!("解 {} 的所属单元失败：{reason}", refno_text(other)));
-                None
-            }
-        };
-        if let Some((root, _)) = &unit {
-            unit_names
-                .entry((root.word0, root.word1))
-                .or_insert_with(|| side.element(*root).stored_name().ok().flatten());
-        }
-        classified.push(Classified { refno: other, noun, status, impact, unit, });
-    }
-
-    let mut elements = StatusCounts::default();
-    let rows: Vec<(Option<(RefNo, String)>, DiffRow)> = classified
-        .into_iter()
-        .map(|item| {
-            elements.bump(item.status);
-            (
-                item.unit,
-                DiffRow {
-                    refno: refno_text(item.refno),
-                    noun: item.noun,
-                    status: item.status,
-                    impact: item.impact,
-                    is_node: item.refno == refno,
-                },
-            )
-        })
-        .collect();
-    let groups = group_rows(rows, &unit_names);
-    let changed_units = groups
-        .iter()
-        .filter(|group| group.unit_root.is_some() && group.geometry_changed)
-        .count();
-
-    // 范围内单元总数
-    let mut units = UnitTally { changed: changed_units, unchanged: 0, total: 0, complete: true, };
-    match scope {
-        DiffScope::SelfOnly => {
-            let side = if exists_b { &set_b } else { &set_a };
-            units.total = match resolve_unit_root(side, refno, &unit_types) {
-                Ok(Some(_)) => 1,
-                Ok(None) => 0,
-                Err(reason) => {
-                    warnings.push(format!("解节点所属单元失败：{reason}"));
-                    0
-                }
-            };
-        }
-        DiffScope::Subtree => {
-            let side = if exists_b { &set_b } else { &set_a };
-            let walk_started = Instant::now();
-            let (total, walked, complete) = count_units_in_subtree(side, refno, &unit_types);
-            stats.subtree_walk_ms = walk_started.elapsed().as_millis();
-            stats.subtree_elements = walked;
-            units.total = total;
-            units.complete = complete;
-            if !complete {
-                warnings.push(format!(
-                    "子树超过 {MAX_SUBTREE_WALK} 个元素没数完，单元总数只算到已枚举的部分"
-                ));
-            }
-            // 删掉的单元在 B 侧数不到，补进总数
-            let deleted_units = groups
-                .iter()
-                .filter(|group| {
-                    group.unit_root.is_some()
-                        && group.rows.iter().any(|row| {
-                            row.status == DiffStatus::Deleted
-                                && Some(&row.refno) == group.unit_root.as_ref()
-                        })
-                })
-                .count();
-            units.total += deleted_units;
+    use super::history_sessions::Snapshot;
+    use super::history_manifest::{revision, check_geometry_revision};
+    use compare::{Comparison, Endpoint, Evidence};
+    let rev = revision(source_file)?;
+    let types = configured_delivery_unit_types();
+    let mut left = Snapshot::new(service, set_a, dbnum, a, &rev,
+        chain[pos_a].local_time().map(|t| t.timestamp()));
+    let mut right = Snapshot::new(service, set_b, dbnum, b, &rev,
+        chain[pos_b].local_time().map(|t| t.timestamp()));
+    let walk = Instant::now();
+    let x = Endpoint::live(&mut left, refno, scope, &types)?;
+    let y = Endpoint::live(&mut right, refno, scope, &types)?;
+    stats.subtree_elements = x.records.len() + y.records.len();
+    stats.subtree_walk_ms = walk.elapsed().as_millis();
+    let candidates: HashSet<_> = window.diff.changes.iter().map(|c| c.refno()).collect();
+    let mut moved_above = x.ancestors != y.ancestors;
+    for id in x.ancestors.intersection(&y.ancestors) {
+        if candidates.contains(id) && super::element_versions::ancestor_placement_changed(
+            &left.set, &right.set, *id).map_err(|e| UnitVersionsError::new("HISTORY_INCOMPLETE", e))? {
+            moved_above = true;
         }
     }
-    units.unchanged = units.total.saturating_sub(units.changed);
-
+    let classify = Instant::now();
+    let Comparison { groups, elements, units } = compare::compare(
+        refno, &x, &y, moved_above, &mut stats, |id, old, new, structural| {
+            if started.elapsed() > COMPUTE_BUDGET {
+                return Err(UnitVersionsError::new("COMPUTATION_TIMEOUT", "历史差异摘要计算超时"));
+            }
+            if !structural && !candidates.contains(&id)
+                && aios_e3d_record::refno_route::refno_dbnum_of(id) == Some(dbnum) {
+                return Ok(Evidence { impact: None, partial: false, unknown: false });
+            }
+            Evidence::live(&left, &right, &sets, attributes, id, old, new, structural)
+        })?;
+    stats.classify_ms = classify.elapsed().as_millis();
+    stats.in_scope = elements.added + elements.deleted + elements.modified + elements.noop;
+    if stats.partial_attributes > 0 {
+        warnings.push(format!("{} 条记录的属性不完整，仅比较可读项", stats.partial_attributes));
+    }
+    left.verify()?;
+    right.verify()?;
+    check_geometry_revision(service, dbnum, &rev)?;
+    let changed_units = units.changed;
     let threshold = confirm_threshold_units();
     let (needs_confirm, estimated_projections) = confirm_gate(changed_units, threshold);
     stats.sets_built = sets.built;

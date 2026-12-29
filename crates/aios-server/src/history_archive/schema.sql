@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS hist.sessions(generation VARCHAR,chain_pos BIGINT,ses
 CREATE TABLE IF NOT EXISTS hist.element_changes(generation VARCHAR,sesno BIGINT,ordinal BIGINT,refno VARCHAR,noun VARCHAR,kind VARCHAR,name VARCHAR,details VARCHAR,summary VARCHAR);
 CREATE TABLE IF NOT EXISTS hist.model_checkpoints(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,is_full BOOLEAN,payload VARCHAR);
 CREATE TABLE IF NOT EXISTS hist.mesh_assets(generation VARCHAR,sesno BIGINT,mesh_id VARCHAR,digest VARCHAR);
-CREATE TABLE IF NOT EXISTS hist.source_dependencies(generation VARCHAR,sesno BIGINT,source_pins VARCHAR);
+CREATE TABLE IF NOT EXISTS hist.source_dependencies(generation VARCHAR,sesno BIGINT,source_pins VARCHAR,snapshot VARCHAR,prefix_digest VARCHAR);
 CREATE TABLE IF NOT EXISTS hist.archive_batches(generation VARCHAR,sesno BIGINT,revision VARCHAR,committed_at TIMESTAMPTZ,logical_bytes BIGINT);
 CREATE TABLE IF NOT EXISTS hist.archive_enabled(dbnum BIGINT);
 CREATE TABLE IF NOT EXISTS hist.attribute_changes(generation VARCHAR,chain_pos BIGINT,sesno BIGINT,refno VARCHAR,ordinal BIGINT,details VARCHAR);

@@ -189,6 +189,26 @@ impl ServiceCalculator {
             Err(error) => return Err(compute_error(error, dbnum, unit, sesno)),
         };
 
+        Self::project(service, dbnum, sesno, snapshot, cancel)
+    }
+
+    pub(crate) fn compute_frozen(
+        service:&E3dModelService, set:&Arc<e3d_io::db_element::DbSet>,
+        index:&crate::model::source_inputs::SourceIndex, dbnum:u32, unit:RefNo,
+        sesno:u32,cancel:&CancelToken,
+    )->Result<ComputedGeometry,RealtimeError>{
+        if !index.owners.contains_key(&(unit.word0,unit.word1)) {
+            return Err(RealtimeError::new(404,"REFNO_NOT_FOUND","指定保存中不存在该单元"));
+        }
+        let hooks=HistoryHooks::new(cancel.clone(),MAX_HISTORY_ELEMENTS);
+        let mut cache=e3d_model::catalogue::CatalogueMeshCache::default();
+        let snapshot=crate::model::service::generate_snapshot_from_set_with_hooks(set,index,unit,&mut cache,&hooks)
+            .map_err(|e| compute_error(e,dbnum,unit,sesno))?;
+        Self::project(service,dbnum,sesno,snapshot,cancel)
+    }
+
+    fn project(service:&E3dModelService,dbnum:u32,sesno:u32,snapshot:crate::model::service::GeneratedSnapshot,
+        cancel:&CancelToken)->Result<ComputedGeometry,RealtimeError>{
         let projection = crate::model::service::project_historical_records(
             dbnum,
             sesno,
@@ -436,6 +456,36 @@ pub async fn query_realtime_with(
     Ok(conditional_response(cached, &req.if_none_match))
 }
 
+/// Pinned sparse history uses the same clock and evaluator as the full export.
+pub async fn query_frozen(
+    selected: ValidatedRequest, revision:String, primary:u32, anchor:Option<u32>, cancel:CancelToken,
+)->Result<RealtimeOutcome,RealtimeError>{
+    let state=RealtimeHistoryState::global();
+    let worker=cancel.clone();
+    run_blocking(state.timeout,&cancel,move ||{
+        use crate::history::{archive_capture::HistorySourceSnapshot,history_manifest::{check_geometry_revision,validate_units}};
+        let incomplete=|e:anyhow::Error|RealtimeError::new(503,"HISTORY_INCOMPLETE",format!("{e:#}"));
+        let svc=source_service().map_err(incomplete)?;
+        let n=selected.dbnum;
+        let unit=selected.unit;
+        let at=match selected.selector {
+            RealtimeSelector::Sesno(v)=>v,
+            other=>resolve_session(&unit_version_rows(n,unit)?,&other)?.0,
+        };
+        validate_units(&svc,n,&[unit],at,&revision)?;
+        let primary_at=if n==primary {
+            if anchor.is_some_and(|v|v!=at){return Err(RealtimeError::new(409,"SOURCE_CHANGED","主库保存号不符"));}
+            at
+        }else{anchor.ok_or_else(||RealtimeError::new(503,"HISTORY_INCOMPLETE","跨库历史几何缺少主库保存号"))?};
+        let _slot=match state.gate.try_acquire(){Ok(p)=>p,Err(b)=>return Ok(RealtimeOutcome::Busy(b))};
+        let mut view=HistorySourceSnapshot::new(&svc,primary,primary_at).map_err(incomplete)?;
+        let item=view.compute(&svc,n,at,unit,&worker).map_err(incomplete)?;
+        view.proof().map_err(incomplete)?;
+        check_geometry_revision(&svc,n,&revision)?;
+        Ok(RealtimeOutcome::Body(item))
+    }).await
+}
+
 async fn run_blocking<T: Send + 'static>(
     timeout: Duration,
     cancel: &CancelToken,
@@ -475,7 +525,7 @@ fn conditional_response(cached: Arc<CachedHistoryResponse>, tags: &[String]) -> 
     }
 }
 
-fn encode_geometry(
+pub(crate) fn encode_geometry(
     key: &RealtimeCacheKey,
     session_time: Option<String>,
     computed: ComputedGeometry,

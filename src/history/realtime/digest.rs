@@ -135,6 +135,9 @@ pub(crate) fn fingerprint_of(design_file: &Path, pins: &[DbPin]) -> anyhow::Resu
     ordered.sort_by(|a, b| (a.dbnum, &a.file).cmp(&(b.dbnum, &b.file)));
     for pin in ordered {
         let path = pin.file.as_os_str().to_string_lossy();
+        hash.update(pin.dbnum.to_be_bytes());
+        hash.update(pin.db_type.as_bytes());
+        hash.update(pin.sesno.unwrap_or(0).to_be_bytes());
         hash.update((path.len() as u64).to_be_bytes());
         hash.update(path.as_bytes());
         match std::fs::metadata(&pin.file) {
@@ -148,6 +151,9 @@ pub(crate) fn fingerprint_of(design_file: &Path, pins: &[DbPin]) -> anyhow::Resu
                 hash.update([1u8]);
                 hash.update(meta.len().to_be_bytes());
                 hash.update(modified.to_be_bytes());
+                if let Ok(f)=aios_e3d_record::frozen_source::FrozenSource::capture_cached(&pin.file){
+                    hash.update(f.identity_digest().as_bytes());
+                }
             }
             Err(_) => hash.update([0u8]),
         }

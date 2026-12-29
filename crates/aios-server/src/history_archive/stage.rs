@@ -189,6 +189,39 @@ impl Staging {
     }
 }
 
+// Do not carry `details` through a partition window or a sort. A compacted
+// DuckLake file may place several hundred MiB of attributes in a single row
+// group. Select the winning (refno, chain_pos) keys first. On allocation
+// pressure retry a disjoint set of hash partitions, never a truncated result.
+fn bounded_rows(
+    db: &mut Engine,
+    key: &str,
+    sql: impl Fn(&str) -> String,
+    mut accept: impl FnMut(String) -> Result<()>,
+) -> Result<()> {
+    let mut parts = vec![(1_u32, 0_u32)];
+    while let Some((count, index)) = parts.pop() {
+        let predicate = if count == 1 {
+            String::new()
+        } else {
+            format!("AND hash({key}) % {count} = {index}")
+        };
+        match db.rows(&sql(&predicate)) {
+            Ok(rows) => {
+                for row in rows {
+                    accept(row)?;
+                }
+            }
+            Err(e) if count < 64 && super::routes::resource_error(&e) => {
+                parts.push((2 * count, index + count));
+                parts.push((2 * count, index));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn load_parts(
     db: &mut Engine,
     g: &str,
@@ -202,39 +235,92 @@ pub(super) fn load_parts(
     ))?;
     ensure!(r.len() == 1, "缺少归档帧或帧重复 {sesno}");
     let mut frame: Value = serde_json::from_str(&r[0])?;
-    let base = format!(
-        "WITH stop AS (SELECT chain_pos AS hi FROM hist.sessions WHERE generation={id} AND sesno={sesno}), start_at AS (SELECT max(chain_pos) AS lo FROM hist.model_checkpoints,stop WHERE generation={id} AND is_full AND chain_pos<=hi)"
-    );
-    let mut select = |table: &str, clause: &str, projection: &str| -> Result<Vec<String>> {
-        db.rows(&format!("{base} SELECT {projection} FROM (SELECT refno,ordinal,details FROM hist.{table}, stop,start_at WHERE generation={id} AND chain_pos BETWEEN lo AND hi {clause} QUALIFY row_number() OVER (PARTITION BY refno ORDER BY chain_pos DESC)=1) WHERE ordinal>=0 ORDER BY ordinal"))
+    let bounds = db.rows(&format!(
+        "SELECT min_pos::VARCHAR || ':' || hi::VARCHAR FROM (
+           SELECT max(c.chain_pos) AS min_pos, s.chain_pos AS hi
+           FROM hist.sessions s JOIN hist.model_checkpoints c ON c.generation=s.generation
+             AND c.chain_pos<=s.chain_pos AND c.is_full
+           WHERE s.generation={id} AND s.sesno={sesno} GROUP BY s.chain_pos)"
+    ))?;
+    ensure!(bounds.len() == 1, "保存 {sesno} 的检查点范围无效");
+    let (lo, hi) = bounds[0].split_once(':').context("检查点范围损坏")?;
+    let (lo, hi) = (lo.parse::<u64>()?, hi.parse::<u64>()?);
+    ensure!(lo <= hi, "检查点顺序异常");
+    let mut load_table = |table: &str, field: &str, filter: &str| -> Result<()> {
+        let mut list = std::collections::BTreeMap::<u64, Value>::new();
+        let mut attrs = serde_json::Map::new();
+        let mut seen = std::collections::HashSet::new();
+        let base = format!("generation={id} AND chain_pos BETWEEN {lo} AND {hi} {filter}");
+        bounded_rows(
+            db,
+            "refno",
+            |part| {
+                format!(
+                    "WITH winners AS (
+                SELECT refno, max(chain_pos) AS chain_pos
+                FROM hist.{table} WHERE {base} {part} GROUP BY refno
+             )
+             SELECT ordinal::VARCHAR || chr(9) || refno || chr(9) || details
+             FROM hist.{table} SEMI JOIN winners USING (refno,chain_pos)
+             WHERE {base} {part} AND ordinal >= 0"
+                )
+            },
+            |raw| {
+                let mut cols = raw.splitn(3, '\t');
+                let n = cols.next().context("缺少序号")?.parse::<u64>()?;
+                let k = cols.next().context("缺少构件号")?;
+                let row: Value = serde_json::from_str(cols.next().context("缺少实体内容")?)?;
+                if field == "attributes" {
+                    ensure!(attrs.insert(k.to_owned(), row).is_none(), "重复属性 {k}");
+                } else {
+                    let key = if field == "units" {
+                        "unit_refno"
+                    } else {
+                        "refno"
+                    };
+                    ensure!(
+                        row[key] == k && seen.insert(k.to_owned()),
+                        "历史对象键不一致或重复 {k}"
+                    );
+                    ensure!(list.insert(n, row).is_none(), "重复实体序号 {n}");
+                }
+                Ok(())
+            },
+        )
+        .with_context(|| format!("保存 {sesno} 读取 {table}，检查点 {lo}..{hi}"))?;
+        frame[field] = if field == "attributes" {
+            Value::Object(attrs)
+        } else {
+            ensure!(
+                list.keys().copied().eq(0..list.len() as u64),
+                "保存 {sesno} 的 {table} 序号不连续"
+            );
+            Value::Array(list.into_values().collect())
+        };
+        Ok(())
     };
     for (field, _, table) in LISTS {
-        let rows = select(table, "", "details")?;
-        frame[field] = Value::Array(
-            rows.iter()
-                .map(|r| serde_json::from_str(r))
-                .collect::<serde_json::Result<_>>()?,
-        );
+        load_table(table, field, "")?;
     }
     if full || attr.is_some() {
-        let filter = match attr {
-            Some(s) => format!("AND refno={}", literal(s)),
-            None => String::new(),
-        };
-        let mut attrs = serde_json::Map::new();
-        for raw in select("attribute_changes", &filter, "refno||':'||details")? {
-            let (k, v) = raw.split_once(':').context("属性行损坏")?;
-            attrs.insert(k.into(), serde_json::from_str(v)?);
-        }
-        frame["attributes"] = Value::Object(attrs);
+        let filter = attr
+            .map(|s| format!("AND refno={}", literal(s)))
+            .unwrap_or_default();
+        load_table("attribute_changes", "attributes", &filter)?;
     }
-    let changes=db.rows(&format!("SELECT details FROM hist.element_changes WHERE generation={id} AND sesno={sesno} ORDER BY ordinal"))?;
-    frame["changes"] = Value::Array(
-        changes
-            .iter()
-            .map(|r| serde_json::from_str(r))
-            .collect::<serde_json::Result<_>>()?,
+    let mut changes = std::collections::BTreeMap::<u64, Value>::new();
+    bounded_rows(db,"ordinal",|part|format!(
+        "SELECT ordinal::VARCHAR || chr(9) || details FROM hist.element_changes WHERE generation={id} AND sesno={sesno} {part}"
+    ),|raw|{
+        let (ordinal,details)=raw.split_once('\t').context("缺少变化序号")?;
+        ensure!(changes.insert(ordinal.parse()?,serde_json::from_str(details)?).is_none(),"重复变化序号");
+        Ok(())
+    }).with_context(||format!("保存 {sesno} 的变化明细"))?;
+    ensure!(
+        changes.keys().copied().eq(0..changes.len() as u64),
+        "变化序号不连续"
     );
+    frame["changes"] = Value::Array(changes.into_values().collect());
     ensure!(frame["sesno"] == sesno, "归档帧标识不匹配");
     Ok(frame)
 }

@@ -1,9 +1,12 @@
 //! Optional local archive of E3D history, independent of the live model store.
+mod batch;
 mod demand;
 mod engine;
 mod identity;
 mod integrity;
+mod maintenance;
 pub(crate) use integrity::HistoricalMeshes;
+pub use maintenance::{backup_archive, restore_archive, verify_archive, verify_source};
 mod scheduler;
 mod stage;
 mod store;
@@ -18,6 +21,7 @@ struct Archive {
     root: PathBuf,
     identity: ServiceIdentity,
     offline: bool,
+    schema_version: u32,
     interval: usize,
     store: Mutex<Store>,
     host: Option<AppState>,
@@ -53,9 +57,12 @@ impl Archive {
                 .map(|s| &s.identity)
                 .or_else(|| preview.as_ref().map(|s| &s.state.identity)),
         )?;
-        let work = scheduler::Work::new(store.subscriptions()?);
+        if host.is_some() {
+            store.recover_queue()?;
+        }
         Ok(Arc::new(Self {
             root: store.root.clone(),
+            schema_version: store.schema_version,
             identity: store.identity.clone(),
             offline: host.is_none() && preview.is_none(),
             demand: Default::default(),
@@ -63,7 +70,7 @@ impl Archive {
             interval,
             store: Mutex::new(store),
             host,
-            work,
+            work: Default::default(),
         }))
     }
     async fn with_store<T: Send + 'static>(
@@ -81,6 +88,10 @@ impl Archive {
         .await
     }
     async fn generations(self: &Arc<Self>) -> Result<Vec<Generation>> {
+        let gate = self.work.maintenance.read().await;
+        if let Some(view) = gate.as_ref() {
+            return Ok(view.generations.clone());
+        }
         self.with_store(Store::generations).await
     }
 }
@@ -167,7 +178,9 @@ pub async fn export(root: PathBuf, dbnum: u32, through: Option<u32>, rebuild: bo
         if through.is_some() && stop < chain.len() && src.sessions.starts_with(&chain) {
             anyhow::bail!("指定终点早于已归档版本，请使用原有归档查询历史");
         }
-        if scheduler::can_append(&g, &chain, &src, stop) {
+        if scheduler::can_append(&g, &chain, &src, stop)
+            && archive_capture::prefix_matches(dbnum, &chain, &db.proofs(&g.generation)?)?
+        {
             let prior = db.load(&g.generation, g.last_sesno)?;
             if g.source_revision == src.revision
                 || scheduler::equivalent_tail(

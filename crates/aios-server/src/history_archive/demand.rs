@@ -23,7 +23,7 @@ use aios_database::{
 use anyhow::{Context, Result, ensure};
 use axum::{
     body::{Body, to_bytes},
-    extract::{Query, Request},
+    extract::Request,
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -159,7 +159,56 @@ impl Entry {
         }
     }
 }
+/// DuckLake keeps small transactions inline. Account for both many small
+/// inserts and a few large payloads. Only count committed writes, and never
+/// perform maintenance in the user's transaction or on a read-only archive.
+#[derive(Default)]
+pub(super) struct WriteBudget {
+    reopen_pending: bool,
+    rows: usize,
+    bytes: usize,
+    flushed: usize,
+    failures: usize,
+}
+impl WriteBudget {
+    const ROW_LIMIT: usize = 512;
+    const BYTE_LIMIT: usize = 64 * 1024 * 1024;
+    // On reopen the previous process may have used its entire budget.
+    // Keep existing hits available; flush before the first new write.
+    pub(super) fn defer_existing(&mut self) {
+        self.reopen_pending = true;
+    }
+    fn record(&mut self, bytes: usize) {
+        self.rows = self.rows.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+    fn due(&self) -> bool {
+        self.reopen_pending || self.rows >= Self::ROW_LIMIT || self.bytes >= Self::BYTE_LIMIT
+    }
+    fn flushed(&mut self) {
+        self.reopen_pending = false;
+        self.rows = 0;
+        self.bytes = 0;
+        self.flushed += 1;
+    }
+    fn status(&self) -> Value {
+        json!({"reopen_pending":self.reopen_pending,"writes_since_flush":self.rows,"bytes_since_flush":self.bytes,
+            "flushes":self.flushed,"flush_errors":self.failures,
+            "max_writes":Self::ROW_LIMIT,"max_bytes":Self::BYTE_LIMIT})
+    }
+}
+
 impl Store {
+    pub(super) fn flush_pending(&mut self) -> Result<()> {
+        ensure!(!self.read_only, "只读历史不能刷新");
+        if let Err(error) = self.db.exec("CALL ducklake_flush_inlined_data('hist')") {
+            self.budget.failures += 1;
+            return Err(error.context("归档内联数据落盘失败"));
+        }
+        self.budget.flushed();
+        Ok(())
+    }
+
     fn cached(&mut self, key: &str) -> Result<Option<Entry>> {
         let rows = self.db.rows(&format!(
             "SELECT to_json(struct_pack(payload:=payload,headers:=headers,meshes:=meshes,digest:=digest))
@@ -199,6 +248,10 @@ impl Store {
         p: &Params,
         entry: &Entry,
     ) -> Result<()> {
+        // Retry a failed post-commit flush before accepting further writes.
+        if self.budget.due() {
+            self.flush_pending()?;
+        }
         let headers = serde_json::to_string(&entry.headers)?;
         let meshes = serde_json::to_string(&entry.meshes)?;
         let checksum = digest(&entry.body, &headers, &meshes);
@@ -238,7 +291,17 @@ impl Store {
             ))?;
             db.exec(&insert)
         })?;
-        self.registry.register(&entry.meshes)
+        self.budget
+            .record(entry.body.len() + headers.len() + meshes.len());
+        self.registry.register(&entry.meshes)?;
+        if self.budget.due()
+            && let Err(e) = self.flush_pending()
+        {
+            // The entry is already durable. Do not turn it into a client
+            // retry or a second insert. Leave maintenance debt visible.
+            log::warn!("历史缓存已提交，待重试落盘：{e:#}");
+        }
+        Ok(())
     }
 }
 fn digest(body: &str, headers: &str, meshes: &str) -> String {
@@ -246,6 +309,7 @@ fn digest(body: &str, headers: &str, meshes: &str) -> String {
 }
 impl Archive {
     pub(super) async fn demand_status(self: &Arc<Self>) -> Result<Value> {
+        let maintenance = self.with_store(|db| Ok(db.budget.status())).await?;
         let routes = self.with_store(|db| {
             let sql = "SELECT to_json(struct_pack(dbnum:=dbnum,route:=route,entries:=count(*),
                            sessions:=list(DISTINCT sesno ORDER BY sesno) FILTER(WHERE sesno IS NOT NULL)))
@@ -253,38 +317,43 @@ impl Archive {
             db.db.rows(sql)?.iter().map(|s| Ok(serde_json::from_str::<Value>(s)?)).collect::<Result<Vec<_>>>()
         }).await?;
         Ok(
-            json!({"hits":self.demand.hits.load(Ordering::Relaxed),"generated":self.demand.writes.load(Ordering::Relaxed),"mesh_repairs":self.demand.repairs.load(Ordering::Relaxed),"routes":routes}),
+            json!({"maintenance":maintenance,"hits":self.demand.hits.load(Ordering::Relaxed),"generated":self.demand.writes.load(Ordering::Relaxed),"mesh_repairs":self.demand.repairs.load(Ordering::Relaxed),"routes":routes}),
         )
+    }
+    async fn pass_through(&self, req: Request, next: Option<Next>) -> Result<Response, ApiError> {
+        // Pinned batch items are evaluated directly; there is no live continuation.
+        Ok(next
+            .ok_or_else(|| ApiError::bad_request("批量历史请求缺少钉点"))?
+            .run(req)
+            .await)
     }
     pub(super) async fn demand_query(
         self: &Arc<Self>,
         path: String,
         p: Params,
         mut req: Request,
-        next: Next,
+        next: impl Into<Option<Next>>,
     ) -> Result<Response, ApiError> {
         self.identity.validate(
             p.get("project").map(String::as_str),
             p.get("mdb").map(String::as_str),
             p.get("namespace").map(String::as_str),
         )?;
-        if Query::<Vec<(String, String)>>::try_from_uri(req.uri())
-            .map_or(true, |q| q.0.len() != p.len())
-        {
-            return Err(ApiError::bad_request("历史参数重复或无效"));
-        }
         let dbnum = handlers::parse_dbnum_param(p.get("dbnum").map(String::as_str))?;
         let preview = self.preview.as_ref();
         if path == "model/history/geometry/batch" {
-            return Ok(next.run(req).await);
+            if preview.is_some() {
+                return Err(ApiError::bad_request("按需历史仅支持逐单元钉点读取"));
+            }
+            return Ok(self.pass_through(req, next.into()).await?);
         }
         if preview.is_none() && path == GEOMETRY && !p.contains_key("manifest_revision") {
             // Unpinned scrub reads have their own cache and conditional semantics.
-            return Ok(next.run(req).await);
+            return Ok(self.pass_through(req, next.into()).await?);
         }
         let (rev, mesh_dir) = match blocking(move || demand_source(dbnum)).await {
             Ok(v) => v,
-            Err(_) if preview.is_none() => return Ok(next.run(req).await),
+            Err(_) if preview.is_none() => return Ok(self.pass_through(req, next.into()).await?),
             Err(e) => return Err(unavailable(e)),
         };
         if let Some(view) = preview {
@@ -355,17 +424,21 @@ impl Archive {
                     )
                     .map_err(unavailable);
             }
-            Err(e) if preview.is_some() || path == GEOMETRY => return Err(unavailable(e)),
+            Err(e)
+                if preview.is_some() || path == GEOMETRY || super::routes::resource_error(&e) =>
+            {
+                return Err(unavailable(e));
+            }
             Err(e) => {
                 log::warn!("按需历史读取失败：{e:#}");
-                return Ok(next.run(req).await);
+                return Ok(self.pass_through(req, next.into()).await?);
             }
             _ => (),
         }
         let root = self.root.clone();
         if let Err(e) = blocking(move || store::check_capacity(&root)).await {
             if preview.is_none() && path != GEOMETRY {
-                return Ok(next.run(req).await);
+                return Ok(self.pass_through(req, next.into()).await?);
             }
             log::warn!("按需缓存空间检查未通过：{e:#}");
             return Err(ApiError::coded(
@@ -375,7 +448,29 @@ impl Archive {
             ));
         }
         let conditional = req.headers_mut().remove(header::IF_NONE_MATCH);
-        let resp = next.run(req).await;
+        let source = preview.map(|v| v.dbnum).unwrap_or(dbnum);
+        let anchor = p
+            .get("archive_sesno")
+            .map(|v| v.parse::<u32>())
+            .transpose()
+            .map_err(|_| ApiError::bad_request("无效的主库保存号"))?;
+        let resp = if path == GEOMETRY {
+            let query=axum::extract::Query::<aios_database::history::realtime::RealtimeQueryParams>::try_from_uri(req.uri())
+                .map_err(|_|ApiError::bad_request("几何参数不正确"))?.0;
+            let selected = aios_database::history::realtime::validate_request(&query)
+                .map_err(|e| handlers::realtime_error(e.into()))?;
+            let cancel = aios_database::history::cancel::CancelToken::new();
+            let _guard = aios_database::history::cancel::CancelOnDrop(cancel.clone());
+            let revision = rev.clone();
+            let outcome = aios_database::history::realtime::query::query_frozen(
+                selected, revision, source, anchor, cancel,
+            )
+            .await
+            .map_err(handlers::realtime_error)?;
+            handlers::realtime_response(outcome)
+        } else {
+            self.pass_through(req, next.into()).await?
+        };
         if resp.status() != StatusCode::OK {
             return Ok(resp);
         }
@@ -426,6 +521,7 @@ impl Archive {
                             Some(&db.registry),
                         )?;
                         entry.meshes = Assets::new(staged, dbnum, &rev, &value)?;
+                        entry.meshes.anchor(source, anchor);
                     }
                     db.remember(&key, dbnum, &rev, &path, &p, &entry)
                 })();
@@ -438,7 +534,7 @@ impl Archive {
                 self.demand.writes.fetch_add(1, Ordering::Relaxed);
                 "miss"
             }
-            Err(e) if preview.is_none() && !is_geometry => {
+            Err(e) if preview.is_none() && !is_geometry && !super::routes::resource_error(&e) => {
                 log::warn!("按需历史缓存写入失败：{e:#}");
                 "bypass"
             }
@@ -474,6 +570,28 @@ mod tests {
         assert_eq!(r.headers()["etag"], "\"g:value\"");
         assert!(!r.headers().contains_key("set-cookie"));
         Ok(())
+    }
+
+    #[test]
+    fn flush_budget_covers_row_count_and_payload_size() {
+        let mut q = WriteBudget::default();
+        for _ in 1..WriteBudget::ROW_LIMIT {
+            q.record(1);
+        }
+        assert!(!q.due());
+        q.record(1);
+        assert!(q.due());
+        q.flushed();
+        assert!(!q.due());
+        q.record(WriteBudget::BYTE_LIMIT);
+        assert!(q.due());
+        q.flushed();
+        assert_eq!(q.status()["flushes"], 2);
+        q.defer_existing();
+        assert!(q.due());
+        assert_eq!(q.status()["writes_since_flush"], 0);
+        q.flushed();
+        assert!(!q.due());
     }
 
     #[test]

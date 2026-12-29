@@ -2,9 +2,7 @@
 //! Immutable generations are authoritative and are never repaired here.
 use super::{Archive, blocking, engine::Engine, identity, store};
 use aios_database::history::{
-    archive_capture::demand_source,
-    cancel::CancelToken,
-    realtime::query::{RealtimeCalculator, RealtimeHistoryState, ServiceCalculator},
+    archive_capture::demand_source, cancel::CancelToken, realtime::query::RealtimeHistoryState,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,6 +20,10 @@ pub(super) struct Origin {
     unit: String,
     sesno: u32,
     generator: String,
+    #[serde(default)]
+    primary: Option<u32>,
+    #[serde(default)]
+    anchor: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -31,6 +33,12 @@ pub(super) struct Assets {
     pub origin: Option<Origin>,
 }
 impl Assets {
+    pub fn anchor(&mut self, primary: u32, anchor: Option<u32>) {
+        if let Some(o) = &mut self.origin {
+            o.primary = Some(primary);
+            o.anchor = anchor;
+        }
+    }
     pub fn new(
         hashes: BTreeMap<String, String>,
         dbnum: u32,
@@ -48,6 +56,8 @@ impl Assets {
                 unit: unit.into(),
                 sesno,
                 generator: identity::generator(),
+                primary: None,
+                anchor: None,
             }),
         })
     }
@@ -103,6 +113,8 @@ impl Registry {
                     old.dbnum == src.dbnum
                         && old.revision == src.revision
                         && old.generator == src.generator
+                        && old.anchor == src.anchor
+                        && old.primary == src.primary
                 })
             {
                 slot.origins.push(src);
@@ -168,15 +180,28 @@ fn recover(source: &Origin, key: &str, expected: &str) -> Result<Vec<u8>> {
         .gate()
         .try_acquire()
         .map_err(|_| anyhow::anyhow!("历史几何计算繁忙"))?;
-    let result =
-        ServiceCalculator.compute(source.dbnum, root, source.sesno, &CancelToken::new())?;
+    let service = aios_database::history::historical_model::source_service()?;
+    let primary = source.primary.unwrap_or(source.dbnum);
     ensure!(
-        result.failed == 0
-            && result
-                .instances
-                .iter()
-                .chain(&result.tubes)
-                .any(|x| x["mesh_id"] == key),
+        primary == source.dbnum || source.anchor.is_some(),
+        "缺少外库修复锚点"
+    );
+    let mut frozen = aios_database::history::archive_capture::HistorySourceSnapshot::new(
+        &service,
+        primary,
+        source.anchor.unwrap_or(source.sesno),
+    )?;
+    let response = frozen.compute(
+        &service,
+        source.dbnum,
+        source.sesno,
+        root,
+        &CancelToken::new(),
+    )?;
+    frozen.proof()?;
+    let result: serde_json::Value = serde_json::from_slice(&response.body)?;
+    ensure!(
+        result["stats"]["failed"] == 0 && mesh_keys(&result)?.contains(key),
         "重建未产生目标网格"
     );
     verified(&path, expected)?.context("重新生成网格与原登记摘要不同")

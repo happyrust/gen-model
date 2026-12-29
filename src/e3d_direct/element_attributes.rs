@@ -312,6 +312,9 @@ impl ElementAttributeService {
             extraction,
             explicit_attributes,
         };
+        if let Some(catalog)=set.uda_catalog() {
+            return self.render_with_catalog(snapshot, false, catalog.clone()).map(Some);
+        }
         self.render(snapshot, false).map(Some)
     }
 
@@ -319,10 +322,13 @@ impl ElementAttributeService {
     /// 再补 E3D 会印的类型默认值、UDA 字典 materialize、identity 三行、按名排序去重。
     fn render(
         &self,
-        mut snapshot: DirectElementSnapshot,
+        snapshot: DirectElementSnapshot,
         offer_backup: bool,
     ) -> anyhow::Result<ElementAttributesResponse> {
-        let catalog = self.catalog.get()?;
+        self.render_with_catalog(snapshot,offer_backup,self.catalog.get()?)
+    }
+
+    fn render_with_catalog(&self,mut snapshot:DirectElementSnapshot,offer_backup:bool,catalog:Arc<UdaCatalog>) -> anyhow::Result<ElementAttributesResponse> {
         let mut diagnostics = AttributeDiagnostics {
             catalog_issues: catalog
                 .issues()

@@ -7,7 +7,6 @@ use crate::history::{
     historical_model::source_service,
     history_manifest::{check_geometry_revision, revision},
     history_sessions::Snapshot,
-    realtime::query::{BatchOutcome, query_manifest_geometry_batch},
     unit_versions::UnitVersionImpact,
 };
 use crate::model::{
@@ -28,6 +27,9 @@ pub struct Source {
     pub generation: String,
     pub revision: String,
     pub sessions: Vec<u32>,
+    pub file: PathBuf,
+    pub db_type: String,
+    pub times: Vec<Option<String>>,
     pub mesh_dir: PathBuf,
 }
 
@@ -43,13 +45,20 @@ pub fn inspect(dbnum: u32) -> Result<Source> {
         !sessions.is_empty() && sessions.windows(2).all(|w| w[0] < w[1]),
         "库 {dbnum} 保存链为空或顺序异常"
     );
-    let generation = source.reopen_verified_at(sessions[0])?.identity_digest();
+    // A generation with pre-v2 semantics must never receive v2 change rows.
+    let generation = format!(
+        "inputs-v4:{}",
+        source.reopen_verified_at(sessions[0])?.identity_digest()
+    );
     check_geometry_revision(&service, dbnum, &rev)?;
     Ok(Source {
         generation,
         revision: rev,
         sessions,
         mesh_dir: service.mesh_dir.clone(),
+        file: file.canonicalize()?,
+        db_type: source.db_type().to_owned(),
+        times: stamps.iter().map(SessionStamp::rfc3339).collect(),
     })
 }
 
@@ -182,6 +191,7 @@ fn path_of(e: Option<&Element>) -> Vec<String> {
 }
 
 fn capture_metadata(
+    frozen: &super::HistorySourceSnapshot,
     service: &E3dModelService,
     dbnum: u32,
     stamp: &SessionStamp,
@@ -191,11 +201,11 @@ fn capture_metadata(
     prior: Option<&Value>,
 ) -> Result<(Value, HashSet<String>)> {
     let at = stamp.sesno;
-    let mut sets = SessionSets::open(service, dbnum)?;
+    let sets = SessionSets::open(service, dbnum)?;
     let types = configured_delivery_unit_types();
     let mut view = Snapshot::new(
         service,
-        sets.at(at)?,
+        frozen.set.clone(),
         dbnum,
         at,
         rev,
@@ -207,11 +217,13 @@ fn capture_metadata(
     });
     let mut old = BTreeMap::new();
     let mut before = None;
+    let mut previous_input = None;
     let mut touched = BTreeSet::new();
     if let Some(p) = previous {
+        let input = super::HistorySourceSnapshot::new(service, dbnum, p.sesno)?;
         let mut snap = Snapshot::new(
             service,
-            sets.at(p.sesno)?,
+            input.set.clone(),
             dbnum,
             p.sesno,
             rev,
@@ -240,6 +252,7 @@ fn capture_metadata(
                 touched.insert(id);
             }
         }
+        previous_input = Some(input);
         before = Some(snap);
     } else {
         touched.extend(now.keys().copied());
@@ -308,24 +321,28 @@ fn capture_metadata(
         }
         let values = attributes_at(&view, &sets, reader, id)
             .with_context(|| format!("库 {dbnum} 保存 {at}，读取 {id}"))?;
+        let inputs = crate::history::comparison_inputs::Inputs::read(&view.set, id, &e.noun)
+            .with_context(|| format!("库 {dbnum} 保存 {at}，读取 {id} 的模型输入"))?;
         let diag = serde_json::to_string(&values.diagnostics)?;
         let ix = diagnostics.len();
         let index = *diagnostics.entry(diag).or_insert(ix);
         let encoded = serde_json::to_string(&values.attributes)?;
         attributes.insert(
             key(id),
-            json!({"rows":encoded,"complete":values.complete,"diagnostics":index}),
+            json!({"rows":encoded,"complete":values.complete,"diagnostics":index,"model_inputs":inputs}),
         );
         if !touched.contains(&id) {
             continue;
         }
         let prev = old.get(&id);
+        let mut complete = values.complete;
         let mut moves = false;
         let mut only_attr = false;
         let mut fields = Vec::new();
         let (kind, impact) = if let (Some(p), Some(pv)) = (prev, &before) {
             let record = modified_record(&pv.set, &view.set, id, at).map_err(anyhow::Error::msg)?;
             let prev_attrs = attributes_at(pv, &sets, reader, id)?;
+            complete &= prev_attrs.complete;
             fields = diff_attribute_tables(&prev_attrs.attributes, &values.attributes);
             let changed_owner = e.owner != p.owner;
             let raw = record.as_ref().map(|r| impact_of(r.impact));
@@ -351,6 +368,7 @@ fn capture_metadata(
                 .and_then(|unit| now.get(&unit))
                 .map(|n| n.noun.as_str())
         );
+        change["complete"] = json!(complete);
         change["attributes"] = json!(fields.iter().map(|x| &x.name).collect::<Vec<_>>());
         if prev.is_none() {
             fields = diff_attribute_tables(&[], &values.attributes);
@@ -378,6 +396,7 @@ fn capture_metadata(
         );
         if let Some(pv) = &before {
             let values = attributes_at(pv, &sets, reader, id)?;
+            change["complete"] = json!(values.complete);
             change["delta"] = json!(diff_attribute_tables(&values.attributes, &[]));
         }
         changes.push(change);
@@ -388,10 +407,15 @@ fn capture_metadata(
     }
     if let Some(pv) = &before {
         pv.verify()?;
+        previous_input
+            .as_ref()
+            .context("缺少历史前驱输入")?
+            .proof()?;
     }
     view.verify()?;
     let mut result = json!({"format":1,"dbnum":dbnum,"sesno":at,"previous":previous.map(|p|p.sesno),"revision":rev,
         "session_time":stamp.rfc3339(),"user":stamp.user,"comment":stamp.comment,"sources":view.foreign,"previous_sources":before.as_ref().map(|p|&p.foreign)});
+    result["comparison_schema"] = json!(2);
     result["nodes"] = Value::Array(nodes);
     result["units"] = Value::Array(units);
     result["attributes"] = Value::Object(attributes);
@@ -455,8 +479,11 @@ pub async fn capture_after(
         .position(|s| s.sesno == sesno)
         .context("会话不在源链中")?;
     let generator = crate::model::generator_identity::generator_fingerprint();
+    let mut frozen = super::HistorySourceSnapshot::new(&service, dbnum, sesno)?;
     let prior = prior.filter(|p| {
-        p["format"] == 1
+        frozen.reusable(p)
+            && p["format"] == 1
+            && p["comparison_schema"] == 2
             && p["dbnum"] == dbnum
             && p["revision"] == rev
             && p["generator"] == generator
@@ -466,6 +493,7 @@ pub async fn capture_after(
                 .is_some_and(|i| p["sesno"] == chain[i].sesno)
     });
     let (mut row, reuse) = capture_metadata(
+        &frozen,
         &service,
         dbnum,
         &chain[pos],
@@ -474,6 +502,12 @@ pub async fn capture_after(
         attributes,
         prior,
     )?;
+    for (db, pin) in row["sources"].as_object().context("缺失外库记录")? {
+        frozen.confirm(
+            db.parse()?,
+            u32::try_from(pin["sesno"].as_u64().context("外库保存缺失")?)?,
+        )?;
+    }
     row["source_identity"] = json!(source.identity_digest());
     row["generator"] = json!(generator);
     row["unit_time_from_frame"] = json!(true);
@@ -519,6 +553,7 @@ pub async fn capture_after(
                     .to_string(),
             )
         };
+        check_geometry_revision(&service, db, &version)?;
         for chunk in entries.chunks(16) {
             let ids = chunk
                 .iter()
@@ -529,20 +564,15 @@ pub async fn capture_after(
                         .to_owned()
                 })
                 .collect::<Vec<_>>();
-            let results = query_manifest_geometry_batch(
-                db,
-                at,
-                version.clone(),
-                ids.clone(),
-                CancelToken::new(),
-            )
-            .await
-            .with_context(|| format!("历史模型库 {db} 保存 {at} 单元 {ids:?}"))?;
-            let BatchOutcome::Items(items) = results else {
-                anyhow::bail!("HISTORY_BUSY 历史几何正在使用，请稍后重试")
-            };
-            ensure!(items.len() == chunk.len(), "历史几何数量不完整");
-            for (&i, val) in chunk.iter().zip(items) {
+            let _slot = crate::history::realtime::RealtimeHistoryState::global()
+                .gate()
+                .try_acquire()
+                .map_err(|_| anyhow::anyhow!("HISTORY_BUSY 历史几何繁忙"))?;
+            for (&i, id) in chunk.iter().zip(ids) {
+                let unit = crate::model::service::parse_refno(&id)?;
+                let val = frozen
+                    .compute(&service, db, at, unit, &CancelToken::new())
+                    .with_context(|| format!("历史模型库 {db} 保存 {at} 单元 {id}"))?;
                 let mut body: Value = serde_json::from_slice(&val.body)?;
                 ensure!(
                     body["unit_refno"] == row["units"][i]["unit_refno"]
@@ -595,6 +625,8 @@ pub async fn capture_after(
         );
     }
     row["meshes"] = json!(meshes);
+    row["snapshot"] = frozen.proof()?;
+    super::validate_proof(&row)?;
     check_geometry_revision(&service, dbnum, &rev)?;
     source.reopen_verified()?;
     Ok(row)

@@ -72,7 +72,8 @@ fn failed(e: impl std::fmt::Display) -> Error {
 
 pub(crate) fn revision(file: &Path) -> Result<String, Error> {
     let design = source_fingerprint(file).map_err(failed)?;
-    let sources = super::realtime::source_set_fingerprint(file).map_err(failed)?;
+    let service=source_service().map_err(failed)?;
+    let sources=super::realtime::digest::fingerprint_of(file,&service.pins).map_err(failed)?;
     Ok(format!("{design}-{sources}"))
 }
 

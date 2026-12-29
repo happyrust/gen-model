@@ -28,7 +28,7 @@ struct Api {
     value: unsafe extern "C" fn(*mut RawResult, u64, u64) -> *mut c_char,
     free: unsafe extern "C" fn(Handle),
     destroy: unsafe extern "C" fn(*mut RawResult),
-    _lib: Library,
+    _lib: std::sync::Arc<Library>,
 }
 
 impl Api {
@@ -42,13 +42,24 @@ impl Api {
         // SAFETY: this is an operator-supplied local runtime, never a path from HTTP.
         // Symbols below match the published duckdb.h of the pinned release.
         unsafe {
-            let lib = Library::new(file)?;
+            let lib = std::sync::Arc::new(Library::new(&file)?);
             let version =
                 lib.get::<unsafe extern "C" fn() -> *const c_char>(b"duckdb_library_version")?;
             ensure!(
                 CStr::from_ptr(version()).to_bytes() == b"v1.5.2",
                 "历史归档要求 DuckDB 1.5.2"
             );
+            // DuckLake installs native Windows TLS destructors that call back
+            // into duckdb.dll *after* the last connection has been closed.
+            // Keep a single verified module resident, never a database, writer
+            // lock or connection. Reject runtime swaps within a running process.
+            #[cfg(windows)]
+            {
+                static RUNTIME: std::sync::OnceLock<(std::path::PathBuf, std::sync::Arc<Library>)> =
+                    std::sync::OnceLock::new();
+                let (installed, _) = RUNTIME.get_or_init(|| (file.clone(), lib.clone()));
+                ensure!(installed == &file, "切换 DuckDB 运行库前请重启服务");
+            }
             Ok(Self {
                 open: *lib.get(b"duckdb_open")?,
                 close: *lib.get(b"duckdb_close")?,
@@ -153,7 +164,14 @@ impl Engine {
             ensure!(db.is_file(), "历史目录不存在");
         }
         let uri = format!("ducklake:{}", native_path(&db)?);
-        eng.exec("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET threads=2; SET memory_limit='768MB'; SET preserve_insertion_order=false;")?;
+        let spill = std::env::temp_dir()
+            .canonicalize()
+            .context("临时目录不可用")?;
+        eng.exec(&format!(
+            "SET temp_directory={}",
+            file_sql(&spill.join(format!("aios-history-{}", super::store::unique())))?
+        ))?;
+        eng.exec("SET autoinstall_known_extensions=false; SET autoload_known_extensions=false; SET threads=1; SET memory_limit='768MB'; SET preserve_insertion_order=false;")?;
         eng.exec(&format!(
             "LOAD {}; ATTACH {} AS hist {};",
             file_sql(&ext)?,
@@ -240,6 +258,39 @@ mod tests {
         let mut e = Engine::open(Path::new(&runtime), &path, true)?;
         assert_eq!(e.rows("SELECT x FROM hist.sample;")?, ["one"]);
         assert!(e.exec("DELETE FROM hist.sample").is_err());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "AIOS_DUCKDB_DIR"]
+    fn ducklake_exits_cleanly_with_process_diagnostics() -> Result<()> {
+        const CHILD: &str = "AIOS_TEST_DUCKLAKE_EXIT";
+        if std::env::var_os(CHILD).is_some() {
+            aios_database::process_diagnostics::install_panic_hook();
+            aios_database::process_diagnostics::install_crash_handlers();
+            let root = std::env::current_dir()?;
+            let bin = super::super::store::runtime()?;
+            let mut db = Engine::open(&bin, &root, false)?;
+            db.exec(
+                "CREATE TABLE hist.exit_probe(i INTEGER); INSERT INTO hist.exit_probe VALUES (1)",
+            )?;
+            drop(db);
+            let mut reopened = Engine::open(&bin, &root, true)?;
+            assert_eq!(reopened.rows("SELECT i FROM hist.exit_probe")?, ["1"]);
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "ducklake_exits_cleanly_with_process_diagnostics",
+                "--test-threads=1",
+            ])
+            .current_dir(dir.path())
+            .env(CHILD, "1")
+            .status()?;
+        ensure!(status.success(), "DuckLake 子进程退出异常: {status}");
         Ok(())
     }
 }

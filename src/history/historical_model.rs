@@ -667,6 +667,10 @@ pub(crate) fn source_fingerprint(path: &Path) -> anyhow::Result<String> {
     hash.update(path.as_os_str().to_string_lossy().as_bytes());
     hash.update(meta.len().to_be_bytes());
     hash.update(modified.to_be_bytes());
+    // Same path/length/mtime is not proof of the same database generation.
+    if let Ok(frozen)=aios_e3d_record::frozen_source::FrozenSource::capture(path){
+        hash.update(frozen.identity_digest().as_bytes());
+    }
     Ok(hex::encode(hash.finalize()))
 }
 

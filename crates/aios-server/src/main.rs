@@ -59,6 +59,16 @@ enum Command {
     IncrementVerificationChild,
     /// 起增量服务（不带任何子命令时的默认行为）。
     Serve(ServeArgs),
+    /// 校验本机归档的所有世代，输出 JSON 和中文摘要。
+    HistoryVerify {
+        #[arg(long)] root: PathBuf,
+        /// 额外从指定库逐次独立重算完整保存链（需要可读工程环境）。
+        #[arg(long)] against_source: Option<u32>,
+    },
+    /// 将本机归档的全部已发布世代备份到一个新目录。
+    HistoryBackup { #[arg(long)] root: PathBuf, #[arg(long)] out: PathBuf },
+    /// 从已校验的完整备份恢复到一个新目录。
+    HistoryRestore { #[arg(long)] backup: PathBuf, #[arg(long)] root: PathBuf },
     /// 在配置好的本机源上采集指定库的连续保存链。
     HistoryExport {
         #[arg(long)]
@@ -368,6 +378,23 @@ struct TraceArgs {
     url: Option<String>,
 }
 
+fn history_report(result: anyhow::Result<serde_json::Value>) -> anyhow::Result<()> {
+    match result {
+        Ok(report) => {
+            eprintln!("归档校验完成：{} 个世代，{} 次保存，格式 v{}，{}",
+                report["generations"].as_array().map_or(0, Vec::len),
+                report["sessions"], report["schema_version"],
+                if report["legacy_unverified"] == true { "旧版来源未验证，仅供只读" } else { "归档内部一致" });
+            println!("{report}");
+            Ok(())
+        }
+        Err(err) => {
+            println!("{}", serde_json::json!({"ok":false,"error":format!("{err:#}")}));
+            Err(err)
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).is_none_or(|arg| arg == "serve") {
@@ -400,6 +427,18 @@ fn main() -> anyhow::Result<()> {
                 .build()?
                 .block_on(aios_database::increment_verification::diagnose_in_child());
         }
+        Some(Command::HistoryVerify { root, against_source:Some(dbnum) }) => {
+            let result=tokio::runtime::Builder::new_multi_thread()
+                .enable_all().thread_stack_size(RUNTIME_STACK_SIZE).build()?
+                .block_on(aios_server::history_archive::verify_source(&root,dbnum));
+            return history_report(result);
+        }
+        Some(Command::HistoryVerify { root, against_source:None }) =>
+            return history_report(aios_server::history_archive::verify_archive(&root)),
+        Some(Command::HistoryBackup { root, out }) =>
+            return history_report(aios_server::history_archive::backup_archive(&root, &out)),
+        Some(Command::HistoryRestore { backup, root }) =>
+            return history_report(aios_server::history_archive::restore_archive(&backup, &root)),
         Some(Command::HistoryExport {root,dbnum,through,rebuild}) => {
             return tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
