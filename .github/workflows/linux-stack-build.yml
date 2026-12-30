@@ -369,6 +369,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}\target
       CARGO_BUILD_JOBS: "2"
       RUSTFLAGS: -Z threads=2 -C link-arg=/DEBUG:NONE
+      RUST_MIN_STACK: "16777216"
       RUST_TOOLCHAIN: nightly-2026-08-02
       PROTOC_ARCHIVE_URL: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protoc-35.1-win64.zip
       PROTOC_ARCHIVE_SHA256: 5d3ff218d7d91eea95f7569bcb5a98f3030f8996d44151279d9772edcff76082

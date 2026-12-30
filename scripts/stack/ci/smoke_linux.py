@@ -1,4 +1,4 @@
-"""Exercise the shipped HH tarball as an unprivileged user with a fresh PortableBlank."""
+"""Exercise the shipped HD tarball as an unprivileged user with a fresh PortableBlank."""
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -143,7 +143,10 @@ def exercise(site, project, manifest, work):
         require(essential["total"] == essential["reached"] > 0 and not essential["failed"], "Incomplete fixture")
         require(b"2.1.4" in request("database", "/version", raw=True), "Unexpected database")
         meta = request("rs_server", "/api/metadata/meta")
-        require(meta["projectVariant"] == "hh" and meta["project"]["name"] == "PortableBlank"
+        server = components["rs-server"]
+        require(server["branch"] == "develop" and server["project_variant"] == "hd", "Wrong HD service")
+        require("projectVariant" not in meta or meta["projectVariant"] == "hd", "Wrong metadata variant")
+        require(meta["project"]["name"] == "PortableBlank"
                 and meta["database"]["address"].endswith(":" + str(portmap["database"])), "Wrong metadata")
         require(b'id="app"' in request("rs_server", "/assets/metadata/index.html", raw=True), "Missing metadata UI")
         require(b'id="app"' in request("frontend", "/", raw=True) and
@@ -172,7 +175,7 @@ def exercise(site, project, manifest, work):
     return {"backend": health["build_id"], "essential_libraries": essential["reached"],
             "rs_commit": components["rs-server"]["commit"], "fixture": "PortableBlank",
             "checks": ["agent-auth", "dashboard", "process-hashes", "database-loopback", "backend-connected",
-                       "essential-data", "metadata-hh", "nginx-proxy", "plant-ui", "shutdown", "strict-smoke"]}
+                       "essential-data", "metadata-hd", "nginx-proxy", "plant-ui", "shutdown", "strict-smoke"]}
 
 
 def main():

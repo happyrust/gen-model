@@ -782,6 +782,10 @@ $manifest = [ordered]@{
     files = $files
 }
 if ($selected) { $manifest['project_variant'] = $Variant }
+else {
+    $service = $componentDocs | Where-Object { $_['id'] -eq 'rs-server' } | Select-Object -First 1
+    if ($service -and $service['project_variant']) { $manifest['project_variant'] = $service['project_variant'] }
+}
 if ($null -ne $agentDoc) {
     $manifest['agent'] = $agentDoc
 }

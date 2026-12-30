@@ -1,4 +1,4 @@
-"""Check archive membership and payload bytes before promoting or running an HH package."""
+"""Check archive membership and payload bytes before promoting or running an HD package."""
 
 import json
 import re
@@ -31,11 +31,11 @@ def validate_pins(manifest, commit, config, version):
     for name in ("backend", "rs-server", "plant-ui", "plant3d-web", "stack", "deploy-agent", "deploy-dash"):
         c = components.get(name, {})
         expected = sources[name]["commit"] if name in sources else commit
-        require(c.get("dirty") is False and c.get("version") == config["version"]
+        require(c.get("dirty") is False and c.get("version") == (sources[name]["version"] if name in sources else config["version"])
                 and c.get("commit") == expected, f"Release pin mismatch for {name}")
     backend, server = components["backend"], components["rs-server"]
-    require(server.get("branch") == sources["rs-server"]["branch"] == "hh-develop"
-            and backend.get("project_variant") == server.get("project_variant") == "hh", "Expected HH")
+    require(server.get("branch") == sources["rs-server"]["branch"] == "develop"
+            and backend.get("project_variant") == server.get("project_variant") == "hd", "Expected HD")
     require(backend.get("core_commit") == sources["old-aios-core"]["commit"]
             and backend.get("vendor_commits") == {k: sources[k]["commit"] for k in VENDORS},
             "Vendor pins differ from release inputs")
@@ -147,7 +147,7 @@ def verify_linux(archive, dest, windows_manifest=None):
                 if key not in ("stack", "deploy-agent"):
                     require(c["commit"] == source[key]["commit"], f"Wrong commit for {key}")
                 if key in ("backend", "rs-server"):
-                    require(c["project_variant"] == source[key]["project_variant"] == "hh", "Expected HH")
+                    require(c["project_variant"] == source[key]["project_variant"] == "hd", "Expected HD")
         root = Path(tmp) / "files"
         root.mkdir()
         for name, member in sorted(members.items(), key=lambda pair: pair[1].offset):

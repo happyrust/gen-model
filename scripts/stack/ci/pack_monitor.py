@@ -132,7 +132,7 @@ def make_spec(args):
     transform = read_json(work / "rs-source.json")
     require(rs_rev == args.rs_commit == transform["commit"]
             and transform["provider_sha256"] == sha256(work / "rs-build/src/datacenter/plat_auth.rs"),
-            "rs-server must be built from the selected hh-develop revision")
+            "rs-server must be built from the selected develop revision")
     require(gen_rev == args.commit, "gen-model commit mismatch")
     core_rev = copy_resources(server, args.core, work)
     factory_template(ROOT / "scripts/templates/DbOption.factory.toml", work / "factory.toml")
@@ -159,7 +159,11 @@ def make_spec(args):
         "web-vue": read_json(dash / "web-vue/package.json")["version"],
         "metadata-web": read_json(server / "web/metadata/package.json")["version"],
     }
-    require(set(ensure_versions.values()) == {info["version"]}, f"Component version skew: {ensure_versions}")
+    pins = read_json(STACK / "ci/release-inputs.json")
+    for key, actual in ensure_versions.items():
+        source = "rs-server" if key == "metadata-web" else key
+        expected = pins["sources"][source]["version"] if source in ("rs-server", "plant-ui", "plant3d-web") else pins["version"]
+        require(actual == expected, f"Component version skew: {key} {actual} != {expected}")
     require(b"rs-server-version=" + rs_version.encode() + b"\0" in rs_bytes,
             "rs-server version mismatch")
     require("2.1.4+20250317.45013fc9" in output(runtime / "bin/surreal.exe", "version", cwd=work),
@@ -177,11 +181,11 @@ def make_spec(args):
         components.append(component)
 
     add("backend", info["version"], "模型后端", "gen-model", gen_rev, build_id=info["build_id"],
-        project_variant="hh", core_commit=core_rev, vendor_commits={
+        project_variant="hd", core_commit=core_rev, vendor_commits={
             name: revision(base / "vendor" / name)
             for name in ("e3d-model", "e3d-io", "e3d-attlib", "plant-mbd", "e3d-draft")})
-    add("rs-server", rs_version, "元数据服务", "rs-server", rs_rev, branch="hh-develop",
-        project_variant="hh", credential_provider=transform["credential_provider"], note="平台令牌由站点运行时提供")
+    add("rs-server", rs_version, "元数据服务", "rs-server", rs_rev, branch="develop",
+        project_variant="hd", credential_provider=transform["credential_provider"], note="平台令牌由站点运行时提供")
     add("plant-ui", ui_version, "Plant UI", "plant-ui", ui_rev)
     add("plant3d-web", web_version, "三维网页", "plant3d-web", web_rev)
     add("stack", entry_version, "部署入口", "gen-model", gen_rev)
@@ -192,7 +196,7 @@ def make_spec(args):
     for key, version in (("database", "2.1.4+20250317.45013fc9"), ("nginx", "1.30.5"),
                          ("mosquitto", "2.1.2"), ("vc-redist", "14.44.35211.0")):
         add(key, version, "SurrealDB" if key == "database" else key, archive_sha256=RUNTIME_SHA256)
-    name = f"Plant-Monitor-{args.version}-HH-win64"
+    name = f"Plant-Monitor-{args.version}-HD-win64"
     sources = dict(database_exe=runtime / REQUIRED["database"], backend_exe=backend,
                    rs_server_exe=rs_exe, nginx_exe=runtime / REQUIRED["nginx"],
                    nginx_mime_types=runtime / "bin/nginx/conf/mime.types",
@@ -211,7 +215,7 @@ def make_spec(args):
                 default_ports=dict(database=8009, backend=8022, rs_server=9098, frontend=3100),
                 frontend_version=dict(version=web_version, commit=web_rev,
                                       buildDate=datetime.now(timezone.utc).isoformat()),
-                release_note=f"{args.version} Windows x64 HH 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
+                release_note=f"{args.version} Windows x64 HD 完整包。解压到可写的新目录，双击「开始.cmd」打开部署向导。"
                              "首次准备时自动创建本地数据库密码。请妥善保管站点配置。")
 
 
@@ -262,7 +266,7 @@ def main():
     write_json(path, spec)
     subprocess.run(["pwsh", "-NoProfile", "-File", STACK / "New-StackRelease.ps1", "-Spec", path], check=True)
     package = args.work / "dist" / (spec["package_name"] + ".zip")
-    verify_delivery(package, args.rs_commit, complete=True)
+    verify_delivery(package, args.rs_commit, complete=True, variant="hd")
     tools = make_tools(package, next(c["version"] for c in spec["components"] if c["id"] == "deploy-agent"),
                        read_json(ROOT / "tools/deploy-dash/web-vue/package.json")["version"])
     verify_tools(tools, package)

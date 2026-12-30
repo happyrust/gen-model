@@ -25,7 +25,7 @@ class ReleaseTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.package = self.root / "Plant-Monitor-v1-HH-win64.zip"
+        self.package = self.root / "Plant-Monitor-v1-HD-win64.zip"
 
     def test_published_state_is_checked_independently(self):
         assets = [{"name": "monitor.zip.age", "digest": "sha256:" + COMMIT}]
@@ -64,6 +64,17 @@ class ReleaseTests(unittest.TestCase):
         with patch("prepare_monitor.RUNTIME_SHA256", sha256(self.package)):
             unpack_runtime(self.package, dest)
         self.assertEqual(set(names), {f.relative_to(dest).as_posix() for f in dest.rglob("*") if f.is_file()})
+
+    def test_frontend_build_uses_its_own_commit(self):
+        import build_monitor as build
+
+        web = build.BASE / "plant3d-web"
+        with (patch.object(build, "check_ui"), patch.object(build, "git", return_value=""),
+              patch.object(build, "revision", side_effect=lambda repo: COMMIT if repo == web else "b" * 40),
+              patch.object(build, "run") as run):
+            build.build_web()
+        self.assertEqual([c.kwargs.get("GIT_COMMIT_FULL") for c in run.call_args_list
+                          if c.kwargs.get("cwd") == web and c.args[-1] == "build"], [COMMIT])
 
     def test_backend_build_identity(self):
         info = dict(product="aios-database", profile="release", git_dirty=False,
@@ -105,8 +116,9 @@ class ReleaseTests(unittest.TestCase):
                            "web/pkg/rs-plant-webgl2.js", "web/pkg/rs-plant_bg.wasm", "web/pkg/rs-plant_bg.wasm.br",
                            "web/pkg/rs-plant-webgpu_bg.wasm", "web/pkg/rs-plant-webgpu_bg.wasm.br",
                            "web/virtual-hole/vendor/manifold.wasm", "resource/surreal/common.surql",
-                           "resource/surreal/fn_query_room_code_hh.surql"):
+                           "resource/surreal/fn_query_room_code.surql"):
                 files[prefix + suffix] = b"resource"
+        files[REQUIRED["backend"]] = b"aios-project-variant=hd\0aios-package-build=1.0.0/" + COMMIT.encode() + b"/false\0"
         files["bin/rs-server.exe"] = b"rs-server-commit=" + COMMIT.encode() + b"\0"
         files["stack.default.toml"] = b"[listen]\nloopback_only = false\n"
         files["config/DbOption.factory.toml"] = b'v_user = "db"\nv_password = ""\n'
@@ -121,9 +133,9 @@ class ReleaseTests(unittest.TestCase):
                  for name, body in files.items()}
         components = {key: dict(items[name], id=key, version="1", commit=COMMIT, dirty=False)
                       for key, name in REQUIRED.items() if name in files}
-        components["rs-server"].update(branch="hh-develop", project_variant="hh")
-        components["backend"].update(project_variant="hh")
-        manifest = dict(files=list(items.values()), totals=dict(files=len(items) + 1),
+        components["rs-server"].update(branch="develop", project_variant="hd")
+        components["backend"].update(project_variant="hd", version="1.0.0")
+        manifest = dict(project_variant="hd", files=list(items.values()), totals=dict(files=len(items) + 1),
                         components=list(components.values()), agent=components["deploy-agent"])
         raw = json.dumps(manifest).encode()
         with ZipFile(self.package, "w") as z:
@@ -135,20 +147,20 @@ class ReleaseTests(unittest.TestCase):
 
     def test_full_contract_rejects_incomplete_but_consistently_hashed_zip(self):
         self.make_zip()
-        self.assertGreater(verify_delivery(self.package, COMMIT, complete=True), 60)
-        for name in ("bin/surreal.exe", "bin/nginx/nginx.exe", "bin/mosquitto/mosquitto_passwd.exe",
+        self.assertGreater(verify_delivery(self.package, COMMIT, complete=True, variant="hd"), 60)
+        for name in ("resource/surreal/fn_query_room_code.surql", "bin/surreal.exe", "bin/nginx/nginx.exe", "bin/mosquitto/mosquitto_passwd.exe",
                      "schema/e3d210/binaries/desvir.dat", "web/pkg/rs-plant-webgpu_bg.wasm.br",
                      "rs-server/assets/metadata/assets/index.js", "www/assets/index.js", "bin/msvcp140.dll",
                      "rs-server/resource/公称直径对照表.txt", "resource/ssc_level.xlsx"):
             self.make_zip(remove=name)
             with self.subTest(name=name), self.assertRaises((KeyError, ValueError)):
-                verify_delivery(self.package, COMMIT, complete=True)
+                verify_delivery(self.package, COMMIT, complete=True, variant="hd")
         for change in ({"rs-server/resource/surreal/common.surql": b"stale"},
                        {"www/version.json": b'{"commit":"old"}'}, {"nested/.env.dev": b"test"},
                        {"config/DbOption.factory.toml": b'v_user="db"\nv_password="nonempty"'}):
             self.make_zip(change=change)
             with self.subTest(key=list(change)), self.assertRaises(ValueError):
-                verify_delivery(self.package, COMMIT, complete=True)
+                verify_delivery(self.package, COMMIT, complete=True, variant="hd")
 
     def test_tools_and_publication_are_bound_to_tested_zip(self):
         self.make_zip()

@@ -16,7 +16,7 @@ from prepare_monitor import git, require, revision
 BASE = ROOT.parent
 RS_SOURCE = "https://gitee.com/happydpc/rs-server.git"
 NIGHTLY = "nightly-2026-12-12"
-FEATURES = "project_hh,http_api,rvm_verify,collab_relay"
+FEATURES = "project_hd,http_api,rvm_verify,collab_relay"
 
 
 def run(*cmd, cwd=BASE, **env):
@@ -39,7 +39,7 @@ def checkout_sources():
         run("git", "remote", "add", "origin", url, cwd=dest)
         if repo == "plant-ui":
             run("git", "sparse-checkout", "set", "web/public", cwd=dest)
-        ref = "refs/heads/hh-develop" if repo == "rs-server" else sha
+        ref = "refs/heads/develop" if repo == "rs-server" else sha
         fetch = ["git", "fetch", "--quiet", "--depth=1", "--no-tags"]
         if repo == "plant-ui":
             fetch.append("--filter=blob:none")
@@ -77,7 +77,8 @@ def build_web():
             require(not git(ROOT, "status", "--porcelain", "--untracked-files=no"),
                     "Commit the regenerated dashboard.html before release")
         else:
-            run(npm, "run", "build", cwd=directory, NODE_OPTIONS="--max-old-space-size=6144")
+            run(npm, "run", "build", cwd=directory, NODE_OPTIONS="--max-old-space-size=6144",
+                GIT_COMMIT_FULL=revision(directory))
 
 
 def build_rust(work):
@@ -108,10 +109,10 @@ def build_rust(work):
     tree = subprocess.check_output(["cargo", f"+{NIGHTLY}", "tree", "--locked", "--offline",
                                     *features, "-e", "features", "-i", "aios_core"], cwd=ROOT,
                                    env={**os.environ, **options})
-    require(b'aios_core feature "project_hh"' in tree and b'aios_core feature "project_hd"' not in tree,
+    require(b'aios_core feature "project_hd"' in tree and b'aios_core feature "project_hh"' not in tree,
             "Unexpected model backend features")
     for repo, binary, flags in ((ROOT, "aios-database", features),
-                                (work / "rs-build", "rs-server", ["--no-default-features", "--features", "hh"])):
+                                (work / "rs-build", "rs-server", ["--no-default-features", "--features", "hd"])):
         # Keep just the executable between the two large builds on hosted runners.
         with tempfile.TemporaryDirectory(dir=work) as target:
             run("cargo", f"+{NIGHTLY}", "build", "--release", "--locked", "--offline",

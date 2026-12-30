@@ -69,16 +69,16 @@ class MonitorArchives(unittest.TestCase):
         config = json.loads((CI / "release-inputs.json").read_bytes())
         sources = config["sources"]
         commit = "a" * 40
-        rows = [{"id": key, "version": config["version"], "dirty": False,
+        rows = [{"id": key, "version": sources.get(key, {}).get("version", config["version"]), "dirty": False,
                  "commit": sources.get(key, {"commit":commit})["commit"]}
                 for key in ("backend","rs-server","plant-ui","plant3d-web","stack","deploy-agent","deploy-dash")]
-        rows[0].update(project_variant="hh",core_commit=sources["old-aios-core"]["commit"],
+        rows[0].update(project_variant="hd",core_commit=sources["old-aios-core"]["commit"],
                        vendor_commits={k:sources[k]["commit"] for k in ("e3d-io","e3d-model","e3d-attlib","e3d-draft","plant-mbd")})
-        rows[1].update(branch="hh-develop",project_variant="hh")
+        rows[1].update(branch="develop",project_variant="hd")
         mf={"components":rows,"channel":"release","version":"candidate"}
         validate_pins(mf,commit,config,"candidate")
-        for i, prop, value in [(1,"branch","develop"),(1,"project_variant","hd"),(2,"dirty",True),
-                               (0,"commit","0"*40),(4,"version","old"),(0,"vendor_commits",{})]:
+        for i, prop, value in [(1,"branch","hh-develop"),(1,"project_variant","hh"),(2,"dirty",True),
+                               (0,"commit","0"*40),(1,"version","old"),(4,"version","old"),(0,"vendor_commits",{})]:
             original=rows[i][prop]
             rows[i][prop]=value
             with self.assertRaises(ValueError):

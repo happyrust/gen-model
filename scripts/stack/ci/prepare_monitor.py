@@ -62,7 +62,7 @@ def unpack_runtime(archive, dest):
 
 def export_server(repo, dest, expected):
     """Build from the pinned tree, with the platform credential supplied at runtime only."""
-    require(revision(repo) == expected, "Expected a clean checkout of hh-develop")
+    require(revision(repo) == expected, "Expected a clean checkout of develop")
     dest.mkdir(parents=True, exist_ok=False)
     # Export tracked build inputs; never bundle the checkout or local credentials.
     archive = dest.parent / "rs-source.zip"
