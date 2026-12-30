@@ -260,7 +260,13 @@ runtime_stop() (
     same_start() { return 0; }
     state_forget() { echo FORGOT; }
     kill() { echo "SIGNAL=$1"; }
-    port_owners() { [[ "$scenario" != residue ]] || echo 987; }
+    port_owners() {
+        case "$scenario" in
+            residue) echo 987 ;;
+            draining) if [[ ! -f "$WORK/draining" ]]; then touch "$WORK/draining"; echo 0; fi ;;
+            stuck_owner) echo 42 ;;
+        esac
+    }
     monotonic_cs; DOWN_START=$NOW_CS; DOWN_END=$((NOW_CS + 30))
     stop_service backend false
 )
@@ -271,6 +277,10 @@ check '超时无强停，状态保留' yes "$([[ "$OUT" != *KILL* && "$OUT" != *
 OUT=$(runtime_stop residue 2>&1); CODE=$?
 check '退出后仍有监听时失败' 1 "$CODE"
 contains '明确端口残留' '端口 8022 仍在监听' "$OUT"
+OUT=$(runtime_stop draining 2>&1); CODE=$?
+check '原进程退出后短暂残留的监听能正常释放' 0 "$CODE"
+OUT=$(runtime_stop stuck_owner 2>&1); CODE=$?
+check '原监听一直未消失也受停机期限约束' 1 "$CODE"
 OUT=$(runtime_stop normal 2>&1); CODE=$?
 check '服务退出且端口释放' 0 "$CODE"
 contains '服务退出后清理记录' 'FORGOT' "$OUT"

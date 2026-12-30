@@ -8,8 +8,8 @@
     },
     "plant3d-web": {
       "branch": "main",
-      "commit": "faad8d9fcd95fc4fc58422cb35ce5e14a6990215",
-      "version": "0.6.2"
+      "commit": "4893514a931090412ba9c4756954f548d2676eec",
+      "version": "0.6.3"
     },
     "rs-server": {
       "branch": "develop",

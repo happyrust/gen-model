@@ -1961,10 +1961,18 @@ stop_service() {
     done
     down_trace "$name pid=$pid 已退出，耗时 $(( (NOW_CS - start) * 10 ))ms"
     state_forget "$name" || return 1
-    if [[ -n "$(port_owners "$port")" ]]; then
-        say "  ✗ $title 进程 $pid 已退出，端口 $port 仍在监听，不动其他进程"
-        return 1
-    fi
+    # /proc 状态可能先于监听套接字消失；只等原进程或暂时查不到归属的监听。
+    local owners
+    while true; do
+        owners=$(port_owners "$port") || return 1
+        [[ -n "$owners" ]] || break
+        monotonic_cs
+        if [[ "$owners" != "$pid" && "$owners" != 0 ]] || (( NOW_CS >= end )) || ! remaining_time 10; then
+            say "  ✗ $title 进程 $pid 已退出，端口 $port 仍在监听，不动其他进程"
+            return 1
+        fi
+        sleep "$TIME_LEFT"
+    done
     say "  已停 $title（进程 $pid，端口 $port）"
 }
 
