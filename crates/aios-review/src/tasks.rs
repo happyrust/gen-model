@@ -18,7 +18,6 @@ use axum::{
 };
 use log::{info, warn};
 use serde::{Deserialize, Serialize};
-use tokio::time::{Duration, timeout};
 
 use super::auth::{REVIEW_AUTH_CONFIG, TokenClaims, generate_form_id, review_auth_middleware};
 use super::common::*;
@@ -556,6 +555,17 @@ async fn create_task(
     // 若已有非 deleted 的 review_task 关联同一 form_id，**不再新建**（避免 SJ 驳回回到 sj 节点后
     // - 任务仍在编制节点（sj）→ UPDATE 设计端可编辑字段、重刷 review_form_model、写一条
     // 计划：docs/plans/2026-09-28-review-workflow-defects-fix-plan.md T1（D1 / D1b / D5 / D6）。
+    // 同一进程内两个首存可能同时查空。按单号分桶串行化查重和写入，不随单据数永久增锁。
+    static FIRST_SAVE: [tokio::sync::Mutex<()>; 64] =
+        [const { tokio::sync::Mutex::const_new(()) }; 64];
+    let _save_guard = if form_id_was_provided {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        form_id.hash(&mut hash);
+        Some(FIRST_SAVE[hash.finish() as usize % FIRST_SAVE.len()].lock().await)
+    } else {
+        None
+    };
     if form_id_was_provided {
         match find_active_task_row_by_form_id(form_id.as_str()).await {
             Ok(Some(existing)) => {
@@ -572,17 +582,49 @@ async fn create_task(
             Ok(None) => {}
             Err(e) => {
                 warn!(
-                    "[REVIEW_API.create_task] DEDUP_QUERY_FAIL form_id={} actor_id={} elapsed_ms={} reason={}（继续走 CREATE 路径，不阻塞调用方）",
+                    "[REVIEW_API.create_task] DEDUP_QUERY_FAIL form_id={} actor_id={} elapsed_ms={} reason={}",
                     form_id,
                     claims.user_id,
                     started.elapsed().as_millis(),
                     e
                 );
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(TaskResponse {
+                        success: false,
+                        task: None,
+                        error_message: Some("无法核对已有校审任务，未创建新任务，请稍后重试".to_string()),
+                    }),
+                );
             }
         }
     }
 
-    let sql = r#"
+    // 首存和二次保存共用清单替换逻辑。事务内再次检查活动任务，并与主单一起写入。
+    let sql = format!(
+        r#"
+        BEGIN TRANSACTION;
+        LET $active = SELECT VALUE id FROM review_tasks
+            WHERE form_id = $form_id AND {} LIMIT 1;
+        IF array::len($active) > 0 {{ THROW "REVIEW_TASK_ALREADY_CREATED"; }};
+        LET $forms = SELECT * FROM review_forms WHERE form_id = $form_id LIMIT 1;
+        IF array::len($forms) = 0 {{
+            CREATE review_forms SET
+                form_id = $form_id, project_id = $project_id, user_id = $requester_id,
+                requester_id = $requester_id, source = 'create_task_backfill',
+                status = $form_status, task_created = true, deleted = false,
+                created_at = time::now(), updated_at = time::now();
+        }} ELSE {{
+            IF $forms[0].deleted = true OR $forms[0].status = 'deleted' {{
+                THROW "REVIEW_FORM_DELETED";
+            }};
+            UPDATE review_forms SET
+                project_id = IF string::len($project_id) > 0 THEN $project_id ELSE project_id END,
+                user_id = $requester_id, requester_id = $requester_id, source = 'create_task_backfill',
+                status = $form_status, task_created = true, deleted = false, deleted_at = NONE,
+                updated_at = time::now()
+            WHERE form_id = $form_id;
+        }};
         CREATE ONLY review_tasks SET
             id = $id,
             form_id = $form_id,
@@ -605,8 +647,13 @@ async fn create_task(
             current_node = 'sj',
             workflow_history = [],
             created_at = time::now(),
-            updated_at = time::now()
-    "#;
+            updated_at = time::now();
+        {}
+        COMMIT TRANSACTION;
+        "#,
+        super::platform::REVIEW_TASK_ACTIVE_SQL,
+        REPLACE_FORM_MODELS_SQL,
+    );
 
     let db = match fresh_review_db().await {
         Ok(db) => db,
@@ -624,6 +671,9 @@ async fn create_task(
     let result = await_review_query(
         "review.create_task.insert",
         db.query(sql)
+            .bind(("project_id", claims.project_id.trim().to_string()))
+            .bind(("form_status", derive_review_form_status_from_task_status("draft")))
+            .bind(("model_refnos", distinct_component_refnos(&request.components)))
             .bind(("id", task_id.clone()))
             .bind(("form_id", form_id.clone()))
             .bind(("title", request.title.clone()))
@@ -648,11 +698,11 @@ async fn create_task(
                     .flatten(),
             )),
     )
-    .await;
+    .await
+    .and_then(|response| response.check().map_err(anyhow::Error::from));
 
     match result {
-        Ok(_response) => {
-            // CREATE 成功，无需解析响应（避免 datetime 反序列化问题）
+        Ok(_) => {
             info!(
                 "[REVIEW_API.create_task] OK task_id={} form_id={} actor_id={} elapsed_ms={}",
                 task_id,
@@ -660,57 +710,6 @@ async fn create_task(
                 claims.user_id,
                 started.elapsed().as_millis()
             );
-
-            for refno in distinct_component_refnos(&request.components) {
-                match await_review_query(
-                    "review.form_model.backfill_create",
-                    db.query(
-                        r#"
-                        CREATE ONLY review_form_model SET
-                            form_id = $form_id,
-                            model_refno = $model_refno,
-                            created_at = time::now()
-                        "#,
-                    )
-                    .bind(("form_id", form_id.clone()))
-                    .bind(("model_refno", refno.clone())),
-                )
-                .await
-                {
-                    Ok(_) => {}
-                    Err(error) => warn!(
-                        "Failed to backfill review_form_model after create_task, form_id={}, refno={}: {}",
-                        form_id, refno, error
-                    ),
-                }
-            }
-
-            // `review_forms.project_id` 只认可信来源（token claims 里的 PMS 项目号）；
-            // 旧端在这里传的是 `request.model_name`——前端填的是「数据包名称」，embed-url 建存根时
-            // 写进去的真 project_id 随即被它覆盖（计划 D2 / T2）。claims 无项目号时传空串 =
-            // `review_form.rs` UPDATE 里 `IF string::len(...) > 0` 的「保留现值」语义。
-            match timeout(
-                Duration::from_secs(2),
-                sync_review_form_with_task_status(
-                    form_id.as_str(),
-                    Some(claims.project_id.as_str()),
-                    Some(requester_id.as_str()),
-                    "create_task_backfill",
-                    "draft",
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => warn!(
-                    "Failed to sync review_forms after create_task, form_id={}: {}",
-                    form_id, error
-                ),
-                Err(_) => warn!(
-                    "Timed out syncing review_forms after create_task, form_id={}",
-                    form_id
-                ),
-            }
 
             let task = ReviewTask {
                 clearance_recheck_run: None,
@@ -763,7 +762,7 @@ async fn create_task(
                 Json(TaskResponse {
                     success: false,
                     task: None,
-                    error_message: Some(format!("创建提资单失败: {}", e)),
+                    error_message: Some("创建校审任务失败，请刷新单据后重试".to_string()),
                 }),
             )
         }

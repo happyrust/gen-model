@@ -291,7 +291,7 @@ struct WorkflowMutationWrite {
     form_source: &'static str,
 }
 
-async fn apply_workflow_mutation_transaction(write: WorkflowMutationWrite) -> Result<(), WorkflowSyncActionError> {
+async fn apply_workflow_mutation_transaction(write: WorkflowMutationWrite) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     if !review_workflow_history_schema_ready() {
         warn!(
             "[WORKFLOW_SYNC.mutation] workflow history schema warmup is not ready; continuing without blocking request"
@@ -428,7 +428,33 @@ async fn apply_workflow_mutation_transaction(write: WorkflowMutationWrite) -> Re
         .with_error_code("WORKFLOW_MUTATION_TRANSACTION_FAILED")
     })?;
 
-    Ok(())
+    Ok(write)
+}
+
+impl WorkflowMutationWrite {
+    fn response_next_step(&self) -> Option<String> {
+        match self.next_status {
+            "approved" | "cancelled" => None,
+            _ => Some(self.next_node.clone()),
+        }
+    }
+
+    fn committed_receipt(self) -> SyncWorkflowData {
+        SyncWorkflowData {
+            details_unavailable: Some(true),
+            next_step: self.response_next_step(),
+            task_id: Some(self.task_id),
+            current_node: Some(self.next_node),
+            task_status: Some(self.next_status.to_string()),
+            form_exists: true,
+            form_status: Some(derive_review_form_status_from_task_status(self.next_status)),
+            task_created: Some(true),
+            returned: self.history_action == "return",
+            return_reason: self.return_reason,
+            last_action: Some(self.history_action.to_string()),
+            ..Default::default()
+        }
+    }
 }
 
 /// 旧端 `load_web_public_base_url`（`web_server.public_base_url` / `web_server.backend_url`），
@@ -902,7 +928,7 @@ pub async fn sync_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>)
         if is_query { " (query)" } else { "" }
     );
 
-    let response_next_step = if is_query {
+    let committed = if is_query {
         None
     } else {
         let kind = match parse_workflow_mutation_kind(&request.action) {
@@ -923,7 +949,7 @@ pub async fn sync_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>)
             }
         };
         match apply_workflow_mutation(&request, kind, &precheck).await {
-            Ok(next_step) => next_step,
+            Ok(write) => Some(write),
             Err(error) => {
                 warn!(
                     "[WORKFLOW_SYNC] {} 执行失败 - form_id={}, actor={}, reason={}",
@@ -937,7 +963,8 @@ pub async fn sync_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>)
         }
     };
 
-    let data = match query_workflow_data(&request.form_id, response_next_step.clone()).await {
+    let next_step = committed.as_ref().and_then(WorkflowMutationWrite::response_next_step);
+    let data = match query_workflow_data(&request.form_id, next_step).await {
         Ok(d) => {
             info!(
                 "[WORKFLOW_SYNC] 数据查询完成 - form_id={}, models={}, records={}, comments={}, attachments={}, current_node={:?}, next_step={:?}",
@@ -952,6 +979,19 @@ pub async fn sync_workflow_handler(Json(mut request): Json<SyncWorkflowRequest>)
             d
         }
         Err(e) => {
+            if let Some(write) = committed {
+                warn!("[WORKFLOW_SYNC] 已提交但详情回读失败 form_id={} error={}", request.form_id, e);
+                return (
+                    StatusCode::OK,
+                    Json(SyncWorkflowResponse {
+                        code: 200,
+                        message: "流转已提交，详情暂不可用，请刷新单据，不要重复流转".to_string(),
+                        data: Some(write.committed_receipt()),
+                        error_code: None,
+                        annotation_check: None,
+                    }),
+                );
+            }
             warn!("[WORKFLOW_SYNC] 数据查询失败 - form_id={}, error={}", request.form_id, e);
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1807,7 +1847,7 @@ async fn apply_workflow_mutation(
     request: &SyncWorkflowRequest,
     kind: WorkflowMutationKind,
     precheck: &WorkflowMutationPrecheck,
-) -> Result<Option<String>, WorkflowSyncActionError> {
+) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     match kind {
         WorkflowMutationKind::Active => apply_workflow_active(request, precheck).await,
         WorkflowMutationKind::Agree => apply_workflow_agree(request, precheck).await,
@@ -1836,7 +1876,7 @@ async fn load_review_form_for_mutation(form_id: &str) -> Result<super::types::Re
 async fn apply_workflow_active(
     request: &SyncWorkflowRequest,
     precheck: &WorkflowMutationPrecheck,
-) -> Result<Option<String>, WorkflowSyncActionError> {
+) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
     let next_step = precheck.next_step.as_ref().expect("active precheck requires next_step");
@@ -1875,15 +1915,13 @@ async fn apply_workflow_active(
         history_comment,
         form_source: "workflow_sync_active",
     })
-    .await?;
-
-    Ok(Some(next_step.target_node.clone()))
+    .await
 }
 
 async fn apply_workflow_return(
     request: &SyncWorkflowRequest,
     precheck: &WorkflowMutationPrecheck,
-) -> Result<Option<String>, WorkflowSyncActionError> {
+) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
     let next_step = precheck.next_step.as_ref().expect("return precheck requires next_step");
@@ -1929,15 +1967,13 @@ async fn apply_workflow_return(
         history_comment: Some(return_reason),
         form_source: "workflow_sync_return",
     })
-    .await?;
-
-    Ok(Some(next_step.target_node.clone()))
+    .await
 }
 
 async fn apply_workflow_agree(
     request: &SyncWorkflowRequest,
     precheck: &WorkflowMutationPrecheck,
-) -> Result<Option<String>, WorkflowSyncActionError> {
+) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
     let (
@@ -2008,19 +2044,13 @@ async fn apply_workflow_agree(
         history_comment,
         form_source: "workflow_sync_agree",
     })
-    .await?;
-
-    if current_node == "pz" {
-        Ok(None)
-    } else {
-        Ok(Some(target_node))
-    }
+    .await
 }
 
 async fn apply_workflow_stop(
     request: &SyncWorkflowRequest,
     precheck: &WorkflowMutationPrecheck,
-) -> Result<Option<String>, WorkflowSyncActionError> {
+) -> Result<WorkflowMutationWrite, WorkflowSyncActionError> {
     let task = &precheck.task;
     let current_node = precheck.current_node.clone();
     let stop_reason = request
@@ -2056,9 +2086,7 @@ async fn apply_workflow_stop(
         history_comment: Some(stop_reason),
         form_source: "workflow_sync_stop",
     })
-    .await?;
-
-    Ok(None)
+    .await
 }
 
 // DB queries
@@ -2296,7 +2324,10 @@ fn dominant_records_task_id(records: &[WorkflowRecord]) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn query_workflow_data(form_id: &str, next_step: Option<String>) -> anyhow::Result<SyncWorkflowData> {
+async fn query_workflow_data(
+    form_id: &str,
+    next_step: Option<String>,
+) -> anyhow::Result<SyncWorkflowData> {
     let models = query_workflow_models(form_id).await?;
     let attachments = query_workflow_attachments(form_id).await?;
     let review_form = get_review_form_by_form_id(form_id).await?;
@@ -2375,13 +2406,18 @@ async fn query_workflow_data(form_id: &str, next_step: Option<String>) -> anyhow
                     .collect();
                 Some(json_states)
             }
-            _ => None,
+            Ok(_) => None,
+            Err(error) => {
+                warn!("[WORKFLOW_SYNC] 独立批注状态读取失败 task_id={} error={}", tid, error);
+                anyhow::bail!("读取独立批注状态失败");
+            }
         }
     } else {
         None
     };
 
     Ok(SyncWorkflowData {
+        details_unavailable: None,
         models,
         task_id,
         records,

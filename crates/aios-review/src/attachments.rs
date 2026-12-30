@@ -10,7 +10,7 @@ use std::collections::HashSet;
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Extension, Multipart, Path},
+    extract::{DefaultBodyLimit, Extension, Multipart, Path, Query},
     http::StatusCode,
     middleware,
     response::{IntoResponse, Response},
@@ -93,6 +93,7 @@ fn attachment_error_response(
 #[derive(Debug, Deserialize)]
 struct AttachmentTaskContextRow {
     logical_id: Option<String>,
+    status: Option<String>,
     form_id: Option<String>,
     components: Option<Vec<ReviewComponent>>,
     requester_id: Option<String>,
@@ -111,7 +112,7 @@ const ATTACHMENT_TASK_CONTEXT_BY_ID_SQL: &str = "SELECT record::id(id) AS logica
 /// `ORDER BY` 的字段出现在非 `*` 投影里（旧端 3.x fork 不要求），否则整条报
 /// ``Missing order idiom `created_at` ``、`DELETE /api/review/attachments/{id}` 一律 504——
 /// 行结构体不接这一列，响应形状不变（2026-09-13 R5 复核，护栏 `tests::task_context_by_form_sql_picks_the_earliest_task`）。
-const ATTACHMENT_TASK_CONTEXT_BY_FORM_SQL: &str = "SELECT record::id(id) AS logical_id, form_id, components, requester_id, checker_id, reviewer_id, approver_id, current_node, attachments, created_at \
+const ATTACHMENT_TASK_CONTEXT_BY_FORM_SQL: &str = "SELECT record::id(id) AS logical_id, form_id, components, requester_id, checker_id, reviewer_id, approver_id, current_node, status, attachments, created_at \
      FROM review_tasks WHERE form_id = $form_id AND (deleted IS NONE OR deleted = false) ORDER BY created_at ASC LIMIT 1";
 
 /// 批注截图：`markup|file` 之外的第三种正式附件类型。它不是「用户手工挂的资料」，而是
@@ -733,11 +734,18 @@ async fn upload_attachment(
         .into_response()
 }
 
+#[derive(Deserialize)]
+struct AttachmentDeleteScope {
+    form_id: Option<String>,
+    source_annotation_id: Option<String>,
+}
+
 /// DELETE /api/review/attachments/:attachment_id - 删除附件
 /// 一致性删除：数据库记录 → review_tasks.attachments 投影 → 磁盘文件。
 /// 任一步失败返回明确错误，避免界面显示“已删除”但文件/记录仍残留。
 async fn delete_attachment(
     Extension(claims): Extension<TokenClaims>,
+    Query(scope): Query<AttachmentDeleteScope>,
     Path(attachment_id): Path<String>,
 ) -> Response {
     let started = std::time::Instant::now();
@@ -823,6 +831,22 @@ async fn delete_attachment(
         attachment_row.source_annotation_id.as_deref(),
     );
 
+    // 草稿自动清理必须由服务器核对归属，不能把草稿里携带的附件编号当成删除授权。
+    let scoped_cleanup = scope.form_id.is_some() || scope.source_annotation_id.is_some();
+    if scoped_cleanup && (!annotation_screenshot
+        || form_id.is_none()
+        || scope.form_id.as_deref().map(str::trim) != form_id.as_deref()
+        || scope.source_annotation_id.as_deref().map(str::trim)
+            != attachment_row.source_annotation_id.as_deref().map(str::trim))
+    {
+        return attachment_error_response(
+            StatusCode::CONFLICT,
+            "附件不是本单当前批注的代表截图，已保留".to_string(),
+            "review.attachments.draft_scope",
+            started, form_id.as_deref(), None,
+        );
+    }
+
     // 附件关联任务存在时，强制执行编辑权限（口径同上传）
     let mut task_context: Option<AttachmentTaskContextRow> = None;
     if let Some(fid) = form_id.as_deref() {
@@ -850,6 +874,16 @@ async fn delete_attachment(
         }
     }
 
+    if scoped_cleanup && task_context.as_ref().is_none_or(|task| {
+        matches!(task.status.as_deref(), None | Some("approved" | "cancelled" | "deleted"))
+    }) {
+        return attachment_error_response(
+            StatusCode::CONFLICT,
+            "校审任务不可编辑，已保留截图".to_string(),
+            "review.attachments.draft_readonly",
+            started, form_id.as_deref(), None,
+        );
+    }
     if let Some(task) = task_context.as_ref() {
         if let Some(reason) = attachment_edit_denied_reason(&claims, task, annotation_screenshot) {
             return attachment_error_response(
@@ -863,13 +897,58 @@ async fn delete_attachment(
         }
     }
 
+    if annotation_screenshot {
+        // 确认快照是截图的权威引用；本机可能尚未加载另一位校审人的记录。
+        let references = await_review_query(
+            "review.attachments.confirmed_references",
+            db.query(
+                "SELECT annotations, cloud_annotations, rect_annotations, obb_annotations \
+                 FROM review_records WHERE form_id = $form_id OR task_id = $task_id",
+            )
+            .bind(("form_id", form_id.clone().unwrap_or_default()))
+            .bind(("task_id", task_context.as_ref().and_then(|task| task.logical_id.clone()).unwrap_or_default())),
+        ).await.and_then(|mut response| response.take::<Vec<serde_json::Value>>(0).map_err(anyhow::Error::from));
+        let rows = match references {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!("Cannot verify screenshot references: {}", error);
+                return attachment_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "无法核对已确认截图，已暂停删除".to_string(),
+                    "review.attachments.confirmed_references",
+                    started, form_id.as_deref(), None,
+                );
+            }
+        };
+        let is_referenced = rows.iter().any(|row| {
+            ["annotations", "cloud_annotations", "rect_annotations", "obb_annotations"]
+                .iter().any(|field| row[*field].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        [&item["screenshot"], item].iter().any(|shot| {
+                            ["attachmentId", "attachment_id"].iter().any(|key| {
+                                shot[*key].as_str().map(str::trim) == Some(attachment_id.as_str())
+                            })
+                        })
+                    })
+                }))
+        });
+        if is_referenced {
+            return attachment_error_response(
+                StatusCode::CONFLICT,
+                "代表截图仍被确认记录引用，已保留".to_string(),
+                "review.attachments.confirmed_references",
+                started, form_id.as_deref(), None,
+            );
+        }
+    }
+
     // 1) 删除数据库记录
     if let Err(e) = await_review_query(
         "review.attachments.delete",
         db.query("DELETE review_attachment WHERE file_id = $file_id")
             .bind(("file_id", attachment_id.clone())),
     )
-    .await
+    .await.and_then(|response| response.check().map_err(anyhow::Error::from))
     {
         return attachment_error_response(
             StatusCode::GATEWAY_TIMEOUT,
@@ -1022,6 +1101,7 @@ mod tests {
     fn task_at_jd() -> AttachmentTaskContextRow {
         AttachmentTaskContextRow {
             logical_id: Some("task-1".to_string()),
+            status: Some("submitted".to_string()),
             form_id: Some("F-1".to_string()),
             components: None,
             requester_id: Some("sj".to_string()),
