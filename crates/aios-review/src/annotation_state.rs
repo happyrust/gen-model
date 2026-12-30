@@ -298,20 +298,39 @@ async fn apply_annotation_state(
             );
         }
     };
-    let existing = match await_review_query(
+    // 退回后可继续判定同一任务最近的待确认回复；新一轮设计处理仍从本轮开始。
+    let decision = matches!(action.as_str(), "agree" | "reject");
+    let existing = await_review_query(
         "review.annotation_states.existing",
         db.query(
-            "SELECT * FROM review_annotation_states WHERE record::id(id) = $composite_id LIMIT 1",
+            "SELECT * FROM review_annotation_states \
+             WHERE form_id = $form_id AND task_id = $task_id \
+             AND annotation_type = $annotation_type AND annotation_id = $annotation_id \
+             AND (review_round = $round OR ($decision AND review_round < $round)) \
+             ORDER BY review_round DESC, updated_at DESC LIMIT 1",
         )
-        .bind(("composite_id", composite_id.clone())),
+        .bind(("form_id", form_id.to_string()))
+        .bind(("task_id", task_id.to_string()))
+        .bind(("annotation_type", annotation_type.clone()))
+        .bind(("annotation_id", annotation_id.to_string()))
+        .bind(("round", review_round))
+        .bind(("decision", decision)),
     )
     .await
-    {
-        Ok(mut resp) => {
-            let rows: Vec<AnnotationStateRow> = resp.take(0).unwrap_or_default();
-            rows.into_iter().next()
+    .and_then(|mut response| Ok(response.take::<Vec<AnnotationStateRow>>(0)?.into_iter().next()));
+    let existing = match existing {
+        Ok(row) => row,
+        Err(error) => {
+            warn!("读取批注处理状态失败: {}", error);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApplyAnnotationStateResponse {
+                    success: false,
+                    state: None,
+                    error_message: Some("读取批注处理状态失败，请重试".to_string()),
+                }),
+            );
         }
-        Err(_) => None,
     };
 
     if let Err(msg) = validate_decision_precondition(&action, existing.as_ref()) {
@@ -486,11 +505,11 @@ async fn query_annotation_states(
         q = q.bind(("task_id", tid));
     }
 
-    match await_review_query("review.annotation_states.query", q).await {
-        Ok(mut response) => {
-            let rows: Vec<AnnotationStateRow> = response.take(0).unwrap_or_default();
-            let mut states: Vec<AnnotationStateView> =
-                rows.into_iter().map(state_view_from_row).collect();
+    match await_review_query("review.annotation_states.query", q)
+        .await
+        .and_then(decode_annotation_states)
+    {
+        Ok(mut states) => {
             states.sort_by(|a, b| {
                 b.review_round
                     .cmp(&a.review_round)
@@ -513,7 +532,7 @@ async fn query_annotation_states(
                 Json(QueryAnnotationStatesResponse {
                     success: false,
                     states: None,
-                    error_message: Some(format!("查询批注状态失败: {}", e)),
+                    error_message: Some("查询批注状态失败".to_string()),
                 }),
             )
         }
@@ -660,7 +679,7 @@ async fn compute_review_round(task_id: &str) -> Result<u32, String> {
     .await
     .map_err(|e| format!("计算 review_round 失败: {}", e))?;
 
-    let rows: Vec<ReturnCountRow> = response.take(0).unwrap_or_default();
+    let rows: Vec<ReturnCountRow> = response.take(0).map_err(|e| format!("解析批注轮次失败: {}", e))?;
     let return_count = rows.into_iter().next().and_then(|r| r.count).unwrap_or(0);
     Ok(return_count + 1)
 }
@@ -705,7 +724,13 @@ pub async fn sync_annotation_states_from_snapshot(
     rect_annotations: &[Value],
     obb_annotations: &[Value],
 ) {
-    let review_round = compute_review_round(task_id).await.unwrap_or(1);
+    let review_round = match compute_review_round(task_id).await {
+        Ok(round) => round,
+        Err(error) => {
+            warn!("初始化批注状态时读取轮次失败: {}", error);
+            return;
+        }
+    };
     let existing: HashSet<(String, String)> = match load_annotation_states_by_task(form_id, task_id)
         .await
     {
@@ -824,8 +849,14 @@ pub async fn sync_annotation_states_from_snapshot(
     }
 }
 
-/// 供 `annotation_check` 调用：按 form_id+task_id 查询独立状态表。
-/// 只返回每个 `annotation_id` 的**最新轮次**（`review_round` 最大）状态，
+fn decode_annotation_states(
+    mut response: surrealdb::Response,
+) -> anyhow::Result<Vec<AnnotationStateView>> {
+    let rows: Vec<AnnotationStateRow> = response.take(0)?;
+    Ok(rows.into_iter().map(state_view_from_row).collect())
+}
+
+/// 每个 (annotation_type, annotation_id) 只返回最新轮次的独立状态。
 pub async fn load_annotation_states_by_task(
     form_id: &str,
     task_id: &str,
@@ -854,19 +885,16 @@ pub async fn load_annotation_states_by_task(
     let db = fresh_review_db()
         .await
         .map_err(|e| format!("连接校审数据库失败: {}", e))?;
-    let mut response = await_review_query(
+    await_review_query(
         "review.annotation_states.by_task",
         db.query(sql)
             .bind(("form_id", trimmed_form_id.to_string()))
             .bind(("task_id", trimmed_task_id.to_string())),
     )
     .await
-    .map_err(|e| format!("查询独立批注状态失败: {}", e))?;
-
-    let rows: Vec<AnnotationStateRow> = response.take(0).unwrap_or_default();
-    // 转换为 View 并去重：每个 (annotation_type, annotation_id) 只保留最新轮次
-    let all_states: Vec<AnnotationStateView> = rows.into_iter().map(state_view_from_row).collect();
-    Ok(dedup_latest_round(all_states))
+    .and_then(decode_annotation_states)
+    .map(dedup_latest_round)
+    .map_err(|e| format!("查询独立批注状态失败: {}", e))
 }
 
 /// 供 `soft_delete_review_bundle` 调用：按 form_id 删除所有批注状态。

@@ -656,7 +656,7 @@ async fn load_effective_annotations(
         (StatusCode::INTERNAL_SERVER_ERROR, format!("解析 review_records 失败: {}", error))
     })?;
     let mut annotations: Vec<EffectiveAnnotation> = Vec::new();
-    let mut annotation_index: HashMap<String, usize> = HashMap::new();
+    let mut annotation_index: HashMap<(String, String), usize> = HashMap::new();
 
     for row in rows {
         let bundles = [
@@ -674,56 +674,44 @@ async fn load_effective_annotations(
                     continue;
                 };
                 let next_annotation = build_effective_annotation(annotation_id.clone(), annotation_type, item);
-                if let Some(index) = annotation_index.get(&annotation_id).copied() {
+                let key = (annotation_type.to_string(), annotation_id);
+                if let Some(index) = annotation_index.get(&key).copied() {
                     annotations[index] = next_annotation;
                 } else {
                     let next_index = annotations.len();
                     annotations.push(next_annotation);
-                    annotation_index.insert(annotation_id, next_index);
+                    annotation_index.insert(key, next_index);
                 }
             }
         }
     }
 
-    overlay_independent_states(context, &mut annotations, &annotation_index).await;
-
-    Ok(annotations)
-}
-
-/// Overlay states from the independent `review_annotation_states` table onto
-/// the annotations collected from `review_records`. If an independent state
-/// exists for a given annotation, it takes precedence over the embedded
-async fn overlay_independent_states(
-    context: &AnnotationCheckContext,
-    annotations: &mut [EffectiveAnnotation],
-    annotation_index: &HashMap<String, usize>,
-) {
-    let states = match load_annotation_states_by_task(&context.form_id, &context.task_id).await {
-        Ok(s) => s,
-        Err(e) => {
-            warn!("overlay_independent_states: failed to load states, falling back to embedded: {}", e);
-            return;
-        }
-    };
-
+    // 仅在独立状态查询成功且没有对应行时，才保留快照里的处理状态。
+    let states = load_annotation_states_by_task(&context.form_id, &context.task_id)
+        .await
+        .map_err(|error| {
+            warn!("[ANNOTATION_CHECK] 独立批注状态读取失败 task_id={} error={}", context.task_id, error);
+            (StatusCode::INTERNAL_SERVER_ERROR, "读取独立批注状态失败".to_string())
+        })?;
     for state in states {
-        let key = &state.annotation_id;
-        if let Some(&idx) = annotation_index.get(key) {
+        let key = (state.annotation_type, state.annotation_id);
+        if let Some(&idx) = annotation_index.get(&key) {
             let anno = &mut annotations[idx];
             anno.state =
                 classify_from_independent_state(&state.resolution_status, &state.decision_status);
             anno.updated_at = Some(state.updated_at);
             if !state.updated_by_name.is_empty() {
-                anno.updated_by_name = Some(state.updated_by_name.clone());
+                anno.updated_by_name = Some(state.updated_by_name);
             }
             if !state.updated_by_role.is_empty() {
-                anno.updated_by_role = Some(state.updated_by_role.clone());
+                anno.updated_by_role = Some(state.updated_by_role);
             }
             if state.note.is_some() {
-                anno.note = state.note.clone();
+                anno.note = state.note;
             }
         }
     }
+    Ok(annotations)
 }
 
 fn classify_from_independent_state(resolution_status: &str, decision_status: &str) -> AnnotationGateState {
