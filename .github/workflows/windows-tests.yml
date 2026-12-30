@@ -209,7 +209,20 @@ jobs:
 
       - name: Test Python interfaces
         shell: pwsh
-        run: python -m unittest discover -s tests/python -p "test_*.py" -v
+        run: |
+          $work = (Resolve-Path -LiteralPath $env:GITHUB_WORKSPACE).Path
+          if ($work -notmatch '^[D-Z]:\\' -or (Get-Item -LiteralPath $work).LinkType) { throw 'Expected a non-system workspace' }
+          $tmp = Join-Path $work ("matrix-" + [guid]::NewGuid().ToString('N'))
+          $null = New-Item -ItemType Directory -Path $tmp
+          $env:TEMP = $env:TMP = $env:TMPDIR = $tmp
+          if ([IO.Path]::GetTempPath().TrimEnd('\') -ne $tmp) { throw 'Unexpected temporary path' }
+          $acl = Get-Acl -LiteralPath $tmp
+          $acl.SetAccessRuleProtection($true, $false)
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $acl.SetOwner($sid)
+          $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+          Set-Acl -LiteralPath $tmp -AclObject $acl
+          python -m unittest discover -s tests/python -p "test_*.py" -v
 
       - name: Install Rust nightly
         shell: pwsh
