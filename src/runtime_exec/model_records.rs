@@ -276,6 +276,7 @@ pub fn group_records_body(
             Some((name.clone(), records))
         })
         .collect::<Vec<_>>();
+    let sessions = record_reader::model_sessions(per_root.iter().flat_map(|(_,rows)| rows));
     let page = page_records_across_roots(per_root, cursor, limit);
     let source = match sources.split_first() {
         None => "none",
@@ -311,6 +312,7 @@ pub fn group_records_body(
     if !scope.unresolved.is_empty() {
         body["unresolved"] = Value::Array(unresolved_slots_json(&scope.unresolved));
     }
+    if !sessions.is_empty() { body["model_sessions"] = json!(sessions); }
     body["routes"] = json!(routes);
     body
 }

@@ -1838,3 +1838,7 @@ mod tests {
         assert_eq!(weak_svc2.strong_count(), 0);
     }
 }
+
+#[path = "colour_facts.rs"]
+mod colour_facts;
+pub use colour_facts::colour_facts;

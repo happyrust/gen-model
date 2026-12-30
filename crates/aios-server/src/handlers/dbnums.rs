@@ -1323,6 +1323,10 @@ pub async fn model_records(
     .await
     .map_err(ApiError::from_domain)?;
     let read = read_started.elapsed();
+    let model_sessions = aios_database::model::record_reader::model_sessions(
+        ready_page.iter().flat_map(|page| &page.items)
+            .chain(per_root.iter().flat_map(|(_, rows)| rows)),
+    );
     let page = match ready_page {
         Some(page) => page,
         None => page_records_across_roots(per_root, cursor, limit),
@@ -1353,6 +1357,9 @@ pub async fn model_records(
     let object = payload
         .as_object_mut()
         .expect("model/records payload is a JSON object");
+    if !model_sessions.is_empty() {
+        object.insert("model_sessions".into(), json!(model_sessions));
+    }
     if batch {
         // 批量：回显 `generation_roots`，多一格 `roots`（整批逐根总数，每页都带）。
         object.insert("generation_roots".into(), json!(roots));

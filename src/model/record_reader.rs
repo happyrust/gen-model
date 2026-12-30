@@ -19,7 +19,7 @@ pub async fn records_of_root(
     let packed = root.refno().0 as u64;
     let e3d_root = e3d_io::refno::RefNo::new((packed >> 32) as u32, packed as u32);
     let store = ModelMemoryStore::global();
-    if let Some(records) = overlay_records_of_root(store, e3d_root)? {
+    if let Some((_, records)) = overlay_records_of_root(store, e3d_root)? {
         return Ok(records
             .into_iter()
             .map(|record| projection_record_to_query(record, e3d_root))
@@ -32,7 +32,7 @@ pub async fn records_of_root(
 fn overlay_records_of_root(
     store: &ModelMemoryStore,
     root: e3d_io::refno::RefNo,
-) -> anyhow::Result<Option<Vec<ProjectedGeometry>>> {
+) -> anyhow::Result<Option<(Option<u32>, Vec<ProjectedGeometry>)>> {
     let Some((receipt, mut records)) = store.root_snapshot(ProjectionScope::Current, root) else {
         return Ok(None);
     };
@@ -45,7 +45,20 @@ fn overlay_records_of_root(
     // Match the durable order: inst_relate first, then tubi_relate,
     // each ordered by record id. Eviction must not change cursor offsets.
     sort_overlay_records(&mut records);
-    Ok(Some(records))
+    let session = aios_e3d_record::refno_route::refno_dbnum_of(root)
+        .filter(|&db| {
+            receipt.source_sesno > 0
+                && receipt.model_target.as_ref().map_or_else(
+                    || receipt.published_via != super::durable_root_hydrate::HYDRATED_VIA,
+                    |t| t.design.dbnum == db && t.design.session == receipt.source_sesno,
+                )
+                && records.iter().all(|r| {
+                    r.dbnum == db && r.source_sesno <= receipt.source_sesno
+                        && aios_e3d_record::refno_route::refno_dbnum_of(r.source_refno) == Some(db)
+                })
+        })
+        .map(|_| receipt.source_sesno);
+    Ok(Some((session, records)))
 }
 
 /// 一段隐式管身的身份（方案 B T2，2026-09-22；spec §4.5「`tube`」）：容器就是这条记录的 `refno`（BRAN），加上两端管件与同
@@ -66,6 +79,47 @@ pub struct ModelRecord {
     pub inst: GeomInstQuery,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tube: Option<TubeMeta>,
+    /// Publication evidence travels with the row in-process, never as a per-item API field.
+    #[serde(skip)]
+    pub model_session: Option<u32>,
+}
+
+impl ModelRecord {
+    fn from_projection(
+        record: ProjectedGeometry,
+        root: e3d_io::refno::RefNo,
+        session: Option<u32>,
+    ) -> Self {
+        let tube = record.tube.as_ref().map(|tube| TubeMeta {
+            ordinal: tube.route_ordinal,
+            from: refno_text(tube.from),
+            to: refno_text(tube.to),
+        });
+        Self {
+            inst: projection_record_to_query(record, root),
+            tube,
+            model_session: session,
+        }
+    }
+}
+
+/// Each number must describe every returned row from that DB, including implicit tubes.
+pub fn model_sessions<'a>(
+    records: impl IntoIterator<Item = &'a ModelRecord>,
+) -> std::collections::BTreeMap<u32, u32> {
+    let mut sessions = std::collections::BTreeMap::new();
+    for record in records {
+        let Some(db) = aios_e3d_record::refno_route::refno_dbnum(record.inst.refno.refno()) else {
+            continue;
+        };
+        let actual = record.model_session.unwrap_or_default();
+        let value = sessions.entry(db).or_insert(actual);
+        if *value != actual {
+            *value = 0;
+        }
+    }
+    sessions.retain(|_, s| *s > 0);
+    sessions
 }
 
 /// [`records_of_root`] 的带直段元数据版（`/model/records` 用）：投影路直接来自 `ProjectedTube`；冷读路读 `tubi_relate` 的
@@ -78,17 +132,9 @@ pub async fn model_records_of_root(
     let packed = root.refno().0 as u64;
     let e3d_root = e3d_io::refno::RefNo::new((packed >> 32) as u32, packed as u32);
     let store = ModelMemoryStore::global();
-    if let Some(records) = overlay_records_of_root(store, e3d_root)? {
-        return Ok(records
-            .into_iter()
-            .map(|record| {
-                let tube = record.tube.as_ref().map(|tube| TubeMeta {
-                    ordinal: tube.route_ordinal,
-                    from: refno_text(tube.from),
-                    to: refno_text(tube.to),
-                });
-                ModelRecord { inst: projection_record_to_query(record, e3d_root), tube, }
-            })
+    if let Some((session, records)) = overlay_records_of_root(store, e3d_root)? {
+        return Ok(records.into_iter()
+            .map(|record| ModelRecord::from_projection(record, e3d_root, session))
             .collect());
     }
     durable_model_records_of_root(db, root).await
@@ -101,21 +147,14 @@ pub fn overlay_records_under_node(
     root: e3d_io::refno::RefNo,
     node: e3d_io::refno::RefNo,
 ) -> anyhow::Result<Vec<ModelRecord>> {
-    let Some(records) = overlay_records_of_root(store, root)? else {
+    let Some((session, records)) = overlay_records_of_root(store, root)? else {
         return Ok(Vec::new());
     };
     let packed_node = crate::model::memory_store::packed_refno(node);
     Ok(records
         .into_iter()
         .filter(|record| record.ancestors.contains(&packed_node))
-        .map(|record| {
-            let tube = record.tube.as_ref().map(|tube| TubeMeta {
-                ordinal: tube.route_ordinal,
-                from: refno_text(tube.from),
-                to: refno_text(tube.to),
-            });
-            ModelRecord { inst: projection_record_to_query(record, root), tube, }
-        })
+        .map(|record| ModelRecord::from_projection(record, root, session))
         .collect())
 }
 
@@ -158,6 +197,7 @@ pub(crate) async fn durable_model_records_of_root(
         .into_iter()
         .map(|row| ModelRecord {
             inst: row.inst,
+            model_session: row.model_session,
             tube: None,
         })
         .collect::<Vec<_>>();
@@ -165,7 +205,7 @@ pub(crate) async fn durable_model_records_of_root(
     let mut seen = TubeSeen::new();
     records.extend(tubes.into_iter().map(|row| {
         let tube = tube_identity(&mut seen, &row.inst, row.meta);
-        ModelRecord { inst: row.inst, tube, }
+        ModelRecord { inst: row.inst, tube, model_session: row.model_session }
     }));
     Ok(records)
 }
@@ -202,6 +242,7 @@ impl ShadowedRoots {
 /// 冷读回来的一行：记录本体 + 管身三格（只有 `tubi_relate` 有）。
 struct DurableRow {
     inst: GeomInstQuery,
+    model_session: Option<u32>,
     meta: TubeColumns,
     /// 这一行的祖先链 `anc`。只有要按根让开时才读（[`ShadowedRoots`]），别的读法不带这一格，是空的。
     anc: Vec<i64>,
@@ -214,6 +255,14 @@ struct DurablePageRow {
     /// 这一行的记录 id。翻页的游标只认它，不拿 `refno`（= `in`）去拼：`tubi_relate` 的 id 是 `[分支, 槽位]`，
     /// `in` 里没有槽位；`inst_relate` 的 id 也不保证就是 `in` 的那一串。
     rid: Thing,
+    #[serde(default)]
+    dbnum: Option<u32>,
+    #[serde(default)]
+    model_sesno: Option<u32>,
+    #[serde(default)]
+    input_sha256: Option<String>,
+    #[serde(default)]
+    input_version: Option<String>,
     #[serde(default)]
     tube_from: Option<String>,
     #[serde(default)]
@@ -306,14 +355,35 @@ async fn read_durable_page(
     } else {
         wire.last().map(|row| row.rid.clone())
     };
-    let rows = wire
-        .into_iter()
-        .map(|row| DurableRow {
+    // A durable row can predate its published root. Only the original, verified
+    // model input proves which source session was used. Never use today's MDB.
+    let mut inputs = HashMap::new();
+    let mut rows = Vec::with_capacity(wire.len());
+    for row in wire {
+        let mut model_session = None;
+        if let (Some(dbnum), Some(last), Some(key)) = (row.dbnum, row.model_sesno, row.input_sha256)
+            && last > 0
+            && aios_e3d_record::refno_route::refno_dbnum(row.row.refno.refno()) == Some(dbnum)
+        {
+            let stamp = (dbnum, key, row.input_version);
+            let session = match inputs.entry(stamp) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let (_, key, version) = e.key();
+                    let target = super::geometry_input::read(db, (key, version.as_deref()), dbnum, last)
+                        .await.ok().flatten();
+                    *e.insert(target.map(|t| t.design.session))
+                }
+            };
+            model_session = session.filter(|&s| s >= last);
+        }
+        rows.push(DurableRow {
             inst: row.row,
+            model_session,
             meta: TubeColumns { tube_from: row.tube_from, tube_to: row.tube_to, tube_ordinal: row.tube_ordinal, },
             anc: row.anc.unwrap_or_default(),
-        })
-        .collect();
+        });
+    }
     Ok(DurablePage { rows, next })
 }
 
@@ -387,7 +457,7 @@ fn clone_query(query: &GeomInstQuery) -> GeomInstQuery {
 }
 
 fn clone_record(record: &ModelRecord) -> ModelRecord {
-    ModelRecord { inst: clone_query(&record.inst), tube: record.tube.clone(), }
+    ModelRecord { inst: clone_query(&record.inst), tube: record.tube.clone(), model_session: record.model_session }
 }
 
 #[derive(Default)]
@@ -494,6 +564,7 @@ async fn pull_durable_chunk(
                 .filter(|row| !covered(row))
                 .map(|row| ModelRecord {
                     inst: row.inst,
+                    model_session: row.model_session,
                     tube: None,
                 }),
         );
@@ -521,7 +592,7 @@ async fn pull_durable_chunk(
         if skip {
             continue;
         }
-        progress.records.push(ModelRecord { inst: row.inst, tube, });
+        progress.records.push(ModelRecord { inst: row.inst, tube, model_session: row.model_session });
     }
     match page.next {
         Some(next) => progress.tubi_cursor = Some(next),
@@ -577,17 +648,9 @@ pub async fn model_records_window(
     let packed = root.refno().0 as u64;
     let e3d_root = e3d_io::refno::RefNo::new((packed >> 32) as u32, packed as u32);
     let store = ModelMemoryStore::global();
-    if let Some(records) = overlay_records_of_root(store, e3d_root)? {
-        let owned = records
-            .into_iter()
-            .map(|record| {
-                let tube = record.tube.as_ref().map(|tube| TubeMeta {
-                    ordinal: tube.route_ordinal,
-                    from: refno_text(tube.from),
-                    to: refno_text(tube.to),
-                });
-                ModelRecord { inst: projection_record_to_query(record, e3d_root), tube, }
-            })
+    if let Some((session, records)) = overlay_records_of_root(store, e3d_root)? {
+        let owned = records.into_iter()
+            .map(|record| ModelRecord::from_projection(record, e3d_root, session))
             .collect();
         return Ok(slice_model_records(owned, skip, limit));
     }
@@ -703,6 +766,7 @@ fn durable_page_sql_with(
         DurableTable::InstRelate => (inst_projection(owner), ""),
         DurableTable::TubiRelate => (tubi_projection(owner), ", tube_from, tube_to, tube_ordinal"),
     };
+    projection.push_str(", dbnum, model_sesno, input_sha256, input_version");
     let anc_column = if with_anc {
         projection.push_str(", anc");
         ", anc"
@@ -712,7 +776,7 @@ fn durable_page_sql_with(
     // 游标谓词排在哪儿见 [`durable_scope_reads_from`]。
     let [by_anc, by_owner] = durable_scope_reads_from(table.name(), &projection, packed, owner, cursor);
     format!(
-        "SELECT record_order AS rid{tube_columns}{anc_column}, $this AS row \
+        "SELECT record_order AS rid{tube_columns}, dbnum, model_sesno, input_sha256, input_version{anc_column}, $this AS row \
          FROM array::union(({by_anc} LIMIT {limit}), ({by_owner} LIMIT {limit})) \
          ORDER BY rid LIMIT {limit}"
     )
@@ -889,6 +953,110 @@ mod tests {
             shape,
             tube,
         }
+    }
+
+    fn colour_receipt(session: u32) -> crate::model::memory_store::RootReceipt {
+        use crate::model::types::{ModelFileTarget, ModelTarget};
+        crate::model::memory_store::RootReceipt {
+            source_sesno: session,
+            model_target: Some(ModelTarget {
+                project: "test".into(),
+                design: ModelFileTarget {
+                    dbnum: 8000,
+                    db_type: "DESI".into(),
+                    file: "source".into(),
+                    session,
+                    digest: "design".into(),
+                },
+                catalogue: vec![],
+                template_attlib_digest: "template".into(),
+                generator_fingerprint: "test".into(),
+                tessellation_profile: "test".into(),
+            }),
+            manifest_hash: "manifest".into(),
+            geometry_count: 1,
+            published_line_count: 0,
+            published_via: "regen".into(),
+            room: None,
+        }
+    }
+
+    #[test]
+    fn model_sessions_use_the_same_root_snapshot_and_drop_ambiguous_dbs() {
+        use crate::model::memory_store::{
+            ModelMemoryStore, ProjectionCommit, ProjectionScope, packed_refno,
+        };
+        let store = ModelMemoryStore::default();
+        let root = RefNo::new(24384, 26606);
+        let mut record = projected(ProjectedShape::Baked, None);
+        record.dbnum = 8000;
+        record.ancestors = vec![packed_refno(record.source_refno), packed_refno(root)];
+        let rows = |receipt| {
+            store.commit(
+                ProjectionScope::Current,
+                vec![ProjectionCommit {
+                    receipt: Some((root, receipt)),
+                    upserts: vec![record.clone()],
+                    ..Default::default()
+                }],
+            );
+            super::overlay_records_under_node(&store, root, record.source_refno).unwrap()
+        };
+        let first = rows(colour_receipt(56));
+        let second = rows(colour_receipt(57));
+        assert_eq!(super::model_sessions(&first)[&8000], 56);
+        assert!(
+            serde_json::to_value(&first[0])
+                .unwrap()
+                .get("model_session")
+                .is_none()
+        );
+        assert!(super::model_sessions(first.iter().chain(&second).chain(&first)).is_empty());
+        let mut hydrated = colour_receipt(56);
+        hydrated.model_target = None;
+        hydrated.published_via = "hydrate".into();
+        assert!(super::model_sessions(first.iter().chain(&rows(hydrated))).is_empty());
+        let mut inconsistent = colour_receipt(56);
+        inconsistent.model_target.as_mut().unwrap().design.dbnum = 7997;
+        assert!(super::model_sessions(&rows(inconsistent)).is_empty());
+        assert!(super::model_sessions(&rows(colour_receipt(41))).is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_sessions_verify_the_saved_input_not_the_last_row_change() {
+        use crate::model::{
+            db_adapter::{WriteMode, render_published_records},
+            memory_store::packed_refno,
+        };
+        let db = surrealdb::engine::any::connect("mem://").await.unwrap();
+        db.use_ns("test").use_db("colour_evidence").await.unwrap();
+        let root = RefNo::new(24384, 26606);
+        let mut record = projected(ProjectedShape::Baked, None);
+        record.dbnum = 8000;
+        record.ancestors = vec![packed_refno(record.source_refno), packed_refno(root)];
+        let sql =
+            render_published_records(&[record], WriteMode::Initial, Some(&colour_receipt(56)))
+                .unwrap();
+        db.query(sql).await.unwrap().check().unwrap();
+        let root: RefnoEnum = "24384_26606".into();
+        let rows = super::durable_model_records_of_root(&db, root)
+            .await
+            .unwrap();
+        assert_eq!(super::model_sessions(&rows)[&8000], 56);
+        let window = super::durable_model_records_window(&db, root, 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(super::model_sessions(&window.rows)[&8000], 56);
+        db.query("UPDATE inst_relate SET input_sha256='broken';")
+            .await
+            .unwrap()
+            .check()
+            .unwrap();
+        let unverified = super::durable_model_records_of_root(&db, root)
+            .await
+            .unwrap();
+        assert_eq!(unverified.len(), 1);
+        assert!(super::model_sessions(&unverified).is_empty());
     }
 
     #[test]
@@ -1197,7 +1365,7 @@ mod tests {
                 "外层投出这一行的记录 id 与记录本体: {sql}"
             );
             assert_eq!(
-                sql.contains(" AS rid, tube_from, tube_to, tube_ordinal, $this AS row "),
+                sql.contains(" AS rid, tube_from, tube_to, tube_ordinal, dbnum, model_sesno, input_sha256, input_version, $this AS row "),
                 matches!(table, TubiRelate),
                 "管身行的三格在外层单独投出来，构件行没有: {sql}"
             );

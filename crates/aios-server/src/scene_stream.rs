@@ -270,6 +270,18 @@ fn project(state: &AppState) -> ProjectReq {
     }
 }
 
+/// Empty terminal pages contribute no geometry. A missing or conflicting stamp on a
+/// nonempty page must not be hidden by the header from another page.
+fn retain_model_sessions(common: &mut Option<serde_json::Map<String, Value>>, page: &Value) {
+    if page["items"].as_array().is_none_or(Vec::is_empty) {
+        return;
+    }
+    match common {
+        Some(map) => map.retain(|db, session| page["model_sessions"].get(db) == Some(&*session)),
+        None => *common = Some(page["model_sessions"].as_object().cloned().unwrap_or_default()),
+    }
+}
+
 pub(crate) async fn manifest(
     State(state): State<AppState>,
     Json(req): Json<ManifestRequest>,
@@ -283,6 +295,7 @@ pub(crate) async fn manifest(
     let mut cursor = 0;
     let mut records = Vec::new();
     let mut identity = None;
+    let mut model_sessions: Option<serde_json::Map<String, Value>> = None;
     let mut size = 0usize;
     loop {
         let (_, Json(mut page)) = handlers::model_records(
@@ -316,6 +329,7 @@ pub(crate) async fn manifest(
             return Err(ApiError::conflict("场景分页来源或版本不一致".to_owned()));
         }
         identity = Some(header);
+        retain_model_sessions(&mut model_sessions, &page);
         let part = page["items"]
             .as_array_mut()
             .ok_or_else(|| bad("模型记录格式错误"))?;
@@ -334,6 +348,11 @@ pub(crate) async fn manifest(
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > cursor)
             .ok_or_else(|| bad("模型游标未前进"))?;
+    }
+    if let (Some(header), Some(sessions)) = (&mut identity, model_sessions)
+        && !sessions.is_empty()
+    {
+        header["model_sessions"] = Value::Object(sessions);
     }
     let (tree, metadata) = tokio::task::spawn_blocking(move || {
         let dir = aios_database::options::meshes_dir();
@@ -436,6 +455,20 @@ pub(crate) async fn instances(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_sessions_omit_only_unproven_databases() {
+        let mut common = None;
+        let first = json!({"items":[{}],"model_sessions":{"7":42,"8":55}});
+        retain_model_sessions(&mut common, &first);
+        retain_model_sessions(&mut common, &json!({"items":[]}));
+        assert_eq!(json!(common), first["model_sessions"]);
+        retain_model_sessions(&mut common, &json!({"items":[{}],"model_sessions":{"7":42,"8":57}}));
+        retain_model_sessions(&mut common, &first);
+        assert_eq!(json!(common), json!({"7":42}));
+        retain_model_sessions(&mut common, &json!({"items":[{}]}));
+        assert_eq!(json!(common), json!({}));
+    }
+
     #[test]
     fn every_record_has_one_tile_even_across_bounds() {
         let mut rows: Vec<_> = (0..1025)
