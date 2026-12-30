@@ -338,6 +338,8 @@ pub(crate) fn model_capabilities() -> Value {
         "dbnum_model_ready_roots": true,
         "model_lines": true,
         "model_records_batch_max_roots": MAX_MODEL_RECORDS_ROOTS,
+        "colour_facts_version": 2,
+        "colour_facts_max_keys": super::MAX_COLOUR_FACTS_KEYS,
         "mesh_formats": ["mesh", "glb"],
         // 打包取网格（spec §4.11.4）：有这两格 = 有 `POST /api/v1/meshes/batch`，数值是它的两条上限。
         "scene_manifest_version": 1,

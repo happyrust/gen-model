@@ -41,7 +41,7 @@ async fn rebuild(t: &Ticket, mesh_dir: &Path) -> Result<Evidence> {
             let inst = projection_record_to_query(record, r);
             evidence
                 .instances
-                .push(capture::instance(id, ModelRecord { tube, inst }));
+                .push(capture::instance(id, ModelRecord { tube, inst, model_session: None }));
         }
     }
     capture::verify_source(t)?;

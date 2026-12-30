@@ -1665,6 +1665,7 @@ fn group_records_match_the_group_contract() {
             date: None,
         },
         tube: None,
+        model_session: None,
     };
     let name = |refno: RefU64| RefnoEnum::from(refno).to_pdms_str();
     let by_member = std::collections::HashMap::from([
@@ -2347,6 +2348,18 @@ fn test_app_state(dir: &std::path::Path) -> AppState {
             "/ALL".to_string(),
         ),
     }
+}
+
+#[tokio::test]
+async fn colour_facts_reject_foreign_identity_before_accessing_files() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let state = test_app_state(dir.path());
+    for key in ["project", "mdb", "namespace"] {
+        let request = serde_json::from_value(json!({(key): "OTHER", "refnos":["24383/42"]})).unwrap();
+        let error = colour_facts(State(state.clone()), Json(request)).await.unwrap_err();
+        assert_eq!(error.status, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    assert_eq!(state.element_attributes.cache_stats().await, (vec![], 0));
 }
 
 #[tokio::test]

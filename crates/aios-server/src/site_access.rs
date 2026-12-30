@@ -547,6 +547,7 @@ mod tests {
     fn only_commands_are_guarded() {
         for path in [
             "model/records",
+            "model/colour-facts",
             "model/lines",
             "rooms/rule/preview",
             "update/preview",

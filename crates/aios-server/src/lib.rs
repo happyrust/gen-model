@@ -749,6 +749,7 @@ async fn serve_with_ready(
         // 旧名，别名一版（ADR-086 D4）；handler 打 deprecated。
         .route("/api/v1/model/ensure", post(handlers::model_ensure))
         .route("/api/v1/model/records", post(handlers::model_records))
+        .route("/api/v1/model/colour-facts", post(handlers::colour_facts))
         .route("/api/v1/scene/manifest", post(scene_stream::manifest))
         .route(
             "/api/v1/scene/instances/batch",
