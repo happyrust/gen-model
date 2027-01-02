@@ -233,7 +233,7 @@ Test '历史归档仅随模型后端注入，停用后的保留目录不注入' 
     $cfg = Get-StackConfig $file
     Assert-Equal $literal (Get-ServiceSpec $cfg 'backend').Env['AIOS_HISTORY_ARCHIVE_DIR'] '模型后端'
     Assert-True (!(Get-ServiceSpec $cfg 'database').Env['AIOS_HISTORY_ARCHIVE_DIR']) '数据库不继承'
-    $off = $script:CfgBase.Replace('[backend]', ('[backend]{0}history_archive_saved_dir = "{1}"' -f [Environment]::NewLine, $literal))
+    $off = $script:CfgBase + ('{0}[backend.env]{0}AIOS_HISTORY_SAVED_DIR = "{1}"{0}' -f [Environment]::NewLine, $literal)
     [IO.File]::WriteAllText($file, $off, $script:TestUtf8)
     Assert-True (!(Get-ServiceSpec (Get-StackConfig $file) 'backend').Env['AIOS_HISTORY_ARCHIVE_DIR']) '停用时不注入'
 }

@@ -372,9 +372,9 @@ function Get-StackConfig([string]$Path) {
     }
 
     $backend = Get-Opt $raw 'backend'
-    Assert-KnownKeys $backend 'backend' @('exe', 'port', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'watch_dbnums', 'env', 'config_set', 'history_archive_saved_dir')
+    Assert-KnownKeys $backend 'backend' @('exe', 'port', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'watch_dbnums', 'env', 'config_set')
     Assert-Required $backend 'backend' @('exe', 'port', 'config_template', 'resource_dir', 'schema_root')
-    foreach ($k in 'exe', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'history_archive_saved_dir') { Assert-Type $backend 'backend' $k 'string' }
+    foreach ($k in 'exe', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir') { Assert-Type $backend 'backend' $k 'string' }
     Assert-Type $backend 'backend' 'port' 'int'
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。

@@ -732,6 +732,9 @@ impl SvcUpgradeManager {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
         }
+        if svc == "backend" && crate::upgrade_archive::configured(&self.root).map_err(anyhow::Error::msg)? {
+            anyhow::bail!("本站已启用历史归档，请使用包含运行库的整包升级或回退");
+        }
         let svc_enum = deploy_dash_proto::SvcName::parse(svc).ok_or_else(|| anyhow::anyhow!("不支持的服务：{svc}"))?;
         let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("升级锁异常"))?;
 
@@ -925,6 +928,9 @@ impl SvcUpgradeManager {
     {
         if !is_valid_service(svc) {
             anyhow::bail!("不支持的服务：{svc}");
+        }
+        if svc == "backend" && crate::upgrade_archive::configured(&self.root).map_err(anyhow::Error::msg)? {
+            anyhow::bail!("本站已启用历史归档，请使用包含运行库的整包升级或回退");
         }
         let svc_enum = deploy_dash_proto::SvcName::parse(svc).ok_or_else(|| anyhow::anyhow!("不支持的服务：{svc}"))?;
         let _guard = self.op_lock.lock().map_err(|_| anyhow::anyhow!("回滚锁异常"))?;

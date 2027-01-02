@@ -579,17 +579,18 @@ fn backend_dbopt_path(parsed: &toml::Table, root: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| root.join("work/backend/DbOption.toml"))
 }
 
-const ARCHIVE_DIR: &str = "AIOS_HISTORY_ARCHIVE_DIR";
-const SAVED_ARCHIVE_DIR: &str = "history_archive_saved_dir";
+pub(crate) const ARCHIVE_DIR: &str = "AIOS_HISTORY_ARCHIVE_DIR";
+// Older stack.ps1 rejects unknown backend keys. A dormant env key is accepted but never opens a writer.
+const SAVED_ARCHIVE_DIR: &str = "AIOS_HISTORY_SAVED_DIR";
 
-fn archive_env<'a>(t: &'a toml::Table, key: &str) -> Option<&'a str> {
+pub(crate) fn archive_env<'a>(t: &'a toml::Table, key: &str) -> Option<&'a str> {
     let env = t.get("backend")?.get("env")?.as_table()?;
     env.iter().find(|(k, _)| k.eq_ignore_ascii_case(key))?.1.as_str().filter(|s| !s.is_empty())
 }
 
 fn archive_target(root: &Path, t: &toml::Table) -> std::path::PathBuf {
     archive_env(t, ARCHIVE_DIR)
-        .or_else(|| t.get("backend")?.get(SAVED_ARCHIVE_DIR)?.as_str().filter(|s| !s.is_empty()))
+        .or_else(|| archive_env(t, SAVED_ARCHIVE_DIR))
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             let raw = root.to_string_lossy();
@@ -660,7 +661,7 @@ pub(crate) fn check_archive_enable(root: &Path, install: &Path) -> Result<(), St
         || archive_env(&config, "AIOS_STORE_MODE").is_some_and(|s| !s.eq_ignore_ascii_case("rocksdb")) {
         return Err("仅持久 RocksDB 模型服务可开启历史归档".into());
     }
-    let minimum: u64 = archive_env(&config, "AIOS_HISTORY_MIN_FREE_MIB").unwrap_or("4096").parse().map_err(|_| "归档保留容量配置无效")?;
+    let minimum = archive_env(&config, "AIOS_HISTORY_MIN_FREE_MIB").unwrap_or("4096").parse::<u64>().map_err(|_| "归档保留容量配置无效")?.max(512);
     if upgrade_store::disk_free_bytes(&existing) <= minimum.saturating_mul(1024 * 1024) {
         return Err("归档目录所在卷空间不足或不可访问".into());
     }
@@ -700,11 +701,11 @@ pub(crate) fn update_archive_toml(root: &Path, path: &Path, on: bool) -> Result<
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
         std::fs::File::create_new(&probe).map_err(|_| "历史归档目录不可写")?;
         std::fs::remove_file(probe).map_err(|_| "历史归档目录不允许清理临时文件")?;
-        let next = remove_toml_section_key(source, "backend", SAVED_ARCHIVE_DIR);
+        let next = remove_toml_section_key(source, "backend.env", SAVED_ARCHIVE_DIR);
         set_toml_section_value(&next, "backend.env", key, &toml_quote_str(raw))
     } else {
         let next = remove_toml_section_key(source, "backend.env", key);
-        set_toml_section_value(&next, "backend", SAVED_ARCHIVE_DIR, &toml_quote_str(raw))
+        set_toml_section_value(&next, "backend.env", SAVED_ARCHIVE_DIR, &toml_quote_str(raw))
     };
     let parsed: toml::Table = next.parse().map_err(|_| "写入前校验历史归档设置失败")?;
     if archive_env(&parsed, ARCHIVE_DIR).is_some() != on || archive_target(root, &parsed) != target {

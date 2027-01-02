@@ -466,7 +466,9 @@ pub(crate) fn put_manifest(sh: &Shared, req: &Request, headers: Option<&SignHead
         Err(e) => return err_upgrade(400, proto::upgrade_error_code::BAD_MANIFEST, format!("清单认不出来：{e}")),
     };
     // 路径与哈希把关（设计 5.1）：整份拒绝
-    if let Err(e) = store::check_manifest_paths(&manifest) {
+    if let Err(e) = store::check_manifest_paths(&manifest)
+        .and_then(|_| crate::upgrade_archive::check_package(root, &manifest))
+    {
         sh.audit_upgrade(req, "upgrade.manifest", serde_json::json!({ "session": id }), "bad_manifest");
         return err_upgrade(400, proto::upgrade_error_code::BAD_MANIFEST, e);
     }
