@@ -102,7 +102,7 @@ def build_rust(work, variant):
     for exe in ("deploy-dash.exe", "deploy-dash-agent.exe"):
         run(dash / "target/release" / exe, "--self-test", cwd=work)
     io = BASE / "vendor/e3d-io"
-    run("cargo", "+stable", "build", "--locked", "--bin", "e3d-descriptor", cwd=io, **stable)
+    run("cargo", f"+{NIGHTLY}" if variant == "hd" else "+stable", "build", "--locked", "--bin", "e3d-descriptor", cwd=io, **stable)
     shutil.copytree(io / "schema", work / "schema")
     schema = "schema/e3d31"
     (work / schema / "metadata").mkdir(exist_ok=True)
