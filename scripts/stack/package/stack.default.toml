@@ -34,6 +34,8 @@ plant_ui_web_root = "web"
 # watch_dbnums = [7997, 8000] # 只让后端管这几个库。不写 = MDB 里的全部
 # rvm_check_dir = "data/rvm-check"   # 「核对」（RVM 比对）的产物放哪。缺省就是这个：安装文件夹下的 data\rvm-check
 
+# 历史归档默认关闭。在设置页的后端分组启用，使用本站点 data/history-archive。
+# 已有自定义目录由 [backend.env] AIOS_HISTORY_ARCHIVE_DIR 指定，必须为独立绝对路径。
 # [backend.env]
 # 注：空间树与常驻房间参照模型现已默认恒开（后端每次启动会在后台给全部设计库预建一份房间参照模型，
 #     不是库的初始化，也不生成构件模型；样例工程约 8 秒）。AIOS_SPATIAL_COMPUTE 已退役，不再支持关闭。

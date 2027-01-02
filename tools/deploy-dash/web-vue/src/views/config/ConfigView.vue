@@ -211,6 +211,10 @@ onBeforeUnmount(() => {
           <div class="form-grid">
             <label for="cfg-port-be">后端端口</label><input id="cfg-port-be" type="number" min="1" max="65535" placeholder="如 8022">
           </div>
+          <div v-if="cfg.canHotApply && cfg.historyEnabled !== undefined" class="cfg-section-box">
+            <button type="button" class="btn-sm ghost" :disabled="cfg.saving" @click="cfg.applyConfig('history')">{{ cfg.historyEnabled ? '停用历史归档' : '启用历史归档' }}</button>
+            <span class="form-note">仅对本站点生效。不自动订阅新库，停用保留历史和订阅。只应用此项。</span>
+          </div>
           <div class="cfg-sub-title">工程参数</div>
           <div class="form-grid">
             <label for="cfg-e3d-root">E3D 根目录</label><input id="cfg-e3d-root" type="text" placeholder="如 D:\AVEVA\Projects\E3D3.1 或 \\服务器\共享\E3D">

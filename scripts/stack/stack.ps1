@@ -372,9 +372,9 @@ function Get-StackConfig([string]$Path) {
     }
 
     $backend = Get-Opt $raw 'backend'
-    Assert-KnownKeys $backend 'backend' @('exe', 'port', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'watch_dbnums', 'env', 'config_set')
+    Assert-KnownKeys $backend 'backend' @('exe', 'port', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'watch_dbnums', 'env', 'config_set', 'history_archive_saved_dir')
     Assert-Required $backend 'backend' @('exe', 'port', 'config_template', 'resource_dir', 'schema_root')
-    foreach ($k in 'exe', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir') { Assert-Type $backend 'backend' $k 'string' }
+    foreach ($k in 'exe', 'work_dir', 'config_template', 'resource_dir', 'schema_root', 'plant_ui_web_root', 'rvm_check_dir', 'history_archive_saved_dir') { Assert-Type $backend 'backend' $k 'string' }
     Assert-Type $backend 'backend' 'port' 'int'
 
     # rs-server：可选。有 [rs_server] 这一节就算启用，除非写了 enabled = false。
@@ -3786,6 +3786,19 @@ function Get-BackendBusy($Cfg) {
         if (-not $text) { $text = '任务' }
         if ($null -ne $dbnum) { $text += "（库 $dbnum）" }
         $others += $text
+    }
+    $backendEnv = Get-Prop $Cfg.Backend 'Env'
+    if ($backendEnv -and $backendEnv['AIOS_HISTORY_ARCHIVE_DIR']) {
+        $response = Invoke-StackHttp 'GET' ($base + '/api/v1/history-archive/status') '' 10
+        if (-not $response.Ok) { return $out }
+        $archive = ConvertFrom-JsonSafe $response.Body
+        if ($null -eq $archive -or (Get-Prop $archive 'enabled') -isnot [bool] -or
+            (Get-Prop $archive 'offline') -ne $false -or !(Test-Prop $archive 'jobs') -or
+            $archive.jobs -isnot [array]) { return $out }
+        $active = @($archive.jobs | Where-Object { (Get-Prop $_ 'state') -notin @('paused','succeeded','cancelled','failed') })
+        if ((Get-Prop $archive 'maintenance_active') -or $active.Count) {
+            $out.Reasons += '历史归档正在采集或维护，请先暂停采集或等待维护完成'
+        }
     }
     $out.Known = $true
     if ($running.Count -gt 0) { $out.Reasons += "队列里正在跑：$($running -join '、')" }
